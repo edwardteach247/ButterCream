@@ -4019,14 +4019,51 @@ unsafe fn record_prepared_commands(list4: &ID3D12GraphicsCommandList4, prepared:
             list4.Dispatch(item.tri_count.div_ceil(OMM_BAKE_THREADS), 1, 1);
         }
 
-        let npsr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let mut barriers = Vec::with_capacity(1 + prepared.items.len());
-        barriers.push(transition_barrier(&prepared.inputs_slab, uav, npsr));
-        for item in &prepared.items {
-            barriers.push(transition_barrier(&item.out_indices, uav, npsr));
+        let list7 = list4.cast::<ID3D12GraphicsCommandList7>().ok();
+        if let Some(ref l7) = list7 {
+            let mut buf_barriers = Vec::with_capacity(1 + prepared.items.len());
+            buf_barriers.push(D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                pResource: std::mem::ManuallyDrop::new(Some(prepared.inputs_slab.clone())),
+                Offset: 0,
+                Size: u64::MAX,
+            });
+            for item in &prepared.items {
+                buf_barriers.push(D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                    pResource: std::mem::ManuallyDrop::new(Some(item.out_indices.clone())),
+                    Offset: 0,
+                    Size: u64::MAX,
+                });
+            }
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: buf_barriers.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: buf_barriers.as_ptr(),
+                },
+            };
+            l7.Barrier(&[group]);
+            for b in &mut buf_barriers {
+                std::mem::ManuallyDrop::drop(&mut b.pResource);
+            }
+        } else {
+            // Legacy fallback ONLY when ID3D12GraphicsCommandList7 is unavailable.
+            let npsr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            let mut barriers = Vec::with_capacity(1 + prepared.items.len());
+            barriers.push(transition_barrier(&prepared.inputs_slab, uav, npsr));
+            for item in &prepared.items {
+                barriers.push(transition_barrier(&item.out_indices, uav, npsr));
+            }
+            list4.ResourceBarrier(&barriers);
         }
-        list4.ResourceBarrier(&barriers);
 
         for item in &prepared.items {
             let array_desc = d3d12::ArrayDesc {
@@ -4056,11 +4093,41 @@ unsafe fn record_prepared_commands(list4: &ID3D12GraphicsCommandList4, prepared:
             );
         }
 
-        let mut uav_barriers = Vec::with_capacity(prepared.items.len());
-        for item in &prepared.items {
-            uav_barriers.push(uav_barrier(&item.array));
+        if let Some(ref l7) = list7 {
+            let mut buf_barriers = Vec::with_capacity(prepared.items.len());
+            for item in &prepared.items {
+                buf_barriers.push(D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                    SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                        | D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                        | D3D12_BARRIER_SYNC_RAYTRACING,
+                    AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                    AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                    pResource: std::mem::ManuallyDrop::new(Some(item.array.clone())),
+                    Offset: 0,
+                    Size: u64::MAX,
+                });
+            }
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: buf_barriers.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: buf_barriers.as_ptr(),
+                },
+            };
+            l7.Barrier(&[group]);
+            for b in &mut buf_barriers {
+                std::mem::ManuallyDrop::drop(&mut b.pResource);
+            }
+        } else {
+            // Legacy fallback ONLY when ID3D12GraphicsCommandList7 is unavailable.
+            let mut uav_barriers = Vec::with_capacity(prepared.items.len());
+            for item in &prepared.items {
+                uav_barriers.push(uav_barrier(&item.array));
+            }
+            list4.ResourceBarrier(&uav_barriers);
         }
-        list4.ResourceBarrier(&uav_barriers);
     }
 }
 

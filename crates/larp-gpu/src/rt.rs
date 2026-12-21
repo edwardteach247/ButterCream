@@ -120,7 +120,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR, s};
 
 use crate::askwhy::{Ask, Who};
-use crate::host::{HostList, host, transition};
+use crate::host::{HostList, host};
 use crate::sparse::{Class, Span, Sparse};
 
 /// Fast relaxed flag mirrored from `READY.get().is_some_and(Option::is_some)`
@@ -1257,13 +1257,7 @@ fn take_transient_rt_io(
     } else {
         need.next_multiple_of(64 << 10)
     };
-    // Under Enhanced Barriers, create transient RT IO buffers in `COMMON` and
-    // transition exclusively via `D3D12_BARRIER_TYPE_BUFFER` (zero legacy transitions).
-    let init_state = if enhanced_barriers() {
-        D3D12_RESOURCE_STATE_COMMON
-    } else {
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-    };
+    let init_state = D3D12_RESOURCE_STATE_COMMON;
     let res = buffer(cap, init_state, what)?;
     Some((
         res.clone(),
@@ -1274,6 +1268,7 @@ fn take_transient_rt_io(
 
 /// Drains cached idle RT transient scratch & IO buffers, returning freed bytes.
 pub(crate) fn trim_pools() -> u64 {
+    bump_o1_blas_global_gen();
     wait_async_record_all();
     let (uav_items, uav_bytes) = {
         let mut pool = TRANSIENT_UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -4020,6 +4015,9 @@ fn drain_pending_omm_rebuilds(omm_enabled: bool) -> usize {
     for va in pending {
         invalidated += omm::invalidate_baked_for_vertex(va);
     }
+    if invalidated > 0 {
+        bump_o1_blas_global_gen();
+    }
     invalidated
 }
 
@@ -4114,6 +4112,7 @@ pub(crate) fn released(at: usize, len: usize) {
     if made().is_none() || len == 0 {
         return;
     }
+    bump_o1_blas_global_gen();
     let from = at as u64;
     let to = from.saturating_add(len as u64);
     if !try_defer_released_range(from, to) {
@@ -5157,13 +5156,41 @@ fn seed_top(
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     // SAFETY: `ready.empty` is immortal; destination has full prebuild size and is not published yet.
     unsafe {
-        list.list.ResourceBarrier(&[uav_barrier_for(&ready.empty)]);
+        rt_buffer_barriers(
+            &list,
+            &[RawBufferBarrier::new(
+                &ready.empty,
+                [
+                    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                    D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                ],
+                [
+                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                ],
+            )],
+        );
         l4.CopyRaytracingAccelerationStructure(
             gpu,
             ready.empty_gpu,
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
         );
-        list.list.ResourceBarrier(&[uav_barrier()]);
+        rt_global_barrier(
+            &list,
+            [
+                D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+                    | D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                    | D3D12_BARRIER_SYNC_RAYTRACING,
+            ],
+            [
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+            ],
+        );
     }
     list.keep(resource);
     keep_span(&list, &span);
@@ -5225,6 +5252,7 @@ pub(crate) fn freed(at: u64) -> bool {
     if at == 0 || made().is_none() {
         return true;
     }
+    bump_o1_blas_global_gen();
     // The title's arena first: its entries take a lock of the title's.
     if crate::bvh::arena_place(at).is_some_and(|handed| handed != 0) {
         if !try_defer_free_at(at) {
@@ -6569,6 +6597,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         map
     });
     let built_caching = cache::built_cache_enabled();
+    let o1_blas_on = o1_blas_table_enabled();
     let omm_bake = omm::bake_enabled();
     let mut built_keyed: Vec<(u64, cache::Keyed, u64)> = Vec::new();
     let mut any_instances = false;
@@ -6650,27 +6679,68 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         } else {
             None
         };
-        let (geom_src, pre_xf): (GeomSource<'_>, &[(u32, [u32; 12])]) = match pre_geom_len {
-            Some(gn) => (GeomSource::PreRead(&raw_geoms[..gn]), &key_xforms[..]),
-            None => (GeomSource::Unread(&mut raw_geoms), &[]),
+        let mut o1_hit = false;
+        let mut built_job = if o1_blas_on
+            && w[2] != 0
+            && prior_idx.is_none()
+            && !any_instances
+        {
+            o1_blas_lookup_live(
+                dest,
+                hdr_words,
+                omm_bake,
+                &mut last_committed,
+                &mut raw_geoms,
+                pre_geom_len,
+                &mut copies_buf,
+            )
+            .inspect(|_| {
+                o1_hit = true;
+            })
+        } else {
+            None
         };
-        if let Some(mut job) = job_from_header_into(
-            dest,
-            hdr_words,
-            Some(&mut shadow_cache),
-            &mut dir_pin,
-            pin_on_miss,
-            true,
-            omm_bake,
-            p78_prof,
-            &mut last_committed,
-            geom_src,
-            pre_xf,
-            built_packed_ib.as_mut(),
-            &mut copies_buf,
-        ) {
+        if built_job.is_none() {
+            let (geom_src, pre_xf): (GeomSource<'_>, &[(u32, [u32; 12])]) = match pre_geom_len {
+                Some(gn) => (GeomSource::PreRead(&raw_geoms[..gn]), &key_xforms[..]),
+                None => (GeomSource::Unread(&mut raw_geoms), &[]),
+            };
+            built_job = job_from_header_into(
+                dest,
+                hdr_words,
+                Some(&mut shadow_cache),
+                &mut dir_pin,
+                pin_on_miss,
+                true,
+                omm_bake,
+                p78_prof,
+                &mut last_committed,
+                geom_src,
+                pre_xf,
+                built_packed_ib.as_mut(),
+                &mut copies_buf,
+            );
+        }
+        if let Some(mut job) = built_job {
             job.posts = posts;
-            size_job(ready, &mut job);
+            if !o1_hit {
+                size_job(ready, &mut job);
+                if o1_blas_on
+                    && !job.top
+                    && !job.force_rebuild
+                    && job.decodes.is_empty()
+                    && (job.flags & 0x20 == 0 || pre_geom_len.is_none())
+                {
+                    o1_blas_store_live(
+                        dest,
+                        hdr_words,
+                        omm_bake,
+                        &raw_geoms,
+                        &job,
+                        &copies_buf,
+                    );
+                }
+            }
             let has_prior_same_dest = prior_idx.is_some();
             let prior_job = prior_idx.map(|idx| &jobs[idx]);
             let plan = job.reservation_with_prior(prior_job, || standing.as_ref().and_then(|st| st.ready_source));
@@ -7747,14 +7817,7 @@ fn record_copy(
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
     };
     let copy_positions = from_range.is_some() && copy_pass_range.is_some();
-    let enhanced = enhanced_barriers();
     let settled = crate::barriers::rt_settle(l);
-    let (pre_targets, pre_len) = pre_copy_uav_targets(
-        &from_resource,
-        &resource,
-        copy_positions.then_some(&ready.copies._pool),
-    );
-    let pre_barriers = pre_targets.map(uav_barrier_for);
     l.note_rt_write();
     if compute
         && let Some(dl) = defer_list
@@ -7765,12 +7828,26 @@ fn record_copy(
     // SAFETY: an open list; both structures (and the process-lifetime positions pool)
     // live while the list holds them.
     unsafe {
-        if enhanced {
-            if !settled {
-                let mut buf_barriers = [RawBufferBarrier::ZERO; 3];
-                let mut n = 0usize;
+        if !settled {
+            let mut buf_barriers = [RawBufferBarrier::ZERO; 3];
+            let mut n = 0usize;
+            buf_barriers[n] = RawBufferBarrier::new(
+                &from_resource,
+                [
+                    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                    D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                ],
+                [
+                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                ],
+            );
+            n += 1;
+            if resource.as_raw() != from_resource.as_raw() {
                 buf_barriers[n] = RawBufferBarrier::new(
-                    &from_resource,
+                    &resource,
                     [
                         D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
                             | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
@@ -7783,57 +7860,35 @@ fn record_copy(
                     ],
                 );
                 n += 1;
-                if resource.as_raw() != from_resource.as_raw() {
-                    buf_barriers[n] = RawBufferBarrier::new(
-                        &resource,
-                        [
-                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-                                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-                            D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-                        ],
-                        [
-                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
-                                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                        ],
-                    );
-                    n += 1;
-                }
-                if copy_positions {
-                    buf_barriers[n] = RawBufferBarrier::new(
-                        &ready.copies._pool,
-                        [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
-                        [
-                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                        ],
-                    );
-                    n += 1;
-                }
-                rt_buffer_barriers(l, &buf_barriers[..n]);
             }
-        } else {
-            l4.ResourceBarrier(&pre_barriers[..pre_len]);
+            if copy_positions {
+                buf_barriers[n] = RawBufferBarrier::new(
+                    &ready.copies._pool,
+                    [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                    [
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    ],
+                );
+                n += 1;
+            }
+            rt_buffer_barriers(l, &buf_barriers[..n]);
         }
         if let Some(lease) = staging.as_ref().filter(|_| use_staging) {
             l4.CopyRaytracingAccelerationStructure(lease.gpu, from_gpu, how);
-            if enhanced {
-                let stage_barrier = RawBufferBarrier::new(
-                    &lease.resource,
-                    [
-                        D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-                        D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-                    ],
-                    [
-                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
-                    ],
-                );
-                rt_buffer_barriers(l, &[stage_barrier]);
-            } else {
-                l4.ResourceBarrier(&[uav_barrier_for(&lease.resource)]);
-            }
+            let stage_barrier = RawBufferBarrier::new(
+                &lease.resource,
+                [
+                    D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                    D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                ],
+                [
+                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                ],
+            );
+            rt_buffer_barriers(l, &[stage_barrier]);
             l4.CopyRaytracingAccelerationStructure(
                 gpu,
                 lease.gpu,
@@ -7865,45 +7920,39 @@ fn record_copy(
     }
     // SAFETY: an open list; order copied AS (and positions pool if copied) for subsequent RT/shader readers.
     unsafe {
-        if enhanced {
-            let is_compute = l.alloc_kind() == crate::allocators::COMPUTE;
-            let shading = rt_shading_sync(is_compute, true);
-            let mut buf_barriers = [RawBufferBarrier::ZERO; 2];
-            let mut n = 0usize;
+        let is_compute = l.alloc_kind() == crate::allocators::COMPUTE;
+        let shading = rt_shading_sync(is_compute, true);
+        let mut buf_barriers = [RawBufferBarrier::ZERO; 2];
+        let mut n = 0usize;
+        buf_barriers[n] = RawBufferBarrier::new(
+            &resource,
+            [
+                D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                shading
+                    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+            ],
+            [
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+            ],
+        );
+        n += 1;
+        if copy_positions {
             buf_barriers[n] = RawBufferBarrier::new(
-                &resource,
+                &ready.copies._pool,
+                [D3D12_BARRIER_SYNC_COMPUTE_SHADING, shading | D3D12_BARRIER_SYNC_COPY],
                 [
-                    D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-                    shading
-                        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-                        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-                ],
-                [
-                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
-                        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                        | D3D12_BARRIER_ACCESS_COPY_SOURCE,
                 ],
             );
             n += 1;
-            if copy_positions {
-                buf_barriers[n] = RawBufferBarrier::new(
-                    &ready.copies._pool,
-                    [D3D12_BARRIER_SYNC_COMPUTE_SHADING, shading | D3D12_BARRIER_SYNC_COPY],
-                    [
-                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                            | D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                    ],
-                );
-                n += 1;
-            }
-            rt_buffer_barriers(l, &buf_barriers[..n]);
-        } else if copy_positions {
-            l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
-        } else {
-            l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
         }
+        rt_buffer_barriers(l, &buf_barriers[..n]);
     }
     l.keep(&from_resource);
     l.keep(&resource);
@@ -10379,6 +10428,539 @@ static P78_RT_PROF: P78RtProf = P78RtProf {
     wait_slow_ns: [const { AtomicU64::new(0) }; WAIT_KINDS],
 };
 
+// ---------------------------------------------------------------------------
+// `V7-E4`: O(1) Generation-Stamped BLAS Handle Table (`LARP_RT_O1_BLAS_TABLE=0|1`)
+// and GPU-Batched `loop1` / `loop5` Identical-PSO Dispatch Coalescer
+// (`LARP_RT_BATCH_LOOPS=0|1`). Both default `0` for clean Tier-1 A/B.
+
+static O1_BLAS_TABLE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static RT_BATCH_LOOPS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static ACTIVE_BUILD_B_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+const O1_BLAS_SLOTS: usize = 4096;
+const O1_BLAS_MASK: usize = O1_BLAS_SLOTS - 1;
+static O1_BLAS_GLOBAL_GEN: AtomicU64 = AtomicU64::new(1);
+static O1_BLAS_SLOT_STAMPS: [AtomicU64; O1_BLAS_SLOTS] = [const { AtomicU64::new(0) }; O1_BLAS_SLOTS];
+static O1_BLAS_HITS: AtomicU64 = AtomicU64::new(0);
+static O1_BLAS_MISSES: AtomicU64 = AtomicU64::new(0);
+static O1_BLAS_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
+
+const RT_STAGE_LOOP1: u8 = 1;
+const RT_STAGE_LOOP5: u8 = 9;
+static RT_LOOP1_BATCHED: AtomicU64 = AtomicU64::new(0);
+static RT_LOOP5_BATCHED: AtomicU64 = AtomicU64::new(0);
+static RT_BARRIERS_ELIDED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn parse_v7e4_opt_in(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+#[cold]
+fn init_o1_blas_table_enabled() -> bool {
+    let on = parse_v7e4_opt_in(std::env::var("LARP_RT_O1_BLAS_TABLE").ok().as_deref());
+    O1_BLAS_TABLE_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    if on {
+        tracing::info!("rt: O(1) generation-stamped BLAS handle table active (LARP_RT_O1_BLAS_TABLE=1)");
+    }
+    on
+}
+
+#[inline(always)]
+fn o1_blas_table_enabled() -> bool {
+    match O1_BLAS_TABLE_MODE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_o1_blas_table_enabled(),
+    }
+}
+
+#[cold]
+fn init_rt_batch_loops_enabled() -> bool {
+    let on = parse_v7e4_opt_in(std::env::var("LARP_RT_BATCH_LOOPS").ok().as_deref());
+    RT_BATCH_LOOPS_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    if on {
+        tracing::info!("rt: GPU-batched loop1/loop5 identical-PSO dispatch coalescer active (LARP_RT_BATCH_LOOPS=1)");
+    }
+    on
+}
+
+#[inline(always)]
+fn rt_batch_loops_enabled() -> bool {
+    match RT_BATCH_LOOPS_MODE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_rt_batch_loops_enabled(),
+    }
+}
+
+/// C ABI bridge consumed by `apps/larp/src/p78_parallel.rs`.
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_rt_batch_loops_enabled() -> u32 {
+    u32::from(rt_batch_loops_enabled())
+}
+
+/// C ABI bridge recording the active `build_b` sub-loop stage (`BB_L1`, `BB_L5`, etc.).
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_rt_note_build_b_stage(stage: u8) {
+    ACTIVE_BUILD_B_STAGE.store(stage, Ordering::Relaxed);
+}
+
+#[inline]
+fn bump_o1_blas_global_gen() {
+    O1_BLAS_GLOBAL_GEN.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+fn o1_blas_slot(dest: u64, hdr_descs_va: u64) -> usize {
+    let mut h = dest ^ hdr_descs_va.rotate_left(17);
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= h >> 32;
+    (h as usize) & O1_BLAS_MASK
+}
+
+#[inline]
+fn o1_blas_omm_flags_sig(dest: u64, geoms: &[(usize, u64, bool, u32)]) -> u64 {
+    let mut h = 0x517C_C1B7_2722_0A95u64;
+    for &(g, vb, _, _) in geoms {
+        let f = omm::hit_record_flags_for(dest, g as u32, vb);
+        let bits = (u64::from(f.flags0) << 32) | u64::from(f.flags1);
+        h = (h ^ ((g as u64) << 32) ^ vb ^ bits).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    h
+}
+
+#[derive(Clone)]
+struct O1BlasShadowRef {
+    shadow: std::sync::Weak<crate::shadow::Shadow>,
+    at: u64,
+    len: u64,
+    only_held: bool,
+}
+
+#[derive(Clone)]
+struct O1BlasEntry {
+    global_gen: u64,
+    geom_gen: u64,
+    dest: u64,
+    header: [u32; 6],
+    raw_geoms: Vec<[u32; 14]>,
+    omm_enabled: bool,
+    omm_flags_sig: u64,
+    omm_geoms: Vec<(usize, u64, bool, u32)>,
+    geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+    buf_bases: Vec<(u64, u64)>,
+    positions: Vec<(usize, (u64, u64), u32, u32)>,
+    transforms: Vec<(usize, u64, [u32; 12])>,
+    geom_sig: u64,
+    info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    flags: u32,
+    count: u32,
+    shadows: Vec<O1BlasShadowRef>,
+}
+
+/// Pure-Rust validation result for O(1) BLAS handle table lookups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum O1BlasVerdict {
+    Hit,
+    Miss,
+    Invalidated,
+}
+
+#[inline]
+fn o1_blas_validate_entry(
+    entry_global_gen: u64,
+    cur_global_gen: u64,
+    entry_dest: u64,
+    dest: u64,
+    entry_hdr: [u32; 6],
+    hdr: [u32; 6],
+    entry_geoms: &[[u32; 14]],
+    cur_geoms: &[[u32; 14]],
+    entry_omm_on: bool,
+    cur_omm_on: bool,
+    entry_omm_sig: u64,
+    cur_omm_sig: u64,
+) -> O1BlasVerdict {
+    if entry_dest != dest {
+        return O1BlasVerdict::Miss;
+    }
+    if entry_global_gen != cur_global_gen
+        || entry_hdr != hdr
+        || entry_geoms != cur_geoms
+        || entry_omm_on != cur_omm_on
+        || entry_omm_sig != cur_omm_sig
+    {
+        return O1BlasVerdict::Invalidated;
+    }
+    O1BlasVerdict::Hit
+}
+
+struct O1BlasTable {
+    slots: Vec<Option<O1BlasEntry>>,
+    hits: u64,
+    misses: u64,
+    invalidations: u64,
+}
+
+impl Default for O1BlasTable {
+    fn default() -> Self {
+        Self {
+            slots: vec![None; O1_BLAS_SLOTS],
+            hits: 0,
+            misses: 0,
+            invalidations: 0,
+        }
+    }
+}
+
+impl O1BlasTable {
+    fn lookup_raw<T>(
+        &mut self,
+        dest: u64,
+        hdr: [u32; 6],
+        cur_global_gen: u64,
+        cur_geoms: &[[u32; 14]],
+        cur_omm_on: bool,
+        cur_omm_sig: impl FnOnce(&O1BlasEntry) -> u64,
+        validate_extra: impl FnOnce(&O1BlasEntry) -> Option<T>,
+    ) -> (O1BlasVerdict, Option<(O1BlasEntry, T)>) {
+        let hdr_descs = u64::from(hdr[4]) | (u64::from(hdr[5]) << 32);
+        let idx = o1_blas_slot(dest, hdr_descs);
+        let Some(ref entry) = self.slots[idx] else {
+            self.misses += 1;
+            return (O1BlasVerdict::Miss, None);
+        };
+        let omm_sig = if cur_omm_on && entry.omm_enabled {
+            cur_omm_sig(entry)
+        } else {
+            0
+        };
+        let verdict = o1_blas_validate_entry(
+            entry.global_gen,
+            cur_global_gen,
+            entry.dest,
+            dest,
+            entry.header,
+            hdr,
+            &entry.raw_geoms,
+            cur_geoms,
+            entry.omm_enabled,
+            cur_omm_on,
+            entry.omm_flags_sig,
+            omm_sig,
+        );
+        match verdict {
+            O1BlasVerdict::Hit => {
+                if let Some(extra) = validate_extra(entry) {
+                    self.hits += 1;
+                    (O1BlasVerdict::Hit, Some((entry.clone(), extra)))
+                } else {
+                    self.slots[idx] = None;
+                    self.invalidations += 1;
+                    (O1BlasVerdict::Invalidated, None)
+                }
+            }
+            O1BlasVerdict::Miss => {
+                self.misses += 1;
+                (O1BlasVerdict::Miss, None)
+            }
+            O1BlasVerdict::Invalidated => {
+                self.slots[idx] = None;
+                self.invalidations += 1;
+                (O1BlasVerdict::Invalidated, None)
+            }
+        }
+    }
+
+    fn store(&mut self, entry: O1BlasEntry) {
+        let hdr_descs = u64::from(entry.header[4]) | (u64::from(entry.header[5]) << 32);
+        let idx = o1_blas_slot(entry.dest, hdr_descs);
+        O1_BLAS_SLOT_STAMPS[idx].store(entry.geom_gen, Ordering::Release);
+        self.slots[idx] = Some(entry);
+    }
+}
+
+thread_local! {
+    static O1_BLAS_TLS: std::cell::RefCell<O1BlasTable> =
+        std::cell::RefCell::new(O1BlasTable::default());
+}
+
+fn o1_blas_lookup_live(
+    dest: u64,
+    hdr: [u32; 6],
+    omm_bake: bool,
+    last_committed: &mut (u64, u64),
+    raw_geoms: &mut Vec<[u32; 14]>,
+    pre_geom_len: Option<usize>,
+    copies_out: &mut CopyBatch,
+) -> Option<Job> {
+    let h = header_words(hdr).ok()?;
+    if h.top || h.count == 0 {
+        return None;
+    }
+    let gn = match pre_geom_len {
+        Some(len) => len,
+        None => {
+            let n = committed_array_cap_cached(h.descs, h.count, 56, last_committed);
+            if n == 0 {
+                return None;
+            }
+            if raw_geoms.len() < n {
+                raw_geoms.resize(n, [0u32; 14]);
+            }
+            // SAFETY: initialized `[u32; 14]` buffer of `n * 56` bytes.
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(raw_geoms.as_mut_ptr().cast::<u8>(), n * 56)
+            };
+            if h.descs == 0 || !crate::host::read_title_known(h.descs as *const u8, bytes) {
+                return None;
+            }
+            n
+        }
+    };
+    let cur_gen = O1_BLAS_GLOBAL_GEN.load(Ordering::Acquire);
+    let cur_slice = &raw_geoms[..gn];
+    let (verdict, hit) = O1_BLAS_TLS.with_borrow_mut(|tbl| {
+        tbl.lookup_raw(
+            dest,
+            hdr,
+            cur_gen,
+            cur_slice,
+            omm_bake,
+            |e| o1_blas_omm_flags_sig(dest, &e.omm_geoms),
+            |e| {
+                // Verify live transform bytes if any geometry references a transform VA.
+                for &(_, xform_va, ref cached_w) in &e.transforms {
+                    if read::<[u32; 12]>(xform_va)? != *cached_w {
+                        return None;
+                    }
+                }
+                // Upgrade all weak shadow references before mutating `copies_out`.
+                let mut upgraded = Vec::with_capacity(e.shadows.len());
+                for sref in &e.shadows {
+                    upgraded.push((sref.shadow.upgrade()?, sref.at, sref.len, sref.only_held));
+                }
+                Some(upgraded)
+            },
+        )
+    });
+    match verdict {
+        O1BlasVerdict::Hit => O1_BLAS_HITS.fetch_add(1, Ordering::Relaxed),
+        O1BlasVerdict::Miss => O1_BLAS_MISSES.fetch_add(1, Ordering::Relaxed),
+        O1BlasVerdict::Invalidated => O1_BLAS_INVALIDATIONS.fetch_add(1, Ordering::Relaxed),
+    };
+    let (entry, upgraded) = hit?;
+    for (shadow, at, len, only_held) in upgraded {
+        let held_idx = copies_out.intern(shadow);
+        copies_out.record(held_idx, only_held, at, len);
+    }
+    let mut geometries = OneOrMany::with_capacity(entry.geometries.len());
+    for g in entry.geometries {
+        geometries.push(g);
+    }
+    let mut buf_bases = OneOrMany::with_capacity(entry.buf_bases.len());
+    for b in entry.buf_bases {
+        buf_bases.push(b);
+    }
+    let mut positions = OneOrMany::with_capacity(entry.positions.len());
+    for p in entry.positions {
+        positions.push(p);
+    }
+    Some(Job {
+        dest,
+        top: false,
+        flags: entry.flags,
+        count: entry.count,
+        geometries,
+        buf_bases,
+        omm_geoms: entry.omm_geoms,
+        positions,
+        transforms: entry.transforms,
+        info: entry.info,
+        geom_sig: entry.geom_sig,
+        ..Default::default()
+    })
+}
+
+fn o1_blas_store_live(
+    dest: u64,
+    hdr: [u32; 6],
+    omm_bake: bool,
+    raw_geoms: &[[u32; 14]],
+    job: &Job,
+    copies: &CopyBatch,
+) {
+    let gn = job.geometries.len();
+    if gn == 0 || gn > raw_geoms.len() {
+        return;
+    }
+    let cur_gen = O1_BLAS_GLOBAL_GEN.load(Ordering::Acquire);
+    let mut shadows = Vec::with_capacity(copies.ranges.len() + copies.only_held.len());
+    for &(idx, at, len) in &copies.only_held {
+        shadows.push(O1BlasShadowRef {
+            shadow: Arc::downgrade(&copies.held[idx as usize]),
+            at,
+            len,
+            only_held: true,
+        });
+    }
+    for &(idx, at, len) in &copies.ranges {
+        shadows.push(O1BlasShadowRef {
+            shadow: Arc::downgrade(&copies.held[idx as usize]),
+            at,
+            len,
+            only_held: false,
+        });
+    }
+    let omm_flags_sig = if omm_bake {
+        o1_blas_omm_flags_sig(dest, &job.omm_geoms)
+    } else {
+        0
+    };
+    let entry = O1BlasEntry {
+        global_gen: cur_gen,
+        geom_gen: job.geom_sig ^ cur_gen,
+        dest,
+        header: hdr,
+        raw_geoms: raw_geoms[..gn].to_vec(),
+        omm_enabled: omm_bake,
+        omm_flags_sig,
+        omm_geoms: job.omm_geoms.clone(),
+        geometries: job.geometries.iter().copied().collect(),
+        buf_bases: job.buf_bases.iter().copied().collect(),
+        positions: job.positions.iter().copied().collect(),
+        transforms: job.transforms.clone(),
+        geom_sig: job.geom_sig,
+        info: job.info,
+        flags: job.flags,
+        count: job.count,
+        shadows,
+    };
+    O1_BLAS_TLS.with_borrow_mut(|tbl| tbl.store(entry));
+}
+
+fn o1_blas_telemetry() -> Option<String> {
+    if !o1_blas_table_enabled() {
+        return None;
+    }
+    let hits = O1_BLAS_HITS.load(Ordering::Relaxed);
+    let misses = O1_BLAS_MISSES.load(Ordering::Relaxed);
+    let inv = O1_BLAS_INVALIDATIONS.load(Ordering::Relaxed);
+    Some(format!("hits={hits} misses={misses} invalidations={inv}"))
+}
+
+// ---------------------------------------------------------------------------
+// `RtLoopDispatchBatcher` (`LARP_RT_BATCH_LOOPS=0|1`): coalesces consecutive
+// identical-PSO compute dispatches in `loop1` (decode/positions) and `loop5`
+// (triangles/instances), eliding redundant UAV barriers across non-overlapping
+// output byte ranges and emitting a single combined Enhanced barrier per phase.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatchedRange {
+    start: u64,
+    end: u64,
+}
+
+impl BatchedRange {
+    #[inline]
+    fn overlaps(self, other: Self) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+}
+
+#[derive(Default)]
+struct RtLoopDispatchBatcher {
+    active_pso: u64,
+    in_phase: bool,
+    active_stage: u8,
+    phase_dispatches: u32,
+    written_ranges: Vec<BatchedRange>,
+    pub(crate) loop1_batched: u64,
+    pub(crate) loop5_batched: u64,
+    pub(crate) barriers_elided: u64,
+}
+
+impl RtLoopDispatchBatcher {
+    /// Records one compute dispatch with `pso_id` writing `[out_start, out_start + out_len)`.
+    /// Returns `true` if a UAV barrier is REQUIRED before executing this dispatch (due to
+    /// PSO switch or overlapping write hazard), or `false` if the dispatch safely coalesces
+    /// into the active identical-PSO phase with its barrier elided.
+    fn submit(&mut self, pso_id: u64, stage: u8, out_start: u64, out_len: u64) -> bool {
+        let range = BatchedRange {
+            start: out_start,
+            end: out_start.saturating_add(out_len.max(1)),
+        };
+        let overlap = self.written_ranges.iter().any(|r| r.overlaps(range));
+        let pso_switch = self.in_phase && self.active_pso != pso_id;
+        let need_barrier = !self.in_phase || pso_switch || overlap;
+        if need_barrier {
+            if self.in_phase {
+                self.flush();
+            }
+            self.active_pso = pso_id;
+            self.active_stage = stage;
+            self.in_phase = true;
+            self.phase_dispatches = 1;
+            self.written_ranges.clear();
+            self.written_ranges.push(range);
+        } else {
+            self.phase_dispatches = self.phase_dispatches.saturating_add(1);
+            self.barriers_elided = self.barriers_elided.saturating_add(1);
+            self.written_ranges.push(range);
+            match stage {
+                RT_STAGE_LOOP1 => self.loop1_batched = self.loop1_batched.saturating_add(1),
+                RT_STAGE_LOOP5 => self.loop5_batched = self.loop5_batched.saturating_add(1),
+                _ => {}
+            }
+        }
+        need_barrier
+    }
+
+    fn flush(&mut self) {
+        self.in_phase = false;
+        self.phase_dispatches = 0;
+        self.written_ranges.clear();
+    }
+
+    fn commit_counters(&mut self) {
+        if self.loop1_batched != 0 {
+            RT_LOOP1_BATCHED.fetch_add(self.loop1_batched, Ordering::Relaxed);
+            self.loop1_batched = 0;
+        }
+        if self.loop5_batched != 0 {
+            RT_LOOP5_BATCHED.fetch_add(self.loop5_batched, Ordering::Relaxed);
+            self.loop5_batched = 0;
+        }
+        if self.barriers_elided != 0 {
+            RT_BARRIERS_ELIDED.fetch_add(self.barriers_elided, Ordering::Relaxed);
+            self.barriers_elided = 0;
+        }
+    }
+}
+
+#[inline]
+fn rt_loop_stage_or(default_stage: u8) -> u8 {
+    let cur = ACTIVE_BUILD_B_STAGE.load(Ordering::Relaxed);
+    if cur == RT_STAGE_LOOP1 || cur == RT_STAGE_LOOP5 {
+        cur
+    } else {
+        default_stage
+    }
+}
+
+fn batch_loops_telemetry() -> Option<String> {
+    if !rt_batch_loops_enabled() {
+        return None;
+    }
+    let l1 = RT_LOOP1_BATCHED.load(Ordering::Relaxed);
+    let l5 = RT_LOOP5_BATCHED.load(Ordering::Relaxed);
+    let el = RT_BARRIERS_ELIDED.load(Ordering::Relaxed);
+    Some(format!("rt_loop1_batched={l1} rt_loop5_batched={l5} barriers_elided={el}"))
+}
+
 fn maybe_log_p78_rt_prof() {
     if !p78_prof_enabled() {
         return;
@@ -10387,6 +10969,12 @@ fn maybe_log_p78_rt_prof() {
     if bc == 0 || !bc.is_multiple_of(2400) {
         return;
     }
+    let o1_hits = O1_BLAS_HITS.load(Ordering::Relaxed);
+    let o1_misses = O1_BLAS_MISSES.load(Ordering::Relaxed);
+    let o1_inv = O1_BLAS_INVALIDATIONS.load(Ordering::Relaxed);
+    let l1_bat = RT_LOOP1_BATCHED.load(Ordering::Relaxed);
+    let l5_bat = RT_LOOP5_BATCHED.load(Ordering::Relaxed);
+    let b_elid = RT_BARRIERS_ELIDED.load(Ordering::Relaxed);
     let prep = P78_RT_PROF.built_prep_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let jfh = P78_RT_PROF.job_hdr_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let jfhc = P78_RT_PROF.job_hdr_calls.load(Ordering::Relaxed);
@@ -10430,6 +11018,8 @@ fn maybe_log_p78_rt_prof() {
         w_rehyd = format_args!("{}/{:.1}ms", w_c(WAIT_REHYD), w_ms(WAIT_REHYD)),
         w_copy = format_args!("{}/{:.1}ms", w_c(WAIT_COPY), w_ms(WAIT_COPY)),
         w_other = format_args!("{}/{:.1}ms", w_c(WAIT_OTHER), w_ms(WAIT_OTHER)),
+        o1_blas = format_args!("{o1_hits}/{o1_misses}/{o1_inv}"),
+        batch_loops = format_args!("l1={l1_bat} l5={l5_bat} elided={b_elid}"),
         "p78 rt breakdown (LARP_P78_PROFILE=1)"
     );
 }
@@ -11841,7 +12431,7 @@ fn record_inner(
 
 /// Re-decodes a single job's packed indices into a fresh transient buffer outside
 /// `MAP` when its cached update source changed between snapshot and recording (`#6887`).
-fn redecode_job_indices(ready: &Ready, l: &HostList, job: &mut Job, enhanced_io: bool) -> bool {
+fn redecode_job_indices(ready: &Ready, l: &HostList, job: &mut Job, _enhanced_io: bool) -> bool {
     let bytes = job.index_len();
     if bytes == 0 {
         return true;
@@ -11849,14 +12439,24 @@ fn redecode_job_indices(ready: &Ready, l: &HostList, job: &mut Job, enhanced_io:
     let Some((out, mut recycle, init_state)) = take_transient_rt_io(bytes, "ray tracing redecoded indices") else {
         return false;
     };
-    if !enhanced_io && init_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+    if init_state != D3D12_RESOURCE_STATE_COMMON && init_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
         // SAFETY: open list; recycled buffer was left in `init_state`.
         unsafe {
-            l.list.ResourceBarrier(&[transition(
-                &out,
-                init_state,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
+            rt_buffer_barriers(
+                l,
+                &[RawBufferBarrier::new(
+                    &out,
+                    [
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                            | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    ],
+                    [
+                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    ],
+                )],
+            );
         }
         recycle.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     }
@@ -11899,29 +12499,20 @@ fn redecode_job_indices(ready: &Ready, l: &HostList, job: &mut Job, enhanced_io:
     if dispatched {
         // SAFETY: open list; `out` transitions from UAV to SRV before AS build reads it.
         unsafe {
-            if enhanced_io {
-                rt_buffer_barriers(
-                    l,
-                    &[RawBufferBarrier::new(
-                        &out,
-                        [
-                            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                        ],
-                        [
-                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                        ],
-                    )],
-                );
-            } else {
-                l.list.ResourceBarrier(&[transition(
+            rt_buffer_barriers(
+                l,
+                &[RawBufferBarrier::new(
                     &out,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                )]);
-                recycle.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            }
+                    [
+                        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                    ],
+                    [
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                    ],
+                )],
+            );
         }
     }
     l.keep(&out);
@@ -12141,14 +12732,28 @@ fn record_jobs(
             if !sc.slab_res.is_empty() {
                 // SAFETY: open list; decode slabs start every list in COMMON and transition to
                 // NON_PIXEL_SHADER_RESOURCE after first read or populate on this list.
-                emit_resource_barriers(l, sc.slab_res.len(), |idx| {
+                emit_buffer_barriers(l, sc.slab_res.len(), |idx| {
                     let r = &sc.slab_res[idx];
-                    let before = if l.first(slab_key(r)) {
-                        D3D12_RESOURCE_STATE_COMMON
+                    if l.first(slab_key(r)) {
+                        RawBufferBarrier::new(
+                            r,
+                            [D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                            [D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
+                        )
                     } else {
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                    };
-                    transition(r, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                        RawBufferBarrier::new(
+                            r,
+                            [
+                                D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                                    | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            ],
+                            [
+                                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            ],
+                        )
+                    }
                 });
                 l.note_rt_write();
                 if compute
@@ -12216,11 +12821,18 @@ fn record_jobs(
                     }
                 }
                 // SAFETY: open list; decode slabs are in UNORDERED_ACCESS.
-                emit_resource_barriers(l, sc.slab_res.len(), |idx| {
-                    transition(
+                emit_buffer_barriers(l, sc.slab_res.len(), |idx| {
+                    RawBufferBarrier::new(
                         &sc.slab_res[idx],
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        [
+                            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                                | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        ],
+                        [
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                        ],
                     )
                 });
                 sc.slab_ptrs.clear();
@@ -12259,17 +12871,29 @@ fn record_jobs(
     };
     let mut offsets = sc.decode_offsets.iter().copied();
     let enhanced_io = enhanced_barriers();
+    let batch_loops_on = rt_batch_loops_enabled();
+    let mut loop_batcher = RtLoopDispatchBatcher::default();
     if decoded > 0
         && let Some((out, mut recycle, init_state)) = take_transient_rt_io(decoded, "ray tracing decoded inputs")
     {
-        if !enhanced_io && init_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+        if init_state != D3D12_RESOURCE_STATE_COMMON && init_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
             // SAFETY: open list; recycled buffer was left in `init_state` on previous use.
             unsafe {
-                l.list.ResourceBarrier(&[transition(
-                    &out,
-                    init_state,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                )]);
+                rt_buffer_barriers(
+                    l,
+                    &[RawBufferBarrier::new(
+                        &out,
+                        [
+                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                                | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        ],
+                        [
+                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        ],
+                    )],
+                );
             }
             recycle.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         }
@@ -12388,6 +13012,26 @@ fn record_jobs(
                         ready.decode.bind(l);
                         decode_bound = true;
                     }
+                    if batch_loops_on {
+                        let stage = rt_loop_stage_or(RT_STAGE_LOOP1);
+                        let out_len = decoded_indices(triangles);
+                        if loop_batcher.submit(0xDEC0_DE01, stage, base + at, out_len)
+                            && loop_batcher.phase_dispatches == 1
+                            && loop_batcher.barriers_elided > 0
+                        {
+                            // SAFETY: open list; overlapping output range inside decode loop.
+                            unsafe {
+                                rt_buffer_barriers(
+                                    l,
+                                    &[RawBufferBarrier::new(
+                                        &out,
+                                        [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                                        [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
+                                    )],
+                                );
+                            }
+                        }
+                    }
                     // SAFETY: an open list, live buffers (the copy is held by the list).
                     l.mark_gpu_work();
                     unsafe {
@@ -12425,6 +13069,26 @@ fn record_jobs(
                             bases.0 = base;
                         }
                         continue;
+                    }
+                    if batch_loops_on {
+                        let stage = rt_loop_stage_or(RT_STAGE_LOOP1);
+                        let out_len = u64::from(vertices) * 12;
+                        if loop_batcher.submit(0xF051_7102, stage, base + at, out_len)
+                            && loop_batcher.phase_dispatches == 1
+                            && loop_batcher.barriers_elided > 0
+                        {
+                            // SAFETY: open list; overlapping output range inside positions loop.
+                            unsafe {
+                                rt_buffer_barriers(
+                                    l,
+                                    &[RawBufferBarrier::new(
+                                        &out,
+                                        [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                                        [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
+                                    )],
+                                );
+                            }
+                        }
                     }
                     // SAFETY: an open list, live buffers (the copy is held by the list).
                     unsafe {
@@ -12494,13 +13158,20 @@ fn record_jobs(
         if let Some(snap) = job.scene_snapshot.take()
             && (!write_array || enhanced_io)
         {
+            if scene_graph::p78_retained_soa_enabled()
+                || scene_graph::upstream_soa_enabled()
+                || scene_graph::soa_verify_enabled()
+            {
+                let _zone = larp_tracy::zone!("rt::p78_retained_soa");
+                scene_graph::p78_retained_soa_sync_and_verify(snap.as_slice());
+            }
             let live = cached_live.get_or_insert_with(live);
             let (holds, ranges) = live.holds_for(job.referenced_blas.as_deref());
             // V6-E4 Phase 2 opt-in (`LARP_RT_GPU_CULL=1` or `LARP_RT_UPSTREAM_SOA=1`, default OFF):
             // dirty-range VRAM SoA arena upload + `culler.hlsl` compute dispatch.
             if scene_graph::gpu_cull_enabled()
                 && let Some(culler) = host().and_then(|h| culler_pass(&h.device))
-                && let Some((out, mut recycle, init_state)) =
+                && let Some((out, recycle, init_state)) =
                     take_transient_rt_io(u64::from(job.count) * 64, "ray tracing soa culler out")
             {
                 let mut scratch_info: Option<(ID3D12Resource, u64)> = None;
@@ -12534,38 +13205,16 @@ fn record_jobs(
                     l.mark_gpu_work();
                     let arena_first = prep.arena_legacy_state == D3D12_RESOURCE_STATE_COMMON;
                     let counters_first = prep.counters_legacy_state == D3D12_RESOURCE_STATE_COMMON;
-                    // SAFETY: open list; `prep.arena`, `prep.counters`, `scratch_buf`, and `out`
-                    // remain alive for the command list lifetime.
+                    // SAFETY: open list (`HostList::list7` is always present); `prep.arena`,
+                    // `prep.counters`, `scratch_buf`, and `out` remain alive for the command list lifetime.
                     unsafe {
-                        if enhanced_io {
-                            let mut pre = [RawBufferBarrier::ZERO; 2];
-                            let mut n = 0usize;
-                            if prep.arena_uploaded {
-                                pre[n] = RawBufferBarrier::new(
-                                    &prep.arena,
-                                    [
-                                        if arena_first {
-                                            D3D12_BARRIER_SYNC_NONE
-                                        } else {
-                                            D3D12_BARRIER_SYNC_COMPUTE_SHADING
-                                        },
-                                        D3D12_BARRIER_SYNC_COPY,
-                                    ],
-                                    [
-                                        if arena_first {
-                                            D3D12_BARRIER_ACCESS_NO_ACCESS
-                                        } else {
-                                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                                        },
-                                        D3D12_BARRIER_ACCESS_COPY_DEST,
-                                    ],
-                                );
-                                n += 1;
-                            }
+                        let mut pre = [RawBufferBarrier::ZERO; 2];
+                        let mut n = 0usize;
+                        if prep.arena_uploaded {
                             pre[n] = RawBufferBarrier::new(
-                                &prep.counters,
+                                &prep.arena,
                                 [
-                                    if counters_first {
+                                    if arena_first {
                                         D3D12_BARRIER_SYNC_NONE
                                     } else {
                                         D3D12_BARRIER_SYNC_COMPUTE_SHADING
@@ -12573,44 +13222,38 @@ fn record_jobs(
                                     D3D12_BARRIER_SYNC_COPY,
                                 ],
                                 [
-                                    if counters_first {
+                                    if arena_first {
                                         D3D12_BARRIER_ACCESS_NO_ACCESS
                                     } else {
-                                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE
                                     },
                                     D3D12_BARRIER_ACCESS_COPY_DEST,
                                 ],
                             );
                             n += 1;
-                            rt_buffer_barriers(l, &pre[..n]);
-                        } else {
-                            let mut pre = Vec::with_capacity(3);
-                            if prep.arena_uploaded && prep.arena_legacy_state != D3D12_RESOURCE_STATE_COPY_DEST {
-                                pre.push(transition(
-                                    &prep.arena,
-                                    prep.arena_legacy_state,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
-                                ));
-                            }
-                            if prep.counters_legacy_state != D3D12_RESOURCE_STATE_COPY_DEST {
-                                pre.push(transition(
-                                    &prep.counters,
-                                    prep.counters_legacy_state,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
-                                ));
-                            }
-                            if init_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
-                                pre.push(transition(
-                                    &out,
-                                    init_state,
-                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                ));
-                                recycle.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                            }
-                            if !pre.is_empty() {
-                                l.list.ResourceBarrier(&pre);
-                            }
                         }
+                        pre[n] = RawBufferBarrier::new(
+                            &prep.counters,
+                            [
+                                if counters_first {
+                                    D3D12_BARRIER_SYNC_NONE
+                                } else {
+                                    D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                                },
+                                D3D12_BARRIER_SYNC_COPY,
+                            ],
+                            [
+                                if counters_first {
+                                    D3D12_BARRIER_ACCESS_NO_ACCESS
+                                } else {
+                                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                },
+                                D3D12_BARRIER_ACCESS_COPY_DEST,
+                            ],
+                        );
+                        n += 1;
+                        let _ = init_state;
+                        rt_buffer_barriers(l, &pre[..n]);
 
                         if prep.arena_uploaded {
                             for cmd in &prep.copy_cmds {
@@ -12626,60 +13269,39 @@ fn record_jobs(
                         // Zero `[emitted, missed, culled, overflow]` from scratch bytes 0..16.
                         l.list.CopyBufferRegion(&prep.counters, 0, &scratch_buf, scratch_off, 16);
 
-                        if enhanced_io {
-                            let mut post = [RawBufferBarrier::ZERO; 2];
-                            let mut n = 0usize;
-                            if prep.arena_uploaded {
-                                post[n] = RawBufferBarrier::new(
-                                    &prep.arena,
-                                    [D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
-                                    [
-                                        D3D12_BARRIER_ACCESS_COPY_DEST,
-                                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                                    ],
-                                );
-                                n += 1;
-                            } else if arena_first {
-                                post[n] = RawBufferBarrier::new(
-                                    &prep.arena,
-                                    [D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
-                                    [
-                                        D3D12_BARRIER_ACCESS_NO_ACCESS,
-                                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                                    ],
-                                );
-                                n += 1;
-                            }
+                        let mut post = [RawBufferBarrier::ZERO; 2];
+                        let mut n = 0usize;
+                        if prep.arena_uploaded {
                             post[n] = RawBufferBarrier::new(
-                                &prep.counters,
+                                &prep.arena,
                                 [D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
                                 [
                                     D3D12_BARRIER_ACCESS_COPY_DEST,
-                                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
                                 ],
                             );
                             n += 1;
-                            rt_buffer_barriers(l, &post[..n]);
-                        } else {
-                            let mut post = Vec::with_capacity(2);
-                            if prep.arena_uploaded || arena_first {
-                                post.push(transition(
-                                    &prep.arena,
-                                    if prep.arena_uploaded {
-                                        D3D12_RESOURCE_STATE_COPY_DEST
-                                    } else {
-                                        prep.arena_legacy_state
-                                    },
-                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                ));
-                            }
-                            post.push(transition(
-                                &prep.counters,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            ));
-                            l.list.ResourceBarrier(&post);
+                        } else if arena_first {
+                            post[n] = RawBufferBarrier::new(
+                                &prep.arena,
+                                [D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                                [
+                                    D3D12_BARRIER_ACCESS_NO_ACCESS,
+                                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                                ],
+                            );
+                            n += 1;
                         }
+                        post[n] = RawBufferBarrier::new(
+                            &prep.counters,
+                            [D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                            [
+                                D3D12_BARRIER_ACCESS_COPY_DEST,
+                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            ],
+                        );
+                        n += 1;
+                        rt_buffer_barriers(l, &post[..n]);
 
                         culler.bind(l);
                         let cb = prep.constants.as_dwords();
@@ -12702,26 +13324,23 @@ fn record_jobs(
                         l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
 
                         if let Some(ref arr) = array {
-                            if !pool_barriered || seen_arrays.contains(&arr.at) {
-                                if enhanced_io {
-                                    rt_buffer_barriers(
-                                        l,
-                                        &[RawBufferBarrier::new(
-                                            &ready.copies._pool,
-                                            [
-                                                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                                                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                                            ],
-                                            [
-                                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                                                D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                                                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                                            ],
-                                        )],
-                                    );
-                                } else {
-                                    l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
-                                }
+                            let need_pool_barrier = !pool_barriered || seen_arrays.contains(&arr.at);
+                            if need_pool_barrier {
+                                rt_buffer_barriers(
+                                    l,
+                                    &[RawBufferBarrier::new(
+                                        &ready.copies._pool,
+                                        [
+                                            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                        ],
+                                        [
+                                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                                                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                        ],
+                                    )],
+                                );
                                 pool_barriered = true;
                             }
                             seen_arrays.push(arr.at);
@@ -12872,14 +13491,24 @@ fn record_jobs(
             unsafe { std::ptr::copy_nonoverlapping(hoffsets.as_ptr().cast::<u8>(), data, hoffsets.len() * 4) };
             (tg, og, mask)
         };
-        if !enhanced_io && init_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+        if init_state != D3D12_RESOURCE_STATE_COMMON && init_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
             // SAFETY: open list; recycled buffer was left in `init_state` on previous use.
             unsafe {
-                l.list.ResourceBarrier(&[transition(
-                    &out,
-                    init_state,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                )]);
+                rt_buffer_barriers(
+                    l,
+                    &[RawBufferBarrier::new(
+                        &out,
+                        [
+                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                                | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        ],
+                        [
+                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        ],
+                    )],
+                );
             }
             recycle.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         }
@@ -12916,26 +13545,28 @@ fn record_jobs(
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: barrier once before the
-            // batch (or if the exact same array offset is rewritten in this call)
+            // batch (or if the same array range is rewritten in this call)
             // so distinct TLAS instance passes can overlap on the GPU.
             if let Some(ref arr) = array {
-                if !pool_barriered || seen_arrays.contains(&arr.at) {
-                    if enhanced_io {
-                        rt_buffer_barriers(
-                            l,
-                            &[RawBufferBarrier::new(
-                                &ready.copies._pool,
-                                [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
-                                [
-                                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                                        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                                ],
-                            )],
-                        );
-                    } else {
-                        l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
-                    }
+                let need_barrier = if batch_loops_on {
+                    let stage = rt_loop_stage_or(RT_STAGE_LOOP5);
+                    loop_batcher.submit(0x1457_A005, stage, arr.at, u64::from(job.count) * 4)
+                } else {
+                    !pool_barriered || seen_arrays.contains(&arr.at)
+                };
+                if need_barrier {
+                    rt_buffer_barriers(
+                        l,
+                        &[RawBufferBarrier::new(
+                            &ready.copies._pool,
+                            [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                            [
+                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            ],
+                        )],
+                    );
                     pool_barriered = true;
                 }
                 seen_arrays.push(arr.at);
@@ -12965,7 +13596,11 @@ fn record_jobs(
         } else {
             D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
         };
-        if enhanced_io {
+        if batch_loops_on {
+            loop_batcher.flush();
+            loop_batcher.commit_counters();
+        }
+        if true {
             let pool_after_sync = rt_shading_sync(l.alloc_kind() == crate::allocators::COMPUTE, true);
             let total = sc.written.len() + usize::from(had_gpu_instances) + usize::from(need_pool_barrier);
             let push_all = |push: &mut dyn FnMut(RawBufferBarrier)| {
@@ -13032,20 +13667,6 @@ fn record_jobs(
                 // SAFETY: an open list; all transient IO buffers stay alive via `l.keep`/`l.hold`.
                 unsafe { rt_buffer_barriers(l, &buf_barriers) };
             }
-        } else if !sc.written.is_empty() {
-            let mut barriers =
-                Vec::with_capacity(sc.written.len() + usize::from(had_gpu_instances) + usize::from(need_pool_barrier));
-            if had_gpu_instances {
-                barriers.push(uav_barrier_for(&ready.counts));
-            }
-            if need_pool_barrier {
-                barriers.push(uav_barrier_for(&ready.copies._pool));
-            }
-            barriers.extend(sc.written.iter().map(|(w, _)| {
-                transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-            }));
-            // SAFETY: an open list, live buffers in unordered access.
-            unsafe { l.list.ResourceBarrier(&barriers) };
         }
         if sc.written.len() == 1 {
             let (w, mut r) = sc.written.pop().expect("len == 1");
@@ -13921,56 +14542,34 @@ fn record_jobs(
     // post-write barrier or deferred it to `rtpar` (settled/range-checked above);
     // on rehydrate graphics lists, skip the `_pool` UAV barrier if `rt_prepare` or
     // `rt_settle` just emitted the global `COMPUTE_SHADING / UAV` barrier.
-    let mut legacy_before: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    let mut enh_before: Vec<RawBufferBarrier> = Vec::new();
     let mut need_uav_before = false;
     let mut need_pool_uav_before = false;
     if !overlap {
         if !all_rehydrate && !compute {
-            if enhanced {
-                const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
-                        | D3D12_BARRIER_SYNC_RAYTRACING.0
-                        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
+            const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                    | D3D12_BARRIER_SYNC_RAYTRACING.0
+                    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
+            );
+            // SAFETY: an open list; orders compute + SER DispatchRays + earlier RT builds without stalling graphics.
+            unsafe {
+                rt_global_barrier(
+                    l,
+                    [SYNC, SYNC],
+                    [
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                    ],
                 );
-                // SAFETY: an open list; orders compute + SER DispatchRays + earlier RT builds without stalling graphics.
-                unsafe {
-                    rt_global_barrier(
-                        l,
-                        [SYNC, SYNC],
-                        [
-                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
-                                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
-                                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-                        ],
-                    );
-                }
-            } else {
-                need_uav_before = true;
             }
         } else if !sc.writes.is_empty() && !compute && !settled {
-            if enhanced {
-                // SAFETY: an open list; `_pool` lives for `ready` (`'static`) and orders prior
-                // compute / DispatchRays accesses to the position pool before `write_copies` without a legacy UAV barrier.
-                unsafe {
-                    rt_buffer_barriers(
-                        l,
-                        &[RawBufferBarrier::new(
-                            &ready.copies._pool,
-                            [
-                                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING,
-                                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                            ],
-                            [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
-                        )],
-                    );
-                }
-            } else {
-                need_pool_uav_before = true;
-            }
+            need_pool_uav_before = true;
         }
     }
     if parallel.is_none() && !sc.post_bufs.is_empty() {
@@ -13979,23 +14578,35 @@ fn record_jobs(
         });
         for (idx, (p, _)) in sc.post_bufs.iter().enumerate() {
             if card_copied[idx] && l.first((p.resource.as_raw() as usize) ^ 0x5057_0000) {
-                legacy_before.push(transition(
+                enh_before.push(RawBufferBarrier::new(
                     &p.resource,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    [
+                        D3D12_BARRIER_SYNC_NONE,
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                    ],
+                    [
+                        D3D12_BARRIER_ACCESS_NO_ACCESS,
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    ],
                 ));
             }
         }
     }
-    if need_uav_before {
-        legacy_before.push(uav_barrier());
-    } else if need_pool_uav_before {
-        legacy_before.push(uav_barrier_for(&ready.copies._pool));
+    if need_pool_uav_before {
+        enh_before.push(RawBufferBarrier::new(
+            &ready.copies._pool,
+            [
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            ],
+            [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
+        ));
     }
-    if !legacy_before.is_empty() {
-        // SAFETY: `legacy_before` holds initialized barriers on an open list.
-        unsafe { l4.ResourceBarrier(&legacy_before) };
+    if !enh_before.is_empty() {
+        // SAFETY: `enh_before` holds initialized Enhanced buffer barriers on an open list.
+        unsafe { rt_buffer_barriers(l, &enh_before) };
     }
+    let _ = &mut need_uav_before;
     l.note_rt_write();
     if compute
         && let Some(dl) = defer_list
@@ -14012,7 +14623,22 @@ fn record_jobs(
         if barrier_after_copies() {
             // SAFETY: open list; discrete NVIDIA under Wine requires position copies
             // to finish before BuildRaytracingAccelerationStructure (`#6204`).
-            unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+            unsafe {
+                rt_global_barrier(
+                    l,
+                    [
+                        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                            | D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                            | D3D12_BARRIER_SYNC_RAYTRACING,
+                    ],
+                    [
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    ],
+                );
+            }
         }
     }
     // Gate per-build zone splitting behind `cardzones::on()` (single relaxed byte load when off)
@@ -14088,112 +14714,80 @@ fn record_jobs(
                             }
                         }
                     }
-                    if enhanced {
-                        const RT_BUILD: D3D12_BARRIER_SYNC =
-                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
-                        const RT_W: D3D12_BARRIER_ACCESS =
-                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
-                        const RT_RW: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
-                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
-                                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
-                        );
-                        const UAV: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
-                        if need_dest {
-                            if scoped
-                                && !target_res.is_empty()
-                                && (!need_scratch || (scratch.is_some() && !has_title_scratch))
-                            {
-                                let total = target_res.len() + usize::from(need_scratch);
-                                if total <= 8 {
-                                    let mut stack = [std::mem::MaybeUninit::<RawBufferBarrier>::uninit(); 8];
-                                    let mut n = 0usize;
-                                    for &res_idx in &target_res {
-                                        stack[n].write(RawBufferBarrier::new(
-                                            &built_resources[res_idx as usize],
-                                            [RT_BUILD, RT_BUILD],
-                                            [RT_W, RT_RW],
-                                        ));
-                                        n += 1;
-                                    }
-                                    if need_scratch
-                                        && let Some((scratch_res, _)) = &scratch
-                                    {
-                                        stack[n].write(RawBufferBarrier::new(
-                                            scratch_res,
-                                            [RT_BUILD, RT_BUILD],
-                                            [UAV, UAV],
-                                        ));
-                                        n += 1;
-                                    }
-                                    let slice =
-                                        std::slice::from_raw_parts(stack.as_ptr().cast::<RawBufferBarrier>(), n);
-                                    rt_buffer_barriers(l, slice);
-                                } else {
-                                    let mut buf_barriers: Vec<RawBufferBarrier> = Vec::with_capacity(total);
-                                    for &res_idx in &target_res {
-                                        buf_barriers.push(RawBufferBarrier::new(
-                                            &built_resources[res_idx as usize],
-                                            [RT_BUILD, RT_BUILD],
-                                            [RT_W, RT_RW],
-                                        ));
-                                    }
-                                    if need_scratch
-                                        && let Some((scratch_res, _)) = &scratch
-                                    {
-                                        buf_barriers
-                                            .push(RawBufferBarrier::new(scratch_res, [RT_BUILD, RT_BUILD], [UAV, UAV]));
-                                    }
-                                    rt_buffer_barriers(l, &buf_barriers);
-                                }
-                                did_scoped_dest_barrier = true;
-                            } else {
-                                let acc_before = if need_scratch { RT_W | UAV } else { RT_W };
-                                let acc_after = if need_scratch { RT_RW | UAV } else { RT_RW };
-                                rt_global_barrier(l, [RT_BUILD, RT_BUILD], [acc_before, acc_after]);
-                                did_global_dest_barrier = true;
-                            }
-                        } else if let Some((scratch_res, _)) = &scratch
-                            && !has_title_scratch
+                    const RT_BUILD: D3D12_BARRIER_SYNC =
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+                    const RT_W: D3D12_BARRIER_ACCESS =
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+                    const RT_RW: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+                    );
+                    const UAV: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+                    if need_dest {
+                        if scoped
+                            && !target_res.is_empty()
+                            && (!need_scratch || (scratch.is_some() && !has_title_scratch))
                         {
-                            rt_buffer_barriers(
-                                l,
-                                &[RawBufferBarrier::new(scratch_res, [RT_BUILD, RT_BUILD], [UAV, UAV])],
-                            );
-                        } else {
-                            rt_global_barrier(l, [RT_BUILD, RT_BUILD], [UAV, UAV]);
-                        }
-                    } else if need_dest {
-                        if scoped && !target_res.is_empty() {
-                            let mut barriers: Vec<D3D12_RESOURCE_BARRIER> =
-                                Vec::with_capacity(target_res.len() + 1);
-                            for &res_idx in &target_res {
-                                barriers.push(uav_barrier_for(&built_resources[res_idx as usize]));
-                            }
-                            if need_scratch {
-                                if let Some((scratch_res, _)) = &scratch
-                                    && !has_title_scratch
-                                {
-                                    barriers.push(uav_barrier_for(scratch_res));
-                                    did_scoped_dest_barrier = true;
-                                } else {
-                                    barriers.push(uav_barrier());
-                                    did_global_dest_barrier = true;
+                            let total = target_res.len() + usize::from(need_scratch);
+                            if total <= 8 {
+                                let mut stack = [std::mem::MaybeUninit::<RawBufferBarrier>::uninit(); 8];
+                                let mut n = 0usize;
+                                for &res_idx in &target_res {
+                                    stack[n].write(RawBufferBarrier::new(
+                                        &built_resources[res_idx as usize],
+                                        [RT_BUILD, RT_BUILD],
+                                        [RT_W, RT_RW],
+                                    ));
+                                    n += 1;
                                 }
+                                if need_scratch
+                                    && let Some((scratch_res, _)) = &scratch
+                                {
+                                    stack[n].write(RawBufferBarrier::new(
+                                        scratch_res,
+                                        [RT_BUILD, RT_BUILD],
+                                        [UAV, UAV],
+                                    ));
+                                    n += 1;
+                                }
+                                let slice =
+                                    std::slice::from_raw_parts(stack.as_ptr().cast::<RawBufferBarrier>(), n);
+                                rt_buffer_barriers(l, slice);
                             } else {
-                                did_scoped_dest_barrier = true;
+                                let mut buf_barriers: Vec<RawBufferBarrier> = Vec::with_capacity(total);
+                                for &res_idx in &target_res {
+                                    buf_barriers.push(RawBufferBarrier::new(
+                                        &built_resources[res_idx as usize],
+                                        [RT_BUILD, RT_BUILD],
+                                        [RT_W, RT_RW],
+                                    ));
+                                }
+                                if need_scratch
+                                    && let Some((scratch_res, _)) = &scratch
+                                {
+                                    buf_barriers
+                                        .push(RawBufferBarrier::new(scratch_res, [RT_BUILD, RT_BUILD], [UAV, UAV]));
+                                }
+                                rt_buffer_barriers(l, &buf_barriers);
                             }
-                            l4.ResourceBarrier(&barriers);
+                            did_scoped_dest_barrier = true;
                         } else {
-                            l4.ResourceBarrier(&[uav_barrier()]);
+                            let acc_before = if need_scratch { RT_W | UAV } else { RT_W };
+                            let acc_after = if need_scratch { RT_RW | UAV } else { RT_RW };
+                            rt_global_barrier(l, [RT_BUILD, RT_BUILD], [acc_before, acc_after]);
                             did_global_dest_barrier = true;
                         }
                     } else if let Some((scratch_res, _)) = &scratch
                         && !has_title_scratch
                     {
-                        l4.ResourceBarrier(&[uav_barrier_for(scratch_res)]);
+                        rt_buffer_barriers(
+                            l,
+                            &[RawBufferBarrier::new(scratch_res, [RT_BUILD, RT_BUILD], [UAV, UAV])],
+                        );
                     } else {
-                        l4.ResourceBarrier(&[uav_barrier()]);
+                        rt_global_barrier(l, [RT_BUILD, RT_BUILD], [UAV, UAV]);
                     }
+                    let _ = enhanced;
                 }
                 if did_global_dest_barrier {
                     pending_dest_entries.clear();
@@ -14219,19 +14813,19 @@ fn record_jobs(
                 && desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
                 && (active_has_bottom || has_writes)
             {
-                if enhanced {
-                    const RT_BUILD: D3D12_BARRIER_SYNC =
-                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
-                    const RT_W: D3D12_BARRIER_ACCESS =
-                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
-                    const RT_RW: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
-                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
-                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
-                    );
-                    rt_global_barrier(l, [RT_BUILD | D3D12_BARRIER_SYNC_COMPUTE_SHADING, RT_BUILD], [RT_W | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, RT_RW]);
-                } else {
-                    l4.ResourceBarrier(&[uav_barrier()]);
-                }
+                const RT_BUILD: D3D12_BARRIER_SYNC =
+                    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+                const RT_W: D3D12_BARRIER_ACCESS =
+                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+                const RT_RW: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+                );
+                rt_global_barrier(
+                    l,
+                    [RT_BUILD | D3D12_BARRIER_SYNC_COMPUTE_SHADING, RT_BUILD],
+                    [RT_W | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, RT_RW],
+                );
             }
             if card_zones_on {
                 let is_top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
@@ -14260,7 +14854,7 @@ fn record_jobs(
         if let Some(top) = parallel {
             let syncs = post_build_syncs(post_build_sync(), is_compute_list).map(|s| s.0 as u32);
             crate::barriers::rt_defer(l, &sc.ranges, top, syncs);
-        } else if enhanced {
+        } else {
             let shading = rt_shading_sync(is_compute_list, post_build_sync());
             let as_after = shading
                 | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
@@ -14319,18 +14913,6 @@ fn record_jobs(
                 let mut buf_barriers: Vec<RawBufferBarrier> = Vec::with_capacity(total_barriers);
                 emit_barriers(&mut |b| buf_barriers.push(b));
                 rt_buffer_barriers(l, &buf_barriers);
-            }
-        } else {
-            let mut after: Vec<D3D12_RESOURCE_BARRIER> =
-                Vec::with_capacity(built_resources.len() + usize::from(has_writes));
-            for res in built_resources {
-                after.push(uav_barrier_for(res));
-            }
-            if has_writes {
-                after.push(uav_barrier_for(&ready.copies._pool));
-            }
-            if !after.is_empty() {
-                l4.ResourceBarrier(&after);
             }
         }
     }
@@ -14472,28 +15054,33 @@ fn give_sizes(
             pending_copies.push((pb_idx, slot, dest, copy));
         }
     }
-    let mut written_copies: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
     let mut seen_copies: Vec<*mut core::ffi::c_void> = Vec::new();
     if !pending_copies.is_empty() {
         if held {
             crate::barriers::rt_settle(l);
         }
         let mut transitioned = vec![false; post_bufs.len()];
-        let mut to_copy_src: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        let mut to_copy_src: Vec<RawBufferBarrier> = Vec::new();
         for &(pb_idx, ..) in &pending_copies {
             let idx = pb_idx as usize;
             if !transitioned[idx] {
                 transitioned[idx] = true;
-                to_copy_src.push(transition(
+                to_copy_src.push(RawBufferBarrier::new(
                     &post_bufs[idx].0.resource,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    [
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                        D3D12_BARRIER_SYNC_COPY,
+                    ],
+                    [
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    ],
                 ));
             }
         }
         if !to_copy_src.is_empty() {
             // SAFETY: an open list; post-build writes are ordered before COPY_SOURCE.
-            unsafe { l.list.ResourceBarrier(&to_copy_src) };
+            unsafe { rt_buffer_barriers(l, &to_copy_src) };
         }
         for (pb_idx, slot, dest, copy) in pending_copies {
             let post = &post_bufs[pb_idx as usize].0;
@@ -14505,63 +15092,55 @@ fn give_sizes(
             let raw = copy.buffer.as_raw();
             if !seen_copies.contains(&raw) {
                 seen_copies.push(raw);
-                written_copies.push(uav_barrier_for(&copy.buffer));
             }
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    if !written_copies.is_empty() {
+    if !seen_copies.is_empty() {
         // SAFETY: an open list and live shadow buffers kept by `refresh`.
         unsafe {
-            if enhanced_barriers() {
-                let buf_barriers: Vec<RawBufferBarrier> = seen_copies
-                    .iter()
-                    .map(|&raw| {
-                        RawBufferBarrier::from_raw(
-                            raw,
-                            [
-                                D3D12_BARRIER_SYNC_COPY,
-                                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY,
-                            ],
-                            [
-                                D3D12_BARRIER_ACCESS_COPY_DEST,
-                                D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                                    | D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                            ],
-                        )
-                    })
-                    .collect();
-                rt_buffer_barriers(l, &buf_barriers);
-            } else {
-                l.list.ResourceBarrier(&written_copies);
-            }
+            let buf_barriers: Vec<RawBufferBarrier> = seen_copies
+                .iter()
+                .map(|&raw| {
+                    RawBufferBarrier::from_raw(
+                        raw,
+                        [
+                            D3D12_BARRIER_SYNC_COPY,
+                            D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY,
+                        ],
+                        [
+                            D3D12_BARRIER_ACCESS_COPY_DEST,
+                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                        ],
+                    )
+                })
+                .collect();
+            rt_buffer_barriers(l, &buf_barriers);
         }
     }
 }
 
-/// Records `count` legacy `D3D12_RESOURCE_BARRIER`s using a stack buffer for `count <= 8`.
+/// Records `count` Enhanced `RawBufferBarrier`s using a stack buffer for `count <= 8`.
 #[inline]
-fn emit_resource_barriers(l: &HostList, count: usize, mut make: impl FnMut(usize) -> D3D12_RESOURCE_BARRIER) {
+fn emit_buffer_barriers(l: &HostList, count: usize, mut make: impl FnMut(usize) -> RawBufferBarrier) {
     const STACK: usize = 8;
     if count <= STACK {
-        let mut buf: [std::mem::MaybeUninit<D3D12_RESOURCE_BARRIER>; STACK] =
+        let mut buf: [std::mem::MaybeUninit<RawBufferBarrier>; STACK] =
             [const { std::mem::MaybeUninit::uninit() }; STACK];
         for (i, slot) in buf[..count].iter_mut().enumerate() {
             slot.write(make(i));
         }
-        // SAFETY: `buf[..count]` was just initialized and lives through `ResourceBarrier`.
+        // SAFETY: `buf[..count]` was just initialized and lives through `Barrier`.
         unsafe {
-            let slice = std::slice::from_raw_parts(buf.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), count);
-            l.list.ResourceBarrier(slice);
-            for slot in &mut buf[..count] {
-                slot.assume_init_drop();
-            }
+            let slice = std::slice::from_raw_parts(buf.as_ptr().cast::<RawBufferBarrier>(), count);
+            rt_buffer_barriers(l, slice);
         }
     } else {
-        let barriers: Vec<D3D12_RESOURCE_BARRIER> = (0..count).map(make).collect();
+        let barriers: Vec<RawBufferBarrier> = (0..count).map(make).collect();
         // SAFETY: open list and initialized barriers.
-        unsafe { l.list.ResourceBarrier(&barriers) };
+        unsafe { rt_buffer_barriers(l, &barriers) };
     }
 }
 
@@ -15215,6 +15794,8 @@ fn write_copies(
     let multi = writes.len() > 1;
     let mut single_range: Option<Arc<Range>> = None;
     let mut held_ranges: Vec<Arc<Range>> = if multi { Vec::with_capacity(writes.len()) } else { Vec::new() };
+    let batch_loops_on = rt_batch_loops_enabled();
+    let mut loop_batcher = RtLoopDispatchBatcher::default();
     if let Some(mega) = &ready.mega {
         specs.clear();
         specs.reserve(writes.len() * 2);
@@ -15299,6 +15880,10 @@ fn write_copies(
             let job = &jobs[k];
             let geometries = job.geometries.len() as u32;
             let uav = copies.gpu + range.at;
+            if batch_loops_on {
+                let stage = rt_loop_stage_or(RT_STAGE_LOOP5);
+                let _ = loop_batcher.submit(0x721A_0005, stage, range.at, range.len);
+            }
             let mut first = 0u32;
             for (g, d) in job.geometries.iter().enumerate() {
                 let triangles = triangles_of(d);
@@ -15365,6 +15950,10 @@ fn write_copies(
             }
             total_triangles += u64::from(first);
         }
+    }
+    if batch_loops_on {
+        loop_batcher.flush();
+        loop_batcher.commit_counters();
     }
     if let Some(range) = single_range {
         l.hold(Box::new(range));
@@ -15966,29 +16555,7 @@ fn geom_signature_with_transforms(
     geom_sig_finish(h)
 }
 
-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-        },
-    }
-}
-
-fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: borrowed pointer; barrier does not release it (same as host::transition).
-                pResource: unsafe { std::mem::transmute_copy(resource) },
-            }),
-        },
-    }
-}
-
+#[cfg(test)]
 fn pre_copy_uav_targets<T: Copy + Eq>(from: T, dest: T, pool: Option<T>) -> ([T; 3], usize) {
     let mut out = [from; 3];
     let mut len = 1;
@@ -17167,6 +17734,15 @@ static FAILURES_SEEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn second() {
     slim::second();
     refit_line();
+    if let Some(msg) = scene_graph::p78_soa_telemetry() {
+        tracing::info!("rt::p78_retained_soa: {msg}");
+    }
+    if let Some(msg) = o1_blas_telemetry() {
+        tracing::info!("rt::o1_blas_table: {msg}");
+    }
+    if let Some(msg) = batch_loops_telemetry() {
+        tracing::info!("rt::batch_loops: {msg}");
+    }
     if omm::device_ok() && omm::linked() > 0 {
         static LAST_LINKED: AtomicU64 = AtomicU64::new(0);
         let cur = omm::linked();
@@ -19369,5 +19945,128 @@ mod live_parts_tests {
         let (clean, evicted) = prune_dirty_chunks(&chunks, &dirty);
         assert!(clean.contains_key(&1) && !clean.contains_key(&2));
         assert_eq!(evicted.len(), 1);
+    }
+
+    #[test]
+    fn v7e4_o1_blas_table_hit_miss_and_invalidation() {
+        use super::{
+            O1BlasEntry, O1BlasTable, O1BlasVerdict, parse_v7e4_opt_in,
+        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO;
+        assert!(!parse_v7e4_opt_in(None));
+        assert!(!parse_v7e4_opt_in(Some("0")));
+        assert!(parse_v7e4_opt_in(Some("1")));
+        let mut tbl = O1BlasTable::default();
+        let hdr = [1u32, 0x04, 1, 0, 0x5000, 0];
+        let mut geom = [0u32; 14];
+        geom[6] = 36; // index count
+        geom[7] = 24; // vertex count
+        geom[8] = 0x1000; // IB VA lo
+        geom[10] = 0x2000; // VB VA lo
+        // Miss on empty slot.
+        let (v0, _) = tbl.lookup_raw(0x9000, hdr, 1, &[geom], false, |_| 0, |_| Some(()));
+        assert_eq!(v0, O1BlasVerdict::Miss);
+        assert_eq!(tbl.misses, 1);
+
+        tbl.store(O1BlasEntry {
+            global_gen: 1,
+            geom_gen: 42,
+            dest: 0x9000,
+            header: hdr,
+            raw_geoms: vec![geom],
+            omm_enabled: true,
+            omm_flags_sig: 0xABCD,
+            omm_geoms: Vec::new(),
+            geometries: Vec::new(),
+            buf_bases: Vec::new(),
+            positions: Vec::new(),
+            transforms: Vec::new(),
+            geom_sig: 0x1111,
+            info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+            flags: 0x04,
+            count: 1,
+            shadows: Vec::new(),
+        });
+        // Exact hit.
+        let (v1, h1) = tbl.lookup_raw(0x9000, hdr, 1, &[geom], true, |_| 0xABCD, |_| Some(()));
+        assert_eq!(v1, O1BlasVerdict::Hit);
+        assert!(h1.is_some());
+        assert_eq!(tbl.hits, 1);
+
+        // Invalidate on OMM flag change.
+        let (v2, _) = tbl.lookup_raw(0x9000, hdr, 1, &[geom], true, |_| 0xDEAD, |_| Some(()));
+        assert_eq!(v2, O1BlasVerdict::Invalidated);
+        assert_eq!(tbl.invalidations, 1);
+
+        // Re-populate and test VB VA, tri-count, header, and global-gen invalidation.
+        let repop = |tbl: &mut O1BlasTable| {
+            tbl.store(O1BlasEntry {
+                global_gen: 1,
+                geom_gen: 43,
+                dest: 0x9000,
+                header: hdr,
+                raw_geoms: vec![geom],
+                omm_enabled: false,
+                omm_flags_sig: 0,
+                omm_geoms: Vec::new(),
+                geometries: Vec::new(),
+                buf_bases: Vec::new(),
+                positions: Vec::new(),
+                transforms: Vec::new(),
+                geom_sig: 0x2222,
+                info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+                flags: 0x04,
+                count: 1,
+                shadows: Vec::new(),
+            });
+        };
+        repop(&mut tbl);
+        let mut geom_vb = geom;
+        geom_vb[10] = 0x3000;
+        assert_eq!(
+            tbl.lookup_raw(0x9000, hdr, 1, &[geom_vb], false, |_| 0, |_| Some(())).0,
+            O1BlasVerdict::Invalidated
+        );
+        repop(&mut tbl);
+        let mut geom_tris = geom;
+        geom_tris[6] = 72;
+        assert_eq!(
+            tbl.lookup_raw(0x9000, hdr, 1, &[geom_tris], false, |_| 0, |_| Some(())).0,
+            O1BlasVerdict::Invalidated
+        );
+        repop(&mut tbl);
+        let mut hdr_chg = hdr;
+        hdr_chg[1] = 0x08;
+        assert_eq!(
+            tbl.lookup_raw(0x9000, hdr_chg, 1, &[geom], false, |_| 0, |_| Some(())).0,
+            O1BlasVerdict::Invalidated
+        );
+        repop(&mut tbl);
+        assert_eq!(
+            tbl.lookup_raw(0x9000, hdr, 2, &[geom], false, |_| 0, |_| Some(())).0,
+            O1BlasVerdict::Invalidated
+        );
+        assert_eq!(tbl.invalidations, 5);
+    }
+
+    #[test]
+    fn v7e4_rt_loop_batcher_coalesces_pso_and_detects_overlap() {
+        use super::{RT_STAGE_LOOP1, RT_STAGE_LOOP5, RtLoopDispatchBatcher};
+        let mut b = RtLoopDispatchBatcher::default();
+        // First dispatch in loop1 opens phase (barrier required).
+        assert!(b.submit(0xDEC0_DE01, RT_STAGE_LOOP1, 0, 256));
+        // Consecutive identical-PSO non-overlapping dispatches coalesce and elide barriers!
+        assert!(!b.submit(0xDEC0_DE01, RT_STAGE_LOOP1, 256, 256));
+        assert!(!b.submit(0xDEC0_DE01, RT_STAGE_LOOP1, 512, 128));
+        assert_eq!(b.loop1_batched, 2);
+        assert_eq!(b.barriers_elided, 2);
+        // Overlapping write range forces barrier flush & restarts phase!
+        assert!(b.submit(0xDEC0_DE01, RT_STAGE_LOOP1, 300, 64));
+        // PSO switch forces barrier flush into loop5.
+        assert!(b.submit(0x1457_A005, RT_STAGE_LOOP5, 1024, 64));
+        assert!(!b.submit(0x1457_A005, RT_STAGE_LOOP5, 1088, 64));
+        assert_eq!(b.loop5_batched, 1);
+        assert_eq!(b.barriers_elided, 3);
+        b.flush();
     }
 }
