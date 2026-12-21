@@ -6711,6 +6711,7 @@ fn create() -> windows::core::Result<Host> {
         if let Some(ref adapter) = adapter {
             reserve_video_memory(adapter, "startup");
         }
+        crate::gpu_decomp::attach_device(&device);
         tracing::info!(uma = uma.unwrap_or(false), "host device: D3D12 device made");
         Ok(Host {
             dynamic_depth_bias,
@@ -37226,6 +37227,11 @@ unsafe impl Send for PresentFlipJob {}
 /// Published waitable swapchain handle (`0` when disabled or under uncapped tearing)
 /// for Wave B.2 Unified Start-of-Frame Pacing (`reflex::tick_begin`).
 static WAITABLE_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn waitable_handle() -> usize {
+    WAITABLE_HANDLE.load(Ordering::Acquire)
+}
 /// V5-A6: Most recent (`N-1`) and previous (`N-2`) `GRAPHICS` queue fence values
 /// signalled by `present_inner`, used for lock-free uncapped-tearing Frame-Start
 /// fence gating when GPU-bound (`frame_ahead == 0`) with waitable swapchain OFF.
@@ -37352,6 +37358,9 @@ fn jit_pacer_frame_start_hold() {
 /// and Reflex sleep is not pacing, gates on the prior presented frame's `GRAPHICS` fence (`V5-A6`).
 pub(crate) fn wait_waitable_frame_start() {
     if crate::draw::is_null_exec() {
+        return;
+    }
+    if crate::reflex::present_pacer::enabled() {
         return;
     }
     let raw = WAITABLE_HANDLE.load(Ordering::Acquire);
@@ -39371,6 +39380,7 @@ impl Host {
             );
             if !pq_live && !crate::draw::is_null_exec() {
                 record_present_gfx_fence(self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire));
+                crate::reflex::present_pacer::note_submit(0);
                 if vblanks::jit_pacer_enabled() {
                     let now_ns = vblanks::jit_pacer_monotonic_ns();
                     let start_ns = JIT_PACER_FRAME_START_NS.swap(0, Ordering::AcqRel);
@@ -39380,6 +39390,7 @@ impl Host {
                     vblanks::jit_pacer_note_submit(now_ns);
                 }
             }
+            crate::barriers::graph::reset_cross_list_state();
             if let Some(t0) = copy_t0 {
                 crate::hitch::record_extra(crate::hitch::Extra::PresentCopy, t0.elapsed().as_micros() as u64, frame);
             }
@@ -39738,7 +39749,8 @@ impl Host {
                         // create `FRAME_LATENCY_WAITABLE_OBJECT` when uncapped tearing will not
                         // wait on it; when enabled (144 Hz VRR / capped), use `SetMaximumFrameLatency(1)`
                         // (or `2` when `LARP_FRAME_AHEAD=2`), never `3`.
-                        if waitable_swapchain_enabled() && !uncapped_tearing {
+                        let waitable_tearing = crate::reflex::present_pacer::allow_waitable_on_tearing();
+                        if waitable_swapchain_enabled() && (!uncapped_tearing || waitable_tearing) {
                             native_desc.Flags = swap_chain_flags(policy.tearing, true).0 as u32;
                             is_waitable = true;
                         }
@@ -39764,11 +39776,10 @@ impl Host {
                     .and_then(|v| v.trim().parse::<u32>().ok())
                     .map(|v| v.clamp(1, buffers()))
                     .unwrap_or_else(|| {
-                        if crate::queue::ahead::mode() == crate::queue::ahead::TWO {
-                            2
-                        } else {
-                            1
-                        }
+                        crate::reflex::present_pacer::recommended_waitable_latency(
+                            crate::reflex::present_pacer::allow_waitable_on_tearing(),
+                            crate::queue::ahead::mode() == crate::queue::ahead::TWO,
+                        )
                     });
                 let _ = swap_chain.SetMaximumFrameLatency(latency);
                 let h = swap_chain.GetFrameLatencyWaitableObject();

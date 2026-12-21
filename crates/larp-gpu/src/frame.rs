@@ -511,6 +511,12 @@ pub(crate) extern "system" fn wait(
         crate::host::tick();
         crate::draw::kick_async_heap_pass_at_frame_begin(frame);
         crate::stall::start();
+        crate::reflex::present_pacer::begin_render_gate(
+            crate::host::waitable_handle(),
+            0,
+            0,
+            crate::reflex::present_pacer::DEFAULT_TARGET_MARGIN_US,
+        );
         crate::reflex::submit_begin();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
