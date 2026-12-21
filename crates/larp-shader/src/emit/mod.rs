@@ -109,6 +109,7 @@ mod widen_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, no_vignette, no_vignette_mode, rules_for};
 pub mod cascade_tiles;
+pub(crate) mod bvh_lift;
 pub mod sites;
 mod container;
 mod counted;
