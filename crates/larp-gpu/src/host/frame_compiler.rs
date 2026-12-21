@@ -61,12 +61,14 @@ fn init_enabled() -> bool {
     on
 }
 
-/// Advances the per-worker 3-ring `FrameEpochArena` GPU fence watermark when
+/// Advances the per-worker 3-ring `FrameEpochArena` GPU fence watermark and
+/// reclaims pooled physical command-list batches in [`super::pod_replay`] when
 /// `LARP_POD_FRAME_COMPILER=1`.
 #[inline(always)]
 pub(crate) fn on_fence_land(completed_fence: u64) {
     if POD_FRAME_COMPILER_CACHE.load(Ordering::Relaxed) == 2 {
         frame_arena::advance_completed_fence(completed_fence);
+        let _ = super::pod_replay::on_fence_land(completed_fence);
     }
 }
 
@@ -90,6 +92,13 @@ static STATS_STREAMS_SEALED: AtomicU64 = AtomicU64::new(0);
 
 static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_LOG_FRAME: AtomicU64 = AtomicU64::new(0);
+static PREV_LOG_LOGICAL: AtomicU64 = AtomicU64::new(0);
+static PREV_LOG_PHYSICAL: AtomicU64 = AtomicU64::new(0);
+static PREV_LOG_COALESCED: AtomicU64 = AtomicU64::new(0);
+static PREV_LOG_EXEC: AtomicU64 = AtomicU64::new(0);
+static PREV_LOG_ELIDED: AtomicU64 = AtomicU64::new(0);
+static PREV_LOG_OPCODES: AtomicU64 = AtomicU64::new(0);
 
 /// Snapshot of lock-free [`frame_compiler`] counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -107,7 +116,6 @@ pub(crate) struct FrameCompilerStats {
     pub(crate) streams_sealed: u64,
 }
 
-#[allow(dead_code)]
 pub(crate) fn frame_compiler_stats() -> FrameCompilerStats {
     FrameCompilerStats {
         submissions: STATS_SUBMISSIONS.load(Ordering::Relaxed),
@@ -148,7 +156,102 @@ pub(crate) fn record_submit_telemetry(
     }
 }
 
-/// Logs a compact one-line summary every 5 seconds while enabled.
+/// Zero-cost-when-OFF POD recording event accepted by [`pod_record_hook`] so
+/// `draw.rs` can stream draw/state/dispatch/copy ops into the calling worker's
+/// 3-ring `FrameEpochArena` without touching `HostList` size or taking any lock.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PodRecordEvent<'a> {
+    State(StateBindOp<'a>),
+    RootConstants {
+        root_param: u16,
+        dest_offset: u16,
+        stage_mask: u32,
+        words: &'a [u32],
+    },
+    Draw {
+        op: DrawOp,
+        extra_flags: u8,
+    },
+    Dispatch {
+        op: DispatchOp,
+        extra_flags: u8,
+    },
+    Copy {
+        op: CopyOp,
+        extra_flags: u8,
+    },
+    SyncSplit {
+        fence_value: u64,
+    },
+}
+
+thread_local! {
+    static TLS_LIST_STREAMS: std::cell::RefCell<std::collections::HashMap<u64, PodCommandListRecorder>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Zero-mutex hook for `draw.rs` to push POD draw/state/dispatch ops into the
+/// calling thread's `FrameEpochArena`-backed stream. Costs one relaxed atomic
+/// load when `LARP_POD_FRAME_COMPILER=0`.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn pod_record_hook(list_id: u64, queue_id: u32, event: PodRecordEvent<'_>) {
+    if !enabled() {
+        return;
+    }
+    pod_record_hook_slow(list_id, queue_id, event);
+}
+
+#[cold]
+#[inline(never)]
+fn pod_record_hook_slow(list_id: u64, queue_id: u32, event: PodRecordEvent<'_>) {
+    TLS_LIST_STREAMS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let rec = map
+            .entry(list_id)
+            .or_insert_with(|| PodCommandListRecorder::begin(0, queue_id, list_id));
+        match event {
+            PodRecordEvent::State(s) => rec.record_state(s),
+            PodRecordEvent::RootConstants { root_param, dest_offset, stage_mask, words } => {
+                rec.write_root_constants(root_param, dest_offset, stage_mask, words);
+            }
+            PodRecordEvent::Draw { op, extra_flags } => rec.draw(op, extra_flags),
+            PodRecordEvent::Dispatch { op, extra_flags } => rec.dispatch(op, extra_flags),
+            PodRecordEvent::Copy { op, extra_flags } => rec.copy(op, extra_flags),
+            PodRecordEvent::SyncSplit { fence_value } => rec.sync_exec_split(fence_value, queue_id),
+        }
+    });
+}
+
+/// Takes the calling thread's recorded [`PodStream`] for `list_id` (if any) so
+/// `Host::submit` can compile and replay it via `pod_replay::replay_pod_streams_to_d3d12`.
+#[inline(always)]
+pub(crate) fn take_recorded_stream(list_id: u64) -> Option<PodStream> {
+    if POD_FRAME_COMPILER_CACHE.load(Ordering::Relaxed) != 2 {
+        return None;
+    }
+    TLS_LIST_STREAMS.with(|cell| cell.borrow_mut().remove(&list_id).map(PodCommandListRecorder::finish))
+}
+
+/// Publishes state-elision and replay opcode counts from `pod_replay`.
+#[inline]
+pub(crate) fn record_replay_stats(elided: u64, emitted: u64, opcodes: u64, batches: u64) {
+    if elided > 0 {
+        STATS_STATE_ELIDED.fetch_add(elided, Ordering::Relaxed);
+    }
+    if emitted > 0 {
+        STATS_STATE_EMITTED.fetch_add(emitted, Ordering::Relaxed);
+    }
+    if opcodes > 0 {
+        STATS_POD_OPCODES.fetch_add(opcodes, Ordering::Relaxed);
+    }
+    if batches > 0 {
+        STATS_POD_BATCHES.fetch_add(batches, Ordering::Relaxed);
+    }
+}
+
+/// Logs a compact one-line per-frame summary every 5 seconds while enabled.
 pub(crate) fn maybe_log_stats() {
     if !enabled() {
         return;
@@ -163,6 +266,16 @@ pub(crate) fn maybe_log_stats() {
         .is_ok()
     {
         let s = frame_compiler_stats();
+        let pool = super::pod_replay::pool_stats();
+        let cur_frame = crate::frame::current();
+        let prev_frame = LAST_LOG_FRAME.swap(cur_frame, Ordering::Relaxed);
+        let frames = cur_frame.saturating_sub(prev_frame).max(1) as f64;
+        let d_logical = s.logical_lists.saturating_sub(PREV_LOG_LOGICAL.swap(s.logical_lists, Ordering::Relaxed));
+        let d_physical = s.physical_lists.saturating_sub(PREV_LOG_PHYSICAL.swap(s.physical_lists, Ordering::Relaxed));
+        let d_coalesced = s.coalesced_lists.saturating_sub(PREV_LOG_COALESCED.swap(s.coalesced_lists, Ordering::Relaxed));
+        let d_exec = s.execute_calls.saturating_sub(PREV_LOG_EXEC.swap(s.execute_calls, Ordering::Relaxed));
+        let d_elided = s.state_binds_elided.saturating_sub(PREV_LOG_ELIDED.swap(s.state_binds_elided, Ordering::Relaxed));
+        let d_opcodes = s.pod_opcodes_recorded.saturating_sub(PREV_LOG_OPCODES.swap(s.pod_opcodes_recorded, Ordering::Relaxed));
         let ratio = if s.physical_lists > 0 {
             s.logical_lists as f64 / s.physical_lists as f64
         } else {
@@ -170,19 +283,21 @@ pub(crate) fn maybe_log_stats() {
         };
         tracing::info!(
             target: "larp_gpu::frame_compiler",
-            submissions = s.submissions,
-            logical_lists = s.logical_lists,
-            physical_lists = s.physical_lists,
-            coalesced_lists = s.coalesced_lists,
+            logical_per_f = format_args!("{:.1}", d_logical as f64 / frames),
+            physical_per_f = format_args!("{:.1}", d_physical as f64 / frames),
+            coalesced_per_f = format_args!("{:.1}", d_coalesced as f64 / frames),
+            execute_calls_per_f = format_args!("{:.1}", d_exec as f64 / frames),
+            state_elided_per_f = format_args!("{:.1}", d_elided as f64 / frames),
+            pod_opcodes_per_f = format_args!("{:.1}", d_opcodes as f64 / frames),
             coalesce_ratio = format_args!("{ratio:.2}x"),
-            execute_calls = s.execute_calls,
+            submissions = s.submissions,
             sync_exec_splits = s.sync_exec_splits,
-            pod_opcodes = s.pod_opcodes_recorded,
-            pod_batches = s.pod_batches_compiled,
-            state_elided = s.state_binds_elided,
-            state_emitted = s.state_binds_emitted,
             streams_sealed = s.streams_sealed,
-            "frame_compiler stats"
+            pool_created = pool.created,
+            pool_reused = pool.reused,
+            pool_reclaimed = pool.reclaimed,
+            pool_in_flight = pool.in_flight,
+            "frame_compiler: logical_lists/f physical_lists/f coalesced/f execute_calls/f state_elided/f pod_opcodes/f"
         );
     }
 }
