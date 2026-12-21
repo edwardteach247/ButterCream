@@ -2984,7 +2984,6 @@ pub(crate) fn enqueue_submit_record(record: SubmitBatchRecord) {
 ///
 /// # Safety
 /// Callers must serialize draining per queue.
-#[allow(dead_code)]
 pub(crate) unsafe fn drain_submit_records(
     queue: usize,
     out: &mut Vec<SubmitBatchRecord>,
@@ -3003,7 +3002,6 @@ pub(crate) unsafe fn drain_submit_records(
 }
 
 /// Per-queue `(mpsc_pushes, overflow_pushes, drained)` snapshot.
-#[allow(dead_code)]
 pub(crate) fn queue_rings_stats() -> [(u64, u64, u64); 2] {
     [QUEUE_SUBMIT_RINGS[0].stats(), QUEUE_SUBMIT_RINGS[1].stats()]
 }
