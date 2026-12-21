@@ -1011,12 +1011,7 @@ impl Moves {
             }
             at += bytes;
         }
-        let barrier = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-            ..Default::default()
-        };
-        // SAFETY: open list; NULL before/after means global aliasing barrier.
-        unsafe { list.ResourceBarrier(&[barrier]) };
+        crate::barriers::aliasing_enhanced(list);
     }
 
     /// Maps `scratch` to new tiles, executes copy `list`, remaps geometry chunks
