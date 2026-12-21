@@ -3608,7 +3608,11 @@ fn host_barrier(
             std::sync::Arc<crate::resource::HostTexture>,
         >,
     > {
-        let (copy, twin) = crate::resource::host_side(r)?;
+        let (copy, twin) = if prefer_twin {
+            crate::resource::host_side_existing_twin(r)?
+        } else {
+            crate::resource::host_side(r)?
+        };
         if prefer_twin
             && let Some(twin) = twin
         {

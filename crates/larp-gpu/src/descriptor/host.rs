@@ -8451,7 +8451,7 @@ fn make_with_shadow_ext(
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
-            let Some((copy, twin_opt)) = crate::resource::host_side_ref(resource) else {
+            let Some((copy, twin_opt)) = crate::resource::host_side_with_twin_ref(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
                         buffer_uav(data as u64, len, uav_desc(desc), at, preselected, out_shadow, failure)
@@ -8912,7 +8912,7 @@ impl TextureSide {
                     alias: crate::resource::made_for_views(this),
                 }
             }
-            View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This) {
+            View::Unordered(resource, ..) => match crate::resource::host_side_with_twin(*resource as crate::object::This) {
                 Some((copy, twin)) => TextureSide { copy: Some(copy), twin, ..TextureSide::default() },
                 None => TextureSide::default(),
             },
