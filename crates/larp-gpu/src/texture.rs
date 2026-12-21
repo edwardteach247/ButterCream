@@ -600,8 +600,7 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
                     PlacedFootprint: *row,
                 },
             };
-            let (common, read, written_state) = (
-                D3D12_RESOURCE_STATE_COMMON,
+            let (read, written_state) = (
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             );
@@ -650,15 +649,31 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
             }
             // SAFETY: an open list and live resources; the buffer is as big as
             // the footprints and rests in the common state between copies.
+            let (written_sync, written_access, _) =
+                crate::barriers::state_to_barrier_sync_access_layout(written_state);
+            let (read_sync, read_access, _) =
+                crate::barriers::state_to_barrier_sync_access_layout(read);
             unsafe {
-                list.list
-                    .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written_state)]);
+                crate::barriers::transition_buffer_enhanced7(
+                    &list.list7,
+                    &through.buffer,
+                    crate::barriers::SYNC_ALL,
+                    written_sync,
+                    crate::barriers::ACCESS_COMMON,
+                    written_access,
+                );
                 for (index, (of_written, _)) in through.parts.iter().enumerate() {
                     list.list
                         .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
                 }
-                list.list
-                    .ResourceBarrier(&[crate::host::transition(&through.buffer, written_state, read)]);
+                crate::barriers::transition_buffer_enhanced7(
+                    &list.list7,
+                    &through.buffer,
+                    written_sync,
+                    read_sync,
+                    written_access,
+                    read_access,
+                );
             }
             crate::barriers::record_textures7(&list.list7, &to_before);
             // SAFETY: as above; `to_before` orders prior shader reads of `to` ahead of the write.
@@ -667,8 +682,14 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
                     list.list
                         .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
                 }
-                list.list
-                    .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+                crate::barriers::transition_buffer_enhanced7(
+                    &list.list7,
+                    &through.buffer,
+                    read_sync,
+                    crate::barriers::SYNC_ALL,
+                    read_access,
+                    crate::barriers::ACCESS_COMMON,
+                );
             }
             back.extend(to_after);
             if !back.is_empty() {

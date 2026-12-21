@@ -3323,6 +3323,7 @@ extern "system" fn close(this: This) -> HRESULT {
         }
         flush_pending_mdei(list);
         if let Some(host) = list.host.as_deref() {
+            crate::barriers::flush_open_guest_splits(host);
             host.close_title();
         }
     }
@@ -3365,6 +3366,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
                         keep_spare_state(st);
                     }
                     if !old.released() {
+                        crate::barriers::discard_open_guest_splits(&old);
                         old.release_owned(&mut reap);
                     }
                     let kind = old.alloc_kind();
@@ -3402,6 +3404,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             // empty / state-only title lists).
             if let Some(mut old) = list.host.take() {
                 if !old.released() {
+                    crate::barriers::discard_open_guest_splits(&old);
                     let mut reap = crate::host::DeferredReap::default();
                     old.release_owned(&mut reap);
                     reap.flush();
@@ -3574,19 +3577,33 @@ fn host_barrier(
 ) -> Option<Barrier> {
     use windows::core::Interface;
     if b.kind == 0 {
-        // A split barrier's first half: its second half transitions.
+        // Honor guest D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY / END_ONLY split
+        // barriers through Enhanced SYNC_SPLIT when legal (`V7-E2`).
         const BEGIN_ONLY: u32 = 1;
+        const END_ONLY: u32 = 2;
+        let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
+        let after = b.last as u32;
+        if crate::barriers::sync_decode_enabled()
+            && is_metadata_only_transition(b.flags, before, after)
+        {
+            return None;
+        }
+        if b.flags & (BEGIN_ONLY | END_ONLY) != 0
+            && crate::barriers::guest_split_barrier_on(
+                list,
+                b.first as usize,
+                subresource,
+                before,
+                after,
+                b.flags,
+            )
+        {
+            return None;
+        }
         if b.flags & BEGIN_ONLY != 0 {
             return None;
         }
         if crate::resource::host_side(b.first).is_some() {
-            let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-            let after = b.last as u32;
-            if crate::barriers::sync_decode_enabled()
-                && is_metadata_only_transition(b.flags, before, after)
-            {
-                return None;
-            }
             transitions.push(crate::barriers::Transition {
                 resource: b.first as usize,
                 sub: subresource,
@@ -3674,7 +3691,8 @@ fn is_noop_legacy_barrier(b: &Barrier, sync_decode: bool) -> bool {
     }
     const BEGIN_ONLY: u32 = 1;
     if (b.flags & BEGIN_ONLY) != 0 {
-        return true;
+        return !crate::barriers::guest_split_enabled()
+            || crate::resource::host_side(b.first).is_none();
     }
     sync_decode && is_metadata_only_transition(b.flags, (b.second >> 32) as u32, b.last as u32)
 }
@@ -3879,6 +3897,47 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             }
+            if !host.is_empty() {
+                crate::barriers::loom_work(list);
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::other_barrier(list);
+                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+                const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+                // V7-E2: route global and buffer UAV barriers through Enhanced Barriers (`list7`);
+                // reserve legacy `ResourceBarrier` strictly for aliasing or legacy `rest` textures.
+                let mut enh_globals: Vec<crate::barriers::Global> = Vec::new();
+                let mut enh_buffers: Vec<crate::barriers::Buffer> = Vec::new();
+                let mut legacy_only: Vec<Barrier> = Vec::new();
+                const UAV_SYNC: u32 = crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UAV;
+                for b in host.as_slice() {
+                    if b.kind == 2 && b.first.is_null() {
+                        enh_globals.push(crate::barriers::Global {
+                            sync: [UAV_SYNC, UAV_SYNC],
+                            access: [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_UNORDERED_ACCESS],
+                        });
+                    } else if b.kind == 2 && scoped_bufs.contains(&(b.first as usize)) {
+                        enh_buffers.push(crate::barriers::buffer_uav_raw(b.first.cast_mut().cast(), UAV_SYNC));
+                    } else {
+                        legacy_only.push(*b);
+                    }
+                }
+                list.mark_gpu_work();
+                if !enh_globals.is_empty() || !enh_buffers.is_empty() {
+                    crate::barriers::record_globals_and_buffers7(&list.list7, &enh_globals, &enh_buffers);
+                }
+                if !legacy_only.is_empty() {
+                    // SAFETY: the same layout; borrowed resource pointers, never
+                    // released through this slice.
+                    let host_barriers = unsafe {
+                        std::slice::from_raw_parts(
+                            legacy_only.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                            legacy_only.len(),
+                        )
+                    };
+                    // SAFETY: an open list and live resources.
+                    unsafe { list.list.ResourceBarrier(host_barriers) };
+                }
+            }
             scoped_bufs.clear();
             copy_scratch.clear();
             if scoped_bufs.capacity() > 1024 {
@@ -3888,25 +3947,6 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
                 copy_scratch.shrink_to(256);
             }
         });
-        if !host.is_empty() {
-            crate::barriers::loom_work(list);
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::other_barrier(list);
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            let slice = host.as_slice();
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host_barriers = unsafe {
-                std::slice::from_raw_parts(
-                    slice.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    slice.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            list.mark_gpu_work();
-            unsafe { list.list.ResourceBarrier(host_barriers) };
-        }
     });
 }
 
@@ -4014,17 +4054,19 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         {
             // One buffer (or two sub-allocated shadows inside the same slab):
             // D3D12 forbids CopyBufferRegion with pDstBuffer == pSrcBuffer.
-            use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
             let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };
             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
-            list.list.ResourceBarrier(&[crate::host::transition(
+            crate::barriers::transition_buffer_enhanced7(
+                &list.list7,
                 &through,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+                crate::barriers::SYNC_COPY,
+                crate::barriers::SYNC_COPY,
+                crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::ACCESS_COPY_SOURCE,
+            );
             crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
@@ -4668,8 +4710,7 @@ fn stage_cross_format_texture_copy(
     block: BlockLayout,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_BOX, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
-        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_COPY_LOCATION,
+        D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION,
         D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     };
@@ -4776,18 +4817,24 @@ fn stage_cross_format_texture_copy(
                     },
                 };
                 let src_box_ptr = plan.src_box.as_ref().map(|b| b as *const D3D12_BOX);
-                list.list.ResourceBarrier(&[crate::host::transition(
+                crate::barriers::transition_buffer_enhanced7(
+                    &list.list7,
                     &through,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                )]);
+                    crate::barriers::SYNC_ALL,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::ACCESS_COMMON,
+                    crate::barriers::ACCESS_COPY_DEST,
+                );
                 list.list
                     .CopyTextureRegion(&stage_dst, 0, 0, 0, &src_loc, src_box_ptr);
-                list.list.ResourceBarrier(&[crate::host::transition(
+                crate::barriers::transition_buffer_enhanced7(
+                    &list.list7,
                     &through,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::ACCESS_COPY_DEST,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                );
                 list.list.CopyTextureRegion(
                     &dst_loc,
                     dst_origin[0],
@@ -5070,9 +5117,7 @@ fn owned_footprint_source(
     data: u64,
     bytes: u64,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
-    };
+    use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
     let Some(shadow) = crate::shadow::find(data, bytes).filter(|s| s.left(data) >= bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
@@ -5094,11 +5139,14 @@ fn owned_footprint_source(
     list.mark_gpu_work();
     unsafe {
         list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
-        list.list.ResourceBarrier(&[crate::host::transition(
+        crate::barriers::transition_buffer_enhanced7(
+            &list.list7,
             &through,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-        )]);
+            crate::barriers::SYNC_COPY,
+            crate::barriers::SYNC_COPY,
+            crate::barriers::ACCESS_COPY_DEST,
+            crate::barriers::ACCESS_COPY_SOURCE,
+        );
     }
     list.keep(&through);
     Some((through, 0))
@@ -5710,11 +5758,22 @@ pub(crate) fn clear_rtv_on(
                 },
             };
             let mut proven = 0usize;
-            if clear_rects.is_none() && clear_is_zero && full_rtv_desc {
+            if clear_is_zero && full_rtv_desc {
                 let tex_desc = texture.GetDesc();
+                let rects_cover_full = match clear_rects {
+                    None => true,
+                    Some([r]) => {
+                        r.left <= 0
+                            && r.top <= 0
+                            && r.right >= tex_desc.Width as i32
+                            && r.bottom >= tex_desc.Height as i32
+                    }
+                    Some(_) => false,
+                };
                 if tex_desc.MipLevels == 1
                     && tex_desc.DepthOrArraySize == 1
                     && tex_desc.SampleDesc.Count == 1
+                    && rects_cover_full
                 {
                     proven = crate::barriers::graph::record_full_overwrite_clear_on(
                         list,
@@ -5723,8 +5782,8 @@ pub(crate) fn clear_rtv_on(
                         crate::barriers::WHOLE,
                         (tex_desc.Width as u32, tex_desc.Height),
                         tex_desc.SampleDesc.Count,
-                        0,
-                        true,
+                        clear_rects.map_or(0, <[windows::Win32::Foundation::RECT]>::len),
+                        rects_cover_full,
                         true,
                         true,
                     );
@@ -5856,15 +5915,26 @@ pub(crate) fn clear_dsv_on(
                 Some(_) => false,
             };
             let mut proven = 0usize;
-            if clear_rects.is_none() && full_dsv_desc && depth == 0.0 && stencil == 0 {
+            if full_dsv_desc && depth == 0.0 && stencil == 0 {
                 let tex_desc = texture.GetDesc();
                 let fmt = tex_desc.Format.0 as u32;
                 let full_planes = !crate::barriers::discard_zero::is_depth_stencil_with_stencil(fmt)
                     || (clear_flags & 3) == 3;
+                let rects_cover_full = match clear_rects {
+                    None => true,
+                    Some([r]) => {
+                        r.left <= 0
+                            && r.top <= 0
+                            && r.right >= tex_desc.Width as i32
+                            && r.bottom >= tex_desc.Height as i32
+                    }
+                    Some(_) => false,
+                };
                 if tex_desc.MipLevels == 1
                     && tex_desc.DepthOrArraySize == 1
                     && tex_desc.SampleDesc.Count == 1
                     && full_planes
+                    && rects_cover_full
                 {
                     proven = crate::barriers::graph::record_full_overwrite_clear_on(
                         list,
@@ -5873,8 +5943,8 @@ pub(crate) fn clear_dsv_on(
                         crate::barriers::WHOLE,
                         (tex_desc.Width as u32, tex_desc.Height),
                         tex_desc.SampleDesc.Count,
-                        0,
-                        true,
+                        clear_rects.map_or(0, <[windows::Win32::Foundation::RECT]>::len),
+                        rects_cover_full,
                         true,
                         true,
                     );

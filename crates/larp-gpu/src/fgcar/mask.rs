@@ -331,7 +331,6 @@ impl Mask {
         uav(&self.nearest, DXGI_FORMAT_R32_UINT, 6);
         uav(&self.bounds, DXGI_FORMAT_R32_UINT, 7);
 
-        let all_uav = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
         let groups = [self.size[0].div_ceil(8), self.size[1].div_ceil(8)];
         // SAFETY: an open list; every resource is in its resting state, left
         // there, and kept by the caller until the list has run.
@@ -347,7 +346,7 @@ impl Mask {
             let dispatch = |pass: usize, x: u32, y: u32| {
                 list.SetPipelineState(&shared.pipelines[pass]);
                 list.Dispatch(x, y, 1);
-                list.ResourceBarrier(std::slice::from_ref(&all_uav));
+                crate::barriers::uav_enhanced(list, None, crate::barriers::SYNC_COMPUTE_SHADING);
             };
             dispatch(NEAREST, groups[0], groups[1]);
             dispatch(MARK, groups[0], groups[1]);

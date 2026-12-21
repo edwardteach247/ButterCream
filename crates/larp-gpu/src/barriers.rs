@@ -123,17 +123,17 @@ pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_DRAW: u32 = D3D12_BARRIER_SYNC_DRAW.0 as u32;
 const SYNC_INDEX_INPUT: u32 = 0x4;
 const SYNC_VERTEX_SHADING: u32 = D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32;
-const SYNC_PIXEL_SHADING: u32 = D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+pub(crate) const SYNC_PIXEL_SHADING: u32 = D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_RENDER_TARGET: u32 = 0x40;
-const SYNC_COMPUTE_SHADING: u32 = 0x80;
+pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 const SYNC_RAYTRACING: u32 = 0x100;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 const SYNC_RESOLVE: u32 = D3D12_BARRIER_SYNC_RESOLVE.0 as u32;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 const SYNC_NON_PIXEL_SHADING: u32 = D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
-const SYNC_CLEAR_UAV: u32 = 0x8000;
+pub(crate) const SYNC_CLEAR_UAV: u32 = 0x8000;
 const SYNC_BUILD_RTAS: u32 = 0x80_0000;
 const SYNC_COPY_RTAS: u32 = 0x100_0000;
 pub(crate) const SYNC_SPLIT: u32 = D3D12_BARRIER_SYNC_SPLIT.0 as u32;
@@ -3034,6 +3034,9 @@ fn bracket_copy_with(
     }
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
+    if !there.is_empty() {
+        graph::bump_cross_list_epoch();
+    }
     (there, back)
 }
 
@@ -3121,6 +3124,9 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     }
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
+    if !there.is_empty() {
+        graph::bump_cross_list_epoch();
+    }
     (there, back)
 }
 
@@ -3345,6 +3351,524 @@ pub(crate) fn record_legacy_transitions(
         .collect();
     // SAFETY: valid open command list and borrowed live textures currently in `before` state.
     unsafe { list.ResourceBarrier(&barriers) };
+    graph::bump_cross_list_epoch();
+}
+
+/// Maps a legacy `D3D12_RESOURCE_STATES` mask to an Enhanced Barrier
+/// `(sync, access, layout)` tuple suitable for non-`rest` resources on `list7`.
+#[inline]
+pub(crate) fn state_to_barrier_sync_access_layout(state: D3D12_RESOURCE_STATES) -> (u32, u32, u32) {
+    let raw = state.0 as u32;
+    if raw == 0 {
+        return (SYNC_ALL, ACCESS_COMMON, LAYOUT_COMMON);
+    }
+    if raw == D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32 {
+        return (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET);
+    }
+    if raw == D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32 {
+        return (SYNC_ALL_SHADING | SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS);
+    }
+    if raw == D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32 {
+        return (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_WRITE);
+    }
+    if raw == D3D12_RESOURCE_STATE_DEPTH_READ.0 as u32 {
+        return (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_READ, LAYOUT_DEPTH_STENCIL_READ);
+    }
+    if raw == D3D12_RESOURCE_STATE_COPY_DEST.0 as u32 {
+        return (SYNC_COPY, ACCESS_COPY_DEST, LAYOUT_COPY_DEST);
+    }
+    if raw == D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 {
+        return (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE);
+    }
+    if raw == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32 {
+        return (SYNC_NON_PIXEL_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE);
+    }
+    if raw == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32 {
+        return (SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE);
+    }
+    if raw == D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0 as u32 {
+        return (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE);
+    }
+    let mut sync = 0u32;
+    let mut access = 0u32;
+    if raw & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0 as u32 != 0 {
+        sync |= SYNC_VERTEX_SHADING | SYNC_ALL_SHADING;
+        access |= ACCESS_VERTEX_BUFFER | ACCESS_CONSTANT_BUFFER;
+    }
+    if raw & D3D12_RESOURCE_STATE_INDEX_BUFFER.0 as u32 != 0 {
+        sync |= SYNC_INDEX_INPUT;
+        access |= ACCESS_INDEX_BUFFER;
+    }
+    if raw & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32 != 0 {
+        sync |= SYNC_NON_PIXEL_SHADING;
+        access |= ACCESS_SHADER_RESOURCE;
+    }
+    if raw & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32 != 0 {
+        sync |= SYNC_PIXEL_SHADING;
+        access |= ACCESS_SHADER_RESOURCE;
+    }
+    if raw & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0 as u32 != 0 {
+        sync |= SYNC_EXECUTE_INDIRECT;
+        access |= ACCESS_INDIRECT_ARGUMENT;
+    }
+    if raw & D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32 != 0 {
+        sync |= SYNC_COPY;
+        access |= ACCESS_COPY_SOURCE;
+    }
+    if raw & D3D12_RESOURCE_STATE_DEPTH_READ.0 as u32 != 0 {
+        sync |= SYNC_DEPTH_STENCIL;
+        access |= ACCESS_DEPTH_STENCIL_READ;
+    }
+    if raw & D3D12_RESOURCE_STATE_COPY_DEST.0 as u32 != 0 {
+        sync |= SYNC_COPY;
+        access |= ACCESS_COPY_DEST;
+    }
+    if raw & D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32 != 0 {
+        sync |= SYNC_ALL_SHADING | SYNC_CLEAR_UAV;
+        access |= ACCESS_UNORDERED_ACCESS;
+    }
+    if raw & D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32 != 0 {
+        sync |= SYNC_RENDER_TARGET;
+        access |= ACCESS_RENDER_TARGET;
+    }
+    if sync == 0 {
+        sync = SYNC_ALL;
+        access = ACCESS_COMMON;
+    }
+    (sync, access, state_layout(raw))
+}
+
+#[inline]
+fn enhanced_access_to_legacy_state(access: u32, layout: u32) -> D3D12_RESOURCE_STATES {
+    if access == ACCESS_COMMON && layout == LAYOUT_COMMON {
+        return D3D12_RESOURCE_STATE_COMMON;
+    }
+    let mut s = 0i32;
+    if access & ACCESS_COPY_DEST != 0 {
+        s |= D3D12_RESOURCE_STATE_COPY_DEST.0;
+    }
+    if access & ACCESS_COPY_SOURCE != 0 {
+        s |= D3D12_RESOURCE_STATE_COPY_SOURCE.0;
+    }
+    if access & ACCESS_UNORDERED_ACCESS != 0 {
+        s |= D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0;
+    }
+    if access & ACCESS_RENDER_TARGET != 0 {
+        s |= D3D12_RESOURCE_STATE_RENDER_TARGET.0;
+    }
+    if access & ACCESS_DEPTH_STENCIL_WRITE != 0 {
+        s |= D3D12_RESOURCE_STATE_DEPTH_WRITE.0;
+    }
+    if access & ACCESS_DEPTH_STENCIL_READ != 0 {
+        s |= D3D12_RESOURCE_STATE_DEPTH_READ.0;
+    }
+    if access & ACCESS_SHADER_RESOURCE != 0 {
+        s |= D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0;
+    }
+    if access & ACCESS_INDIRECT_ARGUMENT != 0 {
+        s |= D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0;
+    }
+    D3D12_RESOURCE_STATES(s)
+}
+
+/// Emits a whole-buffer Enhanced Barrier directly onto `list7` (`offset = 0`, `size = u64::MAX`,
+/// as required by Windows D3D12 Enhanced Barriers). Buffers have no layout and interop freely
+/// with legacy barriers (`V7-E2`).
+#[inline]
+pub(crate) fn transition_buffer_enhanced7(
+    list7: &ID3D12GraphicsCommandList7,
+    res: &ID3D12Resource,
+    before_sync: u32,
+    after_sync: u32,
+    before_access: u32,
+    after_access: u32,
+) {
+    let barrier = [Buffer {
+        sync: [before_sync, after_sync],
+        access: [before_access, after_access],
+        resource: res.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    }];
+    record(list7, &[], &barrier, &[]);
+}
+
+/// Emits global and whole-buffer Enhanced Barriers directly onto `list7`.
+#[inline]
+pub(crate) fn record_globals_and_buffers7(
+    list7: &ID3D12GraphicsCommandList7,
+    globals: &[Global],
+    buffers: &[Buffer],
+) {
+    if !globals.is_empty() || !buffers.is_empty() {
+        record(list7, globals, buffers, &[]);
+    }
+}
+
+/// Builds a whole-buffer Enhanced UAV barrier for a raw live buffer pointer.
+#[inline]
+pub(crate) fn buffer_uav_raw(resource: *mut core::ffi::c_void, sync: u32) -> Buffer {
+    Buffer {
+        sync: [sync, sync],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        resource,
+        offset: 0,
+        size: u64::MAX,
+    }
+}
+
+/// Emits a whole-buffer Enhanced Barrier on `list`, falling back to legacy `ResourceBarrier`
+/// ONLY if `list` does not implement `ID3D12GraphicsCommandList7` (non-Agility OS).
+pub(crate) fn transition_buffer_enhanced(
+    list: &ID3D12GraphicsCommandList,
+    res: &ID3D12Resource,
+    before_sync: u32,
+    after_sync: u32,
+    before_access: u32,
+    after_access: u32,
+) {
+    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        transition_buffer_enhanced7(&list7, res, before_sync, after_sync, before_access, after_access);
+    } else {
+        let before = enhanced_access_to_legacy_state(before_access, LAYOUT_COMMON);
+        let after = enhanced_access_to_legacy_state(after_access, LAYOUT_COMMON);
+        if before != after {
+            // SAFETY: legacy non-Agility fallback on an open list with a live buffer.
+            unsafe { list.ResourceBarrier(&[crate::host::transition(res, before, after)]) };
+        }
+    }
+}
+
+/// Emits a whole-texture Enhanced Barrier (`WHOLE`) on `list`, falling back to legacy
+/// `ResourceBarrier` ONLY if `list` does not implement `ID3D12GraphicsCommandList7`.
+/// Callers must only invoke this on resources compatible with Enhanced Barriers (created in
+/// `COMMON` or managed solely by Enhanced Barriers).
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transition_enhanced(
+    list: &ID3D12GraphicsCommandList,
+    res: &ID3D12Resource,
+    before_sync: u32,
+    after_sync: u32,
+    before_access: u32,
+    after_access: u32,
+    before_layout: u32,
+    after_layout: u32,
+) {
+    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        let barrier = [Texture {
+            sync: [before_sync, after_sync],
+            access: [before_access, after_access],
+            layout: [before_layout, after_layout],
+            resource: res.as_raw(),
+            sub: WHOLE,
+            flags: 0,
+        }];
+        record(&list7, &[], &[], &barrier);
+    } else {
+        let before = enhanced_access_to_legacy_state(before_access, before_layout);
+        let after = enhanced_access_to_legacy_state(after_access, after_layout);
+        if before != after {
+            // SAFETY: legacy non-Agility fallback on an open list with a live texture.
+            unsafe { list.ResourceBarrier(&[crate::host::transition(res, before, after)]) };
+        }
+    }
+}
+
+/// Emits an Enhanced UAV barrier directly onto `list7` (global when `res` is `None`,
+/// whole-buffer when `res` is `Some(buf)`).
+#[inline]
+pub(crate) fn uav_enhanced7(
+    list7: &ID3D12GraphicsCommandList7,
+    res: Option<&ID3D12Resource>,
+    sync: u32,
+) {
+    if let Some(buf) = res {
+        transition_buffer_enhanced7(
+            list7,
+            buf,
+            sync,
+            sync,
+            ACCESS_UNORDERED_ACCESS,
+            ACCESS_UNORDERED_ACCESS,
+        );
+    } else {
+        let g = [Global {
+            sync: [sync, sync],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        }];
+        record(list7, &g, &[], &[]);
+    }
+}
+
+/// Emits an Enhanced UAV barrier on `list` (global when `res` is `None`, whole-buffer when
+/// `res` is `Some(buf)`), falling back to legacy `D3D12_RESOURCE_BARRIER_TYPE_UAV` ONLY if
+/// `list` does not implement `ID3D12GraphicsCommandList7`.
+pub(crate) fn uav_enhanced(
+    list: &ID3D12GraphicsCommandList,
+    res: Option<&ID3D12Resource>,
+    sync: u32,
+) {
+    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        uav_enhanced7(&list7, res, sync);
+    } else {
+        let barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    // SAFETY: borrowed pointer; `ManuallyDrop` ensures no release on drop.
+                    pResource: unsafe {
+                        match res {
+                            Some(r) => std::mem::transmute_copy(r),
+                            None => std::mem::ManuallyDrop::new(None),
+                        }
+                    },
+                }),
+            },
+        };
+        // SAFETY: legacy non-Agility fallback on an open list.
+        unsafe { list.ResourceBarrier(&[barrier]) };
+    }
+}
+
+/// Emits a queue-type-safe Enhanced global aliasing barrier on `list`, falling back to
+/// legacy `D3D12_RESOURCE_BARRIER_TYPE_ALIASING` ONLY if `list` lacks `list7`.
+pub(crate) fn aliasing_enhanced(list: &ID3D12GraphicsCommandList) {
+    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        let g = if unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COPY {
+            Global {
+                sync: [SYNC_COPY, SYNC_COPY],
+                access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+            }
+        } else {
+            FULL
+        };
+        graph::bump_cross_list_epoch();
+        record(&list7, &[g], &[], &[]);
+    } else {
+        let barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+            ..Default::default()
+        };
+        // SAFETY: legacy non-Agility fallback on an open list.
+        unsafe { list.ResourceBarrier(&[barrier]) };
+    }
+}
+
+/// Whether honoring guest `BEGIN_ONLY` / `END_ONLY` split barriers via Enhanced
+/// `SYNC_SPLIT` is active (gated by `LARP_RENDER_GRAPH_SPLIT`, default ON).
+#[inline(always)]
+pub(crate) fn guest_split_enabled() -> bool {
+    graph::on() && graph::render_graph_split_on()
+}
+
+/// Computes a `pair_legal`-verified Enhanced `(sync, access)` pair for one side of a
+/// legacy guest split barrier transition, rejecting `UNDEFINED` and `COMPUTE_QUEUE_*`.
+fn guest_split_side(state: u32, layout: u32) -> Option<(u32, u32)> {
+    if layout == LAYOUT_UNDEFINED || graph::is_compute_queue_layout(layout) {
+        return None;
+    }
+    let (sync, access, _) = state_to_barrier_sync_access_layout(D3D12_RESOURCE_STATES(state as i32));
+    if sync == SYNC_NONE || sync == SYNC_ALL || (sync & SYNC_SPLIT) != 0 || access == ACCESS_NO_ACCESS {
+        return None;
+    }
+    pair_legal(sync, access, layout).then_some((sync, access))
+}
+
+#[derive(Clone, Copy)]
+struct GuestSplitEntry {
+    title_resource: usize,
+    sub: u32,
+    before_layout: u32,
+    after_layout: u32,
+    after_sync: u32,
+    before_access: u32,
+    after_access: u32,
+    host_raw: *mut core::ffi::c_void,
+    span: discard_zero::Span,
+}
+
+// SAFETY: `host_raw` references a D3D12 resource pinned alive on the owning `HostList`
+// until list reset; `GuestSplitEntry` is only ever read to emit the matching End on that list.
+unsafe impl Send for GuestSplitEntry {}
+
+static GUEST_SPLITS_OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static GUEST_SPLITS: std::sync::Mutex<Option<crate::host::FastMap<usize, Vec<GuestSplitEntry>>>> =
+    std::sync::Mutex::new(None);
+
+/// Honors a guest legacy `BEGIN_ONLY` (`flags & 1`) / `END_ONLY` (`flags & 2`) transition
+/// as an Enhanced Barriers `SYNC_SPLIT` pair on `list` (`V7-E2`).
+///
+/// Returns `true` when consumed as a split Begin/End; returns `false` when the caller
+/// must fall back cleanly to an atomic barrier (or ignore an ineligible `BEGIN_ONLY`).
+pub(crate) fn guest_split_barrier_on(
+    list: &HostList,
+    resource: usize,
+    sub: u32,
+    before: u32,
+    after: u32,
+    flags: u32,
+) -> bool {
+    const BEGIN_ONLY: u32 = 1;
+    const END_ONLY: u32 = 2;
+    let is_begin = (flags & BEGIN_ONLY) != 0;
+    let is_end = (flags & END_ONLY) != 0;
+    if is_begin == is_end || !guest_split_enabled() || list.alloc_kind() == crate::allocators::COMPUTE {
+        return false;
+    }
+    let list_key = list.list7.as_raw() as usize;
+    if is_end {
+        if GUEST_SPLITS_OPEN.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let popped = {
+            let mut guard = GUEST_SPLITS.lock().unwrap_or_else(|e| e.into_inner());
+            let map = guard.as_mut();
+            let entry = map.and_then(|m| {
+                let vec = m.get_mut(&list_key)?;
+                let pos = vec.iter().position(|e| {
+                    e.title_resource == resource
+                        && e.sub == sub
+                        && e.before_layout == state_layout(before)
+                        && e.after_layout == state_layout(after)
+                })?;
+                let e = vec.swap_remove(pos);
+                if vec.is_empty() {
+                    m.remove(&list_key);
+                }
+                Some(e)
+            });
+            entry
+        };
+        let Some(e) = popped else {
+            return false;
+        };
+        GUEST_SPLITS_OPEN.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        let end = Texture {
+            sync: [SYNC_SPLIT, e.after_sync],
+            access: [e.before_access, e.after_access],
+            layout: [e.before_layout, e.after_layout],
+            resource: e.host_raw,
+            sub: [e.sub, 0, 0, 0, 0, 0],
+            flags: 0,
+        };
+        loom::work(list);
+        record(&list.list7, &[], &[], &[end]);
+        return true;
+    }
+
+    // BEGIN_ONLY path: require a valid non-legacy-`rest`, non-compute-queue layout transition.
+    let before_layout = state_layout(before);
+    let after_layout = state_layout(after);
+    if before_layout == after_layout {
+        return false;
+    }
+    let (Some((b_sync, b_access)), Some((a_sync, a_access))) = (
+        guest_split_side(before, before_layout),
+        guest_split_side(after, after_layout),
+    ) else {
+        return false;
+    };
+    let Some((host_tex, _)) = crate::resource::host_side(resource as _) else {
+        return false;
+    };
+    if host_tex.rest().is_some() {
+        return false;
+    }
+    let span = discard_zero::fast_resource_backing_span(&host_tex);
+    if host_tex.aliased() && span.is_none() {
+        return false;
+    }
+    let host_raw = host_tex.texture.as_raw();
+    {
+        let mut guard = GUEST_SPLITS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(crate::host::FastMap::default);
+        let vec = map.entry(list_key).or_default();
+        // Reject duplicate/overlapping open split on the same resource/subresource or alias span.
+        if vec.iter().any(|e| {
+            (e.title_resource == resource && (e.sub == sub || e.sub == u32::MAX || sub == u32::MAX))
+                || (span.is_some() && e.span.is_some() && discard_zero::meet(e.span, span))
+        }) {
+            return false;
+        }
+        vec.push(GuestSplitEntry {
+            title_resource: resource,
+            sub,
+            before_layout,
+            after_layout,
+            after_sync: a_sync,
+            before_access: b_access,
+            after_access: a_access,
+            host_raw,
+            span,
+        });
+    }
+    GUEST_SPLITS_OPEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    list.keep(&host_tex.texture);
+    let begin = Texture {
+        sync: [b_sync, SYNC_SPLIT],
+        access: [b_access, a_access],
+        layout: [before_layout, after_layout],
+        resource: host_raw,
+        sub: [sub, 0, 0, 0, 0, 0],
+        flags: 0,
+    };
+    loom::work(list);
+    record(&list.list7, &[], &[], &[begin]);
+    graph::count(graph::C_RG_SPLITS_HOISTED, 1);
+    graph::count(graph::C_SPLITS_KEPT, 1);
+    true
+}
+
+/// Drops any unmatched guest `SYNC_SPLIT` entries for a list being discarded/reset
+/// without closing (no GPU commands are emitted onto the closed/recycled list).
+#[inline]
+pub(crate) fn discard_open_guest_splits(list: &HostList) {
+    if GUEST_SPLITS_OPEN.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let list_key = list.list7.as_raw() as usize;
+    let removed = {
+        let mut guard = GUEST_SPLITS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_mut().and_then(|m| m.remove(&list_key))
+    };
+    if let Some(entries) = removed {
+        GUEST_SPLITS_OPEN.fetch_sub(entries.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Auto-closes any unmatched guest `SYNC_SPLIT` Begin entries on `list` before
+/// `Close()`/`Reset()` so D3D12 never sees an orphaned split Begin across list end.
+#[inline]
+pub(crate) fn flush_open_guest_splits(list: &HostList) {
+    if GUEST_SPLITS_OPEN.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let list_key = list.list7.as_raw() as usize;
+    let open = {
+        let mut guard = GUEST_SPLITS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_mut().and_then(|m| m.remove(&list_key))
+    };
+    let Some(entries) = open else {
+        return;
+    };
+    GUEST_SPLITS_OPEN.fetch_sub(entries.len(), std::sync::atomic::Ordering::Relaxed);
+    let ends: Vec<Texture> = entries
+        .into_iter()
+        .map(|e| Texture {
+            sync: [SYNC_SPLIT, e.after_sync],
+            access: [e.before_access, e.after_access],
+            layout: [e.before_layout, e.after_layout],
+            resource: e.host_raw,
+            sub: [e.sub, 0, 0, 0, 0, 0],
+            flags: 0,
+        })
+        .collect();
+    if !ends.is_empty() {
+        loom::work(list);
+        record(&list.list7, &[], &[], &ends);
+    }
 }
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
@@ -9299,6 +9823,7 @@ pub(crate) fn full(list: &HostList) {
     list.mark_gpu_barrier_work();
     list.note_barriers(&[FULL], &[], &[]);
     list.set_stage_state(advance_stage_state_on_global(list.stage_state(), FULL));
+    graph::bump_cross_list_epoch();
     if loom::flush_with_global(list, FULL) {
         list.set_last_global_barrier(FULL);
         list.loom.set_after_full(true);
@@ -9439,6 +9964,9 @@ fn sync_wait_barrier(list: &HostList, barrier: Global, defer: bool) {
     crate::passes::by(stats::SITE_SYNC);
     list.note_barriers(&[barrier], &[], &[]);
     list.set_stage_state(advance_stage_state_on_global(list.stage_state(), barrier));
+    if barrier == FULL || !defer {
+        graph::bump_cross_list_epoch();
+    }
     let handled = if defer {
         loom::push_global(list, barrier)
     } else {
@@ -13142,5 +13670,59 @@ mod device_copy_source_tests {
         let key = std::sync::Arc::as_ptr(&a) as usize;
         drop(a);
         assert!(!tracker.shard(key).lock().unwrap().get(&key).is_some_and(|w| w.strong_count() > 0));
+    }
+
+    #[test]
+    fn enhanced_barrier_state_mapping_and_guest_split_side_are_pair_legal() {
+        use super::{
+            ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE,
+            LAYOUT_COMMON, LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE, LAYOUT_DEPTH_STENCIL_READ,
+            LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE,
+            LAYOUT_UNORDERED_ACCESS, SYNC_ALL, SYNC_COPY, guest_split_side, pair_legal,
+            state_to_barrier_sync_access_layout,
+        };
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        for st in [
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            D3D12_RESOURCE_STATE_DEPTH_READ,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        ] {
+            let (sync, access, layout) = state_to_barrier_sync_access_layout(st);
+            assert!(pair_legal(sync, access, layout), "state {st:?} -> ({sync:#x}, {access:#x}, {layout}) illegal");
+        }
+        assert_eq!(
+            state_to_barrier_sync_access_layout(D3D12_RESOURCE_STATE_COMMON),
+            (SYNC_ALL, ACCESS_COMMON, LAYOUT_COMMON)
+        );
+        assert_eq!(
+            state_to_barrier_sync_access_layout(D3D12_RESOURCE_STATE_COPY_DEST),
+            (SYNC_COPY, ACCESS_COPY_DEST, LAYOUT_COPY_DEST)
+        );
+        assert_eq!(
+            state_to_barrier_sync_access_layout(D3D12_RESOURCE_STATE_COPY_SOURCE),
+            (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE)
+        );
+        assert_eq!(
+            state_to_barrier_sync_access_layout(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE).1,
+            ACCESS_SHADER_RESOURCE
+        );
+        // Guest split sides reject COMMON (SYNC_ALL), UNDEFINED, and compute-queue layouts.
+        assert!(guest_split_side(D3D12_RESOURCE_STATE_COMMON.0 as u32, LAYOUT_COMMON).is_none());
+        assert!(guest_split_side(D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32, super::LAYOUT_UNDEFINED).is_none());
+        assert!(guest_split_side(D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32, 26).is_none());
+        assert!(guest_split_side(D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32, LAYOUT_RENDER_TARGET).is_some());
+        assert!(guest_split_side(D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32, LAYOUT_UNORDERED_ACCESS).is_some());
+        assert!(guest_split_side(D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32, LAYOUT_DEPTH_STENCIL_WRITE).is_some());
+        assert!(guest_split_side(D3D12_RESOURCE_STATE_DEPTH_READ.0 as u32, LAYOUT_DEPTH_STENCIL_READ).is_some());
+        assert!(guest_split_side(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32, LAYOUT_SHADER_RESOURCE).is_some());
     }
 }
