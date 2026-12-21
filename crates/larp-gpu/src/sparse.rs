@@ -369,26 +369,38 @@ fn geometry_whole(vram: u64, physical_ram: u64, is_uma: bool, uma_auto: bool) ->
 }
 
 /// Pure policy for `W12A-5b` (`46-ravana 19f6a17e`, GPL-3.0-or-later):
-/// On native Windows AMD, streamed geometry buffers (`Class::Geometry`) default
-/// to non-reserved (whole) to eliminate RDNA 4 copy-queue `UpdateTileMappings(NULL)`
-/// vs host graphics-read races (`0x887A0006`). Override with
-/// `LARP_AMD_WHOLE_ALLOTMENTS=0` (or `RAVANA_AMD_WHOLE_ALLOTMENTS=0`).
+/// On native Windows AMD with `>= 20 GiB` physical RAM (or unknown RAM = `0`),
+/// streamed geometry buffers (`Class::Geometry`) default to non-reserved (whole)
+/// to avoid RDNA 4 copy-queue `UpdateTileMappings(NULL)` vs host graphics-read
+/// races (`0x887A0006`). Below `20 GiB` RAM (e.g. 16 GB PCs like GH `#37`),
+/// default to sparse tile-mapped geometry (`02-larpcity #6792`) because each
+/// whole `LARGE = 256 MiB` `DEFAULT` buffer counts against Windows commit under
+/// WDDM. Override explicitly with `LARP_AMD_WHOLE_ALLOTMENTS=0|1` (or
+/// `RAVANA_AMD_WHOLE_ALLOTMENTS=0|1`).
 #[inline]
-fn amd_whole_allotments_for(is_amd: bool, on_wine: bool, env: Option<&str>) -> bool {
+fn amd_whole_allotments_for(is_amd: bool, on_wine: bool, physical_ram: u64, env: Option<&str>) -> bool {
     if !is_amd || on_wine {
         return false;
     }
-    !env.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+    if let Some(v) = env.map(|s| s.trim().to_ascii_lowercase()) {
+        if matches!(v.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+        if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+    }
+    physical_ram == 0 || physical_ram >= GEOMETRY_WHOLE_RAM
 }
 
-fn amd_whole_allotments(host: &crate::host::Host) -> bool {
+fn amd_whole_allotments(host: &crate::host::Host, physical_ram: u64) -> bool {
     static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let env = ENV.get_or_init(|| {
         std::env::var("LARP_AMD_WHOLE_ALLOTMENTS")
             .ok()
             .or_else(|| std::env::var("RAVANA_AMD_WHOLE_ALLOTMENTS").ok())
     });
-    amd_whole_allotments_for(host.is_amd(), crate::host::on_wine(), env.as_deref())
+    amd_whole_allotments_for(host.is_amd(), crate::host::on_wine(), physical_ram, env.as_deref())
 }
 
 /// Matches `crate::rt::enhanced_barriers` (`LARP_RT_ENHANCED_BARRIERS`, on by default).
@@ -431,15 +443,27 @@ impl Sparse {
         let physical_ram = crate::host::total_physical_ram().unwrap_or(0);
         let is_uma = crate::host::is_uma_if_ready() || crate::host::uma_opt();
         let uma_auto = crate::cardmem::uma_mode() && !crate::cardmem::has_explicit_budget();
-        if class == Class::Geometry && amd_whole_allotments(host) {
-            static AMD_WHOLE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !AMD_WHOLE_LOGGED.swap(true, Ordering::Relaxed) {
-                tracing::info!(
-                    "sparse: native Windows AMD defaulting streamed geometry buffers whole to avoid copy-queue \
-                     UpdateTileMappings(NULL) vs graphics-read races (LARP_AMD_WHOLE_ALLOTMENTS=0 forces sparse)"
-                );
+        if class == Class::Geometry && host.is_amd() && !crate::host::on_wine() {
+            if amd_whole_allotments(host, physical_ram) {
+                static AMD_WHOLE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !AMD_WHOLE_LOGGED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        ram_mib = physical_ram >> 20,
+                        "sparse: native Windows AMD defaulting streamed geometry buffers whole to avoid copy-queue \
+                         UpdateTileMappings(NULL) vs graphics-read races (LARP_AMD_WHOLE_ALLOTMENTS=0 forces sparse)"
+                    );
+                }
+                return None;
+            } else {
+                static AMD_SPARSE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !AMD_SPARSE_LOGGED.swap(true, Ordering::Relaxed) && physical_ram > 0 && physical_ram < GEOMETRY_WHOLE_RAM {
+                    tracing::info!(
+                        ram_mib = physical_ram >> 20,
+                        "sparse: keeping streamed geometry sparse on native Windows AMD below 20 GiB RAM to prevent \
+                         WDDM commit exhaustion (GH #37; LARP_AMD_WHOLE_ALLOTMENTS=1 forces whole)"
+                    );
+                }
             }
-            return None;
         }
         if class == Class::Geometry && geometry_whole(vram, physical_ram, is_uma, uma_auto) {
             static WHOLE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1315,14 +1339,21 @@ mod tests {
 
     #[test]
     fn amd_whole_allotments_defaults_on_for_native_windows_amd_only() {
-        assert!(amd_whole_allotments_for(true, false, None));
-        assert!(amd_whole_allotments_for(true, false, Some("1")));
-        assert!(amd_whole_allotments_for(true, false, Some("on")));
-        assert!(!amd_whole_allotments_for(true, false, Some("0")));
-        assert!(!amd_whole_allotments_for(true, false, Some(" off ")));
-        assert!(!amd_whole_allotments_for(true, false, Some("false")));
-        assert!(!amd_whole_allotments_for(true, true, None));
-        assert!(!amd_whole_allotments_for(false, false, None));
-        assert!(!amd_whole_allotments_for(false, false, Some("1")));
+        let ram_32g = 32u64 << 30;
+        let ram_20g = 20u64 << 30;
+        let ram_16g = 16u64 << 30;
+        assert!(amd_whole_allotments_for(true, false, ram_32g, None));
+        assert!(amd_whole_allotments_for(true, false, ram_20g, None));
+        assert!(amd_whole_allotments_for(true, false, 0, None));
+        // GH #37: below 20 GiB RAM defaults sparse so 256 MiB whole buffers do not exhaust WDDM commit.
+        assert!(!amd_whole_allotments_for(true, false, ram_16g, None));
+        assert!(amd_whole_allotments_for(true, false, ram_16g, Some("1")));
+        assert!(amd_whole_allotments_for(true, false, ram_16g, Some("on")));
+        assert!(!amd_whole_allotments_for(true, false, ram_32g, Some("0")));
+        assert!(!amd_whole_allotments_for(true, false, ram_32g, Some(" off ")));
+        assert!(!amd_whole_allotments_for(true, false, ram_32g, Some("false")));
+        assert!(!amd_whole_allotments_for(true, true, ram_32g, None));
+        assert!(!amd_whole_allotments_for(false, false, ram_32g, None));
+        assert!(!amd_whole_allotments_for(false, false, ram_32g, Some("1")));
     }
 }
