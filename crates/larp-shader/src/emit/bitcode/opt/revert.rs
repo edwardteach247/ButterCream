@@ -108,6 +108,7 @@ pub(super) fn revert_mask() -> u32 {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn with_revert_mask<R>(mask: u32, f: impl FnOnce() -> R) -> R {
     let prev = TEST_REVERT_MASK.replace(Some(mask & REVERT_ALL));
     let out = f();

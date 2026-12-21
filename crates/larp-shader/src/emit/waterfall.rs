@@ -42,6 +42,7 @@ pub(crate) fn record_table_load_lifted(n: u64) {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn waterfall_opt_stats() -> (u64, u64) {
     (
         STAT_SUNK_BRANCH_DEFS.load(Ordering::Relaxed),

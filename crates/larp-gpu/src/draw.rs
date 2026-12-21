@@ -27980,7 +27980,7 @@ const RT_DROP_LIT_ENTRY: u32 = 10;
 /// Atomic bin counters, read-modify-write bitfields, and stride-3 packed hit records are
 /// intentionally excluded so shared/structured buffers are never corrupted.
 fn rt_drop_buffer_clear_bits(hash: &str, entry: u32) -> Option<u32> {
-    if !crate::rt::drop_neutral_buf_enabled() {
+    if crate::rt::parse_drop_neutral_buf_env() == Some(false) {
         return None;
     }
     crate::rt::drop_neutral_buf_clear_bits(hash, entry)
