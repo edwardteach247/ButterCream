@@ -541,13 +541,14 @@ fn query_region(at: usize) -> Option<MEMORY_BASIC_INFORMATION> {
 ///
 /// - `Off` (`0`/`off`/`false`/`no`): zero syscalls; standard 64 KiB section views.
 /// - `Auto` (default / `auto`): probes `SeLockMemoryPrivilege` + 2 MiB AWE availability
-///   once. If unavailable (default Windows user without Huge Pages), falls back with
-///   zero overhead and zero errors to standard `VirtualAlloc` / `SEC_RESERVE` backing.
-///   When a user grants `SeLockMemoryPrivilege` (e.g. enables Huge Pages in
-///   ButterCreme-Launcher), automatically backs eligible `>= 2 MiB` physical sections
-///   and `MEM_PHYSICAL` reservations via 2 MiB AWE chunks, collapsing `~98k` 64 KiB
-///   `MMVAD`s to `< 1k` (falling back cleanly if any OS call refuses `MEM_PHYSICAL`).
-/// - `On` (`1`/`on`/`true`/`yes`): activates the real `MEM_RESERVE | MEM_PHYSICAL`
+///   once and logs readiness, then stays off (falling back to 2 MiB `MEM_LARGE_PAGES` /
+///   64 KiB `SEC_RESERVE` section views). `XMemAllocatePhysicalPages` cannot know ahead
+///   of time whether a reservation will be `MEM_PHYSICAL` or a 64 KiB placeholder, so
+///   enabling AWE automatically caused `XMemMapPhysicalPages` to refuse mapping AWE
+///   pages into placeholder reservations and crash GTA VI at boot (`0x80000003`, GH #35);
+///   additionally Windows `MEM_PHYSICAL` forbids `VirtualProtect` (`larp-gpu::watch`),
+///   sub-range `MEM_COMMIT` (`#6901`), and multi-VA PFN aliasing.
+/// - `On` (`1`/`on`/`true`/`yes`): opt-in only — activates the real `MEM_RESERVE | MEM_PHYSICAL`
 ///   2 MiB AWE arena for all non-alias-pool allocations when `SeLockMemoryPrivilege`
 ///   is granted (falling back cleanly if unavailable or refused).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -672,10 +673,8 @@ pub(crate) fn awe_stats_snapshot() -> AweStats {
 }
 
 /// Pure eligibility gate for 2 MiB AWE physical section allocations.
-/// - `Off`: never eligible.
-/// - `On`: all non-alias-pool allocations when probe succeeded and no fallback latched.
-/// - `Auto`: eligible `>= 2 MiB` (`>= 32 * 64 KiB`) non-alias-pool allocations once
-///   `SeLockMemoryPrivilege` and the 2 MiB AWE probe succeed.
+/// - `Off` / `Auto`: never allocates AWE pages (avoids placeholder/MEM_PHYSICAL mismatch, GH #35).
+/// - `On`: opt-in only — activates non-pool allocations when probe succeeded and no fallback latched.
 fn awe_should_back_pages(
     mode: AweMode,
     available: bool,
@@ -686,11 +685,7 @@ fn awe_should_back_pages(
     if !available || failed || is_alias_pool || pages_64k == 0 || pages_64k > MAX_AWE_PAGES_64K {
         return false;
     }
-    match mode {
-        AweMode::Off => false,
-        AweMode::On => true,
-        AweMode::Auto => pages_64k >= AWE_64K_PER_2MB,
-    }
+    matches!(mode, AweMode::On)
 }
 
 /// Pure eligibility gate for `MEM_RESERVE | MEM_PHYSICAL` AWE reservations.
@@ -698,11 +693,7 @@ fn awe_should_back_reservation(mode: AweMode, available: bool, failed: bool, siz
     if !available || failed || size < PAGE || !size.is_multiple_of(PAGE) {
         return false;
     }
-    match mode {
-        AweMode::Off => false,
-        AweMode::On => true,
-        AweMode::Auto => size >= AWE_2MB_BYTES && size.is_multiple_of(AWE_2MB_BYTES),
-    }
+    matches!(mode, AweMode::On)
 }
 
 /// Computes how many 64 KiB `MMVAD`s are collapsed into 2 MiB AWE chunks for `pages_64k` pages.
@@ -750,9 +741,9 @@ fn awe_api() -> Option<AweApi> {
                     "xmem: LARP_XMEM_AWE=1 active (2 MiB AllocateUserPhysicalPages / MapUserPhysicalPagesScatter arena)"
                 );
             } else {
-                tracing::info!(
-                    "xmem: LARP_XMEM_AWE=auto active (SeLockMemoryPrivilege present; >=2 MiB physical sections backed by 2 MiB AWE arena, watch/MEM_COMMIT caveat applies)"
-                );
+                    tracing::info!(
+                        "xmem: LARP_XMEM_AWE=auto probe passed (SeLockMemoryPrivilege present); staying on 2 MiB MEM_LARGE_PAGES / 64 KiB SEC_RESERVE to avoid placeholder mismatch (GH #35; LARP_XMEM_AWE=1 opts in)"
+                    );
             }
             Some(api)
         }
@@ -5541,22 +5532,22 @@ mod working_set_tests {
 
     #[test]
     fn awe_auto_eligibility_fallback_accounting_and_free_teardown() {
-        // `Off` never activates; `On` activates non-pool sizes; `Auto` activates >= 2 MiB only.
+        // `Off` and `Auto` stay off (avoiding GH #35 placeholder/AWE mismatch); `On` opts in.
         assert!(!awe_should_back_pages(AweMode::Off, true, false, false, 64));
         assert!(!awe_should_back_pages(AweMode::Auto, false, false, false, 64));
         assert!(!awe_should_back_pages(AweMode::Auto, true, true, false, 64));
         assert!(!awe_should_back_pages(AweMode::Auto, true, false, true, 64));
         assert!(!awe_should_back_pages(AweMode::Auto, true, false, false, 31));
-        assert!(awe_should_back_pages(AweMode::Auto, true, false, false, 32));
-        assert!(awe_should_back_pages(AweMode::Auto, true, false, false, 1024));
+        assert!(!awe_should_back_pages(AweMode::Auto, true, false, false, 32));
+        assert!(!awe_should_back_pages(AweMode::Auto, true, false, false, 1024));
         assert!(awe_should_back_pages(AweMode::On, true, false, false, 1));
         assert!(!awe_should_back_pages(AweMode::On, true, false, false, MAX_AWE_PAGES_64K + 1));
 
-        // Reservation alignment gate: 2 MiB aligned in `Auto`, 64 KiB aligned in `On`.
+        // Reservation gate: `Auto` stays on placeholders; `On` opts in for 64 KiB-aligned sizes.
         assert!(!awe_should_back_reservation(AweMode::Auto, true, false, PAGE));
         assert!(!awe_should_back_reservation(AweMode::Auto, true, false, AWE_2MB_BYTES + PAGE));
-        assert!(awe_should_back_reservation(AweMode::Auto, true, false, AWE_2MB_BYTES));
-        assert!(awe_should_back_reservation(AweMode::Auto, true, false, 4 * AWE_2MB_BYTES));
+        assert!(!awe_should_back_reservation(AweMode::Auto, true, false, AWE_2MB_BYTES));
+        assert!(!awe_should_back_reservation(AweMode::Auto, true, false, 4 * AWE_2MB_BYTES));
         assert!(awe_should_back_reservation(AweMode::On, true, false, PAGE));
         assert!(!awe_should_back_reservation(AweMode::On, true, false, PAGE + 1));
 
