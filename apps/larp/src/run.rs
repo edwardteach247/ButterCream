@@ -418,6 +418,7 @@ pub fn run(
     // then install longest-first recording order right after (P2: LARP_RECORD_ORDER).
     crate::subrender_order::check(image.base());
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
+    crate::poolfix::pre_subrender_recorder_lift(&hash, image.base());
     let subrender_threads =
         crate::subrender::recording_threads(&hash, image.base()).map_err(anyhow::Error::msg)?;
     larp_hle::spin_floor::set_recorders(subrender_threads as u32, true);
