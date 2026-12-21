@@ -62,8 +62,19 @@ function Sync-FastRuntimeDlls([string]$ProfileName) {
     }
     $srTarget = Join-Path $repoRoot "target\shader-replace"
     $srDst = Join-Path $binDir "shader-replace"
-    if ((Test-Path -LiteralPath $srTarget -PathType Container) -and -not (Test-Path -LiteralPath $srDst)) {
-        cmd.exe /c "mklink /J `"$srDst`" `"$srTarget`"" | Out-Null
+    if (Test-Path -LiteralPath $srTarget -PathType Container) {
+        $needLink = $true
+        if (Test-Path -LiteralPath $srDst) {
+            $item = Get-Item -LiteralPath $srDst -Force
+            if ($item.LinkType -eq "Junction" -and ($item.Target -contains $srTarget)) {
+                $needLink = $false
+            } else {
+                Remove-Item -LiteralPath $srDst -Recurse -Force
+            }
+        }
+        if ($needLink) {
+            cmd.exe /c "mklink /J `"$srDst`" `"$srTarget`"" | Out-Null
+        }
     }
     foreach ($pat in @("nvngx_*.dll", "sl.*.dll", "dxcompiler.dll", "dxil.dll", "SDL3.dll")) {
         Get-ChildItem -LiteralPath $seedSrc -Filter $pat -File -ErrorAction SilentlyContinue | ForEach-Object {

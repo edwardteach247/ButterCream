@@ -351,34 +351,6 @@ pub(crate) fn dispatch_expanded_mesh(list: &HostList, pipe: &ExpandedMeshPipe, g
     let _ = dispatch_expanded_mesh_with_epoch(list, pipe, &mut epoch, group_count_x);
 }
 
-/// Indirect Tier-B fallback placeholder wired once `wt-v7l-shader` supplies the `space2`
-/// `mesh_emu_meta` indirect argument emitter ABI.
-pub(crate) fn execute_indirect_mesh_expanded(
-    list: &HostList,
-    pipe: &ExpandedMeshPipe,
-    _src: (&ID3D12Resource, u64),
-    _count: Option<(&ID3D12Resource, u64)>,
-    _stride: u32,
-    max_records: u32,
-) -> bool {
-    if max_records == 0 {
-        return true;
-    }
-    let Some(ring) = ring() else {
-        return false;
-    };
-    let mut epoch = MeshListEpoch::new(ring.half_bytes);
-    let Some(_cmd_off) = epoch.alloc_cmd_slot() else {
-        return false;
-    };
-    let Some(_meta_off) = epoch.alloc_meta_slot() else {
-        return false;
-    };
-    emit_cs_to_vs_barrier(&list.list7);
-    let _ = pipe;
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -80,14 +80,10 @@ pub(crate) struct CornerPsoDesc<'a> {
     pub sample_mask: u32,
     pub raster: D3D12_RASTERIZER_DESC,
     pub depth: D3D12_DEPTH_STENCIL_DESC,
-    pub depth1: D3D12_DEPTH_STENCIL_DESC1,
-    pub depth_bounds: bool,
     pub targets: D3D12_RT_FORMAT_ARRAY,
     pub depth_format: DXGI_FORMAT,
     pub samples: DXGI_SAMPLE_DESC,
     pub flags: D3D12_PIPELINE_STATE_FLAGS,
-    pub name: &'a str,
-    pub cache: bool,
 }
 
 /// Builds a standard `D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE` graphics PSO descriptor
@@ -160,44 +156,6 @@ pub(crate) fn dispatch_corner_mesh(list: &HostList, vertices_per_group: u32, gro
         list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list.list.DrawInstanced(vertices_per_group, group_count_x, 0, 0);
     }
-}
-
-/// Executes an indirect Corner `vs_6_6` mesh draw via `crate::indirect`'s `cs_5_1` clamp
-/// shader (`CORNER_MESH_EXPAND` 3-dword -> 4-dword rewrite with full `count_buf` support)
-/// and the cached 1-argument `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW` signature (`stride = 16`).
-pub(crate) fn execute_indirect_mesh_corner(
-    list: &HostList,
-    vertices_per_group: u32,
-    src: (&ID3D12Resource, u64),
-    count: Option<(&ID3D12Resource, u64)>,
-    stride: u32,
-    max_records: u32,
-) -> bool {
-    if vertices_per_group == 0 || max_records == 0 {
-        return true;
-    }
-    let Some((dst, dst_at)) =
-        crate::indirect::expand_corner_mesh_draw(list, src, count, stride, max_records, vertices_per_group)
-    else {
-        return false;
-    };
-    let Some(sig) = crate::indirect::corner_mesh_draw_signature() else {
-        return false;
-    };
-    // SAFETY: `dst` holds `max_records * 16` bytes written by `expand_corner_mesh_draw`
-    // and ordered by `Wait::ClampAfter`; `sig` is an immortal 1-arg `DRAW` signature.
-    unsafe {
-        list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        list.list.ExecuteIndirect(
-            sig,
-            max_records,
-            &dst,
-            dst_at,
-            count.map(|(buf, _)| buf),
-            count.map_or(0, |(_, off)| off),
-        );
-    }
-    true
 }
 
 #[cfg(test)]

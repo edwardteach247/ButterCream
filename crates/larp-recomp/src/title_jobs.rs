@@ -17,13 +17,13 @@ pub const FIND_KEY_INDEX_RVA: usize = 0x004_7dc0;
 pub const EMPTY_BUCKET_TABLE_RVA: usize = 0x55a_e100;
 pub const RELEASE_DEPENDANTS_RVA: usize = 0x4e5_3ad0;
 
-pub(crate) const FIND_KEY_INDEX_PROLOGUE: &[u8] = &[0x56, 0x83, 0x79, 0x1c, 0x00];
 pub(crate) const EMPTY_BUCKET_TABLE_PROLOGUE: &[u8] =
     &[0x56, 0x48, 0x8b, 0x81, 0x10, 0x00, 0x0f, 0x00];
 pub(crate) const RELEASE_DEPENDANTS_PROLOGUE: &[u8] = &[
     0x48, 0x0f, 0xbf, 0xc2, 0x48, 0xc7, 0xc2, 0xe0, 0xfd, 0xff, 0xff,
 ];
 
+#[cfg(test)]
 #[inline(always)]
 unsafe fn read_u16(at: usize) -> u16 {
     // SAFETY: caller guarantees `at` is readable for 2 bytes.
@@ -64,14 +64,23 @@ unsafe fn write_usize(at: usize, value: usize) {
 // 1. Key index lookup (`+0x0047dc0`, 283 call sites)
 // -----------------------------------------------------------------------------
 
+#[cfg(test)]
 const IDX_CAPACITY_AT: usize = 0x18;
+#[cfg(test)]
 const IDX_ENTRIES_AT: usize = 0x1c;
+#[cfg(test)]
 const IDX_PAIRS_AT: usize = 0x20;
+#[cfg(test)]
 const IDX_ITEM_AT: usize = 0x28;
+#[cfg(test)]
 const IDX_RUN_AT: usize = 0x6c;
+#[cfg(test)]
 const IDX_ITEM_KEY_AT: usize = 0x1c;
+#[cfg(test)]
 const IDX_PAIR_BYTES: usize = 8;
+#[cfg(test)]
 const IDX_PLACE_AT: usize = 4;
+#[cfg(test)]
 const IDX_EMPTY: u32 = u32::MAX;
 
 /// Replacement for `find(index, key, found) -> bool` (`+0x0047dc0`): returns 1
@@ -81,6 +90,7 @@ const IDX_EMPTY: u32 = u32::MAX;
 /// Matches the title's ABI contract: `index` is a valid index whose hash table
 /// (when `entries != 0`) contains at least one `u32::MAX` sentinel slot, and
 /// `found` points to 4 writable bytes.
+#[cfg(test)]
 pub(crate) unsafe extern "system" fn find_key_index(index: usize, key: u32, found: usize) -> u32 {
     let place = if unsafe { read_u32(index + IDX_ENTRIES_AT) } == 0 {
         let run = u32::from(unsafe { read_u16(index + IDX_RUN_AT) });
@@ -311,13 +321,10 @@ pub(crate) unsafe extern "system" fn release_dependants_avx2(graph: usize, job: 
 
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
-    let mut targets = Vec::with_capacity(3);
-    targets.push(FunctionTarget {
-        name: "TITLE_FindKeyIndex",
-        offset: FIND_KEY_INDEX_RVA,
-        prologue: FIND_KEY_INDEX_PROLOGUE,
-        replacement: find_key_index as *const () as usize,
-    });
+    // Note: `FIND_KEY_INDEX_RVA` (`+0x0047dc0`) is already surgically recompiled
+    // by `lookup::vic_OpenHashLookupU32` when `LARP_RECOMP_LOOKUP` is on; keep
+    // `find_key_index` tested in Rust while avoiding a duplicate prologue mismatch WARN.
+    let mut targets = Vec::with_capacity(2);
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
         targets.push(FunctionTarget {

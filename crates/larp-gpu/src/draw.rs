@@ -28524,8 +28524,8 @@ fn readable_unstaged(
             );
         }
         (View::Unordered(resource, ..), ResourceType::Uav) => {
-            let (copy, twin) = match crate::resource::host_side_ref(*resource as This) {
-                Some((copy, twin)) => (Some(copy), twin.as_ref()),
+            let (copy, twin) = match crate::resource::host_side_with_twin_ref(*resource as This) {
+                Some((copy, twin)) => (Some(copy), twin),
                 None => (None, None),
             };
             return readable_texture_side(

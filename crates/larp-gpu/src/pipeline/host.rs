@@ -935,15 +935,6 @@ fn d16_bias() -> bool {
     })
 }
 
-/// Signals `larp_shader::emit::hpairs` that `HostPipeline::build` safely unpacks
-/// paired 16-bit stage outputs for replaced partners and non-triangle topologies
-/// (`26-mandy 3b20bede0`, `W9D+-3`), strictly gated on hardware `SV_Barycentrics`
-/// support (`NM-0b`, `ButterCream#29`).
-pub(crate) fn arm_half_pairs_pairing_for(barycentrics: bool) {
-    larp_shader::emit::hpairs::set_wine(crate::host::on_wine());
-    larp_shader::emit::hpairs::set_host_pairing_ready(barycentrics);
-}
-
 /// Called from `pipeline::prepare_host()` before D3D12 device init: sets Wine mode
 /// and defers `set_host_pairing_ready` until `hostcaps::of(device)` queries hardware
 /// `SV_Barycentrics` (preventing 1,257 self-sabotaged VS+PS `0x80070057` refusals
@@ -2755,14 +2746,10 @@ impl HostPipeline {
                                         sample_mask,
                                         raster,
                                         depth: g.depth,
-                                        depth1: g.depth1(),
-                                        depth_bounds,
                                         targets: g.targets,
                                         depth_format: g.depth_format,
                                         samples: g.samples,
                                         flags,
-                                        name: &pso_name,
-                                        cache,
                                     },
                                 );
                                 if depth_bounds {

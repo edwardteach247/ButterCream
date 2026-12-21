@@ -1435,10 +1435,11 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
                 }
             }
         }
-        // V3-5.1: IndirectionTable variant (`indirection/`) with wide, SM 6.10, and quad sub-variants.
+        // V3-5.1: IndirectionTable variant (`indirection/`) with wide, SM 6.10, quad, and miss sub-variants.
         if let Some(mut ind) = load_overlay(file, &ind_dir, "indirection", &mut refused) {
             attach_model(&mut ind, &ind_6_10, "6.10 indirection", true, &mut refused);
             attach_quad(&mut ind, &ind_dir, k, &mut refused);
+            attach_miss(&mut ind, &ind_dir, k, &mut refused);
             if let Some(w) = ind.wide.as_deref_mut() {
                 attach_model(w, &ind_wide_6_10, "6.10 indirection wide", true, &mut refused);
                 attach_quad(w, &ind_wide_dir, k, &mut refused);

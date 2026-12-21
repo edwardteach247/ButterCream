@@ -885,7 +885,7 @@ impl Module {
     /// masks, shifts, selects and joins that packed it there. `phis` is keyed by
     /// `(dword_phi, high, keep_nan_payload)` so callers that preserve NaN payloads do not share
     /// an unwrapped `half` phi with arithmetic callers (`02-larpcity` `0a7a86bd`, W11D-7f).
-    pub(crate) fn packed_half(
+    pub(super) fn packed_half(
         &mut self,
         at: usize,
         x: V,

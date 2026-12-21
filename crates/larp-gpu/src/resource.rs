@@ -642,23 +642,37 @@ fn no_twin_ptr() -> *mut Option<std::sync::Arc<Twin>> {
     std::ptr::addr_of!(NO_TWIN) as *mut Option<std::sync::Arc<Twin>>
 }
 
+/// Returns an already-materialized colour twin for `this` without triggering
+/// lazy allocation (`W14A-17`, `LARP_LAZY_DEPTH_UAV_TWIN`).
+#[inline]
+fn existing_twin_ref<'a>(
+    this: This,
+    eager_twin: &'a Option<std::sync::Arc<Twin>>,
+) -> Option<&'a std::sync::Arc<Twin>> {
+    use std::sync::atomic::Ordering::Acquire;
+    if let Some(t) = eager_twin {
+        return Some(t);
+    }
+    let p = resource(this).host.lazy_twin.load(Acquire);
+    if p.is_null() || p == no_twin_ptr() {
+        return None;
+    }
+    // SAFETY: non-null non-sentinel `p` points to a leaked `Box<Option<Arc<Twin>>>`
+    // freed only in `drop_host_copy` / `Resource::drop` via deferred `host::retire`.
+    unsafe { (*p).as_ref() }
+}
+
 /// Ensures the colour twin for depth-UAV texture `this` exists (when allowed), returning a
 /// borrowed reference valid as long as `this`'s `Hosted` allocation stays live.
 fn ensure_twin_ref<'a>(this: This) -> Option<&'a std::sync::Arc<Twin>> {
     use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     let (host, existing) = hosted_ref(this, true)?;
-    if let Some(t) = existing {
+    if let Some(t) = existing_twin_ref(this, existing) {
         return Some(t);
     }
     let r = resource(this);
-    let p = r.host.lazy_twin.load(Acquire);
-    if !p.is_null() {
-        if p == no_twin_ptr() {
-            return None;
-        }
-        // SAFETY: non-null non-sentinel `p` points to a leaked `Box<Option<Arc<Twin>>>`
-        // freed only in `drop_host_copy` / `Resource::drop` via deferred `host::retire`.
-        return unsafe { (*p).as_ref() };
+    if r.host.lazy_twin.load(Acquire) == no_twin_ptr() {
+        return None;
     }
     if r.desc.flags & 6 != 6 {
         return None;
@@ -3407,6 +3421,26 @@ pub(crate) fn host_side_ref<'a>(this: This) -> Option<&'a Made> {
     hosted_ref(this, true)
 }
 
+/// Like [`host_side_ref`], returning any already-materialized eager OR lazy
+/// colour twin without triggering lazy allocation (`W14A-17`).
+#[inline]
+pub(crate) fn host_side_existing_twin_ref<'a>(
+    this: This,
+) -> Option<(&'a std::sync::Arc<HostTexture>, Option<&'a std::sync::Arc<Twin>>)> {
+    if this.is_null() {
+        return None;
+    }
+    let (host, eager_twin) = hosted_ref(this, true)?;
+    Some((host, existing_twin_ref(this, eager_twin)))
+}
+
+/// Owned counterpart of [`host_side_existing_twin_ref`].
+#[inline]
+pub(crate) fn host_side_existing_twin(this: This) -> Option<Made> {
+    let (host, twin) = host_side_existing_twin_ref(this)?;
+    Some((host.clone(), twin.cloned()))
+}
+
 /// Like [`host_side_ref`], but lazily materializes a depth-UAV colour twin when
 /// `LARP_LAZY_DEPTH_UAV_TWIN` is active (`W14A-17`, `82-cal b1bbfdc`).
 #[inline]
@@ -3422,7 +3456,7 @@ pub(crate) fn host_side_with_twin_ref<'a>(
 }
 
 /// Owned counterpart of [`host_side_with_twin_ref`].
-#[allow(dead_code)]
+#[inline]
 pub(crate) fn host_side_with_twin(this: This) -> Option<Made> {
     let (host, twin) = host_side_with_twin_ref(this)?;
     Some((host.clone(), twin.cloned()))

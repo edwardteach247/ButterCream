@@ -4942,9 +4942,13 @@ impl Read {
     ) {
         use windows::core::Interface;
         let [from, to] = r.layout;
-        let need_twin_layout = from == LAYOUT_UNORDERED_ACCESS
-            || to == LAYOUT_UNORDERED_ACCESS
-            || !scoped_multi_barriers();
+        let is_uav_layout = |l: u32| {
+            matches!(
+                l,
+                LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS
+            )
+        };
+        let need_twin_layout = is_uav_layout(from) || is_uav_layout(to) || !scoped_multi_barriers();
         let (at, tex_raw, depth_unordered, twin_opt) = if (r.resource != 0)
             & (r.resource == last_tex.resource)
             & !(last_tex.depth_unordered & need_twin_layout & last_tex.twin.is_none())
@@ -4955,11 +4959,13 @@ impl Read {
             let depth_unordered = !resource.is_null() && crate::resource::depth_and_unordered(resource);
             let need_twin = depth_unordered && need_twin_layout;
             // `W14A-17` (`82-cal b1bbfdc`): only materialize a depth-UAV texture's colour
-            // twin when a barrier actually touches `UNORDERED_ACCESS` (or legacy global mode).
+            // twin when a barrier actually touches `UNORDERED_ACCESS` (or legacy global mode);
+            // once materialized, subsequent non-UAV barriers MUST still receive the existing
+            // twin so depth<->twin synchronization runs on every transition.
             let Some((copy, twin_ref)) = (if need_twin {
                 crate::resource::host_side_with_twin_ref(resource)
             } else {
-                crate::resource::host_side_ref(resource).map(|(c, t)| (c, t.as_ref()))
+                crate::resource::host_side_existing_twin_ref(resource)
             }) else {
                 self.refused += 1;
                 return;

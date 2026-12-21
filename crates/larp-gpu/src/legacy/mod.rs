@@ -23,8 +23,6 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
-
 use crate::host::HostList;
 
 pub mod mesh_corner;
@@ -310,32 +308,6 @@ pub(crate) fn dispatch_mesh_legacy(list: &HostList, exec: &MeshExec, group_count
         }
         MeshExec::ExpandedCs(pipe) => {
             mesh_expand::dispatch_expanded_mesh(list, pipe, group_count_x);
-        }
-    }
-}
-
-/// Executes an indirect mesh draw through a non-native [`MeshExec`], preserving
-/// `count_buf` clamping and budget limits via `crate::indirect::expand_corner_mesh_draw`.
-pub(crate) fn execute_indirect_mesh_legacy(
-    list: &HostList,
-    exec: &MeshExec,
-    src: (&ID3D12Resource, u64),
-    count: Option<(&ID3D12Resource, u64)>,
-    stride: u32,
-    max_records: u32,
-) -> bool {
-    match exec {
-        MeshExec::Native => false,
-        MeshExec::CornerVs { vertices_per_group } => mesh_corner::execute_indirect_mesh_corner(
-            list,
-            *vertices_per_group,
-            src,
-            count,
-            stride,
-            max_records,
-        ),
-        MeshExec::ExpandedCs(pipe) => {
-            mesh_expand::execute_indirect_mesh_expanded(list, pipe, src, count, stride, max_records)
         }
     }
 }
