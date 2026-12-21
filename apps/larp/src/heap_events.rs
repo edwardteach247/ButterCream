@@ -407,7 +407,7 @@ fn print_seen() {
         "heap events: since the start: page walks stopped at the pool's length {}, pages or cursors outside the \
          pool {}, marks of a page's earlier lifetime {}; bytes below the trimmed cursor at the nested enqueue: \
          kicks {}, ends of phase {}; transient bytes allocated inside an async kick {}; material binds ended while a \
-         material setter ran {}, waiting for a setter of the bound material {}",
+         material setter ran {}, waiting for a setter of the bound material {}, record pool overflows {}",
         n(WALK_STOPPED),
         n(OUTSIDE),
         n(STALE_MARK),
@@ -416,6 +416,7 @@ fn print_seen() {
         n(ASYNC_KICK_ALLOCATED),
         n(BIND_WHILE_SETTING),
         n(BIND_WAITED),
+        crate::record_room::refused(),
     );
 }
 
@@ -1545,9 +1546,16 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
             if pool != 0 {
                 let records: usize = load(pool + r.records_at);
                 let stride = load::<u32>(pool + r.stride_at) as usize;
-                let index = (result & r.index_mask) as usize;
-                if records != 0 {
-                    heapfeed::written(records + index * stride, r.record, Event::RecordPool);
+                if let Some(address) = crate::record_room::record_address(
+                    r.index_mask,
+                    r.record,
+                    result,
+                    crate::record_room::EMPTY_INDEX,
+                    records,
+                    stride,
+                    None,
+                ) {
+                    heapfeed::written(address, r.record, Event::RecordPool);
                 }
             }
         }

@@ -1374,7 +1374,8 @@ extern "C" fn late_may_grow(block: u64) -> i32 {
 /// - `32 MiB` on `9..13 GiB` (and `< 9 GiB` <= 1440p) GPUs;
 /// - `8 MiB` on `< 9 GiB` GPUs at `> 4 MP` (`4K`, `14-minixs`) to slash stranded
 ///   D3D12MA slack (`~306 MiB -> ~150 MiB`);
-/// Override via `LARP_TEXHEAP_BLOCK_MB` (`8..=128`).
+/// Override via `LARP_TEXHEAP_BLOCK_MB` or `LNX_TEX_BLOCK_MB` (`8..=256`;
+/// `87-lnx-xsp` `c006062`).
 pub(crate) const BLOCK: u64 = 64 << 20;
 const BLOCK_LOW_VRAM: u64 = 32 << 20;
 const BLOCK_LOW_VRAM_4K: u64 = 8 << 20;
@@ -1382,9 +1383,20 @@ const BLOCK_TIGHT_UNDER: u64 = 9 << 30;
 const BLOCK_4K_PIXELS: u64 = 4_000_000;
 
 #[inline]
+fn parse_block_mb_env(primary: Option<&str>, lnx_alias: Option<&str>) -> Option<u64> {
+    primary
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .or_else(|| {
+            lnx_alias
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|mb| (8..=256).contains(mb))
+        })
+}
+
+#[inline]
 fn choose_block_size_for_res(budget: Option<u64>, low_vram: bool, pixels: u64, env_mb: Option<u64>) -> u64 {
     if let Some(mb) = env_mb {
-        return mb.clamp(8, 128) << 20;
+        return mb.clamp(8, 256) << 20;
     }
     const HIGH_VRAM_BUDGET: u64 = 13 << 30;
     if budget.is_some_and(|b| b > 0 && b < BLOCK_TIGHT_UNDER) && pixels > BLOCK_4K_PIXELS {
@@ -1405,9 +1417,15 @@ fn choose_block_size(budget: Option<u64>, low_vram: bool, env_mb: Option<u64>) -
 pub(crate) fn block_size() -> u64 {
     static SIZE: OnceLock<u64> = OnceLock::new();
     *SIZE.get_or_init(|| {
-        let env_mb = std::env::var("LARP_TEXHEAP_BLOCK_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok());
+        let primary = std::env::var("LARP_TEXHEAP_BLOCK_MB").ok();
+        let lnx = std::env::var("LNX_TEX_BLOCK_MB").ok();
+        let env_mb = parse_block_mb_env(primary.as_deref(), lnx.as_deref());
+        if primary.is_none() && env_mb.is_some() {
+            tracing::info!(
+                mb = env_mb.unwrap_or(0),
+                "LNX_TEX_BLOCK_MB: streamed texture heap block override"
+            );
+        }
         if env_mb.is_none() && crate::host::uma_opt() {
             return 16 << 20;
         }
@@ -2356,6 +2374,12 @@ mod tests {
         assert_eq!(choose_block_size(Some(14 << 30), false, None), BLOCK);
         assert_eq!(choose_block_size(Some(14 << 30), true, None), BLOCK_LOW_VRAM);
         assert_eq!(choose_block_size(Some(10 << 30), false, Some(64)), BLOCK);
+        assert_eq!(choose_block_size(Some(10 << 30), false, Some(256)), 256 << 20);
+        assert_eq!(super::parse_block_mb_env(Some("48"), Some("32")), Some(48));
+        assert_eq!(super::parse_block_mb_env(None, Some("32")), Some(32));
+        assert_eq!(super::parse_block_mb_env(None, Some("256")), Some(256));
+        assert_eq!(super::parse_block_mb_env(None, Some("4")), None);
+        assert_eq!(super::parse_block_mb_env(None, Some("512")), None);
 
         // RTDS (0x1084) vs non-RTDS (0x1044): must not confuse the shared DENY_BUFFERS bit (0x04).
         let rtds = super::SpareSpec {
