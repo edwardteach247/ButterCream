@@ -190,8 +190,11 @@ static FENCES: Mutex<Fences> = Mutex::new(Fences { pending: Vec::new(), sums: Ve
 /// from the pending ones here.
 const PENDING_MOST: usize = 4096;
 
-/// The title called a queue's `Signal` of `fence` to `value`.
+/// The title called a queue's `Signal` of `fence` to `value`. Always forwarded
+/// to [`crate::fence::asked`] so null-event CPU waits covered by this signal
+/// avoid stalling behind unrelated flights (`20-tequila 367020e`, `W14A-15`).
 pub(crate) fn signalled(fence: usize, value: u64) {
+    crate::fence::asked(fence as crate::object::This, value);
     if !crate::cardzones::sums() {
         return;
     }
@@ -475,4 +478,22 @@ pub(crate) fn take() -> Waits {
     }
     waits.sleeps.sort_by(|a, b| (b.asleep_ms + b.between_ms).total_cmp(&(a.asleep_ms + a.between_ms)));
     waits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::{S_OK, This};
+
+    #[test]
+    fn queue_signal_records_asked_value_even_without_card_times() {
+        let mut fence: This = std::ptr::null();
+        let made = crate::fence::create(std::ptr::null(), 0, 0, crate::fence::FENCE_IIDS.as_ptr(), &mut fence);
+        assert_eq!(made, S_OK);
+        signalled(fence as usize, 7);
+        signalled(fence as usize, 3);
+        assert!(crate::fence::covers(fence, 7));
+        assert!(!crate::fence::covers(fence, 8));
+        crate::object::release(fence);
+    }
 }
