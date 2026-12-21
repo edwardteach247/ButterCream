@@ -241,7 +241,7 @@ impl<'a> Lower<'a> {
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let (valid, tmin) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
+        let (valid, tmin, tmax) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
@@ -290,20 +290,32 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
-        // (CommittedRayT)
-        let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
-        self.s.m.terminate(done, Term::Br(join));
-        self.cur = join;
-        let phi = self.s.m.phi(join, i1);
-        self.s.m.set_phi(phi, vec![(hit, done), (fls, c)]);
-        let mut values = vec![(phi, fls)];
-        if let Some(t) = t {
+        let (phi, phi_t) = if site.needs_t() {
+            // V7-A3: execute CommittedRayT (op 200) strictly inside the hit-guarded block
+            // across all vendors (including NVIDIA) so no GPU invokes it on a miss.
+            let read_hit = self.s.m.new_block();
+            self.s.m.terminate(done, Term::CondBr(hit, read_hit, join));
+            let t = self.s.op(read_hit, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+            self.s.m.terminate(read_hit, Term::Br(join));
+            let tru = self.s.m.bool(true);
+            let phi = self.s.m.phi(join, i1);
+            self.s.m.set_phi(phi, vec![(tru, read_hit), (fls, done), (fls, c)]);
             let phi_t = self.s.m.phi(join, f32t);
-            self.s.m.set_phi(phi_t, vec![(t, done), (no_t, c)]);
+            self.s.m.set_phi(phi_t, vec![(t, read_hit), (no_t, done), (no_t, c)]);
+            (phi, Some(phi_t))
+        } else {
+            self.s.m.terminate(done, Term::Br(join));
+            let phi = self.s.m.phi(join, i1);
+            self.s.m.set_phi(phi, vec![(hit, done), (fls, c)]);
+            (phi, None)
+        };
+        self.cur = join;
+        let mut values = vec![(phi, fls)];
+        if let Some(phi_t) = phi_t {
             values.push((phi_t, no_t));
         }
         let out = self.end_guarded(gate, &values);
-        Ok(Traced { hit: out[0], t: t.map(|_| out[1]) })
+        Ok(Traced { hit: out[0], t: phi_t.map(|_| out[1]) })
     }
 
     /// The structure site `s` traces against and its ray, as `inst` (at E) reads them.
@@ -346,8 +358,9 @@ impl<'a> Lower<'a> {
 
     /// Whether the ray is valid (every input ordered, `max(tmin, 0.0) <= tmax`), along with
     /// non-negative `tmin` so `0.0 <= TMin <= TMax` holds unconditionally at bit level even
-    /// under subnormal FTZ (`larpcity/larp#4550`).
-    fn ray_valid(&mut self, tmin: V, clamp_tmin: bool, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
+    /// under subnormal FTZ (`larpcity/larp#4550`), and `tmax` with `+Inf` (`0x7F80_0000`)
+    /// clamped to `f32::MAX` (`0x7F7F_FFFF`) (`WL-D1`).
+    fn ray_valid(&mut self, tmin: V, clamp_tmin: bool, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V, V) {
         emit_ray_valid(&mut self.s, self.cur, tmin, clamp_tmin, tmax, origin, direction)
     }
 
@@ -379,8 +392,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let (valid, tmin) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
+        let (valid, tmin, tmax) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         ray[6] = self.as_int(tmin);
+        ray[7] = self.as_int(tmax);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,
@@ -394,7 +408,7 @@ impl<'a> Lower<'a> {
         args.extend(direction);
         args.push(tmax);
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
-        if sites::counted() {
+        if sites::counted() && !sites::is_dynamic(s.site) {
             self.body_count(trace, s, 0);
         }
         self.s.m.terminate(trace, Term::Br(join));
@@ -421,7 +435,7 @@ impl<'a> Lower<'a> {
         let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
         let fls = self.s.m.bool(false);
         let mut into = vec![(fls, c), (more, step)];
-        if sites::counted() {
+        if sites::counted() && !sites::is_dynamic(s.site) {
             let count = self.s.m.new_block();
             self.s.m.terminate(step, Term::CondBr(more, count, join));
             self.body_count(count, s, 1);
@@ -441,32 +455,12 @@ impl<'a> Lower<'a> {
     /// The field registers' values from the query's getters (`committed`: the committed
     /// hit's, else the candidate's), in [`sites::Field::slot`] order, in block `c`.
     fn query_fields(&mut self, c: usize, rq: V, committed: bool) -> Vec<V> {
-        let i32t = self.s.t.i32;
-        // (Candidate / Committed InstanceID, InstanceContributionToHitGroupIndex,
-        // InstanceIndex, GeometryIndex, PrimitiveIndex)
-        let ops: [(u32, u32); 5] = [(202, 208), (214, 215), (201, 207), (203, 209), (204, 210)];
-        let mut out = Vec::with_capacity(ops.len());
-        for (slot, &(candidate, commit)) in ops.iter().enumerate() {
-            let op = if committed { commit } else { candidate };
-            let mut v = self.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[rq]);
-            if slot == 3 {
-                // (the geometry's word holds its index from bit 8)
-                let eight = self.s.m.i32(8);
-                v = self.s.m.bin(c, Bin::Shl, v, eight);
-            }
-            out.push(v);
-        }
-        out
+        emit_query_fields(&mut self.s, c, rq, committed)
     }
 
     /// The triangle's barycentrics (`committed`: the committed hit's), in block `c`.
     fn query_barycentrics(&mut self, c: usize, rq: V, committed: bool) -> [V; 2] {
-        let f32t = self.s.t.f32;
-        let op = if committed { 194 } else { 193 };
-        let (i, j) = (self.s.m.i8(0), self.s.m.i8(1));
-        let bi = self.s.op(c, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, op, &[rq, i]);
-        let bj = self.s.op(c, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, op, &[rq, j]);
-        [bi, bj]
+        emit_query_barycentrics(&mut self.s, c, rq, committed)
     }
 
     /// The hit kind of a triangle hit: 0xFE front face, 0xFF back face.
@@ -547,7 +541,7 @@ impl<'a> Lower<'a> {
         let (commit, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(yes, commit, join));
         self.s.op(commit, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[rq]);
-        if sites::counted() {
+        if sites::counted() && !sites::is_dynamic(s.site) {
             self.body_count(commit, s, 2);
         }
         self.s.m.terminate(commit, Term::Br(join));
@@ -556,10 +550,11 @@ impl<'a> Lower<'a> {
     }
 
     /// Reads committed ray-query state only for traced lanes (`run`), and branches on
-    /// `COMMITTED_TRIANGLE_HIT` before reading triangle/instance getters (`entry -> test -> read -> join`).
-    /// Per DXR 1.1, only `CommittedStatus` (184) and `CommittedRayT` (200) are valid on a miss;
+    /// `COMMITTED_TRIANGLE_HIT` before reading ALL committed getters including `CommittedRayT`
+    /// (`entry -> test -> read -> join`) across all vendors including NVIDIA (`V7-A3`).
+    /// On a miss, only `CommittedStatus` (184) executes; `CommittedRayT` (200),
     /// `CommittedTriangleFrontFace` (192), barycentrics (194), and instance/geometry/primitive
-    /// getters (207-210, 215) are UB on miss (`04-jaxe` `6a57cb3`).
+    /// getters (207-210, 215) execute strictly inside the hit-guarded block (`04-jaxe` `6a57cb3`).
     fn committed_record(
         &mut self,
         entry: usize,
@@ -571,64 +566,17 @@ impl<'a> Lower<'a> {
         needs_bary: bool,
         needs_fields: bool,
     ) -> (usize, Vec<V>) {
-        let test = self.s.m.new_block();
-        let join = self.s.m.new_block();
-        self.s.m.terminate(entry, Term::CondBr(run, test, join));
-        let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
-        let status = self.s.op(test, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
-        // COMMITTED_TRIANGLE_HIT = 1
-        let one = self.s.m.i32(1);
-        let hit = self.s.m.cmp(test, pred::EQ, status, one);
-        let t = needs_t.then(|| self.s.op(test, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
-        let (fls, tru, zero, no_t) = (
-            self.s.m.bool(false),
-            self.s.m.bool(true),
-            self.s.m.i32(0),
-            self.s.m.f32(0),
-        );
-        let needs_hit_getters = needs_front || needs_geometry || needs_bary || needs_fields;
-        let (read, values): (Option<usize>, Vec<(V, V, V)>) = if needs_hit_getters {
-            let read = self.s.m.new_block();
-            self.s.m.terminate(test, Term::CondBr(hit, read, join));
-            let mut values = vec![(tru, fls, fls)];
-            if let Some(t) = t {
-                values.push((t, t, no_t));
-            }
-            if needs_front {
-                let front = self.s.op(read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
-                values.push((front, fls, fls));
-            }
-            if needs_geometry {
-                let geometry = self.s.op(read, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
-                values.push((geometry, zero, zero));
-            }
-            if needs_bary {
-                values.extend(self.query_barycentrics(read, rq, true).map(|v| (v, no_t, no_t)));
-            }
-            if needs_fields {
-                values.extend(self.query_fields(read, rq, true).into_iter().map(|v| (v, zero, zero)));
-            }
-            self.s.m.terminate(read, Term::Br(join));
-            (Some(read), values)
-        } else {
-            self.s.m.terminate(test, Term::Br(join));
-            let mut values = vec![(hit, hit, fls)];
-            if let Some(t) = t {
-                values.push((t, t, no_t));
-            }
-            (None, values)
-        };
-        let mut out = Vec::with_capacity(values.len());
-        for (on_hit, on_miss, untraced) in values {
-            let phi = self.s.m.phi(join, self.s.m.type_of(on_hit));
-            let incoming = match read {
-                Some(read) => vec![(on_hit, read), (on_miss, test), (untraced, entry)],
-                None => vec![(on_miss, test), (untraced, entry)],
-            };
-            self.s.m.set_phi(phi, incoming);
-            out.push(phi);
-        }
-        (join, out)
+        emit_committed_record(
+            &mut self.s,
+            entry,
+            run,
+            rq,
+            needs_t,
+            needs_front,
+            needs_geometry,
+            needs_bary,
+            needs_fields,
+        )
     }
 
     /// At X', under the guard: the outputs and the committed field registers from the
@@ -643,7 +591,7 @@ impl<'a> Lower<'a> {
             Some(g) => self.s.m.bin(c, Bin::And, g, traced),
             None => traced,
         };
-        let counted = sites::counted();
+        let counted = sites::counted() && !sites::is_dynamic(s.site);
         let needs_t = counted || site.outputs.iter().any(|o| o.1 == Meaning::CommittedTOrEntry);
         let needs_front = counted || site.outputs.iter().any(|o| o.1 == Meaning::HitKind);
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
@@ -773,7 +721,119 @@ impl<'a> Lower<'a> {
     }
 }
 
-/// Checks that the ray is ordered (no NaN) and its non-negative lower bound fits inside TMax.
+/// Reads committed ray-query state only for traced lanes (`run`), and branches on
+/// `COMMITTED_TRIANGLE_HIT` before reading ALL committed getters including `CommittedRayT`
+/// (`entry -> test -> read -> join`) across all vendors including NVIDIA (`V7-A3`).
+fn emit_committed_record(
+    s: &mut crate::emit::shader::Shader,
+    entry: usize,
+    run: V,
+    rq: V,
+    needs_t: bool,
+    needs_front: bool,
+    needs_geometry: bool,
+    needs_bary: bool,
+    needs_fields: bool,
+) -> (usize, Vec<V>) {
+    let test = s.m.new_block();
+    let join = s.m.new_block();
+    s.m.terminate(entry, Term::CondBr(run, test, join));
+    let (i1, i32t, f32t) = (s.t.i1, s.t.i32, s.t.f32);
+    let status = s.op(test, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+    // COMMITTED_TRIANGLE_HIT = 1
+    let one = s.m.i32(1);
+    let hit = s.m.cmp(test, pred::EQ, status, one);
+    let (fls, tru, zero, no_t) = (
+        s.m.bool(false),
+        s.m.bool(true),
+        s.m.i32(0),
+        s.m.f32(0),
+    );
+    let needs_hit_getters = needs_t || needs_front || needs_geometry || needs_bary || needs_fields;
+    let (read, values): (Option<usize>, Vec<(V, V, V)>) = if needs_hit_getters {
+        let read = s.m.new_block();
+        s.m.terminate(test, Term::CondBr(hit, read, join));
+        let mut values = vec![(tru, fls, fls)];
+        if needs_t {
+            // V7-A3: CommittedRayT (op 200) strictly inside the hit-guarded block.
+            let t = s.op(read, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+            values.push((t, no_t, no_t));
+        }
+        if needs_front {
+            let front = s.op(read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+            values.push((front, fls, fls));
+        }
+        if needs_geometry {
+            let geometry = s.op(read, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+            values.push((geometry, zero, zero));
+        }
+        if needs_bary {
+            values.extend(emit_query_barycentrics(s, read, rq, true).map(|v| (v, no_t, no_t)));
+        }
+        if needs_fields {
+            values.extend(emit_query_fields(s, read, rq, true).into_iter().map(|v| (v, zero, zero)));
+        }
+        s.m.terminate(read, Term::Br(join));
+        (Some(read), values)
+    } else {
+        s.m.terminate(test, Term::Br(join));
+        (None, vec![(hit, hit, fls)])
+    };
+    let mut out = Vec::with_capacity(values.len());
+    for (on_hit, on_miss, untraced) in values {
+        let phi = s.m.phi(join, s.m.type_of(on_hit));
+        let incoming = match read {
+            Some(read) => vec![(on_hit, read), (on_miss, test), (untraced, entry)],
+            None => vec![(on_miss, test), (untraced, entry)],
+        };
+        s.m.set_phi(phi, incoming);
+        out.push(phi);
+    }
+    (join, out)
+}
+
+fn emit_query_fields(s: &mut crate::emit::shader::Shader, c: usize, rq: V, committed: bool) -> Vec<V> {
+    let i32t = s.t.i32;
+    let ops: [(u32, u32); 5] = [(202, 208), (214, 215), (201, 207), (203, 209), (204, 210)];
+    let mut out = Vec::with_capacity(ops.len());
+    for (slot, &(candidate, commit)) in ops.iter().enumerate() {
+        let op = if committed { commit } else { candidate };
+        let mut v = s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[rq]);
+        if slot == 3 {
+            let eight = s.m.i32(8);
+            v = s.m.bin(c, Bin::Shl, v, eight);
+        }
+        out.push(v);
+    }
+    out
+}
+
+fn emit_query_barycentrics(s: &mut crate::emit::shader::Shader, c: usize, rq: V, committed: bool) -> [V; 2] {
+    let f32t = s.t.f32;
+    let op = if committed { 194 } else { 193 };
+    let (i, j) = (s.m.i8(0), s.m.i8(1));
+    let bi = s.op(c, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, op, &[rq, i]);
+    let bj = s.op(c, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, op, &[rq, j]);
+    [bi, bj]
+}
+
+/// Clamps `+Inf` (`0x7F80_0000`) `TMax` to `f32::MAX` (`0x7F7F_FFFF`) with a bitwise
+/// IEEE-754 check (never SM6 `isfinite()`, never `fcmp`), preserving NaN, `-0.0`, `-Inf`,
+/// and all finite values (`WL-D1`, `66-native-runtime-amd` `8752678a` `NR2`, GPL-3.0-or-later).
+fn clamp_tmax_inf(s: &mut crate::emit::shader::Shader, c: usize, tmax: V) -> (V, V) {
+    let i32t = s.t.i32;
+    let inf = s.m.i32(f32::INFINITY.to_bits());
+    let fmax = s.m.i32(f32::MAX.to_bits());
+    let raw_bits = s.m.cast(c, Cast::Bitcast, tmax, i32t);
+    let is_pos_inf = s.m.cmp(c, pred::EQ, raw_bits, inf);
+    let clamped_bits = s.m.select(c, is_pos_inf, fmax, raw_bits);
+    let clamped_tmax = s.m.cast(c, Cast::Bitcast, clamped_bits, s.t.f32);
+    (clamped_bits, clamped_tmax)
+}
+
+/// Checks that the ray is ordered (no NaN) and its non-negative lower bound fits inside TMax,
+/// clamping `+Inf` `TMax` to `f32::MAX` (`WL-D1`) BEFORE ordering checks so `tmin == +Inf,
+/// tmax == +Inf` is cleanly rejected instead of passing `TMin > TMax` to `TraceRayInline`.
 /// Compares the endpoint bits so the guard agrees with the range passed to TraceRayInline
 /// even when floating-point comparisons flush subnormals (`larpcity/larp#4550`), and uses
 /// bit-exact integer NaN detection (`umax(bitcast(v) & 0x7FFF_FFFF) <= 0x7F80_0000`) instead
@@ -787,11 +847,11 @@ fn emit_ray_valid(
     tmax: V,
     origin: [V; 3],
     direction: [V; 3],
-) -> (V, V) {
+) -> (V, V, V) {
     let i32t = s.t.i32;
     let inf = s.m.i32(f32::INFINITY.to_bits());
     let abs_mask = s.m.i32(0x7FFF_FFFF);
-    let max_bits = s.m.cast(c, Cast::Bitcast, tmax, i32t);
+    let (max_bits, clamped_tmax) = clamp_tmax_inf(s, c, tmax);
     let neg_zero = s.m.i32((-0.0_f32).to_bits());
     let max_is_neg_zero = s.m.cmp(c, pred::EQ, max_bits, neg_zero);
     let (mut valid, clamped_tmin, mut max_abs): (V, V, Option<V>) =
@@ -831,5 +891,112 @@ fn emit_ray_valid(
         let ordered = s.m.cmp(c, pred::IULE, acc, inf);
         valid = s.m.bin(c, Bin::And, valid, ordered);
     }
-    (valid, clamped_tmin)
+    (valid, clamped_tmin, clamped_tmax)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    /// Verifies `WL-D1`: `emit_ray_valid` clamps `+Inf` (`0x7F80_0000`) `TMax` to `f32::MAX`
+    /// (`0x7F7F_FFFF`) with a bitwise IEEE-754 check (zero `fcmp`, zero `isfinite`) before
+    /// `TraceRayInline`.
+    #[test]
+    fn emit_ray_valid_clamps_pos_inf_tmax_bitwise_without_isfinite() {
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let tmin = s.m.f32(0);
+        let tmax_inf = s.m.f32(f32::INFINITY.to_bits());
+        let origin = [s.m.f32(0); 3];
+        let dir = [s.m.f32(0), s.m.f32(0), s.m.f32(1.0_f32.to_bits())];
+        let (_valid, _tmin_out, tmax_out) = emit_ray_valid(&mut s, entry, tmin, false, tmax_inf, origin, dir);
+        let _ = tmax_out;
+        let ir = s.m.print_ir();
+        assert!(
+            ir.contains("2139095040") || ir.contains("7f800000"),
+            "expected bitwise +Inf (0x7F80_0000) check in IR:\n{ir}"
+        );
+        assert!(
+            ir.contains("2139095039") || ir.contains("7f7fffff"),
+            "expected f32::MAX (0x7F7F_FFFF) clamp target in IR:\n{ir}"
+        );
+        assert!(!ir.contains("fcmp"), "emit_ray_valid must not emit fcmp:\n{ir}");
+        assert!(!ir.contains("isfinite"), "must never emit SM6 isfinite:\n{ir}");
+    }
+
+    /// Verifies `V7-A3`: real `emit_committed_record` places `CommittedRayT` (op 200) AND all
+    /// other committed getters strictly inside the hit-guarded basic block across ALL vendors
+    /// (including NVIDIA), never in the `CommittedStatus` (op 184) block. Also checks the
+    /// `needs_t`-only path (`needs_front = needs_geometry = needs_bary = needs_fields = false`).
+    #[test]
+    fn committed_record_guards_committed_ray_t_and_all_getters_all_vendors() {
+        for is_nvidia in [false, true] {
+            for all_getters in [false, true] {
+                let prev_nv = super::super::host_nvidia();
+                super::super::set_host_nvidia(is_nvidia);
+                let mut s = Shader::new(false);
+                let entry = s.entry;
+                let rq_flags = s.m.i32(0);
+                let rq = s.op(entry, "allocateRayQuery", Attr::NoUnwind, s.t.i32, 178, &[rq_flags]);
+                let run = s.m.bool(true);
+                let (join, out) = emit_committed_record(
+                    &mut s,
+                    entry,
+                    run,
+                    rq,
+                    true,
+                    all_getters,
+                    all_getters,
+                    all_getters,
+                    all_getters,
+                );
+                assert_eq!(out.len(), if all_getters { 11 } else { 2 });
+                s.m.terminate(join, Term::Ret);
+                let ir = s.m.print_ir();
+                super::super::set_host_nvidia(prev_nv);
+
+                // Parse constant value IDs printed by `Module::print_ir()` (`cN = tM Int(opcode)`).
+                let const_id = |opcode: u32| -> Option<String> {
+                    let needle = format!("Int({opcode})");
+                    ir.lines().find_map(|line| {
+                        let (lhs, rhs) = line.split_once(" = ")?;
+                        if lhs.starts_with('c') && rhs.ends_with(&needle) {
+                            Some(format!("Const({})", &lhs[1..]))
+                        } else {
+                            None
+                        }
+                    })
+                };
+                let blocks: Vec<&str> = ir.split("\nb").collect();
+                let c184 = const_id(184).expect("const 184 (CommittedStatus)");
+                let c200 = const_id(200).expect("const 200 (CommittedRayT)");
+                let status_bb = blocks
+                    .iter()
+                    .find(|b| b.contains(&format!("[{c184},")) || b.contains(&format!("[{c184}]")))
+                    .expect("op 184 block");
+                assert!(
+                    !status_bb.contains(&format!("[{c200},")) && !status_bb.contains(&format!("[{c200}]")),
+                    "CommittedRayT (200) must NOT share block with CommittedStatus (184) (nvidia={is_nvidia}, all={all_getters}):\n{ir}"
+                );
+                assert!(
+                    status_bb.contains("CondBr("),
+                    "CommittedStatus (184) block must branch on hit before CommittedRayT:\n{ir}"
+                );
+                let t_bb = blocks
+                    .iter()
+                    .find(|b| b.contains(&format!("[{c200},")) || b.contains(&format!("[{c200}]")))
+                    .expect("op 200 block");
+                if all_getters {
+                    for op in [192u32, 194, 207, 208, 209, 210, 215] {
+                        let cop = const_id(op).unwrap_or_else(|| panic!("const {op} missing:\n{ir}"));
+                        assert!(
+                            t_bb.contains(&format!("[{cop},")) || t_bb.contains(&format!("[{cop}]")),
+                            "missing committed getter op {op} ({cop}) in hit-guarded block:\n{ir}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
