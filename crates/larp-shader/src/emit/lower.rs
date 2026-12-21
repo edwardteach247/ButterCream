@@ -1757,7 +1757,7 @@ pub(super) fn lower_expanded_mesh(
     let (ask, together, wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     let direct = Direct::of(&[]);
     loop {
-        let lower = Lower::new(parts, &shared, &shared.ieee, &bad, &ask, &together, &wavewise, &direct);
+        let lower = Lower::new_expanded(parts, &shared, &shared.ieee, &bad, &ask, &together, &wavewise, &direct);
         match lower.run_expanded_mesh(layout.clone()) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(more)) => {
@@ -9650,6 +9650,34 @@ impl<'a> Lower<'a> {
         wavewise: &'a HashSet<usize>,
         direct: &'a Direct,
     ) -> Self {
+        Self::new_inner(x, shared, ieee, bad, ask, together, wavewise, direct, false)
+    }
+
+    fn new_expanded(
+        x: &'a Parts<'a>,
+        shared: &'a Shared<'a>,
+        ieee: &'a IeeeUses,
+        bad: &'a HashMap<Value, Why>,
+        ask: &'a HashSet<usize>,
+        together: &'a HashSet<usize>,
+        wavewise: &'a HashSet<usize>,
+        direct: &'a Direct,
+    ) -> Self {
+        Self::new_inner(x, shared, ieee, bad, ask, together, wavewise, direct, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        x: &'a Parts<'a>,
+        shared: &'a Shared<'a>,
+        ieee: &'a IeeeUses,
+        bad: &'a HashMap<Value, Why>,
+        ask: &'a HashSet<usize>,
+        together: &'a HashSet<usize>,
+        wavewise: &'a HashSet<usize>,
+        direct: &'a Direct,
+        expanded: bool,
+    ) -> Self {
         #[cfg(test)]
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         let p = x.p;
@@ -9726,22 +9754,35 @@ impl<'a> Lower<'a> {
         let mut guest_lds_words: Option<u32> = None;
         let mut bounds: Option<(u32, HashSet<Value>)> = None;
         let in_loop = &shared.in_loop[..];
-        if let StageIo::Cs(cs) = x.native.io {
-            s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes().max(super::by_hash::lds_bytes(&x.native.code).unwrap_or(0)) / 4;
-            // by hash: the LDS the program's own arrays take, short of what the console allocates
-            if let Some(own) = super::by_hash::current_lowering().own_barriers {
-                s.lds_dwords = s.lds_dwords.min(own);
-            }
-            guest_lds_words = Some(s.lds_dwords);
-            let derived = group_derived(p, x.io, &shared.phi_at, &shared.readers);
-            if !derived.is_empty() && s.lds_dwords > 0 {
-                bounds = Some((s.lds_dwords, derived));
+        let compute_like = match &x.native.io {
+            StageIo::Cs(cs) => Some((
+                cs.threads,
+                cs.lds_bytes()
+                    .max(super::by_hash::lds_bytes(&x.native.code).unwrap_or(0))
+                    / 4,
+                true,
+            )),
+            StageIo::Ms(ms) if expanded => Some(([ms.threads, 1, 1], ms.lds_bytes.div_ceil(4), false)),
+            _ => None,
+        };
+        if let Some((cs_threads, init_lds_dwords, is_real_cs)) = compute_like {
+            s.threads = Some(cs_threads);
+            s.lds_dwords = init_lds_dwords;
+            if is_real_cs {
+                // by hash: the LDS the program's own arrays take, short of what the console allocates
+                if let Some(own) = super::by_hash::current_lowering().own_barriers {
+                    s.lds_dwords = s.lds_dwords.min(own);
+                }
+                guest_lds_words = Some(s.lds_dwords);
+                let derived = group_derived(p, x.io, &shared.phi_at, &shared.readers);
+                if !derived.is_empty() && s.lds_dwords > 0 {
+                    bounds = Some((s.lds_dwords, derived));
+                }
             }
             // each host wave on its own, with no barrier but the console's (`by_hash::OWN_BARRIERS`
             // or static `auto_own_barriers` phase proof)
             let own_barriers =
-                own_barriers_lds(p, x.st, x.native).is_some() && LOCAL_WAVES.get();
+                is_real_cs && own_barriers_lds(p, x.st, x.native).is_some() && LOCAL_WAVES.get();
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -9759,9 +9800,9 @@ impl<'a> Lower<'a> {
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty()
                 // Pairing maps both logical thread IDs through the host lane.
-                || LANE_PAIRS.get();
+                || (is_real_cs && LANE_PAIRS.get());
             let mut wave = if x.native.wave64 { 64 } else { 32 };
-            let group = cs.threads.iter().product::<u32>();
+            let group = cs_threads.iter().product::<u32>();
             let one_wave = group <= wave;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves â€“ DPP rows,
@@ -9883,7 +9924,7 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
-                                lds_left = lds_left_out(p, x.st, blocks, meet, cs.threads);
+                                lds_left = lds_left_out(p, x.st, blocks, meet, cs_threads);
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -10015,7 +10056,7 @@ impl<'a> Lower<'a> {
                 // eliminating the entry LDS counter, `GroupMemoryBarrierWithGroupSync`, and
                 // `atomicrmw add 32` prologue.
                 if wave32_native() && (group <= 32 || group % 32 == 0) {
-                    if group > 32 && (cs.threads[1] > 1 || cs.threads[2] > 1) {
+                    if group > 32 && (cs_threads[1] > 1 || cs_threads[2] > 1) {
                         s.force_flat_group = true;
                     }
                 } else {
@@ -10102,7 +10143,11 @@ impl<'a> Lower<'a> {
             }
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
-            s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            // Tier-B `MeshExpand` ran the compute-like `console_lanes`/wave32 setup above;
+            // preserve any `exchange`/`halves`/`scan` LDS dwords it appended.
+            if !expanded {
+                s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            }
             let (mut max_vertices, mut max_primitives) = (ms.max_vertices, ms.max_primitives);
             if super::mesh_decl_bounds()
                 && let Ok(bound) = super::mesh_bounds::prove(p, max_vertices, max_primitives)
@@ -16173,10 +16218,10 @@ impl<'a> Lower<'a> {
     /// the console's wave size (lanes are thread ids in group order there).
     /// Pixel lanes match only within a quad.
     fn cross_lane(&mut self, quad: bool) -> Result<(), Why> {
-        if self.s.mesh.is_some() {
-            // shortcut: no wave size for mesh shaders in SM 6.6, so host
-            // lanes cannot follow the console's; emulate through group-shared
-            // memory if mesh programs turn out to need these.
+        if self.s.mesh.is_some() && !(self.expand.is_some() && self.console_lanes) {
+            // shortcut: no wave size for native mesh shaders in SM 6.6, so host
+            // lanes cannot follow the console's; Tier-B `MeshExpand` emits `cs_6_6`
+            // with `console_lanes` enabled above and is allowed to use wave ops.
             return Err("a cross-lane operation in a mesh shader");
         }
         if self.s.threads.is_none() && !(quad && self.s.pixel) {
@@ -16426,7 +16471,7 @@ impl<'a> Lower<'a> {
     }
 
     fn lane_index(&mut self) -> V {
-        if self.s.mesh.is_some() {
+        if self.s.mesh.is_some() && !(self.expand.is_some() && self.console_lanes) {
             // The console's lane: mesh code reads no other lanes, so host
             // waves need not match the console's.
             let f = self.mesh_thread();

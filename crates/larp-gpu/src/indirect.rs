@@ -243,6 +243,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 #if SINGLE_RECORD
     // A count buffer can suppress even the only record (`02-larpcity #514`).
     if (!active) {
+        if ((has_count & 512u) != 0) {
+            // Zero both dispatch (+0) and draw (+16) args for Tier-B indirect mesh.
+            for (uint z = 0u; z < 8u; z += 1u) {
+                dst_args[z] = 0u;
+            }
+        }
         return;
     }
     bool over = false;
@@ -408,6 +414,25 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else {
         if (over) {
             groups = uint3(0, 0, 0);
+        }
+        if ((has_count & 512u) != 0) {
+            // Tier-B ExpandedCs indirect (single record, GH #36): `verts_per_group`
+            // packs `(max_groups << 12) | (verts & 0xFFF)`. Writes D3D12_DISPATCH_ARGUMENTS
+            // at +0 ([gx, 1, 1, 0]) and D3D12_DRAW_ARGUMENTS at +16 ([verts, gx, 0, 0]).
+            uint max_g = verts_per_group >> 12u;
+            uint vpg_only = verts_per_group & 0xFFFu;
+            uint gx = min(groups.x, max_g);
+            uint act = (gx == 0u || vpg_only == 0u) ? 0u : 1u;
+            uint ogx = (act == 0u) ? 0u : gx;
+            dst_args[0] = ogx;
+            dst_args[1] = act;
+            dst_args[2] = act;
+            dst_args[3] = 0u;
+            dst_args[4] = (act == 0u) ? 0u : vpg_only;
+            dst_args[5] = ogx;
+            dst_args[6] = 0u;
+            dst_args[7] = 0u;
+            return;
         }
         if ((has_count & 256u) != 0) {
             // Tier-A Corner Mesh rewrite: 3-dword [gx, gy, gz] -> 4-dword
@@ -971,6 +996,102 @@ const MESH_1D_ZERO_YZ: u32 = 128;
 /// Tier-A Corner Mesh rewrite: 3-dword `[gx, gy, gz]` -> 4-dword `D3D12_DRAW_ARGUMENTS`
 /// `[verts_per_group, clamped_gx, 0, 0]` (`NM-2c`; bit 8 since bits 6 and 7 are taken).
 pub(crate) const CORNER_MESH_EXPAND: u32 = 256;
+/// Tier-B ExpandedCs indirect mesh rewrite (single record, GH #36): writes
+/// `D3D12_DISPATCH_ARGUMENTS` `[gx, 1, 1, 0]` at +0 and `D3D12_DRAW_ARGUMENTS`
+/// `[verts_per_group, gx, 0, 0]` at +16, clamping `gx <= max_groups`.
+pub(crate) const EXPANDED_MESH_INDIRECT: u32 = 512;
+
+/// Packs `(verts_per_group, max_groups)` into `verts_per_group` root constant for
+/// [`EXPANDED_MESH_INDIRECT`]: low 12 bits hold `verts_per_group` (`<= 3,069`),
+/// high 20 bits hold `max_groups` (`<= 1,048,575`).
+#[inline]
+pub(crate) fn pack_expanded_mesh_indirect_arg(verts_per_group: u32, max_groups: u32) -> Option<u32> {
+    if verts_per_group == 0 || verts_per_group > 0xFFF || max_groups == 0 {
+        return None;
+    }
+    let capped_g = max_groups.min(0xF_FFFF);
+    Some((capped_g << 12) | verts_per_group)
+}
+
+/// Pure reference model of [`EXPANDED_MESH_INDIRECT`] matching `SOURCE` word-for-word.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn rewrite_expanded_mesh_record(
+    src: [u32; 3],
+    verts_per_group: u32,
+    max_groups: u32,
+    max_mesh_1d: u32,
+    over_budget: bool,
+    one_dim_x: bool,
+) -> ([u32; 4], [u32; 4]) {
+    if over_budget || src[0] == 0 || src[0] > max_mesh_1d || verts_per_group == 0 || max_groups == 0 {
+        return ([0, 0, 0, 0], [0, 0, 0, 0]);
+    }
+    if !one_dim_x && (src[1] == 0 || src[2] == 0) {
+        return ([0, 0, 0, 0], [0, 0, 0, 0]);
+    }
+    let gx = src[0].min(max_groups.min(0xF_FFFF));
+    ([gx, 1, 1, 0], [verts_per_group & 0xFFF, gx, 0, 0])
+}
+
+/// Records, in `list`, a 1-record `cs_5_1` clamp+rewrite pass converting a 3-dword
+/// indirect mesh record `[gx, gy, gz]` (respecting optional `count_buf` and per-list
+/// budget) into `[gx, 1, 1, 0]` (`DISPATCH` at `+0`) and `[verts_per_group, gx, 0, 0]`
+/// (`DRAW` at `+16`) clamped to `gx <= max_groups` (`GH #36`).
+pub(crate) fn expand_tier_b_mesh_args(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    verts_per_group: u32,
+    max_groups: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (10, stride, 1);
+    validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let packed = pack_expanded_mesh_indirect_arg(verts_per_group, max_groups)?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(32)?;
+    clamp_into_at_with_verts(
+        list,
+        c,
+        (&dst, at),
+        budget,
+        src,
+        count,
+        spec,
+        EXPANDED_MESH_INDIRECT | ONE_DIM_MESH,
+        packed,
+    )
+    .then_some((dst, at))
+}
+
+/// Cached immortal 1-argument `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH` command signature
+/// (`ByteStride = 16`, `pRootSignature = None`) for Tier-B indirect mesh expansion (`GH #36`).
+pub(crate) fn expanded_mesh_dispatch_signature() -> Option<&'static ID3D12CommandSignature> {
+    static SIG: std::sync::OnceLock<Option<SendCommandSignature>> = std::sync::OnceLock::new();
+    SIG.get_or_init(|| {
+        let device = &host()?.device;
+        let arg = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0::default(),
+        };
+        let desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: 16,
+            NumArgumentDescs: 1,
+            pArgumentDescs: &arg,
+            NodeMask: 0,
+        };
+        let mut out: Option<ID3D12CommandSignature> = None;
+        // SAFETY: `arg` lives on stack; `pRootSignature = None` as required for pure DISPATCH.
+        unsafe {
+            device
+                .CreateCommandSignature(&desc, None, &mut out)
+                .ok()?;
+        }
+        out.map(SendCommandSignature)
+    })
+    .as_ref()
+    .map(|s| &s.0)
+}
 
 /// Pure reference model of `CORNER_MESH_EXPAND` matching `SOURCE` word-for-word.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1449,7 +1570,7 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 /// (all clamp/split/rect-expand modes; diagnostic check bit 3 falls back to `Clamp` CS).
 #[inline]
 pub(crate) const fn workgraph_clamp_eligible(how: u32) -> bool {
-    (how & (8 | CORNER_MESH_EXPAND)) == 0
+    (how & (8 | CORNER_MESH_EXPAND | EXPANDED_MESH_INDIRECT)) == 0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1502,7 +1623,9 @@ fn clamp_into_at_with_verts(
 /// clamp mode `how` (`IN_PARTS`, `RECT_EXPAND_INDEXED`, `CORNER_MESH_EXPAND`, or in-stride copy).
 #[inline]
 fn clamp_dst_bytes(how: u32, src_bytes: u64, records: u32) -> Option<u64> {
-    if (how & IN_PARTS) != 0 {
+    if (how & EXPANDED_MESH_INDIRECT) != 0 {
+        Some(32)
+    } else if (how & IN_PARTS) != 0 {
         u64::from(records).checked_mul(u64::from(SPLIT) * PART_BYTES)
     } else if (how & (RECT_EXPAND_INDEXED | CORNER_MESH_EXPAND)) != 0 {
         u64::from(records).checked_mul(16)
@@ -4235,6 +4358,31 @@ mod tests {
         assert!(!workgraph_clamp_eligible(CORNER_MESH_EXPAND));
         assert_eq!(clamp_dst_bytes(CORNER_MESH_EXPAND, 12 * 10, 10), Some(160));
         assert_eq!(clamp_dst_bytes(CORNER_MESH_EXPAND | ONE_DIM_MESH, 12 * 4, 4), Some(64));
+        assert_eq!(EXPANDED_MESH_INDIRECT & (CORNER_MESH_EXPAND | ONE_DIM_MESH | MESH_1D_ZERO_YZ | IN_PARTS | RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED | 8 | 1), 0);
+        assert!(!workgraph_clamp_eligible(EXPANDED_MESH_INDIRECT));
+        assert_eq!(clamp_dst_bytes(EXPANDED_MESH_INDIRECT | ONE_DIM_MESH, 12, 1), Some(32));
+        let packed = pack_expanded_mesh_indirect_arg(768, 2048).expect("pack");
+        assert_eq!(packed & 0xFFF, 768);
+        assert_eq!(packed >> 12, 2048);
+        assert_eq!(pack_expanded_mesh_indirect_arg(0, 10), None);
+        assert_eq!(pack_expanded_mesh_indirect_arg(4096, 10), None);
+        assert_eq!(pack_expanded_mesh_indirect_arg(12, 0), None);
+        assert_eq!(
+            rewrite_expanded_mesh_record([64, 0, 0], 768, 100, 65535, false, true),
+            ([64, 1, 1, 0], [768, 64, 0, 0])
+        );
+        assert_eq!(
+            rewrite_expanded_mesh_record([500, 1, 1], 768, 100, 65535, false, true),
+            ([100, 1, 1, 0], [768, 100, 0, 0])
+        );
+        assert_eq!(
+            rewrite_expanded_mesh_record([64, 1, 1], 768, 100, 65535, true, true),
+            ([0, 0, 0, 0], [0, 0, 0, 0])
+        );
+        assert_eq!(
+            rewrite_expanded_mesh_record([u32::MAX, 1, 1], 768, 100, 65535, false, true),
+            ([0, 0, 0, 0], [0, 0, 0, 0])
+        );
         assert_eq!(rewrite_corner_mesh_record([32, 1, 1], 384, 65_535, false, true), [384, 32, 0, 0]);
         assert_eq!(rewrite_corner_mesh_record([32, 0, 0], 384, 65_535, false, true), [384, 32, 0, 0]);
         assert_eq!(rewrite_corner_mesh_record([32, 0, 1], 384, 65_535, false, false), [0, 0, 0, 0]);

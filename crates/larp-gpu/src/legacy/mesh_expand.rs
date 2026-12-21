@@ -420,6 +420,89 @@ pub(crate) fn dispatch_expanded_mesh_with_epoch(
     true
 }
 
+/// Indirect Tier-B fallback (`GH #36`): clamps `[gx, gy, gz]` (and optional `count_buf`)
+/// on the GPU to `max_groups = ring.half_bytes / aligned_rec_bytes`, emits a stage-scoped
+/// `vs_to_cs_reuse_barrier` so the full active ping-pong half can be safely reused at
+/// offset 0 after any prior Tier-B draw on the same command list, then runs
+/// `ExecuteIndirect(DISPATCH)` -> `cs_to_vs_barrier` -> `ExecuteIndirect(DRAW)`.
+///
+/// Caller MUST have already called `prepare_with_pipeline(list, p, false)` so `&pipe.root`,
+/// RTV/DSV/viewports, and pixel-stage descriptor bindings are live.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_expanded_mesh_indirect_with_epoch(
+    list: &HostList,
+    pipe: &ExpandedMeshPipe,
+    epoch: &mut MeshListEpoch,
+    src_args: (&ID3D12Resource, u64),
+    count_arg: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    bind_cs_stage: impl FnOnce(&HostList) -> bool,
+) -> bool {
+    if pipe.max_primitives == 0 || pipe.record_bytes_per_group == 0 {
+        return true;
+    }
+    let Some(ring) = ring() else {
+        return false;
+    };
+    let Some(dispatch_sig) = crate::indirect::expanded_mesh_dispatch_signature() else {
+        return false;
+    };
+    let Some(draw_sig) = crate::indirect::corner_mesh_draw_signature() else {
+        return false;
+    };
+    let aligned_group_bytes = u64::from(pipe.record_bytes_per_group)
+        .max(INDIRECT_CMD_ALIGN)
+        .next_multiple_of(INDIRECT_CMD_ALIGN);
+    let max_groups = (ring.half_bytes / aligned_group_bytes).min(u64::from(u32::MAX)) as u32;
+    if max_groups == 0 {
+        return false;
+    }
+    let verts = pipe.max_primitives.saturating_mul(3);
+    // Run the indirect clamp BEFORE binding `pipe.cs_root`/`pipe.cs_pso` so the clamp CS
+    // does not clobber our compute bindings.
+    let Some((dst, dst_at)) = crate::indirect::expand_tier_b_mesh_args(
+        list,
+        src_args,
+        count_arg,
+        stride,
+        verts,
+        max_groups,
+    ) else {
+        return false;
+    };
+    let half = epoch.active_half();
+    // Reuse offset 0 after a full `vs_to_cs_reuse_barrier` so every indirect Tier-B draw
+    // gets the entire ping-pong half (40 MiB / 80 MiB) without exhausting `epoch`.
+    let records_va = ring.records_gpu[half];
+    // `ring.meta` is zero-initialized and read-only (`base_dword = 0`).
+    let meta_va = ring.meta_gpu[half];
+    // Reset `record_cursor = 0` so a following direct Tier-B draw sees
+    // `first_on_list == true` and emits `vs_to_cs_reuse_barrier()` before
+    // writing offset 0, while avoiding artificial ring exhaustion.
+    epoch.record_cursor = 0;
+    // SAFETY: open graphics command list with `&pipe.root` + pixel bindings already set;
+    // `dst` holds 32 B (`DISPATCH` at `dst_at`, `DRAW` at `dst_at + 16`) ordered by
+    // `barriers::clamp_after`.
+    unsafe {
+        emit_global_barrier(&list.list7, vs_to_cs_reuse_barrier());
+        list.list.SetComputeRootSignature(&pipe.cs_root);
+        list.list.SetPipelineState(&pipe.cs_pso);
+        if !bind_cs_stage(list) {
+            list.list.SetPipelineState(&pipe.vs_pso);
+            return false;
+        }
+        list.list.SetComputeRootUnorderedAccessView(pipe.cs_records_param, records_va);
+        list.list.SetComputeRootUnorderedAccessView(pipe.cs_meta_param, meta_va);
+        list.list.ExecuteIndirect(dispatch_sig, 1, &dst, dst_at, None, 0);
+        emit_cs_to_vs_barrier(&list.list7);
+        list.list.SetPipelineState(&pipe.vs_pso);
+        list.list.SetGraphicsRootShaderResourceView(pipe.vs_srv_param, records_va);
+        list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list.list.ExecuteIndirect(draw_sig, 1, &dst, dst_at + 16, None, 0);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
