@@ -3297,6 +3297,9 @@ impl HostHeap {
             } else {
                 null_view(self.cpu(phys));
             }
+            // `phys` is unmapped while quarantined, so skipping WC `strides[phys]=0`
+            // here is safe because `fresh_phys` publish always passes `strides_held[phys]`
+            // (including `Some(0)`) to `patcher.hlsl` (`PATCH_FLAG_META_AT_PHYS`).
             self.set_shift(phys, 0);
             self.write_stride_lockfree_phys(phys, 0);
             self.null_kind[phys as usize].store(
@@ -3955,11 +3958,12 @@ impl HostHeap {
                     if next == cur {
                         return;
                     }
-                    match held.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
+                    match held.compare_exchange_weak(cur, next, std::sync::atomic::Ordering::Release, Relaxed) {
                         Ok(_) => {
                             if phys < self.phys_cap
                                 && self.skip_cpu_strides_mirror.load(Acquire)
                             {
+                                super::mirror::patcher::note_cpu_write_skipped();
                                 if let Some(virt) = self.virt_of_phys(phys) {
                                     self.dirty_ring.record_dirty(virt);
                                 }
@@ -6927,11 +6931,13 @@ fn write_shift_inner<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32) -> b
                 if next == cur {
                     break;
                 }
-                match sh.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
+                match sh.compare_exchange_weak(cur, next, Release, Relaxed) {
                     Ok(_) => {
                         if !skip_wc {
                             // SAFETY: inside `strides_card` (`index < strides_held.len() <= SLOT_STRIDES_COUNT`).
                             unsafe { strides_card.add(index as usize).write_volatile(next) };
+                        } else {
+                            super::mirror::patcher::note_cpu_write_skipped();
                         }
                         meta_changed = true;
                         break;
