@@ -1046,6 +1046,37 @@ mod prompt_style_tests {
     }
 }
 
+/// NVIDIA's D3D12 driver defaults its GPU shader code heap to 512 MiB when no
+/// per-app or global DRS override (`0x001ABC0F`) is set. Passing `Some(512)` to
+/// `pipeline::make` lets the engine avoid flooding the default heap with extra
+/// prebound/resident PSOs (`ButterCream#32`/`#34`), while non-NVIDIA hosts pass `None`.
+#[cfg(any(windows, test))]
+const NV_DEFAULT_SHADER_HEAP_MB: u32 = 512;
+
+#[cfg(any(windows, test))]
+fn effective_nv_shader_heap_mb(mb: Option<u32>) -> u32 {
+    mb.unwrap_or(NV_DEFAULT_SHADER_HEAP_MB)
+}
+
+#[cfg(test)]
+mod nv_shader_heap_tests {
+    use super::{NV_DEFAULT_SHADER_HEAP_MB, effective_nv_shader_heap_mb};
+
+    #[test]
+    fn effective_nv_shader_heap_defaults_to_512_on_nvidia() {
+        assert_eq!(effective_nv_shader_heap_mb(None), NV_DEFAULT_SHADER_HEAP_MB);
+        assert_eq!(effective_nv_shader_heap_mb(Some(512)), 512);
+        assert_eq!(effective_nv_shader_heap_mb(Some(1024)), 1024);
+        assert_eq!(effective_nv_shader_heap_mb(Some(2048)), 2048);
+        let non_nvidia: Option<Option<u32>> = None;
+        let nv_default: Option<Option<u32>> = Some(None);
+        let nv_raised: Option<Option<u32>> = Some(Some(1024));
+        assert_eq!(non_nvidia.map(effective_nv_shader_heap_mb), None);
+        assert_eq!(nv_default.map(effective_nv_shader_heap_mb), Some(512));
+        assert_eq!(nv_raised.map(effective_nv_shader_heap_mb), Some(1024));
+    }
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
@@ -1064,7 +1095,7 @@ pub fn menu_choices(
     {
         if let Some(info) = crate::nvprofile::startup_heap(own_exe) {
             larp_hle::settings::shader_heap_is(Some(info.mb));
-            larp_hle::set_nv_shader_heap_mb(info.mb);
+            larp_hle::set_nv_shader_heap_mb(Some(effective_nv_shader_heap_mb(info.mb)));
             let target = match &info.target {
                 crate::nvprofile::HeapTarget::Ours(cmd) => larp_hle::NvHeapTarget::Ours(cmd.clone()),
                 crate::nvprofile::HeapTarget::Existing(name) => {
@@ -1075,6 +1106,7 @@ pub fn menu_choices(
             larp_hle::note_nv_shader_heap(info.mb, target);
             tracing::info!(
                 mb = ?info.mb,
+                effective_mb = effective_nv_shader_heap_mb(info.mb),
                 target = ?info.target,
                 "nvprofile: startup shader heap reported to device-removed advice"
             );
@@ -1082,7 +1114,7 @@ pub fn menu_choices(
             let key = crate::nvprofile::own_path().unwrap_or_else(|_| "larp.exe".to_owned());
             let heap_mb = crate::nvprofile::query_heap_mb(&key);
             larp_hle::settings::shader_heap_is(heap_mb);
-            larp_hle::set_nv_shader_heap_mb(heap_mb.flatten());
+            larp_hle::set_nv_shader_heap_mb(heap_mb.map(effective_nv_shader_heap_mb));
         }
     }
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
