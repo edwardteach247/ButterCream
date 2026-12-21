@@ -588,8 +588,10 @@ fn install_worker_pools(blake3_hex: &str, base: usize) {
 }
 
 // ---------------------------------------------------------------------------
-// V6-E6 Pillar 3: Retail 1.0.2.1 12-slot recorder cap binary xref audit
-// (`LARP_RECORDER_CAP_LIFT=0|1`, default `0`, fail-closed).
+// V7-E6 Pillar 2: Retail 1.0.2.1 10->15 recorder cap lift via coordinated
+// pre-`subrender` `move_data` relocation of ALL 8 static 12-slot `.data` BSS
+// arrays (345 verified RIP-relative xrefs) + `0x14247116E` `0x0FFF -> 0xFFFF`
+// patch (`LARP_RECORDER_CAP_LIFT=0|1|force`, default `0`, strictly fail-closed).
 //
 // Exhaustive static scan of `game_scarlett_master.exe` (ImageBase `0x140000000`,
 // `.text` `0x1000..0x5f40966`, `.data` `0x67e2000..0xabce398`) proved:
@@ -600,32 +602,23 @@ fn install_worker_pools(blake3_hex: &str, base: usize) {
 //      - `0x1424751CE` (free): `66 f0 09 05 e0 2c 17 05`    (`lock or word [rip+0x5172ce0], ax`)
 //      - `0x145EB21B0` (read): `66 8b 15 01 5d 73 01`       (`mov dx, word [rip+0x1735d01]`)
 //      - `0x145EB21C7` (CAS):  `66 f0 44 0f b1 0d ea 5c 73 01` (`lock cmpxchg word [rip+0x1735cea], r9w`)
-//    (`0x145EB21B0` uses `blsi` + `lzcnt` to yield slot `0..=15` into `[rcx+0x12190]`;
-//     its single direct caller is `0x141B4D8F8`, `e8 b3 48 36 04`.)
 //
 // 2. `[obj + 0x12190]` is loaded at **473** `.text` sites and indexes **8 packed
 //    static `.data` BSS arrays** (NOT `0x14A943AC0`!):
-//      - `0x1475E7EC0` (`12 x 8 = 0x60` B, 2 refs: `0x142490D3D`, `0x144E6B09D`)
-//      - `0x1475E7F20` (`12 x 8 = 0x60` B, 2 refs: `0x142490D5A`, `0x144E6B0FD`)
-//        (bounded immediately by unrelated object `0x1475E7F80`!)
-//      - `0x149AB3B80` (`12 x 4 = 0x30` B, 92 exact RIP-rel refs)
-//      - `0x149AB3BB0` (`12 x 4 = 0x30` B, 81 exact RIP-rel refs)
-//      - `0x149AB3BE0` (`12 x 4 = 0x30` B, 80 exact RIP-rel refs)
-//      - `0x149AB3C10` (`12 x 4 = 0x30` B, 78 exact RIP-rel refs)
-//        (331 refs total across `0x149AB3B80..0x149AB3C40`!)
-//      - `0x1475E8F34` (stride 4, 5 exact RIP-rel refs)
-//      - `0x1475E8F80` (stride 4, 5 exact RIP-rel refs)
+//      - `0x1475E7EC0` (`12 x 8 = 0x60` B -> `16 x 8 = 0x80` B, 2 refs)
+//      - `0x1475E7F20` (`12 x 8 = 0x60` B -> `16 x 8 = 0x80` B, 2 refs)
+//      - `0x149AB3B80` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 92 refs)
+//      - `0x149AB3BB0` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 81 refs)
+//      - `0x149AB3BE0` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 80 refs)
+//      - `0x149AB3C10` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 78 refs)
+//      - `0x1475E8F34` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 5 refs)
+//      - `0x1475E8F80` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 5 refs)
 //
-// 3. `0x14A943AC0` (RVA `0xA94_3AC0`, `.data` BSS, **8-byte heap pointer**, NOT
-//    a 12-slot static array): 137 exact RIP-relative refs = 136 reads + **1 write**
-//    at `0x141F76882` (`48 89 05 37 d2 9c 08`), dynamically allocated with size
-//    `u16 [0x14A943AB8] * 8` (`0x141F76858` writes count; 3,339 bounds-checks read it).
-//
-// Because widening `0x0FFF -> 0xFFFF` alone would immediately overflow the packed
-// 12-slot BSS arrays at `0x1475E7EC0`, `0x1475E7F20`, and `0x149AB3B80..0x149AB3C10`
-// on slot index `>= 12`, `LARP_RECORDER_CAP_LIFT=1` **verifies all 8 core signatures
-// and fails closed** until a coordinated pre-`subrender` `move_data` table relocates
-// all 345 static-array RIP-relative sites together.
+// 3. Before calling `larp_loader::move_data(base, &CTX_MASK16_BSS_ARRAYS)` and
+//    patching `0x14247116E` `0x0FFF -> 0xFFFF`, we verify all 8 core signatures,
+//    exact RIP-relative xref counts (`345`), and **zero interior base+offset
+//    folds** (any RIP-relative operand hitting `rva < target < rva + len` or
+//    cross-array folded displacement fails closed cleanly to `10` recorders!).
 // ---------------------------------------------------------------------------
 
 const RECORDER_CAP_LIFT_ENV: &str = "LARP_RECORDER_CAP_LIFT";
@@ -633,6 +626,25 @@ const RECORDER_SAFE_CAP: usize = 10;
 const RECORDER_MIN_CPUS_FOR_LIFT: usize = 16;
 const CTX_MASK16_STATIC_ARRAYS: usize = 8;
 const CTX_MASK16_STATIC_ARRAY_XREFS: usize = 2 + 2 + 92 + 81 + 80 + 78 + 5 + 5;
+const CTX_MASK16_INIT_RVA: usize = 0x247_116E;
+const CTX_MASK16_INIT_OLD: [u8; 9] = [0x66, 0xC7, 0x05, 0x41, 0x6D, 0x17, 0x05, 0xFF, 0x0F];
+const CTX_MASK16_INIT_NEW: [u8; 9] = [0x66, 0xC7, 0x05, 0x41, 0x6D, 0x17, 0x05, 0xFF, 0xFF];
+
+/// All 8 packed 12-slot `.data` BSS arrays relocated to 16 slots each via
+/// `larp_loader::move_data` before `0x14247116E` is widened from `0x0FFF` to `0xFFFF`.
+const CTX_MASK16_BSS_ARRAYS: [larp_loader::Moved; CTX_MASK16_STATIC_ARRAYS] = [
+    larp_loader::Moved { rva: 0x75E_7EC0, len: 12 * 8, room: 16 * 8, sites: 2, extra: &[], fields: &[] },
+    larp_loader::Moved { rva: 0x75E_7F20, len: 12 * 8, room: 16 * 8, sites: 2, extra: &[], fields: &[] },
+    larp_loader::Moved { rva: 0x9AB_3B80, len: 12 * 4, room: 16 * 4, sites: 92, extra: &[], fields: &[] },
+    larp_loader::Moved { rva: 0x9AB_3BB0, len: 12 * 4, room: 16 * 4, sites: 81, extra: &[], fields: &[] },
+    larp_loader::Moved { rva: 0x9AB_3BE0, len: 12 * 4, room: 16 * 4, sites: 80, extra: &[], fields: &[] },
+    larp_loader::Moved { rva: 0x9AB_3C10, len: 12 * 4, room: 16 * 4, sites: 78, extra: &[], fields: &[] },
+    larp_loader::Moved { rva: 0x75E_8F34, len: 12 * 4, room: 16 * 4, sites: 5, extra: &[], fields: &[] },
+    larp_loader::Moved { rva: 0x75E_8F80, len: 12 * 4, room: 16 * 4, sites: 5, extra: &[], fields: &[] },
+];
+
+static LIFTED_RECORDER_CAP: AtomicUsize = AtomicUsize::new(0);
+static RECORDER_LIFT_DONE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug)]
 struct SigSite {
@@ -645,8 +657,8 @@ struct SigSite {
 const CTX_MASK16_SITES: [SigSite; 4] = [
     SigSite {
         name: "ctx_mask16_init_0fff",
-        rva: 0x247_116E,
-        bytes: &[0x66, 0xC7, 0x05, 0x41, 0x6D, 0x17, 0x05, 0xFF, 0x0F],
+        rva: CTX_MASK16_INIT_RVA,
+        bytes: &CTX_MASK16_INIT_OLD,
     },
     SigSite {
         name: "ctx_mask16_free_lock_or",
@@ -690,26 +702,42 @@ const CTX_PTR_TABLE_SITES: [SigSite; 4] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiftMode {
+    Off,
+    On,
+    Force,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LiftDecision {
     Disabled,
     BelowCpuThreshold { usable_cpus: usize },
     SignatureMismatch { site: &'static str, rva: usize },
-    FailClosedUnrelocatedArrays { target_cap: usize, array_count: usize, total_xrefs: usize },
+    InteriorFold { insn_rva: u32, range_rva: u32, offset: u32 },
+    XrefCountMismatch { range_rva: u32, found: u32, expected: u32 },
+    MoveFailed,
+    PatchFailed,
+    Lifted { target_cap: usize, forced: bool, array_count: usize, total_xrefs: usize },
 }
 
-fn parse_recorder_cap_lift(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+fn parse_recorder_cap_lift_mode(raw: Option<&str>) -> LiftMode {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("force") => LiftMode::Force,
+        Some("1" | "on" | "true" | "yes") => LiftMode::On,
+        _ => LiftMode::Off,
+    }
 }
 
 /// Target lifted recorder ceiling for high-core hosts once all packed 12-slot
-/// BSS arrays are relocated (`14..=16` on 16C/32T Zen 5 X3D, `10` below 16 CPUs).
-fn lifted_recorder_target(usable_cpus: usize) -> usize {
-    if usable_cpus < RECORDER_MIN_CPUS_FOR_LIFT {
-        RECORDER_SAFE_CAP
-    } else if usable_cpus >= 32 {
+/// BSS arrays are relocated (`14..=15` on `>=16` logical CPUs; `14` on `force`
+/// with `<16` CPUs).
+fn lifted_recorder_target(usable_cpus: usize, force: bool) -> usize {
+    if usable_cpus >= 32 {
         15
-    } else {
+    } else if usable_cpus >= RECORDER_MIN_CPUS_FOR_LIFT || force {
         14
+    } else {
+        RECORDER_SAFE_CAP
     }
 }
 
@@ -724,65 +752,290 @@ fn verify_ctx_sites(mut read: impl FnMut(usize, &mut [u8]) -> bool) -> Result<()
     Ok(())
 }
 
-fn evaluate_recorder_cap_lift(
-    requested: bool,
+/// Scans executable code bytes for RIP-relative references into `moved`.
+/// Rejects ANY interior target (`rva < target < rva + len`) or xref-count mismatch
+/// before `larp_loader::move_data` touches a single byte of code.
+#[cfg(test)]
+fn scan_zero_interior_folds(
+    base: u64,
+    code_rva: u32,
+    code_bytes: &[u8],
+    moved: &[larp_loader::Moved],
+) -> Result<[u32; CTX_MASK16_STATIC_ARRAYS], LiftDecision> {
+    let counts = scan_section_counts(base, code_rva, code_bytes, moved)?;
+    for (idx, m) in moved.iter().enumerate() {
+        if counts[idx] != m.sites {
+            return Err(LiftDecision::XrefCountMismatch {
+                range_rva: m.rva,
+                found: counts[idx],
+                expected: m.sites,
+            });
+        }
+    }
+    Ok(counts)
+}
+
+/// Scans executable sections of the mapped PE32+ image at `base` using
+/// [`scan_zero_interior_folds`], failing closed on malformed headers or folds.
+///
+/// # Safety
+/// `base` must point to a mapped PE32+ image whose `.text` sections are readable.
+unsafe fn verify_image_zero_interior_folds(
+    base: usize,
+    moved: &[larp_loader::Moved],
+) -> Result<(), LiftDecision> {
+    // SAFETY: caller guarantees mapped PE32+ image.
+    let sections = unsafe {
+        let u16_at = |off: usize| ((base + off) as *const u16).read_unaligned();
+        let u32_at = |off: usize| ((base + off) as *const u32).read_unaligned();
+        if u16_at(0) != 0x5A4D {
+            return Err(LiftDecision::MoveFailed);
+        }
+        let pe = u32_at(0x3C) as usize;
+        let opt = pe.checked_add(24).ok_or(LiftDecision::MoveFailed)?;
+        if u32_at(pe) != 0x4550 || u16_at(opt) != 0x20B {
+            return Err(LiftDecision::MoveFailed);
+        }
+        let count = u16_at(pe + 6) as usize;
+        let opt_sz = u16_at(pe + 20) as usize;
+        let first = opt.checked_add(opt_sz).ok_or(LiftDecision::MoveFailed)?;
+        let mut secs = Vec::new();
+        for s in 0..count {
+            let at = first + s * 40;
+            if u32_at(at + 36) & 0x2000_0000 != 0 {
+                let va = u32_at(at + 12);
+                let sz = u32_at(at + 8);
+                secs.push((va, sz));
+            }
+        }
+        secs
+    };
+    let mut totals = [0u32; CTX_MASK16_STATIC_ARRAYS];
+    for (va, sz) in sections {
+        // SAFETY: executable section of mapped image.
+        let bytes = unsafe { std::slice::from_raw_parts((base + va as usize) as *const u8, sz as usize) };
+        match scan_section_counts(base as u64, va, bytes, moved) {
+            Ok(c) => {
+                for i in 0..CTX_MASK16_STATIC_ARRAYS {
+                    totals[i] = totals[i].saturating_add(c[i]);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    for (idx, m) in moved.iter().enumerate() {
+        if totals[idx] != m.sites {
+            return Err(LiftDecision::XrefCountMismatch {
+                range_rva: m.rva,
+                found: totals[idx],
+                expected: m.sites,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn scan_section_counts(
+    base: u64,
+    code_rva: u32,
+    code_bytes: &[u8],
+    moved: &[larp_loader::Moved],
+) -> Result<[u32; CTX_MASK16_STATIC_ARRAYS], LiftDecision> {
+    use iced_x86::{Decoder, DecoderOptions};
+    let mut counts = [0u32; CTX_MASK16_STATIC_ARRAYS];
+    let mut at = 0usize;
+    let mut ins = iced_x86::Instruction::default();
+    while at < code_bytes.len() {
+        if code_bytes[at] == 0xCC {
+            at += 1;
+            continue;
+        }
+        let mut decoder = Decoder::with_ip(
+            64,
+            &code_bytes[at..],
+            base + u64::from(code_rva) + at as u64,
+            DecoderOptions::NONE,
+        );
+        let mut good = 0usize;
+        while decoder.can_decode() {
+            decoder.decode_out(&mut ins);
+            if ins.is_invalid() {
+                break;
+            }
+            if ins.is_ip_rel_memory_operand() {
+                if let Some(rel) = ins.ip_rel_memory_address().checked_sub(base)
+                    && let Ok(target_rva) = u32::try_from(rel)
+                {
+                    let insn_rva = (ins.ip() - base) as u32;
+                    for (idx, m) in moved.iter().enumerate() {
+                        let end = m.rva.saturating_add(m.len);
+                        if target_rva >= m.rva && target_rva < end {
+                            let offset = target_rva - m.rva;
+                            if offset != 0 {
+                                return Err(LiftDecision::InteriorFold {
+                                    insn_rva,
+                                    range_rva: m.rva,
+                                    offset,
+                                });
+                            }
+                            counts[idx] = counts[idx].saturating_add(1);
+                        }
+                    }
+                }
+            }
+            good = decoder.position();
+        }
+        at += good.max(1);
+    }
+    Ok(counts)
+}
+
+fn evaluate_recorder_cap_lift_with(
+    mode: LiftMode,
     usable_cpus: usize,
     read: impl FnMut(usize, &mut [u8]) -> bool,
+    verify_folds: impl FnOnce() -> Result<(), LiftDecision>,
+    relocate_arrays: impl FnOnce() -> Result<(), String>,
+    patch_mask: impl FnOnce() -> Result<(), String>,
 ) -> LiftDecision {
-    if !requested {
+    if mode == LiftMode::Off {
         return LiftDecision::Disabled;
     }
-    if usable_cpus < RECORDER_MIN_CPUS_FOR_LIFT {
+    let forced = mode == LiftMode::Force;
+    if !forced && usable_cpus < RECORDER_MIN_CPUS_FOR_LIFT {
         return LiftDecision::BelowCpuThreshold { usable_cpus };
     }
     if let Err(site) = verify_ctx_sites(read) {
         return LiftDecision::SignatureMismatch { site: site.name, rva: site.rva };
     }
-    LiftDecision::FailClosedUnrelocatedArrays {
-        target_cap: lifted_recorder_target(usable_cpus),
+    if let Err(fold_err) = verify_folds() {
+        return fold_err;
+    }
+    if relocate_arrays().is_err() {
+        return LiftDecision::MoveFailed;
+    }
+    if patch_mask().is_err() {
+        return LiftDecision::PatchFailed;
+    }
+    LiftDecision::Lifted {
+        target_cap: lifted_recorder_target(usable_cpus, forced),
+        forced,
         array_count: CTX_MASK16_STATIC_ARRAYS,
         total_xrefs: CTX_MASK16_STATIC_ARRAY_XREFS,
     }
 }
 
-fn audit_recorder_cap_lift(blake3_hex: &str, base: usize) {
+/// Returns the lifted recorder cap (`Some(14..=15)`) after successful
+/// `move_data` relocation + `0x14247116E` `0x0FFF -> 0xFFFF` patch.
+#[allow(dead_code)]
+pub fn lifted_recorder_cap() -> Option<usize> {
+    let cap = LIFTED_RECORDER_CAP.load(Ordering::Acquire);
+    (cap > RECORDER_SAFE_CAP).then_some(cap)
+}
+
+/// Pre-`subrender` entry point: call right before `subrender::recording_threads`
+/// so `subrender.rs:1083` observes `0xFFFF` at `0x14247116E`. Also invoked
+/// idempotently from `poolfix::install` if not called earlier.
+pub fn pre_subrender_recorder_lift(blake3_hex: &str, base: usize) -> Option<usize> {
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
-        return;
+        return None;
     }
-    let requested = parse_recorder_cap_lift(std::env::var(RECORDER_CAP_LIFT_ENV).ok().as_deref());
-    if !requested {
-        return;
+    if RECORDER_LIFT_DONE.swap(true, Ordering::AcqRel) {
+        return lifted_recorder_cap();
+    }
+    let mode = parse_recorder_cap_lift_mode(std::env::var(RECORDER_CAP_LIFT_ENV).ok().as_deref());
+    if mode == LiftMode::Off {
+        return None;
     }
     let usable = larp_hle::cpus::usable();
-    let decision = evaluate_recorder_cap_lift(requested, usable, |rva, buf| {
-        read_process_bytes(base.wrapping_add(rva), buf)
-    });
+    let decision = evaluate_recorder_cap_lift_with(
+        mode,
+        usable,
+        |rva, buf| read_process_bytes(base.wrapping_add(rva), buf),
+        || unsafe { verify_image_zero_interior_folds(base, &CTX_MASK16_BSS_ARRAYS) },
+        || {
+            // SAFETY: single-threaded before title entry; exact 8 arrays verified above.
+            unsafe { larp_loader::move_data(base, &CTX_MASK16_BSS_ARRAYS) }
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        },
+        || {
+            // SAFETY: called strictly after all 8 arrays relocated cleanly with `move_data`.
+            unsafe {
+                larp_loader::patch(
+                    base + CTX_MASK16_INIT_RVA,
+                    &CTX_MASK16_INIT_OLD,
+                    &CTX_MASK16_INIT_NEW,
+                )
+            }
+            .map_err(|e| e.to_string())
+        },
+    );
     match decision {
-        LiftDecision::Disabled => {}
-        LiftDecision::BelowCpuThreshold { usable_cpus } => tracing::info!(
-            usable_cpus,
-            min_cpus = RECORDER_MIN_CPUS_FOR_LIFT,
-            "poolfix: {RECORDER_CAP_LIFT_ENV}=1 kept at {RECORDER_SAFE_CAP} recorders (< 16 usable CPUs)"
-        ),
-        LiftDecision::SignatureMismatch { site, rva } => tracing::warn!(
-            site,
-            rva = format_args!("{rva:#x}"),
-            "poolfix: {RECORDER_CAP_LIFT_ENV}=1 byte signature mismatch; fail-closed at {RECORDER_SAFE_CAP} recorders"
-        ),
-        LiftDecision::FailClosedUnrelocatedArrays { target_cap, array_count, total_xrefs } => {
+        LiftDecision::Disabled => None,
+        LiftDecision::BelowCpuThreshold { usable_cpus } => {
+            tracing::info!(
+                usable_cpus,
+                min_cpus = RECORDER_MIN_CPUS_FOR_LIFT,
+                "poolfix: {RECORDER_CAP_LIFT_ENV}=1 kept at {RECORDER_SAFE_CAP} recorders (< 16 usable CPUs; use =force for smoke tests)"
+            );
+            None
+        }
+        LiftDecision::SignatureMismatch { site, rva } => {
             tracing::warn!(
+                site,
+                rva = format_args!("{rva:#x}"),
+                "poolfix: {RECORDER_CAP_LIFT_ENV} byte signature mismatch; fail-closed at {RECORDER_SAFE_CAP} recorders"
+            );
+            None
+        }
+        LiftDecision::InteriorFold { insn_rva, range_rva, offset } => {
+            tracing::warn!(
+                insn_rva = format_args!("{insn_rva:#x}"),
+                range_rva = format_args!("{range_rva:#x}"),
+                offset = format_args!("{offset:#x}"),
+                "poolfix: {RECORDER_CAP_LIFT_ENV} rejected interior base+offset fold; fail-closed at {RECORDER_SAFE_CAP} recorders"
+            );
+            None
+        }
+        LiftDecision::XrefCountMismatch { range_rva, found, expected } => {
+            tracing::warn!(
+                range_rva = format_args!("{range_rva:#x}"),
+                found,
+                expected,
+                "poolfix: {RECORDER_CAP_LIFT_ENV} xref count mismatch; fail-closed at {RECORDER_SAFE_CAP} recorders"
+            );
+            None
+        }
+        LiftDecision::MoveFailed => {
+            tracing::warn!(
+                "poolfix: {RECORDER_CAP_LIFT_ENV} move_data relocation failed; fail-closed at {RECORDER_SAFE_CAP} recorders"
+            );
+            None
+        }
+        LiftDecision::PatchFailed => {
+            tracing::error!(
+                "poolfix: {RECORDER_CAP_LIFT_ENV} moved 8 arrays but 0x14247116E 0x0FFF->0xFFFF patch failed"
+            );
+            None
+        }
+        LiftDecision::Lifted { target_cap, forced, array_count, total_xrefs } => {
+            LIFTED_RECORDER_CAP.store(target_cap, Ordering::Release);
+            tracing::info!(
                 usable_cpus = usable,
                 target_cap,
+                forced,
                 array_count,
                 total_xrefs,
-                "poolfix: {RECORDER_CAP_LIFT_ENV}=1 verified all 8 ctx_mask16/ptr_table signatures \
-                 but stayed fail-closed at {RECORDER_SAFE_CAP} recorders: 0x1475E7EC0/F20 (4 refs), \
-                 0x149AB3B80..0x149AB3C10 (331 refs), and 0x1475E8F34/F80 (10 refs) are packed \
-                 12-slot static .data BSS arrays requiring pre-subrender move_data relocation \
-                 (0x14A943AC0 is a separate heap pointer sized by u16 [0x14A943AB8] * 8)"
+                "poolfix: {RECORDER_CAP_LIFT_ENV} relocated all 8 static 12-slot BSS arrays (16 slots each, 0 interior folds) and patched 0x14247116E 0x0FFF->0xFFFF"
             );
+            Some(target_cap)
         }
     }
+}
+
+fn audit_recorder_cap_lift(blake3_hex: &str, base: usize) {
+    let _ = pre_subrender_recorder_lift(blake3_hex, base);
 }
 
 #[cfg(test)]
@@ -911,15 +1164,80 @@ mod tests {
     }
 
     #[test]
-    fn recorder_cap_lift_verifies_exact_sigs_and_fails_closed() {
-        assert!(!parse_recorder_cap_lift(None));
-        assert!(!parse_recorder_cap_lift(Some("0")));
-        assert!(!parse_recorder_cap_lift(Some("off")));
-        assert!(parse_recorder_cap_lift(Some("1")));
-        assert!(parse_recorder_cap_lift(Some("on")));
-        assert_eq!(lifted_recorder_target(8), 10);
-        assert_eq!(lifted_recorder_target(16), 14);
-        assert_eq!(lifted_recorder_target(32), 15);
+    fn recorder_cap_lift_relocates_8_arrays_checks_folds_and_patches_mask() {
+        assert_eq!(parse_recorder_cap_lift_mode(None), LiftMode::Off);
+        assert_eq!(parse_recorder_cap_lift_mode(Some("0")), LiftMode::Off);
+        assert_eq!(parse_recorder_cap_lift_mode(Some("off")), LiftMode::Off);
+        assert_eq!(parse_recorder_cap_lift_mode(Some("1")), LiftMode::On);
+        assert_eq!(parse_recorder_cap_lift_mode(Some("on")), LiftMode::On);
+        assert_eq!(parse_recorder_cap_lift_mode(Some("FORCE")), LiftMode::Force);
+        assert_eq!(lifted_recorder_target(8, false), 10);
+        assert_eq!(lifted_recorder_target(8, true), 14);
+        assert_eq!(lifted_recorder_target(16, false), 14);
+        assert_eq!(lifted_recorder_target(32, false), 15);
+
+        // Verify all 8 Moved descriptors: non-overlapping, 12->16 slot room, exact 345 xrefs.
+        let mut total_sites = 0u32;
+        for (i, m) in CTX_MASK16_BSS_ARRAYS.iter().enumerate() {
+            assert!(m.room > m.len && m.len > 0);
+            assert!(m.len.is_multiple_of(12) && m.room.is_multiple_of(16));
+            let stride = m.len / 12;
+            assert_eq!(m.room, stride * 16);
+            assert!(m.rva.is_multiple_of(stride));
+            total_sites += m.sites;
+            for (j, other) in CTX_MASK16_BSS_ARRAYS.iter().enumerate() {
+                if i != j {
+                    let (a0, a1) = (m.rva, m.rva + m.len);
+                    let (b0, b1) = (other.rva, other.rva + other.len);
+                    assert!(a1 <= b0 || b1 <= a0, "array {i} overlaps {j}");
+                }
+            }
+        }
+        assert_eq!(total_sites as usize, CTX_MASK16_STATIC_ARRAY_XREFS);
+        assert_eq!(CTX_MASK16_STATIC_ARRAY_XREFS, 345);
+
+        // Verify `0x0FFF -> 0xFFFF` byte patch modifies ONLY the immediate high byte.
+        assert_eq!(&CTX_MASK16_INIT_OLD[..8], &CTX_MASK16_INIT_NEW[..8]);
+        assert_eq!(u16::from_le_bytes([CTX_MASK16_INIT_OLD[7], CTX_MASK16_INIT_OLD[8]]), 0x0FFF);
+        assert_eq!(u16::from_le_bytes([CTX_MASK16_INIT_NEW[7], CTX_MASK16_INIT_NEW[8]]), 0xFFFF);
+
+        // Interior-fold scanner rejects any RIP-relative hit inside `(rva, rva + len)`.
+        let synth_base = 0x1_4000_0000u64;
+        // `lea rax, [rip + disp]` targeting exact base 0x75E_7EC0 -> accepted.
+        let code_rva = 0x1000u32;
+        let disp_base = (0x75E_7EC0i64 - (code_rva as i64 + 7)) as i32;
+        let mut good_code = vec![0x48u8, 0x8D, 0x05];
+        good_code.extend_from_slice(&disp_base.to_le_bytes());
+        let one_moved = [larp_loader::Moved {
+            rva: 0x75E_7EC0,
+            len: 0x60,
+            room: 0x80,
+            sites: 1,
+            extra: &[],
+            fields: &[],
+        }];
+        let mut bad_code = vec![0x48u8, 0x8D, 0x05];
+        bad_code.extend_from_slice(&(disp_base + 0x08).to_le_bytes()); // interior +8 fold!
+        assert_eq!(
+            scan_section_counts(synth_base, code_rva, &bad_code, &one_moved),
+            Err(LiftDecision::InteriorFold {
+                insn_rva: code_rva,
+                range_rva: 0x75E_7EC0,
+                offset: 0x08,
+            })
+        );
+        // Exact-base hit succeeds via `scan_zero_interior_folds` with 1-element slice.
+        assert!(scan_zero_interior_folds(synth_base, code_rva, &good_code, &one_moved).is_ok());
+        // Xref count mismatch fails closed.
+        let wrong_count = [larp_loader::Moved { sites: 2, ..one_moved[0] }];
+        assert_eq!(
+            scan_zero_interior_folds(synth_base, code_rva, &good_code, &wrong_count),
+            Err(LiftDecision::XrefCountMismatch {
+                range_rva: 0x75E_7EC0,
+                found: 1,
+                expected: 2,
+            })
+        );
 
         let good_read = |rva: usize, out: &mut [u8]| -> bool {
             for site in CTX_MASK16_SITES.iter().chain(CTX_PTR_TABLE_SITES.iter()) {
@@ -931,37 +1249,77 @@ mod tests {
             false
         };
 
-        assert_eq!(evaluate_recorder_cap_lift(false, 32, good_read), LiftDecision::Disabled);
         assert_eq!(
-            evaluate_recorder_cap_lift(true, 12, good_read),
-            LiftDecision::BelowCpuThreshold { usable_cpus: 12 }
+            evaluate_recorder_cap_lift_with(LiftMode::Off, 32, good_read, || Ok(()), || Ok(()), || Ok(())),
+            LiftDecision::Disabled
         );
         assert_eq!(
-            evaluate_recorder_cap_lift(true, 32, good_read),
-            LiftDecision::FailClosedUnrelocatedArrays {
-                target_cap: 15,
+            evaluate_recorder_cap_lift_with(LiftMode::On, 12, good_read, || Ok(()), || Ok(()), || Ok(())),
+            LiftDecision::BelowCpuThreshold { usable_cpus: 12 }
+        );
+        // Ordering invariant: if relocation fails, `patch_mask` must NOT run!
+        let mut patched = false;
+        assert_eq!(
+            evaluate_recorder_cap_lift_with(
+                LiftMode::On,
+                32,
+                good_read,
+                || Ok(()),
+                || Err("boom".to_owned()),
+                || {
+                    patched = true;
+                    Ok(())
+                }
+            ),
+            LiftDecision::MoveFailed
+        );
+        assert!(!patched);
+
+        // `force` bypasses CPU threshold while still verifying sigs + folds + move_data + patch.
+        let order = std::cell::RefCell::new(Vec::new());
+        assert_eq!(
+            evaluate_recorder_cap_lift_with(
+                LiftMode::Force,
+                16,
+                good_read,
+                || {
+                    order.borrow_mut().push("folds");
+                    Ok(())
+                },
+                || {
+                    order.borrow_mut().push("move_data");
+                    Ok(())
+                },
+                || {
+                    order.borrow_mut().push("patch");
+                    Ok(())
+                }
+            ),
+            LiftDecision::Lifted {
+                target_cap: 14,
+                forced: true,
                 array_count: 8,
                 total_xrefs: 345,
             }
         );
+        assert_eq!(*order.borrow(), vec!["folds", "move_data", "patch"]);
 
         // Tampering a single byte on any verified site must reject immediately.
         let tampered_read = |rva: usize, out: &mut [u8]| -> bool {
             if !good_read(rva, out) {
                 return false;
             }
-            if rva == 0x247_116E {
+            if rva == CTX_MASK16_INIT_RVA {
                 out[8] = 0xFF;
             }
             true
         };
         assert_eq!(
-            evaluate_recorder_cap_lift(true, 32, tampered_read),
+            evaluate_recorder_cap_lift_with(LiftMode::On, 32, tampered_read, || Ok(()), || Ok(()), || Ok(())),
             LiftDecision::SignatureMismatch {
                 site: "ctx_mask16_init_0fff",
-                rva: 0x247_116E,
+                rva: CTX_MASK16_INIT_RVA,
             }
         );
-        assert_eq!(CTX_MASK16_STATIC_ARRAY_XREFS, 345);
     }
 }
