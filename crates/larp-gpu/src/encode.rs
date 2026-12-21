@@ -815,6 +815,8 @@ impl ChunkRunTail {
     }
 }
 
+pub(crate) use crate::gpu_decomp::global_pool;
+
 struct EncodeQueue {
     jobs: VecDeque<Job>,
     /// Workers currently parked in `EncodePool::cv.wait`, guarded by `queue` so
@@ -826,6 +828,11 @@ struct EncodePool {
     queue: Mutex<EncodeQueue>,
     queued: std::sync::atomic::AtomicUsize,
     cv: Condvar,
+    /// When `true`, chunks drain via `global_pool::submit_frame` (zero dedicated
+    /// `larp-encode-*` OS threads).
+    unified: bool,
+    max_drainers: usize,
+    active_drainers: std::sync::atomic::AtomicUsize,
 }
 
 impl EncodePool {
@@ -911,6 +918,7 @@ const fn adaptive_seal_budgets(
 fn pool() -> &'static Arc<EncodePool> {
     POOL.get_or_init(|| {
         let workers = config().workers.max(1);
+        let unified = global_pool::is_installed();
         let shared = Arc::new(EncodePool {
             queue: Mutex::new(EncodeQueue {
                 jobs: VecDeque::with_capacity(32),
@@ -918,24 +926,77 @@ fn pool() -> &'static Arc<EncodePool> {
             }),
             queued: std::sync::atomic::AtomicUsize::new(0),
             cv: Condvar::new(),
+            unified,
+            max_drainers: workers,
+            active_drainers: std::sync::atomic::AtomicUsize::new(0),
         });
-        for i in 0..workers {
-            let p = Arc::clone(&shared);
-            let name = format!("larp-encode-{i}");
-            let _ = std::thread::Builder::new().name(name).spawn(move || {
-                crate::profile::role(crate::profile::RECORDS);
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-                }
-                worker_loop(&p);
-            });
+        if unified {
+            global_pool::note_threads_avoided(workers as u64);
+            tracing::info!(
+                avoided = workers,
+                "encode: routed onto UnifiedWorkPool frame tier (0 dedicated larp-encode threads)"
+            );
+        } else {
+            for i in 0..workers {
+                let p = Arc::clone(&shared);
+                let name = format!("larp-encode-{i}");
+                let _ = std::thread::Builder::new().name(name).spawn(move || {
+                    crate::profile::role(crate::profile::RECORDS);
+                    #[cfg(windows)]
+                    unsafe {
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                    }
+                    worker_loop(&p);
+                });
+            }
         }
         shared
     })
+}
+
+fn kick_unified_drainer(p: &Arc<EncodePool>) {
+    loop {
+        let cur = p.active_drainers.load(Ordering::Acquire);
+        if cur >= p.max_drainers {
+            return;
+        }
+        if p.active_drainers
+            .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let pool = Arc::clone(p);
+            if !global_pool::submit_frame(move || drain_on_unified(pool)) {
+                p.active_drainers.fetch_sub(1, Ordering::Release);
+            }
+            return;
+        }
+    }
+}
+
+fn drain_on_unified(pool: Arc<EncodePool>) {
+    loop {
+        let run = {
+            let mut qs = larp_tracy::lock_mutex(&pool.queue, larp_tracy::location!("lock wait: encode::queue"));
+            let run = EncodePool::pop_initial_run_locked(&mut qs, coalesce_lists());
+            if run.is_some() {
+                pool.queued.store(qs.jobs.len(), Ordering::Release);
+            }
+            run
+        };
+        if let Some((first, extras)) = run {
+            run_worker_job(&pool, first, extras);
+            continue;
+        }
+        pool.active_drainers.fetch_sub(1, Ordering::AcqRel);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if pool.queued.load(Ordering::Acquire) > 0 {
+            kick_unified_drainer(&pool);
+        }
+        return;
+    }
 }
 
 fn worker_loop(pool: &EncodePool) {
@@ -1026,14 +1087,23 @@ fn dispatch_chunk(chunk: Box<EncodeChunk>) -> ChunkHandle {
     let slot = ChunkSlot::take_or_new();
     let handle = ChunkHandle { slot: Arc::clone(&slot) };
     let p = pool();
-    let notify = {
-        let mut qs = larp_tracy::lock_mutex(&p.queue, larp_tracy::location!("lock wait: encode::queue"));
-        qs.jobs.push_back(Job { chunk, slot });
-        p.queued.store(qs.jobs.len(), Ordering::Release);
-        qs.idle_workers > 0
-    };
-    if notify {
-        p.cv.notify_one();
+    if p.unified {
+        {
+            let mut qs = larp_tracy::lock_mutex(&p.queue, larp_tracy::location!("lock wait: encode::queue"));
+            qs.jobs.push_back(Job { chunk, slot });
+            p.queued.store(qs.jobs.len(), Ordering::Release);
+        }
+        kick_unified_drainer(p);
+    } else {
+        let notify = {
+            let mut qs = larp_tracy::lock_mutex(&p.queue, larp_tracy::location!("lock wait: encode::queue"));
+            qs.jobs.push_back(Job { chunk, slot });
+            p.queued.store(qs.jobs.len(), Ordering::Release);
+            qs.idle_workers > 0
+        };
+        if notify {
+            p.cv.notify_one();
+        }
     }
     let n = CHUNKS_DISPATCHED.fetch_add(1, Ordering::Relaxed) + 1;
     let f = crate::frame::current();
@@ -1961,6 +2031,9 @@ mod tests {
             queue: Mutex::new(EncodeQueue { jobs: VecDeque::new(), idle_workers: 0 }),
             queued: std::sync::atomic::AtomicUsize::new(0),
             cv: Condvar::new(),
+            unified: false,
+            max_drainers: 1,
+            active_drainers: std::sync::atomic::AtomicUsize::new(0),
         };
         let mut c0 = take_recycled_chunk();
         c0.title_list = 0x2000;
@@ -2007,6 +2080,9 @@ mod tests {
             queue: Mutex::new(EncodeQueue { jobs: VecDeque::new(), idle_workers: 0 }),
             queued: std::sync::atomic::AtomicUsize::new(0),
             cv: Condvar::new(),
+            unified: false,
+            max_drainers: 1,
+            active_drainers: std::sync::atomic::AtomicUsize::new(0),
         };
         let mut c0 = take_recycled_chunk();
         c0.title_list = 0x3000;
@@ -2084,6 +2160,9 @@ mod tests {
             queue: Mutex::new(EncodeQueue { jobs: VecDeque::new(), idle_workers: 2 }),
             queued: std::sync::atomic::AtomicUsize::new(0),
             cv: Condvar::new(),
+            unified: false,
+            max_drainers: 1,
+            active_drainers: std::sync::atomic::AtomicUsize::new(0),
         };
         let dir = crate::allocators::DIRECT;
         let cmp = crate::allocators::COMPUTE;
@@ -2196,6 +2275,9 @@ mod tests {
             queue: Mutex::new(EncodeQueue { jobs: VecDeque::new(), idle_workers: 2 }),
             queued: std::sync::atomic::AtomicUsize::new(0),
             cv: Condvar::new(),
+            unified: false,
+            max_drainers: 1,
+            active_drainers: std::sync::atomic::AtomicUsize::new(0),
         };
         let tail = ChunkRunTail { title_list: 0x7000, alloc_kind: dir, seq: 1, own_rt_launches: Vec::new() };
         // 10 unrelated jobs ahead -> index 10 (< 16) is claimed.

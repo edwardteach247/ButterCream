@@ -765,8 +765,69 @@ pub(super) fn start_extra(ready: bool, waiting: u64) -> bool {
     true
 }
 
+struct LaterState {
+    world: WorldSampler,
+    tokens: u64,
+    rate: u64,
+}
+
+impl LaterState {
+    fn new() -> Self {
+        Self {
+            world: WorldSampler::new(),
+            tokens: 0,
+            rate: in_play_rate(),
+        }
+    }
+
+    fn tick(&mut self) -> bool {
+        if crate::commit_pressure::play_warm_stopped() {
+            tracing::info!("LARP_WARM=used: stopped deferred background warm under commit pressure");
+            return false;
+        }
+        if !ram_gate_allows() {
+            ram_gate_note_refused(1);
+            return true;
+        }
+        self.world.tick();
+        let ph = phase();
+        if ph == Phase::Play {
+            self.tokens = (self.tokens + self.rate).min(4 * self.rate.max(1));
+        }
+        let quiet = super::WAITING.load(Relaxed) == 0
+            && super::IN_WAIT.load(Relaxed) == 0
+            && !super::AT_PHASES.load(Relaxed)
+            && ph != Phase::Start;
+        if quiet {
+            let n = match ph {
+                Phase::Play => self.tokens / 4,
+                _ => later_batch(),
+            };
+            let handed = if n > 0 { hand(n) } else { 0 };
+            if ph == Phase::Play {
+                self.tokens -= handed * 4;
+            }
+            if LATER.lock().unwrap_or_else(|e| e.into_inner()).left() == 0 {
+                tracing::info!("LARP_WARM=used: all deferred pipelines handed to makers");
+                return false;
+            }
+        }
+        true
+    }
+}
+
 pub(super) fn warm_over() {
     if mode() != WarmMode::Used || OVER.swap(true, Relaxed) {
+        return;
+    }
+    let mut state = LaterState::new();
+    if crate::encode::global_pool::schedule_periodic(
+        "larp-pipelines-later",
+        Duration::from_millis(250),
+        move || state.tick(),
+    ) {
+        crate::encode::global_pool::note_threads_avoided(1);
+        tracing::info!("LARP_WARM=used: scheduled menu background warmer on shared TimerWheel");
         return;
     }
     let spawned = std::thread::Builder::new().name("larp-pipelines-later".into()).spawn(later_makes);
@@ -776,41 +837,11 @@ pub(super) fn warm_over() {
 }
 
 fn later_makes() {
-    let mut world = WorldSampler::new();
-    let mut tokens = 0u64;
-    let rate = in_play_rate();
+    let mut state = LaterState::new();
     loop {
         std::thread::sleep(Duration::from_millis(250));
-        if crate::commit_pressure::play_warm_stopped() {
-            tracing::info!("LARP_WARM=used: stopped deferred background warm under commit pressure");
+        if !state.tick() {
             return;
-        }
-        if !ram_gate_allows() {
-            ram_gate_note_refused(1);
-            continue;
-        }
-        world.tick();
-        let ph = phase();
-        if ph == Phase::Play {
-            tokens = (tokens + rate).min(4 * rate.max(1));
-        }
-        let quiet = super::WAITING.load(Relaxed) == 0
-            && super::IN_WAIT.load(Relaxed) == 0
-            && !super::AT_PHASES.load(Relaxed)
-            && ph != Phase::Start;
-        if quiet {
-            let n = match ph {
-                Phase::Play => tokens / 4,
-                _ => later_batch(),
-            };
-            let handed = if n > 0 { hand(n) } else { 0 };
-            if ph == Phase::Play {
-                tokens -= handed * 4;
-            }
-            if LATER.lock().unwrap_or_else(|e| e.into_inner()).left() == 0 {
-                tracing::info!("LARP_WARM=used: all deferred pipelines handed to makers");
-                return;
-            }
         }
     }
 }

@@ -2246,9 +2246,120 @@ impl TexQueueState {
     }
 }
 
-fn tex_pool() -> Option<&'static (Mutex<TexQueueState>, std::sync::Condvar)> {
-    type TexQueue = (Mutex<TexQueueState>, std::sync::Condvar);
-    static POOL: OnceLock<Option<&'static TexQueue>> = OnceLock::new();
+struct TexPoolState {
+    queue: Mutex<TexQueueState>,
+    cv: std::sync::Condvar,
+    unified: bool,
+    max_drainers: usize,
+    active_drainers: std::sync::atomic::AtomicUsize,
+}
+
+static TEX_PRECREATE_INFLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn run_tex_task(task: TexTask) {
+    match task {
+        TexTask::Detile(late) => {
+            // W11A++-9 (`60-vodka-rdna 5db0808`): isolate worker panics so the
+            // thread stays alive and draining threads do not retry infinitely.
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = read_late(&late, false);
+            })) {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic");
+                {
+                    let mut st = late.state();
+                    if matches!(*st, Bytes::Waiting | Bytes::Reading) {
+                        *st = Bytes::Read(None, 0);
+                    }
+                }
+                late.settled.notify_all();
+                tracing::error!(
+                    address = format_args!("{:#x}", late.address),
+                    panic = msg,
+                    "texture events: detile worker panicked; abandoned copy to unblock drain (W11A++-9)"
+                );
+            }
+        }
+        TexTask::Precreate(hosted) => {
+            let prev = TEX_PRECREATE_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if prev < 2 {
+                hosted.make_early();
+            }
+            TEX_PRECREATE_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+        TexTask::StatedCopy(resource) => {
+            let _ = crate::resource::host_copy_stated(resource as crate::object::This);
+        }
+        TexTask::WarmArena => warm_arena_worker(),
+    }
+}
+
+fn kick_tex_unified(pool: &'static TexPoolState) {
+    loop {
+        let cur = pool.active_drainers.load(std::sync::atomic::Ordering::Acquire);
+        if cur >= pool.max_drainers {
+            return;
+        }
+        if pool
+            .active_drainers
+            .compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            if !crate::encode::global_pool::submit_bg(move || drain_tex_unified(pool)) {
+                pool.active_drainers.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+            return;
+        }
+    }
+}
+
+fn drain_tex_unified(pool: &'static TexPoolState) {
+    loop {
+        let task = {
+            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.pop()
+        };
+        if let Some(task) = task {
+            run_tex_task(task);
+            continue;
+        }
+        pool.active_drainers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let more = {
+            let q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+            !q.precreate.is_empty()
+                || !q.stated_copy.is_empty()
+                || !q.detile.is_empty()
+                || q.warm_arena
+        };
+        if more {
+            kick_tex_unified(pool);
+        }
+        return;
+    }
+}
+
+fn tex_pool_notify(pool: &'static TexPoolState, all: bool) {
+    if pool.unified {
+        kick_tex_unified(pool);
+    } else if all {
+        pool.cv.notify_all();
+    } else {
+        pool.cv.notify_one();
+    }
+}
+
+fn tex_pool() -> Option<&'static TexPoolState> {
+    static POOL: OnceLock<Option<&'static TexPoolState>> = OnceLock::new();
     *POOL.get_or_init(|| {
         let logical = crate::cpus::usable();
         let count = std::env::var("LARP_TEXTURE_THREADS")
@@ -2256,68 +2367,37 @@ fn tex_pool() -> Option<&'static (Mutex<TexQueueState>, std::sync::Condvar)> {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 8))
             .unwrap_or_else(|| (logical / 4).clamp(2, 4));
-        let pool: &'static TexQueue = Box::leak(Box::new((
-            Mutex::new(TexQueueState::default()),
-            std::sync::Condvar::new(),
-        )));
+        let unified = crate::encode::global_pool::is_installed();
+        let pool: &'static TexPoolState = Box::leak(Box::new(TexPoolState {
+            queue: Mutex::new(TexQueueState::default()),
+            cv: std::sync::Condvar::new(),
+            unified,
+            max_drainers: count,
+            active_drainers: std::sync::atomic::AtomicUsize::new(0),
+        }));
+        if unified {
+            crate::encode::global_pool::note_threads_avoided(count as u64);
+            tracing::info!(
+                avoided = count,
+                "texture events: routed onto UnifiedWorkPool background tier (0 dedicated larp-textures threads)"
+            );
+            return Some(pool);
+        }
         let mut spawned = 0usize;
-        // Cap concurrent background `Precreate` calls at 2 so `larp-textures-*`
-        // never forms a 4-way NVIDIA `CreatePlacedResource` lock convoy against
-        // foreground render/submit threads while still detiling across all 4 cores.
-        static PRECREATE_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         for i in 0..count {
             let work = move || {
                 crate::host::bulk_thread("textures");
                 loop {
                     let task = {
-                        let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(item) = q.pop() {
                                 break item;
                             }
-                            q = pool.1.wait(q).unwrap_or_else(|e| e.into_inner());
+                            q = pool.cv.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    match task {
-                        TexTask::Detile(late) => {
-                            // W11A++-9 (`60-vodka-rdna 5db0808`): isolate worker panics so the
-                            // thread stays alive and draining threads do not retry infinitely.
-                            // `Reading::drop` still runs during unwind to release any reserved
-                            // upload memory cleanly before we mark the entry abandoned.
-                            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let _ = read_late(&late, false);
-                            })) {
-                                let msg = payload
-                                    .downcast_ref::<&str>()
-                                    .copied()
-                                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                                    .unwrap_or("unknown panic");
-                                {
-                                    let mut st = late.state();
-                                    if matches!(*st, Bytes::Waiting | Bytes::Reading) {
-                                        *st = Bytes::Read(None, 0);
-                                    }
-                                }
-                                late.settled.notify_all();
-                                tracing::error!(
-                                    address = format_args!("{:#x}", late.address),
-                                    panic = msg,
-                                    "texture events: detile worker panicked; abandoned copy to unblock drain (W11A++-9)"
-                                );
-                            }
-                        }
-                        TexTask::Precreate(hosted) => {
-                            let prev = PRECREATE_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                            if prev < 2 {
-                                hosted.make_early();
-                            }
-                            PRECREATE_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Release);
-                        }
-                        TexTask::StatedCopy(resource) => {
-                            let _ = crate::resource::host_copy_stated(resource as crate::object::This);
-                        }
-                        TexTask::WarmArena => warm_arena_worker(),
-                    }
+                    run_tex_task(task);
                 }
             };
             if std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work).is_ok() {
@@ -2340,11 +2420,11 @@ fn tex_pool() -> Option<&'static (Mutex<TexQueueState>, std::sync::Condvar)> {
 /// are never retained by stale queue entries (`02-larpcity #489`).
 fn send_late(late: &Arc<Late>) {
     if let Some(pool) = tex_pool() {
-        let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
         let pushed = q.push_detile(late);
         drop(q);
         if pushed {
-            pool.1.notify_one();
+            tex_pool_notify(pool, false);
         }
     }
 }
@@ -2357,11 +2437,11 @@ pub(crate) fn prewarm_texture(hosted: Arc<Hosted>) {
         return;
     }
     if let Some(pool) = tex_pool() {
-        let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.precreate.len() < EARLY_MAX_COUNT as usize {
             q.precreate.push_back(hosted);
             drop(q);
-            pool.1.notify_one();
+            tex_pool_notify(pool, false);
         }
     }
 }
@@ -2376,7 +2456,7 @@ pub(crate) fn prewarm_textures(batch: Vec<Arc<Hosted>>) {
     if let Some(pool) = tex_pool() {
         let mut added = 0usize;
         {
-            let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
             for hosted in batch {
                 if q.precreate.len() >= EARLY_MAX_COUNT as usize {
                     break;
@@ -2388,9 +2468,9 @@ pub(crate) fn prewarm_textures(batch: Vec<Arc<Hosted>>) {
             }
         }
         if added == 1 {
-            pool.1.notify_one();
+            tex_pool_notify(pool, false);
         } else if added > 1 {
-            pool.1.notify_all();
+            tex_pool_notify(pool, true);
         }
     }
 }
@@ -2400,11 +2480,11 @@ pub(crate) fn prewarm_textures(batch: Vec<Arc<Hosted>>) {
 /// detiling finish ahead of `descriptor::make_waiting()` (`17A-4`).
 pub(crate) fn preload_stated_copy(resource: usize) {
     if let Some(pool) = tex_pool() {
-        let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
         if !q.stated_copy.contains(&resource) {
             q.stated_copy.push_back(resource);
             drop(q);
-            pool.1.notify_one();
+            tex_pool_notify(pool, false);
         }
     }
 }
@@ -2571,10 +2651,10 @@ impl Queue {
 
 fn schedule_warm_arena() {
     if let Some(pool) = tex_pool() {
-        let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.warm_arena = true;
         drop(q);
-        pool.1.notify_one();
+        tex_pool_notify(pool, false);
     } else {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(q) = g.as_mut() {

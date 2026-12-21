@@ -54,8 +54,9 @@ pub(crate) fn linked_recheck_enabled() -> bool {
     *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_SYSDEP_LINKED_RECHECK").ok().as_deref()))
 }
 
-/// Opt-in flag (`LARP_CHASE_LEV_POOL=0|1`, default `0` for clean Tier 1 A/B)
-/// gating the unified topology-pinned Chase-Lev work-stealing runtime.
+/// Opt-in flag (`LARP_UNIFIED_WORK_POOL=0|1` or `LARP_CHASE_LEV_POOL=0|1`,
+/// default `0` for clean Tier 1 A/B) gating the unified topology-pinned
+/// Chase-Lev work-stealing runtime and shared timer wheel.
 pub(crate) fn parse_chase_lev_pool(raw: Option<&str>) -> bool {
     raw.is_some_and(|value| {
         matches!(
@@ -65,9 +66,24 @@ pub(crate) fn parse_chase_lev_pool(raw: Option<&str>) -> bool {
     })
 }
 
+pub(crate) fn parse_unified_work_pool(unified: Option<&str>, chase_lev: Option<&str>) -> bool {
+    if let Some(raw) = unified {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return parse_chase_lev_pool(Some(trimmed));
+        }
+    }
+    parse_chase_lev_pool(chase_lev)
+}
+
 pub(crate) fn chase_lev_pool_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| parse_chase_lev_pool(std::env::var("LARP_CHASE_LEV_POOL").ok().as_deref()))
+    *ENABLED.get_or_init(|| {
+        parse_unified_work_pool(
+            std::env::var("LARP_UNIFIED_WORK_POOL").ok().as_deref(),
+            std::env::var("LARP_CHASE_LEV_POOL").ok().as_deref(),
+        )
+    })
 }
 
 /// Maximum worker count for the unified Chase-Lev pool:
@@ -79,17 +95,27 @@ pub(crate) fn unified_worker_cap(usable_logical: usize, fast_cores: usize) -> us
     usable_logical.clamp(2, hard_cap)
 }
 
-/// Selects a single-CPU affinity mask for worker `worker_idx`, preferring:
-/// 1. Primary CCD / 3D V-Cache P-cores inside `usable_mask`
-/// 2. Remaining P-cores inside `usable_mask`
-/// 3. Remaining usable logical CPUs (e.g. E-cores when pool exceeds P-cores)
+/// Splits the unified pool budget into `(frame_workers, bg_workers)`.
+/// Frame-tier workers pin to CCD0/P-cores first; background-tier workers pin
+/// to CCD1/E-cores first. Always sums to `<= cap`.
+pub(crate) fn unified_tier_split(cap: usize) -> (usize, usize) {
+    let cap = cap.max(2);
+    let frame = (cap / 2).clamp(1, 16);
+    let bg = cap.saturating_sub(frame).clamp(1, 12);
+    (frame, bg)
+}
+
+/// Selects a single-CPU affinity mask for worker `worker_idx` in either:
+/// - Frame tier (`background = false`): CCD0/P-cores -> remaining P-cores -> remaining usable CPUs
+/// - Background tier (`background = true`): CCD1/E-cores -> remaining P-cores -> CCD0/P-cores
 ///
 /// Returns `None` when no group-0 bit mask applies.
-pub(crate) fn worker_pin_mask(
+pub(crate) fn worker_pin_mask_tier(
     worker_idx: usize,
     usable_mask: usize,
     p_core_mask: u64,
     primary_ccd_mask: u64,
+    background: bool,
 ) -> Option<usize> {
     let mut allowed = if usable_mask != 0 {
         usable_mask as u64
@@ -105,12 +131,17 @@ pub(crate) fn worker_pin_mask(
     let tier1 = allowed & p_core_mask & primary_ccd_mask;
     let tier2 = (allowed & p_core_mask) & !tier1;
     let tier3 = allowed & !(tier1 | tier2);
+    let order = if background {
+        [tier3, tier2, tier1]
+    } else {
+        [tier1, tier2, tier3]
+    };
     let total = (tier1 | tier2 | tier3).count_ones() as usize;
     if total == 0 {
         return None;
     }
     let mut slot = worker_idx % total;
-    for mut tier in [tier1, tier2, tier3] {
+    for mut tier in order {
         let count = tier.count_ones() as usize;
         if slot < count {
             for _ in 0..slot {
@@ -124,11 +155,23 @@ pub(crate) fn worker_pin_mask(
     None
 }
 
-/// Applies topology-aware affinity pinning for unified Chase-Lev worker `worker_idx`.
+#[cfg(test)]
+pub(crate) fn worker_pin_mask(
+    worker_idx: usize,
+    usable_mask: usize,
+    p_core_mask: u64,
+    primary_ccd_mask: u64,
+) -> Option<usize> {
+    worker_pin_mask_tier(worker_idx, usable_mask, p_core_mask, primary_ccd_mask, false)
+}
+
+/// Applies topology-aware affinity pinning for unified Chase-Lev worker `worker_idx`
+/// in either the Frame tier (`background = false`) or Background tier (`background = true`).
 /// Never panics if the OS declines affinity adjustment.
-pub(crate) fn pin_current_worker(worker_idx: usize) -> bool {
+pub(crate) fn pin_current_worker_tier(worker_idx: usize, background: bool) -> bool {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadAffinityMask,
+        SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
     };
     let (mut proc_mask, mut sys_mask) = (0usize, 0usize);
     // SAFETY: local out-pointers; pseudo-handle needs no close.
@@ -136,7 +179,13 @@ pub(crate) fn pin_current_worker(worker_idx: usize) -> bool {
     let usable_mask = if ok { proc_mask } else { 0 };
     let p_mask = larp_hle::cpus::p_core_mask();
     let ccd_mask = larp_hle::cpus::primary_ccd_mask();
-    let Some(mask) = worker_pin_mask(worker_idx, usable_mask, p_mask, ccd_mask) else {
+    if background {
+        // SAFETY: pseudo-handle of the calling background worker thread.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+    let Some(mask) = worker_pin_mask_tier(worker_idx, usable_mask, p_mask, ccd_mask, background) else {
         return false;
     };
     // SAFETY: `mask` is a non-zero single-bit subset of `proc_mask`.
@@ -743,6 +792,14 @@ mod tests {
         assert!(parse_chase_lev_pool(Some("1")));
         assert!(parse_chase_lev_pool(Some("on")));
         assert!(parse_chase_lev_pool(Some("TRUE")));
+        assert!(parse_unified_work_pool(Some("1"), Some("0")));
+        assert!(!parse_unified_work_pool(Some("0"), Some("1")));
+        assert!(parse_unified_work_pool(None, Some("1")));
+        assert!(parse_unified_work_pool(Some(""), Some("1")));
+        assert!(!parse_unified_work_pool(None, None));
+        assert_eq!(unified_tier_split(16), (8, 8));
+        assert_eq!(unified_tier_split(36), (16, 12));
+        assert_eq!(unified_tier_split(2), (1, 1));
 
         // Thread caps: <= 24 on <= 8C, <= 36 on > 8C, strictly respects usable_logical.
         assert_eq!(unified_worker_cap(1, 1), 2);
@@ -761,10 +818,16 @@ mod tests {
         assert_eq!(worker_pin_mask(31, 0xFFFF_FFFF, all_p, ccd0), Some(1 << 31));
         // Wrap-around stays inside usable mask.
         assert_eq!(worker_pin_mask(32, 0xFFFF_FFFF, all_p, ccd0), Some(1 << 0));
-
-        // Hybrid CPU (4P bits 0..4, 4E bits 4..8) with restricted affinity (bits 1,2,5,6).
+        // Background tier prefers CCD1/E-cores first (bits 16..32 before 0..16).
+        assert_eq!(
+            worker_pin_mask_tier(0, 0xFFFF_FFFF, all_p, ccd0, true),
+            Some(1 << 16)
+        );
+        // Hybrid CPU (4P bits 0..4, 4E bits 4..8) background prefers E-cores first.
         let usable = (1 << 1) | (1 << 2) | (1 << 5) | (1 << 6);
         let p_mask = 0b0000_1111u64;
+        assert_eq!(worker_pin_mask_tier(0, usable, p_mask, p_mask, true), Some(1 << 5));
+        assert_eq!(worker_pin_mask_tier(1, usable, p_mask, p_mask, true), Some(1 << 6));
         assert_eq!(worker_pin_mask(0, usable, p_mask, p_mask), Some(1 << 1));
         assert_eq!(worker_pin_mask(1, usable, p_mask, p_mask), Some(1 << 2));
         assert_eq!(worker_pin_mask(2, usable, p_mask, p_mask), Some(1 << 5));
