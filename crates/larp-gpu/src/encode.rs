@@ -937,11 +937,27 @@ fn pool() -> &'static Arc<EncodePool> {
                 "encode: routed onto UnifiedWorkPool frame tier (0 dedicated larp-encode threads)"
             );
         } else {
+            let place_frame = matches!(
+                std::env::var("LARP_ENCODE_PLACEMENT")
+                    .ok()
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("recorder" | "helper")
+            );
+            if place_frame {
+                tracing::info!(
+                    mode = %std::env::var("LARP_ENCODE_PLACEMENT").unwrap_or_default(),
+                    "encode: wiring larp-encode-* workers into frame_thread() placement (HA-PF1)"
+                );
+            }
             for i in 0..workers {
                 let p = Arc::clone(&shared);
                 let name = format!("larp-encode-{i}");
                 let _ = std::thread::Builder::new().name(name).spawn(move || {
                     crate::profile::role(crate::profile::RECORDS);
+                    if place_frame {
+                        crate::host::frame_thread();
+                    }
                     #[cfg(windows)]
                     unsafe {
                         use windows::Win32::System::Threading::{

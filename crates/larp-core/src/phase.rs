@@ -24,7 +24,7 @@ impl Drop for LocalPhaseDepth {
     fn drop(&mut self) {
         if self.0.get() > 0 {
             self.0.set(0);
-            let _ = RUN_PHASES_DEPTH.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |d| {
+            let _ = RUN_PHASES_DEPTH.try_update(Ordering::AcqRel, Ordering::Relaxed, |d| {
                 Some(d.saturating_sub(1))
             });
         }
@@ -285,7 +285,7 @@ pub fn run_phases_exit() {
             }
         });
     if became_inactive {
-        let _ = RUN_PHASES_DEPTH.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |d| {
+        let _ = RUN_PHASES_DEPTH.try_update(Ordering::AcqRel, Ordering::Relaxed, |d| {
             Some(d.saturating_sub(1))
         });
     }

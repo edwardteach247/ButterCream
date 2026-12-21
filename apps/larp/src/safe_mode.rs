@@ -408,6 +408,7 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 ///
 /// Backward-compatible entry point that keeps the 8 GiB `(2000, 4096)` budget
 /// floor. Call [`plan_with_vram`] when detected adapter VRAM is available.
+#[cfg(test)]
 pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
     plan_with_vram(safe, strict, cache_dir, given, None)
 }

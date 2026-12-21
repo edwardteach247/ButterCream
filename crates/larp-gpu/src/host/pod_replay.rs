@@ -718,6 +718,7 @@ pub(crate) enum SlotCoalesceKind {
     /// Foldable prelude (`TitleBarriers`, `ReadBridges`, `Fills`, `MdeiGather`, `Sync`).
     Prelude,
     /// Foldable barrier-only guest list (`HostList::is_barrier_only()`).
+    #[cfg(test)]
     BarrierOnly,
 }
 

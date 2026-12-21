@@ -1896,10 +1896,27 @@ impl CrossListResourceState {
         }
         self.last_queue_is_compute = Some(is_compute);
         if !globals.is_empty() {
-            // Any global barrier (incl. explicit SYNC_ALL) resets per-resource producer knowledge.
-            self.entries.clear();
-            self.generation = self.generation.wrapping_add(1).max(1);
-            return 0;
+            let full_global = globals.iter().any(|g| {
+                (g.sync[0] & SYNC_ALL) != 0
+                    || (g.sync[1] & SYNC_ALL) != 0
+                    || g.access[0] == ACCESS_COMMON
+                    || g.access[1] == ACCESS_COMMON
+            });
+            if full_global {
+                // Explicit SYNC_ALL / ACCESS_COMMON global resets per-resource producer knowledge.
+                self.entries.clear();
+                self.generation = self.generation.wrapping_add(1).max(1);
+                return 0;
+            }
+            // Scoped global barriers (e.g. compute UAV-only or RTAS-only) only invalidate
+            // tracked producers whose access overlaps the global barrier's access mask.
+            let mut global_access = 0u32;
+            for g in globals {
+                global_access |= g.access[0] | g.access[1];
+            }
+            if global_access != 0 {
+                self.entries.retain(|_, v| (v.access_after & global_access) == 0);
+            }
         }
         let generation = self.generation.max(1);
         let mut narrowed = 0u64;
@@ -3427,6 +3444,7 @@ impl RenderGraphDag {
     /// `consumer_pass` and [`can_split_across`] + exact `ResourceDep` conflict checks
     /// pass, emits a hoisted `(Begin, End)` pair via [`hoist_split_pair`]; otherwise
     /// retains the normalized atomic barrier right before `consumer_pass`.
+    #[cfg(test)]
     pub(crate) fn plan_split_hoists(&self) -> Vec<SplitHoistPlacement> {
         self.plan_split_hoists_min_gap(2)
     }

@@ -308,9 +308,23 @@ fn resetter() -> Option<&'static Arc<Resetter>> {
                 pending: Mutex::new([Vec::new(), Vec::new(), Vec::new()]),
                 wake: Condvar::new(),
             });
-            // Spawn 2 NORMAL-priority background workers so allocator resets from
-            // frame flips and `larp-land` batches finish before recording threads
-            // ever need to steal or create a new allocator.
+            // Spawn 2 background reset workers (`THREAD_PRIORITY_NORMAL` default, or
+            // `THREAD_PRIORITY_BELOW_NORMAL` under `LARP_ALLOC_RESET_BELOW_NORMAL=1`, HA-PF2)
+            // so allocator resets from frame flips and `larp-land` batches finish before
+            // recording threads ever need to steal or create a new allocator.
+            let below_normal = std::env::var("LARP_ALLOC_RESET_BELOW_NORMAL")
+                .ok()
+                .is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "on" | "true" | "yes"
+                    )
+                });
+            if below_normal {
+                tracing::info!(
+                    "allocators: larp-alloc-reset workers set to THREAD_PRIORITY_BELOW_NORMAL (HA-PF2)"
+                );
+            }
             let mut spawned = 0usize;
             for idx in 0..2 {
                 let bg = Arc::clone(&state);
@@ -324,9 +338,15 @@ fn resetter() -> Option<&'static Arc<Resetter>> {
                     .spawn(move || {
                         unsafe {
                             use windows::Win32::System::Threading::{
-                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+                                GetCurrentThread, SetThreadPriority,
+                                THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
                             };
-                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                            let prio = if below_normal {
+                                THREAD_PRIORITY_BELOW_NORMAL
+                            } else {
+                                THREAD_PRIORITY_NORMAL
+                            };
+                            let _ = SetThreadPriority(GetCurrentThread(), prio);
                         }
                         loop {
                             let next = {
