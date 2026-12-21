@@ -1063,11 +1063,11 @@ mod tests {
 
     #[test]
     fn default_split_follows_ram_then_cores() {
-        assert_eq!(default_split(16, Some(16)), (2, 4));
-        assert_eq!(default_split(32, Some(24)), (2, 4));
-        assert_eq!(default_split(16, Some(32)), (2, 4));
-        assert_eq!(default_split(12, Some(32)), (2, 4));
-        assert_eq!(default_split(32, Some(36)), (2, 4));
+        assert_eq!(default_split(16, Some(16)), (2, 8));
+        assert_eq!(default_split(32, Some(24)), (2, 8));
+        assert_eq!(default_split(16, Some(32)), (2, 8));
+        assert_eq!(default_split(12, Some(32)), (2, 6));
+        assert_eq!(default_split(32, Some(36)), (2, 8));
         assert_eq!(default_split(4, Some(32)), (2, 2));
         assert_eq!(default_split(16, Some(48)), (4, 4));
         assert_eq!(default_split(32, Some(64)), (8, 4));

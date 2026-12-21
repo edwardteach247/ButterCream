@@ -55,6 +55,7 @@ static STAT_BDD_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static STAT_BDD_SIMPLIFIED: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct LdsOptStats {
     pub barriers_dropped: u64,
@@ -84,6 +85,7 @@ pub(crate) fn record_bdd_simplified() {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn lds_opt_stats() -> LdsOptStats {
     LdsOptStats {
         barriers_dropped: STAT_BARRIERS_DROPPED.load(Ordering::Relaxed),
