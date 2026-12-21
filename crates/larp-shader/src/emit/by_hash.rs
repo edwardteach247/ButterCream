@@ -519,17 +519,43 @@ pub fn no_vignette_tint_only() -> bool {
 /// The rules of [`CODE`] (and, when enabled, [`NO_VIGNETTE`]) for a program's GFX10 code as
 /// stored, on this host, in the table's order: a program may have several, each a stretch of
 /// its own.
+/// `LARP_GI_ULTRA_PROBES_16X16` (`37-legend` `c85b4d8`, default ON; `=0` disables):
+/// places GI Ultra's 8x8 screen probes by the 16x16 depth min/max blocks in
+/// `CS_ScreenProbes_ActivateProbes` (`b538852f58c99307`) and `CS_ScreenProbes_ActivateRays`
+/// (`39f0e9aeb156a61c`), appending far-jumped code stretches behind each program's end.
+const GI_ULTRA_PROBES: &[Code] = include!("by_hash/gi_ultra_probes.rs");
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GI_ULTRA_PROBES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn gi_ultra_probes_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GI_ULTRA_PROBES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::parse_switch_default_on("LARP_GI_ULTRA_PROBES_16X16"))
+}
+
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     let amd: &[Code] = if super::host_amd() { CODE_AMD } else { &[] };
     let opt_in: &[Code] = if no_vignette() { NO_VIGNETTE } else { &[] };
     let fog: &[Code] = if fog_tile_bounds() { FOG_TILE_BOUNDS } else { &[] };
     let sun: &[Code] = if sun_tile_pack() { SUN_TILE_PACK } else { &[] };
+    let probes: &[Code] = if gi_ultra_probes_enabled() {
+        GI_ULTRA_PROBES
+    } else {
+        &[]
+    };
     let ultra_gi = super::host_ultra_gi_reflections();
     CODE.iter()
         .chain(SHADOW_ATLAS_LINEAR)
         .chain(fog)
         .chain(sun)
+        .chain(probes)
         .chain(amd)
         .chain(opt_in)
         .filter(|r| r.every_host || super::host_uses_wave32())
@@ -643,7 +669,7 @@ fn feed_phone_screen(f: &mut Feed, phone_key: Option<(usize, u64)>, k: u32) -> b
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
-pub(crate) fn replace_code(code: &mut [u8]) {
+pub(crate) fn replace_code(code: &mut Vec<u8>) {
     let k = phone_screen();
     if k != 0 && is_phone(code) {
         for (at, words) in phone_rules(k) {
@@ -660,6 +686,9 @@ pub(crate) fn replace_code(code: &mut [u8]) {
         }
     }
     for rule in rules {
+        if rule.to > code.len() {
+            code.resize(rule.to, 0);
+        }
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -1013,6 +1042,135 @@ fn local_wave_body() -> bool {
     })
 }
 
+/// Program-specific `ActivateRays` hash (`76-kestrel-next` `1ac5261`, `W14D-5`).
+pub(super) const ACTIVATE_RAYS_HASH: u64 = 0x39f0_e9ae_b156_a61c;
+/// AMD RDNA 2 pixel shader whose `waveReadLaneFirst` / non-uniform heap index must be kept
+/// (`80-vcrr` `11eeb7b`, `W14D-8`; already listed in `lower::RDNA2_HEAP_NONUNIFORM`).
+pub(super) const RDNA2_KEEP_RLF_HASH: u64 = 0x3e28_ebd6_128b_d351;
+
+static DRIVE_RAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Sets host-device opt-in for `ActivateRays` scoped placement (`76-kestrel-next` `1ac5261`).
+#[allow(dead_code)]
+pub fn set_host_drive_rays(enabled: bool) {
+    let _ = DRIVE_RAYS.set(enabled);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_LAMP_PROFILES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_LOCAL_VISIBILITY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_DIFFUSE_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_DRIVE_RAYS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn lamp_profiles_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LAMP_PROFILES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::parse_switch_default_on("LARP_LAMP_PROFILES"))
+}
+
+fn local_visibility_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOCAL_VISIBILITY.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::parse_switch_default_on("LARP_LOCAL_VISIBILITY"))
+}
+
+fn diffuse_guard_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DIFFUSE_GUARD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::parse_switch_default_on("LARP_DIFFUSE_GUARD"))
+}
+
+pub(super) fn drive_rays_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DRIVE_RAYS.get() {
+        return on;
+    }
+    if let Some(&on) = DRIVE_RAYS.get() {
+        return on;
+    }
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| super::lower::parse_switch_on("LARP_DRIVE_RAYS"))
+}
+
+/// True only for `ActivateRays` (`0x39f0_e9ae_b156_a61c`) when host opt-in is enabled (`W14D-5`).
+pub(super) fn drive_rays(h: u64) -> bool {
+    h == ACTIVATE_RAYS_HASH && drive_rays_enabled()
+}
+
+/// True for AMD RDNA 2 pixel shader `0x3e28_ebd6_128b_d351` that must preserve
+/// `waveReadLaneFirst` and non-uniform heap indexing (`80-vcrr` `11eeb7b`, `W14D-8`).
+pub(super) fn keep_rlf_of(h: u64) -> bool {
+    h == RDNA2_KEEP_RLF_HASH && super::host_amd()
+}
+
+/// Step in a single-program IR weight splice (`67-moist-larp` `0b06b117`, `W14D-6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Step {
+    F32 { at: usize, reg: crate::ir::Reg },
+    I32 { at: usize, reg: crate::ir::Reg },
+    F32Const(u32),
+    I32Const(u32),
+    FMul(u8, u8),
+    FAdd(u8, u8),
+    Cmp(u8, u8, u8),
+    And(u8, u8),
+    Select(u8, u8, u8),
+}
+
+/// Single-program value splice descriptor (`67-moist-larp` `0b06b117`, `W14D-6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Splice {
+    pub hash: u64,
+    pub after: usize,
+    pub steps: &'static [Step],
+    pub uses: &'static [(usize, crate::ir::Reg)],
+}
+
+/// Programs that must never receive fast-math flags or `FAST_FP` (`89-larp-antigravity`
+/// `75e1bf5`, `W14D-10`): 3 base NaN-sensitive compute shaders plus 18 ped-cutout,
+/// character-bake, and decal-classification shaders.
+const FAST_MATH_DENYLIST: &[u64] = &[
+    0x7168dd781ca7efb9, // CS_RayPrePass_Opaque_SSR (PR #3251)
+    0xb96880482a17f632, // CS_ProjDecalReduceClassification_Vectorized (PR #1416)
+    0x0e90505eff274aa4, // CS_ProjDecalClassify
+    0x1f1fbd86759b3da2, // CS_ProjDecalReduceClassification_Scalarized
+    0xc4183d3cbee28e8e, // visibility-buffer shader (PR #1416)
+    // PS_PedTexturedCutOutTint_Zero (10 builds): ped body ROV cutout/damage/overlay pixel shaders
+    0x8c5a_e9ea_0f21_58eb,
+    0xa766_19e2_dcb4_5652,
+    0xaafc_f40b_30b9_df18,
+    0xc1da_cd75_698a_5db8,
+    0xc94f_f217_93ff_d81e,
+    0xf029_6ce9_fbe4_81cb,
+    0x09ce_e52e_3ebb_df51,
+    0x1b1b_ee1a_b00a_82b5,
+    0x5ac9_e776_9a54_e90c,
+    0xbb3f_113d_13bd_2788,
+    // PS_BakeDecorations_* & PS_DecorationBlend_*: one-time character skin/tattoo/decoration bakes
+    0xc0a7_fe77_b186_2e10,
+    0x0d15_75a3_96df_e513,
+    0xb7cf_d8dd_a91e_bb6b,
+    0x2809_67ad_158c_ee0b,
+    0xfcee_6129_43c0_08e0,
+    0xd126_bcae_5d5d_8d26,
+];
+
+/// Whether program hash `h` must never receive LLVM/DXIL fast-math flags or `FAST_FP`.
+pub(super) fn fast_math_denied(h: u64) -> bool {
+    FAST_MATH_DENYLIST.contains(&h)
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -1048,6 +1206,16 @@ pub(super) struct Lowering {
     pub fma_split: bool,
     /// [`SUBMERGED_VOLUME_COLUMNS`]: partition 3D volume XY columns by dispatch group.
     pub submerged_volume_columns: bool,
+    /// Byte offset of the cube-array `image_sample_lz` in the 6 distant lamp shaders (`W14D-6`).
+    pub lamp_profile: Option<usize>,
+    /// Byte offset of the 8bpp visibility `1/255` multiply in the 240 PS sites (`W14D-6`).
+    pub local_visibility: Option<usize>,
+    /// Single-program diffuse-history dip guard splice (`0x34fb_51b8_a031_2e82`, `W14D-6`).
+    pub splice: Option<&'static Splice>,
+    /// Scoped `ActivateRays` placement tag (`0x39f0_e9ae_b156_a61c`, `W14D-5`).
+    pub drive_rays: bool,
+    /// Fast-math denylist flag (`89-larp-antigravity` `75e1bf5`, `W14D-10`).
+    pub fast_math_denied: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -1095,6 +1263,21 @@ fn lowering_for(h: u64, raw: &[u8]) -> Lowering {
         fma_split: raw_cascade == Some(super::cascade_tiles::Kind::Cascade),
         submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS
             && submerged_volume_columns_enabled(),
+        lamp_profile: lamp_profiles_enabled()
+            .then(|| super::lamp_profiles::LAMP_PROFILES.iter().find(|e| e.0 == h).map(|e| e.1))
+            .flatten(),
+        local_visibility: local_visibility_enabled()
+            .then(|| {
+                super::local_visibility::LOCAL_VISIBILITY
+                    .binary_search_by_key(&h, |p| p.0)
+                    .ok()
+                    .map(|idx| super::local_visibility::LOCAL_VISIBILITY[idx].1)
+            })
+            .flatten(),
+        splice: (diffuse_guard_enabled() && h == super::diffuse_guard::DIFFUSE_GUARD.hash)
+            .then_some(&super::diffuse_guard::DIFFUSE_GUARD),
+        drive_rays: drive_rays(h),
+        fast_math_denied: fast_math_denied(h),
     }
 }
 
@@ -1117,6 +1300,11 @@ thread_local! {
             cascade_tiles: None,
             fma_split: false,
             submerged_volume_columns: false,
+            lamp_profile: None,
+            local_visibility: None,
+            splice: None,
+            drive_rays: false,
+            fast_math_denied: false,
         }) };
 }
 
@@ -1216,6 +1404,11 @@ const LOOP_LIMIT_TAG: u64 = 51;
 const LATCHES_KEPT_TAG: u64 = 52;
 const DECAL_WHOLE_TAG: u64 = 53;
 const SUBMERGED_VOLUME_COLUMNS_TAG: u64 = 54;
+const ACTIVATE_RAYS_TAG: u64 = 55;
+const LAMP_PROFILES_TAG: u64 = 56;
+const LOCAL_VISIBILITY_TAG: u64 = 57;
+const DIFFUSE_GUARD_TAG: u64 = 58;
+const FAST_MATH_DENY_TAG: u64 = 59;
 
 /// CS_ProjDecalResolve_Vectorized and CS_ProjDecalResolve_Scalarized (64 x 1 x 1, one console
 /// wave an 8 x 8 pixel tile): with `LARP_DECAL_WHOLE=1` (`05-larp-dilih` `9db9033`), try
@@ -1476,6 +1669,11 @@ fn rules_for_with_phone(
             cascade_tiles,
             fma_split,
             submerged_volume_columns,
+            lamp_profile,
+            local_visibility,
+            splice,
+            drive_rays,
+            fast_math_denied,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1520,6 +1718,24 @@ fn rules_for_with_phone(
         }
         if submerged_volume_columns {
             f.u64(SUBMERGED_VOLUME_COLUMNS_TAG);
+        }
+        if drive_rays {
+            f.u64(ACTIVATE_RAYS_TAG);
+        }
+        if let Some(byte) = lamp_profile {
+            f.u64(LAMP_PROFILES_TAG);
+            f.usize(byte);
+        }
+        if let Some(byte) = local_visibility {
+            f.u64(LOCAL_VISIBILITY_TAG);
+            f.usize(byte);
+        }
+        if splice.is_some() {
+            f.u64(DIFFUSE_GUARD_TAG);
+            f.bytes(super::diffuse_guard::DIGEST_SOURCE.as_bytes());
+        }
+        if fast_math_denied {
+            f.u64(FAST_MATH_DENY_TAG);
         }
         any = true;
     }
@@ -2358,5 +2574,122 @@ mod w12d3_by_hash_tests {
             NO_RULES
         );
         TEST_SUBMERGED_VOLUME_COLUMNS.set(before);
+    }
+
+    #[test]
+    fn lamp_profiles_are_scoped_by_program_and_sample() {
+        let prev = TEST_LAMP_PROFILES.replace(Some(true));
+        let table = super::super::lamp_profiles::LAMP_PROFILES;
+        assert_eq!(table.len(), 6);
+        for &(id, offset) in table {
+            assert_eq!(lowering_for(id, &[]).lamp_profile, Some(offset));
+            assert_eq!(lowering_for(id ^ 1, &[]).lamp_profile, None);
+            assert_ne!(
+                rules_for_with_phone(id, &[], Rules::default(), None, None, 0),
+                NO_RULES
+            );
+        }
+        TEST_LAMP_PROFILES.set(Some(false));
+        for &(id, _) in table {
+            assert_eq!(lowering_for(id, &[]).lamp_profile, None);
+        }
+        TEST_LAMP_PROFILES.set(prev);
+    }
+
+    #[test]
+    fn local_visibility_is_scoped_by_program_and_instruction() {
+        let prev = TEST_LOCAL_VISIBILITY.replace(Some(true));
+        let table = super::super::local_visibility::LOCAL_VISIBILITY;
+        assert_eq!(table.len(), 240);
+        assert!(table.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        for &(id, offset) in table {
+            assert_eq!(lowering_for(id, &[]).local_visibility, Some(offset));
+            assert_eq!(offset % 4, 0);
+        }
+        assert_eq!(lowering_for(0, &[]).local_visibility, None);
+        TEST_LOCAL_VISIBILITY.set(Some(false));
+        assert_eq!(lowering_for(table[0].0, &[]).local_visibility, None);
+        TEST_LOCAL_VISIBILITY.set(prev);
+    }
+
+    #[test]
+    fn diffuse_guard_only_keys_its_own_program() {
+        let prev = TEST_DIFFUSE_GUARD.replace(Some(false));
+        let h = 0x34fb_51b8_a031_2e82;
+        let off = rules_for_with_phone(h, &[], Rules::default(), None, None, 0);
+        assert!(lowering_for(h, &[]).splice.is_none());
+        TEST_DIFFUSE_GUARD.set(Some(true));
+        let on = rules_for_with_phone(h, &[], Rules::default(), None, None, 0);
+        assert_eq!(lowering_for(h, &[]).splice.unwrap().uses.len(), 3);
+        assert!(lowering_for(h + 1, &[]).splice.is_none());
+        assert_ne!(off, on);
+        TEST_DIFFUSE_GUARD.set(prev);
+    }
+
+    #[test]
+    fn activate_rays_drive_rays_only_keys_39f0e9aeb156a61c() {
+        let prev = TEST_DRIVE_RAYS.replace(Some(false));
+        assert!(!drive_rays(ACTIVATE_RAYS_HASH));
+        let off = rules_for_with_phone(ACTIVATE_RAYS_HASH, &[], Rules::default(), None, None, 0);
+        TEST_DRIVE_RAYS.set(Some(true));
+        assert!(drive_rays(ACTIVATE_RAYS_HASH));
+        assert!(!drive_rays(ACTIVATE_RAYS_HASH ^ 1));
+        let on = rules_for_with_phone(ACTIVATE_RAYS_HASH, &[], Rules::default(), None, None, 0);
+        assert_ne!(off, on);
+        TEST_DRIVE_RAYS.set(prev);
+    }
+
+    #[test]
+    fn fast_math_denylist_covers_all_21_hashes_and_keep_rlf_scopes_amd() {
+        assert_eq!(FAST_MATH_DENYLIST.len(), 21);
+        for &h in FAST_MATH_DENYLIST {
+            assert!(fast_math_denied(h), "missing {h:#x}");
+            assert!(lowering_for(h, &[]).fast_math_denied);
+            assert_ne!(
+                rules_for_with_phone(h, &[], Rules::default(), None, None, 0),
+                NO_RULES
+            );
+        }
+        assert!(!fast_math_denied(0x1122_3344_5566_7788));
+        assert_eq!(keep_rlf_of(RDNA2_KEEP_RLF_HASH), super::super::host_amd());
+        assert!(!keep_rlf_of(RDNA2_KEEP_RLF_HASH ^ 1));
+    }
+
+    #[test]
+    fn gi_ultra_probe_rules_are_for_their_two_programs() {
+        let prev = TEST_GI_ULTRA_PROBES.replace(Some(true));
+        let programs = [
+            (488960, 0xcd23_0f7c_c5d9_725e, 6),
+            (333760, 0x8631_d364_a1b0_2e46, 2),
+        ];
+        assert_eq!(GI_ULTRA_PROBES.len(), 8);
+        for (len, fnv, n) in programs {
+            let hits = GI_ULTRA_PROBES
+                .iter()
+                .filter(|r| r.len == len && r.fnv == fnv)
+                .count();
+            assert_eq!(hits, n, "{fnv:#018x}");
+        }
+        for (i, r) in GI_ULTRA_PROBES.iter().enumerate() {
+            let at = format!("{:#018x} at {:#x}", r.fnv, r.from);
+            assert!(r.every_host, "{at}");
+            assert!(r.from < r.to && r.from % 4 == 0 && r.to % 4 == 0, "{at}");
+            assert!(
+                r.to <= r.len || r.from == r.len,
+                "{at}: neither in the code nor right behind it"
+            );
+            assert!(r.words.len() * 4 <= r.to - r.from, "{at}: too many words");
+            for b in &GI_ULTRA_PROBES[i + 1..] {
+                assert!(
+                    r.fnv != b.fnv || r.to <= b.from || b.to <= r.from,
+                    "{at}: overlaps {:#x}",
+                    b.from
+                );
+            }
+        }
+        assert!(gi_ultra_probes_enabled());
+        TEST_GI_ULTRA_PROBES.set(Some(false));
+        assert!(!gi_ultra_probes_enabled());
+        TEST_GI_ULTRA_PROBES.set(prev);
     }
 }
