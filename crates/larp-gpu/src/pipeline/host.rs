@@ -2295,7 +2295,13 @@ impl HostPipeline {
             let has_pixel = stages.iter().any(|&(_, vis, _, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
             let has_inputs =
                 compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
-            let rs_flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
+            let rs_flags = root_flags(
+                compute.is_some(),
+                mesh.is_some() && !legacy_mesh,
+                has_pixel,
+                has_inputs,
+                host.mesh_shaders(),
+            );
             if crate::legacy::is_active() {
                 for idx in super::samplers::dedup_static_sampler_max_lod(&mut samplers) {
                     if let Some(k) = sampler_keys.get_mut(idx) {
@@ -2772,21 +2778,617 @@ impl HostPipeline {
                                     )
                                 }
                             })?;
-                        Ok((pso, crate::legacy::MeshExec::CornerVs { vertices_per_group }))
+                        Ok((
+                            pso,
+                            crate::legacy::MeshExec::CornerVs { vertices_per_group },
+                            None,
+                        ))
                     },
-                    |_expanded| Err("legacy Tier-B ExpandedCs PSO wiring deferred for <0.2% LDS/PSG1 shaders".to_owned()),
+                    |expanded| {
+                        use larp_shader::emit::legacy::{
+                            LEGACY_MESH_SPACE, SLOT_MESH_META, SLOT_MESH_RECORDS, SLOT_MESH_SRV,
+                        };
+                        if let MissingCapAction::Refuse(why) =
+                            missing_cap_action(caps, &expanded.cs_dxil, false)
+                        {
+                            return Err(format!("expanded CS lacks host cap: {why}"));
+                        }
+                        if let MissingCapAction::Refuse(why) =
+                            missing_cap_action(caps, &expanded.vs_dxil, false)
+                        {
+                            return Err(format!("expanded pull-VS lacks host cap: {why}"));
+                        }
+
+                        // Helper to push a stage's space1 bindings + space0/global static samplers.
+                        let push_bindings = |params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+                                             ranges: &mut Vec<Box<D3D12_DESCRIPTOR_RANGE1>>,
+                                             param_keys: &mut Vec<RootParamKey>,
+                                             samplers: &mut Vec<D3D12_STATIC_SAMPLER_DESC>,
+                                             sampler_keys: &mut Vec<StaticSamplerKey>,
+                                             sampler_places: &mut Vec<u8>,
+                                             user_data_dwords: u32,
+                                             user_data_reg: u8,
+                                             cbvs: &[u8],
+                                             srvs: &[u8],
+                                             uavs: &[u8],
+                                             static_samplers: &[larp_shader::emit::StaticSampler],
+                                             global_samplers_mask: u32,
+                                             stage_stores: bool,
+                                             visibility: D3D12_SHADER_VISIBILITY|
+                         -> Result<
+                            (
+                                Option<(u32, u32)>,
+                                Vec<(u8, u32)>,
+                                Vec<(u8, u32)>,
+                                Vec<(u8, u32)>,
+                            ),
+                            String,
+                        > {
+                            let user_data = if user_data_dwords > 0 {
+                                let param = params.len() as u32;
+                                push_user_data(
+                                    params,
+                                    param_keys,
+                                    user_data_dwords,
+                                    u32::from(user_data_reg),
+                                    visibility,
+                                );
+                                Some((param, user_data_dwords))
+                            } else {
+                                None
+                            };
+                            let mut out_cbvs = Vec::new();
+                            let mut out_srvs = Vec::new();
+                            let mut out_uavs = Vec::new();
+                            for (slots, kind, out) in [
+                                (cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, &mut out_cbvs),
+                                (srvs, D3D12_ROOT_PARAMETER_TYPE_SRV, &mut out_srvs),
+                                (uavs, D3D12_ROOT_PARAMETER_TYPE_UAV, &mut out_uavs),
+                            ] {
+                                for &slot in slots {
+                                    let is_uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+                                    let tabled = if is_uav {
+                                        !(slot == larp_shader::emit::SLOT_FAULTS
+                                            || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+                                            || crate::rt::is_positions_slot(slot))
+                                    } else {
+                                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                                            && (slot == larp_shader::emit::SLOT_TABLES
+                                                || slot == larp_shader::emit::SLOT_TABLES_PS)
+                                    };
+                                    if tabled {
+                                        let range_flags = if is_uav {
+                                            D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                                        } else {
+                                            D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                                        };
+                                        let range_type = if is_uav {
+                                            D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                                        } else {
+                                            D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                                        };
+                                        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                                            RangeType: range_type,
+                                            NumDescriptors: 1,
+                                            BaseShaderRegister: u32::from(slot),
+                                            RegisterSpace: ROOT_CBV_SPACE,
+                                            Flags: range_flags,
+                                            OffsetInDescriptorsFromTableStart: 0,
+                                        }));
+                                        let range: *const D3D12_DESCRIPTOR_RANGE1 =
+                                            &**ranges.last().ok_or("missing descriptor range")?;
+                                        out.push((slot, params.len() as u32));
+                                        param_keys.push(RootParamKey::Table {
+                                            range_type: range_type.0,
+                                            num_descriptors: 1,
+                                            base_register: u32::from(slot),
+                                            register_space: ROOT_CBV_SPACE,
+                                            flags: range_flags.0,
+                                            offset: 0,
+                                            visibility: visibility.0,
+                                        });
+                                        params.push(D3D12_ROOT_PARAMETER1 {
+                                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                                    NumDescriptorRanges: 1,
+                                                    pDescriptorRanges: range,
+                                                },
+                                            },
+                                            ShaderVisibility: visibility,
+                                        });
+                                        continue;
+                                    }
+                                    let desc_flags = if kind == D3D12_ROOT_PARAMETER_TYPE_CBV {
+                                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                                    } else if kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
+                                        if slot == larp_shader::emit::SLOT_SHIFTS
+                                            || slot == larp_shader::emit::SLOT_STRIDES
+                                            || slot == larp_shader::emit::SLOT_MEMORY
+                                        {
+                                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                                        } else if larp_shader::emit::sites::is_rtas_slot(slot)
+                                            || !stage_stores
+                                        {
+                                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                                        } else {
+                                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                                        }
+                                    } else {
+                                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                                    };
+                                    out.push((slot, params.len() as u32));
+                                    param_keys.push(RootParamKey::Descriptor {
+                                        param_type: kind.0,
+                                        shader_register: u32::from(slot),
+                                        register_space: ROOT_CBV_SPACE,
+                                        flags: desc_flags.0,
+                                        visibility: visibility.0,
+                                    });
+                                    params.push(D3D12_ROOT_PARAMETER1 {
+                                        ParameterType: kind,
+                                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                                ShaderRegister: u32::from(slot),
+                                                RegisterSpace: ROOT_CBV_SPACE,
+                                                Flags: desc_flags,
+                                            },
+                                        },
+                                        ShaderVisibility: visibility,
+                                    });
+                                }
+                            }
+                            sampler_places.extend(super::samplers::places(&host.device, static_samplers));
+                            for (n, s) in static_samplers.iter().enumerate() {
+                                push_static_sampler(
+                                    samplers,
+                                    sampler_keys,
+                                    s,
+                                    n as u32,
+                                    SAMPLER_SPACE,
+                                    visibility,
+                                );
+                            }
+                            if global_samplers_mask != 0 {
+                                let mut gmask = global_samplers_mask;
+                                let mut g_descs = Vec::new();
+                                while gmask != 0 {
+                                    let idx = gmask.trailing_zeros() as usize;
+                                    gmask &= gmask - 1;
+                                    if let Some(&w) = larp_shader::emit::CANONICAL_SAMPLERS.get(idx) {
+                                        let s = larp_shader::emit::StaticSampler::from_canonical_words(w);
+                                        g_descs.push(s);
+                                        push_static_sampler(
+                                            samplers,
+                                            sampler_keys,
+                                            &s,
+                                            idx as u32,
+                                            GLOBAL_SAMPLER_SPACE,
+                                            visibility,
+                                        );
+                                    }
+                                }
+                                sampler_places.extend(super::samplers::places(&host.device, &g_descs));
+                            }
+                            Ok((user_data, out_cbvs, out_srvs, out_uavs))
+                        };
+
+                        let make_stage = |stage_idx: usize,
+                                          shader: &Arc<Shader>,
+                                          stage_quad: bool,
+                                          stage_unpacked: bool,
+                                          user_data: Option<(u32, u32)>,
+                                          root_cbvs: Vec<(u8, u32)>,
+                                          mut root_srvs: Vec<(u8, u32)>,
+                                          root_uavs: Vec<(u8, u32)>,
+                                          layer_constants: Option<u32>,
+                                          layer_constants_cbv: Option<u32>|
+                         -> Result<Stage, String> {
+                            let stage_lean = lean.of(stage_idx);
+                            let translated = translation(shader, stage_quad, fallback, stage_lean, stage_unpacked)
+                                .ok_or("missing translated stage for legacy Tier-B pipeline")?;
+                            let stage_fallback = fallback
+                                && !stage_quad
+                                && !stage_lean
+                                && !stage_unpacked
+                                && shader.translated().is_some_and(|t| t.replaced);
+                            let mut tables_param = None;
+                            let mut strides_param = None;
+                            let mut shifts_param = None;
+                            root_srvs.retain(|&(slot, param)| match slot {
+                                larp_shader::emit::SLOT_TABLES | larp_shader::emit::SLOT_TABLES_PS => {
+                                    tables_param = Some(param);
+                                    false
+                                }
+                                larp_shader::emit::SLOT_STRIDES => {
+                                    strides_param = Some(param);
+                                    false
+                                }
+                                larp_shader::emit::SLOT_SHIFTS => {
+                                    shifts_param = Some(param);
+                                    false
+                                }
+                                _ => true,
+                            });
+                            Ok(Stage {
+                                shader: shader.clone(),
+                                translated_ptr: translated,
+                                user_data,
+                                root_cbvs,
+                                root_srvs,
+                                tables_param,
+                                strides_param,
+                                shifts_param,
+                                root_uavs,
+                                walks_listed: !translated
+                                    .host
+                                    .root_srvs
+                                    .iter()
+                                    .any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                                    && u64::from_str_radix(&shader.hash, 16)
+                                        .is_ok_and(larp_shader::emit::sites::listed),
+                                heap_structures: !stage_fallback
+                                    && crate::shader_replace::heap_structures(&shader.hash),
+                                quad: stage_quad,
+                                lean: stage_lean,
+                                fallback: stage_fallback,
+                                unpacked: stage_unpacked,
+                                layer_constants,
+                                layer_constants_cbv,
+                                plan: translated.plan(),
+                                fixed_list: None,
+                            })
+                        };
+
+                        // 1) Compute expansion root signature: original MS bindings + space2 u0/u1.
+                        let mut cs_params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+                        let mut cs_ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+                        let mut cs_param_keys: Vec<RootParamKey> = Vec::new();
+                        let mut cs_samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = Vec::new();
+                        let mut cs_sampler_keys: Vec<StaticSamplerKey> = Vec::new();
+                        let mut cs_sampler_places = Vec::new();
+                        let cs_b = &expanded.cs_bindings;
+                        let (cs_ud, cs_cbvs, cs_srvs, cs_uavs) = push_bindings(
+                            &mut cs_params,
+                            &mut cs_ranges,
+                            &mut cs_param_keys,
+                            &mut cs_samplers,
+                            &mut cs_sampler_keys,
+                            &mut cs_sampler_places,
+                            cs_b.user_data_dwords,
+                            cs_b.user_data_reg,
+                            &cs_b.root_cbvs,
+                            &cs_b.root_srvs,
+                            &cs_b.root_uavs,
+                            &cs_b.static_samplers,
+                            cs_b.global_samplers_mask,
+                            ms.stores,
+                            D3D12_SHADER_VISIBILITY_ALL,
+                        )?;
+                        let cs_records_param = cs_params.len() as u32;
+                        let cs_meta_param = cs_records_param + 1;
+                        for slot in [SLOT_MESH_RECORDS, SLOT_MESH_META] {
+                            cs_param_keys.push(RootParamKey::Descriptor {
+                                param_type: D3D12_ROOT_PARAMETER_TYPE_UAV.0,
+                                shader_register: u32::from(slot),
+                                register_space: LEGACY_MESH_SPACE,
+                                flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE.0,
+                                visibility: D3D12_SHADER_VISIBILITY_ALL.0,
+                            });
+                            cs_params.push(D3D12_ROOT_PARAMETER1 {
+                                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                        ShaderRegister: u32::from(slot),
+                                        RegisterSpace: LEGACY_MESH_SPACE,
+                                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                    },
+                                },
+                                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                            });
+                        }
+                        for idx in super::samplers::dedup_static_sampler_max_lod(&mut cs_samplers) {
+                            if let Some(k) = cs_sampler_keys.get_mut(idx) {
+                                k.max_lod_bits = cs_samplers[idx].MaxLOD.to_bits();
+                            }
+                        }
+                        if root_cost(&cs_params).0 > larp_shader::emit::ROOT_DWORDS {
+                            return Err(format!(
+                                "legacy Tier-B CS root signature exceeds 64 DWORDs ({})",
+                                root_cost(&cs_params).0
+                            ));
+                        }
+                        let cs_flags = root_flags(true, false, false, false, host.mesh_shaders());
+                        let cs_key = RootSigKey {
+                            flags: cs_flags.0,
+                            params: cs_param_keys,
+                            samplers: cs_sampler_keys,
+                        };
+                        let (cs_root, cs_root_blob) =
+                            root_signature(&host.device, &cs_key, &cs_params, &cs_samplers, cs_flags)
+                                .map_err(|e| format!("legacy Tier-B CS root sig refused: {e}"))?;
+
+                        // 2) Pull-VS graphics root signature: space2 t0 + optional PS bindings.
+                        let mut vs_params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+                        let mut vs_ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+                        let mut vs_param_keys: Vec<RootParamKey> = Vec::new();
+                        let mut vs_samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = Vec::new();
+                        let mut vs_sampler_keys: Vec<StaticSamplerKey> = Vec::new();
+                        let mut vs_sampler_places = Vec::new();
+                        let vs_srv_param = 0u32;
+                        vs_param_keys.push(RootParamKey::Descriptor {
+                            param_type: D3D12_ROOT_PARAMETER_TYPE_SRV.0,
+                            shader_register: u32::from(SLOT_MESH_SRV),
+                            register_space: LEGACY_MESH_SPACE,
+                            flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE.0,
+                            visibility: D3D12_SHADER_VISIBILITY_VERTEX.0,
+                        });
+                        vs_params.push(D3D12_ROOT_PARAMETER1 {
+                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                    ShaderRegister: u32::from(SLOT_MESH_SRV),
+                                    RegisterSpace: LEGACY_MESH_SPACE,
+                                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                                },
+                            },
+                            ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+                        });
+                        let mut expanded_stages = Vec::with_capacity(stages.len());
+                        expanded_stages.push(make_stage(
+                            0,
+                            stages[0].0,
+                            stages[0].2,
+                            stages[0].3,
+                            cs_ud,
+                            cs_cbvs,
+                            cs_srvs,
+                            cs_uavs,
+                            None,
+                            None,
+                        )?);
+                        for (ps_idx, &(ps_shader, ps_vis, ps_quad, ps_unpacked)) in
+                            stages.iter().enumerate().skip(1)
+                        {
+                            let ps_lean = lean.of(ps_idx);
+                            let ps_tr = translation(ps_shader, ps_quad, fallback, ps_lean, ps_unpacked)
+                                .ok_or("missing translated PS stage for legacy Tier-B pipeline")?;
+                            let ps_t = &ps_tr.host;
+                            let (ps_ud, ps_cbvs, ps_srvs, ps_uavs) = push_bindings(
+                                &mut vs_params,
+                                &mut vs_ranges,
+                                &mut vs_param_keys,
+                                &mut vs_samplers,
+                                &mut vs_sampler_keys,
+                                &mut vs_sampler_places,
+                                ps_t.user_data_dwords(),
+                                ps_t.user_data_reg,
+                                &ps_t.root_cbvs,
+                                &ps_t.root_srvs,
+                                &ps_t.root_uavs,
+                                &ps_t.static_samplers,
+                                ps_t.global_samplers_mask,
+                                ps_tr.stores,
+                                ps_vis,
+                            )?;
+                            let stage_fb = fallback
+                                && !ps_quad
+                                && !ps_lean
+                                && !ps_unpacked
+                                && ps_shader.translated().is_some_and(|t| t.replaced);
+                            let (layer_constants, layer_constants_cbv) =
+                                if !stage_fb && crate::shader_replace::layer_constants(&ps_shader.hash) {
+                                    let param = vs_params.len() as u32;
+                                    vs_param_keys.push(RootParamKey::Constants {
+                                        shader_register: crate::tonemap::LAYER_CONSTANTS_REGISTER,
+                                        register_space: crate::tonemap::LAYER_CONSTANTS_SPACE,
+                                        num_values: crate::tonemap::LAYER_CONSTANTS_DWORDS,
+                                        visibility: ps_vis.0,
+                                    });
+                                    vs_params.push(D3D12_ROOT_PARAMETER1 {
+                                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                            Constants: D3D12_ROOT_CONSTANTS {
+                                                ShaderRegister: crate::tonemap::LAYER_CONSTANTS_REGISTER,
+                                                RegisterSpace: crate::tonemap::LAYER_CONSTANTS_SPACE,
+                                                Num32BitValues: crate::tonemap::LAYER_CONSTANTS_DWORDS,
+                                            },
+                                        },
+                                        ShaderVisibility: ps_vis,
+                                    });
+                                    (Some(param), None)
+                                } else if !ps_tr.replaced && hdr_join_needs_cbv(&ps_shader.hash) {
+                                    let param = vs_params.len() as u32;
+                                    let dflags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+                                    vs_param_keys.push(RootParamKey::Descriptor {
+                                        param_type: D3D12_ROOT_PARAMETER_TYPE_CBV.0,
+                                        shader_register: crate::tonemap::LAYER_CONSTANTS_REGISTER,
+                                        register_space: crate::tonemap::LAYER_CONSTANTS_SPACE,
+                                        flags: dflags.0,
+                                        visibility: ps_vis.0,
+                                    });
+                                    vs_params.push(D3D12_ROOT_PARAMETER1 {
+                                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                                ShaderRegister: crate::tonemap::LAYER_CONSTANTS_REGISTER,
+                                                RegisterSpace: crate::tonemap::LAYER_CONSTANTS_SPACE,
+                                                Flags: dflags,
+                                            },
+                                        },
+                                        ShaderVisibility: ps_vis,
+                                    });
+                                    (None, Some(param))
+                                } else {
+                                    (None, None)
+                                };
+                            expanded_stages.push(make_stage(
+                                ps_idx,
+                                ps_shader,
+                                ps_quad,
+                                ps_unpacked,
+                                ps_ud,
+                                ps_cbvs,
+                                ps_srvs,
+                                ps_uavs,
+                                layer_constants,
+                                layer_constants_cbv,
+                            )?);
+                        }
+                        for idx in super::samplers::dedup_static_sampler_max_lod(&mut vs_samplers) {
+                            if let Some(k) = vs_sampler_keys.get_mut(idx) {
+                                k.max_lod_bits = vs_samplers[idx].MaxLOD.to_bits();
+                            }
+                        }
+                        if root_cost(&vs_params).0 > larp_shader::emit::ROOT_DWORDS {
+                            return Err(format!(
+                                "legacy Tier-B pull-VS root signature exceeds 64 DWORDs ({})",
+                                root_cost(&vs_params).0
+                            ));
+                        }
+                        let vs_has_pixel = stages
+                            .iter()
+                            .skip(1)
+                            .any(|&(_, vis, _, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
+                        let vs_flags = root_flags(false, false, vs_has_pixel, false, host.mesh_shaders());
+                        let vs_key = RootSigKey {
+                            flags: vs_flags.0,
+                            params: vs_param_keys,
+                            samplers: vs_sampler_keys,
+                        };
+                        let (vs_root, vs_root_blob) =
+                            root_signature(&host.device, &vs_key, &vs_params, &vs_samplers, vs_flags)
+                                .map_err(|e| format!("legacy Tier-B pull-VS root sig refused: {e}"))?;
+
+                        // 3) Compile CS PSO (compute_pipeline reuses `-compatXX` cache blobs).
+                        let cs_name = super::blobs::name_root_places(
+                            "mesh expand cs",
+                            &cs_root_blob,
+                            &cs_sampler_places,
+                            &[&expanded.cs_dxil],
+                            "",
+                        );
+                        if !warming || !super::blobs::has_blob_on_disk(&cs_name) {
+                            super::blobs::label(format!("{shaders:?} (legacy expanded cs)"));
+                        }
+                        let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            // SAFETY: borrowed reference outlives `CreateComputePipelineState`.
+                            pRootSignature: unsafe { std::mem::transmute_copy(&cs_root) },
+                            CS: D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: expanded.cs_dxil.as_ptr().cast(),
+                                BytecodeLength: expanded.cs_dxil.len(),
+                            },
+                            Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
+                            ..Default::default()
+                        };
+                        let cs_pso = compute_pipeline(
+                            &host.device,
+                            &cs_desc,
+                            &cs_name,
+                            !cs_samplers.is_empty(),
+                            cache,
+                        )
+                        .map_err(|e| format!("legacy Tier-B CS PSO refused: {e}"))?;
+
+                        // 4) Compile pull-VS graphics PSO (empty InputLayout, TRIANGLE, depth_bounds).
+                        let ps_bytes = expanded.ps_dxil.as_deref().unwrap_or(&[]);
+                        let vs_name = g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
+                            super::blobs::name_root_places(
+                                "mesh expand vs",
+                                &vs_root_blob,
+                                &vs_sampler_places,
+                                &[&expanded.vs_dxil, ps_bytes],
+                                state,
+                            )
+                        });
+                        if !warming || !super::blobs::has_blob_on_disk(&vs_name) {
+                            super::blobs::label(format!("{shaders:?} (legacy expanded vs)"));
+                        }
+                        let vs_desc = crate::legacy::mesh_corner::corner_graphics_desc(
+                            &crate::legacy::mesh_corner::CornerPsoDesc {
+                                root: &vs_root,
+                                vs: &expanded.vs_dxil,
+                                ps: ps_bytes,
+                                blend: host_blend(&g.blend, &g.targets),
+                                sample_mask,
+                                raster,
+                                depth: g.depth,
+                                targets: g.targets,
+                                depth_format: g.depth_format,
+                                samples: g.samples,
+                                flags,
+                            },
+                        );
+                        let vs_pso = if depth_bounds {
+                            graphics_depth_bounds_pipeline(
+                                &host.device,
+                                &vs_root,
+                                &vs_desc,
+                                g.depth1(),
+                                &vs_name,
+                                cache,
+                            )
+                        } else {
+                            super::blobs::pipeline_with_lib(
+                                &host.device,
+                                &vs_name,
+                                "graphics",
+                                cache,
+                                |lib, wname| unsafe { lib.LoadGraphicsPipeline(wname, &vs_desc) },
+                                |cached| unsafe {
+                                    let mode = if cached.is_some() { "load" } else { "make" };
+                                    super::blobs::create_graphics_pso(
+                                        &host.device,
+                                        &*with_cached(&vs_desc, cached, |d, c| d.CachedPSO = c),
+                                        mode,
+                                    )
+                                },
+                            )
+                        }
+                        .map_err(|e| format!("legacy Tier-B pull-VS PSO refused: {e}"))?;
+
+                        crate::host::name(&cs_pso, || format!("{shaders:?} (legacy expanded cs)"));
+                        crate::host::name(&vs_pso, || format!("{shaders:?} (legacy expanded vs)"));
+                        let pipe = crate::legacy::ExpandedMeshPipe {
+                            cs_pso,
+                            vs_pso: vs_pso.clone(),
+                            cs_root,
+                            root: vs_root.clone(),
+                            cs_records_param,
+                            cs_meta_param,
+                            vs_srv_param,
+                            max_vertices: expanded.max_vertices,
+                            max_primitives: expanded.max_primitives,
+                            threads_per_group: expanded.threads_per_group,
+                            record_bytes_per_group: expanded.record_bytes_per_group,
+                        };
+                        Ok((
+                            vs_pso,
+                            crate::legacy::MeshExec::ExpandedCs(Arc::new(pipe)),
+                            Some((vs_root, expanded_stages)),
+                        ))
+                    },
                 );
-                let (pso, mesh_exec) = match res {
-                    Ok(pair) => pair,
+                let (pso, mesh_exec, expanded_override) = match res {
+                    Ok(triple) => triple,
                     Err(why) => {
                         tracing::warn!(reason = %why, ?shaders, "legacy mesh pipeline refused");
                         return refuse("legacy mesh pipeline refused", shaders);
                     }
                 };
-                crate::host::name(&pso, || format!("{shaders:?} (legacy corner)"));
-                let name: Arc<str> = Arc::from(format!("{shaders:?} (legacy)"));
+                let (pipe_root, stages, tier_tag) = match expanded_override {
+                    Some((exp_root, exp_stages)) => {
+                        crate::legacy::note_tier_b_built();
+                        (exp_root, exp_stages, "legacy expanded")
+                    }
+                    None => {
+                        crate::legacy::note_tier_a_built();
+                        crate::host::name(&pso, || format!("{shaders:?} (legacy corner)"));
+                        (root, build_stages(stage_bindings), "legacy corner")
+                    }
+                };
+                let name: Arc<str> = Arc::from(format!("{shaders:?} ({tier_tag})"));
                 let name_id = crate::host::intern_pipe_name(&name);
-                let stages = build_stages(stage_bindings);
                 let traces_structures = stages.iter().any(|s| {
                     s.heap_structures
                         || s.plan.structures
@@ -2811,7 +3413,7 @@ impl HostPipeline {
                     corona: false,
                     pso,
                     ser: None,
-                    root,
+                    root: pipe_root,
                     stages,
                     shared_table_reads,
                     traces_structures,

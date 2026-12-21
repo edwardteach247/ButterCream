@@ -7,8 +7,20 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+
+/// Brief spin budget before blocking on a host card event so imminent
+/// relay/readback completions avoid an OS sleep/wake round-trip (`20-tequila 367020e`, `W14A-15`).
+const SPIN: Duration = Duration::from_micros(20);
+
+/// Checks whether `event` is signalled now (consuming an auto-reset event just as
+/// the blocking wait does).
+#[inline]
+fn set_now(event: HANDLE) -> bool {
+    // SAFETY: caller owns `event` for the duration of the wait.
+    unsafe { WaitForSingleObject(event, 0) == WAIT_OBJECT_0 }
+}
 
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -43,6 +55,9 @@ pub(super) fn wait(event: HANDLE, what: &'static str) {
     if !enabled() {
         // SAFETY: an event of ours.
         let _ = super::card_event_ready(unsafe { WaitForSingleObject(event, INFINITE) }, what);
+        return;
+    }
+    if crate::fence::spin_until(|| set_now(event), SPIN) {
         return;
     }
     // Fast path: 99.99% of waits complete well under 1 s — avoid even `Instant::now()`.
@@ -88,5 +103,59 @@ pub(super) fn wait(event: HANDLE, what: &'static str) {
         if super::card_event_ready(unsafe { WaitForSingleObject(event, 1000) }, what) {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+
+    struct Event(HANDLE);
+    // SAFETY: Win32 event handles are usable across threads.
+    unsafe impl Send for Event {}
+    // SAFETY: as above.
+    unsafe impl Sync for Event {}
+    impl Drop for Event {
+        fn drop(&mut self) {
+            // SAFETY: owned test event handle.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn auto_reset() -> Event {
+        // SAFETY: unnamed auto-reset event.
+        Event(unsafe { CreateEventW(None, false, false, None) }.expect("auto-reset event"))
+    }
+
+    #[test]
+    fn cardwait_set_event_ends_in_spin_and_consumes_auto_reset() {
+        let ev = auto_reset();
+        // SAFETY: owned test event handle.
+        unsafe { SetEvent(ev.0) }.expect("SetEvent");
+        let began = Instant::now();
+        wait(ev.0, "test-spin-hit");
+        assert!(began.elapsed() < Duration::from_millis(500));
+        assert!(!set_now(ev.0));
+    }
+
+    #[test]
+    fn cardwait_spin_expires_and_waits_for_signal() {
+        let ev = std::sync::Arc::new(auto_reset());
+        assert!(!crate::fence::spin_until(|| set_now(ev.0), SPIN));
+        let setter = {
+            let ev = std::sync::Arc::clone(&ev);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                // SAFETY: owned test event handle alive until thread joins.
+                unsafe { SetEvent(ev.0) }.expect("SetEvent");
+            })
+        };
+        let began = Instant::now();
+        wait(ev.0, "test-spin-miss");
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(20) && took < Duration::from_secs(2), "{took:?}");
+        setter.join().unwrap();
     }
 }

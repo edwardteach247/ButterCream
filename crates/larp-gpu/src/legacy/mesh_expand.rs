@@ -69,10 +69,25 @@ pub const fn cs_to_vs_global_barrier() -> D3D12_GLOBAL_BARRIER {
     }
 }
 
-/// Records the stage-scoped `SYNC_COMPUTE_SHADING -> SYNC_VERTEX_SHADING | EXECUTE_INDIRECT`
-/// Enhanced Global Barrier onto `list7`.
-pub fn emit_cs_to_vs_barrier(list7: &ID3D12GraphicsCommandList7) {
-    let barrier = cs_to_vs_global_barrier();
+/// Stage-scoped Enhanced Global Barrier ordering a prior pull-VS read (or prior
+/// CS write on a reused ping-pong half) before the first Tier-B compute expansion
+/// write on a command list.
+#[inline]
+pub const fn vs_to_cs_reuse_barrier() -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+        ),
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+        ),
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    }
+}
+
+/// Records a single global Enhanced Barrier onto `list7`.
+fn emit_global_barrier(list7: &ID3D12GraphicsCommandList7, barrier: D3D12_GLOBAL_BARRIER) {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
         NumBarriers: 1,
@@ -86,12 +101,32 @@ pub fn emit_cs_to_vs_barrier(list7: &ID3D12GraphicsCommandList7) {
     }
 }
 
+/// Records the stage-scoped `SYNC_COMPUTE_SHADING -> SYNC_VERTEX_SHADING | EXECUTE_INDIRECT`
+/// Enhanced Global Barrier onto `list7`.
+pub fn emit_cs_to_vs_barrier(list7: &ID3D12GraphicsCommandList7) {
+    emit_global_barrier(list7, cs_to_vs_global_barrier());
+}
+
+/// Root-signature binding surface for the lowered Tier-B `cs_6_6` expansion shader
+/// (in `space1`, before appending `space2` `u0`/`u1` scratch UAVs).
+#[derive(Clone, Debug, Default)]
+pub struct ExpandedCsBindings {
+    pub user_data_dwords: u32,
+    pub user_data_reg: u8,
+    pub root_cbvs: Vec<u8>,
+    pub root_srvs: Vec<u8>,
+    pub root_uavs: Vec<u8>,
+    pub static_samplers: Vec<larp_shader::emit::StaticSampler>,
+    pub global_samplers_mask: u32,
+}
+
 /// Lowered Tier-B artifact produced by `larp_shader::emit::legacy::mesh_expand`.
 #[derive(Clone, Debug)]
 pub struct ExpandedMeshArtifact {
     pub cs_dxil: Vec<u8>,
     pub vs_dxil: Vec<u8>,
     pub ps_dxil: Option<Vec<u8>>,
+    pub cs_bindings: ExpandedCsBindings,
     pub max_vertices: u32,
     pub max_primitives: u32,
     pub threads_per_group: u32,
@@ -99,10 +134,22 @@ pub struct ExpandedMeshArtifact {
 }
 
 /// Compiled Tier-B compute-expansion + pull-VS pipeline pair stored in `MeshExec::ExpandedCs`.
+///
+/// ABI (`larp_shader::emit::legacy::mesh_expand`):
+/// - `cs_root`: original mesh-stage bindings (`space1`, `VISIBILITY_ALL`) +
+///   `u0, space2` (`SLOT_MESH_RECORDS`, root UAV) at `cs_records_param` +
+///   `u1, space2` (`SLOT_MESH_META`, root UAV, zeroed `base_dword = 0`) at `cs_meta_param`.
+/// - `root` (also stored in `HostPipeline::root`):
+///   `t0, space2` (`SLOT_MESH_SRV`, root SRV, `VISIBILITY_VERTEX`) at `vs_srv_param` +
+///   optional pixel-stage bindings (`space1`, `VISIBILITY_PIXEL`).
 pub struct ExpandedMeshPipe {
     pub cs_pso: ID3D12PipelineState,
     pub vs_pso: ID3D12PipelineState,
+    pub cs_root: ID3D12RootSignature,
     pub root: ID3D12RootSignature,
+    pub cs_records_param: u32,
+    pub cs_meta_param: u32,
+    pub vs_srv_param: u32,
     pub max_vertices: u32,
     pub max_primitives: u32,
     pub threads_per_group: u32,
@@ -202,8 +249,10 @@ impl MeshListEpoch {
 /// Lazy VRAM-scaled ping-pong scratch vault for Tier-B compute mesh expansion.
 pub struct MeshExpandRing {
     pub records: [ID3D12Resource; 2],
+    pub records_gpu: [u64; 2],
     pub indirect_cmds: [ID3D12Resource; 2],
     pub meta: [ID3D12Resource; 2],
+    pub meta_gpu: [u64; 2],
     pub half_bytes: u64,
     pub cmd_bytes: u64,
     pub meta_bytes: u64,
@@ -270,10 +319,15 @@ pub(crate) fn ring() -> Option<&'static MeshExpandRing> {
             let c1 = create_uav_buffer(&host.device, INDIRECT_CMD_HALF_BYTES, "mesh_expand_cmd_1")?;
             let m0 = create_uav_buffer(&host.device, META_HALF_BYTES, "mesh_emu_meta_0")?;
             let m1 = create_uav_buffer(&host.device, META_HALF_BYTES, "mesh_emu_meta_1")?;
+            // SAFETY: live default-heap buffers; addresses stay valid for process lifetime.
+            let records_gpu = unsafe { [r0.GetGPUVirtualAddress(), r1.GetGPUVirtualAddress()] };
+            let meta_gpu = unsafe { [m0.GetGPUVirtualAddress(), m1.GetGPUVirtualAddress()] };
             Ok(MeshExpandRing {
                 records: [r0, r1],
+                records_gpu,
                 indirect_cmds: [c0, c1],
                 meta: [m0, m1],
+                meta_gpu,
                 half_bytes,
                 cmd_bytes: INDIRECT_CMD_HALF_BYTES,
                 meta_bytes: META_HALF_BYTES,
@@ -300,13 +354,17 @@ pub(crate) fn ring() -> Option<&'static MeshExpandRing> {
 }
 
 /// Direct Tier-B fallback: CS expand -> stage-scoped Enhanced Global Barrier -> Pull VS draw.
-/// Uses the caller's per-command-list [`MeshListEpoch`] once coordinator wires `MeshListEpoch`
-/// onto `HostList` (S37 safety rule).
+///
+/// Uses the caller's per-command-list [`MeshListEpoch`] (S37 safety rule preventing
+/// NVIDIA `560-59x` `nvwgf2umx.dll+0x6c0aea` AVs). Both `u0, space2` (CS write) and
+/// `t0, space2` (pull-VS read) bind at `ring.records_gpu[half] + rec_off` so `meta`
+/// (`u1, space2`) always carries `base_dword = 0`, matching `build_pull_vs`.
 pub(crate) fn dispatch_expanded_mesh_with_epoch(
     list: &HostList,
     pipe: &ExpandedMeshPipe,
     epoch: &mut MeshListEpoch,
     group_count_x: u32,
+    bind_cs_stage: impl FnOnce(&HostList) -> bool,
 ) -> bool {
     if group_count_x == 0 || pipe.max_primitives == 0 {
         return true;
@@ -315,40 +373,51 @@ pub(crate) fn dispatch_expanded_mesh_with_epoch(
         return false;
     };
     let bytes = u64::from(pipe.record_bytes_per_group).saturating_mul(u64::from(group_count_x));
-    let Some(_rec_off) = epoch.alloc_record(bytes) else {
-        tracing::warn!(group_count_x, bytes, "legacy Tier-B record ring exhausted for command list");
+    let first_on_list = epoch.record_cursor == 0;
+    let Some(rec_off) = epoch.alloc_record(bytes) else {
+        static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            tracing::warn!(
+                group_count_x,
+                bytes,
+                dropped_total = n,
+                "legacy Tier-B record ring exhausted for command list"
+            );
+        }
         return false;
     };
-    let Some(_meta_off) = epoch.alloc_meta_slot() else {
+    let Some(meta_off) = epoch.alloc_meta_slot() else {
         return false;
     };
-    let _half = epoch.active_half();
-    let _ = (&ring.records[_half], &ring.meta[_half]);
+    let half = epoch.active_half();
+    let records_va = ring.records_gpu[half] + rec_off;
+    let meta_va = ring.meta_gpu[half] + meta_off;
     let verts = pipe.max_primitives.saturating_mul(3);
-    // SAFETY: open graphics command list; `pipe` holds live CS/VS PSOs and shared root sig.
-    // Coordinator binds `space2` (`u0` records, `u1` meta, `t0` SRV) via the `larp-shader`
-    // Tier-B root ABI once `wt-v7l-shader` merges.
+    // SAFETY: open graphics command list; `pipe` holds live CS/VS PSOs and root sigs,
+    // and `records_va` / `meta_va` are 256 B / 16 B aligned slices of the live ring.
     unsafe {
-        list.list.SetComputeRootSignature(&pipe.root);
+        if first_on_list {
+            emit_global_barrier(&list.list7, vs_to_cs_reuse_barrier());
+        }
+        list.list.SetComputeRootSignature(&pipe.cs_root);
         list.list.SetPipelineState(&pipe.cs_pso);
+        if !bind_cs_stage(list) {
+            list.list.SetGraphicsRootSignature(&pipe.root);
+            list.list.SetPipelineState(&pipe.vs_pso);
+            return false;
+        }
+        list.list.SetComputeRootUnorderedAccessView(pipe.cs_records_param, records_va);
+        list.list.SetComputeRootUnorderedAccessView(pipe.cs_meta_param, meta_va);
         list.list.Dispatch(group_count_x, 1, 1);
         emit_cs_to_vs_barrier(&list.list7);
         list.list.SetGraphicsRootSignature(&pipe.root);
         list.list.SetPipelineState(&pipe.vs_pso);
+        list.list.SetGraphicsRootShaderResourceView(pipe.vs_srv_param, records_va);
         list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list.list.DrawInstanced(verts, group_count_x, 0, 0);
     }
     true
-}
-
-/// Convenience entry used by `legacy::dispatch_mesh_legacy` before coordinator attaches
-/// a persistent `MeshListEpoch` field to `HostList`.
-pub(crate) fn dispatch_expanded_mesh(list: &HostList, pipe: &ExpandedMeshPipe, group_count_x: u32) {
-    let Some(ring) = ring() else {
-        return;
-    };
-    let mut epoch = MeshListEpoch::new(ring.half_bytes);
-    let _ = dispatch_expanded_mesh_with_epoch(list, pipe, &mut epoch, group_count_x);
 }
 
 #[cfg(test)]
@@ -404,5 +473,12 @@ mod tests {
             b.AccessAfter.0,
             D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
         );
+        let reuse = vs_to_cs_reuse_barrier();
+        assert_eq!(
+            reuse.SyncBefore.0,
+            D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        );
+        assert_eq!(reuse.SyncAfter, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_eq!(reuse.AccessAfter, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
     }
 }

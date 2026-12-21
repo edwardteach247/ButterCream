@@ -8468,6 +8468,14 @@ const HELD_FLAG_TRACKED: u8 = 1 << 2;
 /// `ever_used_view_heap()` `true` without changing `HostList`'s struct layout.
 const BOUND_VIEW_HEAP_CLOBBERED: usize = usize::MAX;
 
+/// Alternates Tier-B `MeshExpandRing` ping-pong half per command-list epoch reset.
+static NEXT_MESH_EPOCH_HALF: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn next_mesh_epoch_half() -> usize {
+    NEXT_MESH_EPOCH_HALF.fetch_add(1, Ordering::Relaxed) & 1
+}
+
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
@@ -8481,6 +8489,10 @@ pub(crate) struct HostList {
     pub(crate) list10: Option<ID3D12GraphicsCommandList10>,
     /// True while an Intel Arc mesh pipeline is active on this list (`crate::mesh_rest`).
     mesh_bound: std::sync::atomic::AtomicBool,
+    /// Lazy per-command-list Tier-B `MeshExpand` epoch allocator (S37 safety rule).
+    /// Uninitialized (0 heap allocs / 0 locks) on every RTX/RDNA2+/Arc GPU and on Pascal
+    /// whenever Tier-A `MeshCorner` covers all draws.
+    mesh_epoch: OnceLock<Mutex<crate::legacy::MeshListEpoch>>,
     /// Allocator/command-list kind (`crate::allocators::{DIRECT, COMPUTE}`).
     alloc_kind: usize,
     /// Summary bitmask (`COLD_*`) of the 15 rare/cold fields touched during
@@ -18410,6 +18422,7 @@ impl Host {
                 list9,
                 list10,
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
+                mesh_epoch: OnceLock::new(),
                 alloc_kind: kind,
                 cold_dirty: std::sync::atomic::AtomicU64::new(0),
                 rt_boundary: Mutex::default(),
@@ -29874,6 +29887,9 @@ impl HostList {
             }
         }
         self.mesh_bound.store(false, Ordering::Relaxed);
+        if crate::legacy::is_active() {
+            self.reset_mesh_epoch();
+        }
         crate::barriers::loom_opened(self);
         self.bound_view_heap.store(0, Ordering::Relaxed);
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
@@ -29985,6 +30001,11 @@ impl HostList {
         }
         *self.dirty.get_mut() = false;
         *self.mesh_bound.get_mut() = false;
+        if crate::legacy::is_active()
+            && let Some(epoch) = self.mesh_epoch.get_mut()
+        {
+            epoch.get_mut().unwrap_or_else(|e| e.into_inner()).reset(next_mesh_epoch_half());
+        }
         *self.gpu_work.get_mut() = GPU_EMPTY;
         *self.stage_state.get_mut() = crate::barriers::STAGE_ALL;
         *self.cs_epoch.get_mut() = 0;
@@ -30177,6 +30198,34 @@ impl HostList {
         }
     }
 
+    /// Resets this command list's private Tier-B `MeshListEpoch` cursor (S37 safety rule)
+    /// without allocating when unused.
+    #[inline]
+    pub(crate) fn reset_mesh_epoch(&self) {
+        if let Some(epoch) = self.mesh_epoch.get() {
+            epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset(next_mesh_epoch_half());
+        }
+    }
+
+    /// Accesses this command list's private Tier-B `MeshListEpoch` (lazily created only
+    /// on the first Tier-B `ExpandedCs` dispatch on a legacy GPU).
+    pub(crate) fn with_mesh_epoch<R>(
+        &self,
+        half_bytes: u64,
+        f: impl FnOnce(&mut crate::legacy::MeshListEpoch) -> R,
+    ) -> R {
+        let cell = self.mesh_epoch.get_or_init(|| {
+            let mut ep = crate::legacy::MeshListEpoch::new(half_bytes);
+            ep.reset(next_mesh_epoch_half());
+            Mutex::new(ep)
+        });
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+
     /// Inserts Intel Arc's `mesh_rest` non-mesh PSO + optional fence when leaving a
     /// mesh pipeline outside a pipeline rebind (barriers, copies, clears, close,
     /// `rest_direct`), marking `PASS_STATE_KEEP_HEAPS` so the next draw rebinds its PSO.
@@ -30367,6 +30416,9 @@ impl HostList {
         }
         self.dirty.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
+        if crate::legacy::is_active() {
+            self.reset_mesh_epoch();
+        }
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
         self.stage_state.store(crate::barriers::STAGE_ALL, Ordering::Relaxed);
         self.cs_epoch.store(0, Ordering::Relaxed);
@@ -32583,10 +32635,23 @@ impl HostList {
         Some(gpu_base + at)
     }
 
-    /// [`Self::card_constants`] of `len` bytes followed by zeros up to `end`,
-    /// growing the per-list card-constants buffer on demand (`Mangrove` `ROOT-VIEWS-FIX-1`)
-    /// and using globally pooled slabs + tightly scoped Enhanced Buffer Barriers (`W8A-6`, `01-vodka 7e11294`).
+    /// [`Self::card_constants`] of `len` bytes followed by zeros through `end`
+    /// (rounded up to 256 bytes when `LARP_PROMOTED_CBV_BOUNDS` is ON, `W14D-2` /
+    /// `20-tequila abfdbaa`), growing the per-list card-constants buffer on demand.
     pub(crate) fn card_constants_padded(
+        &self,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        len: u64,
+        end: u64,
+    ) -> Option<u64> {
+        self.card_srv_padded(shadow, address, len, end)
+    }
+
+    /// 256-byte zero-padded root-CBV / direct-buffer copy into `self.card_constants`
+    /// (`W14D-2`, `20-tequila abfdbaa`). Fixes stale trailing slab bytes when `end` is
+    /// not yet a multiple of 256 (`LARP_PROMOTED_CBV_BOUNDS`, default ON).
+    pub(crate) fn card_srv_padded(
         &self,
         shadow: &crate::shadow::Shadow,
         address: u64,
@@ -32596,16 +32661,15 @@ impl HostList {
         const MAX_SIZE: u64 = 64 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
-        if len == 0 || shadow.left(address) < len {
+        let (copy_len, zeros, room) = crate::shadow::card_srv_padded_plan(len, end)?;
+        if shadow.left(address) < copy_len {
             return None;
         }
-        let zeros = end.saturating_sub(len);
         let zero_buffer = if zeros > 0 {
             Some(crate::shadow::zeros_buffer().filter(|z| unsafe { z.GetDesc().Width } >= zeros)?)
         } else {
             None
         };
-        let room = len.max(end).next_multiple_of(256);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
             let init_sz = if room <= CARD_CONST_FIRST {

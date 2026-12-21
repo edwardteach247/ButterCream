@@ -12796,6 +12796,14 @@ impl State {
             && self.heap_tables[1].2 != 0)
             .then_some(self.heap_tables[1].2);
         for (_stage_idx, stage) in p.stages.iter().enumerate() {
+            // Tier-B `ExpandedCs` stage 0 belongs to `pipe.cs_root`, bound inside
+            // `dispatch_expanded_mesh_cold` right before `Dispatch` + pull-VS draw.
+            if !compute
+                && _stage_idx == 0
+                && matches!(p.mesh_exec, crate::legacy::MeshExec::ExpandedCs(_))
+            {
+                continue;
+            }
             if let Some(next) = p.stages.get(_stage_idx + 1) {
                 prefetch_t0(next as *const crate::pipeline::host::Stage);
                 prefetch_t0(next.translated());
@@ -16264,11 +16272,16 @@ impl State {
             crate::barriers::loom_work(list);
             crate::query::before_draw(list);
             let (mx, my, mz) = if infinite_gpu_sim() == InfiniteGpuSim::Tiny { (1, 1, 1) } else { (x, y, z) };
-            if matches!(p.mesh_exec, crate::legacy::MeshExec::Native) {
-                unsafe { list.list7.DispatchMesh(mx, my, mz) };
-            } else {
-                crate::legacy::dispatch_mesh_legacy(list, &p.mesh_exec, mx);
-                self.v2_bind.invalidate_topology();
+            match p.mesh_exec {
+                crate::legacy::MeshExec::Native => unsafe { list.list7.DispatchMesh(mx, my, mz) },
+                crate::legacy::MeshExec::CornerVs { vertices_per_group } => {
+                    crate::legacy::mesh_corner::dispatch_corner_mesh(list, vertices_per_group, mx);
+                    self.v2_bind.invalidate_topology();
+                }
+                crate::legacy::MeshExec::ExpandedCs(ref pipe) => {
+                    let _ = self.dispatch_expanded_mesh_cold(list, p, pipe, mx);
+                    self.v2_bind.invalidate_topology();
+                }
             }
             if pass_hoist_should_latch_drawn(mdei_pass_hoist_mode(), p.any_stores || p.any_uav_writes) {
                 self.pass_has_drawn = true;
@@ -16292,6 +16305,233 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Cold Tier-B `ExpandedCs` dispatch: allocates disjoint 256 B record/meta slots
+    /// from the command list's private `MeshListEpoch` (S37 rule), binds stage 0's
+    /// graphics-origin arguments onto `pipe.cs_root`, binds `space2` (`u0`, `u1`, `t0`),
+    /// emits stage-scoped CS->VS barrier, and draws the pull-VS (`NM-3`).
+    #[cold]
+    #[inline(never)]
+    fn dispatch_expanded_mesh_cold(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        pipe: &crate::legacy::ExpandedMeshPipe,
+        group_count_x: u32,
+    ) -> bool {
+        let Some(ring) = crate::legacy::mesh_expand::ring() else {
+            return false;
+        };
+        let Some(stage) = p.stages.first() else {
+            return false;
+        };
+        let t = stage.translated();
+        let plan = &stage.plan;
+        let writes = t.stores;
+        let ran = list.with_mesh_epoch(ring.half_bytes, |epoch| {
+            self.sent.begin(true);
+            let ok = crate::legacy::mesh_expand::dispatch_expanded_mesh_with_epoch(
+                list,
+                pipe,
+                epoch,
+                group_count_x,
+                |list| {
+                    let mut bctx = BindCtx::new((bind_flags() & BIND_FLAG_PACKED_T252) != 0);
+                    let list_view = if plan.lists {
+                        let Some(bl) = self.resolve_bound_lists_cold(list) else {
+                            return false;
+                        };
+                        if !self.scratch.made.is_empty() {
+                            self.scratch.made.clear();
+                        }
+                        let call = StageListsCall {
+                            list,
+                            bl,
+                            t,
+                            plan,
+                            fixed_list: stage.fixed_list,
+                            shared_reads: &[],
+                            compute: false,
+                            stores: writes,
+                        };
+                        let Some(view) = self.table_lists(&call, &mut bctx) else {
+                            return false;
+                        };
+                        Some(view)
+                    } else {
+                        if !plan.table_used.is_empty() {
+                            ensure_dir_pin(&mut bctx.dir_pin);
+                            self.sampler_tables(list, &plan.table_used, false, writes);
+                        }
+                        None
+                    };
+                    let memory = if plan.memory {
+                        ensure_dir_pin(&mut bctx.dir_pin);
+                        let Some(ready) = self.memory_ready(list, false, writes && t.stores_by_address) else {
+                            return false;
+                        };
+                        Some(ready)
+                    } else {
+                        None
+                    };
+                    if let Some((param, dwords)) = stage.user_data {
+                        let dwords_usize = dwords as usize;
+                        let mut vals = vec![0u32; dwords_usize];
+                        let rc = &self.root_constants[0];
+                        for u in &t.host.user_data {
+                            let val = match u.root {
+                                RootType::Constants => match self.graphics.get(usize::from(u.slot)) {
+                                    Some(Root::Constants) => rc
+                                        .get(usize::from(u.slot))
+                                        .and_then(|c| c.as_slice().get(u.dword as usize))
+                                        .copied()
+                                        .unwrap_or(0),
+                                    _ => 0,
+                                },
+                                RootType::Table => {
+                                    let s = u.slot as usize;
+                                    if s < MADE_INLINE_SLOTS && (bctx.made_mask & (1u64 << s)) != 0 {
+                                        // SAFETY: bit set after init of `made_offsets[s]`.
+                                        unsafe { bctx.made_offsets[s].assume_init() }
+                                    } else if s < 64 && (bctx.made_mask & (1u64 << s)) != 0 {
+                                        find_made_offset(&self.scratch.made, u.slot).unwrap_or_else(|| {
+                                            self.user_value(false, u.slot, RootType::Table, u.dword)
+                                        })
+                                    } else {
+                                        self.user_value(false, u.slot, RootType::Table, u.dword)
+                                    }
+                                }
+                                RootType::Other(
+                                    larp_shader::emit::USER_ZERO | larp_shader::emit::USER_GROUP_BASE,
+                                ) => 0,
+                                RootType::Other(larp_shader::emit::USER_VIEW_BIAS) => {
+                                    view_bias(&self.graphics, &self.upload_blocks, u.slot, &mut self.memo)
+                                }
+                                RootType::Other(kind) => {
+                                    self.host_word(false, kind, u.slot, u.dword, memory.as_ref())
+                                }
+                                _ => self.user_value(false, u.slot, u.root, u.dword),
+                            };
+                            if let Some(dst) = vals.get_mut(u.index as usize) {
+                                *dst = val;
+                            }
+                        }
+                        // SAFETY: open compute root signature matching `stage.user_data`.
+                        unsafe {
+                            list.list.SetComputeRoot32BitConstants(
+                                param,
+                                vals.len() as u32,
+                                vals.as_ptr().cast(),
+                                0,
+                            );
+                        }
+                    }
+                    for &(slot, param) in &stage.root_cbvs {
+                        let gpu = if larp_shader::emit::is_direct_constant_slot(slot) {
+                            find_direct_constant(plan, slot)
+                                .and_then(|&d| self.direct_constants(list, false, d, true))
+                                .filter(|g| g % 256 == 0)
+                                .or_else(crate::shadow::zeros)
+                        } else if let Some(&Root::View(addr, sz)) =
+                            self.graphics.get(usize::from(slot))
+                        {
+                            self.upload_view(list, addr)
+                                .map(|(_, _, g, _)| g)
+                                .filter(|g| g % 256 == 0)
+                                .or_else(|| root_view(list, &mut self.memo, addr, sz))
+                                .or_else(crate::shadow::zeros)
+                        } else {
+                            crate::shadow::zeros()
+                        };
+                        let Some(gpu) = gpu else {
+                            return false;
+                        };
+                        // SAFETY: open list; 256 B-aligned live CBV or global zero buffer.
+                        unsafe { list.list.SetComputeRootConstantBufferView(param, gpu) };
+                    }
+                    if let Some(param) = stage.tables_param
+                        && let Some((arg, handle)) = list_view
+                    {
+                        // SAFETY: open list; live heap table or raw SRV address.
+                        unsafe {
+                            match arg {
+                                Arg::Table => list.list.SetComputeRootDescriptorTable(
+                                    param,
+                                    D3D12_GPU_DESCRIPTOR_HANDLE { ptr: handle },
+                                ),
+                                Arg::Srv => list.list.SetComputeRootShaderResourceView(param, handle),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(param) = stage.strides_param {
+                        let Some(gpu) = self
+                            .heap_buffers(list)
+                            .or_else(crate::shadow::heap_table_zeros)
+                        else {
+                            return false;
+                        };
+                        // SAFETY: live heap strides table or zero buffer.
+                        unsafe { list.list.SetComputeRootShaderResourceView(param, gpu) };
+                    }
+                    if let Some(param) = stage.shifts_param {
+                        let Some(gpu) = self
+                            .view_shifts(list)
+                            .or_else(crate::shadow::heap_table_zeros)
+                        else {
+                            return false;
+                        };
+                        // SAFETY: live heap shifts table or zero buffer.
+                        unsafe { list.list.SetComputeRootShaderResourceView(param, gpu) };
+                    }
+                    for &(slot, param) in &stage.root_srvs {
+                        let gpu = if larp_shader::emit::is_direct_constant_slot(slot) {
+                            find_direct_constant(plan, slot)
+                                .and_then(|&d| self.direct_constants(list, false, d, false))
+                                .or_else(crate::shadow::zeros)
+                        } else if slot == larp_shader::emit::SLOT_MEMORY {
+                            memory.as_ref().map(|m| m.directory).or_else(crate::shadow::zeros)
+                        } else if let Some(&Root::View(addr, sz)) =
+                            self.graphics.get(usize::from(slot))
+                        {
+                            self.root_srv(list, addr, sz, plan.biased(slot))
+                                .or_else(crate::shadow::zeros)
+                        } else {
+                            crate::shadow::zeros()
+                        };
+                        let Some(gpu) = gpu else {
+                            return false;
+                        };
+                        // SAFETY: live SRV or global zero buffer.
+                        unsafe { list.list.SetComputeRootShaderResourceView(param, gpu) };
+                    }
+                    for &(slot, param) in &stage.root_uavs {
+                        if slot == larp_shader::emit::SLOT_FAULTS {
+                            if let Some(ref m) = memory {
+                                // SAFETY: live process-lifetime faults buffer.
+                                unsafe { list.list.SetComputeRootUnorderedAccessView(param, m.faults) };
+                            }
+                            continue;
+                        }
+                        let addr = match self.graphics.get(usize::from(slot)) {
+                            Some(&Root::View(a, _)) => Some(a),
+                            _ => None,
+                        };
+                        if !self.root_uav(list, addr, param, true, writes) {
+                            return false;
+                        }
+                    }
+                    true
+                },
+            );
+            ok
+        });
+        // Compute root state was clobbered by `pipe.cs_root`; force next compute dispatch
+        // to re-bind its root signature and root arguments.
+        self.host_roots[1] = 0;
+        self.sent.begin(true);
+        ran
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -22877,6 +23117,20 @@ impl State {
                 }));
         let legacy_mesh_corner = matches!(kind, MESH | MESH_X)
             && matches!(p.mesh_exec, crate::legacy::MeshExec::CornerVs { .. });
+        if matches!(kind, MESH | MESH_X)
+            && matches!(p.mesh_exec, crate::legacy::MeshExec::ExpandedCs(_))
+        {
+            static WARNED: AtomicU64 = AtomicU64::new(0);
+            let n = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                tracing::warn!(
+                    dropped_total = n,
+                    "legacy Tier-B ExpandedCs indirect mesh draw skipped (direct dispatch only)"
+                );
+            }
+            why("legacy Tier-B ExpandedCs indirect mesh draw unsupported");
+            return IndirectOutcome::Dropped;
+        }
         let needs_rewrite = expand_rects
             || parts.is_some()
             || ser_indirect_ready
