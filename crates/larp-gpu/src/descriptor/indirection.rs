@@ -444,6 +444,8 @@ impl IndirectionTable {
         if !self.skip_cpu_mirror.load(Ordering::Acquire) {
             // SAFETY: `virt < virtual_count`, write-combined/mapped single dword write.
             unsafe { self.data.add(virt as usize).write_volatile(phys) };
+        } else {
+            super::mirror::patcher::note_cpu_write_skipped();
         }
     }
 
@@ -460,6 +462,8 @@ impl IndirectionTable {
         if !self.skip_cpu_mirror.load(Ordering::Acquire) {
             // SAFETY: `virt < virtual_count`; point GPU waves at `title_null` immediately.
             unsafe { self.data.add(virt as usize).write_volatile(self.title_null) };
+        } else {
+            super::mirror::patcher::note_cpu_write_skipped();
         }
         self.phys_to_virt[phys as usize].store(UNMAPPED, Ordering::Release);
         let retire_frame = cur_frame.saturating_add(1);
