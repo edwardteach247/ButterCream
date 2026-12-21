@@ -15212,20 +15212,16 @@ impl State {
                 let Some(slot) = self.single(heap_key, host) else { return refuse(Refusal::Scratch) };
                 host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
                 let number = native::check_number(i);
-                let barrier = [D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }];
                 unsafe {
                     list.list.SetComputeRoot32BitConstant(param, slot, 5);
                     list.list.SetComputeRoot32BitConstant(param, x | y << 16, 6);
                     list.list.SetComputeRoot32BitConstant(param, number, 7);
                     list.list.SetPipelineState(&pso);
                     list.list.Dispatch(x, y, 1);
-                    list.list.ResourceBarrier(&barrier);
+                    emit_compute_uav_barrier7(&list.list7);
                     list.list.SetPipelineState(&p.pso);
                     list.list.Dispatch(x, y, 1);
-                    list.list.ResourceBarrier(&barrier);
+                    emit_compute_uav_barrier7(&list.list7);
                     list.list.SetPipelineState(&compare);
                     list.list.Dispatch(x, y, 1);
                 }
@@ -15244,10 +15240,6 @@ impl State {
                 let Some(slot) = self.single(heap_key, host) else { return refuse(Refusal::Scratch) };
                 host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
                 let number = native::check_number(i);
-                let barrier = [D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }];
                 if let Some(k) = &konst {
                     self.native_konst_record(list, p, param, k);
                 }
@@ -15255,7 +15247,7 @@ impl State {
                     list.list.SetComputeRoot32BitConstant(param, slot | number << 21, dword);
                     list.list.SetPipelineState(&p.pso);
                     list.list.Dispatch(x, y, 1);
-                    list.list.ResourceBarrier(&barrier);
+                    emit_compute_uav_barrier7(&list.list7);
                     list.list.SetPipelineState(&pso);
                     list.list.Dispatch(x, y, 1);
                 }
@@ -17483,7 +17475,7 @@ impl State {
                     && (b.mirror_count == 0
                         || (b.mirror_first == first
                             && (b.mirror_epoch == mirror_epoch
-                                || mirror_range_fresh(dirty_ring, first, b.mirror_first, b.mirror_count, b.mirror_epoch)))))
+                                || mirror_range_fresh_at(dirty_ring, first, b.mirror_first, b.mirror_count, b.mirror_epoch, mirror_epoch)))))
                 {
                     break;
                 }
@@ -17618,7 +17610,7 @@ impl State {
                     && (b.mirror_count == 0
                         || (b.mirror_first == first
                             && (b.mirror_epoch == mirror_epoch
-                                || mirror_range_fresh(dirty_ring, first, b.mirror_first, b.mirror_count, b.mirror_epoch))))
+                                || mirror_range_fresh_at(dirty_ring, first, b.mirror_first, b.mirror_count, b.mirror_epoch, mirror_epoch))))
                 {
                     let owed = b.owed;
                     let len = b.word_len;
@@ -19293,8 +19285,29 @@ impl State {
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
-        let mirror_clean = stands_base && built.mirror_fresh(host, first);
+        let now_mirror_epoch = if stands_base && built.mirror_count != 0 {
+            host.dirty_ring().epoch()
+        } else {
+            0
+        };
+        let mirror_clean = stands_base
+            && (built.mirror_count == 0
+                || mirror_range_fresh_at(
+                    host.dirty_ring(),
+                    first,
+                    built.mirror_first,
+                    built.mirror_count,
+                    built.mirror_epoch,
+                    now_mirror_epoch,
+                ));
         let stands = stands_base && mirror_clean;
+        // `V7-E3`: advance `mirror_epoch` when `[first .. first + count)` was
+        // just proven clean against `now_mirror_epoch` so subsequent draws stay
+        // on `stage_lists`'s O(1) `b.mirror_epoch == mirror_epoch` fast path and
+        // never suffer spurious ring-wrap invalidation from unrelated mutations.
+        if stands && built.mirror_count != 0 && built.mirror_epoch != now_mirror_epoch {
+            built.mirror_epoch = now_mirror_epoch;
+        }
         // Sync `seen` against `list` once per `stand()` so per-entry `ready_fast` /
         // `made_ready_fast` avoid ~40k/f redundant `refresh_key` / `texture_writes` loads.
         self.seen.refreshes_now(list);
@@ -24244,12 +24257,8 @@ impl State {
                 if !exec() {
                     return false;
                 }
-                let barrier = [D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }];
                 unsafe {
-                    list.list.ResourceBarrier(&barrier);
+                    emit_compute_uav_barrier7(&list.list7);
                     list.list.SetComputeRoot32BitConstant(param, word, dword);
                     list.list.SetPipelineState(&pso);
                 }
@@ -27272,23 +27281,30 @@ impl Built {
         self.mirror_first = first;
         self.mirror_count = count;
     }
+}
 
-    /// `V5-D4` fast path: returns `true` iff no title descriptor slot in
-    /// `[first .. first + self.mirror_count)` mutated since `self.mirror_epoch`.
-    /// Safely returns `false` on any in-range mutation or dirty-ring wrap/overflow.
-    #[inline]
-    fn mirror_fresh(&self, host: &crate::descriptor::host::HostHeap, first: u32) -> bool {
-        mirror_range_fresh(
-            host.dirty_ring(),
-            first,
-            self.mirror_first,
-            self.mirror_count,
-            self.mirror_epoch,
-        )
+/// Pure `V5-D4`/`V7-E3` freshness predicate backed by [`crate::descriptor::mirror::MirrorDirtyRing`],
+/// reusing a caller-captured `now_epoch` (`Acquire`) to avoid redundant atomic loads.
+#[inline]
+fn mirror_range_fresh_at(
+    ring: &crate::descriptor::mirror::MirrorDirtyRing,
+    first: u32,
+    saved_first: u32,
+    saved_count: u32,
+    saved_epoch: u64,
+    now_epoch: u64,
+) -> bool {
+    if saved_count == 0 {
+        return true;
     }
+    if saved_first != first {
+        return false;
+    }
+    saved_epoch == now_epoch || ring.is_range_clean_at(first, saved_count, saved_epoch, now_epoch)
 }
 
 /// Pure `V5-D4` freshness predicate backed by [`crate::descriptor::mirror::MirrorDirtyRing`].
+#[cfg(test)]
 #[inline]
 fn mirror_range_fresh(
     ring: &crate::descriptor::mirror::MirrorDirtyRing,
@@ -27303,7 +27319,30 @@ fn mirror_range_fresh(
     if saved_first != first {
         return false;
     }
-    ring.is_heap_unchanged(saved_epoch) || ring.is_range_clean(first, saved_count, saved_epoch)
+    ring.is_range_clean(first, saved_count, saved_epoch)
+}
+
+/// Enhanced Barrier equivalent of a global compute-to-compute UAV barrier
+/// (`V7-E3`: replaces legacy `ID3D12GraphicsCommandList::ResourceBarrier`).
+#[inline]
+unsafe fn emit_compute_uav_barrier7(list7: &ID3D12GraphicsCommandList7) {
+    let global = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+        ),
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pGlobalBarriers: &global,
+        },
+    };
+    // SAFETY: caller ensures `list7` is open and `global` lives across the call.
+    unsafe { list7.Barrier(&[group]) };
 }
 
 /// Outcome of [`State::try_emit_mdei_batch`].

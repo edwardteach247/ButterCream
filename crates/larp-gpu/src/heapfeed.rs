@@ -1943,6 +1943,375 @@ impl Feed {
     }
 }
 
+// ============================================================================
+// V7-E3: Persistent ReBAR (`GPU_UPLOAD`) Dynamic Guest Staging Rings
+// (`LARP_REBAR_DYNAMIC_RINGS=0|1`, default `0` for A/B)
+// ============================================================================
+
+/// Default size of each per-thread persistent `GPU_UPLOAD` dynamic ring (`2 MiB`).
+pub(crate) const REBAR_DYN_RING_BYTES: u64 = 2 << 20;
+/// Maximum dynamic guest slice routed through `RebarDynamicRing` (`64 KiB`).
+pub(crate) const REBAR_DYN_MAX_SLICE: usize = 64 << 10;
+/// Hard cap on live per-thread dynamic ReBAR rings (`16 × 2 MiB = 32 MiB`).
+const REBAR_DYN_MAX_RINGS: usize = 16;
+
+fn parse_rebar_dynamic_rings(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// `LARP_REBAR_DYNAMIC_RINGS` (default `0` for A/B; `=1` routes hot dynamic
+/// guest `GRAPHICS` heap and piece slices `<= 64 KiB` through persistent-mapped
+/// `D3D12_HEAP_TYPE_GPU_UPLOAD` per-thread rings with fence-reclaimed head/tail
+/// and automatic fallback to standard `UPLOAD` staging).
+#[inline(always)]
+pub(crate) fn rebar_dynamic_rings_enabled() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    fn init() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = parse_rebar_dynamic_rings(
+                std::env::var("LARP_REBAR_DYNAMIC_RINGS").ok().as_deref(),
+            );
+            if on {
+                tracing::info!(
+                    ring_mib = REBAR_DYN_RING_BYTES >> 20,
+                    max_rings = REBAR_DYN_MAX_RINGS,
+                    max_slice_kib = REBAR_DYN_MAX_SLICE >> 10,
+                    "heapfeed: persistent ReBAR dynamic staging rings enabled (LARP_REBAR_DYNAMIC_RINGS=1)"
+                );
+            }
+            on
+        })
+    }
+    let on = init();
+    STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[derive(Clone, Copy)]
+struct RebarDynTicket {
+    id: u64,
+    /// Non-zero for frame-fenced spans (`heapfeed::Queued`); `0` for explicit
+    /// copy-queue-fenced holds (`pieces::RingHold`).
+    frame_fence: u64,
+    released: bool,
+}
+
+struct RebarDynRingState {
+    core: crate::descriptor::mirror::patcher::RebarRingCore,
+    next_ticket: u64,
+    tickets: std::collections::VecDeque<RebarDynTicket>,
+}
+
+impl RebarDynRingState {
+    fn new(capacity: u64) -> Option<Self> {
+        Some(Self {
+            core: crate::descriptor::mirror::patcher::RebarRingCore::new(capacity)?,
+            next_ticket: 1,
+            tickets: std::collections::VecDeque::new(),
+        })
+    }
+
+    fn reclaim(&mut self, landed_frame: u64) -> u64 {
+        let mut max_id = 0u64;
+        while let Some(&front) = self.tickets.front() {
+            if front.released || (front.frame_fence != 0 && front.frame_fence <= landed_frame) {
+                max_id = front.id;
+                self.tickets.pop_front();
+            } else {
+                break;
+            }
+        }
+        if max_id != 0 {
+            self.core.reclaim(max_id)
+        } else {
+            0
+        }
+    }
+
+    fn alloc(&mut self, size: u64, align: u64, frame_fence: u64, landed_frame: u64) -> Option<(u64, u64)> {
+        self.reclaim(landed_frame);
+        let offset = self.core.alloc(size, align).ok()?;
+        let id = self.next_ticket;
+        self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
+        self.core.commit_fence(id);
+        self.tickets.push_back(RebarDynTicket {
+            id,
+            frame_fence,
+            released: false,
+        });
+        Some((offset, id))
+    }
+
+    fn release_ticket(&mut self, id: u64) {
+        if let Ok(idx) = self.tickets.binary_search_by_key(&id, |t| t.id) {
+            self.tickets[idx].released = true;
+        } else if let Some(t) = self.tickets.iter_mut().find(|t| t.id == id) {
+            t.released = true;
+        }
+    }
+}
+
+pub(crate) struct RebarDynamicRing {
+    buffer: Option<ID3D12Resource>,
+    cpu_base: *mut u8,
+    state: Mutex<RebarDynRingState>,
+    #[cfg(test)]
+    _mock_store: Option<Box<[u8]>>,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded; `Mutex<RebarDynRingState>` hands
+// out strictly disjoint fence-/ticket-guarded slices until GPU completion.
+unsafe impl Send for RebarDynamicRing {}
+unsafe impl Sync for RebarDynamicRing {}
+
+impl RebarDynamicRing {
+    fn new(host: &crate::host::Host, capacity: u64) -> Option<Self> {
+        if !host.gpu_upload_supported() {
+            return None;
+        }
+        let state = RebarDynRingState::new(capacity)?;
+        let (buffer, cpu_base) = host.card_mapped_buffer(crate::hostmem::Pool::Bind, capacity)?;
+        crate::host::name(&buffer, || {
+            format!("V7-E3 RebarDynamicRing ({} KiB)", capacity >> 10)
+        });
+        Some(Self {
+            buffer: Some(buffer),
+            cpu_base,
+            state: Mutex::new(state),
+            #[cfg(test)]
+            _mock_store: None,
+        })
+    }
+
+    #[cfg(test)]
+    fn new_mock(capacity: u64) -> Option<Self> {
+        let state = RebarDynRingState::new(capacity)?;
+        let mut store = vec![0u8; capacity as usize].into_boxed_slice();
+        let cpu_base = store.as_mut_ptr();
+        Some(Self {
+            buffer: None,
+            cpu_base,
+            state: Mutex::new(state),
+            _mock_store: Some(store),
+        })
+    }
+
+    fn alloc(&self, size: u64, align: u64, frame_fence: u64, landed_frame: u64) -> Option<(Option<ID3D12Resource>, u64, *mut u8, u64)> {
+        let (offset, ticket) = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alloc(size, align, frame_fence, landed_frame)?;
+        // SAFETY: `offset + size <= capacity` inside live mapped buffer.
+        let ptr = unsafe { self.cpu_base.add(offset as usize) };
+        Some((self.buffer.clone(), offset, ptr, ticket))
+    }
+
+    fn release_ticket(&self, ticket: u64) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.release_ticket(ticket);
+        let _ = s.reclaim(0);
+    }
+}
+
+/// RAII lease releasing a `pieces::RingHold` slice only after the owning copy
+/// queue's fence completes.
+pub(crate) struct RebarDynHold {
+    ring: Arc<RebarDynamicRing>,
+    ticket: u64,
+}
+
+impl Drop for RebarDynHold {
+    fn drop(&mut self) {
+        self.ring.release_ticket(self.ticket);
+    }
+}
+
+struct RebarDynStats {
+    hits: AtomicU64,
+    bytes: AtomicU64,
+    fallbacks: AtomicU64,
+    last_log_ms: AtomicU64,
+    last_log_frame: AtomicU64,
+    last_hits: AtomicU64,
+    last_bytes: AtomicU64,
+    last_fallbacks: AtomicU64,
+}
+
+static REBAR_DYN_STATS: RebarDynStats = RebarDynStats {
+    hits: AtomicU64::new(0),
+    bytes: AtomicU64::new(0),
+    fallbacks: AtomicU64::new(0),
+    last_log_ms: AtomicU64::new(0),
+    last_log_frame: AtomicU64::new(0),
+    last_hits: AtomicU64::new(0),
+    last_bytes: AtomicU64::new(0),
+    last_fallbacks: AtomicU64::new(0),
+};
+
+static REBAR_DYN_COUNT: AtomicUsize = AtomicUsize::new(0);
+static REBAR_DYN_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static THREAD_REBAR_DYN: std::cell::RefCell<Option<Arc<RebarDynamicRing>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn current_rebar_dyn_ring() -> Option<Arc<RebarDynamicRing>> {
+    THREAD_REBAR_DYN.with_borrow_mut(|slot| {
+        if let Some(ring) = slot.as_ref() {
+            return Some(Arc::clone(ring));
+        }
+        let host = crate::host::host()?;
+        if !host.gpu_upload_supported() {
+            return None;
+        }
+        let _init = REBAR_DYN_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if REBAR_DYN_COUNT.load(Ordering::Acquire) >= REBAR_DYN_MAX_RINGS {
+            return None;
+        }
+        let ring = Arc::new(RebarDynamicRing::new(host, REBAR_DYN_RING_BYTES)?);
+        REBAR_DYN_COUNT.fetch_add(1, Ordering::Release);
+        *slot = Some(Arc::clone(&ring));
+        Some(ring)
+    })
+}
+
+fn maybe_log_rebar_dyn_5s() {
+    if !rebar_dynamic_rings_enabled() {
+        return;
+    }
+    let now_ms = crate::host::now_ms();
+    let prev_ms = REBAR_DYN_STATS.last_log_ms.load(Ordering::Relaxed);
+    if prev_ms == 0 {
+        if REBAR_DYN_STATS
+            .last_log_ms
+            .compare_exchange(0, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            REBAR_DYN_STATS
+                .last_log_frame
+                .store(crate::frame::current(), Ordering::Relaxed);
+        }
+        return;
+    }
+    if now_ms.saturating_sub(prev_ms) < 5_000 {
+        return;
+    }
+    if REBAR_DYN_STATS
+        .last_log_ms
+        .compare_exchange(prev_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let cur_frame = crate::frame::current();
+    let prev_frame = REBAR_DYN_STATS.last_log_frame.swap(cur_frame, Ordering::Relaxed);
+    let frames = cur_frame.saturating_sub(prev_frame).max(1) as f64;
+    let hits = REBAR_DYN_STATS.hits.load(Ordering::Relaxed);
+    let bytes = REBAR_DYN_STATS.bytes.load(Ordering::Relaxed);
+    let fb = REBAR_DYN_STATS.fallbacks.load(Ordering::Relaxed);
+    let d_hits = hits.saturating_sub(REBAR_DYN_STATS.last_hits.swap(hits, Ordering::Relaxed));
+    let d_bytes = bytes.saturating_sub(REBAR_DYN_STATS.last_bytes.swap(bytes, Ordering::Relaxed));
+    let d_fb = fb.saturating_sub(REBAR_DYN_STATS.last_fallbacks.swap(fb, Ordering::Relaxed));
+    tracing::info!(
+        rebar_dyn_hits_per_f = d_hits as f64 / frames,
+        rebar_dyn_bytes_per_f = d_bytes as f64 / frames,
+        rebar_dyn_fallbacks_per_f = d_fb as f64 / frames,
+        "V7-E3 rebar dynamic ring 5s telemetry"
+    );
+}
+
+/// Allocates a copy-queue-fenced persistent `GPU_UPLOAD` slice (`<= 64 KiB`)
+/// for `pieces::go_up` when `LARP_REBAR_DYNAMIC_RINGS=1`. Returns `None`
+/// (incrementing `fallbacks`) when ReBAR is unavailable or ring is full.
+pub(crate) fn try_alloc_rebar_dyn_held(
+    len: u64,
+    align: u64,
+) -> Option<(ID3D12Resource, u64, *mut u8, RebarDynHold)> {
+    if !rebar_dynamic_rings_enabled() || len == 0 || len > REBAR_DYN_MAX_SLICE as u64 {
+        return None;
+    }
+    let Some(ring) = current_rebar_dyn_ring() else {
+        REBAR_DYN_STATS.fallbacks.fetch_add(1, Ordering::Relaxed);
+        maybe_log_rebar_dyn_5s();
+        return None;
+    };
+    let landed = crate::host::last_landed_frame();
+    let Some((Some(buf), offset, ptr, ticket)) = ring.alloc(len, align, 0, landed) else {
+        REBAR_DYN_STATS.fallbacks.fetch_add(1, Ordering::Relaxed);
+        maybe_log_rebar_dyn_5s();
+        return None;
+    };
+    REBAR_DYN_STATS.hits.fetch_add(1, Ordering::Relaxed);
+    REBAR_DYN_STATS.bytes.fetch_add(len, Ordering::Relaxed);
+    maybe_log_rebar_dyn_5s();
+    Some((buf, offset, ptr, RebarDynHold { ring, ticket }))
+}
+
+/// Stages `[from, to)` directly into the caller thread's persistent `GPU_UPLOAD`
+/// dynamic ring (`frame + 2` fence-reclaimed) when `LARP_REBAR_DYNAMIC_RINGS=1`
+/// and `to - from <= 64 KiB`.
+fn try_stage_rebar_dyn_into_feed(
+    feed: &mut Feed,
+    start: usize,
+    from: usize,
+    to: usize,
+) -> bool {
+    let copy_len = to - from;
+    if !rebar_dynamic_rings_enabled() || copy_len == 0 || copy_len > REBAR_DYN_MAX_SLICE {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if feed.model.is_some() {
+        return false;
+    }
+    let Some(ring) = current_rebar_dyn_ring() else {
+        REBAR_DYN_STATS.fallbacks.fetch_add(1, Ordering::Relaxed);
+        maybe_log_rebar_dyn_5s();
+        return false;
+    };
+    let align = if copy_len >= 256 { 256 } else if copy_len >= 64 { 64 } else { 16 };
+    let frame_fence = crate::frame::current().saturating_add(2);
+    let landed = crate::host::last_landed_frame();
+    let Some((Some(buf), offset, dst, _ticket)) = ring.alloc(copy_len as u64, align, frame_fence, landed) else {
+        REBAR_DYN_STATS.fallbacks.fetch_add(1, Ordering::Relaxed);
+        maybe_log_rebar_dyn_5s();
+        return false;
+    };
+    take(from, dst, copy_len);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: flush WC write buffers before `CopyBufferRegion` executes on GPU.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    let my_seq = FEED_SEQ.fetch_add(1, Ordering::AcqRel);
+    feed.queued.push(Queued {
+        own_buffer: Some(buf),
+        offset,
+        arena: None,
+        at: (from - start) as u64,
+        len: copy_len as u64,
+    });
+    feed.queued_seqs.push(my_seq);
+    if !QUEUED.0.load(Ordering::Relaxed) {
+        QUEUED.0.store(true, Ordering::Release);
+    }
+    REBAR_DYN_STATS.hits.fetch_add(1, Ordering::Relaxed);
+    REBAR_DYN_STATS.bytes.fetch_add(copy_len as u64, Ordering::Relaxed);
+    maybe_log_rebar_dyn_5s();
+    true
+}
+
 /// Per-thread 64 KiB cached staging lanes for `<= 4 KiB` fallback announcements
 /// (`LARP_TLS_FEED_LANES`, default ON; `0|off|false|no` disables; ported from
 /// `46-ravana 8166e520`, GPL-3.0-or-later).
@@ -2981,23 +3350,30 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
         if from < to {
             let mut kept = 0;
             if !feed.cards_own.iter().any(|&(a, b)| a < to && b > from) {
-                match feed.reserve_copy(start, from, to, staging_epoch, &mut made) {
-                    Ok(def) => {
-                        if let Some(d) = def {
-                            single_deferred = Some(d);
-                            deferred_count = 1;
+                if !has_direct && try_stage_rebar_dyn_into_feed(&mut feed, start, from, to) {
+                    kept = to - from;
+                    any_queued = true;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, kept as u64);
+                } else {
+                    match feed.reserve_copy(start, from, to, staging_epoch, &mut made) {
+                        Ok(def) => {
+                            if let Some(d) = def {
+                                single_deferred = Some(d);
+                                deferred_count = 1;
+                            }
+                            kept = to - from;
+                            any_queued = true;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, kept as u64);
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(from, to, event, model, start);
+                            }
                         }
-                        kept = to - from;
-                        any_queued = true;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, kept as u64);
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(from, to, event, model, start);
+                        Err(want) => {
+                            wanted = Some((want, from));
                         }
-                    }
-                    Err(want) => {
-                        wanted = Some((want, from));
                     }
                 }
             } else {
@@ -4062,6 +4438,12 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
+    tracing::debug!(
+        "  rebar dynamic rings per frame: hits {:.1} ({:.2} MB), fallbacks {:.1}",
+        REBAR_DYN_STATS.hits.load(Ordering::Relaxed) as f64 / frames,
+        REBAR_DYN_STATS.bytes.load(Ordering::Relaxed) as f64 / 1e6 / frames,
+        REBAR_DYN_STATS.fallbacks.load(Ordering::Relaxed) as f64 / frames,
+    );
     tracing::debug!(
         "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
@@ -5308,5 +5690,38 @@ mod tests {
 
         let mut lanes = FEED_LANES.lock().unwrap_or_else(|e| e.into_inner());
         lanes.retain(|l| !Arc::ptr_eq(l, &lane));
+    }
+
+    #[test]
+    fn rebar_dynamic_ring_wraparound_fence_reclaim_and_fallback() {
+        assert!(!parse_rebar_dynamic_rings(None));
+        assert!(!parse_rebar_dynamic_rings(Some("0")));
+        assert!(parse_rebar_dynamic_rings(Some("1")));
+        assert!(parse_rebar_dynamic_rings(Some("true")));
+
+        let ring = RebarDynamicRing::new_mock(256).expect("mock rebar ring");
+        // Allocate two spans: [0..96) frame-fenced at frame 10, [128..224) ticket-held (`t1`).
+        let (_, o0, _, _) = ring.alloc(96, 64, 10, 9).expect("span 0");
+        assert_eq!(o0, 0);
+        let (_, o1, _, t1) = ring.alloc(96, 64, 0, 9).expect("span 1 (ticket-held)");
+        assert_eq!(o1, 128);
+
+        // Full for another 96B slice while landed=9 < 10 and t1 is unreleased.
+        assert!(ring.alloc(96, 64, 11, 9).is_none());
+
+        // Frame 10 lands -> frees [0..96), enabling contiguous wrap to offset 0.
+        let (_, o2, _, t2) = ring.alloc(96, 64, 0, 10).expect("wrapped span 2");
+        assert_eq!(o2, 0);
+        // Both [128..224) (t1) and [0..96) (t2) are live -> fallback None.
+        assert!(ring.alloc(64, 64, 12, 10).is_none());
+
+        // Releasing out-of-order (t2 before t1) must NOT reclaim t1 or reset head!
+        ring.release_ticket(t2);
+        assert!(ring.alloc(64, 64, 12, 10).is_none());
+
+        // Releasing t1 drains BOTH t1 and t2 in FIFO order and resets ring to byte 0!
+        ring.release_ticket(t1);
+        let (_, o3, _, _) = ring.alloc(256, 64, 13, 10).expect("full ring after FIFO reclaim");
+        assert_eq!(o3, 0);
     }
 }

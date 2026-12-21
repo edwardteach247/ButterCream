@@ -973,6 +973,111 @@ static REBAR_RING_STATS: RebarRingStats = RebarRingStats {
     fallback_unavailable: AtomicU64::new(0),
 };
 
+/// Live 5-second telemetry counters for `V7-E3` GPU descriptor patching.
+#[derive(Default)]
+pub(crate) struct PatcherStats {
+    dispatches: AtomicU64,
+    slots: AtomicU64,
+    rebar_ring_hits: AtomicU64,
+    full_syncs: AtomicU64,
+    cpu_writes_skipped: AtomicU64,
+    last_log_ms: AtomicU64,
+    last_log_frame: AtomicU64,
+    last_dispatches: AtomicU64,
+    last_slots: AtomicU64,
+    last_rebar_hits: AtomicU64,
+    last_full_syncs: AtomicU64,
+    last_cpu_skipped: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PatcherTelemetry {
+    pub dispatches: u64,
+    pub slots: u64,
+    pub rebar_ring_hits: u64,
+    pub full_syncs: u64,
+    pub cpu_writes_skipped: u64,
+}
+
+impl PatcherStats {
+    #[inline]
+    pub(crate) fn snapshot(&self) -> PatcherTelemetry {
+        PatcherTelemetry {
+            dispatches: self.dispatches.load(Ordering::Relaxed),
+            slots: self.slots.load(Ordering::Relaxed),
+            rebar_ring_hits: self.rebar_ring_hits.load(Ordering::Relaxed),
+            full_syncs: self.full_syncs.load(Ordering::Relaxed),
+            cpu_writes_skipped: self.cpu_writes_skipped.load(Ordering::Relaxed),
+        }
+    }
+
+    fn maybe_log_5s(&self, now_ms: u64, cur_frame: u64, ring: Option<&RebarRing>) {
+        let prev_ms = self.last_log_ms.load(Ordering::Relaxed);
+        if prev_ms == 0 {
+            if self
+                .last_log_ms
+                .compare_exchange(0, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.last_log_frame.store(cur_frame, Ordering::Relaxed);
+            }
+            return;
+        }
+        if now_ms.saturating_sub(prev_ms) < 5_000 {
+            return;
+        }
+        if self
+            .last_log_ms
+            .compare_exchange(prev_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let prev_frame = self.last_log_frame.swap(cur_frame, Ordering::Relaxed);
+        let frames = cur_frame.saturating_sub(prev_frame).max(1) as f64;
+        let snap = self.snapshot();
+        let d_disp = snap.dispatches.saturating_sub(self.last_dispatches.swap(snap.dispatches, Ordering::Relaxed));
+        let d_slots = snap.slots.saturating_sub(self.last_slots.swap(snap.slots, Ordering::Relaxed));
+        let d_rebar = snap.rebar_ring_hits.saturating_sub(self.last_rebar_hits.swap(snap.rebar_ring_hits, Ordering::Relaxed));
+        let d_full = snap.full_syncs.saturating_sub(self.last_full_syncs.swap(snap.full_syncs, Ordering::Relaxed));
+        let d_skip = snap.cpu_writes_skipped.saturating_sub(self.last_cpu_skipped.swap(snap.cpu_writes_skipped, Ordering::Relaxed));
+        let rs = REBAR_RING_STATS.snapshot(ring);
+        tracing::info!(
+            patcher_dispatches_per_f = d_disp as f64 / frames,
+            patcher_slots_per_f = d_slots as f64 / frames,
+            rebar_ring_hits_per_f = d_rebar as f64 / frames,
+            full_syncs_per_f = d_full as f64 / frames,
+            cpu_writes_skipped_per_f = d_skip as f64 / frames,
+            rebar_fallback_low_headroom = rs.fallback_low_headroom,
+            rebar_fallback_unavailable = rs.fallback_unavailable,
+            ring_free_bytes = rs.ring_free_bytes,
+            "V7-E3 gpu desc patcher 5s telemetry"
+        );
+    }
+}
+
+static PATCHER_STATS: PatcherStats = PatcherStats {
+    dispatches: AtomicU64::new(0),
+    slots: AtomicU64::new(0),
+    rebar_ring_hits: AtomicU64::new(0),
+    full_syncs: AtomicU64::new(0),
+    cpu_writes_skipped: AtomicU64::new(0),
+    last_log_ms: AtomicU64::new(0),
+    last_log_frame: AtomicU64::new(0),
+    last_dispatches: AtomicU64::new(0),
+    last_slots: AtomicU64::new(0),
+    last_rebar_hits: AtomicU64::new(0),
+    last_full_syncs: AtomicU64::new(0),
+    last_cpu_skipped: AtomicU64::new(0),
+};
+
+/// Records one skipped CPU `write_volatile` mirror store into `IndirectionTable`
+/// or title-slot `SLOT_META`/`strides`.
+#[inline(always)]
+pub(crate) fn note_cpu_write_skipped() {
+    PATCHER_STATS.cpu_writes_skipped.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Stages `bytes` into `ring` after verifying exact headroom; returns `None`
 /// (updating `stats`) when ReBAR is unavailable or headroom `< needed`.
 #[inline]
@@ -1370,6 +1475,7 @@ const fn patch_pre_barrier_flags() -> (
         D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COPY.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0),
         D3D12_BARRIER_ACCESS(
             D3D12_BARRIER_ACCESS_COPY_DEST.0
+                | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
                 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
                 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
         ),
@@ -1722,6 +1828,7 @@ pub(crate) fn flush_active_heaps(
         encoded: EncodedPatchDispatch,
         dst_buf: ID3D12Resource,
         dst_meta: Option<ID3D12Resource>,
+        used_rebar: bool,
     }
     let mut pending_one: Option<PendingDispatch> = None;
     let mut pending_more: Vec<PendingDispatch> = Vec::new();
@@ -1830,6 +1937,7 @@ pub(crate) fn flush_active_heaps(
                     } else {
                         None
                     },
+                    used_rebar: true,
                 };
                 if pending_one.is_none() {
                     pending_one = Some(item);
@@ -1861,6 +1969,7 @@ pub(crate) fn flush_active_heaps(
                         } else {
                             None
                         },
+                        used_rebar: false,
                     };
                     if pending_one.is_none() {
                         pending_one = Some(item);
@@ -1885,9 +1994,14 @@ pub(crate) fn flush_active_heaps(
     });
 
     if pending_one.is_none() && full_syncs.is_empty() {
+        PATCHER_STATS.maybe_log_5s(crate::host::now_ms(), crate::frame::current(), patcher.staging());
         return 0;
     }
     let mut dispatched = 0u32;
+    let mut dispatches_sent = 0u64;
+    let mut slots_sent = 0u64;
+    let mut rebar_hits = 0u64;
+    let full_syncs_sent = full_syncs.len() as u64;
     if !crate::host::lost() {
         open_list7(&mut |list7| {
             for job in &full_syncs {
@@ -1903,6 +2017,9 @@ pub(crate) fn flush_active_heaps(
                     item.dst_meta.as_ref(),
                 );
                 dispatched += 1;
+                dispatches_sent += 1;
+                slots_sent += item.encoded.record_count as u64;
+                rebar_hits += u64::from(item.used_rebar);
             }
             for item in &pending_more {
                 patcher.record_dispatch7(
@@ -1913,9 +2030,23 @@ pub(crate) fn flush_active_heaps(
                     item.dst_meta.as_ref(),
                 );
                 dispatched += 1;
+                dispatches_sent += 1;
+                slots_sent += item.encoded.record_count as u64;
+                rebar_hits += u64::from(item.used_rebar);
             }
         });
     }
+    if dispatches_sent > 0 {
+        PATCHER_STATS.dispatches.fetch_add(dispatches_sent, Ordering::Relaxed);
+        PATCHER_STATS.slots.fetch_add(slots_sent, Ordering::Relaxed);
+    }
+    if rebar_hits > 0 {
+        PATCHER_STATS.rebar_ring_hits.fetch_add(rebar_hits, Ordering::Relaxed);
+    }
+    if full_syncs_sent > 0 {
+        PATCHER_STATS.full_syncs.fetch_add(full_syncs_sent, Ordering::Relaxed);
+    }
+    PATCHER_STATS.maybe_log_5s(crate::host::now_ms(), crate::frame::current(), patcher.staging());
     // Commit even if device loss raced mid-flush so ring accounting stays exact.
     let commit_fence = crate::frame::current().saturating_add(1);
     if let Some(ring) = patcher.staging() {
@@ -1930,46 +2061,77 @@ pub(crate) fn flush_active_heaps(
     dispatched
 }
 
+fn legacy_state_to_enhanced(state: D3D12_RESOURCE_STATES) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+    if state == D3D12_RESOURCE_STATE_COMMON {
+        return (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_COMMON);
+    }
+    let mut sync = 0i32;
+    let mut access = 0i32;
+    if state.0 & D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 != 0 {
+        sync |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
+        access |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
+    }
+    if state.0
+        & (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+            | D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0)
+        != 0
+    {
+        sync |= D3D12_BARRIER_SYNC_ALL_SHADING.0;
+        access |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0;
+    }
+    if state.0 & D3D12_RESOURCE_STATE_COPY_DEST.0 != 0 {
+        sync |= D3D12_BARRIER_SYNC_COPY.0;
+        access |= D3D12_BARRIER_ACCESS_COPY_DEST.0;
+    }
+    if state.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0 != 0 {
+        sync |= D3D12_BARRIER_SYNC_COPY.0;
+        access |= D3D12_BARRIER_ACCESS_COPY_SOURCE.0;
+    }
+    if sync == 0 {
+        sync = D3D12_BARRIER_SYNC_ALL.0;
+        access = D3D12_BARRIER_ACCESS_COMMON.0;
+    }
+    (D3D12_BARRIER_SYNC(sync), D3D12_BARRIER_ACCESS(access))
+}
+
 fn emit_transition(
     cmd: &ID3D12GraphicsCommandList,
     res: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
 ) {
-    let mut barrier = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                pResource: ManuallyDrop::new(Some(res.clone())),
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                StateBefore: before,
-                StateAfter: after,
-            }),
-        },
-    };
-    // SAFETY: `barrier` holds one cloned COM reference dropped immediately after.
-    unsafe {
-        cmd.ResourceBarrier(std::slice::from_ref(&barrier));
-        ManuallyDrop::drop(&mut (*barrier.Anonymous.Transition).pResource);
-    }
+    let list7: ID3D12GraphicsCommandList7 = cmd
+        .cast()
+        .expect("V7-E3 descriptor patcher requires ID3D12GraphicsCommandList7 Enhanced Barriers");
+    let (sync_before, access_before) = legacy_state_to_enhanced(before);
+    let (sync_after, access_after) = legacy_state_to_enhanced(after);
+    emit_buffer_barriers7(
+        &list7,
+        res,
+        None,
+        sync_before,
+        sync_after,
+        access_before,
+        access_after,
+    );
 }
 
 fn emit_uav_barrier(cmd: &ID3D12GraphicsCommandList, res: &ID3D12Resource) {
-    let mut barrier = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: ManuallyDrop::new(Some(res.clone())),
-            }),
-        },
-    };
-    // SAFETY: `barrier` holds one cloned COM reference dropped immediately after.
-    unsafe {
-        cmd.ResourceBarrier(std::slice::from_ref(&barrier));
-        ManuallyDrop::drop(&mut (*barrier.Anonymous.UAV).pResource);
-    }
+    let list7: ID3D12GraphicsCommandList7 = cmd
+        .cast()
+        .expect("V7-E3 descriptor patcher requires ID3D12GraphicsCommandList7 Enhanced Barriers");
+    emit_buffer_barriers7(
+        &list7,
+        res,
+        None,
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+        ),
+    );
 }
 
 #[cfg(test)]
@@ -2215,6 +2377,7 @@ mod tests {
         assert_ne!(pre_sb.0 & D3D12_BARRIER_SYNC_COPY.0, 0);
         assert_ne!(pre_sb.0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
         assert_ne!(pre_ab.0 & D3D12_BARRIER_ACCESS_COPY_DEST.0, 0);
+        assert_ne!(pre_ab.0 & D3D12_BARRIER_ACCESS_COPY_SOURCE.0, 0);
         assert_eq!(pre_sa, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
         assert_eq!(pre_aa, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
 
@@ -2440,5 +2603,35 @@ mod tests {
         assert!(enc.is_empty());
         assert_eq!(ind.lookup(7), Some(p1));
         assert_eq!(ind.read_gpu_entry(7), p1);
+    }
+
+    #[test]
+    fn reclaimed_slot_with_zero_meta_emits_explicit_zero_reset_record() {
+        let rec = resolve_indirection_record_with_meta(
+            21,
+            128,
+            Some(4),
+            Some(0),
+            64,
+            15,
+        )
+        .unwrap();
+        assert_eq!(rec.dst_slot, 21);
+        assert_eq!(rec.src_or_phys(), 4);
+        assert_eq!(rec.flags(), PATCH_FLAG_WRITE_META | PATCH_FLAG_META_AT_PHYS);
+        assert_eq!(rec.meta, 0);
+
+        let stats = PatcherStats::default();
+        stats.dispatches.store(3, Ordering::Relaxed);
+        stats.slots.store(42, Ordering::Relaxed);
+        stats.rebar_ring_hits.store(3, Ordering::Relaxed);
+        stats.full_syncs.store(1, Ordering::Relaxed);
+        stats.cpu_writes_skipped.store(100, Ordering::Relaxed);
+        let snap = stats.snapshot();
+        assert_eq!(snap.dispatches, 3);
+        assert_eq!(snap.slots, 42);
+        assert_eq!(snap.rebar_ring_hits, 3);
+        assert_eq!(snap.full_syncs, 1);
+        assert_eq!(snap.cpu_writes_skipped, 100);
     }
 }
