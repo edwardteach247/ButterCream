@@ -24,8 +24,146 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
 use windows::Win32::System::Threading::CreateEventW;
 
 #[inline]
-fn fence_completed_valid(done: u64) -> bool {
+pub(super) fn fence_completed_valid(done: u64) -> bool {
     done != u64::MAX
+}
+
+/// True when a `NvAPI_D3D_GetLatency` timestamp is neither unset (`0`) nor a
+/// device-loss / sentinel value (`u64::MAX`, `V7-A2`).
+#[inline]
+pub(super) fn ts_valid(ts: u64) -> bool {
+    ts != 0 && ts != u64::MAX
+}
+
+/// Target render-to-present queue slack (us) for `CpuSleep::Auto` (`W14C-8`).
+const AUTO_TARGET_SLACK_US: u64 = 1_000;
+/// Maximum sleep trim (us) applied by `CpuSleep::Auto`.
+const AUTO_MAX_TRIM_US: u64 = ADAPT_MAX_US;
+/// Maximum valid interval sample (us) accepted from `GetLatency` (250 ms).
+const AUTO_MAX_SAMPLE_US: u64 = 250_000;
+/// Minimum trim step-up (us) when queue slack exceeds `AUTO_TARGET_SLACK_US`.
+const AUTO_MIN_STEP_US: u64 = 100;
+
+/// Live render-to-present queue slack extracted from `NV_LATENCY_RESULT_PARAMS_V1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct QueueSlackSample {
+    pub sim_to_submit_us: u64,
+    pub submit_to_present_us: u64,
+    pub sim_to_present_us: u64,
+    pub os_queue_us: u64,
+    pub gpu_us: u64,
+    pub excess_queue_us: u64,
+}
+
+fn span_us([start, end]: [u64; 2]) -> Option<u64> {
+    if !ts_valid(start) || !ts_valid(end) || end < start {
+        return None;
+    }
+    let us = end - start;
+    (us <= AUTO_MAX_SAMPLE_US).then_some(us)
+}
+
+fn has_sentinel_ts(r: &super::FrameTiming) -> bool {
+    [
+        r.input,
+        r.sim[0],
+        r.sim[1],
+        r.submit[0],
+        r.submit[1],
+        r.present[0],
+        r.present[1],
+        r.driver[0],
+        r.driver[1],
+        r.os_queue[0],
+        r.os_queue[1],
+        r.gpu[0],
+        r.gpu[1],
+    ]
+    .contains(&u64::MAX)
+}
+
+/// Computes `sim_start -> render_submit -> present_end` queue slack from one
+/// `FrameTiming` report, rejecting `0` / `u64::MAX` sentinels and >250 ms gaps.
+pub(super) fn compute_queue_slack(r: &super::FrameTiming) -> Option<QueueSlackSample> {
+    if has_sentinel_ts(r) {
+        return None;
+    }
+    let sim_to_submit_us = span_us([r.sim[0], r.submit[0]]).unwrap_or(0);
+    let submit_to_present_us = span_us([r.submit[0], r.present[1]]).unwrap_or(0);
+    let sim_to_present_us = span_us([r.sim[0], r.present[1]]).unwrap_or(0);
+    let os_queue_us = span_us(r.os_queue).unwrap_or(0);
+    let gpu_us = span_us(r.gpu).unwrap_or(0);
+    if sim_to_submit_us == 0 && submit_to_present_us == 0 && os_queue_us == 0 {
+        return None;
+    }
+    let overhang_us = submit_to_present_us.saturating_sub(gpu_us);
+    let excess_queue_us = os_queue_us.max(overhang_us).min(AUTO_MAX_SAMPLE_US);
+    Some(QueueSlackSample {
+        sim_to_submit_us,
+        submit_to_present_us,
+        sim_to_present_us,
+        os_queue_us,
+        gpu_us,
+        excess_queue_us,
+    })
+}
+
+/// Pure adaptive sleep-trim step for `CpuSleep::Auto` (`W14C-8`).
+/// Immediately resets trim to `0` on `device_lost` (`u64::MAX` TDR guard).
+pub(super) fn slack_trim_step(cur_trim_us: u64, excess_queue_us: u64, device_lost: bool) -> u64 {
+    if device_lost {
+        return 0;
+    }
+    if excess_queue_us > AUTO_TARGET_SLACK_US {
+        let grow = ((excess_queue_us - AUTO_TARGET_SLACK_US) / 2).clamp(AUTO_MIN_STEP_US, STEP_US);
+        cur_trim_us.saturating_add(grow).min(AUTO_MAX_TRIM_US)
+    } else {
+        cur_trim_us.saturating_sub(DECAY_US)
+    }
+}
+
+static AUTO_TRIM_US: AtomicU64 = AtomicU64::new(0);
+static AUTO_LAST_FRAME_ID: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn auto_trim_us() -> u64 {
+    AUTO_TRIM_US.load(Relaxed)
+}
+
+/// Feeds fresh `NvAPI_D3D_GetLatency` reports into the lock-free `CpuSleep::Auto`
+/// slack controller, preserving `u64::MAX` device-loss safety (`V7-A2`).
+pub(super) fn observe_latency_reports(reports: &[super::FrameTiming], device_lost: bool) -> u64 {
+    if device_lost {
+        AUTO_TRIM_US.store(0, Release);
+        return 0;
+    }
+    let mut last_id = AUTO_LAST_FRAME_ID.load(Acquire);
+    let mut trim = AUTO_TRIM_US.load(Acquire);
+    let mut newest = last_id;
+    let mut saw_sentinel = false;
+    for r in reports {
+        if has_sentinel_ts(r) {
+            saw_sentinel = true;
+            continue;
+        }
+        if r.frame_id <= last_id {
+            continue;
+        }
+        if let Some(sample) = compute_queue_slack(r) {
+            trim = slack_trim_step(trim, sample.excess_queue_us, false);
+            newest = newest.max(r.frame_id);
+        }
+    }
+    if saw_sentinel {
+        AUTO_TRIM_US.store(0, Release);
+        return 0;
+    }
+    if newest > last_id {
+        last_id = newest;
+        let _ = AUTO_LAST_FRAME_ID.fetch_max(last_id, Release);
+        AUTO_TRIM_US.store(trim, Release);
+    }
+    trim
 }
 
 /// How the update thread waits for the driver's Reflex sleep.
@@ -487,6 +625,16 @@ pub(crate) fn title_send(host: &crate::host::Host, is_graphics: bool) {
 /// Periodic diagnostic summary line (called from `reflex::line`).
 pub(super) fn line() {
     let pace = super::sleep_pace();
+    let auto_on = super::cpu_sleep_auto_enabled();
+    if !measuring() && !submit_mark_at_first_send() && !auto_on {
+        return;
+    }
+    if auto_on {
+        tracing::debug!(
+            auto_trim_us = auto_trim_us(),
+            "Reflex CpuSleep::Auto (LARP_REFLEX_SLEEP=auto): active slack trim"
+        );
+    }
     if !measuring() && !submit_mark_at_first_send() {
         return;
     }
@@ -583,5 +731,63 @@ mod tests {
         assert!(!fence_completed_valid(u64::MAX));
         assert!(fence_completed_valid(0));
         assert!(fence_completed_valid(u64::MAX - 1));
+        assert!(!ts_valid(0));
+        assert!(!ts_valid(u64::MAX));
+        assert!(ts_valid(1_000));
+    }
+
+    #[test]
+    fn cpu_sleep_auto_slack_convergence_and_tdr_guard() {
+        // Excess queue slack (`submit_to_present - gpu` = 5_000 us, `os_queue` = 3_500 us)
+        // grows trim smoothly up to `AUTO_MAX_TRIM_US`.
+        let excess = super::super::FrameTiming {
+            frame_id: 1,
+            input: 1_000,
+            sim: [1_000, 2_500],
+            submit: [2_500, 4_000],
+            present: [4_000, 27_500],
+            driver: [4_000, 6_000],
+            os_queue: [6_000, 9_500],
+            gpu: [9_500, 29_500],
+        };
+        let s = compute_queue_slack(&excess).expect("valid slack sample");
+        assert_eq!(s.sim_to_submit_us, 1_500);
+        assert_eq!(s.submit_to_present_us, 25_000);
+        assert_eq!(s.sim_to_present_us, 26_500);
+        assert_eq!(s.os_queue_us, 3_500);
+        assert_eq!(s.gpu_us, 20_000);
+        assert_eq!(s.excess_queue_us, 5_000);
+
+        let mut trim = 0u64;
+        for _ in 0..8 {
+            trim = slack_trim_step(trim, s.excess_queue_us, false);
+        }
+        assert_eq!(trim, AUTO_MAX_TRIM_US);
+        // Once slack settles below target, trim decays smoothly back down.
+        let decayed = slack_trim_step(trim, 500, false);
+        assert_eq!(decayed, trim - DECAY_US);
+        // Device loss immediately zeroes trim (`u64::MAX` TDR guard).
+        assert_eq!(slack_trim_step(trim, s.excess_queue_us, true), 0);
+
+        // `u64::MAX` sentinel timestamp must be rejected and zero `AUTO_TRIM_US`.
+        AUTO_TRIM_US.store(2_000, Release);
+        AUTO_LAST_FRAME_ID.store(0, Release);
+        let mut tdr = excess;
+        tdr.frame_id = 2;
+        tdr.present[1] = u64::MAX;
+        assert!(compute_queue_slack(&tdr).is_none());
+        assert_eq!(observe_latency_reports(&[tdr], false), 0);
+        assert_eq!(auto_trim_us(), 0);
+        // Device-loss flag also zeroes trim even on clean reports.
+        AUTO_TRIM_US.store(1_500, Release);
+        assert_eq!(observe_latency_reports(&[excess], true), 0);
+        assert_eq!(auto_trim_us(), 0);
+        // Clean excess report advances trim upward.
+        let updated = observe_latency_reports(&[excess], false);
+        assert!(updated > 0 && updated <= AUTO_MAX_TRIM_US);
+        assert_eq!(auto_trim_us(), updated);
+        // Reset global test state cleanly.
+        AUTO_TRIM_US.store(0, Release);
+        AUTO_LAST_FRAME_ID.store(0, Release);
     }
 }

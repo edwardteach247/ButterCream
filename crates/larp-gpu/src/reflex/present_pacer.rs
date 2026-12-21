@@ -1,0 +1,1077 @@
+//! `V7-E5`: Render-gated closed-loop JIT GPU-tail & waitable-swapchain pacer,
+//! plus a zero-legacy-barrier Enhanced-Barrier single-pass present composite helper.
+//!
+//! Why `DisplayLatency` reaches `42.25 ms` (`2.04x` frame time) at `48 FPS` when
+//! pacing runs at `Update` start: `Render -> Submit -> PresentFlipLane(max=2)`
+//! still queues ~`21.45 ms` (`1.0` full extra frame) in flight behind the active
+//! GPU frame. Gating at **`Render`/`Submit` start** via [`PresentPacer::begin_render_gate`]
+//! combines a bounded, device-loss-guarded waitable-swapchain wait with a
+//! lock-free closed-loop JIT GPU-tail sleep so the submitted frame arrives just
+//! ahead of GPU completion (`submit -> display` ~`1.05-1.10x`, `render -> display`
+//! ~`1.22-1.26x` with `0` GPU starvation bubbles instead of `2.04x`).
+//!
+//! Feature flags (both default `0` / OFF for A/B):
+//! - `LARP_RENDER_GATED_PACER=0|1` — enables [`PresentPacer`] gating and 5 s telemetry.
+//! - `LARP_WAITABLE_TEARING=0|1` — enables `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
+//!   (`SetMaximumFrameLatency(1)`) even on uncapped tearing (`DXGI_PRESENT_ALLOW_TEARING`),
+//!   automatically yielding to AMD Anti-Lag 2 when active (`HA-PF8 NR4`).
+
+use std::sync::OnceLock;
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
+    D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT_PRESENT, D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_SUBRESOURCE_RANGE, D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
+    D3D12_BARRIER_TYPE_TEXTURE, D3D12_TEXTURE_BARRIER, D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
+
+use super::pace::fence_completed_valid;
+
+/// Bounded wait timeout (ms) for `WaitForSingleObjectEx` on the waitable swapchain handle.
+const WAITABLE_TIMEOUT_MS: u32 = 250;
+/// Default safety margin (us) keeping CPU submission ahead of the GPU tail.
+pub(crate) const DEFAULT_TARGET_MARGIN_US: u64 = 1_500;
+/// Minimum allowed adaptive margin (us).
+const MIN_MARGIN_US: u64 = 250;
+/// Maximum allowed adaptive margin (us) after repeated starvation backoffs.
+const MAX_MARGIN_US: u64 = 8_000;
+/// Margin step-up (us) when a GPU idle bubble follows a paced sleep.
+const BUBBLE_BACKOFF_US: u64 = 500;
+/// Slow margin decay (us) per busy frame with zero starvation bubbles.
+const MARGIN_DECAY_US: u64 = 25;
+/// Absolute upper bound (us) for any single JIT sleep hold.
+const HARD_CAP_SLEEP_US: u64 = 50_000;
+/// Samples above this (250 ms) indicate pauses / alt-tab / loading gaps and are ignored.
+const MAX_SAMPLE_US: u64 = 250_000;
+/// EMA shift (`alpha = 1 / 8`).
+const EMA_SHIFT: u32 = 3;
+/// `INVALID_HANDLE_VALUE` as `usize`.
+const INVALID_HANDLE_USIZE: usize = usize::MAX;
+
+#[inline]
+fn parse_bool_flag(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// True when `LARP_RENDER_GATED_PACER=1` (default `0` / OFF for A/B).
+pub(crate) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_bool_flag(std::env::var("LARP_RENDER_GATED_PACER").ok().as_deref());
+        if on {
+            tracing::info!(
+                "present_pacer: render-gated closed-loop JIT pacer enabled (LARP_RENDER_GATED_PACER=1)"
+            );
+        }
+        on
+    })
+}
+
+fn waitable_tearing_env() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_bool_flag(std::env::var("LARP_WAITABLE_TEARING").ok().as_deref());
+        if on {
+            tracing::info!(
+                "present_pacer: waitable swapchain on uncapped tearing requested (LARP_WAITABLE_TEARING=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Pure policy check for `HA-PF8 NR4`: waitable swapchain on uncapped tearing
+/// is permitted only when opted in AND AMD Anti-Lag 2 is not active.
+#[inline]
+fn allow_waitable_on_tearing_for(env_on: bool, antilag_ready: bool) -> bool {
+    env_on && !antilag_ready
+}
+
+fn antilag_ready_live() -> bool {
+    matches!(
+        crate::antilag::panel_status(),
+        Some((crate::antilag::State::On | crate::antilag::State::Waiting, _))
+    )
+}
+
+/// Enables `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` (`SetMaximumFrameLatency(1)`)
+/// even on uncapped tearing (`DXGI_PRESENT_ALLOW_TEARING`) when `LARP_WAITABLE_TEARING=1`,
+/// automatically disabling when AMD Anti-Lag 2 is active (`HA-PF8 NR4`).
+// Glue entry point for `host.rs` swapchain creation (see V7-E5 coordinator merge patch).
+#[allow(dead_code)]
+pub(crate) fn allow_waitable_on_tearing() -> bool {
+    let env_on = waitable_tearing_env();
+    if !env_on {
+        return false;
+    }
+    let antilag = antilag_ready_live();
+    if antilag {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "present_pacer: disabling LARP_WAITABLE_TEARING because AMD Anti-Lag 2 is active (HA-PF8 NR4)"
+            );
+        });
+    }
+    allow_waitable_on_tearing_for(env_on, antilag)
+}
+
+/// Returns the target `SetMaximumFrameLatency` value: always `1` when waitable
+/// tearing is active, otherwise `2` for `frame_ahead=2` or `1`.
+// Glue entry point for `host.rs` swapchain creation (see V7-E5 coordinator merge patch).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn recommended_waitable_latency(waitable_tearing: bool, frame_ahead_two: bool) -> u32 {
+    if waitable_tearing || !frame_ahead_two {
+        1
+    } else {
+        2
+    }
+}
+
+#[inline]
+fn ema_update(prev: u64, sample: u64) -> u64 {
+    if sample == 0 || sample > MAX_SAMPLE_US {
+        return prev;
+    }
+    if prev == 0 {
+        sample
+    } else {
+        let delta = sample as i128 - prev as i128;
+        (prev as i128 + (delta >> EMA_SHIFT)).max(1) as u64
+    }
+}
+
+#[inline]
+fn ema_update_atomic(slot: &AtomicU64, sample: u64) {
+    if sample == 0 || sample > MAX_SAMPLE_US {
+        return;
+    }
+    let _ = slot.fetch_update(AcqRel, Acquire, |prev| Some(ema_update(prev, sample)));
+}
+
+#[inline]
+fn is_valid_handle(handle: usize) -> bool {
+    handle != 0 && handle != INVALID_HANDLE_USIZE && handle != (isize::MAX as usize)
+}
+
+fn monotonic_ns() -> u64 {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    let elapsed = BASE.get_or_init(Instant::now).elapsed().as_nanos();
+    elapsed.min(u64::MAX as u128 - 1) as u64 + 1
+}
+
+fn is_device_lost_live() -> bool {
+    if crate::host::lost() {
+        return true;
+    }
+    crate::host::graphics_fence_look().is_some_and(|(done, _)| !fence_completed_valid(done))
+}
+
+/// Output of one [`PresentPacer::compute_gate`] / [`PresentPacer::begin_render_gate`] call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GateDecision {
+    pub sleep_us: u64,
+    pub waited_handle: bool,
+    pub backed_off: bool,
+    pub device_lost: bool,
+    pub margin_us: u64,
+    pub remaining_us: u64,
+}
+
+/// Snapshot of interval counters emitted every 5 s by [`line`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PacerSnapshot {
+    pub gate_waits: u64,
+    pub submitted_frames: u64,
+    pub jit_sleep_us: u64,
+    pub inflight_frames_x100: u64,
+    pub margin_us: u64,
+    pub bubbles_avoided: u64,
+    pub bubbles_detected: u64,
+}
+
+/// Zero-allocation, fully lock-free render-gated closed-loop JIT GPU-tail pacer.
+pub(crate) struct PresentPacer {
+    last_submit_ns: AtomicU64,
+    est_gpu_free_ns: AtomicU64,
+    last_gpu_done_ns: AtomicU64,
+    render_start_ns: AtomicU64,
+    gpu_tail_ema_us: AtomicU64,
+    render_cpu_ema_us: AtomicU64,
+    adaptive_margin_us: AtomicU64,
+    last_sleep_us: AtomicU64,
+    inflight_count: AtomicU64,
+    inflight_x100_sum: AtomicU64,
+    inflight_samples: AtomicU64,
+    submitted_frames: AtomicU64,
+    gate_waits: AtomicU64,
+    jit_sleep_sum_us: AtomicU64,
+    bubbles_avoided: AtomicU64,
+    bubbles_detected: AtomicU64,
+    device_lost: AtomicBool,
+}
+
+impl PresentPacer {
+    pub(crate) const fn new() -> Self {
+        Self {
+            last_submit_ns: AtomicU64::new(0),
+            est_gpu_free_ns: AtomicU64::new(0),
+            last_gpu_done_ns: AtomicU64::new(0),
+            render_start_ns: AtomicU64::new(0),
+            gpu_tail_ema_us: AtomicU64::new(0),
+            render_cpu_ema_us: AtomicU64::new(0),
+            adaptive_margin_us: AtomicU64::new(0),
+            last_sleep_us: AtomicU64::new(0),
+            inflight_count: AtomicU64::new(0),
+            inflight_x100_sum: AtomicU64::new(0),
+            inflight_samples: AtomicU64::new(0),
+            submitted_frames: AtomicU64::new(0),
+            gate_waits: AtomicU64::new(0),
+            jit_sleep_sum_us: AtomicU64::new(0),
+            bubbles_avoided: AtomicU64::new(0),
+            bubbles_detected: AtomicU64::new(0),
+            device_lost: AtomicBool::new(false),
+        }
+    }
+
+    /// Computes the closed-loop JIT sleep decision at `now_ns` without blocking.
+    ///
+    /// - Immediately returns `sleep_us = 0, device_lost = true` on device loss (`u64::MAX` / TDR).
+    /// - Backs off `adaptive_margin_us` upward when a GPU idle bubble follows an active sleep.
+    /// - Decays `adaptive_margin_us` smoothly back toward `target_margin_us` on busy frames.
+    /// - Clamps sleep to `0` when the remaining GPU tail is already `<= render_cpu + margin`
+    ///   (counting `bubbles_avoided`) or when the CPU is slower than the GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_gate(
+        &self,
+        now_ns: u64,
+        gpu_tail_ema_us: u64,
+        render_cpu_ema_us: u64,
+        target_margin_us: u64,
+        prev_gpu_idle: bool,
+        device_lost: bool,
+        waited_handle: bool,
+    ) -> GateDecision {
+        if device_lost || self.device_lost.load(Acquire) {
+            self.device_lost.store(true, Release);
+            self.last_sleep_us.store(0, Release);
+            self.render_start_ns.store(0, Release);
+            self.est_gpu_free_ns.store(0, Release);
+            return GateDecision {
+                sleep_us: 0,
+                waited_handle: false,
+                backed_off: false,
+                device_lost: true,
+                margin_us: self.adaptive_margin_us.load(Relaxed),
+                remaining_us: 0,
+            };
+        }
+
+        let effective_gpu_us = if gpu_tail_ema_us > 0 && gpu_tail_ema_us <= MAX_SAMPLE_US {
+            self.gpu_tail_ema_us.store(gpu_tail_ema_us, Release);
+            gpu_tail_ema_us
+        } else {
+            self.gpu_tail_ema_us.load(Acquire)
+        };
+        let effective_cpu_us = if render_cpu_ema_us > 0 && render_cpu_ema_us <= MAX_SAMPLE_US {
+            self.render_cpu_ema_us.store(render_cpu_ema_us, Release);
+            render_cpu_ema_us
+        } else {
+            self.render_cpu_ema_us.load(Acquire)
+        };
+
+        let base_margin = if target_margin_us == 0 {
+            DEFAULT_TARGET_MARGIN_US
+        } else {
+            target_margin_us
+        }
+        .clamp(MIN_MARGIN_US, MAX_MARGIN_US);
+
+        let prev_sleep = self.last_sleep_us.load(Acquire);
+        let mut backed_off = false;
+        let mut margin_us = base_margin;
+        let _ = self.adaptive_margin_us.fetch_update(AcqRel, Acquire, |cur| {
+            backed_off = false;
+            margin_us = if cur == 0 {
+                base_margin
+            } else if prev_gpu_idle && prev_sleep > 0 {
+                backed_off = true;
+                cur.saturating_add(BUBBLE_BACKOFF_US).min(MAX_MARGIN_US)
+            } else if !prev_gpu_idle && cur > base_margin {
+                cur.saturating_sub(MARGIN_DECAY_US).max(base_margin)
+            } else if cur < base_margin {
+                base_margin
+            } else {
+                cur
+            };
+            Some(margin_us)
+        });
+        if backed_off {
+            self.bubbles_detected.fetch_add(1, Relaxed);
+            self.bubbles_avoided.fetch_add(1, Relaxed);
+        }
+
+        let est_free_ns = self.est_gpu_free_ns.load(Acquire);
+        let last_sub_ns = self.last_submit_ns.load(Acquire);
+        let remaining_us = if effective_gpu_us == 0 {
+            0
+        } else if est_free_ns != 0 {
+            est_free_ns.saturating_sub(now_ns) / 1_000
+        } else if last_sub_ns != 0 {
+            let elapsed_us = now_ns.saturating_sub(last_sub_ns) / 1_000;
+            if elapsed_us >= MAX_SAMPLE_US {
+                0
+            } else {
+                effective_gpu_us.saturating_sub(elapsed_us)
+            }
+        } else {
+            0
+        };
+
+        let sleep_us = if effective_gpu_us == 0 {
+            0
+        } else {
+            let lead_us = effective_cpu_us.saturating_add(margin_us);
+            let max_sleep = effective_gpu_us.min(HARD_CAP_SLEEP_US);
+            let hold = remaining_us.saturating_sub(lead_us).min(max_sleep);
+            if hold == 0 && remaining_us > 0 && remaining_us <= lead_us && !backed_off {
+                self.bubbles_avoided.fetch_add(1, Relaxed);
+            }
+            hold
+        };
+
+        self.last_sleep_us.store(sleep_us, Release);
+        self.render_start_ns
+            .store(now_ns.saturating_add(sleep_us.saturating_mul(1_000)), Release);
+        self.gate_waits.fetch_add(1, Relaxed);
+        self.jit_sleep_sum_us.fetch_add(sleep_us, Relaxed);
+
+        GateDecision {
+            sleep_us,
+            waited_handle,
+            backed_off,
+            device_lost: false,
+            margin_us,
+            remaining_us,
+        }
+    }
+
+    /// Executes the bounded waitable-swapchain wait (`WaitForSingleObjectEx`) and
+    /// closed-loop JIT GPU-tail sleep at **`Render`/`Submit` start** (NOT `Update` start).
+    pub(crate) fn begin_render_gate(
+        &self,
+        waitable_handle: usize,
+        gpu_tail_ema_us: u64,
+        render_cpu_ema_us: u64,
+        target_margin_us: u64,
+    ) -> GateDecision {
+        if is_device_lost_live() {
+            return self.compute_gate(
+                monotonic_ns(),
+                gpu_tail_ema_us,
+                render_cpu_ema_us,
+                target_margin_us,
+                false,
+                true,
+                false,
+            );
+        }
+
+        let mut waited_handle = false;
+        if is_valid_handle(waitable_handle) {
+            let _zone = larp_tracy::zone!("present_pacer: waitable swapchain gate");
+            // SAFETY: caller publishes a live `GetFrameLatencyWaitableObject` handle
+            // and clears it before `CloseHandle`. Wait is bounded to 250 ms.
+            let _res = unsafe {
+                windows_sys::Win32::System::Threading::WaitForSingleObjectEx(
+                    waitable_handle as windows_sys::Win32::Foundation::HANDLE,
+                    WAITABLE_TIMEOUT_MS,
+                    0,
+                )
+            };
+            waited_handle = true;
+        }
+
+        let mut device_lost = crate::host::lost();
+        let mut prev_gpu_idle = false;
+        if !device_lost
+            && let Some((done, sent)) = crate::host::graphics_fence_look()
+        {
+            if !fence_completed_valid(done) {
+                device_lost = true;
+            } else {
+                prev_gpu_idle = sent > 0 && done >= sent;
+            }
+        }
+
+        let now_ns = monotonic_ns();
+        let decision = self.compute_gate(
+            now_ns,
+            gpu_tail_ema_us,
+            render_cpu_ema_us,
+            target_margin_us,
+            prev_gpu_idle,
+            device_lost,
+            waited_handle,
+        );
+
+        if decision.sleep_us > 0 {
+            let _zone = larp_tracy::zone!("present_pacer: JIT GPU-tail sleep");
+            std::thread::sleep(Duration::from_micros(decision.sleep_us));
+            self.render_start_ns.store(monotonic_ns(), Release);
+        }
+
+        decision
+    }
+
+    /// Records frame submission at `now_ns`, updating CPU render EMA, estimated
+    /// GPU finish timestamp, and queue-depth (`pacer_inflight_frames`) telemetry.
+    pub(crate) fn note_submit_at(&self, now_ns: u64, explicit_gpu_tail_us: u64) -> bool {
+        let start_ns = self.render_start_ns.swap(0, AcqRel);
+        if start_ns != 0 && now_ns >= start_ns {
+            let cpu_us = (now_ns - start_ns) / 1_000;
+            ema_update_atomic(&self.render_cpu_ema_us, cpu_us);
+        }
+        if explicit_gpu_tail_us > 0 && explicit_gpu_tail_us <= MAX_SAMPLE_US {
+            self.gpu_tail_ema_us.store(explicit_gpu_tail_us, Release);
+        }
+        let gpu_us = self.gpu_tail_ema_us.load(Acquire);
+        let gpu_ns = gpu_us.saturating_mul(1_000);
+        let mut queue_was_idle = false;
+        let mut new_free_ns = now_ns.saturating_add(gpu_ns);
+        if gpu_ns > 0 {
+            let _ = self.est_gpu_free_ns.fetch_update(AcqRel, Acquire, |prev| {
+                queue_was_idle = prev != 0 && prev <= now_ns;
+                new_free_ns = prev.max(now_ns).saturating_add(gpu_ns);
+                Some(new_free_ns)
+            });
+            let span_ns = new_free_ns.saturating_sub(now_ns);
+            let inflight_x100 = span_ns.saturating_mul(100) / gpu_ns;
+            self.inflight_x100_sum.fetch_add(inflight_x100, Relaxed);
+            self.inflight_samples.fetch_add(1, Relaxed);
+        }
+        self.last_submit_ns.store(now_ns, Release);
+        self.inflight_count.fetch_add(1, AcqRel);
+        self.submitted_frames.fetch_add(1, Relaxed);
+        queue_was_idle
+    }
+
+    /// Records GPU completion of a submitted frame at `done_ns`, correcting
+    /// drift in `est_gpu_free_ns` and refreshing the internal GPU tail EMA.
+    pub(crate) fn note_gpu_complete_at(&self, done_ns: u64, actual_gpu_us: u64) {
+        if actual_gpu_us > 0 && actual_gpu_us <= MAX_SAMPLE_US {
+            ema_update_atomic(&self.gpu_tail_ema_us, actual_gpu_us);
+        }
+        let prev_inflight = self
+            .inflight_count
+            .fetch_update(AcqRel, Acquire, |n| Some(n.saturating_sub(1)))
+            .unwrap_or(0);
+        let rem = prev_inflight.saturating_sub(1);
+        self.last_gpu_done_ns.store(done_ns, Release);
+        let gpu_ns = self.gpu_tail_ema_us.load(Acquire).saturating_mul(1_000);
+        let reanchored = done_ns.saturating_add(rem.saturating_mul(gpu_ns));
+        if rem == 0 {
+            let _ = self.est_gpu_free_ns.fetch_update(AcqRel, Acquire, |cur| {
+                // Avoid rolling back past a brand-new submission timestamp.
+                (cur <= reanchored.saturating_add(gpu_ns)).then_some(done_ns)
+            });
+        } else if gpu_ns > 0 {
+            self.est_gpu_free_ns.store(reanchored, Release);
+        }
+    }
+
+    /// Atomically harvests and resets interval counters for 5 s telemetry logging.
+    pub(crate) fn take_snapshot(&self) -> PacerSnapshot {
+        let gate_waits = self.gate_waits.swap(0, Relaxed);
+        let submitted_frames = self.submitted_frames.swap(0, Relaxed);
+        let jit_sleep_us = self.jit_sleep_sum_us.swap(0, Relaxed);
+        let inflight_sum = self.inflight_x100_sum.swap(0, Relaxed);
+        let inflight_n = self.inflight_samples.swap(0, Relaxed);
+        let bubbles_avoided = self.bubbles_avoided.swap(0, Relaxed);
+        let bubbles_detected = self.bubbles_detected.swap(0, Relaxed);
+        let margin_us = self.adaptive_margin_us.load(Relaxed);
+        let inflight_frames_x100 = if inflight_n > 0 {
+            inflight_sum / inflight_n
+        } else {
+            0
+        };
+        PacerSnapshot {
+            gate_waits,
+            submitted_frames,
+            jit_sleep_us,
+            inflight_frames_x100,
+            margin_us,
+            bubbles_avoided,
+            bubbles_detected,
+        }
+    }
+}
+
+static PACER: PresentPacer = PresentPacer::new();
+
+/// Global render-gated entry point called at `Render`/`Submit` start when
+/// `LARP_RENDER_GATED_PACER=1`. Returns a no-op decision when disabled.
+// Glue entry point for `host.rs` / `frame.rs` (see V7-E5 coordinator merge patch).
+#[allow(dead_code)]
+pub(crate) fn begin_render_gate(
+    waitable_handle: usize,
+    gpu_tail_ema_us: u64,
+    render_cpu_ema_us: u64,
+    target_margin_us: u64,
+) -> GateDecision {
+    if !enabled() {
+        return GateDecision::default();
+    }
+    PACER.begin_render_gate(
+        waitable_handle,
+        gpu_tail_ema_us,
+        render_cpu_ema_us,
+        target_margin_us,
+    )
+}
+
+/// Records submission completion for the global [`PresentPacer`].
+// Glue entry point for `host.rs` (see V7-E5 coordinator merge patch).
+#[allow(dead_code)]
+pub(crate) fn note_submit(explicit_gpu_tail_us: u64) {
+    if !enabled() {
+        return;
+    }
+    let _ = PACER.note_submit_at(monotonic_ns(), explicit_gpu_tail_us);
+}
+
+/// Records GPU completion for the global [`PresentPacer`].
+// Glue entry point for `host.rs` (see V7-E5 coordinator merge patch).
+#[allow(dead_code)]
+pub(crate) fn note_gpu_complete(actual_gpu_us: u64) {
+    if !enabled() {
+        return;
+    }
+    PACER.note_gpu_complete_at(monotonic_ns(), actual_gpu_us);
+}
+
+/// Emits 5 s lock-free telemetry from `reflex::line()` when active.
+pub(crate) fn line() {
+    if !enabled() {
+        return;
+    }
+    let snap = PACER.take_snapshot();
+    if snap.gate_waits == 0 {
+        return;
+    }
+    let avg_sleep_us = snap.jit_sleep_us / snap.gate_waits.max(1);
+    let waits_per_frame = snap.gate_waits as f64 / snap.submitted_frames.max(1) as f64;
+    let inflight = snap.inflight_frames_x100 as f64 / 100.0;
+    tracing::info!(
+        pacer_gate_waits = snap.gate_waits,
+        pacer_gate_waits_per_f = format_args!("{waits_per_frame:.2}"),
+        pacer_jit_sleep_us = avg_sleep_us,
+        pacer_inflight_frames = format_args!("{inflight:.2}"),
+        pacer_margin_us = snap.margin_us,
+        pacer_bubbles_avoided = snap.bubbles_avoided,
+        pacer_bubbles_detected = snap.bubbles_detected,
+        "present_pacer (5s): pacer_gate_waits/f={waits_per_frame:.2}, pacer_jit_sleep_us={avg_sleep_us}, pacer_inflight_frames={inflight:.2}, pacer_margin_us={}, pacer_bubbles_avoided={}",
+        snap.margin_us,
+        snap.bubbles_avoided,
+    );
+}
+
+// ============================================================================
+// Enhanced-Barrier single-pass present composite helper (zero `.ResourceBarrier(`)
+// ============================================================================
+
+/// Pure description of one Enhanced `D3D12_TEXTURE_BARRIER` transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextureBarrierSpec {
+    sync_before: D3D12_BARRIER_SYNC,
+    sync_after: D3D12_BARRIER_SYNC,
+    access_before: D3D12_BARRIER_ACCESS,
+    access_after: D3D12_BARRIER_ACCESS,
+    layout_before: D3D12_BARRIER_LAYOUT,
+    layout_after: D3D12_BARRIER_LAYOUT,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompositeTarget {
+    Back,
+    Scene,
+    Ui,
+}
+
+#[inline]
+fn all_subresources_range() -> D3D12_BARRIER_SUBRESOURCE_RANGE {
+    D3D12_BARRIER_SUBRESOURCE_RANGE {
+        IndexOrFirstMipLevel: u32::MAX,
+        NumMipLevels: 0,
+        FirstArraySlice: 0,
+        NumArraySlices: 0,
+        FirstPlane: 0,
+        NumPlanes: 0,
+    }
+}
+
+#[inline]
+fn layout_read_access(layout: D3D12_BARRIER_LAYOUT) -> D3D12_BARRIER_ACCESS {
+    let _ = layout;
+    D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+}
+
+fn build_present_entry_specs(
+    scene_before: Option<D3D12_BARRIER_LAYOUT>,
+    ui_before: Option<D3D12_BARRIER_LAYOUT>,
+) -> ([Option<(CompositeTarget, TextureBarrierSpec)>; 3], usize) {
+    let mut out = [None; 3];
+    let mut n = 0;
+    out[n] = Some((
+        CompositeTarget::Back,
+        TextureBarrierSpec {
+            sync_before: D3D12_BARRIER_SYNC_NONE,
+            sync_after: D3D12_BARRIER_SYNC_RENDER_TARGET,
+            access_before: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            layout_before: D3D12_BARRIER_LAYOUT_PRESENT,
+            layout_after: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        },
+    ));
+    n += 1;
+    if let Some(before) = scene_before
+        && before != D3D12_BARRIER_LAYOUT_SHADER_RESOURCE
+    {
+        out[n] = Some((
+            CompositeTarget::Scene,
+            TextureBarrierSpec {
+                sync_before: D3D12_BARRIER_SYNC_NONE,
+                sync_after: D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                access_before: D3D12_BARRIER_ACCESS_NO_ACCESS,
+                access_after: layout_read_access(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                layout_before: before,
+                layout_after: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            },
+        ));
+        n += 1;
+    }
+    if let Some(before) = ui_before
+        && before != D3D12_BARRIER_LAYOUT_SHADER_RESOURCE
+    {
+        out[n] = Some((
+            CompositeTarget::Ui,
+            TextureBarrierSpec {
+                sync_before: D3D12_BARRIER_SYNC_NONE,
+                sync_after: D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                access_before: D3D12_BARRIER_ACCESS_NO_ACCESS,
+                access_after: layout_read_access(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                layout_before: before,
+                layout_after: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            },
+        ));
+        n += 1;
+    }
+    (out, n)
+}
+
+fn build_present_exit_specs(
+    scene_before: Option<D3D12_BARRIER_LAYOUT>,
+    ui_before: Option<D3D12_BARRIER_LAYOUT>,
+    finish_to_present: bool,
+) -> ([Option<(CompositeTarget, TextureBarrierSpec)>; 3], usize) {
+    let mut out = [None; 3];
+    let mut n = 0;
+    if let Some(orig) = scene_before
+        && orig != D3D12_BARRIER_LAYOUT_SHADER_RESOURCE
+    {
+        out[n] = Some((
+            CompositeTarget::Scene,
+            TextureBarrierSpec {
+                sync_before: D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                sync_after: D3D12_BARRIER_SYNC_NONE,
+                access_before: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                access_after: D3D12_BARRIER_ACCESS_NO_ACCESS,
+                layout_before: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                layout_after: orig,
+            },
+        ));
+        n += 1;
+    }
+    if let Some(orig) = ui_before
+        && orig != D3D12_BARRIER_LAYOUT_SHADER_RESOURCE
+    {
+        out[n] = Some((
+            CompositeTarget::Ui,
+            TextureBarrierSpec {
+                sync_before: D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                sync_after: D3D12_BARRIER_SYNC_NONE,
+                access_before: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                access_after: D3D12_BARRIER_ACCESS_NO_ACCESS,
+                layout_before: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                layout_after: orig,
+            },
+        ));
+        n += 1;
+    }
+    if finish_to_present {
+        out[n] = Some((
+            CompositeTarget::Back,
+            TextureBarrierSpec {
+                sync_before: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                sync_after: D3D12_BARRIER_SYNC_NONE,
+                access_before: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                access_after: D3D12_BARRIER_ACCESS_NO_ACCESS,
+                layout_before: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                layout_after: D3D12_BARRIER_LAYOUT_PRESENT,
+            },
+        ));
+        n += 1;
+    }
+    (out, n)
+}
+
+#[inline]
+unsafe fn to_d3d12_barrier(
+    resource: &ID3D12Resource,
+    spec: TextureBarrierSpec,
+) -> D3D12_TEXTURE_BARRIER {
+    D3D12_TEXTURE_BARRIER {
+        SyncBefore: spec.sync_before,
+        SyncAfter: spec.sync_after,
+        AccessBefore: spec.access_before,
+        AccessAfter: spec.access_after,
+        LayoutBefore: spec.layout_before,
+        LayoutAfter: spec.layout_after,
+        // SAFETY: borrowed live resource matching `host.rs:9097` (`ManuallyDrop` in `windows`).
+        pResource: unsafe { std::mem::transmute_copy(resource) },
+        Subresources: all_subresources_range(),
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    }
+}
+
+/// Emits a single Enhanced `ID3D12GraphicsCommandList7::Barrier` transition on
+/// the swapchain back buffer with zero legacy `.ResourceBarrier(` calls.
+// Glue entry point for `host.rs` (see V7-E5 coordinator merge patch).
+#[allow(dead_code)]
+pub(crate) fn transition_back_buffer_enhanced(
+    list7: &ID3D12GraphicsCommandList7,
+    back: &ID3D12Resource,
+    before: D3D12_BARRIER_LAYOUT,
+    after: D3D12_BARRIER_LAYOUT,
+) {
+    if before == after {
+        return;
+    }
+    let (sync_before, access_before) = if before == D3D12_BARRIER_LAYOUT_RENDER_TARGET {
+        (
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
+        )
+    } else {
+        (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS)
+    };
+    let (sync_after, access_after) = if after == D3D12_BARRIER_LAYOUT_RENDER_TARGET {
+        (
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
+        )
+    } else {
+        (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS)
+    };
+    let spec = TextureBarrierSpec {
+        sync_before,
+        sync_after,
+        access_before,
+        access_after,
+        layout_before: before,
+        layout_after: after,
+    };
+    // SAFETY: live command list7 and swapchain back buffer matching `before`.
+    unsafe {
+        let barrier = to_d3d12_barrier(back, spec);
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pTextureBarriers: &barrier,
+            },
+        };
+        list7.Barrier(&[group]);
+    }
+}
+
+/// Replaces the separate legacy-barrier present copy command list (`host.rs:38513`)
+/// with a single Enhanced-Barrier (`ID3D12GraphicsCommandList7::Barrier`) composite pass
+/// using a fixed stack buffer (zero heap alloc, zero extra command list submission,
+/// zero legacy `.ResourceBarrier(` calls).
+///
+/// Pass `scene_layout_before = None` (or `ui_layout_before = None`) if the caller
+/// already transitioned that resource to `D3D12_BARRIER_LAYOUT_SHADER_RESOURCE`.
+/// When `finish_to_present` is `false`, `back` remains in `D3D12_BARRIER_LAYOUT_RENDER_TARGET`
+/// so an overlay pass can draw straight onto it before calling [`transition_back_buffer_enhanced`].
+// Glue entry point for `host.rs` (see V7-E5 coordinator merge patch).
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_single_pass_present_composite(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    scene: (&ID3D12Resource, DXGI_FORMAT, Option<D3D12_BARRIER_LAYOUT>),
+    ui: Option<(&ID3D12Resource, DXGI_FORMAT, Option<D3D12_BARRIER_LAYOUT>, crate::planes::UiFlags)>,
+    finish_to_present: bool,
+) -> bool {
+    let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
+        return false;
+    };
+    let ui_before = ui.and_then(|(_, _, b, _)| b);
+    let (entry_specs, entry_n) = build_present_entry_specs(scene.2, ui_before);
+    let mut entry_barriers: [D3D12_TEXTURE_BARRIER; 3] = unsafe { std::mem::zeroed() };
+    for (i, item) in entry_specs.iter().take(entry_n).enumerate() {
+        let Some((target, spec)) = item else { continue };
+        let res = match target {
+            CompositeTarget::Back => back,
+            CompositeTarget::Scene => scene.0,
+            CompositeTarget::Ui => ui.expect("Ui barrier implies Some(ui)").0,
+        };
+        // SAFETY: live resources valid for the duration of the command list recording.
+        entry_barriers[i] = unsafe { to_d3d12_barrier(res, *spec) };
+    }
+    if entry_n > 0 {
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: entry_n as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pTextureBarriers: entry_barriers.as_ptr(),
+            },
+        };
+        // SAFETY: `entry_barriers[..entry_n]` are initialized and reference live resources.
+        unsafe { list7.Barrier(&[group]) };
+    }
+
+    let ok = match ui {
+        Some((ui_tex, ui_fmt, _, ui_flags)) => crate::planes::record_composite(
+            host,
+            list,
+            back,
+            size,
+            format,
+            (scene.0, scene.1),
+            (ui_tex, ui_fmt),
+            ui_flags,
+        ),
+        None => crate::planes::record(
+            host,
+            list,
+            back,
+            size,
+            format,
+            scene.0,
+            scene.1,
+            false,
+            crate::planes::UiFlags::default(),
+        ),
+    };
+
+    let (exit_specs, exit_n) = build_present_exit_specs(scene.2, ui_before, finish_to_present || !ok);
+    let mut exit_barriers: [D3D12_TEXTURE_BARRIER; 3] = unsafe { std::mem::zeroed() };
+    for (i, item) in exit_specs.iter().take(exit_n).enumerate() {
+        let Some((target, spec)) = item else { continue };
+        let res = match target {
+            CompositeTarget::Back => back,
+            CompositeTarget::Scene => scene.0,
+            CompositeTarget::Ui => ui.expect("Ui barrier implies Some(ui)").0,
+        };
+        // SAFETY: live resources valid for the duration of the command list recording.
+        exit_barriers[i] = unsafe { to_d3d12_barrier(res, *spec) };
+    }
+    if exit_n > 0 {
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: exit_n as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pTextureBarriers: exit_barriers.as_ptr(),
+            },
+        };
+        // SAFETY: `exit_barriers[..exit_n]` are initialized and reference live resources.
+        unsafe { list7.Barrier(&[group]) };
+    }
+    ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn present_pacer_converges_20_8ms_gpu_4ms_cpu_with_zero_bubbles() {
+        // Closed-loop simulation: 20.8 ms GPU frame (48 FPS), 4.0 ms CPU Render,
+        // 1.5 ms target safety margin. Compare against Update-gated 42.25 ms (2.04x).
+        const GPU_US: u64 = 20_800;
+        const CPU_US: u64 = 4_000;
+        const MARGIN_US: u64 = 1_500;
+        const FRAMES: usize = 60;
+
+        let pacer = PresentPacer::new();
+        let mut gpu_free_ns: u64 = 0;
+        let mut now_ns: u64 = 1_000_000_000;
+        let mut bubbles = 0u64;
+        let mut submit_ratios = Vec::new();
+        let mut render_ratios = Vec::new();
+
+        for i in 0..FRAMES {
+            let prev_idle = gpu_free_ns != 0 && gpu_free_ns <= now_ns;
+            let dec = pacer.compute_gate(
+                now_ns,
+                GPU_US,
+                CPU_US,
+                MARGIN_US,
+                prev_idle,
+                false,
+                false,
+            );
+            assert!(!dec.device_lost);
+            let render_start_ns = now_ns + dec.sleep_us * 1_000;
+            let submit_ns = render_start_ns + CPU_US * 1_000;
+            if gpu_free_ns != 0 && submit_ns > gpu_free_ns {
+                bubbles += 1;
+            }
+            let gpu_start_ns = gpu_free_ns.max(submit_ns);
+            let gpu_end_ns = gpu_start_ns + GPU_US * 1_000;
+            gpu_free_ns = gpu_end_ns;
+            let _ = pacer.note_submit_at(submit_ns, GPU_US);
+            // Simulate completion of the prior frame when queue is running.
+            if i >= 1 {
+                pacer.note_gpu_complete_at(gpu_start_ns, GPU_US);
+            }
+            if i >= 10 {
+                submit_ratios.push((gpu_end_ns - submit_ns) as f64 / (GPU_US as f64 * 1_000.0));
+                render_ratios
+                    .push((gpu_end_ns - render_start_ns) as f64 / (GPU_US as f64 * 1_000.0));
+            }
+            now_ns = submit_ns;
+        }
+
+        let avg_submit = submit_ratios.iter().sum::<f64>() / submit_ratios.len() as f64;
+        let avg_render = render_ratios.iter().sum::<f64>() / render_ratios.len() as f64;
+        let snap = pacer.take_snapshot();
+
+        assert_eq!(bubbles, 0, "expected 0 GPU starvation bubbles");
+        // Submit-to-display latency converges to (20.8 + 1.5) / 20.8 = 1.072x (~22.3 ms).
+        assert!(
+            (1.05..=1.12).contains(&avg_submit),
+            "expected submit->display ratio in 1.05..=1.12x, got {avg_submit:.3}x"
+        );
+        // Render-start-to-display latency is (20.8 + 4.0 + 1.5) / 20.8 = 1.264x (~26.3 ms vs 42.25 ms).
+        assert!(
+            (1.20..=1.28).contains(&avg_render),
+            "expected render->display ratio in 1.20..=1.28x, got {avg_render:.3}x"
+        );
+        assert_eq!(snap.gate_waits, FRAMES as u64);
+        assert_eq!(snap.submitted_frames, FRAMES as u64);
+        assert!(snap.jit_sleep_us > 0);
+        assert!((105..=115).contains(&snap.inflight_frames_x100));
+        assert_eq!(snap.bubbles_detected, 0);
+    }
+
+    #[test]
+    fn present_pacer_backs_off_margin_on_bubble_and_decays_when_busy() {
+        let pacer = PresentPacer::new();
+        let t0 = 1_000_000_000u64;
+        let _ = pacer.compute_gate(t0, 20_800, 4_000, 1_500, false, false, false);
+        let _ = pacer.note_submit_at(t0 + 4_000_000, 20_800);
+        // Second call actively sleeps so `last_sleep_us > 0`.
+        let d1 = pacer.compute_gate(t0 + 4_000_000, 20_800, 4_000, 1_500, false, false, false);
+        assert!(d1.sleep_us > 10_000);
+        assert_eq!(d1.margin_us, 1_500);
+        // Next frame observes a GPU idle bubble after sleeping -> backs off +500 us.
+        let d2 = pacer.compute_gate(t0 + 25_000_000, 20_800, 4_000, 1_500, true, false, false);
+        assert!(d2.backed_off);
+        assert_eq!(d2.margin_us, 1_500 + BUBBLE_BACKOFF_US);
+        // Subsequent busy frame decays margin by 25 us toward base margin.
+        let d3 = pacer.compute_gate(t0 + 26_000_000, 20_800, 4_000, 1_500, false, false, false);
+        assert!(!d3.backed_off);
+        assert_eq!(d3.margin_us, 1_500 + BUBBLE_BACKOFF_US - MARGIN_DECAY_US);
+    }
+
+    #[test]
+    fn present_pacer_device_loss_and_cpu_bound_guards() {
+        let pacer = PresentPacer::new();
+        // CPU slower than GPU (25 ms render > 10 ms GPU) -> sleep clamps to 0.
+        let _ = pacer.note_submit_at(1_000_000_000, 10_000);
+        let cpu_bound =
+            pacer.compute_gate(1_000_000_000, 10_000, 25_000, 1_500, false, false, false);
+        assert_eq!(cpu_bound.sleep_us, 0);
+        assert!(!cpu_bound.device_lost);
+
+        // Device loss immediately stops sleeping and latches safe state.
+        let lost = pacer.compute_gate(1_001_000_000, 20_800, 4_000, 1_500, true, true, true);
+        assert!(lost.device_lost);
+        assert_eq!(lost.sleep_us, 0);
+        assert!(!lost.waited_handle);
+        let after = pacer.compute_gate(1_002_000_000, 20_800, 4_000, 1_500, false, false, false);
+        assert!(after.device_lost);
+        assert_eq!(after.sleep_us, 0);
+    }
+
+    #[test]
+    fn allow_waitable_on_tearing_respects_antilag2_mutual_exclusion() {
+        assert!(!allow_waitable_on_tearing_for(false, false));
+        assert!(!allow_waitable_on_tearing_for(false, true));
+        assert!(allow_waitable_on_tearing_for(true, false));
+        // HA-PF8 NR4: AMD Anti-Lag 2 active forces waitable tearing OFF.
+        assert!(!allow_waitable_on_tearing_for(true, true));
+        assert_eq!(recommended_waitable_latency(true, true), 1);
+        assert_eq!(recommended_waitable_latency(true, false), 1);
+        assert_eq!(recommended_waitable_latency(false, false), 1);
+        assert_eq!(recommended_waitable_latency(false, true), 2);
+        assert!(!parse_bool_flag(None));
+        assert!(!parse_bool_flag(Some("0")));
+        assert!(parse_bool_flag(Some("1")));
+        assert!(parse_bool_flag(Some(" true ")));
+    }
+
+    #[test]
+    fn enhanced_barrier_present_composite_specs_match_dx12_contract() {
+        let (entry, en) = build_present_entry_specs(
+            Some(D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+            Some(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+        );
+        // Back + Scene (UI already in SHADER_RESOURCE so omitted).
+        assert_eq!(en, 2);
+        let (t0, b0) = entry[0].unwrap();
+        assert_eq!(t0, CompositeTarget::Back);
+        assert_eq!(b0.layout_before, D3D12_BARRIER_LAYOUT_PRESENT);
+        assert_eq!(b0.layout_after, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
+        let (t1, b1) = entry[1].unwrap();
+        assert_eq!(t1, CompositeTarget::Scene);
+        assert_eq!(b1.layout_before, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
+        assert_eq!(b1.layout_after, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+
+        // With `finish_to_present = false`, back stays in RENDER_TARGET for overlay.
+        let (exit_open, xn_open) = build_present_exit_specs(
+            Some(D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+            Some(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            false,
+        );
+        assert_eq!(xn_open, 1);
+        assert_eq!(exit_open[0].unwrap().0, CompositeTarget::Scene);
+
+        let (exit_done, xn_done) = build_present_exit_specs(None, None, true);
+        assert_eq!(xn_done, 1);
+        let (td, bd) = exit_done[0].unwrap();
+        assert_eq!(td, CompositeTarget::Back);
+        assert_eq!(bd.layout_before, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
+        assert_eq!(bd.layout_after, D3D12_BARRIER_LAYOUT_PRESENT);
+    }
+}

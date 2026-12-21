@@ -74,6 +74,7 @@ use windows::core::Interface;
 
 pub(crate) mod pace;
 pub(crate) mod pclstats;
+pub(crate) mod present_pacer;
 
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
 const INITIALIZE: u32 = 0x0150_E828;
@@ -526,6 +527,46 @@ fn effective_sleep_mode(on: bool, boost: bool, markers_only: bool) -> (u8, u8, u
     }
 }
 
+/// Distinct switch (`LARP_REFLEX_MIN_QUEUE_TIME=0|1`, default `0` for A/B)
+/// wiring `NV_SET_SLEEP_MODE_PARAMS_V1::use_min_queue_time`.
+fn parse_min_queue_time(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn min_queue_time_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_min_queue_time(std::env::var("LARP_REFLEX_MIN_QUEUE_TIME").ok().as_deref());
+        if on {
+            tracing::info!(
+                "Reflex: NV_SET_SLEEP_MODE_PARAMS::use_min_queue_time enabled (LARP_REFLEX_MIN_QUEUE_TIME=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Builds `NV_SET_SLEEP_MODE_PARAMS_V1`, clearing `use_min_queue_time` when
+/// Reflex is off or running in markers-only mode.
+fn build_sleep_mode(
+    on: bool,
+    boost: bool,
+    markers_only: bool,
+    sent_limit: u32,
+    min_queue_time: bool,
+) -> SleepMode {
+    let (low_latency, boost_byte, use_markers) = effective_sleep_mode(on, boost, markers_only);
+    SleepMode {
+        version: version::<SleepMode>(),
+        low_latency,
+        boost: boost_byte,
+        minimum_interval_us: sent_limit,
+        use_markers,
+        use_min_queue_time: u8::from(min_queue_time && on && !markers_only),
+        reserved: [0; 30],
+    }
+}
+
 fn streamline_set(mode: u32, limit: u32) -> i32 {
     if crate::skodar::reflex_ready() {
         crate::skodar::reflex_mode(mode, limit)
@@ -586,17 +627,9 @@ fn give() {
         Some(Ok(api)) => {
             let boost = wanted == Mode::Boost as u8;
             let markers = markers_only();
-            let (low_latency, boost_byte, use_markers) = effective_sleep_mode(on, boost, markers);
             let sent_limit = if markers { 0 } else { limit };
-            let mut mode = SleepMode {
-                version: version::<SleepMode>(),
-                low_latency,
-                boost: boost_byte,
-                minimum_interval_us: sent_limit,
-                use_markers,
-                use_min_queue_time: 0,
-                reserved: [0; 30],
-            };
+            let min_queue_time = min_queue_time_enabled();
+            let mut mode = build_sleep_mode(on, boost, markers, sent_limit, min_queue_time);
             // SAFETY: the host device and a structure of the version it
             // names. The mode is the device's: a swap chain made later
             // takes it.
@@ -621,6 +654,7 @@ fn give() {
                     ?sleep,
                     unlocker,
                     markers_only = markers,
+                    use_min_queue_time = mode.use_min_queue_time != 0,
                     sleep_with_dlss_fg = !markers && should_sl_sleep(sleep, true, unlocker, sent_limit != 0),
                     "Reflex: through Streamline"
                 );
@@ -629,6 +663,7 @@ fn give() {
                 tracing::info!(
                     boost,
                     markers_only = markers,
+                    use_min_queue_time = mode.use_min_queue_time != 0,
                     "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
                 );
                 true
@@ -982,10 +1017,12 @@ fn parse_sleep_enabled(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// `W14C-8` (`84-victory-ma e556164`): opt-in `LARP_REFLEX_CPU_SLEEP_AUTO=1`
-/// (default OFF for A/B alongside `V7-E5`). When enabled and not held by FG/Streamline,
-/// pauses pre-tick Reflex sleep during CPU-bound spans using existing `GetLatency`
-/// timings (`busy < 88%` enters pause, `busy >= 96%` resumes).
+/// `W14C-8` (`84-victory-ma e556164`): opt-in `LARP_REFLEX_SLEEP=auto` or
+/// `LARP_REFLEX_CPU_SLEEP_AUTO=1` (default OFF for A/B alongside `V7-E5`). When
+/// enabled and not held by FG/Streamline, uses `NvAPI_D3D_GetLatency` timings to
+/// (a) trim excess pre-tick sleep/queue depth from live `sim_start -> render_submit -> present_end`
+/// slack (`pace::observe_latency_reports`), and (b) pause pre-tick sleep during
+/// CPU-bound spans (`busy < 88%` enters pause, `busy >= 96%` resumes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CpuSleep {
     Auto,
@@ -993,19 +1030,36 @@ enum CpuSleep {
     Never,
 }
 
+fn parse_cpu_sleep_mode(sleep_env: Option<&str>, auto_override: bool) -> CpuSleep {
+    if !parse_sleep_enabled(sleep_env) {
+        CpuSleep::Never
+    } else if auto_override
+        || matches!(
+            sleep_env.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("auto")
+        )
+    {
+        CpuSleep::Auto
+    } else {
+        CpuSleep::Always
+    }
+}
+
 fn cpu_sleep_auto_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = matches!(
+        let auto_override = matches!(
             std::env::var("LARP_REFLEX_CPU_SLEEP_AUTO")
                 .ok()
                 .map(|v| v.trim().to_ascii_lowercase())
                 .as_deref(),
             Some("1" | "on" | "true" | "yes")
         );
+        let sleep_env = std::env::var("LARP_REFLEX_SLEEP").ok();
+        let on = parse_cpu_sleep_mode(sleep_env.as_deref(), auto_override) == CpuSleep::Auto;
         if on {
             tracing::info!(
-                "Reflex: adaptive CPU-bound sleep pause enabled (LARP_REFLEX_CPU_SLEEP_AUTO=1)"
+                "Reflex: adaptive CpuSleep::Auto enabled (LARP_REFLEX_SLEEP=auto / LARP_REFLEX_CPU_SLEEP_AUTO=1)"
             );
         }
         on
@@ -1153,6 +1207,13 @@ pub fn tick_begin() {
         let mode = sleep_pace();
         if mode != pace::Pace::Driver {
             pace::sleep(frame, mode);
+        } else if policy == CpuSleep::Auto && !cpu_sleep_held() {
+            let trim_us = pace::auto_trim_us();
+            if trim_us > 0 {
+                pace::sleep(frame, pace::Pace::Margin { us: trim_us });
+            } else if !driver_sleep(frame) {
+                REFUSED.fetch_add(1, Relaxed);
+            }
         } else if !driver_sleep(frame) {
             REFUSED.fetch_add(1, Relaxed);
         }
@@ -1490,10 +1551,11 @@ struct LatencyStage {
 
 impl LatencyStage {
     fn add(&mut self, [start, end]: [u64; 2]) -> bool {
-        let us = end.saturating_sub(start);
-        if start == 0 || us == 0 {
+        // Reject zero and `u64::MAX` device-loss / sentinel timestamps (`V7-A2`).
+        if !pace::ts_valid(start) || !pace::ts_valid(end) || end <= start {
             return false;
         }
+        let us = end - start;
         self.count += 1;
         self.sum_us += u128::from(us);
         self.max_us = self.max_us.max(us);
@@ -1577,6 +1639,12 @@ fn latency_reports(api: &Api) -> Option<(crate::overlay::perf::LatencySource, Ve
 fn latency_since_line() -> Option<(crate::overlay::perf::LatencySource, Latency)> {
     static LAST: Mutex<u64> = Mutex::new(0);
     let (source, mut reports) = latency_reports(API.get()?.as_ref().ok()?)?;
+    if cpu_sleep_auto_enabled() {
+        let device_lost = crate::host::lost()
+            || crate::host::graphics_fence_look()
+                .is_some_and(|(done, _)| !pace::fence_completed_valid(done));
+        let _ = pace::observe_latency_reports(&reports, device_lost);
+    }
     let stats = aggregate_latency(&mut reports, &mut LAST.lock().unwrap_or_else(PoisonError::into_inner))?;
     Some((source, stats))
 }
@@ -1611,6 +1679,7 @@ pub(crate) fn line() {
         REFUSED.swap(0, Relaxed),
     );
     pace::line();
+    present_pacer::line();
 }
 
 #[cfg(test)]
@@ -1680,8 +1749,51 @@ mod tests {
     }
 
     #[test]
+    fn min_queue_time_flag_encodes_into_sleep_mode_and_clears_when_off_or_markers_only() {
+        assert!(!parse_min_queue_time(None));
+        assert!(!parse_min_queue_time(Some("0")));
+        assert!(!parse_min_queue_time(Some("off")));
+        assert!(parse_min_queue_time(Some("1")));
+        assert!(parse_min_queue_time(Some(" ON ")));
+        assert!(parse_min_queue_time(Some("true")));
+        assert!(parse_min_queue_time(Some("yes")));
+
+        let on = build_sleep_mode(true, false, false, 0, true);
+        assert_eq!(on.version, version::<SleepMode>());
+        assert_eq!(on.low_latency, 1);
+        assert_eq!(on.boost, 0);
+        assert_eq!(on.use_markers, 1);
+        assert_eq!(on.use_min_queue_time, 1);
+
+        let boost = build_sleep_mode(true, true, false, 6944, true);
+        assert_eq!(boost.boost, 1);
+        assert_eq!(boost.minimum_interval_us, 6944);
+        assert_eq!(boost.use_min_queue_time, 1);
+
+        let default_off = build_sleep_mode(true, false, false, 0, false);
+        assert_eq!(default_off.use_min_queue_time, 0);
+
+        let markers = build_sleep_mode(true, true, true, 0, true);
+        assert_eq!(markers.low_latency, 0);
+        assert_eq!(markers.boost, 0);
+        assert_eq!(markers.use_min_queue_time, 0);
+
+        let off = build_sleep_mode(false, false, false, 0, true);
+        assert_eq!(off.low_latency, 0);
+        assert_eq!(off.use_min_queue_time, 0);
+    }
+
+    #[test]
     fn cpu_sleep_auto_hysteresis_and_fg_hold() {
-        use super::{CpuBoundState, CpuSleep, parse_cpu_sleep_policy, should_sleep_cpu};
+        use super::{
+            CpuBoundState, CpuSleep, parse_cpu_sleep_mode, parse_cpu_sleep_policy, should_sleep_cpu,
+        };
+        assert_eq!(parse_cpu_sleep_mode(None, false), CpuSleep::Always);
+        assert_eq!(parse_cpu_sleep_mode(Some("auto"), false), CpuSleep::Auto);
+        assert_eq!(parse_cpu_sleep_mode(Some(" AUTO "), false), CpuSleep::Auto);
+        assert_eq!(parse_cpu_sleep_mode(Some("1"), true), CpuSleep::Auto);
+        assert_eq!(parse_cpu_sleep_mode(Some("0"), true), CpuSleep::Never);
+        assert_eq!(parse_cpu_sleep_mode(Some("off"), true), CpuSleep::Never);
         assert_eq!(parse_cpu_sleep_policy(false, true), CpuSleep::Always);
         assert_eq!(parse_cpu_sleep_policy(true, true), CpuSleep::Auto);
         assert_eq!(parse_cpu_sleep_policy(true, false), CpuSleep::Never);
@@ -1850,6 +1962,19 @@ mod tests {
         assert_eq!(stats.total.millis(), Some((1, 13.0, 13.0)));
         // Repeated frame id does not double-count.
         assert!(aggregate_latency(std::slice::from_mut(&mut r), &mut last).is_none());
+        // `u64::MAX` device-loss sentinel timestamps must be rejected (`V7-A2`).
+        let mut bogus = FrameTiming {
+            frame_id: 11,
+            input: 1_000,
+            sim: [1_000, u64::MAX],
+            submit: [u64::MAX, 4_000],
+            present: [4_000, u64::MAX],
+            driver: [0, 5_000],
+            os_queue: [5_000, u64::MAX],
+            gpu: [10_000, u64::MAX],
+        };
+        assert!(aggregate_latency(std::slice::from_mut(&mut bogus), &mut last).is_none());
+        assert_eq!(last, 10);
     }
 
     #[test]
