@@ -329,105 +329,6 @@ pub(crate) struct Shadow {
     /// `publish_pending_write` under `pending`'s lock and cleared `false` (`Release`) only when
     /// `pending` is empty under `pending`'s lock. Placed after `held` to preserve CL0..CL6 offsets.
     has_pending: std::sync::atomic::AtomicBool,
-    /// `V7-E3` (`LARP_SHADOW_IMMUTABLE_GEN=0|1`, default `0`): bit 63 is
-    /// `IMMUTABLE_UPLOADED_BIT`, bits `0..62` hold a monotonic generation stamp
-    /// (`0` = mutable / not yet verified static-uploaded). Placed at the tail
-    /// of `Shadow` so CL0..CL6 offsets stay unchanged.
-    immutable_gen: AtomicU64,
-    /// `watch::region_epoch(start, end)` observed when `immutable_gen` was stamped.
-    immutable_watch_epoch: AtomicU64,
-    /// Irreversible latch set whenever this shadow becomes shader-written,
-    /// reached by address, or evicted/remapped.
-    immutable_tainted: AtomicBool,
-}
-
-/// High bit of [`Shadow::immutable_gen`] marking a verified static-uploaded shadow.
-const IMMUTABLE_UPLOADED_BIT: u64 = 1u64 << 63;
-
-/// Monotonic generation counter for [`Shadow::immutable_gen`] stamps.
-static IMMUTABLE_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// Telemetry counters for `V7-E3` `IMMUTABLE_UPLOADED` fast-path hits & invalidations.
-static IMMUTABLE_GEN_HITS: AtomicU64 = AtomicU64::new(0);
-static IMMUTABLE_GEN_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
-static IMMUTABLE_LOG_MS: AtomicU64 = AtomicU64::new(0);
-static IMMUTABLE_LOG_FRAME: AtomicU64 = AtomicU64::new(0);
-static IMMUTABLE_LOG_HITS: AtomicU64 = AtomicU64::new(0);
-static IMMUTABLE_LOG_INV: AtomicU64 = AtomicU64::new(0);
-
-fn parse_shadow_immutable_gen(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("1" | "on" | "true" | "yes")
-    )
-}
-
-/// `LARP_SHADOW_IMMUTABLE_GEN` (default `0` for A/B; `=1` enables lock-free O(1)
-/// `IMMUTABLE_UPLOADED` generation checks for static streamed geometry shadows,
-/// invalidated immediately on remap / unmap / write-watch / evict / UAV write).
-#[inline(always)]
-pub(crate) fn shadow_immutable_gen_enabled() -> bool {
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    let s = STATE.load(Ordering::Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    fn init() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            let on = parse_shadow_immutable_gen(
-                std::env::var("LARP_SHADOW_IMMUTABLE_GEN").ok().as_deref(),
-            );
-            if on {
-                tracing::info!(
-                    "shadow: lock-free IMMUTABLE_UPLOADED generation fast path enabled (LARP_SHADOW_IMMUTABLE_GEN=1)"
-                );
-            }
-            on
-        })
-    }
-    let on = init();
-    STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-    on
-}
-
-fn maybe_log_immutable_gen_5s() {
-    if !shadow_immutable_gen_enabled() {
-        return;
-    }
-    let now_ms = crate::host::now_ms();
-    let prev_ms = IMMUTABLE_LOG_MS.load(Ordering::Relaxed);
-    if prev_ms == 0 {
-        if IMMUTABLE_LOG_MS
-            .compare_exchange(0, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
-            IMMUTABLE_LOG_FRAME.store(crate::frame::current(), Ordering::Relaxed);
-        }
-        return;
-    }
-    if now_ms.saturating_sub(prev_ms) < 5_000 {
-        return;
-    }
-    if IMMUTABLE_LOG_MS
-        .compare_exchange(prev_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    let cur_frame = crate::frame::current();
-    let prev_frame = IMMUTABLE_LOG_FRAME.swap(cur_frame, Ordering::Relaxed);
-    let frames = cur_frame.saturating_sub(prev_frame).max(1) as f64;
-    let hits = IMMUTABLE_GEN_HITS.load(Ordering::Relaxed);
-    let inv = IMMUTABLE_GEN_INVALIDATIONS.load(Ordering::Relaxed);
-    let d_hits = hits.saturating_sub(IMMUTABLE_LOG_HITS.swap(hits, Ordering::Relaxed));
-    let d_inv = inv.saturating_sub(IMMUTABLE_LOG_INV.swap(inv, Ordering::Relaxed));
-    tracing::info!(
-        immutable_gen_hits_per_f = d_hits as f64 / frames,
-        immutable_gen_invalidations_per_f = d_inv as f64 / frames,
-        "V7-E3 shadow IMMUTABLE_UPLOADED 5s telemetry"
-    );
 }
 
 /// The host heap a copy's buffer is placed over (at `origin`), and the buffers
@@ -2900,7 +2801,6 @@ pub(crate) fn let_go_idle() {
                         // Notify `descriptor::stage` while holding `LOOSE` (matching
                         // line ~12329) so weak `CopyMemo` caches selectively invalidate
                         // evicted ranges (`89-larp-antigravity 8b56263`, GPL-3.0-or-later).
-                        shadow.invalidate_immutable(true);
                         crate::descriptor::stage::changed(key.0, key.0.saturating_add(key.1));
                         Some(shadow)
                     })
@@ -3729,76 +3629,7 @@ impl Shadow {
     /// assigning a copy number in the directory.
     #[allow(dead_code)]
     pub(crate) fn reached_by_address(&self) {
-        self.invalidate_immutable(true);
         *self.sent.lock().unwrap_or_else(|e| e.into_inner()) = SentPages::Whole;
-    }
-
-    /// True iff this shadow is strictly read-only CPU-mirrored static geometry
-    /// eligible for `IMMUTABLE_UPLOADED` (never shader-written/UAV/mapped-writeable).
-    #[inline(always)]
-    fn is_immutable_eligible(&self) -> bool {
-        !self.is_owned_flag()
-            && !self.is_fed()
-            && !self.is_taken_flag()
-            && !self.is_pieces_flag()
-            && self.uploaded.is_none()
-            && self.readback.is_none()
-            && self.direct.is_null()
-            && !self.skip_taken
-            && !self.gathered()
-            && !self.unzeroed
-            && !self.has_pending.load(Ordering::Acquire)
-            && !self.immutable_tainted.load(Ordering::Acquire)
-    }
-
-    /// Stamps `IMMUTABLE_UPLOADED` paired with the exact `watch::region_epoch`
-    /// observed after a clean whole-buffer upload.
-    #[inline]
-    fn mark_immutable_uploaded(&self, watch_epoch: u64) {
-        if !self.is_immutable_eligible() {
-            return;
-        }
-        let stamp_gen = IMMUTABLE_GEN_SEQ.fetch_add(1, Ordering::Relaxed) & !IMMUTABLE_UPLOADED_BIT;
-        let stamped = IMMUTABLE_UPLOADED_BIT | stamp_gen.max(1);
-        self.immutable_watch_epoch.store(watch_epoch, Ordering::Release);
-        self.immutable_gen.store(stamped, Ordering::Release);
-    }
-
-    /// Clears `IMMUTABLE_UPLOADED`; when `taint` is true (UAV/shader write,
-    /// eviction, or `reached_by_address`), permanently prevents re-promotion.
-    #[inline]
-    fn invalidate_immutable(&self, taint: bool) {
-        if taint {
-            self.immutable_tainted.store(true, Ordering::Release);
-        }
-        let prev = self.immutable_gen.swap(0, Ordering::AcqRel);
-        if prev & IMMUTABLE_UPLOADED_BIT != 0 {
-            IMMUTABLE_GEN_INVALIDATIONS.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    /// Lock-free O(1) check returning `true` iff this shadow holds a valid,
-    /// un-invalidated `IMMUTABLE_UPLOADED` generation matching `current_watch_epoch`.
-    #[inline]
-    fn check_immutable_uploaded_with_epoch(&self, current_watch_epoch: u64) -> bool {
-        let g = self.immutable_gen.load(Ordering::Acquire);
-        if g & IMMUTABLE_UPLOADED_BIT == 0 {
-            return false;
-        }
-        if !self.is_immutable_eligible() {
-            self.invalidate_immutable(false);
-            return false;
-        }
-        let mode = self.watched.load(Ordering::Relaxed);
-        if mode != 1 && mode != WATCHED_GUARDED {
-            self.invalidate_immutable(false);
-            return false;
-        }
-        if self.immutable_watch_epoch.load(Ordering::Acquire) != current_watch_epoch {
-            self.invalidate_immutable(false);
-            return false;
-        }
-        true
     }
 
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
@@ -3947,9 +3778,6 @@ impl Shadow {
             before: Mutex::default(),
             held: Default::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
-            immutable_gen: AtomicU64::new(0),
-            immutable_watch_epoch: AtomicU64::new(0),
-            immutable_tainted: AtomicBool::new(false),
         }
     }
 
@@ -4420,7 +4248,6 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
-        self.invalidate_immutable(true);
         self.place.wrote();
         let len = len.min(self.left(address));
         // Conservative whole-copy directory scans from `crate::memory` pass
@@ -4470,7 +4297,6 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes_held(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
-        self.invalidate_immutable(true);
         self.place.wrote();
         let len = len.min(self.left(address));
         if self.is_fed() {
@@ -5225,25 +5051,6 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
-        let (shadow_start, shadow_end) = (self.start as usize, (self.start + self.len) as usize);
-        let covers_whole = from <= shadow_start && to >= shadow_end;
-        let immut_on = shadow_immutable_gen_enabled();
-        if immut_on && self.immutable_gen.load(Ordering::Acquire) & IMMUTABLE_UPLOADED_BIT != 0 {
-            let cur_ep = crate::watch::region_epoch(shadow_start, shadow_end);
-            if self.check_immutable_uploaded_with_epoch(cur_ep) {
-                IMMUTABLE_GEN_HITS.fetch_add(1, Ordering::Relaxed);
-                maybe_log_immutable_gen_5s();
-                #[cfg(feature = "diagnostics")]
-                {
-                    use crate::copystat::{C, add};
-                    let n = (to - from) as u64;
-                    add(C::Checked, n);
-                    add(C::Unchanged, n);
-                }
-                return 0;
-            }
-            maybe_log_immutable_gen_5s();
-        }
         let mode = self.watched.load(Ordering::Relaxed);
         if mode != NOT_WATCHED {
             let cached = {
@@ -5298,9 +5105,6 @@ impl Shadow {
                             spans.clear();
                         }
                         spans.insert((from, to), (true, now, ep));
-                        if immut_on && covers_whole {
-                            self.mark_immutable_uploaded(ep);
-                        }
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -5343,9 +5147,6 @@ impl Shadow {
                         spans.clear();
                     }
                     spans.insert((from, to), (false, now, ep));
-                    if immut_on && covers_whole {
-                        self.mark_immutable_uploaded(ep);
-                    }
                 }
                 #[cfg(feature = "diagnostics")]
                 {
@@ -5375,9 +5176,6 @@ impl Shadow {
                         spans.clear();
                     }
                     spans.insert((from, to), (true, now, ep));
-                    if immut_on && covers_whole {
-                        self.mark_immutable_uploaded(ep);
-                    }
                 }
                 #[cfg(feature = "diagnostics")]
                 {
@@ -5387,7 +5185,6 @@ impl Shadow {
                 }
                 return copied;
             }
-            self.invalidate_immutable(false);
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
@@ -8321,9 +8118,6 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                     crate::descriptor::stage::changed(key.0, entry.end);
                 }
                 let gone = gone.and_then(|e| e.shadow);
-                if let Some(ref s) = gone {
-                    s.invalidate_immutable(true);
-                }
                 if let Some(rb) = gone.as_ref().and_then(|s| s.readback()) {
                     rb.invalidate_copy();
                 }
@@ -8402,9 +8196,6 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .filter_map(|k| map.remove(&k))
             .filter_map(|e| {
                 crate::descriptor::stage::changed(start, e.end);
-                if let Some(ref s) = e.shadow {
-                    s.invalidate_immutable(true);
-                }
                 e.shadow
             })
             .collect();
@@ -8690,9 +8481,6 @@ pub(crate) fn let_go_taken(start: u64, released_end: Option<usize>) {
                 end = end.max(entry.end);
                 if let Some(rb) = entry.shadow.as_ref().and_then(|s| s.readback()) {
                     rb.invalidate_copy();
-                }
-                if let Some(ref s) = entry.shadow {
-                    s.invalidate_immutable(true);
                 }
                 gone.extend(entry.shadow);
             }
@@ -10435,7 +10223,6 @@ pub(crate) fn drop_host_copy(start: u64, resource: usize) -> bool {
             entry.shadow.as_ref().map(|s| (entry.end, s.clone()))
         });
         let gone = if let Some((end, shadow)) = target {
-            shadow.invalidate_immutable(true);
             map.set_entry_shadow((start, resource), end, None, true);
             crate::descriptor::stage::changed(start, end);
             if let Some(rb) = shadow.readback() {
@@ -10464,9 +10251,6 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         let mut map = buffers_write();
         let gone = map.remove(&(start, resource)).and_then(|entry| {
             crate::descriptor::stage::changed(start, entry.end);
-            if let Some(ref s) = entry.shadow {
-                s.invalidate_immutable(true);
-            }
             if let Some(rb) = entry.shadow.as_ref().and_then(|s| s.readback()) {
                 rb.invalidate_copy();
             }
@@ -12930,9 +12714,6 @@ pub(crate) fn place_move(copy: &Arc<Shadow>) -> bool {
                 return false;
             }
             let old = map.remove(&(start, len));
-            if let Some(ref s) = old {
-                s.invalidate_immutable(true);
-            }
             LOOSE_COUNT.store(map.len(), Ordering::Release);
             CACHE_EPOCHS.loose_gen.fetch_add(1, Ordering::Release);
             crate::descriptor::stage::changed(start, start + len);
@@ -15151,42 +14932,5 @@ mod shadow_dir_tests {
         // Exact 256 B multiple requires zero extra bytes.
         assert_eq!(card_srv_padded_plan_with(256, 256, true), Some((256, 0, 256)));
         assert_eq!(card_srv_padded_plan_with(512, 512, true), Some((512, 0, 512)));
-    }
-
-    #[test]
-    fn shadow_immutable_gen_hit_and_invalidation_on_remap_and_uav_write() {
-        use crate::shadow::{IMMUTABLE_GEN_SEQ, IMMUTABLE_UPLOADED_BIT, parse_shadow_immutable_gen};
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-        assert!(!parse_shadow_immutable_gen(None));
-        assert!(!parse_shadow_immutable_gen(Some("0")));
-        assert!(parse_shadow_immutable_gen(Some("1")));
-        assert!(parse_shadow_immutable_gen(Some("true")));
-
-        // Verify pure generation bit & taint semantics without requiring D3D12.
-        let gen_atom = AtomicU64::new(0);
-        let watch_ep = AtomicU64::new(0);
-        let tainted = AtomicBool::new(false);
-        let base_ep = 42u64;
-
-        let stamp = IMMUTABLE_UPLOADED_BIT | (IMMUTABLE_GEN_SEQ.fetch_add(1, Ordering::Relaxed) & !IMMUTABLE_UPLOADED_BIT).max(1);
-        watch_ep.store(base_ep, Ordering::Release);
-        gen_atom.store(stamp, Ordering::Release);
-        assert_ne!(gen_atom.load(Ordering::Acquire) & IMMUTABLE_UPLOADED_BIT, 0);
-        assert_eq!(watch_ep.load(Ordering::Acquire), base_ep);
-
-        // Simulated remap / write-watch epoch bump invalidates immediately.
-        let remapped_ep = base_ep + 1;
-        assert_ne!(watch_ep.load(Ordering::Acquire), remapped_ep);
-        let prev = gen_atom.swap(0, Ordering::AcqRel);
-        assert_ne!(prev & IMMUTABLE_UPLOADED_BIT, 0);
-        assert_eq!(gen_atom.load(Ordering::Acquire) & IMMUTABLE_UPLOADED_BIT, 0);
-
-        // Re-promote after clean re-upload, then taint on UAV/shader write.
-        gen_atom.store(stamp + 1, Ordering::Release);
-        tainted.store(true, Ordering::Release);
-        gen_atom.store(0, Ordering::Release);
-        assert!(tainted.load(Ordering::Acquire));
-        assert_eq!(gen_atom.load(Ordering::Acquire), 0);
     }
 }

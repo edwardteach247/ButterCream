@@ -922,11 +922,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MDEI_PASS_BOUNDARY",
     "LARP_DESC_PATCHER_SKIP_CPU_MIRROR",
     "LARP_REBAR_DESC_RING",
-    "LARP_REBAR_DYNAMIC_RINGS",
-    "LARP_SHADOW_IMMUTABLE_GEN",
     "LARP_P78_RETAINED_SOA",
-    "LARP_RT_O1_BLAS_TABLE",
-    "LARP_RT_BATCH_LOOPS",
     "LARP_RENDER_GATED_PACER",
     "LARP_WAITABLE_TEARING",
     "LARP_REFLEX_MIN_QUEUE_TIME",
@@ -935,9 +931,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RECORDER_CAP_LIFT",
     "LARP_GPU_DECOMP",
     "LARP_IORING_V3",
-    // V7 Stroke 5 (HA-PF1 / HA-PF2) zero-cache runtime-only env vars.
+    // V7 Stroke 5 (HA-PF1) zero-cache runtime-only env var.
     "LARP_ENCODE_PLACEMENT",
-    "LARP_ALLOC_RESET_BELOW_NORMAL",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
