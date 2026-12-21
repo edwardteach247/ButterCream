@@ -2451,7 +2451,7 @@ fn skipped_by_filter(hash: &str) -> bool {
         return false;
     }
     const GROUPS: &[(&str, &[&str])] = &[
-        ("g1", &["27eda70a9b51b1b7", "fd46520032208bed", "488b12f581b37bfc", "2809db6c31de483d", "8dd8d739047fe557"]),
+        ("g1", &["27eda70a9b51b1b7", "fd46520032208bed", "488b12f581b37bfc", "2809db6c31de483d"]),
         ("g2", &["96ccb14ef981fd85"]),
         ("dof", &["456f02b52910aabc", "e732a8b4bea4c0dd"]),
         ("g3_ped", &["5bd95fdec765c0d6", "f841ad74ec6e7367"]),
@@ -3403,7 +3403,7 @@ const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     0x5772_4872_8544_d74b, // volumetric fog upsample A (volumetric_fog_upsample.hlsli, W9B-4)
     0x6697_dff1_5287_e544, // volumetric froxel march A (volumetric_froxel_march.hlsli, W9B-5; W10B-1: skipped by default; LARP_SKIP_FROXEL_16=0 to A/B)
     0x7188_3e40_620a_567a, // RT reflections temporal reprojection (W9B-4)
-    0x8dd8_d739_047f_e557, // wave-coalesced atomic compute
+    // 0x8dd8_d739_047f_e557 retired: corrupted RT shader bins (water glints & dim reflections); native Rule::ConsoleBranches is clean
     0xa25e_d0e3_d4d5_21ba, // compute
     0xb8f3_f797_9d6b_bc50, // CS_WriteRasterClassificationResults (W9B-3)
     0xdf11_dcd0_12cd_7382, // TAA resolve (W9B-4)
@@ -4335,7 +4335,6 @@ mod tests {
             "2620618869072a85.compute.hlsl",
             "2809db6c31de483d.compute.hlsl",
             "71883e40620a567a.compute.hlsl",
-            "8dd8d739047fe557.compute.hlsl",
         ];
 
         let mut offenders = Vec::new();
