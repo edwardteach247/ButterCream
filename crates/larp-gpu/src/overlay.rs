@@ -2657,31 +2657,35 @@ mod copy {
                         list.CopyBufferRegion(&card_slot.resource, 0, &upload_slot.resource, 0, need);
                         if let Some((back, state)) = back_state {
                             let plan = post_copy_barrier_plan(*state, will_draw_back);
+                            // V7-E2: buffer transition uses Enhanced Barrier (interop-safe);
+                            // swapchain `back` stays legacy until `host.rs` converts it.
+                            crate::barriers::transition_buffer_enhanced(
+                                list,
+                                &card_slot.resource,
+                                crate::barriers::SYNC_COPY,
+                                crate::barriers::SYNC_PIXEL_SHADING,
+                                crate::barriers::ACCESS_COPY_DEST,
+                                crate::barriers::ACCESS_SHADER_RESOURCE,
+                            );
                             if plan.fold_back_to_rt {
-                                list.ResourceBarrier(&[
-                                    crate::host::transition(
-                                        &card_slot.resource,
-                                        D3D12_RESOURCE_STATE_COPY_DEST,
-                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                    ),
-                                    crate::host::transition(back, *state, D3D12_RESOURCE_STATE_RENDER_TARGET),
-                                ]);
-                                *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                            } else {
                                 list.ResourceBarrier(&[crate::host::transition(
-                                    &card_slot.resource,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
-                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                    back,
+                                    *state,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET,
                                 )]);
+                                *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
                             }
                         } else if will_draw_back {
                             needs_psr_barrier = true;
                         } else {
-                            list.ResourceBarrier(&[crate::host::transition(
+                            crate::barriers::transition_buffer_enhanced(
+                                list,
                                 &card_slot.resource,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                            )]);
+                                crate::barriers::SYNC_COPY,
+                                crate::barriers::SYNC_PIXEL_SHADING,
+                                crate::barriers::ACCESS_COPY_DEST,
+                                crate::barriers::ACCESS_SHADER_RESOURCE,
+                            );
                         }
                     }
                     // Return upload slot to `pool` now; the `Held` clone below keeps it alive for this

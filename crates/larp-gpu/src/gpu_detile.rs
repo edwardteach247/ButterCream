@@ -721,8 +721,15 @@ pub(crate) unsafe fn record_dispatches(
     }
     unsafe {
         if scratch_state != D3D12_RESOURCE_STATE_COMMON && scratch_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
-            let to_uav = crate::host::transition(scratch, scratch_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            list.ResourceBarrier(&[to_uav]);
+            let (before_sync, before_access, _) = crate::barriers::state_to_barrier_sync_access_layout(scratch_state);
+            crate::barriers::transition_buffer_enhanced(
+                list,
+                scratch,
+                before_sync,
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                before_access,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
         }
         let scratch_gpu = scratch.GetGPUVirtualAddress();
         // Track which compute PSO is bound (`0` = none, `1` = single-job, `2` = batched)
@@ -755,12 +762,14 @@ pub(crate) unsafe fn record_dispatches(
                 }
             }
         }
-        let to_copy_src = crate::host::transition(
+        crate::barriers::transition_buffer_enhanced(
+            list,
             scratch,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            crate::barriers::SYNC_COMPUTE_SHADING,
+            crate::barriers::SYNC_COPY,
+            crate::barriers::ACCESS_UNORDERED_ACCESS,
+            crate::barriers::ACCESS_COPY_SOURCE,
         );
-        list.ResourceBarrier(&[to_copy_src]);
     }
     Some(offsets)
 }
