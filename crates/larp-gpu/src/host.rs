@@ -35664,9 +35664,9 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
             );
             #[cfg(feature = "diagnostics")]
             if i < noted
-                && let Some(notes) = notes.as_ref()
+                && let Some(cold) = cold_notes.as_ref()
             {
-                for note in notes.iter().take(400) {
+                for note in cold.notes.iter().take(400) {
                     say!("{what}, submission {}, list {n} command: {}", f.number, note.0.chars().take(6000).collect::<String>());
                 }
             }

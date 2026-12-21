@@ -17402,6 +17402,7 @@ impl State {
         let mirror_epoch = dirty_ring.epoch();
         let mut made_inline_all = fixed_list.is_none();
         let mut made_dirty = false;
+        #[cfg_attr(feature = "diagnostics", allow(unused_mut))]
         let mut tp_idx = 0usize;
         // Hoist `roots`, `table_slots`, `persistent`, `strip_packed`, `dirty_ring`,
         // and `mirror_epoch` across the common all-standing fast loop (100% safe Rust
