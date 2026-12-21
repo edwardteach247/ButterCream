@@ -16315,21 +16315,84 @@ impl State {
         let Some(ring) = crate::legacy::mesh_expand::ring() else {
             return false;
         };
+        let ran = list.with_mesh_epoch(ring.half_bytes, |epoch| {
+            self.sent.begin(true);
+            crate::legacy::mesh_expand::dispatch_expanded_mesh_with_epoch(
+                list,
+                pipe,
+                epoch,
+                group_count_x,
+                |list| self.bind_expanded_cs_stage(list, p),
+            )
+        });
+        // Compute root state was clobbered by `pipe.cs_root`; force next compute dispatch
+        // to re-bind its root signature and root arguments.
+        self.host_roots[1] = 0;
+        self.sent.begin(true);
+        ran
+    }
+
+    /// Cold indirect Tier-B `ExpandedCs` dispatch (`GH #36`): clamps a single indirect
+    /// `[gx, gy, gz]` mesh record (+ optional `count_buf`) against the active ping-pong
+    /// ring half capacity, binds graphics state via `prepare_with_pipeline`, then runs
+    /// `ExecuteIndirect(DISPATCH)` -> `cs_to_vs_barrier` -> `ExecuteIndirect(DRAW)`.
+    #[cold]
+    #[inline(never)]
+    fn dispatch_expanded_mesh_indirect_cold(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        pipe: &crate::legacy::ExpandedMeshPipe,
+        src_args: (&ID3D12Resource, u64),
+        count_arg: Option<(&ID3D12Resource, u64)>,
+        stride: u32,
+    ) -> bool {
+        let Some(ring) = crate::legacy::mesh_expand::ring() else {
+            return false;
+        };
+        self.invalidate_last_draw();
+        if !self.prepare_with_pipeline(list, p, false) {
+            return false;
+        }
+        crate::query::before_draw(list);
+        let ran = list.with_mesh_epoch(ring.half_bytes, |epoch| {
+            self.sent.begin(true);
+            crate::legacy::mesh_expand::dispatch_expanded_mesh_indirect_with_epoch(
+                list,
+                pipe,
+                epoch,
+                src_args,
+                count_arg,
+                stride,
+                |list| self.bind_expanded_cs_stage(list, p),
+            )
+        });
+        self.host_pipeline = 0;
+        self.host_roots = [0, 0];
+        self.sent.begin(true);
+        self.bump_draw_state();
+        self.v2_bind.invalidate_topology();
+        if ran {
+            if pass_hoist_should_latch_drawn(
+                mdei_pass_hoist_mode(),
+                p.any_stores || p.any_uav_writes,
+            ) {
+                self.pass_has_drawn = true;
+            }
+            self.cull_chain_dispatched = false;
+            self.note_drawn();
+        }
+        ran
+    }
+
+    fn bind_expanded_cs_stage(&mut self, list: &HostList, p: &HostPipeline) -> bool {
         let Some(stage) = p.stages.first() else {
             return false;
         };
         let t = stage.translated();
         let plan = &stage.plan;
         let writes = t.stores;
-        let ran = list.with_mesh_epoch(ring.half_bytes, |epoch| {
-            self.sent.begin(true);
-            let ok = crate::legacy::mesh_expand::dispatch_expanded_mesh_with_epoch(
-                list,
-                pipe,
-                epoch,
-                group_count_x,
-                |list| {
-                    let mut bctx = BindCtx::new((bind_flags() & BIND_FLAG_PACKED_T252) != 0);
+        let mut bctx = BindCtx::new((bind_flags() & BIND_FLAG_PACKED_T252) != 0);
                     let list_view = if plan.lists {
                         let Some(bl) = self.resolve_bound_lists_cold(list) else {
                             return false;
@@ -16515,15 +16578,6 @@ impl State {
                         }
                     }
                     true
-                },
-            );
-            ok
-        });
-        // Compute root state was clobbered by `pipe.cs_root`; force next compute dispatch
-        // to re-bind its root signature and root arguments.
-        self.host_roots[1] = 0;
-        self.sent.begin(true);
-        ran
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -23131,18 +23185,47 @@ impl State {
                 }));
         let legacy_mesh_corner = matches!(kind, MESH | MESH_X)
             && matches!(p.mesh_exec, crate::legacy::MeshExec::CornerVs { .. });
-        if matches!(kind, MESH | MESH_X)
-            && matches!(p.mesh_exec, crate::legacy::MeshExec::ExpandedCs(_))
+        if let crate::legacy::MeshExec::ExpandedCs(ref pipe) = p.mesh_exec
+            && matches!(kind, MESH | MESH_X)
         {
+            if max == 1 {
+                self.flush_mdei(list);
+                let Some(args_res) = (unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }) else {
+                    why("legacy Tier-B ExpandedCs indirect: missing args resource");
+                    return IndirectOutcome::Dropped;
+                };
+                let cnt_res = counter_raw
+                    .as_ref()
+                    .and_then(|(raw, _)| unsafe { ID3D12Resource::from_raw_borrowed(raw) });
+                let cnt_arg = cnt_res
+                    .as_ref()
+                    .zip(counter_raw)
+                    .map(|(r, (_, off))| (*r, off));
+                let ran = self.dispatch_expanded_mesh_indirect_cold(
+                    list,
+                    p,
+                    pipe,
+                    (args_res, offset),
+                    cnt_arg,
+                    stride,
+                );
+                self.queried(list, ran);
+                if ran {
+                    return IndirectOutcome::Ran;
+                }
+                why("legacy Tier-B ExpandedCs indirect mesh dispatch failed");
+                return IndirectOutcome::Dropped;
+            }
             static WARNED: AtomicU64 = AtomicU64::new(0);
             let n = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 16 || n.is_power_of_two() {
                 tracing::warn!(
+                    max,
                     dropped_total = n,
-                    "legacy Tier-B ExpandedCs indirect mesh draw skipped (direct dispatch only)"
+                    "legacy Tier-B ExpandedCs multi-record indirect mesh draw skipped (max > 1)"
                 );
             }
-            why("legacy Tier-B ExpandedCs indirect mesh draw unsupported");
+            why("legacy Tier-B ExpandedCs multi-record indirect mesh draw unsupported");
             return IndirectOutcome::Dropped;
         }
         let needs_rewrite = expand_rects
