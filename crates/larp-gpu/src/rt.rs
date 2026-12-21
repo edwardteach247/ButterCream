@@ -1268,7 +1268,6 @@ fn take_transient_rt_io(
 
 /// Drains cached idle RT transient scratch & IO buffers, returning freed bytes.
 pub(crate) fn trim_pools() -> u64 {
-    bump_o1_blas_global_gen();
     wait_async_record_all();
     let (uav_items, uav_bytes) = {
         let mut pool = TRANSIENT_UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -4015,9 +4014,6 @@ fn drain_pending_omm_rebuilds(omm_enabled: bool) -> usize {
     for va in pending {
         invalidated += omm::invalidate_baked_for_vertex(va);
     }
-    if invalidated > 0 {
-        bump_o1_blas_global_gen();
-    }
     invalidated
 }
 
@@ -4039,12 +4035,8 @@ fn ended(at: u64, gone: Option<Structure>) {
         }
         None => (None, Vec::new()),
     };
-    let had_old_built = old_built.is_some();
     if let Some(old) = old_built {
         crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
-    }
-    if gone.is_some() || had_old_built {
-        bump_o1_blas_global_gen();
     }
     if !handles.is_empty() {
         let (now, stale): (Vec<u64>, Vec<u64>) = handles
@@ -6599,7 +6591,6 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         map
     });
     let built_caching = cache::built_cache_enabled();
-    let o1_blas_on = o1_blas_table_enabled();
     let omm_bake = omm::bake_enabled();
     let mut built_keyed: Vec<(u64, cache::Keyed, u64)> = Vec::new();
     let mut any_instances = false;
@@ -6681,68 +6672,27 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         } else {
             None
         };
-        let mut o1_hit = false;
-        let mut built_job = if o1_blas_on
-            && w[2] != 0
-            && prior_idx.is_none()
-            && !any_instances
-        {
-            o1_blas_lookup_live(
-                dest,
-                hdr_words,
-                omm_bake,
-                &mut last_committed,
-                &mut raw_geoms,
-                pre_geom_len,
-                &mut copies_buf,
-            )
-            .inspect(|_| {
-                o1_hit = true;
-            })
-        } else {
-            None
+        let (geom_src, pre_xf): (GeomSource<'_>, &[(u32, [u32; 12])]) = match pre_geom_len {
+            Some(gn) => (GeomSource::PreRead(&raw_geoms[..gn]), &key_xforms[..]),
+            None => (GeomSource::Unread(&mut raw_geoms), &[]),
         };
-        if built_job.is_none() {
-            let (geom_src, pre_xf): (GeomSource<'_>, &[(u32, [u32; 12])]) = match pre_geom_len {
-                Some(gn) => (GeomSource::PreRead(&raw_geoms[..gn]), &key_xforms[..]),
-                None => (GeomSource::Unread(&mut raw_geoms), &[]),
-            };
-            built_job = job_from_header_into(
-                dest,
-                hdr_words,
-                Some(&mut shadow_cache),
-                &mut dir_pin,
-                pin_on_miss,
-                true,
-                omm_bake,
-                p78_prof,
-                &mut last_committed,
-                geom_src,
-                pre_xf,
-                built_packed_ib.as_mut(),
-                &mut copies_buf,
-            );
-        }
-        if let Some(mut job) = built_job {
+        if let Some(mut job) = job_from_header_into(
+            dest,
+            hdr_words,
+            Some(&mut shadow_cache),
+            &mut dir_pin,
+            pin_on_miss,
+            true,
+            omm_bake,
+            p78_prof,
+            &mut last_committed,
+            geom_src,
+            pre_xf,
+            built_packed_ib.as_mut(),
+            &mut copies_buf,
+        ) {
             job.posts = posts;
-            if !o1_hit {
-                size_job(ready, &mut job);
-                if o1_blas_on
-                    && !job.top
-                    && !job.force_rebuild
-                    && job.decodes.is_empty()
-                    && (job.flags & 0x20 == 0 || pre_geom_len.is_none())
-                {
-                    o1_blas_store_live(
-                        dest,
-                        hdr_words,
-                        omm_bake,
-                        &raw_geoms,
-                        &job,
-                        &copies_buf,
-                    );
-                }
-            }
+            size_job(ready, &mut job);
             let has_prior_same_dest = prior_idx.is_some();
             let prior_job = prior_idx.map(|idx| &jobs[idx]);
             let plan = job.reservation_with_prior(prior_job, || standing.as_ref().and_then(|st| st.ready_source));
@@ -10430,539 +10380,6 @@ static P78_RT_PROF: P78RtProf = P78RtProf {
     wait_slow_ns: [const { AtomicU64::new(0) }; WAIT_KINDS],
 };
 
-// ---------------------------------------------------------------------------
-// `V7-E4`: O(1) Generation-Stamped BLAS Handle Table (`LARP_RT_O1_BLAS_TABLE=0|1`)
-// and GPU-Batched `loop1` / `loop5` Identical-PSO Dispatch Coalescer
-// (`LARP_RT_BATCH_LOOPS=0|1`). Both default `0` for clean Tier-1 A/B.
-
-static O1_BLAS_TABLE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static RT_BATCH_LOOPS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static ACTIVE_BUILD_B_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
-
-const O1_BLAS_SLOTS: usize = 4096;
-const O1_BLAS_MASK: usize = O1_BLAS_SLOTS - 1;
-static O1_BLAS_GLOBAL_GEN: AtomicU64 = AtomicU64::new(1);
-static O1_BLAS_SLOT_STAMPS: [AtomicU64; O1_BLAS_SLOTS] = [const { AtomicU64::new(0) }; O1_BLAS_SLOTS];
-static O1_BLAS_HITS: AtomicU64 = AtomicU64::new(0);
-static O1_BLAS_MISSES: AtomicU64 = AtomicU64::new(0);
-static O1_BLAS_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
-
-const RT_STAGE_LOOP1: u8 = 1;
-const RT_STAGE_LOOP5: u8 = 9;
-static RT_LOOP1_BATCHED: AtomicU64 = AtomicU64::new(0);
-static RT_LOOP5_BATCHED: AtomicU64 = AtomicU64::new(0);
-static RT_BARRIERS_ELIDED: AtomicU64 = AtomicU64::new(0);
-
-#[inline]
-fn parse_v7e4_opt_in(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-    })
-}
-
-#[cold]
-fn init_o1_blas_table_enabled() -> bool {
-    let on = parse_v7e4_opt_in(std::env::var("LARP_RT_O1_BLAS_TABLE").ok().as_deref());
-    O1_BLAS_TABLE_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-    if on {
-        tracing::info!("rt: O(1) generation-stamped BLAS handle table active (LARP_RT_O1_BLAS_TABLE=1)");
-    }
-    on
-}
-
-#[inline(always)]
-fn o1_blas_table_enabled() -> bool {
-    match O1_BLAS_TABLE_MODE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => init_o1_blas_table_enabled(),
-    }
-}
-
-#[cold]
-fn init_rt_batch_loops_enabled() -> bool {
-    let on = parse_v7e4_opt_in(std::env::var("LARP_RT_BATCH_LOOPS").ok().as_deref());
-    RT_BATCH_LOOPS_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-    if on {
-        tracing::info!("rt: GPU-batched loop1/loop5 identical-PSO dispatch coalescer active (LARP_RT_BATCH_LOOPS=1)");
-    }
-    on
-}
-
-#[inline(always)]
-fn rt_batch_loops_enabled() -> bool {
-    match RT_BATCH_LOOPS_MODE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => init_rt_batch_loops_enabled(),
-    }
-}
-
-/// C ABI bridge consumed by `apps/larp/src/p78_parallel.rs`.
-#[unsafe(no_mangle)]
-pub extern "C" fn larp_rt_batch_loops_enabled() -> u32 {
-    u32::from(rt_batch_loops_enabled())
-}
-
-/// C ABI bridge recording the active `build_b` sub-loop stage (`BB_L1`, `BB_L5`, etc.).
-#[unsafe(no_mangle)]
-pub extern "C" fn larp_rt_note_build_b_stage(stage: u8) {
-    ACTIVE_BUILD_B_STAGE.store(stage, Ordering::Relaxed);
-}
-
-#[inline]
-fn bump_o1_blas_global_gen() {
-    O1_BLAS_GLOBAL_GEN.fetch_add(1, Ordering::Release);
-}
-
-#[inline]
-fn o1_blas_slot(dest: u64, hdr_descs_va: u64) -> usize {
-    let mut h = dest ^ hdr_descs_va.rotate_left(17);
-    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^= h >> 32;
-    (h as usize) & O1_BLAS_MASK
-}
-
-#[inline]
-fn o1_blas_omm_flags_sig(dest: u64, geoms: &[(usize, u64, bool, u32)]) -> u64 {
-    let mut h = 0x517C_C1B7_2722_0A95u64;
-    for &(g, vb, _, _) in geoms {
-        let f = omm::hit_record_flags_for(dest, g as u32, vb);
-        let bits = (u64::from(f.flags0) << 32) | u64::from(f.flags1);
-        h = (h ^ ((g as u64) << 32) ^ vb ^ bits).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-    h
-}
-
-#[derive(Clone)]
-struct O1BlasShadowRef {
-    shadow: std::sync::Weak<crate::shadow::Shadow>,
-    at: u64,
-    len: u64,
-    only_held: bool,
-}
-
-#[derive(Clone)]
-struct O1BlasEntry {
-    global_gen: u64,
-    geom_gen: u64,
-    dest: u64,
-    header: [u32; 6],
-    raw_geoms: Vec<[u32; 14]>,
-    omm_enabled: bool,
-    omm_flags_sig: u64,
-    omm_geoms: Vec<(usize, u64, bool, u32)>,
-    geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
-    buf_bases: Vec<(u64, u64)>,
-    positions: Vec<(usize, (u64, u64), u32, u32)>,
-    transforms: Vec<(usize, u64, [u32; 12])>,
-    geom_sig: u64,
-    info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
-    flags: u32,
-    count: u32,
-    shadows: Vec<O1BlasShadowRef>,
-}
-
-/// Pure-Rust validation result for O(1) BLAS handle table lookups.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum O1BlasVerdict {
-    Hit,
-    Miss,
-    Invalidated,
-}
-
-#[inline]
-fn o1_blas_validate_entry(
-    entry_global_gen: u64,
-    cur_global_gen: u64,
-    entry_dest: u64,
-    dest: u64,
-    entry_hdr: [u32; 6],
-    hdr: [u32; 6],
-    entry_geoms: &[[u32; 14]],
-    cur_geoms: &[[u32; 14]],
-    entry_omm_on: bool,
-    cur_omm_on: bool,
-    entry_omm_sig: u64,
-    cur_omm_sig: u64,
-) -> O1BlasVerdict {
-    if entry_dest != dest {
-        return O1BlasVerdict::Miss;
-    }
-    if entry_global_gen != cur_global_gen
-        || entry_hdr != hdr
-        || entry_geoms != cur_geoms
-        || entry_omm_on != cur_omm_on
-        || entry_omm_sig != cur_omm_sig
-    {
-        return O1BlasVerdict::Invalidated;
-    }
-    O1BlasVerdict::Hit
-}
-
-struct O1BlasTable {
-    slots: Vec<Option<O1BlasEntry>>,
-    hits: u64,
-    misses: u64,
-    invalidations: u64,
-}
-
-impl Default for O1BlasTable {
-    fn default() -> Self {
-        Self {
-            slots: vec![None; O1_BLAS_SLOTS],
-            hits: 0,
-            misses: 0,
-            invalidations: 0,
-        }
-    }
-}
-
-impl O1BlasTable {
-    fn lookup_raw<T>(
-        &mut self,
-        dest: u64,
-        hdr: [u32; 6],
-        cur_global_gen: u64,
-        cur_geoms: &[[u32; 14]],
-        cur_omm_on: bool,
-        cur_omm_sig: impl FnOnce(&O1BlasEntry) -> u64,
-        validate_extra: impl FnOnce(&O1BlasEntry) -> Option<T>,
-    ) -> (O1BlasVerdict, Option<(O1BlasEntry, T)>) {
-        let hdr_descs = u64::from(hdr[4]) | (u64::from(hdr[5]) << 32);
-        let idx = o1_blas_slot(dest, hdr_descs);
-        let Some(ref entry) = self.slots[idx] else {
-            self.misses += 1;
-            return (O1BlasVerdict::Miss, None);
-        };
-        let omm_sig = if cur_omm_on && entry.omm_enabled {
-            cur_omm_sig(entry)
-        } else {
-            0
-        };
-        let verdict = o1_blas_validate_entry(
-            entry.global_gen,
-            cur_global_gen,
-            entry.dest,
-            dest,
-            entry.header,
-            hdr,
-            &entry.raw_geoms,
-            cur_geoms,
-            entry.omm_enabled,
-            cur_omm_on,
-            entry.omm_flags_sig,
-            omm_sig,
-        );
-        match verdict {
-            O1BlasVerdict::Hit => {
-                if let Some(extra) = validate_extra(entry) {
-                    self.hits += 1;
-                    (O1BlasVerdict::Hit, Some((entry.clone(), extra)))
-                } else {
-                    self.slots[idx] = None;
-                    self.invalidations += 1;
-                    (O1BlasVerdict::Invalidated, None)
-                }
-            }
-            O1BlasVerdict::Miss => {
-                self.misses += 1;
-                (O1BlasVerdict::Miss, None)
-            }
-            O1BlasVerdict::Invalidated => {
-                self.slots[idx] = None;
-                self.invalidations += 1;
-                (O1BlasVerdict::Invalidated, None)
-            }
-        }
-    }
-
-    fn store(&mut self, entry: O1BlasEntry) {
-        let hdr_descs = u64::from(entry.header[4]) | (u64::from(entry.header[5]) << 32);
-        let idx = o1_blas_slot(entry.dest, hdr_descs);
-        O1_BLAS_SLOT_STAMPS[idx].store(entry.geom_gen, Ordering::Release);
-        self.slots[idx] = Some(entry);
-    }
-}
-
-thread_local! {
-    static O1_BLAS_TLS: std::cell::RefCell<O1BlasTable> =
-        std::cell::RefCell::new(O1BlasTable::default());
-}
-
-fn o1_blas_lookup_live(
-    dest: u64,
-    hdr: [u32; 6],
-    omm_bake: bool,
-    last_committed: &mut (u64, u64),
-    raw_geoms: &mut Vec<[u32; 14]>,
-    pre_geom_len: Option<usize>,
-    copies_out: &mut CopyBatch,
-) -> Option<Job> {
-    let h = header_words(hdr).ok()?;
-    if h.top || h.count == 0 {
-        return None;
-    }
-    let gn = match pre_geom_len {
-        Some(len) => len,
-        None => {
-            let n = committed_array_cap_cached(h.descs, h.count, 56, last_committed);
-            if n == 0 {
-                return None;
-            }
-            if raw_geoms.len() < n {
-                raw_geoms.resize(n, [0u32; 14]);
-            }
-            // SAFETY: initialized `[u32; 14]` buffer of `n * 56` bytes.
-            let bytes = unsafe {
-                std::slice::from_raw_parts_mut(raw_geoms.as_mut_ptr().cast::<u8>(), n * 56)
-            };
-            if h.descs == 0 || !crate::host::read_title_known(h.descs as *const u8, bytes) {
-                return None;
-            }
-            n
-        }
-    };
-    let cur_gen = O1_BLAS_GLOBAL_GEN.load(Ordering::Acquire);
-    let cur_slice = &raw_geoms[..gn];
-    let (verdict, hit) = O1_BLAS_TLS.with_borrow_mut(|tbl| {
-        tbl.lookup_raw(
-            dest,
-            hdr,
-            cur_gen,
-            cur_slice,
-            omm_bake,
-            |e| o1_blas_omm_flags_sig(dest, &e.omm_geoms),
-            |e| {
-                // Verify live transform bytes if any geometry references a transform VA.
-                for &(_, xform_va, ref cached_w) in &e.transforms {
-                    if read::<[u32; 12]>(xform_va)? != *cached_w {
-                        return None;
-                    }
-                }
-                // Upgrade all weak shadow references before mutating `copies_out`.
-                let mut upgraded = Vec::with_capacity(e.shadows.len());
-                for sref in &e.shadows {
-                    upgraded.push((sref.shadow.upgrade()?, sref.at, sref.len, sref.only_held));
-                }
-                Some(upgraded)
-            },
-        )
-    });
-    match verdict {
-        O1BlasVerdict::Hit => O1_BLAS_HITS.fetch_add(1, Ordering::Relaxed),
-        O1BlasVerdict::Miss => O1_BLAS_MISSES.fetch_add(1, Ordering::Relaxed),
-        O1BlasVerdict::Invalidated => O1_BLAS_INVALIDATIONS.fetch_add(1, Ordering::Relaxed),
-    };
-    let (entry, upgraded) = hit?;
-    for (shadow, at, len, only_held) in upgraded {
-        let held_idx = copies_out.intern(shadow);
-        copies_out.record(held_idx, only_held, at, len);
-    }
-    let mut geometries = OneOrMany::with_capacity(entry.geometries.len());
-    for g in entry.geometries {
-        geometries.push(g);
-    }
-    let mut buf_bases = OneOrMany::with_capacity(entry.buf_bases.len());
-    for b in entry.buf_bases {
-        buf_bases.push(b);
-    }
-    let mut positions = OneOrMany::with_capacity(entry.positions.len());
-    for p in entry.positions {
-        positions.push(p);
-    }
-    Some(Job {
-        dest,
-        top: false,
-        flags: entry.flags,
-        count: entry.count,
-        geometries,
-        buf_bases,
-        omm_geoms: entry.omm_geoms,
-        positions,
-        transforms: entry.transforms,
-        info: entry.info,
-        geom_sig: entry.geom_sig,
-        ..Default::default()
-    })
-}
-
-fn o1_blas_store_live(
-    dest: u64,
-    hdr: [u32; 6],
-    omm_bake: bool,
-    raw_geoms: &[[u32; 14]],
-    job: &Job,
-    copies: &CopyBatch,
-) {
-    let gn = job.geometries.len();
-    if gn == 0 || gn > raw_geoms.len() {
-        return;
-    }
-    let cur_gen = O1_BLAS_GLOBAL_GEN.load(Ordering::Acquire);
-    let mut shadows = Vec::with_capacity(copies.ranges.len() + copies.only_held.len());
-    for &(idx, at, len) in &copies.only_held {
-        shadows.push(O1BlasShadowRef {
-            shadow: Arc::downgrade(&copies.held[idx as usize]),
-            at,
-            len,
-            only_held: true,
-        });
-    }
-    for &(idx, at, len) in &copies.ranges {
-        shadows.push(O1BlasShadowRef {
-            shadow: Arc::downgrade(&copies.held[idx as usize]),
-            at,
-            len,
-            only_held: false,
-        });
-    }
-    let omm_flags_sig = if omm_bake {
-        o1_blas_omm_flags_sig(dest, &job.omm_geoms)
-    } else {
-        0
-    };
-    let entry = O1BlasEntry {
-        global_gen: cur_gen,
-        geom_gen: job.geom_sig ^ cur_gen,
-        dest,
-        header: hdr,
-        raw_geoms: raw_geoms[..gn].to_vec(),
-        omm_enabled: omm_bake,
-        omm_flags_sig,
-        omm_geoms: job.omm_geoms.clone(),
-        geometries: job.geometries.iter().copied().collect(),
-        buf_bases: job.buf_bases.iter().copied().collect(),
-        positions: job.positions.iter().copied().collect(),
-        transforms: job.transforms.clone(),
-        geom_sig: job.geom_sig,
-        info: job.info,
-        flags: job.flags,
-        count: job.count,
-        shadows,
-    };
-    O1_BLAS_TLS.with_borrow_mut(|tbl| tbl.store(entry));
-}
-
-fn o1_blas_telemetry() -> Option<String> {
-    if !o1_blas_table_enabled() {
-        return None;
-    }
-    let hits = O1_BLAS_HITS.load(Ordering::Relaxed);
-    let misses = O1_BLAS_MISSES.load(Ordering::Relaxed);
-    let inv = O1_BLAS_INVALIDATIONS.load(Ordering::Relaxed);
-    Some(format!("hits={hits} misses={misses} invalidations={inv}"))
-}
-
-// ---------------------------------------------------------------------------
-// `RtLoopDispatchBatcher` (`LARP_RT_BATCH_LOOPS=0|1`): coalesces consecutive
-// identical-PSO compute dispatches in `loop1` (decode/positions) and `loop5`
-// (triangles/instances), eliding redundant UAV barriers across non-overlapping
-// output byte ranges and emitting a single combined Enhanced barrier per phase.
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BatchedRange {
-    start: u64,
-    end: u64,
-}
-
-impl BatchedRange {
-    #[inline]
-    fn overlaps(self, other: Self) -> bool {
-        self.start < other.end && other.start < self.end
-    }
-}
-
-#[derive(Default)]
-struct RtLoopDispatchBatcher {
-    active_pso: u64,
-    in_phase: bool,
-    active_stage: u8,
-    phase_dispatches: u32,
-    written_ranges: Vec<BatchedRange>,
-    pub(crate) loop1_batched: u64,
-    pub(crate) loop5_batched: u64,
-    pub(crate) barriers_elided: u64,
-}
-
-impl RtLoopDispatchBatcher {
-    /// Records one compute dispatch with `pso_id` writing `[out_start, out_start + out_len)`.
-    /// Returns `true` if a UAV barrier is REQUIRED before executing this dispatch (due to
-    /// PSO switch or overlapping write hazard), or `false` if the dispatch safely coalesces
-    /// into the active identical-PSO phase with its barrier elided.
-    fn submit(&mut self, pso_id: u64, stage: u8, out_start: u64, out_len: u64) -> bool {
-        let range = BatchedRange {
-            start: out_start,
-            end: out_start.saturating_add(out_len.max(1)),
-        };
-        let overlap = self.written_ranges.iter().any(|r| r.overlaps(range));
-        let pso_switch = self.in_phase && self.active_pso != pso_id;
-        let need_barrier = !self.in_phase || pso_switch || overlap;
-        if need_barrier {
-            if self.in_phase {
-                self.flush();
-            }
-            self.active_pso = pso_id;
-            self.active_stage = stage;
-            self.in_phase = true;
-            self.phase_dispatches = 1;
-            self.written_ranges.clear();
-            self.written_ranges.push(range);
-        } else {
-            self.phase_dispatches = self.phase_dispatches.saturating_add(1);
-            self.barriers_elided = self.barriers_elided.saturating_add(1);
-            self.written_ranges.push(range);
-            match stage {
-                RT_STAGE_LOOP1 => self.loop1_batched = self.loop1_batched.saturating_add(1),
-                RT_STAGE_LOOP5 => self.loop5_batched = self.loop5_batched.saturating_add(1),
-                _ => {}
-            }
-        }
-        need_barrier
-    }
-
-    fn flush(&mut self) {
-        self.in_phase = false;
-        self.phase_dispatches = 0;
-        self.written_ranges.clear();
-    }
-
-    fn commit_counters(&mut self) {
-        if self.loop1_batched != 0 {
-            RT_LOOP1_BATCHED.fetch_add(self.loop1_batched, Ordering::Relaxed);
-            self.loop1_batched = 0;
-        }
-        if self.loop5_batched != 0 {
-            RT_LOOP5_BATCHED.fetch_add(self.loop5_batched, Ordering::Relaxed);
-            self.loop5_batched = 0;
-        }
-        if self.barriers_elided != 0 {
-            RT_BARRIERS_ELIDED.fetch_add(self.barriers_elided, Ordering::Relaxed);
-            self.barriers_elided = 0;
-        }
-    }
-}
-
-#[inline]
-fn rt_loop_stage_or(default_stage: u8) -> u8 {
-    let cur = ACTIVE_BUILD_B_STAGE.load(Ordering::Relaxed);
-    if cur == RT_STAGE_LOOP1 || cur == RT_STAGE_LOOP5 {
-        cur
-    } else {
-        default_stage
-    }
-}
-
-fn batch_loops_telemetry() -> Option<String> {
-    if !rt_batch_loops_enabled() {
-        return None;
-    }
-    let l1 = RT_LOOP1_BATCHED.load(Ordering::Relaxed);
-    let l5 = RT_LOOP5_BATCHED.load(Ordering::Relaxed);
-    let el = RT_BARRIERS_ELIDED.load(Ordering::Relaxed);
-    Some(format!("rt_loop1_batched={l1} rt_loop5_batched={l5} barriers_elided={el}"))
-}
-
 fn maybe_log_p78_rt_prof() {
     if !p78_prof_enabled() {
         return;
@@ -10971,12 +10388,6 @@ fn maybe_log_p78_rt_prof() {
     if bc == 0 || !bc.is_multiple_of(2400) {
         return;
     }
-    let o1_hits = O1_BLAS_HITS.load(Ordering::Relaxed);
-    let o1_misses = O1_BLAS_MISSES.load(Ordering::Relaxed);
-    let o1_inv = O1_BLAS_INVALIDATIONS.load(Ordering::Relaxed);
-    let l1_bat = RT_LOOP1_BATCHED.load(Ordering::Relaxed);
-    let l5_bat = RT_LOOP5_BATCHED.load(Ordering::Relaxed);
-    let b_elid = RT_BARRIERS_ELIDED.load(Ordering::Relaxed);
     let prep = P78_RT_PROF.built_prep_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let jfh = P78_RT_PROF.job_hdr_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let jfhc = P78_RT_PROF.job_hdr_calls.load(Ordering::Relaxed);
@@ -11020,8 +10431,6 @@ fn maybe_log_p78_rt_prof() {
         w_rehyd = format_args!("{}/{:.1}ms", w_c(WAIT_REHYD), w_ms(WAIT_REHYD)),
         w_copy = format_args!("{}/{:.1}ms", w_c(WAIT_COPY), w_ms(WAIT_COPY)),
         w_other = format_args!("{}/{:.1}ms", w_c(WAIT_OTHER), w_ms(WAIT_OTHER)),
-        o1_blas = format_args!("{o1_hits}/{o1_misses}/{o1_inv}"),
-        batch_loops = format_args!("l1={l1_bat} l5={l5_bat} elided={b_elid}"),
         "p78 rt breakdown (LARP_P78_PROFILE=1)"
     );
 }
@@ -12873,8 +12282,6 @@ fn record_jobs(
     };
     let mut offsets = sc.decode_offsets.iter().copied();
     let enhanced_io = enhanced_barriers();
-    let batch_loops_on = rt_batch_loops_enabled();
-    let mut loop_batcher = RtLoopDispatchBatcher::default();
     if decoded > 0
         && let Some((out, mut recycle, init_state)) = take_transient_rt_io(decoded, "ray tracing decoded inputs")
     {
@@ -13014,26 +12421,6 @@ fn record_jobs(
                         ready.decode.bind(l);
                         decode_bound = true;
                     }
-                    if batch_loops_on {
-                        let stage = rt_loop_stage_or(RT_STAGE_LOOP1);
-                        let out_len = decoded_indices(triangles);
-                        if loop_batcher.submit(0xDEC0_DE01, stage, base + at, out_len)
-                            && loop_batcher.phase_dispatches == 1
-                            && loop_batcher.barriers_elided > 0
-                        {
-                            // SAFETY: open list; overlapping output range inside decode loop.
-                            unsafe {
-                                rt_buffer_barriers(
-                                    l,
-                                    &[RawBufferBarrier::new(
-                                        &out,
-                                        [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
-                                        [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
-                                    )],
-                                );
-                            }
-                        }
-                    }
                     // SAFETY: an open list, live buffers (the copy is held by the list).
                     l.mark_gpu_work();
                     unsafe {
@@ -13071,26 +12458,6 @@ fn record_jobs(
                             bases.0 = base;
                         }
                         continue;
-                    }
-                    if batch_loops_on {
-                        let stage = rt_loop_stage_or(RT_STAGE_LOOP1);
-                        let out_len = u64::from(vertices) * 12;
-                        if loop_batcher.submit(0xF051_7102, stage, base + at, out_len)
-                            && loop_batcher.phase_dispatches == 1
-                            && loop_batcher.barriers_elided > 0
-                        {
-                            // SAFETY: open list; overlapping output range inside positions loop.
-                            unsafe {
-                                rt_buffer_barriers(
-                                    l,
-                                    &[RawBufferBarrier::new(
-                                        &out,
-                                        [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
-                                        [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
-                                    )],
-                                );
-                            }
-                        }
                     }
                     // SAFETY: an open list, live buffers (the copy is held by the list).
                     unsafe {
@@ -13550,13 +12917,7 @@ fn record_jobs(
             // batch (or if the same array range is rewritten in this call)
             // so distinct TLAS instance passes can overlap on the GPU.
             if let Some(ref arr) = array {
-                let need_barrier = if batch_loops_on {
-                    let stage = rt_loop_stage_or(RT_STAGE_LOOP5);
-                    loop_batcher.submit(0x1457_A005, stage, arr.at, u64::from(job.count) * 4)
-                } else {
-                    !pool_barriered || seen_arrays.contains(&arr.at)
-                };
-                if need_barrier {
+                if !pool_barriered || seen_arrays.contains(&arr.at) {
                     rt_buffer_barriers(
                         l,
                         &[RawBufferBarrier::new(
@@ -13598,10 +12959,6 @@ fn record_jobs(
         } else {
             D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
         };
-        if batch_loops_on {
-            loop_batcher.flush();
-            loop_batcher.commit_counters();
-        }
         if true {
             let pool_after_sync = rt_shading_sync(l.alloc_kind() == crate::allocators::COMPUTE, true);
             let total = sc.written.len() + usize::from(had_gpu_instances) + usize::from(need_pool_barrier);
@@ -15796,8 +15153,6 @@ fn write_copies(
     let multi = writes.len() > 1;
     let mut single_range: Option<Arc<Range>> = None;
     let mut held_ranges: Vec<Arc<Range>> = if multi { Vec::with_capacity(writes.len()) } else { Vec::new() };
-    let batch_loops_on = rt_batch_loops_enabled();
-    let mut loop_batcher = RtLoopDispatchBatcher::default();
     if let Some(mega) = &ready.mega {
         specs.clear();
         specs.reserve(writes.len() * 2);
@@ -15882,10 +15237,6 @@ fn write_copies(
             let job = &jobs[k];
             let geometries = job.geometries.len() as u32;
             let uav = copies.gpu + range.at;
-            if batch_loops_on {
-                let stage = rt_loop_stage_or(RT_STAGE_LOOP5);
-                let _ = loop_batcher.submit(0x721A_0005, stage, range.at, range.len);
-            }
             let mut first = 0u32;
             for (g, d) in job.geometries.iter().enumerate() {
                 let triangles = triangles_of(d);
@@ -15952,10 +15303,6 @@ fn write_copies(
             }
             total_triangles += u64::from(first);
         }
-    }
-    if batch_loops_on {
-        loop_batcher.flush();
-        loop_batcher.commit_counters();
     }
     if let Some(range) = single_range {
         l.hold(Box::new(range));
@@ -17738,12 +17085,6 @@ pub(crate) fn second() {
     refit_line();
     if let Some(msg) = scene_graph::p78_soa_telemetry() {
         tracing::info!("rt::p78_retained_soa: {msg}");
-    }
-    if let Some(msg) = o1_blas_telemetry() {
-        tracing::info!("rt::o1_blas_table: {msg}");
-    }
-    if let Some(msg) = batch_loops_telemetry() {
-        tracing::info!("rt::batch_loops: {msg}");
     }
     if omm::device_ok() && omm::linked() > 0 {
         static LAST_LINKED: AtomicU64 = AtomicU64::new(0);
@@ -19947,128 +19288,5 @@ mod live_parts_tests {
         let (clean, evicted) = prune_dirty_chunks(&chunks, &dirty);
         assert!(clean.contains_key(&1) && !clean.contains_key(&2));
         assert_eq!(evicted.len(), 1);
-    }
-
-    #[test]
-    fn v7e4_o1_blas_table_hit_miss_and_invalidation() {
-        use super::{
-            O1BlasEntry, O1BlasTable, O1BlasVerdict, parse_v7e4_opt_in,
-        };
-        use windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO;
-        assert!(!parse_v7e4_opt_in(None));
-        assert!(!parse_v7e4_opt_in(Some("0")));
-        assert!(parse_v7e4_opt_in(Some("1")));
-        let mut tbl = O1BlasTable::default();
-        let hdr = [1u32, 0x04, 1, 0, 0x5000, 0];
-        let mut geom = [0u32; 14];
-        geom[6] = 36; // index count
-        geom[7] = 24; // vertex count
-        geom[8] = 0x1000; // IB VA lo
-        geom[10] = 0x2000; // VB VA lo
-        // Miss on empty slot.
-        let (v0, _) = tbl.lookup_raw(0x9000, hdr, 1, &[geom], false, |_| 0, |_| Some(()));
-        assert_eq!(v0, O1BlasVerdict::Miss);
-        assert_eq!(tbl.misses, 1);
-
-        tbl.store(O1BlasEntry {
-            global_gen: 1,
-            geom_gen: 42,
-            dest: 0x9000,
-            header: hdr,
-            raw_geoms: vec![geom],
-            omm_enabled: true,
-            omm_flags_sig: 0xABCD,
-            omm_geoms: Vec::new(),
-            geometries: Vec::new(),
-            buf_bases: Vec::new(),
-            positions: Vec::new(),
-            transforms: Vec::new(),
-            geom_sig: 0x1111,
-            info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
-            flags: 0x04,
-            count: 1,
-            shadows: Vec::new(),
-        });
-        // Exact hit.
-        let (v1, h1) = tbl.lookup_raw(0x9000, hdr, 1, &[geom], true, |_| 0xABCD, |_| Some(()));
-        assert_eq!(v1, O1BlasVerdict::Hit);
-        assert!(h1.is_some());
-        assert_eq!(tbl.hits, 1);
-
-        // Invalidate on OMM flag change.
-        let (v2, _) = tbl.lookup_raw(0x9000, hdr, 1, &[geom], true, |_| 0xDEAD, |_| Some(()));
-        assert_eq!(v2, O1BlasVerdict::Invalidated);
-        assert_eq!(tbl.invalidations, 1);
-
-        // Re-populate and test VB VA, tri-count, header, and global-gen invalidation.
-        let repop = |tbl: &mut O1BlasTable| {
-            tbl.store(O1BlasEntry {
-                global_gen: 1,
-                geom_gen: 43,
-                dest: 0x9000,
-                header: hdr,
-                raw_geoms: vec![geom],
-                omm_enabled: false,
-                omm_flags_sig: 0,
-                omm_geoms: Vec::new(),
-                geometries: Vec::new(),
-                buf_bases: Vec::new(),
-                positions: Vec::new(),
-                transforms: Vec::new(),
-                geom_sig: 0x2222,
-                info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
-                flags: 0x04,
-                count: 1,
-                shadows: Vec::new(),
-            });
-        };
-        repop(&mut tbl);
-        let mut geom_vb = geom;
-        geom_vb[10] = 0x3000;
-        assert_eq!(
-            tbl.lookup_raw(0x9000, hdr, 1, &[geom_vb], false, |_| 0, |_| Some(())).0,
-            O1BlasVerdict::Invalidated
-        );
-        repop(&mut tbl);
-        let mut geom_tris = geom;
-        geom_tris[6] = 72;
-        assert_eq!(
-            tbl.lookup_raw(0x9000, hdr, 1, &[geom_tris], false, |_| 0, |_| Some(())).0,
-            O1BlasVerdict::Invalidated
-        );
-        repop(&mut tbl);
-        let mut hdr_chg = hdr;
-        hdr_chg[1] = 0x08;
-        assert_eq!(
-            tbl.lookup_raw(0x9000, hdr_chg, 1, &[geom], false, |_| 0, |_| Some(())).0,
-            O1BlasVerdict::Invalidated
-        );
-        repop(&mut tbl);
-        assert_eq!(
-            tbl.lookup_raw(0x9000, hdr, 2, &[geom], false, |_| 0, |_| Some(())).0,
-            O1BlasVerdict::Invalidated
-        );
-        assert_eq!(tbl.invalidations, 5);
-    }
-
-    #[test]
-    fn v7e4_rt_loop_batcher_coalesces_pso_and_detects_overlap() {
-        use super::{RT_STAGE_LOOP1, RT_STAGE_LOOP5, RtLoopDispatchBatcher};
-        let mut b = RtLoopDispatchBatcher::default();
-        // First dispatch in loop1 opens phase (barrier required).
-        assert!(b.submit(0xDEC0_DE01, RT_STAGE_LOOP1, 0, 256));
-        // Consecutive identical-PSO non-overlapping dispatches coalesce and elide barriers!
-        assert!(!b.submit(0xDEC0_DE01, RT_STAGE_LOOP1, 256, 256));
-        assert!(!b.submit(0xDEC0_DE01, RT_STAGE_LOOP1, 512, 128));
-        assert_eq!(b.loop1_batched, 2);
-        assert_eq!(b.barriers_elided, 2);
-        // Overlapping write range forces barrier flush & restarts phase!
-        assert!(b.submit(0xDEC0_DE01, RT_STAGE_LOOP1, 300, 64));
-        // PSO switch forces barrier flush into loop5.
-        assert!(b.submit(0x1457_A005, RT_STAGE_LOOP5, 1024, 64));
-        assert!(!b.submit(0x1457_A005, RT_STAGE_LOOP5, 1088, 64));
-        assert_eq!(b.loop5_batched, 1);
-        assert_eq!(b.barriers_elided, 3);
-        b.flush();
     }
 }

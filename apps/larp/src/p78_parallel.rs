@@ -3155,9 +3155,6 @@ pub(crate) fn build_b_prof_begin() {
     if !BUILD_B_PROF_HOOKED.load(Ordering::Relaxed) {
         return;
     }
-    if rt_batch_loops_enabled() {
-        unsafe { larp_rt_note_build_b_stage(BB_PRE) };
-    }
     let want_tsc = crate::subrender_lpt::p78_profile_enabled();
     BUILD_B_PROF_TLS.with(|cell| {
         if let Ok(mut st) = cell.try_borrow_mut() {
@@ -3176,9 +3173,6 @@ pub(crate) fn build_b_prof_begin() {
 pub(crate) extern "win64" fn build_b_prof_stage(next: u8) {
     if (next as usize) >= BB_STAGE_COUNT {
         return;
-    }
-    if rt_batch_loops_enabled() {
-        unsafe { larp_rt_note_build_b_stage(next) };
     }
     let want_tsc = crate::subrender_lpt::p78_profile_enabled();
     BUILD_B_PROF_TLS.with(|cell| {
@@ -3205,9 +3199,6 @@ pub(crate) extern "win64" fn build_b_prof_stage(next: u8) {
 pub(crate) fn build_b_prof_end() {
     if !BUILD_B_PROF_HOOKED.load(Ordering::Relaxed) {
         return;
-    }
-    if rt_batch_loops_enabled() {
-        unsafe { larp_rt_note_build_b_stage(u8::MAX) };
     }
     let want_tsc = crate::subrender_lpt::p78_profile_enabled();
     BUILD_B_PROF_TLS.with(|cell| {
@@ -3342,8 +3333,7 @@ fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
     let _ = unsafe { larp_recomp::rt_ring::install(blake3_hex, base) };
     let want_prof = cfg!(feature = "tracy") || crate::subrender_lpt::p78_profile_enabled();
     let want_upstream = upstream_soa_enabled() || p78_retained_soa_enabled() || soa_verify_enabled();
-    let want_batch_loops = rt_batch_loops_enabled();
-    if !want_prof && !want_upstream && !want_batch_loops {
+    if !want_prof && !want_upstream {
         return;
     }
     if recomp_active {
@@ -3440,8 +3430,6 @@ unsafe extern "C" {
         out_count: *mut u32,
         out_hash: *mut u64,
     );
-    fn larp_rt_batch_loops_enabled() -> u32;
-    fn larp_rt_note_build_b_stage(stage: u8);
 }
 
 const UPSTREAM_MUT_SPAWN: u32 = 0;
@@ -3503,7 +3491,6 @@ const _: () = assert!(std::mem::offset_of!(UpstreamFrustumState, max_dist) == 12
 static UPSTREAM_SOA_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static P78_RETAINED_SOA_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static SOA_VERIFY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static RT_BATCH_LOOPS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static UPSTREAM_VIEWPORTS: OnceLock<larp_game::hooks::Viewports> = OnceLock::new();
 static UPSTREAM_FRAME_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -3528,19 +3515,6 @@ fn p78_retained_soa_enabled() -> bool {
         _ => {
             let on = unsafe { larp_rt_p78_retained_soa_enabled() != 0 };
             P78_RETAINED_SOA_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-            on
-        }
-    }
-}
-
-#[inline]
-fn rt_batch_loops_enabled() -> bool {
-    match RT_BATCH_LOOPS_MODE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let on = unsafe { larp_rt_batch_loops_enabled() != 0 };
-            RT_BATCH_LOOPS_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             on
         }
     }

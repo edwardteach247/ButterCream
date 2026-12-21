@@ -1219,7 +1219,7 @@ public static class LarpWinShowBg {
             "CPU+GPU+Disk" { @("-start", "CPU", "-start", "GPU", "-start", "DiskIO", "-start", "FileIO", "-filemode") }
             default        {
                 if (Test-Path -LiteralPath $wprpPath) {
-                    @("-start", "${wprpPath}!ButterCreme.verbose")
+                    @("-start", "${wprpPath}!ButterCreme.verbose", "-filemode")
                 } else {
                     @("-start", "CPU", "-start", "GPU", "-filemode")
                 }
@@ -1420,7 +1420,7 @@ public static class LarpWinShowBg {
         } else {
             $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
             Write-Host "[buttercreme-profile] Waiting for world entry before attaching PIX Timing Capture (${durMs} ms)..." -ForegroundColor Cyan
-            if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
+            if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog -TimeoutSeconds 360)) {
                 throw "larp.exe did not enter world before PIX timing capture."
             }
             if ($tourMode) {

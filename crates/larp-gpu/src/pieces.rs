@@ -411,22 +411,11 @@ enum RingTickets {
     One(u64),
     Range(u64, u64),
     Many(Vec<u64>),
-    /// Dropped via RAII after the owning copy-queue fence lands.
-    RebarDyn(#[allow(dead_code)] crate::heapfeed::RebarDynHold),
 }
 
 impl RingHold {
     fn one(ticket: u64) -> Self {
         Self { tickets: RingTickets::One(ticket) }
-    }
-
-    fn rebar_dyn(hold: crate::heapfeed::RebarDynHold) -> Self {
-        Self { tickets: RingTickets::RebarDyn(hold) }
-    }
-
-    #[inline(always)]
-    fn is_rebar_dyn(&self) -> bool {
-        matches!(self.tickets, RingTickets::RebarDyn(_))
     }
 
     fn merge(&mut self, other: &mut Self) {
@@ -445,18 +434,12 @@ impl RingHold {
                     RingTickets::One(x) => vec![x],
                     RingTickets::Range(a, b) => (a..=b).collect(),
                     RingTickets::Many(v) => v,
-                    RingTickets::RebarDyn(_) => {
-                        unreachable!("RebarDyn holds are excluded from UPLOAD_RING coalescing")
-                    }
                 };
                 match r {
                     RingTickets::Empty => {}
                     RingTickets::One(x) => v.push(x),
                     RingTickets::Range(a, b) => v.extend(a..=b),
                     RingTickets::Many(v2) => v.extend(v2),
-                    RingTickets::RebarDyn(_) => {
-                        unreachable!("RebarDyn holds are never merged with UPLOAD_RING tickets")
-                    }
                 }
                 RingTickets::Many(v)
             }
@@ -467,7 +450,7 @@ impl RingHold {
 impl Drop for RingHold {
     fn drop(&mut self) {
         match &self.tickets {
-            RingTickets::Empty | RingTickets::RebarDyn(_) => {}
+            RingTickets::Empty => {}
             &RingTickets::One(t) => {
                 UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).release_ticket(t);
             }
@@ -1742,35 +1725,26 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
     }
     wait_for_room(len as u64);
     let align = if len >= 64 { 64 } else { 16 };
-    let (from_res, offset, data, upload_guard, ring_hold, used_rebar_dyn) =
-        if let Some((res, off, ptr, hold)) =
-            crate::heapfeed::try_alloc_rebar_dyn_held(len as u64, align)
-        {
-            (res, off, ptr, None, Some(Arc::new(RingHold::rebar_dyn(hold))), true)
-        } else {
-            let ring_cut = if (len as u64) <= OWN_UPLOAD {
-                // Align `>= 64 B` WC upload-ring cuts to 64 B so `larp_read_in_place_avx2_wide_start`
-                // takes its straight-line aligned WC store burst path without head alignment splits.
-                UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).try_cut_raii(len as u64, align)
-            } else {
-                None
+    let ring_cut = if (len as u64) <= OWN_UPLOAD {
+        // Align `>= 64 B` WC upload-ring cuts to 64 B so `larp_read_in_place_avx2_wide_start`
+        // takes its straight-line aligned WC store burst path without head alignment splits.
+        UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).try_cut_raii(len as u64, align)
+    } else {
+        None
+    };
+    let (from_res, offset, data, upload_guard, ring_hold) = match ring_cut {
+        Some((res, off, ptr, ticket)) => (res, off, ptr, None, Some(Arc::new(RingHold::one(ticket)))),
+        None => {
+            let Some((buffer, offset, data)) = upload(len as u64) else {
+                add(NO_UPLOAD, 1);
+                said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
+                release_room(len as u64);
+                return false;
             };
-            match ring_cut {
-                Some((res, off, ptr, ticket)) => {
-                    (res, off, ptr, None, Some(Arc::new(RingHold::one(ticket))), false)
-                }
-                None => {
-                    let Some((buffer, offset, data)) = upload(len as u64) else {
-                        add(NO_UPLOAD, 1);
-                        said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-                        release_room(len as u64);
-                        return false;
-                    };
-                    let res = buffer.resource().clone();
-                    (res, offset, data, Some(buffer), None, false)
-                }
-            }
-        };
+            let res = buffer.resource().clone();
+            (res, offset, data, Some(buffer), None)
+        }
+    };
     // SAFETY: the upload memory cut for these `len` bytes.
     // `system` lies inside the pager arena (verified in `made`), so try the
     // leaf AVX2 VEH-protected copy directly before falling back to `read_title`.
@@ -1783,13 +1757,6 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
             into.fill(0);
             add(UNREADABLE, 1);
             read_ok = false;
-        }
-    }
-    if used_rebar_dyn {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: flush WC write buffers before `CopyBufferRegion` executes on GPU.
-        unsafe {
-            std::arch::x86_64::_mm_sfence();
         }
     }
     // Lock order: `STATE.read()` -> `COPY_QUEUE.lock()`. Holding `STATE.read()`
@@ -1880,12 +1847,7 @@ fn merge_copy_runs(copies: &mut Vec<crate::host::CopyUp>) {
             };
             let mergeable_ring = match (&prev.ring_hold, &cur.ring_hold) {
                 (None, None) => true,
-                (Some(a), Some(b)) => {
-                    !a.is_rebar_dyn()
-                        && !b.is_rebar_dyn()
-                        && Arc::strong_count(a) == 1
-                        && Arc::strong_count(b) == 1
-                }
+                (Some(a), Some(b)) => Arc::strong_count(a) == 1 && Arc::strong_count(b) == 1,
                 _ => false,
             };
             same_guard
