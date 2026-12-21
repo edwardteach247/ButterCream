@@ -905,6 +905,15 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LEGACY_BARY",
     "LARP_SKIP_SHADOW_MESH",
     "LARP_NAN_SCRUB",
+    // V7 Stroke 3 (Wave 14C remaining + V7-A6) runtime-only env vars.
+    "LARP_RT_DROP_NEUTRAL_BUF",
+    "LARP_DLSS_FG_PRECREATE",
+    "LARP_WARM_RAM_GATE",
+    "LARP_ONEWRITER",
+    "LARP_INDIRECT_SINGLE_RECORD",
+    "LARP_DESC_HEAP_SHARDS",
+    "LARP_PATTERNS_HASH_WIDE",
+    "LNX_TEX_BLOCK_MB",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

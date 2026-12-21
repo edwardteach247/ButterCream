@@ -27941,17 +27941,10 @@ const RT_DROP_LIT_ENTRY: u32 = 10;
 /// Atomic bin counters, read-modify-write bitfields, and stride-3 packed hit records are
 /// intentionally excluded so shared/structured buffers are never corrupted.
 fn rt_drop_buffer_clear_bits(hash: &str, entry: u32) -> Option<u32> {
-    match (hash, entry) {
-        // `IrradianceCache_ShadowTrace_WithFar` (`shaders/replace/f607780aa8e502d0.compute.hlsl:283`):
-        // `RWBuffer` at table +0xC0 (`k = 6`) writes `1056964608u` (`0x3F000000` = `0.5f`) on miss,
-        // `0u` on hit.
-        ("f607780aa8e502d0", 6) => Some(0x3F00_0000),
-        // `LaserLightShadowRaytracing` (`shaders/replace/32ed072b9f845048.compute.hlsl:138-149`):
-        // `RWByteAddressBuffer` at table +0x40 (`k = 2`) writes `2139095039u` (`0x7F7FFFFF` =
-        // `FLT_MAX`) on miss, `t + 0.04f` on hit.
-        ("32ed072b9f845048", 2) => Some(0x7F7F_FFFF),
-        _ => None,
+    if !crate::rt::drop_neutral_buf_enabled() {
+        return None;
     }
+    crate::rt::drop_neutral_buf_clear_bits(hash, entry)
 }
 
 /// Computes a 4-byte-aligned `(FirstElement, NumElements)` range for a `DXGI_FORMAT_R32_UINT`

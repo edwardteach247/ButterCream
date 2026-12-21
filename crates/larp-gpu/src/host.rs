@@ -6542,6 +6542,11 @@ fn create() -> windows::core::Result<Host> {
                 && !on_wine()
                 && is_rdna2_device(crate::vendor::device()),
         );
+        larp_shader::emit::set_host_rdna4(
+            crate::vendor::vendor() == crate::vendor::AMD
+                && !on_wine()
+                && is_rdna4_device(crate::vendor::device()),
+        );
         // W2 / V3-6.3: publish NVIDIA Blackwell detection before shader translation
         // and initialize D3D12 Work Graphs 1.0 (+ Tier 1.1 Mesh Nodes) when supported.
         let chosen_name = CHOSEN_ADAPTER

@@ -22,6 +22,7 @@ const SCOPED_SOURCES: &[&str] = &[
     "emit/bitcode/mesh_fold.rs",
     "emit/bitcode/opt/mesh_fold_v2.rs",
     "emit/bitcode/pairs.rs",
+    "emit/bvh_lift.rs",
     "emit/exchanges.rs",
     "emit/intersect.rs",
     "emit/legacy/bary.rs",

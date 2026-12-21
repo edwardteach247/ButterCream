@@ -104,6 +104,7 @@ enum NanGuard {
     RawStore,
 }
 
+#[cfg(test)]
 fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
     legacy_product_for(m, block, a, b, fast, host_float_bits() & 2 != 0)
 }

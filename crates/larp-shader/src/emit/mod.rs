@@ -187,7 +187,7 @@ pub use lower::{
     host_work_graphs_tier, moves_user_data, nan_guard_on, packed_t252_enabled,
     pingpong_exchange_enabled, ps_keep_waterfall_enabled, raw_store_i16_enabled, root_views,
     rv_free_begin, rv_free_end, rv_note_lowered, set_host_amd, set_host_max_wave,
-    set_host_native_16bit, set_host_native16, set_host_nvidia, set_host_rdna2, set_host_rt_tier,
+    set_host_native_16bit, set_host_native16, set_host_nvidia, set_host_rdna2, set_host_rdna4, set_host_rt_tier,
     set_host_shader_model, set_host_ultra_gi_reflections, set_host_work_graphs_tier,
     set_ps_keep_waterfall_default, shader_specialize, take_list_reads, target_shader_model,
     user_data_dense, user_data_layout, user_data_layout_in, user_table_words, user_words_cap,
