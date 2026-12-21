@@ -181,6 +181,65 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
 /// and held by [`release_dynamic`] over its use of one.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// Number of cacheline-padded registry shards (`46-ravana` `85572445`).
+const DESC_HEAP_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct HeapRegistryShard(std::sync::RwLock<Vec<(u64, u64, usize, usize)>>);
+
+impl HeapRegistryShard {
+    const fn new() -> Self {
+        Self(std::sync::RwLock::new(Vec::new()))
+    }
+}
+
+/// Complete copies of [`SHADER_HEAPS`] across 16 cacheline-padded shards so
+/// concurrent readers (`release_dynamic`, `release_dynamic_batch`,
+/// `rebind_pending`, `slots_placed_in`, `remake_placed_in`) avoid bouncing a
+/// single `RwLock` line across cores. Writes update every shard sequentially
+/// under [`SHADER_HEAPS`] write serialization so `Heap::drop` still guarantees
+/// zero live readers hold a dropped heap pointer.
+static SHADER_HEAPS_SHARDS: [HeapRegistryShard; DESC_HEAP_SHARDS] =
+    [const { HeapRegistryShard::new() }; DESC_HEAP_SHARDS];
+
+/// Whether 16-shard cacheline-padded descriptor-heap registry reads are enabled
+/// (`LARP_DESC_HEAP_SHARDS`, default ON; `0`/`off`/`false`/`no` uses the single lock).
+fn desc_heap_shards_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_DESC_HEAP_SHARDS").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(
+            on,
+            shards = DESC_HEAP_SHARDS,
+            "descriptor: 16-shard cacheline-padded heap registry (LARP_DESC_HEAP_SHARDS)"
+        );
+        on
+    })
+}
+
+#[inline]
+fn thread_heap_shard() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % DESC_HEAP_SHARDS;
+    }
+    SHARD.with(|&s| s)
+}
+
+#[inline]
+fn read_shader_heaps() -> std::sync::RwLockReadGuard<'static, Vec<(u64, u64, usize, usize)>> {
+    if desc_heap_shards_enabled() {
+        SHADER_HEAPS_SHARDS[thread_heap_shard()]
+            .0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    } else {
+        SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 const SHADER_HEAPS_INLINE: usize = 8;
 
 /// Cache-line-aligned immutable snapshot of live shader-visible descriptor heaps
@@ -225,6 +284,10 @@ static SHADER_HEAPS_BOUNDS: ShaderHeapBounds = ShaderHeapBounds {
 fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize, usize)>)) {
     let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
     f(&mut heaps);
+    for shard in &SHADER_HEAPS_SHARDS {
+        let mut s = shard.0.write().unwrap_or_else(|e| e.into_inner());
+        s.clone_from(&heaps);
+    }
     let (mut lo, mut hi) = (u64::MAX, 0u64);
     let mut entries = [(0u64, 0u64, 0usize); SHADER_HEAPS_INLINE];
     let mut overflow = Vec::new();
@@ -725,7 +788,7 @@ pub(crate) fn remake(handle: u64, by: host::By) {
 /// `02-larpcity #6873`). The registry pins their record storage through the
 /// stripe-protected make.
 pub(crate) fn rebind_pending(fresh: &mut host::Refreshes) {
-    let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let live = read_shader_heaps();
     for &(_, _, at, _) in live.iter() {
         // SAFETY: dropping a registered heap takes the write lock first.
         let heap = unsafe { &*(at as *const Heap) };
@@ -739,7 +802,7 @@ pub(crate) fn rebind_pending(fresh: &mut host::Refreshes) {
 /// one of `heaps` (replaced layouts of the alias pool, `02-larpcity #6070`)
 /// which their records no longer name.
 pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
-    let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let live = read_shader_heaps();
     let mut slots = Vec::new();
     for &(start, _, at, _) in live.iter() {
         // SAFETY: registered heaps are live (removed when dropped under the lock).
@@ -760,7 +823,7 @@ pub(crate) fn remake_placed_in(
     heaps: &[usize],
     fresh: &mut host::Refreshes,
 ) -> Vec<usize> {
-    let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let live = read_shader_heaps();
     let mut let_go = vec![0; heaps.len()];
     for &(at, index) in slots {
         if !live.iter().any(|h| h.2 == at) {
@@ -811,7 +874,7 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 /// Gives back dynamic slots of the host heap behind the title heap with
 /// monotonic identity `key`, if that heap still exists.
 pub(crate) fn release_dynamic(key: usize, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = read_shader_heaps();
     if let Some(&(_, _, heap, _)) = heaps.iter().find(|&&(_, _, _, k)| k == key)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
@@ -826,7 +889,7 @@ pub(crate) fn release_dynamic_batch(items: &[(usize, u32, u32)]) {
     if items.is_empty() {
         return;
     }
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = read_shader_heaps();
     let mut cached_key = 0usize;
     let mut cached_host: Option<&host::HostHeap> = None;
     let mut batch = [(0u32, 0u32); 32];
@@ -1402,11 +1465,138 @@ impl ViewIndex {
     }
 }
 
+/// Odd mixed multipliers for the 4-lane wide placed-view pattern hash
+/// (`46-ravana` `b14062c7`, breaking the serial multiply chain of `KeyHasher`).
+const WIDE_LANE_KEYS: [u64; 4] = [
+    0x9E37_79B9_7F4A_7C15,
+    0xC2B2_AE3D_27D4_EB4F,
+    0x1656_67B1_9E37_79F9,
+    0x85EB_CA77_C2B2_AE63,
+];
+
+/// Whether 4-lane wide view hashing is enabled (`LARP_PATTERNS_HASH_WIDE`,
+/// default ON; `0`/`off`/`false`/`no` falls back to sequential `KeyHasher`).
+#[inline(always)]
+fn patterns_hash_wide_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = !std::env::var("LARP_PATTERNS_HASH_WIDE").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(
+            on,
+            "descriptor: 4-lane wide placed-view pattern hash (LARP_PATTERNS_HASH_WIDE)"
+        );
+        STATE.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    init()
+}
+
+/// Hashes a placed view's description words 64 bits at a time across 4
+/// independent multiply lanes (`46-ravana` `b14062c7`), reducing the ~30-step
+/// serial dependency chain down to 4 short parallel chains.
+#[inline]
+fn wide_placed_hash(unordered: bool, res: &[u32; 14], view_words: &[u32; 16]) -> u64 {
+    let mut lanes = [u64::from(unordered), 1, 2, 3];
+    let mut idx = 0usize;
+    for pair in res.chunks_exact(2).chain(view_words.chunks_exact(2)) {
+        let lane = idx & 3;
+        let words = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
+        lanes[lane] = (lanes[lane] ^ words).wrapping_mul(WIDE_LANE_KEYS[lane]);
+        idx += 1;
+    }
+    let [a, b, c, d] = lanes;
+    let mut hash = a ^ b.rotate_left(17) ^ c.rotate_left(31) ^ d.rotate_left(47);
+    hash = (hash ^ (hash >> 32)).wrapping_mul(WIDE_LANE_KEYS[0]);
+    hash ^ (hash >> 29)
+}
+
+#[derive(Clone, Copy)]
+struct WideKeyHasher {
+    lanes: [u64; 4],
+    idx: usize,
+}
+
+impl Default for WideKeyHasher {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            lanes: [0, 1, 2, 3],
+            idx: 0,
+        }
+    }
+}
+
+impl std::hash::Hasher for WideKeyHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let [a, b, c, d] = self.lanes;
+        let mut hash = a ^ b.rotate_left(17) ^ c.rotate_left(31) ^ d.rotate_left(47);
+        hash = (hash ^ (hash >> 32)).wrapping_mul(WIDE_LANE_KEYS[0]);
+        hash ^ (hash >> 29)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.write_u64(u64::from_ne_bytes(chunk.try_into().unwrap()));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.write_u64(tail);
+        }
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, x: u64) {
+        let lane = self.idx & 3;
+        self.lanes[lane] = (self.lanes[lane] ^ x).wrapping_mul(WIDE_LANE_KEYS[lane]);
+        self.idx = self.idx.wrapping_add(1);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, x: u32) {
+        self.write_u64(u64::from(x));
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, x: u8) {
+        self.write_u64(u64::from(x));
+    }
+}
+
 #[inline]
 fn view_hash(view: &View) -> u64 {
-    let mut hasher = crate::descriptor::stage::KeyHasher::default();
-    std::hash::Hash::hash(view, &mut hasher);
-    std::hash::Hasher::finish(&hasher)
+    if patterns_hash_wide_enabled() {
+        if let View::Placed(unordered, res, words) = view {
+            return wide_placed_hash(*unordered, res, words);
+        }
+        let mut hasher = WideKeyHasher::default();
+        std::hash::Hash::hash(view, &mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    } else {
+        let mut hasher = crate::descriptor::stage::KeyHasher::default();
+        std::hash::Hash::hash(view, &mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    }
 }
 
 /// Entries per [`ViewList`] page (`W6A-20`, adapted from `05-larp-dilih` `2409bb1`,
@@ -6029,5 +6219,45 @@ mod null_view_tests {
             view_pages_read((VIEW_SEQLOCK_MAX_PAGES * VIEW_SEQLOCK_PAGE_SIZE) as u32, 1),
             None
         );
+    }
+
+    #[test]
+    fn wide_placed_hash_is_deterministic_and_avalanche_sensitive() {
+        let res = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+        let words = [10u32, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
+        let base = wide_placed_hash(false, &res, &words);
+        assert_eq!(base, wide_placed_hash(false, &res, &words));
+        assert_ne!(base, wide_placed_hash(true, &res, &words));
+        for i in 0..res.len() {
+            let mut m = res;
+            m[i] ^= 1;
+            assert_ne!(base, wide_placed_hash(false, &m, &words), "res[{i}]");
+        }
+        for i in 0..words.len() {
+            let mut m = words;
+            m[i] ^= 1;
+            assert_ne!(base, wide_placed_hash(false, &res, &m), "words[{i}]");
+        }
+        // `view_hash` agrees with `wide_placed_hash` when wide mode is active.
+        if patterns_hash_wide_enabled() {
+            assert_eq!(view_hash(&View::Placed(false, res, words)), base);
+        }
+    }
+
+    #[test]
+    fn sharded_heap_registry_stays_synced_across_16_shards() {
+        assert_eq!(std::mem::align_of::<HeapRegistryShard>(), 64);
+        assert_eq!(SHADER_HEAPS_SHARDS.len(), DESC_HEAP_SHARDS);
+        let marker = (0xDEAD_BEEF_0000u64, 0xDEAD_BEEF_1000u64, 0usize, 0x7FFF_FFFF_FFFF_0001usize);
+        shader_heaps_change(|v| v.push(marker));
+        for (i, shard) in SHADER_HEAPS_SHARDS.iter().enumerate() {
+            let guard = shard.0.read().unwrap();
+            assert!(guard.contains(&marker), "shard {i} missing added heap");
+        }
+        shader_heaps_change(|v| v.retain(|&x| x != marker));
+        for (i, shard) in SHADER_HEAPS_SHARDS.iter().enumerate() {
+            let guard = shard.0.read().unwrap();
+            assert!(!guard.contains(&marker), "shard {i} retained removed heap");
+        }
     }
 }

@@ -87,6 +87,14 @@ static const uint SPLIT = 8;
 #ifndef DIAG_STATS
 #define DIAG_STATS 0
 #endif
+#ifndef SINGLE_RECORD
+#define SINGLE_RECORD 0
+#endif
+#if SINGLE_RECORD
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint gi = 0u;
+#else
 groupshared uint costs[64];
 groupshared uint fits[64];
 #if FITS
@@ -98,6 +106,7 @@ groupshared uint all_asked;
 #endif
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+#endif
     uint eff_count = records;
     // Bit 3: the check of one dispatch record executed as made (one group,
     // diagnostics): budget word 7 counts a record that asks more than
@@ -164,6 +173,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
+#if !SINGLE_RECORD
     if (gi == 0) {
 #if FITS
         group_all_fit = 0;
@@ -173,6 +183,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         all_asked = 0;
 #endif
     }
+#endif
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances. Total draw work stays
         // bounded by 2^26 (obsolete 2^23 single-instance vertex cap removed).
@@ -229,6 +240,39 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
+#if SINGLE_RECORD
+    // A count buffer can suppress even the only record (`02-larpcity #514`).
+    if (!active) {
+        return;
+    }
+    bool over = false;
+    if (cost != 0u) {
+        uint before;
+        InterlockedOr(budget[0], 0u, before);
+        if (before < BUDGET && cost <= 0x00100000u) {
+            InterlockedAdd(budget[0], cost, before);
+            over = before >= BUDGET || cost > BUDGET - before;
+        } else {
+            while (before < BUDGET) {
+                uint next = (BUDGET - before <= cost) ? BUDGET : (before + cost);
+                uint prev;
+                InterlockedCompareExchange(budget[0], before, next, prev);
+                if (prev == before) {
+                    break;
+                }
+                before = prev;
+            }
+            over = before >= BUDGET || cost > BUDGET - before;
+        }
+    }
+#if DIAG_STATS
+    if (rkind > 2) {
+        uint was;
+        InterlockedMax(budget[1], asked, was);
+        InterlockedAdd(budget[2], min(asked, 1u << 24), was);
+    }
+#endif
+#else
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
 #if DIAG_STATS
@@ -332,6 +376,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 #else
     bool over = fits[gi] == 0u;
 #endif
+#endif
 #if DIAG_STATS
     {
         // Diagnostics, budget words 5 and 6: the records whose counts
@@ -399,6 +444,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 struct Clamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    single: Option<ID3D12PipelineState>,
+}
+
+#[inline]
+fn select_pipeline<T>(records: u32, general: T, single: Option<T>) -> T {
+    if records == 1 {
+        single.unwrap_or(general)
+    } else {
+        general
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -452,7 +507,34 @@ fn clamp_fits_enabled() -> bool {
     })
 }
 
-fn compile_source(source: &str, fits: bool, diag_stats: bool) -> Result<ID3DBlob, (windows::core::Error, Option<String>)> {
+/// Default ON (`LARP_INDIRECT_SINGLE_RECORD=0` disables): specializes
+/// `records == 1` indirect clamps with `[numthreads(1, 1, 1)]` to drop
+/// groupshared reduction and both group barriers (`02-larpcity #514`).
+fn single_record_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_bool_default_on(std::env::var("LARP_INDIRECT_SINGLE_RECORD").ok().as_deref());
+        tracing::info!(
+            on,
+            "indirect: single-record [numthreads(1,1,1)] clamp PSO (LARP_INDIRECT_SINGLE_RECORD)"
+        );
+        on
+    })
+}
+
+#[inline]
+fn parse_bool_default_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+fn compile_source(
+    source: &str,
+    fits: bool,
+    diag_stats: bool,
+    single_record: bool,
+) -> Result<ID3DBlob, (windows::core::Error, Option<String>)> {
     let max_mesh_str = std::ffi::CString::new(format!(
         "{}u",
         crate::hostcaps::max_1d_dispatch_mesh_size().max(PART)
@@ -466,6 +548,10 @@ fn compile_source(source: &str, fits: bool, diag_stats: bool) -> Result<ID3DBlob
         D3D_SHADER_MACRO {
             Name: s!("DIAG_STATS"),
             Definition: if diag_stats { s!("1") } else { s!("0") },
+        },
+        D3D_SHADER_MACRO {
+            Name: s!("SINGLE_RECORD"),
+            Definition: if single_record { s!("1") } else { s!("0") },
         },
         D3D_SHADER_MACRO {
             Name: s!("MAX_MESH_1D"),
@@ -505,32 +591,58 @@ fn compile_source(source: &str, fits: bool, diag_stats: bool) -> Result<ID3DBlob
     code.ok_or_else(|| (windows::core::Error::empty(), None))
 }
 
-/// The clamp compiled from `source`.
-fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let code = match compile_source(source, clamp_fits_enabled(), cfg!(feature = "diagnostics")) {
+fn compile_pso(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    source: &str,
+    single_record: bool,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let code = match compile_source(source, clamp_fits_enabled(), cfg!(feature = "diagnostics"), single_record) {
         Ok(c) => c,
         Err((e, text)) => {
             if let Some(text) = text {
-                tracing::warn!("argument clamp: its shader did not compile: {text}");
+                tracing::warn!(
+                    single_record,
+                    "argument clamp: its shader did not compile: {text}"
+                );
             }
             return Err(e);
         }
     };
-    let root = root_signature(device)?;
     // SAFETY: the blob's own bytes.
     unsafe {
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
             CS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
             },
             ..Default::default()
-        })?;
-        Ok(Clamp { root, pso })
+        })
     }
+}
+
+/// The clamp compiled from `source`.
+fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let root = root_signature(device)?;
+    let pso = compile_pso(device, &root, source, false)?;
+    let single = if single_record_enabled() {
+        match compile_pso(device, &root, source, true) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "argument clamp: single-record PSO unavailable, falling back to general clamp PSO (said once)"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Ok(Clamp { root, pso, single })
 }
 
 /// Constants b0 (seven words), SRVs t0..t1, and UAVs u0..u1.
@@ -1308,7 +1420,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     unsafe {
         let l = &list.list;
         l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
+        l.SetPipelineState(select_pipeline(1, &c.pso, c.single.as_ref()));
         l.SetComputeRootUnorderedAccessView(4, budget);
         l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, src_gpu);
@@ -1529,10 +1641,10 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             }
             if !bound {
                 l.SetComputeRootSignature(&c.root);
-                l.SetPipelineState(&c.pso);
                 l.SetComputeRootUnorderedAccessView(4, budget);
                 bound = true;
             }
+            l.SetPipelineState(select_pipeline(records, &c.pso, c.single.as_ref()));
             l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
@@ -4109,7 +4221,7 @@ mod tests {
     #[test]
     fn indirect_clamp_source_compiles_with_rect_expand() {
         for (fits, diag) in [(true, false), (true, true), (false, false), (false, true)] {
-            match compile_source(SOURCE, fits, diag) {
+            match compile_source(SOURCE, fits, diag, false) {
                 Ok(code) => assert!(unsafe { code.GetBufferSize() } > 0),
                 Err((e, msg)) => panic!("indirect SOURCE failed (fits={fits}, diag={diag}): {e} {msg:?}"),
             }
@@ -4599,5 +4711,30 @@ mod tests {
             PassGatherClampCheck { how: RECT_EXPAND_INDEXED, budget_gpu: 0, ..good_clamp }.validate(),
             Ok(64)
         );
+    }
+
+    #[test]
+    fn single_record_selector_and_shader_compile() {
+        for records in [0, 1, 2, 64, 65, u32::MAX] {
+            assert_eq!(
+                super::select_pipeline(records, 0u32, Some(1u32)),
+                u32::from(records == 1)
+            );
+            assert_eq!(super::select_pipeline(records, 0u32, None), 0u32);
+        }
+        assert!(super::parse_bool_default_on(None));
+        assert!(super::parse_bool_default_on(Some("1")));
+        assert!(!super::parse_bool_default_on(Some("0")));
+        assert!(!super::parse_bool_default_on(Some("off")));
+        for fits in [false, true] {
+            for diag in [false, true] {
+                for single in [false, true] {
+                    super::compile_source(super::SOURCE, fits, diag, single)
+                        .unwrap_or_else(|(e, msg)| {
+                            panic!("clamp compile failed (fits={fits} diag={diag} single={single}): {e}: {msg:?}")
+                        });
+                }
+            }
+        }
     }
 }
