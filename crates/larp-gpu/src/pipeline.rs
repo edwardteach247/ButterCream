@@ -81,6 +81,9 @@ pub(crate) struct Shader {
     lists_unpacked: OnceLock<Option<Translated>>,
     /// Unpacked lean quad-mask pixel variant (`26-mandy`).
     quad_lean_unpacked: OnceLock<Option<Translated>>,
+    /// Single-pass `MeshCorner` `vs_6_6` translation + `vertices_per_group` (`V7-L1`,
+    /// populated strictly on legacy GPUs lacking mesh shaders; `None` if Tier-B needed).
+    pub(crate) legacy_corner: OnceLock<Option<(Translated, u32)>>,
     /// Cached `hpairs::program_packs_outputs` result for vertex/mesh stages.
     packs_outputs: OnceLock<bool>,
     /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
@@ -333,6 +336,7 @@ fn shader_hashed_backed(
                 quad_unpacked: OnceLock::new(),
                 lists_unpacked: OnceLock::new(),
                 quad_lean_unpacked: OnceLock::new(),
+                legacy_corner: OnceLock::new(),
                 packs_outputs: OnceLock::new(),
                 cull: crate::cullfirst::of_container(stage, bytes),
                 composite,
@@ -501,6 +505,7 @@ impl Shader {
             quad_unpacked: OnceLock::new(),
             lists_unpacked: OnceLock::new(),
             quad_lean_unpacked: OnceLock::new(),
+            legacy_corner: OnceLock::new(),
             packs_outputs: OnceLock::new(),
             cull: self.cull,
             composite: self.composite,
@@ -800,6 +805,68 @@ impl Shader {
         })
     }
 
+    /// Single-pass `MeshCorner` `vs_6_6` translation for legacy GPUs lacking mesh
+    /// shaders (`V7-L1`, `NM-2a`). Cached once per console mesh shader so root signatures,
+    /// `Stage` binding plans, and graphics PSOs use the lowered VS's exact `user_data` and
+    /// root descriptors with zero binding-parity mismatches. Returns `None` when the shader
+    /// requires Tier-B `MeshExpand` compute fallback.
+    pub(crate) fn legacy_corner(&self) -> Option<(&Translated, u32)> {
+        if self.stage != "mesh" {
+            return None;
+        }
+        self.legacy_corner
+            .get_or_init(|| {
+                let container = self.container.get(crate::memman::Kind::Container);
+                if container.is_empty()
+                    || !larp_shader::emit::legacy::is_corner_eligible_container(&container)
+                {
+                    return None;
+                }
+                let zone = larp_tracy::zone!("shader translation (legacy corner)", "{}", self.hash);
+                let res = larp_shader::emit::legacy::translate_corner_mesh(&container);
+                drop(zone);
+                match res {
+                    Ok(corner) => {
+                        let used = parse_native_programs(&container)
+                            .ok()
+                            .and_then(|progs| {
+                                progs
+                                    .into_iter()
+                                    .find(|p| p.stage == larp_shader::HwStage::Ms)
+                                    .map(|p| p.used)
+                            })
+                            .unwrap_or_default();
+                        let mut t = Translated {
+                            host: corner.vertex,
+                            dxil: crate::memman::Spillable::empty(),
+                            used,
+                            stores: false,
+                            stores_by_address: false,
+                            stores_images: false,
+                            threads: None,
+                            replaced: false,
+                            link_mesh: false,
+                            reload: None,
+                            store_provenance: None,
+                            plan: OnceLock::new(),
+                        };
+                        t.seal_dxil(None);
+                        Some((t, corner.vertices_per_group))
+                    }
+                    Err(why) => {
+                        tracing::debug!(
+                            hash = %self.hash,
+                            reason = %why,
+                            "MeshCorner rejected shader; falling back to Tier-B MeshExpand"
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
+            .map(|(t, v)| (t, *v))
+    }
+
     /// Unpromoted (`with_lists`) translation when a promoted multi-stage root
     /// signature exceeds 64 DWORDs (`Whiskey` lean fallback).
     pub(crate) fn lists_translated(&self) -> Option<&Translated> {
@@ -1085,6 +1152,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         quad_unpacked: OnceLock::new(),
         lists_unpacked: OnceLock::new(),
         quad_lean_unpacked: OnceLock::new(),
+        legacy_corner: OnceLock::new(),
         packs_outputs: OnceLock::new(),
         cull: first.cull,
         composite: first.composite,

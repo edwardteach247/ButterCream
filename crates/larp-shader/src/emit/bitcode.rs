@@ -3105,12 +3105,17 @@ impl Module {
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
-        for b in layout.iter().map(|&b| &self.blocks[b]) {
+        for &cur_blk in &layout {
+            let b = &self.blocks[cur_blk];
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
                 let rel = |v: V| {
                     let a = abs(v);
-                    assert!(a < inst_id, "forward reference outside a phi");
+                    assert!(
+                        a < inst_id,
+                        "forward reference outside a phi: blk={cur_blk} inst={i} op={:?} ref={v:?} abs={a} inst_id={inst_id}",
+                        inst.op
+                    );
                     u64::from(inst_id - a)
                 };
                 match &inst.op {

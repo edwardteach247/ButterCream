@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Upper bound (1 MiB) on symbolic byte offsets and per-group lane footprints
 /// so 32-bit address addition cannot wrap modulo `2^32`.
+#[cfg(test)]
 pub(crate) const MAX_LDS_OFFSET: u64 = 1 << 20;
 
 /// DXIL `dx.op.barrier` mode flags.
@@ -53,6 +54,7 @@ static STAT_BDD_NODES: AtomicU64 = AtomicU64::new(0);
 static STAT_BDD_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static STAT_BDD_SIMPLIFIED: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct LdsOptStats {
     pub barriers_dropped: u64,
@@ -108,7 +110,6 @@ enum RarState {
     },
     /// Saw `B_anchor -> [>=1 LDS load] -> B_mid(mid_mode)` at body index `mid_pos`.
     AfterMid {
-        anchor_mode: u32,
         mid_mode: u32,
         mid_pos: usize,
         saw_lds_load: bool,
@@ -212,7 +213,6 @@ impl RarBarrierTracker {
                 saw_lds_load: true,
             } if (mode & BARRIER_GROUP_AND_TGSM) != 0 && (anchor_mode & mode) == mode => {
                 RarState::AfterMid {
-                    anchor_mode,
                     mid_mode: mode,
                     mid_pos: body_pos,
                     saw_lds_load: false,
@@ -268,6 +268,7 @@ impl RarBarrierTracker {
 // 2. Static LDS Disjointness & Lane-Privacy Proofs (NO `LDS_WRITE_ONLY_OK`!)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LdsAccessKind {
     Read,
@@ -275,6 +276,7 @@ pub(crate) enum LdsAccessKind {
     Rmw,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LdsAddr {
     /// Base LDS global symbol ID (distinguishes disjoint arrays).
@@ -287,6 +289,7 @@ pub(crate) struct LdsAddr {
     pub tid_stride: u64,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LdsAccess {
     pub kind: LdsAccessKind,
@@ -296,6 +299,7 @@ pub(crate) struct LdsAccess {
     pub uniform_data: bool,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LdsSafety {
     ReadOnly,
@@ -306,6 +310,7 @@ pub(crate) enum LdsSafety {
 
 /// Conservative byte-range overlap check matching `88-victory-low-end`'s
 /// alignment-aware enclosing-dword rule.
+#[cfg(test)]
 pub(crate) fn ranges_may_overlap(off_a: u64, w_a: u64, off_b: u64, w_b: u64, align4: bool) -> bool {
     let range_for = |off: u64, w: u64, peer_w: u64| -> (u64, u64) {
         if w >= 4 {
@@ -330,6 +335,7 @@ pub(crate) fn ranges_may_overlap(off_a: u64, w_a: u64, off_b: u64, w_b: u64, ali
 /// Proves whether a set of LDS accesses inside a single region/loop is safe
 /// without inter-half barriers. **Refuses ALL unresolved writes and atomics**
 /// (strictly no `LDS_WRITE_ONLY_OK` shortcut).
+#[cfg(test)]
 pub(crate) fn prove_lds_safety(accesses: &[LdsAccess], group_threads: u64, has_cycle: bool) -> LdsSafety {
     if accesses.is_empty() {
         return LdsSafety::ReadOnly;

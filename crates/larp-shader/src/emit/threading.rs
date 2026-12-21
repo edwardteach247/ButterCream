@@ -4,7 +4,6 @@
 use crate::gfx10::{Fields, Operand, Valu};
 use crate::ir::{Exit, Program, Reg, Value};
 use crate::structure::{Atom, Bool, Bools, LaneExit, Structured};
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 fn plain(v: &Valu) -> bool {
@@ -139,11 +138,20 @@ pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize,
 
 /// What `when` comes to with the comparisons that `known` tells (by the mask each writes),
 /// tested the earliest first whatever the order of the table (`09-darner 6b94e895`, `W12D-8`).
-/// The first test it does not tell stops the proof.
+/// The first test it does not tell stops the proof, as does a copy of the table grown past
+/// its room (`47-clancy d0cf712`, `W14D-3`). The table is copied without its memo only once
+/// a test is told.
 fn decided(bools: &Bools, when: Bool, known: impl Fn(Value) -> Option<bool>) -> Option<bool> {
-    let (mut bools, mut cond) = (Cow::Borrowed(bools), when);
-    while let Some(first @ Atom::Lane(id)) = bools.support(cond).first().copied() {
-        cond = bools.to_mut().with(cond, first, known(id)?);
+    let (mut own, mut cond) = (None::<Bools>, when);
+    while let Some(first @ Atom::Lane(id)) =
+        own.as_ref().unwrap_or(bools).support(cond).first().copied()
+    {
+        let yes = known(id)?;
+        let b = own.get_or_insert_with(|| bools.same_nodes());
+        cond = b.with(cond, first, yes);
+        if b.overflowed() {
+            return None;
+        }
     }
     match cond {
         Bool::TRUE => Some(true),
