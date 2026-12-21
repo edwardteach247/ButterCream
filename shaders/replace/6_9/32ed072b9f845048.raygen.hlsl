@@ -110,7 +110,7 @@ void comp_main()
         float _253 = 0.0f;
         float3 _1orig = float3(_146, _147, _148);
         float3 _1dir = float3(_205, _206, _207);
-        if (!isnan(_157) && (0.0f <= _157) && all(isfinite(_1orig)) && all(isfinite(_1dir)))
+        if (!isnan(_157) && (0.0f <= _157) && all((asuint(_1orig) & 0x7f800000u) != 0x7f800000u) && all((asuint(_1dir) & 0x7f800000u) != 0x7f800000u))
         {
             RayDesc _1ident = {_1orig, 0.0f, _1dir, min(_157, 3.402823466e+38f)};
             // Site 1 (console entry 0x170): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xd5.

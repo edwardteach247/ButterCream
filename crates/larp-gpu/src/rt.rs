@@ -341,8 +341,11 @@ fn parse_hw_rt_env() -> Option<bool> {
     })
 }
 
-/// Whether empty-TLAS fallback is enabled when RT is off (`14-minixs ccf6498`:
-/// default OFF on native Windows AMD to avoid 0x887A0006 hangs, ON elsewhere).
+/// Whether empty-TLAS fallback is enabled when RT is off (`14-minixs ccf6498`,
+/// `V7-A6` `#24` RX 6000 RT-off stability A/B):
+/// - Default OFF on native Windows AMD to avoid `0x887A0006` hangs.
+/// - Default ON on NVIDIA, Intel, and Wine/RADV.
+/// - `LARP_EMPTY_TLAS_FALLBACK=1` forces ON for RX 6000 A/B testing; `=0` forces OFF.
 pub(crate) fn empty_tlas_fallback_enabled_for(asked: Option<bool>, is_amd: bool, on_wine: bool) -> bool {
     asked.unwrap_or(!(is_amd && !on_wine))
 }
@@ -355,6 +358,49 @@ pub(crate) fn parse_empty_tlas_fallback_env() -> Option<bool> {
             _ => None,
         }
     })
+}
+
+/// Whether neutral initialization of verified dropped-RT buffer UAVs is enabled
+/// (`V7-A6` `#24`, `LARP_RT_DROP_NEUTRAL_BUF`, default ON when RT is off; `=0` disables).
+pub(crate) fn drop_neutral_buf_enabled_for(asked: Option<bool>, rt_off: bool) -> bool {
+    rt_off && asked.unwrap_or(true)
+}
+
+pub(crate) fn parse_drop_neutral_buf_env() -> Option<bool> {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_RT_DROP_NEUTRAL_BUF").ok().and_then(|v| {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" | "yes" => Some(true),
+                "0" | "off" | "false" | "no" => Some(false),
+                _ => None,
+            }
+        })
+    })
+}
+
+/// Single-source-of-truth runtime gate for `draw.rs` dropped-RT neutral buffer clears.
+/// Note: `draw.rs` is outside branch `v7/s3-w14d-hlsl-v7a6`'s ownership — wire
+/// `draw.rs:13972` / `:27691` to call this helper and [`drop_neutral_buf_clear_bits`]
+/// during integration merge.
+#[allow(dead_code)]
+pub(crate) fn drop_neutral_buf_enabled() -> bool {
+    drop_neutral_buf_enabled_for(parse_drop_neutral_buf_env(), hw_rt_expected_off())
+}
+
+/// Verified ray-miss scalar clear values for the 4 buffer-only dropped RT dispatches
+/// (`V7-A6` `#24`, `LARP_RT_DROP_NEUTRAL_BUF`):
+/// - `f607780aa8e502d0` (`IrradianceCache_ShadowTrace_WithFar`, `k=6`): `0x3F00_0000` (`0.5f` miss).
+/// - `32ed072b9f845048` (`LaserLightShadowRaytracing`, `k=2`): `0x7F7F_FFFF` (`FLT_MAX` miss).
+/// - `0873f80dd84a3c5c` (`RaytraceShadows_Mixed`): read-modify-write bitfield (`_464`, L261/541/602) — excluded.
+/// - `f22a76fcb967ee59` (`ScreenProbes_TraceRays_*`): stride-3 hit records + `InterlockedAdd` counter — excluded.
+#[allow(dead_code)]
+pub(crate) fn drop_neutral_buf_clear_bits(hash: &str, entry: u32) -> Option<u32> {
+    match (hash, entry) {
+        ("f607780aa8e502d0", 6) => Some(0x3F00_0000),
+        ("32ed072b9f845048", 2) => Some(0x7F7F_FFFF),
+        _ => None,
+    }
 }
 
 fn query_dxr_tier(device: &ID3D12Device) -> i32 {
@@ -19194,10 +19240,30 @@ mod live_parts_tests {
         assert!(empty_tlas_fallback_enabled_for(None, true, true));
         assert!(empty_tlas_fallback_enabled_for(None, false, false));
         assert!(empty_tlas_fallback_enabled_for(None, false, true));
-        // Explicit env overrides always win.
+        // Explicit env overrides always win (RX 6000 RT-off stability A/B).
         assert!(empty_tlas_fallback_enabled_for(Some(true), true, false));
         assert!(!empty_tlas_fallback_enabled_for(Some(false), false, false));
         assert!(!empty_tlas_fallback_enabled_for(Some(false), true, true));
+    }
+
+    #[test]
+    fn drop_neutral_buf_policy_and_four_dispatch_audit() {
+        use crate::rt::{drop_neutral_buf_clear_bits, drop_neutral_buf_enabled_for};
+        // Default ON only when RT is off; `=0` disables; never runs when RT is on.
+        assert!(drop_neutral_buf_enabled_for(None, true));
+        assert!(!drop_neutral_buf_enabled_for(None, false));
+        assert!(!drop_neutral_buf_enabled_for(Some(false), true));
+        assert!(drop_neutral_buf_enabled_for(Some(true), true));
+        assert!(!drop_neutral_buf_enabled_for(Some(true), false));
+        // Verified miss scalars (`f607780d` k=6, `32ed072b` k=2); RMW/atomic/packed excluded.
+        assert_eq!(drop_neutral_buf_clear_bits("f607780aa8e502d0", 6), Some(0x3F00_0000));
+        assert_eq!(drop_neutral_buf_clear_bits("f607780aa8e502d0", 5), None);
+        assert_eq!(drop_neutral_buf_clear_bits("32ed072b9f845048", 2), Some(0x7F7F_FFFF));
+        assert_eq!(drop_neutral_buf_clear_bits("32ed072b9f845048", 0), None);
+        assert_eq!(drop_neutral_buf_clear_bits("0873f80dd84a3c5c", 0), None);
+        assert_eq!(drop_neutral_buf_clear_bits("0873f80dd84a3c5c", 8), None);
+        assert_eq!(drop_neutral_buf_clear_bits("f22a76fcb967ee59", 0), None);
+        assert_eq!(drop_neutral_buf_clear_bits("f22a76fcb967ee59", 8), None);
     }
 
     #[test]

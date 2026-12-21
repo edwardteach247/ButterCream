@@ -9857,7 +9857,7 @@ void comp_main()
                         if (!_603)
                         {
                             float _18816 = asfloat(_18704);
-                            { float4 _out0 = float4(_18816, asfloat(_18705), asfloat(_18706), _18816); heap_RWTexture2D_float4(min(tl_97_384, NULL_SLOT))[uint2(_18708, _18710)] = select(isfinite(_out0), _out0, float4(0.0f, 0.0f, 0.0f, 0.0f)); }
+                            { float4 _out0 = float4(_18816, asfloat(_18705), asfloat(_18706), _18816); heap_RWTexture2D_float4(min(tl_97_384, NULL_SLOT))[uint2(_18708, _18710)] = select((asuint(_out0) & 0x7f800000u) != 0x7f800000u, _out0, float4(0.0f, 0.0f, 0.0f, 0.0f)); }
                         }
                     }
                     else
