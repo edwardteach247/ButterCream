@@ -62,6 +62,7 @@ pub struct TimerHandle {
 
 impl TimerHandle {
     /// Marks the scheduled task cancelled; it will be discarded without firing again.
+    #[cfg(test)]
     pub fn cancel(&self) {
         self.cancelled.store(true, AtomOrd::Release);
     }

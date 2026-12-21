@@ -4039,8 +4039,12 @@ fn ended(at: u64, gone: Option<Structure>) {
         }
         None => (None, Vec::new()),
     };
+    let had_old_built = old_built.is_some();
     if let Some(old) = old_built {
         crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
+    }
+    if gone.is_some() || had_old_built {
+        bump_o1_blas_global_gen();
     }
     if !handles.is_empty() {
         let (now, stale): (Vec<u64>, Vec<u64>) = handles
@@ -4112,7 +4116,6 @@ pub(crate) fn released(at: usize, len: usize) {
     if made().is_none() || len == 0 {
         return;
     }
-    bump_o1_blas_global_gen();
     let from = at as u64;
     let to = from.saturating_add(len as u64);
     if !try_defer_released_range(from, to) {
@@ -5252,7 +5255,6 @@ pub(crate) fn freed(at: u64) -> bool {
     if at == 0 || made().is_none() {
         return true;
     }
-    bump_o1_blas_global_gen();
     // The title's arena first: its entries take a lock of the title's.
     if crate::bvh::arena_place(at).is_some_and(|handed| handed != 0) {
         if !try_defer_free_at(at) {

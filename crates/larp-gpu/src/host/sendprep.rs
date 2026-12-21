@@ -631,12 +631,14 @@ impl<T> SpscSubmitRing<T> {
         }
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn capacity(&self) -> usize {
         self.cap
     }
 
     /// Approximate queue depth safe for concurrent observation (`0..=capacity()`).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn len(&self) -> usize {
         // Load `head` before `tail` so `tail.wrapping_sub(head)` never underflows.
@@ -645,11 +647,13 @@ impl<T> SpscSubmitRing<T> {
         tail.wrapping_sub(head).min(self.cap)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_full(&self) -> bool {
         self.len() == self.cap

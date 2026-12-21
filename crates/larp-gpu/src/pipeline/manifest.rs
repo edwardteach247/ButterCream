@@ -935,6 +935,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RECORDER_CAP_LIFT",
     "LARP_GPU_DECOMP",
     "LARP_IORING_V3",
+    // V7 Stroke 5 (HA-PF1 / HA-PF2) zero-cache runtime-only env vars.
+    "LARP_ENCODE_PLACEMENT",
+    "LARP_ALLOC_RESET_BELOW_NORMAL",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

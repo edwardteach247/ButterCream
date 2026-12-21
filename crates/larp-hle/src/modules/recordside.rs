@@ -263,6 +263,21 @@ pub(super) fn title_class(start: usize, parameter: usize) -> Class {
     }
 }
 
+fn encode_placement_class() -> Class {
+    static CLASS: OnceLock<Class> = OnceLock::new();
+    *CLASS.get_or_init(|| {
+        match std::env::var("LARP_ENCODE_PLACEMENT")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("recorder") => Class::Recorder,
+            Some("helper") => Class::Helper,
+            _ => Class::Other,
+        }
+    })
+}
+
 fn classify_frame_thread_name(name: Option<&str>) -> Class {
     match name {
         Some("larp-relay") => Class::Relay,
@@ -270,6 +285,7 @@ fn classify_frame_thread_name(name: Option<&str>) -> Class {
         // and `larp-copy-stream` (streaming); accept `larp-copy-submit` as an alias as well.
         Some("larp-copy-submit" | "larp-copy-frame" | "larp-rt-record") => Class::Submit,
         Some(name) if name.starts_with("larp-land-") => Class::Lander,
+        Some(name) if name.starts_with("larp-encode-") => encode_placement_class(),
         Some(
             "larp-late-wait" | "larp-value-wait" | "larp-frame-pacer"
             | "larp-copy-stream",
