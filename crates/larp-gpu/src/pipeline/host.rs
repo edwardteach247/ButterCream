@@ -3483,6 +3483,8 @@ impl HostPipeline {
                 };
                 let (pso, mesh_exec, expanded_override) = match res {
                     Ok(triple) => triple,
+                    // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+                    Err(_) if super::blobs::passed_over() => return None,
                     Err(why) => {
                         tracing::warn!(reason = %why, ?shaders, "legacy mesh pipeline refused");
                         return refuse("legacy mesh pipeline refused", shaders);
