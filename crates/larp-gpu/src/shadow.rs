@@ -11220,10 +11220,68 @@ pub(crate) fn zeros() -> Option<u64> {
 }
 
 /// The underlying 64 KiB read-only zero buffer backing [`zeros`], used by
-/// `HostList::card_constants_padded` to zero-pad direct root views past a
-/// view's end (`Mangrove` `ROOT-VIEWS-FIX-1`).
+/// `HostList::card_srv_padded` / `HostList::card_constants_padded` to zero-pad
+/// direct root views past a view's end (`Mangrove` `ROOT-VIEWS-FIX-1`, `W14D-2`).
 pub(crate) fn zeros_buffer() -> Option<ID3D12Resource> {
     zeros_pair().map(|z| z.0.clone())
+}
+
+/// Whether `LARP_PROMOTED_CBV_BOUNDS` (`W14D-2`, `20-tequila abfdbaa`) is active
+/// (default ON; `=0`/`off`/`false`/`no` disables 256 B tail zero-padding for A/B).
+pub(crate) fn promoted_cbv_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_PROMOTED_CBV_BOUNDS")
+                .ok()
+                .as_deref()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        );
+        if !on {
+            tracing::info!("shadow: 256 B root CBV tail zero-pad disabled via LARP_PROMOTED_CBV_BOUNDS=0");
+        }
+        on
+    })
+}
+
+/// Aligns a non-zero root-CBV byte length up to D3D12's 256-byte hardware bound.
+#[inline]
+pub(crate) const fn cbv_padded_bytes(len: u64) -> u64 {
+    if len == 0 {
+        0
+    } else {
+        len.next_multiple_of(256)
+    }
+}
+
+/// Pure tail-padding plan for `HostList::card_srv_padded`:
+/// returns `(copy_len, zero_tail, room_256)`.
+///
+/// With `bounds_on == true` (`LARP_PROMOTED_CBV_BOUNDS`, default ON), zero-fills
+/// through the full 256-byte aligned `room` so uninitialized slab bytes in
+/// `[end .. end.next_multiple_of(256)]` can never leak into out-of-range root CBV reads.
+#[inline]
+pub(crate) const fn card_srv_padded_plan_with(
+    len: u64,
+    end: u64,
+    bounds_on: bool,
+) -> Option<(u64, u64, u64)> {
+    if len == 0 {
+        return None;
+    }
+    let span = if len >= end { len } else { end };
+    let room = cbv_padded_bytes(span);
+    let padded_end = if bounds_on { room } else { span };
+    let zero_tail = padded_end.saturating_sub(len);
+    Some((len, zero_tail, room))
+}
+
+/// Runtime wrapper around [`card_srv_padded_plan_with`] honoring `LARP_PROMOTED_CBV_BOUNDS`.
+#[inline]
+pub(crate) fn card_srv_padded_plan(len: u64, end: u64) -> Option<(u64, u64, u64)> {
+    card_srv_padded_plan_with(len, end, promoted_cbv_bounds())
 }
 
 /// The bytes of a table shaders index by view heap slot (`SLOT_STRIDES` / `SLOT_SHIFTS`).
@@ -14854,5 +14912,25 @@ mod shadow_dir_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn card_srv_padded_plan_zero_pads_full_256b_tail() {
+        use crate::shadow::{card_srv_padded_plan_with, cbv_padded_bytes};
+        assert_eq!(cbv_padded_bytes(0), 0);
+        assert_eq!(cbv_padded_bytes(1), 256);
+        assert_eq!(cbv_padded_bytes(256), 256);
+        assert_eq!(cbv_padded_bytes(257), 512);
+
+        assert_eq!(card_srv_padded_plan_with(0, 256, true), None);
+        // When `end` is not 256 B aligned (128), `bounds_on=true` pads the entire [100..256] tail.
+        assert_eq!(card_srv_padded_plan_with(100, 128, true), Some((100, 156, 256)));
+        assert_eq!(card_srv_padded_plan_with(100, 128, false), Some((100, 28, 256)));
+        // When `len > end` (e.g. unaligned 300 B buffer), tail still pads [300..512].
+        assert_eq!(card_srv_padded_plan_with(300, 256, true), Some((300, 212, 512)));
+        assert_eq!(card_srv_padded_plan_with(300, 256, false), Some((300, 0, 512)));
+        // Exact 256 B multiple requires zero extra bytes.
+        assert_eq!(card_srv_padded_plan_with(256, 256, true), Some((256, 0, 256)));
+        assert_eq!(card_srv_padded_plan_with(512, 512, true), Some((512, 0, 512)));
     }
 }

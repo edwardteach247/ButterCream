@@ -20,10 +20,8 @@
 //!   VRAM-scaled Tier-B ring sizing, `LARP_SKIP_SHADOW_MESH=far`, per-command-list epoch
 //!   reset avoiding NVIDIA `560-59x` `nvwgf2umx.dll+0x6c0aea` AVs.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-
-use crate::host::HostList;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 pub mod mesh_corner;
 pub mod mesh_expand;
@@ -119,7 +117,7 @@ pub enum MeshExec {
     /// Tier-A single-pass Corner `vs_6_6` (`vertices_per_group = max_primitives * 3`).
     CornerVs { vertices_per_group: u32 },
     /// Tier-B lazy SoA compute expansion -> pull VS fallback (`<0.2%` LDS / `PSG1` shaders).
-    ExpandedCs(Box<ExpandedMeshPipe>),
+    ExpandedCs(Arc<ExpandedMeshPipe>),
 }
 
 impl MeshExec {
@@ -154,6 +152,27 @@ static MASK: AtomicU8 = AtomicU8::new(0);
 static COMPAT: OnceLock<LegacyCompat> = OnceLock::new();
 static MESH_LOWER: OnceLock<MeshLowerFn> = OnceLock::new();
 static SHADER_CONFIG: OnceLock<ShaderConfigureFn> = OnceLock::new();
+static TIER_A_COUNT: AtomicU64 = AtomicU64::new(0);
+static TIER_B_COUNT: AtomicU64 = AtomicU64::new(0);
+static CORNER_REJECT_LOGS: AtomicU64 = AtomicU64::new(0);
+
+/// Records a compiled Tier-A (`CornerVs`) pipeline for live Pascal diagnostics.
+#[inline]
+pub(crate) fn note_tier_a_built() -> u64 {
+    TIER_A_COUNT.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Records a compiled Tier-B (`ExpandedCs`) pipeline for live Pascal diagnostics.
+#[inline]
+pub(crate) fn note_tier_b_built() -> u64 {
+    TIER_B_COUNT.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Current `(tier_a_corner, tier_b_expanded)` compiled pipeline counts.
+#[inline]
+pub fn tier_counts() -> (u64, u64) {
+    (TIER_A_COUNT.load(Ordering::Relaxed), TIER_B_COUNT.load(Ordering::Relaxed))
+}
 
 /// Registers the `larp_shader::emit::legacy` mesh lowering entry point (called once at init).
 pub fn register_mesh_lowering(f: MeshLowerFn) {
@@ -298,20 +317,6 @@ pub fn status_summary() -> String {
     status_summary_of(&compat())
 }
 
-/// Dispatches a non-native [`MeshExec`] directly (`draw.rs` calls this only on the cold
-/// `!matches!(pipe.mesh_exec, MeshExec::Native)` branch).
-pub(crate) fn dispatch_mesh_legacy(list: &HostList, exec: &MeshExec, group_count_x: u32) {
-    match exec {
-        MeshExec::Native => {}
-        MeshExec::CornerVs { vertices_per_group } => {
-            mesh_corner::dispatch_corner_mesh(list, *vertices_per_group, group_count_x);
-        }
-        MeshExec::ExpandedCs(pipe) => {
-            mesh_expand::dispatch_expanded_mesh(list, pipe, group_count_x);
-        }
-    }
-}
-
 /// Default lowering adapter backed directly by `larp_shader::emit::legacy`.
 pub(crate) fn lower_mesh_with_shader_crate(req: &MeshLowerRequest<'_>) -> Result<LoweredMesh, String> {
     if larp_shader::emit::legacy::is_corner_eligible_container(req.ms_container) {
@@ -332,16 +337,37 @@ pub(crate) fn lower_mesh_with_shader_crate(req: &MeshLowerRequest<'_>) -> Result
                 }));
             }
             Err(why) => {
-                tracing::debug!(reason = %why, "MeshCorner rejected shader; falling back to Tier-B MeshExpand");
+                let n = CORNER_REJECT_LOGS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 25 {
+                    let (tier_a, tier_b) = tier_counts();
+                    tracing::info!(
+                        n,
+                        hash = req.ms_hash,
+                        tier_a,
+                        tier_b,
+                        reason = %why,
+                        "MeshCorner rejected shader; falling back to Tier-B MeshExpand"
+                    );
+                }
             }
         }
     }
     let expanded = larp_shader::emit::legacy::translate_expanded_mesh(req.ms_container, req.ps_dxil)
         .map_err(|e| format!("translate_expanded_mesh failed: {e}"))?;
+    let cs_bindings = mesh_expand::ExpandedCsBindings {
+        user_data_dwords: expanded.compute.user_data_dwords(),
+        user_data_reg: expanded.compute.user_data_reg,
+        root_cbvs: expanded.compute.root_cbvs,
+        root_srvs: expanded.compute.root_srvs,
+        root_uavs: expanded.compute.root_uavs,
+        static_samplers: expanded.compute.static_samplers,
+        global_samplers_mask: expanded.compute.global_samplers_mask,
+    };
     Ok(LoweredMesh::Expanded(mesh_expand::ExpandedMeshArtifact {
         cs_dxil: expanded.compute.dxil,
         vs_dxil: expanded.vertex.dxil,
         ps_dxil: req.ps_dxil.map(|b| b.to_vec()),
+        cs_bindings,
         max_vertices: expanded.layout.max_vertices,
         max_primitives: expanded.layout.max_primitives,
         threads_per_group: 128,
