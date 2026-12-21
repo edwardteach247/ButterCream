@@ -46,9 +46,8 @@
 //
 // Not established: the cross-lane code after X is the translation's, and its ballots, minimum and sums are
 // each host wave's over its 32 lanes where the console's are over the wave's 64; whether the tile's results
-// then stand for both halves. The translation's read at 0x1ef0 (_6363) runs in every lane, at the address
-// register's value in the lanes outside the console's exec there, past the group-shared array (in the
-// translation as here); only lane 0's code uses what it reads.
+// then stand for both halves. The read at 0x1ef0 uses v7, set to zero at 0x1ee0 in the active lanes.
+// The unconditional HLSL load uses that same valid address even in lanes that discard its result.
 
 #include "view_heap_layout.hlsli"
 #include "tile_wave.hlsli"

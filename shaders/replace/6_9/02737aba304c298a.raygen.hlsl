@@ -343,7 +343,7 @@ void comp_main()
             float site1_t = 0.0f;
             bool site1_front = false;
             uint site1_ser_hint = 0u;
-            if (isfinite(_687c) && (_687c >= 0.0f) && !isnan(site1_tmax) && (_687c <= site1_tmax) && all(isfinite(site1_origin)) && all(isfinite(site1_direction)))
+            if (((asuint(_687c) & 0x7f800000u) != 0x7f800000u) && (_687c >= 0.0f) && !isnan(site1_tmax) && (_687c <= site1_tmax) && all((asuint(site1_origin) & 0x7f800000u) != 0x7f800000u) && all((asuint(site1_direction) & 0x7f800000u) != 0x7f800000u))
             {
                 RayDesc site1_ray = {site1_origin, _687c, site1_direction, min(site1_tmax, 3.402823466e+38f)};
                 RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;

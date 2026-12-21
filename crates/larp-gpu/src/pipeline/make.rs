@@ -385,6 +385,10 @@ fn drive_space(letter: char) -> Option<(u64, u64)> {
 /// Whether graphics pipelines nothing asked for are passed over for now
 /// ([`note_graphics_error`]): until commit left is back over [`RESUME_COMMIT`].
 fn defer_warmup() -> bool {
+    if !warm::ram_gate_allows() {
+        warm::ram_gate_note_refused(1);
+        return true;
+    }
     if !DEFER_GRAPHICS_WARMUP.load(Ordering::Relaxed) {
         return false;
     }
@@ -1511,7 +1515,12 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
             && !p.lasting()
             && let Some(budget) = pipeline_wait_budget()
         {
-            start(p, REQUESTED);
+            let deferred_retry = warm::deferred_builds()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .find(p.key())
+                .is_some();
+            let accepted = start(p, REQUESTED);
             let dropped = p.dropped_frame.load(Ordering::Acquire);
             if dropped == NO_DROPPED_FRAME {
                 wait_budgeted(p, frame, budget);
@@ -1527,6 +1536,34 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 wait(p, frame);
                 if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
                     wait_lasting(p, frame);
+                }
+            }
+            let (ready_ok, failed) = match p.made.get() {
+                Some(Some(_)) => (true, false),
+                Some(None) => (false, true),
+                None => (false, false),
+            };
+            match warm::decide_deferred_build(ready_ok, failed, deferred_retry, accepted) {
+                warm::DeferredBuildAction::TakeReady | warm::DeferredBuildAction::Failed => {
+                    if deferred_retry {
+                        warm::deferred_builds()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take(p.key());
+                    }
+                }
+                warm::DeferredBuildAction::Pending => {
+                    if !deferred_retry {
+                        warm::deferred_builds()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .keep_if_accepted(p.key(), Arc::clone(p), accepted);
+                    }
+                }
+                warm::DeferredBuildAction::CompileInline => {
+                    if !p.slow.load(Ordering::Relaxed) && claim(p) {
+                        make_here(p);
+                    }
                 }
             }
         } else if !cull
@@ -5304,18 +5341,20 @@ fn has_blob(p: &Pending) -> bool {
 }
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
-/// changes and worker claims happen under the same lock.
-fn start(p: &Arc<Pending>, priority: u8) {
+/// changes and worker claims happen under the same lock. Returns `true` when
+/// this call accepted `p` into the worker pool (or built it inline without workers).
+fn start(p: &Arc<Pending>, priority: u8) -> bool {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
-        return;
+        return false;
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.make();
+            return true;
         }
-        return;
+        return false;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let accepted = if let Some(new) = queue.push(p, priority) {
@@ -5344,6 +5383,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     if priority == REQUESTED && accepted && !p.computes() {
         family_index::on_requested(p);
     }
+    accepted
 }
 
 /// Queues cached-blob sibling PSOs discovered by [`family_index`] without
@@ -5802,6 +5842,8 @@ fn workers() -> bool {
         IN_PLAY_WORKERS.store(in_play, Ordering::Relaxed);
         let initial_active = if explicit_workers || cautious {
             startup
+        } else if offline && vendor != Some(0x1002) {
+            warm::precompile_worker_cap(startup, ram_mib, memory_headroom(), true)
         } else {
             initial_active_workers(startup, memory_headroom(), offline)
         };

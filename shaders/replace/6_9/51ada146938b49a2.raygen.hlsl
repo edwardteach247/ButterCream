@@ -420,7 +420,7 @@ void comp_main()
                     bool _1369 = false;
                     float3 _6orig = float3(_872, _875, _876);
                     float3 _6dir = float3(_1173, _1174, _1175);
-                    if (isfinite(_1144) && (_1144 >= 0.0f) && !isnan(_1145) && (_1144 <= _1145) && all(isfinite(_6orig)) && all(isfinite(_6dir)))
+                    if (((asuint(_1144) & 0x7f800000u) != 0x7f800000u) && (_1144 >= 0.0f) && !isnan(_1145) && (_1144 <= _1145) && all((asuint(_6orig) & 0x7f800000u) != 0x7f800000u) && all((asuint(_6dir) & 0x7f800000u) != 0x7f800000u))
                     {
                         RayDesc _6ident = {_6orig, _1144, _6dir, min(_1145, 3.402823466e+38f)};
                         // Site 3: structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40.
@@ -470,7 +470,7 @@ void comp_main()
                         bool _1220 = false;
                         float3 _7orig = float3(_872, _875, _876);
                         float3 _7dir = float3(_1173, _1174, _1175);
-                        if (isfinite(_1144) && (_1144 >= 0.0f) && !isnan(_1145) && (_1144 <= _1145) && all(isfinite(_7orig)) && all(isfinite(_7dir)))
+                        if (((asuint(_1144) & 0x7f800000u) != 0x7f800000u) && (_1144 >= 0.0f) && !isnan(_1145) && (_1144 <= _1145) && all((asuint(_7orig) & 0x7f800000u) != 0x7f800000u) && all((asuint(_7dir) & 0x7f800000u) != 0x7f800000u))
                         {
                             RayDesc _7ident = {_7orig, _1144, _7dir, min(_1145, 3.402823466e+38f)};
                             // Site 1 (console entry 0x6c0): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x80.
@@ -517,7 +517,7 @@ void comp_main()
                             bool _1267 = false;
                             float3 _8orig = float3(_872, _875, _876);
                             float3 _8dir = float3(_1173, _1174, _1175);
-                            if (isfinite(_1144) && (_1144 >= 0.0f) && !isnan(_1145) && (_1144 <= _1145) && all(isfinite(_8orig)) && all(isfinite(_8dir)))
+                            if (((asuint(_1144) & 0x7f800000u) != 0x7f800000u) && (_1144 >= 0.0f) && !isnan(_1145) && (_1144 <= _1145) && all((asuint(_8orig) & 0x7f800000u) != 0x7f800000u) && all((asuint(_8dir) & 0x7f800000u) != 0x7f800000u))
                             {
                                 RayDesc _8ident = {_8orig, _1144, _8dir, min(_1145, 3.402823466e+38f)};
                                 // Site 2: structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40.

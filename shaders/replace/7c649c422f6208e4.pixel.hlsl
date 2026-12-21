@@ -79,8 +79,8 @@ float med3(float x, float a, float b)
 
 float3 safe_log2(float3 x)
 {
-    float3 result = select((x > 0.0f) & isfinite(x), log2(x), -126.0f);
-    return select(isfinite(result), result, -126.0f);
+    float3 result = select((x > 0.0f) & ((asuint(x) & 0x7f800000u) != 0x7f800000u), log2(x), -126.0f);
+    return select((asuint(result) & 0x7f800000u) != 0x7f800000u, result, -126.0f);
 }
 
 float eval_lut1d(float x, float4 p, float2 slopes, float2 lutUV, Texture1D<float4> lut)
@@ -297,7 +297,7 @@ float4 main(PSInput inp) : SV_Target0
         }
 
         // Primary 3D color-grading LUT (table B + 0x240).
-        float3 lutInput = select(isfinite(color), color, 0.0f);
+        float3 lutInput = select((asuint(color) & 0x7f800000u) != 0x7f800000u, color, 0.0f);
         precise float3 lutLogInput = lutInput + 0.00310505204834043979644775390625f;
         float3 lutCoord1 = mad(0.069264076650142669677734375f,
                                safe_log2(lutLogInput),
