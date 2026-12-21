@@ -423,15 +423,22 @@ pub(crate) fn initialized_view_heaps() -> Vec<This> {
     out
 }
 
-/// Mirrors already-resolved `(heap, index)` at `handle`.
+/// Runs `f` on already-resolved `(heap, index)`'s host heap once materialized,
+/// or queues `index` in `heap.pending` for replay on first bind when
+/// `heap.host` is not yet created (`28-vodka-gtx10` / `Androtim/MiniXS #469/#471`,
+/// `larpcity/larp #939`, clean-room GPL-3.0-or-later, owner-approved 2026-12-21).
 #[inline]
-fn mirror_slot(heap: &Heap, index: u32, handle: u64, by: host::By) {
+fn with_heap_slot_or_pending(
+    heap: &Heap,
+    index: u32,
+    f: impl FnOnce(&host::HostHeap, u32),
+) {
     // The host heap is there (it is published once, after the writes that
     // waited were replayed, [`Heap::host`]): nothing waits, and the lock
     // over the waiting writes is not taken.
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            host.mirror_by_discard(index, handle, by);
+            f(host, index);
         }
         return;
     }
@@ -441,10 +448,18 @@ fn mirror_slot(heap: &Heap, index: u32, handle: u64, by: host::By) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror_by_discard(index, handle, by);
+                f(host, index);
             }
         }
     }
+}
+
+/// Mirrors already-resolved `(heap, index)` at `handle`.
+#[inline]
+fn mirror_slot(heap: &Heap, index: u32, handle: u64, by: host::By) {
+    with_heap_slot_or_pending(heap, index, |host, idx| {
+        host.mirror_by_discard(idx, handle, by);
+    });
 }
 
 /// Makes the host descriptor for what the title wrote at `handle`, if it
@@ -774,14 +789,16 @@ pub(crate) fn view_slots_returning(handles: &[u64]) {
 /// Makes the host slot for the record at `handle` again, whatever it was
 /// made from (`crate::rt`: a structure view whose top level was built
 /// since; a submission's drain: a slot that shows a loaded handle whose
-/// levels it sent), as `by` makes it.
+/// levels it sent), as `by` makes it. If the shader-visible host heap has
+/// not materialized yet, queues the slot in `heap.pending` so it is
+/// replayed on first bind instead of being silently dropped.
 pub(crate) fn remake(handle: u64, by: host::By) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
-    if let Some(Some(host)) = heap.host.get() {
-        host.remake(index, handle, by);
-    }
+    with_heap_slot_or_pending(heap, index, |host, idx| {
+        host.remake(idx, handle, by);
+    });
 }
 
 /// After settling, recheck only queued slots in still-live heaps (`W9A-6` /
@@ -6259,5 +6276,33 @@ mod null_view_tests {
             let guard = shard.0.read().unwrap();
             assert!(!guard.contains(&marker), "shard {i} retained removed heap");
         }
+    }
+
+    #[test]
+    fn with_heap_slot_or_pending_queues_until_host_exists() {
+        let heap = Heap {
+            object: Object::new(&FUNCTIONS),
+            key: 0x7FFF_FFFF_FFFF_0002usize,
+            desc: HeapDesc {
+                kind: VIEWS_KIND,
+                count: 16,
+                flags: SHADER_VISIBLE,
+                nodes: 0,
+            },
+            start: 0x1000,
+            memory: None,
+            host: std::sync::OnceLock::new(),
+            pending: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut called = false;
+        with_heap_slot_or_pending(&heap, 7, |_, _| called = true);
+        assert!(!called);
+        assert_eq!(*heap.pending.lock().unwrap(), vec![7]);
+
+        // Once host initialization has settled (even to `None`), do not queue again.
+        let _ = heap.host.set(None);
+        with_heap_slot_or_pending(&heap, 9, |_, _| called = true);
+        assert!(!called);
+        assert_eq!(*heap.pending.lock().unwrap(), vec![7]);
     }
 }
