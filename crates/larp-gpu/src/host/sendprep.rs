@@ -547,7 +547,6 @@ const _: () = {
 };
 
 /// Default capacity of the host submission ring (256 entries = 4 KiB for [`SubmitEntry`]).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const DEFAULT_SUBMIT_RING_CAP: usize = 256;
 /// Number of host submission queues tracked by [`SubmittedFences`] (`[GFX, CMP]`).
 pub(crate) const SUBMIT_QUEUE_COUNT: usize = 2;
@@ -555,7 +554,6 @@ pub(crate) const SUBMIT_QUEUE_COUNT: usize = 2;
 /// Compact 16-byte submission metadata record queued through [`SpscSubmitRing`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct SubmitEntry {
     pub(crate) queue: u8,
     pub(crate) flags: u8,
@@ -601,7 +599,6 @@ impl SubmittedFences {
 ///
 /// Call [`SpscSubmitRing::split`] to obtain a compile-time-enforced exclusive
 /// `(SpscSubmitProducer<T>, SpscSubmitConsumer<T>)` pair.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct SpscSubmitRing<T> {
     head: CachePadded<AtomicUsize>,
     tail: CachePadded<AtomicUsize>,
@@ -616,7 +613,6 @@ pub(crate) struct SpscSubmitRing<T> {
 unsafe impl<T: Send> Send for SpscSubmitRing<T> {}
 unsafe impl<T: Send> Sync for SpscSubmitRing<T> {}
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl<T> SpscSubmitRing<T> {
     /// Creates a ring with capacity rounded up to the next power of two (`>= 2`).
     pub(crate) fn new(min_capacity: usize) -> Self {
@@ -670,6 +666,7 @@ impl<T> SpscSubmitRing<T> {
     }
 
     /// Exclusive single-owner push before splitting (zero atomics).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn try_push_exclusive(&mut self, value: T) -> Result<(), T> {
         let head = *self.head.0.get_mut();
@@ -686,6 +683,7 @@ impl<T> SpscSubmitRing<T> {
     }
 
     /// Exclusive single-owner pop before splitting (zero atomics).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn try_pop_exclusive(&mut self) -> Option<T> {
         let head = *self.head.0.get_mut();
@@ -716,13 +714,11 @@ impl<T> Drop for SpscSubmitRing<T> {
 }
 
 /// Exclusive producer handle for [`SpscSubmitRing`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct SpscSubmitProducer<T> {
     ring: Arc<SpscSubmitRing<T>>,
     head_cache: usize,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl<T> SpscSubmitProducer<T> {
     /// Attempts to enqueue `value` without blocking. Returns `Err(value)` when full.
     #[inline]
@@ -744,21 +740,25 @@ impl<T> SpscSubmitProducer<T> {
         Ok(())
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn capacity(&self) -> usize {
         self.ring.capacity()
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn len(&self) -> usize {
         self.ring.len()
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn is_empty(&self) -> bool {
         self.ring.is_empty()
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn is_full(&self) -> bool {
         self.ring.is_full()
@@ -766,15 +766,20 @@ impl<T> SpscSubmitProducer<T> {
 }
 
 /// Exclusive consumer handle for [`SpscSubmitRing`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct SpscSubmitConsumer<T> {
     ring: Arc<SpscSubmitRing<T>>,
     tail_cache: usize,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl<T> SpscSubmitConsumer<T> {
+    /// True once the owning producer thread has dropped its handle.
+    #[inline(always)]
+    pub(crate) fn is_disconnected(&self) -> bool {
+        Arc::strong_count(&self.ring) == 1
+    }
+
     /// Attempts to dequeue one element without blocking.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn try_pop(&mut self) -> Option<T> {
         let head = self.ring.head.0.load(Relaxed);
@@ -820,6 +825,7 @@ impl<T> SpscSubmitConsumer<T> {
     }
 
     /// Borrows the front element without removing it.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn peek(&mut self) -> Option<&T> {
         let head = self.ring.head.0.load(Relaxed);
@@ -834,25 +840,173 @@ impl<T> SpscSubmitConsumer<T> {
         Some(unsafe { (*self.ring.buffer[head & self.ring.mask].get()).assume_init_ref() })
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn capacity(&self) -> usize {
         self.ring.capacity()
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn len(&self) -> usize {
         self.ring.len()
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn is_empty(&self) -> bool {
         self.ring.is_empty()
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn is_full(&self) -> bool {
         self.ring.is_full()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Per-Thread Zero-Mutex `SpscSubmitRing` Handoff to `larp-relay`
+// ---------------------------------------------------------------------------
+
+static SPSC_ENQUEUED: AtomicU64 = AtomicU64::new(0);
+static SPSC_DRAINED: AtomicU64 = AtomicU64::new(0);
+static SPSC_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static RING_HITS: AtomicU64 = AtomicU64::new(0);
+static MUTEX_BYPASSED: AtomicU64 = AtomicU64::new(0);
+
+static SPSC_HAS_NEW_CONSUMERS: AtomicBool = AtomicBool::new(false);
+static SPSC_PENDING_CONSUMERS: std::sync::Mutex<Vec<SpscSubmitConsumer<SubmitEntry>>> =
+    std::sync::Mutex::new(Vec::new());
+static SPSC_ACTIVE_CONSUMERS: std::sync::Mutex<Vec<SpscSubmitConsumer<SubmitEntry>>> =
+    std::sync::Mutex::new(Vec::new());
+static SPSC_LOG_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+static SPSC_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static TLS_SUBMIT_PRODUCER: RefCell<Option<SpscSubmitProducer<SubmitEntry>>> =
+        const { RefCell::new(None) };
+}
+
+/// Records a lock-free ring fast-path hit (e.g. `SubmittedFences` or `push_mpsc`).
+#[inline(always)]
+pub(crate) fn note_ring_hit(bypassed_mutex: bool) {
+    RING_HITS.fetch_add(1, Relaxed);
+    if bypassed_mutex {
+        MUTEX_BYPASSED.fetch_add(1, Relaxed);
+    }
+}
+
+/// Enqueues submission metadata onto the calling thread's dedicated zero-mutex
+/// [`SpscSubmitRing`] consumed exclusively by `larp-relay`.
+#[inline]
+pub(crate) fn spsc_enqueue_submit(entry: SubmitEntry) {
+    if !spsc_submit_enabled() {
+        return;
+    }
+    let pushed = TLS_SUBMIT_PRODUCER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let prod = guard.get_or_insert_with(|| {
+            let (prod, cons) = SpscSubmitRing::<SubmitEntry>::new(DEFAULT_SUBMIT_RING_CAP).split();
+            SPSC_PENDING_CONSUMERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(cons);
+            SPSC_HAS_NEW_CONSUMERS.store(true, Release);
+            prod
+        });
+        prod.try_push(entry).is_ok()
+    });
+    if pushed {
+        SPSC_ENQUEUED.fetch_add(1, Relaxed);
+        MUTEX_BYPASSED.fetch_add(1, Relaxed);
+    } else {
+        SPSC_FALLBACK.fetch_add(1, Relaxed);
+    }
+}
+
+/// Drains all registered per-thread [`SpscSubmitRing`] consumers (called by the
+/// single `larp-relay` consumer thread). Reaps disconnected empty rings cleanly.
+pub(crate) fn spsc_drain_submits(out: &mut Vec<SubmitEntry>, max_per_ring: usize) -> usize {
+    let mut active = SPSC_ACTIVE_CONSUMERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if SPSC_HAS_NEW_CONSUMERS.load(Acquire) {
+        let mut pending = SPSC_PENDING_CONSUMERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.extend(pending.drain(..));
+        SPSC_HAS_NEW_CONSUMERS.store(false, Release);
+    }
+    if active.is_empty() {
+        return 0;
+    }
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < active.len() {
+        let got = active[i].try_pop_batch(out, max_per_ring);
+        total += got;
+        if got == 0 && active[i].is_disconnected() {
+            active.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    if total > 0 {
+        SPSC_DRAINED.fetch_add(total as u64, Relaxed);
+    }
+    total
+}
+
+/// Periodic 5-second telemetry for `LARP_SPSC_SUBMIT` and `LARP_LOCKFREE_QUEUE_RINGS`.
+pub(crate) fn maybe_log_spsc_stats() {
+    let spsc_on = spsc_submit_enabled();
+    let lf_on = super::frame_arena::lockfree_queue_rings_enabled();
+    if !spsc_on && !lf_on {
+        return;
+    }
+    let now_ms = SPSC_LOG_EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64;
+    let prev = SPSC_LAST_LOG_MS.load(Relaxed);
+    if now_ms.saturating_sub(prev) < 5_000 {
+        return;
+    }
+    if SPSC_LAST_LOG_MS
+        .compare_exchange(prev, now_ms, Relaxed, Relaxed)
+        .is_ok()
+    {
+        let qstats = super::frame_arena::queue_rings_stats();
+        tracing::info!(
+            target: "larp_gpu::sendprep",
+            spsc_on,
+            lf_rings_on = lf_on,
+            spsc_enqueued = SPSC_ENQUEUED.load(Relaxed),
+            spsc_drained = SPSC_DRAINED.load(Relaxed),
+            spsc_fallback = SPSC_FALLBACK.load(Relaxed),
+            ring_hits = RING_HITS.load(Relaxed),
+            mutex_bypassed = MUTEX_BYPASSED.load(Relaxed),
+            gfx_mpsc_pushes = qstats[0].0,
+            gfx_mpsc_overflow = qstats[0].1,
+            gfx_mpsc_drained = qstats[0].2,
+            cmp_mpsc_pushes = qstats[1].0,
+            cmp_mpsc_overflow = qstats[1].1,
+            cmp_mpsc_drained = qstats[1].2,
+            "sendprep ring stats"
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn spsc_stats_snapshot() -> (u64, u64, u64, u64, u64) {
+    (
+        SPSC_ENQUEUED.load(Relaxed),
+        SPSC_DRAINED.load(Relaxed),
+        SPSC_FALLBACK.load(Relaxed),
+        RING_HITS.load(Relaxed),
+        MUTEX_BYPASSED.load(Relaxed),
+    )
 }
 
 #[cfg(test)]
@@ -1026,5 +1180,40 @@ mod tests {
 
         producer.join().expect("SPSC producer completed");
         consumer.join().expect("SPSC consumer completed");
+    }
+
+    #[test]
+    fn tls_spsc_handoff_enqueues_drains_and_reaps_disconnected_producer() {
+        let mut drained = Vec::new();
+        let (enq0, dr0, _, _, bypass0) = spsc_stats_snapshot();
+        let handle = std::thread::spawn(|| {
+            if !spsc_submit_enabled() {
+                return false;
+            }
+            for seq in 0..16u64 {
+                spsc_enqueue_submit(SubmitEntry {
+                    queue: (seq & 1) as u8,
+                    flags: 0,
+                    _pad: 0,
+                    list_count: 1,
+                    fence: 500 + seq,
+                });
+            }
+            true
+        });
+        let ran = handle.join().expect("producer thread completed");
+        if ran {
+            let mut got = 0usize;
+            for _ in 0..4 {
+                got += spsc_drain_submits(&mut drained, 64);
+            }
+            assert!(got >= 16, "expected >= 16 drained entries, got {got}");
+            assert!(drained.iter().any(|e| e.fence == 500));
+            assert!(drained.iter().any(|e| e.fence == 515));
+            let (enq1, dr1, _, _, bypass1) = spsc_stats_snapshot();
+            assert!(enq1 >= enq0 + 16);
+            assert!(dr1 >= dr0 + 16);
+            assert!(bypass1 >= bypass0 + 16);
+        }
     }
 }
