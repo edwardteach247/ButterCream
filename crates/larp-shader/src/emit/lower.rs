@@ -11079,12 +11079,17 @@ impl<'a> Lower<'a> {
         self.settle_left()?;
         self.finish_corner_phis(&order, pass_b_prep, fls, false);
 
-        if self.writes_uavs
-            || !self.s.root_uavs.is_empty()
-            || self.s.lds_dwords != 0
-            || (self.s.flags & flags::WAVE_OPS) != 0
-        {
-            return Err(unsupported(0, "side effects, LDS, or wave ops in MeshCorner shader"));
+        if self.writes_uavs {
+            return Err(unsupported(0, "UAV writes in MeshCorner shader"));
+        }
+        if !self.s.root_uavs.is_empty() {
+            return Err(unsupported(0, "root UAVs in MeshCorner shader"));
+        }
+        if self.s.lds_dwords != 0 {
+            return Err(unsupported(0, "LDS in MeshCorner shader"));
+        }
+        if (self.s.flags & flags::WAVE_OPS) != 0 {
+            return Err(unsupported(0, "wave ops in MeshCorner shader"));
         }
         let _ = (max_vertices, mesh_corner::is_corner_eligible);
         self.s.mesh = None;
@@ -14851,6 +14856,15 @@ impl<'a> Lower<'a> {
     /// exchange theirs, which needs every lane there.
     fn scc_some(&mut self, scc: Value) -> Result<V, Why> {
         let &m = self.x.st.scc_some.get(&scc).ok_or(LANE_MASK)?;
+        if self.corner.is_some() {
+            let made = self.def_block.get(&scc).copied();
+            let at = match made {
+                None => self.s.entry,
+                Some(b) if b == self.cur_ir => self.cur,
+                Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
+            };
+            return self.boolean(m, at);
+        }
         // (not for a console wave cut into host waves that do not exchange)
         if !self.console_lanes || self.local || self.exchange.is_none() && self.wave_split {
             return Err(LANE_MASK);
@@ -14898,6 +14912,12 @@ impl<'a> Lower<'a> {
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
+        if self.corner.is_some() {
+            // Single-lane MeshCorner VS evaluates one virtual thread (`flat_prim` or `v_idx`)
+            // independently; a console wave-skip branch reduces directly to this lane's condition.
+            let c = self.cur;
+            return self.boolean(when, c);
+        }
         if self.s.pixel && self.s.threads.is_none() && self.s.mesh.is_none() {
             return self.quad_wide(b, when, any);
         }
