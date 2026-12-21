@@ -2214,6 +2214,9 @@ pub fn install(blake3_hex: &str, base: usize) -> bool {
     if let Some(vp) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.viewports) {
         let _ = UPSTREAM_VIEWPORTS.set(vp);
     }
+    unsafe {
+        larp_rt_soa_set_snapshot_tap(Some(p78_upstream_snapshot_tap));
+    }
     install_build_b_recomp_and_prof(blake3_hex, base);
     if !enabled() {
         return false;
@@ -2362,7 +2365,7 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         3
     };
 
-    let upstream_on = upstream_soa_enabled();
+    let upstream_on = upstream_soa_enabled() || p78_retained_soa_enabled();
     let verify_on = soa_verify_enabled();
     let (pre_d918, pre_647e, pre_644c) = if upstream_on || verify_on {
         if bidx == 0 && upstream_on {
@@ -3152,6 +3155,9 @@ pub(crate) fn build_b_prof_begin() {
     if !BUILD_B_PROF_HOOKED.load(Ordering::Relaxed) {
         return;
     }
+    if rt_batch_loops_enabled() {
+        unsafe { larp_rt_note_build_b_stage(BB_PRE) };
+    }
     let want_tsc = crate::subrender_lpt::p78_profile_enabled();
     BUILD_B_PROF_TLS.with(|cell| {
         if let Ok(mut st) = cell.try_borrow_mut() {
@@ -3170,6 +3176,9 @@ pub(crate) fn build_b_prof_begin() {
 pub(crate) extern "win64" fn build_b_prof_stage(next: u8) {
     if (next as usize) >= BB_STAGE_COUNT {
         return;
+    }
+    if rt_batch_loops_enabled() {
+        unsafe { larp_rt_note_build_b_stage(next) };
     }
     let want_tsc = crate::subrender_lpt::p78_profile_enabled();
     BUILD_B_PROF_TLS.with(|cell| {
@@ -3196,6 +3205,9 @@ pub(crate) extern "win64" fn build_b_prof_stage(next: u8) {
 pub(crate) fn build_b_prof_end() {
     if !BUILD_B_PROF_HOOKED.load(Ordering::Relaxed) {
         return;
+    }
+    if rt_batch_loops_enabled() {
+        unsafe { larp_rt_note_build_b_stage(u8::MAX) };
     }
     let want_tsc = crate::subrender_lpt::p78_profile_enabled();
     BUILD_B_PROF_TLS.with(|cell| {
@@ -3329,8 +3341,9 @@ fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
     // written byte range into the RT instance-ring unlock struct at `+0x758DB`.
     let _ = unsafe { larp_recomp::rt_ring::install(blake3_hex, base) };
     let want_prof = cfg!(feature = "tracy") || crate::subrender_lpt::p78_profile_enabled();
-    let want_upstream = upstream_soa_enabled() || soa_verify_enabled();
-    if !want_prof && !want_upstream {
+    let want_upstream = upstream_soa_enabled() || p78_retained_soa_enabled() || soa_verify_enabled();
+    let want_batch_loops = rt_batch_loops_enabled();
+    if !want_prof && !want_upstream && !want_batch_loops {
         return;
     }
     if recomp_active {
@@ -3403,8 +3416,13 @@ fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
 //   come from the verified `p78_parallel` hook sites above.
 // - Matches `crates/larp-gpu/src/rt/scene_graph.rs` C ABI byte-for-byte.
 
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+struct RawGuestInstDesc([u32; 16]);
+
 unsafe extern "C" {
     fn larp_rt_soa_upstream_enabled() -> u32;
+    fn larp_rt_p78_retained_soa_enabled() -> u32;
     fn larp_rt_soa_verify_enabled() -> u32;
     fn larp_rt_soa_submit_mutations(
         ptr: *const UpstreamEntityMutation,
@@ -3413,6 +3431,17 @@ unsafe extern "C" {
     );
     fn larp_rt_soa_set_frustum(frustum: *const UpstreamFrustumState);
     fn larp_rt_soa_verify_serial(frame_epoch: u64, serial_count: u32, serial_hash: u64);
+    fn larp_rt_soa_set_snapshot_tap(
+        cb: Option<extern "C" fn(*const RawGuestInstDesc, usize, u64)>,
+    );
+    fn larp_rt_soa_instance_set_hash(
+        ptr: *const RawGuestInstDesc,
+        len: usize,
+        out_count: *mut u32,
+        out_hash: *mut u64,
+    );
+    fn larp_rt_batch_loops_enabled() -> u32;
+    fn larp_rt_note_build_b_stage(stage: u8);
 }
 
 const UPSTREAM_MUT_SPAWN: u32 = 0;
@@ -3472,7 +3501,9 @@ const _: () = assert!(std::mem::offset_of!(UpstreamFrustumState, cam_pos) == 112
 const _: () = assert!(std::mem::offset_of!(UpstreamFrustumState, max_dist) == 124);
 
 static UPSTREAM_SOA_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static P78_RETAINED_SOA_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static SOA_VERIFY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static RT_BATCH_LOOPS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static UPSTREAM_VIEWPORTS: OnceLock<larp_game::hooks::Viewports> = OnceLock::new();
 static UPSTREAM_FRAME_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -3484,6 +3515,32 @@ fn upstream_soa_enabled() -> bool {
         _ => {
             let on = unsafe { larp_rt_soa_upstream_enabled() != 0 };
             UPSTREAM_SOA_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+#[inline]
+fn p78_retained_soa_enabled() -> bool {
+    match P78_RETAINED_SOA_MODE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = unsafe { larp_rt_p78_retained_soa_enabled() != 0 };
+            P78_RETAINED_SOA_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+#[inline]
+fn rt_batch_loops_enabled() -> bool {
+    match RT_BATCH_LOOPS_MODE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = unsafe { larp_rt_batch_loops_enabled() != 0 };
+            RT_BATCH_LOOPS_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             on
         }
     }
@@ -3680,7 +3737,6 @@ fn record_upstream_bucket_exit(
 /// Snapshot entry tracked by [`UpstreamMutationBatcher`] to emit delta-only
 /// `SceneMutation` batches without re-walking static world geometry every frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)]
 struct UpstreamSnapshotEntry {
     entity_key: u64,
     aabb_min: [f32; 3],
@@ -3697,14 +3753,12 @@ struct UpstreamSnapshotEntry {
 /// Zero-lock retained snapshot differ producing minimal `Spawn` /
 /// `UpdateTransform` / `UpdateLodBlas` / `DestroyByKey` batches for `larp-gpu`.
 #[derive(Default)]
-#[allow(dead_code)]
 struct UpstreamMutationBatcher {
     prev: std::collections::HashMap<u64, UpstreamSnapshotEntry>,
     seen: std::collections::HashSet<u64>,
     staged: Vec<UpstreamEntityMutation>,
 }
 
-#[allow(dead_code)]
 impl UpstreamMutationBatcher {
     fn diff_frame(&mut self, current: &[UpstreamSnapshotEntry], frame_epoch: u64) -> &[UpstreamEntityMutation] {
         self.staged.clear();
@@ -3808,6 +3862,111 @@ impl UpstreamMutationBatcher {
     }
 }
 
+/// Converts verified 64-byte guest `D3D12_RAYTRACING_INSTANCE_DESC` records into
+/// [`UpstreamSnapshotEntry`] rows with deterministic collision-safe keys.
+fn raw_descs_to_snapshot_entries(
+    descs: &[RawGuestInstDesc],
+    out: &mut Vec<UpstreamSnapshotEntry>,
+    occ: &mut std::collections::HashMap<u64, u32>,
+) {
+    out.clear();
+    out.reserve(descs.len());
+    occ.clear();
+    for d in descs {
+        let w = d.0;
+        let blas_gpu_va = u64::from(w[14]) | (u64::from(w[15]) << 32);
+        let id24 = w[12] & 0x00FF_FFFF;
+        let base_key = (blas_gpu_va.rotate_left(17) ^ u64::from(id24).wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1;
+        let count = occ.entry(base_key).or_insert(0);
+        let entity_key = if *count == 0 {
+            base_key
+        } else {
+            (base_key ^ (u64::from(*count).wrapping_mul(0xBF58_476D_1CE4_E5B9))) | 1
+        };
+        *count = count.wrapping_add(1);
+        let row0 = [
+            f32::from_bits(w[0]),
+            f32::from_bits(w[1]),
+            f32::from_bits(w[2]),
+            f32::from_bits(w[3]),
+        ];
+        let row1 = [
+            f32::from_bits(w[4]),
+            f32::from_bits(w[5]),
+            f32::from_bits(w[6]),
+            f32::from_bits(w[7]),
+        ];
+        let row2 = [
+            f32::from_bits(w[8]),
+            f32::from_bits(w[9]),
+            f32::from_bits(w[10]),
+            f32::from_bits(w[11]),
+        ];
+        let pos = [row0[3], row1[3], row2[3]];
+        out.push(UpstreamSnapshotEntry {
+            entity_key,
+            aabb_min: pos,
+            aabb_max: pos,
+            row0,
+            row1,
+            row2,
+            blas_gpu_va,
+            instance_id_mask: w[12],
+            flags_sbt: w[13] & 0x0FFF_FFFF,
+            copy_offset: u32::MAX,
+        });
+    }
+}
+
+#[derive(Default)]
+struct UpstreamTapState {
+    batcher: UpstreamMutationBatcher,
+    entries: Vec<UpstreamSnapshotEntry>,
+    occ: std::collections::HashMap<u64, u32>,
+}
+
+thread_local! {
+    static UPSTREAM_TAP_TLS: std::cell::RefCell<UpstreamTapState> =
+        std::cell::RefCell::new(UpstreamTapState::default());
+}
+
+/// Live production callback registered with `larp-gpu::rt::scene_graph` so
+/// `UpstreamMutationBatcher` emits minimal delta batches from real RT snapshots.
+extern "C" fn p78_upstream_snapshot_tap(
+    ptr: *const RawGuestInstDesc,
+    len: usize,
+    frame_epoch: u64,
+) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    if !(upstream_soa_enabled() || p78_retained_soa_enabled() || soa_verify_enabled()) {
+        return;
+    }
+    // SAFETY: `larp-gpu` guarantees `ptr` references `len` initialized `RawGuestInstDesc` items.
+    let descs = unsafe { std::slice::from_raw_parts(ptr, len) };
+    if upstream_soa_enabled() || p78_retained_soa_enabled() {
+        UPSTREAM_TAP_TLS.with_borrow_mut(|st| {
+            raw_descs_to_snapshot_entries(descs, &mut st.entries, &mut st.occ);
+            let _ = st.batcher.diff_frame(&st.entries, frame_epoch);
+            st.batcher.flush(frame_epoch);
+        });
+    }
+    if soa_verify_enabled() {
+        let mut serial_count = 0u32;
+        let mut serial_hash = 0u64;
+        unsafe {
+            larp_rt_soa_instance_set_hash(
+                ptr,
+                len,
+                &mut serial_count,
+                &mut serial_hash,
+            );
+            larp_rt_soa_verify_serial(frame_epoch, serial_count, serial_hash);
+        }
+    }
+}
+
 #[cfg(test)]
 mod upstream_soa_tests {
     use super::*;
@@ -3893,5 +4052,24 @@ mod upstream_soa_tests {
         assert_eq!(m4.len(), 1);
         assert_eq!(m4[0].kind, UPSTREAM_MUT_DESTROY_BY_KEY);
         assert_eq!(m4[0].entity_key, 1);
+
+        // Collision-safe key conversion for duplicate (instance_id_24, blas_gpu_va) pairs.
+        let mut raw = [0u32; 16];
+        raw[0] = 1.0f32.to_bits();
+        raw[3] = 42.0f32.to_bits();
+        raw[5] = 1.0f32.to_bits();
+        raw[10] = 1.0f32.to_bits();
+        raw[12] = 0xFF00_0007;
+        raw[13] = 0xF100_0002;
+        raw[14] = 0x4000;
+        let d = RawGuestInstDesc(raw);
+        let mut entries = Vec::new();
+        let mut occ = std::collections::HashMap::new();
+        raw_descs_to_snapshot_entries(&[d, d], &mut entries, &mut occ);
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].entity_key, 0);
+        assert_ne!(entries[0].entity_key, entries[1].entity_key);
+        assert_eq!(entries[0].flags_sbt, 0x0100_0002);
+        assert_eq!(entries[0].aabb_min[0], 42.0);
     }
 }
