@@ -2384,9 +2384,11 @@ pub(crate) const CULL_FLAG_PRESERVE_ORDER: u32 = 1 << 6;
 // All three default OFF (`0`) for clean Tier 1 A/B + `visual-guard` checks;
 // hot paths pay a single relaxed atomic load when disabled.
 
+static P78_RETAINED_SOA_MODE: AtomicU8 = AtomicU8::new(0);
 static UPSTREAM_SOA_MODE: AtomicU8 = AtomicU8::new(0);
 static GPU_CULL_MODE: AtomicU8 = AtomicU8::new(0);
 static SOA_VERIFY_MODE: AtomicU8 = AtomicU8::new(0);
+static UPSTREAM_SNAPSHOT_TAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[inline]
 pub(crate) fn parse_opt_in_flag(raw: Option<&str>) -> bool {
@@ -2396,6 +2398,32 @@ pub(crate) fn parse_opt_in_flag(raw: Option<&str>) -> bool {
             "1" | "on" | "true" | "yes"
         )
     })
+}
+
+/// Parses `LARP_P78_RETAINED_SOA` (default OFF `0` for A/B testing).
+#[inline]
+pub(crate) fn parse_p78_retained_soa_enabled(raw: Option<&str>) -> bool {
+    parse_opt_in_flag(raw)
+}
+
+#[cold]
+fn init_p78_retained_soa_enabled() -> bool {
+    let on = parse_p78_retained_soa_enabled(std::env::var("LARP_P78_RETAINED_SOA").ok().as_deref());
+    P78_RETAINED_SOA_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    if on {
+        tracing::info!("rt::scene_graph: LARP_P78_RETAINED_SOA=1 active (static/dynamic partitioned SoA + 360-deg AVX2 radius walk)");
+    }
+    on
+}
+
+/// Whether `V7-E4` upstream retained SoA `phase 78` scene registry is enabled (`LARP_P78_RETAINED_SOA=1`, default `0`).
+#[inline]
+pub(crate) fn p78_retained_soa_enabled() -> bool {
+    match P78_RETAINED_SOA_MODE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_p78_retained_soa_enabled(),
+    }
 }
 
 /// Parses `LARP_RT_GPU_CULL` (defaults OFF; auto-enables when `LARP_RT_UPSTREAM_SOA=1`
@@ -2416,12 +2444,14 @@ pub(crate) fn parse_gpu_cull_enabled(gpu_raw: Option<&str>, upstream_raw: Option
 
 #[cold]
 fn init_upstream_soa_enabled() -> bool {
-    let on = parse_opt_in_flag(std::env::var("LARP_RT_UPSTREAM_SOA").ok().as_deref());
+    let on = parse_opt_in_flag(std::env::var("LARP_RT_UPSTREAM_SOA").ok().as_deref())
+        || p78_retained_soa_enabled();
     UPSTREAM_SOA_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
     on
 }
 
-/// Whether the upstream `p78_parallel` / `build_b` SoA tap is enabled (`LARP_RT_UPSTREAM_SOA=1`).
+/// Whether the upstream `p78_parallel` / `build_b` SoA tap is enabled
+/// (`LARP_RT_UPSTREAM_SOA=1` or `LARP_P78_RETAINED_SOA=1`).
 #[inline]
 pub(crate) fn upstream_soa_enabled() -> bool {
     match UPSTREAM_SOA_MODE.load(Ordering::Relaxed) {
@@ -2736,6 +2766,53 @@ pub(crate) fn verify_soa_vs_serial(
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_rt_soa_upstream_enabled() -> u32 {
     u32::from(upstream_soa_enabled())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_rt_p78_retained_soa_enabled() -> u32 {
+    u32::from(p78_retained_soa_enabled())
+}
+
+/// Registers the `apps/larp/src/p78_parallel.rs` callback driving
+/// `UpstreamMutationBatcher` from live 64-byte guest instance snapshots.
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_rt_soa_set_snapshot_tap(
+    cb: Option<extern "C" fn(*const AlignedDesc, usize, u64)>,
+) {
+    let addr = cb.map_or(0, |f| f as *const () as usize);
+    UPSTREAM_SNAPSHOT_TAP.store(addr, Ordering::Release);
+}
+
+/// Exposes [`instance_set_hash`] to `p78_parallel.rs` so serial vs retained-SoA
+/// parity checks (`LARP_RT_SOA_VERIFY=1`) compare identical hash algorithms.
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_rt_soa_instance_set_hash(
+    ptr: *const AlignedDesc,
+    len: usize,
+    out_count: *mut u32,
+    out_hash: *mut u64,
+) {
+    if ptr.is_null() || out_count.is_null() || out_hash.is_null() {
+        return;
+    }
+    // SAFETY: caller provides `len` readable `AlignedDesc` items and writable outputs.
+    let (cnt, h) = unsafe { instance_set_hash(std::slice::from_raw_parts(ptr, len)) };
+    unsafe {
+        *out_count = cnt;
+        *out_hash = h;
+    }
+}
+
+/// Invokes the registered `UpstreamMutationBatcher` tap (single relaxed load when unset).
+#[inline]
+pub(super) fn invoke_upstream_snapshot_tap(descs: &[AlignedDesc], frame_epoch: u64) {
+    let addr = UPSTREAM_SNAPSHOT_TAP.load(Ordering::Acquire);
+    if addr == 0 || descs.is_empty() {
+        return;
+    }
+    // SAFETY: `larp_rt_soa_set_snapshot_tap` only stores a matching `extern "C"` fn pointer.
+    let cb: extern "C" fn(*const AlignedDesc, usize, u64) = unsafe { std::mem::transmute(addr) };
+    cb(descs.as_ptr(), descs.len(), frame_epoch);
 }
 
 #[unsafe(no_mangle)]
@@ -4980,16 +5057,570 @@ impl RetainedSoaTlas {
     }
 }
 
-/// Multi-TLAS owner for `V6-E4` [`RetainedSoaScene`] instances (zero global locks;
-/// bounded by [`MAX_RETAINED_TLASES`] and [`TLAS_EVICT_FRAMES`]).
+/// Multi-TLAS owner for `V6-E4` / `V7-E4` [`RetainedSoaScene`] &
+/// [`PartitionedRtSceneRegistry`] instances (zero global locks; bounded by
+/// [`MAX_RETAINED_TLASES`] and [`TLAS_EVICT_FRAMES`]).
 #[derive(Default)]
 struct RetainedSoaSceneManager {
     frame: u64,
     blas: BlasIndex,
-    upstream_scene: RetainedSoaScene,
+    partitioned: PartitionedRtSceneRegistry,
     upstream_pending: Vec<UpstreamEntityMutation>,
     upstream_frustum: UpstreamFrustumState,
+    walk_descs: Vec<AlignedDesc>,
+    walk_copies: Vec<u32>,
     tlases: Vec<(u64, RetainedSoaTlas)>,
+}
+
+// ---------------------------------------------------------------------------
+// V7-E4: Persistent Static/Dynamic Partitioned Host SoA RT Registry +
+// Lock-Free Native Rust AVX2 360-Degree RT-Radius Walk (`LARP_P78_RETAINED_SOA=1`).
+//
+// CRITICAL INVARIANT: NEVER primary-camera frustum cull RT instances!
+// RT reflections, shadows, and GI rays bounce 360 degrees behind and beside the
+// camera. Only cull by:
+//   (1) optional 360-degree spherical RT distance radius around `cam_pos`,
+//   (2) valid non-zero BLAS (`blas_gpu_va != 0`),
+//   (3) bitwise IEEE-754 finite transform with `|x| <= 1e10` (never SM6 `isfinite()`!).
+
+const STATIC_PROMOTE_FRAMES: u32 = 4;
+
+static P78_SOA_STATIC_COUNT: AtomicU64 = AtomicU64::new(0);
+static P78_SOA_DYNAMIC_COUNT: AtomicU64 = AtomicU64::new(0);
+static P78_SOA_PROMOTIONS: AtomicU64 = AtomicU64::new(0);
+static P78_SOA_DEMOTIONS: AtomicU64 = AtomicU64::new(0);
+static P78_SOA_DELTAS: AtomicU64 = AtomicU64::new(0);
+static P78_SOA_RADIUS_KEPT: AtomicU64 = AtomicU64::new(0);
+static P78_SOA_RADIUS_CULLED: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RtRadiusWalkStats {
+    pub static_live: usize,
+    pub dynamic_live: usize,
+    pub emitted: usize,
+    pub culled_radius: usize,
+    pub culled_zero_blas: usize,
+    pub culled_non_finite: usize,
+    pub culled_zero_mask: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PartitionLoc {
+    is_static: bool,
+    unchanged_frames: u32,
+}
+
+/// Persistent host SoA RT registry partitioned into:
+/// - `static_scene`: world buildings/terrain/static props that rarely mutate
+///   (automatically promoted after [`STATIC_PROMOTE_FRAMES`] unchanged frames);
+/// - `dynamic_scene`: vehicles/peds/animated props updated via delta-only
+///   `UpstreamMutationBatcher` batches.
+#[derive(Default)]
+pub(crate) struct PartitionedRtSceneRegistry {
+    pub(crate) static_scene: RetainedSoaScene,
+    pub(crate) dynamic_scene: RetainedSoaScene,
+    locs: crate::host::FastMap<u64, PartitionLoc>,
+    touched_this_frame: Vec<u64>,
+    pub(crate) promotions: u64,
+    pub(crate) demotions: u64,
+    pub(crate) deltas_applied: u64,
+}
+
+#[inline(always)]
+fn row_transform_is_finite(row0: &[f32; 4], row1: &[f32; 4], row2: &[f32; 4]) -> bool {
+    let mut i = 0usize;
+    while i < 4 {
+        if (row0[i].to_bits() & TRANSFORM_MAG_MASK) > TRANSFORM_MAX_MAG
+            || (row1[i].to_bits() & TRANSFORM_MAG_MASK) > TRANSFORM_MAX_MAG
+            || (row2[i].to_bits() & TRANSFORM_MAG_MASK) > TRANSFORM_MAX_MAG
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline(always)]
+fn rt_radius_passes_scalar(
+    tx: f32,
+    ty: f32,
+    tz: f32,
+    cam: [f32; 3],
+    max_dist_sq: f32,
+    radius_on: bool,
+) -> bool {
+    if !radius_on {
+        return true;
+    }
+    let dx = tx - cam[0];
+    let dy = ty - cam[1];
+    let dz = tz - cam[2];
+    let dist_sq = (dx * dx) + ((dy * dy) + (dz * dz));
+    dist_sq <= max_dist_sq
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rt_radius_walk_block8_avx2(
+    tx: &[f32; 8],
+    ty: &[f32; 8],
+    tz: &[f32; 8],
+    cam: [f32; 3],
+    max_dist_sq: f32,
+    alive_mask: u8,
+) -> u8 {
+    use core::arch::x86_64::{
+        _CMP_LE_OQ, _mm256_add_ps, _mm256_cmp_ps, _mm256_loadu_ps, _mm256_movemask_ps,
+        _mm256_mul_ps, _mm256_set1_ps, _mm256_sub_ps,
+    };
+    if alive_mask == 0 {
+        return 0;
+    }
+    // SAFETY: caller checked `has_avx2()` and passed 8-element slices.
+    unsafe {
+        let vx = _mm256_loadu_ps(tx.as_ptr());
+        let vy = _mm256_loadu_ps(ty.as_ptr());
+        let vz = _mm256_loadu_ps(tz.as_ptr());
+        let dx = _mm256_sub_ps(vx, _mm256_set1_ps(cam[0]));
+        let dy = _mm256_sub_ps(vy, _mm256_set1_ps(cam[1]));
+        let dz = _mm256_sub_ps(vz, _mm256_set1_ps(cam[2]));
+        let d2 = _mm256_add_ps(
+            _mm256_mul_ps(dx, dx),
+            _mm256_add_ps(_mm256_mul_ps(dy, dy), _mm256_mul_ps(dz, dz)),
+        );
+        let in_r = _mm256_cmp_ps(d2, _mm256_set1_ps(max_dist_sq), _CMP_LE_OQ);
+        alive_mask & (_mm256_movemask_ps(in_r) as u8)
+    }
+}
+
+/// 360-degree RT-radius walk over one [`RetainedSoaScene`].
+/// Never primary-camera frustum culls: geometry behind and beside the camera is
+/// ALWAYS retained when inside `max_dist` (or unconditionally when `max_dist <= 0` / non-finite).
+fn rt_radius_walk_scene_with_mode(
+    scene: &RetainedSoaScene,
+    cam_pos: [f32; 3],
+    max_dist: f32,
+    write_copies: bool,
+    skip_zero_mask: bool,
+    max_out: usize,
+    out_descs: &mut Vec<AlignedDesc>,
+    mut out_copies: Option<&mut Vec<u32>>,
+    stats: &mut RtRadiusWalkStats,
+    use_avx2: bool,
+) {
+    let radius_on = max_dist.is_finite()
+        && max_dist > 0.0
+        && cam_pos.iter().all(|v| v.is_finite());
+    let max_dist_sq = if radius_on { max_dist * max_dist } else { f32::INFINITY };
+    let n = scene.slot_len();
+    let mut base = 0usize;
+    while base + 8 <= n {
+        let mut mask = ((scene.alive_bits[base >> 6] >> (base & 63)) & 0xFF) as u8;
+        if mask != 0 {
+            let mut tx = [0.0f32; 8];
+            let mut ty = [0.0f32; 8];
+            let mut tz = [0.0f32; 8];
+            let mut m = mask;
+            while m != 0 {
+                let lane = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let s = base + lane;
+                if scene.blas_gpu_va[s] == 0 {
+                    mask &= !(1u8 << lane);
+                    stats.culled_zero_blas += 1;
+                    continue;
+                }
+                if skip_zero_mask && (scene.instance_id_mask[s] >> 24) == 0 {
+                    mask &= !(1u8 << lane);
+                    stats.culled_zero_mask += 1;
+                    continue;
+                }
+                if !row_transform_is_finite(&scene.row0[s], &scene.row1[s], &scene.row2[s]) {
+                    mask &= !(1u8 << lane);
+                    stats.culled_non_finite += 1;
+                    continue;
+                }
+                tx[lane] = scene.row0[s][3];
+                ty[lane] = scene.row1[s][3];
+                tz[lane] = scene.row2[s][3];
+            }
+            if mask != 0 && radius_on {
+                let before = mask;
+                #[cfg(target_arch = "x86_64")]
+                let after = if use_avx2 {
+                    // SAFETY: caller checked `has_avx2()`.
+                    unsafe { rt_radius_walk_block8_avx2(&tx, &ty, &tz, cam_pos, max_dist_sq, before) }
+                } else {
+                    let mut out = before;
+                    let mut mm = before;
+                    while mm != 0 {
+                        let lane = mm.trailing_zeros() as usize;
+                        mm &= mm - 1;
+                        if !rt_radius_passes_scalar(tx[lane], ty[lane], tz[lane], cam_pos, max_dist_sq, true) {
+                            out &= !(1u8 << lane);
+                        }
+                    }
+                    out
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let after = {
+                    let _ = use_avx2;
+                    let mut out = before;
+                    let mut mm = before;
+                    while mm != 0 {
+                        let lane = mm.trailing_zeros() as usize;
+                        mm &= mm - 1;
+                        if !rt_radius_passes_scalar(tx[lane], ty[lane], tz[lane], cam_pos, max_dist_sq, true) {
+                            out &= !(1u8 << lane);
+                        }
+                    }
+                    out
+                };
+                stats.culled_radius += (before & !after).count_ones() as usize;
+                mask = after;
+            }
+            let mut m = mask;
+            while m != 0 {
+                let lane = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if out_descs.len() >= max_out {
+                    break;
+                }
+                let s = base + lane;
+                out_descs.push(
+                    RtInstanceDesc::from_rows(
+                        scene.row0[s],
+                        scene.row1[s],
+                        scene.row2[s],
+                        scene.instance_id_mask[s],
+                        scene.flags_sbt[s],
+                        scene.blas_gpu_va[s],
+                    )
+                    .to_aligned_desc(),
+                );
+                if write_copies
+                    && let Some(copies) = out_copies.as_deref_mut()
+                {
+                    copies.push(scene.copy_offset[s]);
+                }
+                stats.emitted += 1;
+            }
+        }
+        base += 8;
+    }
+    for s in base..n {
+        if !scene.is_alive_slot(s) {
+            continue;
+        }
+        if scene.blas_gpu_va[s] == 0 {
+            stats.culled_zero_blas += 1;
+            continue;
+        }
+        if skip_zero_mask && (scene.instance_id_mask[s] >> 24) == 0 {
+            stats.culled_zero_mask += 1;
+            continue;
+        }
+        if !row_transform_is_finite(&scene.row0[s], &scene.row1[s], &scene.row2[s]) {
+            stats.culled_non_finite += 1;
+            continue;
+        }
+        if !rt_radius_passes_scalar(
+            scene.row0[s][3],
+            scene.row1[s][3],
+            scene.row2[s][3],
+            cam_pos,
+            max_dist_sq,
+            radius_on,
+        ) {
+            stats.culled_radius += 1;
+            continue;
+        }
+        if out_descs.len() >= max_out {
+            break;
+        }
+        out_descs.push(
+            RtInstanceDesc::from_rows(
+                scene.row0[s],
+                scene.row1[s],
+                scene.row2[s],
+                scene.instance_id_mask[s],
+                scene.flags_sbt[s],
+                scene.blas_gpu_va[s],
+            )
+            .to_aligned_desc(),
+        );
+        if write_copies
+            && let Some(copies) = out_copies.as_deref_mut()
+        {
+            copies.push(scene.copy_offset[s]);
+        }
+        stats.emitted += 1;
+    }
+}
+
+impl PartitionedRtSceneRegistry {
+    #[inline]
+    pub(crate) fn static_count(&self) -> usize {
+        self.static_scene.live_count()
+    }
+
+    #[inline]
+    pub(crate) fn dynamic_count(&self) -> usize {
+        self.dynamic_scene.live_count()
+    }
+
+    fn copy_spawn_from_scene(scene: &RetainedSoaScene, key: u64) -> Option<SpawnDesc> {
+        let h = scene.handle_for_key(key)?;
+        let s = h.slot as usize;
+        Some(SpawnDesc {
+            entity_key: key,
+            aabb_min: [scene.min_x[s], scene.min_y[s], scene.min_z[s]],
+            aabb_max: [scene.max_x[s], scene.max_y[s], scene.max_z[s]],
+            row0: scene.row0[s],
+            row1: scene.row1[s],
+            row2: scene.row2[s],
+            blas_gpu_va: scene.blas_gpu_va[s],
+            instance_id_mask: scene.instance_id_mask[s],
+            flags_sbt: scene.flags_sbt[s],
+            copy_offset: scene.copy_offset[s],
+        })
+    }
+
+    fn demote_to_dynamic(&mut self, key: u64) {
+        if let Some(desc) = Self::copy_spawn_from_scene(&self.static_scene, key) {
+            let _ = self.static_scene.destroy_by_key(key);
+            let _ = self.dynamic_scene.spawn(desc);
+            self.locs.insert(
+                key,
+                PartitionLoc {
+                    is_static: false,
+                    unchanged_frames: 0,
+                },
+            );
+            self.demotions += 1;
+        }
+    }
+
+    /// Applies one delta batch emitted by `UpstreamMutationBatcher`, routing
+    /// mutations into `dynamic_scene` (demoting any modified `static_scene` entity)
+    /// and promoting unchanged dynamic entities to `static_scene` after
+    /// [`STATIC_PROMOTE_FRAMES`] quiet frames.
+    pub(crate) fn apply_batch(&mut self, mutations: &[UpstreamEntityMutation]) {
+        self.touched_this_frame.clear();
+        for m in mutations {
+            let key = m.entity_key;
+            if key == 0 {
+                continue;
+            }
+            self.touched_this_frame.push(key);
+            self.deltas_applied += 1;
+            match m.kind {
+                UPSTREAM_MUT_SPAWN => {
+                    if self.locs.get(&key).is_some_and(|loc| loc.is_static) {
+                        let _ = self.static_scene.destroy_by_key(key);
+                        self.demotions += 1;
+                    }
+                    apply_upstream_mutation(&mut self.dynamic_scene, m);
+                    self.locs.insert(
+                        key,
+                        PartitionLoc {
+                            is_static: false,
+                            unchanged_frames: 0,
+                        },
+                    );
+                }
+                UPSTREAM_MUT_UPDATE_TRANSFORM | UPSTREAM_MUT_UPDATE_LOD_BLAS => {
+                    if self.locs.get(&key).is_some_and(|loc| loc.is_static) {
+                        self.demote_to_dynamic(key);
+                    }
+                    apply_upstream_mutation(&mut self.dynamic_scene, m);
+                    if let Some(loc) = self.locs.get_mut(&key) {
+                        loc.unchanged_frames = 0;
+                    }
+                }
+                UPSTREAM_MUT_DESTROY | UPSTREAM_MUT_DESTROY_BY_KEY => {
+                    if let Some(loc) = self.locs.remove(&key) {
+                        if loc.is_static {
+                            let _ = self.static_scene.destroy_by_key(key);
+                        } else {
+                            let _ = self.dynamic_scene.destroy_by_key(key);
+                        }
+                    } else {
+                        let _ = self.static_scene.destroy_by_key(key);
+                        let _ = self.dynamic_scene.destroy_by_key(key);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Promote dynamic entities that stayed completely unchanged for `STATIC_PROMOTE_FRAMES`.
+        let mut to_promote = Vec::new();
+        for (&key, loc) in &mut self.locs {
+            if loc.is_static || self.touched_this_frame.contains(&key) {
+                continue;
+            }
+            loc.unchanged_frames = loc.unchanged_frames.saturating_add(1);
+            if loc.unchanged_frames >= STATIC_PROMOTE_FRAMES {
+                to_promote.push(key);
+            }
+        }
+        for key in to_promote {
+            if let Some(desc) = Self::copy_spawn_from_scene(&self.dynamic_scene, key) {
+                let _ = self.dynamic_scene.destroy_by_key(key);
+                let _ = self.static_scene.spawn(desc);
+                if let Some(loc) = self.locs.get_mut(&key) {
+                    loc.is_static = true;
+                }
+                self.promotions += 1;
+            }
+        }
+    }
+
+    /// Runs the lock-free native Rust AVX2 360-degree RT-radius walk across both
+    /// `static_scene` and `dynamic_scene` (scalar fallback when AVX2 is absent).
+    /// NEVER primary-camera frustum culls!
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rt_radius_walk_into(
+        &self,
+        cam_pos: [f32; 3],
+        max_dist: f32,
+        write_copies: bool,
+        skip_zero_mask: bool,
+        max_out: usize,
+        out_descs: &mut Vec<AlignedDesc>,
+        mut out_copies: Option<&mut Vec<u32>>,
+    ) -> RtRadiusWalkStats {
+        self.rt_radius_walk_with_mode(
+            cam_pos,
+            max_dist,
+            write_copies,
+            skip_zero_mask,
+            max_out,
+            out_descs,
+            out_copies.as_deref_mut(),
+            has_avx2(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rt_radius_walk_with_mode(
+        &self,
+        cam_pos: [f32; 3],
+        max_dist: f32,
+        write_copies: bool,
+        skip_zero_mask: bool,
+        max_out: usize,
+        out_descs: &mut Vec<AlignedDesc>,
+        mut out_copies: Option<&mut Vec<u32>>,
+        use_avx2: bool,
+    ) -> RtRadiusWalkStats {
+        out_descs.clear();
+        if let Some(c) = out_copies.as_deref_mut() {
+            c.clear();
+        }
+        let mut stats = RtRadiusWalkStats {
+            static_live: self.static_count(),
+            dynamic_live: self.dynamic_count(),
+            ..Default::default()
+        };
+        rt_radius_walk_scene_with_mode(
+            &self.static_scene,
+            cam_pos,
+            max_dist,
+            write_copies,
+            skip_zero_mask,
+            max_out,
+            out_descs,
+            out_copies.as_deref_mut(),
+            &mut stats,
+            use_avx2,
+        );
+        rt_radius_walk_scene_with_mode(
+            &self.dynamic_scene,
+            cam_pos,
+            max_dist,
+            write_copies,
+            skip_zero_mask,
+            max_out,
+            out_descs,
+            out_copies,
+            &mut stats,
+            use_avx2,
+        );
+        stats
+    }
+}
+
+/// Drives `UpstreamMutationBatcher` + [`PartitionedRtSceneRegistry`] + 360-degree
+/// AVX2 RT-radius walk for one live TLAS snapshot when `LARP_P78_RETAINED_SOA=1`
+/// (or `LARP_RT_UPSTREAM_SOA=1`).
+pub(super) fn p78_retained_soa_sync_and_verify(guest: &[AlignedDesc]) {
+    let frame_epoch = crate::frame::current().max(1);
+    invoke_upstream_snapshot_tap(guest, frame_epoch);
+    WORKER_RETAINED_SOA.with_borrow_mut(|mgr| {
+        let frustum = drain_upstream_inbox(&mut mgr.upstream_pending);
+        if frustum.valid != 0 || mgr.upstream_frustum.valid != 0 {
+            mgr.upstream_frustum = frustum;
+        }
+        let batch_len = mgr.upstream_pending.len();
+        if batch_len != 0 {
+            let pending = std::mem::take(&mut mgr.upstream_pending);
+            mgr.partitioned.apply_batch(&pending);
+            mgr.upstream_pending = pending;
+            mgr.upstream_pending.clear();
+            P78_SOA_DELTAS.fetch_add(batch_len as u64, Ordering::Relaxed);
+        } else if mgr.partitioned.dynamic_count() > 0 {
+            // Advance unchanged counters even on zero-delta frames so static geometry promotes.
+            mgr.partitioned.apply_batch(&[]);
+        }
+        // Walk with full un-frustum-culled 360-degree RT radius (0.0 disables radius cap so
+        // parity checks against RAGE's serial snapshot match 100% of finite non-zero-BLAS descs).
+        let walk_stats = mgr.partitioned.rt_radius_walk_into(
+            mgr.upstream_frustum.cam_pos,
+            0.0,
+            false,
+            true,
+            guest.len().max(1),
+            &mut mgr.walk_descs,
+            Some(&mut mgr.walk_copies),
+        );
+        P78_SOA_STATIC_COUNT.store(walk_stats.static_live as u64, Ordering::Relaxed);
+        P78_SOA_DYNAMIC_COUNT.store(walk_stats.dynamic_live as u64, Ordering::Relaxed);
+        P78_SOA_PROMOTIONS.store(mgr.partitioned.promotions, Ordering::Relaxed);
+        P78_SOA_DEMOTIONS.store(mgr.partitioned.demotions, Ordering::Relaxed);
+        P78_SOA_RADIUS_KEPT.fetch_add(walk_stats.emitted as u64, Ordering::Relaxed);
+        P78_SOA_RADIUS_CULLED.fetch_add(walk_stats.culled_radius as u64, Ordering::Relaxed);
+
+        if soa_verify_enabled() && (frame_epoch == 1 || frame_epoch % 30 == 0) {
+            let (soa_active, soa_hash) = instance_set_hash(&mgr.walk_descs);
+            let (serial_active, serial_hash) = instance_set_hash(guest);
+            let _ = verify_soa_vs_serial(
+                frame_epoch,
+                soa_active,
+                soa_hash,
+                serial_active,
+                serial_hash,
+            );
+        }
+    });
+}
+
+/// Formats live `LARP_P78_RETAINED_SOA` telemetry for `rt::second()`.
+pub(super) fn p78_soa_telemetry() -> Option<String> {
+    if !p78_retained_soa_enabled() && !upstream_soa_enabled() {
+        return None;
+    }
+    let st = P78_SOA_STATIC_COUNT.load(Ordering::Relaxed);
+    let dy = P78_SOA_DYNAMIC_COUNT.load(Ordering::Relaxed);
+    let prom = P78_SOA_PROMOTIONS.load(Ordering::Relaxed);
+    let dem = P78_SOA_DEMOTIONS.load(Ordering::Relaxed);
+    let deltas = P78_SOA_DELTAS.swap(0, Ordering::Relaxed);
+    let kept = P78_SOA_RADIUS_KEPT.swap(0, Ordering::Relaxed);
+    let culled = P78_SOA_RADIUS_CULLED.swap(0, Ordering::Relaxed);
+    Some(format!(
+        "static={st} dynamic={dy} promoted={prom} demoted={dem} deltas={deltas} kept={kept} radius_culled={culled}"
+    ))
 }
 
 impl RetainedSoaSceneManager {
@@ -5094,10 +5725,12 @@ pub(super) fn prepare_gpu_cull(
             if frustum.valid != 0 || mgr.upstream_frustum.valid != 0 {
                 mgr.upstream_frustum = frustum;
             }
-            for m in &mgr.upstream_pending {
-                apply_upstream_mutation(&mut mgr.upstream_scene, m);
+            if !mgr.upstream_pending.is_empty() {
+                let pending = std::mem::take(&mut mgr.upstream_pending);
+                mgr.partitioned.apply_batch(&pending);
+                mgr.upstream_pending = pending;
+                mgr.upstream_pending.clear();
             }
-            mgr.upstream_pending.clear();
         }
 
         mgr.blas.sync(live_gen, table, offsets);
@@ -5177,40 +5810,54 @@ pub(super) fn prepare_gpu_cull(
         // visibility culling, never applied to the live DXR TLAS.
         let params = tlas_safe_cull_params(count as u32, flags);
 
-        // Optional sampled parity check against RAGE's serial input descriptor hash.
+        // Optional sampled parity check comparing real resolved descriptor set hashes.
         if soa_verify_enabled() && (frame == 1 || frame % 30 == 0) {
-            let (serial_active, serial_hash) = instance_set_hash(guest);
-            let mut soa_active = 0u32;
-            let mut soa_hash = 0u64;
+            let mut soa_descs = Vec::with_capacity(slot_len);
             for i in 0..slot_len {
                 let blas_va = tlas.soa.blas_gpu_va[i];
                 let id_mask = tlas.soa.instance_id_mask[i];
                 if (id_mask >> 24) == 0 || blas_va == 0 {
                     continue;
                 }
-                soa_active = soa_active.wrapping_add(1);
-                let d = RtInstanceDesc::from_rows(
-                    tlas.soa.row0[i],
-                    tlas.soa.row1[i],
-                    tlas.soa.row2[i],
-                    id_mask,
-                    tlas.soa.flags_sbt[i],
-                    blas_va,
-                )
-                .to_aligned_desc();
-                soa_hash = soa_hash.wrapping_add(hash_guest_desc(&d.0));
+                soa_descs.push(
+                    RtInstanceDesc::from_rows(
+                        tlas.soa.row0[i],
+                        tlas.soa.row1[i],
+                        tlas.soa.row2[i],
+                        id_mask,
+                        tlas.soa.flags_sbt[i],
+                        blas_va,
+                    )
+                    .to_aligned_desc(),
+                );
             }
-            // Note: `serial_hash` hashes guest BLAS VA while `soa_hash` hashes resolved host BLAS VA,
-            // so compare active counts directly here (full resolved hash is verified in unit tests).
-            let _ = serial_hash;
+            let (soa_active, soa_hash) = instance_set_hash(&soa_descs);
+            let mut serial_resolved = Vec::with_capacity(guest.len());
+            // SAFETY: `blas` points to `mgr.blas`, disjoint from `mgr.tlases`.
+            let blas_ref = unsafe { &*blas };
+            for g in guest {
+                let mut d = *g;
+                d.0[13] &= 0x0FFF_FFFF;
+                if !transform_is_finite_aligned_fast(&d, has_avx2()) {
+                    continue;
+                }
+                let guest_blas = u64_from_pair(d.0[14], d.0[15]);
+                let (host_va, _, missed) = resolve_guest_blas(blas_ref, guest_blas);
+                if missed != 0 || host_va == 0 || (d.0[12] >> 24) == 0 {
+                    continue;
+                }
+                d.0[14] = host_va as u32;
+                d.0[15] = (host_va >> 32) as u32;
+                serial_resolved.push(d);
+            }
+            let (serial_active, serial_hash) = instance_set_hash(&serial_resolved);
             let _ = verify_soa_vs_serial(
                 frame,
                 soa_active,
-                soa_active as u64,
+                soa_hash,
                 serial_active,
-                serial_active as u64,
+                serial_hash,
             );
-            let _ = soa_hash;
         }
 
         let constants = CullerConstants::new(slot_len as u32, table_mask, &arena.layout, &params);
@@ -6854,5 +7501,163 @@ mod tests {
         assert_eq!(tlas.soa.max_y[0], 42.0);
         assert_eq!(tlas.soa.min_z[0], -7.25);
         assert_eq!(tlas.soa.max_z[0], -7.25);
+    }
+
+    #[test]
+    fn v7e4_p78_retained_soa_flag_defaults_off_and_respects_values() {
+        assert!(!parse_p78_retained_soa_enabled(None));
+        assert!(!parse_p78_retained_soa_enabled(Some("0")));
+        assert!(!parse_p78_retained_soa_enabled(Some("off")));
+        assert!(parse_p78_retained_soa_enabled(Some("1")));
+        assert!(parse_p78_retained_soa_enabled(Some("true")));
+        assert!(parse_p78_retained_soa_enabled(Some("ON")));
+    }
+
+    #[test]
+    fn v7e4_rt_radius_walk_avx2_equals_scalar_and_retains_360_behind_camera() {
+        let mut reg = PartitionedRtSceneRegistry::default();
+        let cam = [0.0f32, 0.0, 0.0];
+        let radius = 50.0f32;
+        // Mix of in-front, directly behind (+Z), left (-X), right (+X), tangent (30,40,0 => 50),
+        // beyond radius, zero BLAS, NaN transform, >1e10 transform, zero mask, plus tail > 64.
+        let mut batch = Vec::new();
+        let push_ent = |batch: &mut Vec<UpstreamEntityMutation>, key: u64, pos: [f32; 3], blas: u64, mask: u32| {
+            batch.push(UpstreamEntityMutation {
+                kind: UPSTREAM_MUT_SPAWN,
+                entity_key: key,
+                aabb_min: [pos[0] - 1.0, pos[1] - 1.0, pos[2] - 1.0],
+                aabb_max: [pos[0] + 1.0, pos[1] + 1.0, pos[2] + 1.0],
+                row0: [1.0, 0.0, 0.0, pos[0]],
+                row1: [0.0, 1.0, 0.0, pos[1]],
+                row2: [0.0, 0.0, 1.0, pos[2]],
+                blas_gpu_va: blas,
+                instance_id_mask: (mask << 24) | (key as u32 & RM_ID_MASK),
+                flags_sbt: 0x0100_0002,
+                copy_offset: key as u32 * 4,
+                ..Default::default()
+            });
+        };
+        push_ent(&mut batch, 1, [0.0, 0.0, -25.0], 0x1000, 0xFF); // front
+        push_ent(&mut batch, 2, [0.0, 0.0, 25.0], 0x2000, 0xFF);  // directly BEHIND camera!
+        push_ent(&mut batch, 3, [-30.0, 0.0, 5.0], 0x3000, 0xFF); // left/behind
+        push_ent(&mut batch, 4, [30.0, 40.0, 0.0], 0x4000, 0xFF); // exact tangent dist == 50
+        push_ent(&mut batch, 5, [30.0, 40.01, 0.0], 0x5000, 0xFF); // beyond radius
+        push_ent(&mut batch, 6, [1.0, 0.0, 1.0], 0, 0xFF);        // zero BLAS -> culled
+        push_ent(&mut batch, 7, [1.0, 0.0, 1.0], 0x7000, 0x00);   // zero mask
+        let mut nan_ent = batch[0];
+        nan_ent.entity_key = 8;
+        nan_ent.instance_id_mask = (0xFFu32 << 24) | 8;
+        nan_ent.row1[0] = f32::NAN;
+        batch.push(nan_ent);
+        let mut huge_ent = batch[0];
+        huge_ent.entity_key = 9;
+        huge_ent.instance_id_mask = (0xFFu32 << 24) | 9;
+        huge_ent.row0[3] = 1.0e11; // > 1e10 rejected by bitwise IEEE-754 check
+        batch.push(huge_ent);
+        for i in 10..77u64 {
+            let angle = (i as f32) * 0.23;
+            let r = if i % 3 == 0 { 65.0 } else { 20.0 + (i % 15) as f32 };
+            push_ent(
+                &mut batch,
+                i,
+                [angle.cos() * r, 0.0, angle.sin() * r],
+                0x8000 + i * 16,
+                0xFF,
+            );
+        }
+        reg.apply_batch(&batch);
+
+        let mut d_scalar = Vec::new();
+        let mut c_scalar = Vec::new();
+        let mut d_avx2 = Vec::new();
+        let mut c_avx2 = Vec::new();
+        let use_avx2 = has_avx2();
+        let s_sc = reg.rt_radius_walk_with_mode(
+            cam,
+            radius,
+            true,
+            true,
+            1024,
+            &mut d_scalar,
+            Some(&mut c_scalar),
+            false,
+        );
+        let s_ax = reg.rt_radius_walk_with_mode(
+            cam,
+            radius,
+            true,
+            true,
+            1024,
+            &mut d_avx2,
+            Some(&mut c_avx2),
+            use_avx2,
+        );
+        assert_eq!(s_sc, s_ax);
+        assert_eq!(d_scalar, d_avx2);
+        assert_eq!(c_scalar, c_avx2);
+        let ids: Vec<u32> = d_avx2.iter().map(|d| d.0[12] & RM_ID_MASK).collect();
+        assert!(ids.contains(&1), "front retained");
+        assert!(ids.contains(&2), "360-deg behind-camera retained");
+        assert!(ids.contains(&3), "side/behind retained");
+        assert!(ids.contains(&4), "tangent dist==radius retained");
+        assert!(!ids.contains(&5), "beyond radius culled");
+        assert!(!ids.contains(&6), "zero BLAS culled");
+        assert!(!ids.contains(&7), "zero mask culled");
+        assert!(!ids.contains(&8), "NaN transform culled");
+        assert!(!ids.contains(&9), "|x|>1e10 transform culled");
+    }
+
+    #[test]
+    fn v7e4_partitioned_registry_promotes_static_and_demotes_dynamic() {
+        let mut reg = PartitionedRtSceneRegistry::default();
+        let spawn = |key: u64, tx: f32| UpstreamEntityMutation {
+            kind: UPSTREAM_MUT_SPAWN,
+            entity_key: key,
+            aabb_min: [tx - 1.0, -1.0, -1.0],
+            aabb_max: [tx + 1.0, 1.0, 1.0],
+            row0: [1.0, 0.0, 0.0, tx],
+            row1: [0.0, 1.0, 0.0, 0.0],
+            row2: [0.0, 0.0, 1.0, 0.0],
+            blas_gpu_va: 0x1000 + key * 0x100,
+            instance_id_mask: (0xFF << 24) | key as u32,
+            flags_sbt: 0,
+            copy_offset: key as u32,
+            ..Default::default()
+        };
+        reg.apply_batch(&[spawn(1, 10.0), spawn(2, 20.0)]);
+        assert_eq!(reg.dynamic_count(), 2);
+        assert_eq!(reg.static_count(), 0);
+
+        // Keep entity 1 completely static while entity 2 moves every frame.
+        for f in 0..STATIC_PROMOTE_FRAMES {
+            reg.apply_batch(&[UpstreamEntityMutation {
+                kind: UPSTREAM_MUT_UPDATE_TRANSFORM,
+                entity_key: 2,
+                aabb_min: [20.0 + f as f32, -1.0, -1.0],
+                aabb_max: [22.0 + f as f32, 1.0, 1.0],
+                row0: [1.0, 0.0, 0.0, 21.0 + f as f32],
+                row1: [0.0, 1.0, 0.0, 0.0],
+                row2: [0.0, 0.0, 1.0, 0.0],
+                ..Default::default()
+            }]);
+        }
+        assert_eq!(reg.static_count(), 1);
+        assert_eq!(reg.dynamic_count(), 1);
+        assert_eq!(reg.promotions, 1);
+
+        // Moving entity 1 demotes it cleanly back into `dynamic_scene`.
+        reg.apply_batch(&[UpstreamEntityMutation {
+            kind: UPSTREAM_MUT_UPDATE_TRANSFORM,
+            entity_key: 1,
+            aabb_min: [15.0, -1.0, -1.0],
+            aabb_max: [17.0, 1.0, 1.0],
+            row0: [1.0, 0.0, 0.0, 16.0],
+            row1: [0.0, 1.0, 0.0, 0.0],
+            row2: [0.0, 0.0, 1.0, 0.0],
+            ..Default::default()
+        }]);
+        assert_eq!(reg.static_count(), 0);
+        assert_eq!(reg.dynamic_count(), 2);
+        assert_eq!(reg.demotions, 1);
     }
 }
