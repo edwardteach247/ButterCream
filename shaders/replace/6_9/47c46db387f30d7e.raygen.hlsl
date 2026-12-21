@@ -564,7 +564,7 @@ void comp_main()
                                 uint site1_instance_index = 0u;
                                 uint site1_primitive = 0u;
                                 uint site1_ser_hint = 0u;
-                                if (!isnan(site1_tmax) && (0.0f <= site1_tmax) && all(isfinite(site1_origin)) && all(isfinite(site1_direction)))
+                                if (!isnan(site1_tmax) && (0.0f <= site1_tmax) && all((asuint(site1_origin) & 0x7f800000u) != 0x7f800000u) && all((asuint(site1_direction) & 0x7f800000u) != 0x7f800000u))
                                 {
                                     RayDesc site1_ray = {site1_origin, 0.0f, site1_direction, min(site1_tmax, 3.402823466e+38f)};
                                     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;

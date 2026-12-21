@@ -1186,6 +1186,16 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     crate::barriers::record_textures7(&list.list7, &back);
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
+    if dlss_chosen() && asked() != 0 && precreate_enabled()
+        && let Some(format) = last_picture_format()
+    {
+        request_precreate(Made {
+            generator: Generator::Dlss,
+            picture: (d.upscale[0], d.upscale[1], format),
+            render: d.render,
+            flags: 0,
+        });
+    }
     let inputs = Inputs {
         generation,
         copies,
@@ -2973,6 +2983,212 @@ const IDLE_FRAMES: u32 = 3;
 /// Idle copy pairs of the current shape kept under VRAM pressure (`20-tequila f18e93e`).
 const KEEP_IDLE_COPIES: usize = 3;
 
+/// Load-time / early async DLSS-FG feature pre-creation (`V7-A6` `#30`):
+/// eliminates the `~665 ms` mid-gameplay `NVSDK_NGX_D3D12_CreateFeature` hitch.
+/// Default ON; `LARP_DLSS_FG_PRECREATE=0` restores synchronous first-frame creation.
+fn precreate_enabled_for(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn precreate_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| precreate_enabled_for(std::env::var("LARP_DLSS_FG_PRECREATE").ok().as_deref()))
+}
+
+struct PrecreateState {
+    last_picture_format: Option<i32>,
+    inflight: Option<Made>,
+    ready: Option<Arc<Feature>>,
+    failed_for: Option<Made>,
+}
+
+impl PrecreateState {
+    const fn new() -> Self {
+        Self { last_picture_format: None, inflight: None, ready: None, failed_for: None }
+    }
+
+    fn take_ready(&mut self, wanted: Made) -> Option<Arc<Feature>> {
+        if self.ready.as_ref().is_some_and(|f| f.made_for == wanted) {
+            self.ready.take()
+        } else {
+            None
+        }
+    }
+
+    fn begin(&mut self, wanted: Made) -> bool {
+        if wanted.generator != Generator::Dlss
+            || wanted.picture.0 == 0
+            || wanted.picture.1 == 0
+            || wanted.render[0] == 0
+            || wanted.render[1] == 0
+        {
+            return false;
+        }
+        if self.ready.as_ref().is_some_and(|f| f.made_for == wanted)
+            || self.inflight == Some(wanted)
+            || self.failed_for == Some(wanted)
+        {
+            return false;
+        }
+        // Only one pre-creation runs at a time; drop any stale feature for an older shape.
+        if self.inflight.is_some() {
+            return false;
+        }
+        if self.ready.as_ref().is_some_and(|f| f.made_for != wanted) {
+            self.ready = None;
+        }
+        self.inflight = Some(wanted);
+        true
+    }
+
+    fn finish(&mut self, wanted: Made, feature: Option<Arc<Feature>>) {
+        if self.inflight == Some(wanted) {
+            self.inflight = None;
+        }
+        match feature {
+            Some(f) => {
+                self.failed_for = None;
+                self.ready = Some(f);
+            }
+            None => {
+                self.failed_for = Some(wanted);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.ready = None;
+        self.failed_for = None;
+    }
+}
+
+static PRECREATE: Mutex<PrecreateState> = Mutex::new(PrecreateState::new());
+static PRECREATE_WAITS: AtomicU64 = AtomicU64::new(0);
+
+fn note_picture_format(format: i32) {
+    if format == 0 {
+        return;
+    }
+    let mut state = held(&PRECREATE);
+    state.last_picture_format = Some(format);
+}
+
+fn last_picture_format() -> Option<i32> {
+    held(&PRECREATE).last_picture_format
+}
+
+fn take_precreated(wanted: Made) -> Option<Arc<Feature>> {
+    held(&PRECREATE).take_ready(wanted)
+}
+
+fn clear_precreated() {
+    held(&PRECREATE).clear();
+}
+
+enum PrecreateStatus {
+    Ready(Arc<Feature>),
+    InFlight,
+    Unavailable,
+}
+
+fn poll_or_start_precreate(wanted: Made) -> PrecreateStatus {
+    if let Some(f) = take_precreated(wanted) {
+        return PrecreateStatus::Ready(f);
+    }
+    if request_precreate(wanted) {
+        return PrecreateStatus::InFlight;
+    }
+    let state = held(&PRECREATE);
+    if state.inflight == Some(wanted) {
+        PrecreateStatus::InFlight
+    } else if state.ready.as_ref().is_some_and(|f| f.made_for == wanted) {
+        drop(state);
+        take_precreated(wanted).map_or(PrecreateStatus::Unavailable, PrecreateStatus::Ready)
+    } else {
+        PrecreateStatus::Unavailable
+    }
+}
+
+fn request_precreate(wanted: Made) -> bool {
+    if !precreate_enabled() || wanted.generator != Generator::Dlss {
+        return false;
+    }
+    if !held(&PRECREATE).begin(wanted) {
+        return false;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("larp-dlssfg-precreate".into())
+        .spawn(move || precreate_worker(wanted));
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "DLSS frame generation: could not spawn async pre-create worker");
+        held(&PRECREATE).finish(wanted, None);
+        return false;
+    }
+    true
+}
+
+fn precreate_worker(wanted: Made) {
+    let started = Instant::now();
+    let built = (|| -> Option<Arc<Feature>> {
+        let host = crate::host::host()?;
+        let _ = crate::dlss::fg_ngx()?;
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: 0,
+            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: plain D3D12 object creation on the live host device; command list
+        // is executed and waited on before publishing the initialized NGX feature.
+        unsafe {
+            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&qdesc).ok()?;
+            let allocator: ID3D12CommandAllocator =
+                host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+            let list: ID3D12GraphicsCommandList = host
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .ok()?;
+            let feature = make_ngx(&list, wanted.picture, wanted.render);
+            let close_ok = list.Close().is_ok();
+            let Some(ngx) = feature.filter(|_| close_ok) else {
+                return None;
+            };
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+            let cmd_list: windows::Win32::Graphics::Direct3D12::ID3D12CommandList = list.cast().ok()?;
+            queue.ExecuteCommandLists(&[Some(cmd_list)]);
+            if queue.Signal(&fence, 1).is_err() {
+                return None;
+            }
+            let event = windows::Win32::System::Threading::CreateEventW(None, false, false, PCWSTR::null()).ok()?;
+            let wait_res = if fence.GetCompletedValue() < 1 {
+                if fence.SetEventOnCompletion(1, event).is_ok() {
+                    let _ = windows::Win32::System::Threading::WaitForSingleObject(event, 15_000);
+                }
+                fence.GetCompletedValue()
+            } else {
+                fence.GetCompletedValue()
+            };
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            if fence_device_removed(wait_res) || wait_res < 1 {
+                tracing::warn!(
+                    completed = format_args!("{wait_res:#x}"),
+                    "DLSS frame generation: async pre-create init fence did not complete cleanly"
+                );
+                return None;
+            }
+            FEATURES[Generator::Dlss.index()].fetch_add(1, Relaxed);
+            tracing::info!(
+                picture = format_args!("{}x{} format {}", wanted.picture.0, wanted.picture.1, wanted.picture.2),
+                render = format_args!("{}x{}", wanted.render[0], wanted.render[1]),
+                ms = started.elapsed().as_millis() as u64,
+                "DLSS frame generation: pre-created asynchronously (LARP_DLSS_FG_PRECREATE=0 disables)"
+            );
+            Some(Arc::new(Feature { of: Of::Ngx(ngx), made_for: wanted }))
+        }
+    })();
+    held(&PRECREATE).finish(wanted, built);
+}
+
 #[derive(Clone, Copy)]
 struct FrameReset(bool);
 
@@ -3397,6 +3613,7 @@ fn switch(
             }
         }
         if wanted == 0 {
+            clear_precreated();
             return None;
         }
     }
@@ -3466,6 +3683,7 @@ pub(crate) fn present_with_descs(
     if crate::xefg::presents() {
         return false;
     }
+    note_picture_format(format.0);
     let target = wanted();
     // Skodar: Streamline's swap chain makes, shows and paces the frames at the caller's present.
     if target.0 == Generator::Skodar {
@@ -3608,6 +3826,23 @@ pub(crate) fn present_with_descs(
         }
     };
     let mut feature = p.feature.clone().filter(|f| feature_fits(f));
+    if feature.is_none()
+        && wanted.generator == Generator::Dlss
+        && precreate_enabled()
+        && p.feature.is_none()
+    {
+        match poll_or_start_precreate(wanted) {
+            PrecreateStatus::Ready(pre) => {
+                p.feature = Some(pre.clone());
+                feature = Some(pre);
+            }
+            PrecreateStatus::InFlight => {
+                PRECREATE_WAITS.fetch_add(1, Relaxed);
+                return aside(p, &STEPPED_ASIDE);
+            }
+            PrecreateStatus::Unavailable => {}
+        }
+    }
     if feature.is_none() && p.feature.is_some() {
         // Reclaim completed retiring work and drop the replaced FG context
         // before allocating its replacement so old and new contexts do not
@@ -5983,5 +6218,33 @@ mod fg_mv_and_generation_tests {
         assert!(skodar_camera_step(Some(Some(a)), Some(b), true, false).1);
         assert!(skodar_camera_step(Some(Some(a)), Some(b), false, true).1);
         assert!(!skodar_camera_step(Some(Some(a)), Some(b), false, false).1);
+    }
+
+    #[test]
+    fn dlss_fg_precreate_env_and_state_machine() {
+        use super::{Generator, Made, PrecreateState, precreate_enabled_for};
+        assert!(precreate_enabled_for(None));
+        assert!(precreate_enabled_for(Some("1")));
+        assert!(!precreate_enabled_for(Some("0")));
+        assert!(!precreate_enabled_for(Some("off")));
+        assert!(!precreate_enabled_for(Some("false")));
+        assert!(!precreate_enabled_for(Some("no")));
+
+        let dlss = Made { generator: Generator::Dlss, picture: (1920, 1080, 24), render: [1280, 720], flags: 0 };
+        let fsr = Made { generator: Generator::Fsr, picture: (1920, 1080, 24), render: [1280, 720], flags: 0 };
+        let zero = Made { generator: Generator::Dlss, picture: (0, 1080, 24), render: [1280, 720], flags: 0 };
+
+        let mut st = PrecreateState::new();
+        assert!(!st.begin(fsr));
+        assert!(!st.begin(zero));
+        assert!(st.begin(dlss));
+        assert!(!st.begin(dlss));
+        st.finish(dlss, None);
+        assert!(!st.begin(dlss));
+        st.clear();
+        assert!(st.begin(dlss));
+        st.finish(dlss, None);
+        assert_eq!(st.inflight, None);
+        assert!(st.take_ready(dlss).is_none());
     }
 }
