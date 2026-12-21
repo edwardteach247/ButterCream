@@ -612,14 +612,28 @@ unsafe impl Sync for Pending {}
 /// Maximum number of previously-drawn graphics PSOs (plus shader-set siblings)
 /// kept resident at boot (`LARP_KEEP_USED_PSOS` or `LARP_KEEP_DRAWN_PIPELINES`:
 /// `16384` on >= 24 GiB RAM hosts, `12288` on 18..24 GiB, `1500` on <= 16 GiB
-/// per `27-cnf-kittygasm f6bfd0d`; `0`/`off` disables; `all`/`on` -> `usize::MAX`).
-fn default_keep_used_cap(ram_bytes: Option<u64>) -> usize {
-    match ram_bytes.map(|b| b >> 30) {
+/// per `27-cnf-kittygasm f6bfd0d`, or `1500` when NVIDIA's shader heap is at
+/// `<= 512 MiB` so boot-warm PSOs do not exhaust the driver heap (`ButterCream#32`/`#34`);
+/// `0`/`off` disables; `all`/`on` -> `usize::MAX`).
+const NV_SMALL_HEAP_KEEP_USED_CAP: usize = 1_500;
+
+fn default_keep_used_cap_for(ram_bytes: Option<u64>, nv_heap_mb: Option<u32>) -> usize {
+    let base = match ram_bytes.map(|b| b >> 30) {
         Some(gib) if gib >= 24 => 16_384,
         Some(gib) if gib >= 18 => 12_288,
         Some(_) => 1_500,
         None => 12_288,
+    };
+    if nv_heap_mb.is_some_and(|mb| mb <= NV_SHADER_HEAP_COMPACT_MAX_MB) {
+        base.min(NV_SMALL_HEAP_KEEP_USED_CAP)
+    } else {
+        base
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn default_keep_used_cap(ram_bytes: Option<u64>) -> usize {
+    default_keep_used_cap_for(ram_bytes, None)
 }
 
 fn parse_keep_used_cap(raw: Option<&str>, default: usize) -> usize {
@@ -638,12 +652,24 @@ fn parse_keep_used_cap(raw: Option<&str>, default: usize) -> usize {
 fn keep_used_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let default_cap = default_keep_used_cap(crate::host::total_physical_ram());
+        let ram_bytes = crate::host::total_physical_ram();
+        let heap_mb = nv_shader_heap_mb();
+        let ram_cap = default_keep_used_cap_for(ram_bytes, None);
+        let default_cap = default_keep_used_cap_for(ram_bytes, heap_mb);
         let raw = std::env::var("LARP_KEEP_USED_PSOS")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .or_else(|| std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok());
-        parse_keep_used_cap(raw.as_deref(), default_cap)
+        let cap = parse_keep_used_cap(raw.as_deref(), default_cap);
+        if raw.is_none() && default_cap < ram_cap {
+            tracing::info!(
+                cap,
+                ram_cap,
+                nv_shader_heap_mb = heap_mb.unwrap_or(0),
+                "pipelines: capping boot-warm resident graphics PSOs for <=512 MiB NVIDIA shader heap (run `larp nv-profile --mb 1024` to lift)"
+            );
+        }
+        cap
     })
 }
 
@@ -2710,6 +2736,24 @@ const PRESSURE_OFF_BELOW: u64 = 5;
 const PRESSURE_EST_KB: u64 = 134;
 const PRESSURE_LOGGED_ASKS: u64 = 20;
 const GRAVE_FRAMES: u64 = 300;
+/// Live graphics PSO watermarks when NVIDIA's driver shader heap is still at
+/// `<= 512 MiB` (`ButterCream#32`/`#34`): proactively release idle graphics PSOs
+/// back to the on-disk pipeline library before the 512 MiB heap overflows with
+/// `0x887A0005` `DXGI_ERROR_DEVICE_REMOVED`. Zero effect on `>= 1024 MiB` NVIDIA
+/// profiles or AMD/Intel GPUs.
+const NV_SMALL_HEAP_KEEP_HI: u64 = 2_400;
+const NV_SMALL_HEAP_KEEP_LO: u64 = 2_000;
+const NV_SMALL_HEAP_KEEP_CRIT: u64 = 3_200;
+
+fn nv_shader_heap_pressure(was_nv: bool, nv_heap_mb: Option<u32>, kept_draws: u64) -> (bool, bool) {
+    if !nv_heap_mb.is_some_and(|mb| mb <= NV_SHADER_HEAP_COMPACT_MAX_MB) {
+        return (false, false);
+    }
+    let threshold = if was_nv { NV_SMALL_HEAP_KEEP_LO } else { NV_SMALL_HEAP_KEEP_HI };
+    let active = kept_draws >= threshold;
+    let short_idle = kept_draws >= NV_SMALL_HEAP_KEEP_CRIT;
+    (active, short_idle)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PressureMode {
@@ -2839,6 +2883,7 @@ static ASKED_GRAPHICS: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
 static GRAVE: Mutex<VecDeque<(u64, Graved)>> = Mutex::new(VecDeque::new());
 static GRAVE_LEN: AtomicUsize = AtomicUsize::new(0);
 static PRESSURE_SHORT: AtomicBool = AtomicBool::new(false);
+static PRESSURE_NV_HEAP: AtomicBool = AtomicBool::new(false);
 static PRESSURE_RELEASED: AtomicU64 = AtomicU64::new(0);
 static PRESSURE_RELOADED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PRESSURE_WAIT_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2993,29 +3038,51 @@ pub(crate) fn pressure_pass() {
             if commit_pct >= 96 || (avail_phys < (1 << 30) && commit_pct >= 94) {
                 use_short_idle = true;
             }
-            let why = if commit_pct < 94 && !(avail_phys < (1 << 30) && commit_pct >= 90) {
+            let why_mem = if commit_pct < 94 && !(avail_phys < (1 << 30) && commit_pct >= 90) {
                 None
             } else {
                 short_of_memory_with_free(was, private, commit, limit, ram, avail_phys, keep_min_free_bytes())
             };
-            if why.is_some() != was {
-                PRESSURE_SHORT.store(why.is_some(), Ordering::Relaxed);
+            if why_mem.is_some() != was {
+                PRESSURE_SHORT.store(why_mem.is_some(), Ordering::Relaxed);
                 tracing::info!(
-                    short = why.is_some(),
-                    why = why.unwrap_or("-"),
+                    short = why_mem.is_some(),
+                    why = why_mem.unwrap_or("-"),
                     private_mb = private >> 20,
                     commit_mb = commit >> 20,
                     limit_mb = limit >> 20,
                     ram_mb = ram >> 20,
                     "pipelines release: memory pressure {}",
-                    if why.is_some() {
+                    if why_mem.is_some() {
                         "began: idle graphics pipelines will be released"
                     } else {
                         "over"
                     }
                 );
             }
-            why
+            let was_nv = PRESSURE_NV_HEAP.load(Ordering::Relaxed);
+            let heap_mb = nv_shader_heap_mb();
+            let kept_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed);
+            let (nv_active, nv_short) = nv_shader_heap_pressure(was_nv, heap_mb, kept_draws);
+            if nv_active != was_nv {
+                PRESSURE_NV_HEAP.store(nv_active, Ordering::Relaxed);
+                tracing::info!(
+                    short = nv_active,
+                    nv_shader_heap_mb = heap_mb.unwrap_or(0),
+                    kept_for_draws = kept_draws,
+                    kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+                    "pipelines release: <=512 MiB NVIDIA shader heap pressure {}",
+                    if nv_active {
+                        "began: idle graphics pipelines will be released (run `larp nv-profile --mb 1024` to lift)"
+                    } else {
+                        "over"
+                    }
+                );
+            }
+            if nv_active {
+                use_short_idle |= nv_short;
+            }
+            why_mem.or_else(|| nv_active.then_some("nv shader heap (<=512 MiB)"))
         }
         PressureMode::Off => None,
     };
@@ -3300,12 +3367,13 @@ fn default_prebind_mode_raw(ram_gib: Option<u64>) -> PrebindMode {
 }
 
 fn default_prebind_mode_for(ram_gib: Option<u64>, nv_heap_mb: Option<u32>) -> PrebindMode {
-    let base = default_prebind_mode_raw(ram_gib);
-    if base == PrebindMode::All && nv_heap_mb.is_some_and(|mb| mb <= NV_SHADER_HEAP_COMPACT_MAX_MB) {
-        PrebindMode::BlockingOnly
-    } else {
-        base
+    if nv_heap_mb.is_some_and(|mb| mb <= NV_SHADER_HEAP_COMPACT_MAX_MB) {
+        // Speculatively prebinding 2,048+ never-yet-drawn PSOs onto NVIDIA's default
+        // 512 MiB shader heap adds ~400+ MiB of untracked driver allocations at boot
+        // and triggers 0x887A0005 Device Removed minutes into play (`ButterCream#32`/`#34`).
+        return PrebindMode::Off;
     }
+    default_prebind_mode_raw(ram_gib)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3326,12 +3394,12 @@ fn prebind_mode() -> PrebindMode {
                 let ram_gib = crate::host::total_physical_ram().map(|b| b >> 30);
                 let heap_mb = nv_shader_heap_mb();
                 let mode = default_prebind_mode_for(ram_gib, heap_mb);
-                if default_prebind_mode_raw(ram_gib) == PrebindMode::All && mode != PrebindMode::All {
+                if default_prebind_mode_raw(ram_gib) != mode {
                     tracing::info!(
                         ?ram_gib,
                         nv_shader_heap_mb = heap_mb.unwrap_or(0),
                         ?mode,
-                        "pipelines: downgrading default PSO prebind for compact NVIDIA shader heap"
+                        "pipelines: disabling default PSO prebind for <=512 MiB NVIDIA shader heap (run `larp nv-profile --mb 1024` to lift)"
                     );
                 }
                 mode
@@ -7629,10 +7697,10 @@ mod tests {
 
     #[test]
     fn stage2_1_prebind_defaults_and_in_flight_ring() {
-        assert_eq!(default_prebind_mode(None), PrebindMode::Off);
-        assert_eq!(default_prebind_mode(Some(16)), PrebindMode::Off);
-        assert_eq!(default_prebind_mode(Some(32)), PrebindMode::BlockingOnly);
-        assert_eq!(default_prebind_mode(Some(64)), PrebindMode::All);
+        assert_eq!(default_prebind_mode_for(None, None), PrebindMode::Off);
+        assert_eq!(default_prebind_mode_for(Some(16), None), PrebindMode::Off);
+        assert_eq!(default_prebind_mode_for(Some(32), None), PrebindMode::BlockingOnly);
+        assert_eq!(default_prebind_mode_for(Some(64), None), PrebindMode::All);
 
         // Cached-on-disk InFlight acquires an atomic ring slot with zero disk file.
         let guard = InFlight::begin("0123456789abcdef0123456789abcdef", &[], true);
@@ -7960,16 +8028,36 @@ mod tests {
         assert_eq!(default_prebind_mode_for(Some(64), None), PrebindMode::All);
         assert_eq!(default_prebind_mode_for(Some(64), Some(1024)), PrebindMode::All);
         assert_eq!(default_prebind_mode_for(Some(64), Some(513)), PrebindMode::All);
-        assert_eq!(default_prebind_mode_for(Some(64), Some(512)), PrebindMode::BlockingOnly);
-        assert_eq!(default_prebind_mode_for(Some(64), Some(256)), PrebindMode::BlockingOnly);
-        assert_eq!(default_prebind_mode_for(Some(32), Some(512)), PrebindMode::BlockingOnly);
+        assert_eq!(default_prebind_mode_for(Some(64), Some(512)), PrebindMode::Off);
+        assert_eq!(default_prebind_mode_for(Some(64), Some(256)), PrebindMode::Off);
+        assert_eq!(default_prebind_mode_for(Some(32), Some(512)), PrebindMode::Off);
+        assert_eq!(default_prebind_mode_for(Some(32), Some(1024)), PrebindMode::BlockingOnly);
         assert_eq!(default_prebind_mode_for(Some(16), Some(512)), PrebindMode::Off);
         set_nv_shader_heap_mb(Some(512));
-        assert_eq!(default_prebind_mode(Some(64)), PrebindMode::BlockingOnly);
+        assert_eq!(default_prebind_mode(Some(64)), PrebindMode::Off);
+        assert_eq!(default_prebind_mode(Some(32)), PrebindMode::Off);
         set_nv_shader_heap_mb(Some(u32::MAX));
         assert_eq!(default_prebind_mode(Some(64)), PrebindMode::All);
         set_nv_shader_heap_mb(None);
         assert_eq!(default_prebind_mode(Some(64)), PrebindMode::All);
+    }
+
+    #[test]
+    fn small_nv_shader_heap_caps_boot_residency_and_engages_pressure_hysteresis() {
+        assert_eq!(default_keep_used_cap_for(Some(32u64 << 30), None), 16_384);
+        assert_eq!(default_keep_used_cap_for(Some(32u64 << 30), Some(1024)), 16_384);
+        assert_eq!(default_keep_used_cap_for(Some(32u64 << 30), Some(512)), 1_500);
+        assert_eq!(default_keep_used_cap_for(Some(16u64 << 30), Some(512)), 1_500);
+
+        // Non-NVIDIA and >= 1024 MiB NVIDIA profiles never engage small-heap PSO pressure.
+        assert_eq!(nv_shader_heap_pressure(false, None, 10_000), (false, false));
+        assert_eq!(nv_shader_heap_pressure(true, Some(1024), 10_000), (false, false));
+        // <= 512 MiB NVIDIA shader heap engages at 2,400, holds until < 2,000, shortens idle at 3,200.
+        assert_eq!(nv_shader_heap_pressure(false, Some(512), 2_399), (false, false));
+        assert_eq!(nv_shader_heap_pressure(false, Some(512), 2_400), (true, false));
+        assert_eq!(nv_shader_heap_pressure(true, Some(512), 2_000), (true, false));
+        assert_eq!(nv_shader_heap_pressure(true, Some(512), 1_999), (false, false));
+        assert_eq!(nv_shader_heap_pressure(false, Some(512), 3_200), (true, true));
     }
 
     #[test]
