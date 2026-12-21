@@ -240,7 +240,7 @@ pub(crate) fn translate_expanded_mesh_built(
     let _rules = by_hash::enter(by_hash::rules(c));
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
-    let l = lower::lower_expanded_mesh(&parts, layout.clone())?;
+    let l = lower_expanded_with_widen(native, p, st, io_data, res, ms, &parts, &layout)?;
     let static_samplers = l
         .samplers
         .iter()
@@ -302,6 +302,127 @@ pub(crate) fn translate_expanded_mesh_built(
         layout,
         vertices_per_group,
     })
+}
+
+/// Lowers Tier-B `MeshExpand` `cs_6_6`, adding NVIDIA-only (`wave64 && host_uses_wave32()`)
+/// recovery when `wave64 -> wave32` half-wave exchange hits a divergent branch (`GH #36`):
+/// - For whole 64-lane console-wave groups with no LDS (`threads % 64 == 0 && lds == 0`,
+///   e.g. `threads=128, lds=0`), lowers as exact 64-lane `lane_pairs` (each host wave of 32
+///   threads runs console lanes `n` and `n + 32` with zero cross-wave exchange barriers).
+/// - For single-console-wave groups (`threads <= 64`), falls back to the widened-branch
+///   retry loop.
+///
+/// AMD wave64 (`!host_uses_wave32()`) takes the untouched single-pass path identically.
+#[allow(clippy::too_many_arguments)]
+fn lower_expanded_with_widen(
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io_data: &io::Io,
+    res: &resource::Resources,
+    ms: &MeshIo,
+    base_parts: &lower::Parts<'_>,
+    layout: &ExpandedMeshLayout,
+) -> Result<lower::Lowered, ShaderError> {
+    if !(native.wave64 && lower::host_uses_wave32()) {
+        return lower::lower_expanded_mesh(base_parts, layout.clone());
+    }
+    lower::take_needs();
+    let initial = lower::lower_expanded_mesh(base_parts, layout.clone());
+    let mut needs = lower::take_needs();
+    let mut stuck = !needs.is_empty()
+        && matches!(&initial, Err(ShaderError::Unsupported { what, .. })
+            if lower::needs_every_lane(what) || *what == lower::LANE_MASK);
+    if !stuck {
+        return initial;
+    }
+    if ms.threads.is_multiple_of(64) && ms.lds_bytes == 0
+        && let Ok(paired) =
+            lower_expanded_lane_pairs(native, p, st, io_data, res, base_parts, layout)
+    {
+        return Ok(paired);
+    }
+    // Only widen when the whole threadgroup fits in one console wave (`<= 64` threads)
+    // so `exchange_halves` barriers cannot diverge across multiple console waves.
+    if ms.threads > 64 {
+        return initial;
+    }
+    let mut wide: std::collections::HashSet<usize> =
+        lower::branches_around_of(p, st, res, &needs)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    if wide.is_empty() {
+        return initial;
+    }
+    let mut last_res;
+    loop {
+        let st_w = structure::structure_wide(p, &wide)?;
+        let res_w = resource::track(p, &native.layout, native.stage, Some(&st_w))?;
+        let parts_w = lower::Parts {
+            native,
+            p,
+            st: &st_w,
+            io: io_data,
+            res: &res_w,
+            inputs: Vec::new(),
+            outputs: base_parts.outputs.clone(),
+            prims: base_parts.prims.clone(),
+            mesh_stride: base_parts.mesh_stride,
+        };
+        lower::take_needs();
+        let attempt = lower::lower_expanded_mesh(&parts_w, layout.clone());
+        needs = lower::take_needs();
+        stuck = !needs.is_empty()
+            && matches!(&attempt, Err(ShaderError::Unsupported { what, .. })
+                if lower::needs_every_lane(what) || *what == lower::LANE_MASK);
+        if !stuck {
+            return attempt;
+        }
+        let more: Vec<usize> = lower::branches_around_of(p, &st_w, &res_w, &needs)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| !wide.contains(b))
+            .collect();
+        last_res = attempt;
+        if more.is_empty() {
+            return last_res;
+        }
+        wide.extend(more);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_expanded_lane_pairs(
+    native: &NativeProgram,
+    p: &ir::Program,
+    per_lane: &structure::Structured,
+    io_data: &io::Io,
+    per_lane_res: &resource::Resources,
+    base_parts: &lower::Parts<'_>,
+    layout: &ExpandedMeshLayout,
+) -> Result<lower::Lowered, ShaderError> {
+    let wide: std::collections::HashSet<usize> = (0..p.blocks.len())
+        .filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some())
+        .collect();
+    let st_lp = structure::structure_wide(p, &wide)?;
+    let tracked = resource::track(p, &native.layout, native.stage, Some(&st_lp)).ok();
+    let res_lp = tracked.as_ref().unwrap_or(per_lane_res);
+    let parts_lp = lower::Parts {
+        native,
+        p,
+        st: &st_lp,
+        io: io_data,
+        res: res_lp,
+        inputs: Vec::new(),
+        outputs: base_parts.outputs.clone(),
+        prims: base_parts.prims.clone(),
+        mesh_stride: base_parts.mesh_stride,
+    };
+    lower::take_needs();
+    let r = lower::with_lane_pairs(|| lower::lower_expanded_mesh(&parts_lp, layout.clone()));
+    lower::take_needs();
+    r
 }
 
 /// Same as [`emit_cs_prologue_with_block`], returning `(records_uav, group_base, body_block)`.
@@ -883,5 +1004,109 @@ mod tests {
             v.validate(&mut vs_dxil).expect("validate MeshExpand pull-VS");
             v.validate(&mut vs_pruned).expect("validate pruned MeshExpand pull-VS");
         }
+    }
+
+    #[test]
+    #[ignore = "offline wave32 MeshExpand probe over real corpus"]
+    fn legacy_mesh_wave32_corpus_probe() {
+        let path = std::env::var("LARP_CORPUS").unwrap_or_else(|_| {
+            format!(
+                "{}\\larp\\cache\\pipelines\\created-shaders.bin",
+                std::env::var("LOCALAPPDATA").unwrap_or_default()
+            )
+        });
+        let bytes = std::fs::read(&path).expect("read created-shaders.bin");
+        let Some(mut rest) = bytes.strip_prefix(b"VICPSHD1") else {
+            panic!("not a VICPSHD1 shader catalog");
+        };
+        let cfg = super::super::LegacyShaderConfig {
+            mesh_emul: true,
+            bary_compat: true,
+            no_rt_miss: true,
+            no_native_16bit: true,
+            bary_exact: false,
+        };
+        let targets: std::collections::HashSet<&'static str> = [
+            "170cce65ba18927b",
+            "303fb5f0bcdd4ced",
+            "42b6510162772158",
+            "63083c777948927a",
+            "0bd4d80ad23b106b",
+            "e448056c76f7cba9",
+            "3e3a42eff1581db4",
+            "08af929a0b50ab01",
+        ]
+        .into_iter()
+        .collect();
+        struct WaveGuard(Option<bool>);
+        impl Drop for WaveGuard {
+            fn drop(&mut self) {
+                lower::TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _wg = WaveGuard(lower::TEST_HOST_WAVE32.replace(Some(true)));
+        let mut seen = std::collections::HashSet::new();
+        let mut val = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok());
+        let (mut ok, mut err, mut dxil_fail, mut target_ok, mut target_err) = (0, 0, 0, 0, 0);
+        let probe_all = std::env::var_os("LARP_PROBE_ALL").is_some_and(|v| v == "1");
+        super::super::with_config(cfg, || {
+            while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+                let Some((raw, tail)) = tail.split_at_checked(u32::from_le_bytes(*len) as usize) else {
+                    break;
+                };
+                rest = tail;
+                let h = blake3::hash(raw).to_hex()[..16].to_owned();
+                if !seen.insert(h.clone()) {
+                    continue;
+                }
+                let is_target = targets.contains(h.as_str());
+                if !probe_all && !is_target && super::super::mesh_corner::is_corner_eligible_container(raw) {
+                    continue;
+                }
+                let Ok(parsed) = Container::parse(raw) else { continue };
+                let Ok(nat) = super::super::super::translated_program(&parsed) else { continue };
+                let StageIo::Ms(ref ms) = nat.io else { continue };
+                let need_expand = is_target
+                    || !super::super::mesh_corner::is_corner_eligible_container(raw)
+                    || (probe_all && super::super::mesh_corner::translate_corner_mesh(raw).is_err());
+                if !need_expand {
+                    continue;
+                }
+                match translate_expanded_mesh(raw, None) {
+                    Ok(mut em) => {
+                        ok += 1;
+                        if is_target {
+                            target_ok += 1;
+                            eprintln!(
+                                "TARGET OK {h}: threads={} wave64={} lds={} max_v={} max_p={} wave_size_cs=ok",
+                                ms.threads, nat.wave64, ms.lds_bytes, ms.max_vertices, ms.max_primitives
+                            );
+                        }
+                        if let Some(v) = val.as_mut() {
+                            for d in [&mut em.compute.dxil, &mut em.vertex.dxil] {
+                                if let Err(e) = v.validate(d) {
+                                    dxil_fail += 1;
+                                    eprintln!("DXIL FAIL {h}: {e}");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        err += 1;
+                        if is_target {
+                            target_err += 1;
+                        }
+                        eprintln!(
+                            "EXPAND-W32 ERR {h} (target={is_target}): threads={} wave64={} lds={} max_v={} max_p={} err={e}",
+                            ms.threads, nat.wave64, ms.lds_bytes, ms.max_vertices, ms.max_primitives
+                        );
+                    }
+                }
+            }
+        });
+        eprintln!(
+            "WAVE32 MESH EXPAND PROBE: ok={ok} err={err} dxil_fail={dxil_fail} target_ok={target_ok} target_err={target_err}"
+        );
+        assert_eq!(dxil_fail, 0);
     }
 }

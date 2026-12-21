@@ -9800,7 +9800,7 @@ impl<'a> Lower<'a> {
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty()
                 // Pairing maps both logical thread IDs through the host lane.
-                || (is_real_cs && LANE_PAIRS.get());
+                || ((is_real_cs || expanded) && LANE_PAIRS.get());
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs_threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -10368,10 +10368,14 @@ impl<'a> Lower<'a> {
             pairs: &shared.pairs,
             pairs_on: shared.pairs_on,
             inputs_paired: x.native.stage == HwStage::Ps && shared.paired.is_some(),
-            mask_data: match x.native.stage {
-                HwStage::Cs => MaskData::Console,
-                HwStage::Ps | HwStage::Vs => MaskData::Host,
-                _ => MaskData::None,
+            mask_data: if expanded && LANE_PAIRS.get() {
+                MaskData::Console
+            } else {
+                match x.native.stage {
+                    HwStage::Cs => MaskData::Console,
+                    HwStage::Ps | HwStage::Vs => MaskData::Host,
+                    _ => MaskData::None,
+                }
             },
             mask_ok: false,
             ballots: FxHashMap::default(),
@@ -11622,6 +11626,9 @@ impl<'a> Lower<'a> {
         self.s.mesh = None;
         self.s.outputs.clear();
         self.s.prims.clear();
+        if LANE_PAIRS.get() {
+            self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+        }
         self.finish_lowered(true)
     }
 
