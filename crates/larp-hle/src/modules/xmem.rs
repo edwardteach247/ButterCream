@@ -382,6 +382,39 @@ fn enable_lock_memory_privilege() -> Result<(), String> {
     Ok(())
 }
 
+/// SDK-verified `winnt.h` constants for `AllocateUserPhysicalPages2` true 2 MiB
+/// hardware PDE/dTLB pages (`Windows Kits/10/Include/10.0.26100.0/um/winnt.h`).
+const MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS_TYPE: u64 = 5;
+const MEM_EXTENDED_PARAMETER_NONPAGED_LARGE: u64 = 0x0000_0008;
+
+static SE_LOCK_MEMORY_GRANTED: AtomicBool = AtomicBool::new(false);
+static LARGE_PAGE_2MB_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static LARGE_PAGE_2MB_BYTES: AtomicU64 = AtomicU64::new(0);
+static AWE_LARGE_2MB_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static AWE_LARGE_2MB_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of true 2 MiB hardware TLB backing counters across both contiguous
+/// `MEM_LARGE_PAGES` heaps and `AllocateUserPhysicalPages2` AWE chunks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LargePageStats {
+    pub se_lock_memory_granted: bool,
+    pub large_page_2mb_allocs: u64,
+    pub large_page_2mb_mb: u64,
+    pub awe_large_2mb_allocs: u64,
+    pub awe_large_2mb_mb: u64,
+}
+
+#[allow(dead_code)]
+pub(crate) fn large_page_stats_snapshot() -> LargePageStats {
+    LargePageStats {
+        se_lock_memory_granted: SE_LOCK_MEMORY_GRANTED.load(Ordering::Acquire),
+        large_page_2mb_allocs: LARGE_PAGE_2MB_ALLOCS.load(Ordering::Relaxed),
+        large_page_2mb_mb: LARGE_PAGE_2MB_BYTES.load(Ordering::Relaxed) / (MIB as u64),
+        awe_large_2mb_allocs: AWE_LARGE_2MB_ALLOCS.load(Ordering::Relaxed),
+        awe_large_2mb_mb: AWE_LARGE_2MB_BYTES.load(Ordering::Relaxed) / (MIB as u64),
+    }
+}
+
 /// Cached one-time availability probe for `2 MiB MEM_LARGE_PAGES` in `xmem`.
 /// Also probes `CreateFileMappingW(..., SEC_LARGE_PAGES, ...)` for diagnostics
 /// (physical-page sections remain 64 KiB `SEC_RESERVE` because `XMemMapPhysicalPages`
@@ -399,24 +432,26 @@ fn large_pages_available() -> bool {
             tracing::info!(
                 mode = ?mode,
                 min_page,
-                "xmem: 2 MiB MEM_LARGE_PAGES unavailable (GetLargePageMinimum != 2 MiB); falling back cleanly to 64 KiB / 4 KiB path"
+                "xmem: 2 MiB large-page TLB backing unavailable (SeLockMemoryPrivilege=false, GetLargePageMinimum != 2 MiB); falling back cleanly to 64 KiB / 4 KiB path"
             );
             return false;
         }
         if let Err(reason) = enable_lock_memory_privilege() {
+            SE_LOCK_MEMORY_GRANTED.store(false, Ordering::Release);
             if mode == LargePagesMode::On {
                 tracing::warn!(
                     reason,
-                    "xmem: LARP_XMEM_LARGE_PAGES=1 requested but unavailable; falling back cleanly to 64 KiB / 4 KiB path"
+                    "xmem: 2 MiB large-page TLB backing unavailable (SeLockMemoryPrivilege=false, mode=On); falling back cleanly to 64 KiB / 4 KiB path"
                 );
             } else {
                 tracing::info!(
                     reason,
-                    "xmem: 2 MiB MEM_LARGE_PAGES unavailable; falling back cleanly to 64 KiB / 4 KiB path"
+                    "xmem: 2 MiB large-page TLB backing unavailable (SeLockMemoryPrivilege=false, mode=Auto); falling back cleanly to 64 KiB / 4 KiB path"
                 );
             }
             return false;
         }
+        SE_LOCK_MEMORY_GRANTED.store(true, Ordering::Release);
         // SAFETY: one-time 2 MiB probe allocation immediately released below.
         let probe = unsafe {
             VirtualAlloc(
@@ -431,12 +466,12 @@ fn large_pages_available() -> bool {
             if mode == LargePagesMode::On {
                 tracing::warn!(
                     %error,
-                    "xmem: LARP_XMEM_LARGE_PAGES=1 probe VirtualAlloc(2 MiB) failed; falling back cleanly to 64 KiB / 4 KiB path"
+                    "xmem: 2 MiB large-page TLB backing unavailable (SeLockMemoryPrivilege=true, VirtualAlloc probe failed); falling back cleanly to 64 KiB / 4 KiB path"
                 );
             } else {
                 tracing::info!(
                     %error,
-                    "xmem: 2 MiB MEM_LARGE_PAGES probe failed; falling back cleanly to 64 KiB / 4 KiB path"
+                    "xmem: 2 MiB large-page TLB backing unavailable (SeLockMemoryPrivilege=true, VirtualAlloc probe failed); falling back cleanly to 64 KiB / 4 KiB path"
                 );
             }
             return false;
@@ -463,7 +498,7 @@ fn large_pages_available() -> bool {
         tracing::info!(
             mode = ?mode,
             sec_large_pages = sec_ok,
-            "xmem: 2 MiB MEM_LARGE_PAGES active for eligible PAGES_2M allocations (LARP_XMEM_LARGE_PAGES=0 disables)"
+            "xmem: 2 MiB large-page TLB backing active (SeLockMemoryPrivilege=true, LARP_XMEM_LARGE_PAGES=0 disables)"
         );
         true
     })
@@ -495,6 +530,24 @@ fn is_large_page_eligible(
         && asked_kind & (MEM_RESERVE | MEM_COMMIT) == (MEM_RESERVE | MEM_COMMIT)
         && asked_kind & FORBIDDEN_KIND == 0
         && (asked_protect & HOST_PROTECTION) == PAGE_READWRITE
+}
+
+/// Extended eligibility used only when the user explicitly opts into
+/// `LARP_XMEM_LARGE_PAGES=1`, upgrading contiguous `>= 2 MiB` heaps even when
+/// `PAGES_2M` is omitted (`auto` keeps `MEM_WRITE_WATCH` intact for dirty tracking).
+fn is_large_page_contiguous_heap_eligible(
+    mode: LargePagesMode,
+    base: usize,
+    size: usize,
+    asked_kind: u32,
+    asked_protect: u32,
+    on_demand: bool,
+) -> bool {
+    if is_large_page_eligible(base, size, asked_kind, asked_protect, on_demand) {
+        return true;
+    }
+    mode == LargePagesMode::On
+        && is_large_page_eligible(base, size, asked_kind | PAGES_2M, asked_protect, on_demand)
 }
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
@@ -621,6 +674,13 @@ fn awe_pfn_range(page_index: usize, total_pfns: usize) -> Option<(usize, usize)>
 }
 
 type AllocUserPhysFn = unsafe extern "system" fn(HANDLE, *mut usize, *mut usize) -> BOOL;
+type AllocUserPhys2Fn = unsafe extern "system" fn(
+    HANDLE,
+    *mut usize,
+    *mut usize,
+    *mut MEM_EXTENDED_PARAMETER,
+    u32,
+) -> BOOL;
 type FreeUserPhysFn = unsafe extern "system" fn(HANDLE, *mut usize, *mut usize) -> BOOL;
 type MapUserPhysFn = unsafe extern "system" fn(*mut c_void, usize, *const usize) -> BOOL;
 type MapUserPhysScatterFn = unsafe extern "system" fn(*mut *mut c_void, usize, *const usize) -> BOOL;
@@ -628,6 +688,8 @@ type MapUserPhysScatterFn = unsafe extern "system" fn(*mut *mut c_void, usize, *
 #[derive(Clone, Copy)]
 struct AweApi {
     alloc: AllocUserPhysFn,
+    alloc2: Option<AllocUserPhys2Fn>,
+    use_nonpaged_large: bool,
     free: FreeUserPhysFn,
     map: MapUserPhysFn,
     map_scatter: MapUserPhysScatterFn,
@@ -719,8 +781,20 @@ fn load_awe_api() -> Result<AweApi, String> {
             .ok_or_else(|| "MapUserPhysicalPages export unavailable".to_owned())?;
         let map_scatter_sym = GetProcAddress(k32, c"MapUserPhysicalPagesScatter".as_ptr().cast())
             .ok_or_else(|| "MapUserPhysicalPagesScatter export unavailable".to_owned())?;
+        // Dynamically resolve `AllocateUserPhysicalPages2` (kernelbase.dll first, then kernel32.dll)
+        // for true 2 MiB hardware PDE/dTLB backing via `MEM_EXTENDED_PARAMETER_NONPAGED_LARGE`.
+        let kb = GetModuleHandleA(c"kernelbase.dll".as_ptr().cast());
+        let alloc2_sym = (!kb.is_null())
+            .then(|| GetProcAddress(kb, c"AllocateUserPhysicalPages2".as_ptr().cast()))
+            .flatten()
+            .or_else(|| GetProcAddress(k32, c"AllocateUserPhysicalPages2".as_ptr().cast()));
+        let alloc2 = alloc2_sym.map(|sym| {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, AllocUserPhys2Fn>(sym)
+        });
         Ok(AweApi {
             alloc: std::mem::transmute::<unsafe extern "system" fn() -> isize, AllocUserPhysFn>(alloc_sym),
+            alloc2,
+            use_nonpaged_large: false,
             free: std::mem::transmute::<unsafe extern "system" fn() -> isize, FreeUserPhysFn>(free_sym),
             map: std::mem::transmute::<unsafe extern "system" fn() -> isize, MapUserPhysFn>(map_sym),
             map_scatter: std::mem::transmute::<unsafe extern "system" fn() -> isize, MapUserPhysScatterFn>(map_scatter_sym),
@@ -797,15 +871,45 @@ fn awe_arena_active() -> bool {
         && awe_available()
 }
 
+fn make_nonpaged_large_param() -> MEM_EXTENDED_PARAMETER {
+    let mut param = MEM_EXTENDED_PARAMETER::default();
+    param.Anonymous1._bitfield = MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS_TYPE;
+    param.Anonymous2.ULong64 = MEM_EXTENDED_PARAMETER_NONPAGED_LARGE;
+    param
+}
+
 fn probe_awe_2mb() -> Result<AweApi, String> {
     enable_lock_memory_privilege()?;
-    let api = load_awe_api()?;
+    SE_LOCK_MEMORY_GRANTED.store(true, Ordering::Release);
+    let mut api = load_awe_api()?;
 
     let mut pfns = vec![0usize; AWE_PFNS_PER_2MB];
     let mut count = AWE_PFNS_PER_2MB;
     // SAFETY: `GetCurrentProcess()` pseudo-handle and live `pfns` slice of length `count`.
     let proc = unsafe { GetCurrentProcess() };
-    let ok = unsafe { (api.alloc)(proc, &mut count, pfns.as_mut_ptr()) };
+    let mut ok = 0;
+    if let Some(alloc2) = api.alloc2 {
+        let mut param = make_nonpaged_large_param();
+        // SAFETY: SDK-verified `AllocateUserPhysicalPages2` signature + `MEM_EXTENDED_PARAMETER_NONPAGED_LARGE`.
+        ok = unsafe { alloc2(proc, &mut count, pfns.as_mut_ptr(), &mut param, 1) };
+        if ok != 0 && count == AWE_PFNS_PER_2MB {
+            api.use_nonpaged_large = true;
+            tracing::info!(
+                "xmem: AllocateUserPhysicalPages2(MEM_EXTENDED_PARAMETER_NONPAGED_LARGE) 2 MiB hardware TLB backing active"
+            );
+        } else {
+            if ok != 0 && count > 0 {
+                let mut free_count = count;
+                unsafe { (api.free)(proc, &mut free_count, pfns.as_mut_ptr()) };
+            }
+            count = AWE_PFNS_PER_2MB;
+            ok = 0;
+        }
+    }
+    if ok == 0 {
+        // SAFETY: fallback to classic `AllocateUserPhysicalPages` (4 KiB PFNs).
+        ok = unsafe { (api.alloc)(proc, &mut count, pfns.as_mut_ptr()) };
+    }
     if ok == 0 {
         return Err(format!(
             "AllocateUserPhysicalPages(2 MiB) failed: {}",
@@ -887,13 +991,41 @@ impl AweChunk {
         let mut got = pfn_count;
         // SAFETY: `GetCurrentProcess()` pseudo-handle and live `pfns` slice of length `got`.
         let proc = unsafe { GetCurrentProcess() };
-        let ok = unsafe { (api.alloc)(proc, &mut got, pfns.as_mut_ptr()) };
+        let mut used_nonpaged_large = false;
+        let mut ok = 0;
+        if api.use_nonpaged_large
+            && pages_64k == AWE_64K_PER_2MB
+            && let Some(alloc2) = api.alloc2
+        {
+            let mut param = make_nonpaged_large_param();
+            // SAFETY: exact SDK-verified `AllocateUserPhysicalPages2` + `NONPAGED_LARGE`.
+            ok = unsafe { alloc2(proc, &mut got, pfns.as_mut_ptr(), &mut param, 1) };
+            if ok != 0 && got == pfn_count {
+                used_nonpaged_large = true;
+            } else {
+                if ok != 0 && got > 0 {
+                    let mut free_count = got;
+                    unsafe { (api.free)(proc, &mut free_count, pfns.as_mut_ptr()) };
+                }
+                got = pfn_count;
+                ok = 0;
+            }
+        }
+        if ok == 0 {
+            ok = unsafe { (api.alloc)(proc, &mut got, pfns.as_mut_ptr()) };
+        }
         if ok == 0 {
             return Err(format!(
                 "AllocateUserPhysicalPages({} KiB) failed: {}",
                 pages_64k * (PAGE / 1024),
                 std::io::Error::last_os_error()
             ));
+        }
+        if used_nonpaged_large {
+            AWE_LARGE_2MB_ALLOCS.fetch_add(1, Ordering::Relaxed);
+            AWE_LARGE_2MB_BYTES.fetch_add(AWE_2MB_BYTES as u64, Ordering::Relaxed);
+            LARGE_PAGE_2MB_ALLOCS.fetch_add(1, Ordering::Relaxed);
+            LARGE_PAGE_2MB_BYTES.fetch_add(AWE_2MB_BYTES as u64, Ordering::Relaxed);
         }
         if got < pfn_count {
             if got > 0 {
@@ -1126,7 +1258,14 @@ fn virtual_alloc_aligned(
     // and the call is an unsplit 2 MiB-multiple, non-placeholder, non-on-demand
     // `MEM_RESERVE | MEM_COMMIT` `PAGE_READWRITE` allocation (`V4-E2`).
     let use_large_pages = !placeholder
-        && is_large_page_eligible(base as usize, size, asked_kind, asked_protect, on_demand)
+        && is_large_page_contiguous_heap_eligible(
+            large_pages_mode(),
+            base as usize,
+            size,
+            asked_kind,
+            asked_protect,
+            on_demand,
+        )
         && large_pages_available();
     let mut used_large_pages = use_large_pages;
     let mut kind = if use_large_pages {
@@ -1311,15 +1450,17 @@ fn virtual_alloc_aligned(
         return at;
     }
     if used_large_pages {
-        static LP_OK_COUNT: AtomicU64 = AtomicU64::new(0);
-        let n = LP_OK_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        let n = LARGE_PAGE_2MB_ALLOCS.fetch_add(1, Ordering::Relaxed) + 1;
+        LARGE_PAGE_2MB_BYTES.fetch_add(size as u64, Ordering::Relaxed);
         if n <= 8 || n.is_power_of_two() {
+            let stats = large_page_stats_snapshot();
             tracing::info!(
                 at = format_args!("{at:p}"),
                 size_mb = size / MIB,
                 flags = format_args!("{flags:#x}"),
                 protect = format_args!("{asked_protect:#x}"),
-                count = n,
+                large_page_2mb_allocs = stats.large_page_2mb_allocs,
+                large_page_2mb_mb = stats.large_page_2mb_mb,
                 "xmem: committed 2 MiB MEM_LARGE_PAGES region (MEM_WRITE_WATCH omitted)"
             );
         }
@@ -5327,6 +5468,12 @@ mod working_set_tests {
         assert!(!is_large_page_eligible(0, PAGE, rw_commit_2m, PAGE_READWRITE, false)); // < 2 MiB
         assert!(!is_large_page_eligible(0, 3 * MIB, rw_commit_2m, PAGE_READWRITE, false)); // not 2 MiB-multiple
         assert!(!is_large_page_eligible(0, 2 * MIB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, false)); // no PAGES_2M
+        assert!(!is_large_page_contiguous_heap_eligible(LargePagesMode::Auto, 0, 2 * MIB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, false));
+        assert!(is_large_page_contiguous_heap_eligible(LargePagesMode::On, 0, 2 * MIB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, false));
+        assert!(!is_large_page_contiguous_heap_eligible(LargePagesMode::On, 0, 3 * MIB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, false));
+        let ext = make_nonpaged_large_param();
+        assert_eq!(ext.Anonymous1._bitfield, 5); // MemExtendedParameterAttributeFlags
+        assert_eq!(unsafe { ext.Anonymous2.ULong64 }, 0x8); // MEM_EXTENDED_PARAMETER_NONPAGED_LARGE
         assert!(!is_large_page_eligible(0, 2 * MIB, PAGES_64K | MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, false)); // 64 KiB AWE
         assert!(!is_large_page_eligible(0, 2 * MIB, PAGES_2M | MEM_RESERVE, PAGE_READWRITE, false)); // reserve-only
         assert!(!is_large_page_eligible(0, 2 * MIB, PAGES_2M | MEM_COMMIT, PAGE_READWRITE, false)); // commit-only

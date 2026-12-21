@@ -5,7 +5,10 @@
 //!
 //! - `LARP_JOBPOOL_SCALE=<n>` (`2..=64`; default `4`; `0`/`1`/`off`/`false`/`no`
 //!   leaves the title's count untouched).
-//! - `LARP_JOBPOOL_LOG=1` (opt-in; off by default for zero background thread cost).
+//! - `LARP_JOBPOOL_LOG=1` (opt-in; uses the shared timer wheel when unified pool is active).
+
+#[path = "jobpool_timer.rs"]
+pub mod timer;
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -228,6 +231,7 @@ pub fn install(blake3_hex: &str, base: usize) {
             p.size_lookup.rva
         ),
     }
+    install_global_pool_hooks();
     if log {
         let at = Places {
             global: base + p.pool,
@@ -236,13 +240,56 @@ pub fn install(blake3_hex: &str, base: usize) {
             in_use_at: p.in_use_at,
         };
         let element_size = p.element_size;
-        if let Err(e) = std::thread::Builder::new()
+        if crate::thread_policy::chase_lev_pool_enabled() {
+            let mut window = Window::default();
+            let mut seen = false;
+            let mut last = Instant::now();
+            larp_hle::modules::dstorage::global_pool_note_threads_avoided(1);
+            let _ = timer::global().schedule_periodic(
+                "larp-jobpool-log",
+                SAMPLE_EVERY,
+                move || {
+                    match read_pool(at) {
+                        Some([size, ..]) if size != element_size => {
+                            tracing::warn!(
+                                "job pool: the pool's element size is {size:#x}, not {element_size:#x}: not the pool the table names; no more lines"
+                            );
+                            return false;
+                        }
+                        Some([_, count, in_use]) => {
+                            seen = true;
+                            window.sample(count, in_use);
+                        }
+                        None => {}
+                    }
+                    if last.elapsed() >= LINE_EVERY {
+                        if seen {
+                            tracing::info!("{}", window.text());
+                        }
+                        window = Window {
+                            count: window.count,
+                            ..Window::default()
+                        };
+                        last = Instant::now();
+                    }
+                    true
+                },
+            );
+        } else if let Err(e) = std::thread::Builder::new()
             .name("larp jobpool".into())
             .spawn(move || sample(at, element_size))
         {
             tracing::warn!("job pool: no 5 s lines: {e}");
         }
     }
+}
+
+/// Installs process-wide `UnifiedWorkPool` (Frame CCD0/P-core + Background CCD1/E-core)
+/// and shared `TimerWheel` hooks into `larp-gpu` / `larp-hle` when
+/// `LARP_UNIFIED_WORK_POOL=1` or `LARP_CHASE_LEV_POOL=1`. Idempotent and zero-cost
+/// when disabled (default `0`).
+pub fn install_global_pool_hooks() {
+    chase_lev::install_global_hooks();
 }
 
 #[cfg(test)]
@@ -332,7 +379,8 @@ mod tests {
 }
 
 /// Lock-free Chase-Lev work-stealing deque and topology-pinned unified worker
-/// pool (`LARP_CHASE_LEV_POOL=0|1`, default `0` for clean Tier 1 A/B).
+/// pool (`LARP_UNIFIED_WORK_POOL=0|1` or `LARP_CHASE_LEV_POOL=0|1`, default `0`
+/// for clean Tier 1 A/B).
 ///
 /// Memory model follows Le et al. (PPoPP 2013), *"Correct and Efficient
 /// Work-Stealing for Weak Memory Models"*, storing heap-boxed `*mut T` as
@@ -340,7 +388,6 @@ mod tests {
 /// rings remain allocated at stable addresses until the deque itself drops, so
 /// concurrent stealers never dereference freed storage and non-`Copy` task
 /// closures never experience speculative `ptr::read` aliasing UB.
-#[allow(dead_code)]
 pub mod chase_lev {
     use std::cell::{Cell, UnsafeCell};
     use std::collections::VecDeque;
@@ -559,22 +606,29 @@ pub mod chase_lev {
 
     impl UnifiedWorkPool {
         /// Creates a pool sized to `worker_count` (bounded by [`crate::thread_policy::unified_worker_cap`]).
+        #[allow(dead_code)]
         pub fn new(requested: usize) -> Self {
+            Self::new_tier(requested, false)
+        }
+
+        /// Creates a topology-pinned pool for either Frame tier (`background = false`,
+        /// CCD0/P-core preferred) or Background tier (`background = true`, CCD1/E-core preferred).
+        pub fn new_tier(requested: usize, background: bool) -> Self {
             let topo = larp_hle::cpus::this_pc();
             let cap = crate::thread_policy::unified_worker_cap(
                 larp_hle::cpus::usable(),
                 topo.fast_cores,
             );
             let worker_count = requested.clamp(1, cap);
-            Self::spawn_exact(worker_count, true)
+            Self::spawn_exact(worker_count, true, background)
         }
 
         #[cfg(test)]
         fn new_for_test(worker_count: usize) -> Self {
-            Self::spawn_exact(worker_count.max(1), false)
+            Self::spawn_exact(worker_count.max(1), false, false)
         }
 
-        fn spawn_exact(worker_count: usize, pin: bool) -> Self {
+        fn spawn_exact(worker_count: usize, pin: bool, background: bool) -> Self {
             static NEXT_POOL_ID: AtomicUsize = AtomicUsize::new(1);
             let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
             let deques = (0..worker_count)
@@ -589,14 +643,15 @@ pub mod chase_lev {
                 steals: AtomicUsize::new(0),
                 executed: AtomicUsize::new(0),
             });
+            let prefix = if background { "larp-cl-bg" } else { "larp-cl-fg" };
             let mut workers = Vec::with_capacity(worker_count);
             for idx in 0..worker_count {
                 let s = Arc::clone(&shared);
                 let handle = std::thread::Builder::new()
-                    .name(format!("larp-cl-{idx}"))
+                    .name(format!("{prefix}-{idx}"))
                     .spawn(move || {
                         if pin {
-                            let _ = crate::thread_policy::pin_current_worker(idx);
+                            let _ = crate::thread_policy::pin_current_worker_tier(idx, background);
                         }
                         CURRENT_WORKER.with(|cell| cell.set(Some((pool_id, idx))));
                         worker_loop(&s, idx);
@@ -759,28 +814,121 @@ pub mod chase_lev {
         }
     }
 
-    /// Returns the process-wide unified Chase-Lev pool when `LARP_CHASE_LEV_POOL=1`,
-    /// or `None` with zero threads and zero overhead when disabled (default `0`).
-    #[allow(dead_code)]
-    pub fn global_pool() -> Option<&'static UnifiedWorkPool> {
-        if !crate::thread_policy::chase_lev_pool_enabled() {
-            return None;
-        }
-        static POOL: OnceLock<UnifiedWorkPool> = OnceLock::new();
-        Some(POOL.get_or_init(|| {
+    /// Pair of topology-pinned worker tiers (Frame CCD0/P-core + Background CCD1/E-core).
+    pub struct GlobalPools {
+        pub frame: UnifiedWorkPool,
+        pub background: UnifiedWorkPool,
+    }
+
+    fn init_global_pools() -> &'static GlobalPools {
+        static POOLS: OnceLock<GlobalPools> = OnceLock::new();
+        POOLS.get_or_init(|| {
             let topo = larp_hle::cpus::this_pc();
             let cap = crate::thread_policy::unified_worker_cap(
                 larp_hle::cpus::usable(),
                 topo.fast_cores,
             );
+            let (frame_w, bg_w) = crate::thread_policy::unified_tier_split(cap);
             tracing::info!(
-                workers = cap,
+                pool_workers = frame_w + bg_w,
+                frame_workers = frame_w,
+                bg_workers = bg_w,
                 fast_cores = topo.fast_cores,
                 usable = larp_hle::cpus::usable(),
-                "jobpool: LARP_CHASE_LEV_POOL=1 unified topology-pinned work-stealing runtime active"
+                "jobpool: unified topology-pinned Chase-Lev pools active (LARP_UNIFIED_WORK_POOL / LARP_CHASE_LEV_POOL)"
             );
-            UnifiedWorkPool::new(cap)
-        }))
+            GlobalPools {
+                frame: UnifiedWorkPool::new_tier(frame_w, false),
+                background: UnifiedWorkPool::new_tier(bg_w, true),
+            }
+        })
+    }
+
+    /// Returns the process-wide Frame-tier Chase-Lev pool when
+    /// `LARP_UNIFIED_WORK_POOL=1` or `LARP_CHASE_LEV_POOL=1`, or `None` with
+    /// zero threads and zero overhead when disabled (default `0`).
+    pub fn global_pool() -> Option<&'static UnifiedWorkPool> {
+        crate::thread_policy::chase_lev_pool_enabled().then(|| &init_global_pools().frame)
+    }
+
+    /// Returns the process-wide Background-tier Chase-Lev pool when enabled.
+    pub fn global_bg_pool() -> Option<&'static UnifiedWorkPool> {
+        crate::thread_policy::chase_lev_pool_enabled().then(|| &init_global_pools().background)
+    }
+
+    fn hook_submit_frame(job: Job) {
+        if let Some(p) = global_pool() {
+            p.submit(job);
+        } else {
+            job();
+        }
+    }
+
+    fn hook_submit_bg(job: Job) {
+        if let Some(p) = global_bg_pool() {
+            p.submit(job);
+        } else {
+            job();
+        }
+    }
+
+    fn hook_schedule_periodic(
+        name: &'static str,
+        interval: std::time::Duration,
+        cb: Box<dyn FnMut() -> bool + Send + 'static>,
+    ) {
+        let mut cb = cb;
+        let _ = super::timer::global().schedule_periodic(name, interval, move || cb());
+    }
+
+    /// Registers the unified Frame/Background Chase-Lev pools and shared timer
+    /// wheel with `larp-gpu` and `larp-hle` (zero threads when disabled) and
+    /// schedules 5 s pool telemetry on the shared timer wheel.
+    pub fn install_global_hooks() {
+        if !crate::thread_policy::chase_lev_pool_enabled() {
+            return;
+        }
+        static INSTALLED: OnceLock<()> = OnceLock::new();
+        INSTALLED.get_or_init(|| {
+            let pools = init_global_pools();
+            larp_hle::modules::dstorage::install_global_pool_hooks(
+                hook_submit_frame,
+                hook_submit_bg,
+                hook_schedule_periodic,
+            );
+            let pool_workers = pools.frame.worker_count() + pools.background.worker_count();
+            tracing::info!(
+                os_threads_avoided = larp_hle::modules::dstorage::global_pool_threads_avoided(),
+                pool_workers,
+                jobs_executed = pools.frame.executed_count() + pools.background.executed_count(),
+                timer_tasks_active = super::timer::global_active_tasks(),
+                "jobpool: unified pool hooks installed"
+            );
+            let _ = super::timer::global().schedule_periodic(
+                "larp-unified-pool-stats",
+                super::LINE_EVERY,
+                move || {
+                    let pools = init_global_pools();
+                    let os_threads_avoided =
+                        larp_hle::modules::dstorage::global_pool_threads_avoided();
+                    let jobs_executed =
+                        pools.frame.executed_count() + pools.background.executed_count();
+                    let steals = pools.frame.steal_count() + pools.background.steal_count();
+                    let timer_tasks_active = super::timer::global_active_tasks();
+                    tracing::info!(
+                        os_threads_avoided,
+                        pool_workers,
+                        jobs_executed,
+                        frame_executed = pools.frame.executed_count(),
+                        bg_executed = pools.background.executed_count(),
+                        steals,
+                        timer_tasks_active,
+                        "jobpool: unified work pool telemetry"
+                    );
+                    true
+                },
+            );
+        });
     }
 
     #[cfg(test)]
@@ -924,8 +1072,11 @@ pub mod chase_lev {
             assert!(crate::thread_policy::unified_worker_cap(64, 8) <= 24);
             assert!(crate::thread_policy::unified_worker_cap(64, 16) <= 36);
             // Default env (unset) leaves global_pool disabled with zero threads.
-            if std::env::var_os("LARP_CHASE_LEV_POOL").is_none() {
+            if std::env::var_os("LARP_UNIFIED_WORK_POOL").is_none()
+                && std::env::var_os("LARP_CHASE_LEV_POOL").is_none()
+            {
                 assert!(global_pool().is_none());
+                assert!(global_bg_pool().is_none());
             }
         }
     }
