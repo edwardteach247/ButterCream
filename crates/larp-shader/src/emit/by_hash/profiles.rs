@@ -2,25 +2,23 @@
 // grouped by profile to eliminate per-row enum repetition (97 verified hashes across 15 profiles).
 // Not part of `crate::sources()`: each program's cache key takes what applies (`rules_for`).
 //
-// `V6-D3` audit vs `OptProfile::Auto` (`bitcode/opt.rs:2960-3005`):
-// - 0 hashes retired blindly (no `CardTimes`/pressure run possible in isolation).
-// - `lower.rs:21588` (`half_unpack_block_local_for`) IS now gated on `self.high_scalar_pressure`
-//   (`ir_high_scalar_pressure`) for `OptProfile::Auto`; however, the 29 `Aggressive*` pins
-//   (23 `AggressiveSinkRematWide` + 4 `AggressiveSinkRemat` + 1 `AggressiveRemat` + 1 `Aggressive`)
-//   are KEPT because `ir_high_scalar_pressure` is not mathematically equivalent to DXIL
-//   `ScalarPressure::analyze` (`loop_backedge_vgprs > 80`), the 6 non-Wide entries differ in
-//   `OptConfig`, and `by_hash.rs:1919` locks the table at 97 until live `CardTimes` A/B retires them.
-// - 10 `WideLoads` + 3 `BalancedRematWide` (= 13) overlap `Auto`'s default / `high_pressure`
-//   `OptConfig` tiers; kept pinned against VGPR/handle/LDS threshold drift (`est_vgprs=64/84`,
-//   `inv=10`, `lds>=24 KiB && vgprs>=72`, `backedge>80`) until live `CardTimes` A/B confirms.
-// - 7 `Standard` pins guard hot-loop shaders against `Auto` `WideLoads`/`Balanced` promotion.
-// - 48 remaining entries (`18 BalancedSinkRematWide`, `8 LoopOnlyDescWide`, `8 NoHoistWide`,
-//   `4 BalancedSinkRemat`, `3 NoFixed`, `3 NoHoist`, `2 RematOnly`, `2 BalancedRemat`) use
-//   distinct `OptConfig` combinations `Auto` never emits.
+// `V7-D2` full 97-pin audit vs `OptProfile::Auto` (`bitcode/opt.rs::opt_config_for`):
+// - `LARP_RETIRE_PROFILE_PINS=1` (default OFF for safe A/B testing with `visual-guard` + `CardTimes`)
+//   retires **36 redundant pins** covered by `Auto`'s generalized register-pressure budgeting
+//   (exact table `RETIRED_PIN_CANDIDATES` in `bitcode/opt.rs`, logged once with count `36/97`):
+//   - 23 `AggressiveSinkRematWide` (`Auto` tier when `loop_backedge_vgprs > 80`)
+//   - 10 `WideLoads` (`Auto` default tier when `< 84` VGPRs)
+//   -  3 `BalancedRematWide` (`Auto` high-pressure tier when `>= 84` VGPRs / high-LDS / `>= 64` + `>= 10` inv)
+// - **61 pins KEPT pinned** (distinct `OptConfig` combinations `Auto` does not emit identically,
+//   awaiting live `CardTimes` A/B before permanent removal):
+//   - 18 `BalancedSinkRematWide`, 8 `LoopOnlyDescWide`, 8 `NoHoistWide`, 7 `Standard`,
+//     4 `AggressiveSinkRemat`, 4 `BalancedSinkRemat`, 3 `NoFixed`, 3 `NoHoist`,
+//     2 `RematOnly`, 2 `BalancedRemat`, 1 `AggressiveRemat`, 1 `Aggressive`.
+// - All 97 entries remain present in this `include!()` slice so `by_hash.rs:1930` stays valid.
 // - Cross-audit: 6 hashes overlap orthogonal `tune_table.rs` entries (no `OptProfile` override);
 //   12 hashes also have files in `shaders/replace/` (`1cd9bc63`, `21e71a82`, `2561af95`,
 //   `2dc364df`, `3084ebdc`, `488b12f5`, `48e74d16`, `6318f669`, `78a7a69c`, `940c2635`,
-//   `d9fcb8a4`, `df11dcd0`) — keep pinned until Wave D3 finishes replacement retirement.
+//   `d9fcb8a4`, `df11dcd0`) — keep pinned until replacement retirement finishes.
 &[
     (OptProfile::AggressiveSinkRematWide, &[
         0x9c15_f00b_c280_65f6, 0xd6db_a265_fd10_bc2b, 0x776d_835d_a5ff_a646, 0xc7fe_ccae_4e01_e454,
