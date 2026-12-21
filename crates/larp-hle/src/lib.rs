@@ -77,6 +77,7 @@ pub use larp_gpu::antilag;
 pub use larp_gpu::bench_ipc;
 pub use larp_gpu::framecap;
 pub use larp_gpu::monitor;
+pub use larp_gpu::onewriter;
 pub use larp_gpu::overlay;
 pub use larp_gpu::screenshot;
 pub use larp_gpu::tdr;

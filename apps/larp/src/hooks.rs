@@ -2119,26 +2119,10 @@ fn frame_ahead(blake3_hex: &str, base: usize) {
 /// holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-#[repr(align(64))]
-struct CacheAlignedLock(std::sync::Mutex<()>);
-
-impl std::ops::Deref for CacheAlignedLock {
-    type Target = std::sync::Mutex<()>;
-    #[inline(always)]
-    fn deref(&self) -> &std::sync::Mutex<()> {
-        &self.0
-    }
-}
-
 const GLOBAL_TABLE_STRIPES: usize = 64;
-static GLOBAL_TABLE_LOCKS: [CacheAlignedLock; GLOBAL_TABLE_STRIPES] =
-    [const { CacheAlignedLock(std::sync::Mutex::new(())) }; GLOBAL_TABLE_STRIPES];
+static GLOBAL_TABLE_WRITERS: larp_hle::onewriter::OneWriter<GLOBAL_TABLE_STRIPES> =
+    larp_hle::onewriter::OneWriter::new();
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-thread_local! {
-    /// This thread is inside a bind that holds a stripe lock (a block's setter
-    /// may bind another block; skipping nested locking prevents cross-stripe deadlocks).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
 /// `desc_global_table_bind_compute_q(context, block)`: the function, with
@@ -2194,10 +2178,12 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    let is_written = || {
+        index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+            // SAFETY: the title's array of a byte per block, in its image.
+            && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
+    };
+    if is_written() {
         return original(context, block);
     }
     if FRAME_HEAP_BUFFER.load(Ordering::Relaxed) != 0 && !frame_heaps_laid() {
@@ -2214,28 +2200,29 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
             }
         });
     }
-    let stripe = &GLOBAL_TABLE_LOCKS[index & (GLOBAL_TABLE_STRIPES - 1)];
-    let held = match stripe.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-            if waited.is_power_of_two() {
-                tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                     first binds",
-                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
-                );
-            }
-            stripe.lock().unwrap_or_else(|e| e.into_inner())
+    let slot = index & (GLOBAL_TABLE_STRIPES - 1);
+    let me = larp_hle::onewriter::this_thread();
+    match GLOBAL_TABLE_WRITERS.claim_guard(slot, me, is_written, || {
+        let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+        if waited.is_power_of_two() {
+            tracing::debug!(
+                "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
+                 first binds",
+                GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+            );
         }
-    };
-    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    GLOBAL_TABLE_INSIDE.set(true);
-    let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
-    drop(held);
-    result
+    }) {
+        Ok(_guard) => {
+            GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            original(context, block)
+        }
+        Err(
+            larp_hle::onewriter::Claim::Done
+            | larp_hle::onewriter::Claim::Inside
+            | larp_hle::onewriter::Claim::Circle,
+        ) => original(context, block),
+        Err(larp_hle::onewriter::Claim::Mine) => original(context, block),
+    }
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {

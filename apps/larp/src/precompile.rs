@@ -562,7 +562,9 @@ pub(crate) fn merge_worker_roots(private: &Path, main: &Path) -> Result<usize> {
 /// compiler processes on 32 GiB systems.
 pub(crate) fn default_split(logical: usize, ram_gib: Option<u64>) -> (usize, usize) {
     match ram_gib {
-        Some(ram) if ram <= 36 => (2, (logical / 2).clamp(2, 4)),
+        // Keep <= 2 processes on <= 36 GiB RAM (avoids 4-proc ~9.2 GiB WS spike),
+        // while allowing up to 8 threads/proc on 16-24T laptops (#30: 10.3 min -> ~5 min).
+        Some(ram) if ram <= 36 => (2, (logical / 2).clamp(2, 8)),
         _ => {
             let procs = (logical / 4).clamp(2, 8);
             (procs, (logical / procs).clamp(2, 4))
