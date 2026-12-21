@@ -557,7 +557,8 @@ pub(crate) fn build_pull_vs(
             for p in &layout.prims {
                 let prow = p.row.expect("checked");
                 let overlaps = out.iter().any(|(o, _)| {
-                    o.row == Some(prow) && o.col < p.col + p.cols && p.col < o.col + o.cols
+                    o.row == Some(prow)
+                        && (o.interp != 1 || (o.col < p.col + p.cols && p.col < o.col + o.cols))
                 });
                 let row = if overlaps {
                     out.iter().filter_map(|(e, _)| e.row).map(|r| r + 1).max().unwrap_or(0)
@@ -594,6 +595,38 @@ pub(crate) fn build_pull_vs(
                     },
                     PullSource::Weights,
                 ));
+            }
+        }
+    }
+    // DXIL requires all elements packed into the same output register row to share one
+    // compatible interpolation mode: any integer or flat (`1`) element forces the row flat,
+    // otherwise all siblings in the row adopt the first element's mode.
+    {
+        let mut rows: std::collections::HashMap<u32, (bool, Option<u8>)> =
+            std::collections::HashMap::new();
+        for (e, _) in &out {
+            if e.interp == 0 {
+                continue;
+            }
+            let Some(row) = e.row else { continue };
+            let entry = rows.entry(row).or_insert((false, None));
+            if e.interp == 1 || !matches!(e.comp, 8 | 9) {
+                entry.0 = true;
+            } else if entry.1.is_none() {
+                entry.1 = Some(e.interp);
+            }
+        }
+        for (e, _) in &mut out {
+            if e.interp == 0 {
+                continue;
+            }
+            let Some(&(flat, first)) = e.row.and_then(|r| rows.get(&r)) else {
+                continue;
+            };
+            if flat {
+                e.interp = 1;
+            } else if let Some(mode) = first {
+                e.interp = mode;
             }
         }
     }

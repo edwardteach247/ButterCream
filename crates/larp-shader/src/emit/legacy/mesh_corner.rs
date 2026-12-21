@@ -41,6 +41,7 @@ pub(crate) enum CornerPass {
     Prim {
         group: V,
         mid_block: usize,
+        degenerate: usize,
         culled: V,
     },
     /// Pass B: evaluate vertex outputs for `v_idx` unpacked from Pass A.
@@ -55,6 +56,7 @@ pub(crate) enum CornerPass {
 /// Per-lowering state carried inside `Lower` only while lowering a `MeshCorner` shader.
 pub(crate) struct CornerState {
     pub pass: CornerPass,
+    pub pass_entry: usize,
     pub prim_cur: Option<V>,
     pub prim_out: Vec<Option<V>>,
     pub prim_phi: Vec<Option<V>>,
@@ -65,9 +67,10 @@ pub(crate) struct CornerState {
 }
 
 impl CornerState {
-    pub(crate) fn new(pass: CornerPass, blocks: usize) -> Self {
+    pub(crate) fn new(pass: CornerPass, pass_entry: usize, blocks: usize) -> Self {
         Self {
             pass,
+            pass_entry,
             prim_cur: None,
             prim_out: vec![None; blocks],
             prim_phi: vec![None; blocks],
@@ -78,8 +81,9 @@ impl CornerState {
         }
     }
 
-    pub(crate) fn begin_pass_b(&mut self, pass: CornerPass, blocks: usize) {
+    pub(crate) fn begin_pass_b(&mut self, pass: CornerPass, pass_entry: usize, blocks: usize) {
         self.pass = pass;
+        self.pass_entry = pass_entry;
         self.pos_cur = None;
         self.pos_out.clear();
         self.pos_out.resize(blocks, None);
@@ -548,5 +552,166 @@ mod tests {
                 v.validate(&mut vs).expect("validate MeshCorner VS");
             }
         });
+    }
+
+    #[test]
+    #[ignore = "offline real-corpus Pascal MeshCorner/MeshExpand DXIL validator"]
+    fn legacy_mesh_real_corpus_audit() {
+        let path = std::env::var("LARP_CORPUS").unwrap_or_else(|_| {
+            format!(
+                "{}\\larp\\cache\\pipelines\\created-shaders.bin",
+                std::env::var("LOCALAPPDATA").unwrap_or_default()
+            )
+        });
+        let bytes = std::fs::read(&path).expect("read created-shaders.bin");
+        let Some(mut rest) = bytes.strip_prefix(b"VICPSHD1") else {
+            panic!("not a VICPSHD1 shader catalog");
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut meshes = Vec::new();
+        while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+            let Some((c, tail)) = tail.split_at_checked(u32::from_le_bytes(*len) as usize) else {
+                break;
+            };
+            let h = blake3::hash(c).to_hex()[..16].to_owned();
+            if seen.insert(h.clone())
+                && let Ok(parsed) = Container::parse(c)
+                && let Ok(nat) = super::super::super::translated_program(&parsed)
+                && nat.stage == HwStage::Ms
+            {
+                meshes.push((h, c));
+            }
+            rest = tail;
+        }
+        let cfg = super::super::LegacyShaderConfig {
+            mesh_emul: true,
+            bary_compat: true,
+            no_rt_miss: true,
+            no_native_16bit: true,
+            bary_exact: false,
+        };
+        let mut corner_ok = 0usize;
+        let mut corner_err = 0usize;
+        let mut corner_panic = 0usize;
+        let mut expand_ok = 0usize;
+        let mut expand_err = 0usize;
+        let mut expand_panic = 0usize;
+        let mut dxil_fail = 0usize;
+        let mut val = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok());
+        super::super::with_config(cfg, || {
+            for (h, raw) in &meshes {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if is_corner_eligible_container(raw) {
+                        match translate_corner_mesh(raw) {
+                            Ok(cm) => Ok((true, vec![cm.vertex.dxil])),
+                            Err(e) => Err((true, format!("{e}"))),
+                        }
+                    } else {
+                        match super::super::mesh_expand::translate_expanded_mesh(raw, None) {
+                            Ok(em) => Ok((false, vec![em.compute.dxil, em.vertex.dxil])),
+                            Err(e) => Err((false, format!("{e}"))),
+                        }
+                    }
+                }));
+                match res {
+                    Ok(Ok((true, mut dxils))) => {
+                        corner_ok += 1;
+                        if let Some(v) = val.as_mut() {
+                            for d in &mut dxils {
+                                if let Err(e) = v.validate(d) {
+                                    dxil_fail += 1;
+                                    if dxil_fail <= 5 {
+                                        eprintln!("DXIL FAIL corner {h}: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Ok((false, mut dxils))) => {
+                        expand_ok += 1;
+                        if let Some(v) = val.as_mut() {
+                            for d in &mut dxils {
+                                if let Err(e) = v.validate(d) {
+                                    dxil_fail += 1;
+                                    if dxil_fail <= 5 {
+                                        eprintln!("DXIL FAIL expand {h}: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err((true, e))) => {
+                        corner_err += 1;
+                        if corner_err <= 5 {
+                            eprintln!("CORNER ERR {h}: {e}");
+                        }
+                        // Fallback to Tier-B MeshExpand just like host runtime!
+                        let exp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            super::super::mesh_expand::translate_expanded_mesh(raw, None)
+                        }));
+                        match exp {
+                            Ok(Ok(mut em)) => {
+                                expand_ok += 1;
+                                if let Some(v) = val.as_mut() {
+                                    for d in [&mut em.compute.dxil, &mut em.vertex.dxil] {
+                                        if let Err(e) = v.validate(d) {
+                                            dxil_fail += 1;
+                                            if dxil_fail <= 5 {
+                                                eprintln!("DXIL FAIL expand-fb {h}: {e}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(Err(e2)) => {
+                                expand_err += 1;
+                                if expand_err <= 5 {
+                                    eprintln!("EXPAND-FB ERR {h}: {e2}");
+                                }
+                            }
+                            Err(_) => {
+                                expand_panic += 1;
+                                if expand_panic <= 5 {
+                                    eprintln!("EXPAND-FB PANIC {h}");
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err((false, e))) => {
+                        expand_err += 1;
+                        if expand_err <= 5 {
+                            eprintln!("EXPAND ERR {h}: {e}");
+                        }
+                    }
+                    Err(_) => {
+                        if is_corner_eligible_container(raw) {
+                            corner_panic += 1;
+                            if corner_panic <= 5 {
+                                eprintln!("CORNER PANIC {h}");
+                            }
+                        } else {
+                            expand_panic += 1;
+                            if expand_panic <= 5 {
+                                eprintln!("EXPAND PANIC {h}");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        eprintln!(
+            "LEGACY MESH CORPUS: total={} corner_ok={} corner_err={} corner_panic={} expand_ok={} expand_err={} expand_panic={} dxil_fail={}",
+            meshes.len(),
+            corner_ok,
+            corner_err,
+            corner_panic,
+            expand_ok,
+            expand_err,
+            expand_panic,
+            dxil_fail
+        );
+        assert_eq!(corner_panic, 0);
+        assert_eq!(expand_panic, 0);
+        assert_eq!(dxil_fail, 0);
     }
 }

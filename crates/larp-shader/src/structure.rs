@@ -316,7 +316,7 @@ impl Bools {
     }
 
     /// A table with the nodes and variables of `self`, without its memo of results.
-    fn same_nodes(&self) -> Self {
+    pub(crate) fn same_nodes(&self) -> Self {
         Bools {
             nodes: self.nodes.clone(),
             next: self.next.clone(),

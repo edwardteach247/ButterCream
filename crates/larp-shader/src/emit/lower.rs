@@ -11462,8 +11462,10 @@ impl<'a> Lower<'a> {
             CornerPass::Prim {
                 group,
                 mid_block,
+                degenerate: emit_degenerate,
                 culled,
             },
+            pass_a_entry,
             p.blocks.len(),
         ));
         self.flat = Some(_flat_prim);
@@ -11487,6 +11489,7 @@ impl<'a> Lower<'a> {
                 degenerate: emit_degenerate,
                 bary_out_id,
             },
+            pass_b_entry,
             p.blocks.len(),
         );
         for (n, &b) in order.iter().enumerate() {
@@ -11572,6 +11575,8 @@ impl<'a> Lower<'a> {
         self.s.sync_lds_size();
         self.s.m.prune_trailing_barriers(&self.trailing_barriers);
         self.s.mesh = None;
+        self.s.outputs.clear();
+        self.s.prims.clear();
         self.finish_lowered(true)
     }
 
@@ -11642,6 +11647,22 @@ impl<'a> Lower<'a> {
         self.div_fmas_divs.clear();
         self.mbcnt_lo_full.clear();
         self.flat = None;
+        self.mesh_counts = None;
+        self.mesh_report = None;
+        self.mesh_call = None;
+        self.mesh_writes.clear();
+        self.gone.clear();
+        self.wave64_ballots.clear();
+        self.lane_batch.clear();
+        self.quad_live.clear();
+        self.quad_live_on.clear();
+        self.span = None;
+        self.ray_queries.clear();
+        self.capture = None;
+        self.submerged_pixel_uv = None;
+        self.guard_depth = 0;
+        self.trailing_barriers.clear();
+        self.meets.clear();
     }
 
     fn lower_legacy_blocks(
@@ -13329,7 +13350,7 @@ impl<'a> Lower<'a> {
                     return Ok(all_ones);
                 }
                 let at = match self.def_block.get(&lo) {
-                    None => self.s.entry,
+                    None => self.pass_entry(),
                     Some(&b) if b == self.cur_ir => self.cur,
                     Some(&b) => self.tail[b].ok_or("a lane mask written after its use")?,
                 };
@@ -15335,7 +15356,7 @@ impl<'a> Lower<'a> {
         if self.corner.is_some() {
             let made = self.def_block.get(&scc).copied();
             let at = match made {
-                None => self.s.entry,
+                None => self.pass_entry(),
                 Some(b) if b == self.cur_ir => self.cur,
                 Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
             };
@@ -15505,7 +15526,8 @@ impl<'a> Lower<'a> {
         } else if self.wave_split {
             let f = self.console_thread();
             let k63 = self.s.m.i32(63);
-            self.s.m.bin(self.s.entry, Bin::And, f, k63)
+            let e = self.pass_entry();
+            self.s.m.bin(e, Bin::And, f, k63)
         } else {
             self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])
         };
@@ -16396,13 +16418,21 @@ impl<'a> Lower<'a> {
         if self.x.native.wave64 { 64 } else { 32 }
     }
 
+    /// Entry block that dominates the currently active lowering pass (`pass_a_entry` or
+    /// `pass_b_entry` while lowering a `MeshCorner` shader, else `self.s.entry`).
+    #[inline]
+    fn pass_entry(&self) -> usize {
+        self.corner.as_ref().map_or(self.s.entry, |cs| cs.pass_entry)
+    }
+
     fn lane_index(&mut self) -> V {
         if self.s.mesh.is_some() {
             // The console's lane: mesh code reads no other lanes, so host
             // waves need not match the console's.
             let f = self.mesh_thread();
             let m = self.s.m.i32(self.wave() - 1);
-            return self.s.m.bin(self.s.entry, Bin::And, f, m);
+            let e = self.pass_entry();
+            return self.s.m.bin(e, Bin::And, f, m);
         }
         self.s.op(
             self.cur,
@@ -27334,6 +27364,10 @@ impl<'a> Lower<'a> {
         {
             return Err("a 16-bit output the stage data does not mark");
         }
+        let corner_vert = matches!(
+            self.corner.as_ref().map(|cs| cs.pass),
+            Some(super::legacy::mesh_corner::CornerPass::Vert { .. })
+        );
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {
             let flat = self.mesh_thread();
@@ -27372,27 +27406,34 @@ impl<'a> Lower<'a> {
                 }
                 _ => mesh_guard,
             };
+            // Track `SV_Position` export in the dominating pre-guard block BEFORE `begin_guarded`
+            // splits `self.cur`, so `pos_cur` strictly dominates the post-guard join and exits!
+            if corner_vert && matches!(e.target, Target::Position(0)) {
+                let tru = self.s.m.bool(true);
+                let cs = self.corner.as_mut().expect("corner");
+                let prev = cs.pos_cur.unwrap_or_else(|| self.s.m.bool(false));
+                cs.pos_cur = Some(match mesh_guard {
+                    Some(g) => self.s.m.select(self.cur, g, tru, prev),
+                    None => tru,
+                });
+            }
             let at = self.begin_guarded(mesh_guard);
             if matches!(e.target, Target::Position(0)) {
                 self.mesh_check_vertex(flat);
             }
             at
         } else {
+            if corner_vert && matches!(e.target, Target::Position(0)) {
+                let tru = self.s.m.bool(true);
+                let cs = self.corner.as_mut().expect("corner");
+                let prev = cs.pos_cur.unwrap_or_else(|| self.s.m.bool(false));
+                cs.pos_cur = Some(match guard {
+                    Some(g) => self.s.m.select(self.cur, g, tru, prev),
+                    None => tru,
+                });
+            }
             None
         };
-        let corner_vert = matches!(
-            self.corner.as_ref().map(|cs| cs.pass),
-            Some(super::legacy::mesh_corner::CornerPass::Vert { .. })
-        );
-        if corner_vert && matches!(e.target, Target::Position(0)) {
-            let tru = self.s.m.bool(true);
-            let cs = self.corner.as_mut().expect("corner");
-            let prev = cs.pos_cur.unwrap_or_else(|| self.s.m.bool(false));
-            cs.pos_cur = Some(match guard {
-                Some(g) => self.s.m.select(self.cur, g, tru, prev),
-                None => tru,
-            });
-        }
         let emit_mesh_ops = mesh && !corner_vert && self.expand.is_none();
         let (name, opcode) = match (emit_mesh_ops, primitive) {
             (false, _) => ("storeOutput", 5),
@@ -28008,6 +28049,12 @@ impl<'a> Lower<'a> {
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
     fn abort_block(&mut self) -> usize {
+        if let Some(cs) = &self.corner {
+            return match cs.pass {
+                super::legacy::mesh_corner::CornerPass::Prim { degenerate, .. }
+                | super::legacy::mesh_corner::CornerPass::Vert { degenerate, .. } => degenerate,
+            };
+        }
         if let Some(a) = self.abort {
             return a;
         }

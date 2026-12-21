@@ -1860,6 +1860,23 @@ impl HostPipeline {
         if legacy_mesh && !crate::legacy::compat().mesh_emul {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
+        // On legacy GPUs lacking mesh shaders (`V7-L1`), lower Tier-A `MeshCorner` ONCE
+        // up front so root signatures (`GlobalVs` / bespoke), `Stage` binding plans, and
+        // graphics PSOs share the lowered VS's exact `user_data` and root descriptors.
+        let legacy_corner = if legacy_mesh {
+            mesh.and_then(|ms| {
+                if super::blobs::is_cached_only() {
+                    ms.legacy_corner
+                        .get()
+                        .and_then(Option::as_ref)
+                        .map(|(t, v)| (t, *v))
+                } else {
+                    ms.legacy_corner()
+                }
+            })
+        } else {
+            None
+        };
         // Each stage: `(shader, visibility, quad_masked, unpacked_hpairs)`.
         let mut any_unpacked = false;
         let stages = if let Some(cs) = compute {
@@ -1880,7 +1897,9 @@ impl HostPipeline {
             let pixel = find("pixel");
             let (first_unpacked, pixel_unpacked) =
                 if larp_shader::emit::hpairs::level() == larp_shader::emit::hpairs::Level::On {
-                    let first_t = if cached_only {
+                    let first_t = if let Some((ct, _)) = legacy_corner {
+                        ct
+                    } else if cached_only {
                         first_shader.translated.get()?.as_ref()?
                     } else {
                         first_shader.translated()?
@@ -1915,7 +1934,20 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false, false)));
             stages
         };
-        fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool, unpacked: bool) -> Option<&Translated> {
+        fn translation_inner(
+            s: &Shader,
+            use_legacy_corner: bool,
+            quad: bool,
+            fallback: bool,
+            lean: bool,
+            unpacked: bool,
+        ) -> Option<&Translated> {
+            if use_legacy_corner
+                && s.stage == "mesh"
+                && let Some((ct, _)) = s.legacy_corner.get().and_then(Option::as_ref)
+            {
+                return Some(ct);
+            }
             if super::blobs::is_cached_only() {
                 let slot = if unpacked {
                     match (lean, quad) {
@@ -1961,6 +1993,18 @@ impl HostPipeline {
                 s.translated()
             }
         }
+        fn translation_native(s: &Shader, quad: bool, fallback: bool, lean: bool, unpacked: bool) -> Option<&Translated> {
+            translation_inner(s, false, quad, fallback, lean, unpacked)
+        }
+        fn translation_legacy(s: &Shader, quad: bool, fallback: bool, lean: bool, unpacked: bool) -> Option<&Translated> {
+            translation_inner(s, true, quad, fallback, lean, unpacked)
+        }
+        let translation: fn(&Shader, bool, bool, bool, bool) -> Option<&Translated> =
+            if legacy_corner.is_some() {
+                translation_legacy
+            } else {
+                translation_native
+            };
         let mut can_fallback = false;
         for (i, &(s, _, quad, unpacked)) in stages.iter().enumerate() {
             let selected = translation(s, quad, fallback, lean.of(i), unpacked)?;
@@ -2049,7 +2093,7 @@ impl HostPipeline {
         };
         let (root, root_blob, stage_bindings, sampler_places) = if fixed_list.is_none()
             && let Some(global) =
-                try_global_root_signature(host, compute.is_some(), mesh.is_some() && !legacy_mesh, &stages, fallback, lean, translation)
+                try_global_root_signature(host, compute.is_some(), mesh.is_some() && !legacy_mesh, &stages, fallback, lean, &translation)
         {
             global
         } else {
@@ -2707,23 +2751,90 @@ impl HostPipeline {
         if let Some(first) = mesh {
             let ms = translation(stages[0].0, stages[0].2, fallback, lean.of(0), stages[0].3)?;
             if legacy_mesh {
-                let ms_container = first.container.get(crate::memman::Kind::Container);
                 let pixel_bytes = code_bytes(&code(1));
-                let req = crate::legacy::MeshLowerRequest {
-                    ms_hash: &first.hash,
-                    ms_container: &ms_container,
-                    ps_hash: stages.get(1).map(|(ps, _, _, _)| ps.hash.as_str()),
-                    ps_dxil: (!pixel_bytes.is_empty()).then_some(pixel_bytes),
-                    bary_mode: crate::legacy::compat().bary_mode,
-                };
-                let orig_bindings = crate::legacy::BindingParity {
-                    user_data_dwords: ms.host.user_data_dwords(),
-                    static_sampler_count: ms.host.static_samplers.len(),
-                    root_cbvs: ms.host.root_cbvs.clone(),
-                    root_srvs: ms.host.root_srvs.clone(),
-                    root_uavs: ms.host.root_uavs.clone(),
-                };
-                let res = crate::legacy::build_mesh_pipeline(
+                let res = if let Some((corner_t, vertices_per_group)) = legacy_corner {
+                    let vs_dxil = corner_t.dxil();
+                    if let MissingCapAction::Refuse(why) = missing_cap_action(caps, &vs_dxil, false) {
+                        Err(format!("corner VS lacks host cap: {why}"))
+                    } else if vs_dxil.is_empty() {
+                        Err("corner mesh artifact has empty VS DXIL".to_owned())
+                    } else if vertices_per_group == 0 || !vertices_per_group.is_multiple_of(3) {
+                        Err(format!(
+                            "corner mesh vertices_per_group ({vertices_per_group}) must be a positive multiple of 3"
+                        ))
+                    } else {
+                        let pso_name = g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
+                            super::blobs::name_root_places(
+                                "mesh corner",
+                                &root_blob,
+                                &sampler_places,
+                                &[&vs_dxil, pixel_bytes],
+                                state,
+                            )
+                        });
+                        if !warming || !super::blobs::has_blob_on_disk(&pso_name) {
+                            super::blobs::label(format!("{shaders:?} (legacy corner)"));
+                        }
+                        let desc = crate::legacy::mesh_corner::corner_graphics_desc(
+                            &crate::legacy::mesh_corner::CornerPsoDesc {
+                                root: &root,
+                                vs: &vs_dxil,
+                                ps: pixel_bytes,
+                                blend: host_blend(&g.blend, &g.targets),
+                                sample_mask,
+                                raster,
+                                depth: g.depth,
+                                targets: g.targets,
+                                depth_format: g.depth_format,
+                                samples: g.samples,
+                                flags,
+                            },
+                        );
+                        let made = if depth_bounds {
+                            graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &pso_name, cache)
+                        } else {
+                            super::blobs::pipeline_with_lib(
+                                &host.device,
+                                &pso_name,
+                                "graphics",
+                                cache,
+                                |lib, wname| unsafe { lib.LoadGraphicsPipeline(wname, &desc) },
+                                |cached| unsafe {
+                                    let mode = if cached.is_some() { "load" } else { "make" };
+                                    super::blobs::create_graphics_pso(
+                                        &host.device,
+                                        &*with_cached(&desc, cached, |d, c| d.CachedPSO = c),
+                                        mode,
+                                    )
+                                },
+                            )
+                        };
+                        made.map(|pso| {
+                            (
+                                pso,
+                                crate::legacy::MeshExec::CornerVs { vertices_per_group },
+                                None,
+                            )
+                        })
+                        .map_err(|e| format!("corner mesh graphics PSO refused: {e}"))
+                    }
+                } else {
+                    let ms_container = first.container.get(crate::memman::Kind::Container);
+                    let req = crate::legacy::MeshLowerRequest {
+                        ms_hash: &first.hash,
+                        ms_container: &ms_container,
+                        ps_hash: stages.get(1).map(|(ps, _, _, _)| ps.hash.as_str()),
+                        ps_dxil: (!pixel_bytes.is_empty()).then_some(pixel_bytes),
+                        bary_mode: crate::legacy::compat().bary_mode,
+                    };
+                    let orig_bindings = crate::legacy::BindingParity {
+                        user_data_dwords: ms.host.user_data_dwords(),
+                        static_sampler_count: ms.host.static_samplers.len(),
+                        root_cbvs: ms.host.root_cbvs.clone(),
+                        root_srvs: ms.host.root_srvs.clone(),
+                        root_uavs: ms.host.root_uavs.clone(),
+                    };
+                    crate::legacy::build_mesh_pipeline(
                     &req,
                     |artifact| {
                         if let MissingCapAction::Refuse(why) = missing_cap_action(caps, &artifact.vs_dxil, false) {
@@ -3368,7 +3479,8 @@ impl HostPipeline {
                             Some((vs_root, expanded_stages)),
                         ))
                     },
-                );
+                )
+                };
                 let (pso, mesh_exec, expanded_override) = match res {
                     Ok(triple) => triple,
                     Err(why) => {
@@ -4334,7 +4446,7 @@ fn try_global_root_signature<'a>(
     stages: &[(&'a Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, bool)],
     fallback: bool,
     lean: LeanStages,
-    translation: fn(&'a Shader, bool, bool, bool, bool) -> Option<&'a Translated>,
+    translation: impl Fn(&'a Shader, bool, bool, bool, bool) -> Option<&'a Translated>,
 ) -> Option<(ID3D12RootSignature, Arc<[u8]>, Vec<StageBindingTuple>, Vec<u8>)> {
     if !larp_shader::emit::global_root_sig_enabled() {
         return None;
