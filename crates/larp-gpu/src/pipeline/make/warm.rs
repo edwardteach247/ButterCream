@@ -11,7 +11,7 @@
 //! - `used_only`: warm compute + previously drawn graphics pipelines only; leave
 //!   unseen pipelines to first draw.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -474,6 +474,215 @@ impl Later {
     }
 }
 
+/// Free-RAM warmup gate (`W14C-7` / `W14C-12`, clean-room from `90-blackwall-core 6867a4b`):
+/// pauses speculative/background warmup submissions when free commit or physical RAM
+/// drops below safe floors (`3 GiB` commit / `2 GiB` RAM, hysteresis resume at `4.5 GiB` / `3 GiB`)
+/// so 16 GB RAM PCs don't thrash the pagefile. Default ON; `LARP_WARM_RAM_GATE=0` disables.
+const RAM_GATE_PAUSE_COMMIT: u64 = 3 << 30;
+const RAM_GATE_PAUSE_PHYS: u64 = 2 << 30;
+const RAM_GATE_RESUME_COMMIT: u64 = 9 << 29;
+const RAM_GATE_RESUME_PHYS: u64 = 3 << 30;
+
+static RAM_GATE_PAUSED: AtomicBool = AtomicBool::new(false);
+static RAM_GATE_REFUSED: AtomicU64 = AtomicU64::new(0);
+static RAM_GATE_SAMPLED: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+
+fn ram_gate_enabled_for(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn ram_gate_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ram_gate_enabled_for(std::env::var("LARP_WARM_RAM_GATE").ok().as_deref()))
+}
+
+fn ram_gate_next_paused(paused: bool, headroom: Option<(u64, u64)>) -> bool {
+    let Some((avail_commit, avail_phys)) = headroom else {
+        return paused;
+    };
+    if paused {
+        !(avail_commit >= RAM_GATE_RESUME_COMMIT && avail_phys >= RAM_GATE_RESUME_PHYS)
+    } else {
+        avail_commit < RAM_GATE_PAUSE_COMMIT || avail_phys < RAM_GATE_PAUSE_PHYS
+    }
+}
+
+pub(super) fn ram_gate_allows() -> bool {
+    if !ram_gate_enabled() {
+        return true;
+    }
+    if let Ok(mut guard) = RAM_GATE_SAMPLED.try_lock() {
+        let stale = guard.is_none_or(|(at, _)| at.elapsed() >= Duration::from_millis(250));
+        if stale {
+            let headroom = super::memory_headroom();
+            let prev = RAM_GATE_PAUSED.load(Relaxed);
+            let next = ram_gate_next_paused(prev, headroom);
+            if next != prev {
+                RAM_GATE_PAUSED.store(next, Relaxed);
+                let (commit_mb, phys_mb) = headroom.map_or((0, 0), |(c, p)| (c >> 20, p >> 20));
+                if next {
+                    tracing::warn!(
+                        avail_commit_mb = commit_mb,
+                        avail_phys_mb = phys_mb,
+                        "warm ram gate: pausing speculative warmup below safe headroom (LARP_WARM_RAM_GATE=0 disables)"
+                    );
+                } else {
+                    tracing::info!(
+                        avail_commit_mb = commit_mb,
+                        avail_phys_mb = phys_mb,
+                        "warm ram gate: headroom recovered, resuming speculative warmup"
+                    );
+                }
+            }
+            *guard = Some((Instant::now(), !next));
+            return !next;
+        }
+        return guard.is_some_and(|(_, ok)| ok);
+    }
+    !RAM_GATE_PAUSED.load(Relaxed)
+}
+
+#[inline]
+pub(super) fn ram_gate_note_refused(n: u64) {
+    RAM_GATE_REFUSED.fetch_add(n, Relaxed);
+}
+
+#[allow(dead_code)]
+pub(super) fn ram_gate_refused() -> u64 {
+    RAM_GATE_REFUSED.load(Relaxed)
+}
+
+/// Scales offline `precompile` worker cap cleanly on high-thread CPUs (`V7-A6` `#30`)
+/// while honoring live free RAM/commit headroom (avoiding fixed `2x4` stalls on 24T laptops).
+pub(super) fn precompile_worker_cap(
+    logical: usize,
+    ram_mib: Option<u64>,
+    avail_headroom: Option<(u64, u64)>,
+    offline: bool,
+) -> usize {
+    let base_ram = match ram_mib {
+        Some(mib) => {
+            let (reserve, per_w) = if offline { (3072u64, 400u64) } else { (5632u64, 512u64) };
+            ((mib.saturating_sub(reserve) / per_w) as usize).clamp(2, 64)
+        }
+        None => 16,
+    };
+    let core_cap = logical.min(base_ram).clamp(2, 64);
+    let Some((avail_commit, avail_phys)) = avail_headroom else {
+        return core_cap;
+    };
+    const MIB: u64 = 1 << 20;
+    let (res_phys, res_commit, per_w) = if offline {
+        (1536u64, 2560u64, 320u64)
+    } else {
+        (2304u64, 3584u64, 384u64)
+    };
+    let by_phys = ((avail_phys / MIB).saturating_sub(res_phys) / per_w) as usize;
+    let by_commit = ((avail_commit / MIB).saturating_sub(res_commit) / per_w) as usize;
+    by_phys.min(by_commit).clamp(2, core_cap)
+}
+
+/// Bounded per-key store of deferred PSO build holders (`W14C-12`, clean-room from
+/// `90-blackwall-core 6867a4b`). Only holders whose queue submission was accepted are
+/// stored; a refused submission stores nothing so retries fall through to inline compile
+/// instead of waiting forever on a holder no worker will fill.
+pub(super) const DEFERRED_BUILDS_CAP: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeferredBuildAction {
+    TakeReady,
+    Pending,
+    CompileInline,
+    Failed,
+}
+
+pub(super) fn decide_deferred_build(
+    result_ready: bool,
+    failed: bool,
+    deferred_retry: bool,
+    accepted: bool,
+) -> DeferredBuildAction {
+    if result_ready {
+        return DeferredBuildAction::TakeReady;
+    }
+    if failed {
+        return DeferredBuildAction::Failed;
+    }
+    if deferred_retry || accepted {
+        DeferredBuildAction::Pending
+    } else {
+        DeferredBuildAction::CompileInline
+    }
+}
+
+pub(super) struct DeferredBuilds {
+    cap: usize,
+    order: VecDeque<String>,
+    entries: HashMap<String, Arc<Pending>>,
+    evicted: u64,
+}
+
+impl DeferredBuilds {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+            evicted: 0,
+        }
+    }
+
+    pub(super) fn find(&self, key: &str) -> Option<Arc<Pending>> {
+        self.entries.get(key).cloned()
+    }
+
+    /// Keeps `holder` under `key` only when `accepted` is true (i.e. this call's
+    /// queue submission was accepted by the worker pool).
+    pub(super) fn keep_if_accepted(&mut self, key: &str, holder: Arc<Pending>, accepted: bool) -> bool {
+        if !accepted {
+            return false;
+        }
+        if self.entries.contains_key(key) {
+            self.entries.insert(key.to_owned(), holder);
+            return true;
+        }
+        while self.entries.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front()
+                && self.entries.remove(&oldest).is_some()
+            {
+                self.evicted = self.evicted.saturating_add(1);
+            }
+        }
+        let owned = key.to_owned();
+        self.order.push_back(owned.clone());
+        self.entries.insert(owned, holder);
+        true
+    }
+
+    pub(super) fn take(&mut self, key: &str) -> Option<Arc<Pending>> {
+        let removed = self.entries.remove(key)?;
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        Some(removed)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn evicted(&self) -> u64 {
+        self.evicted
+    }
+}
+
+pub(super) fn deferred_builds() -> &'static Mutex<DeferredBuilds> {
+    static STORE: OnceLock<Mutex<DeferredBuilds>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(DeferredBuilds::new(DEFERRED_BUILDS_CAP)))
+}
+
 static OVER: AtomicBool = AtomicBool::new(false);
 static HANDED_START: AtomicU64 = AtomicU64::new(0);
 
@@ -545,6 +754,10 @@ pub(super) fn start_extra(ready: bool, waiting: u64) -> bool {
         );
         return false;
     }
+    if !ram_gate_allows() {
+        ram_gate_note_refused(1);
+        return true;
+    }
     let room = (super::WORKERS.load(Relaxed) * 2).saturating_sub(waiting);
     if room > 0 {
         HANDED_START.fetch_add(hand(room), Relaxed);
@@ -571,6 +784,10 @@ fn later_makes() {
         if crate::commit_pressure::play_warm_stopped() {
             tracing::info!("LARP_WARM=used: stopped deferred background warm under commit pressure");
             return;
+        }
+        if !ram_gate_allows() {
+            ram_gate_note_refused(1);
+            continue;
         }
         world.tick();
         let ph = phase();
@@ -627,5 +844,70 @@ mod tests {
         assert_eq!(boost_target_for(8, 32, true), 24);
         assert_eq!(boost_target_for(8, 16, true), 16);
         assert_eq!(boost_target_for(8, 32, false), 8);
+    }
+
+    #[test]
+    fn ram_gate_hysteresis_and_env_toggle() {
+        assert!(ram_gate_enabled_for(None));
+        assert!(ram_gate_enabled_for(Some("1")));
+        assert!(!ram_gate_enabled_for(Some("0")));
+        assert!(!ram_gate_enabled_for(Some("off")));
+
+        // Healthy stays unpaused.
+        assert!(!ram_gate_next_paused(false, Some((8 << 30, 6 << 30))));
+        // Below pause floor trips pause.
+        assert!(ram_gate_next_paused(false, Some((2 << 30, 6 << 30))));
+        assert!(ram_gate_next_paused(false, Some((8 << 30, 1 << 30))));
+        // Hysteresis deadband keeps paused until BOTH resume floors are cleared.
+        assert!(ram_gate_next_paused(true, Some((4 << 30, 4 << 30))));
+        assert!(ram_gate_next_paused(true, Some((6 << 30, 2 << 30))));
+        assert!(!ram_gate_next_paused(true, Some((5 << 30, 4 << 30))));
+        // Missing sample keeps current state.
+        assert!(ram_gate_next_paused(true, None));
+        assert!(!ram_gate_next_paused(false, None));
+    }
+
+    #[test]
+    fn deferred_builds_verdict_and_accepted_only_eviction() {
+        assert_eq!(decide_deferred_build(true, false, false, false), DeferredBuildAction::TakeReady);
+        assert_eq!(decide_deferred_build(false, true, true, false), DeferredBuildAction::Failed);
+        assert_eq!(decide_deferred_build(false, false, false, true), DeferredBuildAction::Pending);
+        assert_eq!(decide_deferred_build(false, false, true, false), DeferredBuildAction::Pending);
+        assert_eq!(decide_deferred_build(false, false, false, false), DeferredBuildAction::CompileInline);
+
+        let a = Arc::new(Pending::new(Vec::new(), None));
+        let b = Arc::new(Pending::new(Vec::new(), None));
+        let mut store = DeferredBuilds::new(1);
+        // Refused submission must NEVER keep a holder.
+        assert!(!store.keep_if_accepted("k1", a.clone(), false));
+        assert_eq!(store.len(), 0);
+        // Accepted submission is stored and can be found/evicted.
+        assert!(store.keep_if_accepted("k1", a.clone(), true));
+        assert!(store.find("k1").is_some());
+        assert!(store.keep_if_accepted("k2", b.clone(), true));
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.evicted(), 1);
+        assert!(store.find("k1").is_none());
+        // Retry of evicted key whose fresh submission was refused stores nothing.
+        assert!(!store.keep_if_accepted("k1", a, false));
+        assert!(store.find("k1").is_none());
+        assert!(store.take("k2").is_some());
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn precompile_worker_cap_scales_on_24t_and_respects_free_ram() {
+        // 24T, 32 GiB RAM, healthy headroom -> scales far above 2x4 (=8)!
+        assert_eq!(
+            precompile_worker_cap(24, Some(32 * 1024), Some((24 << 30, 20 << 30)), true),
+            24
+        );
+        // 24T, 16 GiB RAM, healthy headroom -> scales cleanly without 2x4 bottleneck.
+        assert!(precompile_worker_cap(24, Some(16 * 1024), Some((12 << 30, 10 << 30)), true) >= 16);
+        // Tight free RAM clamps workers down safely instead of thrashing pagefile.
+        assert_eq!(
+            precompile_worker_cap(24, Some(16 * 1024), Some((4 << 30, 2200 << 20)), true),
+            2
+        );
     }
 }

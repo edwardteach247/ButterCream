@@ -15,10 +15,9 @@
 //   cell, the median of it, B+0x0 [0x34] and the half-float at element 1024 of A+0xc0. The last slice to visit is
 //   min(slices - 1, slices * saturate(B+0x40's red at the tile / that median)), slices being A+0x1e0 [0x514].
 // - The slice loop (0x288-0x694): slice i of the cell is element ((x_cell * s16 + y_cell) * s17 + i) * 13 of
-//   A+0x2c0, s16 = A+0x1e0 [0x510], s17 = [0x514]. The slice is lit when its first word is not zero and, going
-//   through bits 0 to 11 of that word, a bit that is clear or a word at element + bit + 1 that is zero is met
-//   before the end; or, with all of those present, when bit 12 is set and the word at element + 13 is not zero.
-//   The loop ends at the first lit slice or after the last one.
+//   A+0x2c0, s16 = A+0x1e0 [0x510], s17 = [0x514]. The slice is lit if a bit i in 0..12 is set
+//   and the word at element + i + 1 is nonzero. After each of the first 12 tests, only lanes with a zero
+//   masked word stay in EXEC (0x308-0x620). The loop ends at the first lit slice or after the last one.
 // - The lists (0x698-0x77c): a tile whose loop ended on a lit slice goes to the local list, the others to the main
 //   list. Both lists live in the buffer at B+0x80 and their counters in the one at B+0x60: the main list counts up
 //   from element 0 with its counter at byte 0 (0x6dc); the local list counts down from the end with its counter at
