@@ -201,12 +201,7 @@ pub(crate) fn fence(list: &ID3D12GraphicsCommandList) {
     if !fenced() {
         return;
     }
-    let barrier = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        ..Default::default()
-    };
-    // SAFETY: open list and valid global UAV barrier.
-    unsafe { list.ResourceBarrier(&[barrier]) };
+    crate::barriers::uav_enhanced(list, None, crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UAV);
 }
 
 #[cfg(test)]

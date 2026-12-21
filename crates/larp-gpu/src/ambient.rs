@@ -2257,18 +2257,24 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 crate::barriers::compute_uav_sync(list);
                 if let Some(m) = meter() {
                     list.keep(&m.buffer);
-                    l.ResourceBarrier(&[crate::host::transition(
+                    crate::barriers::transition_buffer_enhanced7(
+                        &list.list7,
                         &pass.cells,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    )]);
+                        crate::barriers::SYNC_COMPUTE_SHADING,
+                        crate::barriers::SYNC_COPY,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        crate::barriers::ACCESS_COPY_SOURCE,
+                    );
                     l.CopyBufferRegion(&m.buffer, 0, &pass.cells, INT_META_AT, 16);
                     l.CopyBufferRegion(&m.buffer, 16, &pass.cells, OPEN_AT, 16);
-                    l.ResourceBarrier(&[crate::host::transition(
+                    crate::barriers::transition_buffer_enhanced7(
+                        &list.list7,
                         &pass.cells,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    )]);
+                        crate::barriers::SYNC_COPY,
+                        crate::barriers::SYNC_COMPUTE_SHADING,
+                        crate::barriers::ACCESS_COPY_SOURCE,
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    );
                     METERED_FRAME.store(crate::queue::presented(), Ordering::Relaxed);
                 }
                 KEPT.store(true, Ordering::Relaxed);
@@ -3169,7 +3175,7 @@ mod tests {
 
             let cells = make_buf(cells_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
             let points = make_buf(points_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-            let depth = make_tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let depth = make_tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
             let reflected = make_tex(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
 
             let heap: ID3D12DescriptorHeap = device
@@ -3220,21 +3226,6 @@ mod tests {
             let event = CreateEventW(None, false, false, None).unwrap();
             let mut fence_val = 0u64;
 
-            let transition = |res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
-                D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                            pResource: ManuallyDrop::new(Some(res.clone())),
-                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                            StateBefore: before,
-                            StateAfter: after,
-                        }),
-                    },
-                }
-            };
-
             let copy_tex = |dst: &ID3D12Resource, dst_is_buf: bool, src: &ID3D12Resource, src_is_buf: bool, format| {
                 let buf_loc = |res: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
                     pResource: ManuallyDrop::new(Some(res.clone())),
@@ -3265,12 +3256,43 @@ mod tests {
             // Upload cells, points, depth once.
             list.CopyBufferRegion(&cells, 0, &cells_up, 0, cells_bytes);
             list.CopyBufferRegion(&points, 0, &points_up, 0, points_bytes);
+            crate::barriers::transition_enhanced(
+                &list,
+                &depth,
+                crate::barriers::SYNC_ALL,
+                crate::barriers::SYNC_COPY,
+                crate::barriers::ACCESS_COMMON,
+                crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::LAYOUT_COMMON,
+                crate::barriers::LAYOUT_COPY_DEST,
+            );
             copy_tex(&depth, false, &depth_up, true, DXGI_FORMAT_R32_FLOAT);
-            list.ResourceBarrier(&[
-                transition(&cells, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition(&points, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition(&depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            ]);
+            crate::barriers::transition_buffer_enhanced(
+                &list,
+                &cells,
+                crate::barriers::SYNC_COPY,
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+            crate::barriers::transition_buffer_enhanced(
+                &list,
+                &points,
+                crate::barriers::SYNC_COPY,
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+            crate::barriers::transition_enhanced(
+                &list,
+                &depth,
+                crate::barriers::SYNC_COPY,
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::ACCESS_SHADER_RESOURCE,
+                crate::barriers::LAYOUT_COPY_DEST,
+                crate::barriers::LAYOUT_SHADER_RESOURCE,
+            );
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.clone().into())]);
             fence_val += 1;
@@ -3310,9 +3332,27 @@ mod tests {
 
                 alloc.Reset().unwrap();
                 list.Reset(&alloc, None).unwrap();
-                list.ResourceBarrier(&[transition(&reflected, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                crate::barriers::transition_enhanced(
+                    &list,
+                    &reflected,
+                    crate::barriers::SYNC_ALL,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::ACCESS_COMMON,
+                    crate::barriers::ACCESS_COPY_DEST,
+                    crate::barriers::LAYOUT_COMMON,
+                    crate::barriers::LAYOUT_COPY_DEST,
+                );
                 copy_tex(&reflected, false, &refl_up, true, DXGI_FORMAT_R32G32B32A32_FLOAT);
-                list.ResourceBarrier(&[transition(&reflected, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                crate::barriers::transition_enhanced(
+                    &list,
+                    &reflected,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::SYNC_COMPUTE_SHADING,
+                    crate::barriers::ACCESS_COPY_DEST,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    crate::barriers::LAYOUT_COPY_DEST,
+                    crate::barriers::LAYOUT_UNORDERED_ACCESS,
+                );
 
                 list.SetDescriptorHeaps(&[Some(heap.clone())]);
                 list.SetComputeRootSignature(root);
@@ -3330,9 +3370,27 @@ mod tests {
                 list.SetPipelineState(pso);
                 list.Dispatch(1, 1, 1);
 
-                list.ResourceBarrier(&[transition(&reflected, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                crate::barriers::transition_enhanced(
+                    &list,
+                    &reflected,
+                    crate::barriers::SYNC_COMPUTE_SHADING,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                    crate::barriers::LAYOUT_UNORDERED_ACCESS,
+                    crate::barriers::LAYOUT_COPY_SOURCE,
+                );
                 copy_tex(&readback, true, &reflected, false, DXGI_FORMAT_R32G32B32A32_FLOAT);
-                list.ResourceBarrier(&[transition(&reflected, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                crate::barriers::transition_enhanced(
+                    &list,
+                    &reflected,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::SYNC_ALL,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                    crate::barriers::ACCESS_COMMON,
+                    crate::barriers::LAYOUT_COPY_SOURCE,
+                    crate::barriers::LAYOUT_COMMON,
+                );
                 list.Close().unwrap();
                 queue.ExecuteCommandLists(&[Some(list.clone().into())]);
                 fence_val += 1;
@@ -3604,8 +3662,8 @@ mod tests {
 
             let cells = make_buf(cells_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
             let points = make_buf(points_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-            let rad_tex = make_tex(64, 36, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-            let depth_tex = make_tex(8, 8, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            let rad_tex = make_tex(64, 36, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+            let depth_tex = make_tex(8, 8, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
             let light_tex = make_tex(8, 8, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
 
             let heap: ID3D12DescriptorHeap = device
@@ -3668,20 +3726,6 @@ mod tests {
             let event = CreateEventW(None, false, false, None).unwrap();
             let mut fence_val = 0u64;
 
-            let transition = |res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
-                D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                            pResource: ManuallyDrop::new(Some(res.clone())),
-                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                            StateBefore: before,
-                            StateAfter: after,
-                        }),
-                    },
-                }
-            };
             let copy_tex = |dst: &ID3D12Resource, dst_is_buf: bool, src: &ID3D12Resource, src_is_buf: bool, w: u32, h: u32, pitch: u32, format| {
                 let buf_loc = |res: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
                     pResource: ManuallyDrop::new(Some(res.clone())),
@@ -3711,14 +3755,64 @@ mod tests {
 
             list.CopyBufferRegion(&cells, 0, &cells_up, 0, cells_bytes);
             list.CopyBufferRegion(&points, 0, &points_up, 0, points_bytes);
+            crate::barriers::transition_enhanced(
+                &list,
+                &rad_tex,
+                crate::barriers::SYNC_ALL,
+                crate::barriers::SYNC_COPY,
+                crate::barriers::ACCESS_COMMON,
+                crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::LAYOUT_COMMON,
+                crate::barriers::LAYOUT_COPY_DEST,
+            );
+            crate::barriers::transition_enhanced(
+                &list,
+                &depth_tex,
+                crate::barriers::SYNC_ALL,
+                crate::barriers::SYNC_COPY,
+                crate::barriers::ACCESS_COMMON,
+                crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::LAYOUT_COMMON,
+                crate::barriers::LAYOUT_COPY_DEST,
+            );
             copy_tex(&rad_tex, false, &rad_up, true, 64, 36, rad_pitch as u32, DXGI_FORMAT_R32G32B32A32_FLOAT);
             copy_tex(&depth_tex, false, &depth_up, true, 8, 8, tex_pitch as u32, DXGI_FORMAT_R32_FLOAT);
-            list.ResourceBarrier(&[
-                transition(&cells, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition(&points, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition(&rad_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition(&depth_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            ]);
+            crate::barriers::transition_buffer_enhanced(
+                &list,
+                &cells,
+                crate::barriers::SYNC_COPY,
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+            crate::barriers::transition_buffer_enhanced(
+                &list,
+                &points,
+                crate::barriers::SYNC_COPY,
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+            crate::barriers::transition_enhanced(
+                &list,
+                &rad_tex,
+                crate::barriers::SYNC_COPY,
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+                crate::barriers::LAYOUT_COPY_DEST,
+                crate::barriers::LAYOUT_UNORDERED_ACCESS,
+            );
+            crate::barriers::transition_enhanced(
+                &list,
+                &depth_tex,
+                crate::barriers::SYNC_COPY,
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::ACCESS_SHADER_RESOURCE,
+                crate::barriers::LAYOUT_COPY_DEST,
+                crate::barriers::LAYOUT_SHADER_RESOURCE,
+            );
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.clone().into())]);
             fence_val += 1;
@@ -3757,9 +3851,23 @@ mod tests {
                 list.SetComputeRootUnorderedAccessView(4, points.GetGPUVirtualAddress());
                 list.SetPipelineState(&keep_pso.1);
                 list.Dispatch(8, 9, 1);
-                list.ResourceBarrier(&[transition(&cells, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                crate::barriers::transition_buffer_enhanced(
+                    &list,
+                    &cells,
+                    crate::barriers::SYNC_COMPUTE_SHADING,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                );
                 list.CopyBufferRegion(&cells_rb, 0, &cells, 0, 3 * 16);
-                list.ResourceBarrier(&[transition(&cells, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                crate::barriers::transition_buffer_enhanced(
+                    &list,
+                    &cells,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::SYNC_COMPUTE_SHADING,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                );
                 list.Close().unwrap();
                 queue.ExecuteCommandLists(&[Some(list.clone().into())]);
                 fence_val += 1;
@@ -3800,9 +3908,27 @@ mod tests {
 
                 alloc.Reset().unwrap();
                 list.Reset(&alloc, None).unwrap();
-                list.ResourceBarrier(&[transition(&light_tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                crate::barriers::transition_enhanced(
+                    &list,
+                    &light_tex,
+                    crate::barriers::SYNC_ALL,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::ACCESS_COMMON,
+                    crate::barriers::ACCESS_COPY_DEST,
+                    crate::barriers::LAYOUT_COMMON,
+                    crate::barriers::LAYOUT_COPY_DEST,
+                );
                 copy_tex(&light_tex, false, &light_up, true, 8, 8, tex_pitch as u32, DXGI_FORMAT_R32_UINT);
-                list.ResourceBarrier(&[transition(&light_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                crate::barriers::transition_enhanced(
+                    &list,
+                    &light_tex,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::SYNC_COMPUTE_SHADING,
+                    crate::barriers::ACCESS_COPY_DEST,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    crate::barriers::LAYOUT_COPY_DEST,
+                    crate::barriers::LAYOUT_UNORDERED_ACCESS,
+                );
 
                 list.SetDescriptorHeaps(&[Some(heap.clone())]);
                 list.SetComputeRootSignature(&raise_pso.0);
@@ -3814,9 +3940,27 @@ mod tests {
                 list.SetPipelineState(&raise_pso.1);
                 list.Dispatch(1, 1, 1);
 
-                list.ResourceBarrier(&[transition(&light_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                crate::barriers::transition_enhanced(
+                    &list,
+                    &light_tex,
+                    crate::barriers::SYNC_COMPUTE_SHADING,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                    crate::barriers::LAYOUT_UNORDERED_ACCESS,
+                    crate::barriers::LAYOUT_COPY_SOURCE,
+                );
                 copy_tex(&light_rb, true, &light_tex, false, 8, 8, tex_pitch as u32, DXGI_FORMAT_R32_UINT);
-                list.ResourceBarrier(&[transition(&light_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                crate::barriers::transition_enhanced(
+                    &list,
+                    &light_tex,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::SYNC_ALL,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                    crate::barriers::ACCESS_COMMON,
+                    crate::barriers::LAYOUT_COPY_SOURCE,
+                    crate::barriers::LAYOUT_COMMON,
+                );
                 list.Close().unwrap();
                 queue.ExecuteCommandLists(&[Some(list.clone().into())]);
                 fence_val += 1;

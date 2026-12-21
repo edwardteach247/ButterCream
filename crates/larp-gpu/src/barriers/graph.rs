@@ -55,7 +55,7 @@
 //!      on `render_passes_tier >= 1` (guaranteed no-op on RTX 3080 Ti `render_passes_tier == 0`).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI8, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI8, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_SYNC_RESOLVE, D3D12_RENDER_PASS_DEPTH_STENCIL_DESC, D3D12_RENDER_PASS_FLAGS,
@@ -155,10 +155,37 @@ pub(super) fn render_graph_split_on() -> bool {
     on
 }
 
+/// Whether `LARP_RG_CROSS_LIST` is enabled (default ON; `0`/`off`/`false`/`no`
+/// disables cross-batch/cross-list `CrossListResourceState` persistence for A/B).
+#[inline(always)]
+pub(super) fn rg_cross_list_on() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = parse_env_default_on(std::env::var("LARP_RG_CROSS_LIST").ok().as_deref());
+            tracing::info!(
+                on,
+                "barriers: persistent cross-list resource state narrowing (LARP_RG_CROSS_LIST, V7-E2)"
+            );
+            on
+        })
+    }
+    let on = init();
+    STATE.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Whether `LARP_RG_ASYNC_OVERLAP` is enabled (strictly default OFF; `1`/`on`/`true`/`yes`
-/// enables dependency-driven async-compute overlap window classification in `RenderGraphDag`,
-/// solving the legacy per-dispatch fence ping-pong with single-fence contiguous windows).
-#[allow(dead_code)]
+/// enables dependency-driven async-compute overlap window classification & pass clustering
+/// in `RenderGraphDag`, solving the legacy per-dispatch fence ping-pong with single-fence
+/// contiguous windows).
 #[inline(always)]
 pub(crate) fn rg_async_overlap_on() -> bool {
     static STATE: AtomicU8 = AtomicU8::new(0);
@@ -205,7 +232,8 @@ pub(super) const C_RG_OVERWRITE_PROVEN: usize = 13;
 pub(super) const C_RG_CROSS_LIST_NARROWED: usize = 14;
 pub(super) const C_RG_ASYNC_WINDOWS: usize = 15;
 pub(super) const C_RG_ASYNC_PASSES: usize = 16;
-const COUNTERS: usize = 17;
+pub(super) const C_RG_SUBCHSW_SAVED: usize = 17;
+const COUNTERS: usize = 18;
 
 static C: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -274,6 +302,7 @@ pub(super) fn report(frames: f64) {
         rg_cross_list_narrowed = format_args!("{:.1}", vals[C_RG_CROSS_LIST_NARROWED]),
         rg_async_windows = format_args!("{:.1}", vals[C_RG_ASYNC_WINDOWS]),
         rg_async_passes = format_args!("{:.1}", vals[C_RG_ASYNC_PASSES]),
+        rg_subchsw_saved = format_args!("{:.1}", vals[C_RG_SUBCHSW_SAVED]),
         batches_saved = format_args!("{:.1}", vals[C_BATCHES_SAVED]),
         "barriers: LARP_BARRIER_GRAPH per frame over the last 30 s"
     );
@@ -1674,7 +1703,7 @@ fn split_pair_legal(begin: Texture, end: Texture) -> bool {
         && super::pair_legal(end.sync[1], end.access[1], end.layout[1])
 }
 
-/// Last known cross-list texture state carried across consecutive lists/batches (`V6-E2`).
+/// Last known cross-list texture state carried across consecutive lists/batches (`V7-E2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CrossListEntry {
     pub(crate) layout: u32,
@@ -1683,12 +1712,46 @@ pub(crate) struct CrossListEntry {
     pub(crate) is_compute: bool,
     pub(crate) span: Span,
     pub(crate) frame: u64,
+    pub(crate) generation: u64,
 }
 
 const MAX_CROSS_LIST_ENTRIES: usize = 4096;
 
-/// Tracks exact `(layout, sync_after, access_after, queue, span, frame)` state across
-/// consecutive barrier batches/lists (`V6-E2`).
+/// Lock-free invalidation epoch bumped on external transitions (`full()`, `bracket()`,
+/// legacy SDK/present/swapchain transitions) so [`CrossListResourceState`] drops stale
+/// producer state on the next `record_batches` without locking on hot paths.
+static CROSS_LIST_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Signals an external or global barrier that invalidates persisted cross-list state.
+#[inline(always)]
+pub(crate) fn bump_cross_list_epoch() {
+    CROSS_LIST_EPOCH.fetch_add(1, Release);
+}
+
+/// Invalidates persisted cross-list state for a destroyed or recreated resource.
+#[allow(dead_code)] // Coordinator hook for resource destruction/recreation (`host.rs`/`resource.rs`).
+pub(crate) fn invalidate_cross_list_resource(resource: usize) {
+    if resource == 0 {
+        return;
+    }
+    let mut guard = CROSS_LIST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(xstate) = guard.as_mut() {
+        xstate.invalidate_resource(resource);
+    }
+}
+
+/// Immediately clears all persisted cross-list state (e.g. swapchain/present/DLSS boundary).
+#[allow(dead_code)] // Coordinator hook for present/DLSS/swapchain boundaries (`host.rs`).
+pub(crate) fn reset_cross_list_state() {
+    bump_cross_list_epoch();
+    let mut guard = CROSS_LIST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(xstate) = guard.as_mut() {
+        xstate.invalidate_external();
+    }
+}
+
+/// Tracks exact `(frame, queue, layout, sync_after, access_after, span, generation)` state
+/// across consecutive barrier batches and `record_batches()` calls (`V7-E2`).
 ///
 /// Two concrete jobs:
 /// 1. Supplies exact zero-COM same-frame `fast_resource_backing_span` entries (including
@@ -1696,14 +1759,19 @@ const MAX_CROSS_LIST_ENTRIES: usize = 4096;
 ///    non-pooled committed textures are no longer falsely blocked as `None`-aliased.
 ///    Live `discard_zero::pooled_span_from_raw` is always consulted first so pooled
 ///    address reuse can never suffer ABA.
-/// 2. Carries exact prior `(layout, sync_after, access_after, queue)` across back-to-back
-///    barrier-only batches inside [`record_batches`], narrowing cold `SYNC_ALL` `sync[0]`
-///    ONLY when zero GPU draws/dispatches intervened and bidirectional `pair_legal()` holds.
+/// 2. Persists exact prior `(frame, queue, layout, sync_after, access_after, generation)`
+///    across `record_batches()` calls within the same frame and queue, narrowing cold
+///    `SYNC_ALL` `sync[0]` ONLY when bidirectional `pair_legal()` holds and invalidating
+///    cleanly on frame advance, queue switch, resource destruction/recreation, explicit
+///    `SYNC_ALL` global barriers, or external epoch bumps (`bump_cross_list_epoch`).
 #[derive(Default)]
 pub(crate) struct CrossListResourceState {
     entries: crate::host::FastMap<(usize, [u32; 6]), CrossListEntry>,
     spans: crate::host::FastMap<usize, (u64, Span)>,
     last_frame: u64,
+    last_queue_is_compute: Option<bool>,
+    epoch: u64,
+    generation: u64,
 }
 
 impl CrossListResourceState {
@@ -1711,7 +1779,9 @@ impl CrossListResourceState {
         if frame != 0 && self.last_frame != frame {
             let cutoff = frame.saturating_sub(1);
             self.spans.retain(|_, (f, _)| *f >= cutoff);
-            self.entries.retain(|_, e| e.frame >= cutoff);
+            // Cross-frame producer state is never persisted across frame advance.
+            self.entries.clear();
+            self.generation = self.generation.wrapping_add(1).max(1);
             self.last_frame = frame;
         }
         if self.spans.len() > MAX_CROSS_LIST_ENTRIES {
@@ -1719,7 +1789,30 @@ impl CrossListResourceState {
         }
         if self.entries.len() > MAX_CROSS_LIST_ENTRIES {
             self.entries.clear();
+            self.generation = self.generation.wrapping_add(1).max(1);
         }
+    }
+
+    /// Synchronizes with [`CROSS_LIST_EPOCH`], invalidating stale entries on external transitions.
+    pub(crate) fn sync_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.entries.clear();
+            self.epoch = epoch;
+            self.generation = self.generation.wrapping_add(1).max(1);
+        }
+    }
+
+    /// Drops all tracked entries and cached span for a destroyed/recreated resource.
+    pub(crate) fn invalidate_resource(&mut self, resource: usize) {
+        self.entries.retain(|&(res, _), _| res != resource);
+        self.spans.remove(&resource);
+        self.generation = self.generation.wrapping_add(1).max(1);
+    }
+
+    /// Clears persisted entries after an external/present/DLSS/swapchain transition.
+    pub(crate) fn invalidate_external(&mut self) {
+        self.entries.clear();
+        self.generation = self.generation.wrapping_add(1).max(1);
     }
 
     /// Records zero-COM backing spans already computed in `barriers.rs` for this frame.
@@ -1730,6 +1823,12 @@ impl CrossListResourceState {
         self.maybe_rotate_frame(frame);
         for &(res, span) in res_spans {
             if res != 0 && span.is_some() {
+                if let Some(&(_, old_span)) = self.spans.get(&res)
+                    && old_span != span
+                {
+                    // Pooled/recreated resource at the same address: invalidate entries cleanly.
+                    self.entries.retain(|&(r, _), _| r != res);
+                }
                 self.spans.insert(res, (frame, span));
             }
         }
@@ -1764,16 +1863,18 @@ impl CrossListResourceState {
         (frame == 0 || rec_frame + 1 >= frame).then_some(span).flatten()
     }
 
-    /// Clears tracked handoff state (e.g. after a global `FULL` barrier or queue switch).
+    /// Clears tracked handoff state (e.g. after a global `FULL` barrier, queue switch,
+    /// or when `LARP_RG_CROSS_LIST=0`).
     pub(crate) fn clear_entries(&mut self) {
         self.entries.clear();
+        self.generation = self.generation.wrapping_add(1).max(1);
     }
 
-    /// Narrows cold `SYNC_ALL` `sync[0]` on textures inside a back-to-back barrier-only batch
-    /// (`no_intervening_work == true`) when prior state on the same queue matches exact
-    /// `(layout, access)`, `prev.access_after` is an exclusive single-producer write access
-    /// (never a shared read-only state or mixed SRV+UAV access), and bidirectional
-    /// [`super::pair_legal`] accepts, then updates state.
+    /// Narrows cold `SYNC_ALL` `sync[0]` on textures inside the same frame/queue when
+    /// prior state matches exact `(layout, access)` (or concrete single-purpose write
+    /// layout with `ACCESS_COMMON`), `prev.access_after` is an exclusive single-producer
+    /// write access (never a shared read-only state or mixed SRV+UAV access), span matches
+    /// (ABA-safe), and bidirectional [`super::pair_legal`] accepts, then updates state.
     pub(crate) fn handoff_batch(
         &mut self,
         frame: u64,
@@ -1789,11 +1890,18 @@ impl CrossListResourceState {
             | ACCESS_RESOLVE_DEST;
 
         self.maybe_rotate_frame(frame);
-        if !globals.is_empty() {
-            // A global barrier resets per-resource exact producer knowledge.
+        if self.last_queue_is_compute.is_some_and(|prev_q| prev_q != is_compute) {
             self.entries.clear();
+            self.generation = self.generation.wrapping_add(1).max(1);
+        }
+        self.last_queue_is_compute = Some(is_compute);
+        if !globals.is_empty() {
+            // Any global barrier (incl. explicit SYNC_ALL) resets per-resource producer knowledge.
+            self.entries.clear();
+            self.generation = self.generation.wrapping_add(1).max(1);
             return 0;
         }
+        let generation = self.generation.max(1);
         let mut narrowed = 0u64;
         for t in textures.iter_mut() {
             let res = t.resource as usize;
@@ -1801,35 +1909,51 @@ impl CrossListResourceState {
                 continue;
             }
             let key = (res, t.sub);
-            if no_intervening_work
-                && !has_split(t.sync)
-                && t.flags == 0
-                && !t.discards_contents()
-                && t.sync[0] == SYNC_ALL
-                && t.layout[0] != LAYOUT_UNDEFINED
-                && t.access[0] != ACCESS_COMMON
-                && t.access[0] != ACCESS_NO_ACCESS
-                && !is_compute_queue_layout(t.layout[0])
-                && let Some(prev) = self.entries.get(&key).copied()
-                && prev.is_compute == is_compute
-                && prev.layout == t.layout[0]
-                && prev.access_after == t.access[0]
-                && (prev.access_after & EXCLUSIVE_WRITE_ACCESS) != 0
-                && (prev.access_after & !(EXCLUSIVE_WRITE_ACCESS | ACCESS_DEPTH_STENCIL_READ)) == 0
-                && prev.sync_after != SYNC_NONE
-                && prev.sync_after != SYNC_SPLIT
-                && prev.sync_after != SYNC_ALL
-                && super::pair_legal(prev.sync_after, t.access[0], t.layout[0])
-            {
-                t.sync[0] = prev.sync_after;
-                narrowed += 1;
+            let live_span = Self::span_of_parts(&self.spans, frame, t.resource);
+            if let Some(prev) = self.entries.get(&key).copied() {
+                let span_ok = prev.span == live_span;
+                let concrete_common = t.access[0] == ACCESS_COMMON
+                    && !is_multi_access_layout(t.layout[0])
+                    && prev.layout == t.layout[0];
+                let access_match = prev.access_after == t.access[0] || concrete_common;
+                let target_access = if concrete_common { prev.access_after } else { t.access[0] };
+                if no_intervening_work
+                    && span_ok
+                    && prev.generation > 0
+                    && prev.frame == frame
+                    && prev.is_compute == is_compute
+                    && !has_split(t.sync)
+                    && t.flags == 0
+                    && !t.discards_contents()
+                    && t.sync[0] == SYNC_ALL
+                    && t.layout[0] != LAYOUT_UNDEFINED
+                    && t.access[0] != ACCESS_NO_ACCESS
+                    && !is_compute_queue_layout(t.layout[0])
+                    && prev.layout == t.layout[0]
+                    && access_match
+                    && (prev.access_after & EXCLUSIVE_WRITE_ACCESS) != 0
+                    && (prev.access_after & !(EXCLUSIVE_WRITE_ACCESS | ACCESS_DEPTH_STENCIL_READ)) == 0
+                    && prev.sync_after != SYNC_NONE
+                    && prev.sync_after != SYNC_SPLIT
+                    && prev.sync_after != SYNC_ALL
+                    && super::pair_legal(prev.sync_after, target_access, t.layout[0])
+                {
+                    t.sync[0] = prev.sync_after;
+                    if concrete_common {
+                        t.access[0] = prev.access_after;
+                    }
+                    narrowed += 1;
+                }
             }
-            if t.sync[1] == SYNC_SPLIT || t.layout[1] == LAYOUT_UNDEFINED {
+            if t.sync[1] == SYNC_SPLIT
+                || t.layout[1] == LAYOUT_UNDEFINED
+                || t.discards_contents()
+                || t.flags != 0
+            {
                 self.entries.remove(&key);
             } else {
-                let span = Self::span_of_parts(&self.spans, frame, t.resource);
-                if span.is_some() {
-                    self.spans.entry(res).or_insert((frame, span));
+                if live_span.is_some() {
+                    self.spans.entry(res).or_insert((frame, live_span));
                 }
                 self.entries.insert(
                     key,
@@ -1838,8 +1962,9 @@ impl CrossListResourceState {
                         sync_after: t.sync[1],
                         access_after: t.access[1],
                         is_compute,
-                        span,
+                        span: live_span,
                         frame,
+                        generation,
                     },
                 );
             }
@@ -1876,7 +2001,7 @@ fn apply_split_hoists_with(
 ) -> (u64, u64) {
     let _zone = larp_tracy::zone_fine!("barrier_graph: apply_split_hoists");
     let n = scratch.merged_len;
-    if n < 3 {
+    if n < 2 {
         return (0, 0);
     }
     let batches = &mut scratch.merged[..n];
@@ -1919,7 +2044,7 @@ fn apply_split_hoists_with(
     }
 
     let mut blocked = 0u64;
-    for c in 2..n {
+    for c in 1..n {
         if has_global[c] {
             continue;
         }
@@ -1950,7 +2075,8 @@ fn apply_split_hoists_with(
                 tex_conflicts_with_batch(dep, t.resource, span, &batches[j], None, &span_of)
             });
             let begin_batch = last_conflict.map_or(0, |p| p + 1);
-            if begin_batch + 1 >= c {
+            // V7-E2: hoist valid Begin/End pairs across >= 2 merged batches (`begin_batch < c`).
+            if begin_batch >= c {
                 blocked += 1;
                 continue;
             }
@@ -1963,7 +2089,7 @@ fn apply_split_hoists_with(
         return (0, blocked);
     }
 
-    let placements = dag.plan_split_hoists();
+    let placements = dag.plan_split_hoists_min_gap(1);
     let mut hoisted = 0u64;
     for p in placements {
         let Some(end) = p.end else {
@@ -1980,7 +2106,7 @@ fn apply_split_hoists_with(
         let (begin_batch, consumer_batch, tex_slot) = targets[p.barrier_idx];
         if begin_batch != p.begin_after_pass
             || consumer_batch != p.end_before_pass
-            || begin_batch + 1 >= consumer_batch
+            || begin_batch >= consumer_batch
             || consumer_batch >= n
             || tex_slot >= batches[consumer_batch].textures.len()
             || has_global[begin_batch..=consumer_batch].iter().any(|&g| g)
@@ -2069,12 +2195,21 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
                 == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
         let frame = crate::frame::current();
         let (hoisted, blocked, cross_narrowed) = {
+            let cross_on = rg_cross_list_on();
+            let async_on = rg_async_overlap_on();
+            let epoch = CROSS_LIST_EPOCH.load(Acquire);
             let mut guard = CROSS_LIST_STATE.lock().unwrap_or_else(|e| e.into_inner());
             let xstate = guard.get_or_insert_with(CrossListResourceState::default);
-            // Cross-list state handoff runs strictly across back-to-back barrier-only
-            // batches inside this single `record_batches` call (zero draws/dispatches between).
+            // V7-E2: persist exact per-resource state across `record_batches()` calls
+            // within the same frame/queue when `LARP_RG_CROSS_LIST` is enabled, invalidating
+            // cleanly on frame advance, queue switch, epoch bump, resource destroy/recreate,
+            // or explicit global `SYNC_ALL`.
+            if cross_on {
+                xstate.sync_epoch(epoch);
+            } else {
+                xstate.clear_entries();
+            }
             let mut narrow_sum = 0u64;
-            xstate.clear_entries();
             for m in &mut rs.merged[..rs.merged_len] {
                 narrow_sum += xstate.handoff_batch(
                     frame,
@@ -2084,11 +2219,15 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
                     &mut m.textures,
                 );
             }
-            let (h, b) = if render_graph_split_on() && rs.merged_len >= 3 && !is_compute {
+            let (h, b) = if render_graph_split_on() && rs.merged_len >= 2 && !is_compute {
                 apply_split_hoists_with(rs, |raw| xstate.span_of(frame, raw))
             } else {
                 (0, 0)
             };
+            if async_on {
+                populate_dag_from_batches(rs, |raw| xstate.span_of(frame, raw));
+                let _ = evaluate_async_compute_window(&rs.dag, 2);
+            }
             (h, b, narrow_sum)
         };
         for m in &rs.merged[..rs.merged_len] {
@@ -3283,12 +3422,19 @@ impl RenderGraphDag {
         &self.accesses[start..end]
     }
 
-    /// Evaluates every registered [`PassBarrier`] in the DAG: whenever at least one
-    /// non-conflicting intermediate pass sits between `producer_pass` and `consumer_pass`
-    /// and [`can_split_across`] + exact `ResourceDep` conflict checks pass, emits a
-    /// hoisted `(Begin, End)` pair via [`hoist_split_pair`]; otherwise retains the
-    /// normalized atomic barrier right before `consumer_pass`.
+    /// Evaluates every registered [`PassBarrier`] in the DAG: whenever at least
+    /// one non-conflicting intermediate pass sits between `producer_pass` and
+    /// `consumer_pass` and [`can_split_across`] + exact `ResourceDep` conflict checks
+    /// pass, emits a hoisted `(Begin, End)` pair via [`hoist_split_pair`]; otherwise
+    /// retains the normalized atomic barrier right before `consumer_pass`.
     pub(crate) fn plan_split_hoists(&self) -> Vec<SplitHoistPlacement> {
+        self.plan_split_hoists_min_gap(2)
+    }
+
+    /// Variant of [`Self::plan_split_hoists`] parameterized by minimum pass delta
+    /// (`2` = at least one intermediate pass; `1` = adjacent merged barrier batches).
+    pub(crate) fn plan_split_hoists_min_gap(&self, min_gap: usize) -> Vec<SplitHoistPlacement> {
+        let gap = min_gap.max(1);
         let mut out = Vec::with_capacity(self.barriers.len());
         let mut intervening_spans = Vec::new();
         for (idx, pb) in self.barriers.iter().enumerate() {
@@ -3297,7 +3443,7 @@ impl RenderGraphDag {
                 atomic.sync[0] = normalize_sync_all(atomic.sync[0]);
                 atomic.sync[1] = normalize_sync_all(atomic.sync[1]);
             }
-            let has_gap = pb.consumer_pass > pb.producer_pass + 1
+            let has_gap = pb.consumer_pass >= pb.producer_pass.saturating_add(gap)
                 && pb.consumer_pass < self.passes.len();
             if !has_gap {
                 out.push(SplitHoistPlacement {
@@ -3361,10 +3507,84 @@ impl RenderGraphDag {
     }
 }
 
-// ---- Dependency-Driven Async Compute Overlap Classifier (V6-E2) -------------
+// ---- Dependency-Driven Async Compute Overlap & Pass Clustering (V7-E2) -----
+
+/// Infers a conservative [`PassKind`] from a barrier batch's consumer sync bits.
+fn infer_batch_pass_kind(batch: &OwnedBatch) -> PassKind {
+    let mut sync_after = 0u32;
+    for g in &batch.globals {
+        sync_after |= g.sync[1];
+    }
+    for b in &batch.buffers {
+        sync_after |= b.sync[1];
+    }
+    for t in &batch.textures {
+        sync_after |= t.sync[1];
+    }
+    if (sync_after & (SYNC_BUILD_RTAS | SYNC_COPY_RTAS)) != 0
+        && (sync_after & SPLIT_GFX_ONLY_AFTER) == 0
+    {
+        PassKind::RtBuildPass
+    } else if (sync_after & (SYNC_COMPUTE_SHADING | SYNC_CLEAR_UAV)) != 0
+        && (sync_after & (SPLIT_GFX_ONLY_AFTER | SYNC_RAYTRACING)) == 0
+    {
+        PassKind::ComputePass
+    } else if (sync_after & SYNC_RAYTRACING) != 0 {
+        PassKind::RayTracePass
+    } else if (sync_after & SPLIT_GFX_ONLY_AFTER) != 0 {
+        PassKind::RenderPass
+    } else if (sync_after & SYNC_COPY) != 0 {
+        PassKind::CopyPass
+    } else {
+        PassKind::BarrierPass
+    }
+}
+
+/// Populates `scratch.dag` with live production pass nodes and dependencies from
+/// `scratch.merged[..scratch.merged_len]` so [`evaluate_async_compute_window`] inspects
+/// real recorded barrier batches when `LARP_RG_ASYNC_OVERLAP=1`.
+fn populate_dag_from_batches(
+    scratch: &mut RecordBatchesScratch,
+    span_of: impl Fn(*mut core::ffi::c_void) -> Span,
+) {
+    let n = scratch.merged_len;
+    let batches = &scratch.merged[..n];
+    let dag = &mut scratch.dag;
+    let accs = &mut scratch.accs;
+    dag.clear();
+    for batch in batches {
+        accs.clear();
+        for b in &batch.buffers {
+            if let Some(span) = span_of(b.resource) {
+                accs.push(PassAccess {
+                    dep: ResourceDep::buffer(b.resource as usize, b.offset, b.size, Some(span)),
+                    kind: if is_buffer_readonly_access(b.access[1]) {
+                        PassAccessKind::Read
+                    } else {
+                        PassAccessKind::Write
+                    },
+                });
+            }
+        }
+        for t in &batch.textures {
+            let span = span_of(t.resource);
+            let kind = if t.discards_contents() || t.flags != 0 {
+                PassAccessKind::DiscardWrite
+            } else if is_tex_readonly_access(t.access[1]) {
+                PassAccessKind::Read
+            } else {
+                PassAccessKind::Write
+            };
+            accs.push(PassAccess {
+                dep: ResourceDep::texture(t.resource as usize, t.sub, span),
+                kind,
+            });
+        }
+        dag.add_pass(infer_batch_pass_kind(batch), accs);
+    }
+}
 
 /// Per-pass eligibility classification produced by [`classify_async_compute_batches`].
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AsyncPassVerdict {
     /// Non-compute pass (graphics/copy/raytrace/barrier) — stays on Direct queue.
@@ -3383,7 +3603,6 @@ pub(crate) enum AsyncPassVerdict {
 /// One maximal contiguous window of graphics-independent compute/RT-build passes
 /// batched under a **single** fork fence + **single** join fence (eliminating the
 /// per-dispatch fence ping-pong behind legacy `LARP_ASYNC_COMPUTE=1`'s `-0.8 FPS`).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AsyncWindow {
     pub(crate) first_pass: usize,
@@ -3395,12 +3614,150 @@ pub(crate) struct AsyncWindow {
     pub(crate) signal_after_fence: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AsyncOverlapPlan {
     pub(crate) verdicts: Vec<AsyncPassVerdict>,
     pub(crate) windows: Vec<AsyncWindow>,
     pub(crate) async_pass_count: usize,
+    pub(crate) subchsw_saved: usize,
+}
+
+/// Engine group used by [`cluster_passes`] to cut GPU subchannel switches (`subchsw`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClusterEngine {
+    Graphics,
+    Compute,
+    Copy,
+    Barrier,
+}
+
+#[inline]
+fn pass_engine(kind: PassKind) -> ClusterEngine {
+    match kind {
+        PassKind::RenderPass | PassKind::RayTracePass => ClusterEngine::Graphics,
+        PassKind::ComputePass | PassKind::RtBuildPass => ClusterEngine::Compute,
+        PassKind::CopyPass => ClusterEngine::Copy,
+        PassKind::BarrierPass => ClusterEngine::Barrier,
+    }
+}
+
+/// One reordered execution cluster of same-engine passes (`V7-E2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PassCluster {
+    pub(crate) engine: ClusterEngine,
+    pub(crate) pass_indices: Vec<usize>,
+}
+
+/// Result of [`cluster_passes`] reporting original vs clustered engine switches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PassClusterPlan {
+    pub(crate) clusters: Vec<PassCluster>,
+    pub(crate) subchsw_before: usize,
+    pub(crate) subchsw_after: usize,
+    pub(crate) subchsw_saved: usize,
+}
+
+fn passes_conflict(dag: &RenderGraphDag, a: usize, b: usize) -> bool {
+    let na = dag.passes[a];
+    let nb = dag.passes[b];
+    if na.has_discard || nb.has_discard {
+        return true;
+    }
+    let aa = dag.pass_accesses(a);
+    let ab = dag.pass_accesses(b);
+    if aa.is_empty() || ab.is_empty() {
+        return true;
+    }
+    for &xa in aa {
+        for &xb in ab {
+            if async_access_conflicts(xa, xb) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn count_engine_switches(seq: impl Iterator<Item = ClusterEngine>) -> usize {
+    let mut prev: Option<ClusterEngine> = None;
+    let mut switches = 0usize;
+    for eng in seq {
+        if eng == ClusterEngine::Barrier {
+            continue;
+        }
+        if let Some(p) = prev
+            && p != eng
+        {
+            switches += 1;
+        }
+        prev = Some(eng);
+    }
+    switches
+}
+
+/// Clusters compatible graphics and compute passes together whenever reordering does
+/// not cross a RAW/WAW/WAR, alias, discard, or unknown-span dependency edge, cutting
+/// GPU subchannel switches (`subchsw`) (`V7-E2`).
+pub(crate) fn cluster_passes(dag: &RenderGraphDag) -> PassClusterPlan {
+    let n = dag.passes.len();
+    let subchsw_before = count_engine_switches(dag.passes.iter().map(|p| pass_engine(p.kind)));
+    let mut order: Vec<usize> = (0..n).collect();
+    // Bounded local clustering: pull pass `j` forward to join the end of an earlier
+    // matching-engine cluster if `j` is strictly dependency-free with every pass it skips.
+    for j in 1..n {
+        let eng_j = pass_engine(dag.passes[order[j]].kind);
+        if eng_j == ClusterEngine::Barrier {
+            continue;
+        }
+        let mut insert_at = j;
+        for k in (0..j).rev() {
+            let eng_k = pass_engine(dag.passes[order[k]].kind);
+            if eng_k == eng_j {
+                insert_at = k + 1;
+                break;
+            }
+            if passes_conflict(dag, order[k], order[j]) {
+                break;
+            }
+        }
+        if insert_at < j {
+            let p = order.remove(j);
+            order.insert(insert_at, p);
+        }
+    }
+    let mut clusters: Vec<PassCluster> = Vec::new();
+    for idx in order {
+        let engine = pass_engine(dag.passes[idx].kind);
+        if let Some(last) = clusters.last_mut()
+            && last.engine == engine
+        {
+            last.pass_indices.push(idx);
+        } else {
+            clusters.push(PassCluster { engine, pass_indices: vec![idx] });
+        }
+    }
+    let subchsw_after = count_engine_switches(clusters.iter().map(|c| c.engine));
+    let subchsw_saved = subchsw_before.saturating_sub(subchsw_after);
+    if subchsw_saved > 0 {
+        count(C_RG_SUBCHSW_SAVED, subchsw_saved as u64);
+    }
+    PassClusterPlan { clusters, subchsw_before, subchsw_after, subchsw_saved }
+}
+
+/// Live entry point (`LARP_RG_ASYNC_OVERLAP=1`) running both
+/// [`classify_async_compute_batches`] and [`cluster_passes`] on `dag`, emitting
+/// `rg_async_windows`, `rg_async_passes`, and `rg_subchsw_saved` telemetry.
+pub(crate) fn evaluate_async_compute_window(
+    dag: &RenderGraphDag,
+    min_independent_passes: usize,
+) -> Option<AsyncOverlapPlan> {
+    if !rg_async_overlap_on() || dag.passes.is_empty() {
+        return None;
+    }
+    let mut plan = classify_async_compute_batches(dag, min_independent_passes);
+    let clustered = cluster_passes(dag);
+    plan.subchsw_saved = clustered.subchsw_saved;
+    Some(plan)
 }
 
 /// True iff compute access `c_acc` can safely run asynchronously alongside `g_acc`:
@@ -3420,12 +3777,11 @@ fn async_access_conflicts(c_acc: PassAccess, g_acc: PassAccess) -> bool {
 }
 
 /// Classifies compute/RT-build passes in `dag` against all graphics/copy/raytrace
-/// passes in the frame window (`V6-E2`, gated by `LARP_RG_ASYNC_OVERLAP=1`).
+/// passes in the frame window (`V7-E2`, gated by `LARP_RG_ASYNC_OVERLAP=1`).
 ///
 /// Groups contiguous independent compute/RT-build batches into single-fence
 /// [`AsyncWindow`]s containing at least `min_independent_passes` passes so fence
 /// ping-pong never turns overlap net-negative.
-#[allow(dead_code)]
 pub(crate) fn classify_async_compute_batches(
     dag: &RenderGraphDag,
     min_independent_passes: usize,
@@ -3510,7 +3866,7 @@ pub(crate) fn classify_async_compute_batches(
         count(C_RG_ASYNC_WINDOWS, windows.len() as u64);
         count(C_RG_ASYNC_PASSES, async_pass_count as u64);
     }
-    AsyncOverlapPlan { verdicts, windows, async_pass_count }
+    AsyncOverlapPlan { verdicts, windows, async_pass_count, subchsw_saved: 0 }
 }
 
 // ---- RTAS / SYNC_RAYTRACING evaluation helper -------------------------------
@@ -4921,27 +5277,40 @@ mod tests {
             RecordBatchesScratch { merged: items, merged_len: len, ..Default::default() }
         };
 
-        // 1. Disjoint 3-batch sequence: Begin(0x300) moves into batch 0; End(0x300) stays in batch 2.
+        // 1. Disjoint 3-batch sequence (`>= 2` merged batches, V7-E2): both 0x200 (batch 1)
+        //    and 0x300 (batch 2) hoist their Begin into batch 0 while keeping matching Ends.
         let mut s = make_scratch(vec![
             OwnedBatch { textures: vec![rt_to_ps(0x100)], ..Default::default() },
             OwnedBatch { textures: vec![rt_to_ps(0x200)], ..Default::default() },
             OwnedBatch { textures: vec![rt_to_ps(0x300)], ..Default::default() },
         ]);
         let (hoisted, blocked) = apply_split_hoists_with(&mut s, span_of);
-        assert_eq!(hoisted, 1);
+        assert_eq!(hoisted, 2);
         assert_eq!(blocked, 0);
-        assert_eq!(s.merged[0].textures.len(), 2);
-        assert_eq!(s.merged[0].textures[1].resource as usize, 0x300);
+        assert_eq!(s.merged[0].textures.len(), 3);
+        assert_eq!(s.merged[0].textures[1].resource as usize, 0x200);
         assert_eq!(s.merged[0].textures[1].sync, [SYNC_RENDER_TARGET, SYNC_SPLIT]);
-        assert_eq!(s.merged[1].textures.len(), 1);
+        assert_eq!(s.merged[0].textures[2].resource as usize, 0x300);
+        assert_eq!(s.merged[0].textures[2].sync, [SYNC_RENDER_TARGET, SYNC_SPLIT]);
         assert_eq!(s.merged[1].textures[0].resource as usize, 0x200);
-        assert_eq!(s.merged[2].textures.len(), 1);
+        assert_eq!(s.merged[1].textures[0].sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING]);
         assert_eq!(s.merged[2].textures[0].resource as usize, 0x300);
         assert_eq!(s.merged[2].textures[0].sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING]);
-        assert_eq!(s.merged[0].textures[1].layout, s.merged[2].textures[0].layout);
-        assert_eq!(s.merged[0].textures[1].access, s.merged[2].textures[0].access);
-        assert_eq!(s.merged[0].textures[1].flags, 0);
+        assert_eq!(s.merged[0].textures[2].layout, s.merged[2].textures[0].layout);
+        assert_eq!(s.merged[0].textures[2].access, s.merged[2].textures[0].access);
+        assert_eq!(s.merged[0].textures[2].flags, 0);
         assert_eq!(s.merged[2].textures[0].flags, 0);
+
+        // 1b. Dedicated 2-batch hoist: Begin(0x200) moves into batch 0; End(0x200) stays in batch 1.
+        let mut s_two = make_scratch(vec![
+            OwnedBatch { textures: vec![rt_to_ps(0x100)], ..Default::default() },
+            OwnedBatch { textures: vec![rt_to_ps(0x200)], ..Default::default() },
+        ]);
+        let (h2, b2) = apply_split_hoists_with(&mut s_two, span_of);
+        assert_eq!((h2, b2), (1, 0));
+        assert_eq!(s_two.merged[0].textures[1].sync, [SYNC_RENDER_TARGET, SYNC_SPLIT]);
+        assert_eq!(s_two.merged[1].textures[0].sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING]);
+        assert!(split_pair_legal(s_two.merged[0].textures[1], s_two.merged[1].textures[0]));
 
         // 2. Global barrier in intermediate batch blocks hoisting completely.
         let mut s_global = make_scratch(vec![
@@ -4955,30 +5324,36 @@ mod tests {
         assert_eq!(s_global.merged[0].textures.len(), 1);
         assert_eq!(s_global.merged[2].textures[0].sync, [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING]);
 
-        // 3. Overlapping alias span (0x400 overlaps 0x300) in middle batch blocks hoisting.
+        // 3. Overlapping alias span (0x400 overlaps 0x300) in middle batch blocks 0x300;
+        //    0x400 itself is disjoint from 0x100 so it hoists cleanly across batch 0..1.
         let mut s_alias = make_scratch(vec![
             OwnedBatch { textures: vec![rt_to_ps(0x100)], ..Default::default() },
             OwnedBatch { textures: vec![rt_to_ps(0x400)], ..Default::default() },
             OwnedBatch { textures: vec![rt_to_ps(0x300)], ..Default::default() },
         ]);
         let (h_a, b_a) = apply_split_hoists_with(&mut s_alias, span_of);
-        assert_eq!(h_a, 0);
+        assert_eq!(h_a, 1);
         assert!(b_a > 0);
+        assert_eq!(s_alias.merged[0].textures[1].resource as usize, 0x400);
+        assert_eq!(s_alias.merged[1].textures[0].sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING]);
         assert_eq!(s_alias.merged[2].textures[0].sync, [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING]);
 
-        // 4. Duplicate overlapping entry for 0x300 in consumer batch blocks hoisting.
+        // 4. Duplicate overlapping entry for 0x300 in consumer batch blocks both 0x300
+        //    entries while disjoint 0x200 hoists cleanly into batch 0.
         let mut s_dup = make_scratch(vec![
             OwnedBatch { textures: vec![rt_to_ps(0x100)], ..Default::default() },
             OwnedBatch { textures: vec![rt_to_ps(0x200)], ..Default::default() },
             OwnedBatch { textures: vec![rt_to_ps(0x300), rt_to_ps(0x300)], ..Default::default() },
         ]);
         let (h_d, b_d) = apply_split_hoists_with(&mut s_dup, span_of);
-        assert_eq!(h_d, 0);
+        assert_eq!(h_d, 1);
         assert!(b_d >= 2);
-        assert_eq!(s_dup.merged[0].textures.len(), 1);
+        assert_eq!(s_dup.merged[0].textures[1].resource as usize, 0x200);
+        assert_eq!(s_dup.merged[2].textures[0].sync, [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING]);
+        assert_eq!(s_dup.merged[2].textures[1].sync, [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING]);
 
-        // 5. Four-batch sequence where 0x400 aliases 0x300: 0x300 hoists cleanly while 0x400 is
-        //    blocked (zero illegal overlapping split transitions).
+        // 5. Four-batch sequence where 0x400 aliases 0x300: 0x200 and 0x300 hoist cleanly
+        //    while 0x400 is blocked (zero illegal overlapping split transitions).
         let mut s_four = make_scratch(vec![
             OwnedBatch { textures: vec![rt_to_ps(0x100)], ..Default::default() },
             OwnedBatch { textures: vec![rt_to_ps(0x200)], ..Default::default() },
@@ -4986,9 +5361,10 @@ mod tests {
             OwnedBatch { textures: vec![rt_to_ps(0x400)], ..Default::default() },
         ]);
         let (h_f, b_f) = apply_split_hoists_with(&mut s_four, span_of);
-        assert_eq!(h_f, 1);
+        assert_eq!(h_f, 2);
         assert!(b_f >= 1);
-        assert_eq!(s_four.merged[0].textures[1].resource as usize, 0x300);
+        assert_eq!(s_four.merged[0].textures[1].resource as usize, 0x200);
+        assert_eq!(s_four.merged[0].textures[2].resource as usize, 0x300);
         assert_eq!(s_four.merged[2].textures[0].sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING]);
         assert_eq!(s_four.merged[3].textures[0].sync, [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING]);
 
@@ -5267,11 +5643,76 @@ mod tests {
             ..Default::default()
         };
         let (hoisted, blocked) = apply_split_hoists_with(&mut scratch, |r| xstate.cached_span_of(10, r as usize));
-        assert_eq!(hoisted, 1);
+        assert_eq!(hoisted, 2);
         assert_eq!(blocked, 0);
-        let begin = scratch.merged[0].textures[1];
+        let begin = scratch.merged[0].textures[2];
         let end = scratch.merged[2].textures[0];
         assert!(split_pair_legal(begin, end));
+
+        // Cross-batch / cross-list persistence invalidates cleanly on frame advance,
+        // queue switch, epoch bump, resource destroy, and explicit SYNC_ALL global!
+        let mut persist = CrossListResourceState::default();
+        persist.note_spans(20, &[(0xA100, s_a)]);
+        let mut p0 = [tex(
+            [SYNC_PIXEL_SHADING, SYNC_RENDER_TARGET],
+            [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+            0xA100,
+        )];
+        let mut p1 = [tex(
+            [SYNC_ALL, SYNC_PIXEL_SHADING],
+            [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0xA100,
+        )];
+        assert_eq!(persist.handoff_batch(20, false, true, &[], &mut p0), 0);
+        // Same frame + queue persists across separate `handoff_batch` calls AND narrows concrete ACCESS_COMMON!
+        assert_eq!(persist.handoff_batch(20, false, true, &[], &mut p1), 1);
+        assert_eq!(p1[0].sync[0], SYNC_RENDER_TARGET);
+        assert_eq!(p1[0].access[0], ACCESS_RENDER_TARGET);
+
+        // Queue switch invalidates persisted state.
+        let mut q0 = p0;
+        assert_eq!(persist.handoff_batch(20, false, true, &[], &mut q0), 0);
+        let mut q1 = [tex(
+            [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0xA100,
+        )];
+        assert_eq!(persist.handoff_batch(20, true, true, &[], &mut q1), 0);
+        assert_eq!(q1[0].sync[0], SYNC_ALL);
+
+        // Frame advance invalidates persisted state.
+        let mut f0 = p0;
+        assert_eq!(persist.handoff_batch(20, false, true, &[], &mut f0), 0);
+        let mut f1 = [tex(
+            [SYNC_ALL, SYNC_PIXEL_SHADING],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0xA100,
+        )];
+        assert_eq!(persist.handoff_batch(21, false, true, &[], &mut f1), 0);
+        assert_eq!(f1[0].sync[0], SYNC_ALL);
+
+        // Epoch bump & resource destruction invalidate cleanly.
+        let mut e0 = p0;
+        assert_eq!(persist.handoff_batch(21, false, true, &[], &mut e0), 0);
+        persist.sync_epoch(persist.epoch.wrapping_add(1));
+        let mut e1 = f1;
+        assert_eq!(persist.handoff_batch(21, false, true, &[], &mut e1), 0);
+        assert_eq!(persist.handoff_batch(21, false, true, &[], &mut e0), 0);
+        persist.invalidate_resource(0xA100);
+        assert_eq!(persist.handoff_batch(21, false, true, &[], &mut e1), 0);
+        // Explicit global SYNC_ALL invalidates persisted state.
+        let mut g0 = p0;
+        assert_eq!(persist.handoff_batch(21, false, true, &[], &mut g0), 0);
+        assert_eq!(persist.handoff_batch(21, false, true, &[FULL], &mut []), 0);
+        assert_eq!(persist.handoff_batch(21, false, true, &[], &mut e1), 0);
+        // Counter increment sanity check (never zero when narrowed).
+        let before_c = C[C_RG_CROSS_LIST_NARROWED].load(Relaxed);
+        count(C_RG_CROSS_LIST_NARROWED, 1);
+        assert!(C[C_RG_CROSS_LIST_NARROWED].load(Relaxed) > before_c);
 
         // Illegal `(sync, access, layout)` pair is rejected by `split_pair_legal`.
         let bad = tex(
@@ -5353,5 +5794,21 @@ mod tests {
         let pa = classify_async_compute_batches(&dag_alias, 1);
         assert!(pa.windows.is_empty());
         assert_eq!(pa.verdicts[1], AsyncPassVerdict::BlockedConflict);
+
+        // Pass clustering reorders independent Compute passes together to cut `subchsw`.
+        let dep_g1 = ResourceDep::texture(0x710, WHOLE, committed_span(0x710, 1, 1, WHOLE));
+        let dep_c1 = ResourceDep::texture(0x720, WHOLE, committed_span(0x720, 1, 1, WHOLE));
+        let dep_g2 = ResourceDep::texture(0x730, WHOLE, committed_span(0x730, 1, 1, WHOLE));
+        let dep_c2 = ResourceDep::texture(0x740, WHOLE, committed_span(0x740, 1, 1, WHOLE));
+        let mut dag_cluster = RenderGraphDag::default();
+        dag_cluster.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_g1, kind: PassAccessKind::Write }]);
+        dag_cluster.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_c1, kind: PassAccessKind::Write }]);
+        dag_cluster.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_g2, kind: PassAccessKind::Write }]);
+        dag_cluster.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_c2, kind: PassAccessKind::Write }]);
+        let cp = cluster_passes(&dag_cluster);
+        assert_eq!(cp.subchsw_before, 3);
+        assert_eq!(cp.subchsw_after, 1);
+        assert_eq!(cp.subchsw_saved, 2);
+        assert_eq!(cp.clusters.len(), 2);
     }
 }
