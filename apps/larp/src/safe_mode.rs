@@ -489,6 +489,11 @@ pub fn plan_with_vram(
             value: "0".to_owned(),
             why: "DXR 1.2 SER off; stay on the baseline ray-query compute path (GH #13)",
         },
+        Override {
+            var: "LARP_XMEM_AWE",
+            value: "0".to_owned(),
+            why: "2 MiB AWE off; stay on standard 64 KiB sections (avoids placeholder mismatch, GH #35)",
+        },
     ];
     if strict {
         overrides.extend([
