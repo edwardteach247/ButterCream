@@ -409,6 +409,14 @@ pub(crate) enum DxcOptMode {
     /// `SimplifyCFG::HoistThenElseCodeToIf` cannot hoist rematerialized expressions
     /// across sibling branches.
     PostRematStrict,
+    /// `V7-D2` (`LARP_RUST_DXC_OPT=1`, default ON): Rust `opt.rs` has already run
+    /// `-sccp`, `-bdce`, `-dse`, and `-instcombine` pre-remat; run only minimal
+    /// DXIL finalization/emission without redundant optimization passes.
+    RustPreRematEmit,
+    /// `V7-D2` (`LARP_RUST_DXC_OPT=1`, default ON): shader ran `sink_and_rematerialize()`,
+    /// so skip post-remat `IDxcOptimizer` completely to avoid re-hoisting or
+    /// register-pressure blowup, falling back cleanly to Rust-computed `SFI0`.
+    SkipPostRemat,
 }
 
 impl DxcOptMode {
@@ -418,8 +426,34 @@ impl DxcOptMode {
             Self::LowPressure => LOW_PRESSURE_PASS_NAMES,
             Self::PostRemat => POST_REMAT_PASS_NAMES,
             Self::PostRematStrict => POST_REMAT_STRICT_PASS_NAMES,
+            Self::RustPreRematEmit => RUST_PRE_REMAT_EMIT_PASS_NAMES,
+            Self::SkipPostRemat => &[],
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RUST_DXC_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runtime gate `LARP_RUST_DXC_OPT` (`V7-D2`, default ON; `=0` reverts to legacy
+/// `IDxcOptimizer` pass pipeline for clean A/B comparison).
+pub(crate) fn rust_dxc_opt_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RUST_DXC_OPT.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::bitcode::opt::env_switch_default_on("LARP_RUST_DXC_OPT"))
+}
+
+#[cfg(test)]
+pub(crate) fn with_rust_dxc_opt<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_RUST_DXC_OPT.replace(Some(on));
+    let out = f();
+    TEST_RUST_DXC_OPT.set(prev);
+    out
 }
 
 /// Opt-in `LARP_DXC_POST_REMAT` policy (default `Off`).
@@ -472,6 +506,13 @@ pub(crate) fn select_mode(
     est_vgprs: usize,
     policy: PostRematPolicy,
 ) -> DxcOptMode {
+    if rust_dxc_opt_enabled() {
+        return if used_sink_remat {
+            DxcOptMode::SkipPostRemat
+        } else {
+            DxcOptMode::RustPreRematEmit
+        };
+    }
     if used_sink_remat {
         match policy {
             PostRematPolicy::Cleanup => return DxcOptMode::PostRemat,
@@ -528,6 +569,15 @@ const POST_REMAT_STRICT_PASS_NAMES: &[&str] = &[
     "-hlsl-dxilemit",
 ];
 
+const RUST_PRE_REMAT_EMIT_PASS_NAMES: &[&str] = &[
+    "-opt-mod-passes",
+    "-hlsl-dxilload",
+    "-dce",
+    "-globaldce",
+    "-hlsl-dxilfinalize",
+    "-hlsl-dxilemit",
+];
+
 const LOW_PRESSURE_PASS_NAMES: &[&str] = &[
     "-opt-mod-passes",
     "-hlsl-dxilload",
@@ -573,6 +623,7 @@ fn encoded_passes(mode: DxcOptMode) -> &'static EncodedPasses {
     static LOW_PRESSURE: OnceLock<EncodedPasses> = OnceLock::new();
     static POST_REMAT: OnceLock<EncodedPasses> = OnceLock::new();
     static POST_REMAT_STRICT: OnceLock<EncodedPasses> = OnceLock::new();
+    static RUST_PRE_REMAT_EMIT: OnceLock<EncodedPasses> = OnceLock::new();
     match mode {
         DxcOptMode::Standard => STANDARD.get_or_init(|| encode_pass_list(PASS_NAMES)),
         DxcOptMode::LowPressure => {
@@ -583,6 +634,13 @@ fn encoded_passes(mode: DxcOptMode) -> &'static EncodedPasses {
         }
         DxcOptMode::PostRematStrict => {
             POST_REMAT_STRICT.get_or_init(|| encode_pass_list(POST_REMAT_STRICT_PASS_NAMES))
+        }
+        DxcOptMode::RustPreRematEmit => {
+            RUST_PRE_REMAT_EMIT.get_or_init(|| encode_pass_list(RUST_PRE_REMAT_EMIT_PASS_NAMES))
+        }
+        DxcOptMode::SkipPostRemat => {
+            static EMPTY: OnceLock<EncodedPasses> = OnceLock::new();
+            EMPTY.get_or_init(|| encode_pass_list(&[]))
         }
     }
 }
@@ -650,11 +708,15 @@ fn fingerprint_for_policy(dxcompiler_path: &Path, policy: PostRematPolicy) -> [u
     h.update(b"post_remat_policy=");
     h.update(policy.tag().as_bytes());
     h.update(&[0]);
+    h.update(b"rust_dxc_opt=");
+    h.update(&[u8::from(rust_dxc_opt_enabled())]);
+    h.update(&[0]);
     for mode in [
         DxcOptMode::Standard,
         DxcOptMode::LowPressure,
         DxcOptMode::PostRemat,
         DxcOptMode::PostRematStrict,
+        DxcOptMode::RustPreRematEmit,
     ] {
         for pass in mode.pass_names() {
             h.update(pass.as_bytes());
@@ -779,6 +841,9 @@ pub(crate) fn optimize_with_sfi0_mode(
     dxil_header: &[u8; 24],
     mode: DxcOptMode,
 ) -> Option<(Vec<u8>, Option<u64>)> {
+    if mode == DxcOptMode::SkipPostRemat {
+        return None;
+    }
     if !enabled() || !bitcode.starts_with(b"BC\xC0\xDE") {
         return None;
     }
@@ -1130,11 +1195,29 @@ mod tests {
         hdr7.copy_from_slice(&dxil_part7[..24]);
         let bc7 = &dxil_part7[24..];
         let mut val7 = Validator::load(Validator::default_path().as_deref()).ok();
+        assert!(
+            matches!(with_rust_dxc_opt(true, || select_mode(true, false, 90, PostRematPolicy::Off)), DxcOptMode::SkipPostRemat)
+        );
+        assert!(
+            matches!(with_rust_dxc_opt(true, || select_mode(false, false, 32, PostRematPolicy::Off)), DxcOptMode::RustPreRematEmit)
+        );
+        assert!(
+            matches!(with_rust_dxc_opt(false, || select_mode(true, false, 90, PostRematPolicy::Strict)), DxcOptMode::PostRematStrict)
+        );
+        assert!(
+            matches!(with_rust_dxc_opt(false, || select_mode(false, false, 32, PostRematPolicy::Off)), DxcOptMode::LowPressure)
+        );
+        assert!(
+            !RUST_PRE_REMAT_EMIT_PASS_NAMES
+                .iter()
+                .any(|&p| matches!(p, "-instcombine" | "-sccp" | "-bdce" | "-dse" | "-early-cse"))
+        );
         for mode in [
             DxcOptMode::Standard,
             DxcOptMode::LowPressure,
             DxcOptMode::PostRemat,
             DxcOptMode::PostRematStrict,
+            DxcOptMode::RustPreRematEmit,
         ] {
             let (opt_bc, sfi0) = optimize_with_sfi0_mode(bc7, &hdr7, mode)
                 .unwrap_or_else(|| panic!("DXC mode {mode:?} pass list failed"));
@@ -1367,14 +1450,23 @@ mod tests {
             assert_eq!(parse_post_remat_policy(Some(v)), PostRematPolicy::Strict, "{v:?}");
         }
 
-        // `select_mode` keeps LowPressure/Standard when policy is Off or remat did not fire.
-        assert_eq!(select_mode(true, false, 32, PostRematPolicy::Off), DxcOptMode::LowPressure);
-        assert_eq!(select_mode(true, true, 32, PostRematPolicy::Off), DxcOptMode::Standard);
-        assert_eq!(select_mode(false, false, 32, PostRematPolicy::Cleanup), DxcOptMode::LowPressure);
-        assert_eq!(select_mode(false, false, 64, PostRematPolicy::Strict), DxcOptMode::Standard);
-        assert_eq!(select_mode(true, false, 32, PostRematPolicy::Cleanup), DxcOptMode::PostRemat);
-        assert_eq!(select_mode(true, true, 96, PostRematPolicy::Cleanup), DxcOptMode::PostRemat);
-        assert_eq!(select_mode(true, true, 96, PostRematPolicy::Strict), DxcOptMode::PostRematStrict);
+        // Legacy `IDxcOptimizer` mode (`LARP_RUST_DXC_OPT=0`) keeps LowPressure/Standard/PostRemat.
+        with_rust_dxc_opt(false, || {
+            assert_eq!(select_mode(true, false, 32, PostRematPolicy::Off), DxcOptMode::LowPressure);
+            assert_eq!(select_mode(true, true, 32, PostRematPolicy::Off), DxcOptMode::Standard);
+            assert_eq!(select_mode(false, false, 32, PostRematPolicy::Cleanup), DxcOptMode::LowPressure);
+            assert_eq!(select_mode(false, false, 64, PostRematPolicy::Strict), DxcOptMode::Standard);
+            assert_eq!(select_mode(true, false, 32, PostRematPolicy::Cleanup), DxcOptMode::PostRemat);
+            assert_eq!(select_mode(true, true, 96, PostRematPolicy::Cleanup), DxcOptMode::PostRemat);
+            assert_eq!(select_mode(true, true, 96, PostRematPolicy::Strict), DxcOptMode::PostRematStrict);
+        });
+        // Default-ON `LARP_RUST_DXC_OPT=1` skips post-remat DXC and uses finalizer-only pre-remat.
+        with_rust_dxc_opt(true, || {
+            assert_eq!(select_mode(true, false, 32, PostRematPolicy::Off), DxcOptMode::SkipPostRemat);
+            assert_eq!(select_mode(true, true, 96, PostRematPolicy::Strict), DxcOptMode::SkipPostRemat);
+            assert_eq!(select_mode(false, false, 32, PostRematPolicy::Off), DxcOptMode::RustPreRematEmit);
+            assert_eq!(select_mode(false, true, 64, PostRematPolicy::Off), DxcOptMode::RustPreRematEmit);
+        });
 
         let forbidden_post_remat = [
             "-early-cse",

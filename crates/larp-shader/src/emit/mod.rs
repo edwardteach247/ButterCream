@@ -124,6 +124,7 @@ pub mod hpairs;
 mod interphigh;
 mod join;
 pub mod legacy;
+mod lds;
 mod levers;
 mod lower;
 mod made;
@@ -146,6 +147,7 @@ mod tiles;
 mod unseen_old;
 pub use unseen_old::{same_loads, trim_guards};
 pub mod validator;
+mod waterfall;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};

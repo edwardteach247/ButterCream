@@ -1,16 +1,22 @@
-//! Exact DXIL instruction reverter, part of [`super::FOLD`] (gated by `LARP_DXIL_REVERT`,
-//! default ON after per-scene benchmarks showed `=1` beat `=0` across Vice Beach
-//! (`+1.1..+2.0 FPS`, `p99 -4.4 ms`), Brickell (`+0.6..+0.9`), Keys (`+1.3`), and
-//! NorthBeach (`+0.6..+0.7`); set `0`/`off`/`false`/`no` to disable for A/B profiling).
+//! Exact DXIL instruction reverter, part of [`super::FOLD`] (gated by `LARP_SHADER_REVERT`,
+//! default `0x1F` = all 5 exact rules; `0`/`off`/`false`/`no` disables; legacy
+//! `LARP_DXIL_REVERT=0` also disables when `LARP_SHADER_REVERT` is unset).
 //!
 //! Recognises sequences emitted when the console compiler lowered operations RDNA 2 lacks
-//! (32-bit unsigned divide/remainder, median-of-three clamp, low-bit shift masks, and
-//! translator-inserted `UMin` bounds) by exact IR shape (never by program hash) and restores
-//! the equivalent operation with identical results for every input.
+//! by exact IR shape (never by program hash) and restores the equivalent operation with
+//! identical results for every input:
+//! - bit 0 (`0x01`): `UDIV` — 32-bit reciprocal unsigned divide/remainder
+//! - bit 1 (`0x02`): `CLAMP` — median-of-three / min-max clamp canonicalization
+//! - bit 2 (`0x04`): `MASK` — 24-bit mul `Ubfe(w, 0, x)` & redundant low-bit shift/and masks
+//! - bit 3 (`0x08`): `WATERFALL` — repeatable full-wave and masked `WaveReadLaneFirst` loops
+//! - bit 4 (`0x10`): `BOUND` — proven-redundant translator `UMin(x, K)` bounds
 //!
-//! Ported from `70-fidelity` (`8b7e6c5`) / Bandaid 0.0.4 (`dasidk/bandaid`, `c42c70b`), exact
-//! rules only, extended to match ButterCreme's `dx.op.binaryWithTwoOuts.i32(42, ...)` `mul_hi`
-//! lowering as well as the 64-bit `trunc(lshr(mul(zext, zext), 32))` form.
+//! **HARD SAFETY BLOCK:** Mask is strictly clamped `& 0x1F`. Unsound `PC_PLAIN_MUL`,
+//! `PC_NO_OFFSET_BOUND`, and `PC_JOIN_READS` rules are intentionally NEVER implemented.
+//!
+//! Ported from `70-fidelity` (`8b7e6c5`) / Bandaid (`dasidk/bandaid`, `c42c70b` / `c885f91`),
+//! exact rules only, extended to match ButterCreme's `dx.op.binaryWithTwoOuts.i32(42, ...)`
+//! `mul_hi` lowering as well as the 64-bit `trunc(lshr(mul(zext, zext), 32))` form.
 
 use super::*;
 
@@ -42,17 +48,79 @@ const CREATE_HANDLE_FROM_HEAP: i64 = 218;
 /// Maximum graph nodes inspected per range or uniformity proof.
 const PROOF_VISITS: u32 = 1 << 14;
 
-/// Runtime switch for the exact DXIL reverter (`LARP_DXIL_REVERT`, default ON).
-pub(super) fn revert_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::env_switch_default_on("LARP_DXIL_REVERT"))
+/// Exact rule bitmask constants (`LARP_SHADER_REVERT`, strictly masked `& 0x1F`).
+pub(crate) const REVERT_UDIV: u32 = 0x01;
+pub(crate) const REVERT_CLAMP: u32 = 0x02;
+pub(crate) const REVERT_MASK: u32 = 0x04;
+pub(crate) const REVERT_WATERFALL: u32 = 0x08;
+pub(crate) const REVERT_BOUND: u32 = 0x10;
+pub(crate) const REVERT_ALL: u32 =
+    REVERT_UDIV | REVERT_CLAMP | REVERT_MASK | REVERT_WATERFALL | REVERT_BOUND;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_REVERT_MASK: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Parses `LARP_SHADER_REVERT` (or legacy `LARP_DXIL_REVERT`), strictly masking `& 0x1F`.
+pub(super) fn parse_revert_mask(value: Option<&str>, legacy: Option<&str>) -> u32 {
+    let raw = match value.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => v,
+        None => {
+            if matches!(
+                legacy.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+                Some("0" | "off" | "false" | "no")
+            ) {
+                return 0;
+            }
+            return REVERT_ALL;
+        }
+    };
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "0" | "off" | "false" | "no" => 0,
+        "1" | "on" | "all" | "true" | "yes" => REVERT_ALL,
+        _ => {
+            let parsed = if let Some(hex) = lower.strip_prefix("0x") {
+                u32::from_str_radix(hex, 16).unwrap_or(0)
+            } else {
+                lower.parse::<u32>().unwrap_or(0)
+            };
+            // Hard block: never allow bits outside exact rules 0x1F.
+            parsed & REVERT_ALL
+        }
+    }
+}
+
+/// Active exact rule bitmask (`LARP_SHADER_REVERT`, default `0x1F`; `0` disables).
+pub(super) fn revert_mask() -> u32 {
+    #[cfg(test)]
+    if let Some(mask) = TEST_REVERT_MASK.get() {
+        return mask & REVERT_ALL;
+    }
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        parse_revert_mask(
+            std::env::var("LARP_SHADER_REVERT").ok().as_deref(),
+            std::env::var("LARP_DXIL_REVERT").ok().as_deref(),
+        )
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_revert_mask<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_REVERT_MASK.replace(Some(mask & REVERT_ALL));
+    let out = f();
+    TEST_REVERT_MASK.set(prev);
+    out
 }
 
 #[cfg(test)]
 thread_local! {
     /// Sites reverted on this thread: quotients, remainders, clamps, medians skipped for zero
-    /// bounds on unordered-zero hosts, masks, bounds, and divides skipped for non-uniform divisor.
-    pub(crate) static SITES: std::cell::Cell<[u32; 7]> = const { std::cell::Cell::new([0; 7]) };
+    /// bounds on unordered-zero hosts, masks, bounds, divides skipped for non-uniform divisor,
+    /// and waterfalls collapsed.
+    pub(crate) static SITES: std::cell::Cell<[u32; 8]> = const { std::cell::Cell::new([0; 8]) };
 }
 
 fn count(_n: usize) {
@@ -157,15 +225,40 @@ impl Flow {
     }
 }
 
+/// A masked waterfall loop over a subset of active lanes (`Module::rv_masked_waterfall`).
+struct MaskedWaterfall {
+    pass: u32,
+    v: V,
+    todo: (u32, V),
+    counter: Option<u32>,
+    exit: usize,
+    carried: Vec<(u32, V)>,
+    taken: Vec<(u32, V)>,
+}
+
 impl Module {
-    /// Runs every exact reverter rule once; returns whether the module changed.
-    pub(super) fn revert(&mut self) -> bool {
-        if self.blocks.is_empty() {
+    /// Runs every enabled exact reverter rule (`mask` clamped `& 0x1F`); returns whether changed.
+    pub(super) fn revert_with_mask(&mut self, mask: u32) -> bool {
+        let mask = mask & REVERT_ALL;
+        if mask == 0 || self.blocks.is_empty() {
             return false;
         }
-        let mut changed = self.revert_udiv();
-        changed |= self.revert_clamp();
-        changed |= self.revert_masks_and_bounds();
+        let mut changed = false;
+        if mask & REVERT_UDIV != 0 {
+            changed |= self.revert_udiv();
+        }
+        if mask & REVERT_CLAMP != 0 {
+            changed |= self.revert_clamp();
+        }
+        if mask & REVERT_MASK != 0 {
+            changed |= self.revert_masks();
+        }
+        if mask & REVERT_WATERFALL != 0 {
+            changed |= self.revert_waterfall();
+        }
+        if mask & REVERT_BOUND != 0 {
+            changed |= self.revert_bounds();
+        }
         changed
     }
 
@@ -1176,8 +1269,63 @@ impl Module {
         (u64::from(self.rv_most(x)?) <= k).then_some(x)
     }
 
-    /// Rules 3 and 4: drops proven-redundant low-bit shift/and masks and translator `UMin` bounds.
-    pub(super) fn revert_masks_and_bounds(&mut self) -> bool {
+    /// Rule 3 (`REVERT_MASK`, `0x04`): drops proven-redundant low-bit shift/and masks and
+    /// `Ubfe(width, 0, x)` 24-bit multiply operand masks.
+    pub(super) fn revert_masks(&mut self) -> bool {
+        let mut changed = self.revert_ubfe_masks();
+        changed |= self.revert_filtered_masks_and_bounds(true, false);
+        changed
+    }
+
+    /// Rule 5 (`REVERT_BOUND`, `0x10`): drops proven-redundant translator `UMin(x, K)` bounds.
+    pub(super) fn revert_bounds(&mut self) -> bool {
+        self.revert_filtered_masks_and_bounds(false, true)
+    }
+
+    fn revert_ubfe_masks(&mut self) -> bool {
+        if !self.funcs.iter().any(|f| f.name == "dx.op.tertiary.i32") || self.blocks.is_empty() {
+            return false;
+        }
+        let reached = self.reached();
+        let mut plans: Vec<(u32, V, u32, bool)> = Vec::new();
+        for (b, block) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &block.body {
+                let Some((52, &[width, offset, x])) = self.rv_dx(V::Inst(i), "dx.op.tertiary.i32")
+                else {
+                    continue;
+                };
+                let (Some(width @ 1..=31), Some(0)) = (self.int_value(width), self.int_value(offset))
+                else {
+                    continue;
+                };
+                let mask = (1u32 << width) - 1;
+                if self.int_value(x).is_some() {
+                    plans.push((i, x, mask, true));
+                } else if self.rv_most(x).is_some_and(|most| most <= mask) {
+                    plans.push((i, x, mask, false));
+                }
+            }
+        }
+        if plans.is_empty() {
+            return false;
+        }
+        let zero = self.i32(0);
+        for &(i, x, mask, is_const) in &plans {
+            count(4);
+            self.insts[i as usize].op = if is_const {
+                let m = self.i32(mask);
+                Op::Bin(Bin::And, x, m)
+            } else {
+                Op::Bin(Bin::Or, x, zero)
+            };
+        }
+        true
+    }
+
+    fn revert_filtered_masks_and_bounds(&mut self, do_masks: bool, do_bounds: bool) -> bool {
         let reached = self.reached();
         let mut read = vec![false; self.insts.len()];
         for block in &self.blocks {
@@ -1201,10 +1349,10 @@ impl Module {
                 if !read[i as usize] {
                     continue;
                 }
-                if let Some(x) = self.rv_needless_mask(i) {
+                if do_masks && let Some(x) = self.rv_needless_mask(i) {
                     replace.insert(V::Inst(i), x);
                     count(4);
-                } else if let Some(x) = self.rv_needless_bound(i) {
+                } else if do_bounds && let Some(x) = self.rv_needless_bound(i) {
                     replace.insert(V::Inst(i), x);
                     count(5);
                 }
@@ -1214,8 +1362,11 @@ impl Module {
             return false;
         }
         let resolve = |mut v: V| {
-            while let Some(&to) = replace.get(&v) {
-                v = to;
+            for _ in 0..64 {
+                match replace.get(&v) {
+                    Some(&to) if to != v => v = to,
+                    _ => break,
+                }
             }
             v
         };
@@ -1234,6 +1385,604 @@ impl Module {
             }
         }
         true
+    }
+
+    /// True if instruction `i` is repeatable with identical outputs per lane and zero
+    /// memory/cross-lane/derivative side effects (safe to collapse a waterfall loop).
+    fn rv_repeatable(&self, i: u32) -> bool {
+        match &self.insts[i as usize].op {
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+            Op::Call(f, args) => {
+                let Some(func) = self.funcs.get(*f as usize) else {
+                    return false;
+                };
+                let derivative = func.name.starts_with("dx.op.unary.")
+                    && !matches!(
+                        args.first().and_then(|&code| self.int_value(code)),
+                        Some(code) if !(83..=86).contains(&code)
+                    );
+                let lanes =
+                    func.name.starts_with("dx.op.wave") || func.name.starts_with("dx.op.quad");
+                !derivative && !lanes && matches!(effect(func), Effect::Pure | Effect::Reads)
+            }
+            _ => false,
+        }
+    }
+
+    fn rv_lowest_lane(&self, any: V, lane: V, of: V) -> Option<Vec<u32>> {
+        let word = |w: V, n: u32| -> Option<[u32; 2]> {
+            let V::Inst(wi) = w else { return None };
+            let Op::Extract(ballot, k) = self.insts[wi as usize].op else {
+                return None;
+            };
+            let V::Inst(bi) = ballot else { return None };
+            let over = matches!(
+                self.rv_dx(ballot, "dx.op.waveActiveBallot"),
+                Some((116, &[x])) if x == of
+            );
+            (k == n && over).then_some([wi, bi])
+        };
+        let some_in = |c: V| -> Option<(u32, V)> {
+            let V::Inst(ci) = c else { return None };
+            match self.insts[ci as usize].op {
+                Op::Cmp(pred::NE, w, zero) if self.int_value(zero) == Some(0) => Some((ci, w)),
+                _ => None,
+            }
+        };
+        let lowest_in = |x: V, w: V| -> Option<u32> {
+            let V::Inst(xi) = x else { return None };
+            matches!(
+                self.rv_dx(x, "dx.op.unaryBits.i32"),
+                Some((32, &[y])) if y == w
+            )
+            .then_some(xi)
+        };
+        if let Some((any_i, lo)) = some_in(any) {
+            let [word_i, ballot_i] = word(lo, 0)?;
+            return Some(vec![any_i, word_i, ballot_i, lowest_in(lane, lo)?]);
+        }
+        let V::Inst(any_i) = any else { return None };
+        let Op::Bin(Bin::Or, in_lo, in_hi) = self.insts[any_i as usize].op else {
+            return None;
+        };
+        let ((lo_i, lo), (hi_i, hi)) = (some_in(in_lo)?, some_in(in_hi)?);
+        let V::Inst(lane_i) = lane else { return None };
+        let Op::Select(c, low, high) = self.insts[lane_i as usize].op else {
+            return None;
+        };
+        let V::Inst(high_i) = high else { return None };
+        let Op::Bin(Bin::Add, x, y) = self.insts[high_i as usize].op else {
+            return None;
+        };
+        let high_of = match (self.int_value(x), self.int_value(y)) {
+            (Some(32), None) => y,
+            (None, Some(32)) => x,
+            _ => return None,
+        };
+        if c != in_lo {
+            return None;
+        }
+        let ([w0, b0], [w1, b1]) = (word(lo, 0)?, word(hi, 1)?);
+        Some(vec![
+            any_i,
+            lo_i,
+            hi_i,
+            lane_i,
+            high_i,
+            w0,
+            b0,
+            w1,
+            b1,
+            lowest_in(low, lo)?,
+            lowest_in(high_of, hi)?,
+        ])
+    }
+
+    fn rv_first_lane_read(&self, p: V, of: V) -> Option<(V, Vec<u32>)> {
+        let V::Inst(pi) = p else { return None };
+        let Op::Select(any, at, first) = self.insts[pi as usize].op else {
+            return None;
+        };
+        let (V::Inst(at_i), V::Inst(first_i)) = (at, first) else {
+            return None;
+        };
+        let (117, &[read, lane]) = self.rv_dx(at, "dx.op.waveReadLaneAt.i32")? else {
+            return None;
+        };
+        let V::Inst(lane_i) = lane else { return None };
+        let Op::Select(lane_any, lane_first, _) = self.insts[lane_i as usize].op else {
+            return None;
+        };
+        let (118, &[first_of]) = self.rv_dx(first, "dx.op.waveReadLaneFirst.i32")? else {
+            return None;
+        };
+        if read != first_of || lane_any != any {
+            return None;
+        }
+        let mut made_of = self.rv_lowest_lane(any, lane_first, of)?;
+        made_of.extend([pi, at_i, first_i, lane_i]);
+        Some((read, made_of))
+    }
+
+    fn rv_guarded_reads(
+        &self,
+        l: usize,
+        form: Option<usize>,
+        is_guard: impl Fn(V) -> bool,
+    ) -> Option<(std::collections::HashSet<u32>, std::collections::HashSet<u32>, Vec<V>)> {
+        let body = &self.blocks[l].body;
+        let mut selects = std::collections::HashSet::new();
+        let mut made_of = std::collections::HashSet::new();
+        let mut read = Vec::new();
+        for &i in body {
+            let Op::Select(guard, _, f) = self.insts[i as usize].op else {
+                continue;
+            };
+            if !is_guard(guard) {
+                continue;
+            }
+            let Some((x, parts)) = self.rv_first_lane_read(f, guard) else {
+                continue;
+            };
+            if !parts.iter().all(|part| body.contains(part))
+                || form.is_some_and(|n| n != parts.len())
+            {
+                continue;
+            }
+            selects.insert(i);
+            made_of.extend(parts);
+            read.push(x);
+        }
+        if made_of.is_empty() {
+            return Some((selects, made_of, read));
+        }
+        let mut elsewhere = false;
+        for block in &self.blocks {
+            if let Some(Term::CondBr(V::Inst(c), ..)) = block.term {
+                elsewhere |= made_of.contains(&c);
+            }
+            for &i in block.phis.iter().chain(&block.body) {
+                if made_of.contains(&i) {
+                    continue;
+                }
+                if selects.contains(&i) {
+                    if let Op::Select(guard, own, _) = self.insts[i as usize].op {
+                        elsewhere |= [guard, own]
+                            .iter()
+                            .any(|x| matches!(x, V::Inst(d) if made_of.contains(d)));
+                    }
+                    continue;
+                }
+                for_each_operand(&self.insts[i as usize].op, |x| {
+                    elsewhere |= matches!(x, V::Inst(d) if made_of.contains(&d));
+                });
+            }
+        }
+        (!elsewhere).then_some((selects, made_of, read))
+    }
+
+    fn rv_all_of(&self, c: V, l: usize) -> Option<Vec<V>> {
+        let mut parts = Vec::new();
+        let mut work = vec![c];
+        while let Some(x) = work.pop() {
+            if let V::Inst(i) = x
+                && self.blocks[l].body.contains(&i)
+                && let Op::Bin(Bin::And, a, b) = self.insts[i as usize].op
+            {
+                work.extend([a, b]);
+                continue;
+            }
+            if !parts.contains(&x) {
+                parts.push(x);
+            }
+            if parts.len() > 6 {
+                return None;
+            }
+        }
+        Some(parts)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn rv_waterfall(&self, l: usize, preds: &[Vec<usize>]) -> Option<(u32, V, usize, Vec<(V, V)>, Vec<u32>)> {
+        let block = &self.blocks[l];
+        let Some(Term::CondBr(V::Inst(c), exit, again)) = block.term else {
+            return None;
+        };
+        if again != l || exit == l || !block.body.contains(&c) {
+            return None;
+        }
+        let Op::Cmp(pred::EQ, a, b) = self.insts[c as usize].op else {
+            return None;
+        };
+        let first_lane = |r: V, v: V| -> Option<u32> {
+            let V::Inst(ri) = r else { return None };
+            let (118, &[of]) = self.rv_dx(r, "dx.op.waveReadLaneFirst.i32")? else {
+                return None;
+            };
+            (of == v && block.body.contains(&ri)).then_some(ri)
+        };
+        let (r, v) = first_lane(a, b)
+            .map(|r| (r, b))
+            .or_else(|| first_lane(b, a).map(|r| (r, a)))?;
+        let inside = |x: V| matches!(x, V::Inst(i) if block.body.contains(&i) || block.phis.contains(&i));
+        if self.pixel || inside(v) || preds[l].len() != 2 || !preds[l].contains(&l) {
+            return None;
+        }
+        let mut carried = Vec::new();
+        for &p in &block.phis {
+            let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                return None;
+            };
+            let (mut before, mut back) = (None, None);
+            for &(value, from) in incoming {
+                if from == l {
+                    back = Some(value);
+                } else {
+                    before = Some(value);
+                }
+            }
+            let (Some(before), Some(back), 2) = (before, back, incoming.len()) else {
+                return None;
+            };
+            carried.push((V::Inst(p), before));
+            if back == V::Inst(p) {
+                continue;
+            }
+            let V::Inst(s) = back else { return None };
+            match self.insts[s as usize].op {
+                Op::Select(V::Inst(sc), new, old)
+                    if sc == c && old == V::Inst(p) && block.body.contains(&s) =>
+                {
+                    carried.push((back, new));
+                }
+                _ => return None,
+            }
+        }
+        let (owns, fallbacks, _) = self.rv_guarded_reads(l, None, |g| g == V::Inst(c))?;
+        let repeatable = block
+            .body
+            .iter()
+            .all(|&i| i == r || fallbacks.contains(&i) || self.rv_repeatable(i));
+        (repeatable && !fallbacks.contains(&r))
+            .then(|| (r, v, exit, carried, owns.into_iter().collect()))
+    }
+
+    fn rv_masked_waterfall(&self, l: usize, preds: &[Vec<usize>]) -> Option<MaskedWaterfall> {
+        let block = &self.blocks[l];
+        let Some(Term::CondBr(cont, again, exit)) = block.term else {
+            return None;
+        };
+        if again != l || exit == l {
+            return None;
+        }
+        let in_body = |x: V| matches!(x, V::Inst(i) if block.body.contains(&i));
+        let phi_of = |x: V| match x {
+            V::Inst(i) if block.phis.contains(&i) => Some(i),
+            _ => None,
+        };
+        let incoming = |p: u32| -> Option<(V, V)> {
+            let Op::Phi(inc) = &self.insts[p as usize].op else {
+                return None;
+            };
+            let before = inc.iter().find(|&&(_, from)| from != l)?.0;
+            let back = inc.iter().find(|&&(_, from)| from == l)?.0;
+            (inc.len() == 2).then_some((before, back))
+        };
+        let parts = self.rv_all_of(cont, l)?;
+        let mut todo = None;
+        let mut served = None;
+        let mut counter = None;
+        for &part in &parts {
+            let V::Inst(i) = part else { return None };
+            if phi_of(part).is_some() {
+                if todo.replace(i).is_some() {
+                    return None;
+                }
+                continue;
+            }
+            if !in_body(part) {
+                return None;
+            }
+            match self.insts[i as usize].op {
+                Op::Cmp(pred::IULT, next, k) => {
+                    let (Some(k), Some(phi)) =
+                        (self.int_value(k), self.rv_plus_one(next).and_then(phi_of))
+                    else {
+                        return None;
+                    };
+                    let (from, back) = incoming(phi)?;
+                    if (k as u32) < 256
+                        || self.int_value(from) != Some(0)
+                        || back != next
+                        || counter.replace(phi).is_some()
+                    {
+                        return None;
+                    }
+                }
+                _ => {
+                    if served.replace(part).is_some() {
+                        return None;
+                    }
+                }
+            }
+        }
+        let (todo, not_served) = (todo?, served?);
+        let is_true = |x: V| self.int_value(x).is_some_and(|k| k & 1 != 0);
+        let not_of = |x: V| -> Option<V> {
+            let V::Inst(i) = x else { return None };
+            match self.insts[i as usize].op {
+                Op::Bin(Bin::Xor, a, b) if is_true(b) => Some(a),
+                Op::Bin(Bin::Xor, a, b) if is_true(a) => Some(b),
+                _ => None,
+            }
+        };
+        let V::Inst(ns) = not_served else { return None };
+        let served = match self.insts[ns as usize].op {
+            Op::Select(c, t, f) if is_true(f) && not_of(t) == Some(V::Inst(todo)) => c,
+            _ => not_of(not_served)?,
+        };
+        let V::Inst(served_i) = served else { return None };
+        let Op::Cmp(pred::EQ, a, b) = self.insts[served_i as usize].op else {
+            return None;
+        };
+        let pass_of = |p: V, v: V| -> Option<u32> {
+            let V::Inst(pi) = p else { return None };
+            let (x, _) = self.rv_first_lane_read(p, V::Inst(todo))?;
+            (x == v && in_body(p)).then_some(pi)
+        };
+        let (pass, v) = pass_of(a, b)
+            .map(|p| (p, b))
+            .or_else(|| pass_of(b, a).map(|p| (p, a)))?;
+        let inside = |x: V| in_body(x) || phi_of(x).is_some();
+        let (held, todo_back) = incoming(todo)?;
+        if self.pixel || inside(v) || inside(held) || preds[l].len() != 2 || !preds[l].contains(&l)
+        {
+            return None;
+        }
+        let both = |x: V, p: V, q: V| {
+            self.rv_all_of(x, l)
+                .is_some_and(|ps| ps.len() == 2 && ps.contains(&p) && ps.contains(&q))
+        };
+        if todo_back != not_served && !both(todo_back, V::Inst(todo), not_served) {
+            return None;
+        }
+        let mut carried = Vec::new();
+        let mut taken = Vec::new();
+        for &p in &block.phis {
+            if p == todo || Some(p) == counter {
+                continue;
+            }
+            let (before, back) = incoming(p)?;
+            carried.push((p, before));
+            if back == V::Inst(p) {
+                continue;
+            }
+            let V::Inst(s) = back else { return None };
+            match self.insts[s as usize].op {
+                Op::Select(take, _, old)
+                    if old == V::Inst(p)
+                        && in_body(back)
+                        && both(take, served, V::Inst(todo)) =>
+                {
+                    taken.push((s, before));
+                }
+                _ => return None,
+            }
+        }
+        let form = self
+            .rv_first_lane_read(V::Inst(pass), V::Inst(todo))
+            .map(|(_, ps)| ps.len());
+        let (owns, fallbacks, reads) =
+            self.rv_guarded_reads(l, form, |g| both(g, served, V::Inst(todo)))?;
+        if fallbacks.contains(&pass) {
+            return None;
+        }
+        let mut steering: std::collections::HashSet<u32> =
+            [todo].into_iter().chain(counter).collect();
+        let mut from_pass: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for &i in &block.body {
+            let op = &self.insts[i as usize].op;
+            if i == pass {
+                from_pass.insert(i);
+                continue;
+            }
+            if fallbacks.contains(&i) {
+                continue;
+            }
+            if owns.contains(&i) {
+                let Op::Select(_, own, _) = *op else { return None };
+                if matches!(own, V::Inst(n) if steering.contains(&n)) {
+                    return None;
+                }
+                continue;
+            }
+            if taken.iter().any(|&(s, _)| s == i) {
+                let Op::Select(_, new, _) = *op else { return None };
+                if matches!(new, V::Inst(n) if steering.contains(&n)) {
+                    return None;
+                }
+                continue;
+            }
+            let lanes = matches!(
+                op,
+                Op::Call(f, _) if self.funcs.get(*f as usize).is_some_and(|f| {
+                    matches!(
+                        f.name.as_str(),
+                        "dx.op.waveActiveBallot"
+                            | "dx.op.waveReadLaneAt.i32"
+                            | "dx.op.waveReadLaneFirst.i32"
+                    )
+                })
+            );
+            let (mut steers, mut passes) = (lanes, false);
+            for_each_operand(op, |x| {
+                if let V::Inst(d) = x {
+                    steers |= steering.contains(&d);
+                    passes |= from_pass.contains(&d);
+                }
+            });
+            if !lanes && !self.rv_repeatable(i) {
+                return None;
+            }
+            if steers {
+                steering.insert(i);
+            } else if passes {
+                from_pass.insert(i);
+            }
+        }
+        if reads
+            .iter()
+            .any(|&x| matches!(x, V::Inst(d) if steering.contains(&d)))
+        {
+            return None;
+        }
+        let stays: std::collections::HashSet<u32> =
+            steering.iter().copied().filter(|&i| i != todo).collect();
+        for (b, other) in self.blocks.iter().enumerate() {
+            if b == l {
+                continue;
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = other.term
+                && stays.contains(&c)
+            {
+                return None;
+            }
+            for &i in other.phis.iter().chain(&other.body) {
+                let mut leaks = false;
+                for_each_operand(&self.insts[i as usize].op, |x| {
+                    leaks |= matches!(x, V::Inst(d) if stays.contains(&d));
+                });
+                if leaks {
+                    return None;
+                }
+            }
+        }
+        Some(MaskedWaterfall {
+            pass,
+            v,
+            todo: (todo, held),
+            counter,
+            exit,
+            carried,
+            taken,
+        })
+    }
+
+    /// Rule 4 (`REVERT_WATERFALL`, `0x08`): collapses repeatable single-block
+    /// full-wave and masked `WaveReadLaneFirst` waterfall loops into one pass
+    /// per lane, marking any `createHandleFromHeap` inside as `nonUniformIndex = true`.
+    pub(super) fn revert_waterfall(&mut self) -> bool {
+        if !self
+            .funcs
+            .iter()
+            .any(|f| f.name == "dx.op.waveReadLaneFirst.i32")
+            || self.blocks.is_empty()
+        {
+            return false;
+        }
+        let reached = self.reached();
+        let preds = self.dominator_tree().preds;
+        let mut plans = Vec::new();
+        let mut masked = Vec::new();
+        for l in 0..self.blocks.len() {
+            if !reached[l] {
+                continue;
+            }
+            if let Some(plan) = self.rv_waterfall(l, &preds) {
+                plans.push((l, plan));
+            } else if let Some(plan) = self.rv_masked_waterfall(l, &preds) {
+                masked.push((l, plan));
+            }
+        }
+        if plans.is_empty() && masked.is_empty() {
+            return false;
+        }
+        let zero = self.i32(0);
+        let differs = self.bool(true);
+        let mut replace: FxHashMap<V, V> = FxHashMap::default();
+        for (l, plan) in masked {
+            let ty = self.insts[plan.pass as usize].ty;
+            let op = self.insts[plan.pass as usize].op.clone();
+            let mut at = self.blocks[l]
+                .body
+                .iter()
+                .position(|&i| i == plan.pass)
+                .expect("waterfall pass instruction present");
+            let first_pass = self.rv_insert(l, &mut at, ty, op);
+            self.insts[plan.pass as usize].op = Op::Select(plan.todo.1, plan.v, first_pass);
+            for &(s, before) in &plan.taken {
+                let Op::Select(_, new, _) = self.insts[s as usize].op else {
+                    unreachable!("carried select");
+                };
+                self.insts[s as usize].op = Op::Select(plan.todo.1, new, before);
+            }
+            self.blocks[l].phis.clear();
+            self.blocks[l].term = Some(Term::Br(plan.exit));
+            replace.extend(plan.carried.iter().map(|&(p, before)| (V::Inst(p), before)));
+            replace.insert(V::Inst(plan.todo.0), plan.todo.1);
+            if let Some(counter) = plan.counter {
+                replace.insert(V::Inst(counter), zero);
+            }
+            self.rv_mark_heap_nonuniform(l, differs);
+            count(7);
+        }
+        for (l, (r, v, exit, carried, owns)) in plans {
+            for own in owns {
+                if let Op::Select(guard, value, _) = self.insts[own as usize].op {
+                    self.insts[own as usize].op = Op::Select(guard, value, value);
+                }
+            }
+            self.insts[r as usize].op = Op::Bin(Bin::Or, v, zero);
+            self.blocks[l].phis.clear();
+            self.blocks[l].term = Some(Term::Br(exit));
+            replace.extend(carried);
+            self.rv_mark_heap_nonuniform(l, differs);
+            count(7);
+        }
+        let resolve = |mut v: V| {
+            for _ in 0..64 {
+                match replace.get(&v) {
+                    Some(&to) if to != v => v = to,
+                    _ => break,
+                }
+            }
+            v
+        };
+        for b in 0..self.blocks.len() {
+            if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
+                self.blocks[b].term = Some(Term::CondBr(resolve(c), t, f));
+            }
+            for at in 0..self.blocks[b].phis.len() + self.blocks[b].body.len() {
+                let phis = self.blocks[b].phis.len();
+                let i = if at < phis {
+                    self.blocks[b].phis[at]
+                } else {
+                    self.blocks[b].body[at - phis]
+                };
+                map_operands(&mut self.insts[i as usize].op, resolve);
+            }
+        }
+        true
+    }
+
+    fn rv_mark_heap_nonuniform(&mut self, l: usize, differs: V) {
+        for at in 0..self.blocks[l].body.len() {
+            let i = self.blocks[l].body[at] as usize;
+            let heap = matches!(
+                &self.insts[i].op,
+                Op::Call(f, args)
+                    if args.len() == 4
+                        && self
+                            .funcs
+                            .get(*f as usize)
+                            .is_some_and(|f| f.name == "dx.op.createHandleFromHeap")
+            );
+            if heap
+                && let Op::Call(_, args) = &mut self.insts[i].op
+            {
+                args[3] = differs;
+            }
+        }
     }
 }
 
@@ -1417,7 +2166,7 @@ mod tests {
         let a31 = k.m.bin(k.b, Bin::AShr, s31, k31);
         k.m.call(k.b, k.writes, vec![bounded, a31]);
         k.m.terminate(k.b, Term::Ret);
-        assert!(k.m.revert_masks_and_bounds());
+        assert!(k.m.revert_with_mask(REVERT_MASK | REVERT_BOUND));
         let wr_id = k.m.blocks[k.b].body.last().copied().unwrap();
         let Op::Call(_, args) = &k.m.insts[wr_id as usize].op else {
             panic!()
@@ -1425,5 +2174,47 @@ mod tests {
         assert_eq!(args[0], lane);
         assert_eq!(args[1], a31);
         k.m.verify().expect("valid SSA after revert_masks_and_bounds");
+    }
+
+    #[test]
+    fn shader_revert_env_masks_strictly_to_0x1f() {
+        assert_eq!(parse_revert_mask(None, None), REVERT_ALL);
+        assert_eq!(parse_revert_mask(None, Some("0")), 0);
+        assert_eq!(parse_revert_mask(Some("0"), None), 0);
+        assert_eq!(parse_revert_mask(Some("0x5800001f"), None), REVERT_ALL);
+        assert_eq!(parse_revert_mask(Some("0xffffffff"), None), REVERT_ALL);
+        assert_eq!(parse_revert_mask(Some("0x08"), None), REVERT_WATERFALL);
+        assert_eq!(parse_revert_mask(Some("pc"), None), 0);
+    }
+
+    #[test]
+    fn reverts_ubfe_24bit_mask_and_full_wave_waterfall_loop() {
+        let mut k = kit();
+        let entry = k.b;
+        let wf = k.m.new_block();
+        let exit = k.m.new_block();
+        let zero = k.m.i32(0);
+        let lane = dx_call(&mut k.m, entry, "dx.op.waveGetLaneIndex.i32", k.i32t, 111, &[]);
+        let k24 = k.m.i32(24);
+        let ubfe = dx_call(&mut k.m, entry, "dx.op.tertiary.i32", k.i32t, 52, &[k24, zero, lane]);
+        k.m.terminate(entry, Term::Br(wf));
+
+        let acc = k.m.phi(wf, k.i32t);
+        let rlf = dx_call(&mut k.m, wf, "dx.op.waveReadLaneFirst.i32", k.i32t, 118, &[ubfe]);
+        let hit = k.m.cmp(wf, pred::EQ, rlf, ubfe);
+        let c5 = k.m.i32(5);
+        let payload = k.m.bin(wf, Bin::Add, rlf, c5);
+        let next_acc = k.m.select(wf, hit, payload, acc);
+        k.m.set_phi(acc, vec![(zero, entry), (next_acc, wf)]);
+        k.m.terminate(wf, Term::CondBr(hit, exit, wf));
+
+        k.m.call(exit, k.writes, vec![next_acc, zero]);
+        k.m.terminate(exit, Term::Ret);
+
+        assert!(k.m.revert_with_mask(REVERT_MASK));
+        assert!(k.m.revert_with_mask(REVERT_WATERFALL));
+        assert!(matches!(k.m.blocks[wf].term, Some(Term::Br(t)) if t == exit));
+        assert!(k.m.blocks[wf].phis.is_empty());
+        k.m.verify().expect("valid SSA after mask+waterfall revert");
     }
 }
