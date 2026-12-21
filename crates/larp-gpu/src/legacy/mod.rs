@@ -315,21 +315,26 @@ pub(crate) fn dispatch_mesh_legacy(list: &HostList, exec: &MeshExec, group_count
 /// Default lowering adapter backed directly by `larp_shader::emit::legacy`.
 pub(crate) fn lower_mesh_with_shader_crate(req: &MeshLowerRequest<'_>) -> Result<LoweredMesh, String> {
     if larp_shader::emit::legacy::is_corner_eligible_container(req.ms_container) {
-        let corner = larp_shader::emit::legacy::translate_corner_mesh(req.ms_container)
-            .map_err(|e| format!("translate_corner_mesh failed: {e}"))?;
-        let bindings = BindingParity {
-            user_data_dwords: corner.vertex.user_data_dwords(),
-            static_sampler_count: corner.vertex.static_samplers.len(),
-            root_cbvs: corner.vertex.root_cbvs.clone(),
-            root_srvs: corner.vertex.root_srvs.clone(),
-            root_uavs: corner.vertex.root_uavs.clone(),
-        };
-        return Ok(LoweredMesh::Corner(CornerMeshArtifact {
-            vs_dxil: corner.vertex.dxil,
-            ps_dxil: req.ps_dxil.map(|b| b.to_vec()),
-            vertices_per_group: corner.vertices_per_group,
-            bindings,
-        }));
+        match larp_shader::emit::legacy::translate_corner_mesh(req.ms_container) {
+            Ok(corner) => {
+                let bindings = BindingParity {
+                    user_data_dwords: corner.vertex.user_data_dwords(),
+                    static_sampler_count: corner.vertex.static_samplers.len(),
+                    root_cbvs: corner.vertex.root_cbvs.clone(),
+                    root_srvs: corner.vertex.root_srvs.clone(),
+                    root_uavs: corner.vertex.root_uavs.clone(),
+                };
+                return Ok(LoweredMesh::Corner(CornerMeshArtifact {
+                    vs_dxil: corner.vertex.dxil,
+                    ps_dxil: req.ps_dxil.map(|b| b.to_vec()),
+                    vertices_per_group: corner.vertices_per_group,
+                    bindings,
+                }));
+            }
+            Err(why) => {
+                tracing::debug!(reason = %why, "MeshCorner rejected shader; falling back to Tier-B MeshExpand");
+            }
+        }
     }
     let expanded = larp_shader::emit::legacy::translate_expanded_mesh(req.ms_container, req.ps_dxil)
         .map_err(|e| format!("translate_expanded_mesh failed: {e}"))?;
