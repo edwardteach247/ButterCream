@@ -1849,36 +1849,153 @@ struct DetileTask {
     result: Result<Served, HRESULT>,
 }
 
+/// Forwards the binary's `UnifiedWorkPool` + shared `TimerWheel` hooks into
+/// `larp_gpu::gpu_decomp::global_pool` (so `larp-gpu` and `larp-hle` share one pool
+/// without touching `lib.rs` or `Cargo.toml`).
+pub fn install_global_pool_hooks(
+    submit_frame: fn(Box<dyn FnOnce() + Send + 'static>),
+    submit_bg: fn(Box<dyn FnOnce() + Send + 'static>),
+    schedule_periodic: fn(
+        &'static str,
+        std::time::Duration,
+        Box<dyn FnMut() -> bool + Send + 'static>,
+    ),
+) {
+    larp_gpu::gpu_decomp::global_pool::install(larp_gpu::gpu_decomp::global_pool::Hooks {
+        submit_frame,
+        submit_bg,
+        schedule_periodic,
+    });
+}
+
+pub fn global_pool_note_threads_avoided(count: u64) {
+    larp_gpu::gpu_decomp::global_pool::note_threads_avoided(count);
+}
+
+pub fn global_pool_threads_avoided() -> u64 {
+    larp_gpu::gpu_decomp::global_pool::threads_avoided()
+}
+
+/// Evaluates `LARP_IORING_V3=0|1` override on top of `ioring::enabled()`
+/// (`LARP_DSTORAGE_IORING`). `LARP_IORING_V3=0` forces Win32 `ReadFile` fallback;
+/// `LARP_IORING_V3=1` forces probing Win11 `kernelbase.dll` IoRing v3 (still
+/// fail-closed to `ReadFile` when OS/emulation lacks native v3).
+fn parse_ioring_v3_override(v3_env: Option<&str>, base_enabled: bool) -> bool {
+    match v3_env.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => base_enabled,
+    }
+}
+
+fn ioring_v3_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_ioring_v3_override(
+            std::env::var("LARP_IORING_V3").ok().as_deref(),
+            ioring::enabled(),
+        );
+        if std::env::var_os("LARP_IORING_V3").is_some() {
+            tracing::info!(on, "dstorage: LARP_IORING_V3 override active (fail-closed to ReadFile)");
+        }
+        on
+    })
+}
+
 struct DetilePool {
     queue: Mutex<VecDeque<DetileTask>>,
     wake: Condvar,
+    unified: bool,
+    max_drainers: usize,
+    active_drainers: AtomicUsize,
+}
+
+fn run_detile_task(scheduler: &'static Scheduler, task: DetileTask, wakes: &mut Vec<usize>) {
+    let DetileTask { mut job, into, result } = task;
+    larp_gpu::mips::landed(into, result.is_ok());
+    stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+    job.request.release_file();
+    let starved = {
+        let mut lanes = scheduler.lock();
+        lanes.finish_into(&job, result.map(drop), wakes);
+        std::mem::take(&mut lanes.starved)
+    };
+    wake_status_addrs(wakes);
+    if starved {
+        scheduler.work.notify_all();
+    }
+    scheduler.notify_finished();
+}
+
+fn kick_detile_unified(scheduler: &'static Scheduler, pool: &'static DetilePool) {
+    loop {
+        let cur = pool.active_drainers.load(Ordering::Acquire);
+        if cur >= pool.max_drainers {
+            return;
+        }
+        if pool
+            .active_drainers
+            .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            if !larp_gpu::gpu_decomp::global_pool::submit_bg(move || drain_detile_unified(scheduler, pool))
+            {
+                pool.active_drainers.fetch_sub(1, Ordering::Release);
+            }
+            return;
+        }
+    }
+}
+
+fn drain_detile_unified(scheduler: &'static Scheduler, pool: &'static DetilePool) {
+    let mut wakes: Vec<usize> = Vec::with_capacity(8);
+    loop {
+        let task = {
+            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.pop_front()
+        };
+        if let Some(task) = task {
+            run_detile_task(scheduler, task, &mut wakes);
+            continue;
+        }
+        pool.active_drainers.fetch_sub(1, Ordering::AcqRel);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let more = !pool.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if more {
+            kick_detile_unified(scheduler, pool);
+        }
+        return;
+    }
 }
 
 fn detile_pool(scheduler: &'static Scheduler) -> &'static DetilePool {
     static POOL: OnceLock<DetilePool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let pool = DetilePool {
-            queue: Mutex::new(VecDeque::new()),
-            wake: Condvar::new(),
-        };
-        let pool_ptr = &raw const pool as usize;
-        // Initialize in static first? Use OnceLock static below instead.
-        let _ = pool_ptr;
-        pool
-    });
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    let pool = POOL.get().expect("initialized");
-    STARTED.call_once(|| {
+    let pool = POOL.get_or_init(|| {
         let cpus = larp_gpu::cpus::usable();
         let detile_workers = detile_worker_count(cpus);
-        for i in 0..detile_workers {
+        let unified = larp_gpu::gpu_decomp::global_pool::is_installed();
+        DetilePool {
+            queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+            unified,
+            max_drainers: detile_workers,
+            active_drainers: AtomicUsize::new(0),
+        }
+    });
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if pool.unified {
+            larp_gpu::gpu_decomp::global_pool::note_threads_avoided(pool.max_drainers as u64);
+            tracing::info!(
+                avoided = pool.max_drainers,
+                "dstorage: detile routed onto UnifiedWorkPool background tier (0 dedicated dstorage-detile threads)"
+            );
+            return;
+        }
+        for i in 0..pool.max_drainers {
             let _ = std::thread::Builder::new()
                 .name(format!("dstorage-detile-{i}"))
                 .spawn(move || {
-                    // Keep `dstorage-detile` unpinned (at `BELOW_NORMAL` priority) because
-                    // `mips::landed()` directly gates `lanes.finish_into()` batch status
-                    // completion; pinning it to saturated E-cores stalls mip/status delivery
-                    // while `BELOW_NORMAL` still prevents preempting P-core frame threads.
                     below_normal();
                     let mut wakes: Vec<usize> = Vec::with_capacity(8);
                     loop {
@@ -1889,24 +2006,11 @@ fn detile_pool(scheduler: &'static Scheduler) -> &'static DetilePool {
                             }
                             q.pop_front().unwrap()
                         };
-                        let DetileTask { mut job, into, result } = task;
-                        larp_gpu::mips::landed(into, result.is_ok());
-                        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
-                        job.request.release_file();
-                        let starved = {
-                            let mut lanes = scheduler.lock();
-                            lanes.finish_into(&job, result.map(drop), &mut wakes);
-                            std::mem::take(&mut lanes.starved)
-                        };
-                        wake_status_addrs(&mut wakes);
-                        if starved {
-                            scheduler.work.notify_all();
-                        }
-                        scheduler.notify_finished();
+                        run_detile_task(scheduler, task, &mut wakes);
                     }
                 });
         }
-        tracing::info!(workers = detile_workers, "dstorage: async detile workers started");
+        tracing::info!(workers = pool.max_drainers, "dstorage: async detile workers started");
     });
     pool
 }
@@ -1928,7 +2032,11 @@ fn enqueue_detile_batch(
         q.push_back(DetileTask { job, into, result });
     }
     drop(q);
-    if count == 1 {
+    if pool.unified {
+        for _ in 0..count.min(pool.max_drainers) {
+            kick_detile_unified(scheduler, pool);
+        }
+    } else if count == 1 {
         pool.wake.notify_one();
     } else {
         pool.wake.notify_all();
@@ -2253,7 +2361,7 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool, unpi
     let mut burst_boosted = false;
     let mut backlog_unpinned = false;
     let do_prefetch = prefetch_enabled();
-    let use_ioring = ioring::enabled();
+    let use_ioring = ioring_v3_enabled();
     let mip_normal = mip_normal_priority_enabled();
     let max_batch = if fast_only { WORK_BATCH_FAST } else { WORK_BATCH_BULK };
     let mut batch: Vec<Job> = Vec::with_capacity(max_batch);
@@ -4315,6 +4423,12 @@ fn unpack(
     records: Option<&mut Vec<u8>>,
 ) -> Result<usize, HRESULT> {
     if larp_gpu::gpu_decomp::enabled() {
+        if tables.is_some()
+            && bc != 0
+            && let Ok(Some(written)) = larp_gpu::gpu_decomp::try_decode_xbox_bcpack(bc, source, out)
+        {
+            return Ok(written);
+        }
         let hint = match (tables.is_some(), request.options & ZLIB != 0) {
             (true, true) => larp_gpu::gpu_decomp::DstorageHint::ZlibThenBcPack,
             (true, false) => larp_gpu::gpu_decomp::DstorageHint::BcPack,
@@ -4367,6 +4481,19 @@ fn unpack_bcpack(
 /// 16T 7700X, 6 on 24T+ CPUs) so big BC6H/BC7 texture bursts unpack fast
 /// without preempting Tier 1 render/recording threads.
 fn bcpack_helpers() -> Option<&'static bcpack::Pool> {
+    if larp_gpu::gpu_decomp::global_pool::is_installed() {
+        static AVOIDED: OnceLock<()> = OnceLock::new();
+        AVOIDED.get_or_init(|| {
+            let cpus = larp_gpu::cpus::usable();
+            let threads = (cpus / 4).clamp(2, 6);
+            larp_gpu::gpu_decomp::global_pool::note_threads_avoided(threads as u64);
+            tracing::info!(
+                avoided = threads,
+                "dstorage: BCPack helper pool skipped under UnifiedWorkPool (inline on caller worker)"
+            );
+        });
+        return None;
+    }
     static POOL: OnceLock<bcpack::Pool> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
         let cpus = larp_gpu::cpus::usable();
@@ -5390,7 +5517,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    read_entry_into(entry, request.offset, out, ioring::enabled())
+    read_entry_into(entry, request.offset, out, ioring_v3_enabled())
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -6475,5 +6602,29 @@ mod queue_tests {
         assert_eq!(batch.jobs[1].src_offset % 4, 0);
         assert_eq!(batch.jobs[1].dst_offset % 4, 0);
         ring.release_slot(batch.slot_index);
+    }
+
+    #[test]
+    fn ioring_v3_override_and_probe_fallback() {
+        assert!(!parse_ioring_v3_override(Some("0"), true));
+        assert!(!parse_ioring_v3_override(Some("off"), true));
+        assert!(parse_ioring_v3_override(Some("1"), false));
+        assert!(parse_ioring_v3_override(Some("true"), false));
+        assert!(parse_ioring_v3_override(None, true));
+        assert!(!parse_ioring_v3_override(None, false));
+        assert!(parse_ioring_v3_override(Some(" "), true));
+
+        // Probe native kernel IoRing v3 safely; regardless of OS support, reading
+        // a temp file via `ioring::read_with_fallback` must return exact bytes.
+        let _avail = ioring::available();
+        let path = std::env::temp_dir().join(format!("larp_ioring_v3_test_{}.bin", std::process::id()));
+        let expected: Vec<u8> = (0..131_072usize).map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8).collect();
+        std::fs::write(&path, &expected).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mut got = vec![0u8; expected.len()];
+        let n = ioring::read_with_fallback(&file, &file, &mut got, 0).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(n, expected.len());
+        assert_eq!(got, expected);
     }
 }
