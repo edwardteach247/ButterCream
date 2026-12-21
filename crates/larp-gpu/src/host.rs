@@ -7353,10 +7353,19 @@ fn check_and_log_gpu_features(device: &ID3D12Device, missing_enhanced_barriers: 
         .get()
         .map(|(name, _)| name.as_str())
         .unwrap_or("unknown");
-    tracing::error!(
-        adapter,
-        "host device: unsupported adapter feature check: {tokens}"
-    );
+    let legacy_compat_capable =
+        !missing_enhanced_barriers && sm.is_some_and(|v| v >= D3D_SHADER_MODEL_6_6.0);
+    if legacy_compat_capable {
+        tracing::warn!(
+            adapter,
+            "host device: unsupported adapter feature check: {tokens}"
+        );
+    } else {
+        tracing::error!(
+            adapter,
+            "host device: unsupported adapter feature check: {tokens}"
+        );
+    }
     Some(tokens)
 }
 

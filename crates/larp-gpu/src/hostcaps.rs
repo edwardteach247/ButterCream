@@ -405,7 +405,11 @@ impl Caps {
             ),
             (
                 self.barycentrics,
-                "barycentrics: pixel programs that read them are not run",
+                if self.missing().is_empty() {
+                    "barycentrics: automatic LegacyCompat fallback enabled (Fast constant 1/3 or LARP_LEGACY_BARY=exact)"
+                } else {
+                    "barycentrics: pixel programs that read them are not run"
+                },
             ),
             (
                 self.stencil_ref,
