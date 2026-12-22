@@ -85,18 +85,29 @@ fn default_mode_for_target(target: Option<u64>) -> u8 {
 
 fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let env = std::env::var("LARP_TEX_MAKE").ok();
-        let m = match env.as_deref().map(str::trim) {
-            None | Some("") => default_mode_for_target(crate::cardmem::cached_figures().map(|f| f.target())),
-            Some(text) => match parse_mode(text) {
-                Some(m) => m,
-                None => {
-                    tracing::warn!(value = %text, "LARP_TEX_MAKE: off, recycle, or ahead; anything else is off");
-                    0
-                }
-            },
-        };
+    if let Some(&m) = MODE.get() {
+        return m;
+    }
+    let env = std::env::var("LARP_TEX_MAKE").ok();
+    let explicit = env.as_deref().map(str::trim).is_some_and(|t| !t.is_empty());
+    let figures = crate::cardmem::cached_figures();
+    let m = match env.as_deref().map(str::trim) {
+        None | Some("") => default_mode_for_target(figures.map(|f| f.target())),
+        Some(text) => match parse_mode(text) {
+            Some(m) => m,
+            None => {
+                tracing::warn!(value = %text, "LARP_TEX_MAKE: off, recycle, or ahead; anything else is off");
+                0
+            }
+        },
+    };
+    if !explicit && figures.is_none() {
+        // No explicit switch and no DXGI sample yet: do not latch the
+        // `None`-target default (OFF) — texture creation before the first
+        // cardmem sample would otherwise disable recycling for the process.
+        return m;
+    }
+    {
         let sharded = sharded_enabled();
         if m == 1 {
             tracing::info!(
@@ -125,8 +136,9 @@ fn mode() -> u8 {
                 );
             }
         }
-        m
-    })
+    }
+    let _ = MODE.set(m);
+    m
 }
 
 #[inline]
