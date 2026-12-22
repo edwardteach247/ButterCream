@@ -1146,9 +1146,17 @@ impl CpuBoundState {
                 self.calm = 0;
             }
         } else if looks_gpu_bound {
-            self.paused = false;
+            // W15C-5 (`85-vodka-slim`): require sustained GPU-bound readings
+            // (`CPU_SLEEP_CALM_SAMPLES` consecutive frames >=96% or wait>=2 ms)
+            // before resuming Reflex sleep so single-frame spikes do not thrash.
+            self.calm = self.calm.saturating_add(1);
+            if self.calm >= CPU_SLEEP_CALM_SAMPLES {
+                self.paused = false;
+                self.calm = 0;
+                return Some(false);
+            }
+        } else {
             self.calm = 0;
-            return Some(false);
         }
         None
     }
@@ -1834,7 +1842,13 @@ mod tests {
         assert_eq!(st.step(70.0, 100, false), Some(true));
         // Mid-band stays paused (hysteresis).
         assert_eq!(st.step(92.0, 800, false), None);
-        // High GPU busy resumes immediately.
+        // High GPU busy resumes only after CPU_SLEEP_CALM_SAMPLES consecutive readings (W15C-5).
+        assert_eq!(st.step(97.0, 200, false), None);
+        assert_eq!(st.step(97.0, 200, false), None);
+        assert_eq!(st.step(92.0, 800, false), None); // resets streak
+        assert_eq!(st.step(97.0, 200, false), None);
+        assert_eq!(st.step(97.0, 200, false), None);
+        assert_eq!(st.step(97.0, 200, false), None);
         assert_eq!(st.step(97.0, 200, false), Some(false));
         // FG hold clears pause immediately.
         st.paused = true;

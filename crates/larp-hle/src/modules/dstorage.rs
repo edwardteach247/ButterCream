@@ -5014,6 +5014,9 @@ fn zlib_ram_cache() -> &'static ZlibRamCache {
 /// cleanly to full zlib inflate.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
+    // W15C-7 (`L10-univied f69eb33`): yield briefly when frame-critical
+    // encode/translator threads are waiting for work.
+    larp_core::backoff_if_translators_awaited();
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
