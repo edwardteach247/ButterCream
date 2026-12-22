@@ -1036,23 +1036,28 @@ pub(crate) fn rewrite_expanded_mesh_record(
 /// Records, in `list`, a 1-record `cs_5_1` clamp+rewrite pass converting a 3-dword
 /// indirect mesh record `[gx, gy, gz]` (respecting optional `count_buf` and per-list
 /// budget) into `[gx, 1, 1, 0]` (`DISPATCH` at `+0`) and `[verts_per_group, gx, 0, 0]`
-/// (`DRAW` at `+16`) clamped to `gx <= max_groups` (`GH #36`).
-pub(crate) fn expand_tier_b_mesh_args(
+/// (`DRAW` at `+16`) clamped to `gx <= max_groups` (`GH #36`), emitting `clamp_after`'s
+/// `COMPUTE UAV -> EXECUTE_INDIRECT` buffer barrier together with `reuse_barrier` in a
+/// single `ID3D12GraphicsCommandList7::Barrier` call (`NM-4`).
+pub(crate) fn expand_tier_b_mesh_args_with_barrier(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     stride: u32,
     verts_per_group: u32,
     max_groups: u32,
+    reuse_barrier: D3D12_GLOBAL_BARRIER,
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (10, stride, 1);
     validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let packed = pack_expanded_mesh_indirect_arg(verts_per_group, max_groups)?;
     let (c, budget) = (clamp()?, list.budget()?);
     let (dst, at) = list.indirect_slot(32)?;
-    clamp_into_at_with_verts(
-        list,
+    crate::barriers::clamp_before(list, src.0, count.map(|(b, _)| b));
+    let recorded = record_clamp_at_with_verts(
         c,
+        Some(list),
+        &list.list,
         (&dst, at),
         budget,
         src,
@@ -1060,8 +1065,45 @@ pub(crate) fn expand_tier_b_mesh_args(
         spec,
         EXPANDED_MESH_INDIRECT | ONE_DIM_MESH,
         packed,
-    )
-    .then_some((dst, at))
+    );
+    if !recorded {
+        return None;
+    }
+    list.note_compute_stage();
+    list.mark_gpu_clamp_work();
+    // SAFETY: `dst` stays alive for the duration of `Barrier` (held in `indirect_slot`),
+    // and both stack barrier structs remain valid through the call. Merging the dst
+    // buffer transition and ring-reuse global barrier avoids two back-to-back driver
+    // `Barrier()` calls with zero intervening GPU work.
+    unsafe {
+        let buf_barrier = D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            pResource: std::mem::transmute_copy(&dst),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        let groups = [
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: &buf_barrier,
+                },
+            },
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: &reuse_barrier,
+                },
+            },
+        ];
+        list.list7.Barrier(&groups);
+    }
+    Some((dst, at))
 }
 
 /// Cached immortal 1-argument `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH` command signature
