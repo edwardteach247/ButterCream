@@ -910,7 +910,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_NAN_SCRUB",
     // V7 Stroke 3 (Wave 14C remaining + V7-A6) runtime-only env vars.
     "LARP_RT_DROP_NEUTRAL_BUF",
-    "LARP_RT_SPLIT_TOUCH_FENCE",
+    "LARP_RT_DECOUPLE_GFX_STEP",
     "LARP_DLSS_FG_PRECREATE",
     "LARP_WARM_RAM_GATE",
     "LARP_ONEWRITER",
