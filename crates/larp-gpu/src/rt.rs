@@ -4846,6 +4846,7 @@ impl CachedDecodes {
         if decodes.is_empty() {
             return None;
         }
+        crate::hitch::add_rt_decoded(decodes.len() as u64);
         let total: u64 = decodes.iter().map(|d| decoded_indices(d.2)).sum();
         let len = total.max(256).next_multiple_of(256);
         let try_existing = |s: &mut DecodeSlabs| -> Option<(u64, u64, ID3D12Resource, u64)> {
@@ -11070,6 +11071,13 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                     };
                     {
                         let _zone = larp_tracy::zone!("rt::async_record_batch");
+                        struct RtCpuTimer(std::time::Instant);
+                        impl Drop for RtCpuTimer {
+                            fn drop(&mut self) {
+                                crate::hitch::add_rt_cpu_us(self.0.elapsed().as_micros() as u64);
+                            }
+                        }
+                        let _rt_cpu_timer = RtCpuTimer(std::time::Instant::now());
                         let PoppedRecordJob { job, pre_posts, extra_cache_after, pre_frees } = popped;
                         for free in &pre_frees {
                             match free.payload {
@@ -14220,6 +14228,7 @@ fn record_jobs(
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            crate::hitch::add_rt_built(1);
         }
         // Post-build ordering:
         // - `LARP_RT_PARALLEL_BUILDS`: defer post-build barrier on `l` so back-to-back

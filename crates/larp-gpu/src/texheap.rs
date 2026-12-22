@@ -1834,6 +1834,7 @@ fn texture_inner(
         _ => {}
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
+    crate::hitch::add_tex_made(1);
     if how & 4 != 0 {
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
@@ -1987,6 +1988,7 @@ pub(crate) fn place_texture2(
         _ => {}
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
+    crate::hitch::add_tex_made(1);
     if how & 4 != 0 {
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);

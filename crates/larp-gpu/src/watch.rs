@@ -3316,6 +3316,108 @@ static SPANS: Mutex<Spans> = Mutex::new(Spans {
 /// Told when a read or a change ends while a thread waits.
 static SPANS_LEFT: std::sync::Condvar = std::sync::Condvar::new();
 
+/// W15C-4 (`86-aetos` `619f7d7` / `vodka#3431`): 64-slot cache-line-isolated
+/// lock-free reading slots so `title_memory_reading` / `title_memory_reading_now`
+/// bypass the global `SPANS` mutex whenever no remap is active.
+const READ_SLOT_COUNT: usize = 64;
+const SLOT_FREE: u64 = 0;
+const SLOT_BUSY: u64 = 1;
+const SLOT_ACTIVE: u64 = 2;
+
+#[repr(C, align(128))]
+struct ReadSlot {
+    state: std::sync::atomic::AtomicU64,
+    start: std::sync::atomic::AtomicUsize,
+    end: std::sync::atomic::AtomicUsize,
+}
+
+static READ_SLOTS: [ReadSlot; READ_SLOT_COUNT] = [const {
+    ReadSlot {
+        state: std::sync::atomic::AtomicU64::new(SLOT_FREE),
+        start: std::sync::atomic::AtomicUsize::new(0),
+        end: std::sync::atomic::AtomicUsize::new(0),
+    }
+}; READ_SLOT_COUNT];
+static READ_SLOT_HINT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_CHANGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CHANGES_WAITING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+thread_local! {
+    static MY_READ_SLOT: std::cell::Cell<usize> = std::cell::Cell::new(
+        READ_SLOT_HINT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & (READ_SLOT_COUNT - 1)
+    );
+}
+
+#[inline]
+fn try_acquire_read_slot(at: usize, end: usize) -> Option<u8> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
+    if ACTIVE_CHANGES.load(Acquire) != 0 {
+        return None;
+    }
+    let home = MY_READ_SLOT.get();
+    let mut picked = None;
+    for step in 0..4 {
+        let idx = (home + step) & (READ_SLOT_COUNT - 1);
+        let slot = &READ_SLOTS[idx];
+        if slot.state.load(Relaxed) == SLOT_FREE
+            && slot
+                .state
+                .compare_exchange(SLOT_FREE, SLOT_BUSY, Acquire, Relaxed)
+                .is_ok()
+        {
+            picked = Some(idx);
+            break;
+        }
+    }
+    let idx = picked?;
+    let slot = &READ_SLOTS[idx];
+    slot.start.store(at, Relaxed);
+    slot.end.store(end, Relaxed);
+    slot.state.store(SLOT_ACTIVE, Release);
+    std::sync::atomic::fence(SeqCst);
+    // Double-check after publishing so a racing `title_memory_remapping` either
+    // sees our active slot or forces us onto the slow mutex path.
+    if ACTIVE_CHANGES.load(SeqCst) != 0 {
+        slot.state.store(SLOT_FREE, Release);
+        if CHANGES_WAITING.load(Acquire) != 0 {
+            let _s = spans();
+            SPANS_LEFT.notify_all();
+        }
+        return None;
+    }
+    Some(idx as u8)
+}
+
+#[inline]
+fn any_slot_meets(at: usize, end: usize) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    for slot in &READ_SLOTS {
+        let st = slot.state.load(Acquire);
+        if st == SLOT_ACTIVE {
+            let s = slot.start.load(Relaxed);
+            let e = slot.end.load(Relaxed);
+            if meet(s, e, at, end) {
+                return true;
+            }
+        } else if st == SLOT_BUSY {
+            // A reader is mid-publish; wait conservatively for it to settle.
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn release_read_slot(idx: u8) {
+    use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
+    READ_SLOTS[idx as usize].state.store(SLOT_FREE, Release);
+    std::sync::atomic::fence(SeqCst);
+    if CHANGES_WAITING.load(Acquire) != 0 {
+        let _s = spans();
+        SPANS_LEFT.notify_all();
+    }
+}
+
 fn spans() -> std::sync::MutexGuard<'static, Spans> {
     SPANS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -3508,6 +3610,7 @@ pub struct Remapping {
 impl Drop for Remapping {
     fn drop(&mut self) {
         REMAPS[2].fetch_add(self.since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        ACTIVE_CHANGES.fetch_sub(1, std::sync::atomic::Ordering::Release);
         CHANGING.set(CHANGING.get().saturating_sub(1));
     }
 }
@@ -3535,16 +3638,35 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     CHANGED[1].fetch_max(at.saturating_add(len), Relaxed);
     CHANGING.set(CHANGING.get() + 1);
     let started = std::time::Instant::now();
+    ACTIVE_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     let held = {
         let end = at.saturating_add(len);
         let mut s = spans();
         s.next += 1;
         let id = s.next;
         s.changes.push((id, at, end, false));
+        let mut waited = false;
         while s.reads.iter().any(|r| meet(r.1, r.2, at, end))
             || s.changes.iter().any(|c| c.3 && meet(c.1, c.2, at, end))
+            || any_slot_meets(at, end)
         {
+            if !waited {
+                CHANGES_WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                waited = true;
+            }
+            // Re-check under the lock after incrementing `CHANGES_WAITING` so a
+            // concurrent slot drop cannot miss our notification.
+            if !s.reads.iter().any(|r| meet(r.1, r.2, at, end))
+                && !s.changes.iter().any(|c| c.3 && meet(c.1, c.2, at, end))
+                && !any_slot_meets(at, end)
+            {
+                break;
+            }
             s = spans_wait(s, crate::stall::Doing::ChangeWait, at);
+        }
+        if waited {
+            CHANGES_WAITING.fetch_sub(1, std::sync::atomic::Ordering::Release);
         }
         if let Some(c) = s.changes.iter_mut().find(|c| c.0 == id) {
             c.3 = true;
@@ -3559,8 +3681,21 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     }
 }
 
+enum ReadingInner {
+    Slot(u8),
+    Span(#[allow(dead_code)] Span),
+}
+
+impl Drop for ReadingInner {
+    fn drop(&mut self) {
+        if let Self::Slot(idx) = *self {
+            release_read_slot(idx);
+        }
+    }
+}
+
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] Span);
+pub struct Reading(#[allow(dead_code)] ReadingInner);
 
 /// For reading title memory `[at, at + len)` in place: until what it
 /// returns is dropped, the runtime changes no mapping of those bytes, so
@@ -3568,11 +3703,14 @@ pub struct Reading(#[allow(dead_code)] Span);
 /// nor held across anything that maps title memory.
 pub fn title_memory_reading(at: usize, len: usize) -> Reading {
     let end = at.saturating_add(len);
+    if let Some(idx) = try_acquire_read_slot(at, end) {
+        return Reading(ReadingInner::Slot(idx));
+    }
     let mut s = spans();
     while s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         s = spans_wait(s, crate::stall::Doing::ReadingWait, at);
     }
-    Reading(s.read(at, end))
+    Reading(ReadingInner::Span(s.read(at, end)))
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
@@ -3580,11 +3718,14 @@ pub fn title_memory_reading(at: usize, len: usize) -> Reading {
 /// that has another way to read and would rather not wait.
 pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
     let end = at.saturating_add(len);
+    if let Some(idx) = try_acquire_read_slot(at, end) {
+        return Some(Reading(ReadingInner::Slot(idx)));
+    }
     let mut s = spans();
     if s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         return None;
     }
-    Some(Reading(s.read(at, end)))
+    Some(Reading(ReadingInner::Span(s.read(at, end))))
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -4737,5 +4878,31 @@ mod watch_tests {
             vec![(at, 64, true)],
             "partial write unwind must still notify consumers once with zero locks held"
         );
+    }
+
+    #[test]
+    fn lockfree_read_slots_block_overlapping_remap_and_allow_disjoint() {
+        let base = 0x5000_0000usize;
+        let r = title_memory_reading(base, 0x1000);
+        assert!(matches!(r.0, ReadingInner::Slot(_)), "expected lock-free slot fast path");
+        assert!(title_memory_reading_now(base + 0x2000, 0x1000).is_some());
+
+        // Spawn a writer remapping an overlapping range: it must block until `r` drops.
+        let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered_w, done_w) = (entered.clone(), done.clone());
+        let h = std::thread::spawn(move || {
+            entered_w.store(true, std::sync::atomic::Ordering::Release);
+            let _remap = title_memory_remapping(base + 0x800, 0x1000);
+            done_w.store(true, std::sync::atomic::Ordering::Release);
+        });
+        while !entered.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert!(!done.load(std::sync::atomic::Ordering::Acquire), "remap must wait for active read slot");
+        drop(r);
+        h.join().unwrap();
+        assert!(done.load(std::sync::atomic::Ordering::Acquire));
     }
 }

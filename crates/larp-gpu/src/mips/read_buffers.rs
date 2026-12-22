@@ -19,14 +19,30 @@ use std::time::{Duration, Instant};
 
 /// Maximum pooled buffer size (4 MiB per slot; larger allocations fall back to heap).
 pub(super) const POOL_BUF_CAP: usize = 4 << 20;
-/// Maximum retained buffers (4 × 4 MiB = 16 MiB cap).
-const POOL_SLOTS: usize = 4;
+/// Maximum retained buffers (4 × 4 MiB = 16 MiB cap on <= 24 GiB RAM hosts;
+/// 8 × 4 MiB = 32 MiB on >= 28 GiB RAM hosts, `W15C-6`).
+const POOL_SLOTS_LOW_RAM: usize = 4;
+const POOL_SLOTS: usize = 8;
+const HIGH_RAM_BYTES: u64 = 28 << 30;
 /// Idle timeout under calm VRAM headroom (`15 s`).
 const CALM_IDLE_MS: u64 = 15_000;
 /// Idle timeout within two `cardmem` reserves of `target` (`2 s`).
 const NEAR_IDLE_MS: u64 = 2_000;
 /// Background wakeup cadence while ready slabs sit idle and pressure shrinking is active.
 const PRESSURE_POLL: Duration = Duration::from_secs(1);
+
+fn max_slots_for_ram(total_bytes: Option<u64>) -> usize {
+    if total_bytes.is_some_and(|b| b >= HIGH_RAM_BYTES) {
+        POOL_SLOTS
+    } else {
+        POOL_SLOTS_LOW_RAM
+    }
+}
+
+fn ram_pool_slots() -> usize {
+    static SLOTS: OnceLock<usize> = OnceLock::new();
+    *SLOTS.get_or_init(|| max_slots_for_ram(crate::host::total_physical_ram()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PoolPolicy {
@@ -35,9 +51,9 @@ struct PoolPolicy {
 }
 
 impl PoolPolicy {
-    const FIXED: Self = Self { max_slots: POOL_SLOTS, idle_ms: u64::MAX };
-    const CALM: Self = Self { max_slots: POOL_SLOTS, idle_ms: CALM_IDLE_MS };
-    const NEAR: Self = Self { max_slots: POOL_SLOTS / 4, idle_ms: NEAR_IDLE_MS };
+    fn fixed(cap: usize) -> Self { Self { max_slots: cap, idle_ms: u64::MAX } }
+    fn calm(cap: usize) -> Self { Self { max_slots: cap, idle_ms: CALM_IDLE_MS } }
+    fn near(cap: usize) -> Self { Self { max_slots: (cap / 4).max(1), idle_ms: NEAR_IDLE_MS } }
     const PAST: Self = Self { max_slots: 0, idle_ms: 0 };
 }
 
@@ -56,27 +72,28 @@ fn pressure_enabled() -> bool {
 
 /// Computes the pool's retention policy from `cardmem`'s `(used, target, reserve)`
 /// figures (`None` when no budget is reported yet: keep full cap with 15 s idle trim).
-fn pool_policy(figures: Option<(u64, u64, u64)>) -> PoolPolicy {
+fn pool_policy(figures: Option<(u64, u64, u64)>, cap: usize) -> PoolPolicy {
     let Some((used, target, reserve)) = figures else {
-        return PoolPolicy::CALM;
+        return PoolPolicy::calm(cap);
     };
     if used.saturating_add(reserve) > target {
         PoolPolicy::PAST
     } else if used.saturating_add(reserve.saturating_mul(2)) > target {
-        PoolPolicy::NEAR
+        PoolPolicy::near(cap)
     } else {
-        PoolPolicy::CALM
+        PoolPolicy::calm(cap)
     }
 }
 
 fn current_policy() -> PoolPolicy {
+    let cap = ram_pool_slots();
     if !pressure_enabled() {
-        return PoolPolicy::FIXED;
+        return PoolPolicy::fixed(cap);
     }
     let figures = crate::cardmem::cached_figures()
         .filter(|f| f.budget != 0)
         .map(|f| (f.used, f.target(), f.reserve()));
-    pool_policy(figures)
+    pool_policy(figures, cap)
 }
 
 fn pool_ms() -> u64 {
@@ -287,14 +304,19 @@ mod tests {
 
         const MB: u64 = 1 << 20;
         let (target, reserve) = (10_000 * MB, 600 * MB);
-        assert_eq!(pool_policy(None), PoolPolicy::CALM);
-        assert_eq!(pool_policy(Some((5_000 * MB, target, reserve))), PoolPolicy::CALM);
-        assert_eq!(pool_policy(Some((target - 2 * reserve, target, reserve))), PoolPolicy::CALM);
-        assert_eq!(pool_policy(Some((target - 2 * reserve + 1, target, reserve))), PoolPolicy::NEAR);
-        assert_eq!(pool_policy(Some((target - reserve, target, reserve))), PoolPolicy::NEAR);
-        assert_eq!(pool_policy(Some((target - reserve + 1, target, reserve))), PoolPolicy::PAST);
-        assert_eq!(PoolPolicy::CALM.max_slots, 4);
-        assert_eq!(PoolPolicy::NEAR.max_slots, 1);
+        assert_eq!(max_slots_for_ram(Some(16 << 30)), 4);
+        assert_eq!(max_slots_for_ram(Some(32 << 30)), 8);
+        assert_eq!(max_slots_for_ram(None), 4);
+        assert_eq!(pool_policy(None, 4), PoolPolicy::calm(4));
+        assert_eq!(pool_policy(Some((5_000 * MB, target, reserve)), 4), PoolPolicy::calm(4));
+        assert_eq!(pool_policy(Some((target - 2 * reserve, target, reserve)), 4), PoolPolicy::calm(4));
+        assert_eq!(pool_policy(Some((target - 2 * reserve + 1, target, reserve)), 4), PoolPolicy::near(4));
+        assert_eq!(pool_policy(Some((target - reserve, target, reserve)), 4), PoolPolicy::near(4));
+        assert_eq!(pool_policy(Some((target - reserve + 1, target, reserve)), 4), PoolPolicy::PAST);
+        assert_eq!(PoolPolicy::calm(4).max_slots, 4);
+        assert_eq!(PoolPolicy::near(4).max_slots, 1);
+        assert_eq!(PoolPolicy::calm(8).max_slots, 8);
+        assert_eq!(PoolPolicy::near(8).max_slots, 2);
         assert_eq!(PoolPolicy::PAST.max_slots, 0);
     }
 
@@ -308,7 +330,7 @@ mod tests {
         st.dirty.push(stub_slab(4));
 
         // Near target (limit 1, idle 2 s): keeps the newest ready slab (3) and drops older ready slabs plus the dirty slab.
-        st.relax(1_500, PoolPolicy::NEAR, &mut dropped);
+        st.relax(1_500, PoolPolicy::near(4), &mut dropped);
         assert_eq!(st.limit, 1);
         assert_eq!(st.dirty.len(), 0);
         assert_eq!(st.ready.len(), 1);
@@ -317,7 +339,7 @@ mod tests {
         dropped.clear();
 
         // Once idle for >= 2 s, the last ready slab is drained.
-        st.relax(3_200, PoolPolicy::NEAR, &mut dropped);
+        st.relax(3_200, PoolPolicy::near(4), &mut dropped);
         assert!(st.ready.is_empty());
         assert_eq!(dropped.len(), 1);
         dropped.clear();
@@ -335,11 +357,11 @@ mod tests {
         dropped.clear();
 
         // Fixed mode (kill-switch off) restores full cap and ignores idle age.
-        st.relax(u64::MAX / 2, PoolPolicy::FIXED, &mut dropped);
+        st.relax(u64::MAX / 2, PoolPolicy::fixed(POOL_SLOTS), &mut dropped);
         assert_eq!(st.limit, POOL_SLOTS);
         st.store_ready(stub_slab(7), 0, &mut dropped);
         st.dirty.push(stub_slab(8));
-        st.relax(u64::MAX / 2, PoolPolicy::FIXED, &mut dropped);
+        st.relax(u64::MAX / 2, PoolPolicy::fixed(POOL_SLOTS), &mut dropped);
         assert_eq!(st.ready.len(), 1);
         assert_eq!(st.dirty.len(), 1);
         assert!(dropped.is_empty());

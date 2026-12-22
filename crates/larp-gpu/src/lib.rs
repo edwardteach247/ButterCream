@@ -132,6 +132,7 @@ pub mod copyback;
 pub mod cpus;
 mod cullfirst;
 mod drivercache;
+pub mod driver_store;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
 #[cfg(feature = "diagnostics")]

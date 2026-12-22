@@ -1148,14 +1148,21 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<usize, String>
         return Ok(BUILT);
     };
     let table_cap = BUILT + s.added.len().min(larp_loader::MAX_ADDED);
-    let wide_req = wide_slots_opt_in();
+    let lifted_cap = crate::poolfix::lifted_recorder_cap();
+    let wide_req = wide_slots_opt_in() || lifted_cap.is_some();
     let fast_logical = larp_hle::cpus::fast_logical();
-    let probed_mask16 = if wide_req {
+    let probed_mask16 = if lifted_cap.is_some() {
+        Some(0xFFFF)
+    } else if wide_req {
         probe_secondary_context_mask(base, s.run_phases)
     } else {
         None
     };
-    let max_workers = effective_recording_worker_cap(table_cap, fast_logical, wide_req, probed_mask16);
+    let max_workers = if let Some(cap) = lifted_cap {
+        table_cap.min(MAX_TRACK_SLOTS - 1).min(cap)
+    } else {
+        effective_recording_worker_cap(table_cap, fast_logical, wide_req, probed_mask16)
+    };
     if wide_req && max_workers <= SAFE_MAX_RECORDING_WORKERS {
         tracing::warn!(
             fast_logical,
