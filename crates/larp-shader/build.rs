@@ -54,6 +54,20 @@ fn core_sources(root: &Path) -> Vec<PathBuf> {
     files
 }
 
+fn collect_rs_sorted(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_sorted(root, &path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_path_buf());
+        }
+    }
+}
+
 fn hex_to_bytes32(hex: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
     for (i, slot) in out.iter_mut().enumerate() {
@@ -68,6 +82,17 @@ fn main() {
     let digest = src_hash::digest(&root, &files).expect("larp-shader sources read");
     println!("cargo:rustc-env=LARP_SHADER_SOURCES={digest}");
     println!("cargo:rustc-env=LARP_SHADER_SOURCE_FILES={}", files.len());
+
+    // Digest all per-hash rule table files under `emit/by_hash/` and `emit/sites/`
+    // separately from `LARP_SHADER_SOURCES` so boot-time `created-rules.idx` can
+    // invalidate on any table edit without invalidating unaffected shader caches.
+    let mut table_files = Vec::new();
+    for rel in ["src/emit/by_hash", "src/emit/sites"] {
+        collect_rs_sorted(&root, &root.join(rel), &mut table_files);
+    }
+    table_files.sort();
+    let rules_digest = src_hash::digest(&root, &table_files).expect("larp-shader rules tables read");
+    println!("cargo:rustc-env=LARP_SHADER_RULES_TABLES_DIGEST={rules_digest}");
 
     let mut out = String::from("pub const SCOPED_DIGESTS: &[(&str, [u8; 32])] = &[\n");
     for &name in SCOPED_SOURCES {

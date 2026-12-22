@@ -67,6 +67,11 @@ const SHADERS_IDX_MAGIC: &[u8; 8] = b"BCSHIDX1";
 const SHADERS_IDX_HDR: usize = 8 + 8 + 32 + 32 + 4 + 4; // 88 bytes
 const SHADERS_IDX_REC: usize = 8 + 32 + 8 + 4 + 4; // 56 bytes
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
+const RULES_IDX_FILE: &str = "created-rules.idx";
+const RULES_IDX_MAGIC: &[u8; 8] = b"BCRULIDX";
+const RULES_IDX_SCHEMA: u32 = 1;
+const RULES_IDX_HDR: usize = 8 + 4 + 4 + 32 + 4 + 4; // 56 bytes
+const RULES_IDX_REC: usize = 32 + 32; // 64 bytes
 const IDX_TRAILER: usize = 16;
 const IDX_SAMPLE_BYTES: usize = 64 * 1024;
 pub(crate) const SHADER_FLAG_CULL_PIXEL: u32 = 1;
@@ -1158,27 +1163,154 @@ impl<'a> ListedShaders<'a> {
     }
 }
 
+/// Per-environment and per-build digest guarding `created-rules.idx`.
+/// Covers core translator sources, scoped digests, all `emit/by_hash/` +
+/// `emit/sites/` table files, AMD policy source, `larp_shader::SWITCHES`, and
+/// every extra env var read inside `by_hash.rs` / `tune_table.rs`.
+/// Deliberately excludes `shader-replace/` files because `Shader::rules_hash()`
+/// always folds in live `shader_replace::entry_identity()`.
+fn emit_rules_stamp() -> Option<[u8; 32]> {
+    let mut h = blake3::Hasher::new();
+    h.update(&RULES_IDX_SCHEMA.to_le_bytes());
+    h.update(crate::shader_cache::build_digest());
+    for &(name, digest) in larp_shader::SCOPED_DIGESTS {
+        h.update(name.as_bytes());
+        h.update(&digest);
+    }
+    h.update(larp_shader::RULES_TABLES_DIGEST.as_bytes());
+    let amd_src = larp_shader::emit::amd::source();
+    h.update(&(amd_src.len() as u64).to_le_bytes());
+    h.update(amd_src.as_bytes());
+    for name in [
+        "LARP_GLASS_RAYS",
+        "LARP_REFLECTION_QUALITY",
+        "LARP_FOG_TILE_BOUNDS",
+        "LARP_SUN_TILE_PACK",
+        "LARP_SHADER_PROFILES",
+        "LARP_GONE_ALL",
+        "LARP_NO_VIGNETTE",
+        "LARP_PHONE_SCREEN",
+        "LARP_LOCAL_WAVE_BODY",
+        "LARP_CASCADE_TILES_U32",
+        "LARP_RECOMPILE",
+        "LARP_WAVE_WHOLE",
+        "LARP_VIEW_BASES",
+        "LARP_DECAL_WHOLE",
+        "LARP_HDR",
+    ] {
+        h.update(name.as_bytes());
+        h.update(b"=");
+        if let Some(v) = std::env::var_os(name) {
+            h.update(v.as_encoded_bytes());
+        }
+        h.update(&[0]);
+    }
+    if let Some(tune_path) = std::env::var_os("LARP_SHADER_TUNE_JSON").filter(|v| !v.is_empty()) {
+        let bytes = std::fs::read(&tune_path).ok()?;
+        h.update(b"LARP_SHADER_TUNE_JSON=");
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(blake3::hash(&bytes).as_bytes());
+    }
+    Some(*h.finalize().as_bytes())
+}
+
+fn decode_rules_idx(idx_bytes: &[u8], expected_stamp: [u8; 32]) -> Option<crate::host::FastMap<[u8; 32], [u8; 32]>> {
+    if idx_bytes.len() < RULES_IDX_HDR + IDX_TRAILER || &idx_bytes[..8] != RULES_IDX_MAGIC {
+        return None;
+    }
+    let body_len = idx_bytes.len() - IDX_TRAILER;
+    if blake3::hash(&idx_bytes[..body_len]).as_bytes()[..IDX_TRAILER] != idx_bytes[body_len..] {
+        return None;
+    }
+    let schema = u32::from_le_bytes(idx_bytes[8..12].try_into().ok()?);
+    if schema != RULES_IDX_SCHEMA {
+        return None;
+    }
+    let stamp: [u8; 32] = idx_bytes[16..48].try_into().ok()?;
+    if stamp != expected_stamp {
+        return None;
+    }
+    let count = u32::from_le_bytes(idx_bytes[48..52].try_into().ok()?) as usize;
+    let expected_len = RULES_IDX_HDR.checked_add(count.checked_mul(RULES_IDX_REC)?)?;
+    if expected_len != body_len {
+        return None;
+    }
+    let mut map = crate::host::FastMap::with_capacity_and_hasher(count, Default::default());
+    let mut cur = &idx_bytes[RULES_IDX_HDR..body_len];
+    while !cur.is_empty() {
+        let full_blake3: [u8; 32] = cur[0..32].try_into().ok()?;
+        let emit_rules: [u8; 32] = cur[32..64].try_into().ok()?;
+        map.insert(full_blake3, emit_rules);
+        cur = &cur[RULES_IDX_REC..];
+    }
+    Some(map)
+}
+
+fn encode_rules_idx(stamp: [u8; 32], map: &crate::host::FastMap<[u8; 32], [u8; 32]>) -> Option<Vec<u8>> {
+    let count = u32::try_from(map.len()).ok()?;
+    let mut out = Vec::with_capacity(RULES_IDX_HDR + map.len() * RULES_IDX_REC + IDX_TRAILER);
+    out.extend_from_slice(RULES_IDX_MAGIC);
+    out.extend_from_slice(&RULES_IDX_SCHEMA.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&stamp);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for (k, v) in map {
+        out.extend_from_slice(k);
+        out.extend_from_slice(v);
+    }
+    let digest = blake3::hash(&out);
+    out.extend_from_slice(&digest.as_bytes()[..IDX_TRAILER]);
+    Some(out)
+}
+
+fn load_rules_idx(path: &Path, stamp: [u8; 32]) -> crate::host::FastMap<[u8; 32], [u8; 32]> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|raw| decode_rules_idx(&raw, stamp))
+        .unwrap_or_default()
+}
+
+/// Statistics returned by [`resolve_shader_idx_parallel`] for boot telemetry.
+pub(crate) struct ResolvedShaders {
+    pub(crate) map: crate::host::FastMap<(&'static str, u64), Arc<Shader>>,
+    pub(crate) rules_hits: u64,
+    pub(crate) rules_misses: u64,
+}
+
 /// Resolves a deduplicated set of `(stage, short_hash)` shader references in
 /// ascending `created-shaders.bin` file-offset order across parallel worker
-/// chunks, converting random mmap page faults into sequential streaming reads
-/// and reusing the sidecar `SHADER_FLAG_CULL_PIXEL` bit for pixel shaders.
+/// chunks, converting random mmap page faults into sequential streaming reads,
+/// reusing `SHADER_FLAG_CULL_PIXEL` for pixel shaders, and seeding
+/// `Shader::rules_hash()` from `created-rules.idx` when its stamp matches.
 pub(crate) fn resolve_shader_idx_parallel(
     index: &ShaderIndex,
     bytes: &[u8],
     requested: &crate::host::FastSet<(&'static str, u64)>,
-) -> crate::host::FastMap<(&'static str, u64), Arc<Shader>> {
-    resolve_shader_idx_parallel_with_backing(index, bytes, requested, shaders_file_path())
+) -> ResolvedShaders {
+    let rules_path = super::blobs::dir().map(|dir| dir.join(RULES_IDX_FILE));
+    let stamp = rules_path.as_ref().and_then(|_| emit_rules_stamp());
+    resolve_shader_idx_parallel_with_rules(
+        index,
+        bytes,
+        requested,
+        shaders_file_path(),
+        rules_path.as_deref(),
+        stamp,
+    )
 }
 
-fn resolve_shader_idx_parallel_with_backing(
+fn resolve_shader_idx_parallel_with_rules(
     index: &ShaderIndex,
     bytes: &[u8],
     requested: &crate::host::FastSet<(&'static str, u64)>,
     backing_path: Option<Arc<Path>>,
-) -> crate::host::FastMap<(&'static str, u64), Arc<Shader>> {
+    rules_path: Option<&Path>,
+    stamp: Option<[u8; 32]>,
+) -> ResolvedShaders {
     let mut resolved = crate::host::FastMap::default();
     if requested.is_empty() || index.entries.is_empty() || bytes.is_empty() {
-        return resolved;
+        return ResolvedShaders { map: resolved, rules_hits: 0, rules_misses: 0 };
     }
     let mut by_short: crate::host::FastMap<u64, &ShaderIdxEntry> =
         crate::host::FastMap::with_capacity_and_hasher(index.entries.len(), Default::default());
@@ -1195,12 +1327,19 @@ fn resolve_shader_idx_parallel_with_backing(
         }
     }
     if jobs.is_empty() {
-        return resolved;
+        return ResolvedShaders { map: resolved, rules_hits: 0, rules_misses: 0 };
     }
+    let mut cached_rules = match (rules_path, stamp) {
+        (Some(p), Some(s)) => load_rules_idx(p, s),
+        _ => crate::host::FastMap::default(),
+    };
     jobs.sort_unstable_by_key(|&(_, entry)| entry.offset);
     let max_threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
     let n_threads = if jobs.len() < 256 { 1 } else { max_threads.min(jobs.len() / 128).max(1) };
     resolved.reserve(jobs.len());
+    let mut rules_hits = 0u64;
+    let mut rules_misses = 0u64;
+    let mut new_rules: Vec<([u8; 32], [u8; 32])> = Vec::new();
     if n_threads == 1 {
         for (stage, entry) in jobs {
             let start = entry.offset as usize;
@@ -1215,51 +1354,78 @@ fn resolve_shader_idx_parallel_with_backing(
                 backing,
                 known_cull,
             );
-            // Precompute `rules_hash` while `container` is hot in cache so
-            // `has_blob()` / `entry_scope()` never stall `QUEUE.lock()` later.
-            let _ = shader.rules_hash();
+            if let Some(&emit_rules) = cached_rules.get(&entry.full_blake3) {
+                let _ = shader.seed_emit_rules_hash(emit_rules);
+                rules_hits += 1;
+            } else {
+                let emit_rules = shader.compute_and_seed_emit_rules_hash();
+                new_rules.push((entry.full_blake3, emit_rules));
+                rules_misses += 1;
+            }
             resolved.insert((stage, entry.short_hash), shader);
         }
-        return resolved;
-    }
-    let chunk_size = jobs.len().div_ceil(n_threads);
-    let results: Vec<Vec<((&'static str, u64), Arc<Shader>)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(n_threads);
-        for chunk in jobs.chunks(chunk_size) {
-            let backing_ref = backing_path.as_deref();
-            handles.push(scope.spawn(move || {
-                let backing_arc = backing_ref.map(Arc::from);
-                let mut local = Vec::with_capacity(chunk.len());
-                for &(stage, entry) in chunk {
-                    let start = entry.offset as usize;
-                    let end = start + entry.len as usize;
-                    let container = &bytes[start..end];
-                    let backing = backing_arc.as_ref().map(|p| (Arc::clone(p), entry.offset));
-                    let known_cull = (stage == "pixel").then_some(entry.is_cull_pixel());
-                    let shader = super::shader_hashed_backed_with_cull(
-                        stage,
-                        container,
-                        blake3::Hash::from_bytes(entry.full_blake3),
-                        backing,
-                        known_cull,
-                    );
-                    let _ = shader.rules_hash();
-                    local.push(((stage, entry.short_hash), shader));
+    } else {
+        let chunk_size = jobs.len().div_ceil(n_threads);
+        let cached_ref = &cached_rules;
+        let parts: Vec<(Vec<((&'static str, u64), Arc<Shader>)>, Vec<([u8; 32], [u8; 32])>, u64)> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(n_threads);
+                for chunk in jobs.chunks(chunk_size) {
+                    let backing_ref = backing_path.as_deref();
+                    handles.push(scope.spawn(move || {
+                        let backing_arc = backing_ref.map(Arc::from);
+                        let mut local = Vec::with_capacity(chunk.len());
+                        let mut local_new = Vec::new();
+                        let mut local_hits = 0u64;
+                        for &(stage, entry) in chunk {
+                            let start = entry.offset as usize;
+                            let end = start + entry.len as usize;
+                            let container = &bytes[start..end];
+                            let backing = backing_arc.as_ref().map(|p| (Arc::clone(p), entry.offset));
+                            let known_cull = (stage == "pixel").then_some(entry.is_cull_pixel());
+                            let shader = super::shader_hashed_backed_with_cull(
+                                stage,
+                                container,
+                                blake3::Hash::from_bytes(entry.full_blake3),
+                                backing,
+                                known_cull,
+                            );
+                            if let Some(&emit_rules) = cached_ref.get(&entry.full_blake3) {
+                                let _ = shader.seed_emit_rules_hash(emit_rules);
+                                local_hits += 1;
+                            } else {
+                                let emit_rules = shader.compute_and_seed_emit_rules_hash();
+                                local_new.push((entry.full_blake3, emit_rules));
+                            }
+                            local.push(((stage, entry.short_hash), shader));
+                        }
+                        (local, local_new, local_hits)
+                    }));
                 }
-                local
-            }));
-        }
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
-    });
-    for batch in results {
-        for (key, shader) in batch {
-            resolved.insert(key, shader);
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+        for (batch, added, hits) in parts {
+            rules_hits += hits;
+            rules_misses += added.len() as u64;
+            new_rules.extend(added);
+            for (key, shader) in batch {
+                resolved.insert(key, shader);
+            }
         }
     }
-    resolved
+    if !new_rules.is_empty()
+        && let (Some(path), Some(s)) = (rules_path, stamp)
+    {
+        for (k, v) in new_rules {
+            cached_rules.insert(k, v);
+        }
+        if let Some(encoded) = encode_rules_idx(s, &cached_rules)
+            && let Err(error) = write_idx_atomic(path, &encoded)
+        {
+            tracing::debug!(%error, path = %path.display(), "pipeline catalog: could not save created-rules.idx");
+        }
+    }
+    ResolvedShaders { map: resolved, rules_hits, rules_misses }
 }
 
 /// The keys of the pipelines a draw of some run asked a quad mask variant
@@ -1677,12 +1843,55 @@ mod tests {
         // Deliberately insert in reverse file order to exercise offset sorting.
         req.insert(("pixel", idx.entries[1].short_hash));
         req.insert(("pixel", idx.entries[0].short_hash));
-        let resolved = resolve_shader_idx_parallel_with_backing(&idx, &file, &req, None);
+        let resolved = resolve_shader_idx_parallel_with_rules(&idx, &file, &req, None, None, None).map;
         assert_eq!(resolved.len(), 2);
         assert!(resolved[&("pixel", idx.entries[0].short_hash)].cull);
         assert!(!resolved[&("pixel", idx.entries[1].short_hash)].cull);
         let live_normal = super::super::shader("pixel", normal);
         assert!(Arc::ptr_eq(&live_normal, &resolved[&("pixel", idx.entries[1].short_hash)]));
+    }
+
+    #[test]
+    fn rules_idx_sidecar_roundtrip_invalidates_on_stamp_and_reuses_entries() {
+        let dir = std::env::temp_dir().join(format!("larp_rules_idx_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rules_path = dir.join(RULES_IDX_FILE);
+        let data = b"synthetic rules idx shader";
+        let mut file = SHADERS_TAG.to_vec();
+        file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        file.extend_from_slice(data);
+        let idx = load_or_build_shader_index(&file, None);
+        let mut req = crate::host::FastSet::default();
+        req.insert(("pixel", idx.entries[0].short_hash));
+        let stamp_a = [0x11u8; 32];
+        let stamp_b = [0x22u8; 32];
+
+        // First pass: cold miss writes created-rules.idx.
+        let r1 = resolve_shader_idx_parallel_with_rules(&idx, &file, &req, None, Some(&rules_path), Some(stamp_a));
+        assert_eq!((r1.rules_hits, r1.rules_misses), (0, 1));
+        assert!(rules_path.is_file());
+        let expected_rules_hash = r1.map[&("pixel", idx.entries[0].short_hash)].rules_hash();
+
+        // Second pass with same stamp: warm hit, identical combined rules_hash.
+        let r2 = resolve_shader_idx_parallel_with_rules(&idx, &file, &req, None, Some(&rules_path), Some(stamp_a));
+        assert_eq!((r2.rules_hits, r2.rules_misses), (1, 0));
+        assert_eq!(r2.map[&("pixel", idx.entries[0].short_hash)].rules_hash(), expected_rules_hash);
+
+        // Stamp change invalidates prior sidecar cleanly.
+        assert!(decode_rules_idx(&std::fs::read(&rules_path).unwrap(), stamp_b).is_none());
+        let r3 = resolve_shader_idx_parallel_with_rules(&idx, &file, &req, None, Some(&rules_path), Some(stamp_b));
+        assert_eq!((r3.rules_hits, r3.rules_misses), (0, 1));
+
+        // Corrupt trailer is rejected and healed cleanly.
+        let mut corrupt = std::fs::read(&rules_path).unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xff;
+        assert!(decode_rules_idx(&corrupt, stamp_b).is_none());
+        std::fs::write(&rules_path, &corrupt).unwrap();
+        let r4 = resolve_shader_idx_parallel_with_rules(&idx, &file, &req, None, Some(&rules_path), Some(stamp_b));
+        assert_eq!((r4.rules_hits, r4.rules_misses), (0, 1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
