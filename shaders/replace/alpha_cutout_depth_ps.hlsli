@@ -32,7 +32,7 @@ uint load_raw_dword(uint table_base, uint table_byte_off, uint elem_byte_off)
     uint word = t_tables.Load(((table_base + table_byte_off) >> 5u) << 2u);
     bool in_heap = (word >> 31u) != 0u;
     uint slot = in_heap ? HEAP_VIEW_SLOT : min(word, NULL_SLOT);
-    uint shift = in_heap ? (word << 4u) : t_shifts.Load(min(word, MAX_BIAS_IDX) << 2u);
+    uint shift = in_heap ? ((word << 4u) | ((word >> 26u) & 12u)) : t_shifts.Load(min(word, MAX_BIAS_IDX) << 2u);
     uint addr = elem_byte_off + shift;
     if (addr < shift) addr = elem_byte_off;
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];

@@ -79,7 +79,7 @@
         float3 dv = float3(mad(-ke.x, rL, Ls.x) * il2, mad(-ke.y, rL, Ls.y) * il2, mad(-ke.z, rL, Ls.z) * il2);
         float pc2 = mad(Pc.z, Pc.z, mad(Pc.x, Pc.x, Pc.y * Pc.y));
         float pd = mad(dv.z, Pc.z, mad(dv.x, Pc.x, dv.y * Pc.y));
-        pd = pd - sqrt(mad(pd, pd, r2l - pc2));
+        pd = pd - sqrt(max(0.0f, mad(pd, pd, r2l - pc2)));
         float3 h = float3(mad(pd, dv.x, P.x - C.x), mad(pd, dv.y, P.y - C.y), mad(pd, dv.z, P.z - C.z));
         float hB = mad(Bv.z, h.z, mad(Bv.x, h.x, Bv.y * h.y));
         float hT = mad(T.z, h.z, mad(T.x, h.x, T.y * h.y));

@@ -3717,12 +3717,18 @@ mod tests {
                         || line.contains("view_shifts.Load")
                         || line.contains("view_shift(")
                         || line.contains("viewShift(")
-                        || line.contains("open_raw"))
+                        || line.contains("open_raw")
+                        || line.contains("v.base =")
+                        || line.contains("r.shift ="))
                         && line.contains("<< 4")
                     {
+                        let true_arm = line
+                            .split_once('?')
+                            .map(|(_, rest)| rest.split_once(':').map_or(rest, |(t, _)| t))
+                            .unwrap_or(line);
                         assert!(
-                            line.contains(">> 26"),
-                            "{}:{} unpacks BYTES_IN_HEAP raw SRV without W8D-3 bits 28..29 (`>> 26`):\n{line}",
+                            true_arm.contains(">> 26"),
+                            "{}:{} unpacks BYTES_IN_HEAP raw SRV without W8D-3 bits 28..29 (`>> 26`) in true arm:\n{line}",
                             check_path.display(),
                             idx + 1,
                         );

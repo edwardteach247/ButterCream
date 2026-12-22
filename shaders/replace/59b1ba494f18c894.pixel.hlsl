@@ -51,7 +51,7 @@ RawView make_raw(uint word) {
     RawView v;
     bool in_heap = (word >> 31u) != 0u;
     v.buf = ResourceDescriptorHeap[in_heap ? HEAP_VIEW_SLOT : min(word, NULL_SLOT)];
-    v.base = in_heap ? (word << 4u) : view_shifts.Load(min(word, SHIFT_MASK) << 2u);
+    v.base = in_heap ? ((word << 4u) | ((word >> 26u) & 12u)) : view_shifts.Load(min(word, SHIFT_MASK) << 2u);
     return v;
 }
 
@@ -154,8 +154,12 @@ PSOutput main(PSInput input) {
     float3 acc_n, acc_rgb;
     float acc_ao, c0_rough, acc_spec;
     decode_layer_sample(c0_t0, c0_t1, c0_t2, y0_0, input.tc6.y, rv_y224, acc_n, acc_rgb, acc_ao, c0_rough, acc_spec);
-    float2 acc_t2zw = c0_t2.zw;
-    float acc_t0w = c0_t0.w;
+    acc_n *= w0;
+    acc_rgb *= w0;
+    acc_ao *= w0;
+    acc_spec *= w0;
+    float2 acc_t2zw = c0_t2.zw * w0;
+    float acc_t0w = c0_t0.w * w0;
 
     if (0.0f < input.tc7.y) {
         float2 cuv1 = (saturate(mad(blend_t, input.tc4.zw - input.tc4.xy, input.tc4.xy)) + tile1) * 0.125f;
@@ -167,12 +171,12 @@ PSOutput main(PSInput input) {
         float c1_ao, c1_rough, c1_spec;
         decode_layer_sample(c1_t0, c1_t1, c1_t2, y0_0, input.tc6.y, rv_y224, n1, c1_rgb, c1_ao, c1_rough, c1_spec);
 
-        acc_n = mad(w0, acc_n, n1 * w1);
-        acc_rgb = mad(w0, acc_rgb, c1_rgb * w1);
-        acc_ao = mad(w0, acc_ao, c1_ao * w1);
-        acc_spec = mad(w0, acc_spec, (c1_rough * w1) * c1_ao);
-        acc_t2zw = mad(w0, acc_t2zw, c1_t2.zw * w1);
-        acc_t0w = mad(w0, acc_t0w, c1_t0.w * w1);
+        acc_n = mad(w1, n1, acc_n);
+        acc_rgb = mad(w1, c1_rgb, acc_rgb);
+        acc_ao = mad(w1, c1_ao, acc_ao);
+        acc_spec = mad(w1 * c1_rough, c1_ao, acc_spec);
+        acc_t2zw = mad(w1, c1_t2.zw, acc_t2zw);
+        acc_t0w = mad(w1, c1_t0.w, acc_t0w);
     }
 
     if (0.0f < input.tc7.z) {
@@ -239,10 +243,9 @@ PSOutput main(PSInput input) {
 
     float3 n_final = float3(rot_n.x, rot_n.y, acc_n.z);
     float spec_final = spec_norm;
-    if (0.0f < obj_w36_44.z) {
-        Texture2D<float4> tex_y192 = ResourceDescriptorHeap[resolve_virt_slot(table_entry(ud[2].y, 192u))];
+    if (quad_any(0.0f < obj_w36_44.z)) {
+        Texture2D<float4> tex_y192 = ResourceDescriptorHeap[min(table_entry(ud[2].y, 192u), NULL_SLOT)];
         float2 s_det = tex_y192.SampleLevel(s1, input.tc2.zw, 0.0f).xy;
-        float2 w48 = asfloat(rv_x0.buf.Load2(rv_x0.base + obj_base + 48u));
 
         float sx0 = QuadReadLaneAt(s_det.x, 0u);
         float sx1 = QuadReadLaneAt(s_det.x, 1u);
@@ -251,20 +254,23 @@ PSOutput main(PSInput input) {
         float sy1 = QuadReadLaneAt(s_det.y, 1u);
         float sy2 = QuadReadLaneAt(s_det.y, 2u);
 
-        float dsx_x = sx1 - sx0;
-        float dsx_y = sx2 - sx0;
-        float dsy_x = sy1 - sy0;
-        float dsy_y = sy2 - sy0;
+        if (0.0f < obj_w36_44.z) {
+            float2 w48 = asfloat(rv_x0.buf.Load2(rv_x0.base + obj_base + 48u));
+            float dsx_x = sx1 - sx0;
+            float dsx_y = sx2 - sx0;
+            float dsy_x = sy1 - sy0;
+            float dsy_y = sy2 - sy0;
 
-        float cur_4x = saturate(spec_z * 4.0f);
-        float2 s_scaled = s_det * (obj_w36_44.z * cur_4x);
-        float3 n_pert = float3(
-            mad(dsx_x + dsx_y, w48.y, rot_n.x),
-            mad(dsy_x + dsy_y, w48.y, rot_n.y),
-            acc_n.z
-        );
-        n_final = n_pert * rsqrt(dot(n_pert, n_pert));
-        spec_final = mad(s_scaled.x - s_scaled.y, w48.x, spec_norm);
+            float cur_4x = saturate(spec_z * 4.0f);
+            float2 s_scaled = s_det * (obj_w36_44.z * cur_4x);
+            float3 n_pert = float3(
+                mad(dsx_x + dsx_y, w48.y, rot_n.x),
+                mad(dsy_x + dsy_y, w48.y, rot_n.y),
+                acc_n.z
+            );
+            n_final = n_pert * rsqrt(dot(n_pert, n_pert));
+            spec_final = mad(s_scaled.x - s_scaled.y, w48.x, spec_norm);
+        }
     }
 
     if (!lane_alive) {

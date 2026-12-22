@@ -135,8 +135,9 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     {
         uint facing = asuint(facing_tex.Load(int3(uint2(x, y), 0)).x);                  // 0xf8
         uint ve = table_entry(0x0u);            // 0x100
-        ByteAddressBuffer vols = ResourceDescriptorHeap[min(ve, NULL_SLOT)];
-        uint vs = view_shifts.Load(min(ve, 2097151u) << 2u);
+        bool ve_placed = (ve >> 31u) != 0u;
+        ByteAddressBuffer vols = ResourceDescriptorHeap[min(ve_placed ? HEAP_VIEW_SLOT : ve, NULL_SLOT)];
+        uint vs = ve_placed ? ((ve << 4u) | ((ve >> 26u) & 12u)) : view_shifts.Load(min(ve, 2097151u) << 2u);
         uint n = vols.Load(vs);                 // 0x10c
 
         uint t;

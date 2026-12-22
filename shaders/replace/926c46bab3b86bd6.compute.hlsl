@@ -146,8 +146,9 @@ struct Raw { uint slot; uint shift; };
 Raw raw(uint e)
 {
     Raw r;
-    r.slot = min(e, NULL_SLOT);
-    r.shift = view_shifts.Load(min(min(e, 2097151u) << 2u, MAX_BYTE));
+    bool placed = (e >> 31u) != 0u;
+    r.slot = min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT);
+    r.shift = placed ? ((e << 4u) | ((e >> 26u) & 12u)) : view_shifts.Load(min(min(e, 2097151u) << 2u, MAX_BYTE));
     return r;
 }
 uint raw_u(Raw r, uint off)

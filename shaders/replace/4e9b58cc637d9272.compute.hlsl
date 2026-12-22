@@ -113,7 +113,7 @@ void main(uint3 group_id : SV_GroupID, uint index : SV_GroupIndex)
     // 0x80, 0xa4, 0xdc-0xf8: table 1 +0x0, the floats at bytes 68 and 72.
     uint se = list_word(table1, 0u);
     bool se_heap = (se >> 31u) != 0u;
-    uint ss = se_heap ? (se << 4u) : view_shift(se);
+    uint ss = se_heap ? ((se << 4u) | ((se >> 26u) & 12u)) : view_shift(se);
     ByteAddressBuffer sv = ResourceDescriptorHeap[min(se_heap ? HEAP_VIEW_SLOT : se, NULL_SLOT)];
     float edge_x = asfloat(sv.Load(min(68u + ss, MAX_BYTE)));
     float edge_y = asfloat(sv.Load(min(72u + ss, MAX_BYTE)));

@@ -79,7 +79,7 @@ Raw raw(uint e)
     Raw r;
     bool placed = (e >> 31u) != 0u;
     r.slot = min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT);
-    r.shift = placed ? (e << 4u) : view_shifts.Load(min(min(e, 2097151u) << 2u, MAX_BYTE));
+    r.shift = placed ? ((e << 4u) | ((e >> 26u) & 12u)) : view_shifts.Load(min(min(e, 2097151u) << 2u, MAX_BYTE));
     return r;
 }
 uint raw_at(Raw r, uint off)

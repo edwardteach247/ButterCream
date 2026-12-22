@@ -42,7 +42,7 @@ RawView make_raw(uint word) {
     RawView v;
     bool in_heap = (word >> 31u) != 0u;
     v.buf = ResourceDescriptorHeap[in_heap ? HEAP_VIEW_SLOT : min(word, NULL_SLOT)];
-    v.base = in_heap ? (word << 4u) : view_shifts.Load(min(word, SHIFT_MASK) << 2u);
+    v.base = in_heap ? ((word << 4u) | ((word >> 26u) & 12u)) : view_shifts.Load(min(word, SHIFT_MASK) << 2u);
     return v;
 }
 
@@ -276,7 +276,7 @@ PSOutput main(PSInput stage_input) {
         float slice_val = c_e0.y;
         if (c_e0.y < 0.0f) {
             uint3 c_110 = cbv_load3(rv_C_0, 272u);
-            uint bit_shift = (uint(16.0f * tex1.y) << 1u) & 31u;
+            uint bit_shift = min(15u, uint(16.0f * tex1.y)) << 1u;
             uint slice_bits = ((c_110.x >> bit_shift) & 3u)
                             | (((c_110.y >> bit_shift) & 3u) << 2u)
                             | (((c_110.z >> bit_shift) & 3u) << 4u);
@@ -337,10 +337,7 @@ PSOutput main(PSInput stage_input) {
     if (0.5f > tex1.z) {
         overlay_z = mad(2.0f * tex1.z, detail_n_packed.z, -tex1.z);
     } else {
-        float two_one_minus_z = (1.0f - tex1.z) * 2.0f;
-        float inv_dn = 1.0f - detail_n_packed.z;
-        float top_base = mad(-2.0f * tex1.z, detail_n_packed.z, 1.0f);
-        overlay_z = mad(-two_one_minus_z, inv_dn, top_base);
+        overlay_z = (1.0f - 2.0f * (1.0f - tex1.z) * (1.0f - detail_n_packed.z)) - tex1.z;
     }
     float c100_overlay = c_100_z * overlay_z;
 

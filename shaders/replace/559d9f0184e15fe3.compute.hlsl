@@ -2206,7 +2206,7 @@ void comp_main()
         uint _5887 = _5803 - (_5827 * _5704);
         uint _5888 = ((_94 + (((7u < _5828) ? 7u : _5828) << 3u)) << 1u) + 2052u;
         bool _5897 = _5704 <= _5887;
-        GroupMemoryBarrier();
+        GroupMemoryBarrierWithGroupSync();
         float2 _5902 = spvUnpackHalf2x16(((_67[_5856 >> 2u] >> ((_5856 & 3u) << 3u)) & 65535u) & 65535u);
         float _5903 = _5902.x;
         uint _5904 = WaveReadLaneFirst(_5897 ? (1u + _5827) : _5827);

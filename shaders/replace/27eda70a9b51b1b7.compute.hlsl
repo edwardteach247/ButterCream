@@ -329,8 +329,8 @@ void main(uint3 gid : SV_GroupID, uint3 ltid : SV_GroupThreadID) {
                     float3 dir_n = vec_n * inv_dist_n;
 
                     float2 uv_vis = oct_encode_ea(dir_n.x, dir_n.y, dir_n.z);
-                    uint v_tx = uint(uv_vis.x * Nf);
-                    uint v_ty = uint(uv_vis.y * Nf);
+                    uint v_tx = min(uint(uv_vis.x * Nf), Nm1);
+                    uint v_ty = min(uint(uv_vis.y * Nf), Nm1);
                     float cur_vis = tex_depth.Load(int3(pad_bx + 1u + v_tx, pad_by + 1u + v_ty, 0)).x;
                     if (!(cur_vis > dist_n)) {
                         continue;

@@ -389,8 +389,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
     uint v61 = asuint(v60);
     uint v62 = (v61 >> 31u);
     bool v63 = (v62 != 0u);
-    v64 = (v63 ? 1u : v61);
-    uint v65 = (v61 << 4u);
+    v64 = (v63 ? HEAP_VIEW_SLOT : min(v61, NULL_SLOT));
+    uint v65 = ((v61 << 4u) | ((v61 >> 26u) & 12u));
     uint v68 = min(v61, HEAP_VIEW_SLOT);
     uint v69 = (v68 << 2u);
     uint v70 = min(v69, 0x7fffffc0u);
@@ -454,7 +454,7 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
     uint v118 = asuint(v117);
     uint v119 = (v118 >> 31u);
     bool v120 = (v119 != 0u);
-    v121 = (v120 ? 1u : v118);
+    v121 = (v120 ? HEAP_VIEW_SLOT : min(v118, NULL_SLOT));
     uint v122 = (v118 << 4u);
     v123 = (v120 ? v122 : 0u);
     uint v126 = (v123 + 128u);
@@ -679,8 +679,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
     uint v342 = asuint(v341);
     uint v343 = (v342 >> 31u);
     bool v344 = (v343 != 0u);
-    v345 = (v344 ? 1u : v342);
-    uint v346 = (v342 << 4u);
+    v345 = (v344 ? HEAP_VIEW_SLOT : min(v342, NULL_SLOT));
+    uint v346 = ((v342 << 4u) | ((v342 >> 26u) & 12u));
     uint v349 = min(v342, HEAP_VIEW_SLOT);
     uint v350 = (v349 << 2u);
     uint v351 = min(v350, 0x7fffffc0u);
@@ -1537,8 +1537,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                             uint v946 = asuint(v945);
                             uint v947 = (v946 >> 31u);
                             bool v948 = (v947 != 0u);
-                            uint v949 = (v948 ? 1u : v946);
-                            uint v950 = (v946 << 4u);
+                            uint v949 = (v948 ? HEAP_VIEW_SLOT : min(v946, NULL_SLOT));
+                            uint v950 = ((v946 << 4u) | ((v946 >> 26u) & 12u));
                             uint v951 = min(v946, HEAP_VIEW_SLOT);
                             uint v952 = (v951 << 2u);
                             uint v953 = min(v952, 0x7fffffc0u);
@@ -1665,7 +1665,7 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                             uint v1059 = asuint(v1058);
                             uint v1060 = (v1059 >> 31u);
                             bool v1061 = (v1060 != 0u);
-                            uint v1062 = (v1061 ? 1u : v1059);
+                            uint v1062 = (v1061 ? HEAP_VIEW_SLOT : min(v1059, NULL_SLOT));
                             uint v1063 = (v1059 << 4u);
                             uint v1064 = (v1061 ? v1063 : 0u);
                             uint v1067 = (v1064 + 48u);
@@ -1811,7 +1811,7 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                         uint v1206 = asuint(v1205);
                         uint v1207 = (v1206 >> 31u);
                         bool v1208 = (v1207 != 0u);
-                        uint v1209 = (v1208 ? 1u : v1206);
+                        uint v1209 = (v1208 ? HEAP_VIEW_SLOT : min(v1206, NULL_SLOT));
                         uint v1210 = (v1206 << 4u);
                         uint v1211 = (v1208 ? v1210 : 0u);
                         uint v1214 = (v1211 + 80u);
@@ -3003,8 +3003,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                 uint v1644 = asuint(v1643);
                 uint v1645 = (v1644 >> 31u);
                 bool v1646 = (v1645 != 0u);
-                v1647 = (v1646 ? 1u : v1644);
-                uint v1648 = (v1644 << 4u);
+                v1647 = (v1646 ? HEAP_VIEW_SLOT : min(v1644, NULL_SLOT));
+                uint v1648 = ((v1644 << 4u) | ((v1644 >> 26u) & 12u));
                 uint v1649 = min(v1644, HEAP_VIEW_SLOT);
                 uint v1650 = (v1649 << 2u);
                 uint v1651 = min(v1650, 0x7fffffc0u);
@@ -3805,8 +3805,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                             uint v2351 = asuint(v2350);
                             uint v2352 = (v2351 >> 31u);
                             bool v2353 = (v2352 != 0u);
-                            v2354 = (v2353 ? 1u : v2351);
-                            uint v2355 = (v2351 << 4u);
+                            v2354 = (v2353 ? HEAP_VIEW_SLOT : min(v2351, NULL_SLOT));
+                            uint v2355 = ((v2351 << 4u) | ((v2351 >> 26u) & 12u));
                             uint v2358 = min(v2351, HEAP_VIEW_SLOT);
                             uint v2359 = (v2358 << 2u);
                             uint v2360 = min(v2359, 0x7fffffc0u);
@@ -3897,7 +3897,7 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                                     uint v2429 = asuint(v2428);
                                                     uint v2430 = (v2429 >> 31u);
                                                     bool v2431 = (v2430 != 0u);
-                                                    uint v2432 = (v2431 ? 1u : v2429);
+                                                    uint v2432 = (v2431 ? HEAP_VIEW_SLOT : min(v2429, NULL_SLOT));
                                                     uint v2433 = (v2429 << 4u);
                                                     uint v2434 = (v2431 ? v2433 : 0u);
                                                     uint v2437 = (v2434 + 416u);
@@ -3957,8 +3957,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                                     uint v2483 = asuint(v2482);
                                                     uint v2484 = (v2483 >> 31u);
                                                     bool v2485 = (v2484 != 0u);
-                                                    uint v2486 = (v2485 ? 1u : v2483);
-                                                    uint v2487 = (v2483 << 4u);
+                                                    uint v2486 = (v2485 ? HEAP_VIEW_SLOT : min(v2483, NULL_SLOT));
+                                                    uint v2487 = ((v2483 << 4u) | ((v2483 >> 26u) & 12u));
                                                     uint v2488 = min(v2483, HEAP_VIEW_SLOT);
                                                     uint v2489 = (v2488 << 2u);
                                                     uint v2490 = min(v2489, 0x7fffffc0u);
@@ -4210,8 +4210,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                                         uint v2703 = asuint(v2702);
                                                         uint v2704 = (v2703 >> 31u);
                                                         bool v2705 = (v2704 != 0u);
-                                                        uint v2706 = (v2705 ? 1u : v2703);
-                                                        uint v2707 = (v2703 << 4u);
+                                                        uint v2706 = (v2705 ? HEAP_VIEW_SLOT : min(v2703, NULL_SLOT));
+                                                        uint v2707 = ((v2703 << 4u) | ((v2703 >> 26u) & 12u));
                                                         uint v2708 = min(v2703, HEAP_VIEW_SLOT);
                                                         uint v2709 = (v2708 << 2u);
                                                         uint v2710 = min(v2709, 0x7fffffc0u);
@@ -4239,8 +4239,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                                         uint v2733 = asuint(v2732);
                                                         uint v2734 = (v2733 >> 31u);
                                                         bool v2735 = (v2734 != 0u);
-                                                        uint v2736 = (v2735 ? 1u : v2733);
-                                                        uint v2737 = (v2733 << 4u);
+                                                        uint v2736 = (v2735 ? HEAP_VIEW_SLOT : min(v2733, NULL_SLOT));
+                                                        uint v2737 = ((v2733 << 4u) | ((v2733 >> 26u) & 12u));
                                                         uint v2738 = min(v2733, HEAP_VIEW_SLOT);
                                                         uint v2739 = (v2738 << 2u);
                                                         uint v2740 = min(v2739, 0x7fffffc0u);
@@ -7931,8 +7931,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                         uint v6183 = asuint(v6182);
                                         uint v6184 = (v6183 >> 31u);
                                         bool v6185 = (v6184 != 0u);
-                                        uint v6186 = (v6185 ? 1u : v6183);
-                                        uint v6187 = (v6183 << 4u);
+                                        uint v6186 = (v6185 ? HEAP_VIEW_SLOT : min(v6183, NULL_SLOT));
+                                        uint v6187 = ((v6183 << 4u) | ((v6183 >> 26u) & 12u));
                                         uint v6188 = min(v6183, HEAP_VIEW_SLOT);
                                         uint v6189 = (v6188 << 2u);
                                         uint v6190 = min(v6189, 0x7fffffc0u);
@@ -7960,8 +7960,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                         uint v6213 = asuint(v6212);
                                         uint v6214 = (v6213 >> 31u);
                                         bool v6215 = (v6214 != 0u);
-                                        uint v6216 = (v6215 ? 1u : v6213);
-                                        uint v6217 = (v6213 << 4u);
+                                        uint v6216 = (v6215 ? HEAP_VIEW_SLOT : min(v6213, NULL_SLOT));
+                                        uint v6217 = ((v6213 << 4u) | ((v6213 >> 26u) & 12u));
                                         uint v6218 = min(v6213, HEAP_VIEW_SLOT);
                                         uint v6219 = (v6218 << 2u);
                                         uint v6220 = min(v6219, 0x7fffffc0u);
@@ -8226,8 +8226,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                         uint v6459 = asuint(v6458);
                                         uint v6460 = (v6459 >> 31u);
                                         bool v6461 = (v6460 != 0u);
-                                        uint v6462 = (v6461 ? 1u : v6459);
-                                        uint v6463 = (v6459 << 4u);
+                                        uint v6462 = (v6461 ? HEAP_VIEW_SLOT : min(v6459, NULL_SLOT));
+                                        uint v6463 = ((v6459 << 4u) | ((v6459 >> 26u) & 12u));
                                         uint v6466 = min(v6459, HEAP_VIEW_SLOT);
                                         uint v6467 = (v6466 << 2u);
                                         uint v6468 = min(v6467, 0x7fffffc0u);
@@ -9838,8 +9838,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                             uint v7998 = asuint(v7997);
                                             uint v7999 = (v7998 >> 31u);
                                             bool v8000 = (v7999 != 0u);
-                                            uint v8001 = (v8000 ? 1u : v7998);
-                                            uint v8002 = (v7998 << 4u);
+                                            uint v8001 = (v8000 ? HEAP_VIEW_SLOT : min(v7998, NULL_SLOT));
+                                            uint v8002 = ((v7998 << 4u) | ((v7998 >> 26u) & 12u));
                                             uint v8005 = min(v7998, HEAP_VIEW_SLOT);
                                             uint v8006 = (v8005 << 2u);
                                             uint v8007 = min(v8006, 0x7fffffc0u);
@@ -10813,8 +10813,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                                 uint v8910 = asuint(v8909);
                                                 uint v8911 = (v8910 >> 31u);
                                                 bool v8912 = (v8911 != 0u);
-                                                uint v8913 = (v8912 ? 1u : v8910);
-                                                uint v8914 = (v8910 << 4u);
+                                                uint v8913 = (v8912 ? HEAP_VIEW_SLOT : min(v8910, NULL_SLOT));
+                                                uint v8914 = ((v8910 << 4u) | ((v8910 >> 26u) & 12u));
                                                 uint v8915 = min(v8910, HEAP_VIEW_SLOT);
                                                 uint v8916 = (v8915 << 2u);
                                                 uint v8917 = min(v8916, 0x7fffffc0u);
@@ -10842,8 +10842,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                                 uint v8940 = asuint(v8939);
                                                 uint v8941 = (v8940 >> 31u);
                                                 bool v8942 = (v8941 != 0u);
-                                                uint v8943 = (v8942 ? 1u : v8940);
-                                                uint v8944 = (v8940 << 4u);
+                                                uint v8943 = (v8942 ? HEAP_VIEW_SLOT : min(v8940, NULL_SLOT));
+                                                uint v8944 = ((v8940 << 4u) | ((v8940 >> 26u) & 12u));
                                                 uint v8945 = min(v8940, HEAP_VIEW_SLOT);
                                                 uint v8946 = (v8945 << 2u);
                                                 uint v8947 = min(v8946, 0x7fffffc0u);
@@ -11035,7 +11035,7 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                                 uint v9120 = asuint(v9119);
                                                 uint v9121 = (v9120 >> 31u);
                                                 bool v9122 = (v9121 != 0u);
-                                                uint v9123 = (v9122 ? 1u : v9120);
+                                                uint v9123 = (v9122 ? HEAP_VIEW_SLOT : min(v9120, NULL_SLOT));
                                                 uint v9124 = (v9120 << 4u);
                                                 uint v9125 = (v9122 ? v9124 : 0u);
                                                 uint v9128 = (v9125 + 352u);
@@ -11659,8 +11659,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                     uint v9695 = asuint(v9694);
                                     uint v9696 = (v9695 >> 31u);
                                     bool v9697 = (v9696 != 0u);
-                                    uint v9698 = (v9697 ? 1u : v9695);
-                                    uint v9699 = (v9695 << 4u);
+                                    uint v9698 = (v9697 ? HEAP_VIEW_SLOT : min(v9695, NULL_SLOT));
+                                    uint v9699 = ((v9695 << 4u) | ((v9695 >> 26u) & 12u));
                                     uint v9700 = min(v9695, HEAP_VIEW_SLOT);
                                     uint v9701 = (v9700 << 2u);
                                     uint v9702 = min(v9701, 0x7fffffc0u);
@@ -11688,8 +11688,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                     uint v9725 = asuint(v9724);
                                     uint v9726 = (v9725 >> 31u);
                                     bool v9727 = (v9726 != 0u);
-                                    uint v9728 = (v9727 ? 1u : v9725);
-                                    uint v9729 = (v9725 << 4u);
+                                    uint v9728 = (v9727 ? HEAP_VIEW_SLOT : min(v9725, NULL_SLOT));
+                                    uint v9729 = ((v9725 << 4u) | ((v9725 >> 26u) & 12u));
                                     uint v9730 = min(v9725, HEAP_VIEW_SLOT);
                                     uint v9731 = (v9730 << 2u);
                                     uint v9732 = min(v9731, 0x7fffffc0u);
@@ -11870,7 +11870,7 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                     uint v9895 = asuint(v9894);
                                     uint v9896 = (v9895 >> 31u);
                                     bool v9897 = (v9896 != 0u);
-                                    uint v9898 = (v9897 ? 1u : v9895);
+                                    uint v9898 = (v9897 ? HEAP_VIEW_SLOT : min(v9895, NULL_SLOT));
                                     uint v9899 = (v9895 << 4u);
                                     uint v9900 = (v9897 ? v9899 : 0u);
                                     uint v9903 = (v9900 + 352u);
@@ -12347,8 +12347,8 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                         uint v10365 = asuint(v10364);
                         uint v10366 = (v10365 >> 31u);
                         bool v10367 = (v10366 != 0u);
-                        uint v10368 = (v10367 ? 1u : v10365);
-                        uint v10369 = (v10365 << 4u);
+                        uint v10368 = (v10367 ? HEAP_VIEW_SLOT : min(v10365, NULL_SLOT));
+                        uint v10369 = ((v10365 << 4u) | ((v10365 >> 26u) & 12u));
                         uint v10372 = min(v10365, HEAP_VIEW_SLOT);
                         uint v10373 = (v10372 << 2u);
                         uint v10374 = min(v10373, 0x7fffffc0u);
@@ -12439,7 +12439,7 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                 uint v10453 = (v10451 + v10452);
                                 uint v10454 = (v10329 >> 31u);
                                 bool v10455 = (v10454 != 0u);
-                                uint v10456 = (v10329 << 4u);
+                                uint v10456 = ((v10329 << 4u) | ((v10329 >> 26u) & 12u));
                                 uint v10457 = min(v10329, HEAP_VIEW_SLOT);
                                 uint v10458 = (v10457 << 2u);
                                 uint v10459 = min(v10458, 0x7fffffc0u);
@@ -12478,7 +12478,7 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                 // blk 10488 @290
                                 uint v10489 = (v10329 >> 31u);
                                 bool v10490 = (v10489 != 0u);
-                                uint v10491 = (v10329 << 4u);
+                                uint v10491 = ((v10329 << 4u) | ((v10329 >> 26u) & 12u));
                                 uint v10492 = min(v10329, HEAP_VIEW_SLOT);
                                 uint v10493 = (v10492 << 2u);
                                 uint v10494 = min(v10493, 0x7fffffc0u);
@@ -12550,7 +12550,7 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
                                     uint v10552 = asuint(v10551);
                                     uint v10553 = (v10552 >> 31u);
                                     bool v10554 = (v10553 != 0u);
-                                    uint v10555 = (v10552 << 4u);
+                                    uint v10555 = ((v10552 << 4u) | ((v10552 >> 26u) & 12u));
                                     uint v10556 = min(v10552, HEAP_VIEW_SLOT);
                                     uint v10557 = (v10556 << 2u);
                                     uint v10558 = min(v10557, 0x7fffffc0u);
