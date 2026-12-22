@@ -16201,8 +16201,162 @@ pub(crate) fn fill_late() -> bool {
 /// Since the last frame-rate line, with [`fill_late`]: fills done on the
 /// card, waits before a list for its fills' flights and their time
 /// (microseconds), fills that met a flight's writes when their submission
-/// began; the bytes the card copied, and the preludes that did.
-static FILL_LATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// began; the bytes the card copied, the preludes that did, the
+/// `CopyBufferRegion` calls saved by [`card_fill_merge`], and the calls emitted.
+static FILL_LATE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// `LARP_CARD_FILL_MERGE` (`W15C-2`, `95-butucas-build f053dc1`, GPL-3.0-or-later):
+/// default ON (`=0` burn-in kill-switch). Coalesces adjacent `CardFill`
+/// `CopyBufferRegion` calls sharing `(chunk, shadow.buffer)` when exact-contiguous
+/// (`gap == 0`) or separated only by monotonic CBV-alignment padding (`0 < gap < 256`).
+fn card_fill_merge() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    let on = !std::env::var("LARP_CARD_FILL_MERGE").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    });
+    STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CardFillRun {
+    first_idx: usize,
+    dst_raw: usize,
+    src_raw: usize,
+    to_at: u64,
+    from_at: u64,
+    len: u64,
+}
+
+/// Plans coalesced `CopyBufferRegion` runs from validated `CardFill` descriptors
+/// `(dst_raw, to_at, src_raw, from_at, len)`. Preserves exact order; merges exact
+/// contiguous runs (`gap == 0`) unconditionally and stride-aligned padding runs
+/// (`0 < gap < 256`) only when `dst_raw != src_raw`, bounds stay inside `(dst_w, src_w)`,
+/// and `dst_raw` has strictly non-overlapping forward offsets in `entries`.
+fn plan_card_fill_runs(
+    entries: &[(usize, u64, usize, u64, u64)],
+    widths: &FastMap<usize, u64>,
+    merge: bool,
+) -> (Vec<CardFillRun>, u64) {
+    let mut backstep_chunks: FastSet<usize> = FastSet::default();
+    if merge && entries.len() > 1 {
+        let mut last_end: FastMap<usize, u64> = FastMap::default();
+        for &(dst_raw, to_at, _, _, len) in entries {
+            if let Some(prev_end) = last_end.insert(dst_raw, to_at.saturating_add(len))
+                && to_at < prev_end
+            {
+                backstep_chunks.insert(dst_raw);
+            }
+        }
+    }
+    let mut runs: Vec<CardFillRun> = Vec::with_capacity(entries.len());
+    let mut merged_saved = 0u64;
+    for (idx, &(dst_raw, to_at, src_raw, from_at, len)) in entries.iter().enumerate() {
+        let dst_w = widths.get(&dst_raw).copied().unwrap_or(0);
+        let src_w = widths.get(&src_raw).copied().unwrap_or(0);
+        if validate_buffer_copy(dst_raw, dst_w, to_at, src_raw, src_w, from_at, len).is_err() {
+            continue;
+        }
+        if merge
+            && let Some(prev) = runs.last_mut()
+            && prev.dst_raw == dst_raw
+            && prev.src_raw == src_raw
+        {
+            let prev_to_end = prev.to_at.checked_add(prev.len);
+            let prev_from_end = prev.from_at.checked_add(prev.len);
+            if prev_to_end == Some(to_at) && prev_from_end == Some(from_at) {
+                if let Some(new_len) = prev.len.checked_add(len)
+                    && validate_buffer_copy(dst_raw, dst_w, prev.to_at, src_raw, src_w, prev.from_at, new_len).is_ok()
+                {
+                    prev.len = new_len;
+                    merged_saved += 1;
+                    continue;
+                }
+            } else if dst_raw != src_raw
+                && !backstep_chunks.contains(&dst_raw)
+                && let (Some(pte), Some(pfe)) = (prev_to_end, prev_from_end)
+                && to_at > pte
+                && from_at > pfe
+                && (to_at - prev.to_at) == (from_at - prev.from_at)
+                && (to_at - pte) < 256
+                && let Some(new_len) = (to_at - prev.to_at).checked_add(len)
+                && validate_buffer_copy(dst_raw, dst_w, prev.to_at, src_raw, src_w, prev.from_at, new_len).is_ok()
+            {
+                prev.len = new_len;
+                merged_saved += 1;
+                continue;
+            }
+        }
+        runs.push(CardFillRun {
+            first_idx: idx,
+            dst_raw,
+            src_raw,
+            to_at,
+            from_at,
+            len,
+        });
+    }
+    (runs, merged_saved)
+}
+
+/// Validates, optionally coalesces (`LARP_CARD_FILL_MERGE`), and records `CardFill`
+/// `CopyBufferRegion` commands onto `list`, returning each unique destination chunk
+/// in order of first use. Shared by graphics `record_prelude` and compute `HostList::prelude`.
+///
+/// # Safety
+/// `list` must be an open D3D12 command list and all buffers in `fills` must stay alive
+/// until the submission fence completes.
+unsafe fn emit_card_fills<'a>(
+    list: &ID3D12GraphicsCommandList,
+    fills: &'a [CardFill],
+    log_site: &'static str,
+) -> Vec<&'a ID3D12Resource> {
+    if fills.is_empty() {
+        return Vec::new();
+    }
+    let mut widths: FastMap<usize, u64> = FastMap::default();
+    let mut entries: Vec<(usize, u64, usize, u64, u64)> = Vec::with_capacity(fills.len());
+    let mut valid_count = 0usize;
+    for (chunk, at, shadow, from, len) in fills {
+        let dst_raw = chunk.as_raw() as usize;
+        let src_raw = shadow.buffer.as_raw() as usize;
+        let dst_w = *widths.entry(dst_raw).or_insert_with(|| unsafe { chunk.GetDesc().Width });
+        let src_w = *widths.entry(src_raw).or_insert_with(|| unsafe { shadow.buffer.GetDesc().Width });
+        if let Err(why) = validate_buffer_copy(dst_raw, dst_w, *at, src_raw, src_w, *from, *len) {
+            warn_skipped_upload_cmd(log_site, why);
+            entries.push((dst_raw, *at, src_raw, *from, 0));
+            continue;
+        }
+        valid_count += 1;
+        entries.push((dst_raw, *at, src_raw, *from, *len));
+    }
+    if valid_count == 0 {
+        return Vec::new();
+    }
+    let (runs, merged_saved) = plan_card_fill_runs(&entries, &widths, card_fill_merge());
+    let mut seen: FastSet<usize> = FastSet::default();
+    let mut chunks: Vec<&'a ID3D12Resource> = Vec::new();
+    for run in &runs {
+        let (chunk, _, shadow, _, _) = &fills[run.first_idx];
+        unsafe {
+            list.CopyBufferRegion(chunk, run.to_at, &shadow.buffer, run.from_at, run.len);
+        }
+        if seen.insert(run.dst_raw) {
+            chunks.push(chunk);
+        }
+    }
+    if merged_saved != 0 {
+        FILL_LATE[6].fetch_add(merged_saved, Ordering::Relaxed);
+    }
+    if !runs.is_empty() {
+        FILL_LATE[7].fetch_add(runs.len() as u64, Ordering::Relaxed);
+    }
+    chunks
+}
 
 /// Since the last frame-rate line: tables' constant views in the fed
 /// graphics heap read where they are, in the heap view
@@ -18076,15 +18230,18 @@ fn late_line(frames: f64) {
         let l: Vec<u64> = FILL_LATE.iter().map(|r| r.swap(0, Ordering::Relaxed)).collect();
         tracing::debug!(
             "  fills of upload memory that met flights' writes when their submission began, per frame \
-             (on: {}): {:.1}; done on the card in their list's prelude {:.1} ({:.3} MB, in {:.1} \
-             lists' preludes, each a barrier that waits for the work before it, the copies and a barrier for the \
-             scratch); the others on the CPU after the flights they meet: before their list's steps {:.1} waits \
-             ({:.1} ms), the rest found those flights landed by then",
+             (on: {}, merge: {}): {:.1}; done on the card in their list's prelude {:.1} ({:.3} MB, in {:.1} \
+             lists' preludes, {:.1} CopyBufferRegion calls, {:.1} merged, each a barrier that waits for the work \
+             before it, the copies and a barrier for the scratch); the others on the CPU after the flights they \
+             meet: before their list's steps {:.1} waits ({:.1} ms), the rest found those flights landed by then",
             u8::from(fill_late()),
+            u8::from(card_fill_merge()),
             l[3] as f64 / frames,
             l[0] as f64 / frames,
             l[4] as f64 / 1e6 / frames,
             l[5] as f64 / frames,
+            l[7] as f64 / frames,
+            l[6] as f64 / frames,
             l[1] as f64 / frames,
             l[2] as f64 / 1e3 / frames,
         );
@@ -19179,34 +19336,18 @@ impl Host {
                 }
                 PreludeWork::Fills(fills) => {
                     if !fills.is_empty() {
-                        let mut chunks: FastSet<usize> = FastSet::default();
-                        let mut widths: FastMap<usize, u64> = FastMap::default();
-                        let mut read_bufs: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> = Vec::new();
                         // SAFETY: the title lists keep the source and scratch buffers alive through the submission.
                         unsafe {
                             crate::barriers::card_copy_buffers_before_on(
                                 list7,
                                 fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer),
                             );
-                            for (chunk, at, shadow, from, len) in &fills {
-                                let dst_raw = chunk.as_raw() as usize;
-                                let src_raw = shadow.buffer.as_raw() as usize;
-                                let dst_w = *widths.entry(dst_raw).or_insert_with(|| chunk.GetDesc().Width);
-                                let src_w = *widths.entry(src_raw).or_insert_with(|| shadow.buffer.GetDesc().Width);
-                                if let Err(why) = validate_buffer_copy(dst_raw, dst_w, *at, src_raw, src_w, *from, *len) {
-                                    warn_skipped_upload_cmd("prelude_fills", why);
-                                    continue;
-                                }
-                                list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
-                                if chunks.insert(dst_raw) {
-                                    read_bufs.push((
-                                        chunk,
-                                        D3D12_RESOURCE_STATE_COPY_DEST,
-                                        D3D12_RESOURCE_STATE_GENERIC_READ,
-                                    ));
-                                }
-                            }
-                            if !read_bufs.is_empty() {
+                            let chunks = emit_card_fills(list, &fills, "prelude_fills");
+                            if !chunks.is_empty() {
+                                let read_bufs: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> = chunks
+                                    .into_iter()
+                                    .map(|chunk| (chunk, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
+                                    .collect();
                                 record_buffer_transitions7(list7, &read_bufs, false);
                             }
                         }
@@ -32195,33 +32336,29 @@ impl HostList {
                         list,
                         fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer),
                     );
-                    let mut chunks: Vec<&ID3D12Resource> = Vec::new();
-                    for (chunk, at, shadow, from, len) in &fills {
-                        list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
-                        if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
-                            chunks.push(chunk);
+                    let chunks = emit_card_fills(list, &fills, "list_prelude_fills");
+                    if !chunks.is_empty() {
+                        let read_state = if self.alloc_kind == crate::allocators::COMPUTE {
+                            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                                | D3D12_RESOURCE_STATE_COPY_SOURCE
+                        } else {
+                            D3D12_RESOURCE_STATE_GENERIC_READ
+                        };
+                        if let Some(l7) = list7.as_ref() {
+                            let read_bufs: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> = chunks
+                                .iter()
+                                .map(|&c| (c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
+                                .collect();
+                            record_buffer_transitions7(l7, &read_bufs, self.alloc_kind == crate::allocators::COMPUTE);
+                        } else {
+                            let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
+                                .iter()
+                                .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
+                                .collect();
+                            list.ResourceBarrier(&read);
                         }
-                    }
-                    let read_state = if self.alloc_kind == crate::allocators::COMPUTE {
-                        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-                            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                            | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
-                            | D3D12_RESOURCE_STATE_COPY_SOURCE
-                    } else {
-                        D3D12_RESOURCE_STATE_GENERIC_READ
-                    };
-                    if let Some(l7) = list7.as_ref() {
-                        let read_bufs: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> = chunks
-                            .iter()
-                            .map(|&c| (c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
-                            .collect();
-                        record_buffer_transitions7(l7, &read_bufs, self.alloc_kind == crate::allocators::COMPUTE);
-                    } else {
-                        let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
-                            .iter()
-                            .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
-                            .collect();
-                        list.ResourceBarrier(&read);
                     }
                     crate::cardzones::layer_close(list);
                 }
@@ -45962,6 +46099,50 @@ mod pending_write_tests {
         // `firsts` remains monotone and <= lists.len().
         assert!(firsts.windows(2).all(|w| w[0] <= w[1]));
         assert!(*firsts.last().unwrap() <= lists.len());
+    }
+
+    #[test]
+    fn plan_card_fill_runs_merges_contiguous_and_stride_padding_safely() {
+        let mut widths: FastMap<usize, u64> = FastMap::default();
+        widths.insert(0x1000, 4096);
+        widths.insert(0x2000, 4096);
+        widths.insert(0x3000, 4096);
+
+        // Exact contiguous (gap == 0) + stride-aligned 256 B CBV padding (gap == 192 < 256)
+        let entries = [
+            (0x1000, 0, 0x2000, 100, 64),   // [0..64) <- [100..164)
+            (0x1000, 64, 0x2000, 164, 64),  // exact contiguous -> [0..128) <- [100..228)
+            (0x1000, 256, 0x2000, 356, 64), // gap 128 < 256, same stride (256) -> [0..320) <- [100..420)
+            (0x1000, 768, 0x2000, 868, 64), // gap 448 >= 256 -> split!
+            (0x1000, 832, 0x3000, 0, 64),   // different src -> split!
+            (0x1000, 896, 0x3000, 100, 64), // mismatched stride (64 != 100) -> split!
+        ];
+        let (runs, merged) = plan_card_fill_runs(&entries, &widths, true);
+        assert_eq!(merged, 2);
+        assert_eq!(runs.len(), 4);
+        assert_eq!((runs[0].first_idx, runs[0].to_at, runs[0].from_at, runs[0].len), (0, 0, 100, 320));
+        assert_eq!((runs[1].first_idx, runs[1].to_at, runs[1].from_at, runs[1].len), (3, 768, 868, 64));
+        assert_eq!((runs[2].first_idx, runs[2].to_at, runs[2].from_at, runs[2].len), (4, 832, 0, 64));
+        assert_eq!((runs[3].first_idx, runs[3].to_at, runs[3].from_at, runs[3].len), (5, 896, 100, 64));
+
+        // Kill-switch off: zero merges, 6 separate runs
+        let (unmerged, saved_off) = plan_card_fill_runs(&entries, &widths, false);
+        assert_eq!(saved_off, 0);
+        assert_eq!(unmerged.len(), 6);
+
+        // Out-of-order backstep on chunk disables padding merge (Case B) while keeping exact gap==0 (Case A)
+        let backstep = [
+            (0x1000, 0, 0x2000, 100, 64),
+            (0x1000, 256, 0x2000, 356, 64), // gap 192 would merge, EXCEPT next entry backsteps into [128..192)
+            (0x1000, 128, 0x2000, 228, 64),
+            (0x1000, 192, 0x2000, 292, 64), // exact contiguous with [128..192)!
+        ];
+        let (bs_runs, bs_saved) = plan_card_fill_runs(&backstep, &widths, true);
+        assert_eq!(bs_saved, 1);
+        assert_eq!(bs_runs.len(), 3);
+        assert_eq!((bs_runs[0].to_at, bs_runs[0].len), (0, 64));
+        assert_eq!((bs_runs[1].to_at, bs_runs[1].len), (256, 64));
+        assert_eq!((bs_runs[2].to_at, bs_runs[2].len), (128, 128));
     }
 
     #[test]

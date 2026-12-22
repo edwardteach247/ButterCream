@@ -459,19 +459,21 @@ pub(crate) fn dispatch_expanded_mesh_indirect_with_epoch(
     }
     let verts = pipe.max_primitives.saturating_mul(3);
     // Run the indirect clamp BEFORE binding `pipe.cs_root`/`pipe.cs_pso` so the clamp CS
-    // does not clobber our compute bindings.
-    let Some((dst, dst_at)) = crate::indirect::expand_tier_b_mesh_args(
+    // does not clobber our compute bindings. Fuse `clamp_after` and `vs_to_cs_reuse_barrier`
+    // into a single `list7.Barrier(&[buf, global])` call (`NM-4`).
+    let Some((dst, dst_at)) = crate::indirect::expand_tier_b_mesh_args_with_barrier(
         list,
         src_args,
         count_arg,
         stride,
         verts,
         max_groups,
+        vs_to_cs_reuse_barrier(),
     ) else {
         return false;
     };
     let half = epoch.active_half();
-    // Reuse offset 0 after a full `vs_to_cs_reuse_barrier` so every indirect Tier-B draw
+    // Reuse offset 0 after the fused `vs_to_cs_reuse_barrier` so every indirect Tier-B draw
     // gets the entire ping-pong half (40 MiB / 80 MiB) without exhausting `epoch`.
     let records_va = ring.records_gpu[half];
     // `ring.meta` is zero-initialized and read-only (`base_dword = 0`).
@@ -481,10 +483,9 @@ pub(crate) fn dispatch_expanded_mesh_indirect_with_epoch(
     // writing offset 0, while avoiding artificial ring exhaustion.
     epoch.record_cursor = 0;
     // SAFETY: open graphics command list with `&pipe.root` + pixel bindings already set;
-    // `dst` holds 32 B (`DISPATCH` at `dst_at`, `DRAW` at `dst_at + 16`) ordered by
-    // `barriers::clamp_after`.
+    // `dst` holds 32 B (`DISPATCH` at `dst_at`, `DRAW` at `dst_at + 16`) ordered by the
+    // fused buffer+global barrier emitted inside `expand_tier_b_mesh_args_with_barrier`.
     unsafe {
-        emit_global_barrier(&list.list7, vs_to_cs_reuse_barrier());
         list.list.SetComputeRootSignature(&pipe.cs_root);
         list.list.SetPipelineState(&pipe.cs_pso);
         if !bind_cs_stage(list) {
