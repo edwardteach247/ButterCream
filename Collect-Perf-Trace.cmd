@@ -26,14 +26,14 @@ set "MODE=1440p"
 if "%PICK%"=="2" set "MODE=maxfps"
 if "%PICK%"=="3" set "MODE=default"
 
-powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercreme-profile.ps1" -Tool tester -Mode %MODE% -Label tester
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercream-profile.ps1" -Tool tester -Mode %MODE% -Label tester
 set "RC=%ERRORLEVEL%"
 echo.
 pause
 exit /b %RC%
 
 :run_with_args
-powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercreme-profile.ps1" -Tool tester -Label tester %*
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercream-profile.ps1" -Tool tester -Label tester %*
 set "RC=%ERRORLEVEL%"
 echo.
 pause

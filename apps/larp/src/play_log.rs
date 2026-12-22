@@ -36,7 +36,7 @@ fn maybe_rotate_log(
 
 /// Starts the standalone play log when attached to a live console.
 /// Skips automatically when `LARP_PLAY_LOG=0` or when stdout is already
-/// redirected (e.g. launcher `run-game.ps1` or `buttercreme-bench.ps1`).
+/// redirected (e.g. launcher `run-game.ps1` or `buttercream-bench.ps1`).
 ///
 /// # Safety
 /// Swaps Windows standard handles; call before spawning worker threads.

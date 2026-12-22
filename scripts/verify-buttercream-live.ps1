@@ -17,7 +17,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 
-public static class ButterCremeWin32 {
+public static class ButterCreamWin32 {
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT {
         public int Left;
@@ -177,10 +177,10 @@ $hwnd = [IntPtr]::Zero
 try {
     while (-not $proc.HasExited -and $sw.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
         Start-Sleep -Milliseconds 500
-        if ($hwnd -eq [IntPtr]::Zero -or -not [ButterCremeWin32]::IsWindowVisible($hwnd)) {
-            $hwnd = [ButterCremeWin32]::FindProcessWindow($proc.Id)
+        if ($hwnd -eq [IntPtr]::Zero -or -not [ButterCreamWin32]::IsWindowVisible($hwnd)) {
+            $hwnd = [ButterCreamWin32]::FindProcessWindow($proc.Id)
             if ($hwnd -ne [IntPtr]::Zero) {
-                Write-Host ("  [t={0,4:F1}s] Window ready HWND=0x{1:X} title='{2}'" -f $sw.Elapsed.TotalSeconds, $hwnd.ToInt64(), ([ButterCremeWin32]::GetTitle($hwnd)))
+                Write-Host ("  [t={0,4:F1}s] Window ready HWND=0x{1:X} title='{2}'" -f $sw.Elapsed.TotalSeconds, $hwnd.ToInt64(), ([ButterCreamWin32]::GetTitle($hwnd)))
             }
         }
         if (Test-Path -LiteralPath $errFile) {
@@ -209,7 +209,7 @@ try {
 } finally {
     if (-not $KeepOpen -and -not $proc.HasExited) {
         if ($hwnd -ne [IntPtr]::Zero) {
-            [void][ButterCremeWin32]::PostMessage($hwnd, [ButterCremeWin32]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+            [void][ButterCreamWin32]::PostMessage($hwnd, [ButterCreamWin32]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
             $null = $proc.WaitForExit(4000)
         }
         if (-not $proc.HasExited) {

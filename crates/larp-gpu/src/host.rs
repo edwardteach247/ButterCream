@@ -7312,7 +7312,7 @@ fn adapter_driver_string(device: &ID3D12Device) -> String {
     }
 }
 
-/// Formats structured adapter capability tokens for `ButterCreme-Launcher` (`W12E-6b`,
+/// Formats structured adapter capability tokens for `ButterCream-Launcher` (`W12E-6b`,
 /// `47-clancy-larp 977ff3c`): returns `Some("missing=... sm=... mesh_tier=... driver=...")`
 /// whenever any required hardware capability (`barycentrics`, `mesh_tier`, `shader_model`)
 /// is confirmed missing or `missing_enhanced_barriers` is true.
@@ -7359,7 +7359,7 @@ fn format_unsupported_adapter_tokens(
 
 /// Logs structured unsupported-adapter tokens (`W12E-6b`) whenever the chosen host
 /// device lacks `SV_Barycentrics`, Mesh Shaders Tier 1, Shader Model 6.6, or
-/// Enhanced Barriers so `ButterCreme-Launcher` can diagnose exact hardware gaps.
+/// Enhanced Barriers so `ButterCream-Launcher` can diagnose exact hardware gaps.
 fn check_and_log_gpu_features(device: &ID3D12Device, missing_enhanced_barriers: bool) -> Option<String> {
     let bary = barycentrics_supported(device);
     let tier = mesh_shader_tier(device);

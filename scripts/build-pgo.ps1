@@ -84,7 +84,7 @@ try {
         Remove-Item -Path (Join-Path $PgoDir '*.profraw') -ErrorAction SilentlyContinue
 
         $profPat = Join-Path $PgoDir 'larp-train-%p-%m.profraw'
-        $benchScript = Join-Path $repoRoot 'scripts\bench\buttercreme-bench.ps1'
+        $benchScript = Join-Path $repoRoot 'scripts\bench\buttercream-bench.ps1'
         $larpExe = Join-Path $repoRoot 'target\release\larp.exe'
 
         Write-Host "[build-pgo] Ensuring warm PSO cache in '$CacheDir' before training..."

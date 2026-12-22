@@ -9,22 +9,22 @@
 
 .EXAMPLE
     # Tester one-click trace (zero installs; run as Admin to also capture Windows ETW .etl)
-    .\scripts\profile\buttercreme-profile.ps1 -Tool tester -Mode 1440p
+    .\scripts\profile\buttercream-profile.ps1 -Tool tester -Mode 1440p
 
     # Dev: show all installed vs missing profilers on this PC
-    .\scripts\profile\buttercreme-profile.ps1 -Tool inventory
+    .\scripts\profile\buttercream-profile.ps1 -Tool inventory
 
     # Dev: auto-pick best profiler for Release MaxFPS (CPU bottleneck)
-    .\scripts\profile\buttercreme-profile.ps1 -Tool auto -Mode maxfps -Label cpu-check
+    .\scripts\profile\buttercream-profile.ps1 -Tool auto -Mode maxfps -Label cpu-check
 
     # Dev: built-in GPU pass ranking + lock attribution (non-elevated, all GPUs)
-    .\scripts\profile\buttercreme-profile.ps1 -Tool cardtimes -Mode 1440p -DurationSeconds 30 -Label gpu-1440p
+    .\scripts\profile\buttercream-profile.ps1 -Tool cardtimes -Mode 1440p -DurationSeconds 30 -Label gpu-1440p
 
     # Dev (Admin): injection-free NVIDIA Nsight Systems (CPU stacks + WDDM VRAM + GPU metrics)
-    .\scripts\profile\buttercreme-profile.ps1 -Tool nsys -Mode maxfps -DelaySeconds 55 -DurationSeconds 20 -Label maxfps-nsys
+    .\scripts\profile\buttercream-profile.ps1 -Tool nsys -Mode maxfps -DelaySeconds 55 -DurationSeconds 20 -Label maxfps-nsys
 
     # Dev (Admin): Windows ETW CPU+GPU sampling (all GPUs)
-    .\scripts\profile\buttercreme-profile.ps1 -Tool etw -Mode maxfps -DurationSeconds 20 -Label cpu-etw
+    .\scripts\profile\buttercream-profile.ps1 -Tool etw -Mode maxfps -DurationSeconds 20 -Label cpu-etw
 #>
 [CmdletBinding()]
 param(
@@ -415,10 +415,10 @@ if ($selectedTool -eq "auto") {
             $selectedTool = "tracy"
         } else {
             $selectedTool = "cardtimes"
-            Write-Host "[buttercreme-profile] TIP: Run from an Administrator shell to unlock Release CPU call-stack + WDDM tracing (nsys/etw), or install Tracy 0.14.1 for non-elevated Release CPU+GPU zones."
+            Write-Host "[buttercream-profile] TIP: Run from an Administrator shell to unlock Release CPU call-stack + WDDM tracing (nsys/etw), or install Tracy 0.14.1 for non-elevated Release CPU+GPU zones."
         }
     }
-    Write-Host "[buttercreme-profile] Auto-selected tool: $selectedTool (vendor=$($inv.GpuVendor), admin=$($inv.IsAdmin), mode=$Mode)"
+    Write-Host "[buttercream-profile] Auto-selected tool: $selectedTool (vendor=$($inv.GpuVendor), admin=$($inv.IsAdmin), mode=$Mode)"
 }
 
 # Pick build profile matching tool (gracefully falls back to bin\larp.exe in packaged tester zips)
@@ -507,7 +507,7 @@ if ((Test-Path -LiteralPath (Join-Path $repoRoot "Cargo.toml")) -and ($binDir -l
             default     { @("build", "--release", "-p", "larp") }
         }
         if ($Build) {
-            Write-Host ("[buttercreme-profile] Source newer than {0} ({1}); rebuilding via cargo {2}..." -f $exePath, $newestSrc.Name, ($buildCmd -join " ")) -ForegroundColor Cyan
+            Write-Host ("[buttercream-profile] Source newer than {0} ({1}); rebuilding via cargo {2}..." -f $exePath, $newestSrc.Name, ($buildCmd -join " ")) -ForegroundColor Cyan
             Push-Location -LiteralPath $repoRoot
             try {
                 & cargo @buildCmd
@@ -516,7 +516,7 @@ if ((Test-Path -LiteralPath (Join-Path $repoRoot "Cargo.toml")) -and ($binDir -l
                 Pop-Location
             }
         } else {
-            Write-Warning ("[buttercreme-profile] STALE BINARY: {0} is older than {1} (pass -Build to auto-rebuild via: cargo {2})" -f $exePath, $newestSrc.FullName, ($buildCmd -join " "))
+            Write-Warning ("[buttercream-profile] STALE BINARY: {0} is older than {1} (pass -Build to auto-rebuild via: cargo {2})" -f $exePath, $newestSrc.FullName, ($buildCmd -join " "))
         }
     }
 }
@@ -596,7 +596,7 @@ if ($selectedTool -ne "tester") {
     $envMap["LARP_D3D12_DRED"] = "0"
 }
 # Portable CNF package data/cache folders when present outside a git repo;
-# otherwise unify LARP_CACHE_DIR to %LOCALAPPDATA%\larp\cache (matching larp.exe & buttercreme-bench.ps1)
+# otherwise unify LARP_CACHE_DIR to %LOCALAPPDATA%\larp\cache (matching larp.exe & buttercream-bench.ps1)
 # unless the caller already set LARP_CACHE_DIR (or overrides it via -ExtraEnv below).
 $inGitRepo = Test-Path -LiteralPath (Join-Path $repoRoot ".git")
 if (-not $inGitRepo -and (Test-Path -LiteralPath (Join-Path $repoRoot "data") -PathType Container)) {
@@ -858,16 +858,16 @@ function Wait-ForWorld {
             } catch {}
         }
         if ($latestDraws -ge $WorldDraws) {
-            Write-Host ("[buttercreme-profile] World entered at {0:F1}s (draws={1}, fps={2:F1})!" -f $sw.Elapsed.TotalSeconds, $latestDraws, $latestFps)
+            Write-Host ("[buttercream-profile] World entered at {0:F1}s (draws={1}, fps={2:F1})!" -f $sw.Elapsed.TotalSeconds, $latestDraws, $latestFps)
             return $true
         }
         if ($firstHost -and $sw.Elapsed.TotalSeconds -ge $nextPress) {
             if ($latestMaking -gt 0 -and $sw.Elapsed.TotalSeconds -lt 25.0) {
-                Write-Host ("[buttercreme-profile]   Prewarming pipelines ({0} left) at {1:F1}s..." -f $latestMaking, $sw.Elapsed.TotalSeconds)
+                Write-Host ("[buttercream-profile]   Prewarming pipelines ({0} left) at {1:F1}s..." -f $latestMaking, $sw.Elapsed.TotalSeconds)
             } else {
                 $presses++
                 Append-Pad "A 0.25"
-                Write-Host ("[buttercreme-profile]   Menu press #{0} (A 0.25s) at {1:F1}s (draws={2}, fps={3:F1}, making={4})" -f $presses, $sw.Elapsed.TotalSeconds, $latestDraws, $latestFps, $latestMaking)
+                Write-Host ("[buttercream-profile]   Menu press #{0} (A 0.25s) at {1:F1}s (draws={2}, fps={3:F1}, making={4})" -f $presses, $sw.Elapsed.TotalSeconds, $latestDraws, $latestFps, $latestMaking)
             }
             $nextPress = $sw.Elapsed.TotalSeconds + 3.5
         }
@@ -943,7 +943,7 @@ function Write-DiagnosticTail {
         [string[]]$Paths,
         [int]$TailLines = 25
     )
-    Write-Warning ("[buttercreme-profile] Diagnostic tail for {0}:" -f $Label)
+    Write-Warning ("[buttercream-profile] Diagnostic tail for {0}:" -f $Label)
     $foundAny = $false
     foreach ($p in $Paths) {
         if (-not $p -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
@@ -989,7 +989,7 @@ $gpuProc = $null
 $wprActive = $false
 
 try {
-    Write-Host "[buttercreme-profile] Tool=$selectedTool Profile=$effectiveProfile Mode=$Mode Out=$runDir"
+    Write-Host "[buttercream-profile] Tool=$selectedTool Profile=$effectiveProfile Mode=$Mode Out=$runDir"
 
     if ($selectedTool -eq "tester") {
         if ($inv.Tools.nvidia_smi) {
@@ -1029,7 +1029,7 @@ try {
                 if ([Console]::KeyAvailable) {
                     $key = [Console]::ReadKey($true)
                     if ($key.Key -eq [ConsoleKey]::Enter) {
-                        Write-Host "[buttercreme-profile] Starting Windows ETW CPU+GPU trace for ${DurationSeconds}s - keep playing!" -ForegroundColor Cyan
+                        Write-Host "[buttercream-profile] Starting Windows ETW CPU+GPU trace for ${DurationSeconds}s - keep playing!" -ForegroundColor Cyan
                         & $inv.Tools.wpr -start CPU -filemode
                         if ($LASTEXITCODE -eq 0) {
                             $wprActive = $true
@@ -1038,10 +1038,10 @@ try {
                                 Start-Sleep -Seconds 1
                             }
                             Write-Host ""
-                            Write-Host "[buttercreme-profile] Stopping ETW trace and saving trace.etl (may take 10-20s)..." -ForegroundColor Cyan
+                            Write-Host "[buttercream-profile] Stopping ETW trace and saving trace.etl (may take 10-20s)..." -ForegroundColor Cyan
                             & $inv.Tools.wpr -stop $etlFile
                             $wprActive = $false
-                            Write-Host "[buttercreme-profile] ETW trace saved! You can close the game whenever ready." -ForegroundColor Green
+                            Write-Host "[buttercream-profile] ETW trace saved! You can close the game whenever ready." -ForegroundColor Green
                         } else {
                             Write-Warning "wpr -start failed (exit $LASTEXITCODE); continuing with log + frame_times capture."
                         }
@@ -1065,10 +1065,10 @@ try {
         Invoke-Analyzer @("--title", "Tester Performance Trace ($Mode)", "--cardtimes-log", $stderrLog, "--out", $summaryMd)
 
         if (-not $SkipZip) {
-            $zipName = "ButterCreme-PerfTrace-{0}-{1}.zip" -f $ts, $Mode
+            $zipName = "ButterCream-PerfTrace-{0}-{1}.zip" -f $ts, $Mode
             $zipPath = Join-Path $resolvedOutRoot $zipName
             Write-Host ""
-            Write-Host "[buttercreme-profile] Packaging trace bundle -> $zipPath" -ForegroundColor Cyan
+            Write-Host "[buttercream-profile] Packaging trace bundle -> $zipPath" -ForegroundColor Cyan
             Compress-Archive -Path (Join-Path $runDir "*") -DestinationPath $zipPath -CompressionLevel Optimal -Force
             $sizeMb = [Math]::Round((Get-Item -LiteralPath $zipPath).Length / 1MB, 2)
             Write-Host ""
@@ -1105,14 +1105,14 @@ try {
         )
         $env:_NT_SYMBOL_PATH = "$binDir"
         $nsysArgs += @($exePath, "run", $gameExe, "--execute") + $consoleArgs
-        Write-Host "[buttercreme-profile] Elevated injection-free nsys: CPU call-stacks (resolve=$resolveSyms, PDBs=$binDir) + context switches + WDDM contexts/memory + 1kHz GPU metrics."
-        Write-Host "[buttercreme-profile] NOTE: Automated capture will wait ${DelaySeconds}s for boot, record for ${DurationSeconds}s, then INTENTIONALLY close larp.exe and finalize trace.nsys-rep (not a crash!)." -ForegroundColor Cyan
+        Write-Host "[buttercream-profile] Elevated injection-free nsys: CPU call-stacks (resolve=$resolveSyms, PDBs=$binDir) + context switches + WDDM contexts/memory + 1kHz GPU metrics."
+        Write-Host "[buttercream-profile] NOTE: Automated capture will wait ${DelaySeconds}s for boot, record for ${DurationSeconds}s, then INTENTIONALLY close larp.exe and finalize trace.nsys-rep (not a crash!)." -ForegroundColor Cyan
 
         $repFile = "$nsysBase.nsys-rep"
         $nsysRc = -1
         for ($attempt = 1; $attempt -le 2; $attempt++) {
             if ($attempt -gt 1) {
-                Write-Warning "[buttercreme-profile] Retrying nsys capture (attempt $attempt/2)..."
+                Write-Warning "[buttercream-profile] Retrying nsys capture (attempt $attempt/2)..."
                 if (Test-Path -LiteralPath $repFile) { Remove-Item -LiteralPath $repFile -Force -ErrorAction SilentlyContinue }
                 Backup-AttemptLogs -Paths @($stderrLog, $stdoutLog) -Attempt ($attempt - 1)
                 "" | Set-Content -LiteralPath $padFile -Encoding ASCII
@@ -1173,13 +1173,13 @@ public static class LarpWinShowBg {
                 if ($visJob) { Stop-Job $visJob -ErrorAction SilentlyContinue; Remove-Job $visJob -Force -ErrorAction SilentlyContinue; $visJob = $null }
                 if ($padJob) { Stop-Job $padJob -ErrorAction SilentlyContinue; Remove-Job $padJob -Force -ErrorAction SilentlyContinue; $padJob = $null }
             }
-            Write-Host "[buttercreme-profile] nsys attempt $attempt/2 finished (exit $nsysRc)."
+            Write-Host "[buttercream-profile] nsys attempt $attempt/2 finished (exit $nsysRc)."
 
             if (Test-NonEmptyOutputFile $repFile) {
                 break
             }
             $nsysReason = if (Test-Path -LiteralPath $repFile) { "0-byte $repFile" } else { "missing $repFile" }
-            Write-Warning "[buttercreme-profile] nsys validation failed on attempt $attempt/2 ($nsysReason, exit $nsysRc)."
+            Write-Warning "[buttercream-profile] nsys validation failed on attempt $attempt/2 ($nsysReason, exit $nsysRc)."
             Write-DiagnosticTail -Label "nsys (attempt $attempt/2)" -Paths @($stderrLog, $stdoutLog)
             if ($attempt -ge 2) {
                 throw "nsys failed to produce non-empty $repFile after 2 attempts (last exit $nsysRc). Check $stderrLog"
@@ -1187,7 +1187,7 @@ public static class LarpWinShowBg {
         }
 
         $sqliteFile = "$nsysBase.sqlite"
-        Write-Host "[buttercreme-profile] Exporting SQLite from $repFile (please wait)..." -ForegroundColor Cyan
+        Write-Host "[buttercream-profile] Exporting SQLite from $repFile (please wait)..." -ForegroundColor Cyan
         $oldEap = $ErrorActionPreference
         try {
             $ErrorActionPreference = "Continue"
@@ -1205,20 +1205,20 @@ public static class LarpWinShowBg {
         }
         if (-not $inv.Tools.wpr) { throw "wpr.exe not found." }
         $etlFile = Join-Path $runDir "trace.etl"
-        $wprpPath = Join-Path $PSScriptRoot "buttercreme.wprp"
+        $wprpPath = Join-Path $PSScriptRoot "buttercream.wprp"
         $effectiveEtwProfile = $EtwProfile
         $cFreeGb = [Math]::Round((Get-PSDrive C).Free / 1GB, 2)
         if ($effectiveEtwProfile -eq "CPU+GPU" -and (Test-Path -LiteralPath $wprpPath) -and $cFreeGb -lt 25) {
-            Write-Host "[buttercreme-profile] C: free space is ${cFreeGb} GB (<25 GB); using compact bounded-RAM ButterCremeLight WPRP (~256 MB max) to prevent disk exhaustion." -ForegroundColor Yellow
+            Write-Host "[buttercream-profile] C: free space is ${cFreeGb} GB (<25 GB); using compact bounded-RAM ButterCreamLight WPRP (~256 MB max) to prevent disk exhaustion." -ForegroundColor Yellow
             $effectiveEtwProfile = "Light"
         }
         $wprStartArgs = switch ($effectiveEtwProfile) {
-            "Light"        { @("-start", "${wprpPath}!ButterCremeLight.light") }
+            "Light"        { @("-start", "${wprpPath}!ButterCreamLight.light") }
             "CPU"          { @("-start", "CPU", "-filemode") }
             "CPU+GPU+Disk" { @("-start", "CPU", "-start", "GPU", "-start", "DiskIO", "-start", "FileIO", "-filemode") }
             default        {
                 if (Test-Path -LiteralPath $wprpPath) {
-                    @("-start", "${wprpPath}!ButterCreme.verbose", "-filemode")
+                    @("-start", "${wprpPath}!ButterCream.verbose", "-filemode")
                 } else {
                     @("-start", "CPU", "-start", "GPU", "-filemode")
                 }
@@ -1226,7 +1226,7 @@ public static class LarpWinShowBg {
         }
         for ($attempt = 1; $attempt -le 2; $attempt++) {
             if ($attempt -gt 1) {
-                Write-Warning "[buttercreme-profile] Retrying ETW capture (attempt $attempt/2)..."
+                Write-Warning "[buttercream-profile] Retrying ETW capture (attempt $attempt/2)..."
                 if (Test-Path -LiteralPath $etlFile) { Remove-Item -LiteralPath $etlFile -Force -ErrorAction SilentlyContinue }
                 Backup-AttemptLogs -Paths @($stderrLog, $stdoutLog) -Attempt ($attempt - 1)
                 "" | Set-Content -LiteralPath $padFile -Encoding ASCII
@@ -1234,12 +1234,12 @@ public static class LarpWinShowBg {
             }
             $etwFail = $null
             $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
-            Write-Host "[buttercreme-profile] Waiting for world entry before starting ETW CPU+GPU trace (attempt $attempt/2)..."
+            Write-Host "[buttercream-profile] Waiting for world entry before starting ETW CPU+GPU trace (attempt $attempt/2)..."
             if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
                 $etwFail = "larp.exe did not enter world before ETW trace window"
             } else {
                 if ($tourMode) {
-                    Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 8s for initial city teleport before starting ETW..."
+                    Write-Host "[buttercream-profile] Tour active ($Tour): waiting 8s for initial city teleport before starting ETW..."
                     Start-Sleep -Seconds 8
                 } else {
                     Start-Sleep -Seconds 5
@@ -1249,7 +1249,7 @@ public static class LarpWinShowBg {
                     $etwFail = "wpr -start failed (exit $LASTEXITCODE)"
                 } else {
                     $wprActive = $true
-                    Write-Host "[buttercreme-profile] Recording ETW ($effectiveEtwProfile) in-world for ${DurationSeconds}s..."
+                    Write-Host "[buttercream-profile] Recording ETW ($effectiveEtwProfile) in-world for ${DurationSeconds}s..."
                     if (-not $tourMode) {
                         Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
                     }
@@ -1276,7 +1276,7 @@ public static class LarpWinShowBg {
             if (-not $etwFail) {
                 $etwFail = if (Test-Path -LiteralPath $etlFile) { "0-byte $etlFile" } else { "missing $etlFile" }
             }
-            Write-Warning "[buttercreme-profile] ETW validation failed on attempt $attempt/2 ($etwFail)."
+            Write-Warning "[buttercream-profile] ETW validation failed on attempt $attempt/2 ($etwFail)."
             Write-DiagnosticTail -Label "etw (attempt $attempt/2)" -Paths @($stderrLog, $stdoutLog)
             if ($attempt -ge 2) {
                 throw "ETW failed to produce non-empty $etlFile after 2 attempts ($etwFail). Check $stderrLog"
@@ -1292,7 +1292,7 @@ public static class LarpWinShowBg {
                 "$binDir"
             }
             $env:_NT_SYMBOL_PATH = $symPath
-            Write-Host "[buttercreme-profile] Symbolicating ETW CPU profile with xperf (symbols: $symPath)..."
+            Write-Host "[buttercream-profile] Symbolicating ETW CPU profile with xperf (symbols: $symPath)..."
             $oldEap = $ErrorActionPreference
             try {
                 $ErrorActionPreference = "Continue"
@@ -1307,12 +1307,12 @@ public static class LarpWinShowBg {
             $pmExtractLog = Join-Path $runDir "presentmon_extract.log"
             for ($pmTry = 1; $pmTry -le 2; $pmTry++) {
                 if ($pmTry -gt 1) {
-                    Write-Warning "[buttercreme-profile] Retrying offline PresentMon CSV extraction (attempt $pmTry/2)..."
+                    Write-Warning "[buttercream-profile] Retrying offline PresentMon CSV extraction (attempt $pmTry/2)..."
                     if (Test-Path -LiteralPath $pmCsv) { Remove-Item -LiteralPath $pmCsv -Force -ErrorAction SilentlyContinue }
                     Backup-AttemptLogs -Paths @($pmExtractLog) -Attempt ($pmTry - 1)
                     Start-Sleep -Seconds 1
                 }
-                Write-Host "[buttercreme-profile] Extracting offline PresentMon v2.6 display-pacing CSV from trace.etl (attempt $pmTry/2)..."
+                Write-Host "[buttercream-profile] Extracting offline PresentMon v2.6 display-pacing CSV from trace.etl (attempt $pmTry/2)..."
                 $pmRc = -1
                 $oldEap = $ErrorActionPreference
                 try {
@@ -1329,10 +1329,10 @@ public static class LarpWinShowBg {
                 $pmReason = if (-not (Test-Path -LiteralPath $pmCsv)) { "missing $pmCsv" } elseif ((Get-Item -LiteralPath $pmCsv).Length -eq 0) { "0-byte $pmCsv" } else { "header-only $pmCsv" }
                 $pmLogText = if (Test-Path -LiteralPath $pmExtractLog) { (Get-Content -LiteralPath $pmExtractLog -Raw -ErrorAction SilentlyContinue) } else { "" }
                 if ($pmRc -eq 0 -and -not (Test-Path -LiteralPath $pmCsv) -and $pmLogText -match "Started recording\.") {
-                    Write-Warning "[buttercreme-profile] Offline PresentMon exited 0 with no CSV ($pmReason): trace.etl contains 0 larp.exe DXGI Present events (expected in infgpu NullExec or when Microsoft-Windows-DXGI was not recorded). Skipping redundant retry; using frame_times.csv fallback."
+                    Write-Warning "[buttercream-profile] Offline PresentMon exited 0 with no CSV ($pmReason): trace.etl contains 0 larp.exe DXGI Present events (expected in infgpu NullExec or when Microsoft-Windows-DXGI was not recorded). Skipping redundant retry; using frame_times.csv fallback."
                     break
                 }
-                Write-Warning "[buttercreme-profile] Offline PresentMon validation failed on attempt $pmTry/2 ($pmReason, exit $pmRc)."
+                Write-Warning "[buttercream-profile] Offline PresentMon validation failed on attempt $pmTry/2 ($pmReason, exit $pmRc)."
                 Write-DiagnosticTail -Label "etw offline presentmon (attempt $pmTry/2)" -Paths @($pmExtractLog)
             }
         }
@@ -1340,19 +1340,19 @@ public static class LarpWinShowBg {
             $analyzeArgs += @("--frame-times-csv", $frameCsv)
         }
         Invoke-Analyzer $analyzeArgs
-        Write-Host "[buttercreme-profile] Deep interactive inspection: open $etlFile in WPA ($($inv.Tools.wpa)), GPUView ($($inv.Tools.gpuview)), or PerfView ($($inv.Tools.perfview))." -ForegroundColor Cyan
+        Write-Host "[buttercream-profile] Deep interactive inspection: open $etlFile in WPA ($($inv.Tools.wpa)), GPUView ($($inv.Tools.gpuview)), or PerfView ($($inv.Tools.perfview))." -ForegroundColor Cyan
     }
     elseif ($selectedTool -eq "cardtimes") {
         $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
-        Write-Host "[buttercreme-profile] Waiting for world entry (CardTimes)..."
+        Write-Host "[buttercream-profile] Waiting for world entry (CardTimes)..."
         if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
             Write-Warning "Timed out waiting for world entry; analyzing partial log anyway."
         } else {
             if ($tourMode) {
-                Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 6s for initial city teleport..."
+                Write-Host "[buttercream-profile] Tour active ($Tour): waiting 6s for initial city teleport..."
                 Start-Sleep -Seconds 6
             }
-            Write-Host "[buttercreme-profile] Capturing in-world CardTimes & lock stats for ${DurationSeconds}s (game will close automatically when capture finishes)..." -ForegroundColor Cyan
+            Write-Host "[buttercream-profile] Capturing in-world CardTimes & lock stats for ${DurationSeconds}s (game will close automatically when capture finishes)..." -ForegroundColor Cyan
             if (-not $tourMode) {
                 Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
             }
@@ -1363,7 +1363,7 @@ public static class LarpWinShowBg {
                 Start-Sleep -Seconds 1
             }
             Write-Host ""
-            Write-Host "[buttercreme-profile] Capture complete - closing ButterCream cleanly and generating profile_summary.md..." -ForegroundColor Green
+            Write-Host "[buttercream-profile] Capture complete - closing ButterCream cleanly and generating profile_summary.md..." -ForegroundColor Green
         }
         try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 3 } } catch {}
         try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
@@ -1374,17 +1374,17 @@ public static class LarpWinShowBg {
         $tracyCsv = Join-Path $runDir "tracy_zones.csv"
         if ($inv.Tools.tracy_cap) {
             $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
-            Write-Host "[buttercreme-profile] Waiting for world entry before attaching tracy-capture (pure in-world capture)..."
+            Write-Host "[buttercream-profile] Waiting for world entry before attaching tracy-capture (pure in-world capture)..."
             if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
                 throw "larp.exe did not enter world before Tracy capture window."
             }
             if ($tourMode) {
-                Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 8s for initial city teleport before attaching Tracy..."
+                Write-Host "[buttercream-profile] Tour active ($Tour): waiting 8s for initial city teleport before attaching Tracy..."
                 Start-Sleep -Seconds 8
             } else {
                 Start-Sleep -Seconds 3
             }
-            Write-Host "[buttercreme-profile] World active - attaching tracy-capture for ${DurationSeconds}s -> $tracyOut"
+            Write-Host "[buttercream-profile] World active - attaching tracy-capture for ${DurationSeconds}s -> $tracyOut"
             if (-not $tourMode) {
                 Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 4))
             }
@@ -1397,7 +1397,7 @@ public static class LarpWinShowBg {
                 Invoke-Analyzer @("--title", "Tracy Profile ($Mode / $Label)", "--tracy-csv", $tracyCsv, "--out", $summaryMd)
             }
         } else {
-            Write-Host "[buttercreme-profile] tracy-capture.exe not found on PATH (or LARP_TRACY_DIR)."
+            Write-Host "[buttercream-profile] tracy-capture.exe not found on PATH (or LARP_TRACY_DIR)."
             Write-Host "  Download Tracy 0.14.1 (matching tracy-client 0.19.0) from https://github.com/wolfpld/tracy/releases"
             Write-Host "  Launching $exePath now with LARP_TRACY_WAIT=15; connect tracy-profiler to 127.0.0.1:8086."
             $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -PassThru
@@ -1417,24 +1417,24 @@ public static class LarpWinShowBg {
             $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ([Math]::Max(120, $DelaySeconds + $DurationSeconds)) -MenuOnly:$tourMode
             $pixLog = Join-Path $runDir "pixtool.log"
             $pixArgStr = "launch `"$exePath`" --command-line=`"$pixLarpArgs`" --working-directory=`"$binDir`" programmatic-capture save-capture `"$wpix`""
-            Write-Host "[buttercreme-profile] Launching under PIX GPU programmatic-capture (in-world frame $CaptureAfterFrames -> $wpix)..." -ForegroundColor Cyan
+            Write-Host "[buttercream-profile] Launching under PIX GPU programmatic-capture (in-world frame $CaptureAfterFrames -> $wpix)..." -ForegroundColor Cyan
             $pixProc = Start-Process -FilePath $inv.Tools.pixtool -ArgumentList $pixArgStr -NoNewWindow -RedirectStandardOutput $pixLog -RedirectStandardError $stderrLog -PassThru
             $pixProc.WaitForExit()
             if (Test-Path -LiteralPath $pixLog) { Get-Content -LiteralPath $pixLog }
         } else {
             $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
-            Write-Host "[buttercreme-profile] Waiting for world entry before attaching PIX Timing Capture (${durMs} ms)..." -ForegroundColor Cyan
+            Write-Host "[buttercream-profile] Waiting for world entry before attaching PIX Timing Capture (${durMs} ms)..." -ForegroundColor Cyan
             if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog -TimeoutSeconds 360)) {
                 throw "larp.exe did not enter world before PIX timing capture."
             }
             if ($tourMode) {
-                Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 8s for initial city teleport..."
+                Write-Host "[buttercream-profile] Tour active ($Tour): waiting 8s for initial city teleport..."
                 Start-Sleep -Seconds 8
             } else {
                 Start-Sleep -Seconds 3
                 Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
             }
-            Write-Host "[buttercreme-profile] Attaching pixtool to PID $($proc.Id) for ${durMs} ms timing capture -> $wpix" -ForegroundColor Cyan
+            Write-Host "[buttercream-profile] Attaching pixtool to PID $($proc.Id) for ${durMs} ms timing capture -> $wpix" -ForegroundColor Cyan
             $oldEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             & $inv.Tools.pixtool attach "$($proc.Id)" take-new-timing-capture $wpix "--duration=$durMs" 2>&1 | Tee-Object -FilePath (Join-Path $runDir "pixtool.log")
@@ -1442,7 +1442,7 @@ public static class LarpWinShowBg {
             try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2 } } catch {}
             try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
         }
-        Write-Host "[buttercreme-profile] PIX capture saved to $wpix"
+        Write-Host "[buttercream-profile] PIX capture saved to $wpix"
     }
     elseif ($selectedTool -eq "presentmon") {
         if (-not $inv.Tools.presentmon) {
@@ -1456,7 +1456,7 @@ public static class LarpWinShowBg {
         $pmRc = -1
         for ($attempt = 1; $attempt -le 2; $attempt++) {
             if ($attempt -gt 1) {
-                Write-Warning "[buttercreme-profile] Retrying PresentMon capture (attempt $attempt/2)..."
+                Write-Warning "[buttercream-profile] Retrying PresentMon capture (attempt $attempt/2)..."
                 if (Test-Path -LiteralPath $pmCsv) { Remove-Item -LiteralPath $pmCsv -Force -ErrorAction SilentlyContinue }
                 Backup-AttemptLogs -Paths @($pmLog, $stderrLog, $stdoutLog) -Attempt ($attempt - 1)
                 "" | Set-Content -LiteralPath $padFile -Encoding ASCII
@@ -1464,18 +1464,18 @@ public static class LarpWinShowBg {
             }
             $pmFail = $null
             $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
-            Write-Host "[buttercreme-profile] Waiting for world entry before starting PresentMon v2.6 capture (attempt $attempt/2)..."
+            Write-Host "[buttercream-profile] Waiting for world entry before starting PresentMon v2.6 capture (attempt $attempt/2)..."
             if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
                 $pmFail = "larp.exe did not enter world before PresentMon capture window"
             } else {
                 if ($tourMode) {
-                    Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 6s for initial scene transition..."
+                    Write-Host "[buttercream-profile] Tour active ($Tour): waiting 6s for initial scene transition..."
                     Start-Sleep -Seconds 6
                 } else {
                     Start-Sleep -Seconds 3
                     Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
                 }
-                Write-Host "[buttercreme-profile] Capturing PresentMon v2.6 WDDM/DWM display pacing for ${DurationSeconds}s -> $pmCsv" -ForegroundColor Cyan
+                Write-Host "[buttercream-profile] Capturing PresentMon v2.6 WDDM/DWM display pacing for ${DurationSeconds}s -> $pmCsv" -ForegroundColor Cyan
                 $oldEap = $ErrorActionPreference
                 try {
                     $ErrorActionPreference = "Continue"
@@ -1484,7 +1484,7 @@ public static class LarpWinShowBg {
                 } finally {
                     $ErrorActionPreference = $oldEap
                 }
-                Write-Host "[buttercreme-profile] PresentMon attempt $attempt/2 finished (exit $pmRc)."
+                Write-Host "[buttercream-profile] PresentMon attempt $attempt/2 finished (exit $pmRc)."
             }
             try { if ($proc -and -not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2 } } catch {}
             try { if ($proc -and -not $proc.HasExited) { $proc.Kill() } } catch {}
@@ -1497,7 +1497,7 @@ public static class LarpWinShowBg {
             if (-not $pmFail) {
                 $pmFail = if (-not (Test-Path -LiteralPath $pmCsv)) { "missing $pmCsv" } elseif ((Get-Item -LiteralPath $pmCsv).Length -eq 0) { "0-byte $pmCsv" } else { "header-only $pmCsv" }
             }
-            Write-Warning "[buttercreme-profile] PresentMon validation failed on attempt $attempt/2 ($pmFail, exit $pmRc)."
+            Write-Warning "[buttercream-profile] PresentMon validation failed on attempt $attempt/2 ($pmFail, exit $pmRc)."
             Write-DiagnosticTail -Label "presentmon (attempt $attempt/2)" -Paths @($pmLog, $stderrLog, $stdoutLog)
             if ($attempt -ge 2) {
                 throw "PresentMon failed to produce valid CSV with data rows ($pmCsv) after 2 attempts ($pmFail, last exit $pmRc). Check $pmLog"
@@ -1516,7 +1516,7 @@ public static class LarpWinShowBg {
         $uprofReportLog = Join-Path $runDir "uprof_report.log"
         for ($attempt = 1; $attempt -le 2; $attempt++) {
             if ($attempt -gt 1) {
-                Write-Warning "[buttercreme-profile] Retrying AMD uProf capture (attempt $attempt/2)..."
+                Write-Warning "[buttercream-profile] Retrying AMD uProf capture (attempt $attempt/2)..."
                 if (Test-Path -LiteralPath $uprofOut) { Remove-Item -LiteralPath $uprofOut -Recurse -Force -ErrorAction SilentlyContinue }
                 Backup-AttemptLogs -Paths @($uprofLog, $uprofReportLog, $stderrLog, $stdoutLog) -Attempt ($attempt - 1)
                 "" | Set-Content -LiteralPath $padFile -Encoding ASCII
@@ -1526,18 +1526,18 @@ public static class LarpWinShowBg {
             $uprofFail = $null
             $uprofCsv = $null
             $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
-            Write-Host "[buttercreme-profile] Waiting for world entry before attaching AMD uProf ($UProfConfig PMCs, attempt $attempt/2)..."
+            Write-Host "[buttercream-profile] Waiting for world entry before attaching AMD uProf ($UProfConfig PMCs, attempt $attempt/2)..."
             if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
                 $uprofFail = "larp.exe did not enter world before AMD uProf capture window"
             } else {
                 if ($tourMode) {
-                    Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 6s for initial scene transition..."
+                    Write-Host "[buttercream-profile] Tour active ($Tour): waiting 6s for initial scene transition..."
                     Start-Sleep -Seconds 6
                 } else {
                     Start-Sleep -Seconds 3
                     Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
                 }
-                Write-Host "[buttercreme-profile] Attaching AMD uProf ($UProfConfig PMCs) to PID $($proc.Id) for ${DurationSeconds}s..." -ForegroundColor Cyan
+                Write-Host "[buttercream-profile] Attaching AMD uProf ($UProfConfig PMCs) to PID $($proc.Id) for ${DurationSeconds}s..." -ForegroundColor Cyan
                 $uprofArgs = @(
                     "collect",
                     "--config", $UProfConfig,
@@ -1561,7 +1561,7 @@ public static class LarpWinShowBg {
                 if (-not $sessionDir) {
                     $uprofFail = "no uProf session directory produced (collect exit $uprofCollectRc)"
                 } else {
-                    Write-Host "[buttercreme-profile] Generating AMD uProf CSV report from $($sessionDir.FullName) (cutoff=$UProfCutoff)..."
+                    Write-Host "[buttercream-profile] Generating AMD uProf CSV report from $($sessionDir.FullName) (cutoff=$UProfCutoff)..."
                     $oldEap = $ErrorActionPreference
                     try {
                         $ErrorActionPreference = "Continue"
@@ -1593,7 +1593,7 @@ public static class LarpWinShowBg {
                 Invoke-Analyzer @("--title", "AMD uProf $UProfConfig Profile ($Mode / $Label)", "--uprof-csv", $uprofCsv.FullName, "--out", $summaryMd)
                 break
             }
-            Write-Warning "[buttercreme-profile] AMD uProf validation failed on attempt $attempt/2 ($uprofFail)."
+            Write-Warning "[buttercream-profile] AMD uProf validation failed on attempt $attempt/2 ($uprofFail)."
             Write-DiagnosticTail -Label "uprof (attempt $attempt/2)" -Paths @($uprofLog, $uprofReportLog, $stderrLog, $stdoutLog)
             if ($attempt -ge 2) {
                 throw "AMD uProf failed to produce valid report.csv with data rows after 2 attempts ($uprofFail). Check $uprofLog and $uprofReportLog"
@@ -1622,7 +1622,7 @@ public static class LarpWinShowBg {
         try {
             if ($NgfxUi -or -not $inv.Tools.ngfx) {
                 $uiExe = if ($inv.Tools.ngfx_ui) { $inv.Tools.ngfx_ui } else { $inv.Tools.ngfx }
-                Write-Host "[buttercreme-profile] Launching NVIDIA Nsight Graphics GUI ($uiExe) with LARP_PIX_MARKERS=1..." -ForegroundColor Cyan
+                Write-Host "[buttercream-profile] Launching NVIDIA Nsight Graphics GUI ($uiExe) with LARP_PIX_MARKERS=1..." -ForegroundColor Cyan
                 Write-Host "  Target exe : $exePath"
                 Write-Host "  Work dir   : $binDir"
                 Write-Host "  Args       : $($larpArgList -join ' ')"
@@ -1652,19 +1652,19 @@ public static class LarpWinShowBg {
                 )
                 if ($NgfxHotkey) {
                     $ngfxArgs += @("--start-after-hotkey", "--keep-going")
-                    Write-Host "[buttercreme-profile] Launching under NVIDIA Nsight Graphics CLI GPU Trace Profiler (hotkey mode)..." -ForegroundColor Cyan
+                    Write-Host "[buttercream-profile] Launching under NVIDIA Nsight Graphics CLI GPU Trace Profiler (hotkey mode)..." -ForegroundColor Cyan
                     Write-Host "  Press F11 in-world to capture a GPU Trace into $runDir." -ForegroundColor White
                 } else {
                     $delayMs = [Math]::Max(5000, $DelaySeconds * 1000)
                     $ngfxArgs += @("--start-after-ms", "$delayMs", "--trace-timeout", "120")
                     $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ([Math]::Max(90, $DelaySeconds + 30)) -MenuOnly:$tourMode
-                    Write-Host "[buttercreme-profile] Launching unattended NVIDIA Nsight Graphics CLI GPU Trace Profiler (start after ${delayMs}ms, 1 frame -> $runDir)..." -ForegroundColor Cyan
+                    Write-Host "[buttercream-profile] Launching unattended NVIDIA Nsight Graphics CLI GPU Trace Profiler (start after ${delayMs}ms, 1 frame -> $runDir)..." -ForegroundColor Cyan
                 }
                 $oldEap = $ErrorActionPreference
                 $ErrorActionPreference = "Continue"
                 & $inv.Tools.ngfx @ngfxArgs 2>&1 | Tee-Object -FilePath $stderrLog
                 $ErrorActionPreference = $oldEap
-                Write-Host "[buttercreme-profile] GPU Trace captures saved under $runDir (open in $($inv.Tools.ngfx_ui))." -ForegroundColor Green
+                Write-Host "[buttercream-profile] GPU Trace captures saved under $runDir (open in $($inv.Tools.ngfx_ui))." -ForegroundColor Green
             }
         } finally {
             $env:QT_PLUGIN_PATH = $oldQtPlugin
@@ -1681,9 +1681,9 @@ public static class LarpWinShowBg {
         $rdocWarmInfo = if ($envMap.ContainsKey("LARP_WARM")) { $envMap["LARP_WARM"] } else { $env:LARP_WARM }
         if ($CaptureAfterFrames -gt 0) {
             $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ([Math]::Max(90, $DelaySeconds + 30)) -MenuOnly:$tourMode
-            Write-Host "[buttercreme-profile] Launching unattended RenderDoc capture (in-world frame $CaptureAfterFrames, cache=$rdocCacheInfo, LARP_WARM=$rdocWarmInfo -> ${rdcPrefix}_frame*.rdc)..." -ForegroundColor Cyan
+            Write-Host "[buttercream-profile] Launching unattended RenderDoc capture (in-world frame $CaptureAfterFrames, cache=$rdocCacheInfo, LARP_WARM=$rdocWarmInfo -> ${rdcPrefix}_frame*.rdc)..." -ForegroundColor Cyan
         } else {
-            Write-Host "[buttercreme-profile] Launching under RenderDoc ($($inv.Tools.renderdoc), LARP_PIX_MARKERS=1, isolated -rdoc blob scope, cache=$rdocCacheInfo, LARP_WARM=$rdocWarmInfo)..." -ForegroundColor Cyan
+            Write-Host "[buttercream-profile] Launching under RenderDoc ($($inv.Tools.renderdoc), LARP_PIX_MARKERS=1, isolated -rdoc blob scope, cache=$rdocCacheInfo, LARP_WARM=$rdocWarmInfo)..." -ForegroundColor Cyan
             Write-Host "  Press F12 or PrintScreen in-world to capture a frame -> ${rdcPrefix}_frame*.rdc" -ForegroundColor White
         }
         $rdArgs = @("capture", "-d", $binDir, "-c", $rdcPrefix, "-w", $exePath, "run", $gameExe, "--execute") + $consoleArgs
@@ -1692,13 +1692,13 @@ public static class LarpWinShowBg {
         & $inv.Tools.renderdoc @rdArgs 2>&1 | Tee-Object -FilePath $stderrLog
         $ErrorActionPreference = $oldEap
         $qrd = Join-Path (Split-Path -Parent $inv.Tools.renderdoc) "qrenderdoc.exe"
-        Write-Host "[buttercreme-profile] Captures saved under $runDir (inspect with $qrd)." -ForegroundColor Green
+        Write-Host "[buttercream-profile] Captures saved under $runDir (inspect with $qrd)." -ForegroundColor Green
     }
     elseif ($selectedTool -eq "rgp") {
         if (-not $inv.Tools.rds_cli -and -not $inv.Tools.rgp) {
             throw "AMD Radeon Developer Tool Suite (RGP/RMV/RRA/RGA) is not installed. Download from https://gpuopen.com/tools/"
         }
-        Write-Host "[buttercreme-profile] AMD RDTS detected:"
+        Write-Host "[buttercream-profile] AMD RDTS detected:"
         Write-Host "  RGP     : $($inv.Tools.rgp)"
         Write-Host "  RDS CLI : $($inv.Tools.rds_cli)"
         Write-Host "  RMV     : $($inv.Tools.rmv)"

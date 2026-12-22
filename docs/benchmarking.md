@@ -27,8 +27,8 @@ disabled**:
    ```powershell
    .\scripts\build-viper-bench.ps1
    ```
-2. Run a tour with `Play-ButterCreme-Bench.cmd` (or `Play-ButterCreme-Bench-Diag.cmd`), or
-   directly through `scripts\bench\buttercreme-bench.ps1`:
+2. Run a tour with `Play-ButterCream-Bench.cmd` (or `Play-ButterCream-Bench-Diag.cmd`), or
+   directly through `scripts\bench\buttercream-bench.ps1`:
    - `Tour-Explosion` (`scripts\bench\tours\explosion.txt`): stress benchmark used across Tier 1/2/3.
    - `standard.txt`, `smoke.txt`, `city.txt`, `street_city.txt`.
 3. Outputs are written to `<WORKSPACE>\runs\buttercreme-bench\<run>\` (`phases.json`
@@ -50,4 +50,4 @@ For free-roam gameplay trainers, install **VIper Framework + VIper Trainer (`F4`
 - Portable inside the launcher folder with `VIPER_OFFLINE=1` privacy defaults (base game files untouched).
 - ButterCream automatically activates surgical v0.3.12 compatibility (`6` cold recomp detours +
   `6` TLS signature thunks) only when `viper_asi.dll` actually loads (`0%` default cost).
-- Legacy `LARP_ZROX` / `Play-ButterCreme-ZROX.cmd` has been retired in favor of VIper.
+- Legacy `LARP_ZROX` / `Play-ButterCream-ZROX.cmd` has been retired in favor of VIper.

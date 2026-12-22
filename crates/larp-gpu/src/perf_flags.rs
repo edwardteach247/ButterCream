@@ -150,7 +150,7 @@ pub(crate) fn memory_experiment() -> bool {
 /// Whether heavy `#[cfg(feature = "diagnostics")]` invariant-verification sweeps
 /// run (`LARP_DIAG_CHECKS=1` / `on` / `true`, default OFF).
 ///
-/// Leaving this off keeps `diag` profiling builds (`Play-ButterCreme-MaxFPS-Diag.cmd`,
+/// Leaving this off keeps `diag` profiling builds (`Play-ButterCream-MaxFPS-Diag.cmd`,
 /// `LARP_CARD_TIMES=1`, `LARP_HITCH_MS=40`) near release speed by skipping
 /// per-frame 28+ MB buffer/ring blake3 rehashing, serial 1/16 heap-slot sweeps,
 /// and redundant cache-defeating lookups, while preserving all hitch attribution,

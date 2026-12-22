@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/buttercreme-cupcake.svg" alt="ButterCream Cupcake" width="148" height="148" />
+  <img src="assets/buttercream-cupcake.svg" alt="ButterCream Cupcake" width="148" height="148" />
 </p>
 <h1 align="center">ButterCream</h1>
 <p align="center">

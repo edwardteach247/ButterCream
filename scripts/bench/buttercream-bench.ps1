@@ -7,8 +7,8 @@
     outside git under $env:BUTTERCREAM_ROOT\runs\buttercreme-bench.
 
 .EXAMPLE
-    .\scripts\bench\buttercreme-bench.ps1 -Preset counselor-5m -Cycle 1 -Label baseline
-    .\scripts\bench\buttercreme-bench.ps1 -Preset quick -WarmupSeconds 5 -StandSeconds 10 -MotionSeconds 10 -Cycle 0 -Label smoke
+    .\scripts\bench\buttercream-bench.ps1 -Preset counselor-5m -Cycle 1 -Label baseline
+    .\scripts\bench\buttercream-bench.ps1 -Preset quick -WarmupSeconds 5 -StandSeconds 10 -MotionSeconds 10 -Cycle 0 -Label smoke
 #>
 [CmdletBinding()]
 param(
@@ -258,7 +258,7 @@ $envMap = @{
     # silently costing ~8% GPU during clean benchmarks (override via -ExtraEnv if diagnosing a TDR).
     "LARP_D3D12_DRED"       = "0"
 }
-# Unify default LARP_CACHE_DIR to %LOCALAPPDATA%\larp\cache (matching larp.exe & buttercreme-profile.ps1)
+# Unify default LARP_CACHE_DIR to %LOCALAPPDATA%\larp\cache (matching larp.exe & buttercream-profile.ps1)
 # unless the caller already set LARP_CACHE_DIR (or overrides it via -ExtraEnv below).
 if ([string]::IsNullOrWhiteSpace($env:LARP_CACHE_DIR) -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
     $envMap["LARP_CACHE_DIR"] = (Join-Path $env:LOCALAPPDATA "larp\cache")

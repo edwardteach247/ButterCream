@@ -322,7 +322,7 @@ def analyze_nsys_sqlite(path: Path) -> list[str]:
                     lines.append(
                         f"> **Warning:** `{unres_u:,} / {tot_u:,}` (`{100.0 * unres_u / tot_u:.1f}%`) "
                         "CPU sampling frames are **unresolved** hex addresses. Re-capture with "
-                        "`--resolve-symbols=true` (now default in `buttercreme-profile.ps1`) and local PDBs in `_NT_SYMBOL_PATH`.\n"
+                        "`--resolve-symbols=true` (now default in `buttercream-profile.ps1`) and local PDBs in `_NT_SYMBOL_PATH`.\n"
                     )
             except sqlite3.Error:
                 pass

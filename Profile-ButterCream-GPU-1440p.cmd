@@ -19,11 +19,11 @@ set "PICK="
 set /p "PICK=Enter 1, 2, or 3 [default 1]: "
 
 if "%PICK%"=="2" (
-  powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercreme-profile.ps1" -Tool cardtimes -Mode 1440p -DurationSeconds 20 -Label gpu-1440p-20s
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercream-profile.ps1" -Tool cardtimes -Mode 1440p -DurationSeconds 20 -Label gpu-1440p-20s
 ) else if "%PICK%"=="3" (
-  powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercreme-profile.ps1" -Tool tester -Mode 1440p -DurationSeconds 30 -Label gpu-1440p-manual -SkipZip
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercream-profile.ps1" -Tool tester -Mode 1440p -DurationSeconds 30 -Label gpu-1440p-manual -SkipZip
 ) else (
-  powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercreme-profile.ps1" -Tool cardtimes -Mode 1440p -DurationSeconds 60 -Label gpu-1440p-60s
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercream-profile.ps1" -Tool cardtimes -Mode 1440p -DurationSeconds 60 -Label gpu-1440p-60s
 )
 set "RC=%ERRORLEVEL%"
 echo.
@@ -31,6 +31,6 @@ pause
 exit /b %RC%
 
 :run_args
-powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercreme-profile.ps1" -Tool cardtimes -Mode 1440p -Label gpu-1440p %*
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercream-profile.ps1" -Tool cardtimes -Mode 1440p -Label gpu-1440p %*
 if errorlevel 1 pause
 exit /b %ERRORLEVEL%

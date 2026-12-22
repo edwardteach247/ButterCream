@@ -172,7 +172,7 @@ try {
 
     # [3/3] Quick single-regime live Tour-Explosion + optional diagnostics run
     New-Item -ItemType Directory -Path $OutRoot -Force | Out-Null
-    $benchScript = Join-Path $repoRoot "scripts\bench\buttercreme-bench.ps1"
+    $benchScript = Join-Path $repoRoot "scripts\bench\buttercream-bench.ps1"
     $analyzerPy = Join-Path $repoRoot "scripts\profile\analyze_profile.py"
     $pythonCmd = Get-Command python -ErrorAction SilentlyContinue
     if (-not $pythonCmd) { $pythonCmd = Get-Command py -ErrorAction SilentlyContinue }

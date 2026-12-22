@@ -19,11 +19,11 @@ set "PICK="
 set /p "PICK=Enter 1, 2, or 3 [default 1]: "
 
 if "%PICK%"=="2" (
-  powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercreme-profile.ps1" -Tool auto -Mode maxfps -DurationSeconds 20 -Label cpu-maxfps-20s
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercream-profile.ps1" -Tool auto -Mode maxfps -DurationSeconds 20 -Label cpu-maxfps-20s
 ) else if "%PICK%"=="3" (
-  powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercreme-profile.ps1" -Tool tester -Mode maxfps -DurationSeconds 30 -Label cpu-maxfps-manual -SkipZip
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercream-profile.ps1" -Tool tester -Mode maxfps -DurationSeconds 30 -Label cpu-maxfps-manual -SkipZip
 ) else (
-  powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercreme-profile.ps1" -Tool auto -Mode maxfps -DurationSeconds 60 -Label cpu-maxfps-60s
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercream-profile.ps1" -Tool auto -Mode maxfps -DurationSeconds 60 -Label cpu-maxfps-60s
 )
 set "RC=%ERRORLEVEL%"
 echo.
@@ -31,6 +31,6 @@ pause
 exit /b %RC%
 
 :run_args
-powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercreme-profile.ps1" -Tool auto -Mode maxfps -Label cpu-maxfps %*
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\profile\buttercream-profile.ps1" -Tool auto -Mode maxfps -Label cpu-maxfps %*
 if errorlevel 1 pause
 exit /b %ERRORLEVEL%

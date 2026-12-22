@@ -6,7 +6,7 @@
       2. Tier 2 (Fat-LTO release) OR Tier 3 (2-stage LLVM PGO + ThinLTO-750 release; NO diag build for releases)
       3. Live Tour-Explosion benchmark + visual PNG capture + Baseline -> After delta table
       4. Clean git commit (if needed) + annotated semver git tag
-      5. Slim release packaging via $env:BUTTERCREAM_ROOT\Package-ButterCreme-Release.bat
+      5. Slim release packaging via $env:BUTTERCREAM_ROOT\Package-ButterCream-Release.bat
          (Buttercream-Win11.zip + ButterCreme-Launcher.zip + manifest.json + HANDOFF-DELTAS.md + RELEASE-NOTES.md)
       6. Push branch + tag to origin and publish GitHub Release via GitHub CLI (gh)
 
@@ -65,9 +65,9 @@ $ErrorActionPreference = "Stop"
 $swTotal = [System.Diagnostics.Stopwatch]::StartNew()
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $workspaceRoot = Split-Path -Parent $repoRoot
-$packagerBat = Join-Path $workspaceRoot "Package-ButterCreme-Release.bat"
+$packagerBat = Join-Path $workspaceRoot "Package-ButterCream-Release.bat"
 $pgoScript = Join-Path $repoRoot "scripts\build-pgo.ps1"
-$benchScript = Join-Path $repoRoot "scripts\bench\buttercreme-bench.ps1"
+$benchScript = Join-Path $repoRoot "scripts\bench\buttercream-bench.ps1"
 $deltaLedgerPath = Join-Path $BenchOutRoot "handoff_deltas.md"
 
 function Find-LatestBaselineRun([string]$OutRoot, [string]$ModeName, [string]$PreferredPreset) {
@@ -386,7 +386,7 @@ function Build-ReleaseNotesMarkdown(
     [void]$sb.AppendLine('## Quickest Way to Get Started')
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine(('1. Download **`ButterCreme-Launcher.zip`** from the [ButterCream Launcher Releases]({0}) page (or from the assets below).' -f $launcherLatestUrl))
-    [void]$sb.AppendLine('2. Extract it anywhere and run **`ButterCreme-FullNative-Launcher.bat`**.')
+    [void]$sb.AppendLine('2. Extract it anywhere and run **`ButterCream-Launcher.bat`** (or legacy `ButterCreme-Launcher.bat`).')
     [void]$sb.AppendLine(('3. Select **`{0}`** in the version picker and click **Install Normal Build**.' -f $ReleaseTag))
     [void]$sb.AppendLine('4. Point the launcher to your v1.0.2.1 game files, click **Download DLLs** if prompted, pick your preset (**Max FPS**, **Series X**, or **1440p -> 4K**), and hit **Launch**.')
     [void]$sb.AppendLine('')
@@ -487,10 +487,10 @@ try {
         }
         if (-not $SkipBench) {
             if ($Tier -eq 3) {
-                Write-Host "  3.  buttercreme-bench.ps1 -Tour explosion -Profile release -Mode maxfps (-BaselineDir) AND -Mode 1440p -CaptureWorld (-BaselineDir)"
+                Write-Host "  3.  buttercream-bench.ps1 -Tour explosion -Profile release -Mode maxfps (-BaselineDir) AND -Mode 1440p -CaptureWorld (-BaselineDir)"
             } else {
                 $secMode = if ($PrimaryMode -eq "1440p") { "maxfps" } else { "1440p" }
-                Write-Host "  3.  buttercreme-bench.ps1 -Tour explosion -Profile release -Mode $PrimaryMode -CaptureWorld (-BaselineDir) AND -Tour smoke -Mode $secMode"
+                Write-Host "  3.  buttercream-bench.ps1 -Tour explosion -Profile release -Mode $PrimaryMode -CaptureWorld (-BaselineDir) AND -Tour smoke -Mode $secMode"
             }
             Write-Host "  3b. Print Baseline -> After delta table and append to $deltaLedgerPath"
         }
@@ -690,7 +690,7 @@ try {
     }
 
     # [5/6] Slim Release Packaging (Buttercream-Win11.zip + Launcher + manifest.json + HANDOFF-DELTAS.md + RELEASE-NOTES.md)
-    $releaseDir = Join-Path $workspaceRoot "ButterCreme-Release-Packages\$Tag"
+    $releaseDir = Join-Path $workspaceRoot "ButterCream-Release-Packages\$Tag"
     $releaseNotesPath = Join-Path $releaseDir "RELEASE-NOTES.md"
     if (-not $SkipPackage) {
         if (-not (Test-Path -LiteralPath $packagerBat -PathType Leaf)) {

@@ -3,7 +3,7 @@
 ButterCream's benchmark director and in-process section linker now run on the
 vendored **VIper Framework v0.3.12** SDK (`third-party/viper/`,
 `https://github.com/viper-community/viper`, `GPL-3.0-or-later`). The legacy
-`Z-ROX` SDK dependency, `Play-ButterCreme-ZROX.cmd`, `LARP_ZROX`, and
+`Z-ROX` SDK dependency, `Play-ButterCream-ZROX.cmd`, `LARP_ZROX`, and
 `zrox_trainer.dll` loader have been removed.
 
 In accordance with **GPL-3.0 Section 7(b)**, this notice is preserved because

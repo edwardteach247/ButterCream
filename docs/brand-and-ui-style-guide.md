@@ -57,16 +57,16 @@ Default is **`buttercream`**. Always route new in-game colors through `larp_gpu:
 3. **Single Source of Truth for Colors (No Hardcoded Upstream Leftovers):**
    - In `ButterCream`, every overlay/banner/panel (`overlay.rs`, `overlay/perf.rs`, `overlay/painted/*`, `pipeline/make.rs`, `settings/look.rs`, `settings/menu.rs`) must read from the centralized `OverlayPalette` / `LookPalette` / ButterCream `paint.rs` tokens.
    - Changing any UI theme or env var (`LARP_OVERLAY_THEME`, `LARP_PANEL_*`) must have **0% shader-cache impact** (`manifest.rs` allowlist) and **0% gameplay FPS overhead** when overlays are hidden (`overlay::shown() == false` single atomic check).
-4. **Cupcake Mascot Emblem (`assets/buttercreme-cupcake.svg` & Vector Header Badges):**
+4. **Cupcake Mascot Emblem (`assets/buttercream-cupcake.svg` & Vector Header Badges):**
    - **Silhouette:** Circular Dark Espresso badge (`#120E0C → #261E19`) framed by a `#F4C97A → #F06E9C` gradient ring (pops cleanly on both GitHub Light and Dark themes), fluted cocoa-caramel wrapper cup (`#5C4334` / `#8C664C`), 3-tier swirled Whipped ButterCream frosting (`#F4C97A → #FFF5E4`), glossy Berry Frosting cherry on top (`#F06E9C → #C84B7A`), and tasteful pastel sprinkles (`#F06E9C`, `#F4C97A`, `#6EE7A8`, `#FFF5E4`).
    - **In-App Rendering:** Use zero-dependency vector/GDI drawing (`look.rs` `Canvas` in-game beside `BUTTERCREAM SETTINGS`; cached `Format32bppPArgb` GDI+ bitmap + `32×32` dynamic window icon in `launcher.ps1`) so release zips stay tiny and flicker-free.
 5. **GitHub `README.md` & Badge Conventions:**
-   - Top of `README.md` uses a centered `<p align="center">` Cupcake hero (`assets/buttercreme-cupcake.svg`) + centered `<h1>` + `for-the-badge` shields.io badges using `labelColor=1B1512` and brand fills `F4C97A`, `F06E9C`, `6EE7A8`.
+   - Top of `README.md` uses a centered `<p align="center">` Cupcake hero (`assets/buttercream-cupcake.svg`) + centered `<h1>` + `for-the-badge` shields.io badges using `labelColor=1B1512` and brand fills `F4C97A`, `F06E9C`, `6EE7A8`.
 6. **ButterCream Launcher UX Principles:**
    - **Flicker-free dark WinForms:** `Enable-DarkTitleBar`, `Set-DoubleBuffered`, `Invoke-LockedRedraw` (`WM_SETREDRAW`), and cached `Format32bppPArgb` decor bitmap.
    - **Scrollable Graphics Presets (Step 4):** Keep presets in progression order (`Max FPS` → `Balanced (1440p)` → `Standard Series S` → `Standard Series X` → `Max Settings (1440p → 4K)` → `Use In-Game Menu Selections`) inside a bordered `AutoScroll` container with working mouse-wheel forwarding and `ScrollControlIntoView`.
    - **Respect `"Use In-Game Menu Selections"` (`ingame`):** Never pass `--console` or graphics `LARP_*` env locks in `ingame` mode (and don't re-import `f10-sync.json` into env locks) so every F10 setting stays editable and persists across **F10 → System → Restart** and Launcher relaunches.
 7. **Safety Guardrails:**
-   - **Do NOT rename the raw Win32 game window title `"larp"`** without updating `scripts/bench/buttercreme-bench.ps1` and profiling scripts that match window title `"larp"`.
+   - **Do NOT rename the raw Win32 game window title `"larp"`** without updating `scripts/bench/buttercream-bench.ps1` and profiling scripts that match window title `"larp"`.
    - **Visual Verification:** Whenever modifying UI, overlays, SVG assets, or launcher layout, always capture PNG screenshots (via `-CaptureWorld`, `DrawToBitmap`, or SVG rasterization) and inspect them directly with `read_file` before committing.
    - **GPL-3.0 Attribution:** Credit upstream UI inspirations/ports (e.g., `skuza-oss/vodka` for `OverlayPalette` / `LARP_OVERLAY_THEME` / `Band::Slider`, `TrustNo1/Darner` for painted F10 layout foundation, `hawttawtyprincess/CNF-KittyGasm` for sleek F9 pill foundation) in commits, `CREDITS.md`, and `README.md`.

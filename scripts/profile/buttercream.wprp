@@ -1,27 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <WindowsPerformanceRecorder Version="1.0" Author="ButterCream" Copyright="GPL-3.0-or-later" Company="ButterCream">
   <Profiles>
-    <SystemCollector Id="SystemCollector_ButterCreme" Name="NT Kernel Logger">
+    <SystemCollector Id="SystemCollector_ButterCream" Name="NT Kernel Logger">
       <BufferSize Value="1024" />
       <Buffers Value="128" />
     </SystemCollector>
 
-    <SystemCollector Id="SystemCollector_ButterCremeLight" Name="NT Kernel Logger">
+    <SystemCollector Id="SystemCollector_ButterCreamLight" Name="NT Kernel Logger">
       <BufferSize Value="1024" />
       <Buffers Value="192" />
     </SystemCollector>
 
-    <EventCollector Id="EventCollector_ButterCreme_GPU" Name="ButterCreme GPU Collector">
+    <EventCollector Id="EventCollector_ButterCream_GPU" Name="ButterCream GPU Collector">
       <BufferSize Value="1024" />
       <Buffers Value="64" />
     </EventCollector>
 
-    <EventCollector Id="EventCollector_ButterCremeLight_GPU" Name="ButterCreme Light GPU Collector">
+    <EventCollector Id="EventCollector_ButterCreamLight_GPU" Name="ButterCream Light GPU Collector">
       <BufferSize Value="1024" />
       <Buffers Value="64" />
     </EventCollector>
 
-    <SystemProvider Id="SystemProvider_ButterCreme">
+    <SystemProvider Id="SystemProvider_ButterCream">
       <Keywords>
         <Keyword Value="CpuConfig" />
         <Keyword Value="CSwitch" />
@@ -42,7 +42,7 @@
       </Stacks>
     </SystemProvider>
 
-    <SystemProvider Id="SystemProvider_ButterCremeLight">
+    <SystemProvider Id="SystemProvider_ButterCreamLight">
       <Keywords>
         <Keyword Value="CpuConfig" />
         <Keyword Value="CSwitch" />
@@ -71,12 +71,12 @@
     </EventProvider>
     <EventProvider Id="EventProvider_DwmCore" Name="9e9bba3c-2e38-40cb-99f4-9e8281425164" Level="5" />
 
-    <Profile Id="ButterCreme.Verbose.File" Name="ButterCreme" Description="CPU SampledProfile + CSwitch/ReadyThread + D3D12/DXGI/DxgKrnl GPU Queue ETW Profile" LoggingMode="File" DetailLevel="Verbose">
+    <Profile Id="ButterCream.Verbose.File" Name="ButterCream" Description="CPU SampledProfile + CSwitch/ReadyThread + D3D12/DXGI/DxgKrnl GPU Queue ETW Profile" LoggingMode="File" DetailLevel="Verbose">
       <Collectors>
-        <SystemCollectorId Value="SystemCollector_ButterCreme">
-          <SystemProviderId Value="SystemProvider_ButterCreme" />
+        <SystemCollectorId Value="SystemCollector_ButterCream">
+          <SystemProviderId Value="SystemProvider_ButterCream" />
         </SystemCollectorId>
-        <EventCollectorId Value="EventCollector_ButterCreme_GPU">
+        <EventCollectorId Value="EventCollector_ButterCream_GPU">
           <EventProviders>
             <EventProviderId Value="EventProvider_DxgKrnl" />
             <EventProviderId Value="EventProvider_DXGI" />
@@ -88,12 +88,12 @@
       </Collectors>
     </Profile>
 
-    <Profile Id="ButterCremeLight.Light.Memory" Name="ButterCremeLight" Description="Compact bounded-RAM CPU SampledProfile (stacks) + PresentMon DXGI/DxgKrnl/DWM ETW Profile (~256 MB max)" LoggingMode="Memory" DetailLevel="Light">
+    <Profile Id="ButterCreamLight.Light.Memory" Name="ButterCreamLight" Description="Compact bounded-RAM CPU SampledProfile (stacks) + PresentMon DXGI/DxgKrnl/DWM ETW Profile (~256 MB max)" LoggingMode="Memory" DetailLevel="Light">
       <Collectors>
-        <SystemCollectorId Value="SystemCollector_ButterCremeLight">
-          <SystemProviderId Value="SystemProvider_ButterCremeLight" />
+        <SystemCollectorId Value="SystemCollector_ButterCreamLight">
+          <SystemProviderId Value="SystemProvider_ButterCreamLight" />
         </SystemCollectorId>
-        <EventCollectorId Value="EventCollector_ButterCremeLight_GPU">
+        <EventCollectorId Value="EventCollector_ButterCreamLight_GPU">
           <EventProviders>
             <EventProviderId Value="EventProvider_DxgKrnl" />
             <EventProviderId Value="EventProvider_DXGI" />

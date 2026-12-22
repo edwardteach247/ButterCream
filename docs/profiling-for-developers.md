@@ -9,15 +9,15 @@
 | What Question Are You Trying to Answer? | Best Tool | Admin? | Exact Command |
 |---|---|---|---|
 | **0. Quick sanity check: am I GPU-bound, CPU-title-bound, CPU-larp-bound, or pacing-bound?** | **Built-in `F11` Capture** (`larp-hle/src/profile.rs`) | No | Launch any `release` / `fast-rel` build, press **`F11`** (or `Shift+F11`) in-world for 10 s → writes `profile-<ts>.md` + `.csv` with per-thread `QueryThreadCycleTime` & GPU busy % verdict. |
-| **1. Which module & function burns CPU across Guest RAGE (`larp-image`), `larp.exe`, `D3D12Core`, `nvwgf2umx`, and Windows kernel — PLUS WDDM GPU scheduling & offline PresentMon?** | **Windows ETW (`wpr -start CPU -start GPU` + `xperf` + `WPA` / `GPUView` / `PerfView`)** | **Yes** | `.\scripts\profile\buttercreme-profile.ps1 -Tool etw -Profile fast-rel -Mode ultrahighfps -Tour explosion -Label cpu-etw` → auto-generates PID-filtered `profile_summary.md` + `presentmon.csv`; open `trace.etl` in `wpa.exe`, `GPUView.exe`, or `PerfView.exe`. |
-| **2. Why is a thread stalling / waiting on a mutex, condvar, or frame fence (microsecond timeline across CPU threads + GPU `CardRow` queues)?** | **Tracy 0.14.1 (`larp-tracy`)** | No | `.\scripts\profile\buttercreme-profile.ps1 -Tool tracy -Mode ultrahighfps -Tour explosion -Label timeline` (add `-TracyFine` for per-draw `draw: bind` breakdown). |
-| **3. Why is a hot function slow per-instruction? (L1/L2/L3 cache misses, IPC/CPI, branch mispredicts, RFO lock-line bouncing, iTLB misses on Ryzen Zen 4)** | **AMD uProf 6.0 (`AMDuProfCLI.exe`)** | **Yes** | `.\scripts\profile\buttercreme-profile.ps1 -Tool uprof -UProfConfig assess -Profile release -Mode ultrahighfps -Label zen4-pmc` (configs: `assess`, `assess_ext`, `cpi`, `pipeline_util`, `data_access`, `inst_access`, `branch`, `hotspots`, `tbp`). |
-| **4. What are my REAL OS/WDDM/DWM frame times, display flip pacing, `PresentMode` (Independent Flip vs Composed), `CPUBusy` vs `CPUWait`, `GPUBusy` vs `DisplayLatency`?** | **Intel PresentMon v2.6.1** | Yes *(live)* / **No** *(offline `.etl`)* | Live: `.\scripts\profile\buttercreme-profile.ps1 -Tool presentmon -Profile release -Mode maxfps -Tour explosion -Label pacing` • Offline on any ETW trace: automatically run by `-Tool etw`, or `PresentMon.exe --etl_file trace.etl --process_name larp.exe --v2_metrics --output_file pm.csv`. |
-| **5. What are the top GPU passes/shaders, GPU idle gaps (`between lists`), `drawstat` descriptor/lock counters, and `slow_call` hitch culprits?** | **Built-in `CardTimes` (`diag-fast` / `diag`)** | No | `.\scripts\profile\buttercreme-profile.ps1 -Tool cardtimes -Profile diag-fast -Mode 1440p -Tour explosion -Label gpu-passes` *(Never use `diag` to judge Release CPU FPS ceilings!)* |
-| **6. Hardware GPU utilization, SM Active %, SM Issue %, Async Compute %, WDDM VRAM paging & context switches (injection-free NVIDIA)?** | **NVIDIA Nsight Systems (`nsys`)** | **Yes** *(Admin ready)* | `.\scripts\profile\buttercreme-profile.ps1 -Tool nsys -Profile release -Mode maxfps -Tour explosion -DurationSeconds 12 -Label nsys-hw` *(Uses `--trace=wddm --cpuctxsw=process-tree --gpu-metrics-devices=all`; NEVER pass `--trace=dx12`! Keep `-DurationSeconds 6..15` so `.qdstrm` conversion finishes cleanly.)* |
-| **7. WHY is GPU `SM Issue` low (warp stall reasons: barrier wait vs scoreboard vs register spill vs RT core utilization) on NVIDIA?** | **NVIDIA Nsight Graphics 2026.4 (`ngfx` / `ngfx-ui` / `ngfx-mcp.exe`) — GPU Trace Profiler** | No | Unattended CLI: `.\scripts\profile\buttercreme-profile.ps1 -Tool ngfx -Profile release -Mode 1440p -DelaySeconds 55 -Label ngfx-1440p` • Hotkey CLI (`F11` in-world): `-NgfxHotkey` • Interactive GUI fallback: `-NgfxUi` *(sets `LARP_PIX_MARKERS=1`; also opens Aftermath `.nv-gpudmp` dumps).* |
-| **8. Inspect exact D3D12 Enhanced Barriers, command-list execution order, descriptor heaps, resource aliasing (`poolheap`), and CPU↔GPU timing without DLL crash?** | **Microsoft PIX (`pixtool` / `WinPix`)** | No | Timing capture: `.\scripts\profile\buttercreme-profile.ps1 -Tool pix -PixCapture timing -Profile release -Mode 1440p` • GPU frame capture: `-PixCapture gpu` (auto-sets `LARP_PIX=1` + `LARP_PIX_MARKERS=1`). |
-| **9. Debug visual corruption, black pixels, broken RT/normals, or verify zero visual regression after a shader/barrier/aliasing edit?** | **RenderDoc 1.47 + Built-in `LARP_CAPTURE`** | No | `.\scripts\profile\buttercreme-profile.ps1 -Tool renderdoc -Profile fast-rel -Mode 1440p` (press `F12` in-world → inspect `.rdc` pixel history in `qrenderdoc.exe`), or fast PNGs via `LARP_CAPTURE` (run separately from perf benchmarks!). |
+| **1. Which module & function burns CPU across Guest RAGE (`larp-image`), `larp.exe`, `D3D12Core`, `nvwgf2umx`, and Windows kernel — PLUS WDDM GPU scheduling & offline PresentMon?** | **Windows ETW (`wpr -start CPU -start GPU` + `xperf` + `WPA` / `GPUView` / `PerfView`)** | **Yes** | `.\scripts\profile\buttercream-profile.ps1 -Tool etw -Profile fast-rel -Mode ultrahighfps -Tour explosion -Label cpu-etw` → auto-generates PID-filtered `profile_summary.md` + `presentmon.csv`; open `trace.etl` in `wpa.exe`, `GPUView.exe`, or `PerfView.exe`. |
+| **2. Why is a thread stalling / waiting on a mutex, condvar, or frame fence (microsecond timeline across CPU threads + GPU `CardRow` queues)?** | **Tracy 0.14.1 (`larp-tracy`)** | No | `.\scripts\profile\buttercream-profile.ps1 -Tool tracy -Mode ultrahighfps -Tour explosion -Label timeline` (add `-TracyFine` for per-draw `draw: bind` breakdown). |
+| **3. Why is a hot function slow per-instruction? (L1/L2/L3 cache misses, IPC/CPI, branch mispredicts, RFO lock-line bouncing, iTLB misses on Ryzen Zen 4)** | **AMD uProf 6.0 (`AMDuProfCLI.exe`)** | **Yes** | `.\scripts\profile\buttercream-profile.ps1 -Tool uprof -UProfConfig assess -Profile release -Mode ultrahighfps -Label zen4-pmc` (configs: `assess`, `assess_ext`, `cpi`, `pipeline_util`, `data_access`, `inst_access`, `branch`, `hotspots`, `tbp`). |
+| **4. What are my REAL OS/WDDM/DWM frame times, display flip pacing, `PresentMode` (Independent Flip vs Composed), `CPUBusy` vs `CPUWait`, `GPUBusy` vs `DisplayLatency`?** | **Intel PresentMon v2.6.1** | Yes *(live)* / **No** *(offline `.etl`)* | Live: `.\scripts\profile\buttercream-profile.ps1 -Tool presentmon -Profile release -Mode maxfps -Tour explosion -Label pacing` • Offline on any ETW trace: automatically run by `-Tool etw`, or `PresentMon.exe --etl_file trace.etl --process_name larp.exe --v2_metrics --output_file pm.csv`. |
+| **5. What are the top GPU passes/shaders, GPU idle gaps (`between lists`), `drawstat` descriptor/lock counters, and `slow_call` hitch culprits?** | **Built-in `CardTimes` (`diag-fast` / `diag`)** | No | `.\scripts\profile\buttercream-profile.ps1 -Tool cardtimes -Profile diag-fast -Mode 1440p -Tour explosion -Label gpu-passes` *(Never use `diag` to judge Release CPU FPS ceilings!)* |
+| **6. Hardware GPU utilization, SM Active %, SM Issue %, Async Compute %, WDDM VRAM paging & context switches (injection-free NVIDIA)?** | **NVIDIA Nsight Systems (`nsys`)** | **Yes** *(Admin ready)* | `.\scripts\profile\buttercream-profile.ps1 -Tool nsys -Profile release -Mode maxfps -Tour explosion -DurationSeconds 12 -Label nsys-hw` *(Uses `--trace=wddm --cpuctxsw=process-tree --gpu-metrics-devices=all`; NEVER pass `--trace=dx12`! Keep `-DurationSeconds 6..15` so `.qdstrm` conversion finishes cleanly.)* |
+| **7. WHY is GPU `SM Issue` low (warp stall reasons: barrier wait vs scoreboard vs register spill vs RT core utilization) on NVIDIA?** | **NVIDIA Nsight Graphics 2026.4 (`ngfx` / `ngfx-ui` / `ngfx-mcp.exe`) — GPU Trace Profiler** | No | Unattended CLI: `.\scripts\profile\buttercream-profile.ps1 -Tool ngfx -Profile release -Mode 1440p -DelaySeconds 55 -Label ngfx-1440p` • Hotkey CLI (`F11` in-world): `-NgfxHotkey` • Interactive GUI fallback: `-NgfxUi` *(sets `LARP_PIX_MARKERS=1`; also opens Aftermath `.nv-gpudmp` dumps).* |
+| **8. Inspect exact D3D12 Enhanced Barriers, command-list execution order, descriptor heaps, resource aliasing (`poolheap`), and CPU↔GPU timing without DLL crash?** | **Microsoft PIX (`pixtool` / `WinPix`)** | No | Timing capture: `.\scripts\profile\buttercream-profile.ps1 -Tool pix -PixCapture timing -Profile release -Mode 1440p` • GPU frame capture: `-PixCapture gpu` (auto-sets `LARP_PIX=1` + `LARP_PIX_MARKERS=1`). |
+| **9. Debug visual corruption, black pixels, broken RT/normals, or verify zero visual regression after a shader/barrier/aliasing edit?** | **RenderDoc 1.47 + Built-in `LARP_CAPTURE`** | No | `.\scripts\profile\buttercream-profile.ps1 -Tool renderdoc -Profile fast-rel -Mode 1440p` (press `F12` in-world → inspect `.rdc` pixel history in `qrenderdoc.exe`), or fast PNGs via `LARP_CAPTURE` (run separately from perf benchmarks!). |
 | **10. Deep compute shader roofline (register spills, shared memory bank conflicts, memory throughput) or GPU TDR crash dump?** | **Nsight Compute (`ncu`)** & **Nsight Aftermath** | Varies | `ncu` for individual compute kernels; set `LARP_AFTERMATH=<dir>` (+ `LARP_D3D12_DRED=1`) for GPU fault dumps. |
 | **11. AMD GPU equivalent (wavefront occupancy, barriers, VRAM residency/aliasing, DXR BVH SAH, offline RDNA ISA)?** | **AMD RDTS (`RGP` / `RMV` / `RRA` / `RGA`)** | No | Start `RadeonDeveloperPanel`, launch `larp.exe`, press `Ctrl+Shift+C` in-world for `.rgp` / `.rmv` / `.rra`; run `rga.exe` on translated DXIL. |
 
@@ -28,7 +28,7 @@
 Run once per session to see every installed vs. missing tool:
 
 ```powershell
-.\scripts\profile\buttercreme-profile.ps1 -Tool inventory
+.\scripts\profile\buttercream-profile.ps1 -Tool inventory
 ```
 
 > **Admin Terminals Enabled:** Agent and developer terminals on this workstation run **elevated (Administrator)** (`Elevated (Admin) : True` in `-Tool inventory`), unlocking **ETW (`-Tool etw`)**, live **PresentMon (`-Tool presentmon`)**, **AMD uProf (`-Tool uprof`)**, and **injection-free Nsight Systems (`-Tool nsys`)**. Do **not** skip Admin profilers when they are the right tool for the bottleneck.
@@ -110,8 +110,8 @@ All three NVIDIA Nsight tools (`nsys`, `ngfx`, `ncu`) are installed on this work
 ### A. Nsight Systems (`nsys` — Admin Required, Automated)
 1. **Automated command (Admin terminal):**
    ```powershell
-   cd "<WORKSPACE>\ButterCreme-FullNative"
-   .\scripts\profile\buttercreme-profile.ps1 -Tool nsys -Profile release -Mode maxfps -DelaySeconds 55 -DurationSeconds 12 -Label maxfps-nsys
+   cd "<WORKSPACE>\ButterCream"
+   .\scripts\profile\buttercream-profile.ps1 -Tool nsys -Profile release -Mode maxfps -DelaySeconds 55 -DurationSeconds 12 -Label maxfps-nsys
    ```
    - Runs **injection-free** (`--trace=wddm --sample=process-tree --cpuctxsw=process-tree --gpu-metrics-devices=all --gpu-metrics-frequency=1000`), exports `trace.sqlite`, and runs `analyze_profile.py --nsys-sqlite` to produce `profile_summary.md`.
    - **NEVER pass `--trace=dx12`** (user-mode D3D12 injection crashes `larp.exe` at startup with `0xC0000005`).
@@ -123,13 +123,13 @@ All three NVIDIA Nsight tools (`nsys`, `ngfx`, `ncu`) are installed on this work
 ### B. Nsight Graphics (`ngfx` GPU Trace Profiler — Automated CLI + GUI Fallback)
 1. **Automated Unattended CLI (1-frame capture after delay):**
    ```powershell
-   cd "<WORKSPACE>\ButterCreme-FullNative"
-   .\scripts\profile\buttercreme-profile.ps1 -Tool ngfx -Profile release -Mode 1440p -DelaySeconds 55 -Label gpu-ngfx
+   cd "<WORKSPACE>\ButterCream"
+   .\scripts\profile\buttercream-profile.ps1 -Tool ngfx -Profile release -Mode 1440p -DelaySeconds 55 -Label gpu-ngfx
    ```
    - Launches `ngfx.exe --activity "GPU Trace Profiler"` with `LARP_PIX_MARKERS=1`, `--limit-to-frames 1`, `--set-gpu-clocks unaltered`, `--disable-collect-shader-pipelines`, and `--auto-export`.
 2. **Semi-Automated Hotkey CLI (best for targeting a specific scene/explosion):**
    ```powershell
-   .\scripts\profile\buttercreme-profile.ps1 -Tool ngfx -Profile release -Mode 1440p -NgfxHotkey -Label gpu-ngfx
+   .\scripts\profile\buttercream-profile.ps1 -Tool ngfx -Profile release -Mode 1440p -NgfxHotkey -Label gpu-ngfx
    ```
    - Navigate to the exact hotspot (e.g. Downtown Vice City chaos) and press **`F11`** in-world to trigger the trace.
 3. **Shader-Sample / Timeout Tuning (when invoking `ngfx.exe` directly):**
@@ -137,10 +137,10 @@ All three NVIDIA Nsight tools (`nsys`, `ngfx`, `ncu`) are installed on this work
    - Query captured traces programmatically with `C:\Program Files\NVIDIA Corporation\Nsight Graphics 2026.4.1\host\windows-desktop-nomad-x64\ngfx-mcp.exe`.
 4. **Interactive GUI Fallback (if unattended CLI drops frames or leaves empty logs):**
    ```powershell
-   .\scripts\profile\buttercreme-profile.ps1 -Tool ngfx -Profile release -Mode 1440p -NgfxUi
+   .\scripts\profile\buttercream-profile.ps1 -Tool ngfx -Profile release -Mode 1440p -NgfxUi
    ```
    - Launches `ngfx-ui.exe` with `LARP_PIX_MARKERS=1` and prints the exact `Target exe`, `Work dir`, and `Args`.
    - Select **GPU Trace Profiler** (or **Graphics Capture** for frame debugging), launch `larp.exe`, enter the target scene in-world, and press **`F11`** to capture 1 frame. (`ngfx-ui.exe` also opens Nsight Aftermath `.nv-gpudmp` dumps captured with `LARP_AFTERMATH=<dir>` + `LARP_D3D12_DRED=1`.)
 
 ### C. Nsight Compute (`ncu` — Targeted Single-Kernel Roofline)
-- When `ngfx` GPU Trace shows a single translated compute shader dominating frame time (e.g. register spills, bank conflicts, memory throughput), profile that kernel offline/targeted with `C:\Program Files\NVIDIA Corporation\Nsight Compute 2026.2.1\target\windows-desktop-win7-x64\ncu.exe` (not part of `buttercreme-profile.ps1`).
+- When `ngfx` GPU Trace shows a single translated compute shader dominating frame time (e.g. register spills, bank conflicts, memory throughput), profile that kernel offline/targeted with `C:\Program Files\NVIDIA Corporation\Nsight Compute 2026.2.1\target\windows-desktop-win7-x64\ncu.exe` (not part of `buttercream-profile.ps1`).

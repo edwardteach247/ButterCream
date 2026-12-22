@@ -31,7 +31,7 @@ Best when a developer asks for a **deep CPU hotspot, lock-contention, or severe 
 When the game closes, `Collect-Perf-Trace.cmd` automatically redacts your Windows username (`C:\Users\<USER>\...`) and creates **one single `.zip` file**:
 
 ```text
-runs\profiles\ButterCreme-PerfTrace-<YYYYMMDD-HHMMSS>-<mode>.zip
+runs\profiles\ButterCream-PerfTrace-<YYYYMMDD-HHMMSS>-<mode>.zip
 ```
 
 **Send that single `.zip` file** (plus a 1-sentence note describing what you were doing when the stutter/FPS drop happened — e.g. *"driving boat near mangroves at 1440p"* or *"walking in counselor room"*).
@@ -52,7 +52,7 @@ runs\profiles\ButterCreme-PerfTrace-<YYYYMMDD-HHMMSS>-<mode>.zip
 ### If Reporting a Visual Bug Instead (Bad Colors, Flickering, Artifacts)
 Also attach:
 - **1–2 screenshots** (with the `F9` overlay visible so we can see resolution, upscaler, VRAM, and whether `alias pool, shared` is active).
-- Tell us **which `.cmd` launcher** you used (`Play-ButterCream.cmd`, `Play-ButterCreme-MaxFPS.cmd`, `series-x.cmd`, etc.) and your GPU model.
+- Tell us **which `.cmd` launcher** you used (`Play-ButterCream.cmd`, `Play-ButterCream-MaxFPS.cmd`, `series-x.cmd`, etc.) and your GPU model.
 
 ---
 
@@ -65,7 +65,7 @@ If a developer asks for vendor-specific GPU hardware traces on your hardware:
   - **RMV (`.rmv`)**: Same panel, captures VRAM/heap aliasing and fragmentation. Send the `.rmv` file.
   - **RRA (`.rra`)**: Captures DXR ray-tracing BVH/TLAS/BLAS costs. Send the `.rra` file.
 - **Tracy CPU+GPU Timeline (Cross-Vendor, No Admin)**:
-  - If given a `tracy` build of `larp.exe` + `tracy-capture.exe` (v0.14.1), run `Profile-ButterCreme-Tracy.cmd` and send the resulting `.tracy` file.
+  - If given a `tracy` build of `larp.exe` + `tracy-capture.exe` (v0.14.1), run `Profile-ButterCream-Tracy.cmd` and send the resulting `.tracy` file.
 - **Microsoft PIX (`.wpix`) / RenderDoc (`.rdc`)**:
   - Only needed when debugging a specific D3D12 barrier or broken render target on a single frame.
 
@@ -80,7 +80,7 @@ Extract the tester's zip to `<dir>` and run:
 python .\scripts\profile\analyze_profile.py --title "Tester <name>" --cardtimes-log "<dir>\stderr.log" --out "<dir>\profile_summary.md"
 
 # 2. If trace.etl is present (Admin run), symbolicate against the matching release larp.pdb:
-$env:_NT_SYMBOL_PATH = "<WORKSPACE>\ButterCreme\target\release;srv*C:\Symbols*https://msdl.microsoft.com/download/symbols"
+$env:_NT_SYMBOL_PATH = "<WORKSPACE>\ButterCream\target\release;srv*C:\Symbols*https://msdl.microsoft.com/download/symbols"
 & "C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\xperf.exe" -i "<dir>\trace.etl" -symbols -o "<dir>\etw_cpu.txt" -a profile -detail
 python .\scripts\profile\analyze_profile.py --title "Tester <name> ETW" --xperf-txt "<dir>\etw_cpu.txt" --cardtimes-log "<dir>\stderr.log" --out "<dir>\profile_summary.md"
 ```
