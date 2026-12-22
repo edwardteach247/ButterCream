@@ -14,6 +14,21 @@ use std::sync::OnceLock;
 /// 12-bit context-slot mask `0x1475E7EB8 = 0x0FFF` (`0..=11`, `title+0x247116e`),
 /// so `10` recording workers + `1` render thread = `11 <= 12` (1 spare slot).
 pub const MAX_RECORDING_THREADS: usize = 10;
+static LIFTED_MAX_RECORDING_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Raises the effective `Pool::Recording` ceiling after `poolfix::pre_subrender_recorder_lift`
+/// has relocated the 8 static 12-slot BSS arrays and patched `0x14247116E` (`V7-E6b`).
+pub fn set_max_recording_threads(cap: usize) {
+    let clamped = cap.clamp(MAX_RECORDING_THREADS, 15);
+    LIFTED_MAX_RECORDING_THREADS.store(clamped, std::sync::atomic::Ordering::Release);
+}
+
+/// Active `Pool::Recording` ceiling (`10` by default; `11..=15` after verified lift).
+pub fn max_recording_threads() -> usize {
+    LIFTED_MAX_RECORDING_THREADS
+        .load(std::sync::atomic::Ordering::Acquire)
+        .max(MAX_RECORDING_THREADS)
+}
 
 /// Queries mimalloc's lock-free segment map (`mi_is_in_heap_region`) when the
 /// `mimalloc` feature is enabled (`W12A-7`), keeping `libmimalloc-sys` anchored
@@ -499,13 +514,14 @@ fn recording_threads_for(fast_logical: usize) -> usize {
     // retail `1.0.2.1` initializes a second 16-bit context-slot mask
     // `0x1475E7EB8 = 0x0FFF` (12 slots `0..=11`, `title+0x247116e`), so
     // `10` workers + `1` render thread = `11 <= 12` (1 spare slot).
+    let max_rec = max_recording_threads();
     match fast_logical {
         0..=11 => 5,
         12..=15 => 6,
         16..=23 => 8,
-        _ => MAX_RECORDING_THREADS,
+        _ => max_rec,
     }
-    .min(MAX_RECORDING_THREADS)
+    .min(max_rec)
 }
 
 impl Budget {

@@ -410,6 +410,9 @@ pub fn run(
     } else if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
         tracing::warn!("parachute mission guard unavailable for this title image");
     }
+    // Prevent Windows D3DSCache.dll from NTFS-compressing newly written shader
+    // cache files in this process (`W15A-1`, 95-butucas-build f053dc1).
+    larp_hle::driver_store::keep_plain();
     // Clear any display keep-awake request on exit or early error return (`W12E-4b`).
     let _display_awake_guard = crate::display_awake::ExitGuard::new();
     let crash_log = temp.with_file_name("crashes.log");
@@ -430,7 +433,9 @@ pub fn run(
     // then install longest-first recording order right after (P2: LARP_RECORD_ORDER).
     crate::subrender_order::check(image.base());
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
-    crate::poolfix::pre_subrender_recorder_lift(&hash, image.base());
+    if let Some(cap) = crate::poolfix::pre_subrender_recorder_lift(&hash, image.base()) {
+        larp_hle::cpus::set_max_recording_threads(cap);
+    }
     let subrender_threads =
         crate::subrender::recording_threads(&hash, image.base()).map_err(anyhow::Error::msg)?;
     larp_hle::spin_floor::set_recorders(subrender_threads as u32, true);

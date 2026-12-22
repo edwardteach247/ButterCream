@@ -662,7 +662,7 @@ const CTX_MASK16_SITES: [SigSite; 4] = [
     },
     SigSite {
         name: "ctx_mask16_free_lock_or",
-        rva: 0x247_51CE,
+        rva: 0x247_51D0,
         bytes: &[0x66, 0xF0, 0x09, 0x05, 0xE0, 0x2C, 0x17, 0x05],
     },
     SigSite {

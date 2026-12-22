@@ -86,6 +86,7 @@ pub use larp_gpu::queue::ahead;
 pub use larp_gpu::cardmem;
 pub use larp_gpu::cardzones;
 pub use larp_gpu::cpus;
+pub use larp_gpu::driver_store;
 pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::ffx;

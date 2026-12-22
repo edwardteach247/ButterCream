@@ -144,13 +144,12 @@ fn wait_until(
     if end < deadline {
         end = now();
         while end < deadline {
-            let left = deadline - end;
-            if left > YIELD_LEAD {
-                std::thread::yield_now();
-            } else {
-                for _ in 0..16 {
-                    std::hint::spin_loop();
-                }
+            // W15C-6 (`09-darner`): avoid `yield_now()` inside the final 400 us
+            // high-resolution spin tail so Windows never forfeits a full timeslice
+            // right before the frame deadline.
+            let _ = YIELD_LEAD;
+            for _ in 0..16 {
+                std::hint::spin_loop();
             }
             end = now();
         }

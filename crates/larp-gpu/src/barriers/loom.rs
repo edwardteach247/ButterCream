@@ -36,16 +36,12 @@ fn env_on_by_default(name: &str) -> bool {
     })
 }
 
-fn env_opt_in(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-    })
-}
-
-/// `LARP_COMPUTE_CHAIN=1` (opt-in; `LARP_COMPUTE_CHAIN_TEX` includes the chain).
+/// `LARP_COMPUTE_CHAIN` (Wave 3 promoted default-ON with `=0`/`off`/`false`/`no`
+/// burn-in kill-switch; Stage 1 CardTimes `-2.40 ms` gfx / `-0.37 ms` cmp /
+/// `-41` barrier stretches/f + visual-guard `ab` `-Hudless` 0 FAIL).
 fn compute_chain() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_opt_in("LARP_COMPUTE_CHAIN"))
+    *ON.get_or_init(|| env_on_by_default("LARP_COMPUTE_CHAIN"))
 }
 
 /// `LARP_COMPUTE_CHAIN_TEX` (Loom C32/C33 + Mangrove `Chain::covers_access`, default ON).

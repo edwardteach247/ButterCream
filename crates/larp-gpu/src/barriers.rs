@@ -4207,6 +4207,14 @@ impl Global {
         if after == ACCESS_COMMON {
             return (before & ALL_TEXTURE_ACCESS) & !LAYOUTS[0] == 0;
         }
+        // W15A-7 (`46-ravana 6b505a4c`): D3D12 rejects a global barrier whose
+        // `AccessBefore` includes `DEPTH_STENCIL_WRITE` when paired with any
+        // access outside `DEPTH_STENCIL_WRITE | DEPTH_STENCIL_READ`.
+        if (before & ACCESS_DEPTH_STENCIL_WRITE) != 0
+            && ((before | after) & !(ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ)) != 0
+        {
+            return false;
+        }
         let textures = (before | after) & ALL_TEXTURE_ACCESS;
         if textures == 0 {
             return true;
@@ -12342,6 +12350,14 @@ mod scoped_copy_tests {
         assert!(!mk(sh, [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS]).global_takes());
         assert!(!mk(sh, [ACCESS_SHADER_RESOURCE, ACCESS_NO_ACCESS]).global_takes());
         assert!(!mk(sh, [ACCESS_NO_ACCESS | ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS]).global_takes());
+
+        // W15A-7 (`46-ravana 6b505a4c`): `DEPTH_STENCIL_WRITE` before-access in a
+        // global barrier is accepted only alongside `DEPTH_STENCIL_WRITE|READ`.
+        assert!(mk(sh, [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_READ]).global_takes());
+        assert!(mk(sh, [ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ, ACCESS_DEPTH_STENCIL_WRITE]).global_takes());
+        assert!(!mk(sh, [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_CONSTANT_BUFFER]).global_takes());
+        assert!(!mk(sh, [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE]).global_takes());
+        assert!(!mk(sh, [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON]).global_takes());
 
         // `merge_access` never ORs `ACCESS_NO_ACCESS` with other bits (D3D12 id=1332).
         assert_eq!(merge_access(ACCESS_NO_ACCESS, ACCESS_NO_ACCESS), ACCESS_NO_ACCESS);
