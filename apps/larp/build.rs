@@ -785,12 +785,20 @@ fn replacements() {
         "battlemage/indirection/heap-2097152",
         "shadow-history",
         "shadow-history/heap-2097152",
+        "shadow-history/indirection",
+        "shadow-history/indirection/heap-2097152",
         "shadow-history-strong",
         "shadow-history-strong/heap-2097152",
+        "shadow-history-strong/indirection",
+        "shadow-history-strong/indirection/heap-2097152",
         "noise-shuffle",
         "noise-shuffle/heap-2097152",
+        "noise-shuffle/indirection",
+        "noise-shuffle/indirection/heap-2097152",
         "tile64",
         "tile64/heap-2097152",
+        "tile64/indirection",
+        "tile64/indirection/heap-2097152",
     ] {
         let dir = if rel.is_empty() { out.clone() } else { out.join(rel) };
         expected_by_dir.insert(dir, std::collections::HashSet::new());
@@ -802,9 +810,13 @@ fn replacements() {
     const RT_MISS_INDIRECTION_DEFINES: &[&str] = &["LARP_RT_MISS=1", "LARP_INDIRECTION_TABLE=1"];
     const INTEL_INDIRECTION_DEFINES: &[&str] = &["LARP_COMMITTED_GUARD", "LARP_INDIRECTION_TABLE=1"];
     const SHADOW_HIST_1: &[&str] = &["LARP_SHADOW_HISTORY=1"];
+    const SHADOW_HIST_1_IND: &[&str] = &["LARP_SHADOW_HISTORY=1", "LARP_INDIRECTION_TABLE=1"];
     const SHADOW_HIST_2: &[&str] = &["LARP_SHADOW_HISTORY=2"];
+    const SHADOW_HIST_2_IND: &[&str] = &["LARP_SHADOW_HISTORY=2", "LARP_INDIRECTION_TABLE=1"];
     const NOISE_SHUFFLE_DEF: &[&str] = &["LARP_NOISE_SHUFFLE=1"];
+    const NOISE_SHUFFLE_IND: &[&str] = &["LARP_NOISE_SHUFFLE=1", "LARP_INDIRECTION_TABLE=1"];
     const TILE_64_DEF: &[&str] = &["LARP_TILE_64=1"];
+    const TILE_64_IND: &[&str] = &["LARP_TILE_64=1", "LARP_INDIRECTION_TABLE=1"];
 
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -986,6 +998,26 @@ fn replacements() {
                 CompilerTier::Default,
                 SHADOW_HIST_2,
             );
+            if uses_indirection {
+                queue_file(
+                    path,
+                    from,
+                    out.join("shadow-history").join("indirection"),
+                    &file_name,
+                    profile,
+                    CompilerTier::Default,
+                    SHADOW_HIST_1_IND,
+                );
+                queue_file(
+                    path,
+                    from,
+                    out.join("shadow-history-strong").join("indirection"),
+                    &file_name,
+                    profile,
+                    CompilerTier::Default,
+                    SHADOW_HIST_2_IND,
+                );
+            }
         }
         if source.contains("LARP_NOISE_AT(") {
             queue_file(
@@ -997,9 +1029,31 @@ fn replacements() {
                 CompilerTier::Default,
                 NOISE_SHUFFLE_DEF,
             );
+            if uses_indirection {
+                queue_file(
+                    path,
+                    from,
+                    out.join("noise-shuffle").join("indirection"),
+                    &file_name,
+                    profile,
+                    CompilerTier::Default,
+                    NOISE_SHUFFLE_IND,
+                );
+            }
         }
         if source.contains("#include \"tile_wave.hlsli\"") {
             queue_file(path, from, out.join("tile64"), &file_name, profile, CompilerTier::Default, TILE_64_DEF);
+            if uses_indirection {
+                queue_file(
+                    path,
+                    from,
+                    out.join("tile64").join("indirection"),
+                    &file_name,
+                    profile,
+                    CompilerTier::Default,
+                    TILE_64_IND,
+                );
+            }
         }
         // P7: optional SM 6.10 dual-target build for RT shaders using CommittedTriangleObjectPositions.
         if profile == "cs_6_6" && source.contains("CommittedTriangleObjectPositions") {

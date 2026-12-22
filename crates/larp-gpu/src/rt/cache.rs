@@ -639,6 +639,41 @@ impl Cache {
         }
         gone
     }
+
+    /// Evicts oldest LRU entries eligible under `eligible_bytes` until at least
+    /// `need_bytes` are reclaimed (or drains every eligible entry when `need_bytes == 0`).
+    fn relieve_entries(&mut self, need_bytes: u64, mut eligible_bytes: impl FnMut(&Entry) -> u64) -> Vec<Entry> {
+        let mut freed = 0u64;
+        let mut pick: Vec<(u64, Key)> = Vec::new();
+        for (&seq, &key) in &self.lru {
+            let Some(e) = self.by_key.get(&key) else {
+                pick.push((seq, key));
+                continue;
+            };
+            let b = eligible_bytes(e);
+            if b == 0 {
+                continue;
+            }
+            pick.push((seq, key));
+            freed = freed.saturating_add(b);
+            if need_bytes > 0 && freed >= need_bytes {
+                break;
+            }
+        }
+        let mut gone = Vec::with_capacity(pick.len());
+        for (seq, key) in pick {
+            self.lru.remove(&seq);
+            if let Some(e) = self.by_key.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(e.bytes);
+                if let Some(ref b) = e.omm_bundle {
+                    self.unlink_omm_index(key, b.source_key);
+                    add(K_OMM_EVICTED, 1);
+                }
+                gone.push(e);
+            }
+        }
+        gone
+    }
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
@@ -780,18 +815,44 @@ fn age_out(c: &mut Cache, now: std::time::Instant) -> Vec<Entry> {
     c.age_out_with(now, age())
 }
 
-/// Drops all cached BLAS entries on slab/pool OOM so the caller can retry.
-pub(super) fn relieve() -> bool {
+/// Which backing pool a targeted [`relieve_for`] eviction must free bytes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RelieveTarget {
+    Any,
+    Pool,
+    Slab { staging: bool },
+}
+
+/// Drops cached BLAS entries in LRU order until at least `need_bytes` are freed
+/// (or drains the entire cache when `need_bytes == 0`).
+pub(super) fn relieve(need_bytes: u64) -> bool {
+    relieve_for(need_bytes, RelieveTarget::Any)
+}
+
+/// Drops oldest LRU cached BLAS entries holding `target` backing until at least
+/// `need_bytes` are freed (or all matching entries when `need_bytes == 0`).
+pub(super) fn relieve_for(need_bytes: u64, target: RelieveTarget) -> bool {
     if mode() != LIVE {
         return false;
     }
     let gone: Vec<Entry> = {
         let Ok(mut c) = CACHE.try_lock() else { return false };
         let Some(c) = c.as_mut() else { return false };
-        c.bytes = 0;
-        c.lru.clear();
-        c.omm_by_source.clear();
-        c.by_key.drain().map(|(_, e)| e).collect()
+        if need_bytes == 0 && target == RelieveTarget::Any {
+            c.bytes = 0;
+            c.lru.clear();
+            c.omm_by_source.clear();
+            c.by_key.drain().map(|(_, e)| e).collect()
+        } else {
+            c.relieve_entries(need_bytes, |e| {
+                let Some(k) = e.kept.as_ref() else { return 0 };
+                match target {
+                    RelieveTarget::Any => e.bytes,
+                    RelieveTarget::Pool => k.range.as_ref().map_or(0, |r| r.len),
+                    RelieveTarget::Slab { staging } => if k.lease.staging == staging { k.lease.len } else { 0 },
+                }
+            })
+        }
     };
     let any = gone.iter().any(|e| e.kept.is_some());
     add(K_RELIEVED, gone.len() as u64);
@@ -1141,5 +1202,42 @@ mod tests {
         assert_eq!(aged.len(), 2);
         assert!(c.by_key.is_empty());
         assert!(c.omm_by_source.is_empty());
+    }
+
+    #[test]
+    fn targeted_lru_relieve_preserves_newer_and_unmatched_entries() {
+        let t0 = Instant::now();
+        let mut c = Cache::new(t0);
+        let k1 = Key([1, 1]);
+        let k2 = Key([2, 2]);
+        let k3 = Key([3, 3]);
+        let k4 = Key([4, 4]);
+        c.insert_entry(k1, dummy_entry_with_omm(100, t0, 0xA, 1, true), 1000);
+        c.insert_entry(k2, dummy_entry(150, t0 + Duration::from_secs(1)), 1000);
+        c.insert_entry(k3, dummy_entry(200, t0 + Duration::from_secs(2)), 1000);
+        c.insert_entry(k4, dummy_entry(250, t0 + Duration::from_secs(3)), 1000);
+        // Touch k1 so k2 becomes the oldest LRU entry.
+        c.touch_entry(k1, t0 + Duration::from_secs(4));
+
+        // Asking for 180 bytes must evict k2 (150) and k3 (200) = 350, preserving k4 and k1.
+        let gone = c.relieve_entries(180, |e| e.bytes);
+        assert_eq!(gone.len(), 2);
+        assert!(!c.by_key.contains_key(&k2) && !c.by_key.contains_key(&k3));
+        assert!(c.by_key.contains_key(&k4) && c.by_key.contains_key(&k1));
+        assert_eq!(c.bytes, 350);
+
+        // Predicate skips non-matching entries (only k1 has an OMM bundle).
+        let omm_gone = c.relieve_entries(50, |e| if e.omm_bundle.is_some() { e.bytes } else { 0 });
+        assert_eq!(omm_gone.len(), 1);
+        assert!(!c.by_key.contains_key(&k1));
+        assert!(c.omm_by_source.is_empty());
+        assert!(c.by_key.contains_key(&k4));
+        assert_eq!(c.bytes, 250);
+
+        // need_bytes == 0 drains all remaining eligible entries.
+        let all = c.relieve_entries(0, |e| e.bytes);
+        assert_eq!(all.len(), 1);
+        assert!(c.by_key.is_empty());
+        assert_eq!(c.bytes, 0);
     }
 }

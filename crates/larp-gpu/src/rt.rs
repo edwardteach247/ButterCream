@@ -133,10 +133,17 @@ pub(crate) fn active() -> bool {
 }
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
-/// default [`POOL_MB`] on `> 12 GiB` VRAM GPUs and [`POOL_MB_MID_LOW`] (`128 MiB`, `26-mandy`:
-/// city peak is `~16 MiB`) on `<= 12 GiB` GPUs.
-fn default_pool_mb(mid_or_low_vram: bool) -> u64 {
-    if mid_or_low_vram { POOL_MB_MID_LOW } else { POOL_MB }
+/// scaled in 3 tiers by VRAM budget: [`POOL_MB_LOW`] (`128 MiB`) on `< 10 GiB` GPUs,
+/// [`POOL_MB_MID`] (`256 MiB`) on `10..13 GiB` GPUs (sparse-backed in 256 KiB chunks so
+/// physical commit tracks live positions), and [`POOL_MB`] (`512 MiB`) on `>= 13 GiB` GPUs.
+fn default_pool_mb(low_vram: bool, mid_or_low_vram: bool) -> u64 {
+    if low_vram {
+        POOL_MB_LOW
+    } else if mid_or_low_vram {
+        POOL_MB_MID
+    } else {
+        POOL_MB
+    }
 }
 
 fn pool_bytes() -> u64 {
@@ -144,13 +151,14 @@ fn pool_bytes() -> u64 {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| (1..4096).contains(&mb))
-        .unwrap_or_else(|| default_pool_mb(crate::cardmem::mid_or_low_vram()));
+        .unwrap_or_else(|| default_pool_mb(crate::cardmem::low_vram(), crate::cardmem::mid_or_low_vram()));
     mb << 20
 }
 
-/// [`pool_bytes`] by default: 512 MiB on high-VRAM GPUs, 128 MiB on <= 12 GiB GPUs.
+/// [`pool_bytes`] by default: 512 MiB on >= 13 GiB, 256 MiB on 10..13 GiB, 128 MiB on < 10 GiB GPUs.
 const POOL_MB: u64 = 512;
-const POOL_MB_MID_LOW: u64 = 128;
+const POOL_MB_MID: u64 = 256;
+const POOL_MB_LOW: u64 = 128;
 
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): 256 KiB
 /// (4 × 64 KiB tiles) cuts slack vs 1 MiB chunks while dividing 32 MiB heaps
@@ -868,7 +876,14 @@ fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
 /// range takes the span of its bytes now (memory for its chunks that have none): where no heap
 /// memory can be had it is refused as with no room.
 fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
-    allocate_once(len, triangles, array).or_else(|| cache::relieve().then(|| allocate_once(len, triangles, array)).flatten())
+    if let Some(r) = allocate_once(len, triangles, array) {
+        return Some(r);
+    }
+    if !cache::relieve_for(len, cache::RelieveTarget::Pool) {
+        return None;
+    }
+    allocate_once(len, triangles, array)
+        .or_else(|| cache::relieve_for(0, cache::RelieveTarget::Pool).then(|| allocate_once(len, triangles, array)).flatten())
 }
 
 fn allocate_once(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
@@ -1325,7 +1340,7 @@ pub(crate) fn trim_pools() -> u64 {
 pub(crate) fn trim_for_vram_pressure(over_bytes: u64) -> u64 {
     let freed = trim_pools();
     if freed < over_bytes {
-        cache::relieve();
+        cache::relieve(over_bytes - freed);
     }
     freed
 }
@@ -4534,7 +4549,15 @@ impl Lease {
     /// A range for a structure of `size` bytes in either transient [`STAGING_SLABS`] (`staging == true`)
     /// or persistent [`SLABS`] (`staging == false`), relieving the BLAS cache on OOM (`W9C-5` / `17-revive`).
     fn take_in(size: u64, staging: bool) -> Option<Lease> {
-        Lease::take_once(size, staging).or_else(|| cache::relieve().then(|| Lease::take_once(size, staging)).flatten())
+        if let Some(l) = Lease::take_once(size, staging) {
+            return Some(l);
+        }
+        let target = cache::RelieveTarget::Slab { staging };
+        if !cache::relieve_for(size, target) {
+            return None;
+        }
+        Lease::take_once(size, staging)
+            .or_else(|| cache::relieve_for(0, target).then(|| Lease::take_once(size, staging)).flatten())
     }
 
     /// Pre-allocates staging leases for every eligible rehydrate job in `jobs` under a single
@@ -19288,5 +19311,13 @@ mod live_parts_tests {
         let (clean, evicted) = prune_dirty_chunks(&chunks, &dirty);
         assert!(clean.contains_key(&1) && !clean.contains_key(&2));
         assert_eq!(evicted.len(), 1);
+    }
+
+    #[test]
+    fn default_pool_mb_uses_three_vram_tiers() {
+        assert_eq!(super::default_pool_mb(true, true), 128);
+        assert_eq!(super::default_pool_mb(true, false), 128);
+        assert_eq!(super::default_pool_mb(false, true), 256);
+        assert_eq!(super::default_pool_mb(false, false), 512);
     }
 }
