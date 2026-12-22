@@ -12567,9 +12567,10 @@ fn record_jobs(
         if let Some(snap) = job.scene_snapshot.take()
             && (!write_array || enhanced_io)
         {
-            if scene_graph::p78_retained_soa_enabled()
-                || scene_graph::upstream_soa_enabled()
-                || scene_graph::soa_verify_enabled()
+            // When `LARP_P78_RETAINED_SOA=1`, `emit_tlas_instances_p78_retained_soa`
+            // drives the partitioned SoA registry directly below with zero shadow walk.
+            if !scene_graph::p78_retained_soa_enabled()
+                && (scene_graph::upstream_soa_enabled() || scene_graph::soa_verify_enabled())
             {
                 let _zone = larp_tracy::zone!("rt::p78_retained_soa");
                 scene_graph::p78_retained_soa_sync_and_verify(job.dest, snap.as_slice());
@@ -12783,8 +12784,31 @@ fn record_jobs(
             }
             let Some(emitted) = ({
                 let _zone = larp_tracy::zone!("rt::scene_emit");
-                if scene_graph::retained_soa_enabled() {
-                    scene_graph::emit_tlas_instances_retained_soa(
+                let emit_retained_or_legacy = || {
+                    if scene_graph::retained_soa_enabled() {
+                        scene_graph::emit_tlas_instances_retained_soa(
+                            job.dest,
+                            snap.as_slice(),
+                            live.live_gen,
+                            &live.table,
+                            &live.offsets,
+                            write_array,
+                            array.as_ref().map(|a| a.at),
+                        )
+                    } else {
+                        scene_graph::emit_tlas_instances(
+                            job.dest,
+                            snap.as_slice(),
+                            live.live_gen,
+                            &live.table,
+                            &live.offsets,
+                            write_array,
+                            array.as_ref().map(|a| a.at),
+                        )
+                    }
+                };
+                if scene_graph::p78_retained_soa_enabled() {
+                    match scene_graph::emit_tlas_instances_p78_retained_soa(
                         job.dest,
                         snap.as_slice(),
                         live.live_gen,
@@ -12792,17 +12816,16 @@ fn record_jobs(
                         &live.offsets,
                         write_array,
                         array.as_ref().map(|a| a.at),
-                    )
+                    ) {
+                        Some(emitted) => Some(emitted),
+                        None if !snap.as_slice().is_empty() => {
+                            scene_graph::note_p78_fallback();
+                            emit_retained_or_legacy()
+                        }
+                        None => None,
+                    }
                 } else {
-                    scene_graph::emit_tlas_instances(
-                        job.dest,
-                        snap.as_slice(),
-                        live.live_gen,
-                        &live.table,
-                        &live.offsets,
-                        write_array,
-                        array.as_ref().map(|a| a.at),
-                    )
+                    emit_retained_or_legacy()
                 }
             }) else {
                 continue;
