@@ -2830,6 +2830,245 @@ impl<T: Send + Sync> PostSlotRing<T> {
 /// numbers the slots from 0 in every build call, so at most its per-call limit of them exist.
 static SLOTS: PostSlotRing<PostBuild> = PostSlotRing::new();
 
+/// Immutable per-`dest` BLAS plan cached strictly by `(dest, sem_hash)` where
+/// `sem_hash` hashes semantic `(flags, count, per-geom (type, geom_flags, vb, ib,
+/// idx_count, vtx_count, stride_word, idx_fmt, vtx_fmt, has_xform))` — NEVER
+/// transient `hdr[4..6]`!
+struct BlasTemplate {
+    sem_hash: u64,
+    copy_len: (u64, u64),
+    decode_bytes: u64,
+    decode_plan: Box<[(u64, bool)]>,
+}
+
+struct BlasTemplateSlot {
+    state: AtomicU64,
+    dest: AtomicU64,
+    sem_hash: AtomicU64,
+    epoch: AtomicU64,
+    tpl: std::cell::UnsafeCell<Option<Arc<BlasTemplate>>>,
+}
+
+// SAFETY: `tpl` is strictly synchronized by the `state` reader-writer protocol (`Acquire`/`Release`).
+unsafe impl Send for BlasTemplateSlot {}
+// SAFETY: as above.
+unsafe impl Sync for BlasTemplateSlot {}
+
+impl BlasTemplateSlot {
+    const fn empty() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            dest: AtomicU64::new(0),
+            sem_hash: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
+            tpl: std::cell::UnsafeCell::new(None),
+        }
+    }
+}
+
+struct BlasTemplateRing {
+    slots: [BlasTemplateSlot; POST_RING_CAP],
+    count: AtomicU64,
+    epoch: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evicts: AtomicU64,
+    writers: Mutex<()>,
+}
+
+impl BlasTemplateRing {
+    const fn new() -> Self {
+        Self {
+            slots: [const { BlasTemplateSlot::empty() }; POST_RING_CAP],
+            count: AtomicU64::new(0),
+            epoch: AtomicU64::new(1),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evicts: AtomicU64::new(0),
+            writers: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    fn get_matching(&self, dest: u64, sem_hash: u64) -> Option<Arc<BlasTemplate>> {
+        if dest == 0 || sem_hash == 0 || self.count.load(Ordering::Relaxed) == 0 {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let start = PostSlotRing::<PostBuild>::hash(dest);
+        for step in 0..POST_RING_PROBE {
+            let slot = &self.slots[(start + step) & POST_RING_MASK];
+            let key = slot.dest.load(Ordering::Acquire);
+            if key == 0 {
+                break;
+            }
+            if key != dest {
+                continue;
+            }
+            loop {
+                let s = slot.state.load(Ordering::Relaxed);
+                if (s & POST_WRITER_LOCK) != 0 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                if slot
+                    .state
+                    .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+            let matched = if slot.dest.load(Ordering::Relaxed) == dest
+                && slot.sem_hash.load(Ordering::Relaxed) == sem_hash
+            {
+                // SAFETY: `reader_count >= 1 && !WRITER_LOCK` synchronized with writer's `Release`.
+                unsafe { (&*slot.tpl.get()).clone() }
+            } else {
+                None
+            };
+            slot.state.fetch_sub(1, Ordering::Release);
+            if matched.is_some() {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return matched;
+            }
+            break;
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    fn insert(&self, dest: u64, tpl: Arc<BlasTemplate>) {
+        if dest == 0 || tpl.sem_hash == 0 {
+            return;
+        }
+        let sem_hash = tpl.sem_hash;
+        let (old, evicted) = {
+            let _w = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+            let start = PostSlotRing::<PostBuild>::hash(dest);
+            let mut target = None;
+            let mut oldest_idx = start;
+            let mut oldest_gen = u64::MAX;
+            for step in 0..POST_RING_PROBE {
+                let idx = (start + step) & POST_RING_MASK;
+                let slot = &self.slots[idx];
+                let key = slot.dest.load(Ordering::Relaxed);
+                if key == dest || key == 0 {
+                    target = Some((idx, key == 0));
+                    break;
+                }
+                let g = slot.epoch.load(Ordering::Relaxed);
+                if g < oldest_gen {
+                    oldest_gen = g;
+                    oldest_idx = idx;
+                }
+            }
+            let (idx, was_empty) = target.unwrap_or((oldest_idx, false));
+            let slot = &self.slots[idx];
+            let epoch = self.epoch.fetch_add(1, Ordering::Relaxed);
+            slot.state.fetch_or(POST_WRITER_LOCK, Ordering::Acquire);
+            while (slot.state.load(Ordering::Acquire) & !POST_WRITER_LOCK) != 0 {
+                std::hint::spin_loop();
+            }
+            let prev_dest = slot.dest.load(Ordering::Relaxed);
+            let prev_hash = slot.sem_hash.load(Ordering::Relaxed);
+            // SAFETY: `WRITER_LOCK` is set and all active readers have drained with `Release`.
+            let old = unsafe { (&mut *slot.tpl.get()).replace(tpl) };
+            slot.sem_hash.store(sem_hash, Ordering::Relaxed);
+            slot.epoch.store(epoch, Ordering::Relaxed);
+            slot.dest.store(dest, Ordering::Release);
+            slot.state.fetch_and(!POST_WRITER_LOCK, Ordering::Release);
+            if was_empty {
+                self.count.fetch_add(1, Ordering::Release);
+            }
+            let evicted = old.is_some() && (prev_dest != dest || prev_hash != sem_hash);
+            (old, evicted)
+        };
+        if evicted {
+            self.evicts.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(old);
+    }
+
+    fn invalidate(&self, dest: u64) {
+        if dest == 0 || self.count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let old = {
+            let _w = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+            let start = PostSlotRing::<PostBuild>::hash(dest);
+            let mut found = None;
+            for step in 0..POST_RING_PROBE {
+                let idx = (start + step) & POST_RING_MASK;
+                let slot = &self.slots[idx];
+                let key = slot.dest.load(Ordering::Relaxed);
+                if key == 0 {
+                    break;
+                }
+                if key == dest {
+                    found = Some(idx);
+                    break;
+                }
+            }
+            let Some(idx) = found else {
+                return;
+            };
+            let slot = &self.slots[idx];
+            slot.state.fetch_or(POST_WRITER_LOCK, Ordering::Acquire);
+            while (slot.state.load(Ordering::Acquire) & !POST_WRITER_LOCK) != 0 {
+                std::hint::spin_loop();
+            }
+            slot.sem_hash.store(0, Ordering::Relaxed);
+            // SAFETY: `WRITER_LOCK` is set and all active readers have drained with `Release`.
+            let old = unsafe { (&mut *slot.tpl.get()).take() };
+            slot.state.fetch_and(!POST_WRITER_LOCK, Ordering::Release);
+            old
+        };
+        if old.is_some() {
+            self.evicts.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(old);
+    }
+
+    #[inline]
+    fn stats(&self) -> (u64, u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+            self.evicts.load(Ordering::Relaxed),
+        )
+    }
+}
+
+static BLAS_TEMPLATES: BlasTemplateRing = BlasTemplateRing::new();
+
+/// Computes the strict semantic BLAS-template hash from header `(flags, count)`
+/// and geometry descriptor words `(type, flags&3, has_xform, idx_fmt, vtx_fmt,
+/// idx_count, vtx_count, ib, vb, stride_word)`. NEVER hashes transient `hdr[4..6]`!
+#[inline]
+fn blas_template_hash_from_words(flags: u32, count: u32, geom_words: &[[u32; 14]]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(&mut h, u64::from(flags & 0x3F));
+    mix(&mut h, u64::from(count));
+    for w in geom_words {
+        mix(&mut h, u64::from(w[0])); // type
+        mix(&mut h, u64::from(w[1] & 3)); // geom flags
+        mix(&mut h, u64::from((w[2] | w[3]) != 0)); // has transform
+        mix(&mut h, u64::from(w[4])); // index_format
+        mix(&mut h, u64::from(w[5])); // vertex_format
+        mix(&mut h, u64::from(w[6])); // index_count
+        mix(&mut h, u64::from(w[7])); // vertex_count
+        mix(&mut h, u64::from(w[8]) | (u64::from(w[9]) << 32)); // ib
+        mix(&mut h, u64::from(w[10]) | (u64::from(w[11]) << 32)); // vb
+        mix(&mut h, u64::from(w[12] & 0xFFFF)); // stride + swap bit
+    }
+    if h == 0 { 1 } else { h }
+}
+
 /// The title copies `len` bytes from `from` to `to` on `l` (its `CopyBufferRegion`). True if
 /// `from` is a post-build slot the host answered ([`give_sizes`]): the title's copy of a
 /// compacted size into the entry's readback buffer, which its CPU reads through `Map`
@@ -3193,7 +3432,8 @@ fn gone(m: &mut StructureMap, at: u64) -> Option<Structure> {
         } else {
             mark_bottom_dirty(at);
             BOTTOMS.fetch_add(1, Ordering::Release);
-            if !s.omm_arrays.is_empty() || omm::device_ok() {
+            BLAS_TEMPLATES.invalidate(at);
+            if !s.omm_arrays.is_empty() || omm::device_ok() || omm::tier0_enabled() {
                 let mut retired = Vec::new();
                 omm::take_blas_omms(at, &mut retired);
                 if !retired.is_empty() {
@@ -6460,6 +6700,9 @@ struct Job {
     /// while preserving `flags & 0x20` so `LARP_RT_REFIT_LEASE` and
     /// layer-scratch fallback still cover the larger rebuild.
     force_rebuild: bool,
+    /// Semantic BLAS-template hash `(flags, count, vb, ib, counts, stride, fmt)`
+    /// computed strictly without transient `hdr[4..6]`.
+    template_sem_hash: u64,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -6919,7 +7162,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         map
     });
     let built_caching = cache::built_cache_enabled();
-    let omm_bake = omm::bake_enabled();
+    let omm_bake = omm::bake_enabled() || omm::tier0_enabled();
     let mut built_keyed: Vec<(u64, cache::Keyed, u64)> = Vec::new();
     let mut any_instances = false;
     let p78_prof = p78_t0.is_some();
@@ -7626,7 +7869,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let pin_on_miss = remaining_est > 1;
     let mut keyed: Vec<(u64, cache::Keyed, u64)> = Vec::new();
     let compact_rehydrates = slim::compact_active() || rt_slim_opt_in();
-    let omm_bake = omm::bake_enabled();
+    let omm_bake = omm::bake_enabled() || omm::tier0_enabled();
     let p78_prof = p78_t0.is_some();
     let mut copies_buf = take_copies_buf();
     let mut raw_geoms = take_geom_scratch();
@@ -8346,12 +8589,14 @@ fn record_copy(
     if let Some((show_res, show_span, show_holds)) = copy_shown {
         shown_built(l, defer_list, compute_pending, dest, &show_res, gpu, &show_span, &show_holds);
     }
-    if !top && omm::device_ok() {
+    if !top && (omm::device_ok() || omm::tier0_enabled()) {
         omm::move_blas_omms(source, dest);
         omm::move_blas_sources(source, dest);
     }
     if let Some(p) = compute_pending {
         buildq::note_writes(p, !top, false, copy_positions);
+        // Copy source/dest sizes are not carried here: fail closed for per-VA decoupling.
+        buildq::note_va_ranges(p, &[], true);
     } else {
         l.note_rt_builds(vec![abandoned]);
     }
@@ -8997,7 +9242,7 @@ fn job_from_header(
         &mut dir_pin,
         false,
         allow_empty_refit,
-        omm::bake_enabled(),
+        omm::bake_enabled() || omm::tier0_enabled(),
         false,
         &mut last_committed,
         GeomSource::Unread(&mut raw_geoms),
@@ -9282,6 +9527,9 @@ fn job_from_header_into(
                 return refuse(first_empty_refusal.unwrap_or(Refusal::Unreadable));
             }
             job.force_rebuild = true;
+        }
+        if !job.top && let Some(slice) = bulk_slice {
+            job.template_sem_hash = blas_template_hash_from_words(job.flags, job.count, slice);
         }
         Some(job)
     })();
@@ -12651,21 +12899,86 @@ fn record_jobs(
     let any_uncached_idx = any_decodes
         && (!has_blas_decodes || jobs.iter().any(|j| !j.refused && j.cached.is_none() && !j.decodes.is_empty()));
     let any_decode_work = any_uncached_idx || any_positions;
+    let mut single_decode_tpl: Option<(usize, Arc<BlasTemplate>)> = None;
     let decoded = if any_decode_work {
-        let idx_keys = jobs
-            .iter()
-            .filter(|j| !j.refused && j.cached.is_none())
-            .flat_map(|j| {
-                j.decodes.iter().map(|&(g, src, n, swap, src_bytes)| {
-                    DecodeKey::Indices(src, n, decode_mode(swap, src_bytes), decode_limit(j, g))
-                })
-            });
-        let pos_keys = jobs
-            .iter()
-            .filter(|j| !j.refused)
-            .flat_map(|j| j.positions.iter().map(|&(_, src, n, stride)| DecodeKey::Positions(src, n, stride)));
-        let bytes = decode_plan_into(idx_keys.chain(pos_keys), &mut sc.decode_seen, &mut sc.decode_offsets);
-        if any_uncached_idx { bytes.max(256) } else { bytes }
+        let mut active_decode_job = None;
+        let mut active_decode_jobs = 0usize;
+        for (idx, j) in jobs.iter().enumerate() {
+            if j.refused {
+                continue;
+            }
+            let has_idx = j.cached.is_none() && !j.decodes.is_empty();
+            let has_pos = !j.positions.is_empty();
+            if has_idx || has_pos {
+                active_decode_jobs += 1;
+                active_decode_job = Some((idx, has_idx, has_pos));
+                if active_decode_jobs > 1 {
+                    break;
+                }
+            }
+        }
+        let mut hit_bytes = None;
+        if active_decode_jobs == 1
+            && let Some((idx, has_idx, has_pos)) = active_decode_job
+        {
+            let j = &jobs[idx];
+            if !j.top && j.template_sem_hash != 0 {
+                let expect_len = (if has_idx { j.decodes.len() } else { 0 })
+                    + (if has_pos { j.positions.len() } else { 0 });
+                if let Some(tpl) = BLAS_TEMPLATES.get_matching(j.dest, j.template_sem_hash)
+                    && tpl.decode_plan.len() == expect_len
+                {
+                    sc.decode_offsets.clear();
+                    sc.decode_offsets.extend_from_slice(&tpl.decode_plan);
+                    let b = tpl.decode_bytes;
+                    single_decode_tpl = Some((idx, tpl));
+                    hit_bytes = Some(if any_uncached_idx { b.max(256) } else { b });
+                } else {
+                    let idx_keys = if has_idx {
+                        j.decodes.as_slice()
+                    } else {
+                        &[]
+                    }
+                    .iter()
+                    .map(|&(g, src, n, swap, src_bytes)| {
+                        DecodeKey::Indices(src, n, decode_mode(swap, src_bytes), decode_limit(j, g))
+                    });
+                    let pos_keys = j
+                        .positions
+                        .iter()
+                        .map(|&(_, src, n, stride)| DecodeKey::Positions(src, n, stride));
+                    let bytes =
+                        decode_plan_into(idx_keys.chain(pos_keys), &mut sc.decode_seen, &mut sc.decode_offsets);
+                    let tpl = Arc::new(BlasTemplate {
+                        sem_hash: j.template_sem_hash,
+                        copy_len: copy_len(&j.geometries),
+                        decode_bytes: bytes,
+                        decode_plan: sc.decode_offsets.as_slice().into(),
+                    });
+                    BLAS_TEMPLATES.insert(j.dest, tpl.clone());
+                    single_decode_tpl = Some((idx, tpl));
+                    hit_bytes = Some(if any_uncached_idx { bytes.max(256) } else { bytes });
+                }
+            }
+        }
+        if let Some(bytes) = hit_bytes {
+            bytes
+        } else {
+            let idx_keys = jobs
+                .iter()
+                .filter(|j| !j.refused && j.cached.is_none())
+                .flat_map(|j| {
+                    j.decodes.iter().map(|&(g, src, n, swap, src_bytes)| {
+                        DecodeKey::Indices(src, n, decode_mode(swap, src_bytes), decode_limit(j, g))
+                    })
+                });
+            let pos_keys = jobs
+                .iter()
+                .filter(|j| !j.refused)
+                .flat_map(|j| j.positions.iter().map(|&(_, src, n, stride)| DecodeKey::Positions(src, n, stride)));
+            let bytes = decode_plan_into(idx_keys.chain(pos_keys), &mut sc.decode_seen, &mut sc.decode_offsets);
+            if any_uncached_idx { bytes.max(256) } else { bytes }
+        }
     } else {
         0
     };
@@ -12885,6 +13198,7 @@ fn record_jobs(
     // `W8C-1` (DXR 1.2 Hardware Opacity Micromaps): first-BLAS linkage fix
     // (`omm::linkable()` is a single relaxed atomic load when disabled).
     let omm_enabled = omm::linkable() && omm::tier_1_2_supported(&ready.device);
+    let tier0_active = omm::tier0_enabled();
     let _omm_rebuilds_invalidated = drain_pending_omm_rebuilds(omm_enabled);
     let mut held_arrays: Vec<Arc<Range>> = Vec::new();
     let mut pool_barriered = false;
@@ -13531,8 +13845,34 @@ fn record_jobs(
     if has_bottom_jobs {
         sc.copy_lens.reserve(jobs.len());
         let mut any_triangles = false;
-        for job in jobs.iter() {
-            let cl = if !job.refused && !job.top { copy_len(&job.geometries) } else { (0, 0) };
+        for (k, job) in jobs.iter().enumerate() {
+            let cl = if !job.refused && !job.top {
+                if let Some((tk, ref tpl)) = single_decode_tpl
+                    && tk == k
+                {
+                    tpl.copy_len
+                } else if job.template_sem_hash != 0 {
+                    if let Some(tpl) = BLAS_TEMPLATES.get_matching(job.dest, job.template_sem_hash) {
+                        tpl.copy_len
+                    } else {
+                        let cl = copy_len(&job.geometries);
+                        BLAS_TEMPLATES.insert(
+                            job.dest,
+                            Arc::new(BlasTemplate {
+                                sem_hash: job.template_sem_hash,
+                                copy_len: cl,
+                                decode_bytes: 0,
+                                decode_plan: Box::new([]),
+                            }),
+                        );
+                        cl
+                    }
+                } else {
+                    copy_len(&job.geometries)
+                }
+            } else {
+                (0, 0)
+            };
             any_triangles |= cl.1 > 0;
             sc.copy_lens.push(cl);
         }
@@ -13640,13 +13980,15 @@ fn record_jobs(
                 Vec<u64>,
             )> = None;
             if !job.top
-                && omm_enabled
+                && (omm_enabled || tier0_active)
                 && job
                     .omm_geoms
                     .iter()
                     .any(|&(g, vb, ..)| vb != 0 && omm_eligible_geometry(job.geometries[g].Flags))
             {
-                batch_map = None;
+                if omm_enabled {
+                    batch_map = None;
+                }
                 let mut bake_inputs: Vec<omm::BakeGeometryInput> = Vec::new();
                 for &(g, title_vb, quantised, title_stride) in &job.omm_geoms {
                     if title_vb == 0 {
@@ -13667,7 +14009,12 @@ fn record_jobs(
                     if omm::classify_hit_record(hit_flags) != omm::OmmHitRecordPolicy::Allow {
                         continue;
                     }
+                    // `V7-A5`: register alpha sources on DXR 1.1+ whenever `tier0_active`
+                    // (Ampere RTX 30+), keeping 4-state hardware OMM baking gated on Ada+ `omm_enabled`.
                     omm::register_alpha_source(job.dest, g as u32, src);
+                    if !omm_enabled {
+                        continue;
+                    }
                     // SAFETY: `d` is `TRIANGLES`.
                     let t = unsafe { d.Anonymous.Triangles };
                     let tri_count = triangles_of(d);
@@ -13685,21 +14032,23 @@ fn record_jobs(
                         decoded_first: None,
                     });
                 }
-                if !bake_inputs.is_empty() {
+                if omm_enabled && !bake_inputs.is_empty() {
                     job_prepared_omm = omm::prepare_pending(&ready.device, job.dest, &bake_inputs);
                 }
-                omm_links = (0..job.geometries.len() as u32)
-                    .map(|g| {
-                        if !omm_eligible_geometry(job.geometries[g as usize].Flags) {
-                            return None;
-                        }
-                        job_prepared_omm
-                            .as_ref()
-                            .and_then(|p| p.link_for(g).map(|(link, _)| link))
-                            .or_else(|| omm::omm_of(job.dest, g))
-                    })
-                    .collect();
-                if omm_links.iter().any(Option::is_some) {
+                if omm_enabled {
+                    omm_links = (0..job.geometries.len() as u32)
+                        .map(|g| {
+                            if !omm_eligible_geometry(job.geometries[g as usize].Flags) {
+                                return None;
+                            }
+                            job_prepared_omm
+                                .as_ref()
+                                .and_then(|p| p.link_for(g).map(|(link, _)| link))
+                                .or_else(|| omm::omm_of(job.dest, g))
+                        })
+                        .collect();
+                }
+                if omm_enabled && omm_links.iter().any(Option::is_some) {
                     let pin = build_omm_pin(&job.geometries, &omm_links);
                     let omm_arrays: Vec<u64> = omm_links
                         .iter()
@@ -14299,6 +14648,69 @@ fn record_jobs(
     }
     if let Some(p) = compute_pending {
         buildq::note_writes(p, pending_writes_frame_blas, pending_writes_stream_blas, pending_writes_pos);
+        // Record sorted BLAS/TLAS input, scratch, and destination GPU VA ranges on `p`
+        // so `LARP_RT_DECOUPLE_GFX_STEP=1` can intersect per-slice writes accurately.
+        let mut va_ranges: Vec<(u64, u64)> = Vec::new();
+        let mut va_unknown = false;
+        let push_len = |out: &mut Vec<(u64, u64)>, unk: &mut bool, start: u64, len: u64| {
+            if start == 0 || len == 0 {
+                *unk = true;
+            } else if let Some(end) = start.checked_add(len) {
+                out.push((start, end));
+            } else {
+                *unk = true;
+            }
+        };
+        for (desc, k, _) in &sc.descs {
+            let job = &jobs[*k];
+            let dst_size = job.info.ResultDataMaxSizeInBytes;
+            push_len(&mut va_ranges, &mut va_unknown, desc.DestAccelerationStructureData, dst_size);
+            let s_size = if (job.flags & 0x20) != 0 {
+                job.info.UpdateScratchDataSizeInBytes
+            } else {
+                job.info.ScratchDataSizeInBytes
+            };
+            if desc.ScratchAccelerationStructureData != 0 && s_size > 0 {
+                push_len(&mut va_ranges, &mut va_unknown, desc.ScratchAccelerationStructureData, s_size);
+            }
+            if job.top {
+                if job.count > 0 {
+                    // SAFETY: `desc.Inputs.Type` is `TOP_LEVEL` when `job.top`.
+                    let inst_va = unsafe { desc.Inputs.Anonymous.InstanceDescs };
+                    push_len(&mut va_ranges, &mut va_unknown, inst_va, u64::from(job.count) * 64);
+                }
+            } else {
+                for g in &job.geometries {
+                    // SAFETY: bottom-level geometry descriptors here are all `TRIANGLES`.
+                    let t = unsafe { g.Anonymous.Triangles };
+                    if t.VertexCount > 0 {
+                        match u64::from(t.VertexCount).checked_mul(t.VertexBuffer.StrideInBytes) {
+                            Some(vbytes) if vbytes > 0 => {
+                                push_len(&mut va_ranges, &mut va_unknown, t.VertexBuffer.StartAddress, vbytes);
+                            }
+                            _ => va_unknown = true,
+                        }
+                    }
+                    if t.IndexCount > 0 {
+                        let iw = match t.IndexFormat {
+                            DXGI_FORMAT_R16_UINT => 2u64,
+                            DXGI_FORMAT_R32_UINT => 4u64,
+                            _ => 0u64,
+                        };
+                        match u64::from(t.IndexCount).checked_mul(iw) {
+                            Some(ibytes) if ibytes > 0 => {
+                                push_len(&mut va_ranges, &mut va_unknown, t.IndexBuffer, ibytes);
+                            }
+                            _ => va_unknown = true,
+                        }
+                    }
+                    if t.Transform3x4 != 0 {
+                        push_len(&mut va_ranges, &mut va_unknown, t.Transform3x4, 48);
+                    }
+                }
+            }
+        }
+        buildq::note_va_ranges(p, &va_ranges, va_unknown);
     } else if let Some(ab) = batch_abandoned {
         l.note_rt_builds(vec![ab]);
     }
@@ -17674,10 +18086,24 @@ pub(crate) fn second() {
     if let Some(msg) = scene_graph::p78_soa_telemetry() {
         tracing::info!("rt::p78_retained_soa: {msg}");
     }
-    if omm::device_ok() && omm::linked() > 0 {
-        static LAST_LINKED: AtomicU64 = AtomicU64::new(0);
-        let cur = omm::linked();
-        if LAST_LINKED.swap(cur, Ordering::Relaxed) != cur {
+    {
+        static LAST_TPL_SEEN: AtomicU64 = AtomicU64::new(0);
+        let (hits, misses, evicts) = BLAS_TEMPLATES.stats();
+        let total = hits.saturating_add(misses);
+        if total > 0 && LAST_TPL_SEEN.swap(total, Ordering::Relaxed) != total {
+            tracing::info!(
+                blas_template_hits = hits,
+                blas_template_misses = misses,
+                blas_template_evicts = evicts,
+                "rt::blas_templates (Stage 0)"
+            );
+        }
+    }
+    if (omm::device_ok() && omm::linked() > 0) || omm::tier0_enabled() {
+        static LAST_OMM_SIG: AtomicU64 = AtomicU64::new(0);
+        let (t0_chk, t0_prom, _, _) = omm::tier0_counts();
+        let cur = omm::linked().wrapping_add(t0_chk.rotate_left(17)).wrapping_add(t0_prom.rotate_left(33));
+        if cur != 0 && LAST_OMM_SIG.swap(cur, Ordering::Relaxed) != cur {
             tracing::debug!("rt::omm: {}", omm::summary());
         }
     }
@@ -20006,5 +20432,45 @@ mod live_parts_tests {
         assert!(!private_tlas_scratch(true, 0x1000, 1024, 1024));
         assert!(!private_tlas_scratch(true, 0, 512, 1024));
         assert!(!private_tlas_scratch(true, 0x1001, 512, 1024));
+    }
+
+    #[test]
+    fn b2_e4_blas_template_keys_semantically_ignores_hdr46_and_invalidates() {
+        let g0 = [
+            0u32, 1, 0, 0, 53, 16, 300, 100, 0x2000, 0, 0x1000, 0, 12, 0,
+        ];
+        let h_a = super::blas_template_hash_from_words(0x10, 1, &[g0]);
+        // Changing semantic vertex buffer VA changes the hash.
+        let mut g_diff_vb = g0;
+        g_diff_vb[10] = 0x5000;
+        let h_b = super::blas_template_hash_from_words(0x10, 1, &[g_diff_vb]);
+        assert_ne!(h_a, h_b);
+        // Changing semantic stride/format/count changes the hash.
+        let mut g_diff_stride = g0;
+        g_diff_stride[12] = 16;
+        assert_ne!(h_a, super::blas_template_hash_from_words(0x10, 1, &[g_diff_stride]));
+        // `blas_template_hash_from_words` does not take transient `hdr[4..6]` at all.
+        assert_eq!(h_a, super::blas_template_hash_from_words(0x10, 1, &[g0]));
+
+        let ring = super::BlasTemplateRing::new();
+        let dest = 0xDEAD_BEEF_0000u64;
+        assert!(ring.get_matching(dest, h_a).is_none());
+        let tpl = std::sync::Arc::new(super::BlasTemplate {
+            sem_hash: h_a,
+            copy_len: (4096, 100),
+            decode_bytes: 768,
+            decode_plan: vec![(0, true)].into_boxed_slice(),
+        });
+        ring.insert(dest, tpl);
+        let hit = ring.get_matching(dest, h_a).expect("template hit");
+        assert_eq!(hit.copy_len, (4096, 100));
+        assert_eq!(hit.decode_bytes, 768);
+        assert!(ring.get_matching(dest, h_b).is_none(), "semantic mismatch must miss");
+        ring.invalidate(dest);
+        assert!(ring.get_matching(dest, h_a).is_none(), "invalidated dest must miss");
+        let (hits, misses, evicts) = ring.stats();
+        assert_eq!(hits, 1);
+        assert_eq!(misses, 3);
+        assert_eq!(evicts, 1);
     }
 }
