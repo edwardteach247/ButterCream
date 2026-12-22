@@ -24,7 +24,7 @@
 ## Quick Start
 
 1. Download **`ButterCreme-Launcher.zip`** from **[ButterCream Launcher Releases](https://github.com/edwardteach247/ButterCream-Launcher/releases/latest)**.
-2. Extract it anywhere and double-click **`ButterCreme-Launcher.bat`**.
+2. Extract it anywhere and double-click **`ButterCream-Launcher.bat`**.
 3. Follow the guided Setup tab inside the launcher — it handles downloading the latest ButterCream build, pointing to your game files, fetching required runtime DLLs, checking your system & GPU settings, importing saves from other forks, and picking a graphics preset for your VRAM.
 
 **In-Game Shortcuts:** **`F9`** = Performance Overlay &nbsp;|&nbsp; **`F10`** = Settings Menu &nbsp;|&nbsp; **`F7`** = First Person *(wait for the top shader compilation bar to reach 100% on first boot before pressing inputs).*
