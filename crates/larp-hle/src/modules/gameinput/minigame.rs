@@ -108,6 +108,7 @@ fn joaat(name: &str) -> u32 {
 fn action_hash(name: &str) -> u32 {
     let up = name.trim().to_ascii_uppercase();
     up.strip_prefix("INPUT_0X")
+        .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
         .and_then(|h| u32::from_str_radix(h, 16).ok())
         .unwrap_or_else(|| joaat(name.trim()))
 }
@@ -222,9 +223,12 @@ struct Mappings {
 /// One mapping's state now: (active, its control enabled).
 type State = (bool, bool);
 
-/// The right stick is a minigame's by the rule above: `states` each mapping's kind and state.
-/// The mapping it was found by (its index in `states`).
-fn minigame_of(states: &[(Kind, State)]) -> Option<usize> {
+/// The right stick is a minigame's by the rule above: `states` each mapping's
+/// kind and state, `seated` whether the player is in a vehicle (where a pointer
+/// held on the radio wheel would keep changing stations). On foot while no
+/// camera look is live, any input reading the right stick gets the mouse so
+/// scripts' own minigames work (`46-ravana ba0dc1fb`).
+fn minigame_of(states: &[(Kind, State)], seated: bool) -> Option<usize> {
     let live = |s: &State| s.0 && s.1;
     if let Some(i) = states
         .iter()
@@ -233,10 +237,7 @@ fn minigame_of(states: &[(Kind, State)]) -> Option<usize> {
         return Some(i);
     }
     let camera_live = states.iter().any(|(k, s)| *k == Kind::Camera && live(s));
-    let camera_disabled = states
-        .iter()
-        .any(|(k, s)| *k == Kind::Camera && s.0 && !s.1);
-    if camera_live || !camera_disabled {
+    if camera_live || seated {
         return None;
     }
     states
@@ -397,6 +398,7 @@ pub(super) fn active() -> bool {
     let mut script_lt = false;
     let mut script_rt = false;
     let mut drill_marker = false;
+    let on_foot = crate::vehicle::seat() == crate::vehicle::Seat::None;
     let found = maps.as_ref().and_then(|(_, m)| {
         let mut stick_states: Vec<(Kind, State, u32)> = Vec::new();
         for &(mapping, ctl, hash, kind) in &m.list {
@@ -410,9 +412,8 @@ pub(super) fn active() -> bool {
             }
         }
         let pairs: Vec<(Kind, State)> = stick_states.iter().map(|&(k, s, _)| (k, s)).collect();
-        minigame_of(&pairs).map(|i| stick_states[i].2)
+        minigame_of(&pairs, !on_foot).map(|i| stick_states[i].2)
     });
-    let on_foot = crate::vehicle::seat() == crate::vehicle::Seat::None;
     let paused = crate::settings::is_open() || crate::mousehook::is_paused_or_frontend();
     let prev_ctx = TriggerContext::from_u8(TRIGGER_CTX.load(Ordering::Acquire));
     let next_ctx = classify_triggers(on_foot, paused, script_lt && script_rt, drill_marker, prev_ctx);
@@ -442,44 +443,36 @@ mod tests {
     #[test]
     fn a_known_minigame_action_live_is_a_minigame() {
         assert_eq!(
-            minigame_of(&[(Kind::Camera, ON), (Kind::Minigame, ON)]),
+            minigame_of(&[(Kind::Camera, ON), (Kind::Minigame, ON)], false),
             Some(1)
         );
         assert_eq!(
-            minigame_of(&[(Kind::Minigame, DISABLED), (Kind::Camera, ON)]),
+            minigame_of(&[(Kind::Minigame, DISABLED), (Kind::Camera, ON)], false),
             None
         );
-        assert_eq!(minigame_of(&[(Kind::Minigame, OFF)]), None);
+        assert_eq!(minigame_of(&[(Kind::Minigame, OFF)], false), None);
     }
 
     #[test]
-    fn the_camera_turned_off_by_the_script_with_another_stick_action_live_is_a_minigame() {
+    fn scripts_own_inputs_take_the_stick_on_foot_without_a_look_not_seated() {
         // Play: the camera's look live.
-        assert_eq!(minigame_of(&[(Kind::Camera, ON), (Kind::Other, ON)]), None);
+        assert_eq!(minigame_of(&[(Kind::Camera, ON), (Kind::Other, ON)], false), None);
         // The look disabled, another right-stick action live: the dial.
         assert_eq!(
-            minigame_of(&[
-                (Kind::Camera, DISABLED),
-                (Kind::Camera, OFF),
-                (Kind::Other, ON)
-            ]),
+            minigame_of(&[(Kind::Camera, DISABLED), (Kind::Camera, OFF), (Kind::Other, ON)], false),
             Some(2)
         );
         // The look disabled and nothing else live (a cut-scene).
-        assert_eq!(
-            minigame_of(&[(Kind::Camera, DISABLED), (Kind::Other, OFF)]),
-            None
-        );
-        // No camera mapping active at all (another context, a vehicle's look by another name): not taken.
-        assert_eq!(minigame_of(&[(Kind::Camera, OFF), (Kind::Other, ON)]), None);
-        assert_eq!(minigame_of(&[(Kind::Other, ON)]), None);
+        assert_eq!(minigame_of(&[(Kind::Camera, DISABLED), (Kind::Other, OFF)], false), None);
+        // On foot with no look live, a script's own right-stick reader takes the mouse (`46-ravana ba0dc1fb`).
+        assert_eq!(minigame_of(&[(Kind::Camera, OFF), (Kind::Other, ON)], false), Some(1));
+        assert_eq!(minigame_of(&[(Kind::Other, ON)], false), Some(0));
+        // Seated in a vehicle: never give generic right-stick inputs the mouse.
+        assert_eq!(minigame_of(&[(Kind::Other, ON)], true), None);
+        assert_eq!(minigame_of(&[(Kind::Camera, OFF), (Kind::Other, ON)], true), None);
         // One look disabled, another live: play.
         assert_eq!(
-            minigame_of(&[
-                (Kind::Camera, DISABLED),
-                (Kind::Camera, ON),
-                (Kind::Other, ON)
-            ]),
+            minigame_of(&[(Kind::Camera, DISABLED), (Kind::Camera, ON), (Kind::Other, ON)], false),
             None
         );
     }

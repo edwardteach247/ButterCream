@@ -129,6 +129,60 @@ struct AsyncStderr {
     tx: Option<SyncSender<LogMsg>>,
 }
 
+const ERROR_NO_DATA: i32 = 232;
+
+fn is_dead_pipe_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::BrokenPipe || err.raw_os_error() == Some(ERROR_NO_DATA)
+}
+
+fn drain_log_batch<W: Write>(
+    first: LogMsg,
+    rx: &mpsc::Receiver<LogMsg>,
+    dropped_lines: &AtomicU64,
+    out: &mut W,
+    pipe_broken: &mut bool,
+) {
+    let mut acks: Vec<SyncSender<()>> = Vec::new();
+    let mut handle = |msg: LogMsg| match msg {
+        LogMsg::Line(bytes) => {
+            if !*pipe_broken
+                && let Err(e) = out.write_all(&bytes)
+                && is_dead_pipe_error(&e)
+            {
+                *pipe_broken = true;
+            }
+        }
+        LogMsg::Flush(ack) => {
+            acks.push(ack);
+        }
+    };
+    handle(first);
+    while let Ok(more) = rx.try_recv() {
+        handle(more);
+    }
+    let dropped = dropped_lines.swap(0, Ordering::Relaxed);
+    if !*pipe_broken && dropped > 0 {
+        if let Err(e) = writeln!(
+            out,
+            "WARN larp_core::logging: dropped {dropped} log lines (async queue full)"
+        ) && is_dead_pipe_error(&e)
+        {
+            *pipe_broken = true;
+        }
+    }
+    if !*pipe_broken
+        && let Err(e) = out.flush()
+        && is_dead_pipe_error(&e)
+    {
+        *pipe_broken = true;
+    }
+    // Always send flush acks after draining the whole batch, even if the pipe closed
+    // (e.g. parent launcher exited with ERROR_NO_DATA / 232), so flush_bounded never hangs.
+    for ack in acks {
+        let _ = ack.send(());
+    }
+}
+
 impl AsyncStderr {
     fn new() -> Self {
         let sync_mode = std::env::var("LARP_SYNC_LOG")
@@ -142,29 +196,9 @@ impl AsyncStderr {
             .name("larp-log".to_owned())
             .spawn(move || {
                 let mut out = BufWriter::with_capacity(64 * 1024, io::stderr());
-                let handle = |msg: LogMsg, out: &mut BufWriter<io::Stderr>| match msg {
-                    LogMsg::Line(bytes) => {
-                        let _ = out.write_all(&bytes);
-                    }
-                    LogMsg::Flush(ack) => {
-                        let dropped = DROPPED_LINES.swap(0, Ordering::Relaxed);
-                        if dropped > 0 {
-                            let _ = writeln!(out, "WARN larp_core::logging: dropped {dropped} log lines (async queue full)");
-                        }
-                        let _ = out.flush();
-                        let _ = ack.send(());
-                    }
-                };
+                let mut pipe_broken = false;
                 while let Ok(first) = rx.recv() {
-                    handle(first, &mut out);
-                    while let Ok(more) = rx.try_recv() {
-                        handle(more, &mut out);
-                    }
-                    let dropped = DROPPED_LINES.swap(0, Ordering::Relaxed);
-                    if dropped > 0 {
-                        let _ = writeln!(out, "WARN larp_core::logging: dropped {dropped} log lines (async queue full)");
-                    }
-                    let _ = out.flush();
+                    drain_log_batch(first, &rx, &DROPPED_LINES, &mut out, &mut pipe_broken);
                 }
             });
         match spawned {
@@ -262,5 +296,44 @@ mod tests {
         assert!(parse_lite_diag_flag(Some("1")));
         assert!(parse_lite_diag_flag(Some("true")));
         assert!(parse_lite_diag_flag(Some(" ON ")));
+    }
+
+    #[test]
+    fn drain_acks_flush_after_error_no_data_broken_pipe_and_stops_writing() {
+        use std::io::{self, Write};
+        use std::sync::atomic::AtomicU64;
+        use std::sync::mpsc;
+
+        struct DeadPipe {
+            writes: usize,
+            flushes: usize,
+            fail_kind: i32,
+        }
+        impl Write for DeadPipe {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                Err(io::Error::from_raw_os_error(self.fail_kind))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        tx.send(super::LogMsg::Line(b"first\n".to_vec())).unwrap();
+        tx.send(super::LogMsg::Flush(ack_tx)).unwrap();
+        tx.send(super::LogMsg::Line(b"tail\n".to_vec())).unwrap();
+        let first = rx.recv().unwrap();
+        let mut out = DeadPipe { writes: 0, flushes: 0, fail_kind: super::ERROR_NO_DATA };
+        let mut broken = false;
+        let dropped = AtomicU64::new(3);
+        super::drain_log_batch(first, &rx, &dropped, &mut out, &mut broken);
+        assert!(broken);
+        assert_eq!(out.writes, 1, "must stop writing after ERROR_NO_DATA");
+        assert_eq!(out.flushes, 0);
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(ack_rx.try_recv().is_ok(), "flush ack must still land after broken pipe");
     }
 }

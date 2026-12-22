@@ -17,7 +17,7 @@
 //! goes to the right stick as before. Nothing is hooked unless the hook's
 //! prologue matches that build's bytes.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -146,9 +146,21 @@ static LOOK_ORIG: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
+/// Mouse counts not yet given to the camera, with when non-zero motion was
+/// last received (`02-larpcity #441`: coherent snapshot under one `Mutex`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Motion {
+    dx: i32,
+    dy: i32,
+    last_us: u64,
+}
+
+impl Motion {
+    const NONE: Self = Self { dx: 0, dy: 0, last_us: 0 };
+}
+
+/// Lock order when both are held: `BLEND_LATCH`, then `MOTION` (only `take_motion_at`).
+static MOTION: Mutex<Motion> = Mutex::new(Motion::NONE);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// Last hand-out state, for a second camera blending in the same engine tick.
@@ -297,27 +309,54 @@ fn cached_radial_wheel_active() -> bool {
 
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
-    if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+    if BASE.load(Ordering::Relaxed) != 0 && (dx != 0 || dy != 0) {
+        add_motion_at(dx, dy, now_us());
     }
 }
 
-/// Drops motion not yet given to the camera (the mouse was let go).
+fn add_motion_at(dx: i32, dy: i32, now: u64) {
+    let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    motion.dx = motion.dx.wrapping_add(dx);
+    motion.dy = motion.dy.wrapping_add(dy);
+    motion.last_us = now;
+}
+
+/// Drops motion not yet given to the camera (the mouse was let go), with its stamp.
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
+    *MOTION.lock().unwrap_or_else(|e| e.into_inner()) = Motion::NONE;
+}
+
+fn motion_timing(now: u64, last_look: u64, last_motion: impl FnOnce() -> u64) -> (u64, u64) {
+    let gap_us = now.saturating_sub(last_look);
+    let motion_age_us = if last_look == 0 || gap_us < LIVE_US {
+        0
+    } else {
+        let last_motion = last_motion();
+        if last_motion == 0 { u64::MAX } else { now.saturating_sub(last_motion) }
+    };
+    (gap_us, motion_age_us)
+}
+
+fn motion_fresh(gap_us: u64, motion_age_us: u64) -> bool {
+    gap_us < LIVE_US || (gap_us < TAKE_STALE_US && motion_age_us < LIVE_US)
+}
+
+fn look_live_at(now: u64) -> bool {
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    let (gap_us, motion_age_us) = motion_timing(now, last, || {
+        MOTION.lock().unwrap_or_else(|e| e.into_inner()).last_us
+    });
+    last != 0 && motion_fresh(gap_us, motion_age_us)
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
-/// title asked for the camera lately, and no weapon / radio wheel is open.
-/// Otherwise the mouse goes to the right stick.
+/// title asked for the camera lately (or fresh motion bridged a short hitch),
+/// and no weapon / radio wheel is open. Otherwise the mouse goes to the right stick.
 pub fn camera_live() -> bool {
     if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
         return false;
     }
-    let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    look_live_at(now_us()) && !cached_radial_wheel_active()
 }
 
 fn engine_ms() -> u32 {
@@ -331,24 +370,31 @@ fn engine_ms() -> u32 {
 
 /// The motion since the last hand-out; repeated for a second camera that asks
 /// in the same engine tick (or within [`BLEND_US`]). Motion gathered while the
-/// camera was not asked for (`>= TAKE_STALE_US`, e.g. menus/map) is dropped.
+/// camera was not asked for (`>= TAKE_STALE_US`, or stale across a hitch) is dropped.
 fn take_motion(block: usize) -> (i32, i32) {
-    let now = now_us();
+    take_motion_at(block, now_us(), engine_ms())
+}
+
+fn take_motion_at(block: usize, now: u64, eng_ms: u32) -> (i32, i32) {
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    if last == 0 || now.saturating_sub(last) >= TAKE_STALE_US {
-        CAM_DX.store(0, Ordering::Relaxed);
-        CAM_DY.store(0, Ordering::Relaxed);
-        let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
-        *latch = BlendLatch { block, when_us: now, engine_ms: engine_ms(), dx: 0, dy: 0 };
-        return (0, 0);
-    }
-    let eng_ms = engine_ms();
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     if latch.same_tick(block, now, eng_ms) {
         return (latch.dx, latch.dy);
     }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
+    // Lock order: BLEND_LATCH, then MOTION. Counts and stamp leave atomically
+    // together so a concurrent packet lands wholly before or wholly after (#441).
+    let (dx, dy, last_motion) = {
+        let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = (motion.dx, motion.dy, motion.last_us);
+        (motion.dx, motion.dy) = (0, 0);
+        taken
+    };
+    let (gap_us, motion_age_us) = motion_timing(now, last, || last_motion);
+    let (dx, dy) = if last != 0 && motion_fresh(gap_us, motion_age_us) {
+        (dx, dy)
+    } else {
+        (0, 0)
+    };
     *latch = BlendLatch { block, when_us: now, engine_ms: eng_ms, dx, dy };
     (dx, dy)
 }
@@ -813,5 +859,52 @@ mod turn_callback_tests {
         assert!(!wheel_just_closed(false, true));
         assert!(!wheel_just_closed(true, true));
         assert!(wheel_just_closed(true, false));
+    }
+
+    #[test]
+    fn motion_mutex_keeps_counts_and_stamp_atomic_across_hitches_and_threads() {
+        const NOW: u64 = 10_000_000;
+        let reset = |look_age: u64, motion_age: Option<u64>, dx: i32, dy: i32| {
+            LAST_LOOK_US.store(NOW - look_age, Ordering::SeqCst);
+            *MOTION.lock().unwrap_or_else(|e| e.into_inner()) = Motion {
+                dx,
+                dy,
+                last_us: motion_age.map_or(0, |age| NOW - age),
+            };
+            *BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner()) = BlendLatch::new();
+        };
+
+        // Fresh packet arriving during a 150 ms hitch lands wholly before or after hand-out.
+        reset(150_000, Some(200_000), 17, 0);
+        add_motion_at(0, 9, NOW);
+        assert!(look_live_at(NOW));
+        assert_eq!(take_motion_at(0x1000, NOW, 100), (17, 9));
+        assert_eq!(take_motion_at(0x2000, NOW + 500, 100), (17, 9));
+        assert_eq!(take_motion_at(0x1000, NOW + 8_000, 108), (0, 0));
+
+        // After a clear, hitch grace turns off and counts drop.
+        reset(150_000, Some(10_000), 17, -9);
+        clear_motion();
+        assert!(!look_live_at(NOW));
+        assert_eq!(take_motion_at(0x1000, NOW, 100), (0, 0));
+
+        // Concurrent packets must never split stale counts from the fresh stamp.
+        let stop = AtomicBool::new(false);
+        let split = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    add_motion_at(0, 9, NOW);
+                }
+            });
+            let bad = (0..20_000).find_map(|_| {
+                reset(150_000, Some(200_000), 17, 0);
+                let taken = take_motion_at(0x1000, NOW, 100);
+                let whole = matches!(taken, (0, 0) | (17, 9..)) && taken.1 % 9 == 0;
+                (!whole).then_some(taken)
+            });
+            stop.store(true, Ordering::Relaxed);
+            bad
+        });
+        assert_eq!(split, None, "hand-out split a packet from its stamp");
     }
 }

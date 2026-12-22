@@ -329,6 +329,16 @@ extern "system" fn window_proc(
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // With `LARP_KEEP_ACTIVE=1`, keep focus-loss messages from the title (our
+    // mouse handler above already saw them and released the cursor) so the game
+    // does not pause on a second monitor (`62-linkoarts 95b9c6ef0`).
+    if keep_active() && swallowed_when_kept(message, wparam) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!("title window: deactivation kept from the title (LARP_KEEP_ACTIVE=1); it does not pause on focus loss");
+        }
+        return 0;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
@@ -346,6 +356,44 @@ extern "system" fn window_proc(
 fn is_close_request(message: u32, wparam: WPARAM) -> bool {
     message == wm::WM_CLOSE
         || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+}
+
+/// Whether `LARP_KEEP_ACTIVE` is enabled (`1`, `on`, `true`, `yes`).
+pub(crate) fn keep_active() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_KEEP_ACTIVE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// Messages telling a window it lost foreground or keyboard focus; suppressed
+/// from the title when [`keep_active`] is set. Activation and all other messages pass.
+fn swallowed_when_kept(message: u32, wparam: WPARAM) -> bool {
+    match message {
+        wm::WM_ACTIVATEAPP => wparam == 0,
+        wm::WM_ACTIVATE => (wparam & 0xFFFF) as u32 == wm::WA_INACTIVE,
+        wm::WM_KILLFOCUS => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod keep_active_tests {
+    use super::*;
+
+    #[test]
+    fn only_deactivation_is_kept_from_the_title() {
+        assert!(swallowed_when_kept(wm::WM_ACTIVATEAPP, 0));
+        assert!(!swallowed_when_kept(wm::WM_ACTIVATEAPP, 1));
+        assert!(swallowed_when_kept(wm::WM_ACTIVATE, wm::WA_INACTIVE as usize));
+        assert!(swallowed_when_kept(wm::WM_ACTIVATE, (7 << 16) | wm::WA_INACTIVE as usize));
+        assert!(!swallowed_when_kept(wm::WM_ACTIVATE, wm::WA_ACTIVE as usize));
+        assert!(!swallowed_when_kept(wm::WM_ACTIVATE, wm::WA_CLICKACTIVE as usize));
+        assert!(swallowed_when_kept(wm::WM_KILLFOCUS, 0));
+        assert!(!swallowed_when_kept(wm::WM_SETFOCUS, 0));
+        assert!(!swallowed_when_kept(wm::WM_SIZE, 0));
+    }
 }
 
 /// How a close asked of the window is logged when sent to the title's primary window.

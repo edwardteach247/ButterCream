@@ -573,6 +573,18 @@ struct Entry {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
+/// Discards optional decoded records still waiting for disk write. The writer's
+/// active batch and destinations in progress keep their reservations (`20-tequila 5f62b8b`).
+pub(super) fn release_queued() -> usize {
+    let Some(store) = STORE.get() else {
+        return 0;
+    };
+    let discarded = std::mem::take(&mut *store.queue.lock().unwrap_or_else(|e| e.into_inner()));
+    let count = discarded.len();
+    drop(discarded);
+    count
+}
+
 fn parse_cap_bytes(raw: Option<&str>) -> Option<u64> {
     raw?.trim().parse::<u64>().ok().map(|gb| gb.saturating_mul(1 << 30))
 }
@@ -2074,5 +2086,28 @@ mod tests {
         let big2 = r.take_scratch(4096);
         assert_eq!(big2.as_ptr(), ptr);
         assert_eq!(big2[3000], 0x5A);
+    }
+
+    #[test]
+    fn release_queued_drops_waiting_entries_without_touching_active_batch() {
+        let dir = dir("release-queued");
+        let store = store_in(&dir, 64 << 20);
+        let f = file();
+        let k1 = Key::of(&f, &request(0x1000, 16));
+        let k2 = Key::of(&f, &request(0x2000, 16));
+        let first = Wanted { key: k1, file: &f }.keep(&[1; 16]).unwrap();
+        let second = Wanted { key: k2, file: &f }.keep(&[2; 16]).unwrap();
+        store.queue.lock().unwrap().push_back(Entry { key: k1, path: f.path.clone(), bytes: first });
+        let active = store.queue.lock().unwrap().pop_front().unwrap();
+        store.queue.lock().unwrap().push_back(Entry { key: k2, path: f.path.clone(), bytes: second });
+        let discarded = std::mem::take(&mut *store.queue.lock().unwrap());
+        assert_eq!(discarded.len(), 1);
+        drop(discarded);
+        assert_eq!(active.bytes.0, [1; 16]);
+        assert!(!claims().lock().unwrap().contains(&k2));
+        assert!(claims().lock().unwrap().contains(&k1));
+        drop(active);
+        assert!(!claims().lock().unwrap().contains(&k1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

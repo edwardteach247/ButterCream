@@ -196,6 +196,20 @@ fn track_valloc_commit(base: usize, size: usize, gpu_opt: bool) {
     }
 }
 
+fn release_valloc_commit(base: usize, release: impl FnOnce() -> bool) -> bool {
+    let mut regions = VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if !release() {
+        return false;
+    }
+    if let Some(old) = regions.remove(&base) {
+        atomic_sub_sat(&VALLOC_COMMITTED, old.size);
+        if old.gpu_opt {
+            atomic_sub_sat(&VALLOC_GPU_OPT, old.size);
+        }
+    }
+    true
+}
+
 fn untrack_valloc_commit(base: usize) {
     let mut regions = VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(old) = regions.remove(&base) {
@@ -1693,8 +1707,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block registered in `ALLOC_REGISTRY`.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            untrack_valloc_commit(address as usize);
-            VirtualFree(address, 0, MEM_RELEASE);
+            release_valloc_commit(address as usize, || VirtualFree(address, 0, MEM_RELEASE) != 0);
             return;
         }
         let user = address.cast::<u8>();

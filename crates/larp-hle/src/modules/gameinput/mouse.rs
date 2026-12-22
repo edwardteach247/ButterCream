@@ -354,11 +354,54 @@ fn take_raw_motion() -> (i32, i32) {
     unpack_motion(RAW_MOTION.swap(0, Ordering::Relaxed))
 }
 
-static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
-/// The poll after a default wheel notch's press shows none so quick notches stay
-/// separate presses in `taps` (`larpcity/larp`).
-static WHEEL_GAP: AtomicBool = AtomicBool::new(false);
-const WHEEL_BACKLOG: i32 = 8;
+/// One immediate press and up to eight waiting. Keep the oldest on overflow (`02-larpcity #501`).
+const WHEEL_BACKLOG: usize = 8;
+
+#[derive(Clone, Copy)]
+struct Wheel {
+    presses: [i32; 1 + WHEEL_BACKLOG],
+    len: usize,
+    gap: bool,
+}
+
+impl Wheel {
+    const EMPTY: Self = Self { presses: [0; 1 + WHEEL_BACKLOG], len: 0, gap: false };
+
+    fn push(&mut self, mut delta: i32) {
+        const NOTCH: i32 = 120;
+        // A reversal starts a new press instead of cancelling an unread notch.
+        if let Some(last) = self.presses[..self.len].last_mut()
+            && last.signum() == delta.signum()
+        {
+            let add = delta.saturating_abs().min(NOTCH - last.abs()) * delta.signum();
+            *last += add;
+            delta -= add;
+        }
+        while delta != 0 && self.len < self.presses.len() {
+            let press = delta.clamp(-NOTCH, NOTCH);
+            self.presses[self.len] = press;
+            self.len += 1;
+            delta -= press;
+        }
+    }
+
+    fn poll(&mut self) -> i32 {
+        if std::mem::take(&mut self.gap) || self.len == 0 {
+            return 0;
+        }
+        let press = self.presses[0];
+        self.presses.copy_within(1..self.len, 0);
+        self.len -= 1;
+        self.gap = true;
+        press
+    }
+}
+
+static WHEEL: Mutex<Wheel> = Mutex::new(Wheel::EMPTY);
+
+fn wheel_queue() -> std::sync::MutexGuard<'static, Wheel> {
+    WHEEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Synthetic virtual keys for bindable `WheelUp` / `WheelDown` actions (`ReVictory` #689).
 const KEY_WHEEL_UP: u8 = 0x0E;
@@ -409,18 +452,7 @@ impl WheelPresses {
 }
 
 fn wheel_press() -> i32 {
-    const NOTCH: i32 = 120;
-    if WHEEL_GAP.swap(false, Ordering::Relaxed) {
-        return 0;
-    }
-    let mut notch = 0;
-    let _ = WHEEL_ACCUM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |acc| {
-        notch = acc.clamp(-NOTCH, NOTCH);
-        let most = WHEEL_BACKLOG * NOTCH;
-        Some((acc - notch).clamp(-most, most))
-    });
-    WHEEL_GAP.store(notch != 0, Ordering::Relaxed);
-    notch
+    wheel_queue().poll()
 }
 
 fn wheel_key_bit(captured: bool, up_bound: bool, down_bound: bool) -> u32 {
@@ -1381,7 +1413,10 @@ fn parse_vk(name: &str) -> Option<u8> {
         }
     }
     if let Some(hex) = s.strip_prefix("0X") {
-        if let Ok(v) = u8::from_str_radix(hex, 16) {
+        // `from_str_radix` accepts a leading sign; reject `0x+41` (#2078).
+        if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(v) = u8::from_str_radix(hex, 16)
+        {
             return Some(v);
         }
     }
@@ -2632,8 +2667,7 @@ pub fn mouse_captured() -> bool {
 
 pub(super) fn discard_motion() {
     RAW_MOTION.store(0, Ordering::Relaxed);
-    WHEEL_ACCUM.store(0, Ordering::Relaxed);
-    WHEEL_GAP.store(false, Ordering::Relaxed);
+    *wheel_queue() = Wheel::EMPTY;
     WHEEL_KEY_ACCUM.store(0, Ordering::Relaxed);
     SCOPE_WHEEL_ACCUM.store(0, Ordering::Relaxed);
     SCOPE_ZOOM.lock().unwrap_or_else(|e| e.into_inner()).reset();
@@ -2814,6 +2848,7 @@ fn handle_raw_keyboard_event(vkey: u16, make_code: u16, flags: u16) {
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
     RAW_INPUT_HWND.store(hwnd as usize, Ordering::Relaxed);
+    super::rawthread::note_game_window(hwnd);
     register_raw_keyboard(hwnd);
     if !mnk_enabled() || REGISTERED.swap(true, Ordering::Relaxed) {
         return;
@@ -3317,7 +3352,7 @@ pub fn handle_window_message(
                 } else {
                     i32::from(delta)
                 };
-                WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+                wheel_queue().push(signed);
                 SCOPE_WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
                 super::note_kb_mouse();
             }
@@ -5197,6 +5232,38 @@ mod tests {
         assert_eq!(parse_vk("F5"), Some(0x74));
         assert_eq!(parse_vk("NUM0"), Some(0x60));
         assert_eq!(parse_vk("0x45"), Some(0x45));
+        assert_eq!(parse_vk("0x+41"), None);
+        assert_eq!(parse_vk("0x"), None);
+    }
+
+    #[test]
+    fn wheel_reversal_keeps_unread_press_and_late_poll_keeps_gap() {
+        let mut wheel = Wheel::EMPTY;
+        wheel.push(240);
+        assert_eq!(wheel.poll(), 120);
+        wheel.push(-120);
+        assert_eq!([(); 6].map(|_| wheel.poll()), [0, 120, 0, -120, 0, 0]);
+
+        let mut partial = Wheel::EMPTY;
+        partial.push(180);
+        assert_eq!(partial.poll(), 120);
+        partial.push(-60);
+        assert_eq!([(); 5].map(|_| partial.poll()), [0, 60, 0, -60, 0]);
+
+        let mut smooth = Wheel::EMPTY;
+        for delta in [30, 90, -60, 30] {
+            smooth.push(delta);
+        }
+        assert_eq!([(); 6].map(|_| smooth.poll()), [120, 0, -60, 0, 30, 0]);
+
+        let mut wp = WheelPresses::default();
+        let t0 = Instant::now();
+        assert_eq!(wp.step(240, t0), Some(KEY_WHEEL_UP));
+        // Late poll past HOLD+GAP must still surface a release before the next notch (#3702).
+        let late = t0 + WheelPresses::HOLD + WheelPresses::GAP;
+        assert_eq!(wp.step(0, late), None);
+        assert_eq!(wp.step(0, late), None);
+        assert_eq!(wp.step(0, late + WheelPresses::GAP), Some(KEY_WHEEL_UP));
     }
 
     #[test]
