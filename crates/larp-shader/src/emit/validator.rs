@@ -13,15 +13,18 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 type Hresult = i32;
 
+#[cfg(windows)]
 #[repr(C)]
 struct Guid(u32, u16, u16, [u8; 8]);
 
+#[cfg(windows)]
 const CLSID_DXC_VALIDATOR: Guid = Guid(
     0x8ca3_e215,
     0xf728,
     0x4cf3,
     [0x8c, 0xdd, 0x88, 0xaf, 0x91, 0x75, 0x87, 0xa1],
 );
+#[cfg(windows)]
 const IID_IDXC_VALIDATOR: Guid = Guid(
     0xa6e8_2bd2,
     0x1fd7,
@@ -31,6 +34,7 @@ const IID_IDXC_VALIDATOR: Guid = Guid(
 /// `DxcValidatorFlags_InPlaceEdit`: sign the container we pass.
 const IN_PLACE_EDIT: u32 = 1;
 
+#[cfg(windows)]
 type CreateInstance =
     unsafe extern "system" fn(*const Guid, *const Guid, *mut *mut c_void) -> Hresult;
 
@@ -135,6 +139,7 @@ impl Validator {
     }
 
     /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
+    #[cfg(windows)]
     pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
         let name: Vec<u16> = path
             .map_or_else(|| "dxil.dll".into(), |p| p.as_os_str().to_owned())
@@ -163,6 +168,12 @@ impl Validator {
                 object: object.cast(),
             })
         }
+    }
+
+    /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
+    #[cfg(not(windows))]
+    pub fn load(_path: Option<&std::path::Path>) -> Result<Self, String> {
+        Err("dxil.dll validation is Windows-only".into())
     }
 
     /// Validates `container` and signs it in place; the error text if it
