@@ -157,6 +157,14 @@ impl Heap {
     pub(crate) fn end(&self) -> u64 {
         increment_shift(self.desc.kind).map_or(self.start, |shift| self.start + (u64::from(self.desc.count) << shift))
     }
+
+    /// Returns `(start, shift, span_bytes)` once so hot loops (`stage_lists`,
+    /// `direct_constants`) avoid re-decoding `desc.kind` or dividing by 32 per slot.
+    #[inline(always)]
+    pub(crate) fn bounds(&self) -> Option<(u64, u32, u64)> {
+        let shift = increment_shift(self.desc.kind)?;
+        Some((self.start, shift, u64::from(self.desc.count) << shift))
+    }
 }
 
 const VIEWS_KIND: u32 = 0;
@@ -4921,27 +4929,12 @@ fn create_placed_srv_buffer_non_dim1(
 pub(super) unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> ([u64; 12], u64) {
     // SAFETY: caller verified `rp` points to 14 `u32`s (`rp[0] == 1`) and
     // `dp` points to 16 `u32`s (`dp[1] == 1`). Words `dp[12..16]` are unused.
+    // On x86-64, `read_unaligned` emits identical `mov` instructions as aligned
+    // reads when pointers are 8B-aligned, avoiding a branch mispredict and halved
+    // I-cache footprint when guest structs mix 4B and 8B alignment.
     unsafe {
         #[cfg(target_endian = "little")]
         {
-            if ((rp as usize | dp as usize) & 7) == 0 {
-                let lanes = [
-                    1u64,
-                    rp.add(2).cast::<u64>().read(),
-                    rp.add(4).cast::<u64>().read(),
-                    rp.add(6).cast::<u64>().read(),
-                    rp.add(8).cast::<u64>().read(),
-                    rp.add(10).cast::<u64>().read(),
-                    u64::from(rp.add(12).read()),
-                    u64::from(dp.read()) | (1u64 << 32),
-                    u64::from(dp.add(2).read()),
-                    dp.add(4).cast::<u64>().read(),
-                    dp.add(6).cast::<u64>().read(),
-                    u64::from(dp.add(8).read()),
-                ];
-                let address = dp.add(10).cast::<u64>().read();
-                return (lanes, address);
-            }
             let lanes = [
                 1u64,
                 rp.add(2).cast::<u64>().read_unaligned(),
