@@ -1012,7 +1012,17 @@ impl Pressure {
         }
         self.hot = 0;
         if self.level == 0 {
-            self.calm = 0;
+            // Expire residual bounce backoff after a full quiet interval at level 0
+            // so a later unrelated spike does not pay stale backoff (`02-larpcity #708`).
+            if self.bounces != 0 {
+                self.calm = self.calm.saturating_add(elapsed);
+                if self.calm >= LOWER_FRAMES {
+                    self.bounces = 0;
+                    self.calm = 0;
+                }
+            } else {
+                self.calm = 0;
+            }
             return None;
         }
         // Above `CARD_OVER_MOST` (emergency L3/L4): recover quickly (120 frames) once
@@ -1052,6 +1062,51 @@ impl Pressure {
 }
 
 static PRESSURE: Mutex<Pressure> = Mutex::new(Pressure::new());
+
+/// Per-interval VRAM headroom & overrun summary (`96-vdl-fsr` `BudgetWindow`, `W15E-5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BudgetWindow {
+    samples: u64,
+    over_target: u64,
+    at_budget: u64,
+    min_headroom_mb: Option<i64>,
+}
+
+impl BudgetWindow {
+    const EMPTY: Self = Self { samples: 0, over_target: 0, at_budget: 0, min_headroom_mb: None };
+
+    fn record(&mut self, f: Figures) {
+        if f.budget == 0 {
+            return;
+        }
+        self.samples += 1;
+        self.over_target += u64::from(f.used > f.target());
+        self.at_budget += u64::from(f.used >= f.budget);
+        // Subtract before rounding to MiB so even a 1-byte overrun stays negative.
+        let room = ((i128::from(f.budget) - i128::from(f.used)) >> 20) as i64;
+        self.min_headroom_mb = Some(self.min_headroom_mb.map_or(room, |min| min.min(room)));
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::EMPTY)
+    }
+}
+
+static BUDGET_WINDOW: Mutex<BudgetWindow> = Mutex::new(BudgetWindow::EMPTY);
+static PAGING_SEEN: AtomicU64 = AtomicU64::new(0);
+static URGENT_TRIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a paging stall asked for an urgent empty card-heap trim (`idle_ms = 0`)
+/// since the last sweep (`V7-A7d`, `LARP_PAGING_SHED`).
+pub(crate) fn take_urgent_trim() -> bool {
+    URGENT_TRIM.swap(false, Relaxed)
+}
+
+/// Whether a new paging stall sheds VRAM now: requires `LARP_PAGING_SHED` on and
+/// card usage at or past target (`82-cal 4bb9eca`, `96-vdl-fsr`).
+fn sheds_for_stall(new_stall: bool, on: bool, card: Option<Figures>) -> bool {
+    new_stall && on && card.is_some_and(|f| f.used >= f.target())
+}
 
 /// Post-spill card heap residency repromotion (`12-funk-larp 485522a7`): once VRAM
 /// crosses `f.budget` and later settles `>= 128 MiB` below budget, re-apply `Critical`
@@ -1375,9 +1430,26 @@ pub fn band_drop(band: u32) -> u32 {
 pub(crate) fn pressure_tick() {
     let fig = cached_figures().filter(|f| f.budget != 0);
     if let Some(f) = fig {
+        if let Ok(mut w) = BUDGET_WINDOW.try_lock() {
+            w.record(f);
+        }
         repromote_after_spill(f);
         let elastic_cap = elastic_cap_for(f, ASKED.load(Relaxed));
         let _ = crate::pager::elastic_tick(f.used, elastic_cap);
+    }
+    // Check lock-free paging stall counter outside descriptor-heap and submit locks (`V7-A7d`).
+    let stalls = crate::residency::paging_stalls();
+    let seen = PAGING_SEEN.swap(stalls, Relaxed);
+    if sheds_for_stall(stalls > seen, crate::residency::paging_shed_enabled(), fig) {
+        URGENT_TRIM.store(true, Relaxed);
+        crate::mips::request_spill_trim();
+        tracing::info!(
+            stalls,
+            new_stalls = stalls - seen,
+            used_mb = fig.map_or(0, |f| f.used >> 20),
+            target_mb = fig.map_or(0, |f| f.target() >> 20),
+            "card memory: paging stall at/past target; requested urgent heap trim (LARP_PAGING_SHED)"
+        );
     }
     if tracing::enabled!(tracing::Level::INFO) {
         let now_ms = spike_now_ms();
@@ -2022,15 +2094,41 @@ fn budget_triggers_low_vram(budget: u64) -> bool {
     budget < LOW_VRAM_UNDER
 }
 
-fn budget_triggers_share(budget: u64) -> bool {
-    if crate::host::uma_opt() && !has_explicit_budget() {
+fn budget_triggers_share_for(
+    budget: u64,
+    is_uma: bool,
+    has_explicit: bool,
+    eff_mem: u64,
+    on_wine: bool,
+    rt_off: bool,
+) -> bool {
+    // With RT off on discrete <10 GiB GPUs (e.g. GTX 1660 Super), no scene structures
+    // consume VRAM and auto alias-pool sharing caused black phone / color-block artifacts
+    // (`09-darner 4a8a3193`); explicit `LARP_ALIAS_SHARE=1` still overrides in `alias_mode`.
+    if rt_off && !on_wine && !has_explicit && budget < LOW_VRAM_UNDER {
+        return false;
+    }
+    if is_uma && !has_explicit {
         // On AMD APU UMA (e.g., Strix Halo RDNA 3.5 with >= 10 GiB effective GPU memory),
         // avoid unnecessary alias-pool sharing to prevent edge halos while still sharing on
         // constrained < 10 GiB APUs (`17-revive 53ba261`; explicit `--card-budget` honored per `38-neon-tequila`).
-        return crate::host::host().is_some_and(|h| h.effective_gpu_memory() < LOW_VRAM_UNDER);
+        return eff_mem < LOW_VRAM_UNDER;
     }
-    let limit = if crate::host::on_wine() { SHARE_UNDER_WINE } else { SHARE_UNDER };
+    let limit = if on_wine { SHARE_UNDER_WINE } else { SHARE_UNDER };
     budget < limit
+}
+
+fn budget_triggers_share(budget: u64) -> bool {
+    let is_uma = crate::host::uma_opt();
+    let has_explicit = has_explicit_budget();
+    let eff_mem = if is_uma && !has_explicit {
+        crate::host::host().map_or(0, |h| h.effective_gpu_memory())
+    } else {
+        0
+    };
+    let on_wine = crate::host::on_wine();
+    let rt_off = crate::rt::hw_rt_expected_off();
+    budget_triggers_share_for(budget, is_uma, has_explicit, eff_mem, on_wine, rt_off)
 }
 
 /// Extra VRAM bytes requested back by other pools (`heaps::take` allocating a new
@@ -2261,6 +2359,27 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     };
     let commit_str = commit::summary_line();
     let trim_str = trim::summary_line();
+    let win = BUDGET_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let win_str = if win.samples > 0 {
+        format!(
+            "; budget_window: over_target={}/{} at_budget={} min_headroom_mb={}",
+            win.over_target,
+            win.samples,
+            win.at_budget,
+            win.min_headroom_mb.unwrap_or(0)
+        )
+    } else {
+        String::new()
+    };
+    let [tex_live, placed_n, placed_b, held_n, held_b] = crate::resource::texture_memory_summary();
+    let tex_str = format!(
+        "; tex_mem: live={} MB placed={} ({} MB) evicted_held={} ({} MB)",
+        mb(tex_live),
+        placed_n,
+        mb(placed_b),
+        held_n,
+        mb(held_b)
+    );
     let kept_mips_mb = mb(kept);
     let auto_drop = PRESSURE_LEVEL.load(Relaxed);
     // `85-vodka-slim`: driver/DLSS/swap-chain VRAM not tracked by any named pool.
@@ -2269,7 +2388,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}{non_local_str}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}{compact_str}; unnamed_card_mb={unnamed_card_mb}, kept_mips_mb={kept_mips_mb}, auto_drop={auto_drop}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB) and {} for the kept side's ceiling ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB{commit_str}{trim_str}",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{win_str}{tex_str}{commit_str}{trim_str}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -3015,5 +3134,48 @@ mod tests {
         assert!(!super::aperture_tight_update(true, limit * 70 / 100, limit, 80));
         assert!(!super::aperture_tight_update(false, limit, limit, 0));
         assert!(!super::aperture_tight_update(false, limit, 0, 80));
+    }
+
+    #[test]
+    fn budget_window_paging_shed_bounce_expiry_and_rt_off_share_guard() {
+        let mut w = super::BudgetWindow::EMPTY;
+        w.record(Figures { budget: 10 << 30, system: 10 << 30, used: (10 << 30) + 1 });
+        assert_eq!(w.samples, 1);
+        assert_eq!(w.over_target, 1);
+        assert_eq!(w.at_budget, 1);
+        assert_eq!(w.min_headroom_mb, Some(-1)); // 1-byte overrun stays negative
+        let taken = w.take();
+        assert_eq!(taken.samples, 1);
+        assert_eq!(w, super::BudgetWindow::EMPTY);
+
+        let f_over = Figures { budget: 10 << 30, system: 10 << 30, used: 10 << 30 };
+        let f_under = Figures { budget: 10 << 30, system: 10 << 30, used: 4 << 30 };
+        assert!(super::sheds_for_stall(true, true, Some(f_over)));
+        assert!(!super::sheds_for_stall(false, true, Some(f_over)));
+        assert!(!super::sheds_for_stall(true, false, Some(f_over)));
+        assert!(!super::sheds_for_stall(true, true, Some(f_under)));
+
+        // `02-larpcity #708`: bounces expire only after a full quiet interval at level 0.
+        let mut p = super::Pressure::new();
+        p.bounces = 2;
+        let mut frame = 1u64;
+        let calm = super::PressureSampleInput {
+            refused: 0,
+            card_over: false,
+            card_over_budget: false,
+            protect_near: false,
+        };
+        for _ in 0..(super::LOWER_FRAMES - 1) {
+            assert!(p.step(calm, frame).is_none());
+            frame += 1;
+        }
+        assert_eq!(p.bounces, 2);
+        assert!(p.step(calm, frame).is_none());
+        assert_eq!(p.bounces, 0);
+
+        // `09-darner 4a8a3193`: disable auto alias_share on <10 GiB when RT is off.
+        assert!(!super::budget_triggers_share_for(6 << 30, false, false, 0, false, true));
+        assert!(super::budget_triggers_share_for(6 << 30, false, false, 0, false, false));
+        assert!(super::budget_triggers_share_for(6 << 30, false, true, 0, false, true));
     }
 }

@@ -480,10 +480,7 @@ impl Sparse {
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
-        let width = size.max(1).next_multiple_of(chunk);
-        if width / chunk > u64::from(u32::MAX) {
-            return None;
-        }
+        let width = checked_reserved_width(size, chunk)?;
         let (use_enhanced_rtas, rtas_flags) = rtas_reserved_flags(state, rt_enhanced_barriers());
         let mut enhanced_made: Option<ID3D12Resource> = None;
         if use_enhanced_rtas
@@ -1356,4 +1353,33 @@ mod tests {
         assert!(!amd_whole_allotments_for(false, false, ram_32g, None));
         assert!(!amd_whole_allotments_for(false, false, ram_32g, Some("1")));
     }
+
+    #[test]
+    fn round_up_to_chunk_rejects_overflow_and_zero_chunk() {
+        assert_eq!(round_up_to_chunk(0, TILE), Some(TILE));
+        assert_eq!(round_up_to_chunk(1, TILE), Some(TILE));
+        assert_eq!(round_up_to_chunk(TILE, TILE), Some(TILE));
+        assert_eq!(round_up_to_chunk(TILE + 1, TILE), Some(2 * TILE));
+        assert_eq!(round_up_to_chunk(1, 0), None);
+        assert_eq!(round_up_to_chunk(u64::MAX, TILE), None);
+        assert_eq!(round_up_to_chunk(u64::MAX - TILE + 2, TILE), None);
+        assert_eq!(checked_reserved_width(u64::MAX, TILE), None);
+        assert_eq!(checked_reserved_width(TILE, TILE), Some(TILE));
+        assert_eq!(checked_reserved_width(TILE * (u64::from(u32::MAX) + 1), TILE), None);
+    }
+}
+
+/// Rounds `size.max(1)` up to a multiple of `chunk` without wrapping on
+/// `u64::MAX` (`01-vodka 7c5a5b3`, `#4762`).
+fn round_up_to_chunk(size: u64, chunk: u64) -> Option<u64> {
+    if chunk == 0 {
+        return None;
+    }
+    size.max(1).checked_next_multiple_of(chunk)
+}
+
+/// Checks if a sparse reserved resource can be created for `size` bytes.
+fn checked_reserved_width(size: u64, chunk: u64) -> Option<u64> {
+    let width = round_up_to_chunk(size, chunk)?;
+    (width / chunk <= u64::from(u32::MAX)).then_some(width)
 }

@@ -758,12 +758,43 @@ fn wait_for(fence: &ID3D12Fence, value: u64, deadline: Instant) -> windows::core
 /// VRAM pressure tracking can inspect [`paging_stalls`] without taking locks
 /// inside a descriptor-heap or submission wait (`82-cal 4bb9eca`, vodka#4608).
 const BEAT: Duration = Duration::from_millis(50);
+const STALL_LOG_EVERY_MS: u64 = 1_000;
 static STALLS: AtomicU64 = AtomicU64::new(0);
+static LAST_STALL_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Number of paging waits that have outlived one 50 ms [`BEAT`].
-#[allow(dead_code)]
 pub(crate) fn paging_stalls() -> u64 {
     STALLS.load(Ordering::Relaxed)
+}
+
+/// Whether a paging stall at/past VRAM target sheds VRAM immediately and triggers
+/// an urgent empty card-heap trim (`LARP_PAGING_SHED`, default ON unless `0`).
+pub(crate) fn paging_shed_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag_on(std::env::var("LARP_PAGING_SHED").ok().as_deref());
+        tracing::info!(on, "residency: shed VRAM after paging stall (LARP_PAGING_SHED)");
+        on
+    })
+}
+
+fn note_paging_stall_drain(value: u64, began: Instant, result: &windows::core::Result<()>) {
+    let now_ms = crate::host::now_ms();
+    let prev = LAST_STALL_LOG_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < STALL_LOG_EVERY_MS
+        || LAST_STALL_LOG_MS
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    tracing::info!(
+        value,
+        waited_ms = began.elapsed().as_millis() as u64,
+        stalls = paging_stalls(),
+        timed_out = result.is_err(),
+        "residency: paging wait outlived 50 ms beat"
+    );
 }
 
 #[inline(never)]
@@ -773,7 +804,9 @@ fn wait_until(
     completed: impl FnMut() -> u64,
     register: impl FnOnce(HANDLE) -> windows::core::Result<()>,
 ) -> windows::core::Result<()> {
-    wait_until_with(
+    let began = Instant::now();
+    let mut stalled = false;
+    let res = wait_until_with(
         value,
         deadline,
         Instant::now,
@@ -786,9 +819,14 @@ fn wait_until(
         },
         std::thread::sleep,
         || {
+            stalled = true;
             STALLS.fetch_add(1, Ordering::Relaxed);
         },
-    )
+    );
+    if stalled {
+        note_paging_stall_drain(value, began, &res);
+    }
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
