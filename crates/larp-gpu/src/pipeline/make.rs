@@ -429,6 +429,16 @@ impl InlineKey {
         Self { raw, hex }
     }
 
+    fn from_raw(raw: [u8; 16]) -> Self {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut hex = [0u8; 32];
+        for (i, byte) in raw.into_iter().enumerate() {
+            hex[i * 2] = HEX[usize::from(byte >> 4)];
+            hex[i * 2 + 1] = HEX[usize::from(byte & 0x0f)];
+        }
+        Self { raw, hex }
+    }
+
     #[inline]
     fn raw(&self) -> [u8; 16] {
         self.raw
@@ -793,6 +803,25 @@ fn should_keep_resident(key: &str, computes: bool) -> bool {
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
         let key = inline_key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        Self::build_with_key(shaders, graphics, key)
+    }
+
+    /// Constructs a [`Pending`] reusing a precomputed 16-byte pipeline key from
+    /// `created-pipelines.idx` (avoids re-formatting and BLAKE3-hashing graphics
+    /// state + shader hashes for every listed pipeline at boot).
+    pub(crate) fn new_with_key(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Arc<GraphicsState>>,
+        raw_key: [u8; 16],
+    ) -> Pending {
+        Self::build_with_key(shaders, graphics, InlineKey::from_raw(raw_key))
+    }
+
+    fn build_with_key(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Arc<GraphicsState>>,
+        key: InlineKey,
+    ) -> Pending {
         let computes = matches!(shaders.as_slice(), [only] if only.stage == "compute");
         let keep_resident = should_keep_resident(&key, computes);
         Pending {
@@ -3551,7 +3580,6 @@ fn listed() {
         let idx_t0 = Instant::now();
         let catalog = super::created::container_catalog();
         let shd_idx = super::created::open_shader_index(&catalog);
-        let mut stored = super::created::ListedShaders::indexed(catalog.bytes(), &shd_idx);
         let pipe_cat = super::created::pipeline_catalog();
         let pipe_idx = super::created::open_pipeline_index(&pipe_cat);
         let idx_ms = idx_t0.elapsed().as_millis() as u64;
@@ -3585,7 +3613,7 @@ fn listed() {
             }
         }
         let total_listed = pipe_idx.entries.len() as u64;
-        let mut selected: Vec<usize> = if used_only {
+        let selected: Vec<usize> = if used_only {
             let mut out = Vec::with_capacity(used_raw.len().saturating_mul(2).min(pipe_idx.entries.len()));
             for (i, e) in pipe_idx.entries.iter().enumerate() {
                 if e.is_compute()
@@ -3603,21 +3631,59 @@ fn listed() {
         };
         let skipped_by_idx = total_listed.saturating_sub(selected.len() as u64);
         let filter_ms = filter_t0.elapsed().as_millis() as u64;
-        let decode_t0 = Instant::now();
+        let resolve_t0 = Instant::now();
+        let pipe_bytes = pipe_cat.bytes();
+        let mut prepared = Vec::with_capacity(selected.len());
+        let mut unique_keys: crate::host::FastSet<(&'static str, u64)> =
+            crate::host::FastSet::with_capacity_and_hasher(selected.len().min(shd_idx.entries.len()), Default::default());
+        for i in selected {
+            let entry = &pipe_idx.entries[i];
+            if let Some(listed) = super::created::prepare_at(pipe_bytes, entry) {
+                for &(stage, hash) in listed.shaders_slice() {
+                    unique_keys.insert((stage, hash));
+                }
+                prepared.push((i, listed));
+            }
+        }
+        let unique_shaders = unique_keys.len() as u64;
+        let resolved = super::created::resolve_shader_idx_parallel(&shd_idx, catalog.bytes(), &unique_keys);
+        let resolve_ms = resolve_t0.elapsed().as_millis() as u64;
+        let pending_t0 = Instant::now();
         let mut sibling_candidates: Vec<([u8; 16], Arc<Pending>)> = Vec::new();
+        let mut base_batch: Vec<Arc<Pending>> = Vec::new();
+        let mut queued_batch: Vec<Arc<Pending>> = Vec::new();
         let mut kept_resident_total = used_exact.len();
         let mut siblings_promoted = 0usize;
         let record_families = family_index::enabled();
+        let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
+        let opening = (!offline).then(super::opening::previous).flatten();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for i in selected.drain(..) {
+        let prepare_for_batch = |p: &Arc<Pending>, base: &mut Vec<Arc<Pending>>, bulk: &mut Vec<Arc<Pending>>| -> bool {
+            if p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
+                return false;
+            }
+            if p.computes()
+                && let Some(opening_set) = opening
+                && !opening_set.contains(p.key())
+            {
+                p.lazy.store(true, Ordering::Relaxed);
+            }
+            if warm::defers(p) {
+                return false;
+            }
+            if fast_play_should_base(p, false) {
+                base.push(Arc::clone(p));
+            } else {
+                bulk.push(Arc::clone(p));
+            }
+            true
+        };
+        for (i, listed) in prepared {
             let entry = &pipe_idx.entries[i];
-            let Some(listed) = super::created::prepare_at(pipe_cat.bytes(), entry) else {
-                continue;
-            };
             let raw_shaders = listed.shaders_slice();
             let shaders: Option<Vec<Arc<Shader>>> = raw_shaders
                 .iter()
-                .map(|&(stage, hash)| stored.resolve_hash(stage, hash))
+                .map(|&(stage, hash)| resolved.get(&(stage, hash)).cloned())
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
@@ -3625,7 +3691,7 @@ fn listed() {
             };
             let is_graphics = !entry.is_compute();
             let sig = entry.shader_set_sig;
-            let p = shared(Pending::new(shaders, listed.graphics()));
+            let p = shared(Pending::new_with_key(shaders, listed.graphics(), entry.pipeline_key));
             if record_families && is_graphics && p.graphics.is_some() {
                 family_index::record(&p);
             }
@@ -3643,7 +3709,7 @@ fn listed() {
                 // saves hundreds of MiB of RAM + driver PSO VRAM and ~8s of boot.
                 sibling_candidates.push((sig, Arc::clone(&p)));
             }
-            if queue(&p, false) {
+            if prepare_for_batch(&p, &mut base_batch, &mut queued_batch) {
                 queued += 1;
             }
             if p.graphics.is_some() && with_variant_raw.contains(&entry.pipeline_key) {
@@ -3656,12 +3722,12 @@ fn listed() {
                 {
                     sibling_candidates.push((sig, Arc::clone(&q)));
                 }
-                if queue(&q, false) {
+                if prepare_for_batch(&q, &mut base_batch, &mut queued_batch) {
                     variants += 1;
                 }
             }
         }
-        let decode_queue_ms = decode_t0.elapsed().as_millis() as u64;
+        let pending_ms = pending_t0.elapsed().as_millis() as u64;
         let sib_t0 = Instant::now();
         if promote_siblings && !used_shader_sets.is_empty() {
             for (sig, p) in sibling_candidates {
@@ -3673,23 +3739,43 @@ fn listed() {
                     kept_resident_total += 1;
                     siblings_promoted += 1;
                     if p.warmed.swap(false, Ordering::Relaxed) && p.made.get().is_none() {
-                        start(&p, QUEUED);
+                        queued_batch.push(p);
                     }
                 }
             }
         }
         let siblings_ms = sib_t0.elapsed().as_millis() as u64;
+        let queue_t0 = Instant::now();
+        let (mut blob_ms, mut push_ms) = (0u64, 0u64);
+        if !base_batch.is_empty() {
+            let (bm, pm) = start_priority_batch(&base_batch, BASE);
+            blob_ms += bm;
+            push_ms += pm;
+        }
+        if !queued_batch.is_empty() {
+            let (bm, pm) = start_priority_batch(&queued_batch, QUEUED);
+            blob_ms += bm;
+            push_ms += pm;
+        }
+        let queue_ms = queue_t0.elapsed().as_millis() as u64;
+        let decode_queue_ms = resolve_ms + pending_ms + queue_ms;
         let (unique_states, intern_calls) = GraphicsState::intern_stats();
         tracing::info!(
             listed = total_listed,
             queued,
             skipped_by_idx,
+            unique_shaders,
             shader_idx_hit = shd_idx.from_cache,
             pipe_idx_hit = pipe_idx.from_cache,
             idx_ms,
             filter_ms,
-            decode_queue_ms,
+            resolve_ms,
+            pending_ms,
             siblings_ms,
+            blob_ms,
+            push_ms,
+            queue_ms,
+            decode_queue_ms,
             quad_mask_variants = variants,
             kept_resident_keys = used_exact.len(),
             siblings_promoted,
@@ -5572,29 +5658,79 @@ fn queue_family_siblings(siblings: &[Arc<Pending>]) -> (u64, u64) {
 }
 
 /// Queues a batch of `QUEUED` pipelines under a single `QUEUE` lock +
-/// `AVAILABLE.notify_all()` (used by offline `larp precompile` to avoid tens of
-/// thousands of lock/unlock/notify cycles before workers wake).
+/// `AVAILABLE.notify_all()` (used by offline `larp precompile` and startup `listed`).
 fn start_queued_batch<'a>(tasks: impl IntoIterator<Item = &'a Arc<Pending>>) {
+    let batch: Vec<Arc<Pending>> = tasks.into_iter().cloned().collect();
+    let _ = start_priority_batch(&batch, QUEUED);
+}
+
+/// Queues a batch of `priority` pipelines (`QUEUED` or `BASE`) under a single
+/// `QUEUE` lock + `AVAILABLE.notify_all()`. Precomputes `has_blob()` outside
+/// `QUEUE.lock()` (in parallel for large batches) so `entry_scope()` hashing
+/// and disk-index initialization never stall workers. Returns `(blob_ms, push_ms)`.
+fn start_priority_batch(tasks: &[Arc<Pending>], priority: u8) -> (u64, u64) {
+    if tasks.is_empty() {
+        return (0, 0);
+    }
     if !workers() {
         for p in tasks {
             if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
                 p.make();
             }
         }
-        return;
+        return (0, 0);
     }
+    let blob_t0 = Instant::now();
+    let has_dir = super::blobs::dir().is_some();
+    let blob_flags: Vec<bool> = if !has_dir {
+        vec![false; tasks.len()]
+    } else if tasks.len() < 256 {
+        tasks
+            .iter()
+            .map(|p| p.queue_state.load(Ordering::Relaxed) < priority && has_blob(p))
+            .collect()
+    } else {
+        // Warm `LibShardVault` / `disk_index` once before spawning short chunks.
+        let _ = has_blob(&tasks[0]);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+        let chunk_size = tasks.len().div_ceil(threads);
+        let parts: Vec<Vec<bool>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = tasks
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|p| p.queue_state.load(Ordering::Relaxed) < priority && has_blob(p))
+                            .collect::<Vec<bool>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        let mut out = Vec::with_capacity(tasks.len());
+        for part in parts {
+            out.extend(part);
+        }
+        out
+    };
+    let blob_ms = blob_t0.elapsed().as_millis() as u64;
+    let push_t0 = Instant::now();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let mut added = 0u64;
-    for p in tasks {
-        if p.queue_state.load(Ordering::Relaxed) >= QUEUED {
+    for (i, p) in tasks.iter().enumerate() {
+        if p.queue_state.load(Ordering::Relaxed) >= priority {
             continue;
         }
-        if let Some(new) = queue.push(p, QUEUED)
-            && new
-        {
-            added += 1;
-            if has_blob(p) {
-                WARMED_QUEUED.fetch_add(1, Ordering::Relaxed);
+        if let Some(new) = queue.push(p, priority) {
+            if new {
+                added += 1;
+                if blob_flags.get(i).copied().unwrap_or(false) {
+                    WARMED_QUEUED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if priority == BASE && !p.is_base.swap(true, Ordering::Relaxed) {
+                BASE_WAITING.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -5603,6 +5739,8 @@ fn start_queued_batch<'a>(tasks: impl IntoIterator<Item = &'a Arc<Pending>>) {
         PEAK.fetch_max(prev + added, Ordering::Relaxed);
         AVAILABLE.notify_all();
     }
+    drop(queue);
+    (blob_ms, push_t0.elapsed().as_millis() as u64)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8376,5 +8514,20 @@ mod tests {
         assert_eq!(idx.hits, 1);
         assert!(idx.take_siblings(0x1234, &first).is_empty());
         assert_eq!(idx.hits, 1);
+    }
+
+    #[test]
+    fn pending_new_with_key_matches_pending_new() {
+        let vs = test_shader("vertex", "0123456789abcdef");
+        let ps = test_shader("pixel", "fedcba9876543210");
+        let expected = Pending::new(vec![vs.clone(), ps.clone()], None);
+        let raw = key_bytes_of([("vertex", vs.hash.as_str()), ("pixel", ps.hash.as_str())].into_iter(), None);
+        let fast = Pending::new_with_key(vec![vs, ps], None, raw);
+        assert_eq!(fast.key(), expected.key());
+        assert_eq!(fast.key_raw(), expected.key_raw());
+        assert_eq!(
+            fast.keep_resident.load(Ordering::Relaxed),
+            expected.keep_resident.load(Ordering::Relaxed)
+        );
     }
 }
