@@ -38,6 +38,27 @@ use crate::native::RootType;
 /// triangle-only traversal fast path.
 const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 
+/// `LARP_RQ_HONOR_OPAQUE` (default ON; `=0` burn-in kill-switch):
+/// strips `RAY_FLAG_FORCE_NON_OPAQUE` (`0x2`) on `b58eb3ca6ee46427` sites `1..6, 8`
+/// (`mask == 0x58`) so DXR 1.1 hardware honors BLAS `GEOMETRY_FLAG_OPAQUE`
+/// (`LARP_RT_LEAF_OPAQUE`). Alpha-cutout foliage remains non-opaque in the BLAS
+/// and still enters the candidate loop. Verified Wave 10C: `-72.2%` candidates,
+/// `-31.7%` (`-1.21 ms/dispatch`) on `b58eb3ca`, `visual-guard ab -Hudless` clean,
+/// `A-B-A-B` `PresentMon 1440p`: `1% Low +2.05`, `p99 -4.13 ms` (non-overlapping).
+fn rq_honor_opaque_b58e() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_RQ_HONOR_OPAQUE")
+                .ok()
+                .as_deref()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 /// Iteration cap on opaque `RayQuery::Proceed` loops (`S4`, ReVIctory):
 /// `LARP_RQ_PROCEED_CAP` (default `512`; `0` = uncapped).
 fn rq_proceed_cap() -> u32 {
@@ -245,7 +266,15 @@ impl<'a> Lower<'a> {
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
-        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        let raw_flags = if rq_honor_opaque_b58e()
+            && super::super::by_hash::current_hash() == 0xb58e_b3ca_6ee4_6427
+            && site.mask == 0x58
+        {
+            site.flags & !0x2
+        } else {
+            site.flags
+        };
+        let flags = self.s.m.i32(raw_flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = if self.ray_queries.is_empty() {
             self.shared_ray_query()
         } else {
@@ -390,7 +419,15 @@ impl<'a> Lower<'a> {
         let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, mut ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
-        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        let raw_flags = if rq_honor_opaque_b58e()
+            && super::super::by_hash::current_hash() == 0xb58e_b3ca_6ee4_6427
+            && site.mask == 0x58
+        {
+            site.flags & !0x2
+        } else {
+            site.flags
+        };
+        let flags = self.s.m.i32(raw_flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let (valid, tmin, tmax) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         ray[6] = self.as_int(tmin);
