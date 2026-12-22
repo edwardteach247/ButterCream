@@ -4063,6 +4063,7 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
                     };
                     // SAFETY: an open list and live resources.
                     unsafe { list.list.ResourceBarrier(host_barriers) };
+                    crate::barriers::note_cbv_write_barrier();
                 }
             }
             scoped_bufs.clear();

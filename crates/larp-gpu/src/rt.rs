@@ -12785,7 +12785,13 @@ fn record_jobs(
                     if l.first(slab_key(r)) {
                         RawBufferBarrier::new(
                             r,
-                            [D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                            [
+                                D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                                    | D3D12_BARRIER_SYNC_COPY
+                                    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                                    | D3D12_BARRIER_SYNC_RAYTRACING,
+                                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            ],
                             [D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
                         )
                     } else {
@@ -13288,7 +13294,10 @@ fn record_jobs(
                                 &prep.arena,
                                 [
                                     if arena_first {
-                                        D3D12_BARRIER_SYNC_NONE
+                                        D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                                            | D3D12_BARRIER_SYNC_COPY
+                                            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                                            | D3D12_BARRIER_SYNC_RAYTRACING
                                     } else {
                                         D3D12_BARRIER_SYNC_COMPUTE_SHADING
                                     },
@@ -13309,7 +13318,10 @@ fn record_jobs(
                             &prep.counters,
                             [
                                 if counters_first {
-                                    D3D12_BARRIER_SYNC_NONE
+                                    D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                                        | D3D12_BARRIER_SYNC_COPY
+                                        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                                        | D3D12_BARRIER_SYNC_RAYTRACING
                                 } else {
                                     D3D12_BARRIER_SYNC_COMPUTE_SHADING
                                 },
@@ -13357,7 +13369,13 @@ fn record_jobs(
                         } else if arena_first {
                             post[n] = RawBufferBarrier::new(
                                 &prep.arena,
-                                [D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                                [
+                                    D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                                        | D3D12_BARRIER_SYNC_COPY
+                                        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                                        | D3D12_BARRIER_SYNC_RAYTRACING,
+                                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                ],
                                 [
                                     D3D12_BARRIER_ACCESS_NO_ACCESS,
                                     D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
@@ -13746,7 +13764,7 @@ fn record_jobs(
                         (true, true) => D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY,
                         (true, false) => D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                         (false, true) => D3D12_BARRIER_SYNC_COPY,
-                        (false, false) => D3D12_BARRIER_SYNC_NONE,
+                        (false, false) => D3D12_BARRIER_SYNC_ALL,
                     };
                     let pool_before_access = match (had_gpu_instances && write_array, scene_pool_copied) {
                         (true, true) => D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
@@ -14834,7 +14852,10 @@ fn record_jobs(
                 enh_before.push(RawBufferBarrier::new(
                     &p.resource,
                     [
-                        D3D12_BARRIER_SYNC_NONE,
+                        D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                            | D3D12_BARRIER_SYNC_COPY
+                            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                            | D3D12_BARRIER_SYNC_RAYTRACING,
                         D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
                     ],
                     [
@@ -15634,6 +15655,9 @@ pub(super) unsafe fn rt_buffer_barriers(l: &HostList, barriers: &[RawBufferBarri
     };
     // SAFETY: an open list; `RawBufferBarrier` is layout-identical to `D3D12_BUFFER_BARRIER`.
     unsafe { l.list7.Barrier(&[group]) };
+    if barriers.iter().any(|b| crate::barriers::is_writable_barrier_access(b.access[1].0 as u32)) {
+        crate::barriers::note_cbv_write_barrier();
+    }
 }
 
 /// Emits one global enhanced barrier on `l`.
@@ -15658,6 +15682,9 @@ unsafe fn rt_global_barrier(
     };
     // SAFETY: an open list; `global` outlives the call.
     unsafe { l.list7.Barrier(&[group]) };
+    if crate::barriers::is_writable_barrier_access(access[1].0 as u32) {
+        crate::barriers::note_cbv_write_barrier();
+    }
 }
 
 /// Returns `Some(is_top)` if `record_jobs` can hold its post-build barrier via `barriers::rtpar`.

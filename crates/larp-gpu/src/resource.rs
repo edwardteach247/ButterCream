@@ -1847,6 +1847,10 @@ pub(crate) struct HostTexture {
     /// via `take_known_zero_at_birth()` returning `false` (soundness under
     /// out-of-order submission & DISCARD compression invalidation).
     known_zero_at_birth: std::sync::atomic::AtomicBool,
+    /// True while a placed `poolheap` RT/DS (or S3-promoted RT) texture in a
+    /// `CREATE_NOT_ZEROED` heap has not yet received its one-time birth
+    /// `DiscardResource` (fixes D3D12 `id=1422` without losing `CREATE_NOT_ZEROED`).
+    needs_birth_discard: std::sync::atomic::AtomicBool,
     /// True when this aliased UAV-only texture was promoted with
     /// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET` (`#6604` / `V3-4.3` / S3) so
     /// `barriers::texture_aliased` routes it through `taken()` (skipping
@@ -2591,6 +2595,12 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
         }
     }
     host.promoted_rt = host.in_alias_pool && (r.desc.flags & 1) == 0 && (host.flags & 1) != 0;
+    if host.pool_token.is_some()
+        && crate::poolheap::not_zeroed_enabled()
+        && (host.flags & 3) != 0
+    {
+        host.needs_birth_discard.store(true, std::sync::atomic::Ordering::Release);
+    }
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
         add(N::Made, 1);
@@ -2954,6 +2964,7 @@ impl HostTexture {
             in_alias_pool: false,
             clear_color: None,
             known_zero_at_birth: std::sync::atomic::AtomicBool::new(false),
+            needs_birth_discard: std::sync::atomic::AtomicBool::new(false),
             promoted_rt: false,
             aliased_rtvs: std::sync::OnceLock::new(),
             vrs_watched: std::sync::atomic::AtomicBool::new(false),
@@ -3126,6 +3137,14 @@ impl HostTexture {
             .known_zero_at_birth
             .swap(false, std::sync::atomic::Ordering::AcqRel);
         false
+    }
+
+    /// Consumes the one-time birth `DiscardResource` flag for `CREATE_NOT_ZEROED`
+    /// placed RT/DS textures (`id=1422`).
+    #[inline]
+    pub(crate) fn take_birth_discard(&self) -> bool {
+        self.needs_birth_discard.load(std::sync::atomic::Ordering::Relaxed)
+            && self.needs_birth_discard.swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     /// Invalidates any birth-zero guarantee once a write, bind, or barrier touches this texture.

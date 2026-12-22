@@ -90,6 +90,12 @@ fn poolheap_not_zeroed_flag() -> D3D12_HEAP_FLAGS {
     })
 }
 
+/// Whether `poolheap` heaps are created with `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`.
+#[inline]
+pub(crate) fn not_zeroed_enabled() -> bool {
+    poolheap_not_zeroed_flag() == D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+}
+
 const PAGE: usize = 64 << 10;
 
 /// A title object at an address of the pool.

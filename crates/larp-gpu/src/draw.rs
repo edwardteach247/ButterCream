@@ -9469,31 +9469,64 @@ impl Sent {
     fn rebind_cbvs_cold(&mut self, list: &HostList, compute: bool, c: usize, ep: u64) {
         self.cbv_epoch[c] = ep;
         let cbv_k = Arg::Cbv as u8;
+        let srv_k = Arg::Srv as u8;
+        let tbl_k = Arg::Table as u8;
         let l = &list.list;
         for p in 0..SENT_INLINE {
-            if self.kinds[c][p] == cbv_k {
+            let k = self.kinds[c][p];
+            if k == cbv_k || k == srv_k || k == tbl_k {
                 let val = self.values[c][p];
                 if val != 0 {
-                    // SAFETY: open list; active root CBV slot already bound with live VA.
+                    // SAFETY: open list; active root CBV/SRV/table slot already bound with live VA/handle.
                     unsafe {
-                        if compute {
-                            l.SetComputeRootConstantBufferView(p as u32, val);
+                        if k == cbv_k {
+                            if compute {
+                                l.SetComputeRootConstantBufferView(p as u32, val);
+                            } else {
+                                l.SetGraphicsRootConstantBufferView(p as u32, val);
+                            }
+                        } else if k == srv_k {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(p as u32, val);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(p as u32, val);
+                            }
                         } else {
-                            l.SetGraphicsRootConstantBufferView(p as u32, val);
+                            let h = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val };
+                            if compute {
+                                l.SetComputeRootDescriptorTable(p as u32, h);
+                            } else {
+                                l.SetGraphicsRootDescriptorTable(p as u32, h);
+                            }
                         }
                     }
                 }
             }
         }
         for (idx, &(k, val)) in self.extra[c].iter().enumerate() {
-            if k == cbv_k && val != 0 {
+            if (k == cbv_k || k == srv_k || k == tbl_k) && val != 0 {
                 let param = (SENT_INLINE + idx) as u32;
-                // SAFETY: open list; active root CBV slot already bound with live VA.
+                // SAFETY: open list; active root CBV/SRV/table slot already bound with live VA/handle.
                 unsafe {
-                    if compute {
-                        l.SetComputeRootConstantBufferView(param, val);
+                    if k == cbv_k {
+                        if compute {
+                            l.SetComputeRootConstantBufferView(param, val);
+                        } else {
+                            l.SetGraphicsRootConstantBufferView(param, val);
+                        }
+                    } else if k == srv_k {
+                        if compute {
+                            l.SetComputeRootShaderResourceView(param, val);
+                        } else {
+                            l.SetGraphicsRootShaderResourceView(param, val);
+                        }
                     } else {
-                        l.SetGraphicsRootConstantBufferView(param, val);
+                        let h = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val };
+                        if compute {
+                            l.SetComputeRootDescriptorTable(param, h);
+                        } else {
+                            l.SetGraphicsRootDescriptorTable(param, h);
+                        }
                     }
                 }
             }
@@ -14548,6 +14581,7 @@ impl State {
                             // matching UAV descriptors, and `shadow.buffer` is kept alive.
                             unsafe {
                                 list.list7.Barrier(&[to_group]);
+                                crate::barriers::note_cbv_write_barrier();
                                 list.list.ClearUnorderedAccessViewUint(
                                     host_heap.gpu_handle(index),
                                     cpu,
@@ -14556,6 +14590,7 @@ impl State {
                                     &[],
                                 );
                                 list.list7.Barrier(&[from_group]);
+                                crate::barriers::note_cbv_write_barrier();
                             }
                             cleared_buffers += 1;
                             continue;
@@ -15513,6 +15548,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         list.note_compute_work();
+        self.sent.sync_cbvs(list, true);
         let (dx, dy, dz) = if infinite_gpu_sim() == InfiniteGpuSim::Tiny {
             (1, 1, 1)
         } else {
@@ -15535,6 +15571,7 @@ impl State {
             if crate::host::frame_compiler::enabled() && !pod_safe {
                 crate::host::frame_compiler::mark_pod_fallback(list.id());
             }
+            self.sent.sync_cbvs(list, true);
             let max_x = if dy == 1 && dz == 1 {
                 max_1d_x
             } else {
@@ -24353,6 +24390,7 @@ impl State {
             && is_cull_chain_pipeline(p);
         if kind == DISPATCH {
             crate::barriers::loom_dispatch(list);
+            self.sent.sync_cbvs(list, true);
             if crate::barriers::exposure_wait_active() {
                 for stage in &p.stages {
                     crate::barriers::exposure_wait(list, &stage.shader.hash);
@@ -26903,6 +26941,7 @@ impl State {
         };
 
         // 4. Emit ONE batched `ExecuteIndirect(N)` on `list.list`.
+        self.sent.sync_cbvs(list, compute);
         if !compute {
             crate::query::before_draw(list);
         }
@@ -28022,6 +28061,7 @@ unsafe fn emit_compute_uav_barrier7(list7: &ID3D12GraphicsCommandList7) {
     };
     // SAFETY: caller ensures `list7` is open and `global` lives across the call.
     unsafe { list7.Barrier(&[group]) };
+    crate::barriers::note_cbv_write_barrier();
 }
 
 /// Outcome of [`State::try_emit_mdei_batch`].
