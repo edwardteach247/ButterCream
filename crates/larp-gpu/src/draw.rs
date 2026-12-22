@@ -8468,6 +8468,8 @@ struct Sent {
     inline_consts: [[InlineConst; SENT_CONST_SLOTS]; 2],
     extra: [Vec<(u8, u64)>; 2],
     words: [Vec<Vec<u32>>; 2],
+    /// Last `barriers::cbv_write_barrier_epoch()` observed per bind point (`0=gfx, 1=cmp`).
+    cbv_epoch: [u64; 2],
     mdei_capture: MdeiRootCapture,
 }
 
@@ -8482,6 +8484,7 @@ impl Default for Sent {
             extra: Default::default(),
             inline_consts: [[InlineConst::default(); SENT_CONST_SLOTS]; 2],
             words: Default::default(),
+            cbv_epoch: [0; 2],
             mdei_capture_active: false,
             mdei_capture: MdeiRootCapture::default(),
         }
@@ -9440,6 +9443,60 @@ impl Sent {
         }
         if !self.extra[c].is_empty() {
             self.extra[c].iter_mut().for_each(|e| e.0 = 0);
+        }
+        self.cbv_epoch[c] = crate::barriers::cbv_write_barrier_epoch();
+    }
+
+    /// Rebinds any currently active root CBVs (`DATA_STATIC_WHILE_SET_AT_EXECUTE`)
+    /// after a writable `Global`/`Buffer` barrier occurred on this thread so D3D12
+    /// never reports `id=1003` — without flipping root CBVs to `DATA_VOLATILE`
+    /// (which forces NVIDIA `go_idle` WFIs, `pipeline/host.rs:4802`).
+    #[inline(always)]
+    fn sync_cbvs(&mut self, list: &HostList, compute: bool) {
+        if self.mdei_capture_active {
+            return;
+        }
+        let c = usize::from(compute);
+        let ep = crate::barriers::cbv_write_barrier_epoch();
+        if ep == self.cbv_epoch[c] {
+            return;
+        }
+        self.rebind_cbvs_cold(list, compute, c, ep);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rebind_cbvs_cold(&mut self, list: &HostList, compute: bool, c: usize, ep: u64) {
+        self.cbv_epoch[c] = ep;
+        let cbv_k = Arg::Cbv as u8;
+        let l = &list.list;
+        for p in 0..SENT_INLINE {
+            if self.kinds[c][p] == cbv_k {
+                let val = self.values[c][p];
+                if val != 0 {
+                    // SAFETY: open list; active root CBV slot already bound with live VA.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootConstantBufferView(p as u32, val);
+                        } else {
+                            l.SetGraphicsRootConstantBufferView(p as u32, val);
+                        }
+                    }
+                }
+            }
+        }
+        for (idx, &(k, val)) in self.extra[c].iter().enumerate() {
+            if k == cbv_k && val != 0 {
+                let param = (SENT_INLINE + idx) as u32;
+                // SAFETY: open list; active root CBV slot already bound with live VA.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootConstantBufferView(param, val);
+                    } else {
+                        l.SetGraphicsRootConstantBufferView(param, val);
+                    }
+                }
+            }
         }
     }
 
@@ -15254,6 +15311,7 @@ impl State {
             crate::barriers::loom_dispatch(list);
             false
         };
+        self.sent.sync_cbvs(list, true);
         self.observe_rr_dispatch(p);
         if rr_guard.0.is_some() {
             self.snapshot_rr_resolve(list, &mut rr_guard);
@@ -16530,6 +16588,7 @@ impl State {
             }
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
             crate::barriers::loom_work(list);
+            self.sent.sync_cbvs(list, false);
             crate::query::before_draw(list);
             let (mx, my, mz) = if infinite_gpu_sim() == InfiniteGpuSim::Tiny { (1, 1, 1) } else { (x, y, z) };
             match p.mesh_exec {
@@ -22876,6 +22935,7 @@ impl State {
                 self.clear_rect_indirect_cache();
             }
             list.note_draw_work(writes_uav);
+            self.sent.sync_cbvs(list, false);
             crate::query::before_draw(list);
             unsafe {
                 if expand_rects {
@@ -24050,6 +24110,7 @@ impl State {
                 crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
             }
             self.before_fsr_reactive_target(list, p);
+            self.sent.sync_cbvs(list, kind == DISPATCH);
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
             if pass_hoist_should_latch_drawn(mdei_pass_hoist_mode(), p.any_stores || p.any_uav_writes) {
                 self.pass_has_drawn = true;
@@ -25365,6 +25426,7 @@ impl State {
         if self.host_pipeline != pso_raw_cur || self.host_roots[0] != root_raw_cur {
             // Rare: pipeline/root mismatch (e.g. replacement/override), emit direct draw immediately.
             crate::barriers::loom_work(list);
+            self.sent.sync_cbvs(list, false);
             let writes_uav = !precise_gfx_uav_stage() || p.any_uav_writes;
             if p.any_stores {
                 list.bump_indirect_epoch();

@@ -9088,6 +9088,7 @@ unsafe fn record_buffer_copy_waw7(list7: &ID3D12GraphicsCommandList7, resource: 
         Offset: 0,
         Size: u64::MAX,
     };
+    crate::barriers::note_cbv_write_barrier();
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: 1,
@@ -9189,6 +9190,12 @@ unsafe fn record_buffer_transition7(
         Offset: 0,
         Size: u64::MAX,
     };
+    let writable = (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_ACCESS_COPY_DEST.0
+        | D3D12_BARRIER_ACCESS_COMMON.0) as u32;
+    if (access_after.0 as u32 & writable) != 0 {
+        crate::barriers::note_cbv_write_barrier();
+    }
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: 1,
@@ -26144,8 +26151,12 @@ impl Host {
                             sparse_bumped = true;
                         }
                     }
-                    rt_tiles_wait = self.behind_rt_tiles(queue);
                 }
+                // Always refresh `rt_tiles_wait` before launching `rt::buildq::boundary`:
+                // another thread may have flushed `sparse::send()` (queuing `CopyJob::RtTiles`
+                // onto `stream_copy_queue`) after `Host::submit` first checked `behind_rt_tiles`
+                // (`id=1047` on `'positions' pool'`).
+                rt_tiles_wait = self.behind_rt_tiles(queue);
             }
             let other = crate::queues::other(queue);
             let targeted = crate::rt::buildq::targeted_fences_enabled();

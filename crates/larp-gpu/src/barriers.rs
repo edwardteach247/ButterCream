@@ -5625,7 +5625,9 @@ impl Read {
                 crate::resource::alias_of(r.resource as crate::object::This).is_some(),
             )
         {
-            after = (before.0, ACCESS_NO_ACCESS, SYNC_NONE);
+            // Keep legal `(sync, access, layout)` instead of `SYNC_NONE` / `NO_ACCESS`,
+            // which poisons subsequent accesses in the same ExecuteCommandLists scope (`id=1417`).
+            after = before;
             crate::gbuffer::guide_layout_kept(slot);
         }
         if matches!(
@@ -7098,12 +7100,37 @@ fn record_plain(
     record_plain_checked(list7, globals, buffers, textures);
 }
 
+thread_local! {
+    /// Monotonic counter bumped on this recording thread whenever a `Global` or
+    /// `Buffer` Enhanced Barrier transitions a resource into a writable state
+    /// (`UNORDERED_ACCESS | COPY_DEST | COMMON`), so `draw::Sent` can rebind active
+    /// `DATA_STATIC_WHILE_SET_AT_EXECUTE` root CBVs (`id=1003`) without switching
+    /// them to `DATA_VOLATILE` (which triggers NVIDIA `go_idle` WFI storms).
+    static CBV_WRITE_BARRIER_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline(always)]
+pub(crate) fn cbv_write_barrier_epoch() -> u64 {
+    CBV_WRITE_BARRIER_EPOCH.with(|c| c.get())
+}
+
+#[inline(always)]
+pub(crate) fn note_cbv_write_barrier() {
+    CBV_WRITE_BARRIER_EPOCH.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
 fn record_plain_checked(
     list7: &ID3D12GraphicsCommandList7,
     globals: &[Global],
     buffers: &[Buffer],
     textures: &[Texture],
 ) {
+    const WRITABLE_ACCESS: u32 = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST | ACCESS_COMMON;
+    if globals.iter().any(|g| (g.access[1] & WRITABLE_ACCESS) != 0)
+        || buffers.iter().any(|b| (b.access[1] & WRITABLE_ACCESS) != 0)
+    {
+        note_cbv_write_barrier();
+    }
     let mut groups = [
         D3D12_BARRIER_GROUP::default(),
         D3D12_BARRIER_GROUP::default(),

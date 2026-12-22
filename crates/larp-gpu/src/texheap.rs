@@ -1574,7 +1574,8 @@ fn preseed_boot_spares(block: u64) {
         SpareSpec {
             size: block,
             alignment: 4 << 20,
-            flags: (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0 | D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0) as u32,
+            // Match `d3d12ma/shim.cpp`: RT/DS pools omit `CREATE_NOT_ZEROED` (`id=1422`).
+            flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32,
         },
     ];
     let small = small_block_size_for(block);
@@ -1595,7 +1596,7 @@ fn preseed_boot_spares(block: u64) {
         specs.push(SpareSpec {
             size: large,
             alignment: 4 << 20,
-            flags: (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0 | D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0) as u32,
+            flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32,
         });
     }
     let pool = spare_pool();

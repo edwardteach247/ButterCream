@@ -446,7 +446,10 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         const bool is_small = is_small_block_pool(&made, i);
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
-        pool.HeapFlags = holds(is_target) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
+        // Non-RT/DS pools use D3D12MA_RECOMMENDED_HEAP_FLAGS (CREATE_NOT_ZEROED) for speed;
+        // RT/DS pools stay zeroed so newly placed RT/DS textures never trigger D3D12 id=1422
+        // or expose uninitialized VRAM if read/copied before an initial Clear/Discard.
+        pool.HeapFlags = is_target ? holds(true) : (holds(false) | D3D12MA_RECOMMENDED_HEAP_FLAGS);
         // Non-RT/DS pools never hold MSAA textures; denying MSAA drops D3D12 heap
         // alignment from 4 MiB to 64 KiB, saving WDDM padding.
         pool.Flags = is_target ? D3D12MA::POOL_FLAG_NONE : D3D12MA::POOL_FLAG_MSAA_TEXTURES_ALWAYS_COMMITTED;
@@ -513,10 +516,70 @@ static inline D3D12_RESOURCE_ALLOCATION_INFO raw_allocation_info(ID3D12Device* d
 // A host that cannot place on 4 KiB answers with the default alignment, with a size made larger so
 // that it can align the texture itself (vkd3d-proton, where the driver wants more), or with no
 // size: each leaves `desc` as it was.
+// Conservative mip-0 byte check matching D3D12's 4 KiB placement rule:
+// 4 KiB alignment is only legal when the most detailed mip fits in <= 16 tiles (64 KiB).
+// Returns false for common shapes whose mip 0 exceeds 64 KiB to avoid D3D12 id=1380 warnings
+// and wasted GetResourceAllocationInfo crossings.
+static bool mip0_may_fit_64k(const D3D12_RESOURCE_DESC* desc) {
+    UINT64 bx = desc->Width;
+    UINT64 by = desc->Height;
+    UINT64 bz = (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? desc->DepthOrArraySize : 1;
+    UINT64 bpb = 0; // bytes per pixel or per 4x4 block
+    switch (desc->Format) {
+        case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB:
+        case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM:
+            bx = (bx + 3) / 4; by = (by + 3) / 4; bpb = 8; break;
+        case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB:
+        case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB:
+        case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC5_SNORM:
+        case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC6H_UF16: case DXGI_FORMAT_BC6H_SF16:
+        case DXGI_FORMAT_BC7_TYPELESS: case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB:
+            bx = (bx + 3) / 4; by = (by + 3) / 4; bpb = 16; break;
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
+            bpb = 16; break;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_UINT:
+        case DXGI_FORMAT_R16G16B16A16_SNORM: case DXGI_FORMAT_R16G16B16A16_SINT:
+        case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT:
+            bpb = 8; break;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_UINT: case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_UINT:
+        case DXGI_FORMAT_R8G8B8A8_SNORM: case DXGI_FORMAT_R8G8B8A8_SINT:
+        case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS: case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_UINT:
+        case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16G16_SINT:
+        case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT:
+        case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+            bpb = 4; break;
+        case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R8G8_UNORM:
+        case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R8G8_SNORM: case DXGI_FORMAT_R8G8_SINT:
+        case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_FLOAT:
+        case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_UINT:
+        case DXGI_FORMAT_R16_SNORM: case DXGI_FORMAT_R16_SINT:
+            bpb = 2; break;
+        case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UNORM:
+        case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8_SNORM: case DXGI_FORMAT_R8_SINT:
+        case DXGI_FORMAT_A8_UNORM:
+            bpb = 1; break;
+        default:
+            return true;
+    }
+    return bx <= 65536 && by <= 65536 && bz <= 65536 && (bx * by * bz * bpb) <= 65536;
+}
+
 static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* whole) {
     if (whole->SizeInBytes > SMALL_MOST || desc->Alignment != 0 || desc->SampleDesc.Count != 1 ||
         desc->Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
-        (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+        (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) ||
+        !mip0_may_fit_64k(desc))
         return false;
     desc->Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
     const D3D12_RESOURCE_ALLOCATION_INFO on = raw_allocation_info(device, desc);
