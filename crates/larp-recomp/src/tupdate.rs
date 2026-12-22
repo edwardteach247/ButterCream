@@ -126,8 +126,15 @@ fn hex_digest(bytes: [u8; 32]) -> String {
     out
 }
 
+/// Stage 2 paired `A-B-A-B` ETW winner (`2026-12-22`, Med `20.64 -> 18.44 ms`, `-10.7%`).
+/// Default **ON** with `=0`/`off`/`false`/`no` burn-in kill-switch for bisecting.
 fn requested(raw: Option<&std::ffi::OsStr>) -> bool {
-    raw == Some(std::ffi::OsStr::new("1"))
+    !raw.is_some_and(|v| {
+        matches!(
+            v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
 }
 
 /// Installs the pre-render hint independently of the `LARP_RECOMP` modules.
@@ -203,12 +210,13 @@ mod tests {
     }
 
     #[test]
-    fn opt_in_is_independent_and_strict() {
-        assert!(!requested(None));
-        for v in ["0", "", " 1", "2"] {
+    fn default_on_with_kill_switch() {
+        assert!(requested(None));
+        assert!(requested(Some(OsStr::new("1"))));
+        assert!(requested(Some(OsStr::new(""))));
+        for v in ["0", "off", "OFF", "false", "no"] {
             assert!(!requested(Some(OsStr::new(v))));
         }
-        assert!(requested(Some(OsStr::new("1"))));
     }
 
     #[cfg(windows)]

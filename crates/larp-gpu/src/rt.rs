@@ -13541,30 +13541,15 @@ fn record_jobs(
                 info.ScratchDataSizeInBytes
             };
             let title_scratch_short = job.scratch.is_some_and(|(_, r)| need > r);
+            // W15A-6 #1 (`37-legend 0fe08e19`): unconditionally fall back to layer-owned
+            // scratch on ANY `title_scratch_short` (including TLAS & non-leased BLAS) so
+            // existing RT structures stay alive instead of being dropped via `gone()`.
             let use_layer_scratch = if title_scratch_short {
+                C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
                 if refit_lease_on && (!job.top && (job.flags & 0x20 != 0 || job.leased)) {
-                    C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
                     REFIT[R_LAYER_SCRATCH].fetch_add(1, Ordering::Relaxed);
-                    true
-                } else {
-                    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
-                        let avail = job.scratch.map_or(0, |s| s.1);
-                        tracing::warn!(
-                            at = format_args!("{:#x}", job.dest),
-                            top = job.top,
-                            need,
-                            range = avail,
-                            updating,
-                            "host ray tracing: build scratch exceeds title buffer, refused (C_SCRATCH_SHORT)"
-                        );
-                    }
-                    C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                    if let Some(old) = gone(m, job.dest) {
-                        sc.dropped_structures.push(old);
-                    }
-                    continue;
                 }
+                true
             } else {
                 false
             };
