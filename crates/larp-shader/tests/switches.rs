@@ -81,7 +81,7 @@ fn named() -> BTreeMap<String, usize> {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
-            for prefix in ["LARP_", "RAVANA_"] {
+            for prefix in ["LARP_", "RAVANA_", "VCRR_"] {
                 let needle = format!("\"{prefix}");
                 for (at, _) in text.match_indices(&needle) {
                     let rest = &text[at + 1..];
