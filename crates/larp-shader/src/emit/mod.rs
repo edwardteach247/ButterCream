@@ -3924,4 +3924,205 @@ mod cache_key_completeness_tests {
             "translator source files missing from cache key (add to lib.rs::sources() or build.rs::SCOPED_SOURCES): {missing:?}"
         );
     }
+
+    /// Guards against drift between `build.rs::SCOPED_SOURCES` (`crate::SCOPED_DIGESTS`)
+    /// and the `gates` array in `emit/by_hash.rs` (`V7-A7a`).
+    #[test]
+    fn scoped_gates_match_scoped_digests_one_to_one() {
+        let gate_names = super::by_hash::scoped_gate_names();
+        let gate_set: BTreeSet<&str> = gate_names.iter().copied().collect();
+        assert_eq!(
+            gate_names.len(),
+            gate_set.len(),
+            "duplicate entries in by_hash::scoped_gates: {gate_names:?}"
+        );
+        let scoped_set: BTreeSet<&str> = crate::SCOPED_DIGESTS
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(
+            gate_set, scoped_set,
+            "by_hash::scoped_gates must match crate::SCOPED_DIGESTS 1-to-1"
+        );
+    }
+
+    /// Ensures `emit/legacy/*` never invalidate modern (`legacy::mask() == 0`) shaders,
+    /// each legacy flag opens only its governed files, and `emit/bvh_lift.rs` stays gated
+    /// to BVH / `all` shaders when `LARP_AUTO_BVH_LIFT != 0` (`V7-A7a`).
+    #[test]
+    fn scoped_legacy_and_bvh_gates_stay_isolated() {
+        use super::bvh_lift::{LiftMode, TEST_AUTO_BVH_LIFT};
+        use super::legacy::{LegacyShaderConfig, with_config};
+        use crate::native::{ComputeIo, HwStage, MeshIo, NativeProgram, StageIo};
+
+        struct LiftGuard(Option<LiftMode>);
+        impl Drop for LiftGuard {
+            fn drop(&mut self) {
+                TEST_AUTO_BVH_LIFT.set(self.0);
+            }
+        }
+        let with_lift = |mode: LiftMode, f: &dyn Fn()| {
+            let _g = LiftGuard(TEST_AUTO_BVH_LIFT.replace(Some(mode)));
+            f();
+        };
+        let gate_on = |prog: Option<&NativeProgram>, sited: bool, name: &str| -> bool {
+            super::by_hash::scoped_gates_for_test(0, prog, sited, false)
+                .into_iter()
+                .find(|(n, _)| *n == name)
+                .unwrap()
+                .1
+        };
+        let prog = |stage: HwStage, io: StageIo, code: Vec<u8>| NativeProgram {
+            stage,
+            wave64: false,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io,
+            code,
+        };
+        let mesh_io = || {
+            StageIo::Ms(MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads: 32,
+                max_vertices: 3,
+                max_primitives: 1,
+                topology: 2,
+                lds_bytes: 0,
+            })
+        };
+        let ps_io = || StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 0,
+            db_shader_control: 0,
+            cb_shader_mask: 0,
+            patches: Vec::new(),
+        };
+        let vs_io = || StageIo::Vs {
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        };
+        let cs_io = || StageIo::Cs(ComputeIo { rsrc2: 0, threads: [32, 1, 1] });
+
+        let endpgm = 0xBF81_0000_u32.to_le_bytes().to_vec();
+        let ps = prog(HwStage::Ps, ps_io(), endpgm.clone());
+        let vs = prog(HwStage::Vs, vs_io(), endpgm.clone());
+        let ms = prog(HwStage::Ms, mesh_io(), endpgm.clone());
+        let cs = prog(HwStage::Cs, cs_io(), endpgm);
+        // Undecodable byte sequence yields `Features::ALL` (fail-closed `features.bvh == true`).
+        let bvh_cs = prog(HwStage::Cs, cs_io(), vec![0xFF]);
+
+        // Modern GPU (`mask == 0`): zero legacy invalidation even for `sited` or `None`.
+        with_config(LegacyShaderConfig::default(), || {
+            for (p, sited) in [
+                (Some(&ps), false),
+                (Some(&vs), false),
+                (Some(&ms), false),
+                (Some(&cs), false),
+                (Some(&bvh_cs), false),
+                (Some(&ps), true),
+                (None, false),
+            ] {
+                for name in [
+                    "emit/legacy/bary.rs",
+                    "emit/legacy/mesh_corner.rs",
+                    "emit/legacy/mesh_expand.rs",
+                    "emit/legacy/mod.rs",
+                ] {
+                    assert!(!gate_on(p, sited, name), "{name} must stay off when legacy mask == 0");
+                }
+            }
+        });
+
+        // `bvh_lift.rs`: off on non-BVH shaders, on for BVH / sited / None, off when LiftMode::Off.
+        with_lift(LiftMode::Auto, &|| {
+            assert!(!gate_on(Some(&ps), false, "emit/bvh_lift.rs"));
+            assert!(!gate_on(Some(&cs), false, "emit/bvh_lift.rs"));
+            assert!(gate_on(Some(&bvh_cs), false, "emit/bvh_lift.rs"));
+            assert!(gate_on(Some(&ps), true, "emit/bvh_lift.rs"));
+            assert!(gate_on(None, false, "emit/bvh_lift.rs"));
+        });
+        with_lift(LiftMode::Off, &|| {
+            assert!(!gate_on(Some(&bvh_cs), false, "emit/bvh_lift.rs"));
+            assert!(gate_on(Some(&ps), true, "emit/bvh_lift.rs"));
+            assert!(gate_on(None, false, "emit/bvh_lift.rs"));
+        });
+
+        // `mesh_emul`: only `Ms` (and `None`) open `mesh_corner`, `mesh_expand`, `legacy/mod`.
+        with_config(
+            LegacyShaderConfig {
+                mesh_emul: true,
+                ..Default::default()
+            },
+            || {
+                assert!(gate_on(Some(&ms), false, "emit/legacy/mesh_corner.rs"));
+                assert!(gate_on(Some(&ms), false, "emit/legacy/mesh_expand.rs"));
+                assert!(gate_on(Some(&ms), false, "emit/legacy/mod.rs"));
+                assert!(gate_on(None, false, "emit/legacy/mesh_corner.rs"));
+                assert!(!gate_on(Some(&ps), false, "emit/legacy/mesh_corner.rs"));
+                assert!(!gate_on(Some(&cs), false, "emit/legacy/mesh_expand.rs"));
+                assert!(!gate_on(Some(&cs), false, "emit/legacy/mod.rs"));
+                assert!(!gate_on(Some(&ms), false, "emit/legacy/bary.rs"));
+            },
+        );
+
+        // `bary_compat` (NoGs): `Ps` opens `bary.rs` + `legacy/mod.rs`; `Vs`/`Ms`/`Cs` stay closed.
+        with_config(
+            LegacyShaderConfig {
+                bary_compat: true,
+                ..Default::default()
+            },
+            || {
+                assert!(gate_on(Some(&ps), false, "emit/legacy/bary.rs"));
+                assert!(gate_on(Some(&ps), false, "emit/legacy/mod.rs"));
+                assert!(!gate_on(Some(&vs), false, "emit/legacy/bary.rs"));
+                assert!(!gate_on(Some(&ms), false, "emit/legacy/bary.rs"));
+                assert!(!gate_on(Some(&cs), false, "emit/legacy/bary.rs"));
+            },
+        );
+
+        // `bary_compat` + `bary_exact` + `mesh_emul`: `Ps`, `Vs`, and `Ms` open `bary.rs`; `Cs` stays closed.
+        with_config(
+            LegacyShaderConfig {
+                mesh_emul: true,
+                bary_compat: true,
+                bary_exact: true,
+                ..Default::default()
+            },
+            || {
+                assert!(gate_on(Some(&ps), false, "emit/legacy/bary.rs"));
+                assert!(gate_on(Some(&vs), false, "emit/legacy/bary.rs"));
+                assert!(gate_on(Some(&ms), false, "emit/legacy/bary.rs"));
+                assert!(!gate_on(Some(&cs), false, "emit/legacy/bary.rs"));
+            },
+        );
+
+        // `no_native_16bit`: opens `legacy/mod.rs` across stages, leaves `bary`/mesh files closed.
+        with_config(
+            LegacyShaderConfig {
+                no_native_16bit: true,
+                ..Default::default()
+            },
+            || {
+                assert!(gate_on(Some(&cs), false, "emit/legacy/mod.rs"));
+                assert!(!gate_on(Some(&ms), false, "emit/legacy/mesh_corner.rs"));
+                assert!(!gate_on(Some(&ps), false, "emit/legacy/bary.rs"));
+            },
+        );
+
+        // `no_rt_miss`: opens `legacy/mod.rs` only for `all || features.bvh`.
+        with_config(
+            LegacyShaderConfig {
+                no_rt_miss: true,
+                ..Default::default()
+            },
+            || {
+                assert!(!gate_on(Some(&cs), false, "emit/legacy/mod.rs"));
+                assert!(gate_on(Some(&bvh_cs), false, "emit/legacy/mod.rs"));
+                assert!(gate_on(Some(&ps), true, "emit/legacy/mod.rs"));
+                assert!(gate_on(None, false, "emit/legacy/mod.rs"));
+            },
+        );
+    }
 }
