@@ -17115,11 +17115,13 @@ impl<'a> Lower<'a> {
             }
             let inside = title.map(|t| {
                 let (k, z) = (l.s.m.i32(t), l.s.m.i32(0));
-                let mut inside = l.s.m.cmp(c, pred::IULT, index, k);
-                if bytes != 0 {
-                    let ok = l.s.m.cmp(c, pred::IUGE, at, a);
-                    inside = l.s.m.bin(c, Bin::And, inside, ok);
-                }
+                // Guard only the final wrapped dword index (`at >> 2 < title_lds_dwords`).
+                // Do NOT add `at >= a`: RDNA2 `ds_read`/`ds_write` add the byte offset mod 2^32,
+                // so signed-negative `GroupId`-derived bases with a positive `offset:N`
+                // legitimately wrap into `[0, title_lds_dwords * 4)`. Rejecting `at < a`
+                // clamped valid halo/stencil LDS accesses to slot 0 and made flags, hair,
+                // bags, and foliage whip wildly (introduced in `2777568`).
+                let inside = l.s.m.cmp(c, pred::IULT, index, k);
                 index = l.s.m.select(c, inside, index, z);
                 inside
             });
