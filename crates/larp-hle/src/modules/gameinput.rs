@@ -1656,12 +1656,11 @@ fn menu_input(
     for pad in pads.iter().flatten() {
         // Controller toggle for the F10 settings menu:
         // Xbox Guide / PS / Switch Home (`ae21fca`), and (when `LARP_OVERLAY_PAD_CHORD`
-        // is enabled, default ON) View+Menu or LB+RB+View.
-        const CHORD_VIEW_MENU: u32 = VIEW | MENU;
+        // is enabled, default ON) LB+RB+View. `View+Menu` (Start+Select) is reserved
+        // for the VIper mod menu when loaded with `pad_menu_chord = "View+Menu"`.
         const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
         let pad_chord = overlay_pad_chord_enabled()
-            && ((pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
-                || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW);
+            && (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW;
         if (pad.buttons & GUIDE) != 0 || pad_chord {
             held |= menu::TOGGLE;
         }
@@ -2276,19 +2275,26 @@ impl State {
         mouse::retake_after_release();
         let pressure_mode = mouse::pad_partial_trigger_mode();
         let pad_chord = overlay_pad_chord_enabled();
+        let viper_start_select = pad_chord && viper_chord::active();
+        viper_chord::tick_pending_keyup(now_inst);
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             self.pad_pressure = Default::default();
             keys.clear();
         } else {
+            let mut trigger_viper = false;
             for (slot, pad) in pads.iter_mut().enumerate() {
                 match pad {
                     Some(p) => {
                         *p = self.pad_pressure[slot].apply(*p, pressure_mode, false);
                         if pad_chord {
-                            // `26-mandy` `ViewChord`: hold standalone View 100 ms so `View+Menu` /
-                            // `LB+RB+View` F10 chords do not leak View (world map) to the title.
-                            p.buttons = self.view_chords[slot].step(p.buttons, p.buttons, now_inst);
+                            // Hold standalone View (and Menu when VIper owns View+Menu)
+                            // 100 ms so `LB+RB+View` (F10) and `Start+Select` (VIper)
+                            // do not leak map/pause to the title behind either menu.
+                            let (buttons, fired) =
+                                self.view_chords[slot].step(p.buttons, p.buttons, now_inst, viper_start_select);
+                            p.buttons = buttons;
+                            trigger_viper |= fired;
                         } else {
                             self.view_chords[slot] = ViewChord::default();
                         }
@@ -2298,6 +2304,9 @@ impl State {
                         self.view_chords[slot] = ViewChord::default();
                     }
                 }
+            }
+            if trigger_viper {
+                viper_chord::on_start_select(now_inst);
             }
         }
         let mnk_disabled = mouse::live_disabled_by_user();
@@ -2441,8 +2450,9 @@ pub(super) fn sdl_allowed(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// Whether controller `View+Menu` / `LB+RB+View` F10 chords and the 100 ms `ViewChord`
-/// delay are enabled (`LARP_OVERLAY_PAD_CHORD=0` disables the delay; default ON).
+/// Whether controller `LB+RB+View` (F10) and `Start+Select` (VIper mod menu)
+/// chords and their 100 ms `ViewChord` delay are enabled (`LARP_OVERLAY_PAD_CHORD=0`
+/// disables the chords & delay; default ON). Guide/Home for F10 stays always ON.
 fn overlay_pad_chord_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -2502,34 +2512,34 @@ fn keep_screen_awake() {
     }
 }
 
-/// Settings-menu opening chords (`View + Menu` or `LB + RB + View`).
+/// Settings-menu opening chord (`LB + RB + View`) and VIper mod-menu chord (`View + Menu`).
 const CHORD_VIEW_MENU: u32 = VIEW | MENU;
 const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
 
-fn opening_chord(buttons: u32) -> u32 {
-    [CHORD_VIEW_MENU, CHORD_BUMPERS_VIEW]
-        .into_iter()
-        .filter(|&chord| buttons & chord == chord)
-        .fold(0, |all, chord| all | chord)
-}
-
-/// View pressed alone waits 100 ms for the rest of a settings-menu chord before
-/// reaching the title, and short taps are handed back for 150 ms (`26-mandy`).
-const VIEW_WAIT: Duration = Duration::from_millis(100);
-const VIEW_REPLAY: Duration = Duration::from_millis(150);
-const VIEW_REPLAYS_QUEUED: u8 = 3;
+/// View (and Menu when VIper owns `Start + Select`) pressed alone waits 100 ms for the
+/// rest of a chord before reaching the title, and short taps are handed back for 150 ms
+/// (`26-mandy`).
+const CHORD_WAIT: Duration = Duration::from_millis(100);
+const CHORD_REPLAY: Duration = Duration::from_millis(150);
+const CHORD_REPLAYS_QUEUED: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Default)]
-struct ViewHandBack {
+struct ButtonHandBack {
     replay: Option<Instant>,
     queued: u8,
     rest: bool,
     title_down: bool,
 }
 
-impl ViewHandBack {
+impl ButtonHandBack {
     fn queue(&mut self) {
-        self.queued = (self.queued + 1).min(VIEW_REPLAYS_QUEUED);
+        self.queued = (self.queued + 1).min(CHORD_REPLAYS_QUEUED);
+    }
+
+    fn cancel(&mut self) {
+        self.replay = None;
+        self.queued = 0;
+        self.rest = false;
     }
 
     fn replaying(&self) -> bool {
@@ -2537,8 +2547,8 @@ impl ViewHandBack {
     }
 
     fn hold_from(&mut self, from: Instant, now: Instant) {
-        if now < from + VIEW_REPLAY {
-            self.replay = Some(from + VIEW_REPLAY);
+        if now < from + CHORD_REPLAY {
+            self.replay = Some(from + CHORD_REPLAY);
         }
     }
 
@@ -2553,7 +2563,7 @@ impl ViewHandBack {
             out &= !bit;
         } else if self.queued > 0 && !self.title_down && out & bit == 0 {
             self.queued -= 1;
-            self.replay = Some(now + VIEW_REPLAY);
+            self.replay = Some(now + CHORD_REPLAY);
             out |= bit;
         }
         self.title_down = out & bit != 0;
@@ -2562,21 +2572,29 @@ impl ViewHandBack {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct ViewChord {
+struct ButtonDelay {
     since: Option<Instant>,
-    chord: bool,
     waited: bool,
     seen: Option<Instant>,
-    hand_back: ViewHandBack,
-    view_was: bool,
+    hand_back: ButtonHandBack,
+    was: bool,
 }
 
-impl ViewChord {
-    fn step(&mut self, buttons: u32, title: u32, now: Instant) -> u32 {
-        let view = buttons & VIEW != 0;
-        let was = std::mem::replace(&mut self.view_was, view);
-        let chord = opening_chord(buttons) & VIEW != 0;
-        if !view {
+impl ButtonDelay {
+    fn cancel(&mut self) {
+        self.since = None;
+        self.waited = false;
+        self.seen = None;
+        self.hand_back.cancel();
+    }
+
+    fn step(&mut self, down: bool, chord: bool, bit: u32, mut out: u32, now: Instant) -> u32 {
+        let was = std::mem::replace(&mut self.was, down);
+        if chord {
+            self.cancel();
+            return out;
+        }
+        if !down {
             if self.since.take().is_some() {
                 self.hand_back.queue();
             } else if self.waited {
@@ -2585,35 +2603,433 @@ impl ViewChord {
                     None => self.hand_back.queue(),
                 }
             }
-            self.chord = false;
             self.waited = false;
             self.seen = None;
-        } else if chord {
-            if !was || self.since.is_some() {
-                self.chord = true;
-            }
-            self.since = None;
         } else if !was {
             self.since = Some(now);
-        } else if self
-            .since
-            .is_some_and(|since| now.duration_since(since) >= VIEW_WAIT)
-        {
+        } else if self.since.is_some_and(|since| now.duration_since(since) >= CHORD_WAIT) {
             self.since = None;
             self.waited = true;
         }
-        let mut out = title;
         if self.since.is_some() {
-            out &= !VIEW;
+            out &= !bit;
+        }
+        out = self.hand_back.apply(out, bit, now);
+        if self.waited && self.seen.is_none() && out & bit != 0 && !self.hand_back.replaying() {
+            self.seen = Some(now);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ViewChord {
+    view: ButtonDelay,
+    menu: ButtonDelay,
+    chord: bool,
+    viper_fired: bool,
+}
+
+impl ViewChord {
+    fn step(&mut self, buttons: u32, title: u32, now: Instant, viper_start_select: bool) -> (u32, bool) {
+        let view = buttons & VIEW != 0;
+        let menu = buttons & MENU != 0;
+        let bumpers_view = buttons & CHORD_BUMPERS_VIEW == CHORD_BUMPERS_VIEW;
+        let start_select = viper_start_select && buttons & CHORD_VIEW_MENU == CHORD_VIEW_MENU;
+        let chord_now = bumpers_view || start_select;
+
+        let mut trigger_viper = false;
+        if !view && !menu {
+            self.chord = false;
+            self.viper_fired = false;
+        } else if chord_now {
+            self.chord = true;
+            if start_select && !self.viper_fired {
+                self.viper_fired = true;
+                trigger_viper = true;
+            }
+        }
+
+        let mut out = self.view.step(view, self.chord, VIEW, title, now);
+        if viper_start_select {
+            out = self.menu.step(menu, self.chord, MENU, out, now);
+        } else {
+            self.menu = ButtonDelay::default();
         }
         if self.chord {
             out &= !(VIEW | MENU);
         }
-        let out = self.hand_back.apply(out, VIEW, now);
-        if self.waited && self.seen.is_none() && out & VIEW != 0 && !self.hand_back.replaying() {
-            self.seen = Some(now);
+        (out, trigger_viper)
+    }
+}
+
+/// Coordinates `Start + Select` (`View + Menu`) with an installed VIper Framework mod menu:
+/// only activates when `viper_asi.dll` actually loaded AND `viper.toml` configures
+/// `pad_menu != false` with `pad_menu_chord = "View+Menu"` (any alias spelling).
+/// On XInput pads VIper reads `XInputGetState` directly (so we only suppress `VIEW | MENU`
+/// from the game); on native DualSense / Switch pads that XInput cannot see, we send one
+/// momentary Win32 key tap for `[keys] menu` (default `F4`) while the title is focused.
+mod viper_chord {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct MenuKey {
+        vk: u16,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Cfg {
+        start_select: bool,
+        menu_key: Option<MenuKey>,
+    }
+
+    fn key_vk(name: &str) -> Option<u16> {
+        let s = name.trim();
+        if s.len() == 1 {
+            let b = s.as_bytes()[0].to_ascii_uppercase();
+            if b.is_ascii_alphanumeric() {
+                return Some(u16::from(b));
+            }
         }
-        out
+        let lower = s.to_ascii_lowercase();
+        Some(match lower.as_str() {
+            "f1" => 0x70, "f2" => 0x71, "f3" => 0x72, "f4" => 0x73,
+            "f5" => 0x74, "f6" => 0x75, "f7" => 0x76, "f8" => 0x77,
+            "f9" => 0x78, "f10" => 0x79, "f11" => 0x7A, "f12" => 0x7B,
+            "insert" | "ins" => 0x2D, "delete" | "del" => 0x2E,
+            "home" => 0x24, "end" => 0x23,
+            "pageup" | "pgup" => 0x21, "pagedown" | "pgdn" => 0x22,
+            "tab" => 0x09, "pause" => 0x13, "space" => 0x20,
+            "backquote" | "grave" | "tilde" => 0xC0,
+            "minus" => 0xBD, "equal" | "equals" => 0xBB,
+            "bracketleft" | "lbracket" => 0xDB, "bracketright" | "rbracket" => 0xDD,
+            "backslash" => 0xDC, "semicolon" => 0xBA, "quote" | "apostrophe" => 0xDE,
+            "comma" => 0xBC, "period" => 0xBE, "slash" | "/" => 0xBF,
+            "numpad0" | "num0" => 0x60, "numpad1" | "num1" => 0x61,
+            "numpad2" | "num2" => 0x62, "numpad3" | "num3" => 0x63,
+            "numpad4" | "num4" => 0x64, "numpad5" | "num5" => 0x65,
+            "numpad6" | "num6" => 0x66, "numpad7" | "num7" => 0x67,
+            "numpad8" | "num8" => 0x68, "numpad9" | "num9" => 0x69,
+            _ => return None,
+        })
+    }
+
+    fn parse_menu_key(val: &str) -> Option<MenuKey> {
+        for part in val.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                continue;
+            }
+            let (mut ctrl, mut shift, mut alt) = (false, false, false);
+            let mut vk = None;
+            let mut bad = false;
+            for tok in trimmed.split('+') {
+                let t = tok.trim();
+                match t.to_ascii_lowercase().as_str() {
+                    "ctrl" | "control" => ctrl = true,
+                    "shift" => shift = true,
+                    "alt" => alt = true,
+                    _ => match key_vk(t) {
+                        Some(code) => vk = Some(code),
+                        None => {
+                            bad = true;
+                            break;
+                        }
+                    },
+                }
+            }
+            if !bad {
+                if let Some(vk) = vk {
+                    return Some(MenuKey { vk, ctrl, shift, alt });
+                }
+            }
+        }
+        None
+    }
+
+    fn chord_is_view_menu(text: &str) -> bool {
+        let mut saw_view = false;
+        let mut saw_menu = false;
+        let mut count = 0usize;
+        for part in text.split('+') {
+            let norm: String = part
+                .chars()
+                .filter(|c| !matches!(c, ' ' | '-' | '_'))
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            match norm.as_str() {
+                "view" | "back" | "select" | "share" | "create" => saw_view = true,
+                "menu" | "start" | "options" => saw_menu = true,
+                _ => return false,
+            }
+            count += 1;
+        }
+        count == 2 && saw_view && saw_menu
+    }
+
+    fn strip_toml_value(raw: &str) -> String {
+        let t = raw.trim();
+        if let Some(rest) = t.strip_prefix('"') {
+            return rest.split('"').next().unwrap_or("").to_owned();
+        }
+        if let Some(rest) = t.strip_prefix('\'') {
+            return rest.split('\'').next().unwrap_or("").to_owned();
+        }
+        t.split('#').next().unwrap_or("").trim().to_owned()
+    }
+
+    fn parse_viper_toml(text: &str) -> Cfg {
+        let mut section = String::new();
+        let mut pad_menu = true;
+        let mut start_select = false;
+        let mut menu_seen = false;
+        let mut menu_key = Some(MenuKey { vk: 0x73, ctrl: false, shift: false, alt: false }); // F4
+        for raw in text.lines() {
+            let line = raw.trim().trim_start_matches('\u{feff}');
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('[') {
+                if let Some((name, _)) = rest.split_once(']') {
+                    section = name.trim().to_ascii_lowercase();
+                }
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let key = k.trim().to_ascii_lowercase();
+            let val = strip_toml_value(v);
+            if section == "viper" || section.is_empty() {
+                match key.as_str() {
+                    "pad_menu" => {
+                        pad_menu = matches!(
+                            val.to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        );
+                    }
+                    "pad_menu_chord" => start_select = chord_is_view_menu(&val),
+                    _ => {}
+                }
+            } else if section == "keys" && key == "menu" {
+                menu_seen = true;
+                menu_key = parse_menu_key(&val);
+            }
+        }
+        let _ = menu_seen;
+        Cfg { start_select: pad_menu && start_select, menu_key }
+    }
+
+    fn load_cfg() -> Cfg {
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if let Some(root) = dir.parent() {
+                    candidates.push(root.join("viper").join("viper.toml"));
+                }
+                candidates.push(dir.join("viper").join("viper.toml"));
+            }
+        }
+        candidates.push(std::path::PathBuf::from("viper").join("viper.toml"));
+        for path in candidates {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let cfg = parse_viper_toml(&text);
+                tracing::info!(
+                    path = %path.display(),
+                    start_select = cfg.start_select,
+                    menu_vk = ?cfg.menu_key.map(|k| k.vk),
+                    "input: loaded VIper Start+Select chord config"
+                );
+                return cfg;
+            }
+        }
+        Cfg { start_select: false, menu_key: None }
+    }
+
+    fn cfg() -> Cfg {
+        if !larp_loader::viper_loaded() {
+            return Cfg { start_select: false, menu_key: None };
+        }
+        static CFG: OnceLock<Cfg> = OnceLock::new();
+        *CFG.get_or_init(load_cfg)
+    }
+
+    pub(super) fn active() -> bool {
+        cfg().start_select
+    }
+
+    #[cfg(windows)]
+    const KEYUP_HOLD: Duration = Duration::from_millis(50);
+
+    #[cfg(windows)]
+    static PENDING_KEYUP: std::sync::Mutex<Option<(MenuKey, Instant)>> = std::sync::Mutex::new(None);
+
+    #[cfg(windows)]
+    fn xinput_has_start_select() -> bool {
+        use windows_sys::Win32::UI::Input::XboxController::{
+            XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_START, XINPUT_STATE, XInputGetState,
+        };
+        let mask = XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START;
+        for slot in 0..4u32 {
+            let mut st = XINPUT_STATE::default();
+            // SAFETY: plain out-buffer query.
+            if unsafe { XInputGetState(slot, &mut st) } == 0 && (st.Gamepad.wButtons & mask) == mask {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(windows)]
+    fn send_key(key: MenuKey, up: bool) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+        };
+        let flags = if up { KEYEVENTF_KEYUP } else { 0 };
+        let make = |vk: u16, f: u32| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: f, time: 0, dwExtraInfo: 0 },
+            },
+        };
+        let mut inputs = [make(0, 0); 4];
+        let mut n = 0usize;
+        if !up {
+            if key.ctrl { inputs[n] = make(0x11, flags); n += 1; }
+            if key.shift { inputs[n] = make(0x10, flags); n += 1; }
+            if key.alt { inputs[n] = make(0x12, flags); n += 1; }
+            inputs[n] = make(key.vk, flags); n += 1;
+        } else {
+            inputs[n] = make(key.vk, flags); n += 1;
+            if key.alt { inputs[n] = make(0x12, flags); n += 1; }
+            if key.shift { inputs[n] = make(0x10, flags); n += 1; }
+            if key.ctrl { inputs[n] = make(0x11, flags); n += 1; }
+        }
+        // SAFETY: stack array of `n` valid `INPUT` keyboard events.
+        unsafe {
+            SendInput(n as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn tick_pending_keyup(now: Instant) {
+        let mut slot = PENDING_KEYUP.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((key, release_at)) = *slot {
+            if now >= release_at {
+                *slot = None;
+                drop(slot);
+                send_key(key, true);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn tick_pending_keyup(_now: Instant) {}
+
+    #[cfg(windows)]
+    pub(super) fn on_start_select(now: Instant) {
+        let c = cfg();
+        if !c.start_select || !super::host::focused() || xinput_has_start_select() {
+            return;
+        }
+        let Some(key) = c.menu_key else { return };
+        let mut slot = PENDING_KEYUP.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        *slot = Some((key, now + KEYUP_HOLD));
+        drop(slot);
+        send_key(key, false);
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn on_start_select(_now: Instant) {}
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parses_viper_toml_start_select_and_menu_key() {
+            let t = r#"
+[viper]
+log_file = true
+pad_menu = true
+pad_menu_chord = "Select+Start"
+pad_menu_hold_ms = 0
+
+[keys]
+menu = "F4, M"
+"#;
+            let c = parse_viper_toml(t);
+            assert!(c.start_select);
+            assert_eq!(c.menu_key, Some(MenuKey { vk: 0x73, ctrl: false, shift: false, alt: false }));
+
+            let off = parse_viper_toml("[viper]\npad_menu = false\npad_menu_chord = \"View+Menu\"\n");
+            assert!(!off.start_select);
+
+            let other = parse_viper_toml("[viper]\npad_menu = true\npad_menu_chord = \"View+DPadDown\"\n");
+            assert!(!other.start_select);
+
+            let custom = parse_viper_toml("[viper]\npad_menu_chord = \"Share + Options\"\n[keys]\nmenu = \"Ctrl+Shift+K\"\n");
+            assert!(custom.start_select);
+            assert_eq!(custom.menu_key, Some(MenuKey { vk: u16::from(b'K'), ctrl: true, shift: true, alt: false }));
+
+            let unbound = parse_viper_toml("[viper]\npad_menu_chord = \"View+Menu\"\n[keys]\nmenu = \"none\"\n");
+            assert!(unbound.start_select);
+            assert_eq!(unbound.menu_key, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod view_chord_tests {
+    use super::{MENU, VIEW, ViewChord};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn start_leading_select_blocks_both_and_fires_once_when_viper_active() {
+        let t0 = Instant::now();
+        let mut vc = ViewChord::default();
+        // Start pressed alone: held back while waiting for Select.
+        let (out, fire) = vc.step(MENU, MENU, t0, true);
+        assert_eq!((out, fire), (0, false));
+        // Select arrives 30 ms later: both blocked, VIper triggers once.
+        let (out, fire) = vc.step(VIEW | MENU, VIEW | MENU, t0 + Duration::from_millis(30), true);
+        assert_eq!((out, fire), (0, true));
+        // Staying held: still blocked, does not re-fire.
+        let (out, fire) = vc.step(VIEW | MENU, VIEW | MENU, t0 + Duration::from_millis(120), true);
+        assert_eq!((out, fire), (0, false));
+        // Releasing Start first leaves Select blocked until both are released.
+        let (out, fire) = vc.step(VIEW, VIEW, t0 + Duration::from_millis(150), true);
+        assert_eq!((out, fire), (0, false));
+        let (out, fire) = vc.step(0, 0, t0 + Duration::from_millis(200), true);
+        assert_eq!((out, fire), (0, false));
+    }
+
+    #[test]
+    fn menu_passes_immediately_when_viper_inactive_while_view_delays() {
+        let t0 = Instant::now();
+        let mut vc = ViewChord::default();
+        let (out, fire) = vc.step(MENU, MENU, t0, false);
+        assert_eq!((out, fire), (MENU, false));
+        let (out, fire) = vc.step(VIEW, VIEW, t0 + Duration::from_millis(10), false);
+        assert_eq!((out, fire), (0, false));
+        let (out, fire) = vc.step(VIEW, VIEW, t0 + Duration::from_millis(120), false);
+        assert_eq!((out, fire), (VIEW, false));
+    }
+
+    #[test]
+    fn standalone_menu_tap_replays_when_viper_active() {
+        let t0 = Instant::now();
+        let mut vc = ViewChord::default();
+        assert_eq!(vc.step(MENU, MENU, t0, true), (0, false));
+        // Released after 40 ms -> queued replay fires MENU for 150 ms.
+        assert_eq!(vc.step(0, 0, t0 + Duration::from_millis(40), true), (MENU, false));
+        assert_eq!(vc.step(0, 0, t0 + Duration::from_millis(120), true), (MENU, false));
+        assert_eq!(vc.step(0, 0, t0 + Duration::from_millis(200), true), (0, false));
     }
 }
 

@@ -111,6 +111,12 @@ pub fn set_viper_compat(active: bool) {
     VIPER_COMPAT.store(active, Ordering::Release);
 }
 
+/// Returns whether `viper_asi.dll` was actually loaded during startup
+/// (ignoring any `LARP_VIPER_COMPAT=0` override).
+pub fn viper_loaded() -> bool {
+    VIPER_COMPAT.load(Ordering::Acquire)
+}
+
 /// Returns whether surgical VIper Framework compatibility is active:
 /// - Explicit `LARP_VIPER_COMPAT=0|off|false|no` always disables it (e.g. for future
 ///   upstream VIper releases that natively accept ButterCream's inline TLS & large pages).
