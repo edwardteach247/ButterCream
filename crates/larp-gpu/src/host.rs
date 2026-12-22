@@ -3294,16 +3294,22 @@ pub(crate) fn tick() {
     COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
 }
 
+/// Coarse milliseconds since start (falls back to `now_ms` before `tick`
+/// first moves `COARSE_MS`).
+pub(crate) fn coarse_ms() -> u64 {
+    match COARSE_MS.load(Ordering::Relaxed) {
+        0 => now_ms(),
+        ms => ms,
+    }
+}
+
 /// This moment, for telling later how long ago it was ([`long_ago`]): the
 /// frames begun so far (high half, `crate::frame::current`) and tenths of a
 /// second since the start, by [`COARSE_MS`] (the clock itself until that is
 /// first moved). Host copies of title memory and host textures note when
 /// they were last used with it.
 pub(crate) fn moment() -> u64 {
-    let ms = match COARSE_MS.load(Ordering::Relaxed) {
-        0 => now_ms(),
-        ms => ms,
-    };
+    let ms = coarse_ms();
     (crate::frame::current() << 32) | ((ms / 100) & 0xffff_ffff)
 }
 
@@ -3688,6 +3694,7 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    trim_card_work(now);
     crate::heaps::trim_idle(now);
     crate::ownedslab::sweep();
     trim_idle_bind_spares();
@@ -5350,18 +5357,37 @@ fn clock_both(state: &mut ClockState) {
 /// other queue put on it, in order, notes from when the queue stands at
 /// the wait (what was sent before it has run) until the other queue has
 /// reached the wait's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClockFenceWait {
+    Done,
+    Retry,
+    Failed,
+}
+
+fn clock_fence_wait_outcome(done: u64, target: u64, device_lost: bool) -> ClockFenceWait {
+    if device_lost || done == u64::MAX {
+        ClockFenceWait::Failed
+    } else if done >= target {
+        ClockFenceWait::Done
+    } else {
+        ClockFenceWait::Retry
+    }
+}
+
 /// Bounded device-lost-aware fence wait for background `CardClock` telemetry
-/// threads (never blocks forever in raw `INFINITE` on TDR or `WAIT_FAILED`).
+/// threads (never blocks forever in raw `INFINITE` on TDR or `WAIT_FAILED`, and
+/// re-reads `GetCompletedValue() >= value` after `WAIT_OBJECT_0` — clean-room
+/// hardening inspired by `38-neon-tequila 2203420`).
 fn wait_clock_fence(fence: &ID3D12Fence, value: u64, event: HANDLE) -> bool {
     use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    const MAX_SPURIOUS_WAKES: u32 = 4;
+    let mut spurious = 0u32;
     // SAFETY: plain query; `fence` and the caller's dedicated auto-reset `event`.
     unsafe {
-        let cur = fence.GetCompletedValue();
-        if cur == u64::MAX || lost() {
-            return false;
-        }
-        if cur >= value {
-            return true;
+        match clock_fence_wait_outcome(fence.GetCompletedValue(), value, lost()) {
+            ClockFenceWait::Done => return true,
+            ClockFenceWait::Failed => return false,
+            ClockFenceWait::Retry => {}
         }
         if fence.SetEventOnCompletion(value, event).is_err() {
             return false;
@@ -5369,7 +5395,19 @@ fn wait_clock_fence(fence: &ID3D12Fence, value: u64, event: HANDLE) -> bool {
         loop {
             let res = WaitForSingleObject(event, 1000);
             if res == WAIT_OBJECT_0 {
-                return true;
+                match clock_fence_wait_outcome(fence.GetCompletedValue(), value, lost()) {
+                    ClockFenceWait::Done => return true,
+                    ClockFenceWait::Failed => return false,
+                    ClockFenceWait::Retry => {
+                        spurious = spurious.saturating_add(1);
+                        if spurious >= MAX_SPURIOUS_WAKES
+                            || fence.SetEventOnCompletion(value, event).is_err()
+                        {
+                            return false;
+                        }
+                        continue;
+                    }
+                }
             }
             if res != WAIT_TIMEOUT || lost() || fence.GetCompletedValue() == u64::MAX {
                 return false;
@@ -11737,6 +11775,8 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
+    /// Last time (`coarse_ms`) when `fetched` was allocated or reused.
+    fetched_used_ms: u64,
     /// Ring write cursor in `differs` (dwords) for the next plan.
     taken: u32,
     /// Active `(start_dword, end_dword)` spans currently owned by in-flight
@@ -11780,6 +11820,91 @@ struct CardInflight {
 unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
+static CARD_WORK_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn card_work_fetched_idle(used_ms: u64, now: u64, idle_ms: u64) -> bool {
+    now.saturating_sub(used_ms) >= idle_ms
+}
+
+/// Plan/fence state checked before dropping `CardWork::fetched` (`02-larpcity 67e46a35c`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CardWorkOutstanding {
+    live_spans_busy: bool,
+    out: u32,
+    inflight_pending: bool,
+}
+
+impl CardWorkOutstanding {
+    fn of(work: &CardWork) -> Self {
+        Self {
+            live_spans_busy: !work.live_spans.is_empty(),
+            out: work.out,
+            inflight_pending: work
+                .inflight
+                .as_ref()
+                .is_some_and(|i| !i.brought.is_empty()),
+        }
+    }
+
+    fn idle(self) -> bool {
+        !self.live_spans_busy && self.out == 0 && !self.inflight_pending
+    }
+}
+
+fn card_work_fetched_trimmable(
+    used_ms: u64,
+    now: u64,
+    idle_ms: u64,
+    outstanding: CardWorkOutstanding,
+) -> bool {
+    outstanding.idle() && card_work_fetched_idle(used_ms, now, idle_ms)
+}
+
+/// Acquire `mutex` without blocking; returns `None` when another thread holds
+/// it and recovers cleanly from poisoning.
+fn lock_unless_busy<T>(mutex: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Drops idle `CardWork::fetched` staging buffers without stalling submission
+/// behind `card_back`'s fence wait (`02-larpcity 67e46a35c`).
+fn trim_card_work(now: u64) {
+    const FETCHED_IDLE_MS: u64 = 5_000;
+    let idle_ms = ram_idle_ms(available_physical_ram()).min(FETCHED_IDLE_MS);
+    let dropped = {
+        let Some(mut guard) = lock_unless_busy(&CARD_WORK) else {
+            return;
+        };
+        let Some(work) = guard.as_mut() else {
+            return;
+        };
+        if work.fetched.is_none()
+            || !card_work_fetched_trimmable(
+                work.fetched_used_ms,
+                now,
+                idle_ms,
+                CardWorkOutstanding::of(work),
+            )
+        {
+            return;
+        }
+        work.fetched_used_ms = 0;
+        work.fetched.take()
+    };
+    if let Some((_buf, _ptr, bytes)) = dropped {
+        CARD_WORK_TRIMMED.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(
+            bytes,
+            idle_ms,
+            trimmed = CARD_WORK_TRIMMED.load(Ordering::Relaxed),
+            "released idle CardWork::fetched staging buffer"
+        );
+    }
+}
 
 pub(crate) fn root_param_constants(
     shader_register: u32,
@@ -20389,7 +20514,9 @@ impl Host {
                     if copy_waves.note(dst_raw, dst_off, send.len) {
                         record_buffer_copy_waw7(&cmd.list7, &send.copy.buffer);
                     }
+                    if send.len > 0 {
                     cmd.list.CopyBufferRegion(&send.copy.buffer, dst_off, &send.upload, send.offset, send.len);
+                }
                     if send.tail > 0
                         && let Some(z) = self.zeros()
                     {
@@ -21388,7 +21515,9 @@ impl Host {
         // GPU completion via `COPY_RETIREMENTS` (async) or `retire` (sync).
         unsafe {
             for (dst, len) in &zeros {
-                list.CopyBufferRegion(dst, 0, source, 0, *len);
+                if *len > 0 {
+                    list.CopyBufferRegion(dst, 0, source, 0, *len);
+                }
             }
             if copy_enhanced_barrier_enabled(self.is_amd())
                 && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
@@ -24151,6 +24280,7 @@ impl Host {
                 pso,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
+                fetched_used_ms: 0,
                 taken: 0,
                 live_spans: Vec::new(),
                 out: 0,
@@ -24409,6 +24539,9 @@ impl Host {
                     }
                     let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
                         for &(a, b) in ranges {
+                            if b <= a {
+                                continue;
+                            }
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
                         }
@@ -24502,7 +24635,9 @@ impl Host {
                         crate::cardzones::layer(&list, true, "layer: copies between card copies");
                     }
                     for c in &copies {
-                        list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
+                        if c.len > 0 {
+                            list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
+                        }
                     }
                     crate::cardzones::layer_close(&list);
                     list.Close()?;
@@ -24657,7 +24792,13 @@ impl Host {
                     if !pre_uav_bufs.is_empty()
                         && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
                     {
-                        record_buffer_uavs7(&list7, &pre_uav_bufs, list.GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE);
+                        // Compare pass reads `r.shadow.buffer` as SRV after shader/copy writes
+                        // (`03-gimzzy d58db1d` `#130` `WRITES_BEFORE_COMPUTE`).
+                        crate::barriers::writes_before_compute_buffers(
+                            &list7,
+                            &pre_uav_bufs,
+                            list.GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                        );
                     }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
@@ -25040,7 +25181,9 @@ impl Host {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
                 for (shadow, lo, hi, at) in &pieces {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    if hi > lo {
+                        list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    }
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -25578,6 +25721,9 @@ impl Host {
                 let size = total.next_multiple_of(16 << 20);
                 work.fetched =
                     self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
+            }
+            if work.fetched.is_some() {
+                work.fetched_used_ms = coarse_ms();
             }
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
@@ -29986,9 +30132,14 @@ impl Host {
             if let Some(Ok(fault)) = fault1_res
                 && fault.PageFaultVA != 0
             {
-                let va = fault.PageFaultVA;
+                let raw = fault.PageFaultVA;
+                let va = sign_extended_fault(raw).unwrap_or(raw);
                 fault_va = Some(va);
-                text.push_str(&format!("; page fault at {va:#x}"));
+                if va != raw {
+                    text.push_str(&format!("; page fault at {raw:#x} (sign-extended to {va:#x})"));
+                } else {
+                    text.push_str(&format!("; page fault at {va:#x}"));
+                }
                 for (what, head) in [
                     ("inside", fault.pHeadExistingAllocationNode),
                     ("inside freed", fault.pHeadRecentFreedAllocationNode),
@@ -30017,9 +30168,14 @@ impl Host {
             } else if let Some(Ok(fault)) = fault0_res
                 && fault.PageFaultVA != 0
             {
-                let va = fault.PageFaultVA;
+                let raw = fault.PageFaultVA;
+                let va = sign_extended_fault(raw).unwrap_or(raw);
                 fault_va = Some(va);
-                text.push_str(&format!("; page fault (DRED0) at {va:#x}"));
+                if va != raw {
+                    text.push_str(&format!("; page fault (DRED0) at {raw:#x} (sign-extended to {va:#x})"));
+                } else {
+                    text.push_str(&format!("; page fault (DRED0) at {va:#x}"));
+                }
                 for (what, head) in [
                     ("inside", fault.pHeadExistingAllocationNode),
                     ("inside freed", fault.pHeadRecentFreedAllocationNode),
@@ -43028,9 +43184,21 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         if matches!(message, WM_ACTIVATE | WM_SIZE) {
             CHECK_FULLSCREEN.store(true, Ordering::Relaxed);
         }
-        if matches!(message, WM_DISPLAYCHANGE | WM_WINDOWPOSCHANGED) {
+        if message == WM_DISPLAYCHANGE {
             MONITOR_CHANGED.store(true, Ordering::Relaxed);
             crate::outputrate::bump_display_revision();
+        } else if message == WM_WINDOWPOSCHANGED {
+            use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+            static LAST_MONITOR: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            // SAFETY: live window handle on its own message thread.
+            let monitor = unsafe {
+                MonitorFromWindow(HWND(hwnd), MONITOR_DEFAULTTONEAREST).0 as usize
+            };
+            if LAST_MONITOR.swap(monitor, Ordering::Relaxed) != monitor {
+                MONITOR_CHANGED.store(true, Ordering::Relaxed);
+                crate::outputrate::bump_display_revision();
+            }
         }
         if let Some(focused) = focus_from_message(message, wparam) {
             set_window_focused(focused);
@@ -47451,5 +47619,64 @@ mod list_close_and_shared_warn_tests {
         assert_eq!(gate.record(2_499), None);
         assert_eq!(gate.record(2_500), Some(258));
         assert_eq!(gate.record(2_600), None);
+    }
+}
+
+/// Sign-extends a 48-bit DRED `PageFaultVA` when bit 47 is set and bits
+/// 48..63 are zero (`01-vodka 0d3b116` `#4764`).
+fn sign_extended_fault(va: u64) -> Option<u64> {
+    (va >> 47 == 1).then_some(va | 0xffff_0000_0000_0000)
+}
+
+#[cfg(test)]
+mod fault_clock_and_card_work_tests {
+    use super::{
+        CardWorkOutstanding, ClockFenceWait, card_work_fetched_trimmable,
+        clock_fence_wait_outcome, lock_unless_busy, sign_extended_fault,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn sign_extends_only_truncated_48_bit_fault_addresses() {
+        assert_eq!(sign_extended_fault(0xb802_1004_0000), Some(0xffff_b802_1004_0000));
+        assert_eq!(sign_extended_fault(0x8000_0000_0000), Some(0xffff_8000_0000_0000));
+        assert_eq!(sign_extended_fault(0xffff_ffff_ffff), Some(u64::MAX));
+        for va in [0x1_2345_6000, 0x7fff_ffff_ffff, 0xffff_b802_1004_0000, 0x1_8000_0000_0000] {
+            assert_eq!(sign_extended_fault(va), None, "{va:#x}");
+        }
+    }
+
+    #[test]
+    fn clock_fence_wait_requires_completed_value_and_rejects_device_loss() {
+        assert_eq!(clock_fence_wait_outcome(10, 10, false), ClockFenceWait::Done);
+        assert_eq!(clock_fence_wait_outcome(11, 10, false), ClockFenceWait::Done);
+        assert_eq!(clock_fence_wait_outcome(9, 10, false), ClockFenceWait::Retry);
+        assert_eq!(clock_fence_wait_outcome(u64::MAX, 10, false), ClockFenceWait::Failed);
+        assert_eq!(clock_fence_wait_outcome(10, 10, true), ClockFenceWait::Failed);
+    }
+
+    #[test]
+    fn card_work_trim_respects_idle_window_outstanding_work_and_busy_lock() {
+        let idle = CardWorkOutstanding::default();
+        assert!(!card_work_fetched_trimmable(1_000, 5_999, 5_000, idle));
+        assert!(card_work_fetched_trimmable(1_000, 6_000, 5_000, idle));
+        assert!(!card_work_fetched_trimmable(1_000, 9_000, 5_000, CardWorkOutstanding { live_spans_busy: true, ..idle }));
+        assert!(!card_work_fetched_trimmable(1_000, 9_000, 5_000, CardWorkOutstanding { out: 1, ..idle }));
+        assert!(!card_work_fetched_trimmable(1_000, 9_000, 5_000, CardWorkOutstanding { inflight_pending: true, ..idle }));
+
+        let held = Mutex::new(1u32);
+        let guard = held.lock().unwrap();
+        assert!(lock_unless_busy(&held).is_none());
+        drop(guard);
+        assert_eq!(lock_unless_busy(&held).as_deref(), Some(&1));
+
+        let poisoned = Arc::new(Mutex::new(7u32));
+        let clone = Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _g = clone.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert_eq!(lock_unless_busy(&poisoned).as_deref(), Some(&7));
     }
 }

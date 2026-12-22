@@ -1301,19 +1301,27 @@ pub(crate) enum Bound {
 /// ([`bound_split`]), paired with how their bound scales with resolution
 /// (Atlas Loom C53). By hash, in order.
 const OVER: &[(&str, OverKind)] = &[
+    ("002e93a6cc2aa355", OverKind::ByContent),          // TraceShadowRays_Half: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
+    ("07c93bfb77fecebb", OverKind::ByContent),          // TraceShadowRays_Full: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
+    ("0e64f14fae060d04", OverKind::ByContent),          // TraceShadowRays_Quarter: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
     ("0ea6fac38d096770", OverKind::ByContent),          // DenoiseShadowMaskLDSPacked: by content
     ("0f303afc7d91c03a", OverKind::ByContent),          // TrailMapBlitBlurCombineFade: 65,536 groups during world entry
     ("1a90e86251be0059", OverKind::ByContent),          // IndirectApplyDiffusionInScattering: 130,680 at 2160p (W14A-3, 02-larpcity #426)
     ("1f1fbd86759b3da2", OverKind::Tile8x8),            // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     ("2dc364df5d3278b8", OverKind::FinalGather16x16x8), // FinalGather_0_1_1_0: 115,200 at 1440p
     ("34992f2b65a789a5", OverKind::Tile8x8),            // TemporalResolve1_Alpha: 129,600 at 2160p
+    ("4e816e1ef600ddcf", OverKind::ByContent),          // TraceShadowRays_Fullres: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
     ("559d9f0184e15fe3", OverKind::ByContent),          // TraceShadowRays_Checkerboard: by content
     ("71883e40620a567a", OverKind::Tile8x8),            // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
     ("731a39171b568298", OverKind::ByContent),          // IndirectApplyDiffusionInScattering_HeatHaze: 130,680 at 2160p (W14A-3, 02-larpcity #426)
     ("940c2635dc1312f4", OverKind::FinalGather16x16x8), // FinalGather_1_1_1_0: 115,200 at 1440p
+    ("96ccb14ef981fd85", OverKind::ByContent),          // TraceShadowRays_Eighth: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
+    ("a7ea75e2653e54d1", OverKind::ByContent),          // DenoiseShadowMaskLDS: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
+    ("b1eb5db361c10621", OverKind::ByContent),          // DenoiseShadowMaskPoissonDisc: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
     ("b96880482a17f632", OverKind::Tile8x8),            // ProjDecalReduceClassification_Vectorized
     ("c4183d3cbee28e8e", OverKind::Tile8x8),            // ProjDecalResolve_Vectorized
     ("cad2edef5ecea3ba", OverKind::Tile8x8),            // Transmission: 129,600 at 2160p
+    ("dbdbf36298727135", OverKind::ByContent),          // TraceShadowRays_FullAdaptive: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
     ("e4a9f58e3acfcf7b", OverKind::Tile8x8),            // ProjDecalResolve_Scalarized
 ];
 
@@ -4456,6 +4464,26 @@ mod tests {
         assert_eq!(bounded_at("1a90e86251be0059", false, false, false), None);
         assert_eq!(bounded_at("731a39171b568298", false, false, false), None);
         assert_eq!(bounded_at("0f303afc7d91c03b", false, false, false), Some(Bound::Unread));
+    }
+
+    #[test]
+    fn shadow_ray_and_denoise_passes_split_in_over_and_stay_disjoint() {
+        assert!(OVER.windows(2).all(|w| w[0].0 < w[1].0), "OVER must stay sorted");
+        for h in [
+            "002e93a6cc2aa355",
+            "07c93bfb77fecebb",
+            "0e64f14fae060d04",
+            "4e816e1ef600ddcf",
+            "96ccb14ef981fd85",
+            "a7ea75e2653e54d1",
+            "b1eb5db361c10621",
+            "dbdbf36298727135",
+        ] {
+            assert!(OVER.binary_search_by_key(&h, |&(k, _)| k).is_ok(), "{h} missing from OVER");
+            assert!(OVER_Q3.binary_search(&h).is_err(), "{h} must not duplicate OVER_Q3");
+            assert!(BOUNDED.binary_search_by_key(&h, |&(k, _)| k).is_err(), "{h} must not duplicate BOUNDED");
+            assert_eq!(bounded_at(h, false, false, false), None, "{h} must split");
+        }
     }
 
     #[test]
