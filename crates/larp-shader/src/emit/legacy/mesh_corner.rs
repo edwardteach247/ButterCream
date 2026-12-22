@@ -507,6 +507,7 @@ mod tests {
             no_rt_miss: true,
             no_native_16bit: true,
             bary_exact: true,
+            nan_scrub: false,
         };
         super::super::with_config(cfg, || {
             let mut s = Shader::new(false);
@@ -589,6 +590,7 @@ mod tests {
             no_rt_miss: true,
             no_native_16bit: true,
             bary_exact: false,
+            nan_scrub: false,
         };
         let mut corner_ok = 0usize;
         let mut corner_err = 0usize;

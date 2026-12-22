@@ -63,7 +63,6 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_PROMPTS"),
     },
     Start { key: "ds_triggers", store: Store::Menu, values: OFF_ON, first: Some("LARP_DS_TRIGGERS") },
-    Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
     Start {
         key: "panel_style",
@@ -203,8 +202,14 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "legacy_skip_shadow_mesh",
         store: Store::Menu,
-        values: &[("off", "Off (Stock)"), ("far", "Far Cascades")],
+        values: &[("off", "Off (Stock)"), ("far", "Far Cascades (2+3)"), ("mid", "Mid+Far (1+2+3)")],
         first: Some("LARP_SKIP_SHADOW_MESH"),
+    },
+    Start {
+        key: "legacy_skip_grass",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_LEGACY_SKIP_GRASS"),
     },
     Start {
         key: "legacy_nan_scrub",
@@ -374,7 +379,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         return;
     }
     match o.store {
-        Store::Menu => menu::set_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value)),
+        Store::Menu => menu::set_value(
+            s,
+            o.key,
+            (o.key == "display_mode" || (to != 0 && !value.is_empty())).then_some(value),
+        ),
         Store::Controls => {
             if o.key == "mouse_linear_look" {
                 let _ = crate::modules::gameinput::mouse::set_linear_look(value == "1");

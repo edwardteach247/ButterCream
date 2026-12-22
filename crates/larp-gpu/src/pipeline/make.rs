@@ -5859,6 +5859,24 @@ fn is_windows_amd_rdna4() -> bool {
 /// honors `LARP_THREADS_AUTO=0` and trims compact homogeneous `<=16T` CPUs to
 /// `(logical / 2).clamp(2, 8)`), capped by RAM and native AMD stability limits
 /// (`WIN_AMD_RDNA4_BUSY_CAP` on native Windows RDNA 4, `6` on other AMD).
+fn legacy_compact_compile_cap() -> bool {
+    crate::legacy::compat().mesh_emul
+        && (nv_shader_heap_mb().is_some_and(|mb| mb <= NV_SHADER_HEAP_COMPACT_MAX_MB)
+            || crate::vendor::own_mb() <= 8_704)
+}
+
+fn default_worker_count_for(
+    pool_threads: usize,
+    logical: usize,
+    ram_cap: usize,
+    windows_amd_rdna4: bool,
+    vendor: Option<u32>,
+    legacy_compact: bool,
+) -> usize {
+    let base = default_worker_count(pool_threads, logical, ram_cap, windows_amd_rdna4, vendor);
+    if legacy_compact { base.min(3) } else { base }
+}
+
 fn default_worker_count(
     pool_threads: usize,
     logical: usize,
@@ -5876,22 +5894,30 @@ fn default_worker_count(
 }
 
 /// How many workers make pipelines: from `cpus::threads(Pool::Pipelines)`
-/// (honoring `LARP_THREADS_AUTO=0`), capped by RAM and AMD stability limits
-/// (2..=6 on AMD, or 4 on native Windows RDNA 4), overridable via
-/// `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`.
+/// (honoring `LARP_THREADS_AUTO=0`), capped by RAM, AMD stability limits
+/// (2..=6 on AMD, or 4 on native Windows RDNA 4), and legacy `!mesh` compact
+/// shader heaps (3 to prevent `nvgpucomp64` `0x8007000E` `MeshCorner` OOMs),
+/// overridable via `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`.
 fn worker_count() -> usize {
     let logical = crate::cpus::usable();
     let pool_threads = crate::cpus::threads(crate::cpus::Pool::Pipelines);
     let vendor = crate::host::host().and_then(|h| h.adapter_vendor());
     let windows_amd_rdna4 = is_windows_amd_rdna4();
+    let legacy_compact = legacy_compact_compile_cap();
     let env_val = std::env::var("LARP_PIPELINE_WORKERS")
         .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
     let ram_mib = crate::host::total_physical_ram().map(|b| b >> 20);
     let ram_cap = memory_cap_mib(ram_mib);
-    let default_workers =
-        default_worker_count(pool_threads, logical, ram_cap, windows_amd_rdna4, vendor);
+    let default_workers = default_worker_count_for(
+        pool_threads,
+        logical,
+        ram_cap,
+        windows_amd_rdna4,
+        vendor,
+        legacy_compact,
+    );
     let workers = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => (logical / 4).max(1),
         Some("medium" | "med") => (logical / 2).max(2),
@@ -5937,6 +5963,9 @@ fn startup_worker_count(
     }
     if vendor == Some(0x1002) {
         return (logical / 2).clamp(2, 6).max(in_play);
+    }
+    if !explicit_workers && legacy_compact_compile_cap() {
+        return in_play.clamp(1, 4);
     }
     let ram_ceiling = ram_burst_ceiling(ram_mib, offline);
     logical.min(ram_ceiling).clamp(2, 64).max(in_play)

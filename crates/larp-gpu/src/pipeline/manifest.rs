@@ -907,6 +907,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_CONSTANT_HEAP_WATCH",
     "LARP_LEGACY_BARY",
     "LARP_SKIP_SHADOW_MESH",
+    "LARP_LEGACY_SKIP_GRASS",
     "LARP_NAN_SCRUB",
     // V7 Stroke 3 (Wave 14C remaining + V7-A6) runtime-only env vars.
     "LARP_RT_DROP_NEUTRAL_BUF",

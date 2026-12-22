@@ -27568,6 +27568,13 @@ impl<'a> Lower<'a> {
                         NanGuard::Color32
                     },
                 )
+            } else if corner_vert && comp == 9 && super::legacy::nan_scrub() {
+                let rep = if kind == 3 && usize::from(col) < 4 {
+                    super::legacy::CULL_POS_BITS[usize::from(col)]
+                } else {
+                    0
+                };
+                super::legacy::scrub_non_finite_f32(&mut self.s, self.cur, x, rep)
             } else {
                 x
             };
