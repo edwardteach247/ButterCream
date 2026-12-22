@@ -1085,7 +1085,7 @@ fn narrow_texture_in_place(t: &mut Texture, allow_common: bool, is_compute: bool
 /// `0..64`, with conservative `*_hi` fallbacks for `i >= 64`) so a single depth-twin or
 /// aliased-zero texture in a batch does not suppress narrowing on unrelated textures.
 ///
-/// Note on telemetry (`textures_narrowed=0.0/f` in live the v1.0.2.1 game runs): ~96% of title
+/// Note on telemetry (`textures_narrowed=0.0/f` in live v1.0.2.1 game runs): ~96% of title
 /// enhanced `BarrierX` entries already arrive with exact `SYNC_RENDER_TARGET`,
 /// `SYNC_DEPTH_STENCIL`, `SYNC_COPY`, or `SYNC_ALL_SHADING` (which is already minimal on
 /// Direct lists without stage tracking; `ListBarrierTracker` and `loom::title` perform the
@@ -1264,7 +1264,7 @@ fn optimize_globals_inner(globals: &mut Vec<Global>) -> u32 {
 /// Drops no-ops, collapses on `FULL`, and subsumes/merges zero-false-dep global barriers
 /// in place (honoring the NVIDIA `SYNC_COPY + ACCESS_COMMON` guard) and records `C_GLOBALS_MERGED`.
 ///
-/// Note on telemetry (`globals_merged=0.0/f` in live the v1.0.2.1 game runs): scoped buffer, multi,
+/// Note on telemetry (`globals_merged=0.0/f` in live v1.0.2.1 game runs): scoped buffer, multi,
 /// depth-twin, and copy lowering keep ~100% of title barriers off the global path, while
 /// `loom::Pending::owed` merges internally via `Owed::join`, leaving only isolated
 /// `Wait::ClampAfter` and `rtpar` post-build globals where `>= 2` globals virtually never

@@ -17,7 +17,7 @@ use crate::tour::{self, CamMode, ChaosSpec, CoordKind, SceneSpec};
 /// when direct teleport snaps back (from Z-ROX `natives.rs`, KLVS and Z-ROX).
 const ENTITY_COORDS_HASH: u64 = 0xF9F5_FD94_F97B_C258;
 
-/// Verified high-impact the v1.0.2.1 game 1.0.2.1 explosion kinds (from Z-ROX `README.md`):
+/// Verified high-impact v1.0.2.1 game explosion kinds (from Z-ROX `README.md`):
 ///   0  = grenade fireball + smoke + shockwave
 ///   6  = heavy blast
 ///   39 = nuke/large fireball
@@ -39,7 +39,7 @@ fn set_entity_coords(g: &Game<'_>, e: &viper::Entity<'_>, to: Vec3) -> bool {
         .bool(false)
         .bool(false)
         .f32(-1.0);
-    // SAFETY: (Entity, Vector3, BOOL x4, float) per verified the v1.0.2.1 game 1.0.2.1 handler table.
+    // SAFETY: (Entity, Vector3, BOOL x4, float) per verified v1.0.2.1 game handler table.
     unsafe { g.call_by_hash(ENTITY_COORDS_HASH, &a, 0) }.is_some()
 }
 
@@ -369,7 +369,7 @@ impl Director {
                 }
             }
         }
-        // Supplement with verified built-in the v1.0.2.1 game cheat vehicles so we always have valid models.
+        // Supplement with verified built-in game cheat vehicles so we always have valid models.
         for &m in viper::vehicle::CHEAT_TABLE.iter().take(4) {
             if self.chaos.requested_models.len() >= 8 {
                 break;
@@ -533,7 +533,7 @@ impl Director {
             self.chaos.explosions_fired += 1;
         }
 
-        // Blast 2: opposite side of the intersection (>= 11m away so the v1.0.2.1 game's 4-overlap cap never drops it!).
+        // Blast 2: opposite side of the intersection (>= 11m away so the game's 4-overlap cap never drops it!).
         let opp_angle = (w as f32) * 1.17 + core::f32::consts::PI;
         let opp_r = (chaos_spec.radius_m * 0.65).max(11.5);
         let blast2_xy = Vec3::new(

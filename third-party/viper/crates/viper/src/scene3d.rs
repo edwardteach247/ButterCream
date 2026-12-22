@@ -1,7 +1,7 @@
 //! Custom 3D `.glb` mesh overlay & replacement API.
 //!
 //! Renders glTF 2.0 (`.glb`) 3D meshes directly inside VIctory's D3D12 `Present` pass with
-//! Cook-Torrance PBR lighting synced to the v1.0.2.1 game's live time-of-day, procedural skeletal
+//! Cook-Torrance PBR lighting synced to the game's live time-of-day, procedural skeletal
 //! animation rigs, and soft ground contact shadows.
 //!
 //! Any freestanding VIper mod can embed `.glb` meshes with `include_bytes!` (or load them
@@ -66,7 +66,7 @@ pub struct SceneCamera {
 }
 
 impl SceneCamera {
-    /// Builds a [`SceneCamera`] from the live the v1.0.2.1 game gameplay/scripted camera and in-game clock.
+    /// Builds a [`SceneCamera`] from the live game gameplay/scripted camera and in-game clock.
     pub fn from_game(g: &Game<'_>) -> Self {
         let view = g.rendered_camera();
         let [right, fwd, up] = viper_rt::math::basis_of(view.rotation);
@@ -90,7 +90,7 @@ impl SceneCamera {
     }
 }
 
-/// A single 3D mesh instance to draw in world space (the game Z-up coordinates).
+/// A single 3D mesh instance to draw in world space (game Z-up coordinates).
 ///
 /// Layout matches `victory_gpu::scene3d::Scene3DInstance` byte-for-byte.
 #[repr(C)]
@@ -133,7 +133,7 @@ impl Instance {
         self
     }
 
-    /// Sets the horizontal orientation from a the game heading angle in radians (`0` = +Y north).
+    /// Sets the horizontal orientation from a game heading angle in radians (`0` = +Y north).
     pub fn with_heading(mut self, heading_rad: f32) -> Self {
         let fwd = viper_rt::math::forward(heading_rad);
         let right = Vec3::new(fwd.y, -fwd.x, 0.0);

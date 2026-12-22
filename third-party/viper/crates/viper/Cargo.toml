@@ -1,6 +1,6 @@
 [package]
 name = "viper"
-description = "The VIper mod SDK: the v1.0.2.1 game mods in Rust. Register actions bound to hotkeys; act on the game through typed, checked handles."
+description = "The VIper mod SDK: v1.0.2.1 game mods in Rust. Register actions bound to hotkeys; act on the game through typed, checked handles."
 version = "0.3.12"
 edition = "2021"
 license = "GPL-3.0-or-later"

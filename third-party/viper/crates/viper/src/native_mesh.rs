@@ -71,7 +71,7 @@ pub fn ped_skeleton(ped: &Ped<'_>) -> usize {
     }
 }
 
-/// Converts a 32-bit lowercase JOAAT the v1.0.2.1 game bone ID into a live skeleton bone index.
+/// Converts a 32-bit lowercase JOAAT game bone ID into a live skeleton bone index.
 pub fn skeleton_bone_index(skel: usize, bone_id: u32) -> Option<i32> {
     if !plausible(skel) {
         return None;

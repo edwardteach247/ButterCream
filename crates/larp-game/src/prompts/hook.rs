@@ -1196,7 +1196,7 @@ unsafe fn swap_provider_slot(slot_addr: usize, target_provider: usize) -> bool {
 
 /// Reads `(file_len, optional peeked u16 shape_id)` from `LoadProcess`'s active `GFx::Stream`.
 ///
-/// the v1.0.2.1 game's custom `SF::File` wrapper (`vtable 0x6568c90`) returns `"unavailable"`
+/// The v1.0.2.1 game's custom `SF::File` wrapper (`vtable 0x6568c90`) returns `"unavailable"`
 /// from `GetFilePath()`, so we identify our synthesized multi-style movie by
 /// exact `File::GetLength()` (vtable `+0x30`), exact `TagInfo` `(tag_offset,
 /// tag_length, tag_data_offset)`, and (when buffered) the peeked `u16` character id.

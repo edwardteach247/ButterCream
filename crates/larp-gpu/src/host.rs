@@ -39518,7 +39518,7 @@ impl Host {
                 );
             }
             // Optional pre-UI (`hudless`) checkpoint capture (`LARP_CAPTURE_HUDLESS=1`).
-            // Priority 1: single-plane the v1.0.2.1 game pre-`INTERFACE_COMPOSITE` copy (`sl_hudless`).
+            // Priority 1: single-plane v1.0.2.1 game pre-`INTERFACE_COMPOSITE` copy (`sl_hudless`).
             // Priority 2: multi-plane World Plane 0 (`&back`) before `over` UI planes.
             // Priority 3: fall through to post-UI capture below so a PNG is always produced.
             let pre_ui_shot = if hudless_shot {

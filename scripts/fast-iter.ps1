@@ -37,7 +37,7 @@ param(
     [switch]$SkipTests,
     [switch]$SkipBuild,
     [string]$CacheDir = "",
-    [string]$OutRoot = "<WORKSPACE>\runs\buttercream-fast-iter",
+    [string]$OutRoot = $(if ($env:BUTTERCREAM_ROOT) { Join-Path $env:BUTTERCREAM_ROOT "runs\buttercream-fast-iter" } else { Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) "runs\buttercream-fast-iter" }),
     [hashtable]$ExtraEnv = @{}
 )
 

@@ -1432,7 +1432,7 @@ pub mod native_mesh {
     pub const HASH_DIFFUSE_TEX: u32 = 0xC8E8_C282;
     pub const HASH_BUMP_TEX: u32 = 0xD7C3_8241;
     pub const HASH_SPEC_TEX: u32 = 0xC1C0_1CC4;
-    // the v1.0.2.1 game 32-bit lowercase JOAAT humanoid body bone IDs
+    // v1.0.2.1 game 32-bit lowercase JOAAT humanoid body bone IDs
     pub const BONE_ROOT: u32 = 0x6686_685C;
     pub const BONE_PELVIS: u32 = 0x8133_DE19;
     pub const BONE_SPINE0: u32 = 0x41E5_D6A1;

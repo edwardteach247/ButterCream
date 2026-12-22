@@ -28,12 +28,12 @@ const BONE_DATA_DEFAULT_TRANS_OFF: usize = 0x10;
 const BONE_DATA_DEFAULT_SCALE_OFF: usize = 0x20;
 
 // -------------------------------------------------------------------------------------------------
-// 32-bit lowercase JOAAT bone hashing & the v1.0.2.1 game facial bone constants
+// 32-bit lowercase JOAAT bone hashing & game facial bone constants
 // -------------------------------------------------------------------------------------------------
 
 /// Computes the 32-bit Jenkins one-at-a-time (JOAAT) hash of `s` over ASCII-lowercased bytes.
 ///
-/// Matches the v1.0.2.1 game's 32-bit bone ID hashes (e.g. `SKEL_Pelvis` -> `0x8133_DE19`,
+/// Matches the game's 32-bit bone ID hashes (e.g. `SKEL_Pelvis` -> `0x8133_DE19`,
 /// `SKEL_Head` -> `0x34C5_3E77`, `SKEL_ROOT` -> `0x6686_685C`).
 pub const fn joaat_lower(s: &str) -> u32 {
     let bytes = s.as_bytes();
@@ -52,7 +52,7 @@ pub const fn joaat_lower(s: &str) -> u32 {
     h.wrapping_add(h << 15)
 }
 
-/// Verified the v1.0.2.1 game 32-bit lowercase JOAAT facial & head bone IDs (discovered from live Jason
+/// Verified game 32-bit lowercase JOAAT facial & head bone IDs (discovered from live Jason
 /// `crSkeleton` dump), plus fallback alias lists for resolving bones across different ped rig
 /// variants.
 pub mod bones {
@@ -62,7 +62,7 @@ pub mod bones {
     pub const HEAD: u32 = joaat_lower("SKEL_Head");
     pub const NECK0: u32 = joaat_lower("SKEL_Neck0");
 
-    // Primary the v1.0.2.1 game facial rig bones (sub[0] FB_* + sub[3] FACIAL_C_FacialRoot / FB_Retargeting_*)
+    // Primary game facial rig bones (sub[0] FB_* + sub[3] FACIAL_C_FacialRoot / FB_Retargeting_*)
     pub const FACIAL_ROOT: u32 = joaat_lower("FACIAL_C_FacialRoot"); // 0x5453_2D85 (sub[3] idx 716)
     pub const FB_ROOT: u32 = joaat_lower("FB_Root"); // 0xD98E_1B63 (sub[0] idx 251)
     pub const RETARGET_ROOT: u32 = joaat_lower("FB_RetargetingRoot"); // 0x818A_9596 (sub[3] idx 733)
@@ -1962,7 +1962,7 @@ mod tests {
         assert_eq!(joaat_lower("SKEL_Neck0"), 0x216B_0232);
         assert_eq!(bones::NECK0, 0x216B_0232);
 
-        // Verified live the v1.0.2.1 game Jason facial rig bone IDs (sub[0] FB_* & sub[3] FACIAL_C_FacialRoot / FB_Retargeting_*)
+        // Verified live Jason facial rig bone IDs (sub[0] FB_* & sub[3] FACIAL_C_FacialRoot / FB_Retargeting_*)
         assert_eq!(bones::FACIAL_ROOT, 0x5453_2D85); // FACIAL_C_FacialRoot
         assert_eq!(bones::FB_ROOT, 0xD98E_1B63); // FB_Root
         assert_eq!(bones::RETARGET_ROOT, 0x818A_9596); // FB_RetargetingRoot

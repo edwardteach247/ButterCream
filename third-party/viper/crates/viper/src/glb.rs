@@ -67,7 +67,7 @@ impl fmt::Display for GlbError {
 /// Target coordinate system for extracted mesh positions, normals, and tangents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CoordSystem {
-    /// the v1.0.2.1 game / RAGE9 right-handed Z-up: `(x, -z, y)` (proper +90° rotation around X).
+    /// Game / RAGE9 right-handed Z-up: `(x, -z, y)` (proper +90° rotation around X).
     #[default]
     GameZUp,
     /// Native glTF 2.0 right-handed Y-up: `(x, y, z)`.
@@ -127,7 +127,7 @@ pub struct GlbAsset {
     pub coord_system: CoordSystem,
 }
 
-/// the v1.0.2.1 game 32-bit lowercase JOAAT humanoid body and facial bone IDs.
+/// Game 32-bit lowercase JOAAT humanoid body and facial bone IDs.
 pub mod bones {
     /// Computes the 32-bit lowercase Jenkins one-at-a-time (JOAAT) hash used by RAGE9.
     pub const fn joaat_lower(s: &str) -> u32 {
@@ -1380,7 +1380,7 @@ fn compute_tangents(
 }
 
 impl GlbAsset {
-    /// Parses a binary `.glb` buffer using the v1.0.2.1 game Z-up coordinates (`CoordSystem::GameZUp`).
+    /// Parses a binary `.glb` buffer using game Z-up coordinates (`CoordSystem::GameZUp`).
     pub fn from_bytes(data: &[u8]) -> Result<Self, GlbError> {
         Self::from_bytes_with_coords(data, CoordSystem::GameZUp)
     }
@@ -1709,7 +1709,7 @@ impl GlbAsset {
 
     /// Auto-skins an unrigged `.glb` mesh (when `joints`/`weights` are absent or all zero)
     /// by normalizing vertex positions against the bounding box and assigning smooth blended
-    /// humanoid weights across 15 canonical the v1.0.2.1 game body bones (`SKEL_Pelvis`, `SKEL_Spine0`,
+    /// humanoid weights across 15 canonical game body bones (`SKEL_Pelvis`, `SKEL_Spine0`,
     /// `SKEL_Spine2`, `SKEL_Spine3`, `SKEL_Head`, `SKEL_L/R_UpperArm`, `SKEL_L/R_Forearm`,
     /// `SKEL_L/R_Thigh`, `SKEL_L/R_Calf`, `SKEL_L/R_Foot`).
     pub fn auto_skin_humanoid(&mut self) {
@@ -1992,8 +1992,8 @@ fn split_side(s: &str) -> (Side, String) {
     (Side::Center, s.to_string())
 }
 
-/// Maps a glTF joint name (Mixamo, ReadyPlayerMe, VRoid/VRM, Bip01, Humanoid14, the v1.0.2.1 game,
-/// or facial rig naming conventions) to a the v1.0.2.1 game 32-bit lowercase JOAAT bone ID.
+/// Maps a glTF joint name (Mixamo, ReadyPlayerMe, VRoid/VRM, Bip01, Humanoid14, game,
+/// or facial rig naming conventions) to a game 32-bit lowercase JOAAT bone ID.
 pub fn retarget_joint_name(name: &str) -> Option<u32> {
     let norm = normalize_joint_name(name);
     if norm.is_empty() {
@@ -2094,7 +2094,7 @@ pub fn retarget_joint_name(name: &str) -> Option<u32> {
         // wait: in Brainrot Humanoid14 (`L_Shoulder`, `L_Elbow`, `L_Wrist`), `L_Shoulder` IS UpperArm!
         // Mapping `shoulder` -> `SKEL_*_CLAVICLE` vs `SKEL_*_UPPER_ARM`:
         // Mixamo uses `LeftShoulder` (clavicle) + `LeftArm` (upper arm), while Humanoid14 uses
-        // `L_Shoulder` + `L_Elbow`. Both are valid humanoid arm root bones in the v1.0.2.1 game.
+        // `L_Shoulder` + `L_Elbow`. Both are valid humanoid arm root bones in the game.
         "shoulder" => match side {
             Side::Left => Some(bones::SKEL_L_CLAVICLE),
             Side::Right => Some(bones::SKEL_R_CLAVICLE),
@@ -2150,7 +2150,7 @@ pub fn retarget_joint_name(name: &str) -> Option<u32> {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RageSkinnedVertex {
-    /// Position in the v1.0.2.1 game Z-up space.
+    /// Position in game Z-up space.
     pub pos: [f32; 3],
     /// SNORM16 unit normal `(x, y, z, 0)`.
     pub normal: [i16; 4],
@@ -2385,7 +2385,7 @@ fn build_meshlets(positions: &[[f32; 3]], indices: &[u32]) -> Vec<MeshletCluster
 impl NativeMeshPack {
     /// Packs a [`GlbAsset`] into RAGE9 skinned vertices, indices, and GPU meshlet clusters.
     ///
-    /// `bone_remap` maps a the v1.0.2.1 game 32-bit lowercase JOAAT bone ID (from [`retarget_joint_name`])
+    /// `bone_remap` maps a game 32-bit lowercase JOAAT bone ID (from [`retarget_joint_name`])
     /// to a skeleton palette index (`u8`). Unrecognized joints fall back to `bone_remap(bones::SKEL_PELVIS)`.
     pub fn from_glb(asset: &GlbAsset, bone_remap: impl Fn(u32) -> u8) -> Self {
         let fallback_bone = bone_remap(bones::SKEL_PELVIS);
@@ -2680,7 +2680,7 @@ mod tests {
         for jn in &asset.joint_names {
             assert!(
                 retarget_joint_name(jn).is_some(),
-                "expected joint {jn:?} to retarget to a the v1.0.2.1 game bone"
+                "expected joint {jn:?} to retarget to a game bone"
             );
         }
         assert_valid_asset_and_pack(&asset);

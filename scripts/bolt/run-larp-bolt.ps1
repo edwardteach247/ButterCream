@@ -23,7 +23,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$InputExe = '%LARP_GAME_DIR%\game_scarlett_master.exe',
+    [string]$InputExe = $(if ($env:LARP_GAME_DIR) { Join-Path $env:LARP_GAME_DIR 'game_scarlett_master.exe' } else { '' }),
     [string]$OutputExe = '',
     [string[]]$ProfilePath = @(),
     [string]$UProfSessionDir = '',

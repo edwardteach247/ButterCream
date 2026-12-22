@@ -40,7 +40,7 @@ def find_dxc(repo_root: Path) -> Optional[Path]:
             return Path(cand)
     for pat in [
         r"C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe",
-        r"<WORKSPACE>\tools\*\bin\x64\dxc.exe",
+        os.path.join(os.environ.get("BUTTERCREAM_ROOT", "."), "tools", "*", "bin", "x64", "dxc.exe"),
     ]:
         hits = sorted(glob.glob(pat), reverse=True)
         if hits:

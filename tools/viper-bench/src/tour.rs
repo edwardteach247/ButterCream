@@ -135,7 +135,7 @@ fn parse_chaos(s: &str) -> Option<ChaosSpec> {
     let mut it = rest.split(',');
     let cars = it.next().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(16).clamp(1, 32);
     let waves = it.next().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(12).clamp(0, 40);
-    // Keep wave cadence >= 400 ms so the v1.0.2.1 game's 8-pending / 350 ms explosion drop guard never discards blasts.
+    // Keep wave cadence >= 400 ms so the game's 8-pending / 350 ms explosion drop guard never discards blasts.
     let interval_ms = it.next().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(750).clamp(400, 5000);
     let radius_m = it.next().and_then(parse_f32).unwrap_or(22.0).clamp(10.0, 55.0);
     Some(ChaosSpec {

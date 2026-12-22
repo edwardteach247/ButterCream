@@ -35,7 +35,7 @@ KNOWN_RVAS: Dict[int, str] = {
 }
 
 RVA_PATTERN = re.compile(
-    r"(?P<mod>(?:larp-image[^+!\s]*|game\.exe|v1.0.2.1-game\.exe))(?P<sep>[+!])0x(?P<rva>[0-9a-fA-F]+)",
+    r"(?P<mod>(?:larp-image[^+!\s]*|game\.exe))(?P<sep>[+!])0x(?P<rva>[0-9a-fA-F]+)",
     re.IGNORECASE,
 )
 

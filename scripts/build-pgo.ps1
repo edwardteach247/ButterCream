@@ -21,8 +21,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$PgoDir = '<WORKSPACE>\runs\ButterCream\pgo-data',
-    [string]$TrainOutRoot = '<WORKSPACE>\runs\ButterCream\pgo-train-runs',
+    [string]$PgoDir = $(if ($env:BUTTERCREAM_ROOT) { Join-Path $env:BUTTERCREAM_ROOT 'runs\ButterCream\pgo-data' } else { Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'runs\ButterCream\pgo-data' }),
+    [string]$TrainOutRoot = $(if ($env:BUTTERCREAM_ROOT) { Join-Path $env:BUTTERCREAM_ROOT 'runs\ButterCream\pgo-train-runs' } else { Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'runs\ButterCream\pgo-train-runs' }),
     [string]$CacheDir = $(Join-Path $env:LOCALAPPDATA 'larp\cache'),
     [string]$WarmMode = 'used_only',
     [ValidateSet('fat', 'thin')]

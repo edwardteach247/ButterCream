@@ -115,10 +115,10 @@ $root = Split-Path -Parent $PSScriptRoot
 $binSub = if ($Mode -eq 'diag') { 'target\diag' } else { 'target\release' }
 $bin = Join-Path $root $binSub
 $exe = Join-Path $bin 'larp.exe'
-$gameDir = if ($env:LARP_GAME_DIR) { $env:LARP_GAME_DIR } else { '%LARP_GAME_DIR%' }
+$gameDir = if ($env:LARP_GAME_DIR) { $env:LARP_GAME_DIR } else { throw 'Set LARP_GAME_DIR to your v1.0.2.1 game files folder.' }
 $gameExe = Join-Path $gameDir 'game_scarlett_master.exe'
 $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
-$outDir = "<WORKSPACE>\runs\ButterCreme-verify\$Mode-$ts"
+$outDir = if ($env:BUTTERCREAM_ROOT) { Join-Path $env:BUTTERCREAM_ROOT "runs\ButterCreme-verify\$Mode-$ts" } else { Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) "runs\ButterCreme-verify\$Mode-$ts" }
 $capDir = Join-Path $outDir 'gpu-frames'
 New-Item -ItemType Directory -Path $capDir -Force | Out-Null
 $logFile = Join-Path $outDir "verify-$Mode.log"

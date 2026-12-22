@@ -20277,7 +20277,7 @@ mod tests {
             count += 1;
         }
         assert!(count > 0, "no .cdxil files found in {dir}");
-        println!("Validated {count} real the v1.0.2.1 game shaders with dxil.dll!");
+        println!("Validated {count} real v1.0.2.1 game shaders with dxil.dll!");
     }
 
     #[test]

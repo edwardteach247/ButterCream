@@ -10,7 +10,7 @@ Governs AI agents and developers working in `ButterCream` (Xbox Series → D3D12
 - **Pull requests:** Always branch from **`origin/highfps`** and set the PR base branch to **`highfps`**.
 - **Stale default branch:** **`main`** is currently a **stale snapshot** (hundreds of commits behind `highfps`). Do **not** base new branches or PRs on `main`, and do **not** merge PRs directly into `main`.
 - **Sibling repo:** `edwardteach247/ButterCream-Launcher` uses **`main`** as its active branch.
-- **Before starting work:** Run `git fetch origin highfps` and check `git log -n 5 --oneline origin/highfps` (and `..\runs\agent-board.md` inside the `<WORKSPACE>` workspace for active workers and the `APP_BUSY` test slot).
+- **Before starting work:** Run `git fetch origin highfps` and check `git log -n 5 --oneline origin/highfps` (and `..\runs\agent-board.md` inside the parent workspace for active workers and the `APP_BUSY` test slot).
 
 ---
 

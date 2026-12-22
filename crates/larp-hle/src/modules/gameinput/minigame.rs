@@ -154,7 +154,7 @@ const EXTRA_MINIGAME_HASHES: [u32; 2] = [0x8ca2_e22a, 0xbba2_a415];
 const FLAGS: u64 = 0x158;
 const ENABLED: u8 = 0x02;
 
-/// Minigame actions that read the right stick as a position (vodka's six of the game's names, the
+/// Minigame actions that read the right stick as a position (vodka's six minigame names, the
 /// first two the hot-wiring ring's, seen here: `super::pointing_hashes`' note).
 const MINIGAME: [&str; 6] = [
     "INPUT_LOCKPICK_RIGHT_LR",

@@ -145,7 +145,7 @@ pub struct MeshSpec {
     pub skip_in_vehicle: bool,
     /// Skip drawing when a static map surface or vehicle blocks line-of-sight from the camera.
     pub occlusion_cull: bool,
-    /// Hide the underlying the game entity with `set_alpha(0)` while replaced, restoring `255` on exit.
+    /// Hide the underlying game entity with `set_alpha(0)` while replaced, restoring `255` on exit.
     pub hide_original: bool,
     /// Maximum distance from the player (metres) at which entities are replaced.
     pub max_distance: f32,

@@ -4,7 +4,7 @@
     Drives native Xbox controller input via LARP_PAD_FILE, captures exact
     per-frame microsecond intervals (LARP_FRAME_TIMES_FILE) + single-frame
     hitch attribution (LARP_HITCH_MS), and writes reports + cycle_ledger.md
-    outside git under <WORKSPACE>\runs\buttercreme-bench.
+    outside git under $env:BUTTERCREAM_ROOT\runs\buttercreme-bench.
 
 .EXAMPLE
     .\scripts\bench\buttercreme-bench.ps1 -Preset counselor-5m -Cycle 1 -Label baseline
@@ -25,8 +25,8 @@ param(
     [int]$StandSeconds = -1,
     [int]$MotionSeconds = -1,
     [int]$WarmupSeconds = -1,
-    [string]$GameDir = "%LARP_GAME_DIR%",
-    [string]$OutRoot = "<WORKSPACE>\runs\buttercreme-bench",
+    [string]$GameDir = $(if ($env:LARP_GAME_DIR) { $env:LARP_GAME_DIR } else { "" }),
+    [string]$OutRoot = $(if ($env:BUTTERCREAM_ROOT) { Join-Path $env:BUTTERCREAM_ROOT "runs\buttercreme-bench" } else { Join-Path (Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent) "runs\buttercreme-bench" }),
     [hashtable]$ExtraEnv = @{},
     [string[]]$ExtraArgs = @(),
     [string]$ProfileScene = "",

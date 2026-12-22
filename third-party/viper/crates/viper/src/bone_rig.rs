@@ -180,9 +180,9 @@ pub enum RigError {
 /// One rigid piece of the mesh, driven by one game bone.
 #[derive(Clone, Debug)]
 pub struct RigSegment {
-    /// 32-bit lowercase JOAAT the v1.0.2.1 game bone ID that drives this segment.
+    /// 32-bit lowercase JOAAT game bone ID that drives this segment.
     pub bone_id: u32,
-    /// The `.glb` joint pivot in rest-pose model space (the game axes, scaled).
+    /// The `.glb` joint pivot in rest-pose model space (game axes, scaled).
     pub pivot: [f32; 3],
     /// Game bone whose pivot is this segment's far joint (`None` for leaves).
     pub child_bone: Option<u32>,

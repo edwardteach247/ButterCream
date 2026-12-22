@@ -22,7 +22,7 @@
 //! - [bcpack-rs](https://github.com/Ahmet-Dedeler/bcpack-rs) — Copyright (c) 2026 Ahmet Dedeler
 //! - [silicon-rans](https://github.com/microsoft/silicon-rans) — Copyright (c) Microsoft Corporation.
 //! - [Xbox2Windows](https://github.com/R0Y00/Xbox2Windows/pull/3293) — Copyright (c) 2026 Xbox2Windows contributors
-//! - [HolyRoses](HolyRoses) — Copyright (c) 2026 HolyRoses
+//! - HolyRoses — Copyright (c) 2026 HolyRoses
 //! - [bcdec](https://github.com/iOrange/bcdec) BC6H field layouts — Copyright (c) 2022 Sergii Kudlai
 //!
 //! ## MIT License

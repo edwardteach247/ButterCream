@@ -6,7 +6,7 @@
       2. Tier 2 (Fat-LTO release) OR Tier 3 (2-stage LLVM PGO + ThinLTO-750 release; NO diag build for releases)
       3. Live Tour-Explosion benchmark + visual PNG capture + Baseline -> After delta table
       4. Clean git commit (if needed) + annotated semver git tag
-      5. Slim release packaging via <WORKSPACE>\Package-ButterCreme-Release.bat
+      5. Slim release packaging via $env:BUTTERCREAM_ROOT\Package-ButterCreme-Release.bat
          (Buttercream-Win11.zip + ButterCreme-Launcher.zip + manifest.json + HANDOFF-DELTAS.md + RELEASE-NOTES.md)
       6. Push branch + tag to origin and publish GitHub Release via GitHub CLI (gh)
 
@@ -47,7 +47,7 @@ param(
     [int]$Cycle = 0,
     [string]$BaselineMaxFpsDir = "",
     [string]$Baseline1440pDir = "",
-    [string]$BenchOutRoot = "<WORKSPACE>\runs\buttercreme-bench",
+    [string]$BenchOutRoot = $(if ($env:BUTTERCREAM_ROOT) { Join-Path $env:BUTTERCREAM_ROOT "runs\buttercreme-bench" } else { Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) "runs\buttercreme-bench" }),
     [switch]$SkipTests,
     [switch]$SkipClippy,
     [switch]$SkipBuild,
@@ -388,7 +388,7 @@ function Build-ReleaseNotesMarkdown(
     [void]$sb.AppendLine(('1. Download **`ButterCreme-Launcher.zip`** from the [ButterCream Launcher Releases]({0}) page (or from the assets below).' -f $launcherLatestUrl))
     [void]$sb.AppendLine('2. Extract it anywhere and run **`ButterCreme-FullNative-Launcher.bat`**.')
     [void]$sb.AppendLine(('3. Select **`{0}`** in the version picker and click **Install Normal Build**.' -f $ReleaseTag))
-    [void]$sb.AppendLine('4. Point the launcher to your v1.0.2.1 game files folder, click **Download DLLs** if prompted, pick your preset (**Max FPS**, **Series X**, or **1440p -> 4K**), and hit **Launch**.')
+    [void]$sb.AppendLine('4. Point the launcher to your v1.0.2.1 game files, click **Download DLLs** if prompted, pick your preset (**Max FPS**, **Series X**, or **1440p -> 4K**), and hit **Launch**.')
     [void]$sb.AppendLine('')
 
     # 5. Credits (ONLY names or repos ported in THIS tag — NO technical explanations)
