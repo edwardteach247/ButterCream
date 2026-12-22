@@ -10,9 +10,11 @@
 //! ahead of GPU completion (`submit -> display` ~`1.05-1.10x`, `render -> display`
 //! ~`1.22-1.26x` with `0` GPU starvation bubbles instead of `2.04x`).
 //!
-//! Feature flags (both default `0` / OFF for A/B):
-//! - `LARP_RENDER_GATED_PACER=0|1` — enables [`PresentPacer`] gating and 5 s telemetry.
-//! - `LARP_WAITABLE_TEARING=0|1` — enables `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
+//! Feature flags:
+//! - `LARP_RENDER_GATED_PACER=0|1` — default ON (`=0` burn-in kill-switch); enables
+//!   [`PresentPacer`] gating and 5 s telemetry (promoted after Wave 5 + Wave 9 paired
+//!   `A-B-A-B` `PresentMon` `1440p` wins: `-3.61 ms` and `-1.70 ms` non-overlapping `DisplayLatency`).
+//! - `LARP_WAITABLE_TEARING=0|1` — default OFF; enables `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
 //!   (`SetMaximumFrameLatency(1)`) even on uncapped tearing (`DXGI_PRESENT_ALLOW_TEARING`),
 //!   automatically yielding to AMD Anti-Lag 2 when active (`HA-PF8 NR4`).
 
@@ -66,16 +68,23 @@ fn parse_bool_flag(raw: Option<&str>) -> bool {
     )
 }
 
-/// True when `LARP_RENDER_GATED_PACER=1` (default `0` / OFF for A/B).
+#[inline]
+fn parse_default_on_flag(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// True when `LARP_RENDER_GATED_PACER` is active (default ON; `=0|off|false|no` kill-switch).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_bool_flag(std::env::var("LARP_RENDER_GATED_PACER").ok().as_deref());
-        if on {
-            tracing::info!(
-                "present_pacer: render-gated closed-loop JIT pacer enabled (LARP_RENDER_GATED_PACER=1)"
-            );
-        }
+        let on = parse_default_on_flag(std::env::var("LARP_RENDER_GATED_PACER").ok().as_deref());
+        tracing::info!(
+            on,
+            "present_pacer: render-gated closed-loop JIT pacer (LARP_RENDER_GATED_PACER=0 disables)"
+        );
         on
     })
 }
@@ -1071,6 +1080,12 @@ mod tests {
         assert!(!parse_bool_flag(Some("0")));
         assert!(parse_bool_flag(Some("1")));
         assert!(parse_bool_flag(Some(" true ")));
+        assert!(parse_default_on_flag(None));
+        assert!(parse_default_on_flag(Some("1")));
+        assert!(!parse_default_on_flag(Some("0")));
+        assert!(!parse_default_on_flag(Some(" off ")));
+        assert!(!parse_default_on_flag(Some("false")));
+        assert!(!parse_default_on_flag(Some("no")));
     }
 
     #[test]
