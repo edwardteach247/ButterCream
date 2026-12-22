@@ -104,7 +104,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("Performance Panel (F9)", &["+perf_overlay", "+panel_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+advisor"]),
             ("Menu & Language", &["language", "+overlay_theme", "*see", "*text"]),
-            ("Legacy GPU Compatibility", &["*legacy_status", "+legacy_bary_mode", "+legacy_skip_shadow_mesh", "+legacy_nan_scrub"]),
+            // `+legacy_nan_scrub` hidden until Wave D wires NaN-scrub emission in
+            // `larp_shader::emit::legacy::configure` (Strict Anti-Rubberstamp).
+            ("Legacy GPU Compatibility", &["*legacy_status", "+legacy_bary_mode", "+legacy_skip_shadow_mesh"]),
             ("Session", &["exit_game", "*bug_bundle", "*restart", "*quit"]),
         ],
     ),

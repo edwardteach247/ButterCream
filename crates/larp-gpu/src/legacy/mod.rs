@@ -149,12 +149,39 @@ pub type ShaderConfigureFn = fn(LegacyCompat);
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MASK: AtomicU8 = AtomicU8::new(0);
+static SKIP_SHADOW_MESH_FAR: AtomicBool = AtomicBool::new(false);
+static NAN_SCRUB_REQUESTED: AtomicBool = AtomicBool::new(false);
 static COMPAT: OnceLock<LegacyCompat> = OnceLock::new();
 static MESH_LOWER: OnceLock<MeshLowerFn> = OnceLock::new();
 static SHADER_CONFIG: OnceLock<ShaderConfigureFn> = OnceLock::new();
 static TIER_A_COUNT: AtomicU64 = AtomicU64::new(0);
 static TIER_B_COUNT: AtomicU64 = AtomicU64::new(0);
+static SHADOW_MESH_FAR_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static CORNER_REJECT_LOGS: AtomicU64 = AtomicU64::new(0);
+
+/// Records one far shadow-cascade mesh draw skipped by `LARP_SKIP_SHADOW_MESH=far`.
+#[inline]
+pub fn note_shadow_mesh_far_skipped() -> u64 {
+    let n = SHADOW_MESH_FAR_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 {
+        log_first_shadow_mesh_far_skipped();
+    }
+    n
+}
+
+#[cold]
+#[inline(never)]
+fn log_first_shadow_mesh_far_skipped() {
+    tracing::info!(
+        "legacy: LARP_SKIP_SHADOW_MESH=far active — skipping far shadow-cascade mesh draws"
+    );
+}
+
+/// Total far shadow-cascade mesh draws skipped by `LARP_SKIP_SHADOW_MESH=far`.
+#[inline]
+pub fn shadow_mesh_far_skipped() -> u64 {
+    SHADOW_MESH_FAR_SKIPPED.load(Ordering::Relaxed)
+}
 
 /// Records a compiled Tier-A (`CornerVs`) pipeline for live Pascal diagnostics.
 #[inline]
@@ -214,12 +241,12 @@ pub fn parse_skip_shadow_mesh_far(raw: Option<&str>) -> bool {
 }
 
 /// Whether `LARP_SKIP_SHADOW_MESH=far` is active on a legacy GPU.
+///
+/// Resolved once inside [`install`] so both modern and legacy draw paths execute a
+/// single relaxed `AtomicBool` load with zero `OnceLock` or env lookups.
+#[inline]
 pub fn skip_shadow_mesh_far() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    is_active()
-        && *ASKED.get_or_init(|| {
-            parse_skip_shadow_mesh_far(std::env::var("LARP_SKIP_SHADOW_MESH").ok().as_deref())
-        })
+    SKIP_SHADOW_MESH_FAR.load(Ordering::Relaxed)
 }
 
 /// Parses `LARP_NAN_SCRUB` (`1` enables opt-in Pascal NaN scrubbing).
@@ -230,17 +257,25 @@ pub fn parse_nan_scrub(raw: Option<&str>) -> bool {
     )
 }
 
-/// Whether `LARP_NAN_SCRUB=1` is active on a legacy GPU.
+/// Whether `LARP_NAN_SCRUB=1` was requested on a legacy GPU.
+///
+/// Staged for coordinated `Cache: FULL` Wave D: `larp_shader::emit::legacy::configure`
+/// does not yet accept `nan_scrub`, so the F10 toggle is hidden until Wave D wires
+/// shader emission (Strict Anti-Rubberstamp).
+#[inline]
 pub fn nan_scrub_enabled() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    is_active()
-        && *ASKED.get_or_init(|| parse_nan_scrub(std::env::var("LARP_NAN_SCRUB").ok().as_deref()))
+    NAN_SCRUB_REQUESTED.load(Ordering::Relaxed)
 }
 
 /// Installs the immutable compatibility flags once during `hostcaps::of(device)`.
 pub(crate) fn install(c: LegacyCompat) {
     let installed = *COMPAT.get_or_init(|| c);
     let m = installed.mask();
+    let skip_shadow = m != 0
+        && parse_skip_shadow_mesh_far(std::env::var("LARP_SKIP_SHADOW_MESH").ok().as_deref());
+    let nan_scrub = m != 0 && parse_nan_scrub(std::env::var("LARP_NAN_SCRUB").ok().as_deref());
+    SKIP_SHADOW_MESH_FAR.store(skip_shadow, Ordering::Relaxed);
+    NAN_SCRUB_REQUESTED.store(nan_scrub, Ordering::Relaxed);
     MASK.store(m, Ordering::Relaxed);
     ACTIVE.store(m != 0, Ordering::Relaxed);
     larp_shader::emit::legacy::configure(larp_shader::emit::legacy::LegacyShaderConfig {
@@ -261,11 +296,15 @@ pub(crate) fn install(c: LegacyCompat) {
             bary_compat = installed.bary_compat,
             no_rt_miss = installed.no_rt_miss,
             no_f16 = installed.no_native_16bit,
-            "legacy compat wall active: mask={m:#04x} mesh_emul={} bary={} no_rt_miss={} no_f16={}",
+            skip_shadow_mesh_far = skip_shadow,
+            nan_scrub_staged = nan_scrub,
+            "legacy compat wall active: mask={m:#04x} mesh_emul={} bary={} no_rt_miss={} no_f16={} skip_shadow_mesh_far={} nan_scrub_staged={}",
             installed.mesh_emul,
             installed.bary_mode.as_str(),
             installed.no_rt_miss,
-            installed.no_native_16bit
+            installed.no_native_16bit,
+            skip_shadow,
+            nan_scrub
         );
     }
 }
@@ -456,6 +495,17 @@ mod tests {
             status_summary_of(&pascal_exact),
             "Auto: MeshCorner + NoBary(Exact) + NoRT-Miss + NoF16"
         );
+    }
+
+    #[test]
+    fn shadow_skip_defaults_off_and_counter_increments() {
+        assert!(!is_active());
+        assert!(!skip_shadow_mesh_far());
+        assert!(!nan_scrub_enabled());
+        let before = shadow_mesh_far_skipped();
+        assert_eq!(note_shadow_mesh_far_skipped(), before + 1);
+        assert_eq!(note_shadow_mesh_far_skipped(), before + 2);
+        assert_eq!(shadow_mesh_far_skipped(), before + 2);
     }
 
     #[test]

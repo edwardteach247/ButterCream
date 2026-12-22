@@ -17,6 +17,7 @@
 //!   (prevents NVIDIA `560-59x` `nvwgf2umx.dll+0x6c0aea` AVs).
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -161,10 +162,58 @@ unsafe impl Send for ExpandedMeshPipe {}
 // SAFETY: as above.
 unsafe impl Sync for ExpandedMeshPipe {}
 
+/// Stage 0 counters for Tier-B (`ExpandedCs`) draws and ring-reuse barrier elision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TierBStats {
+    pub draws: u64,
+    pub indirect_draws: u64,
+    pub barriers_saved: u64,
+    pub wraps: u64,
+}
+
+static TIER_B_DRAWS: AtomicU64 = AtomicU64::new(0);
+static TIER_B_INDIRECT_DRAWS: AtomicU64 = AtomicU64::new(0);
+static TIER_B_BARRIERS_SAVED: AtomicU64 = AtomicU64::new(0);
+static TIER_B_WRAPS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_tier_b_draw(indirect: bool, saved_reuse_barrier: bool, wrapped: bool) {
+    TIER_B_DRAWS.fetch_add(1, Ordering::Relaxed);
+    if indirect {
+        TIER_B_INDIRECT_DRAWS.fetch_add(1, Ordering::Relaxed);
+    }
+    if saved_reuse_barrier {
+        TIER_B_BARRIERS_SAVED.fetch_add(1, Ordering::Relaxed);
+    }
+    if wrapped {
+        TIER_B_WRAPS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Snapshot of live Tier-B dispatch and reuse-barrier elision counters.
+#[inline]
+pub fn tier_b_stats() -> TierBStats {
+    TierBStats {
+        draws: TIER_B_DRAWS.load(Ordering::Relaxed),
+        indirect_draws: TIER_B_INDIRECT_DRAWS.load(Ordering::Relaxed),
+        barriers_saved: TIER_B_BARRIERS_SAVED.load(Ordering::Relaxed),
+        wraps: TIER_B_WRAPS.load(Ordering::Relaxed),
+    }
+}
+
+/// Slot reservation returned by [`MeshListEpoch::alloc_direct_slot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectSlot {
+    pub rec_off: u64,
+    pub meta_off: u64,
+    pub needs_reuse_barrier: bool,
+    pub wrapped: bool,
+}
+
 /// Per-command-list epoch allocator state (S37 safety rule).
 ///
 /// MUST be owned per recording command list and reset on list begin/reset — NEVER
-/// share mutable epoch cursors across concurrent recording lists, which causes
+/// share mutable epoch pointers/cursors across concurrent recording lists, which causes
 /// deterministic `nvwgf2umx.dll+0x6c0aea` AVs on NVIDIA `560-59x` drivers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeshListEpoch {
@@ -176,6 +225,7 @@ pub struct MeshListEpoch {
     cmd_cap: u64,
     meta_cap: u64,
     epoch: u64,
+    needs_reuse_barrier: bool,
 }
 
 impl MeshListEpoch {
@@ -189,6 +239,7 @@ impl MeshListEpoch {
             cmd_cap: INDIRECT_CMD_HALF_BYTES,
             meta_cap: META_HALF_BYTES,
             epoch: 0,
+            needs_reuse_barrier: true,
         }
     }
 
@@ -199,6 +250,7 @@ impl MeshListEpoch {
         self.cmd_cursor = 0;
         self.meta_cursor = 0;
         self.epoch = self.epoch.wrapping_add(1);
+        self.needs_reuse_barrier = true;
     }
 
     #[inline]
@@ -209,6 +261,16 @@ impl MeshListEpoch {
     #[inline]
     pub const fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    #[inline]
+    pub const fn needs_reuse_barrier(&self) -> bool {
+        self.needs_reuse_barrier
+    }
+
+    #[inline]
+    pub const fn cursors(&self) -> (u64, u64, u64) {
+        (self.record_cursor, self.cmd_cursor, self.meta_cursor)
     }
 
     /// Allocates a 256-byte-aligned SoA record slice within the active ping-pong half.
@@ -243,6 +305,74 @@ impl MeshListEpoch {
         let off = self.meta_cursor;
         self.meta_cursor = next;
         Some(off)
+    }
+
+    /// Reserves a disjoint 256 B record slice and 16 B meta slot for a direct Tier-B draw.
+    ///
+    /// Advances `record_cursor` and `meta_cursor` without issuing `vs_to_cs_reuse_barrier()`
+    /// across consecutive direct draws on the same command list. When either cursor would
+    /// overflow the per-list ring half, all three cursors reset to `0`, `epoch` advances,
+    /// and `needs_reuse_barrier = true` is returned so the caller drains prior reads/writes
+    /// before reusing offset `0`. Returns `None` only if a single draw exceeds `record_cap`
+    /// or `meta_cap`.
+    pub fn alloc_direct_slot(&mut self, bytes: u64) -> Option<DirectSlot> {
+        let aligned_len = bytes.max(INDIRECT_CMD_ALIGN).next_multiple_of(INDIRECT_CMD_ALIGN);
+        if aligned_len > self.record_cap || META_SLOT_BYTES > self.meta_cap {
+            return None;
+        }
+        let record_fits = self
+            .record_cursor
+            .checked_add(aligned_len)
+            .is_some_and(|next| next <= self.record_cap);
+        let meta_fits = self
+            .meta_cursor
+            .checked_add(META_SLOT_BYTES)
+            .is_some_and(|next| next <= self.meta_cap);
+        let mut wrapped = false;
+        if !record_fits || !meta_fits {
+            self.record_cursor = 0;
+            self.cmd_cursor = 0;
+            self.meta_cursor = 0;
+            self.epoch = self.epoch.wrapping_add(1);
+            self.needs_reuse_barrier = true;
+            wrapped = true;
+        }
+        let rec_off = self.alloc_record(aligned_len)?;
+        let meta_off = self.alloc_meta_slot()?;
+        let needs_reuse_barrier = self.needs_reuse_barrier;
+        self.needs_reuse_barrier = false;
+        Some(DirectSlot {
+            rec_off,
+            meta_off,
+            needs_reuse_barrier,
+            wrapped,
+        })
+    }
+
+    /// Transitions the per-list epoch for an indirect Tier-B draw that occupies the full
+    /// active ping-pong half at offset `0` (CPU cannot observe GPU-side `gx`, so slicing
+    /// `half_bytes` before `V7-D2` adds an atomic ring cursor inside `cs_dxil` would risk
+    /// silent geometry drops).
+    ///
+    /// Resets `record_cursor`, `cmd_cursor`, and `meta_cursor` to `0`, bumps `epoch` if any
+    /// cursor was non-zero, and sets `needs_reuse_barrier = true` so the next Tier-B draw
+    /// on this list emits `vs_to_cs_reuse_barrier()` before writing offset `0`.
+    pub fn reset_for_full_half_indirect(&mut self, aligned_group_bytes: u64) -> Option<u32> {
+        if aligned_group_bytes == 0 || self.cmd_cap < INDIRECT_CMD_ALIGN || self.meta_cap < META_SLOT_BYTES {
+            return None;
+        }
+        let max_groups = (self.record_cap / aligned_group_bytes).min(u64::from(u32::MAX)) as u32;
+        if max_groups == 0 {
+            return None;
+        }
+        if self.record_cursor != 0 || self.cmd_cursor != 0 || self.meta_cursor != 0 {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+        self.record_cursor = 0;
+        self.cmd_cursor = 0;
+        self.meta_cursor = 0;
+        self.needs_reuse_barrier = true;
+        Some(max_groups)
     }
 }
 
@@ -373,31 +503,28 @@ pub(crate) fn dispatch_expanded_mesh_with_epoch(
         return false;
     };
     let bytes = u64::from(pipe.record_bytes_per_group).saturating_mul(u64::from(group_count_x));
-    let first_on_list = epoch.record_cursor == 0;
-    let Some(rec_off) = epoch.alloc_record(bytes) else {
-        static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let Some(slot) = epoch.alloc_direct_slot(bytes) else {
+        static WARNED: AtomicU64 = AtomicU64::new(0);
+        let n = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 16 || n.is_power_of_two() {
             tracing::warn!(
                 group_count_x,
                 bytes,
+                half_bytes = ring.half_bytes,
                 dropped_total = n,
-                "legacy Tier-B record ring exhausted for command list"
+                "legacy Tier-B record exceeds command list ring half"
             );
         }
         return false;
     };
-    let Some(meta_off) = epoch.alloc_meta_slot() else {
-        return false;
-    };
     let half = epoch.active_half();
-    let records_va = ring.records_gpu[half] + rec_off;
-    let meta_va = ring.meta_gpu[half] + meta_off;
+    let records_va = ring.records_gpu[half] + slot.rec_off;
+    let meta_va = ring.meta_gpu[half] + slot.meta_off;
     let verts = pipe.max_primitives.saturating_mul(3);
     // SAFETY: open graphics command list; `pipe` holds live CS/VS PSOs and root sigs,
     // and `records_va` / `meta_va` are 256 B / 16 B aligned slices of the live ring.
     unsafe {
-        if first_on_list {
+        if slot.needs_reuse_barrier {
             emit_global_barrier(&list.list7, vs_to_cs_reuse_barrier());
         }
         list.list.SetComputeRootSignature(&pipe.cs_root);
@@ -417,14 +544,20 @@ pub(crate) fn dispatch_expanded_mesh_with_epoch(
         list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list.list.DrawInstanced(verts, group_count_x, 0, 0);
     }
+    note_tier_b_draw(false, !slot.needs_reuse_barrier, slot.wrapped);
     true
 }
 
 /// Indirect Tier-B fallback (`GH #36`): clamps `[gx, gy, gz]` (and optional `count_buf`)
-/// on the GPU to `max_groups = ring.half_bytes / aligned_rec_bytes`, emits a stage-scoped
-/// `vs_to_cs_reuse_barrier` so the full active ping-pong half can be safely reused at
-/// offset 0 after any prior Tier-B draw on the same command list, then runs
-/// `ExecuteIndirect(DISPATCH)` -> `cs_to_vs_barrier` -> `ExecuteIndirect(DRAW)`.
+/// on the GPU to `max_groups = ring.half_bytes / aligned_rec_bytes`, fuses `clamp_after`
+/// and `vs_to_cs_reuse_barrier` into a single `list7.Barrier(&[buf, global])` call
+/// (`c7643d40` / `NM-4`), then runs `ExecuteIndirect(DISPATCH)` -> `cs_to_vs_barrier` ->
+/// `ExecuteIndirect(DRAW)`.
+///
+/// NOTE: Full N-draw ring-offset advancing across indirect draws without capping
+/// `max_groups` (risking silent geometry drops when GPU `gx` exceeds a fixed slice)
+/// requires an atomic ring cursor inside `cs_dxil` (`V7-D2` coordinated shader bump)
+/// and an optional reuse-barrier argument in `indirect::expand_tier_b_mesh_args_with_barrier`.
 ///
 /// Caller MUST have already called `prepare_with_pipeline(list, p, false)` so `&pipe.root`,
 /// RTV/DSV/viewports, and pixel-stage descriptor bindings are live.
@@ -474,14 +607,13 @@ pub(crate) fn dispatch_expanded_mesh_indirect_with_epoch(
     };
     let half = epoch.active_half();
     // Reuse offset 0 after the fused `vs_to_cs_reuse_barrier` so every indirect Tier-B draw
-    // gets the entire ping-pong half (40 MiB / 80 MiB) without exhausting `epoch`.
+    // gets the entire ping-pong half (40 MiB / 80 MiB) without dropping geometry.
     let records_va = ring.records_gpu[half];
     // `ring.meta` is zero-initialized and read-only (`base_dword = 0`).
     let meta_va = ring.meta_gpu[half];
-    // Reset `record_cursor = 0` so a following direct Tier-B draw sees
-    // `first_on_list == true` and emits `vs_to_cs_reuse_barrier()` before
-    // writing offset 0, while avoiding artificial ring exhaustion.
-    epoch.record_cursor = 0;
+    // Reset all three cursors and latch `needs_reuse_barrier = true` so a following direct
+    // Tier-B draw emits `vs_to_cs_reuse_barrier()` before writing offset 0.
+    let _ = epoch.reset_for_full_half_indirect(aligned_group_bytes);
     // SAFETY: open graphics command list with `&pipe.root` + pixel bindings already set;
     // `dst` holds 32 B (`DISPATCH` at `dst_at`, `DRAW` at `dst_at + 16`) ordered by the
     // fused buffer+global barrier emitted inside `expand_tier_b_mesh_args_with_barrier`.
@@ -501,6 +633,7 @@ pub(crate) fn dispatch_expanded_mesh_indirect_with_epoch(
         list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list.list.ExecuteIndirect(draw_sig, 1, &dst, dst_at + 16, None, 0);
     }
+    note_tier_b_draw(true, false, false);
     true
 }
 
@@ -542,6 +675,77 @@ mod tests {
         assert_eq!(a.alloc_cmd_slot(), Some(0));
         assert_eq!(a.alloc_meta_slot(), Some(0));
         assert_eq!(a.alloc_record(2048), None);
+    }
+
+    #[test]
+    fn direct_slot_advances_wraps_and_indirect_relatches_reuse_barrier() {
+        let mut a = MeshListEpoch::new(1024);
+        let mut b = MeshListEpoch::new(1024);
+        a.reset(0);
+        b.reset(1);
+        assert!(a.needs_reuse_barrier());
+        assert!(b.needs_reuse_barrier());
+
+        let d0 = a.alloc_direct_slot(100).expect("d0");
+        assert_eq!(d0.rec_off, 0);
+        assert_eq!(d0.meta_off, 0);
+        assert!(d0.needs_reuse_barrier);
+        assert!(!d0.wrapped);
+
+        let d1 = a.alloc_direct_slot(300).expect("d1");
+        assert_eq!(d1.rec_off, 256);
+        assert_eq!(d1.meta_off, 16);
+        assert!(!d1.needs_reuse_barrier);
+        assert!(!d1.wrapped);
+
+        // List B stays completely isolated (S37).
+        let b0 = b.alloc_direct_slot(256).expect("b0");
+        assert_eq!(b0.rec_off, 0);
+        assert_eq!(b0.meta_off, 0);
+        assert!(b0.needs_reuse_barrier);
+        assert_eq!(a.cursors(), (768, 0, 32));
+        assert_eq!(b.cursors(), (256, 0, 16));
+
+        // Next 512 B allocation wraps cleanly instead of dropping.
+        let prev_epoch = a.epoch();
+        let d2 = a.alloc_direct_slot(512).expect("d2 wrap");
+        assert_eq!(d2.rec_off, 0);
+        assert_eq!(d2.meta_off, 0);
+        assert!(d2.needs_reuse_barrier);
+        assert!(d2.wrapped);
+        assert_eq!(a.epoch(), prev_epoch + 1);
+
+        // Oversized single draw larger than half_bytes still refuses cleanly.
+        assert_eq!(a.alloc_direct_slot(2048), None);
+
+        // Full-half indirect resets all three cursors and latches reuse barrier.
+        let _ = a.alloc_cmd_slot().expect("cmd0");
+        assert_eq!(a.cursors(), (512, 256, 16));
+        let pre_ind = a.epoch();
+        assert_eq!(a.reset_for_full_half_indirect(256), Some(4));
+        assert_eq!(a.cursors(), (0, 0, 0));
+        assert_eq!(a.epoch(), pre_ind + 1);
+        assert!(a.needs_reuse_barrier());
+
+        // Following direct draw sees needs_reuse_barrier == true.
+        let d3 = a.alloc_direct_slot(64).expect("d3 after indirect");
+        assert_eq!(d3.rec_off, 0);
+        assert!(d3.needs_reuse_barrier);
+        assert!(!d3.wrapped);
+    }
+
+    #[test]
+    fn tier_b_stage0_counters_accumulate() {
+        let before = tier_b_stats();
+        note_tier_b_draw(false, false, false);
+        note_tier_b_draw(false, true, false);
+        note_tier_b_draw(false, false, true);
+        note_tier_b_draw(true, false, false);
+        let after = tier_b_stats();
+        assert_eq!(after.draws, before.draws + 4);
+        assert_eq!(after.indirect_draws, before.indirect_draws + 1);
+        assert_eq!(after.barriers_saved, before.barriers_saved + 1);
+        assert_eq!(after.wraps, before.wraps + 1);
     }
 
     #[test]
