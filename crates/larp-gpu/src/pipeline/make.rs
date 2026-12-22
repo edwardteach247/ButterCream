@@ -3646,7 +3646,10 @@ fn listed() {
             }
         }
         let unique_shaders = unique_keys.len() as u64;
-        let resolved = super::created::resolve_shader_idx_parallel(&shd_idx, catalog.bytes(), &unique_keys);
+        let resolved_out = super::created::resolve_shader_idx_parallel(&shd_idx, catalog.bytes(), &unique_keys);
+        let resolved = resolved_out.map;
+        let rules_idx_hit = resolved_out.rules_hits;
+        let rules_idx_miss = resolved_out.rules_misses;
         let resolve_ms = resolve_t0.elapsed().as_millis() as u64;
         let pending_t0 = Instant::now();
         let mut sibling_candidates: Vec<([u8; 16], Arc<Pending>)> = Vec::new();
@@ -3767,6 +3770,8 @@ fn listed() {
             unique_shaders,
             shader_idx_hit = shd_idx.from_cache,
             pipe_idx_hit = pipe_idx.from_cache,
+            rules_idx_hit,
+            rules_idx_miss,
             idx_ms,
             filter_ms,
             resolve_ms,

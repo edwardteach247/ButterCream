@@ -140,15 +140,41 @@ impl Shader {
         [container, dxil, quad]
     }
 
+    /// Combines a precomputed `larp_shader::emit::rules_for` digest with the
+    /// live `shader_replace::entry_identity` for this shader.
+    #[inline]
+    fn combine_rules_hash(&self, emit_rules: [u8; 32]) -> [u8; 32] {
+        let _ = crate::hdr::hdr_enabled();
+        let mut h = blake3::Hasher::new();
+        h.update(&emit_rules);
+        h.update(&crate::shader_replace::entry_identity(&self.hash, self.stage));
+        *h.finalize().as_bytes()
+    }
+
+    /// Seeds `rules_hash` using a validated `created-rules.idx` `emit_rules`
+    /// digest (still recomputing `shader_replace::entry_identity` live so
+    /// replacement edits never go stale).
+    #[inline]
+    pub(crate) fn seed_emit_rules_hash(&self, emit_rules: [u8; 32]) -> [u8; 32] {
+        *self.rules_hash.get_or_init(|| self.combine_rules_hash(emit_rules))
+    }
+
+    /// Computes `larp_shader::emit::rules_for(&container)` once, seeds
+    /// `rules_hash`, and returns the raw `emit_rules` digest for persistence.
+    pub(crate) fn compute_and_seed_emit_rules_hash(&self) -> [u8; 32] {
+        let _ = crate::hdr::hdr_enabled();
+        let container = self.container.get(crate::memman::Kind::Container);
+        let emit_rules = larp_shader::emit::rules_for(&container);
+        let _ = self.rules_hash.get_or_init(|| self.combine_rules_hash(emit_rules));
+        emit_rules
+    }
+
     /// Per-shader translation rules + active replacement identity for `warm-manifest-v2.bin`.
     pub(crate) fn rules_hash(&self) -> [u8; 32] {
         *self.rules_hash.get_or_init(|| {
             let _ = crate::hdr::hdr_enabled();
-            let mut h = blake3::Hasher::new();
             let container = self.container.get(crate::memman::Kind::Container);
-            h.update(&larp_shader::emit::rules_for(&container));
-            h.update(&crate::shader_replace::entry_identity(&self.hash, self.stage));
-            *h.finalize().as_bytes()
+            self.combine_rules_hash(larp_shader::emit::rules_for(&container))
         })
     }
 

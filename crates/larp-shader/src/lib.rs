@@ -54,6 +54,11 @@ pub const SOURCES: &str = env!("LARP_SHADER_SOURCES");
 /// How many files [`SOURCES`] is the digest of.
 pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
 
+/// Digest of all per-hash table files under `emit/by_hash/` and `emit/sites/`,
+/// separate from [`SOURCES`] so persistent `rules_for()` sidecar caches stay
+/// sound without forcing unrelated shader cache rebuilds.
+pub const RULES_TABLES_DIGEST: &str = env!("LARP_SHADER_RULES_TABLES_DIGEST");
+
 include!(concat!(env!("OUT_DIR"), "/scoped_digests.rs"));
 
 /// The translator's own sources, by which translations kept on disk tell
