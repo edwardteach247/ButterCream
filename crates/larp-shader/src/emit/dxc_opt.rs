@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
 };
@@ -756,7 +757,9 @@ fn fingerprint_dll_pair(dxcompiler_path: &Path) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+#[cfg(windows)]
 fn load_create_instance() -> Option<CreateInstance> {
+
     static CREATE: OnceLock<Option<CreateInstance>> = OnceLock::new();
     *CREATE.get_or_init(|| {
         // Never fall back to bare `"dxcompiler.dll"` on the system DLL search path.
@@ -783,6 +786,13 @@ fn load_create_instance() -> Option<CreateInstance> {
             Some(std::mem::transmute::<_, CreateInstance>(sym))
         }
     })
+}
+
+#[cfg(not(windows))]
+fn load_create_instance() -> Option<CreateInstance> {
+    // DXC is a Windows DLL; on other hosts the optimizer is unavailable
+    // and callers fail closed to the unoptimized bitcode.
+    None
 }
 
 fn parse_explicit_switch(value: Option<&str>) -> Option<bool> {
