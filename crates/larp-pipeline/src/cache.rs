@@ -27,7 +27,10 @@ impl CacheKey {
         h.update(id.as_bytes());
         h.update(&[0]);
         h.update(&version.to_le_bytes());
+        // Length-prefix each part: bare concatenation makes different part
+        // splits (e.g. `["ab", "c"]` vs `["abc"]`) hash to the same key.
         for part in parts {
+            h.update(&(part.len() as u64).to_le_bytes());
             h.update(part);
         }
         CacheKey(h.finalize())
@@ -604,6 +607,25 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0.inner.root);
         }
+    }
+
+    #[test]
+    fn cache_key_distinguishes_part_boundaries() {
+        // Without length prefixes these two part lists hashed identically
+        // and would share one cache entry.
+        assert_ne!(
+            CacheKey::from_parts("test", 1, &[b"ab", b"c"]),
+            CacheKey::from_parts("test", 1, &[b"abc"])
+        );
+        assert_eq!(
+            CacheKey::from_parts("test", 1, &[b"ab", b"c"]),
+            CacheKey::from_parts("test", 1, &[b"ab", b"c"])
+        );
+        // A trailing empty part is not the same as no part.
+        assert_ne!(
+            CacheKey::from_parts("test", 1, &[b"ab"]),
+            CacheKey::from_parts("test", 1, &[b"ab", b""])
+        );
     }
 
     struct TestConverter<F>(F);
