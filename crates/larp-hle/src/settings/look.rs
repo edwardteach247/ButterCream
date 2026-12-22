@@ -78,7 +78,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("Upscaling", &["upscaler", "fsr_version", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "fsr4_int8", "ray_reconstruction", "wronggpu_sr", "taa"]),
             ("Neural Rendering (DLSS 5)", &["+nr_enabled", "+nr_style", "+nr_intensity", "+nr_structure", "+nr_tone", "+nr_skin", "+nr_color", "+nr_scale"]),
-            ("Frames & Latency", &["frame_rate", "frame_cap", "frame_pacing", "frame_generation", "frame_generator", "dlss_mfg_unlock", "mfg_unlocker", "+mfg_unlocker", "reflex", "antilag2", "sync_interval"]),
+            ("Frames & Latency", &["frame_rate", "frame_cap", "frame_pacing", "frame_generation", "frame_generator", "dlss_mfg_unlock", "mfg_unlocker", "reflex", "anti_lag2", "sync_interval"]),
             ("Detail & Density", &["texture_detail", "draw_scale", "crowd_density", "traffic_density", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "full_size_reflections", "graphics"]),
             ("Memory & Budgets", &["+stream_budget", "+card_budget", "*heap", "texture_cache", "nvapi_cvv"]),
         ],
@@ -104,9 +104,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("Performance Panel (F9)", &["+perf_overlay", "+panel_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+advisor"]),
             ("Menu & Language", &["language", "+overlay_theme", "*see", "*text"]),
-            // `+legacy_nan_scrub` hidden until Wave D wires NaN-scrub emission in
-            // `larp_shader::emit::legacy::configure` (Strict Anti-Rubberstamp).
-            ("Legacy GPU Compatibility", &["*legacy_status", "+legacy_bary_mode", "+legacy_skip_shadow_mesh"]),
+            ("Legacy GPU Compatibility", &["*legacy_status", "+legacy_bary_mode", "+legacy_skip_shadow_mesh", "+legacy_skip_grass", "+legacy_nan_scrub"]),
             ("Session", &["exit_game", "*bug_bundle", "*restart", "*quit"]),
         ],
     ),
@@ -136,9 +134,9 @@ fn hidden_for_vendor(key: &str, vendor_id: u32) -> bool {
     }
     let nvidia_only = matches!(
         key,
-        "reflex" | "dlss_mfg_unlock" | "mfg_unlocker" | "+mfg_unlocker" | "*heap" | "nvapi_cvv"
+        "reflex" | "dlss_mfg_unlock" | "mfg_unlocker" | "*heap" | "nvapi_cvv"
     );
-    let amd_only = matches!(key, "antilag2" | "fsr4_int8" | "ray_reconstruction" | "wronggpu_sr");
+    let amd_only = matches!(key, "anti_lag2" | "fsr4_int8" | "ray_reconstruction" | "wronggpu_sr");
     (nvidia_only && vendor_id != NVIDIA) || (amd_only && vendor_id != AMD && vendor_id == NVIDIA)
 }
 
@@ -314,7 +312,8 @@ fn start_label(key: &str) -> String {
         "mouse_linear_look" => "No stick acceleration for mouse",
         "heat_haze" => "Heat haze shimmer",
         "legacy_bary_mode" => "Legacy barycentrics",
-        "legacy_skip_shadow_mesh" => "Skip far shadow cascades",
+        "legacy_skip_shadow_mesh" => "Skip shadow cascades",
+        "legacy_skip_grass" => "Skip grass meshes",
         "legacy_nan_scrub" => "Pascal NaN scrub",
         _ => key,
     }
@@ -335,18 +334,19 @@ fn start_about(key: &str) -> String {
         "panel_small_detail" => "Shows or hides the frame time and 1% low readout next to FPS on the compact F9 bar. Takes effect immediately.",
         "overlay_theme" => "Switches the color palette across the F10 settings menu, the F9 performance panel, and the shader compile banner live.",
         "nr_enabled" => "Toggles DLSS 5 Neural Rendering live without tearing down the resident Vulkan network (same as pressing F6).",
-        "nr_style" => "Selects the neural rendering style preset in dlssnr-amd.ini (Standard, Natural, Cinematic).",
-        "nr_intensity" => "Adjusts neural rendering blend strength in dlssnr-amd.ini.",
-        "nr_structure" => "Adjusts local detail/structure preservation in dlssnr-amd.ini.",
-        "nr_tone" => "Adjusts local tone enhancement strength in dlssnr-amd.ini.",
-        "nr_skin" => "Adjusts skin detail handling in dlssnr-amd.ini (enables AutoMask when set to Soft/Natural).",
-        "nr_color" => "Adjusts color strength in dlssnr-amd.ini.",
-        "nr_scale" => "Adjusts the neural network working resolution scale in dlssnr-amd.ini.",
+        "nr_style" => "Selects the neural rendering style preset in dlssnr-amd.ini (Standard, Natural, Cinematic). Takes effect at the next start.",
+        "nr_intensity" => "Adjusts neural rendering blend strength in dlssnr-amd.ini. Takes effect at the next start.",
+        "nr_structure" => "Adjusts local detail/structure preservation in dlssnr-amd.ini. Takes effect at the next start.",
+        "nr_tone" => "Adjusts local tone enhancement strength in dlssnr-amd.ini. Takes effect at the next start.",
+        "nr_skin" => "Adjusts skin detail handling in dlssnr-amd.ini (enables AutoMask when set to Soft/Natural). Takes effect at the next start.",
+        "nr_color" => "Adjusts color strength in dlssnr-amd.ini. Takes effect at the next start.",
+        "nr_scale" => "Adjusts the neural network working resolution scale in dlssnr-amd.ini. Takes effect at the next start.",
         "mouse_linear_look" => "Removes console stick turn-speed ramp while mouse and keyboard are active; controllers keep the title's ramp. Works immediately.",
         "heat_haze" => "Atmospheric heat-haze shimmer distortion. Turning off strips heat-haze shaders to remove shimmer and save GPU work (LARP_HEAT_HAZE). Takes effect at the next start.",
         "legacy_bary_mode" => "Chooses zero-GS Fast barycentrics (default, highest FPS) or Accurate exact weights (`LARP_LEGACY_BARY=exact`) on GPUs lacking SV_Barycentrics. Uses an isolated -compat cache scope. Takes effect at the next start.",
-        "legacy_skip_shadow_mesh" => "Optionally skips far shadow-cascade mesh draws (`LARP_SKIP_SHADOW_MESH=far`) for extra FPS on GTX 1060/1070/1080 GPUs. Takes effect at the next start.",
-        "legacy_nan_scrub" => "Opt-in Pascal driver NaN scrub guard (`LARP_NAN_SCRUB=1`). Takes effect at the next start.",
+        "legacy_skip_shadow_mesh" => "Opt-in shadow cascade mesh skip (`LARP_SKIP_SHADOW_MESH=far|mid`; Off keeps full stock shadows) for extra FPS on GTX 1060/1070/1080 GPUs. Takes effect at the next start.",
+        "legacy_skip_grass" => "Opt-in grass mesh draw skip (`LARP_LEGACY_SKIP_GRASS=1`; Off keeps full foliage) for extra FPS on GTX 1060/1070/1080 GPUs. Takes effect at the next start.",
+        "legacy_nan_scrub" => "Opt-in Pascal driver NaN scrub guard (`LARP_NAN_SCRUB=1`; Off keeps stock shader output). Uses an isolated -compat cache scope. Takes effect at the next start.",
         _ => "",
     }
     .to_owned()
@@ -980,9 +980,10 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let live_start = matches!(o.key, "display_mode" | "prompts" | "overlay_theme")
-                || o.key.starts_with("panel_")
-                || o.key.starts_with("nr_");
+            let live_start = matches!(
+                o.key,
+                "display_mode" | "prompts" | "overlay_theme" | "mouse_linear_look" | "nr_enabled"
+            ) || o.key.starts_with("panel_");
             let mut notes = if live_start { Vec::new() } else { vec![t("look.console.next").to_owned()] };
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
@@ -1033,7 +1034,7 @@ fn view(s: &State) -> View {
             };
             let vis = visible_indices(opt.def);
             let mut options = Vec::with_capacity(vis.len());
-            for raw_idx in vis {
+            for &raw_idx in &vis {
                 let text = if raw_idx == 0 {
                     with_size(s, opt, None, default_text.clone())
                 } else {
@@ -1074,6 +1075,26 @@ fn view(s: &State) -> View {
                 notes.push(larp_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
                 if unused(s, opt) {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
+                }
+            }
+            if matches!(opt.def.target, larp_game::settings::Target::HdrTonemap { .. })
+                && !larp_gpu::tonemap::shaders_read()
+            {
+                notes.push("HDR tone mapper shaders were not loaded at start (HDR off or tone mapper started off). Restart after enabling HDR and picking a tone mapper.".to_owned());
+            }
+            if opt.def.key == "frame_generator" {
+                let selected_idx = s
+                    .menu
+                    .look
+                    .choosing
+                    .and_then(|k| vis.get(k).copied())
+                    .unwrap_or_else(|| menu::index(opt.wanted));
+                let needs_restart = selected_idx
+                    .checked_sub(1)
+                    .and_then(|idx| opt.def.choices.get(idx))
+                    .is_some_and(|c| matches!(c.text, "skodar" | "xess"));
+                if needs_restart {
+                    notes.push("Switching to or from Skodar / XeSS frame generation requires restarting the game.".to_owned());
                 }
             }
             match (&opt.env, opt.def.env) {
@@ -2306,8 +2327,8 @@ mod tests {
 
         assert!(hidden_for_vendor("reflex", larp_gpu::vendor::AMD));
         assert!(!hidden_for_vendor("reflex", larp_gpu::vendor::NVIDIA));
-        assert!(hidden_for_vendor("antilag2", larp_gpu::vendor::NVIDIA));
-        assert!(!hidden_for_vendor("antilag2", larp_gpu::vendor::AMD));
+        assert!(hidden_for_vendor("anti_lag2", larp_gpu::vendor::NVIDIA));
+        assert!(!hidden_for_vendor("anti_lag2", larp_gpu::vendor::AMD));
         assert!(!hidden_for_vendor("reflex", 0));
     }
 

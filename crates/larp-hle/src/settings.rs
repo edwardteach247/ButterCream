@@ -379,6 +379,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "3" => Some(3.0),
             "4" => Some(4.0),
             "5" => Some(5.0),
+            "6" => Some(6.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::FsrVersion => match text.trim().to_ascii_lowercase().as_str() {
@@ -1180,6 +1181,17 @@ pub fn load(path: PathBuf) {
         // When two-way Launcher <-> F10 sync is active (`LARP_LAUNCHER_SYNC=1`),
         // launcher-passed env vars seed the option cleanly without locking it read-only in F10.
         if sync_log.active()
+            && !matches!(
+                o.def.env,
+                Some(
+                    "LARP_KEPT_MIPS_MB"
+                        | "LARP_FRAME_CAP"
+                        | "LARP_FRAME_PACING"
+                        | "LARP_MONITOR"
+                        | "LARP_STRETCH"
+                        | "LARP_HEAT_HAZE"
+                )
+            )
             && let Some((ref text, val)) = o.env
         {
             if let Some(pick) = parse(o.def, text).or_else(|| {
@@ -2020,7 +2032,7 @@ pub unsafe fn asking(manager: usize) {
     }
     if rt_changed || gfx_changed {
         for o in &s.opts {
-            if !o.def.target.in_block() {
+            if !o.def.target.in_block() || matches!(o.def.when, When::Start(_)) {
                 continue;
             }
             let affected = (rt_changed && o.def.key.starts_with("rt_"))

@@ -649,7 +649,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening of the picture: FSR's own under FSR, NVIDIA Image Scaling's (or AMD FidelityFX CAS with LARP_SHARPEN_MODE=cas) under DLSS, DLSS-RR and the title's own TAAU (upscaler = off, before HUD compositing). DittoSR sharpens by its own dittosr.ini (sharpness).",
+        about: "Sharpening of the picture: FSR's own under FSR, AMD FidelityFX RCAS (default; also accepts LARP_SHARPEN_MODE=cas) under DLSS, DLSS-RR and the title's own TAAU (upscaler = off, before HUD compositing). DittoSR sharpens by its own dittosr.ini (sharpness).",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
@@ -809,7 +809,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hdr_tonemap",
         page: Page::Picture,
         label: "HDR tone mapper",
-        about: "Native pre-HUD HDR tone mapping and grading (RenoDX). Off leaves the game's picture untouched. Requires HDR on and a tone mapper chosen at startup; grading sliders update live.",
+        about: "Native pre-HUD HDR tone mapping and grading (RenoDX). Off leaves the game's picture untouched. Requires HDR on and a tone mapper chosen at startup (takes effect at the next start if started off or in SDR); grading sliders update live once active.",
         target: Target::HdrTonemap { field: 0 },
         choices: &[
             c("off", -1.0),
@@ -982,17 +982,17 @@ pub const SETTINGS: &[Setting] = &[
         about: "Opt-in RTX 40 unlock: lets Streamline DLSS frame generation make 3x to 6x in memory (single-match verified; takes effect at the next start).",
         target: Target::MfgUnlock,
         choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
+        when: When::Start("DLSS multi frame generation unlock is applied once at startup"),
         env: Some("LARP_DLSSG_UNLOCK"),
     },
     Setting {
         key: "mfg_unlocker",
         page: Page::Picture,
         label: "MFG Unlocker",
-        about: "Strictly opt-in loader for third-party MFGUnlocker.dll (placed in bin/mfg). Loaded at start only when enabled here or via LARP_MFG_UNLOCKER=1; its menu key defaults to F7.",
+        about: "Strictly opt-in loader for third-party MFGUnlocker.dll (or winmm.dll proxy) placed in bin/mfg. Loaded at start only when enabled here or via LARP_MFG_UNLOCKER=1; its menu key defaults to F7.",
         target: Target::MfgUnlocker,
         choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
+        when: When::Start("MFGUnlocker.dll is loaded once at startup"),
         env: Some("LARP_MFG_UNLOCKER"),
     },
     Setting {
@@ -1308,7 +1308,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "motion_blur",
         page: Page::Picture,
         label: "Motion blur",
-        about: "The title's motion blur.",
+        about: "The title's motion blur. Off keeps a safe minimal blur floor to avoid a retail black-screen/blur bug unless LARP_MOTION_BLUR_ZERO=1 is set.",
         // advancedGraphics.motionBlur: frame_settings_apply_motion_blur.
         target: field(0x56C, Kind::Bool),
         choices: SWITCH,

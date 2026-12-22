@@ -690,17 +690,22 @@ fn find_mfg_dll() -> Option<PathBuf> {
         return None;
     }
     let mut candidates = Vec::new();
+    let names = ["MFGUnlocker.dll", "winmm.dll"];
     if let Ok(exe) = std::env::current_exe()
         && let Some(bin_dir) = exe.parent()
     {
-        candidates.push(bin_dir.join("mfg").join("winmm.dll"));
-        if let Some(root) = bin_dir.parent() {
-            candidates.push(root.join("mfg").join("winmm.dll"));
+        for name in names {
+            candidates.push(bin_dir.join("mfg").join(name));
+            if let Some(root) = bin_dir.parent() {
+                candidates.push(root.join("mfg").join(name));
+            }
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        candidates.push(local.join("larp").join("mfg").join("winmm.dll"));
-        candidates.push(local.join("darner").join("mfg").join("winmm.dll"));
+        for name in names {
+            candidates.push(local.join("larp").join("mfg").join(name));
+            candidates.push(local.join("darner").join("mfg").join(name));
+        }
     }
     candidates.into_iter().find(|p| p.is_file())
 }
@@ -728,7 +733,7 @@ pub fn load_mfg() {
     if dll.is_none() && proxy.is_none() {
         if std::env::var("LARP_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1") {
             tracing::warn!(
-                "LARP_MFG_UNLOCKER=1 set, but winmm.dll was not found in mfg\\, %LOCALAPPDATA%\\larp\\mfg\\, or %LOCALAPPDATA%\\darner\\mfg\\"
+                "LARP_MFG_UNLOCKER=1 set, but MFGUnlocker.dll / winmm.dll was not found in mfg\\, %LOCALAPPDATA%\\larp\\mfg\\, or %LOCALAPPDATA%\\darner\\mfg\\"
             );
         }
         return;
