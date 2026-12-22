@@ -7,15 +7,8 @@
 //!   draws that fell back when per-PSO gather ran mid-pass after prior draws wrote
 //!   indirect, vertex, or RT buffers).
 //!
-//! # Gating & Telemetry
-//! - `LARP_MDEI_PASS_BOUNDARY=0|1` (strictly default `0` for clean A/B!).
-//! - Counters:
-//!   - `pass_boundary_batched`: indirect draw records folded into pre-pass batches.
-//!   - `skip_prior_write_saved`: indirect draw records that would have fallen back
-//!     to solo `skip_prior_write` under per-PSO mid-pass gathering.
-//!   - `pass_boundary_dispatches`: single pre-pass `gather_cs` dispatches emitted.
-//!   - `pass_boundary_rejected`: runs rejected fail-closed (mid-pass write, overlap,
-//!     self-alias, invalid layout/alignment, or `u32` dword overflow).
+//! # Status
+//! - Tombstone (Wave 11): removed dead `LARP_MDEI_PASS_BOUNDARY` flag, `pass_boundary_enabled()`, and unwired global telemetry counters/`take_stats()` (0 non-test callers; module is `#[cfg(test)]` in `lib.rs`).
 //!
 //! # Coordinator Hook
 //! `lib.rs` and `draw.rs` are outside this worktree slice; to activate in `larp-gpu`:
@@ -24,9 +17,6 @@
 //!    push each eligible indirect draw descriptor via `push_draw(...)`, and flush once before
 //!    draw #0 via `build_plan(is_compute)` feeding `indirect::record_mdei_gather_inline` /
 //!    `PassGatherBatch`.
-
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::{Relaxed, Release}};
 
 // D3D12 Enhanced Barrier constants matching `d3d12.h` (`barriers.rs`).
 pub(crate) const BARRIER_SYNC_ALL_SHADING: u32 = 0x1000;
@@ -41,77 +31,6 @@ pub(crate) const BARRIER_ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 
 const THREADGROUP_SIZE: u32 = 64;
 const JOB_HEADER_WORDS: usize = 5;
-
-/// Packed opt-in gate for `LARP_MDEI_PASS_BOUNDARY` (`0` = uninit, `1` = off, `2` = on).
-static GATE_STATE: AtomicU8 = AtomicU8::new(0);
-
-static PASS_BOUNDARY_BATCHED: AtomicU64 = AtomicU64::new(0);
-static SKIP_PRIOR_WRITE_SAVED: AtomicU64 = AtomicU64::new(0);
-static PASS_BOUNDARY_DISPATCHES: AtomicU64 = AtomicU64::new(0);
-static PASS_BOUNDARY_REJECTED: AtomicU64 = AtomicU64::new(0);
-
-/// Returns whether `LARP_MDEI_PASS_BOUNDARY=1` is enabled (strictly default `0`).
-#[inline(always)]
-pub(crate) fn pass_boundary_enabled() -> bool {
-    let s = GATE_STATE.load(Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var("LARP_MDEI_PASS_BOUNDARY").is_ok_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-            })
-        })
-    }
-    let on = init();
-    GATE_STATE.store(if on { 2 } else { 1 }, Release);
-    on
-}
-
-/// Snapshot of cumulative or delta pass-boundary MDEI telemetry counters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PassBoundaryStats {
-    pub(crate) pass_boundary_batched: u64,
-    pub(crate) skip_prior_write_saved: u64,
-    pub(crate) pass_boundary_dispatches: u64,
-    pub(crate) pass_boundary_rejected: u64,
-}
-
-/// Reads and resets telemetry counters (for periodic 30 s `log` summaries).
-#[allow(dead_code)]
-pub(crate) fn take_stats() -> PassBoundaryStats {
-    PassBoundaryStats {
-        pass_boundary_batched: PASS_BOUNDARY_BATCHED.swap(0, Relaxed),
-        skip_prior_write_saved: SKIP_PRIOR_WRITE_SAVED.swap(0, Relaxed),
-        pass_boundary_dispatches: PASS_BOUNDARY_DISPATCHES.swap(0, Relaxed),
-        pass_boundary_rejected: PASS_BOUNDARY_REJECTED.swap(0, Relaxed),
-    }
-}
-
-/// Formats a compact per-frame telemetry line when non-zero activity occurred.
-#[allow(dead_code)]
-pub(crate) fn take_report_line(frames: f64) -> Option<String> {
-    let s = take_stats();
-    let total = s.pass_boundary_batched
-        + s.skip_prior_write_saved
-        + s.pass_boundary_dispatches
-        + s.pass_boundary_rejected;
-    if total == 0 {
-        return None;
-    }
-    let f = frames.max(1.0);
-    Some(format!(
-        "mdei pass-boundary (LARP_MDEI_PASS_BOUNDARY=1): batched {:.1}/f skip_prior_write_saved {:.1}/f dispatches {:.1}/f rejected {:.1}/f",
-        s.pass_boundary_batched as f64 / f,
-        s.skip_prior_write_saved as f64 / f,
-        s.pass_boundary_dispatches as f64 / f,
-        s.pass_boundary_rejected as f64 / f,
-    ))
-}
 
 /// Fail-closed rejection reason when an indirect draw descriptor cannot join the
 /// pre-pass `gather_cs` batch.
@@ -267,10 +186,7 @@ impl PassBoundaryMdei {
         &mut self,
         desc: PassBoundaryDrawDesc<'_>,
     ) -> Result<usize, PassBoundaryReject> {
-        let reject = |reason: PassBoundaryReject| {
-            PASS_BOUNDARY_REJECTED.fetch_add(1, Relaxed);
-            Err(reason)
-        };
+        let reject = |reason: PassBoundaryReject| Err(reason);
         if desc.src_write_epoch > self.pass_epoch {
             return reject(PassBoundaryReject::MidPassWrite);
         }
@@ -365,8 +281,7 @@ impl PassBoundaryMdei {
     }
 
     /// Compiles every collected multi-PSO run into minimal coalesced pre-pass
-    /// `gather_cs` dispatches (1 dispatch per unique `(src_buf_raw, dst_buf_raw)` pair)
-    /// and updates global `pass_boundary_*` counters.
+    /// `gather_cs` dispatches (1 dispatch per unique `(src_buf_raw, dst_buf_raw)` pair).
     pub(crate) fn build_plan(&self, is_compute_queue: bool) -> Option<PassBoundaryPlan> {
         if self.jobs.is_empty() {
             return None;
@@ -451,10 +366,6 @@ impl PassBoundaryMdei {
             }
         }
 
-        PASS_BOUNDARY_BATCHED.fetch_add(self.jobs.len() as u64, Relaxed);
-        SKIP_PRIOR_WRITE_SAVED.fetch_add(self.prior_write_saved as u64, Relaxed);
-        PASS_BOUNDARY_DISPATCHES.fetch_add(dispatches.len() as u64, Relaxed);
-
         Some(PassBoundaryPlan {
             upload_words,
             pre_barriers,
@@ -473,15 +384,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pass_boundary_defaults_off() {
-        if std::env::var_os("LARP_MDEI_PASS_BOUNDARY").is_none() {
-            assert!(!pass_boundary_enabled());
-        }
-    }
-
-    #[test]
     fn pass_boundary_coalesces_multiple_psos_into_single_prepass_gather() {
-        let _ = take_stats();
         let mut collector = PassBoundaryMdei::new();
         collector.begin_pass(42);
         assert!(collector.is_empty());
@@ -563,11 +466,6 @@ mod tests {
         let cmp = collector.build_plan(true).expect("compute plan");
         assert_eq!(cmp.pre_barriers[0].sync_before & BARRIER_SYNC_ALL_SHADING, 0);
         assert_ne!(cmp.pre_barriers[0].sync_before & BARRIER_SYNC_COMPUTE_SHADING, 0);
-
-        let stats = take_stats();
-        assert_eq!(stats.pass_boundary_batched, 14);
-        assert_eq!(stats.skip_prior_write_saved, 12);
-        assert_eq!(stats.pass_boundary_dispatches, 2);
     }
 
     #[test]

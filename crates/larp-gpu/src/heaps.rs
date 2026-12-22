@@ -95,7 +95,6 @@ pub(crate) fn rt_tiles_4mb_enabled() -> bool {
 /// Returns the heap `Kind` used for RT sparse/fixed tiles (`CardTilesFixed` when
 /// `LARP_RT_TILES_4MB=1`, else `Card`).
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn rt_tile_kind() -> Kind {
     if rt_tiles_4mb_enabled() {
         Kind::CardTilesFixed
