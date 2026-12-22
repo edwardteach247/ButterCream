@@ -30015,8 +30015,10 @@ impl HostList {
             return;
         };
         let pipe_count = (*cache.pipe_count.get_mut() as usize).min(PIPE_RING);
-        let keep_pipes = cfg!(feature = "diagnostics") || dred_on() || crate::hitch::enabled();
-        if pipe_count > 0 && keep_pipes {
+        // Always retain recorded pipeline IDs on close (copied into the bump `pod_arena`
+        // and cleared in O(1)) so Release `DEVICE_HUNG` / `DEVICE_REMOVED` reports name
+        // the exact pipelines in flight instead of logging `pipelines {}` (GH #40).
+        if pipe_count > 0 {
             let mut deferred = self.deferred();
             let Deferred { pod_arena, pipe_ids, .. } = &mut *deferred;
             pipe_ids.clear_keep_cap();
