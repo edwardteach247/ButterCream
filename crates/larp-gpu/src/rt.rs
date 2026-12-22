@@ -15962,10 +15962,17 @@ fn max_wave_scratch_for(adapter_vram: u64) -> u64 {
 
 fn max_wave_scratch() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        let vram = host().map_or(0, |h| h.adapter_memory());
-        max_wave_scratch_for(vram)
-    })
+    if let Some(&cap) = CAP.get() {
+        return cap;
+    }
+    // Do not latch (or create the device via `host()`) before the Host
+    // exists: the VRAM tier would pin to the smallest fallback.
+    let Some(host) = crate::host::host_if_initialized() else {
+        return max_wave_scratch_for(0);
+    };
+    let cap = max_wave_scratch_for(host.adapter_memory());
+    let _ = CAP.set(cap);
+    cap
 }
 
 /// Packs layer-owned scratch allocations (`need` bytes, 256-byte aligned) into

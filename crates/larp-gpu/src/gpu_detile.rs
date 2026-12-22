@@ -117,10 +117,18 @@ fn parse_threshold_for_vram(val: Option<&str>, auto_override: Option<&str>, adap
 /// or `None` when disabled.
 pub(crate) fn threshold_bytes() -> Option<u64> {
     static THRESHOLD: OnceLock<Option<u64>> = OnceLock::new();
+    if let Some(&t) = THRESHOLD.get() {
+        return t;
+    }
+    let env = std::env::var("LARP_GPU_DETILE").ok();
+    let auto_env = std::env::var("LARP_AUTO_DETILE_BYTES").ok();
+    // Do not latch (or create the device via `host()`) before the Host
+    // exists: the `auto` tier would pin to the 0-VRAM fallback.
+    let Some(host) = crate::host::host_if_initialized() else {
+        return parse_threshold_for_vram(env.as_deref(), auto_env.as_deref(), 0);
+    };
+    let vram = host.adapter_memory();
     *THRESHOLD.get_or_init(|| {
-        let env = std::env::var("LARP_GPU_DETILE").ok();
-        let auto_env = std::env::var("LARP_AUTO_DETILE_BYTES").ok();
-        let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
         let t = parse_threshold_for_vram(env.as_deref(), auto_env.as_deref(), vram);
         match t {
             Some(bytes) => tracing::info!(
