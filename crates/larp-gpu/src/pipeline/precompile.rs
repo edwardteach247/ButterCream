@@ -412,7 +412,10 @@ fn decode_marker(bytes: &[u8]) -> Option<Marker> {
             let (count, after) = rest.split_first_chunk::<4>()?;
             let count = u32::from_le_bytes(*count) as usize;
             rest = after;
-            let mut names = Vec::with_capacity(count);
+            // Bound the capacity hint by what `rest` can hold (each name
+            // needs at least a 4-byte length prefix): a corrupt `count`
+            // must not abort the process before the loop's checks run.
+            let mut names = Vec::with_capacity(count.min(rest.len() / 4));
             for _ in 0..count {
                 let (len, after) = rest.split_first_chunk::<4>()?;
                 let len = u32::from_le_bytes(*len) as usize;
@@ -1204,6 +1207,20 @@ mod tests {
             format_event(&Event::DiskCache(Ok(0))),
             "@pc dxcache status 0"
         );
+    }
+
+    #[test]
+    fn decode_marker_rejects_huge_count_without_allocating() {
+        // Tag 1 with count = u32::MAX and no name data: must return None,
+        // not abort on `Vec::with_capacity(count)`.
+        let mut bytes = vec![1u8];
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decode_marker(&bytes), None);
+        // A count larger than the remaining bytes can hold also fails cleanly.
+        let mut bytes = vec![1u8];
+        bytes.extend_from_slice(&100u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode_marker(&bytes), None);
     }
 
     #[test]
