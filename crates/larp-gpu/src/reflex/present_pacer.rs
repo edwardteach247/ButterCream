@@ -57,6 +57,14 @@ const HARD_CAP_SLEEP_US: u64 = 50_000;
 const MAX_SAMPLE_US: u64 = 250_000;
 /// EMA shift (`alpha = 1 / 8`).
 const EMA_SHIFT: u32 = 3;
+/// Asymmetric MAD fast-attack shift (`alpha = 1 / 2` on upward deviation spikes).
+const MAD_ATTACK_SHIFT: u32 = 1;
+/// Asymmetric MAD slow-decay shift (`alpha = 1 / 16` as frame variance settles).
+const MAD_DECAY_SHIFT: u32 = 4;
+/// Upper bound (us) for the tracked mean absolute deviation (`MAD`).
+const MAX_MAD_US: u64 = 16_000;
+/// Upper bound (us) for the `1.5x MAD` burst cushion added to the safety margin.
+const MAX_MAD_CUSHION_US: u64 = 12_000;
 /// `INVALID_HANDLE_VALUE` as `usize`.
 const INVALID_HANDLE_USIZE: usize = usize::MAX;
 
@@ -173,6 +181,29 @@ fn ema_update_atomic(slot: &AtomicU64, sample: u64) {
 }
 
 #[inline]
+fn asymmetric_mad_update(prev_mad: u64, abs_dev: u64) -> u64 {
+    let clamped = abs_dev.min(MAX_MAD_US);
+    if clamped > prev_mad {
+        let delta = clamped - prev_mad;
+        let step = (delta + 1) >> MAD_ATTACK_SHIFT;
+        prev_mad.saturating_add(step).min(MAX_MAD_US)
+    } else if clamped < prev_mad {
+        let delta = prev_mad - clamped;
+        let step = (delta >> MAD_DECAY_SHIFT).max(1);
+        prev_mad.saturating_sub(step).max(clamped)
+    } else {
+        prev_mad
+    }
+}
+
+#[inline]
+fn mad_cushion_us(mad_us: u64) -> u64 {
+    mad_us
+        .saturating_add(mad_us / 2)
+        .min(MAX_MAD_CUSHION_US)
+}
+
+#[inline]
 fn is_valid_handle(handle: usize) -> bool {
     handle != 0 && handle != INVALID_HANDLE_USIZE && handle != (isize::MAX as usize)
 }
@@ -209,8 +240,11 @@ pub(crate) struct PacerSnapshot {
     pub jit_sleep_us: u64,
     pub inflight_frames_x100: u64,
     pub margin_us: u64,
+    pub mad_cushion_us: u64,
     pub bubbles_avoided: u64,
     pub bubbles_detected: u64,
+    pub fence_completions: u64,
+    pub cpu_bound_skips: u64,
 }
 
 /// Zero-allocation, fully lock-free render-gated closed-loop JIT GPU-tail pacer.
@@ -220,9 +254,12 @@ pub(crate) struct PresentPacer {
     last_gpu_done_ns: AtomicU64,
     render_start_ns: AtomicU64,
     gpu_tail_ema_us: AtomicU64,
+    gpu_mad_us: AtomicU64,
     render_cpu_ema_us: AtomicU64,
     adaptive_margin_us: AtomicU64,
     last_sleep_us: AtomicU64,
+    last_completed_fence: AtomicU64,
+    last_retired_frame: AtomicU64,
     inflight_count: AtomicU64,
     inflight_x100_sum: AtomicU64,
     inflight_samples: AtomicU64,
@@ -231,6 +268,8 @@ pub(crate) struct PresentPacer {
     jit_sleep_sum_us: AtomicU64,
     bubbles_avoided: AtomicU64,
     bubbles_detected: AtomicU64,
+    fence_completions: AtomicU64,
+    cpu_bound_skips: AtomicU64,
     device_lost: AtomicBool,
 }
 
@@ -242,9 +281,12 @@ impl PresentPacer {
             last_gpu_done_ns: AtomicU64::new(0),
             render_start_ns: AtomicU64::new(0),
             gpu_tail_ema_us: AtomicU64::new(0),
+            gpu_mad_us: AtomicU64::new(0),
             render_cpu_ema_us: AtomicU64::new(0),
             adaptive_margin_us: AtomicU64::new(0),
             last_sleep_us: AtomicU64::new(0),
+            last_completed_fence: AtomicU64::new(0),
+            last_retired_frame: AtomicU64::new(0),
             inflight_count: AtomicU64::new(0),
             inflight_x100_sum: AtomicU64::new(0),
             inflight_samples: AtomicU64::new(0),
@@ -253,6 +295,8 @@ impl PresentPacer {
             jit_sleep_sum_us: AtomicU64::new(0),
             bubbles_avoided: AtomicU64::new(0),
             bubbles_detected: AtomicU64::new(0),
+            fence_completions: AtomicU64::new(0),
+            cpu_bound_skips: AtomicU64::new(0),
             device_lost: AtomicBool::new(false),
         }
     }
@@ -351,10 +395,19 @@ impl PresentPacer {
             0
         };
 
+        let cushion_us = mad_cushion_us(self.gpu_mad_us.load(Acquire));
+        let effective_margin_us = margin_us.saturating_add(cushion_us);
+        let cpu_bound = effective_gpu_us > 0
+            && effective_cpu_us > 0
+            && effective_cpu_us.saturating_add(effective_margin_us) >= effective_gpu_us;
+
         let sleep_us = if effective_gpu_us == 0 {
             0
+        } else if cpu_bound {
+            self.cpu_bound_skips.fetch_add(1, Relaxed);
+            0
         } else {
-            let lead_us = effective_cpu_us.saturating_add(margin_us);
+            let lead_us = effective_cpu_us.saturating_add(effective_margin_us);
             let max_sleep = effective_gpu_us.min(HARD_CAP_SLEEP_US);
             let hold = remaining_us.saturating_sub(lead_us).min(max_sleep);
             if hold == 0 && remaining_us > 0 && remaining_us <= lead_us && !backed_off {
@@ -502,12 +555,98 @@ impl PresentPacer {
         queue_was_idle
     }
 
-    /// Records GPU completion of a submitted frame at `done_ns`, correcting
-    /// drift in `est_gpu_free_ns` and refreshing the internal GPU tail EMA.
-    pub(crate) fn note_gpu_complete_at(&self, done_ns: u64, actual_gpu_us: u64) {
-        if actual_gpu_us > 0 && actual_gpu_us <= MAX_SAMPLE_US {
-            ema_update_atomic(&self.gpu_tail_ema_us, actual_gpu_us);
+    /// Updates `gpu_tail_ema_us` and the asymmetric `1.5x MAD` burst cushion
+    /// (fast-attack `1/2`, slow-decay `1/16`) from true driver/HW GPU timing.
+    pub(crate) fn note_hw_gpu_us_on(&self, gpu_us: u64) {
+        if gpu_us == 0 || gpu_us > MAX_SAMPLE_US {
+            return;
         }
+        let mut prev_ema = 0u64;
+        let _ = self.gpu_tail_ema_us.fetch_update(AcqRel, Acquire, |prev| {
+            prev_ema = prev;
+            Some(ema_update(prev, gpu_us))
+        });
+        if prev_ema > 0 {
+            let abs_dev = gpu_us.abs_diff(prev_ema);
+            let _ = self.gpu_mad_us.fetch_update(AcqRel, Acquire, |prev| {
+                Some(asymmetric_mad_update(prev, abs_dev))
+            });
+        }
+    }
+
+    /// TDR-safe fence-completion feed: validates `completed_fence != u64::MAX`,
+    /// updates frame-scoped `inflight_count` & `est_gpu_free_ns`, and **never**
+    /// writes wall-clock poll deltas to `gpu_tail_ema_us` (`note_hw_gpu_us()`
+    /// remains the sole EMA writer so Wave 5's `50 ms` sleep runaway cannot recur).
+    pub(crate) fn note_gpu_complete_from_fence_at(
+        &self,
+        done_ns: u64,
+        completed_fence: u64,
+        retired_frame: u64,
+    ) -> bool {
+        if !fence_completed_valid(completed_fence) {
+            self.device_lost.store(true, Release);
+            self.last_sleep_us.store(0, Release);
+            self.render_start_ns.store(0, Release);
+            self.est_gpu_free_ns.store(0, Release);
+            return false;
+        }
+        if self.device_lost.load(Acquire) {
+            return false;
+        }
+        let prev_fence = self.last_completed_fence.fetch_max(completed_fence, AcqRel);
+        let fence_advanced = completed_fence > prev_fence;
+        let mut retired_delta = 0u64;
+        if retired_frame > 0 {
+            let mut prev_retired = 0u64;
+            let updated = self.last_retired_frame.fetch_update(AcqRel, Acquire, |cur| {
+                prev_retired = cur;
+                (retired_frame > cur).then_some(retired_frame)
+            });
+            if updated.is_ok() {
+                retired_delta = if prev_retired == 0 {
+                    1
+                } else {
+                    retired_frame.saturating_sub(prev_retired)
+                };
+            }
+        }
+        if !fence_advanced && retired_delta == 0 {
+            return false;
+        }
+        self.fence_completions.fetch_add(1, Relaxed);
+        self.last_gpu_done_ns.store(done_ns, Release);
+        if retired_delta == 0 {
+            // Submission fence advanced without a retired frame id: never mix
+            // submission counts into frame-scoped `inflight_count`.
+            return true;
+        }
+        let prev_inflight = self
+            .inflight_count
+            .fetch_update(AcqRel, Acquire, |n| Some(n.saturating_sub(retired_delta)))
+            .unwrap_or(0);
+        let rem = prev_inflight.saturating_sub(retired_delta);
+        // Read-only: `note_hw_gpu_us()` is the sole writer of `gpu_tail_ema_us`.
+        let gpu_ns = self.gpu_tail_ema_us.load(Acquire).saturating_mul(1_000);
+        let reanchored = done_ns.saturating_add(rem.saturating_mul(gpu_ns));
+        let last_sub = self.last_submit_ns.load(Acquire);
+        if rem == 0 {
+            let _ = self.est_gpu_free_ns.fetch_update(AcqRel, Acquire, |cur| {
+                (cur == 0 || last_sub <= done_ns || cur <= reanchored.saturating_add(gpu_ns))
+                    .then_some(done_ns)
+            });
+        } else if gpu_ns > 0 {
+            let _ = self.est_gpu_free_ns.fetch_update(AcqRel, Acquire, |cur| {
+                (cur == 0 || last_sub <= done_ns || cur <= reanchored.saturating_add(gpu_ns))
+                    .then_some(reanchored)
+            });
+        }
+        true
+    }
+
+    /// Records GPU completion of a submitted frame at `done_ns`, correcting
+    /// drift in `est_gpu_free_ns` without feeding wall-clock deltas into `gpu_tail_ema_us`.
+    pub(crate) fn note_gpu_complete_at(&self, done_ns: u64, _actual_gpu_us: u64) {
         let prev_inflight = self
             .inflight_count
             .fetch_update(AcqRel, Acquire, |n| Some(n.saturating_sub(1)))
@@ -535,7 +674,10 @@ impl PresentPacer {
         let inflight_n = self.inflight_samples.swap(0, Relaxed);
         let bubbles_avoided = self.bubbles_avoided.swap(0, Relaxed);
         let bubbles_detected = self.bubbles_detected.swap(0, Relaxed);
+        let fence_completions = self.fence_completions.swap(0, Relaxed);
+        let cpu_bound_skips = self.cpu_bound_skips.swap(0, Relaxed);
         let margin_us = self.adaptive_margin_us.load(Relaxed);
+        let mad_cushion_us = mad_cushion_us(self.gpu_mad_us.load(Relaxed));
         let inflight_frames_x100 = if inflight_n > 0 {
             inflight_sum / inflight_n
         } else {
@@ -547,8 +689,11 @@ impl PresentPacer {
             jit_sleep_us,
             inflight_frames_x100,
             margin_us,
+            mad_cushion_us,
             bubbles_avoided,
             bubbles_detected,
+            fence_completions,
+            cpu_bound_skips,
         }
     }
 }
@@ -586,23 +731,35 @@ pub(crate) fn note_submit(explicit_gpu_tail_us: u64) {
     let _ = PACER.note_submit_at(monotonic_ns(), explicit_gpu_tail_us);
 }
 
-/// Updates `gpu_tail_ema_us` from true driver/hardware GPU execution time
-/// (e.g. Reflex `stats.gpu`), never from sleep-contaminated wall-clock deltas.
+/// Updates `gpu_tail_ema_us` and the asymmetric `1.5x MAD` burst cushion from
+/// true driver/hardware GPU execution time (e.g. Reflex `stats.gpu`), never
+/// from sleep-contaminated wall-clock deltas. Sole EMA writer.
 pub(crate) fn note_hw_gpu_us(gpu_us: u64) {
-    if !enabled() || gpu_us == 0 || gpu_us > MAX_SAMPLE_US {
+    if !enabled() {
         return;
     }
-    ema_update_atomic(&PACER.gpu_tail_ema_us, gpu_us);
+    PACER.note_hw_gpu_us_on(gpu_us);
+}
+
+/// TDR-safe global fence-completion feed called from `host.rs::drain_landed_frames_from`.
+/// Rejects `u64::MAX` (latching device loss), updates `inflight_count` and
+/// `est_gpu_free_ns`, and never feeds wall-clock poll deltas into `gpu_tail_ema_us`.
+#[allow(dead_code)]
+pub(crate) fn note_gpu_complete_from_fence(completed_fence: u64, retired_frame: u64) {
+    if !enabled() {
+        return;
+    }
+    let _ = PACER.note_gpu_complete_from_fence_at(monotonic_ns(), completed_fence, retired_frame);
 }
 
 /// Records GPU completion for the global [`PresentPacer`].
 // Glue entry point for `host.rs` (see V7-E5 coordinator merge patch).
 #[allow(dead_code)]
-pub(crate) fn note_gpu_complete(actual_gpu_us: u64) {
+pub(crate) fn note_gpu_complete(_actual_gpu_us: u64) {
     if !enabled() {
         return;
     }
-    PACER.note_gpu_complete_at(monotonic_ns(), actual_gpu_us);
+    PACER.note_gpu_complete_at(monotonic_ns(), 0);
 }
 
 /// Emits 5 s lock-free telemetry from `reflex::line()` when active.
@@ -611,7 +768,7 @@ pub(crate) fn line() {
         return;
     }
     let snap = PACER.take_snapshot();
-    if snap.gate_waits == 0 {
+    if snap.gate_waits == 0 && snap.fence_completions == 0 {
         return;
     }
     let avg_sleep_us = snap.jit_sleep_us / snap.gate_waits.max(1);
@@ -623,11 +780,17 @@ pub(crate) fn line() {
         pacer_jit_sleep_us = avg_sleep_us,
         pacer_inflight_frames = format_args!("{inflight:.2}"),
         pacer_margin_us = snap.margin_us,
+        mad_cushion_us = snap.mad_cushion_us,
         pacer_bubbles_avoided = snap.bubbles_avoided,
         pacer_bubbles_detected = snap.bubbles_detected,
-        "present_pacer (5s): pacer_gate_waits/f={waits_per_frame:.2}, pacer_jit_sleep_us={avg_sleep_us}, pacer_inflight_frames={inflight:.2}, pacer_margin_us={}, pacer_bubbles_avoided={}",
+        fence_completions = snap.fence_completions,
+        cpu_bound_skips = snap.cpu_bound_skips,
+        "present_pacer (5s): pacer_gate_waits/f={waits_per_frame:.2}, pacer_jit_sleep_us={avg_sleep_us}, pacer_inflight_frames={inflight:.2}, pacer_margin_us={}, mad_cushion_us={}, pacer_bubbles_avoided={}, fence_completions={}, cpu_bound_skips={}",
         snap.margin_us,
+        snap.mad_cushion_us,
         snap.bubbles_avoided,
+        snap.fence_completions,
+        snap.cpu_bound_skips,
     );
 }
 
@@ -1120,5 +1283,108 @@ mod tests {
         assert_eq!(td, CompositeTarget::Back);
         assert_eq!(bd.layout_before, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
         assert_eq!(bd.layout_after, D3D12_BARRIER_LAYOUT_PRESENT);
+    }
+
+    #[test]
+    fn note_gpu_complete_from_fence_rejects_tdr_and_never_feeds_ema() {
+        let pacer = PresentPacer::new();
+        pacer.note_hw_gpu_us_on(16_000);
+        let t0 = 1_000_000_000u64;
+        let _ = pacer.note_submit_at(t0, 0);
+        let _ = pacer.note_submit_at(t0 + 2_000_000, 0);
+        assert_eq!(pacer.inflight_count.load(Acquire), 2);
+
+        // First completion arrives after a huge 500 ms wall gap — EMA MUST stay 16_000 us.
+        let t_done1 = t0 + 500_000_000;
+        assert!(pacer.note_gpu_complete_from_fence_at(t_done1, 14, 10));
+        assert_eq!(pacer.inflight_count.load(Acquire), 1);
+        assert_eq!(pacer.gpu_tail_ema_us.load(Acquire), 16_000);
+        assert_eq!(pacer.est_gpu_free_ns.load(Acquire), t_done1 + 16_000_000);
+
+        // Duplicate/stale fence+frame notification is ignored without double decrement.
+        assert!(!pacer.note_gpu_complete_from_fence_at(t_done1 + 1_000_000, 14, 10));
+        assert_eq!(pacer.inflight_count.load(Acquire), 1);
+
+        // Fence advance without retired frame never decrements frame-scoped inflight_count.
+        assert!(pacer.note_gpu_complete_from_fence_at(t_done1 + 2_000_000, 20, 0));
+        assert_eq!(pacer.inflight_count.load(Acquire), 1);
+        assert_eq!(pacer.gpu_tail_ema_us.load(Acquire), 16_000);
+
+        // Valid retirement drains remaining inflight frame and re-anchors est_gpu_free_ns.
+        let t_done2 = t_done1 + 16_000_000;
+        assert!(pacer.note_gpu_complete_from_fence_at(t_done2, 28, 11));
+        assert_eq!(pacer.inflight_count.load(Acquire), 0);
+        assert_eq!(pacer.est_gpu_free_ns.load(Acquire), t_done2);
+        assert_eq!(pacer.gpu_tail_ema_us.load(Acquire), 16_000);
+
+        // TDR sentinel `u64::MAX` rejects completion, latches device_lost, and clears sleep target.
+        assert!(!pacer.note_gpu_complete_from_fence_at(t_done2 + 1_000, u64::MAX, 12));
+        assert!(pacer.device_lost.load(Acquire));
+        assert_eq!(pacer.est_gpu_free_ns.load(Acquire), 0);
+        assert!(!pacer.note_gpu_complete_from_fence_at(t_done2 + 2_000, 42, 13));
+
+        // Legacy `note_gpu_complete_at` must never write `gpu_tail_ema_us` either.
+        pacer.note_gpu_complete_at(t_done2 + 3_000, 99_999);
+        assert_eq!(pacer.gpu_tail_ema_us.load(Acquire), 16_000);
+
+        let snap = pacer.take_snapshot();
+        assert_eq!(snap.fence_completions, 3);
+    }
+
+    #[test]
+    fn asymmetric_mad_cushion_fast_attack_slow_decay_and_bounds() {
+        // Fast attack (1/2) vs slow decay (1/16).
+        assert_eq!(asymmetric_mad_update(0, 6_000), 3_000);
+        assert_eq!(asymmetric_mad_update(1_600, 0), 1_500);
+        assert_eq!(asymmetric_mad_update(MAX_MAD_US, 100_000), MAX_MAD_US);
+        assert_eq!(mad_cushion_us(3_000), 4_500);
+        assert_eq!(mad_cushion_us(MAX_MAD_US), MAX_MAD_CUSHION_US);
+        assert_eq!(mad_cushion_us(0), 0);
+
+        let pacer = PresentPacer::new();
+        pacer.note_hw_gpu_us_on(20_000);
+        assert_eq!(pacer.gpu_mad_us.load(Acquire), 0);
+        // Pause/alt-tab outlier (> MAX_SAMPLE_US) must be ignored.
+        pacer.note_hw_gpu_us_on(MAX_SAMPLE_US + 1);
+        assert_eq!(pacer.gpu_tail_ema_us.load(Acquire), 20_000);
+        assert_eq!(pacer.gpu_mad_us.load(Acquire), 0);
+
+        // Burst spike raises MAD quickly via 1/2 attack -> 1.5x cushion widens sleep lead.
+        pacer.note_hw_gpu_us_on(26_000);
+        assert_eq!(pacer.gpu_mad_us.load(Acquire), 3_000);
+        let snap_spike = pacer.take_snapshot();
+        assert_eq!(snap_spike.mad_cushion_us, 4_500);
+
+        // Returning near steady-state decays MAD slowly (1/16 per sample).
+        pacer.note_hw_gpu_us_on(pacer.gpu_tail_ema_us.load(Acquire));
+        let after_decay = pacer.gpu_mad_us.load(Acquire);
+        assert!(after_decay < 3_000 && after_decay > 2_700, "unexpected decay: {after_decay}");
+    }
+
+    #[test]
+    fn cpu_bound_auto_disengages_sleep_and_counts_skips() {
+        let pacer = PresentPacer::new();
+        let t0 = 1_000_000_000u64;
+        let _ = pacer.note_submit_at(t0, 10_000);
+        let _ = pacer.note_submit_at(t0, 10_000);
+        let _ = pacer.note_submit_at(t0, 10_000); // remaining_us = 30_000 us
+
+        // Even with 30 ms queued ahead, CPU (10 ms) + margin (1.5 ms) >= GPU (10 ms)
+        // must auto-disengage sleep immediately and record `cpu_bound_skips`.
+        let dec = pacer.compute_gate(t0, 10_000, 10_000, 1_500, false, false, false);
+        assert_eq!(dec.sleep_us, 0);
+        assert!(!dec.device_lost);
+
+        let snap = pacer.take_snapshot();
+        assert_eq!(snap.cpu_bound_skips, 1);
+
+        // Fresh pacer with zero CPU EMA sample must NOT falsely increment `cpu_bound_skips`.
+        let cold = PresentPacer::new();
+        let _ = cold.note_submit_at(t0, 10_000);
+        let _ = cold.note_submit_at(t0, 10_000);
+        let _ = cold.note_submit_at(t0, 10_000);
+        let warm = cold.compute_gate(t0, 10_000, 0, 1_500, false, false, false);
+        assert!(warm.sleep_us > 0);
+        assert_eq!(cold.take_snapshot().cpu_bound_skips, 0);
     }
 }

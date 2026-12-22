@@ -589,6 +589,10 @@ pub mod chase_lev {
         shutdown: AtomicBool,
         steals: AtomicUsize,
         executed: AtomicUsize,
+        translators_awaited_yields: AtomicUsize,
+        cpu_sets_active: AtomicUsize,
+        cpu_sets_fallback: AtomicUsize,
+        domain_cpu_set_count: AtomicUsize,
     }
 
     thread_local! {
@@ -628,6 +632,11 @@ pub mod chase_lev {
             Self::spawn_exact(worker_count.max(1), false, false)
         }
 
+        #[cfg(test)]
+        fn new_for_test_tier(worker_count: usize, background: bool) -> Self {
+            Self::spawn_exact(worker_count.max(1), false, background)
+        }
+
         fn spawn_exact(worker_count: usize, pin: bool, background: bool) -> Self {
             static NEXT_POOL_ID: AtomicUsize = AtomicUsize::new(1);
             let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
@@ -642,6 +651,10 @@ pub mod chase_lev {
                 shutdown: AtomicBool::new(false),
                 steals: AtomicUsize::new(0),
                 executed: AtomicUsize::new(0),
+                translators_awaited_yields: AtomicUsize::new(0),
+                cpu_sets_active: AtomicUsize::new(0),
+                cpu_sets_fallback: AtomicUsize::new(0),
+                domain_cpu_set_count: AtomicUsize::new(0),
             });
             let prefix = if background { "larp-cl-bg" } else { "larp-cl-fg" };
             let mut workers = Vec::with_capacity(worker_count);
@@ -651,10 +664,17 @@ pub mod chase_lev {
                     .name(format!("{prefix}-{idx}"))
                     .spawn(move || {
                         if pin {
-                            let _ = crate::thread_policy::pin_current_worker_tier(idx, background);
+                            let res = crate::thread_policy::pin_current_worker_tier(idx, background);
+                            if res.cpu_sets_active {
+                                s.cpu_sets_active.fetch_add(1, Ordering::Relaxed);
+                                s.domain_cpu_set_count
+                                    .store(res.domain_cpu_set_count, Ordering::Relaxed);
+                            } else {
+                                s.cpu_sets_fallback.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         CURRENT_WORKER.with(|cell| cell.set(Some((pool_id, idx))));
-                        worker_loop(&s, idx);
+                        worker_loop(&s, idx, background);
                         CURRENT_WORKER.with(|cell| cell.set(None));
                     })
                     .expect("spawn chase-lev worker");
@@ -681,6 +701,26 @@ pub mod chase_lev {
         /// Total tasks executed by this pool.
         pub fn executed_count(&self) -> usize {
             self.shared.executed.load(Ordering::Relaxed)
+        }
+
+        /// Total Tier-2 background yields honoring `larp_core::backoff_if_translators_awaited()`.
+        pub fn translators_awaited_yields(&self) -> usize {
+            self.shared.translators_awaited_yields.load(Ordering::Relaxed)
+        }
+
+        /// Workers where `SetThreadSelectedCpuSets` succeeded.
+        pub fn cpu_sets_active_count(&self) -> usize {
+            self.shared.cpu_sets_active.load(Ordering::Relaxed)
+        }
+
+        /// Workers that fell back to default OS placement (priority still applied).
+        pub fn cpu_sets_fallback_count(&self) -> usize {
+            self.shared.cpu_sets_fallback.load(Ordering::Relaxed)
+        }
+
+        /// Size of the multi-LP CPU-set domain assigned to this pool's workers.
+        pub fn domain_cpu_set_count(&self) -> usize {
+            self.shared.domain_cpu_set_count.load(Ordering::Relaxed)
         }
 
         /// Submits a task. When called from inside one of this pool's own workers,
@@ -765,34 +805,41 @@ pub mod chase_lev {
             .pop_front()
     }
 
-    fn worker_loop(shared: &Shared, idx: usize) {
+    #[inline]
+    fn run_job(shared: &Shared, job: Job, background: bool) {
+        if background && larp_core::backoff_if_translators_awaited() {
+            shared
+                .translators_awaited_yields
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        job();
+        shared.executed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn worker_loop(shared: &Shared, idx: usize, background: bool) {
         let mine = &shared.deques[idx];
         loop {
             // 1. Local LIFO pop (warmest cache line).
             // SAFETY: thread `idx` is the sole owner of `deques[idx]`.
             if let Some(job) = unsafe { mine.pop() } {
-                job();
-                shared.executed.fetch_add(1, Ordering::Relaxed);
+                run_job(shared, job, background);
                 continue;
             }
             // 2. Lock-free FIFO steal from siblings.
             if let Some(job) = steal_from_siblings(shared, idx) {
-                job();
-                shared.executed.fetch_add(1, Ordering::Relaxed);
+                run_job(shared, job, background);
                 continue;
             }
             // 3. Shared injector queue.
             if let Some(job) = pop_injector(shared) {
-                job();
-                shared.executed.fetch_add(1, Ordering::Relaxed);
+                run_job(shared, job, background);
                 continue;
             }
             // 4. Park cleanly with Dekker recheck so no local or external push is missed.
             let mut inj = shared.injector.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = inj.pop_front() {
                 drop(inj);
-                job();
-                shared.executed.fetch_add(1, Ordering::Relaxed);
+                run_job(shared, job, background);
                 continue;
             }
             shared.sleeping.fetch_add(1, Ordering::SeqCst);
@@ -915,9 +962,26 @@ pub mod chase_lev {
                         pools.frame.executed_count() + pools.background.executed_count();
                     let steals = pools.frame.steal_count() + pools.background.steal_count();
                     let timer_tasks_active = super::timer::global_active_tasks();
+                    let fg_workers = pools.frame.worker_count();
+                    let bg_workers = pools.background.worker_count();
+                    let fg_domain_cpu_sets = pools.frame.domain_cpu_set_count();
+                    let bg_domain_cpu_sets = pools.background.domain_cpu_set_count();
+                    let translators_awaited_yields =
+                        pools.background.translators_awaited_yields();
+                    let cpu_sets_active = pools.frame.cpu_sets_active_count()
+                        + pools.background.cpu_sets_active_count();
+                    let cpu_sets_fallback = pools.frame.cpu_sets_fallback_count()
+                        + pools.background.cpu_sets_fallback_count();
                     tracing::info!(
                         os_threads_avoided,
                         pool_workers,
+                        fg_workers,
+                        bg_workers,
+                        fg_domain_cpu_sets,
+                        bg_domain_cpu_sets,
+                        cpu_sets_active,
+                        cpu_sets_fallback,
+                        translators_awaited_yields,
                         jobs_executed,
                         frame_executed = pools.frame.executed_count(),
                         bg_executed = pools.background.executed_count(),
@@ -1078,6 +1142,28 @@ pub mod chase_lev {
                 assert!(global_pool().is_none());
                 assert!(global_bg_pool().is_none());
             }
+        }
+
+        #[test]
+        fn background_tier_yields_when_translators_awaited() {
+            let pool = UnifiedWorkPool::new_for_test_tier(2, true);
+            let done = Arc::new(AtomicBool::new(false));
+            let done_job = Arc::clone(&done);
+            let _wait = larp_core::TranslatorWaitGuard::enter();
+            pool.submit(move || {
+                done_job.store(true, Ordering::Release);
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(_wait);
+            assert!(done.load(Ordering::Acquire));
+            assert!(
+                pool.translators_awaited_yields() >= 1,
+                "expected background worker to honor backoff_if_translators_awaited()"
+            );
+            pool.shutdown();
         }
     }
 }
