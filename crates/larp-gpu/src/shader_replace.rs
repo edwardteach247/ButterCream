@@ -228,6 +228,13 @@ struct File {
     /// strictly when `!crate::rt::expected_on()` (fixes dark cars/windows near street lamps
     /// on GTX 10xx / GTX 16xx / RDNA 1 / Polaris and `LARP_HW_RT=0` without touching RT-enabled GPUs).
     miss: Option<Box<File>>,
+    /// True on the loaded clean-miss `File` itself so `apply()` strips unbound RTAS/memory
+    /// root slots inherited from the original translation.
+    is_miss: bool,
+    /// True on synthetic parent entries created for standalone `<hash>.compute.miss.dxil`
+    /// files with no base `<hash>.compute.dxil` (GH #47 `b58eb3ca6ee46427`): never selected
+    /// when RT is active.
+    miss_only: bool,
 }
 
 /// The folder of containers compiled at shader model 6.9 (DXR 1.2 SER).
@@ -545,6 +552,27 @@ fn amd_excluded(hash: &str, stage: &str) -> bool {
     amd_excluded_for(hash, stage, amd_vendor(), asked.as_deref())
 }
 
+fn amd_excluded_unless_rt_off_miss_for(excluded: bool, rt_off: bool, has_miss: bool) -> bool {
+    excluded && !(rt_off && has_miss)
+}
+
+/// Pure-compute `.compute.miss.dxil` variants contain zero RayQuery / console-cap
+/// loops and zero RTAS bindings, so allow them on AMD when hardware RT is off
+/// instead of falling through to dropped dispatches with un-cleared UAVs (GH #47).
+fn amd_excluded_unless_rt_off_miss(hash: &str, stage: &str) -> bool {
+    let excluded = amd_excluded(hash, stage);
+    if !excluded {
+        return false;
+    }
+    let rt_off = !NO_HOST.load(Relaxed) && !crate::rt::expected_on();
+    let has_miss = rt_off
+        && ReplacementHash::parse(hash)
+            .and_then(|h| STAGES.iter().find(|s| s.0 == stage).map(|s| (h, s.0)))
+            .and_then(|key| files().get(&key))
+            .is_some_and(|f| f.miss.is_some());
+    amd_excluded_unless_rt_off_miss_for(excluded, rt_off, has_miss)
+}
+
 // Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
 /// W9B-6: `LARP_NATIVE_QUAD` (default ON; `=0`: drawn whole), read once: replaced pixel
 /// programs' draws with a quad sample mask run their `.quad.dxil` variant ([`quad_variant`]).
@@ -657,16 +685,27 @@ fn select_variant_for(hash: ReplacementHash, file: &File, rt_active: bool) -> Op
     if file.intel_only && !intel_low_scratch() {
         return None;
     }
-    if !rt_active
-        && let Some(miss) = file.miss.as_deref()
-    {
-        return if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
-            miss.wide.as_deref().or(Some(miss))
-        } else {
-            Some(miss)
-        };
-    }
     let indirection_on = larp_shader::emit::indirection_table_enabled();
+    if !rt_active {
+        let miss = if indirection_on {
+            file.indirection
+                .as_deref()
+                .and_then(|i| i.miss.as_deref())
+                .or(file.miss.as_deref())
+        } else {
+            file.miss.as_deref()
+        };
+        if let Some(miss) = miss {
+            return if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+                miss.wide.as_deref().or(Some(miss))
+            } else {
+                Some(miss)
+            };
+        }
+    }
+    if file.miss_only {
+        return None;
+    }
     let overlay = if battlemage_copies()
         && let Some(bmg) = file.battlemage.as_deref()
     {
@@ -736,7 +775,7 @@ pub(crate) fn binds_space0_sampler(hash: &str, stage: &str) -> bool {
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
-        || amd_excluded(hash, stage)
+        || amd_excluded_unless_rt_off_miss(hash, stage)
     {
         return false;
     }
@@ -874,7 +913,7 @@ pub(crate) fn entry_identity(hash: &str, stage: &str) -> [u8; 32] {
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
-        || amd_excluded(hash, stage)
+        || amd_excluded_unless_rt_off_miss(hash, stage)
     {
         return *blake3::hash(b"entry-replace:none").as_bytes();
     }
@@ -1347,6 +1386,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
                 // Clean-miss shaders do not trace acceleration structures (`views`/`heap` stay empty).
                 m.interface.clone_from(&target.interface);
                 m.keep_translation_views = target.keep_translation_views;
+                m.is_miss = true;
                 let wpath = miss_dir
                     .join("heap-2097152")
                     .join(format!("{}.compute.miss.dxil", key.0));
@@ -1355,6 +1395,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
                         Ok((_, mut wm)) => {
                             wm.interface.clone_from(&target.interface);
                             wm.keep_translation_views = target.keep_translation_views;
+                            wm.is_miss = true;
                             m.wide = Some(Box::new(wm));
                         }
                         Err(why) => {
@@ -1552,6 +1593,137 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
                 Err(why) => {
                     refused += 1;
                     tracing::warn!(file = %ipath.display(), "Intel-only shader replacement refused: {why}");
+                }
+            }
+        }
+    }
+    // GH #47: standalone clean-miss compute replacements (e.g. `b58eb3ca6ee46427.compute.miss.dxil`)
+    // with no base `.compute.dxil`. Loaded as `miss_only = true` so RT-ON never selects them.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut miss_paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(".compute.miss.dxil"))
+            })
+            .collect();
+        miss_paths.sort();
+        for mpath in miss_paths {
+            let name = mpath.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let Some((h, stage, _)) = key(name, ".miss.dxil") else {
+                continue;
+            };
+            let k = (h, stage);
+            if files.contains_key(&k) {
+                continue;
+            }
+            match load(&mpath, bundled) {
+                Ok((_, mut m)) => {
+                    m.is_miss = true;
+                    let wpath = wide_dir.join(name);
+                    if wpath.is_file() {
+                        match load(&wpath, bundled) {
+                            Ok((_, mut wm)) => {
+                                wm.is_miss = true;
+                                m.wide = Some(Box::new(wm));
+                            }
+                            Err(why) => {
+                                refused += 1;
+                                tracing::warn!(file = %wpath.display(), "standalone wide clean-miss shader refused: {why}");
+                            }
+                        }
+                    }
+                    let mut parent = File {
+                        path: mpath.clone(),
+                        bytes: Vec::new(),
+                        digest_set: false,
+                        bindings: Vec::new(),
+                        user_data_dwords: 0,
+                        views: Vec::new(),
+                        heap: false,
+                        keep_translation_views: false,
+                        interface: None,
+                        wide: None,
+                        at_6_9: None,
+                        raygen_6_9: None,
+                        raygen_6_9_indirection: None,
+                        raygen_6_9_indirection_wide: None,
+                        at_6_10: None,
+                        intel: None,
+                        intel_only: false,
+                        battlemage: None,
+                        indirection: None,
+                        quad: None,
+                        shadow_history: None,
+                        noise_shuffle: None,
+                        tile64: None,
+                        miss: Some(Box::new(m)),
+                        is_miss: false,
+                        miss_only: true,
+                    };
+                    let ind_mpath = ind_dir.join(name);
+                    if ind_mpath.is_file() {
+                        match load(&ind_mpath, bundled) {
+                            Ok((_, mut im)) => {
+                                im.is_miss = true;
+                                let ind_wpath = ind_wide_dir.join(name);
+                                if ind_wpath.is_file() {
+                                    match load(&ind_wpath, bundled) {
+                                        Ok((_, mut iwm)) => {
+                                            iwm.is_miss = true;
+                                            im.wide = Some(Box::new(iwm));
+                                        }
+                                        Err(why) => {
+                                            refused += 1;
+                                            tracing::warn!(file = %ind_wpath.display(), "standalone indirection wide clean-miss shader refused: {why}");
+                                        }
+                                    }
+                                }
+                                let mut ind_parent = File {
+                                    path: ind_mpath,
+                                    bytes: Vec::new(),
+                                    digest_set: false,
+                                    bindings: Vec::new(),
+                                    user_data_dwords: 0,
+                                    views: Vec::new(),
+                                    heap: false,
+                                    keep_translation_views: false,
+                                    interface: None,
+                                    wide: None,
+                                    at_6_9: None,
+                                    raygen_6_9: None,
+                                    raygen_6_9_indirection: None,
+                                    raygen_6_9_indirection_wide: None,
+                                    at_6_10: None,
+                                    intel: None,
+                                    intel_only: false,
+                                    battlemage: None,
+                                    indirection: None,
+                                    quad: None,
+                                    shadow_history: None,
+                                    noise_shuffle: None,
+                                    tile64: None,
+                                    miss: Some(Box::new(im)),
+                                    is_miss: false,
+                                    miss_only: true,
+                                };
+                                ind_parent.miss.as_mut().unwrap().is_miss = true;
+                                parent.indirection = Some(Box::new(ind_parent));
+                            }
+                            Err(why) => {
+                                refused += 1;
+                                tracing::warn!(file = %ind_mpath.display(), "standalone indirection clean-miss shader refused: {why}");
+                            }
+                        }
+                    }
+                    files.insert(k, parent);
+                }
+                Err(why) => {
+                    refused += 1;
+                    tracing::warn!(file = %mpath.display(), "standalone clean-miss shader refused: {why}");
                 }
             }
         }
@@ -1769,6 +1941,8 @@ fn load(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
         noise_shuffle: None,
         tile64: None,
         miss: None,
+        is_miss: false,
+        miss_only: false,
     };
     Ok(((hash, stage), file))
 }
@@ -2538,13 +2712,39 @@ pub(crate) fn has_file(hash: &str, stage: &str) -> bool {
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
-        || amd_excluded(hash, stage)
+        || amd_excluded_unless_rt_off_miss(hash, stage)
     {
         return false;
     }
     ReplacementHash::parse(hash)
         .and_then(|h| file(h, stage))
         .is_some()
+}
+
+fn binds_space1_slot(bindings: &[Binding], kind: u32, slot: u8) -> bool {
+    bindings.iter().any(|b| {
+        b.kind == kind && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(slot))
+    })
+}
+
+/// Drops RTAS (`t248..`), raw BVH memory (`t254`), and RT position/counter UAVs inherited
+/// from the original translated shader when a pure-compute clean-miss replacement does not
+/// bind them, so `draw.rs` executes the clean-miss epilogue instead of dropping the dispatch.
+fn strip_unused_rt_bindings(
+    bindings: &[Binding],
+    root_srvs: &mut Vec<u8>,
+    root_uavs: &mut Vec<u8>,
+) {
+    root_srvs.retain(|&s| {
+        let drop_rt = (is_rtas_slot(s) || s == larp_shader::emit::SLOT_MEMORY)
+            && !binds_space1_slot(bindings, 4, s);
+        !drop_rt
+    });
+    root_uavs.retain(|&s| {
+        let drop_rt = (crate::rt::is_positions_slot(s) || s == SLOT_RT_COUNTS)
+            && !binds_space1_slot(bindings, 7, s);
+        !drop_rt
+    });
 }
 
 /// Ensures `SLOT_SHIFTS` (`t253, space1`) and `SLOT_STRIDES` (`t255, space1`, W11B-3
@@ -2582,7 +2782,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     {
         return None;
     }
-    if amd_excluded(hash, stage) {
+    if amd_excluded_unless_rt_off_miss(hash, stage) {
         if ReplacementHash::parse(hash).and_then(|h| file(h, stage)).is_some() {
             tracing::info!(
                 hash,
@@ -2612,6 +2812,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     }
     let replacement_hash = ReplacementHash::parse(hash)?;
     let file = file(replacement_hash, stage)?;
+    if amd_excluded(hash, stage) && !file.views.is_empty() {
+        return None;
+    }
     if stage == "compute" && hash == "191ecaed66eea3b1" {
         let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
         let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
@@ -2688,6 +2891,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     }
     let has_table_or_heap = file.heap || with.user_data.iter().any(|u| u.root == RootType::Table);
     ensure_heap_table_srvs(&file.bindings, has_table_or_heap, &mut with.root_srvs);
+    if file.is_miss {
+        strip_unused_rt_bindings(&file.bindings, &mut with.root_srvs, &mut with.root_uavs);
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -3622,6 +3828,8 @@ mod tests {
             noise_shuffle: None,
             tile64: None,
             miss: None,
+            is_miss: false,
+            miss_only: false,
         };
         fn path_of(f: &File) -> &str {
             f.path.to_str().unwrap()
@@ -3846,12 +4054,29 @@ mod tests {
             noise_shuffle: None,
             tile64: None,
             miss: None,
+            is_miss: false,
+            miss_only: false,
         };
         let mut parent = mk("base");
         parent.miss = Some(Box::new(mk("miss")));
         let h = ReplacementHash::parse("0000000000000001").unwrap();
         assert_eq!(select_variant_for(h, &parent, true).unwrap().bytes, b"base");
         assert_eq!(select_variant_for(h, &parent, false).unwrap().bytes, b"miss");
+        let mut standalone = mk("miss-only-parent");
+        standalone.miss_only = true;
+        standalone.miss = Some(Box::new(mk("miss-only")));
+        assert!(select_variant_for(h, &standalone, true).is_none());
+        assert_eq!(select_variant_for(h, &standalone, false).unwrap().bytes, b"miss-only");
+        let mut root_srvs = vec![248, 249, 250, 252, 253, 254, 255];
+        let mut root_uavs = vec![248, 252, 253, 254];
+        let miss_bindings = [
+            Binding { kind: 4, space: ROOT_CBV_SPACE, lower: 252, upper: 252, structure: false },
+            Binding { kind: 4, space: ROOT_CBV_SPACE, lower: 253, upper: 253, structure: false },
+            Binding { kind: 7, space: ROOT_CBV_SPACE, lower: 253, upper: 253, structure: false },
+        ];
+        strip_unused_rt_bindings(&miss_bindings, &mut root_srvs, &mut root_uavs);
+        assert_eq!(root_srvs, vec![252, 253, 255]);
+        assert_eq!(root_uavs, vec![253]);
         assert_eq!(key("0000000000000001.compute.miss.dxil", ".miss.dxil").unwrap().1, "compute");
     }
 
@@ -4208,6 +4433,8 @@ mod tests {
             noise_shuffle: None,
             tile64: None,
             miss: None,
+            is_miss: false,
+            miss_only: false,
         }
     }
 
@@ -4589,6 +4816,11 @@ mod tests {
         assert!(!amd_excluded_for("f607780aa8e502d0", "compute", true, list));
         assert!(!amd_excluded_for(OTHER, "compute", false, list));
         assert!(!amd_excluded_for(OTHER, "pixel", true, list));
+        // GH #47: allow pure-compute clean-miss variants when RT is off on AMD, never RT variants.
+        assert!(super::amd_excluded_unless_rt_off_miss_for(true, false, true));
+        assert!(super::amd_excluded_unless_rt_off_miss_for(true, true, false));
+        assert!(!super::amd_excluded_unless_rt_off_miss_for(true, true, true));
+        assert!(!super::amd_excluded_unless_rt_off_miss_for(false, false, false));
     }
 
     #[test]

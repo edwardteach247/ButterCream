@@ -105,6 +105,8 @@ struct Memory {
     now: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// Unmappable fault pages already reported at WARN (capped to bound memory).
+    refused_logged: std::collections::HashSet<u64>,
 }
 
 /// A numbered copy.
@@ -368,6 +370,7 @@ impl Memory {
             fault_pages: Vec::with_capacity(MEMORY_FAULTS as usize - 1),
             now: crate::frame::current(),
             refused: Default::default(),
+            refused_logged: Default::default(),
         })
     }
 
@@ -656,20 +659,33 @@ impl Memory {
                 unsafe { at.write_volatile(0) };
             }
         }
-        if !self.fault_pages.is_empty() {
-            // Each is an access that read 0 or was dropped.
+        let mut summary = FaultBatchSummary::default();
+        for i in 0..self.fault_pages.len() {
+            let page = u64::from(self.fault_pages[i]);
+            let mapped = self.map(page * PAGE);
+            summarize_fault_map(&mut summary, page, mapped, &mut self.refused_logged);
+        }
+        if summary.mapped > 0 {
+            // Each is an access that read 0 or was dropped before its copy existed.
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
                 tracing::warn!(
-                    pages = self.fault_pages.len(),
-                    first = format_args!("{:#x}", u64::from(self.fault_pages[0]) * PAGE),
+                    pages = summary.mapped,
+                    first = format_args!("{:#x}", summary.first_mapped.unwrap_or(0)),
                     "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); the copies are made now"
                 );
             }
         }
-        for i in 0..self.fault_pages.len() {
-            let page = self.fault_pages[i];
-            let _ = self.map(u64::from(page) * PAGE);
+        if let Some((first_addr, why)) = summary.first_new_failed {
+            static SAID_FAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID_FAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                tracing::warn!(
+                    failed = summary.failed,
+                    first = format_args!("{first_addr:#x}"),
+                    reason = why,
+                    "title memory by address: shaders touched pages that could not be mapped (left unmapped; logged once per page)"
+                );
+            }
         }
     }
 
@@ -718,6 +734,42 @@ fn take_idle_candidate(
 fn record_fault_page(pages: &mut Vec<u32>, page: u32) {
     if page != 0 {
         pages.push(page);
+    }
+}
+
+const MAX_LOGGED_FAULT_FAILURES: usize = 4096;
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct FaultBatchSummary {
+    mapped: usize,
+    failed: usize,
+    first_mapped: Option<u64>,
+    first_new_failed: Option<(u64, &'static str)>,
+}
+
+fn summarize_fault_map(
+    summary: &mut FaultBatchSummary,
+    page: u64,
+    result: Result<(), &'static str>,
+    logged_failures: &mut std::collections::HashSet<u64>,
+) {
+    let addr = page * PAGE;
+    match result {
+        Ok(()) => {
+            summary.mapped += 1;
+            if summary.first_mapped.is_none() {
+                summary.first_mapped = Some(addr);
+            }
+        }
+        Err(why) => {
+            summary.failed += 1;
+            if logged_failures.len() < MAX_LOGGED_FAULT_FAILURES
+                && logged_failures.insert(page)
+                && summary.first_new_failed.is_none()
+            {
+                summary.first_new_failed = Some((addr, why));
+            }
+        }
     }
 }
 
@@ -1179,6 +1231,33 @@ mod tests {
         assert!(!fills.iter().any(|&(page, _)| page == 1 << 16));
         assert_eq!(direct_fill_offset(0), Ok(0));
         assert_eq!(direct_fill_offset(1 << 32), Err("past the directory's 32-bit offsets"));
+    }
+
+    #[test]
+    fn fault_summary_separates_mapped_and_dedups_unmappable_pages() {
+        let mut logged = std::collections::HashSet::new();
+        let mut s1 = FaultBatchSummary::default();
+        let bad = 0x9dbd1u64;
+        summarize_fault_map(&mut s1, bad, Err("no copy holds the page"), &mut logged);
+        assert_eq!(s1.mapped, 0);
+        assert_eq!(s1.failed, 1);
+        assert_eq!(s1.first_mapped, None);
+        assert_eq!(s1.first_new_failed, Some((0x9dbd10000, "no copy holds the page")));
+
+        let mut s2 = FaultBatchSummary::default();
+        summarize_fault_map(&mut s2, bad, Err("no copy holds the page"), &mut logged);
+        assert_eq!(s2.mapped, 0);
+        assert_eq!(s2.failed, 1);
+        assert_eq!(s2.first_new_failed, None);
+
+        let mut s3 = FaultBatchSummary::default();
+        summarize_fault_map(&mut s3, bad, Err("no copy holds the page"), &mut logged);
+        summarize_fault_map(&mut s3, 0x9dbe0, Err("not the title's memory"), &mut logged);
+        summarize_fault_map(&mut s3, 0x1234, Ok(()), &mut logged);
+        assert_eq!(s3.mapped, 1);
+        assert_eq!(s3.failed, 2);
+        assert_eq!(s3.first_mapped, Some(0x1234_0000));
+        assert_eq!(s3.first_new_failed, Some((0x9dbe00000, "not the title's memory")));
     }
 }
 
