@@ -12696,7 +12696,7 @@ impl State {
             return false;
         }
         self.targets_used(list);
-        if crate::rt::omm::is_capture_active() {
+        if crate::rt::omm::is_capture_active() || crate::rt::omm::tier0_enabled() {
             self.capture_omm_source_cold(p);
         }
         #[cfg(feature = "diagnostics")]
@@ -25049,10 +25049,10 @@ impl State {
                             if !is_compute {
                                 if inputs_standing {
                                     self.mdei_note_standing_inputs(list, p.slots, exec_kind == INDEXED);
-                                    if crate::rt::omm::is_capture_active() && (p.mesh || p.slots == 0) {
+                                    if (crate::rt::omm::is_capture_active() || crate::rt::omm::tier0_enabled()) && (p.mesh || p.slots == 0) {
                                         self.capture_omm_source_cold(p);
                                     }
-                                } else if crate::rt::omm::is_capture_active() {
+                                } else if crate::rt::omm::is_capture_active() || crate::rt::omm::tier0_enabled() {
                                     self.capture_omm_source_cold(p);
                                 }
                                 self.targets_used(list);
@@ -25665,10 +25665,10 @@ impl State {
                                 }
                                 if inputs_standing {
                                     self.mdei_note_standing_inputs(list, p.slots, need_ibv);
-                                    if crate::rt::omm::is_capture_active() && (p.mesh || p.slots == 0) {
+                                    if (crate::rt::omm::is_capture_active() || crate::rt::omm::tier0_enabled()) && (p.mesh || p.slots == 0) {
                                         self.capture_omm_source_cold(p);
                                     }
-                                } else if crate::rt::omm::is_capture_active() {
+                                } else if crate::rt::omm::is_capture_active() || crate::rt::omm::tier0_enabled() {
                                     self.capture_omm_source_cold(p);
                                 }
                                 self.targets_used(list);
