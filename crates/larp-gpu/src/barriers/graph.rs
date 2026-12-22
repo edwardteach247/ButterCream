@@ -244,7 +244,9 @@ pub(super) const C_RG_ASYNC_FB_CONFLICT: usize = 25;
 pub(super) const C_RG_ASYNC_FB_FENCE_AMORT: usize = 26;
 pub(super) const C_RG_ASYNC_FB_RT_OR_JOB: usize = 27;
 pub(super) const C_RG_ASYNC_FB_EMPTY_DAG: usize = 28;
-const COUNTERS: usize = 29;
+pub(super) const C_RG_ASYNC_FB_NO_COMPUTE_PASSES: usize = 29;
+pub(super) const C_RG_OVERWRITE_DRAWS: usize = 30;
+const COUNTERS: usize = 31;
 
 static C: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -286,9 +288,9 @@ pub(super) fn report(frames: f64) {
     let async_on = rg_async_overlap_on();
     if !on() {
         if async_on {
-            let mut avals = [0.0f64; 11];
+            let mut avals = [0.0f64; 12];
             let mut asum = 0.0f64;
-            for (dst, idx) in avals.iter_mut().zip(C_RG_ASYNC_PLANNED_WINDOWS..=C_RG_ASYNC_FB_EMPTY_DAG) {
+            for (dst, idx) in avals.iter_mut().zip(C_RG_ASYNC_PLANNED_WINDOWS..=C_RG_ASYNC_FB_NO_COMPUTE_PASSES) {
                 let v = C[idx].swap(0, Relaxed) as f64 / f;
                 *dst = v;
                 asum += v;
@@ -299,8 +301,8 @@ pub(super) fn report(frames: f64) {
                     routed_async = format_args!("{:.1}", avals[1]),
                     saved_waits = format_args!("{:.1}", avals[2]),
                     fallback_reasons = format_args!(
-                        "direct_list_type={:.1},one_queue={:.1},no_compute_q={:.1},own_or_sync={:.1},conflict={:.1},fence_amort={:.1},rt_or_job={:.1},empty_dag={:.1}",
-                        avals[3], avals[4], avals[5], avals[6], avals[7], avals[8], avals[9], avals[10]
+                        "direct_list_type={:.1},one_queue={:.1},no_compute_q={:.1},own_or_sync={:.1},conflict={:.1},fence_amort={:.1},rt_or_job={:.1},empty_dag={:.1},no_compute_passes={:.1}",
+                        avals[3], avals[4], avals[5], avals[6], avals[7], avals[8], avals[9], avals[10], avals[11]
                     ),
                     "barriers: LARP_RG_ASYNC_OVERLAP per frame over the last 30 s"
                 );
@@ -318,13 +320,13 @@ pub(super) fn report(frames: f64) {
     if total == 0.0 {
         return;
     }
-    if async_on || vals[C_RG_ASYNC_PLANNED_WINDOWS..=C_RG_ASYNC_FB_EMPTY_DAG].iter().any(|&v| v > 0.0) {
+    if async_on || vals[C_RG_ASYNC_PLANNED_WINDOWS..=C_RG_ASYNC_FB_NO_COMPUTE_PASSES].iter().any(|&v| v > 0.0) {
         tracing::info!(
             planned_windows = format_args!("{:.1}", vals[C_RG_ASYNC_PLANNED_WINDOWS]),
             routed_async = format_args!("{:.1}", vals[C_RG_ASYNC_ROUTED]),
             saved_waits = format_args!("{:.1}", vals[C_RG_ASYNC_SAVED_WAITS]),
             fallback_reasons = format_args!(
-                "direct_list_type={:.1},one_queue={:.1},no_compute_q={:.1},own_or_sync={:.1},conflict={:.1},fence_amort={:.1},rt_or_job={:.1},empty_dag={:.1}",
+                "direct_list_type={:.1},one_queue={:.1},no_compute_q={:.1},own_or_sync={:.1},conflict={:.1},fence_amort={:.1},rt_or_job={:.1},empty_dag={:.1},no_compute_passes={:.1}",
                 vals[C_RG_ASYNC_FB_DIRECT_LIST],
                 vals[C_RG_ASYNC_FB_ONE_QUEUE],
                 vals[C_RG_ASYNC_FB_NO_COMPUTE_Q],
@@ -332,7 +334,8 @@ pub(super) fn report(frames: f64) {
                 vals[C_RG_ASYNC_FB_CONFLICT],
                 vals[C_RG_ASYNC_FB_FENCE_AMORT],
                 vals[C_RG_ASYNC_FB_RT_OR_JOB],
-                vals[C_RG_ASYNC_FB_EMPTY_DAG]
+                vals[C_RG_ASYNC_FB_EMPTY_DAG],
+                vals[C_RG_ASYNC_FB_NO_COMPUTE_PASSES]
             ),
             "barriers: LARP_RG_ASYNC_OVERLAP per frame over the last 30 s"
         );
@@ -351,6 +354,7 @@ pub(super) fn report(frames: f64) {
         rg_splits_hoisted = format_args!("{:.1}", vals[C_RG_SPLITS_HOISTED]),
         rg_splits_blocked = format_args!("{:.1}", vals[C_RG_SPLITS_BLOCKED]),
         rg_overwrite_proven = format_args!("{:.1}", vals[C_RG_OVERWRITE_PROVEN]),
+        rg_overwrite_draws = format_args!("{:.1}", vals[C_RG_OVERWRITE_DRAWS]),
         rg_cross_list_narrowed = format_args!("{:.1}", vals[C_RG_CROSS_LIST_NARROWED]),
         rg_async_windows = format_args!("{:.1}", vals[C_RG_ASYNC_WINDOWS]),
         rg_async_passes = format_args!("{:.1}", vals[C_RG_ASYNC_PASSES]),
@@ -2702,6 +2706,10 @@ pub(crate) struct PassNode {
     pub(crate) accesses_start: u32,
     pub(crate) accesses_len: u32,
     pub(crate) has_discard: bool,
+    /// Optional owning submission `run_idx` (`u32::MAX` when untagged).
+    pub(crate) run_idx: u32,
+    /// Optional owning list type (`0` = unknown, `1` = direct, `2` = compute).
+    pub(crate) list_kind: u8,
 }
 
 /// Formal per-pass proof that a render-target or texture subresource range is
@@ -3272,9 +3280,59 @@ pub(crate) fn record_full_overwrite_clear_on(
     list.with_pending_discards(|pending| apply_proof_in(pending, proof, clear_span))
 }
 
+/// Parameters describing a fullscreen opaque draw candidate for
+/// [`apply_full_overwrite_draw_in`] / [`record_full_overwrite_draw_on`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FullOverwriteDrawArgs {
+    pub(crate) resource: usize,
+    pub(crate) dxgi_fmt: u32,
+    pub(crate) sub: [u32; 6],
+    pub(crate) extent: (u32, u32),
+    pub(crate) samples: u32,
+    pub(crate) full_viewport_scissor: bool,
+    pub(crate) blend_enabled: bool,
+    pub(crate) color_write_mask: u8,
+    pub(crate) no_depth_stencil_reject: bool,
+    pub(crate) no_shader_discard: bool,
+    pub(crate) is_fullscreen: bool,
+    pub(crate) no_partial_load: bool,
+}
+
+/// Pure testable helper that validates a fullscreen/G-buffer opaque draw
+/// [`FullOverwriteDrawArgs`], applies it to `pending`, and increments
+/// `rg_overwrite_draws` (`C_RG_OVERWRITE_DRAWS`) when one or more pending
+/// discards are proven overwritten.
+#[inline]
+pub(crate) fn apply_full_overwrite_draw_in(
+    pending: &mut Vec<PendingDiscard>,
+    args: FullOverwriteDrawArgs,
+    clear_span: Span,
+) -> usize {
+    let Some(proof) = FullOverwriteProof::from_rt_overwrite_candidate(
+        args.resource,
+        args.dxgi_fmt,
+        args.sub,
+        args.extent,
+        args.samples,
+        args.full_viewport_scissor,
+        args.blend_enabled,
+        args.color_write_mask,
+        args.no_depth_stencil_reject,
+        args.no_shader_discard,
+        args.is_fullscreen,
+        args.no_partial_load,
+    ) else {
+        return 0;
+    };
+    let applied = apply_proof_in(pending, proof, clear_span);
+    if applied > 0 {
+        count(C_RG_OVERWRITE_DRAWS, applied as u64);
+    }
+    applied
+}
+
 /// Feeds a verified fullscreen opaque draw [`FullOverwriteProof`] into `list`'s
-/// intra-list discard tracker (ready for `pipeline.rs`/`draw.rs` draw-state bits).
-#[allow(dead_code)]
+/// intra-list discard tracker (for `pipeline.rs`/`draw.rs` fullscreen/G-buffer passes).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_full_overwrite_draw_on(
@@ -3295,7 +3353,7 @@ pub(crate) fn record_full_overwrite_draw_on(
     if !list.has_pending_discards() {
         return 0;
     }
-    let Some(proof) = FullOverwriteProof::from_rt_overwrite_candidate(
+    let args = FullOverwriteDrawArgs {
         resource,
         dxgi_fmt,
         sub,
@@ -3308,11 +3366,9 @@ pub(crate) fn record_full_overwrite_draw_on(
         no_shader_discard,
         is_fullscreen,
         no_partial_load,
-    ) else {
-        return 0;
     };
     let clear_span = super::discard_zero::pooled_span_from_raw(resource as *mut core::ffi::c_void);
-    list.with_pending_discards(|pending| apply_proof_in(pending, proof, clear_span))
+    list.with_pending_discards(|pending| apply_full_overwrite_draw_in(pending, args, clear_span))
 }
 
 /// Reusable pass-level RenderGraph DAG (`V5-D3`) tracking exact
@@ -3450,6 +3506,18 @@ impl RenderGraphDag {
 
     /// Appends a pass node with its read/write `ResourceDep` edges and returns its index.
     pub(crate) fn add_pass(&mut self, kind: PassKind, accesses: &[PassAccess]) -> usize {
+        self.add_pass_with_run(kind, accesses, None, None)
+    }
+
+    /// Appends a pass node tagged with optional owning submission `run_idx` and
+    /// `is_compute_list` metadata so virtual-barrier DAGs preserve list-type safety.
+    pub(crate) fn add_pass_with_run(
+        &mut self,
+        kind: PassKind,
+        accesses: &[PassAccess],
+        run_idx: Option<usize>,
+        is_compute_list: Option<bool>,
+    ) -> usize {
         let start = self.accesses.len() as u32;
         let has_discard = accesses.iter().any(|a| a.kind == PassAccessKind::DiscardWrite);
         self.accesses.extend_from_slice(accesses);
@@ -3459,6 +3527,12 @@ impl RenderGraphDag {
             accesses_start: start,
             accesses_len: accesses.len() as u32,
             has_discard,
+            run_idx: run_idx.and_then(|r| u32::try_from(r).ok()).unwrap_or(u32::MAX),
+            list_kind: match is_compute_list {
+                Some(false) => 1,
+                Some(true) => 2,
+                None => 0,
+            },
         });
         idx
     }
@@ -3646,15 +3720,96 @@ pub(crate) fn with_cross_list_span_lookup<R>(
     f(&lookup)
 }
 
+/// Per-buffer access snapshot fed into [`build_dag_from_run_snapshots`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RunBufferAccessSnap {
+    pub(crate) raw: *mut core::ffi::c_void,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+    pub(crate) readonly: bool,
+}
+
+/// Lock-free per-`HostList` snapshot fed into [`build_dag_from_run_snapshots`],
+/// capturing texture accesses, buffer read/write spans, and compute-list metadata
+/// (`V7-E2`, ready for `host.rs:43848`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RunSnapshot {
+    pub(crate) sync_after: u32,
+    pub(crate) has_discard: bool,
+    pub(crate) is_compute_list: bool,
+    pub(crate) has_gpu_work: bool,
+    pub(crate) textures: Vec<(*mut core::ffi::c_void, [u32; 6], bool, bool)>,
+    pub(crate) buffers: Vec<RunBufferAccessSnap>,
+}
+
+/// Builds a submission-level [`RenderGraphDag`] from lock-free per-run snapshots
+/// containing texture accesses, buffer read/write spans, and `is_compute_list`
+/// metadata (assigning [`PassKind::ComputePass`] when `is_compute_list && has_gpu_work`
+/// and no discard write is present).
+pub(crate) fn build_dag_from_run_snapshots(
+    snaps: &[RunSnapshot],
+    span_of: &dyn Fn(*mut core::ffi::c_void) -> Span,
+) -> RenderGraphDag {
+    let mut dag = RenderGraphDag::default();
+    let mut accs = Vec::new();
+    for (run_idx, snap) in snaps.iter().enumerate() {
+        accs.clear();
+        for &(raw, sub, readonly, discard) in &snap.textures {
+            let span = span_of(raw);
+            let kind = if discard {
+                PassAccessKind::DiscardWrite
+            } else if readonly {
+                PassAccessKind::Read
+            } else {
+                PassAccessKind::Write
+            };
+            accs.push(PassAccess {
+                dep: ResourceDep::texture(raw as usize, sub, span),
+                kind,
+            });
+        }
+        for b in &snap.buffers {
+            let span = span_of(b.raw);
+            let kind = if b.readonly { PassAccessKind::Read } else { PassAccessKind::Write };
+            accs.push(PassAccess {
+                dep: ResourceDep::buffer(b.raw as usize, b.offset, b.size, span),
+                kind,
+            });
+        }
+        let kind = if snap.is_compute_list && snap.has_gpu_work && !snap.has_discard {
+            PassKind::ComputePass
+        } else if snap.has_discard && snap.sync_after == 0 {
+            PassKind::BarrierPass
+        } else {
+            infer_pass_kind_from_sync(snap.sync_after)
+        };
+        dag.add_pass_with_run(kind, &accs, Some(run_idx), Some(snap.is_compute_list));
+    }
+    dag
+}
+
 /// Builds a submission-level [`RenderGraphDag`] from pre-resolved virtual barrier
 /// batches (hoisted out of `record_batches` so planning runs before queue selection).
 pub(crate) fn build_dag_from_batches(
     batch_groups: &[Vec<Batch>],
     span_of: &dyn Fn(*mut core::ffi::c_void) -> Span,
 ) -> RenderGraphDag {
+    build_dag_from_batches_with_runs(batch_groups, &[], span_of)
+}
+
+/// Variant of [`build_dag_from_batches`] tagging each pass with its owning
+/// `run_idx` and `is_compute_list` flag so virtual-barrier compute lists are not
+/// falsely rejected as `DirectListType`.
+pub(crate) fn build_dag_from_batches_with_runs(
+    batch_groups: &[Vec<Batch>],
+    run_is_compute: &[bool],
+    span_of: &dyn Fn(*mut core::ffi::c_void) -> Span,
+) -> RenderGraphDag {
     let mut dag = RenderGraphDag::default();
     let mut accs = Vec::new();
-    for group in batch_groups {
+    for (run_idx, group) in batch_groups.iter().enumerate() {
+        let is_cmp = run_is_compute.get(run_idx).copied();
+        let tag_run = (!run_is_compute.is_empty()).then_some(run_idx);
         for batch in group {
             accs.clear();
             for b in &batch.buffers {
@@ -3683,7 +3838,14 @@ pub(crate) fn build_dag_from_batches(
                     kind,
                 });
             }
-            dag.add_pass(infer_batch_pass_kind(batch), &accs);
+            let kind = if is_cmp == Some(true)
+                && matches!(infer_batch_pass_kind(batch), PassKind::BarrierPass)
+            {
+                PassKind::ComputePass
+            } else {
+                infer_batch_pass_kind(batch)
+            };
+            dag.add_pass_with_run(kind, &accs, tag_run, is_cmp);
         }
     }
     dag
@@ -3709,6 +3871,8 @@ pub(crate) enum AsyncFallbackReason {
     RtOrJob,
     /// Submission exposed no barrier/pass DAG entries to classify.
     EmptyDag,
+    /// Submission DAG was non-empty (e.g. graphics/copy-only) with zero compute passes.
+    NoComputePasses,
 }
 
 impl AsyncFallbackReason {
@@ -3723,6 +3887,7 @@ impl AsyncFallbackReason {
             Self::FenceAmortization => C_RG_ASYNC_FB_FENCE_AMORT,
             Self::RtOrJob => C_RG_ASYNC_FB_RT_OR_JOB,
             Self::EmptyDag => C_RG_ASYNC_FB_EMPTY_DAG,
+            Self::NoComputePasses => C_RG_ASYNC_FB_NO_COMPUTE_PASSES,
         }
     }
 }
@@ -3861,7 +4026,7 @@ fn plan_submission_async_overlap_inner(
         } else if has_amort {
             push_fb(&mut decision, AsyncFallbackReason::FenceAmortization);
         } else {
-            push_fb(&mut decision, AsyncFallbackReason::EmptyDag);
+            push_fb(&mut decision, AsyncFallbackReason::NoComputePasses);
         }
         decision.plan = Some(plan);
         return decision;
@@ -3872,8 +4037,13 @@ fn plan_submission_async_overlap_inner(
         count(C_RG_ASYNC_PLANNED_WINDOWS, decision.planned_windows as u64);
     }
 
-    let dag_matches_runs = !ctx.has_virtual_barriers && dag.passes.len() == run_meta.len();
-    if !dag_matches_runs {
+    let one_to_one = !ctx.has_virtual_barriers && dag.passes.len() == run_meta.len();
+    let all_tagged = !run_meta.is_empty()
+        && dag
+            .passes
+            .iter()
+            .all(|p| p.run_idx != u32::MAX && (p.run_idx as usize) < run_meta.len());
+    if !one_to_one && !all_tagged {
         for _ in &plan.windows {
             push_fb(&mut decision, AsyncFallbackReason::DirectListType);
         }
@@ -3883,16 +4053,37 @@ fn plan_submission_async_overlap_inner(
 
     let mut full_eligible = false;
     let mut routed_any = false;
+    let mut covered_runs = vec![false; run_meta.len()];
     for w in &plan.windows {
-        let slice = &run_meta[w.first_pass..=w.last_pass];
-        if slice.iter().any(|m| !m.is_compute_list) {
+        let mut has_direct = false;
+        let mut has_rt_or_job = false;
+        let mut window_first_run = usize::MAX;
+        let mut window_last_run = 0usize;
+        if one_to_one {
+            for r in w.first_pass..=w.last_pass {
+                let m = run_meta[r];
+                has_direct |= !m.is_compute_list;
+                has_rt_or_job |= m.has_rt_boundary || m.has_queue_job || m.has_backs || m.has_discard;
+                covered_runs[r] = true;
+            }
+            window_first_run = w.first_pass;
+            window_last_run = w.last_pass;
+        } else {
+            for node in &dag.passes[w.first_pass..=w.last_pass] {
+                let r = node.run_idx as usize;
+                let m = run_meta[r];
+                has_direct |= !m.is_compute_list || node.list_kind == 1;
+                has_rt_or_job |= m.has_rt_boundary || m.has_queue_job || m.has_backs || m.has_discard;
+                covered_runs[r] = true;
+                window_first_run = window_first_run.min(r);
+                window_last_run = window_last_run.max(r);
+            }
+        }
+        if has_direct {
             push_fb(&mut decision, AsyncFallbackReason::DirectListType);
             continue;
         }
-        if slice
-            .iter()
-            .any(|m| m.has_rt_boundary || m.has_queue_job || m.has_backs || m.has_discard)
-        {
+        if has_rt_or_job {
             push_fb(&mut decision, AsyncFallbackReason::RtOrJob);
             continue;
         }
@@ -3900,8 +4091,11 @@ fn plan_submission_async_overlap_inner(
             // Already routed to `COMPUTE` by `queues::for_kind`; do not double-count `routed_async`.
             continue;
         }
-        let covers_whole_submit =
-            plan.windows.len() == 1 && w.first_pass == 0 && w.last_pass + 1 == run_meta.len();
+        let covers_whole_submit = if one_to_one {
+            plan.windows.len() == 1 && window_first_run == 0 && window_last_run + 1 == run_meta.len()
+        } else {
+            plan.windows.len() == 1 && covered_runs.iter().all(|&c| c)
+        };
         if covers_whole_submit {
             full_eligible = true;
             routed_any = true;
@@ -6375,5 +6569,177 @@ mod tests {
         assert!(C[C_RG_ASYNC_PLANNED_WINDOWS].load(Relaxed) >= before_pw + 2);
         assert!(C[C_RG_ASYNC_ROUTED].load(Relaxed) >= before_rt + 1);
         assert!(C[C_RG_ASYNC_FB_DIRECT_LIST].load(Relaxed) >= before_fb + 1);
+    }
+
+    #[test]
+    fn async_overlap_distinguishes_empty_dag_vs_no_compute_and_handles_vb_run_tags() {
+        let base_ctx = AsyncSubmitContext {
+            late: true,
+            own: false,
+            is_graphics: true,
+            one_queue: false,
+            compute_queue_enabled: true,
+            has_virtual_barriers: false,
+        };
+        let compute_meta = AsyncSubmitRunMeta {
+            is_compute_list: true,
+            has_rt_boundary: false,
+            has_queue_job: false,
+            has_backs: false,
+            has_discard: false,
+            has_gpu_commands: true,
+            is_barrier_only: false,
+        };
+        let direct_meta = AsyncSubmitRunMeta { is_compute_list: false, ..compute_meta };
+
+        // Empty DAG reports EmptyDag.
+        let empty = plan_submission_async_overlap_with(base_ctx, &RenderGraphDag::default(), &[], 2, false);
+        assert_eq!(empty.fallback_reasons, vec![AsyncFallbackReason::EmptyDag]);
+
+        // Non-empty graphics-only DAG reports NoComputePasses (not EmptyDag).
+        let mut gfx_only = RenderGraphDag::default();
+        let dep_g = ResourceDep::texture(0x10, WHOLE, Some((1, 0, 1024)));
+        gfx_only.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_g, kind: PassAccessKind::Write }]);
+        let no_cmp = plan_submission_async_overlap_with(base_ctx, &gfx_only, &[direct_meta], 2, false);
+        assert_eq!(no_cmp.fallback_reasons, vec![AsyncFallbackReason::NoComputePasses]);
+
+        // Tagged virtual-barrier batches map multiple passes onto compute run_idx cleanly.
+        let make_batch = |raw: usize| Batch {
+            globals: Vec::new(),
+            buffers: vec![Buffer {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: raw as *mut core::ffi::c_void,
+                offset: 0,
+                size: 256,
+            }],
+            textures: Vec::new(),
+        };
+        let groups = vec![vec![make_batch(0x100)], vec![make_batch(0x200)]];
+        let span_of = |raw: *mut core::ffi::c_void| Some((2, raw as usize as u64, raw as usize as u64 + 256));
+        let vb_dag = build_dag_from_batches_with_runs(&groups, &[true, true], &span_of);
+        let vb_ok = plan_submission_async_overlap_with(
+            AsyncSubmitContext { has_virtual_barriers: true, ..base_ctx },
+            &vb_dag,
+            &[compute_meta, compute_meta],
+            2,
+            false,
+        );
+        assert!(vb_ok.route_submission_to_compute);
+        assert_eq!(vb_ok.routed_async, 1);
+        assert!(vb_ok.fallback_reasons.is_empty());
+
+        let vb_direct_dag = build_dag_from_batches_with_runs(&groups, &[false, true], &span_of);
+        let vb_direct = plan_submission_async_overlap_with(
+            AsyncSubmitContext { has_virtual_barriers: true, ..base_ctx },
+            &vb_direct_dag,
+            &[direct_meta, compute_meta],
+            2,
+            false,
+        );
+        assert!(!vb_direct.route_submission_to_compute);
+        assert_eq!(vb_direct.fallback_reasons, vec![AsyncFallbackReason::DirectListType]);
+
+        // `build_dag_from_run_snapshots` tags compute lists with gpu_work as ComputePass and tracks buffers.
+        let snaps = [
+            RunSnapshot {
+                is_compute_list: true,
+                has_gpu_work: true,
+                buffers: vec![RunBufferAccessSnap {
+                    raw: 0x300 as *mut core::ffi::c_void,
+                    offset: 0,
+                    size: 64,
+                    readonly: false,
+                }],
+                ..Default::default()
+            },
+            RunSnapshot {
+                is_compute_list: true,
+                has_gpu_work: true,
+                buffers: vec![RunBufferAccessSnap {
+                    raw: 0x400 as *mut core::ffi::c_void,
+                    offset: 0,
+                    size: 64,
+                    readonly: true,
+                }],
+                ..Default::default()
+            },
+        ];
+        let snap_dag = build_dag_from_run_snapshots(&snaps, &span_of);
+        assert_eq!(snap_dag.passes[0].kind, PassKind::ComputePass);
+        assert_eq!(snap_dag.passes[1].kind, PassKind::ComputePass);
+        let snap_ok = plan_submission_async_overlap_with(base_ctx, &snap_dag, &[compute_meta, compute_meta], 2, false);
+        assert!(snap_ok.route_submission_to_compute);
+
+        // Buffer RAW conflict between a graphics run and a compute run blocks overlap.
+        let snaps_conflict = [
+            RunSnapshot {
+                is_compute_list: false,
+                has_gpu_work: true,
+                sync_after: SYNC_RENDER_TARGET,
+                buffers: vec![RunBufferAccessSnap {
+                    raw: 0x300 as *mut core::ffi::c_void,
+                    offset: 0,
+                    size: 64,
+                    readonly: false,
+                }],
+                ..Default::default()
+            },
+            RunSnapshot {
+                is_compute_list: true,
+                has_gpu_work: true,
+                buffers: vec![RunBufferAccessSnap {
+                    raw: 0x300 as *mut core::ffi::c_void,
+                    offset: 0,
+                    size: 64,
+                    readonly: true,
+                }],
+                ..Default::default()
+            },
+        ];
+        let conflict_dag = build_dag_from_run_snapshots(&snaps_conflict, &span_of);
+        let conflict = plan_submission_async_overlap_with(
+            base_ctx,
+            &conflict_dag,
+            &[direct_meta, compute_meta],
+            2,
+            false,
+        );
+        assert!(!conflict.route_submission_to_compute);
+        assert_eq!(conflict.fallback_reasons, vec![AsyncFallbackReason::Conflict]);
+    }
+
+    #[test]
+    fn full_overwrite_draw_helper_proves_fullscreen_and_increments_counter() {
+        let span = Some((9, 0x1000, 0x2000));
+        let dep = ResourceDep::texture(0x900, WHOLE, span);
+        let mut tracker = DiscardOverwriteTracker::default();
+        let cls = super::super::discard_zero::Class {
+            format: 28,
+            extent: (1920, 1080, 1),
+            mips: 1,
+            layers: 1,
+            layout_after: LAYOUT_RENDER_TARGET,
+        };
+        tracker.note_acquisition(dep, cls, 1, true, true);
+        let bad = FullOverwriteDrawArgs {
+            resource: 0x900,
+            dxgi_fmt: 28,
+            sub: WHOLE,
+            extent: (1920, 1080),
+            samples: 1,
+            full_viewport_scissor: true,
+            blend_enabled: true,
+            color_write_mask: 0xF,
+            no_depth_stencil_reject: true,
+            no_shader_discard: true,
+            is_fullscreen: true,
+            no_partial_load: true,
+        };
+        assert_eq!(apply_full_overwrite_draw_in(&mut tracker.pending, bad, span), 0);
+        let before = C[C_RG_OVERWRITE_DRAWS].load(Relaxed);
+        let good = FullOverwriteDrawArgs { blend_enabled: false, ..bad };
+        assert_eq!(apply_full_overwrite_draw_in(&mut tracker.pending, good, span), 1);
+        assert!(C[C_RG_OVERWRITE_DRAWS].load(Relaxed) >= before + 1);
     }
 }

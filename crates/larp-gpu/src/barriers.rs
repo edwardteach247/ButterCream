@@ -3341,10 +3341,10 @@ pub(crate) fn record_textures7(list7: &ID3D12GraphicsCommandList7, barriers: &[T
 }
 
 /// Transitions layer-owned committed textures with legacy `ResourceBarrier`
-/// (`ALL_SHADER_RESOURCE` <-> `UNORDERED_ACCESS`). Use this for private textures handed
-/// to legacy-barrier runtimes (FidelityFX Denoiser / Upscaler, WrongGPU) so enhanced
-/// `Barrier()` and legacy `ResourceBarrier()` are never mixed on the same resource
-/// (`27-cnf-kittygasm` `ac71639`).
+/// (`ALL_SHADER_RESOURCE` <-> `UNORDERED_ACCESS`). Intentionally kept legacy for
+/// private textures handed to legacy-barrier runtimes (FidelityFX Denoiser /
+/// Upscaler in unowned `rr/fsr_rr.rs` & `rr/convert.rs`, `27-cnf-kittygasm` `ac71639`)
+/// so enhanced `Barrier()` and legacy `ResourceBarrier()` are never mixed there.
 pub(crate) fn record_legacy_transitions(
     list: &ID3D12GraphicsCommandList,
     textures: &[&ID3D12Resource],
@@ -3561,11 +3561,166 @@ pub(crate) fn transition_buffer_enhanced(
     }
 }
 
+/// Narrows an Enhanced Barrier sync mask so it never contains bits illegal for
+/// `list_type` (`COMPUTE` rejects graphics-only & umbrella `ALL_SHADING`/`NON_PIXEL_SHADING`;
+/// `COPY` accepts only `SYNC_COPY`/`SYNC_COPY_RTAS`, `SYNC_ALL`, `SYNC_NONE`, or `SYNC_SPLIT`).
+#[inline]
+pub(crate) fn queue_safe_sync(sync: u32, list_type: D3D12_COMMAND_LIST_TYPE) -> u32 {
+    if sync == SYNC_NONE || sync == SYNC_ALL || sync == SYNC_SPLIT {
+        return sync;
+    }
+    if list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+        const BROAD_SHADING: u32 =
+            SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING | SYNC_PIXEL_SHADING | SYNC_VERTEX_SHADING;
+        const GFX_ONLY: u32 =
+            SYNC_RENDER_TARGET | SYNC_DEPTH_STENCIL | SYNC_INDEX_INPUT | SYNC_RESOLVE | SYNC_DRAW;
+        let mut s = sync & !GFX_ONLY;
+        if (s & BROAD_SHADING) != 0 {
+            s = (s & !BROAD_SHADING) | SYNC_COMPUTE_SHADING;
+        }
+        if s == 0 { SYNC_ALL } else { s }
+    } else if list_type == D3D12_COMMAND_LIST_TYPE_COPY {
+        let s = sync & (SYNC_COPY | SYNC_COPY_RTAS);
+        if s == 0 { SYNC_ALL } else { s }
+    } else {
+        sync
+    }
+}
+
+/// Builds a whole-texture Enhanced [`Texture`] barrier (`WHOLE`, `flags = 0`)
+/// from legacy `D3D12_RESOURCE_STATES`, narrowing sync bits for `list_type`.
+/// Note `D3D12_BARRIER_LAYOUT_PRESENT == D3D12_BARRIER_LAYOUT_COMMON == 0`.
+#[inline]
+pub(crate) fn state_transition_texture(
+    res: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+) -> Texture {
+    let (bs, ba, bl) = state_to_barrier_sync_access_layout(before);
+    let (as_, aa, al) = state_to_barrier_sync_access_layout(after);
+    Texture {
+        sync: [queue_safe_sync(bs, list_type), queue_safe_sync(as_, list_type)],
+        access: [ba, aa],
+        layout: [bl, al],
+        resource: res.as_raw(),
+        sub: WHOLE,
+        flags: 0,
+    }
+}
+
+/// Emits a batch of whole-texture Enhanced Barriers from legacy states directly onto
+/// `list7` (zero COM cast overhead; skips `before == after` no-ops; stack-buffered up to 16).
+pub(crate) fn record_state_transitions7(
+    list7: &ID3D12GraphicsCommandList7,
+    transitions: &[(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)],
+) {
+    if transitions.is_empty() {
+        return;
+    }
+    // SAFETY: valid open command list.
+    let list_type = unsafe { list7.GetType() };
+    let mut stack = [Texture {
+        sync: [0, 0],
+        access: [0, 0],
+        layout: [0, 0],
+        resource: std::ptr::null_mut(),
+        sub: WHOLE,
+        flags: 0,
+    }; 16];
+    let mut count = 0usize;
+    let mut heap: Option<Vec<Texture>> = None;
+    for &(res, before, after) in transitions {
+        if before == after {
+            continue;
+        }
+        let t = state_transition_texture(res, before, after, list_type);
+        if let Some(v) = &mut heap {
+            v.push(t);
+        } else if count < stack.len() {
+            stack[count] = t;
+            count += 1;
+        } else {
+            let mut v = Vec::with_capacity(transitions.len());
+            v.extend_from_slice(&stack[..count]);
+            v.push(t);
+            heap = Some(v);
+        }
+    }
+    if let Some(v) = heap {
+        record(list7, &[], &[], &v);
+    } else if count > 0 {
+        record(list7, &[], &[], &stack[..count]);
+    }
+}
+
+/// Emits a batch of whole-texture Enhanced Barriers from legacy states on `list`,
+/// falling back to legacy `ResourceBarrier` ONLY inside `transition_enhanced` if
+/// `list` lacks `ID3D12GraphicsCommandList7` (non-Agility OS).
+pub(crate) fn record_state_transitions(
+    list: &ID3D12GraphicsCommandList,
+    transitions: &[(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)],
+) {
+    if transitions.is_empty() {
+        return;
+    }
+    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        record_state_transitions7(&list7, transitions);
+    } else {
+        for &(res, before, after) in transitions {
+            if before == after {
+                continue;
+            }
+            let (bs, ba, bl) = state_to_barrier_sync_access_layout(before);
+            let (as_, aa, al) = state_to_barrier_sync_access_layout(after);
+            transition_enhanced(list, res, bs, as_, ba, aa, bl, al);
+        }
+    }
+}
+
+/// Emits one fused `ID3D12GraphicsCommandList7::Barrier` call combining a whole-buffer
+/// transition with a whole-texture legacy-state transition (falling back cleanly to
+/// centralized pre-`list7` helpers on non-Agility hosts).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_buffer_and_state_transition(
+    list: &ID3D12GraphicsCommandList,
+    buf_res: &ID3D12Resource,
+    before_sync: u32,
+    after_sync: u32,
+    before_access: u32,
+    after_access: u32,
+    tex_res: &ID3D12Resource,
+    before_state: D3D12_RESOURCE_STATES,
+    after_state: D3D12_RESOURCE_STATES,
+) {
+    if before_state == after_state {
+        transition_buffer_enhanced(list, buf_res, before_sync, after_sync, before_access, after_access);
+        return;
+    }
+    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        // SAFETY: valid open command list.
+        let list_type = unsafe { list7.GetType() };
+        let b = [Buffer {
+            sync: [queue_safe_sync(before_sync, list_type), queue_safe_sync(after_sync, list_type)],
+            access: [before_access, after_access],
+            resource: buf_res.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        }];
+        let t = [state_transition_texture(tex_res, before_state, after_state, list_type)];
+        record(&list7, &[], &b, &t);
+    } else {
+        transition_buffer_enhanced(list, buf_res, before_sync, after_sync, before_access, after_access);
+        let (bs, ba, bl) = state_to_barrier_sync_access_layout(before_state);
+        let (as_, aa, al) = state_to_barrier_sync_access_layout(after_state);
+        transition_enhanced(list, tex_res, bs, as_, ba, aa, bl, al);
+    }
+}
+
 /// Emits a whole-texture Enhanced Barrier (`WHOLE`) on `list`, falling back to legacy
 /// `ResourceBarrier` ONLY if `list` does not implement `ID3D12GraphicsCommandList7`.
 /// Callers must only invoke this on resources compatible with Enhanced Barriers (created in
 /// `COMMON` or managed solely by Enhanced Barriers).
-#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn transition_enhanced(
     list: &ID3D12GraphicsCommandList,
@@ -3578,8 +3733,10 @@ pub(crate) fn transition_enhanced(
     after_layout: u32,
 ) {
     if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        // SAFETY: valid open command list.
+        let list_type = unsafe { list7.GetType() };
         let barrier = [Texture {
-            sync: [before_sync, after_sync],
+            sync: [queue_safe_sync(before_sync, list_type), queue_safe_sync(after_sync, list_type)],
             access: [before_access, after_access],
             layout: [before_layout, after_layout],
             resource: res.as_raw(),
@@ -3605,18 +3762,20 @@ pub(crate) fn uav_enhanced7(
     res: Option<&ID3D12Resource>,
     sync: u32,
 ) {
+    // SAFETY: valid open command list.
+    let safe = queue_safe_sync(sync, unsafe { list7.GetType() });
     if let Some(buf) = res {
         transition_buffer_enhanced7(
             list7,
             buf,
-            sync,
-            sync,
+            safe,
+            safe,
             ACCESS_UNORDERED_ACCESS,
             ACCESS_UNORDERED_ACCESS,
         );
     } else {
         let g = [Global {
-            sync: [sync, sync],
+            sync: [safe, safe],
             access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
         }];
         record(list7, &g, &[], &[]);
@@ -13867,5 +14026,57 @@ mod device_copy_source_tests {
             assert!(wait.access[0] & ACCESS_COPY_DEST != 0);
             assert!(wait.sync[1] & reads.0 != 0 && wait.access[1] & reads.1 != 0);
         }
+    }
+
+    #[test]
+    fn state_to_enhanced_and_queue_safe_sync_are_legal() {
+        use super::{
+            D3D12_BARRIER_LAYOUT_PRESENT, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            LAYOUT_COMMON, SYNC_ALL, SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY,
+            SYNC_NON_PIXEL_SHADING, SYNC_PIXEL_SHADING, SYNC_RENDER_TARGET, pair_legal,
+            queue_safe_sync, state_to_barrier_sync_access_layout,
+        };
+        assert_eq!(D3D12_BARRIER_LAYOUT_PRESENT.0 as u32, LAYOUT_COMMON);
+        for state in [
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            D3D12_RESOURCE_STATE_DEPTH_READ,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+        ] {
+            let (sync, access, layout) = state_to_barrier_sync_access_layout(state);
+            assert!(pair_legal(sync, access, layout), "illegal direct tuple for {state:?}: ({sync:#x},{access:#x},{layout})");
+        }
+        // Compute queue narrows umbrella shading masks and drops graphics-only bits.
+        for state in [
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+        ] {
+            let (sync, access, layout) = state_to_barrier_sync_access_layout(state);
+            let safe = queue_safe_sync(sync, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+            assert_eq!(safe & (SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING | SYNC_PIXEL_SHADING | SYNC_RENDER_TARGET), 0);
+            assert!(pair_legal(safe, access, layout), "illegal compute tuple for {state:?}: ({safe:#x},{access:#x},{layout})");
+        }
+        assert_eq!(queue_safe_sync(SYNC_ALL_SHADING, D3D12_COMMAND_LIST_TYPE_COMPUTE), SYNC_COMPUTE_SHADING);
+        assert_eq!(queue_safe_sync(SYNC_ALL_SHADING, D3D12_COMMAND_LIST_TYPE_DIRECT), SYNC_ALL_SHADING);
+        assert_eq!(queue_safe_sync(SYNC_COPY | SYNC_ALL_SHADING, D3D12_COMMAND_LIST_TYPE_COPY), SYNC_COPY);
+        assert_eq!(queue_safe_sync(SYNC_RENDER_TARGET, D3D12_COMMAND_LIST_TYPE_COPY), SYNC_ALL);
     }
 }

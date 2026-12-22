@@ -549,11 +549,17 @@ pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f3
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
-        list.list.ResourceBarrier(&[crate::host::transition(&snap, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        crate::barriers::record_state_transitions7(
+            &list.list7,
+            &[(&snap, REST, D3D12_RESOURCE_STATE_COPY_DEST)],
+        );
         crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
         list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&region));
         crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-        list.list.ResourceBarrier(&[crate::host::transition(&snap, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
+        crate::barriers::record_state_transitions7(
+            &list.list7,
+            &[(&snap, D3D12_RESOURCE_STATE_COPY_DEST, REST)],
+        );
     }
     list.keep(&snap);
     list.hold(Box::new(copy));

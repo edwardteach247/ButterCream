@@ -370,14 +370,14 @@ pub(super) fn record(
 
         let raw_list = &list.list;
         let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        raw_list.ResourceBarrier(&[crate::host::transition(&out, REST, ua)]);
+        crate::barriers::record_state_transitions7(&list.list7, &[(&out, REST, ua)]);
         raw_list.SetDescriptorHeaps(&[Some(heap.clone())]);
         raw_list.SetComputeRootSignature(&pass.root);
         raw_list.SetPipelineState(&pass.pso);
         raw_list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         raw_list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
         raw_list.Dispatch(width.div_ceil(GROUP), height.div_ceil(GROUP), 1);
-        raw_list.ResourceBarrier(&[crate::host::transition(&out, ua, REST)]);
+        crate::barriers::record_state_transitions7(&list.list7, &[(&out, ua, REST)]);
     }
     state.after_foreign(list);
     CLEANED.fetch_add(1, Relaxed);

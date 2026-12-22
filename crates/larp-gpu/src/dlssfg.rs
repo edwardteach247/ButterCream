@@ -85,7 +85,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
     D3D12_COMMAND_QUEUE_FLAG_NONE, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_FENCE_FLAG_NONE,
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_BARRIER,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -100,7 +100,7 @@ use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplay
 use windows::core::{Interface, PCWSTR};
 
 use crate::dlss::{Map, Params, succeeded};
-use crate::host::{Host, HostList, transition};
+use crate::host::{Host, HostList};
 use crate::object::This;
 use crate::reflex::Presentation;
 
@@ -1181,18 +1181,25 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     back.extend(v_back);
     list.mark_gpu_work();
     crate::barriers::record_textures7(&list.list7, &there);
+    crate::barriers::record_state_transitions7(
+        &list.list7,
+        &[
+            (&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+            (&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+        ],
+    );
+    // SAFETY: live resources transitioned to COPY_DEST / COPY_SOURCE above.
     unsafe {
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-            transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-        ]);
         list.list.CopyResource(&copies.depth, depth);
         list.list.CopyResource(&copies.vectors, vectors);
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-            transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-        ]);
     }
+    crate::barriers::record_state_transitions7(
+        &list.list7,
+        &[
+            (&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+            (&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+        ],
+    );
     crate::barriers::record_textures7(&list.list7, &back);
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
@@ -1656,35 +1663,24 @@ fn ngx_compute_asked() -> bool {
 }
 
 fn settle_pictures(list: &ID3D12GraphicsCommandList, pictures: &Pictures, hudless: Option<&ID3D12Resource>) {
-    let mut barriers =
-        [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; MOST_GENERATED as usize + 2];
-    let mut len = 0usize;
+    let mut transitions: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> =
+        Vec::with_capacity(pictures.generated.len() + 2);
     for g in &pictures.generated {
-        barriers[len].write(transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST));
-        len += 1;
+        transitions.push((g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST));
     }
     if let Some(hudless) = hudless {
-        barriers[len].write(transition(
+        transitions.push((
             hudless,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_COPY_DEST,
         ));
-        len += 1;
     }
-    barriers[len].write(transition(
+    transitions.push((
         &pictures.kept,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         PICTURE_REST,
     ));
-    len += 1;
-    // SAFETY: open DIRECT command list and live picture resources initialized in `barriers[..len]`.
-    unsafe {
-        let slice = std::slice::from_raw_parts(barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), len);
-        list.ResourceBarrier(slice);
-        for b in &mut barriers[..len] {
-            b.assume_init_drop();
-        }
-    }
+    crate::barriers::record_state_transitions(list, &transitions);
 }
 
 /// Records the car's marks into `list` (`crate::fgcar`, W8C-3) and returns the
@@ -2655,9 +2651,7 @@ impl Presenting {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
-                    // SAFETY: an open list of ours and the swap chain's
-                    // current buffer, in the state the list left it in.
-                    unsafe { list.ResourceBarrier(&[transition(&back, *state, next)]) };
+                    crate::barriers::record_state_transitions(list, &[(&back, *state, next)]);
                     *state = next;
                 }
             };
@@ -3922,46 +3916,46 @@ pub(crate) fn present_with_descs(
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            crate::barriers::record_state_transitions(
+                list,
+                &[(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)],
+            );
             list.CopyResource(&pictures.kept, &shown.texture);
             for ((ours, _, _), plane) in pictures.over.iter().zip(over) {
-                list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                crate::barriers::record_state_transitions(
+                    list,
+                    &[(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)],
+                );
                 list.CopyResource(ours, &plane.0.texture);
-                list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+                crate::barriers::record_state_transitions(
+                    list,
+                    &[(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)],
+                );
             }
             crate::barriers::record_textures(list, &unread);
             if let Some(feature) = &feature {
-                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
                 // Batch `kept`, generated outputs, and optional `hudless`
-                // transitions into one stack-allocated `ResourceBarrier` call.
-                let mut pre_barriers =
-                    [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; MOST_GENERATED as usize + 2];
-                let mut pre_len = 0usize;
-                pre_barriers[pre_len].write(transition(
+                // transitions into one `ID3D12GraphicsCommandList7::Barrier` call.
+                let mut pre_transitions: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> =
+                    Vec::with_capacity(pictures.generated.len() + 2);
+                pre_transitions.push((
                     &pictures.kept,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                 ));
-                pre_len += 1;
                 for g in &pictures.generated {
-                    pre_barriers[pre_len].write(transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-                    pre_len += 1;
+                    pre_transitions.push((g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 }
                 // The colour without the interface, read by the evaluation
                 // (ours, a copy's destination at rest).
                 if let Some(hudless) = &hudless {
-                    pre_barriers[pre_len].write(transition(
+                    pre_transitions.push((
                         hudless,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     ));
-                    pre_len += 1;
                 }
-                let pre_slice = std::slice::from_raw_parts(pre_barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), pre_len);
-                list.ResourceBarrier(pre_slice);
-                for b in &mut pre_barriers[..pre_len] {
-                    b.assume_init_drop();
-                }
+                crate::barriers::record_state_transitions(list, &pre_transitions);
                 if use_beside_fsr {
                     // Defer FSR 3.1 FG + `fgcar` + `mvfg::border` onto the dedicated high-priority
                     // compute queue immediately after this graphics copy list runs.
@@ -4117,39 +4111,29 @@ pub(crate) fn present_with_descs(
                         }
                     }
                 }
-                let mut post_barriers =
-                    [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; MOST_GENERATED as usize + 2];
-                let mut post_len = 0usize;
+                let mut post_transitions: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> =
+                    Vec::with_capacity(pictures.generated.len() + 2);
                 for g in &pictures.generated {
-                    post_barriers[post_len].write(transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST));
-                    post_len += 1;
+                    post_transitions.push((g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST));
                 }
                 if let Some(hudless) = &hudless {
-                    post_barriers[post_len].write(transition(
+                    post_transitions.push((
                         hudless,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     ));
-                    post_len += 1;
                 }
-                post_barriers[post_len].write(transition(
+                post_transitions.push((
                     &pictures.kept,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     PICTURE_REST,
                 ));
-                post_len += 1;
-                let post_slice =
-                    std::slice::from_raw_parts(post_barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), post_len);
-                list.ResourceBarrier(post_slice);
-                for b in &mut post_barriers[..post_len] {
-                    b.assume_init_drop();
-                }
+                crate::barriers::record_state_transitions(list, &post_transitions);
             } else {
-                list.ResourceBarrier(&[transition(
-                    &pictures.kept,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    PICTURE_REST,
-                )]);
+                crate::barriers::record_state_transitions(
+                    list,
+                    &[(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)],
+                );
             }
         }
     });
@@ -4470,7 +4454,10 @@ fn skodar_hudless(
     let ran = p.run(host, |list| {
         // SAFETY: open list; live resources bracketed cleanly back to rest states.
         unsafe {
-            list.ResourceBarrier(&[transition(&target, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            crate::barriers::record_state_transitions(
+                list,
+                &[(&target, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)],
+            );
             if !over.is_empty() {
                 let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                 crate::barriers::record_textures(list, &read);
@@ -4488,11 +4475,14 @@ fn skodar_hudless(
                 crate::barriers::record_textures(list, &unread);
             } else if let Some(copy) = copy {
                 let viewed = copy.GetDesc().Format;
-                list.ResourceBarrier(&[transition(
-                    copy,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                )]);
+                crate::barriers::record_state_transitions(
+                    list,
+                    &[(
+                        copy,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    )],
+                );
                 drawn = crate::planes::record(
                     host,
                     list,
@@ -4504,13 +4494,19 @@ fn skodar_hudless(
                     false,
                     crate::planes::UiFlags::default(),
                 );
-                list.ResourceBarrier(&[transition(
-                    copy,
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                )]);
+                crate::barriers::record_state_transitions(
+                    list,
+                    &[(
+                        copy,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )],
+                );
             }
-            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
+            crate::barriers::record_state_transitions(
+                list,
+                &[(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)],
+            );
         }
     });
     p.retire(Box::new((target.clone(), copy.cloned())));

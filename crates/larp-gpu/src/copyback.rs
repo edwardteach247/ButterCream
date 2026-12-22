@@ -228,8 +228,7 @@ fn record_copy_barriers(
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BARRIER_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC,
         D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, D3D12_GLOBAL_BARRIER,
-        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_TEXTURE_BARRIER,
-        ID3D12GraphicsCommandList7,
+        D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList7,
     };
     use windows::core::Interface;
 
@@ -242,14 +241,8 @@ fn record_copy_barriers(
     let list7 = match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => list7,
         Err(_) if to.is_empty() => {
-            // Buffer-only path: no texture barriers require list7, keep legacy UAV(NULL).
-            // SAFETY: an open list; the legacy fallback drains all shaders.
-            unsafe {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
-            }
+            // Buffer-only non-Agility fallback routed through the centralized helper in `barriers.rs`.
+            crate::barriers::uav_enhanced(list, None, crate::barriers::SYNC_ALL_SHADING);
             return;
         }
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),

@@ -1775,7 +1775,7 @@ mod blend {
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::core::s;
 
-    use crate::host::{Host, transition};
+    use crate::host::Host;
 
     const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
@@ -1962,7 +1962,10 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         // SAFETY: an open list; live resources; the pass lives as long as the process.
         unsafe {
             if *state != D3D12_RESOURCE_STATE_RENDER_TARGET {
-                list.ResourceBarrier(&[transition(back, *state, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                crate::barriers::record_state_transitions(
+                    list,
+                    &[(back, *state, D3D12_RESOURCE_STATE_RENDER_TARGET)],
+                );
                 *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
             }
             list.SetGraphicsRootSignature(&pass.root);
@@ -2657,23 +2660,29 @@ mod copy {
                         list.CopyBufferRegion(&card_slot.resource, 0, &upload_slot.resource, 0, need);
                         if let Some((back, state)) = back_state {
                             let plan = post_copy_barrier_plan(*state, will_draw_back);
-                            // V7-E2: buffer transition uses Enhanced Barrier (interop-safe);
-                            // swapchain `back` stays legacy until `host.rs` converts it.
-                            crate::barriers::transition_buffer_enhanced(
-                                list,
-                                &card_slot.resource,
-                                crate::barriers::SYNC_COPY,
-                                crate::barriers::SYNC_PIXEL_SHADING,
-                                crate::barriers::ACCESS_COPY_DEST,
-                                crate::barriers::ACCESS_SHADER_RESOURCE,
-                            );
+                            // V7-E2: fuse buffer + swapchain `back` Enhanced Barriers into one call.
                             if plan.fold_back_to_rt {
-                                list.ResourceBarrier(&[crate::host::transition(
+                                crate::barriers::record_buffer_and_state_transition(
+                                    list,
+                                    &card_slot.resource,
+                                    crate::barriers::SYNC_COPY,
+                                    crate::barriers::SYNC_PIXEL_SHADING,
+                                    crate::barriers::ACCESS_COPY_DEST,
+                                    crate::barriers::ACCESS_SHADER_RESOURCE,
                                     back,
                                     *state,
                                     D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                )]);
+                                );
                                 *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                            } else {
+                                crate::barriers::transition_buffer_enhanced(
+                                    list,
+                                    &card_slot.resource,
+                                    crate::barriers::SYNC_COPY,
+                                    crate::barriers::SYNC_PIXEL_SHADING,
+                                    crate::barriers::ACCESS_COPY_DEST,
+                                    crate::barriers::ACCESS_SHADER_RESOURCE,
+                                );
                             }
                         } else if will_draw_back {
                             needs_psr_barrier = true;
@@ -2797,7 +2806,10 @@ mod copy {
         // until the list has run.
         unsafe {
             if *state != D3D12_RESOURCE_STATE_COPY_DEST {
-                list.ResourceBarrier(&[crate::host::transition(back, *state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                crate::barriers::record_state_transitions(
+                    list,
+                    &[(back, *state, D3D12_RESOURCE_STATE_COPY_DEST)],
+                );
                 *state = D3D12_RESOURCE_STATE_COPY_DEST;
             }
             list.CopyTextureRegion(&to, x, y, 0, &from, None);

@@ -836,24 +836,27 @@ fn record_sanitize(
         l.SetComputeRootDescriptorTable(0, gpu);
         l.SetComputeRoot32BitConstants(1, SANITIZE_CONSTANTS, constants.as_ptr().cast(), 0);
         l.Dispatch(groups[0], groups[1], 1);
-        l.ResourceBarrier(&[crate::host::transition(
-            &scratch.tex,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-        )]);
+        crate::barriers::record_state_transitions7(
+            &list.list7,
+            &[(
+                &scratch.tex,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )],
+        );
     }
     Some(scratch.tex.clone())
 }
 
 fn restore_sanitize_uav(list: &HostList, tex: &ID3D12Resource) {
-    // SAFETY: `tex` is our scratch texture transitioned to NON_PIXEL_SHADER_RESOURCE above.
-    unsafe {
-        list.list.ResourceBarrier(&[crate::host::transition(
+    crate::barriers::record_state_transitions7(
+        &list.list7,
+        &[(
             tex,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )]);
-    }
+        )],
+    );
 }
 
 fn negate_jitter() -> bool {
