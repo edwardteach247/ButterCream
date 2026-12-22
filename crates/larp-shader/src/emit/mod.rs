@@ -1224,18 +1224,35 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
     Ok(native)
 }
 
-/// Whether `LARP_SHADER_SINK_LCA` is enabled (default ON; used by `by_hash::tune_table`
-/// and `opt::sink_to_lca`).
+/// Whether `LARP_SHADER_SINK_LCA` is explicitly enabled (default OFF; used by
+/// `sink_lca_enabled` and `opt::sink_to_lca`).
 pub fn sink_lca() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_SHADER_SINK_LCA")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("0" | "false" | "off" | "no")
+    *ON.get_or_init(|| parse_sink_lca_env(std::env::var("LARP_SHADER_SINK_LCA").ok().as_deref()))
+}
+
+fn parse_sink_lca_env(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
         )
+    })
+}
+
+fn parse_explicit_off_env(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+pub(crate) fn sink_lca_explicitly_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        parse_explicit_off_env(std::env::var("LARP_SHADER_SINK_LCA").ok().as_deref())
     })
 }
 
@@ -1478,22 +1495,26 @@ pub(crate) fn demand_sink_exit_loads_on() -> bool {
     }
 }
 
-pub(crate) fn sink_lca_enabled() -> bool {
-    if !sink_lca() {
-        return false;
-    }
-    match by_hash::tune_table::current_tune().and_then(|tv| tv.sink_lca) {
+fn sink_lca_enabled_for(
+    env_on: bool,
+    env_off: bool,
+    tune: Option<by_hash::tune_table::SinkLcaMode>,
+) -> bool {
+    match tune {
         Some(by_hash::tune_table::SinkLcaMode::Off) => false,
         Some(by_hash::tune_table::SinkLcaMode::Full | by_hash::tune_table::SinkLcaMode::CbvOnly) => {
-            true
+            !env_off
         }
-        None => std::env::var("LARP_SHADER_SINK_LCA").is_ok_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "on" | "true" | "yes"
-            )
-        }),
+        None => env_on,
     }
+}
+
+pub(crate) fn sink_lca_enabled() -> bool {
+    sink_lca_enabled_for(
+        sink_lca(),
+        sink_lca_explicitly_off(),
+        by_hash::tune_table::current_tune().and_then(|tv| tv.sink_lca),
+    )
 }
 
 pub(crate) fn e3_uniform_viewid_enabled() -> bool {
@@ -4124,5 +4145,83 @@ mod cache_key_completeness_tests {
                 assert!(gate_on(None, false, "emit/legacy/mod.rs"));
             },
         );
+    }
+
+    #[test]
+    fn sink_lca_and_sink_lca_enabled_agree_for_unset_zero_and_one() {
+        use crate::emit::by_hash::tune_table::SinkLcaMode;
+        use crate::emit::{
+            parse_explicit_off_env, parse_sink_lca_env, sink_lca, sink_lca_enabled,
+            sink_lca_enabled_for, sink_lca_explicitly_off,
+        };
+
+        // Truth table across env spellings and tune_table overrides:
+        for (raw, want_on, want_off) in [
+            (None, false, false),
+            (Some(""), false, false),
+            (Some("0"), false, true),
+            (Some("OFF"), false, true),
+            (Some(" false "), false, true),
+            (Some("no"), false, true),
+            (Some("1"), true, false),
+            (Some("yes"), true, false),
+            (Some("nope"), false, false),
+        ] {
+            let env_on = parse_sink_lca_env(raw);
+            let env_off = parse_explicit_off_env(raw);
+            assert_eq!((env_on, env_off), (want_on, want_off), "raw={raw:?}");
+            assert_eq!(sink_lca_enabled_for(env_on, env_off, None), want_on, "None raw={raw:?}");
+            assert!(!sink_lca_enabled_for(env_on, env_off, Some(SinkLcaMode::Off)));
+            assert_eq!(
+                sink_lca_enabled_for(env_on, env_off, Some(SinkLcaMode::Full)),
+                !want_off,
+                "Full raw={raw:?}"
+            );
+            assert_eq!(
+                sink_lca_enabled_for(env_on, env_off, Some(SinkLcaMode::CbvOnly)),
+                !want_off,
+                "CbvOnly raw={raw:?}"
+            );
+        }
+
+        // Subprocess check on the real OnceLock-backed `sink_lca()` and `sink_lca_enabled()`.
+        if let Ok(expect) = std::env::var("LARP_TEST_SINK_LCA_EXPECT") {
+            let (want_on, want_off) = match expect.as_str() {
+                "unset" | "nope" => (false, false),
+                "off" => (false, true),
+                "on" => (true, false),
+                other => panic!("unexpected LARP_TEST_SINK_LCA_EXPECT={other}"),
+            };
+            assert_eq!(sink_lca(), want_on);
+            assert_eq!(sink_lca_explicitly_off(), want_off);
+            assert_eq!(sink_lca_enabled(), sink_lca());
+            return;
+        }
+
+        let (_, here) = module_path!().split_once("::").unwrap();
+        let inner = format!("{here}::sink_lca_and_sink_lca_enabled_agree_for_unset_zero_and_one");
+        for (raw, expect) in [
+            (None, "unset"),
+            (Some("0"), "off"),
+            (Some("OFF"), "off"),
+            (Some("1"), "on"),
+            (Some("yes"), "on"),
+            (Some("nope"), "nope"),
+        ] {
+            let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+            run.args([inner.as_str(), "--exact", "--test-threads=1"]);
+            run.env("LARP_TEST_SINK_LCA_EXPECT", expect);
+            run.env("LARP_SHADER_TUNE_JSON", "0");
+            match raw {
+                Some(v) => run.env("LARP_SHADER_SINK_LCA", v),
+                None => run.env_remove("LARP_SHADER_SINK_LCA"),
+            };
+            let out = run.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "raw={raw:?} expect={expect}: {stdout}"
+            );
+        }
     }
 }

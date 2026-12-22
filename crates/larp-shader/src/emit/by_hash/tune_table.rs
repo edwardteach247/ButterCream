@@ -378,7 +378,7 @@ fn turned_off(raw: Option<&str>) -> bool {
 
 fn env_explicitly_off(var: &str) -> bool {
     match var {
-        "LARP_SHADER_SINK_LCA" => !crate::emit::sink_lca(),
+        "LARP_SHADER_SINK_LCA" => crate::emit::sink_lca_explicitly_off(),
         _ => turned_off(std::env::var(var).ok().as_deref()),
     }
 }
@@ -944,20 +944,43 @@ mod tests {
     }
 
     #[test]
-    fn a_found_table_yields_sink_lca_exactly_when_sink_lca_reads_off() {
+    fn a_found_table_yields_sink_lca_only_when_explicitly_off() {
         let json = TuneJson { path: PathBuf::from(TUNE_JSON_NEXT_TO_EXE), next_to_exe: true };
         let table = table_from(&json, EVERY_SWITCHED_KNOB_ON, env_explicitly_off).unwrap();
         let from_table = table.lookup(EXACT).unwrap().sink_lca;
-        assert_eq!(from_table.is_none(), !crate::emit::sink_lca(), "{:?}", std::env::var("LARP_SHADER_SINK_LCA"));
+        if let Ok(expect) = std::env::var("LARP_TEST_SINK_LCA_EXPECT") {
+            let (want_yield, want_on) = match expect.as_str() {
+                "unset" => (false, false),
+                "off" => (true, false),
+                "on" => (false, true),
+                other => panic!("unexpected LARP_TEST_SINK_LCA_EXPECT={other}"),
+            };
+            assert_eq!(from_table.is_none(), want_yield, "{:?}", std::env::var("LARP_SHADER_SINK_LCA"));
+            assert_eq!(crate::emit::sink_lca(), want_on, "{:?}", std::env::var("LARP_SHADER_SINK_LCA"));
+            assert_eq!(crate::emit::sink_lca_explicitly_off(), want_yield);
+        } else {
+            assert_eq!(from_table.is_none(), crate::emit::sink_lca_explicitly_off());
+        }
     }
 
     #[test]
-    fn every_sink_lca_spelling_yields_a_found_table_exactly_when_sink_lca_reads_off() {
+    fn every_sink_lca_spelling_yields_a_found_table_only_when_explicitly_off() {
         let (_, here) = module_path!().split_once("::").unwrap();
-        let inner = format!("{here}::a_found_table_yields_sink_lca_exactly_when_sink_lca_reads_off");
-        for spelling in [None, Some("0"), Some("off"), Some("OFF"), Some(" false "), Some("False"), Some("no"), Some("NO"), Some("1")] {
+        let inner = format!("{here}::a_found_table_yields_sink_lca_only_when_explicitly_off");
+        for (spelling, expect) in [
+            (None, "unset"),
+            (Some("0"), "off"),
+            (Some("off"), "off"),
+            (Some("OFF"), "off"),
+            (Some(" false "), "off"),
+            (Some("False"), "off"),
+            (Some("no"), "off"),
+            (Some("NO"), "off"),
+            (Some("1"), "on"),
+        ] {
             let mut run = std::process::Command::new(std::env::current_exe().unwrap());
             run.args([inner.as_str(), "--exact", "--test-threads=1"]);
+            run.env("LARP_TEST_SINK_LCA_EXPECT", expect);
             match spelling {
                 Some(raw) => run.env("LARP_SHADER_SINK_LCA", raw),
                 None => run.env_remove("LARP_SHADER_SINK_LCA"),
