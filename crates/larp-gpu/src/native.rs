@@ -318,9 +318,15 @@ fn static_keys_of(i: usize, p: &crate::pipeline::host::HostPipeline) -> Result<(
                 program = NATIVES[i].hash,
                 user_data = ?t.host.user_data.iter().map(|u| (u.index, u.root, u.slot, u.dword)).collect::<Vec<_>>(),
                 root_srvs = ?t.host.root_srvs,
+                root_cbvs = ?t.host.root_cbvs,
+                root_uavs = ?t.host.root_uavs,
+                root_indexed_views = ?t.host.root_indexed_views,
                 half_views = ?t.host.half_views,
                 samplers = t.host.samplers.len(),
+                static_samplers = t.host.static_samplers.len(),
                 global_samplers_mask = format_args!("{:#x}", t.host.global_samplers_mask),
+                packed_t252 = t.host.packed_t252,
+                global_root_sig = larp_shader::emit::global_root_sig_enabled(),
                 "native compute: the translation's interface is not the one the native code was written against; the translation runs"
             );
         });
