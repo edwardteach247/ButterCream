@@ -42475,15 +42475,32 @@ pub(crate) fn window_focused() -> bool {
     focus_effective(false, FOCUS_LOST_AT_MS.load(Ordering::Acquire), focus_clock_ms())
 }
 
+/// Opt-in `LARP_KEEP_ACTIVE=1` (`62-linkoarts 95b9c6ef0`, `W15E-4`): ignore
+/// `WM_ACTIVATEAPP(0)`, `WA_INACTIVE`, and `WM_KILLFOCUS` so 2nd-monitor clicks
+/// keep the title active and unpaused.
+#[inline]
+fn keep_active_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_KEEP_ACTIVE").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
 #[inline]
 fn focus_from_message(message: u32, wparam: usize) -> Option<bool> {
-    match message {
+    let f = match message {
         WM_ACTIVATEAPP => Some(wparam != 0),
         WM_ACTIVATE => Some((wparam & 0xFFFF) != WA_INACTIVE as usize && (wparam >> 16) == 0),
         WM_SETFOCUS => Some(true),
         WM_KILLFOCUS => Some(false),
         _ => None,
+    };
+    if f == Some(false) && keep_active_enabled() {
+        return None;
     }
+    f
 }
 
 pub(crate) fn set_window_focused(focused: bool) {

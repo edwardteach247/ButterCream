@@ -607,6 +607,9 @@ fn give() {
     if GIVEN.load(Relaxed) == wanted && LIMIT_GIVEN.load(Relaxed) == limit {
         return;
     }
+    // Wait-time hang breaker (`37-legend 94d6d58b`, `W15A-6 #2`): reset on actual mode change.
+    SLEEP_HANG_STREAK.store(0, Relaxed);
+    SLEEP_HANG_TRIPPED.store(false, Relaxed);
     // Order: GIVING then SUBMITTING. Invalidate before changing the driver,
     // including On <-> Boost and refused changes. No frame lock across NVAPI.
     // If Sleep or Present is using the current mode, leave GIVEN unchanged
@@ -974,10 +977,21 @@ fn mark(frame: u64, kind: Kind) {
     pclstats::marker(kind_raw, frame);
 }
 
+/// Hang-breaker state (`37-legend 94d6d58b`, `W15A-6 #2`): if 5 consecutive Reflex
+/// sleep calls stall `>= 250 ms`, skip sleeping until Reflex/FG mode is toggled.
+static SLEEP_HANG_STREAK: AtomicU8 = AtomicU8::new(0);
+static SLEEP_HANG_TRIPPED: AtomicBool = AtomicBool::new(false);
+const SLEEP_HANG_MS: u128 = 250;
+const SLEEP_HANG_MAX_STREAK: u8 = 5;
+
 /// Executes the raw driver/Streamline Reflex sleep for `frame`; returns `true` on success.
 fn driver_sleep(frame: u64) -> bool {
+    if SLEEP_HANG_TRIPPED.load(Relaxed) {
+        return true;
+    }
     let Some(Ok(api)) = API.get() else { return false };
-    if api.streamline {
+    let started = Instant::now();
+    let ok = if api.streamline {
         if !sl_sleep_now() {
             return true;
         }
@@ -988,7 +1002,19 @@ fn driver_sleep(frame: u64) -> bool {
         }
         // SAFETY: the host device.
         unsafe { (api.sleep)(api.device as *mut c_void) == 0 }
+    };
+    if started.elapsed().as_millis() >= SLEEP_HANG_MS {
+        let streak = SLEEP_HANG_STREAK.fetch_add(1, Relaxed).saturating_add(1);
+        if streak >= SLEEP_HANG_MAX_STREAK && !SLEEP_HANG_TRIPPED.swap(true, AcqRel) {
+            tracing::warn!(
+                streak,
+                "Reflex: sleep hang breaker tripped (5 consecutive >=250 ms stalls); skipping sleep until Reflex/FG toggled"
+            );
+        }
+    } else {
+        SLEEP_HANG_STREAK.store(0, Relaxed);
     }
+    ok
 }
 
 /// Parses `LARP_REFLEX_SLEEP` pacing mode (`margin:<ms>` or `adapt[:<max ms>]`; `55-larp-lite bf51c70f`).

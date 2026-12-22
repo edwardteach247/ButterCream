@@ -29,7 +29,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use larp_loader::{ImportResolver, Provenance, Resolution};
 use larp_pe::ImportSymbol;
@@ -145,7 +145,7 @@ static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// The [`Mode`] the wrappers were bound with.
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 /// Open movies seen so far, and their skip/prime state.
-static MOVIES: Mutex<Option<HashMap<usize, SkipState>>> = Mutex::new(None);
+static MOVIES: std::sync::RwLock<Option<HashMap<usize, SkipState>>> = std::sync::RwLock::new(None);
 
 /// The address an import of `dll!name` found at `address` is bound to:
 /// a wrapper when movies are skipped and it is a wrapped Bink export.
@@ -194,8 +194,12 @@ fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     original(movie, a, b, c)
 }
 
-fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, SkipState>>> {
-    MOVIES.lock().unwrap_or_else(|e| e.into_inner())
+fn movies() -> std::sync::RwLockWriteGuard<'static, Option<HashMap<usize, SkipState>>> {
+    MOVIES.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn movies_read() -> std::sync::RwLockReadGuard<'static, Option<HashMap<usize, SkipState>>> {
+    MOVIES.read().unwrap_or_else(|e| e.into_inner())
 }
 
 fn finish_movie(movie: *mut Movie) {
@@ -216,6 +220,10 @@ fn finish_movie(movie: *mut Movie) {
 fn classify(movie: *mut Movie) -> SkipState {
     if movie.is_null() {
         return SkipState::Play;
+    }
+    // Fast read-locked cache hit (`02-larpcity`, `W15C-3`).
+    if let Some(&state) = movies_read().as_ref().and_then(|m| m.get(&(movie as usize))) {
+        return state;
     }
     let mut movies = movies();
     let movies = movies.get_or_insert_with(HashMap::new);

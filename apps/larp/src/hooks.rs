@@ -981,24 +981,43 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         }
         return;
     }
-    let pages = c
-        .alias_pages
-        .iter()
-        .filter(|&&(rva, opcode, count)| {
-            let code = |n: u32| {
-                let mut code = [opcode; 5];
-                code[1..].copy_from_slice(&n.to_le_bytes());
-                code
-            };
-            match unsafe { larp_loader::patch(base + rva, &code(count), &code(ALIAS_PAGES)) } {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!("hook: alias pool page count at title+{rva:#x} not patched: {e}");
-                    false
+    // W15A-6 #3 (`37-legend 9fd1fe50`): patch all page-count sites atomically;
+    // roll back both page counts and page-table LEA redirections on any partial failure.
+    let mut patched_pages: Vec<(usize, [u8; 5], [u8; 5])> = Vec::with_capacity(c.alias_pages.len());
+    for &(rva, opcode, count) in &c.alias_pages {
+        let code = |n: u32| {
+            let mut code = [opcode; 5];
+            code[1..].copy_from_slice(&n.to_le_bytes());
+            code
+        };
+        let old = code(count);
+        let new = code(ALIAS_PAGES);
+        match unsafe { larp_loader::patch(base + rva, &old, &new) } {
+            Ok(()) => patched_pages.push((rva, old, new)),
+            Err(e) => {
+                tracing::warn!("hook: alias pool page count at title+{rva:#x} not patched: {e}; rolling back all sites");
+                break;
+            }
+        }
+    }
+    if patched_pages.len() < c.alias_pages.len() {
+        for &(rva, ref old, ref new) in patched_pages.iter().rev() {
+            // SAFETY: restoring bytes patched immediately above.
+            if let Err(e) = unsafe { larp_loader::patch(base + rva, new, old) } {
+                tracing::error!("hook: alias pool rollback FAILED at title+{rva:#x}: {e}");
+            }
+        }
+        for &(rva, head) in &c.alias_page_table_uses {
+            if let (Some(old), Some(new)) = (lea(rva, head, image), lea(rva, head, table)) {
+                // SAFETY: restoring bytes patched immediately above.
+                if let Err(e) = unsafe { larp_loader::patch(base + rva, &new, &old) } {
+                    tracing::error!("hook: alias pool table rollback FAILED at title+{rva:#x}: {e}");
                 }
             }
-        })
-        .count();
+        }
+        return;
+    }
+    let pages = patched_pages.len();
     if pages > 0 {
         larp_hle::alias_pool_pages(ALIAS_PAGES as usize);
     }
