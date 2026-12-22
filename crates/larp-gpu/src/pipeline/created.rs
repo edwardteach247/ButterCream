@@ -1442,14 +1442,21 @@ pub(crate) fn used() -> HashSet<String> {
 
 fn read_lines(dir: &Path, name: &str) -> HashSet<String> {
     let listed = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
-    listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+    parse_key_lines(&listed)
 }
 
 fn read_packed_lines(dir: &Path, name: &str) -> crate::host::FastSet<CompactKey16> {
     let Ok(listed) = std::fs::read_to_string(dir.join(name)) else {
         return crate::host::FastSet::default();
     };
+    let listed = listed.strip_prefix('\u{feff}').unwrap_or(&listed);
     listed.lines().filter(|l| !l.is_empty()).map(CompactKey16::parse).collect()
+}
+
+/// Parses newline-delimited pipeline keys, accepting a UTF-8 BOM only at byte zero (`01-vodka 4a770ce`).
+fn parse_key_lines(listed: &str) -> HashSet<String> {
+    let listed = listed.strip_prefix('\u{feff}').unwrap_or(listed);
+    listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
 
 /// Requires 32 lowercase ASCII hex digits so keys round-trip losslessly through [`CompactKey16`].
@@ -1474,6 +1481,7 @@ fn write_dispatched_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn dispatched_index(bytes: &[u8]) -> crate::host::FastSet<CompactKey16> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     bytes[..whole]
         .split(|&b| b == b'\n')
@@ -2187,5 +2195,16 @@ mod tests {
             assert_eq!(expected.get_or_insert(digest), &digest);
             println!("listed resolver cached={fast} records={} references={used} containers={} ms={:.2}", recipes.len(), stored.entries.len(), began.elapsed().as_secs_f64() * 1000.0);
         }
+    }
+
+    #[test]
+    fn key_lines_accept_utf8_bom_only_at_byte_zero() {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        let bom_start = format!("\u{feff}{a}\r\n{b}\n");
+        assert_eq!(parse_key_lines(&bom_start), HashSet::from([a.to_owned(), b.to_owned()]));
+        assert_eq!(dispatched_index(bom_start.as_bytes()).len(), 2);
+        let bom_mid = format!("{a}\n\u{feff}{b}\n");
+        assert_eq!(dispatched_index(bom_mid.as_bytes()).len(), 1);
     }
 }

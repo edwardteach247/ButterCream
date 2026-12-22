@@ -186,45 +186,55 @@ fn display_config_refresh(device: &[u16; 32]) -> Option<Refresh> {
         DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
         QueryDisplayConfig,
     };
-    let (mut paths_len, mut modes_len) = (0u32, 0u32);
-    // SAFETY: Win32 display-config queries with properly sized buffers.
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    // SAFETY: Win32 display-config queries with properly sized buffers; retry up
+    // to 3 times if topology changes between GetDisplayConfigBufferSizes and QueryDisplayConfig.
     unsafe {
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths_len, &mut modes_len).is_err() {
-            return None;
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); paths_len as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); modes_len as usize];
-        if QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut paths_len,
-            paths.as_mut_ptr(),
-            &mut modes_len,
-            modes.as_mut_ptr(),
-            None,
-        )
-        .is_err()
-        {
-            return None;
-        }
-        paths.truncate(paths_len as usize);
-        paths.iter().find_map(|path| {
-            let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                    size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                    adapterId: path.sourceInfo.adapterId,
-                    id: path.sourceInfo.id,
-                },
-                ..Default::default()
-            };
-            if DisplayConfigGetDeviceInfo((&raw mut name).cast()) != 0
-                || !same_device(&name.viewGdiDeviceName, device)
+        let mut paths = Vec::new();
+        for _ in 0..3 {
+            let (mut paths_len, mut modes_len) = (0u32, 0u32);
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths_len, &mut modes_len)
+                .is_err()
             {
                 return None;
             }
-            let rate = path.targetInfo.refreshRate;
-            rational(rate.Numerator, rate.Denominator)
-        })
+            paths.resize(paths_len as usize, DISPLAYCONFIG_PATH_INFO::default());
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); modes_len as usize];
+            let status = QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut paths_len,
+                paths.as_mut_ptr(),
+                &mut modes_len,
+                modes.as_mut_ptr(),
+                None,
+            );
+            if status == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if status.is_err() {
+                return None;
+            }
+            paths.truncate(paths_len as usize);
+            return paths.iter().find_map(|path| {
+                let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                        size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                        adapterId: path.sourceInfo.adapterId,
+                        id: path.sourceInfo.id,
+                    },
+                    ..Default::default()
+                };
+                if DisplayConfigGetDeviceInfo((&raw mut name).cast()) != 0
+                    || !same_device(&name.viewGdiDeviceName, device)
+                {
+                    return None;
+                }
+                let rate = path.targetInfo.refreshRate;
+                rational(rate.Numerator, rate.Denominator)
+            });
+        }
+        None
     }
 }
 

@@ -1189,7 +1189,7 @@ impl Pending {
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+            release_warm_pipeline(made);
         }
         self.completion.notify();
         if keep
@@ -1404,6 +1404,86 @@ static RELEASED: AtomicU64 = AtomicU64::new(0);
 
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
+
+/// On native NVIDIA 610.74, Present drains completed shader jobs while holding
+/// the driver's manager lock while `CShader::FinalRelease` takes the job first
+/// (`02-larpcity 86b6f70cb`, `W15A-2`). Serializes unclaimed warm PSO destruction
+/// against both DXGI Present paths without slowing parallel creation.
+struct ReleaseTurn {
+    busy: Mutex<bool>,
+    waiting: AtomicU64,
+    free: Condvar,
+}
+
+impl ReleaseTurn {
+    const fn new() -> Self {
+        Self { busy: Mutex::new(false), waiting: AtomicU64::new(0), free: Condvar::new() }
+    }
+
+    fn reserve(&self) -> ReleaseGuard<'_> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        if *busy {
+            self.waiting.fetch_add(1, Ordering::Relaxed);
+            while *busy {
+                busy = self.free.wait(busy).unwrap_or_else(|e| e.into_inner());
+            }
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+        *busy = true;
+        ReleaseGuard(self)
+    }
+}
+
+struct ReleaseGuard<'a>(&'a ReleaseTurn);
+
+impl Drop for ReleaseGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.free.notify_one();
+    }
+}
+
+pub(crate) struct WarmPipelineRelease(Option<ReleaseTurn>);
+
+impl WarmPipelineRelease {
+    pub(crate) fn for_driver(nvidia: Option<u32>) -> Self {
+        Self((nvidia == Some(61_074)).then(ReleaseTurn::new))
+    }
+
+    pub(crate) fn present<R>(&self, call: impl FnOnce() -> R) -> R {
+        let _turn = self.0.as_ref().map(ReleaseTurn::reserve);
+        call()
+    }
+
+    pub(crate) fn release<T>(&self, pipeline: T) {
+        let _turn = self.0.as_ref().map(ReleaseTurn::reserve);
+        drop(pipeline);
+    }
+}
+
+static WARM_RELEASE: OnceLock<WarmPipelineRelease> = OnceLock::new();
+
+/// Call once from `host::create` with `host.nvidia_driver_version()`.
+#[allow(dead_code)]
+pub(crate) fn init_warm_pipeline_release(nvidia_driver: Option<u32>) {
+    let _ = WARM_RELEASE.set(WarmPipelineRelease::for_driver(nvidia_driver));
+}
+
+/// Wrap both DXGI Present paths in `host.rs` (`W15A-2`, `02-larpcity 86b6f70cb`).
+#[allow(dead_code)]
+pub(crate) fn warm_pipeline_present<R>(call: impl FnOnce() -> R) -> R {
+    match WARM_RELEASE.get() {
+        Some(gate) => gate.present(call),
+        None => call(),
+    }
+}
+
+pub(crate) fn release_warm_pipeline<T>(pipeline: T) {
+    match WARM_RELEASE.get() {
+        Some(gate) => gate.release(pipeline),
+        None => drop(pipeline),
+    }
+}
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
@@ -2402,7 +2482,8 @@ fn is_windows_amd() -> bool {
 }
 
 fn claim(p: &Pending) -> bool {
-    if !p.computes() && guarded_title_wait() {
+    // Route compute PSOs through guarded workers on Windows AMD as well (`W16A-1 #2`).
+    if guarded_title_wait() {
         return false;
     }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2419,7 +2500,8 @@ fn claim(p: &Pending) -> bool {
 /// foreground render thread never wakes a `LOWEST`/E-core worker to race on `p`.
 /// Maintains the `WAITING` invariant balanced against `finished(p)`.
 fn claim_for_sync_wait(p: &Pending) -> bool {
-    if !p.computes() && guarded_title_wait() {
+    // Route compute PSOs through guarded workers on Windows AMD as well (`W16A-1 #2`).
+    if guarded_title_wait() {
         return false;
     }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -5391,6 +5473,31 @@ struct Queue {
     /// Graphics pipelines with a `>= 8 ms` first-draw stall in an earlier session,
     /// dequeued ahead of `queued` at a `3:1` ratio (`LARP_PSO_STALL_PRIORITY`).
     measured: measured::Lane,
+    /// Background workers currently holding a popped job (`W16C-4` `e39f04ebd`).
+    bg_workers: std::collections::BTreeSet<usize>,
+}
+
+/// Background compile concurrency allowed under OS commit pressure (`02-larpcity e39f04ebd`, #710).
+fn bg_admitted(
+    pressure: crate::commit_pressure::CommitPressure,
+    active_bg: usize,
+    max_bg: usize,
+) -> bool {
+    use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+    let cap = match pressure {
+        Normal => max_bg,
+        Tight => max_bg.div_ceil(2),
+        Critical => max_bg.min(1),
+    };
+    active_bg < cap
+}
+
+/// Wakes parked pipeline workers (e.g., when `commit_pressure` relaxes).
+#[allow(dead_code)]
+pub(crate) fn wake_workers() {
+    let _guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    AVAILABLE.notify_all();
+    REQUESTED_AVAIL.notify_all();
 }
 
 /// During startup warmup hold, pick compute pipelines first and then the largest
@@ -5421,11 +5528,13 @@ impl Queue {
             base: VecDeque::new(),
             requested: VecDeque::new(),
             measured: measured::Lane::new(),
+            bg_workers: std::collections::BTreeSet::new(),
         }
     }
 
     fn done(&mut self, worker: usize) {
         self.compiling.retain(|&(w, _)| w != worker);
+        self.bg_workers.remove(&worker);
     }
 
     /// Queues a pipeline, or promotes a queued one to a higher priority lane.
@@ -5543,18 +5652,24 @@ impl Queue {
                 return Some((p, true));
             }
         }
-        if !allow_background {
+        if !allow_background || GUARD_CAUGHT.load(Ordering::Relaxed) >= GUARD_PAUSE_AT {
+            return None;
+        }
+        let max_bg = IN_PLAY_WORKERS.load(Ordering::Relaxed).max(2);
+        if !bg_admitted(crate::commit_pressure::current(), self.bg_workers.len(), max_bg) {
             return None;
         }
         if let Some(p) = std::iter::from_fn(|| self.base.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == BASE)
         {
             self.note_started(worker, &p);
+            self.bg_workers.insert(worker);
             p.queue_state.store(MAKING, Ordering::Relaxed);
             return Some((p, false));
         }
         let p = self.pop_ranked()?;
         self.note_started(worker, &p);
+        self.bg_workers.insert(worker);
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some((p, false))
     }
@@ -6406,6 +6521,12 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 fn say_drained() {
     use super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
+        tracing::info!(
+            driver_loaded = LOADED.load(Ordering::Relaxed),
+            compiled_new = MADE.load(Ordering::Relaxed),
+            passed_over = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            "pipeline queue drained (session totals)"
+        );
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -6529,6 +6650,30 @@ fn amd_glass_safe_device(device: u32) -> bool {
     )
 }
 
+/// `amdxc64.dll+0xd5ae70` (`write 0x2000000c`) faulting hashes confirmed on RDNA 2
+/// (`12-funk-larp 197ca4d` 8 hashes + `W16A-1 #3` 5 RX 6700 XT `#14` hashes).
+const AMD_RDNA2_FAULTING_SHADERS: &[&str] = &[
+    "7f05ddab771799a9",
+    "05ba183058112919",
+    "46539424133f9b74",
+    "0aed4662a44cdf61",
+    "49f2638c5dde0b23",
+    "f8858586452e1ae7",
+    "98b28a028bb1ab2a",
+    "706c4f9cb0f4cbfd",
+    "2007e47e566d5ca3",
+    "72ffc690df101ebb",
+    "365a74ae25a02341",
+    "f606667fe7c6b893",
+    "228e926c4faac818",
+];
+
+/// Whether a pipeline must be warmed through D3D12 rather than disk-only skip (`102-radeonturbo 399845c`, `W15E-1`).
+#[allow(dead_code)]
+pub(super) fn needs_driver_warm(compute: bool, used_before: bool) -> bool {
+    used_before && !compute
+}
+
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     static SKIP_GLASS: OnceLock<bool> = OnceLock::new();
     let skip = *SKIP_GLASS.get_or_init(|| {
@@ -6557,7 +6702,10 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
         }
         !keep
     });
-    skip && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    skip && shaders.iter().any(|s| {
+        s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS)
+            || AMD_RDNA2_FAULTING_SHADERS.iter().any(|h| s.hash.eq_ignore_ascii_case(h))
+    })
 }
 
 /// Mesh program at whose `DispatchMesh` AMD's RX 9000 driver loses the device
@@ -7336,7 +7484,17 @@ unsafe extern "system" fn compiler_crashed(
     }
 }
 
-const STUCK_AFTER_CRASH: Duration = Duration::from_secs(120);
+pub(super) const STUCK_AFTER_CRASH: Duration = Duration::from_secs(120);
+
+/// Maximum compiler-fault worker replacements before aborting (`W16A-1 #3`).
+const MAX_GUARD_REPLACEMENTS: u64 = 24;
+/// Pause speculative background dequeuing after this many compiler faults (`W16A-1 #3`).
+const GUARD_PAUSE_AT: u64 = 3;
+
+#[allow(dead_code)]
+pub(super) fn compiler_crashed_this_run() -> bool {
+    GUARD_CAUGHT.load(Ordering::Relaxed) != 0
+}
 
 fn watch() {
     use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
@@ -7443,9 +7601,12 @@ fn lost(slot: usize) {
     BUSY.fetch_sub(1, Ordering::Relaxed);
     WORKERS.fetch_sub(1, Ordering::Relaxed);
     finished(&p);
-    // The exception handler cannot unwind the driver's stack. Do not
-    // accumulate replacement workers and abandoned stacks indefinitely.
-    if parked >= 4 {
+    // The exception handler cannot unwind the driver's stack. Pause background
+    // dequeuing after GUARD_PAUSE_AT faults and stop replacing after MAX_GUARD_REPLACEMENTS.
+    if parked == GUARD_PAUSE_AT {
+        tracing::warn!(parked, "pipeline compiler guard paused background compiles after repeated driver faults");
+    }
+    if parked >= MAX_GUARD_REPLACEMENTS {
         crate::host::fail(format_args!(
             "pipeline compiler guard parked {parked} workers; shader quarantines were saved, restart the game"
         ));
@@ -8534,5 +8695,54 @@ mod tests {
             fast.keep_resident.load(Ordering::Relaxed),
             expected.keep_resident.load(Ordering::Relaxed)
         );
+    }
+
+    #[test]
+    fn warm_pipeline_release_waits_for_present_on_610_74_only() {
+        use std::sync::mpsc;
+        struct Pipeline(mpsc::Sender<()>);
+        impl Drop for Pipeline {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        for driver in [None, Some(61_073), Some(61_075)] {
+            assert!(WarmPipelineRelease::for_driver(driver).0.is_none());
+        }
+        let gate = Arc::new(WarmPipelineRelease::for_driver(Some(61_074)));
+        let turn = gate.0.as_ref().unwrap();
+        let (released, received) = mpsc::channel();
+        let limit = Duration::from_secs(10);
+        let worker = gate.present(|| {
+            let other = Arc::clone(&gate);
+            let worker = std::thread::spawn(move || other.release(Pipeline(released)));
+            let deadline = Instant::now() + limit;
+            while turn.waiting.load(Ordering::Relaxed) == 0 {
+                assert!(!worker.is_finished(), "worker released PSO inside Present");
+                assert!(Instant::now() < deadline, "worker never reached release turn");
+                std::thread::yield_now();
+            }
+            assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Empty));
+            worker
+        });
+        received.recv_timeout(limit).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn commit_pressure_and_rdna2_fault_gates() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        assert!(bg_admitted(Normal, 5, 6));
+        assert!(!bg_admitted(Normal, 6, 6));
+        assert!(bg_admitted(Tight, 2, 6));
+        assert!(!bg_admitted(Tight, 3, 6));
+        assert!(bg_admitted(Critical, 0, 6));
+        assert!(!bg_admitted(Critical, 1, 6));
+        assert_eq!(AMD_RDNA2_FAULTING_SHADERS.len(), 13);
+        assert_eq!(MAX_GUARD_REPLACEMENTS, 24);
+        assert_eq!(GUARD_PAUSE_AT, 3);
+        assert!(needs_driver_warm(false, true));
+        assert!(!needs_driver_warm(true, true));
+        assert!(!needs_driver_warm(false, false));
     }
 }

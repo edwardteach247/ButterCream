@@ -284,36 +284,47 @@ fn can(generator: Generator) -> bool {
         && (generator != Generator::Skodar || available_skodar().is_ok())
 }
 
-/// `W14C-6` (`62-linkoarts`): opt-in `LARP_FG_ANY_RATE=1` (default OFF) lifts the
-/// display-refresh multiplier ceiling when the user explicitly requests rates
-/// above the monitor's Hz.
-pub(crate) fn fg_any_rate() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = matches!(
-            std::env::var("LARP_FG_ANY_RATE")
-                .ok()
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("1" | "on" | "true" | "yes")
-        );
-        if on {
-            tracing::info!("frame generation: LARP_FG_ANY_RATE=1 (refresh cap lifted)");
-        }
-        on
-    })
+// V7-A7e Bucket 4 tombstone: dead placebo LARP_FG_ANY_RATE / fg_any_rate / display_most_for deleted (literal `let _ = fg_any_rate()`).
+
+/// `W15C-6` (`09-darner`): optional `DLSSG.BidirectionalDistortionField` tag/ID (`50`).
+#[allow(dead_code)]
+pub(crate) const BIDIRECTIONAL_DISTORTION_FIELD_ID: u32 = 50;
+
+/// `W16A-11 #7` (`01-vodka fabbe24`, #4814): only temporary pauses keep DLSS-G resources.
+#[allow(dead_code)]
+pub(crate) fn retain_when_off(next: Option<Generator>) -> bool {
+    next == Some(Generator::Skodar)
 }
 
-/// Computes the max generated frame multiplier allowed by display refresh `hz`.
-/// Returns `u32::MAX` when `any_rate` is true or `hz` is unknown (`0`).
-#[inline]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const fn display_most_for(hz: u32, any_rate: bool) -> u32 {
-    if any_rate || hz == 0 {
-        u32::MAX
-    } else {
-        MOST_GENERATED
+/// Whether Streamline/DLSS frame generation is requested (`W16A-11 #12`, #4897).
+#[allow(dead_code)]
+pub(crate) fn dlss_wanted() -> bool {
+    let (selected, count) = wanted();
+    count != 0 && matches!(selected, Generator::Dlss | Generator::Skodar)
+}
+
+/// Whether XeSS frame generation currently owns presents (`W16E-4`, `01-vodka 54f97e2`).
+#[allow(dead_code)]
+pub(crate) fn xess_presents() -> bool {
+    crate::xefg::presents()
+}
+
+/// Pre-swapchain warning if `RTSSHooks64.dll` is loaded alongside DLSS-G (`01-vodka e0a1e09`, #4897).
+/// Call from `host.rs` before swap-chain creation.
+#[allow(dead_code)]
+pub(crate) fn warn_if_rtss_with_dlssg() {
+    if !dlss_wanted() {
+        return;
     }
+    static CHECK_RTSS: std::sync::Once = std::sync::Once::new();
+    CHECK_RTSS.call_once(|| {
+        // SAFETY: read-only module presence query.
+        if unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("RTSSHooks64.dll")) }.is_ok() {
+            tracing::warn!(
+                "RTSSHooks64.dll is loaded with DLSS Frame Generation. If the game crashes, close RTSS or set Application detection level to None for larp.exe and restart."
+            );
+        }
+    });
 }
 
 /// The most frames `generator` can generate to one of the title's, or why
@@ -652,7 +663,6 @@ fn available_dlss() -> Result<u32, String> {
              {init_result:?}; the model nvngx_dlssg.dll is looked for in the model folder LARP_DLSS_PATH)"
         ));
     }
-    let _ = fg_any_rate();
     Ok(most.unwrap_or(1).clamp(1, MOST_GENERATED))
 }
 
@@ -1743,6 +1753,8 @@ struct Presenting {
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    /// MVFG descriptor-table ledger preventing ring overwrites on stalled fences (`#152`).
+    mvfg_tables: crate::mvfg::Ledger,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
     /// Strictly opt-in fixed-refresh 2x FSR FG queue (`LARP_FG_VBLANK_PACE=1`): `(shown, blanks)`.
@@ -2373,6 +2385,7 @@ impl Presenting {
             feature: None,
             refused: None,
             retiring: Vec::new(),
+            mvfg_tables: crate::mvfg::Ledger::default(),
             waiting: VecDeque::new(),
             vblank_waiting: VecDeque::new(),
             blank: blank_of(swap_chain),
@@ -3386,6 +3399,8 @@ struct Evaluation<'a> {
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
     hudless: Option<&'a ID3D12Resource>,
+    /// Optional bidirectional distortion field (`W15C-6`, `09-darner`).
+    distortion_field: Option<&'a ID3D12Resource>,
 }
 
 /// Checks whether a captured hudless texture matches the kept picture's size
@@ -3433,7 +3448,10 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     );
     map.set_resource(c"DLSSG.UI", std::ptr::null_mut());
     map.set_resource(c"DLSSG.UIAlpha", std::ptr::null_mut());
-    map.set_resource(c"DLSSG.BidirectionalDistortionField", std::ptr::null_mut());
+    map.set_resource(
+        c"DLSSG.BidirectionalDistortionField",
+        e.distortion_field.map_or(std::ptr::null_mut(), |t| t.as_raw() as *mut c_void),
+    );
     map.set_resource(c"DLSSG.OutputInterpolated", e.pictures.generated[index as usize - 1].as_raw());
     map.set_resource(c"DLSSG.OutputReal", std::ptr::null_mut());
     map.set_resource(c"DLSSG.OutputDisableInterpolation", std::ptr::null_mut());
@@ -3732,8 +3750,7 @@ pub(crate) fn present_with_descs(
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         disable_midframe();
         counter.fetch_add(1, Relaxed);
-        p.anew = true;
-        p.earlier = None;
+        crate::mvfg::skipped(&mut p.anew, &mut p.earlier);
         p.earlier_gen = None;
         false
     };
@@ -3803,9 +3820,7 @@ pub(crate) fn present_with_descs(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let anew = p.anew
-        || inputs.reset
-        || p.earlier.is_none()
+    let anew = crate::mvfg::starts_anew(p.anew, inputs.reset, p.earlier.is_some())
         || p.earlier_gen != Some(inputs.generation)
         || (generator != Generator::Dlss && gap);
     let mut dlss_history = p.dlss_history;
@@ -3877,6 +3892,10 @@ pub(crate) fn present_with_descs(
     let mut replaced_history = None;
     let mut car = p.car.take();
     let mut old_car = None;
+    // SAFETY: our fence.
+    let tables_in_use = p.mvfg_tables.in_use(unsafe { p.fence.GetCompletedValue() });
+    let mut tables_taken = 0u32;
+    let mut tables_full = false;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -3970,6 +3989,7 @@ pub(crate) fn present_with_descs(
                             count: each,
                             frame_id,
                             hudless: hudless_fit(hudless.as_ref(), &pictures.kept),
+                            distortion_field: None,
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
@@ -4056,34 +4076,42 @@ pub(crate) fn present_with_descs(
                         }
                     }
                     Of::Mvfg(context) => {
-                        let bare = crate::mvfg::interface_ready()
+                        let candidate = crate::mvfg::interface_ready()
                             .then(|| hudless_fit(hudless.as_ref(), &pictures.kept))
                             .flatten();
-                        let frame = crate::mvfg::Frame {
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
-                            picture: bare.unwrap_or(&pictures.kept),
-                            outputs: &pictures.generated,
-                            size,
-                            format,
-                            render: feature.made_for.render,
-                            depth_size: inputs.render,
-                            vectors_scale: inputs.vectors_scale,
-                            planes: inputs.planes,
-                            depth_inverted: inputs.depth_inverted,
-                            reset,
-                        };
-                        match context.generate(list, &frame) {
-                            Ok(old) => replaced_history = old,
-                            Err(why) => failure = Some(why),
-                        }
-                        if let (None, Some(bare)) = (&failure, bare) {
-                            if let Err(why) =
-                                crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
-                            {
-                                static SAID: AtomicBool = AtomicBool::new(false);
-                                if !SAID.swap(true, Relaxed) {
-                                    tracing::warn!("MVFG frame generation: the interface not put back ({why})");
+                        let pick = crate::mvfg::pick(tables_in_use, pictures.generated.len(), candidate.is_some());
+                        let bare = candidate.filter(|_| pick.bare());
+                        if pick == crate::mvfg::Pick::Full {
+                            tables_full = true;
+                        } else {
+                            tables_taken = pick.tables();
+                            let frame = crate::mvfg::Frame {
+                                depth: &inputs.copies.depth,
+                                vectors: &inputs.copies.vectors,
+                                picture: bare.unwrap_or(&pictures.kept),
+                                outputs: &pictures.generated,
+                                size,
+                                format,
+                                render: feature.made_for.render,
+                                depth_size: inputs.render,
+                                vectors_scale: inputs.vectors_scale,
+                                planes: inputs.planes,
+                                depth_inverted: inputs.depth_inverted,
+                                reset,
+                                bare: bare.is_some(),
+                            };
+                            match context.generate(list, &frame) {
+                                Ok(old) => replaced_history = old,
+                                Err(why) => failure = Some(why),
+                            }
+                            if let (None, Some(bare)) = (&failure, bare) {
+                                if let Err(why) =
+                                    crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
+                                {
+                                    static SAID: AtomicBool = AtomicBool::new(false);
+                                    if !SAID.swap(true, Relaxed) {
+                                        tracing::warn!("MVFG frame generation: the interface not put back ({why})");
+                                    }
                                 }
                             }
                         }
@@ -4212,6 +4240,7 @@ pub(crate) fn present_with_descs(
             count: each,
             frame_id,
             hudless: hudless_fit(hudless.as_ref(), &pictures.kept),
+            distortion_field: None,
         };
         let beside_ran = p.run_beside(host, |list| {
             for index in 1..=each {
@@ -4237,6 +4266,9 @@ pub(crate) fn present_with_descs(
             ngx_compute_failed = true;
         }
     }
+    if ran {
+        p.mvfg_tables.hold(p.sent, tables_taken);
+    }
     p.car = car;
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
@@ -4245,6 +4277,17 @@ pub(crate) fn present_with_descs(
     }
     if let Some(old) = old_car {
         p.retire(Box::new(old));
+    }
+    if tables_full && failure.is_none() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("MVFG frame generation: descriptor ring full; showing kept frame and resetting history (#152)");
+        }
+        disable_midframe();
+        crate::mvfg::skipped(&mut p.anew, &mut p.earlier);
+        p.earlier_gen = None;
+        p.show(host, Shown::Kept, Some(reflex));
+        return true;
     }
     match made {
         Some(Some(new)) => {
@@ -4371,7 +4414,7 @@ pub(crate) fn present_with_descs(
     let interval = p.interval;
     schedule_pictures(&mut p.waiting, now, interval, each, late);
     drop(presenting);
-    WAITING.notify_one();
+    wake_pacer();
     true
 }
 
@@ -4704,6 +4747,7 @@ fn take_for_resize() -> Result<Option<Presenting>, ()> {
         p.mid.observe.clear();
         DROPPED.fetch_add((p.waiting.len() + p.vblank_waiting.len()) as u64, Relaxed);
         p.waiting.clear();
+        wake_pacer();
         p.vblank_waiting.clear();
         p.anchor = None;
         p.anew = true;
@@ -4995,10 +5039,105 @@ fn vblank_said(steps: (u32, u32), frame: Duration, blank: Duration) {
     );
 }
 
+const DEFAULT_FG_SPIN_US: u64 = 750;
+const MAX_FG_SPIN_US: u64 = 3000;
+
+fn parse_fg_spin_us(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_FG_SPIN_US, |us| us.min(MAX_FG_SPIN_US))
+}
+
+fn fg_spin_margin() -> Duration {
+    static MARGIN: OnceLock<Duration> = OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        let raw = std::env::var("LARP_FG_SPIN_US").ok();
+        let us = parse_fg_spin_us(raw.as_deref());
+        if raw.is_some() {
+            tracing::info!(spin_us = us, "frame generation pacer: spin tail configured (LARP_FG_SPIN_US)");
+        }
+        Duration::from_micros(us)
+    })
+}
+
+static PACER_TIMER: OnceLock<Option<PacerTimer>> = OnceLock::new();
+
+fn wake_pacer() {
+    if let Some(Some(timer)) = PACER_TIMER.get() {
+        timer.wake();
+    }
+    WAITING.notify_one();
+}
+
+/// Interruptible high-resolution timer for frame-generation kept-frame pacing
+/// (`01-vodka eb7f416`, `W16A-5`), reconciled with Wave 9 `midframe_on()` polling.
+struct PacerTimer {
+    timer: std::os::windows::io::OwnedHandle,
+    wake: std::os::windows::io::OwnedHandle,
+}
+
+impl PacerTimer {
+    fn new() -> Option<Self> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::*;
+        // SAFETY: unnamed auto-reset objects owned once.
+        unsafe {
+            let raw = CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+            );
+            if raw.is_null() {
+                return None;
+            }
+            let timer = OwnedHandle::from_raw_handle(raw);
+            let raw = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            if raw.is_null() {
+                return None;
+            }
+            Some(Self { timer, wake: OwnedHandle::from_raw_handle(raw) })
+        }
+    }
+
+    fn wake(&self) {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: live owned auto-reset event.
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(self.wake.as_raw_handle()) };
+    }
+
+    fn wait_until(&self, at: Instant) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{SetWaitableTimer, WaitForMultipleObjects};
+        let handles = [self.timer.as_raw_handle(), self.wake.as_raw_handle()];
+        let left = at.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        let ticks = -(left.as_nanos().div_ceil(100) as i64);
+        let timeout = left.as_millis() as u32 + 50;
+        // SAFETY: synchronous wait on live owned handles.
+        unsafe {
+            if SetWaitableTimer(handles[0], &ticks, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            let result = WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout);
+            result == WAIT_OBJECT_0 || result == WAIT_OBJECT_0 + 1
+        }
+    }
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    // SAFETY: adjust only this dedicated pacer thread's priority.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+    let mut timer = PACER_TIMER.get_or_init(PacerTimer::new).as_ref();
+    let spin = fg_spin_margin();
     let mut presenting = held(&PRESENTING);
     loop {
         if let Some((shown, blanks)) = presenting.as_mut().and_then(|p| p.vblank_waiting.pop_front()) {
@@ -5076,9 +5215,23 @@ fn pacer() {
                     let wait = if observing {
                         (at - now).min(Duration::from_micros(500))
                     } else {
-                        at - now
+                        (at - now).saturating_sub(spin)
                     };
-                    WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
+                    if wait.is_zero() && !observing {
+                        drop(presenting);
+                        while Instant::now() < at {
+                            std::hint::spin_loop();
+                        }
+                        held(&PRESENTING)
+                    } else if let Some(clock) = timer {
+                        drop(presenting);
+                        if !clock.wait_until(now + wait) {
+                            timer = None;
+                        }
+                        held(&PRESENTING)
+                    } else {
+                        WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
+                    }
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
@@ -6102,10 +6255,22 @@ mod fg_mv_and_generation_tests {
     }
 
     #[test]
-    fn fg_any_rate_lifts_refresh_cap_only_when_opted_in() {
-        assert_eq!(super::display_most_for(144, true), u32::MAX);
-        assert_eq!(super::display_most_for(0, false), u32::MAX);
-        assert_eq!(super::display_most_for(144, false), super::MOST_GENERATED);
+    fn pacer_timer_and_spin_bounds() {
+        use super::{Duration, Instant, PacerTimer, Generator, parse_fg_spin_us, retain_when_off};
+        assert_eq!(parse_fg_spin_us(None), 750);
+        assert_eq!(parse_fg_spin_us(Some("bad")), 750);
+        assert_eq!(parse_fg_spin_us(Some("0")), 0);
+        assert_eq!(parse_fg_spin_us(Some(" 1200 ")), 1200);
+        assert_eq!(parse_fg_spin_us(Some("9999")), 3000);
+        assert!(retain_when_off(Some(Generator::Skodar)));
+        assert!(!retain_when_off(Some(Generator::Fsr)));
+        assert!(!retain_when_off(None));
+        if let Some(timer) = PacerTimer::new() {
+            timer.wake();
+            let far = Instant::now() + Duration::from_secs(5);
+            assert!(timer.wait_until(far));
+            assert!(Instant::now() < far);
+        }
     }
 
     #[test]

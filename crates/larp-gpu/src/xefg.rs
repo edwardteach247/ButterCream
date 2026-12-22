@@ -848,8 +848,26 @@ struct Running {
     most: u32,
     enabled: bool,
     tagged: bool,
+    /// Consecutive tagged presents (`W16A-8` clean-room hysteresis for opt-in `xellSleep`).
+    tagged_streak: u32,
     /// Timestamp of the last tagged present for `frame_render_time` when legacy markers drive `tag()`.
     last_present: Option<Instant>,
+}
+
+/// Clean-room `W16A-8`: `xellSleep` defaults OFF (opt-in via `LARP_XELL_SLEEP=1`)
+/// to avoid AMD APU `libxell.dll` sleep-collapse stutters while keeping `xellSetSleepMode(1)`
+/// and all 6 XeLL markers active.
+fn parse_xell_sleep(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn xell_sleep_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_xell_sleep(std::env::var("LARP_XELL_SLEEP").ok().as_deref()))
+}
+
+fn should_invoke_xell_sleep(enabled: bool, tagged_streak: u32) -> bool {
+    enabled && tagged_streak >= 2
 }
 
 impl Running {
@@ -1137,6 +1155,7 @@ fn build(
         most,
         enabled: false,
         tagged: false,
+        tagged_streak: 0,
         last_present: None,
     };
     Ok((swap_chain, running, actual_mult))
@@ -1184,6 +1203,9 @@ fn sleep(
     let Some(r) = running.as_mut() else {
         return running;
     };
+    if !should_invoke_xell_sleep(xell_sleep_enabled(), r.tagged_streak) {
+        return running;
+    }
     let Some(token) = r.cycle.reserve_sleep(id) else {
         return running;
     };
@@ -1445,6 +1467,7 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
         r.enabled = on;
         r.last_present = None;
         if !on {
+            r.tagged_streak = 0;
             SHOWN_EACH.store(0, Relaxed);
         }
     }
@@ -1468,6 +1491,26 @@ pub(crate) fn before_present() {
     }
 }
 
+// F9 and the advisor need the latest multiplier, not the last successful
+// one. A plain present can leave the proxy enabled for the following frame.
+// Return true only for the first generated present, for the one-time log
+// (`01-vodka 0494fe7`, #4687).
+fn record_present(
+    shown: &AtomicU32,
+    generated: &AtomicU64,
+    enabled: bool,
+    code: i32,
+    status: &PresentStatus,
+) -> bool {
+    let each = if enabled && code == SUCCESS && status.frame_gen_result >= 0 && status.frames_presented > 1 {
+        status.frames_presented
+    } else {
+        0
+    };
+    shown.store(each, Relaxed);
+    each > 1 && generated.fetch_add(u64::from(each - 1), Relaxed) == 0
+}
+
 pub(crate) fn after_present() {
     let presenter_guard = presenter();
     let mut running = held();
@@ -1485,8 +1528,13 @@ pub(crate) fn after_present() {
     NEXT_ID.store(r.cycle.next_unused_id(), Relaxed);
     let sleep_window = r.cycle.sleep_window();
     COUNTS[PRESENTS].fetch_add(1, Relaxed);
+    if r.tagged {
+        r.tagged_streak = r.tagged_streak.saturating_add(1);
+    } else {
+        r.tagged_streak = 0;
+    }
+    let first_generated = record_present(&SHOWN_EACH, &GENERATED, r.enabled, status_code, &status);
     if status_code != SUCCESS {
-        SHOWN_EACH.store(0, Relaxed);
         static SAID_QUERY_FAIL: AtomicU64 = AtomicU64::new(0);
         let n = SAID_QUERY_FAIL.fetch_add(1, Relaxed);
         if n < 4 || n.is_multiple_of(256) {
@@ -1519,12 +1567,11 @@ pub(crate) fn after_present() {
             );
         }
         set_enabled(api, r, false);
-    } else if status.frames_presented > 1 {
+    } else if r.enabled && status.frames_presented > 1 {
         crate::overlay::perf::presented_more(u64::from(status.frames_presented - 1));
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
+        if first_generated {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
     }
     // Prime sleep for `N` and `N+1` on the presenting thread (`51-larp-battlemage bb7cb0b`)
     // so pipelined simulation(N+1) can overlap submit(N) without violating sleep-first ordering.
@@ -1536,6 +1583,46 @@ pub(crate) fn after_present() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xell_sleep_defaults_off_and_requires_two_tagged_frames() {
+        assert!(!parse_xell_sleep(None));
+        assert!(!parse_xell_sleep(Some("")));
+        assert!(!parse_xell_sleep(Some("0")));
+        assert!(parse_xell_sleep(Some("1")));
+        assert!(parse_xell_sleep(Some(" true ")));
+        assert!(!should_invoke_xell_sleep(false, 10));
+        assert!(!should_invoke_xell_sleep(true, 0));
+        assert!(!should_invoke_xell_sleep(true, 1));
+        assert!(should_invoke_xell_sleep(true, 2));
+        assert!(should_invoke_xell_sleep(true, 5));
+    }
+
+    #[test]
+    fn last_multiplier_clears_on_plain_disabled_and_failed_presents_then_recovers() {
+        for (enabled, code, result, frames) in [
+            (true, SUCCESS, 0, 1),
+            (true, SUCCESS, 0, 0),
+            (true, -1, 0, 2),
+            (true, SUCCESS, -1, 2),
+            (false, SUCCESS, 0, 2),
+        ] {
+            let shown = AtomicU32::new(0);
+            let generated = AtomicU64::new(0);
+            let first = PresentStatus { frames_presented: 2, ..Default::default() };
+            assert!(record_present(&shown, &generated, true, SUCCESS, &first));
+            assert_eq!(shown.load(Relaxed), 2);
+            assert_eq!(generated.load(Relaxed), 1);
+            let next = PresentStatus { frames_presented: frames, frame_gen_result: result, ..Default::default() };
+            assert!(!record_present(&shown, &generated, enabled, code, &next));
+            assert_eq!(shown.load(Relaxed), 0);
+            assert_eq!(generated.load(Relaxed), 1);
+            let resumed = PresentStatus { frames_presented: 4, ..Default::default() };
+            assert!(!record_present(&shown, &generated, true, SUCCESS, &resumed));
+            assert_eq!(shown.load(Relaxed), 4);
+            assert_eq!(generated.load(Relaxed), 4);
+        }
+    }
 
     #[test]
     fn unlock_site_matches_bytes_with_wildcards() {
