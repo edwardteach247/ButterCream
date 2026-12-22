@@ -1,0 +1,29 @@
+[package]
+name = "viper-bench"
+description = "Minimal freestanding benchmark director DLL for ButterCream (built on VIper Framework v0.3.12, GPL-3.0-or-later; retains KLVS and Z-ROX attributions)."
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_bench"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { path = "../../third-party/viper/crates/viper" }
+viper-rt = { path = "../../third-party/viper/crates/viper-rt" }
+libm = "0.2"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

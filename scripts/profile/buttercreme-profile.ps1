@@ -454,7 +454,7 @@ if (-not $binDir) {
 if ($effectiveProfile -in @("fast-rel", "diag-fast", "tracy-fast")) {
     $seedSrc = Join-Path $repoRoot "target\release"
     if (Test-Path -LiteralPath $seedSrc -PathType Container) {
-        foreach ($sub in @("D3D12", "fsr", "zrox")) {
+        foreach ($sub in @("D3D12", "fsr", "viper")) {
             $srcSub = Join-Path $seedSrc $sub
             $dstSub = Join-Path $binDir $sub
             if ((Test-Path -LiteralPath $srcSub -PathType Container) -and -not (Test-Path -LiteralPath $dstSub)) {

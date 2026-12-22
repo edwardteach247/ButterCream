@@ -1,7 +1,7 @@
 # ButterCream Extended Street-Level Vice City Streaming & Profiling Tour (`Tour-StreetCity`)
-# Built on KLVS and Z-ROX (GPL-3.0-or-later; see NOTICE-ZROX.md).
+# Driven by viper_bench (VIper Framework v0.3.12; credit: KLVS and Z-ROX, GPL-3.0-or-later; see NOTICE-ZROX.md).
 # 5 long, low-altitude (`cam_dz = 4.2-5.0 m`), ground-hugging (`streetglide:dx,dy,dz`) traverses
-# spanning ~6.56 km (~160 s of continuous streaming glide, ~3.6 min in-world — 3.6x longer & 3.6x
+# spanning ~6.56 km (~160 s of continuous streaming glide, ~3.6 min in-world â€” 3.6x longer & 3.6x
 # farther than `city.txt`, and ~3x closer to the street!).
 # Format:
 # id | x,y,z | heading_deg | HH:MM | weather_hex | rain | clear | traffic | parked | burst_s | settle_s | steady_s | pan_s | cam_fov | cam_dz | cam_mode
