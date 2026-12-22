@@ -87,7 +87,7 @@ impl Drop for HiResTimer {
     }
 }
 
-fn wait_hires(dur: Duration) -> bool {
+pub(crate) fn wait_hires(dur: Duration) -> bool {
     use windows_sys::Win32::System::Threading::{
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
         TIMER_ALL_ACCESS, WaitForSingleObject,

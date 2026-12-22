@@ -408,6 +408,7 @@ impl PresentPacer {
 
         let mut device_lost = crate::host::lost();
         let mut prev_gpu_idle = false;
+        let now_ns_probe = monotonic_ns();
         if !device_lost
             && let Some((done, sent)) = crate::host::graphics_fence_look()
         {
@@ -415,6 +416,14 @@ impl PresentPacer {
                 device_lost = true;
             } else {
                 prev_gpu_idle = sent > 0 && done >= sent;
+                // V7-E5: re-anchor `est_gpu_free_ns` only when the graphics queue
+                // actually drains idle (`done >= sent`). Note `sent`/`done` count
+                // submissions (~14/f), NOT frames, so never assign `sent - done` to
+                // frame-scoped `inflight_count` or feed poll wall deltas to `gpu_tail_ema_us`.
+                if sent > 0 && done >= sent {
+                    self.inflight_count.store(0, Release);
+                    self.note_gpu_complete_at(now_ns_probe, 0);
+                }
             }
         }
 
@@ -431,7 +440,21 @@ impl PresentPacer {
 
         if decision.sleep_us > 0 {
             let _zone = larp_tracy::zone!("present_pacer: JIT GPU-tail sleep");
-            std::thread::sleep(Duration::from_micros(decision.sleep_us));
+            // V7-E5: replace coarse `std::thread::sleep` with high-resolution
+            // waitable timer (`CreateWaitableTimerExW`) + <=250 us spin tail.
+            const SPIN_LEAD_US: u64 = 250;
+            let deadline = Instant::now() + Duration::from_micros(decision.sleep_us);
+            if decision.sleep_us > SPIN_LEAD_US {
+                let coarse = Duration::from_micros(decision.sleep_us - SPIN_LEAD_US);
+                if !crate::frame::wait_hires(coarse) {
+                    std::thread::sleep(coarse.saturating_sub(Duration::from_micros(1_100)));
+                }
+            }
+            while Instant::now() < deadline {
+                for _ in 0..16 {
+                    std::hint::spin_loop();
+                }
+            }
             self.render_start_ns.store(monotonic_ns(), Release);
         }
 
@@ -552,6 +575,15 @@ pub(crate) fn note_submit(explicit_gpu_tail_us: u64) {
         return;
     }
     let _ = PACER.note_submit_at(monotonic_ns(), explicit_gpu_tail_us);
+}
+
+/// Updates `gpu_tail_ema_us` from true driver/hardware GPU execution time
+/// (e.g. Reflex `stats.gpu`), never from sleep-contaminated wall-clock deltas.
+pub(crate) fn note_hw_gpu_us(gpu_us: u64) {
+    if !enabled() || gpu_us == 0 || gpu_us > MAX_SAMPLE_US {
+        return;
+    }
+    ema_update_atomic(&PACER.gpu_tail_ema_us, gpu_us);
 }
 
 /// Records GPU completion for the global [`PresentPacer`].

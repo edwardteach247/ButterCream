@@ -1172,6 +1172,11 @@ fn cpu_sleep_held() -> bool {
 }
 
 fn observe_cpu_bound_from_latency(stats: &Latency) {
+    if let Some((_, gpu_avg_ms, _)) = stats.gpu.millis()
+        && gpu_avg_ms > 0.0
+    {
+        present_pacer::note_hw_gpu_us((gpu_avg_ms * 1000.0) as u64);
+    }
     if !cpu_sleep_auto_enabled() {
         return;
     }

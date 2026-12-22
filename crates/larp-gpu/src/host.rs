@@ -37421,6 +37421,9 @@ pub(crate) fn wait_waitable_frame_start() {
 /// and neither waitable swapchain nor Reflex sleep is active, capping queued frames
 /// without stalling Frame `N` submission behind Frame `N-1`.
 pub(crate) fn wait_frame_origin_fence_gate() {
+    if crate::reflex::present_pacer::enabled() {
+        return;
+    }
     if uncapped_tearing_fence_gate_active() {
         wait_graphics_fence_bounded(PREV_PRESENT_GFX_FENCE.load(Ordering::Acquire));
     }
