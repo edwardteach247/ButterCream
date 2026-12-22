@@ -2308,16 +2308,15 @@ pub(super) fn emit_tlas_instances(
 
 // ---------------------------------------------------------------------------
 // V6-E4: Upstream Retained SoA Scene Database + Dual Scalar/AVX2/GPU Culler
-// (`LARP_RT_RETAINED_SOA=0|1`, default OFF while Batch 2 wires guest `phase 78`
-// mutation detours and world-space AABB/frustum producers).
+// (`LARP_RT_RETAINED_SOA=0|1`, default ON; `0|off|false|no` disables).
 //
 // Keeps the existing downstream `SceneGraph` / `emit_tlas_instances` path above
-// 100% intact when `LARP_RT_RETAINED_SOA` is off (single relaxed atomic load).
+// 100% intact when `LARP_RT_RETAINED_SOA=0` (single relaxed atomic load).
 
 /// Cached tri-state flag for `LARP_RT_RETAINED_SOA`: `0` = uninit, `1` = off, `2` = on.
 static RETAINED_SOA_MODE: AtomicU8 = AtomicU8::new(0);
 
-/// Parses `LARP_RT_RETAINED_SOA` (default OFF; `1|on|true|yes` enables).
+/// Parses `LARP_RT_RETAINED_SOA` (default ON; `0|off|false|no` disables).
 #[inline]
 pub(crate) fn parse_retained_soa_enabled(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| {
@@ -2335,8 +2334,8 @@ fn init_retained_soa_enabled() -> bool {
     on
 }
 
-/// Whether `V6-E4` upstream retained SoA scene + culler is enabled (default OFF;
-/// `LARP_RT_RETAINED_SOA=1` enables for A/B). Single relaxed atomic load after init.
+/// Whether `V6-E4` upstream retained SoA scene + culler is enabled (default ON;
+/// `LARP_RT_RETAINED_SOA=0` disables for A/B). Single relaxed atomic load after init.
 #[inline]
 pub(crate) fn retained_soa_enabled() -> bool {
     match RETAINED_SOA_MODE.load(Ordering::Relaxed) {
