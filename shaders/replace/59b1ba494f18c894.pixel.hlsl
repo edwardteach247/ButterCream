@@ -28,7 +28,6 @@ struct PSInput {
     nointerpolation        float4 tc7    : TEXCOORD7;
     nointerpolation        uint3  tc8    : TEXCOORD8;
     nointerpolation        float4 tc9    : TEXCOORD9;
-    linear                 float3 bary   : SV_Barycentrics;
 };
 
 struct PSOutput {

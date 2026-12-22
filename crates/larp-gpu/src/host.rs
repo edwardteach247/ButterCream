@@ -9149,7 +9149,7 @@ fn legacy_buffer_state_to_enhanced(
 ) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
     let bits = state.0 as u32;
     if bits == 0 {
-        return (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS);
+        return (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON);
     }
     let mut sync = 0u32;
     let mut access = 0u32;
@@ -9233,10 +9233,7 @@ unsafe fn record_buffer_transition7(
         Offset: 0,
         Size: u64::MAX,
     };
-    let writable = (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
-        | D3D12_BARRIER_ACCESS_COPY_DEST.0
-        | D3D12_BARRIER_ACCESS_COMMON.0) as u32;
-    if (access_after.0 as u32 & writable) != 0 {
+    if crate::barriers::is_writable_barrier_access(access_after.0 as u32) {
         crate::barriers::note_cbv_write_barrier();
     }
     let group = D3D12_BARRIER_GROUP {
@@ -25827,7 +25824,7 @@ impl Host {
     /// queue after it returns is behind the wait.
     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
-        if value <= waited[queue] || fence_reached(&self.fences[crate::queues::other(queue)], value) {
+        if value <= waited[queue] || (!d3d12_debug() && fence_reached(&self.fences[crate::queues::other(queue)], value)) {
             return false;
         }
         self.queue_op(queue);
@@ -26268,6 +26265,13 @@ impl Host {
             let is_end = ends.get(e) == Some(&at);
             let (do_exec, do_signal) = send_group_rt_step(start, at, is_end, launches, needs_signal, last_signal != 0);
             if do_exec {
+                if self.rt_tiles_queued.load(Ordering::Acquire)
+                    > self.rt_tiles_waited[queue].load(Ordering::Relaxed)
+                {
+                    if let Some(tw) = self.behind_rt_tiles(queue) {
+                        rt_tiles_wait = Some(tw);
+                    }
+                }
                 self.notify_title_send(queue);
                 presentq::title_send(self, queue);
                 crate::cardzones::sending(self, queue);
@@ -26279,6 +26283,7 @@ impl Host {
                     let m = self.signal(submitted, queue)?;
                     last_signal = m;
                     needs_signal = false;
+                    self.last_rt_touch_fence[queue].fetch_max(m, Ordering::Release);
                     if is_end {
                         crate::queues::marked(queue);
                     }
@@ -26934,14 +26939,15 @@ impl Host {
             self.wait_copy_submitted(0, 0, target, 0);
         }
         if target > self.rt_tiles_waited[queue].load(Ordering::Relaxed) {
-            self.rt_tiles_waited[queue].store(target, Ordering::Relaxed);
             if d3d12_debug() || fence_completed_value(&self.rt_tiles_fence) < target {
                 self.queue_op(queue);
+                let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
                 // SAFETY: our host queue and RT tiles fence already queued/signalled on `larp-copy-submit`.
                 if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.rt_tiles_fence, target) } {
                     fail(format_args!("a host queue could not wait for RT tile mappings ({e})"));
                 }
             }
+            self.rt_tiles_waited[queue].store(target, Ordering::Relaxed);
         }
         Some((&self.rt_tiles_fence, target))
     }
@@ -29554,6 +29560,12 @@ impl Host {
                 } else {
                     None
                 };
+                if has_rt_work && queue == crate::queues::COMPUTE {
+                    let gfx_rt = self.last_rt_touch_fence[crate::queues::GRAPHICS].load(Ordering::Acquire);
+                    if gfx_rt > 0 {
+                        let _ = self.order(queue, gfx_rt, crate::queues::WHY_SHARED);
+                    }
+                }
                 if decouple_gfx_step {
                     debug_assert_eq!(list_flags.len(), lists.len());
                     debug_assert_eq!(list_writes.len(), lists.len());

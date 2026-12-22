@@ -4649,6 +4649,9 @@ pub(crate) struct Read {
     copy_zero_picked: Vec<usize>,
     /// Reusable per-resource multiplicity table for O(N) `copied_batch_into` (`res -> (last_idx, state)`).
     copy_zero_seen: crate::host::FastMap<usize, (usize, u8)>,
+    /// Indices into `Read::copies` for placed `CREATE_NOT_ZEROED` RT/DS textures
+    /// receiving a one-time birth `DiscardResource` after the barrier (`id=1422`).
+    birth_discards: Vec<usize>,
     /// Prior in-list tracked layouts for `aliased_clears` (`W9A+-2` S3 Blackwell L2 flush).
     prior_in_list: Vec<(usize, PriorInList)>,
     /// `(tex_idx, widened_sync_after)` entries whose tail `SyncAfter` was widened by `post_zero_after`.
@@ -5444,6 +5447,7 @@ impl Read {
             self.copy_zero_picked.clear();
         }
         self.prior_in_list.clear();
+        self.birth_discards.clear();
         self.has_cold = false;
     }
 
@@ -5797,7 +5801,14 @@ impl Read {
         }
         let has_twin = twin_opt.is_some();
         if readonly_undef_release(r.layout, r.sync, r.access, has_twin) {
-            after.2 = SYNC_NONE;
+            // Keep `SyncAfter` non-`NONE` so subsequent accesses in the same
+            // `ExecuteCommandLists` scope never trigger `id=1417`, while staying
+            // scoped to `before.2` instead of widening to `SYNC_ALL`.
+            after.2 = if before.2 != SYNC_NONE && before.2 != SYNC_SPLIT {
+                before.2
+            } else {
+                SYNC_ALL
+            };
         }
         if let Some(twin) = twin_opt {
             self.texture_twin(r, at, twin);
@@ -5826,6 +5837,7 @@ impl Read {
             )
         {
             last_tex.birth_cleared = true;
+            let _ = copy_ref.take_birth_discard();
             self.texture_aliased(r, tex_idx, at, after.0)
         } else {
             if !last_tex.birth_cleared {
@@ -5833,6 +5845,18 @@ impl Read {
                 last_tex.birth_cleared = true;
             }
             (false, false)
+        };
+        let did_birth_discard = if direct
+            && !is_aliased_clear
+            && !is_aliased_copy
+            && matches!(after.0, LAYOUT_RENDER_TARGET | LAYOUT_DEPTH_STENCIL_WRITE)
+            && self.copies[at].take_birth_discard()
+        {
+            self.birth_discards.push(at);
+            self.has_cold = true;
+            true
+        } else {
+            false
         };
         let tex = Texture {
             sync: [before.2, after.2],
@@ -5844,7 +5868,7 @@ impl Read {
         };
         let discards = tex.discards_contents();
         let aliased_zero = is_aliased_clear | is_aliased_copy;
-        let no_elide = has_twin | aliased_zero | discards;
+        let no_elide = has_twin | aliased_zero | discards | did_birth_discard;
         self.invalidates_twin |= discards;
         self.has_tex_ro_noop |= (!no_elide)
             & (tex.layout[0] == tex.layout[1])
@@ -7317,15 +7341,19 @@ pub(crate) fn note_cbv_write_barrier() {
     CBV_WRITE_BARRIER_EPOCH.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
+#[inline(always)]
+pub(crate) fn is_writable_barrier_access(a: u32) -> bool {
+    a == ACCESS_COMMON || (a & (ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST)) != 0
+}
+
 fn record_plain_checked(
     list7: &ID3D12GraphicsCommandList7,
     globals: &[Global],
     buffers: &[Buffer],
     textures: &[Texture],
 ) {
-    const WRITABLE_ACCESS: u32 = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST | ACCESS_COMMON;
-    if globals.iter().any(|g| (g.access[1] & WRITABLE_ACCESS) != 0)
-        || buffers.iter().any(|b| (b.access[1] & WRITABLE_ACCESS) != 0)
+    if globals.iter().any(|g| is_writable_barrier_access(g.access[1]))
+        || buffers.iter().any(|b| is_writable_barrier_access(b.access[1]))
     {
         note_cbv_write_barrier();
     }
@@ -7903,6 +7931,12 @@ fn apply_side_effects_after(
             record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.post_clear_barriers);
         }
     }
+    if !read.birth_discards.is_empty() {
+        for &at in &read.birth_discards {
+            // SAFETY: open direct list; texture just transitioned to a discard-legal layout (`id=1422`).
+            unsafe { list.list.DiscardResource(&read.copies[at].texture, None) };
+        }
+    }
     if !read.copy_zero_there.is_empty()
         && let Some(zeros) = zero_texels()
     {
@@ -8172,7 +8206,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         if !read.textures.is_empty() {
             let _zst = larp_tracy::zone_fine!("barrier: stated_batch");
-            if ((!read.has_cold) || (read.twins.len() | read.forget.len()) == 0)
+            if ((!read.has_cold)
+                || (read.twins.len() | read.forget.len() | read.birth_discards.len()) == 0)
                 & (!do_zeros)
                 & (read.textures.len() == read.copies.len())
             {
@@ -8338,8 +8373,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.twin_forget(Some(&read.copies[at]));
             }
         }
-        let has_side_effects =
-            read.has_cold && (do_zeros | ((read.twins.len() | read.twin_aliases.len() | read.twin_uavs.len()) != 0));
+        let has_side_effects = read.has_cold
+            && (do_zeros
+                | !read.birth_discards.is_empty()
+                | ((read.twins.len() | read.twin_aliases.len() | read.twin_uavs.len()) != 0));
         let pure_global = ((read.buffers.len() | read.textures.len()) == 0) & (!has_side_effects);
         if has_side_effects {
             apply_side_effects_before(list, read, is_compute);

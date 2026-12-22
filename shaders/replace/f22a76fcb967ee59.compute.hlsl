@@ -4026,7 +4026,7 @@ void comp_main()
         uint _3634 = (_175 << 1u) + _175;
         uint slot_T5_160 = table_lists.Load<uint>(((_79 + 352u) >> 5u) << 2u);
         uint view_T5_160 = min(slot_T5_160, NULL_SLOT);
-        heap_RWBuffer_float4(view_T5_160)[_3634] = asfloat((((_3493 << 27u) | ((0u != _3506) ? 32768u : 0u)) | (uint((_3570 == 0.0f) ? 0.0f : _3571) << 16u)) | (32767u & ((_3492 & 4294901760u) | ((uint(asuint16(float16_t(asfloat(_3501)))) & 65535u) & 65535u)))).xxxx;
+        heap_RWBuffer_float4(view_T5_160)[_3634] = asfloat((((_3493 << 27u) | ((0u != _3506) ? 32768u : 0u)) | (uint((_3570 == 0.0f) ? 0.0f : _3571) << 16u)) | (32767u & ((_3492 & 4294901760u) | ((f32tof16(asfloat(_3501)) & 65535u) & 65535u)))).xxxx;
         heap_RWBuffer_float4(view_T5_160)[1u + _3634] = asfloat(((130048u & (_3504 << 10u)) | (_3497 << 17u)) | (1023u & _3496)).xxxx;
         heap_RWBuffer_float4(view_T5_160)[2u + _3634] = asfloat(((((((0u != _3505) ? 268435456u : 0u) | ((0u != _3502) ? 1073741824u : 0u)) | ((0u != _3507) ? 2147483648u : 0u)) | uint((_3510 == 0.0f) ? 0.0f : _3511)) | (268433408u & (_3500 << 11u))) | ((0u != _3499) ? 536870912u : 0u)).xxxx;
         uint slot_T5_180 = table_lists.Load<uint>(((_79 + 384u) >> 5u) << 2u);
