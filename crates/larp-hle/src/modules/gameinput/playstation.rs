@@ -81,7 +81,7 @@ impl Sony {
 pub(super) type Trigger = [u8; 11];
 
 /// The latest effect on each trigger. Zero mode means no active effect.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Triggers {
     pub left: Trigger,
     pub right: Trigger,
@@ -171,7 +171,9 @@ fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
         return Some(title_presets::LIGHTBAR_WHITE);
     }
     let hex = s.strip_prefix('#').unwrap_or(s);
-    if hex.len() != 6 {
+    // Validate ASCII hex before slicing by byte so a 6-byte UTF-8 string cannot
+    // panic on a char boundary and `from_str_radix` cannot accept a leading `+` (#2074).
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -338,6 +340,44 @@ pub(super) fn resolve_trigger_transition(sent: Triggers, wanted: Triggers) -> Tr
     Triggers {
         left: transition(sent.left, wanted.left),
         right: transition(sent.right, wanted.right),
+    }
+}
+
+/// A failed DualSense trigger release needs one retry even if the title stays
+/// idle. Per pad and per side; only fresh transitions can arm a retry (#4703).
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct ReleaseRetry {
+    left: bool,
+    right: bool,
+}
+
+#[cfg(any(windows, test))]
+impl ReleaseRetry {
+    fn pending(&self) -> bool {
+        self.left || self.right
+    }
+
+    fn needs_write(&self, output_changed: bool) -> bool {
+        output_changed || self.pending()
+    }
+
+    fn prepare(&mut self, fresh: Triggers) -> Triggers {
+        let pending = std::mem::take(self);
+        let merge = |effect: Trigger, retry| {
+            if retry && effect[0] == 0 { effect_off() } else { effect }
+        };
+        Triggers {
+            left: merge(fresh.left, pending.left),
+            right: merge(fresh.right, pending.right),
+        }
+    }
+
+    fn failed(&mut self, previous: Triggers, fresh: Triggers) {
+        let released =
+            |prev: Trigger, next: Trigger| prev[0] != 0 && prev[0] != 0x05 && next[0] == 0x05;
+        self.left = released(previous.left, fresh.left);
+        self.right = released(previous.right, fresh.right);
     }
 }
 
@@ -964,7 +1004,8 @@ pub(super) fn in_path(path: &str) -> Option<Sony> {
     let path = path.to_ascii_lowercase();
     let hex = |key: &str| -> Option<u16> {
         let at = path.find(key)? + key.len();
-        u16::from_str_radix(path.get(at..at + 4)?, 16).ok()
+        let digits = path.get(at..at + 4)?;
+        digits.bytes().all(|b| b.is_ascii_hexdigit()).then(|| u16::from_str_radix(digits, 16).ok()).flatten()
     };
     let vendor = hex("vid_").or_else(|| hex("vid&0002"))?;
     let product = hex("pid_").or_else(|| hex("pid&"))?;
@@ -1419,6 +1460,7 @@ mod host {
         let mut sent_lightbar: Option<[u8; 3]> = None;
         let mut sent_streaming = false;
         let mut write_failed = false;
+        let mut retry = super::ReleaseRetry::default();
         let why = 'pad: loop {
             if event.is_null() {
                 break 'pad "no event";
@@ -1428,14 +1470,13 @@ mod host {
             let audio_haptics =
                 kind == Sony::DualSense && !bluetooth && super::super::haptics::is_streaming();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent
+            let changed = wanted != sent
                 || wanted_triggers != sent_triggers
                 || need_lightbar
-                || audio_haptics != sent_streaming)
-                && reports.output > 0
-                && !wrote.is_null()
-            {
-                let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
+                || audio_haptics != sent_streaming;
+            if retry.needs_write(changed) && reports.output > 0 && !wrote.is_null() {
+                let fresh = resolve_trigger_transition(sent_triggers, wanted_triggers);
+                let outgoing_triggers = retry.prepare(fresh);
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
@@ -1446,18 +1487,25 @@ mod host {
                     lightbar,
                     audio_haptics,
                 );
-                if write(handle, wrote, &report) {
+                let ok = write(handle, wrote, &report);
+                if ok {
                     sent = wanted;
                     sent_triggers = wanted_triggers;
                     sent_lightbar = lightbar;
                     sent_streaming = audio_haptics;
-                } else if !write_failed {
-                    write_failed = true;
-                    tracing::info!(
-                        pad = kind.name(),
-                        bluetooth,
-                        "a PlayStation pad rumble report did not go out"
-                    );
+                } else {
+                    if kind == Sony::DualSense {
+                        retry.failed(sent_triggers, fresh);
+                    }
+                    sent_triggers = wanted_triggers;
+                    if !write_failed {
+                        write_failed = true;
+                        tracing::info!(
+                            pad = kind.name(),
+                            bluetooth,
+                            "a PlayStation pad rumble report did not go out"
+                        );
+                    }
                 }
             }
             // SAFETY: plain data; only the event is set.
@@ -2319,5 +2367,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lightbar_color_parser_rejects_malformed_utf8_and_signed_hex() {
+        for raw in [
+            "a\u{20ac}bc", "#ab\u{20ac}d", "\u{e9}\u{e9}\u{e9}", "#+f+f+f", "ff00+1",
+            "#ff00zz", "", "#", "abcde", "abcdef0", "##123456",
+        ] {
+            assert_eq!(parse_lightbar_color(raw), None, "{raw:?}");
+        }
+        assert_eq!(parse_lightbar_color(" 0afF01 "), Some([0x0A, 0xFF, 0x01]));
+    }
+
+    #[test]
+    fn failed_trigger_release_retries_once_and_preserves_other_side() {
+        let mut retry = super::ReleaseRetry::default();
+        let active = Triggers { left: [0x21; 11], right: [0x26; 11] };
+        let wanted = Triggers { left: [0; 11], ..active };
+        let fresh = resolve_trigger_transition(active, wanted);
+        assert_eq!(retry.prepare(fresh).left, effect_off());
+        assert!(!retry.pending());
+        retry.failed(active, fresh);
+        assert!(retry.needs_write(false));
+        let unchanged = resolve_trigger_transition(wanted, wanted);
+        let resent = retry.prepare(unchanged);
+        assert_eq!(resent.left, effect_off());
+        assert_eq!(resent.right, active.right);
+        retry.failed(wanted, unchanged);
+        assert!(!retry.needs_write(false));
+        // Explicit new effect beats a pending release retry.
+        retry.failed(active, resolve_trigger_transition(active, Triggers::default()));
+        assert_eq!(retry.prepare(active), active);
+        assert!(!retry.pending());
     }
 }

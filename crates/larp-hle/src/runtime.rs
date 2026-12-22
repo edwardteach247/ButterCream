@@ -206,6 +206,9 @@ impl Title {
                 .strip_prefix("0x")
                 .or_else(|| digits.strip_prefix("0X"))
                 .unwrap_or(&digits);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
             u32::from_str_radix(digits, 16).ok()
         });
         let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
@@ -418,6 +421,10 @@ mod title_manifest_tests {
         assert_eq!(Title::from_manifest("<Game><TitleId>0X00001234</TitleId></Game>").id, 0x1234);
         assert_eq!(Title::from_manifest("<Game><TitleId>00001234</TitleId></Game>").id, 0x1234);
         assert_eq!(Title::from_manifest("<Game><TitleId>not hex</TitleId></Game>").id, 0);
+        // `from_str_radix` accepts a leading sign; a title id has none (#2078).
+        assert_eq!(Title::from_manifest("<Game><TitleId>+1F</TitleId></Game>").id, 0);
+        assert_eq!(Title::from_manifest("<Game><TitleId>0x+1F</TitleId></Game>").id, 0);
+        assert_eq!(Title::from_manifest("<Game><TitleId>+</TitleId></Game>").id, 0);
     }
 
     #[test]

@@ -201,16 +201,27 @@ mod imp {
     }
 
     pub(super) fn action(message: u32, wp: usize) -> Action {
+        action_with_keep_active(message, wp, crate::modules::lifecycle::keep_active())
+    }
+
+    fn action_with_keep_active(message: u32, wp: usize, keep_active: bool) -> Action {
         match message {
             REFRESH if wp == COOKIE => Action::Check,
             WM_SETFOCUS => Action::Check,
             WM_IME_SETCONTEXT if wp != 0 => Action::Later,
             WM_IME_NOTIFY if wp == IMN_SETOPENSTATUS => Action::Later,
             WM_INPUTLANGCHANGE => Action::Later,
-            WM_ACTIVATE if (wp & 0xFFFF) == WA_INACTIVE as usize => Action::Release,
-            WM_ACTIVATEAPP if wp == 0 => Action::Release,
+            WM_ACTIVATE if (wp & 0xFFFF) == WA_INACTIVE as usize => {
+                if keep_active { Action::Ignore } else { Action::Release }
+            }
+            WM_ACTIVATEAPP if wp == 0 => {
+                if keep_active { Action::Ignore } else { Action::Release }
+            }
             WM_ACTIVATE | WM_ACTIVATEAPP => Action::Later,
-            WM_KILLFOCUS | WM_CLOSE | WM_DESTROY | WM_NCDESTROY => Action::Release,
+            WM_KILLFOCUS => {
+                if keep_active { Action::Ignore } else { Action::Release }
+            }
+            WM_CLOSE | WM_DESTROY | WM_NCDESTROY => Action::Release,
             WM_SYSCOMMAND if (wp & 0xFFF0) == SC_CLOSE as usize => Action::Release,
             _ => Action::Ignore,
         }
@@ -343,6 +354,13 @@ mod imp {
             assert_eq!(action(WM_NCDESTROY, 0), Action::Release);
             assert_eq!(action(WM_CLOSE, 0), Action::Release);
             assert_eq!(action(WM_SYSCOMMAND, SC_CLOSE as usize), Action::Release);
+            // With `LARP_KEEP_ACTIVE=1`, focus-loss does not release english input,
+            // while close/destroy still do (`62-linkoarts 95b9c6ef0`).
+            assert_eq!(action_with_keep_active(WM_ACTIVATE, WA_INACTIVE as usize, true), Action::Ignore);
+            assert_eq!(action_with_keep_active(WM_ACTIVATEAPP, 0, true), Action::Ignore);
+            assert_eq!(action_with_keep_active(WM_KILLFOCUS, 0, true), Action::Ignore);
+            assert_eq!(action_with_keep_active(WM_CLOSE, 0, true), Action::Release);
+            assert_eq!(action_with_keep_active(WM_DESTROY, 0, true), Action::Release);
         }
     }
 }

@@ -859,6 +859,15 @@ impl Drop for MmcssGuard {
 #[must_use]
 struct MmcssGuard;
 
+/// A failed Pro Audio registration can cause crackling on busy hosts (#3208).
+fn mmcss_failure_hint(requested: bool, registered: bool) -> Option<&'static str> {
+    (requested && !registered).then_some(concat!(
+        "MMCSS registration failed; audio may crackle on CPU-bound systems. ",
+        "On Windows, check the Multimedia Class Scheduler service (Get-Service MMCSS) ",
+        "and repair it if stopped/broken.",
+    ))
+}
+
 #[cfg(windows)]
 fn raise_for_audio(mode: AudioPriority) -> (&'static str, Option<MmcssGuard>) {
     use windows_sys::Win32::System::Threading::{
@@ -893,6 +902,9 @@ fn raise_for_audio(mode: AudioPriority) -> (&'static str, Option<MmcssGuard>) {
                 (false, true) => "time critical (MMCSS refused)",
                 (false, false) => "normal (raising refused)",
             };
+            if let Some(hint) = mmcss_failure_hint(true, guard.is_some()) {
+                tracing::warn!("audio thread priority: {hint}");
+            }
             (label, guard)
         }
     }
@@ -3629,6 +3641,13 @@ mod tests {
         });
         assert!(slot1.voice.lock().unwrap().is_some());
         xma.disable_as(1, false);
+    }
+
+    #[test]
+    fn mmcss_failure_hint_only_when_registration_failed() {
+        assert!(mmcss_failure_hint(true, false).is_some_and(|h| h.contains("Get-Service MMCSS")));
+        assert!(mmcss_failure_hint(true, true).is_none());
+        assert!(mmcss_failure_hint(false, false).is_none());
     }
 }
 

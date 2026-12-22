@@ -4698,6 +4698,32 @@ fn low_ram() -> bool {
     LOW.load(Ordering::Acquire)
 }
 
+/// Releases optional queued store copies and lock-free zlib RAM cache shards
+/// before retrying a failed allocation (`20-tequila 5f62b8b`).
+#[cold]
+fn release_caches() {
+    let _ = store::release_queued();
+    let _ = try_release_zlib_cache_on_oom();
+}
+
+fn try_reserve_recovering(
+    buf: &mut Vec<u8>,
+    len: usize,
+    mut reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), std::collections::TryReserveError>,
+    release: impl FnOnce(),
+) -> Result<(), HRESULT> {
+    if reserve(buf, len).is_ok() {
+        return Ok(());
+    }
+    release();
+    reserve(buf, len).map_err(|_| E_OUTOFMEMORY)
+}
+
+fn maybe_release_pending_flag(flag: &AtomicBool) -> bool {
+    // Relaxed load avoids bouncing the shared cache line with an AcqRel swap on
+    // every worker batch iteration when no release has been requested.
+    flag.load(Ordering::Relaxed) && flag.swap(false, Ordering::AcqRel)
+}
 /// Signals DStorage workers to drop `ZlibRamCache` off the present thread (`W14A-17`).
 pub fn request_zlib_cache_release() {
     zlib_ram_cache().release_pending.store(true, Ordering::Release);
@@ -4922,7 +4948,7 @@ impl ZlibRamCache {
     }
 
     fn maybe_release_off_present(&self) {
-        let pending = self.release_pending.swap(false, Ordering::AcqRel);
+        let pending = maybe_release_pending_flag(&self.release_pending);
         if (pending || low_ram()) && self.cached_bytes.load(Ordering::Relaxed) > 0 {
             let freed = self.clear();
             if freed > 0 {
@@ -5022,7 +5048,7 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 
 fn alloc_zeroed(size: usize) -> Result<Vec<u8>, HRESULT> {
     let mut buf = Vec::new();
-    buf.try_reserve_exact(size).map_err(|_| E_OUTOFMEMORY)?;
+    try_reserve_recovering(&mut buf, size, Vec::try_reserve_exact, release_caches)?;
     buf.resize(size, 0);
     Ok(buf)
 }
@@ -5125,7 +5151,7 @@ fn has_valid_zlib_header(source: &[u8]) -> bool {
 /// [`inflate_into`] for raw-deflate or missing-Adler-32 streams).
 fn inflate_owned(source: &[u8], size: usize) -> Result<Vec<u8>, HRESULT> {
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size).map_err(|_| E_OUTOFMEMORY)?;
+    try_reserve_recovering(&mut bytes, size, Vec::try_reserve_exact, release_caches)?;
     if size != 0 && use_libdeflate() {
         let valid_hdr = has_valid_zlib_header(source);
         let decoded = LIBDEFLATE.with_borrow_mut(|slot| {
@@ -5294,7 +5320,14 @@ fn read_source<'a>(request: &Request, slot: &'a mut reuse::Slot<'_>) -> Result<r
         return Ok(reuse::Source::Title(bytes));
     }
     check_file_range(request)?;
-    let mut bytes = slot.try_get(size).map_err(|()| E_OUTOFMEMORY)?;
+    let mut bytes = if let Some(kept) = slot.try_get_kept(size) {
+        reuse::Buf::Kept(kept)
+    } else {
+        let mut fresh = Vec::new();
+        try_reserve_recovering(&mut fresh, size, Vec::try_reserve_exact, release_caches)?;
+        fresh.resize(size, 0);
+        reuse::Buf::Fresh(fresh)
+    };
     read_into(request, &mut bytes)?;
     Ok(reuse::Source::Read(bytes))
 }
@@ -6531,6 +6564,31 @@ mod queue_tests {
         assert_eq!(checked_read_offset(u64::MAX, 1), Err(E_INVALIDARG));
         assert_eq!(alloc_zeroed(usize::MAX), Err(E_OUTOFMEMORY));
         assert!(reuse::Slot::fresh().try_get(usize::MAX).is_err());
+
+        // `20-tequila 5f62b8b`: OOM reservation reclaims optional caches once and retries.
+        for succeed in [true, false] {
+            let mut buf = Vec::new();
+            let mut attempts = 0usize;
+            let mut releases = 0usize;
+            let res = try_reserve_recovering(
+                &mut buf,
+                64,
+                |v, n| {
+                    attempts += 1;
+                    v.try_reserve_exact(if succeed && attempts == 2 { n } else { usize::MAX })
+                },
+                || releases += 1,
+            );
+            assert_eq!(res.is_ok(), succeed);
+            assert_eq!((attempts, releases), (2, 1));
+        }
+
+        // Idle fast-path does not swap/clear unless a release is signalled.
+        let flag = AtomicBool::new(false);
+        assert!(!maybe_release_pending_flag(&flag));
+        flag.store(true, Ordering::Release);
+        assert!(maybe_release_pending_flag(&flag));
+        assert!(!maybe_release_pending_flag(&flag));
     }
 
     #[test]
