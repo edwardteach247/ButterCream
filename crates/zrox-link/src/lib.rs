@@ -2,7 +2,7 @@
 // Derived from Z-ROX (`zrox-patch` and `zrox-layout`) by KLVS and Z-ROX.
 // See `NOTICE-ZROX.md` at the repository root.
 
-//! In-process `.zrox` section linker for ButterCreme.
+//! In-process `.zrox` section linker for ButterCream.
 //!
 //! Validates the target Xbox executable against [`layout::game::SUPPORTED`]
 //! (headers, every signature byte site, vtable slot, and optional import slot),

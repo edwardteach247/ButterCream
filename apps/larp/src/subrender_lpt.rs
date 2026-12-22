@@ -1,6 +1,6 @@
 //! LarpCeption Waves 1–7 RAGE 9 subrender phase splitting, dynamic ready-aware
 //! pop promotion, and critical-path priority boosting (`15-larpception`,
-//! GPL-3.0-or-later), cleanly integrated with ButterCreme's `subrender.rs` and
+//! GPL-3.0-or-later), cleanly integrated with ButterCream's `subrender.rs` and
 //! `subrender_order.rs` (`REACH = 60` + `MOST_RESERVE = 1<<20`).
 //!
 //! Features (all default ON on the byte-verified retail build):

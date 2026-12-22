@@ -8,7 +8,7 @@
 //! done, sleeping job workers are woken for the work queued in their pools
 //! instead of leaving that work to the workers the title happened to signal.
 //!
-//! Ported from Gimzzy larp v4.0.4 (`joinwake.rs`) with ButterCreme hardening:
+//! Ported from Gimzzy larp v4.0.4 (`joinwake.rs`) with ButterCream hardening:
 //! - Uses a direct `larp_loader::detour` Win64 wrapper with a 2-instruction
 //!   naked trampoline on `TaskGraph_WaitAndReset` (`0x145098940`) so `CALL`/`RET`
 //!   stay balanced (zero RSB poisoning) while preserving exact caller return

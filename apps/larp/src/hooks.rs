@@ -2015,7 +2015,7 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 }
 
 // `LARP_FRAME_AHEAD` (`larp_gpu::queue::ahead`, exported via `larp_hle::ahead`):
-// render thread's frame-end wait, using ButterCreme's YMM-safe `callhook` / `call_site`.
+// render thread's frame-end wait, using ButterCream's YMM-safe `callhook` / `call_site`.
 const AHEAD_LOOP: usize = 0x0247_4799;
 const AHEAD_LOOP_BYTES: [u8; 22] = [
     0x89, 0xf8, 0x83, 0xe0, 0x01, 0x48, 0x8b, 0x0c, 0xc3, 0x48, 0x83, 0xf9, 0xff, 0x74, 0x07, 0xb2, 0x01, 0xe8, 0xa1,

@@ -3,7 +3,7 @@
 //! [`super::fast::Pool`] so chunk packing runs in parallel across workers.
 //!
 //! Ported from `larp-dilih` (`bc7_fast.rs`) / `LarpCeption` (`9b9beb9`) /
-//! `larp-xmem-gfx1031`, with three ButterCreme-FullNative fixes:
+//! `larp-xmem-gfx1031`, with three ButterCream fixes:
 //! - Mode 0 partition mask uses 4 bits (`ctrl >> 8 & 15`) for both the header
 //!   and `ANCHOR3A`/`ANCHOR3B` lookups (matching `bcpack.rs` bit-for-bit).
 //! - Channel rotation uses `rotation(ctrl)` (modes 4 & 5 only), fixing an

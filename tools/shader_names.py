@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Adapted from LarpCity Neo `tools/shader_names.py` (commit 9f82d93, #430), GPL-3.0-or-later.
-"""Name ButterCreme / larp shader keys using your own game archive.
+"""Name ButterCream / larp shader keys using your own game archive.
 
 Usage:
   shader_names.py build GAME_DIR_OR_RPF -o names.tsv

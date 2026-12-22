@@ -15,7 +15,7 @@
 //! `PC_NO_OFFSET_BOUND`, and `PC_JOIN_READS` rules are intentionally NEVER implemented.
 //!
 //! Ported from `70-fidelity` (`8b7e6c5`) / Bandaid (`dasidk/bandaid`, `c42c70b` / `c885f91`),
-//! exact rules only, extended to match ButterCreme's `dx.op.binaryWithTwoOuts.i32(42, ...)`
+//! exact rules only, extended to match ButterCream's `dx.op.binaryWithTwoOuts.i32(42, ...)`
 //! `mul_hi` lowering as well as the 64-bit `trunc(lshr(mul(zext, zext), 32))` form.
 
 use super::*;
@@ -331,7 +331,7 @@ impl Module {
         }
     }
 
-    /// Matches unsigned 32x32 high half in either ButterCreme's native
+    /// Matches unsigned 32x32 high half in either ButterCream's native
     /// `extract(dx.op.binaryWithTwoOuts.i32(42, a, b), 0)` form or the 64-bit
     /// `trunc(lshr(mul(zext a, zext b), 32))` form.
     fn rv_umulh(&self, v: V) -> Option<(V, V)> {

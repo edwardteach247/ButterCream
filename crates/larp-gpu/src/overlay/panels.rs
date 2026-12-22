@@ -29,10 +29,10 @@ static OPACITY: AtomicU8 = AtomicU8::new(u8::MAX);
 /// The background's colour, an index into [`COLOURS`] (`u8::MAX` unread).
 static COLOUR: AtomicU8 = AtomicU8::new(u8::MAX);
 
-/// The background's colours by their keys in the menu's file, ButterCreme first (the default); each at
+/// The background's colours by their keys in the menu's file, ButterCream first (the default); each at
 /// its corners (top left, top right, bottom left, bottom right): a little lighter at the top right.
 pub const COLOURS: [(&str, [[f32; 3]; 4]); 11] = [
-    ("buttercreme", [[22.0, 16.0, 14.0], [44.0, 32.0, 26.0], [16.0, 12.0, 10.0], [32.0, 22.0, 19.0]]),
+    ("buttercream", [[22.0, 16.0, 14.0], [44.0, 32.0, 26.0], [16.0, 12.0, 10.0], [32.0, 22.0, 19.0]]),
     ("black", [[0.0, 0.0, 0.0], [22.0, 22.0, 26.0], [0.0, 0.0, 0.0], [8.0, 8.0, 10.0]]),
     ("plum", [[90.0, 46.0, 99.0], [146.0, 77.0, 138.0], [69.0, 36.0, 86.0], [91.0, 37.0, 101.0]]),
     ("graphite", [[38.0, 40.0, 44.0], [62.0, 65.0, 70.0], [30.0, 32.0, 35.0], [44.0, 46.0, 50.0]]),
@@ -189,7 +189,7 @@ impl When {
         }
     }
 
-    /// Strict ButterCreme palette styling; gold (`accent`) badges always use
+    /// Strict ButterCream palette styling; gold (`accent`) badges always use
     /// `accent_fg` (`#1A110C` dark espresso ink, never white text on gold).
     pub const fn colors(self, p: &OverlayPalette) -> BadgeColors {
         match self {
@@ -266,7 +266,7 @@ impl UndoToast {
         BadgeColors { bg: p.bg_elevated, fg: p.fg, border: p.accent_2 }
     }
 
-    /// Action pill colours (`Undo` button: buttercreme gold fill with dark espresso ink).
+    /// Action pill colours (`Undo` button: buttercream gold fill with dark espresso ink).
     pub const fn action_colors(p: &OverlayPalette) -> BadgeColors {
         BadgeColors { bg: p.accent, fg: p.accent_fg, border: p.accent }
     }
@@ -358,7 +358,7 @@ pub fn detect_conflicts(
     out
 }
 
-/// Banner model and ButterCreme-styled colours for an active settings conflict.
+/// Banner model and ButterCream-styled colours for an active settings conflict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConflictBanner {
     pub kind: ConflictKind,
@@ -382,12 +382,12 @@ impl ConflictBanner {
         BadgeColors { bg: p.surface_hover, fg: p.fg, border: p.danger }
     }
 
-    /// Fix action button colours (buttercreme gold fill with dark espresso ink).
+    /// Fix action button colours (buttercream gold fill with dark espresso ink).
     pub const fn fix_button_colors(p: &OverlayPalette) -> BadgeColors {
         BadgeColors { bg: p.accent, fg: p.accent_fg, border: p.accent }
     }
 
-    /// Renders this conflict banner as a `Panel` using active ButterCreme tokens.
+    /// Renders this conflict banner as a `Panel` using active ButterCream tokens.
     pub fn to_panel(&self) -> super::Panel {
         use super::{Band, Panel, Row, Span, Tone};
         let p = super::palette();
@@ -416,7 +416,7 @@ impl ConflictBanner {
 }
 
 /// Checks for active settings conflicts and, if any exist, displays the first
-/// conflict banner at the top of the overlay for 6 s using ButterCreme tokens
+/// conflict banner at the top of the overlay for 6 s using ButterCream tokens
 /// (`W11E+-1-wire`). Returns the displayed conflict kind, if any.
 pub fn show_first_conflict_banner(
     ray_reconstruction: bool,
@@ -441,15 +441,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn when_badges_and_conflict_buttons_use_buttercreme_palette_and_dark_ink_on_gold() {
-        let p = OverlayPalette::BUTTERCREME;
+    fn when_badges_and_conflict_buttons_use_buttercream_palette_and_dark_ink_on_gold() {
+        let p = OverlayPalette::BUTTERCREAM;
         assert_eq!(p.accent, [0xF4, 0xC9, 0x7A]);
         assert_eq!(p.accent_fg, [0x1A, 0x11, 0x0C]);
         assert_eq!(When::Now.badge(), "Live");
         assert_eq!(When::Reset.badge(), "Next reset");
         assert_eq!(When::Start.badge(), "Restart");
 
-        // Never white/cream text on Whipped Buttercreme Gold.
+        // Never white/cream text on Whipped ButterCream Gold.
         let reset = When::Reset.colors(&p);
         assert_eq!(reset.bg, [0xF4, 0xC9, 0x7A]);
         assert_eq!(reset.fg, [0x1A, 0x11, 0x0C]);

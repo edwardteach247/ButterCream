@@ -3,7 +3,7 @@ setlocal EnableExtensions
 set "ROOT=%~dp0"
 
 echo ===========================================================================
-echo  ButterCreme Performance & Stutter Trace Collector (Tester Edition)
+echo  ButterCream Performance & Stutter Trace Collector (Tester Edition)
 echo ===========================================================================
 echo  Zero extra installs required. Works on NVIDIA, AMD, and Intel GPUs.
 echo.

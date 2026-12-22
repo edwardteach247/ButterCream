@@ -1,4 +1,4 @@
-# ButterCreme Full Tour + Vice City Chaos & Explosion Stress Test (`Tour-Explosion`, 5 Scenes, ~2.5 min)
+# ButterCream Full Tour + Vice City Chaos & Explosion Stress Test (`Tour-Explosion`, 5 Scenes, ~2.5 min)
 # Built on KLVS and Z-ROX (GPL-3.0-or-later; see NOTICE-ZROX.md).
 # Replaces the plain tour across Tier 1, Tier 2, and Tier 3:
 #   1. Keys clear noon baseline (coastal foliage / water / GI reference)

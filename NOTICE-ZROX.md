@@ -1,6 +1,6 @@
 # Z-ROX Attribution Notice
 
-ButterCreme's in-process `.zrox` linker (`crates/zrox-link/`), benchmark director (`tools/zrox-bench/`),
+ButterCream's in-process `.zrox` linker (`crates/zrox-link/`), benchmark director (`tools/zrox-bench/`),
 and opt-in Z-ROX loader (`apps/larp/src/zrox_load.rs`) reuse code, game layout tables, addresses,
 and linking methods from **Z-ROX**, created by **KLVS and the Z-ROX contributors**.
 

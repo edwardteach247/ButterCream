@@ -307,8 +307,8 @@ fn install_cam_glide_hook(base: usize) {
 #[cfg(not(windows))]
 fn install_cam_glide_hook(_base: usize) {}
 
-/// ButterCreme-safe embedded `zrox.toml` for `LARP_ZROX=1` trainer mode:
-/// disables hotkeys that collide with ButterCreme (`F7` First Person,
+/// ButterCream-safe embedded `zrox.toml` for `LARP_ZROX=1` trainer mode:
+/// disables hotkeys that collide with ButterCream (`F7` First Person,
 /// `F9` Perf Overlay, `F10` Settings Menu, `F11` Profiler Capture).
 const SAFE_TRAINER_CONFIG: &str = r#"[zrox]
 log_file = true
@@ -534,7 +534,7 @@ pub fn reserve_near(_image_base: usize, _size_of_image: u32, _reserve_bytes: usi
 }
 
 /// Pre-seeds `sw.game_priority = 0` in the trainer store file (only if absent)
-/// so Z-ROX trainer does not fight ButterCreme's thread/process priority policy.
+/// so Z-ROX trainer does not fight ButterCream's thread/process priority policy.
 fn preseed_trainer_store(title_dir: &Path) {
     let candidates = [
         title_dir.join("mods").join("zrox-trainer").join("store.txt"),

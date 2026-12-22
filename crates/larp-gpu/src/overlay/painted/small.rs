@@ -129,7 +129,7 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         out.fill_rect((sx * k).round() as i32, sep_margin, sep_w, sep_h, O_LABEL, 0.28);
     }
 
-    // Crisp 1px warm-oat dark-glass outline + 2px vertical ButterCreme Gold -> Berry Rose left accent bar.
+    // Crisp 1px warm-oat dark-glass outline + 2px vertical ButterCream Gold -> Berry Rose left accent bar.
     let border = (1.0 * k).round().max(1.0) as i32;
     let accent = (2.0 * k).round().max(2.0) as i32;
     out.fill_rect(0, 0, w as i32, border, O_LABEL, 0.22);

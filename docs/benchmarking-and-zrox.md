@@ -1,12 +1,12 @@
 # Deterministic Benchmarking & Opt-In Z-ROX Integration
 
-> **Attribution (GPL-3.0 Section 7(b)):** ButterCreme's in-process `.zrox` linker (`crates/zrox-link/`),
+> **Attribution (GPL-3.0 Section 7(b)):** ButterCream's in-process `.zrox` linker (`crates/zrox-link/`),
 > benchmark director (`tools/zrox-bench/`), and opt-in trainer loader (`apps/larp/src/zrox_load.rs`)
 > are built on **KLVS and Z-ROX** (`GPL-3.0-or-later`). See [NOTICE-ZROX.md](../NOTICE-ZROX.md).
 
 ## Overview
 
-ButterCreme ships a **pure-Rust, zero-default-overhead in-process `.zrox` linker** that enables
+ButterCream ships a **pure-Rust, zero-default-overhead in-process `.zrox` linker** that enables
 deterministic multi-scene benchmarking (`zrox_bench.dll`) and optional opt-in free-roam trainer
 loading (`LARP_ZROX=1`) with **zero impact when disabled**:
 
@@ -44,12 +44,12 @@ Pipe-delimited plain text (parsed allocation-free in `no_std`):
 ## Opt-In Z-ROX Trainer (`LARP_ZROX=1`)
 
 Place a user-supplied `zrox_trainer.dll` in `target\release\zrox\` (or set `LARP_ZROX_DLL=<path>`) and
-launch `Play-ButterCreme-ZROX.cmd`. ButterCreme automatically:
+launch `Play-ButterCreme-ZROX.cmd`. ButterCream automatically:
 - Maps `menu_share` (`0x5A52_4F58_0000`, implicitly enabling `LARP_TRAINER=1`).
-- Embeds a ButterCreme-safe `zrox.toml` keeping `F7` (First Person), `F9` (Perf Overlay), and `F10`
+- Embeds a ButterCream-safe `zrox.toml` keeping `F7` (First Person), `F9` (Perf Overlay), and `F10`
   (Settings Menu) unbound in Z-ROX.
-- Pre-seeds `sw.game_priority = 0` when no trainer store file exists so ButterCreme retains priority control.
+- Pre-seeds `sw.game_priority = 0` when no trainer store file exists so ButterCream retains priority control.
 - Tags crash logs with `zrox_mode=trainer`.
 
-> **Tip:** Close ButterCreme's `F10` menu before opening Z-ROX's `F4` menu (and vice versa) so mouse capture
+> **Tip:** Close ButterCream's `F10` menu before opening Z-ROX's `F4` menu (and vice versa) so mouse capture
 > does not compete between menus.

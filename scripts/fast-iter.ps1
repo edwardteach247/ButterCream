@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Tier 1 Fast Iteration Runner for ButterCreme-FullNative (~3-4 min per edit).
+    Tier 1 Fast Iteration Runner for ButterCream (~3-4 min per edit).
     Runs targeted crate unit tests, fast non-LTO incremental build (`fast-rel` and/or `diag-fast`),
     and the full `Tour-Explosion` stress test (`explosion.txt`: Keys + Vice City Z-ROX car-spawn
     & explosion chaos + rain/night neon glide + Brickell glide + panorama) on the affected regime
@@ -37,7 +37,7 @@ param(
     [switch]$SkipTests,
     [switch]$SkipBuild,
     [string]$CacheDir = "",
-    [string]$OutRoot = "<WORKSPACE>\runs\buttercreme-fast-iter",
+    [string]$OutRoot = "<WORKSPACE>\runs\buttercream-fast-iter",
     [hashtable]$ExtraEnv = @{}
 )
 
@@ -114,7 +114,7 @@ try {
     if ($buildDiagFast) { $profList += "diag-fast" }
 
     Write-Host "======================================================================" -ForegroundColor Cyan
-    Write-Host ("  ButterCreme Tier 1 Fast Iteration  |  Mode=$Mode  Tour=$Tour") -ForegroundColor Cyan
+    Write-Host ("  ButterCream Tier 1 Fast Iteration  |  Mode=$Mode  Tour=$Tour") -ForegroundColor Cyan
     Write-Host ("  Profiles: $($profList -join ', ')  (no LTO, no PGO, incremental=true)") -ForegroundColor Gray
     Write-Host "======================================================================" -ForegroundColor Cyan
 

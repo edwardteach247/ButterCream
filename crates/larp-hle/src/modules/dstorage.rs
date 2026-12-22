@@ -3203,7 +3203,7 @@ impl Lanes {
     /// Starts the next read: prefers non-overlapping Express UI/minimap reads
     /// within the lane scan window (backed by [`EXPRESS_STAGING_RESERVE`]),
     /// otherwise selects the class with the least virtual time, from its oldest
-    /// batch (`oldest`) or least-bytes lane (`fair`), preserving ButterCreme's
+    /// batch (`oldest`) or least-bytes lane (`fair`), preserving ButterCream's
     /// split-lane `fast_only` isolation and bounded `MAX_HOL_BYPASS` when the
     /// winning read temporarily exceeds remaining staging space.
     fn start(&mut self, fast_only: bool) -> Option<Job> {

@@ -52,7 +52,7 @@ pub struct BoltOptions<'a> {
     /// Maximum packed `.texthot` size in bytes (default: 6 MiB = `6 << 20`;
     /// clamped internally to `MAX_HOT_BUDGET_BYTES` and available `rel32`/PE bounds).
     pub budget_bytes: usize,
-    /// Optional ButterCreme repository root scanned to auto-pin every RVA touched by hooks.
+    /// Optional ButterCream repository root scanned to auto-pin every RVA touched by hooks.
     pub scan_src: Option<&'a Path>,
     /// Optional explicit extra RVAs to keep pinned in place.
     pub extra_pinned: Vec<u32>,

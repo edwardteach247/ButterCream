@@ -1,4 +1,4 @@
-# ButterCreme Vice City Streaming & Dense Urban Tour (3 Moving City Scenes, ~75s in-world)
+# ButterCream Vice City Streaming & Dense Urban Tour (3 Moving City Scenes, ~75s in-world)
 # Built on KLVS and Z-ROX (GPL-3.0-or-later; see NOTICE-ZROX.md).
 # Live-scouted & visually verified Vice City districts (Downtown Metromover, Vice Beach, Brickell/South VC).
 # Uses `glide:dx,dy,dz` to move camera + player + streaming focus ~2.6 km across Vice City, triggering

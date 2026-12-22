@@ -41,8 +41,8 @@ pub fn run(
     larp_hle::modules::lifecycle::register_pgo_warm_reset();
     // Hold virtual-address room under 4 GiB before driver DLLs/caches map there (LARP_LOW_ROOM_MB).
     larp_hle::modules::xmem::low_room::hold();
-    println!("ButterCreme    a performance fork of larp (by EdwardTeach, build {})", env!("BC_BUILD_ID"));
-    tracing::info!(build_id = env!("BC_BUILD_ID"), "ButterCreme: a performance fork of larp");
+    println!("ButterCream    a performance fork of larp (by EdwardTeach, build {})", env!("BC_BUILD_ID"));
+    tracing::info!(build_id = env!("BC_BUILD_ID"), "ButterCream: a performance fork of larp");
     // Wire live texture-override C ABI (`W9E-2`) and bug-bundle diagnostics (`W9E+-1`).
     crate::texture_api::install();
     larp_hle::bug_bundle::set_commit(env!("BC_BUILD_ID"));
@@ -1180,7 +1180,7 @@ pub fn menu_choices(
             _ => None,
         }),
         ("panel_color", "LARP_PANEL_COLOR", |v| match v {
-            "buttercreme" => Some("buttercreme"),
+            "buttercream" => Some("buttercream"),
             "black" => Some("black"),
             "plum" => Some("plum"),
             "graphite" => Some("graphite"),
@@ -1194,7 +1194,7 @@ pub fn menu_choices(
             _ => None,
         }),
         ("overlay_theme", "LARP_OVERLAY_THEME", |v| match v {
-            "buttercreme" => Some("buttercreme"),
+            "buttercream" => Some("buttercream"),
             "velvet" => Some("velvet"),
             "midnight" => Some("midnight"),
             "obsidian" => Some("obsidian"),

@@ -1,5 +1,5 @@
 //! Automatic background pruning for stale shader and pipeline cache files
-//! (`14-minixs`, GPL-3.0-or-later, adapted for ButterCreme's `-sdk<N>` blob dirs).
+//! (`14-minixs`, GPL-3.0-or-later, adapted for ButterCream's `-sdk<N>` blob dirs).
 //!
 //! Keeps cache directories bounded across builds and GPU driver updates without
 //! touching `used-pipelines.txt`, `quad-pipelines.txt`, `created-*.bin`, or any

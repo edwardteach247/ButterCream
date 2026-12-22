@@ -113,7 +113,7 @@ pub fn set_viper_compat(active: bool) {
 
 /// Returns whether surgical VIper Framework compatibility is active:
 /// - Explicit `LARP_VIPER_COMPAT=0|off|false|no` always disables it (e.g. for future
-///   upstream VIper releases that natively accept ButterCreme's inline TLS & large pages).
+///   upstream VIper releases that natively accept ButterCream's inline TLS & large pages).
 /// - Explicit `LARP_VIPER_COMPAT=1|on|true|yes` forces it on (for A/B measurement).
 /// - Otherwise returns `true` iff `viper_asi.dll` was actually loaded (`0%` default cost).
 pub fn viper_compat_active() -> bool {

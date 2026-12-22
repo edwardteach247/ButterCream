@@ -645,7 +645,7 @@ fn pool_written(state: impl Fn() -> Option<u64>, most: std::time::Duration) -> O
 
 /// Known benign title `int3` assertion sites whose `int3; jmp short` (`0xcc 0xeb`)
 /// sequence recovers cleanly when stepped over (`09-darner` `ab62c477`).
-/// ButterCreme names the prepared image `larp-image-<hash16>.dll`.
+/// ButterCream names the prepared image `larp-image-<hash16>.dll`.
 const BENIGN_ASSERTS: &[(&str, &str)] = &[
     ("larp-image-b99f876b74d4a77f", "+0x2279daa"),
 ];

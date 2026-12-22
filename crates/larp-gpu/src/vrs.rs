@@ -6,7 +6,7 @@
 //! `D3D12_SHADING_RATE_COMBINER` encodings as PC D3D12, and a screen-space rate
 //! image authored for 8x8 pixel tiles:
 //! - On AMD (`tile_size == 8`), Tier 2 screen-space rate images bind 1:1 with
-//!   zero extra passes (same default-on behavior ButterCreme already uses).
+//!   zero extra passes (same default-on behavior ButterCream already uses).
 //! - On NVIDIA (`tile_size == 16`), a tiny `cs_5_1` pass conservatively
 //!   downsamples each `2x2` block of console 8x8 tiles into one 16x16 host tile
 //!   (keeping the finest rate per axis so no detail is shaded coarser than the

@@ -4,10 +4,10 @@ This document records the 15 `Page::Unread` (no runtime reader) settings and the
 15 `FORMER_LEVELS` level-equivalence mappings identified by the static trace of
 build `1.0.2.1` (`game_scarlett_master.exe`) in
 `13-larp-rt` (`github.com/zeldapkmn/larp-RT`, commit `f42667c1`, GPL-3.0-or-later,
-tracked as `W8E-1`), compared against ButterCreme's current
+tracked as `W8E-1`), compared against ButterCream's current
 `crates/larp-game/src/settings.rs` and `crates/larp-hle/src/settings.rs`.
 
-## Current Status in ButterCreme
+## Current Status in ButterCream
 
 - `crates/larp-game/src/settings.rs` currently defines only `Page::Picture` and
   `Page::Untested` — **`Page::Unread` and `FORMER_LEVELS` are not yet
@@ -24,7 +24,7 @@ tracked as `W8E-1`), compared against ButterCreme's current
 - Four of the 15 are currently hidden from the F10 Graphics menu by
   `hidden_untested()` in `crates/larp-hle/src/settings/look.rs`, though still
   accepted in `settings.ini`.
-- Several of the 15 remain referenced in ButterCreme's host preset value tables
+- Several of the 15 remain referenced in ButterCream's host preset value tables
   (`crates/larp-hle/src/settings.rs`) and `GFX_ULTRA` override; see notes below
   for two fields (`graphics_quality_preset`, `grass_lod`) that still have
   host-side consumers.
@@ -36,7 +36,7 @@ tracked as `W8E-1`), compared against ButterCreme's current
 All 15 entries use `Target::Field`, `env: None`, `When::Now`, and have no
 runtime reader in the build `1.0.2.1` trace.
 
-| # | ButterCreme Key | Offset | `Kind` | Default | Offered Choices in `SETTINGS` | Current ButterCreme Status |
+| # | ButterCream Key | Offset | `Kind` | Default | Offered Choices in `SETTINGS` | Current ButterCream Status |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `desired_fps` | `+0x49C` | `U32` | Title block (`None`) | `30`, `40`, `60`, `92`, `120`, `144` | `Page::Untested`; hidden in F10 by `hidden_untested()`; host presets write `144` |
 | 2 | `graphics_quality_preset` | `+0x4AC` | `F32` | Title block (`None`) | `0`, `1`, `2`, `3` | `Page::Untested`; hidden in F10 by `hidden_untested()`; **still read on host** by `low_preset()` (`< 0.5`) |
@@ -69,11 +69,11 @@ behavior were deduplicated to the lowest representative value, with
 `FORMER_LEVELS` mapping legacy `settings.ini` names/numbers `(was -> now)` onto
 the collapsed choices.
 
-**Not yet wired in ButterCreme:** all 15 options below remain on `Page::Untested`
+**Not yet wired in ButterCream:** all 15 options below remain on `Page::Untested`
 with their unmerged choices (except `rt_directional_shadows`, which already
 omits `low` via `QUALITY_MEDIUM_UP`).
 
-| # | Key | Offset | `Kind` | `When` | Current ButterCreme Choices | Traced Merged Choices (`13-larp-rt`) | `same` (`was -> now`) |
+| # | Key | Offset | `Kind` | `When` | Current ButterCream Choices | Traced Merged Choices (`13-larp-rt`) | `same` (`was -> now`) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `directional_shadow_quality` | `+0x4A0` | `I32` | `Reset` | `QUALITY` (`0..=3`) | `1280 (1)`, `1536 (0)`, `2048 (2)`, `4096 (3)` | none (reordered: `medium=1280 < low=1536`) |
 | 2 | `lighting_quality` | `+0x4B4` | `I32` | `Now` | `QUALITY` (`0..=3`) | `low (0)`, `full (1)` | `2 -> 1`, `3 -> 1` |

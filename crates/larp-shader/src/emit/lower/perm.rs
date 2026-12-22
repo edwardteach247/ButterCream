@@ -212,7 +212,7 @@ impl Lower<'_> {
     /// `regs[m0]`, or 0 when `M0` names no register of `regs` (`v_movrels_b32`): a tree of selects
     /// on `M0`'s bits, `log2(active.len())` deep, rather than a linear compare-and-select chain.
     ///
-    /// Adapted from `02-larpcity b55d47b43` (`#309`), using ButterCreme's `Module::umax` in place
+    /// Adapted from `02-larpcity b55d47b43` (`#309`), using ButterCream's `Module::umax` in place
     /// of `known_u32_max`.
     pub(super) fn indexed_read(&mut self, c: usize, m0: V, regs: Vec<V>) -> V {
         emit_indexed_read(&mut self.s.m, c, m0, regs)

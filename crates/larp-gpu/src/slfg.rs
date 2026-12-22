@@ -331,7 +331,7 @@ pub(crate) fn init() {
         let preload = preload_asked();
         let other_backend = !explicit_backend
             && backend_explicit_other(raw_backend.as_deref());
-        // Keep ButterCreme's default `ngx` backend intact when `LARP_FG_BACKEND` is
+        // Keep ButterCream's default `ngx` backend intact when `LARP_FG_BACKEND` is
         // unset or names another backend unless `LARP_SL_PRELOAD=1` explicitly opts in,
         // and never preload Streamline at start merely because `sl.interposer.dll` sits
         // on disk when FG is off (`V7-A7e` `slfg.rs:326`).
@@ -1810,13 +1810,13 @@ fn rearm() {
     }
 }
 
-/// ButterCreme-styled frame-generation status notice (`LARP_FG_NOTICE`, default ON
-/// unless `=0`; adapted from `26-mandy 2d66bb665` using ButterCreme brand palette).
+/// ButterCream-styled frame-generation status notice (`LARP_FG_NOTICE`, default ON
+/// unless `=0`; adapted from `26-mandy 2d66bb665` using ButterCream brand palette).
 pub mod notice {
     use std::sync::{Mutex, OnceLock};
 
-    /// ButterCreme UI tokens (`BRAND_AND_UI_STYLE_GUIDE.md`).
-    pub const ACCENT_GOLD: u32 = 0xFFF4_C97A; // Whipped Buttercreme Gold `#F4C97A`
+    /// ButterCream UI tokens (`BRAND_AND_UI_STYLE_GUIDE.md`).
+    pub const ACCENT_GOLD: u32 = 0xFFF4_C97A; // Whipped ButterCream Gold `#F4C97A`
     pub const ACCENT_ROSE: u32 = 0xFFF0_6E9C; // Berry Frosting Rose `#F06E9C`
     pub const TEXT_CREAM: u32 = 0xFFFF_F5E4;  // Vanilla Frosting `#FFF5E4`
     pub const BG_ESPRESSO: u32 = 0xE612_0E0C; // Espresso Dark `#120E0C`
@@ -1865,11 +1865,11 @@ pub mod notice {
                     "Press F10 and switch Frame Generator to FSR or MVFG.",
                 ],
                 Why::NoFiles => [
-                    "NVIDIA Streamline DLLs are missing: using ButterCreme's built-in FG path.",
-                    "Open Runtime DLLs in ButterCreme Launcher to install Streamline.",
+                    "NVIDIA Streamline DLLs are missing: using ButterCream's built-in FG path.",
+                    "Open Runtime DLLs in ButterCream Launcher to install Streamline.",
                 ],
                 Why::GaveWay => [
-                    "NVIDIA Streamline stopped generating frames: ButterCreme switched to its built-in FG path.",
+                    "NVIDIA Streamline stopped generating frames: ButterCream switched to its built-in FG path.",
                     "Check F10 -> Frame Generation for details.",
                 ],
                 Why::HagsDisabled => [
@@ -1956,7 +1956,7 @@ pub mod notice {
         })
     }
 
-    /// Advances the 1 Hz notice watcher and returns the currently active ButterCreme banner, if any.
+    /// Advances the 1 Hz notice watcher and returns the currently active ButterCream banner, if any.
     pub fn tick(why: Option<Why>) -> Option<NoticeBanner> {
         if !enabled() {
             return None;
@@ -1981,7 +1981,7 @@ pub mod notice {
         use super::*;
 
         #[test]
-        fn fg_notice_shows_once_per_reason_with_buttercreme_palette() {
+        fn fg_notice_shows_once_per_reason_with_buttercream_palette() {
             let mut w = Watch::default();
             for _ in 0..4 {
                 assert_eq!(w.second(Some(Why::NoFocus)), None);
@@ -1998,7 +1998,7 @@ pub mod notice {
             assert_eq!(for_refusal(super::super::abi::RESULT_OS_DISABLED_HWS), Some(Why::HagsDisabled));
             assert_eq!(for_refusal(super::super::abi::RESULT_OK), None);
             assert_eq!(Why::NeedsUpscaler.accent_argb(), ACCENT_GOLD);
-            assert!(Why::GaveWay.lines()[0].contains("ButterCreme"));
+            assert!(Why::GaveWay.lines()[0].contains("ButterCream"));
         }
     }
 }

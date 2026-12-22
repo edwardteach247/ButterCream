@@ -443,7 +443,7 @@ const POOL_MARGIN: u64 = 192 << 20;
 ///   (exact equality preserved per `#461`).
 /// - Larger categories scale proportionally to `asked / own` (and further down
 ///   to `asked - kept` if needed so total never exceeds `asked`).
-/// - Preserves ButterCreme's non-texture (`index != 0`) 62% floor whenever room
+/// - Preserves ButterCream's non-texture (`index != 0`) 62% floor whenever room
 ///   allows without pushing the sum past `asked`.
 /// - When `kept > asked`, scales all categories proportionally as before.
 fn category_budgets(title: [u64; CATEGORIES], asked: u64, own: u64) -> [u64; CATEGORIES] {

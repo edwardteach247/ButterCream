@@ -1785,7 +1785,7 @@ pub(super) fn lower_expanded_mesh(
 
 fn lower_with_word_cap(parts: &Parts) -> Result<Lowered, ShaderError> {
     let lowered = lower_once(parts);
-    // Keep list words under the stage's cap (within ButterCreme's 64-DWORD `GlobalGfx` budget).
+    // Keep list words under the stage's cap (within ButterCream's 64-DWORD `GlobalGfx` budget).
     // A program that exceeds its cap is lowered again with only the words that leave room for
     // its other user data plus the reclaimed table bases, then without words if that still passes.
     if user_table_words()
@@ -1973,7 +1973,7 @@ pub fn with_console_layout<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Stage cap on packed user-data DWORDs with `LARP_USER_TABLE_WORDS`: keeps `Vs/Ms + Ps <= 40`
-/// (reclaiming 8 DWORDs inside ButterCreme's 64-DWORD `GlobalGfx` root signature once
+/// (reclaiming 8 DWORDs inside ButterCream's 64-DWORD `GlobalGfx` root signature once
 /// `pipeline/host.rs` aligns `VS_MAX_UD`/`PS_MAX_UD` with these caps) and `Cs <= 24`.
 pub fn user_words_cap(stage: HwStage) -> u32 {
     match stage {

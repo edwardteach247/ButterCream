@@ -640,7 +640,7 @@ fn snapshot_share(share: &BenchShare, seq: u32, now_unix_ms: u64) -> PhaseEvent 
     }
 }
 
-/// Formats a live camera/player spot into ButterCreme's pipe-delimited `visual.txt` row.
+/// Formats a live camera/player spot into ButterCream's pipe-delimited `visual.txt` row.
 /// Omits the optional `| pitch:<deg>` column when `pitch_deg.abs() < 0.05`.
 pub fn format_visual_txt_line(
     id: &str,

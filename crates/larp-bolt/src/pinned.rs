@@ -1,5 +1,5 @@
 //! Pinned-RVA collector so `larp-bolt` NEVER moves any function patched,
-//! hooked, detoured, cloned, or byte-verified by ButterCreme at load time.
+//! hooked, detoured, cloned, or byte-verified by ButterCream at load time.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -15,7 +15,7 @@ use crate::pdata::{RuntimeFunction, find_function};
 /// - Entry point, all exports, and all TLS callbacks.
 /// - Any function containing a PE base relocation inside `.text`.
 /// - Any function containing `rage_opt`'s dynamic `±0x4000000` `lock cmpxchg` pattern.
-/// - Any function containing a hex literal RVA/VA referenced in ButterCreme's
+/// - Any function containing a hex literal RVA/VA referenced in ButterCream's
 ///   Rust hook/recomp/loader/game crates (when `src_root` is provided).
 /// - Any explicit RVAs from `extra_pinned`.
 pub fn collect_pinned_functions(
@@ -91,7 +91,7 @@ pub fn collect_pinned_functions(
         }
     }
 
-    // 5. Automatic source-tree hex-literal scan across ButterCreme hook/game/recomp crates.
+    // 5. Automatic source-tree hex-literal scan across ButterCream hook/game/recomp crates.
     if let Some(root) = src_root {
         scan_source_pinned_rvas(root, info.image_base, text_rva, text_end, &mut pinned_rvas)?;
     }
@@ -219,7 +219,7 @@ pub fn collect_jump_table_slots(
     jt
 }
 
-/// Collects `.rdata` RVAs referenced literally in ButterCreme's Rust source tree
+/// Collects `.rdata` RVAs referenced literally in ButterCream's Rust source tree
 /// so vtable/pointer slots inspected or patched by hooks are never rewritten.
 pub fn collect_pinned_rdata_slots(
     info: &ImageInfo,

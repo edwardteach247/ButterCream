@@ -2,7 +2,7 @@
 //! views and eviction decisions against the table) and `LARP_SHAPE_CAP=<n>`
 //! (optional test hook to exercise cap-full behavior earlier than 4,194,304 shapes).
 //!
-//! Ported from Gimzzy larp v4.0.4 (`descriptor/bound.rs`) with ButterCreme
+//! Ported from Gimzzy larp v4.0.4 (`descriptor/bound.rs`) with ButterCream
 //! zero-overhead fast-path gating:
 //! - While placed-view shapes remain below the cap (`!placed_active()`), hot
 //!   descriptor bind paths (`quick`, `take`, `find`, `view_at`, `carried_bytes`)

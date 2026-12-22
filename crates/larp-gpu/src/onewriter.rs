@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
 // Provenance: LEGEND-FAC-ORIG-2026
 // Repository: https://github.com/fixafail/Legend
-// Adapted for ButterCreme FullNative (adds LARP_ONEWRITER A/B toggle & RAII guard).
+// Adapted for ButterCream (adds LARP_ONEWRITER A/B toggle & RAII guard).
 //! One writer at a time per slot: for work that threads find done or do
 //! themselves, where each slot's work is its own (e.g., rewriting the title's
 //! 62 global table blocks on first bind in a frame).

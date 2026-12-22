@@ -2,7 +2,7 @@
 //! (`LARP_BARRIER_GRAPH=1|0`, default ON; `V4-E4`).
 //!
 //! GNU GPL v3 §7(b) attribution notices (GPL-3.0-or-later):
-//! - Built on top of ButterCreme's `barriers.rs` (`ListBarrierTracker`, `W10A-1`/`W10A-2`
+//! - Built on top of ButterCream's `barriers.rs` (`ListBarrierTracker`, `W10A-1`/`W10A-2`
 //!   `ElideRar` + `merge_access`, `C8-1` `372fa7e` alias-clear batching) and Atlas Loom
 //!   (`barriers/loom.rs`, GPL-3.0-or-later).
 //!

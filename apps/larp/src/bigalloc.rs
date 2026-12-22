@@ -1,5 +1,5 @@
 //! Process allocator fast paths (ported from ReVIctory `bigalloc.rs`, adapted
-//! for ButterCreme):
+//! for ButterCream):
 //!
 //! - Small and medium blocks (`< 1 MiB`) go to `mimalloc` (`LARP_MIMALLOC`,
 //!   on by default; `=0` uses `std::alloc::System`), avoiding cross-thread

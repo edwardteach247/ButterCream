@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Offline profile-guided PE32+ hot-code layout helper for ButterCreme-FullNative (larp-bolt v2).
+    Offline profile-guided PE32+ hot-code layout helper for ButterCream (larp-bolt v2).
 .DESCRIPTION
     Builds (or reuses) `larp-bolt.exe`, optionally converts an AMD uProf session directory or
     Windows ETW `.etl` trace into a hot-address profile, and emits a relocated guest PE32+
@@ -11,7 +11,7 @@
     `llvm-bolt` does not support Windows PE/COFF binaries (and is not installed locally).
     Host `larp.exe` code layout is handled by 2-stage LLVM PGO + Fat-LTO via
     `scripts\build-pgo.ps1`. This script targets only the guest PE32+ executable
-    (`game_scarlett_master.exe`) via ButterCreme's native `larp-bolt` crate.
+    (`game_scarlett_master.exe`) via ButterCream's native `larp-bolt` crate.
 .EXAMPLE
     .\scripts\bolt\run-larp-bolt.ps1 -ProfilePath "C:\path\to\report.csv"
 .EXAMPLE

@@ -98,7 +98,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
         let text = o.wanted.map_or("default", |i| o.def.choices[i].text);
         out.push(entry(SETTINGS_SECTION, o.def.key, text));
     }
-    // ButterCreme uses only the fullscreen F10 menu; never export Classic F10.
+    // ButterCream uses only the fullscreen F10 menu; never export Classic F10.
     if menu::value(s, "style").is_some() {
         out.push(entry(MENU_SECTION, "style", "new"));
     }
@@ -152,7 +152,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
 /// Renders exported entries into a versioned INI document.
 pub fn render(entries: &[Entry]) -> String {
     let mut out = String::from(
-        "; ButterCreme settings export (F10 menu).\n\
+        "; ButterCream settings export (F10 menu).\n\
          ; Never included: folders, paths, DLLs, device names, memory budgets.\n\
          ; Unknown keys are ignored and invalid values are skipped on import.\n\n",
     );
@@ -313,7 +313,7 @@ pub fn plan(lines: &[Line]) -> Plan {
                 "style" => match l.value.to_ascii_lowercase().as_str() {
                     "classic" => plan.skipped.push((
                         name,
-                        "Classic F10 menu is removed; keeping fullscreen ButterCreme F10".to_owned(),
+                        "Classic F10 menu is removed; keeping fullscreen ButterCream F10".to_owned(),
                     )),
                     "new" => plan.menu.push(MenuSet::Style { classic: false }),
                     _ => not_a_value(&mut plan, &name, &l.value),
@@ -527,7 +527,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     for set in std::mem::take(&mut plan.menu) {
         match set {
             MenuSet::Style { .. } => {
-                // Always keep fullscreen ButterCreme F10; never switch to Classic F10.
+                // Always keep fullscreen ButterCream F10; never switch to Classic F10.
                 menu::set_value(s, "style", Some("new"));
                 applied += 1;
             }

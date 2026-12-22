@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ButterCreme Cupcake">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ButterCream Cupcake">
   <defs>
     <!-- Circular Espresso Badge Gradient -->
     <radialGradient id="badgeBg" cx="44%" cy="34%" r="68%">
@@ -14,7 +14,7 @@
       <stop offset="100%" stop-color="#120E0C" stop-opacity="0" />
     </radialGradient>
 
-    <!-- Signature ButterCreme Gold -> Berry Rose Ring -->
+    <!-- Signature ButterCream Gold -> Berry Rose Ring -->
     <linearGradient id="ringGrad" x1="12%" y1="8%" x2="88%" y2="92%">
       <stop offset="0%" stop-color="#FFDE9E" />
       <stop offset="42%" stop-color="#F4C97A" />
@@ -29,7 +29,7 @@
       <stop offset="100%" stop-color="#3A281E" />
     </linearGradient>
 
-    <!-- Lower Frosting Swirl (Whipped Buttercreme Gold) -->
+    <!-- Lower Frosting Swirl (Whipped ButterCream Gold) -->
     <linearGradient id="frostTier1" x1="20%" y1="0%" x2="80%" y2="100%">
       <stop offset="0%" stop-color="#FCE1A8" />
       <stop offset="52%" stop-color="#F4C97A" />
@@ -94,9 +94,9 @@
     <line x1="157" y1="146" x2="149" y2="207" stroke="#2D1E16" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.72" />
   </g>
 
-  <!-- 3-Tier Swirled Whipped ButterCreme Frosting -->
+  <!-- 3-Tier Swirled Whipped ButterCream Frosting -->
   <g id="frosting">
-    <!-- Tier 1: Lower ruffled Buttercreme swirl overhanging cup rim -->
+    <!-- Tier 1: Lower ruffled ButterCream swirl overhanging cup rim -->
     <path d="M 65 137
              C 62 121, 77 109, 95 110
              C 106 105, 150 105, 161 110

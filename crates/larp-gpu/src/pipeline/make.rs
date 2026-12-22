@@ -5039,7 +5039,7 @@ fn progress() {
 /// The top F9-style progress panel: a distinct phase label, `X of X shaders`,
 /// optional cache breakdown (`Loaded / Skipped / New`) and ETA, optional stutter
 /// Rolling dual-window (15 s + 5 s) compile-banner ETA estimator (`03-gimzzy c837020`)
-/// paired with ButterCreme's palette (`#F4C97A` Whipped Buttercreme Gold,
+/// paired with ButterCream's palette (`#F4C97A` Whipped ButterCream Gold,
 /// `#F06E9C` Berry Frosting Rose, `#FFF5E4` Vanilla Frosting via `overlay::*`).
 /// Checks the latest 5 s separately from the 15 s window so a fast cache pass
 /// never masks a slow compile tail, shows `"Estimating..."` while timing
@@ -5125,8 +5125,8 @@ impl BannerEta {
     }
 }
 
-/// ButterCreme brand palette check for compile-banner meter/accent colors:
-/// `#F4C97A` Whipped Buttercreme Gold, `#F06E9C` Berry Frosting Rose, `#FFF5E4` Vanilla Frosting.
+/// ButterCream brand palette check for compile-banner meter/accent colors:
+/// `#F4C97A` Whipped ButterCream Gold, `#F06E9C` Berry Frosting Rose, `#FFF5E4` Vanilla Frosting.
 #[allow(dead_code)]
 const BANNER_GOLD_RGB: [u8; 3] = [0xF4, 0xC9, 0x7A];
 #[allow(dead_code)]

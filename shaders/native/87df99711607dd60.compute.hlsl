@@ -37,7 +37,7 @@ SamplerState samp5 : register(s5, space0);
 SamplerState samp6 : register(s6, space0);
 SamplerComparisonState samp7 : register(s7, space0);
 #else
-// ButterCreme GlobalCompute canonical static samplers (gmask = 0x234f, verified against created-shaders.bin):
+// ButterCream GlobalCompute canonical static samplers (gmask = 0x234f, verified against created-shaders.bin):
 SamplerState samp0 : register(s3, space2);
 SamplerState samp1 : register(s0, space2);
 SamplerState samp2 : register(s13, space2);

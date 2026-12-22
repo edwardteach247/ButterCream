@@ -100,7 +100,7 @@ pub(crate) struct Native {
     pub(crate) contract: Contract,
 }
 
-/// The 4 unreplaced Mangrove native compute programs shipped in ButterCreme-FullNative
+/// The 4 unreplaced Mangrove native compute programs shipped in ButterCream
 /// (`34fb51b8`, `940c2635`, `2dc364df` already have faster BC HLSL replacements in `shaders/replace/`).
 pub(crate) static NATIVES: &[Native] = &[
     // DC-NATIVE-1: FP16 GEMM (16x16 threads, native HMUL2/HFMA2/HADD packed half2 math).

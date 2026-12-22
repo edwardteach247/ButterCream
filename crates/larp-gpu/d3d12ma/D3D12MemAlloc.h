@@ -566,7 +566,7 @@ public:
     */
     ID3D12Heap* GetHeap() const;
 
-    /// ButterCreme lock-free block usage queries (Stage 2.2, Wall 16).
+    /// ButterCream lock-free block usage queries (Stage 2.2, Wall 16).
     UINT64 GetBlockTakenBytes() const;
     UINT64 GetBlockSize() const;
 
@@ -1031,7 +1031,7 @@ public:
     */
     void CalculateStatistics(DetailedStatistics* pStats);
 
-    /// ButterCreme lock-free per-block usage enumeration under shared pool lock (Stage 2.2, Wall 16).
+    /// ButterCream lock-free per-block usage enumeration under shared pool lock (Stage 2.2, Wall 16).
     void CollectBlockUsage(void (*cb)(ID3D12Heap*, UINT64 taken, UINT64 size, void* ctx), void* ctx);
 
     /** \brief Associates a name with the pool. This name is for use in debug diagnostics and tools.

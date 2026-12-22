@@ -16,7 +16,7 @@
 //! per `L3-vibox` `aa63cca4`.
 //!
 //! Adapted from `L3-vibox` commits `c5e0ae10` and `aa63cca4` (`GPL-3.0-or-later`) onto
-//! ButterCreme's cycle-aware [`super::super::uniform_analysis::UniformAnalysis`].
+//! ButterCream's cycle-aware [`super::super::uniform_analysis::UniformAnalysis`].
 //!
 //! GPL-3.0 Section 7(b) verbatim upstream notice from `L3-vibox` (`README.md`):
 //! > Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).

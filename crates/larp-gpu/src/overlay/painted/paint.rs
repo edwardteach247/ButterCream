@@ -20,11 +20,11 @@ pub(super) struct Snapshot {
     pub(super) height: u32,
 }
 
-// Official ButterCreme Brand Palette (sRGB 0..255).
+// Official ButterCream Brand Palette (sRGB 0..255).
 pub(super) const O_WHITE: [u8; 3] = [255, 245, 228]; // Vanilla Frosting (#FFF5E4)
 pub(super) const O_LABEL: [u8; 3] = [203, 185, 166]; // Warm Oat (#CBB9A6)
 #[allow(dead_code)]
-pub(super) const O_ACCENT: [u8; 3] = [244, 201, 122]; // Whipped Buttercreme Gold (#F4C97A)
+pub(super) const O_ACCENT: [u8; 3] = [244, 201, 122]; // Whipped ButterCream Gold (#F4C97A)
 #[allow(dead_code)]
 pub(super) const O_ACCENT2: [u8; 3] = [240, 110, 156]; // Berry Frosting Rose (#F06E9C)
 pub(super) const O_COOL: [u8; 3] = [110, 231, 168]; // Mint Cream (#6EE7A8)

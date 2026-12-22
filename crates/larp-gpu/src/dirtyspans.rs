@@ -1,7 +1,7 @@
 //! Opt-in dirty-span sub-range tracking for uploaded buffer objects
 //! (`LARP_DIRTY_SPANS=1`, `Mangrove 5765dd7`).
 //!
-//! Default OFF so ButterCreme's `bufobj::cached_shadow_fast` + `close_queued`
+//! Default OFF so ButterCream's `bufobj::cached_shadow_fast` + `close_queued`
 //! fast path stays untouched unless explicitly enabled or proven faster by
 //! profiling. Tracks coalesced dirty `(offset, len)` intervals per buffer object
 //! and collapses cleanly to `DirtyResult::Whole` when span count exceeds

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    2-Stage LLVM Profile-Guided Optimization (PGO) + ThinLTO-750 build pipeline for ButterCreme-FullNative.
+    2-Stage LLVM Profile-Guided Optimization (PGO) + ThinLTO-750 build pipeline for ButterCream.
 .DESCRIPTION
     Stage 1 compiles an instrumented release binary (`lto="thin"`, `codegen-units=16`, `--cfg larp_pgo_gen`)
     so cross-crate inlining and CFG hashes stay closely aligned with Stage 2 while keeping Stage 1
@@ -21,8 +21,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$PgoDir = '<WORKSPACE>\runs\buttercreme-fullnative\pgo-data',
-    [string]$TrainOutRoot = '<WORKSPACE>\runs\buttercreme-fullnative\pgo-train-runs',
+    [string]$PgoDir = '<WORKSPACE>\runs\ButterCream\pgo-data',
+    [string]$TrainOutRoot = '<WORKSPACE>\runs\ButterCream\pgo-train-runs',
     [string]$CacheDir = $(Join-Path $env:LOCALAPPDATA 'larp\cache'),
     [string]$WarmMode = 'used_only',
     [ValidateSet('fat', 'thin')]

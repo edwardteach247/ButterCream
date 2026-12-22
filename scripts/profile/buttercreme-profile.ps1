@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Automated profile-first diagnostic harness for ButterCreme (Dev + Tester Portable).
+    Automated profile-first diagnostic harness for ButterCream (Dev + Tester Portable).
     Works in BOTH a development repo (`target\<profile>\`) and a packaged tester zip (`bin\`).
     Auto-discovers installed CPU/GPU profilers (Nsight Systems, Windows ETW/WPR/xperf,
     Tracy, Built-in CardTimes, Microsoft PIX, AMD RDTS/RGP/RMV/RRA/uProf, RenderDoc),
@@ -211,7 +211,7 @@ function Write-SystemInfo {
     }
 
     $lines = @(
-        "=== ButterCreme Performance Trace System Info ===",
+        "=== ButterCream Performance Trace System Info ===",
         ("Timestamp        : {0}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss zzz")),
         ("Build            : {0}" -f ($buildInfo -replace "`r?`n", " | ")),
         ("Tool / Mode      : {0} / {1}" -f $ToolName, $ModeName),
@@ -355,7 +355,7 @@ function Get-ToolInventory {
 $inv = Get-ToolInventory
 
 if ($Tool -eq "inventory") {
-    Write-Host "=== ButterCreme Profiling Tool Inventory ==="
+    Write-Host "=== ButterCream Profiling Tool Inventory ==="
     Write-Host ("  Elevated (Admin) : {0}" -f $inv.IsAdmin)
     Write-Host ("  GPU Vendor       : {0}" -f $inv.GpuVendor)
     foreach ($g in $inv.Gpus) {
@@ -1002,7 +1002,7 @@ try {
         }
 
         Write-Host ""
-        Write-Host "  Launching ButterCreme with performance & hitch telemetry enabled..." -ForegroundColor Cyan
+        Write-Host "  Launching ButterCream with performance & hitch telemetry enabled..." -ForegroundColor Cyan
         Write-Host "    - Per-frame microsecond timings : frame_times.csv"
         Write-Host "    - GPU pass & hitch breakdown    : stderr.log (LARP_CARD_TIMES=1, LARP_HITCH_MS=$HitchMs)"
         if ($inv.IsAdmin -and $inv.Tools.wpr) {
@@ -1054,7 +1054,7 @@ try {
         }
 
         if (-not $proc.HasExited) {
-            Write-Host "  Waiting for ButterCreme to exit..."
+            Write-Host "  Waiting for ButterCream to exit..."
             $proc.WaitForExit()
         }
 
@@ -1083,7 +1083,7 @@ try {
     elseif ($selectedTool -eq "nsys") {
         if (-not $inv.Tools.nsys) { throw "nsys.exe not found. Install NVIDIA Nsight Systems." }
         if (-not $inv.IsAdmin) {
-            throw "nsys requires an Administrator shell for ButterCreme: user-mode DLL injection (--trace=dx12) crashes larp.exe at startup (0xC0000005), so nsys must run injection-free via kernel ETW (--trace=wddm --sample=process-tree --cpuctxsw=process-tree --gpu-metrics-devices=all). Run from an elevated shell, or use -Tool cardtimes / -Tool tracy when non-elevated."
+            throw "nsys requires an Administrator shell for ButterCream: user-mode DLL injection (--trace=dx12) crashes larp.exe at startup (0xC0000005), so nsys must run injection-free via kernel ETW (--trace=wddm --sample=process-tree --cpuctxsw=process-tree --gpu-metrics-devices=all). Run from an elevated shell, or use -Tool cardtimes / -Tool tracy when non-elevated."
         }
         $nsysBase = Join-Path $runDir "trace"
         $resolveSyms = -not $NoResolveSymbols
@@ -1364,7 +1364,7 @@ public static class LarpWinShowBg {
                 Start-Sleep -Seconds 1
             }
             Write-Host ""
-            Write-Host "[buttercreme-profile] Capture complete - closing ButterCreme cleanly and generating profile_summary.md..." -ForegroundColor Green
+            Write-Host "[buttercreme-profile] Capture complete - closing ButterCream cleanly and generating profile_summary.md..." -ForegroundColor Green
         }
         try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 3 } } catch {}
         try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}

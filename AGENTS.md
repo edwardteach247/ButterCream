@@ -1,6 +1,6 @@
-# ButterCreme FullNative — Engineering & Profiling Rules (`AGENTS.md`)
+# ButterCream — Engineering & Profiling Rules (`AGENTS.md`)
 
-Governs AI agents and developers working in `ButterCreme-FullNative` (Xbox Series → D3D12 compatibility layer / fork of `larp`). When inside the `<WORKSPACE>` workspace, also follow `..\AGENTS.md` and load the matching skill under `..\.agents\skills\` (`buttercreme-profiling`, `buttercreme-roadmap`, `buttercreme-release`, `buttercreme-visual-guard`, `buttercreme-portwatch`, `buttercreme-github-issues`, `buttercreme-brand-ui`).
+Governs AI agents and developers working in `ButterCream` (Xbox Series → D3D12 compatibility layer / fork of `larp`). When inside the `<WORKSPACE>` workspace, also follow `..\AGENTS.md` and load the matching skill under `..\.agents\skills\` (`buttercreme-profiling`, `buttercreme-roadmap`, `buttercreme-release`, `buttercreme-visual-guard`, `buttercreme-portwatch`, `buttercreme-github-issues`, `buttercreme-brand-ui`).
 
 ---
 

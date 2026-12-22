@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Analyze an ButterCreme automated benchmark run.
+"""Analyze an ButterCream automated benchmark run.
 
 Reads:
   - <run_dir>/phases.json
@@ -390,7 +390,7 @@ def analyze_tour_v1(
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     lines = [
-        f"# ButterCreme Deterministic Tour Report (`tour-v1`): `{run_dir.name}`",
+        f"# ButterCream Deterministic Tour Report (`tour-v1`): `{run_dir.name}`",
         "",
         f"- **Director:** `zrox_bench.dll` (built on **KLVS and Z-ROX**, GPL-3.0-or-later) | **Hook Overhead:** mean `{summary['hook_mean_us']} us`, max `{summary['hook_max_us']} us`",
         f"- **Cycle / Label:** `{summary['cycle']}` / `{summary['label']}` (`{summary['git_head']}`)",
@@ -640,7 +640,7 @@ def analyze_tour_v1(
     _write_cycle_ledgers(out_root, ledger)
 
     print("")
-    print(f"=== BUTTERCREME TOUR SUMMARY (tour-v1): {run_dir.name} ===")
+    print(f"=== BUTTERCREAM TOUR SUMMARY (tour-v1): {run_dir.name} ===")
     if occluded_count > 0:
         print(f"  WARNING : DXGI_STATUS_OCCLUDED (0x087A0001) detected {occluded_count}x (excluded {total_excluded_fade} fade frames <100 draws)")
     print(
@@ -934,7 +934,7 @@ def main() -> int:
 
     # Build markdown report
     lines = [
-        f"# BUTTERCREME BENCHmark Report: `{run_dir.name}`",
+        f"# BUTTERCREAM BENCHmark Report: `{run_dir.name}`",
         "",
         f"- **Cycle / Label:** `{summary['cycle']}` / `{summary['label']}` (`{summary['git_head']}`)",
         f"- **Preset / Profile / Mode:** `{summary['preset']}` / `{summary['profile']}` / `{summary['mode']}`",
@@ -1075,7 +1075,7 @@ def main() -> int:
 
     # Print crisp terminal summary
     print("")
-    print(f"=== BUTTERCREME BENCH SUMMARY: {run_dir.name} ===")
+    print(f"=== BUTTERCREAM BENCH SUMMARY: {run_dir.name} ===")
     print(
         f"  Standing : Avg {stand_stats['avg_fps']:.1f} FPS | 1% Low {stand_stats['true_1pct_low_fps']:.1f} FPS | "
         f"0.1% Low {stand_stats['true_01pct_low_fps']:.1f} FPS | Worst {stand_stats['worst_ms']:.1f} ms | "
@@ -1118,7 +1118,7 @@ def _write_cycle_ledgers(out_root: Path, ledger: list[dict], recent_limit: int =
             f"{e['comb_avg_fps']:.1f} | **{e['comb_1pct_fps']:.1f}** | {e['comb_h250']} | {e['prep_ms']:.1f} | `{e['top_culprit']}` |"
         )
 
-    full_md = ["# ButterCreme Benchmark Cycle Ledger (Full History)", "", *header, *(_fmt_row(e) for e in ledger)]
+    full_md = ["# ButterCream Benchmark Cycle Ledger (Full History)", "", *header, *(_fmt_row(e) for e in ledger)]
     (out_root / "cycle_ledger_full.md").write_text("\n".join(full_md) + "\n", encoding="utf-8")
 
     recent = ledger[-recent_limit:] if recent_limit > 0 else ledger
@@ -1127,7 +1127,7 @@ def _write_cycle_ledgers(out_root: Path, ledger: list[dict], recent_limit: int =
         f"> Showing latest **{len(recent)}** of **{len(ledger)}** runs ({omitted} older archived in "
         f"`cycle_ledger_full.md` and `cycle_ledger.json`). Never truncate `cycle_ledger.json`."
     )
-    short_md = ["# ButterCreme Benchmark Cycle Ledger (Recent)", "", note, "", *header, *(_fmt_row(e) for e in recent)]
+    short_md = ["# ButterCream Benchmark Cycle Ledger (Recent)", "", note, "", *header, *(_fmt_row(e) for e in recent)]
     (out_root / "cycle_ledger.md").write_text("\n".join(short_md) + "\n", encoding="utf-8")
 
 

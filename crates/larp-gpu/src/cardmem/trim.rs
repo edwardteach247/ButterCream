@@ -1,4 +1,4 @@
-//! Clean-room ButterCreme-native VRAM & commit-pressure cache trimmer
+//! Clean-room ButterCream-native VRAM & commit-pressure cache trimmer
 //! (`LARP_VRAM_TRIM`, default ON).
 //!
 //! Classifies each DXGI [`super::Snapshot`] + OS [`CommitPressure`] sample into

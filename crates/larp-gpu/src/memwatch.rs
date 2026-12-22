@@ -1,6 +1,6 @@
 //! Release-safe periodic memory watch & leak slope tracker (`W13E-2`).
 //!
-//! Adapted for ButterCreme's existing memory APIs (`cardmem::cached_figures`,
+//! Adapted for ButterCream's existing memory APIs (`cardmem::cached_figures`,
 //! `hostmem::now`, `texheap::empty_bytes`, `heaps::trim_empty_over_budget`):
 //! never locks render hot paths, never alters frame pacing, and exposes a
 //! compact [`summary`] string for exit and crash logs. Disable via

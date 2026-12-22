@@ -419,8 +419,8 @@ mod tests {
         let Some(dir) = std::env::var_os("LARP_BRAND_SHOT_DIR") else { return };
         let dir = std::path::PathBuf::from(dir);
         let _ = std::fs::create_dir_all(&dir);
-        super::super::set_theme("buttercreme");
-        let _ = super::super::panels::set("panel_color", "buttercreme");
+        super::super::set_theme("buttercream");
+        let _ = super::super::panels::set("panel_color", "buttercream");
         let _ = super::super::panels::set("panel_opacity", "75");
         let _ = super::super::panels::set("panel_scale", "150");
         let s_day = Snapshot {

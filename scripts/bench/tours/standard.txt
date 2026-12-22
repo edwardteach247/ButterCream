@@ -1,4 +1,4 @@
-# ButterCreme Standard Deterministic Benchmark Tour (6 Scenes: Keys + Vice City Moving Tour, ~3.8 minutes)
+# ButterCream Standard Deterministic Benchmark Tour (6 Scenes: Keys + Vice City Moving Tour, ~3.8 minutes)
 # Built on KLVS and Z-ROX (GPL-3.0-or-later; see NOTICE-ZROX.md).
 # Combines coastal Leonida Keys scenes with live-scouted dense Vice City districts + moving `glide`
 # traverses across Downtown, Vice Beach (wet neon night), Brickell/Financial, and Bayside Marina.

@@ -1,5 +1,5 @@
 //! Opt-in `LARP_WARM` startup warmup selector (default `all`, preserving
-//! ButterCreme's full warmup):
+//! ButterCream's full warmup):
 //! - unset / `all`: warm every listed and created pipeline (zero extra threads).
 //! - `0` / `off`: skip listed startup warmup.
 //! - `used`: warm every compute pipeline and previously drawn graphics pipelines

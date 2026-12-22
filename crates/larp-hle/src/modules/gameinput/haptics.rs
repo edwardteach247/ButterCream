@@ -536,7 +536,7 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
     }
 }
 
-/// In front of the mixer's per-group output step, invoked through ButterCreme's
+/// In front of the mixer's per-group output step, invoked through ButterCream's
 /// 256-bit YMM-safe `callhook::hook_entry` thunk (`vmovdqu ymm0..ymm5` preserved).
 #[cfg(windows)]
 unsafe extern "C" fn output_step_before(regs: *mut larp_loader::callhook::Regs) {
@@ -627,7 +627,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     GAIN.store(gain_from_env().to_bits(), Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
     // SAFETY: `at` is the mixer's per-group output step inside the mapped image before title code runs.
-    // Uses ButterCreme's 256-bit YMM-safe `callhook::hook_entry` (W^X, instruction-cache flushed).
+    // Uses ButterCream's 256-bit YMM-safe `callhook::hook_entry` (W^X, instruction-cache flushed).
     if let Err(e) = unsafe { larp_loader::callhook::hook_entry(at, &OUTPUT_PROLOGUE, output_step_before) } {
         *lock() = None;
         tracing::warn!(error = %e, "haptics: not hooked, the mixer's output step is not the expected code (another build?)");

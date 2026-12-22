@@ -1,5 +1,5 @@
 //! `LARP_VIEW_BASES` (`Mangrove VIr 5765dd7`, GPL-3.0-or-later, extended for
-//! ButterCreme's `LARP_PACKED_T252` fused `SLOT_STRIDES` shift and `W8D-3`
+//! ButterCream's `LARP_PACKED_T252` fused `SLOT_STRIDES` shift and `W8D-3`
 //! `heap_bytes` `BYTES_PLACE` bit encoding):
 //!
 //! Computes `min(max(base, base + shift), LAST - ROOM)` ONCE per record base
@@ -543,7 +543,7 @@ mod tests {
         let (k0, k4, k16, stride) = (k.m.i32(0), k.m.i32(4), k.m.i32(16), k.m.i32(1580));
         let word = k.dword(0, k.data, k0);
         let shift = if packed_w8d3 {
-            // ButterCreme `LARP_PACKED_T252` (`(SLOT_STRIDES >> 25) & 12`) + `W8D-3`
+            // ButterCream `LARP_PACKED_T252` (`(SLOT_STRIDES >> 25) & 12`) + `W8D-3`
             // `heap_bytes(entry) = (entry << 4) | ((entry >> 26) & 12)` selected by `entry < 0`.
             let meta = k.dword(0, k.table, k4);
             let (k25, k26, k12) = (k.m.i32(25), k.m.i32(26), k.m.i32(12));

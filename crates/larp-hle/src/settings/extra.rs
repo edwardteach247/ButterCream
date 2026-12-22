@@ -98,7 +98,7 @@ pub(super) const STARTS: &[Start] = &[
         key: "panel_color",
         store: Store::Menu,
         values: &[
-            ("buttercreme", "ButterCreme"),
+            ("buttercream", "ButterCream"),
             ("black", "Black"),
             ("plum", "Plum"),
             ("graphite", "Graphite"),
@@ -117,7 +117,7 @@ pub(super) const STARTS: &[Start] = &[
         key: "overlay_theme",
         store: Store::Menu,
         values: &[
-            ("buttercreme", "ButterCreme"),
+            ("buttercream", "ButterCream"),
             ("velvet", "Red Velvet"),
             ("midnight", "Vice Night"),
             ("obsidian", "Obsidian"),

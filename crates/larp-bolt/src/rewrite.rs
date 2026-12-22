@@ -409,7 +409,7 @@ pub fn collect_jump_table_hints(
 /// - non-`.rdata` slots (`.data`, `.tls`, etc.),
 /// - slots classified as switch jump-table entries (`jump_table_slots`),
 /// - slots targeting pinned functions (`pinned_target_rvas`), and
-/// - `.rdata` slots referenced literally in ButterCreme's source (`pinned_slot_rvas`).
+/// - `.rdata` slots referenced literally in ButterCream's source (`pinned_slot_rvas`).
 ///
 /// Returns `(retargeted_count, skipped_jump_table_count)`.
 pub fn retarget_rdata_dir64(
