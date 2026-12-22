@@ -27,8 +27,11 @@ use super::frame_arena::{
     PodStream,
 };
 use super::frame_compiler::{
-    self, IndexBufferViewPod, ReplaySink, ScissorPod, VertexBufferViewPod, ViewportPod,
+    self, BIND_CMP_CBV, BIND_CMP_SRV, BIND_CMP_TABLE, BIND_CMP_UAV, BIND_GFX_CBV, BIND_GFX_SRV,
+    BIND_GFX_TABLE, BIND_GFX_UAV, HandleRemapper, IndexBufferViewPod, POD_HANDLE_NONE,
+    ROOT_STAGE_CMP, ReplaySink, ScissorPod, VertexBufferViewPod, ViewportPod,
 };
+use super::FastMap;
 
 /// Maximum idle pooled physical command-list batches retained per queue kind.
 pub(crate) const MAX_IDLE_PER_KIND: usize = 64;
@@ -58,6 +61,13 @@ pub(crate) struct PoolStats {
     pub(crate) dropped_over_cap: u64,
     pub(crate) in_flight: usize,
     pub(crate) idle_total: usize,
+}
+
+/// Maps `alloc_kind` (`DIRECT = 0`, `COMPUTE = 2`) into `FenceRetirementQueue`'s
+/// 2-element idle array (`0 = DIRECT`, `1 = COMPUTE`).
+#[inline(always)]
+fn pool_bucket(alloc_kind: usize) -> usize {
+    usize::from(alloc_kind == crate::allocators::COMPUTE)
 }
 
 /// Pure fence-gated retirement queue shared by [`PhysicalBatchPool`] and unit tests.
@@ -171,7 +181,7 @@ impl PhysicalCmdBatch {
                 allocator,
                 list,
                 list7,
-                alloc_kind: alloc_kind.min(1),
+                alloc_kind,
                 pinned_resources: None,
             })
         }
@@ -207,7 +217,7 @@ pub(crate) fn acquire_batch(
     let reused = PHYSICAL_POOL
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .pop_idle(alloc_kind);
+        .pop_idle(pool_bucket(alloc_kind));
     if let Some(mut batch) = reused {
         if batch.reset_open().is_ok() {
             return Ok(batch);
@@ -224,11 +234,11 @@ pub(crate) fn acquire_batch(
 
 /// Retires a closed physical batch behind global submission number `submission`.
 pub(crate) fn retire_batch(submission: u64, batch: PhysicalCmdBatch) {
-    let kind = batch.alloc_kind;
+    let bucket = pool_bucket(batch.alloc_kind);
     PHYSICAL_POOL
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retire(submission, kind, batch);
+        .retire(submission, bucket, batch);
 }
 
 /// Reclaims all retired physical command-list batches completed by `finished`
@@ -387,16 +397,13 @@ impl ReplaySink for D3d12ReplaySink {
         let Some(list7) = self.list7() else { return };
         let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
         let mut count = 0usize;
-        if view_heap != 0
-            && let Some(h) = self.resources.heaps.get((view_heap - 1) as usize)
-        {
-            heaps[count] = Some(h.clone());
+        // Unified 0-based handle indexing matching PSO/root-sig/resource tables.
+        if let Some(idx) = resolve_heap_slot(view_heap, self.resources.heaps.len()) {
+            heaps[count] = Some(self.resources.heaps[idx].clone());
             count += 1;
         }
-        if sampler_heap != 0
-            && let Some(h) = self.resources.heaps.get((sampler_heap - 1) as usize)
-        {
-            heaps[count] = Some(h.clone());
+        if let Some(idx) = resolve_heap_slot(sampler_heap, self.resources.heaps.len()) {
+            heaps[count] = Some(self.resources.heaps[idx].clone());
             count += 1;
         }
         if count > 0 {
@@ -489,40 +496,37 @@ impl ReplaySink for D3d12ReplaySink {
 
     fn bind_table(&mut self, op: BindTableOp) {
         let Some(list7) = self.list7() else { return };
+        let param = op.root_param as u32;
         let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: op.gpu_handle };
-        // SAFETY: open list; GPU handle belongs to currently bound heap.
+        // SAFETY: open list; GPU handle / VA belongs to currently bound heap or live buffer.
         unsafe {
-            if op.heap_kind == 1 || self.last_was_compute {
-                list7.SetComputeRootDescriptorTable(op.root_param as u32, handle);
-            } else {
-                list7.SetGraphicsRootDescriptorTable(op.root_param as u32, handle);
+            match op.heap_kind {
+                BIND_GFX_TABLE => list7.SetGraphicsRootDescriptorTable(param, handle),
+                BIND_CMP_TABLE => list7.SetComputeRootDescriptorTable(param, handle),
+                BIND_GFX_CBV => list7.SetGraphicsRootConstantBufferView(param, op.gpu_handle),
+                BIND_CMP_CBV => list7.SetComputeRootConstantBufferView(param, op.gpu_handle),
+                BIND_GFX_SRV => list7.SetGraphicsRootShaderResourceView(param, op.gpu_handle),
+                BIND_CMP_SRV => list7.SetComputeRootShaderResourceView(param, op.gpu_handle),
+                BIND_GFX_UAV => list7.SetGraphicsRootUnorderedAccessView(param, op.gpu_handle),
+                BIND_CMP_UAV => list7.SetComputeRootUnorderedAccessView(param, op.gpu_handle),
+                _ if self.last_was_compute => list7.SetComputeRootDescriptorTable(param, handle),
+                _ => list7.SetGraphicsRootDescriptorTable(param, handle),
             }
         }
     }
 
     fn set_root_const(&mut self, root_param: u16, dest_offset: u16, words: &[u32]) {
-        let Some(list7) = self.list7() else { return };
-        if words.is_empty() {
-            return;
-        }
-        // SAFETY: open list; plain `u32` inline root constants.
-        unsafe {
-            if self.last_was_compute {
-                list7.SetComputeRoot32BitConstants(
-                    root_param as u32,
-                    words.len() as u32,
-                    words.as_ptr().cast(),
-                    dest_offset as u32,
-                );
-            } else {
-                list7.SetGraphicsRoot32BitConstants(
-                    root_param as u32,
-                    words.len() as u32,
-                    words.as_ptr().cast(),
-                    dest_offset as u32,
-                );
-            }
-        }
+        self.emit_root_const(root_param, dest_offset, self.last_was_compute, words);
+    }
+
+    fn set_root_const_staged(
+        &mut self,
+        root_param: u16,
+        dest_offset: u16,
+        stage_mask: u32,
+        words: &[u32],
+    ) {
+        self.emit_root_const(root_param, dest_offset, stage_mask == ROOT_STAGE_CMP, words);
     }
 
     fn draw(&mut self, op: DrawOp, _flags: u8) {
@@ -560,7 +564,11 @@ impl ReplaySink for D3d12ReplaySink {
         unsafe { list7.Dispatch(op.groups_x, op.groups_y, op.groups_z) };
     }
 
-    fn copy(&mut self, op: CopyOp, _flags: u8) {
+    fn copy(&mut self, op: CopyOp, flags: u8) {
+        self.copy_with_payload(op, flags, &[]);
+    }
+
+    fn copy_with_payload(&mut self, op: CopyOp, _flags: u8, payload: &[u8]) {
         let Some(list7) = self.list7() else { return };
         if op.len_bytes == 0 || op.kind != 0 {
             return;
@@ -571,8 +579,9 @@ impl ReplaySink for D3d12ReplaySink {
         let Some(src) = self.resources.resources.get(op.src_addr as usize) else {
             return;
         };
+        let (dst_offset, src_offset) = decode_copy_offsets(payload);
         // SAFETY: open list; resources pinned in `self.resources`.
-        unsafe { list7.CopyBufferRegion(dst, 0, src, 0, op.len_bytes) };
+        unsafe { list7.CopyBufferRegion(dst, dst_offset, src, src_offset, op.len_bytes) };
     }
 
     fn barrier(&mut self, count: u32, elem_size: u32, sync_scope: u32, raw_bytes: &[u8]) {
@@ -686,6 +695,355 @@ impl ReplaySink for D3d12ReplaySink {
             }
         }
     }
+}
+
+impl D3d12ReplaySink {
+    #[inline]
+    fn emit_root_const(&self, root_param: u16, dest_offset: u16, compute: bool, words: &[u32]) {
+        let Some(list7) = self.list7() else { return };
+        if words.is_empty() {
+            return;
+        }
+        // SAFETY: open list; plain `u32` inline root constants.
+        unsafe {
+            if compute {
+                list7.SetComputeRoot32BitConstants(
+                    root_param as u32,
+                    words.len() as u32,
+                    words.as_ptr().cast(),
+                    dest_offset as u32,
+                );
+            } else {
+                list7.SetGraphicsRoot32BitConstants(
+                    root_param as u32,
+                    words.len() as u32,
+                    words.as_ptr().cast(),
+                    dest_offset as u32,
+                );
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn resolve_heap_slot(handle: u64, heap_count: usize) -> Option<usize> {
+    if handle == POD_HANDLE_NONE {
+        return None;
+    }
+    let idx = handle as usize;
+    (idx < heap_count).then_some(idx)
+}
+
+#[inline(always)]
+fn decode_copy_offsets(payload: &[u8]) -> (u64, u64) {
+    if payload.len() >= 16 {
+        let dst = u64::from_ne_bytes(payload[0..8].try_into().unwrap());
+        let src = u64::from_ne_bytes(payload[8..16].try_into().unwrap());
+        (dst, src)
+    } else {
+        (0, 0)
+    }
+}
+
+/// One captured `HostList` POD stream paired with its strong COM side-table.
+pub(crate) struct PodRunInput {
+    pub(crate) stream: PodStream,
+    pub(crate) resources: Arc<PodReplayResources>,
+}
+
+/// Per-stream local-to-merged 0-based handle remapping tables.
+#[derive(Default)]
+struct StreamRemap {
+    psos: Vec<u64>,
+    roots: Vec<u64>,
+    heaps: Vec<u64>,
+    resources: Vec<u64>,
+}
+
+struct MergedRemapper {
+    maps: Vec<StreamRemap>,
+}
+
+impl HandleRemapper for MergedRemapper {
+    #[inline(always)]
+    fn map_pso(&self, stream_idx: usize, key: u64) -> u64 {
+        self.maps
+            .get(stream_idx)
+            .and_then(|m| m.psos.get(key as usize).copied())
+            .unwrap_or(POD_HANDLE_NONE)
+    }
+    #[inline(always)]
+    fn map_root(&self, stream_idx: usize, key: u64) -> u64 {
+        self.maps
+            .get(stream_idx)
+            .and_then(|m| m.roots.get(key as usize).copied())
+            .unwrap_or(POD_HANDLE_NONE)
+    }
+    #[inline(always)]
+    fn map_heap(&self, stream_idx: usize, key: u64) -> u64 {
+        self.maps
+            .get(stream_idx)
+            .and_then(|m| m.heaps.get(key as usize).copied())
+            .unwrap_or(POD_HANDLE_NONE)
+    }
+    #[inline(always)]
+    fn map_resource(&self, stream_idx: usize, key: u64) -> u64 {
+        self.maps
+            .get(stream_idx)
+            .and_then(|m| m.resources.get(key as usize).copied())
+            .unwrap_or(POD_HANDLE_NONE)
+    }
+}
+
+fn intern_by_key<T: Clone>(
+    raw_key: usize,
+    item: &T,
+    out: &mut Vec<T>,
+    dedup: &mut FastMap<usize, u64>,
+) -> u64 {
+    if let Some(&idx) = dedup.get(&raw_key) {
+        return idx;
+    }
+    let idx = out.len() as u64;
+    out.push(item.clone());
+    dedup.insert(raw_key, idx);
+    idx
+}
+
+fn merge_pod_resources(inputs: &[PodRunInput]) -> (Arc<PodReplayResources>, MergedRemapper) {
+    let mut merged = PodReplayResources::default();
+    let mut pso_dedup = FastMap::<usize, u64>::default();
+    let mut root_dedup = FastMap::<usize, u64>::default();
+    let mut heap_dedup = FastMap::<usize, u64>::default();
+    let mut res_dedup = FastMap::<usize, u64>::default();
+    let mut maps = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let mut sr = StreamRemap {
+            psos: Vec::with_capacity(input.resources.psos.len()),
+            roots: Vec::with_capacity(input.resources.root_sigs.len()),
+            heaps: Vec::with_capacity(input.resources.heaps.len()),
+            resources: Vec::with_capacity(input.resources.resources.len()),
+        };
+        for p in &input.resources.psos {
+            sr.psos.push(intern_by_key(p.as_raw() as usize, p, &mut merged.psos, &mut pso_dedup));
+        }
+        for r in &input.resources.root_sigs {
+            sr.roots.push(intern_by_key(
+                r.as_raw() as usize,
+                r,
+                &mut merged.root_sigs,
+                &mut root_dedup,
+            ));
+        }
+        for h in &input.resources.heaps {
+            sr.heaps.push(intern_by_key(h.as_raw() as usize, h, &mut merged.heaps, &mut heap_dedup));
+        }
+        for res in &input.resources.resources {
+            sr.resources.push(intern_by_key(
+                res.as_raw() as usize,
+                res,
+                &mut merged.resources,
+                &mut res_dedup,
+            ));
+        }
+        maps.push(sr);
+    }
+    (Arc::new(merged), MergedRemapper { maps })
+}
+
+/// Result of compiling and replaying one contiguous eligible run of `HostList`s.
+pub(crate) struct PodReplayResult {
+    pub(crate) lists: Vec<ID3D12CommandList>,
+    pub(crate) batches: usize,
+    pub(crate) elided: u64,
+    pub(crate) emitted: u64,
+}
+
+/// Compiles and replays a contiguous slice of eligible `HostList` POD captures
+/// into minimal physical `ID3D12CommandList`s BEFORE `send_groups`, deduplicating
+/// COM refs across lists by raw pointer identity and pinning `Arc<PodReplayResources>`
+/// on every produced `PhysicalCmdBatch` until `on_fence_land(finished)`.
+pub(crate) fn replay_contiguous_pod_runs(
+    device: &ID3D12Device,
+    alloc_kind: usize,
+    inputs: Vec<PodRunInput>,
+    submission: u64,
+    config: FrameCompilerConfig,
+) -> windows::core::Result<PodReplayResult> {
+    if inputs.is_empty() {
+        return Ok(PodReplayResult {
+            lists: Vec::new(),
+            batches: 0,
+            elided: 0,
+            emitted: 0,
+        });
+    }
+    let (merged_res, remapper) = merge_pod_resources(&inputs);
+    let streams: Vec<PodStream> = inputs.into_iter().map(|i| i.stream).collect();
+    let mut sink = D3d12ReplaySink::new(device.clone(), alloc_kind, submission, merged_res);
+    let (compiled, elided, emitted) =
+        frame_compiler::compile_and_replay_streams_remapped(&streams, config, &remapper, &mut sink);
+    let lists = sink.finish()?;
+    let stats = compiled.stats();
+    frame_compiler::record_replay_stats(
+        elided,
+        emitted,
+        stats.input_ops,
+        stats.output_batches as u64,
+    );
+    for s in streams {
+        let _ = frame_compiler::seal_worker_stream_for_fence(s, submission);
+    }
+    Ok(PodReplayResult {
+        lists,
+        batches: stats.output_batches,
+        elided,
+        emitted,
+    })
+}
+
+/// Plans contiguous runs of `>= 2` eligible `HostList` indices strictly inside
+/// hard `[ends, rt_at, jobs]` boundaries (offset relative to `pre_count`).
+pub(crate) fn plan_pod_substitution_runs(
+    eligible: &[bool],
+    boundaries: &[usize],
+) -> Vec<CoalesceRun> {
+    let n = eligible.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut is_cut = vec![false; n + 1];
+    for &b in boundaries {
+        if b <= n {
+            is_cut[b] = true;
+        }
+    }
+    let mut runs = Vec::new();
+    let mut start: Option<usize> = None;
+    for i in 0..n {
+        if i > 0 && is_cut[i] {
+            if let Some(s) = start.take()
+                && i - s >= 2
+            {
+                runs.push(CoalesceRun { start: s, end: i });
+            }
+        }
+        if eligible[i] {
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if let Some(s) = start.take()
+            && i - s >= 2
+        {
+            runs.push(CoalesceRun { start: s, end: i });
+        }
+    }
+    if let Some(s) = start
+        && n - s >= 2
+    {
+        runs.push(CoalesceRun { start: s, end: n });
+    }
+    runs
+}
+
+/// Pre-`send_groups` submit helper substituting contiguous eligible runs inside
+/// `runs` (located at `lists[pre_count .. pre_count + runs.len()]`) with compiled
+/// physical `ID3D12CommandList`s. Returns `(coalesced_logical_lists, physical_lists_emitted)`.
+///
+/// Fails closed cleanly: ineligible/fallback lists, single-list runs, and any
+/// replay error leave the original native `ID3D12CommandList` slots untouched.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn substitute_eligible_pod_runs<R, J>(
+    device: &ID3D12Device,
+    alloc_kind: usize,
+    runs: &[&super::HostList],
+    lists: &mut Vec<Option<ID3D12CommandList>>,
+    pre_count: usize,
+    ends: &mut [usize],
+    rt_at: &mut [(usize, R)],
+    jobs: &mut [(usize, J)],
+    submission: u64,
+) -> (usize, usize) {
+    if runs.len() < 2 || pre_count + runs.len() > lists.len() {
+        return (0, 0);
+    }
+    let eligible: Vec<bool> = runs.iter().map(|r| r.pod_submit_safe()).collect();
+    let mut rel_bounds: Vec<usize> = Vec::with_capacity(ends.len() + rt_at.len() + jobs.len());
+    for &e in ends.iter() {
+        if e >= pre_count && e <= pre_count + runs.len() {
+            rel_bounds.push(e - pre_count);
+        }
+    }
+    for (p, _) in rt_at.iter() {
+        if *p >= pre_count && *p <= pre_count + runs.len() {
+            rel_bounds.push(*p - pre_count);
+        }
+    }
+    for (p, _) in jobs.iter() {
+        if *p >= pre_count && *p <= pre_count + runs.len() {
+            rel_bounds.push(*p - pre_count);
+        }
+    }
+    let planned = plan_pod_substitution_runs(&eligible, &rel_bounds);
+    if planned.is_empty() {
+        return (0, 0);
+    }
+
+    let mut total_coalesced = 0usize;
+    let mut total_physical = 0usize;
+    let config = FrameCompilerConfig::default();
+    // Apply from right to left so earlier `lists` indices and splice offsets never shift.
+    for run in planned.into_iter().rev() {
+        let mut inputs = Vec::with_capacity(run.end - run.start);
+        let mut ok = true;
+        for host_list in &runs[run.start..run.end] {
+            if let Some((stream, resources)) = host_list.take_pod_stream() {
+                inputs.push(PodRunInput { stream, resources });
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || inputs.len() < 2 {
+            // Seal unused streams cleanly so shards never retain unsubmitted captures.
+            for input in inputs {
+                let _ = frame_compiler::seal_worker_stream_for_fence(input.stream, submission);
+            }
+            continue;
+        }
+        let abs_start = pre_count + run.start;
+        let abs_end = pre_count + run.end;
+        let span_len = abs_end - abs_start;
+        match replay_contiguous_pod_runs(device, alloc_kind, inputs, submission, config) {
+            Ok(result) if !result.lists.is_empty() && result.lists.len() < span_len => {
+                let phys_len = result.lists.len();
+                let removed = span_len - phys_len;
+                lists.splice(abs_start..abs_end, result.lists.into_iter().map(Some));
+                for e in ends.iter_mut() {
+                    if *e >= abs_end {
+                        *e -= removed;
+                    }
+                }
+                for (p, _) in rt_at.iter_mut() {
+                    if *p >= abs_end {
+                        *p -= removed;
+                    }
+                }
+                for (p, _) in jobs.iter_mut() {
+                    if *p >= abs_end {
+                        *p -= removed;
+                    }
+                }
+                total_coalesced += removed;
+                total_physical += phys_len;
+                frame_compiler::record_pod_physical_lists_submitted(phys_len as u64);
+            }
+            Ok(_) | Err(_) => {
+                // Fail-closed: leave original native command lists intact.
+            }
+        }
+    }
+    (total_coalesced, total_physical)
 }
 
 /// Compiles `streams` into `8-16` physical `ID3D12GraphicsCommandList7` batches
@@ -808,5 +1166,41 @@ mod tests {
             runs,
             vec![CoalesceRun { start: 0, end: 3 }, CoalesceRun { start: 6, end: 8 }]
         );
+    }
+
+    #[test]
+    fn heap_slot_uses_unified_zero_based_indexing_and_none_sentinel() {
+        assert_eq!(resolve_heap_slot(0, 1), Some(0));
+        assert_eq!(resolve_heap_slot(1, 2), Some(1));
+        assert_eq!(resolve_heap_slot(2, 2), None);
+        assert_eq!(resolve_heap_slot(POD_HANDLE_NONE, 4), None);
+    }
+
+    #[test]
+    fn decode_copy_offsets_reads_payload_or_defaults_zero() {
+        assert_eq!(decode_copy_offsets(&[]), (0, 0));
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&0x120u64.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&0x340u64.to_ne_bytes());
+        assert_eq!(decode_copy_offsets(&bytes), (0x120, 0x340));
+    }
+
+    #[test]
+    fn plan_pod_substitution_runs_respects_boundaries_and_fallbacks() {
+        let eligible = [true, true, true, false, true, true, true, true];
+        let bounds = [6];
+        assert_eq!(
+            plan_pod_substitution_runs(&eligible, &bounds),
+            vec![
+                CoalesceRun { start: 0, end: 3 },
+                CoalesceRun { start: 4, end: 6 },
+                CoalesceRun { start: 6, end: 8 },
+            ]
+        );
+        // Single-list isolated run must not substitute.
+        let single = [true, false, true, false];
+        assert!(plan_pod_substitution_runs(&single, &[]).is_empty());
+        assert_eq!(pool_bucket(crate::allocators::DIRECT), 0);
+        assert_eq!(pool_bucket(crate::allocators::COMPUTE), 1);
     }
 }

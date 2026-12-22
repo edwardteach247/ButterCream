@@ -9840,8 +9840,22 @@ impl Sent {
             unsafe {
                 if compute {
                     list.list.SetComputeRootShaderResourceView(param, value);
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        list.id(),
+                        pod_queue_id(list),
+                        crate::host::frame_compiler::BIND_CMP_SRV,
+                        param as u16,
+                        value,
+                    );
                 } else {
                     list.list.SetGraphicsRootShaderResourceView(param, value);
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        list.id(),
+                        pod_queue_id(list),
+                        crate::host::frame_compiler::BIND_GFX_SRV,
+                        param as u16,
+                        value,
+                    );
                 }
             }
         }
@@ -9859,8 +9873,22 @@ impl Sent {
                 let h = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
                 if compute {
                     list.list.SetComputeRootDescriptorTable(param, h);
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        list.id(),
+                        pod_queue_id(list),
+                        crate::host::frame_compiler::BIND_CMP_TABLE,
+                        param as u16,
+                        value,
+                    );
                 } else {
                     list.list.SetGraphicsRootDescriptorTable(param, h);
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        list.id(),
+                        pod_queue_id(list),
+                        crate::host::frame_compiler::BIND_GFX_TABLE,
+                        param as u16,
+                        value,
+                    );
                 }
             }
         }
@@ -9902,6 +9930,26 @@ impl Sent {
                 (Arg::Table, true) => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
                 (Arg::Constants, _) => unreachable!("constants are set whole (Sent::constants)"),
             }
+        }
+        if crate::host::frame_compiler::enabled() {
+            let hk = match (kind, compute) {
+                (Arg::Table, false) => crate::host::frame_compiler::BIND_GFX_TABLE,
+                (Arg::Table, true) => crate::host::frame_compiler::BIND_CMP_TABLE,
+                (Arg::Cbv, false) => crate::host::frame_compiler::BIND_GFX_CBV,
+                (Arg::Cbv, true) => crate::host::frame_compiler::BIND_CMP_CBV,
+                (Arg::Srv, false) => crate::host::frame_compiler::BIND_GFX_SRV,
+                (Arg::Srv, true) => crate::host::frame_compiler::BIND_CMP_SRV,
+                (Arg::Uav, false) => crate::host::frame_compiler::BIND_GFX_UAV,
+                (Arg::Uav, true) => crate::host::frame_compiler::BIND_CMP_UAV,
+                (Arg::Constants, _) => unreachable!(),
+            };
+            crate::host::frame_compiler::pod_record_bind_table(
+                list.id(),
+                pod_queue_id(list),
+                hk,
+                param as u16,
+                value,
+            );
         }
     }
 
@@ -10030,6 +10078,14 @@ impl Sent {
                             l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().add(start).cast(), start as u32);
                         }
                     }
+                    crate::host::frame_compiler::pod_record_root_constants(
+                        list.id(),
+                        pod_queue_id(list),
+                        compute,
+                        param as u16,
+                        start as u16,
+                        &values[start..end],
+                    );
                     return;
                 }
             }
@@ -10170,6 +10226,14 @@ impl Sent {
                 l.SetGraphicsRoot32BitConstants(param, count, values[start..].as_ptr().cast(), start as u32);
             }
         }
+        crate::host::frame_compiler::pod_record_root_constants(
+            list.id(),
+            pod_queue_id(list),
+            compute,
+            param as u16,
+            start as u16,
+            &values[start..end],
+        );
     }
 }
 
@@ -11877,6 +11941,8 @@ impl State {
             }
         }
         // SAFETY: an open list; the views were just made.
+        // Fail-closed: `Host::rtv`/`Host::dsv` reuse per-thread CPU descriptor slots.
+        crate::host::frame_compiler::mark_pod_fallback(list.id());
         unsafe {
             list.list.OMSetRenderTargets(
                 rtvs.len() as u32,
@@ -12158,6 +12224,7 @@ impl State {
                     list.list
                         .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
                 };
+                crate::host::frame_compiler::pod_record_topology(list.id(), pod_queue_id(list), host);
             }
             self.host_topology = host;
             self.ff_host_set |= FF_TOPOLOGY;
@@ -12167,6 +12234,7 @@ impl State {
                 self.targets_viewed(list);
             } else if self.v2_bind.check_and_update_om_empty() {
                 // SAFETY: an open list.
+                crate::host::frame_compiler::mark_pod_fallback(list.id());
                 unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
             }
             self.ff_host_set |= FF_TARGETS;
@@ -12731,6 +12799,22 @@ impl State {
                             .need_vb(list.id(), slice)
                     {
                         l.IASetVertexBuffers(0, Some(slice));
+                        if crate::host::frame_compiler::enabled() {
+                            let mut pod = [crate::host::frame_compiler::VertexBufferViewPod::default(); 32];
+                            for (dst, src) in pod[..slice.len()].iter_mut().zip(slice) {
+                                *dst = crate::host::frame_compiler::VertexBufferViewPod {
+                                    gpu_va: src.BufferLocation,
+                                    size_bytes: src.SizeInBytes,
+                                    stride_bytes: src.StrideInBytes,
+                                };
+                            }
+                            crate::host::frame_compiler::pod_record_vertex_buffers(
+                                list.id(),
+                                pod_queue_id(list),
+                                0,
+                                &pod[..slice.len()],
+                            );
+                        }
                     }
                     let track = count.min(MDEI_VBV_SLOTS_TRACKED);
                     copy_vbvs_inline(&mut self.mdei_run.last_bound_vbvs, slice, track);
@@ -12778,6 +12862,15 @@ impl State {
                     .need_ib(list.id(), &view)
             {
                 unsafe { l.IASetIndexBuffer(Some(&view)) };
+                crate::host::frame_compiler::pod_record_index_buffer(
+                    list.id(),
+                    pod_queue_id(list),
+                    crate::host::frame_compiler::IndexBufferViewPod {
+                        gpu_va: view.BufferLocation,
+                        size_bytes: view.SizeInBytes,
+                        format: view.Format.0 as u32,
+                    },
+                );
             }
             self.mdei_run.last_bound_ibv = view;
             if cfg!(feature = "diagnostics") || shadow.has_uploaded() {
@@ -13482,6 +13575,7 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
+            crate::host::frame_compiler::pod_record_root_sig(list.id(), pod_queue_id(list), compute, &p.root);
             self.host_roots[bind_idx] = root;
             self.sent.begin(compute);
         }
@@ -13502,6 +13596,11 @@ impl State {
             }
             // SAFETY: an open list and a live pipeline (`W16A-10 #1` serializes first bind per PSO).
             p.first_bind.run(pso_raw, || unsafe { l.SetPipelineState(active_pso) });
+            if (!compute && p.mesh) || p.depth_bias.is_some() {
+                crate::host::frame_compiler::mark_pod_fallback(list.id());
+            } else {
+                crate::host::frame_compiler::pod_record_pso(list.id(), pod_queue_id(list), active_pso);
+            }
             if let Some(v) = variant {
                 list.keep(&v.pso);
             }
@@ -14007,6 +14106,12 @@ impl State {
                 }
                 // SAFETY: an open list and all requested shader-visible heaps.
                 unsafe { list.list.SetDescriptorHeaps(heaps) };
+                crate::host::frame_compiler::pod_record_descriptor_heaps(
+                    list.id(),
+                    pod_queue_id(list),
+                    heaps.first().and_then(Option::as_ref),
+                    heaps.get(1).and_then(Option::as_ref),
+                );
                 list.set_bound_view_heap(view_heap);
             },
         );
@@ -14051,6 +14156,7 @@ impl State {
     fn bind_depth_bias(&mut self, list: &HostList, bias: [f32; 3]) {
         if let Some(list9) = list.list9.as_ref() {
             // SAFETY: an open list and a dynamic-depth-bias pipeline (`D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`).
+            crate::host::frame_compiler::mark_pod_fallback(list.id());
             unsafe { list9.RSSetDepthBias(bias[0], bias[1], bias[2]) };
             self.host_depth_bias = Some(bias);
         }
@@ -14308,6 +14414,7 @@ impl State {
             rt_drop_cleared_log(hash, 0, 0, 0, RtDropUnmade::default());
             return;
         }
+        crate::host::frame_compiler::mark_pod_fallback(list.id());
         // `bind_heaps_root_pso_cold` already bound `self.heaps[0]`; defensively require it.
         if self.heaps[0] == 0 || self.host_heaps[0] != self.heaps[0] {
             rt_drop_cleared_log(hash, 0, 0, 0, RtDropUnmade::view_only(outputs.len() as u32));
@@ -15418,6 +15525,16 @@ impl State {
             false
         };
         if !native && !ser_dispatched {
+            let pod_safe = crate::host::frame_compiler::enabled()
+                && !rt_order.before
+                && !rt_order.after
+                && !p.window_visibility_barrier
+                && !p.post_temporal_barrier
+                && !(cull_chain && crate::cullfirst::cull_wait_chain())
+                && !crate::gametaa::follows(p);
+            if crate::host::frame_compiler::enabled() && !pod_safe {
+                crate::host::frame_compiler::mark_pod_fallback(list.id());
+            }
             let max_x = if dy == 1 && dz == 1 {
                 max_1d_x
             } else {
@@ -15440,16 +15557,66 @@ impl State {
                                 for (base, nx) in parts(dx) {
                                     list.list.SetComputeRoot32BitConstant(param, base, dword);
                                     list.list.Dispatch(nx, ny, nz);
+                                    if pod_safe {
+                                        crate::host::frame_compiler::pod_record_root_constants(
+                                            list.id(),
+                                            pod_queue_id(list),
+                                            true,
+                                            param as u16,
+                                            dword as u16,
+                                            &[base],
+                                        );
+                                        crate::host::frame_compiler::pod_record_dispatch(
+                                            list.id(),
+                                            pod_queue_id(list),
+                                            crate::host::frame_arena::DispatchOp {
+                                                pso_id: 0,
+                                                groups_x: nx,
+                                                groups_y: ny,
+                                                groups_z: nz,
+                                                pass_id: 0,
+                                                flags: 0,
+                                            },
+                                        );
+                                    }
                                 }
                             }
                         }
                         list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                        if pod_safe {
+                            crate::host::frame_compiler::pod_record_root_constants(
+                                list.id(),
+                                pod_queue_id(list),
+                                true,
+                                param as u16,
+                                dword as u16,
+                                &[0],
+                            );
+                        }
                     }
                     self.sent.forget(true, param);
                 }
                 // SAFETY: an open list with everything set.
-                _ => unsafe { list.list.Dispatch(dx, dy, dz) },
+                _ => {
+                    unsafe { list.list.Dispatch(dx, dy, dz) };
+                    if pod_safe {
+                        crate::host::frame_compiler::pod_record_dispatch(
+                            list.id(),
+                            pod_queue_id(list),
+                            crate::host::frame_arena::DispatchOp {
+                                pso_id: 0,
+                                groups_x: dx,
+                                groups_y: dy,
+                                groups_z: dz,
+                                pass_id: 0,
+                                flags: 0,
+                            },
+                        );
+                    }
+                }
             }
+        } else if crate::host::frame_compiler::enabled() {
+            crate::host::frame_compiler::mark_pod_fallback(list.id());
         }
         if rt_order.after {
             crate::barriers::full(list);
@@ -16633,6 +16800,7 @@ impl State {
             self.sent.sync_cbvs(list, false);
             crate::query::before_draw(list);
             let (mx, my, mz) = if infinite_gpu_sim() == InfiniteGpuSim::Tiny { (1, 1, 1) } else { (x, y, z) };
+            crate::host::frame_compiler::mark_pod_fallback(list.id());
             match p.mesh_exec {
                 crate::legacy::MeshExec::Native => unsafe { list.list7.DispatchMesh(mx, my, mz) },
                 crate::legacy::MeshExec::CornerVs { vertices_per_group } => {
@@ -22545,6 +22713,24 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if hud.is_some() || frontend.is_some() || movie.is_some() {
+                crate::host::frame_compiler::mark_pod_fallback(list.id());
+            } else {
+                crate::host::frame_compiler::pod_record_draw(
+                    list.id(),
+                    pod_queue_id(list),
+                    crate::host::frame_arena::DrawOp {
+                        pso_id: 0,
+                        vertex_or_index_count: count,
+                        instance_count: instances,
+                        first_vertex_or_index: from,
+                        base_vertex: 0,
+                        first_instance,
+                        pass_id: 0,
+                        flags: 0,
+                    },
+                );
+            }
             if pass_hoist_should_latch_drawn(
                 mdei_pass_hoist_mode(),
                 prepared.is_some_and(|p| p.any_stores || p.any_uav_writes),
@@ -22725,6 +22911,7 @@ impl State {
             RECT { left: right as i32, top: 0, right: width as i32, bottom: height as i32 },
         ];
         // SAFETY: open list; target RTV handle was bound on this pass.
+        crate::host::frame_compiler::mark_pod_fallback(list.id());
         unsafe { list.list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], Some(&sides)) };
         let shown = D3D12_VIEWPORT { TopLeftX: left, Width: inner, ..*viewport };
         viewports(list, &[shown]);
@@ -22877,6 +23064,7 @@ impl State {
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.
+            crate::host::frame_compiler::mark_pod_fallback(list.id());
             unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
         }
         true
@@ -22998,6 +23186,24 @@ impl State {
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 }
             };
+            if hud.is_some() || movie.is_some() || expand_rects {
+                crate::host::frame_compiler::mark_pod_fallback(list.id());
+            } else {
+                crate::host::frame_compiler::pod_record_draw(
+                    list.id(),
+                    pod_queue_id(list),
+                    crate::host::frame_arena::DrawOp {
+                        pso_id: 0,
+                        vertex_or_index_count: indices,
+                        instance_count: instances,
+                        first_vertex_or_index: first,
+                        base_vertex: base,
+                        first_instance,
+                        pass_id: 0,
+                        flags: 1,
+                    },
+                );
+            }
             if pass_hoist_should_latch_drawn(mdei_pass_hoist_mode(), p.any_stores || p.any_uav_writes) {
                 self.pass_has_drawn = true;
             }
@@ -25497,6 +25703,7 @@ impl State {
             list.note_draw_work(writes_uav);
             crate::query::before_draw(list);
             // SAFETY: open list with draw state bound by `prepare_with_pipeline`.
+            crate::host::frame_compiler::mark_pod_fallback(list.id());
             unsafe {
                 if exec_kind == 1 {
                     list.list.DrawIndexedInstanced(
@@ -25909,6 +26116,7 @@ impl State {
         // Before emitting Draw #0 (or any non-prepass run/fallback), flush all
         // staged pre-pass indirect runs under ONE single coalesced `gather_cs`
         // strictly BEFORE Draw #0 and latch `self.pass_has_drawn = true`.
+        crate::host::frame_compiler::mark_pod_fallback(list.id());
         if self.mdei_run.prepass_pending {
             let baseline = self.snapshot_prepass_entry(0, 0, 0, 0, kind, false, false);
             debug_assert!(
@@ -29753,10 +29961,35 @@ pub fn is_null_exec() -> bool {
     infinite_gpu_sim() == InfiniteGpuSim::NullExec
 }
 
+/// Maps `HostList::alloc_kind()` (`DIRECT=0`, `COMPUTE=2`) to queue ID (`0` or `1`).
+#[inline(always)]
+fn pod_queue_id(list: &HostList) -> u32 {
+    if list.alloc_kind() == crate::allocators::COMPUTE {
+        crate::queues::COMPUTE as u32
+    } else {
+        crate::queues::GRAPHICS as u32
+    }
+}
+
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
+    if crate::host::frame_compiler::enabled() && !viewports.is_empty() {
+        let mut pod = [crate::host::frame_compiler::ViewportPod::default(); 16];
+        let n = viewports.len().min(pod.len());
+        for (dst, src) in pod[..n].iter_mut().zip(&viewports[..n]) {
+            *dst = crate::host::frame_compiler::ViewportPod {
+                top_left_x: src.TopLeftX,
+                top_left_y: src.TopLeftY,
+                width: src.Width,
+                height: src.Height,
+                min_depth: src.MinDepth,
+                max_depth: src.MaxDepth,
+            };
+        }
+        crate::host::frame_compiler::pod_record_viewports(list.id(), pod_queue_id(list), &pod[..n]);
+    }
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
@@ -29773,14 +30006,29 @@ pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
         }
         // SAFETY: an open list with clamped test-only scissor rects.
         unsafe { list.list.RSSetScissorRects(&clamped[..n]) };
+        crate::host::frame_compiler::mark_pod_fallback(list.id());
         return;
     }
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
+    if crate::host::frame_compiler::enabled() && !rects.is_empty() {
+        let mut pod = [crate::host::frame_compiler::ScissorPod::default(); 16];
+        let n = rects.len().min(pod.len());
+        for (dst, src) in pod[..n].iter_mut().zip(&rects[..n]) {
+            *dst = crate::host::frame_compiler::ScissorPod {
+                left: src.left,
+                top: src.top,
+                right: src.right,
+                bottom: src.bottom,
+            };
+        }
+        crate::host::frame_compiler::pod_record_scissors(list.id(), pod_queue_id(list), &pod[..n]);
+    }
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
     // SAFETY: an open list.
+    crate::host::frame_compiler::mark_pod_fallback(list.id());
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
 
@@ -29788,6 +30036,7 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
+    crate::host::frame_compiler::mark_pod_fallback(list.id());
     unsafe { list.list.OMSetStencilRef(reference) };
 }
 
@@ -29798,12 +30047,14 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     });
     if crate::host::host().is_some_and(|h| h.depth_bounds()) {
         // SAFETY: an open list on a device that supports depth bounds; `list7` inherits `List1`.
+        crate::host::frame_compiler::mark_pod_fallback(list.id());
         unsafe { list.list7.OMSetDepthBounds(min, max) };
     }
 }
 
 /// Forwards `RSSetShadingRate` via `crate::vrs` (Tier 1/2 clamping + screen-space combiner gate).
 pub(crate) fn shading_rate(list: &HostList, base: u32, combiners: Option<[u32; 2]>) {
+    crate::host::frame_compiler::mark_pod_fallback(list.id());
     crate::vrs::set_shading_rate(list, base, combiners);
 }
 
