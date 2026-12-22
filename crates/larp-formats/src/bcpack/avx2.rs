@@ -1656,7 +1656,14 @@ fn bc7_index_fields_swar(ix: u64, b: u32, anchors: u16) -> u64 {
         let p = 15 - left.leading_zeros();
         left &= !(1 << p);
         let top = p * b + b - 1;
-        v = (v & ((1u64 << top) - 1)) | ((v >> (top + 1)) << top);
+        // The highest anchor can sit at bit 63 (mode 6, `b == 4`, `p == 15`):
+        // there are no bits above it to shift down, and `v >> 64` would panic
+        // in debug builds / wrap in release. Just drop the top bit.
+        if top == 63 {
+            v &= (1u64 << 63) - 1;
+        } else {
+            v = (v & ((1u64 << top) - 1)) | ((v >> (top + 1)) << top);
+        }
     }
     v
 }
@@ -1735,6 +1742,26 @@ mod tests {
     use crate::bcpack::{decode, synth};
 
     #[test]
+    #[test]
+    fn index_fields_swar_drops_top_anchor_at_bit_63() {
+        // Mode 6 uses `b == 4` and `ANCHOR2` selects index 15 for many
+        // partitions: the anchor bit is bit 63, with nothing above it to
+        // shift down. Previously `v >> 64` panicked in debug builds and
+        // corrupted the packed indices in release.
+        // Nibble 15 = 0xA (bits 60..64), nibble 0 = 0x5, anchors at 15 and 0.
+        assert_eq!(
+            bc7_index_fields_swar(0xA000_0000_0000_0005, 4, 1 | (1 << 15)),
+            0x1000_0000_0000_0005
+        );
+        // Anchor only at 15: just clear bit 63.
+        assert_eq!(
+            bc7_index_fields_swar(0xF000_0000_0000_0005, 4, 1 << 15),
+            0x7000_0000_0000_0005
+        );
+        // Anchor only at 0: low field drops its top bit, rest shifts down 1.
+        assert_eq!(bc7_index_fields_swar(0x0000_0000_0000_000F, 4, 1), 0x7);
+    }
+
     fn avx2_segment_search_matches_scalar_all_models_and_slots() {
         if !(std::is_x86_feature_detected!("avx2")
             && std::is_x86_feature_detected!("bmi1")
