@@ -2073,8 +2073,9 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
+        let patcher_v2 = super::mirror::gpu_desc_patcher_v2_enabled();
         let want_uav = super::mirror::gpu_desc_patcher_enabled()
-            && super::mirror::desc_patcher_skip_cpu_mirror_enabled();
+            && (super::mirror::desc_patcher_skip_cpu_mirror_enabled() || patcher_v2);
         let table = |what: &'static str, allow_uav: bool| {
             (!sampler)
                 .then(|| {
@@ -2085,7 +2086,16 @@ impl HostHeap {
                     let (made, is_uav) = if allow_uav {
                         match host.card_mapped_buffer_as(crate::hostmem::Pool::Bind, bytes, true) {
                             Some(made) => (Some(made), true),
-                            None => (host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes), false),
+                            None => {
+                                if patcher_v2 {
+                                    super::mirror::patcher::note_v2_fallback();
+                                    tracing::info!(
+                                        what,
+                                        "descriptor: ReBAR UAV unavailable for patcher_v2; falling back to non-UAV buffer"
+                                    );
+                                }
+                                (host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes), false)
+                            }
                         }
                     } else {
                         (host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes), false)
@@ -2146,7 +2156,7 @@ impl HostHeap {
             None
         };
         if !sampler
-            && super::mirror::desc_patcher_skip_cpu_mirror_enabled()
+            && (super::mirror::desc_patcher_skip_cpu_mirror_enabled() || patcher_v2)
             && super::mirror::gpu_desc_patcher_enabled()
             && let Some(ind) = indirection.as_ref()
             && ind.is_uav_capable()

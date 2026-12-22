@@ -580,14 +580,24 @@ struct FenceSpan {
     end_offset: u64,
 }
 
+/// Sanitizes a raw D3D12 `ID3D12Fence::GetCompletedValue()` return value so the
+/// `u64::MAX` device-removal/TDR sentinel is never treated as fence completion.
+#[inline(always)]
+pub(crate) const fn sanitize_fence_completed(completed: u64) -> u64 {
+    if completed == u64::MAX { 0 } else { completed }
+}
+
 /// Pure fence-tracked ring allocator core (power-of-two capacity, exact wrap
-/// alignment, monotonic head/tail). Directly unit-testable without D3D12.
+/// alignment, monotonic head/tail and monotonic completed/committed fences).
+/// Directly unit-testable without D3D12.
 pub(crate) struct RebarRingCore {
     capacity: u64,
     mask: u64,
     head: u64,
     tail: u64,
     last_committed: u64,
+    last_completed_fence: u64,
+    last_committed_fence: u64,
     in_flight: VecDeque<FenceSpan>,
 }
 
@@ -603,6 +613,8 @@ impl RebarRingCore {
             head: 0,
             tail: 0,
             last_committed: 0,
+            last_completed_fence: 0,
+            last_committed_fence: 0,
             in_flight: VecDeque::new(),
         })
     }
@@ -628,15 +640,35 @@ impl RebarRingCore {
         self.in_flight.len()
     }
 
-    /// Reclaims every span whose `fence_value <= completed_fence`.
-    /// Callers querying D3D12 fences MUST sanitize `u64::MAX` device loss to `0`
-    /// via `crate::host::fence_completed_value` before calling.
-    pub(crate) fn reclaim(&mut self, completed_fence: u64) -> u64 {
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn last_completed_fence(&self) -> u64 {
+        self.last_completed_fence
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn last_committed_fence(&self) -> u64 {
+        self.last_committed_fence
+    }
+
+    /// Reclaims every span whose `fence_value <= completed`.
+    /// Ignores the `u64::MAX` TDR/device-removal sentinel and enforces monotonic
+    /// completion so slots never overwrite in-flight GPU reads.
+    /// Returns `(reclaimed_bytes, reclaimed_spans)`.
+    pub(crate) fn reclaim_completed_spans(&mut self, completed: u64) -> (u64, u64) {
+        if completed == u64::MAX {
+            return (0, 0);
+        }
+        let effective = self.last_completed_fence.max(completed);
+        self.last_completed_fence = effective;
         let old_tail = self.tail;
+        let mut spans = 0u64;
         while let Some(&front) = self.in_flight.front() {
-            if front.fence_value <= completed_fence {
+            if front.fence_value <= effective {
                 self.tail = self.tail.max(front.end_offset);
                 self.in_flight.pop_front();
+                spans += 1;
             } else {
                 break;
             }
@@ -648,15 +680,34 @@ impl RebarRingCore {
             self.tail = 0;
             self.last_committed = 0;
         }
-        reclaimed
+        (reclaimed, spans)
     }
 
-    /// Tags all uncommitted allocations made since the previous commit with
-    /// `fence_value`. Coalesces repeated commits under the same fence value.
+    /// Reclaims every span whose `fence_value <= completed` (TDR-safe).
+    #[inline]
+    pub(crate) fn reclaim_completed(&mut self, completed: u64) -> u64 {
+        self.reclaim_completed_spans(completed).0
+    }
+
+    /// Reclaims every span whose `fence_value <= completed_fence` (TDR-safe).
+    #[inline]
+    pub(crate) fn reclaim(&mut self, completed_fence: u64) -> u64 {
+        self.reclaim_completed(completed_fence)
+    }
+
+    /// Tags all uncommitted allocations made since the previous commit with a
+    /// real monotonic queue `fence_value`. Clamps strictly above
+    /// `last_completed_fence` and coalesces repeated commits under the same or
+    /// earlier fence value so newly written slices are never reclaimed early.
     pub(crate) fn commit_fence(&mut self, fence_value: u64) {
         if self.head <= self.last_committed {
             return;
         }
+        let min_fence = self
+            .last_completed_fence
+            .saturating_add(1)
+            .max(self.last_committed_fence);
+        let fence_value = fence_value.max(min_fence);
         if let Some(back) = self.in_flight.back_mut() {
             if fence_value <= back.fence_value {
                 // Conservative: hold newer writes until at least `back.fence_value`.
@@ -669,6 +720,7 @@ impl RebarRingCore {
             fence_value,
             end_offset: self.head,
         });
+        self.last_committed_fence = fence_value;
         self.last_committed = self.head;
     }
 
@@ -818,22 +870,56 @@ impl RebarRing {
         core.free_bytes() >= size && core.can_fit(size, align)
     }
 
-    /// Reclaims spans completed at `completed_fence`.
+    /// Reclaims spans completed at `completed` (ignoring `u64::MAX` TDR sentinel
+    /// and enforcing monotonic queue-fence completion).
     #[inline]
-    pub(crate) fn reclaim(&self, completed_fence: u64) -> u64 {
+    pub(crate) fn reclaim_completed(&self, completed: u64) -> u64 {
         self.core
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .reclaim(completed_fence)
+            .reclaim_completed(completed)
     }
 
-    /// Commits all uncommitted allocations to `fence_value`.
+    /// Reclaims spans completed at `completed`, returning `(bytes, spans)`.
+    #[inline]
+    pub(crate) fn reclaim_completed_spans(&self, completed: u64) -> (u64, u64) {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reclaim_completed_spans(completed)
+    }
+
+    /// Reclaims spans completed at `completed_fence` (TDR-safe alias).
+    #[inline]
+    pub(crate) fn reclaim(&self, completed_fence: u64) -> u64 {
+        self.reclaim_completed(completed_fence)
+    }
+
+    /// Commits all uncommitted allocations to monotonic queue `fence_value`.
     #[inline]
     pub(crate) fn commit_fence(&self, fence_value: u64) {
         self.core
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .commit_fence(fence_value);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn last_completed_fence(&self) -> u64 {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_completed_fence()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn last_committed_fence(&self) -> u64 {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_committed_fence()
     }
 
     /// Allocates an aligned slice inside the persistent ring.
@@ -853,7 +939,7 @@ impl RebarRing {
         })
     }
 
-    /// Reclaims up to `completed_fence` before attempting `alloc`.
+    /// Reclaims up to `completed_fence` (TDR-safe) before attempting `alloc`.
     #[allow(dead_code)]
     pub(crate) fn alloc_reclaiming(
         &self,
@@ -863,7 +949,7 @@ impl RebarRing {
     ) -> Result<RebarSlice, RebarAllocError> {
         let offset = {
             let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-            core.reclaim(completed_fence);
+            core.reclaim_completed(completed_fence);
             core.alloc(size, align)?
         };
         // SAFETY: `offset + size <= self.capacity` within the live mapped buffer.
@@ -1078,6 +1164,223 @@ pub(crate) fn note_cpu_write_skipped() {
     PATCHER_STATS.cpu_writes_skipped.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Stage 0 counters for `V7-E3` async `COMPUTE` descriptor patcher v2.
+#[derive(Default)]
+pub(crate) struct PatcherV2Stats {
+    dispatches: AtomicU64,
+    slots_patched: AtomicU64,
+    waits_elided: AtomicU64,
+    rebar_reclaims: AtomicU64,
+    fallbacks: AtomicU64,
+    last_log_ms: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PatcherV2Telemetry {
+    pub patcher_v2_dispatches: u64,
+    pub patcher_v2_slots_patched: u64,
+    pub patcher_v2_waits_elided: u64,
+    pub patcher_v2_rebar_reclaims: u64,
+    pub patcher_v2_fallbacks: u64,
+}
+
+impl PatcherV2Stats {
+    #[inline]
+    pub(crate) fn snapshot(&self) -> PatcherV2Telemetry {
+        PatcherV2Telemetry {
+            patcher_v2_dispatches: self.dispatches.load(Ordering::Relaxed),
+            patcher_v2_slots_patched: self.slots_patched.load(Ordering::Relaxed),
+            patcher_v2_waits_elided: self.waits_elided.load(Ordering::Relaxed),
+            patcher_v2_rebar_reclaims: self.rebar_reclaims.load(Ordering::Relaxed),
+            patcher_v2_fallbacks: self.fallbacks.load(Ordering::Relaxed),
+        }
+    }
+
+    fn maybe_log_5s(&self, now_ms: u64) {
+        let prev_ms = self.last_log_ms.load(Ordering::Relaxed);
+        if prev_ms == 0 {
+            let _ = self.last_log_ms.compare_exchange(
+                0,
+                now_ms.max(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            return;
+        }
+        if now_ms.saturating_sub(prev_ms) < 5_000 {
+            return;
+        }
+        if self
+            .last_log_ms
+            .compare_exchange(prev_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let s = self.snapshot();
+        tracing::info!(
+            patcher_v2_dispatches = s.patcher_v2_dispatches,
+            patcher_v2_slots_patched = s.patcher_v2_slots_patched,
+            patcher_v2_waits_elided = s.patcher_v2_waits_elided,
+            patcher_v2_rebar_reclaims = s.patcher_v2_rebar_reclaims,
+            patcher_v2_fallbacks = s.patcher_v2_fallbacks,
+            "V7-E3 async compute patcher_v2 5s telemetry"
+        );
+    }
+}
+
+static PATCHER_V2_STATS: PatcherV2Stats = PatcherV2Stats {
+    dispatches: AtomicU64::new(0),
+    slots_patched: AtomicU64::new(0),
+    waits_elided: AtomicU64::new(0),
+    rebar_reclaims: AtomicU64::new(0),
+    fallbacks: AtomicU64::new(0),
+    last_log_ms: AtomicU64::new(0),
+};
+
+/// Records one `patcher_v2` fallback (ReBAR UAV unavailable, ring/allocator
+/// pressure, conflict escalation, or async queue init failure).
+#[inline(always)]
+pub(crate) fn note_v2_fallback() {
+    PATCHER_V2_STATS.fallbacks.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Snapshot of Stage 0 `patcher_v2` counters.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn patcher_v2_telemetry() -> PatcherV2Telemetry {
+    PATCHER_V2_STATS.snapshot()
+}
+
+/// Tracks the latest async `COMPUTE` patch epoch and fence value so consumer
+/// queues elide redundant `Wait` calls whenever `dirty_ring.epoch()` has not
+/// advanced or the GPU fence has already completed (with `u64::MAX` TDR safety).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AsyncWaitTracker {
+    last_submitted_epoch: u64,
+    last_submitted_fence: u64,
+    last_waited_fence: u64,
+}
+
+impl AsyncWaitTracker {
+    #[inline]
+    pub(crate) fn record_submit(&mut self, epoch: u64, fence_value: u64) {
+        self.last_submitted_epoch = self.last_submitted_epoch.max(epoch);
+        self.last_submitted_fence = self.last_submitted_fence.max(fence_value);
+    }
+
+    /// Returns `Some(fence_value)` only when a consumer `Wait` is strictly
+    /// required; returns `None` (wait elided) when no fence was submitted, the
+    /// GPU already completed `last_submitted_fence`, or the consumer already
+    /// waited at the same epoch. Sanitizes `u64::MAX` device loss to `0`.
+    #[inline]
+    pub(crate) fn required_wait(&mut self, current_epoch: u64, raw_completed: u64) -> Option<u64> {
+        let target = self.last_submitted_fence;
+        if target == 0 {
+            return None;
+        }
+        let completed = sanitize_fence_completed(raw_completed);
+        if completed >= target {
+            self.last_waited_fence = self.last_waited_fence.max(target);
+            return None;
+        }
+        if self.last_waited_fence >= target && current_epoch <= self.last_submitted_epoch {
+            return None;
+        }
+        self.last_waited_fence = target;
+        Some(target)
+    }
+}
+
+const MAX_ASYNC_ALLOCATORS: usize = 16;
+
+struct AsyncComputeState {
+    next_fence: u64,
+    free_allocs: Vec<ID3D12CommandAllocator>,
+    in_flight_allocs: VecDeque<(u64, ID3D12CommandAllocator)>,
+    cmd_list: Option<ID3D12GraphicsCommandList7>,
+    in_flight_uploads: VecDeque<(u64, ID3D12Resource)>,
+    wait_tracker: AsyncWaitTracker,
+}
+
+// SAFETY: D3D12 queue/fence/allocator/command-list objects are free-threaded;
+// `state` serializes reset/record/execute/signal on the async patch queue.
+unsafe impl Send for AsyncComputePatchQueue {}
+unsafe impl Sync for AsyncComputePatchQueue {}
+
+/// Self-contained `D3D12_COMMAND_LIST_TYPE_COMPUTE` submission queue, monotonic
+/// `ID3D12Fence`, and dedicated `RebarRing` for `V7-E3` `patcher_v2`.
+struct AsyncComputePatchQueue {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    staging: Option<RebarRing>,
+    state: Mutex<AsyncComputeState>,
+}
+
+impl AsyncComputePatchQueue {
+    fn new(
+        host: &crate::host::Host,
+        device: &ID3D12Device,
+        compute_queue: Option<&ID3D12CommandQueue>,
+    ) -> Option<Self> {
+        let queue = match compute_queue {
+            Some(q) => q.clone(),
+            None => {
+                // SAFETY: plain creation of a dedicated COMPUTE command queue.
+                let desc = D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+                    Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+                    NodeMask: 0,
+                };
+                match unsafe { device.CreateCommandQueue(&desc) } {
+                    Ok(q) => q,
+                    Err(err) => {
+                        tracing::warn!(?err, "V7-E3 patcher_v2: failed to create async COMPUTE queue");
+                        return None;
+                    }
+                }
+            }
+        };
+        // SAFETY: live D3D12 device.
+        let fence: ID3D12Fence = match unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) } {
+            Ok(f) => f,
+            Err(err) => {
+                tracing::warn!(?err, "V7-E3 patcher_v2: failed to create async patch fence");
+                return None;
+            }
+        };
+        let staging = match RebarRing::new(host, DEFAULT_PATCH_RING_BYTES) {
+            Some(ring) => Some(ring),
+            None if super::rebar_desc_ring_enabled() => {
+                note_v2_fallback();
+                None
+            }
+            None => {
+                note_v2_fallback();
+                return None;
+            }
+        };
+        Some(Self {
+            queue,
+            fence,
+            staging,
+            state: Mutex::new(AsyncComputeState {
+                next_fence: 1,
+                free_allocs: Vec::new(),
+                in_flight_allocs: VecDeque::new(),
+                cmd_list: None,
+                in_flight_uploads: VecDeque::new(),
+                wait_tracker: AsyncWaitTracker::default(),
+            }),
+        })
+    }
+
+    fn completed_fence(&self) -> u64 {
+        crate::host::fence_completed_value(&self.fence)
+    }
+}
+
 /// Stages `bytes` into `ring` after verifying exact headroom; returns `None`
 /// (updating `stats`) when ReBAR is unavailable or headroom `< needed`.
 #[inline]
@@ -1213,14 +1516,18 @@ impl GpuDescriptorPatcher {
         })
     }
 
-    /// Reclaims transient upload buffers whose GPU frame fence has landed.
-    fn reclaim_uploads(&self, landed_frame: u64) {
+    /// Reclaims transient upload buffers whose monotonic queue fence has landed
+    /// (never reclaims on `u64::MAX` TDR/device-removal sentinel).
+    fn reclaim_uploads(&self, completed_fence: u64) {
+        if completed_fence == u64::MAX {
+            return;
+        }
         let mut q = self
             .in_flight_uploads
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         while let Some((fence, _)) = q.front() {
-            if *fence <= landed_frame {
+            if *fence <= completed_fence {
                 let _ = q.pop_front();
             } else {
                 break;
@@ -1241,11 +1548,10 @@ impl GpuDescriptorPatcher {
         self.staging.as_ref()
     }
 
-    /// Encodes `batch` into the patcher's persistent ReBAR staging ring using
-    /// the shared headroom-checked staging helper (`REBAR_RING_STATS`).
+    /// Encodes `batch` into an explicit staging ring (shared by `v1` and `v2`).
     #[inline]
-    pub(crate) fn encode(
-        &self,
+    fn encode_into(
+        staging: Option<&RebarRing>,
         batch: &PatchBatchEncoder,
         params: &PatchDispatchParams,
     ) -> Result<Option<EncodedPatchDispatch>, RebarAllocError> {
@@ -1260,12 +1566,12 @@ impl GpuDescriptorPatcher {
             std::slice::from_raw_parts(batch.records.as_ptr().cast::<u8>(), bytes_len)
         };
         let Some(slice) = stage_bytes_into_ring_or_fallback(
-            self.staging.as_ref(),
+            staging,
             raw,
             align_of::<PatchRecord>() as u64,
             &REBAR_RING_STATS,
         ) else {
-            return match self.staging.as_ref() {
+            return match staging {
                 Some(ring) if needed > ring.capacity() => Err(RebarAllocError::Oversized {
                     size: needed,
                     capacity: ring.capacity(),
@@ -1280,7 +1586,7 @@ impl GpuDescriptorPatcher {
                 }),
             };
         };
-        let capacity = self.staging.as_ref().map_or(needed, RebarRing::capacity);
+        let capacity = staging.map_or(needed, RebarRing::capacity);
         Ok(Some(batch.build_encoded_dispatch(
             slice.gpu_va,
             params,
@@ -1411,20 +1717,64 @@ impl GpuDescriptorPatcher {
         src_table: Option<&ID3D12Resource>,
         dst_meta: Option<&ID3D12Resource>,
     ) {
+        self.record_dispatch7_with_barriers(
+            cmd,
+            encoded,
+            dst_table,
+            src_table,
+            dst_meta,
+            patch_pre_barrier_flags(),
+            patch_post_barrier_flags(),
+        );
+    }
+
+    /// Records one async compute dispatch on a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+    /// `ID3D12GraphicsCommandList7` using `COMPUTE`-legal Enhanced Barriers
+    /// (omits `SYNC_ALL_SHADING`).
+    pub(crate) fn record_dispatch7_compute(
+        &self,
+        cmd: &ID3D12GraphicsCommandList7,
+        encoded: &EncodedPatchDispatch,
+        dst_table: &ID3D12Resource,
+        src_table: Option<&ID3D12Resource>,
+        dst_meta: Option<&ID3D12Resource>,
+    ) {
+        self.record_dispatch7_with_barriers(
+            cmd,
+            encoded,
+            dst_table,
+            src_table,
+            dst_meta,
+            patch_pre_barrier_flags_compute(),
+            patch_post_barrier_flags_compute(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_dispatch7_with_barriers(
+        &self,
+        cmd: &ID3D12GraphicsCommandList7,
+        encoded: &EncodedPatchDispatch,
+        dst_table: &ID3D12Resource,
+        src_table: Option<&ID3D12Resource>,
+        dst_meta: Option<&ID3D12Resource>,
+        pre: (
+            D3D12_BARRIER_SYNC,
+            D3D12_BARRIER_ACCESS,
+            D3D12_BARRIER_SYNC,
+            D3D12_BARRIER_ACCESS,
+        ),
+        post: (
+            D3D12_BARRIER_SYNC,
+            D3D12_BARRIER_ACCESS,
+            D3D12_BARRIER_SYNC,
+            D3D12_BARRIER_ACCESS,
+        ),
+    ) {
         if encoded.groups_x == 0 || encoded.constants.patch_count == 0 {
             return;
         }
-        let (pre_sync_before, pre_access_before, pre_sync_after, pre_access_after) =
-            patch_pre_barrier_flags();
-        emit_buffer_barriers7(
-            cmd,
-            dst_table,
-            dst_meta,
-            pre_sync_before,
-            pre_sync_after,
-            pre_access_before,
-            pre_access_after,
-        );
+        emit_buffer_barriers7(cmd, dst_table, dst_meta, pre.0, pre.2, pre.1, pre.3);
 
         // SAFETY: live resources and root signature match `patcher.hlsl`.
         // `patch_records` (`t0`) lives in persistent `GPU_UPLOAD` memory written
@@ -1450,17 +1800,7 @@ impl GpuDescriptorPatcher {
             cmd.Dispatch(encoded.groups_x, 1, 1);
         }
 
-        let (post_sync_before, post_access_before, post_sync_after, post_access_after) =
-            patch_post_barrier_flags();
-        emit_buffer_barriers7(
-            cmd,
-            dst_table,
-            dst_meta,
-            post_sync_before,
-            post_sync_after,
-            post_access_before,
-            post_access_after,
-        );
+        emit_buffer_barriers7(cmd, dst_table, dst_meta, post.0, post.2, post.1, post.3);
     }
 }
 
@@ -1495,6 +1835,47 @@ const fn patch_post_barrier_flags() -> (
         D3D12_BARRIER_SYNC_COMPUTE_SHADING,
         D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0),
+        D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+        ),
+    )
+}
+
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE`-legal pre-dispatch Enhanced Barrier flags
+/// (strictly omits `SYNC_ALL_SHADING`).
+#[inline(always)]
+const fn patch_pre_barrier_flags_compute() -> (
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_ACCESS,
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_ACCESS,
+) {
+    (
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COPY.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0),
+        D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_COPY_DEST.0
+                | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+        ),
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    )
+}
+
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE`-legal post-dispatch Enhanced Barrier flags
+/// (strictly omits `SYNC_ALL_SHADING`).
+#[inline(always)]
+const fn patch_post_barrier_flags_compute() -> (
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_ACCESS,
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_ACCESS,
+) {
+    (
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0),
         D3D12_BARRIER_ACCESS(
             D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
         ),
@@ -1637,8 +2018,29 @@ struct FullSyncJob {
 }
 
 fn record_copy_sync7(cmd: &ID3D12GraphicsCommandList7, job: &FullSyncJob) {
-    let pre_sync_before =
-        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0);
+    record_copy_sync7_with_barriers(
+        cmd,
+        job,
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0),
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0),
+    );
+}
+
+fn record_copy_sync7_compute(cmd: &ID3D12GraphicsCommandList7, job: &FullSyncJob) {
+    record_copy_sync7_with_barriers(
+        cmd,
+        job,
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0),
+        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0),
+    );
+}
+
+fn record_copy_sync7_with_barriers(
+    cmd: &ID3D12GraphicsCommandList7,
+    job: &FullSyncJob,
+    pre_sync_before: D3D12_BARRIER_SYNC,
+    post_sync_after: D3D12_BARRIER_SYNC,
+) {
     let pre_access_before = D3D12_BARRIER_ACCESS(
         D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
             | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
@@ -1666,8 +2068,6 @@ fn record_copy_sync7(cmd: &ID3D12GraphicsCommandList7, job: &FullSyncJob) {
             cmd.CopyBufferRegion(meta_buf, 0, &job.src_upload, *src_off, *meta_bytes);
         }
     }
-    let post_sync_after =
-        D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0);
     let post_access_after = D3D12_BARRIER_ACCESS(
         D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
     );
@@ -1777,62 +2177,79 @@ pub(super) fn should_gpu_patch_heap(skip_cpu: bool, sync_meta: bool) -> bool {
     skip_cpu || sync_meta
 }
 
-/// Drains coalesced dirty `IndirectionTable` (and, when
-/// `LARP_DESC_PATCHER_SKIP_CPU_MIRROR=1` with UAV-capable `strides`, paired
-/// `SLOT_META`) slot updates across all active view heaps, uploads them through
-/// the persistent `RebarRing`, and dispatches `patcher.hlsl` on the command list
-/// passed to `open_list7`.
-///
-/// Strictly gated behind `LARP_GPU_DESC_PATCHER=1` AND
-/// `LARP_DESC_PATCHER_SKIP_CPU_MIRROR=1` (plus per-heap single-writer check):
-/// when CPU `write_volatile` owns the buffers, this returns `0` immediately with
-/// zero GPU patcher init or dispatch, and `open_list7` is never called when zero
-/// dirty dispatches or full-sync recovery copies are queued.
-pub(crate) fn flush_active_heaps(
+fn global_async_queue(
     host: &crate::host::Host,
-    open_list7: impl FnOnce(&mut dyn FnMut(&ID3D12GraphicsCommandList7)),
-) -> u32 {
-    if !super::gpu_desc_patcher_enabled()
-        || !super::desc_patcher_skip_cpu_mirror_enabled()
-        || crate::host::lost()
-    {
-        return 0;
-    }
-    let _zone = larp_tracy::zone!("desc_patcher: flush_active_heaps");
-    let Some(patcher) = global_patcher(host) else {
-        super::super::host::for_each_view_heap(|heap| {
-            if let Some(ind) = heap.indirection()
-                && ind.skip_cpu_mirror()
-            {
-                ind.set_skip_cpu_mirror(false);
-                let _ = ind.full_sync_to_mapped();
-            }
-            if heap.skip_cpu_strides_mirror() {
-                heap.disable_skip_cpu_strides_mirror();
-                let _ = heap.full_sync_strides_to_mapped();
-            }
-        });
-        return 0;
-    };
-    let landed = crate::host::last_landed_frame();
-    if let Some(ring) = patcher.staging() {
-        ring.reclaim(landed);
-    }
-    patcher.reclaim_uploads(landed);
+    device: &ID3D12Device,
+    compute_queue: Option<&ID3D12CommandQueue>,
+) -> Option<&'static AsyncComputePatchQueue> {
+    static ASYNC_Q: OnceLock<Option<(usize, AsyncComputePatchQueue)>> = OnceLock::new();
+    let dev_raw = device.as_raw() as usize;
+    let stored = ASYNC_Q
+        .get_or_init(|| AsyncComputePatchQueue::new(host, device, compute_queue).map(|q| (dev_raw, q)))
+        .as_ref();
+    let (stored_dev, q) = stored?;
+    (*stored_dev == dev_raw).then_some(q)
+}
+
+#[cold]
+fn disable_skip_cpu_mirrors_and_sync() {
+    super::super::host::for_each_view_heap(|heap| {
+        if let Some(ind) = heap.indirection()
+            && ind.skip_cpu_mirror()
+        {
+            ind.set_skip_cpu_mirror(false);
+            let _ = ind.full_sync_to_mapped();
+        }
+        if heap.skip_cpu_strides_mirror() {
+            heap.disable_skip_cpu_strides_mirror();
+            let _ = heap.full_sync_strides_to_mapped();
+        }
+    });
+}
+
+#[cold]
+fn request_full_sync_all_uav_heaps() {
+    super::super::host::for_each_view_heap(|heap| {
+        if let Some(ind) = heap.indirection()
+            && ind.is_uav_capable()
+        {
+            ind.request_full_sync();
+        }
+    });
+}
+
+struct PendingDispatch {
+    encoded: EncodedPatchDispatch,
+    dst_buf: ID3D12Resource,
+    dst_meta: Option<ID3D12Resource>,
+    used_rebar: bool,
+}
+
+struct CollectedPatchWork {
+    pending_one: Option<PendingDispatch>,
+    pending_more: Vec<PendingDispatch>,
+    full_syncs: Vec<FullSyncJob>,
+    fallback_uploads: Vec<ID3D12Resource>,
+    max_epoch: u64,
+    escalations: u64,
+}
+
+/// Drains coalesced dirty entries across all active view heaps while holding
+/// `SHADER_HEAPS.read()` + `patch_encoder` locks, and returns only owned
+/// dispatch records so callers drop BOTH locks before opening command lists.
+fn collect_pending_heaps(
+    host: &crate::host::Host,
+    patcher: &GpuDescriptorPatcher,
+    staging: Option<&RebarRing>,
+) -> CollectedPatchWork {
     let rebar_fallback_on = super::rebar_desc_ring_enabled();
     let mut fallback_uploads: Vec<ID3D12Resource> = Vec::new();
-
-    // Zero-alloc inline slot for the common 0- or 1-view-heap case; drop
-    // `SHADER_HEAPS.read()` and `patch_encoder` before opening `PreBatch`.
-    struct PendingDispatch {
-        encoded: EncodedPatchDispatch,
-        dst_buf: ID3D12Resource,
-        dst_meta: Option<ID3D12Resource>,
-        used_rebar: bool,
-    }
     let mut pending_one: Option<PendingDispatch> = None;
     let mut pending_more: Vec<PendingDispatch> = Vec::new();
     let mut full_syncs: Vec<FullSyncJob> = Vec::new();
+    let mut max_epoch = 0u64;
+    let mut escalations = 0u64;
+
     super::super::host::for_each_view_heap(|heap| {
         let Some(ind) = heap.indirection() else {
             return;
@@ -1859,7 +2276,9 @@ pub(crate) fn flush_active_heaps(
         let dirty = heap.dirty_ring();
         let mut enc = heap.patch_encoder();
         if force_full_sync {
-            enc.set_last_epoch(dirty.epoch());
+            let cur_epoch = dirty.epoch();
+            enc.set_last_epoch(cur_epoch);
+            max_epoch = max_epoch.max(cur_epoch);
             tracing::debug!(
                 epoch = enc.last_epoch(),
                 sync_meta,
@@ -1893,7 +2312,9 @@ pub(crate) fn flush_active_heaps(
         match drain {
             DirtyDrain::Unchanged => return,
             DirtyDrain::Overflow { current_epoch } => {
+                max_epoch = max_epoch.max(current_epoch);
                 if skip_cpu || sync_meta {
+                    escalations += 1;
                     tracing::debug!(
                         current_epoch,
                         sync_meta,
@@ -1908,12 +2329,15 @@ pub(crate) fn flush_active_heaps(
                 }
                 return;
             }
-            DirtyDrain::Exact { .. } => {}
+            DirtyDrain::Exact { current_epoch, .. } => {
+                max_epoch = max_epoch.max(current_epoch);
+            }
         }
         if enc.is_empty() {
             return;
         }
         if sync_meta && enc.has_meta_slot_conflict() {
+            escalations += 1;
             tracing::debug!(
                 "V6-E3 desc patcher: concurrent physical SLOT_META conflict detected; escalating to full-sync"
             );
@@ -1927,7 +2351,7 @@ pub(crate) fn flush_active_heaps(
             dst_meta_count: meta_count,
             dispatch_flags: 0,
         };
-        match patcher.encode(&enc, &params) {
+        match GpuDescriptorPatcher::encode_into(staging, &enc, &params) {
             Ok(Some(encoded)) => {
                 let item = PendingDispatch {
                     encoded,
@@ -1951,7 +2375,8 @@ pub(crate) fn flush_active_heaps(
                     && let Some((encoded, upload_buf)) =
                         patcher.encode_upload_fallback(host, &enc, &params)
                 {
-                    let stats = REBAR_RING_STATS.snapshot(patcher.staging());
+                    escalations += 1;
+                    let stats = REBAR_RING_STATS.snapshot(staging);
                     tracing::debug!(
                         ?err,
                         ring_capacity = stats.ring_capacity,
@@ -1977,6 +2402,7 @@ pub(crate) fn flush_active_heaps(
                         pending_more.push(item);
                     }
                 } else if skip_cpu || sync_meta {
+                    escalations += 1;
                     tracing::debug!(
                         ?err,
                         "V6-E3 desc patcher: ReBAR staging full with CPU mirror skipped; escalating to full-sync"
@@ -1993,7 +2419,345 @@ pub(crate) fn flush_active_heaps(
         }
     });
 
-    if pending_one.is_none() && full_syncs.is_empty() {
+    CollectedPatchWork {
+        pending_one,
+        pending_more,
+        full_syncs,
+        fallback_uploads,
+        max_epoch,
+        escalations,
+    }
+}
+
+/// `V7-E3` async `COMPUTE`-queue descriptor patcher v2 (`LARP_GPU_DESC_PATCHER_V2=1`).
+///
+/// Uses a dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (or optional caller
+/// `compute_queue`), monotonic `ID3D12Fence` reclamation (sanitizing `u64::MAX`
+/// TDR sentinels), and `COMPUTE`-legal Enhanced `emit_buffer_barriers7`.
+/// Drops `SHADER_HEAPS.read()` and `patch_encoder` locks strictly before
+/// opening command lists, preserves `PATCH_FLAG_META_AT_PHYS` null-guards and
+/// `has_meta_slot_conflict()` full-sync escalation, and returns
+/// `Some((fence, fence_val))` only when a patch batch actually ran so consumers
+/// elide redundant `Wait` calls whenever `dirty_ring.epoch()` has not advanced.
+#[allow(dead_code)]
+pub(crate) fn dispatch_async_compute_pending(
+    host: &crate::host::Host,
+    device: &ID3D12Device,
+    compute_queue: Option<&ID3D12CommandQueue>,
+) -> Option<(ID3D12Fence, u64)> {
+    if !super::gpu_desc_patcher_enabled()
+        || !super::gpu_desc_patcher_v2_enabled()
+        || crate::host::lost()
+    {
+        return None;
+    }
+    let _zone = larp_tracy::zone!("desc_patcher_v2: dispatch_async_compute_pending");
+    let Some(patcher) = global_patcher(host) else {
+        note_v2_fallback();
+        disable_skip_cpu_mirrors_and_sync();
+        return None;
+    };
+    let Some(async_q) = global_async_queue(host, device, compute_queue) else {
+        note_v2_fallback();
+        disable_skip_cpu_mirrors_and_sync();
+        return None;
+    };
+
+    // Reclaim completed async patch-queue ring spans, allocators, and upload
+    // buffers using real monotonic fence values (sanitized for `u64::MAX` TDR).
+    let completed = async_q.completed_fence();
+    if let Some(ring) = async_q.staging.as_ref() {
+        let (_, spans) = ring.reclaim_completed_spans(completed);
+        if spans > 0 {
+            PATCHER_V2_STATS
+                .rebar_reclaims
+                .fetch_add(spans, Ordering::Relaxed);
+        }
+    }
+    {
+        let mut st = async_q.state.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some((f, _)) = st.in_flight_allocs.front() {
+            if *f <= completed {
+                if let Some((_, alloc)) = st.in_flight_allocs.pop_front() {
+                    st.free_allocs.push(alloc);
+                }
+            } else {
+                break;
+            }
+        }
+        while let Some((f, _)) = st.in_flight_uploads.front() {
+            if *f <= completed {
+                let _ = st.in_flight_uploads.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    // `SHADER_HEAPS.read()` and `patch_encoder` are acquired and released
+    // strictly inside `collect_pending_heaps` before touching D3D12 command lists.
+    let work = collect_pending_heaps(host, patcher, async_q.staging.as_ref());
+    if work.escalations > 0 {
+        PATCHER_V2_STATS
+            .fallbacks
+            .fetch_add(work.escalations, Ordering::Relaxed);
+    }
+    if work.pending_one.is_none() && work.full_syncs.is_empty() {
+        PATCHER_V2_STATS.waits_elided.fetch_add(1, Ordering::Relaxed);
+        PATCHER_V2_STATS.maybe_log_5s(crate::host::now_ms());
+        return None;
+    }
+
+    let mut st = async_q.state.lock().unwrap_or_else(|e| e.into_inner());
+    let fence_val = st.next_fence;
+    if crate::host::lost() {
+        if let Some(ring) = async_q.staging.as_ref() {
+            ring.commit_fence(fence_val);
+        }
+        for buf in work.fallback_uploads {
+            st.in_flight_uploads.push_back((fence_val, buf));
+        }
+        for job in work.full_syncs {
+            st.in_flight_uploads.push_back((fence_val, job.src_upload));
+        }
+        st.next_fence = st.next_fence.saturating_add(1);
+        note_v2_fallback();
+        return None;
+    }
+
+    // Re-check completion right before choosing a command allocator.
+    let completed_now = async_q.completed_fence();
+    while let Some((f, _)) = st.in_flight_allocs.front() {
+        if *f <= completed_now {
+            if let Some((_, alloc)) = st.in_flight_allocs.pop_front() {
+                st.free_allocs.push(alloc);
+            }
+        } else {
+            break;
+        }
+    }
+    let alloc = match st.free_allocs.pop() {
+        Some(a) => a,
+        None if st.in_flight_allocs.len() < MAX_ASYNC_ALLOCATORS => {
+            // SAFETY: live device; allocator matches `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+            match unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE) } {
+                Ok(a) => a,
+                Err(err) => {
+                    tracing::warn!(?err, "V7-E3 patcher_v2: CreateCommandAllocator failed");
+                    if let Some(ring) = async_q.staging.as_ref() {
+                        ring.commit_fence(fence_val);
+                    }
+                    for buf in work.fallback_uploads {
+                        st.in_flight_uploads.push_back((fence_val, buf));
+                    }
+                    for job in work.full_syncs {
+                        st.in_flight_uploads.push_back((fence_val, job.src_upload));
+                    }
+                    st.next_fence = st.next_fence.saturating_add(1);
+                    drop(st);
+                    note_v2_fallback();
+                    request_full_sync_all_uav_heaps();
+                    return None;
+                }
+            }
+        }
+        None => {
+            if let Some(ring) = async_q.staging.as_ref() {
+                ring.commit_fence(fence_val);
+            }
+            for buf in work.fallback_uploads {
+                st.in_flight_uploads.push_back((fence_val, buf));
+            }
+            for job in work.full_syncs {
+                st.in_flight_uploads.push_back((fence_val, job.src_upload));
+            }
+            st.next_fence = st.next_fence.saturating_add(1);
+            drop(st);
+            note_v2_fallback();
+            request_full_sync_all_uav_heaps();
+            return None;
+        }
+    };
+
+    // SAFETY: `alloc` is not in flight on the GPU (`pop` from `free_allocs` or newly created).
+    if let Err(err) = unsafe { alloc.Reset() } {
+        tracing::warn!(?err, "V7-E3 patcher_v2: allocator Reset failed");
+        st.free_allocs.push(alloc);
+        if let Some(ring) = async_q.staging.as_ref() {
+            ring.commit_fence(fence_val);
+        }
+        st.next_fence = st.next_fence.saturating_add(1);
+        drop(st);
+        note_v2_fallback();
+        request_full_sync_all_uav_heaps();
+        return None;
+    }
+
+    let list7 = match st.cmd_list.as_ref() {
+        Some(existing) => {
+            // SAFETY: previous execute already completed before we reuse `cmd_list`
+            // (it is closed after every submit).
+            if let Err(err) = unsafe { existing.Reset(&alloc, None) } {
+                tracing::warn!(?err, "V7-E3 patcher_v2: cmd_list Reset failed");
+                st.free_allocs.push(alloc);
+                if let Some(ring) = async_q.staging.as_ref() {
+                    ring.commit_fence(fence_val);
+                }
+                st.next_fence = st.next_fence.saturating_add(1);
+                drop(st);
+                note_v2_fallback();
+                request_full_sync_all_uav_heaps();
+                return None;
+            }
+            existing.clone()
+        }
+        None => {
+            // SAFETY: live device, freshly reset `COMPUTE` allocator.
+            let created: windows::core::Result<ID3D12GraphicsCommandList7> = unsafe {
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &alloc, None)
+            };
+            match created {
+                Ok(l) => {
+                    st.cmd_list = Some(l.clone());
+                    l
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "V7-E3 patcher_v2: CreateCommandList failed");
+                    st.free_allocs.push(alloc);
+                    if let Some(ring) = async_q.staging.as_ref() {
+                        ring.commit_fence(fence_val);
+                    }
+                    st.next_fence = st.next_fence.saturating_add(1);
+                    drop(st);
+                    note_v2_fallback();
+                    request_full_sync_all_uav_heaps();
+                    return None;
+                }
+            }
+        }
+    };
+
+    let mut dispatches_sent = 0u64;
+    let mut slots_sent = 0u64;
+    for job in &work.full_syncs {
+        record_copy_sync7_compute(&list7, job);
+    }
+    if let Some(item) = work.pending_one.as_ref() {
+        patcher.record_dispatch7_compute(
+            &list7,
+            &item.encoded,
+            &item.dst_buf,
+            None,
+            item.dst_meta.as_ref(),
+        );
+        dispatches_sent += 1;
+        slots_sent += item.encoded.record_count as u64;
+    }
+    for item in &work.pending_more {
+        patcher.record_dispatch7_compute(
+            &list7,
+            &item.encoded,
+            &item.dst_buf,
+            None,
+            item.dst_meta.as_ref(),
+        );
+        dispatches_sent += 1;
+        slots_sent += item.encoded.record_count as u64;
+    }
+
+    if let Err(err) = unsafe { list7.Close() } {
+        tracing::warn!(?err, "V7-E3 patcher_v2: cmd_list Close failed");
+        st.cmd_list = None;
+        st.free_allocs.push(alloc);
+        if let Some(ring) = async_q.staging.as_ref() {
+            ring.commit_fence(fence_val);
+        }
+        st.next_fence = st.next_fence.saturating_add(1);
+        drop(st);
+        note_v2_fallback();
+        request_full_sync_all_uav_heaps();
+        return None;
+    }
+
+    // SAFETY: closed `COMPUTE` command list submitted exclusively under `async_q.state`.
+    unsafe {
+        let base: ID3D12CommandList = list7.cast().expect("ID3D12GraphicsCommandList7 -> ID3D12CommandList");
+        async_q.queue.ExecuteCommandLists(&[Some(base)]);
+    }
+    let signal_res = unsafe { async_q.queue.Signal(&async_q.fence, fence_val) };
+    st.next_fence = st.next_fence.saturating_add(1);
+    if let Some(ring) = async_q.staging.as_ref() {
+        ring.commit_fence(fence_val);
+    }
+    for buf in work.fallback_uploads {
+        st.in_flight_uploads.push_back((fence_val, buf));
+    }
+    for job in work.full_syncs {
+        st.in_flight_uploads.push_back((fence_val, job.src_upload));
+    }
+    st.in_flight_allocs.push_back((fence_val, alloc));
+
+    if let Err(err) = signal_res {
+        tracing::warn!(?err, fence_val, "V7-E3 patcher_v2: queue Signal failed");
+        drop(st);
+        note_v2_fallback();
+        request_full_sync_all_uav_heaps();
+        return None;
+    }
+    st.wait_tracker.record_submit(work.max_epoch, fence_val);
+    let _ = st.wait_tracker.required_wait(work.max_epoch, completed_now);
+    drop(st);
+
+    if dispatches_sent > 0 {
+        PATCHER_V2_STATS
+            .dispatches
+            .fetch_add(dispatches_sent, Ordering::Relaxed);
+        PATCHER_V2_STATS
+            .slots_patched
+            .fetch_add(slots_sent, Ordering::Relaxed);
+    }
+    PATCHER_V2_STATS.maybe_log_5s(crate::host::now_ms());
+    Some((async_q.fence.clone(), fence_val))
+}
+
+/// Drains coalesced dirty `IndirectionTable` (and, when
+/// `LARP_DESC_PATCHER_SKIP_CPU_MIRROR=1` with UAV-capable `strides`, paired
+/// `SLOT_META`) slot updates across all active view heaps, uploads them through
+/// the persistent `RebarRing`, and dispatches `patcher.hlsl` on the command list
+/// passed to `open_list7`.
+///
+/// Strictly gated behind `LARP_GPU_DESC_PATCHER=1` AND
+/// (`LARP_DESC_PATCHER_SKIP_CPU_MIRROR=1` OR `LARP_GPU_DESC_PATCHER_V2=1`, plus
+/// per-heap single-writer check): when CPU `write_volatile` owns the buffers,
+/// this returns `0` immediately with zero GPU patcher init or dispatch, and
+/// `open_list7` is never called when zero dirty dispatches or full-sync
+/// recovery copies are queued.
+pub(crate) fn flush_active_heaps(
+    host: &crate::host::Host,
+    open_list7: impl FnOnce(&mut dyn FnMut(&ID3D12GraphicsCommandList7)),
+) -> u32 {
+    if !super::gpu_desc_patcher_enabled()
+        || (!super::desc_patcher_skip_cpu_mirror_enabled()
+            && !super::gpu_desc_patcher_v2_enabled())
+        || crate::host::lost()
+    {
+        return 0;
+    }
+    let _zone = larp_tracy::zone!("desc_patcher: flush_active_heaps");
+    let Some(patcher) = global_patcher(host) else {
+        disable_skip_cpu_mirrors_and_sync();
+        return 0;
+    };
+    let (gfx_done, gfx_sent) = crate::host::graphics_fence_look()
+        .map(|(done, sent)| (sanitize_fence_completed(done), sent))
+        .unwrap_or((0, 0));
+    if let Some(ring) = patcher.staging() {
+        ring.reclaim_completed(gfx_done);
+    }
+    patcher.reclaim_uploads(gfx_done);
+    let work = collect_pending_heaps(host, patcher, patcher.staging());
+
+    if work.pending_one.is_none() && work.full_syncs.is_empty() {
         PATCHER_STATS.maybe_log_5s(crate::host::now_ms(), crate::frame::current(), patcher.staging());
         return 0;
     }
@@ -2001,14 +2765,14 @@ pub(crate) fn flush_active_heaps(
     let mut dispatches_sent = 0u64;
     let mut slots_sent = 0u64;
     let mut rebar_hits = 0u64;
-    let full_syncs_sent = full_syncs.len() as u64;
+    let full_syncs_sent = work.full_syncs.len() as u64;
     if !crate::host::lost() {
         open_list7(&mut |list7| {
-            for job in &full_syncs {
+            for job in &work.full_syncs {
                 record_copy_sync7(list7, job);
                 dispatched += 1;
             }
-            if let Some(item) = pending_one.as_ref() {
+            if let Some(item) = work.pending_one.as_ref() {
                 patcher.record_dispatch7(
                     list7,
                     &item.encoded,
@@ -2021,7 +2785,7 @@ pub(crate) fn flush_active_heaps(
                 slots_sent += item.encoded.record_count as u64;
                 rebar_hits += u64::from(item.used_rebar);
             }
-            for item in &pending_more {
+            for item in &work.pending_more {
                 patcher.record_dispatch7(
                     list7,
                     &item.encoded,
@@ -2047,15 +2811,16 @@ pub(crate) fn flush_active_heaps(
         PATCHER_STATS.full_syncs.fetch_add(full_syncs_sent, Ordering::Relaxed);
     }
     PATCHER_STATS.maybe_log_5s(crate::host::now_ms(), crate::frame::current(), patcher.staging());
-    // Commit even if device loss raced mid-flush so ring accounting stays exact.
-    let commit_fence = crate::frame::current().saturating_add(1);
+    // Commit real monotonic GRAPHICS queue fence even if device loss raced
+    // mid-flush so ring accounting never reclaims in-flight GPU reads.
+    let commit_fence = gfx_sent.saturating_add(1);
     if let Some(ring) = patcher.staging() {
         ring.commit_fence(commit_fence);
     }
-    for buf in fallback_uploads {
+    for buf in work.fallback_uploads {
         patcher.retain_upload(commit_fence, buf);
     }
-    for job in full_syncs {
+    for job in work.full_syncs {
         patcher.retain_upload(commit_fence, job.src_upload);
     }
     dispatched
@@ -2642,5 +3407,110 @@ mod tests {
         assert_eq!(snap.rebar_ring_hits, 3);
         assert_eq!(snap.full_syncs, 1);
         assert_eq!(snap.cpu_writes_skipped, 100);
+    }
+
+    #[test]
+    fn rebar_ring_reclaim_completed_tdr_and_monotonic_fence() {
+        assert_eq!(sanitize_fence_completed(0), 0);
+        assert_eq!(sanitize_fence_completed(42), 42);
+        assert_eq!(sanitize_fence_completed(u64::MAX), 0);
+
+        let ring = RebarRing::new_mock(256, 0x30_0000).unwrap();
+        let _ = ring.alloc(64, 16).unwrap();
+        ring.commit_fence(10);
+        let _ = ring.alloc(64, 16).unwrap();
+        ring.commit_fence(12);
+        assert_eq!(ring.last_committed_fence(), 12);
+        assert_eq!(ring.free_bytes(), 128);
+
+        // `u64::MAX` TDR sentinel MUST reclaim 0 bytes and 0 spans!
+        assert_eq!(ring.reclaim_completed_spans(u64::MAX), (0, 0));
+        assert_eq!(ring.reclaim_completed(u64::MAX), 0);
+        assert_eq!(ring.free_bytes(), 128);
+        assert_eq!(ring.last_completed_fence(), 0);
+
+        // Reclaim fence 10 frees exactly span 1 (64 B, 1 span).
+        assert_eq!(ring.reclaim_completed_spans(10), (64, 1));
+        assert_eq!(ring.last_completed_fence(), 10);
+        assert_eq!(ring.free_bytes(), 192);
+
+        // Stale non-monotonic completed value (5 < 10) never regresses completion.
+        assert_eq!(ring.reclaim_completed_spans(5), (0, 0));
+        assert_eq!(ring.last_completed_fence(), 10);
+
+        // Completing fence 12 drains the ring and resets head/tail to 0.
+        assert_eq!(ring.reclaim_completed_spans(12), (64, 1));
+        assert_eq!(ring.last_completed_fence(), 12);
+        assert_eq!(ring.free_bytes(), 256);
+
+        // Stale commit_fence(8) after completed=12 MUST clamp strictly above 12
+        // so the newly allocated slot can never be reclaimed immediately.
+        let _ = ring.alloc(32, 16).unwrap();
+        ring.commit_fence(8);
+        assert!(ring.last_committed_fence() > 12);
+        assert_eq!(ring.reclaim_completed(12), 0);
+        assert_eq!(ring.free_bytes(), 224);
+        assert_eq!(ring.reclaim_completed(ring.last_committed_fence()), 32);
+        assert_eq!(ring.free_bytes(), 256);
+    }
+
+    #[test]
+    fn async_wait_tracker_elides_unchanged_epoch_and_handles_tdr() {
+        let mut tracker = AsyncWaitTracker::default();
+        assert_eq!(tracker.required_wait(0, 0), None);
+        assert_eq!(tracker.required_wait(5, u64::MAX), None);
+
+        // New async patch submission at epoch 5, fence 1 requires consumer Wait.
+        tracker.record_submit(5, 1);
+        assert_eq!(tracker.required_wait(5, 0), Some(1));
+        // Repeated check at same epoch 5 after Wait already issued -> elided!
+        assert_eq!(tracker.required_wait(5, 0), None);
+
+        // New submission at epoch 6, fence 2 with `u64::MAX` TDR MUST NOT elide!
+        tracker.record_submit(6, 2);
+        assert_eq!(tracker.required_wait(6, u64::MAX), Some(2));
+        // Already waited for fence 2 at epoch 6 -> elided!
+        assert_eq!(tracker.required_wait(6, 0), None);
+
+        // New submission at epoch 7, fence 3 already completed on GPU -> elided!
+        tracker.record_submit(7, 3);
+        assert_eq!(tracker.required_wait(7, 3), None);
+        assert_eq!(tracker.required_wait(7, 2), None);
+    }
+
+    #[test]
+    fn compute_queue_barriers_omit_all_shading_and_stats_track_v2() {
+        let (pre_sb, pre_ab, pre_sa, pre_aa) = patch_pre_barrier_flags_compute();
+        assert_eq!(pre_sb.0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
+        assert_ne!(pre_sb.0 & D3D12_BARRIER_SYNC_COMPUTE_SHADING.0, 0);
+        assert_ne!(pre_sb.0 & D3D12_BARRIER_SYNC_COPY.0, 0);
+        assert_ne!(pre_ab.0 & D3D12_BARRIER_ACCESS_COPY_DEST.0, 0);
+        assert_eq!(pre_sa, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_eq!(pre_aa, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+
+        let (post_sb, post_ab, post_sa, post_aa) = patch_post_barrier_flags_compute();
+        assert_eq!(post_sa.0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
+        assert_eq!(post_sb, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_eq!(post_ab, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+        assert_ne!(post_sa.0 & D3D12_BARRIER_SYNC_COMPUTE_SHADING.0, 0);
+        assert_ne!(post_sa.0 & D3D12_BARRIER_SYNC_COPY.0, 0);
+        assert_ne!(post_aa.0 & D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0, 0);
+
+        let s = PatcherV2Stats::default();
+        s.dispatches.store(4, Ordering::Relaxed);
+        s.slots_patched.store(128, Ordering::Relaxed);
+        s.waits_elided.store(9, Ordering::Relaxed);
+        s.rebar_reclaims.store(3, Ordering::Relaxed);
+        s.fallbacks.store(1, Ordering::Relaxed);
+        assert_eq!(
+            s.snapshot(),
+            PatcherV2Telemetry {
+                patcher_v2_dispatches: 4,
+                patcher_v2_slots_patched: 128,
+                patcher_v2_waits_elided: 9,
+                patcher_v2_rebar_reclaims: 3,
+                patcher_v2_fallbacks: 1,
+            }
+        );
     }
 }

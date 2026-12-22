@@ -140,15 +140,24 @@ impl IndirectionTable {
         // is a permanent `title_null` sentinel so OOB shader `UMin(index, VIRTUAL_VIEWS_MAX)`
         // always resolves to `title_null` and NEVER falls back to physical slot 0.
         let bytes = u64::from(virtual_count + 1) * 4;
+        let patcher_v2 = super::mirror::gpu_desc_patcher_v2_enabled();
         let want_uav = super::mirror::gpu_desc_patcher_enabled()
-            && super::mirror::desc_patcher_skip_cpu_mirror_enabled();
+            && (super::mirror::desc_patcher_skip_cpu_mirror_enabled() || patcher_v2);
         let ((buffer, raw_ptr), uav_capable) =
             match host.card_mapped_buffer_as(crate::hostmem::Pool::Bind, bytes, want_uav) {
                 Some(made) => (made, want_uav),
-                None if want_uav => match host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes) {
-                    Some(made) => (made, false),
-                    None => (host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?, false),
-                },
+                None if want_uav => {
+                    if patcher_v2 {
+                        super::mirror::patcher::note_v2_fallback();
+                        tracing::info!(
+                            "views: IndirectionTable ReBAR UAV unavailable for patcher_v2; falling back to non-UAV buffer"
+                        );
+                    }
+                    match host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes) {
+                        Some(made) => (made, false),
+                        None => (host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?, false),
+                    }
+                }
                 None => (host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?, false),
             };
         // SAFETY: `raw_ptr` spans `virtual_count + 1` `u32` elements; `buffer` is live.
