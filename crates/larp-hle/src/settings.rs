@@ -1561,19 +1561,21 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// # Safety
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
-/// Opt-out switch (`LARP_KEEP_GAME_TAA=1`) to keep the title's own TAA pass enabled
-/// when DLSS, FSR, or DittoSR is active instead of bypassing it.
+/// Default ON to preserve camera jitter for DLSS, FSR, DittoSR, and temporal shadow/alpha
+/// accumulation (matching `larp-more-better` v0.8.0 / `vodka` v0.9.0-rc.2).
+/// Set `LARP_KEEP_GAME_TAA=0` (`false`/`off`/`no`) to restore the legacy `taa = 0` bypass.
+fn parse_keep_game_taa(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+}
+
 fn keep_game_taa() -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| {
-        std::env::var("LARP_KEEP_GAME_TAA").is_ok_and(|v| {
-            let trimmed = v.trim();
-            trimmed == "1"
-                || trimmed.eq_ignore_ascii_case("true")
-                || trimmed.eq_ignore_ascii_case("on")
-                || trimmed.eq_ignore_ascii_case("yes")
-        })
-    })
+    *KEEP.get_or_init(|| parse_keep_game_taa(std::env::var("LARP_KEEP_GAME_TAA").ok().as_deref()))
 }
 
 fn effective_block_value(
@@ -2525,6 +2527,20 @@ mod floor_tests {
         assert_eq!(opt.text(None), "default (off)");
         assert_eq!(effective_block_value(def.key, None, false, false), Some(0.0));
         assert_eq!(effective_block_value(def.key, Some(1.0), false, false), Some(1.0));
+    }
+
+    #[test]
+    fn keep_game_taa_defaults_on_to_preserve_upscaler_jitter() {
+        assert!(super::parse_keep_game_taa(None));
+        assert!(super::parse_keep_game_taa(Some("1")));
+        assert!(super::parse_keep_game_taa(Some("true")));
+        assert!(!super::parse_keep_game_taa(Some("0")));
+        assert!(!super::parse_keep_game_taa(Some("off")));
+        assert!(!super::parse_keep_game_taa(Some("FALSE")));
+        assert_eq!(effective_block_value("taa", None, true, true), None);
+        assert_eq!(effective_block_value("taa", None, true, false), Some(0.0));
+        assert_eq!(effective_block_value("taa", Some(0.0), true, true), Some(0.0));
+        assert_eq!(effective_block_value("taa", None, false, false), None);
     }
 
     #[test]
