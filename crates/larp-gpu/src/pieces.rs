@@ -153,13 +153,24 @@ fn parse_chunk_bytes(raw: Option<&str>, vram_bytes: u64, compact_chunks: bool) -
 
 fn chunk_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
-        let compact = crate::compact::chunks();
-        let bytes = parse_chunk_bytes(std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().as_deref(), vram, compact);
-        tracing::info!(chunk_mb = bytes >> 20, vram_mb = vram >> 20, compact, "pieces: sparse geometry chunk size");
-        bytes
-    })
+    if let Some(&bytes) = BYTES.get() {
+        return bytes;
+    }
+    // Do not latch (or create the device via `host()`) before the Host
+    // exists: the small-card tier would pin to the 0-VRAM fallback.
+    let Some(host) = crate::host::host_if_initialized() else {
+        return parse_chunk_bytes(
+            std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().as_deref(),
+            0,
+            crate::compact::chunks(),
+        );
+    };
+    let vram = host.adapter_memory();
+    let compact = crate::compact::chunks();
+    let bytes = parse_chunk_bytes(std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().as_deref(), vram, compact);
+    tracing::info!(chunk_mb = bytes >> 20, vram_mb = vram >> 20, compact, "pieces: sparse geometry chunk size");
+    let _ = BYTES.set(bytes);
+    bytes
 }
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
