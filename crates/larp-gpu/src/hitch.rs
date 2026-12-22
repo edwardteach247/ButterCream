@@ -204,6 +204,11 @@ static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
 static WORLD_FRAMES: AtomicU64 = AtomicU64::new(0);
 static MID_HITCH_FIRED_AT: AtomicU64 = AtomicU64::new(0);
 
+#[inline]
+fn world_rendering_started(world_frames: u64) -> bool {
+    world_frames > 0
+}
+
 /// Number of presented frames that drew >= 100 3D draw calls (always updated).
 pub(crate) fn world_frames_drawn() -> u64 {
     WORLD_FRAMES.load(Relaxed)
@@ -238,8 +243,10 @@ pub fn slow_event(what: &str, us: u64, arg: u64) {
     if !enabled() {
         return;
     }
-    // Suppress splash/occluded boot spam until the 3D world has started rendering.
-    if LAST_DRAWN.load(Relaxed) < 100 {
+    // Suppress splash/loading/black-screen boot spam until the 3D world has
+    // rendered at least one frame (draws_delta >= 100). `LAST_DRAWN` is a
+    // cumulative lifetime draw counter and trips after ~100 1-draw blits.
+    if !world_rendering_started(WORLD_FRAMES.load(Relaxed)) {
         return;
     }
     let limit = config().slow_call_us;
@@ -295,7 +302,7 @@ pub(crate) fn record_submit(us: u64, stages: Option<&[u64; PLACE_COUNT]>) {
     }
     if cfg.slow_submit_us > 0
         && us >= cfg.slow_submit_us
-        && LAST_DRAWN.load(Relaxed) >= 100
+        && world_rendering_started(WORLD_FRAMES.load(Relaxed))
         && allow_slow_log()
         && let Some(stages) = stages
     {
@@ -861,5 +868,12 @@ mod tests {
             format_frame_work(snap).as_deref(),
             Some(" work=[rt_built=3,rt_decoded=11,tex_made=5,rt_cpu=1.25ms]")
         );
+    }
+
+    #[test]
+    fn slow_call_boot_gate_waits_for_world_frame() {
+        assert!(!world_rendering_started(0));
+        assert!(world_rendering_started(1));
+        assert!(world_rendering_started(42));
     }
 }
