@@ -28,7 +28,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("auto", "inventory", "tester", "nsys", "etw", "cardtimes", "tracy", "pix", "presentmon", "uprof", "ngfx", "renderdoc", "rgp")]
+    [ValidateSet("auto", "inventory", "tester", "f11", "nsys", "etw", "cardtimes", "tracy", "pix", "presentmon", "uprof", "ngfx", "renderdoc", "rgp")]
     [string]$Tool = "inventory",
     [ValidateSet("maxfps", "ultrahighfps", "infgpu", "1440p", "default")]
     [string]$Mode = "maxfps",
@@ -677,6 +677,9 @@ if ($tourMode) {
     $envMap["LARP_SKIP_INTRO"] = "1"
     $envMap["LARP_SKIP_BINK"] = "1"
 }
+if ($selectedTool -eq "f11" -and $tourMode) {
+    $envMap["LARP_BENCH_PROFILE_SCENE"] = "*"
+}
 if ($selectedTool -in @("pix", "ngfx", "renderdoc")) {
     $envMap["LARP_PIX_MARKERS"] = "1"
 }
@@ -783,6 +786,21 @@ public static class LarpWinShow {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+    public static void SendShiftF11(int pid) {
+        EnsureVisible(pid);
+        System.Threading.Thread.Sleep(150);
+        const byte VK_SHIFT = 0x10;
+        const byte VK_F11 = 0x7A;
+        const uint KEYEVENTF_KEYUP = 0x0002;
+        keybd_event(VK_SHIFT, 0, 0, UIntPtr.Zero);
+        System.Threading.Thread.Sleep(40);
+        keybd_event(VK_F11, 0, 0, UIntPtr.Zero);
+        System.Threading.Thread.Sleep(80);
+        keybd_event(VK_F11, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        System.Threading.Thread.Sleep(40);
+        keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+    }
     public static IntPtr EnsureVisible(int pid) {
         IntPtr found = IntPtr.Zero;
         EnumWindows((hWnd, lParam) => {
@@ -1103,9 +1121,14 @@ try {
             "--gpu-metrics-devices=all",
             "--gpu-metrics-frequency=1000"
         )
-        $env:_NT_SYMBOL_PATH = "$binDir"
+        $symPath = if (Test-Path -LiteralPath "C:\symbols" -PathType Container) {
+            "$binDir;C:\symbols"
+        } else {
+            "$binDir"
+        }
+        $env:_NT_SYMBOL_PATH = $symPath
         $nsysArgs += @($exePath, "run", $gameExe, "--execute") + $consoleArgs
-        Write-Host "[buttercream-profile] Elevated injection-free nsys: CPU call-stacks (resolve=$resolveSyms, PDBs=$binDir) + context switches + WDDM contexts/memory + 1kHz GPU metrics."
+        Write-Host "[buttercream-profile] Elevated injection-free nsys: CPU call-stacks (resolve=$resolveSyms, PDBs=$symPath) + context switches + WDDM contexts/memory + 1kHz GPU metrics."
         Write-Host "[buttercream-profile] NOTE: Automated capture will wait ${DelaySeconds}s for boot, record for ${DurationSeconds}s, then INTENTIONALLY close larp.exe and finalize trace.nsys-rep (not a crash!)." -ForegroundColor Cyan
 
         $repFile = "$nsysBase.nsys-rep"
@@ -1341,6 +1364,60 @@ public static class LarpWinShowBg {
         }
         Invoke-Analyzer $analyzeArgs
         Write-Host "[buttercream-profile] Deep interactive inspection: open $etlFile in WPA ($($inv.Tools.wpa)), GPUView ($($inv.Tools.gpuview)), or PerfView ($($inv.Tools.perfview))." -ForegroundColor Cyan
+    }
+    elseif ($selectedTool -eq "f11") {
+        $f11TimeoutSec = [Math]::Max(20, $DurationSeconds + 15)
+        $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+        Write-Host "[buttercream-profile] Waiting for world entry before triggering Shift+F11 built-in capture..."
+        if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
+            throw "larp.exe did not enter world before Shift+F11 capture window."
+        }
+        if ($tourMode) {
+            Write-Host "[buttercream-profile] Tour active ($Tour): LARP_BENCH_PROFILE_SCENE=* armed; waiting for Shift+F11 capture..."
+            Start-Sleep -Seconds 6
+        } else {
+            Start-Sleep -Seconds 3
+            Append-Pad ("hold={0} rx=0.65" -f ($f11TimeoutSec + 2))
+            Write-Host "[buttercream-profile] Sending Shift+F11 to PID $($proc.Id) for 10s built-in capture..." -ForegroundColor Cyan
+            try { [LarpWinShow]::SendShiftF11($proc.Id) } catch { Write-Warning "SendShiftF11 failed: $_" }
+        }
+        $sentFallback = (-not $tourMode)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $profileMd = $null
+        while ($sw.Elapsed.TotalSeconds -lt $f11TimeoutSec -and -not $proc.HasExited) {
+            $hit = Get-ChildItem -LiteralPath $runDir -Filter "profile-*.md" -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Length -gt 0 } |
+                Sort-Object LastWriteTimeUtc -Descending |
+                Select-Object -First 1
+            if ($hit) {
+                $profileMd = $hit
+                break
+            }
+            if (-not $sentFallback -and $sw.Elapsed.TotalSeconds -ge 10.0) {
+                $logText = if (Test-Path -LiteralPath $stderrLog) { Get-Content -LiteralPath $stderrLog -Raw -ErrorAction SilentlyContinue } else { "" }
+                if ($logText -notmatch "profile capture: started") {
+                    Write-Host "[buttercream-profile] Tour trigger did not start capture within 10s; sending Shift+F11 fallback..." -ForegroundColor Yellow
+                    try { [LarpWinShow]::SendShiftF11($proc.Id) } catch {}
+                    $sentFallback = $true
+                }
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $profileMd) {
+            $profileMd = Get-ChildItem -LiteralPath $runDir -Filter "profile-*.md" -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Length -gt 0 } |
+                Sort-Object LastWriteTimeUtc -Descending |
+                Select-Object -First 1
+        }
+        try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2 } } catch {}
+        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+        $proc = $null
+        if (-not $profileMd) {
+            Write-DiagnosticTail -Label "f11" -Paths @($stderrLog, $stdoutLog)
+            throw "F11 capture failed to produce a non-empty profile-*.md in $runDir within ${f11TimeoutSec}s."
+        }
+        Copy-Item -LiteralPath $profileMd.FullName -Destination $summaryMd -Force
+        Write-Host "[buttercream-profile] Built-in Shift+F11 capture saved: $($profileMd.FullName) ($($profileMd.Length) bytes)" -ForegroundColor Green
     }
     elseif ($selectedTool -eq "cardtimes") {
         $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru

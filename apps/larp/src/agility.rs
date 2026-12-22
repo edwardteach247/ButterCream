@@ -31,6 +31,97 @@ pub fn log_choice() {
     }
 }
 
+/// Pure gate deciding whether to call `D3D12EnableExperimentalFeatures` for
+/// `D3D12GPUUploadHeapsOnUnsupportedOS` (`W16A-2`, `09-darner` `b54488bf` `#1169`).
+#[cfg(any(windows, test))]
+fn should_ask_for_upload_heaps(agility_off: bool, wine: bool, build: Option<u32>) -> bool {
+    !agility_off && !wine && build.is_some_and(|b| b < 26100)
+}
+
+/// Enables `D3D12GPUUploadHeapsOnUnsupportedOS` before the first D3D12 device
+/// on Windows 10 / Windows 11 pre-24H2 (`build < 26100`, non-Wine, Agility ON).
+///
+/// Agility SDK 1.615+ requires this opt-in on pre-24H2 builds even when Developer
+/// Mode and Resizable BAR are enabled (`09-darner` `b54488bf`, issue `#1169`).
+/// Without Developer Mode the call returns `E_NOINTERFACE` and leaves behavior unchanged.
+#[cfg(windows)]
+pub fn ask_for_upload_heaps() {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    const ON_UNSUPPORTED_OS: Guid = Guid(
+        0x45dc_51f3,
+        0x767f,
+        0x4588,
+        [0xb2, 0x06, 0x0b, 0xaa, 0x2b, 0x16, 0xfb, 0xae],
+    );
+    #[repr(C)]
+    struct OsVersion {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        service_pack: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(info: *mut OsVersion) -> i32;
+    }
+    #[link(name = "d3d12")]
+    unsafe extern "system" {
+        fn D3D12EnableExperimentalFeatures(
+            count: u32,
+            ids: *const Guid,
+            configs: *const std::ffi::c_void,
+            sizes: *const u32,
+        ) -> i32;
+    }
+
+    let agility_off = std::env::var("LARP_AGILITY")
+        .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
+    // SAFETY: `ntdll.dll` is always mapped; export is probed only, never called.
+    let wine = unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+    };
+    let mut version = OsVersion {
+        size: size_of::<OsVersion>() as u32,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        service_pack: [0; 128],
+    };
+    // SAFETY: populates `OsVersion` whose `size` field is set above.
+    let build = (unsafe { RtlGetVersion(&mut version) } >= 0).then_some(version.build);
+    if !should_ask_for_upload_heaps(agility_off, wine, build) {
+        return;
+    }
+    // SAFETY: one feature GUID and null config/size pointers (feature takes no config).
+    let hr = unsafe {
+        D3D12EnableExperimentalFeatures(1, &ON_UNSUPPORTED_OS, std::ptr::null(), std::ptr::null())
+    };
+    let os_build = build.unwrap_or(0);
+    if hr >= 0 {
+        tracing::info!(
+            build = os_build,
+            "D3D12 runtime: enabled GPUUploadHeapsOnUnsupportedOS for pre-24H2 Windows"
+        );
+        eprintln!("D3D12 runtime: GPU upload heaps asked for (Windows build {os_build})");
+    } else {
+        tracing::info!(
+            build = os_build,
+            hr = format_args!("{hr:#010x}"),
+            "D3D12 runtime: GPUUploadHeapsOnUnsupportedOS refused (Developer Mode off or SDK < 1.615)"
+        );
+        eprintln!(
+            "D3D12 runtime: GPU upload heaps not asked for ({hr:#010x}): Windows developer mode is off, or the runtime is older than 1.615"
+        );
+    }
+}
+
 /// The version of the runtime in `D3D12\` (`D3D12_SDK_VERSION` of package
 /// 1.620.2), or what [`choose`] puts in its place before Direct3D 12 is
 /// loaded. (An atomic: the same bytes as a `u32`, in memory that can be
@@ -183,5 +274,17 @@ mod tests {
             describe_choice(620, "bundled D3D12\\D3D12Core.dll"),
             "SDK version 620 (bundled D3D12\\D3D12Core.dll)"
         );
+    }
+
+    #[test]
+    fn upload_heap_experimental_opt_in_targets_only_pre_24h2_native_agility() {
+        assert!(should_ask_for_upload_heaps(false, false, Some(19045)));
+        assert!(should_ask_for_upload_heaps(false, false, Some(22631)));
+        assert!(should_ask_for_upload_heaps(false, false, Some(26099)));
+        assert!(!should_ask_for_upload_heaps(false, false, Some(26100)));
+        assert!(!should_ask_for_upload_heaps(false, false, Some(26200)));
+        assert!(!should_ask_for_upload_heaps(true, false, Some(19045)));
+        assert!(!should_ask_for_upload_heaps(false, true, Some(19045)));
+        assert!(!should_ask_for_upload_heaps(false, false, None));
     }
 }

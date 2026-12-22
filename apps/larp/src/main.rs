@@ -59,6 +59,7 @@ mod play_log;
 mod poolfix;
 mod poolfull;
 mod precompile;
+mod ps5_pro;
 mod rr_reflections;
 mod rage_opt;
 mod ramhooks;
@@ -683,7 +684,23 @@ fn is_shader_abi_argv(args: &[String]) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn restrict_dll_search() {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+    };
+    // SAFETY: documented process-local flag (`V7-A7d`, `85-vodka-slim` `1b58668` + `b6eba2c`).
+    // Unlike `SetDllDirectoryW`, this is not inherited by child processes. Mod DLLs and
+    // `winmm.dll` proxies in `mods.rs` pass explicit `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`.
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
 fn main() -> Result<()> {
+    // Before any dynamic DLL load: restrict unqualified searches to System32.
+    #[cfg(windows)]
+    restrict_dll_search();
     // SAFETY: no other thread runs yet. First: every switch read after it sees trimmed values.
     unsafe { larp_core::sense::trim_env() };
     // Support `--play` / `-p` convenience flag before clap subcommand parsing.
@@ -715,6 +732,17 @@ fn main() -> Result<()> {
     };
     if !fast_cli {
         larp_core::i18n::initialize(cli.lang.as_deref());
+    }
+    // Request GPU upload heaps on Windows 10 / pre-24H2 before any D3D12 device exists (`W16A-2`).
+    #[cfg(windows)]
+    if matches!(
+        cli.command,
+        Command::Run { execute: true, .. }
+            | Command::Play { .. }
+            | Command::Precompile { .. }
+            | Command::Translate { pipelines: true, .. }
+    ) {
+        agility::ask_for_upload_heaps();
     }
     match cli.command {
         Command::Inspect {

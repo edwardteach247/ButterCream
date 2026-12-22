@@ -884,10 +884,10 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
 /// of pages, so the table moves to memory of ours near the image and the
 /// four instructions that address it are aimed there; without that the
 /// pool keeps the console's size. Call before the title runs.
-pub fn capacities(blake3_hex: &str, base: usize) {
+pub fn capacities(blake3_hex: &str, base: usize) -> Result<(), String> {
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
-        return;
+        return Ok(());
     };
     larp_hle::title_wc_heap(base + c.wc_heap_allocator);
     reflection_resolution(c, base);
@@ -947,9 +947,44 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
-            return;
+            return Ok(());
         }
     };
+    let image = base + c.alias_page_table;
+    // SAFETY: table verified for this exact mapped image; no title thread runs yet.
+    let pages = patch_alias_pool_with(
+        base,
+        image,
+        table,
+        ALIAS_PAGES,
+        &c.alias_page_table_uses,
+        &c.alias_pages,
+        |addr, old, new| unsafe { larp_loader::patch(addr, old, new) }.map_err(|e| e.to_string()),
+    )?;
+    if pages > 0 {
+        larp_hle::alias_pool_pages(ALIAS_PAGES as usize);
+        tracing::debug!(
+            "hook: alias pool of {ALIAS_PAGES:#x} pages ({} MiB) in {pages} of {} console models' counts, its page table moved to {table:#x}",
+            ALIAS_PAGES as usize >> 4,
+            c.alias_pages.len()
+        );
+    }
+    Ok(())
+}
+
+/// Atomically patches the alias-pool page-table LEA sites and page-count sites
+/// (`W15A-6 #3`, `37-legend 9fd1fe50`). Returns `Ok(0)` if a patch failed and all
+/// modified sites rolled back cleanly, or `Err(...)` to refuse launch if any
+/// rollback fails (leaving the title image half-patched).
+fn patch_alias_pool_with(
+    base: usize,
+    image: usize,
+    table: usize,
+    alias_pages: u32,
+    uses: &[(usize, [u8; 3])],
+    page_sites: &[(usize, u8, u32)],
+    mut patch: impl FnMut(usize, &[u8], &[u8]) -> Result<(), String>,
+) -> Result<usize, String> {
     // An instruction that addresses the table, aimed at `to`.
     let lea = |rva: usize, head: [u8; 3], to: usize| -> Option<[u8; 7]> {
         let disp = i32::try_from(to as i64 - (base + rva + 7) as i64).ok()?;
@@ -958,11 +993,10 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         code[3..].copy_from_slice(&disp.to_le_bytes());
         Some(code)
     };
-    let image = base + c.alias_page_table;
     let mut moved = 0;
-    for &(rva, head) in &c.alias_page_table_uses {
+    for &(rva, head) in uses {
         let done = match (lea(rva, head, image), lea(rva, head, table)) {
-            (Some(old), Some(new)) => unsafe { larp_loader::patch(base + rva, &old, &new) }.map_err(|e| e.to_string()),
+            (Some(old), Some(new)) => patch(base + rva, &old, &new),
             _ => Err("the table of ours is out of reach".to_owned()),
         };
         if let Err(e) = done {
@@ -971,28 +1005,35 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         }
         moved += 1;
     }
-    if moved < c.alias_page_table_uses.len() {
-        // All four or none: the page allocation fills the table the placer reads.
-        for &(rva, head) in &c.alias_page_table_uses[..moved] {
+    if moved < uses.len() {
+        let mut stuck = Vec::new();
+        // All or none: the page allocation fills the table the placer reads.
+        for &(rva, head) in uses[..moved].iter().rev() {
             if let (Some(old), Some(new)) = (lea(rva, head, image), lea(rva, head, table)) {
-                // SAFETY: as above; the bytes written a moment ago.
-                let _ = unsafe { larp_loader::patch(base + rva, &new, &old) };
+                if let Err(e) = patch(base + rva, &new, &old) {
+                    tracing::error!("hook: alias pool table rollback FAILED at title+{rva:#x}: {e}");
+                    stuck.push(format!("title+{rva:#x} ({e})"));
+                }
             }
         }
-        return;
+        if !stuck.is_empty() {
+            return Err(format!(
+                "alias pool patch rolled back with site(s) NOT put back: {}",
+                stuck.join(", ")
+            ));
+        }
+        return Ok(0);
     }
-    // W15A-6 #3 (`37-legend 9fd1fe50`): patch all page-count sites atomically;
-    // roll back both page counts and page-table LEA redirections on any partial failure.
-    let mut patched_pages: Vec<(usize, [u8; 5], [u8; 5])> = Vec::with_capacity(c.alias_pages.len());
-    for &(rva, opcode, count) in &c.alias_pages {
+    let mut patched_pages: Vec<(usize, [u8; 5], [u8; 5])> = Vec::with_capacity(page_sites.len());
+    for &(rva, opcode, count) in page_sites {
         let code = |n: u32| {
             let mut code = [opcode; 5];
             code[1..].copy_from_slice(&n.to_le_bytes());
             code
         };
         let old = code(count);
-        let new = code(ALIAS_PAGES);
-        match unsafe { larp_loader::patch(base + rva, &old, &new) } {
+        let new = code(alias_pages);
+        match patch(base + rva, &old, &new) {
             Ok(()) => patched_pages.push((rva, old, new)),
             Err(e) => {
                 tracing::warn!("hook: alias pool page count at title+{rva:#x} not patched: {e}; rolling back all sites");
@@ -1000,32 +1041,93 @@ pub fn capacities(blake3_hex: &str, base: usize) {
             }
         }
     }
-    if patched_pages.len() < c.alias_pages.len() {
+    if patched_pages.len() < page_sites.len() {
+        let mut stuck = Vec::new();
         for &(rva, ref old, ref new) in patched_pages.iter().rev() {
-            // SAFETY: restoring bytes patched immediately above.
-            if let Err(e) = unsafe { larp_loader::patch(base + rva, new, old) } {
+            if let Err(e) = patch(base + rva, new, old) {
                 tracing::error!("hook: alias pool rollback FAILED at title+{rva:#x}: {e}");
+                stuck.push(format!("title+{rva:#x} ({e})"));
             }
         }
-        for &(rva, head) in &c.alias_page_table_uses {
+        for &(rva, head) in uses.iter().rev() {
             if let (Some(old), Some(new)) = (lea(rva, head, image), lea(rva, head, table)) {
-                // SAFETY: restoring bytes patched immediately above.
-                if let Err(e) = unsafe { larp_loader::patch(base + rva, &new, &old) } {
+                if let Err(e) = patch(base + rva, &new, &old) {
                     tracing::error!("hook: alias pool table rollback FAILED at title+{rva:#x}: {e}");
+                    stuck.push(format!("title+{rva:#x} ({e})"));
                 }
             }
         }
-        return;
+        if !stuck.is_empty() {
+            return Err(format!(
+                "alias pool patch rolled back with site(s) NOT put back: {}",
+                stuck.join(", ")
+            ));
+        }
+        return Ok(0);
     }
-    let pages = patched_pages.len();
-    if pages > 0 {
-        larp_hle::alias_pool_pages(ALIAS_PAGES as usize);
+    Ok(patched_pages.len())
+}
+
+#[cfg(test)]
+mod alias_pool_rollback_tests {
+    use super::patch_alias_pool_with;
+
+    #[test]
+    fn partial_failure_rolls_back_cleanly_or_refuses_launch_when_rollback_fails() {
+        let uses = [(0x10usize, [0x48, 0x8D, 0x05]), (0x20usize, [0x48, 0x8D, 0x0D])];
+        let pages = [(0x30usize, 0xB8u8, 0x4000u32), (0x40usize, 0xB9u8, 0x4000u32)];
+        let mut mem = [0u8; 0x60];
+        let base = 0usize;
+        let image = 0x100usize;
+        let table = 0x200usize;
+        let seed_lea = |buf: &mut [u8], rva: usize, head: [u8; 3], to: usize| {
+            buf[rva..rva + 3].copy_from_slice(&head);
+            let disp = (to as i64 - (base + rva + 7) as i64) as i32;
+            buf[rva + 3..rva + 7].copy_from_slice(&disp.to_le_bytes());
+        };
+        let seed_page = |buf: &mut [u8], rva: usize, op: u8, n: u32| {
+            buf[rva] = op;
+            buf[rva + 1..rva + 5].copy_from_slice(&n.to_le_bytes());
+        };
+        for &(rva, head) in &uses {
+            seed_lea(&mut mem, rva, head, image);
+        }
+        for &(rva, op, n) in &pages {
+            seed_page(&mut mem, rva, op, n);
+        }
+        let orig = mem;
+
+        // Fail second page site; clean rollback restores all bytes and returns Ok(0).
+        let res = patch_alias_pool_with(base, image, table, 0xFFFF, &uses, &pages, |addr, old, new| {
+            if addr == 0x40 {
+                return Err("denied".to_owned());
+            }
+            assert_eq!(&mem[addr..addr + old.len()], old);
+            mem[addr..addr + new.len()].copy_from_slice(new);
+            Ok(())
+        });
+        assert_eq!(res, Ok(0));
+        assert_eq!(mem, orig);
+
+        // Fail second page site AND fail rollback of first use site -> Err refuses launch.
+        let res = patch_alias_pool_with(base, image, table, 0xFFFF, &uses, &pages, |addr, old, new| {
+            if addr == 0x40 {
+                return Err("denied".to_owned());
+            }
+            if addr == 0x10 && new != &orig[0x10..0x17] {
+                mem[addr..addr + new.len()].copy_from_slice(new);
+                return Ok(());
+            }
+            if addr == 0x10 {
+                return Err("unwritable".to_owned());
+            }
+            assert_eq!(&mem[addr..addr + old.len()], old);
+            mem[addr..addr + new.len()].copy_from_slice(new);
+            Ok(())
+        });
+        let err = res.unwrap_err();
+        assert!(err.contains("NOT put back: title+0x10"), "{err}");
     }
-    tracing::debug!(
-        "hook: alias pool of {ALIAS_PAGES:#x} pages ({} MiB) in {pages} of {} console models' counts, its page table moved to {table:#x}",
-        ALIAS_PAGES as usize >> 4,
-        c.alias_pages.len()
-    );
 }
 
 /// The title's ray-traced reflections at the full render size where
@@ -3369,6 +3471,150 @@ mod ultra_range_tests {
     }
 }
 
+/// Keeps the reflections' two tile-list slots separated after Ultra GI exits
+/// (`W16A-3`, `01-vodka` `f00685b`, retail 1.0.2.1).
+const REFLECTION_TILE_KINDS: usize = 3;
+const REFLECTION_SETUP_RVA: usize = 0x1EE_A9E0;
+const REFLECTION_SETUP_ENTRY: &[u8] = &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+const REFLECTION_TILE_SLOTS: [(usize, usize); 2] = [
+    (0x876_E680, 0x876_E640),
+    (0x876_E6A0, 0x876_E660),
+];
+type TileSlots = [AtomicUsize; REFLECTION_TILE_KINDS];
+static REFLECTION_SETUP: AtomicUsize = AtomicUsize::new(0);
+static REFLECTION_TILES: std::sync::OnceLock<[(usize, usize); 2]> = std::sync::OnceLock::new();
+static OWN_TILES: [TileSlots; 2] =
+    [const { [const { AtomicUsize::new(0) }; REFLECTION_TILE_KINDS] }; 2];
+
+fn with_own_tiles(lists: &[(&TileSlots, &TileSlots, &TileSlots)], setup: impl FnOnce()) -> usize {
+    let each = || {
+        lists
+            .iter()
+            .flat_map(|&(first, second, own)| first.iter().zip(second).zip(own))
+    };
+    let shares = |a: &AtomicUsize, b: &AtomicUsize| {
+        let object = b.load(Ordering::Relaxed);
+        object != 0 && object == a.load(Ordering::Relaxed)
+    };
+    let mut shared = 0;
+    for ((a, b), own) in each() {
+        if shares(a, b) {
+            b.store(own.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+            shared += 1;
+        }
+    }
+    let before: Vec<usize> = each().map(|((_, b), _)| b.load(Ordering::Relaxed)).collect();
+    setup();
+    for (((a, b), own), before) in each().zip(before) {
+        if before != 0 && shares(a, b) {
+            own.store(before, Ordering::Relaxed);
+        }
+    }
+    shared
+}
+
+extern "system" fn reflection_setup(reset: *const c_void) {
+    // SAFETY: relocated original reflection setup callback with matching signature.
+    let original: extern "system" fn(*const c_void) =
+        unsafe { std::mem::transmute(REFLECTION_SETUP.load(Ordering::Acquire)) };
+    let Some(slots) = REFLECTION_TILES.get() else {
+        return original(reset);
+    };
+    // SAFETY: aligned pointer slots in the verified retail image data segment;
+    // nothing draws while the frame-reset setup callback runs.
+    let at = |address: usize| unsafe { &*(address as *const TileSlots) };
+    let lists = [0, 1].map(|i| (at(slots[i].0), at(slots[i].1), &OWN_TILES[i]));
+    let shared = with_own_tiles(&lists, || original(reset));
+    if shared != 0 {
+        tracing::info!("reflections: {shared} shared tile list slots separated");
+    }
+}
+
+/// Detours retail 1.0.2.1 reflection setup so leaving Ultra GI does not leave
+/// both tile lists pointing at the same buffer (`W16A-3`, `01-vodka` `f00685b`).
+pub fn reflection_tiles(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "reflections can break into squares after global illumination leaves ultra";
+    if blake3_hex != RETAIL_BUILD {
+        tracing::debug!("hook: none for this build (the reflections' tile lists): {WITHOUT}");
+        return;
+    }
+    let _ = REFLECTION_TILES.set(REFLECTION_TILE_SLOTS.map(|(first, second)| (base + first, base + second)));
+    // SAFETY: verified retail 1.0.2.1 hash mapped at `base`, before any title thread starts.
+    match unsafe {
+        larp_loader::detour(
+            base + REFLECTION_SETUP_RVA,
+            REFLECTION_SETUP_ENTRY,
+            &[],
+            reflection_setup as *const () as usize,
+            &REFLECTION_SETUP,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{REFLECTION_SETUP_RVA:#x}"),
+            "hook: reflections' setup detoured (tile-list separation after Ultra GI)"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: the reflections' setup at title+{REFLECTION_SETUP_RVA:#x} not placed: {e}; {WITHOUT}"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod reflection_tile_tests {
+    use super::*;
+
+    fn title(first: &TileSlots, second: &TileSlots, full: bool, next: &AtomicUsize) {
+        for (a, b) in first.iter().zip(second) {
+            for slot in [a, b] {
+                if slot.load(Ordering::Relaxed) == 0 && !(full && std::ptr::eq(slot, b)) {
+                    slot.store(next.fetch_add(0x10, Ordering::Relaxed), Ordering::Relaxed);
+                }
+            }
+            if full {
+                b.store(a.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn the_second_list_keeps_its_own_objects_over_a_level_that_shares() {
+        let slots = || [const { AtomicUsize::new(0) }; REFLECTION_TILE_KINDS];
+        let (first, second, own, next) = (slots(), slots(), slots(), AtomicUsize::new(0x100));
+        let values = |s: &TileSlots| s.each_ref().map(|v| v.load(Ordering::Relaxed));
+        let run = |full| with_own_tiles(&[(&first, &second, &own)], || title(&first, &second, full, &next));
+        assert_eq!(run(false), 0);
+        let (a, b) = (values(&first), values(&second));
+        assert!(a.iter().all(|v| !b.contains(v)));
+        for _ in 0..3 {
+            assert_eq!(run(true), 0);
+            assert_eq!((values(&second), values(&own)), (a, b));
+            assert_eq!(run(true), 3);
+            assert_eq!((values(&second), values(&own)), (a, b));
+            assert_eq!(run(false), 3);
+            assert_eq!((values(&first), values(&second), values(&own)), (a, b, [0; 3]));
+        }
+        assert_eq!(next.load(Ordering::Relaxed), 0x100 + 6 * 0x10);
+    }
+
+    #[test]
+    fn a_start_at_the_level_that_shares_gets_a_second_list_after_it() {
+        let slots = || [const { AtomicUsize::new(0) }; REFLECTION_TILE_KINDS];
+        let (first, second, own, next) = (slots(), slots(), slots(), AtomicUsize::new(0x100));
+        let run = |full| with_own_tiles(&[(&first, &second, &own)], || title(&first, &second, full, &next));
+        assert_eq!(run(true), 0);
+        assert_eq!(run(false), 3);
+        assert!(first.iter().zip(&second).all(|(a, b)| a.load(Ordering::Relaxed) != b.load(Ordering::Relaxed)));
+    }
+
+    #[test]
+    fn the_slots_are_four_sets_apart() {
+        let mut sets = REFLECTION_TILE_SLOTS.map(|(a, b)| [a, b]).concat();
+        sets.sort_unstable();
+        assert!(sets.iter().all(|at| at % 8 == 0));
+        assert!(sets.windows(2).all(|w| w[1] - w[0] >= REFLECTION_TILE_KINDS * 8));
+    }
+}
+
 /// Retail 1.0.2.1 crash guards (`P0-Z13`, `08-victory-xmem` `a6138ef`/`bbe47f9`/`a60b8e8`):
 /// 1. `global_cbuf_upload` (`0x4E3_10F0`): skip early `table != 0 && buf == 0` uploads before
 ///    ring buffer pool 1 (`0x77A_E318`/`0x77A_E348`) finishes initializing (prevents boot `int3`).
@@ -3594,6 +3840,10 @@ pub fn frame_batch_take(blake3_hex: &str, base: usize) {
         0x00, 0x0F, 0x84, 0xCA, 0x01, 0x00, 0x00,
     ];
     if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    if !env_on_unless_zero("LARP_FRAME_BATCH_RECOVERY") {
+        tracing::info!("hook: frame batch take empty-pool guard disabled by LARP_FRAME_BATCH_RECOVERY=0");
         return;
     }
     let (retest, breaks) = (base + RETEST_RVA, base + BREAKS_RVA);
