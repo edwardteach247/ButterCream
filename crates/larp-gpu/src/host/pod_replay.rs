@@ -338,15 +338,14 @@ impl D3d12ReplaySink {
 }
 
 impl ReplaySink for D3d12ReplaySink {
-    fn begin_batch(&mut self, batch: &CompiledBatch) {
+    fn begin_batch(&mut self, _batch: &CompiledBatch) {
         if self.failed.is_some() {
             return;
         }
-        let kind = if batch.queue_id == crate::queues::COMPUTE as u32 {
-            crate::allocators::COMPUTE
-        } else {
-            self.alloc_kind
-        };
+        // Always match the submitting queue's command-list type (`self.alloc_kind`):
+        // a `DIRECT` queue submission can contain compute-only guest lists (`queue_id == COMPUTE`),
+        // and submitting a `D3D12_COMMAND_LIST_TYPE_COMPUTE` list onto `DIRECT` crashes `nvwgf2umx.dll`.
+        let kind = self.alloc_kind;
         match acquire_batch(&self.device, kind) {
             Ok(mut cmd) => {
                 cmd.pinned_resources = Some(Arc::clone(&self.resources));

@@ -29505,8 +29505,10 @@ impl Host {
                     order
                 });
                 // V7-E1: pre-`send_groups` POD replay & physical command-list
-                // substitution for eligible contiguous runs.
-                if fc_on && late && !decouple_gfx_step && pre_count + runs.len() <= lists.len() {
+                // substitution for eligible contiguous runs. Require exact 1:1
+                // `pre_count + runs.len() == lists.len()` so interleaved preludes
+                // or split chunks never shift `runs[i]` vs `lists[pre_count + i]`.
+                if fc_on && late && !decouple_gfx_step && pre_count + runs.len() == lists.len() {
                     let alloc_kind = if queue == crate::queues::COMPUTE {
                         crate::allocators::COMPUTE
                     } else {
