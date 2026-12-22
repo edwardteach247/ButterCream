@@ -295,7 +295,16 @@ pub fn optimize_pe(
     let text_len = text.virtual_size.min(text.file_size);
     let text_end = text_rva.saturating_add(text_len);
     let text_file_off = text.file_offset as usize;
-    let text_code = &original[text_file_off..text_file_off + text_len as usize];
+    let text_code = original
+        .get(text_file_off..text_file_off.checked_add(text_len as usize).ok_or_else(|| {
+            anyhow::anyhow!(".text section range overflows for RVA {text_rva:#x}")
+        })?)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                ".text section at file offset {text_file_off:#x} + {text_len:#x} bytes extends past EOF ({:#x})",
+                original.len()
+            )
+        })?;
     let rdata_range = info
         .sections
         .iter()
@@ -837,6 +846,20 @@ mod tests {
         let mut e2 = HashMap::new();
         e2.insert((0, 2), 100.0);
         assert_eq!(hfsort_c3_order(&bloat, &e2, 32_768), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn optimize_pe_rejects_text_section_extending_past_eof() {
+        // Headers claim .text raw data at 0x400..0x600; truncate the file so
+        // the slice is out of bounds. Must error, not panic.
+        let text = vec![0x90u8; 0x80];
+        let mut rdata = vec![0u8; 0x80];
+        rdata[0..4].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        let orig = build_synthetic_pe(&text, &rdata, &[(0x1000, 0x1010, 0x2000)], &[]);
+        let truncated = &orig[..0x500];
+        let mut prof = profile::ProfileData::default();
+        let _ = prof.parse_str("0x1000,100\n", 0x1_4000_0000, 0x1000, 0x1080);
+        assert!(optimize_pe(truncated, &prof, &BoltOptions::default()).is_err());
     }
 
     #[test]

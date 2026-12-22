@@ -108,8 +108,14 @@ pub fn emit_bolt_pe(
     let opt = layout::optional_header_offset(&pe)
         .ok_or_else(|| anyhow::anyhow!("missing PE optional header"))?;
 
-    let num_sections = u16::from_le_bytes(pe[fh + 2..fh + 4].try_into().unwrap());
-    let size_of_opt = u16::from_le_bytes(pe[fh + 16..fh + 18].try_into().unwrap()) as usize;
+    let read_u16 = |at: usize| -> Result<u16> {
+        pe.get(at..at + 2)
+            .and_then(|b| b.try_into().ok())
+            .map(u16::from_le_bytes)
+            .ok_or_else(|| anyhow::anyhow!("truncated PE header at offset {at:#x}"))
+    };
+    let num_sections = read_u16(fh + 2)?;
+    let size_of_opt = read_u16(fh + 16)? as usize;
     let section_align = layout::read_u32(&pe, opt + 32).unwrap_or(0x1000).max(0x1000);
     let file_align = layout::read_u32(&pe, opt + 36).unwrap_or(0x200).max(0x200);
     let size_of_headers = layout::read_u32(&pe, opt + 60).unwrap_or(0x1000) as usize;
@@ -124,8 +130,11 @@ pub fn emit_bolt_pe(
         );
     }
 
-    let sec_table_end = opt + size_of_opt + usize::from(num_sections) * 40;
-    if sec_table_end + 80 > size_of_headers {
+    let sec_table_end = opt
+        .checked_add(size_of_opt)
+        .and_then(|v| v.checked_add(usize::from(num_sections).checked_mul(40)?))
+        .ok_or_else(|| anyhow::anyhow!("section table offset overflows"))?;
+    if sec_table_end.checked_add(80).is_none_or(|end| end > size_of_headers) {
         bail!(
             "insufficient PE header slack for 2 new sections (end={sec_table_end:#x}, SizeOfHeaders={size_of_headers:#x})"
         );
