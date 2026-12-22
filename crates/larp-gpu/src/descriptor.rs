@@ -76,9 +76,46 @@ pub(crate) struct Heap {
     memory: Option<Memory>,
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
-    /// 3); slots written before wait in `pending`.
+    /// 3); slots written before wait in `pending`. Kept uninitialized on
+    /// transient failure so subsequent attempts can retry (`01-vodka 3bf6b12` / #4842).
     host: std::sync::OnceLock<Option<host::HostHeap>>,
-    pending: std::sync::Mutex<Vec<u32>>,
+    pending: std::sync::Mutex<PendingWrites>,
+}
+
+#[derive(Default)]
+struct PendingWrites {
+    slots: Vec<u32>,
+    retry: Option<Box<HeapRetry>>,
+}
+
+/// Only allocated if creating a host heap failed. Replay reads each slot's
+/// current contents, so repeated writes need no second entry during recovery.
+struct HeapRetry {
+    seen: std::collections::HashSet<u32>,
+    next: std::time::Instant,
+}
+
+impl PendingWrites {
+    fn failed(&mut self, now: std::time::Instant) {
+        if let Some(retry) = &mut self.retry {
+            // Allow one immediate retry, then back off to avoid a driver call per draw.
+            retry.next = now + std::time::Duration::from_secs(1);
+        } else {
+            let mut seen = std::collections::HashSet::new();
+            self.slots.retain(|&i| seen.insert(i));
+            self.retry = Some(Box::new(HeapRetry { seen, next: now }));
+        }
+    }
+
+    fn queue(&mut self, slot: u32) {
+        if let Some(retry) = &mut self.retry {
+            if retry.seen.insert(slot) {
+                self.slots.push(slot);
+            }
+        } else {
+            self.slots.push(slot);
+        }
+    }
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -112,23 +149,44 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn host_init(&self) -> Option<&host::HostHeap> {
+        self.host_with(std::time::Instant::now, host::HostHeap::new)
+    }
+
+    fn host_with(
+        &self,
+        now: impl Fn() -> std::time::Instant,
+        make: impl FnOnce(bool, u32) -> Option<host::HostHeap>,
+    ) -> Option<&host::HostHeap> {
+        if let Some(h) = self.host.get() {
+            return h.as_ref();
+        }
         if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
         {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = self.host.get() {
+            return h.as_ref();
+        }
+        let at = now();
+        if pending.retry.as_ref().is_some_and(|r| at < r.next) {
+            return None;
+        }
+        let Some(step) = increment(self.desc.kind).map(u64::from) else {
+            return None;
+        };
+        let Some(h) = make(self.samplers(), self.desc.count) else {
+            pending.failed(at);
+            return None;
+        };
+        for i in pending.slots.drain(..) {
+            h.mirror(i, self.start + u64::from(i) * step, false);
+        }
+        pending.retry = None;
         // A recorder can take the fast path as soon as the OnceLock is
         // initialized. Publish only after replaying the queued writes.
-        self.host
-            .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                Some(h)
-            })
-            .as_ref()
+        // Never store `None` here so transient failures remain retryable.
+        self.host.get_or_init(|| Some(h)).as_ref()
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -452,7 +510,7 @@ fn with_heap_slot_or_pending(
     }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        None => pending.push(index),
+        None => pending.queue(index),
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
@@ -6285,17 +6343,39 @@ mod null_view_tests {
             start: 0x1000,
             memory: None,
             host: std::sync::OnceLock::new(),
-            pending: std::sync::Mutex::new(Vec::new()),
+            pending: std::sync::Mutex::new(PendingWrites::default()),
         };
         let mut called = false;
         with_heap_slot_or_pending(&heap, 7, |_, _| called = true);
         assert!(!called);
-        assert_eq!(*heap.pending.lock().unwrap(), vec![7]);
+        assert_eq!(heap.pending.lock().unwrap().slots, vec![7]);
 
-        // Once host initialization has settled (even to `None`), do not queue again.
-        let _ = heap.host.set(None);
+        // Duplicate queueing before retry failure keeps order; once creation
+        // fails, recovery deduplicates and backs off instead of poisoning
+        // `OnceLock` with `None` forever (`01-vodka 3bf6b12` / #4842).
+        with_heap_slot_or_pending(&heap, 7, |_, _| called = true);
+        assert_eq!(heap.pending.lock().unwrap().slots, vec![7, 7]);
+        let start = std::time::Instant::now();
+        let attempts = std::cell::Cell::new(0usize);
+        let fail = || {
+            attempts.set(attempts.get() + 1);
+            None
+        };
+        assert!(heap.host_with(|| start, |_, _| fail()).is_none());
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(heap.pending.lock().unwrap().slots, vec![7]);
+        assert!(heap.pending.lock().unwrap().retry.is_some());
+        // Writes during recovery stay deduplicated.
+        with_heap_slot_or_pending(&heap, 7, |_, _| called = true);
         with_heap_slot_or_pending(&heap, 9, |_, _| called = true);
-        assert!(!called);
-        assert_eq!(*heap.pending.lock().unwrap(), vec![7]);
+        with_heap_slot_or_pending(&heap, 9, |_, _| called = true);
+        assert_eq!(heap.pending.lock().unwrap().slots, vec![7, 9]);
+        // One immediate retry is allowed; then a 1-second backoff applies.
+        assert!(heap.host_with(|| start, |_, _| fail()).is_none());
+        assert_eq!(attempts.get(), 2);
+        assert!(heap.host_with(|| start + std::time::Duration::from_millis(500), |_, _| fail()).is_none());
+        assert_eq!(attempts.get(), 2);
+        assert!(heap.host_with(|| start + std::time::Duration::from_secs(1), |_, _| fail()).is_none());
+        assert_eq!(attempts.get(), 3);
     }
 }

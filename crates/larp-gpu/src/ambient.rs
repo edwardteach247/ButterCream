@@ -82,6 +82,219 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Computes indoor/local light records read back for phone screen
+    /// brightness (`0xEC79_1F01_6123_7010`, `09-darner 8177e888` #1160).
+    LightRecords,
+}
+
+/// Rolling polynomial hash matching `09-darner`'s `program_text::hash` for
+/// identifying the light-records compute shader without embedding its name.
+const LIGHT_RECORDS_BASE: u64 = 0x0000_0100_0000_01B3;
+const LIGHT_RECORDS_TEXT_LEN: usize = 32;
+const LIGHT_RECORDS_TEXT_HASH: u64 = 0xEC79_1F01_6123_7010;
+const LIGHT_RECORD_BYTES: u64 = 56;
+const LIGHT_RECORDS_GROUP: u32 = 32;
+const LIGHT_RECORDS_DEFAULT: f32 = 3.0;
+pub(crate) const LIGHT_RECORDS_BIND: (u8, u32) = (1, 24);
+pub(crate) const LIGHT_RECORDS_COUNT_ROOT: usize = 2;
+
+#[cfg(test)]
+const fn light_records_hash(bytes: &[u8]) -> u64 {
+    let mut h = 0u64;
+    let mut i = 0;
+    while i < bytes.len() {
+        h = h.wrapping_mul(LIGHT_RECORDS_BASE).wrapping_add(bytes[i] as u64);
+        i += 1;
+    }
+    h
+}
+
+pub(crate) fn is_light_records_program(container: &[u8]) -> bool {
+    is_text_in(container, LIGHT_RECORDS_TEXT_LEN, LIGHT_RECORDS_TEXT_HASH)
+}
+
+fn is_text_in(bytes: &[u8], len: usize, target: u64) -> bool {
+    if len == 0 || bytes.len() < len {
+        return false;
+    }
+    let top = (1..len).fold(1u64, |p, _| p.wrapping_mul(LIGHT_RECORDS_BASE));
+    let mut h = 0u64;
+    for &b in &bytes[..len] {
+        h = h.wrapping_mul(LIGHT_RECORDS_BASE).wrapping_add(b as u64);
+    }
+    if h == target {
+        return true;
+    }
+    for i in len..bytes.len() {
+        h = h
+            .wrapping_sub((bytes[i - len] as u64).wrapping_mul(top))
+            .wrapping_mul(LIGHT_RECORDS_BASE)
+            .wrapping_add(bytes[i] as u64);
+        if h == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_light_records_level(set: Option<&str>) -> f32 {
+    match set.map(str::trim) {
+        None | Some("") => LIGHT_RECORDS_DEFAULT,
+        Some(v) => v
+            .parse::<f32>()
+            .ok()
+            .filter(|l| l.is_finite() && *l >= 0.0)
+            .unwrap_or(LIGHT_RECORDS_DEFAULT)
+            .min(16.0),
+    }
+}
+
+fn light_records_level() -> f32 {
+    static LEVEL: OnceLock<f32> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        parse_light_records_level(std::env::var("LARP_LIGHT_RECORDS").ok().as_deref())
+    })
+}
+
+pub(crate) fn light_records_on() -> bool {
+    light_records_level() > 0.0
+}
+
+fn light_records_count(filled: u32, bytes: u64) -> u32 {
+    filled.min(u32::try_from(bytes / LIGHT_RECORD_BYTES).unwrap_or(u32::MAX))
+}
+
+/// Post-dispatch floor shader for `0xEC79_1F01_6123_7010` adapted to
+/// ButterCream's `cells[CELLS]` slow mean layout (`64 * 36`). Uses strictly
+/// bitwise IEEE-754 finite checks (zero `isfinite()`, `isnan()`, or `isinf()`).
+const LIGHT_RECORDS_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), UAV(u0), UAV(u1)"
+#define CELLS (64 * 36)
+cbuffer Set : register(b0) { float level; float constant; uint count; uint spare; };
+RWByteAddressBuffer records : register(u0);
+RWStructuredBuffer<float4> cells : register(u1);
+bool lr_finite(float x) {
+    return (asuint(x) & 0x7f800000u) != 0x7f800000u;
+}
+[RootSignature(RS)]
+[numthreads(32, 1, 1)]
+void raise(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= count) return;
+    float3 around = float3(1.0, 0.98, 0.94) * constant;
+    if (constant == 0.0) {
+        float4 slow = cells[CELLS];
+        if (slow.a == 0.0 || !lr_finite(slow.r) || !lr_finite(slow.g) || !lr_finite(slow.b)) return;
+        around = max(slow.rgb, 0.0) * level;
+    }
+    float3 least = min(around * 3.5449077, 65000.0);
+    uint2 was = records.Load2(id.x * 56);
+    float3 mean = float3(f16tof32(was.x), f16tof32(was.x >> 16), f16tof32(was.y));
+    mean = float3(
+        lr_finite(mean.x) ? mean.x : 0.0,
+        lr_finite(mean.y) ? mean.y : 0.0,
+        lr_finite(mean.z) ? mean.z : 0.0
+    );
+    uint3 now = f32tof16(max(mean, least));
+    records.Store2(id.x * 56, uint2(now.x | (now.y << 16), now.z | (was.y & 0xffff0000u)));
+}
+"#;
+
+struct LightRecordsPass {
+    root: ID3D12RootSignature,
+    raise: ID3D12PipelineState,
+}
+// SAFETY: D3D12 root signatures and pipeline states are free-threaded.
+unsafe impl Send for LightRecordsPass {}
+// SAFETY: as above.
+unsafe impl Sync for LightRecordsPass {}
+
+fn light_records_pass() -> Option<&'static LightRecordsPass> {
+    static PASS: OnceLock<Option<LightRecordsPass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let host = host()?;
+        let code = crate::host::compile(LIGHT_RECORDS_SOURCE, s!("raise"), s!("cs_5_1"))
+            .inspect_err(|e| tracing::warn!(error = %e, "light records shader failed to compile"))
+            .ok()?;
+        // SAFETY: root signature is embedded in the compiled CS bytecode.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            };
+            let raise = host.device.CreateComputePipelineState(&desc).ok()?;
+            Some(LightRecordsPass { root, raise })
+        }
+    })
+    .as_ref()
+}
+
+/// Raises dark light-record means to the ambient slow mean after
+/// `0xEC79_1F01_6123_7010` when RT is off (`09-darner 8177e888` #1160).
+pub(crate) fn after_light_records(
+    list: &HostList,
+    view: &crate::descriptor::View,
+    filled: u32,
+) -> bool {
+    let multiple = light_records_level();
+    if multiple <= 0.0 || filled == 0 || crate::rt::active() {
+        return false;
+    }
+    let (share, constant) = match set() {
+        Set::Off => return false,
+        Set::Estimate(level) => (level, 0.0f32),
+        Set::Constant(level) => (0.0f32, level),
+    };
+    if constant == 0.0 && !KEPT.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let (Some((at, bytes)), Some((from, len))) = (
+        crate::descriptor::host::buffer_range(view),
+        crate::descriptor::host::buffer_extent(view),
+    ) else {
+        return false;
+    };
+    let count = light_records_count(filled, bytes);
+    if count == 0 {
+        return false;
+    }
+    let Some(copy) = crate::shadow::find(from, len) else {
+        return false;
+    };
+    if copy.host_shape().1.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0
+        || copy.offset_in(at).is_none()
+        || copy.left(at) < u64::from(count) * LIGHT_RECORD_BYTES
+    {
+        return false;
+    }
+    let (Some(amb), Some(lr)) = (pass(), light_records_pass()) else {
+        return false;
+    };
+    let words = [
+        (share * multiple).to_bits(),
+        (constant * multiple).to_bits(),
+        count,
+        0u32,
+    ];
+    list.keep(&amb.cells);
+    crate::barriers::compute_uav_sync(list);
+    // SAFETY: open list with live root signature, PSO, and GPU-visible UAV buffers.
+    unsafe {
+        let cells_gpu = amb.cells.GetGPUVirtualAddress();
+        let l = &list.list;
+        l.SetComputeRootSignature(&lr.root);
+        l.SetPipelineState(&lr.raise);
+        l.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
+        l.SetComputeRootUnorderedAccessView(1, copy.gpu(at));
+        l.SetComputeRootUnorderedAccessView(2, cells_gpu);
+        l.Dispatch(count.div_ceil(LIGHT_RECORDS_GROUP), 1, 1);
+    }
+    crate::barriers::compute_uav_sync(list);
+    true
 }
 
 /// The program's part in this, by its name in the container.
@@ -103,7 +316,11 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         found[4] |= is_miss(rest);
     }
     let roles = [Role::Resolve, Role::Radiance, Role::Air, Role::Alpha, Role::Miss];
-    found.iter().zip(roles).find_map(|(&found, role)| found.then_some(role))
+    found
+        .iter()
+        .zip(roles)
+        .find_map(|(&found, role)| found.then_some(role))
+        .or_else(|| is_light_records_program(container).then_some(Role::LightRecords))
 }
 
 /// Whether `rest` starts with `CS_RayMiss_` and the eight hex digits of a
@@ -2100,10 +2317,14 @@ fn role_index(role: Role) -> usize {
         Role::Air => 2,
         Role::Alpha => 3,
         Role::Miss => 4,
+        Role::LightRecords => 4,
     }
 }
 
 fn take_role_log_slot(counts: &[std::sync::atomic::AtomicU32; 5], role: Role) -> bool {
+    if role == Role::LightRecords {
+        return false;
+    }
     use std::sync::atomic::Ordering::Relaxed;
     let slot = &counts[role_index(role)];
     slot.fetch_update(Relaxed, Relaxed, |n| (n < MAX_ROLE_LOGS).then_some(n + 1))
@@ -2111,6 +2332,11 @@ fn take_role_log_slot(counts: &[std::sync::atomic::AtomicU32; 5], role: Role) ->
 }
 
 fn role_decision(role: Role, policy: RolePolicy) -> RoleDecision {
+    if role == Role::LightRecords {
+        return RoleDecision::Skip {
+            note_miss_not_ready: false,
+        };
+    }
     if !standin_enabled(policy.set, policy.specular.is_some(), policy.rt_active) {
         return RoleDecision::Skip {
             note_miss_not_ready: false,
@@ -2330,6 +2556,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 crate::barriers::compute_uav_sync(list);
             }
+            Role::LightRecords => return false,
             Role::Miss => {
                 // Reuse the room points already gathered on this frame or the
                 // immediately preceding frame when `LARP_AMBIENT` is an estimate
@@ -4145,5 +4372,28 @@ mod tests {
             time(&|c| role_before(c).is_some()),
             time(&|c| role(c).is_some()),
         );
+    }
+
+    #[test]
+    fn light_records_helpers_and_hlsl_safety() {
+        let needle = b"0123456789abcdef0123456789abcdef";
+        let mut hay = b"prefix_".to_vec();
+        hay.extend_from_slice(needle);
+        hay.extend_from_slice(b"_suffix");
+        assert!(is_text_in(&hay, needle.len(), light_records_hash(needle)));
+        assert!(!is_text_in(b"short", needle.len(), light_records_hash(needle)));
+        assert!(!is_light_records_program(b"DXBC other shader"));
+        assert_eq!(parse_light_records_level(None), LIGHT_RECORDS_DEFAULT);
+        assert_eq!(parse_light_records_level(Some("0")), 0.0);
+        assert_eq!(parse_light_records_level(Some("99")), 16.0);
+        assert_eq!(parse_light_records_level(Some("nan")), LIGHT_RECORDS_DEFAULT);
+        assert_eq!(parse_light_records_level(Some("-1")), LIGHT_RECORDS_DEFAULT);
+        assert_eq!(light_records_count(12, 56 * 10), 10);
+        assert_eq!(light_records_count(3, 56 * 10), 3);
+        assert_eq!(light_records_count(1, 55), 0);
+        assert!(!LIGHT_RECORDS_SOURCE.contains("isfinite("));
+        assert!(!LIGHT_RECORDS_SOURCE.contains("isnan("));
+        assert!(!LIGHT_RECORDS_SOURCE.contains("isinf("));
+        assert!(LIGHT_RECORDS_SOURCE.contains("0x7f800000u"));
     }
 }

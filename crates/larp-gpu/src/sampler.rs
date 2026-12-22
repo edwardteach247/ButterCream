@@ -34,6 +34,40 @@ pub(crate) fn anisotropic(filter: u32) -> bool {
     filter & !0x181 == 0x54
 }
 
+/// Opt-in `LARP_ANISO_16=1`: raises anisotropic samplers (`D3D12_FILTER_ANISOTROPIC`)
+/// to 16x while leaving point, bilinear, trilinear, comparison, and min/max samplers
+/// untouched (`01-vodka 951d032` / `larp-more-better`, GPL-3.0-or-later).
+pub(crate) const TITLE_ANISO16: &str = "LARP_ANISO_16";
+
+pub(crate) fn aniso16_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var(TITLE_ANISO16).is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        });
+        if on {
+            tracing::info!("samplers: 16x anisotropic filtering enabled ({TITLE_ANISO16}=1)");
+        }
+        on
+    })
+}
+
+/// Returns 16x when `aniso16` is enabled and `filter` is `D3D12_FILTER_ANISOTROPIC`;
+/// otherwise leaves `own` unchanged.
+#[inline]
+pub(crate) fn aniso16_ratio(filter: u32, own: u32, aniso16: bool) -> u32 {
+    if aniso16 && filter == D3D12_FILTER_ANISOTROPIC.0 as u32 { 16 } else { own }
+}
+
+/// Applies `LARP_ANISO_16` to a runtime-created sampler descriptor.
+#[inline]
+pub(crate) fn filtered(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    if aniso16_enabled() {
+        desc.MaxAnisotropy = aniso16_ratio(desc.Filter.0 as u32, desc.MaxAnisotropy, true);
+    }
+    desc
+}
+
 /// Host anisotropy for a sampler: the title's `level`, raised to `floor` when anisotropic.
 #[inline]
 pub(crate) fn raised(level: u32, is_anisotropic: bool, floor: Option<u32>) -> u32 {
@@ -71,7 +105,9 @@ impl Fields {
     /// with point mips ([`aniso_point_mip`]).
     fn host(&self, aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let point_1x = self.mag == 2 && self.min == 2 && self.anisotropy == 1;
+        // Anisotropic point with 0 or 1 taps reads one texel: keep it a point
+        // sampler so the host does not smooth it (`01-vodka 951d032` / larp-more-better).
+        let one_tap = self.mag == 2 && self.min == 2 && self.anisotropy <= 1;
         // `LARP_ANISOTROPY_ALL=1` (`04-jaxe a3f6f5c`, `W9E-2`): promote plain
         // trilinear samplers (no comparison or min/max reduction) to 16x AF
         // (or `LARP_ANISOTROPY` floor if set).
@@ -81,7 +117,7 @@ impl Fields {
             && self.mip == 2
             && self.mode == 0
             && !(2..=7).contains(&self.compare);
-        let aniso = (!point_1x && (self.mag >= 2 || self.min >= 2)) || forced;
+        let aniso = (!one_tap && (self.mag >= 2 || self.min >= 2)) || forced;
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -204,11 +240,21 @@ fn border_component(value: f32) -> f32 {
 /// half scale): OFF by default (JAXE a11cc8d: -1.6 bias makes skin and wet
 /// surfaces look overly glossy/oily); set `LARP_SAMPLER_SECONDARY_BIAS=1` to
 /// opt in.
-fn secondary_bias_enabled() -> bool {
+pub(crate) fn secondary_bias_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LARP_SAMPLER_SECONDARY_BIAS").is_ok_and(|v| v.trim() == "1")
     })
+}
+
+/// Whether `console(words, ..)` already applied the title's negative upscaler
+/// LOD bias (word 12), so `crate::mip_bias` (`auto`/`auto-soft`) does not
+/// apply the same curve twice (`01-vodka 951d032`).
+pub(crate) fn takes_upscaler_bias(words: &[u32; 27]) -> bool {
+    secondary_bias_enabled() && {
+        let s = f32::from_bits(words[12]);
+        s.is_finite() && s < 0.0
+    }
 }
 
 /// Minimum softening offset applied to negative `LOD_BIAS_SEC` when
@@ -370,21 +416,32 @@ mod anisotropy_tests {
     }
 
     #[test]
-    fn aniso_point_1x_stays_point_filter_not_anisotropic() {
-        let mut words = [0u32; 27];
-        words[1] = 2; // mag: ANISO_POINT
-        words[2] = 2; // min: ANISO_POINT
-        words[3] = 1; // mip: point
-        words[13] = 1; // anisotropy: 1x
-        let desc = super::console(&words, true);
-        assert_eq!(desc.Filter.0, 0x0, "1x ANISO_POINT should map to MIN_MAG_MIP_POINT");
-        assert_eq!(desc.MaxAnisotropy, 1);
+    fn aniso_point_0x_and_1x_stay_point_filter_not_anisotropic() {
+        for own in [0u32, 1] {
+            let mut words = [0u32; 27];
+            words[1] = 2; // mag: ANISO_POINT
+            words[2] = 2; // min: ANISO_POINT
+            words[3] = 1; // mip: point
+            words[13] = own;
+            let desc = super::console(&words, true);
+            assert_eq!(desc.Filter.0, 0x0, "{own}x ANISO_POINT should map to MIN_MAG_MIP_POINT");
+            assert_eq!(desc.MaxAnisotropy, 1);
+            assert_eq!(super::aniso16_ratio(desc.Filter.0 as u32, desc.MaxAnisotropy, true), 1);
+        }
 
+        let mut words = [0u32; 27];
+        words[1] = 2;
+        words[2] = 2;
+        words[3] = 1;
         words[13] = 4; // anisotropy: 4x -> genuinely anisotropic
         let desc4_point = super::console(&words, true);
         assert_eq!(desc4_point.Filter.0, 0x54, "4x ANISO_POINT with OPTIONS19 uses 0x54");
         let desc4_fallback = super::console(&words, false);
         assert_eq!(desc4_fallback.Filter.0, 0x55, "4x ANISO_POINT without OPTIONS19 uses 0x55");
+        assert_eq!(super::aniso16_ratio(desc4_fallback.Filter.0 as u32, desc4_fallback.MaxAnisotropy, true), 16);
+        assert_eq!(super::aniso16_ratio(desc4_fallback.Filter.0 as u32, desc4_fallback.MaxAnisotropy, false), 4);
+        assert_eq!(super::aniso16_ratio(0x15, 4, true), 4, "trilinear unchanged");
+        assert_eq!(super::aniso16_ratio(0xd5, 4, true), 4, "comparison unchanged");
     }
 
     #[test]

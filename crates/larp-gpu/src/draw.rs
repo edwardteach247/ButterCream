@@ -13036,7 +13036,9 @@ impl State {
                 || self.host_pipeline != pso_raw
                 || (p.depth_bias.is_some() && self.host_depth_bias != p.depth_bias)
             {
-                self.bind_heaps_root_pso_cold(list, p, active_pso, variant, pso_raw, root, compute, bind_idx);
+                if !self.bind_heaps_root_pso_cold(list, p, active_pso, variant, pso_raw, root, compute, bind_idx) {
+                    return false;
+                }
             }
         }
         let mut bound_lists: Option<Option<BoundLists<'_>>> = None;
@@ -13409,9 +13411,9 @@ impl State {
         root: usize,
         compute: bool,
         bind_idx: usize,
-    ) {
-        if self.host_heaps != self.heaps {
-            self.bind_descriptor_heaps(list);
+    ) -> bool {
+        if self.host_heaps != self.heaps && !self.bind_descriptor_heaps(list) {
+            return false;
         }
         let l = &list.list;
         if self.host_roots[bind_idx] != root {
@@ -13462,6 +13464,7 @@ impl State {
         {
             self.bind_depth_bias(list, bias);
         }
+        true
     }
 
     #[inline(always)]
@@ -13926,32 +13929,64 @@ impl State {
 
     /// Outlined cold path for `SetDescriptorHeaps` (1-2 calls per command list;
     /// keeps `[Option<ID3D12DescriptorHeap>; 2]` COM clone/drop glue out of `bind_inner`).
+    /// Keeps the prior binding intact and returns `false` if any requested heap is
+    /// unavailable so draws retry once creation succeeds (`01-vodka 3bf6b12` / #4842).
     #[cold]
     #[inline(never)]
-    fn bind_descriptor_heaps(&mut self, list: &HostList) {
-        let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
-        let mut n = 0usize;
-        let mut staged0 = false;
-        for (hi, &h) in self.heaps.iter().enumerate() {
-            if h != 0
-                && let Some(host_heap) = crate::descriptor::heap(h as This).host()
-            {
+    fn bind_descriptor_heaps(&mut self, list: &HostList) -> bool {
+        let view_heap = self.heaps[0];
+        let staged0 = std::cell::Cell::new(false);
+        let ok = self.bind_heaps_with(
+            |hi, h| {
+                let host_heap = crate::descriptor::heap(h as This).host()?;
                 if hi == 0 {
-                    staged0 = crate::descriptor::stage::region_in(&host_heap.heap);
+                    staged0.set(crate::descriptor::stage::region_in(&host_heap.heap));
                 }
-                list.keep(&host_heap.heap);
-                if n < heaps.len() {
-                    heaps[n] = Some(host_heap.heap.clone());
-                    n += 1;
+                Some(host_heap.heap.clone())
+            },
+            |heaps| {
+                for heap in heaps.iter().flatten() {
+                    list.keep(heap);
                 }
+                // SAFETY: an open list and all requested shader-visible heaps.
+                unsafe { list.list.SetDescriptorHeaps(heaps) };
+                list.set_bound_view_heap(view_heap);
+            },
+        );
+        if ok {
+            self.host_heaps_staged = staged0.get();
+        } else {
+            once!("draw or dispatch dropped: a requested descriptor heap is unavailable");
+        }
+        ok
+    }
+
+    fn bind_heaps_with<T>(
+        &mut self,
+        mut resolve: impl FnMut(usize, usize) -> Option<T>,
+        bind: impl FnOnce(&[Option<T>]),
+    ) -> bool {
+        if self.host_heaps == self.heaps {
+            return true;
+        }
+        let mut heaps: [Option<T>; 2] = [None, None];
+        let mut n = 0usize;
+        for (hi, &h) in self.heaps.iter().enumerate() {
+            if h == 0 {
+                continue;
+            }
+            let Some(heap) = resolve(hi, h) else {
+                return false;
+            };
+            if n < heaps.len() {
+                heaps[n] = Some(heap);
+                n += 1;
             }
         }
-        // SAFETY: an open list and shader-visible heaps.
-        unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
-        list.set_bound_view_heap(self.heaps[0]);
+        bind(&heaps[..n]);
         self.host_heaps = self.heaps;
-        self.host_heaps_staged = staged0;
         self.host_roots = [0; 2];
+        true
     }
 
     #[cold]
@@ -15381,11 +15416,14 @@ impl State {
         self.note_views(list, true, None);
         self.note_dispatched();
         if !crate::rt::active() {
-            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-                && crate::ambient::on()
-                && self.ambient(list, p, role)
-            {
-                self.host_compute_lost();
+            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) {
+                if role == crate::ambient::Role::LightRecords {
+                    if crate::ambient::light_records_on() && self.after_light_records(list, p) {
+                        self.host_compute_lost();
+                    }
+                } else if crate::ambient::on() && self.ambient(list, p, role) {
+                    self.host_compute_lost();
+                }
             }
             if self.sky_gather_zero(list, p) || self.gloss(list, p).is_some() {
                 self.host_compute_lost();
@@ -16514,6 +16552,10 @@ impl State {
         };
         let ran = ready.is_some();
         if let Some(p) = ready {
+            if !matches!(p.mesh_exec, crate::legacy::MeshExec::Native) && self.skip_far_shadow_mesh() {
+                self.queried(list, false);
+                return;
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
             #[cfg(not(feature = "diagnostics"))]
@@ -19313,7 +19355,13 @@ impl State {
             || built.chunk == 0
             || built.chunk != crate::descriptor::indirection::slot_table_ring_chunk()
             || built.moved_stale(now.moved)
-            || !sized_for(built.count, built.word_len, built.word_len)
+            || !before_sized_for(
+                built.count,
+                built.entries.len(),
+                built.records.len(),
+                built.word_len,
+                built.word_len,
+            )
             || built.word_len > built.words.len()
             || built.word_len > built.at.len()
         {
@@ -23452,6 +23500,10 @@ impl State {
         if let crate::legacy::MeshExec::ExpandedCs(ref pipe) = p.mesh_exec
             && matches!(kind, MESH | MESH_X)
         {
+            if self.skip_far_shadow_mesh() {
+                self.queried(list, false);
+                return IndirectOutcome::Ran;
+            }
             if max == 1 {
                 self.flush_mdei(list);
                 let Some(args_res) = (unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }) else {
@@ -23500,6 +23552,10 @@ impl State {
         let (owned_bounded, bounded_raw, at, exec_kind, exec_stride, ran_compute, ser_converted) = if let crate::legacy::MeshExec::CornerVs { vertices_per_group } = p.mesh_exec
             && matches!(kind, MESH | MESH_X)
         {
+            if self.skip_far_shadow_mesh() {
+                self.queried(list, false);
+                return IndirectOutcome::Ran;
+            }
             self.flush_mdei(list);
             let Some(args_res) = (unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }) else {
                 why("legacy corner mesh indirect: missing args resource");
@@ -24412,11 +24468,16 @@ impl State {
     #[cold]
     #[inline(never)]
     fn maybe_run_ambient_cold(&mut self, list: &HostList, p: &HostPipeline) {
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && ambient_indirect_eligible(true, role, crate::ambient::on(), crate::ambient::alpha_on())
-            && self.ambient(list, p, role)
-        {
-            self.host_compute_lost();
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) {
+            if role == crate::ambient::Role::LightRecords {
+                if crate::ambient::light_records_on() && self.after_light_records(list, p) {
+                    self.host_compute_lost();
+                }
+            } else if ambient_indirect_eligible(true, role, crate::ambient::on(), crate::ambient::alpha_on())
+                && self.ambient(list, p, role)
+            {
+                self.host_compute_lost();
+            }
         }
     }
 
@@ -31296,6 +31357,84 @@ impl State {
         (handle.ptr != 0).then_some(handle)
     }
 
+    /// `V7-L1 / NM-4 #1` (`LARP_SKIP_SHADOW_MESH=far`, clean-room after
+    /// `64-vice-pascal` S28): on legacy non-mesh-shader GPUs only, skips
+    /// far shadow cascades (`cascade_idx >= 2`) for emulated mesh draws.
+    /// Zero overhead on modern GPUs (`legacy::is_active()` is false).
+    #[inline]
+    fn skip_far_shadow_mesh(&self) -> bool {
+        if !crate::legacy::is_active() || !crate::legacy::skip_shadow_mesh_far() {
+            return false;
+        }
+        self.skip_far_shadow_mesh_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_far_shadow_mesh_cold(&self) -> bool {
+        let Some(vp) = self.viewports.first() else {
+            return false;
+        };
+        let Some(record) = self.depth_view else {
+            return false;
+        };
+        let Some(texture) = crate::resource::host_resource(record.resource) else {
+            return false;
+        };
+        // SAFETY: live D3D12 resource referenced by bound depth view.
+        let desc = unsafe { texture.GetDesc() };
+        let first_slice = record
+            .depth_desc()
+            .filter(|dd| dd.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY)
+            // SAFETY: active union variant verified by `ViewDimension`.
+            .map_or(0, |dd| unsafe { dd.Anonymous.Texture2DArray.FirstArraySlice });
+        classify_shadow_cascade(
+            self.targets.iter().all(|&t| t == 0),
+            true,
+            vp.TopLeftX,
+            vp.TopLeftY,
+            vp.Width,
+            vp.Height,
+            desc.Width as u32,
+            desc.Height,
+            first_slice,
+        )
+        .is_some_and(|(cascade_idx, _)| cascade_idx >= 2)
+    }
+
+    /// Post-dispatch floor for the title's light-record compute program
+    /// (`0xEC79_1F01_6123_7010`, `09-darner 8177e888` #1160) so phone screens
+    /// remain readable indoors when RT is off.
+    fn after_light_records(&mut self, list: &HostList, p: &HostPipeline) -> bool {
+        let _ = p;
+        let (table_slot, dword) = crate::ambient::LIGHT_RECORDS_BIND;
+        let (table, has_count) = {
+            let roots = self.roots_ref(true);
+            (
+                match roots.get(usize::from(table_slot)) {
+                    Some(&Root::Table(table)) => Some(table),
+                    _ => None,
+                },
+                matches!(roots.get(crate::ambient::LIGHT_RECORDS_COUNT_ROOT), Some(Root::Constants)),
+            )
+        };
+        let (Some(table), true) = (table, has_count) else {
+            once!("light records: not raised, unexpected root parameters");
+            return false;
+        };
+        let filled = self.user_value(
+            true,
+            crate::ambient::LIGHT_RECORDS_COUNT_ROOT as u8,
+            RootType::Constants,
+            0,
+        );
+        let Some(view) = crate::descriptor::view(table + u64::from(dword) * 4) else {
+            once!("light records: not raised, no view");
+            return false;
+        };
+        crate::ambient::after_light_records(list, &view, filled)
+    }
+
     fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
         use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
@@ -31359,6 +31498,7 @@ impl State {
             Role::Air => AIR,
             Role::Alpha => ALPHA,
             Role::Miss => MISS_LIGHT,
+            Role::LightRecords => return false,
         };
         fn stencil_view(view: Option<View>) -> bool {
             let view = view.map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
@@ -31498,7 +31638,7 @@ impl State {
                     usual().or_else(scanned).or_else(table_depth)
                 }
             }
-            Role::Radiance | Role::Air | Role::Alpha => None,
+            Role::Radiance | Role::Air | Role::Alpha | Role::LightRecords => None,
         };
         let depth_res = depth_cand.as_ref().map(|(_, _, _, _, resource, _)| *resource);
         let stencil_cand = if role == Role::Resolve
@@ -31562,7 +31702,7 @@ impl State {
             Some((d, h, (slot, offset)))
         });
         let depth = match role {
-            Role::Radiance | Role::Air | Role::Alpha => image,
+            Role::Radiance | Role::Air | Role::Alpha | Role::LightRecords => image,
             Role::Resolve | Role::Miss => depth_cand.and_then(|(d, slot, offset, table, _, view)| {
                 let h = self.ambient_table_handle(list, heap_key, host_heap, staged_here, slot, offset, table, &view)?;
                 Some((d, h, (slot, offset)))
@@ -31904,6 +32044,47 @@ fn ambient_built_word(
 #[inline]
 fn sized_for(count: u32, words: usize, at: usize) -> bool {
     words == count.max(1) as usize && at == words
+}
+
+/// Validates carried descriptor table backing lengths before reusing a prior
+/// fill (`01-vodka 6a66951` / #4761).
+#[inline]
+fn before_sized_for(count: u32, entries: usize, records: usize, words: usize, at: usize) -> bool {
+    records == entries && sized_for(count, words, at)
+}
+
+/// Clean-room cascade classification for `LARP_SKIP_SHADOW_MESH=far`
+/// (`64-vice-pascal` S28, GPL-3.0-or-later): returns `(cascade_idx, sun_atlas)`
+/// for depth-only square-viewport shadow passes, or `None` otherwise.
+fn classify_shadow_cascade(
+    targets_empty: bool,
+    has_depth: bool,
+    vp_x: f32,
+    vp_y: f32,
+    vp_w: f32,
+    vp_h: f32,
+    tex_w: u32,
+    tex_h: u32,
+    first_slice: u32,
+) -> Option<(u32, bool)> {
+    if !targets_empty || !has_depth || !(vp_w > 0.0 && vp_w == vp_h) {
+        return None;
+    }
+    let is_atlas = first_slice == 0
+        && tex_w > 0
+        && tex_h > 0
+        && (tex_w as f32 > vp_w + 0.5 || tex_h as f32 > vp_h + 0.5);
+    let cascade_idx = if first_slice > 0 {
+        first_slice
+    } else if is_atlas {
+        let cols = ((tex_w as f32 / vp_w).round() as u32).max(1);
+        let col = (vp_x / vp_w).round().max(0.0) as u32;
+        let row = (vp_y / vp_h).round().max(0.0) as u32;
+        row.saturating_mul(cols).saturating_add(col)
+    } else {
+        0
+    };
+    Some((cascade_idx, is_atlas))
 }
 
 #[inline]
@@ -33974,6 +34155,56 @@ mod r2_integration_tests {
             assert!(state.quad_mask.is_none());
             assert!(state.v2_bind.check_and_update_topology(4));
         }
+    }
+
+    #[test]
+    fn incomplete_descriptor_heap_bind_is_not_cached() {
+        let mut state = super::State::default();
+        state.host_heaps = super::HeapPair([1, 2]);
+        state.host_roots = [3, 4];
+        state.heaps = super::HeapPair([5, 6]);
+        for missing in [5, 6] {
+            assert!(!state.bind_heaps_with(
+                |_, h| (h != missing).then_some(h),
+                |_| panic!("partial SetDescriptorHeaps must not run"),
+            ));
+            assert_eq!(state.host_heaps, super::HeapPair([1, 2]));
+            assert_eq!(state.host_roots, [3, 4]);
+        }
+        assert!(state.bind_heaps_with(
+            |_, h| Some(h),
+            |heaps| assert_eq!(heaps, &[Some(5), Some(6)]),
+        ));
+        assert_eq!(state.host_heaps, super::HeapPair([5, 6]));
+        assert_eq!(state.host_roots, [0; 2]);
+    }
+
+    #[test]
+    fn before_sized_for_checks_record_and_table_lengths() {
+        assert!(super::before_sized_for(4, 3, 3, 4, 4));
+        assert!(super::before_sized_for(0, 0, 0, 1, 1));
+        assert!(!super::before_sized_for(4, 3, 2, 4, 4));
+        assert!(!super::before_sized_for(5, 3, 3, 4, 4));
+        assert!(!super::before_sized_for(4, 3, 3, 4, 3));
+    }
+
+    #[test]
+    fn classify_shadow_cascade_distinguishes_near_far_and_non_shadow() {
+        // 1280x5120 4-cascade vertical sun atlas: cascades 0/1 kept, 2/3 far.
+        assert_eq!(super::classify_shadow_cascade(true, true, 0.0, 0.0, 1280.0, 1280.0, 1280, 5120, 0), Some((0, true)));
+        assert_eq!(super::classify_shadow_cascade(true, true, 0.0, 1280.0, 1280.0, 1280.0, 1280, 5120, 0), Some((1, true)));
+        assert_eq!(super::classify_shadow_cascade(true, true, 0.0, 2560.0, 1280.0, 1280.0, 1280, 5120, 0), Some((2, true)));
+        assert_eq!(super::classify_shadow_cascade(true, true, 0.0, 3840.0, 1280.0, 1280.0, 1280, 5120, 0), Some((3, true)));
+        // 2x2 grid atlas.
+        assert_eq!(super::classify_shadow_cascade(true, true, 1024.0, 1024.0, 1024.0, 1024.0, 2048, 2048, 0), Some((3, true)));
+        // Local-light array slice.
+        assert_eq!(super::classify_shadow_cascade(true, true, 0.0, 0.0, 512.0, 512.0, 512, 512, 2), Some((2, false)));
+        // Single-slice 1536x1536 local light is cascade 0 (kept).
+        assert_eq!(super::classify_shadow_cascade(true, true, 0.0, 0.0, 1536.0, 1536.0, 1536, 1536, 0), Some((0, false)));
+        // Color-targeted or non-square passes are never skipped.
+        assert_eq!(super::classify_shadow_cascade(false, true, 0.0, 2560.0, 1280.0, 1280.0, 1280, 5120, 0), None);
+        assert_eq!(super::classify_shadow_cascade(true, false, 0.0, 2560.0, 1280.0, 1280.0, 1280, 5120, 0), None);
+        assert_eq!(super::classify_shadow_cascade(true, true, 0.0, 0.0, 1280.0, 720.0, 1280, 720, 0), None);
     }
 }
 
