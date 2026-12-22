@@ -426,6 +426,17 @@ fn load_fg_unlocker(streamline_dir: &Path) {
     );
 }
 
+fn parse_streamline_quiet(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// `V7-A7b`: `STREAMLINE_QUIET=1` suppresses non-error Streamline log callbacks when
+/// `LARP_STREAMLINE_LOG` is unset.
+pub(crate) fn streamline_quiet() -> bool {
+    static QUIET: OnceLock<bool> = OnceLock::new();
+    *QUIET.get_or_init(|| parse_streamline_quiet(std::env::var("STREAMLINE_QUIET").ok().as_deref()))
+}
+
 fn load_and_init() -> Result<(), String> {
     let dir = dir().ok_or_else(|| {
         format!("no {INTERPOSER} found (LARP_STREAMLINE_DIR, <exe>\\streamline, <exe>\\dlss)")
@@ -464,7 +475,13 @@ fn load_and_init() -> Result<(), String> {
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
         show_console: false,
-        log_level: if log_dir.is_some() { abi::LOG_VERBOSE } else { abi::LOG_DEFAULT },
+        log_level: if log_dir.is_some() {
+            abi::LOG_VERBOSE
+        } else if streamline_quiet() {
+            0
+        } else {
+            abi::LOG_DEFAULT
+        },
         paths_to_plugins: paths.as_ptr(),
         num_paths_to_plugins: paths.len() as u32,
         path_to_logs_and_data: log_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
@@ -659,19 +676,23 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
         return;
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
+    let quiet = streamline_quiet() && std::env::var_os("LARP_STREAMLINE_LOG").is_none_or(|v| v.is_empty() || v == "0");
     match kind {
-        abi::LOG_ERROR | abi::LOG_WARN => {
+        abi::LOG_ERROR => {
+            let n = SAID.fetch_add(1, Relaxed);
+            if n < 200 || n.is_multiple_of(1000) {
+                tracing::error!(target: "streamline", "{text}");
+            }
+        }
+        abi::LOG_WARN if !quiet => {
             // A bound: Streamline repeats itself every frame when unhappy.
             let n = SAID.fetch_add(1, Relaxed);
             if n < 200 || n.is_multiple_of(1000) {
-                if kind == abi::LOG_ERROR {
-                    tracing::error!(target: "streamline", "{text}");
-                } else {
-                    tracing::warn!(target: "streamline", "{text}");
-                }
+                tracing::warn!(target: "streamline", "{text}");
             }
         }
-        _ => tracing::debug!(target: "streamline", "{text}"),
+        _ if !quiet => tracing::debug!(target: "streamline", "{text}"),
+        _ => {}
     }
 }
 
@@ -2267,6 +2288,10 @@ mod slfg_stability_tests {
 
         // `W14C-12` (`80-vcrr`): default to Streamline only when nvapi64 + runtime exist.
         assert!(default_backend_streamline(true, true, None));
+        assert!(!parse_streamline_quiet(None));
+        assert!(!parse_streamline_quiet(Some("0")));
+        assert!(parse_streamline_quiet(Some("1")));
+        assert!(parse_streamline_quiet(Some(" TRUE ")));
         assert!(!default_backend_streamline(true, false, None));
         assert!(!default_backend_streamline(false, true, None));
         assert!(!default_backend_streamline(true, true, Some("ngx")));

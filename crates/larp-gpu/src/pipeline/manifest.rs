@@ -893,8 +893,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_TILES_4MB",
     "LARP_SLIM_VRAM_RESERVE",
     "LARP_ALIAS_PACK_BEST",
-    "LARP_FG_ANY_RATE",
     "LARP_DLSS_NR_SCALE",
+    "LARP_XELL_SLEEP",
+    "LARP_PSO_FIRST_BIND_LOCK",
+    "LARP_FG_SPIN_US",
     "LARP_XEFG_GPU_PACER",
     "LARP_FG_BACKEND",
     "LARP_RECOMP_TITLE_JOBS",
@@ -2177,5 +2179,37 @@ mod tests {
         assert_eq!(decode_shard(&raw, &id), Some(recs));
         assert_eq!(decode_shard(&raw, &[0x99u8; IDENTITY]), None);
         assert_eq!(decode_shard(&raw[..raw.len() - 1], &id), None);
+    }
+
+    #[test]
+    fn switching_the_mesh_link_rejects_a_stale_warm_manifest() {
+        assert!(!RUNTIME_ONLY.contains(&"LARP_MESH_LINK"));
+        assert!(affects_blobs(OsStr::new("LARP_MESH_LINK")));
+        let identity = |value: Option<&str>| {
+            let p = Parts {
+                dir: b"test".to_vec(),
+                sources: [1u8; 32],
+                translation: [2u8; 32],
+                diagnostics: false,
+                driver: Some(58_000),
+                blackwell: false,
+                sm_6_10: false,
+                dxr12_ser: false,
+                samplers: vec![3u8; 32],
+                modules: [vec![4u8; 32], vec![5u8; 32]],
+                env: blob_env(
+                    value
+                        .map(|v| (OsString::from("LARP_MESH_LINK"), OsString::from(v)))
+                        .into_iter(),
+                ),
+            };
+            p.identity()
+        };
+        let recs = vec![([1u8; 16], [2u8; 16], [3u8; 16])];
+        let linked = encode(&identity(None), recs.clone());
+        assert!(decode(&linked, &identity(None)).is_some());
+        assert!(decode(&linked, &identity(Some("0"))).is_none());
+        let unlinked = encode(&identity(Some("0")), recs);
+        assert!(decode(&unlinked, &identity(None)).is_none());
     }
 }

@@ -74,10 +74,22 @@ pub(super) fn clear_mesh_link_cache() {
     }
 }
 
-/// Whether a mesh pipeline should run `mesh_link` (`W12D-2`): runs on regular,
-/// warm-manifest, and `cached_only` hydration paths alike (skipping only replaced
-/// mesh shaders, unpacked half-pair stages, or unpromoted lean translations whose
-/// host contract cannot match `shader_cache::linked_*`).
+/// `LARP_MESH_LINK=0|off|false|no` disables mesh-to-pixel signature linking at pipeline creation
+/// (`60-vodka-rdna 8a29ae9`, `W16C-3`). Intentionally NOT in `manifest::RUNTIME_ONLY` so changing
+/// it rejects stale warm manifests (`752ad2f`).
+fn mesh_link_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_MESH_LINK").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// Whether a mesh pipeline should run `mesh_link` (`W12D-2`, `W16C-3`): runs on regular,
+/// warm-manifest, and `cached_only` hydration paths alike (skipping replaced mesh shaders,
+/// unpacked half-pair stages, unpromoted lean translations, synthetic quad PS, or `LARP_MESH_LINK=0`).
 #[inline]
 fn should_link_mesh(
     ms_link_mesh: bool,
@@ -87,6 +99,21 @@ fn should_link_mesh(
     pixel_lean_unreplaced: bool,
 ) -> bool {
     ms_link_mesh && !ms_replaced && !any_unpacked && !ms_lean && !pixel_lean_unreplaced
+}
+
+#[inline]
+fn should_link_mesh_with_switch(
+    ms_link_mesh: bool,
+    ms_replaced: bool,
+    any_unpacked: bool,
+    ms_lean: bool,
+    pixel_lean_unreplaced: bool,
+    synthetic_pixel: bool,
+    enabled: bool,
+) -> bool {
+    enabled
+        && !synthetic_pixel
+        && should_link_mesh(ms_link_mesh, ms_replaced, any_unpacked, ms_lean, pixel_lean_unreplaced)
 }
 
 fn select_mesh_pixel_link<'a>(
@@ -138,6 +165,14 @@ fn mesh_code_with(
     if ms_container.is_empty() {
         return Err("missing mesh container".into());
     }
+    let asked_strips = crate::postfx::asked_strips();
+    let strips_for = |bytes: &[u8]| {
+        if asked_strips.any() {
+            larp_shader::emit::postfx_strips_for(bytes, asked_strips)
+        } else {
+            larp_shader::emit::Strips::default()
+        }
+    };
     let (linked_pixel, consumer_dxil): (Option<Vec<u8>>, Option<&[u8]>) = match pixel {
         MeshPixelLink::NoPixel => (None, None),
         MeshPixelLink::ReplacedDxil { dxil, .. } => {
@@ -151,12 +186,15 @@ fn mesh_code_with(
             if ps_container.is_empty() {
                 return Err("missing pixel container".into());
             }
-            let code = linked_code(translated, link_pixel(&ps_container, quad)?)?;
+            let ps_strips = strips_for(&ps_container);
+            let linked_ps = larp_shader::emit::with_postfx_strips(ps_strips, || link_pixel(&ps_container, quad))?;
+            let code = linked_code(translated, linked_ps)?;
             (Some(code), None)
         }
     };
     let consumer = linked_pixel.as_deref().or(consumer_dxil);
-    let linked = link_mesh(ms_container, consumer)?;
+    let ms_strips = strips_for(ms_container);
+    let linked = larp_shader::emit::with_postfx_strips(ms_strips, || link_mesh(ms_container, consumer))?;
     Ok(MeshCode {
         mesh: linked_code(ms, linked)?,
         pixel: linked_pixel,
@@ -1613,9 +1651,55 @@ fn is_alpha_blend_pipeline(g: &GraphicsState) -> bool {
         && !additive
 }
 
+/// Serializes the first `SetPipelineState` of each host PSO across threads
+/// (`01-vodka 42d8d12`, `W16A-10 #1`, #2624/#911). Subsequent binds cost one Acquire load.
+/// `LARP_PSO_FIRST_BIND_LOCK=0` disables it.
+#[derive(Default)]
+pub(crate) struct FirstBind(std::sync::atomic::AtomicBool);
+
+const FIRST_BIND_STRIPES: usize = 64;
+static FIRST_BIND_LOCKS: [std::sync::Mutex<()>; FIRST_BIND_STRIPES] =
+    [const { std::sync::Mutex::new(()) }; FIRST_BIND_STRIPES];
+
+fn parse_first_bind_lock(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
+    })
+}
+
+fn first_bind_lock_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_first_bind_lock(std::env::var("LARP_PSO_FIRST_BIND_LOCK").ok().as_deref()))
+}
+
+fn first_bind_stripe(key: usize) -> usize {
+    let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
+}
+
+impl FirstBind {
+    pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) || !first_bind_lock_enabled() {
+            return bind();
+        }
+        self.run_locked(key, bind)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        let result = bind();
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+        result
+    }
+}
+
 pub(crate) struct HostPipeline {
     pub(crate) depth_bias: Option<[f32; 3]>,
     _shared_shadow: Option<Arc<ShadowSlot>>,
+    /// Serializes first `SetPipelineState` bind per PSO (`W16A-10 #1`).
+    pub(crate) first_bind: FirstBind,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -2689,6 +2773,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 depth_bias: None,
                 _shared_shadow: None,
+                first_bind: FirstBind::default(),
                 compute: true,
                 mesh: false,
                 mesh_exec: crate::legacy::MeshExec::Native,
@@ -3601,6 +3686,7 @@ impl HostPipeline {
                 return Some(HostPipeline {
                     depth_bias,
                     _shared_shadow: None,
+                    first_bind: FirstBind::default(),
                     compute: false,
                     mesh: true,
                     mesh_exec,
@@ -3645,12 +3731,14 @@ impl HostPipeline {
                 None => None,
             };
             let pixel_lean_unreplaced = pixel_t.is_some_and(|(_, t)| !t.replaced && lean.of(1));
-            let linked = if should_link_mesh(
+            let linked = if should_link_mesh_with_switch(
                 ms.link_mesh,
                 ms.replaced,
                 any_unpacked,
                 lean.of(0),
                 pixel_lean_unreplaced,
+                quad_stage.is_some(),
+                mesh_link_enabled(),
             ) {
                 let pixel_bytes = stage_codes
                     .get(1)
@@ -3769,6 +3857,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 depth_bias,
                 _shared_shadow: shared,
+                first_bind: FirstBind::default(),
                 compute: false,
                 mesh: true,
                 mesh_exec: crate::legacy::MeshExec::Native,
@@ -4004,6 +4093,7 @@ impl HostPipeline {
         Some(HostPipeline {
             depth_bias,
             _shared_shadow: shared,
+            first_bind: FirstBind::default(),
             compute: false,
             mesh: false,
             mesh_exec: crate::legacy::MeshExec::Native,
@@ -5550,6 +5640,36 @@ mod graphics_state_tests {
         assert!(!should_link_mesh(true, false, true, false, false));
         assert!(!should_link_mesh(true, false, false, true, false));
         assert!(!should_link_mesh(true, false, false, false, true));
+        assert!(should_link_mesh_with_switch(true, false, false, false, false, false, true));
+        assert!(!should_link_mesh_with_switch(true, false, false, false, false, true, true));
+        assert!(!should_link_mesh_with_switch(true, false, false, false, false, false, false));
+
+        // FirstBind unit checks (`W16A-10 #1`, `01-vodka 42d8d12`).
+        assert!(parse_first_bind_lock(None));
+        assert!(parse_first_bind_lock(Some("1")));
+        assert!(!parse_first_bind_lock(Some("0")));
+        assert!(!parse_first_bind_lock(Some(" off ")));
+        let used: std::collections::HashSet<usize> =
+            (0..256usize).map(|i| first_bind_stripe(0x1_2340_0000 + i * 0x100)).collect();
+        assert!(used.len() > FIRST_BIND_STRIPES / 2);
+        let fb = FirstBind::default();
+        let inside = std::sync::atomic::AtomicUsize::new(0);
+        let most = std::sync::atomic::AtomicUsize::new(0);
+        let bar = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    bar.wait();
+                    fb.run(0x7ff0_1234_5670, || {
+                        let cur = inside.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        most.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        inside.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    });
+                });
+            }
+        });
+        assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         let make_host = |stage: HwStage, dxil: Vec<u8>| HostShader {
             stage,

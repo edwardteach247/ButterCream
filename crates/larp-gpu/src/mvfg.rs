@@ -21,6 +21,8 @@
 //! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+#[cfg(feature = "diagnostics")]
+use std::sync::atomic::AtomicU64;
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -43,6 +45,101 @@ const SRVS: u32 = 6;
 
 /// Tables in our heap, used as a ring: each lasts until its list has run.
 const TABLES: u32 = 96;
+
+#[cfg(feature = "diagnostics")]
+static MIXED_PICTURE_RESETS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+#[allow(dead_code)]
+pub(crate) fn take_mixed_picture_resets() -> u64 {
+    MIXED_PICTURE_RESETS.swap(0, Relaxed)
+}
+
+/// The tables one generation takes from the ring (`02-larpcity 5b93652c7`, #152).
+pub(crate) fn tables_for(outputs: usize, bare: bool) -> u32 {
+    let generated = (outputs as u32).min(MOST);
+    if bare { generated + generated } else { generated }
+}
+
+/// Ring-admission choice for one frame's MVFG generation (`#152`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pick {
+    Bare(u32),
+    Kept(u32),
+    Full,
+}
+
+impl Pick {
+    pub(crate) fn tables(self) -> u32 {
+        match self {
+            Pick::Bare(n) | Pick::Kept(n) => n,
+            Pick::Full => 0,
+        }
+    }
+
+    pub(crate) fn bare(self) -> bool {
+        matches!(self, Pick::Bare(_))
+    }
+}
+
+pub(crate) fn starts_anew(anew: bool, title_reset: bool, has_earlier: bool) -> bool {
+    anew || title_reset || !has_earlier
+}
+
+pub(crate) fn skipped<T>(anew: &mut bool, earlier: &mut Option<T>) {
+    *anew = true;
+    *earlier = None;
+}
+
+pub(crate) fn pick(in_use: u32, outputs: usize, bare_ready: bool) -> Pick {
+    let both = tables_for(outputs, true);
+    if bare_ready && Ledger::fits(in_use, both) {
+        return Pick::Bare(both);
+    }
+    let generation = tables_for(outputs, false);
+    if Ledger::fits(in_use, generation) { Pick::Kept(generation) } else { Pick::Full }
+}
+
+/// Tracks MVFG descriptor-table slices still referenced by uncompleted GPU lists
+/// so the 96-table ring never overwrites live descriptors (`02-larpcity 5b93652c7`, #152).
+pub(crate) struct Ledger {
+    held: std::collections::VecDeque<(u64, u32)>,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self { held: std::collections::VecDeque::with_capacity(TABLES as usize) }
+    }
+}
+
+impl Ledger {
+    pub(crate) fn in_use(&mut self, finished: u64) -> u32 {
+        self.held.retain(|&(value, _)| value > finished);
+        self.held.iter().map(|&(_, n)| n).sum()
+    }
+
+    pub(crate) fn fits(in_use: u32, wanted: u32) -> bool {
+        in_use.saturating_add(wanted) <= TABLES
+    }
+
+    pub(crate) fn hold(&mut self, value: u64, tables: u32) {
+        if tables > 0 {
+            self.held.push_back((value, tables));
+        }
+    }
+}
+
+/// Converts a motion-vector multiplier from `source` render grid to `target` grid
+/// (`02-larpcity 7a1e06438`, `W15B-3`): MVFG compares A's and B's motion in B's pixels.
+fn motion_scale_to_render_grid(scale: [f32; 2], source: [u32; 2], target: [u32; 2]) -> [f32; 2] {
+    if source == target {
+        return scale;
+    }
+    [
+        scale[0] * target[0] as f32 / source[0].max(1) as f32,
+        scale[1] * target[1] as f32 / source[1].max(1) as f32,
+    ]
+}
 
 /// The constants' 32-bit values (`Constants` in the shader).
 const CONSTANTS: u32 = 16;
@@ -143,6 +240,8 @@ pub(crate) struct Frame<'a> {
     pub planes: [f32; 2],
     pub depth_inverted: bool,
     pub reset: bool,
+    /// `picture` is without the interface (`crate::hudless`), restored over generated frames.
+    pub bare: bool,
 }
 
 /// The root signatures, the pipelines and the heap, made once for the run.
@@ -300,16 +399,32 @@ struct History<T = ID3D12Resource> {
     render: [u32; 2],
     vectors_scale: [f32; 2],
     valid: bool,
+    /// Whether `picture` was without the interface (`#152`).
+    bare: bool,
 }
 
 impl<T> History<T> {
+    /// True when blending would mix a HUD-less picture with one containing the HUD.
+    fn mixes_pictures(&self, bare: bool) -> bool {
+        self.valid && self.bare != bare
+    }
+
+    fn recorded(&mut self, render: [u32; 2], vectors_scale: [f32; 2], bare: bool) {
+        self.render = render;
+        self.vectors_scale = vectors_scale;
+        self.valid = true;
+        self.bare = bare;
+    }
+
     fn prepare_inputs(
         &mut self,
         [depth, vectors]: [D3D12_RESOURCE_DESC; 2],
         reset: bool,
+        bare: bool,
         describe: impl Fn(&T) -> D3D12_RESOURCE_DESC,
         mut make: impl FnMut(&D3D12_RESOURCE_DESC, &str) -> Result<T, String>,
-    ) -> Result<(Option<[T; 2]>, bool), String> {
+    ) -> Result<(Option<[T; 2]>, bool, bool), String> {
+        let mixed = self.mixes_pictures(bare);
         let like = |mut d: D3D12_RESOURCE_DESC| {
             d.Alignment = 0;
             d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
@@ -333,7 +448,7 @@ impl<T> History<T> {
                 make(&like(vectors), "the motion vectors before")?,
             )
         };
-        Ok((replaced, !self.valid || reset))
+        Ok((replaced, !self.valid || reset || mixed, mixed))
     }
 
     fn replace_inputs(&mut self, depth: T, vectors: T) -> Option<[T; 2]> {
@@ -478,6 +593,7 @@ impl Context {
                 render: [0, 0],
                 vectors_scale: [0.0, 0.0],
                 valid: false,
+                bare: false,
             }),
             base_memory: memory,
         })
@@ -527,12 +643,17 @@ impl Context {
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the frame and context keep the resources alive throughout generation.
         let describe = |r: &ID3D12Resource| unsafe { r.GetDesc() };
-        let (replaced, show_b) = history.prepare_inputs(
+        let (replaced, show_b, _mixed) = history.prepare_inputs(
             [describe(depth), describe(f.vectors)],
             f.reset,
+            f.bare,
             describe,
             |desc, what| make_resource(desc, HISTORY_REST, what),
         )?;
+        #[cfg(feature = "diagnostics")]
+        if _mixed {
+            MIXED_PICTURE_RESETS.fetch_add(1, Relaxed);
+        }
         let Some([depth_a, vectors_a]) = history.inputs.as_ref() else {
             return Err("no copies of the frame before".to_owned());
         };
@@ -552,6 +673,7 @@ impl Context {
         }
         let a_render = if history.valid { history.render } else { f.render };
         let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
+        let a_scale = motion_scale_to_render_grid(a_scale, a_render, f.render);
         let base = Constants {
             rsz: f.render,
             rsz_a: a_render,
@@ -708,9 +830,7 @@ impl Context {
             copy(depth, depth_a);
             copy(f.vectors, vectors_a);
         }
-        history.render = f.render;
-        history.vectors_scale = f.vectors_scale;
-        history.valid = true;
+        history.recorded(f.render, f.vectors_scale, f.bare);
         Ok(replaced)
     }
 }
@@ -753,15 +873,87 @@ mod mvfg_history_tests {
             render: GRID,
             vectors_scale: [1.0; 2],
             valid: true,
+            bare: false,
         }
+    }
+
+    #[test]
+    fn previous_motion_scale_is_converted_to_current_render_grid() {
+        assert_eq!(motion_scale_to_render_grid([1.0, 1.0], [1280, 720], [1920, 1080]), [1.5, 1.5]);
+        assert_eq!(motion_scale_to_render_grid([0.5, 2.0], [1280, 720], [2560, 720]), [1.0, 2.0]);
+        assert_eq!(motion_scale_to_render_grid([1.5, 1.5], [1920, 1080], [1280, 720]), [1.0, 1.0]);
+        assert_eq!(motion_scale_to_render_grid([1.25, 0.5], [1920, 1080], [1920, 1080]), [1.25, 0.5]);
+    }
+
+    #[test]
+    fn ledger_and_mixed_picture_reset_never_overlap_or_blend_hud_states() {
+        let mut ledger = Ledger::default();
+        let cap = ledger.held.capacity();
+        assert!(cap >= TABLES as usize);
+        let mut history: History<Arc<D3D12_RESOURCE_DESC>> = History {
+            picture: Arc::new(texture_desc(GRID, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE)),
+            inputs: None,
+            render: GRID,
+            vectors_scale: [1.0; 2],
+            valid: false,
+            bare: false,
+        };
+        let (mut anew, mut earlier) = (true, None::<()>);
+        let mut next = 0u32;
+        let mut pending: Vec<(u64, Vec<u32>)> = Vec::new();
+        // Frame 1 takes 3 tables (Kept), frames 2..=16 take 6 each (Bare, total 93),
+        // frame 17 falls back to Kept (96, bare->kept resets), frame 18 is Full,
+        // frame 19 finishes frame 1 (frees 3 -> 93, Kept, resets after skip),
+        // frame 20 finishes frame 2 (frees 6 -> 90, Bare, kept->bare resets),
+        // frame 21 finishes frame 3 (frees 6 -> 90, Bare, interpolates).
+        let steps: Vec<(bool, u64)> = (0..18)
+            .map(|i| (i != 0, 0))
+            .chain([(true, 1), (true, 2), (true, 3)])
+            .collect();
+        let mut resets = Vec::new();
+        for (i, (offer_bare, finished)) in steps.into_iter().enumerate() {
+            let frame = i as u64 + 1;
+            let in_use = ledger.in_use(finished);
+            pending.retain(|(v, _)| *v > finished);
+            let p = pick(in_use, 3, offer_bare);
+            if p == Pick::Full {
+                skipped(&mut anew, &mut earlier);
+                resets.push(None);
+                continue;
+            }
+            let n = p.tables();
+            let taken: Vec<u32> = (0..n).map(|k| (next + k) % TABLES).collect();
+            for (v, theirs) in &pending {
+                assert!(taken.iter().all(|t| !theirs.contains(t)), "frame {frame} overlapped list {v}");
+            }
+            next += n;
+            let reset = starts_anew(anew, false, earlier.is_some());
+            let (_, show_b, _) = history
+                .prepare_inputs(inputs(1), reset, p.bare(), |r| **r, |d, _| Ok(Arc::new(*d)))
+                .unwrap();
+            history.recorded(GRID, [1.0; 2], p.bare());
+            (anew, earlier) = (false, Some(()));
+            ledger.hold(frame, n);
+            pending.push((frame, taken));
+            resets.push(Some((p.bare(), show_b)));
+        }
+        assert_eq!(resets[0], Some((false, true)));
+        assert_eq!(resets[1], Some((true, true)), "kept->bare resets history");
+        assert!(resets[2..16].iter().all(|&r| r == Some((true, false))));
+        assert_eq!(resets[16], Some((false, true)), "bare->kept resets history");
+        assert_eq!(resets[17], None, "full ring skips generation");
+        assert_eq!(resets[18], Some((false, true)), "first frame after full ring resets");
+        assert_eq!(resets[19], Some((true, true)), "kept->bare resets history");
+        assert_eq!(resets[20], Some((true, false)));
+        assert_eq!(ledger.held.capacity(), cap);
     }
 
     #[test]
     fn history_prepare_inputs_checks_full_desc_and_retires_replaced_pair() {
         let mut history = previous(2);
         let old = history.inputs.as_ref().unwrap().each_ref().map(Arc::downgrade);
-        let (retired, show_b) = history
-            .prepare_inputs(inputs(1), false, |r| **r, |d, _| Ok(Arc::new(*d)))
+        let (retired, show_b, _) = history
+            .prepare_inputs(inputs(1), false, false, |r| **r, |d, _| Ok(Arc::new(*d)))
             .unwrap();
         assert!(retired.is_some() && show_b && !history.valid);
         assert!(old.iter().all(|r| r.upgrade().is_some()));
@@ -771,7 +963,7 @@ mod mvfg_history_tests {
         let mut history2 = previous(2);
         let old2 = history2.inputs.clone().unwrap();
         let mut allocs = 0;
-        let err = history2.prepare_inputs(inputs(1), true, |r| **r, |d, _| {
+        let err = history2.prepare_inputs(inputs(1), true, false, |r| **r, |d, _| {
             allocs += 1;
             if allocs == 2 { Err("oom".into()) } else { Ok(Arc::new(*d)) }
         });

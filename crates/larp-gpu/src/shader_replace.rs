@@ -296,24 +296,93 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
-/// W11B-6a (`04-jaxe 6a57cb3`, GPL-3.0-or-later) / V6-B1c (`01-vodka d6710c4`, after
-/// `Vados2343` PR #3699 & `LiquidChrist`): RT gather replacements whose triangle-only committed
-/// getters require `LARP_COMMITTED_GUARD` (`intel/` variant) on AMD as well.
+/// W11B-6a (`04-jaxe 6a57cb3`, GPL-3.0-or-later) / V6-B1c (`01-vodka d6710c4`) /
+/// `W16B-2` (`02-larpcity a5f53dfc8`, #300 / #6320): all replacement shaders whose
+/// triangle-only committed getters require `LARP_COMMITTED_GUARD` (`intel/` variant)
+/// on AMD Windows as well. `0xb58e_b3ca_6ee4_6427` remains retired.
 const AMD_COMMITTED_GUARD_HASHES: &[u64] = &[
+    0x002e_93a6_cc2a_a355,
     0x0273_7aba_304c_298a,
+    0x07c9_3bfb_77fe_cebb,
+    0x0e64_f14f_ae06_0d04,
+    0x1250_dc06_56b3_c091,
+    0x1782_9ac7_1aab_4e8d,
+    0x2561_af95_77c4_7289,
     0x306e_8053_bb5c_7b83,
+    0x32ed_072b_9f84_5048,
     0x3592_426e_3e91_42d8,
     0x36f0_4a4e_d0ad_1d9b,
     0x3adb_6fc8_6da1_1a5b,
     0x3d12_1c93_c7f9_a057,
+    0x559d_9f01_84e1_5fe3,
+    0x96cc_b14e_f981_fd85,
     0x9ac4_b1d1_24bf_5473,
     0xa1b2_0bc4_7e3c_9597,
     0xa74a_0746_279f_960d,
     0xaeb9_3e08_8825_0bd3,
+    0xafee_a48b_bb99_13ad,
     // 0xb58e_b3ca_6ee4_6427 retired: balcony/tree single-frame GI flash (`84 <-> 185`) & 1.21x shift; translated DXIL uses host ray queries via emit/sites/table.rs.
     0xbe59_cd59_3738_e557,
+    0xdbdb_f362_9872_7135,
     0xf22a_76fc_b967_ee59,
+    0xfb51_5ca9_5d69_4c18,
+    0xffd9_788b_a9fe_c033,
 ];
+
+/// `W16A-1 #1` (`12-funk-larp 6f13867`): bypass `43e24028d4a1faef` on native Windows
+/// AMD RDNA 4 (`0x75xx`) and RX 6700 XT (`0x73df`) where its replacement lacks a
+/// quad-mask variant.
+fn quad_fallback_adapter(native_amd: bool, device: u32) -> bool {
+    native_amd && (device == 0x73df || device & 0xff00 == 0x7500)
+}
+
+fn needs_quad_translation(hash: &str, stage: &str, affected: impl FnOnce() -> bool) -> bool {
+    hash.eq_ignore_ascii_case("43e24028d4a1faef") && stage == "pixel" && affected()
+}
+
+fn skip_quad_fallback(hash: &str, stage: &str) -> bool {
+    if NO_HOST.load(Relaxed) {
+        return false;
+    }
+    needs_quad_translation(hash, stage, || {
+        !crate::host::on_wine()
+            && crate::host::host()
+                .and_then(|h| h.is_amd().then(|| h.device_id()).flatten())
+                .is_some_and(|id| quad_fallback_adapter(true, id))
+    })
+}
+
+/// `W16A-11 #12` (`01-vodka 6a35f10`, #4902): reject known pre-v0.9.0 8-bit lighting-tile
+/// replacement DXIL packs before gameplay or shader preparation.
+const LEGACY_TILE_DXIL: &[(usize, &str)] = &[
+    (300_020, "5fe06ae9c0a0377c5e9d692313bcf571d71ebe325af4b6150d550f23f230f17a"), // 1250dc0656b3c091
+    (40_456, "b25889e0dae4ea5b09da4c32b3a8eb015fda98d7c4005afdcf25750d08d9c86c"), // 17829ac71aab4e8d
+    (40_636, "03cea6971f8412b576b323b0c4b965f6e5ecf61cc73e3813fef27e65cd3347cb"), // 191ecaed66eea3b1
+    (289_836, "1c8aa6fe2cd28629dc37f747275d893654261acb493363c663e113e4abee5158"), // 221925bf9ed4e06e
+    (206_220, "0d4d4bde8430c2f8f64155a24fa78ed4834c77853af6610e9c63e4d4245cb4e5"), // 22f3f0f74693bff9
+    (200_448, "0ad8cf4981adeb2674a77f2f0956c93a53972cc02dec5276d2b7fda75f855528"), // 534b3645dd344ab2
+    (245_936, "90634740da783dd9c086d9894b7b5ed975f6578172e0dc5ee5c614bd60243a77"), // 693d1d787d4a22eb
+    (333_200, "e76243686274626c9c66bffeced1221ae5a1a80c4d8e3bbbb16120370f513144"), // 7ec122fc9eedf367
+    (219_156, "a41160ef01a098a5fdf4193136fae6da8cc9dbb6d5deb4193b6dd2ec2b52998b"), // 813783478ebb80e6
+    (30_476, "2d5934c1f54dc3d05342cbff557f9ec00a45808862f93ce0261cec921cd179fa"), // a1b20bc47e3c9597
+    (243_600, "0f3ee7c5a76226881e06a2c9b3eb5d86b2c3f08b6c66bade73cf3fa7c3ebf27a"), // a41f0b553a07e79d
+    (42_268, "b2324d3152a35aec70ce801bae34ffdb52feb93ebbac4b4113fe7d5946c22787"), // afeea48bbb9913ad
+    (12_556, "1aff90e87cb39848472d20bba7fd0a6dcb4b37c489a092626a3a2b4d4d9a614c"), // b8f3f7979d6bbc50
+    (31_552, "f9490cf2c43ba8e80336bd4de589f1d0d294c3cae8d115efe54c9b52817815b6"), // e8c962358d862e3f
+    (279_560, "d0b0f5d4e3003c24f989b831f47c7cf28bb7b8be35280ca871e4f6b3b1c343ab"), // fb515ca95d694c18
+    (327_640, "3ff0d9f8a2da491ad60b28ee50d1464c89e0e95e8d1817621178370996a4f918"), // ffd9788ba9fec033
+    (113_784, "c1c10edf3a19db0a4be9cf2f7dbe5873ebda73615196d6825b6da6119ecbef5d"), // nvidia-od/191ecaed66eea3b1
+    (12_584, "3a6e1934f002089ab1c246c7460138757cd4c3989649a34a595bba84046d8eed"), // b8f3f7979d6bbc50 (larp-60fps)
+    (12_540, "2327e32c3b4c18f732164daf305e0bdccce16985ef313505f31c81bcde8b61b5"), // heap-2097152/b8f3f7979d6bbc50
+];
+
+fn legacy_tile_dxil(bytes: &[u8]) -> bool {
+    LEGACY_TILE_DXIL.iter().any(|&(size, digest)| {
+        bytes.len() == size && blake3::hash(bytes).to_hex().as_str() == digest
+    })
+}
+
+const SHADOW_OD_PATH: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
 /// W8B-6: pure predicate for `LARP_COMMITTED_GUARD` (defaults to Intel Arc on native Windows).
 fn committed_guard_for(override_val: Option<&str>, is_intel_win: bool) -> bool {
@@ -714,13 +783,24 @@ fn select_variant_for(hash: ReplacementHash, file: &File, rt_active: bool) -> Op
         } else {
             bmg
         }
-    } else if committed_guard_for_program(hash)
-        && let Some(intel) = file.intel.as_deref()
-    {
-        if indirection_on && let Some(ind) = intel.indirection.as_deref() {
-            ind
+    } else if committed_guard_for_program(hash) {
+        if let Some(intel) = file.intel.as_deref() {
+            if indirection_on && let Some(ind) = intel.indirection.as_deref() {
+                ind
+            } else {
+                intel
+            }
+        } else if AMD_COMMITTED_GUARD_HASHES.contains(&hash.0) {
+            tracing::debug!(hash = %format!("{:016x}", hash.0), "shader replacement: no guarded intel/ build, using translation (#6320)");
+            return None;
         } else {
-            intel
+            pick_overlay_for(
+                file,
+                indirection_on,
+                shadow_history_folder().is_some(),
+                noise_shuffle_enabled(),
+                tile64_enabled(),
+            )
         }
     } else {
         pick_overlay_for(
@@ -775,6 +855,7 @@ pub(crate) fn binds_space0_sampler(hash: &str, stage: &str) -> bool {
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
+        || skip_quad_fallback(hash, stage)
         || amd_excluded_unless_rt_off_miss(hash, stage)
     {
         return false;
@@ -913,6 +994,7 @@ pub(crate) fn entry_identity(hash: &str, stage: &str) -> [u8; 32] {
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
+        || skip_quad_fallback(hash, stage)
         || amd_excluded_unless_rt_off_miss(hash, stage)
     {
         return *blake3::hash(b"entry-replace:none").as_bytes();
@@ -1234,6 +1316,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     // On by default (`DropItLikeItsHot` #257 / larp-frontier RC7): `LARP_HDR_PQ_REBUILD=0` skips it.
     let pq_rebuild = !std::env::var("LARP_HDR_PQ_REBUILD")
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+    let mut legacy = Vec::new();
     for path in paths {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let hdr = name.ends_with(".hdr.dxil");
@@ -1255,6 +1338,9 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         }
         match load(&path, bundled) {
             Ok((key, file)) => {
+                if key.1 == "compute" && legacy_tile_dxil(&file.bytes) {
+                    legacy.push(format!("{}.compute.dxil", key.0));
+                }
                 if hdr {
                     tracing::info!(file = %path.display(), "shader replacement: HDR tone mapping (crate::tonemap)");
                 }
@@ -1265,6 +1351,20 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
                 tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
             }
         }
+    }
+    let od = dir.join(SHADOW_OD_PATH);
+    if od.metadata().is_ok_and(|meta| {
+        meta.is_file() && LEGACY_TILE_DXIL.iter().any(|&(size, _)| meta.len() == size as u64)
+    }) && std::fs::read(&od).is_ok_and(|bytes| legacy_tile_dxil(&bytes))
+    {
+        legacy.push(SHADOW_OD_PATH.to_owned());
+    }
+    if !legacy.is_empty() {
+        return Err(format!(
+            "Incompatible 8-bit lighting-tile replacement shaders detected in {}. Affected files: {}",
+            dir.display(),
+            legacy.join(", ")
+        ));
     }
     for path in declarations {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
@@ -1900,6 +2000,9 @@ fn load(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
         );
     };
     let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    if legacy_tile_dxil(&bytes) {
+        return Err("incompatible pre-v0.9.0 8-bit lighting-tile shader (#4902)".to_owned());
+    }
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
@@ -2712,6 +2815,7 @@ pub(crate) fn has_file(hash: &str, stage: &str) -> bool {
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
+        || skip_quad_fallback(hash, stage)
         || amd_excluded_unless_rt_off_miss(hash, stage)
     {
         return false;
@@ -2779,6 +2883,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
+        || skip_quad_fallback(hash, stage)
     {
         return None;
     }
@@ -4762,10 +4867,12 @@ mod tests {
     fn committed_guard_for_hash_enables_amd_rtgi_gathers_only() {
         let g0 = ReplacementHash::parse("3592426e3e9142d8").unwrap();
         let g1 = ReplacementHash::parse("a74a0746279f960d").unwrap();
-        let other = ReplacementHash::parse("002e93a6cc2aa355").unwrap();
+        let retired = ReplacementHash::parse("b58eb3ca6ee46427").unwrap();
+        let other = ReplacementHash::parse("0123456789abcdef").unwrap();
 
-        assert_eq!(AMD_COMMITTED_GUARD_HASHES.len(), 12);
-        // Default: Intel Windows gets all; AMD gets only the 13 guarded RT hashes; NVIDIA gets none.
+        assert_eq!(AMD_COMMITTED_GUARD_HASHES.len(), 25);
+        assert!(!AMD_COMMITTED_GUARD_HASHES.contains(&retired.0));
+        // Default: Intel Windows gets all; AMD gets all 25 guarded intel/ builds (b58eb3ca retired); NVIDIA gets none.
         for &raw in AMD_COMMITTED_GUARD_HASHES {
             let h = ReplacementHash(raw);
             assert!(committed_guard_for_hash(h, None, true, false), "{raw:016x}");
@@ -4781,6 +4888,22 @@ mod tests {
         assert!(!committed_guard_for_hash(g1, Some("off"), true, false));
         assert!(committed_guard_for_hash(other, Some("1"), false, true));
         assert!(committed_guard_for_hash(other, Some("true"), false, false));
+    }
+
+    #[test]
+    fn deferred_quad_fallback_and_legacy_tile_guard() {
+        for device in [0x73df, 0x7550, 0x7590] {
+            assert!(quad_fallback_adapter(true, device));
+            assert!(!quad_fallback_adapter(false, device));
+        }
+        assert!(!quad_fallback_adapter(true, 0x73bf));
+        assert!(needs_quad_translation("43e24028d4a1faef", "pixel", || true));
+        assert!(!needs_quad_translation("43e24028d4a1faef", "pixel", || false));
+        assert!(!needs_quad_translation("43e24028d4a1faef", "compute", || true));
+        for &(size, digest) in LEGACY_TILE_DXIL {
+            assert!(blake3::Hash::from_hex(digest).is_ok());
+            assert!(!legacy_tile_dxil(&vec![0; size]));
+        }
     }
 
     #[test]

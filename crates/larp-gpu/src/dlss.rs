@@ -198,6 +198,37 @@ fn asked_upscaler() -> u32 {
 static BUDGETED_OUTPUT: OnceLock<(u32, u32)> = OnceLock::new();
 
 /// Called once after custom resolution / UI pool budget checks succeed.
+/// Whether the next frame reset will use an external temporal upscaler
+/// (`01-vodka 8c0a147c9`, `W16A-5`). Does not latch the initial choice or return
+/// the previous reset's backend while a live switch is pending.
+pub fn external_requested() -> bool {
+    wanted() && NOT_USED.get().is_none() && asked_upscaler() != OWN
+}
+
+/// NVIDIA driver version in hundredths (`580.00 = 58000`, `01-vodka 07f9db8`), reusing `Host::nvidia_driver_version`.
+pub(crate) fn driver_version() -> Option<u32> {
+    crate::host::host().and_then(|h| h.nvidia_driver_version())
+}
+
+/// Carries RR camera state and invalidates on render-size or aspect changes
+/// (`09-darner`, `W15A-9`) so non-16:9 FG camera handoffs stay consistent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RrCameraCarry {
+    pub render: [u32; 2],
+    pub aspect: f32,
+}
+
+impl RrCameraCarry {
+    #[allow(dead_code)]
+    pub(crate) fn update(&mut self, render: [u32; 2], aspect: f32) -> bool {
+        let same_size = self.render == render;
+        let same_aspect = (self.aspect - aspect).abs() <= 1e-3;
+        self.render = render;
+        self.aspect = aspect;
+        same_size && same_aspect
+    }
+}
+
 pub fn render_pools_ready(width: u32, height: u32) {
     let _ = BUDGETED_OUTPUT.set((width, height));
 }
@@ -515,7 +546,13 @@ pub fn external_active() -> bool {
 pub fn resetting() {
     crate::mips::frame_reset();
     crate::slotfree::frame_reset();
-    crate::rr::reset_guides(None);
+    let asked = asked_for();
+    if matches!(upscaler_of(asked), DLSS | DLSS_RR) {
+        crate::rr::reset_guides(None);
+    } else {
+        // Release cached RR guide targets when switching away from DLSS (`W16A-3`).
+        crate::rr::release_guides();
+    }
     OWN_TAKEN.store(OWN_SCALE.load(Relaxed), Relaxed);
     if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
         crate::gbuffer::clear();
@@ -524,7 +561,6 @@ pub fn resetting() {
         }
     }
     crate::gametaa::frame_reset();
-    let asked = asked_for();
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
@@ -1324,6 +1360,26 @@ fn rr_preset(name: &str) -> Option<u32> {
     })
 }
 
+const RR_PRESET_E: u32 = 5;
+const RR_PRESET_F: u32 = 6;
+const RR_PRESET_F_MIN_DRIVER: u32 = 58000;
+
+/// Guards DLSS RR preset F on native NVIDIA drivers below `580.00` (`01-vodka 07f9db8`, `W16A-5`).
+/// Unknown or Wine-emulated driver versions leave selection untouched.
+fn rr_preset_for(raw: &str, wine: bool, driver: impl FnOnce() -> Option<u32>) -> (u32, Option<u32>, bool) {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let Some(requested) = rr_preset(&trimmed) else {
+        return (0, None, false);
+    };
+    if requested != 0 && requested != RR_PRESET_F {
+        return (requested, None, true);
+    }
+    match (!wine).then(driver).flatten() {
+        Some(v) if v != 0 && v < RR_PRESET_F_MIN_DRIVER => (RR_PRESET_E, Some(v), true),
+        _ => (requested, None, true),
+    }
+}
+
 fn preset_name(preset: u32) -> String {
     match preset {
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
@@ -1507,8 +1563,15 @@ pub fn prepare() -> Result<String, String> {
     let rr_available = map.get_i32(c"SuperSamplingDenoising.Available");
     let rr_old_driver = map.get_i32(c"SuperSamplingDenoising.NeedsUpdatedDriver");
     let rr_init_result = map.get_i32(c"SuperSamplingDenoising.FeatureInitResult");
+    let opt_render = (
+        map.get_u32(c"DLSS.OptimalSettings.RenderSize.Width"),
+        map.get_u32(c"DLSS.OptimalSettings.RenderSize.Height"),
+    );
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
+    if let (Some(w), Some(h)) = opt_render {
+        tracing::info!(width = w, height = h, "NGX GetOptimalSettings capability render size");
+    }
     if old_driver.is_some_and(|v| v != 0) {
         return Err("DLSS needs a newer driver".to_owned());
     }
@@ -1534,12 +1597,20 @@ pub fn prepare() -> Result<String, String> {
     if let Some(why) = &rr_why {
         missing(DLSS_RR, why);
     }
-    let rr_preset = match std::env::var("LARP_DLSS_RR_PRESET") {
-        Ok(name) => rr_preset(&name).unwrap_or_else(|| {
-            tracing::warn!("LARP_DLSS_RR_PRESET={name}: not one of default, d, e, f; the default taken");
-            0
-        }),
-        Err(_) => 0,
+    let rr_preset = {
+        let raw = std::env::var("LARP_DLSS_RR_PRESET").unwrap_or_default();
+        let (preset, fallback, valid) = rr_preset_for(&raw, crate::host::on_wine(), driver_version);
+        if !valid && !raw.is_empty() {
+            tracing::warn!("LARP_DLSS_RR_PRESET={raw}: not one of default, d, e, f; the default taken");
+        }
+        if let Some(version) = fallback {
+            tracing::warn!(
+                "DLSS RR: NVIDIA driver {}.{:02} is below 580.00, using preset E instead of F",
+                version / 100,
+                version % 100
+            );
+        }
+        preset
     };
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -4334,5 +4405,23 @@ mod jitter_sign_tests {
         h.evaluated(1, 1, t0);
         h.evaluated(2, NVSDK_NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY, t0);
         assert!(h.needs_reset(3, false, t0));
+    }
+
+    #[test]
+    fn rr_preset_f_falls_back_to_e_below_580_and_camera_carry_invalidates() {
+        use super::{RR_PRESET_E, RR_PRESET_F, RrCameraCarry, rr_preset_for};
+        assert_eq!(rr_preset_for("", false, || Some(57999)), (RR_PRESET_E, Some(57999), true));
+        assert_eq!(rr_preset_for("f", false, || Some(57216)), (RR_PRESET_E, Some(57216), true));
+        assert_eq!(rr_preset_for("f", false, || Some(58000)), (RR_PRESET_F, None, true));
+        assert_eq!(rr_preset_for("", false, || None), (0, None, true));
+        assert_eq!(rr_preset_for("f", true, || panic!("emulated NVAPI")), (RR_PRESET_F, None, true));
+        assert_eq!(rr_preset_for("d", false, || panic!("no probe")), (4, None, true));
+        assert_eq!(rr_preset_for("bogus", false, || None), (0, None, false));
+
+        let mut carry = RrCameraCarry { render: [1280, 720], aspect: 16.0 / 9.0 };
+        assert!(carry.update([1280, 720], 16.0 / 9.0));
+        assert!(!carry.update([1920, 1080], 16.0 / 9.0));
+        assert!(!carry.update([1920, 1080], 21.0 / 9.0));
+        assert!(carry.update([1920, 1080], 21.0 / 9.0));
     }
 }

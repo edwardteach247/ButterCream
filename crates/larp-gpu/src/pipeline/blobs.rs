@@ -2869,11 +2869,29 @@ const APP_CACHE: &str = "pipeline_library_app_cache";
 /// data and the pipeline's SPIR-V (`vkd3d_serialize_pipeline_state`).
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
+fn vkd3d_fault_config(config: &str) -> Option<&str> {
+    config
+        .split([',', ';'])
+        .map(str::trim)
+        .find(|opt| matches!(*opt, "fault" | "breadcrumbs" | "breadcrumbs_sync" | "breadcrumbs_trace"))
+}
+
 pub(crate) fn prepare_host() {
-    if DIR.get().is_none() || !crate::host::on_wine() {
+    if !crate::host::on_wine() {
         return;
     }
     let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
+    if let Some(opt) = vkd3d_fault_config(&config) {
+        tracing::warn!(
+            config,
+            opt,
+            "vkd3d-proton: with fault or breadcrumbs in VKD3D_CONFIG it gives up on a wait for the card \
+             after 5 s and reports the device lost; keep it for a capture run, not for play (#4896)"
+        );
+    }
+    if DIR.get().is_none() {
+        return;
+    }
     if config.split([',', ';']).any(|o| o.trim() == APP_CACHE) {
         return;
     }
@@ -2886,6 +2904,15 @@ pub(crate) fn prepare_host() {
         config,
         "vkd3d-proton: keeps compiled pipelines in their cached blobs, not in a cache of its own"
     );
+}
+
+/// Idle gate for pipeline-blob garbage collection (`01-vodka d6cfdf4`, `W16C-6`).
+#[allow(dead_code)]
+pub(super) fn gc_idle() -> bool {
+    super::make::waiting() == 0
+        && super::make::making_now() == 0
+        && !super::make::bulk_building()
+        && COUNTS.queue.load(Acquire) == 0
 }
 
 /// Host pipelines made, and created from their blobs, since the start.
@@ -3195,6 +3222,13 @@ thread_local! {
     /// The blob name of the pipeline [`pipeline`] (or the `SHADOWS` cache)
     /// last saw on this thread ([`take_last_name`]), for `super::manifest`.
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Per-worker driver-accept result (`102-radeonturbo 399845c`, `W15E-1`).
+    static LAST_LOADED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[allow(dead_code)]
+pub(super) fn last_loaded() -> bool {
+    LAST_LOADED.get()
 }
 
 /// Records the blob name for this thread's last pipeline creation or shadow
@@ -3221,6 +3255,7 @@ pub(super) fn entries_dir() -> Option<&'static Path> {
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
+    LAST_LOADED.set(false);
     WARMING.set((warming, false));
     let made = make();
     let (_, passed) = WARMING.replace((false, false));
@@ -3789,6 +3824,7 @@ pub(crate) fn pipeline_with_lib(
             if let Some(pso) = loaded_pso {
                 COUNTS.with_blob[kind_idx].add(created.elapsed());
                 LOADED.fetch_add(1, Relaxed);
+                LAST_LOADED.set(true);
                 return Ok(pso);
             }
         }
@@ -3816,6 +3852,7 @@ pub(crate) fn pipeline_with_lib(
         if let Some(pso) = loaded_pso {
             COUNTS.with_blob[kind_idx].add(created.elapsed());
             LOADED.fetch_add(1, Relaxed);
+            LAST_LOADED.set(true);
             return Ok(pso);
         }
         let bucket = current_stage_bucket();
@@ -3910,6 +3947,7 @@ fn pipeline_in_mode<T>(
             COUNTS.with_blob[kind].add(started.elapsed());
             COUNTS.blob_bytes[kind].fetch_add(slice.len() as u64, Relaxed);
             LOADED.fetch_add(1, Relaxed);
+            LAST_LOADED.set(true);
             return made;
         }
         return defer_cached();
@@ -3931,6 +3969,7 @@ fn pipeline_in_mode<T>(
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(slice.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    LAST_LOADED.set(true);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
