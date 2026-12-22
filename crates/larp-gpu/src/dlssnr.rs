@@ -1287,12 +1287,13 @@ pub(crate) fn record_world_plane0(
         };
         let slot = state.slots[slot_idx].as_ref()?;
         // SAFETY: internal resources created in `COMMON`.
-        unsafe {
-            list.ResourceBarrier(&[
-                crate::host::transition(&slot.work_tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                crate::host::transition(&slot.out_tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            ]);
-        }
+        crate::barriers::record_state_transitions(
+            list,
+            &[
+                (&slot.work_tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                (&slot.out_tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ],
+        );
         map.set_resource(params::COLOR, scene_tex.as_raw());
         map.set_resource(params::OUTPUT, slot.work_tex.as_raw());
         // SAFETY: evaluates Feature 18 on live list under `dlss::lock()`.
@@ -1348,11 +1349,14 @@ pub(crate) fn record_world_plane0(
                 ];
                 // SAFETY: valid descriptors, heap, root sig, PSO, and barriers for our owned resources.
                 unsafe {
-                    list.ResourceBarrier(&[crate::host::transition(
-                        &slot.work_tex,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
+                    crate::barriers::record_state_transitions(
+                        list,
+                        &[(
+                            &slot.work_tex,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )],
+                    );
                     device.CreateShaderResourceView(scene_tex, Some(&srv_scene), cpu(0));
                     device.CreateShaderResourceView(&slot.work_tex, Some(&srv_work), cpu(1));
                     device.CreateUnorderedAccessView(&slot.out_tex, None, Some(&uav_out), cpu(2));
@@ -1363,29 +1367,29 @@ pub(crate) fn record_world_plane0(
                     list.SetComputeRootDescriptorTable(1, gpu(2));
                     list.SetComputeRoot32BitConstants(2, constants.len() as u32, constants.as_ptr().cast(), 0);
                     list.Dispatch(cfg.target_w.div_ceil(8), cfg.target_h.div_ceil(8), 1);
-                    list.ResourceBarrier(&[
-                        crate::host::transition(
-                            &slot.work_tex,
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            D3D12_RESOURCE_STATE_COMMON,
-                        ),
-                        crate::host::transition(
-                            &slot.out_tex,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            WORLD_OUT_AFTER,
-                        ),
-                    ]);
+                    crate::barriers::record_state_transitions(
+                        list,
+                        &[
+                            (
+                                &slot.work_tex,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            ),
+                            (&slot.out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WORLD_OUT_AFTER),
+                        ],
+                    );
                 }
                 Some(slot.out_tex.clone())
             }
             EvalOutcome::DisabledOom => {
                 // SAFETY: restore internal resources to `COMMON` before dropping.
-                unsafe {
-                    list.ResourceBarrier(&[
-                        crate::host::transition(&slot.work_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
-                        crate::host::transition(&slot.out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
-                    ]);
-                }
+                crate::barriers::record_state_transitions(
+                    list,
+                    &[
+                        (&slot.work_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+                        (&slot.out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+                    ],
+                );
                 state.slots = [None, None, None, None];
                 if let Some(old) = state.handle.take() {
                     retired_handle = Some(old);
@@ -1395,12 +1399,13 @@ pub(crate) fn record_world_plane0(
             }
             EvalOutcome::Skipped => {
                 // SAFETY: restore internal resources to `COMMON` on passthrough.
-                unsafe {
-                    list.ResourceBarrier(&[
-                        crate::host::transition(&slot.work_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
-                        crate::host::transition(&slot.out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
-                    ]);
-                }
+                crate::barriers::record_state_transitions(
+                    list,
+                    &[
+                        (&slot.work_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+                        (&slot.out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+                    ],
+                );
                 None
             }
         }

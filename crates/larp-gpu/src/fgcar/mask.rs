@@ -7,8 +7,6 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use crate::host::transition;
-
 const SOURCE: &str = include_str!("mask.hlsl");
 
 /// The shader's PASS numbers.
@@ -335,10 +333,13 @@ impl Mask {
         // SAFETY: an open list; every resource is in its resting state, left
         // there, and kept by the caller until the list has run.
         unsafe {
-            list.ResourceBarrier(&[
-                transition(&self.marks[write], REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition(&self.field, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            ]);
+            crate::barriers::record_state_transitions(
+                list,
+                &[
+                    (&self.marks[write], REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    (&self.field, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ],
+            );
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
             list.SetComputeRoot32BitConstants(0, SETTINGS, (&raw const settings).cast(), 0);
@@ -357,10 +358,13 @@ impl Mask {
             dispatch(BOX, groups[0], groups[1]);
             dispatch(UNDER, groups[0], groups[1]);
             dispatch(FIELD, groups[0], groups[1]);
-            list.ResourceBarrier(&[
-                transition(&self.marks[write], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST),
-                transition(&self.field, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST),
-            ]);
+            crate::barriers::record_state_transitions(
+                list,
+                &[
+                    (&self.marks[write], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST),
+                    (&self.field, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST),
+                ],
+            );
         }
         self.next = before;
         self.before_valid = true;

@@ -1016,26 +1016,24 @@ pub(crate) fn record_with_overlay(
         host.device.CreateShaderResourceView(scene.0, Some(&view), cpu0);
         crate::shows::wrote(cpu0, Some(scene.0), "as a pass's view of the scene plane (overlay composite)");
         if panel.needs_psr_barrier {
-            // V7-E2: buffer transition uses Enhanced Barrier (interop-safe);
-            // swapchain `back` stays legacy until `host.rs` converts it.
-            crate::barriers::transition_buffer_enhanced(
+            // V7-E2: fuse buffer + swapchain `back` Enhanced Barriers into one call.
+            crate::barriers::record_buffer_and_state_transition(
                 list,
                 &panel.buffer,
                 crate::barriers::SYNC_COPY,
                 crate::barriers::SYNC_PIXEL_SHADING,
                 crate::barriers::ACCESS_COPY_DEST,
                 crate::barriers::ACCESS_SHADER_RESOURCE,
+                back,
+                *state,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
             );
-            if *state != D3D12_RESOURCE_STATE_RENDER_TARGET {
-                list.ResourceBarrier(&[crate::host::transition(
-                    back,
-                    *state,
-                    D3D12_RESOURCE_STATE_RENDER_TARGET,
-                )]);
-                *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-            }
+            *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
         } else if *state != D3D12_RESOURCE_STATE_RENDER_TARGET {
-            list.ResourceBarrier(&[crate::host::transition(back, *state, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            crate::barriers::record_state_transitions(
+                list,
+                &[(back, *state, D3D12_RESOURCE_STATE_RENDER_TARGET)],
+            );
             *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
         }
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
@@ -1148,15 +1146,21 @@ fn record_draw(
             view.Format = format;
             host.device.CreateShaderResourceView(under_res, Some(&view), cpu1);
             crate::shows::wrote(cpu1, Some(under_res), "as a pass's view of what is under a plane");
-            list.ResourceBarrier(&[
-                crate::host::transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                crate::host::transition(under_res, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
-            ]);
+            crate::barriers::record_state_transitions(
+                list,
+                &[
+                    (back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    (under_res, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                ],
+            );
             list.CopyResource(under_res, back);
-            list.ResourceBarrier(&[
-                crate::host::transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
-                crate::host::transition(under_res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-            ]);
+            crate::barriers::record_state_transitions(
+                list,
+                &[
+                    (back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                    (under_res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                ],
+            );
         } else {
             view.Format = format;
             host.device.CreateShaderResourceView(None, Some(&view), cpu1);

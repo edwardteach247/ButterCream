@@ -7,8 +7,6 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use super::transition;
-
 /// The shader-read state [`make_neutral_texture`] leaves its texture in.
 pub(crate) const NEUTRAL_SHADER_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
@@ -94,7 +92,10 @@ pub(crate) fn make_neutral_texture(
         list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
         let _ = std::mem::ManuallyDrop::into_inner(to.pResource);
         let _ = std::mem::ManuallyDrop::into_inner(source.pResource);
-        list.ResourceBarrier(&[transition(&made, D3D12_RESOURCE_STATE_COPY_DEST, NEUTRAL_SHADER_READ)]);
+        crate::barriers::record_state_transitions(
+            &list,
+            &[(&made, D3D12_RESOURCE_STATE_COPY_DEST, NEUTRAL_SHADER_READ)],
+        );
         list.Close()?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         super::queue_execute(direct_queue, &[Some(list.cast()?)]);

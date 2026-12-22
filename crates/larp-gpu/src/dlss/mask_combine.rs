@@ -345,14 +345,14 @@ unsafe fn dispatch_into(
         device.CreateUnorderedAccessView(Some(out_tex), None::<&ID3D12Resource>, Some(&uav_desc), at(2));
 
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        raw_list.ResourceBarrier(&[crate::host::transition(out_tex, REST, uav)]);
+        crate::barriers::record_state_transitions(raw_list, &[(out_tex, REST, uav)]);
         raw_list.SetDescriptorHeaps(&[Some(heap.clone())]);
         raw_list.SetComputeRootSignature(&pass.root);
         raw_list.SetPipelineState(&pass.pso);
         raw_list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         raw_list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
         raw_list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
-        raw_list.ResourceBarrier(&[crate::host::transition(out_tex, uav, REST)]);
+        crate::barriers::record_state_transitions(raw_list, &[(out_tex, uav, REST)]);
     }
     true
 }

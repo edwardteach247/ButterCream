@@ -28,8 +28,6 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use crate::host::transition;
-
 const SOURCE: &str = include_str!("mvfg.hlsl");
 
 /// The most frames generated to one of the title's.
@@ -756,23 +754,13 @@ impl Context {
                             table: D3D12_GPU_DESCRIPTOR_HANDLE,
                             c: &Constants,
                             size: [u32; 2],
-                            written: &ID3D12Resource| {
+                            _written: &ID3D12Resource| {
                 list.SetPipelineState(&shared.pipelines[pass]);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
                 list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
-                let mut uav = D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                            pResource: std::mem::ManuallyDrop::new(Some(written.clone())),
-                        }),
-                    },
-                };
-                list.ResourceBarrier(std::slice::from_ref(&uav));
-                std::mem::ManuallyDrop::drop(&mut (*uav.Anonymous.UAV).pResource);
+                crate::barriers::uav_enhanced(list, None, crate::barriers::SYNC_COMPUTE_SHADING);
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             if scale_depth {
@@ -782,14 +770,14 @@ impl Context {
                 uav_tex(depth, DXGI_FORMAT_R32_FLOAT, cpu_at(slot, output.OffsetInDescriptorsFromTableStart));
                 let sizes = [f.render, f.depth_size];
                 let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                list.ResourceBarrier(&[transition(depth, HISTORY_REST, write)]);
+                crate::barriers::record_state_transitions(list, &[(depth, HISTORY_REST, write)]);
                 list.SetComputeRootSignature(&shared.depth_root);
                 list.SetPipelineState(&shared.pipelines[SCALE_DEPTH]);
                 list.SetComputeRoot32BitConstants(0, DEPTH_CONSTANTS, sizes.as_ptr().cast(), 0);
                 list.SetComputeRootDescriptorTable(1, gpu_at(slot));
                 let (x, y) = groups(f.render);
                 list.Dispatch(x, y, 1);
-                list.ResourceBarrier(&[transition(depth, write, HISTORY_REST)]);
+                crate::barriers::record_state_transitions(list, &[(depth, write, HISTORY_REST)]);
             }
             list.SetComputeRootSignature(&shared.root);
             if !show_b {
@@ -816,15 +804,21 @@ impl Context {
             }
             // This frame becomes the frame before.
             let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
+                crate::barriers::record_state_transitions(
+                    list,
+                    &[
+                        (from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        (to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ],
+                );
                 list.CopyResource(to, from);
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
-                ]);
+                crate::barriers::record_state_transitions(
+                    list,
+                    &[
+                        (from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        (to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+                    ],
+                );
             };
             copy(f.picture, &history.picture);
             copy(depth, depth_a);
@@ -1044,22 +1038,9 @@ pub(crate) fn interface(
         }
         tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
     }
-    let emit_output_uavs = |list: &ID3D12GraphicsCommandList| unsafe {
-        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = outputs
-            .iter()
-            .map(|out| D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(Some(out.clone())),
-                    }),
-                },
-            })
-            .collect();
-        list.ResourceBarrier(&barriers);
-        for b in &mut barriers {
-            std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+    let emit_output_uavs = |list: &ID3D12GraphicsCommandList| {
+        if !outputs.is_empty() {
+            crate::barriers::uav_enhanced(list, None, crate::barriers::SYNC_ALL_SHADING);
         }
     };
     // SAFETY: an open list; our heap, root signature and pipeline, live for the run; tables written above; the
@@ -1149,18 +1130,8 @@ pub(crate) fn border(
         };
         // SAFETY: live resource and our heap slot.
         unsafe { device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(15)) };
-        let emit_uav = |list: &ID3D12GraphicsCommandList| unsafe {
-            let mut b = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(Some(output.clone())),
-                    }),
-                },
-            };
-            list.ResourceBarrier(std::slice::from_ref(&b));
-            std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+        let emit_uav = |list: &ID3D12GraphicsCommandList| {
+            crate::barriers::uav_enhanced(list, None, crate::barriers::SYNC_ALL_SHADING);
         };
         // SAFETY: open list with live pipeline, heap, and caller/history resources.
         unsafe {
@@ -1182,17 +1153,21 @@ pub(crate) fn border(
         }
     }
     // Save current picture as next frame's `A`.
+    crate::barriers::record_state_transitions(
+        list,
+        &[
+            (picture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            (&a, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+        ],
+    );
     // SAFETY: open list; live resources in known states.
-    unsafe {
-        list.ResourceBarrier(&[
-            transition(picture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-            transition(&a, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-        ]);
-        list.CopyResource(&a, picture);
-        list.ResourceBarrier(&[
-            transition(picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            transition(&a, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
-        ]);
-    }
+    unsafe { list.CopyResource(&a, picture) };
+    crate::barriers::record_state_transitions(
+        list,
+        &[
+            (picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            (&a, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+        ],
+    );
     Ok(())
 }

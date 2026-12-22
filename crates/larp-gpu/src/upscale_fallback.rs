@@ -222,15 +222,7 @@ pub(crate) fn record(
             D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(2 * slot * p.step) },
         );
         list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                    pResource: std::mem::transmute_copy(output),
-                }),
-            },
-        }]);
+        crate::barriers::uav_enhanced(list, None, crate::barriers::SYNC_ALL_SHADING);
     }
     true
 }

@@ -354,28 +354,11 @@ struct TextureRing<const N: usize> {
 static OPAQUE_TEXTURES: Mutex<Option<TextureRing<OPAQUE_RING>>> = Mutex::new(None);
 static REACTIVE_TEXTURES: Mutex<Option<TextureRing<REACTIVE_RING>>> = Mutex::new(None);
 
-fn transition_barrier(
-    resource: &ID3D12Resource,
-    before: D3D12_RESOURCE_STATES,
-    after: D3D12_RESOURCE_STATES,
-) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                pResource: unsafe { std::mem::transmute_copy(resource) },
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                StateBefore: before,
-                StateAfter: after,
-            }),
-        },
-    }
-}
-
-fn record_legacy_barriers(list: &HostList, barriers: &[D3D12_RESOURCE_BARRIER]) {
-    // SAFETY: an open direct command list and valid transition barriers.
-    unsafe { list.list.ResourceBarrier(barriers) };
+fn record_state_transitions(
+    list: &HostList,
+    transitions: &[(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)],
+) {
+    crate::barriers::record_state_transitions7(&list.list7, transitions);
 }
 
 fn acquire_opaque_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
@@ -577,13 +560,11 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         crate::barriers::ACCESS_COPY_SOURCE,
     );
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
-    let copy_to = transition_barrier(&copy, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-    record_legacy_barriers(list, std::slice::from_ref(&copy_to));
+    record_state_transitions(list, &[(&copy, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
     // SAFETY: an open list; source is in COPY_SOURCE layout, copy is in COPY_DEST,
     // same dimensions and format.
     unsafe { list.list.CopyResource(&copy, texture) };
-    let copy_back = transition_barrier(&copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-    record_legacy_barriers(list, std::slice::from_ref(&copy_back));
+    record_state_transitions(list, &[(&copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
 
     list.keep(&copy);
@@ -665,12 +646,10 @@ pub(crate) fn after_title_copy(list: &HostList, src: This, from: &ID3D12Resource
         return;
     };
 
-    let copy_to = transition_barrier(&copy, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-    record_legacy_barriers(list, std::slice::from_ref(&copy_to));
+    record_state_transitions(list, &[(&copy, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
     // SAFETY: `from` was just used as CopyResource source so it is already in COPY_SOURCE layout.
     unsafe { list.list.CopyResource(&copy, from) };
-    let copy_back = transition_barrier(&copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-    record_legacy_barriers(list, std::slice::from_ref(&copy_back));
+    record_state_transitions(list, &[(&copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
 
     list.keep(&copy);
     list.hold(Box::new(host_texture));
@@ -808,19 +787,21 @@ pub(crate) fn generate(
     let (reactive_tex, reactive_lease) = acquire_reactive_texture(render)?;
     let opaque_lease = lease_opaque(&captured.texture);
 
-    let pre = [
-        transition_barrier(
-            &captured.texture,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-        ),
-        transition_barrier(
-            &reactive_tex,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        ),
-    ];
-    record_legacy_barriers(list, &pre);
+    record_state_transitions(
+        list,
+        &[
+            (
+                &captured.texture,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ),
+            (
+                &reactive_tex,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+        ],
+    );
 
     let mut flags = AUTOREACTIVE_USE_COMPONENTS_MAX;
     if ctx_flags & CREATE_FLAG_HDR != 0 {
@@ -847,19 +828,21 @@ pub(crate) fn generate(
     let result = unsafe { (api.dispatch)(context, &desc.header) };
 
     if result != ffx::OK {
-        let recover = [
-            transition_barrier(
-                &captured.texture,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            ),
-            transition_barrier(
-                &reactive_tex,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COMMON,
-            ),
-        ];
-        record_legacy_barriers(list, &recover);
+        record_state_transitions(
+            list,
+            &[
+                (
+                    &captured.texture,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ),
+                (
+                    &reactive_tex,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ),
+            ],
+        );
         list.keep(&captured.texture);
         list.keep(&reactive_tex);
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -872,19 +855,21 @@ pub(crate) fn generate(
         return None;
     }
 
-    let post = [
-        transition_barrier(
-            &captured.texture,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON,
-        ),
-        transition_barrier(
-            &reactive_tex,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-        ),
-    ];
-    record_legacy_barriers(list, &post);
+    record_state_transitions(
+        list,
+        &[
+            (
+                &captured.texture,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+            (
+                &reactive_tex,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ),
+        ],
+    );
     list.keep(&captured.texture);
     list.keep(&reactive_tex);
 
@@ -911,12 +896,14 @@ pub(crate) fn generate(
 /// Returns the generated reactive mask texture to `COMMON` after the upscale
 /// dispatch and keeps its ring leases alive until the command list finishes.
 pub(crate) fn finish(list: &HostList, mask: PreparedMask) {
-    let back = transition_barrier(
-        &mask.texture,
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-        D3D12_RESOURCE_STATE_COMMON,
+    record_state_transitions(
+        list,
+        &[(
+            &mask.texture,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON,
+        )],
     );
-    record_legacy_barriers(list, std::slice::from_ref(&back));
     list.hold(Box::new((mask._opaque_lease, mask._reactive_lease)));
 }
 

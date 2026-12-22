@@ -846,19 +846,17 @@ pub(crate) fn record_present(
         crate::shows::wrote(cpu(0), Some(source), "as the sharpener's view of the present picture");
         host.device.CreateUnorderedAccessView(&out, None::<&ID3D12Resource>, Some(&write), cpu(1));
         crate::shows::wrote(cpu(1), Some(&out), "as the sharpener's present output");
-        list.ResourceBarrier(&[crate::host::transition(
-            &out,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )]);
+        crate::barriers::record_state_transitions(
+            list,
+            &[(&out, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)],
+        );
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetComputeRootSignature(&pass.root);
         l_dispatch(list, pipeline, &params, pass.gpu + u64::from(slot * pass.step), width, height);
-        list.ResourceBarrier(&[crate::host::transition(
-            &out,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            PRESENT_OUT_AFTER,
-        )]);
+        crate::barriers::record_state_transitions(
+            list,
+            &[(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PRESENT_OUT_AFTER)],
+        );
     }
     LAST_PRESENT.store(crate::frame::current().max(1), Relaxed);
     LAST_COLOR_MODE.store(color as u8, Relaxed);
