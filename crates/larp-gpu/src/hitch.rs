@@ -360,6 +360,17 @@ pub(crate) fn record_settle(why: usize, us: u64) {
     }
 }
 
+/// Whether an `Extra` timing bucket should emit an immediate `WARN slow_call`
+/// when it meets `LARP_SLOW_CALL_MS`.
+/// `PresentTotal` / `SubmitTotal` are aggregate wrappers already logged as
+/// `hitch frame=` / `slow_submit`, and `ReflexSleep` is normal GPU-bound pacing
+/// wait (emitting it caused thousands of false `slow_call` sync flushes per
+/// session); all buckets still accumulate in `EXTRA_US` for `hitch frame=`.
+#[inline]
+fn extra_triggers_slow_call(kind: Extra) -> bool {
+    !matches!(kind, Extra::PresentTotal | Extra::SubmitTotal | Extra::ReflexSleep)
+}
+
 /// Records an `Extra` timing bucket (and logs `slow_call` if over threshold).
 #[inline]
 pub(crate) fn record_extra(kind: Extra, us: u64, arg: u64) {
@@ -368,7 +379,7 @@ pub(crate) fn record_extra(kind: Extra, us: u64, arg: u64) {
     }
     let idx = kind as usize;
     EXTRA_US[idx].fetch_add(us, Relaxed);
-    if !matches!(kind, Extra::PresentTotal | Extra::SubmitTotal) && config().slow_call_us > 0 && us >= config().slow_call_us {
+    if extra_triggers_slow_call(kind) && config().slow_call_us > 0 && us >= config().slow_call_us {
         slow_event(EXTRA_NAMES[idx], us, arg);
     }
 }
@@ -875,5 +886,15 @@ mod tests {
         assert!(!world_rendering_started(0));
         assert!(world_rendering_started(1));
         assert!(world_rendering_started(42));
+    }
+
+    #[test]
+    fn extra_reflex_sleep_does_not_emit_slow_call() {
+        assert!(!extra_triggers_slow_call(Extra::ReflexSleep));
+        assert!(!extra_triggers_slow_call(Extra::PresentTotal));
+        assert!(!extra_triggers_slow_call(Extra::SubmitTotal));
+        assert!(extra_triggers_slow_call(Extra::DstorageWait));
+        assert!(extra_triggers_slow_call(Extra::CreateHeap));
+        assert!(extra_triggers_slow_call(Extra::FrameWait));
     }
 }

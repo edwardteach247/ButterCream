@@ -1036,6 +1036,7 @@ fn make_empty_with(
         let list = host.new_list().ok()?;
         let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
         list.mark_gpu_work();
+        list.note_rt_write();
         // SAFETY: an open list of ours and live buffers.
         unsafe {
             let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -5182,6 +5183,10 @@ fn seed_top(
     let host = host()?;
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+    // Order behind pending `CopyJob::RtTiles` (`stream_copy_queue`) sparse maps
+    // and publish `last_rt_touch_fence[GRAPHICS]` so later `RtTiles` wait (`id=1047`).
+    list.mark_gpu_work();
+    list.note_rt_write();
     // SAFETY: `ready.empty` is immortal; destination has full prebuild size and is not published yet.
     unsafe {
         rt_buffer_barriers(

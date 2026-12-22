@@ -98,6 +98,16 @@ fn should_keep_warm(available: u64) -> bool {
     keep_warm_for(crate::host::total_physical_ram(), available, env.as_deref())
 }
 
+/// Available physical RAM ceiling above which `long_wait()` skips re-trimming
+/// already-trimmed `*.nvph` views (prevents 10 s world-entry thrash on 32 GB
+/// hosts when `5+ GiB` RAM is free).
+const LONG_WAIT_RETRIM_MAX_AVAIL: u64 = 4 << 30;
+
+fn should_retrim_after_long_wait(available: u64, low_mb: u64) -> bool {
+    let ceil = LONG_WAIT_RETRIM_MAX_AVAIL.max(low_mb.saturating_mul(1 << 20));
+    available < ceil
+}
+
 fn trim_pause(is_early: bool) -> Duration {
     if is_early { EARLY_TRIM_PAUSE } else { TRIM_PAUSE }
 }
@@ -618,7 +628,7 @@ fn run(every: u64) {
         }
         looks = looks.saturating_add(1);
         let is_early = EARLY_PENDING.swap(false, Ordering::AcqRel);
-        let is_retrim = RETRIM_PENDING.swap(false, Ordering::AcqRel);
+        let raw_retrim = RETRIM_PENDING.swap(false, Ordering::AcqRel);
         let is_pressure_wake = PRESSURE_WAKE_PENDING.swap(false, Ordering::AcqRel);
         // Win #007: check available RAM / keep-warm BEFORE walking the entire
         // process VAS with `VirtualQuery` + `K32GetMappedFileNameW` (saves ~641 ms
@@ -627,6 +637,17 @@ fn run(every: u64) {
         // world entry so gameplay does not later hit a mid-tour working-set cliff.
         let available = crate::host::available_physical_ram().unwrap_or(u64::MAX);
         let _ = pressure_rose_transition(&PRESSURE_LATCH, available, low_mb);
+        let short_mem = short_of_memory(available, low_mb);
+        let now_check = Instant::now();
+        let retrim_cooldown_ok = next_pressure_at.is_none_or(|at| now_check >= at);
+        let is_retrim = raw_retrim && (short_mem || (should_retrim_after_long_wait(available, low_mb) && retrim_cooldown_ok));
+        if raw_retrim && !is_retrim {
+            tracing::debug!(
+                avail_mb = available >> 20,
+                low_mb,
+                "driver shader cache: skipping long_wait re-trim with healthy free RAM or active cooldown"
+            );
+        }
         // Keep the one-time pre-world `is_early` post-warmup trim to move ~4.15 GB of
         // boot-scanned NVIDIA `.nvph` pages to Standby BEFORE world entry (verified in
         // Wave E.2: skipping `is_early` inflated Peak WS 11.28 -> 15.44 GB), while
@@ -649,7 +670,6 @@ fn run(every: u64) {
         // the last empty scan), skip VAS walks unless RAM is under `low_mb` pressure or
         // `long_wait()` requested a retrim (`V4-A12`).
         let blobs_made = crate::pipeline::blobs::MADE.load(Ordering::Relaxed);
-        let short_mem = short_of_memory(available, low_mb);
         if is_pressure_wake && !short_mem {
             tracing::debug!(
                 avail_mb = available >> 20,
@@ -728,8 +748,10 @@ fn run(every: u64) {
         }
         let before = working_set();
         let t_unlock = Instant::now();
-        let pause = trim_pause(is_early);
-        let pause_every = trim_pause_every(is_early, crate::hitch::world_frames_drawn() > 0);
+        let in_world = crate::hitch::world_frames_drawn() > 0;
+        let fast_boot_trim = is_early || (!again && !in_world);
+        let pause = trim_pause(fast_boot_trim);
+        let pause_every = trim_pause_every(fast_boot_trim, in_world);
         for &(base, len) in &views {
             take_out_paced(base, len, pause, pause_every);
         }
@@ -758,15 +780,24 @@ fn run(every: u64) {
                 );
             } else {
                 zero_gain_streak = 0;
-                next_pressure_at = None;
+                next_pressure_at = if !short_mem {
+                    Some(Instant::now() + Duration::from_secs(60))
+                } else {
+                    None
+                };
                 period = pressure_retrim_period(base_period, short_mem, retrim_on, 0);
+                let reason = if short_mem {
+                    format!("under LARP_DRIVER_CACHE_PRESSURE_MB {low_mb}")
+                } else {
+                    format!("after >= 1 s PSO compile wait; LARP_DRIVER_CACHE_PRESSURE_MB {low_mb}")
+                };
                 tracing::info!(
                     find_ms,
                     unlock_ms,
                     pause_every,
                     pressure_wake = is_pressure_wake,
                     avail_after_mb = mb(avail_after),
-                    "driver shader cache: the PC has {} MB available (under LARP_DRIVER_CACHE_PRESSURE_MB {low_mb}): {} views of {} MB taken out of the working set again; the working set {} -> {} MB",
+                    "driver shader cache: the PC has {} MB available ({reason}): {} views of {} MB taken out of the working set again; the working set {} -> {} MB",
                     mb(available),
                     views.len(),
                     mb(views.iter().map(|v| v.1 as u64).sum()),
@@ -1522,6 +1553,10 @@ mod tests {
         assert!(!should_skip_scan(false, false, true, true, true, 5, None));
         // A warm-mapped view (e.g. forced probe) is not skipped on periodic tick before being trimmed.
         assert!(!should_skip_scan(false, false, false, false, true, 0, Some(0)));
+        // `long_wait()` re-trim runs only when free RAM is below max(4 GiB, low_mb).
+        assert!(should_retrim_after_long_wait(3 << 30, 2048));
+        assert!(!should_retrim_after_long_wait(5 << 30, 2048));
+        assert!(should_retrim_after_long_wait(5 << 30, 6144));
     }
 
     /// A touched view of a section is in the working set, and out of it

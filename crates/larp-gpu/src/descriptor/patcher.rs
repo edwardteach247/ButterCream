@@ -2063,7 +2063,9 @@ pub(crate) fn flush_active_heaps(
 
 fn legacy_state_to_enhanced(state: D3D12_RESOURCE_STATES) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
     if state == D3D12_RESOURCE_STATE_COMMON {
-        return (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_COMMON);
+        // `SYNC_NONE` is only legal paired with `ACCESS_NO_ACCESS` in D3D12 Enhanced
+        // Barriers; `COMMON` may follow prior work in the same ExecuteCommandLists scope.
+        return (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON);
     }
     let mut sync = 0i32;
     let mut access = 0i32;
@@ -2137,6 +2139,13 @@ fn emit_uav_barrier(cmd: &ID3D12GraphicsCommandList, res: &ID3D12Resource) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_state_enhanced_barrier_avoids_sync_none_with_access_common() {
+        let (sync, access) = legacy_state_to_enhanced(D3D12_RESOURCE_STATE_COMMON);
+        assert_eq!(sync, D3D12_BARRIER_SYNC_ALL);
+        assert_eq!(access, D3D12_BARRIER_ACCESS_COMMON);
+    }
 
     #[test]
     fn patch_abi_layout_matches_hlsl() {
