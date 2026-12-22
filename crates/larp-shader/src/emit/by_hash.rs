@@ -1835,44 +1835,10 @@ fn rules_for_with_phone(
         any = true;
     }
     // (tag 47) Scoped source digests: changes to each scoped subsystem file invalidate only
-    // the shaders that can invoke it (LMB `af6892c` 11 gates + `pairs.rs` for W11D-6).
+    // the shaders that can invoke it (LMB `af6892c` 11 gates + `pairs.rs` for W11D-6
+    // + `bvh_lift.rs` and `legacy/*` for V7-A7a).
     {
-        let all = program.is_none() || sited;
-        let ms = program.as_ref().is_none_or(|p| {
-            p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
-        });
-        let cs64 = program
-            .as_ref()
-            .is_none_or(|p| matches!(p.io, crate::native::StageIo::Cs(_)) && p.wave64);
-        let wave32_cs64 =
-            cs64 && (super::lower::host_max_wave() == 0 || super::lower::host_uses_wave32());
-        let features = program.as_ref().map_or(crate::gfx10::Features::ALL, |p| {
-            crate::gfx10::scan_features(&p.code)
-        });
-        let needs_pairs = all
-            || (wave32_cs64
-                && (rule_of(h) == Some(Rule::LanePairs)
-                    || wave_whole_for(h) == Some(WaveWhole::LanePairs)
-                    || (program.is_some_and(super::one_console_wave)
-                        && (features.backward_branch || features.multi_returning_lds_atomics))));
-        let gates = [
-            (
-                "emit/hdr_join.rs",
-                all || super::hdr_join::needs_layer_constants(h)
-                    || super::hdr_join::finite_composite(h),
-            ),
-            ("emit/join.rs", all || super::hdr_join::cache_tag(h) == Some(41)),
-            ("emit/alike.rs", all || l.alike || wave32_cs64),
-            ("emit/bitcode/mesh_fold.rs", all || ms),
-            ("emit/bitcode/opt/mesh_fold_v2.rs", all || ms),
-            ("emit/bitcode/pairs.rs", needs_pairs),
-            ("emit/exchanges.rs", all || wave32_cs64),
-            ("emit/intersect.rs", all || features.bvh),
-            ("emit/lower/perm.rs", all || features.perm_or_movrel),
-            ("emit/own_bits.rs", all || cs64),
-            ("emit/rayquery.rs", all),
-            ("emit/sites.rs", all),
-        ];
+        let gates = scoped_gates(h, program, sited, l.alike);
         let scoped_open: Vec<&str> = gates
             .iter()
             .filter(|&&(_, on)| on)
@@ -1920,6 +1886,101 @@ fn rules_for_with_phone(
         any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+/// Evaluates the per-shader scoped-source digest gates for tag 47.
+///
+/// Kept in one array so the unit test in `emit/mod.rs` verifies 1-to-1 parity with
+/// `crate::SCOPED_DIGESTS` (`build.rs::SCOPED_SOURCES`).
+fn scoped_gates(
+    h: u64,
+    program: Option<&crate::NativeProgram>,
+    sited: bool,
+    alike: bool,
+) -> [(&'static str, bool); 17] {
+    let all = program.is_none() || sited;
+    let ms = program.as_ref().is_none_or(|p| {
+        p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
+    });
+    let ps = program.as_ref().is_none_or(|p| {
+        p.stage == crate::HwStage::Ps || matches!(p.io, crate::native::StageIo::Ps { .. })
+    });
+    let vs = program.as_ref().is_none_or(|p| {
+        p.stage == crate::HwStage::Vs || matches!(p.io, crate::native::StageIo::Vs { .. })
+    });
+    let cs64 = program
+        .as_ref()
+        .is_none_or(|p| matches!(p.io, crate::native::StageIo::Cs(_)) && p.wave64);
+    let wave32_cs64 =
+        cs64 && (super::lower::host_max_wave() == 0 || super::lower::host_uses_wave32());
+    let features = program.as_ref().map_or(crate::gfx10::Features::ALL, |p| {
+        crate::gfx10::scan_features(&p.code)
+    });
+    let needs_pairs = all
+        || (wave32_cs64
+            && (rule_of(h) == Some(Rule::LanePairs)
+                || wave_whole_for(h) == Some(WaveWhole::LanePairs)
+                || (program.is_some_and(super::one_console_wave)
+                    && (features.backward_branch || features.multi_returning_lds_atomics))));
+    let bvh_lift_on = super::bvh_lift::auto_lift_mode() != super::bvh_lift::LiftMode::Off;
+    let legacy_mesh = super::legacy::mesh_emul();
+    let legacy_bary = super::legacy::bary_compat();
+    let legacy_bary_exact = legacy_bary && super::legacy::bary_exact();
+    let legacy_no_16bit = super::legacy::no_native_16bit();
+    let legacy_no_rt = super::legacy::no_rt_miss();
+    [
+        (
+            "emit/hdr_join.rs",
+            all || super::hdr_join::needs_layer_constants(h)
+                || super::hdr_join::finite_composite(h),
+        ),
+        ("emit/join.rs", all || super::hdr_join::cache_tag(h) == Some(41)),
+        ("emit/alike.rs", all || alike || wave32_cs64),
+        ("emit/bitcode/mesh_fold.rs", all || ms),
+        ("emit/bitcode/opt/mesh_fold_v2.rs", all || ms),
+        ("emit/bitcode/pairs.rs", needs_pairs),
+        ("emit/exchanges.rs", all || wave32_cs64),
+        ("emit/intersect.rs", all || features.bvh),
+        ("emit/lower/perm.rs", all || features.perm_or_movrel),
+        ("emit/own_bits.rs", all || cs64),
+        ("emit/rayquery.rs", all),
+        ("emit/sites.rs", all),
+        // `V7-A7a`: `bvh_lift.rs` and `legacy/*` isolated to their active regimes/stages so
+        // unrelated legacy edits never invalidate modern RTX/RDNA2+/Arc shaders.
+        ("emit/bvh_lift.rs", all || (features.bvh && bvh_lift_on)),
+        (
+            "emit/legacy/bary.rs",
+            legacy_bary
+                && (ps || (ms && legacy_mesh && legacy_bary_exact) || (vs && legacy_bary_exact)),
+        ),
+        ("emit/legacy/mesh_corner.rs", legacy_mesh && ms),
+        ("emit/legacy/mesh_expand.rs", legacy_mesh && ms),
+        (
+            "emit/legacy/mod.rs",
+            legacy_no_16bit
+                || (legacy_mesh && ms)
+                || (legacy_bary && (ps || (vs && legacy_bary_exact)))
+                || (legacy_no_rt && (all || features.bvh)),
+        ),
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn scoped_gate_names() -> Vec<&'static str> {
+    scoped_gates(0, None, false, false)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn scoped_gates_for_test(
+    h: u64,
+    program: Option<&crate::NativeProgram>,
+    sited: bool,
+    alike: bool,
+) -> [(&'static str, bool); 17] {
+    scoped_gates(h, program, sited, alike)
 }
 
 /// Bitmask flags for `LARP_RECOMPILE=best` (`Mangrove VIr 5765dd7`, 19-hash exact set).
