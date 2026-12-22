@@ -84,34 +84,17 @@ int tbl_i16(uint addr) {
     return (v & 0x8000u) != 0u ? (int)(v | 0xFFFF0000u) : (int)v;
 }
 
+// Byte reads from `g_scratch` (all writes use aligned word stores — zero atomics).
 uint scratch_u8(uint addr) {
     uint word = g_scratch.Load(addr & ~3u);
     return (word >> ((addr & 3u) * 8u)) & 0xFFu;
 }
 
-uint scratch_u16(uint addr) {
-    return scratch_u8(addr) | (scratch_u8(addr + 1u) << 8);
-}
-
-int scratch_i16(uint addr) {
-    uint v = scratch_u16(addr);
-    return (v & 0x8000u) != 0u ? (int)(v | 0xFFFF0000u) : (int)v;
-}
-
-// Byte write inside `g_scratch` using `InterlockedAnd`/`InterlockedOr` so lane 0
-// writes never clobber adjacent bytes in the same 32-bit word.
-void scratch_store_u8(uint addr, uint b) {
-    uint word_addr = addr & ~3u;
-    uint shift = (addr & 3u) * 8u;
-    uint mask = ~(0xFFu << shift);
-    uint dummy;
-    g_scratch.InterlockedAnd(word_addr, mask, dummy);
-    g_scratch.InterlockedOr(word_addr, (b & 0xFFu) << shift, dummy);
-}
-
-void scratch_store_u16(uint addr, uint v) {
-    scratch_store_u8(addr, v & 0xFFu);
-    scratch_store_u8(addr + 1u, (v >> 8) & 0xFFu);
+uint vec_byte(uint4 w0, uint4 w1, uint idx) {
+    uint word = (idx < 16u)
+        ? ((idx < 8u) ? ((idx < 4u) ? w0.x : w0.y) : ((idx < 12u) ? w0.z : w0.w))
+        : ((idx < 24u) ? ((idx < 20u) ? w1.x : w1.y) : ((idx < 28u) ? w1.z : w1.w));
+    return (word >> ((idx & 3u) * 8u)) & 0xFFu;
 }
 
 void store_u8_accum(uint base_off, uint pos, uint b, inout uint cur_word, inout bool has_word, inout uint cur_word_idx) {
@@ -383,8 +366,15 @@ groupshared uint s_l_left[16];
 groupshared uint s_l_zeros[16];
 groupshared uint s_l_rem[16];
 groupshared uint s_l_moved[16];
+groupshared uint s_rec_even[16];
+groupshared uint s_rec_odd[16];
 groupshared uint s_bcp_err;
 groupshared uint s_bcp_done;
+// 256-slot history & 2-phase resolved-block ring (256 * 29 u32 = 29,696 B).
+// Phase 1 (lane 0) resolves sequential ep_ref/ix_ref dependencies into `s_bcp_hist`;
+// Phase 2 (all 64 lanes) reconstructs, bit-packs, and writes `g_dst` in parallel.
+static const uint BCP_HIST_WORDS = 29u;
+groupshared uint s_bcp_hist[BCP_HISTORY * BCP_HIST_WORDS];
 
 static const uint BC1_WIDTHS[12] = { 7u, 7u, 4u, 5u, 4u, 4u, 5u, 4u, 7u, 7u, 7u, 7u };
 static const uint BC3_WIDTHS[12] = { 3u, 3u, 7u, 5u, 5u, 5u, 5u, 4u, 5u, 4u, 7u, 7u };
@@ -546,20 +536,18 @@ void bcp_lane_step(uint j) {
 }
 
 uint bcp_interleave(uint a, uint b) {
-    uint sa = 0u;
-    uint sb = 0u;
-    for (uint k = 0u; k < 4u; ++k) {
-        sa |= ((a >> k) & 1u) << (2u * k);
-        sb |= ((b >> k) & 1u) << (2u * k);
-    }
-    return sa | (sb << 1);
+    a = (a | (a << 2)) & 0x33u;
+    a = (a | (a << 1)) & 0x55u;
+    b = (b | (b << 2)) & 0x33u;
+    b = (b | (b << 1)) & 0x55u;
+    return a | (b << 1);
 }
 
-void bcp_refs(uint rec_addr, bool paired, out uint ep_ref, out uint ix_ref) {
-    uint s0 = scratch_u8(rec_addr);
-    uint s1 = scratch_u8(rec_addr + 1u);
+void bcp_refs_reg(uint4 r0, bool paired, out uint ep_ref, out uint ix_ref) {
+    uint s0 = r0.x & 0xFFu;
+    uint s1 = (r0.x >> 8) & 0xFFu;
     uint d = paired ? bcp_interleave(s0, s1) : s0;
-    uint ix = paired ? bcp_interleave(scratch_u8(rec_addr + 2u), scratch_u8(rec_addr + 3u)) : s1;
+    uint ix = paired ? bcp_interleave((r0.x >> 16) & 0xFFu, (r0.x >> 24) & 0xFFu) : s1;
     uint delta = (d >> 1) ^ (0u - (d & 1u));
     ep_ref = (ix + delta) & 0xFFu;
     ix_ref = ix & 0xFFu;
@@ -584,21 +572,12 @@ uint bcp_wide(uint a, uint b) {
 }
 
 void bcp_nibbles(uint b, bool odd_first, out int n0, out int n1) {
-    uint he = 0u;
-    uint ho = 0u;
-    for (uint k = 0u; k < 4u; ++k) {
-        he |= ((b >> (2u * k)) & 1u) << k;
-        ho |= ((b >> (2u * k + 1u)) & 1u) << k;
-    }
+    uint he = ((b & 0x01u) | ((b >> 1) & 0x02u) | ((b >> 2) & 0x04u) | ((b >> 3) & 0x08u));
+    uint ho = (((b >> 1) & 0x01u) | ((b >> 2) & 0x02u) | ((b >> 3) & 0x04u) | ((b >> 4) & 0x08u));
     int ze = (int)(he >> 1) ^ -(int)(he & 1u);
     int zo = (int)(ho >> 1) ^ -(int)(ho & 1u);
-    if (odd_first) {
-        n0 = zo;
-        n1 = ze;
-    } else {
-        n0 = ze;
-        n1 = zo;
-    }
+    n0 = odd_first ? zo : ze;
+    n1 = odd_first ? ze : zo;
 }
 
 int bcp_add_index(int cur, uint bits, int refv, uint ref_bits) {
@@ -661,11 +640,26 @@ uint2 bcp_pack_bc4(uint e0, uint e1, uint ix[16]) {
     return uint2(lo, hi);
 }
 
-uint bcp_plain_ep(uint hist_base, uint bc, uint blk, uint r, uint ch) {
+uint hist_read_u8(uint slot_base, uint byte_off) {
+    uint word = s_bcp_hist[slot_base + (byte_off >> 2)];
+    return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint hist_read_u16(uint slot_base, uint word_off, uint u16_idx) {
+    uint word = s_bcp_hist[slot_base + word_off + (u16_idx >> 1)];
+    return (word >> ((u16_idx & 1u) * 16u)) & 0xFFFFu;
+}
+
+int hist_read_i16(uint slot_base, uint word_off, uint u16_idx) {
+    uint v = hist_read_u16(slot_base, word_off, u16_idx);
+    return (v & 0x8000u) != 0u ? (int)(v | 0xFFFF0000u) : (int)v;
+}
+
+uint bcp_plain_ep(uint bc, uint blk, uint r, uint ch) {
     if (r == 0u) return 0u;
     if (r <= blk) {
-        uint slot = (blk - r) & 255u;
-        return scratch_u8(hist_base + slot * BCP_HIST_SLOT_BYTES + ch);
+        uint slot = ((blk - r) & 255u) * BCP_HIST_WORDS;
+        return hist_read_u8(slot, ch);
     }
     uint di = r - blk - 1u;
     if (di >= BCP_DICTIONARY) return 0xFFFFFFFFu;
@@ -675,11 +669,11 @@ uint bcp_plain_ep(uint hist_base, uint bc, uint blk, uint r, uint ch) {
     return tbl_u8(TBL_DICT_BC5_OFF + di * 36u + ch);
 }
 
-uint bcp_plain_ix(uint hist_base, uint bc, uint blk, uint r, uint idx) {
+uint bcp_plain_ix(uint bc, uint blk, uint r, uint idx) {
     if (r == 0u) return 0u;
     if (r <= blk) {
-        uint slot = (blk - r) & 255u;
-        return scratch_u8(hist_base + slot * BCP_HIST_SLOT_BYTES + 8u + idx);
+        uint slot = ((blk - r) & 255u) * BCP_HIST_WORDS;
+        return hist_read_u8(slot, 8u + idx);
     }
     uint di = r - blk - 1u;
     if (di >= BCP_DICTIONARY) return 0xFFFFFFFFu;
@@ -689,7 +683,7 @@ uint bcp_plain_ix(uint hist_base, uint bc, uint blk, uint r, uint idx) {
     return tbl_u8(TBL_DICT_BC5_OFF + di * 36u + 4u + idx);
 }
 
-bool bcp_decode_plain(uint bc, uint blocks, uint hist_base, uint rec_base, uint rec_stride, uint dst_base) {
+bool bcp_decode_plain(uint bc, uint blocks, uint rec_base, uint rec_stride, uint dst_base, uint lane) {
     bool paired = (bc == 3u || bc == 5u);
     uint ep_bits[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
     uint ep_count = 0u;
@@ -710,107 +704,159 @@ bool bcp_decode_plain(uint bc, uint blocks, uint hist_base, uint rec_base, uint 
         ep_count = 4u; ix_bits_hi = 3u; ix_hi_count = 32u; ix_count = 32u;
     }
 
-    for (uint i = 0u; i < blocks; ++i) {
-        uint rec = rec_base + i * rec_stride;
-        uint ep_ref, ix_ref;
-        bcp_refs(rec, paired, ep_ref, ix_ref);
-        if (ep_ref > i + BCP_DICTIONARY || ix_ref > i + BCP_DICTIONARY) {
-            return false;
-        }
-        uint ep[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
-        uint ix[32];
-        for (uint z = 0u; z < 32u; ++z) ix[z] = 0u;
+    for (uint base_i = 0u; base_i < blocks; base_i += BCP_HISTORY) {
+        uint count = min(BCP_HISTORY, blocks - base_i);
+        // Phase 1 (lane 0): resolve sequential ep_ref/ix_ref chain into groupshared `s_bcp_hist`.
+        if (lane == 0u) {
+            bool ok = true;
+            for (uint k = 0u; k < count; ++k) {
+                uint i = base_i + k;
+                uint rec = rec_base + i * rec_stride;
+                uint4 r0 = uint4(0u, 0u, 0u, 0u);
+                uint4 r1 = uint4(0u, 0u, 0u, 0u);
+                if (paired) {
+                    r0 = g_scratch.Load4(rec);
+                    uint2 r1xy = g_scratch.Load2(rec + 16u);
+                    r1 = uint4(r1xy, 0u, 0u);
+                } else {
+                    r0 = uint4(g_scratch.Load3(rec), 0u);
+                }
+                uint ep_ref, ix_ref;
+                bcp_refs_reg(r0, paired, ep_ref, ix_ref);
+                if (ep_ref > i + BCP_DICTIONARY || ix_ref > i + BCP_DICTIONARY) {
+                    ok = false;
+                    break;
+                }
+                uint ep[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+                uint ix[32];
+                for (uint z = 0u; z < 32u; ++z) ix[z] = 0u;
 
-        if (bc == 1u) {
-            ep[0] = bcp_zz8(scratch_u8(rec + 2u), 5u);
-            ep[1] = bcp_zz8(scratch_u8(rec + 3u), 6u);
-            ep[2] = bcp_zz8(scratch_u8(rec + 4u), 5u);
-            ep[3] = bcp_zz8(scratch_u8(rec + 5u), 5u);
-            ep[4] = bcp_zz8(scratch_u8(rec + 6u), 6u);
-            ep[5] = bcp_zz8(scratch_u8(rec + 7u), 5u);
-            for (uint q = 0u; q < 4u; ++q) {
-                uint v = tbl_u8(TBL_RANK1_OFF + scratch_u8(rec + 8u + q));
-                uint qb = (q >> 1) * 8u + (q & 1u) * 2u;
-                ix[qb + 0u] = v & 3u;
-                ix[qb + 1u] = (v >> 2) & 3u;
-                ix[qb + 4u] = (v >> 4) & 3u;
-                ix[qb + 5u] = (v >> 6) & 3u;
-            }
-        } else if (bc == 3u) {
-            ep[0] = bcp_zz8(scratch_u8(rec + 14u), 5u);
-            ep[1] = bcp_zz8(scratch_u8(rec + 16u), 6u);
-            ep[2] = bcp_zz8(scratch_u8(rec + 18u), 5u);
-            ep[3] = bcp_zz8(scratch_u8(rec + 15u), 5u);
-            ep[4] = bcp_zz8(scratch_u8(rec + 17u), 6u);
-            ep[5] = bcp_zz8(scratch_u8(rec + 19u), 5u);
-            ep[6] = bcp_zz8(scratch_u8(rec + 4u), 8u);
-            ep[7] = bcp_zz8(scratch_u8(rec + 5u), 8u);
-            for (uint k = 0u; k < 8u; ++k) {
-                uint v = tbl_u8(TBL_RANK3A_OFF + (scratch_u8(rec + 6u + k) & 63u));
-                ix[2u * k] = v & 7u;
-                ix[2u * k + 1u] = (v >> 4) & 7u;
-            }
-            for (uint q = 0u; q < 4u; ++q) {
-                uint v = tbl_u8(TBL_RANK3C_OFF + scratch_u8(rec + 20u + q));
-                uint qb = 16u + (q >> 1) * 8u + (q & 1u) * 2u;
-                ix[qb + 0u] = v & 3u;
-                ix[qb + 1u] = (v >> 2) & 3u;
-                ix[qb + 4u] = (v >> 4) & 3u;
-                ix[qb + 5u] = (v >> 6) & 3u;
-            }
-        } else if (bc == 4u) {
-            ep[0] = bcp_zz8(scratch_u8(rec + 2u), 8u);
-            ep[1] = bcp_zz8(scratch_u8(rec + 3u), 8u);
-            for (uint k = 0u; k < 8u; ++k) {
-                uint v = tbl_u8(TBL_RANK4_OFF + (scratch_u8(rec + 4u + k) & 63u));
-                ix[2u * k] = v & 7u;
-                ix[2u * k + 1u] = (v >> 4) & 7u;
-            }
-        } else {
-            for (uint c = 0u; c < 4u; ++c) {
-                ep[c] = bcp_zz8(scratch_u8(rec + 4u + c), 8u);
-            }
-            for (uint k = 0u; k < 16u; ++k) {
-                uint v = tbl_u8(TBL_RANK5_OFF + (scratch_u8(rec + 8u + k) & 63u));
-                ix[2u * k] = v & 7u;
-                ix[2u * k + 1u] = (v >> 4) & 7u;
-            }
-        }
+                if (bc == 1u) {
+                    ep[0] = bcp_zz8(vec_byte(r0, r1, 2u), 5u);
+                    ep[1] = bcp_zz8(vec_byte(r0, r1, 3u), 6u);
+                    ep[2] = bcp_zz8(vec_byte(r0, r1, 4u), 5u);
+                    ep[3] = bcp_zz8(vec_byte(r0, r1, 5u), 5u);
+                    ep[4] = bcp_zz8(vec_byte(r0, r1, 6u), 6u);
+                    ep[5] = bcp_zz8(vec_byte(r0, r1, 7u), 5u);
+                    for (uint q = 0u; q < 4u; ++q) {
+                        uint v = tbl_u8(TBL_RANK1_OFF + vec_byte(r0, r1, 8u + q));
+                        uint qb = (q >> 1) * 8u + (q & 1u) * 2u;
+                        ix[qb + 0u] = v & 3u;
+                        ix[qb + 1u] = (v >> 2) & 3u;
+                        ix[qb + 4u] = (v >> 4) & 3u;
+                        ix[qb + 5u] = (v >> 6) & 3u;
+                    }
+                } else if (bc == 3u) {
+                    ep[0] = bcp_zz8(vec_byte(r0, r1, 14u), 5u);
+                    ep[1] = bcp_zz8(vec_byte(r0, r1, 16u), 6u);
+                    ep[2] = bcp_zz8(vec_byte(r0, r1, 18u), 5u);
+                    ep[3] = bcp_zz8(vec_byte(r0, r1, 15u), 5u);
+                    ep[4] = bcp_zz8(vec_byte(r0, r1, 17u), 6u);
+                    ep[5] = bcp_zz8(vec_byte(r0, r1, 19u), 5u);
+                    ep[6] = bcp_zz8(vec_byte(r0, r1, 4u), 8u);
+                    ep[7] = bcp_zz8(vec_byte(r0, r1, 5u), 8u);
+                    for (uint kk = 0u; kk < 8u; ++kk) {
+                        uint v = tbl_u8(TBL_RANK3A_OFF + (vec_byte(r0, r1, 6u + kk) & 63u));
+                        ix[2u * kk] = v & 7u;
+                        ix[2u * kk + 1u] = (v >> 4) & 7u;
+                    }
+                    for (uint q = 0u; q < 4u; ++q) {
+                        uint v = tbl_u8(TBL_RANK3C_OFF + vec_byte(r0, r1, 20u + q));
+                        uint qb = 16u + (q >> 1) * 8u + (q & 1u) * 2u;
+                        ix[qb + 0u] = v & 3u;
+                        ix[qb + 1u] = (v >> 2) & 3u;
+                        ix[qb + 4u] = (v >> 4) & 3u;
+                        ix[qb + 5u] = (v >> 6) & 3u;
+                    }
+                } else if (bc == 4u) {
+                    ep[0] = bcp_zz8(vec_byte(r0, r1, 2u), 8u);
+                    ep[1] = bcp_zz8(vec_byte(r0, r1, 3u), 8u);
+                    for (uint kk = 0u; kk < 8u; ++kk) {
+                        uint v = tbl_u8(TBL_RANK4_OFF + (vec_byte(r0, r1, 4u + kk) & 63u));
+                        ix[2u * kk] = v & 7u;
+                        ix[2u * kk + 1u] = (v >> 4) & 7u;
+                    }
+                } else {
+                    for (uint c = 0u; c < 4u; ++c) {
+                        ep[c] = bcp_zz8(vec_byte(r0, r1, 4u + c), 8u);
+                    }
+                    for (uint kk = 0u; kk < 16u; ++kk) {
+                        uint v = tbl_u8(TBL_RANK5_OFF + (vec_byte(r0, r1, 8u + kk) & 63u));
+                        ix[2u * kk] = v & 7u;
+                        ix[2u * kk + 1u] = (v >> 4) & 7u;
+                    }
+                }
 
-        uint hslot = hist_base + (i & 255u) * BCP_HIST_SLOT_BYTES;
-        for (uint c = 0u; c < ep_count; ++c) {
-            uint rv = bcp_plain_ep(hist_base, bc, i, ep_ref, c);
-            if (rv == 0xFFFFFFFFu) return false;
-            ep[c] = (ep[c] + rv) & ((1u << ep_bits[c]) - 1u);
-            scratch_store_u8(hslot + c, ep[c]);
-        }
-        for (uint p = 0u; p < ix_count; ++p) {
-            uint rv = bcp_plain_ix(hist_base, bc, i, ix_ref, p);
-            if (rv == 0xFFFFFFFFu) return false;
-            uint bits = (p < ix_hi_count) ? ix_bits_hi : 2u;
-            ix[p] = (ix[p] + rv) & ((1u << bits) - 1u);
-            scratch_store_u8(hslot + 8u + p, ix[p]);
-        }
+                for (uint c = 0u; c < ep_count; ++c) {
+                    uint rv = bcp_plain_ep(bc, i, ep_ref, c);
+                    if (rv == 0xFFFFFFFFu) { ok = false; break; }
+                    ep[c] = (ep[c] + rv) & ((1u << ep_bits[c]) - 1u);
+                }
+                if (!ok) break;
+                for (uint p = 0u; p < ix_count; ++p) {
+                    uint rv = bcp_plain_ix(bc, i, ix_ref, p);
+                    if (rv == 0xFFFFFFFFu) { ok = false; break; }
+                    uint bits = (p < ix_hi_count) ? ix_bits_hi : 2u;
+                    ix[p] = (ix[p] + rv) & ((1u << bits) - 1u);
+                }
+                if (!ok) break;
 
-        if (bc == 1u) {
-            uint ix16[16];
-            for (uint p = 0u; p < 16u; ++p) ix16[p] = ix[p];
-            g_dst.Store2(dst_base + i * 8u, bcp_pack_bc1(ep, ix16));
-        } else if (bc == 4u) {
-            uint ix16[16];
-            for (uint p = 0u; p < 16u; ++p) ix16[p] = ix[p];
-            g_dst.Store2(dst_base + i * 8u, bcp_pack_bc4(ep[0], ep[1], ix16));
-        } else if (bc == 3u) {
-            uint ixA[16];
-            uint ixC[16];
-            for (uint p = 0u; p < 16u; ++p) { ixA[p] = ix[p]; ixC[p] = ix[16u + p]; }
-            g_dst.Store4(dst_base + i * 16u, uint4(bcp_pack_bc4(ep[6], ep[7], ixA), bcp_pack_bc1(ep, ixC)));
-        } else {
+                uint hslot = (i & 255u) * BCP_HIST_WORDS;
+                s_bcp_hist[hslot + 0u] = ep[0] | (ep[1] << 8) | (ep[2] << 16) | (ep[3] << 24);
+                s_bcp_hist[hslot + 1u] = ep[4] | (ep[5] << 8) | (ep[6] << 16) | (ep[7] << 24);
+                for (uint m = 0u; m < 8u; ++m) {
+                    uint pb = m * 4u;
+                    s_bcp_hist[hslot + 2u + m] =
+                        ix[pb] | (ix[pb + 1u] << 8) | (ix[pb + 2u] << 16) | (ix[pb + 3u] << 24);
+                }
+            }
+            s_bcp_err = ok ? 0u : 1u;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (s_bcp_err != 0u) return false;
+
+        // Phase 2 (all 64 lanes): parallel block pack and coalesced write to `g_dst`.
+        for (uint k = lane; k < count; k += 64u) {
+            uint i = base_i + k;
+            uint hslot = (i & 255u) * BCP_HIST_WORDS;
+            uint ep0w = s_bcp_hist[hslot + 0u];
+            uint ep1w = s_bcp_hist[hslot + 1u];
+            uint ep[8] = {
+                ep0w & 0xFFu, (ep0w >> 8) & 0xFFu, (ep0w >> 16) & 0xFFu, (ep0w >> 24) & 0xFFu,
+                ep1w & 0xFFu, (ep1w >> 8) & 0xFFu, (ep1w >> 16) & 0xFFu, (ep1w >> 24) & 0xFFu
+            };
             uint ixA[16];
             uint ixB[16];
-            for (uint p = 0u; p < 16u; ++p) { ixA[p] = ix[p]; ixB[p] = ix[16u + p]; }
-            g_dst.Store4(dst_base + i * 16u, uint4(bcp_pack_bc4(ep[0], ep[1], ixA), bcp_pack_bc4(ep[2], ep[3], ixB)));
+            for (uint m = 0u; m < 4u; ++m) {
+                uint wa = s_bcp_hist[hslot + 2u + m];
+                ixA[m * 4u + 0u] = wa & 0xFFu;
+                ixA[m * 4u + 1u] = (wa >> 8) & 0xFFu;
+                ixA[m * 4u + 2u] = (wa >> 16) & 0xFFu;
+                ixA[m * 4u + 3u] = (wa >> 24) & 0xFFu;
+                if (paired) {
+                    uint wb = s_bcp_hist[hslot + 6u + m];
+                    ixB[m * 4u + 0u] = wb & 0xFFu;
+                    ixB[m * 4u + 1u] = (wb >> 8) & 0xFFu;
+                    ixB[m * 4u + 2u] = (wb >> 16) & 0xFFu;
+                    ixB[m * 4u + 3u] = (wb >> 24) & 0xFFu;
+                } else {
+                    ixB[m * 4u + 0u] = 0u;
+                    ixB[m * 4u + 1u] = 0u;
+                    ixB[m * 4u + 2u] = 0u;
+                    ixB[m * 4u + 3u] = 0u;
+                }
+            }
+            if (bc == 1u) {
+                g_dst.Store2(dst_base + i * 8u, bcp_pack_bc1(ep, ixA));
+            } else if (bc == 4u) {
+                g_dst.Store2(dst_base + i * 8u, bcp_pack_bc4(ep[0], ep[1], ixA));
+            } else if (bc == 3u) {
+                g_dst.Store4(dst_base + i * 16u, uint4(bcp_pack_bc4(ep[6], ep[7], ixA), bcp_pack_bc1(ep, ixB)));
+            } else {
+                g_dst.Store4(dst_base + i * 16u, uint4(bcp_pack_bc4(ep[0], ep[1], ixA), bcp_pack_bc4(ep[2], ep[3], ixB)));
+            }
         }
+        GroupMemoryBarrierWithGroupSync();
     }
     return true;
 }
@@ -902,125 +948,172 @@ void bc6_write_header(inout uint4 w, inout uint at, uint mode, uint part, uint e
     #undef D
 }
 
-bool bcp_decode_bc6(uint blocks, uint hist_base, uint rec_base, uint dst_base) {
-    for (uint i = 0u; i < blocks; ++i) {
-        uint rec = rec_base + i * 32u;
-        uint ep_ref, ix_ref;
-        bcp_refs(rec, true, ep_ref, ix_ref);
-        if (ep_ref > i + BCP_DICTIONARY || ix_ref > i + BCP_DICTIONARY) return false;
-        uint mode = (scratch_u8(rec + 30u) + 1u) & 0xFFu;
-        if (mode < 1u || mode > 14u) return false;
-        bool two = mode < 11u;
-        uint shift[4];
-        for (uint k = 0u; k < 4u; ++k) shift[k] = 16u - bc6_bits_of(mode, k);
+bool bcp_decode_bc6(uint blocks, uint rec_base, uint dst_base, uint lane) {
+    // BC6H history layout inside `s_bcp_hist[slot]`:
+    //   word 0     : mode | (part << 8)
+    //   words 1..6 : ep[4][3] packed 2 u16 per word (12 values)
+    //   words 7..14: ix[16]   packed 2 i16 per word (16 values)
+    for (uint base_i = 0u; base_i < blocks; base_i += BCP_HISTORY) {
+        uint count = min(BCP_HISTORY, blocks - base_i);
+        // Phase 1 (lane 0): sequential ref resolution into groupshared `s_bcp_hist`.
+        if (lane == 0u) {
+            bool ok = true;
+            for (uint k = 0u; k < count; ++k) {
+                uint i = base_i + k;
+                uint rec = rec_base + i * 32u;
+                uint4 r0 = g_scratch.Load4(rec);
+                uint4 r1 = g_scratch.Load4(rec + 16u);
+                uint ep_ref, ix_ref;
+                bcp_refs_reg(r0, true, ep_ref, ix_ref);
+                if (ep_ref > i + BCP_DICTIONARY || ix_ref > i + BCP_DICTIONARY) { ok = false; break; }
+                uint mode = (vec_byte(r0, r1, 30u) + 1u) & 0xFFu;
+                if (mode < 1u || mode > 14u) { ok = false; break; }
+                bool two = mode < 11u;
+                uint shift[4];
+                for (uint sk = 0u; sk < 4u; ++sk) shift[sk] = 16u - bc6_bits_of(mode, sk);
 
-        uint e0[3] = {
-            bcp_zz16(bcp_wide(scratch_u8(rec + 4u), scratch_u8(rec + 5u))),
-            bcp_zz16(bcp_wide(scratch_u8(rec + 6u), scratch_u8(rec + 7u))),
-            bcp_zz16(bcp_wide(scratch_u8(rec + 8u), scratch_u8(rec + 9u)))
-        };
-        uint e1[3] = {
-            bcp_zz16(bcp_wide(scratch_u8(rec + 10u), scratch_u8(rec + 11u))),
-            bcp_zz16(bcp_wide(scratch_u8(rec + 12u), scratch_u8(rec + 13u))),
-            bcp_zz16(bcp_wide(scratch_u8(rec + 14u), scratch_u8(rec + 15u)))
-        };
-        uint e2[3] = {
-            two ? bcp_zz16(scratch_u8(rec + 16u)) : e0[0],
-            two ? bcp_zz16(scratch_u8(rec + 18u)) : e0[1],
-            two ? bcp_zz16(scratch_u8(rec + 20u)) : e0[2]
-        };
-        uint e3[3] = {
-            two ? bcp_zz16(scratch_u8(rec + 17u)) : e1[0],
-            two ? bcp_zz16(scratch_u8(rec + 19u)) : e1[1],
-            two ? bcp_zz16(scratch_u8(rec + 21u)) : e1[2]
-        };
+                uint e0[3] = {
+                    bcp_zz16(bcp_wide(vec_byte(r0, r1, 4u), vec_byte(r0, r1, 5u))),
+                    bcp_zz16(bcp_wide(vec_byte(r0, r1, 6u), vec_byte(r0, r1, 7u))),
+                    bcp_zz16(bcp_wide(vec_byte(r0, r1, 8u), vec_byte(r0, r1, 9u)))
+                };
+                uint e1[3] = {
+                    bcp_zz16(bcp_wide(vec_byte(r0, r1, 10u), vec_byte(r0, r1, 11u))),
+                    bcp_zz16(bcp_wide(vec_byte(r0, r1, 12u), vec_byte(r0, r1, 13u))),
+                    bcp_zz16(bcp_wide(vec_byte(r0, r1, 14u), vec_byte(r0, r1, 15u)))
+                };
+                uint e2[3] = {
+                    two ? bcp_zz16(vec_byte(r0, r1, 16u)) : e0[0],
+                    two ? bcp_zz16(vec_byte(r0, r1, 18u)) : e0[1],
+                    two ? bcp_zz16(vec_byte(r0, r1, 20u)) : e0[2]
+                };
+                uint e3[3] = {
+                    two ? bcp_zz16(vec_byte(r0, r1, 17u)) : e1[0],
+                    two ? bcp_zz16(vec_byte(r0, r1, 19u)) : e1[1],
+                    two ? bcp_zz16(vec_byte(r0, r1, 21u)) : e1[2]
+                };
 
-        uint ref_ep[4][3];
-        for (uint ek = 0u; ek < 4u; ++ek) {
-            for (uint c = 0u; c < 3u; ++c) {
-                if (ep_ref == 0u) {
-                    ref_ep[ek][c] = 0u;
-                } else if (ep_ref <= i) {
-                    uint slot = (i - ep_ref) & 255u;
-                    ref_ep[ek][c] = scratch_u16(hist_base + slot * BCP_HIST_SLOT_BYTES + (ek * 3u + c) * 2u);
-                } else {
-                    uint di = ep_ref - i - 1u;
-                    ref_ep[ek][c] = tbl_u16(TBL_DICT_BC6_OFF + di * 58u + 1u + (ek * 3u + c) * 2u);
+                uint ref_ep[4][3];
+                uint ep_hist_slot = ((i - ep_ref) & 255u) * BCP_HIST_WORDS;
+                uint ep_dict_base = (ep_ref > i) ? (TBL_DICT_BC6_OFF + (ep_ref - i - 1u) * 58u + 1u) : 0u;
+                for (uint ek = 0u; ek < 4u; ++ek) {
+                    for (uint c = 0u; c < 3u; ++c) {
+                        uint flat = ek * 3u + c;
+                        if (ep_ref == 0u) {
+                            ref_ep[ek][c] = 0u;
+                        } else if (ep_ref <= i) {
+                            ref_ep[ek][c] = hist_read_u16(ep_hist_slot, 1u, flat);
+                        } else {
+                            ref_ep[ek][c] = tbl_u16(ep_dict_base + flat * 2u);
+                        }
+                    }
                 }
-            }
-        }
-        uint ep[4][3];
-        for (uint ek = 0u; ek < 4u; ++ek) for (uint c = 0u; c < 3u; ++c) ep[ek][c] = 0u;
-        uint mask0 = (0xFFFFu << shift[0]) & 0xFFFFu;
-        for (uint c = 0u; c < 3u; ++c) {
-            ep[0][c] = (ref_ep[0][c] + (e0[c] << shift[0])) & mask0;
-        }
-        for (uint c = 0u; c < 3u; ++c) {
-            uint mc = (0xFFFFu << shift[1u + c]) & 0xFFFFu;
-            ep[1][c] = (ref_ep[1][c] + (e1[c] << shift[1u + c])) & mc;
-            if (two) {
-                ep[2][c] = (ref_ep[2][c] + (e2[c] << shift[1u + c])) & mc;
-                ep[3][c] = (ref_ep[3][c] + (e3[c] << shift[1u + c])) & mc;
-            } else {
-                ep[2][c] = ((ep[0][c] >> shift[0]) << shift[1u + c]) & 0xFFFFu;
-                ep[3][c] = ep[1][c];
-            }
-        }
+                uint ep[4][3];
+                uint mask0 = (0xFFFFu << shift[0]) & 0xFFFFu;
+                for (uint c = 0u; c < 3u; ++c) {
+                    ep[0][c] = (ref_ep[0][c] + (e0[c] << shift[0])) & mask0;
+                }
+                for (uint c = 0u; c < 3u; ++c) {
+                    uint mc = (0xFFFFu << shift[1u + c]) & 0xFFFFu;
+                    ep[1][c] = (ref_ep[1][c] + (e1[c] << shift[1u + c])) & mc;
+                    if (two) {
+                        ep[2][c] = (ref_ep[2][c] + (e2[c] << shift[1u + c])) & mc;
+                        ep[3][c] = (ref_ep[3][c] + (e3[c] << shift[1u + c])) & mc;
+                    } else {
+                        ep[2][c] = ((ep[0][c] >> shift[0]) << shift[1u + c]) & 0xFFFFu;
+                        ep[3][c] = ep[1][c];
+                    }
+                }
 
-        uint rmode = 11u;
-        if (ix_ref == 0u) {
-            rmode = 11u;
-        } else if (ix_ref <= i) {
-            uint slot = (i - ix_ref) & 255u;
-            rmode = scratch_u8(hist_base + slot * BCP_HIST_SLOT_BYTES + 24u);
-        } else {
-            uint di = ix_ref - i - 1u;
-            rmode = tbl_u8(TBL_DICT_BC6_OFF + di * 58u + 25u);
-        }
-        uint bits = (mode >= 1u && mode <= 10u) ? 3u : 4u;
-        uint rbits = (rmode >= 1u && rmode <= 10u) ? 3u : ((rmode >= 11u && rmode <= 14u) ? 4u : 0u);
-        int ix[16];
-        for (uint k = 0u; k < 8u; ++k) {
-            int n0, n1;
-            bcp_nibbles(scratch_u8(rec + 22u + k), k < 6u, n0, n1);
-            for (uint h = 0u; h < 2u; ++h) {
-                uint p = 2u * k + h;
-                int rv = 0;
+                uint ix_hist_slot = ((i - ix_ref) & 255u) * BCP_HIST_WORDS;
+                uint ix_dict_base = (ix_ref > i) ? (TBL_DICT_BC6_OFF + (ix_ref - i - 1u) * 58u) : 0u;
+                uint rmode = 11u;
                 if (ix_ref == 0u) {
-                    rv = 0;
+                    rmode = 11u;
                 } else if (ix_ref <= i) {
-                    uint slot = (i - ix_ref) & 255u;
-                    rv = scratch_i16(hist_base + slot * BCP_HIST_SLOT_BYTES + 26u + p * 2u);
+                    rmode = s_bcp_hist[ix_hist_slot + 0u] & 0xFFu;
                 } else {
-                    uint di = ix_ref - i - 1u;
-                    rv = tbl_i16(TBL_DICT_BC6_OFF + di * 58u + 26u + p * 2u);
+                    rmode = tbl_u8(ix_dict_base + 25u);
                 }
-                ix[p] = bcp_add_index(h == 0u ? n0 : n1, bits, rv, rbits);
-            }
-        }
+                uint bits = two ? 3u : 4u;
+                uint rbits = (rmode >= 1u && rmode <= 10u) ? 3u : ((rmode >= 11u && rmode <= 14u) ? 4u : 0u);
+                int ix[16];
+                for (uint kk = 0u; kk < 8u; ++kk) {
+                    int n0, n1;
+                    bcp_nibbles(vec_byte(r0, r1, 22u + kk), kk < 6u, n0, n1);
+                    for (uint h = 0u; h < 2u; ++h) {
+                        uint p = 2u * kk + h;
+                        int rv = 0;
+                        if (ix_ref == 0u) {
+                            rv = 0;
+                        } else if (ix_ref <= i) {
+                            rv = hist_read_i16(ix_hist_slot, 7u, p);
+                        } else {
+                            rv = tbl_i16(ix_dict_base + 26u + p * 2u);
+                        }
+                        ix[p] = bcp_add_index(h == 0u ? n0 : n1, bits, rv, rbits);
+                    }
+                }
 
-        uint hslot = hist_base + (i & 255u) * BCP_HIST_SLOT_BYTES;
-        for (uint ek = 0u; ek < 4u; ++ek) {
-            for (uint c = 0u; c < 3u; ++c) {
-                scratch_store_u16(hslot + (ek * 3u + c) * 2u, ep[ek][c]);
+                uint part = vec_byte(r0, r1, 31u) & 31u;
+                uint hslot = (i & 255u) * BCP_HIST_WORDS;
+                s_bcp_hist[hslot + 0u] = mode | (part << 8);
+                s_bcp_hist[hslot + 1u] = ep[0][0] | (ep[0][1] << 16);
+                s_bcp_hist[hslot + 2u] = ep[0][2] | (ep[1][0] << 16);
+                s_bcp_hist[hslot + 3u] = ep[1][1] | (ep[1][2] << 16);
+                s_bcp_hist[hslot + 4u] = ep[2][0] | (ep[2][1] << 16);
+                s_bcp_hist[hslot + 5u] = ep[2][2] | (ep[3][0] << 16);
+                s_bcp_hist[hslot + 6u] = ep[3][1] | (ep[3][2] << 16);
+                for (uint m = 0u; m < 8u; ++m) {
+                    s_bcp_hist[hslot + 7u + m] =
+                        ((uint)ix[2u * m] & 0xFFFFu) | (((uint)ix[2u * m + 1u] & 0xFFFFu) << 16);
+                }
             }
+            s_bcp_err = ok ? 0u : 1u;
         }
-        scratch_store_u8(hslot + 24u, mode);
-        for (uint p = 0u; p < 16u; ++p) {
-            scratch_store_u16(hslot + 26u + p * 2u, (uint)ix[p] & 0xFFFFu);
-        }
+        GroupMemoryBarrierWithGroupSync();
+        if (s_bcp_err != 0u) return false;
 
-        uint4 w = uint4(0u, 0u, 0u, 0u);
-        uint at = 0u;
-        uint part = scratch_u8(rec + 31u) & 31u;
-        bc6_write_header(w, at, mode, part, ep, shift);
-        uint anchor = two ? ANCHOR2[part] : 0u;
-        for (uint p = 0u; p < 16u; ++p) {
-            bool is_short = (p == 0u || p == anchor);
-            uint v = ((uint)ix[p] + (1u << (bits - 1u))) & 0xFFFFu;
-            bits_put(w, at, v, bits - (is_short ? 1u : 0u));
+        // Phase 2 (all 64 lanes): parallel 128-bit BC6H bit-pack and coalesced write to `g_dst`.
+        for (uint k = lane; k < count; k += 64u) {
+            uint i = base_i + k;
+            uint hslot = (i & 255u) * BCP_HIST_WORDS;
+            uint hdr = s_bcp_hist[hslot + 0u];
+            uint mode = hdr & 0xFFu;
+            uint part = (hdr >> 8) & 31u;
+            bool two = mode < 11u;
+            uint shift[4];
+            for (uint sk = 0u; sk < 4u; ++sk) shift[sk] = 16u - bc6_bits_of(mode, sk);
+            uint e1w = s_bcp_hist[hslot + 1u];
+            uint e2w = s_bcp_hist[hslot + 2u];
+            uint e3w = s_bcp_hist[hslot + 3u];
+            uint e4w = s_bcp_hist[hslot + 4u];
+            uint e5w = s_bcp_hist[hslot + 5u];
+            uint e6w = s_bcp_hist[hslot + 6u];
+            uint ep[4][3] = {
+                { e1w & 0xFFFFu, e1w >> 16, e2w & 0xFFFFu },
+                { e2w >> 16, e3w & 0xFFFFu, e3w >> 16 },
+                { e4w & 0xFFFFu, e4w >> 16, e5w & 0xFFFFu },
+                { e5w >> 16, e6w & 0xFFFFu, e6w >> 16 }
+            };
+            uint bits = two ? 3u : 4u;
+            uint anchor = two ? ANCHOR2[part] : 0u;
+            uint4 w = uint4(0u, 0u, 0u, 0u);
+            uint at = 0u;
+            bc6_write_header(w, at, mode, part, ep, shift);
+            for (uint m = 0u; m < 8u; ++m) {
+                uint pair = s_bcp_hist[hslot + 7u + m];
+                for (uint h = 0u; h < 2u; ++h) {
+                    uint p = 2u * m + h;
+                    uint raw_ix = (h == 0u) ? (pair & 0xFFFFu) : (pair >> 16);
+                    bool is_short = (p == 0u || p == anchor);
+                    uint v = (raw_ix + (1u << (bits - 1u))) & 0xFFFFu;
+                    bits_put(w, at, v, bits - (is_short ? 1u : 0u));
+                }
+            }
+            g_dst.Store4(dst_base + i * 16u, w);
         }
-        g_dst.Store4(dst_base + i * 16u, w);
+        GroupMemoryBarrierWithGroupSync();
     }
     return true;
 }
@@ -1046,166 +1139,239 @@ void bc7_precision(uint ctrl, out uint p[4]) {
     }
 }
 
-bool bcp_decode_bc7(uint blocks, uint hist_base, uint rec_base, uint dst_base) {
-    static const uint IX_BITS[8][2] = {
-        {3u,0u},{3u,0u},{2u,0u},{2u,0u},{3u,2u},{2u,2u},{4u,0u},{2u,0u}
-    };
+uint bcp_magic_u32(uint fb) {
+    return (fb <= 1u) ? 0u : ((0xFFFFFFFFu / fb) + 1u);
+}
+
+uint bcp_div_magic(uint offset, uint fb, uint magic) {
+    if (fb <= 1u) return offset;
+    return (((offset * (magic & 0xFFFFu)) >> 16) + offset * (magic >> 16)) >> 16;
+}
+
+uint bcp_bc7_stored_byte(uint4 r0, uint4 r1, bool three, uint row, uint col) {
+    if (row == 0u) {
+        if (col < 6u) return vec_byte(r0, r1, 4u + col);
+        return three ? 0u : vec_byte(r0, r1, 4u + col);
+    }
+    if (row == 1u) {
+        if (col < 6u) return vec_byte(r0, r1, 12u + col);
+        return three ? 0u : vec_byte(r0, r1, 12u + col);
+    }
+    if (col < 2u) return vec_byte(r0, r1, 20u + col);
+    if (!three) return 0u;
+    if (col < 4u) return vec_byte(r0, r1, 8u + col);
+    if (col < 6u) return vec_byte(r0, r1, 14u + col);
+    return 0u;
+}
+
+bool bcp_decode_bc7(uint blocks, uint rec_base, uint dst_base, uint lane) {
+    static const uint IX_BITS0[8] = { 3u, 3u, 2u, 2u, 3u, 2u, 4u, 2u };
+    static const uint IX_BITS1[8] = { 0u, 0u, 0u, 0u, 2u, 2u, 0u, 0u };
     static const uint OFF0[4] = { 22u, 24u, 26u, 28u };
     static const uint OFF1[4] = { 12u, 14u, 16u, 20u };
 
-    for (uint i = 0u; i < blocks; ++i) {
-        uint rec = rec_base + i * 32u;
-        uint ep_ref, ix_ref;
-        bcp_refs(rec, true, ep_ref, ix_ref);
-        if (ep_ref > i + BCP_DICTIONARY || ix_ref > i + BCP_DICTIONARY) return false;
-        uint cidx = ((scratch_u8(rec + 31u) & 15u) << 5) | (scratch_u8(rec + 30u) & 31u);
-        uint ctrl = tbl_u16(TBL_CTRL7_OFF + cidx * 2u);
-        if (ctrl == 0u) return false;
-        uint mode = ctrl & 7u;
-        uint subsets = (ctrl & 0xFFu) >> 6;
-        uint prec[4];
-        bc7_precision(ctrl, prec);
-        bool three = (subsets == 3u);
-
-        uint stored[3][8];
-        stored[0][0]=scratch_u8(rec+4u);  stored[0][1]=scratch_u8(rec+5u);  stored[0][2]=scratch_u8(rec+6u);  stored[0][3]=scratch_u8(rec+7u);
-        stored[0][4]=scratch_u8(rec+8u);  stored[0][5]=scratch_u8(rec+9u);  stored[0][6]=three?0u:scratch_u8(rec+10u); stored[0][7]=three?0u:scratch_u8(rec+11u);
-        stored[1][0]=scratch_u8(rec+12u); stored[1][1]=scratch_u8(rec+13u); stored[1][2]=scratch_u8(rec+14u); stored[1][3]=scratch_u8(rec+15u);
-        stored[1][4]=scratch_u8(rec+16u); stored[1][5]=scratch_u8(rec+17u); stored[1][6]=three?0u:scratch_u8(rec+18u); stored[1][7]=three?0u:scratch_u8(rec+19u);
-        stored[2][0]=scratch_u8(rec+20u); stored[2][1]=scratch_u8(rec+21u); stored[2][2]=three?scratch_u8(rec+10u):0u; stored[2][3]=three?scratch_u8(rec+11u):0u;
-        stored[2][4]=three?scratch_u8(rec+18u):0u; stored[2][5]=three?scratch_u8(rec+19u):0u; stored[2][6]=0u; stored[2][7]=0u;
-
-        uint rctrl = 0u;
-        if (ep_ref == 0u) rctrl = 0u;
-        else if (ep_ref <= i) rctrl = scratch_u16(hist_base + ((i - ep_ref) & 255u) * BCP_HIST_SLOT_BYTES);
-        else rctrl = tbl_u16(TBL_DICT_BC7_OFF + (ep_ref - i - 1u) * 116u);
-        uint rsub = (rctrl & 0xFFu) >> 6;
-        uint common = min(subsets, rsub);
-        uint cols = prec[3] > 0u ? 8u : 6u;
-
-        uint rows[3][8];
-        for (uint rr = 0u; rr < 3u; ++rr) for (uint cc = 0u; cc < 8u; ++cc) rows[rr][cc] = 0u;
-        for (uint c = 0u; c < cols; ++c) {
-            uint pr = prec[c >> 1];
-            if (pr == 0u) continue;
-            uint mask = (0xFFFFu << (16u - pr)) & 0xFFFFu;
-            for (uint row = 0u; row < subsets; ++row) {
-                uint v = stored[row][c];
-                uint res = (((v >> 1) ^ (0u - (v & 1u))) << (16u - pr)) & 0xFFFFu;
-                uint rrow = (row < common) ? row : 0u;
-                uint base_v = 0u;
-                if (ep_ref == 0u) base_v = 0u;
-                else if (ep_ref <= i) base_v = scratch_u16(hist_base + ((i - ep_ref) & 255u) * BCP_HIST_SLOT_BYTES + 2u + (rrow * 8u + c) * 2u);
-                else base_v = tbl_u16(TBL_DICT_BC7_OFF + (ep_ref - i - 1u) * 116u + 2u + (rrow * 8u + c) * 2u);
-                rows[row][c] = ((base_v & mask) + res) & 0xFFFFu;
-            }
-        }
-
-        uint bits0 = IX_BITS[mode][0];
-        uint bits1 = IX_BITS[mode][1];
-        uint rbits0 = 0u;
-        uint rbits1 = 0u;
-        if (ix_ref == 0u) { rbits0 = 0u; rbits1 = 0u; }
-        else if (ix_ref <= i) {
-            uint h = hist_base + ((i - ix_ref) & 255u) * BCP_HIST_SLOT_BYTES;
-            rbits0 = scratch_u8(h + 50u);
-            rbits1 = scratch_u8(h + 51u);
-        } else {
-            uint d = TBL_DICT_BC7_OFF + (ix_ref - i - 1u) * 116u;
-            rbits0 = tbl_u8(d + 50u);
-            rbits1 = tbl_u8(d + 51u);
-        }
-
-        int ix0[16];
-        int ix1[16];
-        for (uint p = 0u; p < 16u; ++p) { ix0[p] = 0; ix1[p] = 0; }
-        for (uint set = 0u; set < 2u; ++set) {
-            uint sb = (set == 0u) ? bits0 : bits1;
-            if (sb == 0u) continue;
-            uint rb = (set == 0u) ? rbits0 : rbits1;
-            for (uint k = 0u; k < 4u; ++k) {
-                uint o = (set == 0u) ? OFF0[k] : OFF1[k];
-                for (uint bb = 0u; bb < 2u; ++bb) {
-                    int n0, n1;
-                    bcp_nibbles(scratch_u8(rec + o + bb), k < 3u, n0, n1);
-                    for (uint h = 0u; h < 2u; ++h) {
-                        uint p = 4u * k + 2u * bb + h;
-                        int rv = 0;
-                        if (ix_ref == 0u) rv = 0;
-                        else if (ix_ref <= i) rv = scratch_i16(hist_base + ((i - ix_ref) & 255u) * BCP_HIST_SLOT_BYTES + 52u + (set * 16u + p) * 2u);
-                        else rv = tbl_i16(TBL_DICT_BC7_OFF + (ix_ref - i - 1u) * 116u + 52u + (set * 16u + p) * 2u);
-                        int val = bcp_add_index(h == 0u ? n0 : n1, sb, rv, rb);
-                        if (set == 0u) ix0[p] = val;
-                        else ix1[p] = val;
+    // BC7 history layout inside `s_bcp_hist[slot]` (29 words = 1:1 mapped to lanes 0..28):
+    //   word 0      (lane 0)     : ctrl | (bits0 << 16) | (bits1 << 24)
+    //   words 1..12 (lanes 1..12): rows[3][8] packed 2 u16 per word (rr=(l-1)/4, col_pair=(l-1)%4)
+    //   words 13..20(lanes 13..20): ix0[16]   packed 2 i16 per word
+    //   words 21..28(lanes 21..28): ix1[16]   packed 2 i16 per word
+    for (uint base_i = 0u; base_i < blocks; base_i += BCP_HISTORY) {
+        uint count = min(BCP_HISTORY, blocks - base_i);
+        // Phase 1 (29 lanes parallel per block, zero local array spills):
+        // All 64 lanes step uniformly so `GroupMemoryBarrierWithGroupSync()` stays deadlock-free.
+        bool ok = true;
+        for (uint k = 0u; k < count; ++k) {
+            uint i = base_i + k;
+            bool bad = false;
+            if (lane < BCP_HIST_WORDS) {
+                uint rec = rec_base + i * 32u;
+                uint4 r0 = g_scratch.Load4(rec);
+                uint4 r1 = g_scratch.Load4(rec + 16u);
+                uint ep_ref, ix_ref;
+                bcp_refs_reg(r0, true, ep_ref, ix_ref);
+                if (ep_ref > i + BCP_DICTIONARY || ix_ref > i + BCP_DICTIONARY) {
+                    bad = true;
+                } else {
+                    uint cidx = ((vec_byte(r0, r1, 31u) & 15u) << 5) | (vec_byte(r0, r1, 30u) & 31u);
+                    uint ctrl_word = g_tables.Load(TBL_CTRL7_OFF + ((cidx & ~1u) * 2u));
+                    uint ctrl = (ctrl_word >> ((cidx & 1u) * 16u)) & 0xFFFFu;
+                    if (ctrl == 0u) {
+                        bad = true;
+                    } else {
+                        uint mode = ctrl & 7u;
+                        uint subsets = (ctrl & 0xFFu) >> 6;
+                        uint bits0 = IX_BITS0[mode];
+                        uint bits1 = IX_BITS1[mode];
+                        uint hslot = (i & 255u) * BCP_HIST_WORDS;
+                        uint out_word = 0u;
+                        if (lane == 0u) {
+                            out_word = (ctrl & 0xFFFFu) | (bits0 << 16) | (bits1 << 24);
+                        } else if (lane <= 12u) {
+                            uint ep_idx = lane - 1u;
+                            uint rr = ep_idx >> 2;
+                            uint cp = ep_idx & 3u;
+                            if (rr < subsets) {
+                                uint pr0, pr1, pr2, pr3;
+                                uint rot = (mode == 4u || mode == 5u) ? ((ctrl >> 3) & 3u) : 0u;
+                                static const uint B0[8] = {4u,6u,5u,7u,5u,7u,7u,5u};
+                                static const uint B3[8] = {0u,0u,0u,0u,6u,8u,7u,5u};
+                                pr0 = B0[mode]; pr1 = pr0; pr2 = pr0; pr3 = B3[mode];
+                                if (rot == 1u) { uint t = pr3; pr3 = pr0; pr0 = t; }
+                                else if (rot == 2u) { uint t = pr3; pr3 = pr1; pr1 = t; }
+                                else if (rot == 3u) { uint t = pr3; pr3 = pr2; pr2 = t; }
+                                else if (bc7_pbits(mode)) { pr0 += 1u; }
+                                uint pr = (cp == 0u) ? pr0 : ((cp == 1u) ? pr1 : ((cp == 2u) ? pr2 : pr3));
+                                if (pr > 0u) {
+                                    bool three = (subsets == 3u);
+                                    uint ep_hist_slot = ((i - ep_ref) & 255u) * BCP_HIST_WORDS;
+                                    uint ep_dict_base = (ep_ref > i) ? (TBL_DICT_BC7_OFF + (ep_ref - i - 1u) * 116u) : 0u;
+                                    uint rctrl = (ep_ref == 0u) ? 0u : ((ep_ref <= i) ? (s_bcp_hist[ep_hist_slot] & 0xFFFFu) : tbl_u16(ep_dict_base));
+                                    uint common = min(subsets, (rctrl & 0xFFu) >> 6);
+                                    uint rrow = (rr < common) ? rr : 0u;
+                                    uint mask = (0xFFFFu << (16u - pr)) & 0xFFFFu;
+                                    uint c0 = cp * 2u;
+                                    uint c1 = c0 + 1u;
+                                    uint v0 = bcp_bc7_stored_byte(r0, r1, three, rr, c0);
+                                    uint v1 = bcp_bc7_stored_byte(r0, r1, three, rr, c1);
+                                    uint res0 = (((v0 >> 1) ^ (0u - (v0 & 1u))) << (16u - pr)) & 0xFFFFu;
+                                    uint res1 = (((v1 >> 1) ^ (0u - (v1 & 1u))) << (16u - pr)) & 0xFFFFu;
+                                    uint bv0 = 0u, bv1 = 0u;
+                                    if (ep_ref != 0u) {
+                                        if (ep_ref <= i) {
+                                            uint hw = s_bcp_hist[ep_hist_slot + 1u + rrow * 4u + cp];
+                                            bv0 = hw & 0xFFFFu;
+                                            bv1 = hw >> 16;
+                                        } else {
+                                            uint db = ep_dict_base + 2u + (rrow * 8u + c0) * 2u;
+                                            bv0 = tbl_u16(db);
+                                            bv1 = tbl_u16(db + 2u);
+                                        }
+                                    }
+                                    uint r_c0 = ((bv0 & mask) + res0) & 0xFFFFu;
+                                    uint r_c1 = ((bv1 & mask) + res1) & 0xFFFFu;
+                                    out_word = r_c0 | (r_c1 << 16);
+                                }
+                            }
+                        } else {
+                            bool is_set1 = (lane >= 21u);
+                            uint sb = is_set1 ? bits1 : bits0;
+                            if (sb > 0u) {
+                                uint m = is_set1 ? (lane - 21u) : (lane - 13u);
+                                uint kk = m >> 1;
+                                uint bb = m & 1u;
+                                uint off = (is_set1 ? OFF1[kk] : OFF0[kk]) + bb;
+                                int n0, n1;
+                                bcp_nibbles(vec_byte(r0, r1, off), kk < 3u, n0, n1);
+                                uint ix_hist_slot = ((i - ix_ref) & 255u) * BCP_HIST_WORDS;
+                                uint ix_dict_base = (ix_ref > i) ? (TBL_DICT_BC7_OFF + (ix_ref - i - 1u) * 116u) : 0u;
+                                uint rb = 0u;
+                                int rv0 = 0, rv1 = 0;
+                                if (ix_ref != 0u) {
+                                    if (ix_ref <= i) {
+                                        uint hw0 = s_bcp_hist[ix_hist_slot];
+                                        rb = is_set1 ? ((hw0 >> 24) & 0xFFu) : ((hw0 >> 16) & 0xFFu);
+                                        uint hw = s_bcp_hist[ix_hist_slot + lane];
+                                        rv0 = (hw & 0x8000u) != 0u ? (int)(hw | 0xFFFF0000u) : (int)(hw & 0xFFFFu);
+                                        uint hhi = hw >> 16;
+                                        rv1 = (hhi & 0x8000u) != 0u ? (int)(hhi | 0xFFFF0000u) : (int)hhi;
+                                    } else {
+                                        rb = tbl_u8(ix_dict_base + (is_set1 ? 51u : 50u));
+                                        uint db = ix_dict_base + (is_set1 ? 84u : 52u) + m * 4u;
+                                        rv0 = tbl_i16(db);
+                                        rv1 = tbl_i16(db + 2u);
+                                    }
+                                }
+                                uint ov0 = (uint)bcp_add_index(n0, sb, rv0, rb) & 0xFFFFu;
+                                uint ov1 = (uint)bcp_add_index(n1, sb, rv1, rb) & 0xFFFFu;
+                                out_word = ov0 | (ov1 << 16);
+                            }
+                        }
+                        s_bcp_hist[hslot + lane] = out_word;
                     }
                 }
             }
+            if (lane == 0u) {
+                s_bcp_err = bad ? 1u : 0u;
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (s_bcp_err != 0u) {
+                ok = false;
+                break;
+            }
         }
+        if (!ok) return false;
 
-        uint hslot = hist_base + (i & 255u) * BCP_HIST_SLOT_BYTES;
-        scratch_store_u16(hslot, ctrl);
-        for (uint rr = 0u; rr < 3u; ++rr) {
-            for (uint cc = 0u; cc < 8u; ++cc) {
-                scratch_store_u16(hslot + 2u + (rr * 8u + cc) * 2u, rows[rr][cc]);
-            }
-        }
-        scratch_store_u8(hslot + 50u, bits0);
-        scratch_store_u8(hslot + 51u, bits1);
-        for (uint p = 0u; p < 16u; ++p) {
-            scratch_store_u16(hslot + 52u + p * 2u, (uint)ix0[p] & 0xFFFFu);
-            scratch_store_u16(hslot + 84u + p * 2u, (uint)ix1[p] & 0xFFFFu);
-        }
+        // Phase 2 (all 64 lanes): parallel 128-bit BC7 bit-pack and coalesced write to `g_dst`.
+        for (uint k = lane; k < count; k += 64u) {
+            uint i = base_i + k;
+            uint hslot = (i & 255u) * BCP_HIST_WORDS;
+            uint hdr = s_bcp_hist[hslot + 0u];
+            uint ctrl = hdr & 0xFFFFu;
+            uint bits0 = (hdr >> 16) & 0xFFu;
+            uint bits1 = (hdr >> 24) & 0xFFu;
+            uint mode = ctrl & 7u;
+            uint subsets = (ctrl & 0xFFu) >> 6;
+            uint prec[4];
+            bc7_precision(ctrl, prec);
 
-        // Pack 128-bit BC7 block
-        uint part = (ctrl >> 8) & ((mode == 0u) ? 15u : 63u);
-        uint rot = (mode == 4u || mode == 5u) ? ((ctrl >> 3) & 3u) : 0u;
-        uint4 w = uint4(0u, 0u, 0u, 0u);
-        uint at = 0u;
-        bits_put(w, at, 1u << mode, mode + 1u);
-        if (mode == 0u) bits_put(w, at, part, 4u);
-        else if (mode == 1u || mode == 2u || mode == 3u || mode == 7u) bits_put(w, at, part, 6u);
-        else if (mode == 4u) { bits_put(w, at, rot, 2u); bits_put(w, at, (ctrl >> 5) & 1u, 1u); }
-        else if (mode == 5u) bits_put(w, at, rot, 2u);
+            uint part = (ctrl >> 8) & ((mode == 0u) ? 15u : 63u);
+            uint rot = (mode == 4u || mode == 5u) ? ((ctrl >> 3) & 3u) : 0u;
+            uint4 w = uint4(0u, 0u, 0u, 0u);
+            uint at = 0u;
+            bits_put(w, at, 1u << mode, mode + 1u);
+            if (mode == 0u) bits_put(w, at, part, 4u);
+            else if (mode == 1u || mode == 2u || mode == 3u || mode == 7u) bits_put(w, at, part, 6u);
+            else if (mode == 4u) { bits_put(w, at, rot, 2u); bits_put(w, at, (ctrl >> 5) & 1u, 1u); }
+            else if (mode == 5u) bits_put(w, at, rot, 2u);
 
-        uint ends = 2u * subsets;
-        uint order[4] = { 0u, 1u, 2u, 3u };
-        if (rot != 0u) {
-            uint tmp = order[3];
-            order[3] = order[rot - 1u];
-            order[rot - 1u] = tmp;
-        }
-        for (uint oi = 0u; oi < 4u; ++oi) {
-            uint ch = order[oi];
-            uint pr = prec[ch];
-            if (pr == 0u) continue;
-            uint drop = (ch == 0u && bc7_pbits(mode)) ? 1u : 0u;
-            for (uint e = 0u; e < ends; ++e) {
-                uint f = rows[e >> 1][2u * ch + (e & 1u)] >> (16u - pr);
-                bits_put(w, at, f >> drop, pr - drop);
+            uint ends = 2u * subsets;
+            uint order[4] = { 0u, 1u, 2u, 3u };
+            if (rot != 0u) {
+                uint tmp = order[3];
+                order[3] = order[rot - 1u];
+                order[rot - 1u] = tmp;
             }
-        }
-        if (mode == 1u) {
-            for (uint row = 0u; row < subsets; ++row) {
-                bits_put(w, at, (rows[row][0] >> (16u - prec[0])) & 1u, 1u);
+            for (uint oi = 0u; oi < 4u; ++oi) {
+                uint ch = order[oi];
+                uint pr = prec[ch];
+                if (pr == 0u) continue;
+                uint drop = (ch == 0u && bc7_pbits(mode)) ? 1u : 0u;
+                for (uint e = 0u; e < ends; ++e) {
+                    uint flat = (e >> 1) * 8u + 2u * ch + (e & 1u);
+                    uint f = hist_read_u16(hslot, 1u, flat) >> (16u - pr);
+                    bits_put(w, at, f >> drop, pr - drop);
+                }
             }
-        } else if (bc7_pbits(mode)) {
-            for (uint e = 0u; e < ends; ++e) {
-                bits_put(w, at, (rows[e >> 1][e & 1u] >> (16u - prec[0])) & 1u, 1u);
+            if (mode == 1u) {
+                for (uint row = 0u; row < subsets; ++row) {
+                    bits_put(w, at, (hist_read_u16(hslot, 1u, row * 8u) >> (16u - prec[0])) & 1u, 1u);
+                }
+            } else if (bc7_pbits(mode)) {
+                for (uint e = 0u; e < ends; ++e) {
+                    uint flat = (e >> 1) * 8u + (e & 1u);
+                    bits_put(w, at, (hist_read_u16(hslot, 1u, flat) >> (16u - prec[0])) & 1u, 1u);
+                }
             }
-        }
-        uint a1 = (subsets == 2u) ? ANCHOR2[part] : ((subsets == 3u) ? ANCHOR3A[part] : 0u);
-        uint a2 = (subsets == 3u) ? ANCHOR3B[part] : 0u;
-        for (uint pass_i = 0u; pass_i < 2u; ++pass_i) {
-            uint set = (mode == 4u) ? (1u - pass_i) : pass_i;
-            if (pass_i == 1u && mode != 4u && mode != 5u) break;
-            uint sb = (set == 0u) ? bits0 : bits1;
-            for (uint p = 0u; p < 16u; ++p) {
-                bool is_anchor = (p == 0u || (subsets >= 2u && p == a1) || (subsets == 3u && p == a2));
-                uint val = (uint)((set == 0u) ? ix0[p] : ix1[p]) & 0xFFFFu;
-                bits_put(w, at, val, sb - (is_anchor ? 1u : 0u));
+            uint a1 = (subsets == 2u) ? ANCHOR2[part] : ((subsets == 3u) ? ANCHOR3A[part] : 0u);
+            uint a2 = (subsets == 3u) ? ANCHOR3B[part] : 0u;
+            for (uint pass_i = 0u; pass_i < 2u; ++pass_i) {
+                uint set = (mode == 4u) ? (1u - pass_i) : pass_i;
+                if (pass_i == 1u && mode != 4u && mode != 5u) break;
+                uint sb = (set == 0u) ? bits0 : bits1;
+                uint hw_off = (set == 0u) ? 13u : 21u;
+                for (uint m = 0u; m < 8u; ++m) {
+                    uint pair = s_bcp_hist[hslot + hw_off + m];
+                    for (uint h = 0u; h < 2u; ++h) {
+                        uint p = 2u * m + h;
+                        bool is_anchor = (p == 0u || (subsets >= 2u && p == a1) || (subsets == 3u && p == a2));
+                        uint val = (h == 0u) ? (pair & 0xFFFFu) : (pair >> 16);
+                        bits_put(w, at, val, sb - (is_anchor ? 1u : 0u));
+                    }
+                }
             }
+            g_dst.Store4(dst_base + i * 16u, w);
         }
-        g_dst.Store4(dst_base + i * 16u, w);
+        GroupMemoryBarrierWithGroupSync();
     }
     return true;
 }
@@ -1257,70 +1423,358 @@ uint decode_xbox_bcpack(DecompJob job, uint lane) {
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint src_pos = 0u;
-    uint pos = 0u;
-    uint done_mask = 0u;
-    uint idle = 0u;
-    uint rec_at = 0u;
     uint max_rounds = (job.src_len + total) * 4u + 1024u;
-    uint round_idx = 0u;
+    if (WaveGetLaneCount() >= 16u) {
+        // Fast path: wave 0 holds all 12/16 rANS lanes + cached model tables in
+        // private registers and uses WaveActiveBallot/WaveReadLaneAt with ZERO
+        // threadgroup barriers and ZERO udiv in the inner symbol loop!
+        if (lane < WaveGetLaneCount()) {
+            bool is_lane = (lane < num_lanes);
+            uint w_width = is_lane ? bcp_lane_width(bc, lane) : 0u;
+            uint w_phase = 0u;
+            bool w_long = false;
+            bool w_reset = false;
+            bool w_need = true;
+            bool w_has_latch = false;
+            uint w_latch = 0u;
+            bool w_has_out = false;
+            uint w_out = 0u;
+            bool w_stalled = false;
+            uint w_x = 0u;
+            uint w_left = 0u;
+            uint w_zeros = 0u;
+            uint w_rem = total;
+            uint rec_even = 0u;
+            uint rec_odd = 0u;
+            // Per-lane scalar-register cache of active rANS model (reloaded only on phase 0).
+            uint st1 = 0u, st2 = 0u, st3 = 0u, st4 = 0u, st5 = 0u, st6 = 0u, st7 = 0u, st8 = 0u;
+            uint fb0 = 0u, fb1 = 0u, fb2 = 0u, fb3 = 0u, fb4 = 0u, fb5 = 0u, fb6 = 0u, fb7 = 0u, fb8 = 0u;
+            uint mg1 = 0u, mg2 = 0u, mg3 = 0u, mg4 = 0u, mg5 = 0u, mg6 = 0u, mg7 = 0u, mg8 = 0u;
 
-    [loop]
-    while (round_idx < max_rounds) {
-        round_idx += 1u;
-        // Stage 1a: all active non-stalled rANS lanes step in parallel.
-        if (lane < num_lanes && s_l_stalled[lane] == 0u) {
-            bcp_lane_step(lane);
-        }
-        GroupMemoryBarrierWithGroupSync();
+            uint active_bit = is_lane ? (1u << lane) : 0u;
+            uint prefix_mask = is_lane ? (active_bit - 1u) : 0u;
+            uint src_pos = 0u;
+            uint win_base = 0u;
+            uint win_end = 0u;
+            uint win_word = 0u;
+            uint pos = 0u;
+            uint done_mask = 0u;
+            uint idle = 0u;
+            uint blk_rec_off = 0u;
+            uint round_idx = 0u;
+            bool w_err = false;
+            bool w_done = false;
 
-        if (s_bcp_err != 0u) {
-            return STATUS_ERROR;
-        }
+            [loop]
+            while (round_idx < max_rounds) {
+                round_idx += 1u;
+                bool did_move = false;
+                bool step_err = false;
 
-        // Stage 1b: deterministic 8-byte/round schedule grant & symbol delivery.
-        if (lane == 0u) {
-            uint taken = 0u;
-            bool moved = false;
-            for (uint j = 0u; j < num_lanes; ++j) {
-                if (s_l_moved[j] != 0u) moved = true;
-                uint bit = 1u << j;
-                bool waiting = (s_l_has_out[j] != 0u) && ((done_mask & bit) != 0u);
-                bool granted = false;
-                if (s_l_need[j] != 0u && !waiting && taken < BCP_ROUND_BYTES && src_pos < job.src_len) {
-                    s_l_latch[j] = load_u8(job.src_offset + src_pos);
-                    s_l_has_latch[j] = 1u;
-                    src_pos += 1u;
-                    taken += 1u;
-                    granted = true;
+                if (is_lane && !w_stalled && w_phase != 5u) {
+                    uint prev_phase = w_phase;
+                    if (prev_phase < 3u) {
+                        if (w_has_latch) {
+                            uint b = w_latch;
+                            w_has_latch = false;
+                            w_need = true;
+                            if (prev_phase == 0u) {
+                                uint grp = w_width - (b >> 6);
+                                uint model = grp * 16u + (b & 15u);
+                                uint sb = TBL_START_OFF + model * 40u;
+                                uint frb = TBL_FREQ_OFF + model * 36u;
+                                uint4 s14 = g_tables.Load4(sb + 4u);
+                                uint4 s58 = g_tables.Load4(sb + 20u);
+                                st1 = s14.x; st2 = s14.y; st3 = s14.z; st4 = s14.w;
+                                st5 = s58.x; st6 = s58.y; st7 = s58.z; st8 = s58.w;
+                                uint4 f03 = g_tables.Load4(frb);
+                                uint4 f47 = g_tables.Load4(frb + 16u);
+                                fb0 = f03.x; fb1 = f03.y; fb2 = f03.z; fb3 = f03.w;
+                                fb4 = f47.x; fb5 = f47.y; fb6 = f47.z; fb7 = f47.w;
+                                fb8 = g_tables.Load(frb + 32u);
+                                mg1 = bcp_magic_u32(fb1); mg2 = bcp_magic_u32(fb2);
+                                mg3 = bcp_magic_u32(fb3); mg4 = bcp_magic_u32(fb4);
+                                mg5 = bcp_magic_u32(fb5); mg6 = bcp_magic_u32(fb6);
+                                mg7 = bcp_magic_u32(fb7); mg8 = bcp_magic_u32(fb8);
+                                w_reset = (b & 0x10u) != 0u;
+                                w_long = (b & 0x20u) != 0u;
+                                w_left = 0u;
+                                w_phase = 1u;
+                            } else if (prev_phase == 1u && w_long) {
+                                w_left = b;
+                                w_phase = 2u;
+                            } else if (prev_phase == 1u) {
+                                w_left = b + 1u;
+                                w_phase = 3u;
+                            } else {
+                                w_left = ((b << 8) | w_left) + 257u;
+                                w_phase = 3u;
+                            }
+                            did_move = (w_phase != prev_phase);
+                        }
+                    } else {
+                        if (prev_phase == 3u && w_x < BCP_LOW && w_has_latch) {
+                            w_has_latch = false;
+                            w_left -= 1u;
+                            w_x = (w_x << 8) | w_latch;
+                        }
+                        if (w_reset && w_left == 0u) {
+                            if (w_x != 0u && w_x < BCP_LOW && w_zeros < 2u) { w_x <<= 8; w_zeros += 1u; }
+                            if (w_x != 0u && w_x < BCP_LOW && w_zeros < 2u) { w_x <<= 8; w_zeros += 1u; }
+                        }
+                        w_need = (prev_phase == 3u && w_left != 0u && !w_has_latch);
+                        uint before = w_x;
+                        if (before > BCP_LOW && w_rem != 0u) {
+                            uint slot = before & 0xFFFFu;
+                            if (slot == 0u) {
+                                step_err = true;
+                            } else {
+                                uint sym = 0u;
+                                uint f = 0u;
+                                uint rem = 0u;
+                                if (slot < st1) {
+                                    f = fb0 - 1u;
+                                    rem = slot - 1u;
+                                } else {
+                                    uint b = 1u;
+                                    uint st = st1;
+                                    uint fb = fb1;
+                                    uint mg = mg1;
+                                    if (slot >= st5) {
+                                        if (slot >= st7) {
+                                            if (slot >= st8) { b = 8u; st = st8; fb = fb8; mg = mg8; }
+                                            else             { b = 7u; st = st7; fb = fb7; mg = mg7; }
+                                        } else {
+                                            if (slot >= st6) { b = 6u; st = st6; fb = fb6; mg = mg6; }
+                                            else             { b = 5u; st = st5; fb = fb5; mg = mg5; }
+                                        }
+                                    } else if (slot >= st3) {
+                                        if (slot >= st4) { b = 4u; st = st4; fb = fb4; mg = mg4; }
+                                        else             { b = 3u; st = st3; fb = fb3; mg = mg3; }
+                                    } else if (slot >= st2) {
+                                        b = 2u; st = st2; fb = fb2; mg = mg2;
+                                    }
+                                    uint off = slot - st;
+                                    uint q = bcp_div_magic(off, fb, mg);
+                                    sym = (1u << (b - 1u)) + q;
+                                    f = fb;
+                                    rem = off - q * fb;
+                                }
+                                w_x = (before >> 16) * f + rem;
+                                w_out = sym;
+                                w_has_out = true;
+                                w_rem -= 1u;
+                            }
+                        }
+                        if (!step_err) {
+                            bool read = (prev_phase == 3u && w_left == 0u);
+                            bool drained = (prev_phase == 4u && before <= BCP_LOW);
+                            uint next_phase = prev_phase;
+                            if ((read || drained) && w_rem == 0u) {
+                                next_phase = 5u;
+                                w_need = false;
+                            } else if (read && before != BCP_LOW) {
+                                next_phase = 4u;
+                            } else if (read || drained) {
+                                if (w_reset && before != BCP_LOW) {
+                                    step_err = true;
+                                } else {
+                                    next_phase = 0u;
+                                    w_zeros = 0u;
+                                    w_need = !w_has_latch;
+                                    if (w_reset) w_x = 0u;
+                                }
+                            }
+                            w_phase = next_phase;
+                            did_move = (next_phase != prev_phase);
+                        }
+                    }
                 }
-                bool stalled = waiting || (s_l_need[j] != 0u && !granted);
-                s_l_stalled[j] = stalled ? 1u : 0u;
-                if (!stalled && s_l_has_out[j] != 0u) {
-                    scratch_store_u8(rec_base + rec_at + j * per, s_l_out[j]);
-                    s_l_has_out[j] = 0u;
-                    done_mask |= bit;
-                    moved = true;
+
+                if ((WaveActiveBallot(step_err).x & full_mask) != 0u) {
+                    w_err = true;
+                    break;
                 }
-            }
-            if (done_mask == full_mask) {
-                pos += 1u;
-                rec_at += ((pos % per) == 0u) ? (rec_stride - per + 1u) : 1u;
-                done_mask = 0u;
-                moved = true;
-            }
-            idle = (taken > 0u || moved) ? 0u : (idle + 1u);
-            if (idle > BCP_IDLE_ROUNDS) {
-                s_bcp_err = 1u;
-            } else {
-                bool all_fin = true;
-                for (uint j = 0u; j < num_lanes; ++j) {
-                    if (s_l_phase[j] != 5u) {
-                        all_fin = false;
+
+                bool waiting = is_lane && w_has_out && ((done_mask & active_bit) != 0u);
+                bool want_byte = is_lane && w_need && !waiting;
+                uint want_mask = WaveActiveBallot(want_byte).x & full_mask;
+                uint slot_idx = countbits(want_mask & prefix_mask);
+                uint rem_src = (src_pos < job.src_len) ? (job.src_len - src_pos) : 0u;
+                uint taken = min(min(countbits(want_mask), BCP_ROUND_BYTES), rem_src);
+                // Coalesced 64-byte wave-resident source window (reloads every ~8 rounds).
+                if (taken > 0u && src_pos + taken > win_end) {
+                    win_base = src_pos & ~3u;
+                    uint load_off = job.src_offset + win_base + lane * 4u;
+                    win_word = (lane < 16u && (win_base + lane * 4u) < job.src_len)
+                        ? g_src.Load(load_off)
+                        : 0u;
+                    win_end = win_base + 64u;
+                }
+                bool granted = want_byte && (slot_idx < taken);
+                uint byte_off = src_pos + slot_idx - win_base;
+                uint word_lane = min(byte_off >> 2, 15u);
+                uint fetched_word = WaveReadLaneAt(win_word, word_lane);
+                if (granted) {
+                    w_latch = (fetched_word >> ((byte_off & 3u) * 8u)) & 0xFFu;
+                    w_has_latch = true;
+                }
+                src_pos += taken;
+                w_stalled = waiting || (want_byte && !granted);
+
+                bool emit = is_lane && !w_stalled && w_has_out;
+                uint emit_mask = WaveActiveBallot(emit).x & full_mask;
+                if (emit) {
+                    if (per == 2u && (pos & 1u) == 0u) rec_even = w_out;
+                    else rec_odd = w_out;
+                    w_has_out = false;
+                }
+                done_mask |= emit_mask;
+                bool block_done = (done_mask == full_mask);
+                if (block_done) {
+                    if (per == 1u) {
+                        uint l1 = min(lane + 1u, num_lanes - 1u);
+                        uint l2 = min(lane + 2u, num_lanes - 1u);
+                        uint l3 = min(lane + 3u, num_lanes - 1u);
+                        uint b0 = rec_odd;
+                        uint b1 = WaveReadLaneAt(rec_odd, l1);
+                        uint b2 = WaveReadLaneAt(rec_odd, l2);
+                        uint b3 = WaveReadLaneAt(rec_odd, l3);
+                        if (is_lane && (lane & 3u) == 0u) {
+                            g_scratch.Store(rec_base + blk_rec_off + lane, b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+                        }
+                        blk_rec_off += 12u;
+                    } else if ((pos & 1u) != 0u) {
+                        uint p0 = rec_even | (rec_odd << 8);
+                        uint l1 = min(lane + 1u, num_lanes - 1u);
+                        uint p1 = WaveReadLaneAt(p0, l1);
+                        if (is_lane && (lane & 1u) == 0u) {
+                            g_scratch.Store(rec_base + blk_rec_off + lane * 2u, p0 | (p1 << 16));
+                        }
+                        blk_rec_off += rec_stride;
+                    }
+                    pos += 1u;
+                    done_mask = 0u;
+                }
+
+                if (taken > 0u || emit_mask != 0u || block_done) {
+                    idle = 0u;
+                } else {
+                    bool any_move = (WaveActiveBallot(did_move).x & full_mask) != 0u;
+                    idle = any_move ? 0u : (idle + 1u);
+                    if (idle > BCP_IDLE_ROUNDS) {
+                        w_err = true;
                         break;
                     }
                 }
-                if (pos >= total && all_fin) {
+                if (pos >= total) {
+                    bool all_fin = (WaveActiveBallot(is_lane && w_phase != 5u).x & full_mask) == 0u;
+                    if (all_fin) {
+                        bool bad_x = is_lane && (w_x != BCP_LOW && w_x != 0x10000u && w_x != 0x100u);
+                        w_err = (WaveActiveBallot(bad_x).x & full_mask) != 0u;
+                        w_done = !w_err;
+                        break;
+                    }
+                }
+            }
+
+            if (lane == 0u) {
+                s_bcp_err = w_err ? 1u : 0u;
+                s_bcp_done = w_done ? 1u : 0u;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (s_bcp_err != 0u || s_bcp_done == 0u) {
+            return STATUS_ERROR;
+        }
+    } else {
+        uint src_pos = 0u;
+        uint pos = 0u;
+        uint done_mask = 0u;
+        uint idle = 0u;
+        uint blk_rec_off = 0u;
+        uint cached_word_addr = 0xFFFFFFFFu;
+        uint cached_word = 0u;
+        uint round_idx = 0u;
+
+        [loop]
+        while (round_idx < max_rounds) {
+            round_idx += 1u;
+            if (lane < num_lanes && s_l_stalled[lane] == 0u) {
+                bcp_lane_step(lane);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (s_bcp_err != 0u) {
+                return STATUS_ERROR;
+            }
+            if (lane == 0u) {
+                uint taken = 0u;
+                bool moved = false;
+                bool all_fin = true;
+                for (uint j = 0u; j < num_lanes; ++j) {
+                    if (s_l_moved[j] != 0u) moved = true;
+                    if (s_l_phase[j] != 5u) all_fin = false;
+                    uint bit = 1u << j;
+                    bool waiting = (s_l_has_out[j] != 0u) && ((done_mask & bit) != 0u);
+                    bool granted = false;
+                    if (s_l_need[j] != 0u && !waiting && taken < BCP_ROUND_BYTES && src_pos < job.src_len) {
+                        uint abs_addr = job.src_offset + src_pos;
+                        uint waddr = abs_addr & ~3u;
+                        if (waddr != cached_word_addr) {
+                            cached_word_addr = waddr;
+                            cached_word = g_src.Load(waddr);
+                        }
+                        s_l_latch[j] = (cached_word >> ((abs_addr & 3u) * 8u)) & 0xFFu;
+                        s_l_has_latch[j] = 1u;
+                        src_pos += 1u;
+                        taken += 1u;
+                        granted = true;
+                    }
+                    bool stalled = waiting || (s_l_need[j] != 0u && !granted);
+                    s_l_stalled[j] = stalled ? 1u : 0u;
+                    if (!stalled && s_l_has_out[j] != 0u) {
+                        if (per == 2u && (pos & 1u) == 0u) {
+                            s_rec_even[j] = s_l_out[j];
+                        } else {
+                            s_rec_odd[j] = s_l_out[j];
+                        }
+                        s_l_has_out[j] = 0u;
+                        done_mask |= bit;
+                        moved = true;
+                    }
+                }
+                if (done_mask == full_mask) {
+                    if (per == 1u) {
+                        uint w0 = s_rec_odd[0] | (s_rec_odd[1] << 8) | (s_rec_odd[2] << 16) | (s_rec_odd[3] << 24);
+                        uint w1 = s_rec_odd[4] | (s_rec_odd[5] << 8) | (s_rec_odd[6] << 16) | (s_rec_odd[7] << 24);
+                        uint w2 = s_rec_odd[8] | (s_rec_odd[9] << 8) | (s_rec_odd[10] << 16) | (s_rec_odd[11] << 24);
+                        g_scratch.Store3(rec_base + blk_rec_off, uint3(w0, w1, w2));
+                        blk_rec_off += 12u;
+                    } else if ((pos & 1u) != 0u) {
+                        uint w0 = s_rec_even[0] | (s_rec_odd[0] << 8) | (s_rec_even[1] << 16) | (s_rec_odd[1] << 24);
+                        uint w1 = s_rec_even[2] | (s_rec_odd[2] << 8) | (s_rec_even[3] << 16) | (s_rec_odd[3] << 24);
+                        uint w2 = s_rec_even[4] | (s_rec_odd[4] << 8) | (s_rec_even[5] << 16) | (s_rec_odd[5] << 24);
+                        uint w3 = s_rec_even[6] | (s_rec_odd[6] << 8) | (s_rec_even[7] << 16) | (s_rec_odd[7] << 24);
+                        uint w4 = s_rec_even[8] | (s_rec_odd[8] << 8) | (s_rec_even[9] << 16) | (s_rec_odd[9] << 24);
+                        uint w5 = s_rec_even[10] | (s_rec_odd[10] << 8) | (s_rec_even[11] << 16) | (s_rec_odd[11] << 24);
+                        g_scratch.Store4(rec_base + blk_rec_off, uint4(w0, w1, w2, w3));
+                        if (num_lanes == 16u) {
+                            uint w6 = s_rec_even[12] | (s_rec_odd[12] << 8) | (s_rec_even[13] << 16) | (s_rec_odd[13] << 24);
+                            uint w7 = s_rec_even[14] | (s_rec_odd[14] << 8) | (s_rec_even[15] << 16) | (s_rec_odd[15] << 24);
+                            g_scratch.Store4(rec_base + blk_rec_off + 16u, uint4(w4, w5, w6, w7));
+                        } else {
+                            g_scratch.Store2(rec_base + blk_rec_off + 16u, uint2(w4, w5));
+                        }
+                        blk_rec_off += rec_stride;
+                    }
+                    pos += 1u;
+                    done_mask = 0u;
+                    moved = true;
+                }
+                idle = (taken > 0u || moved) ? 0u : (idle + 1u);
+                if (idle > BCP_IDLE_ROUNDS) {
+                    s_bcp_err = 1u;
+                } else if (pos >= total && all_fin) {
                     for (uint j = 0u; j < num_lanes; ++j) {
                         uint lx = s_l_x[j];
                         if (lx != BCP_LOW && lx != 0x10000u && lx != 0x100u) {
@@ -1331,30 +1785,31 @@ uint decode_xbox_bcpack(DecompJob job, uint lane) {
                     s_bcp_done = 1u;
                 }
             }
+            GroupMemoryBarrierWithGroupSync();
+            if (s_bcp_err != 0u) {
+                return STATUS_ERROR;
+            }
+            if (s_bcp_done != 0u) {
+                break;
+            }
         }
-        GroupMemoryBarrierWithGroupSync();
-
-        if (s_bcp_err != 0u) {
+        if (s_bcp_done == 0u) {
             return STATUS_ERROR;
         }
-        if (s_bcp_done != 0u) {
-            break;
-        }
-    }
-    if (s_bcp_done == 0u) {
-        return STATUS_ERROR;
     }
 
-    // Stage 2: bit-exact block reconstruction into `g_dst`.
+    // Stage 2: 2-phase bit-exact block reconstruction into `g_dst`:
+    //   Phase 1 (lane 0): sequential ref resolution into groupshared `s_bcp_hist`.
+    //   Phase 2 (64 lanes): parallel reconstruct / bit-pack / coalesced `g_dst` store.
+    bool ok = false;
+    if (bc == 6u) {
+        ok = bcp_decode_bc6(blocks, rec_base, job.dst_offset, lane);
+    } else if (bc == 7u) {
+        ok = bcp_decode_bc7(blocks, rec_base, job.dst_offset, lane);
+    } else {
+        ok = bcp_decode_plain(bc, blocks, rec_base, rec_stride, job.dst_offset, lane);
+    }
     if (lane == 0u) {
-        bool ok = false;
-        if (bc == 6u) {
-            ok = bcp_decode_bc6(blocks, hist_base, rec_base, job.dst_offset);
-        } else if (bc == 7u) {
-            ok = bcp_decode_bc7(blocks, hist_base, rec_base, job.dst_offset);
-        } else {
-            ok = bcp_decode_plain(bc, blocks, hist_base, rec_base, rec_stride, job.dst_offset);
-        }
         s_bcp_err = ok ? 0u : 1u;
     }
     GroupMemoryBarrierWithGroupSync();

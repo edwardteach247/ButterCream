@@ -210,6 +210,7 @@ fn release_valloc_commit(base: usize, release: impl FnOnce() -> bool) -> bool {
     true
 }
 
+#[cfg(test)]
 fn untrack_valloc_commit(base: usize) {
     let mut regions = VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(old) = regions.remove(&base) {
@@ -402,18 +403,23 @@ const MEM_EXTENDED_PARAMETER_ATTRIBUTE_FLAGS_TYPE: u64 = 5;
 const MEM_EXTENDED_PARAMETER_NONPAGED_LARGE: u64 = 0x0000_0008;
 
 static SE_LOCK_MEMORY_GRANTED: AtomicBool = AtomicBool::new(false);
+static SEC_LARGE_PAGES_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static LARGE_PAGE_2MB_ALLOCS: AtomicU64 = AtomicU64::new(0);
 static LARGE_PAGE_2MB_BYTES: AtomicU64 = AtomicU64::new(0);
+static SEC_LARGE_PAGES_OK: AtomicU64 = AtomicU64::new(0);
+static SEC_LARGE_PAGES_FALLBACK: AtomicU64 = AtomicU64::new(0);
 static AWE_LARGE_2MB_ALLOCS: AtomicU64 = AtomicU64::new(0);
 static AWE_LARGE_2MB_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Snapshot of true 2 MiB hardware TLB backing counters across both contiguous
-/// `MEM_LARGE_PAGES` heaps and `AllocateUserPhysicalPages2` AWE chunks.
+/// Snapshot of true 2 MiB hardware TLB backing counters across contiguous
+/// `MEM_LARGE_PAGES` heaps, `SEC_LARGE_PAGES` sections, and AWE chunks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LargePageStats {
     pub se_lock_memory_granted: bool,
     pub large_page_2mb_allocs: u64,
     pub large_page_2mb_mb: u64,
+    pub sec_large_pages_ok: u64,
+    pub sec_large_pages_fallback: u64,
     pub awe_large_2mb_allocs: u64,
     pub awe_large_2mb_mb: u64,
 }
@@ -424,9 +430,95 @@ pub(crate) fn large_page_stats_snapshot() -> LargePageStats {
         se_lock_memory_granted: SE_LOCK_MEMORY_GRANTED.load(Ordering::Acquire),
         large_page_2mb_allocs: LARGE_PAGE_2MB_ALLOCS.load(Ordering::Relaxed),
         large_page_2mb_mb: LARGE_PAGE_2MB_BYTES.load(Ordering::Relaxed) / (MIB as u64),
+        sec_large_pages_ok: SEC_LARGE_PAGES_OK.load(Ordering::Relaxed),
+        sec_large_pages_fallback: SEC_LARGE_PAGES_FALLBACK.load(Ordering::Relaxed),
         awe_large_2mb_allocs: AWE_LARGE_2MB_ALLOCS.load(Ordering::Relaxed),
         awe_large_2mb_mb: AWE_LARGE_2MB_BYTES.load(Ordering::Relaxed) / (MIB as u64),
     }
+}
+
+/// Returns `true` iff a `CreateFileMappingW` request is safe for `SEC_LARGE_PAGES`:
+/// whole 2 MiB-aligned contiguous non-placeholder mapping (`NEVER` 64 KiB
+/// `XMemMapPhysicalPages` slices or placeholders) with `SEC_COMMIT`.
+fn sec_large_pages_eligible(
+    size: usize,
+    kind: u32,
+    is_placeholder: bool,
+    is_64k_slice: bool,
+) -> bool {
+    !is_placeholder
+        && !is_64k_slice
+        && kind & SEC_COMMIT != 0
+        && size >= 2 * MIB
+        && size.is_multiple_of(2 * MIB)
+}
+
+fn try_create_sec_large_pages_raw(size: usize) -> HANDLE {
+    // SAFETY: caller ensures `size` is a non-zero multiple of 2 MiB.
+    unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE | SEC_COMMIT | SEC_LARGE_PAGES,
+            (size as u64 >> 32) as u32,
+            size as u32,
+            std::ptr::null(),
+        )
+    }
+}
+
+/// Creates a pagefile-backed section, opportunistically trying `SEC_LARGE_PAGES`
+/// **only** for whole 2 MiB-aligned non-placeholder contiguous mappings (never
+/// 64 KiB `XMemMapPhysicalPages` slices), with instant fail-closed fallback to
+/// normal 4 KiB pages and `sec_large_pages_ok`/`sec_large_pages_fallback` counters.
+fn create_file_mapping_2mb_safe(
+    size: usize,
+    kind: u32,
+    is_placeholder: bool,
+    is_64k_slice: bool,
+) -> (HANDLE, bool) {
+    let eligible = sec_large_pages_eligible(size, kind, is_placeholder, is_64k_slice);
+    if eligible
+        && large_pages_available()
+        && SEC_LARGE_PAGES_AVAILABLE.load(Ordering::Acquire)
+    {
+        let lp_handle = try_create_sec_large_pages_raw(size);
+        if !lp_handle.is_null() {
+            let ok = SEC_LARGE_PAGES_OK.fetch_add(1, Ordering::Relaxed) + 1;
+            if ok <= 4 || ok.is_power_of_two() {
+                tracing::info!(
+                    size_mb = size / MIB,
+                    sec_large_pages_ok = ok,
+                    sec_large_pages_fallback = SEC_LARGE_PAGES_FALLBACK.load(Ordering::Relaxed),
+                    "xmem: CreateFileMappingW(SEC_LARGE_PAGES) succeeded for 2 MiB contiguous section"
+                );
+            }
+            return (lp_handle, true);
+        }
+        let err = std::io::Error::last_os_error();
+        let fb = SEC_LARGE_PAGES_FALLBACK.fetch_add(1, Ordering::Relaxed) + 1;
+        if fb <= 4 || fb.is_power_of_two() {
+            tracing::info!(
+                size_mb = size / MIB,
+                error = %err,
+                sec_large_pages_ok = SEC_LARGE_PAGES_OK.load(Ordering::Relaxed),
+                sec_large_pages_fallback = fb,
+                "xmem: CreateFileMappingW(SEC_LARGE_PAGES) fell back to normal 4 KiB pages"
+            );
+        }
+    }
+    // SAFETY: plain section creation (`SEC_RESERVE` or `SEC_COMMIT`, never `SEC_LARGE_PAGES`).
+    let handle = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE | kind,
+            (size as u64 >> 32) as u32,
+            size as u32,
+            std::ptr::null(),
+        )
+    };
+    (handle, false)
 }
 
 /// Cached one-time availability probe for `2 MiB MEM_LARGE_PAGES` in `xmem`.
@@ -494,24 +586,21 @@ fn large_pages_available() -> bool {
         unsafe { VirtualFree(probe, 0, MEM_RELEASE) };
 
         // SAFETY: one-time 2 MiB `SEC_LARGE_PAGES` probe section immediately closed below.
-        let sec = unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE | SEC_COMMIT | SEC_LARGE_PAGES,
-                0,
-                (2 * MIB) as u32,
-                std::ptr::null(),
-            )
-        };
+        let sec = try_create_sec_large_pages_raw(2 * MIB);
         let sec_ok = !sec.is_null();
+        SEC_LARGE_PAGES_AVAILABLE.store(sec_ok, Ordering::Release);
         if sec_ok {
+            SEC_LARGE_PAGES_OK.fetch_add(1, Ordering::Relaxed);
             // SAFETY: closes the probe section handle above.
             unsafe { CloseHandle(sec) };
+        } else {
+            SEC_LARGE_PAGES_FALLBACK.fetch_add(1, Ordering::Relaxed);
         }
         tracing::info!(
             mode = ?mode,
             sec_large_pages = sec_ok,
+            sec_large_pages_ok = SEC_LARGE_PAGES_OK.load(Ordering::Relaxed),
+            sec_large_pages_fallback = SEC_LARGE_PAGES_FALLBACK.load(Ordering::Relaxed),
             "xmem: 2 MiB large-page TLB backing active (SeLockMemoryPrivilege=true, LARP_XMEM_LARGE_PAGES=0 disables)"
         );
         true
@@ -2781,17 +2870,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         AWE_RESERVATION_FAILED.store(true, Ordering::Release);
     }
     let make = |chunk_bytes: usize, kind: u32| {
-        // SAFETY: plain section creation.
-        unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE | kind,
-                (chunk_bytes as u64 >> 32) as u32,
-                chunk_bytes as u32,
-                std::ptr::null(),
-            )
-        }
+        // Physical-page sections are mapped in arbitrary 64 KiB slices by
+        // `XMemMapPhysicalPages`, so `is_64k_slice = true` strictly forbids `SEC_LARGE_PAGES`.
+        create_file_mapping_2mb_safe(chunk_bytes, kind, false, true).0
     };
     // Wave B.5 (Wall V2-22): Default `SEC_RESERVE` demand commit for ALL
     // `XMemAllocatePhysicalPages` sections (`LARP_XMEM_COMMIT_WHOLE=1` opts back in).
@@ -5495,6 +5576,22 @@ mod working_set_tests {
         assert!(!is_large_page_eligible(0, 2 * MIB, rw_commit_2m | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, false));
         assert!(!is_large_page_eligible(0, 2 * MIB, rw_commit_2m, PAGE_NOACCESS, false));
         assert!(!is_large_page_eligible(0, 2 * MIB, rw_commit_2m, PAGE_READWRITE | 0x100, false)); // PAGE_GUARD
+
+        // V7-E6c: SEC_LARGE_PAGES strictly permits only whole 2 MiB contiguous non-placeholder SEC_COMMIT mappings.
+        assert!(sec_large_pages_eligible(2 * MIB, SEC_COMMIT, false, false));
+        assert!(sec_large_pages_eligible(8 * MIB, SEC_COMMIT, false, false));
+        assert!(!sec_large_pages_eligible(2 * MIB, SEC_RESERVE, false, false)); // SEC_RESERVE forbidden
+        assert!(!sec_large_pages_eligible(2 * MIB, SEC_COMMIT, true, false)); // placeholder forbidden
+        assert!(!sec_large_pages_eligible(2 * MIB, SEC_COMMIT, false, true)); // 64 KiB slice forbidden
+        assert!(!sec_large_pages_eligible(3 * MIB, SEC_COMMIT, false, false)); // non-2 MiB multiple
+        assert!(!sec_large_pages_eligible(PAGE, SEC_COMMIT, false, false)); // < 2 MiB
+        assert!(!sec_large_pages_eligible(0, SEC_COMMIT, false, false)); // zero size
+        let (sec_h, _used_lp) = create_file_mapping_2mb_safe(2 * MIB, SEC_COMMIT, false, false);
+        assert!(!sec_h.is_null(), "2 MiB safe section must succeed (large page or 4 KiB fallback)");
+        unsafe { CloseHandle(sec_h) };
+        let (slice_h, slice_lp) = create_file_mapping_2mb_safe(2 * MIB, SEC_COMMIT, false, true);
+        assert!(!slice_h.is_null() && !slice_lp, "64 KiB slice must never use SEC_LARGE_PAGES");
+        unsafe { CloseHandle(slice_h) };
 
         // End-to-end allocation with PAGES_2M succeeds cleanly (large pages if held, else 4 KiB fallback).
         let _guard = XMEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
