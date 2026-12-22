@@ -1158,6 +1158,110 @@ impl<'a> ListedShaders<'a> {
     }
 }
 
+/// Resolves a deduplicated set of `(stage, short_hash)` shader references in
+/// ascending `created-shaders.bin` file-offset order across parallel worker
+/// chunks, converting random mmap page faults into sequential streaming reads
+/// and reusing the sidecar `SHADER_FLAG_CULL_PIXEL` bit for pixel shaders.
+pub(crate) fn resolve_shader_idx_parallel(
+    index: &ShaderIndex,
+    bytes: &[u8],
+    requested: &crate::host::FastSet<(&'static str, u64)>,
+) -> crate::host::FastMap<(&'static str, u64), Arc<Shader>> {
+    resolve_shader_idx_parallel_with_backing(index, bytes, requested, shaders_file_path())
+}
+
+fn resolve_shader_idx_parallel_with_backing(
+    index: &ShaderIndex,
+    bytes: &[u8],
+    requested: &crate::host::FastSet<(&'static str, u64)>,
+    backing_path: Option<Arc<Path>>,
+) -> crate::host::FastMap<(&'static str, u64), Arc<Shader>> {
+    let mut resolved = crate::host::FastMap::default();
+    if requested.is_empty() || index.entries.is_empty() || bytes.is_empty() {
+        return resolved;
+    }
+    let mut by_short: crate::host::FastMap<u64, &ShaderIdxEntry> =
+        crate::host::FastMap::with_capacity_and_hasher(index.entries.len(), Default::default());
+    for entry in &index.entries {
+        by_short.insert(entry.short_hash, entry);
+    }
+    let mut jobs: Vec<(&'static str, &ShaderIdxEntry)> = Vec::with_capacity(requested.len());
+    for &(stage, short) in requested {
+        if let Some(&entry) = by_short.get(&short) {
+            let start = entry.offset as usize;
+            if start.checked_add(entry.len as usize).is_some_and(|end| end <= bytes.len()) {
+                jobs.push((stage, entry));
+            }
+        }
+    }
+    if jobs.is_empty() {
+        return resolved;
+    }
+    jobs.sort_unstable_by_key(|&(_, entry)| entry.offset);
+    let max_threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    let n_threads = if jobs.len() < 256 { 1 } else { max_threads.min(jobs.len() / 128).max(1) };
+    resolved.reserve(jobs.len());
+    if n_threads == 1 {
+        for (stage, entry) in jobs {
+            let start = entry.offset as usize;
+            let end = start + entry.len as usize;
+            let container = &bytes[start..end];
+            let backing = backing_path.as_ref().map(|p| (Arc::clone(p), entry.offset));
+            let known_cull = (stage == "pixel").then_some(entry.is_cull_pixel());
+            let shader = super::shader_hashed_backed_with_cull(
+                stage,
+                container,
+                blake3::Hash::from_bytes(entry.full_blake3),
+                backing,
+                known_cull,
+            );
+            // Precompute `rules_hash` while `container` is hot in cache so
+            // `has_blob()` / `entry_scope()` never stall `QUEUE.lock()` later.
+            let _ = shader.rules_hash();
+            resolved.insert((stage, entry.short_hash), shader);
+        }
+        return resolved;
+    }
+    let chunk_size = jobs.len().div_ceil(n_threads);
+    let results: Vec<Vec<((&'static str, u64), Arc<Shader>)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for chunk in jobs.chunks(chunk_size) {
+            let backing_ref = backing_path.as_deref();
+            handles.push(scope.spawn(move || {
+                let backing_arc = backing_ref.map(Arc::from);
+                let mut local = Vec::with_capacity(chunk.len());
+                for &(stage, entry) in chunk {
+                    let start = entry.offset as usize;
+                    let end = start + entry.len as usize;
+                    let container = &bytes[start..end];
+                    let backing = backing_arc.as_ref().map(|p| (Arc::clone(p), entry.offset));
+                    let known_cull = (stage == "pixel").then_some(entry.is_cull_pixel());
+                    let shader = super::shader_hashed_backed_with_cull(
+                        stage,
+                        container,
+                        blake3::Hash::from_bytes(entry.full_blake3),
+                        backing,
+                        known_cull,
+                    );
+                    let _ = shader.rules_hash();
+                    local.push(((stage, entry.short_hash), shader));
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+    for batch in results {
+        for (key, shader) in batch {
+            resolved.insert(key, shader);
+        }
+    }
+    resolved
+}
+
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
@@ -1554,6 +1658,31 @@ mod tests {
         let raw_hash = u64::from_str_radix(&live.hash, 16).unwrap();
         assert!(Arc::ptr_eq(&live, &stored.resolve_hash("pixel", raw_hash).unwrap()));
         assert!(stored.resolve("pixel", "0123456789ABCDEF").is_none());
+    }
+
+    #[test]
+    fn parallel_shader_idx_resolver_preserves_cull_flag_and_shares_live() {
+        let normal = b"synthetic pixel non-cull";
+        let cull = b"\0\x01pass:DepthPyramid_aabbccdd_Wrapped\0";
+        let mut file = SHADERS_TAG.to_vec();
+        file.extend_from_slice(&(cull.len() as u32).to_le_bytes());
+        file.extend_from_slice(cull);
+        file.extend_from_slice(&(normal.len() as u32).to_le_bytes());
+        file.extend_from_slice(normal);
+        let idx = load_or_build_shader_index(&file, None);
+        assert_eq!(idx.entries.len(), 2);
+        assert!(idx.entries[0].is_cull_pixel());
+        assert!(!idx.entries[1].is_cull_pixel());
+        let mut req = crate::host::FastSet::default();
+        // Deliberately insert in reverse file order to exercise offset sorting.
+        req.insert(("pixel", idx.entries[1].short_hash));
+        req.insert(("pixel", idx.entries[0].short_hash));
+        let resolved = resolve_shader_idx_parallel_with_backing(&idx, &file, &req, None);
+        assert_eq!(resolved.len(), 2);
+        assert!(resolved[&("pixel", idx.entries[0].short_hash)].cull);
+        assert!(!resolved[&("pixel", idx.entries[1].short_hash)].cull);
+        let live_normal = super::super::shader("pixel", normal);
+        assert!(Arc::ptr_eq(&live_normal, &resolved[&("pixel", idx.entries[1].short_hash)]));
     }
 
     #[test]

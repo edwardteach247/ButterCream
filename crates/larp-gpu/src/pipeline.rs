@@ -319,6 +319,19 @@ fn shader_hashed_backed(
     full: blake3::Hash,
     backing: Option<(Arc<std::path::Path>, u64)>,
 ) -> Arc<Shader> {
+    shader_hashed_backed_with_cull(stage, bytes, full, backing, None)
+}
+
+/// Like [`shader_hashed_backed`], allowing indexed catalog loaders to supply a
+/// precomputed `cullfirst` classification (e.g. `SHADER_FLAG_CULL_PIXEL` from
+/// `created-shaders.idx`) so pixel containers are not re-scanned on boot.
+fn shader_hashed_backed_with_cull(
+    stage: &'static str,
+    bytes: &[u8],
+    full: blake3::Hash,
+    backing: Option<(Arc<std::path::Path>, u64)>,
+    known_cull: Option<bool>,
+) -> Arc<Shader> {
     let key = *full.as_bytes();
     let mut shaders = shader_shard(&key).lock().unwrap_or_else(|e| e.into_inner());
     shaders
@@ -331,6 +344,7 @@ fn shader_hashed_backed(
             crate::cardzones::note_name(&hash, bytes);
             let composite = crate::postfx::is_composite(stage, &hash);
             let gloss = crate::ambient::gloss::layout(&hash, bytes);
+            let cull = known_cull.unwrap_or_else(|| crate::cullfirst::of_container(stage, bytes));
             Arc::new(Shader {
                 stage,
                 full_hash: key,
@@ -347,7 +361,7 @@ fn shader_hashed_backed(
                 quad_lean_unpacked: OnceLock::new(),
                 legacy_corner: OnceLock::new(),
                 packs_outputs: OnceLock::new(),
-                cull: crate::cullfirst::of_container(stage, bytes),
+                cull,
                 composite,
                 taa2: stage == "compute" && crate::gametaa::is_resolve(bytes),
                 gloss,
