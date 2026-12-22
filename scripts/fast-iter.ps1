@@ -2,7 +2,7 @@
 .SYNOPSIS
     Tier 1 Fast Iteration Runner for ButterCream (~3-4 min per edit).
     Runs targeted crate unit tests, fast non-LTO incremental build (`fast-rel` and/or `diag-fast`),
-    and the full `Tour-Explosion` stress test (`explosion.txt`: Keys + Vice City Z-ROX car-spawn
+    and the full `Tour-Explosion` stress test (`explosion.txt`: Keys + Vice City VIper bench car-spawn
     & explosion chaos + rain/night neon glide + Brickell glide + panorama) on the affected regime
     (+ optional CardTimes diagnostics & visual PNG capture).
     Never runs Fat-LTO or PGO (reserve those for Tier 2 / Tier 3 milestone gates).
@@ -51,11 +51,11 @@ function Sync-FastRuntimeDlls([string]$ProfileName) {
     if (-not (Test-Path -LiteralPath $binDir -PathType Container)) { return }
     if (-not (Test-Path -LiteralPath $seedSrc -PathType Container)) { return }
 
-    foreach ($sub in @("D3D12", "fsr", "zrox")) {
+    foreach ($sub in @("D3D12", "fsr", "viper")) {
         $srcSub = Join-Path $seedSrc $sub
         $dstSub = Join-Path $binDir $sub
         if ($srcSub -and (Test-Path -LiteralPath $srcSub -PathType Container)) {
-            if ($sub -eq "zrox" -or -not (Test-Path -LiteralPath $dstSub)) {
+            if ($sub -eq "viper" -or -not (Test-Path -LiteralPath $dstSub)) {
                 Copy-Item -LiteralPath $srcSub -Destination $dstSub -Recurse -Force
             }
         }

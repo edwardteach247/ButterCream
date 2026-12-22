@@ -40,15 +40,15 @@ pub(crate) const MAX_FRAMES: usize = 40;
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 /// Pre-opened append handle for allocation-free `0xC0000374` reporting (`01-vodka 7fc23cf`).
 static SEH_LOG: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
-/// Tags crash reports with `zrox_mode=off|bench|trainer` for clean bug triage.
-static ZROX_MODE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+/// Tags crash reports with `bench_mode=off|bench` for clean bug triage.
+static BENCH_MODE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
-pub fn set_zrox_mode(mode: &'static str) {
-    let _ = ZROX_MODE.set(mode);
+pub fn set_bench_mode(mode: &'static str) {
+    let _ = BENCH_MODE.set(mode);
 }
 
-fn zrox_mode() -> &'static str {
-    ZROX_MODE.get().copied().unwrap_or("off")
+fn bench_mode() -> &'static str {
+    BENCH_MODE.get().copied().unwrap_or("off")
 }
 
 /// Also appends every unhandled-exception report and panic to `file`, so a
@@ -112,9 +112,9 @@ fn append_to_log(text: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let report = format!(
-        "unix time {now}, process {}, zrox_mode={}\n{text}\n",
+        "unix time {now}, process {}, bench_mode={}\n{text}\n",
         std::process::id(),
-        zrox_mode()
+        bench_mode()
     );
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
     if let Ok(mut f) = opened {
@@ -1629,7 +1629,7 @@ mod heap_report {
     use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
     use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetCurrentThreadStackLimits};
 
-    use super::{MANUAL_MODULES, MAX_FRAMES, SEH_LOG, diagnostic_bytes, diagnostic_read, walk_frames, zrox_mode};
+    use super::{MANUAL_MODULES, MAX_FRAMES, SEH_LOG, bench_mode, diagnostic_bytes, diagnostic_read, walk_frames};
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -1863,9 +1863,9 @@ mod heap_report {
             .map_or(0, |d| d.as_secs());
         let _ = write!(
             line,
-            "unix time {now}, process {}, zrox_mode={}",
+            "unix time {now}, process {}, bench_mode={}",
             std::process::id(),
-            zrox_mode()
+            bench_mode()
         );
         write_all(log, line.finish());
         write_core(log, record, context, low, high);
@@ -2204,7 +2204,7 @@ mod w11_crash_tests {
             assert!(lower.contains("\n  stack rsp+0x00: 0x"), "{report}");
         }
         assert!(file.starts_with("unix time "), "{file}");
-        assert!(file.lines().next().unwrap().contains("zrox_mode=off"), "{file}");
+        assert!(file.lines().next().unwrap().contains("bench_mode=off"), "{file}");
         assert!(file.find("\n  stack rsp+0xe0:").unwrap() < file.find("\n  #0 ").unwrap(), "{file}");
     }
 

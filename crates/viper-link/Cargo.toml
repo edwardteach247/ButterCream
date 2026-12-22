@@ -1,0 +1,13 @@
+[package]
+name = "viper-link"
+description = "In-process .viper section linker for ButterCream (built on VIper Framework v0.3.12, GPL-3.0-or-later; PE parser derived from KLVS and Z-ROX)."
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+viper-layout = { path = "../../third-party/viper/crates/viper-layout" }
+
+[lints]
+workspace = true

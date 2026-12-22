@@ -72,7 +72,7 @@ pub mod zeroloops;
 
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
-    set_zrox_mode,
+    set_bench_mode,
 };
 pub use fixup_miss::report_fixup_misses;
 pub use parachute_guard::enable_parachute_guard;

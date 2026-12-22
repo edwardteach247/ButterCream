@@ -553,7 +553,7 @@ pub static STATS: RecompStats = RecompStats {
 ///
 /// # Safety
 /// Must be called after `joinwake::install`, `pieces::install`, `heap_events`,
-/// and `zrox_load::install`, and before `spawn_main` starts any title thread.
+/// and `viper_load::install`, and before `spawn_main` starts any title thread.
 #[cfg(windows)]
 pub unsafe fn apply_asked(
     base: usize,

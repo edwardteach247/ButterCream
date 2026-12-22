@@ -313,7 +313,7 @@ def analyze_tour_v1(
         "min_gameplay_draws": 100,
         "excluded_fade_frames": total_excluded_fade,
         "occluded_count": occluded_count,
-        "attribution": phases.get("attribution", "KLVS and Z-ROX"),
+        "attribution": phases.get("attribution", "VIper Framework v0.3.12; KLVS and Z-ROX"),
         "run_name": run_dir.name,
         "cycle": phases.get("cycle"),
         "label": phases.get("label"),
@@ -392,7 +392,7 @@ def analyze_tour_v1(
     lines = [
         f"# ButterCream Deterministic Tour Report (`tour-v1`): `{run_dir.name}`",
         "",
-        f"- **Director:** `zrox_bench.dll` (built on **KLVS and Z-ROX**, GPL-3.0-or-later) | **Hook Overhead:** mean `{summary['hook_mean_us']} us`, max `{summary['hook_max_us']} us`",
+        f"- **Director:** `viper_bench.dll` (built on **VIper Framework v0.3.12**, GPL-3.0-or-later; retains **KLVS and Z-ROX** attributions) | **Hook Overhead:** mean `{summary['hook_mean_us']} us`, max `{summary['hook_max_us']} us`",
         f"- **Cycle / Label:** `{summary['cycle']}` / `{summary['label']}` (`{summary['git_head']}`)",
         f"- **Tour / Profile / Mode:** `{summary['preset']}` / `{summary['profile']}` / `{summary['mode']}`",
         f"- **World Entered:** `{summary['world_entered_s']}s` | **Exit Code:** `{summary['exit_code']}` | **Errors:** `{summary['error_count']}`",

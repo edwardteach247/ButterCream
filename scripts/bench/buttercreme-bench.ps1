@@ -59,7 +59,7 @@ if (-not (Test-Path -LiteralPath $exePath)) { throw "Missing $exePath. Build fir
 if ($Profile -in @("fast-rel", "diag-fast", "diag")) {
     $seedSrc = Join-Path $repoRoot "target\release"
     if (Test-Path -LiteralPath $seedSrc -PathType Container) {
-        foreach ($sub in @("D3D12", "fsr", "zrox")) {
+        foreach ($sub in @("D3D12", "fsr", "viper")) {
             $srcSub = Join-Path $seedSrc $sub
             $dstSub = Join-Path $binDir $sub
             if ((Test-Path -LiteralPath $srcSub -PathType Container) -and -not (Test-Path -LiteralPath $dstSub)) {
@@ -418,7 +418,7 @@ try {
 
     $worldEnteredS = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
     if ($tourMode) {
-        Write-Host ("[buttercream-bench] World entered at {0}s (draws={1}, fps={2:F1})! Handing off to zrox_bench tour ({3})..." -f $worldEnteredS, $script:logState.LatestDraws, $script:logState.LatestFps, (Split-Path $tourPath -Leaf))
+        Write-Host ("[buttercream-bench] World entered at {0}s (draws={1}, fps={2:F1})! Handing off to viper_bench tour ({3})..." -f $worldEnteredS, $script:logState.LatestDraws, $script:logState.LatestFps, (Split-Path $tourPath -Leaf))
         $tourDeadline = $sw.Elapsed.TotalSeconds + 900
         $nextTourLog = $sw.Elapsed.TotalSeconds + 15
         while (-not $proc.HasExited -and $sw.Elapsed.TotalSeconds -lt $tourDeadline) {

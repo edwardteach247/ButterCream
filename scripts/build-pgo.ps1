@@ -6,7 +6,7 @@
     so cross-crate inlining and CFG hashes stay closely aligned with Stage 2 while keeping Stage 1
     parallel and fast, and `bench_ipc` explicitly flushes `__llvm_profile_write_file()` before
     `std::process::exit(0)` on Windows. Training runs execute `tour-explosion maxfps144`, `tour-explosion 1440p`,
-    and `tour-explosion infgpu` (CPU-bound hot paths + full multi-biome city tour + Z-ROX vehicle-spawn &
+    and `tour-explosion infgpu` (CPU-bound hot paths + full multi-biome city tour + viper_bench vehicle-spawn &
     explosion chaos) against an isolated `LARP_CACHE_DIR`. `llvm-profdata merge` combines all `.profraw` files
     into `merged.profdata`. Stage 2 compiles the final PGO + `x86-64-v3` release binary (default `lto="thin"`,
     `codegen-units=16`, `-HotCallsiteThreshold 0` — proven V6 uProf `inst_access` winner: `-7.94 MB` exe,
