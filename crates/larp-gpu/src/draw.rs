@@ -5229,6 +5229,7 @@ const DIRECT_HANDLE_SETS: usize = DIRECT_HANDLE_SLOTS / 2;
 const DIRECT_HANDLE_GEN_LIMIT: u32 = 1u32 << 31;
 
 impl DirectMemo {
+    #[inline]
     fn get(&mut self, list: (u64, u64), key: (u64, u32, u32)) -> Option<Option<u64>> {
         if self.list != list || self.generation == 0 {
             self.list = list;
@@ -5237,7 +5238,13 @@ impl DirectMemo {
         let set = Self::set(key);
         let want = self.generation << 1;
         let ways = &mut self.slots.get_mut(set)?.0;
-        let s = ways.iter_mut().find(|s| s.tag & !1 == want && s.key == key)?;
+        let s = if (ways[0].tag & !1) == want && ways[0].key == key {
+            &mut ways[0]
+        } else if (ways[1].tag & !1) == want && ways[1].key == key {
+            &mut ways[1]
+        } else {
+            return None;
+        };
         if s.tag & 1 == 0 {
             s.tag |= 1;
         }
@@ -5337,20 +5344,35 @@ impl DirectMemo {
         let set = Self::handle_set(slot_va, end_flags);
         let generation = self.handle_gen;
         let ways = &mut self.handle_slots[set].0;
-        let cold = |s: &DirectHandleSlot| (s.tag >> 1) != generation || s.tag & 1 == 0;
-        if cold(&ways[1]) {
-            ways[1] = ways[0];
-        } else if !cold(&ways[0]) {
-            ways.iter_mut().for_each(|s| s.tag &= !1);
-            ways[1] = ways[0];
-        }
-        ways[0] = DirectHandleSlot {
+        let new_slot = DirectHandleSlot {
             slot_va,
             end_flags,
             tag: generation << 1,
             rec_key,
             answer: gpu.unwrap_or(DirectSlot::NONE),
         };
+        if (ways[0].tag >> 1) == generation
+            && ways[0].slot_va == slot_va
+            && ways[0].end_flags == end_flags
+        {
+            ways[0] = new_slot;
+            return;
+        }
+        if (ways[1].tag >> 1) == generation
+            && ways[1].slot_va == slot_va
+            && ways[1].end_flags == end_flags
+        {
+            ways[1] = ways[0];
+            ways[0] = new_slot;
+            return;
+        }
+        let cold0 = (ways[0].tag >> 1) != generation || (ways[0].tag & 1) == 0;
+        let cold1 = (ways[1].tag >> 1) != generation || (ways[1].tag & 1) == 0;
+        if !cold0 && !cold1 {
+            ways[0].tag &= !1;
+        }
+        ways[1] = ways[0];
+        ways[0] = new_slot;
     }
 
     fn forget(&mut self) {
@@ -8993,14 +9015,254 @@ fn zero_u64_inline(slice: &mut [u64]) {
     let p = slice.as_mut_ptr();
     // SAFETY: `p` is valid for `n` `u64`s.
     unsafe {
-        if n <= 4 {
+        if n <= 8 {
             if n >= 1 { p.write(0); }
             if n >= 2 { p.add(1).write(0); }
             if n >= 3 { p.add(2).write(0); }
-            if n == 4 { p.add(3).write(0); }
+            if n >= 4 { p.add(3).write(0); }
+            if n >= 5 { p.add(4).write(0); }
+            if n >= 6 { p.add(5).write(0); }
+            if n >= 7 { p.add(6).write(0); }
+            if n == 8 { p.add(7).write(0); }
         } else {
             std::ptr::write_bytes(p, 0, n);
         }
+    }
+}
+
+/// Ascending non-overlapping inline copy for `u16` spans (`n <= 128` = `<= 256 B`),
+/// avoiding CRT `memcpy` / `MoveSmall4` calls on small descriptor `at` tables.
+///
+/// # Safety
+/// `src` and `dst` must be valid for `n` `u16` elements and must not overlap.
+#[allow(unused_mut)]
+#[inline(always)]
+unsafe fn copy_u16_seq_inline(mut src: *const u16, mut dst: *mut u16, n: usize) {
+    // SAFETY: caller guarantees valid non-overlapping `n`-element ranges.
+    unsafe {
+        if n > 128 {
+            std::ptr::copy_nonoverlapping(src, dst, n);
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::*;
+            let mut rem = n;
+            while rem >= 32 {
+                let a = _mm256_loadu_si256(src.cast());
+                let b = _mm256_loadu_si256(src.add(16).cast());
+                _mm256_storeu_si256(dst.cast(), a);
+                _mm256_storeu_si256(dst.add(16).cast(), b);
+                src = src.add(32);
+                dst = dst.add(32);
+                rem -= 32;
+            }
+            if (rem & 16) != 0 {
+                _mm256_storeu_si256(dst.cast(), _mm256_loadu_si256(src.cast()));
+                src = src.add(16);
+                dst = dst.add(16);
+            }
+            if (rem & 8) != 0 {
+                _mm_storeu_si128(dst.cast(), _mm_loadu_si128(src.cast()));
+                src = src.add(8);
+                dst = dst.add(8);
+            }
+            if (rem & 4) != 0 {
+                dst.cast::<u64>().write_unaligned(src.cast::<u64>().read_unaligned());
+                src = src.add(4);
+                dst = dst.add(4);
+            }
+            if (rem & 2) != 0 {
+                dst.cast::<u32>().write_unaligned(src.cast::<u32>().read_unaligned());
+                src = src.add(2);
+                dst = dst.add(2);
+            }
+            if (rem & 1) != 0 {
+                dst.write(src.read());
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            let mut i = 0;
+            while i + 4 <= n {
+                dst.add(i).cast::<u64>().write_unaligned(src.add(i).cast::<u64>().read_unaligned());
+                i += 4;
+            }
+            while i < n {
+                dst.add(i).write(src.add(i).read());
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Ascending inline copy of 32-byte raw descriptor records (`n <= 32` = `<= 1 KiB`),
+/// avoiding CRT `memcpy` / `MoveSmall4` / `Mov0YmmBlocks` calls on `table_reuse` hits.
+///
+/// # Safety
+/// `src` and `dst` must be valid for `n` elements and non-overlapping; `dst` is 32-byte aligned.
+#[inline(always)]
+unsafe fn copy_raw_records_inline(src: *const [u64; 4], dst: *mut RawRecord, n: usize) {
+    const { assert!(std::mem::size_of::<RawRecord>() == std::mem::size_of::<[u64; 4]>()) };
+    // SAFETY: caller guarantees valid non-overlapping `n`-element ranges; `RawRecord` is align(32), size 32.
+    unsafe {
+        if n > 32 {
+            std::ptr::copy_nonoverlapping(
+                src.cast::<u8>(),
+                dst.cast::<u8>(),
+                n * std::mem::size_of::<RawRecord>(),
+            );
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::*;
+            let mut i = 0usize;
+            while i < n {
+                let v = _mm256_loadu_si256(src.add(i).cast());
+                _mm256_store_si256(dst.add(i).cast(), v);
+                i += 1;
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            let mut i = 0usize;
+            while i < n {
+                std::ptr::addr_of_mut!((*dst.add(i)).0).write(src.add(i).read());
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Ascending inline zero-fill for small byte ranges (`n <= 256`), avoiding CRT
+/// `memset` / `SetSmall8` calls on `direct_place` padded scratch buffers.
+///
+/// # Safety
+/// `dst` must be valid for `n` writable bytes.
+#[allow(unused_mut)]
+#[inline(always)]
+unsafe fn zero_bytes_inline(mut dst: *mut u8, n: usize) {
+    // SAFETY: caller guarantees `dst` is valid for `n` bytes.
+    unsafe {
+        if n > 256 {
+            std::ptr::write_bytes(dst, 0, n);
+            return;
+        }
+        let mut rem = n;
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::*;
+            let z = _mm256_setzero_si256();
+            while rem >= 32 {
+                _mm256_storeu_si256(dst.cast(), z);
+                dst = dst.add(32);
+                rem -= 32;
+            }
+            if (rem & 16) != 0 {
+                _mm_storeu_si128(dst.cast(), _mm_setzero_si128());
+                dst = dst.add(16);
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            while rem >= 16 {
+                dst.cast::<u64>().write_unaligned(0);
+                dst.cast::<u64>().add(1).write_unaligned(0);
+                dst = dst.add(16);
+                rem -= 16;
+            }
+        }
+        if (rem & 8) != 0 {
+            dst.cast::<u64>().write_unaligned(0);
+            dst = dst.add(8);
+        }
+        if (rem & 4) != 0 {
+            dst.cast::<u32>().write_unaligned(0);
+            dst = dst.add(4);
+        }
+        if (rem & 2) != 0 {
+            dst.cast::<u16>().write_unaligned(0);
+            dst = dst.add(2);
+        }
+        if (rem & 1) != 0 {
+            dst.write(0);
+        }
+    }
+}
+
+#[inline(always)]
+fn replace_copy_u32_inline(dst: &mut Vec<u32>, src: &[u32]) {
+    let n = src.len();
+    dst.clear();
+    if dst.capacity() < n {
+        dst.reserve(n);
+    }
+    // SAFETY: `dst` has capacity >= `n`, `src` does not alias `dst`, `u32` is `Copy`.
+    unsafe {
+        copy_u32_seq_inline(src.as_ptr(), dst.as_mut_ptr(), n);
+        dst.set_len(n);
+    }
+}
+
+#[inline(always)]
+fn replace_copy_u16_inline(dst: &mut Vec<u16>, src: &[u16]) {
+    let n = src.len();
+    dst.clear();
+    if dst.capacity() < n {
+        dst.reserve(n);
+    }
+    // SAFETY: `dst` has capacity >= `n`, `src` does not alias `dst`, `u16` is `Copy`.
+    unsafe {
+        copy_u16_seq_inline(src.as_ptr(), dst.as_mut_ptr(), n);
+        dst.set_len(n);
+    }
+}
+
+#[inline(always)]
+fn replace_zero_u64_inline(dst: &mut Vec<u64>, n: usize) {
+    dst.clear();
+    if dst.capacity() < n {
+        dst.reserve(n);
+    }
+    // SAFETY: `dst` has capacity >= `n` and `0` is a valid `u64`.
+    unsafe {
+        zero_u64_inline(std::slice::from_raw_parts_mut(dst.as_mut_ptr(), n));
+        dst.set_len(n);
+    }
+}
+
+#[inline(always)]
+fn grow_zero_u16_inline(dst: &mut Vec<u16>, n: usize) {
+    let old = dst.len();
+    if old >= n {
+        return;
+    }
+    let add = n - old;
+    if dst.capacity() < n {
+        dst.reserve(add);
+    }
+    // SAFETY: `dst` has capacity >= `n` and `0` is a valid `u16`.
+    unsafe {
+        zero_u16_inline(dst.as_mut_ptr().add(old), add);
+        dst.set_len(n);
+    }
+}
+
+#[inline(always)]
+fn grow_fill_u32_inline(dst: &mut Vec<u32>, n: usize, val: u32) {
+    let old = dst.len();
+    if old >= n {
+        return;
+    }
+    let add = n - old;
+    if dst.capacity() < n {
+        dst.reserve(add);
+    }
+    // SAFETY: `dst` has capacity >= `n` and `u32` is `Copy`.
+    unsafe {
+        fill_u32_inline(std::slice::from_raw_parts_mut(dst.as_mut_ptr().add(old), add), val);
+        dst.set_len(n);
     }
 }
 
@@ -12560,8 +12822,9 @@ impl State {
             0 => return None,
             h => crate::descriptor::heap(h as This),
         };
-        heap.index(table)?;
-        if d.entry >= entries_in(heap, table) {
+        let (heap_start, _heap_shift, heap_span) = heap.bounds()?;
+        let at = table.wrapping_sub(heap_start);
+        if at >= heap_span || u64::from(d.entry) * 32 >= heap_span - at {
             return None;
         }
         let slot_va = table + u64::from(d.entry) * 32;
@@ -12602,14 +12865,19 @@ impl State {
             self.direct.put_handle(slot_va, end_flags, rec_i, rec_gen, gpu);
             return gpu;
         }
-        let at = table_constants(list, host, &mut self.memo, &mut self.fed_held_list, address, size);
-        let mut keep = !matches!(at, Some(Constants::Owned(..)));
-        let gpu = at
-            .and_then(|at| self.direct_place(list, d, at, address, size, cbv))
-            .map(|(gpu, snapshot)| {
+        let Some(at) =
+            table_constants(list, host, &mut self.memo, &mut self.fed_held_list, address, size)
+        else {
+            return None;
+        };
+        let mut keep = !matches!(at, Constants::Owned(..));
+        let gpu = match self.direct_place(list, d, at, address, size, cbv) {
+            Some((gpu, snapshot)) => {
                 keep &= !snapshot;
-                gpu
-            });
+                Some(gpu)
+            }
+            None => None,
+        };
         if keep {
             let store_key = if gpu.is_some() { key } else { (address, size, end_flags) };
             self.direct.put(store_key, gpu);
@@ -12695,7 +12963,7 @@ impl State {
                 if copy < alloc {
                     // SAFETY: `alloc` bytes of list scratch memory held until list reset;
                     // `0..copy` is filled from committed `heapfeed` memory at list close.
-                    unsafe { std::ptr::write_bytes(to.add(copy as usize), 0, (alloc - copy) as usize) };
+                    unsafe { zero_bytes_inline(to.add(copy as usize), (alloc - copy) as usize) };
                 }
                 list.defer_heap_fill(to, address as *const u8, copy as usize);
                 Some((gpu, false))
@@ -12703,7 +12971,7 @@ impl State {
             DirectPlan::Padded { copy, on_card: false } => {
                 let (gpu, to) = list.scratch(alloc)?;
                 // SAFETY: `alloc` bytes of list scratch memory held until list reset.
-                unsafe { std::ptr::write_bytes(to, 0, alloc as usize) };
+                unsafe { zero_bytes_inline(to, alloc as usize) };
                 list.defer_fill(to, address as *const u8, copy as usize, crate::host::StepFrom::FillTable);
                 Some((gpu, false))
             }
@@ -17354,9 +17622,20 @@ impl State {
             });
             let n = *inline_len;
             if n != 0 {
-                // SAFETY: `inline_buf[..n]` was initialized before incrementing `*inline_len`.
-                let src = unsafe { std::slice::from_raw_parts(inline_buf.as_ptr().cast::<Placed>(), n) };
-                ls.starts.extend_from_slice(src);
+                // SAFETY: `inline_buf[..n]` was initialized before incrementing `*inline_len`
+                // and `n <= INLINE_STARTS_MAX`.
+                let src = inline_buf.as_ptr().cast::<Placed>();
+                let old = ls.starts.len();
+                if ls.starts.capacity() < old + n {
+                    ls.starts.reserve(n);
+                }
+                unsafe {
+                    let dst = ls.starts.as_mut_ptr().add(old);
+                    for i in 0..n {
+                        dst.add(i).write(src.add(i).read());
+                    }
+                    ls.starts.set_len(old + n);
+                }
                 *inline_len = 0;
             }
             ls
@@ -17469,29 +17748,13 @@ impl State {
             let part = self.part;
             let scratch_lists = &mut self.scratch.lists;
             let scratch_made = &mut self.scratch.made;
+            let (heap_start, heap_shift, heap_span) = heap.bounds().unwrap_or((0, 0, 0));
             while tp_idx < tables.len() {
                 let table_plan = &tables[tp_idx];
                 if let Some(next_tp) = tables.get(tp_idx + 1) {
                     prefetch_t0(next_tp as *const crate::pipeline::host::TablePlan);
                     if let Some(ns) = table_slots.get(usize::from(next_tp.slot)) {
                         prefetch_t0(ns as *const SlotTable);
-                        if ns.state_gen == slot_gen {
-                            let bp = match ns.described {
-                                Described::Transient(_) => Some((&*ns.built as *const Built).cast::<u8>()),
-                                Described::Persistent(i) => {
-                                    persistent.get(i).map(|pb| (pb as *const Built).cast::<u8>())
-                                }
-                                Described::None => None,
-                            };
-                            if let Some(bp) = bp {
-                                prefetch_t0(bp);
-                                // SAFETY: `Built` is >= 192 bytes (CL0..CL2); `prefetcht0` never faults.
-                                unsafe {
-                                    prefetch_t0(bp.add(64));
-                                    prefetch_t0(bp.add(128));
-                                }
-                            }
-                        }
                     }
                 }
                 let slot = table_plan.slot;
@@ -17499,20 +17762,22 @@ impl State {
                     tp_idx += 1;
                     continue;
                 };
-                let Some(first) = heap.index(table) else {
+                let at_byte = table.wrapping_sub(heap_start);
+                if at_byte >= heap_span {
                     break;
-                };
+                }
+                let first = (at_byte >> heap_shift) as u32;
                 let Some(slot_entry) = table_slots
                     .get(usize::from(slot))
                     .filter(|s| s.state_gen == slot_gen && s.table == table)
                 else {
                     break;
                 };
-                let (at, b) = match slot_entry.described {
-                    Described::Transient(_) => (At::Slot(slot), &*slot_entry.built),
+                let (at, b, writes) = match slot_entry.described {
+                    Described::Transient(_) => (At::Slot(slot), &*slot_entry.built, 0),
                     Described::Persistent(i) => {
                         let Some(b) = persistent.get(i) else { break };
-                        (At::Persistent(i), b)
+                        (At::Persistent(i), b, crate::tablefill::writes(i))
                     }
                     Described::None => break,
                 };
@@ -17521,14 +17786,15 @@ impl State {
                     && b.list == list_id
                     && b.live == live_serial
                     && b.heap == heap_key
+                    && b.writes == writes
+                    && b.owed == 0
+                    && !b.has_packed_shift
+                    && !b.has_bytes
                     && (!pack_t252 || !b.has_dynamic_slots || b.shift_epoch == now_shift_epoch)
                     && !b.moved_stale(now.moved)
                     && ((b.lasts_mask & LASTS_MASK_COUNTS) == 0
                         || (b.counts.buffers == now.buffers && b.counts.textures == now.textures))
                     && ((b.lasts_mask & LASTS_MASK_OPENING) == 0 || b.counts.objects == now.objects)
-                    && b.owed == 0
-                    && !b.has_packed_shift
-                    && !b.has_bytes
                     && table_plan.half_dwords.is_empty()
                     && table_plan.indexed.is_empty()
                     && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST)
@@ -17540,13 +17806,6 @@ impl State {
                             && (b.mirror_epoch == mirror_epoch
                                 || mirror_range_fresh_at(dirty_ring, first, b.mirror_first, b.mirror_count, b.mirror_epoch, mirror_epoch)))))
                 {
-                    break;
-                }
-                let writes = match slot_entry.described {
-                    Described::Persistent(i) => crate::tablefill::writes(i),
-                    _ => 0,
-                };
-                if b.writes != writes {
                     break;
                 }
                 tablefill_add(crate::tablefill::N::Found, 1);
@@ -17582,15 +17841,6 @@ impl State {
                 prefetch_t0(next_tp as *const crate::pipeline::host::TablePlan);
                 if let Some(ns) = self.table_slots[c].get(usize::from(next_tp.slot)) {
                     prefetch_t0(ns as *const SlotTable);
-                    if ns.state_gen == slot_gen && matches!(ns.described, Described::Transient(_)) {
-                        let bp = (&*ns.built as *const Built).cast::<u8>();
-                        prefetch_t0(bp);
-                        // SAFETY: `Built` is >= 192 bytes (CL0..CL2); `prefetcht0` never faults.
-                        unsafe {
-                            prefetch_t0(bp.add(64));
-                            prefetch_t0(bp.add(128));
-                        }
-                    }
                 }
             }
             let slot = table_plan.slot;
@@ -18219,7 +18469,7 @@ impl State {
             // (`read_k`) and that remain `owed` need `built.found` suppression below.
             if read_k {
                 if target.found.is_empty() {
-                    target.found.resize(s.owing_words, 0);
+                    replace_zero_u64_inline(&mut target.found, s.owing_words);
                 }
                 target.found[w] |= 1 << (k % 64);
             }
@@ -18249,7 +18499,6 @@ impl State {
     ) -> Option<bool> {
         use crate::tablefill::{self, N};
         let _ = req.first;
-        built.clean_active_slots();
         built.slot_chunk = 0;
         built.slot_mask = 0;
         built.stage_domains = 0;
@@ -18297,23 +18546,21 @@ impl State {
             if let Some(kept) = cache.find(key, req.layout, count, reads_mask, &built.entries, ring_quad_now) {
                 let (words, at_slots, entries, records) = cache.slices(kept);
                 let wl = words.len();
-                built.words.clear();
-                built.words.extend_from_slice(words);
-                built.at.clear();
-                built.at.extend_from_slice(at_slots);
-                built.entries.clear();
-                built.entries.extend_from_slice(entries);
+                replace_copy_u32_inline(&mut built.words, words);
+                replace_copy_u16_inline(&mut built.at, at_slots);
+                replace_copy_u32_inline(&mut built.entries, entries);
                 built.records.clear();
-                built.records.reserve(records.len());
+                if built.records.capacity() < records.len() {
+                    built.records.reserve(records.len());
+                }
                 // SAFETY: `RawRecord([u64; 4])` is `#[repr(C, align(32))]` with size 32 ==
                 // `size_of::<[u64; 4]>()`, no padding, and no `Drop`. `reserve()` guarantees
                 // capacity for `records.len()` elements and `records` does not alias `built.records`.
                 unsafe {
-                    const { assert!(std::mem::size_of::<RawRecord>() == std::mem::size_of::<[u64; 4]>()) };
-                    std::ptr::copy_nonoverlapping(
-                        records.as_ptr().cast::<u8>(),
-                        built.records.as_mut_ptr().cast::<u8>(),
-                        records.len() * std::mem::size_of::<RawRecord>(),
+                    copy_raw_records_inline(
+                        records.as_ptr(),
+                        built.records.as_mut_ptr(),
+                        records.len(),
                     );
                     built.records.set_len(records.len());
                 }
@@ -18323,8 +18570,7 @@ impl State {
                 built.dirty_word_len = 0;
                 let owing_words = wl.div_ceil(64);
                 if built.owing.len() != owing_words {
-                    built.owing.clear();
-                    built.owing.resize(owing_words, 0);
+                    replace_zero_u64_inline(&mut built.owing, owing_words);
                 } else if built.owed > 0 {
                     let hi = built.owing_hi.min(owing_words);
                     let lo = built.owing_lo.min(hi);
@@ -18355,16 +18601,17 @@ impl State {
         } else {
             None
         };
+        built.clean_active_slots();
         if built.filled_valid && built.filled_null == title_null && built.words.len() == built.at.len() {
             if built.words.len() < n_words {
-                built.words.resize(n_words, title_null);
-                built.at.resize(n_words, 0);
+                grow_fill_u32_inline(&mut built.words, n_words, title_null);
+                grow_zero_u16_inline(&mut built.at, n_words);
             }
         } else {
             built.words.clear();
-            built.words.resize(n_words, title_null);
+            grow_fill_u32_inline(&mut built.words, n_words, title_null);
             built.at.clear();
-            built.at.resize(n_words, 0);
+            grow_zero_u16_inline(&mut built.at, n_words);
             built.filled_valid = true;
             built.filled_null = title_null;
             built.dirty_word_len = 0;
@@ -18380,8 +18627,7 @@ impl State {
                 zero_u64_inline(&mut built.owing[lo..hi]);
             }
         } else {
-            built.owing.clear();
-            built.owing.resize(owing_words, 0);
+            replace_zero_u64_inline(&mut built.owing, owing_words);
         }
         built.owed = 0;
         let mut owed = 0u32;
@@ -18417,11 +18663,11 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let prefetch_next_tls = ctx.staged_here && is_transient && all_in_heap;
         #[cfg(not(feature = "diagnostics"))]
-        let mut prefetched_next: Option<(
-            usize,
-            [u64; 4],
-            Option<(crate::descriptor::stage::Quick, *const crate::descriptor::stage::Kept)>,
-        )> = None;
+        let mut prefetched_idx: usize = usize::MAX;
+        #[cfg(not(feature = "diagnostics"))]
+        let mut prefetched_rec: [u64; 4] = [0; 4];
+        #[cfg(not(feature = "diagnostics"))]
+        let mut prefetched_tls: Option<(crate::descriptor::stage::Quick, *const crate::descriptor::stage::Kept)> = None;
         for i in 0..n_entries {
             if i + 4 < n_entries {
                 // SAFETY: `i + 4 < n_entries == built.entries.len()`.
@@ -18438,10 +18684,9 @@ impl State {
             let handle_k = req.table + u64::from(k) * 32;
             #[cfg(not(feature = "diagnostics"))]
             let (record, pre_tls): ([u64; 4], Option<(crate::descriptor::stage::Quick, *const crate::descriptor::stage::Kept)>) =
-                if let Some((pi, prec, ptls)) = prefetched_next.take()
-                    && pi == i
-                {
-                    (prec, ptls)
+                if prefetched_idx == i {
+                    prefetched_idx = usize::MAX;
+                    (prefetched_rec, prefetched_tls)
                 } else {
                     let rec = if !in_range {
                         NO_RECORD
@@ -18648,7 +18893,9 @@ impl State {
                                 } else {
                                     None
                                 };
-                                prefetched_next = Some((i + 1, next_rec, next_tls));
+                                prefetched_idx = i + 1;
+                                prefetched_rec = next_rec;
+                                prefetched_tls = next_tls;
                             }
                         }
                         let entry = self.list_entry(
@@ -18790,8 +19037,7 @@ impl State {
         let stage_ctx = stage_ctx_ref(req.stage_ctx_cache, req.now.moved);
         let owing_words = built.word_len.div_ceil(64);
         if built.owing.len() != owing_words {
-            built.owing.clear();
-            built.owing.resize(owing_words, 0);
+            replace_zero_u64_inline(&mut built.owing, owing_words);
         } else if built.owed > 0 {
             let hi = built.owing_hi.min(owing_words);
             let lo = built.owing_lo.min(hi);
@@ -18881,7 +19127,7 @@ impl State {
                 owing_hi = owing_hi.max(w + 1);
                 if read_k {
                     if built.found.is_empty() {
-                        built.found.resize(owing_words, 0);
+                        replace_zero_u64_inline(&mut built.found, owing_words);
                     }
                     built.found[w] |= 1 << (k % 64);
                 }
@@ -18938,8 +19184,7 @@ impl State {
             }
             let owing_words = built.word_len.div_ceil(64);
             if built.owing.len() != owing_words {
-                built.owing.clear();
-                built.owing.resize(owing_words, 0);
+                replace_zero_u64_inline(&mut built.owing, owing_words);
                 built.owed = 0;
                 built.owing_lo = usize::MAX;
                 built.owing_hi = 0;
@@ -18999,8 +19244,7 @@ impl State {
     fn stand_reowe_all(built: &mut Built, now: &Counts) {
         let owing_words = built.word_len.div_ceil(64);
         if built.owing.len() != owing_words {
-            built.owing.clear();
-            built.owing.resize(owing_words, 0);
+            replace_zero_u64_inline(&mut built.owing, owing_words);
         } else if built.owed > 0 {
             let hi = built.owing_hi.min(owing_words);
             let lo = built.owing_lo.min(hi);
@@ -19397,8 +19641,7 @@ impl State {
             let mirror_epoch = host.dirty_ring().epoch();
             let owing_words = built.word_len.div_ceil(64);
             if built.owing.len() != owing_words {
-                built.owing.clear();
-                built.owing.resize(owing_words, 0);
+                replace_zero_u64_inline(&mut built.owing, owing_words);
             }
             built.owed = 0;
             built.owing_lo = usize::MAX;
@@ -19489,8 +19732,7 @@ impl State {
                 let shifts_clean = !pack_t252 || !built.has_dynamic_slots || built.shift_epoch == now_shift_epoch;
                 let owing_words = built.word_len.div_ceil(64);
                 if built.owing.len() != owing_words {
-                    built.owing.clear();
-                    built.owing.resize(owing_words, 0);
+                    replace_zero_u64_inline(&mut built.owing, owing_words);
                 } else if built.owed > 0 {
                     zero_u64_inline(&mut built.owing[built.owing_lo..built.owing_hi]);
                 }
@@ -30007,6 +30249,89 @@ mod retained_capacity_tests {
             assert_eq!(&dst[..n], &src[..n], "n={n}");
             assert_eq!(&dst[n..], &[SENTINEL; 4], "n={n}");
         }
+    }
+
+    #[test]
+    fn inline_copy_zero_fill_helpers_all_lengths() {
+        const S16: u16 = 0xBEEF;
+        let src16: Vec<u16> = (0..180u16).map(|i| i.wrapping_mul(0x9E37) ^ 0x5A3C).collect();
+        for n in 0..=160 {
+            let mut dst = vec![S16; n + 4];
+            unsafe { copy_u16_seq_inline(src16.as_ptr(), dst.as_mut_ptr(), n) };
+            assert_eq!(&dst[..n], &src16[..n], "u16 n={n}");
+            assert_eq!(&dst[n..], &[S16; 4], "u16 guard n={n}");
+        }
+        let recs: Vec<[u64; 4]> = (0..40u64)
+            .map(|i| [i, i ^ 0xAAAA, i.wrapping_mul(31), !i])
+            .collect();
+        let sentinel_rec = RawRecord([0xDEAD_BEEF; 4]);
+        for n in 0..=40 {
+            let mut dst: Vec<RawRecord> = (0..n + 2).map(|_| RawRecord([0xDEAD_BEEF; 4])).collect();
+            unsafe { copy_raw_records_inline(recs.as_ptr(), dst.as_mut_ptr(), n) };
+            for i in 0..n {
+                assert_eq!(dst[i].0, recs[i], "rec n={n} i={i}");
+            }
+            assert_eq!(dst[n].0, sentinel_rec.0, "rec guard0 n={n}");
+            assert_eq!(dst[n + 1].0, sentinel_rec.0, "rec guard1 n={n}");
+        }
+        let heap = crate::descriptor::test_view_heap();
+        let (h_start, h_shift, h_span) = heap.bounds().expect("view heap bounds");
+        assert_eq!(h_shift, 5);
+        assert_eq!(h_start + h_span, heap.end());
+        assert_eq!(heap.index(h_start), Some(0));
+        assert_eq!(heap.index(h_start + h_span), None);
+        assert_eq!(entries_in(&heap, h_start) as u64, h_span / 32);
+        for n in 0..=300 {
+            let mut buf = vec![0xA5u8; n + 8];
+            unsafe { zero_bytes_inline(buf.as_mut_ptr(), n) };
+            assert!(buf[..n].iter().all(|&b| b == 0), "zero_bytes n={n}");
+            assert_eq!(&buf[n..], &[0xA5u8; 8], "zero_bytes guard n={n}");
+        }
+        let mut vu64 = vec![99u64; 3];
+        for n in 0..=12 {
+            replace_zero_u64_inline(&mut vu64, n);
+            assert_eq!(vu64.len(), n);
+            assert!(vu64.iter().all(|&x| x == 0), "u64 n={n}");
+        }
+        let mut vu16 = vec![7u16; 3];
+        grow_zero_u16_inline(&mut vu16, 2);
+        assert_eq!(vu16, vec![7u16; 3]);
+        grow_zero_u16_inline(&mut vu16, 40);
+        assert_eq!(&vu16[..3], &[7u16; 3]);
+        assert!(vu16[3..].iter().all(|&x| x == 0));
+        let mut vu32 = vec![5u32; 3];
+        grow_fill_u32_inline(&mut vu32, 40, 0x1234_5678);
+        assert_eq!(&vu32[..3], &[5u32; 3]);
+        assert!(vu32[3..].iter().all(|&x| x == 0x1234_5678));
+        replace_copy_u32_inline(&mut vu32, &[1, 2, 3, 4, 5]);
+        assert_eq!(vu32, vec![1, 2, 3, 4, 5]);
+        replace_copy_u16_inline(&mut vu16, &src16[..37]);
+        assert_eq!(vu16, src16[..37]);
+    }
+
+    #[test]
+    fn direct_memo_put_handle_updates_in_place_without_evicting_peer() {
+        let mut m = DirectMemo::default();
+        let list = (1u64, 2u64);
+        let heap = 10u64;
+        assert_eq!(m.get_handle(list, heap, 0x1000, 0, 1, 1), None);
+        // Find two distinct `slot_va`s that collide in the same 2-way set.
+        let va_a = 0x1000u64;
+        let set_a = DirectMemo::handle_set(va_a, 16);
+        let va_b = (1u64..100_000)
+            .map(|i| va_a + i * 32)
+            .find(|&va| DirectMemo::handle_set(va, 16) == set_a)
+            .expect("colliding handle va");
+        m.put_handle(va_a, 16, 1, 1, Some(0xAA));
+        m.put_handle(va_b, 16, 2, 1, Some(0xBB));
+        // Update va_a (currently in way 1) with a new rec_key; va_b must stay cached.
+        m.put_handle(va_a, 16, 1, 2, Some(0xCC));
+        assert_eq!(m.get_handle(list, heap, va_a, 16, 1, 2), Some(Some(0xCC)));
+        assert_eq!(m.get_handle(list, heap, va_b, 16, 2, 1), Some(Some(0xBB)));
+        // Update va_a (now in way 0) in place; va_b must still stay cached.
+        m.put_handle(va_a, 16, 1, 3, Some(0xDD));
+        assert_eq!(m.get_handle(list, heap, va_a, 16, 1, 3), Some(Some(0xDD)));
+        assert_eq!(m.get_handle(list, heap, va_b, 16, 2, 1), Some(Some(0xBB)));
     }
 
     #[test]
