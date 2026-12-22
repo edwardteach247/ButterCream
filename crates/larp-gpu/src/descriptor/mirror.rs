@@ -109,6 +109,46 @@ fn parse_rebar_desc_ring(raw: Option<&str>) -> bool {
     )
 }
 
+/// Parses `LARP_GPU_DESC_PATCHER_V2` (`0`/`1`, default OFF for Stage 0/1/2 funnel).
+#[inline]
+fn parse_patcher_v2_enabled(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// `LARP_GPU_DESC_PATCHER_V2` (default `0`; `=1` opts into `V7-E3` async
+/// `COMPUTE`-queue descriptor patching with `uav=true` ReBAR `GPU_UPLOAD`
+/// backing for `IndirectionTable` + `SLOT_META` and monotonic patch-queue
+/// fence reclamation).
+#[inline(always)]
+pub(crate) fn gpu_desc_patcher_v2_enabled() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    fn init() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = parse_patcher_v2_enabled(
+                std::env::var("LARP_GPU_DESC_PATCHER_V2").ok().as_deref(),
+            );
+            if on {
+                tracing::info!(
+                    "descriptor: V7-E3 async COMPUTE descriptor patcher v2 enabled (LARP_GPU_DESC_PATCHER_V2=1)"
+                );
+            }
+            on
+        })
+    }
+    let on = init();
+    STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
 /// `LARP_REBAR_DESC_RING` (default `0`; `=1` stages small descriptor-table /
 /// patch-entry batches through the persistent-mapped `GPU_UPLOAD` / ReBAR ring
 /// with headroom checks, telemetry, and automatic upload-heap fallback when
@@ -561,6 +601,20 @@ mod tests {
         assert!(parse_rebar_desc_ring(Some("ON")));
         assert!(parse_rebar_desc_ring(Some("true")));
         assert!(parse_rebar_desc_ring(Some("yes")));
+    }
+
+    #[test]
+    fn gpu_desc_patcher_v2_flag_defaults_off() {
+        assert!(!parse_patcher_v2_enabled(None));
+        assert!(!parse_patcher_v2_enabled(Some("")));
+        assert!(!parse_patcher_v2_enabled(Some("0")));
+        assert!(!parse_patcher_v2_enabled(Some("off")));
+        assert!(!parse_patcher_v2_enabled(Some("false")));
+        assert!(!parse_patcher_v2_enabled(Some("no")));
+        assert!(parse_patcher_v2_enabled(Some("1")));
+        assert!(parse_patcher_v2_enabled(Some("ON")));
+        assert!(parse_patcher_v2_enabled(Some("true")));
+        assert!(parse_patcher_v2_enabled(Some("yes")));
     }
 
     #[test]
