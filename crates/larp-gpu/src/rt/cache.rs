@@ -69,30 +69,41 @@ fn default_cache_secs(adapter_vram: u64) -> u64 {
     if adapter_vram > (18 << 30) { 180 } else { 60 }
 }
 
+/// Resolves a VRAM-tiered setting without latching before the Host exists:
+/// an explicit env override latches immediately, but the tier lookup uses
+/// `host_if_initialized` and returns `None` (caller falls back to the
+/// `0`-VRAM tier *without* latching), so a pre-init call cannot pin a
+/// 12 GiB card to the 256 MiB tier (nor trigger lazy D3D12 device
+/// creation via `host()`).
+fn tiered_setting(env: &str, tier: impl Fn(u64) -> u64) -> Option<u64> {
+    if let Some(v) = std::env::var(env).ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        return Some(v);
+    }
+    crate::host::host_if_initialized().map(|h| tier(h.adapter_memory()))
+}
+
 fn bound() -> u64 {
     static MB: OnceLock<u64> = OnceLock::new();
-    *MB.get_or_init(|| {
-        std::env::var("LARP_RT_STRUCT_CACHE_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or_else(|| {
-                let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
-                default_cache_mb(vram)
-            })
-    }) << 20
+    if let Some(&mb) = MB.get() {
+        return mb << 20;
+    }
+    let Some(mb) = tiered_setting("LARP_RT_STRUCT_CACHE_MB", default_cache_mb) else {
+        return default_cache_mb(0) << 20;
+    };
+    let _ = MB.set(mb);
+    mb << 20
 }
 
 fn age() -> std::time::Duration {
     static SECS: OnceLock<u64> = OnceLock::new();
-    std::time::Duration::from_secs(*SECS.get_or_init(|| {
-        std::env::var("LARP_RT_STRUCT_CACHE_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or_else(|| {
-                let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
-                default_cache_secs(vram)
-            })
-    }))
+    if let Some(&secs) = SECS.get() {
+        return std::time::Duration::from_secs(secs);
+    }
+    let Some(secs) = tiered_setting("LARP_RT_STRUCT_CACHE_SECS", default_cache_secs) else {
+        return std::time::Duration::from_secs(default_cache_secs(0));
+    };
+    let _ = SECS.set(secs);
+    std::time::Duration::from_secs(secs)
 }
 
 // ---- sampled 128-bit content key ----
