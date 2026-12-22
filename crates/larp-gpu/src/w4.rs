@@ -201,27 +201,7 @@ pub(crate) unsafe fn copy_sub64_avx2(dst: *mut u8, src: *const u8, len: usize) {
     unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
 }
 
-/// Fast AVX2 copy for arbitrary sizes (128B unrolled AVX2 -> 64B -> 32B -> 16B -> 8/4/2/1B),
-/// matching `larp_read_in_place_fast`'s tail cascade without `rep movsb`.
-///
-/// # Safety
-/// - `[src, src + len)` must be valid for reads and `[dst, dst + len)` valid for writes.
-/// - The ranges must not overlap.
-#[inline]
-pub(crate) unsafe fn copy_fast(dst: *mut u8, src: *const u8, len: usize) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let fast = has_avx2() && guest_read_fast();
-        guest_read(len, fast);
-        if fast {
-            // SAFETY: CPU AVX2 support verified via `has_avx2()`; pointer validity by caller.
-            unsafe { copy_fast_avx2_inner(dst, src, len) };
-            return;
-        }
-    }
-    // SAFETY: caller contract.
-    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
-}
+/// Fast AVX2 copy for `< 64 B` slices (`larp_read_in_place_fast` tail cascade).
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -264,37 +244,6 @@ unsafe fn copy_sub64_avx2_inner(mut dst: *mut u8, mut src: *const u8, len: usize
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn copy_fast_avx2_inner(mut dst: *mut u8, mut src: *const u8, mut len: usize) {
-    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
-    unsafe {
-        while len >= 128 {
-            let v0 = _mm256_loadu_si256(src.cast::<__m256i>());
-            let v1 = _mm256_loadu_si256(src.add(32).cast::<__m256i>());
-            let v2 = _mm256_loadu_si256(src.add(64).cast::<__m256i>());
-            let v3 = _mm256_loadu_si256(src.add(96).cast::<__m256i>());
-            _mm256_storeu_si256(dst.cast::<__m256i>(), v0);
-            _mm256_storeu_si256(dst.add(32).cast::<__m256i>(), v1);
-            _mm256_storeu_si256(dst.add(64).cast::<__m256i>(), v2);
-            _mm256_storeu_si256(dst.add(96).cast::<__m256i>(), v3);
-            src = src.add(128);
-            dst = dst.add(128);
-            len -= 128;
-        }
-        if (len & 64) != 0 {
-            let v0 = _mm256_loadu_si256(src.cast::<__m256i>());
-            let v1 = _mm256_loadu_si256(src.add(32).cast::<__m256i>());
-            _mm256_storeu_si256(dst.cast::<__m256i>(), v0);
-            _mm256_storeu_si256(dst.add(32).cast::<__m256i>(), v1);
-            src = src.add(64);
-            dst = dst.add(64);
-            len -= 64;
-        }
-        copy_sub64_avx2_inner(dst, src, len);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,22 +273,6 @@ mod tests {
                 assert!(dst_buf[..align].iter().all(|&b| b == 0xAA));
                 assert!(dst_buf[align + len..].iter().all(|&b| b == 0xAA));
             }
-        }
-    }
-
-    #[test]
-    fn copy_fast_matches_small_medium_and_large_unaligned_ranges() {
-        let src_buf: Vec<u8> = (0..1024usize)
-            .map(|i| (i.wrapping_mul(73) ^ (i >> 3)) as u8)
-            .collect();
-        for len in [0, 1, 7, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 311, 513] {
-            let mut dst_buf = vec![0x5Au8; len + 16];
-            unsafe {
-                copy_fast(dst_buf.as_mut_ptr().add(3), src_buf.as_ptr().add(5), len);
-            }
-            assert_eq!(&dst_buf[3..3 + len], &src_buf[5..5 + len], "len={len}");
-            assert!(dst_buf[..3].iter().all(|&b| b == 0x5A));
-            assert!(dst_buf[3 + len..].iter().all(|&b| b == 0x5A));
         }
     }
 

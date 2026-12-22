@@ -5064,12 +5064,40 @@ impl RetainedSoaTlas {
 struct RetainedSoaSceneManager {
     frame: u64,
     blas: BlasIndex,
-    partitioned: PartitionedRtSceneRegistry,
+    /// Per-`tlas_dest` partitioned registries (`V7-E4`): avoids all ~5.8 TLASes/f
+    /// colliding in a single shared `static_scene`/`dynamic_scene` map.
+    partitioned_by_tlas: crate::host::FastMap<u64, (u64, PartitionedRtSceneRegistry)>,
     upstream_pending: Vec<UpstreamEntityMutation>,
     upstream_frustum: UpstreamFrustumState,
     walk_descs: Vec<AlignedDesc>,
     walk_copies: Vec<u32>,
     tlases: Vec<(u64, RetainedSoaTlas)>,
+}
+
+impl RetainedSoaSceneManager {
+    fn partitioned_for_mut(&mut self, tlas_dest: u64, frame: u64) -> &mut PartitionedRtSceneRegistry {
+        if !self.partitioned_by_tlas.contains_key(&tlas_dest) {
+            self.partitioned_by_tlas
+                .retain(|_, (last, _)| frame.saturating_sub(*last) <= TLAS_EVICT_FRAMES);
+            if self.partitioned_by_tlas.len() >= MAX_RETAINED_TLASES
+                && let Some(&oldest) = self
+                    .partitioned_by_tlas
+                    .iter()
+                    .min_by_key(|(_, (last, _))| *last)
+                    .map(|(k, _)| k)
+            {
+                self.partitioned_by_tlas.remove(&oldest);
+            }
+            self.partitioned_by_tlas
+                .insert(tlas_dest, (frame, PartitionedRtSceneRegistry::default()));
+        }
+        let entry = self
+            .partitioned_by_tlas
+            .get_mut(&tlas_dest)
+            .expect("inserted above");
+        entry.0 = frame;
+        &mut entry.1
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5108,6 +5136,7 @@ pub(crate) struct RtRadiusWalkStats {
 struct PartitionLoc {
     is_static: bool,
     unchanged_frames: u32,
+    last_touched_epoch: u64,
 }
 
 /// Persistent host SoA RT registry partitioned into:
@@ -5120,7 +5149,7 @@ pub(crate) struct PartitionedRtSceneRegistry {
     pub(crate) static_scene: RetainedSoaScene,
     pub(crate) dynamic_scene: RetainedSoaScene,
     locs: crate::host::FastMap<u64, PartitionLoc>,
-    touched_this_frame: Vec<u64>,
+    frame_epoch: u64,
     pub(crate) promotions: u64,
     pub(crate) demotions: u64,
     pub(crate) deltas_applied: u64,
@@ -5396,6 +5425,7 @@ impl PartitionedRtSceneRegistry {
                 PartitionLoc {
                     is_static: false,
                     unchanged_frames: 0,
+                    last_touched_epoch: self.frame_epoch,
                 },
             );
             self.demotions += 1;
@@ -5407,13 +5437,13 @@ impl PartitionedRtSceneRegistry {
     /// and promoting unchanged dynamic entities to `static_scene` after
     /// [`STATIC_PROMOTE_FRAMES`] quiet frames.
     pub(crate) fn apply_batch(&mut self, mutations: &[UpstreamEntityMutation]) {
-        self.touched_this_frame.clear();
+        self.frame_epoch = self.frame_epoch.wrapping_add(1).max(1);
+        let epoch = self.frame_epoch;
         for m in mutations {
             let key = m.entity_key;
             if key == 0 {
                 continue;
             }
-            self.touched_this_frame.push(key);
             self.deltas_applied += 1;
             match m.kind {
                 UPSTREAM_MUT_SPAWN => {
@@ -5427,6 +5457,7 @@ impl PartitionedRtSceneRegistry {
                         PartitionLoc {
                             is_static: false,
                             unchanged_frames: 0,
+                            last_touched_epoch: epoch,
                         },
                     );
                 }
@@ -5437,6 +5468,7 @@ impl PartitionedRtSceneRegistry {
                     apply_upstream_mutation(&mut self.dynamic_scene, m);
                     if let Some(loc) = self.locs.get_mut(&key) {
                         loc.unchanged_frames = 0;
+                        loc.last_touched_epoch = epoch;
                     }
                 }
                 UPSTREAM_MUT_DESTROY | UPSTREAM_MUT_DESTROY_BY_KEY => {
@@ -5455,9 +5487,10 @@ impl PartitionedRtSceneRegistry {
             }
         }
         // Promote dynamic entities that stayed completely unchanged for `STATIC_PROMOTE_FRAMES`.
+        // O(1) epoch comparison replaces the prior O(|locs| * |touched|) Vec::contains scan (`V7-E4`).
         let mut to_promote = Vec::new();
         for (&key, loc) in &mut self.locs {
-            if loc.is_static || self.touched_this_frame.contains(&key) {
+            if loc.is_static || loc.last_touched_epoch == epoch {
                 continue;
             }
             loc.unchanged_frames = loc.unchanged_frames.saturating_add(1);
@@ -5552,43 +5585,53 @@ impl PartitionedRtSceneRegistry {
     }
 }
 
-/// Drives `UpstreamMutationBatcher` + [`PartitionedRtSceneRegistry`] + 360-degree
-/// AVX2 RT-radius walk for one live TLAS snapshot when `LARP_P78_RETAINED_SOA=1`
-/// (or `LARP_RT_UPSTREAM_SOA=1`).
-pub(super) fn p78_retained_soa_sync_and_verify(guest: &[AlignedDesc]) {
+/// Drives `UpstreamMutationBatcher` + per-`tlas_dest` [`PartitionedRtSceneRegistry`]
+/// + 360-degree AVX2 RT-radius walk for one live TLAS snapshot when
+/// `LARP_P78_RETAINED_SOA=1` (or `LARP_RT_UPSTREAM_SOA=1`).
+pub(super) fn p78_retained_soa_sync_and_verify(tlas_dest: u64, guest: &[AlignedDesc]) {
     let frame_epoch = crate::frame::current().max(1);
     invoke_upstream_snapshot_tap(guest, frame_epoch);
     WORKER_RETAINED_SOA.with_borrow_mut(|mgr| {
+        mgr.frame = mgr.frame.wrapping_add(1).max(1);
+        let mgr_frame = mgr.frame;
         let frustum = drain_upstream_inbox(&mut mgr.upstream_pending);
         if frustum.valid != 0 || mgr.upstream_frustum.valid != 0 {
             mgr.upstream_frustum = frustum;
         }
         let batch_len = mgr.upstream_pending.len();
+        let cam_pos = mgr.upstream_frustum.cam_pos;
+        let mut pending = std::mem::take(&mut mgr.upstream_pending);
+        let mut walk_descs = std::mem::take(&mut mgr.walk_descs);
+        let mut walk_copies = std::mem::take(&mut mgr.walk_copies);
+        let reg = mgr.partitioned_for_mut(tlas_dest, mgr_frame);
         if batch_len != 0 {
-            let pending = std::mem::take(&mut mgr.upstream_pending);
-            mgr.partitioned.apply_batch(&pending);
-            mgr.upstream_pending = pending;
-            mgr.upstream_pending.clear();
+            reg.apply_batch(&pending);
+            pending.clear();
             P78_SOA_DELTAS.fetch_add(batch_len as u64, Ordering::Relaxed);
-        } else if mgr.partitioned.dynamic_count() > 0 {
+        } else if reg.dynamic_count() > 0 {
             // Advance unchanged counters even on zero-delta frames so static geometry promotes.
-            mgr.partitioned.apply_batch(&[]);
+            reg.apply_batch(&[]);
         }
         // Walk with full un-frustum-culled 360-degree RT radius (0.0 disables radius cap so
         // parity checks against RAGE's serial snapshot match 100% of finite non-zero-BLAS descs).
-        let walk_stats = mgr.partitioned.rt_radius_walk_into(
-            mgr.upstream_frustum.cam_pos,
+        let walk_stats = reg.rt_radius_walk_into(
+            cam_pos,
             0.0,
             false,
             true,
             guest.len().max(1),
-            &mut mgr.walk_descs,
-            Some(&mut mgr.walk_copies),
+            &mut walk_descs,
+            Some(&mut walk_copies),
         );
+        let promos = reg.promotions;
+        let demos = reg.demotions;
+        mgr.upstream_pending = pending;
+        mgr.walk_descs = walk_descs;
+        mgr.walk_copies = walk_copies;
         P78_SOA_STATIC_COUNT.store(walk_stats.static_live as u64, Ordering::Relaxed);
         P78_SOA_DYNAMIC_COUNT.store(walk_stats.dynamic_live as u64, Ordering::Relaxed);
-        P78_SOA_PROMOTIONS.store(mgr.partitioned.promotions, Ordering::Relaxed);
-        P78_SOA_DEMOTIONS.store(mgr.partitioned.demotions, Ordering::Relaxed);
+        P78_SOA_PROMOTIONS.store(promos, Ordering::Relaxed);
+        P78_SOA_DEMOTIONS.store(demos, Ordering::Relaxed);
         P78_SOA_RADIUS_KEPT.fetch_add(walk_stats.emitted as u64, Ordering::Relaxed);
         P78_SOA_RADIUS_CULLED.fetch_add(walk_stats.culled_radius as u64, Ordering::Relaxed);
 
@@ -5726,10 +5769,10 @@ pub(super) fn prepare_gpu_cull(
                 mgr.upstream_frustum = frustum;
             }
             if !mgr.upstream_pending.is_empty() {
-                let pending = std::mem::take(&mut mgr.upstream_pending);
-                mgr.partitioned.apply_batch(&pending);
+                let mut pending = std::mem::take(&mut mgr.upstream_pending);
+                mgr.partitioned_for_mut(tlas_dest, frame).apply_batch(&pending);
+                pending.clear();
                 mgr.upstream_pending = pending;
-                mgr.upstream_pending.clear();
             }
         }
 
