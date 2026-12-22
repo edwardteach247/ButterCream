@@ -185,6 +185,15 @@ impl StateCell {
     }
 
     #[inline(always)]
+    fn is_sane(&self) -> bool {
+        // SAFETY: read the `Box<State>` pointer word as raw integer bits via
+        // `read_volatile` so a freed/corrupted list does not trip Rust's
+        // non-null/aligned Box invariant (`62-linkoarts 7863eb6a0`).
+        let ptr_bits = unsafe { std::ptr::read_volatile(self.inner.get().cast::<usize>()) };
+        state_sane(ptr_bits)
+    }
+
+    #[inline(always)]
     fn is_dirty(&self) -> bool {
         self.dirty.get()
     }
@@ -400,6 +409,26 @@ pub fn direct_list_hooks() -> DirectListHooks {
     }
 }
 
+/// Rejects impossible `Box<crate::draw::State>` addresses (null, low guard
+/// page, or misaligned) read through a list the title freed or corrupted
+/// (`62-linkoarts 7863eb6a0`, GPL-3.0-or-later).
+#[inline(always)]
+fn state_sane(bits: usize) -> bool {
+    bits >= 0x1_0000 && bits.is_multiple_of(std::mem::align_of::<crate::draw::State>())
+}
+
+#[cold]
+#[inline(never)]
+fn warn_insane_state(this: This) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            list = this as usize,
+            "command list: draw state pointer is null, low, or misaligned; skipping list call (said once)"
+        );
+    });
+}
+
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU, cutting the list first if an RT compute build is pending
 /// and the bound pipeline traces acceleration structures.
@@ -411,6 +440,10 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
+    if !state.is_sane() {
+        warn_insane_state(this);
+        return;
+    }
     let mut guard = state.borrow_mut();
     if crate::rt::buildq::mode() == crate::rt::buildq::COMPUTE
         && !list.rt_waits_before()
@@ -447,6 +480,10 @@ pub(crate) fn with_state_no_cut(this: This, f: impl FnOnce(&crate::host::HostLis
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
+    if !state.is_sane() {
+        warn_insane_state(this);
+        return;
+    }
     let mut guard = state.borrow_mut();
     f(list, &mut guard);
     drop(guard);
@@ -464,6 +501,10 @@ fn with_state_only(this: This, f: impl FnOnce(&mut crate::draw::State)) {
     }
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
+    if !list.state.is_sane() {
+        warn_insane_state(this);
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let mut guard = list.state.borrow_mut();
@@ -1097,6 +1138,10 @@ pub(crate) fn with_recording<R>(
     }
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if !list.state.is_sane() {
+        warn_insane_state(this);
+        return None;
+    }
     exit_split_mode(list);
     if list.host.is_none() {
         materialize_host_mut(list);
@@ -8468,5 +8513,21 @@ mod spec_guard_tests {
             &Some(std::sync::Arc::clone(&s1)),
             &None,
         ));
+    }
+
+    #[test]
+    fn state_sane_rejects_null_low_and_misaligned_pointers() {
+        let align = std::mem::align_of::<crate::draw::State>();
+        assert!(!super::state_sane(0));
+        assert!(!super::state_sane(0x890));
+        assert!(!super::state_sane(0xffff));
+        let good = 0x20_0000usize.next_multiple_of(align);
+        assert!(super::state_sane(good));
+        if align > 1 {
+            assert!(!super::state_sane(good + 1));
+        }
+        let boxed = Box::new(crate::draw::State::default());
+        let cell = super::StateCell::new(boxed, false);
+        assert!(cell.is_sane());
     }
 }

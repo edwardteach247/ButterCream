@@ -128,6 +128,16 @@ pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
     }
 }
 
+/// [`offset`] for one sampler. `biased`: the sampler already carries the
+/// title's negative upscaler bias (`sampler::takes_upscaler_bias`), which
+/// `auto` and `auto-soft` would otherwise add a second time (`01-vodka 951d032`).
+fn offset_beside(mode: Mode, ratio: Option<f32>, biased: bool) -> f32 {
+    match mode {
+        Mode::Auto | Mode::AutoSoft if biased => 0.0,
+        _ => offset(mode, ratio),
+    }
+}
+
 /// What became of one sampler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
@@ -231,18 +241,29 @@ fn stats() -> &'static Mutex<Stats> {
 }
 
 pub(crate) fn adjust_console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
-    adjust(crate::sampler::console(words, aniso_point_mip))
+    adjust_beside(
+        crate::sampler::console(words, aniso_point_mip),
+        || crate::sampler::takes_upscaler_bias(words),
+    )
 }
 
-/// The sampler the title made, with the switch's offset on its bias. Off (the
-/// default): `desc` as it came, at the cost of one `OnceLock` read.
+/// The sampler the title made, with opt-in `LARP_ANISO_16` and the switch's
+/// offset on its bias. Off (the default): `desc` as it came, at the cost of
+/// `OnceLock` reads.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    adjust_beside(desc, || false)
+}
+
+/// [`adjust`], skipping `auto`/`auto-soft` when `biased()` reports the
+/// sampler already carries the title's upscaler bias.
+fn adjust_beside(desc: D3D12_SAMPLER_DESC, biased: impl FnOnce() -> bool) -> D3D12_SAMPLER_DESC {
+    let desc = crate::sampler::filtered(desc);
     let mode = mode();
     if mode == Mode::Off {
         return desc;
     }
     let ratio = render_ratio();
-    let (out, verdict) = apply(desc, offset(mode, ratio));
+    let (out, verdict) = apply(desc, offset_beside(mode, ratio, biased()));
     if SUMMARISED.load(Relaxed) {
         return out;
     }
@@ -319,6 +340,19 @@ mod tests {
         assert_eq!(offset(Mode::Offset(0.5), None), 0.5);
         assert_eq!(offset(Mode::Offset(f32::NAN), None), 0.0);
         assert_eq!(offset(Mode::Off, r(720.0, 1080.0)), 0.0);
+    }
+
+    #[test]
+    fn the_curve_is_not_added_to_the_titles_own_and_a_number_is() {
+        let ratio = Some(0.5);
+        for mode in [Mode::Auto, Mode::AutoSoft] {
+            assert_eq!(offset_beside(mode, ratio, true), 0.0, "{mode:?}");
+            assert_eq!(offset_beside(mode, ratio, false), offset(mode, ratio), "{mode:?}");
+        }
+        for biased in [false, true] {
+            assert_eq!(offset_beside(Mode::Offset(0.5), ratio, biased), 0.5);
+            assert_eq!(offset_beside(Mode::Off, ratio, biased), 0.0);
+        }
     }
 
     #[test]
