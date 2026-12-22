@@ -17475,13 +17475,21 @@ impl State {
                     prefetch_t0(next_tp as *const crate::pipeline::host::TablePlan);
                     if let Some(ns) = table_slots.get(usize::from(next_tp.slot)) {
                         prefetch_t0(ns as *const SlotTable);
-                        if ns.state_gen == slot_gen && matches!(ns.described, Described::Transient(_)) {
-                            let bp = (&*ns.built as *const Built).cast::<u8>();
-                            prefetch_t0(bp);
-                            // SAFETY: `Built` is >= 192 bytes (CL0..CL2); `prefetcht0` never faults.
-                            unsafe {
-                                prefetch_t0(bp.add(64));
-                                prefetch_t0(bp.add(128));
+                        if ns.state_gen == slot_gen {
+                            let bp = match ns.described {
+                                Described::Transient(_) => Some((&*ns.built as *const Built).cast::<u8>()),
+                                Described::Persistent(i) => {
+                                    persistent.get(i).map(|pb| (pb as *const Built).cast::<u8>())
+                                }
+                                Described::None => None,
+                            };
+                            if let Some(bp) = bp {
+                                prefetch_t0(bp);
+                                // SAFETY: `Built` is >= 192 bytes (CL0..CL2); `prefetcht0` never faults.
+                                unsafe {
+                                    prefetch_t0(bp.add(64));
+                                    prefetch_t0(bp.add(128));
+                                }
                             }
                         }
                     }
