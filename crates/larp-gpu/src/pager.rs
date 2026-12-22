@@ -1943,6 +1943,7 @@ fn warm_cap_for_headroom(avail_phys: Option<u64>, commit: Option<(u64, u64)>) ->
     }
 }
 
+#[cfg(test)]
 fn warm_cap_for_headroom_with_pressure(
     avail_phys: Option<u64>,
     commit: Option<(u64, u64)>,

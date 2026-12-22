@@ -566,6 +566,10 @@ pub fn run_orderly_shutdown_hooks() {
 fn end() {
     // Clear Safe Mode crash markers and other cleanup hooks before TerminateProcess.
     run_orderly_shutdown_hooks();
+    // Log if XeSS-FG owns presentation so teardown skips unsafe swapchain release (`01-vodka 54f97e2`).
+    if larp_gpu::dlssfg::xess_presents() {
+        tracing::info!("lifecycle: XeSS-FG active at process end; terminating cleanly via TerminateProcess");
+    }
     // Stop pad rumble / haptics / adaptive triggers cleanly before terminating.
     super::gameinput::shutdown();
     // Wait out accepted async game-save commits before terminating (`01-vodka`).

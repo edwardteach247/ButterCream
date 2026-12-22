@@ -322,7 +322,15 @@ pub(crate) fn preset() -> u32 {
             "k" => 11,
             "l" => 12,
             "m" => 13,
-            _ => 6,
+            _ => {
+                // `01-vodka 07f9db8` (`W16A-5`): DLSS RR Preset F requires NVIDIA >= 580.00;
+                // fall back cleanly to Preset E on older drivers.
+                if crate::dlss::driver_version().is_some_and(|v| v < 58_000) {
+                    5
+                } else {
+                    6
+                }
+            }
         }
     })
 }

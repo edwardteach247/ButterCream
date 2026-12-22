@@ -218,7 +218,7 @@ pub(crate) fn current() -> CommitPressure {
 
 /// Most recently observed usable commit headroom in bytes (`None` before first probe).
 #[inline]
-pub(crate) fn last_headroom_bytes() -> Option<u64> {
+pub fn last_headroom_bytes() -> Option<u64> {
     let v = LAST_HEADROOM.load(Ordering::Relaxed);
     (v != u64::MAX).then_some(v)
 }
@@ -301,6 +301,8 @@ pub(crate) fn note(reading: Reading) {
     if now > was {
         crate::mips::trim_kept(now);
         crate::texheap::trim_empty_for_commit_pressure();
+    } else if now < was {
+        crate::pipeline::make::wake_workers();
     }
 }
 

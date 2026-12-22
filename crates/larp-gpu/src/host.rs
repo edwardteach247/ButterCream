@@ -6763,7 +6763,7 @@ fn create() -> windows::core::Result<Host> {
         }
         crate::gpu_decomp::attach_device(&device);
         tracing::info!(uma = uma.unwrap_or(false), "host device: D3D12 device made");
-        Ok(Host {
+        let host = Host {
             dynamic_depth_bias,
             device,
             queues: [queue, compute],
@@ -6822,7 +6822,9 @@ fn create() -> windows::core::Result<Host> {
             uma,
             neutral,
             neutral_init: Mutex::new(()),
-        })
+        };
+        crate::pipeline::make::init_warm_pipeline_release(host.nvidia_driver_version());
+        Ok(host)
     }
 }
 
@@ -27533,7 +27535,9 @@ impl Host {
             let _card_wait = crate::card_waits::WaitGuard::enter(12);
             larp_core::flight::note_present_call();
             // SAFETY: valid swap chain created on its owning queue.
-            crate::reflex::present(reflex, || unsafe { swap_chain.Present(interval, flags) })
+            crate::pipeline::make::warm_pipeline_present(|| {
+                crate::reflex::present(reflex, || unsafe { swap_chain.Present(interval, flags) })
+            })
         })
     }
 
@@ -28196,6 +28200,7 @@ impl Host {
         let t_begin1 = begin_hitch.then(std::time::Instant::now);
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
+        crate::resource::reap_evicted_held_tick();
         let t_begin2 = begin_hitch.then(std::time::Instant::now);
         let this_submission = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
         drop(pre_start);
@@ -38119,8 +38124,10 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                                 let interval = vblanks::effective_sync(base_sync, held);
                                 larp_core::flight::note_present_call();
                                 // SAFETY: live swap chain, `execute_present_copy` already submitted on `GRAPHICS`.
-                                let hr = crate::reflex::present(job.reflex.as_mut(), || unsafe {
-                                    job.swap_chain.Present(interval, flags)
+                                let hr = crate::pipeline::make::warm_pipeline_present(|| {
+                                    crate::reflex::present(job.reflex.as_mut(), || unsafe {
+                                        job.swap_chain.Present(interval, flags)
+                                    })
                                 });
                                 (hr, held)
                             };
@@ -40346,6 +40353,7 @@ impl Host {
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy (Skodar when opted in, else `slfg` with
             // optional Streamline-proxied `present_queue` when `LARP_PRESENT_QUEUE=1`).
+            crate::dlssfg::warn_if_rtss_with_dlssg();
             let present_q = self.present_swap_chain_queue();
             let fallback_q = present_q.clone().unwrap_or_else(|| self.queues[crate::queues::GRAPHICS].clone());
             let skodar = crate::skodar::swap_chain_factory(&factory);

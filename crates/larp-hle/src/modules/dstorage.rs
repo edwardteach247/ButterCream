@@ -4660,6 +4660,7 @@ fn read_uncached_at(file: &std::fs::File, offset: u64, len: usize) -> Result<Pag
 fn low_ram() -> bool {
     static LOW: AtomicBool = AtomicBool::new(false);
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_OS_PROBE_MS: AtomicU64 = AtomicU64::new(0);
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
     let prev = LAST_MS.load(Ordering::Relaxed);
@@ -4668,14 +4669,31 @@ fn low_ram() -> bool {
             .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        if let Some(c) = larp_gpu::commit_pressure::system_commit() {
+        // V7-A0b #4: prefer the lock-free commit headroom cached by `pipeline::make`'s
+        // background progress thread (`0` syscalls on DStorage decoder threads!). Only
+        // fall back to direct `EnumPageFilesW` / `GetDiskFreeSpaceExW` every 5 s before
+        // that thread has published its first sample.
+        let headroom = larp_gpu::commit_pressure::last_headroom_bytes().or_else(|| {
+            let prev_os = LAST_OS_PROBE_MS.load(Ordering::Relaxed);
+            if prev_os != 0 && now_ms.saturating_sub(prev_os) < 5_000 {
+                return None;
+            }
+            if LAST_OS_PROBE_MS
+                .compare_exchange(prev_os, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+            {
+                return None;
+            }
+            let c = larp_gpu::commit_pressure::system_commit()?;
             let files = larp_gpu::commit_pressure::page_files();
             let growth = larp_gpu::commit_pressure::usable_growth(
                 files.as_deref().unwrap_or(&[]),
                 larp_gpu::commit_pressure::drive_free,
                 larp_gpu::commit_pressure::PAGE_FILE_DRIVE_RESERVE,
             );
-            let headroom = c.limit.saturating_sub(c.used).saturating_add(growth);
+            Some(c.limit.saturating_sub(c.used).saturating_add(growth))
+        });
+        if let Some(headroom) = headroom {
             reuse::update_budget_for_host(
                 total_ram_gib(),
                 Some(headroom >> 30),

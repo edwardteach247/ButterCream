@@ -13500,8 +13500,8 @@ impl State {
             {
                 blend_factor(list, Some(&factor));
             }
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(active_pso) };
+            // SAFETY: an open list and a live pipeline (`W16A-10 #1` serializes first bind per PSO).
+            p.first_bind.run(pso_raw, || unsafe { l.SetPipelineState(active_pso) });
             if let Some(v) = variant {
                 list.keep(&v.pso);
             }

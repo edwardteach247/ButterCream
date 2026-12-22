@@ -687,13 +687,18 @@ fn is_shader_abi_argv(args: &[String]) -> bool {
 #[cfg(windows)]
 fn restrict_dll_search() {
     use windows_sys::Win32::System::LibraryLoader::{
-        LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LOAD_LIBRARY_SEARCH_USER_DIRS, SetDefaultDllDirectories,
     };
     // SAFETY: documented process-local flag (`V7-A7d`, `85-vodka-slim` `1b58668` + `b6eba2c`).
-    // Unlike `SetDllDirectoryW`, this is not inherited by child processes. Mod DLLs and
-    // `winmm.dll` proxies in `mods.rs` pass explicit `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`.
+    // Removes CWD hijacking without breaking exe-adjacent runtime DLLs (`SDL3.dll`, `dxil.dll`,
+    // `sl.interposer.dll`, `nvngx_*.dll`) or `AddDllDirectory` user dirs.
     unsafe {
-        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let _ = SetDefaultDllDirectories(
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+                | LOAD_LIBRARY_SEARCH_SYSTEM32
+                | LOAD_LIBRARY_SEARCH_USER_DIRS,
+        );
     }
 }
 

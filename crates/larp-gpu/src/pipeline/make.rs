@@ -1464,13 +1464,11 @@ impl WarmPipelineRelease {
 static WARM_RELEASE: OnceLock<WarmPipelineRelease> = OnceLock::new();
 
 /// Call once from `host::create` with `host.nvidia_driver_version()`.
-#[allow(dead_code)]
 pub(crate) fn init_warm_pipeline_release(nvidia_driver: Option<u32>) {
     let _ = WARM_RELEASE.set(WarmPipelineRelease::for_driver(nvidia_driver));
 }
 
 /// Wrap both DXGI Present paths in `host.rs` (`W15A-2`, `02-larpcity 86b6f70cb`).
-#[allow(dead_code)]
 pub(crate) fn warm_pipeline_present<R>(call: impl FnOnce() -> R) -> R {
     match WARM_RELEASE.get() {
         Some(gate) => gate.present(call),

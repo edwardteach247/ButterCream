@@ -305,7 +305,7 @@ pub(crate) fn dlss_wanted() -> bool {
 
 /// Whether XeSS frame generation currently owns presents (`W16E-4`, `01-vodka 54f97e2`).
 #[allow(dead_code)]
-pub(crate) fn xess_presents() -> bool {
+pub fn xess_presents() -> bool {
     crate::xefg::presents()
 }
 

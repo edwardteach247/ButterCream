@@ -340,10 +340,23 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     let value = match s.target {
         Target::UpscalerScale => {
             let min_scale = if ultra_high_fps_test_enabled() { 0.15 } else { 0.33 };
-            text.trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|v| (min_scale..=1.0).contains(v))
+            let trimmed = text.trim();
+            // `01-vodka 081d84d` (`#4642`, `W16E-4`): accept saved upscaler mode names
+            // in `LARP_UPSCALER_SCALE` alongside numeric scales.
+            let named = match trimmed.to_ascii_lowercase().as_str() {
+                "ultra_performance" | "ultra performance" | "ultra-performance" => Some(0.3333),
+                "performance" => Some(0.5),
+                "balanced" => Some(0.58),
+                "quality" => Some(0.6667),
+                "native" | "dlaa" => Some(1.0),
+                _ => None,
+            };
+            named.or_else(|| {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| (min_scale..=1.0).contains(v))
+            })
         }
         Target::Field { .. } => {
             if s.env == Some("LARP_FRAME_RATE") {
@@ -1686,7 +1699,8 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
-    let external_upscaler = larp_gpu::dlss::external_active();
+    let external_upscaler =
+        larp_gpu::dlss::external_active() || larp_gpu::dlss::external_requested();
     let keep_taa = keep_game_taa();
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
@@ -1903,7 +1917,8 @@ pub unsafe fn asking(manager: usize) {
     let rt_changed = RT_DIRTY.swap(false, Ordering::AcqRel) || apply_hw_rt_off;
     let gfx_changed = GFX_DIRTY.swap(false, Ordering::AcqRel)
         || (apply_hw_rt_off && GFX_ULTRA.load(Ordering::Relaxed));
-    let external_upscaler = larp_gpu::dlss::external_active();
+    let external_upscaler =
+        larp_gpu::dlss::external_active() || larp_gpu::dlss::external_requested();
     let keep_taa = keep_game_taa();
     let mut recalc_draw_scale = false;
     let mut frame_rate_queued = false;
