@@ -638,6 +638,25 @@ pub(crate) fn non_local_tight() -> bool {
     LAST_NON_LOCAL_TIGHT.load(Relaxed)
 }
 
+/// Lock-free, syscall-free VRAM + system RAM snapshot for fatal GPU error /
+/// `DEVICE_REMOVED` logs (`W15E-2`, `37-legend 0e99b3d5`, GPL-3.0-or-later).
+pub(crate) fn fatal_snapshot_line() -> String {
+    let mb = |b: u64| b >> 20;
+    let vram = match cached_figures() {
+        Some(f) => format!(
+            "vram_used={}MiB vram_budget={}MiB vram_target={}MiB vram_sys={}MiB",
+            mb(f.used),
+            mb(f.budget),
+            mb(f.target()),
+            mb(f.system)
+        ),
+        None => "vram=unavailable".to_owned(),
+    };
+    let avail = crate::host::available_physical_ram().map_or_else(|| "?".to_owned(), |b| format!("{}MiB", mb(b)));
+    let total = crate::host::total_physical_ram().map_or_else(|| "?".to_owned(), |b| format!("{}MiB", mb(b)));
+    format!("{vram} non_local_tight={} ram_avail={avail} ram_total={total}", non_local_tight())
+}
+
 /// Current VRAM usage as a percentage of [`Figures::target`] (`0..=u32::MAX`),
 /// lock-free via [`cached_figures`] so callers (e.g. `texheap` adaptive spare
 /// sizing) never issue a DXGI syscall under a subsystem mutex.

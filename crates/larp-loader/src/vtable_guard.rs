@@ -75,7 +75,8 @@ pub fn build_stub(image_size: u32) -> Option<[u8; 27]> {
     Some(out)
 }
 
-/// Applies the `+0x4dfa570` vtable guard on retail 1.0.2.1 unless `LARP_VTABLE_GUARD=0`.
+/// Applies the `+0x4dfa570` vtable guard and `+0x27efb8` stale-job guard (`W15A-8`,
+/// `L11-moscow-squirrel 82eeaab`, GPL-3.0-or-later) on retail 1.0.2.1 unless `LARP_VTABLE_GUARD=0`.
 ///
 /// # Safety
 /// The image at `base` of `size` bytes is mapped and no title thread runs yet.
@@ -98,7 +99,118 @@ pub unsafe fn apply_asked(base: usize, size: usize, build_hash: &str) -> Option<
         }
         Patched::Failed(why) => tracing::warn!(why, "vtable guard: not patched"),
     }
+    // SAFETY: caller guarantees mapped image before title execution.
+    match unsafe { apply_stale_job_guard(base, size) } {
+        Patched::Done => tracing::info!(
+            "vtable guard: title+0x27efb8 stale-job vtable guarded against non-.rdata targets (W15A-8)"
+        ),
+        Patched::Differs => {
+            tracing::warn!("vtable guard: not patched, bytes at title+0x27efb8 differ")
+        }
+        Patched::Failed(why) => tracing::warn!(why, "vtable guard: title+0x27efb8 not patched"),
+    }
     Some(res)
+}
+
+/// Retail `1.0.2.1` stale-job site (`W15A-8`, `L11-moscow-squirrel 82eeaab`).
+pub const JOB_SITE_RVA: usize = 0x0027_efb8;
+const JOB_STOCK_BYTES: [u8; 9] = [
+    0x49, 0x8b, 0x07, // mov rax, [r15]
+    0x4c, 0x89, 0xf9, // mov rcx, r15
+    0xff, 0x50, 0x08, // call qword ptr [rax+8]
+];
+const RDATA_START_RVA: u32 = 0x05f4_1000;
+const RDATA_LEN: u32 = 0x067e_1c0c - RDATA_START_RVA;
+
+/// Builds the position-independent stale-job guard stub (`W15A-8`):
+/// checks `[r15]` lies in `[rdata_start, rdata_start + rdata_len)` before
+/// executing `mov rcx, r15; call [rax+8]`, returning straight to `ret_addr`.
+pub fn build_stale_job_stub(rdata_start: u64, rdata_len: u32, ret_addr: u64) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    let mut i = 0;
+    // mov rax, [r15]
+    out[i..i + 3].copy_from_slice(&[0x49, 0x8b, 0x07]);
+    i += 3;
+    // mov rcx, rdata_start
+    out[i..i + 2].copy_from_slice(&[0x48, 0xb9]);
+    i += 2;
+    out[i..i + 8].copy_from_slice(&rdata_start.to_le_bytes());
+    i += 8;
+    // mov rdx, rax
+    out[i..i + 3].copy_from_slice(&[0x48, 0x89, 0xc2]);
+    i += 3;
+    // sub rdx, rcx
+    out[i..i + 3].copy_from_slice(&[0x48, 0x29, 0xca]);
+    i += 3;
+    // cmp rdx, rdata_len
+    out[i..i + 3].copy_from_slice(&[0x48, 0x81, 0xfa]);
+    i += 3;
+    out[i..i + 4].copy_from_slice(&rdata_len.to_le_bytes());
+    i += 4;
+    // jae skip (+6 bytes: mov rcx, r15; call [rax+8])
+    out[i..i + 2].copy_from_slice(&[0x73, 0x06]);
+    i += 2;
+    // mov rcx, r15
+    out[i..i + 3].copy_from_slice(&[0x4c, 0x89, 0xf9]);
+    i += 3;
+    // call qword ptr [rax+8]
+    out[i..i + 3].copy_from_slice(&[0xff, 0x50, 0x08]);
+    i += 3;
+    // skip: jmp qword ptr [rip+0] (abs64 ret_addr)
+    out[i..i + 6].copy_from_slice(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]);
+    i += 6;
+    out[i..i + 8].copy_from_slice(&ret_addr.to_le_bytes());
+    debug_assert_eq!(i + 8, out.len());
+    out
+}
+
+unsafe fn apply_stale_job_guard(base: usize, size: usize) -> Patched {
+    if JOB_SITE_RVA
+        .checked_add(JOB_STOCK_BYTES.len())
+        .is_none_or(|end| end > size)
+        || (RDATA_START_RVA as usize).saturating_add(RDATA_LEN as usize) > size
+    {
+        return Patched::Failed("outside the image");
+    }
+    let at = base + JOB_SITE_RVA;
+    // SAFETY: checked inside mapped image above.
+    let there = unsafe { std::slice::from_raw_parts(at as *const u8, JOB_STOCK_BYTES.len()) };
+    if there != JOB_STOCK_BYTES {
+        return Patched::Differs;
+    }
+    let Ok(page) = crate::tls::near(at, 4096) else {
+        return Patched::Failed("no room for stub near title");
+    };
+    let to = page as usize;
+    let Ok(rel) = i32::try_from(to as i64 - (at + 5) as i64) else {
+        return Patched::Failed("stub out of rel32 reach");
+    };
+    let stub = build_stale_job_stub(
+        (base as u64).wrapping_add(u64::from(RDATA_START_RVA)),
+        RDATA_LEN,
+        (at + JOB_STOCK_BYTES.len()) as u64,
+    );
+    let mut patch = [0x90u8; JOB_STOCK_BYTES.len()];
+    patch[0] = 0xE9;
+    patch[1..5].copy_from_slice(&rel.to_le_bytes());
+
+    let mut old = 0u32;
+    // SAFETY: fresh RW page from `tls::near`, made RX before publishing `jmp`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(stub.as_ptr(), page, stub.len());
+        if VirtualProtect(page.cast(), 4096, PAGE_EXECUTE_READ, &mut old) == 0 {
+            return Patched::Failed("VirtualProtect(stub) failed");
+        }
+        FlushInstructionCache(GetCurrentProcess(), page.cast(), stub.len());
+        let mut old_code = 0u32;
+        if !crate::windows::protect_for_patch(at, patch.len(), PAGE_EXECUTE_READWRITE, &mut old_code) {
+            return Patched::Failed("VirtualProtect(site) failed");
+        }
+        std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
+        crate::windows::restore_after_patch(at, patch.len(), old_code);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, patch.len());
+    }
+    Patched::Done
 }
 
 unsafe fn apply(base: usize, size: usize) -> Patched {
@@ -191,5 +303,17 @@ mod tests {
             assert_eq!(f((base + image_size as usize) as u64, fake_rdx), 0);
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn stale_job_stub_encodes_rdata_bounds_and_return_jump() {
+        let stub = build_stale_job_stub(0x1_45f4_1000, RDATA_LEN, 0x1_4027_efc1);
+        assert_eq!(&stub[0..3], &[0x49, 0x8b, 0x07]);
+        assert_eq!(&stub[3..5], &[0x48, 0xb9]);
+        assert_eq!(u64::from_le_bytes(stub[5..13].try_into().unwrap()), 0x1_45f4_1000);
+        assert_eq!(&stub[22..26], &RDATA_LEN.to_le_bytes());
+        assert_eq!(&stub[26..28], &[0x73, 0x06]);
+        assert_eq!(&stub[34..40], &[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(u64::from_le_bytes(stub[40..48].try_into().unwrap()), 0x1_4027_efc1);
     }
 }

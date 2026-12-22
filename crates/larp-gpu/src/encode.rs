@@ -739,6 +739,7 @@ impl ChunkHandle {
             }
         } else {
             let _zone = larp_tracy::zone_fine!("encode: wait chunk");
+            let _await_guard = larp_core::TranslatorWaitGuard::enter();
             CHUNKS_BLOCKED_WAIT.fetch_add(1, Ordering::Relaxed);
             let mut guard = self.slot.result.lock().unwrap_or_else(|e| e.into_inner());
             while matches!(*guard, SlotOut::Pending) {

@@ -6109,6 +6109,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
     }
     tracing::error!("{text}");
+    tracing::error!("fatal memory snapshot: {}", crate::cardmem::fatal_snapshot_line());
     flush_failure_telemetry_try_lock();
     // Bounded <=250 ms flush of async stderr logs on DEVICE_REMOVED (`W8A-19` clean-room)
     // so DRED / page-fault diagnostics are persisted before abort or process termination.

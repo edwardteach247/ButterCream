@@ -412,17 +412,37 @@ impl Staging {
         let mut switched_finished = None;
         if !self.has_room(len) {
             let finished = crate::host::finished();
-            let free = self
+            // W15C-1 (`94-vi-engine 765e310`): prefer a best-fit unfinished arena
+            // tail (writes stay strictly in `[used..ARENA)` never read by prior GPU
+            // commands) before claiming a reusable arena or allocating a new 16 MiB slab.
+            let tail_fit = self
                 .arenas
                 .iter()
-                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+                .enumerate()
+                .filter_map(|(i, slot)| {
+                    let a = slot.as_ref()?;
+                    if a.usage.reusable(finished) {
+                        return None;
+                    }
+                    let (_, end) = arena_cut_span(a.used, len, true)?;
+                    Some((ARENA - end, i))
+                })
+                .min_by_key(|&(rem, i)| (rem, i))
+                .map(|(_, i)| i);
+            let free = tail_fit.or_else(|| {
+                self.arenas
+                    .iter()
+                    .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)))
+            });
             let Some(i) = free else {
                 return Err(want(false));
             };
             let a = self.arenas[i].as_mut().unwrap();
-            let was_idle = a.usage.idle_since.is_some();
-            a.used = 0;
-            self.note_idle_reused(was_idle);
+            if tail_fit.is_none() {
+                let was_idle = a.usage.idle_since.is_some();
+                a.used = 0;
+                self.note_idle_reused(was_idle);
+            }
             self.current = Some(i);
             switched_finished = Some(finished);
         }
@@ -556,15 +576,32 @@ impl Staging {
         let mut switched_finished = None;
         if !has_room_aligned(self) {
             let finished = crate::host::finished();
-            let free = self
+            let tail_fit = self
                 .arenas
                 .iter()
-                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+                .enumerate()
+                .filter_map(|(i, slot)| {
+                    let a = slot.as_ref()?;
+                    if a.usage.reusable(finished) {
+                        return None;
+                    }
+                    let (_, end) = arena_cut_span(a.used, len, false)?;
+                    Some((ARENA - end, i))
+                })
+                .min_by_key(|&(rem, i)| (rem, i))
+                .map(|(_, i)| i);
+            let free = tail_fit.or_else(|| {
+                self.arenas
+                    .iter()
+                    .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)))
+            });
             if let Some(i) = free {
                 let a = self.arenas[i].as_mut().unwrap();
-                let was_idle = a.usage.idle_since.is_some();
-                a.used = 0;
-                self.note_idle_reused(was_idle);
+                if tail_fit.is_none() {
+                    let was_idle = a.usage.idle_since.is_some();
+                    a.used = 0;
+                    self.note_idle_reused(was_idle);
+                }
                 self.current = Some(i);
             } else {
                 let Some(m) = made.take() else {
