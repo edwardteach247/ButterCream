@@ -57,12 +57,17 @@ const EXPECTED_SLICE_WORKERS: u32 = (NUM_WORKERS - 1) as u32;
 const JOIN_SPIN_ITERS: u32 = 128;
 const MIN_SLICE_ITEMS: u32 = 96;
 const CHUNK_SIZE: u32 = 24;
-const D918_SLAB_SIZE: u32 = 256;
-const D918_MID_SLAB_SIZE: u32 = 128;
-const D918_TAIL_SLAB_SIZE: u32 = 64;
-const D918_MID_THRESHOLD: u32 = 2048;
-const D918_TAIL_THRESHOLD: u32 = 512;
-const D918_REFILL_HEADROOM: u32 = 64;
+// Sized so a 24-entity chunk never hits the per-worker `FN_D918_CAP` ceiling
+// mid-chunk (the root cause of the coastal condo `STATE R <-> M` / `OVER`
+// BLAS-eviction storm when slabs were 256/64). Refilled only at chunk
+// boundaries (`stub_slice_bounds` / `stub_chunk_next`), never inside
+// `stub_prefetch` (refilling at `0x0326_26FF` repeatedly evicted `0x1d..92700-96500`).
+const D918_SLAB_SIZE: u32 = 1024;
+const D918_MID_SLAB_SIZE: u32 = 512;
+const D918_TAIL_SLAB_SIZE: u32 = 256;
+const D918_MID_THRESHOLD: u32 = 4096;
+const D918_TAIL_THRESHOLD: u32 = 1536;
+const D918_REFILL_HEADROOM: u32 = 384;
 
 // Cloned code regions (RVAs from image base; verified 0 indirect jumps via full `.pdata` closure).
 const R_MAIN_START: usize = 0x0326_1FD0;
@@ -726,9 +731,9 @@ fn emit_spinlock_call_wrapper(
 /// Emits a per-worker cold refill helper for `d918` material staging (`V5-A4`):
 /// - Clobbers only `eax` and `EFLAGS` (saves/restores `rcx`, `rdx`, `r8`, `r9`;
 ///   zero XMM touches and stack-alignment-agnostic).
-/// - Adaptive slab tapering (`256` -> `128` below 2048 remaining -> `64` below
-///   512 remaining), clamped to `min(slab, remaining)` via `lock cmpxchg` so
-///   `[d918_next]` NEVER overshoots `[d918_gcap]` (`8192`).
+/// - Adaptive slab tapering (`1024` -> `512` below 4096 remaining -> `256` below
+///   1536 remaining), clamped to `min(slab, remaining)` via `lock cmpxchg` so
+///   `[d918_next]` NEVER overshoots `[d918_gcap]` (`16384` on build 1.0.2.1).
 /// - Contiguous in-place extension when `[w_d918_cap] == [d918_next]` (`0`
 ///   abandoned slots).
 /// - Tail-preservation guard: never abandons `have` slots in the current slab
@@ -754,8 +759,9 @@ fn emit_d918_refill_fn(
     cw.emit(&[0x31, 0xC0]); // xor eax, eax
     cw.emit(&[0x41, 0x89, 0xC1]); // mov r9d, eax
 
-    // Re-check headroom (keeps standalone calls & fast-path consistent).
-    cw.emit(&[0x41, 0x83, 0xF9, D918_REFILL_HEADROOM as u8]); // cmp r9d, 64
+    // Re-check headroom (keeps standalone calls & fast-path consistent; imm32 for >=128).
+    cw.emit(&[0x41, 0x81, 0xF9]);
+    cw.emit(&D918_REFILL_HEADROOM.to_le_bytes()); // cmp r9d, 256
     let jae_done_headroom = cw.buf.len();
     cw.emit(&[0x0F, 0x83, 0, 0, 0, 0]); // jae .done
 
@@ -768,7 +774,7 @@ fn emit_d918_refill_fn(
     cw.emit(&[0x0F, 0x83, 0, 0, 0, 0]); // jae .done
     cw.emit(&[0x29, 0xC1]); // sub ecx, eax (ecx = rem = gcap - next > 0)
 
-    // Adaptive slab taper in edx: 256 (>= 2048), 128 (512..2048), 64 (< 512).
+    // Adaptive slab taper in edx: 1024 (>= 4096), 512 (1536..4096), 256 (< 1536).
     cw.emit(&[0xBA]);
     cw.emit(&D918_SLAB_SIZE.to_le_bytes()); // mov edx, 256
     cw.emit(&[0x81, 0xF9]);
@@ -1752,6 +1758,28 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
             cw.emit_jmp_rel32(region_clones[0] + (0x0326_477B - R_MAIN_START))?;
         }
 
+        // Shared per-worker `d918` refill stub + fast check (chunk boundaries only).
+        let d918_next_addr = shared_data_addr(OFF_D918_NEXT);
+        let d918_gcap_addr = shared_data_addr(OFF_D918_GLOBAL_CAP);
+        let w_d918_addr = worker_data_addr(w, OFF_D918);
+        let w_d918_cap_addr = worker_data_addr(w, OFF_D918_CAP);
+        let stub_d918_refill = emit_d918_refill_fn(
+            &mut cw,
+            d918_next_addr,
+            d918_gcap_addr,
+            w_d918_addr,
+            w_d918_cap_addr,
+        )?;
+        let emit_d918_refill = |cw: &mut CodeWriter| -> anyhow::Result<()> {
+            cw.emit_rel32_at(&[0x0F, 0xB7, 0x05], w_d918_addr)?; // movzx eax, word ptr [w_d918]
+            cw.emit(&[0x05]);
+            cw.emit(&D918_REFILL_HEADROOM.to_le_bytes()); // add eax, 384
+            cw.emit_rel32_at(&[0x3B, 0x05], w_d918_cap_addr)?; // cmp eax, [w_d918_cap]
+            cw.emit(&[0x76, 0x05]); // jbe +5 (skip 5-byte call when headroom >= 384)
+            cw.emit_call_rel32(stub_d918_refill)?;
+            Ok(())
+        };
+
         // Per-worker software prefetch stub at `0x1432626FF`.
         cw.align(16);
         let stub_prefetch = cw.pc();
@@ -1789,37 +1817,13 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
 
         // Dynamic `AtomicU32` chunk-stealing stubs at `0x143262640` (first chunk, preserves `rax`)
         // and `0x143262907` (next chunk when current chunk finishes; jumps directly to `0x1432626DD`).
-        // Also refills the worker's `d918` 640-slot slab on chunk boundaries so `d918` has zero
-        // static-partition holes and never hits per-worker ceilings!
         let (stub_slice_bounds, stub_chunk_next) = {
             let chunk_next_addr = shared_data_addr(OFF_CHUNK_NEXT);
             let chunk_total_addr = shared_data_addr(OFF_CHUNK_TOTAL);
-            let d918_next_addr = shared_data_addr(OFF_D918_NEXT);
-            let d918_gcap_addr = shared_data_addr(OFF_D918_GLOBAL_CAP);
-            let w_d918_addr = worker_data_addr(w, OFF_D918);
-            let w_d918_cap_addr = worker_data_addr(w, OFF_D918_CAP);
             let ep_target = if w == 0 {
                 region_clones[0] + (0x0326_5E57 - R_MAIN_START)
             } else {
                 region_clones[0] + (0x0326_5FEA - R_MAIN_START)
-            };
-
-            let stub_d918_refill = emit_d918_refill_fn(
-                &mut cw,
-                d918_next_addr,
-                d918_gcap_addr,
-                w_d918_addr,
-                w_d918_cap_addr,
-            )?;
-
-            let emit_d918_refill = |cw: &mut CodeWriter| -> anyhow::Result<()> {
-                cw.emit_rel32_at(&[0x0F, 0xB7, 0x05], w_d918_addr)?; // movzx eax, word ptr [w_d918]
-                cw.emit(&[0x05]);
-                cw.emit(&D918_REFILL_HEADROOM.to_le_bytes()); // add eax, 64
-                cw.emit_rel32_at(&[0x3B, 0x05], w_d918_cap_addr)?; // cmp eax, [w_d918_cap]
-                cw.emit(&[0x76, 0x05]); // jbe +5 (skip 5-byte call when headroom >= 64)
-                cw.emit_call_rel32(stub_d918_refill)?;
-                Ok(())
             };
 
             cw.align(16);
@@ -2900,50 +2904,50 @@ mod tests {
             )
         };
 
-        // 1. Initial claim far from cap (`c21-maxfps` starting at next=4, gcap=8192): full 256 slab.
-        set_state(4, 8192, 0, 0);
+        // 1. Initial claim far from cap (`next=4, gcap=16384`): full 1024 slab.
+        set_state(4, 16384, 0, 0);
         call_refill();
-        assert_eq!(get_state(), (260, 4, 260));
+        assert_eq!(get_state(), (1028, 4, 1028));
 
-        // 2. Sufficient headroom (`have == 64`): no refill.
-        set_state(260, 8192, 196, 260);
+        // 2. Sufficient headroom (`have == 384`): no refill.
+        set_state(1028, 16384, 644, 1028);
         call_refill();
-        assert_eq!(get_state(), (260, 196, 260));
+        assert_eq!(get_state(), (1028, 644, 1028));
 
-        // 3. Contiguous in-place extension (`w_cap == next`): extends without abandoning 60 unused slots!
-        set_state(260, 8192, 200, 260);
+        // 3. Contiguous in-place extension (`w_cap == next`): extends without abandoning unused slots!
+        set_state(1028, 16384, 780, 1028);
         call_refill();
-        assert_eq!(get_state(), (516, 200, 516));
+        assert_eq!(get_state(), (2052, 780, 2052));
 
-        // 4. Mid taper (`rem = 1992 < 2048`, non-contiguous): grants 128 slab.
-        set_state(6200, 8192, 5000, 5020);
+        // 4. Mid taper (`rem = 3384 < 4096`, non-contiguous): grants 512 slab.
+        set_state(13000, 16384, 10000, 10020);
         call_refill();
-        assert_eq!(get_state(), (6328, 6200, 6328));
+        assert_eq!(get_state(), (13512, 13000, 13512));
 
-        // 5. Tail taper (`rem = 392 < 512`, non-contiguous): grants 64 slab.
-        set_state(7800, 8192, 7000, 7010);
+        // 5. Tail taper (`rem = 1084 < 1536`, non-contiguous): grants 256 slab.
+        set_state(15300, 16384, 14000, 14010);
         call_refill();
-        assert_eq!(get_state(), (7864, 7800, 7864));
+        assert_eq!(get_state(), (15556, 15300, 15556));
 
-        // 6. Tail-preservation guard: never abandon 50 slots just to claim 32 remaining slots!
-        set_state(8160, 8192, 7700, 7750);
+        // 6. Tail-preservation guard: never abandon 100 slots just to claim 64 remaining slots!
+        set_state(16320, 16384, 15000, 15100);
         call_refill();
-        assert_eq!(get_state(), (8160, 7700, 7750));
+        assert_eq!(get_state(), (16320, 15000, 15100));
 
-        // 7. Exact cap clamping (`rem = 20`, `have = 0`): advances `next` to EXACTLY 8192 (never 8196!).
-        set_state(8172, 8192, 8100, 8100);
+        // 7. Exact cap clamping (`rem = 20`, `have = 0`): advances `next` to EXACTLY 16384.
+        set_state(16364, 16384, 16200, 16200);
         call_refill();
-        assert_eq!(get_state(), (8192, 8172, 8192));
+        assert_eq!(get_state(), (16384, 16364, 16384));
 
-        // 8. Contiguous near exact cap (`rem = 12`, `have = 40`): extends to 8192 with 0 slots wasted!
-        set_state(8180, 8192, 8140, 8180);
+        // 8. Contiguous near exact cap (`rem = 12`, `have = 72`): extends to 16384 with 0 slots wasted!
+        set_state(16372, 16384, 16300, 16372);
         call_refill();
-        assert_eq!(get_state(), (8192, 8140, 8192));
+        assert_eq!(get_state(), (16384, 16300, 16384));
 
-        // 9. Saturated cap (`next == 8192`): no-op, never overflows cap or clobbers worker slab.
-        set_state(8192, 8192, 8180, 8192);
+        // 9. Saturated cap (`next == 16384`): no-op, never overflows cap or clobbers worker slab.
+        set_state(16384, 16384, 16372, 16384);
         call_refill();
-        assert_eq!(get_state(), (8192, 8180, 8192));
+        assert_eq!(get_state(), (16384, 16372, 16384));
 
         unsafe { VirtualFree(page as *mut c_void, 0, MEM_RELEASE) };
     }

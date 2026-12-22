@@ -9,7 +9,7 @@
 //! GPL-3.0-or-later; see `NOTICE-ZROX.md`).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Fixed 64 KiB-aligned address for the host<->guest benchmark IPC page.
@@ -101,9 +101,71 @@ pub struct BenchShare {
     pub tour_path: [u8; 512],
     pub heading_bits: AtomicU32,
     pub pitch_bits: AtomicU32,
+    pub _pad_glide: AtomicU32,
+    pub cam_glide: BenchCamGlide,
+}
+
+/// Camera glide mode driven every frame by the host's pre-camera-update hook.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CamGlideMode {
+    Off = 0,
+    Glide = 1,
+    StreetGlide = 2,
+    Orbit = 3,
+    Pan360 = 4,
+}
+
+impl CamGlideMode {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Glide,
+            2 => Self::StreetGlide,
+            3 => Self::Orbit,
+            4 => Self::Pan360,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Lock-free per-frame camera glide parameters written by `zrox_bench.dll` and
+/// evaluated once per game frame inside `apps/larp`'s `zrox_load` camera hook.
+#[repr(C)]
+pub struct BenchCamGlide {
+    /// Set to `1` by `larp.exe` when the per-frame camera hook verified and installed cleanly.
+    pub host_active: AtomicU32,
+    /// [`CamGlideMode`] discriminant (`0` = off).
+    pub mode: AtomicU32,
+    /// Seqlock counter: odd while writer updates, even when stable (`0` = unset).
+    pub seq: AtomicU32,
+    /// Active script camera handle (`i32` cast to `u32`).
+    pub cam_handle: AtomicU32,
+    /// QPC start timestamp in microseconds (same origin as `zrox_rt::sys::now_us`).
+    pub start_us: AtomicU64,
+    /// Pan/glide duration in microseconds.
+    pub dur_us: AtomicU64,
+    pub start_x_bits: AtomicU32,
+    pub start_y_bits: AtomicU32,
+    pub start_z_bits: AtomicU32,
+    pub delta_x_bits: AtomicU32,
+    pub delta_y_bits: AtomicU32,
+    pub delta_z_bits: AtomicU32,
+    pub cam_dz_bits: AtomicU32,
+    pub heading_deg_bits: AtomicU32,
+    pub pitch_deg_bits: AtomicU32,
+    pub orbit_radius_bits: AtomicU32,
+    /// Updated independently by `StreetGlide` ground raycasts; smoothed per frame on host.
+    pub ground_target_z_bits: AtomicU32,
+    /// Total times the per-frame camera hook fired.
+    pub hook_calls: AtomicU32,
+    /// Updates applied during the current `CameraPan`.
+    pub glide_updates: AtomicU32,
+    /// Worst wall-clock gap (us) between consecutive updates during the current `CameraPan`.
+    pub max_gap_us: AtomicU32,
 }
 
 const _: () = {
+    assert!(size_of::<BenchCamGlide>() == 88);
     assert!(size_of::<BenchShare>() <= 4096);
 };
 
@@ -536,7 +598,7 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
                 // R2-4 P0 #1: seal active ID3D12PipelineLibrary1 shard + drain blob writer,
                 // drain async screenshot jobs (including burst PNG aliases), and restore
                 // auto-toggled Windows HDR before `ExitProcess` skips normal shutdown.
-                crate::screenshot::drain(std::time::Duration::from_secs(5));
+                crate::screenshot::drain(std::time::Duration::from_secs(30));
                 crate::pipeline::blobs::end();
                 crate::shader_cache::flush();
                 crate::hdrauto::restore();
@@ -865,6 +927,24 @@ mod tests {
         assert_eq!(std::mem::offset_of!(BenchShare, tour_path), 156);
         assert_eq!(std::mem::offset_of!(BenchShare, heading_bits), 668);
         assert_eq!(std::mem::offset_of!(BenchShare, pitch_bits), 672);
+        assert_eq!(std::mem::offset_of!(BenchShare, cam_glide), 680);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, host_active), 0);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, mode), 4);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, seq), 8);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, cam_handle), 12);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, start_us), 16);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, dur_us), 24);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, start_x_bits), 32);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, delta_x_bits), 44);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, cam_dz_bits), 56);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, heading_deg_bits), 60);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, pitch_deg_bits), 64);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, orbit_radius_bits), 68);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, ground_target_z_bits), 72);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, hook_calls), 76);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, glide_updates), 80);
+        assert_eq!(std::mem::offset_of!(BenchCamGlide, max_gap_us), 84);
+        assert_eq!(size_of::<BenchShare>(), 768);
     }
 
     #[test]

@@ -703,7 +703,10 @@ fn encode(
     bytes: u32,
     pixels: &[u8],
 ) -> anyhow::Result<()> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp_path = PathBuf::from(tmp);
+    let wide: Vec<u16> = tmp_path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: live WIC objects on saver thread; `pixels` holds `height * width * bytes` bytes.
     let written = unsafe {
         (|| -> anyhow::Result<()> {
@@ -724,13 +727,24 @@ fn encode(
             frame.WritePixels(height, stride, pixels)?;
             frame.Commit()?;
             encoder.Commit()?;
+            drop(frame);
+            drop(encoder);
+            drop(stream);
             Ok(())
         })()
     };
-    if written.is_err() {
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if path.exists() {
         let _ = std::fs::remove_file(path);
     }
-    written
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

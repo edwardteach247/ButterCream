@@ -57,7 +57,7 @@ ByteAddressBuffer open_raw_word(uint w, out uint base_off)
 {
     bool hi = (w >> 31u) != 0u;
     uint sh = t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
-    base_off = select(hi, w << 4u, sh);
+    base_off = select(hi, (w << 4u) | ((w >> 26u) & 12u), sh);
     uint slot = min(select(hi, HEAP_VIEW_SLOT, w), NULL_VIEW_SLOT);
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
     return buf;
@@ -245,7 +245,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float2 prevUV = mad(mvScale, mv, uv);
 
     // 5. Temporal reprojection and diffuse GI accumulation.
-    bool4  specValid = false;
     float4 reprojW = 0.0f;
     float3 diffOut = curDiff;
     float  blendFactor = 0.0f;
@@ -272,10 +271,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         Texture2D<float4> prevNormTex  = ResourceDescriptorHeap[min(tab1_384.z, NULL_VIEW_SLOT)];
         Texture2D<float4> prevMetaTex  = ResourceDescriptorHeap[min(tab1_128.x, NULL_VIEW_SLOT)];
 
-        float4 signedDepth = prevDepthTex.GatherRed(s0, gatherUV);
-        // Signed linear depth encodes whether the previous pixel wrote specular GI (`16-darlinglucia` `b72889c`).
-        specValid = signedDepth < 0.0f;
-        float4 gPrevDepth = abs(signedDepth);
+        float4 gPrevDepth = abs(prevDepthTex.GatherRed(s0, gatherUV));
         float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
         float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
         uint4  gPrevMeta  = asuint(prevMetaTex.GatherRed(s0, gatherUV));
@@ -323,8 +319,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
         uint4  tapClass = gPrevMeta >> 6u;
         float4 tapHist = (float4)(gPrevMeta & 15u);
 
-        // Reject zero-history taps and disocclusions before renormalization (`16-darlinglucia` `b72889c`).
-        tapValid = and(tapValid, and(tapHist > 0.0f, relDz < 0.05f));
         float4 disocc = select(tapClass == surfaceClass, saturate(relDz * depthRejScale), 1.0f);
         float accNormalConf = 0.0f;
 
@@ -511,18 +505,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float4 gSpecR = prevSpecTex.GatherRed(s1, gatherUV);
             float4 gSpecG = prevSpecTex.GatherGreen(s1, gatherUV);
             float4 gSpecB = prevSpecTex.GatherBlue(s1, gatherUV);
-            float4 sw = select(specValid, reprojW, 0.0f);
-            float support = dot(sw, float4(1, 1, 1, 1));
-            if (support > 0.00001f)
-            {
-                float3 prevSpec = weighted_gather_rgb(
-                    sw / support,
-                    select(specValid, gSpecR, 0.0f),
-                    select(specValid, gSpecG, 0.0f),
-                    select(specValid, gSpecB, 0.0f)
-                ) * prevExp;
-                tmSpec = lerp(tmSpec, tonemap_fwd(prevSpec, tonemapScale), (blendFactor * specHistFactor) * viewAlign * saturate(support));
-            }
+            float3 prevSpec = weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB) * prevExp;
+            float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
+            tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
         }
 
         float3 specFinal = tonemap_inv(tmSpec, tonemapScale) * expCur.y;

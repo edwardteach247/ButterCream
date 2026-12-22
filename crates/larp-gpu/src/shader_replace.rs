@@ -303,7 +303,7 @@ const AMD_COMMITTED_GUARD_HASHES: &[u64] = &[
     0xa1b2_0bc4_7e3c_9597,
     0xa74a_0746_279f_960d,
     0xaeb9_3e08_8825_0bd3,
-    0xb58e_b3ca_6ee4_6427,
+    // 0xb58e_b3ca_6ee4_6427 retired: balcony/tree single-frame GI flash (`84 <-> 185`) & 1.21x shift; translated DXIL uses host ray queries via emit/sites/table.rs.
     0xbe59_cd59_3738_e557,
     0xf22a_76fc_b967_ee59,
 ];
@@ -510,7 +510,7 @@ fn skip_audited_w10b1(hash: &str, stage: &str) -> bool {
 /// V6-B1c (`47-clancy-larp 30603f8`, GPL-3.0-or-later): compute replacements an AMD card leaves
 /// to the translation when `LARP_AMD_REPLACE_EXCLUDE` is unset. `a1bf269d5b19f025`
 /// (`CS_SortRayTiles`, the scattering chain's wave32 radix sort) costs more on AMD than the
-/// translation, which runs in native wave64. The remaining seven are the ray-walk replacements
+/// translation, which runs in native wave64. The remaining six are the ray-walk replacements
 /// whose walks are all listed in `larp-shader::emit::sites::table` and whose console-cap loops
 /// triggered AMD RX 6000/7000/9000 DRED removals. Set `LARP_AMD_REPLACE_EXCLUDE` to a list of
 /// hashes (separated by spaces, commas, semicolons, or tabs) to override, or to `""` to keep
@@ -521,7 +521,6 @@ const AMD_EXCLUDED: &[&str] = &[
     "32ed072b9f845048",
     "3592426e3e9142d8",
     "36f04a4ed0ad1d9b",
-    "b58eb3ca6ee46427",
     "f22a76fcb967ee59",
     "f607780aa8e502d0",
 ];
@@ -3860,7 +3859,7 @@ mod tests {
         let intel_only_count = loaded.values().filter(|f| f.intel_only).count();
         assert_eq!(intel_only_count, 11, "expected 11 Intel Arc-only low-scratch compute shaders");
         let bmg_count = loaded.values().filter(|f| f.battlemage.is_some()).count();
-        assert_eq!(bmg_count, 17, "expected 17 Battlemage guarded RT shader copies");
+        assert_eq!(bmg_count, 16, "expected 16 Battlemage guarded RT shader copies");
         for pbr in ["48e74d16cbfa45e3", "1cd9bc634417a981", "21e71a8255a23fba", "78a7a69c077ecfdc"] {
             let h = ReplacementHash::parse(pbr).unwrap();
             let f = loaded.get(&(h, "pixel")).unwrap_or_else(|| panic!("missing PBR shader {pbr}"));
@@ -4430,10 +4429,10 @@ mod tests {
     #[test]
     fn committed_guard_for_hash_enables_amd_rtgi_gathers_only() {
         let g0 = ReplacementHash::parse("3592426e3e9142d8").unwrap();
-        let g1 = ReplacementHash::parse("b58eb3ca6ee46427").unwrap();
+        let g1 = ReplacementHash::parse("a74a0746279f960d").unwrap();
         let other = ReplacementHash::parse("002e93a6cc2aa355").unwrap();
 
-        assert_eq!(AMD_COMMITTED_GUARD_HASHES.len(), 13);
+        assert_eq!(AMD_COMMITTED_GUARD_HASHES.len(), 12);
         // Default: Intel Windows gets all; AMD gets only the 13 guarded RT hashes; NVIDIA gets none.
         for &raw in AMD_COMMITTED_GUARD_HASHES {
             let h = ReplacementHash(raw);
@@ -4457,8 +4456,8 @@ mod tests {
         const SORT: &str = "a1bf269d5b19f025";
         const OTHER: &str = "191ecaed66eea3b1";
 
-        assert_eq!(AMD_EXCLUDED.len(), 8);
-        // Default unset: excludes CS_SortRayTiles + 7 ray-walk hashes on AMD compute only.
+        assert_eq!(AMD_EXCLUDED.len(), 7);
+        // Default unset: excludes CS_SortRayTiles + 6 ray-walk hashes on AMD compute only.
         for &hash in AMD_EXCLUDED {
             assert!(amd_excluded_for(hash, "compute", true, None), "{hash}");
             assert!(
