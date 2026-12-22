@@ -5843,7 +5843,7 @@ void comp_main()
                             uint _18179 = _12351 << 10u;
                             uint _18258 = 268433408u & (_12355 << 11u);
                             uint _18278 = min(asuint(asfloat(table_lists.Load<uint>((_18156 >> 2u) * 4 + 0))), NULL_SLOT);
-                            heap_RWBuffer_float4(_18278)[min(_18165, 134217727u)] = asfloat((((uint((_18172 == 0.0f) ? 0.0f : _18173) << 16u) | (_12348 << 27u)) | ((0u != _18073) ? 32768u : 0u)) | (32767u & ((_18066 & 4294901760u) | ((uint(asuint16(float16_t(asfloat(_12974)))) & 65535u) & 65535u)))).xxxx;
+                            heap_RWBuffer_float4(_18278)[min(_18165, 134217727u)] = asfloat((((uint((_18172 == 0.0f) ? 0.0f : _18173) << 16u) | (_12348 << 27u)) | ((0u != _18073) ? 32768u : 0u)) | (32767u & ((_18066 & 4294901760u) | ((f32tof16(asfloat(_12974)) & 65535u) & 65535u)))).xxxx;
                             heap_RWBuffer_float4(_18278)[min((1u + _18165), 134217727u)] = asfloat(((130048u & _18179) | (_12352 << 17u)) | (1023u & _12349)).xxxx;
                             heap_RWBuffer_float4(_18278)[min((2u + _18165), 134217727u)] = asfloat((((((0u != _12357) ? 2147483648u : 0u) | ((0u != _12356) ? 1073741824u : 0u)) | uint((_18167 == 0.0f) ? 0.0f : _18168)) | _18258) | ((0u != _18069) ? 268435456u : 0u)).xxxx;
                             heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_172 + 416u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[min(uint(_18160), 134217727u)] = asfloat(_12347).xxxx;

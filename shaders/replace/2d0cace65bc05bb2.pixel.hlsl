@@ -5,7 +5,7 @@
 // - b1, space0: UserData (16 dwords): ud[2].x = tab0, ud[2].z = flagBits, ud[3].y = hairInstIdx
 // - t252, space1: descriptor table slot lists
 // - t253, space1: per-slot raw buffer view byte shifts
-// - Inputs: SV_Position (xyz), nointerpolation uint TEXCOORD0, float TEXCOORD6, SV_Barycentrics
+// - Inputs: SV_Position (xyz), nointerpolation uint TEXCOORD0, float TEXCOORD6 (unused SV_Barycentrics dropped for Pascal/Polaris compat)
 // - Output: uint2 SV_Target0
 //
 // Optimizations vs translated DXIL (321 lines -> ~145 lines):
@@ -51,7 +51,6 @@ struct PSIn
     float4 pos  : SV_Position;
     nointerpolation uint tc0 : TEXCOORD0;
     float  tc6  : TEXCOORD6;
-    float3 bary : SV_Barycentrics;
 };
 
 uint2 main(PSIn inp) : SV_Target0

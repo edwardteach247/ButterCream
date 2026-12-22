@@ -3354,7 +3354,10 @@ impl HostPipeline {
                             !cs_samplers.is_empty(),
                             cache,
                         )
-                        .map_err(|e| format!("legacy Tier-B CS PSO refused: {e}"))?;
+                        .map_err(|e| {
+                            super::make::note_graphics_error(&e);
+                            format!("legacy Tier-B CS PSO refused: {e}")
+                        })?;
 
                         // 4) Compile pull-VS graphics PSO (empty InputLayout, TRIANGLE, depth_bounds).
                         let ps_bytes = expanded.ps_dxil.as_deref().unwrap_or(&[]);
@@ -3411,7 +3414,10 @@ impl HostPipeline {
                                 },
                             )
                         }
-                        .map_err(|e| format!("legacy Tier-B pull-VS PSO refused: {e}"))?;
+                        .map_err(|e| {
+                            super::make::note_graphics_error(&e);
+                            format!("legacy Tier-B pull-VS PSO refused: {e}")
+                        })?;
 
                         crate::host::name(&cs_pso, || format!("{shaders:?} (legacy expanded cs)"));
                         crate::host::name(&vs_pso, || format!("{shaders:?} (legacy expanded vs)"));
@@ -3530,10 +3536,13 @@ impl HostPipeline {
                                 crate::legacy::MeshExec::CornerVs { vertices_per_group },
                                 None,
                             )),
-                            Err(e) => try_tier_b_after_corner(
-                                e.code().0 as u32,
-                                format!("corner mesh graphics PSO refused: {e}"),
-                            ),
+                            Err(e) => {
+                                super::make::note_graphics_error(&e);
+                                try_tier_b_after_corner(
+                                    e.code().0 as u32,
+                                    format!("corner mesh graphics PSO refused: {e}"),
+                                )
+                            }
                         }
                     }
                 } else {
@@ -3629,6 +3638,7 @@ impl HostPipeline {
                                             )
                                         };
                                         if let Err(ref e) = made {
+                                            super::make::note_graphics_error(e);
                                             corner_hr.set(Some(e.code().0 as u32));
                                         }
                                         made
