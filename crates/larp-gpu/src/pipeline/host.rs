@@ -2479,7 +2479,8 @@ impl HostPipeline {
                             strides_param,
                             shifts_param,
                             root_uavs,
-                            walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                            walks_listed: !translated.replaced
+                                && !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                                 && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                             heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
                             quad,
@@ -2995,11 +2996,12 @@ impl HostPipeline {
                                 strides_param,
                                 shifts_param,
                                 root_uavs,
-                                walks_listed: !translated
-                                    .host
-                                    .root_srvs
-                                    .iter()
-                                    .any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                                walks_listed: !translated.replaced
+                                    && !translated
+                                        .host
+                                        .root_srvs
+                                        .iter()
+                                        .any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                                     && u64::from_str_radix(&shader.hash, 16)
                                         .is_ok_and(larp_shader::emit::sites::listed),
                                 heap_structures: !stage_fallback
