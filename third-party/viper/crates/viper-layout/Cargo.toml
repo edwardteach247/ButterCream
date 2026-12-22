@@ -1,0 +1,9 @@
+[package]
+name = "viper-layout"
+description = "The contract between viper-patch and the VIper runtime: the supported game build, the game addresses VIper uses (each with signature bytes), struct offsets, and the link-block ABI."
+version = "0.3.12"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/viper-community/viper"
+
+[dependencies]

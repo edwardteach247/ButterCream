@@ -1,12 +1,11 @@
 //! Host <-> Guest Benchmark IPC Page (`BenchShare`) and `tour-v1` phase stamper.
 //!
-//! Mapped at fixed virtual address `0x5A52_4F59_0000` (immediately adjacent to
-//! Z-ROX's `menu_share` page at `0x5A52_4F58_0000`) **only** when `LARP_BENCH`
+//! Mapped at fixed virtual address `0x5A52_4F59_0000` **only** when `LARP_BENCH`
 //! is active. When disabled, [`on_frame_end`] executes a single relaxed atomic
 //! load (`ACTIVE`) and returns immediately with zero overhead.
 //!
-//! Attribution: Integrates with `zrox_bench.dll` built on Z-ROX (KLVS and Z-ROX,
-//! GPL-3.0-or-later; see `NOTICE-ZROX.md`).
+//! Attribution: Integrates with `viper_bench.dll` built on VIper Framework
+//! (`v0.3.12`, GPL-3.0-or-later); retains KLVS and Z-ROX attributions.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -19,7 +18,7 @@ pub const MAGIC: u32 = 0x4243_424D;
 /// ABI version.
 pub const VERSION: u32 = 1;
 
-/// Benchmark execution phase reported by `zrox_bench.dll`.
+/// Benchmark execution phase reported by `viper_bench.dll`.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BenchPhase {
@@ -67,7 +66,7 @@ impl BenchPhase {
     }
 }
 
-/// Shared memory page layout between `larp.exe` and `zrox_bench.dll`.
+/// Shared memory page layout between `larp.exe` and `viper_bench.dll`.
 #[repr(C)]
 pub struct BenchShare {
     pub magic: AtomicU32,
@@ -128,8 +127,8 @@ impl CamGlideMode {
     }
 }
 
-/// Lock-free per-frame camera glide parameters written by `zrox_bench.dll` and
-/// evaluated once per game frame inside `apps/larp`'s `zrox_load` camera hook.
+/// Lock-free per-frame camera glide parameters written by `viper_bench.dll` and
+/// evaluated once per game frame inside `apps/larp`'s `viper_load` camera hook.
 #[repr(C)]
 pub struct BenchCamGlide {
     /// Set to `1` by `larp.exe` when the per-frame camera hook verified and installed cleanly.
@@ -140,7 +139,7 @@ pub struct BenchCamGlide {
     pub seq: AtomicU32,
     /// Active script camera handle (`i32` cast to `u32`).
     pub cam_handle: AtomicU32,
-    /// QPC start timestamp in microseconds (same origin as `zrox_rt::sys::now_us`).
+    /// QPC start timestamp in microseconds (same origin as `viper_rt::sys::now_us`).
     pub start_us: AtomicU64,
     /// Pan/glide duration in microseconds.
     pub dur_us: AtomicU64,
@@ -417,7 +416,7 @@ pub fn init(tour_path: &Path, phases_out: PathBuf, auto_exit: bool) -> Result<()
         tour = %tour_str,
         phases_out = %phases_out.display(),
         auto_exit,
-        "bench_ipc: BenchShare mapped and armed (KLVS and Z-ROX)"
+        "bench_ipc: BenchShare mapped and armed (VIper SDK v0.3.12; credit: KLVS and Z-ROX)"
     );
     Ok(())
 }
@@ -446,7 +445,7 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
             tracing::info!(
                 world_frames,
                 t_ms = now_unix_ms,
-                "bench_ipc: world ready & prewarm drained — signalling host_ready=1 to zrox_bench"
+                "bench_ipc: world ready & prewarm drained — signalling host_ready=1 to viper_bench"
             );
         }
     }
@@ -845,7 +844,7 @@ pub fn render_tour_json(tour_path: &str, events: &[PhaseEvent]) -> String {
     let mut j = String::with_capacity(4096);
     let _ = writeln!(j, "{{");
     let _ = writeln!(j, "  \"schema\": \"tour-v1\",");
-    let _ = writeln!(j, "  \"attribution\": \"KLVS and Z-ROX\",");
+    let _ = writeln!(j, "  \"attribution\": \"VIper Framework v0.3.12; KLVS and Z-ROX\",");
     let _ = writeln!(j, "  \"tour_path\": \"{}\",", json_escape(tour_path));
     let _ = writeln!(j, "  \"tour_start_ms\": {},", tour_start_ms.unwrap_or(0));
     let _ = writeln!(j, "  \"tour_end_ms\": {},", tour_end_ms.unwrap_or_else(|| events.last().map_or(0, |e| e.unix_ms)));
@@ -988,7 +987,7 @@ mod tests {
         ];
         let json = render_tour_json("scripts/bench/tours/standard.txt", &events);
         assert!(json.contains("\"schema\": \"tour-v1\""));
-        assert!(json.contains("\"attribution\": \"KLVS and Z-ROX\""));
+        assert!(json.contains("\"attribution\": \"VIper Framework v0.3.12; KLVS and Z-ROX\""));
         assert!(json.contains("\"scene_id\": \"vice_beach\""));
         assert!(json.contains("\"streaming_burst_start_ms\": 1000"));
         assert!(json.contains("\"streaming_burst_end_ms\": 9000"));

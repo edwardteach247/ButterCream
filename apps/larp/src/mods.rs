@@ -250,7 +250,7 @@ impl WrongLoaderKind {
     fn message(self) -> &'static str {
         match self {
             Self::Viper => "VIper mod DLL — place in viper\\mods\\, not native mods\\",
-            Self::Zrox => "Z-ROX linked mod DLL — load via LARP_ZROX_DLL or switch to VIper Trainer",
+            Self::Zrox => "Legacy Z-ROX mod DLL (ZROX_LINK) — switch to VIper Framework + VIper Trainer (F4)",
         }
     }
 }
@@ -910,17 +910,17 @@ pub fn load_all(host: crate::host_name::Guard) {
         load_dlss_unlocked_from(&dirs, &DLSS_UNLOCKED_LOADED, load_library, report)
     };
     if !mods_disabled {
-        let zrox_owns_hook = crate::zrox_load::requested();
+        let bench_owns_hook = crate::viper_load::requested();
         let viper_off = env_truthy("VIPER_OFF");
-        if zrox_owns_hook || viper_off {
+        if bench_owns_hook || viper_off {
             let has_viper_asi = dirs
                 .iter()
                 .flat_map(|d| mod_files(d))
                 .any(|p| p.file_name().is_some_and(|n| is_viper_asi_name(&n.to_string_lossy().to_ascii_lowercase())));
             if has_viper_asi {
-                if zrox_owns_hook {
+                if bench_owns_hook {
                     tracing::info!(
-                        "mods: skipping VIper (viper_asi.dll) because LARP_BENCH / LARP_ZROX owns 0x01BA_E8B0"
+                        "mods: skipping VIper (viper_asi.dll) because LARP_BENCH owns 0x01BA_E8B0"
                     );
                 } else {
                     tracing::info!("mods: skipping VIper (viper_asi.dll) (VIPER_OFF=1)");
