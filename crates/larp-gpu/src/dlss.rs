@@ -1722,8 +1722,15 @@ fn jitter_phases(render_w: u32, output_w: u32) -> Option<u32> {
 /// pixel areas, rounded up, and never fewer than 16, so that DLAA and Ultra
 /// Quality keep a full cycle of sub-pixel positions (`70-fidelity d03c0b3`).
 fn jitter_phase_count(render: u32, display: u32) -> i32 {
-    let ratio = display as f32 / render.max(1) as f32;
-    ((NATIVE_JITTER_PHASES as f32 * ratio * ratio).ceil() as i32).max(MIN_JITTER_PHASES as i32)
+    // Exact integer arithmetic (`09-darner ae6d50b3`, `W15A-9`): avoid `f32::ceil()`
+    // rounding jitter on exact ratios (e.g. 2.0x -> 32 instead of 33).
+    let num = u128::from(NATIVE_JITTER_PHASES)
+        * u128::from(display)
+        * u128::from(display);
+    let r = u128::from(render.max(1));
+    let den = r * r;
+    let phases = num.div_ceil(den).max(u128::from(MIN_JITTER_PHASES));
+    i32::try_from(phases).unwrap_or(i32::MAX)
 }
 
 fn jitter_at(phase: u32) -> [f64; 2] {

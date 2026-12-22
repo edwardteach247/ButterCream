@@ -62,6 +62,7 @@ def analyze_cardtimes_log(path: Path, min_draws: int = 500) -> list[str]:
     gfx_ms_weighted = 0.0
     cmp_ms_weighted = 0.0
     cz_frames_total = 0
+    cz_frames_excluded = 0
 
     # name -> [weighted_ms_sum, weighted_stretches_sum, max_longest_ms, sample_frames]
     zone_agg: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0])
@@ -98,11 +99,14 @@ def analyze_cardtimes_log(path: Path, min_draws: int = 500) -> list[str]:
                 continue
 
             m_cz = CARDZONES_RE.search(line)
-            if m_cz and latest_draws >= min_draws:
+            if m_cz:
                 n_frames = int(m_cz.group(1))
                 gfx_ms = float(m_cz.group(2))
                 cmp_ms = float(m_cz.group(4))
                 items_str = m_cz.group(6)
+                if latest_draws < min_draws or gfx_ms < 5.0:
+                    cz_frames_excluded += n_frames
+                    continue
                 cz_frames_total += n_frames
                 gfx_ms_weighted += gfx_ms * n_frames
                 cmp_ms_weighted += cmp_ms * n_frames
@@ -172,8 +176,9 @@ def analyze_cardtimes_log(path: Path, min_draws: int = 500) -> list[str]:
     if cz_frames_total > 0:
         avg_gfx = gfx_ms_weighted / cz_frames_total
         avg_cmp = cmp_ms_weighted / cz_frames_total
+        excl_note = f", excluded `{cz_frames_excluded}` menu/fade frames" if cz_frames_excluded > 0 else ""
         lines.append(
-            f"- **GPU Queue Timestamps (`{cz_frames_total}` frames):** "
+            f"- **GPU Queue Timestamps (`{cz_frames_total}` gameplay frames, `gfx >= 5.0 ms`{excl_note}):** "
             f"Graphics `{avg_gfx:.2f} ms/f` | Compute `{avg_cmp:.2f} ms/f`"
         )
     if ds_count > 0:

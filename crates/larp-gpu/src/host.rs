@@ -24644,6 +24644,9 @@ impl Host {
             fence: ID3D12Fence,
             event: HANDLE,
             sent: u64,
+            // VODKA #4841 (`W15A-4`): keep source texture & readback buffer alive
+            // across a failed/incomplete wait until the private copy fence completes.
+            in_flight: Option<(ID3D12Resource, ID3D12Resource)>,
         }
         // SAFETY: D3D12 objects and an event handle, used under the lock.
         unsafe impl Send for Own {}
@@ -24656,16 +24659,29 @@ impl Host {
             *own = unsafe {
                 let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
-                Some(Own { list, fence, event, sent: 0 })
+                Some(Own { list, fence, event, sent: 0, in_flight: None })
             };
         }
         let o = own.as_mut()?;
+        if o.in_flight.is_some() {
+            // SAFETY: checking prior private copy fence before reusing list/releasing refs.
+            let done = unsafe { o.fence.GetCompletedValue() };
+            if done == u64::MAX {
+                o.in_flight = None;
+                return None;
+            }
+            if done < o.sent {
+                return None;
+            }
+            o.in_flight = None;
+        }
         let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
         o.sent += 1;
         let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
         // SAFETY: the list's last run was waited for under this lock; a live
         // texture and buffer, footprints inside the buffer, subresources of
         // the texture; the fence and the event are ours.
+        let mut submitted = false;
         let ran = unsafe {
             (|| -> windows::core::Result<()> {
                 allocator.Reset()?;
@@ -24687,6 +24703,7 @@ impl Host {
                 self.queue_op(crate::queues::GRAPHICS);
                 let graphics = &self.queues[crate::queues::GRAPHICS];
                 queue_execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
+                submitted = true;
                 queue_signal(graphics, fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
                 let cur = fence.GetCompletedValue();
@@ -24710,6 +24727,14 @@ impl Host {
             })()
         };
         if let Err(e) = ran {
+            // Keep texture & buffer alive if the GPU submission was dispatched and may still read/write them.
+            if submitted {
+                // SAFETY: only defer release when fence is neither completed nor device-removed.
+                let done = unsafe { fence.GetCompletedValue() };
+                if done != u64::MAX && done < sent {
+                    o.in_flight = Some((texture.clone(), buffer.clone()));
+                }
+            }
             tracing::warn!(error = %e, "mips: a level could not be read back from the card");
             return None;
         }

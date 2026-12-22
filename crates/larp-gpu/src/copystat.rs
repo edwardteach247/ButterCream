@@ -635,15 +635,21 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        // VODKA #4763 (`W15A-4`): remove the old pointer from tracking maps *before*
+        // `realloc()` can free it and let another thread reuse the same address;
+        // restore it if `realloc()` fails and returns null.
+        big(at, layout.size(), false);
+        mid(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
         let moved = unsafe { backing().realloc(at, layout, size) };
         if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);
-            big(at, layout.size(), false);
             big(moved, size, true);
-            mid(at, layout.size(), false);
             mid(moved, size, true);
+        } else {
+            big(at, layout.size(), true);
+            mid(at, layout.size(), true);
         }
         moved
     }

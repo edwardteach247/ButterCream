@@ -70,8 +70,9 @@ const FIND_CACHE_TTL: Duration = Duration::from_secs(120);
 /// Available memory under which views are taken out again, in MB.
 const DEFAULT_LOW_MB: u64 = 2048;
 /// Periodic re-trim cadence (seconds) while physical RAM remains under `low_mb`
-/// (`W14C-6`, adapted from `20-tequila`, GPL-3.0-or-later). Controlled by
-/// `LARP_DRIVER_CACHE_RETRIM` (default ON; `0`/`off`/`false`/`no` disables).
+/// (`W14C-6` / `W15A-0`, adapted from `20-tequila` `049a896`, GPL-3.0-or-later).
+/// Default **OFF** (one-shot at pressure onset) to avoid DXCache refaults during
+/// new-area compiles; set `LARP_DRIVER_CACHE_RETRIM=1` to opt back in.
 const PRESSURE_RETRIM_SECS: u64 = 30;
 /// On `>= 64 GB` RAM workstations (`>= 48 GiB` usable), keep NVIDIA `*.nvph` shader
 /// cache views warm in physical RAM while `>= 4 GiB` physical RAM remains
@@ -148,9 +149,9 @@ fn pressure_backoff(base_period: Duration, zero_gain_streak: u32) -> Duration {
 }
 
 fn parse_retrim_enabled(env: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
+        Some("1" | "on" | "true" | "yes")
     )
 }
 
@@ -158,9 +159,9 @@ fn retrim_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_retrim_enabled(std::env::var("LARP_DRIVER_CACHE_RETRIM").ok().as_deref());
-        if !on {
+        if on {
             tracing::info!(
-                "driver shader cache: 30 s RAM-pressure re-trim disabled (LARP_DRIVER_CACHE_RETRIM=0)"
+                "driver shader cache: 30 s RAM-pressure re-trim opted in (LARP_DRIVER_CACHE_RETRIM=1)"
             );
         }
         on
@@ -1437,8 +1438,9 @@ mod tests {
 
     #[test]
     fn pressure_retrim_uses_30s_cadence_when_enabled_and_short() {
-        assert!(parse_retrim_enabled(None));
+        assert!(!parse_retrim_enabled(None));
         assert!(parse_retrim_enabled(Some("1")));
+        assert!(parse_retrim_enabled(Some("on")));
         assert!(!parse_retrim_enabled(Some("0")));
         assert!(!parse_retrim_enabled(Some("off")));
         let base = Duration::from_secs(60);
