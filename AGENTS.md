@@ -4,6 +4,16 @@ Governs AI agents and developers working in `ButterCream` (Xbox Series → D3D12
 
 ---
 
+## 0. Active Branch & Pull Request Target
+
+- **Active development branch:** **`highfps`** — all feature, optimization, and bug-fix work lands here.
+- **Pull requests:** Always branch from **`origin/highfps`** and set the PR base branch to **`highfps`**.
+- **Stale default branch:** **`main`** is currently a **stale snapshot** (hundreds of commits behind `highfps`). Do **not** base new branches or PRs on `main`, and do **not** merge PRs directly into `main`.
+- **Sibling repo:** `edwardteach247/ButterCream-Launcher` uses **`main`** as its active branch.
+- **Before starting work:** Run `git fetch origin highfps` and check `git log -n 5 --oneline origin/highfps` (and `..\runs\agent-board.md` inside the `<WORKSPACE>` workspace for active workers and the `APP_BUSY` test slot).
+
+---
+
 ## 1. Core Mandate & Hard Measurement Rules
 
 1. **Profile FIRST, hypothesize SECOND — NO FPS-only switch sweeps.** Never evaluate switches/flags using single-run `buttercreme-bench.ps1` FPS/1%/0.1% deltas alone (noise is `~±0.5–1.0 FPS` avg). Follow **`..\.agents\skills\buttercreme-profiling\SKILL.md` Section 4**: Stage 0 active-path counter (`hits > 0`, `fallback == 0`) → Stage 1 mechanism metric (`uprof`/`etw` on `release` for compiler flags; `LARP_PASS_STATS` + alternating-frame `shader_ab.rs` `~b` + `visual-guard` for shaders; `CardTimes`/`PIX`/`ngfx`/`Tracy`/`nsys`/`PresentMon` for runtime switches) → Stage 2 interleaved `A-B-A-B` of survivors only → Stage 3 ship winner default-ON, gate Bucket 3, or **delete Bucket 4 losers outright**. Never disable/revert a sound feature on one lower FPS number without profiling why and logging a 4-bucket triage note (**1:** impl bug/overhead → fix; **2:** shifted lock/queue bottleneck → fix/stage next; **3:** HW/regime tradeoff → gate cleanly; **4:** genuinely net-negative → delete cleanly).
