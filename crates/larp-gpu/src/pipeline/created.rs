@@ -54,10 +54,25 @@ use super::catalog::Catalog;
 use super::host::GraphicsState;
 
 const FILE: &str = "created-pipelines.bin";
+const FILE_IDX: &str = "created-pipelines.idx";
+const FILE_IDX_MAGIC: &[u8; 8] = b"BCPIDX1\0";
+const FILE_IDX_SCHEMA: u32 = 1;
+const FILE_IDX_HDR: usize = 8 + 4 + 4 + 8 + 32 + 32 + 4 + 4; // 96 bytes
+const FILE_IDX_REC: usize = 16 + 16 + 8 + 8 + 4 + 4; // 56 bytes
 const TAG: &[u8; 8] = b"VICPSOS1";
 /// The containers of the listed creations' shaders, each behind its length.
 const SHADERS_FILE: &str = "created-shaders.bin";
+const SHADERS_IDX_FILE: &str = "created-shaders.idx";
+const SHADERS_IDX_MAGIC: &[u8; 8] = b"BCSHIDX1";
+const SHADERS_IDX_HDR: usize = 8 + 8 + 32 + 32 + 4 + 4; // 88 bytes
+const SHADERS_IDX_REC: usize = 8 + 32 + 8 + 4 + 4; // 56 bytes
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
+const IDX_TRAILER: usize = 16;
+const IDX_SAMPLE_BYTES: usize = 64 * 1024;
+pub(crate) const SHADER_FLAG_CULL_PIXEL: u32 = 1;
+pub(crate) const PIPE_FLAG_COMPUTE: u32 = 1;
+pub(crate) const PIPE_FLAG_HAS_STATE: u32 = 2;
+pub(crate) const PIPE_FLAG_HAS_MESH: u32 = 4;
 const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
@@ -349,13 +364,22 @@ static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
 impl Disk {
     fn read(dir: &Path) -> io::Result<Self> {
-        let catalog = Catalog::open(&dir.join(FILE), list_whole)?;
-        let mut keys = crate::host::FastSet::default();
-        let whole = visit_listed(catalog.bytes(), |record| {
-            keys.insert(CompactKey16::from_raw(record.key_bytes()));
-        });
-        drop(catalog);
-        let (shaders, shaders_whole) = shader_index(&dir.join(SHADERS_FILE))?;
+        let pipe_path = dir.join(FILE);
+        let pipe_cat = Catalog::open(&pipe_path, list_whole)?;
+        let pipe_idx = load_or_build_pipeline_index(pipe_cat.bytes(), Some(&dir.join(FILE_IDX)));
+        let mut keys = crate::host::FastSet::with_capacity_and_hasher(pipe_idx.entries.len(), Default::default());
+        for entry in &pipe_idx.entries {
+            keys.insert(CompactKey16::from_raw(entry.pipeline_key));
+        }
+        let whole = pipe_idx.whole;
+        drop(pipe_cat);
+        let shd_cat = Catalog::open(&dir.join(SHADERS_FILE), shader_whole)?;
+        let shd_idx = load_or_build_shader_index(shd_cat.bytes(), Some(&dir.join(SHADERS_IDX_FILE)));
+        let mut shaders = crate::host::FastSet::with_capacity_and_hasher(shd_idx.entries.len(), Default::default());
+        for entry in &shd_idx.entries {
+            shaders.insert(CompactKey8::from_raw(entry.full_blake3[..8].try_into().unwrap()));
+        }
+        let shaders_whole = shd_idx.whole;
         Ok(Self {
             keys,
             whole,
@@ -618,8 +642,401 @@ fn shader_whole(bytes: &[u8]) -> u64 {
     whole as u64
 }
 
+/// Indexed metadata row for one container inside `created-shaders.bin` (`created-shaders.idx`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShaderIdxEntry {
+    pub(crate) short_hash: u64,
+    pub(crate) full_blake3: [u8; 32],
+    pub(crate) offset: u64,
+    pub(crate) len: u32,
+    pub(crate) flags: u32,
+}
+
+impl ShaderIdxEntry {
+    #[inline]
+    pub(crate) fn is_cull_pixel(self) -> bool {
+        (self.flags & SHADER_FLAG_CULL_PIXEL) != 0
+    }
+}
+
+/// Loaded or freshly built sidecar index for `created-shaders.bin`.
+pub(crate) struct ShaderIndex {
+    pub(crate) entries: Vec<ShaderIdxEntry>,
+    pub(crate) whole: u64,
+    pub(crate) from_cache: bool,
+}
+
+/// Indexed metadata row for one recipe inside `created-pipelines.bin` (`created-pipelines.idx`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PipelineIdxEntry {
+    pub(crate) pipeline_key: [u8; 16],
+    pub(crate) shader_set_sig: [u8; 16],
+    pub(crate) primary_hash: u64,
+    pub(crate) offset: u64,
+    pub(crate) len: u32,
+    pub(crate) flags: u32,
+}
+
+impl PipelineIdxEntry {
+    #[inline]
+    pub(crate) fn is_compute(self) -> bool {
+        (self.flags & PIPE_FLAG_COMPUTE) != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_state(self) -> bool {
+        (self.flags & PIPE_FLAG_HAS_STATE) != 0
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn has_mesh(self) -> bool {
+        (self.flags & PIPE_FLAG_HAS_MESH) != 0
+    }
+}
+
+/// Loaded or freshly built sidecar index for `created-pipelines.bin`.
+pub(crate) struct PipelineIndex {
+    pub(crate) entries: Vec<PipelineIdxEntry>,
+    pub(crate) whole: u64,
+    pub(crate) from_cache: bool,
+}
+
+fn slice_hashes(bytes: &[u8], valid_len: usize) -> ([u8; 32], [u8; 32]) {
+    let prefix = &bytes[..valid_len];
+    let head = *blake3::hash(&prefix[..prefix.len().min(IDX_SAMPLE_BYTES)]).as_bytes();
+    let tail_start = prefix.len().saturating_sub(IDX_SAMPLE_BYTES);
+    let tail = *blake3::hash(&prefix[tail_start..]).as_bytes();
+    (head, tail)
+}
+
+fn write_idx_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_file_name(format!(
+        "{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("catalog.idx"),
+        std::process::id()
+    ));
+    let res = File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.sync_data()
+        })
+        .and_then(|()| super::manifest::rename_retried(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn decode_shader_idx(idx_bytes: &[u8], bin_bytes: &[u8]) -> Option<(Vec<ShaderIdxEntry>, u64)> {
+    if idx_bytes.len() < SHADERS_IDX_HDR + IDX_TRAILER || &idx_bytes[..8] != SHADERS_IDX_MAGIC {
+        return None;
+    }
+    let body_len = idx_bytes.len() - IDX_TRAILER;
+    if blake3::hash(&idx_bytes[..body_len]).as_bytes()[..IDX_TRAILER] != idx_bytes[body_len..] {
+        return None;
+    }
+    let source_len = u64::from_le_bytes(idx_bytes[8..16].try_into().ok()?);
+    let head_hash: [u8; 32] = idx_bytes[16..48].try_into().ok()?;
+    let tail_hash: [u8; 32] = idx_bytes[48..80].try_into().ok()?;
+    let count = u32::from_le_bytes(idx_bytes[80..84].try_into().ok()?) as usize;
+    let expected = SHADERS_IDX_HDR.checked_add(count.checked_mul(SHADERS_IDX_REC)?)?;
+    if expected != body_len {
+        return None;
+    }
+    let source_len_usize = usize::try_from(source_len).ok()?;
+    if source_len_usize > bin_bytes.len() || (source_len_usize > 0 && !bin_bytes.starts_with(SHADERS_TAG)) {
+        return None;
+    }
+    let (actual_head, actual_tail) = slice_hashes(bin_bytes, source_len_usize);
+    if actual_head != head_hash || actual_tail != tail_hash {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut cur = &idx_bytes[SHADERS_IDX_HDR..body_len];
+    while !cur.is_empty() {
+        let short_hash = u64::from_le_bytes(cur[0..8].try_into().ok()?);
+        let full_blake3: [u8; 32] = cur[8..40].try_into().ok()?;
+        let offset = u64::from_le_bytes(cur[40..48].try_into().ok()?);
+        let len = u32::from_le_bytes(cur[48..52].try_into().ok()?);
+        let flags = u32::from_le_bytes(cur[52..56].try_into().ok()?);
+        let end = offset.checked_add(u64::from(len))?;
+        if end > source_len {
+            return None;
+        }
+        entries.push(ShaderIdxEntry { short_hash, full_blake3, offset, len, flags });
+        cur = &cur[SHADERS_IDX_REC..];
+    }
+    Some((entries, source_len))
+}
+
+fn encode_shader_idx(bin_bytes: &[u8], whole: u64, entries: &[ShaderIdxEntry]) -> Option<Vec<u8>> {
+    let whole_usize = usize::try_from(whole).ok()?;
+    if whole_usize > bin_bytes.len() {
+        return None;
+    }
+    let (head, tail) = slice_hashes(bin_bytes, whole_usize);
+    let count = u32::try_from(entries.len()).ok()?;
+    let mut out = Vec::with_capacity(SHADERS_IDX_HDR + entries.len() * SHADERS_IDX_REC + IDX_TRAILER);
+    out.extend_from_slice(SHADERS_IDX_MAGIC);
+    out.extend_from_slice(&whole.to_le_bytes());
+    out.extend_from_slice(&head);
+    out.extend_from_slice(&tail);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for e in entries {
+        out.extend_from_slice(&e.short_hash.to_le_bytes());
+        out.extend_from_slice(&e.full_blake3);
+        out.extend_from_slice(&e.offset.to_le_bytes());
+        out.extend_from_slice(&e.len.to_le_bytes());
+        out.extend_from_slice(&e.flags.to_le_bytes());
+    }
+    let digest = blake3::hash(&out);
+    out.extend_from_slice(&digest.as_bytes()[..IDX_TRAILER]);
+    Some(out)
+}
+
+fn index_shaders_from(bin_bytes: &[u8], start_offset: u64, entries: &mut Vec<ShaderIdxEntry>) -> u64 {
+    if !bin_bytes.starts_with(SHADERS_TAG) {
+        return 0;
+    }
+    let start = usize::try_from(start_offset).unwrap_or(bin_bytes.len()).max(SHADERS_TAG.len());
+    if start > bin_bytes.len() {
+        return start_offset;
+    }
+    let mut at = Reader(&bin_bytes[start..]);
+    let mut whole = start;
+    while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
+        let offset = (whole + 4) as u64;
+        let len = match u32::try_from(container.len()) {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        whole += 4 + container.len();
+        let full = blake3::hash(container);
+        let flags = if crate::cullfirst::of_container("pixel", container) {
+            SHADER_FLAG_CULL_PIXEL
+        } else {
+            0
+        };
+        entries.push(ShaderIdxEntry {
+            short_hash: short_hash(full),
+            full_blake3: *full.as_bytes(),
+            offset,
+            len,
+            flags,
+        });
+    }
+    whole as u64
+}
+
+fn load_or_build_shader_index(bin_bytes: &[u8], idx_path: Option<&Path>) -> ShaderIndex {
+    if !bin_bytes.starts_with(SHADERS_TAG) {
+        return ShaderIndex { entries: Vec::new(), whole: 0, from_cache: false };
+    }
+    let (mut entries, start_offset, from_cache) = idx_path
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|raw| decode_shader_idx(&raw, bin_bytes))
+        .map_or_else(
+            || (Vec::new(), SHADERS_TAG.len() as u64, false),
+            |(e, w)| (e, w, true),
+        );
+    let whole = if (start_offset as usize) == bin_bytes.len() {
+        start_offset
+    } else {
+        index_shaders_from(bin_bytes, start_offset, &mut entries)
+    };
+    let dirty = !from_cache || whole != start_offset;
+    if dirty
+        && let Some(path) = idx_path
+        && let Some(encoded) = encode_shader_idx(bin_bytes, whole, &entries)
+        && let Err(error) = write_idx_atomic(path, &encoded)
+    {
+        tracing::debug!(%error, path = %path.display(), "pipeline catalog: could not save created-shaders.idx");
+    }
+    ShaderIndex { entries, whole, from_cache: from_cache && whole == start_offset }
+}
+
+fn decode_pipeline_idx(idx_bytes: &[u8], bin_bytes: &[u8]) -> Option<(Vec<PipelineIdxEntry>, u64)> {
+    if idx_bytes.len() < FILE_IDX_HDR + IDX_TRAILER || &idx_bytes[..8] != FILE_IDX_MAGIC {
+        return None;
+    }
+    let body_len = idx_bytes.len() - IDX_TRAILER;
+    if blake3::hash(&idx_bytes[..body_len]).as_bytes()[..IDX_TRAILER] != idx_bytes[body_len..] {
+        return None;
+    }
+    let schema = u32::from_le_bytes(idx_bytes[8..12].try_into().ok()?);
+    if schema != FILE_IDX_SCHEMA {
+        return None;
+    }
+    let source_len = u64::from_le_bytes(idx_bytes[16..24].try_into().ok()?);
+    let head_hash: [u8; 32] = idx_bytes[24..56].try_into().ok()?;
+    let tail_hash: [u8; 32] = idx_bytes[56..88].try_into().ok()?;
+    let count = u32::from_le_bytes(idx_bytes[88..92].try_into().ok()?) as usize;
+    let expected = FILE_IDX_HDR.checked_add(count.checked_mul(FILE_IDX_REC)?)?;
+    if expected != body_len {
+        return None;
+    }
+    let source_len_usize = usize::try_from(source_len).ok()?;
+    if source_len_usize > bin_bytes.len() || (source_len_usize > 0 && !bin_bytes.starts_with(TAG)) {
+        return None;
+    }
+    let (actual_head, actual_tail) = slice_hashes(bin_bytes, source_len_usize);
+    if actual_head != head_hash || actual_tail != tail_hash {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut cur = &idx_bytes[FILE_IDX_HDR..body_len];
+    while !cur.is_empty() {
+        let pipeline_key: [u8; 16] = cur[0..16].try_into().ok()?;
+        let shader_set_sig: [u8; 16] = cur[16..32].try_into().ok()?;
+        let primary_hash = u64::from_le_bytes(cur[32..40].try_into().ok()?);
+        let offset = u64::from_le_bytes(cur[40..48].try_into().ok()?);
+        let len = u32::from_le_bytes(cur[48..52].try_into().ok()?);
+        let flags = u32::from_le_bytes(cur[52..56].try_into().ok()?);
+        let end = offset.checked_add(u64::from(len))?;
+        if end > source_len {
+            return None;
+        }
+        entries.push(PipelineIdxEntry {
+            pipeline_key,
+            shader_set_sig,
+            primary_hash,
+            offset,
+            len,
+            flags,
+        });
+        cur = &cur[FILE_IDX_REC..];
+    }
+    Some((entries, source_len))
+}
+
+fn encode_pipeline_idx(bin_bytes: &[u8], whole: u64, entries: &[PipelineIdxEntry]) -> Option<Vec<u8>> {
+    let whole_usize = usize::try_from(whole).ok()?;
+    if whole_usize > bin_bytes.len() {
+        return None;
+    }
+    let (head, tail) = slice_hashes(bin_bytes, whole_usize);
+    let count = u32::try_from(entries.len()).ok()?;
+    let mut out = Vec::with_capacity(FILE_IDX_HDR + entries.len() * FILE_IDX_REC + IDX_TRAILER);
+    out.extend_from_slice(FILE_IDX_MAGIC);
+    out.extend_from_slice(&FILE_IDX_SCHEMA.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&whole.to_le_bytes());
+    out.extend_from_slice(&head);
+    out.extend_from_slice(&tail);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for e in entries {
+        out.extend_from_slice(&e.pipeline_key);
+        out.extend_from_slice(&e.shader_set_sig);
+        out.extend_from_slice(&e.primary_hash.to_le_bytes());
+        out.extend_from_slice(&e.offset.to_le_bytes());
+        out.extend_from_slice(&e.len.to_le_bytes());
+        out.extend_from_slice(&e.flags.to_le_bytes());
+    }
+    let digest = blake3::hash(&out);
+    out.extend_from_slice(&digest.as_bytes()[..IDX_TRAILER]);
+    Some(out)
+}
+
+fn format_hex_u64(v: u64) -> [u8; 16] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 16];
+    for (i, byte) in v.to_be_bytes().into_iter().enumerate() {
+        buf[i * 2] = HEX[usize::from(byte >> 4)];
+        buf[i * 2 + 1] = HEX[usize::from(byte & 0x0f)];
+    }
+    buf
+}
+
+fn key_bytes_of_prepared(prepared: &PreparedListed<'_>) -> [u8; 16] {
+    let raw = prepared.shaders_slice();
+    let mut hex_bufs = [[0u8; 16]; 8];
+    for (slot, &(_, hash)) in hex_bufs.iter_mut().zip(raw.iter()) {
+        *slot = format_hex_u64(hash);
+    }
+    let graphics = prepared.graphics_uninterned();
+    let iter = raw.iter().enumerate().map(|(i, &(stage, _))| {
+        // SAFETY: `format_hex_u64` emits strictly lowercase ASCII hex digits.
+        let h = unsafe { std::str::from_utf8_unchecked(&hex_bufs[i]) };
+        (stage, h)
+    });
+    super::make::key_bytes_of(iter, graphics.as_ref())
+}
+
+fn index_pipelines_from(bin_bytes: &[u8], start_offset: u64, entries: &mut Vec<PipelineIdxEntry>) -> u64 {
+    if !bin_bytes.starts_with(TAG) {
+        return 0;
+    }
+    let start = usize::try_from(start_offset).unwrap_or(bin_bytes.len()).max(TAG.len());
+    if start > bin_bytes.len() {
+        return start_offset;
+    }
+    let mut at = Reader(&bin_bytes[start..]);
+    let mut whole = start;
+    while let Some(len) = at.u32() {
+        let Some(body) = at.bytes(len as usize) else { break };
+        let Some(prepared) = prepare_listed_body(body) else { break };
+        let offset = (whole + 4) as u64;
+        whole += 4 + len as usize;
+        let raw = prepared.shaders_slice();
+        let is_compute = raw.len() == 1 && raw[0].0 == "compute";
+        let has_state = prepared.state.is_some();
+        let has_mesh = raw.iter().any(|&(stage, _)| stage == "mesh");
+        let mut flags = 0u32;
+        if is_compute {
+            flags |= PIPE_FLAG_COMPUTE;
+        }
+        if has_state {
+            flags |= PIPE_FLAG_HAS_STATE;
+        }
+        if has_mesh {
+            flags |= PIPE_FLAG_HAS_MESH;
+        }
+        let primary_hash = raw.first().map_or(0, |&(_, h)| h);
+        entries.push(PipelineIdxEntry {
+            pipeline_key: key_bytes_of_prepared(&prepared),
+            shader_set_sig: super::make::shader_set_sig_raw(raw),
+            primary_hash,
+            offset,
+            len,
+            flags,
+        });
+    }
+    whole as u64
+}
+
+fn load_or_build_pipeline_index(bin_bytes: &[u8], idx_path: Option<&Path>) -> PipelineIndex {
+    if !bin_bytes.starts_with(TAG) {
+        return PipelineIndex { entries: Vec::new(), whole: 0, from_cache: false };
+    }
+    let (mut entries, start_offset, from_cache) = idx_path
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|raw| decode_pipeline_idx(&raw, bin_bytes))
+        .map_or_else(
+            || (Vec::new(), TAG.len() as u64, false),
+            |(e, w)| (e, w, true),
+        );
+    let whole = if (start_offset as usize) == bin_bytes.len() {
+        start_offset
+    } else {
+        index_pipelines_from(bin_bytes, start_offset, &mut entries)
+    };
+    let dirty = !from_cache || whole != start_offset;
+    if dirty
+        && let Some(path) = idx_path
+        && let Some(encoded) = encode_pipeline_idx(bin_bytes, whole, &entries)
+        && let Err(error) = write_idx_atomic(path, &encoded)
+    {
+        tracing::debug!(%error, path = %path.display(), "pipeline catalog: could not save created-pipelines.idx");
+    }
+    PipelineIndex { entries, whole, from_cache: from_cache && whole == start_offset }
+}
+
 /// Hash the saved containers in place in the mapped catalog. Only complete
 /// records advance the append boundary, even when a length was torn.
+#[cfg(test)]
 fn shader_index(path: &Path) -> io::Result<(crate::host::FastSet<CompactKey8>, u64)> {
     let catalog = Catalog::open(path, shader_whole)?;
     let mut shaders = crate::host::FastSet::default();
@@ -637,6 +1054,7 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
 
 /// Visit only complete records, hashing each container once from its actual bytes
 /// and also passing its exact byte offset inside `created-shaders.bin`.
+#[cfg(test)]
 fn visit_shaders_with_offsets<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, u64, &'a [u8])) -> u64 {
     if !bytes.starts_with(SHADERS_TAG) {
         return 0;
@@ -652,9 +1070,27 @@ fn visit_shaders_with_offsets<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3:
 }
 
 pub(crate) fn container_catalog() -> Catalog {
+    // Only validate header quickly when sidecar index is checked; `Catalog::open`
+    // maps the whole file and `open_shader_index` validates prefix hashes against it.
     super::blobs::dir()
-        .and_then(|dir| Catalog::open(&dir.join(SHADERS_FILE), shader_whole).ok())
+        .and_then(|dir| Catalog::open(&dir.join(SHADERS_FILE), |b| b.len() as u64).ok())
         .unwrap_or_else(Catalog::empty)
+}
+
+pub(crate) fn pipeline_catalog() -> Catalog {
+    super::blobs::dir()
+        .and_then(|dir| Catalog::open(&dir.join(FILE), |b| b.len() as u64).ok())
+        .unwrap_or_else(Catalog::empty)
+}
+
+pub(crate) fn open_shader_index(catalog: &Catalog) -> ShaderIndex {
+    let idx_path = super::blobs::dir().map(|dir| dir.join(SHADERS_IDX_FILE));
+    load_or_build_shader_index(catalog.bytes(), idx_path.as_deref())
+}
+
+pub(crate) fn open_pipeline_index(catalog: &Catalog) -> PipelineIndex {
+    let idx_path = super::blobs::dir().map(|dir| dir.join(FILE_IDX));
+    load_or_build_pipeline_index(catalog.bytes(), idx_path.as_deref())
 }
 
 pub(crate) fn shaders_file_path() -> Option<std::sync::Arc<Path>> {
@@ -676,11 +1112,28 @@ pub(crate) struct ListedShaders<'a> {
 }
 
 impl<'a> ListedShaders<'a> {
+    #[cfg(test)]
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
         let mut entries = HashMap::new();
         visit_shaders_with_offsets(bytes, |full, offset, container| {
             entries.insert(short_hash(full), (full, offset, container, None));
         });
+        Self {
+            backing_path: shaders_file_path(),
+            entries,
+        }
+    }
+
+    /// Populates the shader lookup table directly from `created-shaders.idx`
+    /// without BLAKE3-hashing `created-shaders.bin`.
+    pub(crate) fn indexed(bytes: &'a [u8], index: &ShaderIndex) -> Self {
+        let mut entries = HashMap::with_capacity(index.entries.len());
+        for e in &index.entries {
+            let start = e.offset as usize;
+            let Some(end) = start.checked_add(e.len as usize) else { continue };
+            let Some(container) = bytes.get(start..end) else { continue };
+            entries.insert(e.short_hash, (blake3::Hash::from_bytes(e.full_blake3), e.offset, container, None));
+        }
         Self {
             backing_path: shaders_file_path(),
             entries,
@@ -821,8 +1274,7 @@ impl<'a> PreparedListed<'a> {
         &self.shaders[..self.shader_count]
     }
 
-    /// The interned graphics state parsed directly from the borrowed bytes.
-    pub(crate) fn graphics(&self) -> Option<Arc<GraphicsState>> {
+    fn graphics_uninterned(&self) -> Option<GraphicsState> {
         let mut at = Reader(self.state?);
         let mut graphics = GraphicsState::default();
         while !at.0.is_empty() {
@@ -831,8 +1283,20 @@ impl<'a> PreparedListed<'a> {
             let data = at.bytes(len)?;
             read_subobject(&mut graphics, kind, data);
         }
-        Some(GraphicsState::intern(graphics))
+        Some(graphics)
     }
+
+    /// The interned graphics state parsed directly from the borrowed bytes.
+    pub(crate) fn graphics(&self) -> Option<Arc<GraphicsState>> {
+        self.graphics_uninterned().map(GraphicsState::intern)
+    }
+}
+
+/// Decodes one indexed record body in O(1) directly from the mapped catalog.
+pub(crate) fn prepare_at<'a>(bytes: &'a [u8], entry: &PipelineIdxEntry) -> Option<PreparedListed<'a>> {
+    let start = usize::try_from(entry.offset).ok()?;
+    let end = start.checked_add(usize::try_from(entry.len).ok()?)?;
+    prepare_listed_body(bytes.get(start..end)?)
 }
 
 impl Listed {
@@ -1254,6 +1718,109 @@ mod tests {
         unsafe { empty_buf.as_mut_ptr().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(one) };
         unsafe { rec.subobject(INPUT_LAYOUT, empty_buf.as_ptr(), empty_buf.len()) };
         assert!(!rec.state.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sidecar_shader_and_pipeline_indexes_roundtrip_append_and_heal() {
+        let dir = std::env::temp_dir().join(format!("larp_sidecar_idx_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let s1 = b"synthetic-shader-container-one";
+        let s2 = b"synthetic-shader-container-two";
+        let mut shd_bin = SHADERS_TAG.to_vec();
+        shd_bin.extend_from_slice(&(s1.len() as u32).to_le_bytes());
+        shd_bin.extend_from_slice(s1);
+        let shd_idx_path = dir.join(SHADERS_IDX_FILE);
+
+        let idx1 = load_or_build_shader_index(&shd_bin, Some(&shd_idx_path));
+        assert!(!idx1.from_cache);
+        assert_eq!(idx1.entries.len(), 1);
+        assert_eq!(idx1.entries[0].full_blake3, *blake3::hash(s1).as_bytes());
+        let idx1_hit = load_or_build_shader_index(&shd_bin, Some(&shd_idx_path));
+        assert!(idx1_hit.from_cache);
+        assert_eq!(idx1_hit.entries, idx1.entries);
+
+        // Incremental append keeps cache valid and indexes only appended record.
+        shd_bin.extend_from_slice(&(s2.len() as u32).to_le_bytes());
+        shd_bin.extend_from_slice(s2);
+        let idx2 = load_or_build_shader_index(&shd_bin, Some(&shd_idx_path));
+        assert!(!idx2.from_cache);
+        assert_eq!(idx2.entries.len(), 2);
+        assert_eq!(idx2.entries[1].full_blake3, *blake3::hash(s2).as_bytes());
+        let idx2_hit = load_or_build_shader_index(&shd_bin, Some(&shd_idx_path));
+        assert!(idx2_hit.from_cache);
+        assert_eq!(idx2_hit.entries, idx2.entries);
+
+        // Corrupt trailer rebuilds cleanly.
+        let mut corrupt = std::fs::read(&shd_idx_path).unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xFF;
+        std::fs::write(&shd_idx_path, &corrupt).unwrap();
+        let idx2_rebuilt = load_or_build_shader_index(&shd_bin, Some(&shd_idx_path));
+        assert!(!idx2_rebuilt.from_cache);
+        assert_eq!(idx2_rebuilt.entries, idx2.entries);
+
+        // ListedShaders::indexed matches ListedShaders::new.
+        let h1 = idx2.entries[0].short_hash;
+        let mut by_idx = ListedShaders::indexed(&shd_bin, &idx2);
+        let mut by_scan = ListedShaders::new(&shd_bin);
+        assert!(Arc::ptr_eq(
+            &by_idx.resolve_hash("compute", h1).unwrap(),
+            &by_scan.resolve_hash("compute", h1).unwrap(),
+        ));
+
+        // Pipeline sidecar index: compute + graphics parity with `Listed::key_bytes()`.
+        let mut body_c = vec![1u8, 5u8]; // compute
+        body_c.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        body_c.push(0u8); // no graphics state
+        let mut body_g = vec![2u8, 0u8]; // vertex
+        body_g.extend_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+        body_g.push(1u8); // pixel
+        body_g.extend_from_slice(&0xfedc_ba98_7654_3210u64.to_le_bytes());
+        body_g.push(1u8); // has state
+        body_g.extend_from_slice(&7u32.to_le_bytes());
+        body_g.extend_from_slice(&4u32.to_le_bytes());
+        body_g.extend_from_slice(&[1, 2, 3, 4]);
+
+        let mut pipe_bin = TAG.to_vec();
+        pipe_bin.extend_from_slice(&(body_c.len() as u32).to_le_bytes());
+        pipe_bin.extend_from_slice(&body_c);
+        let pipe_idx_path = dir.join(FILE_IDX);
+
+        let p1 = load_or_build_pipeline_index(&pipe_bin, Some(&pipe_idx_path));
+        assert!(!p1.from_cache);
+        assert_eq!(p1.entries.len(), 1);
+        assert!(p1.entries[0].is_compute());
+        assert!(!p1.entries[0].has_state());
+
+        // Append graphics record incrementally + verify key/sig parity + random-access decode.
+        pipe_bin.extend_from_slice(&(body_g.len() as u32).to_le_bytes());
+        pipe_bin.extend_from_slice(&body_g);
+        let p2 = load_or_build_pipeline_index(&pipe_bin, Some(&pipe_idx_path));
+        assert_eq!(p2.entries.len(), 2);
+        assert!(!p2.entries[1].is_compute());
+        assert!(p2.entries[1].has_state());
+
+        let parsed = parse(&pipe_bin).0;
+        assert_eq!(p2.entries[0].pipeline_key, parsed[0].key_bytes());
+        assert_eq!(p2.entries[1].pipeline_key, parsed[1].key_bytes());
+        assert_eq!(
+            prepare_at(&pipe_bin, &p2.entries[1]).unwrap().shaders_slice(),
+            [("vertex", 0x0123_4567_89ab_cdef), ("pixel", 0xfedc_ba98_7654_3210)],
+        );
+
+        let p2_hit = load_or_build_pipeline_index(&pipe_bin, Some(&pipe_idx_path));
+        assert!(p2_hit.from_cache);
+        assert_eq!(p2_hit.entries, p2.entries);
+
+        // Truncated source file invalidates sidecar cleanly.
+        pipe_bin.truncate(TAG.len() + 4 + body_c.len());
+        let p_trunc = load_or_build_pipeline_index(&pipe_bin, Some(&pipe_idx_path));
+        assert!(!p_trunc.from_cache);
+        assert_eq!(p_trunc.entries.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

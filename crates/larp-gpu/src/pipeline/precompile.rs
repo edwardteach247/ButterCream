@@ -22,7 +22,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
@@ -35,7 +35,7 @@ use windows::core::{Interface, PCSTR, w};
 
 use super::Shader;
 use super::blobs::WindowsIdentity;
-use super::created::{self, Listed, ListedShaders};
+use super::created::{self, ListedShaders};
 use super::host::{GraphicsState, HostPipeline};
 use super::roots::{FILE as ROOTS_FILE, TAG as ROOTS_TAG, parse as roots, with_list_lock};
 
@@ -50,6 +50,61 @@ const SHARD_TMP_SUFFIX: &str = ".bin.tmp";
 const MANIFEST_MAGIC: &[u8; 8] = b"LARPPCM1";
 const NVAPI_INITIALIZE: u32 = 0x0150_E828;
 const NVAPI_D3D1X_DISABLE_SHADER_DISK_CACHE: u32 = 0xD0CB_CA7D;
+
+static EXPECTED_SDK: AtomicU32 = AtomicU32::new(0);
+
+/// Records the process's Agility SDK version (from `agility::D3D12SDKVersion`)
+/// so [`probe_scope`] resolves the exact same `...-sdk<N>` directory before
+/// device initialization that workers write into after device initialization.
+pub fn set_expected_sdk_version(sdk: u32) {
+    EXPECTED_SDK.store(sdk, Ordering::Relaxed);
+}
+
+/// Returns `true` when `scope` holds at least one persisted pipeline cache
+/// vault (`blobs.pack`, `lib/shard-*.lib`, or a non-empty 2-hex bucket folder)
+/// and has no unfinished `.bin.tmp` marker shards.
+pub fn scope_has_cache(scope: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(scope) else {
+        return false;
+    };
+    let mut has_data = false;
+    for entry in rd.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with(SHARD_PREFIX) && name.ends_with(SHARD_TMP_SUFFIX) {
+            return false;
+        }
+        if name == "blobs.pack" && entry.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+            has_data = true;
+        } else if name == "lib"
+            && let Ok(libs) = std::fs::read_dir(entry.path())
+            && libs.flatten().any(|f| {
+                f.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("shard-") && n.ends_with(".lib"))
+            })
+        {
+            has_data = true;
+        } else if name.len() == 2
+            && entry.path().is_dir()
+            && std::fs::read_dir(entry.path()).is_ok_and(|mut sub| sub.next().is_some())
+        {
+            has_data = true;
+        }
+    }
+    has_data
+}
+
+/// Initializes the D3D12 host device (if not already live) and returns the
+/// exact active blob scope folder used by workers (`...-sdk<N>[-compatXX]`).
+pub fn active_scope(pipelines: &Path) -> Result<PathBuf, String> {
+    crate::host::host().ok_or("no D3D12 host device")?;
+    super::blobs::entries_dir()
+        .map(Path::to_path_buf)
+        .or_else(|| probe_scope(pipelines))
+        .ok_or_else(|| "no native adapter and driver identity".to_owned())
+}
 
 /// One recipe of `created-pipelines.bin` selected for offline compilation.
 #[derive(Clone, Debug)]
@@ -72,45 +127,78 @@ pub struct Plan {
 /// Picks, in file order, the recipes of `created-pipelines.bin` whose shaders
 /// `created-shaders.bin` holds (with `essential`, only compute/cull/shadow
 /// pipelines and pipelines earlier runs drew or quad-masked), at most `limit`.
+/// Uses `created-shaders.idx` and `created-pipelines.idx` so filtering skips
+/// unreferenced subobject decoding, `GraphicsState` interning, and container
+/// re-hashing.
 pub fn plan(essential: bool, limit: Option<usize>) -> Result<Plan, String> {
     crate::host::host().ok_or("no D3D12 host device")?;
     let catalog = created::container_catalog();
-    let mut stored = ListedShaders::new(catalog.bytes());
-    let mut important = HashSet::new();
+    let shd_idx = created::open_shader_index(&catalog);
+    let mut stored = ListedShaders::indexed(catalog.bytes(), &shd_idx);
+    let pipe_cat = created::pipeline_catalog();
+    let pipe_idx = created::open_pipeline_index(&pipe_cat);
+    let mut important_raw: HashSet<[u8; 16]> = HashSet::new();
+    let mut quads_raw: HashSet<[u8; 16]> = HashSet::new();
+    let mut cull_pixels: HashSet<u64> = HashSet::new();
     if essential {
-        important = created::used();
-        important.extend(created::quads());
+        for k in created::used().into_iter().chain(created::quads()) {
+            if let Some(raw) = super::manifest::parse_key16(&k) {
+                important_raw.insert(raw);
+            }
+        }
+        for k in created::quads() {
+            if let Some(raw) = super::manifest::parse_key16(&k) {
+                quads_raw.insert(raw);
+            }
+        }
+        for e in &shd_idx.entries {
+            if e.is_cull_pixel() {
+                cull_pixels.insert(e.short_hash);
+            }
+        }
     }
     let mut plan = Plan {
         records: Vec::new(),
-        listed: 0,
+        listed: pipe_idx.entries.len(),
         unresolved: 0,
         resolved: Vec::new(),
     };
     let mut programs = HashMap::new();
-    created::visit_list(|listed| {
-        let ordinal = plan.listed as u32;
-        plan.listed += 1;
+    for (ord_idx, entry) in pipe_idx.entries.iter().enumerate() {
         if limit.is_some_and(|l| plan.records.len() >= l) {
-            return;
+            break;
         }
-        let Some(shaders) = resolve(&mut stored, &listed) else {
+        let Some(prepared) = created::prepare_at(pipe_cat.bytes(), entry) else {
             plan.unresolved += 1;
-            return;
+            continue;
         };
-        let graphics = listed.graphics();
-        let key = super::make::key_of(
-            listed.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())),
-            graphics.as_deref(),
-        );
-        if essential
-            && !shaders.iter().any(|s| s.stage == "compute" || s.cull)
-            && !important.contains(&key)
-        {
-            return;
+        if essential && !entry.is_compute() {
+            let mut keep = important_raw.contains(&entry.pipeline_key);
+            if !keep && quads_raw.contains(&entry.pipeline_key) {
+                keep = important_raw.contains(&super::make::quad_key_bytes(entry.pipeline_key));
+            }
+            if !keep && !cull_pixels.is_empty() {
+                keep = prepared
+                    .shaders_slice()
+                    .iter()
+                    .any(|&(stage, h)| stage == "pixel" && cull_pixels.contains(&h));
+            }
+            if !keep {
+                continue;
+            }
         }
+        let Some(shaders): Option<Vec<Arc<Shader>>> = prepared
+            .shaders_slice()
+            .iter()
+            .map(|&(stage, hash)| stored.resolve_hash(stage, hash))
+            .collect()
+        else {
+            plan.unresolved += 1;
+            continue;
+        };
+        let key = hex16_string(&entry.pipeline_key);
         plan.records.push(Planned {
-            ordinal,
+            ordinal: ord_idx as u32,
             primary: shaders.first().map(|s| s.hash.clone()).unwrap_or_default(),
             weight: shaders
                 .iter()
@@ -120,8 +208,17 @@ pub fn plan(essential: bool, limit: Option<usize>) -> Result<Plan, String> {
             key,
         });
         plan.resolved.push(shaders);
-    });
+    }
     Ok(plan)
+}
+
+fn hex16_string(raw: &[u8; 16]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(32);
+    for b in raw {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// All shader container hashes referenced by `created-pipelines.bin`.
@@ -140,7 +237,7 @@ fn recipe_inputs(
             .entry(Arc::as_ptr(shader))
             .or_insert_with(|| {
                 let container = shader.container.get(crate::memman::Kind::Container);
-                crate::shader_cache::program_inputs(&container)
+                crate::shader_cache::program_inputs_with_hash(&container, shader.full_hash())
             });
         (shader.stage, inputs)
     }))
@@ -154,14 +251,6 @@ fn recipe_digest<'a>(programs: impl IntoIterator<Item = (&'a str, [u8; 32])>) ->
         hash.update(&inputs);
     }
     *hash.finalize().as_bytes()
-}
-
-fn resolve(stored: &mut ListedShaders<'_>, listed: &Listed) -> Option<Vec<Arc<Shader>>> {
-    listed
-        .shaders
-        .iter()
-        .map(|(stage, hash)| stored.resolve(stage, hash))
-        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -223,14 +312,21 @@ impl Plan {
 }
 
 /// Computes the exact native Windows scope folder under `pipelines` matching
-/// `pipeline::blobs`'s scope naming (`blobs-windows-v1-<adapter>-<driver>-<mode>-sdk<sdk>`).
+/// `pipeline::blobs`'s scope naming (`blobs-windows-v1-<adapter>-<driver>-<mode>-sdk<sdk>[-compatXX]`).
 pub(crate) fn scope_dir(pipelines: &Path, identity: WindowsIdentity) -> PathBuf {
-    super::blobs::native_scope_dir(pipelines, identity, super::blobs::renderdoc_loaded())
+    super::blobs::scope_dir_with_legacy(
+        super::blobs::native_scope_dir(pipelines, identity, super::blobs::renderdoc_loaded()),
+        crate::legacy::mask(),
+    )
 }
 
-/// The blob scope folder under `pipelines` of the first high-performance
-/// hardware adapter, discovered without creating a D3D12 device.
+/// The blob scope folder under `pipelines` of the active device (when live), or
+/// the first high-performance hardware adapter discovered without creating a
+/// D3D12 device (using [`set_expected_sdk_version`] to match `sdk<N>`).
 pub fn probe_scope(pipelines: &Path) -> Option<PathBuf> {
+    if let Some(dir) = super::blobs::entries_dir() {
+        return Some(dir.to_path_buf());
+    }
     unsafe {
         let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
         let mut index = 0;
@@ -245,7 +341,13 @@ pub fn probe_scope(pipelines: &Path) -> Option<PathBuf> {
             if software {
                 continue;
             }
-            let identity = crate::host::windows_pipeline_identity(&adapter, false)?;
+            let base = crate::host::windows_pipeline_identity(&adapter, false)?;
+            let sdk = EXPECTED_SDK.load(Ordering::Relaxed);
+            let identity = if sdk != 0 && base.sdk == 0 {
+                WindowsIdentity { sdk, ..base }
+            } else {
+                base
+            };
             return Some(scope_dir(pipelines, identity));
         }
         None
@@ -546,6 +648,9 @@ fn merge_marker_shards(scope: &Path) -> Result<(MarkerStore, Merged), String> {
             }
         }
     }
+    if let Err(error) = super::manifest::merge_shards(scope) {
+        tracing::warn!(%error, scope = %scope.display(), "precompile: could not merge warm-manifest shards");
+    }
     merged.entries = store.entries.len();
     merged.data_bytes = store.data_bytes;
     Ok((store, merged))
@@ -741,6 +846,7 @@ pub fn work(
         report(Event::DiskCache(disable_shader_disk_cache(&host.device)));
     }
     super::blobs::offline_writes().map_err(str::to_owned)?;
+    super::manifest::load();
     let scope = super::blobs::entries_dir()
         .map(Path::to_path_buf)
         .or_else(|| probe_scope(worker.pipelines))
@@ -752,36 +858,40 @@ pub fn work(
         shard: &shard_path,
     });
 
-    let wanted: HashMap<u32, usize> = ordinals
-        .iter()
-        .enumerate()
-        .map(|(at, &o)| (o, at))
-        .collect();
     struct Job {
         key: String,
+        key_raw: [u8; 16],
         graphics: Option<Arc<GraphicsState>>,
         shaders: Option<Vec<Arc<Shader>>>,
     }
-    let mut jobs: Vec<Option<Job>> = (0..ordinals.len()).map(|_| None).collect();
     let catalog = created::container_catalog();
-    let mut stored = ListedShaders::new(catalog.bytes());
-    let mut ordinal = 0u32;
-    created::visit_list(|listed| {
-        if let Some(&at) = wanted.get(&ordinal) {
-            let shaders = resolve(&mut stored, &listed);
-            let graphics = listed.graphics();
-            let key = super::make::key_of(
-                listed.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())),
-                graphics.as_deref(),
-            );
-            jobs[at] = Some(Job {
-                key,
-                graphics,
-                shaders,
-            });
-        }
-        ordinal += 1;
-    });
+    let shd_idx = created::open_shader_index(&catalog);
+    let mut stored = ListedShaders::indexed(catalog.bytes(), &shd_idx);
+    let pipe_cat = created::pipeline_catalog();
+    let pipe_idx = created::open_pipeline_index(&pipe_cat);
+    let mut jobs: Vec<Option<Job>> = Vec::with_capacity(ordinals.len());
+    for &ordinal in ordinals {
+        let Some(entry) = pipe_idx.entries.get(ordinal as usize) else {
+            jobs.push(None);
+            continue;
+        };
+        let Some(prepared) = created::prepare_at(pipe_cat.bytes(), entry) else {
+            jobs.push(None);
+            continue;
+        };
+        let shaders = prepared
+            .shaders_slice()
+            .iter()
+            .map(|&(stage, hash)| stored.resolve_hash(stage, hash))
+            .collect();
+        let graphics = prepared.graphics();
+        jobs.push(Some(Job {
+            key: hex16_string(&entry.pipeline_key),
+            key_raw: entry.pipeline_key,
+            graphics,
+            shaders,
+        }));
+    }
 
     let quads = created::quads();
     let mut programs = HashMap::new();
@@ -798,6 +908,7 @@ pub fn work(
     let made_count = AtomicUsize::new(0);
     let blob_count = AtomicUsize::new(0);
     let records = std::sync::Mutex::new(Vec::<([u8; 32], Marker)>::new());
+    let manifest_records = std::sync::Mutex::new(Vec::<([u8; 16], [u8; 16], [u8; 16])>::new());
     // Serializes `@pc start`/`@pc done` emissions and device-removed exit so
     // no peer thread can emit `Event::Done(ord, false)` once the device is lost
     // and hide the culprit ordinal from parent `ShardRun` bisection (W11A-24f).
@@ -819,13 +930,19 @@ pub fn work(
                     }
                     let ok = job.as_ref().is_some_and(|job| {
                         let quad = quads.contains(&job.key);
-                        let (made, blobs) = job
+                        let (made, blobs, mf_entries) = job
                             .shaders
                             .as_deref()
-                            .map_or((Made::Nothing, Vec::new()), |shaders| {
-                                make_recording_blobs(shaders, job.graphics.as_deref(), quad)
+                            .map_or((Made::Nothing, Vec::new(), Vec::new()), |shaders| {
+                                make_recording_blobs(shaders, job.graphics.as_deref(), job.key_raw, quad)
                             });
                         blob_count.fetch_add(blobs.len(), Ordering::Relaxed);
+                        if !mf_entries.is_empty() {
+                            manifest_records
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .extend(mf_entries);
+                        }
                         if let Some(marker) = marker_for(made, &blobs) {
                             let mk = marker_key(&id, quad, &job.key, inp);
                             records
@@ -868,6 +985,12 @@ pub fn work(
     report(Event::Shaders { found, translated });
 
     let recorded = records.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mf_entries = manifest_records.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !mf_entries.is_empty()
+        && let Err(error) = super::manifest::write_shard(&scope, worker.shard, &mf_entries)
+    {
+        tracing::warn!(%error, shard = worker.shard, "precompile: could not write warm-manifest shard");
+    }
     let markers = recorded.len() as u64;
     let mut shard_bytes = MARKER_MAGIC.to_vec();
     for (mk, marker) in &recorded {
@@ -901,26 +1024,45 @@ fn should_exit_on_device_removed(ok: bool, device_removed: bool) -> bool {
 fn make_recording_blobs(
     shaders: &[Arc<Shader>],
     graphics: Option<&GraphicsState>,
+    key_raw: [u8; 16],
     quad: bool,
-) -> (Made, Vec<String>) {
+) -> (Made, Vec<String>, Vec<([u8; 16], [u8; 16], [u8; 16])>) {
     let mut blobs = Vec::new();
+    let mut mf_entries = Vec::new();
     let _ = super::blobs::take_last_name();
+    let _ = super::samplers::take_run_own();
     if HostPipeline::new(shaders, graphics, false).is_none() {
-        return (Made::Nothing, blobs);
+        return (Made::Nothing, blobs, mf_entries);
     }
+    let run_own = super::samplers::take_run_own();
     if let Some(name) = super::blobs::take_last_name() {
+        if !run_own
+            && let Some(blob_key) = super::manifest::parse_key16(&name)
+        {
+            let scope = super::make::entry_scope_for(shaders, graphics, false);
+            mf_entries.push((key_raw, scope, blob_key));
+        }
         blobs.push(name);
     }
     if !quad || graphics.is_none() {
-        return (Made::Whole, blobs);
+        return (Made::Whole, blobs, mf_entries);
     }
+    let _ = super::samplers::take_run_own();
     if HostPipeline::new(shaders, graphics, true).is_some() {
+        let q_run_own = super::samplers::take_run_own();
         if let Some(name) = super::blobs::take_last_name() {
+            if !q_run_own
+                && let Some(blob_key) = super::manifest::parse_key16(&name)
+            {
+                let q_key = super::make::quad_key_bytes(key_raw);
+                let q_scope = super::make::entry_scope_for(shaders, graphics, true);
+                mf_entries.push((q_key, q_scope, blob_key));
+            }
             blobs.push(name);
         }
-        (Made::Whole, blobs)
+        (Made::Whole, blobs, mf_entries)
     } else {
-        (Made::WithoutQuadVariant, blobs)
+        (Made::WithoutQuadVariant, blobs, mf_entries)
     }
 }
 

@@ -495,6 +495,9 @@ enum Command {
         /// Check how many pipelines still need compiling without translating or compiling.
         #[arg(long)]
         check: bool,
+        /// Force a full catalog recount on `--check` (or full scan on `--if-needed`), bypassing the fast stamp.
+        #[arg(long)]
+        exact: bool,
         /// Print machine-readable progress lines (`progress <done>/<total> ...`).
         #[arg(long)]
         progress: bool,
@@ -749,6 +752,7 @@ fn main() -> Result<()> {
             used_only,
             if_needed,
             check,
+            exact,
             progress,
             procs,
             threads,
@@ -779,6 +783,7 @@ fn main() -> Result<()> {
                     used_only,
                     if_needed,
                     check,
+                    exact,
                     progress,
                     procs,
                     threads,

@@ -59,6 +59,8 @@ pub(crate) struct ComputeHead {
 /// same bytes.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
+    /// Full BLAKE3 digest of the console shader container bytes.
+    full_hash: [u8; 32],
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: crate::memman::Spillable,
@@ -117,6 +119,12 @@ impl Drop for Shader {
 }
 
 impl Shader {
+    /// Full BLAKE3 digest of this shader's console container bytes.
+    #[inline]
+    pub(crate) fn full_hash(&self) -> [u8; 32] {
+        self.full_hash
+    }
+
     /// Resident console container size in bytes (zero-I/O approximation for hold ordering).
     #[inline]
     pub(crate) fn container_resident_len(&self) -> usize {
@@ -325,6 +333,7 @@ fn shader_hashed_backed(
             let gloss = crate::ambient::gloss::layout(&hash, bytes);
             Arc::new(Shader {
                 stage,
+                full_hash: key,
                 hash,
                 container: crate::memman::Spillable::disk_backed(bytes.to_vec(), Some(*full.as_bytes()), backing),
                 translated: OnceLock::new(),
@@ -494,6 +503,7 @@ impl Shader {
         }));
         Some(Arc::new(Shader {
             stage: self.stage,
+            full_hash: self.full_hash,
             hash: format!("{}{}", self.hash, crate::host::shader_ab::B_SUFFIX),
             container: crate::memman::Spillable::empty(),
             translated,
@@ -1140,6 +1150,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
+        full_hash: first.full_hash,
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         container: crate::memman::Spillable::empty(),
