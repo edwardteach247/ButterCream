@@ -45,6 +45,9 @@ pub fn run(
     tracing::info!(build_id = env!("BC_BUILD_ID"), "ButterCream: a performance fork of larp");
     // Wire live texture-override C ABI (`W9E-2`) and bug-bundle diagnostics (`W9E+-1`).
     crate::texture_api::install();
+    // Register F11 profile capture trigger unconditionally so `LARP_BENCH_PROFILE_SCENE`
+    // works during non-VIper tours too (`V7-A0b #3`).
+    larp_hle::bench_ipc::set_profile_trigger(larp_hle::profile::key);
     larp_hle::bug_bundle::set_commit(env!("BC_BUILD_ID"));
     larp_hle::bug_bundle::set_bench_mode(is_bench_mode());
     larp_hle::bug_bundle::set_save_guard(larp_hle::with_save_guard);
@@ -332,6 +335,7 @@ pub fn run(
     let settings_file = larp_hle::runtime::title().settings_file();
     larp_hle::bug_bundle::set_settings_file(settings_file.clone());
     larp_hle::modules::gameinput::padcfg::load(&settings_file);
+    crate::ps5_pro::apply_if_requested(&settings_file);
     larp_hle::settings::load(settings_file);
     let mut original_cache: Option<Vec<u8>> = None;
     fn load_verified_original<'a>(
@@ -484,7 +488,7 @@ pub fn run(
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
-    crate::hooks::capacities(&hash, image.base());
+    crate::hooks::capacities(&hash, image.base()).map_err(anyhow::Error::msg)?;
     // `view_guard` (`LARP_VIEW_PROBE_BOUND=1`, default ON) patches the full SwissTable
     // probe loop at `+0x50EB7FB..+0x50EB9D8` (bounding even full-tombstone/zero-group tables),
     // which overlaps `tintfix`'s 7-byte jump at `+0x50EB9D1`. Only install `tintfix` when
@@ -540,6 +544,7 @@ pub fn run(
         crate::hud_virtual::configure_live(image.base(), image.base() + mode.reset_request, output);
     }
     crate::hooks::view_pool_free(&hash, image.base());
+    crate::hooks::reflection_tiles(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     let settings_hooked = crate::hooks::settings(&hash, image.base());
     // SAFETY: mapped retail image; no title thread runs yet; bytes verified inside `install`.

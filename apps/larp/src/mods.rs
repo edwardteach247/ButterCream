@@ -141,35 +141,47 @@ enum ModEvent {
     Summary { loaded: usize, failed: usize, disabled: usize },
 }
 
+/// Windows found no file for the DLL or for one it needs.
 #[cfg(windows)]
-fn load_library(path: &Path) -> Result<(), u32> {
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+
+#[cfg(windows)]
+fn load_with(path: &Path, mut load: impl FnMut(&Path, u32) -> Result<(), u32>) -> Result<(), u32> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    };
+
+    // Windows honors `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` only for absolute paths.
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    match load(&abs, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) {
+        Err(ERROR_MOD_NOT_FOUND) => load(&abs, 0),
+        done => done,
+    }
+}
+
+#[cfg(windows)]
+fn load_flagged(path: &Path, flags: u32) -> Result<*mut std::ffi::c_void, u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::LibraryLoader::{
-        LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
-    };
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryExW;
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     // SAFETY: NUL-terminated UTF-16 path.
-    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
-    if !handle.is_null() {
-        return Ok(());
-    }
-    let first_err = unsafe { GetLastError() };
-    // W15A-6 #4 (`37-legend 9d4645d6`): retry with `DLL_LOAD_DIR` so mods can resolve sibling DLLs.
-    let retry = unsafe {
-        LoadLibraryExW(
-            wide.as_ptr(),
-            std::ptr::null_mut(),
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-        )
-    };
-    if !retry.is_null() {
-        Ok(())
+    let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
+    if handle.is_null() {
+        // SAFETY: calling thread's last Win32 error.
+        Err(unsafe { GetLastError() })
     } else {
-        Err(first_err)
+        Ok(handle)
     }
+}
+
+#[cfg(windows)]
+fn load_library(path: &Path) -> Result<(), u32> {
+    // W15A-6 #4 (`37-legend 9d4645d6`): resolve sibling DLLs via `DLL_LOAD_DIR`
+    // first (required under `SetDefaultDllDirectories(SYSTEM32)`), falling back
+    // to plain `LoadLibraryExW(..., 0)` only for `ERROR_MOD_NOT_FOUND`.
+    load_with(path, |p, flags| load_flagged(p, flags).map(drop))
 }
 
 #[cfg(not(windows))]
@@ -966,13 +978,23 @@ fn load_winmm(host_name: Option<&str>, skip_proxy: bool) {
     let mut module = unsafe { GetModuleHandleW(name.as_ptr()) };
     let already = !module.is_null();
     if module.is_null() {
-        let target = if skip_proxy && !system_dir.is_empty() {
-            wide(Path::new(&system_dir).join("winmm.dll").as_os_str())
+        if let Some(proxy_path) = beside.as_ref().filter(|_| !skip_proxy) {
+            let mut loaded = std::ptr::null_mut();
+            let _ = load_with(proxy_path, |p, flags| {
+                load_flagged(p, flags).map(|h| {
+                    loaded = h;
+                })
+            });
+            module = loaded;
         } else {
-            beside.as_ref().map_or(name.clone(), |p| wide(p.as_os_str()))
-        };
-        // SAFETY: NUL-terminated path or name.
-        module = unsafe { LoadLibraryW(target.as_ptr()) };
+            let target = if !system_dir.is_empty() {
+                wide(Path::new(&system_dir).join("winmm.dll").as_os_str())
+            } else {
+                name.clone()
+            };
+            // SAFETY: NUL-terminated path or System32 name.
+            module = unsafe { LoadLibraryW(target.as_ptr()) };
+        }
     }
     if module.is_null() {
         tracing::warn!("winmm.dll did not load");
@@ -1006,6 +1028,33 @@ fn load_winmm(host_name: Option<&str>, skip_proxy: bool) {
 
 #[cfg(not(windows))]
 fn load_winmm(_host_name: Option<&str>, _skip_proxy: bool) {}
+
+#[cfg(all(test, windows))]
+mod load_library_tests {
+    use super::{ERROR_MOD_NOT_FOUND, load_with};
+    use std::path::Path;
+
+    #[test]
+    fn plain_search_fallback_runs_only_for_missing_file_with_absolute_path() {
+        for (first, searches) in [
+            (Ok(()), 1),
+            (Err(ERROR_MOD_NOT_FOUND), 2),
+            (Err(193), 1),
+            (Err(1114), 1),
+        ] {
+            let mut flags = Vec::new();
+            let done = load_with(Path::new("a.dll"), |path, f| {
+                assert!(path.is_absolute());
+                flags.push(f);
+                if flags.len() == 1 { first } else { Ok(()) }
+            });
+            assert_eq!(flags.len(), searches, "{first:?}");
+            assert_ne!(flags[0], 0);
+            assert!(flags[1..].iter().all(|&f| f == 0));
+            assert_eq!(done, if searches == 2 { Ok(()) } else { first });
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

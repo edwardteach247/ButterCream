@@ -189,6 +189,10 @@ fn main() {
         // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
         // its first use, after `agility::choose` set it in `main`.
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
+        // Load all static imports from System32 only (`V7-A7d`, `85-vodka-slim` `1b58668`):
+        // blocks rogue `winmm.dll`/`dxgi.dll`/`d3d12.dll`/`version.dll` proxies beside `larp.exe`
+        // before `main` runs (`winmm.dll` and `d3d12.dll` are delay-loaded above).
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     replacements();

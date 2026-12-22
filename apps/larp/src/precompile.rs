@@ -26,6 +26,43 @@ use anyhow::{Context, Result, bail};
 pub(crate) const STARTUP_FAILURES: u32 = 3;
 pub(crate) const LINE_PREFIX: &str = "@pc ";
 const DEFAULT_RECIPE_TIMEOUT_SECS: u64 = 180;
+const FAULT_STALL_TIMEOUT_SECS: u64 = 120;
+const PROGRESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Tracks stalled-tail idle time across worker progress updates (`W15E-1`,
+/// `102-radeonturbo` `399845c`), resetting the timer whenever `(done, queued)`
+/// changes so remaining workers blocked after an AMD compiler fault time out cleanly.
+pub(crate) struct ProgressWatch {
+    previous: (u64, u64),
+    last_progress: Instant,
+}
+
+impl ProgressWatch {
+    pub(crate) fn new(now: Instant, done: u64, queued: u64) -> Self {
+        Self {
+            previous: (done, queued),
+            last_progress: now,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, now: Instant, done: u64, queued: u64) -> Duration {
+        if self.previous != (done, queued) {
+            self.previous = (done, queued);
+            self.last_progress = now;
+        }
+        now.saturating_duration_since(self.last_progress)
+    }
+}
+
+pub(crate) fn progress_stalled(
+    in_flight: usize,
+    idle: Duration,
+    fault_seen: bool,
+    idle_limit: Duration,
+    fault_limit: Duration,
+) -> bool {
+    in_flight > 0 && idle >= if fault_seen { fault_limit } else { idle_limit }
+}
 /// Maximum recipes compiled per `larp_hle::precompile::work` call inside a single
 /// worker process so resolved shader/job/marker buffers and pending offline blob
 /// writes are dropped and flushed between chunks instead of accumulating across
@@ -335,6 +372,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     let pid = std::process::id();
     let done_count = AtomicUsize::new(already);
     let made_count = AtomicUsize::new(0);
+    let driver_loaded_count = AtomicUsize::new(0);
     let faulty_count = AtomicUsize::new(0);
     let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let abandoned: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -368,6 +406,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
             let pipelines_dir = &pipelines_dir;
             let done_count = &done_count;
             let made_count = &made_count;
+            let driver_loaded_count = &driver_loaded_count;
             let faulty_count = &faulty_count;
             let failures = &failures;
             let abandoned = &abandoned;
@@ -424,6 +463,12 @@ pub(crate) fn run(opts: Options) -> Result<()> {
 
                     let mut saw_end = false;
                     let mut hung = false;
+                    // `W15E-1` (`102-radeonturbo` `399845c`): tighten stalled-tail timeout after
+                    // any prior fault/isolation inside this shard (e.g. AMD compiler crash).
+                    let fault_seen = !shard_run.faulty().is_empty()
+                        || !shard_run.abandoned().is_empty()
+                        || matches!(threads, 1 if attempt > 1);
+                    let fault_limit = recipe_timeout.min(Duration::from_secs(FAULT_STALL_TIMEOUT_SECS));
                     let success = match cmd.spawn() {
                         Ok(mut child) => {
                             let (tx, rx) = mpsc::channel::<String>();
@@ -436,42 +481,69 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                                     }
                                 })
                             });
+                            let mut watch = ProgressWatch::new(Instant::now(), 0, shard_run.in_flight_count() as u64);
+                            let mut shard_done = 0u64;
                             loop {
-                                match rx.recv_timeout(recipe_timeout) {
-                                    Ok(line) => match parse_line(&line) {
-                                        Some(Line::Start(ordinal)) => shard_run.started(ordinal),
-                                        Some(Line::Done(ordinal, made)) => {
-                                            shard_run.finished(ordinal, made);
-                                            if made {
-                                                made_count.fetch_add(1, Ordering::Relaxed);
+                                match rx.recv_timeout(PROGRESS_POLL_INTERVAL) {
+                                    Ok(line) => {
+                                        match parse_line(&line) {
+                                            Some(Line::Start(ordinal)) => shard_run.started(ordinal),
+                                            Some(Line::Done(ordinal, made, driver_loaded)) => {
+                                                shard_run.finished(ordinal, made, driver_loaded);
+                                                shard_done = shard_done.saturating_add(1);
+                                                if driver_loaded {
+                                                    driver_loaded_count.fetch_add(1, Ordering::Relaxed);
+                                                } else if made {
+                                                    made_count.fetch_add(1, Ordering::Relaxed);
+                                                }
+                                                let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                                                if opts.progress {
+                                                    emit_progress(done, done == total || done % 8 == 0);
+                                                }
                                             }
-                                            let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                                            if opts.progress {
-                                                emit_progress(done, done == total || done % 8 == 0);
+                                            Some(Line::End) => saw_end = true,
+                                            Some(Line::DiskCache(info)) => {
+                                                tracing::debug!(shard = %tag, %info, "precompile worker dxcache");
                                             }
+                                            Some(Line::Scope(path)) => {
+                                                tracing::debug!(shard = %tag, scope = %path.display(), "precompile worker scope");
+                                            }
+                                            Some(Line::Shaders(found, translated)) => {
+                                                tracing::debug!(shard = %tag, found, translated, "precompile worker shaders");
+                                            }
+                                            None => {}
                                         }
-                                        Some(Line::End) => saw_end = true,
-                                        Some(Line::DiskCache(info)) => {
-                                            tracing::debug!(shard = %tag, %info, "precompile worker dxcache");
-                                        }
-                                        Some(Line::Scope(path)) => {
-                                            tracing::debug!(shard = %tag, scope = %path.display(), "precompile worker scope");
-                                        }
-                                        Some(Line::Shaders(found, translated)) => {
-                                            tracing::debug!(shard = %tag, found, translated, "precompile worker shaders");
-                                        }
-                                        None => {}
-                                    },
+                                        // Reset stalled-tail clock whenever worker progress or active queue changes.
+                                        let _ = watch.observe(
+                                            Instant::now(),
+                                            shard_done,
+                                            shard_run.in_flight_count() as u64,
+                                        );
+                                    }
                                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                                        hung = true;
-                                        tracing::warn!(
-                                            shard = %tag,
-                                            timeout_s = recipe_timeout.as_secs(),
-                                            "precompile worker timed out; terminating"
+                                        let idle = watch.observe(
+                                            Instant::now(),
+                                            shard_done,
+                                            shard_run.in_flight_count() as u64,
                                         );
-                                        let _ = child.kill();
-                                        break;
+                                        let in_flight = shard_run.in_flight_count();
+                                        let limit = if fault_seen { fault_limit } else { recipe_timeout };
+                                        if progress_stalled(in_flight, idle, fault_seen, recipe_timeout, fault_limit)
+                                            || (in_flight == 0 && idle >= limit)
+                                        {
+                                            hung = true;
+                                            tracing::warn!(
+                                                shard = %tag,
+                                                idle_s = idle.as_secs(),
+                                                fault_seen,
+                                                in_flight,
+                                                timeout_s = limit.as_secs(),
+                                                "precompile worker timed out; terminating"
+                                            );
+                                            let _ = child.kill();
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -491,9 +563,11 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                     let exit = exit_of(success, saw_end, hung, shard_run.in_flight());
                     let exited = shard_run.exited(exit);
                     if !exited.requeued.is_empty() {
-                        let req_made = exited.requeued.iter().filter(|(_, m)| *m).count();
+                        let req_made = exited.requeued.iter().filter(|(_, m, d)| *m && !*d).count();
+                        let req_drv = exited.requeued.iter().filter(|(_, _, d)| *d).count();
                         done_count.fetch_sub(exited.requeued.len(), Ordering::Relaxed);
                         made_count.fetch_sub(req_made, Ordering::Relaxed);
+                        driver_loaded_count.fetch_sub(req_drv, Ordering::Relaxed);
                     }
                     if !exited.faulty.is_empty() {
                         let faulty_records: Vec<&larp_hle::precompile::Planned> = exited
@@ -551,6 +625,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     outcome?;
 
     let made = made_count.into_inner();
+    let driver_loaded = driver_loaded_count.into_inner();
     let faulty = faulty_count.into_inner();
     if opts.limit.is_none() {
         write_stamp(&stamp, &stamp_digest, opts.used_only, total, plan.listed);
@@ -560,7 +635,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         let _ = std::io::stdout().flush();
     }
     println!(
-        "precompile: {made} newly compiled, {already} cached, {faulty} faulty-skipped ({} markers merged) in {:.1}s",
+        "precompile: {made} newly compiled, {driver_loaded} driver-loaded, {already} cached, {faulty} faulty-skipped ({} markers merged) in {:.1}s",
         merged.entries,
         started.elapsed().as_secs_f64()
     );
@@ -899,7 +974,7 @@ pub(crate) fn exit_of(success: bool, ended: bool, hung: bool, in_flight: bool) -
 pub(crate) struct Exited {
     pub(crate) faulty: Vec<u32>,
     pub(crate) abandoned: Vec<u32>,
-    pub(crate) requeued: Vec<(u32, bool)>,
+    pub(crate) requeued: Vec<(u32, bool, bool)>,
 }
 
 pub(crate) struct ShardRun {
@@ -907,7 +982,7 @@ pub(crate) struct ShardRun {
     left: HashSet<u32>,
     suspects: VecDeque<u32>,
     in_flight: BTreeSet<u32>,
-    done_now: Vec<(u32, bool)>,
+    done_now: Vec<(u32, bool, bool)>,
     faulty: Vec<u32>,
     abandoned: Vec<u32>,
     failures_in_row: u32,
@@ -955,16 +1030,20 @@ impl ShardRun {
         self.progressed = true;
     }
 
-    pub(crate) fn finished(&mut self, ordinal: u32, made: bool) {
+    pub(crate) fn finished(&mut self, ordinal: u32, made: bool, driver_loaded: bool) {
         self.in_flight.remove(&ordinal);
         self.left.remove(&ordinal);
         self.suspects.retain(|&s| s != ordinal);
-        self.done_now.push((ordinal, made));
+        self.done_now.push((ordinal, made, driver_loaded));
         self.progressed = true;
     }
 
     pub(crate) fn in_flight(&self) -> bool {
         !self.in_flight.is_empty()
+    }
+
+    pub(crate) fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
     }
 
     pub(crate) fn exited(&mut self, exit: Exit) -> Exited {
@@ -973,14 +1052,14 @@ impl ShardRun {
         let in_flight: Vec<u32> = std::mem::take(&mut self.in_flight).into_iter().collect();
         if exit == Exit::Failed || (exit == Exit::Hung && in_flight.is_empty()) {
             self.failures_in_row += 1;
-            self.left.extend(done.iter().map(|&(ordinal, _)| ordinal));
+            self.left.extend(done.iter().map(|&(ordinal, _, _)| ordinal));
             return Exited {
                 requeued: done,
                 ..Exited::default()
             };
         }
         let requeued = if exit == Exit::Hung {
-            self.left.extend(done.iter().map(|&(ordinal, _)| ordinal));
+            self.left.extend(done.iter().map(|&(ordinal, _, _)| ordinal));
             done
         } else {
             Vec::new()
@@ -1066,7 +1145,9 @@ pub(crate) enum Line {
     Scope(PathBuf),
     DiskCache(String),
     Start(u32),
-    Done(u32, bool),
+    /// `(ordinal, made, driver_loaded)` — `driver_loaded` is true when a cached
+    /// blob was validated/loaded by the driver rather than freshly compiled.
+    Done(u32, bool, bool),
     Shaders(u64, u64),
     End,
 }
@@ -1079,8 +1160,13 @@ pub(crate) fn parse_line(line: &str) -> Option<Line> {
         "dxcache" => Some(Line::DiskCache(value.to_owned())),
         "start" => value.parse().ok().map(Line::Start),
         "done" => {
-            let (ordinal, made) = value.split_once(' ')?;
-            Some(Line::Done(ordinal.parse().ok()?, made == "1"))
+            let mut parts = value.split_whitespace();
+            let ordinal = parts.next()?.parse().ok()?;
+            let made_tok = parts.next()?;
+            let extra = parts.next();
+            let driver_loaded = matches!(extra, Some("d" | "driver" | "1")) || made_tok == "d";
+            let made = made_tok == "1" || driver_loaded;
+            Some(Line::Done(ordinal, made, driver_loaded))
         }
         "shaders" => {
             let (found, translated) = value.split_once(' ')?;
@@ -1223,7 +1309,7 @@ mod tests {
         let mut run = ShardRun::new(vec![10, 11, 12, 13]);
         assert_eq!(run.next(), Next::Normal(vec![10, 11, 12, 13]));
         run.started(10);
-        run.finished(10, true);
+        run.finished(10, true, false);
         run.started(11);
         assert_eq!(run.exited(Exit::Crashed), Exited::default());
         assert!(run.faulty().is_empty());
@@ -1232,9 +1318,9 @@ mod tests {
         assert_eq!(run.exited(Exit::Crashed).faulty, [11]);
         assert_eq!(run.next(), Next::Normal(vec![12, 13]));
         run.started(12);
-        run.finished(12, true);
+        run.finished(12, true, false);
         run.started(13);
-        run.finished(13, true);
+        run.finished(13, true, true);
         assert_eq!(run.exited(Exit::Crashed), Exited::default());
         assert_eq!(run.next(), Next::Finished);
         assert_eq!(run.faulty(), [11]);
@@ -1246,18 +1332,18 @@ mod tests {
         run.started(1);
         run.started(2);
         run.started(3);
-        run.finished(1, true);
+        run.finished(1, true, false);
         assert_eq!(run.exited(Exit::Crashed), Exited::default());
         assert_eq!(run.next(), Next::Isolated(2));
         run.started(2);
-        run.finished(2, true);
+        run.finished(2, true, false);
         assert_eq!(run.exited(Exit::Crashed), Exited::default());
         assert_eq!(run.next(), Next::Isolated(3));
         run.started(3);
         assert_eq!(run.exited(Exit::Crashed).faulty, [3]);
         assert_eq!(run.next(), Next::Normal(vec![4]));
         run.started(4);
-        run.finished(4, true);
+        run.finished(4, true, false);
         run.exited(Exit::Crashed);
         assert_eq!(run.next(), Next::Finished);
         assert_eq!(run.faulty(), [3]);
@@ -1271,7 +1357,7 @@ mod tests {
             assert_eq!(run.next(), Next::Normal(vec![5, 6]));
         }
         run.started(5);
-        run.finished(5, true);
+        run.finished(5, true, false);
         run.exited(Exit::Crashed);
         assert_eq!(run.next(), Next::Normal(vec![6]));
         for _ in 0..STARTUP_FAILURES {
@@ -1285,11 +1371,11 @@ mod tests {
     fn a_hung_single_record_is_left_for_the_next_run_instead_of_marked_faulty() {
         let mut run = ShardRun::new(vec![1, 2, 3]);
         run.started(1);
-        run.finished(1, true);
+        run.finished(1, true, false);
         run.started(2);
         let exited = run.exited(Exit::Hung);
         assert_eq!(exited.abandoned, [2]);
-        assert_eq!(exited.requeued, [(1, true)]);
+        assert_eq!(exited.requeued, [(1, true, false)]);
         assert!(exited.faulty.is_empty());
         assert_eq!(run.next(), Next::Normal(vec![1, 3]));
         assert!(verdict(&[], run.abandoned(), 0).is_err());
@@ -1310,8 +1396,10 @@ mod tests {
     #[test]
     fn worker_lines_parse_and_other_output_is_ignored() {
         assert_eq!(parse_line("@pc start 42\r\n"), Some(Line::Start(42)));
-        assert_eq!(parse_line("@pc done 42 1"), Some(Line::Done(42, true)));
-        assert_eq!(parse_line("@pc done 43 0"), Some(Line::Done(43, false)));
+        assert_eq!(parse_line("@pc done 42 1"), Some(Line::Done(42, true, false)));
+        assert_eq!(parse_line("@pc done 43 0"), Some(Line::Done(43, false, false)));
+        assert_eq!(parse_line("@pc done 44 1 d"), Some(Line::Done(44, true, true)));
+        assert_eq!(parse_line("@pc done 45 d"), Some(Line::Done(45, true, true)));
         assert_eq!(
             parse_line("@pc scope C:\\c\\p d\\blobs-x"),
             Some(Line::Scope(PathBuf::from("C:\\c\\p d\\blobs-x")))
@@ -1324,6 +1412,23 @@ mod tests {
         assert_eq!(parse_line("@pc end ok"), Some(Line::End));
         assert_eq!(parse_line("@pc end failed"), None);
         assert_eq!(parse_line("INFO larp: start 1"), None);
+    }
+
+    #[test]
+    fn progress_watch_resets_after_progress_and_tightens_after_fault() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut watch = ProgressWatch::new(start, 77_130, 0);
+        assert_eq!(watch.observe(at(90), 84_600, 4), Duration::ZERO);
+        assert_eq!(watch.observe(at(95), 84_600, 0), Duration::ZERO);
+        let normal = Duration::from_secs(180);
+        let fault = Duration::from_secs(120);
+        assert!(!progress_stalled(3, watch.observe(at(214), 84_600, 0), true, normal, fault));
+        let idle = watch.observe(at(215), 84_600, 0);
+        assert!(progress_stalled(3, idle, true, normal, fault));
+        assert!(!progress_stalled(3, idle, false, normal, fault));
+        assert!(progress_stalled(3, watch.observe(at(275), 84_600, 0), false, normal, fault));
+        assert!(!progress_stalled(0, idle, true, normal, fault));
     }
 
     #[test]
