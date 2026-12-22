@@ -487,7 +487,7 @@ PSOut tl_main(float4 frag)
     #include "tl_pbr_sun.hlsli"
 #endif
     if (causA > 0.0f) {
-        float wz = P.z - wc.z;
+        float wz = max(0.0f, P.z - wc.z);
         float u = exp2(0.25f * log2(asfloat(0x3903126fu) * wz));
         Texture1D<float4> t153 = ResourceDescriptorHeap[view_slot(ta, 0x1320)];
         float3 lut = t153.SampleLevel(s_clamp_lin, u, 0).xyz;
@@ -616,7 +616,7 @@ PSOut tl_main(float4 frag)
         float3 bn = mad(tex2(ta, 0x10c0).Load(int3(tc, 0)).xyz, 2.0f, -1.0f);
         float bl2 = mad(bn.z, bn.z, mad(bn.x, bn.x, bn.y * bn.y));
         float bl = saturate(sqrt(bl2));
-        if (bl < 1.0f) {
+        if (bl < 1.0f && bl2 > 0.0f) {
             float4 l44 = ldf4(lcb, 0x44);
             float ibl = rcp(max(asfloat(0x38d1b717u), bl));
             float ib = rsqrt(bl2);

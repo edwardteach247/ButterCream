@@ -1295,7 +1295,7 @@ void march_segment(
                         float sslice = (float)(sface >> ((sh_flags >> 6u) & 1u));
                         raw_sh = sh_tarr.SampleCmpLevelZero(s5, float3(su, sv, sslice), sh_cmp);
                     }
-                    sh_v = mad(mul_legacy(asfloat(0x3b808081u), raw_sh - 1.0f), sh_strength_b, 1.0f);
+                    sh_v = raw_sh;
                 }
                 float att_sh = mul_legacy(mad(mul_legacy(asfloat(0x3b808081u), sh_v - 1.0f), sh_strength_b, 1.0f), att);
                 if (att_sh != 0.0f)

@@ -47,7 +47,7 @@
         lo_.tbd = tx.SampleLevel(s_wrap_tri, float3(bBn, cTn, dDn), 40.0f * s70).xyz;
         float3 dv = float3(mad(Ln.x - lo_.ls.x, rL, lo_.ls.x), mad(Ln.y - lo_.ls.y, rL, lo_.ls.y), mad(Ln.z - lo_.ls.z, rL, lo_.ls.z));
         float pd = mad(dv.z, Lv.z, mad(dv.x, Lv.x, dv.y * Lv.y));
-        pd = pd - sqrt(mad(pd, pd, r2l - d2));
+        pd = pd - sqrt(max(0.0f, mad(pd, pd, r2l - d2)));
         float3 h = float3(mad(pd, dv.x, -Lv.x), mad(pd, dv.y, -Lv.y), mad(pd, dv.z, -Lv.z));
         float hT = mad(T.z, h.z, mad(T.x, h.x, T.y * h.y));
         float hB = mad(Bv.z, h.z, mad(Bv.x, h.x, Bv.y * h.y));

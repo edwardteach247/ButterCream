@@ -86,7 +86,7 @@
             float ic = rcp(max(asfloat(0x3a83126fu), cvis));
             float3 irr = (max(0.0f, e8 * e) * c108.z) * ic;
 
-            float wz = P.z - wc.z;
+            float wz = max(0.0f, P.z - wc.z);
             Texture1D<float4> t153 = ResourceDescriptorHeap[view_slot(ta, 0x1320)];
             float3 tr = t153.SampleLevel(s_clamp_lin, exp2(0.25f * log2(asfloat(0x3903126fu) * wz)), 0).xyz;
             float c054 = ldf(raw_view(ta, A_SUNCB), 0x54);

@@ -305,10 +305,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
         // Vectorized 4-tap bilateral reprojection weights (Gather order: .w=(0,0), .z=(1,0), .x=(0,1), .y=(1,1)).
         int2 basePos = int2(floor(prevPixF));
         int2 maxCoordI = int2(maxCoord);
-        bool x0Ok = (basePos.x >= 0) & (basePos.x < maxCoordI.x);
-        bool x1Ok = ((basePos.x + 1) >= 0) & ((basePos.x + 1) < maxCoordI.x);
-        bool y0Ok = (basePos.y >= 0) & (basePos.y < maxCoordI.y);
-        bool y1Ok = ((basePos.y + 1) >= 0) & ((basePos.y + 1) < maxCoordI.y);
+        bool x0Ok = (basePos.x >= 0) & (basePos.x <= maxCoordI.x);
+        bool x1Ok = ((basePos.x + 1) >= 0) & ((basePos.x + 1) <= maxCoordI.x);
+        bool y0Ok = (basePos.y >= 0) & (basePos.y <= maxCoordI.y);
+        bool y1Ok = ((basePos.y + 1) >= 0) & ((basePos.y + 1) <= maxCoordI.y);
         bool4 tapValid = and(bool4(x0Ok & y1Ok, x1Ok & y1Ok, x1Ok & y0Ok, x0Ok & y0Ok), (gPrevDepth != 0.0f));
 
         float  depthBias = cbMain256.y;
@@ -486,9 +486,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 mad(pr0.x, prevNdc.x, mad(pr0.y, prevNdc.y, pr0.z)),
                 mad(pr1.x, prevNdc.x, mad(pr1.y, prevNdc.y, pr1.z)),
                 mad(pr2.x, prevNdc.x, mad(pr2.y, prevNdc.y, pr2.z)));
-            float3 prevDir = normalize(prevRay * negMaxPrevDepth);
-            float3 curDir  = normalize(pos);
-            viewAlign = saturate((-dot(curDir, prevDir) - 0.995000005f) * 200.000198f);
+            float3 prevRayScaled = prevRay * negMaxPrevDepth;
+            float prevLen2 = dot(prevRayScaled, prevRayScaled);
+            float curLen2 = dot(pos, pos);
+            if (prevLen2 > 0.0f && curLen2 > 0.0f)
+            {
+                float3 prevDir = prevRayScaled * rsqrt(prevLen2);
+                float3 curDir  = pos * rsqrt(curLen2);
+                viewAlign = saturate((-dot(curDir, prevDir) - 0.995000005f) * 200.000198f);
+            }
         }
     }
 
@@ -582,7 +588,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
         if ((saturate(prevUV.x) == prevUV.x) & (saturate(prevUV.y) == prevUV.y))
         {
-            uint2 prevHalfPix = uint2(round(prevPixF * 0.5f));
+            uint2 prevHalfPix = min(uint2(round(prevPixF * 0.5f)), uint2(maxCoord) >> 1u);
             Texture2D<float4> prevHalfTex = ResourceDescriptorHeap[min(tab1_256.z, NULL_VIEW_SLOT)];
             uint prev16 = asuint(prevHalfTex.Load(int3(prevHalfPix, 0)).x);
             float3 p = float3(

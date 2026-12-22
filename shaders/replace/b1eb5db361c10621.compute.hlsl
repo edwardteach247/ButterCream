@@ -157,7 +157,7 @@ void comp_main()
     uint tl_1_320 = table_lists.Load(((_79 + 320u) >> 5u) << 2u);
     uint _82 = ((gl_WorkGroupID.x + _55.w) + (_73 >> 3u)) * 12u;
     uint _97 = tl_1_256;
-    uint _112 = ((_97 >> 31u) != 0u) ? (_97 << 4u) : view_shifts.Load(min(_97, 2097151u) << 2u);
+    uint _112 = ((_97 >> 31u) != 0u) ? ((_97 << 4u) | ((_97 >> 26u) & 12u)) : view_shifts.Load(min(_97, 2097151u) << 2u);
     uint _113 = _82 + _112;
     uint _116 = min(_97, NULL_SLOT);
     uint _121 = min(((_113 < _112) ? _82 : _113), 2147483584u) >> 2u;
@@ -237,7 +237,7 @@ void comp_main()
     uint _444 = tl_0_768;
     bool _446 = (_444 >> 31u) != 0u;
     uint _449 = min((_446 ? HEAP_VIEW_SLOT : _444), NULL_SLOT);
-    uint _459 = _446 ? (_444 << 4u) : view_shifts.Load(min(_444, 2097151u) << 2u);
+    uint _459 = _446 ? ((_444 << 4u) | ((_444 >> 26u) & 12u)) : view_shifts.Load(min(_444, 2097151u) << 2u);
     uint _460 = 1532u + _459;
     uint _470 = 1536u + _459;
     uint _482 = _421 ? asuint(float(asuint(heap_Texture2D_float4(min(tl_1_224, NULL_SLOT)).Load(int3(uint2(_177, _181), 0u)).x))) : _420;
@@ -380,7 +380,7 @@ void comp_main()
     uint _881 = tl_1_0;
     bool _883 = (_881 >> 31u) != 0u;
     uint _886 = min((_883 ? HEAP_VIEW_SLOT : _881), NULL_SLOT);
-    uint _896 = _883 ? (_881 << 4u) : view_shifts.Load(min(_881, 2097151u) << 2u);
+    uint _896 = _883 ? ((_881 << 4u) | ((_881 >> 26u) & 12u)) : view_shifts.Load(min(_881, 2097151u) << 2u);
     uint _897 = 8u + _896;
     uint _905 = 12u + _896;
     uint _913 = uint(_544);

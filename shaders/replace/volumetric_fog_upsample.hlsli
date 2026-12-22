@@ -246,7 +246,8 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
             {
                 float2 suv = uv + lowStep * kFallbackOffsets[i];
                 float  sd  = lowDepthTex.SampleLevel(s1, suv, 0.0f).x;
-                if ((abs(sd - targetDepth) / max(1e-5f, sd)) < 0.25f)
+                float  err = (farTarget && sd > maxFogD) ? 0.0f : abs(sd - targetDepth);
+                if ((err / max(1e-5f, sd)) < 0.25f)
                 {
                     sumInsc += inscatTex.SampleLevel(s1, suv, 0.0f).rgb;
                     sumTran += transTex.SampleLevel(s1, suv, 0.0f).rgb;

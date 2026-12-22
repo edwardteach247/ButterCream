@@ -45,7 +45,7 @@ uint entry(uint table, uint bytes)
 
 uint viewIndex(uint table, uint bytes)
 {
-    return entry(table, bytes) & 0xcfffffffu;
+    return min(entry(table, bytes) & 0x0fffffffu, NULL_SLOT);
 }
 
 // draw.rs strips t252 bits 28 and 29 for replacements. Use the same t253
@@ -62,7 +62,7 @@ uint byteOffset(uint descriptor)
 
 uint bufferIndex(uint descriptor)
 {
-    return asint(descriptor) < 0 ? HEAP_VIEW_SLOT : descriptor & 0x0fffffffu;
+    return asint(descriptor) < 0 ? HEAP_VIEW_SLOT : min(descriptor & 0x0fffffffu, NULL_SLOT);
 }
 
 ByteAddressBuffer openBuffer(uint descriptor)

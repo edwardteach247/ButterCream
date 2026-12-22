@@ -466,8 +466,8 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
         float suppress = max(max(max(ctrVelSat, skyCamMoved ? 1.0f : 0.0f), (react.x > 0.0f) ? 1.0f : 0.0f),
                              max(max(edgeMask * 0.1f, saturate(10.0f * react.z)), (disocc > 0.0f) ? 1.0f : 0.0f));
 
-        outFlickerAlpha = (1.0f - suppress) * (histRaw.w + (1.0f / 3.0f));
-        outFlicker      = saturate(outFlickerAlpha) * blendedFlicker;
+        outFlickerAlpha = saturate((1.0f - suppress) * (histRaw.w + (1.0f / 3.0f)));
+        outFlicker      = outFlickerAlpha * blendedFlicker;
         if (outFlicker > 0.1f)
         {
             isFlickerFlag = 1.0f;
@@ -494,7 +494,7 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
     }
 
     // Inverse tonemap & YCoCg -> RGB.
-    float3 outRgb = ycocg_to_rgb(finalYcc) * rcp(1.0f - finalYcc.x * tonemapScale) * invExposure;
+    float3 outRgb = ycocg_to_rgb(finalYcc) * rcp(max(1.0f - finalYcc.x * tonemapScale, 1e-6f)) * invExposure;
 
     // 8. Auxiliary mask temporal filter (only when p64.z != 0).
     uint4 p64 = cb_taa.Load4(taaOff + 64u);

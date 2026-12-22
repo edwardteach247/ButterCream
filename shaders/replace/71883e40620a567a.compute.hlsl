@@ -328,13 +328,15 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
             }
         }
 
-        float invW = rcp(wSum);
-        meanYcc  = m1 * invW;
-        sigmaYcc = sqrt(abs(m2 * invW - meanYcc * meanYcc));
-
-        if (!any(centerYcc != 0.0f) && (wSum > 0.0f))
+        if (wSum > 0.0f)
         {
-            centerYcc = meanYcc;
+            float invW = rcp(wSum);
+            meanYcc  = m1 * invW;
+            sigmaYcc = sqrt(abs(m2 * invW - meanYcc * meanYcc));
+            if (!any(centerYcc != 0.0f))
+            {
+                centerYcc = meanYcc;
+            }
         }
     }
 
@@ -527,7 +529,9 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
 
             float loK = simWeight + 1.0f;
             float hiK = simWeight * 2.0f + 2.0f;
-            float conf = saturate(1.0f - (abs(histYcc.x - meanYcc.x) - loK * sigmaYcc.x) / ((hiK - loK) * sigmaYcc.x));
+            float conf = (sigmaYcc.x > 0.0f)
+                ? saturate(1.0f - (abs(histYcc.x - meanYcc.x) - loK * sigmaYcc.x) / ((hiK - loK) * sigmaYcc.x))
+                : ((abs(histYcc.x - meanYcc.x) == 0.0f) ? 1.0f : 0.0f);
 
             int denom = min(maxFrames, (int)(1u << ((accumFrames - 1u) & 31u)));
             float baseBlend = any(centerYcc != 0.0f) ? (1.0f - rcp((float)denom)) : 0.98f;
@@ -555,7 +559,7 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
             outYcc.x - outYcc.y - outYcc.z
         );
         float outLuma = dot(outRgb, float3(0.2125f, 0.7154f, 0.0721f));
-        outRgb *= rcp(1.0f - outLuma * tmScale) * invExposure;
+        outRgb *= rcp(max(1.0f - outLuma * tmScale, 1e-6f)) * invExposure;
 
         if (cb_refl.Load(reflOff + 672u) != 0u)
         {

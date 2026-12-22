@@ -227,7 +227,7 @@ PSOutput main(PSInput input)
         if (cbC192.y < 0.0f)
         {
             uint3 tbl = cbC.Load3(min(cbCBase + 240u, RAW_MAX_OFFSET));
-            uint sh = ((uint)(16.0f * maskS.y)) << 1u;
+            uint sh = min(15u, (uint)(16.0f * maskS.y)) << 1u;
             uint id = ((tbl.x >> sh) & 3u) | (((tbl.y >> sh) & 3u) << 2u) | (((tbl.z >> sh) & 3u) << 4u);
             sliceIdx = (float)id;
         }
