@@ -507,14 +507,114 @@ fn make_empty_fallback(host: &'static crate::host::Host) -> Option<EmptyFallback
     })
 }
 
+/// Pure policy helpers for RDNA 2 / Radeon RT workarounds (`W16A-1`, `01-vodka d3f3e83`
+/// `#4979`, `62-linkoarts 8c73a0357` `#4910`; `W16A-10`, `01-vodka c7ea370` `#3699`).
+fn parse_rt_bool_override(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => Some(false),
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        _ => None,
+    }
+}
+
+fn order_position_copies_for(raw: Option<&str>, rdna2: bool, nvidia_wine: bool) -> bool {
+    // Workaround #4910 can hang RDNA 3 and RDNA 4 (#4979), so scope default ON to RDNA 2 + NVIDIA/Wine.
+    parse_rt_bool_override(raw).unwrap_or(nvidia_wine || rdna2)
+}
+
+fn rt_max_concurrent_builds_for(raw: Option<&str>, rdna2: bool) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(if rdna2 { 4 } else { 0 })
+}
+
+fn stage_post_build_in_vram_for(raw: Option<&str>, rdna2: bool, nvidia_wine: bool) -> bool {
+    // Strictly RDNA 2 by default (#4979); NVIDIA Wine may supply full sizes on CPU.
+    parse_rt_bool_override(raw).unwrap_or(rdna2 && !nvidia_wine)
+}
+
+fn full_tlas_builds_for(raw: Option<&str>, is_amd: bool) -> bool {
+    parse_rt_bool_override(raw).unwrap_or(is_amd)
+}
+
+/// A stale update-sized range cannot service a full TLAS build; only divert to private
+/// scratch for aligned, non-zero short ranges when full TLAS rebuilds are active (`#3699`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn private_tlas_scratch(full_tlas: bool, gpu: u64, range: u64, need: u64) -> bool {
+    full_tlas && gpu != 0 && gpu.is_multiple_of(256) && range < need
+}
+
+fn update_scratch(full_tlas: bool, full: u64, update: u64) -> u64 {
+    if full_tlas { update.max(full) } else { update }
+}
+
 /// Whether builds wait for position copies via an extra UAV barrier
-/// (`02-larpcity #6204`: discrete NVIDIA under Wine/vkd3d-proton only).
+/// (`02-larpcity #6204`, `62-linkoarts #4910`, scoped to RDNA 2 + NVIDIA/Wine by `01-vodka #4979`).
 fn barrier_after_copies() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::host::on_wine() && host().is_some_and(|h| h.is_discrete_nvidia());
+        let h = host();
+        let rdna2 = h.is_some_and(|h| h.is_amd_rdna2());
+        let nvidia_wine = crate::host::on_wine() && h.is_some_and(|h| h.is_discrete_nvidia());
+        let raw = std::env::var("LARP_RT_ORDER_POSITION_COPIES").ok();
+        let on = order_position_copies_for(raw.as_deref(), rdna2, nvidia_wine);
         if on {
-            tracing::info!("host ray tracing: builds wait for position copies (NVIDIA under Wine, #6204)");
+            tracing::info!(
+                rdna2,
+                nvidia_wine,
+                "host ray tracing: builds wait for position copies (LARP_RT_ORDER_POSITION_COPIES=0 disables, #4910/#4979/#6204)"
+            );
+        }
+        on
+    })
+}
+
+fn rt_max_concurrent_builds() -> u32 {
+    static LIMIT: OnceLock<u32> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let rdna2 = host().is_some_and(|h| h.is_amd_rdna2());
+        let raw = std::env::var("LARP_RT_MAX_BATCH").ok();
+        let limit = rt_max_concurrent_builds_for(raw.as_deref(), rdna2);
+        if limit > 0 {
+            tracing::info!(
+                limit,
+                rdna2,
+                "host ray tracing: capping independent concurrent builds between barriers (LARP_RT_MAX_BATCH=0 removes cap, #4910/#4979)"
+            );
+        }
+        limit
+    })
+}
+
+fn stage_post_build_in_vram() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let h = host();
+        let rdna2 = h.is_some_and(|h| h.is_amd_rdna2());
+        let nvidia_wine = crate::host::on_wine() && h.is_some_and(|h| h.is_discrete_nvidia());
+        let raw = std::env::var("LARP_RT_STAGE_POST_BUILD").ok();
+        let on = stage_post_build_in_vram_for(raw.as_deref(), rdna2, nvidia_wine);
+        if on {
+            tracing::info!(
+                rdna2,
+                nvidia_wine,
+                "host ray tracing: staging post-build size queries in VRAM with 64 KiB zero prefix (LARP_RT_STAGE_POST_BUILD=0 disables, #4979)"
+            );
+        }
+        on
+    })
+}
+
+fn full_tlas_builds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let is_amd = host().is_some_and(|h| h.is_amd());
+        let raw = std::env::var("LARP_RT_FULL_TLAS").ok();
+        let on = full_tlas_builds_for(raw.as_deref(), is_amd);
+        if on {
+            tracing::info!(
+                is_amd,
+                "host ray tracing: forcing full TLAS rebuilds instead of PERFORM_UPDATE refits (LARP_RT_FULL_TLAS=0 disables, #3699)"
+            );
         }
         on
     })
@@ -954,9 +1054,12 @@ const X_WITHOUT: usize = 8;
 const X_ARRAYS_MOVED: usize = 9;
 static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
-/// Opt-in AMD BLAS->barrier->TLAS guard (`W14A-15`, `05-larp-dilih`).
-/// Default OFF; `LARP_RT_TLAS_GUARD=1` forces an explicit barrier before TLAS builds
-/// after BLAS builds or position writes.
+/// Opt-in AMD BLAS->barrier->TLAS guard (`W14A-15`, `05-larp-dilih`, Bucket 3 audit `V7-A7e`).
+/// Default OFF (`LARP_RT_TLAS_GUARD=1` forces an explicit barrier before TLAS builds
+/// after BLAS builds or position writes). Note: RDNA 2 position-copy ordering is now
+/// handled separately and default-ON via `LARP_RT_ORDER_POSITION_COPIES` (`#4910`/`#4979`).
+static TLAS_GUARD_BARRIERS: AtomicU64 = AtomicU64::new(0);
+
 fn parse_rt_tlas_guard(raw: Option<&str>) -> bool {
     matches!(raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
 }
@@ -1671,6 +1774,13 @@ const C_REFUSED: usize = 56;
 static C_COPY_OVERLAP: AtomicU64 = AtomicU64::new(0);
 static C_COMPACT_CHANGED: AtomicU64 = AtomicU64::new(0);
 static C_COPY_OVERLAPPED_STAGED: AtomicU64 = AtomicU64::new(0);
+/// `W15A-7` (`20-tequila 4e9934f`): pending foreign BLAS rows resolved as submitted with exact
+/// generation vs pruned/unresolved before TLAS execution.
+static C_LATE_ROWS: AtomicU64 = AtomicU64::new(0);
+static C_UNRESOLVED_ROWS: AtomicU64 = AtomicU64::new(0);
+/// `W16A-1` (`62-linkoarts #4910` / `01-vodka #4979`): barriers inserted by `LARP_RT_MAX_BATCH`.
+static C_BUILD_BATCH_BARRIERS: AtomicU64 = AtomicU64::new(0);
+static NEXT_BUILD_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Whether overlapping `CopyRaytracingAccelerationStructure` calls are staged
 /// through a temporary `Lease` + barrier + `CLONE` (`LARP_RT_COPY_DISJOINT`,
@@ -1888,6 +1998,8 @@ struct Structure {
     /// Recording host list and submission state for cross-list TLAS visibility
     /// (`W14A-13`, `60-vodka-rdna` `5544554`).
     recorded: Recorded,
+    /// Monotonic generation ID for exact-gen pending BLAS row resolution at TLAS submit (`W15A-7`).
+    build_gen: u64,
 }
 
 /// Host list that recorded a structure version and whether that list has been submitted
@@ -2351,23 +2463,75 @@ fn post_build_cap_fits(cap: u64, need: u64) -> bool {
     cap >= need && cap <= need.saturating_mul(4).max(16 << 10)
 }
 
+const POST_ZERO_BYTES: u64 = 64 * 1024;
+
 /// A layer buffer the host builds of one call write their compacted sizes into
 /// (D3D12 post-build information), a qword a structure built with `ALLOW_COMPACTION`: mapped,
 /// zero until the card has written it. Held by the structures whose sizes it has (read at a
 /// compaction copy) and by the list that writes it.
+///
+/// When `staged` is true (`01-vodka d3f3e83` `#4979`, RDNA 2 default), `resource` is a
+/// persistently mapped `READBACK`-heap buffer (`cap == 0`, never pooled into `POST_BUILD_POOL`)
+/// and each command list stages GPU writes through a transient default-heap UAV cleared in
+/// `POST_ZERO_BYTES` (64 KiB) chunks.
 struct PostBuild {
     resource: ID3D12Resource,
     data: *mut u8,
     cap: u64,
+    stage_bytes: u64,
+    staged: bool,
     pending: Option<Arc<buildq::Pending>>,
     /// Latched `true` once `pending` has retired on the GPU so subsequent
     /// `resized_at` / `qword_nowait_at` checks avoid chasing `Arc<buildq::Pending>`.
     done: AtomicBool,
 }
 
+struct PostBuildStaging {
+    buffer: ID3D12Resource,
+    gpu: u64,
+    zeros: ID3D12Resource,
+    slots: u32,
+}
+
+/// Clears `[0, 8 * slots)` of `staging` in `POST_ZERO_BYTES` (64 KiB) chunks from the permanent
+/// zero upload buffer and transitions `staging` from `COPY_DEST` to `UNORDERED_ACCESS` (`#4979`).
+unsafe fn post_zero_staging_prefix(
+    list: &ID3D12GraphicsCommandList,
+    staging: &ID3D12Resource,
+    zeros: &ID3D12Resource,
+    slots: u32,
+) -> RawBufferBarrier {
+    let bytes = 8 * u64::from(slots);
+    let mut offset = 0u64;
+    while offset < bytes {
+        let len = (bytes - offset).min(POST_ZERO_BYTES);
+        // SAFETY: buffer promotes COMMON -> COPY_DEST on first use; `zeros` holds `POST_ZERO_BYTES`.
+        unsafe { list.CopyBufferRegion(staging, offset, zeros, 0, len) };
+        offset += len;
+    }
+    RawBufferBarrier::new(
+        staging,
+        [D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE],
+        [D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
+    )
+}
+
+fn post_zero_upload(host: &crate::host::Host) -> Option<ID3D12Resource> {
+    static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+    ZEROS
+        .get_or_init(|| {
+            let (upload, data) = host.upload_buffer(crate::hostmem::Pool::RayTracing, POST_ZERO_BYTES)?;
+            // SAFETY: upload buffer is mapped for `POST_ZERO_BYTES` before publication.
+            unsafe { std::ptr::write_bytes(data, 0, POST_ZERO_BYTES as usize) };
+            crate::host::name(&upload, || "host ray tracing: post-build zero prefix (64 KiB)".into());
+            Some(upload)
+        })
+        .clone()
+}
+
 impl Drop for PostBuild {
     fn drop(&mut self) {
-        if self.cap == 0 {
+        if self.cap == 0 || self.staged {
             return;
         }
         let mut pool = POST_BUILD_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -3065,11 +3229,19 @@ pub(super) fn mark_bottom_dirty(at: u64) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingRow {
+    title: u64,
+    build_gen: u64,
+    list: u64,
+}
+
 struct LiveChunk {
     table: Vec<u64>,
     offsets: Vec<u32>,
     unique_buffers: Vec<ID3D12Resource>,
     entries: Vec<LiveEntry>,
+    pending_rows: Vec<PendingRow>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for LiveChunk {}
@@ -3141,9 +3313,17 @@ fn build_live_chunk<'a>(iter: impl Iterator<Item = (u64, &'a Structure)>) -> Opt
     let mut unique_buffers: Vec<ID3D12Resource> = Vec::new();
     let mut seen_ptrs: Vec<usize> = Vec::new();
     let mut entries: Vec<LiveEntry> = Vec::new();
+    let mut pending_rows: Vec<PendingRow> = Vec::new();
     for (address, s) in iter {
-        if s.top {
+        if s.top || s.abandoned.load(Ordering::Acquire) {
             continue;
+        }
+        if !s.recorded.submitted() {
+            pending_rows.push(PendingRow {
+                title: address,
+                build_gen: s.build_gen,
+                list: s.recorded.list,
+            });
         }
         table.push(address);
         table.push(s.gpu);
@@ -3168,7 +3348,7 @@ fn build_live_chunk<'a>(iter: impl Iterator<Item = (u64, &'a Structure)>) -> Opt
     if offsets.is_empty() {
         return None;
     }
-    Some(Arc::new(LiveChunk { table, offsets, unique_buffers, entries }))
+    Some(Arc::new(LiveChunk { table, offsets, unique_buffers, entries, pending_rows }))
 }
 
 /// Appends bottom-level entries and their optional holds. The table and offsets have one
@@ -3325,6 +3505,78 @@ fn fill_live_hash_table(table: &[u64], offsets: &[u32], htable: &mut Vec<u64>, h
     mask
 }
 
+/// Removes `title` from an open-addressed linear-probing `(htable, hoffsets)` pair via
+/// backward-shift deletion so subsequent probe chains remain exact (`W15A-7`, zero HLSL changes).
+fn remove_from_hash_table(htable: &mut [u64], hoffsets: &mut [u32], mask: u32, title: u64) -> bool {
+    if title == 0 || (mask == 0 && hoffsets.len() <= 1) {
+        return false;
+    }
+    let mask_usize = mask as usize;
+    let mut slot = (rt_hash_mix(title as u32, (title >> 32) as u32) & mask) as usize;
+    let mut found = None;
+    for _ in 0..=mask_usize {
+        let cur = htable[2 * slot];
+        if cur == title {
+            found = Some(slot);
+            break;
+        }
+        if cur == 0 {
+            return false;
+        }
+        slot = (slot + 1) & mask_usize;
+    }
+    let Some(mut empty) = found else { return false };
+    let mut scan = (empty + 1) & mask_usize;
+    loop {
+        let key = htable[2 * scan];
+        if key == 0 {
+            break;
+        }
+        let home = (rt_hash_mix(key as u32, (key >> 32) as u32) & mask) as usize;
+        let dist_empty = empty.wrapping_sub(home) & mask_usize;
+        let dist_scan = scan.wrapping_sub(home) & mask_usize;
+        if dist_empty < dist_scan {
+            htable[2 * empty] = key;
+            htable[2 * empty + 1] = htable[2 * scan + 1];
+            hoffsets[empty] = hoffsets[scan];
+            empty = scan;
+        }
+        scan = (scan + 1) & mask_usize;
+    }
+    htable[2 * empty] = 0;
+    htable[2 * empty + 1] = 0;
+    hoffsets[empty] = NONE;
+    true
+}
+
+/// Validates pending foreign BLAS rows against exact `(build_gen, submitted, !abandoned)`
+/// before native command-list execution, deleting unresolved entries from a private upload copy.
+/// Returns `(late_resolved, unresolved_removed)`.
+fn resolve_pending_rows(
+    htable: &mut [u64],
+    hoffsets: &mut [u32],
+    mask: u32,
+    pending: &[PendingRow],
+    list_id: u64,
+    mut check: impl FnMut(PendingRow) -> (bool, bool),
+) -> (u64, u64) {
+    let mut late = 0u64;
+    let mut unresolved = 0u64;
+    for &row in pending {
+        let (keep, from_foreign_submit) = check(row);
+        if keep {
+            if from_foreign_submit && row.list != list_id {
+                late += 1;
+            }
+            continue;
+        }
+        if remove_from_hash_table(htable, hoffsets, mask, row.title) {
+            unresolved += 1;
+        }
+    }
+    (late, unresolved)
+}
+
 fn build_live_hash_table(table: &[u64], offsets: &[u32]) -> (Vec<u64>, Vec<u32>, u32) {
     let mut htable = Vec::new();
     let mut hoffsets = Vec::new();
@@ -3415,6 +3667,8 @@ struct Live {
     /// Incremental 4 MiB chunks (`LARP_RT_LIVE_CHUNKED`), with prefix-sum start offsets
     /// so `live_subset_indices` resolves directly in O(log chunks) without cloning 20k Arcs.
     chunks: Vec<(usize, Arc<LiveChunk>)>,
+    /// Unsubmitted BLAS rows present when this snapshot was built (`W15A-7`); empty in steady state.
+    pending_rows: Vec<PendingRow>,
     full: OnceLock<(Arc<Holds>, Arc<Vec<Arc<Range>>>)>,
 }
 // SAFETY: D3D12 objects are free-threaded.
@@ -3722,7 +3976,7 @@ fn live() -> Arc<Live> {
 #[inline(never)]
 fn live_slow() -> Arc<Live> {
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, unique_buffers, entries) = {
+    let (at, table, offsets, unique_buffers, entries, pending_rows) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some((made_at, live)) = kept.as_ref()
@@ -3736,10 +3990,18 @@ fn live_slow() -> Arc<Live> {
         let mut unique_buffers: Vec<ID3D12Resource> = Vec::with_capacity(64);
         let mut buf_index: crate::host::FastMap<usize, u32> = crate::host::FastMap::default();
         let mut entries = Vec::with_capacity(count);
+        let mut pending_rows: Vec<PendingRow> = Vec::new();
         if let Some(m) = m.as_ref() {
             for (address, s) in m.iter_sorted() {
-                if s.top {
+                if s.top || s.abandoned.load(Ordering::Acquire) {
                     continue;
+                }
+                if !s.recorded.submitted() {
+                    pending_rows.push(PendingRow {
+                        title: address,
+                        build_gen: s.build_gen,
+                        list: s.recorded.list,
+                    });
                 }
                 table.extend_from_slice(&[address, s.gpu]);
                 offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
@@ -3758,10 +4020,10 @@ fn live_slow() -> Arc<Live> {
                 });
             }
         }
-        (at, table, offsets, unique_buffers, entries)
+        (at, table, offsets, unique_buffers, entries, pending_rows)
     };
     // (in the order of the title addresses: the map's)
-    let gpu = upload_live_tables(&table, &offsets);
+    let gpu = pending_rows.is_empty().then(|| upload_live_tables(&table, &offsets)).flatten();
     let live = Arc::new(Live {
         live_gen: at,
         table,
@@ -3770,6 +4032,7 @@ fn live_slow() -> Arc<Live> {
         unique_buffers,
         entries,
         chunks: Vec::new(),
+        pending_rows,
         full: OnceLock::new(),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
@@ -3785,7 +4048,7 @@ fn live_slow() -> Arc<Live> {
 #[inline(never)]
 fn live_chunked() -> Arc<Live> {
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, chunk_list) = {
+    let (at, table, offsets, chunk_list, pending_rows) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some((made_at, live)) = kept.as_ref()
@@ -3852,16 +4115,20 @@ fn live_chunked() -> Arc<Live> {
         let mut table = Vec::with_capacity(total_entries * 2);
         let mut offsets = Vec::with_capacity(total_entries);
         let mut chunk_list = Vec::with_capacity(chunks.len());
+        let mut pending_rows: Vec<PendingRow> = Vec::new();
         let mut prefix = 0usize;
         for c in chunks.values() {
             table.extend_from_slice(&c.table);
             offsets.extend_from_slice(&c.offsets);
+            if !c.pending_rows.is_empty() {
+                pending_rows.extend_from_slice(&c.pending_rows);
+            }
             chunk_list.push((prefix, c.clone()));
             prefix += c.offsets.len();
         }
-        (at, table, offsets, chunk_list)
+        (at, table, offsets, chunk_list, pending_rows)
     };
-    let gpu = upload_live_tables(&table, &offsets);
+    let gpu = pending_rows.is_empty().then(|| upload_live_tables(&table, &offsets)).flatten();
     let live = Arc::new(Live {
         live_gen: at,
         table,
@@ -3870,6 +4137,7 @@ fn live_chunked() -> Arc<Live> {
         unique_buffers: Vec::new(),
         entries: Vec::new(),
         chunks: chunk_list,
+        pending_rows,
         full: OnceLock::new(),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
@@ -5931,14 +6199,32 @@ pub(crate) fn walks_bound(hash: &str) {
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
 /// On AMD GPUs, dispatches that walk unbuilt console BVH structures read
-/// unmapped/zero title addresses and fault GPUVM (`09-darner` `6ec4dfb1`).
-/// Drop them by default on AMD unless `LARP_KEEP_UNBUILT_WALKS=1`.
+/// unmapped/zero title addresses and fault GPUVM (`09-darner` `6ec4dfb1`,
+/// `12-funk-larp` `6f13867`). Default ON for native Windows AMD; overridden by
+/// `LARP_SKIP_UNBUILT_RT=0|1` (or `off|on`, preserving legacy `LARP_KEEP_UNBUILT_WALKS=1`
+/// when `LARP_SKIP_UNBUILT_RT` is unset).
+fn skip_unbuilt_on(asked: Option<&str>, keep_legacy: bool, native_amd: bool) -> bool {
+    match parse_rt_bool_override(asked) {
+        Some(v) => v,
+        None => native_amd && !keep_legacy,
+    }
+}
+
 pub(crate) fn drop_unbuilt_walks() -> bool {
-    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let keep = *KEEP.get_or_init(|| {
-        std::env::var_os("LARP_KEEP_UNBUILT_WALKS").is_some_and(|v| v == "1")
-    });
-    !keep && crate::vendor::vendor() == crate::vendor::AMD
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let native_amd = crate::vendor::vendor() == crate::vendor::AMD && !crate::host::on_wine();
+        let asked = std::env::var("LARP_SKIP_UNBUILT_RT").ok();
+        let keep_legacy = std::env::var_os("LARP_KEEP_UNBUILT_WALKS").is_some_and(|v| v == "1");
+        let on = skip_unbuilt_on(asked.as_deref(), keep_legacy, native_amd);
+        if on {
+            tracing::info!(
+                native_amd,
+                "host ray tracing: dispatches over structures not built are dropped (LARP_SKIP_UNBUILT_RT=0 disables)"
+            );
+        }
+        on
+    })
 }
 
 pub(crate) fn walks_unbuilt(hash: &str) {
@@ -6234,7 +6520,11 @@ impl Job {
     }
 
     fn plan(&self, current: Option<BuildSource>, gpu: u64) -> BuildPlan {
-        let current = if self.forbids_update() { None } else { current };
+        let current = if self.forbids_update() || (self.top && full_tlas_builds()) {
+            None
+        } else {
+            current
+        };
         plan_build(current, self.top, self.flags, self.geom_sig, gpu, self.info.ResultDataMaxSizeInBytes)
     }
 }
@@ -7076,8 +7366,8 @@ fn scan_leaf_chunk(bytes: &[u8], n: usize, states: &mut [u8], remaining: &mut us
     false
 }
 
-fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64) {
-    if !leaf_opaque_enabled() || job.top || job.geometries.is_empty() || source == 0 {
+fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64, geom_vbs: &[u64]) {
+    if !leaf_opaque_enabled() || !omm::tier0_enabled() || job.top || job.geometries.is_empty() || source == 0 {
         return;
     }
     const STACK_GEOMS: usize = 64;
@@ -7101,6 +7391,7 @@ fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64) {
     if remaining == 0 {
         return;
     }
+    let is_dynamic = (job.flags & (0x1 | 0x20)) != 0;
     let taken = |at: u64, len: usize| crate::regions::touches_taken(at as usize, len);
     let header = if cpu != 0 { read::<u64>(cpu + 8 * i).unwrap_or(0) } else { source };
     if header == 0 || taken(header, 0x38) {
@@ -7116,7 +7407,9 @@ fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64) {
     thread_local! {
         static LEAF_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let ok = LEAF_BUF.with_borrow_mut(|bytes| {
+    // `true` = leaf scan completed (or every promotable geometry already saw a non-opaque leaf);
+    // `false` = unreadable/`taken` memory (fail closed: do NOT promote any geometry).
+    let complete = LEAF_BUF.with_borrow_mut(|bytes| {
         for g in 0..leaves.div_ceil(2048) {
             let n = (leaves - g * 2048).min(2048) as usize;
             let at = source.wrapping_add(u64::from(base)).wrapping_add(u64::from(g) * 0x20000);
@@ -7131,29 +7424,56 @@ fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64) {
                 return false;
             }
             if scan_leaf_chunk(&bytes[..need], n, states, &mut remaining) {
-                return false;
+                return true;
             }
         }
         true
     });
-    if !ok {
+    if !complete {
         return;
     }
     let mut promoted = 0u64;
     for (g, desc) in job.geometries.iter_mut().enumerate() {
-        if states[g] == LEAF_SEEN {
-            desc.Flags = D3D12_RAYTRACING_GEOMETRY_FLAGS(
-                desc.Flags.0 | D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0,
-            );
+        if (states[g] & LEAF_SKIP) != 0 {
+            continue;
+        }
+        let title_vb = geom_vbs.get(g).copied().unwrap_or(0);
+        let existing = omm::hit_record_flags_for(job.dest, g as u32, title_vb);
+        let derived = omm::derive_hit_record_flags(existing, is_dynamic, false);
+        if derived != existing {
+            let _ = omm::sync_hit_record_flags(job.dest, g as u32, title_vb, derived);
+        }
+        // Leave non-opaque leaf geometries unguarded in `HitRecordFlags` so Ada+ 4-state OMM
+        // can still bake real cutout foliage, while Tier-0 strictly keeps them non-opaque.
+        let indices: &[i32] = if (states[g] & LEAF_NON_OPAQUE) != 0 {
+            if (states[g] & LEAF_SEEN) != 0 {
+                &[omm::special::FULLY_OPAQUE, omm::special::FULLY_UNKNOWN_TRANSPARENT]
+            } else {
+                &[omm::special::FULLY_UNKNOWN_TRANSPARENT]
+            }
+        } else if states[g] == LEAF_SEEN {
+            &[omm::special::FULLY_OPAQUE]
+        } else {
+            &[]
+        };
+        if omm::try_tier0_promote_from_indices(desc, indices, job.dest, g as u32, title_vb)
+            == omm::tier0::Tier0Outcome::PromoteFlagOpaque
+        {
             promoted += 1;
         }
     }
     if promoted > 0 {
         let total = LEAF_OPAQUE_PROMOTED.fetch_add(promoted, Ordering::Relaxed) + promoted;
+        let (tier0_checked, tier0_promoted, tier0_kept_non_opaque, tier0_guard_blocked) =
+            omm::tier0_counts();
         LEAF_OPAQUE_LOGGED.call_once(|| {
             tracing::info!(
                 promoted = total,
-                "host ray tracing: leaf-level hardware-opaque BLAS promotion active (LARP_RT_LEAF_OPAQUE=0 disables)"
+                tier0_checked,
+                tier0_promoted,
+                tier0_kept_non_opaque,
+                tier0_guard_blocked,
+                "host ray tracing: Tier-0 OMM FLAG_OPAQUE leaf promotion active (LARP_OMM_TIER0_OPAQUE=0 / LARP_RT_LEAF_OPAQUE=0 disables)"
             );
         });
     }
@@ -7419,7 +7739,25 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             job.flags &= !0x20;
             let mut added_compact = false;
             if !job.top && job.flags & 0x1 == 0 {
-                promote_opaque_from_leaves(&mut job, e.source, cpu as u64, e.i);
+                let vb_slice: &[[u32; 14]] = if let Some(ref gr) = m.geoms {
+                    &rehyd_geoms[gr.clone()]
+                } else if let Some(gn) = scratch_geom_len {
+                    &raw_geoms[..gn]
+                } else {
+                    &[]
+                };
+                let mut stack_vbs = [0u64; 64];
+                let mut heap_vbs: Vec<u64> = Vec::new();
+                let vbs: &[u64] = if vb_slice.len() <= stack_vbs.len() {
+                    for (idx, gw) in vb_slice.iter().enumerate() {
+                        stack_vbs[idx] = u64::from(gw[10]) | (u64::from(gw[11]) << 32);
+                    }
+                    &stack_vbs[..vb_slice.len()]
+                } else {
+                    heap_vbs.extend(vb_slice.iter().map(|gw| u64::from(gw[10]) | (u64::from(gw[11]) << 32)));
+                    &heap_vbs
+                };
+                promote_opaque_from_leaves(&mut job, e.source, cpu as u64, e.i, vbs);
                 if (job.flags & ALLOW_COMPACTION == 0)
                     && slim::compact_at_build(compact_rehydrates, job.top, job.flags)
                 {
@@ -7510,6 +7848,7 @@ fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>)
                 omm_arrays,
                 omms,
                 recorded: Recorded::submitted_now(),
+                build_gen: NEXT_BUILD_GEN.fetch_add(1, Ordering::Relaxed),
             },
         )
     };
@@ -7991,6 +8330,7 @@ fn record_copy(
             omm_arrays,
             omms,
             recorded: Recorded::on(l, ready_fence),
+            build_gen: NEXT_BUILD_GEN.fetch_add(1, Ordering::Relaxed),
         },
     );
     drop(map_guard);
@@ -9791,9 +10131,10 @@ fn rt_slim_opt_in() -> bool {
     })
 }
 
-/// `W14C-11` (`87-lnx-xsp`): opt-in `LARP_RT_OFF_FREE=1` with `LARP_RAY_TRACING=off`
-/// answers bottom-level prebuilds with `0` (~50 MiB BLAS saved). Defaults OFF pending
-/// `#24` compatibility verification.
+/// `W14C-11` (`87-lnx-xsp`, hygiene audit `V7-A7c`): opt-in `LARP_RT_OFF_FREE=1`
+/// paired with `LARP_RAY_TRACING=off` answers bottom-level prebuilds with `0` (~50 MiB BLAS
+/// saved). Kept default OFF pending `#24` compatibility verification; Stage 0 activation is
+/// tracked by [`SKIPPED_BOTTOMS`] and emitted in `report()`.
 fn rt_off_free_wanted(switch: &str, ray_tracing: &str) -> bool {
     matches!(switch, "1" | "on" | "true" | "yes") && ray_tracing == "off"
 }
@@ -9848,7 +10189,9 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             return Ok((h.top, h.top.then_some(h.count), info));
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags & !0x20, h.count, &geometries, instances);
+        let full_tlas = h.top && full_tlas_builds();
+        let flags = if full_tlas { h.flags & !0x20 } else { h.flags };
+        let inputs = host_inputs(h.top, flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
@@ -9871,7 +10214,8 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             // scratch's alignment) for it.
             let result = info.ResultDataMaxSizeInBytes;
             let scratch = if result > 0 { info.ScratchDataSizeInBytes.max(256) } else { info.ScratchDataSizeInBytes };
-            Some([result, scratch, info.UpdateScratchDataSizeInBytes])
+            let update = update_scratch(top && full_tlas_builds(), scratch, info.UpdateScratchDataSizeInBytes);
+            Some([result, scratch, update])
         }
         Err(r) => {
             r.zero();
@@ -12903,7 +13247,8 @@ fn record_jobs(
         let live = cached_live.get_or_insert_with(live);
         let (table, offsets) = (&live.table, &live.offsets);
         let (holds, ranges) = live.holds_for(job.referenced_blas.as_deref());
-        let (table_gpu, offsets_gpu, table_mask) = if let Some(gpu) = &live.gpu
+        let (table_gpu, offsets_gpu, table_mask) = if live.pending_rows.is_empty()
+            && let Some(gpu) = &live.gpu
             && let Some(buf) = &gpu.slab.resource
         {
             l.keep(buf);
@@ -12913,14 +13258,58 @@ fn record_jobs(
             (gpu.table_gpu, gpu.offsets_gpu, gpu.mask)
         } else {
             let (htable, hoffsets, mask) = build_live_hash_table(table, offsets);
-            let bytes = (htable.len() as u64 * 8).max(16);
-            let Some((tg, data)) = l.scratch(bytes) else { continue };
-            // SAFETY: `bytes` of upload memory the list holds; the hash table fits.
-            unsafe { std::ptr::copy_nonoverlapping(htable.as_ptr().cast::<u8>(), data, htable.len() * 8) };
-            let bytes = (hoffsets.len() as u64 * 4).max(16);
-            let Some((og, data)) = l.scratch(bytes) else { continue };
-            // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-            unsafe { std::ptr::copy_nonoverlapping(hoffsets.as_ptr().cast::<u8>(), data, hoffsets.len() * 4) };
+            let tbytes = (htable.len() as u64 * 8).max(16);
+            let Some((tg, tdata)) = l.scratch(tbytes) else { continue };
+            // SAFETY: `tbytes` of upload memory the list holds; the hash table fits.
+            unsafe { std::ptr::copy_nonoverlapping(htable.as_ptr().cast::<u8>(), tdata, htable.len() * 8) };
+            let obytes = (hoffsets.len() as u64 * 4).max(16);
+            let Some((og, odata)) = l.scratch(obytes) else { continue };
+            // SAFETY: `obytes` of upload memory the list holds; the offsets fit.
+            unsafe { std::ptr::copy_nonoverlapping(hoffsets.as_ptr().cast::<u8>(), odata, hoffsets.len() * 4) };
+            if !live.pending_rows.is_empty() {
+                let pending = live.pending_rows.clone();
+                let list_id = l.id();
+                let htable_len = htable.len();
+                let hoffsets_len = hoffsets.len();
+                let tptr = tdata as usize;
+                let optr = odata as usize;
+                let once = std::sync::Once::new();
+                l.defer_host(move || {
+                    once.call_once(|| {
+                        let guard = map_read();
+                        // SAFETY: disjoint upload scratch slices remain pinned on this list through submission;
+                        // `once` guarantees replay never mutates bytes an earlier execution may read.
+                        let (late, unresolved) = unsafe {
+                            let ht = std::slice::from_raw_parts_mut(tptr as *mut u64, htable_len);
+                            let ho = std::slice::from_raw_parts_mut(optr as *mut u32, hoffsets_len);
+                            resolve_pending_rows(ht, ho, mask, &pending, list_id, |row| {
+                                let Some(s) = guard.as_ref().and_then(|m| m.get(&row.title)) else {
+                                    return (false, false);
+                                };
+                                if s.build_gen != row.build_gen || s.abandoned.load(Ordering::Acquire) {
+                                    return (false, false);
+                                }
+                                if row.list == list_id {
+                                    (true, false)
+                                } else {
+                                    (s.recorded.submitted(), true)
+                                }
+                            })
+                        };
+                        drop(guard);
+                        #[cfg(target_arch = "x86_64")]
+                        unsafe {
+                            std::arch::x86_64::_mm_sfence();
+                        }
+                        if late != 0 {
+                            C_LATE_ROWS.fetch_add(late, Ordering::Relaxed);
+                        }
+                        if unresolved != 0 {
+                            C_UNRESOLVED_ROWS.fetch_add(unresolved, Ordering::Relaxed);
+                        }
+                    });
+                });
+            }
             (tg, og, mask)
         };
         if init_state != D3D12_RESOURCE_STATE_COMMON && init_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
@@ -13266,8 +13655,11 @@ fn record_jobs(
                     let Some(src) = omm::source_for_vertex_with_header(title_vb, hdr, title_stride) else {
                         continue;
                     };
-                    let hit_flags = omm::sync_hit_record_flags(job.dest, g as u32, title_vb, omm::HitRecordFlags::default());
-                    if omm::tier0_enabled() && omm::classify_hit_record(hit_flags) != omm::OmmHitRecordPolicy::Allow {
+                    let existing_hit = omm::hit_record_flags_for(job.dest, g as u32, title_vb);
+                    let is_dynamic = (job.flags & (0x1 | 0x20)) != 0;
+                    let derived_hit = omm::derive_hit_record_flags(existing_hit, is_dynamic, false);
+                    let hit_flags = omm::sync_hit_record_flags(job.dest, g as u32, title_vb, derived_hit);
+                    if omm::classify_hit_record(hit_flags) != omm::OmmHitRecordPolicy::Allow {
                         continue;
                     }
                     omm::register_alpha_source(job.dest, g as u32, src);
@@ -13758,6 +14150,7 @@ fn record_jobs(
                     omm_arrays,
                     omms,
                     recorded: Recorded::on(l, ready_fence),
+                    build_gen: NEXT_BUILD_GEN.fetch_add(1, Ordering::Relaxed),
                 },
                 |o, n| replaced_keep(o, n.top, &n.holds, &n.span, &n.omms),
             );
@@ -13979,12 +14372,48 @@ fn record_jobs(
             need_pool_uav_before = true;
         }
     }
+    let mut post_staging: Vec<Option<PostBuildStaging>> = Vec::new();
+    let mut post_slot_counts: Vec<u32> = Vec::new();
+    if !sc.post_bufs.is_empty() && sc.post_bufs.iter().any(|(p, _)| p.staged) {
+        post_staging.resize_with(sc.post_bufs.len(), || None);
+        post_slot_counts.resize(sc.post_bufs.len(), 0);
+        for (_, _, slot) in &sc.descs {
+            if let Some((pb_idx, s)) = *slot
+                && let Some(cnt) = post_slot_counts.get_mut(pb_idx as usize)
+            {
+                *cnt = (*cnt).max(s.saturating_add(1));
+            }
+        }
+        if let Some(h) = host()
+            && let Some(zeros) = post_zero_upload(h)
+        {
+            for (idx, (p, _)) in sc.post_bufs.iter().enumerate() {
+                let slots = post_slot_counts[idx];
+                if !p.staged || slots == 0 {
+                    continue;
+                }
+                let size = p.stage_bytes.max(8 * u64::from(slots));
+                if let Some(buf) = buffer(size, D3D12_RESOURCE_STATE_COMMON, "host ray tracing: size queries (VRAM staging)") {
+                    // SAFETY: live default-heap buffer.
+                    let gpu = unsafe { buf.GetGPUVirtualAddress() };
+                    l.keep(&buf);
+                    l.keep(&zeros);
+                    post_staging[idx] = Some(PostBuildStaging {
+                        buffer: buf,
+                        gpu,
+                        zeros: zeros.clone(),
+                        slots,
+                    });
+                }
+            }
+        }
+    }
     if parallel.is_none() && !sc.post_bufs.is_empty() {
         let card_copied = mark_card_copied_post_bufs(sc.post_bufs.len(), jobs, &sc.descs, |d| {
             !crate::pieces::holds(d, 8) && !crate::regions::owned(d as usize, 8)
         });
         for (idx, (p, _)) in sc.post_bufs.iter().enumerate() {
-            if card_copied[idx] && l.first((p.resource.as_raw() as usize) ^ 0x5057_0000) {
+            if !p.staged && card_copied[idx] && l.first((p.resource.as_raw() as usize) ^ 0x5057_0000) {
                 enh_before.push(RawBufferBarrier::new(
                     &p.resource,
                     [
@@ -13998,6 +14427,10 @@ fn record_jobs(
                 ));
             }
         }
+    }
+    for st in post_staging.iter().flatten() {
+        // SAFETY: open list; clears `[0, 8 * slots)` in 64 KiB chunks and prepares UAV state (`#4979`).
+        enh_before.push(unsafe { post_zero_staging_prefix(&l.list, &st.buffer, &st.zeros, st.slots) });
     }
     if need_pool_uav_before {
         enh_before.push(RawBufferBarrier::new(
@@ -14070,6 +14503,8 @@ fn record_jobs(
             })
         });
         let mut built_any = false;
+        let mut since_barrier: u32 = 0;
+        let max_batch = rt_max_concurrent_builds();
         let tlas_guard = rt_tlas_guard();
         let built_resources = &sc.built_resources;
         let mut pending_dest_entries: Vec<(u64, u64, bool, u32)> = if multi_desc {
@@ -14106,9 +14541,26 @@ fn record_jobs(
                 }
                 let need_dest = hazard.dest || hazard.top || hazard.bottom || force_all_now;
                 let need_scratch = hazard.scratch || force_all_now;
+                let batch_limit_hit =
+                    max_batch > 0 && built_any && since_barrier >= max_batch && !need_dest && !need_scratch;
                 let mut did_scoped_dest_barrier = false;
                 let mut did_global_dest_barrier = false;
-                if need_dest || need_scratch {
+                if batch_limit_hit {
+                    const RT_BUILD: D3D12_BARRIER_SYNC =
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+                    const RT_W: D3D12_BARRIER_ACCESS =
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+                    const RT_RW: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+                    );
+                    const UAV: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+                    rt_global_barrier(l, [RT_BUILD, RT_BUILD], [RT_W | UAV, RT_RW | UAV]);
+                    C_BUILD_BATCH_BARRIERS.fetch_add(1, Ordering::Relaxed);
+                    did_global_dest_barrier = true;
+                    since_barrier = 0;
+                } else if need_dest || need_scratch {
+                    since_barrier = 0;
                     if need_dest && scoped && !built_resources.is_empty() {
                         target_res.clear();
                         for &(pe_s, pe_e, pe_top, pe_res) in &pending_dest_entries {
@@ -14233,6 +14685,8 @@ fn record_jobs(
                     [RT_BUILD | D3D12_BARRIER_SYNC_COMPUTE_SHADING, RT_BUILD],
                     [RT_W | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, RT_RW],
                 );
+                TLAS_GUARD_BARRIERS.fetch_add(1, Ordering::Relaxed);
+                since_barrier = 0;
             }
             if card_zones_on {
                 let is_top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
@@ -14246,11 +14700,20 @@ fn record_jobs(
                 }
             }
             desc.ScratchAccelerationStructureData = s_addr;
-            let info = slot.map(|(pb_idx, s)| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                DestBuffer: sc.post_bufs[pb_idx as usize].1 + 8 * u64::from(s),
-                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+            let info = slot.and_then(|(pb_idx, s)| {
+                let (p, p_gpu) = &sc.post_bufs[pb_idx as usize];
+                let dest_buf = if p.staged {
+                    post_staging.get(pb_idx as usize).and_then(Option::as_ref)?.gpu
+                } else {
+                    *p_gpu
+                };
+                Some(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: dest_buf + 8 * u64::from(s),
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                })
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            since_barrier = since_barrier.saturating_add(1);
             crate::hitch::add_rt_built(1);
         }
         // Post-build ordering:
@@ -14292,7 +14755,10 @@ fn record_jobs(
                         ],
                     ));
                 }
-                for (p, _) in &sc.post_bufs {
+                for (idx, (p, _)) in sc.post_bufs.iter().enumerate() {
+                    if p.staged {
+                        continue;
+                    }
                     push(RawBufferBarrier::new(
                         &p.resource,
                         [
@@ -14306,6 +14772,7 @@ fn record_jobs(
                                 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                         ],
                     ));
+                    let _ = idx;
                 }
             };
             if total_barriers <= 8 {
@@ -14323,11 +14790,38 @@ fn record_jobs(
                 rt_buffer_barriers(l, &buf_barriers);
             }
         }
+        // Finish VRAM-staged post-build queries (`#4979`): transition each staging UAV to
+        // COPY_SOURCE and copy the published prefix to the mapped READBACK buffer.
+        if post_staging.iter().any(Option::is_some) {
+            if parallel.is_some() {
+                crate::barriers::rt_settle(l);
+            }
+            let mut to_src: Vec<RawBufferBarrier> = Vec::new();
+            for st in post_staging.iter().flatten() {
+                to_src.push(RawBufferBarrier::new(
+                    &st.buffer,
+                    [D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_BARRIER_SYNC_COPY],
+                    [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE],
+                ));
+            }
+            rt_buffer_barriers(l, &to_src);
+            for (idx, st) in post_staging.iter().enumerate() {
+                if let Some(st) = st {
+                    l.list.CopyBufferRegion(
+                        &sc.post_bufs[idx].0.resource,
+                        0,
+                        &st.buffer,
+                        0,
+                        8 * u64::from(st.slots),
+                    );
+                }
+            }
+        }
     }
     for (dest, resource, gpu, span, holds) in &sc.tops {
         shown_built(l, defer_list, compute_pending, *dest, resource, *gpu, span, holds);
     }
-    give_sizes(l, &sc.post_bufs, jobs, &sc.descs, parallel.is_some());
+    give_sizes(l, &sc.post_bufs, &post_staging, jobs, &sc.descs, parallel.is_some());
     if let Some((scratch_res, recycle)) = scratch {
         match recycle {
             ScratchLease::Solo(r) => {
@@ -14366,6 +14860,35 @@ const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG
 fn post_build(qwords: u64, pending: Option<Arc<buildq::Pending>>) -> Option<Arc<PostBuild>> {
     let bytes = qwords.saturating_mul(8);
     let need = bytes.max(256).next_multiple_of(256);
+    if stage_post_build_in_vram() {
+        let host = host()?;
+        let resource = host
+            .read_back_buffer(crate::hostmem::Pool::RayTracing, need)
+            .or_else(|| {
+                C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
+                None
+            })?;
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: persistently map the READBACK buffer for its lifetime (`cap == 0` keeps it out of `POST_BUILD_POOL`).
+        if unsafe { resource.Map(0, None, Some(&mut ptr)) }.is_err() {
+            C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let data = ptr.cast::<u8>();
+        crate::host::name(&resource, || "host ray tracing: compacted sizes (readback)".into());
+        // SAFETY: mapped buffer holds at least `need >= bytes` bytes.
+        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+        let done = AtomicBool::new(pending.is_none());
+        return Some(Arc::new(PostBuild {
+            resource,
+            data,
+            cap: 0,
+            stage_bytes: need,
+            staged: true,
+            pending,
+            done,
+        }));
+    }
     let recycled = {
         let mut pool = POST_BUILD_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let best = pool
@@ -14397,7 +14920,7 @@ fn post_build(qwords: u64, pending: Option<Arc<buildq::Pending>>) -> Option<Arc<
     // SAFETY: the mapping of a buffer of at least `cap >= qwords * 8` bytes.
     unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     let done = AtomicBool::new(pending.is_none());
-    Some(Arc::new(PostBuild { resource, data, cap, pending, done }))
+    Some(Arc::new(PostBuild { resource, data, cap, stage_bytes: cap, staged: false, pending, done }))
 }
 
 /// After the builds of [`record_jobs`] on `l` (their post-build information
@@ -14411,6 +14934,7 @@ fn post_build(qwords: u64, pending: Option<Arc<buildq::Pending>>) -> Option<Arc<
 fn give_sizes(
     l: &HostList,
     post_bufs: &[(Arc<PostBuild>, u64)],
+    post_staging: &[Option<PostBuildStaging>],
     jobs: &[Job],
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<(u32, u32)>)],
     held: bool,
@@ -14471,7 +14995,8 @@ fn give_sizes(
         let mut to_copy_src: Vec<RawBufferBarrier> = Vec::new();
         for &(pb_idx, ..) in &pending_copies {
             let idx = pb_idx as usize;
-            if !transitioned[idx] {
+            let is_staged = post_bufs[idx].0.staged;
+            if !is_staged && !transitioned[idx] {
                 transitioned[idx] = true;
                 to_copy_src.push(RawBufferBarrier::new(
                     &post_bufs[idx].0.resource,
@@ -14491,12 +15016,21 @@ fn give_sizes(
             unsafe { rt_buffer_barriers(l, &to_copy_src) };
         }
         for (pb_idx, slot, dest, copy) in pending_copies {
-            let post = &post_bufs[pb_idx as usize].0;
+            let idx = pb_idx as usize;
+            let post = &post_bufs[idx].0;
+            let src = if post.staged {
+                let Some(st) = post_staging.get(idx).and_then(Option::as_ref) else {
+                    C[C_POST_NO_BUFFER].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                &st.buffer
+            } else {
+                &post.resource
+            };
             copy.refresh(l, dest, 8, Ask::sized(Who::RtRange, 8));
             copy.gpu_writes(l, dest, 8);
-            // SAFETY: an open list; both buffers live while the list holds them (the copy is
-            // kept by its refresh).
-            unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(slot), 8) };
+            // SAFETY: an open list; both buffers live while the list holds them (`refresh` + `keep`).
+            unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), src, 8 * u64::from(slot), 8) };
             let raw = copy.buffer.as_raw();
             if !seen_copies.contains(&raw) {
                 seen_copies.push(raw);
@@ -17299,6 +17833,15 @@ pub(crate) fn report(frames: f64) {
             per(C_TRANSFORMS) * 48.0 / 1024.0,
         );
     }
+    tracing::debug!(
+        "  host ray tracing, OMM/Tier-0 & hygiene (since start): {}; skipped_bottoms={} tlas_guard_barriers={} late_rows={} unresolved_rows={} build_batch_barriers={}",
+        omm::summary(),
+        SKIPPED_BOTTOMS.load(Ordering::Relaxed),
+        TLAS_GUARD_BARRIERS.load(Ordering::Relaxed),
+        C_LATE_ROWS.load(Ordering::Relaxed),
+        C_UNRESOLVED_ROWS.load(Ordering::Relaxed),
+        C_BUILD_BATCH_BARRIERS.load(Ordering::Relaxed),
+    );
     let [host_slots, empty_slots, retired, run, unready, dispatches, none_shown] = heap_counts();
     tracing::debug!(
         "  host ray tracing: structures in view-heap slots (since the start): slots showing a host top level \
@@ -19345,5 +19888,118 @@ mod live_parts_tests {
         assert_eq!(super::default_pool_mb(true, false), 128);
         assert_eq!(super::default_pool_mb(false, true), 256);
         assert_eq!(super::default_pool_mb(false, false), 512);
+    }
+
+    #[test]
+    fn w15a7_pending_row_backward_shift_delete_and_exact_gen_resolution() {
+        use super::{NONE, PendingRow, fill_live_hash_table, remove_from_hash_table, resolve_pending_rows, rt_hash_mix};
+
+        let mut table = Vec::new();
+        let mut offsets = Vec::new();
+        let count = 64u64;
+        for i in 1..=count {
+            table.push(0x1_0000_0000 + i * 0x100);
+            table.push(0x8_0000_0000 + i * 0x100);
+            offsets.push(i as u32);
+        }
+        let mut htable = Vec::new();
+        let mut hoffsets = Vec::new();
+        let mask = fill_live_hash_table(&table, &offsets, &mut htable, &mut hoffsets);
+
+        let lookup = |ht: &[u64], ho: &[u32], key: u64| -> Option<(u64, u32)> {
+            let mut slot = (rt_hash_mix(key as u32, (key >> 32) as u32) & mask) as usize;
+            for _ in 0..=(mask as usize) {
+                let k = ht[2 * slot];
+                if k == key {
+                    return Some((ht[2 * slot + 1], ho[slot]));
+                }
+                if k == 0 {
+                    return None;
+                }
+                slot = (slot + 1) & (mask as usize);
+            }
+            None
+        };
+
+        // Remove every odd key via resolve_pending_rows; confirm exact-gen late row stays,
+        // same-list row stays, wrong-gen & unsubmitted rows are removed without breaking probes.
+        let pending = vec![
+            PendingRow { title: table[0], build_gen: 10, list: 1 }, // same list -> keep
+            PendingRow { title: table[2], build_gen: 20, list: 2 }, // foreign submitted exact gen -> keep (late)
+            PendingRow { title: table[4], build_gen: 30, list: 2 }, // wrong gen -> remove
+            PendingRow { title: table[6], build_gen: 40, list: 2 }, // unsubmitted -> remove
+        ];
+        let (late, unresolved) = resolve_pending_rows(&mut htable, &mut hoffsets, mask, &pending, 1, |row| {
+            match row.build_gen {
+                10 => (true, false),
+                20 => (true, true),
+                _ => (false, false),
+            }
+        });
+        assert_eq!((late, unresolved), (1, 2));
+        assert!(lookup(&htable, &hoffsets, table[0]).is_some());
+        assert!(lookup(&htable, &hoffsets, table[2]).is_some());
+        assert!(lookup(&htable, &hoffsets, table[4]).is_none());
+        assert!(lookup(&htable, &hoffsets, table[6]).is_none());
+
+        // Stress-delete half the remaining keys and verify every survivor stays reachable.
+        for i in (4..count as usize).step_by(2) {
+            assert!(remove_from_hash_table(&mut htable, &mut hoffsets, mask, table[2 * i]));
+        }
+        for i in (4..count as usize).step_by(2) {
+            assert!(lookup(&htable, &hoffsets, table[2 * i]).is_none());
+        }
+        for i in (5..count as usize).step_by(2) {
+            let key = table[2 * i];
+            assert_eq!(lookup(&htable, &hoffsets, key), Some((table[2 * i + 1], offsets[i])));
+        }
+        assert_eq!(hoffsets.iter().filter(|&&o| o == NONE).count(), htable.chunks_exact(2).filter(|p| p[0] == 0).count());
+    }
+
+    #[test]
+    fn w16a_rdna2_amd_blackwell_policy_helpers() {
+        use super::{
+            full_tlas_builds_for, order_position_copies_for, private_tlas_scratch,
+            rt_max_concurrent_builds_for, skip_unbuilt_on, stage_post_build_in_vram_for, update_scratch,
+        };
+        // 12-funk-larp 6f13867: skip unbuilt RT default ON on native AMD only.
+        assert!(skip_unbuilt_on(None, false, true));
+        assert!(!skip_unbuilt_on(None, true, true));
+        assert!(!skip_unbuilt_on(None, false, false));
+        assert!(!skip_unbuilt_on(Some("0"), false, true));
+        assert!(skip_unbuilt_on(Some("1"), true, false));
+
+        // 01-vodka #4979 & 62-linkoarts #4910: RDNA 2 scoped defaults (RDNA 3/4 stay off).
+        assert!(order_position_copies_for(None, true, false));
+        assert!(order_position_copies_for(None, false, true));
+        assert!(!order_position_copies_for(None, false, false));
+        assert!(!order_position_copies_for(Some("0"), true, false));
+        assert!(order_position_copies_for(Some("1"), false, false));
+
+        assert_eq!(rt_max_concurrent_builds_for(None, true), 4);
+        assert_eq!(rt_max_concurrent_builds_for(None, false), 0);
+        assert_eq!(rt_max_concurrent_builds_for(Some("0"), true), 0);
+        assert_eq!(rt_max_concurrent_builds_for(Some("8"), false), 8);
+        assert_eq!(rt_max_concurrent_builds_for(Some("bad"), true), 4);
+
+        assert!(stage_post_build_in_vram_for(None, true, false));
+        assert!(!stage_post_build_in_vram_for(None, true, true));
+        assert!(!stage_post_build_in_vram_for(None, false, false));
+        assert!(!stage_post_build_in_vram_for(Some("0"), true, false));
+        assert!(stage_post_build_in_vram_for(Some("1"), false, false));
+
+        // 01-vodka #3699: full TLAS rebuilds on AMD + short private scratch check.
+        assert!(full_tlas_builds_for(None, true));
+        assert!(!full_tlas_builds_for(None, false));
+        assert!(!full_tlas_builds_for(Some("0"), true));
+        assert!(full_tlas_builds_for(Some("1"), false));
+        assert_eq!(update_scratch(true, 1024, 512), 1024);
+        assert_eq!(update_scratch(true, 1024, 2048), 2048);
+        assert_eq!(update_scratch(false, 1024, 512), 512);
+        assert!(private_tlas_scratch(true, 0x1000, 512, 1024));
+        assert!(!private_tlas_scratch(false, 0x1000, 512, 1024));
+        assert!(!private_tlas_scratch(true, 0x1000, 1024, 1024));
+        assert!(!private_tlas_scratch(true, 0, 512, 1024));
+        assert!(!private_tlas_scratch(true, 0x1001, 512, 1024));
     }
 }
