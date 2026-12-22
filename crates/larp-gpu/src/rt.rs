@@ -12572,7 +12572,7 @@ fn record_jobs(
                 || scene_graph::soa_verify_enabled()
             {
                 let _zone = larp_tracy::zone!("rt::p78_retained_soa");
-                scene_graph::p78_retained_soa_sync_and_verify(snap.as_slice());
+                scene_graph::p78_retained_soa_sync_and_verify(job.dest, snap.as_slice());
             }
             let live = cached_live.get_or_insert_with(live);
             let (holds, ranges) = live.holds_for(job.referenced_blas.as_deref());
