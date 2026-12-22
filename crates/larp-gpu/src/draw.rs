@@ -18305,8 +18305,17 @@ impl State {
                 built.entries.extend_from_slice(entries);
                 built.records.clear();
                 built.records.reserve(records.len());
-                for &rec in records {
-                    built.records.push(RawRecord(rec));
+                // SAFETY: `RawRecord([u64; 4])` is `#[repr(C, align(32))]` with size 32 ==
+                // `size_of::<[u64; 4]>()`, no padding, and no `Drop`. `reserve()` guarantees
+                // capacity for `records.len()` elements and `records` does not alias `built.records`.
+                unsafe {
+                    const { assert!(std::mem::size_of::<RawRecord>() == std::mem::size_of::<[u64; 4]>()) };
+                    std::ptr::copy_nonoverlapping(
+                        records.as_ptr().cast::<u8>(),
+                        built.records.as_mut_ptr().cast::<u8>(),
+                        records.len() * std::mem::size_of::<RawRecord>(),
+                    );
+                    built.records.set_len(records.len());
                 }
                 built.word_len = wl;
                 built.filled_valid = true;
@@ -20660,8 +20669,13 @@ impl State {
                         // Overlap `Kept` CL0 fetch with the 2-level `Seen::pages` probe for
                         // `STAGE_TLS` (`Kept`) hits (`TableEntry`/`PlacedEntry` already prefetched
                         // inside `quick_lookup*_ctx`).
-                        if read && !used_pre_tls && let stage::QuickHint::Kept(k) = hint {
-                            stage::prefetch_kept(k);
+                        if read && !used_pre_tls {
+                            match hint {
+                                stage::QuickHint::Kept(k)
+                                | stage::QuickHint::TableEntry { kept: k, .. }
+                                | stage::QuickHint::PlacedEntry { kept: k, .. } => stage::prefetch_kept(k),
+                                stage::QuickHint::None => {}
+                            }
                         }
                         if let Some(n) = stage_ctx.numbered(q.index) {
                             let (named, ready) = self.seen.named_and_ready(n, kind);
