@@ -11,14 +11,23 @@
 //! [`frame_arena::FrameEpochArena`] [`PodStream`], recycled in `O(1)` when
 //! `Host::bury` observes GPU fence completion.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BARRIER_ACCESS, D3D12_BARRIER_SYNC, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER,
+    ID3D12DescriptorHeap, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
+};
+use windows::core::Interface;
+
+use super::FastMap;
 use super::frame_arena::{
     self, BatchSplitReason, BindTableOp, CompiledBatch, CompiledFrame, CopyOp, DispatchOp, DrawOp,
-    FrameCompiler, FrameCompilerConfig, MarkerOp, OpcodeKind, Pod, PodStream, PodStreamWriter,
-    SYNC_EXEC_SPLIT, SyncBoundaryOp,
+    FrameCompiler, FrameCompilerConfig, MarkerOp, OPCODE_FLAG_HAS_PAYLOAD, OpcodeKind, Pod,
+    PodStream, PodStreamWriter, SYNC_EXEC_SPLIT, SyncBoundaryOp,
 };
+use super::pod_replay::{self, PodReplayResources};
 
 // ---------------------------------------------------------------------------
 // Feature gate (`LARP_POD_FRAME_COMPILER=0|1`, default `0`)
@@ -89,6 +98,10 @@ static STATS_POD_BATCHES: AtomicU64 = AtomicU64::new(0);
 static STATS_STATE_ELIDED: AtomicU64 = AtomicU64::new(0);
 static STATS_STATE_EMITTED: AtomicU64 = AtomicU64::new(0);
 static STATS_STREAMS_SEALED: AtomicU64 = AtomicU64::new(0);
+static STATS_POD_RECORDED_LISTS: AtomicU64 = AtomicU64::new(0);
+static STATS_POD_FALLBACK_LISTS: AtomicU64 = AtomicU64::new(0);
+static STATS_POD_PHYSICAL_LISTS_SUBMITTED: AtomicU64 = AtomicU64::new(0);
+static STATS_POD_STATE_ELIDED: AtomicU64 = AtomicU64::new(0);
 
 static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
@@ -100,7 +113,7 @@ static PREV_LOG_EXEC: AtomicU64 = AtomicU64::new(0);
 static PREV_LOG_ELIDED: AtomicU64 = AtomicU64::new(0);
 static PREV_LOG_OPCODES: AtomicU64 = AtomicU64::new(0);
 
-/// Snapshot of lock-free [`frame_compiler`] counters.
+/// Snapshot of lock-free [`frame_compiler`] counters (including Stage 0 gates).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct FrameCompilerStats {
     pub(crate) submissions: u64,
@@ -114,6 +127,10 @@ pub(crate) struct FrameCompilerStats {
     pub(crate) state_binds_elided: u64,
     pub(crate) state_binds_emitted: u64,
     pub(crate) streams_sealed: u64,
+    pub(crate) pod_recorded_lists: u64,
+    pub(crate) pod_fallback_lists: u64,
+    pub(crate) pod_physical_lists_submitted: u64,
+    pub(crate) pod_state_elided: u64,
 }
 
 pub(crate) fn frame_compiler_stats() -> FrameCompilerStats {
@@ -129,6 +146,24 @@ pub(crate) fn frame_compiler_stats() -> FrameCompilerStats {
         state_binds_elided: STATS_STATE_ELIDED.load(Ordering::Relaxed),
         state_binds_emitted: STATS_STATE_EMITTED.load(Ordering::Relaxed),
         streams_sealed: STATS_STREAMS_SEALED.load(Ordering::Relaxed),
+        pod_recorded_lists: STATS_POD_RECORDED_LISTS.load(Ordering::Relaxed),
+        pod_fallback_lists: STATS_POD_FALLBACK_LISTS.load(Ordering::Relaxed),
+        pod_physical_lists_submitted: STATS_POD_PHYSICAL_LISTS_SUBMITTED.load(Ordering::Relaxed),
+        pod_state_elided: STATS_POD_STATE_ELIDED.load(Ordering::Relaxed),
+    }
+}
+
+#[inline]
+pub(crate) fn record_pod_physical_lists_submitted(count: u64) {
+    if count > 0 {
+        STATS_POD_PHYSICAL_LISTS_SUBMITTED.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn record_pod_state_elided(count: u64) {
+    if count > 0 {
+        STATS_POD_STATE_ELIDED.fetch_add(count, Ordering::Relaxed);
     }
 }
 
@@ -186,13 +221,320 @@ pub(crate) enum PodRecordEvent<'a> {
     },
 }
 
-thread_local! {
-    static TLS_LIST_STREAMS: std::cell::RefCell<std::collections::HashMap<u64, PodCommandListRecorder>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+/// Sentinel representing an unset/absent unified 0-based handle inside
+/// [`PodReplayResources`] and [`PhysicalPipelineState`] (so index `0` is valid).
+pub(crate) const POD_HANDLE_NONE: u64 = u64::MAX;
+
+/// `BindTableOp::heap_kind` tags for root descriptor tables and inline root views.
+pub(crate) const BIND_GFX_TABLE: u16 = 0;
+pub(crate) const BIND_CMP_TABLE: u16 = 1;
+pub(crate) const BIND_GFX_CBV: u16 = 0x20;
+pub(crate) const BIND_CMP_CBV: u16 = 0x21;
+pub(crate) const BIND_GFX_SRV: u16 = 0x22;
+pub(crate) const BIND_CMP_SRV: u16 = 0x23;
+pub(crate) const BIND_GFX_UAV: u16 = 0x24;
+pub(crate) const BIND_CMP_UAV: u16 = 0x25;
+
+/// `RootConstOp::stage_mask` tags selecting graphics vs compute root constants.
+pub(crate) const ROOT_STAGE_GFX: u32 = 0;
+pub(crate) const ROOT_STAGE_CMP: u32 = 1;
+
+/// Lazy slab capacity for per-list POD capture (`8 KiB`, allocated on first op).
+const LIST_POD_CHUNK_BYTES: usize = 8 << 10;
+const POD_LIST_SHARD_COUNT: usize = 64;
+
+/// Per-`HostList` cross-thread POD recording capture keyed by `HostList::id()`.
+///
+/// Replaces the broken thread-local `TLS_LIST_STREAMS` (which dropped every
+/// command list recorded on a worker thread and submitted on `larp-submit`)
+/// without altering `HostList` size or touching `host.rs`. Zero heap memory is
+/// allocated across all shards while `LARP_POD_FRAME_COMPILER=0`.
+pub(crate) struct PodListCapture {
+    pub(crate) stream: Option<PodStream>,
+    pub(crate) res: PodReplayResources,
+    pso_map: FastMap<usize, u64>,
+    root_map: FastMap<usize, u64>,
+    heap_map: FastMap<usize, u64>,
+    resource_map: FastMap<usize, u64>,
+    pub(crate) fallback: bool,
+    pub(crate) sealed: bool,
 }
 
-/// Zero-mutex hook for `draw.rs` to push POD draw/state/dispatch ops into the
-/// calling thread's `FrameEpochArena`-backed stream. Costs one relaxed atomic
+impl PodListCapture {
+    fn new(queue_id: u32, list_id: u64) -> Self {
+        Self {
+            stream: Some(PodStream::new(LIST_POD_CHUNK_BYTES, 0, queue_id, list_id)),
+            res: PodReplayResources::default(),
+            pso_map: FastMap::default(),
+            root_map: FastMap::default(),
+            heap_map: FastMap::default(),
+            resource_map: FastMap::default(),
+            fallback: false,
+            sealed: false,
+        }
+    }
+
+    fn new_fallback() -> Self {
+        Self {
+            stream: None,
+            res: PodReplayResources::default(),
+            pso_map: FastMap::default(),
+            root_map: FastMap::default(),
+            heap_map: FastMap::default(),
+            resource_map: FastMap::default(),
+            fallback: true,
+            sealed: false,
+        }
+    }
+
+    #[inline]
+    fn ensure_stream(&mut self, queue_id: u32, list_id: u64) -> &mut PodStream {
+        self.stream
+            .get_or_insert_with(|| PodStream::new(LIST_POD_CHUNK_BYTES, 0, queue_id, list_id))
+    }
+
+    #[inline]
+    fn intern_pso(&mut self, pso: &ID3D12PipelineState) -> u64 {
+        let key = pso.as_raw() as usize;
+        if let Some(&idx) = self.pso_map.get(&key) {
+            return idx;
+        }
+        let idx = self.res.psos.len() as u64;
+        self.res.psos.push(pso.clone());
+        self.pso_map.insert(key, idx);
+        idx
+    }
+
+    #[inline]
+    fn intern_root(&mut self, root: &ID3D12RootSignature) -> u64 {
+        let key = root.as_raw() as usize;
+        if let Some(&idx) = self.root_map.get(&key) {
+            return idx;
+        }
+        let idx = self.res.root_sigs.len() as u64;
+        self.res.root_sigs.push(root.clone());
+        self.root_map.insert(key, idx);
+        idx
+    }
+
+    #[inline]
+    fn intern_heap(&mut self, heap: &ID3D12DescriptorHeap) -> u64 {
+        let key = heap.as_raw() as usize;
+        if let Some(&idx) = self.heap_map.get(&key) {
+            return idx;
+        }
+        let idx = self.res.heaps.len() as u64;
+        self.res.heaps.push(heap.clone());
+        self.heap_map.insert(key, idx);
+        idx
+    }
+
+    #[inline]
+    fn intern_resource(&mut self, res: &ID3D12Resource) -> u64 {
+        let key = res.as_raw() as usize;
+        if let Some(&idx) = self.resource_map.get(&key) {
+            return idx;
+        }
+        let idx = self.res.resources.len() as u64;
+        self.res.resources.push(res.clone());
+        self.resource_map.insert(key, idx);
+        idx
+    }
+
+    #[inline]
+    fn mark_fallback(&mut self) {
+        if !self.fallback {
+            self.fallback = true;
+            self.stream = None;
+            self.res = PodReplayResources::default();
+            self.pso_map.clear();
+            self.root_map.clear();
+            self.heap_map.clear();
+            self.resource_map.clear();
+            STATS_POD_FALLBACK_LISTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+static POD_LIST_SHARDS: [Mutex<Option<FastMap<u64, PodListCapture>>>; POD_LIST_SHARD_COUNT] =
+    [const { Mutex::new(None) }; POD_LIST_SHARD_COUNT];
+
+#[inline(always)]
+fn pod_shard(list_id: u64) -> &'static Mutex<Option<FastMap<u64, PodListCapture>>> {
+    let idx = ((list_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize;
+    &POD_LIST_SHARDS[idx & (POD_LIST_SHARD_COUNT - 1)]
+}
+
+#[inline]
+fn with_active_capture(
+    list_id: u64,
+    queue_id: u32,
+    f: impl FnOnce(&mut PodListCapture),
+) {
+    let mut guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(FastMap::default);
+    let entry = map
+        .entry(list_id)
+        .or_insert_with(|| PodListCapture::new(queue_id, list_id));
+    if entry.fallback || entry.sealed {
+        return;
+    }
+    f(entry);
+}
+
+/// Marks `list_id` fail-closed so `Host::submit` keeps its original native
+/// `ID3D12CommandList` verbatim (100% visual correctness on unsupported ops).
+#[inline(always)]
+pub(crate) fn mark_pod_fallback(list_id: u64) {
+    if !enabled() {
+        return;
+    }
+    mark_pod_fallback_slow(list_id);
+}
+
+#[cold]
+#[inline(never)]
+fn mark_pod_fallback_slow(list_id: u64) {
+    let mut guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(FastMap::default);
+    if let Some(entry) = map.get_mut(&list_id) {
+        entry.mark_fallback();
+    } else {
+        STATS_POD_FALLBACK_LISTS.fetch_add(1, Ordering::Relaxed);
+        map.insert(list_id, PodListCapture::new_fallback());
+    }
+}
+
+/// Seals a finished list's POD capture on `Close()`/`detach` (idempotent).
+/// Increments `pod_recorded_lists` once per non-empty, non-fallback list.
+#[inline(always)]
+pub(crate) fn seal_list_stream(list_id: u64) {
+    if !enabled() {
+        return;
+    }
+    seal_list_stream_slow(list_id);
+}
+
+#[inline(never)]
+fn seal_list_stream_slow(list_id: u64) {
+    let mut guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else {
+        return;
+    };
+    let Some(entry) = map.get_mut(&list_id) else {
+        return;
+    };
+    if !entry.fallback
+        && !entry.sealed
+        && entry.stream.as_ref().is_some_and(|s| !s.is_empty())
+    {
+        entry.sealed = true;
+        STATS_POD_RECORDED_LISTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Clears any unsubmitted or abandoned POD capture on `Reset()`/`Drop`/`release`.
+#[inline(always)]
+pub(crate) fn clear_list_stream(list_id: u64) {
+    if POD_FRAME_COMPILER_CACHE.load(Ordering::Relaxed) != 2 {
+        return;
+    }
+    clear_list_stream_slow(list_id);
+}
+
+#[inline(never)]
+fn clear_list_stream_slow(list_id: u64) {
+    let mut guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(&list_id);
+    }
+}
+
+/// Takes a cross-thread captured `(PodStream, Arc<PodReplayResources>)` for
+/// `list_id`, returning `None` if fallback, empty, or absent.
+#[inline(always)]
+pub(crate) fn take_list_stream_with_res(
+    list_id: u64,
+) -> Option<(PodStream, std::sync::Arc<PodReplayResources>)> {
+    if POD_FRAME_COMPILER_CACHE.load(Ordering::Relaxed) != 2 {
+        return None;
+    }
+    let mut guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.as_mut()?.remove(&list_id)?;
+    if entry.fallback {
+        return None;
+    }
+    let stream = entry.stream?;
+    if stream.is_empty() {
+        return None;
+    }
+    if !entry.sealed {
+        STATS_POD_RECORDED_LISTS.fetch_add(1, Ordering::Relaxed);
+    }
+    Some((stream, std::sync::Arc::new(entry.res)))
+}
+
+/// Checks whether `list_id` is currently marked fail-closed (`pod_fallback`).
+#[inline(always)]
+pub(crate) fn is_pod_fallback(list_id: u64) -> bool {
+    if POD_FRAME_COMPILER_CACHE.load(Ordering::Relaxed) != 2 {
+        return false;
+    }
+    let guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .and_then(|m| m.get(&list_id))
+        .is_some_and(|e| e.fallback)
+}
+
+/// Checks whether `list_id` holds a non-fallback, non-empty captured POD stream.
+#[inline(always)]
+pub(crate) fn has_list_pod_stream(list_id: u64) -> bool {
+    if POD_FRAME_COMPILER_CACHE.load(Ordering::Relaxed) != 2 {
+        return false;
+    }
+    let guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .and_then(|m| m.get(&list_id))
+        .is_some_and(|e| !e.fallback && e.stream.as_ref().is_some_and(|s| !s.is_empty()))
+}
+
+/// Convenience `HostList` accessors kept inside `frame_compiler` so `host.rs`
+/// stays untouched while submit paths call `list.take_pod_stream()`.
+impl super::HostList {
+    #[inline(always)]
+    pub(crate) fn take_pod_stream(&self) -> Option<(PodStream, std::sync::Arc<PodReplayResources>)> {
+        take_list_stream_with_res(self.id())
+    }
+
+    #[inline(always)]
+    pub(crate) fn pod_fallback(&self) -> bool {
+        is_pod_fallback(self.id())
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_recorded_pod_stream(&self) -> bool {
+        has_list_pod_stream(self.id())
+    }
+
+    /// True when this `HostList` has a clean, non-fallback recorded `PodStream`
+    /// and zero deferred/hidden native commands recorded outside the stream.
+    #[inline(always)]
+    pub(crate) fn pod_submit_safe(&self) -> bool {
+        !self.has_away.load(Ordering::Relaxed)
+            && !self.has_at_close.load(Ordering::Relaxed)
+            && !self.has_budget.load(Ordering::Relaxed)
+            && !self.has_barriers.load(Ordering::Relaxed)
+            && !self.has_rt_boundary.load(Ordering::Relaxed)
+            && !self.has_rt_wait.load(Ordering::Relaxed)
+            && !self.has_queue_job.load(Ordering::Relaxed)
+            && self.has_recorded_pod_stream()
+    }
+}
+
+/// Zero-mutex hook for `draw.rs` / tests to push raw POD opcodes into the
+/// cross-thread `HostList` stream keyed by `list_id`. Costs one relaxed atomic
 /// load when `LARP_POD_FRAME_COMPILER=0`.
 #[allow(dead_code)]
 #[inline(always)]
@@ -206,32 +548,316 @@ pub(crate) fn pod_record_hook(list_id: u64, queue_id: u32, event: PodRecordEvent
 #[cold]
 #[inline(never)]
 fn pod_record_hook_slow(list_id: u64, queue_id: u32, event: PodRecordEvent<'_>) {
-    TLS_LIST_STREAMS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        let rec = map
-            .entry(list_id)
-            .or_insert_with(|| PodCommandListRecorder::begin(0, queue_id, list_id));
+    with_active_capture(list_id, queue_id, |entry| {
+        let stream = entry.ensure_stream(queue_id, list_id);
+        let mut w = PodStreamWriter::new(stream);
         match event {
-            PodRecordEvent::State(s) => rec.record_state(s),
+            PodRecordEvent::State(s) => write_state_bind(&mut w, s),
             PodRecordEvent::RootConstants { root_param, dest_offset, stage_mask, words } => {
-                rec.write_root_constants(root_param, dest_offset, stage_mask, words);
+                w.write_root_const(root_param, dest_offset, stage_mask, 0, 0, words);
             }
-            PodRecordEvent::Draw { op, extra_flags } => rec.draw(op, extra_flags),
-            PodRecordEvent::Dispatch { op, extra_flags } => rec.dispatch(op, extra_flags),
-            PodRecordEvent::Copy { op, extra_flags } => rec.copy(op, extra_flags),
-            PodRecordEvent::SyncSplit { fence_value } => rec.sync_exec_split(fence_value, queue_id),
+            PodRecordEvent::Draw { op, extra_flags } => w.write_draw(op, extra_flags, &[]),
+            PodRecordEvent::Dispatch { op, extra_flags } => w.write_dispatch(op, extra_flags, &[]),
+            PodRecordEvent::Copy { op, extra_flags } => w.write_copy(op, extra_flags, &[]),
+            PodRecordEvent::SyncSplit { fence_value } => w.write_sync_boundary(SyncBoundaryOp {
+                fence_value,
+                queue_id,
+                kind: SYNC_EXEC_SPLIT,
+                flags: 0,
+                _pad: 0,
+            }),
         }
     });
 }
 
-/// Takes the calling thread's recorded [`PodStream`] for `list_id` (if any) so
-/// `Host::submit` can compile and replay it via `pod_replay::replay_pod_streams_to_d3d12`.
+#[inline(always)]
+pub(crate) fn pod_record_pso(list_id: u64, queue_id: u32, pso: &ID3D12PipelineState) {
+    if !enabled() {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let idx = entry.intern_pso(pso);
+        let stream = entry.ensure_stream(queue_id, list_id);
+        write_state_bind(&mut PodStreamWriter::new(stream), StateBindOp::Pso(idx));
+    });
+}
+
+#[inline(always)]
+pub(crate) fn pod_record_root_sig(
+    list_id: u64,
+    queue_id: u32,
+    compute: bool,
+    root: &ID3D12RootSignature,
+) {
+    if !enabled() {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let idx = entry.intern_root(root);
+        let stream = entry.ensure_stream(queue_id, list_id);
+        let op = if compute {
+            StateBindOp::ComputeRootSignature(idx)
+        } else {
+            StateBindOp::GraphicsRootSignature(idx)
+        };
+        write_state_bind(&mut PodStreamWriter::new(stream), op);
+    });
+}
+
+#[inline(always)]
+pub(crate) fn pod_record_descriptor_heaps(
+    list_id: u64,
+    queue_id: u32,
+    view_heap: Option<&ID3D12DescriptorHeap>,
+    sampler_heap: Option<&ID3D12DescriptorHeap>,
+) {
+    if !enabled() {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let vh = view_heap.map_or(POD_HANDLE_NONE, |h| entry.intern_heap(h));
+        let sh = sampler_heap.map_or(POD_HANDLE_NONE, |h| entry.intern_heap(h));
+        let stream = entry.ensure_stream(queue_id, list_id);
+        write_state_bind(
+            &mut PodStreamWriter::new(stream),
+            StateBindOp::DescriptorHeaps { view_heap: vh, sampler_heap: sh },
+        );
+    });
+}
+
+#[inline(always)]
+pub(crate) fn pod_record_bind_table(
+    list_id: u64,
+    queue_id: u32,
+    heap_kind: u16,
+    root_param: u16,
+    gpu_handle: u64,
+) {
+    if !enabled() {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let stream = entry.ensure_stream(queue_id, list_id);
+        PodStreamWriter::new(stream).write_bind_table(
+            BindTableOp {
+                gpu_handle,
+                root_param,
+                heap_kind,
+                word_count: 0,
+                stage_mask: 0,
+                flags: 0,
+            },
+            0,
+            &[],
+        );
+    });
+}
+
+#[inline(always)]
+pub(crate) fn pod_record_root_constants(
+    list_id: u64,
+    queue_id: u32,
+    compute: bool,
+    root_param: u16,
+    dest_offset: u16,
+    words: &[u32],
+) {
+    if !enabled() || words.is_empty() {
+        return;
+    }
+    let stage = if compute { ROOT_STAGE_CMP } else { ROOT_STAGE_GFX };
+    with_active_capture(list_id, queue_id, |entry| {
+        let stream = entry.ensure_stream(queue_id, list_id);
+        PodStreamWriter::new(stream).write_root_const(root_param, dest_offset, stage, 0, 0, words);
+    });
+}
+
+#[inline(always)]
+pub(crate) fn pod_record_topology(list_id: u64, queue_id: u32, topology: u32) {
+    if !enabled() {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let stream = entry.ensure_stream(queue_id, list_id);
+        write_state_bind(&mut PodStreamWriter::new(stream), StateBindOp::Topology(topology));
+    });
+}
+
+#[inline(always)]
+pub(crate) fn pod_record_vertex_buffers(
+    list_id: u64,
+    queue_id: u32,
+    start_slot: u16,
+    views: &[VertexBufferViewPod],
+) {
+    if !enabled() || views.is_empty() {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let stream = entry.ensure_stream(queue_id, list_id);
+        write_state_bind(
+            &mut PodStreamWriter::new(stream),
+            StateBindOp::VertexBuffers { start_slot, views },
+        );
+    });
+}
+
+#[inline(always)]
+pub(crate) fn pod_record_index_buffer(list_id: u64, queue_id: u32, view: IndexBufferViewPod) {
+    if !enabled() {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let stream = entry.ensure_stream(queue_id, list_id);
+        write_state_bind(&mut PodStreamWriter::new(stream), StateBindOp::IndexBuffer(view));
+    });
+}
+
+#[inline(always)]
+pub(crate) fn pod_record_viewports(list_id: u64, queue_id: u32, viewports: &[ViewportPod]) {
+    if !enabled() || viewports.is_empty() {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let stream = entry.ensure_stream(queue_id, list_id);
+        write_state_bind(&mut PodStreamWriter::new(stream), StateBindOp::Viewports(viewports));
+    });
+}
+
+#[inline(always)]
+pub(crate) fn pod_record_scissors(list_id: u64, queue_id: u32, scissors: &[ScissorPod]) {
+    if !enabled() || scissors.is_empty() {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let stream = entry.ensure_stream(queue_id, list_id);
+        write_state_bind(&mut PodStreamWriter::new(stream), StateBindOp::Scissors(scissors));
+    });
+}
+
+#[inline(always)]
+pub(crate) fn pod_record_draw(list_id: u64, queue_id: u32, op: DrawOp) {
+    if !enabled() {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let stream = entry.ensure_stream(queue_id, list_id);
+        PodStreamWriter::new(stream).write_draw(op, 0, &[]);
+    });
+}
+
+#[inline(always)]
+pub(crate) fn pod_record_dispatch(list_id: u64, queue_id: u32, op: DispatchOp) {
+    if !enabled() {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let stream = entry.ensure_stream(queue_id, list_id);
+        PodStreamWriter::new(stream).write_dispatch(op, 0, &[]);
+    });
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pod_record_copy_buffer_region(
+    list_id: u64,
+    queue_id: u32,
+    dst: &ID3D12Resource,
+    dst_offset: u64,
+    src: &ID3D12Resource,
+    src_offset: u64,
+    len_bytes: u64,
+) {
+    if !enabled() || len_bytes == 0 {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let dst_idx = entry.intern_resource(dst);
+        let src_idx = entry.intern_resource(src);
+        let offsets = [dst_offset, src_offset];
+        let stream = entry.ensure_stream(queue_id, list_id);
+        PodStreamWriter::new(stream).write_copy(
+            CopyOp {
+                src_addr: src_idx,
+                dst_addr: dst_idx,
+                len_bytes,
+                kind: 0,
+                flags: 0,
+            },
+            OPCODE_FLAG_HAS_PAYLOAD,
+            pod_slice_bytes(&offsets),
+        );
+    });
+}
+
+/// Captures global and buffer Enhanced Barriers while pinning every referenced
+/// `ID3D12Resource` COM object inside `PodReplayResources::resources` until
+/// GPU fence completion.
+#[inline(always)]
+pub(crate) fn pod_record_enhanced_barriers(
+    list_id: u64,
+    queue_id: u32,
+    globals: &[D3D12_GLOBAL_BARRIER],
+    buffer_barriers: &[(ID3D12Resource, u32, u32, u32, u32, u64, u64)],
+) {
+    if !enabled() || (globals.is_empty() && buffer_barriers.is_empty()) {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        if !globals.is_empty() {
+            let stream = entry.ensure_stream(queue_id, list_id);
+            let elem = std::mem::size_of::<D3D12_GLOBAL_BARRIER>();
+            let raw = unsafe {
+                std::slice::from_raw_parts(globals.as_ptr().cast::<u8>(), globals.len() * elem)
+            };
+            write_barrier_raw(
+                &mut PodStreamWriter::new(stream),
+                globals.len() as u32,
+                elem as u32,
+                pod_replay::BARRIER_SCOPE_GLOBAL,
+                raw,
+            );
+        }
+        if !buffer_barriers.is_empty() {
+            let mut packed = Vec::<D3D12_BUFFER_BARRIER>::with_capacity(buffer_barriers.len());
+            for (res, sync_b, sync_a, acc_b, acc_a, offset, size) in buffer_barriers {
+                let _ = entry.intern_resource(res);
+                // SAFETY: `pResource` is `ManuallyDrop<Option<ID3D12Resource>>`;
+                // `transmute_copy` borrows the raw COM pointer with zero `AddRef`
+                // leak while `entry.res.resources` (interned above) holds the
+                // strong COM ref pinned inside `Arc<PodReplayResources>` until
+                // `on_fence_land`.
+                packed.push(D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(*sync_b as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(*sync_a as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(*acc_b as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(*acc_a as i32),
+                    pResource: unsafe { std::mem::transmute_copy(res) },
+                    Offset: *offset,
+                    Size: *size,
+                });
+            }
+            let stream = entry.ensure_stream(queue_id, list_id);
+            let elem = std::mem::size_of::<D3D12_BUFFER_BARRIER>();
+            let raw = unsafe {
+                std::slice::from_raw_parts(packed.as_ptr().cast::<u8>(), packed.len() * elem)
+            };
+            write_barrier_raw(
+                &mut PodStreamWriter::new(stream),
+                packed.len() as u32,
+                elem as u32,
+                pod_replay::BARRIER_SCOPE_BUFFER,
+                raw,
+            );
+        }
+    });
+}
+
+/// Takes the recorded [`PodStream`] for `list_id` (legacy `host.rs:29501`
+/// signature; prefer `HostList::take_pod_stream()` to retrieve pinned COM refs).
 #[inline(always)]
 pub(crate) fn take_recorded_stream(list_id: u64) -> Option<PodStream> {
-    if POD_FRAME_COMPILER_CACHE.load(Ordering::Relaxed) != 2 {
-        return None;
-    }
-    TLS_LIST_STREAMS.with(|cell| cell.borrow_mut().remove(&list_id).map(PodCommandListRecorder::finish))
+    take_list_stream_with_res(list_id).map(|(stream, _)| stream)
 }
 
 /// Publishes state-elision and replay opcode counts from `pod_replay`.
@@ -239,6 +865,7 @@ pub(crate) fn take_recorded_stream(list_id: u64) -> Option<PodStream> {
 pub(crate) fn record_replay_stats(elided: u64, emitted: u64, opcodes: u64, batches: u64) {
     if elided > 0 {
         STATS_STATE_ELIDED.fetch_add(elided, Ordering::Relaxed);
+        STATS_POD_STATE_ELIDED.fetch_add(elided, Ordering::Relaxed);
     }
     if emitted > 0 {
         STATS_STATE_EMITTED.fetch_add(emitted, Ordering::Relaxed);
@@ -297,6 +924,10 @@ pub(crate) fn maybe_log_stats() {
             pool_reused = pool.reused,
             pool_reclaimed = pool.reclaimed,
             pool_in_flight = pool.in_flight,
+            pod_recorded_lists = s.pod_recorded_lists,
+            pod_fallback_lists = s.pod_fallback_lists,
+            pod_physical_lists_submitted = s.pod_physical_lists_submitted,
+            pod_state_elided = s.pod_state_elided,
             "frame_compiler: logical_lists/f physical_lists/f coalesced/f execute_calls/f state_elided/f pod_opcodes/f"
         );
     }
@@ -415,11 +1046,11 @@ impl Default for PhysicalPipelineState {
 impl PhysicalPipelineState {
     pub(crate) const fn new() -> Self {
         Self {
-            last_pso: 0,
-            last_gfx_root: 0,
-            last_cmp_root: 0,
-            last_view_heap: 0,
-            last_samp_heap: 0,
+            last_pso: POD_HANDLE_NONE,
+            last_gfx_root: POD_HANDLE_NONE,
+            last_cmp_root: POD_HANDLE_NONE,
+            last_view_heap: POD_HANDLE_NONE,
+            last_samp_heap: POD_HANDLE_NONE,
             last_topology: u32::MAX,
             last_rts: [0; MAX_RENDER_TARGETS],
             last_rt_count: 0,
@@ -434,11 +1065,11 @@ impl PhysicalPipelineState {
 
     /// Resets cached state at physical command-list boundaries.
     pub(crate) fn reset(&mut self) {
-        self.last_pso = 0;
-        self.last_gfx_root = 0;
-        self.last_cmp_root = 0;
-        self.last_view_heap = 0;
-        self.last_samp_heap = 0;
+        self.last_pso = POD_HANDLE_NONE;
+        self.last_gfx_root = POD_HANDLE_NONE;
+        self.last_cmp_root = POD_HANDLE_NONE;
+        self.last_view_heap = POD_HANDLE_NONE;
+        self.last_samp_heap = POD_HANDLE_NONE;
         self.last_topology = u32::MAX;
         self.last_rts = [0; MAX_RENDER_TARGETS];
         self.last_rt_count = 0;
@@ -450,7 +1081,7 @@ impl PhysicalPipelineState {
 
     #[inline]
     pub(crate) fn should_bind_pso(&mut self, pso: u64) -> bool {
-        if pso != 0 && self.last_pso == pso {
+        if pso != POD_HANDLE_NONE && self.last_pso == pso {
             self.elided += 1;
             return false;
         }
@@ -461,7 +1092,7 @@ impl PhysicalPipelineState {
 
     #[inline]
     pub(crate) fn should_bind_gfx_root(&mut self, root: u64) -> bool {
-        if root != 0 && self.last_gfx_root == root {
+        if root != POD_HANDLE_NONE && self.last_gfx_root == root {
             self.elided += 1;
             return false;
         }
@@ -472,7 +1103,7 @@ impl PhysicalPipelineState {
 
     #[inline]
     pub(crate) fn should_bind_cmp_root(&mut self, root: u64) -> bool {
-        if root != 0 && self.last_cmp_root == root {
+        if root != POD_HANDLE_NONE && self.last_cmp_root == root {
             self.elided += 1;
             return false;
         }
@@ -483,7 +1114,7 @@ impl PhysicalPipelineState {
 
     #[inline]
     pub(crate) fn should_bind_heaps(&mut self, view_heap: u64, samp_heap: u64) -> bool {
-        if (view_heap != 0 || samp_heap != 0)
+        if (view_heap != POD_HANDLE_NONE || samp_heap != POD_HANDLE_NONE)
             && self.last_view_heap == view_heap
             && self.last_samp_heap == samp_heap
         {
@@ -585,6 +1216,185 @@ fn pod_slice_bytes<T: Pod>(src: &[T]) -> &[u8] {
         // SAFETY: `T: Pod` is `Copy + 'static` and all caller types here are
         // densely packed `#[repr(C)]` structs with zero uninitialized padding.
         unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), std::mem::size_of_val(src)) }
+    }
+}
+
+#[inline]
+fn write_state_bind(w: &mut PodStreamWriter<'_>, state: StateBindOp<'_>) {
+    match state {
+        StateBindOp::Pso(pso) => w.write_bind_table(
+            BindTableOp {
+                gpu_handle: pso,
+                root_param: 0,
+                heap_kind: STATE_PSO,
+                word_count: 0,
+                stage_mask: 0,
+                flags: 0,
+            },
+            0,
+            &[],
+        ),
+        StateBindOp::GraphicsRootSignature(root) => w.write_bind_table(
+            BindTableOp {
+                gpu_handle: root,
+                root_param: 0,
+                heap_kind: STATE_GFX_ROOT,
+                word_count: 0,
+                stage_mask: 0,
+                flags: 0,
+            },
+            0,
+            &[],
+        ),
+        StateBindOp::ComputeRootSignature(root) => w.write_bind_table(
+            BindTableOp {
+                gpu_handle: root,
+                root_param: 0,
+                heap_kind: STATE_CMP_ROOT,
+                word_count: 0,
+                stage_mask: 0,
+                flags: 0,
+            },
+            0,
+            &[],
+        ),
+        StateBindOp::DescriptorHeaps { view_heap, sampler_heap } => {
+            let pair = [view_heap, sampler_heap];
+            w.write_bind_table(
+                BindTableOp {
+                    gpu_handle: view_heap,
+                    root_param: 0,
+                    heap_kind: STATE_DESC_HEAPS,
+                    word_count: 2,
+                    stage_mask: 0,
+                    flags: 0,
+                },
+                0,
+                pod_slice_bytes(&pair),
+            );
+        }
+        StateBindOp::Topology(topology) => w.write_bind_table(
+            BindTableOp {
+                gpu_handle: topology as u64,
+                root_param: 0,
+                heap_kind: STATE_TOPOLOGY,
+                word_count: 0,
+                stage_mask: 0,
+                flags: 0,
+            },
+            0,
+            &[],
+        ),
+        StateBindOp::RenderTargets { rts, dsv } => {
+            let count = rts.len().min(MAX_RENDER_TARGETS);
+            let mut buf = [0u64; 2 + MAX_RENDER_TARGETS];
+            buf[0] = count as u64;
+            buf[1] = dsv;
+            buf[2..2 + count].copy_from_slice(&rts[..count]);
+            w.write_bind_table(
+                BindTableOp {
+                    gpu_handle: dsv,
+                    root_param: count as u16,
+                    heap_kind: STATE_RTS_DSV,
+                    word_count: (2 + count) as u32,
+                    stage_mask: 0,
+                    flags: 0,
+                },
+                0,
+                pod_slice_bytes(&buf[..2 + count]),
+            );
+        }
+        StateBindOp::VertexBuffers { start_slot, views } => w.write_bind_table(
+            BindTableOp {
+                gpu_handle: 0,
+                root_param: start_slot,
+                heap_kind: STATE_VERTEX_BUFFERS,
+                word_count: views.len() as u32,
+                stage_mask: 0,
+                flags: 0,
+            },
+            0,
+            pod_slice_bytes(views),
+        ),
+        StateBindOp::IndexBuffer(view) => w.write_bind_table(
+            BindTableOp {
+                gpu_handle: view.gpu_va,
+                root_param: 0,
+                heap_kind: STATE_INDEX_BUFFER,
+                word_count: 1,
+                stage_mask: 0,
+                flags: 0,
+            },
+            0,
+            pod_slice_bytes(std::slice::from_ref(&view)),
+        ),
+        StateBindOp::Viewports(viewports) => w.write_bind_table(
+            BindTableOp {
+                gpu_handle: 0,
+                root_param: 0,
+                heap_kind: STATE_VIEWPORTS,
+                word_count: viewports.len() as u32,
+                stage_mask: 0,
+                flags: 0,
+            },
+            0,
+            pod_slice_bytes(viewports),
+        ),
+        StateBindOp::Scissors(scissors) => w.write_bind_table(
+            BindTableOp {
+                gpu_handle: 0,
+                root_param: 0,
+                heap_kind: STATE_SCISSORS,
+                word_count: scissors.len() as u32,
+                stage_mask: 0,
+                flags: 0,
+            },
+            0,
+            pod_slice_bytes(scissors),
+        ),
+    }
+}
+
+/// Writes raw Enhanced Barrier bytes into `w` preserving exact element count and size.
+#[inline]
+fn write_barrier_raw(
+    w: &mut PodStreamWriter<'_>,
+    count: u32,
+    elem_size: u32,
+    sync_scope: u32,
+    raw: &[u8],
+) {
+    debug_assert_eq!(raw.len(), (count as usize) * (elem_size as usize));
+    if elem_size == 1 {
+        w.write_barrier_pod(sync_scope, 0, 0, raw);
+        return;
+    }
+    match sync_scope {
+        pod_replay::BARRIER_SCOPE_GLOBAL
+            if elem_size as usize == std::mem::size_of::<D3D12_GLOBAL_BARRIER>() =>
+        {
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct RawGlobal([u8; std::mem::size_of::<D3D12_GLOBAL_BARRIER>()]);
+            unsafe impl Pod for RawGlobal {}
+            let slice = unsafe {
+                std::slice::from_raw_parts(raw.as_ptr().cast::<RawGlobal>(), count as usize)
+            };
+            w.write_barrier_pod(sync_scope, 0, 0, slice);
+        }
+        pod_replay::BARRIER_SCOPE_BUFFER
+            if elem_size as usize == std::mem::size_of::<D3D12_BUFFER_BARRIER>() =>
+        {
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct RawBuffer([u8; std::mem::size_of::<D3D12_BUFFER_BARRIER>()]);
+            unsafe impl Pod for RawBuffer {}
+            let slice = unsafe {
+                std::slice::from_raw_parts(raw.as_ptr().cast::<RawBuffer>(), count as usize)
+            };
+            w.write_barrier_pod(sync_scope, 0, 0, slice);
+        }
+        _ => {}
     }
 }
 
@@ -901,12 +1711,46 @@ pub(crate) trait ReplaySink {
     fn set_scissors(&mut self, scissors: &[ScissorPod]);
     fn bind_table(&mut self, op: BindTableOp);
     fn set_root_const(&mut self, root_param: u16, dest_offset: u16, words: &[u32]);
+    fn set_root_const_staged(
+        &mut self,
+        root_param: u16,
+        dest_offset: u16,
+        _stage_mask: u32,
+        words: &[u32],
+    ) {
+        self.set_root_const(root_param, dest_offset, words);
+    }
     fn draw(&mut self, op: DrawOp, flags: u8);
     fn dispatch(&mut self, op: DispatchOp, flags: u8);
     fn copy(&mut self, op: CopyOp, flags: u8);
+    fn copy_with_payload(&mut self, op: CopyOp, flags: u8, _payload: &[u8]) {
+        self.copy(op, flags);
+    }
     fn barrier(&mut self, count: u32, elem_size: u32, sync_scope: u32, raw_bytes: &[u8]);
     fn marker(&mut self, op: MarkerOp, name: &str);
     fn end_batch(&mut self, batch: &CompiledBatch);
+}
+
+/// Identity/remapping hook translating per-stream local 0-based handles into
+/// unified COM-deduplicated 0-based indices across merged logical command lists.
+pub(crate) trait HandleRemapper {
+    fn map_pso(&self, stream_idx: usize, key: u64) -> u64;
+    fn map_root(&self, stream_idx: usize, key: u64) -> u64;
+    fn map_heap(&self, stream_idx: usize, key: u64) -> u64;
+    fn map_resource(&self, stream_idx: usize, key: u64) -> u64;
+}
+
+pub(crate) struct IdentityRemapper;
+
+impl HandleRemapper for IdentityRemapper {
+    #[inline(always)]
+    fn map_pso(&self, _stream_idx: usize, key: u64) -> u64 { key }
+    #[inline(always)]
+    fn map_root(&self, _stream_idx: usize, key: u64) -> u64 { key }
+    #[inline(always)]
+    fn map_heap(&self, _stream_idx: usize, key: u64) -> u64 { key }
+    #[inline(always)]
+    fn map_resource(&self, _stream_idx: usize, key: u64) -> u64 { key }
 }
 
 /// Compiles `streams` into `8-16` physical command-list batches (preserving exact
@@ -916,6 +1760,18 @@ pub(crate) trait ReplaySink {
 pub(crate) fn compile_and_replay_streams<S: ReplaySink>(
     streams: &[PodStream],
     config: FrameCompilerConfig,
+    sink: &mut S,
+) -> (CompiledFrame, u64, u64) {
+    compile_and_replay_streams_remapped(streams, config, &IdentityRemapper, sink)
+}
+
+/// Like [`compile_and_replay_streams`], remapping every stream's local 0-based
+/// handles through `remapper` before state-elision and replay so merged lists
+/// never collide on local index `0` and genuinely elide shared COM objects.
+pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapper>(
+    streams: &[PodStream],
+    config: FrameCompilerConfig,
+    remapper: &R,
     sink: &mut S,
 ) -> (CompiledFrame, u64, u64) {
     let _zone = larp_tracy::zone!("frame_compiler: compile_and_replay");
@@ -937,33 +1793,47 @@ pub(crate) fn compile_and_replay_streams<S: ReplaySink>(
         state.reset();
         sink.begin_batch(batch);
         for &span in out.batch_spans(batch) {
-            let stream = &streams[span.stream_idx as usize];
+            let s_idx = span.stream_idx as usize;
+            let stream = &streams[s_idx];
             for op in stream.iter_span(span) {
                 match op.kind {
                     OpcodeKind::BindTable => {
                         let Some(bt) = op.as_bind_table() else { continue };
                         match bt.heap_kind {
                             STATE_PSO => {
-                                if state.should_bind_pso(bt.gpu_handle) {
-                                    sink.set_pso(bt.gpu_handle);
+                                let mapped = remapper.map_pso(s_idx, bt.gpu_handle);
+                                if mapped != POD_HANDLE_NONE && state.should_bind_pso(mapped) {
+                                    sink.set_pso(mapped);
                                 }
                             }
                             STATE_GFX_ROOT => {
-                                if state.should_bind_gfx_root(bt.gpu_handle) {
-                                    sink.set_gfx_root_signature(bt.gpu_handle);
+                                let mapped = remapper.map_root(s_idx, bt.gpu_handle);
+                                if mapped != POD_HANDLE_NONE && state.should_bind_gfx_root(mapped) {
+                                    sink.set_gfx_root_signature(mapped);
                                 }
                             }
                             STATE_CMP_ROOT => {
-                                if state.should_bind_cmp_root(bt.gpu_handle) {
-                                    sink.set_cmp_root_signature(bt.gpu_handle);
+                                let mapped = remapper.map_root(s_idx, bt.gpu_handle);
+                                if mapped != POD_HANDLE_NONE && state.should_bind_cmp_root(mapped) {
+                                    sink.set_cmp_root_signature(mapped);
                                 }
                             }
                             STATE_DESC_HEAPS => {
                                 u64_scratch.clear();
-                                if op.copy_payload_pod(&mut u64_scratch) && u64_scratch.len() == 2
-                                    && state.should_bind_heaps(u64_scratch[0], u64_scratch[1])
-                                {
-                                    sink.set_descriptor_heaps(u64_scratch[0], u64_scratch[1]);
+                                if op.copy_payload_pod(&mut u64_scratch) && u64_scratch.len() == 2 {
+                                    let vh = if u64_scratch[0] == POD_HANDLE_NONE {
+                                        POD_HANDLE_NONE
+                                    } else {
+                                        remapper.map_heap(s_idx, u64_scratch[0])
+                                    };
+                                    let sh = if u64_scratch[1] == POD_HANDLE_NONE {
+                                        POD_HANDLE_NONE
+                                    } else {
+                                        remapper.map_heap(s_idx, u64_scratch[1])
+                                    };
+                                    if state.should_bind_heaps(vh, sh) {
+                                        sink.set_descriptor_heaps(vh, sh);
+                                    }
                                 }
                             }
                             STATE_TOPOLOGY => {
@@ -1021,7 +1891,12 @@ pub(crate) fn compile_and_replay_streams<S: ReplaySink>(
                         if let Some(rc) = op.as_root_const() {
                             words_scratch.clear();
                             if op.copy_payload_pod(&mut words_scratch) {
-                                sink.set_root_const(rc.root_param, rc.dest_offset, &words_scratch);
+                                sink.set_root_const_staged(
+                                    rc.root_param,
+                                    rc.dest_offset,
+                                    rc.stage_mask,
+                                    &words_scratch,
+                                );
                             }
                         }
                     }
@@ -1036,8 +1911,12 @@ pub(crate) fn compile_and_replay_streams<S: ReplaySink>(
                         }
                     }
                     OpcodeKind::Copy => {
-                        if let Some(c) = op.as_copy() {
-                            sink.copy(c, op.header.flags);
+                        if let Some(mut c) = op.as_copy() {
+                            if c.kind == 0 {
+                                c.dst_addr = remapper.map_resource(s_idx, c.dst_addr);
+                                c.src_addr = remapper.map_resource(s_idx, c.src_addr);
+                            }
+                            sink.copy_with_payload(c, op.header.flags, op.payload_bytes());
                         }
                     }
                     OpcodeKind::Barrier => {
@@ -1404,19 +2283,148 @@ mod tests {
     #[test]
     fn physical_pipeline_state_tracks_cmp_root_and_resets_cleanly() {
         let mut st = PhysicalPipelineState::new();
+        assert!(st.should_bind_pso(0));
+        assert!(!st.should_bind_pso(0));
         assert!(st.should_bind_cmp_root(10));
         assert!(!st.should_bind_cmp_root(10));
         assert!(st.should_bind_cmp_root(11));
-        assert!(st.should_bind_heaps(1, 2));
-        assert!(!st.should_bind_heaps(1, 2));
+        assert!(st.should_bind_heaps(0, 1));
+        assert!(!st.should_bind_heaps(0, 1));
+        assert!(st.should_bind_heaps(0, POD_HANDLE_NONE));
+        assert!(!st.should_bind_heaps(0, POD_HANDLE_NONE));
         assert!(st.should_bind_rts_dsv(&[100, 101], 200));
         assert!(!st.should_bind_rts_dsv(&[100, 101], 200));
         assert!(st.should_bind_rts_dsv(&[100], 200));
         st.reset();
+        assert!(st.should_bind_pso(0));
         assert!(st.should_bind_cmp_root(11));
-        assert!(st.should_bind_heaps(1, 2));
+        assert!(st.should_bind_heaps(0, POD_HANDLE_NONE));
         assert!(st.should_bind_rts_dsv(&[100], 200));
-        assert_eq!(st.elided, 3);
-        assert_eq!(st.emitted, 8);
+        assert_eq!(st.elided, 5);
+        assert_eq!(st.emitted, 11);
+    }
+
+    #[test]
+    fn cross_thread_list_capture_seals_transfers_and_fails_closed() {
+        // Exercise capture table directly (independent of global env flag).
+        let id_ok = 0xDEAD_BEEF_0001u64;
+        let id_fb = 0xDEAD_BEEF_0002u64;
+        clear_list_stream_slow(id_ok);
+        clear_list_stream_slow(id_fb);
+
+        let before_rec = STATS_POD_RECORDED_LISTS.load(Ordering::Relaxed);
+        let before_fb = STATS_POD_FALLBACK_LISTS.load(Ordering::Relaxed);
+
+        // Record on worker thread, seal on worker thread, take on caller thread.
+        let handle = std::thread::spawn(move || {
+            with_active_capture_for_test(id_ok, 1, |entry| {
+                let s = entry.ensure_stream(1, id_ok);
+                let mut w = PodStreamWriter::new(s);
+                write_state_bind(&mut w, StateBindOp::Pso(0));
+                w.write_dispatch(
+                    DispatchOp { pso_id: 0, groups_x: 2, groups_y: 1, groups_z: 1, pass_id: 0, flags: 0 },
+                    0,
+                    &[],
+                );
+            });
+            seal_list_stream_slow(id_ok);
+            // Calling seal twice must be idempotent.
+            seal_list_stream_slow(id_ok);
+
+            with_active_capture_for_test(id_fb, 0, |entry| {
+                let s = entry.ensure_stream(0, id_fb);
+                PodStreamWriter::new(s).write_draw(
+                    DrawOp {
+                        pso_id: 0,
+                        vertex_or_index_count: 3,
+                        instance_count: 1,
+                        first_vertex_or_index: 0,
+                        base_vertex: 0,
+                        first_instance: 0,
+                        pass_id: 0,
+                        flags: 0,
+                    },
+                    0,
+                    &[],
+                );
+            });
+            mark_pod_fallback_slow(id_fb);
+            // Duplicate fallback mark must count only once.
+            mark_pod_fallback_slow(id_fb);
+            seal_list_stream_slow(id_fb);
+        });
+        handle.join().unwrap();
+
+        assert_eq!(STATS_POD_RECORDED_LISTS.load(Ordering::Relaxed), before_rec + 1);
+        assert_eq!(STATS_POD_FALLBACK_LISTS.load(Ordering::Relaxed), before_fb + 1);
+
+        // Cross-thread retrieval yields `id_ok`'s stream and drops `id_fb` fail-closed.
+        let got_ok = take_list_stream_with_res_for_test(id_ok);
+        assert!(got_ok.is_some());
+        let (stream_ok, _res_ok) = got_ok.unwrap();
+        assert_eq!(stream_ok.op_count, 2);
+        assert_eq!(stream_ok.dispatch_count, 1);
+        assert!(take_list_stream_with_res_for_test(id_ok).is_none());
+
+        assert!(take_list_stream_with_res_for_test(id_fb).is_none());
+    }
+
+    fn with_active_capture_for_test(list_id: u64, queue_id: u32, f: impl FnOnce(&mut PodListCapture)) {
+        with_active_capture(list_id, queue_id, f);
+    }
+
+    fn take_list_stream_with_res_for_test(
+        list_id: u64,
+    ) -> Option<(PodStream, std::sync::Arc<PodReplayResources>)> {
+        let mut guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.as_mut()?.remove(&list_id)?;
+        if entry.fallback {
+            return None;
+        }
+        Some((entry.stream?, std::sync::Arc::new(entry.res)))
+    }
+
+    #[test]
+    fn remapped_compile_dedups_shared_pso_and_never_collides_distinct_index_zero() {
+        struct TableRemap;
+        impl HandleRemapper for TableRemap {
+            fn map_pso(&self, s: usize, k: u64) -> u64 {
+                match (s, k) {
+                    (0, 0) => 0,
+                    (1, 0) => 1, // Distinct COM PSO that also happened to be local index 0!
+                    (2, 0) => 1, // Same COM PSO as stream 1 -> MUST elide!
+                    _ => k,
+                }
+            }
+            fn map_root(&self, _s: usize, k: u64) -> u64 { k }
+            fn map_heap(&self, _s: usize, k: u64) -> u64 { k }
+            fn map_resource(&self, _s: usize, k: u64) -> u64 { k }
+        }
+
+        let mut streams = Vec::new();
+        for i in 0..3u32 {
+            let mut rec = PodCommandListRecorder::begin(0, 0, i as u64 + 1);
+            rec.set_pso(0);
+            rec.dispatch(
+                DispatchOp { pso_id: i, groups_x: 1, groups_y: 1, groups_z: 1, pass_id: i, flags: 0 },
+                0,
+            );
+            streams.push(rec.finish());
+        }
+        let mut sink = MockSink::default();
+        let (_compiled, elided, emitted) = compile_and_replay_streams_remapped(
+            &streams,
+            FrameCompilerConfig { min_ops_for_split: 100, ..Default::default() },
+            &TableRemap,
+            &mut sink,
+        );
+        let psos: Vec<&str> = sink
+            .events
+            .iter()
+            .filter_map(|e| e.strip_prefix("pso:"))
+            .collect();
+        assert_eq!(psos, vec!["0", "1"]);
+        assert_eq!(emitted, 2);
+        assert_eq!(elided, 1);
     }
 }

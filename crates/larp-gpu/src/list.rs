@@ -319,6 +319,16 @@ impl Drop for List {
     fn drop(&mut self) {
         self.split_active = false;
         resolve_pending_parts(self);
+        if crate::host::frame_compiler::enabled() {
+            if let Some(host) = self.host.as_deref() {
+                crate::host::frame_compiler::clear_list_stream(host.id());
+            }
+            for part in &self.earlier {
+                if let Some(host) = part.ready_host() {
+                    crate::host::frame_compiler::clear_list_stream(host.id());
+                }
+            }
+        }
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
     }
 }
@@ -2889,6 +2899,16 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             continue;
         };
         taking(list, first_host);
+        if crate::host::frame_compiler::enabled() {
+            for part in &list.earlier {
+                if let Some(h) = part.ready_host() {
+                    crate::host::frame_compiler::seal_list_stream(h.id());
+                }
+            }
+            if let Some(h) = host.as_deref() {
+                crate::host::frame_compiler::seal_list_stream(h.id());
+            }
+        }
         let earlier = std::mem::take(&mut list.earlier);
         list.has_pending_chunks = false;
         let gate = std::mem::take(&mut list.gate);
@@ -3147,6 +3167,16 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             continue;
         };
         taking(list, first_host);
+        if crate::host::frame_compiler::enabled() {
+            for part in &list.earlier {
+                if let Some(h) = part.ready_host() {
+                    crate::host::frame_compiler::seal_list_stream(h.id());
+                }
+            }
+            if let Some(h) = host.as_deref() {
+                crate::host::frame_compiler::seal_list_stream(h.id());
+            }
+        }
         let earlier = std::mem::take(&mut list.earlier);
         list.has_pending_chunks = false;
         let uploads = if list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
@@ -3370,6 +3400,7 @@ extern "system" fn close(this: This) -> HRESULT {
         if let Some(host) = list.host.as_deref() {
             crate::barriers::flush_open_guest_splits(host);
             host.close_title();
+            crate::host::frame_compiler::seal_list_stream(host.id());
         }
     }
     S_OK
@@ -3412,6 +3443,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
                     }
                     if !old.released() {
                         crate::barriers::discard_open_guest_splits(&old);
+                        crate::host::frame_compiler::clear_list_stream(old.id());
                         old.release_owned(&mut reap);
                     }
                     let kind = old.alloc_kind();
@@ -3450,6 +3482,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             if let Some(mut old) = list.host.take() {
                 if !old.released() {
                     crate::barriers::discard_open_guest_splits(&old);
+                    crate::host::frame_compiler::clear_list_stream(old.id());
                     let mut reap = crate::host::DeferredReap::default();
                     old.release_owned(&mut reap);
                     reap.flush();
@@ -3484,6 +3517,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let started = std::time::Instant::now();
         // Skip the redundant second clear on a list freshly taken from the idle
         // pool or created closed (`01-vodka d96453a` / `#4111`).
+        crate::host::frame_compiler::clear_list_stream(host.id());
         host.reset_for_recording(spare && spare_no_double_clear_enabled());
         crate::cardzones::own(host, crate::cardzones::START);
         // SAFETY: `ensure_host_for_state` verified `this` is non-null and live.
@@ -3851,6 +3885,7 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
                 }
             }
             if !transitions.is_empty() {
+                crate::host::frame_compiler::mark_pod_fallback(list.id());
                 crate::barriers::title_transitions(list, transitions);
             }
         });
@@ -3953,6 +3988,9 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
                 let mut enh_globals: Vec<crate::barriers::Global> = Vec::new();
                 let mut enh_buffers: Vec<crate::barriers::Buffer> = Vec::new();
                 let mut legacy_only: Vec<Barrier> = Vec::new();
+                let pod_on = crate::host::frame_compiler::enabled();
+                let mut pod_globals: Vec<windows::Win32::Graphics::Direct3D12::D3D12_GLOBAL_BARRIER> = Vec::new();
+                let mut pod_buffers: Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32, u32, u32, u32, u64, u64)> = Vec::new();
                 const UAV_SYNC: u32 = crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UAV;
                 for b in host.as_slice() {
                     if b.kind == 2 && b.first.is_null() {
@@ -3960,8 +3998,38 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
                             sync: [UAV_SYNC, UAV_SYNC],
                             access: [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_UNORDERED_ACCESS],
                         });
+                        if pod_on {
+                            use windows::Win32::Graphics::Direct3D12::{
+                                D3D12_BARRIER_ACCESS, D3D12_BARRIER_SYNC, D3D12_GLOBAL_BARRIER,
+                            };
+                            pod_globals.push(D3D12_GLOBAL_BARRIER {
+                                SyncBefore: D3D12_BARRIER_SYNC(UAV_SYNC as i32),
+                                SyncAfter: D3D12_BARRIER_SYNC(UAV_SYNC as i32),
+                                AccessBefore: D3D12_BARRIER_ACCESS(crate::barriers::ACCESS_UNORDERED_ACCESS as i32),
+                                AccessAfter: D3D12_BARRIER_ACCESS(crate::barriers::ACCESS_UNORDERED_ACCESS as i32),
+                            });
+                        }
                     } else if b.kind == 2 && scoped_bufs.contains(&(b.first as usize)) {
                         enh_buffers.push(crate::barriers::buffer_uav_raw(b.first.cast_mut().cast(), UAV_SYNC));
+                        if pod_on {
+                            use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+                            use windows::core::Interface;
+                            let raw_ptr: *mut std::ffi::c_void = b.first.cast_mut().cast();
+                            // SAFETY: `b.first` was kept alive on `list` via `list.hold_copy(shadow)`.
+                            if let Some(res) = unsafe { ID3D12Resource::from_raw_borrowed(&raw_ptr) } {
+                                pod_buffers.push((
+                                    res.clone(),
+                                    UAV_SYNC,
+                                    UAV_SYNC,
+                                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                                    0,
+                                    u64::MAX,
+                                ));
+                            } else {
+                                crate::host::frame_compiler::mark_pod_fallback(list.id());
+                            }
+                        }
                     } else {
                         legacy_only.push(*b);
                     }
@@ -3969,8 +4037,22 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
                 list.mark_gpu_work();
                 if !enh_globals.is_empty() || !enh_buffers.is_empty() {
                     crate::barriers::record_globals_and_buffers7(&list.list7, &enh_globals, &enh_buffers);
+                    if pod_on && legacy_only.is_empty() {
+                        let q = if list.alloc_kind() == crate::allocators::COMPUTE {
+                            crate::queues::COMPUTE as u32
+                        } else {
+                            crate::queues::GRAPHICS as u32
+                        };
+                        crate::host::frame_compiler::pod_record_enhanced_barriers(
+                            list.id(),
+                            q,
+                            &pod_globals,
+                            &pod_buffers,
+                        );
+                    }
                 }
                 if !legacy_only.is_empty() {
+                    crate::host::frame_compiler::mark_pod_fallback(list.id());
                     // SAFETY: the same layout; borrowed resource pointers, never
                     // released through this slice.
                     let host_barriers = unsafe {
@@ -4115,8 +4197,27 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
+            crate::host::frame_compiler::mark_pod_fallback(list.id());
         } else {
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+            if crate::host::frame_compiler::enabled() {
+                let q = if list.alloc_kind() == crate::allocators::COMPUTE {
+                    crate::queues::COMPUTE as u32
+                } else {
+                    crate::queues::GRAPHICS as u32
+                };
+                crate::host::frame_compiler::pod_record_copy_buffer_region(
+                    list.id(),
+                    q,
+                    &to.buffer,
+                    into,
+                    &from.buffer,
+                    at,
+                    len,
+                );
+                // Fail-closed until `barriers::buffer_copy_before/after` mirror into PodStream.
+                crate::host::frame_compiler::mark_pod_fallback(list.id());
+            }
         }
     }
     crate::barriers::buffer_copy_after(list, Some(&from.buffer), Some(&to.buffer));
@@ -4232,6 +4333,7 @@ pub(crate) fn copy_resource_on(list: &crate::host::HostList, dst: This, src: Thi
             crate::barriers::record_textures7(&list.list7, &to_copy);
         }
         // SAFETY: an open list and live textures.
+        crate::host::frame_compiler::mark_pod_fallback(list.id());
         unsafe { list.list.CopyResource(to, from) };
         crate::fsr_reactive::after_title_copy(list, src, from, to);
         if !back_from_copy.is_empty() {
@@ -4946,6 +5048,7 @@ pub(crate) fn copy_texture_region_on(
     src: CopyLocation,
     source_box: Option<[u32; 6]>,
 ) {
+    crate::host::frame_compiler::mark_pod_fallback(list.id());
     list.leave_mesh_pipeline();
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
@@ -5576,6 +5679,7 @@ pub(crate) fn resolve_on(
     src_sub: u32,
     format: u32,
 ) {
+    crate::host::frame_compiler::mark_pod_fallback(list.id());
     crate::barriers::loom_work(list);
     if let (Some(to), Some(from)) = (
         crate::resource::host_copy(dst),
@@ -5698,6 +5802,7 @@ pub(crate) fn clear_rtv_on(
     color: &[f32; 4],
     rects: Option<&[windows::Win32::Foundation::RECT]>,
 ) {
+    crate::host::frame_compiler::mark_pod_fallback(list.id());
     crate::barriers::loom_work(list);
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
@@ -5887,6 +5992,7 @@ pub(crate) fn clear_dsv_on(
     stencil: u8,
     rects: Option<&[windows::Win32::Foundation::RECT]>,
 ) {
+    crate::host::frame_compiler::mark_pod_fallback(list.id());
     crate::barriers::loom_work(list);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(texture), Some(host)) = (
@@ -6089,6 +6195,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
     exit_split_mode_this(this);
     if let Some(host) = ensure_host(this) {
+        crate::host::frame_compiler::mark_pod_fallback(host.id());
         crate::query::begin(host, heap, kind, index);
     }
 }
@@ -6097,6 +6204,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     exit_split_mode_this(this);
     if let Some(host) = ensure_host(this) {
+        crate::host::frame_compiler::mark_pod_fallback(host.id());
         crate::query::end(host, heap, kind, index);
     }
 }
@@ -6135,6 +6243,9 @@ extern "system" fn resolve_queries(
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     exit_split_mode_this(this);
+    if let Some(host) = ensure_host(this) {
+        crate::host::frame_compiler::mark_pod_fallback(host.id());
+    }
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
@@ -6728,6 +6839,7 @@ mod state {
             return;
         }
         with_state(this, |list, s| {
+            crate::host::frame_compiler::mark_pod_fallback(list.id());
             if list.alloc_kind() == crate::allocators::COMPUTE {
                 crate::queues::guard(crate::queues::DRAW_ON_COMPUTE);
                 return;
@@ -6759,6 +6871,7 @@ mod state {
             return;
         }
         with_state(this, |list, s| {
+            crate::host::frame_compiler::mark_pod_fallback(list.id());
             if list.alloc_kind() == crate::allocators::COMPUTE {
                 crate::queues::guard(crate::queues::DRAW_ON_COMPUTE);
                 return;
@@ -6903,6 +7016,7 @@ extern "system" fn execute_indirect(
             return;
         }
         with_state(this, |list, s| {
+            crate::host::frame_compiler::mark_pod_fallback(list.id());
             outcome = s.execute_indirect(list, (kind, stride, max), records, counter);
             if kind != DISPATCH && outcome != crate::draw::IndirectOutcome::MaskedOut {
                 s.queried(list, outcome == crate::draw::IndirectOutcome::Ran);
@@ -6992,6 +7106,7 @@ extern "system" fn execute_indirect_gfx_va(
             return;
         }
         with_state(this, |list, s| {
+            crate::host::frame_compiler::mark_pod_fallback(list.id());
             outcome = s.execute_indirect(list, (kind, stride, max), records, None);
             if kind != DISPATCH && outcome != crate::draw::IndirectOutcome::MaskedOut {
                 s.queried(list, outcome == crate::draw::IndirectOutcome::Ran);
@@ -7075,6 +7190,7 @@ extern "system" fn execute_indirect_gfx_buf(
             return;
         }
         with_state(this, |list, s| {
+            crate::host::frame_compiler::mark_pod_fallback(list.id());
             outcome = s.execute_indirect(list, (kind, stride, 1), records, None);
             if kind != DISPATCH && outcome != crate::draw::IndirectOutcome::MaskedOut {
                 s.queried(list, outcome == crate::draw::IndirectOutcome::Ran);
