@@ -10,10 +10,302 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
+use larp_hle::bench_ipc::{BenchShare, CamGlideMode};
 use larp_loader::LoadedImage;
-use zrox_link::{ModInput, layout::game::SUPPORTED};
+use zrox_link::{ModInput, layout::game::{SET_CAM_COORD, SET_CAM_ROT, SUPPORTED}};
+
+/// Verified build 1.0.2.1 call site invoking `camManager::PreUpdate` (`0x0073_7740`)
+/// once per game frame before every camera director updates.
+const CAM_PRE_UPDATE_CALL_RVA: usize = 0x0073_7734;
+const CAM_PRE_UPDATE_TARGET_RVA: usize = 0x0073_7740;
+const CAM_ROT_ORDER: u32 = 2;
+
+static CAM_GLIDE_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static CAM_GLIDE_STATE: Mutex<CamGlideRuntime> = Mutex::new(CamGlideRuntime::new());
+
+struct CamGlideRuntime {
+    last_seq: u32,
+    last_us: u64,
+    ground_z: f32,
+}
+
+impl CamGlideRuntime {
+    const fn new() -> Self {
+        Self { last_seq: 0, last_us: 0, ground_z: 0.0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CamGlideSnap {
+    seq: u32,
+    mode: CamGlideMode,
+    cam_handle: i32,
+    start_us: u64,
+    dur_us: u64,
+    start: [f32; 3],
+    delta: [f32; 3],
+    cam_dz: f32,
+    heading_deg: f32,
+    pitch_deg: f32,
+    orbit_radius: f32,
+}
+
+#[repr(C)]
+struct ScriptCmdCtx {
+    args: *mut u64,
+    result: *mut u64,
+    arg_count: u32,
+    result_count: u32,
+}
+
+#[inline]
+fn wrap_rad(rad: f64) -> f64 {
+    let mut r = rad % std::f64::consts::TAU;
+    if r <= -std::f64::consts::PI {
+        r += std::f64::consts::TAU;
+    } else if r > std::f64::consts::PI {
+        r -= std::f64::consts::TAU;
+    }
+    r
+}
+
+#[inline]
+fn deg_to_rad_wrapped(deg: f64) -> f64 {
+    wrap_rad(deg * (std::f64::consts::PI / 180.0))
+}
+
+#[inline]
+fn look_rotation(from: [f64; 3], to: [f64; 3]) -> [f64; 3] {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let dz = to[2] - from[2];
+    let flat = (dx * dx + dy * dy).sqrt();
+    let yaw = if flat > 1e-6 { wrap_rad((-dx).atan2(dy)) } else { 0.0 };
+    [dz.atan2(flat), 0.0, yaw]
+}
+
+fn eval_cam_glide(snap: &CamGlideSnap, now_us: u64, ground_z: f32) -> (Option<[f32; 3]>, [f32; 3]) {
+    let dur = snap.dur_us.max(1) as f64;
+    let elapsed = now_us.saturating_sub(snap.start_us) as f64;
+    let frac = (elapsed / dur).clamp(0.0, 1.0);
+    let [sx, sy, sz] = [snap.start[0] as f64, snap.start[1] as f64, snap.start[2] as f64];
+    let [dx, dy, dz] = [snap.delta[0] as f64, snap.delta[1] as f64, snap.delta[2] as f64];
+    let cam_dz = snap.cam_dz as f64;
+
+    match snap.mode {
+        CamGlideMode::Glide => {
+            let bx = sx + dx * frac;
+            let by = sy + dy * frac;
+            let bz = sz + cam_dz;
+            let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
+            let fwd_scale = 60.0 / len;
+            let look_drop = if cam_dz >= 10.0 {
+                (cam_dz * 0.55).max(7.5)
+            } else {
+                (cam_dz * 0.30).clamp(0.5, 3.0)
+            };
+            let aim = [bx + dx * fwd_scale, by + dy * fwd_scale, bz + dz * fwd_scale - look_drop];
+            let mut rot = look_rotation([bx, by, bz], aim);
+            let sway = (frac * std::f64::consts::TAU).sin() * 0.25;
+            rot[2] = wrap_rad(rot[2] + sway);
+            (Some([bx as f32, by as f32, bz as f32]), [rot[0] as f32, 0.0, rot[2] as f32])
+        }
+        CamGlideMode::StreetGlide => {
+            let bx = sx + dx * frac;
+            let by = sy + dy * frac;
+            let bz = ground_z as f64 + cam_dz;
+            let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
+            let look_drop = (cam_dz * 0.25).clamp(0.4, 2.2);
+            let aim = [bx + (dx / len) * 75.0, by + (dy / len) * 75.0, bz - look_drop];
+            let mut rot = look_rotation([bx, by, bz], aim);
+            let sway = (frac * std::f64::consts::TAU * 2.0).sin() * 0.14;
+            rot[2] = wrap_rad(rot[2] + sway);
+            (Some([bx as f32, by as f32, bz as f32]), [rot[0] as f32, 0.0, rot[2] as f32])
+        }
+        CamGlideMode::Orbit => {
+            let angle = deg_to_rad_wrapped(snap.heading_deg as f64) + std::f64::consts::PI + frac * std::f64::consts::TAU;
+            let r = snap.orbit_radius as f64;
+            let cx = sx + (-angle.sin()) * r;
+            let cy = sy + angle.cos() * r;
+            let cz = sz + cam_dz;
+            let rot = look_rotation([cx, cy, cz], [sx, sy, sz + 1.5]);
+            (Some([cx as f32, cy as f32, cz as f32]), [rot[0] as f32, 0.0, rot[2] as f32])
+        }
+        CamGlideMode::Pan360 => {
+            let yaw = deg_to_rad_wrapped(snap.heading_deg as f64 + frac * 360.0);
+            let pitch = deg_to_rad_wrapped(snap.pitch_deg as f64);
+            (None, [pitch as f32, 0.0, yaw as f32])
+        }
+        CamGlideMode::Off => (None, [0.0; 3]),
+    }
+}
+
+fn read_cam_glide_snapshot(share: &BenchShare) -> Option<CamGlideSnap> {
+    let g = &share.cam_glide;
+    let seq1 = g.seq.load(Ordering::Acquire);
+    if seq1 == 0 || (seq1 & 1) != 0 {
+        return None;
+    }
+    let mode = CamGlideMode::from_u32(g.mode.load(Ordering::Relaxed));
+    if mode == CamGlideMode::Off {
+        return None;
+    }
+    let snap = CamGlideSnap {
+        seq: seq1,
+        mode,
+        cam_handle: g.cam_handle.load(Ordering::Relaxed) as i32,
+        start_us: g.start_us.load(Ordering::Relaxed),
+        dur_us: g.dur_us.load(Ordering::Relaxed),
+        start: [
+            f32::from_bits(g.start_x_bits.load(Ordering::Relaxed)),
+            f32::from_bits(g.start_y_bits.load(Ordering::Relaxed)),
+            f32::from_bits(g.start_z_bits.load(Ordering::Relaxed)),
+        ],
+        delta: [
+            f32::from_bits(g.delta_x_bits.load(Ordering::Relaxed)),
+            f32::from_bits(g.delta_y_bits.load(Ordering::Relaxed)),
+            f32::from_bits(g.delta_z_bits.load(Ordering::Relaxed)),
+        ],
+        cam_dz: f32::from_bits(g.cam_dz_bits.load(Ordering::Relaxed)),
+        heading_deg: f32::from_bits(g.heading_deg_bits.load(Ordering::Relaxed)),
+        pitch_deg: f32::from_bits(g.pitch_deg_bits.load(Ordering::Relaxed)),
+        orbit_radius: f32::from_bits(g.orbit_radius_bits.load(Ordering::Relaxed)),
+    };
+    std::sync::atomic::fence(Ordering::Acquire);
+    let seq2 = g.seq.load(Ordering::Relaxed);
+    if seq1 != seq2 {
+        return None;
+    }
+    Some(snap)
+}
+
+#[inline]
+fn vec3_slots(v: [f32; 3]) -> [u64; 2] {
+    [
+        u64::from(v[0].to_bits()) | (u64::from(v[1].to_bits()) << 32),
+        u64::from(v[2].to_bits()),
+    ]
+}
+
+unsafe fn invoke_cmd(handler: usize, args: &mut [u64], arg_count: u32, result_count: u32) {
+    let mut result = [0u64; 8];
+    let mut ctx = ScriptCmdCtx {
+        args: args.as_mut_ptr(),
+        result: result.as_mut_ptr(),
+        arg_count,
+        result_count,
+    };
+    // SAFETY: `handler` is verified build-1.0.2.1 `SET_CAM_COORD` or `SET_CAM_ROT`.
+    let f: extern "C" fn(*mut ScriptCmdCtx) = unsafe { std::mem::transmute(handler) };
+    f(&mut ctx);
+}
+
+unsafe extern "C" fn cam_glide_pre_update(_regs: *mut larp_loader::callhook::Regs) {
+    let base = CAM_GLIDE_IMAGE_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: `BenchShare` is permanently mapped when `LARP_BENCH` installs this hook.
+    let share = unsafe { &*(larp_hle::bench_ipc::ADDRESS as *const BenchShare) };
+    share.cam_glide.hook_calls.fetch_add(1, Ordering::Relaxed);
+    let Some(snap) = read_cam_glide_snapshot(share) else {
+        return;
+    };
+    if snap.cam_handle < 0 {
+        return;
+    }
+    let now_us = larp_core::flight::qpc_to_us(
+        larp_core::flight::qpc_now(),
+        larp_core::flight::qpc_freq(),
+    );
+    let target_z = f32::from_bits(share.cam_glide.ground_target_z_bits.load(Ordering::Acquire));
+    let (ground_z, gap_us) = {
+        let mut st = CAM_GLIDE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let gap = if st.last_seq != snap.seq {
+            st.last_seq = snap.seq;
+            st.last_us = now_us;
+            st.ground_z = snap.start[2];
+            None
+        } else {
+            let dt_us = now_us.saturating_sub(st.last_us);
+            st.last_us = now_us;
+            if snap.mode == CamGlideMode::StreetGlide && target_z.is_finite() {
+                let dt_s = (dt_us as f64 * 1e-6).clamp(0.0, 1.0);
+                let alpha = (1.0 - (-dt_s / 0.40).exp()) as f32;
+                st.ground_z += (target_z - st.ground_z) * alpha;
+            }
+            Some(dt_us.min(u64::from(u32::MAX)) as u32)
+        };
+        (st.ground_z, gap)
+    };
+    if let Some(gap) = gap_us {
+        share.cam_glide.max_gap_us.fetch_max(gap, Ordering::Relaxed);
+    }
+    share.cam_glide.glide_updates.fetch_add(1, Ordering::Relaxed);
+
+    let (pos_opt, rot) = eval_cam_glide(&snap, now_us, ground_z);
+    let h = u64::from(snap.cam_handle as u32);
+    if let Some(pos) = pos_opt
+        && pos.iter().all(|v| v.is_finite())
+    {
+        let p = vec3_slots(pos);
+        let mut args = [h, p[0], p[1], 0];
+        // SAFETY: `SET_CAM_COORD(i32 cam, Vec3 pos, bool)` takes 4 slots, 0 results.
+        unsafe { invoke_cmd(base + SET_CAM_COORD.handler.rva as usize, &mut args, 4, 0) };
+    }
+    if rot.iter().all(|v| v.is_finite()) {
+        let r = vec3_slots(rot);
+        let mut args = [h, r[0], r[1], u64::from(CAM_ROT_ORDER), 0];
+        // SAFETY: `SET_CAM_ROT(i32 cam, Vec3 rot, i32 order, bool)` takes 5 slots, 1 result.
+        unsafe { invoke_cmd(base + SET_CAM_ROT.handler.rva as usize, &mut args, 5, 1) };
+    }
+}
+
+#[cfg(windows)]
+fn install_cam_glide_hook(base: usize) {
+    let coord_va = base + SET_CAM_COORD.handler.rva as usize;
+    let rot_va = base + SET_CAM_ROT.handler.rva as usize;
+    // SAFETY: mapped game image verified against `SUPPORTED` before this call.
+    let (coord_ok, rot_ok) = unsafe {
+        let c = std::slice::from_raw_parts(coord_va as *const u8, SET_CAM_COORD.handler.bytes.len());
+        let r = std::slice::from_raw_parts(rot_va as *const u8, SET_CAM_ROT.handler.bytes.len());
+        (c == SET_CAM_COORD.handler.bytes, r == SET_CAM_ROT.handler.bytes)
+    };
+    if !coord_ok || !rot_ok {
+        tracing::warn!(coord_ok, rot_ok, "zrox_load: SET_CAM_* prologue mismatch; keeping worker-thread glide fallback");
+        return;
+    }
+    CAM_GLIDE_IMAGE_BASE.store(base, Ordering::Release);
+    // SAFETY: mapped title code before title threads run; `redirect_call` checks exact target bytes.
+    match unsafe {
+        larp_loader::callhook::redirect_call(
+            base + CAM_PRE_UPDATE_CALL_RVA,
+            base + CAM_PRE_UPDATE_TARGET_RVA,
+            cam_glide_pre_update,
+        )
+    } {
+        Ok(()) => {
+            // SAFETY: `BenchShare` is mapped in `Mode::Bench` before `install_cam_glide_hook`.
+            let share = unsafe { &*(larp_hle::bench_ipc::ADDRESS as *const BenchShare) };
+            share.cam_glide.host_active.store(1, Ordering::Release);
+            tracing::info!(
+                site = format_args!("{:#x}", CAM_PRE_UPDATE_CALL_RVA),
+                "zrox_load: per-frame camera glide hook installed (1:1 frame-locked)"
+            );
+        }
+        Err(e) => {
+            CAM_GLIDE_IMAGE_BASE.store(0, Ordering::Release);
+            tracing::warn!(error = %e, "zrox_load: per-frame camera glide hook skipped; keeping fallback");
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn install_cam_glide_hook(_base: usize) {}
 
 /// ButterCreme-safe embedded `zrox.toml` for `LARP_ZROX=1` trainer mode:
 /// disables hotkeys that collide with ButterCreme (`F7` First Person,
@@ -372,6 +664,9 @@ pub fn install(
     }
 
     larp_loader::set_zrox_mode(mode_tag);
+    if matches!(mode, Mode::Bench { .. }) {
+        install_cam_glide_hook(image.base());
+    }
     tracing::info!(
         mode = mode_tag,
         dll = %dll_path.display(),
@@ -388,7 +683,49 @@ pub fn install(
 
 #[cfg(test)]
 mod tests {
-    use super::{SAFE_TRAINER_CONFIG, requested_from, trainer_allowed};
+    use super::{
+        CamGlideMode, CamGlideSnap, SAFE_TRAINER_CONFIG, eval_cam_glide, requested_from,
+        trainer_allowed,
+    };
+
+    #[test]
+    fn eval_cam_glide_interpolates_smoothly_across_modes() {
+        let mut snap = CamGlideSnap {
+            seq: 2,
+            mode: CamGlideMode::Glide,
+            cam_handle: 7,
+            start_us: 1_000_000,
+            dur_us: 10_000_000,
+            start: [0.0, 0.0, 10.0],
+            delta: [100.0, 0.0, 0.0],
+            cam_dz: 16.0,
+            heading_deg: 0.0,
+            pitch_deg: -5.0,
+            orbit_radius: 20.0,
+        };
+        let (p0, _) = eval_cam_glide(&snap, 1_000_000, 10.0);
+        let (p50, _) = eval_cam_glide(&snap, 6_000_000, 10.0);
+        let (p100, _) = eval_cam_glide(&snap, 15_000_000, 10.0);
+        assert_eq!(p0, Some([0.0, 0.0, 26.0]));
+        assert!((p50.unwrap()[0] - 50.0).abs() < 1e-3);
+        assert_eq!(p100, Some([100.0, 0.0, 26.0]));
+
+        snap.mode = CamGlideMode::StreetGlide;
+        let (ps, _) = eval_cam_glide(&snap, 3_500_000, 4.5);
+        assert!((ps.unwrap()[0] - 25.0).abs() < 1e-3);
+        assert!((ps.unwrap()[2] - 20.5).abs() < 1e-3);
+
+        snap.mode = CamGlideMode::Orbit;
+        let (po0, _) = eval_cam_glide(&snap, 1_000_000, 10.0);
+        let (po50, _) = eval_cam_glide(&snap, 6_000_000, 10.0);
+        assert!((po0.unwrap()[1] - (-20.0)).abs() < 1e-3);
+        assert!((po50.unwrap()[1] - 20.0).abs() < 1e-3);
+
+        snap.mode = CamGlideMode::Pan360;
+        let (pp, r25) = eval_cam_glide(&snap, 3_500_000, 10.0);
+        assert_eq!(pp, None);
+        assert!((r25[2] - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+    }
 
     #[test]
     fn safe_trainer_config_avoids_f11_profiler_collision() {

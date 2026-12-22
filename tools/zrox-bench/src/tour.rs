@@ -1,6 +1,7 @@
 // Z-ROX attribution (GPL-3.0-or-later, section 7(b)):
 // Built on the Z-ROX SDK by KLVS and Z-ROX. See `NOTICE-ZROX.md`.
 
+use crate::character::{self, PedSpec};
 use alloc::string::String;
 use alloc::vec::Vec;
 use zrox::Vec3;
@@ -40,6 +41,13 @@ pub struct ChaosSpec {
     pub radius_m: f32,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub struct LookSpec {
+    pub rel_angle_deg: f32,
+    pub dist_m: f32,
+    pub look_z: f32,
+}
+
 #[derive(Clone)]
 pub struct SceneSpec {
     pub id: String,
@@ -62,6 +70,8 @@ pub struct SceneSpec {
     pub cam_pitch_deg: f32,
     pub cam_mode: CamMode,
     pub chaos: Option<ChaosSpec>,
+    pub ped: Option<PedSpec>,
+    pub look: Option<LookSpec>,
 }
 
 fn parse_u32_hex_or_dec(s: &str) -> Option<u32> {
@@ -136,6 +146,53 @@ fn parse_chaos(s: &str) -> Option<ChaosSpec> {
     })
 }
 
+fn parse_u64_hex_or_dec(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u64>().ok()
+    }
+}
+
+fn parse_ped(s: &str) -> Option<PedSpec> {
+    let t = s.trim();
+    if t.len() < 4 || !t.as_bytes()[..4].eq_ignore_ascii_case(b"ped:") {
+        return None;
+    }
+    let rest = t[4..].trim();
+    let (model_str, outfit_str) = match rest.split_once(':') {
+        Some((m, o)) => (m.trim(), Some(o.trim())),
+        None => (rest, None),
+    };
+    let model_hash = if model_str.eq_ignore_ascii_case("lucia") {
+        character::MODEL_LUCIA
+    } else if model_str.eq_ignore_ascii_case("jason") {
+        character::MODEL_JASON
+    } else if model_str.eq_ignore_ascii_case("mandy") {
+        character::MODEL_MANDY
+    } else {
+        parse_u64_hex_or_dec(model_str)?
+    };
+    let outfit_hash = match outfit_str {
+        Some(o) if !o.is_empty() => Some(parse_u32_hex_or_dec(o)?),
+        _ => None,
+    };
+    Some(PedSpec { model_hash, outfit_hash })
+}
+
+fn parse_look(s: &str) -> Option<LookSpec> {
+    let t = s.trim();
+    if t.len() < 5 || !t.as_bytes()[..5].eq_ignore_ascii_case(b"look:") {
+        return None;
+    }
+    let mut it = t[5..].split(',');
+    let rel_angle_deg = parse_f32(it.next()?)?;
+    let dist_m = parse_f32(it.next()?).unwrap_or(2.2).clamp(0.8, 15.0);
+    let look_z = it.next().and_then(parse_f32).unwrap_or(1.35).clamp(-1.0, 4.0);
+    Some(LookSpec { rel_angle_deg, dist_m, look_z })
+}
+
 fn parse_pitch(s: &str) -> Option<f32> {
     let t = s.trim();
     if t.len() < 6 || !t.as_bytes()[..6].eq_ignore_ascii_case(b"pitch:") {
@@ -191,11 +248,25 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
         let cam_mode = parse_cam_mode(cols[15]);
         let mut chaos = None;
         let mut cam_pitch_deg = 0.0;
+        let mut ped = None;
+        let mut look = None;
         if let Some(extras) = cols.get(16..) {
             for col in extras {
                 if chaos.is_none() {
                     if let Some(c) = parse_chaos(col) {
                         chaos = Some(c);
+                        continue;
+                    }
+                }
+                if ped.is_none() {
+                    if let Some(p) = parse_ped(col) {
+                        ped = Some(p);
+                        continue;
+                    }
+                }
+                if look.is_none() {
+                    if let Some(l) = parse_look(col) {
+                        look = Some(l);
                         continue;
                     }
                 }
@@ -225,6 +296,8 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
             cam_pitch_deg,
             cam_mode,
             chaos,
+            ped,
+            look,
         });
     }
     scenes

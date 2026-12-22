@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+mod character;
 mod director;
 mod ipc;
 mod tour;
@@ -19,7 +20,7 @@ use director::Director;
 zrox::register!(|m: &mut zrox::Mod| {
     m.on_start(|g| {
         let mut dir = Director::new();
-        g.every(16, move |g| dir.step(g));
+        g.every(1, move |g| dir.step(g));
         Ok(())
     });
 });
