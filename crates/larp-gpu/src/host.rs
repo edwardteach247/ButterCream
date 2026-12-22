@@ -27733,7 +27733,7 @@ impl Host {
         }
         let _flight_submit = FlightSubmitGuard(larp_core::flight::note_submit_begin());
         let pre_start = PreStartGuard::enter();
-        let queue = if late { queue } else { crate::queues::GRAPHICS };
+        let mut queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
         #[cfg(feature = "diagnostics")]
@@ -27926,6 +27926,26 @@ impl Host {
         // ([`Host::graphics_send`], [`Host::graphics_lists`]). Compute
         // lists go behind the graphics queue's work they need, and no more
         // ([`Host::compute_lists`]).
+        // V7-E2 (`LARP_RG_ASYNC_OVERLAP=1`, default OFF): hoisted async-compute
+        // window planning executed strictly BEFORE queue selection, `title_ordered`,
+        // `compute_lists`/`graphics_lists`, and `send_groups`.
+        let async_routed_this_submit = if crate::barriers::graph::rg_async_overlap_on() {
+            let decision = self.plan_async_overlap_for_submit(
+                queue,
+                late,
+                own,
+                runs,
+                vb_batches.as_deref(),
+            );
+            if decision.route_submission_to_compute {
+                queue = crate::queues::COMPUTE;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let is_graphics = queue == crate::queues::GRAPHICS;
         if is_graphics {
             self.order(crate::queues::GRAPHICS, after[crate::queues::COMPUTE], crate::queues::WHY_TITLE);
@@ -28900,6 +28920,9 @@ impl Host {
         // flights they need. When the opposite queue has no flights above
         // `floor` (and `!own` so `Flight` retains `lists`/`card`), defer
         // `Touch::of` construction lazily into `FlightTouch::Later` (`larpcity/larp` #1447).
+        let compute_waited_before = async_routed_this_submit
+            .then(|| self.waited_val(crate::queues::COMPUTE));
+        let mut gfx_busy_for_async = false;
         let mut touch = if !need_touch {
             None
         } else if !own && !self.flies_above(crate::queues::other(queue), floor) {
@@ -28920,10 +28943,17 @@ impl Host {
             if queue == crate::queues::GRAPHICS {
                 self.graphics_lists(&t, floor);
             } else {
+                gfx_busy_for_async = true;
                 self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup, compute_sends_fence);
             }
             Some(FlightTouch::Ready(t))
         };
+        if let Some(before_wait) = compute_waited_before
+            && gfx_busy_for_async
+            && self.waited_val(crate::queues::COMPUTE) == before_wait
+        {
+            crate::barriers::graph::record_async_saved_wait();
+        }
         let staged_directories = self.stage_memory_directories(runs, this_submission);
         let has_rt_work = !rt_at.is_empty()
             || runs.iter().any(|r| {
@@ -43342,6 +43372,118 @@ impl Host {
                 }
             }
         });
+    }
+
+    /// Hoisted pre-queue-selection async-compute overlap planner (`LARP_RG_ASYNC_OVERLAP=1`).
+    /// Collects `HostList::entries`/`named` snapshots BEFORE acquiring `CROSS_LIST_STATE`
+    /// so lock ordering stays strictly leaf-level (never nested).
+    #[cold]
+    #[inline(never)]
+    fn plan_async_overlap_for_submit(
+        &self,
+        queue: usize,
+        late: bool,
+        own: bool,
+        runs: &[&HostList],
+        vb_batches: Option<&[Vec<crate::barriers::Batch>]>,
+    ) -> crate::barriers::graph::AsyncSubmitDecision {
+        use crate::barriers::graph::{
+            AsyncSubmitContext, AsyncSubmitRunMeta, PassAccess, PassAccessKind, PassKind,
+            RenderGraphDag, ResourceDep, build_dag_from_batches, infer_pass_kind_from_sync,
+            is_readonly_texture_layout, plan_submission_async_overlap,
+            with_cross_list_span_lookup,
+        };
+        let has_virtual_barriers = vb_batches.is_some_and(|b| b.iter().any(|g| !g.is_empty()));
+        let ctx = AsyncSubmitContext {
+            late,
+            own,
+            is_graphics: queue == crate::queues::GRAPHICS,
+            one_queue: crate::queues::for_kind(2) == crate::queues::GRAPHICS,
+            compute_queue_enabled: crate::queues::compute_queue(),
+            has_virtual_barriers,
+        };
+        let run_meta: Vec<AsyncSubmitRunMeta> = runs
+            .iter()
+            .map(|r| AsyncSubmitRunMeta {
+                is_compute_list: r.is_compute_list(),
+                has_rt_boundary: r.has_rt_boundary.load(Ordering::Relaxed),
+                has_queue_job: r.has_queue_job.load(Ordering::Relaxed),
+                has_backs: r.has_any_backs(),
+                has_discard: false,
+                has_gpu_commands: r.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS,
+                is_barrier_only: r.is_barrier_only(),
+            })
+            .collect();
+        let frame = crate::frame::current();
+        if has_virtual_barriers && let Some(batches) = vb_batches {
+            let dag = with_cross_list_span_lookup(frame, |span_of| {
+                build_dag_from_batches(batches, span_of)
+            });
+            return plan_submission_async_overlap(ctx, &dag, &run_meta, 2);
+        }
+        // Snapshot per-list texture accesses without holding `HostList` locks across
+        // `CROSS_LIST_STATE` so lock order stays strictly acyclic.
+        struct RunSnap {
+            sync_after: u32,
+            has_discard: bool,
+            textures: Vec<(*mut core::ffi::c_void, [u32; 6], bool, bool)>,
+        }
+        let mut snaps: Vec<RunSnap> = Vec::with_capacity(runs.len());
+        let mut run_meta = run_meta;
+        for (idx, r) in runs.iter().enumerate() {
+            let mut sync_after = 0u32;
+            let mut has_discard = false;
+            let mut textures = Vec::new();
+            if r.has_entries.load(Ordering::Relaxed) {
+                let entries = r.entries.lock();
+                for (held, sub, layout, s_after) in entries.iter() {
+                    let raw = held.texture.as_raw();
+                    sync_after |= *s_after;
+                    let discard = *layout == crate::barriers::LAYOUT_UNDEFINED;
+                    has_discard |= discard;
+                    let readonly = !discard && is_readonly_texture_layout(*layout);
+                    textures.push((raw, *sub, readonly, discard));
+                }
+            }
+            if r.has_named.load(Ordering::Relaxed) {
+                let named = r.named.lock();
+                for entry in named.values() {
+                    let raw = entry._copy.texture.as_raw();
+                    textures.push((raw, crate::barriers::WHOLE, !entry.write, false));
+                }
+            }
+            run_meta[idx].has_discard = has_discard;
+            snaps.push(RunSnap { sync_after, has_discard, textures });
+        }
+        let dag = with_cross_list_span_lookup(frame, |span_of| {
+            let mut dag = RenderGraphDag::default();
+            let mut accs = Vec::new();
+            for snap in &snaps {
+                accs.clear();
+                for &(raw, sub, readonly, discard) in &snap.textures {
+                    let span = span_of(raw);
+                    let kind = if discard {
+                        PassAccessKind::DiscardWrite
+                    } else if readonly {
+                        PassAccessKind::Read
+                    } else {
+                        PassAccessKind::Write
+                    };
+                    accs.push(PassAccess {
+                        dep: ResourceDep::texture(raw as usize, sub, span),
+                        kind,
+                    });
+                }
+                let kind = if snap.has_discard && snap.sync_after == 0 {
+                    PassKind::BarrierPass
+                } else {
+                    infer_pass_kind_from_sync(snap.sync_after)
+                };
+                dag.add_pass(kind, &accs);
+            }
+            dag
+        });
+        plan_submission_async_overlap(ctx, &dag, &run_meta, 2)
     }
 
     #[inline(never)]

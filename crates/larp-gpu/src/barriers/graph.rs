@@ -233,7 +233,18 @@ pub(super) const C_RG_CROSS_LIST_NARROWED: usize = 14;
 pub(super) const C_RG_ASYNC_WINDOWS: usize = 15;
 pub(super) const C_RG_ASYNC_PASSES: usize = 16;
 pub(super) const C_RG_SUBCHSW_SAVED: usize = 17;
-const COUNTERS: usize = 18;
+pub(super) const C_RG_ASYNC_PLANNED_WINDOWS: usize = 18;
+pub(super) const C_RG_ASYNC_ROUTED: usize = 19;
+pub(super) const C_RG_ASYNC_SAVED_WAITS: usize = 20;
+pub(super) const C_RG_ASYNC_FB_DIRECT_LIST: usize = 21;
+pub(super) const C_RG_ASYNC_FB_ONE_QUEUE: usize = 22;
+pub(super) const C_RG_ASYNC_FB_NO_COMPUTE_Q: usize = 23;
+pub(super) const C_RG_ASYNC_FB_OWN_OR_SYNC: usize = 24;
+pub(super) const C_RG_ASYNC_FB_CONFLICT: usize = 25;
+pub(super) const C_RG_ASYNC_FB_FENCE_AMORT: usize = 26;
+pub(super) const C_RG_ASYNC_FB_RT_OR_JOB: usize = 27;
+pub(super) const C_RG_ASYNC_FB_EMPTY_DAG: usize = 28;
+const COUNTERS: usize = 29;
 
 static C: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -271,10 +282,32 @@ impl OptStats {
 
 /// Periodic 30 s summary invoked from `loom::second`.
 pub(super) fn report(frames: f64) {
+    let f = frames.max(1.0);
+    let async_on = rg_async_overlap_on();
     if !on() {
+        if async_on {
+            let mut avals = [0.0f64; 11];
+            let mut asum = 0.0f64;
+            for (dst, idx) in avals.iter_mut().zip(C_RG_ASYNC_PLANNED_WINDOWS..=C_RG_ASYNC_FB_EMPTY_DAG) {
+                let v = C[idx].swap(0, Relaxed) as f64 / f;
+                *dst = v;
+                asum += v;
+            }
+            if asum > 0.0 {
+                tracing::info!(
+                    planned_windows = format_args!("{:.1}", avals[0]),
+                    routed_async = format_args!("{:.1}", avals[1]),
+                    saved_waits = format_args!("{:.1}", avals[2]),
+                    fallback_reasons = format_args!(
+                        "direct_list_type={:.1},one_queue={:.1},no_compute_q={:.1},own_or_sync={:.1},conflict={:.1},fence_amort={:.1},rt_or_job={:.1},empty_dag={:.1}",
+                        avals[3], avals[4], avals[5], avals[6], avals[7], avals[8], avals[9], avals[10]
+                    ),
+                    "barriers: LARP_RG_ASYNC_OVERLAP per frame over the last 30 s"
+                );
+            }
+        }
         return;
     }
-    let f = frames.max(1.0);
     let mut vals = [0.0f64; COUNTERS];
     let mut total = 0.0f64;
     for i in 0..COUNTERS {
@@ -284,6 +317,25 @@ pub(super) fn report(frames: f64) {
     }
     if total == 0.0 {
         return;
+    }
+    if async_on || vals[C_RG_ASYNC_PLANNED_WINDOWS..=C_RG_ASYNC_FB_EMPTY_DAG].iter().any(|&v| v > 0.0) {
+        tracing::info!(
+            planned_windows = format_args!("{:.1}", vals[C_RG_ASYNC_PLANNED_WINDOWS]),
+            routed_async = format_args!("{:.1}", vals[C_RG_ASYNC_ROUTED]),
+            saved_waits = format_args!("{:.1}", vals[C_RG_ASYNC_SAVED_WAITS]),
+            fallback_reasons = format_args!(
+                "direct_list_type={:.1},one_queue={:.1},no_compute_q={:.1},own_or_sync={:.1},conflict={:.1},fence_amort={:.1},rt_or_job={:.1},empty_dag={:.1}",
+                vals[C_RG_ASYNC_FB_DIRECT_LIST],
+                vals[C_RG_ASYNC_FB_ONE_QUEUE],
+                vals[C_RG_ASYNC_FB_NO_COMPUTE_Q],
+                vals[C_RG_ASYNC_FB_OWN_OR_SYNC],
+                vals[C_RG_ASYNC_FB_CONFLICT],
+                vals[C_RG_ASYNC_FB_FENCE_AMORT],
+                vals[C_RG_ASYNC_FB_RT_OR_JOB],
+                vals[C_RG_ASYNC_FB_EMPTY_DAG]
+            ),
+            "barriers: LARP_RG_ASYNC_OVERLAP per frame over the last 30 s"
+        );
     }
     tracing::info!(
         globals_merged = format_args!("{:.1}", vals[C_GLOBALS_MERGED]),
@@ -2213,7 +2265,6 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
         let frame = crate::frame::current();
         let (hoisted, blocked, cross_narrowed) = {
             let cross_on = rg_cross_list_on();
-            let async_on = rg_async_overlap_on();
             let epoch = CROSS_LIST_EPOCH.load(Acquire);
             let mut guard = CROSS_LIST_STATE.lock().unwrap_or_else(|e| e.into_inner());
             let xstate = guard.get_or_insert_with(CrossListResourceState::default);
@@ -2241,10 +2292,6 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
             } else {
                 (0, 0)
             };
-            if async_on {
-                populate_dag_from_batches(rs, |raw| xstate.span_of(frame, raw));
-                let _ = evaluate_async_compute_window(&rs.dag, 2);
-            }
             (h, b, narrow_sum)
         };
         for m in &rs.merged[..rs.merged_len] {
@@ -3527,18 +3574,9 @@ impl RenderGraphDag {
 
 // ---- Dependency-Driven Async Compute Overlap & Pass Clustering (V7-E2) -----
 
-/// Infers a conservative [`PassKind`] from a barrier batch's consumer sync bits.
-fn infer_batch_pass_kind(batch: &OwnedBatch) -> PassKind {
-    let mut sync_after = 0u32;
-    for g in &batch.globals {
-        sync_after |= g.sync[1];
-    }
-    for b in &batch.buffers {
-        sync_after |= b.sync[1];
-    }
-    for t in &batch.textures {
-        sync_after |= t.sync[1];
-    }
+/// Infers a conservative [`PassKind`] from consumer sync bits (`sync_after`).
+#[inline]
+pub(crate) fn infer_pass_kind_from_sync(sync_after: u32) -> PassKind {
     if (sync_after & (SYNC_BUILD_RTAS | SYNC_COPY_RTAS)) != 0
         && (sync_after & SPLIT_GFX_ONLY_AFTER) == 0
     {
@@ -3558,48 +3596,353 @@ fn infer_batch_pass_kind(batch: &OwnedBatch) -> PassKind {
     }
 }
 
-/// Populates `scratch.dag` with live production pass nodes and dependencies from
-/// `scratch.merged[..scratch.merged_len]` so [`evaluate_async_compute_window`] inspects
-/// real recorded barrier batches when `LARP_RG_ASYNC_OVERLAP=1`.
-fn populate_dag_from_batches(
-    scratch: &mut RecordBatchesScratch,
-    span_of: impl Fn(*mut core::ffi::c_void) -> Span,
-) {
-    let n = scratch.merged_len;
-    let batches = &scratch.merged[..n];
-    let dag = &mut scratch.dag;
-    let accs = &mut scratch.accs;
-    dag.clear();
-    for batch in batches {
-        accs.clear();
-        for b in &batch.buffers {
-            if let Some(span) = span_of(b.resource) {
+/// Conservative read-only layout predicate used when hoisting `HostList::entries`
+/// into a pre-submit [`RenderGraphDag`]. Any ambiguous/write/common/undefined layout
+/// returns `false` (treated as `Write`).
+#[inline]
+pub(crate) const fn is_readonly_texture_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_SHADER_RESOURCE
+            | LAYOUT_DIRECT_SHADER_RESOURCE
+            | LAYOUT_COMPUTE_SHADER_RESOURCE
+            | LAYOUT_DEPTH_STENCIL_READ
+            | LAYOUT_COPY_SOURCE
+            | LAYOUT_DIRECT_COPY_SOURCE
+            | LAYOUT_COMPUTE_COPY_SOURCE
+            | LAYOUT_RESOLVE_SOURCE
+            | LAYOUT_SHADING_RATE_SOURCE
+            | LAYOUT_GENERIC_READ
+            | LAYOUT_DIRECT_GENERIC_READ
+            | LAYOUT_COMPUTE_GENERIC_READ
+    )
+}
+
+/// Infers a conservative [`PassKind`] from a barrier batch's consumer sync bits.
+fn infer_batch_pass_kind(batch: &Batch) -> PassKind {
+    let mut sync_after = 0u32;
+    for g in &batch.globals {
+        sync_after |= g.sync[1];
+    }
+    for b in &batch.buffers {
+        sync_after |= b.sync[1];
+    }
+    for t in &batch.textures {
+        sync_after |= t.sync[1];
+    }
+    infer_pass_kind_from_sync(sync_after)
+}
+
+/// Runs `f` with a read-only backing-span lookup closure backed by
+/// [`CROSS_LIST_STATE`] (preferring live `discard_zero::pooled_span_from_raw`).
+/// Callers must NOT acquire `HostList::entries` or `HostList::named` inside `f`.
+pub(crate) fn with_cross_list_span_lookup<R>(
+    frame: u64,
+    f: impl FnOnce(&dyn Fn(*mut core::ffi::c_void) -> Span) -> R,
+) -> R {
+    let mut guard = CROSS_LIST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let xstate = guard.get_or_insert_with(CrossListResourceState::default);
+    let lookup = |raw: *mut core::ffi::c_void| xstate.span_of(frame, raw);
+    f(&lookup)
+}
+
+/// Builds a submission-level [`RenderGraphDag`] from pre-resolved virtual barrier
+/// batches (hoisted out of `record_batches` so planning runs before queue selection).
+pub(crate) fn build_dag_from_batches(
+    batch_groups: &[Vec<Batch>],
+    span_of: &dyn Fn(*mut core::ffi::c_void) -> Span,
+) -> RenderGraphDag {
+    let mut dag = RenderGraphDag::default();
+    let mut accs = Vec::new();
+    for group in batch_groups {
+        for batch in group {
+            accs.clear();
+            for b in &batch.buffers {
+                if let Some(span) = span_of(b.resource) {
+                    accs.push(PassAccess {
+                        dep: ResourceDep::buffer(b.resource as usize, b.offset, b.size, Some(span)),
+                        kind: if is_buffer_readonly_access(b.access[1]) {
+                            PassAccessKind::Read
+                        } else {
+                            PassAccessKind::Write
+                        },
+                    });
+                }
+            }
+            for t in &batch.textures {
+                let span = span_of(t.resource);
+                let kind = if t.discards_contents() || t.flags != 0 {
+                    PassAccessKind::DiscardWrite
+                } else if is_tex_readonly_access(t.access[1]) {
+                    PassAccessKind::Read
+                } else {
+                    PassAccessKind::Write
+                };
                 accs.push(PassAccess {
-                    dep: ResourceDep::buffer(b.resource as usize, b.offset, b.size, Some(span)),
-                    kind: if is_buffer_readonly_access(b.access[1]) {
-                        PassAccessKind::Read
-                    } else {
-                        PassAccessKind::Write
-                    },
+                    dep: ResourceDep::texture(t.resource as usize, t.sub, span),
+                    kind,
                 });
             }
+            dag.add_pass(infer_batch_pass_kind(batch), &accs);
         }
-        for t in &batch.textures {
-            let span = span_of(t.resource);
-            let kind = if t.discards_contents() || t.flags != 0 {
-                PassAccessKind::DiscardWrite
-            } else if is_tex_readonly_access(t.access[1]) {
-                PassAccessKind::Read
-            } else {
-                PassAccessKind::Write
-            };
-            accs.push(PassAccess {
-                dep: ResourceDep::texture(t.resource as usize, t.sub, span),
-                kind,
-            });
-        }
-        dag.add_pass(infer_batch_pass_kind(batch), accs);
     }
+    dag
+}
+
+/// Reason a candidate async-compute window fell back conservatively to its original queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AsyncFallbackReason {
+    /// Command list is recorded as `D3D12_COMMAND_LIST_TYPE_DIRECT` (cannot legally
+    /// execute on `D3D12_COMMAND_LIST_TYPE_COMPUTE` without recording-time splitting).
+    DirectListType,
+    /// `LARP_ONE_QUEUE=1` explicitly disables the second host queue.
+    OneQueue,
+    /// Hardware `COMPUTE` queue is disabled (`LARP_COMPUTE_QUEUE=direct` / fallback).
+    NoComputeQueue,
+    /// Synchronous submission or `present_copy` (`own`).
+    OwnOrSync,
+    /// RAW/WAW/WAR, alias, discard, or unknown-span conflict blocked async eligibility.
+    Conflict,
+    /// Independent compute run was shorter than `min_independent_passes`.
+    FenceAmortization,
+    /// Window contains RT boundary, queue job, or readback/copyback work.
+    RtOrJob,
+    /// Submission exposed no barrier/pass DAG entries to classify.
+    EmptyDag,
+}
+
+impl AsyncFallbackReason {
+    #[inline]
+    const fn counter_idx(self) -> usize {
+        match self {
+            Self::DirectListType => C_RG_ASYNC_FB_DIRECT_LIST,
+            Self::OneQueue => C_RG_ASYNC_FB_ONE_QUEUE,
+            Self::NoComputeQueue => C_RG_ASYNC_FB_NO_COMPUTE_Q,
+            Self::OwnOrSync => C_RG_ASYNC_FB_OWN_OR_SYNC,
+            Self::Conflict => C_RG_ASYNC_FB_CONFLICT,
+            Self::FenceAmortization => C_RG_ASYNC_FB_FENCE_AMORT,
+            Self::RtOrJob => C_RG_ASYNC_FB_RT_OR_JOB,
+            Self::EmptyDag => C_RG_ASYNC_FB_EMPTY_DAG,
+        }
+    }
+}
+
+/// Pre-queue-selection submission context passed into [`plan_submission_async_overlap`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AsyncSubmitContext {
+    pub(crate) late: bool,
+    pub(crate) own: bool,
+    pub(crate) is_graphics: bool,
+    pub(crate) one_queue: bool,
+    pub(crate) compute_queue_enabled: bool,
+    pub(crate) has_virtual_barriers: bool,
+}
+
+/// Per-`HostList` safety metadata inspected before routing a submission onto `COMPUTE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AsyncSubmitRunMeta {
+    pub(crate) is_compute_list: bool,
+    pub(crate) has_rt_boundary: bool,
+    pub(crate) has_queue_job: bool,
+    pub(crate) has_backs: bool,
+    pub(crate) has_discard: bool,
+    pub(crate) has_gpu_commands: bool,
+    pub(crate) is_barrier_only: bool,
+}
+
+/// Hoisted pre-queue-selection async-compute overlap decision (`LARP_RG_ASYNC_OVERLAP=1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AsyncSubmitDecision {
+    pub(crate) plan: Option<AsyncOverlapPlan>,
+    pub(crate) planned_windows: usize,
+    pub(crate) routed_async: usize,
+    pub(crate) saved_waits: usize,
+    pub(crate) route_submission_to_compute: bool,
+    pub(crate) fallback_reasons: Vec<AsyncFallbackReason>,
+}
+
+/// Records one cross-queue wait genuinely avoided by a `LARP_RG_ASYNC_OVERLAP=1` route.
+#[inline]
+pub(crate) fn record_async_saved_wait() {
+    count(C_RG_ASYNC_SAVED_WAITS, 1);
+}
+
+#[cold]
+#[inline(never)]
+fn log_async_first_decision(ctx: AsyncSubmitContext, decision: &AsyncSubmitDecision) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            late = ctx.late,
+            own = ctx.own,
+            is_graphics = ctx.is_graphics,
+            one_queue = ctx.one_queue,
+            compute_queue_enabled = ctx.compute_queue_enabled,
+            has_virtual_barriers = ctx.has_virtual_barriers,
+            planned_windows = decision.planned_windows,
+            routed_async = decision.routed_async,
+            route_submission_to_compute = decision.route_submission_to_compute,
+            fallback_reasons = ?decision.fallback_reasons,
+            "barriers: LARP_RG_ASYNC_OVERLAP hoisted pre-submit planner active"
+        );
+    }
+}
+
+/// Core pure planner invoked by [`plan_submission_async_overlap`] unit tests,
+/// enforcing D3D12 command-list type safety and strict RAW/WAW/WAR fallbacks.
+#[cfg(test)]
+pub(crate) fn plan_submission_async_overlap_with(
+    ctx: AsyncSubmitContext,
+    dag: &RenderGraphDag,
+    run_meta: &[AsyncSubmitRunMeta],
+    min_independent_passes: usize,
+    record_counters: bool,
+) -> AsyncSubmitDecision {
+    plan_submission_async_overlap_inner(
+        ctx,
+        dag,
+        run_meta,
+        min_independent_passes,
+        record_counters,
+        |d, min_run| {
+            let mut p = classify_async_compute_batches(d, min_run);
+            p.subchsw_saved = cluster_passes(d).subchsw_saved;
+            Some(p)
+        },
+    )
+}
+
+fn plan_submission_async_overlap_inner(
+    ctx: AsyncSubmitContext,
+    dag: &RenderGraphDag,
+    run_meta: &[AsyncSubmitRunMeta],
+    min_independent_passes: usize,
+    record_counters: bool,
+    eval: impl FnOnce(&RenderGraphDag, usize) -> Option<AsyncOverlapPlan>,
+) -> AsyncSubmitDecision {
+    let mut decision = AsyncSubmitDecision::default();
+    let push_fb = |d: &mut AsyncSubmitDecision, reason: AsyncFallbackReason| {
+        d.fallback_reasons.push(reason);
+        if record_counters {
+            count(reason.counter_idx(), 1);
+        }
+    };
+
+    if !ctx.late || ctx.own {
+        push_fb(&mut decision, AsyncFallbackReason::OwnOrSync);
+        return decision;
+    }
+    if ctx.one_queue {
+        push_fb(&mut decision, AsyncFallbackReason::OneQueue);
+        return decision;
+    }
+    if !ctx.compute_queue_enabled {
+        push_fb(&mut decision, AsyncFallbackReason::NoComputeQueue);
+        return decision;
+    }
+    if dag.passes.is_empty() {
+        push_fb(&mut decision, AsyncFallbackReason::EmptyDag);
+        return decision;
+    }
+
+    let Some(plan) = eval(dag, min_independent_passes) else {
+        push_fb(&mut decision, AsyncFallbackReason::EmptyDag);
+        return decision;
+    };
+
+    if plan.windows.is_empty() {
+        let has_conflict = plan.verdicts.iter().any(|&v| v == AsyncPassVerdict::BlockedConflict);
+        let has_amort = plan
+            .verdicts
+            .iter()
+            .any(|&v| v == AsyncPassVerdict::BlockedFenceAmortization);
+        if has_conflict {
+            push_fb(&mut decision, AsyncFallbackReason::Conflict);
+        } else if has_amort {
+            push_fb(&mut decision, AsyncFallbackReason::FenceAmortization);
+        } else {
+            push_fb(&mut decision, AsyncFallbackReason::EmptyDag);
+        }
+        decision.plan = Some(plan);
+        return decision;
+    }
+
+    decision.planned_windows = plan.windows.len();
+    if record_counters {
+        count(C_RG_ASYNC_PLANNED_WINDOWS, decision.planned_windows as u64);
+    }
+
+    let dag_matches_runs = !ctx.has_virtual_barriers && dag.passes.len() == run_meta.len();
+    if !dag_matches_runs {
+        for _ in &plan.windows {
+            push_fb(&mut decision, AsyncFallbackReason::DirectListType);
+        }
+        decision.plan = Some(plan);
+        return decision;
+    }
+
+    let mut full_eligible = false;
+    let mut routed_any = false;
+    for w in &plan.windows {
+        let slice = &run_meta[w.first_pass..=w.last_pass];
+        if slice.iter().any(|m| !m.is_compute_list) {
+            push_fb(&mut decision, AsyncFallbackReason::DirectListType);
+            continue;
+        }
+        if slice
+            .iter()
+            .any(|m| m.has_rt_boundary || m.has_queue_job || m.has_backs || m.has_discard)
+        {
+            push_fb(&mut decision, AsyncFallbackReason::RtOrJob);
+            continue;
+        }
+        if !ctx.is_graphics {
+            // Already routed to `COMPUTE` by `queues::for_kind`; do not double-count `routed_async`.
+            continue;
+        }
+        let covers_whole_submit =
+            plan.windows.len() == 1 && w.first_pass == 0 && w.last_pass + 1 == run_meta.len();
+        if covers_whole_submit {
+            full_eligible = true;
+            routed_any = true;
+        } else {
+            // Partial window inside a `GRAPHICS` submission requires recording-time
+            // list splitting (`list.rs` / `draw.rs`) to avoid breaking intra-submit order.
+            push_fb(&mut decision, AsyncFallbackReason::DirectListType);
+        }
+    }
+    if full_eligible && routed_any {
+        decision.route_submission_to_compute = true;
+        decision.routed_async = 1;
+        if record_counters {
+            count(C_RG_ASYNC_ROUTED, 1);
+        }
+    }
+    decision.plan = Some(plan);
+    decision
+}
+
+/// Live entry point hoisted into `Host::submit` (strictly before queue ordering
+/// and `send_groups`, gated behind `LARP_RG_ASYNC_OVERLAP=1`, default OFF `=0`).
+pub(crate) fn plan_submission_async_overlap(
+    ctx: AsyncSubmitContext,
+    dag: &RenderGraphDag,
+    run_meta: &[AsyncSubmitRunMeta],
+    min_independent_passes: usize,
+) -> AsyncSubmitDecision {
+    if !rg_async_overlap_on() {
+        return AsyncSubmitDecision::default();
+    }
+    let decision = plan_submission_async_overlap_inner(
+        ctx,
+        dag,
+        run_meta,
+        min_independent_passes,
+        true,
+        evaluate_async_compute_window,
+    );
+    log_async_first_decision(ctx, &decision);
+    decision
 }
 
 /// Per-pass eligibility classification produced by [`classify_async_compute_batches`].
@@ -5828,5 +6171,209 @@ mod tests {
         assert_eq!(cp.subchsw_after, 1);
         assert_eq!(cp.subchsw_saved, 2);
         assert_eq!(cp.clusters.len(), 2);
+    }
+
+    #[test]
+    fn hoisted_async_submit_planner_enforces_list_type_and_hazard_fallbacks() {
+        use super::super::discard_zero::committed_span;
+
+        let dep_a = ResourceDep::texture(0xA100, WHOLE, committed_span(0xA100, 1, 1, WHOLE));
+        let dep_b = ResourceDep::texture(0xA200, WHOLE, committed_span(0xA200, 1, 1, WHOLE));
+        let dep_g = ResourceDep::texture(0xA300, WHOLE, committed_span(0xA300, 1, 1, WHOLE));
+
+        let mut dag = RenderGraphDag::default();
+        dag.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        dag.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_b, kind: PassAccessKind::Write }]);
+
+        let base_ctx = AsyncSubmitContext {
+            late: true,
+            own: false,
+            is_graphics: true,
+            one_queue: false,
+            compute_queue_enabled: true,
+            has_virtual_barriers: false,
+        };
+        let compute_meta = AsyncSubmitRunMeta {
+            is_compute_list: true,
+            has_rt_boundary: false,
+            has_queue_job: false,
+            has_backs: false,
+            has_discard: false,
+            has_gpu_commands: true,
+            is_barrier_only: false,
+        };
+        let direct_meta = AsyncSubmitRunMeta { is_compute_list: false, ..compute_meta };
+
+        // 1. All COMPUTE-typed independent window covering the whole submit -> routed safely.
+        let ok = plan_submission_async_overlap_with(
+            base_ctx,
+            &dag,
+            &[compute_meta, compute_meta],
+            2,
+            false,
+        );
+        assert!(ok.route_submission_to_compute);
+        assert_eq!(ok.planned_windows, 1);
+        assert_eq!(ok.routed_async, 1);
+        assert!(ok.fallback_reasons.is_empty());
+
+        // 2. Any DIRECT-typed command list -> conservative DirectListType fallback (never illegal execute).
+        let fb_direct = plan_submission_async_overlap_with(
+            base_ctx,
+            &dag,
+            &[direct_meta, compute_meta],
+            2,
+            false,
+        );
+        assert!(!fb_direct.route_submission_to_compute);
+        assert_eq!(fb_direct.planned_windows, 1);
+        assert_eq!(fb_direct.routed_async, 0);
+        assert_eq!(fb_direct.fallback_reasons, vec![AsyncFallbackReason::DirectListType]);
+
+        // 3. Virtual-barrier DAG (no 1:1 list mapping) -> conservative DirectListType fallback.
+        let fb_vb = plan_submission_async_overlap_with(
+            AsyncSubmitContext { has_virtual_barriers: true, ..base_ctx },
+            &dag,
+            &[compute_meta, compute_meta],
+            2,
+            false,
+        );
+        assert!(!fb_vb.route_submission_to_compute);
+        assert_eq!(fb_vb.fallback_reasons, vec![AsyncFallbackReason::DirectListType]);
+
+        // 4. RT boundary / queue job / readback / discard -> conservative RtOrJob fallback.
+        let fb_rt = plan_submission_async_overlap_with(
+            base_ctx,
+            &dag,
+            &[AsyncSubmitRunMeta { has_rt_boundary: true, ..compute_meta }, compute_meta],
+            2,
+            false,
+        );
+        assert!(!fb_rt.route_submission_to_compute);
+        assert_eq!(fb_rt.fallback_reasons, vec![AsyncFallbackReason::RtOrJob]);
+
+        // 5. One-queue, disabled compute queue, and sync/own submits always fall back cleanly.
+        assert_eq!(
+            plan_submission_async_overlap_with(
+                AsyncSubmitContext { one_queue: true, ..base_ctx },
+                &dag,
+                &[compute_meta, compute_meta],
+                2,
+                false,
+            )
+            .fallback_reasons,
+            vec![AsyncFallbackReason::OneQueue]
+        );
+        assert_eq!(
+            plan_submission_async_overlap_with(
+                AsyncSubmitContext { compute_queue_enabled: false, ..base_ctx },
+                &dag,
+                &[compute_meta, compute_meta],
+                2,
+                false,
+            )
+            .fallback_reasons,
+            vec![AsyncFallbackReason::NoComputeQueue]
+        );
+        assert_eq!(
+            plan_submission_async_overlap_with(
+                AsyncSubmitContext { late: false, ..base_ctx },
+                &dag,
+                &[compute_meta, compute_meta],
+                2,
+                false,
+            )
+            .fallback_reasons,
+            vec![AsyncFallbackReason::OwnOrSync]
+        );
+
+        // 6. RAW/WAW/WAR conflict blocks async window with Conflict fallback.
+        let mut dag_conflict = RenderGraphDag::default();
+        dag_conflict.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_g, kind: PassAccessKind::Write }]);
+        dag_conflict.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_g, kind: PassAccessKind::Read }]);
+        dag_conflict.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        let fb_conflict = plan_submission_async_overlap_with(
+            base_ctx,
+            &dag_conflict,
+            &[direct_meta, compute_meta, compute_meta],
+            2,
+            false,
+        );
+        assert!(!fb_conflict.route_submission_to_compute);
+        assert_eq!(fb_conflict.planned_windows, 0);
+        assert_eq!(fb_conflict.fallback_reasons, vec![AsyncFallbackReason::Conflict]);
+
+        // 7. Single isolated independent compute pass hits FenceAmortization fallback.
+        let mut dag_short = RenderGraphDag::default();
+        dag_short.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        let fb_short = plan_submission_async_overlap_with(
+            base_ctx,
+            &dag_short,
+            &[compute_meta],
+            2,
+            false,
+        );
+        assert!(!fb_short.route_submission_to_compute);
+        assert_eq!(fb_short.fallback_reasons, vec![AsyncFallbackReason::FenceAmortization]);
+
+        // 8. Already on COMPUTE queue: does not inflate routed_async or emit spurious fallback.
+        let already_cmp = plan_submission_async_overlap_with(
+            AsyncSubmitContext { is_graphics: false, ..base_ctx },
+            &dag,
+            &[compute_meta, compute_meta],
+            2,
+            false,
+        );
+        assert!(!already_cmp.route_submission_to_compute);
+        assert_eq!(already_cmp.planned_windows, 1);
+        assert_eq!(already_cmp.routed_async, 0);
+        assert!(already_cmp.fallback_reasons.is_empty());
+
+        // 9. Partial window inside a multi-list GRAPHICS submission falls back conservatively.
+        let mut dag_partial = RenderGraphDag::default();
+        dag_partial.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_g, kind: PassAccessKind::Write }]);
+        dag_partial.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        dag_partial.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_b, kind: PassAccessKind::Write }]);
+        let fb_partial = plan_submission_async_overlap_with(
+            base_ctx,
+            &dag_partial,
+            &[direct_meta, compute_meta, compute_meta],
+            2,
+            false,
+        );
+        assert!(!fb_partial.route_submission_to_compute);
+        assert_eq!(fb_partial.planned_windows, 1);
+        assert_eq!(fb_partial.routed_async, 0);
+        assert_eq!(fb_partial.fallback_reasons, vec![AsyncFallbackReason::DirectListType]);
+
+        // 10. Read-only layout predicate stays strictly conservative on ambiguous/write layouts.
+        assert!(is_readonly_texture_layout(LAYOUT_SHADER_RESOURCE));
+        assert!(is_readonly_texture_layout(LAYOUT_DEPTH_STENCIL_READ));
+        assert!(!is_readonly_texture_layout(LAYOUT_COMMON));
+        assert!(!is_readonly_texture_layout(LAYOUT_UNDEFINED));
+        assert!(!is_readonly_texture_layout(LAYOUT_UNORDERED_ACCESS));
+        assert!(!is_readonly_texture_layout(LAYOUT_RENDER_TARGET));
+
+        // 11. `record_counters = true` increments real Stage 0 counters (checked by delta).
+        let before_pw = C[C_RG_ASYNC_PLANNED_WINDOWS].load(Relaxed);
+        let before_rt = C[C_RG_ASYNC_ROUTED].load(Relaxed);
+        let before_fb = C[C_RG_ASYNC_FB_DIRECT_LIST].load(Relaxed);
+        let _ = plan_submission_async_overlap_with(
+            base_ctx,
+            &dag,
+            &[compute_meta, compute_meta],
+            2,
+            true,
+        );
+        let _ = plan_submission_async_overlap_with(
+            base_ctx,
+            &dag,
+            &[direct_meta, compute_meta],
+            2,
+            true,
+        );
+        assert!(C[C_RG_ASYNC_PLANNED_WINDOWS].load(Relaxed) >= before_pw + 2);
+        assert!(C[C_RG_ASYNC_ROUTED].load(Relaxed) >= before_rt + 1);
+        assert!(C[C_RG_ASYNC_FB_DIRECT_LIST].load(Relaxed) >= before_fb + 1);
     }
 }
