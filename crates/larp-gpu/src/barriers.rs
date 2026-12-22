@@ -6701,6 +6701,45 @@ pub(crate) unsafe fn card_copy_buffers_before_on<'a>(
     }
 }
 
+/// Resource-scoped Enhanced Buffer Barriers ordering prior shader/raytracing,
+/// clear-UAV, and copy writes (`ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST`)
+/// before a host compute pass reading those buffers as SRV and/or UAV
+/// (`03-gimzzy d58db1d` `#130` `WRITES_BEFORE_COMPUTE` semantics).
+///
+/// # Safety
+/// `list7` must be open and every `ID3D12Resource` in `resources` must stay
+/// live through barrier recording and command-list execution.
+pub(crate) unsafe fn writes_before_compute_buffers(
+    list7: &ID3D12GraphicsCommandList7,
+    resources: &[&ID3D12Resource],
+    is_compute: bool,
+) {
+    if resources.is_empty() {
+        return;
+    }
+    let sync_before = if is_compute {
+        SYNC_COMPUTE_SHADING | SYNC_CLEAR_UAV | SYNC_COPY
+    } else if crate::rt::active() {
+        SYNC_ALL_SHADING | SYNC_RAYTRACING | SYNC_CLEAR_UAV | SYNC_COPY
+    } else {
+        SYNC_ALL_SHADING | SYNC_CLEAR_UAV | SYNC_COPY
+    };
+    let barriers: Vec<Buffer> = resources
+        .iter()
+        .map(|&res| Buffer {
+            sync: [sync_before, SYNC_COMPUTE_SHADING],
+            access: [
+                ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
+                ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS,
+            ],
+            resource: res.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        })
+        .collect();
+    record(list7, &[], &barriers, &[]);
+}
+
 /// [`card_copy_buffers_before_on`] for callers holding an `ID3D12GraphicsCommandList`.
 /// Falls back to legacy `scoped_uav_barriers` only if `LARP_COPY_SOURCE_BARRIER=0`
 /// or the list lacks `ID3D12GraphicsCommandList7`.
@@ -13771,5 +13810,35 @@ mod device_copy_source_tests {
         assert!(guest_split_side(D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32, LAYOUT_DEPTH_STENCIL_WRITE).is_some());
         assert!(guest_split_side(D3D12_RESOURCE_STATE_DEPTH_READ.0 as u32, LAYOUT_DEPTH_STENCIL_READ).is_some());
         assert!(guest_split_side(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32, LAYOUT_SHADER_RESOURCE).is_some());
+    }
+
+    #[test]
+    fn writes_before_copy_and_compute_global_barriers_are_legal() {
+        use super::{
+            ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE,
+            ACCESS_UNORDERED_ACCESS, Global, SYNC_ALL_SHADING, SYNC_CLEAR_UAV,
+            SYNC_COMPUTE_SHADING, SYNC_COPY,
+        };
+        let writes_before_copy = Global {
+            sync: [SYNC_ALL_SHADING | SYNC_CLEAR_UAV | SYNC_COPY, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+        };
+        let writes_before_compute = Global {
+            sync: [SYNC_ALL_SHADING | SYNC_CLEAR_UAV | SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [
+                ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
+                ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS,
+            ],
+        };
+        for (wait, reads) in [
+            (writes_before_copy, (SYNC_COPY, ACCESS_COPY_SOURCE)),
+            (writes_before_compute, (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE)),
+        ] {
+            assert!(wait.global_takes(), "barrier {wait:?} failed global_takes");
+            assert!(wait.sync[0] & SYNC_ALL_SHADING != 0);
+            assert!(wait.access[0] & ACCESS_UNORDERED_ACCESS != 0);
+            assert!(wait.access[0] & ACCESS_COPY_DEST != 0);
+            assert!(wait.sync[1] & reads.0 != 0 && wait.access[1] & reads.1 != 0);
+        }
     }
 }

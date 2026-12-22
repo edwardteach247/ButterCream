@@ -170,7 +170,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
 #if SPECULAR == 2
     float3 x2 = specular * specular;
-    specular = x2 * (2.0 - x2);
+    // Match the title's F0 decode in f0c91b4d2578f5bf (`01-vodka 2d46a58`, `#4265`/`#4684`).
+    specular = x2 * (2.0 - specular);
 #endif
     float n_dot_v = nov;
     if (camera != 0) {
@@ -878,6 +879,8 @@ mod tests {
         let code: String = super::SOURCE.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
         assert!(!code.contains("isfinite("));
         assert!(!code.contains("[RootSignature("));
+        assert!(code.contains("specular = x2 * (2.0 - specular);"));
+        assert!(!code.contains("specular = x2 * (2.0 - x2);"));
     }
 
     #[test]
