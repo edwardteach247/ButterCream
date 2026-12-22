@@ -2198,6 +2198,28 @@ fn parse_discard_read_keep(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+/// Whether a true title render target placed in the shared alias pool should be
+/// zero-cleared when transitioning from `layout_before` to `layout_after`
+/// (resolved to `after_layout`).
+///
+/// Clearing on write/UAV destinations protects partial-write RT pixels from stale
+/// `#8080FF` sibling VRAM. Skipping `UNDEFINED`/`DISCARD` -> pure-read layouts
+/// (`SHADER_RESOURCE`, `GENERIC_READ`, `COPY_SOURCE`, ...) prevents wiping live
+/// aliased sibling buffers/textures (e.g. DLAA 1.0 `2560x1440` `0x3008f0000`
+/// clearing over `0x2e1e00000`, which zeroed diffuse indirect GI).
+#[inline]
+fn should_clear_aliased_rt(
+    layout_before: u32,
+    layout_after: u32,
+    after_layout: u32,
+    flags: u32,
+    keep_read: bool,
+) -> bool {
+    (layout_before == LAYOUT_UNDEFINED || (flags & 1) != 0)
+        && after_layout != LAYOUT_UNDEFINED
+        && !(keep_read && pure_read_layout(layout_after) && pure_read_layout(after_layout))
+}
+
 fn discard_read_keep() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -5349,8 +5371,10 @@ impl Read {
         let is_rt_target = (host_tex.desc_meta().0 & 1) != 0 && !host_tex.promoted_rt();
         if host_tex.aliased_rt() && !host_tex.promoted_rt() {
             // True title render target placed in the shared alias pool: keep full
-            // `#8080FF` partial-write protection whenever acquired from UNDEFINED or DISCARD.
-            if (r.layout[0] == LAYOUT_UNDEFINED || (r.flags & 1) != 0) && after_layout != LAYOUT_UNDEFINED {
+            // `#8080FF` partial-write protection on write/UAV acquisitions while
+            // skipping bogus zero-clears into pure-read layouts (e.g. `UNDEFINED -> SRV`),
+            // which otherwise wipe live aliased siblings (`0x3008f0000` vs `0x2e1e00000`).
+            if should_clear_aliased_rt(r.layout[0], r.layout[1], after_layout, r.flags, discard_read_keep()) {
                 let act = classify(host_tex, r.sub, false);
                 if act != discard_zero::Act::Skip {
                     is_aliased_clear = true;
@@ -13655,6 +13679,13 @@ mod device_copy_source_tests {
         assert!(pure_read_layout(LAYOUT_COMPUTE_SHADER_RESOURCE));
         assert!(!pure_read_layout(LAYOUT_UNORDERED_ACCESS));
         assert!(!pure_read_layout(LAYOUT_COMMON));
+        // Aliased RT discard-clear skips pure-read acquisitions (keeps write/UAV protection).
+        assert!(!super::should_clear_aliased_rt(LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE, 1, true));
+        assert!(!super::should_clear_aliased_rt(LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ, 0, true));
+        assert!(super::should_clear_aliased_rt(LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE, 1, false));
+        assert!(super::should_clear_aliased_rt(LAYOUT_UNDEFINED, super::LAYOUT_RENDER_TARGET, super::LAYOUT_RENDER_TARGET, 0, true));
+        assert!(super::should_clear_aliased_rt(LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, 1, true));
+        assert!(!super::should_clear_aliased_rt(LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED, 1, true));
         assert!(!pure_read_layout(LAYOUT_UNDEFINED));
         assert!(parse_discard_read_keep(None));
         assert!(parse_discard_read_keep(Some("1")));
