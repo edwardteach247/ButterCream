@@ -95,64 +95,213 @@ pub(crate) fn unified_worker_cap(usable_logical: usize, fast_cores: usize) -> us
     usable_logical.clamp(2, hard_cap)
 }
 
-/// Splits the unified pool budget into `(frame_workers, bg_workers)`.
-/// Frame-tier workers pin to CCD0/P-cores first; background-tier workers pin
-/// to CCD1/E-cores first. Always sums to `<= cap`.
+/// Splits the unified pool budget into `(frame_workers, bg_workers)`:
+/// - **Tier 1 (Frame):** `4..=6` `ABOVE_NORMAL` workers on CCD0/P-cores (servicing
+///   `encode`/`p78`/`rt-record`).
+/// - **Tier 2 (Background):** `4..=8` `BELOW_NORMAL` workers on CCD1/E-cores (or full
+///   domain on homogeneous single-CCD 8C like 7700X).
+/// On tiny CPUs (`< 8` logical), scales proportionally while keeping `frame + bg <= cap`.
 pub(crate) fn unified_tier_split(cap: usize) -> (usize, usize) {
     let cap = cap.max(2);
-    let frame = (cap / 2).clamp(1, 16);
-    let bg = cap.saturating_sub(frame).clamp(1, 12);
+    if cap < 8 {
+        let frame = (cap / 2).clamp(1, 3);
+        let bg = cap.saturating_sub(frame).max(1);
+        return (frame, bg);
+    }
+    let frame = (cap / 4).clamp(4, 6);
+    let bg = (cap / 4).clamp(4, 8).min(cap.saturating_sub(frame).max(1));
     (frame, bg)
 }
 
-/// Selects a single-CPU affinity mask for worker `worker_idx` in either:
-/// - Frame tier (`background = false`): CCD0/P-cores -> remaining P-cores -> remaining usable CPUs
-/// - Background tier (`background = true`): CCD1/E-cores -> remaining P-cores -> CCD0/P-cores
+/// Win32 thread priority for each unified pool tier:
+/// - Tier 1 (Frame, `background = false`): `THREAD_PRIORITY_ABOVE_NORMAL`
+/// - Tier 2 (Background, `background = true`): `THREAD_PRIORITY_BELOW_NORMAL`
+#[inline]
+pub(crate) fn tier_thread_priority(background: bool) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    if background {
+        THREAD_PRIORITY_BELOW_NORMAL
+    } else {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CpuSetEntry {
+    id: u32,
+    group: u16,
+    logical_index: u8,
+}
+
+/// Selects the **multi-LP domain bitmask** (never a single-bit `1 << bit` pin on a
+/// multi-core domain) for either unified pool tier:
+/// - Frame tier (`background = false`): ALL CCD0/P-core LPs -> ALL P-core LPs -> all allowed LPs
+/// - Background tier (`background = true`): ALL E-core LPs -> ALL CCD1/secondary P-core LPs
+///   -> full allowed domain (homogeneous single-CCD 8C like 7700X).
 ///
-/// Returns `None` when no group-0 bit mask applies.
+/// Returns `0` when no group-0 bit mask applies.
+pub(crate) fn worker_domain_mask_tier(
+    usable_mask: u64,
+    p_core_mask: u64,
+    e_core_mask: u64,
+    primary_ccd_mask: u64,
+    background: bool,
+) -> u64 {
+    let allowed = if usable_mask != 0 {
+        usable_mask
+    } else {
+        p_core_mask | e_core_mask | primary_ccd_mask
+    };
+    if allowed == 0 {
+        return 0;
+    }
+    let primary_p = allowed & p_core_mask & primary_ccd_mask;
+    let all_p = allowed & p_core_mask;
+    let secondary_p = all_p & !primary_p;
+    let e_cores = allowed & if e_core_mask != 0 { e_core_mask } else { !p_core_mask };
+    if background {
+        if e_cores != 0 {
+            e_cores
+        } else if secondary_p != 0 {
+            secondary_p
+        } else {
+            allowed
+        }
+    } else if primary_p != 0 {
+        primary_p
+    } else if all_p != 0 {
+        all_p
+    } else {
+        allowed
+    }
+}
+
+fn select_cpu_set_ids(entries: &[CpuSetEntry], domain_mask: u64) -> Vec<u32> {
+    if domain_mask == 0 {
+        return Vec::new();
+    }
+    let mut ids = Vec::with_capacity(domain_mask.count_ones() as usize);
+    for &entry in entries {
+        if entry.group != 0 || entry.logical_index >= 64 {
+            continue;
+        }
+        if (domain_mask & (1u64 << entry.logical_index)) != 0 {
+            ids.push(entry.id);
+        }
+    }
+    ids
+}
+
+fn parse_cpu_set_entries(buf: &[u8]) -> Option<Vec<CpuSetEntry>> {
+    use windows_sys::Win32::System::SystemInformation::SYSTEM_CPU_SET_INFORMATION;
+
+    const MIN_SIZE: usize = std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>();
+    const CPU_SET_TYPE: i32 = 0; // `CpuSetInformation`
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at + 8 <= buf.len() {
+        let size = u32::from_le_bytes(buf[at..at + 4].try_into().ok()?) as usize;
+        if size < MIN_SIZE || at.checked_add(size).is_none_or(|end| end > buf.len()) {
+            return None;
+        }
+        let kind = i32::from_le_bytes(buf[at + 4..at + 8].try_into().ok()?);
+        if kind == CPU_SET_TYPE {
+            // SAFETY: `at + MIN_SIZE <= buf.len()`; `read_unaligned` handles arbitrary byte offsets.
+            let info = unsafe {
+                buf.as_ptr()
+                    .add(at)
+                    .cast::<SYSTEM_CPU_SET_INFORMATION>()
+                    .read_unaligned()
+            };
+            // SAFETY: `Type == CpuSetInformation` selects the `CpuSet` union variant.
+            let cs = unsafe { info.Anonymous.CpuSet };
+            out.push(CpuSetEntry {
+                id: cs.Id,
+                group: cs.Group,
+                logical_index: cs.LogicalProcessorIndex,
+            });
+        }
+        at += size;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn cached_cpu_set_entries() -> &'static [CpuSetEntry] {
+    static ENTRIES: OnceLock<Vec<CpuSetEntry>> = OnceLock::new();
+    ENTRIES
+        .get_or_init(|| {
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            use windows_sys::Win32::System::SystemInformation::SYSTEM_CPU_SET_INFORMATION;
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+            type GetCpuSetsFn = unsafe extern "system" fn(
+                *mut SYSTEM_CPU_SET_INFORMATION,
+                u32,
+                *mut u32,
+                HANDLE,
+                u32,
+            ) -> i32;
+            let Some(get_fn) = (unsafe {
+                let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+                if k32.is_null() {
+                    None
+                } else {
+                    GetProcAddress(k32, c"GetSystemCpuSetInformation".as_ptr().cast()).map(|f| {
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, GetCpuSetsFn>(f)
+                    })
+                }
+            }) else {
+                return Vec::new();
+            };
+            // SAFETY: null buffer queries required byte count for the current process.
+            let process = unsafe { GetCurrentProcess() };
+            let mut len = 0u32;
+            unsafe { get_fn(std::ptr::null_mut(), 0, &mut len, process, 0) };
+            if len == 0 {
+                return Vec::new();
+            }
+            let mut words = vec![0u64; (len as usize).div_ceil(8)];
+            let cap = (words.len() * 8).min(u32::MAX as usize) as u32;
+            // SAFETY: buffer holds `cap >= len` bytes with 8-byte alignment.
+            if unsafe { get_fn(words.as_mut_ptr().cast(), cap, &mut len, process, 0) } == 0 {
+                return Vec::new();
+            }
+            let bytes: Vec<u8> = words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .take(len as usize)
+                .collect();
+            parse_cpu_set_entries(&bytes).unwrap_or_default()
+        })
+        .as_slice()
+}
+
+/// Returns the multi-LP domain mask for either unified pool tier (never single-bit
+/// when multiple LPs belong to the domain). Returns `None` when empty.
+#[cfg(test)]
 pub(crate) fn worker_pin_mask_tier(
-    worker_idx: usize,
+    _worker_idx: usize,
     usable_mask: usize,
     p_core_mask: u64,
     primary_ccd_mask: u64,
     background: bool,
 ) -> Option<usize> {
-    let mut allowed = if usable_mask != 0 {
-        usable_mask as u64
+    let e_core_mask = if usable_mask != 0 {
+        (usable_mask as u64) & !p_core_mask
     } else {
-        p_core_mask | primary_ccd_mask
+        0
     };
-    if allowed == 0 {
-        return None;
-    }
-    if usize::BITS < 64 {
-        allowed &= (1u64 << usize::BITS) - 1;
-    }
-    let tier1 = allowed & p_core_mask & primary_ccd_mask;
-    let tier2 = (allowed & p_core_mask) & !tier1;
-    let tier3 = allowed & !(tier1 | tier2);
-    let order = if background {
-        [tier3, tier2, tier1]
-    } else {
-        [tier1, tier2, tier3]
-    };
-    let total = (tier1 | tier2 | tier3).count_ones() as usize;
-    if total == 0 {
-        return None;
-    }
-    let mut slot = worker_idx % total;
-    for mut tier in order {
-        let count = tier.count_ones() as usize;
-        if slot < count {
-            for _ in 0..slot {
-                tier &= tier - 1;
-            }
-            let bit = tier.trailing_zeros();
-            return (bit < usize::BITS).then_some(1usize << bit);
-        }
-        slot -= count;
-    }
-    None
+    let mask = worker_domain_mask_tier(
+        usable_mask as u64,
+        p_core_mask,
+        e_core_mask,
+        primary_ccd_mask,
+        background,
+    );
+    (mask != 0).then_some(mask as usize)
 }
 
 #[cfg(test)]
@@ -165,31 +314,59 @@ pub(crate) fn worker_pin_mask(
     worker_pin_mask_tier(worker_idx, usable_mask, p_core_mask, primary_ccd_mask, false)
 }
 
-/// Applies topology-aware affinity pinning for unified Chase-Lev worker `worker_idx`
-/// in either the Frame tier (`background = false`) or Background tier (`background = true`).
-/// Never panics if the OS declines affinity adjustment.
-pub(crate) fn pin_current_worker_tier(worker_idx: usize, background: bool) -> bool {
+/// Outcome of applying two-tier `SetThreadSelectedCpuSets` + priority policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WorkerPinResult {
+    pub cpu_sets_active: bool,
+    pub domain_cpu_set_count: usize,
+    pub priority: i32,
+}
+
+/// Applies two-tier thread priority (`ABOVE_NORMAL` Frame / `BELOW_NORMAL` Background)
+/// and soft domain placement via dynamic `SetThreadSelectedCpuSets` (never hard
+/// single-bit `SetThreadAffinityMask`). Falls back cleanly to OS default placement
+/// when `SetThreadSelectedCpuSets` is unavailable, rejected, or `LARP_CORES=free`.
+pub(crate) fn pin_current_worker_tier(_worker_idx: usize, background: bool) -> WorkerPinResult {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadAffinityMask,
-        SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadPriority,
     };
+
+    let priority = tier_thread_priority(background);
+    // SAFETY: pseudo-handle of the calling worker thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), priority);
+    }
+
+    if std::env::var("LARP_CORES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("free")) {
+        return WorkerPinResult {
+            cpu_sets_active: false,
+            domain_cpu_set_count: 0,
+            priority,
+        };
+    }
+
     let (mut proc_mask, mut sys_mask) = (0usize, 0usize);
     // SAFETY: local out-pointers; pseudo-handle needs no close.
-    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask) } != 0;
-    let usable_mask = if ok { proc_mask } else { 0 };
-    let p_mask = larp_hle::cpus::p_core_mask();
-    let ccd_mask = larp_hle::cpus::primary_ccd_mask();
-    if background {
-        // SAFETY: pseudo-handle of the calling background worker thread.
-        unsafe {
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        }
+    let ok =
+        unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask) } != 0;
+    let usable_mask = if ok { proc_mask as u64 } else { 0 };
+    let domain_mask = worker_domain_mask_tier(
+        usable_mask,
+        larp_hle::cpus::p_core_mask(),
+        larp_hle::cpus::e_core_mask(),
+        larp_hle::cpus::primary_ccd_mask(),
+        background,
+    );
+    let ids = select_cpu_set_ids(cached_cpu_set_entries(), domain_mask);
+    let domain_cpu_set_count = ids.len();
+    // Reuses `crates/larp-gpu/src/cpus.rs:434` dynamic `kernel32.dll` `SetThreadSelectedCpuSets`.
+    let cpu_sets_active =
+        !ids.is_empty() && larp_hle::cpus::set_thread_selected_cpu_sets(&ids);
+    WorkerPinResult {
+        cpu_sets_active,
+        domain_cpu_set_count,
+        priority,
     }
-    let Some(mask) = worker_pin_mask_tier(worker_idx, usable_mask, p_mask, ccd_mask, background) else {
-        return false;
-    };
-    // SAFETY: `mask` is a non-zero single-bit subset of `proc_mask`.
-    unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) != 0 }
 }
 
 unsafe fn queue_head_published(queue: usize) -> bool {
@@ -786,6 +963,10 @@ mod tests {
 
     #[test]
     fn chase_lev_pool_env_cap_and_topology_pin_masks() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+
         assert!(!parse_chase_lev_pool(None));
         assert!(!parse_chase_lev_pool(Some("0")));
         assert!(!parse_chase_lev_pool(Some("off")));
@@ -797,9 +978,20 @@ mod tests {
         assert!(parse_unified_work_pool(None, Some("1")));
         assert!(parse_unified_work_pool(Some(""), Some("1")));
         assert!(!parse_unified_work_pool(None, None));
-        assert_eq!(unified_tier_split(16), (8, 8));
-        assert_eq!(unified_tier_split(36), (16, 12));
+
+        // Tier 1 (4..=6) and Tier 2 (4..=8) worker splits on >= 8 logical CPUs.
+        assert_eq!(unified_tier_split(16), (4, 4));
+        assert_eq!(unified_tier_split(24), (6, 6));
+        assert_eq!(unified_tier_split(32), (6, 8));
+        assert_eq!(unified_tier_split(36), (6, 8));
         assert_eq!(unified_tier_split(2), (1, 1));
+
+        // Thread priority separation: Frame ABOVE_NORMAL > NORMAL > Background BELOW_NORMAL.
+        let fg_prio = tier_thread_priority(false);
+        let bg_prio = tier_thread_priority(true);
+        assert_eq!(fg_prio, THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(bg_prio, THREAD_PRIORITY_BELOW_NORMAL);
+        assert!(fg_prio > THREAD_PRIORITY_NORMAL && THREAD_PRIORITY_NORMAL > bg_prio);
 
         // Thread caps: <= 24 on <= 8C, <= 36 on > 8C, strictly respects usable_logical.
         assert_eq!(unified_worker_cap(1, 1), 2);
@@ -809,29 +1001,55 @@ mod tests {
         assert_eq!(unified_worker_cap(64, 16), 36);
         assert_eq!(unified_worker_cap(128, 32), 36);
 
-        // Dual-CCD Zen 5 X3D: primary CCD (bits 0..16) preferred over CCD1 (16..32).
+        // Homogeneous single-CCD 8C/16T (7700X): BOTH tiers receive the FULL 16-LP domain.
+        assert_eq!(worker_domain_mask_tier(0xFFFF, 0xFFFF, 0, 0xFFFF, false), 0xFFFF);
+        assert_eq!(worker_domain_mask_tier(0xFFFF, 0xFFFF, 0, 0xFFFF, true), 0xFFFF);
+        assert_eq!(worker_pin_mask(0, 0xFFFF, 0xFFFF, 0xFFFF), Some(0xFFFF));
+
+        // Dual-CCD Zen 5 X3D: Frame gets ALL 16 CCD0 LPs; Background gets ALL 16 CCD1 LPs.
         let ccd0 = 0x0000_FFFFu64;
+        let ccd1 = 0xFFFF_0000u64;
         let all_p = 0xFFFF_FFFFu64;
-        assert_eq!(worker_pin_mask(0, 0xFFFF_FFFF, all_p, ccd0), Some(1 << 0));
-        assert_eq!(worker_pin_mask(15, 0xFFFF_FFFF, all_p, ccd0), Some(1 << 15));
-        assert_eq!(worker_pin_mask(16, 0xFFFF_FFFF, all_p, ccd0), Some(1 << 16));
-        assert_eq!(worker_pin_mask(31, 0xFFFF_FFFF, all_p, ccd0), Some(1 << 31));
-        // Wrap-around stays inside usable mask.
-        assert_eq!(worker_pin_mask(32, 0xFFFF_FFFF, all_p, ccd0), Some(1 << 0));
-        // Background tier prefers CCD1/E-cores first (bits 16..32 before 0..16).
+        assert_eq!(worker_domain_mask_tier(all_p, all_p, 0, ccd0, false), ccd0);
+        assert_eq!(worker_domain_mask_tier(all_p, all_p, 0, ccd0, true), ccd1);
+        assert!(worker_pin_mask(0, 0xFFFF_FFFF, all_p, ccd0).unwrap().count_ones() > 1);
+        assert!(worker_pin_mask_tier(0, 0xFFFF_FFFF, all_p, ccd0, true).unwrap().count_ones() > 1);
+        assert_eq!(worker_pin_mask(0, 0xFFFF_FFFF, all_p, ccd0), Some(ccd0 as usize));
+        assert_eq!(worker_pin_mask(16, 0xFFFF_FFFF, all_p, ccd0), Some(ccd0 as usize));
         assert_eq!(
             worker_pin_mask_tier(0, 0xFFFF_FFFF, all_p, ccd0, true),
-            Some(1 << 16)
+            Some(ccd1 as usize)
         );
-        // Hybrid CPU (4P bits 0..4, 4E bits 4..8) background prefers E-cores first.
+
+        // Hybrid Intel CPU (4P bits 0..4, 4E bits 4..8): Frame gets ALL P-core LPs, Background ALL E-core LPs.
         let usable = (1 << 1) | (1 << 2) | (1 << 5) | (1 << 6);
         let p_mask = 0b0000_1111u64;
-        assert_eq!(worker_pin_mask_tier(0, usable, p_mask, p_mask, true), Some(1 << 5));
-        assert_eq!(worker_pin_mask_tier(1, usable, p_mask, p_mask, true), Some(1 << 6));
-        assert_eq!(worker_pin_mask(0, usable, p_mask, p_mask), Some(1 << 1));
-        assert_eq!(worker_pin_mask(1, usable, p_mask, p_mask), Some(1 << 2));
-        assert_eq!(worker_pin_mask(2, usable, p_mask, p_mask), Some(1 << 5));
-        assert_eq!(worker_pin_mask(3, usable, p_mask, p_mask), Some(1 << 6));
+        let e_mask = 0b1111_0000u64;
+        assert_eq!(
+            worker_domain_mask_tier(usable as u64, p_mask, e_mask, p_mask, false),
+            (1 << 1) | (1 << 2)
+        );
+        assert_eq!(
+            worker_domain_mask_tier(usable as u64, p_mask, e_mask, p_mask, true),
+            (1 << 5) | (1 << 6)
+        );
+        assert_eq!(worker_pin_mask(0, usable, p_mask, p_mask), Some((1 << 1) | (1 << 2)));
+        assert_eq!(
+            worker_pin_mask_tier(0, usable, p_mask, p_mask, true),
+            Some((1 << 5) | (1 << 6))
+        );
         assert_eq!(worker_pin_mask(0, 0, 0, 0), None);
+
+        // CPU-set ID selection preserves multi-LP domain entries and filters group != 0 / index >= 64.
+        let entries = [
+            CpuSetEntry { id: 256, group: 0, logical_index: 1 },
+            CpuSetEntry { id: 257, group: 0, logical_index: 2 },
+            CpuSetEntry { id: 258, group: 0, logical_index: 5 },
+            CpuSetEntry { id: 999, group: 1, logical_index: 1 },
+            CpuSetEntry { id: 1000, group: 0, logical_index: 64 },
+        ];
+        assert_eq!(select_cpu_set_ids(&entries, (1 << 1) | (1 << 2)), vec![256, 257]);
+        assert_eq!(select_cpu_set_ids(&entries, 1 << 5), vec![258]);
+        assert!(select_cpu_set_ids(&entries, 0).is_empty());
     }
 }
