@@ -133,6 +133,37 @@ struct ChaosRuntime {
     glide_ambush_done: bool,
 }
 
+#[derive(Default)]
+struct HighwayRuntime {
+    active: bool,
+    start_us: u64,
+    last_update_us: u64,
+    total_gap_us: u64,
+    gap_count: u64,
+    max_gap_us: u32,
+    last_focus_ms: u64,
+    last_clear_ms: u64,
+    vel_focus_active: bool,
+    cam_updates: u32,
+    focus_updates: u32,
+    player_moves: u32,
+    cars_cleared: u32,
+    peds_cleared: u32,
+    last_cam_pos: Vec3,
+}
+
+fn is_highway_glide(mode: CamMode) -> bool {
+    matches!(mode, CamMode::HighwayGlide(_) | CamMode::HighwayGlideFlat(_))
+}
+
+fn highway_delta(mode: CamMode) -> Option<(Vec3, bool)> {
+    match mode {
+        CamMode::HighwayGlide(d) => Some((d, true)),
+        CamMode::HighwayGlideFlat(d) => Some((d, false)),
+        _ => None,
+    }
+}
+
 pub struct Director {
     state: State,
     scenes: Vec<SceneSpec>,
@@ -149,6 +180,7 @@ pub struct Director {
     tp_scripted: bool,
     cam: Option<Camera>,
     chaos: ChaosRuntime,
+    hwy: HighwayRuntime,
     ped_swap: PedSwap,
     hook_calls: u64,
     hook_total_us: u64,
@@ -174,6 +206,7 @@ impl Director {
             tp_scripted: false,
             cam: None,
             chaos: ChaosRuntime::default(),
+            hwy: HighwayRuntime::default(),
             ped_swap: PedSwap::default(),
             hook_calls: 0,
             hook_total_us: 0,
@@ -283,8 +316,33 @@ impl Director {
         }
     }
 
+    fn release_vel_focus(&mut self) {
+        if self.hwy.vel_focus_active {
+            viper_rt::engine::clear_streaming_focus();
+            self.hwy.vel_focus_active = false;
+        }
+    }
+
+    fn clear_highway_route_if_due(&mut self, g: &Game<'_>, scene: &SceneSpec, center: Vec3, radius: f32, now: u64) {
+        if scene.traffic > 0.0 || scene.parked > 0.0 {
+            return;
+        }
+        if self.hwy.last_clear_ms != 0 && now.saturating_sub(self.hwy.last_clear_ms) < 150 {
+            return;
+        }
+        self.hwy.last_clear_ms = now;
+        let Ok(me) = g.player() else { return };
+        let ped_ptr = me.entity().address();
+        let keep_ptr = me.vehicle().ok().flatten().map_or(0, |v| v.address());
+        // SAFETY: `me` came from live `g.player()`, `keep_ptr` is 0 or the player's live vehicle.
+        let (vehs, peds) = unsafe { viper_rt::engine::clear_area(center, radius, ped_ptr, keep_ptr) };
+        self.hwy.cars_cleared = self.hwy.cars_cleared.saturating_add(vehs);
+        self.hwy.peds_cleared = self.hwy.peds_cleared.saturating_add(peds);
+    }
+
     fn start_host_cam_glide(&self, share: &BenchShare, scene: &SceneSpec, start_us: u64) {
         let Some(cam) = self.cam else { return };
+        let host_caps = share.cam_glide.host_active.load(Ordering::Acquire);
         let (mode, start, delta, orbit_radius) = match scene.cam_mode {
             CamMode::Glide(d) => (
                 CamGlideMode::Glide,
@@ -298,6 +356,28 @@ impl Director {
                 [d.x, d.y, d.z],
                 0.0,
             ),
+            CamMode::HighwayGlide(d) => {
+                if (host_caps & ipc::HOST_CAP_HIGHWAY_GLIDE) == 0 {
+                    return;
+                }
+                (
+                    CamGlideMode::HighwayGlide,
+                    [self.target_pos.x, self.target_pos.y, self.target_pos.z],
+                    [d.x, d.y, d.z],
+                    0.0,
+                )
+            }
+            CamMode::HighwayGlideFlat(d) => {
+                if (host_caps & ipc::HOST_CAP_HIGHWAY_GLIDE) == 0 {
+                    return;
+                }
+                (
+                    CamGlideMode::HighwayGlideFlat,
+                    [self.target_pos.x, self.target_pos.y, self.target_pos.z],
+                    [d.x, d.y, d.z],
+                    0.0,
+                )
+            }
             CamMode::Orbit(r) => {
                 let c = if self.chaos.active { self.chaos.center } else { self.target_pos };
                 (CamGlideMode::Orbit, [c.x, c.y, c.z], [0.0; 3], r)
@@ -613,6 +693,18 @@ impl Director {
                 let ahead = cp + delta * (75.0 / len) + Vec3::new(0.0, 0.0, -look_drop);
                 (cp, viper::camera::look_at(cp, ahead))
             }
+            CamMode::HighwayGlide(delta) | CamMode::HighwayGlideFlat(delta) if delta.length() > 1.0 => {
+                let cp = self.target_pos + Vec3::new(0.0, 0.0, scene.cam_dz);
+                let len = delta.length();
+                let look_drop = (scene.cam_dz * 0.22).clamp(0.4, 2.2);
+                let ahead = cp + delta * (90.0 / len) + Vec3::new(0.0, 0.0, -look_drop);
+                let mut rot = viper::camera::look_at(cp, ahead);
+                if scene.cam_pitch_deg.abs() >= 0.05 {
+                    rot.pitch = deg_to_rad_wrapped(scene.cam_pitch_deg);
+                }
+                rot.roll = 0.0;
+                (cp, rot)
+            }
             CamMode::Orbit(radius) => {
                 let center = if self.chaos.active { self.chaos.center } else { self.target_pos };
                 let fwd = horiz_forward(scene.heading_deg);
@@ -655,6 +747,7 @@ impl Director {
     fn finish(&mut self, g: &Game<'_>, share: &BenchShare, phase: BenchPhase) {
         let cur_id = self.scenes.get(self.scene_idx).map(|s| s.id.clone());
         self.cleanup_chaos(g, cur_id.as_deref());
+        self.release_vel_focus();
         self.ped_swap.restore(g);
         self.destroy_camera(g);
         let _ = g.set_streaming_focus(None, 0);
@@ -741,6 +834,8 @@ impl Director {
                     None
                 };
                 self.cleanup_chaos(g, prev_id.as_deref());
+                self.release_vel_focus();
+                self.hwy = HighwayRuntime::default();
                 // Reset per-scene hook timing stats so chaos spawns never poison later scenes.
                 self.hook_calls = 0;
                 self.hook_total_us = 0;
@@ -999,6 +1094,9 @@ impl Director {
                 let idx = self.scene_idx as u32;
                 self.pin_clock_if_due(g, &scene, now);
                 self.ensure_camera_rendering(g, &scene);
+                if is_highway_glide(scene.cam_mode) {
+                    self.clear_highway_route_if_due(g, &scene, self.target_pos, 320.0, now);
+                }
                 // Stage initial chaos vehicle pileup smoothly during StreamingBurst (1 car/tick).
                 if let Some(cs) = scene.chaos {
                     let initial_cap = if matches!(scene.cam_mode, CamMode::Glide(_) | CamMode::StreetGlide(_)) {
@@ -1025,6 +1123,9 @@ impl Director {
                 let idx = self.scene_idx as u32;
                 self.pin_clock_if_due(g, &scene, now);
                 self.ensure_camera_rendering(g, &scene);
+                if is_highway_glide(scene.cam_mode) {
+                    self.clear_highway_route_if_due(g, &scene, self.target_pos, 320.0, now);
+                }
                 if let Some(cs) = scene.chaos {
                     let initial_cap = if matches!(scene.cam_mode, CamMode::Glide(_) | CamMode::StreetGlide(_)) {
                         ChaosSpec { car_count: (cs.car_count * 2 / 3).max(6), ..cs }
@@ -1051,6 +1152,9 @@ impl Director {
                 let idx = self.scene_idx as u32;
                 self.pin_clock_if_due(g, &scene, now);
                 self.ensure_camera_rendering(g, &scene);
+                if is_highway_glide(scene.cam_mode) {
+                    self.clear_highway_route_if_due(g, &scene, self.target_pos, 320.0, now);
+                }
                 if let Some(cs) = scene.chaos {
                     let cap = if matches!(scene.cam_mode, CamMode::Glide(_) | CamMode::StreetGlide(_)) {
                         ChaosSpec { car_count: (cs.car_count * 2 / 3).max(6), ..cs }
@@ -1072,6 +1176,19 @@ impl Director {
                         self.last_ground_sample_ms = 0;
                         self.glide_ground_z = self.target_pos.z;
                         self.glide_target_z = self.target_pos.z;
+                        if is_highway_glide(scene.cam_mode) {
+                            self.hwy.active = true;
+                            self.hwy.start_us = start_us;
+                            self.hwy.last_update_us = 0;
+                            self.hwy.total_gap_us = 0;
+                            self.hwy.gap_count = 0;
+                            self.hwy.max_gap_us = 0;
+                            self.hwy.last_focus_ms = 0;
+                            self.hwy.cam_updates = 0;
+                            self.hwy.focus_updates = 0;
+                            self.hwy.player_moves = 0;
+                            self.hwy.last_cam_pos = self.target_pos + Vec3::new(0.0, 0.0, scene.cam_dz);
+                        }
                         if share.cam_glide.host_active.load(Ordering::Acquire) != 0 {
                             self.start_host_cam_glide(share, &scene, start_us);
                         }
@@ -1086,13 +1203,122 @@ impl Director {
                 let scene = self.scenes[self.scene_idx].clone();
                 self.pin_clock_if_due(g, &scene, now);
                 self.ensure_camera_rendering(g, &scene);
+                let now_us = viper_rt::sys::now_us();
                 let elapsed = now.saturating_sub(self.phase_start_ms);
                 let dur_ms = (u64::from(scene.pan_s) * 1000).max(1);
-                let frac = (elapsed as f32 / dur_ms as f32).min(1.0);
+                let dur_us = dur_ms * 1000;
+                let (frac, done_pan) = if self.hwy.active {
+                    let elapsed_us = now_us.saturating_sub(self.hwy.start_us);
+                    ((elapsed_us as f32 / dur_us as f32).clamp(0.0, 1.0), elapsed_us >= dur_us)
+                } else {
+                    ((elapsed as f32 / dur_ms as f32).min(1.0), elapsed >= dur_ms)
+                };
                 let host_gliding = share.cam_glide.host_active.load(Ordering::Acquire) != 0
                     && share.cam_glide.mode.load(Ordering::Relaxed) != CamGlideMode::Off as u32;
                 let mut active_chaos_center = self.chaos.center;
 
+                if let Some((delta, follow_ground)) = highway_delta(scene.cam_mode) {
+                    if self.hwy.last_update_us != 0 {
+                        let gap_us = now_us.saturating_sub(self.hwy.last_update_us);
+                        self.hwy.total_gap_us = self.hwy.total_gap_us.saturating_add(gap_us);
+                        self.hwy.gap_count += 1;
+                        let gap_u32 = gap_us.min(u64::from(u32::MAX)) as u32;
+                        if gap_u32 > self.hwy.max_gap_us {
+                            self.hwy.max_gap_us = gap_u32;
+                        }
+                    }
+                    self.hwy.last_update_us = now_us;
+
+                    let base = self.target_pos + delta * frac;
+                    let cam_z = if follow_ground {
+                        if self.last_ground_sample_ms == 0 || now.saturating_sub(self.last_ground_sample_ms) >= 150 {
+                            let prev_ms = self.last_ground_sample_ms;
+                            self.last_ground_sample_ms = now;
+                            let ref_z = self.glide_target_z;
+                            if let Some(hit) = g
+                                .raycast(
+                                    Vec3::new(base.x, base.y, ref_z + 14.0),
+                                    Vec3::new(base.x, base.y, ref_z - 14.0),
+                                    Hits::MAP,
+                                    None,
+                                )
+                                .ok()
+                                .flatten()
+                            {
+                                if hit.position.z <= ref_z + 6.5 && hit.position.z >= -1.0 {
+                                    self.glide_target_z = hit.position.z.max(0.5);
+                                }
+                            }
+                            share
+                                .cam_glide
+                                .ground_target_z_bits
+                                .store(self.glide_target_z.to_bits(), Ordering::Release);
+                            let dt_s = if prev_ms == 0 {
+                                0.0
+                            } else {
+                                (now.saturating_sub(prev_ms) as f32 * 0.001).clamp(0.0, 1.0)
+                            };
+                            let alpha = if dt_s == 0.0 {
+                                1.0
+                            } else {
+                                1.0 - libm::expf(-dt_s / 0.25)
+                            };
+                            self.glide_ground_z += (self.glide_target_z - self.glide_ground_z) * alpha;
+                        }
+                        self.glide_ground_z + scene.cam_dz
+                    } else {
+                        self.target_pos.z + scene.cam_dz
+                    };
+
+                    let cam_pos = Vec3::new(base.x, base.y, cam_z);
+                    self.hwy.last_cam_pos = cam_pos;
+                    let len = delta.length().max(1.0);
+                    let dir = Vec3::new(delta.x / len, delta.y / len, delta.z / len);
+                    let vel = delta * (1.0 / (u64::from(scene.pan_s).max(1) as f32));
+
+                    // Predictive streaming focus with true velocity vector (10 Hz).
+                    if self.hwy.last_focus_ms == 0 || now.saturating_sub(self.hwy.last_focus_ms) >= 100 {
+                        self.hwy.last_focus_ms = now;
+                        viper_rt::engine::set_streaming_focus(cam_pos, vel);
+                        self.hwy.vel_focus_active = true;
+                        self.hwy.focus_updates = self.hwy.focus_updates.saturating_add(1);
+                    }
+
+                    // Keep player ped 3 m behind the camera so population/LOD/audio rings travel with the glide
+                    // while staying completely out of frame.
+                    if let Ok(me) = g.player() {
+                        let player_pos = cam_pos - dir * 3.0;
+                        let yaw = viper_rt::math::heading_of(dir);
+                        let _ = me.entity().set_position(player_pos);
+                        let _ = me.set_heading(yaw);
+                        let _ = me.entity().set_velocity(Vec3::ZERO);
+                        self.hwy.player_moves = self.hwy.player_moves.saturating_add(1);
+                    }
+
+                    // Continuously purge traffic/parked cars ahead when traffic=0 & parked=0.
+                    let ahead_center = cam_pos + dir * 140.0;
+                    self.clear_highway_route_if_due(g, &scene, ahead_center, 320.0, now);
+
+                    if !host_gliding {
+                        if let Some(cam) = self.cam {
+                            let fwd = dir * 90.0;
+                            let look_drop = (scene.cam_dz * 0.22).clamp(0.4, 2.2);
+                            let mut rot = viper::camera::look_at(cam_pos, cam_pos + fwd + Vec3::new(0.0, 0.0, -look_drop));
+                            if scene.cam_pitch_deg.abs() >= 0.05 {
+                                rot.pitch = deg_to_rad_wrapped(scene.cam_pitch_deg);
+                            }
+                            rot.roll = 0.0;
+                            let _ = cam.set_position(cam_pos);
+                            let _ = cam.set_rotation(rot);
+                            self.hwy.cam_updates = self.hwy.cam_updates.saturating_add(1);
+                        }
+                    }
+                    active_chaos_center = snap_to_street(
+                        g,
+                        Vec3::new(base.x + dir.x * 32.0, base.y + dir.y * 32.0, self.glide_ground_z),
+                        self.glide_ground_z,
+                    );
+                } else {
                 match scene.cam_mode {
                     CamMode::Glide(delta) => {
                         let base = self.target_pos + delta * frac;
@@ -1235,18 +1461,50 @@ impl Director {
                         }
                     }
                 }
+                }
 
                 if let Some(cs) = scene.chaos {
                     self.trigger_chaos_wave_if_due(g, cs, active_chaos_center, now);
                 }
 
-                if elapsed >= dur_ms {
+                if done_pan {
                     let mode_name = match scene.cam_mode {
                         CamMode::Glide(_) => "glide",
                         CamMode::StreetGlide(_) => "streetglide",
+                        CamMode::HighwayGlide(_) => "hwyglide",
+                        CamMode::HighwayGlideFlat(_) => "hwyglideflat",
                         CamMode::Orbit(_) => "orbit",
                         _ => "pan360",
                     };
+                    if self.hwy.active {
+                        let dist_m = (self.hwy.last_cam_pos - self.target_pos).length();
+                        let actual_s = (now_us.saturating_sub(self.hwy.start_us) as f32 * 1e-6).max(0.001);
+                        let avg_gap_us = self.hwy.total_gap_us / self.hwy.gap_count.max(1);
+                        viper::log!(
+                            "viper_bench: hwy_glide [{}]: mode={} dist_m={:.1} avg_speed_mps={:.1} cam_updates={} dur_ms={} avg_gap_us={} max_gap_us={} focus_updates={} player_moves={} cars_cleared={} peds_cleared={} host_locked={}",
+                            scene.id,
+                            mode_name,
+                            dist_m,
+                            dist_m / actual_s,
+                            self.hwy.cam_updates,
+                            (actual_s * 1000.0) as u64,
+                            avg_gap_us,
+                            self.hwy.max_gap_us,
+                            self.hwy.focus_updates,
+                            self.hwy.player_moves,
+                            self.hwy.cars_cleared,
+                            self.hwy.peds_cleared,
+                            host_gliding
+                        );
+                        // Ground player gently at destination for interactive safety.
+                        let dest = snap_to_street(g, self.hwy.last_cam_pos, self.glide_ground_z);
+                        if let Ok(me) = g.player() {
+                            let _ = me.entity().set_position(dest + Vec3::new(0.0, 0.0, 0.6));
+                            let _ = me.entity().set_velocity(Vec3::ZERO);
+                        }
+                        self.release_vel_focus();
+                        self.hwy.active = false;
+                    }
                     self.stop_and_log_cam_glide(share, &scene.id, mode_name, dur_ms);
                     let _ = g.set_streaming_focus(None, 0);
                     self.destroy_camera(g);

@@ -132,6 +132,27 @@ fn eval_cam_glide(snap: &CamGlideSnap, now_us: u64, ground_z: f32) -> (Option<[f
             rot[2] = wrap_rad(rot[2] + sway);
             (Some([bx as f32, by as f32, bz as f32]), [rot[0] as f32, 0.0, rot[2] as f32])
         }
+        CamGlideMode::HighwayGlide | CamGlideMode::HighwayGlideFlat => {
+            let bx = sx + dx * frac;
+            let by = sy + dy * frac;
+            let bz = if snap.mode == CamGlideMode::HighwayGlide {
+                ground_z as f64 + cam_dz
+            } else {
+                sz + cam_dz
+            };
+            let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
+            let look_drop = (cam_dz * 0.22).clamp(0.4, 2.2);
+            let aim = [
+                bx + (dx / len) * 90.0,
+                by + (dy / len) * 90.0,
+                bz + (dz / len) * 90.0 - look_drop,
+            ];
+            let mut rot = look_rotation([bx, by, bz], aim);
+            if snap.pitch_deg.abs() >= 0.05 {
+                rot[0] = deg_to_rad_wrapped(snap.pitch_deg as f64);
+            }
+            (Some([bx as f32, by as f32, bz as f32]), [rot[0] as f32, 0.0, rot[2] as f32])
+        }
         CamGlideMode::Orbit => {
             let angle = deg_to_rad_wrapped(snap.heading_deg as f64) + std::f64::consts::PI + frac * std::f64::consts::TAU;
             let r = snap.orbit_radius as f64;
@@ -239,9 +260,12 @@ unsafe extern "C" fn cam_glide_pre_update(_regs: *mut larp_loader::callhook::Reg
         } else {
             let dt_us = now_us.saturating_sub(st.last_us);
             st.last_us = now_us;
-            if snap.mode == CamGlideMode::StreetGlide && target_z.is_finite() {
+            if matches!(snap.mode, CamGlideMode::StreetGlide | CamGlideMode::HighwayGlide)
+                && target_z.is_finite()
+            {
                 let dt_s = (dt_us as f64 * 1e-6).clamp(0.0, 1.0);
-                let alpha = (1.0 - (-dt_s / 0.40).exp()) as f32;
+                let tau = if snap.mode == CamGlideMode::HighwayGlide { 0.25 } else { 0.40 };
+                let alpha = (1.0 - (-dt_s / tau).exp()) as f32;
                 st.ground_z += (target_z - st.ground_z) * alpha;
             }
             Some(dt_us.min(u64::from(u32::MAX)) as u32)
@@ -254,6 +278,14 @@ unsafe extern "C" fn cam_glide_pre_update(_regs: *mut larp_loader::callhook::Reg
     share.cam_glide.glide_updates.fetch_add(1, Ordering::Relaxed);
 
     let (pos_opt, rot) = eval_cam_glide(&snap, now_us, ground_z);
+    if matches!(snap.mode, CamGlideMode::HighwayGlide | CamGlideMode::HighwayGlideFlat)
+        && let Some(pos) = pos_opt
+        && pos.iter().all(|v| v.is_finite())
+    {
+        let ddx = pos[0] - snap.start[0];
+        let ddy = pos[1] - snap.start[1];
+        larp_hle::bench_ipc::maybe_highway_checkpoint(snap.seq, (ddx * ddx + ddy * ddy).sqrt());
+    }
     let h = u64::from(snap.cam_handle as u32);
     if let Some(pos) = pos_opt
         && pos.iter().all(|v| v.is_finite())
@@ -297,7 +329,10 @@ fn install_cam_glide_hook(base: usize) {
         Ok(()) => {
             // SAFETY: `BenchShare` is mapped in `Mode::Bench` before `install_cam_glide_hook`.
             let share = unsafe { &*(larp_hle::bench_ipc::ADDRESS as *const BenchShare) };
-            share.cam_glide.host_active.store(1, Ordering::Release);
+            share.cam_glide.host_active.store(
+                1 | larp_hle::bench_ipc::HOST_CAP_HIGHWAY_GLIDE,
+                Ordering::Release,
+            );
             tracing::info!(
                 site = format_args!("{:#x}", CAM_PRE_UPDATE_CALL_RVA),
                 "viper_load: per-frame camera glide hook installed (1:1 frame-locked)"
@@ -637,5 +672,24 @@ mod tests {
         let (pp, r25) = eval_cam_glide(&snap, 3_500_000, 10.0);
         assert_eq!(pp, None);
         assert!((r25[2] - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+
+        // HighwayGlide: zero yaw sway, tracks ground_z + cam_dz.
+        snap.mode = CamGlideMode::HighwayGlide;
+        snap.pitch_deg = 0.0;
+        let (ph0, rh0) = eval_cam_glide(&snap, 1_000_000, 4.5);
+        let (ph50, rh50) = eval_cam_glide(&snap, 6_000_000, 7.5);
+        assert_eq!(ph0, Some([0.0, 0.0, 20.5]));
+        assert!((ph50.unwrap()[0] - 50.0).abs() < 1e-3);
+        assert!((ph50.unwrap()[2] - 23.5).abs() < 1e-3);
+        assert!((rh0[2] - (-std::f32::consts::FRAC_PI_2)).abs() < 1e-4);
+        assert!((rh50[2] - (-std::f32::consts::FRAC_PI_2)).abs() < 1e-4);
+
+        // HighwayGlideFlat: ignores ground_z, holds start.z + cam_dz, honors explicit pitch.
+        snap.mode = CamGlideMode::HighwayGlideFlat;
+        snap.pitch_deg = -10.0;
+        let (pf50, rf50) = eval_cam_glide(&snap, 6_000_000, 99.0);
+        assert!((pf50.unwrap()[2] - 26.0).abs() < 1e-3);
+        assert!((rf50[0] - (-10.0f32).to_radians()).abs() < 1e-4);
+        assert!((rf50[2] - (-std::f32::consts::FRAC_PI_2)).abs() < 1e-4);
     }
 }

@@ -1,0 +1,18 @@
+# ButterCream High-Speed Highway Glide Test Tour (`Tour-HighwayCityTest`, 2 x 30s Vice City corridors)
+# Driven by viper_bench (VIper Framework v0.3.12; credit: KLVS and Z-ROX, GPL-3.0-or-later; see NOTICE-ZROX.md).
+#
+# Prototype for evaluating heavy continuous streaming loads before scouting a permanent highway route.
+#   - `hwyglide:dx,dy,dz`     : zero-sway, ground-following, velocity-aware streaming focus,
+#                               moving player anchor (behind camera), continuous clear_area purge when traffic=0 & parked=0.
+#   - `hwyglideflat:dx,dy,dz` : same, held at constant altitude (target_pos.z + cam_dz).
+#
+# Future real-car driving mode target vehicle: **Truffade Thrax** (confirmed in VIper's in-game spawn list).
+#
+# Corridors (reusing scouted Vice City coordinates from street_city.txt / explosion.txt):
+#   1. vc_hwy_crosstown_30s : (-350, 200) -> (1500, 650)   = 1,904 m in 30 s (~63.5 m/s / 142 mph), ground-following, zero traffic
+#   2. vc_hwy_beach_30s     : (1920, 650) -> (1380, 2850)  = 2,265 m in 30 s (~75.5 m/s / 169 mph), flat altitude, zero traffic
+#
+# Format:
+# id | x,y,z | heading_deg | HH:MM | weather_hex | rain | clear | traffic | parked | burst_s | settle_s | steady_s | pan_s | cam_fov | cam_dz | cam_mode [| pitch:<deg>]
+vc_hwy_crosstown_30s | -350.0,200.0,2.50 | 283.7 | 12:00 | 0x36A83D84 | 0.0 | 1 | 0.0 | 0.0 | 4 | 1 | 3 | 30 | 62.0 |  6.0 | hwyglide:1850,450,0
+vc_hwy_beach_30s     | 1920.0,650.0,2.91 |  13.8 | 17:30 | 0x614A1F91 | 0.0 | 1 | 0.0 | 0.0 | 4 | 1 | 3 | 30 | 62.0 | 12.0 | hwyglideflat:-540,2200,0

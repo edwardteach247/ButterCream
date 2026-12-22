@@ -104,6 +104,11 @@ pub struct BenchShare {
     pub cam_glide: BenchCamGlide,
 }
 
+/// Capability bit in `BenchCamGlide::host_active` advertising host support for
+/// [`CamGlideMode::HighwayGlide`] and [`CamGlideMode::HighwayGlideFlat`] on
+/// `camManager::PreUpdate`.
+pub const HOST_CAP_HIGHWAY_GLIDE: u32 = 1 << 1;
+
 /// Camera glide mode driven every frame by the host's pre-camera-update hook.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +118,10 @@ pub enum CamGlideMode {
     StreetGlide = 2,
     Orbit = 3,
     Pan360 = 4,
+    /// Zero-sway, ground-following high-speed highway glide.
+    HighwayGlide = 5,
+    /// Zero-sway, constant-altitude high-speed highway glide.
+    HighwayGlideFlat = 6,
 }
 
 impl CamGlideMode {
@@ -122,6 +131,8 @@ impl CamGlideMode {
             2 => Self::StreetGlide,
             3 => Self::Orbit,
             4 => Self::Pan360,
+            5 => Self::HighwayGlide,
+            6 => Self::HighwayGlideFlat,
             _ => Self::Off,
         }
     }
@@ -419,6 +430,71 @@ pub fn init(tour_path: &Path, phases_out: PathBuf, auto_exit: bool) -> Result<()
         "bench_ipc: BenchShare mapped and armed (VIper SDK v0.3.12; credit: KLVS and Z-ROX)"
     );
     Ok(())
+}
+
+static HWY_CP_STATE: Mutex<(u32, u32)> = Mutex::new((0, 0));
+static HWY_CP_STEP_M: OnceLock<f32> = OnceLock::new();
+
+fn highway_checkpoint_step_m() -> f32 {
+    *HWY_CP_STEP_M.get_or_init(|| {
+        std::env::var("LARP_BENCH_CHECKPOINT_EVERY_M")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(500.0)
+    })
+}
+
+fn highway_checkpoint_bucket(state: &mut (u32, u32), seq: u32, dist_m: f32, step_m: f32) -> Option<u32> {
+    if !dist_m.is_finite() || !step_m.is_finite() || step_m <= 0.0 {
+        return None;
+    }
+    if state.0 != seq {
+        *state = (seq, 0);
+    }
+    let bucket = (dist_m.max(0.0) / step_m).floor() as u32;
+    if bucket == 0 || bucket <= state.1 {
+        return None;
+    }
+    state.1 = bucket;
+    Some(bucket)
+}
+
+/// Zero-stall async distance-keyed checkpoint screenshot trigger for `HighwayGlide` tours.
+/// Defaults to every `500 m` (override via `LARP_BENCH_CHECKPOINT_EVERY_M`; `0` disables).
+/// Executes a single relaxed atomic check when `LARP_BENCH` or `-CaptureWorld` checkpoint mode is off.
+pub fn maybe_highway_checkpoint(seq: u32, dist_m: f32) {
+    if !ACTIVE.load(Ordering::Relaxed) || !crate::capture::checkpoint_mode() {
+        return;
+    }
+    let step_m = highway_checkpoint_step_m();
+    if step_m <= 0.0 {
+        return;
+    }
+    let bucket = {
+        let mut st = HWY_CP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        highway_checkpoint_bucket(&mut st, seq, dist_m, step_m)
+    };
+    let Some(bucket) = bucket else { return };
+    let Some(dir) = crate::capture::output_folder() else { return };
+    // SAFETY: `ADDRESS` remains mapped for process lifetime once `ACTIVE` is true.
+    let share = unsafe { &*(ADDRESS as *const BenchShare) };
+    let scene_idx = share.scene_index.load(Ordering::Relaxed);
+    let scene_id = c_str_bytes(&share.scene_id);
+    let safe_id: String = scene_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let meters = (bucket as f32 * step_m).round() as u32;
+    let path = dir.join(format!("scene-{scene_idx:02}-{safe_id}-d{meters:04}m.png"));
+    tracing::info!(
+        scene = %safe_id,
+        dist_m = format_args!("{dist_m:.1}"),
+        meters,
+        path = %path.display(),
+        "bench_ipc: queued distance-keyed highway checkpoint"
+    );
+    crate::screenshot::ask_checkpoint_with_alias(path, None);
 }
 
 /// Fast-path hook called once per presented frame from [`crate::hitch::frame_end`].
@@ -944,6 +1020,27 @@ mod tests {
         assert_eq!(std::mem::offset_of!(BenchCamGlide, glide_updates), 80);
         assert_eq!(std::mem::offset_of!(BenchCamGlide, max_gap_us), 84);
         assert_eq!(size_of::<BenchShare>(), 768);
+        assert_eq!(CamGlideMode::from_u32(5), CamGlideMode::HighwayGlide);
+        assert_eq!(CamGlideMode::from_u32(6), CamGlideMode::HighwayGlideFlat);
+    }
+
+    #[test]
+    fn highway_checkpoint_buckets_fire_once_per_step_and_reset_on_new_seq() {
+        let mut st = (0u32, 0u32);
+        assert_eq!(highway_checkpoint_bucket(&mut st, 2, 0.0, 500.0), None);
+        assert_eq!(highway_checkpoint_bucket(&mut st, 2, 499.9, 500.0), None);
+        assert_eq!(highway_checkpoint_bucket(&mut st, 2, 500.0, 500.0), Some(1));
+        assert_eq!(highway_checkpoint_bucket(&mut st, 2, 520.0, 500.0), None);
+        assert_eq!(highway_checkpoint_bucket(&mut st, 2, 1005.0, 500.0), Some(2));
+        // Jumping ahead still records latest bucket once.
+        assert_eq!(highway_checkpoint_bucket(&mut st, 2, 2100.0, 500.0), Some(4));
+        assert_eq!(highway_checkpoint_bucket(&mut st, 2, 1900.0, 500.0), None);
+        // New glide sequence resets bucket state cleanly.
+        assert_eq!(highway_checkpoint_bucket(&mut st, 4, 250.0, 500.0), None);
+        assert_eq!(highway_checkpoint_bucket(&mut st, 4, 501.0, 500.0), Some(1));
+        // Disabled or non-finite values never trigger.
+        assert_eq!(highway_checkpoint_bucket(&mut st, 4, 1500.0, 0.0), None);
+        assert_eq!(highway_checkpoint_bucket(&mut st, 4, f32::NAN, 500.0), None);
     }
 
     #[test]

@@ -68,7 +68,15 @@ pub enum CamGlideMode {
     StreetGlide = 2,
     Orbit = 3,
     Pan360 = 4,
+    /// Zero-sway, ground-following high-speed highway glide (requires host capability bit `HOST_CAP_HIGHWAY_GLIDE`).
+    HighwayGlide = 5,
+    /// Zero-sway, constant-altitude high-speed highway glide (requires host capability bit `HOST_CAP_HIGHWAY_GLIDE`).
+    HighwayGlideFlat = 6,
 }
+
+/// Capability bit in `BenchCamGlide::host_active` advertising host support for
+/// [`CamGlideMode::HighwayGlide`] on `camManager::PreUpdate`.
+pub const HOST_CAP_HIGHWAY_GLIDE: u32 = 1 << 1;
 
 #[repr(C)]
 pub struct BenchCamGlide {

@@ -29,6 +29,14 @@ pub enum CamMode {
     /// Orbits 360 degrees around the scene/chaos center at radius `r` meters
     /// while keeping the camera aimed at the action.
     Orbit(f32),
+    /// Zero-sway, ground-following high-speed glide with velocity-aware
+    /// streaming focus, moving player anchor, and continuous traffic purge
+    /// when `traffic=0` & `parked=0`. Future driving mode target vehicle:
+    /// `Truffade Thrax` (confirmed in VIper's in-game spawn list).
+    HighwayGlide(Vec3),
+    /// Same as [`CamMode::HighwayGlide`], held at constant altitude
+    /// (`target_pos.z + cam_dz`) so overpasses/bridges never disturb Z.
+    HighwayGlideFlat(Vec3),
 }
 
 /// Optional Z-ROX city chaos & explosion stress-test parameters (column 17):
@@ -96,6 +104,36 @@ fn parse_hm(s: &str) -> Option<(u32, u32)> {
 
 fn parse_cam_mode(s: &str) -> CamMode {
     let t = s.trim();
+    if let Some(rest) = t
+        .strip_prefix("hwyglideflat:")
+        .or_else(|| t.strip_prefix("HWYGLIDEFLAT:"))
+        .or_else(|| t.strip_prefix("highwayglideflat:"))
+        .or_else(|| t.strip_prefix("HIGHWAYGLIDEFLAT:"))
+    {
+        let mut it = rest.split(',');
+        if let (Some(x), Some(y), Some(z)) = (
+            it.next().and_then(parse_f32),
+            it.next().and_then(parse_f32),
+            it.next().and_then(parse_f32),
+        ) {
+            return CamMode::HighwayGlideFlat(Vec3::new(x, y, z));
+        }
+    }
+    if let Some(rest) = t
+        .strip_prefix("hwyglide:")
+        .or_else(|| t.strip_prefix("HWYGLIDE:"))
+        .or_else(|| t.strip_prefix("highwayglide:"))
+        .or_else(|| t.strip_prefix("HIGHWAYGLIDE:"))
+    {
+        let mut it = rest.split(',');
+        if let (Some(x), Some(y), Some(z)) = (
+            it.next().and_then(parse_f32),
+            it.next().and_then(parse_f32),
+            it.next().and_then(parse_f32),
+        ) {
+            return CamMode::HighwayGlide(Vec3::new(x, y, z));
+        }
+    }
     if let Some(rest) = t.strip_prefix("streetglide:").or_else(|| t.strip_prefix("STREETGLIDE:")) {
         let mut it = rest.split(',');
         if let (Some(x), Some(y), Some(z)) = (
