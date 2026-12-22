@@ -4580,7 +4580,7 @@ mod tests {
     /// W11B-3 (`51-larp-battlemage bf77580`, GPL-3.0-or-later): ensures every raw heap
     /// `.Interlocked*` site in `shaders/replace/` and `shaders/replace/battlemage/` is
     /// routed through `intel_table_atomics.hlsli` under `LARP_COMMITTED_GUARD`, and that
-    /// `intel_table_atomics.hlsli` masks `SLOT_STRIDES` with ButterCreme's 26-bit
+    /// `intel_table_atomics.hlsli` masks `SLOT_STRIDES` with ButterCream's 26-bit
     /// `VIEW_STRIDE_BITS` (`0x03ffffffu`), never upstream's 30-bit mask.
     #[test]
     fn intel_table_atomics_guard_covers_heap_raw_interlocked_sites() {
@@ -4658,7 +4658,7 @@ mod tests {
         );
 
         // Upstream-exempt water-tile raw counters (`51-larp-battlemage bf77580`) plus 4
-        // ButterCreme-specific single-dword/structured raw UAV counters (not >=64-bin typed R32_UINT).
+        // ButterCream-specific single-dword/structured raw UAV counters (not >=64-bin typed R32_UINT).
         let exempt = [
             "1aa247ed3653b616.compute.hlsl",
             "d3c330847c597f3c.compute.hlsl",

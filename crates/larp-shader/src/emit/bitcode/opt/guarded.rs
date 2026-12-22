@@ -2,7 +2,7 @@
 //! shadow, and material dependency cones feeding one or more `Select` ops.
 //!
 //! Adapted from `01-vodka` (`opt/guarded.rs`, originally `@frizzynero` /
-//! `nerofrizzy/Whiskey v0.1.1`) onto ButterCreme's cycle-aware
+//! `nerofrizzy/Whiskey v0.1.1`) onto ButterCream's cycle-aware
 //! [`super::super::uniform_analysis::UniformAnalysis`].
 //!
 //! Env toggles (default OFF for clean A/B against `ScalarPressure` + `ngfx`):

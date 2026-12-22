@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12PipelineState, ID3D12RootSignature,
 };
 
-/// Architectural guardrail (`V5-B2`): ButterCreme preserves **hint-only** DXR 1.2
+/// Architectural guardrail (`V5-B2`): ButterCream preserves **hint-only** DXR 1.2
 /// SER (`dx::MaybeReorderThread` in RayGen, zero `HitObject`) to prevent the
 /// `0x887A0006` Blackwell TDR observed with `HitObject` pipelines.
 pub(crate) const SER_HINT_ONLY: bool = true;

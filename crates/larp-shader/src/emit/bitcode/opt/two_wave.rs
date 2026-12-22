@@ -1,7 +1,7 @@
 //! S1: Exact 64-thread two-wave entry assignment (`LARP_EXACT_TWO_WAVE`, default ON;
 //! set `0`/`off`/`false`/`no` to disable for A/B profiling).
 //!
-//! Replaces ButterCreme's Wave64-on-Wave32 LDS atomic counter prologue (`Lower::wave_base`,
+//! Replaces ButterCream's Wave64-on-Wave32 LDS atomic counter prologue (`Lower::wave_base`,
 //! `store lds[slot], 0; barrier; lane = waveGetLaneIndex; add = select(lane == 0, 32, 0);
 //! old = atomicrmw add lds[slot], add; base = waveReadLaneFirst(old)`) with a barrier-free,
 //! LDS-free two-wave assignment:

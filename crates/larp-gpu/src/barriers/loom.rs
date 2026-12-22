@@ -10,7 +10,7 @@
 //! 3. **Mangrove `LOOM-PORT-1` soundness rules:**
 //!    - Compute chains track `chain_access` + `chain_any` (`Chain::covers_access`), so
 //!      entries are narrowed only when the chain start actually made `AccessBefore` visible.
-//!    - `Pending` buffers `Global`, `Buffer` (preserving ButterCreme's scoped buffer
+//!    - `Pending` buffers `Global`, `Buffer` (preserving ButterCream's scoped buffer
 //!      barriers!), and `Texture` entries, splitting on both texture and buffer conflicts.
 //!    - `Owed` tracks exact `before` sync and accesses, strips `ACCESS_NO_ACCESS` before
 //!      bit-OR (avoiding D3D12 debug layer ID 1332), checks `Global::global_takes()`, and

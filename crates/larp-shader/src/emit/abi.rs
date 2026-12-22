@@ -3,7 +3,7 @@
 //! bindings leave the descriptor heaps for native root-signature bindings, chosen together under
 //! one DWORD budget.
 //!
-//! Co-design with ButterCreme's 64-DWORD `GlobalGfx` root signature
+//! Co-design with ButterCream's 64-DWORD `GlobalGfx` root signature
 //! (`larp-gpu/src/pipeline/host.rs:3666`):
 //! - Today (console user-data layout): `10` fixed non-UD DWORDs (`t255`, `t254`, `t252`, `t247`,
 //!   `t2`, `t3`) + `24` (`VS_MAX_UD`) + `24` (`PS_MAX_UD`) = `58` fixed DWORDs, leaving
@@ -23,7 +23,7 @@ use crate::ir::Block;
 
 /// Exact D3D12 root-signature DWORD limit.
 pub(crate) const GLOBAL_GFX_TOTAL_DWORDS: u32 = 64;
-/// Non-user-data fixed DWORDs in ButterCreme's `GlobalGfx`:
+/// Non-user-data fixed DWORDs in ButterCream's `GlobalGfx`:
 /// `SLOT_STRIDES` (2) + `SLOT_MEMORY` (2) + `SLOT_TABLES` (1) + `SLOT_TABLES_PS` (1)
 /// + `t2` (2) + `t3` (2) = 10 DWORDs.
 pub(crate) const GLOBAL_GFX_FIXED_DESCRIPTORS: u32 = 10;

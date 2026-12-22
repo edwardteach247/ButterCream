@@ -1339,8 +1339,8 @@ mod tests {
     fn startup_heap_command_quotes_paths_with_spaces() {
         assert_eq!(format_exe_command(std::path::Path::new(r"C:\larp\larp.exe")), r"C:\larp\larp.exe");
         assert_eq!(
-            format_exe_command(std::path::Path::new(r"C:\My Games\ButterCreme\larp.exe")),
-            r#"& "C:\My Games\ButterCreme\larp.exe""#
+            format_exe_command(std::path::Path::new(r"C:\My Games\ButterCream\larp.exe")),
+            r#"& "C:\My Games\ButterCream\larp.exe""#
         );
     }
 

@@ -1,6 +1,6 @@
 // Adapted from Panzanella/linux-native (`nativ64-title/src/hooks/titlefixes.rs`,
 // GPL-3.0-or-later, 13 non-weather retail build 1.0.2.1 fixes only).
-// Weather fixes are intentionally omitted because ButterCreme ships `weather.rs`.
+// Weather fixes are intentionally omitted because ButterCream ships `weather.rs`.
 
 //! Retail build `1.0.2.1` gameplay/AI/physics/UI/vehicle/weapon logic fixes.
 //!

@@ -29,7 +29,7 @@ pub(super) struct Hint {
 static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static RECORDS: Mutex<Table> = Mutex::new(Table::new());
 
-/// One bit per standard ButterCreme runtime host configuration (`PORTABLE_VIEWS = 1_000_000`,
+/// One bit per standard ButterCream runtime host configuration (`PORTABLE_VIEWS = 1_000_000`,
 /// `SINGLES = 1 << 15`, `STAGED = 3 << 16`, default `shader_opt` & `SWITCHES`).
 /// Non-default limits, opt masks, or active `SWITCHES` env overrides return `None` and fall back
 /// directly to the full `translate_structured` search.
@@ -96,7 +96,7 @@ pub(super) fn eligible(c: &Container, native: &NativeProgram) -> bool {
 
 /// Seals `body` against the compile-time `SOURCES` digest and all `SCOPED_DIGESTS`.
 pub(super) fn seal(body: &str) -> blake3::Hash {
-    let mut h = blake3::Hasher::new_derive_key("ButterCreme shader replay v1");
+    let mut h = blake3::Hasher::new_derive_key("ButterCream shader replay v1");
     h.update(crate::SOURCES.as_bytes());
     for &(name, digest) in crate::SCOPED_DIGESTS {
         h.update(name.as_bytes());
@@ -353,7 +353,7 @@ fn digest(shader: &HostShader) -> Digest {
         packed_t252,
         direct_constants,
     } = shader;
-    let mut f = by_hash::Feed(blake3::Hasher::new_derive_key("ButterCreme HostShader v1"));
+    let mut f = by_hash::Feed(blake3::Hasher::new_derive_key("ButterCream HostShader v1"));
     f.u8(*stage as u8);
     f.usize(dxil.len());
     f.0.update(dxil);
@@ -558,7 +558,7 @@ mod tests {
 
     /// Offline generator: seals `src/emit/replay.txt` against final `SOURCES` + `SCOPED_DIGESTS`
     /// and captures verified replay hints from any `.cdxil` containers in `LARP_REPLAY_DIR`
-    /// across standard ButterCreme NVIDIA (wave32 + native F16) and AMD Windows (wave64 + F16)
+    /// across standard ButterCream NVIDIA (wave32 + native F16) and AMD Windows (wave64 + F16)
     /// host profiles.
     #[test]
     #[ignore = "offline replay.txt generator; run with --ignored"]

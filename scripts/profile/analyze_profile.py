@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-ButterCreme Profile Analyzer.
+ButterCream Profile Analyzer.
 
 Turns raw profiler outputs into a concise, agent-ready Markdown report
 (`profile_summary.md`) so optimization work is always driven by real CPU/GPU
 hotspots, lock waits, and memory pressure instead of guesswork.
 
 Supports:
-  --cardtimes-log <path>   Parse ButterCreme diag logs (LARP_CARD_TIMES=1 + drawstat + hitch/slow_call)
+  --cardtimes-log <path>   Parse ButterCream diag logs (LARP_CARD_TIMES=1 + drawstat + hitch/slow_call)
   --nsys-sqlite <path>     Parse NVIDIA Nsight Systems SQLite export (`nsys export --type sqlite`)
   --xperf-txt <path>       Parse Windows ETW `xperf -a profile -detail` CPU sampling output
   --tracy-csv <path>       Parse `tracy-csvexport` zone summary CSV
@@ -1008,8 +1008,8 @@ def analyze_tracy_csv(path: Path) -> list[str]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Analyze ButterCreme profiler artifacts into Markdown.")
-    ap.add_argument("--title", default="ButterCreme Profile Report")
+    ap = argparse.ArgumentParser(description="Analyze ButterCream profiler artifacts into Markdown.")
+    ap.add_argument("--title", default="ButterCream Profile Report")
     ap.add_argument("--cardtimes-log", type=Path)
     ap.add_argument("--nsys-sqlite", type=Path)
     ap.add_argument("--xperf-txt", type=Path)

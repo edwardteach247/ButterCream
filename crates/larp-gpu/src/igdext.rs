@@ -591,7 +591,7 @@ impl IntelExtContext {
             .copied()
             .max_by_key(|v| (v.hw_feature_level, v.api_version, v.revision))?;
 
-        let app_name = wide_z("ButterCreme");
+        let app_name = wide_z("ButterCream");
         let engine_name = wide_z("larp-D3D12X");
         let app_info = IntcExtensionAppInfo1 {
             application_name: app_name.as_ptr(),

@@ -4,7 +4,7 @@
 // buffer UAVs for bins >= 64. Callers pass the already-shifted byte offset `off` (typed views
 // always have `SLOT_SHIFTS == 0`).
 //
-// ButterCreme `SLOT_STRIDES` (`t255, space1`, `crates/larp-shader/src/emit/shader.rs:61-74`):
+// ButterCream `SLOT_STRIDES` (`t255, space1`, `crates/larp-shader/src/emit/shader.rs:61-74`):
 //   bits  0..25: VIEW_STRIDE_BITS (0x03ffffffu) -- NOT 0x3fffffffu (bits 26..29 hold
 //                VIEW_CONSTANT, VIEW_SHIFT_MASK, and VIEW_STRUCTURE).
 //   bit  30:     VIEW_SIGNED      (0x40000000u)

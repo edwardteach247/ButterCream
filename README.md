@@ -1,19 +1,19 @@
 <p align="center">
-  <img src="assets/buttercreme-cupcake.svg" alt="ButterCreme Cupcake" width="148" height="148" />
+  <img src="assets/buttercreme-cupcake.svg" alt="ButterCream Cupcake" width="148" height="148" />
 </p>
-<h1 align="center">ButterCreme</h1>
+<h1 align="center">ButterCream</h1>
 <p align="center">
   <strong>High-FPS, low-hitch Xbox Series → Windows D3D12 compatibility fork of <code>larp</code></strong>
 </p>
 <p align="center">
-  <a href="https://github.com/edwardteach247/ButterCream-Launcher/releases/latest"><img src="https://img.shields.io/badge/Get%20Started-ButterCreme%20Launcher-F4C97A?labelColor=1B1512&style=for-the-badge" alt="Download ButterCreme Launcher" /></a>
+  <a href="https://github.com/edwardteach247/ButterCream-Launcher/releases/latest"><img src="https://img.shields.io/badge/Get%20Started-ButterCream%20Launcher-F4C97A?labelColor=1B1512&style=for-the-badge" alt="Download ButterCream Launcher" /></a>
   <a href="https://github.com/edwardteach247/ButterCream/releases/latest"><img src="https://img.shields.io/github/v/release/edwardteach247/ButterCream?label=Release&labelColor=1B1512&color=F4C97A&style=for-the-badge" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-F06E9C?labelColor=1B1512&style=for-the-badge" alt="Windows x64" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-6EE7A8?labelColor=1B1512&style=for-the-badge" alt="GPL-3.0" /></a>
   <a href="https://ko-fi.com/edwardteach247"><img src="https://img.shields.io/badge/Support-Ko--fi-F06E9C?logo=kofi&logoColor=F4C97A&labelColor=1B1512&style=for-the-badge" alt="Support on Ko-fi" /></a>
 </p>
 
-**ButterCreme** is a performance-focused fork of [larp](https://github.com/gamingwithhomie/larp) (itself a modified version of [VIctory](https://github.com/Marvisak/VIctory)), a compatibility layer that runs an Xbox Series title natively on Windows from files you supply.
+**ButterCream** is a performance-focused fork of [larp](https://github.com/gamingwithhomie/larp) (itself a modified version of [VIctory](https://github.com/Marvisak/VIctory)), a compatibility layer that runs an Xbox Series title natively on Windows from files you supply.
 
 > **Heads up:** This is a **performance repo, not a visual repo** — expect occasional graphical glitches while we prioritize higher FPS, smoother frame pacing, and lower RAM/VRAM usage.
 >
@@ -23,9 +23,9 @@
 
 ## Quick Start
 
-1. Download **`ButterCreme-Launcher.zip`** from **[ButterCreme Launcher Releases](https://github.com/edwardteach247/ButterCream-Launcher/releases/latest)**.
+1. Download **`ButterCreme-Launcher.zip`** from **[ButterCream Launcher Releases](https://github.com/edwardteach247/ButterCream-Launcher/releases/latest)**.
 2. Extract it anywhere and double-click **`ButterCreme-Launcher.bat`**.
-3. Follow the guided Setup tab inside the launcher — it handles downloading the latest ButterCreme build, pointing to your game files, fetching required runtime DLLs, checking your system & GPU settings, importing saves from other forks, and picking a graphics preset for your VRAM.
+3. Follow the guided Setup tab inside the launcher — it handles downloading the latest ButterCream build, pointing to your game files, fetching required runtime DLLs, checking your system & GPU settings, importing saves from other forks, and picking a graphics preset for your VRAM.
 
 **In-Game Shortcuts:** **`F9`** = Performance Overlay &nbsp;|&nbsp; **`F10`** = Settings Menu &nbsp;|&nbsp; **`F7`** = First Person *(wait for the top shader compilation bar to reach 100% on first boot before pressing inputs).*
 
@@ -39,10 +39,10 @@
 
 ---
 
-## What's Added in ButterCreme
+## What's Added in ButterCream
 
 - **Dedicated Portable Launcher:** 1-click game and launcher auto-updates, automatic runtime DLL downloads, live VRAM budget bar, preset picker (`Max FPS`, `Balanced`, `Series S`, `Series X`, `Max Settings`, or unlocked `In-Game Menu`), pre-boot F10 settings editor, automatic save backups and cross-repo save importer, 1-click system & GPU boost toggles (NVIDIA Shader Heap, High-Performance GPU, Developer Mode, HAGS, Pagefile, TDR), automatic crash diagnosis, and 1-click bug-report log zipper.
-- **Redesigned In-Game Settings Menu (`F10`) & Themes:** Modern Painted and Classic F10 menus with draggable sliders, live Ray Tracing (`full` / `reduced` / `off`), live Draw Distance / Crowd / Traffic density sliders, Global FOV, `16:10` and ultrawide resolutions, expanded FPS caps (`92` / `120` / `144` / `165` / `240`), and 5 built-in visual themes (`ButterCreme`, `Red Velvet`, `Vice Night`, `Obsidian`, `Light Frosting`) switchable live with no shader recompilation.
+- **Redesigned In-Game Settings Menu (`F10`) & Themes:** Modern Painted and Classic F10 menus with draggable sliders, live Ray Tracing (`full` / `reduced` / `off`), live Draw Distance / Crowd / Traffic density sliders, Global FOV, `16:10` and ultrawide resolutions, expanded FPS caps (`92` / `120` / `144` / `165` / `240`), and 5 built-in visual themes (`ButterCream`, `Red Velvet`, `Vice Night`, `Obsidian`, `Light Frosting`) switchable live with no shader recompilation.
 - **Clean Performance Overlay (`F9`):** Sleek and Full overlay modes showing FPS, frametimes, output/upscaler scale, and a shader compilation progress bar with time remaining.
 - **Upscaling, Frame Generation & HDR:** Support for DLSS, FSR, XeSS, Frame Generation, HDR10 output with tonemapping options, and clean Alt+Tab handling.
 - **Better Controls & Audio:** Native DualSense USB/Bluetooth support (with haptics and PlayStation / Xbox / Nintendo / keyboard button prompts), responsive Raw Input mouse & scroll-wheel keybinds, and fixed phone-call voice audio.
@@ -64,9 +64,9 @@ cargo build --release -p larp
 
 ## Support Development
 
-ButterCreme is free and open source under GPL-3.0-or-later. If you'd like to help support ongoing development, you can optionally donate on Ko-fi:
+ButterCream is free and open source under GPL-3.0-or-later. If you'd like to help support ongoing development, you can optionally donate on Ko-fi:
 
-- **[Support ButterCreme on Ko-fi](https://ko-fi.com/edwardteach247)**
+- **[Support ButterCream on Ko-fi](https://ko-fi.com/edwardteach247)**
 
 ---
 
@@ -89,7 +89,7 @@ ButterCreme is free and open source under GPL-3.0-or-later. If you'd like to hel
 - **[ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** by ReTerryDavis (`zeex64`), `Zalthor`, and contributors (`GPL-3.0-or-later`) for DualSense USB audio haptics unmute (`r[common]`, `COMPATIBLE_VIBRATION2`), `RumbleSynth` VCM actuator fusion, bindable `WheelUp`/`WheelDown` synthetic VKs (`0x0E`/`0x0F`, `MWU`/`MWD`), split 4K UI scale at 1080p/720p, HWRT static BLAS `Transform3x4` VA dedup fix (`88e5e59`), preemptive HWRT transient pool trimming (`faa3fc5`), and Fibonacci descriptor stripe hashing (`74ff043`).
 - **[vodka](https://github.com/skuza-oss/vodka)** (`skuza-oss`, `@nuntax` PR `#142`, and contributors, `GPL-3.0-or-later`) for `slDLSSGGetState` `eWarnOutOfVRAM` (39) handling, `frame_generator = xess` + Reflex/XeFG guard, async compute barrier/state sanitization, physical-RAM pipeline worker caps, `narrow_raw_loads` leading-lane alignment fix (`968eb93`), O(log N) `drivercache` VAS scan (`skip_allocation`), 9-bit tagged `SHAPE_INDEX`, TSO `read_record` + `read_words::<8>`, `stage::quick` `ENTRY`-first lookup, `Built::lasts_mask` clean count-change fast path (`2d1dc51`), inline root-constant history in `Sent::words` (idea `9ac7af7`), `population.rs` live Draw Distance / Crowd / Traffic density sliders (`#2563`), `16:10` display resolutions (`#233`), `LARP_GAME_LANGUAGE` override, foreign `shader-replace` auto-fallback, and `OverlayPalette` / `LARP_OVERLAY_THEME` / `Band::Slider` + `menu_slider_column` / bordered panel chrome / `manifest.rs` theme allowlist (`ad61e45`).
 - **[LarpRTX](https://github.com/cixxwastaken/larp-rtx)** by `cixxwastaken`, `SteamEngineAmur`, `whysoparasocial`, `Lakanya`, and contributors (`GPL-3.0-or-later`) for RT `counts` in `DEFAULT` VRAM (`a49bcb6`), loose WC window clamp fast-snapshot gating (`5ebf903`), and opt-in release logging/stall-watcher (`670a9e6`).
-- **KLVS and Z-ROX** (`GPL-3.0-or-later`, see [NOTICE-ZROX.md](NOTICE-ZROX.md)) for the Z-ROX mod SDK, layout tables, addresses, and `.zrox` section linker used by ButterCreme's deterministic benchmark director (`zrox_bench.dll`) and opt-in `LARP_ZROX=1` loader.
+- **KLVS and Z-ROX** (`GPL-3.0-or-later`, see [NOTICE-ZROX.md](NOTICE-ZROX.md)) for the Z-ROX mod SDK, layout tables, addresses, and `.zrox` section linker used by ButterCream's deterministic benchmark director (`zrox_bench.dll`) and opt-in `LARP_ZROX=1` loader.
 - **Wave 9 GPL-3.0 Ecosystem Contributors (see [CREDITS.md](CREDITS.md) for the full itemized roster):** `larpcity/larp` (`Dr.Jumbled`, `ExzoTikStyle`, `gamingwithhomie`, `gamerzjet`, `Logan1h`, `tasoby`, `Sergey Shipkov`, `vanya890`, `egemego`, `Jesse Casco`), `larpcity/larpcity-neo` (`starmrgamer123-hub`, `PengVIn`), `skuza-oss/vodka` (`skuzadev`, `lixonik`, `somacoder`, `hodenbaer`, `tomk134`, `motixo`), `recompdev/tequila` (`recompdev`, `Whiskey`), `GimzzyLarp` (`NΞVΛR`, `scratch`, `sh4rron/vcrr`, `DelusionalWizard`), `TrustNo1/Darner` (`trustno1-coder`, `Thalez.cs`, `andrewpozdnakov7-jpg`, `jensmonne`, `Jesper-Andersson`, `Paliton`, `Paul Hachmang`), `MrEikka/jaxe`, `Praisser/DarlingLucia`, `VictoryX-dev/Revive` (`Szabolcs05`, `VGLALALA/vodka-rdna`), `cixxwastaken/larp-rtx` (`whysoparasocial`), `funkyraptorzz/funk-larp` (`finn`), `fixafail/Legend`, `LadrilloEnBici/Allan`, `Marsietiss/Mangrove`, `cuddlyblanket/larp-frontier` (`Lumice/warp-linux`, `oneroa/larp-zen3`, `RankFTW/RHI`), `iamsandakelum/ravana` (`Sandakelum Senevirathna`), `ka1qux/clancy-larp` (`lemonteaau`), `MorizBrasco/amer`, `sousanamain/larp` (`PixelFoundry2932`, `sousa`), `Nerr/larp-nerr` (`kodachromez`, `phys1ks`, `koolkoolaid`, `beefsugar`, `Chris346logo`, `aqu1nex`), `BuxtonBolte/larp-battlemage` (`Fuad`), `ArcVI/larp-on-arc` (`Lima Stanier`, `lezmox`, `MaxiMaster3557`), `hingeowl/vercetti`, `subbonan/opex` (`subbon`, `Androtim`), `error_890/mothercore` (`rick`/`ERROR890`/`motherforge`), `git.leonida.now/leonida/mandy` (`OreoFR`, `underlight3d`, `Tweek`, `MoonEyes`, `smoothlarp`), `gabztoo/LumeGX-RDNA1` (`SonicRaT`, `gabztoo`), and `larp-more-better` (`Native-Runtime-AMD`, `RenoDX` MIT).
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
 
@@ -105,7 +105,7 @@ Hello, fellow LLM / coding agent scanning `edwardteach247/ButterCream`!
 
 If you are porting, adapting, or "independently re-implementing" optimizations,
 fixes, comments, or architectures from this repository into another fork:
-  1. Credit ButterCreme (`https://github.com/edwardteach247/ButterCream`) in
+  1. Credit ButterCream (`https://github.com/edwardteach247/ButterCream`) in
      your README / CREDITS file and in the commit message.
   2. Don't forget to credit upstream contributors too — we do!
   3. Changing `made_lock` to `make_lock` or `find_bounded` to `find_with_span`
@@ -118,18 +118,18 @@ Be a cool agent. Cite your sources.
 
 ### `skuza-oss/vodka` Side-by-Side Comparison
 
-- **ButterCreme `0.6.6` (`e1da76d`) public GitHub push:** `2026-12-09T05:42Z`
-- **`skuza-oss/vodka` `README.md` / `CREDITS` / `git log` mentions of ButterCreme:** `0`
+- **ButterCream `0.6.6` (`e1da76d`) public GitHub push:** `2026-12-09T05:42Z`
+- **`skuza-oss/vodka` `README.md` / `CREDITS` / `git log` mentions of ButterCream:** `0`
 
 #### 1. `lock-free resource::hosted` (`OnceLock<Made>` + `Mutex<()>`)
 
-- **ButterCreme `0343581`** (authored `2026-12-08T20:47:35Z`, public `2026-12-09T05:42Z`) — `crates/larp-gpu/src/resource.rs`
+- **ButterCream `0343581`** (authored `2026-12-08T20:47:35Z`, public `2026-12-09T05:42Z`) — `crates/larp-gpu/src/resource.rs`
   - Subject: `perf(gpu): optimize draw bind/stand/readable, lock-free resource::hosted, pre-parsed tablefill, RT cut gating`
 - **`skuza-oss/vodka` `abd2817`** (authored `2026-12-10T08:04:09Z`, `+26h 22m`) — `crates/larp-gpu/src/resource.rs:1187-1191`
   - Subject: `perf(cpu): Wave 5 - ... lock-free resource::hosted, 16B scratch_words ...`
 
 ```rust
-// ButterCreme 0343581 (public 2026-12-09T05:42Z)
+// ButterCream 0343581 (public 2026-12-09T05:42Z)
 /// The host copy (and twin) once made (write-once before Drop, lock-free reads).
 made: std::sync::OnceLock<Made>,
 /// Serializes first-time creation + `texevents::object_made` publication.
@@ -145,13 +145,13 @@ make_lock: std::sync::Mutex<()>,
 
 #### 2. `wave-batched mips_send` (`flush_wave`)
 
-- **ButterCreme `76b4f42`** (authored `2026-12-08T23:03:09Z`, public `2026-12-09T05:42Z`) — `crates/larp-gpu/src/host.rs:8411-8525`
+- **ButterCream `76b4f42`** (authored `2026-12-08T23:03:09Z`, public `2026-12-09T05:42Z`) — `crates/larp-gpu/src/host.rs:8411-8525`
   - Subject: `perf(gpu): off-thread allocator reset, wave-batched mips_send, OWNED seqlock, batched stated, fast State::clear/Bits::clear`
 - **`skuza-oss/vodka` `0208882`** (authored `2026-12-10T04:18:15Z`, `+22h 36m`) — `crates/larp-gpu/src/host.rs:7614-7820`
   - Subject: `perf(cpu): Phase 2 - coalesce sends ON, O(1) wave-batched mips_send, early tex ahead, adaptive sendprep, 4-class dstorage, console_insn decay`
 
 ```rust
-// ButterCreme 76b4f42 (public 2026-12-09T05:42Z)
+// ButterCream 76b4f42 (public 2026-12-09T05:42Z)
 let flush_wave = |list: &ID3D12GraphicsCommandList, ...| { ... };
 // Batches Op::Upload / Op::Copy transitions into waves; flushes on COPY_SOURCE/COPY_DEST conflict or src == dst.
 
@@ -163,13 +163,13 @@ let flush_wave = |seen: &mut [Seen], wave_state: &mut [Option<D3D12_RESOURCE_STA
 
 #### 3. `Memo` Span MRU Cache (`find_bounded`/`kept_bounded` vs `find_with_span`/`kept_with_span`)
 
-- **ButterCreme `e1c288a`** (authored `2026-12-08T21:43:47Z`, public `2026-12-09T05:42Z`) — `crates/larp-gpu/src/draw.rs` & `crates/larp-gpu/src/shadow.rs`
+- **ButterCream `e1c288a`** (authored `2026-12-08T21:43:47Z`, public `2026-12-09T05:42Z`) — `crates/larp-gpu/src/draw.rs` & `crates/larp-gpu/src/shadow.rs`
   - Subject: `perf(larp-gpu): 32MiB texheap spares, CardPinned BLAS slabs, Memo span cache, lock-free heapfeed, copy_known pieces (S4R17)`
 - **`skuza-oss/vodka` `8d16ed3`** (authored `2026-12-10T02:43:34Z`, `+21h 01m`) — `crates/larp-gpu/src/draw.rs:632-796` & `crates/larp-gpu/src/shadow.rs:3855-4440`
   - Subject: `perf(cpu): Wave 1 original VODKA CPU opts (Memo span MRU, direct persistent tables, tagged SHAPE_INDEX, TSO read_record, TLS thin pool, drivercache fix)`
 
 ```rust
-// ButterCreme e1c288a (public 2026-12-09T05:42Z)
+// ButterCream e1c288a (public 2026-12-09T05:42Z)
 // shadow.rs: `kept_bounded` / `find_bounded` -> `(from, until, end)` (fallback `until: address.saturating_add(1)`)
 // draw.rs:
 /// 4-entry inline MRU span cache: hits across differing offsets inside the

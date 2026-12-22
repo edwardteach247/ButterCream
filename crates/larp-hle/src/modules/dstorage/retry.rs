@@ -4,7 +4,7 @@
 //! `source_size` omits up to 4 trailing bytes of the RFC 1950 Adler-32 trailer.
 //!
 //! Only invoked on the cold retry path after both the initial decode and
-//! ButterCreme's uncached `FILE_FLAG_NO_BUFFERING` reread fail with
+//! ButterCream's uncached `FILE_FLAG_NO_BUFFERING` reread fail with
 //! `INVALID_DATA`. Never mutates `out` unless the completed stream fills
 //! `out` completely with a valid `zlib-rs` checksum.
 //!

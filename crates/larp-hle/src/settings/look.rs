@@ -9,7 +9,7 @@
 //! over the game by each pixel's alpha (`larp_gpu::overlay`): the
 //! background 20% see-through, the text and the controls solid. The layout
 //! is that of a 1920 x 1080 reference, scaled and kept in a 16:9 area in
-//! the middle (exclusive full-screen ButterCreme painted UI).
+//! the middle (exclusive full-screen ButterCream painted UI).
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -1312,7 +1312,7 @@ impl LookPalette {
     }
 }
 
-/// Draws the original anti-aliased vector ButterCreme Cupcake emblem centered at `(cx, cy)` with radius `r`.
+/// Draws the original anti-aliased vector ButterCream Cupcake emblem centered at `(cx, cy)` with radius `r`.
 fn draw_cupcake_icon(c: &mut Canvas, cx: f32, cy: f32, r: f32, lp: &LookPalette) {
     // Circular dark-espresso badge frame with thin gold ring so the emblem pops on any backdrop.
     c.disc(cx, cy, r, (0x12, 0x0E, 0x0C));
@@ -1337,7 +1337,7 @@ fn draw_cupcake_icon(c: &mut Canvas, cx: f32, cy: f32, r: f32, lp: &LookPalette)
         c.line((tx, cup_top + r * 0.05), (bx, cup_bot - r * 0.05), (r * 0.075).max(1.0), cup_rib);
     }
 
-    // 2. Layered whipped Buttercreme frosting swirls (base gold swirl + upper vanilla cream swirl).
+    // 2. Layered whipped ButterCream frosting swirls (base gold swirl + upper vanilla cream swirl).
     let swirl_y = cy - r * 0.06;
     c.capsule(cx - r * 0.56, swirl_y - r * 0.16, r * 1.12, r * 0.34, lp.accent);
     c.capsule(cx - r * 0.42, swirl_y - r * 0.36, r * 0.84, r * 0.30, lp.accent_light);
@@ -1994,7 +1994,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let help_font = (BODY_FACE, geo.px(25.0), 400);
     let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
-    // Header: mini anti-aliased ButterCreme Cupcake emblem + two-tone title ("BUTTERCREME" gold + rest vanilla).
+    // Header: mini anti-aliased ButterCream Cupcake emblem + two-tone title ("BUTTERCREAM" gold + rest vanilla).
     draw_cupcake_icon(&mut c, geo.x(50.0), geo.y(45.0), geo.s(18.0), &lp);
     let title_font = (TITLE_FACE, geo.px(37.0), 400);
     if let Some((brand, rest)) = v.title.split_once(' ') {
@@ -2004,7 +2004,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     } else {
         c.text(geo.x(76.0), geo.y(45.0), &v.title, title_font, lp.accent);
     }
-    // Tab bar: slanted translucent blocks, active tab in Buttercreme Gold with Deep Espresso ink.
+    // Tab bar: slanted translucent blocks, active tab in ButterCream Gold with Deep Espresso ink.
     let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
     let tmid = (ty0 + ty1) / 2.0;
     let (key_l, key_r) = if v.pad { ("LB", "RB") } else { ("Q", "E") };
@@ -2348,7 +2348,7 @@ mod tests {
         };
         View {
             chinese: false,
-            title: "BUTTERCREME SETTINGS".into(),
+            title: "BUTTERCREAM SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
             lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],
@@ -2401,7 +2401,7 @@ mod tests {
         std::fs::write(path, ppm).unwrap();
     }
 
-    /// Writes multi-theme ButterCreme F10 preview PPMs into `LARP_BRAND_SHOT_DIR` for visual QA.
+    /// Writes multi-theme ButterCream F10 preview PPMs into `LARP_BRAND_SHOT_DIR` for visual QA.
     #[test]
     #[ignore = "writes preview PPMs; run with LARP_BRAND_SHOT_DIR"]
     fn brand_ui_gallery() {
@@ -2410,7 +2410,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let mut realistic = View {
             chinese: false,
-            title: "BUTTERCREME SETTINGS".into(),
+            title: "BUTTERCREAM SETTINGS".into(),
             tabs: vec![
                 "GRAPHICS".into(),
                 "PERFORMANCE".into(),
@@ -2456,9 +2456,9 @@ mod tests {
                 Line::Heading("WORLD & STREAMING".into()),
                 Line::Row {
                     label: "Menu theme".into(),
-                    value: "ButterCreme".into(),
+                    value: "ButterCream".into(),
                     values: vec![
-                        "ButterCreme".into(),
+                        "ButterCream".into(),
                         "Red Velvet".into(),
                         "Vice Night".into(),
                         "Obsidian".into(),
@@ -2507,7 +2507,7 @@ mod tests {
                 ]
                 .map(|(k, w)| (w.to_owned(), k)),
                 reset_title: "RESET ALL?".into(),
-                reset_text: "Restore default ButterCreme settings.".into(),
+                reset_text: "Restore default ButterCream settings.".into(),
                 yes: "YES".into(),
                 no: "NO".into(),
             },
@@ -2533,8 +2533,8 @@ mod tests {
             std::fs::write(dir.join(name), ppm).unwrap();
         };
 
-        larp_gpu::overlay::set_theme("buttercreme");
-        write_ppm("01-f10-painted-buttercreme.ppm", &realistic);
+        larp_gpu::overlay::set_theme("buttercream");
+        write_ppm("01-f10-painted-buttercream.ppm", &realistic);
 
         larp_gpu::overlay::set_theme("frosting");
         write_ppm("03-f10-painted-frosting.ppm", &realistic);
@@ -2542,7 +2542,7 @@ mod tests {
         larp_gpu::overlay::set_theme("velvet");
         write_ppm("04-f10-painted-velvet.ppm", &realistic);
 
-        larp_gpu::overlay::set_theme("buttercreme");
+        larp_gpu::overlay::set_theme("buttercream");
         realistic.ask_close = true;
         write_ppm("02-f10-painted-close-modal.ppm", &realistic);
     }

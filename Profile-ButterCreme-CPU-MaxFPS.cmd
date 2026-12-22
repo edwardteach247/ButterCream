@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 set "ROOT=%~dp0"
 echo ===========================================================================
-echo  ButterCreme CPU / D3D12 Profiler (MaxFPS Release)
+echo  ButterCream CPU / D3D12 Profiler (MaxFPS Release)
 echo  TIP: Right-click -^> Run as Administrator to unlock full CPU call-stacks
 echo       (PDB symbolicated), WDDM VRAM trace, and 1kHz hardware GPU metrics.
 echo ===========================================================================

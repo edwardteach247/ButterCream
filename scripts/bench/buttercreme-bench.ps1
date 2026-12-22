@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Automated hands-free benchmark runner for ButterCreme.
+    Automated hands-free benchmark runner for ButterCream.
     Drives native Xbox controller input via LARP_PAD_FILE, captures exact
     per-frame microsecond intervals (LARP_FRAME_TIMES_FILE) + single-frame
     hitch attribution (LARP_HITCH_MS), and writes reports + cycle_ledger.md
@@ -346,8 +346,8 @@ if ($ExtraArgs) {
     $cliArgs += $ExtraArgs
 }
 
-Write-Host "[buttercreme-bench] Starting $runName (profile=$Profile mode=$Mode hitch=${HitchMs}ms stand=${standS}s motion=${motionS}s)"
-Write-Host "[buttercreme-bench] Output: $runDir"
+Write-Host "[buttercream-bench] Starting $runName (profile=$Profile mode=$Mode hitch=${HitchMs}ms stand=${standS}s motion=${motionS}s)"
+Write-Host "[buttercream-bench] Output: $runDir"
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $worldEnteredS = -1.0
@@ -372,7 +372,7 @@ try {
     $null = $proc.Handle
 
     # 1. Wait for startup
-    Write-Host "[buttercreme-bench] Waiting for game startup..."
+    Write-Host "[buttercream-bench] Waiting for game startup..."
     while ($sw.Elapsed.TotalSeconds -lt $winTimeoutS -and -not $proc.HasExited) {
         Poll-Logs
         $proc.Refresh()
@@ -385,7 +385,7 @@ try {
     try { $null = [LarpBenchWinShow]::EnsureVisible($proc.Id) } catch {}
 
     # 2. Wait for startup pipeline prewarm to settle, then press A until draws >= worldDraws
-    Write-Host ("[buttercreme-bench] Boot detected at {0:F1}s; waiting {1}s before menu input..." -f $sw.Elapsed.TotalSeconds, $menuWaitS)
+    Write-Host ("[buttercream-bench] Boot detected at {0:F1}s; waiting {1}s before menu input..." -f $sw.Elapsed.TotalSeconds, $menuWaitS)
     $waitUntil = $sw.Elapsed.TotalSeconds + $menuWaitS
     while ($sw.Elapsed.TotalSeconds -lt $waitUntil -and -not $proc.HasExited -and -not $script:logState.WorldEntered) {
         Poll-Logs
@@ -403,11 +403,11 @@ try {
         if ($script:logState.WorldEntered) { break }
         if ($sw.Elapsed.TotalSeconds -ge $nextPress) {
             if ($script:logState.LatestMaking -gt 0 -and $sw.Elapsed.TotalSeconds -lt 30.0) {
-                Write-Host ("[buttercreme-bench]   Prewarming pipelines ({0} left) at {1:F1}s..." -f $script:logState.LatestMaking, $sw.Elapsed.TotalSeconds)
+                Write-Host ("[buttercream-bench]   Prewarming pipelines ({0} left) at {1:F1}s..." -f $script:logState.LatestMaking, $sw.Elapsed.TotalSeconds)
             } else {
                 $presses++
                 Append-Pad ("{0} {1}" -f $menuCtrl, $menuHoldS.ToString("0.###", [System.Globalization.CultureInfo]::InvariantCulture))
-                Write-Host ("[buttercreme-bench] Press #{0} ({1} {2}s) at {3:F1}s (draws={4}, fps={5:F1}, making={6})" -f $presses, $menuCtrl, $menuHoldS, $sw.Elapsed.TotalSeconds, $script:logState.LatestDraws, $script:logState.LatestFps, $script:logState.LatestMaking)
+                Write-Host ("[buttercream-bench] Press #{0} ({1} {2}s) at {3:F1}s (draws={4}, fps={5:F1}, making={6})" -f $presses, $menuCtrl, $menuHoldS, $sw.Elapsed.TotalSeconds, $script:logState.LatestDraws, $script:logState.LatestFps, $script:logState.LatestMaking)
             }
             $nextPress = $sw.Elapsed.TotalSeconds + $menuRetryS
         }
@@ -418,27 +418,27 @@ try {
 
     $worldEnteredS = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
     if ($tourMode) {
-        Write-Host ("[buttercreme-bench] World entered at {0}s (draws={1}, fps={2:F1})! Handing off to zrox_bench tour ({3})..." -f $worldEnteredS, $script:logState.LatestDraws, $script:logState.LatestFps, (Split-Path $tourPath -Leaf))
+        Write-Host ("[buttercream-bench] World entered at {0}s (draws={1}, fps={2:F1})! Handing off to zrox_bench tour ({3})..." -f $worldEnteredS, $script:logState.LatestDraws, $script:logState.LatestFps, (Split-Path $tourPath -Leaf))
         $tourDeadline = $sw.Elapsed.TotalSeconds + 900
         $nextTourLog = $sw.Elapsed.TotalSeconds + 15
         while (-not $proc.HasExited -and $sw.Elapsed.TotalSeconds -lt $tourDeadline) {
             Poll-Logs
             Sample-Process $proc $sw "tour"
             if ($sw.Elapsed.TotalSeconds -ge $nextTourLog) {
-                Write-Host ("[buttercreme-bench]   Tour running ({0:F0}s elapsed, fps={1:F1}, draws={2}, making={3})" -f $sw.Elapsed.TotalSeconds, $script:logState.LatestFps, $script:logState.LatestDraws, $script:logState.LatestMaking)
+                Write-Host ("[buttercream-bench]   Tour running ({0:F0}s elapsed, fps={1:F1}, draws={2}, making={3})" -f $sw.Elapsed.TotalSeconds, $script:logState.LatestFps, $script:logState.LatestDraws, $script:logState.LatestMaking)
                 $nextTourLog = $sw.Elapsed.TotalSeconds + 15
             }
             Start-Sleep -Seconds $sampleS
         }
         if (-not $proc.HasExited) {
-            Write-Host "[buttercreme-bench] Tour timed out after 900s; shutting down."
+            Write-Host "[buttercream-bench] Tour timed out after 900s; shutting down."
             $proc.Kill()
             $null = $proc.WaitForExit(5000)
         }
         try { $null = $proc.WaitForExit(5000) } catch {}
         $exitCode = $proc.ExitCode
     } else {
-        Write-Host ("[buttercreme-bench] World entered at {0}s (draws={1}, fps={2:F1})! Starting {3}s warmup..." -f $worldEnteredS, $script:logState.LatestDraws, $script:logState.LatestFps, $warmupS)
+        Write-Host ("[buttercream-bench] World entered at {0}s (draws={1}, fps={2:F1})! Starting {3}s warmup..." -f $worldEnteredS, $script:logState.LatestDraws, $script:logState.LatestFps, $warmupS)
 
         # 3. Warmup phase
         $phaseEnd = $sw.Elapsed.TotalSeconds + $warmupS
@@ -453,7 +453,7 @@ try {
         $standWallStart = $sw.Elapsed.TotalSeconds
         $standStartMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         Poll-Logs
-        Write-Host ("[buttercreme-bench] Phase STAND starting ({0}s, unix_ms={1}, fps={2:F1}, draws={3})..." -f $standS, $standStartMs, $script:logState.LatestFps, $script:logState.LatestDraws)
+        Write-Host ("[buttercream-bench] Phase STAND starting ({0}s, unix_ms={1}, fps={2:F1}, draws={3})..." -f $standS, $standStartMs, $script:logState.LatestFps, $script:logState.LatestDraws)
 
         $nextLog = $sw.Elapsed.TotalSeconds + 30
         $phaseEnd = $standWallStart + $standS
@@ -462,7 +462,7 @@ try {
             Sample-Process $proc $sw "stand"
             if ($sw.Elapsed.TotalSeconds -ge $nextLog) {
                 $rem = [Math]::Max(0, [int]($phaseEnd - $sw.Elapsed.TotalSeconds))
-                Write-Host ("[buttercreme-bench]   STAND progress: {0}s left (fps={1:F1}, draws={2}, making={3})" -f $rem, $script:logState.LatestFps, $script:logState.LatestDraws, $script:logState.LatestMaking)
+                Write-Host ("[buttercream-bench]   STAND progress: {0}s left (fps={1:F1}, draws={2}, making={3})" -f $rem, $script:logState.LatestFps, $script:logState.LatestDraws, $script:logState.LatestMaking)
                 $nextLog = $sw.Elapsed.TotalSeconds + 30
             }
             $sleepMs = [Math]::Min($sampleS * 1000, [Math]::Max(100, [int](($phaseEnd - $sw.Elapsed.TotalSeconds) * 1000)))
@@ -476,7 +476,7 @@ try {
         $motionStartMs = $standEndMs + 1
         $motionWallStart = $sw.Elapsed.TotalSeconds
         $motionWallEnd = $motionWallStart + $motionS
-        Write-Host ("[buttercreme-bench] Phase MOTION (Boat RT + 360 camera) starting ({0}s, unix_ms={1})..." -f $motionS, $motionStartMs)
+        Write-Host ("[buttercream-bench] Phase MOTION (Boat RT + 360 camera) starting ({0}s, unix_ms={1})..." -f $motionS, $motionStartMs)
 
         Append-Pad "clear"
         $heldTokens = New-Object System.Collections.Generic.List[string]
@@ -526,15 +526,15 @@ try {
         }
         Append-Pad "clear"
         $motionEndMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-        Write-Host ("[buttercreme-bench] Phase MOTION complete at unix_ms={0}. Waiting 5.5s for final frame_times flush..." -f $motionEndMs)
+        Write-Host ("[buttercream-bench] Phase MOTION complete at unix_ms={0}. Waiting 5.5s for final frame_times flush..." -f $motionEndMs)
         Start-Sleep -Milliseconds 5500
 
         # 6. Clean shutdown
-        Write-Host "[buttercreme-bench] Requesting clean shutdown..."
+        Write-Host "[buttercream-bench] Requesting clean shutdown..."
         if (-not $proc.HasExited) {
             $null = $proc.CloseMainWindow()
             if (-not $proc.WaitForExit(10000)) {
-                Write-Host "[buttercreme-bench] Process still open after 10s; terminating cleanly."
+                Write-Host "[buttercream-bench] Process still open after 10s; terminating cleanly."
                 $proc.Kill()
                 $null = $proc.WaitForExit(5000)
             }

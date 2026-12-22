@@ -1,7 +1,7 @@
 // Z-ROX attribution (GPL-3.0-or-later, section 7(b)):
 // Built on the Z-ROX SDK by KLVS and Z-ROX. See `NOTICE-ZROX.md`.
 
-//! Minimal freestanding `no_std` benchmark director DLL for ButterCreme.
+//! Minimal freestanding `no_std` benchmark director DLL for ButterCream.
 //!
 //! Explicitly excludes Scaleform menus, input gates, hotkeys, and background
 //! scanners so benchmark hook overhead stays well under 50 us per tick.

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-ButterCreme Guest RAGE 9 Symbolizer (Wave A.3 / OBS #1)
+ButterCream Guest RAGE 9 Symbolizer (Wave A.3 / OBS #1)
 
 Resolves raw `larp-image+0x...` (or `game.exe+0x...`) RVAs from ETW/PerfView/
 AMD uProf/Tracy/crash stack traces into:
-  1. Named ButterCreme-known RAGE 9 functions & hooked sites (from repo RVA anchors), and
+  1. Named ButterCream-known RAGE 9 functions & hooked sites (from repo RVA anchors), and
   2. Exact PE `.pdata` (`IMAGE_RUNTIME_FUNCTION_ENTRY`) function start + byte offset
      (e.g., `sub_1423A1080+0x4c`) when given the guest PE image path.
 
@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-# Known retail v1.0.2.1 RAGE 9 RVA anchors referenced across ButterCreme-FullNative.
+# Known retail v1.0.2.1 RAGE 9 RVA anchors referenced across ButterCream.
 KNOWN_RVAS: Dict[int, str] = {
     0x0037A50: "rage::D3D12_WaitGfxFlushSyncSignal",
     0x0075140: "rage::IsSeriesSQualityTier",
@@ -86,7 +86,7 @@ def parse_pe_pdata(pe_path: Path) -> Tuple[int, List[Tuple[int, int]]]:
 
 
 def scan_repo_rva_anchors(repo_root: Path) -> Dict[int, str]:
-    """Auto-discovers additional named RVA constants from ButterCreme Rust sources."""
+    """Auto-discovers additional named RVA constants from ButterCream Rust sources."""
     anchors = dict(KNOWN_RVAS)
     pat = re.compile(r"const\s+([A-Z0-9_]+(?:_RVA|_ADDR)?)\s*:\s*(?:usize|u64|u32)\s*=\s*0x([0-9a-fA-F_]+)")
     for folder in (repo_root / "crates", repo_root / "apps"):
@@ -131,7 +131,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Symbolize guest larp-image+0xRVA frames using .pdata + repo RVA anchors.")
     ap.add_argument("--input", "-i", type=Path, help="Input text/CSV report (reads stdin if omitted).")
     ap.add_argument("--pe", type=Path, help="Optional path to guest PE / larp-image-*.dll for exact .pdata function bounds.")
-    ap.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2], help="ButterCreme repo root.")
+    ap.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2], help="ButterCream repo root.")
     ap.add_argument("--out", "-o", type=Path, help="Output file (writes stdout if omitted).")
     args = ap.parse_args()
 

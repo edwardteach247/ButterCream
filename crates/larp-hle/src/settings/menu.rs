@@ -3,7 +3,7 @@
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
 //! gives the buttons held at each of its polls). While it is open, and
 //! until everything is let go after it closes, the title is given no pad
-//! or keyboard input. Rendered exclusively as the full-screen ButterCreme
+//! or keyboard input. Rendered exclusively as the full-screen ButterCream
 //! painted overlay (`super::look`).
 
 use std::time::{Duration, Instant};
@@ -625,7 +625,7 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
-/// Shows the ButterCreme full-screen painted F10 menu from the next present.
+/// Shows the ButterCream full-screen painted F10 menu from the next present.
 fn show(s: &State) {
     let _ = super::look::show(s);
 }
@@ -665,12 +665,12 @@ mod tests {
     }
 
     #[test]
-    fn menu_always_uses_painted_style_with_buttercreme_theme() {
+    fn menu_always_uses_painted_style_with_buttercream_theme() {
         let (dir, _s) = test_state(Some("style = classic\n"));
-        assert_eq!(larp_gpu::overlay::theme_name(), "buttercreme");
+        assert_eq!(larp_gpu::overlay::theme_name(), "buttercream");
         assert_eq!(
             larp_gpu::overlay::palette(),
-            larp_gpu::overlay::OverlayPalette::BUTTERCREME
+            larp_gpu::overlay::OverlayPalette::BUTTERCREAM
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

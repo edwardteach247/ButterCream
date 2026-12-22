@@ -3,7 +3,7 @@
 //! so the card reclaims VRAM of released buffers (`40-delusion 7a6a4b4` /
 //! `larpcity/larp#905`, GPL-3.0-or-later).
 //!
-//! Fitted to ButterCreme's 8 typed buffer null kinds (`RAW/FLOAT/UINT/SINT`
+//! Fitted to ButterCream's 8 typed buffer null kinds (`RAW/FLOAT/UINT/SINT`
 //! SRV/UAV), `slotfree` `buffer_slot_held` guard, `IndirectionTable` virtual-to-
 //! physical mapping, `KeptSlots`, and `made_ready` bitmap. Texture and
 //! acceleration-structure slots are never swept.

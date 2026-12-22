@@ -7,7 +7,7 @@
 //! folded and what they turn off is left out of the code the card runs.
 //!
 //! Ported from `Whiskey-0.1.1` (`pipeline/spec.rs`) and adapted to
-//! ButterCreme's `Spillable` container & `Translated::dxil()` storage.
+//! ButterCream's `Spillable` container & `Translated::dxil()` storage.
 //!
 //! Values:
 //! - unset, `0`, anything else: off; a dispatch pays one load of a flag.

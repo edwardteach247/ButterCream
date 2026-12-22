@@ -1454,7 +1454,7 @@ pub(crate) fn flush_store_flags_cache() {
 
 /// Single-pass GFX10 instruction decode computing `(stores, stores_by_address,
 /// stores_images)` across `programs` instead of decoding every program three
-/// times (`VIctory-xmem` `c7878cd`, adapted to ButterCreme's exact 3 flags).
+/// times (`VIctory-xmem` `c7878cd`, adapted to ButterCream's exact 3 flags).
 /// Memoized per program bytecode hash in memory AND persisted in `store_flags_v1.bin`
 /// beside the pipeline cache; uses `gfx10::writes` single-pass reachable walk (`40-delusion 214f32a`, `W8D-6`)
 /// so cold cache misses skip building a full `Vec<Instruction>`.

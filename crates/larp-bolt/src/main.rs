@@ -9,7 +9,7 @@ use larp_pe::ImageInfo;
 #[derive(Parser, Debug)]
 #[command(
     name = "larp-bolt",
-    about = "Offline profile-guided PE32+ BOLT layout optimizer for ButterCreme-FullNative"
+    about = "Offline profile-guided PE32+ BOLT layout optimizer for ButterCream"
 )]
 struct Cli {
     /// Input retail PE32+ executable (`game_scarlett_master.exe`).
@@ -24,7 +24,7 @@ struct Cli {
     #[arg(short, long, required = true)]
     profile: Vec<PathBuf>,
 
-    /// Optional ButterCreme repository root scanned to auto-pin every hook/recomp RVA.
+    /// Optional ButterCream repository root scanned to auto-pin every hook/recomp RVA.
     #[arg(long)]
     scan_src: Option<PathBuf>,
 

@@ -9,7 +9,7 @@
 //! atomic return value as its slot.
 //!
 //! Only active on Wave32 hosts (`LARP_TILE_ALLOC_PATCH=0` disables); Wave64
-//! hosts are untouched. Stays complementary to ButterCreme's `by_hash/code.rs`
+//! hosts are untouched. Stays complementary to ButterCream's `by_hash/code.rs`
 //! entry for `1aa247ed3653b616` (already rewritten before this pass runs).
 
 use crate::HwStage;

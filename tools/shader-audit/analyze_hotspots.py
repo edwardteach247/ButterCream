@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ButterCreme Shader Hotspot DXIL Auditor (Wave A.3 / OBS #4)
+ButterCream Shader Hotspot DXIL Auditor (Wave A.3 / OBS #4)
 
 Parses CardTimes output (`stderr.log` or `profile_summary.md`) to rank top GPU
 shader hashes, locates matching `.dxil` binaries in `shader-replace/` or the
@@ -135,7 +135,7 @@ def main() -> int:
 
     ranked = extract_top_hashes(args.cardtimes, args.top)
     lines = [
-        f"# ButterCreme Shader Hotspot Audit (`{args.cardtimes.name}`)",
+        f"# ButterCream Shader Hotspot Audit (`{args.cardtimes.name}`)",
         "",
         f"- **DXC:** `{dxc}`" if dxc else "- **DXC:** *not found (set DXC env var or install Windows SDK)*",
         "",

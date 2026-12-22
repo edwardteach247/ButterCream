@@ -423,7 +423,7 @@ impl Look {
     }
 }
 
-/// Official ButterCreme overlay semantic design tokens (`skuza-oss/vodka`
+/// Official ButterCream overlay semantic design tokens (`skuza-oss/vodka`
 /// `ad61e45` token architecture, GPL-3.0-or-later, extended with dual-stop
 /// `accent_2` & `accent_fg` and live runtime theme switching).
 ///
@@ -468,8 +468,8 @@ fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
 }
 
 impl OverlayPalette {
-    /// Default ButterCreme brand palette: Dark Espresso + Whipped Buttercreme Gold + Berry Frosting Rose.
-    pub const BUTTERCREME: Self = Self {
+    /// Default ButterCream brand palette: Dark Espresso + Whipped ButterCream Gold + Berry Frosting Rose.
+    pub const BUTTERCREAM: Self = Self {
         bg: [0x12, 0x0E, 0x0C],
         bg_elevated: [0x1B, 0x15, 0x12],
         surface: [0x26, 0x1E, 0x19],
@@ -487,7 +487,7 @@ impl OverlayPalette {
         danger: [0xF2, 0x6D, 0x7D],
     };
 
-    /// Red Velvet: Dark Cocoa + Berry Frosting Rose primary + Whipped Buttercreme Gold secondary.
+    /// Red Velvet: Dark Cocoa + Berry Frosting Rose primary + Whipped ButterCream Gold secondary.
     pub const VELVET: Self = Self {
         bg: [0x14, 0x0C, 0x0F],
         bg_elevated: [0x1E, 0x12, 0x17],
@@ -506,7 +506,7 @@ impl OverlayPalette {
         danger: [0xF2, 0x6D, 0x7D],
     };
 
-    /// Vice Night: Deep Night Blue + Whipped Buttercreme Gold + Neon Berry.
+    /// Vice Night: Deep Night Blue + Whipped ButterCream Gold + Neon Berry.
     pub const MIDNIGHT: Self = Self {
         bg: [0x0E, 0x11, 0x1B],
         bg_elevated: [0x16, 0x1B, 0x2B],
@@ -656,7 +656,7 @@ impl OverlayPalette {
 
     fn from_preset(name: &str) -> Option<(&'static str, Self)> {
         match name.trim().to_ascii_lowercase().as_str() {
-            "buttercreme" | "default" => Some(("buttercreme", Self::BUTTERCREME)),
+            "buttercream" | "default" => Some(("buttercream", Self::BUTTERCREAM)),
             "velvet" | "red-velvet" | "red_velvet" => Some(("velvet", Self::VELVET)),
             "midnight" | "vice" | "vice-night" | "vice_night" => Some(("midnight", Self::MIDNIGHT)),
             "obsidian" => Some(("obsidian", Self::OBSIDIAN)),
@@ -671,8 +671,8 @@ impl OverlayPalette {
     }
 
     pub fn parse_named(spec: &str) -> (&'static str, Self) {
-        let mut name = "buttercreme";
-        let mut p = Self::BUTTERCREME;
+        let mut name = "buttercream";
+        let mut p = Self::BUTTERCREAM;
         for part in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             if let Some((key, val)) = part.split_once('=') {
                 if key.trim().eq_ignore_ascii_case("preset") {
@@ -735,7 +735,7 @@ fn palette_cell() -> &'static RwLock<(&'static str, OverlayPalette)> {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(|s| OverlayPalette::parse_named(&s))
-            .unwrap_or(("buttercreme", OverlayPalette::BUTTERCREME));
+            .unwrap_or(("buttercream", OverlayPalette::BUTTERCREAM));
         RwLock::new(initial)
     })
 }
@@ -747,7 +747,7 @@ pub fn set_theme(spec: &str) {
     THEME_EPOCH.fetch_add(1, Ordering::Release);
 }
 
-/// Returns the active built-in theme preset name (`"buttercreme"`, `"velvet"`, `"midnight"`, `"obsidian"`, `"frosting"`, ...).
+/// Returns the active built-in theme preset name (`"buttercream"`, `"velvet"`, `"midnight"`, `"obsidian"`, `"frosting"`, ...).
 pub fn theme_name() -> &'static str {
     palette_cell().read().unwrap_or_else(|e| e.into_inner()).0
 }
@@ -1133,7 +1133,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
         y += rh;
     }
-    // Signature ButterCreme 2px top horizontal accent -> accent_2 gradient stripe on bordered panels.
+    // Signature ButterCream 2px top horizontal accent -> accent_2 gradient stripe on bordered panels.
     if look.border {
         let stripe = px(2).max(1);
         let x0 = one.min(width);
@@ -2812,9 +2812,9 @@ mod palette_and_slider_tests {
 
     #[test]
     fn overlay_palette_parses_presets_aliases_overrides_and_fallbacks() {
-        assert_eq!(OverlayPalette::parse(""), OverlayPalette::BUTTERCREME);
-        assert_eq!(OverlayPalette::parse("unknown_theme"), OverlayPalette::BUTTERCREME);
-        assert_eq!(OverlayPalette::parse("buttercreme"), OverlayPalette::BUTTERCREME);
+        assert_eq!(OverlayPalette::parse(""), OverlayPalette::BUTTERCREAM);
+        assert_eq!(OverlayPalette::parse("unknown_theme"), OverlayPalette::BUTTERCREAM);
+        assert_eq!(OverlayPalette::parse("buttercream"), OverlayPalette::BUTTERCREAM);
         assert_eq!(OverlayPalette::parse("VELVET"), OverlayPalette::VELVET);
         assert_eq!(OverlayPalette::parse("midnight"), OverlayPalette::MIDNIGHT);
         assert_eq!(OverlayPalette::parse("obsidian"), OverlayPalette::OBSIDIAN);
@@ -2840,7 +2840,7 @@ mod palette_and_slider_tests {
         let panel = Panel {
             columns: 76,
             rows: vec![
-                Row { band: Band::Title, spans: vec![Span { column: 1, text: "ButterCreme Settings".into(), tone: Tone::Heading }] },
+                Row { band: Band::Title, spans: vec![Span { column: 1, text: "ButterCream Settings".into(), tone: Tone::Heading }] },
                 Row {
                     band: Band::Slider { selected: true, editing: false, start: 34, end: 57, mark: u16::MAX / 2 },
                     spans: vec![Span { column: 2, text: "FOV".into(), tone: Tone::Heading }],
@@ -2879,14 +2879,14 @@ mod palette_and_slider_tests {
         let Some(dir) = std::env::var_os("LARP_BRAND_SHOT_DIR") else { return };
         let dir = std::path::PathBuf::from(dir);
         let _ = std::fs::create_dir_all(&dir);
-        set_theme("buttercreme");
+        set_theme("buttercream");
         let panel = Panel {
             columns: 76,
             rows: vec![
                 Row {
                     band: Band::Title,
                     spans: vec![
-                        Span { column: 1, text: "ButterCreme Settings".into(), tone: Tone::Heading },
+                        Span { column: 1, text: "ButterCream Settings".into(), tone: Tone::Heading },
                         Span { column: 30, text: "[Picture]".into(), tone: Tone::Value },
                         Span { column: 41, text: "Untested".into(), tone: Tone::Dim },
                         Span { column: 51, text: "Controls".into(), tone: Tone::Dim },
@@ -2939,7 +2939,7 @@ mod palette_and_slider_tests {
         for p in &pic.pixels {
             ppm.extend_from_slice(p);
         }
-        std::fs::write(dir.join("05-f10-classic-buttercreme.ppm"), ppm).unwrap();
+        std::fs::write(dir.join("05-f10-classic-buttercream.ppm"), ppm).unwrap();
     }
 
     #[test]

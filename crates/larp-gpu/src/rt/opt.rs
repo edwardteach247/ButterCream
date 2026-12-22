@@ -2,7 +2,7 @@
 //! `83-vividia 8289d27`, gated by `LARP_RT_OPT_TRIO`, default ON unless
 //! `0|off|false|no`).
 //!
-//! ButterCreme already ships `prebuild_cache_get` / `prebuild_cache_put` in
+//! ButterCream already ships `prebuild_cache_get` / `prebuild_cache_put` in
 //! `rt.rs`, so this module provides the remaining three orthogonal fast paths:
 //!
 //! 1. **KEPT_PLACE** — reuses a standing acceleration structure's validated

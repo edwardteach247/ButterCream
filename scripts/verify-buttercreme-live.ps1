@@ -160,7 +160,7 @@ if ($Mode -eq 'maxfps') {
     Remove-Item Env:LARP_REFLEX -ErrorAction SilentlyContinue
 }
 
-Write-Host "Starting ButterCreme live verification ($Mode)..."
+Write-Host "Starting ButterCream live verification ($Mode)..."
 Write-Host "  Exe    : $exe"
 Write-Host "  OutDir : $outDir"
 Write-Host "  Script : $env:LARP_INPUT_SCRIPT (LARP_PIPELINE_WAIT=$($env:LARP_PIPELINE_WAIT))"

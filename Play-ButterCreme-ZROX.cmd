@@ -43,10 +43,10 @@ if not exist "%LOG_DIR%" mkdir "%LOG_DIR%"
 for /f %%T in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "TS=%%T"
 set "LOG_FILE=%LOG_DIR%\buttercreme-zrox-%TS%.log"
 
-echo Launching ButterCreme with OPT-IN Z-ROX Trainer ^(credit: KLVS and Z-ROX, GPL-3.0-or-later^)...
-echo   Note : F4 opens Z-ROX menu; F7/F9/F10 stay reserved for ButterCreme.
+echo Launching ButterCream with OPT-IN Z-ROX Trainer ^(credit: KLVS and Z-ROX, GPL-3.0-or-later^)...
+echo   Note : F4 opens Z-ROX menu; F7/F9/F10 stay reserved for ButterCream.
 echo          Close F10 settings menu before opening F4 ^(and vice versa^).
-echo          Disable Z-ROX ^(use ButterCreme Launcher^) for clean perf/crash reports.
+echo          Disable Z-ROX ^(use ButterCream Launcher^) for clean perf/crash reports.
 echo.
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\launch-buttercreme.ps1" -ExePath "%LARP%" -GameExe "%LARP_GAME_DIR%\game_scarlett_master.exe" -LogFile "%LOG_FILE%" %*
@@ -55,7 +55,7 @@ set "RC=%ERRORLEVEL%"
 echo.
 echo Z-ROX session log saved to: %LOG_FILE%
 if not "%RC%"=="0" (
-  echo ButterCreme exited with code %RC%.
+  echo ButterCream exited with code %RC%.
   pause
 )
 exit /b %RC%

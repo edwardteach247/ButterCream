@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds ButterCreme's minimal freestanding no_std zrox_bench.dll benchmark
+    Builds ButterCream's minimal freestanding no_std zrox_bench.dll benchmark
     director (built on KLVS and Z-ROX, GPL-3.0-or-later) and stages it beside
     target\release\zrox\, target\diag\zrox\, and target\tracy\zrox\.
 #>

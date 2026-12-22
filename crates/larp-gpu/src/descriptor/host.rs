@@ -21,7 +21,7 @@ use crate::host::host;
 use crate::residency::{Publication, PublicationFence};
 use crate::shadow::{BufferFailure, Shadow};
 
-/// `W9D-3` (`04-jaxe 0d0dc76`, adapted to ButterCreme's fused `SLOT_META` `t255`
+/// `W9D-3` (`04-jaxe 0d0dc76`, adapted to ButterCream's fused `SLOT_META` `t255`
 /// ABI): bit 26 (`larp_shader::emit::VIEW_CONSTANT`) marks CBV slots in the
 /// stride/meta table without colliding with `VIEW_STRIDE_BITS` (`0..26`),
 /// `VIEW_SHIFT_MASK` (`27..28`), `VIEW_STRUCTURE` (`29`), `VIEW_SIGNED` (`30`),
@@ -5475,7 +5475,7 @@ impl HostHeap {
             _ => None,
         };
         // Note: use torn-free `read_record::<3>` (never hold `super::writing`, which
-        // is a non-locking seqlock writer counter in ButterCreme).
+        // is a non-locking seqlock writer counter in ButterCream).
         let record = super::read_record::<3>(handle);
         if retry.is_some_and(|pending| pending.record != record) {
             return None;

@@ -37253,7 +37253,7 @@ static FLIGHT_UNTAGGED_STREAK: std::sync::atomic::AtomicU8 = std::sync::atomic::
 static FG_NOTICE: Mutex<Option<crate::slfg::notice::NoticeBanner>> = Mutex::new(None);
 static LAST_IND_FLIP: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
 
-/// Latest ButterCreme-styled frame-generation notice banner published at 1 Hz
+/// Latest ButterCream-styled frame-generation notice banner published at 1 Hz
 /// by `Meter::frame` (`crate::slfg::notice::tick`), for overlay rendering.
 #[allow(dead_code)]
 pub fn fg_notice() -> Option<crate::slfg::notice::NoticeBanner> {
@@ -38455,7 +38455,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         if let Some(caption) = &self.caption {
-            let text = format!(" | ButterCreme (larp fork) {fps:.0} fps {ms:.1} ms (prep {cpu:.1} ms) {draws:.0} draws");
+            let text = format!(" | ButterCream (larp fork) {fps:.0} fps {ms:.1} ms (prep {cpu:.1} ms) {draws:.0} draws");
             let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
             text.push(0);
             wake_housekeeping(true, Some((hwnd.0 as usize, text)));
@@ -42528,7 +42528,7 @@ fn wm_app_borderless() -> u32 {
     static ID: OnceLock<u32> = OnceLock::new();
     *ID.get_or_init(|| {
         register_private_msg(
-            windows::core::w!("ButterCreme.DisplayMode.Borderless.v1"),
+            windows::core::w!("ButterCream.DisplayMode.Borderless.v1"),
             WM_APP_BORDERLESS,
         )
     })
@@ -42538,7 +42538,7 @@ fn wm_app_windowed() -> u32 {
     static ID: OnceLock<u32> = OnceLock::new();
     *ID.get_or_init(|| {
         register_private_msg(
-            windows::core::w!("ButterCreme.DisplayMode.Windowed.v1"),
+            windows::core::w!("ButterCream.DisplayMode.Windowed.v1"),
             WM_APP_WINDOWED,
         )
     })
@@ -42548,7 +42548,7 @@ fn wm_app_refocus() -> u32 {
     static ID: OnceLock<u32> = OnceLock::new();
     *ID.get_or_init(|| {
         register_private_msg(
-            windows::core::w!("ButterCreme.DisplayMode.Refocus.v1"),
+            windows::core::w!("ButterCream.DisplayMode.Refocus.v1"),
             WM_APP_REFOCUS,
         )
     })

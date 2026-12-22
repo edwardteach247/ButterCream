@@ -1,4 +1,4 @@
-# ButterCreme Extended Street-Level Vice City Streaming & Profiling Tour (`Tour-StreetCity`)
+# ButterCream Extended Street-Level Vice City Streaming & Profiling Tour (`Tour-StreetCity`)
 # Built on KLVS and Z-ROX (GPL-3.0-or-later; see NOTICE-ZROX.md).
 # 5 long, low-altitude (`cam_dz = 4.2-5.0 m`), ground-hugging (`streetglide:dx,dy,dz`) traverses
 # spanning ~6.56 km (~160 s of continuous streaming glide, ~3.6 min in-world — 3.6x longer & 3.6x

@@ -1,7 +1,7 @@
 //! `LARP_RT_REHYDRATE_SLIM` (auto: `compact` on `<= 10 GiB` VRAM `low_vram()` cards,
 //! `off` on `> 10 GiB` cards; explicit `0`/`off`, `compact`, `positions`, or `1`/`on`/`both`):
 //! reduces VRAM footprint for host ray-tracing rehydrated bottom-level acceleration structures
-//! (ported from `05-larp-dilih`, re-engineered for ButterCreme's async-compute `rt::buildq`
+//! (ported from `05-larp-dilih`, re-engineered for ButterCream's async-compute `rt::buildq`
 //! pipeline with zero blocking waits under `MAP.read()` and zero `Arc` ownership cycles).
 //!
 //! - `compact`: rehydrated bottom levels that do not carry `ALLOW_UPDATE`/`PERFORM_UPDATE`

@@ -704,7 +704,7 @@ fn main() -> Result<()> {
         unsafe { larp_core::sense::scrub_env() };
         larp_tracy::thread_name("larp-main");
         larp_tracy::wait_for_profiler();
-        tracing::info!(build_id = env!("BC_BUILD_ID"), "ButterCreme-FullNative starting");
+        tracing::info!(build_id = env!("BC_BUILD_ID"), "ButterCream starting");
     }
     let cli = if raw_args.get(1).is_some_and(|a| a == "--play" || a == "-p") {
         let mut rewritten = vec![raw_args[0].clone(), "play".to_owned()];

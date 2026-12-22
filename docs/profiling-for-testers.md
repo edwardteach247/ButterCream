@@ -1,6 +1,6 @@
-# ButterCreme Performance & Stutter Profiling Guide (For Testers)
+# ButterCream Performance & Stutter Profiling Guide (For Testers)
 
-Thank you for helping test ButterCreme! Instead of guessing why FPS dropped or why a scene stuttered, you can collect a clean performance bundle in ~1 minute with **zero extra software installs** on any Windows 10/11 PC (NVIDIA, AMD, or Intel).
+Thank you for helping test ButterCream! Instead of guessing why FPS dropped or why a scene stuttered, you can collect a clean performance bundle in ~1 minute with **zero extra software installs** on any Windows 10/11 PC (NVIDIA, AMD, or Intel).
 
 ---
 
@@ -12,7 +12,7 @@ Thank you for helping test ButterCreme! Instead of guessing why FPS dropped or w
 
 ### Option A — Standard Trace (No Admin Needed, ~1–5 MB zip)
 Best for **GPU bottlenecks, FPS drops, VRAM pressure, hitch causes, and slow-call diagnostics**.
-1. Double-click **`Collect-Perf-Trace.cmd`** in your ButterCreme folder.
+1. Double-click **`Collect-Perf-Trace.cmd`** in your ButterCream folder.
 2. Choose your preset (`1` = Default/1440p, `2` = MaxFPS/720p, `3` = Current settings).
 3. Play normally for **30–60 seconds** in the area where you see low FPS or stutters, then close the game normally.
 
@@ -42,8 +42,8 @@ runs\profiles\ButterCreme-PerfTrace-<YYYYMMDD-HHMMSS>-<mode>.zip
 ### What Is Inside Your Zip (Privacy & Transparency)
 | File | What It Contains |
 | --- | --- |
-| `system_info.txt` | CPU model, RAM size, GPU model + driver version, Windows build, ButterCreme build ID (no username). |
-| `stderr.log` | ButterCreme runtime log: per-pass GPU timestamps (`LARP_CARD_TIMES=1`), top 40 heaviest shaders, hitch culprits (`>= 40 ms`), slow calls (`>= 20 ms`), and VRAM/memory stats. |
+| `system_info.txt` | CPU model, RAM size, GPU model + driver version, Windows build, ButterCream build ID (no username). |
+| `stderr.log` | ButterCream runtime log: per-pass GPU timestamps (`LARP_CARD_TIMES=1`), top 40 heaviest shaders, hitch culprits (`>= 40 ms`), slow calls (`>= 20 ms`), and VRAM/memory stats. |
 | `frame_times.csv` | Exact microsecond frametime (`unix_ms, dt_us, draws`) for every frame (used to compute true Avg, 1% Low, and 0.1% Low FPS). |
 | `gpu_samples.csv` | *(NVIDIA only)* 1 Hz GPU utilization %, clock MHz, VRAM used, and GPU temp. |
 | `trace.etl` | *(Admin Option B only)* 20-second Windows ETW CPU call-stack + GPU scheduling trace (the dev symbolizes this locally using matching `larp.pdb`). |
@@ -52,7 +52,7 @@ runs\profiles\ButterCreme-PerfTrace-<YYYYMMDD-HHMMSS>-<mode>.zip
 ### If Reporting a Visual Bug Instead (Bad Colors, Flickering, Artifacts)
 Also attach:
 - **1–2 screenshots** (with the `F9` overlay visible so we can see resolution, upscaler, VRAM, and whether `alias pool, shared` is active).
-- Tell us **which `.cmd` launcher** you used (`Play-ButterCreme.cmd`, `Play-ButterCreme-MaxFPS.cmd`, `series-x.cmd`, etc.) and your GPU model.
+- Tell us **which `.cmd` launcher** you used (`Play-ButterCream.cmd`, `Play-ButterCreme-MaxFPS.cmd`, `series-x.cmd`, etc.) and your GPU model.
 
 ---
 
@@ -61,7 +61,7 @@ Also attach:
 If a developer asks for vendor-specific GPU hardware traces on your hardware:
 
 - **AMD Radeon GPUs (AMD's equivalent of NVIDIA Nsight) — [AMD Radeon Developer Tool Suite (RDTS)](https://gpuopen.com/tools/)**:
-  - **RGP (`.rgp`)**: Start `RadeonDeveloperPanel`, enable RGP profiling, launch ButterCreme, and press `Ctrl+Shift+C` in-world to capture a hardware wavefront/barrier trace. Send the `.rgp` file.
+  - **RGP (`.rgp`)**: Start `RadeonDeveloperPanel`, enable RGP profiling, launch ButterCream, and press `Ctrl+Shift+C` in-world to capture a hardware wavefront/barrier trace. Send the `.rgp` file.
   - **RMV (`.rmv`)**: Same panel, captures VRAM/heap aliasing and fragmentation. Send the `.rmv` file.
   - **RRA (`.rra`)**: Captures DXR ray-tracing BVH/TLAS/BLAS costs. Send the `.rra` file.
 - **Tracy CPU+GPU Timeline (Cross-Vendor, No Admin)**:

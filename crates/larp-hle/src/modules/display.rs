@@ -141,7 +141,7 @@ fn last_error() -> HRESULT {
 }
 
 /// Photo Mode screenshot (`XAppCaptureTakeScreenshot`): queues a full-res non-blocking
-/// PNG readback to `Pictures\ButterCreme Photos` and answers `S_OK` so the title saves cleanly.
+/// PNG readback to `Pictures\ButterCream Photos` and answers `S_OK` so the title saves cleanly.
 extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c_void) -> HRESULT {
     use std::sync::atomic::{AtomicU32, Ordering};
     static TAKEN: AtomicU32 = AtomicU32::new(0);

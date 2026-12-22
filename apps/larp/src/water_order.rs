@@ -61,7 +61,7 @@
 //! set still waiting then is counted as dropped.
 //!
 //! Ported from `02-larpcity ccc1262b` (building on `49-sousa-larp dfd9733` PR #31,
-//! PixelFoundry2932), adapted to ButterCreme's inline TEB TLS redirect and loader.
+//! PixelFoundry2932), adapted to ButterCream's inline TEB TLS redirect and loader.
 //! Host-side ordering of the title's own code: no GDK counterpart.
 //!
 //! The switch stays opt-in until matched off/on runs show it on Windows

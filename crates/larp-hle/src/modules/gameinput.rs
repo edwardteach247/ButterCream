@@ -264,7 +264,7 @@ pub fn test_rumble() {
 
 /// Opt-in full DualSense PS5 Parity backend (`LARP_DS_PARITY=1`, default OFF).
 ///
-/// ButterCreme keeps its existing legacy/native DualSense triggers, lightbar,
+/// ButterCream keeps its existing legacy/native DualSense triggers, lightbar,
 /// and USB PadHaptics active by default; users opting into `LARP_DS_PARITY=1`
 /// get the single-backend SDL3 parity driver (triggers, R2 notch, Adaptive
 /// Speed Limiter, PS5 rumble, USB haptics, and DualSense speaker audio).

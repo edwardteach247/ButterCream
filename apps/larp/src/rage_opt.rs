@@ -6,7 +6,7 @@
 //! - `LARP_PSO_CACHE=1|0`: Per-thread 4-way 1,024-entry L1/L2 cache over `0xb5a5d0`
 //!   (`gfxPsoCache::Lookup`) paired with teardown generation tracking on `0x2482c70`,
 //!   keyed on exact 64-bit state content hashes (with proven Scarlett bounds `blend < 512`,
-//!   `ds < 270`, `rs < 78`) AND ButterCreme's `vtx_hash` (`k3`) IA vertex-layout coverage.
+//!   `ds < 270`, `rs < 78`) AND ButterCream's `vtx_hash` (`k3`) IA vertex-layout coverage.
 //!   Always bypasses `sync_compile != 0` and uses `RefCell::try_borrow_mut` for re-entrancy safety.
 //! - `LARP_CAS_TO_LOCK_ADD=1|0`: Exact byte-verified 44-site `[grcContext + 0x12198]`
 //!   CAS-loop replacement (`12` `DirectAdd` + `31` `XaddFull` + `1` `XaddNoCmp` at
@@ -67,7 +67,7 @@ const BLEND_TBL_CAP: usize = 512;
 const DS_TBL_CAP: usize = 270;
 const RS_TBL_CAP: usize = 78;
 
-/// ButterCreme 4-way 1,024-entry per-thread PSO cache (256 sets × 4 ways × 64 B = 64 KiB heap).
+/// ButterCream 4-way 1,024-entry per-thread PSO cache (256 sets × 4 ways × 64 B = 64 KiB heap).
 const PSO_SETS: usize = 256;
 const PSO_WAYS: usize = 4;
 const PSO_GEN_MASK: u64 = (1u64 << 40) - 1;

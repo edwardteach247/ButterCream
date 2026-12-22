@@ -1,5 +1,5 @@
-// ButterCreme-FullNative shared SM 6.6 host table & raw-shift ABI helpers.
-// Matches ButterCreme's descriptor table slot list (t252, space1), per-slot raw view
+// ButterCream shared SM 6.6 host table & raw-shift ABI helpers.
+// Matches ButterCream's descriptor table slot list (t252, space1), per-slot raw view
 // byte shift table (t253, space1), and dynamic 1M/2M view heap layout (view_heap_layout.hlsli).
 #ifndef LARP_BC_TABLE_ABI_HLSLI
 #define LARP_BC_TABLE_ABI_HLSLI

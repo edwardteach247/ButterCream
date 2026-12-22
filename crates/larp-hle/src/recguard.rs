@@ -2,7 +2,7 @@
 //! prevents deterministic 16-bit record-set capacity overflow heap corruption
 //! when type-0x1a records approach `0xff00` bytes.
 //!
-//! Uses ButterCreme's 256-bit YMM-safe `larp_loader::callhook::hook_entry` at
+//! Uses ButterCream's 256-bit YMM-safe `larp_loader::callhook::hook_entry` at
 //! `0x144e4e010` (all bytes verified before patching). Fast path is a single
 //! `u16` read + compare (`used + 0x30 <= 0xff00`) with zero locks, zero
 //! `_rdtsc`, zero hash tables, and zero background threads.

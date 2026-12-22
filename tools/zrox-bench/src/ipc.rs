@@ -3,7 +3,7 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// Fixed 64 KiB-aligned address mapped by ButterCreme's `bench_ipc::init`.
+/// Fixed 64 KiB-aligned address mapped by ButterCream's `bench_ipc::init`.
 pub const ADDRESS: usize = 0x5A52_4F59_0000;
 pub const MAGIC: u32 = 0x4243_424D;
 pub const VERSION: u32 = 1;
@@ -160,10 +160,10 @@ pub fn clear_cam_glide(share: &BenchShare) -> (u32, u32, u32) {
 /// Returns a reference to the mapped [`BenchShare`] page if present and valid.
 ///
 /// # Safety
-/// Only called inside a ButterCreme process that mapped `ADDRESS` before
+/// Only called inside a ButterCream process that mapped `ADDRESS` before
 /// `spawn_main()` when `LARP_BENCH` is set.
 pub fn share() -> Option<&'static BenchShare> {
-    // SAFETY: ButterCreme commits `ADDRESS` before `spawn_main()` whenever
+    // SAFETY: ButterCream commits `ADDRESS` before `spawn_main()` whenever
     // `zrox_bench.dll` is loaded. We verify magic and ABI version before use.
     let s = unsafe { &*(ADDRESS as *const BenchShare) };
     if s.magic.load(Ordering::Acquire) == MAGIC && s.version.load(Ordering::Relaxed) == VERSION {

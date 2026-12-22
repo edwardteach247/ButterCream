@@ -1,5 +1,5 @@
 //! Surgical native-Rust recompilation of hot retail `game_scarlett_master.exe`
-//! (1.0.2.1) functions — zero-collision bundle for ButterCreme-FullNative.
+//! (1.0.2.1) functions — zero-collision bundle for ButterCream.
 //!
 //! Default ON (`LARP_RECOMP=0` disables all; per-subsystem overrides
 //! `LARP_RECOMP_RING=0`, `LARP_RECOMP_SYNC=0`, `LARP_RECOMP_ALLOC=0`,

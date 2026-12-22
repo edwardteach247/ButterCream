@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Automated End-of-Handoff / Port Closeout Gate for ButterCreme-FullNative.
+    Automated End-of-Handoff / Port Closeout Gate for ButterCream.
     Runs once after all phases in a larger handoff .md / port are completed via Tier 1:
       1. Full workspace unit tests + clippy lints
       2. Tier 2 (Fat-LTO release) OR Tier 3 (2-stage LLVM PGO + ThinLTO-750 release; NO diag build for releases)
@@ -302,7 +302,7 @@ function Build-ReleaseNotesMarkdown(
     $sb = New-Object System.Text.StringBuilder
 
     # 1. Performance-repo disclaimer (mandatory at top)
-    [void]$sb.AppendLine('> **Heads up:** ButterCreme is a **performance-focused** repo, not a visual-accuracy repo — expect graphical glitches.')
+    [void]$sb.AppendLine('> **Heads up:** ButterCream is a **performance-focused** repo, not a visual-accuracy repo — expect graphical glitches.')
     [void]$sb.AppendLine('')
 
     # 2. Overarching themes & user-facing highlights (results-focused, minimal technical jargon)
@@ -385,7 +385,7 @@ function Build-ReleaseNotesMarkdown(
     $launcherLatestUrl = 'https://github.com/{0}/releases/latest' -f $LauncherRepoSlug
     [void]$sb.AppendLine('## Quickest Way to Get Started')
     [void]$sb.AppendLine('')
-    [void]$sb.AppendLine(('1. Download **`ButterCreme-Launcher.zip`** from the [ButterCreme Launcher Releases]({0}) page (or from the assets below).' -f $launcherLatestUrl))
+    [void]$sb.AppendLine(('1. Download **`ButterCreme-Launcher.zip`** from the [ButterCream Launcher Releases]({0}) page (or from the assets below).' -f $launcherLatestUrl))
     [void]$sb.AppendLine('2. Extract it anywhere and run **`ButterCreme-FullNative-Launcher.bat`**.')
     [void]$sb.AppendLine(('3. Select **`{0}`** in the version picker and click **Install Normal Build**.' -f $ReleaseTag))
     [void]$sb.AppendLine('4. Point the launcher to your GTA VI game files folder, click **Download DLLs** if prompted, pick your preset (**Max FPS**, **Series X**, or **1440p -> 4K**), and hit **Launch**.')
@@ -453,7 +453,7 @@ try {
     }
 
     Write-Host "======================================================================" -ForegroundColor Cyan
-    Write-Host ("  ButterCreme Handoff Closeout Gate (Tier $Tier)" + $(if ($DryRun) { " [DRY-RUN]" } else { "" })) -ForegroundColor Cyan
+    Write-Host ("  ButterCream Handoff Closeout Gate (Tier $Tier)" + $(if ($DryRun) { " [DRY-RUN]" } else { "" })) -ForegroundColor Cyan
     Write-Host "======================================================================" -ForegroundColor Cyan
     Write-Host "  Handoff    : $HandoffName" -ForegroundColor White
     Write-Host "  Branch     : $branchName  (uncommitted paths: $($dirtyLines.Count))" -ForegroundColor Gray
@@ -505,7 +505,7 @@ try {
         if (-not $SkipPublish -and -not $SkipTag -and -not $SkipPackage) {
             $pushPreview = if ($branchName -eq "HEAD" -or $branchName -eq "unknown") { "git push origin refs/tags/$Tag" } else { "git push origin $branchName --follow-tags" }
             Write-Host "  6a. $pushPreview"
-            Write-Host "  6b. gh release create $Tag Buttercream-Win11.zip ButterCreme-Launcher.zip manifest.json HANDOFF-DELTAS.md --repo $GameRepo --title `"ButterCreme FullNative $Tag`" --notes-file RELEASE-NOTES.md --latest"
+            Write-Host "  6b. gh release create $Tag Buttercream-Win11.zip ButterCreme-Launcher.zip manifest.json HANDOFF-DELTAS.md --repo $GameRepo --title `"ButterCream $Tag`" --notes-file RELEASE-NOTES.md --latest"
         } elseif ($SkipPublish) {
             Write-Host "  6.  (GitHub push & release publish skipped via -SkipPublish)"
         }
@@ -654,7 +654,7 @@ try {
             New-Item -ItemType Directory -Path $BenchOutRoot -Force | Out-Null
         }
         if (-not (Test-Path -LiteralPath $deltaLedgerPath -PathType Leaf)) {
-            $hdr = "# ButterCreme Handoff / Plan Performance Deltas (Baseline -> After)`r`n`r`nPermanent log of Fat-LTO / PGO closeout tour deltas across completed handoffs and plans.`r`n`r`n"
+            $hdr = "# ButterCream Handoff / Plan Performance Deltas (Baseline -> After)`r`n`r`nPermanent log of Fat-LTO / PGO closeout tour deltas across completed handoffs and plans.`r`n`r`n"
             [System.IO.File]::WriteAllText($deltaLedgerPath, $hdr, [System.Text.UTF8Encoding]::new($false))
         }
         [System.IO.File]::AppendAllText($deltaLedgerPath, $deltaMarkdown, [System.Text.UTF8Encoding]::new($false))
@@ -672,12 +672,12 @@ try {
                 $archPath = Join-Path $archDir "handoff_deltas_archive.md"
                 $oldSections = ($sections[0..($sections.Count - $keepCount - 1)] -join "").TrimEnd() + "`r`n`r`n"
                 if (-not (Test-Path -LiteralPath $archPath -PathType Leaf)) {
-                    $archHdr = "# ButterCreme Handoff Deltas (Auto-Archived)`r`n`r`n"
+                    $archHdr = "# ButterCream Handoff Deltas (Auto-Archived)`r`n`r`n"
                     [System.IO.File]::WriteAllText($archPath, $archHdr, [System.Text.UTF8Encoding]::new($false))
                 }
                 [System.IO.File]::AppendAllText($archPath, $oldSections, [System.Text.UTF8Encoding]::new($false))
                 $keptSections = ($sections[($sections.Count - $keepCount)..($sections.Count - 1)] -join "").TrimStart()
-                $activeHdr = "# ButterCreme Handoff Deltas (Recent)`r`n`r`n> Older handoff closeouts are archived in ``archive/`` (``handoff_deltas_1.4.0-to-4.2.0.md`` & ``handoff_deltas_archive.md``).`r`n> ``finish-handoff.ps1`` keeps the latest $keepCount sections here automatically.`r`n`r`n"
+                $activeHdr = "# ButterCream Handoff Deltas (Recent)`r`n`r`n> Older handoff closeouts are archived in ``archive/`` (``handoff_deltas_1.4.0-to-4.2.0.md`` & ``handoff_deltas_archive.md``).`r`n> ``finish-handoff.ps1`` keeps the latest $keepCount sections here automatically.`r`n`r`n"
                 [System.IO.File]::WriteAllText($deltaLedgerPath, $activeHdr + $keptSections, [System.Text.UTF8Encoding]::new($false))
             }
         } catch {
@@ -704,7 +704,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Release packaging failed (exit $LASTEXITCODE)." }
         if ($deltaMarkdown -and (Test-Path -LiteralPath $releaseDir -PathType Container)) {
             $pkgDeltaPath = Join-Path $releaseDir "HANDOFF-DELTAS.md"
-            [System.IO.File]::WriteAllText($pkgDeltaPath, "# ButterCreme Release $Tag — Handoff Performance Deltas`r`n`r`n$deltaMarkdown", [System.Text.UTF8Encoding]::new($false))
+            [System.IO.File]::WriteAllText($pkgDeltaPath, "# ButterCream Release $Tag — Handoff Performance Deltas`r`n`r`n$deltaMarkdown", [System.Text.UTF8Encoding]::new($false))
             Write-Host "  Saved release delta sheet: $pkgDeltaPath" -ForegroundColor Cyan
         }
         if (Test-Path -LiteralPath $releaseDir -PathType Container) {
@@ -783,7 +783,7 @@ try {
                 Write-Host "[6b/6] Publishing GitHub Release '$Tag' on $GameRepo ($($assetPaths.Count) assets)..." -ForegroundColor Cyan
                 $ghArgs = @("release", "create", $Tag) + $assetPaths + @(
                     "--repo", $GameRepo,
-                    "--title", "ButterCreme FullNative $Tag",
+                    "--title", "ButterCream $Tag",
                     "--notes-file", $releaseNotesPath,
                     "--latest"
                 )
@@ -813,7 +813,7 @@ try {
         Write-Host ""
         Write-Host "  Manual GitHub publish commands (skipped this run):" -ForegroundColor Cyan
         Write-Host "    git push origin $branchName --follow-tags" -ForegroundColor Gray
-        Write-Host "    gh release create $Tag `"$releaseDir\manifest.json`" `"$releaseDir\ButterCreme-Launcher.zip`" `"$releaseDir\Buttercream-Win11.zip`" `"$releaseDir\HANDOFF-DELTAS.md`" --repo $GameRepo --title `"ButterCreme FullNative $Tag`" --notes-file `"$releaseNotesPath`" --latest" -ForegroundColor Gray
+        Write-Host "    gh release create $Tag `"$releaseDir\manifest.json`" `"$releaseDir\ButterCreme-Launcher.zip`" `"$releaseDir\Buttercream-Win11.zip`" `"$releaseDir\HANDOFF-DELTAS.md`" --repo $GameRepo --title `"ButterCream $Tag`" --notes-file `"$releaseNotesPath`" --latest" -ForegroundColor Gray
     }
     Write-Host "======================================================================" -ForegroundColor Green
 } finally {

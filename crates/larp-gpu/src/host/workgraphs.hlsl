@@ -1,4 +1,4 @@
-// Unified ButterCreme D3D12 Work Graphs 1.0 library (`V3-6.3` / `V4-D3`).
+// Unified ButterCream D3D12 Work Graphs 1.0 library (`V3-6.3` / `V4-D3`).
 // Global root signature: b0 (8 dwords), t0..t3 (root SRVs), u0..u1 (root UAVs).
 
 ByteAddressBuffer g_src0 : register(t0);

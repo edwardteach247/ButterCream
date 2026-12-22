@@ -2,7 +2,7 @@
 //! - **F12** (`ask()`): saves the next presented frame to `screenshots\larp-<date>_<time>.png`
 //!   (plus HDR10 64-bit scRGB `.jxr` + tone-mapped SDR `.png` companion when presenting HDR10/scRGB).
 //! - **Photo Mode** (`ask_photo()`): answers `XAppCaptureTakeScreenshot` with a full-res `.png`
-//!   in `Pictures\ButterCreme Photos` (fallback `screenshots\`).
+//!   in `Pictures\ButterCream Photos` (fallback `screenshots\`).
 //! - **Shift+2** (`ask_clipboard()`): copies the next frame to the Windows clipboard as `CF_DIB`
 //!   and flashes a brief top-of-screen confirmation banner.
 //!
@@ -105,7 +105,7 @@ fn photo_folder() -> PathBuf {
     if let Ok(profile) = std::env::var("USERPROFILE")
         && !profile.trim().is_empty()
     {
-        return PathBuf::from(profile).join("Pictures").join("ButterCreme Photos");
+        return PathBuf::from(profile).join("Pictures").join("ButterCream Photos");
     }
     FOLDER
         .get()
@@ -127,7 +127,7 @@ pub fn ask() {
     ask_mode(MODE_FILE, "F12");
 }
 
-/// Photo Mode (`XAppCaptureTakeScreenshot`): save full-res PNG to `Pictures\ButterCreme Photos`.
+/// Photo Mode (`XAppCaptureTakeScreenshot`): save full-res PNG to `Pictures\ButterCream Photos`.
 pub fn ask_photo() -> PathBuf {
     ask_mode(MODE_PHOTO, "Photo Mode");
     photo_folder()

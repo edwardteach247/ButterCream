@@ -218,7 +218,7 @@ fn parse_coord(s: &str) -> Option<(CoordKind, Vec3)> {
     Some((kind, Vec3::new(x, y, z)))
 }
 
-/// Parses ButterCreme pipe-delimited `tour.txt` into a list of scenes:
+/// Parses ButterCream pipe-delimited `tour.txt` into a list of scenes:
 /// `id | x,y,z | heading_deg | HH:MM | weather_hex | rain | clear | traffic | parked | burst_s | settle_s | steady_s | pan_s | cam_fov | cam_dz | cam_mode [| chaos:cars,waves,interval_ms,radius_m] [| pitch:<deg>]`
 pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
     let mut scenes = Vec::new();

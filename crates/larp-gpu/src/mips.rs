@@ -5389,7 +5389,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 if ahead_allowed_under(crate::commit_pressure::current()) {
                     // Pre-create the placed host texture asynchronously on `larp-textures`
                     // in parallel with CPU detiling so `Host::mips_send` finds it ready.
-                    // (ButterCreme already detiles loaded handles synchronously inline here.)
+                    // (ButterCream already detiles loaded handles synchronously inline here.)
                     crate::texevents::prewarm_texture(hosted.clone());
                 } else {
                     AHEAD_SKIPS.record_enqueue_critical();

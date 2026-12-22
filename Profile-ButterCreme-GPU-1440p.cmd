@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 set "ROOT=%~dp0"
 echo ===========================================================================
-echo  ButterCreme GPU Pass ^& Lock Profiler (1440p)
+echo  ButterCream GPU Pass ^& Lock Profiler (1440p)
 echo  Works without Admin on NVIDIA, AMD, and Intel GPUs.
 echo  Outputs Top-20 GPU passes/shaders + idle gaps + lock stats to Markdown.
 echo ===========================================================================

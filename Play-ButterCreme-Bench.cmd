@@ -4,7 +4,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 set "ROOT=%~dp0"
 set "SCRIPT=%ROOT%scripts\bench\buttercreme-bench.ps1"
 
-echo ButterCreme Deterministic Benchmark Tour ^(built on KLVS and Z-ROX, GPL-3.0-or-later^)
+echo ButterCream Deterministic Benchmark Tour ^(built on KLVS and Z-ROX, GPL-3.0-or-later^)
 echo   Profile : release
 echo   Mode    : maxfps ^(override by passing -Mode 1440p^)
 echo   Tour    : standard ^(scripts\bench\tours\standard.txt^)

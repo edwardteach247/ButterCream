@@ -384,7 +384,7 @@ pub fn ask_generator(which: Option<u32>) {
 }
 
 /// Desired XeSS frame-generation multiplier (`2..=4`, or `0` when off) when
-/// `frame_generator = xess` (ID `6`). Clamps ButterCreme's `5x`/`6x` asks down
+/// `frame_generator = xess` (ID `6`). Clamps ButterCream's `5x`/`6x` asks down
 /// to XeFG's 4x ceiling instead of silently disabling it.
 pub(crate) fn asked_xess_multiplier() -> u32 {
     if ASKED_GENERATOR.load(Relaxed) != 6 {

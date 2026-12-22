@@ -1,4 +1,4 @@
-# ButterCreme Developer & AI-Agent Profiling Playbook
+# ButterCream Developer & AI-Agent Profiling Playbook
 
 > **Rule #1 (`AGENTS.md`):** *Profile FIRST, hypothesize SECOND.* Never disable a feature or optimize blindly without first proving the exact bottleneck with the right tool for the exact question.
 

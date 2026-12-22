@@ -19,7 +19,7 @@
 //! order. If none can while the render thread is still making the row's tasks,
 //! the lock is released and rechecked when a task is added, up to [`LOOK`].
 //!
-//! When ButterCreme's 256-slot lock-free ring (`LF_RING`, default ON) is
+//! When ButterCream's 256-slot lock-free ring (`LF_RING`, default ON) is
 //! active, `lf_ring_pop_hook` already scans for ready tasks within `REACH`;
 //! `can_take` integrates `LARP_RECORD_WAITS_APART` (phase 90's 56-item wait)
 //! and `LARP_RECORD_READY=1|report` invariant checks (`EARLY`, `TWICE`, `FAR`,
@@ -493,7 +493,7 @@ pub(super) unsafe fn install(base: usize, lf_active: bool) {
     if mode != Mode::Off {
         let taking = if mode == Mode::On {
             if lf_active {
-                // ButterCreme's LF_RING already replaces `0x043C_42A9..0x043C_42E1`
+                // ButterCream's LF_RING already replaces `0x043C_42A9..0x043C_42E1`
                 // and checks readiness via `lf_ring_pop_hook`.
                 true
             } else {

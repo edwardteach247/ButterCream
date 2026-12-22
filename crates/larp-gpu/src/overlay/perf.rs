@@ -834,7 +834,7 @@ mod sampler {
         }
     }
 
-    /// Frame-generation health row styled strictly with ButterCreme semantic status tokens.
+    /// Frame-generation health row styled strictly with ButterCream semantic status tokens.
     fn fg_row(fg: super::FgStatus) -> Option<Row> {
         let (text, tone) = match fg.health {
             super::FgHealth::Off => return None,
@@ -845,7 +845,7 @@ mod sampler {
         Some(line("FG", text, tone))
     }
 
-    /// Frame-pacing jitter row styled strictly with ButterCreme semantic status tokens.
+    /// Frame-pacing jitter row styled strictly with ButterCream semantic status tokens.
     fn pacing_row(jitter: f32) -> Row {
         let tone = if jitter <= 1.0 {
             Tone::Rgb(super::super::ok_rgb())
@@ -858,7 +858,7 @@ mod sampler {
     }
 
     /// Integrity row directly under pipelines (`37-legend 4357d25`): session draws/dispatches/
-    /// indirect drops and shader cache misses. Uses ButterCreme `OverlayPalette` tokens:
+    /// indirect drops and shader cache misses. Uses ButterCream `OverlayPalette` tokens:
     /// `Tone::Value` (`#F4C97A` gold) when `0 / 0`, `Tone::Fixed` (`#F06E9C` berry) otherwise.
     fn integrity_row(drops: u64, misses: u64) -> Row {
         let tone = if drops == 0 && misses == 0 { Tone::Value } else { Tone::Fixed };
@@ -866,7 +866,7 @@ mod sampler {
     }
 
     /// Sampled latency row (`02-larpcity #6897`) formatted strictly within `COLUMNS` (30 cols)
-    /// using ButterCreme `OverlayPalette` tones (`Tone::Now` / `Tone::Value` / `Tone::Fixed`).
+    /// using ButterCream `OverlayPalette` tones (`Tone::Now` / `Tone::Value` / `Tone::Fixed`).
     fn latency_row(src: super::LatencySource, total_ms: f32, queue_ms: f32) -> Row {
         let text = match src {
             super::LatencySource::Reflex => {
@@ -897,7 +897,7 @@ mod sampler {
     }
 
     /// Swap-chain composition / Streamline RSYNC iFlip row (`45-larp-frontier ae94d13`),
-    /// styled strictly with ButterCreme `OverlayPalette` tones.
+    /// styled strictly with ButterCream `OverlayPalette` tones.
     fn shown_row(sl: isize, dxgi: isize) -> Option<Row> {
         let (text, tone) = match sl {
             1 => ("iFlip (SL)", Tone::Now),
@@ -1290,7 +1290,7 @@ mod sampler {
                 rows.push(line("Ray Regen", text, if used > 0 { Tone::Now } else { Tone::Dim }));
             }
             // W8C-3 (`39-larp-amd` `cf78829`): honest Anti-Lag 2 runtime state on AMD GPUs
-            // or whenever Anti-Lag 2 is requested (uses centralized ButterCreme Tone tokens).
+            // or whenever Anti-Lag 2 is requested (uses centralized ButterCream Tone tokens).
             if crate::antilag::amd_card() || crate::antilag::panel_status().is_some() {
                 use crate::antilag::State;
                 match crate::antilag::panel_status() {
