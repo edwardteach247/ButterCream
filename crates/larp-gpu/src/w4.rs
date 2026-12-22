@@ -1,19 +1,15 @@
 //! Wave 4 CPU optimizations (`57-larp-more-better`, `W9C+-3`):
 //! 1. Stage / `stand_idle` elision: skip per-stage root-constant & descriptor
-//!    re-binding when a stage carries no live bindings (`stand_idle`) or its
-//!    bound stage signature is unchanged.
-//! 2. Placed SRV cache: fast lookup for placed shader resource views.
-//! 3. Fast sub-64B & unrolled AVX2 guest-memory copy (`copy_sub64_avx2` /
+//!    re-binding when a stage carries no live bindings (`stand_idle`).
+//! 2. Fast sub-64B & unrolled AVX2 guest-memory copy (`copy_sub64_avx2` /
 //!    `copy_fast`), eliminating `rep movsb` startup latency on small guest
 //!    buffer reads (`< 64 B`) and unaligned copies.
-//! 4. Memo v2: descriptor binding memoization fast path.
 //!
-//! Every switch defaults to ON and can be disabled individually via
-//! `LARP_W4_STAGE_ELIDE=0`, `LARP_W4_PLACED_SRV_CACHE=0`,
-//! `LARP_W4_GUEST_READ_FAST=0`, or `LARP_W4_MEMO_V2=0` for clean A/B bisection.
+//! Dead scaffolding `LARP_W4_PLACED_SRV_CACHE` and `LARP_W4_MEMO_V2` were
+//! deleted (0 callers, `srv 0/0`, `memo 0/0`; see `regressions-and-decisions.md`).
+//! Active switches default to ON and can be disabled individually via
+//! `LARP_W4_STAGE_ELIDE=0` or `LARP_W4_GUEST_READ_FAST=0`.
 //! `LARP_W4_STATS=1` prints per-second elision & copy statistics.
-
-#![allow(dead_code)]
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -54,9 +50,7 @@ impl Gate {
 }
 
 static STAGE_ELIDE: Gate = Gate::new("LARP_W4_STAGE_ELIDE", "wave4 stage/stand_idle elision");
-static PLACED_SRV: Gate = Gate::new("LARP_W4_PLACED_SRV_CACHE", "wave4 placed SRV cache");
 static GUEST_READ_FAST: Gate = Gate::new("LARP_W4_GUEST_READ_FAST", "wave4 fast AVX2 sub-64B guest read");
-static MEMO_V2: Gate = Gate::new("LARP_W4_MEMO_V2", "wave4 memo v2");
 
 /// Stage / `stand_idle` elision switch (default ON; `LARP_W4_STAGE_ELIDE=0` disables).
 #[inline(always)]
@@ -64,22 +58,10 @@ pub(crate) fn stage_elide() -> bool {
     STAGE_ELIDE.on()
 }
 
-/// Placed SRV cache switch (default ON; `LARP_W4_PLACED_SRV_CACHE=0` disables).
-#[inline(always)]
-pub(crate) fn placed_srv_cache() -> bool {
-    PLACED_SRV.on()
-}
-
 /// Fast AVX2 guest-memory read switch (default ON; `LARP_W4_GUEST_READ_FAST=0` disables).
 #[inline(always)]
 pub(crate) fn guest_read_fast() -> bool {
     GUEST_READ_FAST.on()
-}
-
-/// Descriptor bind memoization v2 switch (default ON; `LARP_W4_MEMO_V2=0` disables).
-#[inline(always)]
-pub(crate) fn memo_v2() -> bool {
-    MEMO_V2.on()
 }
 
 /// Returns `true` if a shader stage is `stand_idle` (carries no user-data
@@ -131,16 +113,10 @@ impl Count {
 
 static STAGE_TRIED: Count = Count::new();
 static STAGE_ELIDED: Count = Count::new();
-static SRV_HITS: Count = Count::new();
-static SRV_MISSES: Count = Count::new();
-static SRV_EVICTS: Count = Count::new();
 static READ_CALLS: Count = Count::new();
 static READ_FAST: Count = Count::new();
 static READ_SUB64: Count = Count::new();
 static READ_BYTES: Count = Count::new();
-static MEMO_HITS: Count = Count::new();
-static MEMO_MISSES: Count = Count::new();
-static MEMO_INVALS: Count = Count::new();
 
 #[inline(always)]
 pub(crate) fn stage(elided: bool) {
@@ -150,27 +126,6 @@ pub(crate) fn stage(elided: bool) {
     STAGE_TRIED.add(1);
     if elided {
         STAGE_ELIDED.add(1);
-    }
-}
-
-#[inline(always)]
-pub(crate) fn placed_srv_hit() {
-    if stats_on() {
-        SRV_HITS.add(1);
-    }
-}
-
-#[inline(always)]
-pub(crate) fn placed_srv_miss() {
-    if stats_on() {
-        SRV_MISSES.add(1);
-    }
-}
-
-#[inline(always)]
-pub(crate) fn placed_srv_evict(n: u64) {
-    if stats_on() {
-        SRV_EVICTS.add(n);
     }
 }
 
@@ -189,27 +144,6 @@ pub(crate) fn guest_read(len: usize, fast: bool) {
     }
 }
 
-#[inline(always)]
-pub(crate) fn memo_hit() {
-    if stats_on() {
-        MEMO_HITS.add(1);
-    }
-}
-
-#[inline(always)]
-pub(crate) fn memo_miss() {
-    if stats_on() {
-        MEMO_MISSES.add(1);
-    }
-}
-
-#[inline(always)]
-pub(crate) fn memo_inval() {
-    if stats_on() {
-        MEMO_INVALS.add(1);
-    }
-}
-
 /// Logs one-second wave-4 statistics when `LARP_W4_STATS=1`.
 pub(crate) fn line() {
     if !stats_on() {
@@ -217,16 +151,10 @@ pub(crate) fn line() {
     }
     let st_t = STAGE_TRIED.take();
     let st_e = STAGE_ELIDED.take();
-    let s_h = SRV_HITS.take();
-    let s_m = SRV_MISSES.take();
-    let s_e = SRV_EVICTS.take();
     let r_c = READ_CALLS.take();
     let r_f = READ_FAST.take();
     let r_s = READ_SUB64.take();
     let r_b = READ_BYTES.take();
-    let m_h = MEMO_HITS.take();
-    let m_m = MEMO_MISSES.take();
-    let m_i = MEMO_INVALS.take();
     let pct = |num: u64, den: u64| {
         if den == 0 {
             0.0
@@ -235,14 +163,9 @@ pub(crate) fn line() {
         }
     };
     tracing::info!(
-        "  w4: stage {st_e}/{st_t} ({:.1}% elided), srv {s_h}/{} ({:.1}% hit, {s_e} evict), \
-         read {r_f}/{r_c} fast ({r_s} <64B, {:.1} MB), memo {m_h}/{} ({:.1}% hit, {m_i} inval)",
+        "  w4: stage {st_e}/{st_t} ({:.1}% elided), read {r_f}/{r_c} fast ({r_s} <64B, {:.1} MB)",
         pct(st_e, st_t),
-        s_h + s_m,
-        pct(s_h, s_h + s_m),
         r_b as f64 / (1024.0 * 1024.0),
-        m_h + m_m,
-        pct(m_h, m_h + m_m),
     );
 }
 

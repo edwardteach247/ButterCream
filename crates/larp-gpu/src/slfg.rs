@@ -322,22 +322,28 @@ pub fn dir() -> Option<PathBuf> {
 pub(crate) fn init() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        let raw_backend = std::env::var("LARP_FG_BACKEND").ok();
+        let explicit_streamline = raw_backend
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "streamline" | "sl"));
         let explicit_backend = backend_streamline();
         let asked_count = crate::dlssfg::asked_count();
         let preload = preload_asked();
         let other_backend = !explicit_backend
-            && backend_explicit_other(std::env::var("LARP_FG_BACKEND").ok().as_deref());
+            && backend_explicit_other(raw_backend.as_deref());
         // Keep ButterCreme's default `ngx` backend intact when `LARP_FG_BACKEND` is
         // unset or names another backend unless `LARP_SL_PRELOAD=1` explicitly opts in,
-        // and never preload Streamline at start when FG is off and `LARP_SL_PRELOAD=0`.
+        // and never preload Streamline at start merely because `sl.interposer.dll` sits
+        // on disk when FG is off (`V7-A7e` `slfg.rs:326`).
         if other_backend
             || crate::dlssfg::skodar_asked()
             || crate::xefg::on()
             || (!explicit_backend && !preload)
-            || !should_load_at_start(explicit_backend, asked_count, preload)
+            || !should_load_at_start(explicit_streamline, asked_count, preload)
         {
             tracing::debug!(
                 explicit_backend,
+                explicit_streamline,
                 asked_count,
                 preload,
                 other_backend,

@@ -196,10 +196,22 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
+    // A missing manifest leaves id 0 and no storage quota, which hits the
+    // title's startup int3 (`09-darner`, `W15A-3` #1158). Fall back to retail defaults.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let mut title = larp_hle::runtime::Title::from_manifest(&manifest);
+    if title.id == 0 {
+        title.id = 0x7952_987A;
+        if title.storage_bytes == 0 {
+            title.storage_bytes = 2048 << 20;
+        }
+        tracing::warn!(
+            title_id = format_args!("{:08X}", title.id),
+            storage_mb = title.storage_bytes >> 20,
+            "MicrosoftGame.config missing or empty; using retail defaults"
+        );
+    }
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
         "title          {:08X}, storage {} ({} MB)",

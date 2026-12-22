@@ -1287,8 +1287,13 @@ public static class LarpWinShowBg {
         $analyzeArgs = @("--title", "ETW $EtwProfile Profile ($Mode / $Label)", "--out", $summaryMd)
         if ($inv.Tools.xperf) {
             $xperfTxt = Join-Path $runDir "etw_cpu_summary.txt"
-            $env:_NT_SYMBOL_PATH = "$binDir"
-            Write-Host "[buttercreme-profile] Symbolicating ETW CPU profile with xperf (local PDBs: $binDir)..."
+            $symPath = if (Test-Path -LiteralPath "C:\symbols" -PathType Container) {
+                "$binDir;C:\symbols"
+            } else {
+                "$binDir"
+            }
+            $env:_NT_SYMBOL_PATH = $symPath
+            Write-Host "[buttercreme-profile] Symbolicating ETW CPU profile with xperf (symbols: $symPath)..."
             $oldEap = $ErrorActionPreference
             try {
                 $ErrorActionPreference = "Continue"
