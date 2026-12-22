@@ -10114,8 +10114,15 @@ impl Module {
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
             Op::Call(f, args) => {
-                let mut key_args = args.clone();
                 let name = self.funcs[*f as usize].name.as_str();
+                // NVIDIA's DXIL compiler (`nvgpucomp64.dll`) crashes with an access
+                // violation (surfaced by D3D12 as E_OUTOFMEMORY `0x8007000E`) when
+                // `dx.op.legacyF16ToF32` is CSE'd across blocks (hair/PS shaders,
+                // EdwardTeach247-Success-Nvidia; GH #45 Pascal 4/71 remaining refusals).
+                if name == "dx.op.legacyF16ToF32" {
+                    return None;
+                }
+                let mut key_args = args.clone();
                 let opcode = key_args.first().and_then(|&v| self.int_value(v));
                 let commutes = matches!(
                     (name, key_args.len(), opcode),
@@ -25050,6 +25057,24 @@ mod pr3145_tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn legacy_f16_to_f32_is_excluded_from_cse_key_of() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let bits = s.m.global("i", s.t.i32, 3);
+        let x = s.m.load(b, bits);
+        let widened = s.op(b, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[x]);
+        let V::Inst(widened_id) = widened else {
+            panic!("expected legacyF16ToF32 instruction");
+        };
+        let other = s.op(b, "legacyF32ToF16", Attr::ReadNone, s.t.i32, 130, &[widened]);
+        let V::Inst(other_id) = other else {
+            panic!("expected legacyF32ToF16 instruction");
+        };
+        assert!(s.m.key_of(&s.m.insts[widened_id as usize]).is_none());
+        assert!(s.m.key_of(&s.m.insts[other_id as usize]).is_some());
     }
 
     #[test]

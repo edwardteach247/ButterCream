@@ -14,7 +14,7 @@
 #[allow(dead_code)]
 pub(crate) const DETAIL: &[(&str, &str)] = &[
     ("bvh_quality", "ultra"),
-    ("rt_directional_shadows", "low"),
+    ("rt_directional_shadows", "medium"),
     ("rt_lod_light_shadows", "on"),
     ("rt_dynamic_shadows", "on"),
     ("global_illumination_quality", "high"),
@@ -23,7 +23,7 @@ pub(crate) const DETAIL: &[(&str, &str)] = &[
     ("directional_shadow_quality", "high"),
     ("local_shadow_quality", "high"),
     ("shadow_soft_shadows", "high"),
-    ("directional_screen_space_shadow_quality", "2"),
+    ("directional_screen_space_shadow_quality", "1"),
     ("lighting_quality", "high"),
     ("particle_quality", "high"),
     ("subsurface_scatter_quality", "high"),
