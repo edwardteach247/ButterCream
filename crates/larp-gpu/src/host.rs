@@ -675,6 +675,11 @@ pub(crate) struct Host {
     /// Per host queue (`GRAPHICS`, `COMPUTE`), highest fence value of a submission that
     /// touched ray tracing (`rt_read || rt_write || has_rt_boundary`), passed to `rt::buildq::boundary`.
     last_rt_touch_fence: [std::sync::atomic::AtomicU64; 2],
+    /// Split per-host-queue RT watermarks backing `LARP_RT_SPLIT_TOUCH_FENCE` and
+    /// `rt::buildq` Stage 0 wait attribution (`last_rt_touch_fence` stays the conservative
+    /// max for legacy callers and `=0`).
+    last_rt_write_fence: [std::sync::atomic::AtomicU64; 2],
+    last_rt_read_fence: [std::sync::atomic::AtomicU64; 2],
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -6760,6 +6765,8 @@ fn create() -> windows::core::Result<Host> {
             upload_required: std::sync::atomic::AtomicU64::new(0),
             upload_waited: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             last_rt_touch_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+            last_rt_write_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+            last_rt_read_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             event,
             rtv_size,
             messages,
@@ -25914,6 +25921,7 @@ impl Host {
         }
         if touched_graphics {
             let gfx_sig = self.signalled[GRAPHICS].load(Ordering::Acquire);
+            self.last_rt_write_fence[GRAPHICS].fetch_max(gfx_sig, Ordering::Release);
             self.last_rt_touch_fence[GRAPHICS].fetch_max(gfx_sig, Ordering::Release);
         }
         Ok(())
@@ -26068,6 +26076,7 @@ impl Host {
                 marks.push(mark.unwrap_or_default());
                 e += 1;
             }
+            let mut sparse_bumped = false;
             if launches && crate::sparse::rt_enabled() {
                 // Ensure `larp-rt-record` finishes recording batches launched here before
                 // checking `sparse::has_pending()`: `record_jobs` can allocate new sparse
@@ -26077,6 +26086,7 @@ impl Host {
                 crate::rt::buildq::wait_boundary_records(&rt[r..], Some(at));
                 if crate::sparse::has_pending() {
                     if let Some(m) = mark {
+                        self.last_rt_write_fence[queue].fetch_max(m, Ordering::Release);
                         self.last_rt_touch_fence[queue].fetch_max(m, Ordering::Release);
                     }
                     crate::sparse::send(self);
@@ -26087,16 +26097,25 @@ impl Host {
                             mark = Some(m);
                             last_signal = m;
                             needs_signal = false;
+                            sparse_bumped = true;
                         }
                     }
                     rt_tiles_wait = self.behind_rt_tiles(queue);
                 }
             }
             let other = crate::queues::other(queue);
-            let other_rt_fence = if crate::rt::buildq::targeted_fences_enabled() {
+            let targeted = crate::rt::buildq::targeted_fences_enabled();
+            let other_rt_fence = if targeted {
                 self.last_rt_touch_fence[other].load(Ordering::Acquire)
             } else {
                 self.signalled[other].load(Ordering::Acquire)
+            };
+            let wait_meta = crate::rt::buildq::LaunchWaitMeta {
+                launch_queue: queue,
+                sparse_bumped,
+                other_non_targeted: !targeted,
+                other_rt_read: self.last_rt_read_fence[other].load(Ordering::Acquire),
+                other_rt_write: self.last_rt_write_fence[other].load(Ordering::Acquire),
             };
             while let Some((_, b)) = rt.get(r).filter(|b| b.0 == at) {
                 self.queue_op(queue);
@@ -26106,6 +26125,7 @@ impl Host {
                     &self.fences,
                     mark,
                     other_rt_fence,
+                    wait_meta,
                     rt_tiles_wait,
                     b,
                 );
@@ -26531,6 +26551,7 @@ impl Host {
             Ok(value) => {
                 self.scoped_sends.publish_gfx_fence(pending, value);
                 if rt_tiles {
+                    self.last_rt_write_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
                     self.last_rt_touch_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
                 }
             }
@@ -28955,12 +28976,21 @@ impl Host {
             crate::barriers::graph::record_async_saved_wait();
         }
         let staged_directories = self.stage_memory_directories(runs, this_submission);
-        let has_rt_work = !rt_at.is_empty()
-            || runs.iter().any(|r| {
-                r.rt_read.load(Ordering::Relaxed)
-                    || r.rt_write.load(Ordering::Relaxed)
-                    || r.has_rt_boundary.load(Ordering::Relaxed)
+        let (any_rt_write_flag, any_rt_read_flag, any_rt_boundary_flag) =
+            runs.iter().fold((false, false, false), |(w, r, b), run| {
+                (
+                    w || run.rt_write.load(Ordering::Relaxed),
+                    r || run.rt_read.load(Ordering::Relaxed),
+                    b || run.has_rt_boundary.load(Ordering::Relaxed),
+                )
             });
+        let (has_rt_write, has_rt_read) = crate::rt::buildq::classify_rt_work(
+            any_rt_write_flag,
+            any_rt_read_flag,
+            any_rt_boundary_flag,
+            &rt_at,
+        );
+        let has_rt_work = has_rt_write || has_rt_read;
         if late {
             let copy_wait_limit = if async_copy_submit_on()
                 && !own
@@ -29150,6 +29180,12 @@ impl Host {
                 let _ = frame_compiler::seal_worker_stream_for_fence(pod_stream, this_submission);
                 frame_compiler::maybe_log_stats();
             }
+            if has_rt_write {
+                self.last_rt_write_fence[queue].fetch_max(fence, Ordering::Release);
+            }
+            if has_rt_read {
+                self.last_rt_read_fence[queue].fetch_max(fence, Ordering::Release);
+            }
             if has_rt_work {
                 self.last_rt_touch_fence[queue].fetch_max(fence, Ordering::Release);
             }
@@ -29303,7 +29339,8 @@ impl Host {
             firsts,
             submitted,
             this_submission,
-            has_rt_work,
+            has_rt_write,
+            has_rt_read,
             &rt_at,
             card,
             reflex,
@@ -29330,7 +29367,8 @@ impl Host {
         #[cfg(feature = "diagnostics")] firsts: &[usize],
         mut submitted: std::sync::MutexGuard<'_, [u64; 2]>,
         this_submission: u64,
-        has_rt_work: bool,
+        has_rt_write: bool,
+        has_rt_read: bool,
         rt_at: &[(usize, crate::rt::buildq::Boundary)],
         card: Option<CardPlan>,
         mut reflex: Option<&mut crate::reflex::Presentation<'_>>,
@@ -29367,6 +29405,7 @@ impl Host {
                 crate::sparse::send(self);
             }
         }
+        let has_rt_work = has_rt_write || has_rt_read;
         let sync_rt_tiles = if has_rt_work {
             self.behind_rt_tiles(crate::queues::GRAPHICS)
         } else {
@@ -29382,6 +29421,12 @@ impl Host {
                     signal,
                     if i + 1 == groups.len() { reflex.take() } else { None },
                     |value| {
+                        if has_rt_write {
+                            self.last_rt_write_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
+                        }
+                        if has_rt_read {
+                            self.last_rt_read_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
+                        }
                         if has_rt_work {
                             self.last_rt_touch_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
                         }

@@ -6,6 +6,7 @@
 //!
 //! When unset/0, every hook is a single cached check with zero overhead.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -155,6 +156,194 @@ pub(crate) fn targeted_fences_enabled() -> bool {
         }
         on
     })
+}
+
+/// Parses `LARP_RT_SPLIT_TOUCH_FENCE` (default OFF; `1`/`on`/`true`/`yes` enables).
+#[inline]
+fn parse_split_touch_fence(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// `LARP_RT_SPLIT_TOUCH_FENCE` (default OFF `=0`; opt-in `=1`): splits
+/// `last_rt_touch_fence` into `last_rt_write_fence` vs `last_rt_read_fence` so
+/// read-only graphics RT tracing does not stall compute-queue RT builds that are
+/// proven pure-streaming (`writes_stream_blas && !writes_frame_blas &&
+/// !writes_positions && !may_write_tlas`).
+#[inline]
+pub(crate) fn split_touch_fence_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_RT_SPLIT_TOUCH_FENCE").ok();
+        let on = parse_split_touch_fence(raw.as_deref());
+        tracing::info!(
+            enabled = on,
+            "LARP_RT_SPLIT_TOUCH_FENCE={} (split RT read/write touch fences for buildq)",
+            if on { "1" } else { "0" }
+        );
+        on
+    })
+}
+
+/// Stage 0 per-wait-source attribution counters (always active even when
+/// `LARP_RT_SPLIT_TOUCH_FENCE=0`), logged every 30 s.
+static WAIT_FROM_GFX_STEP: AtomicU64 = AtomicU64::new(0);
+static WAIT_FROM_RT_READ: AtomicU64 = AtomicU64::new(0);
+static WAIT_FROM_RT_WRITE: AtomicU64 = AtomicU64::new(0);
+static WAIT_FROM_COPIES_UPLOAD: AtomicU64 = AtomicU64::new(0);
+static WAITS_ELIDED: AtomicU64 = AtomicU64::new(0);
+static WAITS_DOWNGRADED_TO_WRITE: AtomicU64 = AtomicU64::new(0);
+static WAITS_KEPT_CONSERVATIVE: AtomicU64 = AtomicU64::new(0);
+static WAIT_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static WAIT_LOG_START: OnceLock<std::time::Instant> = OnceLock::new();
+
+fn maybe_log_wait_stats() {
+    let now_ms = WAIT_LOG_START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64;
+    let last = WAIT_LOG_LAST_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) < 30_000 {
+        return;
+    }
+    if WAIT_LOG_LAST_MS
+        .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    tracing::info!(
+        split_touch_fence = split_touch_fence_enabled(),
+        wait_from_gfx_step = WAIT_FROM_GFX_STEP.load(Ordering::Relaxed),
+        wait_from_rt_read = WAIT_FROM_RT_READ.load(Ordering::Relaxed),
+        wait_from_rt_write = WAIT_FROM_RT_WRITE.load(Ordering::Relaxed),
+        wait_from_copies_upload = WAIT_FROM_COPIES_UPLOAD.load(Ordering::Relaxed),
+        waits_elided = WAITS_ELIDED.load(Ordering::Relaxed),
+        waits_downgraded_to_write = WAITS_DOWNGRADED_TO_WRITE.load(Ordering::Relaxed),
+        waits_kept_conservative = WAITS_KEPT_CONSERVATIVE.load(Ordering::Relaxed),
+        "rt::buildq wait-source attribution (Stage 0)"
+    );
+}
+
+/// Source metadata passed from `Host::send_groups_rt` into `rt::buildq::boundary`
+/// and `launch_ready` for Stage 0 attribution and optional `LARP_RT_SPLIT_TOUCH_FENCE`
+/// read/write narrowing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LaunchWaitMeta {
+    pub(crate) launch_queue: usize,
+    pub(crate) sparse_bumped: bool,
+    pub(crate) other_non_targeted: bool,
+    pub(crate) other_rt_read: u64,
+    pub(crate) other_rt_write: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitSource {
+    GfxStep,
+    RtRead,
+    RtWrite,
+    CopiesUpload,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedSrcWait {
+    target: u64,
+    source: WaitSource,
+    downgraded_to_write: bool,
+    kept_conservative: bool,
+}
+
+/// Resolves the wait target and Stage 0 attribution for one source queue (`src`)
+/// inside `launch_ready`, AFTER `wait_async_record` has finalized `p`'s write flags.
+///
+/// Invariants:
+/// - Never narrows the launching queue's `mark` (`behind_copies`/`behind_upload`/
+///   `rt_tiles`/`sparse::send` and prior VB/IB/instance writers).
+/// - Never narrows `!targeted` (`other_non_targeted`, `signalled[other]`).
+/// - Only narrows opposite-queue `max(other_rt_read, other_rt_write)` down to
+///   `other_rt_write` when `split_enabled && pure_stream_only` (every write targets
+///   a fresh streaming BLAS/compaction lease with no frame BLAS, positions write,
+///   copy, or possible TLAS build).
+#[inline]
+fn resolve_src_wait(
+    src: usize,
+    raw_target: u64,
+    meta: LaunchWaitMeta,
+    split_enabled: bool,
+    pure_stream_only: bool,
+) -> ResolvedSrcWait {
+    let launch_slot = meta.launch_queue.min(1);
+    if src == launch_slot {
+        let source = if meta.sparse_bumped {
+            WaitSource::CopiesUpload
+        } else {
+            WaitSource::GfxStep
+        };
+        return ResolvedSrcWait {
+            target: raw_target,
+            source,
+            downgraded_to_write: false,
+            kept_conservative: false,
+        };
+    }
+    if meta.other_non_targeted {
+        return ResolvedSrcWait {
+            target: raw_target,
+            source: WaitSource::RtWrite,
+            downgraded_to_write: false,
+            kept_conservative: split_enabled,
+        };
+    }
+    let read_dominates = meta.other_rt_read > meta.other_rt_write && raw_target <= meta.other_rt_read;
+    if read_dominates {
+        if split_enabled && pure_stream_only {
+            ResolvedSrcWait {
+                target: raw_target.min(meta.other_rt_write),
+                source: WaitSource::RtWrite,
+                downgraded_to_write: true,
+                kept_conservative: false,
+            }
+        } else {
+            ResolvedSrcWait {
+                target: raw_target,
+                source: WaitSource::RtRead,
+                downgraded_to_write: false,
+                kept_conservative: split_enabled,
+            }
+        }
+    } else {
+        ResolvedSrcWait {
+            target: raw_target,
+            source: WaitSource::RtWrite,
+            downgraded_to_write: false,
+            kept_conservative: false,
+        }
+    }
+}
+
+/// Classifies a host submission's RT work into `(has_rt_write, has_rt_read)`.
+/// `orphan_boundary` (`has_rt_boundary` set on a list while `rt_at` is empty)
+/// fails closed as `has_rt_write = true`.
+#[inline]
+pub(crate) fn classify_rt_work(
+    any_rt_write_flag: bool,
+    any_rt_read_flag: bool,
+    any_rt_boundary_flag: bool,
+    rt_at: &[(usize, Boundary)],
+) -> (bool, bool) {
+    let any_boundary_launch = rt_at.iter().any(|(_, b)| !b.launches.is_empty());
+    let any_boundary_wait = rt_at.iter().any(|(_, b)| b.wait);
+    let orphan_boundary = any_rt_boundary_flag && rt_at.is_empty();
+    let has_rt_write = any_rt_write_flag || any_boundary_launch || orphan_boundary;
+    let has_rt_read = any_rt_read_flag || any_boundary_wait;
+    (has_rt_write, has_rt_read)
+}
+
+thread_local! {
+    /// Set by `movable()` immediately before `rt_boundary -> pending_at()` on the
+    /// same title thread so `Pending` records whether any `job.top` (TLAS) build may
+    /// have been enqueued onto it (TLAS builds with `instances.is_none()` do not set
+    /// `writes_frame_blas` or `writes_positions` in `rt.rs`).
+    static LAST_MOVABLE_HAS_TOP: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Sentinel stored in a `Structure`'s per-AS `ready_fence` when an async
@@ -404,14 +593,19 @@ impl SuperBatchAccumulator {
 pub(super) fn movable(jobs: &[super::Job]) -> bool {
     let allow_top = tlas_compute_enabled();
     let allow_posts = postbuild_compute_enabled();
-    jobs.iter().all(|j| {
+    let has_top = jobs.iter().any(|j| j.top);
+    let ok = jobs.iter().all(|j| {
         let posts_ok = j.posts.is_empty()
             || (allow_posts
                 && j.posts.iter().all(|&dest| {
                     crate::regions::owned(dest as usize, 8) || crate::pieces::holds(dest, 8)
                 }));
         posts_ok && (!j.top || (allow_top && super::is_top_shown_built(j.dest)))
-    })
+    });
+    if ok {
+        LAST_MOVABLE_HAS_TOP.with(|c| c.set(has_top));
+    }
+    ok
 }
 
 /// Number of created `Pending` BLAS compute lists that have not yet launched or dropped.
@@ -663,6 +857,9 @@ pub(crate) struct Pending {
     writes_positions: AtomicBool,
     writes_frame_blas: AtomicBool,
     writes_stream_blas: AtomicBool,
+    /// Conservative sticky flag set when a `movable()` batch containing any `job.top`
+    /// (TLAS) build may have been appended to this `Pending`.
+    may_write_tlas: AtomicBool,
     /// Cross-call RT BLAS super-batch slab & disjointness tracker (`PEG-9`).
     super_batch: Mutex<SuperBatchAccumulator>,
 }
@@ -703,6 +900,17 @@ impl Pending {
         Arc::clone(&self.post_launched)
     }
 
+    /// Returns `true` iff every write recorded onto this finalized `Pending` is
+    /// proven to target a fresh streaming BLAS/compaction lease (never overwriting
+    /// a live AS or positions buffer read by `GRAPHICS`).
+    #[inline]
+    fn is_pure_stream_only(&self) -> bool {
+        self.writes_stream_blas.load(Ordering::Acquire)
+            && !self.writes_frame_blas.load(Ordering::Acquire)
+            && !self.writes_positions.load(Ordering::Acquire)
+            && !self.may_write_tlas.load(Ordering::Acquire)
+    }
+
     #[cfg(test)]
     pub(super) fn test_pending() -> Arc<Self> {
         Arc::new(Self {
@@ -717,6 +925,7 @@ impl Pending {
             writes_positions: AtomicBool::new(false),
             writes_frame_blas: AtomicBool::new(false),
             writes_stream_blas: AtomicBool::new(false),
+            may_write_tlas: AtomicBool::new(false),
             super_batch: Mutex::new(SuperBatchAccumulator::default()),
         })
     }
@@ -931,7 +1140,11 @@ fn take_list() -> Option<Box<HostList>> {
 
 pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
     let _q = queue()?;
+    let may_top = LAST_MOVABLE_HAS_TOP.with(|c| c.replace(false));
     if let Some(p) = after.rt_last_launch().filter(|p| !p.claimed.load(Ordering::Acquire)) {
+        if may_top {
+            p.may_write_tlas.store(true, Ordering::Release);
+        }
         return Some(p);
     }
     let list = take_list()?;
@@ -948,6 +1161,7 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
         writes_positions: AtomicBool::new(false),
         writes_frame_blas: AtomicBool::new(false),
         writes_stream_blas: AtomicBool::new(false),
+        may_write_tlas: AtomicBool::new(may_top),
         super_batch: Mutex::new(SuperBatchAccumulator::default()),
     });
     after.rt_launch_before(p.clone());
@@ -1040,6 +1254,7 @@ struct DeferredLaunch {
     rec_seq: u64,
     fences: [ID3D12Fence; 2],
     wait_vals: [u64; 2],
+    wait_meta: LaunchWaitMeta,
     rt_tiles: Option<(ID3D12Fence, u64)>,
 }
 
@@ -1153,7 +1368,7 @@ static DEFERRED: DeferredQueue<DeferredLaunch> = DeferredQueue::new();
 #[inline]
 fn run_deferred_item(q: &Queue, item: DeferredLaunch) {
     let rt_tiles = item.rt_tiles.as_ref().map(|(f, v)| (f, *v));
-    launch_ready(q, &item.pending, &item.fences, item.wait_vals, rt_tiles, true);
+    launch_ready(q, &item.pending, &item.fences, item.wait_vals, item.wait_meta, rt_tiles, true);
 }
 
 #[cold]
@@ -1239,6 +1454,7 @@ pub(crate) fn boundary(
     fences: &[ID3D12Fence; 2],
     mark: Option<u64>,
     other_rt_touch: u64,
+    wait_meta: LaunchWaitMeta,
     rt_tiles: Option<(&ID3D12Fence, u64)>,
     b: &Boundary,
 ) {
@@ -1261,9 +1477,9 @@ pub(crate) fn boundary(
     let wait_vals = compute_launch_wait_vals(slot, mark, other_rt_touch);
     for p in &b.launches {
         if can_defer {
-            launch_or_defer(q, p, fences, wait_vals, rt_tiles);
+            launch_or_defer(q, p, fences, wait_vals, wait_meta, rt_tiles);
         } else {
-            launch(q, p, fences, wait_vals, rt_tiles);
+            launch(q, p, fences, wait_vals, wait_meta, rt_tiles);
         }
     }
     if b.wait {
@@ -1308,6 +1524,7 @@ fn launch_or_defer(
     p: &Arc<Pending>,
     fences: &[ID3D12Fence; 2],
     wait_vals: [u64; 2],
+    wait_meta: LaunchWaitMeta,
     rt_tiles: Option<(&ID3D12Fence, u64)>,
 ) {
     if p.claimed.swap(true, Ordering::AcqRel) {
@@ -1318,7 +1535,7 @@ fn launch_or_defer(
         if rec_seq > 0 {
             super::note_wait_rec_fast();
         }
-        launch_ready(q, p, fences, wait_vals, rt_tiles, false);
+        launch_ready(q, p, fences, wait_vals, wait_meta, rt_tiles, false);
         return;
     }
     let item = DeferredLaunch {
@@ -1326,6 +1543,7 @@ fn launch_or_defer(
         rec_seq,
         fences: fences.clone(),
         wait_vals,
+        wait_meta,
         rt_tiles: rt_tiles.map(|(f, v)| (f.clone(), v)),
     };
     let front_seq = DEFERRED.push_and_peek_front_seq(item, |i| i.rec_seq);
@@ -1339,6 +1557,7 @@ fn launch(
     p: &Pending,
     fences: &[ID3D12Fence; 2],
     wait_vals: [u64; 2],
+    wait_meta: LaunchWaitMeta,
     rt_tiles: Option<(&ID3D12Fence, u64)>,
 ) {
     if p.claimed.swap(true, Ordering::AcqRel) {
@@ -1348,7 +1567,7 @@ fn launch(
     if rec_seq > 0 {
         super::wait_async_record(rec_seq);
     }
-    launch_ready(q, p, fences, wait_vals, rt_tiles, false);
+    launch_ready(q, p, fences, wait_vals, wait_meta, rt_tiles, false);
 }
 
 fn launch_ready(
@@ -1356,6 +1575,7 @@ fn launch_ready(
     p: &Pending,
     fences: &[ID3D12Fence; 2],
     wait_vals: [u64; 2],
+    wait_meta: LaunchWaitMeta,
     rt_tiles: Option<(&ID3D12Fence, u64)>,
     was_deferred: bool,
 ) {
@@ -1375,29 +1595,54 @@ fn launch_ready(
         return;
     };
     list.close();
+    let split_on = split_touch_fence_enabled();
+    let pure_stream_only = p.is_pure_stream_only();
     let mut value = q.value.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: closed compute list; `wait_vals` and `rt_tiles` were signalled ahead of this call.
     let mut sending = crate::cardzones::Sending::default();
     let sent = (|| -> windows::core::Result<()> {
         unsafe {
             for src in 0..2 {
-                let target = wait_vals[src];
+                let raw_target = wait_vals[src];
+                if raw_target == 0 {
+                    continue;
+                }
+                if q.shared_host_compute && src == crate::queues::COMPUTE {
+                    WAITS_ELIDED.fetch_add(1, Ordering::Relaxed);
+                    q.waited_src[src].fetch_max(raw_target, Ordering::AcqRel);
+                    continue;
+                }
+                let resolved = resolve_src_wait(src, raw_target, wait_meta, split_on, pure_stream_only);
+                if resolved.downgraded_to_write {
+                    WAITS_DOWNGRADED_TO_WRITE.fetch_add(1, Ordering::Relaxed);
+                }
+                if resolved.kept_conservative {
+                    WAITS_KEPT_CONSERVATIVE.fetch_add(1, Ordering::Relaxed);
+                }
+                let target = resolved.target;
                 if target > 0 && target > q.waited_src[src].load(Ordering::Acquire) {
-                    if q.shared_host_compute && src == crate::queues::COMPUTE {
-                        q.waited_src[src].fetch_max(target, Ordering::AcqRel);
-                        continue;
-                    }
                     crate::host::queue_wait(&q.queue, &fences[src], target)?;
                     q.waited_src[src].fetch_max(target, Ordering::AcqRel);
+                    match resolved.source {
+                        WaitSource::GfxStep => WAIT_FROM_GFX_STEP.fetch_add(1, Ordering::Relaxed),
+                        WaitSource::RtRead => WAIT_FROM_RT_READ.fetch_add(1, Ordering::Relaxed),
+                        WaitSource::RtWrite => WAIT_FROM_RT_WRITE.fetch_add(1, Ordering::Relaxed),
+                        WaitSource::CopiesUpload => WAIT_FROM_COPIES_UPLOAD.fetch_add(1, Ordering::Relaxed),
+                    };
                     crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_OTHER);
+                } else {
+                    WAITS_ELIDED.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            if let Some((tf, tv)) = rt_tiles
-                && let Some(target) = rt_tiles_wait_target(Some(tv), q.waited_rt_tiles.load(Ordering::Acquire))
-            {
-                crate::host::queue_wait(&q.queue, tf, target)?;
-                q.waited_rt_tiles.fetch_max(target, Ordering::AcqRel);
-                crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_COPY);
+            if let Some((tf, tv)) = rt_tiles {
+                if let Some(target) = rt_tiles_wait_target(Some(tv), q.waited_rt_tiles.load(Ordering::Acquire)) {
+                    crate::host::queue_wait(&q.queue, tf, target)?;
+                    q.waited_rt_tiles.fetch_max(target, Ordering::AcqRel);
+                    WAIT_FROM_COPIES_UPLOAD.fetch_add(1, Ordering::Relaxed);
+                    crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_COPY);
+                } else if tv > 0 {
+                    WAITS_ELIDED.fetch_add(1, Ordering::Relaxed);
+                }
             }
             sending = crate::cardzones::sending_now(crate::queues::COMPUTE);
             crate::host::queue_execute(&q.queue, &[Some(list.list.clone().into())]);
@@ -1440,6 +1685,7 @@ fn launch_ready(
             RUNNING_FRONT.store(sig, Ordering::Release);
         }
     }
+    maybe_log_wait_stats();
 }
 
 /// Retires any completed async-compute RT lists (running their deferred post-build
@@ -1503,9 +1749,13 @@ pub(crate) fn sync_sent(
     let Some(q) = queue() else { return };
     ensure_deferred_visible(q);
     let fences = [fence.clone(), fence.clone()];
+    let sync_meta = LaunchWaitMeta {
+        launch_queue: crate::queues::GRAPHICS,
+        ..Default::default()
+    };
     for (_, b) in boundaries {
         for p in &b.launches {
-            launch(q, p, &fences, [value, 0], rt_tiles);
+            launch(q, p, &fences, [value, 0], sync_meta, rt_tiles);
         }
         if b.wait {
             guard(TRACE_EARLY);
@@ -1850,5 +2100,166 @@ mod tests {
         assert!(acc_cap.dest_ranges.is_empty());
         assert!(acc_cap.scratch_ranges.is_empty());
         assert_eq!(super::super::scratch::DEFAULT_SUPER_BATCH_SLAB_BYTES, 1 << 20);
+    }
+
+    #[test]
+    fn split_touch_fence_env_parsing_defaults_off_and_opts_in() {
+        assert!(!parse_split_touch_fence(None));
+        assert!(!parse_split_touch_fence(Some("")));
+        assert!(!parse_split_touch_fence(Some("0")));
+        assert!(!parse_split_touch_fence(Some("off")));
+        assert!(!parse_split_touch_fence(Some("false")));
+        assert!(!parse_split_touch_fence(Some("no")));
+        assert!(parse_split_touch_fence(Some("1")));
+        assert!(parse_split_touch_fence(Some("on")));
+        assert!(parse_split_touch_fence(Some("true")));
+        assert!(parse_split_touch_fence(Some(" yes ")));
+        assert!(parse_split_touch_fence(Some("TRUE")));
+    }
+
+    #[test]
+    fn resolve_src_wait_preserves_invariants_and_downgrades_pure_stream() {
+        let gfx_meta = LaunchWaitMeta {
+            launch_queue: crate::queues::GRAPHICS,
+            sparse_bumped: false,
+            other_non_targeted: false,
+            other_rt_read: 50,
+            other_rt_write: 30,
+        };
+        // Launching queue `mark` is never narrowed, even with split enabled.
+        assert_eq!(
+            resolve_src_wait(crate::queues::GRAPHICS, 99, gfx_meta, true, true),
+            ResolvedSrcWait {
+                target: 99,
+                source: WaitSource::GfxStep,
+                downgraded_to_write: false,
+                kept_conservative: false,
+            }
+        );
+        // `sparse::send` bump attributes to CopiesUpload and never narrows.
+        let sparse_meta = LaunchWaitMeta { sparse_bumped: true, ..gfx_meta };
+        assert_eq!(
+            resolve_src_wait(crate::queues::GRAPHICS, 100, sparse_meta, true, true),
+            ResolvedSrcWait {
+                target: 100,
+                source: WaitSource::CopiesUpload,
+                downgraded_to_write: false,
+                kept_conservative: false,
+            }
+        );
+
+        let cmp_meta = LaunchWaitMeta {
+            launch_queue: crate::queues::COMPUTE,
+            sparse_bumped: false,
+            other_non_targeted: false,
+            other_rt_read: 50,
+            other_rt_write: 30,
+        };
+        // Default OFF (`split_enabled = false`): keeps read watermark and attributes RtRead.
+        assert_eq!(
+            resolve_src_wait(crate::queues::GRAPHICS, 50, cmp_meta, false, true),
+            ResolvedSrcWait {
+                target: 50,
+                source: WaitSource::RtRead,
+                downgraded_to_write: false,
+                kept_conservative: false,
+            }
+        );
+        // Split ON + non-pure-stream (frame BLAS / positions / TLAS / empty): conservative WAR guard.
+        assert_eq!(
+            resolve_src_wait(crate::queues::GRAPHICS, 50, cmp_meta, true, false),
+            ResolvedSrcWait {
+                target: 50,
+                source: WaitSource::RtRead,
+                downgraded_to_write: false,
+                kept_conservative: true,
+            }
+        );
+        // Split ON + proven pure stream: downgrades to write watermark (30).
+        assert_eq!(
+            resolve_src_wait(crate::queues::GRAPHICS, 50, cmp_meta, true, true),
+            ResolvedSrcWait {
+                target: 30,
+                source: WaitSource::RtWrite,
+                downgraded_to_write: true,
+                kept_conservative: false,
+            }
+        );
+        // Split ON + pure stream + zero prior RT writes: downgrades to 0 (wait elided).
+        let read_only_meta = LaunchWaitMeta { other_rt_write: 0, ..cmp_meta };
+        assert_eq!(
+            resolve_src_wait(crate::queues::GRAPHICS, 50, read_only_meta, true, true),
+            ResolvedSrcWait {
+                target: 0,
+                source: WaitSource::RtWrite,
+                downgraded_to_write: true,
+                kept_conservative: false,
+            }
+        );
+        // Non-targeted opposite queue wait (`LARP_RT_TARGETED_FENCES=0`) never narrows.
+        let non_targeted = LaunchWaitMeta { other_non_targeted: true, ..cmp_meta };
+        assert_eq!(
+            resolve_src_wait(crate::queues::GRAPHICS, 77, non_targeted, true, true),
+            ResolvedSrcWait {
+                target: 77,
+                source: WaitSource::RtWrite,
+                downgraded_to_write: false,
+                kept_conservative: true,
+            }
+        );
+        // Write >= read keeps write watermark with no downgrade or conservative bump.
+        let write_dom = LaunchWaitMeta { other_rt_read: 40, other_rt_write: 50, ..cmp_meta };
+        assert_eq!(
+            resolve_src_wait(crate::queues::GRAPHICS, 50, write_dom, true, true),
+            ResolvedSrcWait {
+                target: 50,
+                source: WaitSource::RtWrite,
+                downgraded_to_write: false,
+                kept_conservative: false,
+            }
+        );
+    }
+
+    #[test]
+    fn pure_stream_only_rejects_frame_positions_tlas_and_empty_pending() {
+        let p = Pending::test_pending();
+        assert!(!p.is_pure_stream_only(), "empty pending is not proven pure stream");
+
+        note_writes(&p, false, true, false);
+        assert!(p.is_pure_stream_only(), "stream-only BLAS/compaction is pure stream");
+
+        let p_frame = Pending::test_pending();
+        note_writes(&p_frame, true, true, false);
+        assert!(!p_frame.is_pure_stream_only(), "frame BLAS / in-place rehydrate blocks downgrade");
+
+        let p_pos = Pending::test_pending();
+        note_writes(&p_pos, false, true, true);
+        assert!(!p_pos.is_pure_stream_only(), "positions write blocks downgrade");
+
+        let p_tlas = Pending::test_pending();
+        note_writes(&p_tlas, false, true, false);
+        p_tlas.may_write_tlas.store(true, Ordering::Release);
+        assert!(!p_tlas.is_pure_stream_only(), "possible TLAS build blocks downgrade");
+    }
+
+    #[test]
+    fn classify_rt_work_splits_read_only_vs_write_and_fails_closed_on_orphan_boundary() {
+        assert_eq!(classify_rt_work(false, false, false, &[]), (false, false));
+        assert_eq!(classify_rt_work(false, true, false, &[]), (false, true));
+        assert_eq!(classify_rt_work(true, false, false, &[]), (true, false));
+        // Orphan `has_rt_boundary` with empty `rt_at` fails closed as write.
+        assert_eq!(classify_rt_work(false, false, true, &[]), (true, false));
+
+        // Pure wait boundary -> read-only.
+        let wait_b = Boundary { wait: true, ..Boundary::default() };
+        assert_eq!(classify_rt_work(false, false, true, &[(0, wait_b)]), (false, true));
+
+        // Boundary carrying a launch -> write (even if `rt_write` flag wasn't set).
+        let launch_b = Boundary {
+            launches: vec![Pending::test_pending()],
+            wait: false,
+            ..Boundary::default()
+        };
+        assert_eq!(classify_rt_work(false, true, true, &[(0, launch_b)]), (true, true));
     }
 }
