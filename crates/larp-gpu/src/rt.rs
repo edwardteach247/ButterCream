@@ -285,6 +285,15 @@ pub(crate) fn hw_rt_expected_off() -> bool {
     !hw_rt_enabled_for(parse_hw_rt_env(), rdna2)
 }
 
+/// Whether hardware ray tracing is supported (`!no_rt_miss`) and expected to be enabled
+/// (`!hw_rt_expected_off`). Safe to call during startup pipeline prewarm before lazy
+/// [`ready`] sets `ACTIVE = true` (fixes `1c7d81c` silently selecting `.compute.miss.dxil`
+/// for all 5 local RT shadow-ray shaders on RTX 20/30/40/50 and RDNA 3/4 GPUs).
+#[inline]
+pub(crate) fn expected_on() -> bool {
+    !crate::legacy::compat().no_rt_miss && !hw_rt_expected_off()
+}
+
 #[inline]
 fn empty_fallback() -> Option<&'static EmptyFallback> {
     EMPTY_FALLBACK.get().and_then(Option::as_ref)

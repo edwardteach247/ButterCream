@@ -225,8 +225,8 @@ struct File {
     /// W8B-4 (Mangrove `origin/vir`): opt-in exact Wave64 XOR-tree tile reduction (`LARP_TILE_64=1`).
     tile64: Option<Box<File>>,
     /// `NM-0c`: clean-miss compute replacement (`<hash>.compute.miss.dxil`), selected
-    /// strictly when `!crate::rt::active()` (fixes dark cars/windows near street lamps
-    /// on GTX 10xx / GTX 16xx / RDNA 1 / Polaris without touching RT-enabled GPUs).
+    /// strictly when `!crate::rt::expected_on()` (fixes dark cars/windows near street lamps
+    /// on GTX 10xx / GTX 16xx / RDNA 1 / Polaris and `LARP_HW_RT=0` without touching RT-enabled GPUs).
     miss: Option<Box<File>>,
 }
 
@@ -714,7 +714,7 @@ fn select_variant(hash: ReplacementHash, file: &File) -> Option<&File> {
     let rt_active = if NO_HOST.load(Relaxed) {
         true
     } else {
-        crate::rt::active()
+        crate::rt::expected_on()
     };
     select_variant_for(hash, file, rt_active)
 }
