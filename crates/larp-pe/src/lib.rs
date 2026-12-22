@@ -8,6 +8,7 @@
 mod image;
 pub mod implib;
 pub mod layout;
+pub mod pages;
 
 pub use image::{
     CodeViewInfo, ExportInfo, ImageInfo, ImportEntry, ImportModule, ImportSymbol, SectionInfo,

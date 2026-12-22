@@ -118,15 +118,6 @@ pub(crate) fn in_mapped_image(at: u64) -> bool {
     false
 }
 
-/// Pure predicate for `protect_for_patch` on `MEM_LARGE_PAGES` spans where
-/// Windows rejects `VirtualProtect`: if the span already has `RWX` protection,
-/// requests for `RWX` or `RW` are already satisfied without changing protection.
-#[inline]
-fn large_page_already_writable(current_prot: u32, requested_prot: u32) -> bool {
-    (current_prot & 0xFF) == PAGE_EXECUTE_READWRITE
-        && matches!(requested_prot & 0xFF, PAGE_EXECUTE_READWRITE | PAGE_READWRITE)
-}
-
 /// Returns `true` if `addr` lies inside a manually mapped `2 MiB MEM_LARGE_PAGES` image.
 #[inline(always)]
 pub fn is_large_page_image(addr: usize) -> bool {
@@ -157,21 +148,13 @@ pub fn alloc_from_stub_slab(len: usize, align: usize) -> Option<usize> {
     if len == 0 || MANUAL_FINALIZED.load(Ordering::Acquire) {
         return None;
     }
-    let align = align.max(16).next_power_of_two();
     let end = STUB_SLAB_END.load(Ordering::Acquire);
     if end == 0 {
         return None;
     }
     let mut cur = STUB_SLAB_CUR.load(Ordering::Acquire);
     loop {
-        if cur == 0 {
-            return None;
-        }
-        let aligned = (cur + align - 1) & !(align - 1);
-        let next = aligned.checked_add(len)?;
-        if next > end {
-            return None;
-        }
+        let (aligned, next) = larp_pe::pages::carve_from_slab(cur, end, len, align)?;
         match STUB_SLAB_CUR.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return Some(aligned),
             Err(actual) => cur = actual,
@@ -197,9 +180,9 @@ pub unsafe fn protect_for_patch(addr: usize, len: usize, new_prot: u32, old: &mu
     let large = is_large_page_image(addr);
     let (p_addr, p_len) = if large {
         let g = MANUAL_GRANULARITY.load(Ordering::Relaxed).max(2 << 20);
-        let start = addr & !(g - 1);
-        let end = addr.saturating_add(len.max(1)).next_multiple_of(g);
-        (start, end.saturating_sub(start))
+        // On overflow, fall back to the unaligned range (previous code
+        // panicked via `next_multiple_of`); VirtualProtect will reject it.
+        larp_pe::pages::align_span(addr, len, g).unwrap_or((addr, len))
     } else {
         (addr, len)
     };
@@ -211,7 +194,7 @@ pub unsafe fn protect_for_patch(addr: usize, len: usize, new_prot: u32, old: &mu
         let got = unsafe {
             VirtualQuery(addr as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
         };
-        if got != 0 && large_page_already_writable(info.Protect, new_prot) {
+        if got != 0 && larp_pe::pages::large_page_already_writable(info.Protect, new_prot) {
             *old = info.Protect & 0xFF;
             return true;
         }
@@ -230,9 +213,9 @@ pub unsafe fn restore_after_patch(addr: usize, len: usize, old: u32) {
     let large = is_large_page_image(addr);
     let (p_addr, p_len) = if large {
         let g = MANUAL_GRANULARITY.load(Ordering::Relaxed).max(2 << 20);
-        let start = addr & !(g - 1);
-        let end = addr.saturating_add(len.max(1)).next_multiple_of(g);
-        (start, end.saturating_sub(start))
+        // On overflow, fall back to the unaligned range (previous code
+        // panicked via `next_multiple_of`); VirtualProtect will reject it.
+        larp_pe::pages::align_span(addr, len, g).unwrap_or((addr, len))
     } else {
         (addr, len)
     };
@@ -440,38 +423,6 @@ unsafe fn apply_base_relocations(base: usize, image_size: usize, delta: i64) -> 
     Ok(applied)
 }
 
-/// Computes the union Windows page protection for a `[chunk_start .. chunk_end)` RVA
-/// range given the PE's section table (`2 MiB` chunks for `MEM_LARGE_PAGES`, `4 KiB`
-/// chunks for 4 KiB manual mapping).
-fn chunk_protection_for_sections(
-    sections: &[larp_pe::SectionInfo],
-    chunk_start: u32,
-    chunk_end: u32,
-) -> u32 {
-    const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-    const SCN_MEM_WRITE: u32 = 0x8000_0000;
-    let mut exec = false;
-    let mut write = false;
-    for s in sections {
-        let s_start = s.rva;
-        let s_end = s.rva.saturating_add(s.virtual_size.max(s.file_size));
-        if s_start < chunk_end && s_end > chunk_start {
-            if s.characteristics & SCN_MEM_EXECUTE != 0 {
-                exec = true;
-            }
-            if s.characteristics & SCN_MEM_WRITE != 0 {
-                write = true;
-            }
-        }
-    }
-    match (exec, write) {
-        (true, true) => PAGE_EXECUTE_READWRITE,
-        (true, false) => PAGE_EXECUTE_READ,
-        (false, true) => PAGE_READWRITE,
-        (false, false) => PAGE_READONLY,
-    }
-}
-
 /// Manually maps a prepared title executable onto `2 MiB MEM_LARGE_PAGES` (or
 /// `4 KiB` pages under `LARP_MANUAL_MAP_TEST=1`), applying base relocations,
 /// manual direct static TLS, `.pdata` `RtlAddFunctionTable`, and reserving a
@@ -503,8 +454,11 @@ fn try_load_manual(prepared: &PreparedImage, path: PathBuf, want_large_pages: bo
         (4096usize, MEM_RESERVE | MEM_COMMIT, 256 * 1024)
     };
 
-    let image_alloc_size = (info.size_of_image as usize).next_multiple_of(granularity);
-    let total_alloc_size = image_alloc_size.saturating_add(stub_slab_len);
+    let Some(plan) = larp_pe::pages::plan_manual_alloc(info.size_of_image as usize, granularity, stub_slab_len)
+    else {
+        bail!("manual alloc size overflow for granularity {granularity:#x}");
+    };
+    let (image_alloc_size, total_alloc_size) = (plan.image_alloc_size, plan.total_alloc_size);
     let preferred = info.image_base as usize;
     let mut mem = if preferred != 0 && preferred.is_multiple_of(granularity) {
         unsafe { VirtualAlloc(preferred as *const c_void, total_alloc_size, alloc_flags, PAGE_EXECUTE_READWRITE) }
@@ -866,23 +820,10 @@ impl LoadedImage {
         let Some(m) = &self.manual else { return };
         let base = self.base();
         let g = m.granularity;
-        let n_chunks = m.image_alloc_size / g;
         let (mut rx, mut ro, mut rw, mut rwx, mut failed) = (0usize, 0usize, 0usize, 0usize, 0usize);
-        let mut i = 0usize;
-        while i < n_chunks {
-            let start_rva = (i * g) as u32;
-            let end_rva = ((i + 1) * g) as u32;
-            let prot = chunk_protection_for_sections(&self.info.sections, start_rva, end_rva);
-            let mut run_end = i + 1;
-            while run_end < n_chunks {
-                let nrva = (run_end * g) as u32;
-                if chunk_protection_for_sections(&self.info.sections, nrva, nrva.saturating_add(g as u32)) != prot {
-                    break;
-                }
-                run_end += 1;
-            }
-            let count = run_end - i;
-            let span_addr = base + i * g;
+        for run in larp_pe::pages::plan_finalize_runs(&self.info.sections, g, m.image_alloc_size) {
+            let (start_rva, count, prot) = (run.start_rva, run.count, run.protection);
+            let span_addr = base + start_rva as usize;
             let span_len = count * g;
             let mut old = 0u32;
             if unsafe { VirtualProtect(span_addr as *const c_void, span_len, prot, &mut old) } == 0 {
@@ -905,7 +846,6 @@ impl LoadedImage {
                     _ => rwx += count,
                 }
             }
-            i = run_end;
         }
         let mut stub_sealed = false;
         if m.stub_slab_base != 0 && m.stub_slab_len > 0 {
@@ -1345,44 +1285,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chunk_protection_unions_overlapping_sections_at_2mib_boundaries() {
-        let sections = vec![
-            larp_pe::SectionInfo {
-                name: ".text".into(),
-                rva: 0x1000,
-                virtual_size: 0x3FF_000, // ends at 0x400_000 (straddles 2 MiB boundary cleanly)
-                file_offset: 0x400,
-                file_size: 0x3FF_000,
-                characteristics: 0x6000_0020, // RX
-            },
-            larp_pe::SectionInfo {
-                name: ".rdata".into(),
-                rva: 0x400_000,
-                virtual_size: 0x100_000,
-                file_offset: 0x400_000,
-                file_size: 0x100_000,
-                characteristics: 0x4000_0040, // R
-            },
-            larp_pe::SectionInfo {
-                name: ".data".into(),
-                rva: 0x500_000,
-                virtual_size: 0x200_000,
-                file_offset: 0x500_000,
-                file_size: 0x100_000,
-                characteristics: 0xC000_0040, // RW
-            },
-        ];
-        // [0..2MiB): headers + .text -> RX
-        assert_eq!(chunk_protection_for_sections(&sections, 0, 0x200_000), PAGE_EXECUTE_READ);
-        // [2MiB..4MiB): pure .text -> RX
-        assert_eq!(chunk_protection_for_sections(&sections, 0x200_000, 0x400_000), PAGE_EXECUTE_READ);
-        // [4MiB..6MiB): .rdata (RO) + .data (RW) -> RW
-        assert_eq!(chunk_protection_for_sections(&sections, 0x400_000, 0x600_000), PAGE_READWRITE);
-        // [8MiB..10MiB): beyond sections -> RO
-        assert_eq!(chunk_protection_for_sections(&sections, 0x800_000, 0xA00_000), PAGE_READONLY);
-    }
-
-    #[test]
     fn mapped_image_registry_tracks_large_page_and_standard_spans() {
         let base_a = 0x1_4000_0000usize;
         let size_a = 0x0B06_D000usize;
@@ -1415,12 +1317,4 @@ mod tests {
         assert!(!in_mapped_image((base_b + 0x1000) as u64));
     }
 
-    #[test]
-    fn large_page_writable_fallback_only_accepts_existing_rwx() {
-        assert!(large_page_already_writable(PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_READWRITE));
-        assert!(large_page_already_writable(PAGE_EXECUTE_READWRITE, PAGE_READWRITE));
-        assert!(!large_page_already_writable(PAGE_EXECUTE_READWRITE, PAGE_READONLY));
-        assert!(!large_page_already_writable(PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE));
-        assert!(!large_page_already_writable(PAGE_READONLY, PAGE_READWRITE));
-    }
 }
