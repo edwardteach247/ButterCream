@@ -904,6 +904,12 @@ fn mix_program_tags(
 /// Content-addressed translation inputs digest for a single shader container
 /// (used by offline `pipeline::precompile` to detect rule/postfx/HDR-join changes).
 pub(crate) fn program_inputs(container: &[u8]) -> [u8; 32] {
+    program_inputs_with_hash(container, *blake3::hash(container).as_bytes())
+}
+
+/// Same as [`program_inputs`], reusing an already-computed BLAKE3 digest of `container`
+/// so callers with indexed shader catalogs do not re-hash container bytes.
+pub(crate) fn program_inputs_with_hash(container: &[u8], container_hash: [u8; 32]) -> [u8; 32] {
     let _ = crate::hdr::hdr_enabled();
     let asked = crate::postfx::asked_strips();
     let applied = if asked.any() {
@@ -915,7 +921,7 @@ pub(crate) fn program_inputs(container: &[u8]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"larp-program-inputs-v1\0");
     h.update(&rules);
-    h.update(blake3::hash(container).as_bytes());
+    h.update(&container_hash);
     *h.finalize().as_bytes()
 }
 

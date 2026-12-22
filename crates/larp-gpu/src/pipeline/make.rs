@@ -932,27 +932,8 @@ impl Pending {
     /// rules + active replacement identity, quad-mask flag, and topology.
     pub(crate) fn entry_scope(&self) -> [u8; 16] {
         *self.entry_scope.get_or_init(|| {
-            let mut h = blake3::Hasher::new();
-            h.update(&(self.shaders.len() as u32).to_le_bytes());
-            for s in &self.shaders {
-                h.update(s.stage.as_bytes());
-                h.update(&[0]);
-                h.update(s.hash.as_bytes());
-                h.update(&s.rules_hash());
-            }
-            h.update(&[u8::from(self.base.is_some())]);
-            let topo = self
-                .base
-                .as_deref()
-                .unwrap_or(self)
-                .graphics
-                .as_deref()
-                .map_or(0i32, |g| g.topology.0);
-            h.update(&topo.to_le_bytes());
-            let full = h.finalize();
-            let mut out = [0u8; 16];
-            out.copy_from_slice(&full.as_bytes()[..16]);
-            out
+            let graphics = self.base.as_deref().unwrap_or(self).graphics.as_deref();
+            entry_scope_for(&self.shaders, graphics, self.base.is_some())
         })
     }
 
@@ -2608,6 +2589,42 @@ fn until_made(p: &Pending, left: Duration) {
     p.completion.wait(started, left, || p.made.get().is_some());
 }
 
+/// Computes the per-pipeline `warm-manifest-v2.bin` scope shared by runtime
+/// `Pending::entry_scope` and offline `pipeline::precompile`.
+pub(super) fn entry_scope_for(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>, is_quad: bool) -> [u8; 16] {
+    let mut h = blake3::Hasher::new();
+    h.update(&(shaders.len() as u32).to_le_bytes());
+    for s in shaders {
+        h.update(s.stage.as_bytes());
+        h.update(&[0]);
+        h.update(s.hash.as_bytes());
+        h.update(&s.rules_hash());
+    }
+    h.update(&[u8::from(is_quad)]);
+    let topo = graphics.map_or(0i32, |g| g.topology.0);
+    h.update(&topo.to_le_bytes());
+    let full = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full.as_bytes()[..16]);
+    out
+}
+
+/// Raw 16-byte form of [`quad_key`] matching `Pending::quad_of` byte-for-byte.
+pub(super) fn quad_key_bytes(base_key: [u8; 16]) -> [u8; 16] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 32];
+    for (i, byte) in base_key.into_iter().enumerate() {
+        buf[i * 2] = HEX[usize::from(byte >> 4)];
+        buf[i * 2 + 1] = HEX[usize::from(byte & 0x0f)];
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(&buf);
+    h.update(b" quad mask");
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    out
+}
+
 /// The key of the quad mask variant of the pipeline with `key`.
 fn quad_key(key: &str) -> InlineKey {
     let mut h = blake3::Hasher::new();
@@ -3200,7 +3217,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 
 /// Compact 128-bit signature of a pipeline's `(stage, shader_hash)` list so
 /// [`listed`] can promote shader-set siblings in a single catalog pass.
-fn shader_set_sig_raw(shaders: &[(&'static str, u64)]) -> [u8; 16] {
+pub(super) fn shader_set_sig_raw(shaders: &[(&'static str, u64)]) -> [u8; 16] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut h = blake3::Hasher::new();
     for &(stage, hash) in shaders {
@@ -3531,20 +3548,72 @@ fn listed() {
         preload_cache_begin();
         super::manifest::load();
         measured::load();
+        let idx_t0 = Instant::now();
         let catalog = super::created::container_catalog();
-        let mut stored = super::created::ListedShaders::new(catalog.bytes());
+        let shd_idx = super::created::open_shader_index(&catalog);
+        let mut stored = super::created::ListedShaders::indexed(catalog.bytes(), &shd_idx);
+        let pipe_cat = super::created::pipeline_catalog();
+        let pipe_idx = super::created::open_pipeline_index(&pipe_cat);
+        let idx_ms = idx_t0.elapsed().as_millis() as u64;
         let with_variant = super::created::quads();
+        let with_variant_raw: crate::host::FastSet<[u8; 16]> = with_variant
+            .iter()
+            .filter_map(|k| super::manifest::parse_key16(k))
+            .collect();
         let used_exact = used_at_start();
+        let used_raw: crate::host::FastSet<[u8; 16]> = used_exact
+            .iter()
+            .filter_map(|k| super::manifest::parse_key16(k))
+            .collect();
         let cap = keep_used_cap();
         let promote_siblings = !fp.enabled && keep_used_siblings() && !used_exact.is_empty();
+        let used_only = warm::mode() == warm::WarmMode::UsedOnly;
+        let filter_t0 = Instant::now();
         let mut used_shader_sets: crate::host::FastSet<[u8; 16]> = crate::host::FastSet::default();
+        if promote_siblings || used_only {
+            for e in &pipe_idx.entries {
+                if e.is_compute() {
+                    continue;
+                }
+                let mut hit = used_raw.contains(&e.pipeline_key);
+                if !hit && with_variant_raw.contains(&e.pipeline_key) {
+                    hit = used_raw.contains(&quad_key_bytes(e.pipeline_key));
+                }
+                if hit {
+                    used_shader_sets.insert(e.shader_set_sig);
+                }
+            }
+        }
+        let total_listed = pipe_idx.entries.len() as u64;
+        let mut selected: Vec<usize> = if used_only {
+            let mut out = Vec::with_capacity(used_raw.len().saturating_mul(2).min(pipe_idx.entries.len()));
+            for (i, e) in pipe_idx.entries.iter().enumerate() {
+                if e.is_compute()
+                    || used_raw.contains(&e.pipeline_key)
+                    || (with_variant_raw.contains(&e.pipeline_key)
+                        && used_raw.contains(&quad_key_bytes(e.pipeline_key)))
+                    || (promote_siblings && e.has_state() && used_shader_sets.contains(&e.shader_set_sig))
+                {
+                    out.push(i);
+                }
+            }
+            out
+        } else {
+            (0..pipe_idx.entries.len()).collect()
+        };
+        let skipped_by_idx = total_listed.saturating_sub(selected.len() as u64);
+        let filter_ms = filter_t0.elapsed().as_millis() as u64;
+        let decode_t0 = Instant::now();
         let mut sibling_candidates: Vec<([u8; 16], Arc<Pending>)> = Vec::new();
         let mut kept_resident_total = used_exact.len();
         let mut siblings_promoted = 0usize;
         let record_families = family_index::enabled();
-        let [mut total_listed, mut queued, mut variants, mut without_shader] = [0u64; 4];
-        super::created::prepare_list(|listed| {
-            total_listed += 1;
+        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        for i in selected.drain(..) {
+            let entry = &pipe_idx.entries[i];
+            let Some(listed) = super::created::prepare_at(pipe_cat.bytes(), entry) else {
+                continue;
+            };
             let raw_shaders = listed.shaders_slice();
             let shaders: Option<Vec<Arc<Shader>>> = raw_shaders
                 .iter()
@@ -3552,50 +3621,48 @@ fn listed() {
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
-                return;
+                continue;
             };
-            let is_graphics = raw_shaders.len() > 1 || raw_shaders.first().is_some_and(|s| s.0 != "compute");
-            let sig = promote_siblings.then(|| shader_set_sig_raw(raw_shaders));
+            let is_graphics = !entry.is_compute();
+            let sig = entry.shader_set_sig;
             let p = shared(Pending::new(shaders, listed.graphics()));
             if record_families && is_graphics && p.graphics.is_some() {
                 family_index::record(&p);
             }
-            if let Some(sig) = sig
+            if promote_siblings
                 && is_graphics
+                && !used_raw.contains(&entry.pipeline_key)
+                && p.graphics.is_some()
+                && !p.keep_resident.load(Ordering::Relaxed)
+                && !p.is_async_geometry()
             {
-                if used_exact.contains(p.key()) {
-                    used_shader_sets.insert(sig);
-                } else if p.graphics.is_some()
-                    && !p.keep_resident.load(Ordering::Relaxed)
-                    && !p.is_async_geometry()
-                {
-                    // Only promote non-async-geometry siblings (`graphics_no_depth` /
-                    // fullscreen / UI / post-FX / bake). Depth-tested geometry & mesh
-                    // siblings already load asynchronously via the urgent-blob lane
-                    // without blocking draws, so skipping ~4,500 unused mesh variants
-                    // saves hundreds of MiB of RAM + driver PSO VRAM and ~8s of boot.
-                    sibling_candidates.push((sig, Arc::clone(&p)));
-                }
+                // Only promote non-async-geometry siblings (`graphics_no_depth` /
+                // fullscreen / UI / post-FX / bake). Depth-tested geometry & mesh
+                // siblings already load asynchronously via the urgent-blob lane
+                // without blocking draws, so skipping ~4,500 unused mesh variants
+                // saves hundreds of MiB of RAM + driver PSO VRAM and ~8s of boot.
+                sibling_candidates.push((sig, Arc::clone(&p)));
             }
             if queue(&p, false) {
                 queued += 1;
             }
-            if p.graphics.is_some() && with_variant.contains(p.key()) {
+            if p.graphics.is_some() && with_variant_raw.contains(&entry.pipeline_key) {
                 let q = shared(Pending::quad_of(&p));
-                if let Some(sig) = sig
+                if promote_siblings
                     && is_graphics
+                    && !used_raw.contains(&quad_key_bytes(entry.pipeline_key))
+                    && !q.keep_resident.load(Ordering::Relaxed)
+                    && !q.is_async_geometry()
                 {
-                    if used_exact.contains(q.key()) {
-                        used_shader_sets.insert(sig);
-                    } else if !q.keep_resident.load(Ordering::Relaxed) && !q.is_async_geometry() {
-                        sibling_candidates.push((sig, Arc::clone(&q)));
-                    }
+                    sibling_candidates.push((sig, Arc::clone(&q)));
                 }
                 if queue(&q, false) {
                     variants += 1;
                 }
             }
-        });
+        }
+        let decode_queue_ms = decode_t0.elapsed().as_millis() as u64;
+        let sib_t0 = Instant::now();
         if promote_siblings && !used_shader_sets.is_empty() {
             for (sig, p) in sibling_candidates {
                 if kept_resident_total >= cap || PRELOAD_CARD.is_stopped() {
@@ -3611,10 +3678,18 @@ fn listed() {
                 }
             }
         }
+        let siblings_ms = sib_t0.elapsed().as_millis() as u64;
         let (unique_states, intern_calls) = GraphicsState::intern_stats();
         tracing::info!(
             listed = total_listed,
             queued,
+            skipped_by_idx,
+            shader_idx_hit = shd_idx.from_cache,
+            pipe_idx_hit = pipe_idx.from_cache,
+            idx_ms,
+            filter_ms,
+            decode_queue_ms,
+            siblings_ms,
             quad_mask_variants = variants,
             kept_resident_keys = used_exact.len(),
             siblings_promoted,
@@ -3654,7 +3729,8 @@ pub(super) fn precompile(used_only: bool) -> Result<u64, &'static str> {
     let used = super::created::used();
     let variants = super::created::quads();
     let catalog = super::created::container_catalog();
-    let mut stored = super::created::ListedShaders::new(catalog.bytes());
+    let shd_idx = super::created::open_shader_index(&catalog);
+    let mut stored = super::created::ListedShaders::indexed(catalog.bytes(), &shd_idx);
     let mut tasks = Vec::new();
     super::created::prepare_list(|record| {
         let Some(shaders) = record
@@ -4006,8 +4082,8 @@ fn wake_workers_after_hold() {
     REQUESTED_AVAIL.notify_all();
 }
 
-const HOLD_EMPTY: Duration = Duration::from_secs(3);
-const HOLD_EMPTY_FAST: Duration = Duration::from_millis(1200);
+const HOLD_EMPTY: Duration = Duration::from_millis(400);
+const HOLD_EMPTY_FAST: Duration = Duration::from_millis(400);
 
 /// Whether `frame_render_phases_create` was hooked, and whether it has returned
 /// (`09-darner 8741ec24`: defers `g_frame_reset_request` until render phases exist).

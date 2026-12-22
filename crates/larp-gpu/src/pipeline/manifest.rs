@@ -24,6 +24,9 @@ const IDENTITY_FILE_HEX_BYTES: usize = 8;
 /// (including the active run's manifest; `02-larpcity a54a203a3`, `#257`).
 const MAX_MANIFESTS: usize = 16;
 const MAGIC: &[u8; 8] = b"BCMAN002";
+const SHARD_MAGIC: &[u8; 8] = b"BCMSH001";
+const SHARD_PREFIX: &str = "warm-manifest.shard-";
+const SHARD_SUFFIX: &str = ".bin";
 const VERSION: &[u8] = b"warm-manifest-v2-bc";
 const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
@@ -1280,6 +1283,134 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16], [u8; 
     bytes
 }
 
+fn encode_shard(identity: &[u8; IDENTITY], entries: &[([u8; 16], [u8; 16], [u8; 16])]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD);
+    bytes.extend_from_slice(SHARD_MAGIC);
+    bytes.extend_from_slice(identity);
+    for &(key, scope, name) in entries {
+        bytes.extend_from_slice(&key);
+        bytes.extend_from_slice(&scope);
+        bytes.extend_from_slice(&name);
+    }
+    bytes
+}
+
+fn decode_shard(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Vec<([u8; 16], [u8; 16], [u8; 16])>> {
+    if bytes.len() < HEADER || &bytes[..SHARD_MAGIC.len()] != SHARD_MAGIC || bytes[SHARD_MAGIC.len()..HEADER] != identity[..] {
+        return None;
+    }
+    let body = &bytes[HEADER..];
+    if body.len() % RECORD != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(body.len() / RECORD);
+    for record in body.chunks_exact(RECORD) {
+        let key: [u8; 16] = record[0..16].try_into().ok()?;
+        let scope: [u8; 16] = record[16..32].try_into().ok()?;
+        let name: [u8; 16] = record[32..48].try_into().ok()?;
+        out.push((key, scope, name));
+    }
+    Some(out)
+}
+
+/// Writes an atomic offline-precompile warm-manifest shard into `dir` so
+/// concurrent worker processes populate `warm-manifest-v2` without clobbering
+/// one another. Parent merges shards cleanly via [`merge_shards`].
+pub(crate) fn write_shard(
+    dir: &Path,
+    tag: &str,
+    entries: &[([u8; 16], [u8; 16], [u8; 16])],
+) -> io::Result<usize> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let Some(identity) = MANIFEST.get().map(|l| l.identity).or_else(|| identity_now(dir)) else {
+        return Ok(0);
+    };
+    let path = dir.join(format!("{SHARD_PREFIX}{tag}{SHARD_SUFFIX}"));
+    let bytes = encode_shard(&identity, entries);
+    write_whole(&path, &bytes)?;
+    Ok(entries.len())
+}
+
+/// Merges all `warm-manifest.shard-*.bin` files in `dir` matching the current
+/// build/driver/env identity into `warm-manifest-v2-<id>.bin` and removes the
+/// consumed shard files. Stale shards from other identities are removed cleanly.
+pub(crate) fn merge_shards(dir: &Path) -> io::Result<usize> {
+    if parse_mode(std::env::var_os("LARP_WARM_MANIFEST").as_deref()) == Mode::Off {
+        return Ok(0);
+    }
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut shard_paths = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if name.starts_with(SHARD_PREFIX) && name.ends_with(SHARD_SUFFIX) {
+            shard_paths.push(entry.path());
+        }
+    }
+    if shard_paths.is_empty() {
+        return Ok(0);
+    }
+    let Some(identity) = MANIFEST.get().map(|l| l.identity).or_else(|| identity_now(dir)) else {
+        return Ok(0);
+    };
+    let mut disk = load_from_dir(dir, &identity);
+    let mut merged = 0usize;
+    let mut dirty = false;
+    let mut to_remove = Vec::new();
+    for path in shard_paths {
+        match std::fs::read(&path) {
+            Ok(bytes) => match decode_shard(&bytes, &identity) {
+                Some(recs) => {
+                    for (k, s, n) in recs {
+                        if disk.entries.insert(k, (s, n)) != Some((s, n)) {
+                            dirty = true;
+                        }
+                        merged += 1;
+                    }
+                    to_remove.push(path);
+                }
+                None => {
+                    // Remove finished shard from a superseded identity/corrupt tail so it cannot linger forever.
+                    to_remove.push(path);
+                }
+            },
+            Err(e) => {
+                tracing::debug!(error = %e, path = %path.display(), "pipeline warm manifest: shard unreadable");
+            }
+        }
+    }
+    if dirty {
+        let out: Vec<([u8; 16], [u8; 16], [u8; 16])> =
+            disk.entries.iter().map(|(k, (s, n))| (*k, *s, *n)).collect();
+        let path = identity_path(dir, &identity);
+        save_to_path(&path, &identity, out, MAX_MANIFESTS)?;
+        if let Some(loaded) = MANIFEST.get()
+            && loaded.identity == identity
+        {
+            let mut state = state_write(loaded);
+            state.entries = disk.entries;
+            state.dirty = false;
+        }
+    }
+    for path in to_remove {
+        let _ = std::fs::remove_file(&path);
+    }
+    if merged > 0 {
+        tracing::info!(merged, dir = %dir.display(), "pipeline warm manifest: merged offline precompile shards");
+    }
+    Ok(merged)
+}
+
+/// Parses a 32-hex-digit string into raw 16 bytes (exposed for `pipeline::precompile`).
+pub(super) fn parse_key16(text: &str) -> Option<[u8; 16]> {
+    hex16(text)
+}
+
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent()
@@ -2034,5 +2165,18 @@ mod tests {
             .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
         assert!(!has_tmp, "no .tmp left after write/failure");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_manifest_shards_encode_decode_roundtrip() {
+        let id = [0x42u8; IDENTITY];
+        let recs = vec![
+            ([1u8; 16], [2u8; 16], [3u8; 16]),
+            ([4u8; 16], [5u8; 16], [6u8; 16]),
+        ];
+        let raw = encode_shard(&id, &recs);
+        assert_eq!(decode_shard(&raw, &id), Some(recs));
+        assert_eq!(decode_shard(&raw, &[0x99u8; IDENTITY]), None);
+        assert_eq!(decode_shard(&raw[..raw.len() - 1], &id), None);
     }
 }

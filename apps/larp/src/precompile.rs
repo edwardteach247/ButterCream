@@ -40,6 +40,7 @@ pub(crate) struct Options {
     pub(crate) used_only: bool,
     pub(crate) if_needed: bool,
     pub(crate) check: bool,
+    pub(crate) exact: bool,
     pub(crate) progress: bool,
     pub(crate) procs: Option<usize>,
     pub(crate) threads: Option<usize>,
@@ -80,6 +81,9 @@ fn total_ram_gib() -> Option<u64> {
 /// `opts.manifest` in bounded batches and emitting `@pc ` line-protocol events
 /// to stdout.
 pub(crate) fn run_worker(opts: WorkerOptions) -> Result<()> {
+    larp_hle::precompile::set_expected_sdk_version(
+        crate::agility::D3D12SDKVersion.load(Ordering::Relaxed),
+    );
     let cfg = larp_core::Config::load()?;
     let shaders_dir = cfg.cache_subdir("shaders")?;
     // Configure `pipelines` BEFORE `use_shader_cache` so `OnceLock` keeps `opts.pipelines`.
@@ -136,40 +140,54 @@ pub(crate) fn run_worker(opts: WorkerOptions) -> Result<()> {
 
 /// Runs the parent multiprocess LPT precompile orchestrator (`Command::Precompile`).
 pub(crate) fn run(opts: Options) -> Result<()> {
+    larp_hle::precompile::set_expected_sdk_version(
+        crate::agility::D3D12SDKVersion.load(Ordering::Relaxed),
+    );
     let cfg = larp_core::Config::load()?;
     let shaders_dir = cfg.cache_subdir("shaders")?;
     let pipelines_dir = crate::run::resolve_pipelines_dir(&cfg, &shaders_dir);
-    let scope = larp_hle::precompile::probe_scope(&pipelines_dir);
-    let scope_name = scope
+    let probed_scope = larp_hle::precompile::probe_scope(&pipelines_dir);
+    let probed_scope_name = probed_scope
         .as_deref()
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned());
-    let stamp_digest = precompile_stamp_digest(
+    let probed_digest = precompile_stamp_digest(
         env!("BC_BUILD_ID"),
         larp_shader::SOURCES,
         &pipelines_dir,
-        scope_name.as_deref(),
+        probed_scope_name.as_deref(),
         std::env::vars_os(),
     );
     let stamp = shaders_dir.join(format!("precompiled-{}.stamp", env!("BC_BUILD_ID")));
-    if !opts.check
-        && opts.if_needed
-        && opts.limit.is_none()
-        && scope.is_some()
-        && std::fs::read_to_string(&stamp)
-            .is_ok_and(|text| stamp_matches(&text, &stamp_digest, opts.used_only))
+    let mode_str = if opts.used_only { "used" } else { "all" };
+    if opts.limit.is_none()
+        && !opts.exact
+        && let Some(ref ps) = probed_scope
+        && larp_hle::precompile::scope_has_cache(ps)
+        && let Ok(text) = std::fs::read_to_string(&stamp)
+        && stamp_matches(&text, &probed_digest, opts.used_only)
     {
-        if opts.progress {
-            println!("progress 1/1 up-to-date 100");
+        let (total, listed) = parse_stamp_counts(&text);
+        if opts.check {
+            println!(
+                "PRECOMPILE_CHECK listed={listed} selected={total} cached={total} to_compile=0 unresolved=0 needs_rebuild=false mode={mode_str} fast_stamp=true"
+            );
             let _ = std::io::stdout().flush();
+            return Ok(());
         }
-        println!(
-            "precompile: cache already warm for build {} ({})",
-            env!("BC_BUILD_ID"),
-            &stamp_digest[..12]
-        );
-        let _ = std::io::stdout().flush();
-        return Ok(());
+        if opts.if_needed {
+            if opts.progress {
+                println!("progress 1/1 up-to-date 100");
+                let _ = std::io::stdout().flush();
+            }
+            println!(
+                "precompile: cache already warm for build {} ({}, mode={mode_str})",
+                env!("BC_BUILD_ID"),
+                &probed_digest[..12]
+            );
+            let _ = std::io::stdout().flush();
+            return Ok(());
+        }
     }
 
     if !opts.check && opts.progress {
@@ -183,15 +201,22 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
 
     let started = Instant::now();
-    let scope = scope.ok_or_else(|| {
-        anyhow::anyhow!("precompile: no hardware D3D12 adapter and driver identity found")
-    })?;
+    // Always lock, read, and merge the EXACT active scope workers write into (`sdk<N>[-compatXX]`).
+    let scope = larp_hle::precompile::active_scope(&pipelines_dir).map_err(anyhow::Error::msg)?;
+    let scope_name = scope.file_name().map(|n| n.to_string_lossy().into_owned());
+    let stamp_digest = precompile_stamp_digest(
+        env!("BC_BUILD_ID"),
+        larp_shader::SOURCES,
+        &pipelines_dir,
+        scope_name.as_deref(),
+        std::env::vars_os(),
+    );
     let hold = larp_hle::precompile::hold_scope(&scope).map_err(anyhow::Error::msg)?;
     let plan = larp_hle::precompile::plan(opts.used_only, opts.limit).map_err(anyhow::Error::msg)?;
     if plan.listed == 0 {
         if opts.check {
             println!(
-                "PRECOMPILE_CHECK listed=0 selected=0 cached=0 to_compile=0 unresolved=0 needs_rebuild=false"
+                "PRECOMPILE_CHECK listed=0 selected=0 cached=0 to_compile=0 unresolved=0 needs_rebuild=false mode={mode_str} fast_stamp=false"
             );
             let _ = std::io::stdout().flush();
             return Ok(());
@@ -211,8 +236,8 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         let to_compile = todo_indices.len();
         let needs_rebuild = to_compile > 0;
         println!(
-            "PRECOMPILE_CHECK listed={} selected={} cached={} to_compile={} unresolved={} needs_rebuild={}",
-            plan.listed, total, already, to_compile, plan.unresolved, needs_rebuild
+            "PRECOMPILE_CHECK listed={} selected={} cached={} to_compile={} unresolved={} needs_rebuild={} mode={} fast_stamp=false",
+            plan.listed, total, already, to_compile, plan.unresolved, needs_rebuild, mode_str
         );
         let _ = std::io::stdout().flush();
         return Ok(());
@@ -236,7 +261,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         let merged = hold.merge().map_err(anyhow::Error::msg)?;
         verdict(&[], &[], merged.unmerged_shards)?;
         if opts.limit.is_none() {
-            write_stamp(&stamp, &stamp_digest, opts.used_only, total);
+            write_stamp(&stamp, &stamp_digest, opts.used_only, total, plan.listed);
         }
         driver_blobs::record_outcome(&pipelines_dir, own_exe.as_deref(), opts.used_only, Ok(()));
         if opts.progress {
@@ -528,7 +553,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     let made = made_count.into_inner();
     let faulty = faulty_count.into_inner();
     if opts.limit.is_none() {
-        write_stamp(&stamp, &stamp_digest, opts.used_only, total);
+        write_stamp(&stamp, &stamp_digest, opts.used_only, total, plan.listed);
     }
     if opts.progress {
         println!("progress {total}/{total} done 100");
@@ -773,14 +798,24 @@ pub(crate) fn stamp_matches(contents: &str, expected_digest: &str, used_only: bo
     digest == expected_digest && (mode == "all" || (used_only && mode == "used"))
 }
 
-fn write_stamp(path: &Path, digest: &str, used_only: bool, total: usize) {
+pub(crate) fn parse_stamp_counts(contents: &str) -> (usize, usize) {
+    let mut parts = contents.split_whitespace();
+    let _ = parts.next(); // version
+    let _ = parts.next(); // mode
+    let _ = parts.next(); // digest
+    let total = parts.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let listed = parts.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(total);
+    (total, listed)
+}
+
+fn write_stamp(path: &Path, digest: &str, used_only: bool, total: usize, listed: usize) {
     if used_only
         && std::fs::read_to_string(path).is_ok_and(|cur| stamp_matches(&cur, digest, false))
     {
         return;
     }
     let mode = if used_only { "used" } else { "all" };
-    let _ = std::fs::write(path, format!("{STAMP_PREFIX} {mode} {digest} {total}\n"));
+    let _ = std::fs::write(path, format!("{STAMP_PREFIX} {mode} {digest} {total} {listed}\n"));
 }
 
 pub(crate) fn translate_threads(logical: usize, ram_gib: Option<u64>) -> usize {
@@ -1124,6 +1159,8 @@ mod tests {
         assert!(!stamp_matches("12345\n", &base, true));
         assert!(stamp_matches(&format!("v2 all {base} 500\n"), &base, false));
         assert!(stamp_matches(&format!("v2 all {base} 500\n"), &base, true));
+        assert_eq!(parse_stamp_counts(&format!("v2 all {base} 500\n")), (500, 500));
+        assert_eq!(parse_stamp_counts(&format!("v2 used {base} 7302 93895\n")), (7302, 93895));
         assert!(stamp_matches(&format!("v2 used {base} 100\n"), &base, true));
         assert!(!stamp_matches(&format!("v2 used {base} 100\n"), &base, false));
         assert!(!stamp_matches(&format!("v2 all {switch_changed} 500\n"), &base, true));

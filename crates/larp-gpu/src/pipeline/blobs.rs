@@ -2140,7 +2140,7 @@ impl Store {
         if self.pack.as_ref().is_some_and(|p| p.contains(&key)) {
             return true;
         }
-        if self.lib_vault.get().and_then(|v| v.as_ref()).is_some_and(|v| v.contains(&key)) {
+        if self.lib_vault().is_some_and(|v| v.contains(&key)) {
             return true;
         }
         let index = self.disk_index.get_or_init(|| RwLock::new(Self::scan_disk(dir)));
