@@ -1025,6 +1025,7 @@ mod tests {
             no_rt_miss: true,
             no_native_16bit: true,
             bary_exact: false,
+            nan_scrub: false,
         };
         let targets: std::collections::HashSet<&'static str> = [
             "170cce65ba18927b",

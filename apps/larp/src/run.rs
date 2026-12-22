@@ -1141,7 +1141,7 @@ pub fn menu_choices(
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 14] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
@@ -1204,7 +1204,22 @@ pub fn menu_choices(
         ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
-        ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
+        ("display_mode", "LARP_DISPLAY_MODE", |v| match v {
+            "windowed" => Some("windowed"),
+            "borderless" => Some("borderless"),
+            _ => None,
+        }),
+        ("legacy_bary_mode", "LARP_LEGACY_BARY", |v| match v {
+            "exact" => Some("exact"),
+            _ => None,
+        }),
+        ("legacy_skip_shadow_mesh", "LARP_SKIP_SHADOW_MESH", |v| match v {
+            "far" => Some("far"),
+            "mid" => Some("mid"),
+            _ => None,
+        }),
+        ("legacy_skip_grass", "LARP_LEGACY_SKIP_GRASS", |v| (v == "1").then_some("1")),
+        ("legacy_nan_scrub", "LARP_NAN_SCRUB", |v| (v == "1").then_some("1")),
     ];
     for (key, var, to) in vars {
         if std::env::var_os(var).is_some() {

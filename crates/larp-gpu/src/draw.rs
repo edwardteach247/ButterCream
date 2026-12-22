@@ -16562,6 +16562,9 @@ impl State {
                 )
             });
         }
+        if crate::legacy::skip_phase_mesh_active() && crate::legacy::should_skip_current_mesh_draw() {
+            return;
+        }
         let [x, y, z] = run.groups;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -23509,6 +23512,13 @@ impl State {
                 }));
         let legacy_mesh_corner = matches!(kind, MESH | MESH_X)
             && matches!(p.mesh_exec, crate::legacy::MeshExec::CornerVs { .. });
+        if matches!(kind, MESH | MESH_X)
+            && crate::legacy::skip_phase_mesh_active()
+            && crate::legacy::should_skip_current_mesh_draw()
+        {
+            self.queried(list, true);
+            return IndirectOutcome::Ran;
+        }
         if let crate::legacy::MeshExec::ExpandedCs(ref pipe) = p.mesh_exec
             && matches!(kind, MESH | MESH_X)
         {

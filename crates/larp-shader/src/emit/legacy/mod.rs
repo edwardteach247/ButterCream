@@ -51,6 +51,7 @@ pub const BIT_BARY_COMPAT: u8 = 1 << 1;
 pub const BIT_NO_RT_MISS: u8 = 1 << 2;
 pub const BIT_NO_NATIVE_16BIT: u8 = 1 << 3;
 pub const BIT_BARY_EXACT: u8 = 1 << 4;
+pub const BIT_NAN_SCRUB: u8 = 1 << 5;
 
 /// Finite off-screen clip position for culled/degenerate vertices (never QNAN,
 /// avoiding RDNA 1 QNAN rasterizer hangs; clean-room after `balci3/Vice-Pascal`).
@@ -78,6 +79,9 @@ pub struct LegacyShaderConfig {
     /// Opt-in accurate barycentrics (`LARPBARY` / `LARPV1_*` / `LARPV2_*` + GS for VS+PS).
     /// Only takes effect when `bary_compat` is true; default is `false` (fast zero-GS mode).
     pub bary_exact: bool,
+    /// Opt-in Pascal NaN/Inf output scrub (`LARP_NAN_SCRUB=1`). Only takes effect when
+    /// another legacy compat bit is active; default is `false` (zero extra instructions).
+    pub nan_scrub: bool,
 }
 
 impl LegacyShaderConfig {
@@ -99,6 +103,9 @@ impl LegacyShaderConfig {
         if self.bary_exact {
             m |= BIT_BARY_EXACT;
         }
+        if self.nan_scrub && m != 0 {
+            m |= BIT_NAN_SCRUB;
+        }
         m
     }
 
@@ -110,6 +117,7 @@ impl LegacyShaderConfig {
             no_rt_miss: (m & BIT_NO_RT_MISS) != 0,
             no_native_16bit: (m & BIT_NO_NATIVE_16BIT) != 0,
             bary_exact: (m & BIT_BARY_EXACT) != 0,
+            nan_scrub: (m & BIT_NAN_SCRUB) != 0,
         }
     }
 }
@@ -173,6 +181,29 @@ pub fn no_native_16bit() -> bool {
 #[inline]
 pub fn bary_exact() -> bool {
     (mask() & BIT_BARY_EXACT) != 0
+}
+
+#[inline]
+pub fn nan_scrub() -> bool {
+    (mask() & BIT_NAN_SCRUB) != 0
+}
+
+/// Replaces NaN and ±Inf with `replacement_bits` using pure ordered IEEE-754 bounds
+/// (`-FLT_MAX <= f <= +FLT_MAX`) — zero exotic intrinsics and safe under fast-math.
+pub(crate) fn scrub_non_finite_f32(
+    s: &mut Shader,
+    block: usize,
+    f: super::bitcode::V,
+    replacement_bits: u32,
+) -> super::bitcode::V {
+    use super::bitcode::{Bin, pred};
+    let lo = s.m.f32((-f32::MAX).to_bits());
+    let hi = s.m.f32(f32::MAX.to_bits());
+    let ge_lo = s.m.cmp(block, pred::OGE, f, lo);
+    let le_hi = s.m.cmp(block, pred::OLE, f, hi);
+    let finite = s.m.bin(block, Bin::And, ge_lo, le_hi);
+    let rep = s.m.f32(replacement_bits);
+    s.m.select(block, finite, f, rep)
 }
 
 /// Runs `f` with a thread-local legacy config override (for isolated parallel unit tests).
@@ -275,6 +306,7 @@ mod tests {
             no_rt_miss: true,
             no_native_16bit: true,
             bary_exact: true,
+            nan_scrub: false,
         };
         let m = cfg.to_mask();
         assert_eq!(m, 0x1F);
@@ -420,5 +452,80 @@ mod tests {
         let baseline = build_ps();
         let again = with_config(LegacyShaderConfig::default(), build_ps);
         assert_eq!(baseline, again, "mask == 0 must emit byte-for-byte identical DXIL");
+    }
+
+    #[test]
+    fn nan_scrub_validates_dxil_and_respects_bit_mask() {
+        let off = LegacyShaderConfig {
+            nan_scrub: true,
+            ..Default::default()
+        };
+        assert_eq!(off.to_mask(), 0, "nan_scrub alone must not activate legacy mode");
+        let on = LegacyShaderConfig {
+            mesh_emul: true,
+            nan_scrub: true,
+            ..Default::default()
+        };
+        assert_eq!(on.to_mask(), BIT_MESH_EMUL | BIT_NAN_SCRUB);
+        assert_eq!(LegacyShaderConfig::from_mask(on.to_mask()), on);
+
+        let mut s = Shader::new(true);
+        s.inputs = vec![super::super::container::SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        }];
+        s.outputs = vec![super::super::container::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        }];
+        let b = s.entry;
+        let undef = s.m.undef(s.t.i32);
+        let id0 = s.m.i32(0);
+        let row0 = s.m.i32(0);
+        let c0 = s.m.i8(0);
+        let px = s.op(
+            b,
+            "loadInput.f32",
+            super::super::bitcode::Attr::ReadNone,
+            s.t.f32,
+            4,
+            &[id0, row0, c0, undef],
+        );
+        let clean = scrub_non_finite_f32(&mut s, b, px, CULL_POS_BITS[0]);
+        for col in 0..4u8 {
+            let col_v = s.m.i8(col);
+            s.op(
+                b,
+                "storeOutput.f32",
+                super::super::bitcode::Attr::NoUnwind,
+                s.t.void,
+                5,
+                &[id0, row0, col_v, clean],
+            );
+        }
+        s.m.terminate(b, Term::Ret);
+        let mut dxil = s.finish();
+        if let Some(p) = super::super::validator::Validator::default_path() {
+            let mut v = super::super::validator::Validator::load(Some(&p)).unwrap();
+            v.validate(&mut dxil).expect("validate nan_scrub PS DXIL");
+        } else {
+            panic!("dxil.dll validator not found");
+        }
     }
 }

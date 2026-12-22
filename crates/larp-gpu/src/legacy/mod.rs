@@ -67,6 +67,8 @@ pub struct LegacyCompat {
     pub no_native_16bit: bool,
     /// Fastest zero-GS mode by default (`Fast`); opt-in `LARP_LEGACY_BARY=exact`.
     pub bary_mode: LegacyBaryMode,
+    /// Opt-in Pascal NaN/Inf output scrub (`LARP_NAN_SCRUB=1`, default `false`).
+    pub nan_scrub: bool,
 }
 
 impl LegacyCompat {
@@ -75,11 +77,12 @@ impl LegacyCompat {
     pub const BIT_NO_RT_MISS: u8 = 1 << 2;
     pub const BIT_NO_NATIVE_16BIT: u8 = 1 << 3;
     pub const BIT_BARY_EXACT: u8 = 1 << 4;
+    pub const BIT_NAN_SCRUB: u8 = 1 << 5;
 
     /// Computes the compatibility bitmask used for cache isolation (`-compat{:02x}`).
     ///
-    /// Note: `BIT_BARY_EXACT` is only set when `bary_compat` is true so setting
-    /// `LARP_LEGACY_BARY=exact` on a modern GPU never invalidates native caches.
+    /// Note: `BIT_BARY_EXACT` is only set when `bary_compat` is true, and `BIT_NAN_SCRUB`
+    /// only when at least one hardware-compat bit is active, so modern GPUs always stay `0x00`.
     #[inline]
     pub const fn mask(&self) -> u8 {
         let mut m = 0u8;
@@ -97,6 +100,9 @@ impl LegacyCompat {
         }
         if self.no_native_16bit {
             m |= Self::BIT_NO_NATIVE_16BIT;
+        }
+        if self.nan_scrub && m != 0 {
+            m |= Self::BIT_NAN_SCRUB;
         }
         m
     }
@@ -149,12 +155,107 @@ pub type ShaderConfigureFn = fn(LegacyCompat);
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MASK: AtomicU8 = AtomicU8::new(0);
+/// `0` = off (full shadows), `1` = far cascades (25, 26), `2` = mid+far cascades (24, 25, 26).
+static SKIP_SHADOW_MODE: AtomicU8 = AtomicU8::new(0);
+static SKIP_GRASS_MESH: AtomicBool = AtomicBool::new(false);
+static SKIP_PHASE_MESH_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SHADOW_MESH_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static GRASS_MESH_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static COMPAT: OnceLock<LegacyCompat> = OnceLock::new();
 static MESH_LOWER: OnceLock<MeshLowerFn> = OnceLock::new();
 static SHADER_CONFIG: OnceLock<ShaderConfigureFn> = OnceLock::new();
 static TIER_A_COUNT: AtomicU64 = AtomicU64::new(0);
 static TIER_B_COUNT: AtomicU64 = AtomicU64::new(0);
 static CORNER_REJECT_LOGS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Active opt-in phase draw-skip depth (`0` = normal, `> 0` = skip mesh draws in phase;
+    /// `1` shadow phase, `2` grass phase). Keeps clears, barriers, and fences intact.
+    static SKIP_PHASE_DRAW: std::cell::Cell<(u32, u8)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// RAII guard suppressing mesh draws inside opted-in legacy shadow/grass phases.
+pub struct SkipPhaseDrawsGuard {
+    prev: (u32, u8),
+}
+
+impl Drop for SkipPhaseDrawsGuard {
+    fn drop(&mut self) {
+        SKIP_PHASE_DRAW.with(|c| c.set(self.prev));
+    }
+}
+
+/// Returns whether `phase_id` (`24..=26` shadow cascades, `77` grass) should suppress
+/// mesh draws under the user's opt-in legacy settings (always `0` by default).
+#[inline]
+pub fn phase_skip_kind(phase_id: u32) -> u8 {
+    let sm = SKIP_SHADOW_MODE.load(Ordering::Relaxed);
+    if (sm == 1 && matches!(phase_id, 25 | 26)) || (sm == 2 && matches!(phase_id, 24 | 25 | 26)) {
+        return 1;
+    }
+    if phase_id == 77 && SKIP_GRASS_MESH.load(Ordering::Relaxed) {
+        return 2;
+    }
+    0
+}
+
+/// Enters a scoped mesh-draw skip guard for `phase_id` when opted in (`0` = no-op).
+#[inline]
+pub fn enter_skip_phase_draws(phase_id: u32) -> Option<SkipPhaseDrawsGuard> {
+    if !SKIP_PHASE_MESH_ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let kind = phase_skip_kind(phase_id);
+    if kind == 0 {
+        return None;
+    }
+    let prev = SKIP_PHASE_DRAW.with(|c| {
+        let old = c.get();
+        c.set((old.0.saturating_add(1), kind));
+        old
+    });
+    Some(SkipPhaseDrawsGuard { prev })
+}
+
+/// Lock-free check on `draw.rs` mesh hot paths (single predicted-false load when inactive).
+#[inline]
+pub fn skip_phase_mesh_active() -> bool {
+    SKIP_PHASE_MESH_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Returns `true` (and increments Stage 0 counter) if the calling thread is currently
+/// inside an opted-in legacy shadow-cascade or grass draw-skip phase.
+#[inline]
+pub fn should_skip_current_mesh_draw() -> bool {
+    let (depth, kind) = SKIP_PHASE_DRAW.with(|c| c.get());
+    if depth == 0 {
+        return false;
+    }
+    if kind == 2 {
+        let n = GRASS_MESH_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 {
+            tracing::info!("legacy: LARP_LEGACY_SKIP_GRASS=1 active — skipping phase 77 grass mesh draws");
+        }
+    } else {
+        let n = SHADOW_MESH_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 {
+            tracing::info!(
+                mode = SKIP_SHADOW_MODE.load(Ordering::Relaxed),
+                "legacy: LARP_SKIP_SHADOW_MESH active — skipping far shadow-cascade mesh draws"
+            );
+        }
+    }
+    true
+}
+
+/// Total skipped `(shadow_cascade_mesh_draws, grass_mesh_draws)`.
+#[inline]
+pub fn skipped_phase_mesh_counts() -> (u64, u64) {
+    (
+        SHADOW_MESH_SKIPPED.load(Ordering::Relaxed),
+        GRASS_MESH_SKIPPED.load(Ordering::Relaxed),
+    )
+}
 
 /// Records a compiled Tier-A (`CornerVs`) pipeline for live Pascal diagnostics.
 #[inline]
@@ -205,21 +306,45 @@ pub fn env_bary_mode() -> LegacyBaryMode {
     parse_bary_mode(std::env::var("LARP_LEGACY_BARY").ok().as_deref())
 }
 
-/// Parses `LARP_SKIP_SHADOW_MESH` (`far` enables skipping far shadow-cascade mesh draws).
+/// Parses `LARP_SKIP_SHADOW_MESH` (`0`/`off`, `far` = cascades 2+3, `mid`/`far+mid` = cascades 1+2+3).
+pub fn parse_skip_shadow_mesh_mode(raw: Option<&str>) -> u8 {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("mid" | "far+mid" | "all" | "2") => 2,
+        Some("far" | "1" | "on" | "true" | "yes") => 1,
+        _ => 0,
+    }
+}
+
+/// Parses `LARP_SKIP_SHADOW_MESH` (`far` or `mid` enables skipping far shadow-cascade mesh draws).
 pub fn parse_skip_shadow_mesh_far(raw: Option<&str>) -> bool {
+    parse_skip_shadow_mesh_mode(raw) != 0
+}
+
+/// Whether env vars ask to skip any legacy shadow/grass phase draws (checked at hook
+/// install time before D3D12 device init; actual skipping remains strictly gated by `install`).
+pub fn env_wants_phase_skip() -> bool {
+    parse_skip_shadow_mesh_mode(std::env::var("LARP_SKIP_SHADOW_MESH").ok().as_deref()) != 0
+        || parse_skip_grass_mesh(std::env::var("LARP_LEGACY_SKIP_GRASS").ok().as_deref())
+}
+
+/// Whether `LARP_SKIP_SHADOW_MESH=far` (or `mid`) is active on a legacy GPU.
+#[inline]
+pub fn skip_shadow_mesh_far() -> bool {
+    SKIP_SHADOW_MODE.load(Ordering::Relaxed) != 0
+}
+
+/// Parses `LARP_LEGACY_SKIP_GRASS` (`1` skips phase 77 grass mesh draws on legacy GPUs).
+pub fn parse_skip_grass_mesh(raw: Option<&str>) -> bool {
     matches!(
         raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("far" | "1" | "on" | "true" | "yes")
+        Some("1" | "on" | "true" | "yes")
     )
 }
 
-/// Whether `LARP_SKIP_SHADOW_MESH=far` is active on a legacy GPU.
-pub fn skip_shadow_mesh_far() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    is_active()
-        && *ASKED.get_or_init(|| {
-            parse_skip_shadow_mesh_far(std::env::var("LARP_SKIP_SHADOW_MESH").ok().as_deref())
-        })
+/// Whether opt-in `LARP_LEGACY_SKIP_GRASS=1` is active on a legacy GPU.
+#[inline]
+pub fn skip_grass_mesh() -> bool {
+    SKIP_GRASS_MESH.load(Ordering::Relaxed)
 }
 
 /// Parses `LARP_NAN_SCRUB` (`1` enables opt-in Pascal NaN scrubbing).
@@ -230,17 +355,31 @@ pub fn parse_nan_scrub(raw: Option<&str>) -> bool {
     )
 }
 
+/// Reads `LARP_NAN_SCRUB` from the process environment (`false` by default).
+pub fn env_nan_scrub() -> bool {
+    parse_nan_scrub(std::env::var("LARP_NAN_SCRUB").ok().as_deref())
+}
+
 /// Whether `LARP_NAN_SCRUB=1` is active on a legacy GPU.
+#[inline]
 pub fn nan_scrub_enabled() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    is_active()
-        && *ASKED.get_or_init(|| parse_nan_scrub(std::env::var("LARP_NAN_SCRUB").ok().as_deref()))
+    (MASK.load(Ordering::Relaxed) & LegacyCompat::BIT_NAN_SCRUB) != 0
 }
 
 /// Installs the immutable compatibility flags once during `hostcaps::of(device)`.
 pub(crate) fn install(c: LegacyCompat) {
     let installed = *COMPAT.get_or_init(|| c);
     let m = installed.mask();
+    let skip_shadow = if m != 0 {
+        parse_skip_shadow_mesh_mode(std::env::var("LARP_SKIP_SHADOW_MESH").ok().as_deref())
+    } else {
+        0
+    };
+    let skip_grass = m != 0
+        && parse_skip_grass_mesh(std::env::var("LARP_LEGACY_SKIP_GRASS").ok().as_deref());
+    SKIP_SHADOW_MODE.store(skip_shadow, Ordering::Relaxed);
+    SKIP_GRASS_MESH.store(skip_grass, Ordering::Relaxed);
+    SKIP_PHASE_MESH_ACTIVE.store(skip_shadow != 0 || skip_grass, Ordering::Relaxed);
     MASK.store(m, Ordering::Relaxed);
     ACTIVE.store(m != 0, Ordering::Relaxed);
     larp_shader::emit::legacy::configure(larp_shader::emit::legacy::LegacyShaderConfig {
@@ -249,6 +388,7 @@ pub(crate) fn install(c: LegacyCompat) {
         no_rt_miss: installed.no_rt_miss,
         no_native_16bit: installed.no_native_16bit,
         bary_exact: matches!(installed.bary_mode, LegacyBaryMode::Exact),
+        nan_scrub: installed.nan_scrub,
     });
     if let Some(configure) = SHADER_CONFIG.get() {
         configure(installed);
@@ -261,11 +401,15 @@ pub(crate) fn install(c: LegacyCompat) {
             bary_compat = installed.bary_compat,
             no_rt_miss = installed.no_rt_miss,
             no_f16 = installed.no_native_16bit,
-            "legacy compat wall active: mask={m:#04x} mesh_emul={} bary={} no_rt_miss={} no_f16={}",
+            nan_scrub = installed.nan_scrub,
+            skip_shadow_mode = skip_shadow,
+            skip_grass,
+            "legacy compat wall active: mask={m:#04x} mesh_emul={} bary={} no_rt_miss={} no_f16={} nan_scrub={} skip_shadow={skip_shadow} skip_grass={skip_grass}",
             installed.mesh_emul,
             installed.bary_mode.as_str(),
             installed.no_rt_miss,
-            installed.no_native_16bit
+            installed.no_native_16bit,
+            installed.nan_scrub
         );
     }
 }
@@ -415,6 +559,10 @@ mod tests {
         assert!(!parse_skip_shadow_mesh_far(Some("off")));
         assert!(parse_skip_shadow_mesh_far(Some("far")));
         assert!(parse_skip_shadow_mesh_far(Some("1")));
+        assert_eq!(parse_skip_shadow_mesh_mode(Some("mid")), 2);
+        assert_eq!(parse_skip_shadow_mesh_mode(Some("far+mid")), 2);
+        assert!(!parse_skip_grass_mesh(None));
+        assert!(parse_skip_grass_mesh(Some("1")));
 
         assert!(!parse_nan_scrub(None));
         assert!(!parse_nan_scrub(Some("0")));
@@ -429,6 +577,7 @@ mod tests {
             no_rt_miss: false,
             no_native_16bit: false,
             bary_mode: LegacyBaryMode::Exact,
+            nan_scrub: true,
         };
         assert_eq!(modern_with_exact.mask(), 0x00);
         assert!(!modern_with_exact.any());
@@ -440,6 +589,7 @@ mod tests {
             no_rt_miss: true,
             no_native_16bit: true,
             bary_mode: LegacyBaryMode::Fast,
+            nan_scrub: false,
         };
         assert_eq!(pascal_fast.mask(), 0x0f);
         assert_eq!(
@@ -456,6 +606,11 @@ mod tests {
             status_summary_of(&pascal_exact),
             "Auto: MeshCorner + NoBary(Exact) + NoRT-Miss + NoF16"
         );
+        let pascal_nan = LegacyCompat {
+            nan_scrub: true,
+            ..pascal_fast
+        };
+        assert_eq!(pascal_nan.mask(), 0x2f);
     }
 
     #[test]

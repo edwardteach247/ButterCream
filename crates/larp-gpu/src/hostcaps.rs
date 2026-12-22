@@ -365,9 +365,18 @@ impl Caps {
     }
 
     /// Computes the automatic [`crate::legacy::LegacyCompat`] wall flags for this adapter.
+    #[cfg(test)]
     pub(crate) fn legacy_compat(
         &self,
         bary_mode: crate::legacy::LegacyBaryMode,
+    ) -> crate::legacy::LegacyCompat {
+        self.legacy_compat_with_nan(bary_mode, false)
+    }
+
+    pub(crate) fn legacy_compat_with_nan(
+        &self,
+        bary_mode: crate::legacy::LegacyBaryMode,
+        nan_scrub: bool,
     ) -> crate::legacy::LegacyCompat {
         let sm66_ok = self.missing().is_empty();
         crate::legacy::LegacyCompat {
@@ -376,6 +385,7 @@ impl Caps {
             no_rt_miss: self.rt_tier < D3D12_RAYTRACING_TIER_1_1.0 && sm66_ok,
             no_native_16bit: !self.native_16bit && sm66_ok,
             bary_mode,
+            nan_scrub,
         }
     }
 
@@ -443,7 +453,10 @@ pub(crate) fn of(device: &ID3D12Device) -> &'static Caps {
         WORK_GRAPHS_TIER.store(caps.work_graphs_tier, Ordering::Relaxed);
         SHADER_MODEL.store(caps.shader_model, Ordering::Relaxed);
         BARYCENTRICS.store(i8::from(caps.barycentrics), Ordering::Relaxed);
-        let legacy = caps.legacy_compat(crate::legacy::env_bary_mode());
+        let legacy = caps.legacy_compat_with_nan(
+            crate::legacy::env_bary_mode(),
+            crate::legacy::env_nan_scrub(),
+        );
         crate::legacy::install(legacy);
         // Live `#29` fix: only arm default-ON `LARP_HALF_PAIRS` when the host GPU actually
         // supports `SV_Barycentrics` (eliminates all 1,257 VS+PS 0x80070057 refusals on
@@ -552,10 +565,13 @@ mod tests {
                 no_rt_miss: true,
                 no_native_16bit: true,
                 bary_mode: LegacyBaryMode::Fast,
+                nan_scrub: false,
             }
         );
         assert_eq!(p_fast.mask(), 0x0f);
         assert_eq!(gtx1080.legacy_compat(LegacyBaryMode::Exact).mask(), 0x1f);
+        assert_eq!(gtx1080.legacy_compat_with_nan(LegacyBaryMode::Fast, true).mask(), 0x2f);
+        assert_eq!(rtx5090.legacy_compat_with_nan(LegacyBaryMode::Exact, true).mask(), 0x00);
 
         // 3. GTX 1660 (Turing non-RTX: keeps native mesh + bary + f16, only NO_RT_MISS)
         let gtx1660 = Caps {
@@ -571,6 +587,7 @@ mod tests {
                 no_rt_miss: true,
                 no_native_16bit: false,
                 bary_mode: LegacyBaryMode::Fast,
+                nan_scrub: false,
             }
         );
         assert_eq!(g16.mask(), 0x04);
@@ -592,6 +609,7 @@ mod tests {
                 no_rt_miss: true,
                 no_native_16bit: false,
                 bary_mode: LegacyBaryMode::Fast,
+                nan_scrub: false,
             }
         );
         assert_eq!(rdna1.mask(), 0x07);

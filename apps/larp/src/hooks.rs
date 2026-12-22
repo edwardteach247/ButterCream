@@ -1851,7 +1851,9 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+    let _skip = larp_hle::legacy::enter_skip_phase_draws(id);
     let result = original(phase);
+    drop(_skip);
     larp_hle::cardzones::title_records(before);
     result
 }
@@ -1861,7 +1863,9 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_hle::cardzones::on() {
+    let want_zones = larp_hle::cardzones::on();
+    let want_skip = larp_hle::legacy::env_wants_phase_skip();
+    if !want_zones && !want_skip {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -1870,18 +1874,20 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
         return;
     };
     PHASE_ID.store(phases.id, Ordering::Relaxed);
-    let _ = PHASE_NAMES.set(
-        (0..256u32)
-            .map(|id| -> (&'static str, &'static str) {
-                let text = match phases.names.iter().find(|(n, _)| *n == id) {
-                    Some((_, name)) => format!("phase {id}: {name}"),
-                    None => format!("phase {id}"),
-                };
-                let recorded = format!("title records {text}");
-                (Box::leak(text.into_boxed_str()), Box::leak(recorded.into_boxed_str()))
-            })
-            .collect(),
-    );
+    if want_zones {
+        let _ = PHASE_NAMES.set(
+            (0..256u32)
+                .map(|id| -> (&'static str, &'static str) {
+                    let text = match phases.names.iter().find(|(n, _)| *n == id) {
+                        Some((_, name)) => format!("phase {id}: {name}"),
+                        None => format!("phase {id}"),
+                    };
+                    let recorded = format!("title records {text}");
+                    (Box::leak(text.into_boxed_str()), Box::leak(recorded.into_boxed_str()))
+                })
+                .collect(),
+        );
+    }
     let f = phases.invoke;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
