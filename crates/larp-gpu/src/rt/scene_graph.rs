@@ -5063,9 +5063,10 @@ impl RetainedSoaTlas {
 struct RetainedSoaSceneManager {
     frame: u64,
     blas: BlasIndex,
-    /// Per-`tlas_dest` partitioned registries (`V7-E4`): avoids all ~5.8 TLASes/f
-    /// colliding in a single shared `static_scene`/`dynamic_scene` map.
-    partitioned_by_tlas: crate::host::FastMap<u64, (u64, PartitionedRtSceneRegistry)>,
+    /// Per-`tlas_dest` partitioned registries + emit states (`V7-E4`): avoids all ~5.8 TLASes/f
+    /// colliding in a single shared `static_scene`/`dynamic_scene` map and lets
+    /// `LARP_P78_RETAINED_SOA=1` emit directly to DXR with zero shadow duplication.
+    partitioned_by_tlas: crate::host::FastMap<u64, (u64, PartitionedRtSceneRegistry, P78TlasEmitState)>,
     upstream_pending: Vec<UpstreamEntityMutation>,
     upstream_frustum: UpstreamFrustumState,
     walk_descs: Vec<AlignedDesc>,
@@ -5074,28 +5075,52 @@ struct RetainedSoaSceneManager {
 }
 
 impl RetainedSoaSceneManager {
-    fn partitioned_for_mut(&mut self, tlas_dest: u64, frame: u64) -> &mut PartitionedRtSceneRegistry {
+    fn partitioned_entry_mut(
+        &mut self,
+        tlas_dest: u64,
+        frame: u64,
+    ) -> (&mut PartitionedRtSceneRegistry, &mut P78TlasEmitState) {
         if !self.partitioned_by_tlas.contains_key(&tlas_dest) {
             self.partitioned_by_tlas
-                .retain(|_, (last, _)| frame.saturating_sub(*last) <= TLAS_EVICT_FRAMES);
+                .retain(|_, (last, _, _)| frame.saturating_sub(*last) <= TLAS_EVICT_FRAMES);
             if self.partitioned_by_tlas.len() >= MAX_RETAINED_TLASES
                 && let Some(&oldest) = self
                     .partitioned_by_tlas
                     .iter()
-                    .min_by_key(|(_, (last, _))| *last)
+                    .min_by_key(|(_, (last, _, _))| *last)
                     .map(|(k, _)| k)
             {
                 self.partitioned_by_tlas.remove(&oldest);
             }
-            self.partitioned_by_tlas
-                .insert(tlas_dest, (frame, PartitionedRtSceneRegistry::default()));
+            self.partitioned_by_tlas.insert(
+                tlas_dest,
+                (
+                    frame,
+                    PartitionedRtSceneRegistry::default(),
+                    P78TlasEmitState::default(),
+                ),
+            );
         }
         let entry = self
             .partitioned_by_tlas
             .get_mut(&tlas_dest)
             .expect("inserted above");
         entry.0 = frame;
-        &mut entry.1
+        (&mut entry.1, &mut entry.2)
+    }
+
+    fn partitioned_for_mut(&mut self, tlas_dest: u64, frame: u64) -> &mut PartitionedRtSceneRegistry {
+        self.partitioned_entry_mut(tlas_dest, frame).0
+    }
+
+    fn partitioned_totals(&self) -> (u64, u64) {
+        let mut st = 0u64;
+        let mut dy = 0u64;
+        for (_, reg, _) in self.partitioned_by_tlas.values() {
+            st = st.saturating_add(reg.static_count() as u64);
+            dy = dy.saturating_add(reg.dynamic_count() as u64);
+        }
+        (st, dy)
     }
 }
 
@@ -5110,7 +5135,21 @@ impl RetainedSoaSceneManager {
 //   (2) valid non-zero BLAS (`blas_gpu_va != 0`),
 //   (3) bitwise IEEE-754 finite transform with `|x| <= 1e10` (never SM6 `isfinite()`!).
 
-const STATIC_PROMOTE_FRAMES: u32 = 4;
+/// Base quiet-frame count before a dynamic entity promotes to `static_scene`.
+/// Demoted entities apply exponential cooldown backoff (`32 -> 64 -> 128 -> 256 -> 512`)
+/// so oscillating entities stop churning between partitions.
+const STATIC_PROMOTE_FRAMES: u32 = 32;
+const STATIC_DEMOTE_BACKOFF_MAX_SHIFT: u8 = 4;
+
+#[inline]
+const fn promote_threshold_for(demote_count: u8) -> u32 {
+    let shift = if demote_count > STATIC_DEMOTE_BACKOFF_MAX_SHIFT {
+        STATIC_DEMOTE_BACKOFF_MAX_SHIFT
+    } else {
+        demote_count
+    };
+    STATIC_PROMOTE_FRAMES.saturating_mul(1u32 << shift)
+}
 
 static P78_SOA_STATIC_COUNT: AtomicU64 = AtomicU64::new(0);
 static P78_SOA_DYNAMIC_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -5119,6 +5158,13 @@ static P78_SOA_DEMOTIONS: AtomicU64 = AtomicU64::new(0);
 static P78_SOA_DELTAS: AtomicU64 = AtomicU64::new(0);
 static P78_SOA_RADIUS_KEPT: AtomicU64 = AtomicU64::new(0);
 static P78_SOA_RADIUS_CULLED: AtomicU64 = AtomicU64::new(0);
+static P78_SOA_REUSED_BY_CALLER: AtomicU64 = AtomicU64::new(0);
+static P78_SOA_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn note_p78_fallback() {
+    P78_SOA_FALLBACK.fetch_add(1, Ordering::Relaxed);
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RtRadiusWalkStats {
@@ -5134,24 +5180,189 @@ pub(crate) struct RtRadiusWalkStats {
 #[derive(Clone, Copy)]
 struct PartitionLoc {
     is_static: bool,
+    demote_count: u8,
     unchanged_frames: u32,
     last_touched_epoch: u64,
 }
 
+#[derive(Clone, Copy)]
+struct P78SlotLoc {
+    handle: SceneHandle,
+    is_static: u8,
+    demote_count: u8,
+    unchanged_frames: u32,
+    last_touched_epoch: u64,
+}
+
+/// Per-TLAS slot-order emission state paired with [`PartitionedRtSceneRegistry`]
+/// so `LARP_P78_RETAINED_SOA=1` serves DXR directly without shadow duplication.
+#[derive(Default)]
+struct P78TlasEmitState {
+    slot_locs: Vec<P78SlotLoc>,
+    raw_guest: Vec<AlignedDesc>,
+    slot_missed: Vec<u8>,
+    slot_sanitized_non_finite: Vec<u8>,
+    cached_misses: u32,
+    last_live_gen: u64,
+    last_table_ptr: usize,
+    last_table_len: usize,
+    last_offsets_len: usize,
+    last_write_array: bool,
+    last_gpu_slice: Option<CachedGpuSlice>,
+    last_copied_array_at: Option<u64>,
+    last_copied_len: usize,
+    packed_descs: Vec<AlignedDesc>,
+    copy_offsets: Vec<u32>,
+    to_promote: Vec<usize>,
+}
+
 /// Persistent host SoA RT registry partitioned into:
 /// - `static_scene`: world buildings/terrain/static props that rarely mutate
-///   (automatically promoted after [`STATIC_PROMOTE_FRAMES`] unchanged frames);
+///   (automatically promoted after [`STATIC_PROMOTE_FRAMES`] unchanged frames,
+///   with exponential demotion cooldown backoff);
 /// - `dynamic_scene`: vehicles/peds/animated props updated via delta-only
-///   `UpstreamMutationBatcher` batches.
+///   mutations.
 #[derive(Default)]
 pub(crate) struct PartitionedRtSceneRegistry {
     pub(crate) static_scene: RetainedSoaScene,
     pub(crate) dynamic_scene: RetainedSoaScene,
     locs: crate::host::FastMap<u64, PartitionLoc>,
+    to_promote: Vec<u64>,
     frame_epoch: u64,
     pub(crate) promotions: u64,
     pub(crate) demotions: u64,
     pub(crate) deltas_applied: u64,
+}
+
+#[inline(always)]
+fn arr3_bits_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0].to_bits() == b[0].to_bits()
+        && a[1].to_bits() == b[1].to_bits()
+        && a[2].to_bits() == b[2].to_bits()
+}
+
+#[inline(always)]
+fn arr4_bits_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0].to_bits() == b[0].to_bits()
+        && a[1].to_bits() == b[1].to_bits()
+        && a[2].to_bits() == b[2].to_bits()
+        && a[3].to_bits() == b[3].to_bits()
+}
+
+#[inline]
+fn slot_matches_spawn(scene: &RetainedSoaScene, slot: usize, desc: &SpawnDesc) -> bool {
+    scene.blas_gpu_va[slot] == desc.blas_gpu_va
+        && scene.instance_id_mask[slot] == desc.instance_id_mask
+        && scene.flags_sbt[slot] == (desc.flags_sbt & 0x0FFF_FFFF)
+        && scene.copy_offset[slot] == desc.copy_offset
+        && arr4_bits_eq(scene.row0[slot], desc.row0)
+        && arr4_bits_eq(scene.row1[slot], desc.row1)
+        && arr4_bits_eq(scene.row2[slot], desc.row2)
+        && arr3_bits_eq(
+            [scene.min_x[slot], scene.min_y[slot], scene.min_z[slot]],
+            desc.aabb_min,
+        )
+        && arr3_bits_eq(
+            [scene.max_x[slot], scene.max_y[slot], scene.max_z[slot]],
+            desc.aabb_max,
+        )
+}
+
+#[inline]
+fn slot_matches_mutation_spawn(
+    scene: &RetainedSoaScene,
+    key: u64,
+    m: &UpstreamEntityMutation,
+) -> bool {
+    let Some(h) = scene.handle_for_key(key) else {
+        return false;
+    };
+    let s = h.slot as usize;
+    scene.blas_gpu_va[s] == m.blas_gpu_va
+        && scene.instance_id_mask[s] == m.instance_id_mask
+        && scene.flags_sbt[s] == (m.flags_sbt & 0x0FFF_FFFF)
+        && scene.copy_offset[s] == m.copy_offset
+        && arr4_bits_eq(scene.row0[s], m.row0)
+        && arr4_bits_eq(scene.row1[s], m.row1)
+        && arr4_bits_eq(scene.row2[s], m.row2)
+        && arr3_bits_eq(
+            [scene.min_x[s], scene.min_y[s], scene.min_z[s]],
+            m.aabb_min,
+        )
+        && arr3_bits_eq(
+            [scene.max_x[s], scene.max_y[s], scene.max_z[s]],
+            m.aabb_max,
+        )
+}
+
+#[inline]
+fn slot_matches_mutation_transform(
+    scene: &RetainedSoaScene,
+    key: u64,
+    m: &UpstreamEntityMutation,
+) -> bool {
+    let Some(h) = scene.handle_for_key(key) else {
+        return false;
+    };
+    let s = h.slot as usize;
+    arr4_bits_eq(scene.row0[s], m.row0)
+        && arr4_bits_eq(scene.row1[s], m.row1)
+        && arr4_bits_eq(scene.row2[s], m.row2)
+        && arr3_bits_eq(
+            [scene.min_x[s], scene.min_y[s], scene.min_z[s]],
+            m.aabb_min,
+        )
+        && arr3_bits_eq(
+            [scene.max_x[s], scene.max_y[s], scene.max_z[s]],
+            m.aabb_max,
+        )
+}
+
+#[inline]
+fn slot_matches_mutation_lod_blas(
+    scene: &RetainedSoaScene,
+    key: u64,
+    m: &UpstreamEntityMutation,
+) -> bool {
+    let Some(h) = scene.handle_for_key(key) else {
+        return false;
+    };
+    let s = h.slot as usize;
+    if scene.blas_gpu_va[s] != m.blas_gpu_va {
+        return false;
+    }
+    if (m.update_mask & UPSTREAM_LOD_HAS_ID_MASK) != 0
+        && scene.instance_id_mask[s] != m.instance_id_mask
+    {
+        return false;
+    }
+    if (m.update_mask & UPSTREAM_LOD_HAS_FLAGS_SBT) != 0
+        && scene.flags_sbt[s] != (m.flags_sbt & 0x0FFF_FFFF)
+    {
+        return false;
+    }
+    if (m.update_mask & UPSTREAM_LOD_HAS_COPY_OFFSET) != 0
+        && scene.copy_offset[s] != m.copy_offset
+    {
+        return false;
+    }
+    true
+}
+
+#[inline]
+fn slot_aligned_desc_and_copy(scene: &RetainedSoaScene, slot: usize) -> (AlignedDesc, u32) {
+    (
+        RtInstanceDesc::from_rows(
+            scene.row0[slot],
+            scene.row1[slot],
+            scene.row2[slot],
+            scene.instance_id_mask[slot],
+            scene.flags_sbt[slot],
+            scene.blas_gpu_va[slot],
+        )
+        .to_aligned_desc(),
+        scene.copy_offset[slot],
+    )
 }
 
 #[inline(always)]
@@ -5398,10 +5609,8 @@ impl PartitionedRtSceneRegistry {
         self.dynamic_scene.live_count()
     }
 
-    fn copy_spawn_from_scene(scene: &RetainedSoaScene, key: u64) -> Option<SpawnDesc> {
-        let h = scene.handle_for_key(key)?;
-        let s = h.slot as usize;
-        Some(SpawnDesc {
+    fn copy_spawn_from_slot(scene: &RetainedSoaScene, s: usize, key: u64) -> SpawnDesc {
+        SpawnDesc {
             entity_key: key,
             aabb_min: [scene.min_x[s], scene.min_y[s], scene.min_z[s]],
             aabb_max: [scene.max_x[s], scene.max_y[s], scene.max_z[s]],
@@ -5412,17 +5621,24 @@ impl PartitionedRtSceneRegistry {
             instance_id_mask: scene.instance_id_mask[s],
             flags_sbt: scene.flags_sbt[s],
             copy_offset: scene.copy_offset[s],
-        })
+        }
+    }
+
+    fn copy_spawn_from_scene(scene: &RetainedSoaScene, key: u64) -> Option<SpawnDesc> {
+        let h = scene.handle_for_key(key)?;
+        Some(Self::copy_spawn_from_slot(scene, h.slot as usize, key))
     }
 
     fn demote_to_dynamic(&mut self, key: u64) {
         if let Some(desc) = Self::copy_spawn_from_scene(&self.static_scene, key) {
+            let prev_demotes = self.locs.get(&key).map_or(0, |l| l.demote_count);
             let _ = self.static_scene.destroy_by_key(key);
             let _ = self.dynamic_scene.spawn(desc);
             self.locs.insert(
                 key,
                 PartitionLoc {
                     is_static: false,
+                    demote_count: prev_demotes.saturating_add(1),
                     unchanged_frames: 0,
                     last_touched_epoch: self.frame_epoch,
                 },
@@ -5431,10 +5647,112 @@ impl PartitionedRtSceneRegistry {
         }
     }
 
+    /// Scans only alive slots in `dynamic_scene` (O(dynamic_alive), skipping 64 empty
+    /// slots per zero bitset word) and promotes entities that stayed unchanged past
+    /// their hysteresis cooldown (`32 << demote_count.min(4)`).
+    fn promote_quiet_batch_entities(&mut self, epoch: u64) {
+        if self.dynamic_scene.live_count() == 0 {
+            return;
+        }
+        let mut to_promote = std::mem::take(&mut self.to_promote);
+        to_promote.clear();
+        for (w, &bits) in self.dynamic_scene.alive_bits.iter().enumerate() {
+            let mut m = bits;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let s = (w << 6) + bit;
+                let key = self.dynamic_scene.entity_key[s];
+                if key == 0 {
+                    continue;
+                }
+                let Some(loc) = self.locs.get_mut(&key) else {
+                    continue;
+                };
+                if loc.is_static || loc.last_touched_epoch == epoch {
+                    continue;
+                }
+                loc.unchanged_frames = loc.unchanged_frames.saturating_add(1);
+                if loc.unchanged_frames >= promote_threshold_for(loc.demote_count) {
+                    to_promote.push(key);
+                }
+            }
+        }
+        for &key in &to_promote {
+            if let Some(desc) = Self::copy_spawn_from_scene(&self.dynamic_scene, key) {
+                let _ = self.dynamic_scene.destroy_by_key(key);
+                let _ = self.static_scene.spawn(desc);
+                if let Some(loc) = self.locs.get_mut(&key) {
+                    loc.is_static = true;
+                    loc.unchanged_frames = 0;
+                }
+                self.promotions += 1;
+            }
+        }
+        to_promote.clear();
+        self.to_promote = to_promote;
+    }
+
+    /// Scans only alive slots in `dynamic_scene` for slot-keyed direct DXR emission
+    /// (`entity_key = slot_idx + 1`), indexing `emit.slot_locs` directly in O(1).
+    fn promote_quiet_slots(&mut self, emit: &mut P78TlasEmitState, epoch: u64) {
+        if self.dynamic_scene.live_count() == 0 {
+            return;
+        }
+        let mut to_promote = std::mem::take(&mut emit.to_promote);
+        to_promote.clear();
+        let slot_len = emit.slot_locs.len();
+        for (w, &bits) in self.dynamic_scene.alive_bits.iter().enumerate() {
+            let mut m = bits;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let s = (w << 6) + bit;
+                let key = self.dynamic_scene.entity_key[s];
+                if key == 0 {
+                    continue;
+                }
+                let slot_idx = (key - 1) as usize;
+                if slot_idx >= slot_len {
+                    continue;
+                }
+                let loc = &mut emit.slot_locs[slot_idx];
+                if loc.is_static != 0 || loc.last_touched_epoch == epoch {
+                    continue;
+                }
+                loc.unchanged_frames = loc.unchanged_frames.saturating_add(1);
+                if loc.unchanged_frames >= promote_threshold_for(loc.demote_count) {
+                    to_promote.push(slot_idx);
+                }
+            }
+        }
+        for &slot_idx in &to_promote {
+            let loc = &mut emit.slot_locs[slot_idx];
+            if loc.is_static != 0 {
+                continue;
+            }
+            let old_h = loc.handle;
+            let key = (slot_idx as u64) + 1;
+            let s = old_h.slot as usize;
+            if self.dynamic_scene.resolve_handle(old_h) != Some(s) {
+                continue;
+            }
+            let desc = Self::copy_spawn_from_slot(&self.dynamic_scene, s, key);
+            let _ = self.dynamic_scene.destroy(old_h);
+            let new_h = self.static_scene.spawn(desc);
+            loc.handle = new_h;
+            loc.is_static = 1;
+            loc.unchanged_frames = 0;
+            self.promotions += 1;
+        }
+        to_promote.clear();
+        emit.to_promote = to_promote;
+    }
+
     /// Applies one delta batch emitted by `UpstreamMutationBatcher`, routing
-    /// mutations into `dynamic_scene` (demoting any modified `static_scene` entity)
-    /// and promoting unchanged dynamic entities to `static_scene` after
-    /// [`STATIC_PROMOTE_FRAMES`] quiet frames.
+    /// mutations into `dynamic_scene` (suppressing bitwise no-ops on static entities
+    /// and applying exponential cooldown backoff on genuine demotions) and promoting
+    /// unchanged dynamic entities in O(dynamic_alive).
     pub(crate) fn apply_batch(&mut self, mutations: &[UpstreamEntityMutation]) {
         self.frame_epoch = self.frame_epoch.wrapping_add(1).max(1);
         let epoch = self.frame_epoch;
@@ -5446,22 +5764,49 @@ impl PartitionedRtSceneRegistry {
             self.deltas_applied += 1;
             match m.kind {
                 UPSTREAM_MUT_SPAWN => {
-                    if self.locs.get(&key).is_some_and(|loc| loc.is_static) {
-                        let _ = self.static_scene.destroy_by_key(key);
-                        self.demotions += 1;
-                    }
+                    let prev_demotes = if let Some(loc) = self.locs.get(&key) {
+                        if loc.is_static {
+                            if slot_matches_mutation_spawn(&self.static_scene, key, m) {
+                                continue;
+                            }
+                            let _ = self.static_scene.destroy_by_key(key);
+                            self.demotions += 1;
+                            loc.demote_count.saturating_add(1)
+                        } else {
+                            loc.demote_count
+                        }
+                    } else {
+                        0
+                    };
                     apply_upstream_mutation(&mut self.dynamic_scene, m);
                     self.locs.insert(
                         key,
                         PartitionLoc {
                             is_static: false,
+                            demote_count: prev_demotes,
                             unchanged_frames: 0,
                             last_touched_epoch: epoch,
                         },
                     );
                 }
-                UPSTREAM_MUT_UPDATE_TRANSFORM | UPSTREAM_MUT_UPDATE_LOD_BLAS => {
+                UPSTREAM_MUT_UPDATE_TRANSFORM => {
                     if self.locs.get(&key).is_some_and(|loc| loc.is_static) {
+                        if slot_matches_mutation_transform(&self.static_scene, key, m) {
+                            continue;
+                        }
+                        self.demote_to_dynamic(key);
+                    }
+                    apply_upstream_mutation(&mut self.dynamic_scene, m);
+                    if let Some(loc) = self.locs.get_mut(&key) {
+                        loc.unchanged_frames = 0;
+                        loc.last_touched_epoch = epoch;
+                    }
+                }
+                UPSTREAM_MUT_UPDATE_LOD_BLAS => {
+                    if self.locs.get(&key).is_some_and(|loc| loc.is_static) {
+                        if slot_matches_mutation_lod_blas(&self.static_scene, key, m) {
+                            continue;
+                        }
                         self.demote_to_dynamic(key);
                     }
                     apply_upstream_mutation(&mut self.dynamic_scene, m);
@@ -5485,28 +5830,301 @@ impl PartitionedRtSceneRegistry {
                 _ => {}
             }
         }
-        // Promote dynamic entities that stayed completely unchanged for `STATIC_PROMOTE_FRAMES`.
-        // O(1) epoch comparison replaces the prior O(|locs| * |touched|) Vec::contains scan (`V7-E4`).
-        let mut to_promote = Vec::new();
-        for (&key, loc) in &mut self.locs {
-            if loc.is_static || loc.last_touched_epoch == epoch {
+        self.promote_quiet_batch_entities(epoch);
+    }
+
+    /// Directly syncs a live guest TLAS snapshot into `static_scene`/`dynamic_scene`
+    /// (keyed by slot index + 1) and packs bit-exact slot-ordered `AlignedDesc` +
+    /// `copy_offset` arrays from the authoritative partitioned scenes for DXR.
+    #[allow(clippy::too_many_arguments)]
+    fn sync_guest_and_pack(
+        &mut self,
+        emit: &mut P78TlasEmitState,
+        guest: &[AlignedDesc],
+        blas: &BlasIndex,
+        live_gen: u64,
+        table_ptr: usize,
+        table_len: usize,
+        offsets_len: usize,
+        write_array: bool,
+    ) -> (SyncStats, u64) {
+        self.frame_epoch = self.frame_epoch.wrapping_add(1).max(1);
+        let epoch = self.frame_epoch;
+        let count = guest.len();
+        let old_len = emit.slot_locs.len();
+        let use_avx2 = has_avx2();
+        let blas_changed = emit.last_live_gen != live_gen
+            || emit.last_table_ptr != table_ptr
+            || emit.last_table_len != table_len
+            || emit.last_offsets_len != offsets_len;
+        let need_copy_refresh = write_array && !emit.last_write_array;
+        let size_changed = count != old_len;
+        let first_diff = if !size_changed {
+            first_diff_aligned(&emit.raw_guest, guest, use_avx2)
+        } else {
+            0
+        };
+
+        if !size_changed && first_diff == count && !blas_changed && !need_copy_refresh {
+            self.promote_quiet_slots(emit, epoch);
+            return (
+                SyncStats {
+                    total: count,
+                    unchanged_frame: emit.last_gpu_slice.is_some(),
+                    slot_hits: count,
+                    blas_unchanged_hits: count,
+                    retained_hits: count,
+                    full_updates: 0,
+                    misses: emit.cached_misses,
+                },
+                0,
+            );
+        }
+
+        if count < old_len {
+            for idx in (count..old_len).rev() {
+                let loc = emit.slot_locs.pop().expect("len checked");
+                if loc.is_static != 0 {
+                    let _ = self.static_scene.destroy(loc.handle);
+                } else {
+                    let _ = self.dynamic_scene.destroy(loc.handle);
+                }
+                emit.cached_misses = emit
+                    .cached_misses
+                    .saturating_sub(u32::from(emit.slot_missed[idx]));
+            }
+            emit.raw_guest.truncate(count);
+            emit.slot_missed.truncate(count);
+            emit.slot_sanitized_non_finite.truncate(count);
+            emit.packed_descs.truncate(count);
+            emit.copy_offsets.truncate(count);
+        }
+
+        let start = if !size_changed && !blas_changed && !need_copy_refresh {
+            first_diff
+        } else {
+            0
+        };
+        let mut slot_hits = start;
+        let mut blas_unchanged_hits = if blas_changed || need_copy_refresh {
+            0
+        } else {
+            start
+        };
+        let mut full_updates = 0usize;
+        let mut deltas = 0u64;
+        let existing_len = emit.slot_locs.len();
+
+        for i in start..count {
+            let g = &guest[i];
+            if i + 4 < count {
+                let nb = u64_from_pair(guest[i + 4].0[14], guest[i + 4].0[15]);
+                if nb != 0 {
+                    blas.prefetch(nb);
+                }
+            }
+            if i >= existing_len {
+                let finite = transform_is_finite_aligned_fast(g, use_avx2);
+                let (row0, row1, row2) = if finite {
+                    unpack_desc_rows(g)
+                } else {
+                    ([0.0; 4], [0.0; 4], [0.0; 4])
+                };
+                let guest_blas_va = u64_from_pair(g.0[14], g.0[15]);
+                let (host_va, copy_off, missed) = resolve_guest_blas(blas, guest_blas_va);
+                let id_mask = if finite && missed == 0 {
+                    g.0[12]
+                } else {
+                    g.0[12] & RM_ID_MASK
+                };
+                let pos = [row0[3], row1[3], row2[3]];
+                let key = (i as u64) + 1;
+                let desc = SpawnDesc {
+                    entity_key: key,
+                    aabb_min: pos,
+                    aabb_max: pos,
+                    row0,
+                    row1,
+                    row2,
+                    blas_gpu_va: host_va,
+                    instance_id_mask: id_mask,
+                    flags_sbt: g.0[13] & 0x0FFF_FFFF,
+                    copy_offset: copy_off,
+                };
+                let handle = self.dynamic_scene.spawn(desc);
+                let (packed, coff) = slot_aligned_desc_and_copy(&self.dynamic_scene, handle.slot as usize);
+                emit.slot_locs.push(P78SlotLoc {
+                    handle,
+                    is_static: 0,
+                    demote_count: 0,
+                    unchanged_frames: 0,
+                    last_touched_epoch: epoch,
+                });
+                emit.raw_guest.push(*g);
+                emit.slot_missed.push(missed);
+                emit.slot_sanitized_non_finite.push(u8::from(!finite));
+                emit.packed_descs.push(packed);
+                emit.copy_offsets.push(coff);
+                emit.cached_misses += u32::from(missed);
+                full_updates += 1;
+                deltas += 1;
+                self.deltas_applied += 1;
                 continue;
             }
-            loc.unchanged_frames = loc.unchanged_frames.saturating_add(1);
-            if loc.unchanged_frames >= STATIC_PROMOTE_FRAMES {
-                to_promote.push(key);
+
+            let raw_eq = desc_eq_aligned_fast(&emit.raw_guest[i], g, use_avx2);
+            if raw_eq && !blas_changed && !need_copy_refresh {
+                slot_hits += 1;
+                continue;
             }
-        }
-        for key in to_promote {
-            if let Some(desc) = Self::copy_spawn_from_scene(&self.dynamic_scene, key) {
-                let _ = self.dynamic_scene.destroy_by_key(key);
-                let _ = self.static_scene.spawn(desc);
-                if let Some(loc) = self.locs.get_mut(&key) {
-                    loc.is_static = true;
+
+            let loc = &mut emit.slot_locs[i];
+            let cur_s = loc.handle.slot as usize;
+            let (host_va, copy_off, missed, finite, row0, row1, row2) = if raw_eq {
+                let guest_blas_va = u64_from_pair(g.0[14], g.0[15]);
+                if guest_blas_va == 0 {
+                    blas_unchanged_hits += 1;
+                    continue;
                 }
-                self.promotions += 1;
+                let (hva, coff, ms) = resolve_guest_blas(blas, guest_blas_va);
+                let fin = emit.slot_sanitized_non_finite[i] == 0;
+                let id_mask = if fin && ms == 0 {
+                    g.0[12]
+                } else {
+                    g.0[12] & RM_ID_MASK
+                };
+                let scene = if loc.is_static != 0 {
+                    &self.static_scene
+                } else {
+                    &self.dynamic_scene
+                };
+                if scene.blas_gpu_va[cur_s] == hva
+                    && scene.copy_offset[cur_s] == coff
+                    && scene.instance_id_mask[cur_s] == id_mask
+                    && emit.slot_missed[i] == ms
+                {
+                    blas_unchanged_hits += 1;
+                    continue;
+                }
+                (
+                    hva,
+                    coff,
+                    ms,
+                    fin,
+                    scene.row0[cur_s],
+                    scene.row1[cur_s],
+                    scene.row2[cur_s],
+                )
+            } else {
+                let old_blas_va = u64_from_pair(emit.raw_guest[i].0[14], emit.raw_guest[i].0[15]);
+                let guest_blas_va = u64_from_pair(g.0[14], g.0[15]);
+                let fin = transform_is_finite_aligned_fast(g, use_avx2);
+                let (r0, r1, r2) = if fin {
+                    unpack_desc_rows(g)
+                } else {
+                    ([0.0; 4], [0.0; 4], [0.0; 4])
+                };
+                let (hva, coff, ms) = if !blas_changed && old_blas_va == guest_blas_va {
+                    blas_unchanged_hits += 1;
+                    let scene = if loc.is_static != 0 {
+                        &self.static_scene
+                    } else {
+                        &self.dynamic_scene
+                    };
+                    (
+                        scene.blas_gpu_va[cur_s],
+                        scene.copy_offset[cur_s],
+                        emit.slot_missed[i],
+                    )
+                } else {
+                    resolve_guest_blas(blas, guest_blas_va)
+                };
+                (hva, coff, ms, fin, r0, r1, r2)
+            };
+
+            let id_mask = if finite && missed == 0 {
+                g.0[12]
+            } else {
+                g.0[12] & RM_ID_MASK
+            };
+            let pos = [row0[3], row1[3], row2[3]];
+            let new_desc = SpawnDesc {
+                entity_key: (i as u64) + 1,
+                aabb_min: pos,
+                aabb_max: pos,
+                row0,
+                row1,
+                row2,
+                blas_gpu_va: host_va,
+                instance_id_mask: id_mask,
+                flags_sbt: g.0[13] & 0x0FFF_FFFF,
+                copy_offset: copy_off,
+            };
+            let prev_missed = emit.slot_missed[i];
+            emit.raw_guest[i] = *g;
+            emit.slot_sanitized_non_finite[i] = u8::from(!finite);
+            emit.slot_missed[i] = missed;
+            emit.cached_misses = emit
+                .cached_misses
+                .saturating_sub(u32::from(prev_missed))
+                + u32::from(missed);
+
+            let unchanged_sem = if loc.is_static != 0 {
+                slot_matches_spawn(&self.static_scene, cur_s, &new_desc)
+            } else {
+                slot_matches_spawn(&self.dynamic_scene, cur_s, &new_desc)
+            };
+            if unchanged_sem {
+                continue;
             }
+
+            if loc.is_static != 0 {
+                let _ = self.static_scene.destroy(loc.handle);
+                let new_h = self.dynamic_scene.spawn(new_desc);
+                loc.handle = new_h;
+                loc.is_static = 0;
+                loc.demote_count = loc.demote_count.saturating_add(1);
+                loc.unchanged_frames = 0;
+                loc.last_touched_epoch = epoch;
+                self.demotions += 1;
+                let (packed, coff) =
+                    slot_aligned_desc_and_copy(&self.dynamic_scene, new_h.slot as usize);
+                emit.packed_descs[i] = packed;
+                emit.copy_offsets[i] = coff;
+            } else {
+                self.dynamic_scene.write_slot(cur_s, &new_desc);
+                loc.unchanged_frames = 0;
+                loc.last_touched_epoch = epoch;
+                let (packed, coff) = slot_aligned_desc_and_copy(&self.dynamic_scene, cur_s);
+                emit.packed_descs[i] = packed;
+                emit.copy_offsets[i] = coff;
+            }
+            full_updates += 1;
+            deltas += 1;
+            self.deltas_applied += 1;
         }
+
+        self.promote_quiet_slots(emit, epoch);
+        emit.last_live_gen = live_gen;
+        emit.last_table_ptr = table_ptr;
+        emit.last_table_len = table_len;
+        emit.last_offsets_len = offsets_len;
+        emit.last_write_array = emit.last_write_array || write_array;
+
+        let unchanged_frame = (full_updates == 0 && !size_changed && !need_copy_refresh)
+            && emit.last_gpu_slice.is_some();
+        (
+            SyncStats {
+                total: count,
+                unchanged_frame,
+                slot_hits,
+                blas_unchanged_hits,
+                retained_hits: count.saturating_sub(full_updates),
+                full_updates,
+                misses: emit.cached_misses,
+            },
+            deltas,
+        )
     }
 
     /// Runs the lock-free native Rust AVX2 360-degree RT-radius walk across both
@@ -5584,9 +6202,156 @@ impl PartitionedRtSceneRegistry {
     }
 }
 
+/// Primary `LARP_P78_RETAINED_SOA=1` emitter called by `rt::record_jobs`:
+/// updates the per-`tlas_dest` [`PartitionedRtSceneRegistry`] directly from `guest`
+/// + `BlasIndex` (zero cross-TLAS churn, zero shadow duplication, zero discarded walk)
+/// and returns GPU-ready [`EmittedInstances`] consumed directly by DXR.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_tlas_instances_p78_retained_soa(
+    tlas_dest: u64,
+    guest: &[AlignedDesc],
+    live_gen: u64,
+    table: &[u64],
+    offsets: &[u32],
+    write_array: bool,
+    dest_array_at: Option<u64>,
+) -> Option<EmittedInstances> {
+    let count = guest.len();
+    if count == 0 {
+        return None;
+    }
+    WORKER_RETAINED_SOA.with_borrow_mut(|mgr| {
+        mgr.frame = mgr.frame.wrapping_add(1).max(1);
+        let mgr_frame = mgr.frame;
+        mgr.blas.sync(live_gen, table, offsets);
+        let blas = &mgr.blas as *const BlasIndex;
+        let (reg, emit) = mgr.partitioned_entry_mut(tlas_dest, mgr_frame);
+        let prev_promos = reg.promotions;
+        let prev_demos = reg.demotions;
+        // SAFETY: `mgr.blas` and `mgr.partitioned_by_tlas` are disjoint fields of `RetainedSoaSceneManager`.
+        let (stats, deltas) = reg.sync_guest_and_pack(
+            emit,
+            guest,
+            unsafe { &*blas },
+            live_gen,
+            table.as_ptr() as usize,
+            table.len(),
+            offsets.len(),
+            write_array,
+        );
+        let dp = reg.promotions.saturating_sub(prev_promos);
+        let dd = reg.demotions.saturating_sub(prev_demos);
+        let emitted = if stats.unchanged_frame
+            && let Some(cached) = &emit.last_gpu_slice
+            && (!write_array || cached.copy_offsets_slice_offset.is_some())
+        {
+            let copy_already_in_pool = write_array
+                && dest_array_at.is_some()
+                && emit.last_copied_array_at == dest_array_at
+                && emit.last_copied_len == count
+                && cached.copy_offsets_id != 0;
+            if write_array && !copy_already_in_pool {
+                emit.last_copied_array_at = dest_array_at;
+                emit.last_copied_len = count;
+            }
+            Some(EmittedInstances {
+                slab: Arc::clone(&cached.slab),
+                desc_gpu_va: cached.desc_gpu_va,
+                copy_offsets_slice_offset: cached.copy_offsets_slice_offset,
+                copy_offsets_id: cached.copy_offsets_id,
+                copy_already_in_pool,
+                #[cfg(feature = "diagnostics")]
+                misses: stats.misses,
+            })
+        } else {
+            let desc_bytes = (count as u64).checked_mul(64)?;
+            let copy_bytes = if write_array {
+                (count as u64).checked_mul(4)?.next_multiple_of(16)
+            } else {
+                0
+            };
+            let total = desc_bytes.checked_add(copy_bytes)?;
+            let (slab, slice_at) = alloc_instance_slice(total)?;
+            let copy_slice_off = if write_array {
+                Some(slice_at + desc_bytes)
+            } else {
+                None
+            };
+            let copy_offsets_id = if write_array { alloc_copy_offsets_id() } else { 0 };
+            // SAFETY: `[slice_at .. slice_at + total)` is exclusively carved inside `slab.data`,
+            // 64-byte aligned, write-only from the CPU, and immutable for `Arc<InstanceSlab>`.
+            unsafe {
+                let dst = slab.data.add(slice_at as usize);
+                let coff_dst = copy_slice_off.map(|coff_at| slab.data.add(coff_at as usize));
+                copy_descs_and_offsets_wc(dst, &emit.packed_descs, coff_dst, &emit.copy_offsets);
+            }
+            let desc_gpu_va = slab.gpu + slice_at;
+            emit.last_gpu_slice = Some(CachedGpuSlice {
+                slab: Arc::clone(&slab),
+                desc_gpu_va,
+                copy_offsets_slice_offset: copy_slice_off,
+                copy_offsets_id,
+            });
+            emit.last_copied_array_at = if write_array { dest_array_at } else { None };
+            emit.last_copied_len = if write_array { count } else { 0 };
+            Some(EmittedInstances {
+                slab,
+                desc_gpu_va,
+                copy_offsets_slice_offset: copy_slice_off,
+                copy_offsets_id,
+                copy_already_in_pool: false,
+                #[cfg(feature = "diagnostics")]
+                misses: stats.misses,
+            })
+        };
+
+        if soa_verify_enabled() && (mgr_frame == 1 || mgr_frame % 30 == 0) {
+            let (soa_active, soa_hash) = instance_set_hash(&emit.packed_descs);
+            let mut serial_resolved = Vec::with_capacity(guest.len());
+            // SAFETY: `blas` points to `mgr.blas`, disjoint from `mgr.partitioned_by_tlas`.
+            let blas_ref = unsafe { &*blas };
+            for g in guest {
+                let mut d = *g;
+                d.0[13] &= 0x0FFF_FFFF;
+                if !transform_is_finite_aligned_fast(&d, has_avx2()) {
+                    continue;
+                }
+                let guest_blas = u64_from_pair(d.0[14], d.0[15]);
+                let (host_va, _, missed) = resolve_guest_blas(blas_ref, guest_blas);
+                if missed != 0 || host_va == 0 || (d.0[12] >> 24) == 0 {
+                    continue;
+                }
+                d.0[14] = host_va as u32;
+                d.0[15] = (host_va >> 32) as u32;
+                serial_resolved.push(d);
+            }
+            let (serial_active, serial_hash) = instance_set_hash(&serial_resolved);
+            let _ = verify_soa_vs_serial(mgr_frame, soa_active, soa_hash, serial_active, serial_hash);
+        }
+
+        let (total_static, total_dynamic) = mgr.partitioned_totals();
+        P78_SOA_STATIC_COUNT.store(total_static, Ordering::Relaxed);
+        P78_SOA_DYNAMIC_COUNT.store(total_dynamic, Ordering::Relaxed);
+        if dp != 0 {
+            P78_SOA_PROMOTIONS.fetch_add(dp, Ordering::Relaxed);
+        }
+        if dd != 0 {
+            P78_SOA_DEMOTIONS.fetch_add(dd, Ordering::Relaxed);
+        }
+        if deltas != 0 {
+            P78_SOA_DELTAS.fetch_add(deltas, Ordering::Relaxed);
+        }
+        P78_SOA_RADIUS_KEPT.fetch_add(count as u64, Ordering::Relaxed);
+        if emitted.is_some() {
+            P78_SOA_REUSED_BY_CALLER.fetch_add(1, Ordering::Relaxed);
+        }
+        emitted
+    })
+}
+
 /// Drives `UpstreamMutationBatcher` + per-`tlas_dest` [`PartitionedRtSceneRegistry`]
-/// + 360-degree AVX2 RT-radius walk for one live TLAS snapshot when
-/// `LARP_P78_RETAINED_SOA=1` (or `LARP_RT_UPSTREAM_SOA=1`).
+/// + 360-degree AVX2 RT-radius walk for explicit `LARP_RT_UPSTREAM_SOA=1` /
+/// `LARP_RT_SOA_VERIFY=1` shadow checks when `LARP_P78_RETAINED_SOA=0`.
 pub(super) fn p78_retained_soa_sync_and_verify(tlas_dest: u64, guest: &[AlignedDesc]) {
     let frame_epoch = crate::frame::current().max(1);
     invoke_upstream_snapshot_tap(guest, frame_epoch);
@@ -5603,6 +6368,8 @@ pub(super) fn p78_retained_soa_sync_and_verify(tlas_dest: u64, guest: &[AlignedD
         let mut walk_descs = std::mem::take(&mut mgr.walk_descs);
         let mut walk_copies = std::mem::take(&mut mgr.walk_copies);
         let reg = mgr.partitioned_for_mut(tlas_dest, mgr_frame);
+        let prev_promos = reg.promotions;
+        let prev_demos = reg.demotions;
         if batch_len != 0 {
             reg.apply_batch(&pending);
             pending.clear();
@@ -5622,15 +6389,20 @@ pub(super) fn p78_retained_soa_sync_and_verify(tlas_dest: u64, guest: &[AlignedD
             &mut walk_descs,
             Some(&mut walk_copies),
         );
-        let promos = reg.promotions;
-        let demos = reg.demotions;
+        let dp = reg.promotions.saturating_sub(prev_promos);
+        let dd = reg.demotions.saturating_sub(prev_demos);
         mgr.upstream_pending = pending;
         mgr.walk_descs = walk_descs;
         mgr.walk_copies = walk_copies;
-        P78_SOA_STATIC_COUNT.store(walk_stats.static_live as u64, Ordering::Relaxed);
-        P78_SOA_DYNAMIC_COUNT.store(walk_stats.dynamic_live as u64, Ordering::Relaxed);
-        P78_SOA_PROMOTIONS.store(promos, Ordering::Relaxed);
-        P78_SOA_DEMOTIONS.store(demos, Ordering::Relaxed);
+        let (total_static, total_dynamic) = mgr.partitioned_totals();
+        P78_SOA_STATIC_COUNT.store(total_static, Ordering::Relaxed);
+        P78_SOA_DYNAMIC_COUNT.store(total_dynamic, Ordering::Relaxed);
+        if dp != 0 {
+            P78_SOA_PROMOTIONS.fetch_add(dp, Ordering::Relaxed);
+        }
+        if dd != 0 {
+            P78_SOA_DEMOTIONS.fetch_add(dd, Ordering::Relaxed);
+        }
         P78_SOA_RADIUS_KEPT.fetch_add(walk_stats.emitted as u64, Ordering::Relaxed);
         P78_SOA_RADIUS_CULLED.fetch_add(walk_stats.culled_radius as u64, Ordering::Relaxed);
 
@@ -5660,8 +6432,10 @@ pub(super) fn p78_soa_telemetry() -> Option<String> {
     let deltas = P78_SOA_DELTAS.swap(0, Ordering::Relaxed);
     let kept = P78_SOA_RADIUS_KEPT.swap(0, Ordering::Relaxed);
     let culled = P78_SOA_RADIUS_CULLED.swap(0, Ordering::Relaxed);
+    let reused = P78_SOA_REUSED_BY_CALLER.load(Ordering::Relaxed);
+    let fallback = P78_SOA_FALLBACK.load(Ordering::Relaxed);
     Some(format!(
-        "static={st} dynamic={dy} promoted={prom} demoted={dem} deltas={deltas} kept={kept} radius_culled={culled}"
+        "static={st} dynamic={dy} promoted={prom} demoted={dem} deltas={deltas} kept={kept} radius_culled={culled} reused_by_caller={reused} fallback={fallback}"
     ))
 }
 
@@ -7701,5 +8475,181 @@ mod tests {
         assert_eq!(reg.static_count(), 0);
         assert_eq!(reg.dynamic_count(), 2);
         assert_eq!(reg.demotions, 1);
+    }
+
+    #[test]
+    fn w13_p78_hysteresis_suppresses_noop_and_applies_backoff() {
+        let mut reg = PartitionedRtSceneRegistry::default();
+        let spawn = |key: u64, tx: f32| UpstreamEntityMutation {
+            kind: UPSTREAM_MUT_SPAWN,
+            entity_key: key,
+            aabb_min: [tx - 1.0, -1.0, -1.0],
+            aabb_max: [tx + 1.0, 1.0, 1.0],
+            row0: [1.0, 0.0, 0.0, tx],
+            row1: [0.0, 1.0, 0.0, 0.0],
+            row2: [0.0, 0.0, 1.0, 0.0],
+            blas_gpu_va: 0x1000 + key * 0x100,
+            instance_id_mask: (0xFF << 24) | key as u32,
+            flags_sbt: 0x0200_0001,
+            copy_offset: key as u32,
+            ..Default::default()
+        };
+        let mut s1 = spawn(1, 10.0);
+        reg.apply_batch(&[s1]);
+        for _ in 0..STATIC_PROMOTE_FRAMES {
+            reg.apply_batch(&[]);
+        }
+        assert_eq!(reg.static_count(), 1);
+        assert_eq!(reg.promotions, 1);
+        assert_eq!(reg.demotions, 0);
+
+        // No-op SPAWN, UPDATE_TRANSFORM, and UPDATE_LOD_BLAS must not demote static entity.
+        s1.flags_sbt |= 0xF000_0000; // upper 4 bits are masked off by `& 0x0FFF_FFFF`
+        reg.apply_batch(&[s1]);
+        reg.apply_batch(&[UpstreamEntityMutation {
+            kind: UPSTREAM_MUT_UPDATE_TRANSFORM,
+            entity_key: 1,
+            aabb_min: s1.aabb_min,
+            aabb_max: s1.aabb_max,
+            row0: s1.row0,
+            row1: s1.row1,
+            row2: s1.row2,
+            ..Default::default()
+        }]);
+        reg.apply_batch(&[UpstreamEntityMutation {
+            kind: UPSTREAM_MUT_UPDATE_LOD_BLAS,
+            update_mask: UPSTREAM_LOD_HAS_ID_MASK | UPSTREAM_LOD_HAS_FLAGS_SBT | UPSTREAM_LOD_HAS_COPY_OFFSET,
+            entity_key: 1,
+            blas_gpu_va: s1.blas_gpu_va,
+            instance_id_mask: s1.instance_id_mask,
+            flags_sbt: s1.flags_sbt,
+            copy_offset: s1.copy_offset,
+            ..Default::default()
+        }]);
+        assert_eq!(reg.static_count(), 1);
+        assert_eq!(reg.dynamic_count(), 0);
+        assert_eq!(reg.demotions, 0);
+
+        // 1st genuine demotion requires 2x quiet frames (64) to re-promote.
+        let mut moved = spawn(1, 11.0);
+        moved.kind = UPSTREAM_MUT_UPDATE_TRANSFORM;
+        reg.apply_batch(&[moved]);
+        assert_eq!(reg.static_count(), 0);
+        assert_eq!(reg.dynamic_count(), 1);
+        assert_eq!(reg.demotions, 1);
+        for _ in 0..STATIC_PROMOTE_FRAMES {
+            reg.apply_batch(&[]);
+        }
+        assert_eq!(reg.static_count(), 0, "must still be in 2x backoff cooldown");
+        for _ in 0..STATIC_PROMOTE_FRAMES {
+            reg.apply_batch(&[]);
+        }
+        assert_eq!(reg.static_count(), 1, "re-promotes after 2x cooldown");
+        assert_eq!(reg.promotions, 2);
+
+        // 2nd genuine demotion requires 4x quiet frames (128).
+        let mut moved2 = spawn(1, 12.0);
+        moved2.kind = UPSTREAM_MUT_UPDATE_TRANSFORM;
+        reg.apply_batch(&[moved2]);
+        assert_eq!(reg.demotions, 2);
+        for _ in 0..(STATIC_PROMOTE_FRAMES * 4 - 1) {
+            reg.apply_batch(&[]);
+        }
+        assert_eq!(reg.static_count(), 0, "must wait full 4x cooldown");
+        reg.apply_batch(&[]);
+        assert_eq!(reg.static_count(), 1);
+        assert_eq!(reg.promotions, 3);
+
+        // Periodic wobble every 12 quiet frames collapses churn vs old 4-frame threshold (>80%).
+        let mut wobble = PartitionedRtSceneRegistry::default();
+        wobble.apply_batch(&[spawn(7, 0.0)]);
+        for tick in 1..=240u32 {
+            if tick % 12 == 0 {
+                let mut m = spawn(7, tick as f32);
+                m.kind = UPSTREAM_MUT_UPDATE_TRANSFORM;
+                wobble.apply_batch(&[m]);
+            } else {
+                wobble.apply_batch(&[]);
+            }
+        }
+        assert_eq!(wobble.promotions, 0);
+        assert_eq!(wobble.demotions, 0);
+    }
+
+    #[test]
+    fn w13_p78_sync_guest_and_pack_matches_reference_and_tracks_partitions() {
+        let table = [
+            0x1000_0000u64, 0xAAAA_0000u64,
+            0x2000_0000u64, 0xBBBB_0000u64,
+            0x3000_0000u64, 0xCCCC_0000u64,
+        ];
+        let offsets = [11u32, 22u32, 33u32];
+        let mut blas = BlasIndex::default();
+        blas.sync(1, &table, &offsets);
+
+        let guest = vec![
+            AlignedDesc(make_instance([1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 1.0, 3.0], 1, 0xFF, 0x05, 0xF3, 0x1000_0000)),
+            AlignedDesc(make_instance([1.0, 0.0, 0.0, 4.0, 0.0, 1.0, 0.0, 5.0, 0.0, 0.0, 1.0, 6.0], 2, 0x00, 0x01, 0x01, 0x2000_0000)), // zero mask preserved in slot
+            AlignedDesc(make_instance([f32::NAN, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 3, 0xFF, 0x00, 0x02, 0x3000_0000)), // non-finite
+            AlignedDesc(make_instance([1.0e11, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 4, 0xFF, 0x00, 0x00, 0x1000_0000)), // >1e10
+            AlignedDesc(make_instance([1.0, 0.0, 0.0, 7.0, 0.0, 1.0, 0.0, 8.0, 0.0, 0.0, 1.0, 9.0], 5, 0xFF, 0x00, 0x00, 0)), // zero BLAS
+            AlignedDesc(make_instance([1.0, 0.0, 0.0, 9.0, 0.0, 1.0, 0.0, 8.0, 0.0, 0.0, 1.0, 7.0], 6, 0xFF, 0x00, 0x00, 0xDEAD_0000)), // missed BLAS
+        ];
+        let raw: Vec<[u32; 16]> = guest.iter().map(|d| d.0).collect();
+        let (ref_descs, ref_copies, ref_misses) = reference_pack_uncached(&raw, &table, &offsets, true);
+
+        let mut reg = PartitionedRtSceneRegistry::default();
+        let mut emit = P78TlasEmitState::default();
+        let (s1, d1) = reg.sync_guest_and_pack(&mut emit, &guest, &blas, 1, table.as_ptr() as usize, table.len(), offsets.len(), false);
+        assert_eq!(d1, guest.len() as u64);
+        assert_eq!(s1.misses, ref_misses);
+        assert_eq!(emit.packed_descs.iter().map(|d| d.0).collect::<Vec<_>>(), ref_descs);
+        assert_eq!(reg.static_count(), 0);
+        assert_eq!(reg.dynamic_count(), guest.len());
+
+        // Switching write_array false -> true must force refresh and match copy_offsets verbatim.
+        let (s_wa, _) = reg.sync_guest_and_pack(&mut emit, &guest, &blas, 1, table.as_ptr() as usize, table.len(), offsets.len(), true);
+        assert!(!s_wa.unchanged_frame);
+        assert_eq!(emit.copy_offsets, ref_copies);
+        assert_eq!(emit.packed_descs.iter().map(|d| d.0).collect::<Vec<_>>(), ref_descs);
+
+        // Promote all quiet slots into `static_scene` (subtract 1 frame already advanced during s_wa).
+        for _ in 0..STATIC_PROMOTE_FRAMES {
+            let _ = reg.sync_guest_and_pack(&mut emit, &guest, &blas, 1, table.as_ptr() as usize, table.len(), offsets.len(), true);
+        }
+        assert_eq!(reg.static_count(), guest.len());
+        assert_eq!(reg.dynamic_count(), 0);
+
+        // Mutating only masked upper 4 bits of flags_sbt must NOT demote slot 0.
+        let mut guest_noisy = guest.clone();
+        guest_noisy[0].0[13] ^= 0xC000_0000;
+        let (sn, dn) = reg.sync_guest_and_pack(&mut emit, &guest_noisy, &blas, 1, table.as_ptr() as usize, table.len(), offsets.len(), true);
+        assert_eq!(sn.full_updates, 0);
+        assert_eq!(dn, 0);
+        assert_eq!(reg.static_count(), guest.len());
+        assert_eq!(reg.demotions, 0);
+
+        // Mutating slot 0's transform demotes only slot 0 and keeps packed output bit-exact.
+        let mut guest_moved = guest_noisy.clone();
+        guest_moved[0].0[3] = 42.5f32.to_bits();
+        let (sm, dm) = reg.sync_guest_and_pack(&mut emit, &guest_moved, &blas, 1, table.as_ptr() as usize, table.len(), offsets.len(), true);
+        assert_eq!(sm.full_updates, 1);
+        assert_eq!(dm, 1);
+        assert_eq!(reg.static_count(), guest.len() - 1);
+        assert_eq!(reg.dynamic_count(), 1);
+        assert_eq!(reg.demotions, 1);
+        let raw_moved: Vec<[u32; 16]> = guest_moved.iter().map(|d| d.0).collect();
+        let (ref_moved, ref_copies_moved, ref_misses_moved) = reference_pack_uncached(&raw_moved, &table, &offsets, true);
+        assert_eq!(emit.packed_descs.iter().map(|d| d.0).collect::<Vec<_>>(), ref_moved);
+        assert_eq!(emit.copy_offsets, ref_copies_moved);
+        assert_eq!(sm.misses, ref_misses_moved);
+
+        // Shrinking removes trailing missed BLAS slot and updates cached_misses cleanly.
+        let guest_short = guest_moved[..4].to_vec();
+        let (ss, _) = reg.sync_guest_and_pack(&mut emit, &guest_short, &blas, 1, table.as_ptr() as usize, table.len(), offsets.len(), true);
+        assert_eq!(reg.static_count() + reg.dynamic_count(), 4);
+        assert_eq!(ss.misses, 0);
+        assert_eq!(emit.packed_descs.len(), 4);
+        assert_eq!(emit.copy_offsets.len(), 4);
     }
 }
