@@ -1004,7 +1004,10 @@ fn parse_dxbc_sig(part: &[u8]) -> Option<Vec<DxbcSigElem<'_>>> {
     };
     let count = u32_at(0)? as usize;
     let base = u32_at(4)? as usize;
-    let mut out = Vec::with_capacity(count);
+    // Bound the capacity hint by what the part can actually hold (32-byte
+    // records): a hostile `count` must not abort the process before the
+    // loop's bounds checks run.
+    let mut out = Vec::with_capacity(count.min(part.len() / 32));
     for i in 0..count {
         let at = base.checked_add(32usize.checked_mul(i)?)?;
         let name_at = u32_at(at + 4)? as usize;
