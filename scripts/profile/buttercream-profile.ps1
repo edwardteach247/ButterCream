@@ -63,6 +63,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+$workspaceRoot = if ($env:BUTTERCREAM_ROOT) { $env:BUTTERCREAM_ROOT } else { Split-Path -Parent $repoRoot }
 $analyzerPy = Join-Path $PSScriptRoot "analyze_profile.py"
 $pythonExe = Get-Command "python" -ErrorAction SilentlyContinue
 if (-not $pythonExe) { $pythonExe = Get-Command "py" -ErrorAction SilentlyContinue }
@@ -252,14 +253,14 @@ function Get-ToolInventory {
         (Join-Path $repoRoot "bin"),
         "C:\Tools\Tracy*",
         "C:\Program Files\Tracy*",
-        "$env:BUTTERCREAM_ROOT\tools\tracy*",
+        "$workspaceRoot\tools\tracy*",
         "$env:USERPROFILE\Downloads\tracy*"
     )
 
     $pixGlobs = @(
         "C:\Program Files\Microsoft PIX\*\pixtool.exe",
         "$env:LOCALAPPDATA\Programs\Microsoft PIX\*\pixtool.exe",
-        "$env:BUTTERCREAM_ROOT\tools\pix*\pixtool.exe"
+        "$workspaceRoot\tools\pix*\pixtool.exe"
     )
     if ($env:LARP_PIX_DIR) { $pixGlobs = @((Join-Path $env:LARP_PIX_DIR "pixtool.exe")) + $pixGlobs }
 
@@ -298,11 +299,11 @@ function Get-ToolInventory {
             "C:\Program Files (x86)\Windows Kits\8.1\Windows Performance Toolkit\gpuview\GPUView.exe"
         ) -PreferPathsFirst
         perfview   = Find-Exe "PerfView.exe" @(
-            "$env:BUTTERCREAM_ROOT\tools\perfview*\PerfView.exe",
+            "$workspaceRoot\tools\perfview*\PerfView.exe",
             "C:\Tools\PerfView*\PerfView.exe"
         ) -PreferPathsFirst
         presentmon = Find-Exe "PresentMon.exe" @(
-            "$env:BUTTERCREAM_ROOT\tools\presentmon*\PresentMon*.exe",
+            "$workspaceRoot\tools\presentmon*\PresentMon*.exe",
             "C:\Program Files\Intel\PresentMon*\PresentMon*.exe",
             "C:\Tools\PresentMon*\PresentMon*.exe"
         ) -PreferPathsFirst
@@ -334,10 +335,10 @@ function Get-ToolInventory {
         )
         uprof      = Find-Exe "AMDuProfCLI.exe" @(
             "C:\Program Files\AMD\AMDuProf*\bin\AMDuProfCLI.exe",
-            "$env:BUTTERCREAM_ROOT\tools\amduprof*\bin\AMDuProfCLI.exe"
+            "$workspaceRoot\tools\amduprof*\bin\AMDuProfCLI.exe"
         )
         renderdoc  = Find-Exe "renderdoccmd.exe" @(
-            "$env:BUTTERCREAM_ROOT\tools\renderdoc*\renderdoccmd.exe",
+            "$workspaceRoot\tools\renderdoc*\renderdoccmd.exe",
             "C:\Program Files\RenderDoc\renderdoccmd.exe"
         ) -PreferPathsFirst
         nvidia_smi = Find-Exe "nvidia-smi.exe"
@@ -384,7 +385,7 @@ if ($Tool -eq "inventory") {
     }
     if (-not $inv.Tools.pixtool -or -not $inv.Tools.uprof -or (-not $inv.Tools.ngfx -and $inv.GpuVendor -eq "NVIDIA")) {
         Write-Host ""
-        Write-Host "  INSTALLER HELPER: Run $env:BUTTERCREAM_ROOT\tools\Install-Profiling-Tools-Admin.cmd (as Admin)"
+        Write-Host "  INSTALLER HELPER: Run $workspaceRoot\tools\Install-Profiling-Tools-Admin.cmd (as Admin)"
         Write-Host "                    to finish installing Microsoft PIX, AMD uProf (Zen 4 PMCs), and NVIDIA Nsight Graphics."
     }
     if (-not $inv.IsAdmin) {
@@ -1483,7 +1484,7 @@ public static class LarpWinShowBg {
     }
     elseif ($selectedTool -eq "pix") {
         if (-not $inv.Tools.pixtool) {
-            throw "Microsoft PIX (pixtool.exe) is not installed. Run $env:BUTTERCREAM_ROOT\tools\Install-Profiling-Tools-Admin.cmd (as Admin) or download from https://devblogs.microsoft.com/pix/download/"
+            throw "Microsoft PIX (pixtool.exe) is not installed. Run $workspaceRoot\tools\Install-Profiling-Tools-Admin.cmd (as Admin) or download from https://devblogs.microsoft.com/pix/download/"
         }
         $wpix = Join-Path $runDir "capture.wpix"
         $durMs = [Math]::Max(100, $DurationSeconds * 1000)
@@ -1523,7 +1524,7 @@ public static class LarpWinShowBg {
     }
     elseif ($selectedTool -eq "presentmon") {
         if (-not $inv.Tools.presentmon) {
-            throw "Intel PresentMon (PresentMon.exe) is not installed. Expected under $env:BUTTERCREAM_ROOT\tools\presentmon-2.6.1\."
+            throw "Intel PresentMon (PresentMon.exe) is not installed. Expected under $workspaceRoot\tools\presentmon-2.6.1\."
         }
         if (-not $inv.IsAdmin) {
             Write-Warning "Live PresentMon ETW capture normally requires Administrator privileges (or membership in 'Performance Log Users'). If capture fails, re-run from an Admin shell or use -Tool etw."
@@ -1583,7 +1584,7 @@ public static class LarpWinShowBg {
     }
     elseif ($selectedTool -eq "uprof") {
         if (-not $inv.Tools.uprof) {
-            throw "AMD uProf (AMDuProfCLI.exe) is not installed. Download AMDuProf-6.x.exe from https://www.amd.com/en/developer/uprof.html and run $env:BUTTERCREAM_ROOT\tools\Install-Profiling-Tools-Admin.cmd (as Admin)."
+            throw "AMD uProf (AMDuProfCLI.exe) is not installed. Download AMDuProf-6.x.exe from https://www.amd.com/en/developer/uprof.html and run $workspaceRoot\tools\Install-Profiling-Tools-Admin.cmd (as Admin)."
         }
         if (-not $inv.IsAdmin) {
             throw "AMD uProf hardware PMC profiling requires an Administrator shell (for the AMDuProfSys kernel driver)."
@@ -1679,7 +1680,7 @@ public static class LarpWinShowBg {
     }
     elseif ($selectedTool -eq "ngfx") {
         if (-not $inv.Tools.ngfx -and -not $inv.Tools.ngfx_ui) {
-            throw "NVIDIA Nsight Graphics is not installed. Download from https://developer.nvidia.com/nsight-graphics and run $env:BUTTERCREAM_ROOT\tools\Install-Profiling-Tools-Admin.cmd (as Admin)."
+            throw "NVIDIA Nsight Graphics is not installed. Download from https://developer.nvidia.com/nsight-graphics and run $workspaceRoot\tools\Install-Profiling-Tools-Admin.cmd (as Admin)."
         }
         $ngfxHostDir = Split-Path -Parent $(if ($inv.Tools.ngfx) { $inv.Tools.ngfx } else { $inv.Tools.ngfx_ui })
         $oldQtPlugin = $env:QT_PLUGIN_PATH
@@ -1751,7 +1752,7 @@ public static class LarpWinShowBg {
     }
     elseif ($selectedTool -eq "renderdoc") {
         if (-not $inv.Tools.renderdoc) {
-            throw "RenderDoc (renderdoccmd.exe) is not installed. Expected under $env:BUTTERCREAM_ROOT\tools\renderdoc-1.47\."
+            throw "RenderDoc (renderdoccmd.exe) is not installed. Expected under $workspaceRoot\tools\renderdoc-1.47\."
         }
         $rdcPrefix = Join-Path $runDir "capture"
         $rdocCacheInfo = if ($envMap.ContainsKey("LARP_CACHE_DIR")) { $envMap["LARP_CACHE_DIR"] } else { $env:LARP_CACHE_DIR }
