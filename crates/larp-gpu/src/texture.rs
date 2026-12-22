@@ -152,16 +152,54 @@ enum AliasPlan {
     Through(Through),
 }
 
+/// Descriptor fields determining a single-sample alias's copy layout
+/// (`70-fidelity cb89e71`). The title can place a new texture at a previously used address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FootprintKey {
+    dimension: D3D12_RESOURCE_DIMENSION,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: DXGI_FORMAT,
+}
+
+impl FootprintKey {
+    fn of(desc: &D3D12_RESOURCE_DESC) -> Self {
+        Self {
+            dimension: desc.Dimension,
+            width: desc.Width,
+            height: desc.Height,
+            depth_or_array_size: desc.DepthOrArraySize,
+            mip_levels: desc.MipLevels,
+            format: desc.Format,
+        }
+    }
+}
+
 struct CachedAliasPlan {
     source_id: u64,
     written: D3D12_RESOURCE_DESC,
     read: D3D12_RESOURCE_DESC,
+    from_key: FootprintKey,
+    to_key: FootprintKey,
     plan: AliasPlan,
 }
 
 impl CachedAliasPlan {
     fn fits(&self, source_id: u64, written: &D3D12_RESOURCE_DESC, read: &D3D12_RESOURCE_DESC) -> bool {
-        self.source_id == source_id && through_fits(&self.written, &self.read, written, read)
+        if self.source_id != source_id
+            || self.from_key != FootprintKey::of(written)
+            || self.to_key != FootprintKey::of(read)
+            || !through_fits(&self.written, &self.read, written, read)
+        {
+            return false;
+        }
+        match &self.plan {
+            AliasPlan::Direct => true,
+            // SAFETY: plain `GetDesc()` on a live `Through` staging buffer.
+            AliasPlan::Through(t) => t.bytes > 0 && unsafe { t.buffer.GetDesc() }.Width >= t.bytes,
+        }
     }
 }
 
@@ -196,6 +234,7 @@ static THROUGH_STALE: AtomicU64 = AtomicU64::new(0);
 /// it out for a copy (the same bytes: the texels are as wide), the written
 /// texture's layout first.
 struct Through {
+    bytes: u64,
     buffer: ID3D12Resource,
     parts: Vec<AliasPart>,
 }
@@ -425,6 +464,7 @@ fn build_alias_plan(
     );
     let [of_written, of_read] = rows;
     Some(AliasPlan::Through(Through {
+        bytes: bytes[0],
         buffer,
         parts: of_written.into_iter().zip(of_read).collect(),
     }))
@@ -488,6 +528,8 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
                 source_id,
                 written: of_from,
                 read: of_to,
+                from_key: FootprintKey::of(&of_from),
+                to_key: FootprintKey::of(&of_to),
                 plan,
             });
             let (chosen, loser) = {
@@ -1176,5 +1218,29 @@ mod alias_tests {
         let e5 = Arc::new(5);
         let _ = cache.commit(40, seen3, e5, |_| true);
         assert!(!cache.map.contains_key(&40));
+    }
+
+    #[test]
+    fn alias_footprints_follow_format_and_shape_even_for_equal_byte_sizes() {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            ..Default::default()
+        };
+        let key = FootprintKey::of(&desc);
+        assert!(key == FootprintKey::of(&desc));
+        for changed in [
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..desc },
+            D3D12_RESOURCE_DESC { Width: 32, Height: 64, ..desc },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..desc },
+            D3D12_RESOURCE_DESC { MipLevels: 2, ..desc },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..desc },
+        ] {
+            assert!(key != FootprintKey::of(&changed));
+        }
     }
 }

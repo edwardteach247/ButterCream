@@ -510,6 +510,104 @@ fn run_probe_bounded() -> &'static str {
 /// and stalled `vm_split`/`vm_map` mid-tour). When all boot pipelines loaded warm from
 /// `ID3D12PipelineLibrary1` (`MADE == 0`), `auto` skips probing to avoid gratuitously
 /// mapping multi-GiB `*.nvph` into RAM. Skippable via `LARP_DXCACHE_WARM=0`.
+const LARGE_VIEW_BYTES: u64 = 1 << 30;
+const PROBE_RAM_MARGIN: u64 = 2 << 30;
+
+fn cache_dir() -> Option<std::path::PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    Some(std::path::PathBuf::from(local).join("NVIDIA").join("DXCache"))
+}
+
+/// Top-level NVIDIA DXCache file inventory `(name, len)` without opening files
+/// (`01-vodka b968b0a`, `#4984`). Capped at 65,536 entries.
+fn cache_inventory(dir: &std::path::Path) -> Option<Vec<(String, u64)>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut files = Vec::new();
+    for (i, entry) in entries.enumerate() {
+        if i >= 65_536 {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let metadata = entry.metadata().ok()?;
+        if metadata.is_file() {
+            files.push((entry.file_name().into_string().ok()?, metadata.len()));
+        }
+    }
+    Some(files)
+}
+
+/// Matches disk cache files against NT leaf names across NTFS junctions
+/// (`01-vodka b968b0a`, `#4984`). Returns total bytes of unmapped `>= 1 GiB` files.
+fn unmapped_large_bytes(files: &[(String, u64)], mapped_paths: &[String]) -> u64 {
+    files
+        .iter()
+        .filter(|(name, size)| {
+            *size >= LARGE_VIEW_BYTES
+                && !mapped_paths.iter().any(|path| {
+                    path.rsplit('\\').next().unwrap_or_default().eq_ignore_ascii_case(name)
+                })
+        })
+        .fold(0u64, |sum, (_, size)| sum.saturating_add(*size))
+}
+
+fn probe_headroom_ok(avail_phys: Option<u64>, unmapped_bytes: u64) -> bool {
+    let Some(avail) = avail_phys else {
+        return false;
+    };
+    avail >= unmapped_bytes.saturating_add(PROBE_RAM_MARGIN)
+}
+
+/// Decides whether repeat-launch startup (`MADE == 0`) should probe for an unmapped
+/// large NVIDIA DXCache file while keeping low-RAM hosts safe (`#4984`).
+fn should_probe_repeat_launch(
+    made: u64,
+    unmapped_bytes: Option<u64>,
+    avail_phys: Option<u64>,
+) -> bool {
+    if made > 0 {
+        return true;
+    }
+    match unmapped_bytes {
+        Some(0) => false,
+        Some(bytes) => probe_headroom_ok(avail_phys, bytes),
+        None => false,
+    }
+}
+
+/// Returns mapped DXCache NT paths for views `>= LARGE_VIEW_BYTES` (no locks held).
+fn find_mapped_cache_paths() -> Vec<String> {
+    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut paths = Vec::new();
+    let mut views = Vec::new();
+    let _ = find_stepped_matching(0, LARGE_VIEW_BYTES as usize, &mut views, None, |base, name| {
+        // SAFETY: our own process; `name` holds that many UTF-16 code units.
+        let n = unsafe {
+            K32GetMappedFileNameW(
+                GetCurrentProcess(),
+                base as *const _,
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        };
+        if n == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&name[..n as usize]);
+        if is_driver_cache(&path) {
+            paths.push(path);
+            true
+        } else {
+            false
+        }
+    });
+    paths
+}
+
 pub(crate) fn warm_at_startup() {
     if crate::host::on_wine() || !crate::host::host().is_some_and(|h| h.is_nvidia()) {
         return;
@@ -521,8 +619,22 @@ pub(crate) fn warm_at_startup() {
         return;
     }
     let force_on = matches!(mode, Some("1" | "on" | "true" | "yes"));
-    if !force_on && crate::pipeline::blobs::MADE.load(Ordering::Relaxed) == 0 {
-        tracing::info!("driver shader cache: startup warm-map skipped (all boot pipelines warm in ID3D12PipelineLibrary1)");
+    let made = crate::pipeline::blobs::MADE.load(Ordering::Relaxed);
+    let avail_early = crate::host::available_physical_ram();
+    let unmapped_bytes = if !force_on && made == 0 {
+        let mapped_paths = find_mapped_cache_paths();
+        cache_dir()
+            .and_then(|dir| cache_inventory(&dir))
+            .map(|files| unmapped_large_bytes(&files, &mapped_paths))
+    } else {
+        None
+    };
+    if !force_on && !should_probe_repeat_launch(made, unmapped_bytes, avail_early) {
+        tracing::info!(
+            unmapped_mb = unmapped_bytes.map(|b| b >> 20),
+            avail_mb = avail_early.map(|b| b >> 20),
+            "driver shader cache: startup warm-map skipped (all boot pipelines warm; no probeable unmapped >=1 GiB DXCache)"
+        );
         return;
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1783,5 +1895,25 @@ mod tests {
         assert_eq!(via_link, final_nt_path(&target).unwrap());
         assert!(via_link.ends_with("\\target\\dxcache\\"), "{via_link}");
         assert_eq!(final_nt_path(&base.join("missing")), None);
+    }
+
+    #[test]
+    fn unmapped_large_dxcache_probe_matches_leaf_names_and_guards_low_ram() {
+        let large = LARGE_VIEW_BYTES;
+        let files = vec![
+            ("a.NVPH".to_owned(), large),
+            ("B.nvph".to_owned(), 2 * large),
+            ("small.nvph".to_owned(), large - 1),
+        ];
+        let mapped = vec![r"\Device\HarddiskVolume5\Other\a.nvph".to_owned()];
+        assert_eq!(unmapped_large_bytes(&files, &mapped), 2 * large);
+        assert_eq!(unmapped_large_bytes(&files[..1], &mapped), 0);
+        // Repeat launch (`made == 0`) probes only when unmapped >= 1 GiB exists AND RAM has 2 GiB margin.
+        assert!(!should_probe_repeat_launch(0, Some(0), Some(32 << 30)));
+        assert!(!should_probe_repeat_launch(0, None, Some(32 << 30)));
+        assert!(!should_probe_repeat_launch(0, Some(2 * large), Some(3 * large)));
+        assert!(!should_probe_repeat_launch(0, Some(2 * large), None));
+        assert!(should_probe_repeat_launch(0, Some(2 * large), Some(4 * large)));
+        assert!(should_probe_repeat_launch(1, Some(0), None));
     }
 }

@@ -419,16 +419,45 @@ pub(crate) fn span_of(resource: &ID3D12Resource) -> Option<(usize, u64, u64)> {
 /// asynchronously boot-preallocated `ID3D12Heap`s eliminates the `83-122 ms` mid-frame
 /// `create_heap` stall completely.
 const DEFAULT_SLAB_BYTES: u64 = 128 << 20;
+const DEFAULT_ALIAS_HEAP_MAX_MB: u64 = 512;
 const BOOT_SLAB_ALIGN: u64 = 4 << 20;
+
+/// Resolves the maximum placed alias-pool heap size (`LARP_ALIAS_HEAP_MAX_MB`,
+/// default `512 MiB`, `0` disables the extra cap — `60-vodka-rdna c020da7`, `W16C-3`).
+fn alias_heap_max_bytes_for(raw: Option<&str>) -> u64 {
+    match raw.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => 0,
+        Some(mb) => mb.clamp(32, 4096) << 20,
+        None => DEFAULT_ALIAS_HEAP_MAX_MB << 20,
+    }
+}
+
+fn effective_slab_bytes(slab_raw: Option<&str>, max_raw: Option<&str>) -> u64 {
+    let slab = match slab_raw.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => 0,
+        Some(mb) => mb.clamp(32, 512) << 20,
+        None => DEFAULT_SLAB_BYTES,
+    };
+    let max_bytes = alias_heap_max_bytes_for(max_raw);
+    match (slab, max_bytes) {
+        (0, 0) => 0,
+        (0, m) => m,
+        (s, 0) => s,
+        (s, m) => s.min(m),
+    }
+}
 
 fn slab_bytes() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
-        match std::env::var("LARP_POOLHEAP_SLAB_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-            Some(0) => 0,
-            Some(mb) => (mb.clamp(32, 512)) << 20,
-            None => DEFAULT_SLAB_BYTES,
-        }
+        let slab_raw = std::env::var("LARP_POOLHEAP_SLAB_MB").ok();
+        let max_raw = std::env::var("LARP_ALIAS_HEAP_MAX_MB").ok();
+        let bytes = effective_slab_bytes(slab_raw.as_deref(), max_raw.as_deref());
+        tracing::info!(
+            slab_mb = bytes >> 20,
+            "alias pool: max placed heap split size (LARP_POOLHEAP_SLAB_MB / LARP_ALIAS_HEAP_MAX_MB)"
+        );
+        bytes
     })
 }
 
@@ -854,8 +883,23 @@ pub(crate) fn member(
     g.get_or_insert_with(State::default).add_member(address, m);
 }
 
-/// `object` at `address` ended.
+#[cfg(test)]
+type GoneProbe = fn(usize, usize);
+
+#[cfg(test)]
+static GONE_PROBE: Mutex<Option<GoneProbe>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_gone_probe(probe: Option<GoneProbe>) {
+    *GONE_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = probe;
+}
+
+/// `object` at `address` ended (`02-larpcity #565`: notified after `shadow::unregister`).
 pub(crate) fn gone(object: usize, address: usize) {
+    #[cfg(test)]
+    if let Some(probe) = *GONE_PROBE.lock().unwrap_or_else(|e| e.into_inner()) {
+        probe(object, address);
+    }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     s.remove_member(object, address);
@@ -3809,5 +3853,16 @@ mod tests {
         assert_eq!(apart_intervals(&items, &[1, 5], &mut offsets, &mut placed), 2);
         assert_eq!(offsets, [0, 4 * p, 0, 0, 0, 5 * p]);
         assert_eq!(apart_intervals(&items, &[1, 5], &mut offsets, &mut placed), 0);
+    }
+
+    #[test]
+    fn alias_heap_max_mb_caps_slab_bytes_and_defaults_to_512_mib() {
+        use super::{DEFAULT_SLAB_BYTES, effective_slab_bytes};
+        assert_eq!(effective_slab_bytes(None, None), DEFAULT_SLAB_BYTES);
+        assert_eq!(effective_slab_bytes(Some("0"), None), 512 << 20);
+        assert_eq!(effective_slab_bytes(Some("0"), Some("0")), 0);
+        assert_eq!(effective_slab_bytes(Some("512"), Some("256")), 256 << 20);
+        assert_eq!(effective_slab_bytes(Some("64"), Some("512")), 64 << 20);
+        assert_eq!(effective_slab_bytes(Some("256"), Some("0")), 256 << 20);
     }
 }

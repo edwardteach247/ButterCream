@@ -206,12 +206,14 @@ fn may_grow_in(live: u64, kept: u64, size: u64, heap: u64, slack: u64) -> bool {
             .saturating_add(slack)
 }
 
-/// The heap placed in now, and its next free offset.
+/// The heap placed in now, its next free offset, and whether a previous idle
+/// sweep already saw it drained (1-sweep hysteresis, `02-larpcity #633`).
 struct Now<H> {
     heap: H,
     next: u64,
     last_used: u64,
     book: Arc<Book>,
+    drained_once: bool,
 }
 
 /// The heaps copies are placed in, of `H` (a host heap; a stand-in in tests).
@@ -244,6 +246,7 @@ impl<H: Clone> Slabs<H> {
         {
             n.next = end;
             n.last_used = crate::host::moment();
+            n.drained_once = false;
             counts.live.fetch_add(bytes, Relaxed);
             let placed = Placed {
                 book: Some(n.book.clone()),
@@ -275,6 +278,7 @@ impl<H: Clone> Slabs<H> {
             next: end,
             last_used: crate::host::moment(),
             book,
+            drained_once: false,
         });
         out.placed = Some((heap, at, placed));
         out
@@ -326,7 +330,7 @@ fn place_in(
     slack_sz: u64,
     label: &'static str,
 ) -> Option<(ID3D12Heap, u64, Placed)> {
-    if !enabled() || size == 0 || size > LARGEST {
+    if !enabled() || size == 0 || size > LARGEST || crate::copyheaps::wants(size) {
         return None;
     }
     let bytes = size.next_multiple_of(ALIGN);
@@ -339,6 +343,7 @@ fn place_in(
         {
             n.next = end;
             n.last_used = crate::host::moment();
+            n.drained_once = false;
             counts.live.fetch_add(bytes, Relaxed);
             let placed = Placed {
                 book: Some(n.book.clone()),
@@ -368,6 +373,7 @@ fn place_in(
     {
         n.next = end;
         n.last_used = crate::host::moment();
+        n.drained_once = false;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: Some(n.book.clone()),
@@ -400,12 +406,38 @@ fn place_in(
         next: end,
         last_used: crate::host::moment(),
         book,
+        drained_once: false,
     });
     drop(slabs);
     if let Some(h) = gone {
         crate::host::reap_now(0, h);
     }
     Some((new_heap, at, placed))
+}
+
+/// Resolves residency priority for owned-copy memory slabs (`LARP_SLAB_HOLD_PRIORITY`,
+/// `V7-A7c`): strictly applies to `ID3D12Heap` memory slabs, **never** descriptor heaps.
+/// Defaults to `Elevated` when `residency::enabled()` (`> 12.5 GiB` VRAM) so active slabs
+/// stay ahead of cold streamed textures; `0`/`off`/`normal` disables.
+fn slab_hold_priority_for(raw: Option<&str>, residency_on: bool) -> Option<crate::residency::Priority> {
+    use crate::residency::Priority;
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no" | "none" | "normal") => None,
+        Some("low") => Some(Priority::Low),
+        Some("elevated" | "1" | "on" | "true" | "yes") => Some(Priority::Elevated),
+        Some("high" | "critical") => Some(Priority::Critical),
+        _ => residency_on.then_some(Priority::Elevated),
+    }
+}
+
+fn slab_hold_priority() -> Option<crate::residency::Priority> {
+    static PRIO: OnceLock<Option<crate::residency::Priority>> = OnceLock::new();
+    *PRIO.get_or_init(|| {
+        let raw = std::env::var("LARP_SLAB_HOLD_PRIORITY").ok();
+        let prio = slab_hold_priority_for(raw.as_deref(), crate::residency::enabled());
+        tracing::info!(?prio, "ownedslab: slab heap residency priority (LARP_SLAB_HOLD_PRIORITY)");
+        prio
+    })
 }
 
 fn make_sized_with(heap_sz: u64, label: &'static str, zeroed: bool) -> Option<ID3D12Heap> {
@@ -441,6 +473,9 @@ fn make_sized_with(heap_sz: u64, label: &'static str, zeroed: bool) -> Option<ID
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    if let Some(prio) = slab_hold_priority() {
+        crate::residency::set_heap(&host.device, &heap, prio);
+    }
     crate::host::name(&heap, || format!("{label} ({} MiB slab)", heap_sz >> 20));
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,
@@ -869,14 +904,27 @@ pub(crate) fn log_mode() {
     budget_gate_enabled();
 }
 
+/// Detaches the current slab once drained (`02-larpcity #633`): a drained slab
+/// that still fits at least one 64 KiB [`ALIGN`] placement gets one grace sweep
+/// before release, avoiding 1 s `CreateHeap` churn; an exhausted slab detaches
+/// on the first idle sweep.
+fn take_drained<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) -> Option<Now<H>> {
+    let mut locked = slabs.try_lock().ok()?;
+    let n = locked.now.as_mut()?;
+    if Arc::strong_count(&n.book) != 1 || !idle(n.last_used) {
+        n.drained_once = false;
+        return None;
+    }
+    if fit_in(n.next, ALIGN, n.book.heap_bytes).is_some() && !n.drained_once {
+        n.drained_once = true;
+        return None;
+    }
+    locked.now.take()
+}
+
 fn trim_idle<H: Send + 'static>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) {
-    let Ok(mut locked) = slabs.try_lock() else { return };
-    let gone = locked
-        .now
-        .take_if(|n| Arc::strong_count(&n.book) == 1 && idle(n.last_used));
-    drop(locked);
-    if let Some(h) = gone {
-        crate::host::reap_now(0, h);
+    if let Some(gone) = take_drained(slabs, idle) {
+        crate::host::reap_now(0, gone);
     }
 }
 
@@ -942,7 +990,7 @@ fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
 /// slabs (when `mark_zero_flush_wired()` + `LARP_COPY_SLAB_REUSE` are active), or falls
 /// back to the legacy bump slab [`place`].
 pub(crate) fn owned_buffer(size: u64) -> Option<(ID3D12Resource, Placed)> {
-    if !enabled() || size == 0 || size > LARGEST {
+    if !enabled() || size == 0 || size > LARGEST || crate::copyheaps::wants(size) {
         return None;
     }
     if reuse_enabled() {
@@ -1363,5 +1411,53 @@ mod tests {
         .unwrap();
         assert_eq!(bg_before, 0);
         assert_eq!(zeros_queued_on_thread(), before + 1);
+    }
+
+    #[test]
+    fn take_drained_retains_reusable_slab_one_sweep_and_detaches_exhausted() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> { counts: c, now: None });
+        // Reusable slab gets one grace sweep when idle, then detaches on the second.
+        let p = slabs.lock().unwrap().place(ALIGN, || Some(1)).placed.unwrap();
+        drop(p);
+        assert!(take_drained(&slabs, |_| true).is_none());
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        assert!(take_drained(&slabs, |_| true).is_some());
+        assert_eq!(c.kept.load(Relaxed), 0);
+        // Reusing a drained slab resets the grace flag.
+        let p = slabs.lock().unwrap().place(ALIGN, || Some(2)).placed.unwrap();
+        drop(p);
+        assert!(take_drained(&slabs, |_| true).is_none());
+        let p2 = slabs.lock().unwrap().place(ALIGN, || unreachable!()).placed.unwrap();
+        drop(p2);
+        assert!(take_drained(&slabs, |_| true).is_none());
+        assert!(take_drained(&slabs, |_| false).is_none());
+        assert!(take_drained(&slabs, |_| true).is_none());
+        assert!(take_drained(&slabs, |_| true).is_some());
+        // Exhausted slab detaches immediately on the first idle sweep.
+        let mut alive = Vec::new();
+        while slabs.lock().unwrap().now.as_ref().is_none_or(|n| fit(n.next, LARGEST).is_some()) {
+            alive.push(slabs.lock().unwrap().place(LARGEST, || Some(3)).placed.unwrap().2);
+        }
+        assert!(take_drained(&slabs, |_| true).is_none());
+        drop(alive);
+        assert!(take_drained(&slabs, |_| true).is_some());
+    }
+
+    #[test]
+    fn slab_hold_priority_and_64k_cbv_tail_alignment() {
+        use crate::residency::Priority;
+        assert_eq!(slab_hold_priority_for(None, true), Some(Priority::Elevated));
+        assert_eq!(slab_hold_priority_for(None, false), None);
+        assert_eq!(slab_hold_priority_for(Some("0"), true), None);
+        assert_eq!(slab_hold_priority_for(Some("normal"), true), None);
+        assert_eq!(slab_hold_priority_for(Some("low"), false), Some(Priority::Low));
+        assert_eq!(slab_hold_priority_for(Some("high"), false), Some(Priority::Critical));
+        assert_eq!(slab_hold_priority_for(Some("1"), false), Some(Priority::Elevated));
+        // BC ownedslab uses 64 KiB ALIGN slots only (no page-slot sub-allocation), so
+        // every slot leaves a full 64 KiB CBV window inside the heap (`85-vodka-slim fe6f2d4`).
+        let (at, end) = fit_in(0, 1, HEAP_SMALL).unwrap();
+        assert_eq!((at, end - at), (0, ALIGN));
+        assert!(end <= HEAP_SMALL);
     }
 }

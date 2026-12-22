@@ -108,9 +108,13 @@ pub(crate) fn rt_tile_kind() -> Kind {
 fn small_card_heap_16mb_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_SMALL_16MB")
+        let on = std::env::var("LARP_HEAP_SMALL_16MB")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("heaps: 16 MiB small-card heaps enabled (LARP_HEAP_SMALL_16MB=1)");
+        }
+        on
     })
 }
 
@@ -1240,11 +1244,13 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
 pub(crate) fn trim_idle(now: u64) {
     let mut to_retire: Vec<(usize, ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
     let card_over_target = crate::cardmem::over_target();
+    let urgent_trim = crate::cardmem::take_urgent_trim();
     let pc_limit = pc_spare_limit();
     for kind in 0..KINDS {
         let hs = heap_size_idx(kind);
         let card_pressure = is_card_idx(kind)
-            && (crate::cardmem::low_vram()
+            && (urgent_trim
+                || crate::cardmem::low_vram()
                 || card_over_target
                 || crate::cardmem::settling()
                 || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92));

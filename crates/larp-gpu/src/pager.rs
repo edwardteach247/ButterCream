@@ -1893,9 +1893,30 @@ const WARM_CAP_LOW: usize = 128 << 20;
 const WARM_CAP_CRITICAL: usize = 0;
 const WARM_HEADROOM_NORMAL: u64 = 6 << 30;
 const WARM_HEADROOM_LOW: u64 = 3 << 30;
+/// With `LARP_STREAM_KEEP_COMMIT` on, grow the warm pool past `WARM_CAP_NORMAL`
+/// (512 MiB) up to `WARM_CAP_KEEP` (2 GiB) by `1/4` of commit and physical RAM
+/// headroom past `KEEP_SPARE` (8 GiB), leaving `<= 16 GiB` / tight / critical
+/// hosts at their existing caps (`01-vodka a288e6c`, `W16C-6`).
+const KEEP_SPARE: u64 = 8 << 30;
+const KEEP_SHARE: u64 = 4;
+const WARM_CAP_KEEP: usize = 2 << 30;
 const WARM_HEADROOM_REFRESH: Duration = Duration::from_millis(250);
 const WARM_NONE: u32 = u32::MAX;
 const MAX_RECLAIM_RETRIES: usize = 2;
+
+fn keep_commit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_STREAM_KEEP_COMMIT").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(
+            on,
+            "streamed: keep warm pool committed up to 2 GiB on spare-RAM hosts (LARP_STREAM_KEEP_COMMIT)"
+        );
+        on
+    })
+}
 
 fn warm_cap_override() -> Option<usize> {
     static OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
@@ -1927,12 +1948,31 @@ fn warm_cap_for_headroom_with_pressure(
     commit: Option<(u64, u64)>,
     commit_level: crate::commit_pressure::CommitPressure,
 ) -> usize {
+    warm_cap_for(false, avail_phys, commit, commit_level)
+}
+
+fn warm_cap_for(
+    keep: bool,
+    avail_phys: Option<u64>,
+    commit: Option<(u64, u64)>,
+    commit_level: crate::commit_pressure::CommitPressure,
+) -> usize {
     let base = warm_cap_for_headroom(avail_phys, commit);
-    match commit_level {
+    let capped = match commit_level {
         crate::commit_pressure::CommitPressure::Critical => WARM_CAP_CRITICAL,
         crate::commit_pressure::CommitPressure::Tight => base.min(WARM_CAP_LOW),
         crate::commit_pressure::CommitPressure::Normal => base,
+    };
+    if !keep || capped < WARM_CAP_NORMAL {
+        return capped;
     }
+    let commit_headroom = commit.map(|(used, limit)| limit.saturating_sub(used));
+    let spare = match (avail_phys, commit_headroom) {
+        (Some(a), Some(c)) => a.min(c).saturating_sub(KEEP_SPARE),
+        _ => 0,
+    };
+    let grown = (capped as u64).saturating_add(spare / KEEP_SHARE).min(WARM_CAP_KEEP as u64);
+    (grown as usize) & !(PAGE - 1)
 }
 
 /// Refreshes both `WarmPool` cap and calm soft-decommit cooldown strictly OUTSIDE
@@ -1959,7 +1999,7 @@ fn refresh_headroom_policy() -> (usize, u64) {
     let commit = crate::host::system_commit();
     let commit_level = crate::commit_pressure::current();
     let memman_hint = crate::memman::budget_hint();
-    let cap = warm_cap_for_headroom_with_pressure(avail_phys, commit, commit_level);
+    let cap = warm_cap_for(keep_commit(), avail_phys, commit, commit_level);
     let cooldown = soft_decommit_cooldown_ms(total_phys, avail_phys, commit, commit_level, memman_hint);
     CACHED_CAP.store(cap, Relaxed);
     CACHED_SOFT_COOLDOWN_MS.store(cooldown, Relaxed);
@@ -4849,5 +4889,21 @@ mod tests {
             assert_eq!(st.counted, 0);
             st.drain_recycled();
         }
+    }
+
+    #[test]
+    fn keep_commit_scales_warm_pool_only_with_spare_phys_and_commit_headroom() {
+        use crate::commit_pressure::CommitPressure;
+        let g = 1u64 << 30;
+        // Kill-switch off preserves 512 MiB cap even on huge RAM hosts.
+        assert_eq!(warm_cap_for(false, Some(40 * g), Some((10 * g, 50 * g)), CommitPressure::Normal), WARM_CAP_NORMAL);
+        // Tight/critical or low headroom never grows.
+        assert_eq!(warm_cap_for(true, Some(40 * g), Some((10 * g, 50 * g)), CommitPressure::Tight), WARM_CAP_LOW);
+        assert_eq!(warm_cap_for(true, Some(40 * g), Some((10 * g, 50 * g)), CommitPressure::Critical), WARM_CAP_CRITICAL);
+        assert_eq!(warm_cap_for(true, Some(8 * g), Some((0, 40 * g)), CommitPressure::Normal), WARM_CAP_NORMAL);
+        // Spare 2 GiB (min(10, 40) - 8) adds 512 MiB -> 1 GiB; clamped to 2 GiB max.
+        assert_eq!(warm_cap_for(true, Some(10 * g), Some((0, 40 * g)), CommitPressure::Normal), 1 << 30);
+        assert_eq!(warm_cap_for(true, Some(80 * g), Some((0, 90 * g)), CommitPressure::Normal), WARM_CAP_KEEP);
+        assert_eq!(warm_cap_for(true, Some(10 * g + 5), Some((0, 40 * g)), CommitPressure::Normal) % PAGE, 0);
     }
 }
