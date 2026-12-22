@@ -1164,8 +1164,11 @@ impl Ended {
         // SAFETY: plain queries of live heaps.
         let bytes: u64 = heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum();
         let status = if self.left == 0 {
-            drop(heaps);
-            "freed"
+            // Retire past in-flight GPU submissions rather than dropping immediately on
+            // placement swap (`GH #40`: protects against any pending list referencing
+            // the replaced reservation heaps).
+            crate::host::retire(heaps);
+            "freed once in-flight lists land"
         } else if can_evict_replaced(evict_on(), self.left, self.live_tokens) {
             // Live zombie COM refs still hold these heaps, but zero layer
             // `PlacementToken`s remain; schedule GPU-retired `Evict()`.
@@ -2171,7 +2174,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: talign,
             Flags: (if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES })
-                | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+                | poolheap_not_zeroed_flag(),
         };
         let admission_res = crate::cardmem::admission::begin_unconditional(
             crate::hostmem::Place::Card,
@@ -2927,7 +2930,7 @@ pub(crate) mod shared_depth {
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: twin_align,
             Flags: (if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES })
-                | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+                | poolheap_not_zeroed_flag(),
         };
         let twin_res = crate::cardmem::admission::begin_unconditional(
             crate::hostmem::Place::Card,

@@ -2752,150 +2752,7 @@ impl HostPipeline {
             let ms = translation(stages[0].0, stages[0].2, fallback, lean.of(0), stages[0].3)?;
             if legacy_mesh {
                 let pixel_bytes = code_bytes(&code(1));
-                let res = if let Some((corner_t, vertices_per_group)) = legacy_corner {
-                    let vs_dxil = corner_t.dxil();
-                    if let MissingCapAction::Refuse(why) = missing_cap_action(caps, &vs_dxil, false) {
-                        Err(format!("corner VS lacks host cap: {why}"))
-                    } else if vs_dxil.is_empty() {
-                        Err("corner mesh artifact has empty VS DXIL".to_owned())
-                    } else if vertices_per_group == 0 || !vertices_per_group.is_multiple_of(3) {
-                        Err(format!(
-                            "corner mesh vertices_per_group ({vertices_per_group}) must be a positive multiple of 3"
-                        ))
-                    } else {
-                        let pso_name = g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
-                            super::blobs::name_root_places(
-                                "mesh corner",
-                                &root_blob,
-                                &sampler_places,
-                                &[&vs_dxil, pixel_bytes],
-                                state,
-                            )
-                        });
-                        if !warming || !super::blobs::has_blob_on_disk(&pso_name) {
-                            super::blobs::label(format!("{shaders:?} (legacy corner)"));
-                        }
-                        let desc = crate::legacy::mesh_corner::corner_graphics_desc(
-                            &crate::legacy::mesh_corner::CornerPsoDesc {
-                                root: &root,
-                                vs: &vs_dxil,
-                                ps: pixel_bytes,
-                                blend: host_blend(&g.blend, &g.targets),
-                                sample_mask,
-                                raster,
-                                depth: g.depth,
-                                targets: g.targets,
-                                depth_format: g.depth_format,
-                                samples: g.samples,
-                                flags,
-                            },
-                        );
-                        let made = if depth_bounds {
-                            graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &pso_name, cache)
-                        } else {
-                            super::blobs::pipeline_with_lib(
-                                &host.device,
-                                &pso_name,
-                                "graphics",
-                                cache,
-                                |lib, wname| unsafe { lib.LoadGraphicsPipeline(wname, &desc) },
-                                |cached| unsafe {
-                                    let mode = if cached.is_some() { "load" } else { "make" };
-                                    super::blobs::create_graphics_pso(
-                                        &host.device,
-                                        &*with_cached(&desc, cached, |d, c| d.CachedPSO = c),
-                                        mode,
-                                    )
-                                },
-                            )
-                        };
-                        made.map(|pso| {
-                            (
-                                pso,
-                                crate::legacy::MeshExec::CornerVs { vertices_per_group },
-                                None,
-                            )
-                        })
-                        .map_err(|e| format!("corner mesh graphics PSO refused: {e}"))
-                    }
-                } else {
-                    let ms_container = first.container.get(crate::memman::Kind::Container);
-                    let req = crate::legacy::MeshLowerRequest {
-                        ms_hash: &first.hash,
-                        ms_container: &ms_container,
-                        ps_hash: stages.get(1).map(|(ps, _, _, _)| ps.hash.as_str()),
-                        ps_dxil: (!pixel_bytes.is_empty()).then_some(pixel_bytes),
-                        bary_mode: crate::legacy::compat().bary_mode,
-                    };
-                    let orig_bindings = crate::legacy::BindingParity {
-                        user_data_dwords: ms.host.user_data_dwords(),
-                        static_sampler_count: ms.host.static_samplers.len(),
-                        root_cbvs: ms.host.root_cbvs.clone(),
-                        root_srvs: ms.host.root_srvs.clone(),
-                        root_uavs: ms.host.root_uavs.clone(),
-                    };
-                    crate::legacy::build_mesh_pipeline(
-                    &req,
-                    |artifact| {
-                        if let MissingCapAction::Refuse(why) = missing_cap_action(caps, &artifact.vs_dxil, false) {
-                            return Err(format!("corner VS lacks host cap: {why}"));
-                        }
-                        let pso_name = g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
-                            super::blobs::name_root_places(
-                                "mesh corner",
-                                &root_blob,
-                                &sampler_places,
-                                &[&artifact.vs_dxil, artifact.ps_dxil.as_deref().unwrap_or(&[])],
-                                state,
-                            )
-                        });
-                        if !warming || !super::blobs::has_blob_on_disk(&pso_name) {
-                            super::blobs::label(format!("{shaders:?} (legacy corner)"));
-                        }
-                        let (pso, vertices_per_group) =
-                            crate::legacy::mesh_corner::build_corner_mesh_pso(&orig_bindings, &artifact, |vs, ps| {
-                                let desc = crate::legacy::mesh_corner::corner_graphics_desc(
-                                    &crate::legacy::mesh_corner::CornerPsoDesc {
-                                        root: &root,
-                                        vs,
-                                        ps,
-                                        blend: host_blend(&g.blend, &g.targets),
-                                        sample_mask,
-                                        raster,
-                                        depth: g.depth,
-                                        targets: g.targets,
-                                        depth_format: g.depth_format,
-                                        samples: g.samples,
-                                        flags,
-                                    },
-                                );
-                                if depth_bounds {
-                                    graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &pso_name, cache)
-                                } else {
-                                    super::blobs::pipeline_with_lib(
-                                        &host.device,
-                                        &pso_name,
-                                        "graphics",
-                                        cache,
-                                        |lib, wname| unsafe { lib.LoadGraphicsPipeline(wname, &desc) },
-                                        |cached| unsafe {
-                                            let mode = if cached.is_some() { "load" } else { "make" };
-                                            super::blobs::create_graphics_pso(
-                                                &host.device,
-                                                &*with_cached(&desc, cached, |d, c| d.CachedPSO = c),
-                                                mode,
-                                            )
-                                        },
-                                    )
-                                }
-                            })?;
-                        Ok((
-                            pso,
-                            crate::legacy::MeshExec::CornerVs { vertices_per_group },
-                            None,
-                        ))
-                    },
-                    |expanded| {
+                let build_expanded = |expanded: crate::legacy::mesh_expand::ExpandedMeshArtifact| -> Result<_, String> {
                         use larp_shader::emit::legacy::{
                             LEGACY_MESH_SPACE, SLOT_MESH_META, SLOT_MESH_RECORDS, SLOT_MESH_SRV,
                         };
@@ -3096,8 +2953,15 @@ impl HostPipeline {
                                           layer_constants_cbv: Option<u32>|
                          -> Result<Stage, String> {
                             let stage_lean = lean.of(stage_idx);
-                            let translated = translation(shader, stage_quad, fallback, stage_lean, stage_unpacked)
-                                .ok_or("missing translated stage for legacy Tier-B pipeline")?;
+                            let translated = translation_inner(
+                                shader,
+                                false,
+                                stage_quad,
+                                fallback,
+                                stage_lean,
+                                stage_unpacked,
+                            )
+                            .ok_or("missing translated stage for legacy Tier-B pipeline")?;
                             let stage_fallback = fallback
                                 && !stage_quad
                                 && !stage_lean
@@ -3159,6 +3023,7 @@ impl HostPipeline {
                         let mut cs_sampler_keys: Vec<StaticSamplerKey> = Vec::new();
                         let mut cs_sampler_places = Vec::new();
                         let cs_b = &expanded.cs_bindings;
+                        let ms_stores = stages[0].0.translated().map_or(ms.stores, |t| t.stores);
                         let (cs_ud, cs_cbvs, cs_srvs, cs_uavs) = push_bindings(
                             &mut cs_params,
                             &mut cs_ranges,
@@ -3173,7 +3038,7 @@ impl HostPipeline {
                             &cs_b.root_uavs,
                             &cs_b.static_samplers,
                             cs_b.global_samplers_mask,
-                            ms.stores,
+                            ms_stores,
                             D3D12_SHADER_VISIBILITY_ALL,
                         )?;
                         let cs_records_param = cs_params.len() as u32;
@@ -3478,8 +3343,219 @@ impl HostPipeline {
                             crate::legacy::MeshExec::ExpandedCs(Arc::new(pipe)),
                             Some((vs_root, expanded_stages)),
                         ))
-                    },
-                )
+                };
+                let try_tier_b_after_corner = |hr: u32, corner_err: String| {
+                    let headroom =
+                        crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used));
+                    let device_ok = crate::host::removed_reason(&host.device).is_ok();
+                    if !corner_pso_error_allows_tier_b(
+                        hr,
+                        super::blobs::passed_over(),
+                        cached_only,
+                        device_ok,
+                        headroom,
+                    ) {
+                        return Err(corner_err);
+                    }
+                    let ms_container = first.container.get(crate::memman::Kind::Container);
+                    let req = crate::legacy::MeshLowerRequest {
+                        ms_hash: &first.hash,
+                        ms_container: &ms_container,
+                        ps_hash: stages.get(1).map(|(ps, _, _, _)| ps.hash.as_str()),
+                        ps_dxil: (!pixel_bytes.is_empty()).then_some(pixel_bytes),
+                        bary_mode: crate::legacy::compat().bary_mode,
+                    };
+                    tracing::warn!(
+                        hash = %first.hash,
+                        ps = ?stages.get(1).map(|(ps, _, _, _)| ps.hash.as_str()),
+                        hr = format_args!("{hr:#010x}"),
+                        reason = %corner_err,
+                        "MeshCorner graphics PSO refused by driver; falling back to Tier-B MeshExpand (GH #40/#41)"
+                    );
+                    let expanded = crate::legacy::lower_expanded_mesh(&req)
+                        .map_err(|e| format!("{corner_err}; Tier-B lowering failed: {e}"))?;
+                    build_expanded(expanded)
+                        .map_err(|e| format!("{corner_err}; Tier-B fallback failed: {e}"))
+                };
+                let res = if let Some((corner_t, vertices_per_group)) = legacy_corner {
+                    let vs_dxil = corner_t.dxil();
+                    if let MissingCapAction::Refuse(why) = missing_cap_action(caps, &vs_dxil, false) {
+                        Err(format!("corner VS lacks host cap: {why}"))
+                    } else if vs_dxil.is_empty() {
+                        Err("corner mesh artifact has empty VS DXIL".to_owned())
+                    } else if vertices_per_group == 0 || !vertices_per_group.is_multiple_of(3) {
+                        Err(format!(
+                            "corner mesh vertices_per_group ({vertices_per_group}) must be a positive multiple of 3"
+                        ))
+                    } else {
+                        let pso_name = g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
+                            super::blobs::name_root_places(
+                                "mesh corner",
+                                &root_blob,
+                                &sampler_places,
+                                &[&vs_dxil, pixel_bytes],
+                                state,
+                            )
+                        });
+                        if !warming || !super::blobs::has_blob_on_disk(&pso_name) {
+                            super::blobs::label(format!("{shaders:?} (legacy corner)"));
+                        }
+                        let desc = crate::legacy::mesh_corner::corner_graphics_desc(
+                            &crate::legacy::mesh_corner::CornerPsoDesc {
+                                root: &root,
+                                vs: &vs_dxil,
+                                ps: pixel_bytes,
+                                blend: host_blend(&g.blend, &g.targets),
+                                sample_mask,
+                                raster,
+                                depth: g.depth,
+                                targets: g.targets,
+                                depth_format: g.depth_format,
+                                samples: g.samples,
+                                flags,
+                            },
+                        );
+                        let made = if depth_bounds {
+                            graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &pso_name, cache)
+                        } else {
+                            super::blobs::pipeline_with_lib(
+                                &host.device,
+                                &pso_name,
+                                "graphics",
+                                cache,
+                                |lib, wname| unsafe { lib.LoadGraphicsPipeline(wname, &desc) },
+                                |cached| unsafe {
+                                    let mode = if cached.is_some() { "load" } else { "make" };
+                                    super::blobs::create_graphics_pso(
+                                        &host.device,
+                                        &*with_cached(&desc, cached, |d, c| d.CachedPSO = c),
+                                        mode,
+                                    )
+                                },
+                            )
+                        };
+                        match made {
+                            Ok(pso) => Ok((
+                                pso,
+                                crate::legacy::MeshExec::CornerVs { vertices_per_group },
+                                None,
+                            )),
+                            Err(e) => try_tier_b_after_corner(
+                                e.code().0 as u32,
+                                format!("corner mesh graphics PSO refused: {e}"),
+                            ),
+                        }
+                    }
+                } else {
+                    let ms_container = first.container.get(crate::memman::Kind::Container);
+                    let req = crate::legacy::MeshLowerRequest {
+                        ms_hash: &first.hash,
+                        ms_container: &ms_container,
+                        ps_hash: stages.get(1).map(|(ps, _, _, _)| ps.hash.as_str()),
+                        ps_dxil: (!pixel_bytes.is_empty()).then_some(pixel_bytes),
+                        bary_mode: crate::legacy::compat().bary_mode,
+                    };
+                    let orig_bindings = crate::legacy::BindingParity {
+                        user_data_dwords: ms.host.user_data_dwords(),
+                        static_sampler_count: ms.host.static_samplers.len(),
+                        root_cbvs: ms.host.root_cbvs.clone(),
+                        root_srvs: ms.host.root_srvs.clone(),
+                        root_uavs: ms.host.root_uavs.clone(),
+                    };
+                    let corner_hr = std::cell::Cell::new(None);
+                    let built = crate::legacy::build_mesh_pipeline(
+                        &req,
+                        |artifact| {
+                            if let MissingCapAction::Refuse(why) =
+                                missing_cap_action(caps, &artifact.vs_dxil, false)
+                            {
+                                return Err(format!("corner VS lacks host cap: {why}"));
+                            }
+                            let pso_name =
+                                g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
+                                    super::blobs::name_root_places(
+                                        "mesh corner",
+                                        &root_blob,
+                                        &sampler_places,
+                                        &[&artifact.vs_dxil, artifact.ps_dxil.as_deref().unwrap_or(&[])],
+                                        state,
+                                    )
+                                });
+                            if !warming || !super::blobs::has_blob_on_disk(&pso_name) {
+                                super::blobs::label(format!("{shaders:?} (legacy corner)"));
+                            }
+                            let (pso, vertices_per_group) =
+                                crate::legacy::mesh_corner::build_corner_mesh_pso(
+                                    &orig_bindings,
+                                    &artifact,
+                                    |vs, ps| {
+                                        let desc = crate::legacy::mesh_corner::corner_graphics_desc(
+                                            &crate::legacy::mesh_corner::CornerPsoDesc {
+                                                root: &root,
+                                                vs,
+                                                ps,
+                                                blend: host_blend(&g.blend, &g.targets),
+                                                sample_mask,
+                                                raster,
+                                                depth: g.depth,
+                                                targets: g.targets,
+                                                depth_format: g.depth_format,
+                                                samples: g.samples,
+                                                flags,
+                                            },
+                                        );
+                                        let made = if depth_bounds {
+                                            graphics_depth_bounds_pipeline(
+                                                &host.device,
+                                                &root,
+                                                &desc,
+                                                g.depth1(),
+                                                &pso_name,
+                                                cache,
+                                            )
+                                        } else {
+                                            super::blobs::pipeline_with_lib(
+                                                &host.device,
+                                                &pso_name,
+                                                "graphics",
+                                                cache,
+                                                |lib, wname| unsafe {
+                                                    lib.LoadGraphicsPipeline(wname, &desc)
+                                                },
+                                                |cached| unsafe {
+                                                    let mode = if cached.is_some() {
+                                                        "load"
+                                                    } else {
+                                                        "make"
+                                                    };
+                                                    super::blobs::create_graphics_pso(
+                                                        &host.device,
+                                                        &*with_cached(&desc, cached, |d, c| {
+                                                            d.CachedPSO = c
+                                                        }),
+                                                        mode,
+                                                    )
+                                                },
+                                            )
+                                        };
+                                        if let Err(ref e) = made {
+                                            corner_hr.set(Some(e.code().0 as u32));
+                                        }
+                                        made
+                                    },
+                                )?;
+                            Ok((
+                                pso,
+                                crate::legacy::MeshExec::CornerVs { vertices_per_group },
+                                None,
+                            ))
+                        },
+                        &build_expanded,
+                    );
+                    match (built, corner_hr.get()) {
+                        (Err(why), Some(hr)) => try_tier_b_after_corner(hr, why),
+                        (other, _) => other,
+                    }
                 };
                 let (pso, mesh_exec, expanded_override) = match res {
                     Ok(triple) => triple,
@@ -5012,6 +5088,29 @@ fn note_root_cost(params: &[D3D12_ROOT_PARAMETER1]) {
     }
 }
 
+/// Whether a Tier-A `MeshCorner` graphics PSO creation failure may fall back to
+/// Tier-B `ExpandedCs` (`GH #40`/`#41`: GTX 1080 driver `560.94` catches an internal
+/// `nvgpucomp64.dll+0xde3095` AV and returns `0x8007000E` on 35 shader pairs with
+/// ~9 GB commit free; `seh_guard.c` returns `E_FAIL`). Excludes device-removed codes
+/// and genuine low-commit OOM.
+fn corner_pso_error_allows_tier_b(
+    hr: u32,
+    passed_over: bool,
+    cached_only: bool,
+    device_ok: bool,
+    commit_headroom_bytes: Option<u64>,
+) -> bool {
+    const E_OUTOFMEMORY: u32 = 0x8007_000E;
+    const E_FAIL: u32 = 0x8000_4005;
+    const E_INVALIDARG: u32 = 0x8007_0057;
+    const MIN_COMMIT_HEADROOM: u64 = 512 << 20;
+    !passed_over
+        && !cached_only
+        && device_ok
+        && matches!(hr, E_OUTOFMEMORY | E_FAIL | E_INVALIDARG)
+        && commit_headroom_bytes.is_none_or(|free| free >= MIN_COMMIT_HEADROOM)
+}
+
 #[cfg(test)]
 mod graphics_state_tests {
     use super::*;
@@ -5732,5 +5831,65 @@ mod graphics_state_tests {
         ));
         assert_eq!(missing_cap_action(&full, &half_dxil, true), MissingCapAction::Proceed);
         assert_eq!(missing_cap_action(&pascal, &plain_dxil, true), MissingCapAction::Proceed);
+    }
+
+    #[test]
+    fn corner_pso_error_allows_tier_b_filters_device_loss_and_oom() {
+        const GB: u64 = 1 << 30;
+        const E_OUTOFMEMORY: u32 = 0x8007_000E;
+        const E_FAIL: u32 = 0x8000_4005;
+        const E_INVALIDARG: u32 = 0x8007_0057;
+        const DXGI_DEVICE_HUNG: u32 = 0x887A_0006;
+
+        assert!(super::corner_pso_error_allows_tier_b(
+            E_OUTOFMEMORY,
+            false,
+            false,
+            true,
+            Some(9 * GB),
+        ));
+        assert!(super::corner_pso_error_allows_tier_b(E_FAIL, false, false, true, None));
+        assert!(super::corner_pso_error_allows_tier_b(
+            E_INVALIDARG,
+            false,
+            false,
+            true,
+            Some(GB),
+        ));
+        assert!(!super::corner_pso_error_allows_tier_b(
+            DXGI_DEVICE_HUNG,
+            false,
+            false,
+            true,
+            Some(9 * GB),
+        ));
+        assert!(!super::corner_pso_error_allows_tier_b(
+            E_OUTOFMEMORY,
+            true,
+            false,
+            true,
+            Some(9 * GB),
+        ));
+        assert!(!super::corner_pso_error_allows_tier_b(
+            E_OUTOFMEMORY,
+            false,
+            true,
+            true,
+            Some(9 * GB),
+        ));
+        assert!(!super::corner_pso_error_allows_tier_b(
+            E_OUTOFMEMORY,
+            false,
+            false,
+            false,
+            Some(9 * GB),
+        ));
+        assert!(!super::corner_pso_error_allows_tier_b(
+            E_OUTOFMEMORY,
+            false,
+            false,
+            true,
+            Some(128 << 20),
+        ));
     }
 }

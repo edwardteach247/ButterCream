@@ -317,6 +317,33 @@ pub fn status_summary() -> String {
     status_summary_of(&compat())
 }
 
+/// Lowers a mesh shader container to Tier-B (`ExpandedCs`) compute-expansion artifacts.
+pub(crate) fn lower_expanded_mesh(
+    req: &MeshLowerRequest<'_>,
+) -> Result<mesh_expand::ExpandedMeshArtifact, String> {
+    let expanded = larp_shader::emit::legacy::translate_expanded_mesh(req.ms_container, req.ps_dxil)
+        .map_err(|e| format!("translate_expanded_mesh failed: {e}"))?;
+    let cs_bindings = mesh_expand::ExpandedCsBindings {
+        user_data_dwords: expanded.compute.user_data_dwords(),
+        user_data_reg: expanded.compute.user_data_reg,
+        root_cbvs: expanded.compute.root_cbvs,
+        root_srvs: expanded.compute.root_srvs,
+        root_uavs: expanded.compute.root_uavs,
+        static_samplers: expanded.compute.static_samplers,
+        global_samplers_mask: expanded.compute.global_samplers_mask,
+    };
+    Ok(mesh_expand::ExpandedMeshArtifact {
+        cs_dxil: expanded.compute.dxil,
+        vs_dxil: expanded.vertex.dxil,
+        ps_dxil: req.ps_dxil.map(|b| b.to_vec()),
+        cs_bindings,
+        max_vertices: expanded.layout.max_vertices,
+        max_primitives: expanded.layout.max_primitives,
+        threads_per_group: 128,
+        record_bytes_per_group: expanded.layout.record_bytes(),
+    })
+}
+
 /// Default lowering adapter backed directly by `larp_shader::emit::legacy`.
 pub(crate) fn lower_mesh_with_shader_crate(req: &MeshLowerRequest<'_>) -> Result<LoweredMesh, String> {
     if larp_shader::emit::legacy::is_corner_eligible_container(req.ms_container) {
@@ -352,27 +379,7 @@ pub(crate) fn lower_mesh_with_shader_crate(req: &MeshLowerRequest<'_>) -> Result
             }
         }
     }
-    let expanded = larp_shader::emit::legacy::translate_expanded_mesh(req.ms_container, req.ps_dxil)
-        .map_err(|e| format!("translate_expanded_mesh failed: {e}"))?;
-    let cs_bindings = mesh_expand::ExpandedCsBindings {
-        user_data_dwords: expanded.compute.user_data_dwords(),
-        user_data_reg: expanded.compute.user_data_reg,
-        root_cbvs: expanded.compute.root_cbvs,
-        root_srvs: expanded.compute.root_srvs,
-        root_uavs: expanded.compute.root_uavs,
-        static_samplers: expanded.compute.static_samplers,
-        global_samplers_mask: expanded.compute.global_samplers_mask,
-    };
-    Ok(LoweredMesh::Expanded(mesh_expand::ExpandedMeshArtifact {
-        cs_dxil: expanded.compute.dxil,
-        vs_dxil: expanded.vertex.dxil,
-        ps_dxil: req.ps_dxil.map(|b| b.to_vec()),
-        cs_bindings,
-        max_vertices: expanded.layout.max_vertices,
-        max_primitives: expanded.layout.max_primitives,
-        threads_per_group: 128,
-        record_bytes_per_group: expanded.layout.record_bytes(),
-    }))
+    Ok(LoweredMesh::Expanded(lower_expanded_mesh(req)?))
 }
 
 /// Builds a lowered Tier-A (`CornerVs`) or Tier-B (`ExpandedCs`) mesh pipeline through
