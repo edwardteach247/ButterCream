@@ -199,6 +199,10 @@ static GFX_STEP_REASON_SPARSE: AtomicU64 = AtomicU64::new(0);
 static GFX_STEP_REASON_RT_WRITE: AtomicU64 = AtomicU64::new(0);
 static GFX_STEP_REASON_BUF_WRITE: AtomicU64 = AtomicU64::new(0);
 static GFX_STEP_REASON_NON_STREAM: AtomicU64 = AtomicU64::new(0);
+static GFX_STEP_VA_DECOUPLED: AtomicU64 = AtomicU64::new(0);
+static GFX_STEP_VA_OVERLAP: AtomicU64 = AtomicU64::new(0);
+static GFX_STEP_VA_UNKNOWN: AtomicU64 = AtomicU64::new(0);
+static GFX_STEP_VA_EXCLUDED_PREBATCH: AtomicU64 = AtomicU64::new(0);
 static WAIT_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
 static WAIT_LOG_START: OnceLock<std::time::Instant> = OnceLock::new();
 
@@ -232,8 +236,153 @@ fn maybe_log_wait_stats() {
         gfx_step_reason_rt_write = GFX_STEP_REASON_RT_WRITE.load(Ordering::Relaxed),
         gfx_step_reason_buf_write = GFX_STEP_REASON_BUF_WRITE.load(Ordering::Relaxed),
         gfx_step_reason_non_stream = GFX_STEP_REASON_NON_STREAM.load(Ordering::Relaxed),
+        va_decoupled = GFX_STEP_VA_DECOUPLED.load(Ordering::Relaxed),
+        va_overlap = GFX_STEP_VA_OVERLAP.load(Ordering::Relaxed),
+        va_unknown = GFX_STEP_VA_UNKNOWN.load(Ordering::Relaxed),
+        va_excluded_prebatch = GFX_STEP_VA_EXCLUDED_PREBATCH.load(Ordering::Relaxed),
         "rt::buildq wait-source attribution (Stage 0)"
     );
+}
+
+/// Sorted, coalesced half-open `[va_start, va_end)` GPU VA ranges written by a
+/// `GRAPHICS` command-list slice (excluding disjoint `PreBatch` descriptor/texture
+/// uploads), intersected against `Pending` BLAS input/scratch/dest VA ranges when
+/// `LARP_RT_DECOUPLE_GFX_STEP=1`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SliceWriteRanges {
+    ranges: Vec<(u64, u64)>,
+    unknown: bool,
+    excluded_prebatch: u64,
+}
+
+/// Outcome of intersecting a `GRAPHICS` slice's [`SliceWriteRanges`] against a
+/// `Pending` compute build's input/scratch/dest VA ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VaOverlapResult {
+    /// Proven disjoint: safe to decouple `GRAPHICS` wait back to `base_safe`.
+    Disjoint,
+    /// At least one written byte overlaps `Pending`'s input/scratch/dest VAs.
+    Overlapping,
+    /// Fail-closed: slice write VA unknown, `Pending` VA unknown, or `Pending` unpopulated.
+    Conservative,
+}
+
+#[inline]
+fn ranges_intersect_sorted(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (as_, ae) = a[i];
+        let (bs, be) = b[j];
+        if ae <= bs {
+            i += 1;
+        } else if be <= as_ {
+            j += 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+impl SliceWriteRanges {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[allow(dead_code)] // Consumed by coordinator `host.rs` `SliceWriteRanges` hook.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.ranges.clear();
+        self.unknown = false;
+        self.excluded_prebatch = 0;
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ranges.is_empty() && !self.unknown
+    }
+
+    #[inline]
+    pub(crate) fn is_unknown(&self) -> bool {
+        self.unknown
+    }
+
+    #[inline]
+    pub(crate) fn mark_unknown(&mut self) {
+        self.unknown = true;
+    }
+
+    /// Adds a half-open `[va_start, va_end)` buffer/UAV/copy write range.
+    /// Zero or inverted ranges fail closed via [`Self::mark_unknown`].
+    #[inline]
+    pub(crate) fn add_write(&mut self, va_start: u64, va_end: u64) {
+        if va_start == 0 || va_end <= va_start {
+            self.unknown = true;
+            return;
+        }
+        sb_insert_sorted(&mut self.ranges, va_start, va_end);
+    }
+
+    /// Adds `[va_start, va_start + len)` failing closed on zero VA, zero len, or overflow.
+    #[inline]
+    pub(crate) fn add_write_len(&mut self, va_start: u64, len: u64) {
+        if va_start == 0 || len == 0 {
+            self.unknown = true;
+            return;
+        }
+        match va_start.checked_add(len) {
+            Some(end) => sb_insert_sorted(&mut self.ranges, va_start, end),
+            None => self.unknown = true,
+        }
+    }
+
+    /// Notes a disjoint `PreBatch` descriptor/texture upload explicitly excluded
+    /// from buffer/UAV overlap checks.
+    #[inline]
+    pub(crate) fn note_excluded_prebatch(&mut self) {
+        self.excluded_prebatch = self.excluded_prebatch.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn excluded_prebatch(&self) -> u64 {
+        self.excluded_prebatch
+    }
+
+    #[allow(dead_code)] // Consumed by coordinator `host.rs` `SliceWriteRanges` hook.
+    pub(crate) fn merge_from(&mut self, other: &Self) {
+        if other.unknown {
+            self.unknown = true;
+        }
+        self.excluded_prebatch = self.excluded_prebatch.saturating_add(other.excluded_prebatch);
+        for &(s, e) in &other.ranges {
+            sb_insert_sorted(&mut self.ranges, s, e);
+        }
+    }
+
+    #[allow(dead_code)] // Consumed by coordinator `host.rs` `SliceWriteRanges` hook.
+    #[inline]
+    pub(crate) fn ranges(&self) -> &[(u64, u64)] {
+        &self.ranges
+    }
+
+    /// Intersects this slice's sorted write ranges against `pending`'s sorted
+    /// BLAS input/scratch/dest VA ranges, failing closed whenever either side is
+    /// unknown or `pending` has no recorded ranges.
+    #[inline]
+    pub(crate) fn intersect_pending(&self, pending: &SliceWriteRanges) -> VaOverlapResult {
+        if self.unknown || pending.unknown || pending.ranges.is_empty() {
+            return VaOverlapResult::Conservative;
+        }
+        if self.ranges.is_empty() {
+            return VaOverlapResult::Disjoint;
+        }
+        if ranges_intersect_sorted(&self.ranges, &pending.ranges) {
+            VaOverlapResult::Overlapping
+        } else {
+            VaOverlapResult::Disjoint
+        }
+    }
 }
 
 /// Bitflags describing the writes/reads performed by a host command list slice
@@ -323,6 +472,61 @@ pub(crate) fn classify_gfx_step_slice(
         return (non_stream_safe, base_safe, GfxStepReason::DecoupledIfPureStream);
     }
     (base_safe, base_safe, GfxStepReason::Decoupled)
+}
+
+/// Classifies a `GRAPHICS` slice executed right before an `rt::buildq` launch boundary,
+/// allowing `GFX_STEP_BUF_WRITE` slices with known non-unknown [`SliceWriteRanges`] to
+/// proceed to per-VA intersection inside `launch_ready` once `Pending`'s VA set is finalized.
+#[inline]
+pub(crate) fn classify_gfx_step_slice_with_ranges(
+    decouple_enabled: bool,
+    queue: usize,
+    targeted: bool,
+    sparse_bumped: bool,
+    had_pre_wait: bool,
+    slice_flags: u8,
+    slice_writes: Option<&SliceWriteRanges>,
+    last_rt_write_fence: u64,
+    last_rt_read_fence: u64,
+    last_buf_write_fence: u64,
+    last_copy_upload_fence: u64,
+    raw_mark: u64,
+) -> (u64, u64, GfxStepReason) {
+    let base = classify_gfx_step_slice(
+        decouple_enabled,
+        queue,
+        targeted,
+        sparse_bumped,
+        had_pre_wait,
+        slice_flags,
+        last_rt_write_fence,
+        last_rt_read_fence,
+        last_buf_write_fence,
+        last_copy_upload_fence,
+        raw_mark,
+    );
+    if base.2 != GfxStepReason::BufWrite {
+        return base;
+    }
+    if (slice_flags & GFX_STEP_UNKNOWN) != 0 {
+        return base;
+    }
+    let Some(sw) = slice_writes else {
+        return base;
+    };
+    if sw.is_unknown() {
+        return base;
+    }
+    let base_safe = last_rt_write_fence
+        .max(last_copy_upload_fence)
+        .min(raw_mark);
+    if sw.is_empty() && (slice_flags & GFX_STEP_RT_READ) == 0 {
+        return (base_safe, base_safe, GfxStepReason::Decoupled);
+    }
+    // Defer exact `(slice_writes ∩ pending.va_ranges)` check to `launch_ready`,
+    // keeping `raw_mark` as fallback whenever `Pending` overlaps or is unknown.
+    let _ = last_buf_write_fence;
+    (raw_mark, base_safe, GfxStepReason::BufWrite)
 }
 
 /// Source metadata passed from `Host::send_groups_rt` into `rt::buildq::boundary`
@@ -1026,6 +1230,9 @@ pub(crate) struct Pending {
     /// Conservative sticky flag set when a `movable()` batch containing any `job.top`
     /// (TLAS) build may have been appended to this `Pending`.
     may_write_tlas: AtomicBool,
+    /// Sorted coalesced BLAS/TLAS input, scratch, and destination GPU VA ranges
+    /// recorded on this `Pending` for per-VA `LARP_RT_DECOUPLE_GFX_STEP` checks.
+    va_ranges: Mutex<SliceWriteRanges>,
     /// Cross-call RT BLAS super-batch slab & disjointness tracker (`PEG-9`).
     super_batch: Mutex<SuperBatchAccumulator>,
 }
@@ -1092,6 +1299,7 @@ impl Pending {
             writes_frame_blas: AtomicBool::new(false),
             writes_stream_blas: AtomicBool::new(false),
             may_write_tlas: AtomicBool::new(false),
+            va_ranges: Mutex::new(SliceWriteRanges::default()),
             super_batch: Mutex::new(SuperBatchAccumulator::default()),
         })
     }
@@ -1126,6 +1334,18 @@ pub(super) fn note_writes(p: &Pending, is_frame_blas: bool, is_stream_blas: bool
     }
     if writes_positions && !p.writes_positions.load(Ordering::Relaxed) {
         p.writes_positions.store(true, Ordering::Release);
+    }
+}
+
+/// Records BLAS/TLAS input, scratch, and destination GPU VA ranges onto `p`
+/// (fail-closed: `unknown=true` forces conservative waits in `launch_ready`).
+pub(super) fn note_va_ranges(p: &Pending, ranges: &[(u64, u64)], unknown: bool) {
+    let mut vr = p.va_ranges.lock().unwrap_or_else(|e| e.into_inner());
+    if unknown {
+        vr.mark_unknown();
+    }
+    for &(s, e) in ranges {
+        vr.add_write(s, e);
     }
 }
 
@@ -1328,6 +1548,7 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
         writes_frame_blas: AtomicBool::new(false),
         writes_stream_blas: AtomicBool::new(false),
         may_write_tlas: AtomicBool::new(may_top),
+        va_ranges: Mutex::new(SliceWriteRanges::default()),
         super_batch: Mutex::new(SuperBatchAccumulator::default()),
     });
     after.rt_launch_before(p.clone());
@@ -1421,6 +1642,7 @@ struct DeferredLaunch {
     fences: [ID3D12Fence; 2],
     wait_vals: [u64; 2],
     wait_meta: LaunchWaitMeta,
+    slice_writes: Option<Arc<SliceWriteRanges>>,
     rt_tiles: Option<(ID3D12Fence, u64)>,
 }
 
@@ -1534,7 +1756,16 @@ static DEFERRED: DeferredQueue<DeferredLaunch> = DeferredQueue::new();
 #[inline]
 fn run_deferred_item(q: &Queue, item: DeferredLaunch) {
     let rt_tiles = item.rt_tiles.as_ref().map(|(f, v)| (f, *v));
-    launch_ready(q, &item.pending, &item.fences, item.wait_vals, item.wait_meta, rt_tiles, true);
+    launch_ready(
+        q,
+        &item.pending,
+        &item.fences,
+        item.wait_vals,
+        item.wait_meta,
+        item.slice_writes.as_deref(),
+        rt_tiles,
+        true,
+    );
 }
 
 #[cold]
@@ -1624,6 +1855,33 @@ pub(crate) fn boundary(
     rt_tiles: Option<(&ID3D12Fence, u64)>,
     b: &Boundary,
 ) {
+    boundary_with_writes(
+        queue_idx,
+        queue,
+        fences,
+        mark,
+        other_rt_touch,
+        wait_meta,
+        None,
+        rt_tiles,
+        b,
+    );
+}
+
+/// Variant of [`boundary`] accepting per-slice [`SliceWriteRanges`] for per-VA
+/// `LARP_RT_DECOUPLE_GFX_STEP` overlap checking against `Pending` BLAS VAs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn boundary_with_writes(
+    queue_idx: usize,
+    queue: &ID3D12CommandQueue,
+    fences: &[ID3D12Fence; 2],
+    mark: Option<u64>,
+    other_rt_touch: u64,
+    wait_meta: LaunchWaitMeta,
+    slice_writes: Option<&Arc<SliceWriteRanges>>,
+    rt_tiles: Option<(&ID3D12Fence, u64)>,
+    b: &Boundary,
+) {
     let Some(q) = self::queue() else {
         if !b.launches.is_empty() {
             guard(WRONG_QUEUE);
@@ -1643,9 +1901,9 @@ pub(crate) fn boundary(
     let wait_vals = compute_launch_wait_vals(slot, mark, other_rt_touch);
     for p in &b.launches {
         if can_defer {
-            launch_or_defer(q, p, fences, wait_vals, wait_meta, rt_tiles);
+            launch_or_defer(q, p, fences, wait_vals, wait_meta, slice_writes, rt_tiles);
         } else {
-            launch(q, p, fences, wait_vals, wait_meta, rt_tiles);
+            launch(q, p, fences, wait_vals, wait_meta, slice_writes, rt_tiles);
         }
     }
     if b.wait {
@@ -1691,6 +1949,7 @@ fn launch_or_defer(
     fences: &[ID3D12Fence; 2],
     wait_vals: [u64; 2],
     wait_meta: LaunchWaitMeta,
+    slice_writes: Option<&Arc<SliceWriteRanges>>,
     rt_tiles: Option<(&ID3D12Fence, u64)>,
 ) {
     if p.claimed.swap(true, Ordering::AcqRel) {
@@ -1701,7 +1960,16 @@ fn launch_or_defer(
         if rec_seq > 0 {
             super::note_wait_rec_fast();
         }
-        launch_ready(q, p, fences, wait_vals, wait_meta, rt_tiles, false);
+        launch_ready(
+            q,
+            p,
+            fences,
+            wait_vals,
+            wait_meta,
+            slice_writes.map(Arc::as_ref),
+            rt_tiles,
+            false,
+        );
         return;
     }
     let item = DeferredLaunch {
@@ -1710,6 +1978,7 @@ fn launch_or_defer(
         fences: fences.clone(),
         wait_vals,
         wait_meta,
+        slice_writes: slice_writes.map(Arc::clone),
         rt_tiles: rt_tiles.map(|(f, v)| (f.clone(), v)),
     };
     let front_seq = DEFERRED.push_and_peek_front_seq(item, |i| i.rec_seq);
@@ -1724,6 +1993,7 @@ fn launch(
     fences: &[ID3D12Fence; 2],
     wait_vals: [u64; 2],
     wait_meta: LaunchWaitMeta,
+    slice_writes: Option<&Arc<SliceWriteRanges>>,
     rt_tiles: Option<(&ID3D12Fence, u64)>,
 ) {
     if p.claimed.swap(true, Ordering::AcqRel) {
@@ -1733,15 +2003,95 @@ fn launch(
     if rec_seq > 0 {
         super::wait_async_record(rec_seq);
     }
-    launch_ready(q, p, fences, wait_vals, wait_meta, rt_tiles, false);
+    launch_ready(
+        q,
+        p,
+        fences,
+        wait_vals,
+        wait_meta,
+        slice_writes.map(Arc::as_ref),
+        rt_tiles,
+        false,
+    );
 }
 
+#[inline]
+fn resolve_src_wait_with_va(
+    src: usize,
+    raw_target: u64,
+    meta: LaunchWaitMeta,
+    decouple_enabled: bool,
+    pure_stream_only: bool,
+    slice_writes: Option<&SliceWriteRanges>,
+    pending_vas: &SliceWriteRanges,
+) -> ResolvedSrcWait {
+    let launch_slot = meta.launch_queue.min(1);
+    if decouple_enabled
+        && src == launch_slot
+        && launch_slot == crate::queues::GRAPHICS
+        && !meta.sparse_bumped
+        && meta.gfx_step_reason == GfxStepReason::BufWrite
+    {
+        if let Some(sw) = slice_writes {
+            let excl = sw.excluded_prebatch();
+            if excl != 0 {
+                GFX_STEP_VA_EXCLUDED_PREBATCH.fetch_add(excl, Ordering::Relaxed);
+            }
+            match sw.intersect_pending(pending_vas) {
+                VaOverlapResult::Disjoint => {
+                    let t = raw_target.min(meta.gfx_step_decoupled_stream_target);
+                    if t < raw_target {
+                        GFX_STEP_VA_DECOUPLED.fetch_add(1, Ordering::Relaxed);
+                        return ResolvedSrcWait {
+                            target: t,
+                            source: WaitSource::GfxStep,
+                            downgraded_to_write: false,
+                            kept_conservative: false,
+                            gfx_step_outcome: Some(GfxStepOutcome::Decoupled),
+                        };
+                    }
+                    return ResolvedSrcWait {
+                        target: raw_target,
+                        source: WaitSource::GfxStep,
+                        downgraded_to_write: false,
+                        kept_conservative: false,
+                        gfx_step_outcome: Some(GfxStepOutcome::Kept(GfxStepReason::Conservative)),
+                    };
+                }
+                VaOverlapResult::Overlapping => {
+                    GFX_STEP_VA_OVERLAP.fetch_add(1, Ordering::Relaxed);
+                    return ResolvedSrcWait {
+                        target: raw_target,
+                        source: WaitSource::GfxStep,
+                        downgraded_to_write: false,
+                        kept_conservative: false,
+                        gfx_step_outcome: Some(GfxStepOutcome::Kept(GfxStepReason::BufWrite)),
+                    };
+                }
+                VaOverlapResult::Conservative => {
+                    GFX_STEP_VA_UNKNOWN.fetch_add(1, Ordering::Relaxed);
+                    return ResolvedSrcWait {
+                        target: raw_target,
+                        source: WaitSource::GfxStep,
+                        downgraded_to_write: false,
+                        kept_conservative: false,
+                        gfx_step_outcome: Some(GfxStepOutcome::Kept(GfxStepReason::BufWrite)),
+                    };
+                }
+            }
+        }
+    }
+    resolve_src_wait(src, raw_target, meta, decouple_enabled, pure_stream_only)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn launch_ready(
     q: &Queue,
     p: &Pending,
     fences: &[ID3D12Fence; 2],
     wait_vals: [u64; 2],
     wait_meta: LaunchWaitMeta,
+    slice_writes: Option<&SliceWriteRanges>,
     rt_tiles: Option<(&ID3D12Fence, u64)>,
     was_deferred: bool,
 ) {
@@ -1763,6 +2113,13 @@ fn launch_ready(
     list.close();
     let decouple_on = decouple_gfx_step_enabled();
     let pure_stream_only = p.is_pure_stream_only();
+    let pending_vas_guard = if decouple_on && slice_writes.is_some() {
+        Some(p.va_ranges.lock().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        None
+    };
+    let empty_vas = SliceWriteRanges::default();
+    let pending_vas = pending_vas_guard.as_deref().unwrap_or(&empty_vas);
     let mut value = q.value.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: closed compute list; `wait_vals` and `rt_tiles` were signalled ahead of this call.
     let mut sending = crate::cardzones::Sending::default();
@@ -1778,7 +2135,15 @@ fn launch_ready(
                     q.waited_src[src].fetch_max(raw_target, Ordering::AcqRel);
                     continue;
                 }
-                let resolved = resolve_src_wait(src, raw_target, wait_meta, decouple_on, pure_stream_only);
+                let resolved = resolve_src_wait_with_va(
+                    src,
+                    raw_target,
+                    wait_meta,
+                    decouple_on,
+                    pure_stream_only,
+                    slice_writes,
+                    pending_vas,
+                );
                 if let Some(outcome) = resolved.gfx_step_outcome {
                     record_gfx_step_outcome(outcome);
                 }
@@ -1924,7 +2289,7 @@ pub(crate) fn sync_sent(
     };
     for (_, b) in boundaries {
         for p in &b.launches {
-            launch(q, p, &fences, [value, 0], sync_meta, rt_tiles);
+            launch(q, p, &fences, [value, 0], sync_meta, None, rt_tiles);
         }
         if b.wait {
             guard(TRACE_EARLY);
@@ -1948,6 +2313,114 @@ mod tests {
         assert!(!parse_targeted_fences(Some("off")));
         assert!(!parse_targeted_fences(Some("FALSE")));
         assert!(!parse_targeted_fences(Some(" no ")));
+    }
+
+    #[test]
+    fn b2_e4_slice_write_ranges_decouple_disjoint_and_keep_overlap_conservative() {
+        let mut pending = SliceWriteRanges::new();
+        pending.add_write_len(0x10_0000, 0x2000);
+        pending.add_write_len(0x30_0000, 0x1000);
+
+        // Disjoint slice with excluded PreBatch descriptor/texture upload decouples.
+        let mut disjoint = SliceWriteRanges::new();
+        disjoint.add_write_len(0x20_0000, 0x1000);
+        disjoint.note_excluded_prebatch();
+        assert_eq!(disjoint.intersect_pending(&pending), VaOverlapResult::Disjoint);
+        assert_eq!(disjoint.excluded_prebatch(), 1);
+
+        let (t, ts, reason) = classify_gfx_step_slice_with_ranges(
+            true,
+            crate::queues::GRAPHICS,
+            true,
+            false,
+            false,
+            GFX_STEP_BUF_WRITE,
+            Some(&disjoint),
+            10,
+            12,
+            15,
+            8,
+            20,
+        );
+        assert_eq!(reason, GfxStepReason::BufWrite);
+        assert_eq!(t, 20);
+        assert_eq!(ts, 10);
+
+        let meta = LaunchWaitMeta {
+            launch_queue: crate::queues::GRAPHICS,
+            gfx_step_decoupled_target: t,
+            gfx_step_decoupled_stream_target: ts,
+            gfx_step_reason: reason,
+            ..Default::default()
+        };
+        let r_disjoint = resolve_src_wait_with_va(
+            crate::queues::GRAPHICS,
+            20,
+            meta,
+            true,
+            false,
+            Some(&disjoint),
+            &pending,
+        );
+        assert_eq!(r_disjoint.target, 10);
+        assert_eq!(r_disjoint.gfx_step_outcome, Some(GfxStepOutcome::Decoupled));
+
+        // Overlapping slice stays conservatively ordered at raw_mark=20.
+        let mut overlap = SliceWriteRanges::new();
+        overlap.add_write_len(0x10_1F00, 0x400);
+        assert_eq!(overlap.intersect_pending(&pending), VaOverlapResult::Overlapping);
+        let r_overlap = resolve_src_wait_with_va(
+            crate::queues::GRAPHICS,
+            20,
+            meta,
+            true,
+            false,
+            Some(&overlap),
+            &pending,
+        );
+        assert_eq!(r_overlap.target, 20);
+        assert_eq!(
+            r_overlap.gfx_step_outcome,
+            Some(GfxStepOutcome::Kept(GfxStepReason::BufWrite))
+        );
+
+        // sparse_bumped and unknown/empty pending always fail closed.
+        let meta_sparse = LaunchWaitMeta { sparse_bumped: true, ..meta };
+        let r_sparse = resolve_src_wait_with_va(
+            crate::queues::GRAPHICS,
+            20,
+            meta_sparse,
+            true,
+            false,
+            Some(&disjoint),
+            &pending,
+        );
+        assert_eq!(r_sparse.target, 20);
+        assert_eq!(
+            r_sparse.gfx_step_outcome,
+            Some(GfxStepOutcome::Kept(GfxStepReason::Sparse))
+        );
+
+        let empty_pending = SliceWriteRanges::new();
+        assert_eq!(disjoint.intersect_pending(&empty_pending), VaOverlapResult::Conservative);
+        let mut unknown_slice = disjoint.clone();
+        unknown_slice.mark_unknown();
+        assert_eq!(unknown_slice.intersect_pending(&pending), VaOverlapResult::Conservative);
+        let (_, _, unk_reason) = classify_gfx_step_slice_with_ranges(
+            true,
+            crate::queues::GRAPHICS,
+            true,
+            false,
+            true, // had_pre_wait
+            GFX_STEP_BUF_WRITE,
+            Some(&disjoint),
+            10,
+            12,
+            15,
+            8,
+            20,
+        );
+        assert_eq!(unk_reason, GfxStepReason::Sparse);
     }
 
     #[test]
