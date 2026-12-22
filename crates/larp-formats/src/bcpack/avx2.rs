@@ -1656,7 +1656,14 @@ fn bc7_index_fields_swar(ix: u64, b: u32, anchors: u16) -> u64 {
         let p = 15 - left.leading_zeros();
         left &= !(1 << p);
         let top = p * b + b - 1;
-        v = (v & ((1u64 << top) - 1)) | ((v >> (top + 1)) << top);
+        // The highest anchor can sit at bit 63 (e.g., mode 6 with `b == 4`,
+        // `p == 15`): there are no bits above it to shift down, and `v >> 64`
+        // panics in debug builds / wraps in release. Just drop bit 63.
+        if top == 63 {
+            v &= (1u64 << 63) - 1;
+        } else {
+            v = (v & ((1u64 << top) - 1)) | ((v >> (top + 1)) << top);
+        }
     }
     v
 }
@@ -1733,6 +1740,22 @@ pub(super) fn bc7_swar_pack(v: &Bc7SwarResolved, out: &mut [u8]) {
 mod tests {
     use super::*;
     use crate::bcpack::{decode, synth};
+
+    #[test]
+    fn index_fields_swar_drops_top_anchor_at_bit_63() {
+        // Nibble 15 = 0xA (bits 60..64), nibble 0 = 0x5, anchors at 15 and 0.
+        assert_eq!(
+            bc7_index_fields_swar(0xA000_0000_0000_0005, 4, 1 | (1 << 15)),
+            0x1000_0000_0000_0005
+        );
+        // Anchor only at 15: clear bit 63 without shifting.
+        assert_eq!(
+            bc7_index_fields_swar(0xF000_0000_0000_0005, 4, 1 << 15),
+            0x7000_0000_0000_0005
+        );
+        // Anchor only at 0: low field drops its top bit, rest shifts down 1.
+        assert_eq!(bc7_index_fields_swar(0x0000_0000_0000_000F, 4, 1), 0x7);
+    }
 
     #[test]
     fn avx2_segment_search_matches_scalar_all_models_and_slots() {
