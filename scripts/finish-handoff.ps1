@@ -40,6 +40,9 @@ param(
 
     [string]$GameRepo = "edwardteach247/ButterCream",
     [string]$LauncherRepo = "edwardteach247/ButterCream-Launcher",
+    [string]$MirrorRemote = "backup-gtahub",
+    [string]$MirrorGameRepoUrl = "https://git.gtahub.st/edwearteach247/ButterCream",
+    [string]$MirrorLauncherRepoUrl = "https://git.gtahub.st/edwearteach247/ButterCream_Launcher",
 
     [ValidateSet("maxfps", "1440p")]
     [string]$PrimaryMode = "1440p",
@@ -56,6 +59,7 @@ param(
     [switch]$SkipTag,
     [switch]$SkipPackage,
     [switch]$SkipPublish,
+    [switch]$SkipMirror,
     [switch]$IncludeDiag,
     [switch]$IncludeSymbols,
     [switch]$DryRun
@@ -66,6 +70,7 @@ $swTotal = [System.Diagnostics.Stopwatch]::StartNew()
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $workspaceRoot = Split-Path -Parent $repoRoot
 $packagerBat = Join-Path $workspaceRoot "Package-ButterCream-Release.bat"
+$mirrorPublishPs1 = Join-Path $workspaceRoot "ButterCream-Launcher\Publish-ForgejoRelease.ps1"
 $pgoScript = Join-Path $repoRoot "scripts\build-pgo.ps1"
 $benchScript = Join-Path $repoRoot "scripts\bench\buttercream-bench.ps1"
 $deltaLedgerPath = Join-Path $BenchOutRoot "handoff_deltas.md"
@@ -389,6 +394,10 @@ function Build-ReleaseNotesMarkdown(
     [void]$sb.AppendLine('2. Extract it anywhere and run **`ButterCream-Launcher.bat`** (or legacy `ButterCreme-Launcher.bat`).')
     [void]$sb.AppendLine(('3. Select **`{0}`** in the version picker and click **Install Normal Build**.' -f $ReleaseTag))
     [void]$sb.AppendLine('4. Point the launcher to your v1.0.2.1 game files, click **Download DLLs** if prompted, pick your preset (**Max FPS**, **Series X**, or **1440p -> 4K**), and hit **Launch**.')
+    if (-not [string]::IsNullOrWhiteSpace($MirrorGameRepoUrl)) {
+        $mlPart = if (-not [string]::IsNullOrWhiteSpace($MirrorLauncherRepoUrl)) { (' | Launcher mirror: [{0}]({0}/releases)' -f $MirrorLauncherRepoUrl.TrimEnd('/')) } else { '' }
+        [void]$sb.AppendLine(('- **Backup mirror:** [{0}]({0}/releases){1}' -f $MirrorGameRepoUrl.TrimEnd('/'), $mlPart))
+    }
     [void]$sb.AppendLine('')
 
     # 5. Credits (ONLY names or repos ported in THIS tag — NO technical explanations)
@@ -725,11 +734,12 @@ try {
         }
     }
 
-    # [6/6] Push branch + tag and publish GitHub Release via GitHub CLI (gh)
+    # [6/6] Push branch + tag and publish release to BOTH GitHub and Forgejo mirror
     $publishedReleaseUrl = ""
+    $publishedMirrorUrl = ""
     if (-not $SkipPublish) {
         if ($SkipTag -or $SkipPackage) {
-            Write-Host "[6/6] Skipping GitHub Release publish because -SkipTag or -SkipPackage was set." -ForegroundColor Yellow
+            Write-Host "[6/6] Skipping GitHub + mirror release publish because -SkipTag or -SkipPackage was set." -ForegroundColor Yellow
         } else {
             if (-not $ghExe) {
                 throw "GitHub CLI (gh) not found on PATH or under Program Files. Install GitHub CLI (winget install GitHub.cli) and run 'gh auth login', or pass -SkipPublish."
@@ -741,6 +751,7 @@ try {
                 if ($LASTEXITCODE -ne 0) {
                     throw "GitHub CLI is not authenticated. Run '& `"$ghExe`" auth login' and retry."
                 }
+                $remotes = @(& git -c safe.directory=* -C $repoRoot remote 2>$null | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
                 Write-Host "[6a/6] Pushing branch and tag '$Tag' to origin..." -ForegroundColor Cyan
                 if ($branchName -eq "HEAD" -or $branchName -eq "unknown") {
@@ -750,6 +761,24 @@ try {
                 }
                 if ($LASTEXITCODE -ne 0) {
                     throw "git push to origin failed (exit $LASTEXITCODE)."
+                }
+                if (-not $SkipMirror -and ($remotes -contains $MirrorRemote)) {
+                    Write-Host "[6a/6] Pushing branch and tag '$Tag' to mirror '$MirrorRemote'..." -ForegroundColor Cyan
+                    if ($branchName -eq "HEAD" -or $branchName -eq "unknown") {
+                        & git -c safe.directory=* -C $repoRoot push $MirrorRemote "refs/tags/$Tag"
+                    } else {
+                        & git -c safe.directory=* -C $repoRoot push $MirrorRemote $branchName --follow-tags
+                    }
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "git push to $MirrorRemote failed (exit $LASTEXITCODE)."
+                    }
+                }
+                if ($remotes -contains "backup-d") {
+                    if ($branchName -eq "HEAD" -or $branchName -eq "unknown") {
+                        & git -c safe.directory=* -C $repoRoot push backup-d "refs/tags/$Tag" 2>$null
+                    } else {
+                        & git -c safe.directory=* -C $repoRoot push backup-d $branchName --follow-tags 2>$null
+                    }
                 }
 
                 & $ghExe release view $Tag --repo $GameRepo *> $null
@@ -792,6 +821,18 @@ try {
                     throw "gh release create failed (exit $LASTEXITCODE)."
                 }
                 $publishedReleaseUrl = "https://github.com/$GameRepo/releases/tag/$Tag"
+
+                if (-not $SkipMirror -and -not [string]::IsNullOrWhiteSpace($MirrorGameRepoUrl)) {
+                    if (-not (Test-Path -LiteralPath $mirrorPublishPs1 -PathType Leaf)) {
+                        throw "Missing Forgejo publisher helper: $mirrorPublishPs1"
+                    }
+                    Write-Host "[6c/6] Publishing Forgejo mirror release '$Tag' on $MirrorGameRepoUrl..." -ForegroundColor Cyan
+                    & $mirrorPublishPs1 -RepoUrl $MirrorGameRepoUrl -Tag $Tag -Title "ButterCream $Tag" -NotesFile $releaseNotesPath -AssetPaths $assetPaths -VerifyLatestDownload
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Forgejo mirror release publish failed (exit $LASTEXITCODE)."
+                    }
+                    $publishedMirrorUrl = "$($MirrorGameRepoUrl.TrimEnd('/'))/releases/tag/$Tag"
+                }
             } finally {
                 $ErrorActionPreference = $prevEap
             }
@@ -802,14 +843,18 @@ try {
     Write-Host "======================================================================" -ForegroundColor Green
     Write-Host ("  HANDOFF CLOSEOUT COMPLETE in {0:N1} min!" -f $swTotal.Elapsed.TotalMinutes) -ForegroundColor Green
     Write-Host "  Commit  : $headSha ($branchName)" -ForegroundColor White
-    Write-Host "  Tag     : $Tag$(if ($publishedReleaseUrl) { ' (pushed to origin)' } else { ' (local annotated tag)' })" -ForegroundColor White
+    Write-Host "  Tag     : $Tag$(if ($publishedReleaseUrl) { ' (pushed to origin + mirror)' } else { ' (local annotated tag)' })" -ForegroundColor White
     if ($recordedRuns.Count -gt 0) {
         Write-Host "  Deltas  : $deltaLedgerPath" -ForegroundColor White
     }
     Write-Host "  Package : $releaseDir" -ForegroundColor White
     if ($publishedReleaseUrl) {
         Write-Host "  Release : $publishedReleaseUrl" -ForegroundColor Cyan
-    } else {
+    }
+    if ($publishedMirrorUrl) {
+        Write-Host "  Mirror  : $publishedMirrorUrl" -ForegroundColor Cyan
+    }
+    if (-not $publishedReleaseUrl) {
         Write-Host ""
         Write-Host "  Manual GitHub publish commands (skipped this run):" -ForegroundColor Cyan
         Write-Host "    git push origin $branchName --follow-tags" -ForegroundColor Gray
