@@ -54,8 +54,6 @@ mod cacheprune;
 mod fgresume;
 mod texheap;
 mod barriers;
-#[cfg(test)]
-pub(crate) mod mdei;
 mod byteviews;
 mod pix;
 mod made;
