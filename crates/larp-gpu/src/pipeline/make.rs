@@ -6437,16 +6437,17 @@ fn distant_rt_shadows_left_out(shaders: &[Arc<Shader>]) -> bool {
 /// to prevent glowing indoor glass (`09-darner 0bf23efe`; `LARP_GLASS_RESOLVE=1` keeps it).
 fn glass_resolve_left_out(shaders: &[Arc<Shader>]) -> bool {
     const GLASS_RESOLVE: &str = "34992f2b65a789a5";
-    static OUT: OnceLock<bool> = OnceLock::new();
-    let out = *OUT.get_or_init(|| {
-        !crate::rt::active()
-            && std::env::var("LARP_GLASS_RESOLVE")
-                .ok()
-                .as_deref()
-                .map(str::trim)
-                != Some("1")
+    static KEPT: OnceLock<bool> = OnceLock::new();
+    let kept = *KEPT.get_or_init(|| {
+        std::env::var("LARP_GLASS_RESOLVE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            == Some("1")
     });
-    out && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(GLASS_RESOLVE))
+    !kept
+        && !crate::rt::expected_on()
+        && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(GLASS_RESOLVE))
 }
 
 /// The alpha prepass pixel program of car lamp lenses (`PS_AlphaPrepass`,

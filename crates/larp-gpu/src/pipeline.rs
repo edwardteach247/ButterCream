@@ -1942,7 +1942,7 @@ fn rt_off_fog_kept() -> bool {
 
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     if let Some(shader) = shaders.iter().find(|s| s.hash == RT_OFF_FOG)
-        && rt_off_left_out(&shader.hash, crate::rt::active(), rt_off_fog_kept())
+        && rt_off_left_out(&shader.hash, crate::rt::expected_on(), rt_off_fog_kept())
     {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -1971,7 +1971,7 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 fn has_skip_pipelines() -> bool {
     // 0 = uninitialized, 1 = none (common fast path), 2 = configured.
     static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    if !crate::rt::active() && !rt_off_fog_kept() {
+    if !crate::rt::expected_on() && !rt_off_fog_kept() {
         return true;
     }
     match STATE.load(std::sync::atomic::Ordering::Relaxed) {
