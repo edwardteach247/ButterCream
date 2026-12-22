@@ -256,6 +256,13 @@ static TICKED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_ATOMIC: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
 
+/// True once the title has entered its first in-game tick (`tick_begin`),
+/// which is when `reflex::tick_begin()` begins calling `framecap::pace()`.
+#[inline]
+pub(crate) fn ticked() -> bool {
+    TICKED.load(Relaxed)
+}
+
 /// True when Reflex `NvAPI_D3D_Sleep` is actively pacing frame starts on the update thread.
 #[inline]
 pub(crate) fn is_sleep_pacing() -> bool {

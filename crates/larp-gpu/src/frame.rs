@@ -30,6 +30,9 @@ struct Clock {
     interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
+    /// True once a `wait()` ran under an external pacer so `LAST` may have
+    /// advanced far ahead of `start + elapsed`.
+    was_external: bool,
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
@@ -248,6 +251,7 @@ pub fn set_cap_fps(fps: u32) {
         start: Instant::now(),
         interval,
         first,
+        was_external: false,
     });
     if even_pacing() {
         *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -286,6 +290,7 @@ pub(crate) extern "system" fn set_interval(
         start: Instant::now(),
         interval,
         first,
+        was_external: false,
     });
     if even_pacing() {
         *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -318,21 +323,65 @@ fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
 }
 
-fn snapshot_clock(kind: u32) -> (Instant, Duration, Duration, u64, u64) {
-    let mut clock = clock();
-    let now = Instant::now();
-    let c = clock.get_or_insert(Clock {
-        start: now,
-        interval: SIXTIETH,
-        first: 0,
-    });
+fn max_last_tick() -> u64 {
+    LAST.iter()
+        .map(|t| t.load(Ordering::Relaxed))
+        .max()
+        .unwrap_or(0)
+}
+
+fn take_clock_snapshot(
+    c: &mut Clock,
+    now: Instant,
+    previous: u64,
+    max_last: u64,
+    external_pacer: bool,
+) -> (bool, Instant, Duration, Duration, u64, u64) {
+    let mut rebased = false;
+    if external_pacer {
+        c.was_external = true;
+    } else if c.was_external {
+        // External pacing (Reflex Sleep / framecap) can advance `LAST` far ahead
+        // of `c.start + elapsed` (e.g. 980 FPS intro under a 60 Hz interval).
+        // Rebase onto `now` and `max_last` so resuming `frame::wait()` never
+        // sleeps for minutes/hours waiting for wall time to catch up.
+        c.start = now;
+        c.first = max_last;
+        c.was_external = false;
+        rebased = true;
+    }
     (
+        rebased,
         c.start,
         now.saturating_duration_since(c.start),
         c.interval,
         c.first,
-        last(kind).load(Ordering::Relaxed),
+        previous,
     )
+}
+
+fn snapshot_clock(kind: u32, external_pacer: bool) -> (Instant, Duration, Duration, u64, u64) {
+    let (rebased, start, elapsed, interval, first, previous) = {
+        let mut clock = clock();
+        let now = Instant::now();
+        let c = clock.get_or_insert(Clock {
+            start: now,
+            interval: SIXTIETH,
+            first: 0,
+            was_external: false,
+        });
+        take_clock_snapshot(
+            c,
+            now,
+            last(kind).load(Ordering::Relaxed),
+            max_last_tick(),
+            external_pacer,
+        )
+    };
+    if rebased && even_pacing() {
+        *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    (start, elapsed, interval, first, previous)
 }
 
 /// `LARP_BACKGROUND_FPS=<5..60>` (`04-jaxe a3f6f5c`): while another window has
@@ -410,10 +459,13 @@ pub(crate) extern "system" fn wait(
     crate::profile::role(crate::profile::FRAME_EVENTS);
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (start, elapsed, interval, first, previous) = snapshot_clock(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
+    // Re-check `external_pacer` before snapshotting so a transition from an
+    // external pacer back to `frame::wait()` rebases `CLOCK` atomically.
+    let probe_external = !even_pacing() && external_pacer_active();
+    let (start, elapsed, interval, first, previous) = snapshot_clock(kind, probe_external);
     let even = origin && limit >= interval && even_pacing();
-    let external_pacer = !even && external_pacer_active();
+    let external_pacer = !even && probe_external;
     let Plan {
         tick,
         poll,
@@ -614,5 +666,47 @@ mod tests {
         );
         assert_eq!(blocked, us(6000));
         assert_eq!(late, us(0));
+    }
+
+    #[test]
+    fn rebases_clock_when_external_pacer_hands_back_ownership() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let interval = Duration::from_micros(16_667);
+        let mut c = Clock {
+            start: t0,
+            interval,
+            first: 0,
+            was_external: false,
+        };
+        // Simulate 24 min of intro frames running at ~980 FPS while external_pacer=true.
+        let runaway_last = 1_421_512u64;
+        let t_press = t0 + Duration::from_secs(24 * 60);
+        let (rebased, _, _, _, _, _) =
+            take_clock_snapshot(&mut c, t_press, runaway_last, runaway_last, true);
+        assert!(!rebased);
+        assert!(c.was_external);
+
+        // First in-game tick flips Reflex ON -> external_pacer drops to false.
+        let (rebased, start, elapsed, iv, first, prev) =
+            take_clock_snapshot(&mut c, t_press, runaway_last, runaway_last, false);
+        assert!(rebased);
+        assert!(!c.was_external);
+        assert_eq!(start, t_press);
+        assert_eq!(first, runaway_last);
+        let p = plan(elapsed, iv, first, prev, Duration::from_millis(u32::MAX as u64), false)
+            .expect("plan must succeed");
+        assert_eq!(p.tick, runaway_last + 1);
+        assert_eq!(p.hr, S_OK);
+        assert!(
+            p.planned <= interval,
+            "expected <= 16.667ms after rebase, got {:?}",
+            p.planned
+        );
+        // Subsequent call stays on the normal clock without re-rebasing.
+        let (rebased2, start2, _, _, _, _) =
+            take_clock_snapshot(&mut c, t_press + ms(17), runaway_last + 1, runaway_last + 1, false);
+        assert!(!rebased2);
+        assert_eq!(start2, t_press);
     }
 }

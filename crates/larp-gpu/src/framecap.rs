@@ -157,8 +157,9 @@ pub(crate) fn is_pacing() -> bool {
     if cap_fps() > 0.0 || smooth_asked() {
         return true;
     }
+    let fg_pacing = crate::slfg::live() || crate::xefg::presents();
     active_cap_fps(effective_cap_fps()) > 0.0
-        && (!crate::reflex::is_sleep_pacing() || crate::slfg::live() || crate::xefg::presents())
+        && (fg_pacing || (crate::reflex::ticked() && !crate::reflex::is_sleep_pacing()))
 }
 
 #[inline]
