@@ -1,5 +1,5 @@
 ﻿/target
-/tools/zrox-bench/target
+/tools/viper-bench/target
 **/*.rs.bk
 
 # DMCA / legal & runtime binary protection (never commit game files or redistributable DLLs)

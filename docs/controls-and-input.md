@@ -72,11 +72,11 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
 
 ---
 
-## 3. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
+## 3. Native `mods\` Loader & VIper Framework Trainer (`F4` / `M`)
 
 Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
 
-1. Create a **`mods`** folder inside your `Larp\` folder (`Larp\mods\`).
-2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `Larp\mods\`.
-3. **Z-ROX Controller Hold (`LARP_TRAINER=1`):** When `LARP_TRAINER=1` is set, `larp.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
-4. Set `$env:LARP_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.
+1. **Recommended (1-Click):** Install **VIper Framework + VIper Trainer (`F4` / `M`)** from ButterCream Launcher **Tab 4 (Mods)**. It runs portably inside the launcher folder with `VIPER_OFFLINE=1` privacy defaults and never modifies your base game files.
+2. **Manual Native Mods:** Create a **`mods`** folder inside your `Larp\` folder (`Larp\mods\`) and drop native `.dll` or `.asi` mods there (for example `viper_asi.dll` or `worldsmith.dll`). `#![no_std]` VIper mod DLLs (exporting `VIPER_LINK`) belong in `viper\mods\`, not native `mods\`.
+3. **Legacy Trainer Controller Hold (`LARP_TRAINER=1`):** Off by default; maps the shared controller-hold page (`0x5A52_4F58_0000`) for legacy trainers that use `DARNER_TRAINER` / `LARP_TRAINER`. VIper handles its own input gating.
+4. Set `$env:LARP_NO_MODS = '1'` (or `$env:VIPER_OFF = '1'`) to temporarily boot with mods disabled.

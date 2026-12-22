@@ -942,7 +942,6 @@ const RUNTIME_ONLY_PREFIXES: &[&str] = &[
     "LARP_PRELOAD_",
     "LARP_LOG_",
     "LARP_BENCH_",
-    "LARP_ZROX",
     "LARP_NATIVE_",
     "LARP_PARITY_",
     "LARP_CAPTURE_",

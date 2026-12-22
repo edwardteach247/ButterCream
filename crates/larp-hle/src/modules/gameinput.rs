@@ -1417,7 +1417,7 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 /// - **F9 + R**: resets 1% / 0.1% low history.
 /// - **F2**: toggles Live Bottleneck Advisor.
 /// - **F12**: saves non-blocking SDR `.png` / HDR `.jxr` screenshot.
-/// - **Shift + F11** (or plain **F11** when no Z-ROX/trainer menu is active): starts/stops a 10 s in-game profile capture.
+/// - **Shift + F11** (or plain **F11** when no trainer menu is active): starts/stops a 10 s in-game profile capture.
 /// - **Shift + 2**: copies non-blocking screenshot (`CF_DIB`) to clipboard.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     use std::sync::atomic::AtomicBool;
@@ -1491,7 +1491,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         let _ = larp_gpu::bench_ipc::copy_visual_spot_line();
     }
 
-    // Shift+F11 (always) or plain F11 (when trainer/Z-ROX is inactive): in-game profile capture
+    // Shift+F11 (always) or plain F11 (when trainer is inactive): in-game profile capture
     let profile_take = has(F11) && (shift || !super::trainer());
     if F11_HELD.swap(profile_take, Ordering::Relaxed) != profile_take && profile_take {
         crate::profile::key();

@@ -90,7 +90,7 @@ pub fn run(
         None
     };
     // Prepare the startup executable in place (`02-larpcity #6868`), avoiding a
-    // 115 MiB duplicate buffer copy on normal launches; `hud_virtual` and `zrox`
+    // 115 MiB duplicate buffer copy on normal launches; `hud_virtual` and `viper_load`
     // re-read & verify the original exe on demand only when enabled.
     let mut prepared = if let Some(bolt_path) = bolt_candidate {
         match std::fs::read(&bolt_path) {
@@ -162,9 +162,9 @@ pub fn run(
     if !image.is_large_page() {
         prefetch_and_lock_guest_text(image.base());
     }
-    let want_zrox = crate::zrox_load::requested();
-    let zrox_res = if want_zrox {
-        crate::zrox_load::reserve_near(image.base(), image.info().size_of_image, 8 << 20)
+    let want_bench = crate::viper_load::requested();
+    let bench_res = if want_bench {
+        crate::viper_load::reserve_near(image.base(), image.info().size_of_image, 8 << 20)
     } else {
         None
     };
@@ -388,7 +388,7 @@ pub fn run(
         // Series X default 4K with Low preset: enforce the 82 MiB UI pool floor (W10D-2).
         crate::hooks::ui_pool_for_resolution(&hash, image.base(), false, (3840, 2160));
     }
-    let original_for_zrox = if want_zrox {
+    let original_for_bench = if want_bench {
         let _ = load_verified_original(&mut original_cache, exe, source_hash)?;
         original_cache.take()
     } else {
@@ -621,12 +621,12 @@ pub fn run(
     // Atomic `clzero` loop & `monitorx`/`mwaitx` patching on Intel CPUs (`LARP_PATCH_CLZERO`/`LARP_PATCH_WAITS`).
     #[cfg(windows)]
     larp_loader::patches_start(image.base());
-    if let Some(original_exe) = original_for_zrox {
-        crate::zrox_load::install(&image, &original_exe, zrox_res, title_dir)?;
+    if let Some(original_exe) = original_for_bench {
+        crate::viper_load::install(&image, &original_exe, bench_res)?;
         drop(original_exe);
     }
     // Surgical native-Rust recompilation of verified 1.0.2.1 hot title functions
-    // (installed AFTER `joinwake::install` and `zrox_load::install`, before `spawn_main`;
+    // (installed AFTER `joinwake::install` and `viper_load::install`, before `spawn_main`;
     // `LARP_RECOMP=0` or per-module `LARP_RECOMP_<MOD>=0` disables).
     #[cfg(windows)]
     if build.is_some() {

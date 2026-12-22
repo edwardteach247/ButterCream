@@ -23,7 +23,7 @@ walkdir.workspace = true
 larp-tracy.workspace = true
 larp-recomp.workspace = true
 larp-bolt.workspace = true
-zrox-link.workspace = true
+viper-link.workspace = true
 tracing.workspace = true
 windows = { workspace = true, features = ["Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Environment", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading"] }
