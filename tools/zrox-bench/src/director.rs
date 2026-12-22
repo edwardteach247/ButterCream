@@ -9,7 +9,8 @@ use zrox::commands::Args;
 use zrox::query::Hits;
 use zrox::{Camera, DamageType, Flow, Game, Model, Rotation, ScriptHandle, Vec3};
 
-use crate::ipc::{self, BenchPhase, BenchShare};
+use crate::character::PedSwap;
+use crate::ipc::{self, BenchPhase, BenchShare, CamGlideMode, CamGlideParams};
 use crate::tour::{self, CamMode, ChaosSpec, CoordKind, SceneSpec};
 
 /// SET_ENTITY_COORDS (Entity, Vector3, BOOL x4, float) for escaping interiors
@@ -108,6 +109,7 @@ enum State {
     WaitingForWorld,
     SetupEnv,
     Teleporting,
+    EnsuringPed,
     StreamingBurst,
     Settle,
     SteadyHold,
@@ -147,6 +149,7 @@ pub struct Director {
     tp_scripted: bool,
     cam: Option<Camera>,
     chaos: ChaosRuntime,
+    ped_swap: PedSwap,
     hook_calls: u64,
     hook_total_us: u64,
     hook_max_us: u64,
@@ -171,6 +174,7 @@ impl Director {
             tp_scripted: false,
             cam: None,
             chaos: ChaosRuntime::default(),
+            ped_swap: PedSwap::default(),
             hook_calls: 0,
             hook_total_us: 0,
             hook_max_us: 0,
@@ -255,10 +259,72 @@ impl Director {
     }
 
     fn destroy_camera(&mut self, g: &Game<'_>) {
+        if let Some(share) = ipc::share() {
+            let _ = ipc::clear_cam_glide(share);
+        }
         if let Some(cam) = self.cam.take() {
             let _ = g.stop_rendering_cameras(0);
             let _ = cam.destroy();
         }
+    }
+
+    fn stop_and_log_cam_glide(&self, share: &BenchShare, scene_id: &str, mode_name: &str, dur_ms: u64) {
+        let (updates, max_gap_us, hook_calls) = ipc::clear_cam_glide(share);
+        if share.cam_glide.host_active.load(Ordering::Relaxed) != 0 {
+            zrox::log!(
+                "zrox_bench: cam_glide [{}]: mode={} updates={} dur_ms={} max_gap_us={} hook_calls={}",
+                scene_id,
+                mode_name,
+                updates,
+                dur_ms,
+                max_gap_us,
+                hook_calls
+            );
+        }
+    }
+
+    fn start_host_cam_glide(&self, share: &BenchShare, scene: &SceneSpec, start_us: u64) {
+        let Some(cam) = self.cam else { return };
+        let (mode, start, delta, orbit_radius) = match scene.cam_mode {
+            CamMode::Glide(d) => (
+                CamGlideMode::Glide,
+                [self.target_pos.x, self.target_pos.y, self.target_pos.z],
+                [d.x, d.y, d.z],
+                0.0,
+            ),
+            CamMode::StreetGlide(d) => (
+                CamGlideMode::StreetGlide,
+                [self.target_pos.x, self.target_pos.y, self.target_pos.z],
+                [d.x, d.y, d.z],
+                0.0,
+            ),
+            CamMode::Orbit(r) => {
+                let c = if self.chaos.active { self.chaos.center } else { self.target_pos };
+                (CamGlideMode::Orbit, [c.x, c.y, c.z], [0.0; 3], r)
+            }
+            CamMode::Pan360 => (
+                CamGlideMode::Pan360,
+                [self.target_pos.x, self.target_pos.y, self.target_pos.z],
+                [0.0; 3],
+                0.0,
+            ),
+            CamMode::Static | CamMode::Scout => return,
+        };
+        ipc::publish_cam_glide(
+            share,
+            &CamGlideParams {
+                mode,
+                cam_handle: cam.id(),
+                start_us,
+                dur_us: u64::from(scene.pan_s).max(1) * 1_000_000,
+                start,
+                delta,
+                cam_dz: scene.cam_dz,
+                heading_deg: scene.heading_deg,
+                pitch_deg: scene.cam_pitch_deg,
+                orbit_radius,
+            },
+        );
     }
 
     fn cleanup_chaos(&mut self, g: &Game<'_>, scene_id: Option<&str>) {
@@ -490,9 +556,29 @@ impl Director {
         }
     }
 
+    fn look_camera_pose(&self, g: &Game<'_>, scene: &SceneSpec) -> Option<(Vec3, Rotation)> {
+        let look = scene.look?;
+        let center = g.player().and_then(|p| p.position()).unwrap_or(self.target_pos);
+        let fwd = horiz_forward(scene.heading_deg + look.rel_angle_deg);
+        let cp = Vec3::new(
+            center.x + fwd.x * look.dist_m,
+            center.y + fwd.y * look.dist_m,
+            center.z + scene.cam_dz,
+        );
+        let aim = Vec3::new(center.x, center.y, center.z + look.look_z);
+        Some((cp, zrox::camera::look_at(cp, aim)))
+    }
+
     fn ensure_camera_rendering(&mut self, g: &Game<'_>, scene: &SceneSpec) {
         match self.cam {
             Some(cam) if cam.exists() => {
+                if let Some((cp, rot)) = self.look_camera_pose(g, scene) {
+                    let _ = cam.set_position(cp);
+                    let _ = cam.set_rotation(rot);
+                    if let Ok(me) = g.player() {
+                        let _ = me.set_heading(deg_to_rad_wrapped(scene.heading_deg));
+                    }
+                }
                 if !cam.is_rendering() {
                     let _ = g.render_cameras(&cam, 0);
                 }
@@ -505,7 +591,10 @@ impl Director {
 
     fn start_camera(&mut self, g: &Game<'_>, scene: &SceneSpec) {
         self.destroy_camera(g);
-        let (cam_pos, rot) = match scene.cam_mode {
+        let (cam_pos, rot) = if let Some(pose) = self.look_camera_pose(g, scene) {
+            pose
+        } else {
+            match scene.cam_mode {
             CamMode::Glide(delta) if delta.length() > 1.0 => {
                 let cp = self.target_pos + Vec3::new(0.0, 0.0, scene.cam_dz);
                 let len = delta.length();
@@ -535,18 +624,19 @@ impl Director {
                 let aim = center + Vec3::new(0.0, 0.0, 1.5);
                 (cp, zrox::camera::look_at(cp, aim))
             }
-            _ => {
-                let cp = self.target_pos + Vec3::new(0.0, 0.0, scene.cam_dz);
-                let r = if self.chaos.active {
-                    zrox::camera::look_at(cp, self.chaos.center + Vec3::new(0.0, 0.0, 1.5))
-                } else {
-                    Rotation {
-                        pitch: deg_to_rad_wrapped(scene.cam_pitch_deg),
-                        roll: 0.0,
-                        yaw: deg_to_rad_wrapped(scene.heading_deg),
-                    }
-                };
-                (cp, r)
+                _ => {
+                    let cp = self.target_pos + Vec3::new(0.0, 0.0, scene.cam_dz);
+                    let r = if self.chaos.active {
+                        zrox::camera::look_at(cp, self.chaos.center + Vec3::new(0.0, 0.0, 1.5))
+                    } else {
+                        Rotation {
+                            pitch: deg_to_rad_wrapped(scene.cam_pitch_deg),
+                            roll: 0.0,
+                            yaw: deg_to_rad_wrapped(scene.heading_deg),
+                        }
+                    };
+                    (cp, r)
+                }
             }
         };
         self.glide_ground_z = self.target_pos.z;
@@ -565,6 +655,7 @@ impl Director {
     fn finish(&mut self, g: &Game<'_>, share: &BenchShare, phase: BenchPhase) {
         let cur_id = self.scenes.get(self.scene_idx).map(|s| s.id.clone());
         self.cleanup_chaos(g, cur_id.as_deref());
+        self.ped_swap.restore(g);
         self.destroy_camera(g);
         let _ = g.set_streaming_focus(None, 0);
         g.freeze_clock(false);
@@ -658,6 +749,9 @@ impl Director {
                 share.hook_max_us.store(0, Ordering::Relaxed);
 
                 let scene = self.scenes[self.scene_idx].clone();
+                if scene.ped.is_none() && self.state == State::SetupEnv {
+                    self.ped_swap.restore(g);
+                }
                 let sc = self.scenes.len() as u32;
                 let idx = self.scene_idx as u32;
                 if let Ok(me) = g.player() {
@@ -746,15 +840,19 @@ impl Director {
                     if scene.chaos.is_some() {
                         self.chaos.center = self.compute_chaos_center(g, &scene);
                     }
-                    self.start_camera(g, &scene);
-                    ipc::publish_phase(share, idx, sc, &scene.id, BenchPhase::StreamingBurst, 7);
-                    self.state = State::StreamingBurst;
+                    if scene.ped.is_some() {
+                        self.state = State::EnsuringPed;
+                    } else {
+                        self.start_camera(g, &scene);
+                        ipc::publish_phase(share, idx, sc, &scene.id, BenchPhase::StreamingBurst, 7);
+                        self.state = State::StreamingBurst;
+                    }
                 } else {
                     let _ = g.set_streaming_focus(Some(self.target_pos), 5000);
                     let _ = g.request_collision_at(self.target_pos);
                     if let Ok(me) = g.player() {
                         let _ = me.teleport(self.target_pos);
-                        let _ = me.set_heading(scene.heading_deg);
+                        let _ = me.set_heading(deg_to_rad_wrapped(scene.heading_deg));
                         let _ = me.entity().set_velocity(Vec3::ZERO);
                     }
                     ipc::publish_phase(share, idx, sc, &scene.id, BenchPhase::Teleporting, 2);
@@ -764,6 +862,9 @@ impl Director {
             }
             State::Teleporting => {
                 let scene = self.scenes[self.scene_idx].clone();
+                if scene.ped.is_none() && self.state == State::SetupEnv {
+                    self.ped_swap.restore(g);
+                }
                 let sc = self.scenes.len() as u32;
                 let idx = self.scene_idx as u32;
                 self.pin_clock_if_due(g, &scene, now);
@@ -775,7 +876,7 @@ impl Director {
                 if away > 5.0 && elapsed >= 300 && !self.tp_scripted {
                     if let Ok(me) = g.player() {
                         self.tp_scripted = set_entity_coords(g, &me.entity(), self.target_pos);
-                        let _ = me.set_heading(scene.heading_deg);
+                        let _ = me.set_heading(deg_to_rad_wrapped(scene.heading_deg));
                         let _ = me.entity().set_velocity(Vec3::ZERO);
                     }
                 } else if away > 3.0 && self.tp_tries % 6 == 0 {
@@ -831,9 +932,58 @@ impl Director {
                         scene.chaos.is_some()
                     );
                     let _ = g.set_streaming_focus(None, 0);
+                    if scene.ped.is_some() {
+                        self.phase_start_ms = now;
+                        self.state = State::EnsuringPed;
+                    } else {
+                        self.start_camera(g, &scene);
+                        self.snapshot_telemetry(g, share, self.target_pos, scene.weather_hash);
+                        let flags = u32::from(ground_ok) | 2 | (u32::from(self.cam.is_some()) << 2);
+                        ipc::publish_phase(share, idx, sc, &scene.id, BenchPhase::StreamingBurst, flags);
+                        self.phase_start_ms = now;
+                        self.state = State::StreamingBurst;
+                    }
+                }
+                Flow::Continue
+            }
+            State::EnsuringPed => {
+                let scene = self.scenes[self.scene_idx].clone();
+                let sc = self.scenes.len() as u32;
+                let idx = self.scene_idx as u32;
+                self.pin_clock_if_due(g, &scene, now);
+                let elapsed = now.saturating_sub(self.phase_start_ms);
+                let done = match scene.ped {
+                    Some(spec) => match self.ped_swap.ensure_step(g, spec, self.target_pos, scene.heading_deg) {
+                        Ok(true) => true,
+                        Ok(false) => {
+                            if elapsed >= 20_000 {
+                                zrox::log!(
+                                    "zrox_bench: ped swap timed out for {} after {}ms",
+                                    scene.id,
+                                    elapsed
+                                );
+                                self.ped_swap.release_pending();
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Err(e) => {
+                            zrox::log!("zrox_bench: ped swap failed for {}: {:?}", scene.id, e);
+                            self.ped_swap.release_pending();
+                            true
+                        }
+                    },
+                    None => true,
+                };
+                if done {
+                    if let Ok(me) = g.player() {
+                        let _ = me.set_heading(deg_to_rad_wrapped(scene.heading_deg));
+                        let _ = me.entity().set_velocity(Vec3::ZERO);
+                    }
                     self.start_camera(g, &scene);
                     self.snapshot_telemetry(g, share, self.target_pos, scene.weather_hash);
-                    let flags = u32::from(ground_ok) | 2 | (u32::from(self.cam.is_some()) << 2);
+                    let flags = 1 | 2 | (u32::from(self.cam.is_some()) << 2);
                     ipc::publish_phase(share, idx, sc, &scene.id, BenchPhase::StreamingBurst, flags);
                     self.phase_start_ms = now;
                     self.state = State::StreamingBurst;
@@ -842,6 +992,9 @@ impl Director {
             }
             State::StreamingBurst => {
                 let scene = self.scenes[self.scene_idx].clone();
+                if scene.ped.is_none() && self.state == State::SetupEnv {
+                    self.ped_swap.restore(g);
+                }
                 let sc = self.scenes.len() as u32;
                 let idx = self.scene_idx as u32;
                 self.pin_clock_if_due(g, &scene, now);
@@ -865,6 +1018,9 @@ impl Director {
             }
             State::Settle => {
                 let scene = self.scenes[self.scene_idx].clone();
+                if scene.ped.is_none() && self.state == State::SetupEnv {
+                    self.ped_swap.restore(g);
+                }
                 let sc = self.scenes.len() as u32;
                 let idx = self.scene_idx as u32;
                 self.pin_clock_if_due(g, &scene, now);
@@ -888,6 +1044,9 @@ impl Director {
             }
             State::SteadyHold => {
                 let scene = self.scenes[self.scene_idx].clone();
+                if scene.ped.is_none() && self.state == State::SetupEnv {
+                    self.ped_swap.restore(g);
+                }
                 let sc = self.scenes.len() as u32;
                 let idx = self.scene_idx as u32;
                 self.pin_clock_if_due(g, &scene, now);
@@ -907,11 +1066,15 @@ impl Director {
                         self.scene_idx += 1;
                         self.state = State::SetupEnv;
                     } else {
-                        self.phase_start_ms = now;
+                        let start_us = zrox_rt::sys::now_us();
+                        self.phase_start_ms = start_us / 1000;
                         self.last_glide_sync_ms = 0;
                         self.last_ground_sample_ms = 0;
                         self.glide_ground_z = self.target_pos.z;
                         self.glide_target_z = self.target_pos.z;
+                        if share.cam_glide.host_active.load(Ordering::Acquire) != 0 {
+                            self.start_host_cam_glide(share, &scene, start_us);
+                        }
                         let flags = 1 | 2 | (u32::from(self.cam.is_some()) << 2);
                         ipc::publish_phase(share, idx, sc, &scene.id, BenchPhase::CameraPan, flags);
                         self.state = State::CameraPan;
@@ -926,6 +1089,8 @@ impl Director {
                 let elapsed = now.saturating_sub(self.phase_start_ms);
                 let dur_ms = (u64::from(scene.pan_s) * 1000).max(1);
                 let frac = (elapsed as f32 / dur_ms as f32).min(1.0);
+                let host_gliding = share.cam_glide.host_active.load(Ordering::Acquire) != 0
+                    && share.cam_glide.mode.load(Ordering::Relaxed) != CamGlideMode::Off as u32;
                 let mut active_chaos_center = self.chaos.center;
 
                 match scene.cam_mode {
@@ -938,18 +1103,20 @@ impl Director {
                         }
                         let len = delta.length().max(1.0);
                         let dir = Vec3::new(delta.x / len, delta.y / len, 0.0);
-                        if let Some(cam) = self.cam {
-                            let fwd = delta * (60.0 / len);
-                            let look_drop = if scene.cam_dz >= 10.0 {
-                                (scene.cam_dz * 0.55).max(7.5)
-                            } else {
-                                (scene.cam_dz * 0.30).clamp(0.5, 3.0)
-                            };
-                            let sway = libm::sinf(frac * core::f32::consts::TAU) * 0.25;
-                            let mut rot = zrox::camera::look_at(cam_pos, cam_pos + fwd + Vec3::new(0.0, 0.0, -look_drop));
-                            rot.yaw = deg_to_rad_wrapped(rot.yaw * (180.0 / core::f32::consts::PI)) + sway;
-                            let _ = cam.set_position(cam_pos);
-                            let _ = cam.set_rotation(rot);
+                        if !host_gliding {
+                            if let Some(cam) = self.cam {
+                                let fwd = delta * (60.0 / len);
+                                let look_drop = if scene.cam_dz >= 10.0 {
+                                    (scene.cam_dz * 0.55).max(7.5)
+                                } else {
+                                    (scene.cam_dz * 0.30).clamp(0.5, 3.0)
+                                };
+                                let sway = libm::sinf(frac * core::f32::consts::TAU) * 0.25;
+                                let mut rot = zrox::camera::look_at(cam_pos, cam_pos + fwd + Vec3::new(0.0, 0.0, -look_drop));
+                                rot.yaw = deg_to_rad_wrapped(rot.yaw * (180.0 / core::f32::consts::PI)) + sway;
+                                let _ = cam.set_position(cam_pos);
+                                let _ = cam.set_rotation(rot);
+                            }
                         }
                         // Keep explosions + a mid-glide ambush cluster right in front of the gliding camera!
                         active_chaos_center = snap_to_street(
@@ -989,6 +1156,10 @@ impl Director {
                                     self.glide_target_z = hit.position.z.max(0.5);
                                 }
                             }
+                            share
+                                .cam_glide
+                                .ground_target_z_bits
+                                .store(self.glide_target_z.to_bits(), Ordering::Release);
                             // Time-weighted exponential smoothing (framerate-independent).
                             let dt_s = if prev_ms == 0 {
                                 0.0
@@ -1009,14 +1180,16 @@ impl Director {
                         }
                         let len = delta.length().max(1.0);
                         let dir = Vec3::new(delta.x / len, delta.y / len, 0.0);
-                        if let Some(cam) = self.cam {
-                            let fwd = Vec3::new(dir.x * 75.0, dir.y * 75.0, 0.0);
-                            let look_drop = (scene.cam_dz * 0.25).clamp(0.4, 2.2);
-                            let sway = libm::sinf(frac * core::f32::consts::TAU * 2.0) * 0.14;
-                            let mut rot = zrox::camera::look_at(cam_pos, cam_pos + fwd + Vec3::new(0.0, 0.0, -look_drop));
-                            rot.yaw = deg_to_rad_wrapped(rot.yaw * (180.0 / core::f32::consts::PI)) + sway;
-                            let _ = cam.set_position(cam_pos);
-                            let _ = cam.set_rotation(rot);
+                        if !host_gliding {
+                            if let Some(cam) = self.cam {
+                                let fwd = Vec3::new(dir.x * 75.0, dir.y * 75.0, 0.0);
+                                let look_drop = (scene.cam_dz * 0.25).clamp(0.4, 2.2);
+                                let sway = libm::sinf(frac * core::f32::consts::TAU * 2.0) * 0.14;
+                                let mut rot = zrox::camera::look_at(cam_pos, cam_pos + fwd + Vec3::new(0.0, 0.0, -look_drop));
+                                rot.yaw = deg_to_rad_wrapped(rot.yaw * (180.0 / core::f32::consts::PI)) + sway;
+                                let _ = cam.set_position(cam_pos);
+                                let _ = cam.set_rotation(rot);
+                            }
                         }
                         active_chaos_center = snap_to_street(
                             g,
@@ -1035,26 +1208,30 @@ impl Director {
                     }
                     CamMode::Orbit(radius) => {
                         let center = if self.chaos.active { self.chaos.center } else { self.target_pos };
-                        let base_rad = deg_to_rad_wrapped(scene.heading_deg);
-                        let angle = base_rad + core::f32::consts::PI + frac * core::f32::consts::TAU;
-                        let offset = zrox_rt::math::forward(angle) * radius;
-                        let cam_pos = Vec3::new(center.x + offset.x, center.y + offset.y, center.z + scene.cam_dz);
-                        if let Some(cam) = self.cam {
-                            let aim = center + Vec3::new(0.0, 0.0, 1.5);
-                            let rot = zrox::camera::look_at(cam_pos, aim);
-                            let _ = cam.set_position(cam_pos);
-                            let _ = cam.set_rotation(rot);
+                        if !host_gliding {
+                            let base_rad = deg_to_rad_wrapped(scene.heading_deg);
+                            let angle = base_rad + core::f32::consts::PI + frac * core::f32::consts::TAU;
+                            let offset = zrox_rt::math::forward(angle) * radius;
+                            let cam_pos = Vec3::new(center.x + offset.x, center.y + offset.y, center.z + scene.cam_dz);
+                            if let Some(cam) = self.cam {
+                                let aim = center + Vec3::new(0.0, 0.0, 1.5);
+                                let rot = zrox::camera::look_at(cam_pos, aim);
+                                let _ = cam.set_position(cam_pos);
+                                let _ = cam.set_rotation(rot);
+                            }
                         }
                         active_chaos_center = center;
                     }
                     _ => {
-                        if let Some(cam) = self.cam {
-                            let yaw = deg_to_rad_wrapped(scene.heading_deg + frac * 360.0);
-                            let _ = cam.set_rotation(Rotation {
-                                pitch: deg_to_rad_wrapped(scene.cam_pitch_deg),
-                                roll: 0.0,
-                                yaw,
-                            });
+                        if !host_gliding {
+                            if let Some(cam) = self.cam {
+                                let yaw = deg_to_rad_wrapped(scene.heading_deg + frac * 360.0);
+                                let _ = cam.set_rotation(Rotation {
+                                    pitch: deg_to_rad_wrapped(scene.cam_pitch_deg),
+                                    roll: 0.0,
+                                    yaw,
+                                });
+                            }
                         }
                     }
                 }
@@ -1064,6 +1241,13 @@ impl Director {
                 }
 
                 if elapsed >= dur_ms {
+                    let mode_name = match scene.cam_mode {
+                        CamMode::Glide(_) => "glide",
+                        CamMode::StreetGlide(_) => "streetglide",
+                        CamMode::Orbit(_) => "orbit",
+                        _ => "pan360",
+                    };
+                    self.stop_and_log_cam_glide(share, &scene.id, mode_name, dur_ms);
                     let _ = g.set_streaming_focus(None, 0);
                     self.destroy_camera(g);
                     self.scene_idx += 1;
