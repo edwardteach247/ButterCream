@@ -158,34 +158,34 @@ pub(crate) fn targeted_fences_enabled() -> bool {
     })
 }
 
-/// Parses `LARP_RT_SPLIT_TOUCH_FENCE` (default OFF; `1`/`on`/`true`/`yes` enables).
+/// Parses `LARP_RT_DECOUPLE_GFX_STEP` (default OFF; `1`/`on`/`true`/`yes` enables).
 #[inline]
-fn parse_split_touch_fence(raw: Option<&str>) -> bool {
+fn parse_decouple_gfx_step(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
-/// `LARP_RT_SPLIT_TOUCH_FENCE` (default OFF `=0`; opt-in `=1`): splits
-/// `last_rt_touch_fence` into `last_rt_write_fence` vs `last_rt_read_fence` so
-/// read-only graphics RT tracing does not stall compute-queue RT builds that are
-/// proven pure-streaming (`writes_stream_blas && !writes_frame_blas &&
-/// !writes_positions && !may_write_tlas`).
+/// `LARP_RT_DECOUPLE_GFX_STEP` (default OFF `=0`; opt-in `=1`): decouples
+/// compute-queue RT builds launched from `Host::send_groups_rt` on `GRAPHICS`
+/// from preceding `&lists[start..at]` (and clean prior `GRAPHICS` slices) when
+/// those lists carry no RT write, buffer/UAV/copy/upload write, sparse bump, or
+/// un-signalled pre-list wait (and no RT read for non-pure-stream builds).
 #[inline]
-pub(crate) fn split_touch_fence_enabled() -> bool {
+pub(crate) fn decouple_gfx_step_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let raw = std::env::var("LARP_RT_SPLIT_TOUCH_FENCE").ok();
-        let on = parse_split_touch_fence(raw.as_deref());
+        let raw = std::env::var("LARP_RT_DECOUPLE_GFX_STEP").ok();
+        let on = parse_decouple_gfx_step(raw.as_deref());
         tracing::info!(
             enabled = on,
-            "LARP_RT_SPLIT_TOUCH_FENCE={} (split RT read/write touch fences for buildq)",
+            "LARP_RT_DECOUPLE_GFX_STEP={} (decouple compute buildq waits from clean GRAPHICS slices)",
             if on { "1" } else { "0" }
         );
         on
     })
 }
 
-/// Stage 0 per-wait-source attribution counters (always active even when
-/// `LARP_RT_SPLIT_TOUCH_FENCE=0`), logged every 30 s.
+/// Stage 0 per-wait-source attribution and `LARP_RT_DECOUPLE_GFX_STEP` counters
+/// (always active), logged every 30 s.
 static WAIT_FROM_GFX_STEP: AtomicU64 = AtomicU64::new(0);
 static WAIT_FROM_RT_READ: AtomicU64 = AtomicU64::new(0);
 static WAIT_FROM_RT_WRITE: AtomicU64 = AtomicU64::new(0);
@@ -193,6 +193,12 @@ static WAIT_FROM_COPIES_UPLOAD: AtomicU64 = AtomicU64::new(0);
 static WAITS_ELIDED: AtomicU64 = AtomicU64::new(0);
 static WAITS_DOWNGRADED_TO_WRITE: AtomicU64 = AtomicU64::new(0);
 static WAITS_KEPT_CONSERVATIVE: AtomicU64 = AtomicU64::new(0);
+static GFX_STEP_DECOUPLED: AtomicU64 = AtomicU64::new(0);
+static GFX_STEP_KEPT_CONSERVATIVE: AtomicU64 = AtomicU64::new(0);
+static GFX_STEP_REASON_SPARSE: AtomicU64 = AtomicU64::new(0);
+static GFX_STEP_REASON_RT_WRITE: AtomicU64 = AtomicU64::new(0);
+static GFX_STEP_REASON_BUF_WRITE: AtomicU64 = AtomicU64::new(0);
+static GFX_STEP_REASON_NON_STREAM: AtomicU64 = AtomicU64::new(0);
 static WAIT_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
 static WAIT_LOG_START: OnceLock<std::time::Instant> = OnceLock::new();
 
@@ -212,7 +218,7 @@ fn maybe_log_wait_stats() {
         return;
     }
     tracing::info!(
-        split_touch_fence = split_touch_fence_enabled(),
+        decouple_gfx_step = decouple_gfx_step_enabled(),
         wait_from_gfx_step = WAIT_FROM_GFX_STEP.load(Ordering::Relaxed),
         wait_from_rt_read = WAIT_FROM_RT_READ.load(Ordering::Relaxed),
         wait_from_rt_write = WAIT_FROM_RT_WRITE.load(Ordering::Relaxed),
@@ -220,13 +226,108 @@ fn maybe_log_wait_stats() {
         waits_elided = WAITS_ELIDED.load(Ordering::Relaxed),
         waits_downgraded_to_write = WAITS_DOWNGRADED_TO_WRITE.load(Ordering::Relaxed),
         waits_kept_conservative = WAITS_KEPT_CONSERVATIVE.load(Ordering::Relaxed),
+        gfx_step_decoupled = GFX_STEP_DECOUPLED.load(Ordering::Relaxed),
+        gfx_step_kept_conservative = GFX_STEP_KEPT_CONSERVATIVE.load(Ordering::Relaxed),
+        gfx_step_reason_sparse = GFX_STEP_REASON_SPARSE.load(Ordering::Relaxed),
+        gfx_step_reason_rt_write = GFX_STEP_REASON_RT_WRITE.load(Ordering::Relaxed),
+        gfx_step_reason_buf_write = GFX_STEP_REASON_BUF_WRITE.load(Ordering::Relaxed),
+        gfx_step_reason_non_stream = GFX_STEP_REASON_NON_STREAM.load(Ordering::Relaxed),
         "rt::buildq wait-source attribution (Stage 0)"
     );
 }
 
+/// Bitflags describing the writes/reads performed by a host command list slice
+/// executed on `GRAPHICS` inside `Host::send_groups_rt`.
+pub(crate) const GFX_STEP_CLEAN: u8 = 0;
+pub(crate) const GFX_STEP_RT_READ: u8 = 1 << 0;
+pub(crate) const GFX_STEP_RT_WRITE: u8 = 1 << 1;
+pub(crate) const GFX_STEP_BUF_WRITE: u8 = 1 << 2;
+pub(crate) const GFX_STEP_UNKNOWN: u8 = 1 << 3;
+
+/// Classification for decoupling a `GRAPHICS`-launched `rt::buildq` wait from
+/// `&lists[start..at]` (`LARP_RT_DECOUPLE_GFX_STEP`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GfxStepReason {
+    /// Decoupling disabled, non-`GRAPHICS` launch queue, or `!targeted`.
+    #[default]
+    Conservative,
+    /// Eligible to pull `GRAPHICS` wait back to `gfx_step_decoupled_target` for any build.
+    Decoupled,
+    /// Eligible to use `gfx_step_decoupled_stream_target` if `p.is_pure_stream_only()`,
+    /// otherwise falls back to `gfx_step_decoupled_target` (or `raw_mark` with `NonStream`).
+    DecoupledIfPureStream,
+    /// `sparse::send` bumped `GRAPHICS` or a pre-list `copy`/`upload`/`ahead`/`order` wait
+    /// had not yet been signalled.
+    Sparse,
+    /// Slice wrote acceleration structures / positions (or orphan `has_rt_boundary`).
+    RtWrite,
+    /// Slice may have written buffer/UAV/copy/upload memory (or list classification unknown).
+    BufWrite,
+    /// Slice (or prior watermark) read RT and build is not proven pure-stream-only.
+    NonStream,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GfxStepOutcome {
+    Decoupled,
+    Kept(GfxStepReason),
+}
+
+/// Classifies a `GRAPHICS` slice executed right before an `rt::buildq` launch boundary.
+///
+/// Safety invariants:
+/// - Never skips `sparse_bumped` or an unsignalled pre-list `behind_copies`/`behind_upload`/
+///   `ahead`/`order`/`deferred_sends` wait (`had_pre_wait`).
+/// - Never skips `GFX_STEP_RT_WRITE`, `GFX_STEP_BUF_WRITE`, or `GFX_STEP_UNKNOWN`.
+/// - Never lowers the wait below `max(last_rt_write_fence, last_buf_write_fence, last_copy_upload_fence)`.
+/// - Never skips `GFX_STEP_RT_READ` (slice or prior `last_rt_read_fence`) unless
+///   `launch_ready` confirms `p.is_pure_stream_only()` after `wait_async_record`.
+#[inline]
+pub(crate) fn classify_gfx_step_slice(
+    decouple_enabled: bool,
+    queue: usize,
+    targeted: bool,
+    sparse_bumped: bool,
+    had_pre_wait: bool,
+    slice_flags: u8,
+    last_rt_write_fence: u64,
+    last_rt_read_fence: u64,
+    last_buf_write_fence: u64,
+    last_copy_upload_fence: u64,
+    raw_mark: u64,
+) -> (u64, u64, GfxStepReason) {
+    if !decouple_enabled || queue != crate::queues::GRAPHICS {
+        return (0, 0, GfxStepReason::Conservative);
+    }
+    if sparse_bumped || had_pre_wait {
+        return (raw_mark, raw_mark, GfxStepReason::Sparse);
+    }
+    if !targeted {
+        return (raw_mark, raw_mark, GfxStepReason::Conservative);
+    }
+    if (slice_flags & GFX_STEP_RT_WRITE) != 0 {
+        return (raw_mark, raw_mark, GfxStepReason::RtWrite);
+    }
+    if (slice_flags & (GFX_STEP_BUF_WRITE | GFX_STEP_UNKNOWN)) != 0 {
+        return (raw_mark, raw_mark, GfxStepReason::BufWrite);
+    }
+    let base_safe = last_rt_write_fence
+        .max(last_buf_write_fence)
+        .max(last_copy_upload_fence)
+        .min(raw_mark);
+    let non_stream_safe = base_safe.max(last_rt_read_fence).min(raw_mark);
+    if (slice_flags & GFX_STEP_RT_READ) != 0 {
+        return (raw_mark, base_safe, GfxStepReason::DecoupledIfPureStream);
+    }
+    if non_stream_safe > base_safe {
+        return (non_stream_safe, base_safe, GfxStepReason::DecoupledIfPureStream);
+    }
+    (base_safe, base_safe, GfxStepReason::Decoupled)
+}
+
 /// Source metadata passed from `Host::send_groups_rt` into `rt::buildq::boundary`
-/// and `launch_ready` for Stage 0 attribution and optional `LARP_RT_SPLIT_TOUCH_FENCE`
-/// read/write narrowing.
+/// and `launch_ready` for Stage 0 attribution and optional `LARP_RT_DECOUPLE_GFX_STEP`
+/// decoupling of `GRAPHICS` slices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LaunchWaitMeta {
     pub(crate) launch_queue: usize,
@@ -234,6 +335,9 @@ pub(crate) struct LaunchWaitMeta {
     pub(crate) other_non_targeted: bool,
     pub(crate) other_rt_read: u64,
     pub(crate) other_rt_write: u64,
+    pub(crate) gfx_step_decoupled_target: u64,
+    pub(crate) gfx_step_decoupled_stream_target: u64,
+    pub(crate) gfx_step_reason: GfxStepReason,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,39 +354,87 @@ struct ResolvedSrcWait {
     source: WaitSource,
     downgraded_to_write: bool,
     kept_conservative: bool,
+    gfx_step_outcome: Option<GfxStepOutcome>,
 }
 
 /// Resolves the wait target and Stage 0 attribution for one source queue (`src`)
 /// inside `launch_ready`, AFTER `wait_async_record` has finalized `p`'s write flags.
 ///
 /// Invariants:
-/// - Never narrows the launching queue's `mark` (`behind_copies`/`behind_upload`/
-///   `rt_tiles`/`sparse::send` and prior VB/IB/instance writers).
-/// - Never narrows `!targeted` (`other_non_targeted`, `signalled[other]`).
-/// - Only narrows opposite-queue `max(other_rt_read, other_rt_write)` down to
-///   `other_rt_write` when `split_enabled && pure_stream_only` (every write targets
-///   a fresh streaming BLAS/compaction lease with no frame BLAS, positions write,
-///   copy, or possible TLAS build).
+/// - Never narrows when `sparse_bumped` or `!targeted` (`other_non_targeted`).
+/// - Only decouples the launching `GRAPHICS` queue's `mark` when
+///   `decouple_enabled` and `meta.gfx_step_reason` is `Decoupled` or
+///   `DecoupledIfPureStream` (using `gfx_step_decoupled_stream_target` only when
+///   `pure_stream_only` is proven true after `wait_async_record`).
+/// - Keeps opposite-queue waits conservative (`raw_target`) while attributing
+///   `RtRead` vs `RtWrite`.
 #[inline]
 fn resolve_src_wait(
     src: usize,
     raw_target: u64,
     meta: LaunchWaitMeta,
-    split_enabled: bool,
+    decouple_enabled: bool,
     pure_stream_only: bool,
 ) -> ResolvedSrcWait {
     let launch_slot = meta.launch_queue.min(1);
     if src == launch_slot {
-        let source = if meta.sparse_bumped {
-            WaitSource::CopiesUpload
-        } else {
-            WaitSource::GfxStep
-        };
+        if meta.sparse_bumped {
+            let outcome = (decouple_enabled && launch_slot == crate::queues::GRAPHICS)
+                .then_some(GfxStepOutcome::Kept(GfxStepReason::Sparse));
+            return ResolvedSrcWait {
+                target: raw_target,
+                source: WaitSource::CopiesUpload,
+                downgraded_to_write: false,
+                kept_conservative: false,
+                gfx_step_outcome: outcome,
+            };
+        }
+        if decouple_enabled && launch_slot == crate::queues::GRAPHICS {
+            let (target, outcome) = match meta.gfx_step_reason {
+                GfxStepReason::Decoupled => {
+                    let t = raw_target.min(meta.gfx_step_decoupled_target);
+                    let o = if t < raw_target {
+                        GfxStepOutcome::Decoupled
+                    } else {
+                        GfxStepOutcome::Kept(GfxStepReason::Conservative)
+                    };
+                    (t, o)
+                }
+                GfxStepReason::DecoupledIfPureStream => {
+                    if pure_stream_only {
+                        let t = raw_target.min(meta.gfx_step_decoupled_stream_target);
+                        let o = if t < raw_target {
+                            GfxStepOutcome::Decoupled
+                        } else {
+                            GfxStepOutcome::Kept(GfxStepReason::Conservative)
+                        };
+                        (t, o)
+                    } else {
+                        let t = raw_target.min(meta.gfx_step_decoupled_target);
+                        let o = if t < raw_target {
+                            GfxStepOutcome::Decoupled
+                        } else {
+                            GfxStepOutcome::Kept(GfxStepReason::NonStream)
+                        };
+                        (t, o)
+                    }
+                }
+                other => (raw_target, GfxStepOutcome::Kept(other)),
+            };
+            return ResolvedSrcWait {
+                target,
+                source: WaitSource::GfxStep,
+                downgraded_to_write: false,
+                kept_conservative: false,
+                gfx_step_outcome: Some(outcome),
+            };
+        }
         return ResolvedSrcWait {
             target: raw_target,
-            source,
+            source: WaitSource::GfxStep,
             downgraded_to_write: false,
             kept_conservative: false,
+            gfx_step_outcome: None,
         };
     }
     if meta.other_non_targeted {
@@ -290,32 +442,46 @@ fn resolve_src_wait(
             target: raw_target,
             source: WaitSource::RtWrite,
             downgraded_to_write: false,
-            kept_conservative: split_enabled,
+            kept_conservative: false,
+            gfx_step_outcome: None,
         };
     }
     let read_dominates = meta.other_rt_read > meta.other_rt_write && raw_target <= meta.other_rt_read;
-    if read_dominates {
-        if split_enabled && pure_stream_only {
-            ResolvedSrcWait {
-                target: raw_target.min(meta.other_rt_write),
-                source: WaitSource::RtWrite,
-                downgraded_to_write: true,
-                kept_conservative: false,
-            }
-        } else {
-            ResolvedSrcWait {
-                target: raw_target,
-                source: WaitSource::RtRead,
-                downgraded_to_write: false,
-                kept_conservative: split_enabled,
-            }
+    let source = if read_dominates { WaitSource::RtRead } else { WaitSource::RtWrite };
+    ResolvedSrcWait {
+        target: raw_target,
+        source,
+        downgraded_to_write: false,
+        kept_conservative: false,
+        gfx_step_outcome: None,
+    }
+}
+
+#[inline]
+fn record_gfx_step_outcome(outcome: GfxStepOutcome) {
+    match outcome {
+        GfxStepOutcome::Decoupled => {
+            GFX_STEP_DECOUPLED.fetch_add(1, Ordering::Relaxed);
         }
-    } else {
-        ResolvedSrcWait {
-            target: raw_target,
-            source: WaitSource::RtWrite,
-            downgraded_to_write: false,
-            kept_conservative: false,
+        GfxStepOutcome::Kept(reason) => {
+            GFX_STEP_KEPT_CONSERVATIVE.fetch_add(1, Ordering::Relaxed);
+            match reason {
+                GfxStepReason::Sparse => {
+                    GFX_STEP_REASON_SPARSE.fetch_add(1, Ordering::Relaxed);
+                }
+                GfxStepReason::RtWrite => {
+                    GFX_STEP_REASON_RT_WRITE.fetch_add(1, Ordering::Relaxed);
+                }
+                GfxStepReason::BufWrite => {
+                    GFX_STEP_REASON_BUF_WRITE.fetch_add(1, Ordering::Relaxed);
+                }
+                GfxStepReason::NonStream => {
+                    GFX_STEP_REASON_NON_STREAM.fetch_add(1, Ordering::Relaxed);
+                }
+                GfxStepReason::Conservative
+                | GfxStepReason::Decoupled
+                | GfxStepReason::DecoupledIfPureStream => {}
+            }
         }
     }
 }
@@ -1595,7 +1761,7 @@ fn launch_ready(
         return;
     };
     list.close();
-    let split_on = split_touch_fence_enabled();
+    let decouple_on = decouple_gfx_step_enabled();
     let pure_stream_only = p.is_pure_stream_only();
     let mut value = q.value.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: closed compute list; `wait_vals` and `rt_tiles` were signalled ahead of this call.
@@ -1612,7 +1778,10 @@ fn launch_ready(
                     q.waited_src[src].fetch_max(raw_target, Ordering::AcqRel);
                     continue;
                 }
-                let resolved = resolve_src_wait(src, raw_target, wait_meta, split_on, pure_stream_only);
+                let resolved = resolve_src_wait(src, raw_target, wait_meta, decouple_on, pure_stream_only);
+                if let Some(outcome) = resolved.gfx_step_outcome {
+                    record_gfx_step_outcome(outcome);
+                }
                 if resolved.downgraded_to_write {
                     WAITS_DOWNGRADED_TO_WRITE.fetch_add(1, Ordering::Relaxed);
                 }
@@ -2103,119 +2272,289 @@ mod tests {
     }
 
     #[test]
-    fn split_touch_fence_env_parsing_defaults_off_and_opts_in() {
-        assert!(!parse_split_touch_fence(None));
-        assert!(!parse_split_touch_fence(Some("")));
-        assert!(!parse_split_touch_fence(Some("0")));
-        assert!(!parse_split_touch_fence(Some("off")));
-        assert!(!parse_split_touch_fence(Some("false")));
-        assert!(!parse_split_touch_fence(Some("no")));
-        assert!(parse_split_touch_fence(Some("1")));
-        assert!(parse_split_touch_fence(Some("on")));
-        assert!(parse_split_touch_fence(Some("true")));
-        assert!(parse_split_touch_fence(Some(" yes ")));
-        assert!(parse_split_touch_fence(Some("TRUE")));
+    fn decouple_gfx_step_env_parsing_defaults_off_and_opts_in() {
+        assert!(!parse_decouple_gfx_step(None));
+        assert!(!parse_decouple_gfx_step(Some("")));
+        assert!(!parse_decouple_gfx_step(Some("0")));
+        assert!(!parse_decouple_gfx_step(Some("off")));
+        assert!(!parse_decouple_gfx_step(Some("false")));
+        assert!(!parse_decouple_gfx_step(Some("no")));
+        assert!(parse_decouple_gfx_step(Some("1")));
+        assert!(parse_decouple_gfx_step(Some("on")));
+        assert!(parse_decouple_gfx_step(Some("true")));
+        assert!(parse_decouple_gfx_step(Some(" yes ")));
+        assert!(parse_decouple_gfx_step(Some("TRUE")));
     }
 
     #[test]
-    fn resolve_src_wait_preserves_invariants_and_downgrades_pure_stream() {
-        let gfx_meta = LaunchWaitMeta {
-            launch_queue: crate::queues::GRAPHICS,
+    fn classify_gfx_step_slice_enforces_all_safety_invariants() {
+        let g = crate::queues::GRAPHICS;
+        let c = crate::queues::COMPUTE;
+        // Disabled -> (0, 0, Conservative)
+        assert_eq!(
+            classify_gfx_step_slice(false, g, true, false, false, GFX_STEP_CLEAN, 10, 20, 30, 40, 100),
+            (0, 0, GfxStepReason::Conservative)
+        );
+        // Non-GRAPHICS queue -> Conservative
+        assert_eq!(
+            classify_gfx_step_slice(true, c, true, false, false, GFX_STEP_CLEAN, 10, 20, 30, 40, 100),
+            (0, 0, GfxStepReason::Conservative)
+        );
+        // Sparse bump or unsignalled pre-wait -> raw_mark, Sparse
+        assert_eq!(
+            classify_gfx_step_slice(true, g, true, true, false, GFX_STEP_CLEAN, 10, 20, 30, 40, 100),
+            (100, 100, GfxStepReason::Sparse)
+        );
+        assert_eq!(
+            classify_gfx_step_slice(true, g, true, false, true, GFX_STEP_CLEAN, 10, 20, 30, 40, 100),
+            (100, 100, GfxStepReason::Sparse)
+        );
+        // Non-targeted -> raw_mark, Conservative
+        assert_eq!(
+            classify_gfx_step_slice(true, g, false, false, false, GFX_STEP_CLEAN, 10, 20, 30, 40, 100),
+            (100, 100, GfxStepReason::Conservative)
+        );
+        // RT write -> raw_mark, RtWrite (takes precedence over BufWrite)
+        assert_eq!(
+            classify_gfx_step_slice(
+                true,
+                g,
+                true,
+                false,
+                false,
+                GFX_STEP_RT_WRITE | GFX_STEP_BUF_WRITE,
+                10,
+                20,
+                30,
+                40,
+                100
+            ),
+            (100, 100, GfxStepReason::RtWrite)
+        );
+        // Buf write or unknown -> raw_mark, BufWrite
+        assert_eq!(
+            classify_gfx_step_slice(true, g, true, false, false, GFX_STEP_BUF_WRITE, 10, 20, 30, 40, 100),
+            (100, 100, GfxStepReason::BufWrite)
+        );
+        assert_eq!(
+            classify_gfx_step_slice(true, g, true, false, false, GFX_STEP_UNKNOWN, 10, 20, 30, 40, 100),
+            (100, 100, GfxStepReason::BufWrite)
+        );
+        // Clean slice, write/buf/copy dominate read -> Decoupled to max(10, 30, 40) = 40
+        assert_eq!(
+            classify_gfx_step_slice(true, g, true, false, false, GFX_STEP_CLEAN, 10, 20, 30, 40, 100),
+            (40, 40, GfxStepReason::Decoupled)
+        );
+        // Clean slice, prior RT read (60) dominates base (40) -> DecoupledIfPureStream (60 vs 40)
+        assert_eq!(
+            classify_gfx_step_slice(true, g, true, false, false, GFX_STEP_CLEAN, 10, 60, 30, 40, 100),
+            (60, 40, GfxStepReason::DecoupledIfPureStream)
+        );
+        // Slice itself read RT -> non-stream keeps raw_mark (100), pure-stream drops to base (40)
+        assert_eq!(
+            classify_gfx_step_slice(true, g, true, false, false, GFX_STEP_RT_READ, 10, 60, 30, 40, 100),
+            (100, 40, GfxStepReason::DecoupledIfPureStream)
+        );
+        // Clamps watermarks to raw_mark
+        assert_eq!(
+            classify_gfx_step_slice(true, g, true, false, false, GFX_STEP_CLEAN, 120, 130, 10, 20, 100),
+            (100, 100, GfxStepReason::Decoupled)
+        );
+        // Zero prior watermarks on clean slice -> decouples all the way to 0
+        assert_eq!(
+            classify_gfx_step_slice(true, g, true, false, false, GFX_STEP_CLEAN, 0, 0, 0, 0, 100),
+            (0, 0, GfxStepReason::Decoupled)
+        );
+    }
+
+    #[test]
+    fn resolve_src_wait_decouples_safe_gfx_step_and_keeps_conservative_guards() {
+        let g = crate::queues::GRAPHICS;
+        let c = crate::queues::COMPUTE;
+        // Decouple OFF -> keeps raw_target (99), no gfx_step outcome.
+        let base_meta = LaunchWaitMeta {
+            launch_queue: g,
             sparse_bumped: false,
             other_non_targeted: false,
             other_rt_read: 50,
             other_rt_write: 30,
+            gfx_step_decoupled_target: 40,
+            gfx_step_decoupled_stream_target: 40,
+            gfx_step_reason: GfxStepReason::Decoupled,
         };
-        // Launching queue `mark` is never narrowed, even with split enabled.
         assert_eq!(
-            resolve_src_wait(crate::queues::GRAPHICS, 99, gfx_meta, true, true),
+            resolve_src_wait(g, 99, base_meta, false, true),
             ResolvedSrcWait {
                 target: 99,
                 source: WaitSource::GfxStep,
                 downgraded_to_write: false,
                 kept_conservative: false,
+                gfx_step_outcome: None,
             }
         );
-        // `sparse::send` bump attributes to CopiesUpload and never narrows.
-        let sparse_meta = LaunchWaitMeta { sparse_bumped: true, ..gfx_meta };
+        // Decouple ON + Decoupled -> lowers 99 to 40.
         assert_eq!(
-            resolve_src_wait(crate::queues::GRAPHICS, 100, sparse_meta, true, true),
+            resolve_src_wait(g, 99, base_meta, true, false),
+            ResolvedSrcWait {
+                target: 40,
+                source: WaitSource::GfxStep,
+                downgraded_to_write: false,
+                kept_conservative: false,
+                gfx_step_outcome: Some(GfxStepOutcome::Decoupled),
+            }
+        );
+        // Decouple ON + Decoupled targeting 0 -> elides wait cleanly.
+        let zero_meta = LaunchWaitMeta {
+            gfx_step_decoupled_target: 0,
+            gfx_step_decoupled_stream_target: 0,
+            ..base_meta
+        };
+        assert_eq!(
+            resolve_src_wait(g, 99, zero_meta, true, false),
+            ResolvedSrcWait {
+                target: 0,
+                source: WaitSource::GfxStep,
+                downgraded_to_write: false,
+                kept_conservative: false,
+                gfx_step_outcome: Some(GfxStepOutcome::Decoupled),
+            }
+        );
+        // DecoupledIfPureStream: pure stream uses 40, non-stream keeps raw_target (99) with NonStream.
+        let stream_meta = LaunchWaitMeta {
+            gfx_step_decoupled_target: 99,
+            gfx_step_decoupled_stream_target: 40,
+            gfx_step_reason: GfxStepReason::DecoupledIfPureStream,
+            ..base_meta
+        };
+        assert_eq!(
+            resolve_src_wait(g, 99, stream_meta, true, true),
+            ResolvedSrcWait {
+                target: 40,
+                source: WaitSource::GfxStep,
+                downgraded_to_write: false,
+                kept_conservative: false,
+                gfx_step_outcome: Some(GfxStepOutcome::Decoupled),
+            }
+        );
+        assert_eq!(
+            resolve_src_wait(g, 99, stream_meta, true, false),
+            ResolvedSrcWait {
+                target: 99,
+                source: WaitSource::GfxStep,
+                downgraded_to_write: false,
+                kept_conservative: false,
+                gfx_step_outcome: Some(GfxStepOutcome::Kept(GfxStepReason::NonStream)),
+            }
+        );
+        // DecoupledIfPureStream where non-stream watermark (60) is still < raw_target (99).
+        let partial_stream_meta = LaunchWaitMeta {
+            gfx_step_decoupled_target: 60,
+            gfx_step_decoupled_stream_target: 40,
+            gfx_step_reason: GfxStepReason::DecoupledIfPureStream,
+            ..base_meta
+        };
+        assert_eq!(
+            resolve_src_wait(g, 99, partial_stream_meta, true, false),
+            ResolvedSrcWait {
+                target: 60,
+                source: WaitSource::GfxStep,
+                downgraded_to_write: false,
+                kept_conservative: false,
+                gfx_step_outcome: Some(GfxStepOutcome::Decoupled),
+            }
+        );
+        // Decoupled target == raw_target does NOT fake-count as decoupled.
+        let same_target = LaunchWaitMeta {
+            gfx_step_decoupled_target: 99,
+            gfx_step_decoupled_stream_target: 99,
+            ..base_meta
+        };
+        assert_eq!(
+            resolve_src_wait(g, 99, same_target, true, true),
+            ResolvedSrcWait {
+                target: 99,
+                source: WaitSource::GfxStep,
+                downgraded_to_write: false,
+                kept_conservative: false,
+                gfx_step_outcome: Some(GfxStepOutcome::Kept(GfxStepReason::Conservative)),
+            }
+        );
+        // `sparse::send` bump attributes CopiesUpload, keeps raw_target, records Sparse reason.
+        let sparse_meta = LaunchWaitMeta { sparse_bumped: true, ..base_meta };
+        assert_eq!(
+            resolve_src_wait(g, 100, sparse_meta, true, true),
             ResolvedSrcWait {
                 target: 100,
                 source: WaitSource::CopiesUpload,
                 downgraded_to_write: false,
                 kept_conservative: false,
+                gfx_step_outcome: Some(GfxStepOutcome::Kept(GfxStepReason::Sparse)),
             }
         );
-
+        // RtWrite / BufWrite keep raw_target and record exact reason.
+        let rt_write_meta = LaunchWaitMeta { gfx_step_reason: GfxStepReason::RtWrite, ..base_meta };
+        assert_eq!(
+            resolve_src_wait(g, 100, rt_write_meta, true, true),
+            ResolvedSrcWait {
+                target: 100,
+                source: WaitSource::GfxStep,
+                downgraded_to_write: false,
+                kept_conservative: false,
+                gfx_step_outcome: Some(GfxStepOutcome::Kept(GfxStepReason::RtWrite)),
+            }
+        );
+        let buf_write_meta = LaunchWaitMeta { gfx_step_reason: GfxStepReason::BufWrite, ..base_meta };
+        assert_eq!(
+            resolve_src_wait(g, 100, buf_write_meta, true, true),
+            ResolvedSrcWait {
+                target: 100,
+                source: WaitSource::GfxStep,
+                downgraded_to_write: false,
+                kept_conservative: false,
+                gfx_step_outcome: Some(GfxStepOutcome::Kept(GfxStepReason::BufWrite)),
+            }
+        );
+        // Opposite-queue waits stay conservative (split_touch_fence removed) with RtRead/RtWrite attribution.
         let cmp_meta = LaunchWaitMeta {
-            launch_queue: crate::queues::COMPUTE,
+            launch_queue: c,
             sparse_bumped: false,
             other_non_targeted: false,
             other_rt_read: 50,
             other_rt_write: 30,
+            gfx_step_decoupled_target: 0,
+            gfx_step_decoupled_stream_target: 0,
+            gfx_step_reason: GfxStepReason::Conservative,
         };
-        // Default OFF (`split_enabled = false`): keeps read watermark and attributes RtRead.
         assert_eq!(
-            resolve_src_wait(crate::queues::GRAPHICS, 50, cmp_meta, false, true),
+            resolve_src_wait(g, 50, cmp_meta, true, true),
             ResolvedSrcWait {
                 target: 50,
                 source: WaitSource::RtRead,
                 downgraded_to_write: false,
                 kept_conservative: false,
+                gfx_step_outcome: None,
             }
         );
-        // Split ON + non-pure-stream (frame BLAS / positions / TLAS / empty): conservative WAR guard.
+        let write_dom = LaunchWaitMeta { other_rt_read: 40, other_rt_write: 50, ..cmp_meta };
         assert_eq!(
-            resolve_src_wait(crate::queues::GRAPHICS, 50, cmp_meta, true, false),
+            resolve_src_wait(g, 50, write_dom, true, true),
             ResolvedSrcWait {
                 target: 50,
-                source: WaitSource::RtRead,
+                source: WaitSource::RtWrite,
                 downgraded_to_write: false,
-                kept_conservative: true,
-            }
-        );
-        // Split ON + proven pure stream: downgrades to write watermark (30).
-        assert_eq!(
-            resolve_src_wait(crate::queues::GRAPHICS, 50, cmp_meta, true, true),
-            ResolvedSrcWait {
-                target: 30,
-                source: WaitSource::RtWrite,
-                downgraded_to_write: true,
                 kept_conservative: false,
+                gfx_step_outcome: None,
             }
         );
-        // Split ON + pure stream + zero prior RT writes: downgrades to 0 (wait elided).
-        let read_only_meta = LaunchWaitMeta { other_rt_write: 0, ..cmp_meta };
-        assert_eq!(
-            resolve_src_wait(crate::queues::GRAPHICS, 50, read_only_meta, true, true),
-            ResolvedSrcWait {
-                target: 0,
-                source: WaitSource::RtWrite,
-                downgraded_to_write: true,
-                kept_conservative: false,
-            }
-        );
-        // Non-targeted opposite queue wait (`LARP_RT_TARGETED_FENCES=0`) never narrows.
         let non_targeted = LaunchWaitMeta { other_non_targeted: true, ..cmp_meta };
         assert_eq!(
-            resolve_src_wait(crate::queues::GRAPHICS, 77, non_targeted, true, true),
+            resolve_src_wait(g, 77, non_targeted, true, true),
             ResolvedSrcWait {
                 target: 77,
                 source: WaitSource::RtWrite,
                 downgraded_to_write: false,
-                kept_conservative: true,
-            }
-        );
-        // Write >= read keeps write watermark with no downgrade or conservative bump.
-        let write_dom = LaunchWaitMeta { other_rt_read: 40, other_rt_write: 50, ..cmp_meta };
-        assert_eq!(
-            resolve_src_wait(crate::queues::GRAPHICS, 50, write_dom, true, true),
-            ResolvedSrcWait {
-                target: 50,
-                source: WaitSource::RtWrite,
-                downgraded_to_write: false,
                 kept_conservative: false,
+                gfx_step_outcome: None,
             }
         );
     }
