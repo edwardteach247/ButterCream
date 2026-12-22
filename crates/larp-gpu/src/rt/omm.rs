@@ -227,10 +227,9 @@ fn device_ok_for(tier: Option<i32>, ids: Option<(u32, u32)>, mode: OmmMode, aske
 }
 
 /// Pure policy check for Tier-0 `100%-opaque` -> `D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE`
-/// promotion (0 B OMM VRAM). Unlike hardware OMM baking (strictly DXR 1.2 + Ada+
-/// `>= 0x2600`), Tier-0 `FLAG_OPAQUE` promotion is also beneficial on DXR 1.1
-/// Ampere GPUs (e.g. RTX 3080 Ti) whenever `LARP_RT_OMM` and `LARP_RT_OMM_TIER0`
-/// are not disabled.
+/// promotion (0 B OMM VRAM). Decoupled from Ada+ 4-state `device_ok()` / `omm_enabled`:
+/// works on DXR 1.1+ GPUs (Ampere, Ada, Blackwell, RDNA 2+) whenever `LARP_OMM_TIER0_OPAQUE`
+/// (or legacy `LARP_RT_OMM_TIER0`) and global `LARP_RT_OMM` are not disabled.
 fn tier0_allowed_for(tier: Option<i32>, mode: OmmMode, tier0_env_on: bool) -> bool {
     tier0_env_on && mode != OmmMode::Off && tier.is_some_and(|t| t >= D3D12_RAYTRACING_TIER_1_1.0)
 }
@@ -327,20 +326,27 @@ pub(crate) fn note_device(device: &ID3D12Device, tier: Option<i32>) {
     SAID.get_or_init(|| {
         let card = ids.map(|(v, d)| format!("{v:04x}:{d:04x}")).unwrap_or_default();
         if disabled {
-            tracing::info!(card, "opacity micromaps: off (LARP_RT_OMM=0)");
+            tracing::info!(card, tier0_opaque = tier0_ok, "opacity micromaps: off (LARP_RT_OMM=0)");
             return;
         }
         match tier {
             Some(t) if t >= d3d12::RAYTRACING_TIER_1_2 && !ok => tracing::info!(
                 card,
-                "opacity micromaps: off by default on this card (NVIDIA before the GeForce RTX 40: no micromap hardware); LARP_RT_OMM=1 turns them on"
+                tier0_opaque = tier0_ok,
+                "opacity micromaps: 4-state hardware OMM off by default on this card (NVIDIA before GeForce RTX 40); Tier-0 FLAG_OPAQUE active on DXR 1.1+ (LARP_OMM_TIER0_OPAQUE=0 disables); LARP_RT_OMM=1 enables 4-state OMM"
             ),
             Some(t) if t >= d3d12::RAYTRACING_TIER_1_2 => tracing::info!(
                 card,
+                tier0_opaque = tier0_ok,
                 "opacity micromaps: the device takes them (ray tracing tier 1.2); none are linked until ray-query \
                  pipelines carry the pre-SM 6.9 micromap flag"
             ),
-            _ => tracing::debug!(card, "opacity micromaps: ray tracing tier below 1.2, off"),
+            Some(t) if t >= D3D12_RAYTRACING_TIER_1_1.0 => tracing::info!(
+                card,
+                tier0_opaque = tier0_ok,
+                "opacity micromaps: ray tracing tier 1.1 (4-state OMM off; Tier-0 FLAG_OPAQUE decoupled and governed by LARP_OMM_TIER0_OPAQUE)"
+            ),
+            _ => tracing::debug!(card, tier0_opaque = tier0_ok, "opacity micromaps: ray tracing tier below 1.1, off"),
         }
     });
 }
@@ -979,6 +985,25 @@ pub(crate) const fn encode_hit_record_bake_flags(base_flags: u32, flags: HitReco
 static HIT_RECORD_BY_GEOM: Mutex<Option<HashMap<(u64, u32), HitRecordFlags>>> = Mutex::new(None);
 static HIT_RECORD_BY_VERTEX: Mutex<Option<HashMap<u64, HitRecordFlags>>> = Mutex::new(None);
 
+/// Derives conservative `grcRtHitRecord` parity flags from live build/geometry metadata
+/// (`V7-A5`). Never invents opaque flags: any dynamic/updatable BLAS (`ALLOW_UPDATE` /
+/// `PERFORM_UPDATE`) or caller-flagged non-opaque record is forced to
+/// `HIT_RECORD_CLASS_TRANSPARENT`, while existing Class-3 and projected shadow-card
+/// guards are preserved conservatively.
+#[inline]
+pub(crate) const fn derive_hit_record_flags(
+    existing: HitRecordFlags,
+    is_dynamic_or_updatable: bool,
+    force_non_opaque: bool,
+) -> HitRecordFlags {
+    let mut flags0 = existing.flags0;
+    let flags1 = existing.flags1;
+    if (is_dynamic_or_updatable || force_non_opaque) && !is_projected_shadow_card(existing) {
+        flags0 = (flags0 & !HIT_RECORD_CLASS_MASK) | HIT_RECORD_CLASS_TRANSPARENT;
+    }
+    HitRecordFlags { flags0, flags1 }
+}
+
 /// Applies `hit_record_flags_for` parity guard registration for `(dest, geometry)`
 /// from an [`AlphaSource`] (syncing both geom and vertex tables when non-default)
 /// and returns the resolved [`HitRecordFlags`] (`V7-A5`, `PEG-5`).
@@ -1134,18 +1159,31 @@ pub(crate) mod tier0 {
         allow_tier0: bool,
     ) -> (Tier0Outcome, u64) {
         let outcome = classify(stats, hit_flags, allow_tier0);
-        if outcome == Tier0Outcome::PromoteFlagOpaque
-            && (desc.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) == 0
-        {
-            desc.Flags = D3D12_RAYTRACING_GEOMETRY_FLAGS(
-                desc.Flags.0 | D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0,
-            );
-            super::BAKE_COUNTS.tier0_opaque_promoted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        } else if matches!(
-            outcome,
-            Tier0Outcome::SkipClass3Transparent | Tier0Outcome::SkipShadowCard
-        ) {
-            super::BAKE_COUNTS.tier0_guard_blocked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if outcome != Tier0Outcome::Disabled {
+            super::BAKE_COUNTS.tier0_checked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        match outcome {
+            Tier0Outcome::PromoteFlagOpaque => {
+                if (desc.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) == 0 {
+                    desc.Flags = D3D12_RAYTRACING_GEOMETRY_FLAGS(
+                        desc.Flags.0 | D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0,
+                    );
+                    super::BAKE_COUNTS
+                        .tier0_opaque_promoted
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Tier0Outcome::KeepNonOpaque => {
+                super::BAKE_COUNTS
+                    .tier0_kept_non_opaque
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Tier0Outcome::SkipClass3Transparent | Tier0Outcome::SkipShadowCard => {
+                super::BAKE_COUNTS
+                    .tier0_guard_blocked
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Tier0Outcome::Disabled => {}
         }
         (outcome, 0)
     }
@@ -1721,7 +1759,9 @@ struct BakeCounts {
     skipped_cached: AtomicU64,
     failed: AtomicU64,
     deferred_rebuilds: AtomicU64,
+    tier0_checked: AtomicU64,
     tier0_opaque_promoted: AtomicU64,
+    tier0_kept_non_opaque: AtomicU64,
     tier0_guard_blocked: AtomicU64,
 }
 
@@ -1730,9 +1770,22 @@ static BAKE_COUNTS: BakeCounts = BakeCounts {
     skipped_cached: AtomicU64::new(0),
     failed: AtomicU64::new(0),
     deferred_rebuilds: AtomicU64::new(0),
+    tier0_checked: AtomicU64::new(0),
     tier0_opaque_promoted: AtomicU64::new(0),
+    tier0_kept_non_opaque: AtomicU64::new(0),
     tier0_guard_blocked: AtomicU64::new(0),
 };
+
+/// Snapshot of live Tier-0 Stage 0 counters:
+/// `(tier0_checked, tier0_promoted, tier0_kept_non_opaque, tier0_guard_blocked)`.
+pub(crate) fn tier0_counts() -> (u64, u64, u64, u64) {
+    (
+        BAKE_COUNTS.tier0_checked.load(Ordering::Relaxed),
+        BAKE_COUNTS.tier0_opaque_promoted.load(Ordering::Relaxed),
+        BAKE_COUNTS.tier0_kept_non_opaque.load(Ordering::Relaxed),
+        BAKE_COUNTS.tier0_guard_blocked.load(Ordering::Relaxed),
+    )
+}
 
 /// Default fallback alpha-test cutoff when no CBV hint or env override applies.
 pub(crate) const DEFAULT_ALPHA_CUTOFF: f32 = 0.5;
@@ -4267,15 +4320,14 @@ pub(crate) fn bake_pending(device: &ID3D12Device, dest: u64, geometries: &[BakeG
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn summary() -> String {
     let (total, ia, mesh, bindless) = vertex_source_counts();
+    let (tier0_checked, tier0_promoted, tier0_kept_non_opaque, tier0_guard_blocked) = tier0_counts();
     format!(
-        "omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} tier0_opaque={} tier0_guard_blocked={}",
+        "omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked}",
         linked(),
         BAKE_COUNTS.dispatched.load(Ordering::Relaxed),
         BAKE_COUNTS.skipped_cached.load(Ordering::Relaxed),
         BAKE_COUNTS.failed.load(Ordering::Relaxed),
         BAKE_COUNTS.deferred_rebuilds.load(Ordering::Relaxed),
-        BAKE_COUNTS.tier0_opaque_promoted.load(Ordering::Relaxed),
-        BAKE_COUNTS.tier0_guard_blocked.load(Ordering::Relaxed),
     )
 }
 
@@ -5295,5 +5347,61 @@ mod tests {
             (tier0::Tier0Outcome::SkipShadowCard, 0)
         );
         assert_eq!(sc_desc.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0, 0);
+    }
+
+    #[test]
+    fn tier0_derive_hit_record_blocks_dynamic_and_cutout_without_overwriting_shadow_cards() {
+        let normal = HitRecordFlags::default();
+        assert_eq!(classify_hit_record(derive_hit_record_flags(normal, false, false)), OmmHitRecordPolicy::Allow);
+
+        // Dynamic/updatable BLASes must never be falsely promoted opaque.
+        let dyn_flags = derive_hit_record_flags(normal, true, false);
+        assert_eq!(classify_hit_record(dyn_flags), OmmHitRecordPolicy::ForceUnknownTransparent);
+        let mut dyn_desc = D3D12_RAYTRACING_GEOMETRY_DESC::default();
+        let all_opaque = tier0::stats_from_special_indices(&[special::FULLY_OPAQUE], normal);
+        assert_eq!(
+            tier0::apply_promotion(&mut dyn_desc, all_opaque, dyn_flags, true),
+            (tier0::Tier0Outcome::SkipClass3Transparent, 0)
+        );
+        assert_eq!(dyn_desc.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0, 0);
+
+        // Cutout / non-opaque geometry forced non-opaque stays non-opaque.
+        let cutout_flags = derive_hit_record_flags(normal, false, true);
+        assert_eq!(classify_hit_record(cutout_flags), OmmHitRecordPolicy::ForceUnknownTransparent);
+        let mut cutout_desc = D3D12_RAYTRACING_GEOMETRY_DESC::default();
+        let stats = tier0::stats_from_special_indices(&[special::FULLY_OPAQUE], cutout_flags);
+        assert!(!stats.is_all_opaque());
+        assert_eq!(
+            tier0::apply_promotion(&mut cutout_desc, stats, cutout_flags, true),
+            (tier0::Tier0Outcome::SkipClass3Transparent, 0)
+        );
+        assert_eq!(cutout_desc.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0, 0);
+
+        // Empty or mixed special indices keep geometry non-opaque and bump counters.
+        let (c0, p0, k0, g0) = tier0_counts();
+        let mut empty_desc = D3D12_RAYTRACING_GEOMETRY_DESC::default();
+        let empty_stats = tier0::stats_from_special_indices(&[], normal);
+        assert_eq!(
+            tier0::apply_promotion(&mut empty_desc, empty_stats, normal, true),
+            (tier0::Tier0Outcome::KeepNonOpaque, 0)
+        );
+        let mut ok_desc = D3D12_RAYTRACING_GEOMETRY_DESC::default();
+        assert_eq!(
+            tier0::apply_promotion(&mut ok_desc, all_opaque, normal, true),
+            (tier0::Tier0Outcome::PromoteFlagOpaque, 0)
+        );
+        let mut blk_desc = D3D12_RAYTRACING_GEOMETRY_DESC::default();
+        assert_eq!(
+            tier0::apply_promotion(&mut blk_desc, all_opaque, dyn_flags, true),
+            (tier0::Tier0Outcome::SkipClass3Transparent, 0)
+        );
+        let (c1, p1, k1, g1) = tier0_counts();
+        assert!(c1 >= c0 + 3 && p1 >= p0 + 1 && k1 >= k0 + 1 && g1 >= g0 + 1);
+
+        // Existing projected shadow-card flags are never clobbered to class-3.
+        let sc = HitRecordFlags::new(0x00200, 0x20);
+        let derived_sc = derive_hit_record_flags(sc, true, true);
+        assert_eq!(derived_sc, sc);
+        assert_eq!(classify_hit_record(derived_sc), OmmHitRecordPolicy::ProjectedShadowCard);
     }
 }
