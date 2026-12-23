@@ -10,6 +10,7 @@
   <a href="https://github.com/edwardteach247/ButterCream/releases/latest"><img src="https://img.shields.io/github/v/release/edwardteach247/ButterCream?label=Release&labelColor=1B1512&color=F4C97A&style=for-the-badge" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-F06E9C?labelColor=1B1512&style=for-the-badge" alt="Windows x64" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-6EE7A8?labelColor=1B1512&style=for-the-badge" alt="GPL-3.0" /></a>
+  <a href="https://fluxer.gg/umf5T7Qd"><img src="https://img.shields.io/badge/Community-Fluxer-F4C97A?labelColor=1B1512&style=for-the-badge" alt="Join ButterCream on Fluxer" /></a>
   <a href="https://ko-fi.com/edwardteach247"><img src="https://img.shields.io/badge/Support-Ko--fi-F06E9C?logo=kofi&logoColor=F4C97A&labelColor=1B1512&style=for-the-badge" alt="Support on Ko-fi" /></a>
 </p>
 
@@ -35,6 +36,7 @@
 
 - **Hit a crash or issue?** The launcher automatically catches unexpected game exits and opens a **Crash Helper** showing the likely cause and 1-click fixes. You can also click **`Fix / Logs`** in the launcher anytime for the built-in **Fast Self-Diagnosis** wizard and live log viewer.
 - **Need to report a bug?** Click **`Report Bug (Zip Logs + GitHub Issues)`** inside the launcher's **`Fix / Logs`** (or Crash Helper) window. It automatically zips your recent logs and system info with your Windows username stripped and opens **[GitHub Issues](https://github.com/edwardteach247/ButterCream/issues)** ready to attach.
+- **Chat with us on Fluxer:** Join **[https://fluxer.gg/umf5T7Qd](https://fluxer.gg/umf5T7Qd)** with bug reports or to discuss new features.
 - **Advanced Reference Docs:** [Controls & DualSense](docs/controls-and-input.md) · [Troubleshooting Details](docs/troubleshooting-and-crashes.md) · [Environment Variables](docs/environment-variables.md) · [Benchmarking & VIper](docs/benchmarking.md)
 
 ---
@@ -59,6 +61,12 @@ $env:RUSTUP_TOOLCHAIN = 'stable'
 cargo build --release -p larp
 # Then copy target\release\larp.exe into your Larp\bin\ folder!
 ```
+
+---
+
+## Community & Feedback
+
+Join us on **[Fluxer](https://fluxer.gg/umf5T7Qd)** with bug reports or to discuss new features!
 
 ---
 
