@@ -1,12 +1,15 @@
-//! The small performance panel: a sleek, compact single-line telemetry bar showing FPS
-//! (plus FG when active), frame time, 1% low, and live GPU edge & hotspot temperatures.
+//! Modern compact F9 performance card: branded ButterCream header, crisp FPS/FG/lows/temp strip,
+//! side-by-side GPU & CPU load progress bars (green <=50%, yellow 50-90%, red >90%), and a live
+//! mini frame-time graph (green >=30 FPS, yellow 15-30 FPS, red <15 FPS).
 
 use super::super::panels::{self, Part};
 use super::canvas::{Align, Canvas};
-use super::paint::{O_COOL, O_HOT, O_LABEL, O_WARM, O_WHITE, Snapshot};
+use super::paint::{
+    O_LABEL, O_WHITE, Snapshot, draw_card_chrome, draw_frametime_graph, draw_load_bar, load_color,
+    temp_colour,
+};
 
-/// The reference's height: layouts are drawn for a screen of this many pixels and scaled to the
-/// screen's own.
+/// The reference height layouts are designed for and scaled from.
 const REF_H: f32 = 941.0;
 
 /// Reference units to pixels for a screen `height` high.
@@ -14,25 +17,13 @@ pub(super) fn scale(height: u32) -> f32 {
     (height as f32 / REF_H).max(0.5)
 }
 
-#[inline]
-fn temp_colour(temp_c: i32, warm_at: i32, hot_at: i32) -> [u8; 3] {
-    if temp_c >= hot_at {
-        O_HOT
-    } else if temp_c >= warm_at {
-        O_WARM
-    } else {
-        O_COOL
-    }
-}
-
-/// The small panel: compact dark-glass telemetry pill with crisp vertical dividers and thermal
-/// color-coding for GPU edge and hotspot temperatures.
+/// Paints the compact F9 telemetry card.
 pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     let k = scale(height) * panels::scale();
     let pal = super::super::palette();
-    // Each group is separated by a crisp 1px vertical divider.
-    let mut groups: Vec<Vec<(String, i32, [u8; 3])>> = Vec::with_capacity(5);
+    let show_detail = panels::shows(Part::SmallDetail);
 
+    let mut groups: Vec<Vec<(String, i32, [u8; 3])>> = Vec::with_capacity(4);
     let mut fps_group = vec![
         (format!("{:.0}", s.fps), 600, O_WHITE),
         ("FPS".into(), 400, O_LABEL),
@@ -43,72 +34,79 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     }
     groups.push(fps_group);
 
-    if panels::shows(Part::SmallDetail) {
+    if show_detail && s.counted {
         groups.push(vec![
-            (format!("{:.1}", s.frame_ms), 600, O_WHITE),
-            ("ms".into(), 400, O_LABEL),
+            ("1%".into(), 400, O_LABEL),
+            (format!("{:.0}", s.low1_fps), 600, O_WHITE),
         ]);
-        if s.counted {
-            groups.push(vec![
-                ("1%".into(), 400, O_LABEL),
-                (format!("{:.0}", s.low1_fps), 600, O_WHITE),
-            ]);
-        }
     }
-
     if let Some(edge) = s.gpu_edge_c {
         groups.push(vec![
             ("GPU".into(), 400, O_LABEL),
-            (format!("{edge}°C"), 600, temp_colour(edge, 75, 85)),
+            (format!("{edge}°C"), 600, temp_colour(edge, 75, 85, &pal)),
         ]);
     }
     if let Some(hot) = s.gpu_hotspot_c {
         groups.push(vec![
             ("HOT".into(), 400, O_LABEL),
-            (format!("{hot}°C"), 600, temp_colour(hot, 88, 98)),
+            (format!("{hot}°C"), 600, temp_colour(hot, 88, 98, &pal)),
         ]);
     }
 
-    let size = 12.5;
-    let bar_h = 22.0;
+    let pad_l = 10.0;
+    let pad_r = 9.0;
     let header_ref_h = 18.0;
-    let header_text_size = 9.8;
-    let header_brand_size = 9.8;
-    let pad_left = 10.0;
-    let pad_right = 9.0;
-    let intra_gap = 4.0;
-    let sep_pad = 7.0;
+    let stat_ref_h = 22.0;
+    let bars_ref_h = 16.0;
+    let graph_ref_h = 21.0;
+    let graph_gap_ref = 4.0;
+    let bot_pad_ref = 5.0;
 
     let logo_d = ((header_ref_h - 4.0) * k).round().max(12.0) as u32;
     let header_h_px = ((header_ref_h * k).ceil() as u32).max(logo_d + 2);
     let divider_h_px = (1.0 * k).round().max(1.0) as u32;
-    let body_y_px = header_h_px + divider_h_px;
-    let body_h_px = (bar_h * k).ceil() as u32;
-    let h = body_y_px + body_h_px;
-    let mut c = Canvas::new((1400.0 * k).ceil() as u32, h);
-    c.k = k;
+    let stat_y_px = header_h_px + divider_h_px;
+    let stat_h_px = (stat_ref_h * k).ceil() as u32;
+    let bars_y_px = stat_y_px + stat_h_px;
+    let bars_h_px = (bars_ref_h * k).ceil() as u32;
+    let graph_y_px = bars_y_px + bars_h_px + (graph_gap_ref * k).round() as u32;
+    let graph_h_px = if show_detail {
+        (graph_ref_h * k).ceil() as u32
+    } else {
+        0
+    };
+    let h = if show_detail {
+        graph_y_px + graph_h_px + (bot_pad_ref * k).ceil() as u32
+    } else {
+        bars_y_px + bars_h_px + ((bot_pad_ref - 1.0) * k).ceil() as u32
+    };
 
-    // Compact branded header row: mini cupcake logo + "ButterCream" (Gold) + "vX.Y.Z" (Vanilla).
+    let scratch_w = (900.0 * k).ceil() as u32;
+    let mut text_layer = Canvas::new(scratch_w, h);
+    text_layer.k = k;
+
+    // 1. Header width & text: cupcake logo + "ButterCream" (Gold) + "vX.Y.Z" (Vanilla) + optional ms on right.
     let version = super::super::logo::version_label();
-    let logo_x = ((pad_left - 2.0) * k).round() as i32;
+    let header_text_size = 9.8;
+    let logo_x = ((pad_l - 2.0) * k).round() as i32;
     let logo_y = ((header_h_px.saturating_sub(logo_d)) / 2) as i32;
-    let header_mid_px = header_h_px as f32 * 0.5;
-    let mut hx_px = (logo_x as f32) + logo_d as f32 + 5.0 * k;
-    let brand_drawn = header_brand_size * super::canvas::FIGURES;
-    hx_px += c.text(
-        hx_px,
-        header_mid_px - brand_drawn * 0.58 * k,
-        header_brand_size * k,
+    let header_mid = header_h_px as f32 * 0.5;
+    let mut hx = logo_x as f32 + logo_d as f32 + 5.0 * k;
+    let brand_drawn = header_text_size * super::canvas::FIGURES;
+    hx += text_layer.text(
+        hx,
+        header_mid - brand_drawn * 0.58 * k,
+        header_text_size * k,
         600,
         pal.accent,
         1.0,
         Align::Left,
         "ButterCream",
     );
-    hx_px += 4.0 * k;
-    hx_px += c.text(
-        hx_px,
-        header_mid_px - header_text_size * 0.60 * k,
+    hx += 4.0 * k;
+    hx += text_layer.text(
+        hx,
+        header_mid - header_text_size * 0.60 * k,
         header_text_size * k,
         400,
         O_WHITE,
@@ -116,11 +114,21 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         Align::Left,
         &version,
     );
+    let ms_text = if show_detail {
+        Some(format!("{:.1} ms", s.frame_ms))
+    } else {
+        None
+    };
+    let ms_w = ms_text
+        .as_deref()
+        .map_or(0.0, |t| text_layer.measure(9.2 * k, 400, t) + 12.0 * k);
 
-    // Compact telemetry row below the header divider.
-    let mut x = pad_left;
+    // 2. Hero telemetry row width & text.
+    let size = 12.2;
+    let intra_gap = 4.0;
+    let sep_pad = 7.0;
+    let mut x = pad_l;
     let mut sep_xs: Vec<f32> = Vec::with_capacity(groups.len().saturating_sub(1));
-
     for (gi, group) in groups.iter().enumerate() {
         if gi > 0 {
             x += sep_pad;
@@ -136,10 +144,10 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
             } else {
                 (size, 0.0)
             };
-            let mid = bar_h * 0.5 - lift;
-            x += c.text(
+            let mid = stat_ref_h * 0.5 - lift;
+            x += text_layer.text(
                 x * k,
-                body_y_px as f32 + (mid - drawn * 0.62) * k,
+                stat_y_px as f32 + (mid - drawn * 0.62) * k,
                 size * k,
                 *weight,
                 *colour,
@@ -150,50 +158,108 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         }
     }
 
-    let body_w_px = (x + pad_right) * k;
-    let head_w_px = hx_px + pad_right * k;
-    let w = (body_w_px.max(head_w_px).ceil() as u32).min(c.w);
+    let min_bars_w = if show_detail { 236.0 * k } else { 188.0 * k };
+    let head_w_px = hx + ms_w + pad_r * k;
+    let body_w_px = (x + pad_r) * k;
+    let w = (body_w_px.max(head_w_px).max(min_bars_w).ceil() as u32).min(text_layer.w);
+
+    // Right-aligned live frame time in header strip.
+    if let Some(t) = ms_text.as_deref() {
+        let col = if s.frame_ms > 0.0 {
+            super::paint::frametime_color(s.frame_ms as f32, &pal)
+        } else {
+            O_LABEL
+        };
+        text_layer.text_right(
+            w as f32 - pad_r * k,
+            header_mid - 9.0 * 0.60 * k,
+            9.0 * k,
+            400,
+            col,
+            0.96,
+            t,
+        );
+    }
+
+    // Build final card canvas: elevated header tint + chrome + graph + load bars + crisp text.
     let mut out = Canvas::new(w, h);
     out.k = k;
-    // Slightly richer elevated mocha strip behind the compact header row.
-    out.fill_rect(0, 0, w as i32, header_h_px as i32, pal.bg_elevated, 0.34);
-    for row in 0..h {
-        let from = (row * c.w * 4) as usize;
-        let to = (row * w * 4) as usize;
-        let src_row = &c.px[from..from + (w * 4) as usize];
-        let dst_row = &mut out.px[to..to + (w * 4) as usize];
-        if row < header_h_px {
-            // Composite text/halo cleanly over the elevated header tint.
-            for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
-                let a = f32::from(s[3]) / 255.0;
-                if a > 0.0 {
-                    let keep = 1.0 - a;
-                    d[0] = (f32::from(s[0]) + f32::from(d[0]) * keep).round().min(255.0) as u8;
-                    d[1] = (f32::from(s[1]) + f32::from(d[1]) * keep).round().min(255.0) as u8;
-                    d[2] = (f32::from(s[2]) + f32::from(d[2]) * keep).round().min(255.0) as u8;
-                    d[3] = (f32::from(s[3]) + f32::from(d[3]) * keep).round().min(255.0) as u8;
-                }
-            }
-        } else {
-            dst_row.copy_from_slice(src_row);
-        }
+    out.fill_rect(0, 0, w as i32, header_h_px as i32, pal.bg_elevated, 0.36);
+
+    // Side-by-side GPU & CPU utilization progress bars (green <=50%, yellow 50-90%, red >90%).
+    let inner_x = pad_l * k;
+    let inner_w = (w as f32 - (pad_l + pad_r) * k).max(40.0);
+    let bar_col_gap = 12.0 * k;
+    let col_w = (inner_w - bar_col_gap) * 0.5;
+    let bar_h = (6.0 * k).round().max(5.0);
+    let bar_mid = bars_y_px as f32 + bars_h_px as f32 * 0.5;
+    let bar_y = bar_mid - bar_h * 0.5;
+    let lbl_sz = 9.0 * k;
+    let val_sz = 9.4 * k;
+
+    for (idx, (label, pct)) in [("GPU", s.gpu_util_pct), ("CPU", s.cpu_util_pct)]
+        .into_iter()
+        .enumerate()
+    {
+        let cx = inner_x + idx as f32 * (col_w + bar_col_gap);
+        let lbl_w = out.text(
+            cx,
+            bar_mid - lbl_sz * 0.60,
+            lbl_sz,
+            400,
+            O_LABEL,
+            0.95,
+            Align::Left,
+            label,
+        );
+        let val_str = pct
+            .filter(|v| v.is_finite())
+            .map_or_else(|| "—".to_owned(), |v| format!("{:.0}%", v.clamp(0.0, 100.0)));
+        let val_col = pct.map_or(O_LABEL, |v| load_color(v, &pal));
+        let val_w = out.measure(val_sz, 600, "100%");
+        let track_x = cx + lbl_w + 4.5 * k;
+        let track_w = (cx + col_w - val_w - 4.5 * k - track_x).max(16.0 * k);
+        draw_load_bar(&mut out, track_x, bar_y, track_w, bar_h, pct, &pal);
+        out.text_right(
+            cx + col_w,
+            bar_mid - val_sz * super::canvas::FIGURES * 0.56,
+            val_sz,
+            600,
+            val_col,
+            1.0,
+            &val_str,
+        );
     }
+
+    // Mini frame-time graph (green >=30 FPS, yellow 15-30 FPS, red <15 FPS).
+    if show_detail {
+        draw_frametime_graph(
+            &mut out,
+            inner_x,
+            graph_y_px as f32,
+            inner_w,
+            graph_h_px as f32,
+            &s.frame_times,
+            &pal,
+            false,
+        );
+    }
+
+    // Composite header & hero text layer cleanly over the header tint and card surface.
+    out.composite_over(&text_layer);
 
     // Crisp anti-aliased ButterCream Cupcake emblem in the compact header.
     let sprite = super::super::logo::cupcake_sprite(logo_d, &pal);
     out.blend_rgba_sprite(logo_x, logo_y, logo_d, &sprite);
 
-    // Subtle horizontal rule separating header strip from telemetry row.
-    out.fill_rect(0, header_h_px as i32, w as i32, divider_h_px as i32, O_LABEL, 0.22);
-
-    // Subtle 1px vertical dividers between telemetry groups.
+    // Subtle 1px vertical dividers between hero telemetry groups.
     let sep_w = (1.0 * k).round().max(1.0) as i32;
     let sep_margin = (5.0 * k).round() as i32;
-    let sep_h = (body_h_px as i32 - sep_margin * 2).max(2);
+    let sep_h = (stat_h_px as i32 - sep_margin * 2).max(2);
     for sx in sep_xs {
         out.fill_rect(
             (sx * k).round() as i32,
-            body_y_px as i32 + sep_margin,
+            stat_y_px as i32 + sep_margin,
             sep_w,
             sep_h,
             O_LABEL,
@@ -201,25 +267,6 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         );
     }
 
-    // Crisp 1px warm-oat dark-glass outline + 2px vertical ButterCream Gold -> Berry Rose left accent bar.
-    let border = (1.0 * k).round().max(1.0) as i32;
-    let accent = (2.0 * k).round().max(2.0) as i32;
-    out.fill_rect(0, 0, w as i32, border, O_LABEL, 0.22);
-    out.fill_rect(0, h as i32 - border, w as i32, border, O_LABEL, 0.22);
-    out.fill_rect(w as i32 - border, 0, border, h as i32, O_LABEL, 0.22);
-    let rows_denom = (h.saturating_sub(1)).max(1) as f32;
-    for py in 0..h {
-        let t = py as f32 / rows_denom;
-        let col = [
-            (f32::from(pal.accent[0]) + (f32::from(pal.accent_2[0]) - f32::from(pal.accent[0])) * t)
-                .round() as u8,
-            (f32::from(pal.accent[1]) + (f32::from(pal.accent_2[1]) - f32::from(pal.accent[1])) * t)
-                .round() as u8,
-            (f32::from(pal.accent[2]) + (f32::from(pal.accent_2[2]) - f32::from(pal.accent[2])) * t)
-                .round() as u8,
-        ];
-        out.fill_rect(0, py as i32, accent, 1, col, 0.94);
-    }
-
+    draw_card_chrome(&mut out, w, h, header_h_px, &pal);
     out
 }
