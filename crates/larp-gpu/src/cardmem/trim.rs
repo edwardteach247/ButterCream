@@ -350,6 +350,7 @@ fn run_urgent_pass(include_pc: bool, rt_over_bytes: u64, run_shared_tail: bool) 
     let mut reclaimed = 0u64;
     reclaimed = reclaimed.saturating_add(crate::texheap::drain_spares_now(0));
     reclaimed = reclaimed.saturating_add(crate::texheap::drain_empty_blocks_now(0));
+    crate::texheap::wake_compaction();
     let (parked_bytes, parked_evicted) = crate::texheap::make::evict_for_budget(u64::MAX);
     if !parked_evicted.is_empty() {
         crate::host::retire_release(0, parked_evicted);
