@@ -9,17 +9,18 @@
 
     NOTE ON `llvm-bolt` vs `larp.exe`:
     `llvm-bolt` does not support Windows PE/COFF binaries (and is not installed locally).
-    Host `larp.exe` code layout is handled by 2-stage LLVM PGO + Fat-LTO via
-    `scripts\build-pgo.ps1`. This script targets only the guest PE32+ executable
-    (`game_scarlett_master.exe`) via ButterCream's native `larp-bolt` crate.
+    Host `larp.exe` code layout is handled by 2-stage (or optional CS-PGO) LLVM PGO +
+    ThinLTO + `lld-link` `/call-graph-profile-sort` via `scripts\build-pgo.ps1`. This script
+    targets only the guest PE32+ executable (`game_scarlett_master.exe`) via ButterCream's native
+    `larp-bolt` crate.
 .EXAMPLE
     .\scripts\bolt\run-larp-bolt.ps1 -ProfilePath "C:\path\to\report.csv"
 .EXAMPLE
-    .\scripts\bolt\run-larp-bolt.ps1 -ProfilePath "report.csv","lbr_edges.csv" -HotBudgetMb 6 -AslrBase 0x7ff6a1200000
+    .\scripts\bolt\run-larp-bolt.ps1 -ProfilePath "report.csv","lbr_edges.csv" -HotBudgetMb 3 -AslrBase 0x7ff6a1200000
 .EXAMPLE
-    .\scripts\bolt\run-larp-bolt.ps1 -UProfSessionDir "C:\path\to\AMDuProf-Attached-..." -HotBudgetMb 8
+    .\scripts\bolt\run-larp-bolt.ps1 -UProfSessionDir "C:\path\to\AMDuProf-Attached-..." -Source uprof-css -HotBudgetMb 3
 .EXAMPLE
-    .\scripts\bolt\run-larp-bolt.ps1 -EtlPath "C:\path\to\trace.etl" -HotBudgetMb 6
+    .\scripts\bolt\run-larp-bolt.ps1 -EtlPath "C:\path\to\trace.etl" -Source etw-stackwalk -HotBudgetMb 3
 #>
 [CmdletBinding()]
 param(
@@ -28,10 +29,12 @@ param(
     [string[]]$ProfilePath = @(),
     [string]$UProfSessionDir = '',
     [string]$EtlPath = '',
+    [ValidateSet('auto', 'flat', 'etw-stackwalk', 'uprof-css')]
+    [string]$Source = 'auto',
     [string]$AslrBase = '',
     [string]$ImageBase = '',
     [ValidateRange(1, 16)]
-    [int]$HotBudgetMb = 6,
+    [int]$HotBudgetMb = 3,
     [ValidateRange(0, 4)]
     [int]$Hops = 1,
     [string]$BoltExe = '',
@@ -90,12 +93,24 @@ if (-not $WorkDir) {
     $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) 'larp-bolt-work'
 }
 
+if ($Source -eq 'etw-stackwalk' -and -not $EtlPath -and $resolvedProfiles.Count -eq 0) {
+    throw '-Source etw-stackwalk requires -EtlPath (or pre-exported -ProfilePath).'
+}
+if ($Source -eq 'uprof-css' -and -not $UProfSessionDir -and $resolvedProfiles.Count -eq 0) {
+    throw '-Source uprof-css requires -UProfSessionDir (or pre-exported -ProfilePath).'
+}
+
 if ($UProfSessionDir) {
     if (-not (Test-Path -LiteralPath $UProfSessionDir -PathType Container)) {
         throw "AMD uProf session directory not found: '$UProfSessionDir'"
     }
+    $wantUprofCss = ($Source -eq 'uprof-css') -or ($Source -eq 'auto')
     $existingCsv = Join-Path $UProfSessionDir 'report.csv'
+    $existingHasCallGraph = $false
     if (Test-Path -LiteralPath $existingCsv -PathType Leaf) {
+        $existingHasCallGraph = [bool](Select-String -LiteralPath $existingCsv -Pattern 'CALL\s*GRAPH|CALLSTACK|CALLER\s*,|PARENT\s*,|\bCSS\b' -Quiet -ErrorAction SilentlyContinue)
+    }
+    if ((Test-Path -LiteralPath $existingCsv -PathType Leaf) -and (-not $wantUprofCss -or $existingHasCallGraph -or $Source -eq 'flat')) {
         Write-Host "[larp-bolt] Reusing existing uProf report: $existingCsv"
         $resolvedProfiles.Add((Resolve-Path -LiteralPath $existingCsv).Path)
     } else {
@@ -104,12 +119,31 @@ if ($UProfSessionDir) {
             throw "AMDuProfCLI.exe not found on PATH; cannot convert '$UProfSessionDir'."
         }
         New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
-        $uprofOut = Join-Path $WorkDir 'uprof-report'
-        New-Item -ItemType Directory -Path $uprofOut -Force | Out-Null
-        Write-Host "[larp-bolt] Exporting AMD uProf session -> $uprofOut"
-        & $uprofCli.Source report --input-dir $UProfSessionDir --cutoff 0 --report-output $uprofOut
-        if ($LASTEXITCODE -ne 0) {
-            throw "AMDuProfCLI report failed with exit code $LASTEXITCODE."
+        if ($wantUprofCss) {
+            $uprofOut = Join-Path $WorkDir 'uprof-css-report'
+            New-Item -ItemType Directory -Path $uprofOut -Force | Out-Null
+            Write-Host "[larp-bolt] Exporting AMD uProf call-graph/CSS report (-g --detail) -> $uprofOut"
+            & $uprofCli.Source report --input-dir $UProfSessionDir -g --detail --cutoff 0 --report-output $uprofOut
+            if ($LASTEXITCODE -ne 0) {
+                if ($Source -eq 'uprof-css') {
+                    throw "AMDuProfCLI call-graph/CSS report (-g --detail) failed with exit code $LASTEXITCODE."
+                }
+                Write-Warning "AMDuProfCLI -g --detail failed (exit $LASTEXITCODE); retrying flat report."
+                $uprofOut = Join-Path $WorkDir 'uprof-report'
+                New-Item -ItemType Directory -Path $uprofOut -Force | Out-Null
+                & $uprofCli.Source report --input-dir $UProfSessionDir --cutoff 0 --report-output $uprofOut
+                if ($LASTEXITCODE -ne 0) {
+                    throw "AMDuProfCLI report failed with exit code $LASTEXITCODE."
+                }
+            }
+        } else {
+            $uprofOut = Join-Path $WorkDir 'uprof-report'
+            New-Item -ItemType Directory -Path $uprofOut -Force | Out-Null
+            Write-Host "[larp-bolt] Exporting AMD uProf session -> $uprofOut"
+            & $uprofCli.Source report --input-dir $UProfSessionDir --cutoff 0 --report-output $uprofOut
+            if ($LASTEXITCODE -ne 0) {
+                throw "AMDuProfCLI report failed with exit code $LASTEXITCODE."
+            }
         }
         $genCsv = Join-Path $uprofOut 'report.csv'
         if (-not (Test-Path -LiteralPath $genCsv -PathType Leaf)) {
@@ -149,6 +183,29 @@ if ($EtlPath) {
         }
     }
     $resolvedProfiles.Add($etwTxt)
+
+    $wantEtwStacks = ($Source -eq 'etw-stackwalk') -or ($Source -eq 'auto')
+    if ($wantEtwStacks) {
+        $etwStacks = Join-Path $WorkDir 'etw_stacks.txt'
+        Write-Host "[larp-bolt] Exporting ETW call stacks (xperf -a stack -process larp.exe -butterfly 1) -> $etwStacks"
+        & $xperf.Source -i $EtlPath -o $etwStacks -a stack -process larp.exe -butterfly 1
+        $stackExit = $LASTEXITCODE
+        $stackBytes = if (Test-Path -LiteralPath $etwStacks -PathType Leaf) { (Get-Item -LiteralPath $etwStacks).Length } else { 0 }
+        if ($stackExit -ne 0 -or $stackBytes -eq 0) {
+            Write-Warning "xperf -a stack -process larp.exe produced exit=$stackExit bytes=$stackBytes; retrying without -process filter."
+            & $xperf.Source -i $EtlPath -o $etwStacks -a stack -butterfly 1
+            $stackExit = $LASTEXITCODE
+            $stackBytes = if (Test-Path -LiteralPath $etwStacks -PathType Leaf) { (Get-Item -LiteralPath $etwStacks).Length } else { 0 }
+        }
+        if ($stackExit -ne 0 -or $stackBytes -eq 0) {
+            if ($Source -eq 'etw-stackwalk') {
+                throw "xperf call-stack export failed (exit=$stackExit, bytes=$stackBytes) for '$EtlPath'."
+            }
+            Write-Warning "ETW trace did not yield call-stack edges (exit=$stackExit, bytes=$stackBytes); continuing with flat profile only."
+        } else {
+            $resolvedProfiles.Add($etwStacks)
+        }
+    }
 }
 
 if ($resolvedProfiles.Count -eq 0) {
@@ -229,7 +286,8 @@ if (-not $NoVerify) {
 }
 
 Write-Host '[larp-bolt] Note: llvm-bolt does not support Windows PE/COFF (not installed locally).'
-Write-Host '[larp-bolt] Host larp.exe layout is handled by LLVM PGO + Fat-LTO (scripts\build-pgo.ps1).'
+Write-Host '[larp-bolt] Host larp.exe layout is handled by LLVM PGO + ThinLTO + lld-link /call-graph-profile-sort (scripts\build-pgo.ps1).'
+Write-Host "[larp-bolt] Source   : $Source"
 Write-Host "[larp-bolt] Binary   : $BoltExe"
 Write-Host "[larp-bolt] Input    : $inFull (read-only)"
 Write-Host "[larp-bolt] Output   : $outFull"

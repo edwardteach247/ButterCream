@@ -8,12 +8,18 @@
 //!    `larp.exe (16708), 12345, 0.42, larp-image-...dll!0x7ff612345000`
 //!    (and `module+0x<rva>` offset syntax).
 //! 3. **Simple RVA/VA CSV / TSV**: `0x1450705ff,1234` or `0x50705ff 1234`.
-//! 4. **LBR / call-edge CSV / text**:
+//! 4. **LBR / dynamic call-edge / stackwalk formats**:
 //!    - `0xsrc -> 0xdst, weight` (or `=>`, `:`, whitespace)
 //!    - `E,0xsrc,0xdst,weight` / `edge,0xsrc,0xdst,weight`
 //!    - `0xsrc,0xdst,weight` (or module-qualified `"larp-image...!0xsrc","larp-image...!0xdst",weight`)
+//!    - **Folded call stacks**: `caller;mid;callee <weight>` (root -> leaf; emits adjacent edges)
+//!    - **ETW `xperf -a dumper` `Stack,` rows**: `Stack, ts, tid, leaf, caller, ...` (leaf -> root)
+//!    - **ETW `xperf -a stack -butterfly` & stackwalk blocks**: caller/callee `->` continuation chains
+//!      and `Stackwalk` / `CallStack` indented frame lists (leaf -> root)
+//!    - **AMD uProf call-graph / CSS CSV**: header-driven `CALLER,CALLEE,...,WEIGHT` tables
+//!      and `CALL GRAPH` / `CSS` sections with `<-` parent / `->` child sub-rows (or `PARENTS`/`CHILDREN`)
 //! 5. **ASLR-rebased runtime VAs**: explicit `--aslr-base` / `--image-base`,
-//!    profile metadata lines (`# aslr_base=0x...`, `ImageLoad, ..., larp-image...`),
+//!    profile metadata lines (`# aslr_base=0x...`, `ImageLoad`/`I-DCStart, ..., larp-image...`),
 //!    or 64 KiB-aligned inference when all VAs fall outside canonical `ImageBase`.
 
 use std::collections::HashMap;
@@ -112,10 +118,14 @@ impl ProfileData {
         let mut rows: Vec<ParsedRow> = Vec::new();
         let mut header_base: Option<u64> = None;
         let expected_hash = self.expected_module_hash.as_deref();
+        let mut state = StackParseState::default();
 
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() {
+                state.flush_stack_block(&mut rows);
+                state.reset_butterfly_chain();
+                state.csv_edge_layout = None;
                 continue;
             }
             if aslr_base.is_none() && header_base.is_none() {
@@ -126,12 +136,22 @@ impl ProfileData {
             if line.starts_with('#') {
                 continue;
             }
+            if state.consume_line(line, raw_line, expected_hash, &mut rows) {
+                continue;
+            }
+            if parse_folded_stack_line(line, expected_hash, &mut rows) {
+                continue;
+            }
+            if parse_etw_dumper_stack_line(line, expected_hash, &mut rows) {
+                continue;
+            }
             if let Some(edge) = parse_edge_row(line, expected_hash) {
                 rows.push(edge);
             } else if let Some(sample) = parse_sample_row(line, expected_hash) {
                 rows.push(sample);
             }
         }
+        state.flush_stack_block(&mut rows);
 
         let (effective_base, inferred) = if let Some(b) = aslr_base {
             (Some(b), false)
@@ -343,12 +363,13 @@ fn extract_explicit_base(line: &str, expected_hash: Option<&str>) -> Option<u64>
         }
     }
 
-    // ETW/xperf `ImageLoad` / module summary line mentioning the title module.
+    // ETW/xperf `ImageLoad` / `I-DCStart` / module summary line mentioning the title module.
     if is_title_module(&lower, expected_hash)
         && !lower.contains("!0x")
         && !lower.contains("+0x")
         && (lower.contains("imageload")
             || lower.contains("image_load")
+            || lower.contains("i-dcstart")
             || lower.contains("module")
             || lower.starts_with('#'))
     {
@@ -463,6 +484,574 @@ fn parse_addr_token(
         return Some(RawAddr::VaOrRva(val));
     }
     None
+}
+
+fn split_csv_fields(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i <= bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i == bytes.len() {
+            if !out.is_empty() && s.trim_end().ends_with(',') {
+                out.push("");
+            }
+            break;
+        }
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'"' {
+                end += 1;
+            }
+            out.push(&s[start..end]);
+            i = (end + 1).min(bytes.len());
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            } else {
+                break;
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            out.push(s[start..i].trim());
+            if i < bytes.len() {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CsvEdgeLayout {
+    caller_col: usize,
+    callee_col: usize,
+    weight_col: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CssRole {
+    Parent,
+    Child,
+}
+
+#[derive(Debug, Default)]
+struct StackParseState {
+    // `xperf -a stack -butterfly` state
+    in_butterfly_section: bool,
+    butterfly_weight: f64,
+    butterfly_prev_frame: Option<RawAddr>,
+    // Indented `Stackwalk` / `CallStack` frame block (leaf -> caller)
+    in_stack_block: bool,
+    stack_block_weight: f64,
+    stack_block_frames: Vec<Option<RawAddr>>,
+    // `AMDuProfCLI` header-driven call-graph CSV & CSS section state
+    csv_edge_layout: Option<CsvEdgeLayout>,
+    in_uprof_callgraph: bool,
+    uprof_current_fn: Option<RawAddr>,
+    uprof_role: Option<CssRole>,
+    uprof_weight_col: Option<usize>,
+}
+
+impl StackParseState {
+    fn reset_butterfly_chain(&mut self) {
+        self.butterfly_prev_frame = None;
+        self.butterfly_weight = 0.0;
+    }
+
+    fn flush_stack_block(&mut self, rows: &mut Vec<ParsedRow>) {
+        if self.in_stack_block && self.stack_block_weight > 0.0 {
+            // ETW stackwalk blocks list leaf -> caller -> root.
+            for win in self.stack_block_frames.windows(2) {
+                if let (Some(callee), Some(caller)) = (win[0], win[1]) {
+                    rows.push(ParsedRow::Edge(caller, callee, self.stack_block_weight));
+                }
+            }
+        }
+        self.in_stack_block = false;
+        self.stack_block_weight = 0.0;
+        self.stack_block_frames.clear();
+    }
+
+    fn consume_line(
+        &mut self,
+        line: &str,
+        raw_line: &str,
+        expected_hash: Option<&str>,
+        rows: &mut Vec<ParsedRow>,
+    ) -> bool {
+        let lower = line.to_ascii_lowercase();
+
+        // 1. Collect indented frames belonging to an active `Stackwalk`/`CallStack` block.
+        if self.in_stack_block {
+            if let Some(frame) = parse_stack_block_frame(line, raw_line, expected_hash) {
+                self.stack_block_frames.push(frame);
+                return true;
+            }
+            self.flush_stack_block(rows);
+        }
+
+        // 2. Section dividers and headers for `xperf -a stack -butterfly`.
+        if line.starts_with("===") || line.starts_with("---") {
+            self.reset_butterfly_chain();
+            if lower.contains("caller")
+                || lower.contains("parent")
+                || lower.contains("callee")
+                || lower.contains("child")
+            {
+                self.in_butterfly_section = true;
+            } else {
+                self.in_butterfly_section = false;
+            }
+            return true;
+        }
+        if lower.starts_with("function:") || lower.starts_with("symbol:") {
+            self.reset_butterfly_chain();
+            return true;
+        }
+
+        // 3. Multi-line `Stackwalk` / `CallStack` block header (e.g. `Stackwalk (weight=12):` or `CallStack, 12`).
+        if let Some(w) = parse_stack_block_header(line) {
+            self.flush_stack_block(rows);
+            self.in_stack_block = true;
+            self.stack_block_weight = w;
+            return true;
+        }
+
+        // 4. `xperf -a stack -butterfly` caller/callee path entries and `->` continuations.
+        if self.in_butterfly_section {
+            if let Some(rest) = line.strip_prefix("->") {
+                if let (Some(prev), Some(next), true) = (
+                    self.butterfly_prev_frame,
+                    parse_addr_token(rest.trim(), true, expected_hash),
+                    self.butterfly_weight > 0.0,
+                ) {
+                    rows.push(ParsedRow::Edge(prev, next, self.butterfly_weight));
+                    self.butterfly_prev_frame = Some(next);
+                } else {
+                    self.butterfly_prev_frame = parse_addr_token(rest.trim(), true, expected_hash);
+                }
+                return true;
+            }
+            if let Some((w, frame_opt)) = parse_butterfly_head_line(line, expected_hash) {
+                self.butterfly_weight = w;
+                self.butterfly_prev_frame = frame_opt;
+                return true;
+            }
+            if lower.contains("hits") && lower.contains("function") {
+                return true;
+            }
+        }
+
+        // 5. `AMDuProfCLI` top-level section transitions.
+        if is_uprof_callgraph_banner(&lower) {
+            self.in_uprof_callgraph = true;
+            self.uprof_current_fn = None;
+            self.uprof_role = None;
+            self.csv_edge_layout = None;
+            self.uprof_weight_col = None;
+            return true;
+        }
+        if is_uprof_other_section_banner(&lower) {
+            self.in_uprof_callgraph = false;
+            self.uprof_current_fn = None;
+            self.uprof_role = None;
+            self.csv_edge_layout = None;
+            self.uprof_weight_col = None;
+            return true;
+        }
+
+        // 6. Header-driven CSV edge table (`CALLER,CALLEE,...,WEIGHT` / `PARENT,CHILD,SAMPLES`).
+        if line.contains(',') {
+            let cols = split_csv_fields(line);
+            if let Some(layout) = detect_csv_edge_layout(&cols) {
+                self.csv_edge_layout = Some(layout);
+                return true;
+            }
+            if self.in_uprof_callgraph {
+                if let Some(wcol) = detect_uprof_callgraph_weight_col(&cols) {
+                    self.uprof_weight_col = wcol;
+                    self.uprof_role = None;
+                    return true;
+                }
+            }
+            if let Some(layout) = self.csv_edge_layout {
+                let is_arrow_or_prefix =
+                    line.contains("->") || line.contains("=>") || strip_edge_prefix(line).is_some();
+                if !is_arrow_or_prefix && cols.len() >= 3 {
+                    if let (Some(ct), Some(dt)) =
+                        (cols.get(layout.caller_col), cols.get(layout.callee_col))
+                    {
+                        let caller = parse_addr_token(ct, false, expected_hash);
+                        let callee = parse_addr_token(dt, false, expected_hash);
+                        let weight = layout
+                            .weight_col
+                            .and_then(|wi| cols.get(wi))
+                            .and_then(|s| parse_first_weight(s))
+                            .or_else(|| {
+                                cols.iter()
+                                    .enumerate()
+                                    .filter(|&(idx, _)| {
+                                        idx != layout.caller_col && idx != layout.callee_col
+                                    })
+                                    .find_map(|(_, s)| parse_first_weight(s))
+                            });
+                        if let (Some(c), Some(d), Some(w)) = (caller, callee, weight) {
+                            rows.push(ParsedRow::Edge(c, d, w));
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 7. `AMDuProfCLI` `CALL GRAPH` / `CSS` parent/child sub-rows.
+        if self.in_uprof_callgraph {
+            if let Some(role) = parse_uprof_role_banner(&lower) {
+                self.uprof_role = Some(role);
+                return true;
+            }
+            let cols = if line.contains(',') {
+                split_csv_fields(line)
+            } else {
+                vec![line]
+            };
+            let first = cols[0].trim();
+            let (explicit_role, frame_str) = if let Some(rest) = first.strip_prefix("<-") {
+                (Some(CssRole::Parent), rest.trim())
+            } else if let Some(rest) = first.strip_prefix("->") {
+                (Some(CssRole::Child), rest.trim())
+            } else {
+                (None, first)
+            };
+
+            if let Some(role) = explicit_role {
+                if let (Some(cur), Some(other)) = (
+                    self.uprof_current_fn,
+                    parse_addr_token(frame_str, true, expected_hash),
+                ) {
+                    if let Some(w) = pick_uprof_weight(&cols, self.uprof_weight_col) {
+                        let edge = match role {
+                            CssRole::Parent => ParsedRow::Edge(other, cur, w),
+                            CssRole::Child => ParsedRow::Edge(cur, other, w),
+                        };
+                        rows.push(edge);
+                    }
+                }
+                return true;
+            }
+
+            if let Some(role) = self.uprof_role {
+                if let (Some(cur), Some(other)) = (
+                    self.uprof_current_fn,
+                    parse_addr_token(frame_str, true, expected_hash),
+                ) {
+                    if let Some(w) = pick_uprof_weight(&cols, self.uprof_weight_col) {
+                        let edge = match role {
+                            CssRole::Parent => ParsedRow::Edge(other, cur, w),
+                            CssRole::Child => ParsedRow::Edge(cur, other, w),
+                        };
+                        rows.push(edge);
+                    }
+                }
+                return true;
+            }
+
+            // Pivot/header function row inside a `CALL GRAPH` section.
+            if let Some(addr) = parse_addr_token(frame_str, true, expected_hash) {
+                self.uprof_current_fn = Some(addr);
+                self.uprof_role = None;
+                if let Some(w) = cols.get(1).and_then(|s| parse_first_weight(s)) {
+                    rows.push(ParsedRow::Sample(addr, w));
+                }
+                return true;
+            }
+            if frame_str.contains("!0x") || frame_str.contains("+0x") {
+                // Foreign module pivot row inside `CALL GRAPH`: clear current_fn so
+                // subsequent `<-`/`->` rows never attach to a stale title function.
+                self.uprof_current_fn = None;
+                self.uprof_role = None;
+                return true;
+            }
+        }
+
+        false
+    }
+}
+
+fn is_uprof_callgraph_banner(lower: &str) -> bool {
+    let t = lower.trim().trim_matches('"').trim_end_matches(':');
+    matches!(
+        t,
+        "call graph"
+            | "callgraph"
+            | "call stack"
+            | "call stacks"
+            | "callstack"
+            | "callstack sampling"
+            | "css"
+            | "css summary"
+            | "call graph summary"
+    )
+}
+
+fn is_uprof_other_section_banner(lower: &str) -> bool {
+    let t = lower.trim().trim_matches('"').trim_end_matches(':');
+    matches!(
+        t,
+        "hot functions"
+            | "function summary"
+            | "module summary"
+            | "summary"
+            | "profile details"
+            | "process summary"
+            | "thread summary"
+            | "event list"
+            | "metrics"
+    )
+}
+
+fn parse_uprof_role_banner(lower: &str) -> Option<CssRole> {
+    let t = lower.trim().trim_matches('"').trim_end_matches(':').trim();
+    if matches!(t, "parents" | "callers" | "parent" | "caller") {
+        Some(CssRole::Parent)
+    } else if matches!(t, "children" | "callees" | "child" | "callee") {
+        Some(CssRole::Child)
+    } else {
+        None
+    }
+}
+
+fn detect_uprof_callgraph_weight_col(cols: &[&str]) -> Option<Option<usize>> {
+    if cols.len() < 2 {
+        return None;
+    }
+    let c0 = cols[0].trim().to_ascii_lowercase();
+    if !matches!(c0.as_str(), "function" | "symbol" | "parent" | "child" | "caller" | "callee") {
+        return None;
+    }
+    let mut best: Option<usize> = None;
+    for (idx, col) in cols.iter().enumerate().skip(1) {
+        let h = col.trim().to_ascii_lowercase();
+        if h.contains("inclusive") || h.contains("total") || h.contains("edge") || h.contains("count") {
+            best = Some(idx);
+            break;
+        }
+        if best.is_none() && (h.contains("sample") || h.contains("hit") || h.contains("weight") || h.contains('%')) {
+            best = Some(idx);
+        }
+    }
+    Some(best)
+}
+
+fn pick_uprof_weight(cols: &[&str], preferred_col: Option<usize>) -> Option<f64> {
+    if let Some(wi) = preferred_col {
+        if let Some(w) = cols.get(wi).and_then(|s| parse_first_weight(s)) {
+            return Some(w);
+        }
+    }
+    cols.iter().skip(1).find_map(|s| parse_first_weight(s))
+}
+
+fn detect_csv_edge_layout(cols: &[&str]) -> Option<CsvEdgeLayout> {
+    if cols.len() < 3 {
+        return None;
+    }
+    let mut caller_col: Option<usize> = None;
+    let mut callee_col: Option<usize> = None;
+    let mut weight_col: Option<usize> = None;
+    let mut inclusive_col: Option<usize> = None;
+    for (idx, raw) in cols.iter().enumerate() {
+        let h = raw.trim().to_ascii_lowercase();
+        if h.contains("module") {
+            continue;
+        }
+        if caller_col.is_none()
+            && matches!(
+                h.as_str(),
+                "caller" | "caller function" | "parent" | "parent function" | "from" | "src" | "source" | "source function"
+            )
+        {
+            caller_col = Some(idx);
+        } else if callee_col.is_none()
+            && matches!(
+                h.as_str(),
+                "callee" | "callee function" | "child" | "child function" | "to" | "dst" | "target" | "target function"
+            )
+        {
+            callee_col = Some(idx);
+        } else if inclusive_col.is_none()
+            && (h.contains("inclusive") || h.contains("edge") || h.contains("call count"))
+        {
+            inclusive_col = Some(idx);
+        } else if weight_col.is_none()
+            && (h.contains("sample") || h.contains("count") || h.contains("hit") || h.contains("weight") || h == "%")
+        {
+            weight_col = Some(idx);
+        }
+    }
+    match (caller_col, callee_col) {
+        (Some(c), Some(d)) if c != d => Some(CsvEdgeLayout {
+            caller_col: c,
+            callee_col: d,
+            weight_col: inclusive_col.or(weight_col),
+        }),
+        _ => None,
+    }
+}
+
+fn parse_stack_block_header(line: &str) -> Option<f64> {
+    let lower = line.to_ascii_lowercase();
+    let is_hdr = lower.starts_with("stackwalk")
+        || lower.starts_with("callstack")
+        || lower.starts_with("call stack");
+    if !is_hdr || lower.contains(';') {
+        return None;
+    }
+    // Avoid matching top-level uProf banners that contain no weight/colon block marker.
+    if matches!(lower.trim_end_matches(':'), "call stack" | "callstack" | "call stacks")
+        && !line.ends_with(':')
+    {
+        return None;
+    }
+    for tok in line.split([' ', '\t', ',', '(', ')', '=', ':']) {
+        if let Some(w) = parse_first_weight(tok) {
+            return Some(w);
+        }
+    }
+    Some(1.0)
+}
+
+fn parse_stack_block_frame(
+    line: &str,
+    raw_line: &str,
+    expected_hash: Option<&str>,
+) -> Option<Option<RawAddr>> {
+    let indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
+    let mut body = line.trim();
+    if let Some(after_hash) = body.strip_prefix('#') {
+        let digits = after_hash.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 {
+            body = after_hash[digits..].trim_start_matches([' ', '\t', ':', ')']);
+        }
+    } else if let Some(after_br) = body.strip_prefix('[') {
+        if let Some(close) = after_br.find(']') {
+            if after_br[..close].bytes().all(|b| b.is_ascii_digit()) {
+                body = after_br[close + 1..].trim_start();
+            }
+        }
+    }
+    if body.is_empty() {
+        return None;
+    }
+    let first_tok = body.split_whitespace().next()?;
+    if let Some(addr) = parse_addr_token(first_tok, false, expected_hash) {
+        return Some(Some(addr));
+    }
+    if indented && (first_tok.contains('!') || first_tok.contains('+')) {
+        // Known non-title frame inside an active stack block: preserve gap so we
+        // never fabricate an edge across a foreign module.
+        return Some(None);
+    }
+    None
+}
+
+fn parse_butterfly_head_line(line: &str, expected_hash: Option<&str>) -> Option<(f64, Option<RawAddr>)> {
+    let mut parts = line.split_whitespace();
+    let w_tok = parts.next()?.replace(',', "");
+    let weight: f64 = w_tok.parse().ok()?;
+    if !(weight.is_finite() && weight > 0.0) {
+        return None;
+    }
+    let second = parts.next()?;
+    let frame_tok = if second.ends_with('%') {
+        parts.next()?
+    } else {
+        second
+    };
+    let frame = parse_addr_token(frame_tok, true, expected_hash);
+    if frame.is_some() || frame_tok.contains("!0x") || frame_tok.contains("+0x") || frame_tok.contains('!') {
+        Some((weight, frame))
+    } else {
+        None
+    }
+}
+
+/// Parses a folded call-stack line (`caller;mid;callee <weight>`, root -> leaf),
+/// emitting adjacent `(caller, callee, weight)` edges for title-image frames.
+fn parse_folded_stack_line(
+    line: &str,
+    expected_hash: Option<&str>,
+    rows: &mut Vec<ParsedRow>,
+) -> bool {
+    let Some((stack_part, weight_str)) = line.rsplit_once(|c: char| c.is_ascii_whitespace()) else {
+        return false;
+    };
+    let stack_trim = stack_part.trim_end();
+    if !stack_trim.contains(';') || stack_trim.ends_with(';') || stack_trim.contains(',') {
+        return false;
+    }
+    let w_tok = weight_str.trim();
+    if w_tok.starts_with("0x") || w_tok.starts_with("0X") {
+        return false;
+    }
+    let Some(weight) = parse_first_weight(w_tok) else {
+        return false;
+    };
+    let frames: Vec<&str> = stack_trim.split(';').map(str::trim).collect();
+    if frames.len() < 2 {
+        return false;
+    }
+    let parsed: Vec<Option<RawAddr>> = frames
+        .iter()
+        .map(|f| parse_addr_token(f, false, expected_hash))
+        .collect();
+    if !parsed.iter().any(|p| p.is_some()) {
+        return false;
+    }
+    for win in parsed.windows(2) {
+        if let (Some(caller), Some(callee)) = (win[0], win[1]) {
+            rows.push(ParsedRow::Edge(caller, callee, weight));
+        }
+    }
+    true
+}
+
+/// Parses an ETW `xperf -a dumper` `Stack,` event row:
+/// `Stack, <timestamp>, <tid>, <leaf>, <caller>, ..., <root>` (leaf -> caller order).
+fn parse_etw_dumper_stack_line(
+    line: &str,
+    expected_hash: Option<&str>,
+    rows: &mut Vec<ParsedRow>,
+) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if !lower.starts_with("stack,") {
+        return false;
+    }
+    let cols = split_csv_fields(line);
+    if cols.len() < 5 {
+        return false;
+    }
+    let parsed: Vec<Option<RawAddr>> = cols[3..]
+        .iter()
+        .map(|f| parse_addr_token(f, false, expected_hash))
+        .collect();
+    for win in parsed.windows(2) {
+        if let (Some(callee), Some(caller)) = (win[0], win[1]) {
+            rows.push(ParsedRow::Edge(caller, callee, 1.0));
+        }
+    }
+    true
 }
 
 fn parse_edge_row(line: &str, expected_hash: Option<&str>) -> Option<ParsedRow> {
@@ -808,5 +1397,117 @@ larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
         assert_eq!(parse_hex_u64(" 140000000 "), Some(0x1_4000_0000));
         assert_eq!(parse_hex_u64(""), None);
         assert_eq!(parse_hex_u64("0xzz"), None);
+    }
+
+    #[test]
+    fn parses_folded_call_stacks_and_filters_foreign_modules() {
+        let aslr = 0x7ff6_a120_0000u64;
+        let text = format!(
+            "# aslr_base=0x{aslr:x}\n\
+             larp.exe!main;larp-image-b99f876b74d4a77f.dll!0x{:x};larp-image-b99f876b74d4a77f.dll!0x{:x};larp-image-b99f876b74d4a77f.dll!0x{:x} 42\n\
+             larp-image-b99f876b74d4a77f.dll+0x1000;ntdll.dll!0x7ff800001000;larp-image-b99f876b74d4a77f.dll+0x3000 99\n\
+             larp-image-cb71456919aada87.dll!0x{:x};larp-image-cb71456919aada87.dll!0x{:x} 500\n\
+             larp-image-b99f876b74d4a77f.dll+0x2000;larp-image-b99f876b74d4a77f.dll+0x3000\t12.5\n",
+            aslr + 0x1000,
+            aslr + 0x2000,
+            aslr + 0x3000,
+            aslr + 0x4000,
+            aslr + 0x5000
+        );
+        let mut p = ProfileData::default();
+        p.set_expected_module_hash(Some("b99f876b74d4a77f"));
+        let samples = p.parse_str(&text, 0x1_4000_0000, 0x1000, 0x10000);
+        assert_eq!(samples, 0);
+        assert_eq!(p.edges_matched, 3);
+        assert!((p.edges[&(0x1000, 0x2000)] - 42.0).abs() < 1e-9);
+        assert!((p.edges[&(0x2000, 0x3000)] - 54.5).abs() < 1e-9);
+        assert!(!p.edges.contains_key(&(0x1000, 0x3000)), "must not bridge across ntdll");
+        assert!(!p.edges.contains_key(&(0x4000, 0x5000)), "foreign title hash must be skipped");
+    }
+
+    #[test]
+    fn parses_xperf_stackwalk_dumper_and_butterfly_blocks() {
+        let aslr = 0x7ff6_b000_0000u64;
+        let text = format!(
+            "I-DCStart, larp.exe (1234), 0x{aslr:x}, 0x0b000000, larp-image-b99f876b74d4a77f.dll\n\
+             Stack, 123456, 4120, larp-image-b99f876b74d4a77f.dll!0x{:x}, larp-image-b99f876b74d4a77f.dll!0x{:x}, larp-image-b99f876b74d4a77f.dll!0x{:x}\n\
+             Stackwalk (weight=15):\n\
+               #0 larp-image-b99f876b74d4a77f.dll!0x{:x}\n\
+               #1 ntdll.dll!0x7ff800002000\n\
+               #2 larp-image-b99f876b74d4a77f.dll!0x{:x}\n\
+             Stackwalk (weight=20):\n\
+               larp-image-b99f876b74d4a77f.dll!0x{:x}\n\
+               larp-image-b99f876b74d4a77f.dll!0x{:x}\n\
+             \n\
+             -------------------------------------------------------------------------------\n\
+             Function: larp-image-b99f876b74d4a77f.dll!0x{:x}\n\
+             --- Callers (Parents) ---\n\
+               800  8.0%  larp-image-b99f876b74d4a77f.dll!0x{:x}\n\
+                          -> larp-image-b99f876b74d4a77f.dll!0x{:x}\n\
+             --- Callees (Children) ---\n\
+               250  2.5%  larp-image-b99f876b74d4a77f.dll!0x{:x}\n\
+                          -> larp-image-b99f876b74d4a77f.dll!0x{:x}\n",
+            aslr + 0x3000,
+            aslr + 0x2000,
+            aslr + 0x1000,
+            aslr + 0x4000,
+            aslr + 0x1000,
+            aslr + 0x5000,
+            aslr + 0x4000,
+            aslr + 0x2000,
+            aslr + 0x1000,
+            aslr + 0x2000,
+            aslr + 0x2000,
+            aslr + 0x3000
+        );
+        let mut p = ProfileData::default();
+        p.set_expected_module_hash(Some("b99f876b74d4a77f"));
+        let samples = p.parse_str(&text, 0x1_4000_0000, 0x1000, 0x10000);
+        assert_eq!(samples, 0);
+        assert_eq!(p.detected_base, Some(aslr));
+        assert!(!p.base_inferred);
+        // Dumper leaf->caller: (0x2000 -> 0x3000, 1) and (0x1000 -> 0x2000, 1).
+        // Stackwalk #1 gaps across ntdll (no 0x1000 -> 0x4000 edge).
+        // Stackwalk #2 leaf->caller: (0x4000 -> 0x5000, 20).
+        // Butterfly callers: (0x1000 -> 0x2000, 800); callees: (0x2000 -> 0x3000, 250).
+        assert_eq!(p.edges_matched, 5);
+        assert!((p.edges[&(0x1000, 0x2000)] - 801.0).abs() < 1e-9);
+        assert!((p.edges[&(0x2000, 0x3000)] - 251.0).abs() < 1e-9);
+        assert!((p.edges[&(0x4000, 0x5000)] - 20.0).abs() < 1e-9);
+        assert!(!p.edges.contains_key(&(0x1000, 0x4000)), "must not bridge across ntdll");
+    }
+
+    #[test]
+    fn parses_uprof_callgraph_and_css_csv_rows() {
+        let csv = r#"
+CALL GRAPH
+FUNCTION,SELF SAMPLES,INCLUSIVE SAMPLES,SELF %
+"larp-image-b99f876b74d4a77f.dll!0x140002000",50,300,15.0%
+"  <- larp-image-b99f876b74d4a77f.dll!0x140001000",0,200,10.0%
+"  -> larp-image-b99f876b74d4a77f.dll!0x140003000",0,120,6.0%
+"  -> larp-image-cb71456919aada87.dll!0x140004000",0,999,50.0%
+"larp-image-cb71456919aada87.dll!0x140009000",10,100,1.0%
+"  -> larp-image-b99f876b74d4a77f.dll!0x140005000",0,100,1.0%
+
+CALLER,CALLER MODULE,CALLEE,CALLEE MODULE,SELF SAMPLES,INCLUSIVE SAMPLES
+"larp-image-b99f876b74d4a77f.dll!0x140001000",larp-image,"larp-image-b99f876b74d4a77f.dll!0x140002000",larp-image,0,75
+"larp-image-b99f876b74d4a77f.dll!0x140003000",larp-image,"ntdll.dll!0x7ff800001000",ntdll.dll,0,50
+
+HOT FUNCTIONS
+"larp-image-b99f876b74d4a77f.dll!0x140006000",12.5%,1.0%
+"#;
+        let mut p = ProfileData::default();
+        p.set_expected_module_hash(Some("b99f876b74d4a77f"));
+        let samples = p.parse_str(csv, 0x1_4000_0000, 0x1000, 0x10000);
+        // 1 pivot self sample (0x2000 = 50) + 1 HOT FUNCTIONS sample (0x6000 = 12.5).
+        assert_eq!(samples, 2);
+        assert!((p.samples[&0x2000] - 50.0).abs() < 1e-9);
+        assert!((p.samples[&0x6000] - 12.5).abs() < 1e-9);
+        // 3 valid edges: (0x1000 -> 0x2000: 200 + 75), (0x2000 -> 0x3000: 120).
+        assert_eq!(p.edges_matched, 3);
+        assert!((p.edges[&(0x1000, 0x2000)] - 275.0).abs() < 1e-9);
+        assert!((p.edges[&(0x2000, 0x3000)] - 120.0).abs() < 1e-9);
+        assert!(!p.edges.contains_key(&(0x2000, 0x4000)), "foreign callee must be skipped");
+        assert!(!p.edges.contains_key(&(0x9000, 0x5000)), "foreign pivot must clear current_fn");
     }
 }

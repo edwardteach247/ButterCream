@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    2-Stage LLVM Profile-Guided Optimization (PGO) + ThinLTO-750 build pipeline for ButterCream.
+    2-Stage (or optional 3-Stage CS-PGO) LLVM Profile-Guided Optimization (PGO) + lld-link call-graph sort pipeline for ButterCream.
 .DESCRIPTION
     Stage 1 compiles an instrumented release binary (`lto="thin"`, `codegen-units=16`, `--cfg larp_pgo_gen`)
     so cross-crate inlining and CFG hashes stay closely aligned with Stage 2 while keeping Stage 1
@@ -9,16 +9,21 @@
     `keys_clear_noon` -> 3x cold `HighwayGlide` [`63.5 / 75.5 / 151.0 m/s`] -> 4x Vice City explosion chaos)
     across `maxfps144`, `1440p`, and `infgpu` (CPU-bound hot paths + full multi-biome city tour + high-speed
     asset streaming + viper_bench vehicle-spawn & explosion chaos) against an isolated `LARP_CACHE_DIR`. `llvm-profdata merge` combines all `.profraw` files
-    into `merged.profdata`. Stage 2 compiles the final PGO + `x86-64-v3` release binary (default `lto="thin"`,
-    `codegen-units=16`, `-HotCallsiteThreshold 0` — proven V6 uProf `inst_access` winner: `-7.94 MB` exe,
-    `+2.9 FPS` `infgpu` [`60.9 FPS` / `30.4` 1%], `+1.0 FPS` `maxfps`, `40.3 FPS` `1440p` by eliminating
-    Zen 4 OpCache/L1i thrash in `draw.rs`; opt-in `-Stage2Lto fat`, `-Stage2Cgu <n>`, and `-HotCallsiteThreshold <n>` for LTO/inliner A/B).
+    into `merged.profdata`. Optional `-ContextSensitive` (`-CsPgo`) adds Stage 1b LLVM CS-PGO instrumentation
+    via `lld-link` `/lto-cs-profile-generate` -> train -> `llvm-profdata merge` -> `/lto-cs-profile-file:<cs-merged.profdata>`.
+    Stage 2 compiles the final PGO + `x86-64-v3` release binary (default `lto="thin"`, `codegen-units=16`,
+    `-HotCallsiteThreshold 0` — proven V6 uProf `inst_access` winner), linking with rustup's `lld-link.exe`
+    (`/call-graph-profile-sort` + `/print-symbol-order:<PgoDir>\symbol-order.txt`) by default when available
+    (opt-out via `-UseMsvcLink` or `-UseLld:$false`; opt-in `-Stage2Lto fat`, `-Stage2Cgu <n>`, and
+    `-HotCallsiteThreshold <n>` for LTO/inliner A/B).
 .EXAMPLE
     .\scripts\build-pgo.ps1
 .EXAMPLE
     .\scripts\build-pgo.ps1 -SkipTrain
 .EXAMPLE
-    .\scripts\build-pgo.ps1 -SkipTrain -Stage2Lto thin -Stage2Cgu 1 -HotCallsiteThreshold 750
+    .\scripts\build-pgo.ps1 -ContextSensitive
+.EXAMPLE
+    .\scripts\build-pgo.ps1 -SkipTrain -UseMsvcLink -Stage2Lto thin -Stage2Cgu 1 -HotCallsiteThreshold 750
 #>
 [CmdletBinding()]
 param(
@@ -32,6 +37,10 @@ param(
     [int]$Stage2Cgu = 16,
     [ValidateRange(0, 100000)]
     [int]$HotCallsiteThreshold = 0,
+    [switch]$UseLld = $true,
+    [switch]$UseMsvcLink,
+    [Alias('CsPgo')]
+    [switch]$ContextSensitive,
     [switch]$SkipTrain,
     [switch]$AlsoBuildDiag,
     [switch]$AlsoBuildDiagAndTracy
@@ -49,6 +58,43 @@ $remapFlags = @(
     "--remap-path-prefix=$repoRoot=/src"
 )
 
+function Invoke-PgoTrainTours {
+    param(
+        [Parameter(Mandatory = $true)][string]$StageTag,
+        [Parameter(Mandatory = $true)][string]$BenchScript,
+        [Parameter(Mandatory = $true)][string]$CombinedTour,
+        [Parameter(Mandatory = $true)][string]$ProfPat,
+        [Parameter(Mandatory = $true)][string]$CacheDir,
+        [Parameter(Mandatory = $true)][string]$WarmMode,
+        [Parameter(Mandatory = $true)][string]$TrainOutRoot
+    )
+
+    Write-Host "[build-pgo] ${StageTag} Training 1/3: tour-explosion_highway maxfps (144 Hz, 8 scenes incl. 3x cold HighwayGlide)..."
+    & $BenchScript -Tour $CombinedTour -Profile release -Mode maxfps -Cycle 0 -Label "$StageTag-explosion-hwy-maxfps144" -OutRoot $TrainOutRoot -ExtraEnv @{
+        LARP_CACHE_DIR    = $CacheDir
+        LARP_WARM         = $WarmMode
+        LARP_FRAME_RATE   = '144'
+        LLVM_PROFILE_FILE = $ProfPat
+    }
+    if ($LASTEXITCODE -ne 0) { throw "$StageTag training tour 1 failed (exit $LASTEXITCODE)." }
+
+    Write-Host "[build-pgo] ${StageTag} Training 2/3: tour-explosion_highway 1440p (8 scenes incl. 3x cold HighwayGlide)..."
+    & $BenchScript -Tour $CombinedTour -Profile release -Mode 1440p -Cycle 0 -Label "$StageTag-explosion-hwy-1440p" -OutRoot $TrainOutRoot -ExtraEnv @{
+        LARP_CACHE_DIR    = $CacheDir
+        LARP_WARM         = $WarmMode
+        LLVM_PROFILE_FILE = $ProfPat
+    }
+    if ($LASTEXITCODE -ne 0) { throw "$StageTag training tour 2 failed (exit $LASTEXITCODE)." }
+
+    Write-Host "[build-pgo] ${StageTag} Training 3/3: tour-explosion_highway infgpu (CPU-bound + streaming hot paths)..."
+    & $BenchScript -Tour $CombinedTour -Profile release -Mode infgpu -Cycle 0 -Label "$StageTag-explosion-hwy-infgpu" -OutRoot $TrainOutRoot -ExtraEnv @{
+        LARP_CACHE_DIR    = $CacheDir
+        LARP_WARM         = $WarmMode
+        LLVM_PROFILE_FILE = $ProfPat
+    }
+    if ($LASTEXITCODE -ne 0) { throw "$StageTag training tour 3 failed (exit $LASTEXITCODE)." }
+}
+
 Push-Location -LiteralPath $repoRoot
 try {
     $sysroot = (& rustc --print sysroot).Trim()
@@ -60,17 +106,42 @@ try {
         throw "llvm-profdata.exe not found at '$profdata'. Run: rustup component add llvm-tools"
     }
 
+    $lldLink = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\gcc-ld\lld-link.exe'
+    $lldExplicitlyRequested = $PSBoundParameters.ContainsKey('UseLld') -and [bool]$UseLld
+    if ($UseMsvcLink -or -not $UseLld) {
+        $effectiveUseLld = $false
+    } elseif (Test-Path -LiteralPath $lldLink -PathType Leaf) {
+        $effectiveUseLld = $true
+    } elseif ($lldExplicitlyRequested) {
+        throw "lld-link.exe not found at '$lldLink'. Install rustup llvm-tools/toolchain or pass -UseMsvcLink / -UseLld:`$false."
+    } else {
+        Write-Warning "lld-link.exe not found at '$lldLink'; falling back to MSVC link.exe (no /call-graph-profile-sort or CS-PGO)."
+        $effectiveUseLld = $false
+    }
+
+    if ($ContextSensitive -and -not $effectiveUseLld) {
+        throw '-ContextSensitive (-CsPgo) requires rustup lld-link.exe (remove -UseMsvcLink / -UseLld:$false).'
+    }
+
     New-Item -ItemType Directory -Path $PgoDir -Force | Out-Null
     $merged = Join-Path $PgoDir 'merged.profdata'
+    $csMerged = Join-Path $PgoDir 'cs-merged.profdata'
+    $symbolOrderPath = Join-Path $PgoDir 'symbol-order.txt'
+    $benchScript = Join-Path $repoRoot 'scripts\bench\buttercream-bench.ps1'
+    $combinedTourHelper = Join-Path $repoRoot 'scripts\bench\new-combined-tour.ps1'
+    $larpExe = Join-Path $repoRoot 'target\release\larp.exe'
 
     if (-not $SkipTrain) {
-        $busy = Get-Process -Name larp,nsys,wpr,tracy-capture,cargo,rustc,link -ErrorAction SilentlyContinue
+        $busy = Get-Process -Name larp,nsys,wpr,tracy-capture,cargo,rustc,link,lld-link -ErrorAction SilentlyContinue
         if ($busy) {
             throw "Refusing to start PGO training while host is busy: $($busy.Name -join ', ')"
         }
 
         Remove-Item -Path (Join-Path $PgoDir '*.profraw') -ErrorAction SilentlyContinue
         Remove-Item -Path $merged -ErrorAction SilentlyContinue
+        if ($ContextSensitive) {
+            Remove-Item -Path $csMerged -ErrorAction SilentlyContinue
+        }
 
         Write-Host '[build-pgo] Stage 1: building PGO-instrumented release binary (lto=thin, cgu=16)...'
         $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', "profile-generate=$PgoDir", '-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static', '--cfg', 'larp_pgo_gen') + $remapFlags) -join $sep)
@@ -85,10 +156,7 @@ try {
         Remove-Item -Path (Join-Path $PgoDir '*.profraw') -ErrorAction SilentlyContinue
 
         $profPat = Join-Path $PgoDir 'larp-train-%p-%m.profraw'
-        $benchScript = Join-Path $repoRoot 'scripts\bench\buttercream-bench.ps1'
-        $combinedTourHelper = Join-Path $repoRoot 'scripts\bench\new-combined-tour.ps1'
         $combinedTour = & $combinedTourHelper -OutPath (Join-Path $PgoDir 'explosion_highway.txt')
-        $larpExe = Join-Path $repoRoot 'target\release\larp.exe'
 
         Write-Host "[build-pgo] Ensuring warm PSO cache in '$CacheDir' before training..."
         $prevCacheDir = [Environment]::GetEnvironmentVariable('LARP_CACHE_DIR', 'Process')
@@ -107,30 +175,7 @@ try {
         }
         if ($precompileExit -ne 0) { throw "PGO precompile --if-needed failed (exit $precompileExit)." }
 
-        Write-Host '[build-pgo] Training 1/3: tour-explosion_highway maxfps (144 Hz, 8 scenes incl. 3x cold HighwayGlide)...'
-        & $benchScript -Tour $combinedTour -Profile release -Mode maxfps -Cycle 0 -Label pgo-train-explosion-hwy-maxfps144 -OutRoot $TrainOutRoot -ExtraEnv @{
-            LARP_CACHE_DIR    = $CacheDir
-            LARP_WARM         = $WarmMode
-            LARP_FRAME_RATE   = '144'
-            LLVM_PROFILE_FILE = $profPat
-        }
-        if ($LASTEXITCODE -ne 0) { throw "Training tour 1 failed (exit $LASTEXITCODE)." }
-
-        Write-Host '[build-pgo] Training 2/3: tour-explosion_highway 1440p (8 scenes incl. 3x cold HighwayGlide)...'
-        & $benchScript -Tour $combinedTour -Profile release -Mode 1440p -Cycle 0 -Label pgo-train-explosion-hwy-1440p -OutRoot $TrainOutRoot -ExtraEnv @{
-            LARP_CACHE_DIR    = $CacheDir
-            LARP_WARM         = $WarmMode
-            LLVM_PROFILE_FILE = $profPat
-        }
-        if ($LASTEXITCODE -ne 0) { throw "Training tour 2 failed (exit $LASTEXITCODE)." }
-
-        Write-Host '[build-pgo] Training 3/3: tour-explosion_highway infgpu (CPU-bound + streaming hot paths)...'
-        & $benchScript -Tour $combinedTour -Profile release -Mode infgpu -Cycle 0 -Label pgo-train-explosion-hwy-infgpu -OutRoot $TrainOutRoot -ExtraEnv @{
-            LARP_CACHE_DIR    = $CacheDir
-            LARP_WARM         = $WarmMode
-            LLVM_PROFILE_FILE = $profPat
-        }
-        if ($LASTEXITCODE -ne 0) { throw "Training tour 3 failed (exit $LASTEXITCODE)." }
+        Invoke-PgoTrainTours -StageTag 'pgo-train' -BenchScript $benchScript -CombinedTour $combinedTour -ProfPat $profPat -CacheDir $CacheDir -WarmMode $WarmMode -TrainOutRoot $TrainOutRoot
 
         $raws = @(Get-ChildItem -LiteralPath $PgoDir -Filter 'larp-train-*.profraw' | Where-Object { $_.Length -gt 1000000 })
         if ($raws.Count -eq 0) {
@@ -144,11 +189,70 @@ try {
         & $profdata show --topn=100 $merged | Set-Content -LiteralPath (Join-Path $PgoDir 'top100.txt') -Encoding UTF8
         # Prune raw .profraw files after merge to preserve disk space
         Remove-Item -Path (Join-Path $PgoDir '*.profraw') -Force -ErrorAction SilentlyContinue
+
+        if ($ContextSensitive) {
+            Write-Host "[build-pgo] Stage 1b: building CS-PGO-instrumented release binary (lto=$Stage2Lto, cgu=$Stage2Cgu, lld-link /lto-cs-profile-generate)..."
+            $csBuildFlags = @(
+                '-C', "profile-use=$merged",
+                '-C', 'target-cpu=x86-64-v3',
+                '-C', 'target-feature=+crt-static',
+                '--cfg', 'larp_pgo_gen',
+                '-C', "linker=$lldLink",
+                '-C', 'linker-flavor=msvc',
+                '-C', 'link-arg=/lto-cs-profile-generate'
+            )
+            if ($HotCallsiteThreshold -gt 0) {
+                $csBuildFlags += @('-C', "llvm-args=-hot-callsite-threshold=$HotCallsiteThreshold")
+            }
+            $csBuildFlags += $remapFlags
+            $env:CARGO_ENCODED_RUSTFLAGS = ($csBuildFlags -join $sep)
+            $env:CARGO_PROFILE_RELEASE_LTO = $Stage2Lto
+            $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "$Stage2Cgu"
+            & cargo build --release -p larp -F larp-hle/pgo-generate
+            if ($LASTEXITCODE -ne 0) { throw "Stage 1b CS-PGO build failed (exit $LASTEXITCODE)." }
+            [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_LTO', $null, 'Process')
+            [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', $null, 'Process')
+
+            Remove-Item -Path (Join-Path $PgoDir '*.profraw') -ErrorAction SilentlyContinue
+
+            $csProfPat = Join-Path $PgoDir 'larp-cs-train-%p-%m.profraw'
+            Invoke-PgoTrainTours -StageTag 'pgo-cs-train' -BenchScript $benchScript -CombinedTour $combinedTour -ProfPat $csProfPat -CacheDir $CacheDir -WarmMode $WarmMode -TrainOutRoot $TrainOutRoot
+
+            $csRaws = @(Get-ChildItem -LiteralPath $PgoDir -Filter 'larp-cs-train-*.profraw' | Where-Object { $_.Length -gt 1000000 })
+            if ($csRaws.Count -eq 0) {
+                throw "No valid >1MB CS-PGO .profraw files produced in '$PgoDir'."
+            }
+
+            Write-Host "[build-pgo] Merging Stage 1 '$merged' + $($csRaws.Count) CS .profraw files -> $csMerged..."
+            & $profdata merge -o $csMerged $merged ($csRaws | ForEach-Object { $_.FullName })
+            if ($LASTEXITCODE -ne 0) { throw "llvm-profdata merge (CS-PGO) failed (exit $LASTEXITCODE)." }
+            & $profdata show $csMerged
+            & $profdata show --topn=100 $csMerged | Set-Content -LiteralPath (Join-Path $PgoDir 'cs-top100.txt') -Encoding UTF8
+            Remove-Item -Path (Join-Path $PgoDir 'larp-cs-train-*.profraw') -Force -ErrorAction SilentlyContinue
+        }
+    } elseif ($ContextSensitive) {
+        if (-not (Test-Path -LiteralPath $csMerged -PathType Leaf)) {
+            throw "-ContextSensitive -SkipTrain requested, but '$csMerged' does not exist."
+        }
     } elseif (-not (Test-Path -LiteralPath $merged -PathType Leaf)) {
         throw "-SkipTrain requested, but '$merged' does not exist."
     }
 
-    $stage2Rustflags = @('-C', "profile-use=$merged", '-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static')
+    $stage2ProfData = if ($ContextSensitive) { $csMerged } else { $merged }
+    $stage2Rustflags = @('-C', "profile-use=$stage2ProfData", '-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static')
+    if ($effectiveUseLld) {
+        # Note: `-C linker-flavor=msvc` is required so rustc does not inject `-flavor link`
+        # when invoking rustup's `gcc-ld\lld-link.exe` wrapper.
+        $stage2Rustflags += @(
+            '-C', "linker=$lldLink",
+            '-C', 'linker-flavor=msvc',
+            '-C', 'link-arg=/call-graph-profile-sort',
+            '-C', "link-arg=/print-symbol-order:$symbolOrderPath"
+        )
+        if ($ContextSensitive) {
+            $stage2Rustflags += @('-C', "link-arg=/lto-cs-profile-file:$csMerged")
+        }
+    }
     if ($HotCallsiteThreshold -gt 0) {
         $stage2Rustflags += @('-C', "llvm-args=-hot-callsite-threshold=$HotCallsiteThreshold")
     }
@@ -158,8 +262,17 @@ try {
     $env:CARGO_PROFILE_RELEASE_LTO = $Stage2Lto
     $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "$Stage2Cgu"
 
+    $linkerNote = if ($effectiveUseLld) {
+        $csNote = if ($ContextSensitive) { ', cs-pgo' } else { '' }
+        ", lld-link /call-graph-profile-sort$csNote"
+    } else {
+        ', msvc link.exe'
+    }
     $threshNote = if ($HotCallsiteThreshold -gt 0) { ", hot-callsite-threshold=$HotCallsiteThreshold" } else { '' }
-    Write-Host "[build-pgo] Stage 2: building final PGO release binary (lto=$Stage2Lto, cgu=$Stage2Cgu$threshNote) using $merged..."
+    Write-Host "[build-pgo] Stage 2: building final PGO release binary (lto=$Stage2Lto, cgu=$Stage2Cgu$linkerNote$threshNote) using $stage2ProfData..."
+    if ($effectiveUseLld) {
+        Write-Host "[build-pgo] Linker: $lldLink (symbol order -> $symbolOrderPath)"
+    }
     $env:CARGO_ENCODED_RUSTFLAGS = ($stage2Rustflags -join $sep)
     & cargo @stage2CargoArgs
     if ($LASTEXITCODE -ne 0) { throw "Stage 2 PGO release build failed (exit $LASTEXITCODE)." }

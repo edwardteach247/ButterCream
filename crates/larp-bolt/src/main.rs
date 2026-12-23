@@ -28,7 +28,7 @@ struct Cli {
     #[arg(long)]
     scan_src: Option<PathBuf>,
 
-    /// Target `.texthot` packing budget in MiB (1..=16, default: 6; clamped to available code/padding).
+    /// Target `.texthot` packing budget in MiB (1..=16, default: 3; clamped to available code/padding).
     #[arg(long, default_value_t = larp_bolt::DEFAULT_HOT_BUDGET_MB)]
     hot_budget_mb: usize,
 

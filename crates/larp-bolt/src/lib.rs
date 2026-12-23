@@ -3,7 +3,7 @@
 //! Consumes `Tour-Explosion` AMD uProf / ETW / PerfView hot-address and optional
 //! LBR/call-edge profiles (supporting canonical VAs, raw RVAs, and ASLR-rebased
 //! runtime VAs), maps samples to `.pdata` `RUNTIME_FUNCTION`s, orders candidates
-//! with HFSort / C3 call-chain clustering, packs up to `6 MiB` (default; clamped
+//! with HFSort / C3 call-chain clustering, packs up to `3 MiB` (default; clamped
 //! `1..=16 MiB` via `--hot-budget-mb`) into a 2 MiB-aligned pure-RX `.texthot`
 //! section, retargets direct `.text` callers and `.rdata` `DIR64` vtable/pointer
 //! slots (strictly skipping jump-table entries and pinned targets), emits a
@@ -26,7 +26,7 @@ pub use pe_emit::{BoltProvenance, FOOTER_MAGIC, FOOTER_SIZE};
 
 /// Minimum, default, and maximum `.texthot` packing budgets (in MiB and bytes).
 pub const MIN_HOT_BUDGET_MB: usize = 1;
-pub const DEFAULT_HOT_BUDGET_MB: usize = 6;
+pub const DEFAULT_HOT_BUDGET_MB: usize = 3;
 pub const MAX_HOT_BUDGET_MB: usize = 16;
 pub const MIN_HOT_BUDGET_BYTES: usize = MIN_HOT_BUDGET_MB << 20;
 pub const DEFAULT_HOT_BUDGET_BYTES: usize = DEFAULT_HOT_BUDGET_MB << 20;
@@ -49,7 +49,7 @@ pub fn clamp_hot_budget_bytes(requested_mb: usize, available_bytes: usize) -> us
 /// Options controlling offline BOLT hot-code layout.
 #[derive(Debug, Clone)]
 pub struct BoltOptions<'a> {
-    /// Maximum packed `.texthot` size in bytes (default: 6 MiB = `6 << 20`;
+    /// Maximum packed `.texthot` size in bytes (default: 3 MiB = `3 << 20`;
     /// clamped internally to `MAX_HOT_BUDGET_BYTES` and available `rel32`/PE bounds).
     pub budget_bytes: usize,
     /// Optional ButterCream repository root scanned to auto-pin every RVA touched by hooks.
@@ -814,10 +814,13 @@ mod tests {
     }
 
     #[test]
-    fn default_budget_is_6_mib_and_clamps_1_to_16_mib_and_available() {
-        assert_eq!(BoltOptions::default().budget_bytes, 6 << 20);
+    fn default_budget_is_3_mib_and_clamps_1_to_16_mib_and_available() {
+        assert_eq!(DEFAULT_HOT_BUDGET_MB, 3);
+        assert_eq!(DEFAULT_HOT_BUDGET_BYTES, 3 << 20);
+        assert_eq!(BoltOptions::default().budget_bytes, 3 << 20);
         assert_eq!(clamp_hot_budget_bytes(0, 64 << 20), 1 << 20);
         assert_eq!(clamp_hot_budget_bytes(1, 64 << 20), 1 << 20);
+        assert_eq!(clamp_hot_budget_bytes(3, 64 << 20), 3 << 20);
         assert_eq!(clamp_hot_budget_bytes(6, 64 << 20), 6 << 20);
         assert_eq!(clamp_hot_budget_bytes(16, 64 << 20), 16 << 20);
         assert_eq!(clamp_hot_budget_bytes(99, 64 << 20), 16 << 20);
