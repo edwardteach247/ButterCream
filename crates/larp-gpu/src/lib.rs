@@ -161,6 +161,8 @@ pub(crate) mod mesh_rest;
 pub(crate) mod posfetch;
 pub(crate) mod hudless;
 mod host;
+#[path = "host/ending.rs"]
+pub mod host_ending;
 mod hostcaps;
 pub mod vendor;
 mod vrs;

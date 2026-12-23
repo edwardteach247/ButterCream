@@ -5,6 +5,7 @@
 //! overhead on normal waits that finish under 1 s.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
@@ -13,6 +14,107 @@ use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 /// Brief spin budget before blocking on a host card event so imminent
 /// relay/readback completions avoid an OS sleep/wake round-trip (`20-tequila 367020e`, `W14A-15`).
 const SPIN: Duration = Duration::from_micros(20);
+
+/// Waits under way: seconds each has stood with nothing done by the card, plus one (0: free).
+static STANDING: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Look {
+    Moved,
+    Finished,
+    Stands,
+}
+
+/// Counts slices waited in full so PC sleep or GPU progress resets the hang bound (`#3966`).
+#[derive(Default)]
+struct Stood {
+    all: u64,
+    still: u64,
+    reached: Option<[u64; 2]>,
+}
+
+impl Stood {
+    const GAP: Duration = Duration::from_secs(3);
+
+    fn slice(&mut self, took: Duration, reached: [u64; 2], bound_s: Option<u64>) -> bool {
+        if self.moved(took, reached) {
+            return false;
+        }
+        self.all += 1;
+        self.still += 1;
+        bound_s.is_some_and(|b| self.still >= b)
+    }
+
+    fn last_look(
+        &mut self,
+        took: Duration,
+        reached: [u64; 2],
+        finished: impl FnOnce() -> bool,
+    ) -> Look {
+        if self.moved(took, reached) {
+            Look::Moved
+        } else if finished() {
+            Look::Finished
+        } else {
+            Look::Stands
+        }
+    }
+
+    fn moved(&mut self, took: Duration, reached: [u64; 2]) -> bool {
+        let went_on = self
+            .reached
+            .replace(reached)
+            .is_some_and(|before| before != reached);
+        let moved = went_on || took >= Self::GAP;
+        if moved {
+            self.still = 0;
+        }
+        moved
+    }
+}
+
+struct Place<'a> {
+    of: &'a [AtomicU64],
+    at: Option<&'a AtomicU64>,
+    left_out: bool,
+}
+
+impl Place<'_> {
+    fn note(&mut self, s: u64) {
+        match self.at {
+            Some(at) => at.store(s + 1, Relaxed),
+            None => {
+                self.at = self
+                    .of
+                    .iter()
+                    .find(|p| p.compare_exchange(0, s + 1, Relaxed, Relaxed).is_ok());
+                if self.at.is_none() && !std::mem::replace(&mut self.left_out, true) {
+                    let waits = LEFT_OUT.fetch_add(1, Relaxed) + 1;
+                    tracing::warn!(waits, "card wait: left out of standing table");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        if let Some(at) = self.at {
+            at.store(0, Relaxed);
+        }
+    }
+}
+
+fn standing(of: &[AtomicU64]) -> Option<u64> {
+    let most = of.iter().map(|p| p.load(Relaxed)).max()?;
+    most.checked_sub(1).filter(|&s| s >= 5)
+}
+
+#[allow(dead_code)] // Ready for coordinator exposure from host.rs.
+pub(super) fn standing_now() -> Option<u64> {
+    standing(&STANDING)
+}
 
 /// Checks whether `event` is signalled now (consuming an auto-reset event just as
 /// the blocking wait does).
@@ -66,31 +168,52 @@ pub(super) fn wait(event: HANDLE, what: &'static str) {
         return;
     }
     let started = Instant::now() - Duration::from_secs(1);
+    let mut seen = started;
+    let mut took = || {
+        let now = Instant::now();
+        now - std::mem::replace(&mut seen, now)
+    };
+    let bound_s = bound().map(|b| b.as_secs());
+    let mut stood = Stood::default();
+    let mut place = Place { of: &STANDING, at: None, left_out: false };
     let mut slow_logged = false;
     loop {
         let elapsed = started.elapsed();
         super::maybe_feed_card_wait_watchdog(elapsed);
-        if let Some(host) = super::host_if_initialized()
+        let mut reached = [0u64; 2];
+        if let Some(host) = super::host_if_initialized() {
             // SAFETY: plain device-status query.
-            && let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() }
-        {
-            let ms = elapsed.as_millis() as u64;
-            tracing::error!(what, ms, error = %reason, "card wait: host device removed while waiting");
-            super::fail(format_args!(
-                "card wait: host device removed ({reason}) while waiting on {what} ({ms} ms)"
-            ));
+            if let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() } {
+                let ms = elapsed.as_millis() as u64;
+                tracing::error!(what, ms, error = %reason, "card wait: host device removed while waiting");
+                super::fail(format_args!(
+                    "card wait: host device removed ({reason}) while waiting on {what} ({ms} ms)"
+                ));
+            }
+            // SAFETY: plain queries of our fences.
+            reached = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
         }
-        if let Some(b) = bound()
-            && elapsed >= b
-        {
-            let queues = super::host_if_initialized()
-                .map_or_else(String::new, |h| format!("; {}", h.hang_summary()));
-            super::fail(format_args!(
-                "card wait: {what} hung past {} s (LARP_CARD_WAIT_BOUND_S); host submissions started {}, finished {}{queues}",
-                elapsed.as_secs(),
-                super::STARTED.load(std::sync::atomic::Ordering::Relaxed),
-                super::FINISHED.load(std::sync::atomic::Ordering::Relaxed),
-            ));
+        let stands = stood.slice(took(), reached, bound_s);
+        place.note(stood.still);
+        if stands {
+            let last_reached = super::host_if_initialized().map_or(reached, |host| {
+                // SAFETY: plain queries of our fences.
+                host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() })
+            });
+            match stood.last_look(took(), last_reached, || set_now(event)) {
+                Look::Moved => place.note(0),
+                Look::Finished => return,
+                Look::Stands => {
+                    let queues = super::host_if_initialized()
+                        .map_or_else(String::new, |h| format!("; {}", h.hang_summary()));
+                    super::fail(format_args!(
+                        "card wait: {what} hung past {} s (LARP_CARD_WAIT_BOUND_S); host submissions started {}, finished {}{queues}",
+                        elapsed.as_secs(),
+                        super::STARTED.load(Relaxed),
+                        super::FINISHED.load(Relaxed),
+                    ));
+                }
+            }
         }
         if !slow_logged && elapsed >= Duration::from_secs(5) {
             slow_logged = true;
@@ -157,5 +280,45 @@ mod tests {
         let took = began.elapsed();
         assert!(took >= Duration::from_millis(20) && took < Duration::from_secs(2), "{took:?}");
         setter.join().unwrap();
+    }
+
+    #[test]
+    fn stood_resets_on_sleep_or_progress_and_checks_last_look() {
+        let second = Duration::from_millis(1005);
+        let stand = |stood: &mut Stood, reached: [u64; 2]| {
+            (1..=100).find(|_| stood.slice(second, reached, Some(30))).unwrap()
+        };
+        let mut stood = Stood::default();
+        assert_eq!(stand(&mut stood, [7, 3]), 30);
+        assert_eq!(stood.last_look(Duration::from_millis(2), [7, 3], || false), Look::Stands);
+        assert_eq!(stood.last_look(Duration::from_millis(2), [7, 3], || true), Look::Finished);
+        for (took, reached) in [(Duration::from_millis(2), [8, 3]), (Duration::from_secs(60), [7, 3])] {
+            let mut s = Stood::default();
+            stand(&mut s, [7, 3]);
+            assert_eq!(s.last_look(took, reached, || panic!("unexpected check")), Look::Moved);
+            assert_eq!(stand(&mut s, reached), 30);
+        }
+        let mut unbounded = Stood::default();
+        assert!((0..100).all(|_| !unbounded.slice(second, [7, 3], None)));
+    }
+
+    #[test]
+    fn standing_table_tracks_active_wait_and_clears_on_drop() {
+        let of = [const { AtomicU64::new(0) }; 2];
+        let place = || Place { of: &of, at: None, left_out: false };
+        let (mut a, mut b, mut c) = (place(), place(), place());
+        assert_eq!(standing(&of), None);
+        a.note(0);
+        a.note(27);
+        b.note(4);
+        assert_eq!(standing(&of), Some(27));
+        c.note(90);
+        assert!(c.left_out && standing(&of) == Some(27));
+        drop(a);
+        assert_eq!(standing(&of), None);
+        b.note(20);
+        assert_eq!(standing(&of), Some(20));
+        b.note(0);
+        assert_eq!(standing(&of), None);
     }
 }

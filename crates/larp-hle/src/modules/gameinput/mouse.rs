@@ -1687,9 +1687,11 @@ fn resolve_stick_chord(buttons: u32, deferred_shift_ls: bool) -> u32 {
     }
 }
 
+#[derive(Clone)]
 struct LiveStore {
     path: PathBuf,
     raw_text: String,
+    had_file: bool,
     entries: HashMap<String, String>,
     bindings: Arc<Bindings>,
     sens: f32,
@@ -1996,13 +1998,35 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     joined
 }
 
-fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+fn read_ini_for_cas(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// CAS-checked atomic save wrapping `crate::settings::save_ini_with` (`#4951`).
+/// Coordinator can delegate directly to `crate::settings::{read_ini_for_cas, save_ini_checked}`
+/// once re-exported from `settings.rs`.
+fn save_checked_with(
+    path: &Path,
+    text: &str,
+    previous: Option<&str>,
+    mut publish: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    crate::settings::save_ini_with(path, text, |temp, dest| std::fs::rename(temp, dest))
+    crate::settings::save_ini_with(path, text, |temp, dest| {
+        let current = read_ini_for_cas(dest)?;
+        if current.as_deref() != previous {
+            return Err(std::io::Error::other("controls.ini changed while saving"));
+        }
+        publish(temp, dest)
+    })
 }
 
 fn sync_atomics(s: &LiveStore) {
@@ -2180,6 +2204,7 @@ fn store() -> &'static Mutex<LiveStore> {
         );
 
         let live = LiveStore {
+            had_file: loaded_path.is_some(),
             path: loaded_path.unwrap_or_else(default_controls_save_path),
             raw_text,
             entries: custom,
@@ -2228,18 +2253,40 @@ fn load_config() -> Arc<Bindings> {
     })
 }
 
-fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
-    let (path, text, bindings) = {
-        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard);
-        guard.bindings = Arc::new(build_bindings(&guard.entries));
-        sync_atomics(&guard);
-        (guard.path.clone(), guard.raw_text.clone(), Arc::clone(&guard.bindings))
+fn mutate_store_and_save(
+    target: &Mutex<LiveStore>,
+    f: impl FnOnce(&mut LiveStore),
+    publish: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    publish_atomics: impl FnOnce(&LiveStore),
+    publish_prompts: impl FnOnce(&Bindings),
+) -> Result<PathBuf, String> {
+    let (path, bindings) = {
+        let mut guard = target.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = guard.clone();
+        f(&mut next);
+        next.bindings = Arc::new(build_bindings(&next.entries));
+        let previous = guard.had_file.then_some(guard.raw_text.as_str());
+        save_checked_with(&next.path, &next.raw_text, previous, publish)
+            .map_err(|e| e.to_string())?;
+        next.had_file = true;
+        let path = next.path.clone();
+        let bindings = Arc::clone(&next.bindings);
+        *guard = next;
+        publish_atomics(&guard);
+        (path, bindings)
     };
-    sync_prompt_bindings(&bindings);
-    save_atomic(&path, &text)
-        .map(|()| path)
-        .map_err(|e| e.to_string())
+    publish_prompts(&bindings);
+    Ok(path)
+}
+
+fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
+    mutate_store_and_save(
+        store(),
+        f,
+        |temp, dest| std::fs::rename(temp, dest),
+        sync_atomics,
+        sync_prompt_bindings,
+    )
 }
 
 #[allow(dead_code)]
@@ -5864,5 +5911,98 @@ mod tests {
         assert_eq!(aim_gain(None), 1.0);
         assert_eq!(resolve_stick_chord(RIGHT_STICK, true), both);
         assert_eq!(resolve_stick_chord(0, true), 0);
+    }
+
+    #[test]
+    fn mutate_store_and_save_preserves_live_state_on_conflict_and_blocked_rename() {
+        let dir = std::env::temp_dir().join(format!("larp-mouse-cas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("controls.ini");
+        let initial = "sensitivity = 1.00\n";
+        std::fs::write(&path, initial).unwrap();
+
+        let make_store = || {
+            let entries = parse_ini_text(initial);
+            let bindings = Arc::new(build_bindings(&entries));
+            Mutex::new(LiveStore {
+                path: path.clone(),
+                raw_text: initial.to_owned(),
+                had_file: true,
+                entries,
+                bindings,
+                sens: 1.0,
+                aim_sens: DEFAULT_AIM_SENS,
+                invert_y: false,
+                wheel_invert: false,
+                linear_look: false,
+                scope_zoom: true,
+                keyboard_layout: KeyboardLayout::Auto,
+                smooth_steering_ms: None,
+                soft_trigger_scale: DEFAULT_SOFT_TRIGGER_SCALE,
+                wheel_phone_back: true,
+                vehicle_auto_center: AutoCenterMode::On,
+                keyboard_driving: false,
+                enabled: true,
+            })
+        };
+
+        // 1. Concurrent external edit aborts save without touching disk or live state.
+        let live = make_store();
+        std::fs::write(&path, "sensitivity = 2.75\n").unwrap();
+        let (mut atomics_called, mut prompts_called) = (false, false);
+        let err = mutate_store_and_save(
+            &live,
+            |s| {
+                s.sens = 1.5;
+                s.raw_text = "sensitivity = 1.50\n".to_owned();
+            },
+            |temp, dest| std::fs::rename(temp, dest),
+            |_| atomics_called = true,
+            |_| prompts_called = true,
+        );
+        assert!(err.is_err());
+        assert!(!atomics_called && !prompts_called);
+        assert_eq!(live.lock().unwrap().sens, 1.0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sensitivity = 2.75\n");
+
+        // 2. Blocked rename leaves disk, live state, atomics, and prompts untouched.
+        std::fs::write(&path, initial).unwrap();
+        let (mut atomics_called, mut prompts_called) = (false, false);
+        let err = mutate_store_and_save(
+            &live,
+            |s| {
+                s.sens = 1.75;
+                s.raw_text = "sensitivity = 1.75\n".to_owned();
+            },
+            |_, _| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "blocked")),
+            |_| atomics_called = true,
+            |_| prompts_called = true,
+        );
+        assert!(err.is_err());
+        assert!(!atomics_called && !prompts_called);
+        assert_eq!(live.lock().unwrap().sens, 1.0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+
+        // 3. Matching file and successful rename commits live state and publishes both.
+        let (mut atomics_called, mut prompts_called) = (false, false);
+        mutate_store_and_save(
+            &live,
+            |s| {
+                s.sens = 1.5;
+                s.raw_text = "sensitivity = 1.50\n".to_owned();
+            },
+            |temp, dest| std::fs::rename(temp, dest),
+            |s| {
+                atomics_called = s.sens == 1.5;
+            },
+            |_| prompts_called = true,
+        )
+        .unwrap();
+        assert!(atomics_called && prompts_called);
+        assert_eq!(live.lock().unwrap().sens, 1.5);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sensitivity = 1.50\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
