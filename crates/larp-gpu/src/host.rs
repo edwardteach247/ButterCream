@@ -28262,10 +28262,11 @@ impl Host {
         if crate::descriptor::mirror::gpu_desc_patcher_enabled() {
             if crate::descriptor::mirror::gpu_desc_patcher_v2_enabled() {
                 if let Some((fence, val)) =
-                    crate::descriptor::mirror::patcher::dispatch_async_compute_pending(
+                    crate::descriptor::mirror::patcher::dispatch_async_compute_pending_if_needed(
                         self,
                         &self.device,
                         None,
+                        false,
                     )
                 {
                     let _ = self.wait_graphics_fence(&fence, val);
@@ -40025,6 +40026,15 @@ impl Host {
                 }
             }
             crate::barriers::graph::reset_cross_list_state();
+            if crate::descriptor::mirror::gpu_desc_patcher_enabled()
+                && crate::descriptor::mirror::gpu_desc_patcher_v2_enabled()
+            {
+                let _ = crate::descriptor::mirror::patcher::dispatch_async_compute_frame_boundary(
+                    self,
+                    &self.device,
+                    None,
+                );
+            }
             if let Some(t0) = copy_t0 {
                 crate::hitch::record_extra(crate::hitch::Extra::PresentCopy, t0.elapsed().as_micros() as u64, frame);
             }
