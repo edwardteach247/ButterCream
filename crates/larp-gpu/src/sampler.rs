@@ -293,7 +293,9 @@ fn level_bias_with_offset(first: f32, second: f32, offset: f32) -> f32 {
     } else {
         second
     };
-    (first + second).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+    // Share `larp_shader::emit::lod_bias` + `MIP_LOD_BIAS_{MIN,MAX}` with immediate
+    // samplers while keeping heap `LARP_SAMPLER_SECONDARY_BIAS` opt-in with softening.
+    larp_shader::emit::lod_bias(first, second)
 }
 
 fn level_bias(first: f32, second: f32) -> f32 {
@@ -386,6 +388,25 @@ mod bias_tests {
         assert_eq!(auto_offset_for_scale(0.0, -1.0), QUALITY_OFFSET);
         assert_eq!(auto_offset_for_scale(1.5, -1.0), QUALITY_OFFSET);
         assert!((level_bias_with_offset(0.0, -1.0, auto_offset_for_scale(1.0, -1.0)) - -0.42).abs() < 1e-5);
+    }
+
+    #[test]
+    fn shared_lod_bias_limits_and_immediate_parity_match_d3d12() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_MIP_LOD_BIAS_MAX, D3D12_MIP_LOD_BIAS_MIN,
+        };
+        assert_eq!(larp_shader::emit::MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MIN);
+        assert_eq!(larp_shader::emit::MIP_LOD_BIAS_MAX, D3D12_MIP_LOD_BIAS_MAX);
+        for (primary, secondary, raw_p, raw_s) in [
+            (0.0f32, -2.0f32, 0u32, 0x20u32),
+            (0.75, -1.0, 0xc0, 0x30),
+            (-1.5, 0.5, 0x3e80, 0x08),
+            (15.5, 1.9375, 0xf80, 0x1f),
+            (-16.0, -2.0, 0x3000, 0x20),
+        ] {
+            let imm = larp_shader::emit::StaticSampler::from_words([0, 0, raw_p | raw_s << 14, 0]);
+            assert_eq!(imm.mip_lod_bias, level_bias_with_offset(primary, secondary, 0.0));
+        }
     }
 }
 

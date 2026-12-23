@@ -42,8 +42,9 @@ pub fn generation_of(vendor: u32, device: u32) -> Generation {
         0x73F0 => Generation::Rdna3,
         // Navi 31 / 32 / 33 (RX 7900, 7800, 7700, 7600).
         0x7440..=0x74FF => Generation::Rdna3,
-        // Navi 21 / 22 / 23 / 24 (RX 6900..6400).
-        0x73A0..=0x743F => Generation::Rdna2,
+        // Navi 21 / 22 / 23 / 24 (RX 6900..6400), plus Rembrandt APU
+        // (Radeon 680M/660M, gfx1035; L10-univied ff0ef27/cc95a47, GPL-3.0-or-later).
+        0x73A0..=0x743F | 0x1681 => Generation::Rdna2,
         // Navi 10 / 12 / 14 (RX 5700, 5600, 5500).
         0x7310..=0x731F | 0x7340..=0x734F | 0x7360..=0x736F => Generation::Older,
         _ => Generation::Other,
@@ -96,6 +97,16 @@ pub fn on() -> bool {
     host() != Generation::NotAmd || super::host_amd()
 }
 
+/// Whether `generation` is AMD RDNA 2 or RDNA 3 (`W14D-8`, `80-vcrr` #24).
+pub(crate) fn is_rdna2_or_3_gen(generation: Generation) -> bool {
+    matches!(generation, Generation::Rdna2 | Generation::Rdna3)
+}
+
+/// Whether the active host GPU is AMD RDNA 2 or RDNA 3 (`W14D-8`, `80-vcrr` #24).
+pub(crate) fn is_rdna2_or_3() -> bool {
+    is_rdna2_or_3_gen(host())
+}
+
 /// Programs whose texture size queries keep the texture's own heap handle on AMD hosts
 /// (`Lower::size_view_handle`), as on every other host (`47-clancy-larp 220be5e`, `W12D-1`).
 /// `amdxc64` crashes compiling pipelines for these four ray-traced ped-head resolves
@@ -139,8 +150,32 @@ mod tests {
         assert_eq!(generation_of(AMD, 0x744C), Generation::Rdna3);
         assert_eq!(generation_of(AMD, 0x73F0), Generation::Rdna3);
         assert_eq!(generation_of(AMD, 0x73BF), Generation::Rdna2);
+        assert_eq!(generation_of(AMD, 0x1681), Generation::Rdna2);
         assert_eq!(generation_of(AMD, 0x731F), Generation::Older);
         assert_eq!(generation_of(AMD, 0x15BF), Generation::Other);
+    }
+
+    #[test]
+    fn is_rdna2_or_3_matches_only_rdna2_and_rdna3() {
+        assert!(!is_rdna2_or_3_gen(Generation::NotAmd));
+        assert!(!is_rdna2_or_3_gen(Generation::Older));
+        assert!(is_rdna2_or_3_gen(Generation::Rdna2));
+        assert!(is_rdna2_or_3_gen(Generation::Rdna3));
+        assert!(!is_rdna2_or_3_gen(Generation::Rdna4));
+        assert!(!is_rdna2_or_3_gen(Generation::Other));
+
+        let check = |amd: bool, rdna2: bool| {
+            let prev_amd = super::super::lower::TEST_HOST_AMD.replace(Some(amd));
+            let prev_rdna2 = super::super::lower::TEST_HOST_RDNA2.replace(Some(rdna2));
+            let res = is_rdna2_or_3();
+            super::super::lower::TEST_HOST_RDNA2.set(prev_rdna2);
+            super::super::lower::TEST_HOST_AMD.set(prev_amd);
+            res
+        };
+        assert!(!check(false, false));
+        assert!(!check(false, true));
+        assert!(check(true, true));
+        assert!(!check(true, false));
     }
 
     #[test]
