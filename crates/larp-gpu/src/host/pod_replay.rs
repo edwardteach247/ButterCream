@@ -853,9 +853,6 @@ fn merge_pod_resources(inputs: &[PodRunInput]) -> (Arc<PodReplayResources>, Merg
 /// Result of compiling and replaying one contiguous eligible run of `HostList`s.
 pub(crate) struct PodReplayResult {
     pub(crate) lists: Vec<ID3D12CommandList>,
-    pub(crate) batches: usize,
-    pub(crate) elided: u64,
-    pub(crate) emitted: u64,
 }
 
 /// Compiles and replays a contiguous slice of eligible `HostList` POD captures
@@ -872,9 +869,6 @@ pub(crate) fn replay_contiguous_pod_runs(
     if inputs.is_empty() {
         return Ok(PodReplayResult {
             lists: Vec::new(),
-            batches: 0,
-            elided: 0,
-            emitted: 0,
         });
     }
     let (merged_res, remapper) = merge_pod_resources(&inputs);
@@ -895,9 +889,6 @@ pub(crate) fn replay_contiguous_pod_runs(
     }
     Ok(PodReplayResult {
         lists,
-        batches: stats.output_batches,
-        elided,
-        emitted,
     })
 }
 
@@ -1048,6 +1039,7 @@ pub(crate) fn substitute_eligible_pod_runs<R, J>(
 /// Compiles `streams` into `8-16` physical `ID3D12GraphicsCommandList7` batches
 /// using [`frame_compiler::compile_and_replay_streams`], eliding redundant state
 /// binds across merged logical lists and retiring all batches behind `submission`.
+#[allow(dead_code)] // V7-E1 opt-in single-resource replay entry point.
 pub(crate) fn replay_pod_streams_to_d3d12(
     device: &ID3D12Device,
     alloc_kind: usize,

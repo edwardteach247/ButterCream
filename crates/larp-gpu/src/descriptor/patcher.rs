@@ -690,6 +690,7 @@ impl RebarRingCore {
     }
 
     /// Reclaims every span whose `fence_value <= completed_fence` (TDR-safe).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn reclaim(&mut self, completed_fence: u64) -> u64 {
         self.reclaim_completed(completed_fence)
@@ -890,6 +891,7 @@ impl RebarRing {
     }
 
     /// Reclaims spans completed at `completed_fence` (TDR-safe alias).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn reclaim(&self, completed_fence: u64) -> u64 {
         self.reclaim_completed(completed_fence)

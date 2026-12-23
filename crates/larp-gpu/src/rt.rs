@@ -8595,8 +8595,6 @@ fn record_copy(
     }
     if let Some(p) = compute_pending {
         buildq::note_writes(p, !top, false, copy_positions);
-        // Copy source/dest sizes are not carried here: fail closed for per-VA decoupling.
-        buildq::note_va_ranges(p, &[], true);
     } else {
         l.note_rt_builds(vec![abandoned]);
     }
@@ -14666,69 +14664,6 @@ fn record_jobs(
     }
     if let Some(p) = compute_pending {
         buildq::note_writes(p, pending_writes_frame_blas, pending_writes_stream_blas, pending_writes_pos);
-        // Record sorted BLAS/TLAS input, scratch, and destination GPU VA ranges on `p`
-        // so `LARP_RT_DECOUPLE_GFX_STEP=1` can intersect per-slice writes accurately.
-        let mut va_ranges: Vec<(u64, u64)> = Vec::new();
-        let mut va_unknown = false;
-        let push_len = |out: &mut Vec<(u64, u64)>, unk: &mut bool, start: u64, len: u64| {
-            if start == 0 || len == 0 {
-                *unk = true;
-            } else if let Some(end) = start.checked_add(len) {
-                out.push((start, end));
-            } else {
-                *unk = true;
-            }
-        };
-        for (desc, k, _) in &sc.descs {
-            let job = &jobs[*k];
-            let dst_size = job.info.ResultDataMaxSizeInBytes;
-            push_len(&mut va_ranges, &mut va_unknown, desc.DestAccelerationStructureData, dst_size);
-            let s_size = if (job.flags & 0x20) != 0 {
-                job.info.UpdateScratchDataSizeInBytes
-            } else {
-                job.info.ScratchDataSizeInBytes
-            };
-            if desc.ScratchAccelerationStructureData != 0 && s_size > 0 {
-                push_len(&mut va_ranges, &mut va_unknown, desc.ScratchAccelerationStructureData, s_size);
-            }
-            if job.top {
-                if job.count > 0 {
-                    // SAFETY: `desc.Inputs.Type` is `TOP_LEVEL` when `job.top`.
-                    let inst_va = unsafe { desc.Inputs.Anonymous.InstanceDescs };
-                    push_len(&mut va_ranges, &mut va_unknown, inst_va, u64::from(job.count) * 64);
-                }
-            } else {
-                for g in &job.geometries {
-                    // SAFETY: bottom-level geometry descriptors here are all `TRIANGLES`.
-                    let t = unsafe { g.Anonymous.Triangles };
-                    if t.VertexCount > 0 {
-                        match u64::from(t.VertexCount).checked_mul(t.VertexBuffer.StrideInBytes) {
-                            Some(vbytes) if vbytes > 0 => {
-                                push_len(&mut va_ranges, &mut va_unknown, t.VertexBuffer.StartAddress, vbytes);
-                            }
-                            _ => va_unknown = true,
-                        }
-                    }
-                    if t.IndexCount > 0 {
-                        let iw = match t.IndexFormat {
-                            DXGI_FORMAT_R16_UINT => 2u64,
-                            DXGI_FORMAT_R32_UINT => 4u64,
-                            _ => 0u64,
-                        };
-                        match u64::from(t.IndexCount).checked_mul(iw) {
-                            Some(ibytes) if ibytes > 0 => {
-                                push_len(&mut va_ranges, &mut va_unknown, t.IndexBuffer, ibytes);
-                            }
-                            _ => va_unknown = true,
-                        }
-                    }
-                    if t.Transform3x4 != 0 {
-                        push_len(&mut va_ranges, &mut va_unknown, t.Transform3x4, 48);
-                    }
-                }
-            }
-        }
-        buildq::note_va_ranges(p, &va_ranges, va_unknown);
     } else if let Some(ab) = batch_abandoned {
         l.note_rt_builds(vec![ab]);
     }
