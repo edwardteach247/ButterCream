@@ -209,21 +209,41 @@ api! {
     }
 }
 
-impl Api {
-    /// `SDL3.dll` from `LARP_SDL_PATH`'s folder or the executable's (`SDL3.dll`
-    /// or `D3D12\SDL3.dll`), and its path.
-    fn load() -> Result<(Api, PathBuf), String> {
-        let candidates = match std::env::var_os("LARP_SDL_PATH").filter(|p| !p.is_empty()) {
-            Some(folder) => vec![PathBuf::from(folder).join("SDL3.dll")],
-            None => {
-                let exe_dir = std::env::current_exe()
-                    .map_err(|e| format!("no SDL3.dll: the executable's folder is not known ({e})"))?
-                    .parent()
-                    .map(PathBuf::from)
-                    .unwrap_or_default();
-                vec![exe_dir.join("SDL3.dll"), exe_dir.join("D3D12").join("SDL3.dll")]
+/// Resolves candidate `SDL3.dll` paths from `LARP_SDL_PATH` (accepting either a folder
+/// or a direct `...\SDL3.dll` file path) or falls back to the executable directory.
+fn sdl_candidates(env_val: Option<&std::ffi::OsStr>, exe_dir: &std::path::Path) -> Vec<PathBuf> {
+    match env_val.filter(|p| !p.is_empty()) {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            let looks_like_dll = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("SDL3.dll"));
+            if p.is_file() || looks_like_dll {
+                vec![p]
+            } else {
+                vec![p.join("SDL3.dll")]
             }
+        }
+        None => vec![exe_dir.join("SDL3.dll"), exe_dir.join("D3D12").join("SDL3.dll")],
+    }
+}
+
+impl Api {
+    /// `SDL3.dll` from `LARP_SDL_PATH` (folder or direct `SDL3.dll` path) or the
+    /// executable's (`SDL3.dll` or `D3D12\SDL3.dll`), and its path.
+    fn load() -> Result<(Api, PathBuf), String> {
+        let env_val = std::env::var_os("LARP_SDL_PATH");
+        let exe_dir = if env_val.as_deref().is_some_and(|p| !p.is_empty()) {
+            PathBuf::new()
+        } else {
+            std::env::current_exe()
+                .map_err(|e| format!("no SDL3.dll: the executable's folder is not known ({e})"))?
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_default()
         };
+        let candidates = sdl_candidates(env_val.as_deref(), &exe_dir);
         let mut loaded = None;
         let mut last_err = None;
         for path in &candidates {
@@ -1212,5 +1232,26 @@ mod throttle_tests {
         assert_eq!(poll_interval(true, true, true, false), TICK);
         assert_eq!(poll_interval(true, true, false, true), TICK);
         assert_eq!(poll_interval(true, true, false, false), UNFOCUSED_TICK);
+    }
+
+    #[test]
+    fn sdl_candidates_accepts_folder_or_direct_dll_path() {
+        let exe = std::path::Path::new(r"C:\app");
+        assert_eq!(
+            sdl_candidates(None, exe),
+            vec![PathBuf::from(r"C:\app\SDL3.dll"), PathBuf::from(r"C:\app\D3D12\SDL3.dll")]
+        );
+        assert_eq!(
+            sdl_candidates(Some(std::ffi::OsStr::new(r"C:\bin")), exe),
+            vec![PathBuf::from(r"C:\bin\SDL3.dll")]
+        );
+        assert_eq!(
+            sdl_candidates(Some(std::ffi::OsStr::new(r"C:\bin\SDL3.dll")), exe),
+            vec![PathBuf::from(r"C:\bin\SDL3.dll")]
+        );
+        assert_eq!(
+            sdl_candidates(Some(std::ffi::OsStr::new(r"C:\bin\sdl3.dll")), exe),
+            vec![PathBuf::from(r"C:\bin\sdl3.dll")]
+        );
     }
 }

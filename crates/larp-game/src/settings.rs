@@ -1065,8 +1065,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "reflection_resolution",
         page: Page::Picture,
-        label: "Reflection resolution",
-        about: "Ray-traced reflection resolution: half matches the console preset; full traces reflections at the full render size and disables the half-size spatial filter. Costs GPU time; takes effect at the next start.",
+        label: "Reflection resolution (all)",
+        about: "Always use full render resolution (full) instead of console half for all ray-traced reflections: eliminates glossy-floor/glass boiling and disables the half-size spatial filter. Supersedes car-paint-only full-size reflections. Takes effect at the next start.",
         target: Target::ReflectionResolution,
         choices: &[c("half", 0.0), c("full", 1.0)],
         when: When::Start("the title reads its reflection profiles before the game starts"),
@@ -1075,8 +1075,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "full_size_reflections",
         page: Page::Picture,
-        label: "Full-size reflections",
-        about: "At global illumination quality High: car paint reflections traced at full render size instead of half, without the title's upscale; glass and water stay half size. Costs some frame rate. Game build 1.0.2.1 only.",
+        label: "Car-paint full-res reflections",
+        about: "At global illumination quality High: car paint reflections traced at full render size instead of half, without the title's upscale; glass and water stay half size. Superseded when Reflection resolution (all) is set to full. Game build 1.0.2.1 only.",
         target: Target::FullSizeReflections,
         choices: SWITCH,
         when: When::Start("the reflection preset and its hooks are set once, before the title starts"),

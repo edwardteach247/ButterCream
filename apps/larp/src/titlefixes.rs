@@ -426,8 +426,45 @@ mod null_guards {
         code
     }
 
+    // Guard 5: GC mark-object NULL cell header guard (`+0x6e03d8`, GH #71).
+    // In `gc_mark_obj` (`0x1406e0250`), after setting the mark bit on a 16 KiB GC page,
+    // `mov rax, [rsi]; mov rbx, [rax + 0x8]` crashes with `0xC0000005` reading `0x8` if
+    // a live root slot points at a zeroed/tombstone cell (`*rsi == 0`). When `rax == 0`,
+    // atomically count the skip and jump to the function's own epilogue (`+0x6e039a`).
+    const GC_MARK_SITE: usize = 0x006E_03D8;
+    const GC_MARK_CODE: [u8; 7] = [0x48, 0x8B, 0x06, 0x48, 0x8B, 0x58, 0x08];
+    const GC_MARK_RESUME: usize = 0x006E_03DF;
+    const GC_MARK_EPILOGUE: usize = 0x006E_039A;
+    static GC_MARK_NULL_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+    fn gc_mark_stub(counter_addr: usize, resume_addr: usize, epilogue_addr: usize) -> [u8; 54] {
+        let mut s = [0u8; 54];
+        // 0x00: mov rax, [rsi]
+        s[0..3].copy_from_slice(&[0x48, 0x8B, 0x06]);
+        // 0x03: test rax, rax
+        s[3..6].copy_from_slice(&[0x48, 0x85, 0xC0]);
+        // 0x06: jz +0x12 (.null at 0x1A)
+        s[6..8].copy_from_slice(&[0x74, 0x12]);
+        // 0x08: mov rbx, [rax + 0x8]
+        s[8..12].copy_from_slice(&[0x48, 0x8B, 0x58, 0x08]);
+        // 0x0C: jmp qword ptr [rip + 0] (resume)
+        s[12..18].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+        s[18..26].copy_from_slice(&(resume_addr as u64).to_le_bytes());
+        // 0x1A (.null): movabs rax, counter_addr; lock inc qword ptr [rax]; jmp [rip+0] (epilogue)
+        s[26..28].copy_from_slice(&[0x48, 0xB8]);
+        s[28..36].copy_from_slice(&(counter_addr as u64).to_le_bytes());
+        s[36..40].copy_from_slice(&[0xF0, 0x48, 0xFF, 0x00]);
+        s[40..46].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+        s[46..54].copy_from_slice(&(epilogue_addr as u64).to_le_bytes());
+        s
+    }
+
+    pub(super) fn gc_mark_null_skips() -> u64 {
+        GC_MARK_NULL_SKIPS.load(Ordering::Relaxed)
+    }
+
     pub(super) fn install(blake3_hex: &str, base: usize, image_size: usize) -> (usize, usize) {
-        const TOTAL: usize = 2;
+        const TOTAL: usize = 3;
         if !enabled_from(std::env::var("LARP_NULL_GUARDS").ok().as_deref()) {
             tracing::info!("null_guards: disabled (LARP_NULL_GUARDS=0)");
             return (0, TOTAL);
@@ -456,6 +493,36 @@ mod null_guards {
                     tracing::debug!("null_guards: vehicle occupant missing-tasks guarded at title+0x4bebb5b");
                 }
                 Err(e) => tracing::warn!("null_guards: +0x4bebb5b not guarded: {e}"),
+            }
+        }
+        if GC_MARK_SITE + GC_MARK_CODE.len() <= image_size {
+            let site = base + GC_MARK_SITE;
+            // SAFETY: bounds checked above against `image_size`; single-threaded pre-launch.
+            let actual = unsafe { std::slice::from_raw_parts(site as *const u8, GC_MARK_CODE.len()) };
+            if actual != GC_MARK_CODE {
+                tracing::warn!("null_guards: +0x6e03d8 not guarded: byte mismatch");
+            } else {
+                let code = gc_mark_stub(
+                    GC_MARK_NULL_SKIPS.as_ptr() as usize,
+                    base + GC_MARK_RESUME,
+                    base + GC_MARK_EPILOGUE,
+                );
+                match super::place_stub(site, &code) {
+                    Ok(stub_addr) => match super::jump_to(site as u64, stub_addr as u64, GC_MARK_CODE.len()) {
+                        Some(jmp) => {
+                            // SAFETY: expected bytes verified above; single-threaded pre-launch.
+                            match unsafe { larp_loader::patch(site, &GC_MARK_CODE, &jmp) } {
+                                Ok(()) => {
+                                    placed += 1;
+                                    tracing::debug!("null_guards: GC mark null-header guarded at title+0x6e03d8");
+                                }
+                                Err(e) => tracing::warn!("null_guards: +0x6e03d8 not guarded: {e}"),
+                            }
+                        }
+                        None => tracing::warn!("null_guards: +0x6e03d8 stub out of rel32 reach"),
+                    },
+                    Err(e) => tracing::warn!("null_guards: +0x6e03d8 stub placement failed: {e}"),
+                }
             }
         }
         tracing::info!(placed, total = TOTAL, "null_guards: installed 1.0.2.1 NULL-pointer detours");
@@ -501,15 +568,35 @@ mod null_guards {
                 assert_eq!(busy_ptr.add(0x10 / 8).read(), 0);
                 assert_eq!(busy_ptr.add(0x20 / 8).read(), 1);
             }
-            assert_eq!(install("other-build", 0, 0), (0, 2));
+            assert_eq!(install("other-build", 0, 0), (0, 3));
+        }
+
+        #[test]
+        fn gc_mark_null_guard_stub_encoding_matches_offsets() {
+            assert_eq!(GC_MARK_SITE + GC_MARK_CODE.len(), GC_MARK_RESUME);
+            let stub = gc_mark_stub(0x1122_3344_5566_7788, 0x1406_E03D_F, 0x1406_E039_A);
+            assert_eq!(&stub[0..8], &[0x48, 0x8B, 0x06, 0x48, 0x85, 0xC0, 0x74, 0x12]);
+            // `jz` target = 0x08 + 0x12 = 0x1A (26), where `movabs rax, counter_addr` starts.
+            assert_eq!(&stub[26..28], &[0x48, 0xB8]);
+            assert_eq!(u64::from_le_bytes(stub[28..36].try_into().unwrap()), 0x1122_3344_5566_7788);
+            assert_eq!(&stub[36..40], &[0xF0, 0x48, 0xFF, 0x00]);
+            assert_eq!(u64::from_le_bytes(stub[18..26].try_into().unwrap()), 0x1406_E03D_F);
+            assert_eq!(u64::from_le_bytes(stub[46..54].try_into().unwrap()), 0x1406_E039_A);
+            assert_eq!(gc_mark_null_skips(), 0);
         }
     }
 }
 
 /// Installs the retail `1.0.2.1` NULL-pointer detours (`+0x542fc00` unloaded object
-/// details, `+0x4bebb5b` vehicle occupant missing tasks; `W11A++-14`).
+/// details, `+0x4bebb5b` vehicle occupant missing tasks, `+0x6e03d8` GC mark null header;
+/// `W11A++-14` / GH #71).
 pub fn install_null_pointer_guards(blake3_hex: &str, base: usize, image_size: usize) -> (usize, usize) {
     null_guards::install(blake3_hex, base, image_size)
+}
+
+/// Number of null GC cell headers skipped by the `+0x6e03d8` guard (`GH #71`).
+pub fn gc_mark_null_skips() -> u64 {
+    null_guards::gc_mark_null_skips()
 }
 
 #[cfg(test)]

@@ -753,6 +753,13 @@ pub fn run(
     larp_hle::joinwake::at_exit();
     larp_hle::mips::viewkeep::log_summary();
     crate::subrender_order::at_exit();
+    let gc_skips = crate::titlefixes::gc_mark_null_skips();
+    if gc_skips != 0 {
+        tracing::warn!(
+            skips = gc_skips,
+            "null_guards: skipped null GC cell headers at title+0x6e03d8 (GH #71)"
+        );
+    }
     let _ = larp_hle::gpu_details::record_run_outcome(
         &dred_base,
         gpu_details_cfg,
