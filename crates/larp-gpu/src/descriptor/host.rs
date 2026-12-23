@@ -1402,6 +1402,114 @@ enum Again<'a, T = Shadow> {
     Paging(&'a PendingSlot),
 }
 
+struct MakeFromAgainState<'a, 's> {
+    placed_pass: bool,
+    force: bool,
+    selected: Option<Option<Arc<Shadow>>>,
+    pick: Option<&'a mut BufferPick>,
+    fresh: Option<&'a mut Refreshes<Shadow>>,
+    drain_watch: Option<BufferWatch>,
+    replacement: Option<Replacement<'s, Shadow>>,
+    view: Option<View>,
+}
+
+const MAKE_FROM_FLUSH_BATCH: u32 = 1024;
+static MAKE_FROM_FAST_HITS: AtomicU64 = AtomicU64::new(0);
+static MAKE_FROM_COLD_OPS: AtomicU64 = AtomicU64::new(0);
+static MAKE_FROM_RFO_SKIPS: AtomicU64 = AtomicU64::new(0);
+static MAKE_FROM_LOGGED_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+thread_local! {
+    static MAKE_FROM_TLS_FAST_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static MAKE_FROM_TLS_COLD_OPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static MAKE_FROM_TLS_RFO_SKIPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cold]
+#[inline(never)]
+fn flush_make_from_stats(fast_add: u32, cold_add: u32, rfo_add: u32) {
+    let prev_fast = MAKE_FROM_FAST_HITS.fetch_add(u64::from(fast_add), Relaxed);
+    let prev_cold = MAKE_FROM_COLD_OPS.fetch_add(u64::from(cold_add), Relaxed);
+    let prev_rfo = MAKE_FROM_RFO_SKIPS.fetch_add(u64::from(rfo_add), Relaxed);
+    let fast_hits = prev_fast + u64::from(fast_add);
+    let cold_ops = prev_cold + u64::from(cold_add);
+    let rfo_skips = prev_rfo + u64::from(rfo_add);
+    let bit = (u8::from(fast_add != 0)) | (u8::from(cold_add != 0) << 1) | (u8::from(rfo_add != 0) << 2);
+    let prev_mask = MAKE_FROM_LOGGED_MASK.fetch_or(bit, Relaxed);
+    let first_kind = (prev_mask & bit) != bit;
+    let pow2_cross = (fast_add != 0 && prev_fast.leading_zeros() != fast_hits.leading_zeros())
+        || (cold_add != 0 && prev_cold.leading_zeros() != cold_ops.leading_zeros())
+        || (rfo_add != 0 && prev_rfo.leading_zeros() != rfo_skips.leading_zeros());
+    if first_kind || pow2_cross {
+        tracing::info!(
+            fast_hits,
+            cold_ops,
+            rfo_skips,
+            "views: make_from_with stats (c9_desc_srv)"
+        );
+    }
+}
+
+#[inline(always)]
+fn count_make_from_fast_hit() {
+    MAKE_FROM_TLS_FAST_HITS.with(|c| {
+        let next = c.get().wrapping_add(1);
+        if next >= MAKE_FROM_FLUSH_BATCH
+            || (MAKE_FROM_LOGGED_MASK.load(Relaxed) & 1) == 0
+        {
+            c.set(0);
+            flush_make_from_stats(next, 0, 0);
+        } else {
+            c.set(next);
+        }
+    });
+}
+
+#[inline(always)]
+fn count_make_from_cold_op() {
+    MAKE_FROM_TLS_COLD_OPS.with(|c| {
+        let next = c.get().wrapping_add(1);
+        if next >= MAKE_FROM_FLUSH_BATCH
+            || (MAKE_FROM_LOGGED_MASK.load(Relaxed) & 2) == 0
+        {
+            c.set(0);
+            flush_make_from_stats(0, next, 0);
+        } else {
+            c.set(next);
+        }
+    });
+}
+
+#[inline(always)]
+fn count_make_from_rfo_skip() {
+    MAKE_FROM_TLS_RFO_SKIPS.with(|c| {
+        let next = c.get().wrapping_add(1);
+        if next >= MAKE_FROM_FLUSH_BATCH
+            || (MAKE_FROM_LOGGED_MASK.load(Relaxed) & 4) == 0
+        {
+            c.set(0);
+            flush_make_from_stats(0, 0, next);
+        } else {
+            c.set(next);
+        }
+    });
+}
+
+/// Skips redundant atomic stores to `null_kind` / `sweep_kind` when the stored
+/// value is already equal, avoiding unnecessary RFO cache-line invalidations.
+#[inline(always)]
+fn store_u8_if_changed(
+    cell: &std::sync::atomic::AtomicU8,
+    next: u8,
+    order: std::sync::atomic::Ordering,
+) -> bool {
+    if cell.load(Relaxed) == next {
+        return false;
+    }
+    cell.store(next, order);
+    true
+}
+
 type PagingKey = (u64, u32);
 
 #[derive(Clone)]
@@ -5079,6 +5187,20 @@ impl HostHeap {
         precomputed_stride: Option<u32>,
         in_fed_heap: bool,
     ) {
+        if let Some(words24) = super::placed_buffer_shape_words(i, generation) {
+            self.mirror_written_buffer_srv_slow(
+                index,
+                handle,
+                i,
+                generation,
+                words24,
+                address,
+                precomputed_stride,
+                in_fed_heap,
+            );
+            return;
+        }
+        // Fallback only for ring-named (`FRAMED_SHAPE`) or non-`PLACED` views.
         // SAFETY: caller verified `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain valid.
         let (lanes, _) = unsafe { super::load_placed_buffer_srv_lanes(rp, dp) };
         let words24 = super::lanes_to_words24(&lanes);
@@ -5214,6 +5336,37 @@ impl HostHeap {
         }
         #[cfg(not(target_arch = "x86_64"))]
         let _ = index;
+    }
+
+    /// Prefetches `made[index]`, `is_registry_tex[word]`, `handle`, and the
+    /// record seqlock stripe before `make_from_with` locks `made_locks`.
+    #[inline(always)]
+    fn prefetch_make_from_slot(&self, index: u32, handle: u64) {
+        #[cfg(target_arch = "x86_64")]
+        if (index as usize) < self.made.len() {
+            // SAFETY: `_mm_prefetch` is a non-faulting hint; `index < self.made.len()`.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(
+                    self.made.as_ptr().add(index as usize).cast::<i8>(),
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+                if let Some(w) = self.is_registry_tex.get((index as usize) >> 6) {
+                    std::arch::x86_64::_mm_prefetch(
+                        std::ptr::from_ref(w).cast::<i8>(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+                if handle != 0 {
+                    std::arch::x86_64::_mm_prefetch(
+                        handle as *const i8,
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                    super::prefetch_stripe(handle);
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (index, handle);
     }
 
     /// Prefetches `made[index]`, `is_buffer`, and `is_registry_tex` ahead of
@@ -5582,6 +5735,280 @@ impl HostHeap {
         PAGING_COUNT.store(slots.len(), Release);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn make_from_waiting_check_cold(texture: usize, handle: u64, by: By) -> bool {
+        let mut stated_by_drain = false;
+        let object = texture as crate::object::This;
+        let keep_waiting = if !crate::resource::title_fills(object) || !crate::texevents::object_told(object) {
+            true
+        } else {
+            if by == By::Drain {
+                stated_by_drain = true;
+            }
+            #[cfg(feature = "diagnostics")]
+            super::MAKINGS[if by == By::Drain { super::COPY_LEFT_BY_DRAIN } else { super::COPY_AT_WRITE }]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            by == By::Drain
+        };
+        if keep_waiting {
+            Self::make_from_waiting_cold(texture, handle, by, stated_by_drain);
+        }
+        keep_waiting
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_from_bufahead_cold(&self, view: &View) {
+        if let Some((address, len)) = ahead_range(view)
+            && !self.in_heap_view(address, len)
+        {
+            crate::bufahead::written(address, len);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_from_paging_check_cold<'a>(
+        &self,
+        index: u32,
+        prev_made: u64,
+        again_mode: &Again<'a>,
+    ) -> Option<Option<&'a PendingSlot>> {
+        match again_mode {
+            Again::Paging(pending) => {
+                if !remove_paging_slot((self.paging_id, index), pending.ticket) || prev_made != 0 {
+                    return None;
+                }
+                Some(Some(*pending))
+            }
+            _ => Some(None),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn make_from_again_cold<'a, 's>(
+        &'s self,
+        installed: &mut Installed<Shadow>,
+        index: u32,
+        by: By,
+        again_mode: Again<'a>,
+        tag: u32,
+        i: u32,
+        generation: u32,
+        key: u64,
+        prev_made: u64,
+        mut view: Option<View>,
+        need_view: bool,
+    ) -> std::ops::ControlFlow<Option<View>, MakeFromAgainState<'a, 's>> {
+        let placed_pass = matches!(again_mode, Again::Placed(..));
+        if let Again::Placed(heaps, _) = &again_mode {
+            let Some(phys) = self.phys_slot(index) else {
+                return std::ops::ControlFlow::Break(None);
+            };
+            if self.lets_go(phys, prev_made == key, view.as_ref(), heaps).is_none() {
+                return std::ops::ControlFlow::Break(None);
+            }
+            view = view.filter(|view| !names_title_texture(view));
+        }
+        let force = matches!(again_mode, Again::Yes | Again::Placed(..));
+        let mut selected: Option<Option<Arc<Shadow>>> = None;
+        if let Again::Rebind(pending, _) = &again_mode {
+            if key != pending.key || prev_made != key || self.buffer_slot_held(index) {
+                return std::ops::ControlFlow::Break(None);
+            }
+            let Some(v) = view else {
+                return std::ops::ControlFlow::Break(None);
+            };
+            let Some(v) = pending.for_submit(v) else {
+                return std::ops::ControlFlow::Break(None);
+            };
+            view = Some(v);
+        }
+        let (mut pick, fresh) = match again_mode {
+            Again::Pick(out) => (Some(out), None),
+            other => (None, other.batch(by)),
+        };
+        let drain_watch = if fresh.is_some() {
+            view.as_ref().and_then(buffer_watch)
+        } else {
+            None
+        };
+        if let Some(watch) = drain_watch
+            && watch.extent.is_some()
+        {
+            let wanted = watch.find_wanted();
+            if !placed_pass && installed.current(index, key, wanted.as_ref()) {
+                return std::ops::ControlFlow::Break(if need_view { view } else { None });
+            }
+            selected = Some(wanted);
+        }
+        let mut replacement = None;
+        // A placed create forces a remake even for the same record (`#6873`).
+        // Keep the live slot while lists read this heap and hand off to submit drain.
+        if force && by == By::Write && prev_made == key && view.is_some() && self.is_buffer_bit(index) {
+            match self.write_rebind_check_cold(installed, index, key, view.as_ref().unwrap()) {
+                Some(permit) => replacement = Some(permit),
+                None => return std::ops::ControlFlow::Break(if need_view { view } else { None }),
+            }
+        }
+        if let Some(out) = pick.as_deref_mut() {
+            if self.buffer_slot_held(index) {
+                out.held = true;
+                return std::ops::ControlFlow::Break(None);
+            }
+            out.entry = super::entry_of([tag, i, generation]);
+            out.watch = view.as_ref().and_then(buffer_watch);
+            if prev_made == key
+                && let Some(watch) = out.watch
+                && watch.extent.is_some()
+            {
+                let wanted = watch.find_wanted();
+                match self
+                    .buffer_users
+                    .pick(installed, index, Pending { key, watch }, wanted, &HAS_PENDING_REBINDS)
+                {
+                    Selection::Keep { shadow, retry } => {
+                        out.shadow = shadow;
+                        out.retry = retry;
+                        return std::ops::ControlFlow::Break(if need_view { view } else { None });
+                    }
+                    Selection::Replace(permit, wanted) => {
+                        replacement = Some(permit);
+                        selected = Some(wanted);
+                    }
+                }
+            }
+        }
+        std::ops::ControlFlow::Continue(MakeFromAgainState {
+            placed_pass,
+            force,
+            selected,
+            pick,
+            fresh,
+            drain_watch,
+            replacement,
+            view,
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn make_from_texevent_cold(
+        &self,
+        index: u32,
+        handle: u64,
+        key: u64,
+        prev_made: u64,
+        view: View,
+        for_draw: bool,
+        again: bool,
+        was_reg_tex: bool,
+        event: bool,
+        need_view: bool,
+    ) -> std::ops::ControlFlow<Option<View>, (View, Option<crate::texevents::Making>, Option<crate::texevents::Found>)>
+    {
+        let reg_word = (index as usize) >> 6;
+        let reg_bit = 1u64 << (index & 63);
+        let mut making = None;
+        let mut judged = None;
+        if event {
+            if !was_reg_tex
+                && let Some(w) = self.is_registry_tex.get(reg_word)
+            {
+                w.fetch_or(reg_bit, std::sync::atomic::Ordering::Relaxed);
+            }
+            match crate::texevents::hold(handle, key, &view, for_draw) {
+                crate::texevents::Hold::Keep => {
+                    // Made again and kept: the slot shows what it was
+                    // made of from this record, which names another
+                    // texture now; the making that ends the hold makes
+                    // it ([`REMADE_AWAY`]).
+                    if again && prev_made == key {
+                        self.store_made(index, REMADE_AWAY);
+                        #[cfg(feature = "diagnostics")]
+                        super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return std::ops::ControlFlow::Break(need_view.then_some(view));
+                }
+                crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
+            }
+        } else if was_reg_tex {
+            if let Some(w) = self.is_registry_tex.get(reg_word) {
+                w.fetch_and(!reg_bit, std::sync::atomic::Ordering::Relaxed);
+            }
+            // A record that is not the registry's (a buffer view, a
+            // structure view, another texture's): the slot shows no
+            // texture of the registry from here on, and a hold of it
+            // is over.
+            if view.is_buffer() && prev_made == 0 {
+                crate::texevents::not_held(handle);
+            } else {
+                crate::texevents::not_shown(handle);
+            }
+        }
+        std::ops::ControlFlow::Continue((view, making, judged))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn make_from_structure_or_event_cold(
+        &self,
+        phys: u32,
+        handle: u64,
+        view: &View,
+        judged: Option<crate::texevents::Found>,
+        making: Option<crate::texevents::Making>,
+        paging: &mut PagingAttempt,
+        final_made: &mut u64,
+    ) -> Option<(Option<ID3D12Resource>, u32)> {
+        if let Some(title) = super::structure_address(view) {
+            // A structure view: the host top level at its address
+            // (`crate::rt`, programs that pick it from the heap). Tag its
+            // shift slot with `SHIFT_STRUCTURE` (`0x80`, S1) so heap-structure
+            // shadow shaders never trace non-structure views on AMD RDNA 2.
+            return crate::rt::show(handle, title, self.cpu(phys))
+                .map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE));
+        }
+        let found = judged?;
+        // A placed texture of the registry (every such record was
+        // judged above): the texture `crate::texevents::hold` found
+        // for it, under which it noted the slot in the same step,
+        // so a mip handle's exchange or a release after the
+        // judgement finds the slot and acts on it once this making
+        // lets the lock go.
+        let found_tex = found.take();
+        let found_was_ok = found_tex.is_ok();
+        let event = make_event_found(self.cpu(phys), found_tex, true, paging);
+        match (&event, making) {
+            // Still paging asynchronously: leave `final_made = 0` and keep the
+            // registry slot entry so `retry_paging_slots` can republish it.
+            (None, _) if paging.fence.is_some() => {
+                *final_made = 0;
+            }
+            // No entry for it yet: the slot reads null and is not
+            // counted made, so the record's event, which writes
+            // the same words, makes it. (Or the texture could not
+            // be shown.) It shows nothing of the registry.
+            // When `found_tex` was `Err`, `texevents::hold` already
+            // called `r.forget_slot(handle)` under `REGISTRY`, so only
+            // take the registry lock again if `Ok` failed to materialize.
+            (None, _) => {
+                *final_made = 0;
+                if found_was_ok {
+                    crate::texevents::unshown(handle);
+                }
+            }
+            (Some(_), Some(m)) => crate::texevents::slot_made(m),
+            (Some(_), None) => {}
+        }
+        event.map(|(kept, _)| (kept, 0))
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn make_from_with(
@@ -5612,6 +6039,9 @@ impl HostHeap {
             self.make_from_past_end_cold(index, for_draw);
             return None;
         }
+        // Issue non-faulting T0 prefetches for `made[index]`, `is_registry_tex`,
+        // `handle`, and the record stripe before taking `made_locks`.
+        self.prefetch_make_from_slot(index, handle);
         #[cfg(not(feature = "diagnostics"))]
         let (mut installed, prev_made) = self.lock_made_slot(index);
         // For a draw, the wait is timed only when another thread holds
@@ -5638,14 +6068,10 @@ impl HostHeap {
                 self.wait_batch_pending(index);
             }
         };
-        let retry = match &again_mode {
-            Again::Paging(pending) => {
-                if !remove_paging_slot((self.paging_id, index), pending.ticket) || prev_made != 0 {
-                    return None;
-                }
-                Some(*pending)
-            }
-            _ => None,
+        let retry = if again {
+            self.make_from_paging_check_cold(index, prev_made, &again_mode)?
+        } else {
+            None
         };
         // Note: use torn-free `read_record::<3>` (never hold `super::writing`, which
         // is a non-locking seqlock writer counter in ButterCream).
@@ -5659,6 +6085,11 @@ impl HostHeap {
         }
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        // Start `VIEW_PAGES`/`SHAPE_PAGES` fetch before reading `is_registry_tex`
+        // when this call is likely to decode the view.
+        if tag == VIEW_TAG && (need_view || again || for_draw || prev_made != key || prev_made == 0) {
+            super::prefetch_view_at(i, generation);
+        }
         let reg_word = (index as usize) >> 6;
         let reg_bit = 1u64 << (index & 63);
         let was_reg_tex = self
@@ -5676,6 +6107,7 @@ impl HostHeap {
             && prev_made != 0
             && super::key_never_expires(i, generation)
         {
+            count_make_from_fast_hit();
             if was_reg_tex {
                 crate::texevents::record_as_made(handle);
             }
@@ -5690,76 +6122,34 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         let pending_rebind = matches!(again_mode, Again::Rebind(..));
         let (placed_pass, force, mut selected, mut pick, fresh, drain_watch, replacement) = if again {
-            let placed_pass = matches!(again_mode, Again::Placed(..));
-            if let Again::Placed(heaps, _) = &again_mode {
-                let phys = self.phys_slot(index)?;
-                self.lets_go(phys, prev_made == key, view.as_ref(), heaps)?;
-                view = view.filter(|view| !names_title_texture(view));
-            }
-            let force = matches!(again_mode, Again::Yes | Again::Placed(..));
-            let mut selected: Option<Option<Arc<Shadow>>> = None;
-            if let Again::Rebind(pending, _) = &again_mode {
-                if key != pending.key || prev_made != key || self.buffer_slot_held(index) {
-                    return None;
+            count_make_from_cold_op();
+            match self.make_from_again_cold(
+                &mut installed,
+                index,
+                by,
+                again_mode,
+                tag,
+                i,
+                generation,
+                key,
+                prev_made,
+                view,
+                need_view,
+            ) {
+                std::ops::ControlFlow::Continue(state) => {
+                    view = state.view;
+                    (
+                        state.placed_pass,
+                        state.force,
+                        state.selected,
+                        state.pick,
+                        state.fresh,
+                        state.drain_watch,
+                        state.replacement,
+                    )
                 }
-                view = Some(pending.for_submit(view?)?);
+                std::ops::ControlFlow::Break(ret) => return ret,
             }
-            let (mut pick, fresh) = match again_mode {
-                Again::Pick(out) => (Some(out), None),
-                other => (None, other.batch(by)),
-            };
-            let drain_watch = if fresh.is_some() {
-                view.as_ref().and_then(buffer_watch)
-            } else {
-                None
-            };
-            if let Some(watch) = drain_watch
-                && watch.extent.is_some()
-            {
-                let wanted = watch.find_wanted();
-                if !placed_pass && installed.current(index, key, wanted.as_ref()) {
-                    return if need_view { view } else { None };
-                }
-                selected = Some(wanted);
-            }
-            let mut replacement = None;
-            // A placed create forces a remake even for the same record (`#6873`).
-            // Keep the live slot while lists read this heap and hand off to submit drain.
-            if force && by == By::Write && prev_made == key && view.is_some() && self.is_buffer_bit(index) {
-                match self.write_rebind_check_cold(&mut installed, index, key, view.as_ref().unwrap()) {
-                    Some(permit) => replacement = Some(permit),
-                    None => return if need_view { view } else { None },
-                }
-            }
-            if let Some(out) = pick.as_deref_mut() {
-                if self.buffer_slot_held(index) {
-                    out.held = true;
-                    return None;
-                }
-                out.entry = super::entry_of([tag, i, generation]);
-                out.watch = view.as_ref().and_then(buffer_watch);
-                if prev_made == key
-                    && let Some(watch) = out.watch
-                    && watch.extent.is_some()
-                {
-                    let wanted = watch.find_wanted();
-                    match self
-                        .buffer_users
-                        .pick(&mut installed, index, Pending { key, watch }, wanted, &HAS_PENDING_REBINDS)
-                    {
-                        Selection::Keep { shadow, retry } => {
-                            out.shadow = shadow;
-                            out.retry = retry;
-                            return if need_view { view } else { None };
-                        }
-                        Selection::Replace(permit, wanted) => {
-                            replacement = Some(permit);
-                            selected = Some(wanted);
-                        }
-                    }
-                }
-            }
-            (placed_pass, force, selected, pick, fresh, drain_watch, replacement)
         } else {
             (false, false, None, None, None, None, None)
         };
@@ -5791,9 +6181,10 @@ impl HostHeap {
             }
             return if need_view { view } else { None };
         }
-        let Some(view) = view else {
+        let Some(mut view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
+            count_make_from_cold_op();
             self.make_from_null_slot(
                 &mut installed,
                 index,
@@ -5827,39 +6218,26 @@ impl HostHeap {
             // (What the registry had for the record when that was decided:
             // the slot is made of it.)
             let mut judged = None;
-            if event {
-                if !was_reg_tex
-                    && let Some(w) = self.is_registry_tex.get(reg_word)
-                {
-                    w.fetch_or(reg_bit, std::sync::atomic::Ordering::Relaxed);
-                }
-                match crate::texevents::hold(handle, key, &view, for_draw) {
-                    crate::texevents::Hold::Keep => {
-                        // Made again and kept: the slot shows what it was
-                        // made of from this record, which names another
-                        // texture now; the making that ends the hold makes
-                        // it ([`REMADE_AWAY`]).
-                        if again && prev_made == key {
-                            self.store_made(index, REMADE_AWAY);
-                            #[cfg(feature = "diagnostics")]
-                            super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        return need_view.then_some(view);
+            if event || was_reg_tex {
+                count_make_from_cold_op();
+                match self.make_from_texevent_cold(
+                    index,
+                    handle,
+                    key,
+                    prev_made,
+                    view,
+                    for_draw,
+                    again,
+                    was_reg_tex,
+                    event,
+                    need_view,
+                ) {
+                    std::ops::ControlFlow::Continue((v, m, j)) => {
+                        view = v;
+                        making = m;
+                        judged = j;
                     }
-                    crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
-                }
-            } else if was_reg_tex {
-                if let Some(w) = self.is_registry_tex.get(reg_word) {
-                    w.fetch_and(!reg_bit, std::sync::atomic::Ordering::Relaxed);
-                }
-                // A record that is not the registry's (a buffer view, a
-                // structure view, another texture's): the slot shows no
-                // texture of the registry from here on, and a hold of it
-                // is over.
-                if view.is_buffer() && prev_made == 0 {
-                    crate::texevents::not_held(handle);
-                } else {
-                    crate::texevents::not_shown(handle);
+                    std::ops::ControlFlow::Break(ret) => return ret,
                 }
             }
             // A rebind changes neither membership nor stride (`#6873`).
@@ -5879,37 +6257,17 @@ impl HostHeap {
                 None
             };
             // A view of a texture object that has no host copy yet waits
-            // for it, as buffer views wait for a draw: the slot is made
-            // when the texture gets its copy (`super::make_waiting`), or
-            // here when a draw reads the slot through a table. One the
-            // title fills and has stated written does not wait: the copy
-            // is made here, and its making queues its fill from the
-            // statement ahead of the next submission's lists
-            // (`crate::texevents` `object_made`); until then the copy holds
-            // the zeros a null slot reads. Not inside a submission's drain,
-            // whose lists that fill would be sent behind: there the slot
-            // waits and the next submission makes copy and slot
-            // (`super::stated_late`).
-            let mut stated_by_drain = false;
-            let waiting = if for_draw { None } else { view.waiting_texture() };
-            let waiting = waiting.filter(|&texture| {
-                let object = texture as crate::object::This;
-                if !crate::resource::title_fills(object) || !crate::texevents::object_told(object) {
-                    return true;
-                }
-                if by == By::Drain {
-                    stated_by_drain = true;
-                }
-                #[cfg(feature = "diagnostics")]
-                super::MAKINGS[if by == By::Drain { super::COPY_LEFT_BY_DRAIN } else { super::COPY_AT_WRITE }]
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                by == By::Drain
-            });
-            if let Some(texture) = waiting {
-                Self::make_from_waiting_cold(texture, handle, by, stated_by_drain);
-            }
+            // for it, as buffer views wait for a draw (`make_from_waiting_check_cold`).
+            let waiting = if for_draw {
+                false
+            } else if let Some(texture) = view.waiting_texture() {
+                count_make_from_cold_op();
+                Self::make_from_waiting_check_cold(texture, handle, by)
+            } else {
+                false
+            };
             let (later, later_is_buf) = if !for_draw && drain_watch.is_none() {
-                if waiting.is_some() {
+                if waiting {
                     (true, false)
                 } else if view.is_buffer() {
                     (true, true)
@@ -5919,12 +6277,9 @@ impl HostHeap {
             } else {
                 (false, false)
             };
-            if later_is_buf
-                && crate::bufahead::on()
-                && let Some((address, len)) = ahead_range(&view)
-                && !self.in_heap_view(address, len)
-            {
-                crate::bufahead::written(address, len);
+            if later_is_buf && crate::bufahead::on() {
+                count_make_from_cold_op();
+                self.make_from_bufahead_cold(&view);
             }
             // Clear `made` with Release before mutating the slot so lock-free `Acquire`
             // readers wait on `stripe.lock()` until descriptor + shift + keep finish.
@@ -5960,46 +6315,17 @@ impl HostHeap {
             let mut paging = PagingAttempt { nonblocking: retry.is_some(), ..Default::default() };
             let kept = if later {
                 None
-            } else if let Some(title) = super::structure_address(&view) {
-                // A structure view: the host top level at its address
-                // (`crate::rt`, programs that pick it from the heap). Tag its
-                // shift slot with `SHIFT_STRUCTURE` (`0x80`, S1) so heap-structure
-                // shadow shaders never trace non-structure views on AMD RDNA 2.
-                crate::rt::show(handle, title, self.cpu(phys))
-                    .map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE))
-            } else if let Some(found) = judged {
-                // A placed texture of the registry (every such record was
-                // judged above): the texture `crate::texevents::hold` found
-                // for it, under which it noted the slot in the same step,
-                // so a mip handle's exchange or a release after the
-                // judgement finds the slot and acts on it once this making
-                // lets the lock go.
-                let found_tex = found.take();
-                let found_was_ok = found_tex.is_ok();
-                let event = make_event_found(self.cpu(phys), found_tex, true, &mut paging);
-                match (&event, making) {
-                    // Still paging asynchronously: leave `final_made = 0` and keep the
-                    // registry slot entry so `retry_paging_slots` can republish it.
-                    (None, _) if paging.fence.is_some() => {
-                        final_made = 0;
-                    }
-                    // No entry for it yet: the slot reads null and is not
-                    // counted made, so the record's event, which writes
-                    // the same words, makes it. (Or the texture could not
-                    // be shown.) It shows nothing of the registry.
-                    // When `found_tex` was `Err`, `texevents::hold` already
-                    // called `r.forget_slot(handle)` under `REGISTRY`, so only
-                    // take the registry lock again if `Ok` failed to materialize.
-                    (None, _) => {
-                        final_made = 0;
-                        if found_was_ok {
-                            crate::texevents::unshown(handle);
-                        }
-                    }
-                    (Some(_), Some(m)) => crate::texevents::slot_made(m),
-                    (Some(_), None) => {}
-                }
-                event.map(|(kept, _)| (kept, 0))
+            } else if judged.is_some() || super::structure_address(&view).is_some() {
+                count_make_from_cold_op();
+                self.make_from_structure_or_event_cold(
+                    phys,
+                    handle,
+                    &view,
+                    judged,
+                    making,
+                    &mut paging,
+                    &mut final_made,
+                )
             } else {
                 let extent = drain_watch
                     .or_else(|| pick.as_ref().and_then(|p| p.watch))
@@ -6042,8 +6368,14 @@ impl HostHeap {
                     stand_in = neutral_for(&view, self.cpu(phys));
                     publish_null_kind = Some(wanted);
                 }
-            } else if kept.is_some() {
-                self.null_kind[phys as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Release);
+            } else if kept.is_some()
+                && !store_u8_if_changed(
+                    &self.null_kind[phys as usize],
+                    NULL_KIND_OTHER,
+                    std::sync::atomic::Ordering::Release,
+                )
+            {
+                count_make_from_rfo_skip();
             }
             // A shader view the title placed at an object's memory, made
             // at its write.
@@ -6101,13 +6433,15 @@ impl HostHeap {
                     }
                 }
                 if let Some(k) = self.sweep_kind.get(index as usize) {
-                    k.store(
-                        if pinned_resource { null_kind_for(&view) } else { NULL_KIND_OTHER },
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                    let next = if pinned_resource { null_kind_for(&view) } else { NULL_KIND_OTHER };
+                    if !store_u8_if_changed(k, next, std::sync::atomic::Ordering::Relaxed) {
+                        count_make_from_rfo_skip();
+                    }
                 }
-            } else if let Some(k) = self.sweep_kind.get(index as usize) {
-                k.store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
+            } else if let Some(k) = self.sweep_kind.get(index as usize)
+                && !store_u8_if_changed(k, NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed)
+            {
+                count_make_from_rfo_skip();
             }
             if let Some(wanted) = publish_null_kind {
                 // Publish `null_kind` AFTER `set_shift(0)` + `keep(None)` so lock-free
@@ -10597,5 +10931,31 @@ mod tests {
         // Small heaps scale the floor down to `phys_cap / 16`.
         assert_eq!(quarantine_drain_limit(8, 64, 4), (usize::MAX, true));
         assert_eq!(quarantine_drain_limit(8, 64, 5), (8, false));
+    }
+
+    #[test]
+    fn make_from_meta_store_skip_and_stage0_counters() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use super::{
+            MAKE_FROM_COLD_OPS, MAKE_FROM_FAST_HITS, MAKE_FROM_RFO_SKIPS, NULL_KIND_BUF_SRV_RAW,
+            NULL_KIND_OTHER, flush_make_from_stats, store_u8_if_changed,
+        };
+
+        let cell = AtomicU8::new(NULL_KIND_OTHER);
+        assert!(!store_u8_if_changed(&cell, NULL_KIND_OTHER, Ordering::Release));
+        assert_eq!(cell.load(Ordering::Relaxed), NULL_KIND_OTHER);
+        assert!(store_u8_if_changed(&cell, NULL_KIND_BUF_SRV_RAW, Ordering::Relaxed));
+        assert_eq!(cell.load(Ordering::Relaxed), NULL_KIND_BUF_SRV_RAW);
+        assert!(!store_u8_if_changed(&cell, NULL_KIND_BUF_SRV_RAW, Ordering::Relaxed));
+        assert!(store_u8_if_changed(&cell, NULL_KIND_OTHER, Ordering::Release));
+        assert_eq!(cell.load(Ordering::Relaxed), NULL_KIND_OTHER);
+
+        let f0 = MAKE_FROM_FAST_HITS.load(Ordering::Relaxed);
+        let c0 = MAKE_FROM_COLD_OPS.load(Ordering::Relaxed);
+        let r0 = MAKE_FROM_RFO_SKIPS.load(Ordering::Relaxed);
+        flush_make_from_stats(3, 2, 1);
+        assert!(MAKE_FROM_FAST_HITS.load(Ordering::Relaxed) >= f0 + 3);
+        assert!(MAKE_FROM_COLD_OPS.load(Ordering::Relaxed) >= c0 + 2);
+        assert!(MAKE_FROM_RFO_SKIPS.load(Ordering::Relaxed) >= r0 + 1);
     }
 }

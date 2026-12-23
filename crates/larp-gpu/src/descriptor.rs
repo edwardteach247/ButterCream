@@ -3097,36 +3097,119 @@ fn pack_buf_mp_df(lanes: &[u64; 12]) -> u64 {
 /// 2-multiply parallel index hash for `HOT_BUF_SHAPES` (~4 cyc critical path
 /// vs ~15 cyc for `shape_hash_u64s`'s 12 chained multiplies).
 #[inline(always)]
-fn buf_hot_shape_index(lanes: &[u64; 12]) -> usize {
+fn buf_hot_shape_index_packed(
+    alignment: u64,
+    width: u64,
+    first_element: u64,
+    num_elements_stride: u64,
+    rf_fmt: u64,
+    mp_df: u64,
+) -> usize {
     const M0: u64 = 0x9E37_79B9_7F4A_7C15;
     const M1: u64 = 0xBF58_476D_1CE4_E5B9;
-    let rf_fmt = pack_buf_rf_fmt(lanes);
-    let mp_df = pack_buf_mp_df(lanes);
-    let a = lanes[2] ^ lanes[1].rotate_left(17) ^ lanes[9].rotate_left(31);
-    let b = lanes[10] ^ rf_fmt.rotate_left(13);
+    let a = width ^ alignment.rotate_left(17) ^ first_element.rotate_left(31);
+    let b = num_elements_stride ^ rf_fmt.rotate_left(13);
     let x = (a ^ mp_df).wrapping_mul(M0) ^ (b ^ mp_df.rotate_left(23)).wrapping_mul(M1);
     (((x ^ (x >> 32)) >> 25) as usize) & (HOT_BUF_SHAPES_LEN - 1)
 }
 
 #[inline(always)]
-fn buf_hot_shape_slot_eq(slot: &BufHotShapeSlot, lanes: &[u64; 12]) -> bool {
-    let rf_fmt = pack_buf_rf_fmt(lanes);
-    let mp_df = pack_buf_mp_df(lanes);
-    let d0 = (slot.alignment ^ lanes[1]) | (slot.width ^ lanes[2]) | (slot.first_element ^ lanes[9]);
-    let d1 = (slot.num_elements_stride ^ lanes[10])
+fn buf_hot_shape_index(lanes: &[u64; 12]) -> usize {
+    buf_hot_shape_index_packed(
+        lanes[1],
+        lanes[2],
+        lanes[9],
+        lanes[10],
+        pack_buf_rf_fmt(lanes),
+        pack_buf_mp_df(lanes),
+    )
+}
+
+#[inline(always)]
+fn prefetch_buf_hot_shape(slot: *const BufHotShapeSlot) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a non-faulting hint; `slot` points inside `HOT_BUF_SHAPES`.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(slot.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = slot;
+}
+
+#[inline(always)]
+fn buf_hot_shape_slot_eq_packed(
+    slot: &BufHotShapeSlot,
+    alignment: u64,
+    width: u64,
+    first_element: u64,
+    num_elements_stride: u64,
+    rf_fmt: u64,
+    mp_df: u64,
+) -> bool {
+    let d0 =
+        (slot.alignment ^ alignment) | (slot.width ^ width) | (slot.first_element ^ first_element);
+    let d1 = (slot.num_elements_stride ^ num_elements_stride)
         | (slot.r_flags_format ^ rf_fmt)
         | (slot.mapping_d_flags ^ mp_df);
     (d0 | d1) == 0
 }
 
 #[inline(always)]
-fn hot_buf_shape_lookup(idx: usize, lanes: &[u64; 12]) -> Option<u32> {
-    // SAFETY: leaf TLS access, no re-entrancy; index masked to `0..HOT_BUF_SHAPES_LEN`.
-    let slot = unsafe { &*hot_buf_shapes_ptr().add(idx & (HOT_BUF_SHAPES_LEN - 1)) };
-    if slot.stored != 0 && buf_hot_shape_slot_eq(slot, lanes) {
+fn buf_hot_shape_slot_eq(slot: &BufHotShapeSlot, lanes: &[u64; 12]) -> bool {
+    buf_hot_shape_slot_eq_packed(
+        slot,
+        lanes[1],
+        lanes[2],
+        lanes[9],
+        lanes[10],
+        pack_buf_rf_fmt(lanes),
+        pack_buf_mp_df(lanes),
+    )
+}
+
+#[inline(always)]
+unsafe fn hot_buf_shape_lookup_slot(
+    slot: *const BufHotShapeSlot,
+    alignment: u64,
+    width: u64,
+    first_element: u64,
+    num_elements_stride: u64,
+    rf_fmt: u64,
+    mp_df: u64,
+) -> Option<u32> {
+    // SAFETY: caller ensures `slot` points to a valid `HOT_BUF_SHAPES` entry.
+    let slot = unsafe { &*slot };
+    if slot.stored != 0
+        && buf_hot_shape_slot_eq_packed(
+            slot,
+            alignment,
+            width,
+            first_element,
+            num_elements_stride,
+            rf_fmt,
+            mp_df,
+        )
+    {
         Some(slot.stored - 1)
     } else {
         None
+    }
+}
+
+#[inline(always)]
+fn hot_buf_shape_lookup(idx: usize, lanes: &[u64; 12]) -> Option<u32> {
+    // SAFETY: leaf TLS access, no re-entrancy; index masked to `0..HOT_BUF_SHAPES_LEN`.
+    let slot = unsafe { hot_buf_shapes_ptr().add(idx & (HOT_BUF_SHAPES_LEN - 1)) };
+    unsafe {
+        hot_buf_shape_lookup_slot(
+            slot,
+            lanes[1],
+            lanes[2],
+            lanes[9],
+            lanes[10],
+            pack_buf_rf_fmt(lanes),
+            pack_buf_mp_df(lanes),
+        )
     }
 }
 
@@ -3572,6 +3655,19 @@ pub(crate) fn key_never_expires(i: u32, generation: u32) -> bool {
         PLACED => !is_ring_named(i, generation),
         _ => false,
     }
+}
+
+/// Returns the immutable normalized 24-word shape backing a non-ring `PLACED`
+/// buffer SRV record, allowing `mirror_written_buffer_srv_slow_raw` to avoid
+/// reloading guest `(rp, dp)` pointers on the cold slow path.
+#[inline]
+pub(super) fn placed_buffer_shape_words(i: u32, generation: u32) -> Option<&'static [u32; 24]> {
+    if generation >> KIND_SHIFT != PLACED || is_ring_named(i, generation) {
+        return None;
+    }
+    let payload = payload(i, generation);
+    let (words, unordered) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
+    (!unordered && words.0[0] == 1).then_some(&words.0)
 }
 
 /// Lock-free shape decode for non-ring `PLACED` buffer views (`resource[0] == 1`)
@@ -4418,6 +4514,20 @@ fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
     &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
 }
 
+#[inline(always)]
+pub(super) fn prefetch_stripe(handle: u64) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a non-faulting hint; `stripe(handle)` is static.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(
+            std::ptr::from_ref(stripe(handle)).cast::<i8>(),
+            std::arch::x86_64::_MM_HINT_T0,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = handle;
+}
+
 /// A write of the record at a handle under way ([`writing`]).
 pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
 
@@ -4881,6 +4991,47 @@ pub(crate) fn forget(resource: usize) {
     drop(ended);
     drop(views);
     stage::retire_released(&staged);
+}
+
+/// Non-faulting T0 prefetch of the `VIEW_PAGES` or `SHAPE_PAGES` slot targeted
+/// by `view_at(i, generation)` before `make_from_with` reads `is_registry_tex`.
+#[inline(always)]
+pub(super) fn prefetch_view_at(i: u32, generation: u32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let kind = generation >> KIND_SHIFT;
+        if kind == 0 {
+            let idx = i as usize;
+            if let Some(cell) = VIEW_PAGES.get(idx / VIEW_SEQLOCK_PAGE_SIZE)
+                && let Some(page) = cell.get()
+            {
+                let slot = &page[idx % VIEW_SEQLOCK_PAGE_SIZE];
+                // SAFETY: `_mm_prefetch` is a non-faulting hint on a live static page.
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch(
+                        std::ptr::from_ref(slot).cast::<i8>(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+        } else if (kind == PLACED || kind == MIP) && !is_ring_named(i, generation) {
+            let n = (payload(i, generation) >> PLACED_ADDRESS_BITS) as usize;
+            if let Some(cell) = SHAPE_PAGES.get(n / SHAPE_PAGE)
+                && let Some(page) = cell.get()
+                && let Some(slot) = page.get(n % SHAPE_PAGE)
+            {
+                // SAFETY: `_mm_prefetch` is a non-faulting hint on a live static page.
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch(
+                        std::ptr::from_ref(slot).cast::<i8>(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (i, generation);
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -5499,6 +5650,7 @@ pub(super) unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32
 struct PlacedSrvShaderSlot {
     rp: *const u32,
     dp: *const u32,
+    host: *const host::HostHeap,
     address: u64,
     i: u32,
     generation: u32,
@@ -5514,10 +5666,11 @@ unsafe fn finish_placed_srv_shader_slot(
     slot: &PlacedSrvShaderSlot,
 ) {
     write_words(handle, slot.i, slot.generation, Some(slot.carried));
-    if let Some(Some(host)) = heap.host.get() {
-        // SAFETY: caller verified `slot.rp` (`rp[0] == 1`) and `slot.dp` (`dp[1] == 1`) remain live for this call.
+    if !slot.host.is_null() {
+        // SAFETY: caller verified `slot.host` came from `heap.host.get()` (live for this call)
+        // and `slot.rp` (`rp[0] == 1`) and `slot.dp` (`dp[1] == 1`) remain live.
         unsafe {
-            host.mirror_written_buffer_srv_raw(
+            (&*slot.host).mirror_written_buffer_srv_raw(
                 index,
                 handle,
                 slot.i,
@@ -5531,6 +5684,124 @@ unsafe fn finish_placed_srv_shader_slot(
         }
     } else {
         mirror_slot(heap, index, handle, host::By::Write);
+    }
+}
+
+/// Shared `HOT_SHAPES` / miss resolution for placed buffer SRVs (`r0 == 1 && dp[1] == 1`),
+/// kept out-of-line so `create_placed_srv`'s ~99% `HOT_BUF_SHAPES` hit path keeps only
+/// the 6 packed standard-buffer scalars in SSA registers with zero stack spills.
+#[inline(never)]
+unsafe fn resolve_placed_srv_shape_miss(
+    rp: *const u32,
+    dp: *const u32,
+    address: u64,
+    std_idx: usize,
+) -> [u32; 2] {
+    // SAFETY: caller verified `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain live.
+    let (lanes, _) = unsafe { load_placed_buffer_srv_lanes(rp, dp) };
+    let h = shape_hash_u64s(false, &lanes);
+    if address >> PLACED_ADDRESS_BITS == 0
+        && let Some(n) = hot_shape_lookup_u64s(h, false, &lanes)
+    {
+        if std_idx != usize::MAX && n < setnames::FRAMED_SHAPE && is_std_buf_srv_lanes(&lanes) {
+            hot_buf_shape_put(std_idx, &lanes, n);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            SHAPES_NUMBERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return placed_words(n, address);
+    }
+    // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
+    let [i, generation] = unsafe { words_for_placed_buffer_srv_miss_raw(rp, dp, h, address) };
+    if std_idx != usize::MAX && generation >> KIND_SHIFT == PLACED && is_std_buf_srv_lanes(&lanes) {
+        let n = (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32;
+        if n < setnames::FRAMED_SHAPE {
+            hot_buf_shape_put(std_idx, &lanes, n);
+        }
+    }
+    [i, generation]
+}
+
+/// Out-of-line fallback for placed buffer SRVs when `LARP_FAST_BUF_SHAPE=0`,
+/// `address` exceeds `PLACED_ADDRESS_BITS`, or descriptor invariant lanes are non-standard.
+#[inline(never)]
+unsafe fn create_placed_srv_buffer_srv_fallback(
+    rp: *const u32,
+    dp: *const u32,
+    handle: u64,
+    nonstd: bool,
+) {
+    if nonstd {
+        count_fast_buf_shape_nonstd();
+    }
+    let resolved = shader_slot(handle);
+    let host_ptr = if let Some((heap, index)) = resolved {
+        if let Some(Some(host)) = heap.host.get() {
+            host.prefetch_mirror_slot_for_buf(index);
+            std::ptr::from_ref(host)
+        } else {
+            std::ptr::null()
+        }
+    } else {
+        std::ptr::null()
+    };
+    // SAFETY: caller verified `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain live.
+    let (lanes, address) = unsafe { load_placed_buffer_srv_lanes(rp, dp) };
+    let h = shape_hash_u64s(false, &lanes);
+    let [i, generation] = if address >> PLACED_ADDRESS_BITS == 0
+        && let Some(n) = hot_shape_lookup_u64s(h, false, &lanes)
+    {
+        #[cfg(feature = "diagnostics")]
+        {
+            SHAPES_NUMBERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        placed_words(n, address)
+    } else {
+        // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
+        unsafe { words_for_placed_buffer_srv_miss_raw(rp, dp, h, address) }
+    };
+    let width = lanes[2];
+    let format = lanes[7] as u32;
+    let first_element = lanes[9];
+    let num_elements = lanes[10] as u32;
+    let stride = (lanes[10] >> 32) as u32;
+    let flags = (lanes[11] as u32) as i32;
+    // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
+    let (carried, precomputed_stride) = unsafe {
+        stage::carry_placed_buffer_srv_raw(
+            rp,
+            dp,
+            width,
+            format,
+            first_element,
+            num_elements,
+            stride,
+            flags,
+            address,
+            i,
+            generation,
+        )
+    };
+    if let Some((heap, index)) = resolved {
+        let slot = PlacedSrvShaderSlot {
+            rp,
+            dp,
+            host: host_ptr,
+            address,
+            i,
+            generation,
+            carried,
+            precomputed_stride,
+        };
+        // SAFETY: `rp`, `dp`, and `host_ptr` remain live for this call.
+        unsafe {
+            finish_placed_srv_shader_slot(heap, index, handle, &slot);
+        }
+    } else {
+        write_words_unstriped(handle, i, generation, Some(carried));
     }
 }
 
@@ -5560,72 +5831,77 @@ pub(crate) extern "system" fn create_placed_srv(
             create_placed_srv_buffer_non_dim1(resource, desc, handle);
             return;
         }
-        // Resolve the shader-visible heap slot early and issue T0 prefetches for
-        // `made[index]`, `is_buffer`, and `is_registry_tex` before descriptor loading,
-        // shape lookup, and staging work to hide L1D miss latency in `try_fast_fed_buf_mirror`.
-        let resolved = shader_slot(handle);
-        if let Some((heap, index)) = resolved
-            && let Some(Some(host)) = heap.host.get()
-        {
-            host.prefetch_mirror_slot_for_buf(index);
-        }
-        // SAFETY: `r0 == 1` and `dp[1] == 1`. Keep `lanes` strictly in SSA registers
-        // (never pass `&lanes` to any `#[inline(never)]` callee) so LLVM avoids
-        // spilling all 96 bytes onto the stack with cache-line-splitting `vmovdqu` loads.
+        // SAFETY: `r0 == 1` and `dp[1] == 1`. Extract only the 6 standard-buffer
+        // scalars after checking `is_std_buf_srv_lanes` so `lanes[3..6]` die before
+        // `shader_slot` and zero 96-byte `[u64; 12]` spill occurs on the hot path.
         let (lanes, address) = unsafe { load_placed_buffer_srv_lanes(rp, dp) };
-        let [i, generation] = 'words: {
-            let fast_on = fast_buf_shape_enabled() && address >> PLACED_ADDRESS_BITS == 0;
-            let mut std_idx = usize::MAX;
-            if fast_on {
-                if is_std_buf_srv_lanes(&lanes) {
-                    let idx = buf_hot_shape_index(&lanes);
-                    if let Some(n) = hot_buf_shape_lookup(idx, &lanes) {
-                        count_fast_buf_shape_hit();
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            SHAPES_NUMBERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        break 'words placed_words(n, address);
-                    }
-                    count_fast_buf_shape_miss();
-                    std_idx = idx;
-                } else {
-                    count_fast_buf_shape_nonstd();
-                }
+        let fast_on = fast_buf_shape_enabled() && address >> PLACED_ADDRESS_BITS == 0;
+        if !fast_on || !is_std_buf_srv_lanes(&lanes) {
+            // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
+            unsafe {
+                create_placed_srv_buffer_srv_fallback(rp, dp, handle, fast_on);
             }
-            let h = shape_hash_u64s(false, &lanes);
-            if address >> PLACED_ADDRESS_BITS == 0
-                && let Some(n) = hot_shape_lookup_u64s(h, false, &lanes)
-            {
-                if std_idx != usize::MAX && n < setnames::FRAMED_SHAPE {
-                    hot_buf_shape_put(std_idx, &lanes, n);
-                }
-                #[cfg(feature = "diagnostics")]
-                {
-                    SHAPES_NUMBERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                placed_words(n, address)
-            } else {
-                // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
-                let [i, generation] =
-                    unsafe { words_for_placed_buffer_srv_miss_raw(rp, dp, h, address) };
-                if std_idx != usize::MAX && generation >> KIND_SHIFT == PLACED {
-                    let n = (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32;
-                    if n < setnames::FRAMED_SHAPE {
-                        hot_buf_shape_put(std_idx, &lanes, n);
-                    }
-                }
-                [i, generation]
-            }
-        };
+            return;
+        }
+        let align = lanes[1];
         let width = lanes[2];
-        let format = lanes[7] as u32;
         let first_element = lanes[9];
-        let num_elements = lanes[10] as u32;
-        let stride = (lanes[10] >> 32) as u32;
-        let flags = (lanes[11] as u32) as i32;
+        let num_elements_stride = lanes[10];
+        let rf_fmt = pack_buf_rf_fmt(&lanes);
+        let mp_df = pack_buf_mp_df(&lanes);
+        let idx = buf_hot_shape_index_packed(
+            align,
+            width,
+            first_element,
+            num_elements_stride,
+            rf_fmt,
+            mp_df,
+        );
+        // SAFETY: `idx` is masked to `0..HOT_BUF_SHAPES_LEN`.
+        let shape_slot = unsafe { hot_buf_shapes_ptr().add(idx) };
+        prefetch_buf_hot_shape(shape_slot);
+        // Resolve the shader-visible heap slot and `HostHeap` once while
+        // `HOT_BUF_SHAPES[idx]` is in flight, and prefetch `host.made[index]`,
+        // `is_buffer`, and `is_registry_tex` before the shape slot lookup.
+        let resolved = shader_slot(handle);
+        let host_ptr = if let Some((heap, index)) = resolved {
+            if let Some(Some(host)) = heap.host.get() {
+                host.prefetch_mirror_slot_for_buf(index);
+                std::ptr::from_ref(host)
+            } else {
+                std::ptr::null()
+            }
+        } else {
+            std::ptr::null()
+        };
+        // SAFETY: `shape_slot` points to a valid `HOT_BUF_SHAPES` entry.
+        let [i, generation] = if let Some(n) = unsafe {
+            hot_buf_shape_lookup_slot(
+                shape_slot,
+                align,
+                width,
+                first_element,
+                num_elements_stride,
+                rf_fmt,
+                mp_df,
+            )
+        } {
+            count_fast_buf_shape_hit();
+            #[cfg(feature = "diagnostics")]
+            {
+                SHAPES_NUMBERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            placed_words(n, address)
+        } else {
+            count_fast_buf_shape_miss();
+            // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
+            unsafe { resolve_placed_srv_shape_miss(rp, dp, address, idx) }
+        };
+        let format = (rf_fmt >> 32) as u32;
+        let num_elements = num_elements_stride as u32;
+        let stride = (num_elements_stride >> 32) as u32;
+        let flags = (mp_df >> 32) as u32 as i32;
         // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
         let (carried, precomputed_stride) = unsafe {
             stage::carry_placed_buffer_srv_raw(
@@ -5646,13 +5922,14 @@ pub(crate) extern "system" fn create_placed_srv(
             let slot = PlacedSrvShaderSlot {
                 rp,
                 dp,
+                host: host_ptr,
                 address,
                 i,
                 generation,
                 carried,
                 precomputed_stride,
             };
-            // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
+            // SAFETY: `rp`, `dp`, and `host_ptr` remain live and validated.
             unsafe {
                 finish_placed_srv_shader_slot(heap, index, handle, &slot);
             }
@@ -6780,6 +7057,22 @@ mod null_view_tests {
         let before = FAST_BUF_SHAPE_HITS.load(std::sync::atomic::Ordering::Relaxed);
         flush_fast_buf_shape_hits(1);
         assert!(FAST_BUF_SHAPE_HITS.load(std::sync::atomic::Ordering::Relaxed) >= before + 1);
+
+        // Packed slot lookup matches `hot_buf_shape_lookup` and `placed_buffer_shape_words`
+        // rejects non-PLACED kinds cleanly.
+        let slot = unsafe { hot_buf_shapes_ptr().add(idx) };
+        let rf_fmt = pack_buf_rf_fmt(&lanes);
+        let mp_df = pack_buf_mp_df(&lanes);
+        assert_eq!(
+            unsafe { hot_buf_shape_lookup_slot(slot, lanes[1], lanes[2], lanes[9], lanes[10], rf_fmt, mp_df) },
+            Some(0)
+        );
+        assert_eq!(
+            unsafe { hot_buf_shape_lookup_slot(slot, lanes[1] ^ 1, lanes[2], lanes[9], lanes[10], rf_fmt, mp_df) },
+            None
+        );
+        assert!(placed_buffer_shape_words(0, CONSTANT << KIND_SHIFT).is_none());
+        assert!(placed_buffer_shape_words(0, 1).is_none());
     }
 
     #[test]
