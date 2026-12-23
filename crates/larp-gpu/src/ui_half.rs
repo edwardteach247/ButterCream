@@ -1,7 +1,9 @@
-//! Opt-in half-size UI render-target VRAM saver (`LARP_UI_HALF=1`, default OFF,
+//! Half-size UI render-target VRAM saver (`LARP_UI_HALF`, auto-enabled on
+//! `ultra_low_vram` `<= 4.5 GiB` GPUs when output fits `<= 1920x1080`; opt-in
+//! `LARP_UI_HALF=1` on larger cards, `LARP_UI_HALF=0` disables everywhere;
 //! `57-larp-more-better v0.6.1`): halves 4K (3840x2160) `R8G8B8A8_UNORM`
-//! `RT + UAV` interface targets to 1920x1080 (-75% UI RT VRAM) on `<= 1080p`
-//! outputs when the GPU is sharing its alias pool (e.g. 8 GB cards).
+//! `RT + UAV` interface targets to 1920x1080 (-75% UI RT VRAM) when the GPU
+//! is sharing its alias pool.
 
 #![allow(dead_code)]
 
@@ -20,24 +22,52 @@ const MARK: GUID = GUID::from_u128(0x5d2c_8a71_3e46_4b09_a1f7_c03b_96e4_2d58);
 
 static ANY: AtomicBool = AtomicBool::new(false);
 
-fn toggle(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "on" | "yes")
-    )
+fn parse_override(raw: Option<&str>) -> Option<bool> {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "on" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
 }
 
-fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = toggle(std::env::var("LARP_UI_HALF").ok().as_deref());
-        tracing::info!(
-            on,
-            "interface targets: half-size host copies {} (LARP_UI_HALF)",
-            if on { "allowed" } else { "off" }
-        );
-        on
+fn enabled_for(raw: Option<&str>, budget: Option<u64>, fits_half: bool) -> bool {
+    match parse_override(raw) {
+        Some(explicit) => explicit,
+        None => fits_half && budget.is_some_and(crate::texheap::is_ultra_low_vram_budget),
+    }
+}
+
+fn env_override() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let parsed = parse_override(std::env::var("LARP_UI_HALF").ok().as_deref());
+        if let Some(on) = parsed {
+            tracing::info!(
+                on,
+                "interface targets: half-size host copies {} (LARP_UI_HALF)",
+                if on { "allowed" } else { "off" }
+            );
+        }
+        parsed
     })
+}
+
+fn enabled_now(fits_half: bool) -> bool {
+    if let Some(on) = env_override() {
+        return on;
+    }
+    let budget = crate::cardmem::figures().map(|f| f.budget);
+    let on = fits_half && budget.is_some_and(crate::texheap::is_ultra_low_vram_budget);
+    if on {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                budget_mb = budget.unwrap_or(0) >> 20,
+                "interface targets: auto-enabling half-size 1920x1080 host copies on ultra_low_vram (<= 4.5 GiB) with <= 1080p output (LARP_UI_HALF=0 disables)"
+            );
+        });
+    }
+    on
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -71,8 +101,11 @@ pub(crate) fn wanted_now(
     at: usize,
     custom_layout: bool,
 ) -> bool {
-    (width, height) == FULL
-        && enabled()
+    if (width, height) != FULL {
+        return false;
+    }
+    let fits = crate::output_mode::fits(HALF.0 as u32, HALF.1);
+    enabled_now(fits)
         && wanted(
             width,
             height,
@@ -81,7 +114,7 @@ pub(crate) fn wanted_now(
             mips,
             at,
             crate::cardmem::share_pool(),
-            crate::output_mode::fits(HALF.0 as u32, HALF.1),
+            fits,
             custom_layout,
         )
 }
@@ -100,7 +133,7 @@ pub(crate) fn halved(texture: &ID3D12Resource) {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
         tracing::info!(
-            "interface targets: host copies made 1920x1080 for a card sharing its alias pool and a 1080p output (LARP_UI_HALF=1)"
+            "interface targets: host copies made 1920x1080 for a card sharing its alias pool and a <= 1080p output (ultra_low_vram auto or LARP_UI_HALF=1; LARP_UI_HALF=0 disables)"
         )
     });
 }
@@ -176,13 +209,41 @@ mod tests {
     }
 
     #[test]
-    fn halving_takes_an_explicit_opt_in_on_any_card() {
-        assert!(!toggle(None));
-        assert!(!toggle(Some("0")));
-        assert!(!toggle(Some("off")));
-        assert!(toggle(Some("1")));
-        assert!(toggle(Some(" ON ")));
-        assert!(toggle(Some("true")));
+    fn auto_enables_only_on_ultra_low_vram_at_1080p_or_below_with_env_overrides() {
+        const MIB: u64 = 1 << 20;
+        let gtx_970m = Some(2_494 * MIB);
+        let boundary = Some(4_608 * MIB);
+        let above_boundary = Some(4_609 * MIB);
+        let gtx_1080 = Some(7_162 * MIB);
+        let rtx_3080ti = Some(11_264 * MIB);
+
+        // Auto-enabled when ultra_low_vram (<= 4.5 GiB) and output fits <= 1080p.
+        assert!(enabled_for(None, gtx_970m, true));
+        assert!(enabled_for(None, boundary, true));
+        assert!(enabled_for(Some(""), gtx_970m, true));
+
+        // OFF on ultra_low_vram when output exceeds 1080p (e.g. 1440p).
+        assert!(!enabled_for(None, gtx_970m, false));
+        assert!(!enabled_for(None, boundary, false));
+
+        // OFF on > 4.5 GiB GPUs (8 GB GTX 1080, 12 GB RTX 3080 Ti) and unknown/zero budgets.
+        assert!(!enabled_for(None, above_boundary, true));
+        assert!(!enabled_for(None, gtx_1080, true));
+        assert!(!enabled_for(None, rtx_3080ti, true));
+        assert!(!enabled_for(None, None, true));
+        assert!(!enabled_for(None, Some(0), true));
+
+        // Explicit opt-out disables even on ultra_low_vram + <= 1080p.
+        for off in ["0", "off", " OFF ", "False", "no"] {
+            assert!(!enabled_for(Some(off), gtx_970m, true), "off={off}");
+        }
+
+        // Explicit opt-in enables on any card (while `wanted` still enforces `fits`).
+        for on in ["1", " ON ", "true", "yes"] {
+            assert!(enabled_for(Some(on), rtx_3080ti, true), "on={on}");
+            assert!(enabled_for(Some(on), gtx_1080, false), "on={on}");
+        }
+        assert!(!ui(0, true, false, false));
     }
 
     #[test]

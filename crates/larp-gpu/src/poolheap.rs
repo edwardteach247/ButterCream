@@ -168,7 +168,8 @@ struct Layout {
     /// Separate alias heap for depth+UAV colour twins of pool members, packed
     /// using the exact same `shares` graph (so a twin never aliases its own
     /// depth texture, only twins whose parent depth textures share physical pages).
-    twin_heap: Option<ID3D12Heap>,
+    /// Deferred until the first twin request under `LARP_LAZY_TWIN_HEAP` (default ON).
+    twin_heap: Option<LazyTwin<ID3D12Heap>>,
     twin_places: HashMap<usize, (u64, u64, D3D12_RESOURCE_DESC)>,
     /// Live host copies holding a [`PlacementToken`] for heaps in this layout.
     live_tokens: Arc<AtomicU32>,
@@ -265,7 +266,7 @@ impl State {
                 }
             }
             let mut heaps = l.heaps;
-            if let Some(twin_heap) = l.twin_heap {
+            if let Some(twin_heap) = l.twin_heap.and_then(LazyTwin::take_ready) {
                 heaps.push(twin_heap);
             }
             demote.extend(heaps.iter().cloned());
@@ -895,9 +896,132 @@ fn texture_eligible(desc: &D3D12_RESOURCE_DESC, is_intel: bool) -> bool {
 fn host_is_intel() -> bool {
     crate::host::host_if_initialized().is_some_and(|h| h.is_intel())
 }
+/// Deferred state for a depth-twin alias heap (`LARP_LAZY_TWIN_HEAP`, default ON).
+/// Transitions once: `Pending(desc)` -> `Ready(heap)` or `Refused`.
+enum LazyTwin<H> {
+    Pending(D3D12_HEAP_DESC),
+    Ready(H),
+    Refused,
+}
+
+impl<H> LazyTwin<H> {
+    fn get_or_create(&mut self, make: impl FnOnce(&D3D12_HEAP_DESC) -> Option<H>) -> Option<(&H, bool)> {
+        let created = match self {
+            Self::Ready(_) => false,
+            Self::Refused => return None,
+            Self::Pending(desc) => {
+                let desc = *desc;
+                match make(&desc) {
+                    Some(heap) => {
+                        *self = Self::Ready(heap);
+                        true
+                    }
+                    None => {
+                        *self = Self::Refused;
+                        return None;
+                    }
+                }
+            }
+        };
+        match self {
+            Self::Ready(heap) => Some((heap, created)),
+            Self::Pending(_) | Self::Refused => unreachable!(),
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending(_))
+    }
+
+    fn pending_bytes(&self) -> u64 {
+        match self {
+            Self::Pending(desc) => desc.SizeInBytes,
+            Self::Ready(_) | Self::Refused => 0,
+        }
+    }
+
+    fn take_ready(self) -> Option<H> {
+        match self {
+            Self::Ready(heap) => Some(heap),
+            Self::Pending(_) | Self::Refused => None,
+        }
+    }
+}
+
+fn parse_lazy_twin_heap(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Burn-in kill-switch for lazy depth-twin heap creation
+/// (`LARP_LAZY_TWIN_HEAP`, default ON; `0|off|false|no` restores eager `CreateHeap`).
+fn lazy_twin_heap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_lazy_twin_heap(std::env::var("LARP_LAZY_TWIN_HEAP").ok().as_deref());
+        if !on {
+            tracing::info!("alias pool: eager depth-twin CreateHeap restored (LARP_LAZY_TWIN_HEAP=0)");
+        }
+        on
+    })
+}
+
+/// Creates, admits, prioritizes, accounts, and names a depth-twin alias heap.
+/// Callers must preserve the lock invariant that `reclaim_emergency` never
+/// acquires `poolheap::STATE` or `shared_depth::SHARED`.
+fn create_twin_heap(
+    host: &crate::host::Host,
+    desc: &D3D12_HEAP_DESC,
+    oom_label: &'static str,
+    name: impl FnOnce() -> String,
+    warn_msg: &'static str,
+) -> Option<ID3D12Heap> {
+    let admission_res = crate::cardmem::admission::begin_unconditional(
+        crate::hostmem::Place::Card,
+        desc.SizeInBytes,
+    );
+    let t0 = crate::hitch::enabled().then(std::time::Instant::now);
+    // SAFETY: plain heap creation; `reclaim_emergency` never acquires `poolheap::STATE` or `shared_depth::SHARED`.
+    let made: windows::core::Result<Option<ID3D12Heap>> =
+        crate::cardmem::commit::retry_d3d12_oom(oom_label, desc.SizeInBytes, || {
+            let mut heap: Option<ID3D12Heap> = None;
+            unsafe { host.device.CreateHeap(desc, &mut heap) }.map(|()| heap)
+        });
+    if let Some(t0) = t0 {
+        crate::hitch::record_extra(
+            crate::hitch::Extra::CreateHeap,
+            t0.elapsed().as_micros() as u64,
+            desc.SizeInBytes,
+        );
+    }
+    match made.as_ref().ok().and_then(Clone::clone) {
+        Some(h) => {
+            if let Some(r) = admission_res {
+                r.commit();
+            }
+            crate::residency::set_heap(&host.device, &h, crate::residency::Priority::Critical);
+            crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &h);
+            crate::host::name(&h, name);
+            Some(h)
+        }
+        None => {
+            drop(admission_res);
+            tracing::warn!(error = ?made.err(), bytes = desc.SizeInBytes, "{warn_msg}");
+            None
+        }
+    }
+}
+
 /// Of the layout made last: members, the bytes of a host copy each, the
 /// heaps' bytes, twin own bytes, twin heap bytes.
 static LAST: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static LAST_LAYOUT_ID: AtomicU64 = AtomicU64::new(0);
+static TWIN_DEFERRED_COUNT: AtomicU64 = AtomicU64::new(0);
+static TWIN_DEFERRED_BYTES: AtomicU64 = AtomicU64::new(0);
+static TWIN_CREATED_COUNT: AtomicU64 = AtomicU64::new(0);
+static TWIN_CREATED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// The title made `object`, of host description `desc`, at `[address,
 /// end)` (a buffer's: its bytes on 64 KiB): a member, if the address is in
@@ -1002,22 +1126,65 @@ pub(crate) fn twin_with_token(
         let s = g.as_mut()?;
         let object = s.members.get(&address)?.object;
         let layout_idx = ensure_layout(s, address, object, range, placement, &mut demote, &mut retired)?;
-        let layout = &s.layouts[layout_idx];
-        let layout_id = layout.id;
-        let heap = layout.twin_heap.as_ref()?;
-        let &(offset, size, ref laid) = layout.twin_places.get(&address)?;
-        if !same(laid, desc) {
+        let layout_id = s.layouts[layout_idx].id;
+        let layout_range = s.layouts[layout_idx].range;
+        let twin_count = s.layouts[layout_idx].twin_places.len();
+        let (offset, size, laid_ok) = match s.layouts[layout_idx].twin_places.get(&address) {
+            Some(&(offset, size, ref laid)) => (offset, size, same(laid, desc)),
+            None => (0, 0, false),
+        };
+        let member_ok = s
+            .members
+            .get(&address)
+            .is_some_and(|m| m.layout.is_none_or(|id| id == layout_id));
+        if !laid_ok || !member_ok {
             None
         } else {
-            let token = PlacementToken::of(&layout.live_tokens);
-            let heap = heap.clone();
-            let member = s.members.get_mut(&address)?;
-            if member.layout.is_some_and(|id| id != layout_id) {
-                drop(token);
+            let twin_slot = s.layouts[layout_idx].twin_heap.as_mut()?;
+            if twin_slot.is_pending() && crate::host::host().is_none() {
                 None
             } else {
-                member.layout = Some(layout_id);
-                Some((heap, offset, size, token))
+                let pending_bytes = twin_slot.pending_bytes();
+                let (heap, created) = twin_slot.get_or_create(|tdesc| {
+                    let host = crate::host::host()?;
+                    create_twin_heap(
+                        host,
+                        tdesc,
+                        "poolheap::CreateHeap(twin)",
+                        || {
+                            format!(
+                                "the alias pool {:#x}+{:#x}, depth twins",
+                                layout_range.0,
+                                layout_range.1 - layout_range.0
+                            )
+                        },
+                        "alias pool: no heap for depth twins: each twin gets memory of its own",
+                    )
+                })?;
+                if created {
+                    let created_heaps = TWIN_CREATED_COUNT.fetch_add(1, Relaxed) + 1;
+                    let total_created = TWIN_CREATED_BYTES.fetch_add(pending_bytes, Relaxed) + pending_bytes;
+                    if LAST_LAYOUT_ID.load(Relaxed) == layout_id {
+                        LAST[4].store(pending_bytes, Relaxed);
+                    }
+                    tracing::info!(
+                        range = ?layout_range,
+                        members = twin_count,
+                        heap_mb = pending_bytes >> 20,
+                        created_heaps,
+                        total_created_mb = total_created >> 20,
+                        "alias pool: materialized lazy depth-twin heap on first twin request"
+                    );
+                }
+                let heap = heap.clone();
+                let token = PlacementToken::of(&s.layouts[layout_idx].live_tokens);
+                if let Some(member) = s.members.get_mut(&address) {
+                    member.layout = Some(layout_id);
+                    Some((heap, offset, size, token))
+                } else {
+                    drop(token);
+                    None
+                }
             }
         }
     };
@@ -2407,7 +2574,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             alignment: info.Alignment.max(PAGE as u64),
         });
     }
-    let mut twin_heap: Option<ID3D12Heap> = None;
+    let mut twin_heap: Option<LazyTwin<ID3D12Heap>> = None;
     let mut twin_places: HashMap<usize, (u64, u64, D3D12_RESOURCE_DESC)> = HashMap::new();
     let mut twin_own = 0u64;
     let mut twin_held = 0u64;
@@ -2462,52 +2629,55 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             Flags: (if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES })
                 | poolheap_not_zeroed_flag(),
         };
-        let admission_res = crate::cardmem::admission::begin_unconditional(
-            crate::hostmem::Place::Card,
-            tdesc.SizeInBytes,
-        );
-        let t0 = crate::hitch::enabled().then(std::time::Instant::now);
-        // SAFETY: plain creation; `reclaim_emergency` never acquires `poolheap::STATE`.
-        let tmade: windows::core::Result<Option<ID3D12Heap>> =
-            crate::cardmem::commit::retry_d3d12_oom(
-                "poolheap::CreateHeap(twin)",
-                tdesc.SizeInBytes,
-                || {
-                    let mut theap: Option<ID3D12Heap> = None;
-                    unsafe { host.device.CreateHeap(&tdesc, &mut theap) }.map(|()| theap)
-                },
-            );
-        if let Some(t0) = t0 {
-            crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, tdesc.SizeInBytes);
+        twin_own = twin_ones.iter().map(|t| t.size).sum();
+        for (k, t) in twin_ones.iter().enumerate() {
+            twin_places.insert(t.address, (toffsets[k], t.size, t.desc));
         }
-        if let Some(h) = tmade.as_ref().ok().and_then(Clone::clone) {
-            if let Some(r) = admission_res {
-                r.commit();
-            }
-            crate::residency::set_heap(&host.device, &h, crate::residency::Priority::Critical);
-            crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &h);
-            crate::host::name(&h, || format!("the alias pool {:#x}+{:#x}, depth twins", range.0, range.1 - range.0));
-            twin_own = twin_ones.iter().map(|t| t.size).sum();
-            twin_held = tdesc.SizeInBytes;
-            for (k, t) in twin_ones.iter().enumerate() {
-                twin_places.insert(t.address, (toffsets[k], t.size, t.desc));
-            }
-            twin_heap = Some(h);
-        } else {
-            tracing::warn!(
-                error = ?tmade.err(),
-                bytes = tdesc.SizeInBytes,
-                "alias pool: no heap for depth twins: each twin gets memory of its own"
+        let mut lazy = LazyTwin::Pending(tdesc);
+        if lazy_twin_heap() {
+            let deferred_heaps = TWIN_DEFERRED_COUNT.fetch_add(1, Relaxed) + 1;
+            let total_deferred = TWIN_DEFERRED_BYTES.fetch_add(tdesc.SizeInBytes, Relaxed) + tdesc.SizeInBytes;
+            tracing::info!(
+                range = ?range,
+                members = twin_places.len(),
+                twin_own_mb = twin_own >> 20,
+                deferred_mb = tdesc.SizeInBytes >> 20,
+                deferred_heaps,
+                total_deferred_mb = total_deferred >> 20,
+                "alias pool: deferred depth-twin CreateHeap until first twin request (LARP_LAZY_TWIN_HEAP=0 disables)"
             );
+            twin_heap = Some(lazy);
+        } else if lazy
+            .get_or_create(|d| {
+                create_twin_heap(
+                    host,
+                    d,
+                    "poolheap::CreateHeap(twin)",
+                    || format!("the alias pool {:#x}+{:#x}, depth twins", range.0, range.1 - range.0),
+                    "alias pool: no heap for depth twins: each twin gets memory of its own",
+                )
+            })
+            .is_some()
+        {
+            twin_held = tdesc.SizeInBytes;
+            TWIN_CREATED_COUNT.fetch_add(1, Relaxed);
+            TWIN_CREATED_BYTES.fetch_add(twin_held, Relaxed);
+            twin_heap = Some(lazy);
+        } else {
+            twin_own = 0;
+            twin_places.clear();
         }
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("layout IDs exhausted");
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
     LAST[3].store(twin_own, Relaxed);
     LAST[4].store(twin_held, Relaxed);
+    LAST_LAYOUT_ID.store(id, Relaxed);
     tracing::debug!(
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
          own each, {} MB in {} heap(s); depth twins: {} members, {} MB with memory of its own each, {} MB in {} heap(s); \
@@ -2522,15 +2692,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         twin_places.len(),
         twin_own >> 20,
         twin_held >> 20,
-        usize::from(twin_heap.is_some()),
+        usize::from(twin_held > 0),
     );
     let places = ones
         .iter()
         .enumerate()
         .map(|(i, o)| (o.address, Place { heap: heap_for[i], offset: offsets[i], size: o.size, desc: o.desc }))
         .collect();
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    let id = NEXT_ID.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("layout IDs exhausted");
     Ok(Layout {
         id,
         range,
@@ -2948,7 +3116,8 @@ pub(crate) fn report() {
     let members = state().as_ref().map_or(0, |s| s.members.len());
     tracing::debug!(
         "memory of the alias pool, shared on the host (on: {}): {members} title objects in it now; layouts made {}, the last \
-         of {} members, {} MB with memory of its own each, {} MB in its heaps (depth twins: {} MB own -> {} MB in heap); \
+         of {} members, {} MB with memory of its own each, {} MB in its heaps (depth twins: {} MB own -> {} MB in heap; lazy \
+         twin heaps deferred {} [{} MB], materialized {} [{} MB]); \
          host copies placed in a heap since the start: {} textures, {} buffers, {} twins; made with memory of their own: \
          {} not in the layout (made after it), {} of another description than laid out, {} whose placement the host refused \
          (each expected 0); layouts put off because the pages' table was busy {}, heaps refused {}; evicted {} ({} MB), \
@@ -2960,6 +3129,10 @@ pub(crate) fn report() {
         LAST[2].load(Relaxed) >> 20,
         LAST[3].load(Relaxed) >> 20,
         LAST[4].load(Relaxed) >> 20,
+        TWIN_DEFERRED_COUNT.load(Relaxed),
+        TWIN_DEFERRED_BYTES.load(Relaxed) >> 20,
+        TWIN_CREATED_COUNT.load(Relaxed),
+        TWIN_CREATED_BYTES.load(Relaxed) >> 20,
         c[PLACED_TEXTURES],
         c[PLACED_BUFFERS],
         c[PLACED_TWINS],
@@ -2994,11 +3167,19 @@ pub(crate) mod shared_depth {
         twin: D3D12_RESOURCE_DESC,
     }
 
+    pub(super) struct TwinBatch<H = ID3D12Heap> {
+        pub(super) state: LazyTwin<H>,
+        pub(super) slots_live: usize,
+        pub(super) slots_total: usize,
+        pub(super) twin_own_bytes: u64,
+        pub(super) twin_total_bytes: u64,
+    }
+
     struct Slot {
         depth_heap: ID3D12Heap,
         depth_offset: u64,
         depth_bytes: u64,
-        twin_heap: Option<ID3D12Heap>,
+        twin_batch: u64,
         twin_offset: u64,
         twin_bytes: u64,
     }
@@ -3007,7 +3188,18 @@ pub(crate) mod shared_depth {
     struct SharedState {
         by_addr: HashMap<usize, Vec<Sibling>>,
         slots: HashMap<usize, Slot>,
+        twin_heaps: HashMap<u64, TwinBatch>,
+        next_batch_id: u64,
         refused: std::collections::HashSet<usize>,
+    }
+
+    pub(super) fn release_twin_batch<H>(batches: &mut HashMap<u64, TwinBatch<H>>, batch_id: u64) {
+        if let Some(batch) = batches.get_mut(&batch_id) {
+            batch.slots_live = batch.slots_live.saturating_sub(1);
+            if batch.slots_live == 0 {
+                batches.remove(&batch_id);
+            }
+        }
     }
     // SAFETY: D3D12 heaps are free-threaded.
     unsafe impl Send for SharedState {}
@@ -3066,7 +3258,9 @@ pub(crate) mod shared_depth {
             list.retain(|s| s.object != object);
             if list.is_empty() {
                 st.by_addr.remove(&address);
-                st.slots.remove(&address);
+                if let Some(slot) = st.slots.remove(&address) {
+                    release_twin_batch(&mut st.twin_heaps, slot.twin_batch);
+                }
                 st.refused.remove(&address);
             }
         }
@@ -3218,74 +3412,103 @@ pub(crate) mod shared_depth {
             Flags: (if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES })
                 | poolheap_not_zeroed_flag(),
         };
-        let twin_res = crate::cardmem::admission::begin_unconditional(
-            crate::hostmem::Place::Card,
-            twin_total,
-        );
-        let t0 = crate::hitch::enabled().then(std::time::Instant::now);
-        // SAFETY: plain heap creation on our live device; `reclaim_emergency` never acquires `shared_depth::STATE`.
-        let made_t: windows::core::Result<Option<ID3D12Heap>> =
-            crate::cardmem::commit::retry_d3d12_oom(
-                "poolheap::shared_depth(twin)",
-                twin_total,
-                || {
-                    let mut twin_heap_opt: Option<ID3D12Heap> = None;
-                    unsafe { host.device.CreateHeap(&twin_desc, &mut twin_heap_opt) }.map(|()| twin_heap_opt)
-                },
-            );
-        if let Some(t0) = t0 {
-            crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, twin_total);
-        }
-        let twin_heap = match made_t.as_ref().ok().and_then(Clone::clone) {
-            Some(h) => {
-                if let Some(r) = twin_res {
-                    r.commit();
-                }
-                crate::residency::set_heap(&host.device, &h, crate::residency::Priority::Critical);
-                crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &h);
-                crate::host::name(&h, || {
-                    format!("shared-address depth-twin alias ({} slots, {} MiB)", twin_placed.len(), twin_total >> 20)
-                });
-                Some(h)
-            }
-            None => {
-                tracing::warn!(error = ?made_t.err(), bytes = twin_total, "shared-address depth alias: twin heap refused; twins committed instead");
-                STATS[8].fetch_add(1, Relaxed);
-                None
-            }
-        };
         let twin_map: HashMap<usize, (u64, u64)> = twin_placed.into_iter().map(|(a, o, s)| (a, (o, s))).collect();
         let groups_n = depth_placed.len();
+        st.next_batch_id = st.next_batch_id.checked_add(1).expect("shared depth batch IDs exhausted");
+        let batch_id = st.next_batch_id;
+        let mut batch = TwinBatch {
+            state: LazyTwin::Pending(twin_desc),
+            slots_live: groups_n,
+            slots_total: groups_n,
+            twin_own_bytes: twin_own_sum,
+            twin_total_bytes: twin_total,
+        };
+        let deferred = lazy_twin_heap();
+        let twin_held = if deferred {
+            let deferred_heaps = TWIN_DEFERRED_COUNT.fetch_add(1, Relaxed) + 1;
+            let total_deferred = TWIN_DEFERRED_BYTES.fetch_add(twin_total, Relaxed) + twin_total;
+            tracing::info!(
+                slots = groups_n,
+                siblings = sibling_total,
+                depth_own_mb = depth_own_sum >> 20,
+                depth_heap_mb = depth_total >> 20,
+                twin_own_mb = twin_own_sum >> 20,
+                deferred_mb = twin_total >> 20,
+                deferred_heaps,
+                total_deferred_mb = total_deferred >> 20,
+                "shared-address depth alias: {groups_n} shared addresses ({sibling_total} textures): depth {} MiB -> {} MiB, \
+                 twins {} MiB deferred ({} MiB heap not created yet; LARP_LAZY_TWIN_HEAP=0 disables)",
+                depth_own_sum >> 20,
+                depth_total >> 20,
+                twin_own_sum >> 20,
+                twin_total >> 20,
+            );
+            0
+        } else if batch
+            .state
+            .get_or_create(|d| {
+                create_twin_heap(
+                    host,
+                    d,
+                    "poolheap::shared_depth(twin)",
+                    || {
+                        format!(
+                            "shared-address depth-twin alias ({groups_n} slots, {} MiB)",
+                            twin_total >> 20
+                        )
+                    },
+                    "shared-address depth alias: twin heap refused; twins committed instead",
+                )
+            })
+            .is_some()
+        {
+            TWIN_CREATED_COUNT.fetch_add(1, Relaxed);
+            TWIN_CREATED_BYTES.fetch_add(twin_total, Relaxed);
+            tracing::info!(
+                "shared-address depth alias: {groups_n} shared addresses ({sibling_total} textures): depth {} MiB -> {} MiB, \
+                 twins {} MiB -> {} MiB (saved {} MiB VRAM)",
+                depth_own_sum >> 20,
+                depth_total >> 20,
+                twin_own_sum >> 20,
+                twin_total >> 20,
+                (depth_own_sum.saturating_sub(depth_total) + twin_own_sum.saturating_sub(twin_total)) >> 20,
+            );
+            twin_total
+        } else {
+            STATS[8].fetch_add(1, Relaxed);
+            tracing::info!(
+                "shared-address depth alias: {groups_n} shared addresses ({sibling_total} textures): depth {} MiB -> {} MiB, \
+                 twins {} MiB -> 0 MiB (saved {} MiB VRAM)",
+                depth_own_sum >> 20,
+                depth_total >> 20,
+                twin_own_sum >> 20,
+                (depth_own_sum.saturating_sub(depth_total) + twin_own_sum) >> 20,
+            );
+            0
+        };
+        st.twin_heaps.insert(batch_id, batch);
         for (addr, d_off, d_size) in depth_placed {
             let (t_off, t_size) = twin_map.get(&addr).copied().unwrap_or((0, 0));
-            st.slots.insert(
+            if let Some(old) = st.slots.insert(
                 addr,
                 Slot {
                     depth_heap: depth_heap.clone(),
                     depth_offset: d_off,
                     depth_bytes: d_size,
-                    twin_heap: twin_heap.clone(),
+                    twin_batch: batch_id,
                     twin_offset: t_off,
                     twin_bytes: t_size,
                 },
-            );
+            ) {
+                release_twin_batch(&mut st.twin_heaps, old.twin_batch);
+            }
         }
-        let twin_held = if twin_heap.is_some() { twin_total } else { 0 };
         STATS[0].fetch_add(1, Relaxed);
         STATS[1].fetch_add(groups_n as u64, Relaxed);
         STATS[4].fetch_add(depth_own_sum, Relaxed);
         STATS[5].fetch_add(depth_total, Relaxed);
         STATS[6].fetch_add(twin_own_sum, Relaxed);
         STATS[7].fetch_add(twin_held, Relaxed);
-        tracing::info!(
-            "shared-address depth alias: {groups_n} shared addresses ({sibling_total} textures): depth {} MiB -> {} MiB, \
-             twins {} MiB -> {} MiB (saved {} MiB VRAM)",
-            depth_own_sum >> 20,
-            depth_total >> 20,
-            twin_own_sum >> 20,
-            twin_held >> 20,
-            (depth_own_sum.saturating_sub(depth_total) + twin_own_sum.saturating_sub(twin_held)) >> 20,
-        );
         st.slots.contains_key(&address)
     }
 
@@ -3328,22 +3551,65 @@ pub(crate) mod shared_depth {
         if !ensure_slot(st, address) {
             return None;
         }
-        let slot = st.slots.get(&address)?;
-        let heap = slot.twin_heap.as_ref()?;
+        let (twin_batch, twin_offset, twin_bytes) = {
+            let slot = st.slots.get(&address)?;
+            (slot.twin_batch, slot.twin_offset, slot.twin_bytes)
+        };
+        if !st
+            .twin_heaps
+            .get(&twin_batch)
+            .is_some_and(|b| !matches!(b.state, LazyTwin::Refused))
+        {
+            return None;
+        }
         let host = crate::host::host()?;
         // SAFETY: plain query on a live device.
         let info = unsafe { host.device.GetResourceAllocationInfo(0, &[*desc]) };
         if info.SizeInBytes == u64::MAX
             || info.Alignment == 0
-            || info.SizeInBytes > slot.twin_bytes
-            || !slot.twin_offset.is_multiple_of(info.Alignment)
+            || info.SizeInBytes > twin_bytes
+            || !twin_offset.is_multiple_of(info.Alignment)
         {
             clear_last_placed();
             return None;
         }
-        record_last_placed(heap, slot.twin_offset, slot.twin_bytes);
+        let batch = st.twin_heaps.get_mut(&twin_batch)?;
+        let (slots_total, twin_own_bytes, twin_total_bytes) =
+            (batch.slots_total, batch.twin_own_bytes, batch.twin_total_bytes);
+        let Some((heap, created)) = batch.state.get_or_create(|tdesc| {
+            create_twin_heap(
+                host,
+                tdesc,
+                "poolheap::shared_depth(twin)",
+                || {
+                    format!(
+                        "shared-address depth-twin alias ({slots_total} slots, {} MiB)",
+                        twin_total_bytes >> 20
+                    )
+                },
+                "shared-address depth alias: twin heap refused; twins committed instead",
+            )
+        }) else {
+            STATS[8].fetch_add(1, Relaxed);
+            clear_last_placed();
+            return None;
+        };
+        if created {
+            STATS[7].fetch_add(twin_total_bytes, Relaxed);
+            let created_heaps = TWIN_CREATED_COUNT.fetch_add(1, Relaxed) + 1;
+            let total_created = TWIN_CREATED_BYTES.fetch_add(twin_total_bytes, Relaxed) + twin_total_bytes;
+            tracing::info!(
+                slots = slots_total,
+                twin_own_mb = twin_own_bytes >> 20,
+                heap_mb = twin_total_bytes >> 20,
+                created_heaps,
+                total_created_mb = total_created >> 20,
+                "shared-address depth alias: materialized lazy depth-twin heap on first twin request"
+            );
+        }
+        record_last_placed(heap, twin_offset, twin_bytes);
         STATS[3].fetch_add(1, Relaxed);
-        Some((heap.clone(), slot.twin_offset))
+        Some((heap.clone(), twin_offset))
     }
 
     #[cfg(feature = "diagnostics")]
@@ -3563,6 +3829,96 @@ mod tests {
             assert_eq!(w[0].1 % KIB_64, 0);
             assert!(w[0].1 + w[0].2 <= w[1].1);
         }
+    }
+
+    #[test]
+    fn lazy_twin_heap_flag_defaults_on_and_respects_kill_switch() {
+        assert!(super::parse_lazy_twin_heap(None));
+        assert!(super::parse_lazy_twin_heap(Some("")));
+        assert!(super::parse_lazy_twin_heap(Some("1")));
+        assert!(super::parse_lazy_twin_heap(Some("true")));
+        assert!(super::parse_lazy_twin_heap(Some(" ON ")));
+        assert!(super::parse_lazy_twin_heap(Some("yes")));
+        assert!(!super::parse_lazy_twin_heap(Some("0")));
+        assert!(!super::parse_lazy_twin_heap(Some(" OFF ")));
+        assert!(!super::parse_lazy_twin_heap(Some("False")));
+        assert!(!super::parse_lazy_twin_heap(Some("no")));
+    }
+
+    #[test]
+    fn lazy_twin_state_transitions_create_at_most_once() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_DESC;
+        const TWIN_BYTES: u64 = 118 << 20;
+        let desc = D3D12_HEAP_DESC { SizeInBytes: TWIN_BYTES, ..Default::default() };
+
+        // Pending -> Ready creates exactly once and never retries.
+        let mut ready = super::LazyTwin::<u32>::Pending(desc);
+        assert!(ready.is_pending());
+        assert_eq!(ready.pending_bytes(), TWIN_BYTES);
+        let mut calls = 0usize;
+        let first = ready.get_or_create(|d| {
+            calls += 1;
+            assert_eq!(d.SizeInBytes, TWIN_BYTES);
+            Some(42)
+        });
+        assert_eq!(first, Some((&42, true)));
+        assert_eq!(calls, 1);
+        assert!(!ready.is_pending());
+        assert_eq!(ready.pending_bytes(), 0);
+        let second = ready.get_or_create(|_| {
+            calls += 1;
+            Some(99)
+        });
+        assert_eq!(second, Some((&42, false)));
+        assert_eq!(calls, 1);
+        assert_eq!(ready.take_ready(), Some(42));
+
+        // Pending -> Refused fails once and never retries.
+        let mut refused = super::LazyTwin::<u32>::Pending(desc);
+        let mut fail_calls = 0usize;
+        assert_eq!(
+            refused.get_or_create(|_| {
+                fail_calls += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!(fail_calls, 1);
+        assert!(!refused.is_pending());
+        assert_eq!(refused.pending_bytes(), 0);
+        assert_eq!(
+            refused.get_or_create(|_| {
+                fail_calls += 1;
+                Some(7)
+            }),
+            None
+        );
+        assert_eq!(fail_calls, 1);
+        assert_eq!(refused.take_ready(), None);
+    }
+
+    #[test]
+    fn shared_depth_twin_batch_drops_only_after_last_slot_leaves() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_DESC;
+        let mut batches = HashMap::new();
+        let desc = D3D12_HEAP_DESC { SizeInBytes: 118 << 20, ..Default::default() };
+        batches.insert(
+            1,
+            shared_depth::TwinBatch::<u32> {
+                state: super::LazyTwin::Pending(desc),
+                slots_live: 104,
+                slots_total: 104,
+                twin_own_bytes: 118 << 20,
+                twin_total_bytes: 118 << 20,
+            },
+        );
+        for _ in 0..103 {
+            shared_depth::release_twin_batch(&mut batches, 1);
+        }
+        assert!(batches.contains_key(&1));
+        assert_eq!(batches[&1].slots_live, 1);
+        shared_depth::release_twin_batch(&mut batches, 1);
+        assert!(!batches.contains_key(&1));
     }
 
     #[test]
