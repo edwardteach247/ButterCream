@@ -275,8 +275,7 @@ fn native_allowed(console: crate::console::Console, upscaler: u32, output: Optio
             && matches!(
                 output,
                 Some(
-                    (800, 450)
-                        | (960, 540)
+                    (960, 540)
                         | (1024, 576)
                         | (1280, 720 | 800)
                         | (1664, 936)
@@ -772,7 +771,7 @@ mod own_scale_and_series_s_tests {
             assert!(native_allowed(Console::SeriesS, backend, Some((1280, 720))));
             assert!(native_allowed(Console::SeriesS, backend, Some((1024, 576))));
             assert!(native_allowed(Console::SeriesS, backend, Some((960, 540))));
-            assert!(native_allowed(Console::SeriesS, backend, Some((800, 450))));
+            assert!(!native_allowed(Console::SeriesS, backend, Some((800, 450))));
             assert!(!native_allowed(Console::SeriesS, backend, Some((3840, 2160))));
             assert!(!native_allowed(Console::SeriesS, backend, None));
             assert_eq!(resolved_scale(1.0, Console::SeriesS, backend, Some((2560, 1440))), 1.0);
@@ -4098,11 +4097,7 @@ mod crop_tests {
         assert_eq!(rendered(960, 540, 2.0 / 3.0), (640, 368));
         assert_eq!(rendered(960, 540, 0.58), (560, 320));
         assert_eq!(rendered(960, 540, 0.5), (480, 272));
-        assert_eq!(rendered(800, 450, 1.0), (800, 450));
-        assert_eq!(rendered(800, 450, 2.0 / 3.0), (528, 304));
-        assert_eq!(rendered(800, 450, 0.58), (464, 256));
-        assert_eq!(rendered(800, 450, 0.5), (400, 224));
-        for (w, h) in [(1024, 576), (960, 540), (800, 450)] {
+        for (w, h) in [(1024, 576), (960, 540)] {
             for s in [1.0, 0.77, 2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0] {
                 let (rw, rh) = rendered(w, h, s);
                 assert!(rw >= 128 && rh >= 128 && rw <= w && rh <= h);

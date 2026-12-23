@@ -422,11 +422,12 @@ const CARD_LEAST: u64 = 1 << 20;
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
 const CARD_MOST_LOW_VRAM: u64 = 384 << 20;
-const CARD_MOST_ULTRA_LOW_VRAM: u64 = 128 << 20;
+const CARD_MOST_ULTRA_LOW_VRAM: u64 = 0;
 
 /// Resolves the card-side copy byte cap (`LARP_SHADOW_CARD_MOST_MB`, `0` disables
-/// card-side copies). On `<= 4.5 GiB` GPUs (`ultra_low_vram`), defaults to `128 MiB`
-/// to save `~256-512 MiB` VRAM (including before-twins) vs `384 MiB` on `low_vram`.
+/// card-side copies). On `<= 4.5 GiB` GPUs (`ultra_low_vram`), defaults to `0`
+/// to keep title memory copies (and their before-twins) in host RAM, saving
+/// `~256-280 MiB` VRAM vs `128 MiB` (`384 MiB` on `low_vram`).
 fn card_most_bytes_for(low_vram: bool, ultra_low_vram: bool, env_mb: Option<&str>) -> u64 {
     if let Some(mb) = env_mb.and_then(|v| v.trim().parse::<u64>().ok()) {
         return mb.min(4096) << 20;
@@ -563,32 +564,95 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 1536 << 20;
+const WINDOW_MAPPED_MOST_ULTRA_LOW_VRAM: u64 = 0;
 const WINDOW_MAPPED_MOST_LOW_VRAM: u64 = 768 << 20;
 const WINDOW_MAPPED_MOST_HIGH_VRAM: u64 = 4096 << 20;
 const WINDOW_MAPPED_MOST_ULTRA_VRAM: u64 = 6144 << 20;
 
 /// Effective ReBAR `GPU_UPLOAD` budget for loose windows (`LARP_WINDOWS_BAR_MB`
-/// overrides; otherwise `768 MiB` on `<=8 GiB`, `1536 MiB` on `10-14 GiB`,
-/// `4096 MiB` on `16-19 GiB`, and `6144 MiB` on `>=20 GiB` cards).
-fn window_mapped_limit() -> u64 {
-    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    if let Some(bytes) = *OVERRIDE.get_or_init(|| {
-        std::env::var("LARP_WINDOWS_BAR_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(|mb| mb << 20)
-    }) {
+/// overrides; otherwise `0` on `<=4.5 GiB` ultra-low VRAM, `768 MiB` on `<=8 GiB`,
+/// `1536 MiB` on `10-14 GiB`, `4096 MiB` on `16-19 GiB`, and `6144 MiB` on `>=20 GiB` cards).
+fn window_mapped_limit_for(
+    low_vram: bool,
+    ultra_low_vram: bool,
+    mid_or_low_vram: bool,
+    adapter_memory: u64,
+    override_bytes: Option<u64>,
+) -> u64 {
+    if let Some(bytes) = override_bytes {
         return bytes;
     }
-    if crate::cardmem::low_vram() {
+    if ultra_low_vram {
+        WINDOW_MAPPED_MOST_ULTRA_LOW_VRAM
+    } else if low_vram {
         WINDOW_MAPPED_MOST_LOW_VRAM
-    } else if host().is_some_and(|h| h.adapter_memory() >= (20u64 << 30)) {
+    } else if adapter_memory >= (20u64 << 30) {
         WINDOW_MAPPED_MOST_ULTRA_VRAM
-    } else if !crate::cardmem::mid_or_low_vram() {
+    } else if !mid_or_low_vram {
         WINDOW_MAPPED_MOST_HIGH_VRAM
     } else {
         WINDOW_MAPPED_MOST
     }
+}
+
+#[inline]
+fn is_ultra_low_vram_gpu() -> bool {
+    crate::cardmem::cached_figures()
+        .or_else(crate::cardmem::figures)
+        .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget))
+}
+
+/// Resolves whether `Shadow::uploaded_copy` (`bufobj`) backs buffers in
+/// CPU-cached L0 `CUSTOM WRITE_BACK` host RAM via `placed_shared_buffer_zeroed`
+/// instead of `DEFAULT` VRAM slabs/copyheaps/placed heaps.
+/// Default ON on `<= 4.5 GiB` GPUs (`ultra_low_vram`); `LARP_ULTRA_LOW_HOST_COPIES=0`
+/// disables, `=1` forces ON for testing on larger GPUs.
+fn ultra_low_host_copies_for(ultra_low_vram: bool, env_raw: Option<&str>) -> bool {
+    match env_raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => ultra_low_vram,
+    }
+}
+
+fn ultra_low_host_copies() -> bool {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let env_raw = ENV.get_or_init(|| std::env::var("LARP_ULTRA_LOW_HOST_COPIES").ok());
+    let figs = crate::cardmem::cached_figures().or_else(crate::cardmem::figures);
+    let ultra_low = figs.is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
+    let on = ultra_low_host_copies_for(ultra_low, env_raw.as_deref());
+    if !LOGGED.load(Ordering::Relaxed)
+        && (figs.is_some() || env_raw.is_some())
+        && !LOGGED.swap(true, Ordering::Relaxed)
+    {
+        tracing::info!(
+            on,
+            ultra_low_vram = ultra_low,
+            env_override = env_raw.as_deref().unwrap_or(""),
+            "shadow: ultra-low-VRAM host-RAM uploaded copies (LARP_ULTRA_LOW_HOST_COPIES)"
+        );
+    }
+    on
+}
+
+fn window_mapped_limit() -> u64 {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let override_bytes = *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_WINDOWS_BAR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
+    });
+    let ultra_low = is_ultra_low_vram_gpu();
+    let adapter_memory = host().map_or(0, |h| h.adapter_memory());
+    window_mapped_limit_for(
+        crate::cardmem::low_vram(),
+        ultra_low,
+        crate::cardmem::mid_or_low_vram(),
+        adapter_memory,
+        override_bytes,
+    )
 }
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
@@ -652,8 +716,12 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
     let most = window_mapped_limit();
+    if most == 0 {
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let room = crate::cardmem::may_place(size);
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
@@ -4186,17 +4254,41 @@ impl Shadow {
     /// zero-initialized buffer so an unfilled placed copy is never published.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>, zeroed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
-        let wb_l0_target = !zeroed && len > 0 && len <= 512 << 10 && crate::host::wb_uploads();
-        let direct_sub = if !zeroed && !wb_l0_target && len > 0 && len <= slab::MAX_LEN && slab::enabled() {
+        let size = len.next_multiple_of(1 << 16);
+        let host_copies = ultra_low_host_copies();
+        let wb_l0_target =
+            !host_copies && !zeroed && len > 0 && len <= 512 << 10 && crate::host::wb_uploads();
+        let direct_sub = if !host_copies
+            && !zeroed
+            && !wb_l0_target
+            && len > 0
+            && len <= slab::MAX_LEN
+            && slab::enabled()
+        {
             slab::alloc_direct(len)
         } else {
             None
         };
-        let (mut shadow, tracked_size, made_zeroed) = if wb_l0_target
+        let (mut shadow, tracked_size, made_zeroed) = if host_copies
             && let Some(h) = host()
-            && let Some((buffer, direct)) = h.uav_buffer_wb_l0(crate::hostmem::Pool::Copies, len.next_multiple_of(1 << 16))
+            && let Some((buffer, direct)) = h.placed_shared_buffer_zeroed(crate::hostmem::Pool::Copies, size)
         {
-            let size = len.next_multiple_of(1 << 16);
+            crate::host::name(&buffer, || {
+                format!("buffer object {start:#x}+{len:#x}, uploaded (ultra-low host L0)")
+            });
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+            if !zeroed && !direct.is_null() {
+                shadow.direct = direct;
+                shadow.wb_l0 = true;
+                *shadow.direct_ready.get_mut() = false;
+            }
+            (shadow, size, true)
+        } else if wb_l0_target
+            && let Some(h) = host()
+            && let Some((buffer, direct)) = h.uav_buffer_wb_l0(crate::hostmem::Pool::Copies, size)
+        {
             crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded (UMA WB L0)"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -12734,7 +12826,7 @@ pub(crate) fn place_can_move(copy: &Arc<Shadow>, bytes: u64) -> bool {
     let Some(host) = host() else { return false };
     if copy.is_window_flag() {
         let most = window_mapped_limit();
-        MAPPED[0].load(Ordering::Relaxed) + bytes <= most
+        most > 0 && MAPPED[0].load(Ordering::Relaxed) + bytes <= most
     } else {
         let most = card_most_bytes();
         most > 0
@@ -14978,13 +15070,61 @@ mod shadow_dir_tests {
     #[test]
     fn card_most_bytes_selects_ultra_low_low_high_and_env_override() {
         use super::{CARD_MOST, CARD_MOST_LOW_VRAM, CARD_MOST_ULTRA_LOW_VRAM, card_most_bytes_for};
+        assert_eq!(CARD_MOST_ULTRA_LOW_VRAM, 0);
         assert_eq!(card_most_bytes_for(false, false, None), CARD_MOST);
         assert_eq!(card_most_bytes_for(true, false, None), CARD_MOST_LOW_VRAM);
-        assert_eq!(card_most_bytes_for(true, true, None), CARD_MOST_ULTRA_LOW_VRAM);
-        assert_eq!(card_most_bytes_for(false, true, None), CARD_MOST_ULTRA_LOW_VRAM);
+        assert_eq!(card_most_bytes_for(true, true, None), 0);
+        assert_eq!(card_most_bytes_for(false, true, None), 0);
         assert_eq!(card_most_bytes_for(true, true, Some("0")), 0);
         assert_eq!(card_most_bytes_for(true, true, Some(" 256 ")), 256 << 20);
         assert_eq!(card_most_bytes_for(false, false, Some("9999")), 4096 << 20);
         assert_eq!(card_most_bytes_for(true, false, Some("bad")), CARD_MOST_LOW_VRAM);
+    }
+
+    #[test]
+    fn window_mapped_limit_selects_zero_on_ultra_low_and_preserves_tiers() {
+        use super::{
+            WINDOW_MAPPED_MOST, WINDOW_MAPPED_MOST_HIGH_VRAM, WINDOW_MAPPED_MOST_LOW_VRAM,
+            WINDOW_MAPPED_MOST_ULTRA_LOW_VRAM, WINDOW_MAPPED_MOST_ULTRA_VRAM,
+            window_mapped_limit_for,
+        };
+        assert_eq!(WINDOW_MAPPED_MOST_ULTRA_LOW_VRAM, 0);
+        assert_eq!(window_mapped_limit_for(true, true, true, 3 << 30, None), 0);
+        assert_eq!(window_mapped_limit_for(false, true, false, 4 << 30, None), 0);
+        assert_eq!(
+            window_mapped_limit_for(true, true, true, 3 << 30, Some(256 << 20)),
+            256 << 20
+        );
+        assert_eq!(
+            window_mapped_limit_for(true, false, true, 8 << 30, None),
+            WINDOW_MAPPED_MOST_LOW_VRAM
+        );
+        assert_eq!(
+            window_mapped_limit_for(false, false, true, 12 << 30, None),
+            WINDOW_MAPPED_MOST
+        );
+        assert_eq!(
+            window_mapped_limit_for(false, false, false, 16 << 30, None),
+            WINDOW_MAPPED_MOST_HIGH_VRAM
+        );
+        assert_eq!(
+            window_mapped_limit_for(false, false, false, 24 << 30, None),
+            WINDOW_MAPPED_MOST_ULTRA_VRAM
+        );
+    }
+
+    #[test]
+    fn ultra_low_host_copies_defaults_on_only_for_ultra_low_and_respects_env() {
+        use super::ultra_low_host_copies_for;
+        assert!(ultra_low_host_copies_for(true, None));
+        assert!(!ultra_low_host_copies_for(false, None));
+        assert!(!ultra_low_host_copies_for(true, Some("0")));
+        assert!(!ultra_low_host_copies_for(true, Some(" off ")));
+        assert!(!ultra_low_host_copies_for(true, Some("FALSE")));
+        assert!(!ultra_low_host_copies_for(true, Some("no")));
+        assert!(ultra_low_host_copies_for(false, Some("1")));
+        assert!(ultra_low_host_copies_for(false, Some(" true ")));
+        assert!(ultra_low_host_copies_for(true, Some("bad")));
+        assert!(!ultra_low_host_copies_for(false, Some("bad")));
     }
 }

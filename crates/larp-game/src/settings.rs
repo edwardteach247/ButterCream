@@ -576,7 +576,6 @@ pub const SETTINGS: &[Setting] = &[
             c("1280x720", size(1280, 720)),
             c("1024x576", size(1024, 576)),
             c("960x540", size(960, 540)),
-            c("800x450", size(800, 450)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
@@ -1620,13 +1619,16 @@ mod level_tests {
         for (text, w, h) in [
             ("1024x576", 1024, 576),
             ("960x540", 960, 540),
-            ("800x450", 800, 450),
         ] {
             let c = res.choices.iter().find(|c| c.text == text).unwrap_or_else(|| panic!("missing {text}"));
             assert_eq!(super::size_of(c.value), (w, h));
             assert!(!super::title_lists(w, h), "{text} must route through ultrawide_output");
             assert_eq!(w * 9, h * 16, "{text} must be exact 16:9");
         }
+        assert!(
+            !res.choices.iter().any(|c| c.text == "800x450"),
+            "800x450 trips a title breakpoint and must remain removed"
+        );
     }
 
     #[test]

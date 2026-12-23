@@ -1078,7 +1078,7 @@ pub(crate) fn corner_indirect_opt_enabled() -> bool {
 #[inline]
 pub(crate) fn note_corner_topo_elided() {
     let n = CORNER_TOPO_ELIDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    if n == 1 || n.is_multiple_of(100_000) {
+    if n == 1 || n.is_multiple_of(500_000) {
         report_corner_indirect_stats();
     }
 }
@@ -1087,7 +1087,7 @@ pub(crate) fn note_corner_topo_elided() {
 #[inline]
 pub(crate) fn note_corner_indirect_cache_hit() {
     let n = CORNER_INDIRECT_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    if n == 1 || n.is_multiple_of(10_000) {
+    if n == 1 || n.is_multiple_of(500_000) {
         report_corner_indirect_stats();
     }
 }
@@ -1096,7 +1096,7 @@ pub(crate) fn note_corner_indirect_cache_hit() {
 #[inline]
 pub(crate) fn note_corner_indirect_no_budget() {
     let n = CORNER_INDIRECT_NO_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    if n == 1 || n.is_multiple_of(10_000) {
+    if n == 1 || n.is_multiple_of(500_000) {
         report_corner_indirect_stats();
     }
 }
