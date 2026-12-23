@@ -218,6 +218,7 @@ struct Copies {
     /// buffer mapped where its ranges lie ([`Range`]), or one made whole.
     _pool: ID3D12Resource,
     gpu: u64,
+    pool_bytes: u64,
     /// Our pass that writes a bottom level's copy ([`TRIANGLES`]).
     triangles: Pass,
     /// Our pass that copies a range of the pool to another ([`COPY`]).
@@ -740,7 +741,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    Some(Copies { _pool: pool, gpu, pool_bytes: size, triangles, copy, instances })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -7162,7 +7163,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         map
     });
     let built_caching = cache::built_cache_enabled();
-    let omm_bake = omm::bake_enabled() || omm::tier0_enabled();
+    // `V7-A5`: only collect `job.omm_geoms` when draw-time OMM capture is active;
+    // DXR 1.1 Ampere (Tier-0-only) never populates `VERTEX_SOURCES`, so skip all probes.
+    let omm_bake = omm::is_capture_active();
     let mut built_keyed: Vec<(u64, cache::Keyed, u64)> = Vec::new();
     let mut any_instances = false;
     let p78_prof = p78_t0.is_some();
@@ -7592,22 +7595,44 @@ fn apply_leaf_opaque_flags(
 /// Scans `n` packed dehydrated leaf entries (`3 * n` 24-bit geometry indices followed by `n` flag
 /// bytes). Returns `true` as soon as every promotable geometry (`states[g] & LEAF_SKIP == 0`) has
 /// seen a non-opaque leaf (`*remaining == 0`), allowing the caller to skip remaining leaf chunks.
+/// When `diag` is `Some`, accumulates batch-local bit `0..7` and out-of-range counters with zero atomics.
 #[inline]
-fn scan_leaf_chunk(bytes: &[u8], n: usize, states: &mut [u8], remaining: &mut usize) -> bool {
+fn scan_leaf_chunk(
+    bytes: &[u8],
+    n: usize,
+    states: &mut [u8],
+    remaining: &mut usize,
+    mut diag: Option<&mut omm::Tier0LeafDiag>,
+) -> bool {
     let (idx_bytes, flag_bytes) = bytes[..4 * n].split_at(3 * n);
     for (gi_bytes, &flag) in idx_bytes.chunks_exact(3).zip(flag_bytes) {
         let gi = u32::from_le_bytes([gi_bytes[0], gi_bytes[1], gi_bytes[2], 0]) as usize;
-        if let Some(st) = states.get_mut(gi)
-            && *st & (LEAF_SKIP | LEAF_NON_OPAQUE) == 0
-        {
-            if (flag & 1) == 0 {
-                *st |= LEAF_NON_OPAQUE;
-                *remaining -= 1;
-                if *remaining == 0 {
-                    return true;
+        if let Some(d) = diag.as_deref_mut() {
+            d.leaves_scanned += 1;
+            let mut f = flag;
+            while f != 0 {
+                let bit = f.trailing_zeros() as usize;
+                d.bit_hist[bit] += 1;
+                f &= f - 1;
+            }
+        }
+        match states.get_mut(gi) {
+            Some(st) if *st & (LEAF_SKIP | LEAF_NON_OPAQUE) == 0 => {
+                if (flag & 1) == 0 {
+                    *st |= LEAF_NON_OPAQUE;
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        return true;
+                    }
+                } else {
+                    *st |= LEAF_SEEN;
                 }
-            } else {
-                *st |= LEAF_SEEN;
+            }
+            Some(_) => {}
+            None => {
+                if let Some(d) = diag.as_deref_mut() {
+                    d.oob_gi += 1;
+                }
             }
         }
     }
@@ -7655,6 +7680,7 @@ fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64, geom
     thread_local! {
         static LEAF_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    let mut leaf_diag = omm::Tier0LeafDiag::default();
     // `true` = leaf scan completed (or every promotable geometry already saw a non-opaque leaf);
     // `false` = unreadable/`taken` memory (fail closed: do NOT promote any geometry).
     let complete = LEAF_BUF.with_borrow_mut(|bytes| {
@@ -7671,7 +7697,7 @@ fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64, geom
             if !crate::host::read_title_known(at as *const u8, &mut bytes[..need]) {
                 return false;
             }
-            if scan_leaf_chunk(&bytes[..need], n, states, &mut remaining) {
+            if scan_leaf_chunk(&bytes[..need], n, states, &mut remaining, Some(&mut leaf_diag)) {
                 return true;
             }
         }
@@ -7695,13 +7721,17 @@ fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64, geom
         // can still bake real cutout foliage, while Tier-0 strictly keeps them non-opaque.
         let indices: &[i32] = if (states[g] & LEAF_NON_OPAQUE) != 0 {
             if (states[g] & LEAF_SEEN) != 0 {
+                leaf_diag.mixed_geoms += 1;
                 &[omm::special::FULLY_OPAQUE, omm::special::FULLY_UNKNOWN_TRANSPARENT]
             } else {
+                leaf_diag.all_non_opaque_geoms += 1;
                 &[omm::special::FULLY_UNKNOWN_TRANSPARENT]
             }
         } else if states[g] == LEAF_SEEN {
+            leaf_diag.all_opaque_geoms += 1;
             &[omm::special::FULLY_OPAQUE]
         } else {
+            leaf_diag.zero_geoms += 1;
             &[]
         };
         if omm::try_tier0_promote_from_indices(desc, indices, job.dest, g as u32, title_vb)
@@ -7710,6 +7740,7 @@ fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64, geom
             promoted += 1;
         }
     }
+    omm::record_tier0_leaf_diag(leaf_diag);
     if promoted > 0 {
         let total = LEAF_OPAQUE_PROMOTED.fetch_add(promoted, Ordering::Relaxed) + promoted;
         let (tier0_checked, tier0_promoted, tier0_kept_non_opaque, tier0_guard_blocked) =
@@ -7869,7 +7900,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let pin_on_miss = remaining_est > 1;
     let mut keyed: Vec<(u64, cache::Keyed, u64)> = Vec::new();
     let compact_rehydrates = slim::compact_active() || rt_slim_opt_in();
-    let omm_bake = omm::bake_enabled() || omm::tier0_enabled();
+    let omm_bake = omm::is_capture_active();
     let p78_prof = p78_t0.is_some();
     let mut copies_buf = take_copies_buf();
     let mut raw_geoms = take_geom_scratch();
@@ -9240,7 +9271,7 @@ fn job_from_header(
         &mut dir_pin,
         false,
         allow_empty_refit,
-        omm::bake_enabled() || omm::tier0_enabled(),
+        omm::is_capture_active(),
         false,
         &mut last_committed,
         GeomSource::Unread(&mut raw_geoms),
@@ -10855,15 +10886,22 @@ fn geometry_from_words_core(
 }
 
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
-/// 16 bytes, as D3D12 asks), and points their geometries' `Transform3x4` there. Without
-/// upload memory the jobs that have transforms are taken out (counted: no buffer) and their
-/// structures lose any host structure. In diagnostics builds the title's bytes are read again when the list is submitted, where the mirror read
-/// them before, and compared ([`transforms_checked`]).
-fn place_transforms_count(l: &HostList, jobs: &mut [Job], n: usize) -> Option<u64> {
+/// 16 bytes, as D3D12 asks), and points their geometries' `Transform3x4` there. Also returns
+/// the backing upload chunk resource `(chunk_gpu, chunk_width)` so bindless SM 6.6
+/// `TRIANGLES_MEGA_BINDLESS` can create a raw SRV descriptor without extra allocations.
+/// Without upload memory the jobs that have transforms are taken out (counted: no buffer) and
+/// their structures lose any host structure. In diagnostics builds the title's bytes are read
+/// again when the list is submitted, where the mirror read them before, and compared
+/// ([`transforms_checked`]).
+fn place_transforms_count(
+    l: &HostList,
+    jobs: &mut [Job],
+    n: usize,
+) -> Option<(u64, ID3D12Resource, u64, u64)> {
     if n == 0 {
         return None;
     }
-    let Some((gpu, data)) = l.scratch(48 * n as u64) else {
+    let Some((buf, off, chunk_gpu, chunk_width, data)) = l.scratch_view_meta(48 * n as u64) else {
         C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
         for job in jobs {
             if !job.transforms.is_empty() {
@@ -10872,6 +10910,8 @@ fn place_transforms_count(l: &HostList, jobs: &mut [Job], n: usize) -> Option<u6
         }
         return None;
     };
+    let gpu = chunk_gpu + off;
+    let res = buf.to_owned();
     let mut at = 0u64;
     for job in jobs.iter_mut() {
         for &(g, _, bytes) in &job.transforms {
@@ -10889,7 +10929,7 @@ fn place_transforms_count(l: &HostList, jobs: &mut [Job], n: usize) -> Option<u6
             jobs.iter().flat_map(|j| j.transforms.iter().map(|&(_, at, bytes)| (at, bytes))).collect();
         l.defer_host(move || transforms_checked(&kept));
     }
-    Some(gpu)
+    Some((gpu, res, chunk_gpu, chunk_width))
 }
 
 /// The transforms' check (diagnostics builds), at the
@@ -11707,9 +11747,6 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                             } => {
                                 let ready = ready.expect("Builds carries Ready");
                                 let recorded = buildq::with_list(&pending, |c| {
-                                    if !copies.is_empty() {
-                                        c.hold(Box::new(copies));
-                                    }
                                     for run in build_runs(&mut jobs) {
                                         record_jobs(
                                             ready,
@@ -11718,7 +11755,11 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                             run,
                                             Some(&pending),
                                             &pre_posts,
+                                            &copies,
                                         );
+                                    }
+                                    if !copies.is_empty() {
+                                        c.hold(Box::new(copies));
                                     }
                                 });
                                 if recorded.is_some() {
@@ -12411,11 +12452,11 @@ fn record_inner(
                     let Some(mut jobs) = jobs.take() else { return false };
                     copies.refresh_all(t);
                     let held = copies.take_held();
+                    for run in build_runs(&mut jobs) {
+                        record_jobs(ready, c, Some(t), run, Some(&p), &[], &held);
+                    }
                     if !held.is_empty() {
                         c.hold(Box::new(held));
-                    }
-                    for run in build_runs(&mut jobs) {
-                        record_jobs(ready, c, Some(t), run, Some(&p), &[]);
                     }
                     if let Some(items) = keyed.take()
                         && !items.is_empty()
@@ -12451,7 +12492,7 @@ fn record_inner(
         copies.refresh_all(l);
         let mut passes = false;
         for run in build_runs(&mut jobs) {
-            passes |= record_jobs(ready, l, Some(l), run, None, &[]);
+            passes |= record_jobs(ready, l, Some(l), run, None, &[], &copies.held);
         }
         if passes {
             // Our passes set the compute root signature and pipeline.
@@ -12596,6 +12637,7 @@ fn record_jobs(
     jobs: &mut [Job],
     compute_pending: Option<&Arc<buildq::Pending>>,
     pre_posts: &[Arc<PostBuild>],
+    held_copies: &[Arc<crate::shadow::Shadow>],
 ) -> bool {
     if jobs.is_empty() {
         return false;
@@ -12663,9 +12705,9 @@ fn record_jobs(
         mut all_rehydrate,
         tf_count,
     ) = classify(jobs);
-    let tf_base = if tf_count > 0 {
-        if let Some(gpu) = place_transforms_count(l, jobs, tf_count) {
-            gpu
+    let (tf_base, tf_res) = if tf_count > 0 {
+        if let Some((gpu, res, chunk_gpu, chunk_width)) = place_transforms_count(l, jobs, tf_count) {
+            (gpu, Some((res, chunk_gpu, chunk_width)))
         } else {
             // Upload-scratch OOM converted transform-bearing jobs into refusals; recount.
             (
@@ -12679,10 +12721,10 @@ fn record_jobs(
                 all_rehydrate,
                 _,
             ) = classify(jobs);
-            0
+            (0, None)
         }
     } else {
-        0
+        (0, None)
     };
     let compact_rehydrates = slim::compact_active() || rt_slim_opt_in();
     let compact_title_spills = slim::title_spill_compact_enabled();
@@ -12840,7 +12882,9 @@ fn record_jobs(
                     }
                     let n = sc.decode_specs.len() as u64;
                     if !try_wg_rt_decode_and_positions(l, &sc.decode_specs, &[]) {
-                        mega.dispatch_decode(l, &ready.decode, &sc.decode_specs);
+                        mega.dispatch_decode(l, &ready.decode, &sc.decode_specs, |va| {
+                            resolve_rt_buffer(va, held_copies, None, &sc.job_decoded, None, None)
+                        });
                     }
                     if n > 0 {
                         C[C_DECODED].fetch_add(n, Ordering::Relaxed);
@@ -12988,6 +13032,7 @@ fn record_jobs(
     };
     let mut offsets = sc.decode_offsets.iter().copied();
     let enhanced_io = enhanced_barriers();
+    let mut decoded_res: Option<(u64, usize)> = None;
     if decoded > 0
         && let Some((out, mut recycle, init_state)) = take_transient_rt_io(decoded, "ray tracing decoded inputs")
     {
@@ -13089,14 +13134,18 @@ fn record_jobs(
                 && try_wg_rt_decode_and_positions(l, &sc.decode_specs, &sc.pos_specs);
             if !sc.decode_specs.is_empty() {
                 if !wg_done {
-                    mega.dispatch_decode(l, &ready.decode, &sc.decode_specs);
+                    mega.dispatch_decode(l, &ready.decode, &sc.decode_specs, |va| {
+                        resolve_rt_buffer(va, held_copies, Some((base, &out)), &sc.job_decoded, None, None)
+                    });
                 }
                 C[C_DECODED].fetch_add(sc.decode_specs.len() as u64, Ordering::Relaxed);
                 decode_bound = true;
             }
             if !sc.pos_specs.is_empty() {
                 if !wg_done {
-                    mega.dispatch_positions(l, &ready.positions, &sc.pos_specs);
+                    mega.dispatch_positions(l, &ready.positions, &sc.pos_specs, |va| {
+                        resolve_rt_buffer(va, held_copies, Some((base, &out)), &sc.job_decoded, None, None)
+                    });
                 }
                 C[C_POSITIONS].fetch_add(sc.pos_specs.len() as u64, Ordering::Relaxed);
                 C[C_POSITION_VERTICES].fetch_add(pos_vertices, Ordering::Relaxed);
@@ -13185,6 +13234,7 @@ fn record_jobs(
         if decode_bound || pos_dispatched {
             passes = true;
         }
+        decoded_res = Some((base, sc.written.len()));
         sc.written.push((out, recycle));
     } else if decoded > 0 {
         // No buffer: the structures with uncached packed indices or quantised positions get none.
@@ -13201,8 +13251,7 @@ fn record_jobs(
     let refit_lease_on = refit_lease();
     // `W8C-1` (DXR 1.2 Hardware Opacity Micromaps): first-BLAS linkage fix
     // (`omm::linkable()` is a single relaxed atomic load when disabled).
-    let omm_enabled = omm::linkable() && omm::tier_1_2_supported(&ready.device);
-    let tier0_active = omm::tier0_enabled();
+    let omm_enabled = omm::linkable() && omm::is_capture_active() && omm::tier_1_2_supported(&ready.device);
     let _omm_rebuilds_invalidated = drain_pending_omm_rebuilds(omm_enabled);
     let mut held_arrays: Vec<Arc<Range>> = Vec::new();
     let mut pool_barriered = false;
@@ -13996,15 +14045,13 @@ fn record_jobs(
                 Vec<u64>,
             )> = None;
             if !job.top
-                && (omm_enabled || tier0_active)
+                && omm_enabled
                 && job
                     .omm_geoms
                     .iter()
                     .any(|&(g, vb, ..)| vb != 0 && omm_eligible_geometry(job.geometries[g].Flags))
             {
-                if omm_enabled {
-                    batch_map = None;
-                }
+                batch_map = None;
                 let mut bake_inputs: Vec<omm::BakeGeometryInput> = Vec::new();
                 for &(g, title_vb, quantised, title_stride) in &job.omm_geoms {
                     if title_vb == 0 {
@@ -14025,12 +14072,9 @@ fn record_jobs(
                     if omm::classify_hit_record(hit_flags) != omm::OmmHitRecordPolicy::Allow {
                         continue;
                     }
-                    // `V7-A5`: register alpha sources on DXR 1.1+ whenever `tier0_active`
-                    // (Ampere RTX 30+), keeping 4-state hardware OMM baking gated on Ada+ `omm_enabled`.
+                    // `V7-A5`: only register alpha sources when `omm_enabled` (`is_capture_active()`),
+                    // since Tier-0-only DXR 1.1 hosts (Ampere) never populate `VERTEX_SOURCES`.
                     omm::register_alpha_source(job.dest, g as u32, src);
-                    if !omm_enabled {
-                        continue;
-                    }
                     // SAFETY: `d` is `TRIANGLES`.
                     let t = unsafe { d.Anonymous.Triangles };
                     let tri_count = triangles_of(d);
@@ -14831,7 +14875,19 @@ fn record_jobs(
     let has_writes = !sc.writes.is_empty();
     // The copies of the positions, from what the builds read.
     if has_writes {
-        write_copies(ready, l, &jobs, &mut sc.writes, &mut sc.tri_specs, tf_base);
+        let decoded_buf = decoded_res.map(|(b, idx)| (b, &sc.written[idx].0));
+        write_copies(
+            ready,
+            l,
+            &jobs,
+            &mut sc.writes,
+            &mut sc.tri_specs,
+            tf_base,
+            held_copies,
+            decoded_buf,
+            sc.job_decoded.as_slice(),
+            tf_res.as_ref(),
+        );
         passes = true;
         if barrier_after_copies() {
             // SAFETY: open list; discrete NVIDIA under Wine requires position copies
@@ -16095,9 +16151,77 @@ fn triangle_copy_groups(triangles: u32) -> u32 {
     triangles.saturating_mul(3).div_ceil(64).clamp(1, MOST_GROUPS)
 }
 
-/// Records [`TRIANGLES`] (or `V3-6.3` Work Graph / `V3-6.2` batched `TRIANGLES_MEGA` when active) for each
-/// bottom level of `writes` (its job in `jobs`, its range), from the geometry descriptions
-/// as the build takes them (the decoded indices and positions in place of the console's formats).
+/// Resolves a GPU virtual address `va` back to its backing `(&ID3D12Resource, res_gpu)` for
+/// SM 6.6 bindless `ResourceDescriptorHeap[]` descriptors (`GPU-2d`). Exact `res_gpu == va`
+/// checks run first (zero COM `GetDesc()` calls on the common `window_for` fast path); range
+/// containment runs only as fallback for >3.75 GiB or unbased slices.
+fn resolve_rt_buffer<'a>(
+    va: u64,
+    held_copies: &'a [Arc<crate::shadow::Shadow>],
+    decoded_buf: Option<(u64, &'a ID3D12Resource)>,
+    job_decoded: &'a [Option<Arc<CachedDecodes>>],
+    tf_res: Option<&'a (ID3D12Resource, u64, u64)>,
+    pool: Option<(&'a ID3D12Resource, u64, u64)>,
+) -> Option<(&'a ID3D12Resource, u64)> {
+    if let Some((base, res)) = decoded_buf
+        && va == base
+    {
+        return Some((res, base));
+    }
+    if let Some((res, base, bytes)) = pool
+        && va >= base
+        && va < base.saturating_add(bytes)
+    {
+        return Some((res, base));
+    }
+    if let Some((res, base, bytes)) = tf_res
+        && va >= *base
+        && va < base.saturating_add(*bytes)
+    {
+        return Some((res, *base));
+    }
+    for s in held_copies {
+        if s.buffer_gpu() == va {
+            return Some((&s.buffer, s.buffer_gpu()));
+        }
+    }
+    for cached in job_decoded.iter().flatten() {
+        if cached.slab_gpu == va {
+            return Some((&cached.resource, cached.slab_gpu));
+        }
+    }
+    // Slow fallback: range containment for sub-buffer fallback windows `(addr & !15)`.
+    if let Some((base, res)) = decoded_buf {
+        // SAFETY: live D3D12 buffer.
+        let width = unsafe { res.GetDesc() }.Width;
+        if va >= base && va < base.saturating_add(width) {
+            return Some((res, base));
+        }
+    }
+    for s in held_copies {
+        let base = s.buffer_gpu();
+        // SAFETY: live D3D12 buffer.
+        let width = unsafe { s.buffer.GetDesc() }.Width;
+        if va >= base && va < base.saturating_add(width) {
+            return Some((&s.buffer, base));
+        }
+    }
+    for cached in job_decoded.iter().flatten() {
+        let base = cached.slab_gpu;
+        // SAFETY: live D3D12 buffer.
+        let width = unsafe { cached.resource.GetDesc() }.Width;
+        if va >= base && va < base.saturating_add(width) {
+            return Some((&cached.resource, base));
+        }
+    }
+    None
+}
+
+/// Records [`TRIANGLES`] (or `V3-6.3` Work Graph / `V3-6.2` batched `TRIANGLES_MEGA` / `GPU-2d`
+/// bindless SM 6.6 `TRIANGLES_MEGA_BINDLESS` when active) for each bottom level of `writes`
+/// (its job in `jobs`, its range), from the geometry descriptions as the build takes them (the
+/// decoded indices and positions in place of the console's formats).
+#[allow(clippy::too_many_arguments)]
 fn write_copies(
     ready: &Ready,
     l: &HostList,
@@ -16105,6 +16229,10 @@ fn write_copies(
     writes: &mut Vec<(usize, Arc<Range>)>,
     specs: &mut Vec<megakernel::TriangleSpec>,
     tf_base: u64,
+    held_copies: &[Arc<crate::shadow::Shadow>],
+    decoded_buf: Option<(u64, &ID3D12Resource)>,
+    job_decoded: &[Option<Arc<CachedDecodes>>],
+    tf_res: Option<&(ID3D12Resource, u64, u64)>,
 ) {
     let copies = &ready.copies;
     static POS_COPIES_PIPE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -16187,7 +16315,16 @@ fn write_copies(
             total_triangles += u64::from(first);
         }
         if !try_wg_rt_triangles(l, specs) {
-            mega.dispatch_triangles(l, &copies.triangles, specs);
+            mega.dispatch_triangles(l, &copies.triangles, specs, |va| {
+                resolve_rt_buffer(
+                    va,
+                    held_copies,
+                    decoded_buf,
+                    job_decoded,
+                    tf_res,
+                    Some((&copies._pool, copies.gpu, copies.pool_bytes)),
+                )
+            });
         }
     } else {
         copies.triangles.bind(l);
@@ -18070,10 +18207,34 @@ pub(crate) fn second() {
     }
     if (omm::device_ok() && omm::linked() > 0) || omm::tier0_enabled() {
         static LAST_OMM_SIG: AtomicU64 = AtomicU64::new(0);
-        let (t0_chk, t0_prom, _, _) = omm::tier0_counts();
-        let cur = omm::linked().wrapping_add(t0_chk.rotate_left(17)).wrapping_add(t0_prom.rotate_left(33));
+        static LOGGED_T0_CHECKED: std::sync::Once = std::sync::Once::new();
+        let (t0_chk, t0_prom, t0_kept, t0_blk) = omm::tier0_counts();
+        let cur = omm::linked()
+            .wrapping_add(t0_chk.rotate_left(17))
+            .wrapping_add(t0_prom.rotate_left(33))
+            .wrapping_add(t0_kept.rotate_left(41))
+            .wrapping_add(t0_blk.rotate_left(53));
         if cur != 0 && LAST_OMM_SIG.swap(cur, Ordering::Relaxed) != cur {
-            tracing::debug!("rt::omm: {}", omm::summary());
+            let line = omm::summary();
+            if t0_chk > 0 {
+                LOGGED_T0_CHECKED.call_once(|| {
+                    tracing::info!("rt::omm (Stage 0): {line}");
+                });
+            }
+            tracing::debug!("rt::omm: {line}");
+        }
+    }
+    {
+        static LAST_MEGA_SIG: AtomicU64 = AtomicU64::new(0);
+        static LOGGED_MEGA: std::sync::Once = std::sync::Once::new();
+        let (bd, bi, rf) = megakernel::telemetry();
+        let cur = bd.wrapping_add(bi.rotate_left(19)).wrapping_add(rf.rotate_left(37));
+        if cur != 0 && LAST_MEGA_SIG.swap(cur, Ordering::Relaxed) != cur {
+            let line = megakernel::summary();
+            LOGGED_MEGA.call_once(|| {
+                tracing::info!("rt::megakernel (Stage 0): {line}");
+            });
+            tracing::debug!("rt::megakernel: {line}");
         }
     }
 }
@@ -18234,8 +18395,9 @@ pub(crate) fn report(frames: f64) {
         );
     }
     tracing::debug!(
-        "  host ray tracing, OMM/Tier-0 & hygiene (since start): {}; skipped_bottoms={} tlas_guard_barriers={} late_rows={} unresolved_rows={} build_batch_barriers={}",
+        "  host ray tracing, OMM/Tier-0 & hygiene (since start): {}; {}; skipped_bottoms={} tlas_guard_barriers={} late_rows={} unresolved_rows={} build_batch_barriers={}",
         omm::summary(),
+        megakernel::summary(),
         SKIPPED_BOTTOMS.load(Ordering::Relaxed),
         TLAS_GUARD_BARRIERS.load(Ordering::Relaxed),
         C_LATE_ROWS.load(Ordering::Relaxed),
@@ -19067,17 +19229,23 @@ mod live_parts_tests {
         // geom 0: candidate (all opaque); geom 1: candidate (mixed); geom 2: already opaque (skip); geom 3: unseen.
         let mut states = [0u8, 0, LEAF_SKIP, 0];
         let mut rem = 3usize;
-        let chunk = pack(&[(0, 1), (1, 1), (1, 0), (1, 0), (2, 0), (99, 0)]);
-        assert!(!scan_leaf_chunk(&chunk, 6, &mut states, &mut rem));
+        let mut diag = super::omm::Tier0LeafDiag::default();
+        let chunk = pack(&[(0, 1), (1, 1), (1, 0), (1, 0), (2, 0), (99, 0x24)]);
+        assert!(!scan_leaf_chunk(&chunk, 6, &mut states, &mut rem, Some(&mut diag)));
         assert_eq!(rem, 2, "duplicate non-opaque leaves must not double-decrement");
         assert_eq!(states[0], LEAF_SEEN);
         assert_ne!(states[1] & LEAF_NON_OPAQUE, 0);
         assert_eq!(states[2], LEAF_SKIP);
         assert_eq!(states[3], 0);
+        assert_eq!(diag.leaves_scanned, 6);
+        assert_eq!(diag.bit_hist[0], 2);
+        assert_eq!(diag.bit_hist[2], 1);
+        assert_eq!(diag.bit_hist[5], 1);
+        assert_eq!(diag.oob_gi, 1);
 
         // Once remaining candidates see a non-opaque leaf, scan returns `true` for immediate early exit.
         let chunk2 = pack(&[(0, 0), (3, 0), (0, 1)]);
-        assert!(scan_leaf_chunk(&chunk2, 3, &mut states, &mut rem));
+        assert!(scan_leaf_chunk(&chunk2, 3, &mut states, &mut rem, None));
         assert_eq!(rem, 0);
     }
 
@@ -19705,12 +19873,12 @@ mod live_parts_tests {
         ];
         let mut states = [0u8, 0, LEAF_SKIP];
         let mut remaining = 2usize;
-        assert!(!scan_leaf_chunk(&bytes, 3, &mut states, &mut remaining));
+        assert!(!scan_leaf_chunk(&bytes, 3, &mut states, &mut remaining, None));
         assert_eq!(states, [LEAF_SEEN, LEAF_NON_OPAQUE, LEAF_SKIP]);
         assert_eq!(remaining, 1);
         // Non-opaque hit on geom 0 triggers early exit; out-of-range gi=99 ignored first.
         let bytes2 = [99, 0, 0, 0, 0, 0, 0, 0];
-        assert!(scan_leaf_chunk(&bytes2, 2, &mut states, &mut remaining));
+        assert!(scan_leaf_chunk(&bytes2, 2, &mut states, &mut remaining, None));
         assert_eq!(remaining, 0);
 
         let mut sc = ShadowCache::default();

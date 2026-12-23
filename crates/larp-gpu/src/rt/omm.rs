@@ -1763,6 +1763,13 @@ struct BakeCounts {
     tier0_opaque_promoted: AtomicU64,
     tier0_kept_non_opaque: AtomicU64,
     tier0_guard_blocked: AtomicU64,
+    tier0_leaf_scanned: AtomicU64,
+    tier0_leaf_bit_hist: [AtomicU64; 8],
+    tier0_leaf_zero_geoms: AtomicU64,
+    tier0_leaf_all_opaque: AtomicU64,
+    tier0_leaf_all_non_opaque: AtomicU64,
+    tier0_leaf_mixed: AtomicU64,
+    tier0_leaf_oob_gi: AtomicU64,
 }
 
 static BAKE_COUNTS: BakeCounts = BakeCounts {
@@ -1774,7 +1781,68 @@ static BAKE_COUNTS: BakeCounts = BakeCounts {
     tier0_opaque_promoted: AtomicU64::new(0),
     tier0_kept_non_opaque: AtomicU64::new(0),
     tier0_guard_blocked: AtomicU64::new(0),
+    tier0_leaf_scanned: AtomicU64::new(0),
+    tier0_leaf_bit_hist: [const { AtomicU64::new(0) }; 8],
+    tier0_leaf_zero_geoms: AtomicU64::new(0),
+    tier0_leaf_all_opaque: AtomicU64::new(0),
+    tier0_leaf_all_non_opaque: AtomicU64::new(0),
+    tier0_leaf_mixed: AtomicU64::new(0),
+    tier0_leaf_oob_gi: AtomicU64::new(0),
 };
+
+/// Snapshot of dehydrated leaf-flag histogram counters collected by
+/// `rt::promote_opaque_from_leaves` (Stage 0 `V7-A5` / `GPU-1` diagnostic).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Tier0LeafDiag {
+    pub(crate) leaves_scanned: u64,
+    pub(crate) bit_hist: [u64; 8],
+    pub(crate) zero_geoms: u64,
+    pub(crate) all_opaque_geoms: u64,
+    pub(crate) all_non_opaque_geoms: u64,
+    pub(crate) mixed_geoms: u64,
+    pub(crate) oob_gi: u64,
+}
+
+/// Flushes batch-local dehydrated leaf-flag histogram deltas in one relaxed pass
+/// per rehydrated BLAS (zero atomic contention per leaf).
+pub(crate) fn record_tier0_leaf_diag(diag: Tier0LeafDiag) {
+    if diag.leaves_scanned != 0 {
+        BAKE_COUNTS.tier0_leaf_scanned.fetch_add(diag.leaves_scanned, Ordering::Relaxed);
+        for (slot, &count) in BAKE_COUNTS.tier0_leaf_bit_hist.iter().zip(&diag.bit_hist) {
+            if count != 0 {
+                slot.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+    }
+    if diag.zero_geoms != 0 {
+        BAKE_COUNTS.tier0_leaf_zero_geoms.fetch_add(diag.zero_geoms, Ordering::Relaxed);
+    }
+    if diag.all_opaque_geoms != 0 {
+        BAKE_COUNTS.tier0_leaf_all_opaque.fetch_add(diag.all_opaque_geoms, Ordering::Relaxed);
+    }
+    if diag.all_non_opaque_geoms != 0 {
+        BAKE_COUNTS.tier0_leaf_all_non_opaque.fetch_add(diag.all_non_opaque_geoms, Ordering::Relaxed);
+    }
+    if diag.mixed_geoms != 0 {
+        BAKE_COUNTS.tier0_leaf_mixed.fetch_add(diag.mixed_geoms, Ordering::Relaxed);
+    }
+    if diag.oob_gi != 0 {
+        BAKE_COUNTS.tier0_leaf_oob_gi.fetch_add(diag.oob_gi, Ordering::Relaxed);
+    }
+}
+
+/// Snapshot of live dehydrated leaf-flag histogram counters.
+pub(crate) fn tier0_leaf_diag() -> Tier0LeafDiag {
+    Tier0LeafDiag {
+        leaves_scanned: BAKE_COUNTS.tier0_leaf_scanned.load(Ordering::Relaxed),
+        bit_hist: std::array::from_fn(|i| BAKE_COUNTS.tier0_leaf_bit_hist[i].load(Ordering::Relaxed)),
+        zero_geoms: BAKE_COUNTS.tier0_leaf_zero_geoms.load(Ordering::Relaxed),
+        all_opaque_geoms: BAKE_COUNTS.tier0_leaf_all_opaque.load(Ordering::Relaxed),
+        all_non_opaque_geoms: BAKE_COUNTS.tier0_leaf_all_non_opaque.load(Ordering::Relaxed),
+        mixed_geoms: BAKE_COUNTS.tier0_leaf_mixed.load(Ordering::Relaxed),
+        oob_gi: BAKE_COUNTS.tier0_leaf_oob_gi.load(Ordering::Relaxed),
+    }
+}
 
 /// Snapshot of live Tier-0 Stage 0 counters:
 /// `(tier0_checked, tier0_promoted, tier0_kept_non_opaque, tier0_guard_blocked)`.
@@ -4277,13 +4345,21 @@ pub(crate) fn bake_pending(device: &ID3D12Device, dest: u64, geometries: &[BakeG
 pub(crate) fn summary() -> String {
     let (total, ia, mesh, bindless) = vertex_source_counts();
     let (tier0_checked, tier0_promoted, tier0_kept_non_opaque, tier0_guard_blocked) = tier0_counts();
+    let ld = tier0_leaf_diag();
     format!(
-        "omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked}",
+        "omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
         linked(),
         BAKE_COUNTS.dispatched.load(Ordering::Relaxed),
         BAKE_COUNTS.skipped_cached.load(Ordering::Relaxed),
         BAKE_COUNTS.failed.load(Ordering::Relaxed),
         BAKE_COUNTS.deferred_rebuilds.load(Ordering::Relaxed),
+        ld.leaves_scanned,
+        ld.bit_hist,
+        ld.zero_geoms,
+        ld.all_opaque_geoms,
+        ld.all_non_opaque_geoms,
+        ld.mixed_geoms,
+        ld.oob_gi,
     )
 }
 
@@ -5359,5 +5435,31 @@ mod tests {
         let derived_sc = derive_hit_record_flags(sc, true, true);
         assert_eq!(derived_sc, sc);
         assert_eq!(classify_hit_record(derived_sc), OmmHitRecordPolicy::ProjectedShadowCard);
+
+        // Leaf histogram counters accumulate cleanly and surface in `summary()`.
+        let d0 = tier0_leaf_diag();
+        record_tier0_leaf_diag(Tier0LeafDiag {
+            leaves_scanned: 5,
+            bit_hist: [2, 1, 0, 3, 0, 0, 0, 1],
+            zero_geoms: 1,
+            all_opaque_geoms: 2,
+            all_non_opaque_geoms: 3,
+            mixed_geoms: 4,
+            oob_gi: 1,
+        });
+        let d1 = tier0_leaf_diag();
+        assert!(d1.leaves_scanned >= d0.leaves_scanned + 5);
+        assert!(d1.bit_hist[0] >= d0.bit_hist[0] + 2);
+        assert!(d1.bit_hist[3] >= d0.bit_hist[3] + 3);
+        assert!(d1.bit_hist[7] >= d0.bit_hist[7] + 1);
+        assert!(d1.zero_geoms >= d0.zero_geoms + 1);
+        assert!(d1.all_opaque_geoms >= d0.all_opaque_geoms + 2);
+        assert!(d1.all_non_opaque_geoms >= d0.all_non_opaque_geoms + 3);
+        assert!(d1.mixed_geoms >= d0.mixed_geoms + 4);
+        assert!(d1.oob_gi >= d0.oob_gi + 1);
+        let s = summary();
+        assert!(s.contains("tier0_leaf_scanned="));
+        assert!(s.contains("tier0_leaf_bits="));
+        assert!(s.contains("tier0_leaf_geoms="));
     }
 }
