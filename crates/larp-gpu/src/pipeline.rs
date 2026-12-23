@@ -787,14 +787,15 @@ impl Shader {
                             tracing::warn!(
                                 hash = %self.hash,
                                 reason = %e,
-                                "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                                 mask are drawn whole"
+                                "quad mask variant: no .quad.dxil for replaced pixel program; falling back to translation"
                             );
-                            return None;
                         }
                     }
                 }
                 let container = self.container.get(crate::memman::Kind::Container);
+                if container.is_empty() {
+                    return None;
+                }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
                 let done = translate(&container, true, false, false, false);
                 drop(zone);
@@ -954,23 +955,28 @@ impl Shader {
             }
             let base = self.translated()?;
             if base.replaced {
-                let host = crate::shader_replace::quad_variant(&self.hash, self.stage, &base.host).ok()?;
-                let mut t = Translated {
-                    host,
-                    dxil: crate::memman::Spillable::empty(),
-                    used: base.used.clone(),
-                    stores: base.stores,
-                    stores_by_address: base.stores_by_address,
-                    stores_images: base.stores_images,
-                    threads: base.threads,
-                    replaced: true,
-                    link_mesh: false,
-                    reload: None,
-                    store_provenance: None,
-                    plan: OnceLock::new(),
-                };
-                t.seal_dxil(None);
-                return Some(t);
+                if let Ok(host) = crate::shader_replace::quad_variant(&self.hash, self.stage, &base.host) {
+                    let mut t = Translated {
+                        host,
+                        dxil: crate::memman::Spillable::empty(),
+                        used: base.used.clone(),
+                        stores: base.stores,
+                        stores_by_address: base.stores_by_address,
+                        stores_images: base.stores_images,
+                        threads: base.threads,
+                        replaced: true,
+                        link_mesh: false,
+                        reload: None,
+                        store_provenance: None,
+                        plan: OnceLock::new(),
+                    };
+                    t.seal_dxil(None);
+                    return Some(t);
+                }
+                tracing::debug!(
+                    hash = %self.hash,
+                    "quad mask variant (lean): no .quad.dxil for replaced pixel program; falling back to translation"
+                );
             }
             let container = self.container.get(crate::memman::Kind::Container);
             if container.is_empty() {

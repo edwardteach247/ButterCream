@@ -692,7 +692,7 @@ ShadowRaysHit shadow_rays_trace(RaytracingAccelerationStructure scene, float3 or
 
 // The tile entry a lane's active allocating lane wrote, broadcast across the
 // lanes that share that lane's tile. `entry` is the allocating lane's candidate
-// entry and `writer` the lane index of the allocating lane that owns the
+// entry and `leader` the lane index of the allocating lane that owns the
 // caller's tile. An allocating lane writes 256 plus the allocated atlas index;
 // an inactive writer stores no atlas tile, so its fallback entry is a constant
 // below 256 and a tile whose allocating lane is inactive writes no atlas store.
@@ -700,7 +700,11 @@ ShadowRaysHit shadow_rays_trace(RaytracingAccelerationStructure scene, float3 or
 // for Half's and FullAdaptive's single tile, the Quarter's lane `_261 << 3` and
 // the Eighth's lane `_237 << 3` for their interleaved tiles. The 64-thread Full
 // keeps its barrier-synchronized groupshared slot instead.
-uint shadow_rays_tile_entry(uint entry, uint writer)
+uint shadow_rays_tile_entry(uint entry, uint leader)
 {
-    return WaveReadLaneAt(entry, writer);
+    // An earlier return can leave a tile without its writer. Never read an
+    // inactive lane. Values below 256 tell the store path to skip the atlas.
+    bool live = (WaveActiveBallot(true).x & (1u << leader)) != 0u;
+    uint value = WaveReadLaneAt(entry, live ? leader : WaveGetLaneIndex());
+    return live ? value : 0u;
 }
