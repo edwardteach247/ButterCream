@@ -134,11 +134,46 @@ fn env_disables_rt() -> bool {
 /// and coordinates opt-in `full_size_reflections` (GI High layer-0 car paint,
 /// shifts `1,1,1 -> 0,1,1`) so both share a single `+0x1EEA9E0` / `+0x358D170` hook pair.
 ///
+/// When `larp_hle::beer::armed()` is true, `beer.rs` owns `0x06B4_D980`, `0x06B4_E030`,
+/// and `0x06B4_DF58`, so `LARP_RR_REFLECTION_BYPASS` and `car_paint_full` patching are
+/// skipped while the `DESTROY` (`0x0358_D170`) aliased-tile double-free guard
+/// (`0x0876_E640..E6A0`) ALWAYS remains installed and active.
+///
 /// # Safety
 /// The original image with this hash is mapped writable in `.data` for the
 /// lifetime of the settings hook. No title thread has started yet.
 pub unsafe fn install(hash: &str, base: usize, size: usize, settings_hooked: bool) {
     let rt_disabled = env_disables_rt();
+    let rr_raw_armed = larp_hle::beer::armed();
+    if rr_raw_armed {
+        if hash == RETAIL && size >= REQUIRED_SIZE {
+            // SAFETY: checked retail image prologue before title threads start.
+            let destroy_ok = unsafe {
+                std::slice::from_raw_parts((base + DESTROY) as *const u8, DESTROY_ENTRY.len())
+                    == DESTROY_ENTRY
+            };
+            if destroy_ok {
+                if let Err(error) = unsafe { callhook::hook_entry(base + DESTROY, DESTROY_ENTRY, destroy) } {
+                    tracing::warn!(%error, "RR aliased-tile destroy guard unavailable while raw reflections are armed");
+                } else {
+                    let _ = CONTROLS.set(Controls {
+                        mode: Mode::Off,
+                        car_paint_full: false,
+                        upscale_off: AtomicBool::new(false),
+                        armed: AtomicBool::new(false),
+                        base,
+                        state: Mutex::default(),
+                    });
+                    tracing::info!(
+                        "raw reflections armed: skipped LARP_RR_REFLECTION_BYPASS & car_paint_full patching; kept DESTROY aliased-tile double-free guard active"
+                    );
+                }
+            } else {
+                tracing::warn!("RR aliased-tile destroy prologue differs from retail while raw reflections are armed");
+            }
+        }
+        return;
+    }
     let mode = if settings_hooked && !rt_disabled {
         Mode::parse(std::env::var("LARP_RR_REFLECTION_BYPASS").ok().as_deref())
     } else {
@@ -285,6 +320,9 @@ unsafe extern "win64" fn reset_detour(rcx: u64, rdx: u64, r8: u64, r9: u64) -> u
     let Some(controls) = CONTROLS.get() else {
         return unsafe { orig(rcx, rdx, r8, r9) };
     };
+    if larp_hle::beer::armed() {
+        return unsafe { orig(rcx, rdx, r8, r9) };
+    }
     if controls.car_paint_full {
         controls.sync_car_paint_upscale(rcx as usize);
     }
@@ -481,6 +519,9 @@ fn update(saved: &mut Option<Settings>, live: Settings, active: bool) -> Setting
 /// Called on the title's settings thread before the next frame is built.
 /// Only a completed RR dispatch can authorize the next frame's bypass.
 pub fn frame() {
+    if larp_hle::beer::armed() {
+        return;
+    }
     let Some(controls) = CONTROLS.get() else {
         return;
     };

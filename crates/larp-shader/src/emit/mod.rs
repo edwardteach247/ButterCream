@@ -107,7 +107,7 @@ mod buffer_tests;
 #[cfg(test)]
 mod widen_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, no_vignette, no_vignette_mode, rules_for};
+pub use by_hash::{RR_RAW, RrRaw, code_key, no_vignette, no_vignette_mode, rr_raw, rules_for};
 pub mod cascade_tiles;
 pub(crate) mod bvh_lift;
 pub mod sites;
@@ -1120,6 +1120,16 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         return Ok(shader);
     }
     first
+}
+
+/// Runs `f` with the five raw reflection siblings translated in `rr_raw` mode.
+pub fn with_raw_reflections<R>(raw: RrRaw, f: impl FnOnce() -> R) -> R {
+    by_hash::with_rr_raw(raw, f)
+}
+
+/// Translates `container` with the five raw reflection siblings scoped to `raw`.
+pub fn translate_rr_raw(container: &[u8], raw: RrRaw) -> Result<HostShader, ShaderError> {
+    with_raw_reflections(raw, || translate(container))
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the

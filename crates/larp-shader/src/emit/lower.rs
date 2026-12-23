@@ -40,6 +40,9 @@ mod perm;
 /// `LARP_REFLECTION_QUALITY` (`Mangrove ced2818` + `09-darner d7950894` bit-31 guard).
 #[path = "lower/reflections.rs"]
 mod reflections;
+/// `LARP_RR_RAW` (`01-vodka` PR #5285 / Beer RR raw reflection siblings).
+#[path = "lower/rr_raw.rs"]
+mod rr_raw;
 /// Intel Windows dead old-lane-select elision (`51-larp-battlemage b330528`, WD-6).
 #[path = "lower/keep_old.rs"]
 mod keep_old;
@@ -2811,6 +2814,7 @@ struct PendingSlotWord {
 }
 
 pub(super) struct Lower<'a> {
+    raw: rr_raw::Sites,
     pub(super) s: Shader,
     pub(super) x: &'a Parts<'a>,
     shared: &'a Shared<'a>,
@@ -10267,6 +10271,7 @@ impl<'a> Lower<'a> {
         };
         let high_scalar_pressure = ir_high_scalar_pressure(vgprs, lds_bytes, max_loop_vphis);
         Lower {
+            raw: rr_raw::Sites::current(),
             s,
             x,
             shared,
@@ -12143,6 +12148,7 @@ impl<'a> Lower<'a> {
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
+        self.raw.verify()?;
         let mesh_shape = self.mesh_shape_now();
         let split_lds_atomics = self.wave_split
             && self.split_lds
@@ -22141,6 +22147,7 @@ impl<'a> Lower<'a> {
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
                 let r = self.reflection_number(inst, r)?;
+                let r = self.raw_ray(inst, r)?;
                 float(self, r)
             }
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
@@ -22314,6 +22321,7 @@ impl<'a> Lower<'a> {
                 let (a, bb) = (s(self, 0)?, s(self, 1)?);
                 let r = self.s.m.select(c, cond, bb, a);
                 let r = self.reflection_word_of(inst, r)?;
+                let r = self.raw_tag(inst, r)?;
                 int(self, r)
             }
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
@@ -22592,6 +22600,7 @@ impl<'a> Lower<'a> {
             _ => {
                 let r = self.integer(inst, name, guard)?;
                 let r = self.reflection_texel(inst, r)?;
+                let r = self.raw_cycle(inst, r)?;
                 int(self, r)
             }
         }
@@ -24317,6 +24326,7 @@ impl<'a> Lower<'a> {
         };
         let r = self.reflection_kept(inst, r)?;
         let r = self.reflection_mask(inst, r)?;
+        let r = self.raw_compare(inst, r)?;
         self.lane_bits_for(inst, r);
         Ok(())
     }
