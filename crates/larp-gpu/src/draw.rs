@@ -1685,6 +1685,12 @@ struct MdeiRun {
     compute: bool,
     writes_uav: bool,
     plain_sig_raw: usize,
+    /// Non-zero when batching Tier-A `CornerVs` indirect draws via `CORNER_MDEI_GATHER_SOURCE`.
+    corner_verts_per_group: u32,
+    /// Draw #0's source stride for solo (`n == 1`) `corner_indirect_cache` lookup/expand.
+    corner_d0_stride: u32,
+    /// Draw #0's title `arguments` address for solo (`n == 1`) `corner_indirect_cache` lookup/expand.
+    corner_d0_arguments: u64,
     /// Snapshot of `State::table_gen` / `constants_gen` / `view_gen` at Draw #0
     /// so table changes flush BEFORE calling `bind_inner` (killing 2x `bind_inner`),
     /// and pure root-constant/root-SRV appends skip `bind_inner` completely!
@@ -1777,6 +1783,9 @@ impl Default for MdeiRun {
             compute: false,
             writes_uav: false,
             plain_sig_raw: 0,
+            corner_verts_per_group: 0,
+            corner_d0_stride: 0,
+            corner_d0_arguments: 0,
             table_gen: 0,
             constants_gen: 0,
             view_gen: 0,
@@ -1829,6 +1838,9 @@ impl MdeiRun {
         self.direct = false;
         self.inline_gather = false;
         self.pass_hoist = false;
+        self.corner_verts_per_group = 0;
+        self.corner_d0_stride = 0;
+        self.corner_d0_arguments = 0;
         self.fast_append_ok = false;
         self.all_srvs_cached = false;
         self.persistent_len = 0;
@@ -24468,6 +24480,50 @@ impl State {
         Some((raw, off, dst_stride, ran_compute))
     }
 
+    #[inline]
+    fn corner_indirect_cache_lookup(
+        &mut self,
+        key: CornerIndirectKey,
+    ) -> Option<(ID3D12Resource, *mut std::ffi::c_void, u64)> {
+        if !self.has_corner_indirect_cache {
+            return None;
+        }
+        let cache = self.corner_indirect_cache.as_deref_mut()?;
+        let idx = cache
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|c| c.key == key))?;
+        if idx > 0 {
+            cache.swap(0, idx);
+        }
+        let c = cache[0].as_ref().unwrap();
+        let dst = c.buffer.clone();
+        let dst_raw = dst.as_raw();
+        let dst_at = c.offset;
+        crate::indirect::note_corner_indirect_cache_hit();
+        Some((dst, dst_raw, dst_at))
+    }
+
+    #[inline]
+    fn corner_indirect_cache_insert(
+        &mut self,
+        key: CornerIndirectKey,
+        buffer: ID3D12Resource,
+        offset: u64,
+    ) {
+        let cache = self
+            .corner_indirect_cache
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+        for i in (1..CORNER_INDIRECT_CACHE_SLOTS).rev() {
+            cache[i] = cache[i - 1].take();
+        }
+        cache[0] = Some(CornerIndirectCache {
+            key,
+            buffer,
+            offset,
+        });
+        self.has_corner_indirect_cache = true;
+    }
+
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -24494,20 +24550,8 @@ impl State {
             vertices_per_group,
         };
         if opt_on
-            && self.has_corner_indirect_cache
-            && let Some(cache) = self.corner_indirect_cache.as_deref_mut()
-            && let Some(idx) = cache
-                .iter()
-                .position(|slot| slot.as_ref().is_some_and(|c| c.key == key))
+            && let Some((dst, dst_raw, dst_at)) = self.corner_indirect_cache_lookup(key)
         {
-            if idx > 0 {
-                cache.swap(0, idx);
-            }
-            let c = cache[0].as_ref().unwrap();
-            let dst = c.buffer.clone();
-            let dst_raw = dst.as_raw();
-            let dst_at = c.offset;
-            crate::indirect::note_corner_indirect_cache_hit();
             return Some((Some(dst), dst_raw, dst_at, false));
         }
         self.flush_mdei(list);
@@ -24534,18 +24578,7 @@ impl State {
                 epoch: list.indirect_epoch(),
                 ..key
             };
-            let cache = self
-                .corner_indirect_cache
-                .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
-            for i in (1..CORNER_INDIRECT_CACHE_SLOTS).rev() {
-                cache[i] = cache[i - 1].take();
-            }
-            cache[0] = Some(CornerIndirectCache {
-                key: post_key,
-                buffer: dst.clone(),
-                offset: dst_at,
-            });
-            self.has_corner_indirect_cache = true;
+            self.corner_indirect_cache_insert(post_key, dst.clone(), dst_at);
         }
         Some((Some(dst), dst_raw, dst_at, true))
     }
@@ -25010,6 +25043,19 @@ impl State {
             || ser_indirect_ready
             || kind == MESH_X
             || (kind == MESH && self.cull_chain_dispatched);
+        #[cfg(feature = "diagnostics")]
+        let diag_capture = crate::passrec::on() || crate::capture::bytes_wanted().is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let diag_capture = false;
+        let corner_vpg = match p.mesh_exec {
+            crate::legacy::MeshExec::CornerVs { vertices_per_group }
+                if matches!(kind, MESH | MESH_X) =>
+            {
+                vertices_per_group
+            }
+            _ => 0,
+        };
+        let mut corner_mdei = false;
         let (owned_bounded, bounded_raw, at, exec_kind, exec_stride, ran_compute, ser_converted) = if let crate::legacy::MeshExec::CornerVs { vertices_per_group } = p.mesh_exec
             && matches!(kind, MESH | MESH_X)
         {
@@ -25017,26 +25063,47 @@ impl State {
                 self.queried(list, false);
                 return IndirectOutcome::Ran;
             }
-            let Some((dst, dst_raw, dst_at, did_compute)) = self.expand_indirect_corner_mesh(
-                list,
-                stride,
+            corner_mdei = corner_mdei_eligible(
+                crate::indirect::corner_mdei_enabled(),
+                crate::indirect::corner_indirect_opt_enabled(),
+                crate::indirect::mdei_enabled(),
                 max,
-                arguments,
-                count,
-                args_buf_raw,
+                count.is_some(),
+                stride,
                 offset,
-                counter_raw,
+                args_left_bytes,
                 vertices_per_group,
-            ) else {
-                why("legacy corner mesh indirect: expand_corner_mesh_draw failed");
-                return IndirectOutcome::Dropped;
-            };
-            if did_compute {
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
-                self.bump_draw_state();
+                p.any_uav_writes,
+                p.any_stores,
+                self.quad_mask.is_some(),
+                !self.upload_blocks.is_empty(),
+                diag_capture,
+                fsr_reactive_active(),
+            ) && crate::indirect::corner_mdei_gather_ready();
+            if corner_mdei {
+                (None, args_buf_raw, offset, DRAW, 16, false, false)
+            } else {
+                let Some((dst, dst_raw, dst_at, did_compute)) = self.expand_indirect_corner_mesh(
+                    list,
+                    stride,
+                    max,
+                    arguments,
+                    count,
+                    args_buf_raw,
+                    offset,
+                    counter_raw,
+                    vertices_per_group,
+                ) else {
+                    why("legacy corner mesh indirect: expand_corner_mesh_draw failed");
+                    return IndirectOutcome::Dropped;
+                };
+                if did_compute {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                    self.bump_draw_state();
+                }
+                (dst, dst_raw, dst_at, DRAW, 16, did_compute, false)
             }
-            (dst, dst_raw, dst_at, DRAW, 16, did_compute, false)
         } else if needs_rewrite {
             let Some(rewritten) = self.execute_indirect_rewrite_cold(
                 list,
@@ -25120,21 +25187,22 @@ impl State {
         let cur_list_id = list_id;
         #[cfg(feature = "diagnostics")]
         let cur_list_id = list.id();
-        #[cfg(feature = "diagnostics")]
-        let diag_capture = crate::passrec::on() || crate::capture::bytes_wanted().is_some();
-        #[cfg(not(feature = "diagnostics"))]
-        let diag_capture = false;
+        let mdei_range_len = if corner_mdei {
+            u64::from(stride)
+        } else {
+            u64::from(exec_stride)
+        };
         let mdei_base_eligible = max == 1
             && count.is_none()
             && parts.is_none()
             && !ran_compute
-            && !legacy_mesh_corner
+            && (!legacy_mesh_corner || corner_mdei)
             && !ser_converted
             && self.quad_mask.is_none()
             && self.upload_blocks.is_empty()
             && !diag_capture
             && at.is_multiple_of(4)
-            && at.saturating_add(u64::from(exec_stride)) <= u64::from(u32::MAX)
+            && at.saturating_add(mdei_range_len) <= u64::from(u32::MAX)
             && crate::indirect::mdei_enabled()
             && (is_compute || !fsr_reactive_active())
             && (!is_compute
@@ -25148,7 +25216,9 @@ impl State {
                     && !(crate::barriers::exposure_wait_active()
                         && p.stages.iter().any(|s| s.shader.hash.eq_ignore_ascii_case("214cae4f6e1ef745")))
                     && rr_guard.0.is_none()));
-        let allow_inline = if mdei_base_eligible {
+        let allow_inline = if corner_mdei {
+            true
+        } else if mdei_base_eligible {
             crate::indirect::mdei_inline_allowed(is_compute)
         } else {
             false
@@ -25171,6 +25241,7 @@ impl State {
             }
         }
         let allow_pass_hoist = mdei_base_eligible
+            && !corner_mdei
             && !is_compute
             && pass_hoist_mode != PassHoistMode::Off
             && pass_hoist_epoch_allows(self.pass_boundary_epoch, cur_ind_epoch, self.pass_has_drawn);
@@ -25218,6 +25289,7 @@ impl State {
                 root_raw_cur,
                 bounded_raw,
                 at,
+                if corner_mdei { corner_vpg } else { 0 },
             ) {
                 if matches!(outcome, IndirectOutcome::Dropped) {
                     why("prepare failed");
@@ -25249,7 +25321,7 @@ impl State {
                 list_id,
                 p,
                 exec_kind == INDEXED,
-                !expand_rects && parts.is_none() && !ran_compute,
+                !expand_rects && parts.is_none() && !ran_compute && !corner_mdei,
                 indirect_missed,
                 seq,
                 opened,
@@ -25267,6 +25339,9 @@ impl State {
         if !ran {
             why("prepare failed");
             return IndirectOutcome::Dropped;
+        }
+        if corner_mdei {
+            self.ensure_corner_triangle_topology(list);
         }
         if kind == DISPATCH {
             self.observe_rr_dispatch(p);
@@ -25299,6 +25374,11 @@ impl State {
                 is_compute,
                 allow_inline,
                 allow_pass_hoist,
+                if corner_mdei {
+                    (corner_vpg, stride, arguments)
+                } else {
+                    (0, 0, 0)
+                },
             )
         {
             return IndirectOutcome::Ran;
@@ -25317,6 +25397,34 @@ impl State {
                 return IndirectOutcome::Dropped;
             }
         }
+        let (_keep_corner_dst, submit_raw, submit_at) = if corner_mdei {
+            let Some((dst, dst_raw, dst_at, did_compute)) = self.expand_indirect_corner_mesh(
+                list,
+                stride,
+                max,
+                arguments,
+                count,
+                args_buf_raw,
+                offset,
+                counter_raw,
+                corner_vpg,
+            ) else {
+                why("legacy corner mesh indirect: expand_corner_mesh_draw failed");
+                return IndirectOutcome::Dropped;
+            };
+            if did_compute {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                self.bump_draw_state();
+                if !self.prepare_with_pipeline(list, p, false) {
+                    why("prepare failed");
+                    return IndirectOutcome::Dropped;
+                }
+            }
+            (dst, dst_raw, dst_at)
+        } else {
+            (None, bounded_raw, at)
+        };
         self.execute_indirect_submit(
             list,
             p,
@@ -25327,8 +25435,8 @@ impl State {
             len,
             count.is_some(),
             expand_rects,
-            bounded_raw,
-            at,
+            submit_raw,
+            submit_at,
             signature_raw,
             counter_raw,
             parts,
@@ -26037,15 +26145,18 @@ impl State {
         is_compute: bool,
         allow_inline: bool,
         allow_pass_hoist: bool,
+        corner_meta: (u32, u32, u64),
     ) -> bool {
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
+        let (corner_vpg, corner_src_stride, corner_arguments) = corner_meta;
         let hazard_after_prep = list.has_indirect_hazard_for(bounded_addr, at, u64::from(exec_stride));
         if hazard_after_prep && !allow_inline && !allow_pass_hoist {
             return false;
         }
         if self.mdei_run.prepass_pending
-            && (!matches!(exec_kind, DRAW | INDEXED)
+            && (corner_vpg != 0
+                || !matches!(exec_kind, DRAW | INDEXED)
                 || is_compute
                 || p.any_uav_writes
                 || p.any_stores
@@ -26065,7 +26176,10 @@ impl State {
             self.record_mdei_window_visibility_cold(list, p);
         }
         self.mdei_run.direct = false;
-        if hazard_after_prep {
+        if corner_vpg != 0 {
+            self.mdei_run.inline_gather = true;
+            self.mdei_run.pass_hoist = false;
+        } else if hazard_after_prep {
             if allow_pass_hoist && !allow_inline {
                 self.mdei_run.pass_hoist = true;
                 self.mdei_run.inline_gather = false;
@@ -26090,6 +26204,9 @@ impl State {
         self.mdei_run.compute = is_compute;
         self.mdei_run.writes_uav = p.any_uav_writes || p.any_stores;
         self.mdei_run.plain_sig_raw = plain_sig_raw;
+        self.mdei_run.corner_verts_per_group = corner_vpg;
+        self.mdei_run.corner_d0_stride = corner_src_stride;
+        self.mdei_run.corner_d0_arguments = corner_arguments;
         self.mdei_run.table_gen = self.table_gen[bind_idx];
         self.mdei_run.constants_gen = self.constants_gen[bind_idx];
         self.mdei_run.view_gen = self.view_gen[bind_idx];
@@ -26275,19 +26392,35 @@ impl State {
         root_raw_cur: usize,
         bounded_raw: *mut std::ffi::c_void,
         at: u64,
+        corner_vpg: u32,
     ) -> Option<IndirectOutcome> {
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
+        let src_already_interned =
+            corner_vpg == 0 || self.mdei_run.buf_raws.contains(&(bounded_raw as usize));
         let base_ok = mdei_eligible
             && !self.mdei_run.direct
             && self.mdei_run.draws.len() < MDEI_MAX_BATCH
-            && self.mdei_run.list_id == cur_list_id
-            && self.mdei_run.part == self.part
-            && self.mdei_run.indirect_epoch == cur_ind_epoch
-            && self.mdei_run.kind == exec_kind
-            && self.mdei_run.stride == exec_stride
-            && self.mdei_run.pso_raw == pso_raw_cur
-            && self.mdei_run.root_raw == root_raw_cur
+            && corner_mdei_can_append_state(
+                self.mdei_run.list_id,
+                cur_list_id,
+                self.mdei_run.part,
+                self.part,
+                self.mdei_run.indirect_epoch,
+                cur_ind_epoch,
+                self.mdei_run.kind,
+                exec_kind,
+                self.mdei_run.stride,
+                exec_stride,
+                self.mdei_run.pso_raw,
+                pso_raw_cur,
+                self.mdei_run.root_raw,
+                root_raw_cur,
+                self.mdei_run.corner_verts_per_group,
+                corner_vpg,
+                self.mdei_run.buf_raws.len(),
+                src_already_interned,
+            )
             && self.host_heaps == self.heaps
             && self.host_pipeline == pso_raw_cur
             && self.host_roots[bind_idx] == root_raw_cur
@@ -27379,10 +27512,13 @@ impl State {
         let compute = self.mdei_run.compute;
         let kind = self.mdei_run.kind;
         let writes_uav = self.mdei_run.writes_uav;
+        let corner_vpg = self.mdei_run.corner_verts_per_group;
         let plain_sig_raw = self.mdei_run.plain_sig_raw as *mut std::ffi::c_void;
 
         let mode = mdei_pass_hoist_mode();
-        let min_run = if direct {
+        let min_run = if corner_vpg != 0 {
+            2
+        } else if direct {
             crate::indirect::mdei_direct_min_run()
         } else if inline_gather {
             if compute {
@@ -27393,7 +27529,8 @@ impl State {
         } else {
             crate::indirect::mdei_min_run()
         };
-        let defer_prepass = pass_hoist
+        let defer_prepass = corner_vpg == 0
+            && pass_hoist
             && mode == PassHoistMode::PrePass
             && !compute
             && !writes_uav
@@ -27485,10 +27622,80 @@ impl State {
                     },
                 );
             } else {
+                let d0_src_at = d0.src_at;
                 let src_raw = self.mdei_run.buf_raws[usize::from(d0.src_buf_idx)] as *mut std::ffi::c_void;
                 // SAFETY: open list, immortal plain signature, live source buffer held by `list.hold_copy` / `rect_indirect_cache`.
                 unsafe {
-                    if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2 {
+                    if corner_vpg != 0 {
+                        let d0_stride = self.mdei_run.corner_d0_stride;
+                        let d0_args = self.mdei_run.corner_d0_arguments;
+                        let opt_on = crate::indirect::corner_indirect_opt_enabled();
+                        let key = CornerIndirectKey {
+                            list_id: list.id(),
+                            epoch: list.indirect_epoch(),
+                            stride: d0_stride,
+                            records: 1,
+                            arguments: d0_args,
+                            count: None,
+                            vertices_per_group: corner_vpg,
+                        };
+                        let cached = opt_on
+                            .then(|| self.corner_indirect_cache_lookup(key))
+                            .flatten();
+                        let expanded = if let Some((dst, dst_raw, dst_at)) = cached {
+                            Some((dst, dst_raw, dst_at, false))
+                        } else if let Some(src_buf) = ID3D12Resource::from_raw_borrowed(&src_raw) {
+                            crate::indirect::expand_corner_mesh_draw(
+                                list,
+                                (src_buf, d0_src_at),
+                                None,
+                                d0_stride,
+                                1,
+                                corner_vpg,
+                            )
+                            .map(|(dst, dst_at)| {
+                                let dst_raw = dst.as_raw();
+                                if opt_on {
+                                    let post_key = CornerIndirectKey {
+                                        epoch: list.indirect_epoch(),
+                                        ..key
+                                    };
+                                    self.corner_indirect_cache_insert(post_key, dst.clone(), dst_at);
+                                }
+                                (dst, dst_raw, dst_at, true)
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some((_dst, dst_raw, dst_at, did_compute)) = expanded {
+                            if did_compute {
+                                let pso_ptr = self.mdei_run.pso_raw as *mut std::ffi::c_void;
+                                if let Some(pso) = ID3D12PipelineState::from_raw_borrowed(&pso_ptr) {
+                                    list.list.SetPipelineState(pso);
+                                    self.host_pipeline = self.mdei_run.pso_raw;
+                                } else {
+                                    self.host_pipeline = 0;
+                                }
+                                self.host_roots[1] = 0;
+                                self.sent.begin(true);
+                            }
+                            if let (Some(sig), Some(dst_buf)) = (
+                                ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw),
+                                ID3D12Resource::from_raw_borrowed(&dst_raw),
+                            ) {
+                                #[cfg(not(feature = "diagnostics"))]
+                                list.note_program(|| {
+                                    format!("{} corner_vpg={corner_vpg} n=1", self.program_text("mdei_solo"))
+                                });
+                                list.list.ExecuteIndirect(sig, 1, dst_buf, dst_at, None, 0);
+                            }
+                        } else {
+                            crate::host::frame_compiler::mark_pod_fallback_reason(
+                                list.id(),
+                                crate::host::frame_compiler::PodFallbackReason::Indirect,
+                            );
+                        }
+                    } else if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2 {
                         crate::host::frame_compiler::mark_pod_fallback_reason(
                             list.id(),
                             crate::host::frame_compiler::PodFallbackReason::Indirect,
@@ -27506,14 +27713,14 @@ impl State {
                     ) {
                         #[cfg(not(feature = "diagnostics"))]
                         list.note_program(|| format!("{} kind={kind} n=1", self.program_text("mdei_solo")));
-                        list.list.ExecuteIndirect(sig, 1, src_buf, d0.src_at, None, 0);
+                        list.list.ExecuteIndirect(sig, 1, src_buf, d0_src_at, None, 0);
                         crate::host::frame_compiler::pod_record_execute_indirect(
                             list.id(),
                             pod_queue_id(list),
                             sig,
                             1,
                             src_buf,
-                            d0.src_at,
+                            d0_src_at,
                             None,
                         );
                     } else {
@@ -27636,6 +27843,80 @@ impl State {
                         list.list.DrawInstanced(a[0], a[1], a[2], a[3]);
                     }
                 }
+            } else if corner_vpg != 0
+                && let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw)
+            {
+                let pso_ptr = self.mdei_run.pso_raw as *mut std::ffi::c_void;
+                let orig_pso = ID3D12PipelineState::from_raw_borrowed(&pso_ptr);
+                let mut did_compute = false;
+                for idx in 0..n {
+                    let d = &self.mdei_run.draws[idx];
+                    if idx >= 1 {
+                        for &(param, arg_kind, base_val) in &touched_descs[..touched_desc_n] {
+                            let val = (0..usize::from(d.desc_len))
+                                .find(|&i| d.desc_params[i] == param)
+                                .map_or(base_val, |i| d.desc_addrs[i]);
+                            self.sent.set(list, false, u32::from(param), arg_kind, val);
+                        }
+                        for &(param, base_len, ref base_words) in &touched_consts[..touched_const_n] {
+                            let slice = d.consts[..usize::from(d.const_len)]
+                                .iter()
+                                .find(|c| c.param == param)
+                                .map_or(&base_words[..base_len], |c| {
+                                    let woff = c.words_off as usize;
+                                    &self.mdei_run.const_words[woff..woff + usize::from(c.len)]
+                                });
+                            self.sent.constants(list, false, u32::from(param), slice);
+                        }
+                        let vbv_slice = &self.mdei_run.vbv_entries
+                            [d.vbv_off as usize..d.vbv_off as usize + usize::from(d.vbv_len)];
+                        for &slot in &union_vbv_slots[..usize::from(union_vbv_len)] {
+                            let view = vbv_slice
+                                .iter()
+                                .find(|&&(s, _)| s == slot)
+                                .map_or(self.mdei_run.base_vbvs[usize::from(slot)], |&(_, v)| v);
+                            list.list.IASetVertexBuffers(u32::from(slot), Some(&[view]));
+                        }
+                        if union_has_ibv {
+                            let view = if d.ibv_idx != u16::MAX {
+                                self.mdei_run.ibv_entries[usize::from(d.ibv_idx)]
+                            } else {
+                                self.mdei_run.base_ibv
+                            };
+                            list.list.IASetIndexBuffer(Some(&view));
+                        }
+                    }
+                    let src_raw = self.mdei_run.buf_raws[usize::from(d.src_buf_idx)] as *mut std::ffi::c_void;
+                    if let Some(src_buf) = ID3D12Resource::from_raw_borrowed(&src_raw)
+                        && let Some((dst_buf, dst_at)) = crate::indirect::expand_corner_mesh_draw(
+                            list,
+                            (src_buf, d.src_at),
+                            None,
+                            12,
+                            1,
+                            corner_vpg,
+                        )
+                    {
+                        did_compute = true;
+                        if let Some(pso) = orig_pso {
+                            list.list.SetPipelineState(pso);
+                        }
+                        #[cfg(not(feature = "diagnostics"))]
+                        list.note_program(|| {
+                            format!("{} corner_vpg={corner_vpg} idx={idx}/{n}", self.program_text("mdei_solo"))
+                        });
+                        list.list.ExecuteIndirect(sig, 1, &dst_buf, dst_at, None, 0);
+                    }
+                }
+                if did_compute {
+                    self.host_pipeline = if orig_pso.is_some() {
+                        self.mdei_run.pso_raw
+                    } else {
+                        0
+                    };
+                    self.host_roots[1] = 0;
+                    self.sent.begin(true);
+                }
             } else if let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw) {
                 let tiny_dispatch = infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2;
                 let tiny_mesh = infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10;
@@ -27741,8 +28022,10 @@ impl State {
         allow_defer_prepass: bool,
     ) -> MdeiEmitOutcome {
         let n = self.mdei_run.draws.len();
+        let corner_vpg = self.mdei_run.corner_verts_per_group;
         let inline_gather = !direct && self.mdei_run.inline_gather;
         let pass_hoist = !direct && !inline_gather && self.mdei_run.pass_hoist;
+        debug_assert!(corner_vpg == 0 || (inline_gather && !direct && !pass_hoist));
         let root_raw_ptr = self.mdei_run.root_raw as *mut std::ffi::c_void;
         // SAFETY: `p.root` stays alive for all in-flight lists via `host::retire`.
         let Some(root_sig) = (unsafe { ID3D12RootSignature::from_raw_borrowed(&root_raw_ptr) }) else {
@@ -28034,7 +28317,21 @@ impl State {
                 return MdeiEmitOutcome::Failed;
             };
             let is_compute_queue = list.alloc_kind() == crate::allocators::COMPUTE;
-            if let Some(chained) = chained_clamp
+            if corner_vpg != 0 {
+                if !crate::indirect::record_corner_mdei_gather_inline(
+                    &list.list,
+                    &list.list7,
+                    is_compute_queue,
+                    &self.mdei_run.buf_raws,
+                    dst_buf,
+                    upload_gpu,
+                    &self.mdei_run.inline_src_groups,
+                    corner_vpg,
+                ) {
+                    return MdeiEmitOutcome::Failed;
+                }
+                crate::indirect::note_corner_mdei_batch(n as u64);
+            } else if let Some(chained) = chained_clamp
                 && mdei_chained_clamp_enabled()
                 && !self.mdei_run.buf_raws.is_empty()
                 && let Some(src_raw) = self.mdei_run.buf_raws.first().copied()
@@ -29536,6 +29833,86 @@ const fn pass_hoist_epoch_allows(
     pass_has_drawn: bool,
 ) -> bool {
     !pass_has_drawn && (pass_boundary_epoch == u64::MAX || cur_indirect_epoch == pass_boundary_epoch)
+}
+
+/// Eligibility predicate for batched `CornerVs` arg-expand MDEI (`LARP_CORNER_MDEI`),
+/// matching all existing MDEI safety guards plus `stride >= 12` (4B-aligned),
+/// `verts_per_group != 0`, and `!any_uav_writes && !any_stores`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+const fn corner_mdei_eligible(
+    corner_mdei_on: bool,
+    corner_opt_on: bool,
+    mdei_on: bool,
+    max: u32,
+    has_count: bool,
+    stride: u32,
+    offset: u64,
+    args_left_bytes: u64,
+    vertices_per_group: u32,
+    any_uav_writes: bool,
+    any_stores: bool,
+    has_quad_mask: bool,
+    has_upload_blocks: bool,
+    diag_capture: bool,
+    fsr_reactive: bool,
+) -> bool {
+    corner_mdei_on
+        && corner_opt_on
+        && mdei_on
+        && max == 1
+        && !has_count
+        && stride >= 12
+        && stride.is_multiple_of(4)
+        && offset.is_multiple_of(4)
+        && args_left_bytes >= 12
+        && offset.saturating_add(stride as u64) <= u32::MAX as u64
+        && vertices_per_group != 0
+        && !any_uav_writes
+        && !any_stores
+        && !has_quad_mask
+        && !has_upload_blocks
+        && !diag_capture
+        && !fsr_reactive
+}
+
+/// State compatibility predicate for appending an indirect draw onto the active MDEI run.
+/// Separates `CornerVs` runs from non-corner `DRAW` runs, breaks on `vertices_per_group`,
+/// `indirect_epoch`, PSO/root/list/part/kind/stride changes, and bounds distinct `CornerVs`
+/// source buffers to `MDEI_MAX_INLINE_SRCS`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+const fn corner_mdei_can_append_state(
+    run_list_id: u64,
+    cur_list_id: u64,
+    run_part: u64,
+    cur_part: u64,
+    run_indirect_epoch: u64,
+    cur_indirect_epoch: u64,
+    run_kind: u32,
+    cur_kind: u32,
+    run_stride: u32,
+    cur_stride: u32,
+    run_pso_raw: usize,
+    cur_pso_raw: usize,
+    run_root_raw: usize,
+    cur_root_raw: usize,
+    run_corner_vpg: u32,
+    cur_corner_vpg: u32,
+    distinct_srcs: usize,
+    src_already_interned: bool,
+) -> bool {
+    run_list_id == cur_list_id
+        && run_part == cur_part
+        && run_indirect_epoch == cur_indirect_epoch
+        && run_kind == cur_kind
+        && run_stride == cur_stride
+        && run_pso_raw == cur_pso_raw
+        && run_root_raw == cur_root_raw
+        && run_corner_vpg == cur_corner_vpg
+        && (cur_corner_vpg == 0
+            || distinct_srcs < crate::indirect::MDEI_MAX_INLINE_SRCS
+            || src_already_interned)
 }
 
 /// Stages an indirect MDEI run's contiguous per-source slices into a render-pass
@@ -36125,6 +36502,94 @@ mod r2_integration_tests {
         assert_ne!(base, super::CornerIndirectKey { count: None, ..base });
         assert_ne!(base, super::CornerIndirectKey { count: Some(0x2004), ..base });
         assert_ne!(base, super::CornerIndirectKey { vertices_per_group: 192, ..base });
+    }
+
+    #[test]
+    fn corner_mdei_eligibility_enforces_all_guards() {
+        let ok = |corner_mdei_on,
+                  corner_opt_on,
+                  mdei_on,
+                  max,
+                  has_count,
+                  stride,
+                  offset,
+                  left,
+                  vpg,
+                  uav,
+                  stores,
+                  quad,
+                  upload,
+                  diag,
+                  fsr| {
+            super::corner_mdei_eligible(
+                corner_mdei_on,
+                corner_opt_on,
+                mdei_on,
+                max,
+                has_count,
+                stride,
+                offset,
+                left,
+                vpg,
+                uav,
+                stores,
+                quad,
+                upload,
+                diag,
+                fsr,
+            )
+        };
+        assert!(ok(true, true, true, 1, false, 12, 0x100, 12, 384, false, false, false, false, false, false));
+        assert!(ok(true, true, true, 1, false, 16, 0x104, 16, 192, false, false, false, false, false, false));
+        // Kill-switches (LARP_CORNER_MDEI=0, LARP_CORNER_INDIRECT_OPT=0, LARP_MDEI=0).
+        assert!(!ok(false, true, true, 1, false, 12, 0x100, 12, 384, false, false, false, false, false, false));
+        assert!(!ok(true, false, true, 1, false, 12, 0x100, 12, 384, false, false, false, false, false, false));
+        assert!(!ok(true, true, false, 1, false, 12, 0x100, 12, 384, false, false, false, false, false, false));
+        // Indirect layout & count guards.
+        assert!(!ok(true, true, true, 2, false, 12, 0x100, 24, 384, false, false, false, false, false, false));
+        assert!(!ok(true, true, true, 1, true, 12, 0x100, 12, 384, false, false, false, false, false, false));
+        assert!(!ok(true, true, true, 1, false, 8, 0x100, 12, 384, false, false, false, false, false, false));
+        assert!(!ok(true, true, true, 1, false, 14, 0x100, 14, 384, false, false, false, false, false, false));
+        assert!(!ok(true, true, true, 1, false, 12, 0x102, 12, 384, false, false, false, false, false, false));
+        assert!(!ok(true, true, true, 1, false, 12, 0x100, 8, 384, false, false, false, false, false, false));
+        assert!(!ok(true, true, true, 1, false, 12, u64::from(u32::MAX) - 8, 12, 384, false, false, false, false, false, false));
+        assert!(!ok(true, true, true, 1, false, 12, 0x100, 12, 0, false, false, false, false, false, false));
+        // UAV/store/MDEI hazard guards.
+        assert!(!ok(true, true, true, 1, false, 12, 0x100, 12, 384, true, false, false, false, false, false));
+        assert!(!ok(true, true, true, 1, false, 12, 0x100, 12, 384, false, true, false, false, false, false));
+        assert!(!ok(true, true, true, 1, false, 12, 0x100, 12, 384, false, false, true, false, false, false));
+        assert!(!ok(true, true, true, 1, false, 12, 0x100, 12, 384, false, false, false, true, false, false));
+        assert!(!ok(true, true, true, 1, false, 12, 0x100, 12, 384, false, false, false, false, true, false));
+        assert!(!ok(true, true, true, 1, false, 12, 0x100, 12, 384, false, false, false, false, false, true));
+    }
+
+    #[test]
+    fn corner_mdei_append_breaks_on_state_epoch_vpg_and_src_cap() {
+        let cap = crate::indirect::MDEI_MAX_INLINE_SRCS;
+        let check = |list_id, part, epoch, kind, stride, pso, root, run_vpg, cur_vpg, srcs, interned| {
+            super::corner_mdei_can_append_state(
+                10, list_id, 0, part, 5, epoch, 0, kind, 16, stride, 0xAAA, pso, 0xBBB, root,
+                run_vpg, cur_vpg, srcs, interned,
+            )
+        };
+        assert!(check(10, 0, 5, 0, 16, 0xAAA, 0xBBB, 384, 384, 1, false));
+        // Break conditions: list, part, indirect_epoch, kind, stride, PSO, root, vpg.
+        assert!(!check(11, 0, 5, 0, 16, 0xAAA, 0xBBB, 384, 384, 1, false));
+        assert!(!check(10, 1, 5, 0, 16, 0xAAA, 0xBBB, 384, 384, 1, false));
+        assert!(!check(10, 0, 6, 0, 16, 0xAAA, 0xBBB, 384, 384, 1, false));
+        assert!(!check(10, 0, 5, 1, 16, 0xAAA, 0xBBB, 384, 384, 1, false));
+        assert!(!check(10, 0, 5, 0, 20, 0xAAA, 0xBBB, 384, 384, 1, false));
+        assert!(!check(10, 0, 5, 0, 16, 0xCCC, 0xBBB, 384, 384, 1, false));
+        assert!(!check(10, 0, 5, 0, 16, 0xAAA, 0xDDD, 384, 384, 1, false));
+        assert!(!check(10, 0, 5, 0, 16, 0xAAA, 0xBBB, 384, 192, 1, false));
+        assert!(!check(10, 0, 5, 0, 16, 0xAAA, 0xBBB, 0, 384, 1, false));
+        assert!(!check(10, 0, 5, 0, 16, 0xAAA, 0xBBB, 384, 0, 1, false));
+        // Distinct source cap for CornerVs inline gather.
+        assert!(check(10, 0, 5, 0, 16, 0xAAA, 0xBBB, 384, 384, cap - 1, false));
+        assert!(check(10, 0, 5, 0, 16, 0xAAA, 0xBBB, 384, 384, cap, true));
+        assert!(!check(10, 0, 5, 0, 16, 0xAAA, 0xBBB, 384, 384, cap, false));
+        // Non-corner runs keep existing behavior unaffected by inline source cap.
+        assert!(check(10, 0, 5, 0, 16, 0xAAA, 0xBBB, 0, 0, cap, false));
     }
 
     #[test]
