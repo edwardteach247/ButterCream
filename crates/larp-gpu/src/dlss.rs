@@ -205,6 +205,37 @@ pub fn external_requested() -> bool {
     wanted() && NOT_USED.get().is_none() && asked_upscaler() != OWN
 }
 
+/// Whether the player's choice leaves upscaling to DLSS / DLSS-RR where available.
+pub(crate) fn dlss_chosen() -> bool {
+    wanted() && matches!(ASKED_UPSCALER.load(Relaxed), DEFAULT | DLSS | DLSS_RR)
+}
+
+/// The size the title renders at, as its last upscaler dispatch named it (packed; 0: none yet).
+static RENDER: AtomicU64 = AtomicU64::new(0);
+
+fn note_render(size: [u32; 2]) {
+    if size.contains(&0) {
+        return;
+    }
+    let packed = u64::from(size[0]) << 32 | u64::from(size[1]);
+    let before = RENDER.swap(packed, Relaxed);
+    if before != 0 && before != packed {
+        crate::rrraw::clear();
+    }
+}
+
+/// Live render resolution for raw reflections (`crate::rrraw`).
+pub(crate) fn raw_render() -> Option<[u32; 2]> {
+    let packed = RENDER.load(Relaxed);
+    (packed != 0).then(|| [(packed >> 32) as u32, packed as u32])
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn raw_render_for_test([width, height]: [u32; 2]) {
+    RENDER.store(u64::from(width) << 32 | u64::from(height), Relaxed);
+}
+
 /// NVIDIA driver version in hundredths (`580.00 = 58000`, `01-vodka 07f9db8`), reusing `Host::nvidia_driver_version`.
 pub(crate) fn driver_version() -> Option<u32> {
     crate::host::host().and_then(|h| h.nvidia_driver_version())
@@ -361,6 +392,14 @@ pub(crate) fn effective_scale() -> f32 {
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
+    // Raw reflections come unfiltered for this whole run: only DLSS Ray Reconstruction cleans them.
+    if crate::rrraw::running() && which.is_some_and(|w| !matches!(w, DLSS | DLSS_RR)) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!("raw reflections are on: another upscaler can be chosen once they are not");
+        });
+        return;
+    }
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | DLSS_RR | XESS)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
@@ -425,8 +464,17 @@ pub fn status() -> String {
             said.push(larp_core::i18n::text(key).to_owned());
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
+            DLSS if crate::rrraw::running() => {
+                said.push(format!(
+                    "{} Raw reflections keep it on while they run.",
+                    larp_core::i18n::text("status.dlss_answers")
+                ));
+            }
             DLSS => said.push(larp_core::i18n::text("status.dlss_answers").to_owned()),
             DLSS_RR => match *RR_FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()) {
+                None if crate::rrraw::running() => said.push(
+                    "DLSS Ray Reconstruction answers. Raw reflections keep it on while they run.".to_owned(),
+                ),
                 None => said.push("DLSS Ray Reconstruction answers.".to_owned()),
                 Some(why) => said.push(format!("DLSS Super Resolution answers in Ray Reconstruction's place: {why}.")),
             },
@@ -471,9 +519,12 @@ fn should_raise_reset_request(request: usize, taken: u64, asked: u64, phases_rea
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
+    let phases_ready = crate::pipeline::render_phases_ready();
+    let can_ask = phases_ready && request != 0 && taken != NOT_TAKEN;
+    let end_raw = crate::rrraw::state::frame_begins(can_ask);
     let scale_waits = own_scale_waits(upscaler_of(taken), OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed));
-    if should_raise_reset_request(request, taken, asked_for(), crate::pipeline::render_phases_ready())
-        || (crate::pipeline::render_phases_ready() && request != 0 && taken != NOT_TAKEN && scale_waits)
+    if should_raise_reset_request(request, taken, asked_for(), phases_ready)
+        || (can_ask && (end_raw || scale_waits))
     {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
@@ -546,6 +597,7 @@ pub fn external_active() -> bool {
 pub fn resetting() {
     crate::mips::frame_reset();
     crate::slotfree::frame_reset();
+    crate::rrraw::frame_reset();
     let asked = asked_for();
     if matches!(upscaler_of(asked), DLSS | DLSS_RR) {
         crate::rr::reset_guides(None);
@@ -2404,7 +2456,11 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    let owned_ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
+    if owned_ctx.fsr.is_none() && owned_ctx.xess.is_none() {
+        crate::rrraw::clear();
+    }
+    drop(owned_ctx);
     reset_guard_forget();
     mask_combine::clear();
     sanitize::clear();
@@ -3050,6 +3106,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return crate::xess::dispatch(xess, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    note_render(render);
     if !sizes_usable(render, upscale) {
         SKIPPED.fetch_add(1, Relaxed);
         refuse_sizes("DLSS", render, upscale);
@@ -3347,6 +3404,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         let Some(feature) = feature else {
             if rr && !settling {
+                crate::rr::creation_failed();
                 rr_broke(if create_oom {
                     "out of GPU memory (0xBAD0000D)"
                 } else {
@@ -3385,6 +3443,37 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let hit = match &rr_inputs {
             Some((guides, _)) if crate::rrspec::on() => crate::rrspec::record(list, guides.size, render),
             _ => None,
+        };
+        // Raw reflections (`LARP_RR_RAW`, default ON only when NVIDIA DLSS + RR is active):
+        // complete no-op when non-RR or `rrraw` boot mode is inactive.
+        let rr_raw_active = rr && crate::rrraw::state::boot_mode();
+        let raw_eval = rr_raw_active.then(|| crate::rrraw::begin_eval(true));
+        let raw_frame = rr_raw_active.then(crate::rrraw::state::boot_frame).flatten();
+        let raw_evaluate_id = raw_frame.map_or(0, |_| crate::rrraw::state::evaluate_id());
+        let mut raw_hit_failure = None;
+        let raw_hit = if let (Some(frame), Some(outputs), Some((_, cam_mats))) = (raw_frame, &guides, &rr_inputs) {
+            let live_render = raw_render().unwrap_or(render);
+            let hit_res = hit.as_ref().map(|h| &h.texture);
+            match raw_guides_for_dlss(
+                list,
+                frame,
+                raw_evaluate_id,
+                outputs,
+                title_depth,
+                hit_res,
+                live_render,
+                raw_jitter,
+                cam_mats[1],
+            ) {
+                Ok(res) => Some(res),
+                Err(why) => {
+                    crate::rrraw::state::log_refused(why);
+                    raw_hit_failure = Some(why);
+                    None
+                }
+            }
+        } else {
+            None
         };
         // Opt-in DLSS §3.15 reactive/transparency mask combiner (`LARP_DLSS_MASK_COMBINE=1`,
         // default OFF) or legacy single-input reactive mask (`LARP_DLSS_REACTIVE_MASK`).
@@ -3525,8 +3614,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_resource(c"DLSS.Input.DiffuseAlbedo", outputs.albedo.as_raw());
                 map.set_resource(c"DLSS.Input.SpecularAlbedo", outputs.specular.as_raw());
                 map.set_resource(c"GBuffer.Normals", outputs.normal_roughness.as_raw());
-                if crate::rrspec::on() {
-                    let hit_ptr = hit.as_ref().map_or(std::ptr::null_mut(), |h| h.texture.as_raw());
+                if crate::rrspec::on() || raw_hit.is_some() {
+                    let hit_ptr = raw_hit
+                        .as_ref()
+                        .or_else(|| hit.as_ref().map(|h| &h.texture))
+                        .map_or(std::ptr::null_mut(), Interface::as_raw);
                     map.set_resource(c"DLSSD.SpecularHitDistance", hit_ptr);
                 }
                 let mut kept = feature.camera.lock().unwrap_or_else(|e| e.into_inner());
@@ -3580,8 +3672,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
+        let eval_ok = classify_ngx_result(result).is_none();
+        if raw_eval.is_some() {
+            let _ = crate::rrraw::evaluated(Some(rr && eval_ok));
+        }
         match classify_ngx_result(result) {
             None => {
+                if let Some(frame) = raw_frame {
+                    crate::rrraw::state::boot_evaluated(
+                        frame,
+                        upscale,
+                        crate::rrraw::state::Picture::cleaned(
+                            raw_evaluate_id,
+                            raw_hit.is_some(),
+                            raw_hit_failure,
+                        ),
+                    );
+                }
                 if guides.is_some() {
                     ctx.hold.lock().unwrap_or_else(|e| e.into_inner()).evaluated();
                 }
@@ -3662,6 +3769,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 drop(released);
                 drop(kept_old);
                 if rr {
+                    crate::rr::eval_failed("out of GPU memory (0xBAD0000D)");
                     rr_broke("out of GPU memory (0xBAD0000D)");
                 }
                 if fallback_bilinear(list, color, render, out, upscale) {
@@ -3672,6 +3780,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             Some(NgxErrorAction::StandardFailure) => {
                 reset_guard_forget();
                 if rr {
+                    crate::rr::eval_failed("an evaluation failed");
                     rr_broke("an evaluation failed");
                 } else {
                     once_failed("evaluating", result);
@@ -3782,6 +3891,44 @@ fn rr_guides(
         return Err("a G-buffer target has no host copy");
     };
     crate::rrdecode::record(list, [albedo, normals, specular], guides.albedo_srgb, render)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raw_guides_for_dlss(
+    list: &crate::host::HostList,
+    frame: crate::rrraw::state::BootFrame,
+    evaluate: u64,
+    outputs: &crate::rrdecode::Outputs,
+    title_depth: This,
+    hit_target: Option<&ID3D12Resource>,
+    render: [u32; 2],
+    jitter: [f32; 2],
+    projection: [[f32; 4]; 4],
+) -> Result<ID3D12Resource, &'static str> {
+    use crate::rrraw;
+    if !rrraw::state::reads() {
+        return Err("the reflections' textures share memory");
+    }
+    let depth = crate::resource::host_resource(title_depth)
+        .ok_or("the raw evaluate has no scene depth")?;
+    let hit = hit_target.ok_or("no hit distance guide")?;
+    let camera = rrraw::boot_trace_camera(frame, depth, render, jitter)
+        .or_else(|| {
+            crate::dlssfg::camera_now()
+                .and_then(|c| rrraw::hit::Camera::from_world(c.matrix, projection))
+        })
+        .ok_or("no camera for the raw reflections")?;
+    let trace = rrraw::boot_hit_trace(frame, depth, render, camera)?;
+    let targets = rrraw::guides::Targets {
+        specular: &outputs.specular,
+        normals: &outputs.normal_roughness,
+        hit,
+    };
+    let key = rrraw::guides::surfaces::capture_key().filter(|_| frame.token.knobs.guides);
+    crate::barriers::flush_open_guest_splits(list);
+    rrraw::record_surface_chain(list, &trace, depth, &outputs.albedo, targets, jitter, frame.token, evaluate, key)?;
+    list.keep(hit);
+    Ok(hit.clone())
 }
 
 // SAFETY: two integers that name NGX objects; they are used under `LOCK`.

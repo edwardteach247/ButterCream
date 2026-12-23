@@ -27,6 +27,20 @@ use crate::resource::PAGEABLE_IIDS;
 
 pub(crate) mod indirect_drops;
 
+/// Recording call sequence stamped when deferred translation executes (`rrraw::guides::surfaces::Place`).
+#[allow(dead_code)]
+pub(crate) type Called = std::sync::Arc<std::sync::atomic::AtomicU64>;
+
+thread_local! {
+    static TRANSLATING: std::cell::RefCell<Option<Called>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Active deferred-recording call token on this thread, if any (`rrraw::guides::surfaces::Place::of`).
+#[allow(dead_code)]
+pub(crate) fn translating() -> Option<Called> {
+    TRANSLATING.with_borrow(Clone::clone)
+}
+
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
         0x6102dee4,
@@ -5229,7 +5243,22 @@ pub(crate) fn copy_texture_region_on(
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            if crate::hairtables::note_copy_texture_region(dst.kind == FOOTPRINT, dst.resource as usize) {
+                // Snapshot hair-color LUT uploads at recording before the title can reuse
+                // source rows for the next frame (#4932).
+                let src_readable = crate::pieces::readable(
+                    data as u64,
+                    bytes,
+                    crate::pieces::Reader::Fill,
+                ) as *const u8;
+                // SAFETY: `staging` is a live mapped upload buffer sized for `bytes`.
+                let dst_slice = unsafe { std::slice::from_raw_parts_mut(staging, bytes as usize) };
+                if !crate::host::read_into(src_readable, dst_slice) {
+                    list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+                }
+            } else {
+                list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            }
             (buffer, 0)
         };
         from.resource = buffer.as_raw().cast_const().cast();

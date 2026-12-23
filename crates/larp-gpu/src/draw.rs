@@ -1128,6 +1128,8 @@ impl PartialEq<[usize; 2]> for HeapPair {
     }
 }
 
+type RawBinding = (crate::rrraw::state::Token, Option<crate::rrraw::state::BootFrame>);
+
 #[derive(Default)]
 pub(crate) struct State {
     hud_radar_group: u8,
@@ -1240,6 +1242,8 @@ pub(crate) struct State {
     /// ([`State::note_views`]).
     #[cfg(feature = "diagnostics")]
     views: Views,
+    /// The raw reflection frame the bound compute dispatch runs under (`crate::rrraw`).
+    raw_binding: Option<Box<RawBinding>>,
     /// What the host list has: pipeline, dynamic depth bias, root signature, heaps.
     host_pipeline: usize,
     /// Single-entry cache of `(title_pipeline, Some(&'static HostPipeline))` avoiding
@@ -10484,6 +10488,7 @@ impl State {
             quad_unused,
             #[cfg(feature = "diagnostics")]
             views,
+            raw_binding,
             host_pipeline,
             resolved_pipeline,
             pipeline_mru,
@@ -10645,6 +10650,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         views.reuse();
+        *raw_binding = None;
         *host_pipeline = 0;
         *resolved_pipeline = (0, None);
         *pipeline_mru = [(0, None); 4];
@@ -13295,7 +13301,12 @@ impl State {
         } else {
             None
         };
-        let active_pso = variant.map_or(&p.pso, |v| &v.pso);
+        let raw_token = if compute && crate::rrraw::armed() {
+            self.raw_bind_token(p)
+        } else {
+            crate::rrraw::state::Token::STOCK
+        };
+        let active_pso = variant.map_or_else(|| p.bound_pso(raw_token), |v| &v.pso);
         let pso_raw = active_pso.as_raw() as usize;
         let root = p.root.as_raw() as usize;
         let bind_idx = usize::from(compute);
@@ -13729,6 +13740,8 @@ impl State {
             crate::host::frame_compiler::pod_record_pso(list.id(), pod_queue_id(list), active_pso);
             if let Some(v) = variant {
                 list.keep(&v.pso);
+            } else if !std::ptr::eq(active_pso, &p.pso) {
+                list.keep(active_pso);
             }
             self.host_pipeline = pso_raw;
             list.used_pipeline(p.name_id);
@@ -15596,6 +15609,7 @@ impl State {
         };
         self.sent.sync_cbvs(list, true);
         self.observe_rr_dispatch(p);
+        self.note_hair_tables_if_resolve(p);
         if rr_guard.0.is_some() {
             self.snapshot_rr_resolve(list, &mut rr_guard);
         }
@@ -15783,6 +15797,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         self.note_dispatched();
+        if crate::rrraw::armed() {
+            self.raw_dispatched(list, p);
+        } else if crate::rrraw::state::watching() {
+            Self::raw_watched(list, p);
+        }
         if !crate::rt::active() {
             if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) {
                 if role == crate::ambient::Role::LightRecords {
@@ -17403,6 +17422,170 @@ impl State {
                 });
             let rays = self.resolve_table_resource(true, 1, crate::rr::sources::TRACE_RAYS / 4);
             crate::rr::sources::trace_path(path, hit, rays);
+        }
+    }
+
+    /// Captures the two hair colour LUT textures bound by `CS_ResolveToGBufferTiled_0..7` (#4932).
+    #[inline]
+    fn note_hair_tables_if_resolve(&self, p: &HostPipeline) {
+        if let Some(stage) = p.stages.first()
+            && crate::hairtables::resolves(&stage.shader.hash)
+            && let Some(&Root::Table(first)) = self.roots_ref(true).first()
+        {
+            crate::hairtables::note_with(|| {
+                crate::hairtables::VIEWS_AT.map(|at| {
+                    let handle = first.checked_add(at)?;
+                    self.heap_of(handle)?;
+                    crate::descriptor::view(handle)
+                })
+            });
+        }
+    }
+
+    /// After an indirect dispatch of a water ray prepass: forwards its surface & depth to `rr::water`.
+    fn keep_rr_water(&mut self, list: &HostList, p: &HostPipeline) {
+        if let Some(stage) = p.stages.first()
+            && matches!(stage.shader.hash.as_str(), "049459e0c78e0d50" | "11276d0c8bbe180a")
+            && crate::rr::wants_water()
+            && let Some(bound) = self.rr_water_bound()
+            && crate::rr::water::keep(list, bound, crate::queue::presented() + 1)
+        {
+            self.after_foreign(list);
+        }
+    }
+
+    /// Reads the water surface (dword 72) and depth (dword 24) SRVs from compute table 1.
+    fn rr_water_bound(&self) -> Option<crate::rr::water::Bound> {
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(1) else {
+            return None;
+        };
+        let read = |offset: u64| match crate::descriptor::view(table.checked_add(offset.checked_mul(4)?)?)? {
+            View::Shader(r, None) => Some(r),
+            View::Shader(r, Some(d))
+                if d[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 && d[4] == 0 && d[6] == 0 =>
+            {
+                Some(r)
+            }
+            _ => None,
+        };
+        Some(crate::rr::water::Bound {
+            surface: read(72)?,
+            depth: read(24)?,
+        })
+    }
+
+    #[cold]
+    fn raw_watched(list: &HostList, p: &HostPipeline) {
+        if let Some(program) = p
+            .raw_program()
+            .filter(|&program| crate::rrraw::state::watched(program))
+        {
+            crate::rrraw::state::filter_ran(list, program);
+        }
+    }
+
+    fn raw_title_views<'a>(
+        &'a self,
+        compute: bool,
+        p: &'a HostPipeline,
+    ) -> impl Iterator<Item = View> + 'a {
+        p.stages
+            .iter()
+            .flat_map(|stage| &stage.translated().used)
+            .filter(|used| {
+                used.root == RootType::Table
+                    && matches!(used.kind, ResourceType::Srv | ResourceType::Uav)
+            })
+            .filter_map(move |used| {
+                self.raw_title_view(
+                    compute,
+                    usize::from(used.slot),
+                    u64::from(used.table_offset_dwords),
+                )
+            })
+    }
+
+    fn raw_title_view(&self, compute: bool, slot: usize, dwords: u64) -> Option<View> {
+        let &Root::Table(base) = self.roots_ref(compute).get(slot)? else {
+            return None;
+        };
+        let handle = base.checked_add(dwords.checked_mul(4)?)?;
+        self.heap_of(handle)?;
+        let view = crate::descriptor::view(handle)?;
+        Some(crate::descriptor::host::placed_texture(&view).unwrap_or(view))
+    }
+
+    #[cold]
+    fn raw_bind_token(&mut self, p: &HostPipeline) -> crate::rrraw::state::Token {
+        use crate::rrraw::state::{self, Token};
+        let Some(program) = p
+            .raw_program()
+            .filter(|&program| state::role_of(program).is_some())
+        else {
+            self.raw_binding = None;
+            return Token::STOCK;
+        };
+        let boot = state::boot_frame();
+        let token = if state::program_bit(program) == 0 {
+            Token::STOCK
+        } else {
+            boot.map_or_else(
+                || {
+                    crate::rrraw::bind_token(program, &|slot, dwords| {
+                        self.raw_title_view(true, slot, dwords)
+                    })
+                },
+                |frame| frame.token,
+            )
+        };
+        if let Some(raw) = &p.raw
+            && program == state::CULL
+            && let Some(keep) = state::keep_asked()
+        {
+            let bytes = p.stages[0].shader.container();
+            raw.make(&p.stages[0], &p.root, &bytes, keep);
+        }
+        self.raw_binding = Some(Box::new((token, boot)));
+        token
+    }
+
+    #[cold]
+    fn raw_dispatched(&mut self, list: &HostList, p: &HostPipeline) {
+        let (Some(program), Some(binding)) = (p.raw_program(), self.raw_binding.take()) else {
+            return;
+        };
+        let (token, boot) = *binding;
+        if crate::rrraw::state::program_bit(program) != 0 {
+            p.raw_executed(list, program, token, boot, self.host_pipeline);
+        }
+        let foreign = crate::rrraw::behind_program(self.raw_title_views(true, p), || {
+            crate::rrraw::dispatched(
+                list,
+                program,
+                &|slot, dwords| self.raw_title_view(true, slot, dwords),
+                boot,
+            )
+        });
+        if foreign {
+            self.after_foreign(list);
+        }
+    }
+
+    #[cold]
+    fn raw_trace_drawn(&self, list: &HostList) {
+        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if crate::rrraw::trace_stages(p.raw_programs()) {
+            let viewport = self
+                .viewports
+                .first()
+                .map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height]);
+            crate::rrraw::behind_program(self.raw_title_views(false, p), || {
+                crate::rrraw::trace_drawn(list, viewport, &|slot, dwords| {
+                    self.raw_title_view(false, slot, dwords)
+                });
+            });
         }
     }
 
@@ -22973,6 +23156,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             self.note_drawn();
+            if crate::rrraw::armed() && count == 3 && instances == 1 {
+                self.raw_trace_drawn(list);
+            }
             self.after_composite(list);
         }
         self.queried(list, ran);
@@ -23928,6 +24114,9 @@ impl State {
         if kind == DISPATCH && !crate::rt::active() && self.rt_off_fog_skip(p) {
             return IndirectOutcome::Dropped;
         }
+        if kind == DISPATCH {
+            self.note_hair_tables_if_resolve(p);
+        }
         // Full-res stochastic reflection spatial filters (`+64`) & water temporal
         // resolve (`-64`) indirect dispatch record alignment (`GimzzyLarp` Nerr 5.1/5.2),
         // validated against the argument resource bounds (`W9C-6` / `50-larp-nerr 32382ef`).
@@ -24771,6 +24960,41 @@ impl State {
                     }
                     self.v2_bind.invalidate_topology();
                 }
+                // Optional raw-reflections indirect count gate (`crate::rrraw::indirect::gate`).
+                // Drops borrowed resource refs before rebinding when `gate` ran its own compute PSO.
+                let raw_gate = if kind == DISPATCH
+                    && (crate::rrraw::armed() || crate::rrraw::state::watching())
+                    && let Some(program) = p.raw_program()
+                {
+                    // SAFETY: `bounded_raw` and `counter_raw` remain alive through this call.
+                    unsafe {
+                        ID3D12Resource::from_raw_borrowed(&bounded_raw).and_then(|bounded| {
+                            let counter_res = counter_raw
+                                .as_ref()
+                                .and_then(|(raw, _)| ID3D12Resource::from_raw_borrowed(raw));
+                            crate::rrraw::indirect::gate(
+                                list,
+                                program,
+                                &crate::rrraw::indirect::Asked {
+                                    args: (bounded, at),
+                                    stride,
+                                    records: max,
+                                    count: counter_res
+                                        .map(|b| (b, counter_raw.map_or(0, |(_, off)| off))),
+                                },
+                            )
+                        })
+                    }
+                } else {
+                    None
+                };
+                if matches!(raw_gate, Some(Ok(_))) {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                    if !self.bind(list, p, true) {
+                        return IndirectOutcome::Dropped;
+                    }
+                }
                 // SAFETY: open list with held/immortal `bounded_raw`, `signature_raw`, `counter_raw`.
                 let ok = unsafe {
                     match (
@@ -24781,15 +25005,24 @@ impl State {
                             let counter_res = counter_raw
                                 .as_ref()
                                 .and_then(|(raw, _)| ID3D12Resource::from_raw_borrowed(raw));
+                            let (exec_cnt, exec_cnt_off) = match &raw_gate {
+                                Some(Ok(gate)) => {
+                                    let (buf, off) = gate.count();
+                                    (Some(buf), off)
+                                }
+                                _ => (counter_res, counter_raw.map_or(0, |(_, off)| off)),
+                            };
                             list.list.ExecuteIndirect(
                                 signature,
                                 max,
                                 bounded,
                                 at,
-                                counter_res,
-                                counter_raw.map_or(0, |(_, off)| off),
+                                exec_cnt,
+                                exec_cnt_off,
                             );
-                            if !(kind != DISPATCH && matches!(p.mesh_exec, crate::legacy::MeshExec::CornerVs { .. })) {
+                            if raw_gate.is_none()
+                                && !(kind != DISPATCH && matches!(p.mesh_exec, crate::legacy::MeshExec::CornerVs { .. }))
+                            {
                                 crate::host::frame_compiler::pod_record_execute_indirect(
                                     list.id(),
                                     pod_queue_id(list),
@@ -24797,7 +25030,7 @@ impl State {
                                     max,
                                     bounded,
                                     at,
-                                    counter_res.map(|b| (b, counter_raw.map_or(0, |(_, off)| off))),
+                                    exec_cnt.map(|b| (b, exec_cnt_off)),
                                 );
                             }
                             true
@@ -24805,6 +25038,23 @@ impl State {
                         _ => false,
                     }
                 };
+                if ok && kind == DISPATCH {
+                    if crate::rrraw::armed() {
+                        match raw_gate {
+                            Some(Ok(gate)) => gate.run(list, || self.raw_dispatched(list, p)),
+                            Some(Err(why)) => {
+                                if let Some((_, Some(frame))) = self.raw_binding.take().map(|b| *b) {
+                                    crate::rrraw::state::boot_refused(list, frame, why);
+                                }
+                            }
+                            None => self.raw_binding = None,
+                        }
+                    } else if crate::rrraw::state::watching()
+                        && let Some(Ok(gate)) = raw_gate
+                    {
+                        gate.run(list, || Self::raw_watched(list, p));
+                    }
+                }
                 if !ok {
                     return IndirectOutcome::Dropped;
                 }
@@ -24855,6 +25105,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             self.note_dispatched();
+            self.keep_rr_water(list, p);
             if !crate::rt::active() && p.rt_off_post_dispatch {
                 self.maybe_run_ambient_cold(list, p);
             }
@@ -29791,6 +30042,7 @@ fn readable_texture_side(
                     const SHADER_READ: u32 = 0x40 | 0x80;
                     list.uses(this, copy, SHADER_READ);
                 }
+                copy.note_drawn();
                 const RT_DS_UAV: u32 = 0x1 | 0x2 | 0x8;
                 if !alias
                     && !cast
@@ -30113,6 +30365,7 @@ fn readable_staged(
                 }
                 const SHADER_READ: u32 = 0x40 | 0x80;
                 list.uses(resource as This, copy, SHADER_READ);
+                copy.note_drawn();
                 if !placed || no_write_or_rest {
                     if no_write_or_rest {
                         readable_cache.insert_texture(list_id, tex_writes, ptr);

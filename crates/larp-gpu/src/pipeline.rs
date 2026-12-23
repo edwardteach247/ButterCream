@@ -131,6 +131,12 @@ impl Shader {
         self.container.resident_len()
     }
 
+    /// Loads this shader's console container bytes (`rr_raw` sibling translation).
+    #[inline]
+    pub(crate) fn container(&self) -> crate::memman::Code<'_> {
+        self.container.get(crate::memman::Kind::Container)
+    }
+
     /// Opt-in `LARP_MEM`: exposes spillable container and DXIL slots to the RAM manager.
     pub(crate) fn mem_parts(&self) -> [Option<(crate::memman::Kind, &crate::memman::Slot)>; 3] {
         use crate::memman::Kind;

@@ -223,7 +223,33 @@ pub fn requested_backend() -> Backend {
 }
 
 pub fn asked() -> bool {
+    // Nothing else cleans the title's reflections in a run with raw reflections.
+    crate::rrraw::running() || own_choice()
+}
+
+/// The player's choice, independent of whether raw reflections hold RR active.
+pub(crate) fn own_choice() -> bool {
     requested_backend() != Backend::Off
+}
+
+pub(crate) fn given_up() -> bool {
+    GIVEN_UP.load(Relaxed)
+}
+
+/// Whether the guides should capture the title's water prepass ([`water`]).
+/// Raw reflections inject their own water distance from the same programs.
+pub(crate) fn wants_water() -> bool {
+    ready() && water::enabled() && !crate::rrraw::state::boot_surfaces()
+}
+
+/// Records specular motion vectors into `history` for converted guides that lack them.
+pub(crate) fn record_motion(
+    history: &mut motion::History,
+    list: &HostList,
+    guides: &Guides,
+    input: motion::Inputs<'_>,
+) -> Option<ID3D12Resource> {
+    history.record(list, guides, input)
 }
 
 /// Prepares both RR backends (WrongGPU + AMD FSR Ray Regeneration) once the host device is live.
@@ -704,7 +730,21 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     if keep_frame.is_none() {
         hit::invalidate();
+        crate::rrraw::clear();
     }
+}
+
+/// Releases the picture buffer raw reflections clean ahead of Ray Reconstruction.
+#[allow(dead_code)]
+pub(crate) fn release_raw_picture() {
+    convert::release_targets();
+}
+
+/// Called when NGX refuses to create a Ray Reconstruction feature.
+pub(crate) fn creation_failed() {
+    let _ = fallback("NGX could not create the Ray Reconstruction feature");
+    // A refused request is not made again: nothing would clean unfiltered reflections.
+    crate::rrraw::state::stand_down("Ray Reconstruction could not be made");
 }
 
 /// Minimum local VRAM headroom required to keep cached RR guide targets alive
@@ -744,6 +784,8 @@ pub(crate) fn release_guides() {
 
 pub(crate) fn eval_failed(why: &str) {
     let _ = fallback(why);
+    // The picture was unfiltered: no second try with reflections nothing else cleans.
+    crate::rrraw::state::stand_down("Ray Reconstruction refused a frame");
     if FAILED_IN_A_ROW.fetch_add(1, Relaxed) + 1 >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
         tracing::warn!("Ray Reconstruction: {GIVE_UP_AFTER} consecutive backend refusals; falling back to standard upscaler for this run");
     }
