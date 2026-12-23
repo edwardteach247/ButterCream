@@ -2951,6 +2951,31 @@ impl StageLookupCtx {
         }
     }
 
+    /// Flushes a [`DeferredTlsPut`] into `STAGE_TLS` after strictly re-checking
+    /// `MOVED_TABLE` / `MOVED_PLACED` (`Acquire`) against `self.moved`.
+    #[inline(always)]
+    pub(crate) fn commit_deferred_tls(&self, deferred: DeferredTlsPut) {
+        if self.tls.is_null() {
+            return;
+        }
+        let domain_clean = if StageTlsCache::is_table_key(deferred.words) {
+            MOVED_TABLE.load(Acquire) == self.moved[0]
+        } else {
+            MOVED_PLACED.load(Acquire) == self.moved[1]
+        };
+        if domain_clean {
+            // SAFETY: `self.tls` belongs to the calling thread (`StageLookupCtx` is `!Send`).
+            unsafe {
+                (&mut *self.tls).put_kept_synced(
+                    deferred.words,
+                    deferred.index,
+                    deferred.flags,
+                    deferred.kept,
+                );
+            }
+        }
+    }
+
     #[inline(always)]
     fn tls_get_shared(&self, key: u64) -> Option<*const Kept> {
         if self.tls.is_null() {
@@ -2969,6 +2994,26 @@ impl StageLookupCtx {
     }
 }
 
+/// Flush thread-local Cycle 7 Stage 0 counters every 4,096 calls (zero per-call atomics).
+const TLS_STAT_FLUSH_MASK: u32 = 4096 - 1;
+
+static OPT_PUT_KEPT_SKIP: AtomicU64 = AtomicU64::new(0);
+static OPT_PUT_KEPT_LRU_ONLY: AtomicU64 = AtomicU64::new(0);
+static OPT_PUT_KEPT_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static OPT_KEPT_PREFETCH_HOISTED: AtomicU64 = AtomicU64::new(0);
+static OPT_STAT_LOGS: AtomicU64 = AtomicU64::new(0);
+
+/// Trailing cacheline-isolated TLS accumulators so exact-match `put_kept_synced`
+/// skips never dirty either `sets[idx]` or `StageTlsCache`'s read-mostly header line.
+#[repr(C, align(64))]
+struct TlsOptStats {
+    put_kept_skip: u32,
+    put_kept_lru_only: u32,
+    put_kept_written: u32,
+    put_kept_calls: u32,
+    kept_prefetch_hoisted: u32,
+}
+
 struct StageTlsCache {
     moved: [u64; 3],
     frame_bucket: u64,
@@ -2979,6 +3024,7 @@ struct StageTlsCache {
     heap_slots: u32,
     sets: [TlsSet; STAGE_TLS_SETS],
     shared: [SharedSet; STAGE_TLS_SHARED_SETS],
+    opt_stats: TlsOptStats,
 }
 
 impl StageTlsCache {
@@ -3170,6 +3216,66 @@ impl StageTlsCache {
         self.put_quick_synced(words, index, flags);
     }
 
+    #[inline(always)]
+    fn record_put_kept_flush(&mut self) {
+        let calls = self.opt_stats.put_kept_calls.wrapping_add(1);
+        self.opt_stats.put_kept_calls = calls;
+        if calls & TLS_STAT_FLUSH_MASK == 0 {
+            self.flush_opt_stats();
+        }
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    #[inline(always)]
+    fn note_kept_prefetch_hoisted(&mut self) {
+        let hoisted = self.opt_stats.kept_prefetch_hoisted.wrapping_add(1);
+        self.opt_stats.kept_prefetch_hoisted = hoisted;
+        if hoisted & TLS_STAT_FLUSH_MASK == 0 {
+            self.flush_opt_stats();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_opt_stats(&mut self) {
+        let d_skip = u64::from(std::mem::take(&mut self.opt_stats.put_kept_skip));
+        let d_lru = u64::from(std::mem::take(&mut self.opt_stats.put_kept_lru_only));
+        let d_written = u64::from(std::mem::take(&mut self.opt_stats.put_kept_written));
+        let d_hoisted = u64::from(std::mem::take(&mut self.opt_stats.kept_prefetch_hoisted));
+        self.opt_stats.put_kept_calls = 0;
+        let skip = if d_skip != 0 {
+            OPT_PUT_KEPT_SKIP.fetch_add(d_skip, Relaxed) + d_skip
+        } else {
+            OPT_PUT_KEPT_SKIP.load(Relaxed)
+        };
+        let lru_only = if d_lru != 0 {
+            OPT_PUT_KEPT_LRU_ONLY.fetch_add(d_lru, Relaxed) + d_lru
+        } else {
+            OPT_PUT_KEPT_LRU_ONLY.load(Relaxed)
+        };
+        let written = if d_written != 0 {
+            OPT_PUT_KEPT_WRITTEN.fetch_add(d_written, Relaxed) + d_written
+        } else {
+            OPT_PUT_KEPT_WRITTEN.load(Relaxed)
+        };
+        let hoisted = if d_hoisted != 0 {
+            OPT_KEPT_PREFETCH_HOISTED.fetch_add(d_hoisted, Relaxed) + d_hoisted
+        } else {
+            OPT_KEPT_PREFETCH_HOISTED.load(Relaxed)
+        };
+        let flushes = OPT_STAT_LOGS.fetch_add(1, Relaxed) + 1;
+        if flushes.is_power_of_two() {
+            tracing::info!(
+                flushes,
+                put_kept_redundant_skip = skip,
+                put_kept_lru_only = lru_only,
+                put_kept_written = written,
+                kept_prefetch_hoisted = hoisted,
+                "stage: c7 put_kept_synced + kept_prefetch_hoisted stats"
+            );
+        }
+    }
+
     #[inline(never)]
     fn put_kept_synced(&mut self, words: u64, index: u32, flags: u32, kept: *const Kept) {
         if words == 0 {
@@ -3183,23 +3289,50 @@ impl StageTlsCache {
             let s = &self.sets[idx];
             (s.tag[0], s.epoch[0], s.tag[1], s.epoch[1], s.lru)
         };
-        let way = if t0 == words && e0 == ep {
-            0
+        let (way, matched) = if t0 == words && e0 == ep {
+            (0, true)
         } else if t1 == words && e1 == ep {
-            1
+            (1, true)
         } else if !self.way_valid(t0, e0) {
-            0
+            (0, false)
         } else if !self.way_valid(t1, e1) {
-            1
+            (1, false)
         } else {
-            (lru & 1) as usize
+            ((lru & 1) as usize, false)
         };
+        let next_lru = (way ^ 1) as u8;
+        if matched {
+            let s = &self.sets[idx];
+            if s.packed[way] == packed && s.kept[way] == kept {
+                if s.lru == next_lru {
+                    // Exact match and already MRU: leave the 64B cache line clean (0 stores).
+                    self.opt_stats.put_kept_skip = self.opt_stats.put_kept_skip.wrapping_add(1);
+                    self.record_put_kept_flush();
+                    return;
+                }
+                self.sets[idx].lru = next_lru;
+                self.opt_stats.put_kept_lru_only = self.opt_stats.put_kept_lru_only.wrapping_add(1);
+                self.record_put_kept_flush();
+                return;
+            }
+            let s = &mut self.sets[idx];
+            s.packed[way] = packed;
+            s.kept[way] = kept;
+            if s.lru != next_lru {
+                s.lru = next_lru;
+            }
+            self.opt_stats.put_kept_written = self.opt_stats.put_kept_written.wrapping_add(1);
+            self.record_put_kept_flush();
+            return;
+        }
         let s = &mut self.sets[idx];
         s.tag[way] = words;
         s.packed[way] = packed;
         s.epoch[way] = ep;
         s.kept[way] = kept;
-        s.lru = (way ^ 1) as u8;
+        s.lru = next_lru;
+        self.opt_stats.put_kept_written = self.opt_stats.put_kept_written.wrapping_add(1);
+        self.record_put_kept_flush();
     }
 
     #[cfg(test)]
@@ -4203,20 +4336,63 @@ fn prefetch_kept_target(k: &Kept) {
     let _ = k;
 }
 
+/// Pending `put_kept_synced` deferred from [`finish_take_ctx_ref_defer`] until
+/// after `draw::State::list_entry_finish_take` finishes `Seen` checks and
+/// `readable_staged`, so the 144 KiB TLS cache does not evict hot `Seen` or
+/// target lines before they are consumed.
+#[derive(Clone, Copy)]
+pub(crate) struct DeferredTlsPut {
+    words: u64,
+    kept: *const Kept,
+    index: u32,
+    flags: u32,
+}
+
 /// By-reference entry point of [`finish_take_ctx`] so callers holding `&StageLookupCtx`
 /// and `&QuickHint` avoid copying 64B/32B structs on the fast path, and
 /// merges `TableEntry` / `PlacedEntry` into one shared path without a 4-way jump table.
 #[inline(always)]
 pub(crate) fn finish_take_ctx_ref(r: &Record, live: &Live, ctx: &StageLookupCtx, hint: &QuickHint) -> Got {
+    let (got, deferred) = finish_take_ctx_ref_defer(r, live, ctx, hint);
+    if let Some(d) = deferred {
+        ctx.commit_deferred_tls(d);
+    }
+    got
+}
+
+/// Variant of [`finish_take_ctx_ref`] that hoists `QuickHint::Kept` target
+/// prefetch and returns any matched `TableEntry`/`PlacedEntry` TLS update as a
+/// [`DeferredTlsPut`] for callers to commit after `Seen`/`readable_staged`.
+#[inline(always)]
+pub(crate) fn finish_take_ctx_ref_defer(
+    r: &Record,
+    live: &Live,
+    ctx: &StageLookupCtx,
+    hint: &QuickHint,
+) -> (Got, Option<DeferredTlsPut>) {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     if let QuickHint::Kept(kept) = *hint {
+        // Hoist `Shadow` / `HostTexture` / `Kept::texture` prefetch ahead of
+        // `list_entry_finish_take` setup, `touched_counts`, and `Seen` checks,
+        // matching `TableEntry`/`PlacedEntry` (and avoiding duplicate prefetch in `draw.rs`).
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            prefetch_kept_target(live_ref(kept));
+            if !ctx.tls.is_null() {
+                // SAFETY: `ctx.tls` belongs to the calling thread (`StageLookupCtx` is `!Send`).
+                unsafe { (&mut *ctx.tls).note_kept_prefetch_hoisted() };
+            }
+        }
         let domain = if r.generation >> KIND_SHIFT == 0 { DOMAIN_TABLE } else { DOMAIN_PLACED };
-        return Got::Staged(Taken {
-            shows: Shows::Kept(kept),
-            found: Found::Table,
-            made: false,
-            domain,
-        });
+        return (
+            Got::Staged(Taken {
+                shows: Shows::Kept(kept),
+                found: Found::Table,
+                made: false,
+                domain,
+            }),
+            None,
+        );
     }
     let entry_hint = match *hint {
         QuickHint::TableEntry { entry, kept, key, words } => Some((entry, kept, key, r.generation, words, false)),
@@ -4237,31 +4413,30 @@ pub(crate) fn finish_take_ctx_ref(r: &Record, live: &Live, ctx: &StageLookupCtx,
                 };
             if matches {
                 // Issue the `Shadow` / `HostTexture` / `Kept::texture` prefetch BEFORE
-                // `touch`, `MOVED_*`, and the 144 KiB `put_kept_synced` probe so its
-                // L3/DRAM fetch overlaps across ~50 instructions before `readable_staged`.
+                // `touch` and `Seen`/`readable_staged` so its L3/DRAM fetch overlaps.
                 #[cfg(not(feature = "diagnostics"))]
                 prefetch_kept_target(k);
                 let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
                 touch(&entry.used, ctx.frame_now.get());
-                let domain_clean = if is_placed {
-                    MOVED_PLACED.load(Acquire) == ctx.moved[1]
-                } else {
-                    MOVED_TABLE.load(Acquire) == ctx.moved[0]
-                };
-                if !ctx.tls.is_null() && domain_clean {
-                    // SAFETY: `ctx.tls` belongs to the calling thread (`StageLookupCtx` is `!Send`).
-                    unsafe { (&mut *ctx.tls).put_kept_synced(words, index, flags, kept) };
-                }
-                return Got::Staged(Taken {
-                    shows: Shows::Kept(kept),
-                    found: Found::Table,
-                    made: false,
-                    domain: if is_placed { DOMAIN_PLACED } else { DOMAIN_TABLE },
+                let deferred = (!ctx.tls.is_null()).then_some(DeferredTlsPut {
+                    words,
+                    kept,
+                    index,
+                    flags,
                 });
+                return (
+                    Got::Staged(Taken {
+                        shows: Shows::Kept(kept),
+                        found: Found::Table,
+                        made: false,
+                        domain: if is_placed { DOMAIN_PLACED } else { DOMAIN_TABLE },
+                    }),
+                    deferred,
+                );
             }
         }
     }
-    finish_take_ctx_slow(r, live, ctx)
+    (finish_take_ctx_slow(r, live, ctx), None)
 }
 
 #[cold]
@@ -6796,5 +6971,206 @@ mod ranged_tests {
 
         // Thread exit must run `EpochSlotCleanup::drop` and return slot to `EPOCH_SLOT_FREE`.
         assert_eq!(TABLE_EPOCH_SLOTS[slot].load(Acquire), EPOCH_SLOT_FREE);
+    }
+
+    #[test]
+    fn put_kept_synced_skips_exact_match_preserves_lru_and_updates_on_delta() {
+        use super::{Kept, OF_NOTHING, StageTlsCache, TEXTURE};
+
+        let mut cache = StageTlsCache::new_boxed();
+        let k1 = 0x1000usize as *const Kept;
+        let k2 = 0x2000usize as *const Kept;
+        let k_alt = 0x3000usize as *const Kept;
+        let k_third = 0x4000usize as *const Kept;
+        let m0 = [10u64, 20, 30];
+        let w = (7u64 << 32) | 42u64;
+        let idx = StageTlsCache::set_idx(w);
+        let mut same_set = Vec::new();
+        for n in 1u64..100_000 {
+            let cand = (1u64 << 32) | n;
+            if cand != w && StageTlsCache::set_idx(cand) == idx {
+                same_set.push(cand);
+                if same_set.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(same_set.len(), 2);
+
+        // Initial insert writes way 0 (MRU => lru victim = 1).
+        cache.put_kept(m0, 0, w, 128, TEXTURE, k1);
+        assert_eq!(cache.opt_stats.put_kept_written, 1);
+        assert_eq!(cache.opt_stats.put_kept_skip, 0);
+        assert_eq!(cache.opt_stats.put_kept_lru_only, 0);
+        assert_eq!(cache.sets[idx].lru, 1);
+
+        // Exact match while already MRU skips all writes to `sets[idx]`.
+        cache.put_kept(m0, 0, w, 128, TEXTURE, k1);
+        assert_eq!(cache.opt_stats.put_kept_written, 1);
+        assert_eq!(cache.opt_stats.put_kept_skip, 1);
+        assert_eq!(cache.opt_stats.put_kept_lru_only, 0);
+        assert_eq!(cache.sets[idx].lru, 1);
+
+        // Colliding key fills way 1 (MRU => lru victim = 0), making `w` LRU.
+        cache.put_kept(m0, 0, same_set[0], 256, 0, k_alt);
+        assert_eq!(cache.opt_stats.put_kept_written, 2);
+        assert_eq!(cache.sets[idx].lru, 0);
+
+        // Exact match while LRU promotes `w` back to MRU via `lru`-only update.
+        cache.put_kept(m0, 0, w, 128, TEXTURE, k1);
+        assert_eq!(cache.opt_stats.put_kept_written, 2);
+        assert_eq!(cache.opt_stats.put_kept_skip, 1);
+        assert_eq!(cache.opt_stats.put_kept_lru_only, 1);
+        assert_eq!(cache.sets[idx].lru, 1);
+
+        // 3rd colliding key must evict `same_set[0]` (LRU way 1), keeping `w` (MRU way 0).
+        cache.put_kept(m0, 0, same_set[1], 512, 0, k_third);
+        assert_eq!(cache.opt_stats.put_kept_written, 3);
+        assert!(cache.get(m0, 0, w).is_some(), "MRU way survives eviction");
+        assert!(cache.get(m0, 0, same_set[1]).is_some(), "new way inserted");
+        assert!(cache.get(m0, 0, same_set[0]).is_none(), "LRU way evicted");
+
+        // Changing `packed` (flags or index) updates the entry and increments `written`.
+        cache.put_kept(m0, 0, w, 128, TEXTURE | OF_NOTHING, k1);
+        assert_eq!(cache.opt_stats.put_kept_written, 4);
+        assert_eq!(cache.get(m0, 0, w), Some((128, TEXTURE | OF_NOTHING, k1)));
+
+        cache.put_kept(m0, 0, w, 192, TEXTURE | OF_NOTHING, k1);
+        assert_eq!(cache.opt_stats.put_kept_written, 5);
+        assert_eq!(cache.get(m0, 0, w), Some((192, TEXTURE | OF_NOTHING, k1)));
+
+        // Changing `kept` updates the entry (including null -> non-null upgrade).
+        cache.put_kept(m0, 0, w, 192, TEXTURE | OF_NOTHING, k2);
+        assert_eq!(cache.opt_stats.put_kept_written, 6);
+        assert_eq!(cache.get(m0, 0, w), Some((192, TEXTURE | OF_NOTHING, k2)));
+
+        // Domain epoch bump invalidates the old way and re-inserts cleanly.
+        let m_bumped = [11u64, 20, 30];
+        cache.put_kept(m_bumped, 0, w, 192, TEXTURE | OF_NOTHING, k2);
+        assert_eq!(cache.opt_stats.put_kept_written, 7);
+        assert_eq!(cache.get(m_bumped, 0, w), Some((192, TEXTURE | OF_NOTHING, k2)));
+
+        // Flush resets TLS accumulators without panicking.
+        cache.flush_opt_stats();
+        assert_eq!(cache.opt_stats.put_kept_skip, 0);
+        assert_eq!(cache.opt_stats.put_kept_lru_only, 0);
+        assert_eq!(cache.opt_stats.put_kept_written, 0);
+        assert_eq!(cache.opt_stats.put_kept_calls, 0);
+    }
+
+    #[test]
+    fn finish_take_ctx_ref_kept_hint_and_deferred_tls_commit() {
+        use super::{
+            DOMAIN_PLACED, DOMAIN_TABLE, DeferredTlsPut, Found, KIND_SHIFT, Kept, KeptFast, Live,
+            MOVED_PLACED, MOVED_TABLE, PLACED, QuickHint, Record, Staged, StageLookupCtx,
+            StageTlsCache, TEXTURE, View, finish_take_ctx_ref_defer,
+        };
+        use crate::descriptor::host::NullShape;
+        use std::mem::ManuallyDrop;
+        use std::num::NonZeroU64;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire};
+
+        let make_kept = |key: u64, index: u32| {
+            ManuallyDrop::new(Kept {
+                key,
+                index,
+                flags: 0,
+                fast: KeptFast::None,
+                stamp: 0,
+                is_texture: false,
+                has_texture: false,
+                _pad0: [0; 6],
+                texture: None,
+                view: View::Constant(0x1000, 16),
+                staged: Staged {
+                    slot: 1,
+                    index,
+                    null_shape: NullShape::Cbv,
+                    resource: None,
+                    #[cfg(feature = "diagnostics")]
+                    why: 0,
+                },
+                range: None,
+                used: AtomicU64::new(0),
+                met: AtomicBool::new(false),
+            })
+        };
+
+        let mut cache = StageTlsCache::new_boxed();
+        let moved = [MOVED_TABLE.load(Acquire), MOVED_PLACED.load(Acquire), super::MOVED_SHARED.load(Acquire)];
+        cache.sync_epoch(moved, 0);
+        let ctx = StageLookupCtx {
+            moved,
+            frame_now: NonZeroU64::new(1).unwrap(),
+            tls: std::ptr::from_mut(&mut *cache),
+            heap_base: 0,
+            heap_slots: 0,
+            placed_active: false,
+        };
+        let live = Live(1);
+
+        let k_table = make_kept((3u64 << 32) | 11, 256);
+        let r_table = Record { i: 11, generation: 3, carried: [0; 5] };
+        let (got_t, def_t) = finish_take_ctx_ref_defer(
+            &r_table,
+            &live,
+            &ctx,
+            &QuickHint::Kept(&*k_table),
+        );
+        assert!(def_t.is_none());
+        match got_t {
+            super::Got::Staged(t) => {
+                assert!(t.found == Found::Table);
+                assert!(!t.made);
+                assert_eq!(t.domain, DOMAIN_TABLE);
+                assert_eq!(t.index(), 256);
+            }
+            _ => panic!("expected Got::Staged for TABLE QuickHint::Kept"),
+        }
+
+        let placed_gen = (PLACED << KIND_SHIFT) | 5;
+        let k_placed = make_kept((u64::from(placed_gen) << 32) | 22, 512);
+        let r_placed = Record { i: 22, generation: placed_gen, carried: [0; 5] };
+        let (got_p, def_p) = finish_take_ctx_ref_defer(
+            &r_placed,
+            &live,
+            &ctx,
+            &QuickHint::Kept(&*k_placed),
+        );
+        assert!(def_p.is_none());
+        match got_p {
+            super::Got::Staged(t) => {
+                assert!(t.found == Found::Table);
+                assert!(!t.made);
+                assert_eq!(t.domain, DOMAIN_PLACED);
+                assert_eq!(t.index(), 512);
+            }
+            _ => panic!("expected Got::Staged for PLACED QuickHint::Kept"),
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        assert_eq!(cache.opt_stats.kept_prefetch_hoisted, 2);
+
+        // `commit_deferred_tls` writes when `MOVED_*` matches and strictly refuses when stale.
+        let w_table = (3u64 << 32) | 11;
+        ctx.commit_deferred_tls(DeferredTlsPut {
+            words: w_table,
+            kept: &*k_table,
+            index: 256,
+            flags: TEXTURE,
+        });
+        assert_eq!(cache.get(moved, 0, w_table), Some((256, TEXTURE, std::ptr::from_ref(&*k_table))));
+
+        let stale_ctx = StageLookupCtx {
+            moved: [moved[0].wrapping_add(1), moved[1].wrapping_add(1), moved[2]],
+            ..ctx
+        };
+        let w_placed = (u64::from(placed_gen) << 32) | 22;
+        stale_ctx.commit_deferred_tls(DeferredTlsPut {
+            words: w_placed,
+            kept: &*k_placed,
+            index: 512,
+            flags: 0,
+        });
+        assert!(cache.get(moved, 0, w_placed).is_none(), "stale MOVED_PLACED must block TLS write");
     }
 }
