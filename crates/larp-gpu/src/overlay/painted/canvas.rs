@@ -87,6 +87,21 @@ impl Canvas {
         }
     }
 
+    /// Blends a square straight-alpha RGBA sprite (`size x size`) onto the premultiplied canvas.
+    pub fn blend_rgba_sprite(&mut self, x0: i32, y0: i32, size: u32, sprite: &[[u8; 4]]) {
+        if size == 0 || sprite.len() < (size * size) as usize {
+            return;
+        }
+        for sy in 0..size {
+            for sx in 0..size {
+                let [r, g, b, a] = sprite[(sy * size + sx) as usize];
+                if a > 0 {
+                    self.put(x0 + sx as i32, y0 + sy as i32, [r, g, b], f32::from(a) / 255.0);
+                }
+            }
+        }
+    }
+
     /// `text` in Segoe UI of `size` pixels and `weight` (400 normal, 600 semibold, 700 bold),
     /// its cell's top at `y`; returns its width.
     #[allow(clippy::too_many_arguments)]

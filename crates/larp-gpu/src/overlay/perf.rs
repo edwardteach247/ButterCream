@@ -826,6 +826,20 @@ mod sampler {
         span(COLUMNS.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
     }
 
+    /// Branded F9 header row (`Band::BrandTitle`) with cupcake logo + `"ButterCream vX.Y.Z"`.
+    fn brand_header_row(compact: bool) -> Row {
+        let brand = "ButterCream";
+        let version = super::super::logo::version_label();
+        let text_col = 3u16;
+        Row {
+            band: Band::BrandTitle { compact },
+            spans: vec![
+                span(text_col, brand, Tone::Value),
+                span(text_col + brand.len() as u16 + 1, version, Tone::Heading),
+            ],
+        }
+    }
+
     /// A row of a label at the left and its value at the right.
     fn line(label: &str, value: impl Into<String>, tone: Tone) -> Row {
         Row {
@@ -1135,7 +1149,10 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
+            let mut rows = vec![
+                brand_header_row(panel_mode == 1),
+                Row { band: Band::Head, spans: head },
+            ];
 
             let lows = (self.minute.len() >= LOWS_LEAST)
                 .then(|| super::frame_lows(self.minute.iter().copied()))
@@ -1358,6 +1375,103 @@ mod sampler {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn brand_header_row_shows_cupcake_band_brand_and_version_within_columns() {
+            for compact in [false, true] {
+                let row = brand_header_row(compact);
+                assert_eq!(row.band, Band::BrandTitle { compact });
+                assert_eq!(row.spans.len(), 2);
+                assert_eq!(row.spans[0].column, 3);
+                assert_eq!(row.spans[0].text, "ButterCream");
+                assert_eq!(row.spans[0].tone, Tone::Value);
+                assert!(row.spans[1].text.starts_with('v'));
+                assert!(
+                    row.spans[1].text.len() >= 2
+                        && row.spans[1].text.as_bytes()[1].is_ascii_digit(),
+                    "version must look like vX.Y.Z, got {}",
+                    row.spans[1].text
+                );
+                assert_eq!(row.spans[1].tone, Tone::Heading);
+                assert!(
+                    row.spans[1].column + row.spans[1].text.len() as u16 <= COLUMNS,
+                    "header must fit within COLUMNS ({COLUMNS})"
+                );
+            }
+        }
+
+        #[test]
+        #[ignore = "writes preview PPMs; run with LARP_BRAND_SHOT_DIR"]
+        fn brand_f9_panels_shot() {
+            let Some(dir) = std::env::var_os("LARP_BRAND_SHOT_DIR") else { return };
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            super::super::super::set_theme("buttercream");
+            let write_ppm = |name: &str, panel: &Panel, sc: f32| {
+                let pic = super::super::super::raster(panel, super::super::super::Look::corner(sc));
+                let mut ppm = format!("P6\n{} {}\n255\n", pic.width, pic.height).into_bytes();
+                for p in &pic.pixels {
+                    ppm.extend_from_slice(p);
+                }
+                std::fs::write(dir.join(name), ppm).unwrap();
+            };
+            let simple = Panel {
+                columns: COLUMNS,
+                rows: vec![
+                    brand_header_row(true),
+                    Row {
+                        band: Band::Head,
+                        spans: vec![
+                            span(0, "64", Tone::Heading),
+                            span(5, "(128)", Tone::Rgb(super::super::super::ok_rgb())),
+                            span(11, "fps", Tone::Dim),
+                            right("15.6 ms", Tone::Value),
+                        ],
+                    },
+                    line("1% low", rate_and_time(19.2), Tone::Value),
+                    line("0.1% low", rate_and_time(24.8), Tone::Value),
+                    line("GPU", "94%", Tone::Value),
+                    line("VRAM", "8.4 / 12.0 GB", Tone::Value),
+                    line("RAM", "14.2 GB", Tone::Value),
+                ],
+            };
+            write_ppm("f9-classic-simple-1x.ppm", &simple, 1.0);
+            write_ppm("f9-classic-simple-075x.ppm", &simple, 0.75);
+
+            let full = Panel {
+                columns: COLUMNS,
+                rows: vec![
+                    brand_header_row(false),
+                    Row {
+                        band: Band::Head,
+                        spans: vec![
+                            span(0, "64", Tone::Heading),
+                            span(5, "(128)", Tone::Rgb(super::super::super::ok_rgb())),
+                            span(11, "fps", Tone::Dim),
+                            right("15.6 ms", Tone::Value),
+                        ],
+                    },
+                    Row {
+                        band: Band::Bars(
+                            (0..COLUMNS as usize * 4)
+                                .map(|i| {
+                                    let h = 110u8.saturating_add(((i * 19) % 45) as u8);
+                                    let tone = if i == 42 || i == 90 { Tone::Fixed } else { Tone::Value };
+                                    (if i == 42 || i == 90 { 220 } else { h }, tone)
+                                })
+                                .collect(),
+                        ),
+                        spans: Vec::new(),
+                    },
+                    line("1% low", rate_and_time(19.2), Tone::Value),
+                    line("0.1% low", rate_and_time(24.8), Tone::Value),
+                    line("GPU", "94%  118 MB/f", Tone::Value),
+                    line("VRAM", "8.4 / 10.6 / 12.0 GB", Tone::Value),
+                ],
+            };
+            write_ppm("f9-full-1x.ppm", &full, 1.0);
+            write_ppm("f9-full-075x.ppm", &full, 0.75);
+        }
 
         #[test]
         fn integrity_row_formats_clean_and_warn_within_columns() {

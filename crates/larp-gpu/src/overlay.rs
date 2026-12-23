@@ -15,11 +15,15 @@
 //! on the recording threads.
 
 mod font;
+mod logo;
 mod painted;
 pub mod panels;
 pub mod perf;
 pub mod playtime;
 pub(crate) mod threads;
+
+/// Normalized release version embedded at build time (from `BC_VERSION` env, git tag, or package version).
+pub(crate) const VERSION: &str = env!("BC_VERSION");
 
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -48,6 +52,8 @@ pub enum Band {
     Plain,
     /// The panel's title row.
     Title,
+    /// Branded F9 header row with anti-aliased ButterCream Cupcake logo + `"ButterCream vX.Y.Z"`.
+    BrandTitle { compact: bool },
     /// The row the cursor is on.
     Selected,
     /// The selected row while actively editing a value or listening for a keybind.
@@ -401,6 +407,7 @@ const GLYPH_H: u32 = 18;
 /// Rows' heights before scaling, and the panel's margin.
 const ROW_H: u32 = 26;
 const TITLE_H: u32 = 34;
+const COMPACT_TITLE_H: u32 = 26;
 const RULE_H: u32 = 12;
 const MARGIN: u32 = 20;
 
@@ -816,7 +823,8 @@ fn tone_with(p: &OverlayPalette, t: Tone) -> [u8; 3] {
 
 fn row_height(band: &Band, look: &Look) -> u32 {
     match band {
-        Band::Title => TITLE_H,
+        Band::Title | Band::BrandTitle { compact: false } => TITLE_H,
+        Band::BrandTitle { compact: true } => COMPACT_TITLE_H,
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
@@ -827,7 +835,11 @@ fn row_height(band: &Band, look: &Look) -> u32 {
 /// Where the first row starts before scaling: a title row against the
 /// border, any other a margin below it.
 fn top(panel: &Panel, look: &Look) -> u32 {
-    if panel.rows.first().is_some_and(|r| r.band == Band::Title) { 1 } else { look.margin }
+    if panel.rows.first().is_some_and(|r| matches!(r.band, Band::Title | Band::BrandTitle { .. })) {
+        1
+    } else {
+        look.margin
+    }
 }
 
 /// The panel's size in pixels before scaling.
@@ -1058,13 +1070,28 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     // Text, drawn once the bands are down: column, top before scaling, the
     // glyphs' size (1, or 2 for a head row's first span), text, colour.
     let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
-    for row in &panel.rows {
+    // Branded cupcake emblems scheduled by `Band::BrandTitle`: (x0, y0, diameter) in output px.
+    let mut logos: Vec<(i32, i32, u32)> = Vec::new();
+    let stripe_px = if look.border { px(2).max(1) } else { 0 };
+    for (row_idx, row) in panel.rows.iter().enumerate() {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
             Band::Title => {
                 fill(one, y0, width.saturating_sub(one), y1, p.bg_elevated);
                 fill(one, y1.saturating_sub(one), width.saturating_sub(one), y1, p.border);
+            }
+            Band::BrandTitle { compact } => {
+                fill(one, y0, width.saturating_sub(one), y1, p.bg_elevated);
+                fill(one, y1.saturating_sub(one), width.saturating_sub(one), y1, p.border);
+                let inner_top = y0 + if row_idx == 0 { stripe_px } else { 0 };
+                let inner_bot = y1.saturating_sub(one);
+                let inner_h = inner_bot.saturating_sub(inner_top);
+                let target_d = px(if *compact { 18 } else { 24 });
+                let logo_d = target_d.max(12).min(inner_h.saturating_sub(2).max(10));
+                let lx = (px(look.margin) + px(if *compact { 1 } else { 2 })) as i32;
+                let ly = (inner_top + inner_h.saturating_sub(logo_d) / 2) as i32;
+                logos.push((lx, ly, logo_d));
             }
             Band::Selected | Band::Slider { selected: true, editing: false, .. } => {
                 let left = px(look.margin / 2);
@@ -1134,7 +1161,9 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         // span's are twice the size and the others stand on its baseline (a
         // glyph's is 14 of its 18 rows down).
         let head = row.band == Band::Head;
-        let first = y + rh.saturating_sub(GLYPH_H * if head { 2 } else { 1 }) / 2;
+        let top_pad = if row_idx == 0 && matches!(row.band, Band::BrandTitle { .. }) { 2 } else { 0 };
+        let usable = rh.saturating_sub(top_pad);
+        let first = y + top_pad + usable.saturating_sub(GLYPH_H * if head { 2 } else { 1 }) / 2;
         for (n, span) in row.spans.iter().enumerate() {
             let (big, at) = match (head, n) {
                 (true, 0) => (2, first),
@@ -1156,6 +1185,9 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 fill_hgradient_rgb(&mut pixels[row + x0 as usize..row + x1 as usize], p.accent, p.accent_2);
             }
         }
+    }
+    for (lx, ly, ld) in logos {
+        logo::draw_on_rgb(&mut pixels, width, height, lx, ly, ld, &p);
     }
     let is_zh_tw = larp_core::i18n::language() == "zh-TW";
     for (column, top, big, text, colour) in texts {

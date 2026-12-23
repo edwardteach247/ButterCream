@@ -71,15 +71,53 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
 
     let size = 12.5;
     let bar_h = 22.0;
+    let header_ref_h = 18.0;
+    let header_text_size = 9.8;
+    let header_brand_size = 9.8;
     let pad_left = 10.0;
     let pad_right = 9.0;
     let intra_gap = 4.0;
     let sep_pad = 7.0;
 
-    let h = (bar_h * k).ceil() as u32;
+    let logo_d = ((header_ref_h - 4.0) * k).round().max(12.0) as u32;
+    let header_h_px = ((header_ref_h * k).ceil() as u32).max(logo_d + 2);
+    let divider_h_px = (1.0 * k).round().max(1.0) as u32;
+    let body_y_px = header_h_px + divider_h_px;
+    let body_h_px = (bar_h * k).ceil() as u32;
+    let h = body_y_px + body_h_px;
     let mut c = Canvas::new((1400.0 * k).ceil() as u32, h);
     c.k = k;
 
+    // Compact branded header row: mini cupcake logo + "ButterCream" (Gold) + "vX.Y.Z" (Vanilla).
+    let version = super::super::logo::version_label();
+    let logo_x = ((pad_left - 2.0) * k).round() as i32;
+    let logo_y = ((header_h_px.saturating_sub(logo_d)) / 2) as i32;
+    let header_mid_px = header_h_px as f32 * 0.5;
+    let mut hx_px = (logo_x as f32) + logo_d as f32 + 5.0 * k;
+    let brand_drawn = header_brand_size * super::canvas::FIGURES;
+    hx_px += c.text(
+        hx_px,
+        header_mid_px - brand_drawn * 0.58 * k,
+        header_brand_size * k,
+        600,
+        pal.accent,
+        1.0,
+        Align::Left,
+        "ButterCream",
+    );
+    hx_px += 4.0 * k;
+    hx_px += c.text(
+        hx_px,
+        header_mid_px - header_text_size * 0.60 * k,
+        header_text_size * k,
+        400,
+        O_WHITE,
+        0.96,
+        Align::Left,
+        &version,
+    );
+
+    // Compact telemetry row below the header divider.
     let mut x = pad_left;
     let mut sep_xs: Vec<f32> = Vec::with_capacity(groups.len().saturating_sub(1));
 
@@ -101,7 +139,7 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
             let mid = bar_h * 0.5 - lift;
             x += c.text(
                 x * k,
-                (mid - drawn * 0.62) * k,
+                body_y_px as f32 + (mid - drawn * 0.62) * k,
                 size * k,
                 *weight,
                 *colour,
@@ -112,21 +150,55 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         }
     }
 
-    let w = (((x + pad_right) * k).ceil() as u32).min(c.w);
+    let body_w_px = (x + pad_right) * k;
+    let head_w_px = hx_px + pad_right * k;
+    let w = (body_w_px.max(head_w_px).ceil() as u32).min(c.w);
     let mut out = Canvas::new(w, h);
     out.k = k;
+    // Slightly richer elevated mocha strip behind the compact header row.
+    out.fill_rect(0, 0, w as i32, header_h_px as i32, pal.bg_elevated, 0.34);
     for row in 0..h {
         let from = (row * c.w * 4) as usize;
         let to = (row * w * 4) as usize;
-        out.px[to..to + (w * 4) as usize].copy_from_slice(&c.px[from..from + (w * 4) as usize]);
+        let src_row = &c.px[from..from + (w * 4) as usize];
+        let dst_row = &mut out.px[to..to + (w * 4) as usize];
+        if row < header_h_px {
+            // Composite text/halo cleanly over the elevated header tint.
+            for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                let a = f32::from(s[3]) / 255.0;
+                if a > 0.0 {
+                    let keep = 1.0 - a;
+                    d[0] = (f32::from(s[0]) + f32::from(d[0]) * keep).round().min(255.0) as u8;
+                    d[1] = (f32::from(s[1]) + f32::from(d[1]) * keep).round().min(255.0) as u8;
+                    d[2] = (f32::from(s[2]) + f32::from(d[2]) * keep).round().min(255.0) as u8;
+                    d[3] = (f32::from(s[3]) + f32::from(d[3]) * keep).round().min(255.0) as u8;
+                }
+            }
+        } else {
+            dst_row.copy_from_slice(src_row);
+        }
     }
+
+    // Crisp anti-aliased ButterCream Cupcake emblem in the compact header.
+    let sprite = super::super::logo::cupcake_sprite(logo_d, &pal);
+    out.blend_rgba_sprite(logo_x, logo_y, logo_d, &sprite);
+
+    // Subtle horizontal rule separating header strip from telemetry row.
+    out.fill_rect(0, header_h_px as i32, w as i32, divider_h_px as i32, O_LABEL, 0.22);
 
     // Subtle 1px vertical dividers between telemetry groups.
     let sep_w = (1.0 * k).round().max(1.0) as i32;
     let sep_margin = (5.0 * k).round() as i32;
-    let sep_h = (h as i32 - sep_margin * 2).max(2);
+    let sep_h = (body_h_px as i32 - sep_margin * 2).max(2);
     for sx in sep_xs {
-        out.fill_rect((sx * k).round() as i32, sep_margin, sep_w, sep_h, O_LABEL, 0.28);
+        out.fill_rect(
+            (sx * k).round() as i32,
+            body_y_px as i32 + sep_margin,
+            sep_w,
+            sep_h,
+            O_LABEL,
+            0.28,
+        );
     }
 
     // Crisp 1px warm-oat dark-glass outline + 2px vertical ButterCream Gold -> Berry Rose left accent bar.

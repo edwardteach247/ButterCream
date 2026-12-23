@@ -499,4 +499,76 @@ mod tests {
         out.extend(px.iter().flatten());
         std::fs::write(dir.join("06-f9-sleek-pill-day-night.ppm"), out).unwrap();
     }
+
+    /// Writes compact Sleek F9 pill previews across 720p/1080p/1440p/4K + minimal mode.
+    #[test]
+    #[ignore = "writes preview PPMs; run with LARP_BRAND_SHOT_DIR"]
+    fn brand_f9_sleek_sizes_shot() {
+        let Some(dir) = std::env::var_os("LARP_BRAND_SHOT_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        super::super::set_theme("buttercream");
+        let _ = super::super::panels::set("panel_color", "buttercream");
+        let _ = super::super::panels::set("panel_opacity", "82");
+        let _ = super::super::panels::set("panel_scale", "100");
+        let _ = super::super::panels::set("panel_small_detail", "1");
+        let render = |name: &str, s: &Snapshot| {
+            let mut c = small::paint(s, s.height);
+            shade(&mut c.px, c.w, |_| 0.9 * super::super::panels::opacity());
+            let shown = straight(&c.px);
+            let pad = 16u32;
+            let (out_w, out_h) = (c.w + pad * 2, c.h * 2 + pad * 3);
+            let mut px = vec![[0u8; 3]; (out_w * out_h) as usize];
+            for y in 0..out_h {
+                let is_night = y >= c.h + pad * 2 - pad / 2;
+                let bg = if is_night { [20u8, 18, 28] } else { [180u8, 212, 240] };
+                for x in 0..out_w {
+                    px[(y * out_w + x) as usize] = bg;
+                }
+            }
+            for &y_off in &[pad, c.h + pad * 2] {
+                for y in 0..c.h {
+                    for x in 0..c.w {
+                        let [r, g, b, a] = shown[(y * c.w + x) as usize];
+                        let d = &mut px[((y_off + y) * out_w + pad + x) as usize];
+                        let mix = |o: u8, v: u8| {
+                            ((u32::from(v) * u32::from(a) + u32::from(o) * (255 - u32::from(a))) / 255) as u8
+                        };
+                        *d = [mix(d[0], r), mix(d[1], g), mix(d[2], b)];
+                    }
+                }
+            }
+            let mut out = format!("P6\n{out_w} {out_h}\n255\n").into_bytes();
+            out.extend(px.iter().flatten());
+            std::fs::write(dir.join(name), out).unwrap();
+        };
+        for h in [720u32, 1080, 1440, 2160] {
+            let s = Snapshot {
+                fps: 64.0,
+                frame_ms: 15.6,
+                low1_fps: 52.0,
+                generation: (2, false),
+                screen_fps: 128.0,
+                counted: true,
+                gpu_edge_c: Some(62),
+                gpu_hotspot_c: Some(78),
+                height: h,
+            };
+            render(&format!("f9-sleek-{h}p.ppm"), &s);
+        }
+        let _ = super::super::panels::set("panel_small_detail", "0");
+        let s_min = Snapshot {
+            fps: 64.0,
+            frame_ms: 15.6,
+            low1_fps: 52.0,
+            generation: (0, false),
+            screen_fps: 64.0,
+            counted: false,
+            gpu_edge_c: None,
+            gpu_hotspot_c: None,
+            height: 1080,
+        };
+        render("f9-sleek-minimal-1080p.ppm", &s_min);
+        let _ = super::super::panels::set("panel_small_detail", "1");
+    }
 }
