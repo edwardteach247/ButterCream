@@ -56,6 +56,13 @@ const RAW: [&str; 5] = [
     "an address from a phi",
 ];
 
+/// Whether waterfall loops over an M0 register index are proven and run once
+/// per lane (`LARP_MOVREL_WATERFALL`, on unless `0`).
+fn movrel_waterfalls() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MOVREL_WATERFALL").is_none_or(|v| v != "0"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
@@ -370,14 +377,69 @@ pub fn track(
     // On Windows AMD RDNA 1 (`LARP_PS_KEEP_WATERFALL`, #5437), keep the console's
     // own bounded waterfall loops in pixel shaders so `amdxc64.dll` does not emit
     // a WQM waterfall loop for `createHandleFromHeap(..., nonUniformIndex=true)`.
-    if !(stage == HwStage::Ps && crate::emit::ps_keep_waterfall_enabled()) {
-        for (block, (accesses, mut reads, loads)) in offset_at {
+    let kept_offset_blocks: std::collections::BTreeSet<usize> =
+        if stage == HwStage::Ps && crate::emit::ps_keep_waterfall_enabled() {
+            offset_at.into_keys().collect()
+        } else {
+            for (block, (accesses, mut reads, loads)) in offset_at {
+                reads.sort_unstable();
+                reads.dedup();
+                if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+                    out.waterfall.compares.extend(proof.compares);
+                    out.waterfall.reads.extend(proof.reads);
+                    out.waterfall.loads.extend(loads);
+                }
+            }
+            std::collections::BTreeSet::new()
+        };
+    // Waterfall loops over an M0 register index (09-darner #926, `86b410d8`):
+    // the compiler loops `v_readfirstlane_b32 sX, vI; v_cmp_eq vcc, sX, vI;
+    // s_and_saveexec; s_mov m0, sX; v_movreld/v_movrels; exec ^= vcc` until
+    // every lane wrote (or read) its own register. Lowered per lane, M0 can be
+    // each lane's own index: proven like a descriptor's loop, one pass serves
+    // every lane instead of one pass per distinct index, each pass a select
+    // over the whole register range. Unproven, the loop is lowered as it stands.
+    if movrel_waterfalls() {
+        let mut movrel_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            if kept_offset_blocks.contains(&b) {
+                continue;
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !inst.name().starts_with("v_movrel") {
+                    continue;
+                }
+                let Some(m0) = inst.read(Reg::S(crate::ir::M0)) else {
+                    continue;
+                };
+                let Term::Value(x) = t.origin(m0) else {
+                    continue;
+                };
+                if t.first_lane_source(x).is_none()
+                    || t.defs[x.0 as usize].is_none_or(|at| at.0 != b)
+                {
+                    continue;
+                }
+                let (accesses, reads) = movrel_at.entry(b).or_default();
+                accesses.push(i);
+                if !reads.contains(&x) {
+                    reads.push(x);
+                }
+            }
+        }
+        for (block, (accesses, mut reads)) in movrel_at {
             reads.sort_unstable();
-            reads.dedup();
             if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
-                out.waterfall.compares.extend(proof.compares);
-                out.waterfall.reads.extend(proof.reads);
-                out.waterfall.loads.extend(loads);
+                for site in proof.compares {
+                    if !out.waterfall.compares.contains(&site) {
+                        out.waterfall.compares.push(site);
+                    }
+                }
+                for read in proof.reads {
+                    if !out.waterfall.reads.contains(&read) {
+                        out.waterfall.reads.push(read);
+                    }
+                }
             }
         }
     }
@@ -2421,6 +2483,52 @@ fn resolved_sampler_waterfall_collapses_only_when_its_words_are_local() {
     let live_words = track_sampler(true);
     assert!(live_words.waterfall.reads.is_empty());
     assert!(live_words.waterfall.compares.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn movrel_m0_waterfall_collapses_only_when_proven() {
+    fn track_movrel(compare_matches: bool, add_to_m0: bool) -> Resources {
+        let mut words = vec![
+            0xBEA8_047Eu32, // s_mov_b64 s[40:41], exec
+        ];
+        let header = words.len();
+        words.push(0x7E00_0500); // v_readfirstlane_b32 s0, v0
+        words.push(if compare_matches {
+            0x7D84_0000 // v_cmp_eq_u32 vcc, s0, v0
+        } else {
+            0x7D84_0200 // v_cmp_eq_u32 vcc, s0, v1 (does not match readfirstlane source)
+        });
+        words.push(0xBE86_246A); // s_and_saveexec_b64 s[6:7], vcc
+        if add_to_m0 {
+            words.push(0x80FC_8100); // s_add_u32 m0, s0, 1 (not a pure copy of s0)
+        } else {
+            words.push(0xBEFC_0300); // s_mov_b32 m0, s0
+        }
+        words.push(0x7E04_8703); // v_movrels_b32 v2, v3
+        words.push(0x7E06_8502); // v_movreld_b32 v3, v2
+        words.push(0x89FE_067E); // s_xor_b64 exec, exec, s[6:7]
+        let rel = header as isize - (words.len() as isize + 1);
+        words.push(0xBF89_0000 | (rel as i16 as u16 as u32)); // s_cbranch_execnz header
+        words.push(0xBEFE_0428); // s_mov_b64 exec, s[40:41]
+        words.push(0xBF81_0000); // s_endpgm
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let program = crate::ir::build(&bytes, true, 16).unwrap();
+        let structured = crate::structure::structure(&program).unwrap();
+        track(&program, &[], HwStage::Cs, Some(&structured)).unwrap()
+    }
+
+    let proven = track_movrel(true, false);
+    assert_eq!(proven.waterfall.reads.len(), 1);
+    assert_eq!(proven.waterfall.compares.len(), 1);
+
+    let wrong_cmp = track_movrel(false, false);
+    assert!(wrong_cmp.waterfall.reads.is_empty());
+    assert!(wrong_cmp.waterfall.compares.is_empty());
+
+    let modified_m0 = track_movrel(true, true);
+    assert!(modified_m0.waterfall.reads.is_empty());
+    assert!(modified_m0.waterfall.compares.is_empty());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
