@@ -69,6 +69,7 @@ mod run;
 mod safe_mode;
 mod shader;
 mod startup_report;
+mod stream_speed;
 mod subrender;
 mod subrender_lpt;
 mod subrender_order;

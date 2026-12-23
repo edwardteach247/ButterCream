@@ -317,6 +317,8 @@ pub use watch::{
 };
 
 pub mod bug_bundle;
+pub mod cache_gc;
+pub mod hairtables;
 pub mod xray;
 pub mod card_waits;
 pub mod hud_layout;

@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+pub mod mip_limits;
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
@@ -33,6 +35,7 @@ struct Clock {
     /// True once a `wait()` ran under an external pacer so `LAST` may have
     /// advanced far ahead of `start + elapsed`.
     was_external: bool,
+    mip_sample: Option<mip_limits::Sample>,
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
@@ -252,6 +255,7 @@ pub fn set_cap_fps(fps: u32) {
         interval,
         first,
         was_external: false,
+        mip_sample: None,
     });
     if even_pacing() {
         *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -291,6 +295,7 @@ pub(crate) extern "system" fn set_interval(
         interval,
         first,
         was_external: false,
+        mip_sample: None,
     });
     if even_pacing() {
         *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -369,6 +374,7 @@ fn snapshot_clock(kind: u32, external_pacer: bool) -> (Instant, Duration, Durati
             interval: SIXTIETH,
             first: 0,
             was_external: false,
+            mip_sample: None,
         });
         take_clock_snapshot(
             c,
@@ -678,6 +684,7 @@ mod tests {
             interval,
             first: 0,
             was_external: false,
+            mip_sample: None,
         };
         // Simulate 24 min of intro frames running at ~980 FPS while external_pacer=true.
         let runaway_last = 1_421_512u64;

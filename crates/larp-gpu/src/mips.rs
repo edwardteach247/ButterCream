@@ -336,6 +336,10 @@ pub struct TitleSlot {
 
 mod keptagain;
 mod keptorder;
+mod maintenance;
+
+#[allow(unused_imports)]
+pub(crate) use maintenance::flush_ready_for_send as flush_ready_compaction;
 #[allow(dead_code)]
 mod read_buffers;
 pub use keptorder::order_signals;
@@ -4668,6 +4672,7 @@ fn parse_compact_mode(v: Option<&str>) -> u8 {
     match v.map(str::trim) {
         Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => 0,
         Some(v) if v.eq_ignore_ascii_case("always") => 2,
+        Some(v) if v.eq_ignore_ascii_case("sync") => 3,
         _ => 1,
     }
 }
@@ -4765,7 +4770,15 @@ impl Refusals {
     }
 
     fn record(&mut self, key: usize, frame: u64) {
-        self.until.insert(key, frame.saturating_add(REFUSED_WAIT_FRAMES));
+        self.record_kind(key, frame, maintenance::RefusalKind::NoFit);
+    }
+
+    fn record_kind(&mut self, key: usize, frame: u64, kind: maintenance::RefusalKind) {
+        let wait = kind.retry_after();
+        if wait == 0 {
+            return;
+        }
+        self.until.insert(key, frame.saturating_add(wait));
         if self.until.len() > 256 {
             self.until.retain(|_, &mut until| frame < until);
         }
@@ -4822,19 +4835,31 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
     crate::texheap::trim_reserve(snap.map(|f| f.target().saturating_sub(f.used)));
     let figures = snap.map(|f| (f.used, f.target()));
     let budget = snap.map_or(0, |f| f.budget);
-    let card_over = if compact_mode() == 2 {
+    // Always drain any completed background worker batch inline in `mips_send`
+    // before considering a new compaction pass (`W17C-3`, `01-vodka` `mips/maintenance.rs`).
+    let (ready_stale, ready_moved) = maintenance::drain_ready();
+    let frame = crate::frame::current();
+    let mode = compact_mode();
+    let card_over = if mode == 2 {
         figures.is_some_and(|(used, target)| used > target)
     } else {
         let Some(over) = crate::texheap::compaction_pressure_for(figures, budget) else {
+            drop(ready_stale);
             return;
         };
         over
     };
-    let Ok(mut gate) = GATE.try_lock() else { return };
+    let Ok(mut gate) = GATE.try_lock() else {
+        drop(ready_stale);
+        return;
+    };
+    if ready_moved > 0 {
+        gate.scanned(frame, crate::host::started(), ready_moved);
+    }
+    drop(ready_stale);
     if crate::texheap::take_pooled_freed() {
         gate.notify_freed();
     }
-    let frame = crate::frame::current();
     if !gate.ready(frame, crate::host::finished(), card_over) {
         return;
     }
@@ -4861,12 +4886,24 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
         gate.scanned(frame, flight, 0);
         return;
     }
-    let Some(host) = crate::host::host() else { return };
     let (_, most_textures, _) = crate::texheap::compact_limits(card_over);
     let choose_cap = if card_over { CHOOSE_TIME_OVER } else { CHOOSE_TIME_NORMAL };
+    let full_cap = leave_slice_budget(card_over, leave_slices_enabled());
+    // Default (`mode == 1` or `2`): offload `choose` + `place_moves` onto the
+    // `BELOW_NORMAL` `larp-mip-compaction` worker and keep publish inline in `mips_send`.
+    // `LARP_COMPACT_TEXTURES=sync` (`mode == 3`) restores inline placement.
+    if mode != 3 {
+        if maintenance::has_ready() {
+            return;
+        }
+        if maintenance::submit(sparse.clone(), free, frame, card_over, most_textures, choose_cap, full_cap) {
+            return;
+        }
+    }
+    let Some(host) = crate::host::host() else { return };
     let t_choose_start = timings.as_ref().map(|_| std::time::Instant::now());
 
-    // Step 1 (`choose`, locked): drop sparse kept textures and choose movable groups, skipping 16f refusals.
+    // Step 1 (`choose`, locked): drop sparse kept textures and choose movable groups, skipping refusals.
     let (candidates, evicted, evicted_resources) = {
         let Ok(mut guard) = MIPS.try_lock() else { return };
         let Some(m) = guard.as_mut() else { return };
@@ -4897,13 +4934,12 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
 
     // Step 2 (`place_moves`, UNLOCKED, bounded by remaining `RAVANA_LEAVE_SLICES` 1ms/2ms budget):
     // relocate via D3D12MA without holding `MIPS`.
-    let full_cap = leave_slice_budget(card_over, leave_slices_enabled());
     let Some(time_cap) = compaction_place_budget(full_cap, pass_started.elapsed(), card_over) else {
         gate.scanned(frame, flight, 0);
         return;
     };
     let slice_started = std::time::Instant::now();
-    let placed = place_moves(host, candidates, frame, time_cap, card_over);
+    let placed = place_moves_with_free(host, candidates, frame, time_cap, card_over, free);
     let place_elapsed = slice_started.elapsed();
     LEAVE_LONGEST_US.fetch_max(place_elapsed.as_micros() as u64, Relaxed);
     if let Some(tm) = timings.as_deref_mut() {
@@ -5008,12 +5044,13 @@ fn choose(
     order
 }
 
-fn place_moves(
+fn place_moves_with_free(
     host: &crate::host::Host,
     candidates: Vec<CompactCandidate>,
     frame: u64,
     time_cap: std::time::Duration,
     card_over: bool,
+    sparse_free: u64,
 ) -> Vec<PlacedMove> {
     let started = std::time::Instant::now();
     let mut placed = Vec::new();
@@ -5041,12 +5078,13 @@ fn place_moves(
         let Some((texture, size)) = crate::texheap::relocate(host, old) else {
             refused += 1;
             COMPACTED[3].fetch_add(1, Relaxed);
-            newly_refused.push(Arc::as_ptr(&g.hosted) as usize);
+            let kind = maintenance::classify_refusal(g.bytes, sparse_free, crate::heaps::device_lost());
+            newly_refused.push((Arc::as_ptr(&g.hosted) as usize, kind));
             continue;
         };
         if bytes.saturating_add(size) > most_bytes && !placed.is_empty() {
             drop(texture);
-            newly_refused.push(Arc::as_ptr(&g.hosted) as usize);
+            newly_refused.push((Arc::as_ptr(&g.hosted) as usize, maintenance::RefusalKind::Rejected));
             continue;
         }
         let new = g.hosted.moved(texture, size);
@@ -5063,8 +5101,8 @@ fn place_moves(
     if !newly_refused.is_empty() {
         let mut guard = COMPACT_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
         let rf = guard.get_or_insert_with(Refusals::default);
-        for key in newly_refused {
-            rf.record(key, frame);
+        for (key, kind) in newly_refused {
+            rf.record_kind(key, frame, kind);
         }
     }
     placed
@@ -5160,6 +5198,7 @@ mod compaction_and_burst_tests {
         assert_eq!(parse_compact_mode(Some(" 0 ")), 0);
         assert_eq!(parse_compact_mode(Some("OFF")), 0);
         assert_eq!(parse_compact_mode(Some("always")), 2);
+        assert_eq!(parse_compact_mode(Some("sync")), 3);
     }
 
     #[test]

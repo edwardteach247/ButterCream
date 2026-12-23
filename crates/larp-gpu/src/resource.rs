@@ -1774,6 +1774,11 @@ pub(crate) struct CopyZeroInfo {
     pub(crate) footprints: Box<[windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT]>,
 }
 
+mod idle;
+
+#[allow(unused_imports)]
+pub(crate) use idle::{priority_counts as idle_priority_counts, residency_tick};
+
 /// A title texture's host copy and the state it is in. The title's barriers
 /// name console states (looser than the host's), so we transition from this
 /// one. Lists that use the texture hold it until they are reset: the title
@@ -1866,6 +1871,12 @@ pub(crate) struct HostTexture {
     /// Monotonic write counter bumped on write uses while `vrs_watched` is true
     /// to invalidate per-list VRS downsample caches (`crate::vrs`).
     write_epoch: std::sync::atomic::AtomicU64,
+    /// Whether this committed read-only title texture may receive WDDM
+    /// `D3D12_RESIDENCY_PRIORITY_LOW` hints (`resource/idle.rs`, `c43bfdd` invariant).
+    idle_ok: bool,
+    drawn: std::sync::atomic::AtomicU64,
+    noted: std::sync::atomic::AtomicBool,
+    low: std::sync::atomic::AtomicBool,
     /// For a texture of the layer's own, which no barrier of the title's
     /// is passed to: the legacy state it is in whenever no command of a
     /// list is using it otherwise. A list that needs another state for a
@@ -2580,6 +2591,7 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
     host.filled = fills(&r.desc);
     host.aliased = aliased;
     host.pool_token = pool_token;
+    host.idle_ok = idle::eligible(!host.aliased && host.pool_token.is_none(), host.flags, host.rest);
     host.in_alias_pool = aliased || (at != 0 && crate::regions::pool_range_of(at).is_some());
     if (r.desc.flags & 2) == 0
         && let Some(cv) = r.host.clear
@@ -2969,6 +2981,10 @@ impl HostTexture {
             aliased_rtvs: std::sync::OnceLock::new(),
             vrs_watched: std::sync::atomic::AtomicBool::new(false),
             write_epoch: std::sync::atomic::AtomicU64::new(0),
+            idle_ok: false,
+            drawn: std::sync::atomic::AtomicU64::new(0),
+            noted: std::sync::atomic::AtomicBool::new(false),
+            low: std::sync::atomic::AtomicBool::new(false),
             rest: None,
             copyback_tracked: std::sync::atomic::AtomicBool::new(false),
             ever_in_bindless_heap: std::sync::atomic::AtomicBool::new(false),
@@ -4217,6 +4233,7 @@ impl Drop for Resource {
         }
         // Retire staged views before taking the host copy: kept views hold a
         // host resource clone that must drop first.
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         // A submission that already took the first copy owns its source.
         // A later submission must not start another copy as the host retires.
