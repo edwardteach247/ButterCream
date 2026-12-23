@@ -8565,7 +8565,7 @@ thread_local! {
 /// default only in pixel shaders (`LARP_USER_ZERO=ps`, since LarpCity #2811 affects mesh-pipeline
 /// pixel shaders only), restoring static constant-buffer addressing and uniform-register
 /// scalarization across 100% of VS/MS/AS/GS shaders.
-fn user_zero_wanted(stage: HwStage) -> bool {
+pub(super) fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
     if let Some(wanted) = TEST_USER_ZERO.get() {
         return wanted;
