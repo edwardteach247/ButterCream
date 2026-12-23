@@ -3,8 +3,12 @@
 // Not part of `crate::sources()`: each program's cache key takes what applies (`rules_for`).
 //
 // `V7-D2` full 97-pin audit vs `OptProfile::Auto` (`bitcode/opt.rs::opt_config_for`):
+// - `LARP_PROFILES_AUTO_BUDGET=1` (default OFF) routes 31/97 non-replacement-overlapping
+//   audited pins through `Auto`'s continuous per-loop VGPR pressure budget (preserving the
+//   5 `shaders/replace/` overlaps in that set: `2561af95`, `48e74d16`, `940c2635`,
+//   `d9fcb8a4`, `df11dcd0`).
 // - `LARP_RETIRE_PROFILE_PINS=1` (default OFF for safe A/B testing with `visual-guard` + `CardTimes`)
-//   retires **36 redundant pins** covered by `Auto`'s generalized register-pressure budgeting
+//   retires all **36 redundant pins** covered by `Auto`'s generalized register-pressure budgeting
 //   (exact table `RETIRED_PIN_CANDIDATES` in `bitcode/opt.rs`, logged once with count `36/97`):
 //   - 23 `AggressiveSinkRematWide` (`Auto` tier when `loop_backedge_vgprs > 80`)
 //   - 10 `WideLoads` (`Auto` default tier when `< 84` VGPRs)
