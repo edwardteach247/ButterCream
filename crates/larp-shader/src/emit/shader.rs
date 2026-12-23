@@ -3183,3 +3183,344 @@ mod w12d_tests {
         assert_eq!(sfi0_flags(&ps) & 0x4, 0, "PS with root UAV must not set SFI0 0x4");
     }
 }
+
+#[cfg(test)]
+mod wave64_min_lanes_gate {
+    use std::collections::{HashMap, HashSet};
+
+    use super::*;
+    use super::super::bitcode::{Bin, Term};
+    use super::super::by_hash::{Rule, tune_table};
+    use super::super::dxc_opt::{self, DxcOptMode, PostRematPolicy};
+    use super::super::lower::TEST_HOST_WAVE32;
+    use super::super::validator::Validator;
+    use crate::dxbc::{Container, FourCC, u32_at};
+
+    const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
+
+    struct HostWaveGuard(Option<bool>);
+    impl Drop for HostWaveGuard {
+        fn drop(&mut self) {
+            TEST_HOST_WAVE32.set(self.0);
+        }
+    }
+
+    fn build_wave64_cs(sm_minor: u32, threads: [u32; 3], use_extra_srv_space4: bool) -> Shader {
+        let mut s = Shader::new(false);
+        s.threads = Some(threads);
+        s.wave_size = Some(64);
+        s.min_sm_minor = sm_minor;
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+        let lane = s.op(b, "waveGetLaneIndex", Attr::ReadNone, i32t, 111, &[]);
+        let val = s.m.bin(b, Bin::Add, tid, lane);
+        let h_srv = if use_extra_srv_space4 {
+            let h0 = s.raw_srv_handle_in_space(4, 0);
+            let h1 = s.raw_srv_handle_in_space(4, 0);
+            assert_eq!(h0, h1, "raw_srv_handle_in_space(4, 0) must deduplicate");
+            h0
+        } else {
+            s.root_srv_handle(0)
+        };
+        let undef = s.m.undef(i32t);
+        let two = s.m.i32(2);
+        let byte_off = s.m.bin(b, Bin::Shl, tid, two);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let res_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let ld = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[h_srv, byte_off, undef, mask, align]);
+        let loaded = s.m.extract(b, ld, 0);
+        let out = s.m.bin(b, Bin::Add, val, loaded);
+        let h_uav = s.root_uav_handle(0);
+        let voidt = s.t.void;
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            voidt,
+            140,
+            &[h_uav, byte_off, undef, out, undef, undef, undef, mask, align],
+        );
+        s.m.terminate(b, Term::Ret);
+        s
+    }
+
+    fn parse_psv_wave_and_bindings(dxil: &[u8]) -> (u32, u32, u8, [u32; 3], Vec<(u8, u32, u32)>) {
+        let c = Container::parse(dxil).expect("parse DXBC");
+        let psv = c.part(FourCC(*b"PSV0")).expect("PSV0").data;
+        let info_sz = u32_at(psv, 0).expect("PSV0 info_sz") as usize;
+        assert!(info_sz >= 48 && 4 + info_sz <= psv.len(), "PSV0 info size {info_sz} invalid");
+        let info = &psv[4..4 + info_sz];
+        let min_wave = u32_at(info, 16).expect("PSV0 min_wave");
+        let max_wave = u32_at(info, 20).expect("PSV0 max_wave");
+        let stage = info[24];
+        let threads = [
+            u32_at(info, 36).expect("tx"),
+            u32_at(info, 40).expect("ty"),
+            u32_at(info, 44).expect("tz"),
+        ];
+        let mut pos = 4 + info_sz;
+        let res_cnt = u32_at(psv, pos).expect("PSV0 res_cnt") as usize;
+        pos += 4;
+        let mut bindings = Vec::with_capacity(res_cnt);
+        if res_cnt > 0 {
+            let res_sz = u32_at(psv, pos).expect("PSV0 res_sz") as usize;
+            pos += 4;
+            for i in 0..res_cnt {
+                let b = &psv[pos + i * res_sz..pos + (i + 1) * res_sz];
+                let kind = u32_at(b, 0).expect("res kind") as u8;
+                let space = u32_at(b, 4).expect("res space");
+                let lower = u32_at(b, 8).expect("res lower");
+                bindings.push((kind, space, lower));
+            }
+        }
+        (min_wave, max_wave, stage, threads, bindings)
+    }
+
+    fn parse_md_i32_list(body: &str) -> Vec<u32> {
+        body.split(',')
+            .filter_map(|tok| tok.trim().strip_prefix("i32 ").and_then(|n| n.trim().parse::<u32>().ok()))
+            .collect()
+    }
+
+    fn parse_entry_props(ir: &str) -> HashMap<u32, Vec<u32>> {
+        let mut nodes = HashMap::new();
+        for line in ir.lines() {
+            let line = line.trim();
+            if !line.starts_with('!') {
+                continue;
+            }
+            if let Some((lhs, rhs)) = line.split_once(" = ")
+                && let Some(body) = rhs.strip_prefix("!{").and_then(|s| s.strip_suffix('}'))
+            {
+                nodes.insert(lhs.to_string(), body.to_string());
+            }
+        }
+        let ep_ref = nodes
+            .get("!dx.entryPoints")
+            .expect("!dx.entryPoints missing")
+            .trim()
+            .to_string();
+        let ep_node = nodes.get(&ep_ref).expect("entry point node missing");
+        let ep_elems: Vec<&str> = ep_node.split(',').map(str::trim).collect();
+        assert!(ep_elems.len() >= 5, "entry point node malformed: {ep_node}");
+        let props_ref = ep_elems[4];
+        assert!(props_ref.starts_with('!'), "entry properties node missing: {ep_node}");
+        let props_body = nodes.get(props_ref).expect("props node body missing");
+        let tokens: Vec<&str> = props_body.split(',').map(str::trim).collect();
+        assert_eq!(tokens.len() % 2, 0, "entry props must be tag/value pairs: {props_body}");
+        let mut out = HashMap::new();
+        for pair in tokens.chunks_exact(2) {
+            if let Some(tag) = pair[0].strip_prefix("i32 ").and_then(|s| s.trim().parse::<u32>().ok()) {
+                let vals = if let Some(body) = nodes.get(pair[1]) {
+                    parse_md_i32_list(body)
+                } else {
+                    parse_md_i32_list(pair[1])
+                };
+                out.insert(tag, vals);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn sm66_67_emit_wave_size_tag_11_with_64_lanes() {
+        let _wave64 = HostWaveGuard(TEST_HOST_WAVE32.replace(Some(false)));
+        assert_eq!(super::super::lower::host_max_wave(), 64);
+        assert!(!super::super::lower::host_uses_wave32());
+        let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
+        for sm_minor in [6u32, 7] {
+            for threads in [[64u32, 1, 1], [8, 8, 1]] {
+                let s = build_wave64_cs(sm_minor, threads, false);
+                assert_eq!(s.effective_sm_minor(), sm_minor);
+                assert_eq!(s.host_threads(), Some([64, 1, 1]));
+                let mut dxil = dxc_opt::with_rust_dxc_opt(true, || {
+                    dxc_opt::with_rust_finalize(true, || s.finish())
+                });
+                let (min_w, max_w, stage, psv_threads, _) = parse_psv_wave_and_bindings(&dxil);
+                assert_eq!(stage, 5, "SM 6.{sm_minor} expected compute stage");
+                assert_eq!(psv_threads, [64, 1, 1]);
+                assert_eq!((min_w, max_w), (64, 64), "SM 6.{sm_minor} PSV0 wave lanes must be 64");
+                assert!(min_w >= 64, "SM 6.{sm_minor} min_wave_lanes regressed below 64: {min_w}");
+                if let Some(ir) = dxc_opt::disassemble_dxil(&dxil) {
+                    let props = parse_entry_props(&ir);
+                    assert_eq!(
+                        props.get(&11),
+                        Some(&vec![64]),
+                        "SM 6.{sm_minor} must emit kDxilWaveSizeTag (11) = {{64}}, got {props:?}"
+                    );
+                    assert!(
+                        !props.contains_key(&23),
+                        "SM 6.{sm_minor} must not emit kDxilWaveRangeTag (23), got {props:?}"
+                    );
+                }
+                if let Some(v) = validator.as_mut() {
+                    v.validate(&mut dxil).unwrap_or_else(|e| {
+                        panic!("SM 6.{sm_minor} Wave64 ({threads:?}) failed dxil.dll validation: {e}")
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sm68_69_emit_wave_range_tag_23_with_64_64_0() {
+        let _wave64 = HostWaveGuard(TEST_HOST_WAVE32.replace(Some(false)));
+        let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
+        for sm_minor in [8u32, 9] {
+            for threads in [[64u32, 1, 1], [8, 8, 1]] {
+                let s = build_wave64_cs(sm_minor, threads, false);
+                assert_eq!(s.effective_sm_minor(), sm_minor);
+                assert_eq!(s.host_threads(), Some([64, 1, 1]));
+                let mut dxil = dxc_opt::with_rust_dxc_opt(true, || {
+                    dxc_opt::with_rust_finalize(true, || s.finish())
+                });
+                let (min_w, max_w, stage, psv_threads, _) = parse_psv_wave_and_bindings(&dxil);
+                assert_eq!(stage, 5, "SM 6.{sm_minor} expected compute stage");
+                assert_eq!(psv_threads, [64, 1, 1]);
+                assert_eq!((min_w, max_w), (64, 64), "SM 6.{sm_minor} PSV0 wave lanes must be 64");
+                assert!(min_w >= 64, "SM 6.{sm_minor} min_wave_lanes regressed below 64: {min_w}");
+                if let Some(ir) = dxc_opt::disassemble_dxil(&dxil) {
+                    let props = parse_entry_props(&ir);
+                    assert_eq!(
+                        props.get(&23),
+                        Some(&vec![64, 64, 0]),
+                        "SM 6.{sm_minor} must emit kDxilWaveRangeTag (23) = {{64, 64, 0}}, got {props:?}"
+                    );
+                    assert!(
+                        !props.contains_key(&11),
+                        "SM 6.{sm_minor} must not emit kDxilWaveSizeTag (11), got {props:?}"
+                    );
+                }
+                if let Some(v) = validator.as_mut() {
+                    v.validate(&mut dxil).unwrap_or_else(|e| {
+                        panic!("SM 6.{sm_minor} Wave64 ({threads:?}) failed dxil.dll validation: {e}")
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn by_hash_wave_wide_and_lane_pairs_never_regress_to_wave32_on_wave64_host() {
+        let _wave64 = HostWaveGuard(TEST_HOST_WAVE32.replace(Some(false)));
+        assert_eq!(super::super::lower::host_max_wave(), 64);
+        assert!(!super::super::lower::host_uses_wave32());
+
+        let mut seen = HashSet::new();
+        let mut wave_wide = 0usize;
+        let mut wave_wide_made = 0usize;
+        let mut lane_pairs = 0usize;
+        for &(hash, rule) in WHOLE {
+            assert!(seen.insert(hash), "duplicate hash {hash:#018x} in by_hash/whole.rs");
+            match rule {
+                Rule::WaveWide => wave_wide += 1,
+                Rule::WaveWideMade => wave_wide_made += 1,
+                Rule::LanePairs => lane_pairs += 1,
+                Rule::ConsoleBranches | Rule::LocalWaves => continue,
+            }
+            // No tune_table override may downgrade a WaveWide / WaveWideMade / LanePairs shader.
+            if let Some(wm) = tune_table::tune_for(hash).and_then(|tv| tv.wave_mode) {
+                assert!(
+                    matches!(
+                        wm,
+                        tune_table::WaveMode::WaveWide
+                            | tune_table::WaveMode::WaveWideMade
+                            | tune_table::WaveMode::LanePairs
+                    ),
+                    "tune_table downgraded Wave64 rule {rule:?} on {hash:#018x} to {wm:?}"
+                );
+            }
+        }
+        assert!(wave_wide > 0 && wave_wide_made > 0 && lane_pairs > 0);
+        // NVIDIA-special-cased shadow cascade hash must likewise remain Wave64-safe.
+        let nv_cascade = 0x922e_1d0e_e1e1_9a85u64;
+        if let Some(wm) = tune_table::tune_for(nv_cascade).and_then(|tv| tv.wave_mode) {
+            assert_ne!(wm, tune_table::WaveMode::LocalWaves, "NVIDIA cascade must not downgrade");
+        }
+        // `pair_lanes` must reject shaders that are not already 64-lane compute waves.
+        let mut s32 = Shader::new(false);
+        s32.threads = Some([64, 1, 1]);
+        s32.wave_size = Some(32);
+        assert!(s32.pair_lanes(0).is_err(), "pair_lanes must reject non-Wave64 shaders");
+    }
+
+    #[test]
+    fn rust_finalize_emits_valid_sfi0_psv0_and_extra_srv_space4_without_dxc() {
+        // Exhaustively verify every non-`LARP_RUST_FINALIZE=0` combination selects pure-Rust
+        // finalization (never invoking `dxcompiler.dll` pass pipelines).
+        dxc_opt::with_rust_dxc_opt(true, || {
+            dxc_opt::with_rust_finalize(true, || {
+                for used_remat in [false, true] {
+                    for has_rt in [false, true] {
+                        for vgprs in [0usize, 32, 64, 128] {
+                            for policy in [
+                                PostRematPolicy::Off,
+                                PostRematPolicy::Cleanup,
+                                PostRematPolicy::Strict,
+                            ] {
+                                let mode = dxc_opt::select_mode(used_remat, has_rt, vgprs, policy);
+                                let expected = if used_remat {
+                                    DxcOptMode::SkipPostRemat
+                                } else {
+                                    DxcOptMode::RustFinalize
+                                };
+                                assert_eq!(mode, expected);
+                                assert!(mode.pass_names().is_empty());
+                            }
+                        }
+                    }
+                }
+            });
+        });
+        assert!(
+            dxc_opt::optimize_with_sfi0_mode(b"BC\xC0\xDE", &[0; 24], DxcOptMode::RustFinalize)
+                .is_none()
+        );
+        assert!(
+            dxc_opt::optimize_with_sfi0_mode(b"BC\xC0\xDE", &[0; 24], DxcOptMode::SkipPostRemat)
+                .is_none()
+        );
+
+        let before = dxc_opt::finalize_stats();
+        let mut s = build_wave64_cs(6, [64, 1, 1], true);
+        let _dead_cbv = s.root_cbv_handle(2);
+        let mut dxil = dxc_opt::with_rust_dxc_opt(true, || {
+            dxc_opt::with_rust_finalize(true, || s.finish())
+        });
+        let after = dxc_opt::finalize_stats();
+        assert!(after.0 > before.0, "rust_finalized must increment ({} -> {})", before.0, after.0);
+        if dxc_opt::active() {
+            assert!(
+                after.2 > before.2,
+                "double_write_saved must increment when dxc active ({} -> {})",
+                before.2,
+                after.2
+            );
+        }
+
+        let c = Container::parse(&dxil).expect("parse DXBC");
+        let sfi0 = c.part(FourCC(*b"SFI0")).expect("SFI0 missing").data;
+        assert_eq!(sfi0.len(), 8, "SFI0 must be 8 bytes");
+        let features = u64::from_le_bytes(sfi0.try_into().unwrap());
+        assert_ne!(features & 0x4000, 0, "SFI0 must report WAVE_OPS (0x4000), got {features:#x}");
+
+        let (min_w, max_w, stage, threads, bindings) = parse_psv_wave_and_bindings(&dxil);
+        assert_eq!((min_w, max_w, stage, threads), (64, 64, 5, [64, 1, 1]));
+        assert!(
+            bindings.contains(&(4, 4, 0)),
+            "PSV0 must include raw_srv_handle_in_space(4, 0) as (kind=4, space=4, reg=0), got {bindings:?}"
+        );
+        assert!(
+            !bindings.iter().any(|&(kind, _, reg)| kind == 1 && reg == 2),
+            "dead CBV b2 must be pruned by rust_dxil_finalize, got {bindings:?}"
+        );
+
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut dxil)
+                .expect("RustFinalize Wave64 shader with t0,space4 failed dxil.dll validation");
+        }
+    }
+}
