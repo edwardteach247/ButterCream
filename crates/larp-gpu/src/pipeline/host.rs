@@ -3583,6 +3583,16 @@ impl HostPipeline {
                                 headroom,
                                 quarantine_on,
                             ) && super::make::quarantine_tier_b_oom(ms_hash, ps_hash, hr);
+                            dump_bad_pso_from_desc(
+                                "tier_b_vs",
+                                hr,
+                                ms_hash,
+                                ps_hash.unwrap_or("none"),
+                                &expanded.vs_dxil,
+                                ps_bytes,
+                                depth_bounds,
+                                &vs_desc,
+                            );
                             if !quarantined {
                                 super::make::note_graphics_error(&e);
                             }
@@ -3707,6 +3717,16 @@ impl HostPipeline {
                                 None,
                             )),
                             Err(e) => {
+                                dump_bad_pso_from_desc(
+                                    "mesh_corner_legacy",
+                                    e.code().0 as u32,
+                                    first.hash.as_str(),
+                                    stages.get(1).map_or("none", |(ps, _, _, _)| ps.hash.as_str()),
+                                    &vs_dxil,
+                                    pixel_bytes,
+                                    depth_bounds,
+                                    &desc,
+                                );
                                 super::make::note_graphics_error(&e);
                                 try_tier_b_after_corner(
                                     e.code().0 as u32,
@@ -3808,6 +3828,18 @@ impl HostPipeline {
                                             )
                                         };
                                         if let Err(ref e) = made {
+                                            dump_bad_pso_from_desc(
+                                                "mesh_corner",
+                                                e.code().0 as u32,
+                                                first.hash.as_str(),
+                                                stages
+                                                    .get(1)
+                                                    .map_or("none", |(ps, _, _, _)| ps.hash.as_str()),
+                                                vs,
+                                                ps,
+                                                depth_bounds,
+                                                &desc,
+                                            );
                                             super::make::note_graphics_error(e);
                                             corner_hr.set(Some(e.code().0 as u32));
                                         }
@@ -4213,6 +4245,16 @@ impl HostPipeline {
             && super::make::out_of_memory(e)
         {
             // Not the geometry stage's fault: made again later, with it.
+            dump_bad_pso_from_desc(
+                "graphics",
+                e.code().0 as u32,
+                stages.first().map_or("none", |(s, _, _, _)| s.hash.as_str()),
+                stages.get(1).map_or("none", |(ps, _, _, _)| ps.hash.as_str()),
+                code_bytes(&desc.VS),
+                code_bytes(&desc.PS),
+                depth_bounds,
+                &desc,
+            );
             super::make::note_graphics_error(e);
             tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
             return None;
@@ -4240,6 +4282,16 @@ impl HostPipeline {
                 return Self::build(shaders, Some(g), quad, dynamic, true, LeanStages::None, allow_fixed);
             }
             Err(e) => {
+                dump_bad_pso_from_desc(
+                    "graphics",
+                    e.code().0 as u32,
+                    stages.first().map_or("none", |(s, _, _, _)| s.hash.as_str()),
+                    stages.get(1).map_or("none", |(ps, _, _, _)| ps.hash.as_str()),
+                    code_bytes(&desc.VS),
+                    code_bytes(&desc.PS),
+                    depth_bounds,
+                    &desc,
+                );
                 super::make::note_graphics_error(&e);
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
@@ -5447,6 +5499,255 @@ fn tier_b_oom_should_quarantine(
         && commit_headroom_bytes.is_some_and(|free| free >= MIN_COMMIT_HEADROOM)
 }
 
+static DUMP_BAD_PSO_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+const BAD_PSO_DUMP_CAP: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BadPsoKey {
+    kind: String,
+    first_hash: String,
+    ps_hash: String,
+    hr: u32,
+}
+
+struct BadPsoDump<'a> {
+    kind: &'a str,
+    hr: u32,
+    first_hash: &'a str,
+    ps_hash: &'a str,
+    vs_dxil: &'a [u8],
+    ps_dxil: &'a [u8],
+    depth_bounds: bool,
+    sample_mask: u32,
+    samples: DXGI_SAMPLE_DESC,
+    depth_format: DXGI_FORMAT,
+    targets: D3D12_RT_FORMAT_ARRAY,
+    blend: &'a D3D12_BLEND_DESC,
+    depth: &'a D3D12_DEPTH_STENCIL_DESC,
+    raster: &'a D3D12_RASTERIZER_DESC,
+    flags: D3D12_PIPELINE_STATE_FLAGS,
+}
+
+fn parse_dump_bad_pso_dir(val: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    let val = val?;
+    if val.is_empty() {
+        return None;
+    }
+    if let Some(s) = val.to_str() {
+        let t = s.trim();
+        if t.is_empty() || t == "0" || t.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        return Some(std::path::PathBuf::from(t));
+    }
+    Some(std::path::PathBuf::from(val))
+}
+
+fn dump_bad_pso_dir() -> Option<&'static std::path::Path> {
+    DUMP_BAD_PSO_DIR
+        .get_or_init(|| parse_dump_bad_pso_dir(std::env::var_os("LARP_DUMP_BAD_PSO").as_deref()))
+        .as_deref()
+}
+
+/// Extract the `SFI0` u64 shader feature flags from a DXBC/DXIL container.
+fn parse_dxbc_sfi0(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() < 32 || &bytes[0..4] != b"DXBC" {
+        return None;
+    }
+    let part_count = u32::from_le_bytes(bytes[28..32].try_into().ok()?) as usize;
+    let table_end = 32usize.checked_add(part_count.checked_mul(4)?)?;
+    if table_end > bytes.len() {
+        return None;
+    }
+    for i in 0..part_count {
+        let entry = 32 + i * 4;
+        let off = u32::from_le_bytes(bytes[entry..entry + 4].try_into().ok()?) as usize;
+        let header_end = off.checked_add(8)?;
+        if header_end > bytes.len() {
+            continue;
+        }
+        if &bytes[off..off + 4] == b"SFI0" {
+            let size = u32::from_le_bytes(bytes[off + 4..header_end].try_into().ok()?) as usize;
+            let payload_end = header_end.checked_add(size)?;
+            if size < 8 || payload_end > bytes.len() {
+                return None;
+            }
+            return Some(u64::from_le_bytes(
+                bytes[header_end..header_end + 8].try_into().ok()?,
+            ));
+        }
+    }
+    None
+}
+
+fn sanitize_dump_token(s: &str) -> String {
+    if s.is_empty() {
+        return "none".to_owned();
+    }
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn fmt_opt_sfi0(v: Option<u64>) -> String {
+    v.map_or_else(|| "none".to_owned(), |bits| format!("{bits:#018x}"))
+}
+
+fn dump_bad_pso_to(
+    dir: &std::path::Path,
+    seen: &mut std::collections::HashSet<BadPsoKey>,
+    dump: &BadPsoDump<'_>,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    if seen.len() >= BAD_PSO_DUMP_CAP {
+        return Ok(None);
+    }
+    let key = BadPsoKey {
+        kind: dump.kind.to_owned(),
+        first_hash: dump.first_hash.to_owned(),
+        ps_hash: dump.ps_hash.to_owned(),
+        hr: dump.hr,
+    };
+    if !seen.insert(key) {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(dir)?;
+    let stem = format!(
+        "{}_{}_{}",
+        sanitize_dump_token(dump.kind),
+        sanitize_dump_token(dump.first_hash),
+        sanitize_dump_token(dump.ps_hash),
+    );
+    let vs_path = dir.join(format!("{stem}.vs.dxil"));
+    std::fs::write(&vs_path, dump.vs_dxil)?;
+    if !dump.ps_dxil.is_empty() {
+        let ps_path = dir.join(format!("{stem}.ps.dxil"));
+        std::fs::write(&ps_path, dump.ps_dxil)?;
+    }
+    let vs_sfi0 = parse_dxbc_sfi0(dump.vs_dxil);
+    let ps_sfi0 = parse_dxbc_sfi0(dump.ps_dxil);
+    let rt_count = (dump.targets.NumRenderTargets as usize).min(dump.targets.RTFormats.len());
+    let targets = &dump.targets.RTFormats[..rt_count];
+    let meta = format!(
+        "kind={}\n\
+         hr={:#010x}\n\
+         first_hash={}\n\
+         ps_hash={}\n\
+         vs_len={}\n\
+         ps_len={}\n\
+         vs_sfi0={}\n\
+         ps_sfi0={}\n\
+         depth_bounds={}\n\
+         sample_mask={:#x}\n\
+         samples={:?}\n\
+         depth_format={:?}\n\
+         targets={:?}\n\
+         blend={:?}\n\
+         depth={:?}\n\
+         raster={:?}\n\
+         flags={:?}\n",
+        dump.kind,
+        dump.hr,
+        dump.first_hash,
+        dump.ps_hash,
+        dump.vs_dxil.len(),
+        dump.ps_dxil.len(),
+        fmt_opt_sfi0(vs_sfi0),
+        fmt_opt_sfi0(ps_sfi0),
+        dump.depth_bounds,
+        dump.sample_mask,
+        dump.samples,
+        dump.depth_format,
+        targets,
+        dump.blend,
+        dump.depth,
+        dump.raster,
+        dump.flags,
+    );
+    let meta_path = dir.join(format!("{stem}.meta.txt"));
+    std::fs::write(&meta_path, meta)?;
+    Ok(Some(meta_path))
+}
+
+fn dump_bad_pso(dump: &BadPsoDump<'_>) {
+    let Some(dir) = dump_bad_pso_dir() else {
+        return;
+    };
+    static SEEN: OnceLock<std::sync::Mutex<std::collections::HashSet<BadPsoKey>>> =
+        OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let Ok(mut guard) = seen.lock() else {
+        return;
+    };
+    let res = dump_bad_pso_to(dir, &mut guard, dump);
+    drop(guard);
+    match res {
+        Ok(Some(meta_path)) => {
+            let ps_sfi0 = parse_dxbc_sfi0(dump.ps_dxil);
+            tracing::info!(
+                path = %meta_path.display(),
+                kind = dump.kind,
+                hr = format_args!("{:#010x}", dump.hr),
+                first_hash = dump.first_hash,
+                ps_hash = dump.ps_hash,
+                ps_sfi0 = %fmt_opt_sfi0(ps_sfi0),
+                "bad PSO dumped via LARP_DUMP_BAD_PSO"
+            );
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                kind = dump.kind,
+                hr = format_args!("{:#010x}", dump.hr),
+                error = %e,
+                "failed to dump bad PSO via LARP_DUMP_BAD_PSO"
+            );
+        }
+    }
+}
+
+fn dump_bad_pso_from_desc(
+    kind: &str,
+    hr: u32,
+    first_hash: &str,
+    ps_hash: &str,
+    vs_dxil: &[u8],
+    ps_dxil: &[u8],
+    depth_bounds: bool,
+    desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+) {
+    if dump_bad_pso_dir().is_none() || super::blobs::passed_over() {
+        return;
+    }
+    let targets = D3D12_RT_FORMAT_ARRAY {
+        RTFormats: desc.RTVFormats,
+        NumRenderTargets: desc.NumRenderTargets,
+    };
+    dump_bad_pso(&BadPsoDump {
+        kind,
+        hr,
+        first_hash,
+        ps_hash,
+        vs_dxil,
+        ps_dxil,
+        depth_bounds,
+        sample_mask: desc.SampleMask,
+        samples: desc.SampleDesc,
+        depth_format: desc.DSVFormat,
+        targets,
+        blend: &desc.BlendState,
+        depth: &desc.DepthStencilState,
+        raster: &desc.RasterizerState,
+        flags: desc.Flags,
+    });
+}
+
 #[cfg(test)]
 mod graphics_state_tests {
     use super::*;
@@ -6399,5 +6700,162 @@ mod graphics_state_tests {
                 ..
             }
         ));
+    }
+
+    fn make_test_dxbc(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let header_size = 32 + parts.len() * 4;
+        let mut out = vec![0u8; header_size];
+        out[0..4].copy_from_slice(b"DXBC");
+        out[20..22].copy_from_slice(&1u16.to_le_bytes());
+        out[28..32].copy_from_slice(&(parts.len() as u32).to_le_bytes());
+        for (i, (tag, payload)) in parts.iter().enumerate() {
+            let off = out.len() as u32;
+            out[32 + i * 4..36 + i * 4].copy_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(*tag);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        let total = out.len() as u32;
+        out[24..28].copy_from_slice(&total.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn parse_dxbc_sfi0_handles_valid_missing_and_corrupt_inputs() {
+        let bits = 0x0000_0000_0006_0001u64;
+        let valid = make_test_dxbc(&[(b"ISG1", &[0u8; 4]), (b"SFI0", &bits.to_le_bytes())]);
+        assert_eq!(parse_dxbc_sfi0(&valid), Some(bits));
+
+        let missing = make_test_dxbc(&[(b"ISG1", &[0u8; 4]), (b"OSG1", &[0u8; 8])]);
+        assert_eq!(parse_dxbc_sfi0(&missing), None);
+
+        // Empty / non-DXBC / short header.
+        assert_eq!(parse_dxbc_sfi0(&[]), None);
+        assert_eq!(parse_dxbc_sfi0(b"NOT_DXBC_HEADER_12345678901234567890"), None);
+        assert_eq!(parse_dxbc_sfi0(&valid[..20]), None);
+
+        // Part table truncated.
+        let mut bad_table = valid.clone();
+        bad_table[28..32].copy_from_slice(&99u32.to_le_bytes());
+        assert_eq!(parse_dxbc_sfi0(&bad_table), None);
+
+        // SFI0 payload declared shorter than 8 bytes.
+        let short_sfi0 = make_test_dxbc(&[(b"SFI0", &0u32.to_le_bytes())]);
+        assert_eq!(parse_dxbc_sfi0(&short_sfi0), None);
+
+        // SFI0 payload truncated past EOF.
+        let mut eof_trunc = make_test_dxbc(&[(b"SFI0", &bits.to_le_bytes())]);
+        eof_trunc.truncate(eof_trunc.len() - 1);
+        assert_eq!(parse_dxbc_sfi0(&eof_trunc), None);
+
+        // Out-of-bounds earlier part offset is skipped cleanly.
+        let mut bad_first_off = make_test_dxbc(&[(b"ISG1", &[0u8; 4]), (b"SFI0", &bits.to_le_bytes())]);
+        bad_first_off[32..36].copy_from_slice(&0xFFFF_0000u32.to_le_bytes());
+        assert_eq!(parse_dxbc_sfi0(&bad_first_off), Some(bits));
+    }
+
+    #[test]
+    fn parse_dump_bad_pso_dir_disables_empty_zero_and_off() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_dump_bad_pso_dir(None), None);
+        assert_eq!(parse_dump_bad_pso_dir(Some(OsStr::new(""))), None);
+        assert_eq!(parse_dump_bad_pso_dir(Some(OsStr::new("   "))), None);
+        assert_eq!(parse_dump_bad_pso_dir(Some(OsStr::new("0"))), None);
+        assert_eq!(parse_dump_bad_pso_dir(Some(OsStr::new("off"))), None);
+        assert_eq!(parse_dump_bad_pso_dir(Some(OsStr::new("OFF"))), None);
+        assert_eq!(
+            parse_dump_bad_pso_dir(Some(OsStr::new(r"C:\tmp\bad_pso"))),
+            Some(std::path::PathBuf::from(r"C:\tmp\bad_pso"))
+        );
+    }
+
+    #[test]
+    fn dump_bad_pso_to_writes_files_and_deduplicates() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp_bad_pso_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let vs = make_test_dxbc(&[(b"SFI0", &0x01u64.to_le_bytes())]);
+        let ps = make_test_dxbc(&[(b"SFI0", &0x02_0000u64.to_le_bytes())]);
+        let blend = D3D12_BLEND_DESC::default();
+        let depth = D3D12_DEPTH_STENCIL_DESC::default();
+        let raster = D3D12_RASTERIZER_DESC::default();
+        let mut targets = D3D12_RT_FORMAT_ARRAY::default();
+        targets.NumRenderTargets = 1;
+        targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let dump = BadPsoDump {
+            kind: "tier_b_vs",
+            hr: 0x8007_000E,
+            first_hash: "aaaa1111bbbb2222",
+            ps_hash: "cccc3333dddd4444",
+            vs_dxil: &vs,
+            ps_dxil: &ps,
+            depth_bounds: true,
+            sample_mask: 0xffff_ffff,
+            samples: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            depth_format: DXGI_FORMAT_D32_FLOAT,
+            targets,
+            blend: &blend,
+            depth: &depth,
+            raster: &raster,
+            flags: D3D12_PIPELINE_STATE_FLAG_NONE,
+        };
+        let mut seen = std::collections::HashSet::new();
+
+        let first = dump_bad_pso_to(&dir, &mut seen, &dump).unwrap();
+        assert!(first.is_some());
+        let vs_path = dir.join("tier_b_vs_aaaa1111bbbb2222_cccc3333dddd4444.vs.dxil");
+        let ps_path = dir.join("tier_b_vs_aaaa1111bbbb2222_cccc3333dddd4444.ps.dxil");
+        let meta_path = dir.join("tier_b_vs_aaaa1111bbbb2222_cccc3333dddd4444.meta.txt");
+        assert_eq!(std::fs::read(&vs_path).unwrap(), vs);
+        assert_eq!(std::fs::read(&ps_path).unwrap(), ps);
+        let meta = std::fs::read_to_string(&meta_path).unwrap();
+        assert!(meta.contains("kind=tier_b_vs"));
+        assert!(meta.contains("hr=0x8007000e"));
+        assert!(meta.contains("vs_sfi0=0x0000000000000001"));
+        assert!(meta.contains("ps_sfi0=0x0000000000020000"));
+        assert!(meta.contains("depth_bounds=true"));
+        assert!(meta.contains("sample_mask=0xffffffff"));
+
+        // Duplicate (kind, first_hash, ps_hash, hr) is skipped.
+        let dup = dump_bad_pso_to(&dir, &mut seen, &dump).unwrap();
+        assert!(dup.is_none());
+
+        // Empty PS skips writing .ps.dxil.
+        let no_ps_dump = BadPsoDump {
+            ps_hash: "none",
+            ps_dxil: &[],
+            ..dump
+        };
+        assert!(dump_bad_pso_to(&dir, &mut seen, &no_ps_dump).unwrap().is_some());
+        assert!(dir.join("tier_b_vs_aaaa1111bbbb2222_none.vs.dxil").exists());
+        assert!(!dir.join("tier_b_vs_aaaa1111bbbb2222_none.ps.dxil").exists());
+
+        // Cap at BAD_PSO_DUMP_CAP stops further dumps.
+        while seen.len() < BAD_PSO_DUMP_CAP {
+            let idx = seen.len();
+            let key = BadPsoKey {
+                kind: "cap".to_owned(),
+                first_hash: format!("{idx:016x}"),
+                ps_hash: "none".to_owned(),
+                hr: 0x8007_000E,
+            };
+            seen.insert(key);
+        }
+        let capped_dump = BadPsoDump {
+            first_hash: "ffffffffffffffff",
+            ps_hash: "none",
+            ps_dxil: &[],
+            ..dump
+        };
+        assert!(dump_bad_pso_to(&dir, &mut seen, &capped_dump).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -408,6 +408,7 @@ static PAR_BCPACK_POOL_JOBS: AtomicU64 = AtomicU64::new(0);
 static PAR_BCPACK_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_REQS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_DIRECT_HITS: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_BATCH_DIRECT_HITS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_READ_US_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_DECODE_US_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_MAX_US: AtomicU64 = AtomicU64::new(0);
@@ -421,6 +422,7 @@ static SOLO_PRECHECK_SPLITS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_HITS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_INSERTS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_REPEAT_SEEN: AtomicU64 = AtomicU64::new(0);
+static ZLIB_CACHE_IO_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static STAGE0_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
 /// `LARP_DSTORAGE_UNINIT_SCRATCH` (default ON; `=0|off|false|no` burn-in kill-switch):
@@ -564,18 +566,22 @@ fn maybe_log_stage0_stats() {
     let uninit_allocs = UNINIT_ALIGNED_ALLOCS.load(Ordering::Relaxed);
     let zlib_rs_fallbacks = ZLIB_RS_FALLBACKS.load(Ordering::Relaxed);
     let solo_precheck_splits = SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed);
+    let large_zlib_batch_direct_hits = LARGE_ZLIB_BATCH_DIRECT_HITS.load(Ordering::Relaxed);
     let zlib_cache_large_hits = ZLIB_CACHE_LARGE_HITS.load(Ordering::Relaxed);
     let zlib_cache_large_inserts = ZLIB_CACHE_LARGE_INSERTS.load(Ordering::Relaxed);
     let zlib_cache_large_repeat_seen = ZLIB_CACHE_LARGE_REPEAT_SEEN.load(Ordering::Relaxed);
+    let zlib_cache_io_skipped = ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed);
     if large_reqs == 0
         && pool_batches == 0
         && unified_batches == 0
         && uninit_allocs == 0
         && zlib_rs_fallbacks == 0
         && solo_precheck_splits == 0
+        && large_zlib_batch_direct_hits == 0
         && zlib_cache_large_hits == 0
         && zlib_cache_large_inserts == 0
         && zlib_cache_large_repeat_seen == 0
+        && zlib_cache_io_skipped == 0
     {
         return;
     }
@@ -586,6 +592,7 @@ fn maybe_log_stage0_stats() {
         unbuf_cap_mib = current_unbuf_retain_cap() >> 20,
         large_zlib_reqs = large_reqs,
         large_zlib_direct_hits = LARGE_ZLIB_DIRECT_HITS.load(Ordering::Relaxed),
+        large_zlib_batch_direct_hits,
         large_zlib_read_ms_total = LARGE_ZLIB_READ_US_TOTAL.load(Ordering::Relaxed) / 1000,
         large_zlib_decode_ms_total = LARGE_ZLIB_DECODE_US_TOTAL.load(Ordering::Relaxed) / 1000,
         large_zlib_max_ms = LARGE_ZLIB_MAX_US.load(Ordering::Relaxed) / 1000,
@@ -593,6 +600,7 @@ fn maybe_log_stage0_stats() {
         zlib_cache_large_hits,
         zlib_cache_large_inserts,
         zlib_cache_large_repeat_seen,
+        zlib_cache_io_skipped,
         large_scratch_hits = LARGE_SCRATCH_HITS.load(Ordering::Relaxed),
         large_scratch_allocs = LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed),
         uninit_aligned_allocs = uninit_allocs,
@@ -2857,12 +2865,33 @@ impl BatchScratch {
         if self.aligned_bufs.len() >= WORK_BATCH_BULK || cap == 0 || cap > retain_cap {
             return;
         }
-        if cap > UNBUFFERED_SCRATCH_CAP
+        let is_large = cap > UNBUFFERED_SCRATCH_CAP;
+        if is_large
             && self.aligned_bufs.iter().any(|b| b.cap() > UNBUFFERED_SCRATCH_CAP)
         {
             return;
         }
-        if self.total_capacity().saturating_add(cap) <= batch_scratch_total_cap(retain_cap) {
+        let total_cap = batch_scratch_total_cap(retain_cap);
+        if is_large && self.total_capacity().saturating_add(cap) > total_cap {
+            // Only evict plain `Vec<u8>` buffers if aligned buffers alone leave
+            // room for the single hot large `AlignedBuf` within `total_cap`.
+            let aligned_total: usize = self.aligned_bufs.iter().map(AlignedBuf::cap).sum();
+            if aligned_total.saturating_add(cap) <= total_cap {
+                let mut total = self.total_capacity();
+                while total.saturating_add(cap) > total_cap && !self.bufs.is_empty() {
+                    let victim = self
+                        .bufs
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|&(i, b)| (b.capacity(), i))
+                        .map(|(i, _)| i)
+                        .unwrap();
+                    let removed = self.bufs.swap_remove(victim);
+                    total = total.saturating_sub(removed.capacity());
+                }
+            }
+        }
+        if self.total_capacity().saturating_add(cap) <= total_cap {
             self.aligned_bufs.push(buf);
         }
     }
@@ -2899,8 +2928,9 @@ impl BatchScratch {
         };
         let mut kept = 0usize;
         let mut freed = 0usize;
-        self.bufs.retain(|v| {
-            let cap = v.capacity();
+        // Retain hot aligned unbuffered scratch before plain `Vec<u8>` buffers.
+        self.aligned_bufs.retain(|b| {
+            let cap = b.cap();
             if cap <= budget && kept.saturating_add(cap) <= budget {
                 kept += cap;
                 true
@@ -2909,8 +2939,8 @@ impl BatchScratch {
                 false
             }
         });
-        self.aligned_bufs.retain(|b| {
-            let cap = b.cap();
+        self.bufs.retain(|v| {
+            let cap = v.capacity();
             if cap <= budget && kept.saturating_add(cap) <= budget {
                 kept += cap;
                 true
@@ -2931,6 +2961,32 @@ impl BatchScratch {
         scratch::record_released_idle(freed);
         freed
     }
+}
+
+/// Returns `true` (and increments `ZLIB_CACHE_IO_SKIPPED`) when a file-backed
+/// plain-`ZLIB` request is already resident in `cache`, so archive/disk-store I/O
+/// can be skipped cleanly before issuing NVMe reads.
+#[inline]
+fn should_skip_zlib_cache_io(
+    cache: &ZlibRamCache,
+    request: &Request,
+    fid: Option<&store::FileId>,
+) -> bool {
+    let options = request.options;
+    if (options & (ZLIB | BCPACK) != ZLIB)
+        || (options & (PAGE_DESTINATION | MEMORY_SOURCE) != 0)
+        || !cache.accepts(request.destination_size as usize)
+    {
+        return false;
+    }
+    let Some(fid) = fid else {
+        return false;
+    };
+    if cache.contains(&ZlibKey::File(store::Key::of(fid, request))) {
+        ZLIB_CACHE_IO_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    false
 }
 
 /// Checks whether a job inside a worker batch should be pre-read concurrently
@@ -2963,15 +3019,8 @@ fn batch_needs_archive_read(request: &Request, into: Option<&Destination>) -> bo
             }
         }
     }
-    if bc == 0 && options & ZLIB != 0 {
-        let size = request.destination_size as usize;
-        if zlib_ram_cache().accepts(size) {
-            if let Some(fid) = file_id(request) {
-                if zlib_ram_cache().contains(&ZlibKey::File(store::Key::of(fid, request))) {
-                    return false;
-                }
-            }
-        }
+    if should_skip_zlib_cache_io(zlib_ram_cache(), request, file_id(request)) {
+        return false;
     }
     check_file_range(request).is_ok()
 }
@@ -3594,12 +3643,8 @@ fn work(
                 // Check in-RAM zlib chunk cache before planning a disk-store IoRing read
                 // so hot repeated chunks serve from RAM with zero disk I/O even when
                 // `LARP_DSTORAGE_STORE_ZLIB=1`.
-                if bc == 0 && (opts & ZLIB != 0) && zlib_ram_cache().accepts(req.destination_size as usize) {
-                    if let Some(fid) = file_id(req)
-                        && zlib_ram_cache().contains(&ZlibKey::File(store::Key::of(fid, req)))
-                    {
-                        continue;
-                    }
+                if should_skip_zlib_cache_io(zlib_ram_cache(), req, file_id(req)) {
+                    continue;
                 }
                 if bc != 0 || ((opts & ZLIB != 0) && store_zlib_enabled()) {
                     if let (Some(_), Some(wanted)) = (store_handles, store_wanted(req, file_id(req)))
@@ -3792,12 +3837,15 @@ fn work(
                         });
                     }
                     drop(ops);
-                    for slot in &mut batch_slots {
+                    for (idx, slot) in batch_slots.iter_mut().enumerate() {
                         if let Some(BatchSlot::ArchiveAligned { buf, range, op, .. }) = slot
                             && let Some(Ok(done)) = batch_op_results.get(*op).copied()
                         {
                             // SAFETY: `ioring::read_batch` wrote contiguous bytes `[0..done]`.
                             unsafe { buf.assume_init(done.min(range.len)) };
+                            if is_large_solo_zlib(&batch[idx].request) {
+                                LARGE_ZLIB_BATCH_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 }));
@@ -3839,6 +3887,7 @@ fn work(
                 && !req.destination.is_null()
                 && req_len >= LARGE_ZLIB_DIRECT_MIN_SRC
                 && (req.destination_size as usize) >= LARGE_ZLIB_DST_BYTES
+                && !should_skip_zlib_cache_io(zlib_ram_cache(), req, file_id(req))
                 && batch_needs_archive_read(req, job.into.as_ref())
             {
                 let foreground = read_is_foreground(mip_normal, job.class, job.into.as_ref());
@@ -4041,9 +4090,10 @@ fn work(
             };
             for (job, slot) in serial_items {
                 stats::started(job.queued);
+                let direct_aligned = matches!(slot.as_ref(), Some(BatchSlot::ArchiveAligned { .. }));
                 let (result, give_back, elapsed_us) =
                     execute_batch_slot(&job, slot, &batch_op_results, next.as_ref(), mip_normal);
-                record_completed(job, result, give_back, elapsed_us, 0, false);
+                record_completed(job, result, give_back, elapsed_us, 0, direct_aligned);
             }
             for finished in done_parallel.into_iter().flatten() {
                 let (job, result, give_back, elapsed_us) = finished;
@@ -4057,6 +4107,8 @@ fn work(
             for (idx, job) in batch.drain(..).enumerate() {
                 stats::started(job.queued);
                 let slot = batch_slots.get_mut(idx).and_then(Option::take);
+                let direct_aligned =
+                    single_direct_hit || matches!(slot.as_ref(), Some(BatchSlot::ArchiveAligned { .. }));
                 // Keep priority shield strictly scoped to a single eligible
                 // job on a primary reader (`!burst && reader < 2`). Always drop
                 // before any contended lock, detile push, or diagnostics mutex.
@@ -4067,7 +4119,7 @@ fn work(
                 let (result, give_back, elapsed_us) =
                     execute_batch_slot(&job, slot, &batch_op_results, next.as_ref(), mip_normal);
                 drop(protection);
-                record_completed(job, result, give_back, elapsed_us, single_read_us, single_direct_hit);
+                record_completed(job, result, give_back, elapsed_us, single_read_us, direct_aligned);
             }
         }
         maybe_log_stage0_stats();
@@ -4301,6 +4353,7 @@ impl Lanes {
     /// batch (`oldest`) or least-bytes lane (`fair`), preserving ButterCream's
     /// split-lane `fast_only` isolation and bounded `MAX_HOL_BYPASS` when the
     /// winning read temporarily exceeds remaining staging space.
+    #[cfg(test)]
     fn start(&mut self, fast_only: bool) -> Option<Job> {
         self.start_inner(fast_only, false)
     }
@@ -4509,11 +4562,13 @@ impl Lanes {
         let mut bytes = 0u64;
         let mut bcpack_dst = 0u64;
         let mut zlib_dst = 0u64;
+        let mut has_heavy_job = false;
         for _ in 0..max_batch.max(1) {
-            // Under `par_large`, split BEFORE popping a solo-eligible large ZLIB job
-            // when `out` is non-empty so it starts the next batch with `batch.len() == 1`
-            // and qualifies for the zero-copy unbuffered `AlignedBuf` direct path.
-            let stop_before_large_zlib = par_large && !out.is_empty();
+            // Under `par_large`, coalesce small plain/ZLIB reads with one large ZLIB
+            // read in a single concurrent `SubmitIoRing` (`ArchiveAligned`), and only
+            // split BEFORE popping a large solo ZLIB job when `out` already holds a
+            // heavy job (large ZLIB, >= 4 MiB ZLIB dst, or any BCPack job).
+            let stop_before_large_zlib = par_large && has_heavy_job;
             let Some(job) = self.start_inner(fast_only, stop_before_large_zlib) else {
                 break;
             };
@@ -4522,15 +4577,22 @@ impl Lanes {
             let opts = job.request.options;
             if (opts & BCPACK) != 0 {
                 bcpack_dst = bcpack_dst.saturating_add(u64::from(job.request.destination_size));
+                has_heavy_job = true;
             } else if (opts & ZLIB) != 0 {
                 zlib_dst = zlib_dst.saturating_add(u64::from(job.request.destination_size));
+                if zlib_dst >= LARGE_ZLIB_DST_BYTES as u64 {
+                    has_heavy_job = true;
+                }
+            }
+            if solo_zlib {
+                has_heavy_job = true;
             }
             bytes = bytes.saturating_add(src_sz);
             out.push(job);
             // BCPack textures and multi-MiB ZLIB chunks (`0xcc0000` = 12.75 MiB)
-            // take milliseconds of CPU decode; cap cumulative decoded output bytes
-            // per worker batch so peer bulk workers grab subsequent large chunks
-            // immediately and trailing small reads are never trapped behind one inflate.
+            // take milliseconds of CPU decode; break immediately after pushing one
+            // large ZLIB job or hitting cumulative caps so peer workers grab the next
+            // heavy chunk immediately while trailing reads remain unblocked.
             if solo_zlib
                 || bcpack_dst >= max_bcpack_dst
                 || zlib_dst >= max_zlib_dst
@@ -8428,6 +8490,67 @@ mod queue_tests {
         let big = bs.take_aligned(6 << 20, 4096).unwrap();
         bs.give_aligned(big, 6 << 20);
         assert!(!bs.holding(), "4 MiB tight cap must drop 6 MiB aligned buf immediately");
+
+        // Plain `Vec<u8>` buffers must NOT starve a single hot large `AlignedBuf`:
+        // `give_aligned` evicts excess plain buffers (keeping `total_capacity() <= total_cap`),
+        // and `trim_at` retains `aligned_bufs` before `bufs`.
+        LARGE_UNBUF_CAP.store(MID_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        let mut bs_evict = BatchScratch::new();
+        for sz in [4 << 20, 4 << 20, 2 << 20] {
+            let mut v = Vec::with_capacity(sz);
+            v.resize(sz, 0x33);
+            bs_evict.give_retained(v, sz);
+        }
+        assert_eq!(bs_evict.bufs.len(), 3);
+        assert_eq!(bs_evict.total_capacity(), 10 << 20);
+        let hot = bs_evict.take_aligned(6 << 20, 4096).unwrap();
+        let hot_ptr = hot.as_ptr();
+        bs_evict.give_aligned(hot, 6 << 20);
+        assert_eq!(bs_evict.aligned_bufs.len(), 1, "6 MiB AlignedBuf must be retained despite plain bufs");
+        assert!(
+            bs_evict.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_MID,
+            "evicting plain bufs must enforce 12 MiB total cap"
+        );
+        let hot_reused = bs_evict.take_aligned(6 << 20, 4096).unwrap();
+        assert_eq!(hot_reused.as_ptr(), hot_ptr, "re-take must reuse retained 6 MiB AlignedBuf");
+        bs_evict.give_aligned(hot_reused, 6 << 20);
+        assert!(bs_evict.release_idle() > 0);
+
+        // Feasibility guard: if `aligned_bufs` alone prevent fitting inside `total_cap`,
+        // `give_aligned` must NOT evict plain `bufs` pointlessly.
+        let mut bs_nofit = BatchScratch::new();
+        let p_keep = Vec::with_capacity(2 << 20);
+        bs_nofit.give_retained(p_keep, 0);
+        let al1 = bs_nofit.take_aligned(4 << 20, 4096).unwrap();
+        let al2 = bs_nofit.take_aligned(4 << 20, 4096).unwrap();
+        bs_nofit.give_aligned(al1, 4 << 20);
+        bs_nofit.give_aligned(al2, 4 << 20);
+        let al_big = bs_nofit.take_aligned(6 << 20, 4096).unwrap();
+        bs_nofit.give_aligned(al_big, 6 << 20);
+        assert_eq!(bs_nofit.bufs.len(), 1, "plain buf must stay when aligned_bufs alone exceed cap");
+        assert_eq!(bs_nofit.aligned_bufs.len(), 2);
+        assert!(bs_nofit.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_MID);
+        assert!(bs_nofit.release_idle() > 0);
+
+        // `trim_at` retains `aligned_bufs` BEFORE `bufs` when budget only fits one.
+        let mut bs_trim = BatchScratch::new();
+        let t_plain = Vec::with_capacity(4 << 20);
+        bs_trim.give_retained(t_plain, 0);
+        let t_aligned = bs_trim.take_aligned(6 << 20, 4096).unwrap();
+        let t_aligned_ptr = t_aligned.as_ptr();
+        bs_trim.give_aligned(t_aligned, 6 << 20);
+        let t0 = std::time::Instant::now();
+        let mut freed = 0usize;
+        for w in 0..4u32 {
+            bs_trim.tracker.note(2 << 20);
+            freed += bs_trim.trim_at(t0 + scratch::WINDOW * (w + 1));
+        }
+        assert_eq!(freed, 4 << 20, "trim_at must drop 4 MiB plain Vec before 6 MiB AlignedBuf");
+        assert_eq!(bs_trim.bufs.len(), 0);
+        assert_eq!(bs_trim.aligned_bufs.len(), 1);
+        assert_eq!(bs_trim.aligned_bufs[0].as_ptr(), t_aligned_ptr);
+        assert!(bs_trim.release_idle() > 0);
+
         LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
     }
 
@@ -8587,39 +8710,61 @@ mod queue_tests {
     }
 
     #[test]
-    fn start_batch_precheck_isolates_large_zlib_between_small_jobs_fifo() {
-        let mut lanes = test_lanes(128 << 20);
-        let lane = lanes.lanes.get_mut(&0).unwrap();
+    fn start_batch_coalesces_small_with_one_large_zlib_and_splits_heavy_collisions() {
         let reqs = [
             // Non-Express (> EXPRESS_MAX_BYTES = 256 KiB) so FIFO order applies.
-            mem_req(0x100_0000, 512 << 10, 0x8000_0000, 256 << 10, MEMORY_SOURCE | ZLIB, 10),
+            mem_req(0x100_0000, 512 << 10, 0x8000_0000, 256 << 10, MEMORY_SOURCE, 10),
             mem_req(0x200_0000, 0xcc_0000, 0x8100_0000, 6 << 20, MEMORY_SOURCE | ZLIB, 20),
-            mem_req(0x400_0000, 512 << 10, 0x8800_0000, 256 << 10, MEMORY_SOURCE | ZLIB, 30),
+            mem_req(0x400_0000, 0xcc_0000, 0x8800_0000, 6 << 20, MEMORY_SOURCE | ZLIB, 30),
         ];
+        let mut lanes = test_lanes(128 << 20);
+        let lane = lanes.lanes.get_mut(&0).unwrap();
         for r in reqs {
             lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
         }
         lanes.submit(0);
 
-        let before_splits = SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed);
         let mut b1 = Vec::new();
         lanes.start_batch_with_limits(false, WORK_BATCH_BULK, true, false, &mut b1);
-        assert_eq!(b1.len(), 1);
+        assert_eq!(b1.len(), 2, "[512 KiB small, 12.75 MiB large_1] must coalesce into one IoRing batch");
         assert_eq!(b1[0].request.tag, 10);
-        assert!(SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed) >= before_splits + 1);
+        assert_eq!(b1[1].request.tag, 20);
 
         let mut b2 = Vec::new();
         lanes.start_batch_with_limits(false, WORK_BATCH_BULK, true, false, &mut b2);
-        assert_eq!(b2.len(), 1, "12.75 MiB ZLIB must run solo for direct AlignedBuf path");
-        assert_eq!(b2[0].request.tag, 20);
+        assert_eq!(b2.len(), 1, "second 12.75 MiB ZLIB must split into batch 2 for peer worker");
+        assert_eq!(b2[0].request.tag, 30);
 
-        let mut b3 = Vec::new();
-        lanes.start_batch_with_limits(false, WORK_BATCH_BULK, true, false, &mut b3);
-        assert_eq!(b3.len(), 1);
-        assert_eq!(b3[0].request.tag, 30);
-
-        for job in b1.into_iter().chain(b2).chain(b3) {
+        for job in b1.into_iter().chain(b2) {
             lanes.finish(&job, Ok(()));
+        }
+
+        // Heavy collision: when batch 1 already holds a BCPack job, pre-split BEFORE
+        // popping a large solo ZLIB job and increment `SOLO_PRECHECK_SPLITS`.
+        let mut heavy = test_lanes(128 << 20);
+        let lane = heavy.lanes.get_mut(&0).unwrap();
+        let heavy_reqs = [
+            mem_req(0x100_0000, 512 << 10, 0x8000_0000, 256 << 10, MEMORY_SOURCE | (7 << 1), 40),
+            mem_req(0x200_0000, 0xcc_0000, 0x8100_0000, 6 << 20, MEMORY_SOURCE | ZLIB, 50),
+        ];
+        for r in heavy_reqs {
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
+        }
+        heavy.submit(0);
+
+        let before_splits = SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed);
+        let mut h1 = Vec::new();
+        heavy.start_batch_with_limits(false, WORK_BATCH_BULK, true, false, &mut h1);
+        assert_eq!(h1.len(), 1, "large ZLIB must not collide with an already-queued BCPack job");
+        assert_eq!(h1[0].request.tag, 40);
+        assert!(SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed) >= before_splits + 1);
+
+        let mut h2 = Vec::new();
+        heavy.start_batch_with_limits(false, WORK_BATCH_BULK, true, false, &mut h2);
+        assert_eq!(h2.len(), 1);
+        assert_eq!(h2[0].request.tag, 50);
+        for job in h1.into_iter().chain(h2) {
+            heavy.finish(&job, Ok(()));
         }
 
         // Legacy kill-switch (`par_large = false`) keeps all 3 in one batch.
@@ -8635,6 +8780,42 @@ mod queue_tests {
         for job in bl {
             legacy.finish(&job, Ok(()));
         }
+    }
+
+    #[test]
+    fn zlib_cache_io_skip_helper_skips_cached_file_and_counts() {
+        let path = std::env::temp_dir().join(format!(
+            "larp-dstorage-zlib-skip-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let fid = store::FileId::of(path.to_str().unwrap(), &file).expect("FileId");
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+
+        let cache = ZlibRamCache::new_for_host(256 << 20, Some(32), true);
+        let req = mem_req(0x100_0000, 6 << 20, 0x8000_0000, 2 << 20, ZLIB, 77);
+        let key = ZlibKey::File(store::Key::of(&fid, &req));
+        let before = ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed);
+
+        // Cache miss -> must not skip NVMe read or bump counter.
+        assert!(!should_skip_zlib_cache_io(&cache, &req, Some(&fid)));
+        assert_eq!(ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed), before);
+
+        // Populate cache with 6 MiB entry and verify solo/batch helper skips I/O & counts.
+        cache.insert_at(key, Arc::from(vec![0x5Au8; 6 << 20]), false);
+        assert!(should_skip_zlib_cache_io(&cache, &req, Some(&fid)));
+        assert!(ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed) >= before + 1);
+
+        // `MEMORY_SOURCE`, `BCPACK`, or missing `FileId` must never trigger file-key skip.
+        let mem = mem_req(0x100_0000, 6 << 20, 0x8000_0000, 2 << 20, MEMORY_SOURCE | ZLIB, 78);
+        let bcp = mem_req(0x100_0000, 6 << 20, 0x8000_0000, 2 << 20, ZLIB | (7 << 1), 79);
+        let after = ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed);
+        assert!(!should_skip_zlib_cache_io(&cache, &mem, Some(&fid)));
+        assert!(!should_skip_zlib_cache_io(&cache, &bcp, Some(&fid)));
+        assert!(!should_skip_zlib_cache_io(&cache, &req, None));
+        assert_eq!(ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed), after);
     }
 
     #[test]

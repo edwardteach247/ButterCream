@@ -5101,6 +5101,38 @@ impl HostHeap {
         let _ = index;
     }
 
+    /// Prefetches `made[index]`, `is_buffer`, and `is_registry_tex` ahead of
+    /// `try_fast_fed_buf_mirror` in `create_placed_srv` so L1D misses overlap
+    /// with descriptor loading, shape lookup, and staging classification.
+    #[inline(always)]
+    pub(super) fn prefetch_mirror_slot_for_buf(&self, index: u32) {
+        #[cfg(target_arch = "x86_64")]
+        if (index as usize) < self.made.len() {
+            let word = (index as usize) >> 6;
+            // SAFETY: `_mm_prefetch` is a non-faulting hint; `index < self.made.len()`.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(
+                    self.made.as_ptr().add(index as usize).cast::<i8>(),
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+                if let Some(w) = self.is_buffer.get(word) {
+                    std::arch::x86_64::_mm_prefetch(
+                        std::ptr::from_ref(w).cast::<i8>(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+                if let Some(w) = self.is_registry_tex.get(word) {
+                    std::arch::x86_64::_mm_prefetch(
+                        std::ptr::from_ref(w).cast::<i8>(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = index;
+    }
+
     /// Lock-free fast-return for `mirror_by_discard` (`CopyDescriptors` / write
     /// callers): skip `make_from_with`'s large stack frame and `stripe.lock()`
     /// when this non-registry slot already holds the exact live key, is
