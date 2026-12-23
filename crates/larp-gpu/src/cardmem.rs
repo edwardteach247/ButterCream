@@ -50,6 +50,7 @@ pub(crate) mod admission;
 pub(crate) mod commit;
 pub(crate) mod placeline;
 pub(crate) mod trim;
+pub(crate) use crate::cardmem_observed::observe_adapter;
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -1441,6 +1442,32 @@ pub fn band_drop(band: u32) -> u32 {
     }
 }
 
+const OBSERVED_WINDOW_MS: u64 = 60_000;
+static OBSERVED_WINDOW: Mutex<(crate::cardmem_observed::Window, u64)> =
+    Mutex::new((crate::cardmem_observed::Window::EMPTY, 0));
+
+fn record_observed_sample(f: Figures, level: u32, now_ms: u64) {
+    let publish = {
+        let Ok(mut state) = OBSERVED_WINDOW.try_lock() else {
+            return;
+        };
+        let (window, started_ms) = &mut *state;
+        if *started_ms == 0 {
+            *started_ms = now_ms;
+        }
+        window.sample_figures(f, level);
+        if now_ms.saturating_sub(*started_ms) >= OBSERVED_WINDOW_MS {
+            *started_ms = now_ms;
+            Some(std::mem::replace(window, crate::cardmem_observed::Window::EMPTY))
+        } else {
+            None
+        }
+    };
+    if let Some(window) = publish {
+        window.publish();
+    }
+}
+
 /// Periodic housekeeping tick: always runs post-spill heap repromotion & elastic
 /// stream budget (`12-funk-larp 485522a7`), plus opt-in `LARP_THIN_FAR=1` pressure thinning.
 pub(crate) fn pressure_tick() {
@@ -1450,6 +1477,7 @@ pub(crate) fn pressure_tick() {
         if let Ok(mut w) = BUDGET_WINDOW.try_lock() {
             w.record(f);
         }
+        record_observed_sample(f, PRESSURE_LEVEL.load(Relaxed), spike_now_ms());
         repromote_after_spill(f);
         let elastic_cap = elastic_cap_for(f, ASKED.load(Relaxed));
         let (_next, h) = crate::pager::elastic_tick(f.used, elastic_cap);
