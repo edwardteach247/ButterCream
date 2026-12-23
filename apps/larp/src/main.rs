@@ -34,7 +34,6 @@ pub extern "system" fn LarpTitleTlsIndex() -> u32 {
 }
 #[cfg(not(feature = "diagnostics"))]
 mod bigalloc;
-mod batch_contexts;
 mod census;
 mod copyback;
 #[cfg(all(windows, target_arch = "x86_64"))]

@@ -126,6 +126,18 @@ fn ordinary(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
 }
 
+fn parse_hex_prefix8(hex: &str) -> Option<[u8; 8]> {
+    if hex.len() != 16 {
+        return None;
+    }
+    let mut out = [0u8; 8];
+    for (i, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out[i] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
+}
+
 // Refuse a partial union. Even one unreadable or invalid retained profile
 // may be the sole owner of a blob. An empty current manifest is not proof
 // that the title's graphics pipelines were successfully described.
@@ -144,7 +156,15 @@ fn live_set(current: &Path, decode: Decode, idle: fn() -> bool) -> GcResult<Hash
         else {
             continue;
         };
-        let identity = blake3::Hash::from_hex(hex).map_err(|_| "invalid manifest identity")?;
+        let full_id = blake3::Hash::from_hex(hex).ok().map(|h| *h.as_bytes());
+        let short_prefix = if full_id.is_none() {
+            parse_hex_prefix8(hex)
+        } else {
+            None
+        };
+        if full_id.is_none() && short_prefix.is_none() {
+            return Err("invalid manifest identity");
+        }
         let meta = file
             .metadata()
             .map_err(|_| "unreadable manifest metadata")?;
@@ -155,7 +175,18 @@ fn live_set(current: &Path, decode: Decode, idle: fn() -> bool) -> GcResult<Hash
             return Err("unexpected manifest type or size");
         }
         let bytes = fs::read(file.path()).map_err(|_| "unreadable retained manifest")?;
-        let entries = decode(&bytes, identity.as_bytes()).ok_or("invalid retained manifest")?;
+        let identity: [u8; 32] = if let Some(id) = full_id {
+            id
+        } else {
+            let prefix = short_prefix.unwrap();
+            // ButterCream identity manifests (`warm-manifest-v2-<16hex>.bin`) store
+            // 8-byte magic + 32-byte identity whose leading 8 bytes match `<16hex>`.
+            if bytes.len() < 40 || bytes[8..16] != prefix[..] {
+                return Err("invalid manifest identity");
+            }
+            bytes[8..40].try_into().map_err(|_| "invalid manifest identity")?
+        };
+        let entries = decode(&bytes, &identity).ok_or("invalid retained manifest")?;
         if file.path() == current {
             if entries.is_empty() {
                 return Err("empty current manifest");
