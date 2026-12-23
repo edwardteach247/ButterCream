@@ -76,9 +76,14 @@ static bool probe_tight_alignment(ID3D12Device* device) {
 // `cardmem::low_vram()` (`< 10 GiB` GPUs) when `LARP_TEXHEAP_FIT` is unset,
 // preserving O(1) TLSF first-fit (`ALLOCATION_FLAG_NONE`) on `>= 10 GiB` cards.
 static std::atomic<int> g_texheap_low_vram{0};
+static std::atomic<int> g_texheap_ultra_low_vram{0};
 
 extern "C" void larp_d3d12ma_set_low_vram(int low_vram) {
     g_texheap_low_vram.store(low_vram ? 1 : 0, std::memory_order_relaxed);
+}
+
+extern "C" void larp_d3d12ma_set_ultra_low_vram(int ultra_low_vram) {
+    g_texheap_ultra_low_vram.store(ultra_low_vram ? 1 : 0, std::memory_order_relaxed);
 }
 
 static D3D12MA::ALLOCATION_FLAGS texheap_fit_strategy() {
@@ -183,7 +188,7 @@ typedef int (*LarpMayGrowFn)(UINT64 block_bytes);
 //  [7..9]  4 KiB/tight small non-RT/DS 16..128 KiB (up to 2 thread-sticky shards of `small_block`;
 //          1 shard on low-VRAM 8 GB GPUs)
 //  [9]     4 KiB/tight small non-RT/DS 128 KiB..1 MiB (`block`)
-//  [10]    large non-RT/DS (> block, up to large_block = max(2*block, 64 MiB))
+//  [10]    large non-RT/DS (> block, up to large_block = max(2*block, 64 MiB; 16 MiB on ultra-low VRAM))
 //  [11]    large / MSAA RT/DS targets (up to large_block, eliminates CreateCommittedResource3)
 static const int REGULAR_SMALL_POOL = 0;
 static const int REGULAR_LARGE_POOL = 1;
@@ -209,9 +214,9 @@ static UINT64 small_block_for(UINT64 block) {
     return clamped < block ? clamped : block;
 }
 
-static UINT64 large_block_for(UINT64 block) {
+static UINT64 large_block_for(UINT64 block, bool ultra_low_blocks) {
     const UINT64 doubled = block * 2ULL;
-    const UINT64 floor = 64ULL << 20;
+    const UINT64 floor = ultra_low_blocks ? (16ULL << 20) : (64ULL << 20);
     return doubled > floor ? doubled : floor;
 }
 
@@ -418,10 +423,11 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     desc.pAdapter = adapter;
     // A heap is not zeroed at its making: a piece holds what the texture before it held anyway.
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
+    const bool ultra_low_blocks = g_texheap_ultra_low_vram.load(std::memory_order_relaxed) != 0;
     Heaps made = {};
     made.block = block;
     made.small_block = small_block_for(block);
-    made.large_block = large_block_for(block);
+    made.large_block = large_block_for(block, ultra_low_blocks);
     const bool sharded = sharded_pools_enabled();
     const bool low_vram = g_texheap_low_vram.load(std::memory_order_relaxed) != 0;
     made.sharded = sharded;
@@ -456,8 +462,10 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         pool.BlockSize = is_large ? made.large_block : (is_small ? made.small_block : block);
         // Keep one block warm for primary pools ([0] regular <=512 KiB, [2] RT/DS targets,
         // [3] primary <=16 KiB small shard); sibling shards & overflow/large pools start at
-        // 0 blocks and pop pre-warmed spares on demand.
-        pool.MinBlockCount = (i == REGULAR_SMALL_POOL || i == TARGET_POOL || i == SMALL_TINY_BASE) ? 1 : 0;
+        // 0 blocks and pop pre-warmed spares on demand. On ultra-low VRAM (<= 4.5 GiB),
+        // use MinBlockCount = 0 so empty blocks can release completely.
+        pool.MinBlockCount = (!ultra_low_blocks &&
+            (i == REGULAR_SMALL_POOL || i == TARGET_POOL || i == SMALL_TINY_BASE)) ? 1 : 0;
         if (rtds_high_priority && is_target) {
             pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
         }

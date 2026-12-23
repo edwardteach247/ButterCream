@@ -104,6 +104,26 @@ pub(crate) const fn is_ultra_low_vram_budget(budget: u64) -> bool {
     budget > 0 && budget <= ULTRA_LOW_VRAM_MAX
 }
 
+/// Burn-in kill-switch for ultra-low-VRAM D3D12MA block sizing
+/// (`8 MiB` regular / `4 MiB` small / `16 MiB` large, `MinBlockCount = 0`;
+/// `LARP_TEXHEAP_ULTRA_LOW_BLOCKS`, default ON; `0|off|false|no` restores
+/// legacy `32 / 8 / 64 MiB` and `MinBlockCount = 1`).
+fn parse_ultra_low_blocks_enabled(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+pub(crate) fn ultra_low_blocks_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_ultra_low_blocks_enabled(
+            std::env::var("LARP_TEXHEAP_ULTRA_LOW_BLOCKS").ok().as_deref(),
+        )
+    })
+}
+
 /// Burn-in kill-switch for post-trim spare-heap cooldown, exponential backoff,
 /// and refill hysteresis (`LARP_TEXHEAP_TRIM_COOLDOWN`, default ON;
 /// `0|off|false|no` restores legacy immediate refill).
@@ -731,15 +751,22 @@ fn small_block_size() -> u64 {
 }
 
 #[inline]
-const fn large_block_size_for(block: u64) -> u64 {
+const fn large_block_size_for_tier(block: u64, ultra_low_blocks: bool) -> u64 {
     let doubled = block.saturating_mul(2);
-    let floor = 64 << 20;
+    let floor = if ultra_low_blocks { 16 << 20 } else { 64 << 20 };
     if doubled > floor { doubled } else { floor }
+}
+
+#[cfg(test)]
+#[inline]
+const fn large_block_size_for(block: u64) -> u64 {
+    large_block_size_for_tier(block, false)
 }
 
 #[inline]
 fn large_block_size() -> u64 {
-    large_block_size_for(block_size())
+    let cfg = block_config();
+    large_block_size_for_tier(cfg.block, cfg.ultra_low_blocks)
 }
 
 #[inline]
@@ -1051,7 +1078,7 @@ fn adaptive_cap_bytes_for_tier(
     let small_bytes = (small_bucket_target_for_tier(effective, low_vram, ultra_low_vram, prewarm_rtds) as u64)
         .saturating_mul(small_block_size_for(regular_block));
     let large_bytes = if prewarm_rtds && large_bucket_target_for_tier(effective, low_vram, ultra_low_vram, true) > 0 {
-        2u64.saturating_mul(large_block_size_for(regular_block))
+        2u64.saturating_mul(large_block_size_for_tier(regular_block, ultra_low_vram))
     } else {
         0u64
     };
@@ -1750,6 +1777,7 @@ pub extern "C" fn larp_texheap_record_sync_create_heap(us: u64, bytes: u64) {
 
 unsafe extern "C" {
     fn larp_d3d12ma_set_low_vram(low_vram: i32);
+    fn larp_d3d12ma_set_ultra_low_vram(ultra_low_vram: i32);
     fn larp_d3d12ma_create(
         device: *mut c_void,
         adapter: *mut c_void,
@@ -2082,13 +2110,27 @@ fn parse_block_mb_env(primary: Option<&str>, lnx_alias: Option<&str>) -> Option<
         })
 }
 
+#[derive(Clone, Copy)]
+struct BlockConfig {
+    block: u64,
+    ultra_low_blocks: bool,
+}
+
 #[inline]
-fn choose_block_size_for_res(budget: Option<u64>, low_vram: bool, pixels: u64, env_mb: Option<u64>) -> u64 {
+fn choose_block_size_for_tier(
+    budget: Option<u64>,
+    low_vram: bool,
+    pixels: u64,
+    env_mb: Option<u64>,
+    ultra_low_blocks: bool,
+) -> u64 {
     if let Some(mb) = env_mb {
         return mb.clamp(8, 256) << 20;
     }
     const HIGH_VRAM_BUDGET: u64 = 13 << 30;
-    if budget.is_some_and(|b| b > 0 && b < BLOCK_TIGHT_UNDER) && pixels > BLOCK_4K_PIXELS {
+    if (ultra_low_blocks && budget.is_some_and(is_ultra_low_vram_budget))
+        || (budget.is_some_and(|b| b > 0 && b < BLOCK_TIGHT_UNDER) && pixels > BLOCK_4K_PIXELS)
+    {
         BLOCK_LOW_VRAM_4K
     } else if low_vram || budget.is_some_and(|b| b < HIGH_VRAM_BUDGET) {
         BLOCK_LOW_VRAM
@@ -2097,15 +2139,30 @@ fn choose_block_size_for_res(budget: Option<u64>, low_vram: bool, pixels: u64, e
     }
 }
 
+#[inline]
+fn block_sizes_for_budget(
+    budget: Option<u64>,
+    low_vram: bool,
+    pixels: u64,
+    env_mb: Option<u64>,
+    kill_switch_on: bool,
+) -> (u64, u64, u64, bool) {
+    let ultra_low_blocks = kill_switch_on && budget.is_some_and(is_ultra_low_vram_budget);
+    let reg = choose_block_size_for_tier(budget, low_vram, pixels, env_mb, ultra_low_blocks);
+    let small = small_block_size_for(reg);
+    let large = large_block_size_for_tier(reg, ultra_low_blocks);
+    (reg, small, large, ultra_low_blocks)
+}
+
 #[cfg(test)]
 #[inline]
 fn choose_block_size(budget: Option<u64>, low_vram: bool, env_mb: Option<u64>) -> u64 {
-    choose_block_size_for_res(budget, low_vram, 0, env_mb)
+    choose_block_size_for_tier(budget, low_vram, 0, env_mb, false)
 }
 
-pub(crate) fn block_size() -> u64 {
-    static SIZE: OnceLock<u64> = OnceLock::new();
-    *SIZE.get_or_init(|| {
+fn block_config() -> BlockConfig {
+    static CFG: OnceLock<BlockConfig> = OnceLock::new();
+    *CFG.get_or_init(|| {
         let primary = std::env::var("LARP_TEXHEAP_BLOCK_MB").ok();
         let lnx = std::env::var("LNX_TEX_BLOCK_MB").ok();
         let env_mb = parse_block_mb_env(primary.as_deref(), lnx.as_deref());
@@ -2116,13 +2173,29 @@ pub(crate) fn block_size() -> u64 {
             );
         }
         if env_mb.is_none() && crate::host::uma_opt() {
-            return 16 << 20;
+            return BlockConfig { block: 16 << 20, ultra_low_blocks: false };
         }
         let budget = crate::cardmem::figures().map(|f| f.budget);
         let (w, h) = crate::output_mode::selected().unwrap_or((0, 0));
         let pixels = u64::from(w).saturating_mul(u64::from(h));
-        choose_block_size_for_res(budget, crate::cardmem::low_vram(), pixels, env_mb)
+        let (block, _, _, ultra_low_blocks) = block_sizes_for_budget(
+            budget,
+            crate::cardmem::low_vram(),
+            pixels,
+            env_mb,
+            ultra_low_blocks_enabled(),
+        );
+        BlockConfig { block, ultra_low_blocks }
     })
+}
+
+pub(crate) fn block_size() -> u64 {
+    block_config().block
+}
+
+#[inline]
+fn ultra_low_blocks_active() -> bool {
+    block_config().ultra_low_blocks
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -2258,8 +2331,9 @@ fn preseed_boot_spares(block: u64) {
     LAST_ULTRA_LOW_VRAM.store(ultra_low_vram, Ordering::Relaxed);
     let prewarm_rtds = prewarm_rtds_enabled();
     let effective = effective_spare_target();
+    let ultra_low_blocks = ultra_low_blocks_active();
     let small = small_block_size_for(block);
-    let large = large_block_size_for(block);
+    let large = large_block_size_for_tier(block, ultra_low_blocks);
     let small_cap = small_bucket_target_for_tier(effective, low_vram, ultra_low_vram, prewarm_rtds);
     let large_cap = large_bucket_target_for_tier(effective, low_vram, ultra_low_vram, prewarm_rtds);
     let rtds_spec = SpareSpec {
@@ -2307,6 +2381,7 @@ fn preseed_boot_spares(block: u64) {
             trim_cooldown = trim_cooldown_enabled(),
             low_vram,
             ultra_low_vram,
+            ultra_low_blocks,
             block_mb = block >> 20,
             small_mb = small >> 20,
             large_mb = large >> 20,
@@ -2351,7 +2426,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
 }
 
 fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
-    let block = block_size();
+    let cfg = block_config();
+    let block = cfg.block;
     preseed_boot_spares(block);
     // SAFETY: plain queries and object creation; the allocator
     // holds the device and the adapter it is given.
@@ -2361,6 +2437,7 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
                 .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
             let mut allocator = std::ptr::null_mut();
             larp_d3d12ma_set_low_vram(i32::from(crate::cardmem::low_vram()));
+            larp_d3d12ma_set_ultra_low_vram(i32::from(cfg.ultra_low_blocks));
             larp_d3d12ma_keep_empty_heaps(i32::from(keep_empty_on()));
             larp_d3d12ma_create(
                 host.device.as_raw(),
@@ -2378,8 +2455,16 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             MAKE_FAILURE_LOGGED.store(false, Ordering::Relaxed);
             // SAFETY: live allocator pointer just returned by `larp_d3d12ma_create`.
             let tight = unsafe { larp_d3d12ma_tight_alignment(allocator.0) } != 0;
+            let small_mb = small_block_size_for(block) >> 20;
+            let large_mb = large_block_size_for_tier(block, cfg.ultra_low_blocks) >> 20;
+            let min_blocks = u32::from(!cfg.ultra_low_blocks);
             tracing::info!(
                 tight_alignment = tight,
+                ultra_low_blocks = cfg.ultra_low_blocks,
+                reg_mb = block >> 20,
+                small_mb,
+                large_mb,
+                min_blocks,
                 "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                  layer's pools, a heap made while the card's budget allows",
                 block >> 20
@@ -2840,6 +2925,15 @@ pub(crate) fn notify_pooled_release() {
     POOLED_FREED.store(true, Ordering::Relaxed);
 }
 
+/// Wakes the compaction scheduler on the next `check_compaction` pass (e.g.
+/// from `cardmem::trim` when pressure spikes). Reuses `POOLED_FREED` so the
+/// hot path pays zero extra atomic reads.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn wake_compaction() {
+    notify_pooled_release();
+}
+
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn take_pooled_freed() -> bool {
@@ -2987,17 +3081,40 @@ pub(crate) fn trim_reserve(room: Option<u64>) {
     }
 }
 
+const COMPACT_WANTED_FLOOR: u64 = 192 << 20;
+const COMPACT_WANTED_FLOOR_ULTRA_LOW: u64 = 64 << 20;
+
 /// Whether stranded free space across pooled texture heaps warrants compaction
-/// (`LarpCity #5691` + `26-mandy e9d164e48`): pin minimum floor to `(192 << 20).max(block * 3)`
-/// so small 8/16/32 MiB heaps don't thrash compaction on 16-96 MiB slack (-4.5% FPS / 2.3x hitches).
+/// (`LarpCity #5691` + `26-mandy e9d164e48`): pin minimum floor to
+/// `(192 << 20).max(block * 3)` on normal/low-VRAM cards so small 8/16/32 MiB
+/// heaps don't thrash compaction on 16-96 MiB slack (-4.5% FPS / 2.3x hitches),
+/// and `(64 << 20).max(block * 3)` on `ultra_low_vram` (`<= 4,608 MiB`) cards.
 #[inline]
-pub(crate) fn compaction_wanted(pooled: u64, taken: u64, block: u64, _card_over: bool) -> bool {
+pub(crate) const fn compaction_wanted_for(
+    pooled: u64,
+    taken: u64,
+    block: u64,
+    _card_over: bool,
+    ultra_low_vram: bool,
+) -> bool {
     if block == 0 || pooled <= taken {
         return false;
     }
     let free = pooled.saturating_sub(taken);
-    let slack = (192u64 << 20).max(block.saturating_mul(3));
+    let floor = if ultra_low_vram {
+        COMPACT_WANTED_FLOOR_ULTRA_LOW
+    } else {
+        COMPACT_WANTED_FLOOR
+    };
+    let triple = block.saturating_mul(3);
+    let slack = if floor > triple { floor } else { triple };
     free >= slack
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(crate) fn compaction_wanted(pooled: u64, taken: u64, block: u64, card_over: bool) -> bool {
+    compaction_wanted_for(pooled, taken, block, card_over, cached_ultra_low_vram())
 }
 
 /// The pool heap holding `texture` as a non-zero ID (`None` for own-heap or unplaced).
@@ -3784,5 +3901,85 @@ mod tests {
             10
         );
         assert_eq!(adaptive_cap_bytes_for_tier(12, b32, false, false, true), 560 * MIB);
+    }
+
+    #[test]
+    fn ultra_low_vram_blocks_and_compaction_thresholds_scale_cleanly() {
+        use super::{
+            block_sizes_for_budget, compaction_wanted_for, parse_ultra_low_blocks_enabled,
+            take_pooled_freed, wake_compaction,
+        };
+
+        const MIB: u64 = 1024 * 1024;
+        const PX_540P: u64 = 960 * 540;
+        const PX_720P: u64 = 1280 * 720;
+        const PX_1080P: u64 = 1920 * 1080;
+        const PX_4K: u64 = 3840 * 2160;
+
+        // Burn-in kill-switch (`LARP_TEXHEAP_ULTRA_LOW_BLOCKS`, default ON).
+        assert!(parse_ultra_low_blocks_enabled(None));
+        assert!(parse_ultra_low_blocks_enabled(Some("1")));
+        assert!(parse_ultra_low_blocks_enabled(Some("on")));
+        assert!(!parse_ultra_low_blocks_enabled(Some("0")));
+        assert!(!parse_ultra_low_blocks_enabled(Some("off")));
+        assert!(!parse_ultra_low_blocks_enabled(Some("FALSE")));
+        assert!(!parse_ultra_low_blocks_enabled(Some("no")));
+
+        // ultra_low_vram (<= 4,608 MiB): (8 MiB, 4 MiB, 16 MiB) + MinBlockCount = 0 flag.
+        assert_eq!(
+            block_sizes_for_budget(Some(2_488 * MIB), true, PX_540P, None, true),
+            (8 * MIB, 4 * MIB, 16 * MIB, true)
+        );
+        assert_eq!(
+            block_sizes_for_budget(Some(4_608 * MIB), true, PX_720P, None, true),
+            (8 * MIB, 4 * MIB, 16 * MIB, true)
+        );
+        // Kill-switch off restores legacy (32 MiB, 8 MiB, 64 MiB) + MinBlockCount = 1.
+        assert_eq!(
+            block_sizes_for_budget(Some(2_488 * MIB), true, PX_540P, None, false),
+            (32 * MIB, 8 * MIB, 64 * MIB, false)
+        );
+        // Explicit LARP_TEXHEAP_BLOCK_MB=32 still honors block override and max(2*block, 16 MiB).
+        assert_eq!(
+            block_sizes_for_budget(Some(2_488 * MIB), true, PX_540P, Some(32), true),
+            (32 * MIB, 8 * MIB, 64 * MIB, true)
+        );
+        // Normal low_vram (8 GB) and > 4,608 MiB stay strictly unchanged: (32, 8, 64, false).
+        assert_eq!(
+            block_sizes_for_budget(Some(4_609 * MIB), true, PX_1080P, None, true),
+            (32 * MIB, 8 * MIB, 64 * MIB, false)
+        );
+        assert_eq!(
+            block_sizes_for_budget(Some(7_162 * MIB), true, PX_1080P, None, true),
+            (32 * MIB, 8 * MIB, 64 * MIB, false)
+        );
+        // 8 GB at 4K keeps existing 8 MiB regular / 4 MiB small / 64 MiB large / MinBlockCount = 1.
+        assert_eq!(
+            block_sizes_for_budget(Some(7_162 * MIB), true, PX_4K, None, true),
+            (8 * MIB, 4 * MIB, 64 * MIB, false)
+        );
+        // 16 GB+ stays (64 MiB, 16 MiB, 128 MiB, false).
+        assert_eq!(
+            block_sizes_for_budget(Some(16_384 * MIB), false, PX_1080P, None, true),
+            (64 * MIB, 16 * MIB, 128 * MIB, false)
+        );
+
+        // Compaction threshold: max(64 MiB, 3 * block) on ultra_low_vram vs max(192 MiB, 3 * block).
+        assert!(!compaction_wanted_for(64 * MIB - 1, 0, 8 * MIB, false, true));
+        assert!(compaction_wanted_for(64 * MIB, 0, 8 * MIB, false, true));
+        assert!(!compaction_wanted_for(96 * MIB - 1, 0, 32 * MIB, true, true));
+        assert!(compaction_wanted_for(96 * MIB, 0, 32 * MIB, false, true));
+        assert!(!compaction_wanted_for(192 * MIB - 1, 0, 8 * MIB, true, false));
+        assert!(compaction_wanted_for(192 * MIB, 0, 8 * MIB, false, false));
+        assert!(!compaction_wanted_for(192 * MIB - 1, 0, 32 * MIB, true, false));
+        assert!(compaction_wanted_for(192 * MIB, 0, 32 * MIB, false, false));
+        assert!(!compaction_wanted_for(384 * MIB - 1, 0, 128 * MIB, true, true));
+        assert!(compaction_wanted_for(384 * MIB, 0, 128 * MIB, false, true));
+
+        // wake_compaction signals POOLED_FREED consumed by take_pooled_freed.
+        let _ = take_pooled_freed();
+        wake_compaction();
+        assert!(take_pooled_freed());
+        assert!(!take_pooled_freed());
     }
 }

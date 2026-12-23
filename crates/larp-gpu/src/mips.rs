@@ -4633,6 +4633,12 @@ pub(crate) fn drain_spill_trim(trim_all: impl FnOnce()) -> bool {
 
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
+const SPARSE_MILLI_ULTRA_LOW: u64 = 700;
+
+#[inline]
+const fn sparse_milli_for(ultra_low_vram: bool) -> u64 {
+    if ultra_low_vram { SPARSE_MILLI_ULTRA_LOW } else { SPARSE_MILLI }
+}
 
 #[inline]
 fn notify_pooled_release(hosted: &Hosted) {
@@ -4835,6 +4841,7 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
     crate::texheap::trim_reserve(snap.map(|f| f.target().saturating_sub(f.used)));
     let figures = snap.map(|f| (f.used, f.target()));
     let budget = snap.map_or(0, |f| f.budget);
+    let ultra_low_vram = crate::texheap::is_ultra_low_vram_budget(budget);
     // Always drain any completed background worker batch inline in `mips_send`
     // before considering a new compaction pass (`W17C-3`, `01-vodka` `mips/maintenance.rs`).
     let (ready_stale, ready_moved) = maintenance::drain_ready();
@@ -4872,11 +4879,17 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
     }
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
     let occupied = crate::texheap::compaction_occupied_bytes(pooled, taken, crate::texheap::empty_spare_bytes());
-    if !crate::texheap::compaction_wanted(occupied, taken, crate::texheap::block_size(), card_over) {
+    if !crate::texheap::compaction_wanted_for(
+        occupied,
+        taken,
+        crate::texheap::block_size(),
+        card_over,
+        ultra_low_vram,
+    ) {
         return;
     }
     let t_sparse_start = timings.as_ref().map(|_| std::time::Instant::now());
-    let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
+    let Some((sparse, free)) = crate::texheap::sparse(sparse_milli_for(ultra_low_vram), COMPACT_HEAPS) else { return };
     let t_sparse_end = timings.as_ref().map(|_| std::time::Instant::now());
     if let (Some(tm), Some(a), Some(b)) = (timings.as_deref_mut(), t_sparse_start, t_sparse_end) {
         tm.compact_sparse_us = b.duration_since(a).as_micros() as u64;
@@ -5199,6 +5212,12 @@ mod compaction_and_burst_tests {
         assert_eq!(parse_compact_mode(Some("OFF")), 0);
         assert_eq!(parse_compact_mode(Some("always")), 2);
         assert_eq!(parse_compact_mode(Some("sync")), 3);
+    }
+
+    #[test]
+    fn sparse_milli_scales_on_ultra_low_vram() {
+        assert_eq!(super::sparse_milli_for(false), 500);
+        assert_eq!(super::sparse_milli_for(true), 700);
     }
 
     #[test]
