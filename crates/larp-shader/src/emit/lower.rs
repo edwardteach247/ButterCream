@@ -1733,10 +1733,11 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 
 /// Lowers an eligible mesh shader into single-pass `MeshCorner` `vs_6_6` (`NM-2a`) with
 /// explicit `SV_CullPrimitive` knowledge so identity-index proofs stay conservative.
+/// Returns `(lowered, effective_max_primitives)` so callers launch `3 * effective_max_primitives`.
 pub(super) fn lower_corner_mesh(
     parts: &Parts,
     has_cull_prim: bool,
-) -> Result<Lowered, ShaderError> {
+) -> Result<(Lowered, u32), ShaderError> {
     let shared = Shared::of(parts);
     let mut bad = HashMap::new();
     let (ask, together, wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
@@ -11572,16 +11573,25 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, first, sum)
     }
 
-    fn run_corner_mesh(mut self, has_cull_prim: bool) -> Result<Lowered, Stop> {
+    fn run_corner_mesh(mut self, has_cull_prim: bool) -> Result<(Lowered, u32), Stop> {
         use super::legacy::mesh_corner::{
-            self, CornerPass, CornerState, emit_entry, emit_identity_entry, emit_mid_and_unpack,
-            maybe_add_bary_output,
+            self, CornerPass, CornerState, IdentityProof, compute_corner_pass_blocks, emit_entry,
+            emit_identity_entry, emit_mid_and_unpack, maybe_add_bary_output,
         };
         let p = self.x.p;
         let StageIo::Ms(ms) = &self.x.native.io else {
             return Err(unsupported(0, "MeshCorner requested for non-mesh stage"));
         };
-        let (max_vertices, max_primitives) = (ms.max_vertices, ms.max_primitives);
+        let corner_opt = mesh_corner::corner_opt_enabled();
+        let (max_vertices, max_primitives) = if corner_opt {
+            self.s
+                .mesh
+                .map_or((ms.max_vertices, ms.max_primitives), |m| {
+                    (m.max_vertices, m.max_primitives)
+                })
+        } else {
+            (ms.max_vertices, ms.max_primitives)
+        };
         let order = crate::ir::reverse_postorder(&p.blocks);
         if order.is_empty() {
             return Err(unsupported(0, "empty MeshCorner shader"));
@@ -11589,24 +11599,42 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
+        let live_plan = if corner_opt && self.mesh_exact_live() {
+            self.mesh_plan.filter(|plan| {
+                !self.left.iter().any(|site| site.region[plan.block])
+                    && self.all_lanes(plan.block)
+                    && !self.bad.contains_key(&plan.vertices)
+                    && !self.bad.contains_key(&plan.primitives)
+            })
+        } else {
+            None
+        };
         let bary_out_id = maybe_add_bary_output(&mut self.s.outputs).map_err(|w| unsupported(0, w))?;
-        let identity = mesh_corner::corner_opt_enabled()
-            && mesh_corner::prove_identity_prim_export(p, self.x.st, self.x.io, ms, has_cull_prim);
+        let identity_proof = if corner_opt {
+            mesh_corner::prove_identity_prim_export_with_plan(
+                p,
+                self.x.st,
+                self.x.io,
+                ms,
+                has_cull_prim,
+                live_plan.map(|pl| (pl.block, pl.primitives)),
+            )
+        } else {
+            IdentityProof::None
+        };
+        let identity = identity_proof != IdentityProof::None;
         let emit_degenerate = if identity {
             let (flat_prim, corner, group, v_idx, pass_b_entry, emit_degenerate, _culled) =
                 emit_identity_entry(&mut self.s, max_primitives, max_vertices);
-            for (n, &b) in order.iter().enumerate() {
-                self.block[b] = Some(if n == 0 {
-                    pass_b_entry
-                } else {
-                    self.s.m.new_block()
-                });
-            }
-            self.init_loop_counters(&order);
-            if self.counters.contains_key(&order[0]) {
-                self.enter_loop(order[0], order[0], self.s.entry);
-            }
-            self.corner = Some(CornerState::new(
+            let kept_b = compute_corner_pass_blocks(
+                p,
+                self.x.st,
+                self.x.io,
+                &order,
+                live_plan.map(|pl| pl.block),
+                true,
+            );
+            let mut cs = CornerState::new(
                 CornerPass::Vert {
                     group,
                     corner,
@@ -11616,30 +11644,50 @@ impl<'a> Lower<'a> {
                 },
                 pass_b_entry,
                 p.blocks.len(),
-            ));
-            self.flat = Some(v_idx);
-            self.cur = pass_b_entry;
-            self.inputs()?;
-            let fls = self.s.m.bool(false);
-            self.lower_legacy_blocks(&order, Some(fls), true)?;
-            self.fill_phis()?;
-            self.settle_left()?;
-            self.finish_corner_phis(&order, self.s.entry, fls, false);
+            );
+            cs.identity_needs_plan = identity_proof == IdentityProof::GuardedByPlan;
+            self.corner = Some(cs);
+            if kept_b.first().copied() == Some(order[0]) {
+                for (n, &b) in kept_b.iter().enumerate() {
+                    self.block[b] = Some(if n == 0 {
+                        pass_b_entry
+                    } else {
+                        self.s.m.new_block()
+                    });
+                }
+                self.init_loop_counters(&kept_b);
+                if self.counters.contains_key(&order[0]) {
+                    self.enter_loop(order[0], order[0], self.s.entry);
+                }
+                self.flat = Some(v_idx);
+                self.cur = pass_b_entry;
+                self.inputs()?;
+                let fls = self.s.m.bool(false);
+                self.lower_legacy_blocks(&kept_b, Some(fls), true)?;
+                self.fill_phis()?;
+                self.settle_left()?;
+                self.finish_corner_phis(&kept_b, self.s.entry, fls, false);
+                if let Some(cs) = &self.corner
+                    && cs.identity_needs_plan
+                    && !cs.counts_gated
+                {
+                    return Err(unsupported(0, "guarded identity MeshCorner lost count gate"));
+                }
+            } else {
+                self.s.m.terminate(pass_b_entry, Term::Br(emit_degenerate));
+            }
             emit_degenerate
         } else {
             let (_flat_prim, corner, group, pass_a_entry, mid_block, emit_degenerate, culled) =
                 emit_entry(&mut self.s, max_primitives);
-            for (n, &b) in order.iter().enumerate() {
-                self.block[b] = Some(if n == 0 {
-                    pass_a_entry
-                } else {
-                    self.s.m.new_block()
-                });
-            }
-            self.init_loop_counters(&order);
-            if self.counters.contains_key(&order[0]) {
-                self.enter_loop(order[0], order[0], self.s.entry);
-            }
+            let kept_a = compute_corner_pass_blocks(
+                p,
+                self.x.st,
+                self.x.io,
+                &order,
+                live_plan.map(|pl| pl.block),
+                false,
+            );
             self.corner = Some(CornerState::new(
                 CornerPass::Prim {
                     group,
@@ -11650,13 +11698,33 @@ impl<'a> Lower<'a> {
                 pass_a_entry,
                 p.blocks.len(),
             ));
-            self.flat = Some(_flat_prim);
-            self.cur = pass_a_entry;
-            self.inputs()?;
-            self.lower_legacy_blocks(&order, Some(culled), false)?;
-            self.fill_phis()?;
-            self.settle_left()?;
-            self.finish_corner_phis(&order, self.s.entry, culled, true);
+            if kept_a.first().copied() == Some(order[0]) {
+                for (n, &b) in kept_a.iter().enumerate() {
+                    self.block[b] = Some(if n == 0 {
+                        pass_a_entry
+                    } else {
+                        self.s.m.new_block()
+                    });
+                }
+                self.init_loop_counters(&kept_a);
+                if self.counters.contains_key(&order[0]) {
+                    self.enter_loop(order[0], order[0], self.s.entry);
+                }
+                self.flat = Some(_flat_prim);
+                self.cur = pass_a_entry;
+                self.inputs()?;
+                self.lower_legacy_blocks(&kept_a, Some(culled), false)?;
+                self.fill_phis()?;
+                self.settle_left()?;
+                self.finish_corner_phis(&kept_a, self.s.entry, culled, true);
+            } else {
+                self.corner
+                    .as_mut()
+                    .expect("corner")
+                    .mid_in
+                    .push((culled, pass_a_entry));
+                self.s.m.terminate(pass_a_entry, Term::Br(mid_block));
+            }
 
             let mid_in = std::mem::take(&mut self.corner.as_mut().expect("corner").mid_in);
             let (pass_b_prep, pass_b_entry, v_idx) =
@@ -11664,6 +11732,7 @@ impl<'a> Lower<'a> {
 
             // Pass B: reset lowerer SSA state and evaluate vertex outputs for `v_idx`.
             self.reset_corner_pass();
+            let kept_b = compute_corner_pass_blocks(p, self.x.st, self.x.io, &order, None, true);
             self.corner.as_mut().expect("corner").begin_pass_b(
                 CornerPass::Vert {
                     group,
@@ -11675,25 +11744,29 @@ impl<'a> Lower<'a> {
                 pass_b_entry,
                 p.blocks.len(),
             );
-            for (n, &b) in order.iter().enumerate() {
-                self.block[b] = Some(if n == 0 {
-                    pass_b_entry
-                } else {
-                    self.s.m.new_block()
-                });
+            if kept_b.first().copied() == Some(order[0]) {
+                for (n, &b) in kept_b.iter().enumerate() {
+                    self.block[b] = Some(if n == 0 {
+                        pass_b_entry
+                    } else {
+                        self.s.m.new_block()
+                    });
+                }
+                self.init_loop_counters(&kept_b);
+                if self.counters.contains_key(&order[0]) {
+                    self.enter_loop(order[0], order[0], pass_b_prep);
+                }
+                self.flat = Some(v_idx);
+                self.cur = pass_b_entry;
+                self.inputs()?;
+                let fls = self.s.m.bool(false);
+                self.lower_legacy_blocks(&kept_b, Some(fls), true)?;
+                self.fill_phis()?;
+                self.settle_left()?;
+                self.finish_corner_phis(&kept_b, pass_b_prep, fls, false);
+            } else {
+                self.s.m.terminate(pass_b_entry, Term::Br(emit_degenerate));
             }
-            self.init_loop_counters(&order);
-            if self.counters.contains_key(&order[0]) {
-                self.enter_loop(order[0], order[0], pass_b_prep);
-            }
-            self.flat = Some(v_idx);
-            self.cur = pass_b_entry;
-            self.inputs()?;
-            let fls = self.s.m.bool(false);
-            self.lower_legacy_blocks(&order, Some(fls), true)?;
-            self.fill_phis()?;
-            self.settle_left()?;
-            self.finish_corner_phis(&order, pass_b_prep, fls, false);
             emit_degenerate
         };
 
@@ -11716,7 +11789,9 @@ impl<'a> Lower<'a> {
         self.s.prims.clear();
         super::legacy::emit_culled_outputs(&mut self.s, emit_degenerate);
         self.s.m.terminate(emit_degenerate, Term::Ret);
-        self.finish_lowered(false)
+        #[cfg(test)]
+        super::legacy::mesh_corner::TEST_LAST_EXACT_MESH_COUNTS.set(self.s.m.exact_mesh_counts);
+        self.finish_lowered(false).map(|l| (l, max_primitives))
     }
 
     fn run_expanded_mesh(
@@ -12017,6 +12092,10 @@ impl<'a> Lower<'a> {
         let cont = self.s.m.new_block();
         self.s.m.terminate(c, Term::CondBr(ok, cont, degenerate));
         self.cur = cont;
+        self.s.m.exact_mesh_counts = true;
+        if let Some(cs) = &mut self.corner {
+            cs.counts_gated = true;
+        }
         Ok(())
     }
 
@@ -27950,12 +28029,54 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn corner_pruned_term(&mut self, from_blk: usize) -> Term {
+        let cs = self.corner.as_mut().expect("corner");
+        match cs.pass {
+            super::legacy::mesh_corner::CornerPass::Prim {
+                mid_block, culled, ..
+            } => {
+                let val = cs.prim_cur.unwrap_or(culled);
+                cs.mid_in.push((val, from_blk));
+                Term::Br(mid_block)
+            }
+            super::legacy::mesh_corner::CornerPass::Vert {
+                corner,
+                degenerate,
+                bary_out_id,
+                ..
+            } => {
+                let pos_ok = cs.pos_cur.unwrap_or_else(|| self.s.m.bool(false));
+                let ret_blk = self.s.m.new_block();
+                if let Some(out_id) = bary_out_id {
+                    super::legacy::mesh_corner::emit_corner_bary_output(
+                        &mut self.s,
+                        ret_blk,
+                        out_id,
+                        corner,
+                    );
+                }
+                self.s.m.terminate(ret_blk, Term::Ret);
+                Term::CondBr(pos_ok, ret_blk, degenerate)
+            }
+        }
+    }
+
+    fn corner_pruned_edge(&mut self) -> usize {
+        let blk = self.s.m.new_block();
+        let term = self.corner_pruned_term(blk);
+        self.s.m.terminate(blk, term);
+        blk
+    }
+
     fn exit(&mut self, b: usize) -> Result<(), Stop> {
         let offset = self.x.p.blocks[b]
             .insts
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t) if self.corner.is_some() && self.block[t].is_none() => {
+                self.corner_pruned_term(self.cur)
+            }
             LaneExit::Jump(t) if self.fold_next.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let next = self.fold_next[&t];
                 self.counters
@@ -27988,6 +28109,17 @@ impl<'a> Lower<'a> {
                 taken,
                 not_taken,
             } => {
+                if self.corner.is_some()
+                    && self.block[taken].is_none()
+                    && self.block[not_taken].is_none()
+                {
+                    let term = self.corner_pruned_term(self.cur);
+                    if super::loop_report() {
+                        self.tail[b] = Some(self.cur);
+                    }
+                    self.s.m.terminate(self.cur, term);
+                    return Ok(());
+                }
                 // A negated condition branches the other way round.
                 let (cond, taken, not_taken) = match self.x.st.bools.node(when) {
                     _ if self.x.st.wide.contains(&b) => {
@@ -28103,50 +28235,56 @@ impl<'a> Lower<'a> {
                 };
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
-                let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
-                for (to, via) in [(taken, t), (not_taken, f)] {
-                    if !back(self, to) {
-                        // From an edge block, or from here.
-                        let from = if Some(via) == self.block[to] {
-                            self.cur
-                        } else {
-                            via
-                        };
-                        self.enter_loop(b, to, from);
+                let (t, f) = if self.corner.is_some() {
+                    let t = if self.block[taken].is_none() {
+                        self.corner_pruned_edge()
+                    } else {
+                        let via = self.edge(b, taken);
+                        if !back(self, taken) {
+                            let from = if Some(via) == self.block[taken] {
+                                self.cur
+                            } else {
+                                via
+                            };
+                            self.enter_loop(b, taken, from);
+                        }
+                        via
+                    };
+                    let f = if self.block[not_taken].is_none() {
+                        self.corner_pruned_edge()
+                    } else {
+                        let via = self.edge(b, not_taken);
+                        if !back(self, not_taken) {
+                            let from = if Some(via) == self.block[not_taken] {
+                                self.cur
+                            } else {
+                                via
+                            };
+                            self.enter_loop(b, not_taken, from);
+                        }
+                        via
+                    };
+                    (t, f)
+                } else {
+                    let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
+                    for (to, via) in [(taken, t), (not_taken, f)] {
+                        if !back(self, to) {
+                            // From an edge block, or from here.
+                            let from = if Some(via) == self.block[to] {
+                                self.cur
+                            } else {
+                                via
+                            };
+                            self.enter_loop(b, to, from);
+                        }
                     }
-                }
+                    (t, f)
+                };
                 Term::CondBr(cond, t, f)
             }
             LaneExit::End => {
-                if let Some(cs) = &mut self.corner {
-                    match cs.pass {
-                        super::legacy::mesh_corner::CornerPass::Prim {
-                            mid_block, culled, ..
-                        } => {
-                            let val = cs.prim_cur.unwrap_or(culled);
-                            cs.mid_in.push((val, self.cur));
-                            Term::Br(mid_block)
-                        }
-                        super::legacy::mesh_corner::CornerPass::Vert {
-                            corner,
-                            degenerate,
-                            bary_out_id,
-                            ..
-                        } => {
-                            let pos_ok = cs.pos_cur.unwrap_or_else(|| self.s.m.bool(false));
-                            let ret_blk = self.s.m.new_block();
-                            if let Some(out_id) = bary_out_id {
-                                super::legacy::mesh_corner::emit_corner_bary_output(
-                                    &mut self.s,
-                                    ret_blk,
-                                    out_id,
-                                    corner,
-                                );
-                            }
-                            self.s.m.terminate(ret_blk, Term::Ret);
-                            Term::CondBr(pos_ok, ret_blk, degenerate)
-                        }
-                    }
+                if self.corner.is_some() {
+                    self.corner_pruned_term(self.cur)
                 } else {
                     if self.s.pixel && !self.exported[b] && !self.has_done_export(b) {
                         // A lane leaving without its final export was killed.
@@ -28294,7 +28432,7 @@ impl<'a> Lower<'a> {
                 .preds
                 .iter()
                 .copied()
-                .filter(|&q| index[q] != usize::MAX && index[h] <= index[q])
+                .filter(|&q| index[q] != usize::MAX && self.block[q].is_some() && index[h] <= index[q])
                 .collect();
             if latches.is_empty() || !latches.iter().all(|&q| st.exits[q] == LaneExit::Jump(h)) {
                 continue;

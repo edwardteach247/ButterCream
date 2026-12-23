@@ -48,6 +48,7 @@ pub(crate) fn corner_opt_enabled() -> bool {
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_CORNER_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_LAST_EXACT_MESH_COUNTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Translated single-pass `MeshCorner` vertex shader and its per-group vertex count.
@@ -90,6 +91,10 @@ pub(crate) struct CornerState {
     pub pos_cur: Option<V>,
     pub pos_out: Vec<Option<V>>,
     pub pos_phi: Vec<Option<V>>,
+    /// True when the single-pass identity proof relied on `corner_mesh_counts_at` gating `flat_prim < p`.
+    pub identity_needs_plan: bool,
+    /// True once `corner_mesh_counts_at` emitted its `flat_prim < p` early-out branch.
+    pub counts_gated: bool,
 }
 
 impl CornerState {
@@ -104,6 +109,8 @@ impl CornerState {
             pos_cur: None,
             pos_out: vec![None; blocks],
             pos_phi: vec![None; blocks],
+            identity_needs_plan: false,
+            counts_gated: false,
         }
     }
 
@@ -254,7 +261,7 @@ pub fn translate_corner_mesh_built(
     let _rules = by_hash::enter(by_hash::rules(c));
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
-    let l = lower::lower_corner_mesh(&parts, has_cull_prim)?;
+    let (l, max_primitives) = lower::lower_corner_mesh(&parts, has_cull_prim)?;
     let static_samplers = l
         .samplers
         .iter()
@@ -289,7 +296,7 @@ pub fn translate_corner_mesh_built(
     };
     Ok(CornerMesh {
         vertex,
-        vertices_per_group: ms.max_primitives * 3,
+        vertices_per_group: max_primitives * 3,
     })
 }
 
@@ -560,6 +567,104 @@ fn is_mem_store_or_atomic(inst: &ir::Inst) -> bool {
     is_mem && (inst.name().contains("store") || inst.name().contains("atomic"))
 }
 
+/// Returns `true` when any instruction has observable memory/LDS side effects outside exports
+/// (so Pass A/B IR block pruning must stay disabled to preserve `MeshExpand` fallback checks).
+pub(crate) fn has_side_effects_for_pruning(p: &ir::Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|inst| match &inst.fields {
+        Fields::Ds { .. } => true,
+        Fields::Image { .. } | Fields::Buffer { .. } | Fields::Smem { .. } | Fields::Flat { .. } => {
+            let name = inst.name();
+            name.contains("store") || name.contains("atomic")
+        }
+        _ => false,
+    })
+}
+
+/// Computes the exact RPO-ordered subset of console IR blocks needed for a `MeshCorner` pass:
+/// - Pass A (`is_vert == false`): all reachable blocks that can reach a `Target::Primitive` /
+///   `Target::PrimitiveParam` export or `mesh_plan_block`.
+/// - Pass B (`is_vert == true`): all reachable blocks that can reach a `Target::Position` /
+///   `Target::Param` / `Target::PrimitiveParam` / `Target::Unread` export or `mesh_plan_block`.
+///
+/// Falls back to returning all `order` blocks if `LARP_CORNER_OPT=0`, if any block has
+/// `LaneExit::Indirect`, or if any instruction has memory/LDS side effects.
+pub(crate) fn compute_corner_pass_blocks(
+    p: &ir::Program,
+    st: &structure::Structured,
+    io_data: &io::Io,
+    order: &[usize],
+    mesh_plan_block: Option<usize>,
+    is_vert: bool,
+) -> Vec<usize> {
+    if order.is_empty() || !corner_opt_enabled() || has_side_effects_for_pruning(p) {
+        return order.to_vec();
+    }
+    let n = p.blocks.len();
+    let mut in_order = vec![false; n];
+    for &b in order {
+        in_order[b] = true;
+    }
+    let mut rev_preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &b in order {
+        for &q in &p.blocks[b].preds {
+            if in_order[q] {
+                rev_preds[b].push(q);
+            }
+        }
+        match st.exits[b] {
+            structure::LaneExit::Jump(t) => {
+                if in_order[t] {
+                    rev_preds[t].push(b);
+                }
+            }
+            structure::LaneExit::Branch { taken, not_taken, .. } => {
+                if in_order[taken] {
+                    rev_preds[taken].push(b);
+                }
+                if in_order[not_taken] {
+                    rev_preds[not_taken].push(b);
+                }
+            }
+            structure::LaneExit::Indirect => return order.to_vec(),
+            structure::LaneExit::End => {}
+        }
+    }
+    let mut keep = vec![false; n];
+    let mut stack = Vec::new();
+    for e in &io_data.exports {
+        let want = if is_vert {
+            matches!(
+                e.target,
+                Target::Position(_)
+                    | Target::Param { .. }
+                    | Target::PrimitiveParam { .. }
+                    | Target::Unread
+            )
+        } else {
+            matches!(e.target, Target::Primitive | Target::PrimitiveParam { .. })
+        };
+        let b = e.site.0;
+        if want && b < n && in_order[b] && !std::mem::replace(&mut keep[b], true) {
+            stack.push(b);
+        }
+    }
+    if let Some(pb) = mesh_plan_block
+        && pb < n
+        && in_order[pb]
+        && !std::mem::replace(&mut keep[pb], true)
+    {
+        stack.push(pb);
+    }
+    while let Some(b) = stack.pop() {
+        for &q in &rev_preds[b] {
+            if !std::mem::replace(&mut keep[q], true) {
+                stack.push(q);
+            }
+        }
+    }
+    order.iter().copied().filter(|&b| keep[b]).collect()
+}
+
 fn pure_valu_no_mods(v: &crate::gfx10::Valu) -> bool {
     v.neg == 0
         && v.abs == 0
@@ -671,17 +776,23 @@ fn sym_shl(val: Sym, sh: u32, max_p: u32) -> Option<Sym> {
     }
 }
 
+/// Outcome of [`prove_identity_prim_export_with_plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdentityProof {
+    /// Not proven identity; run full Pass A + Pass B.
+    None,
+    /// Unconditionally exports `pack(3*t, 3*t+1, 3*t+2)` on every path.
+    Unconditional,
+    /// Exports `pack(3*t, 3*t+1, 3*t+2)` on every path where `t < p_count` (or `t <= p_count - 1`),
+    /// relying on `corner_mesh_counts_at` to gate `flat_prim < p_count` (and `flat_prim * 3 + 2 < v_count`).
+    GuardedByPlan,
+}
+
 /// Strictly, conservatively proves that a `MeshCorner`-eligible mesh shader emits exact
 /// unculled identity triangle indices `(3*p, 3*p+1, 3*p+2)` for every valid primitive `p`.
 ///
-/// Rejects (returns `false`) unless ALL invariants hold:
-/// - Zero `SV_CullPrimitive` (`!has_cull_prim`)
-/// - Zero memory/UAV stores or atomics anywhere in the program
-/// - Exactly one `Target::Primitive` export, uncompressed, unguarded (`st.guards == None`)
-/// - Export block is outside all loops and `gone` regions and dominates every reachable exit
-/// - Exported value is symbolically proven equal to `pack(3*t, 3*t+1, 3*t+2)` with zero
-///   cull bit (bit 31 == 0), zero edge flags, and zero remapping, where `t` is the exact
-///   flattened console thread index in `0..threads-1`.
+/// Rejects (returns `false`) unless ALL invariants hold without relying on `mesh_plan`.
+#[cfg(test)]
 pub(crate) fn prove_identity_prim_export(
     p: &ir::Program,
     st: &structure::Structured,
@@ -689,66 +800,62 @@ pub(crate) fn prove_identity_prim_export(
     ms: &MeshIo,
     has_cull_prim: bool,
 ) -> bool {
+    prove_identity_prim_export_with_plan(p, st, io_data, ms, has_cull_prim, None)
+        != IdentityProof::None
+}
+
+/// Same conservative proof as [`prove_identity_prim_export`], additionally permitting a single
+/// `if (tid < p_count)` / `if (tid <= p_count - 1)` guard (EXEC-masked or CFG-branched) when
+/// `plan_prims = Some((plan_block, p_count))` dominates the guard so `corner_mesh_counts_at`
+/// already culls `flat_prim >= p_count`.
+pub(crate) fn prove_identity_prim_export_with_plan(
+    p: &ir::Program,
+    st: &structure::Structured,
+    io_data: &io::Io,
+    ms: &MeshIo,
+    has_cull_prim: bool,
+    plan_prims: Option<(usize, Value)>,
+) -> IdentityProof {
     if has_cull_prim || ms.max_primitives == 0 || ms.max_vertices == 0 || ms.topology != 2 {
-        return false;
+        return IdentityProof::None;
     }
     if p.blocks.is_empty() {
-        return false;
+        return IdentityProof::None;
     }
     if p.blocks
         .iter()
         .flat_map(|b| &b.insts)
         .any(is_mem_store_or_atomic)
     {
-        return false;
+        return IdentityProof::None;
     }
     let mut prim_exports = io_data.exports.iter().filter(|e| e.target == Target::Primitive);
     let Some(exp) = prim_exports.next() else {
-        return false;
+        return IdentityProof::None;
     };
     if prim_exports.next().is_some() || exp.compressed {
-        return false;
+        return IdentityProof::None;
     }
     let Some(exp_val) = exp.values[0] else {
-        return false;
+        return IdentityProof::None;
     };
     let (exp_b, exp_i) = exp.site;
-    if st.guards.get(exp_b).and_then(|g| g.get(exp_i)).and_then(|g| *g).is_some() {
-        return false;
-    }
     // Reject if export block lies inside any loop.
     {
         let mut seen = vec![false; p.blocks.len()];
         let mut stack = p.blocks[exp_b].exit.successors().to_vec();
         while let Some(b) = stack.pop() {
             if b == exp_b {
-                return false;
+                return IdentityProof::None;
             }
             if !std::mem::replace(&mut seen[b], true) {
                 stack.extend(p.blocks[b].exit.successors());
             }
         }
     }
-    // Reject if any path from entry can reach Exit::End / Exit::Indirect without passing `exp_b`.
-    if exp_b != 0 {
-        let mut seen = vec![false; p.blocks.len()];
-        let mut stack = vec![0usize];
-        seen[0] = true;
-        while let Some(b) = stack.pop() {
-            if matches!(p.blocks[b].exit, Exit::End | Exit::Indirect) {
-                return false;
-            }
-            for s in p.blocks[b].exit.successors() {
-                if s != exp_b && !seen[s] {
-                    seen[s] = true;
-                    stack.push(s);
-                }
-            }
-        }
-    }
     // Reject if `exp_b` lies inside any `gone` region.
     if crate::ir::gone_on() && crate::ir::left(p).iter().any(|l| l.region[exp_b]) {
-        return false;
+        return IdentityProof::None;
     }
 
     let wave_size = if p.wave64 { 64u32 } else { 32u32 };
@@ -787,6 +894,7 @@ pub(crate) fn prove_identity_prim_export(
         single_wave: bool,
         max_p: u32,
         threads: u32,
+        allowed_guard: Option<structure::Bool>,
         memo: &mut HashMap<Value, Option<Sym>>,
         depth: u32,
     ) -> Option<Sym> {
@@ -795,11 +903,37 @@ pub(crate) fn prove_identity_prim_export(
             Operand::Literal(lit) => Some(Sym::Const(lit)),
             Operand::Scalar { code, dwords: 1 } => {
                 let v = inst.read(Reg::S(code))?;
-                eval_val(v, defs, p, st, wave_info_vals, wave_size, single_wave, max_p, threads, memo, depth)
+                eval_val(
+                    v,
+                    defs,
+                    p,
+                    st,
+                    wave_info_vals,
+                    wave_size,
+                    single_wave,
+                    max_p,
+                    threads,
+                    allowed_guard,
+                    memo,
+                    depth,
+                )
             }
             Operand::Vector { reg, dwords: 1 } => {
                 let v = inst.read(Reg::V(reg))?;
-                eval_val(v, defs, p, st, wave_info_vals, wave_size, single_wave, max_p, threads, memo, depth)
+                eval_val(
+                    v,
+                    defs,
+                    p,
+                    st,
+                    wave_info_vals,
+                    wave_size,
+                    single_wave,
+                    max_p,
+                    threads,
+                    allowed_guard,
+                    memo,
+                    depth,
+                )
             }
             _ => None,
         }
@@ -816,6 +950,7 @@ pub(crate) fn prove_identity_prim_export(
         single_wave: bool,
         max_p: u32,
         threads: u32,
+        allowed_guard: Option<structure::Bool>,
         memo: &mut HashMap<Value, Option<Sym>>,
         depth: u32,
     ) -> Option<Sym> {
@@ -831,7 +966,8 @@ pub(crate) fn prove_identity_prim_export(
         let Some(&(b, i)) = defs.get(&v) else {
             return None;
         };
-        if st.guards.get(b).and_then(|g| g.get(i)).and_then(|g| *g).is_some() {
+        let g = st.guards.get(b).and_then(|g| g.get(i)).and_then(|g| *g);
+        if g.is_some() && g != allowed_guard {
             memo.insert(v, None);
             return None;
         }
@@ -849,6 +985,7 @@ pub(crate) fn prove_identity_prim_export(
                 single_wave,
                 max_p,
                 threads,
+                allowed_guard,
                 memo,
                 depth + 1,
             )
@@ -1036,6 +1173,311 @@ pub(crate) fn prove_identity_prim_export(
         res
     }
 
+    fn op_value(op: &Operand, inst: &ir::Inst) -> Option<Value> {
+        match *op {
+            Operand::Scalar { code, dwords: 1 } => inst.read(Reg::S(code)),
+            Operand::Vector { reg, dwords: 1 } => inst.read(Reg::V(reg)),
+            _ => None,
+        }
+    }
+
+    fn op_const(op: &Operand) -> Option<u32> {
+        match *op {
+            Operand::Const(c) => crate::resource::inline(c),
+            Operand::Literal(lit) => Some(lit),
+            _ => None,
+        }
+    }
+
+    fn is_p_count_op(
+        op: &Operand,
+        inst: &ir::Inst,
+        plan_p: Value,
+        max_p: u32,
+        defs: &HashMap<Value, (usize, usize)>,
+        p: &ir::Program,
+        st: &structure::Structured,
+        depth: u32,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let Some(v) = op_value(op, inst) else {
+            return false;
+        };
+        is_p_count_val(v, plan_p, max_p, defs, p, st, depth + 1)
+    }
+
+    fn is_p_count_val(
+        v: Value,
+        plan_p: Value,
+        max_p: u32,
+        defs: &HashMap<Value, (usize, usize)>,
+        p: &ir::Program,
+        st: &structure::Structured,
+        depth: u32,
+    ) -> bool {
+        if v == plan_p {
+            return true;
+        }
+        if depth > 16 {
+            return false;
+        }
+        let Some(&(b, i)) = defs.get(&v) else {
+            return false;
+        };
+        if st.guards.get(b).and_then(|g| g.get(i)).and_then(|g| *g).is_some() {
+            return false;
+        }
+        let inst = &p.blocks[b].insts[i];
+        match (inst.name(), &inst.fields) {
+            ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
+                is_p_count_op(&src[0], inst, plan_p, max_p, defs, p, st, depth + 1)
+            }
+            ("v_mov_b32" | "v_readfirstlane_b32", Fields::Valu(val))
+                if pure_valu_no_mods(val) && val.src.len() == 1 =>
+            {
+                is_p_count_op(&val.src[0], inst, plan_p, max_p, defs, p, st, depth + 1)
+            }
+            ("s_min_u32", Fields::Sop { src, .. }) if src.len() == 2 => {
+                (op_const(&src[1]).is_some_and(|k| k >= max_p)
+                    && is_p_count_op(&src[0], inst, plan_p, max_p, defs, p, st, depth + 1))
+                    || (op_const(&src[0]).is_some_and(|k| k >= max_p)
+                        && is_p_count_op(&src[1], inst, plan_p, max_p, defs, p, st, depth + 1))
+            }
+            ("v_min_u32", Fields::Valu(val)) if pure_valu_no_mods(val) && val.src.len() == 2 => {
+                (op_const(&val.src[1]).is_some_and(|k| k >= max_p)
+                    && is_p_count_op(&val.src[0], inst, plan_p, max_p, defs, p, st, depth + 1))
+                    || (op_const(&val.src[0]).is_some_and(|k| k >= max_p)
+                        && is_p_count_op(&val.src[1], inst, plan_p, max_p, defs, p, st, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_p_count_minus_1_op(
+        op: &Operand,
+        inst: &ir::Inst,
+        plan_p: Value,
+        max_p: u32,
+        defs: &HashMap<Value, (usize, usize)>,
+        p: &ir::Program,
+        st: &structure::Structured,
+        depth: u32,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let Some(v) = op_value(op, inst) else {
+            return false;
+        };
+        let Some(&(b, i)) = defs.get(&v) else {
+            return false;
+        };
+        if st.guards.get(b).and_then(|g| g.get(i)).and_then(|g| *g).is_some() {
+            return false;
+        }
+        let def = &p.blocks[b].insts[i];
+        match (def.name(), &def.fields) {
+            ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
+                is_p_count_minus_1_op(&src[0], def, plan_p, max_p, defs, p, st, depth + 1)
+            }
+            ("v_mov_b32" | "v_readfirstlane_b32", Fields::Valu(val))
+                if pure_valu_no_mods(val) && val.src.len() == 1 =>
+            {
+                is_p_count_minus_1_op(&val.src[0], def, plan_p, max_p, defs, p, st, depth + 1)
+            }
+            ("s_sub_u32" | "s_sub_i32", Fields::Sop { src, .. }) if src.len() == 2 => {
+                op_const(&src[1]) == Some(1)
+                    && is_p_count_op(&src[0], def, plan_p, max_p, defs, p, st, depth + 1)
+            }
+            ("v_sub_u32" | "v_sub_nc_u32" | "v_sub_co_u32", Fields::Valu(val))
+                if pure_valu_no_mods(val) && val.src.len() == 2 =>
+            {
+                op_const(&val.src[1]) == Some(1)
+                    && is_p_count_op(&val.src[0], def, plan_p, max_p, defs, p, st, depth + 1)
+            }
+            ("v_subrev_u32" | "v_subrev_nc_u32" | "v_subrev_co_u32", Fields::Valu(val))
+                if pure_valu_no_mods(val) && val.src.len() == 2 =>
+            {
+                op_const(&val.src[0]) == Some(1)
+                    && is_p_count_op(&val.src[1], def, plan_p, max_p, defs, p, st, depth + 1)
+            }
+            ("s_add_u32" | "s_add_i32", Fields::Sop { src, .. }) if src.len() == 2 => {
+                (op_const(&src[1]) == Some(u32::MAX)
+                    && is_p_count_op(&src[0], def, plan_p, max_p, defs, p, st, depth + 1))
+                    || (op_const(&src[0]) == Some(u32::MAX)
+                        && is_p_count_op(&src[1], def, plan_p, max_p, defs, p, st, depth + 1))
+            }
+            ("v_add_u32" | "v_add_nc_u32" | "v_add_co_u32", Fields::Valu(val))
+                if pure_valu_no_mods(val) && val.src.len() == 2 =>
+            {
+                (op_const(&val.src[1]) == Some(u32::MAX)
+                    && is_p_count_op(&val.src[0], def, plan_p, max_p, defs, p, st, depth + 1))
+                    || (op_const(&val.src[0]) == Some(u32::MAX)
+                        && is_p_count_op(&val.src[1], def, plan_p, max_p, defs, p, st, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    let is_prim_count_guard = |cond: structure::Bool, want_true_for_live: bool, plan_p: Value| {
+        let Some((atom, lo, hi)) = st.bools.node(cond) else {
+            return false;
+        };
+        let pol = match (lo, hi) {
+            (structure::Bool::FALSE, structure::Bool::TRUE) => true,
+            (structure::Bool::TRUE, structure::Bool::FALSE) => false,
+            _ => return false,
+        };
+        let want_true = pol == want_true_for_live;
+        let cv = match atom {
+            structure::Atom::Lane(cv) | structure::Atom::Uniform(cv) => cv,
+            _ => return false,
+        };
+        let Some(&(cb, ci)) = defs.get(&cv) else {
+            return false;
+        };
+        if st.guards.get(cb).and_then(|g| g.get(ci)).and_then(|g| *g).is_some() {
+            return false;
+        }
+        let cmp = &p.blocks[cb].insts[ci];
+        let (name, lhs, rhs) = match &cmp.fields {
+            Fields::Sop { src, .. } if src.len() == 2 => (cmp.name(), &src[0], &src[1]),
+            Fields::Valu(val) if pure_valu_no_mods(val) && val.src.len() == 2 => {
+                (cmp.name(), &val.src[0], &val.src[1])
+            }
+            _ => return false,
+        };
+        #[derive(Clone, Copy)]
+        enum CmpOp {
+            Lt,
+            Le,
+            Gt,
+            Ge,
+        }
+        let op = match (name, want_true) {
+            ("v_cmp_lt_u32" | "v_cmpx_lt_u32" | "s_cmp_lt_u32", true)
+            | ("v_cmp_ge_u32" | "v_cmpx_ge_u32" | "s_cmp_ge_u32", false) => CmpOp::Lt,
+            ("v_cmp_gt_u32" | "v_cmpx_gt_u32" | "s_cmp_gt_u32", true)
+            | ("v_cmp_le_u32" | "v_cmpx_le_u32" | "s_cmp_le_u32", false) => CmpOp::Gt,
+            ("v_cmp_le_u32" | "v_cmpx_le_u32" | "s_cmp_le_u32", true)
+            | ("v_cmp_gt_u32" | "v_cmpx_gt_u32" | "s_cmp_gt_u32", false) => CmpOp::Le,
+            ("v_cmp_ge_u32" | "v_cmpx_ge_u32" | "s_cmp_ge_u32", true)
+            | ("v_cmp_lt_u32" | "v_cmpx_lt_u32" | "s_cmp_lt_u32", false) => CmpOp::Ge,
+            _ => return false,
+        };
+        let is_tid = |operand: &Operand| {
+            let mut tid_memo = HashMap::new();
+            matches!(
+                eval_op(
+                    operand,
+                    cmp,
+                    &defs,
+                    p,
+                    st,
+                    &wave_info_vals,
+                    wave_size,
+                    single_wave,
+                    max_p,
+                    ms.threads,
+                    None,
+                    &mut tid_memo,
+                    0,
+                ),
+                Some(Sym::ThreadLin(Lin { a: 1, b: 0 }))
+            )
+        };
+        match op {
+            CmpOp::Lt => is_tid(lhs) && is_p_count_op(rhs, cmp, plan_p, max_p, &defs, p, st, 0),
+            CmpOp::Gt => is_p_count_op(lhs, cmp, plan_p, max_p, &defs, p, st, 0) && is_tid(rhs),
+            CmpOp::Le => {
+                is_tid(lhs) && is_p_count_minus_1_op(rhs, cmp, plan_p, max_p, &defs, p, st, 0)
+            }
+            CmpOp::Ge => {
+                is_p_count_minus_1_op(lhs, cmp, plan_p, max_p, &defs, p, st, 0) && is_tid(rhs)
+            }
+        }
+    };
+
+    let order = ir::reverse_postorder(&p.blocks);
+    let mut index = vec![usize::MAX; p.blocks.len()];
+    for (n, &b) in order.iter().enumerate() {
+        index[b] = n;
+    }
+    let idom = ir::idoms(&p.blocks, &order, &index);
+    let dominates = |a: usize, mut b: usize| loop {
+        if a == b {
+            return true;
+        }
+        let up = idom[b];
+        if up == usize::MAX || up == b {
+            return false;
+        }
+        b = up;
+    };
+    let plan_gates = |b: usize| {
+        plan_prims.filter(|&(plan_b, _)| {
+            plan_b < p.blocks.len() && index[plan_b] != usize::MAX && dominates(plan_b, b)
+        })
+    };
+
+    let exp_guard = st.guards.get(exp_b).and_then(|g| g.get(exp_i)).and_then(|g| *g);
+    let mut used_plan_guard = false;
+    if let Some(g) = exp_guard {
+        let Some((_, plan_p)) = plan_gates(exp_b) else {
+            return IdentityProof::None;
+        };
+        if !is_prim_count_guard(g, true, plan_p) {
+            return IdentityProof::None;
+        }
+        used_plan_guard = true;
+    }
+
+    // Reject if any live path from entry can reach Exit::End / Exit::Indirect without passing `exp_b`.
+    // Dead false edges of a `tid < p_count` branch dominated by `plan_block` are ignored because
+    // `corner_mesh_counts_at` already routes `flat_prim >= p_count` to `emit_degenerate`.
+    if exp_b != 0 {
+        let mut seen = vec![false; p.blocks.len()];
+        let mut stack = vec![0usize];
+        seen[0] = true;
+        while let Some(b) = stack.pop() {
+            match st.exits[b] {
+                structure::LaneExit::End | structure::LaneExit::Indirect => {
+                    return IdentityProof::None;
+                }
+                structure::LaneExit::Jump(t) => {
+                    if t != exp_b && !seen[t] {
+                        seen[t] = true;
+                        stack.push(t);
+                    }
+                }
+                structure::LaneExit::Branch { when, taken, not_taken } => {
+                    let (follow_t, follow_f) = if let Some((_, plan_p)) = plan_gates(b) {
+                        if is_prim_count_guard(when, true, plan_p) {
+                            used_plan_guard = true;
+                            (true, false)
+                        } else if is_prim_count_guard(when, false, plan_p) {
+                            used_plan_guard = true;
+                            (false, true)
+                        } else {
+                            (true, true)
+                        }
+                    } else {
+                        (true, true)
+                    };
+                    for (follow, s) in [(follow_t, taken), (follow_f, not_taken)] {
+                        if follow && s != exp_b && !seen[s] {
+                            seen[s] = true;
+                            stack.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut memo = HashMap::new();
     let Some(sym) = eval_val(
         exp_val,
@@ -1047,15 +1489,24 @@ pub(crate) fn prove_identity_prim_export(
         single_wave,
         max_p,
         ms.threads,
+        exp_guard,
         &mut memo,
         0,
     ) else {
-        return false;
+        return IdentityProof::None;
     };
-    matches!(
+    if matches!(
         sym.as_packed(max_p),
         Some([Lin { a: 3, b: 0 }, Lin { a: 3, b: 1 }, Lin { a: 3, b: 2 }])
-    )
+    ) {
+        if used_plan_guard {
+            IdentityProof::GuardedByPlan
+        } else {
+            IdentityProof::Unconditional
+        }
+    } else {
+        IdentityProof::None
+    }
 }
 
 /// Emits the Pass A -> Pass B branch and extracts `v_idx = (packed >> (corner * 10)) & 0x3FF`.
@@ -1702,5 +2153,433 @@ mod tests {
             let mut v = Validator::load(Some(&p)).unwrap();
             v.validate(&mut vs).expect("validate mesh_plan early-out MeshCorner VS");
         }
+    }
+
+    // Minimal GFX10/RDNA2 word encoders for real IR/structured synthetic mesh shader tests.
+    const fn enc_sopp(op: u32, imm: i16) -> u32 {
+        0xBF80_0000 | ((op & 0x7F) << 16) | (imm as u16 as u32)
+    }
+    const fn enc_sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+        0xBE80_0000 | ((sdst & 0x7F) << 16) | ((op & 0xFF) << 8) | (ssrc0 & 0xFF)
+    }
+    const fn enc_sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0x8000_0000
+            | ((op & 0x7F) << 23)
+            | ((sdst & 0x7F) << 16)
+            | ((ssrc1 & 0xFF) << 8)
+            | (ssrc0 & 0xFF)
+    }
+    const fn enc_vop2(op: u32, vdst: u32, src0: u32, vsrc1: u32) -> u32 {
+        ((op & 0x3F) << 25) | ((vdst & 0xFF) << 17) | ((vsrc1 & 0xFF) << 9) | (src0 & 0x1FF)
+    }
+    const fn enc_vop3(op: u32, vdst: u32, s0: u32, s1: u32, s2: u32) -> [u32; 2] {
+        [
+            0xD400_0000 | ((op & 0x3FF) << 16) | (vdst & 0xFF),
+            (s0 & 0x1FF) | ((s1 & 0x1FF) << 9) | ((s2 & 0x1FF) << 18),
+        ]
+    }
+    const fn enc_exp(target: u32, en: u32, done: bool, v0: u32, v1: u32, v2: u32, v3: u32) -> [u32; 2] {
+        [
+            0xF800_0000 | ((done as u32) << 11) | ((target & 0x3F) << 4) | (en & 0xF),
+            (v0 & 0xFF) | ((v1 & 0xFF) << 8) | ((v2 & 0xFF) << 16) | ((v3 & 0xFF) << 24),
+        ]
+    }
+    const fn enc_ds_write_b32(addr: u32, data0: u32) -> [u32; 2] {
+        // DS encoding (0x36 = 0xD800_0000), ds_write_b32 = 0x0D
+        [0xD800_0000 | (0x0D << 18), (addr & 0xFF) | ((data0 & 0xFF) << 8)]
+    }
+    const fn inline_u32(k: u32) -> u32 {
+        128 + k
+    }
+    const fn vreg_src(v: u32) -> u32 {
+        256 + v
+    }
+
+    fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn build_dxbc_with_osg1(osg: &[SigElement]) -> Vec<u8> {
+        let part = super::super::super::container::signature(osg, false);
+        let mut out = Vec::with_capacity(36 + 8 + part.len());
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        let total = (36 + 8 + part.len()) as u32;
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&36u32.to_le_bytes());
+        out.extend_from_slice(b"OSG1");
+        out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        out.extend_from_slice(&part);
+        out
+    }
+
+    fn with_corner_opt<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        let prev = TEST_CORNER_OPT.replace(Some(on));
+        let r = f();
+        TEST_CORNER_OPT.set(prev);
+        r
+    }
+
+    fn pos_osg() -> Vec<SigElement> {
+        vec![SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        }]
+    }
+
+    fn legacy_cfg() -> super::super::LegacyShaderConfig {
+        super::super::LegacyShaderConfig {
+            mesh_emul: true,
+            bary_compat: true,
+            no_rt_miss: true,
+            no_native_16bit: true,
+            bary_exact: false,
+            nan_scrub: false,
+        }
+    }
+
+    #[test]
+    fn pass_ab_ir_block_pruning_and_side_effect_guard_validate_dxil() {
+        // Block 0 (entry): v_cmp_lt_u32 vcc, v0, 1; s_cbranch_vccnz +2 (-> block 1)
+        // Block 2 (fallthrough, VERT-ONLY): exp pos0, v0,v0,v0,v0; s_endpgm
+        // Block 1 (taken, PRIM-ONLY): exp prim0, v0; s_endpgm
+        let code_words = vec![
+            enc_vop3(0x0C1, 106, vreg_src(0), inline_u32(1), 0)[0], // 0: v_cmp_lt_u32 vcc, v0, 1
+            enc_vop3(0x0C1, 106, vreg_src(0), inline_u32(1), 0)[1],
+            enc_sopp(0x007, 3), // 2: s_cbranch_vccnz -> 6 (block 2)
+            // Fallthrough (block 1, VERT-ONLY): 3..5
+            enc_exp(12, 0xF, true, 0, 0, 0, 0)[0],
+            enc_exp(12, 0xF, true, 0, 0, 0, 0)[1],
+            enc_sopp(0x001, 0), // s_endpgm
+            // Taken (block 2, PRIM-ONLY): 6..8
+            enc_exp(20, 0x1, true, 0, 0, 0, 0)[0],
+            enc_exp(20, 0x1, true, 0, 0, 0, 0)[1],
+            enc_sopp(0x001, 0), // s_endpgm
+        ];
+        let code = words_to_bytes(&code_words);
+        let ms = dummy_mesh_io(0, 64, 32, 32, 2);
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(ms),
+            code,
+        };
+        let p = ir::build(&native.code, false, 4).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let io_data = io::raise(&p, &native).expect("io::raise");
+        let res = resource::track(&p, &native.layout, HwStage::Ms, Some(&st)).expect("res");
+        let order = ir::reverse_postorder(&p.blocks);
+        assert_eq!(order.len(), 3);
+
+        with_corner_opt(true, || {
+            let kept_a = compute_corner_pass_blocks(&p, &st, &io_data, &order, None, false);
+            let kept_b = compute_corner_pass_blocks(&p, &st, &io_data, &order, None, true);
+            assert_eq!(kept_a.len(), 2, "Pass A must prune vert-only block: {kept_a:?}");
+            assert_eq!(kept_b.len(), 2, "Pass B must prune prim-only block: {kept_b:?}");
+            assert_ne!(kept_a, kept_b, "Pass A and Pass B must keep disjoint export blocks");
+        });
+        with_corner_opt(false, || {
+            assert_eq!(compute_corner_pass_blocks(&p, &st, &io_data, &order, None, false), order);
+            assert_eq!(compute_corner_pass_blocks(&p, &st, &io_data, &order, None, true), order);
+        });
+
+        // Side-effect guard: any DS op disables pruning completely.
+        let mut ds_words = code_words.clone();
+        ds_words.splice(0..0, enc_ds_write_b32(0, 0));
+        let ds_code = words_to_bytes(&ds_words);
+        let p_ds = ir::build(&ds_code, false, 4).expect("ir::build ds");
+        let st_ds = structure::structure(&p_ds).expect("structure ds");
+        let order_ds = ir::reverse_postorder(&p_ds.blocks);
+        assert!(has_side_effects_for_pruning(&p_ds));
+        with_corner_opt(true, || {
+            assert_eq!(
+                compute_corner_pass_blocks(&p_ds, &st_ds, &io_data, &order_ds, None, false),
+                order_ds
+            );
+        });
+
+        // End-to-end DXIL lowering + validation with pruning ON and OFF.
+        let dxbc = build_dxbc_with_osg1(&pos_osg());
+        let c = Container::parse(&dxbc).expect("parse synthetic DXBC");
+        super::super::with_config(legacy_cfg(), || {
+            let mut cm_on = with_corner_opt(true, || {
+                translate_corner_mesh_built(&c, &native, &p, &st, &io_data, &res)
+                    .expect("lower pruned CornerVs")
+            });
+            let mut cm_off = with_corner_opt(false, || {
+                translate_corner_mesh_built(&c, &native, &p, &st, &io_data, &res)
+                    .expect("lower unpruned CornerVs")
+            });
+            assert_eq!(read_sfi0(&cm_on.vertex.dxil) & SFI0_FORBIDDEN_LEGACY, 0);
+            assert_eq!(read_sfi0(&cm_off.vertex.dxil) & SFI0_FORBIDDEN_LEGACY, 0);
+            if let Some(vp) = Validator::default_path() {
+                let mut v = Validator::load(Some(&vp)).unwrap();
+                v.validate(&mut cm_on.vertex.dxil).expect("validate pruned CornerVs");
+                v.validate(&mut cm_off.vertex.dxil).expect("validate unpruned CornerVs");
+            }
+        });
+    }
+
+    #[test]
+    fn mesh_bounds_tightens_verts_per_group_and_unlocks_exact_mesh_counts() {
+        // Declares max_vertices=64, max_primitives=32, but GS_ALLOC_REQ packs (v=12, p=4) in M0.
+        // Put GS_ALLOC_REQ in block 1 (after `s_branch +0` from block 0) so `mesh_bounds::prove`
+        // finds a unique predecessor counts block `at = 0` with no exports before `sb = 1`.
+        let code = words_to_bytes(&[
+            enc_sop1(0x003, 0, inline_u32(12)),    // block 0: s_mov_b32 s0, 12 (verts)
+            enc_sop1(0x003, 1, inline_u32(4)),     // s_mov_b32 s1, 4 (prims)
+            enc_sop2(0x01E, 2, 1, inline_u32(12)), // s_lshl_b32 s2, s1, 12
+            enc_sop2(0x010, 124, 0, 2),            // s_or_b32 m0, s0, s2
+            enc_sopp(0x002, 0),                    // s_branch -> block 1
+            enc_sopp(0x010, 9),                    // block 1: s_sendmsg GS_ALLOC_REQ (9)
+            // Compute v0 = tid
+            enc_vop3(0x365, 0, 0xC1, inline_u32(0), 0)[0], // v_mbcnt_lo v0, -1, 0 (0xC1 = -1)
+            enc_vop3(0x365, 0, 0xC1, inline_u32(0), 0)[1],
+            enc_exp(20, 0x1, false, 0, 0, 0, 0)[0],
+            enc_exp(20, 0x1, false, 0, 0, 0, 0)[1],
+            enc_exp(12, 0xF, true, 0, 0, 0, 0)[0],
+            enc_exp(12, 0xF, true, 0, 0, 0, 0)[1],
+            enc_sopp(0x001, 0),
+        ]);
+        let ms = dummy_mesh_io(0, 64, 32, 32, 2);
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(ms),
+            code,
+        };
+        let p = ir::build(&native.code, false, 4).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let io_data = io::raise(&p, &native).expect("io::raise");
+        let res = resource::track(&p, &native.layout, HwStage::Ms, Some(&st)).expect("res");
+        let dxbc = build_dxbc_with_osg1(&pos_osg());
+        let c = Container::parse(&dxbc).expect("parse DXBC");
+        super::super::with_config(legacy_cfg(), || {
+            let mut cm_on = with_corner_opt(true, || {
+                translate_corner_mesh_built(&c, &native, &p, &st, &io_data, &res)
+                    .expect("lower bounded CornerVs")
+            });
+            let exact_on = TEST_LAST_EXACT_MESH_COUNTS.get();
+            assert_eq!(cm_on.vertices_per_group, 12, "mesh_bounds::prove must tighten 32*3 -> 4*3");
+            assert!(exact_on, "corner_mesh_counts_at must unlock exact_mesh_counts=true");
+
+            let mut cm_off = with_corner_opt(false, || {
+                translate_corner_mesh_built(&c, &native, &p, &st, &io_data, &res)
+                    .expect("lower unbounded CornerVs")
+            });
+            let exact_off = TEST_LAST_EXACT_MESH_COUNTS.get();
+            assert_eq!(cm_off.vertices_per_group, 96, "LARP_CORNER_OPT=0 must keep raw 32*3");
+            assert!(!exact_off, "LARP_CORNER_OPT=0 must leave exact_mesh_counts=false");
+
+            if let Some(vp) = Validator::default_path() {
+                let mut v = Validator::load(Some(&vp)).unwrap();
+                v.validate(&mut cm_on.vertex.dxil).expect("validate bounded CornerVs");
+                v.validate(&mut cm_off.vertex.dxil).expect("validate unbounded CornerVs");
+            }
+        });
+    }
+
+    #[test]
+    fn guarded_identity_prim_export_exec_and_cfg_fast_paths() {
+        let ms = dummy_mesh_io(0, 96, 32, 32, 2);
+        // Builds identity packed value in v1 = (3*t) | ((3*t+1) << 10) | ((3*t+2) << 20),
+        // returning instructions and s0 (`p_count`).
+        let identity_prefix = |code: &mut Vec<u32>| {
+            code.push(enc_sop1(0x003, 0, inline_u32(8))); // s0 = p_count (8)
+            code.extend(enc_vop3(0x365, 0, 0xC1, inline_u32(0), 0)); // v0 = t = v_mbcnt_lo(-1, 0)
+            code.extend(enc_vop3(0x346, 1, vreg_src(0), inline_u32(1), vreg_src(0))); // v1 = 3*t
+            code.push(enc_vop2(0x25, 2, inline_u32(1), 1)); // v2 = 3*t + 1
+            code.push(enc_vop2(0x25, 3, inline_u32(2), 1)); // v3 = 3*t + 2
+            code.extend(enc_vop3(0x36F, 1, vreg_src(2), inline_u32(10), vreg_src(1))); // v1 |= v2 << 10
+            code.extend(enc_vop3(0x36F, 1, vreg_src(3), inline_u32(20), vreg_src(1))); // v1 |= v3 << 20
+        };
+        let find_s0_def = |p: &ir::Program| -> ir::Value {
+            p.blocks[0].insts[0]
+                .writes
+                .iter()
+                .find(|&&(r, _)| r == Reg::S(0))
+                .expect("s0 write")
+                .1
+        };
+
+        // 1. Way A (EXEC-masked `if (tid < p_count)`): accepted only when plan_prims matches s0.
+        let mut code_exec_lt = Vec::new();
+        identity_prefix(&mut code_exec_lt);
+        code_exec_lt.extend(enc_vop3(0x0C1, 106, vreg_src(0), 0, 0)); // v_cmp_lt_u32 vcc, v0, s0
+        code_exec_lt.push(enc_sop1(0x03C, 1, 106)); // s_and_saveexec_b32 s1, vcc
+        code_exec_lt.extend(enc_exp(20, 0x1, true, 1, 0, 0, 0)); // exp prim0, v1
+        code_exec_lt.push(enc_sopp(0x001, 0));
+        let code_exec_lt_b = words_to_bytes(&code_exec_lt);
+        let p_a = ir::build(&code_exec_lt_b, false, 8).expect("ir::build exec lt");
+        let st_a = structure::structure(&p_a).expect("structure exec lt");
+        let nat_a = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(ms.clone()),
+            code: code_exec_lt_b,
+        };
+        let io_a = io::raise(&p_a, &nat_a).expect("io exec lt");
+        let s0_a = find_s0_def(&p_a);
+        assert_eq!(
+            prove_identity_prim_export_with_plan(&p_a, &st_a, &io_a, &ms, false, None),
+            IdentityProof::None
+        );
+        assert_eq!(
+            prove_identity_prim_export_with_plan(
+                &p_a,
+                &st_a,
+                &io_a,
+                &ms,
+                false,
+                Some((0, ir::Value(9999))),
+            ),
+            IdentityProof::None
+        );
+        assert_eq!(
+            prove_identity_prim_export_with_plan(&p_a, &st_a, &io_a, &ms, false, Some((0, s0_a))),
+            IdentityProof::GuardedByPlan
+        );
+
+        // 2. Way A (`tid <= p_count - 1`): accepted; off-by-one (`tid <= p_count`): rejected.
+        let mut code_exec_le_m1 = Vec::new();
+        identity_prefix(&mut code_exec_le_m1);
+        code_exec_le_m1.extend(enc_vop3(0x126, 4, 0, inline_u32(1), 0)); // VOP3 v_sub_nc_u32 v4, s0, 1
+        code_exec_le_m1.extend(enc_vop3(0x0C3, 106, vreg_src(0), vreg_src(4), 0)); // v_cmp_le_u32 vcc, v0, v4
+        code_exec_le_m1.push(enc_sop1(0x03C, 1, 106)); // s_and_saveexec_b32 s1, vcc
+        code_exec_le_m1.extend(enc_exp(20, 0x1, true, 1, 0, 0, 0));
+        code_exec_le_m1.push(enc_sopp(0x001, 0));
+        let code_exec_le_m1_b = words_to_bytes(&code_exec_le_m1);
+        let p_le_m1 = ir::build(&code_exec_le_m1_b, false, 8).expect("ir::build le_m1");
+        let st_le_m1 = structure::structure(&p_le_m1).expect("structure le_m1");
+        let nat_le_m1 = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(ms.clone()),
+            code: code_exec_le_m1_b,
+        };
+        let io_le_m1 = io::raise(&p_le_m1, &nat_le_m1).expect("io le_m1");
+        assert_eq!(
+            prove_identity_prim_export_with_plan(
+                &p_le_m1,
+                &st_le_m1,
+                &io_le_m1,
+                &ms,
+                false,
+                Some((0, find_s0_def(&p_le_m1))),
+            ),
+            IdentityProof::GuardedByPlan
+        );
+
+        let mut code_exec_le_bad = Vec::new();
+        identity_prefix(&mut code_exec_le_bad);
+        code_exec_le_bad.extend(enc_vop3(0x0C3, 106, vreg_src(0), 0, 0)); // v_cmp_le_u32 vcc, v0, s0 (off by one!)
+        code_exec_le_bad.push(enc_sop1(0x03C, 1, 106));
+        code_exec_le_bad.extend(enc_exp(20, 0x1, true, 1, 0, 0, 0));
+        code_exec_le_bad.push(enc_sopp(0x001, 0));
+        let code_exec_le_bad_b = words_to_bytes(&code_exec_le_bad);
+        let p_bad = ir::build(&code_exec_le_bad_b, false, 8).expect("ir::build le_bad");
+        let st_bad = structure::structure(&p_bad).expect("structure le_bad");
+        let nat_bad = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(ms.clone()),
+            code: code_exec_le_bad_b,
+        };
+        let io_bad = io::raise(&p_bad, &nat_bad).expect("io le_bad");
+        assert_eq!(
+            prove_identity_prim_export_with_plan(
+                &p_bad,
+                &st_bad,
+                &io_bad,
+                &ms,
+                false,
+                Some((0, find_s0_def(&p_bad))),
+            ),
+            IdentityProof::None
+        );
+
+        // 3. Way B (CFG-branched `if (tid < p_count) goto exp_blk else goto end_blk`).
+        let mut code_cfg = Vec::new();
+        identity_prefix(&mut code_cfg);
+        code_cfg.extend(enc_vop3(0x0C1, 106, vreg_src(0), 0, 0)); // v_cmp_lt_u32 vcc, v0, s0
+        code_cfg.push(enc_sopp(0x007, 1)); // s_cbranch_vccnz -> skip s_endpgm (2 words ahead from PC+1)
+        code_cfg.push(enc_sopp(0x001, 0)); // fallthrough (false): s_endpgm
+        code_cfg.extend(enc_exp(20, 0x1, true, 1, 0, 0, 0)); // taken (true): exp prim0, v1
+        code_cfg.push(enc_sopp(0x001, 0));
+        let code_cfg_b = words_to_bytes(&code_cfg);
+        let p_cfg = ir::build(&code_cfg_b, false, 8).expect("ir::build cfg");
+        let st_cfg = structure::structure(&p_cfg).expect("structure cfg");
+        let nat_cfg = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(ms.clone()),
+            code: code_cfg_b,
+        };
+        let io_cfg = io::raise(&p_cfg, &nat_cfg).expect("io cfg");
+        let s0_cfg = find_s0_def(&p_cfg);
+        assert_eq!(
+            prove_identity_prim_export_with_plan(&p_cfg, &st_cfg, &io_cfg, &ms, false, None),
+            IdentityProof::None
+        );
+        assert_eq!(
+            prove_identity_prim_export_with_plan(&p_cfg, &st_cfg, &io_cfg, &ms, false, Some((0, s0_cfg))),
+            IdentityProof::GuardedByPlan
+        );
+
+        // 4. Triangle-strip `(tid, tid+1, tid+2)` must be rejected even when unguarded.
+        let mut code_strip = Vec::new();
+        code_strip.extend(enc_vop3(0x365, 0, 0xC1, inline_u32(0), 0)); // v0 = t
+        code_strip.push(enc_vop2(0x25, 2, inline_u32(1), 0)); // v2 = t + 1
+        code_strip.push(enc_vop2(0x25, 3, inline_u32(2), 0)); // v3 = t + 2
+        code_strip.extend(enc_vop3(0x36F, 1, vreg_src(2), inline_u32(10), vreg_src(0)));
+        code_strip.extend(enc_vop3(0x36F, 1, vreg_src(3), inline_u32(20), vreg_src(1)));
+        code_strip.extend(enc_exp(20, 0x1, true, 1, 0, 0, 0));
+        code_strip.push(enc_sopp(0x001, 0));
+        let code_strip_b = words_to_bytes(&code_strip);
+        let p_strip = ir::build(&code_strip_b, false, 8).expect("ir::build strip");
+        let st_strip = structure::structure(&p_strip).expect("structure strip");
+        let nat_strip = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(ms.clone()),
+            code: code_strip_b,
+        };
+        let io_strip = io::raise(&p_strip, &nat_strip).expect("io strip");
+        assert_eq!(
+            prove_identity_prim_export_with_plan(&p_strip, &st_strip, &io_strip, &ms, false, None),
+            IdentityProof::None
+        );
     }
 }
