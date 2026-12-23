@@ -11,10 +11,10 @@
 //! - `BluTiger/larp-amd-rdna1` (`e51ce75`): 256-byte aligned indirect command slots and
 //!   stage-scoped Enhanced Global Barriers (`SYNC_COMPUTE_SHADING -> SYNC_VERTEX_SHADING`).
 //! - `bymsec/victory-rx580`: `mesh_emu_meta` atomic counter (`[verts, prims, indices, overflow]`).
-//! - `balci3/Vice-Pascal` (`[CLEAN-ROOM ONLY]`): VRAM-scaled ping-pong halves (`80 MiB`
-//!   total on `<= 8.5 GiB`, `160 MiB` total on `>= 10 GiB`) and **per-command-list epoch
-//!   reset** (`MeshListEpoch`) so concurrent recording lists never share mutable cursors
-//!   (prevents NVIDIA `560-59x` `nvwgf2umx.dll+0x6c0aea` AVs).
+//! - `balci3/Vice-Pascal` (`[CLEAN-ROOM ONLY]`): VRAM-scaled ping-pong halves (`32 MiB`
+//!   total on `<= 4.5 GiB`, `80 MiB` total on `<= 8.5 GiB`, `160 MiB` total on `>= 10 GiB`)
+//!   and **per-command-list epoch reset** (`MeshListEpoch`) so concurrent recording lists
+//!   never share mutable cursors (prevents NVIDIA `560-59x` `nvwgf2umx.dll+0x6c0aea` AVs).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,11 +24,14 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::HostList;
 
+/// VRAM threshold (`<= 4.5 GiB`) selecting `2 x 16 MiB = 32 MiB` ping-pong halves.
+pub const ULTRA_LOW_VRAM_THRESHOLD_MB: u32 = 4_608;
 /// VRAM threshold (`<= 8.5 GiB`) selecting `2 x 40 MiB = 80 MiB` ping-pong halves.
 pub const LOW_VRAM_THRESHOLD_MB: u32 = 8_704;
 /// VRAM threshold (`>= 10 GiB`) selecting `2 x 80 MiB = 160 MiB` ping-pong halves.
 pub const HIGH_VRAM_THRESHOLD_MB: u32 = 10_240;
 
+pub const RING_HALF_BYTES_ULTRA_LOW_VRAM: u64 = 16 << 20;
 pub const RING_HALF_BYTES_LOW_VRAM: u64 = 40 << 20;
 pub const RING_HALF_BYTES_HIGH_VRAM: u64 = 80 << 20;
 
@@ -42,12 +45,15 @@ pub const META_WORDS_PER_SLOT: u32 = 4;
 pub const META_SLOT_BYTES: u64 = (META_WORDS_PER_SLOT as u64) * 4;
 pub const META_HALF_BYTES: u64 = 2_048 * META_SLOT_BYTES;
 
-/// Pure sizing rule: `40 MiB` per half (`80 MiB` total) on `<= 8.5 GiB` VRAM,
+/// Pure sizing rule: `16 MiB` per half (`32 MiB` total) on `1..=4.5 GiB` VRAM,
+/// `40 MiB` per half (`80 MiB` total) on `4.5..10 GiB` (or unknown `0`), and
 /// `80 MiB` per half (`160 MiB` total) on `>= 10 GiB` VRAM.
 #[inline]
 pub const fn ring_half_bytes_for_vram_mb(vram_mb: u32) -> u64 {
     if vram_mb >= HIGH_VRAM_THRESHOLD_MB {
         RING_HALF_BYTES_HIGH_VRAM
+    } else if vram_mb > 0 && vram_mb <= ULTRA_LOW_VRAM_THRESHOLD_MB {
+        RING_HALF_BYTES_ULTRA_LOW_VRAM
     } else {
         let _ = LOW_VRAM_THRESHOLD_MB;
         RING_HALF_BYTES_LOW_VRAM
@@ -607,7 +613,7 @@ pub(crate) fn dispatch_expanded_mesh_indirect_with_epoch(
     };
     let half = epoch.active_half();
     // Reuse offset 0 after the fused `vs_to_cs_reuse_barrier` so every indirect Tier-B draw
-    // gets the entire ping-pong half (40 MiB / 80 MiB) without dropping geometry.
+    // gets the entire ping-pong half (16 MiB / 40 MiB / 80 MiB) without dropping geometry.
     let records_va = ring.records_gpu[half];
     // `ring.meta` is zero-initialized and read-only (`base_dword = 0`).
     let meta_va = ring.meta_gpu[half];
@@ -643,13 +649,52 @@ mod tests {
 
     #[test]
     fn vram_scaled_ping_pong_ring_sizing() {
+        assert_eq!(ring_half_bytes_for_vram_mb(3_017), 16 << 20);
+        assert_eq!(ring_half_bytes_for_vram_mb(4_096), 16 << 20);
+        assert_eq!(ring_half_bytes_for_vram_mb(4_608), 16 << 20);
+        assert_eq!(ring_half_bytes_for_vram_mb(4_609), 40 << 20);
+        assert_eq!(ring_half_bytes_for_vram_mb(0), 40 << 20);
         assert_eq!(ring_half_bytes_for_vram_mb(6_144), 40 << 20);
         assert_eq!(ring_half_bytes_for_vram_mb(8_059), 40 << 20);
         assert_eq!(ring_half_bytes_for_vram_mb(8_704), 40 << 20);
         assert_eq!(ring_half_bytes_for_vram_mb(10_240), 80 << 20);
         assert_eq!(ring_half_bytes_for_vram_mb(11_264), 80 << 20);
+        assert_eq!(ring_half_bytes_for_vram_mb(12_288), 80 << 20);
         assert_eq!(ring_half_bytes_for_vram_mb(24_576), 80 << 20);
         assert!(!ring_is_allocated(), "ring must remain unallocated until first Tier-B draw");
+    }
+
+    #[test]
+    fn ultra_low_vram_16mib_direct_slot_wraps_cleanly() {
+        let mut ep = MeshListEpoch::new(RING_HALF_BYTES_ULTRA_LOW_VRAM);
+        ep.reset(0);
+        assert!(ep.needs_reuse_barrier());
+        let first = ep.alloc_direct_slot(10 << 20).expect("10 MiB fits in 16 MiB half");
+        assert_eq!(first.rec_off, 0);
+        assert_eq!(first.meta_off, 0);
+        assert!(first.needs_reuse_barrier);
+        assert!(!first.wrapped);
+
+        let second = ep.alloc_direct_slot(4 << 20).expect("4 MiB fits after 10 MiB");
+        assert_eq!(second.rec_off, 10 << 20);
+        assert_eq!(second.meta_off, META_SLOT_BYTES);
+        assert!(!second.needs_reuse_barrier);
+        assert!(!second.wrapped);
+
+        // Next 4 MiB exceeds 16 MiB -> wraps to offset 0 and re-latches reuse barrier.
+        let prev_epoch = ep.epoch();
+        let third = ep.alloc_direct_slot(4 << 20).expect("wraps cleanly at 16 MiB");
+        assert_eq!(third.rec_off, 0);
+        assert_eq!(third.meta_off, 0);
+        assert!(third.needs_reuse_barrier);
+        assert!(third.wrapped);
+        assert_eq!(ep.epoch(), prev_epoch + 1);
+
+        // Full-half indirect computes max_groups from 16 MiB and re-latches barrier.
+        assert_eq!(ep.reset_for_full_half_indirect(256), Some(65_536));
+        assert_eq!(ep.cursors(), (0, 0, 0));
+        assert!(ep.needs_reuse_barrier());
+        assert_eq!(ep.alloc_direct_slot(17 << 20), None);
     }
 
     #[test]

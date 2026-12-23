@@ -395,14 +395,60 @@ fn auto_stream_budget_for_adapter_with_ram(
         }
         return ((figures.budget.min(limit) / 3) & !0xFFFF).max(AUTO_FLOOR);
     }
-    auto_stream_budget_with_slim(0, figures.budget, dedicated, crate::cardmem::slim_vram_reserve())
+    let room = figures.budget.min(dedicated);
+    let ultra_low = room >= ULTRA_LOW_MIN_ROOM
+        && room < ULTRA_LOW_CARD_MAX
+        && ultra_low_vram_stream_enabled();
+    auto_stream_budget_with_ultra(
+        0,
+        figures.budget,
+        dedicated,
+        crate::cardmem::slim_vram_reserve(),
+        ultra_low,
+    )
 }
 
 /// `85-vodka-slim`: under `5632 MiB` (`<5.6 GiB`), use `room / 4` instead of a
 /// `2400 MiB` floor that crowds out drivers/targets on 4–6 GiB cards.
 const SMALL_CARD: u64 = 5632 << 20;
+/// Ultra-low-VRAM discrete tier (`room < 4096 MiB`, e.g., 3–4 GB GTX 970M / 1050 Ti / 1650):
+/// previously missed `85-vodka-slim`'s `room >= 4096 MiB` gate and fell through to
+/// `AUTO_FLOOR = 2400 MiB` (`93.6%` of a `2564 MiB` DXGI budget -> severe PCIe VRAM spill).
+/// `ULTRA_LOW_MIN_ROOM` keeps transient sub-512 MiB launch pressure on 6–8 GiB GPUs on the
+/// existing `#6282` path.
+const ULTRA_LOW_CARD_MAX: u64 = 4096 << 20;
+const ULTRA_LOW_MIN_ROOM: u64 = 512 << 20;
+const ULTRA_LOW_FLOOR: u64 = 640 << 20;
+const ULTRA_LOW_CAP: u64 = 1024 << 20;
 
-fn auto_stream_budget_with_slim(asked: u64, process_budget: u64, physical: u64, slim: bool) -> u64 {
+/// `LARP_ULTRA_LOW_VRAM_STREAM` (default ON unless `0|off|false|no`):
+/// extends `85-vodka-slim`'s `< 5632 MiB` tier to `< 4096 MiB` discrete cards and arms
+/// an elastic pool cap (`ultra_low_pool_cap`). Zero effect on `>= 4096 MiB` GPUs.
+pub(crate) fn ultra_low_vram_stream_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_ULTRA_LOW_VRAM_STREAM").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
+/// Elastic pool hard cap for `< 4096 MiB` discrete cards: `room / 2`, floored at the
+/// category soft target `asked` and clamped to `<= own`. On a 3 GB GTX 970M
+/// (`room = 2564 MiB`), `asked = 854 MiB` and `pool_cap = 1282 MiB` — keeps headroom above
+/// both Series S (`420 MiB`) and Series X (`900 MiB`) `fxdb` while arming `elastic_tick`
+/// so the title cannot allocate blindly up to `3977 MiB`.
+fn ultra_low_pool_cap(room: u64, asked: u64, own: u64) -> u64 {
+    ((room / 2) & !0xFFFF).max(asked).min(own)
+}
+
+fn auto_stream_budget_with_ultra(
+    asked: u64,
+    process_budget: u64,
+    physical: u64,
+    slim: bool,
+    ultra_low: bool,
+) -> u64 {
     if asked != 0 {
         return asked;
     }
@@ -413,10 +459,20 @@ fn auto_stream_budget_with_slim(asked: u64, process_budget: u64, physical: u64, 
     if room < (3 << 16) {
         return 0;
     }
-    if slim && room >= (4096 << 20) && room < SMALL_CARD {
+    if slim && ultra_low && room >= ULTRA_LOW_MIN_ROOM && room < ULTRA_LOW_CARD_MAX {
+        return ((room / 3) & !0xFFFF)
+            .clamp(ULTRA_LOW_FLOOR, ULTRA_LOW_CAP)
+            .min(room & !0xFFFF);
+    }
+    if slim && room >= ULTRA_LOW_CARD_MAX && room < SMALL_CARD {
         return (room / 4) & !0xFFFF;
     }
     (room.saturating_sub(DISCRETE_REST) & !0xFFFF).max(AUTO_FLOOR)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn auto_stream_budget_with_slim(asked: u64, process_budget: u64, physical: u64, slim: bool) -> u64 {
+    auto_stream_budget_with_ultra(asked, process_budget, physical, slim, slim)
 }
 
 #[cfg(test)]
@@ -538,14 +594,21 @@ fn category_budget(index: usize, cat: u64, asked: u64, own: u64) -> u64 {
 /// By default only explicit `--stream-budget` lowers the hard cap; automatic
 /// budgets lower the category budgets (soft eviction targets) while keeping
 /// the pool hard cap intact so the title never starves or pops out assets.
-fn hard_cap_asked() -> bool {
-    std::env::var("LARP_STREAM_HARD_CAP")
+fn hard_cap_env() -> Option<bool> {
+    match std::env::var("LARP_STREAM_HARD_CAP")
         .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
 }
 
 fn lower_budget(arena_len: u64) {
     let requested = ASKED.load(Relaxed) & !0xFFFF;
+    let mut ultra_low_discrete_room: Option<u64> = None;
     let (asked, source, from) = if requested != 0 {
         (requested, "--stream-budget", BUDGET_ASKED)
     } else {
@@ -554,12 +617,13 @@ fn lower_budget(arena_len: u64) {
         };
         let uma = host.uma_classification();
         let dedicated = host.adapter_memory();
+        let figures = crate::cardmem::figures();
         let os_total = crate::cardmem::ram_budget_bytes()
             .or_else(crate::host::total_physical_ram)
             .unwrap_or(0);
         let uma_auto = crate::cardmem::uma_mode() && !crate::cardmem::has_explicit_budget();
         let asked = auto_stream_budget_for_adapter_with_ram(
-            crate::cardmem::figures(),
+            figures,
             dedicated,
             uma,
             os_total,
@@ -567,6 +631,17 @@ fn lower_budget(arena_len: u64) {
         );
         if asked == 0 {
             return;
+        }
+        if uma == Some(false) && crate::cardmem::slim_vram_reserve() {
+            if let Some(f) = figures {
+                let room = f.budget.min(dedicated);
+                if room >= ULTRA_LOW_MIN_ROOM
+                    && room < ULTRA_LOW_CARD_MAX
+                    && ultra_low_vram_stream_enabled()
+                {
+                    ultra_low_discrete_room = Some(room);
+                }
+            }
         }
         let source = if uma == Some(true) {
             "auto for this UMA adapter's WDDM memory budget"
@@ -617,17 +692,27 @@ fn lower_budget(arena_len: u64) {
     for (i, c) in categories.iter().enumerate() {
         TITLE_CATEGORIES[i].store(c[0], Relaxed);
     }
-    let lower_hard_cap = requested != 0 || hard_cap_asked();
+    let env_hard_cap = hard_cap_env();
+    let (lower_hard_cap, pool_cap, is_ultra_low_cap) =
+        if requested != 0 || env_hard_cap == Some(true) {
+            (true, asked, false)
+        } else if env_hard_cap == Some(false) {
+            (false, 0, false)
+        } else if let Some(room) = ultra_low_discrete_room {
+            (true, ultra_low_pool_cap(room, asked, own), true)
+        } else {
+            (false, 0, false)
+        };
     if lower_hard_cap {
         // SAFETY: the title's pool budget, as above.
-        unsafe { (t.budget as *mut u64).write_volatile(asked) };
+        unsafe { (t.budget as *mut u64).write_volatile(pool_cap) };
         OWN.store(own, Relaxed);
-        LOWERED.store(asked, Relaxed);
+        LOWERED.store(pool_cap, Relaxed);
         // W9A-8 (`47-clancy-larp 84d6553`): allow elastic growth on both auto AND `--stream-budget` (`BUDGET_ASKED`).
         if from == BUDGET_AUTO || from == BUDGET_ASKED {
-            let most = own.min(arena_len & !0xFFFF).max(asked);
-            ELASTIC_BASE.store(asked, Relaxed);
-            ELASTIC_NOW.store(asked, Relaxed);
+            let most = own.min(arena_len & !0xFFFF).max(pool_cap);
+            ELASTIC_BASE.store(pool_cap, Relaxed);
+            ELASTIC_NOW.store(pool_cap, Relaxed);
             ELASTIC_MOST.store(most, Relaxed);
         } else {
             ELASTIC_BASE.store(0, Relaxed);
@@ -638,11 +723,27 @@ fn lower_budget(arena_len: u64) {
         ELASTIC_NOW.store(0, Relaxed);
     }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
-    if lower_hard_cap {
+    if is_ultra_low_cap {
+        let room_mb = ultra_low_discrete_room.unwrap_or(0) >> 20;
+        tracing::info!(
+            asked_mb = asked >> 20,
+            pool_cap_mb = pool_cap >> 20,
+            own_mb = own >> 20,
+            room_mb,
+            ultra_low = true,
+            "streamed memory: ultra-low-VRAM (<4 GiB) scaled category budgets to {} MB and set elastic pool cap from {} MB to {} MB ({}; set LARP_ULTRA_LOW_VRAM_STREAM=0 to disable): {} MB -> {} MB",
+            asked >> 20,
+            own >> 20,
+            pool_cap >> 20,
+            source,
+            mb(0),
+            mb(1)
+        );
+    } else if lower_hard_cap {
         tracing::info!(
             "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
             own >> 20,
-            asked >> 20,
+            pool_cap >> 20,
             source,
             mb(0),
             mb(1)
@@ -4728,6 +4829,54 @@ mod tests {
             auto_stream_budget_for_adapter_with_ram(figs(10 * GIB), 4 * GIB, Some(true), 20 * GIB, true),
             4_096 * MIB
         );
+    }
+
+    #[test]
+    fn ultra_low_vram_stream_budget_and_pool_cap_preserve_categories_and_higher_tiers() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // 3 GB GTX 970M (3,017 MiB physical / 2,564 MiB DXGI budget): previously fell
+        // through to AUTO_FLOOR (2,400 MiB = 93.6% of budget). Now gets `room / 3` (~854.6 MiB).
+        let gtx970m = auto_stream_budget_with_slim(0, 2_564 * MIB, 3_017 * MIB, true);
+        assert_eq!(gtx970m, ((2_564 * MIB) / 3) & !0xFFFF);
+        assert!(gtx970m >= 640 * MIB && gtx970m <= 1_024 * MIB);
+        // Kill-switch (`LARP_ULTRA_LOW_VRAM_STREAM=0` -> `ultra_low = false`) restores legacy 2,400 MiB.
+        assert_eq!(
+            auto_stream_budget_with_ultra(0, 2_564 * MIB, 3_017 * MIB, true, false),
+            AUTO_FLOOR
+        );
+        // Elastic pool cap for 3 GB card: `room / 2` = 1,282 MiB (headroom above 420 MiB Series S
+        // and 900 MiB Series X `fxdb`, while well below 3,977 MiB title default).
+        assert_eq!(ultra_low_pool_cap(2_564 * MIB, gtx970m, 3_977 * MIB), 1_282 * MIB);
+        // Never raises above `own` and never drops below `asked`.
+        assert_eq!(ultra_low_pool_cap(2_564 * MIB, gtx970m, 1_000 * MIB), 1_000 * MIB);
+        assert_eq!(ultra_low_pool_cap(1_024 * MIB, 640 * MIB, 3_977 * MIB), 640 * MIB);
+
+        // Series S `[1029, 96, 100, 80, 100, 16, 8, 16, 1, 0]` (`own = 3,977 MiB`):
+        // small categories (41 MiB total) stay 100% intact, Cat 0 scales into 200..350 MiB,
+        // non-texture large categories retain 62% floor, and total <= `gtx970m`.
+        let sx = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|c| c * MIB);
+        let scaled = category_budgets(sx, gtx970m, 3_977 * MIB);
+        assert_eq!(scaled[5..], sx[5..]);
+        assert!(scaled[0] >= 200 * MIB && scaled[0] <= 350 * MIB);
+        assert_eq!(scaled[1], ((96 * MIB as u128 * 62 / 100) as u64) & !0xFFFF);
+        assert_eq!(scaled[2], ((100 * MIB as u128 * 62 / 100) as u64) & !0xFFFF);
+        assert_eq!(scaled[3], ((80 * MIB as u128 * 62 / 100) as u64) & !0xFFFF);
+        assert_eq!(scaled[4], ((100 * MIB as u128 * 62 / 100) as u64) & !0xFFFF);
+        assert!(scaled.iter().sum::<u64>() <= gtx970m);
+
+        // Continuous across 4,096 MiB boundary; 4–12 GiB tiers stay 100% unchanged.
+        assert_eq!(auto_stream_budget_with_slim(0, 2_048 * MIB, 2_048 * MIB, true), ((2_048 * MIB) / 3) & !0xFFFF);
+        assert_eq!(auto_stream_budget_with_slim(0, 1_500 * MIB, 2_048 * MIB, true), 640 * MIB);
+        assert_eq!(auto_stream_budget_with_slim(0, 512 * MIB, 2_048 * MIB, true), 512 * MIB);
+        assert_eq!(auto_stream_budget_with_slim(0, 4_095 * MIB, 4_096 * MIB, true), 1_024 * MIB);
+        assert_eq!(auto_stream_budget_with_slim(0, 4_096 * MIB, 4_096 * MIB, true), 1_024 * MIB);
+        assert_eq!(auto_stream_budget_with_slim(0, 5_226 * MIB, 6 * GIB, true), ((5_226 * MIB) / 4) & !0xFFFF);
+        assert_eq!(auto_stream_budget_with_slim(0, 6 * GIB, 6 * GIB, true), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget_with_slim(0, 7_162 * MIB, 8 * GIB, true), (7_162 - 4_096) * MIB);
+        assert_eq!(auto_stream_budget_with_slim(0, 11_200 * MIB, 12 * GIB, true), 0);
+        // Transient sub-512 MiB budget pressure on an 8 GiB card stays on `#6282` path.
+        assert_eq!(auto_stream_budget_with_slim(0, 196_608, 8 * GIB, true), AUTO_FLOOR);
     }
 
     #[test]
