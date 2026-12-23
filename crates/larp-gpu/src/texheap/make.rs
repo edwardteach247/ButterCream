@@ -372,25 +372,21 @@ impl<T> Shard<T> {
         Some(p)
     }
 
-    /// Pops the lowest-`seq` entry in this shard (checking front and back of each key's deque,
-    /// since `started == 0` deferred entries are inserted at front and normal parks at back).
+    /// Pops the lowest-`seq` entry in this shard. Deferred re-parks take a
+    /// fresh `seq` and insert at the front, so a deque is not seq-sorted:
+    /// the minimum may sit in the interior, so scan every entry.
     fn pop_oldest(&mut self) -> Option<Parked<T>> {
-        let mut best: Option<(Key, bool, u64)> = None;
+        let mut best: Option<(Key, usize, u64)> = None;
         for (&k, q) in &self.by {
-            if let Some(f) = q.front()
-                && best.is_none_or(|(_, _, s)| f.seq < s)
-            {
-                best = Some((k, true, f.seq));
-            }
-            if let Some(b) = q.back()
-                && best.is_none_or(|(_, _, s)| b.seq < s)
-            {
-                best = Some((k, false, b.seq));
+            for (idx, p) in q.iter().enumerate() {
+                if best.is_none_or(|(_, _, s)| p.seq < s) {
+                    best = Some((k, idx, p.seq));
+                }
             }
         }
-        let (k, from_front, _) = best?;
+        let (k, idx, _) = best?;
         let q = self.by.get_mut(&k)?;
-        let p = if from_front { q.pop_front()? } else { q.pop_back()? };
+        let p = q.remove(idx)?;
         if q.is_empty() {
             self.by.remove(&k);
         }
@@ -944,6 +940,27 @@ mod tests {
             }
         }
         assert!(seen.count_ones() >= 56, "expected broad shard spread, got {} / 64", seen.count_ones());
+    }
+
+    #[test]
+    fn pop_oldest_finds_interior_minimum_after_deferred_front_insert() {
+        // Deferred re-parks take a fresh (newer) seq and insert at the
+        // front, so the deque is not seq-sorted: the oldest entry can sit
+        // in the interior. pop_oldest must still return it first.
+        let mut shard: Shard<u32> = Shard::default();
+        let k = test_key(256, 256, 4, 71);
+        let state = D3D12_RESOURCE_STATE_COPY_DEST;
+        shard.insert_back(k, Parked { seq: 1, texture: 100, bytes: 64 << 10, started: 50, state });
+        shard.insert_back(k, Parked { seq: 2, texture: 101, bytes: 64 << 10, started: 50, state });
+        shard.insert_back(k, Parked { seq: 3, texture: 102, bytes: 64 << 10, started: 50, state });
+        // Deferred re-park: newest seq, inserted at front.
+        shard.insert_front(k, Parked { seq: 4, texture: 200, bytes: 64 << 10, started: 0, state });
+        assert_eq!(shard.pop_oldest().unwrap().texture, 100);
+        assert_eq!(shard.pop_oldest().unwrap().texture, 101);
+        assert_eq!(shard.pop_oldest().unwrap().texture, 102);
+        assert_eq!(shard.pop_oldest().unwrap().texture, 200);
+        assert!(shard.pop_oldest().is_none());
+        assert_eq!(shard.bytes, 0);
     }
 
     #[test]
