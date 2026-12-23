@@ -28,7 +28,11 @@
 //!                     outputs' values at E where it missed -> X
 //! ```
 
-use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES, SPARES, Synthetic, Tmin, USER_RTAS};
+use super::super::sites::{
+    self, CULL_BACK_FACING_TRIANGLES, CULL_FRONT_FACING_TRIANGLES, DynamicSsa, Kind, Meaning,
+    RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT,
+    SITE_SAMPLES, SPARES, SsaU32, Synthetic, Tmin, USER_RTAS,
+};
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Rmw, Term, V, Why, pred};
 use crate::native::RootType;
 
@@ -253,14 +257,55 @@ impl<'a> Lower<'a> {
         rq
     }
 
+    /// Reads dynamic `SsaU32::Reg` operands for `flags` and `mask` in `self.cur` (before
+    /// branching into `trace`, which `self.cur` strictly dominates).
+    fn read_dyn_flags_and_mask(
+        &mut self,
+        inst: &Inst,
+        dyn_ssa: Option<DynamicSsa>,
+    ) -> Result<(Option<V>, Option<(V, bool)>), Why> {
+        let Some(ssa) = dyn_ssa else {
+            return Ok((None, None));
+        };
+        let dyn_flags = match ssa.flags {
+            SsaU32::Reg(r) => {
+                let v = inst.read(r).ok_or("an unread ray flags register")?;
+                Some(self.i32_of(v)?)
+            }
+            SsaU32::Const(_) => None,
+        };
+        let dyn_mask = match ssa.mask {
+            SsaU32::Reg(r) => {
+                let v = inst.read(r).ok_or("an unread ray mask register")?;
+                Some((self.i32_of(v)?, ssa.mask_shifted_24))
+            }
+            SsaU32::Const(_) => None,
+        };
+        Ok((dyn_flags, dyn_mask))
+    }
+
+    /// Emits `TraceRayInline` ray flags in `blk`: `static_flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`,
+    /// ORed with bitwise IEEE-754 cull-multiplier flags when `dyn_flags` is present (zero `fcmp`).
+    fn emit_ray_flags(&mut self, blk: usize, static_flags: u32, dyn_flags: Option<V>) -> V {
+        emit_dynamic_ray_flags(&mut self.s, blk, static_flags, dyn_flags)
+    }
+
+    /// Emits `TraceRayInline` 8-bit instance inclusion mask in `blk`.
+    fn emit_ray_mask(&mut self, blk: usize, static_mask: u32, dyn_mask: Option<(V, bool)>) -> V {
+        emit_dynamic_ray_mask(&mut self.s, blk, static_mask, dyn_mask)
+    }
+
     /// The query of site `s` in the lanes `guard` lets through ([`Traced`]). Ends in a block
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
         let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, ray: _ } = self.site_ray(inst, s, site)?;
         let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
+        let dyn_ssa = sites::dynamic_ssa(s.site);
+        let flags_static = dyn_ssa.map_or(site.flags, |d| d.flags_static);
         let fls = self.s.m.bool(false);
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
+        let (dyn_flags, dyn_mask) = self.read_dyn_flags_and_mask(inst, dyn_ssa)?;
         let c = self.cur;
         let (valid, tmin, tmax) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         let (trace, walk, done, join) =
@@ -270,17 +315,18 @@ impl<'a> Lower<'a> {
             && super::super::by_hash::current_hash() == 0xb58e_b3ca_6ee4_6427
             && site.mask == 0x58
         {
-            site.flags & !0x2
+            flags_static & !0x2
         } else {
-            site.flags
+            flags_static
         };
-        let flags = self.s.m.i32(raw_flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        let alloc_flags = self.s.m.i32(raw_flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = if self.ray_queries.is_empty() {
             self.shared_ray_query()
         } else {
-            self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags])
+            self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[alloc_flags])
         };
-        let mask = self.s.m.i32(site.mask);
+        let flags = self.emit_ray_flags(trace, raw_flags, dyn_flags);
+        let mask = self.emit_ray_mask(trace, site.mask, dyn_mask);
         let mut args = vec![rq, handle, flags, mask];
         args.extend(origin);
         args.push(tmin);
@@ -291,7 +337,7 @@ impl<'a> Lower<'a> {
         // Every candidate is an opaque triangle: nothing to decide between the steps.
         // Cap Proceed iterations via LARP_RQ_PROCEED_CAP (S4, default 512) to prevent GPU TDRs.
         let cap = rq_proceed_cap();
-        if site.flags & 1 != 0 {
+        if flags_static & 1 != 0 {
             // Static `RAY_FLAG_FORCE_OPAQUE` + `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`:
             // DXR 1.1 guarantees `Proceed()` finishes traversal on the very first call
             // with zero non-opaque candidates, eliminating the 512-iter PHI loop & abort block.
@@ -417,18 +463,21 @@ impl<'a> Lower<'a> {
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
         let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, mut ray } = self.site_ray(inst, s, site)?;
+        let dyn_ssa = sites::dynamic_ssa(s.site);
+        let flags_static = dyn_ssa.map_or(site.flags, |d| d.flags_static);
+        let (dyn_flags, dyn_mask) = self.read_dyn_flags_and_mask(inst, dyn_ssa)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
         let raw_flags = if rq_honor_opaque_b58e()
             && super::super::by_hash::current_hash() == 0xb58e_b3ca_6ee4_6427
             && site.mask == 0x58
         {
-            site.flags & !0x2
+            flags_static & !0x2
         } else {
-            site.flags
+            flags_static
         };
-        let flags = self.s.m.i32(raw_flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
-        let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        let alloc_flags = self.s.m.i32(raw_flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[alloc_flags]);
         let (valid, tmin, tmax) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         ray[6] = self.as_int(tmin);
         ray[7] = self.as_int(tmax);
@@ -438,7 +487,8 @@ impl<'a> Lower<'a> {
         };
         let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(traced, trace, join));
-        let mask = self.s.m.i32(site.mask);
+        let flags = self.emit_ray_flags(trace, raw_flags, dyn_flags);
+        let mask = self.emit_ray_mask(trace, site.mask, dyn_mask);
         let mut args = vec![rq, handle, flags, mask];
         args.extend(origin);
         args.push(tmin);
@@ -931,10 +981,81 @@ fn emit_ray_valid(
     (valid, clamped_tmin, clamped_tmax)
 }
 
+/// Encodes `TraceRayInline` ray flags with `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`).
+/// When `dyn_flags` holds a runtime IEEE-754 float cull multiplier (`bvh_lift::discover_flags_ssa`),
+/// converts `> 0.0` to `CULL_BACK_FACING_TRIANGLES` (`0x10`) and `< 0.0` to
+/// `CULL_FRONT_FACING_TRIANGLES` (`0x20`) bitwise so `strict_fp_insts()` stays unpoisoned.
+fn emit_dynamic_ray_flags(
+    s: &mut crate::emit::shader::Shader,
+    blk: usize,
+    static_flags: u32,
+    dyn_flags: Option<V>,
+) -> V {
+    let base = s.m.i32(static_flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+    let Some(bits) = dyn_flags else {
+        return base;
+    };
+    let one = s.m.i32(1);
+    let neg_one = s.m.i32(0x8000_0001);
+    let inf = s.m.i32(f32::INFINITY.to_bits());
+    let zero = s.m.i32(0);
+    let cull_back_k = s.m.i32(CULL_BACK_FACING_TRIANGLES);
+    let cull_front_k = s.m.i32(CULL_FRONT_FACING_TRIANGLES);
+    let pos_key = s.m.bin(blk, Bin::Sub, bits, one);
+    let is_pos = s.m.cmp(blk, pred::IULT, pos_key, inf);
+    let neg_key = s.m.bin(blk, Bin::Sub, bits, neg_one);
+    let is_neg = s.m.cmp(blk, pred::IULT, neg_key, inf);
+    let cull_back = s.m.select(blk, is_pos, cull_back_k, zero);
+    let cull_front = s.m.select(blk, is_neg, cull_front_k, zero);
+    let cull = s.m.bin(blk, Bin::Or, cull_back, cull_front);
+    s.m.bin(blk, Bin::Or, base, cull)
+}
+
+/// Encodes `TraceRayInline`'s 8-bit instance inclusion mask, shifting right by 24 when a
+/// runtime SSA mask register was matched directly against raw instance header `+48` bits `24..31`.
+fn emit_dynamic_ray_mask(
+    s: &mut crate::emit::shader::Shader,
+    blk: usize,
+    static_mask: u32,
+    dyn_mask: Option<(V, bool)>,
+) -> V {
+    match dyn_mask {
+        Some((raw, true)) => {
+            let s24 = s.m.i32(24);
+            s.m.bin(blk, Bin::LShr, raw, s24)
+        }
+        Some((raw, false)) => {
+            let mff = s.m.i32(0xFF);
+            s.m.bin(blk, Bin::And, raw, mff)
+        }
+        None => s.m.i32(static_mask),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::emit::shader::Shader;
+
+    #[test]
+    fn dynamic_ray_flags_and_mask_emit_bitwise_without_fcmp() {
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let dyn_k = s.m.i32(1.0_f32.to_bits());
+        let dyn_m = s.m.i32(0x4000_0000);
+        let _f = emit_dynamic_ray_flags(&mut s, entry, 0x5, Some(dyn_k));
+        let _m_hi = emit_dynamic_ray_mask(&mut s, entry, 0, Some((dyn_m, true)));
+        let _m_lo = emit_dynamic_ray_mask(&mut s, entry, 0, Some((dyn_m, false)));
+        s.m.terminate(entry, Term::Ret);
+        let ir = s.m.print_ir();
+        assert!(!ir.contains("fcmp"), "dynamic ray flags must not emit fcmp:\n{ir}");
+        assert!(ir.contains("2139095040"), "expected +Inf (0x7F80_0000) bound:\n{ir}");
+        assert!(ir.contains("-2147483647"), "expected 0x8000_0001 negative key:\n{ir}");
+        assert!(ir.contains("LShr"), "expected LShr for shifted_24 mask:\n{ir}");
+        assert!(ir.contains("Int(517)"), "expected static_flags(0x5) | 0x200 = 517:\n{ir}");
+        assert!(ir.contains("Int(16)"), "expected CULL_BACK_FACING_TRIANGLES (0x10):\n{ir}");
+        assert!(ir.contains("Int(32)"), "expected CULL_FRONT_FACING_TRIANGLES (0x20):\n{ir}");
+    }
 
     /// Verifies `WL-D1`: `emit_ray_valid` clamps `+Inf` (`0x7F80_0000`) `TMax` to `f32::MAX`
     /// (`0x7F7F_FFFF`) with a bitwise IEEE-754 check (zero `fcmp`, zero `isfinite`) before
