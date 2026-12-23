@@ -2213,6 +2213,85 @@ pub(crate) fn note_miss(note: MissNote) {
     );
 }
 
+fn parse_outdoor_parity(raw: Option<&str>) -> bool {
+    !raw.map(str::trim)
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+fn env_explicit(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| !v.trim().is_empty())
+}
+
+fn specular_explicit() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| env_explicit(std::env::var("LARP_AMBIENT_SPECULAR").ok().as_deref()))
+}
+
+fn most_explicit() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| env_explicit(std::env::var("LARP_AMBIENT_MOST").ok().as_deref()))
+}
+
+/// Outdoor RT-off visual parity gate (default ON; `LARP_AMBIENT_OUTDOOR_PARITY=0`
+/// restores legacy unconditional `Role::Miss` reflection overwrite and `estimate_only`
+/// skylight zeroing outdoors).
+fn outdoor_parity() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = parse_outdoor_parity(std::env::var("LARP_AMBIENT_OUTDOOR_PARITY").ok().as_deref());
+        tracing::info!(
+            enabled,
+            specular_explicit = specular_explicit(),
+            most_explicit = most_explicit(),
+            "RT off ambient outdoor parity (LARP_AMBIENT_OUTDOOR_PARITY=0 disables): preserves sky reflections & cool skylight outdoors"
+        );
+        enabled
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct OutdoorPolicy {
+    enabled: bool,
+    specular_explicit: bool,
+    most_explicit: bool,
+    indoor_weight: f32,
+}
+
+impl Default for OutdoorPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            specular_explicit: false,
+            most_explicit: false,
+            indoor_weight: 1.0,
+        }
+    }
+}
+
+/// Whether `Role::Miss` (`reflect_light` / `bound_light`) should overwrite the title's
+/// sky reflections given outdoor parity settings and `indoor_weight(0.9, 0.6)`.
+fn miss_reflection_allowed(outdoor: OutdoorPolicy) -> bool {
+    !outdoor.enabled || outdoor.specular_explicit || outdoor.indoor_weight > 0.5
+}
+
+/// Whether `raise()` should zero the title's own skylight (`words[20] = estimate_only`).
+fn resolve_estimate_only(rt_active: bool, most: f32, outdoor: OutdoorPolicy) -> bool {
+    !rt_active && most == 1.0 && (!outdoor.enabled || outdoor.most_explicit || outdoor.indoor_weight > 0.5)
+}
+
+fn role_decision_with_outdoor(
+    role: Role,
+    policy: RolePolicy,
+    outdoor: OutdoorPolicy,
+) -> RoleDecision {
+    if role == Role::Miss && !policy.rt_active && !miss_reflection_allowed(outdoor) {
+        return RoleDecision::Skip {
+            note_miss_not_ready: false,
+        };
+    }
+    role_decision(role, policy)
+}
+
 /// Reflections fallback after a miss dispatch that bound the reflection output
 /// image without a usable scene depth (default on; `LARP_AMBIENT_SPECULAR_BOUND=0` disables).
 pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE, size: [u32; 2]) -> bool {
@@ -2225,6 +2304,26 @@ pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE,
     };
     if !bound_asked() || !KEPT.load(Ordering::Relaxed) {
         return false;
+    }
+    let enabled = outdoor_parity();
+    let sp_explicit = specular_explicit();
+    if enabled && !sp_explicit {
+        let outdoor = OutdoorPolicy {
+            enabled,
+            specular_explicit: sp_explicit,
+            most_explicit: most_explicit(),
+            indoor_weight: indoor_weight(0.9, 0.6),
+        };
+        if !miss_reflection_allowed(outdoor) {
+            static SAID_BOUND_OUTDOOR: std::sync::Once = std::sync::Once::new();
+            SAID_BOUND_OUTDOOR.call_once(|| {
+                tracing::info!(
+                    iw = outdoor.indoor_weight,
+                    "RT off ambient outdoor parity: depthless Role::Miss fallback skipped outdoors (sky cubemap preserved)"
+                );
+            });
+            return false;
+        }
     }
     let Some(pass) = pass() else {
         return false;
@@ -2396,7 +2495,25 @@ fn role_decision(role: Role, policy: RolePolicy) -> RoleDecision {
 pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     use std::sync::atomic::Ordering;
     let rt_active = crate::rt::active();
-    let (level, constant) = match role_decision(
+    let outdoor = if !rt_active && matches!(role, Role::Miss | Role::Resolve) {
+        let enabled = outdoor_parity();
+        let sp_explicit = specular_explicit();
+        let mo_explicit = most_explicit();
+        let iw = if enabled && ((role == Role::Miss && !sp_explicit) || (role == Role::Resolve && !mo_explicit)) {
+            indoor_weight(0.9, 0.6)
+        } else {
+            1.0
+        };
+        OutdoorPolicy {
+            enabled,
+            specular_explicit: sp_explicit,
+            most_explicit: mo_explicit,
+            indoor_weight: iw,
+        }
+    } else {
+        OutdoorPolicy::default()
+    };
+    let (level, constant) = match role_decision_with_outdoor(
         role,
         RolePolicy {
             set: set(),
@@ -2407,11 +2524,32 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             gathered: GATHERED.load(Ordering::Relaxed),
             rt_active,
         },
+        outdoor,
     ) {
-        RoleDecision::Run { level, constant } => (level, constant),
+        RoleDecision::Run { level, constant } => {
+            if role == Role::Miss && !rt_active && outdoor.enabled && !outdoor.specular_explicit {
+                static SAID_MISS_INDOOR: std::sync::Once = std::sync::Once::new();
+                SAID_MISS_INDOOR.call_once(|| {
+                    tracing::info!(
+                        iw = outdoor.indoor_weight,
+                        "RT off ambient outdoor parity: Role::Miss reflection stand-in active indoors"
+                    );
+                });
+            }
+            (level, constant)
+        }
         RoleDecision::Skip {
             note_miss_not_ready,
         } => {
+            if role == Role::Miss && !rt_active && outdoor.enabled && !outdoor.specular_explicit && specular().is_some() {
+                static SAID_MISS_OUTDOOR: std::sync::Once = std::sync::Once::new();
+                SAID_MISS_OUTDOOR.call_once(|| {
+                    tracing::info!(
+                        iw = outdoor.indoor_weight,
+                        "RT off ambient outdoor parity: Role::Miss reflection overwrite skipped outdoors (sky cubemap preserved)"
+                    );
+                });
+            }
             if note_miss_not_ready && pass().is_some() {
                 note_miss(MissNote::NotReady);
             }
@@ -2460,7 +2598,27 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[17] = scrub_bits(role == Role::Alpha);
     words[18] = 1.0f32.to_bits();
     words[19] = cell_rise().to_bits();
-    words[20] = u32::from(!rt_active && most() == 1.0);
+    let est_only = resolve_estimate_only(rt_active, most(), outdoor);
+    if role == Role::Resolve && !rt_active && outdoor.enabled && !outdoor.most_explicit {
+        if est_only {
+            static SAID_EST_INDOOR: std::sync::Once = std::sync::Once::new();
+            SAID_EST_INDOOR.call_once(|| {
+                tracing::info!(
+                    iw = outdoor.indoor_weight,
+                    "RT off ambient outdoor parity: estimate_only=1 indoors (legacy probe zeroing active)"
+                );
+            });
+        } else {
+            static SAID_EST_OUTDOOR: std::sync::Once = std::sync::Once::new();
+            SAID_EST_OUTDOOR.call_once(|| {
+                tracing::info!(
+                    iw = outdoor.indoor_weight,
+                    "RT off ambient outdoor parity: estimate_only=0 outdoors (title skylight preserved)"
+                );
+            });
+        }
+    }
+    words[20] = u32::from(est_only);
     let l = &list.list;
     crate::barriers::compute_uav_sync(list);
     // SAFETY: an open list with the heap of the views set; the title's
@@ -2913,6 +3071,78 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn outdoor_parity_preserves_outdoors_and_respects_overrides() {
+        assert!(parse_outdoor_parity(None));
+        assert!(parse_outdoor_parity(Some("")));
+        assert!(parse_outdoor_parity(Some("1")));
+        assert!(!parse_outdoor_parity(Some("0")));
+        assert!(!parse_outdoor_parity(Some("OFF")));
+        assert!(!env_explicit(None));
+        assert!(!env_explicit(Some("   ")));
+        assert!(env_explicit(Some("0.6,0.25")));
+        assert!(env_explicit(Some("1.0")));
+
+        let base = RolePolicy {
+            set: Set::Estimate(0.8),
+            specular: Some(Specular { share: 0.6, sky: 0.25 }),
+            air: 1.5,
+            alpha: 1.0,
+            kept: true,
+            gathered: true,
+            rt_active: false,
+        };
+        let mk = |enabled, specular_explicit, most_explicit, indoor_weight| OutdoorPolicy {
+            enabled,
+            specular_explicit,
+            most_explicit,
+            indoor_weight,
+        };
+
+        // Outdoors (iw=0.0): skip Role::Miss reflection overwrite and disable estimate_only.
+        let out = mk(true, false, false, 0.0);
+        assert!(!miss_reflection_allowed(out));
+        assert_eq!(
+            role_decision_with_outdoor(Role::Miss, base, out),
+            RoleDecision::Skip { note_miss_not_ready: false }
+        );
+        assert!(matches!(role_decision_with_outdoor(Role::Resolve, base, out), RoleDecision::Run { .. }));
+        assert!(!resolve_estimate_only(false, 1.0, out));
+
+        // Transition (iw=0.5): hold outdoor parity until crossing indoor threshold.
+        let mid = mk(true, false, false, 0.5);
+        assert!(!miss_reflection_allowed(mid));
+        assert_eq!(
+            role_decision_with_outdoor(Role::Miss, base, mid),
+            RoleDecision::Skip { note_miss_not_ready: false }
+        );
+        assert!(!resolve_estimate_only(false, 1.0, mid));
+
+        // Indoors (iw=1.0): preserve 100% of existing indoor behavior.
+        let inn = mk(true, false, false, 1.0);
+        assert!(miss_reflection_allowed(inn));
+        assert!(matches!(role_decision_with_outdoor(Role::Miss, base, inn), RoleDecision::Run { .. }));
+        assert!(resolve_estimate_only(false, 1.0, inn));
+        assert!(!resolve_estimate_only(true, 1.0, inn));
+        assert!(!resolve_estimate_only(false, 2.0, inn));
+
+        // Explicit env overrides win even outdoors.
+        let sp_ov = mk(true, true, false, 0.0);
+        assert!(miss_reflection_allowed(sp_ov));
+        assert!(matches!(role_decision_with_outdoor(Role::Miss, base, sp_ov), RoleDecision::Run { .. }));
+        assert!(!resolve_estimate_only(false, 1.0, sp_ov));
+
+        let most_ov = mk(true, false, true, 0.0);
+        assert!(!miss_reflection_allowed(most_ov));
+        assert!(resolve_estimate_only(false, 1.0, most_ov));
+
+        // Kill-switch (`LARP_AMBIENT_OUTDOOR_PARITY=0`) restores legacy unconditional behavior.
+        let off = mk(false, false, false, 0.0);
+        assert!(miss_reflection_allowed(off));
+        assert!(matches!(role_decision_with_outdoor(Role::Miss, base, off), RoleDecision::Run { .. }));
+        assert!(resolve_estimate_only(false, 1.0, off));
     }
 
     #[test]

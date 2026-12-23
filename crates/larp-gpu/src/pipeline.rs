@@ -1914,7 +1914,9 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 }
 
 /// The title's fog and haze composite: with hardware ray tracing off its fog
-/// is lit by unblocked sky light indoors (`LARP_RT_OFF_FOG=1` keeps it).
+/// is lit by unblocked sky light indoors (`LARP_RT_OFF_FOG`: default `indoors`
+/// keeps it outdoors for volumetric clouds/haze and skips dispatch indoors;
+/// `1`/`keep` always keeps; `0`/`skip` drops unconditionally).
 const RT_OFF_FOG: &str = "577248728544d74b";
 
 /// The two sky-gather ray-distance programs (`Primary_GatherVBuffer_WithFar`
@@ -1982,22 +1984,101 @@ fn gather() -> Gather {
     *SET.get_or_init(|| parse_gather(std::env::var("LARP_RT_OFF_SKY_GATHER").ok().as_deref()))
 }
 
-fn rt_off_left_out(hash: &str, rt_active: bool, fog_kept: bool) -> bool {
-    !rt_active && !fog_kept && hash == RT_OFF_FOG
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FogMode {
+    /// Default (`unset`, `indoors`, `auto`): build normally, keep outdoors, skip dispatch indoors.
+    Indoors,
+    /// `LARP_RT_OFF_FOG=1` or `keep`: always keep (even indoors).
+    Keep,
+    /// `LARP_RT_OFF_FOG=0` or `skip`: legacy kill-switch, unconditionally drop.
+    Skip,
 }
 
-fn rt_off_fog_kept() -> bool {
-    static KEPT: OnceLock<bool> = OnceLock::new();
-    *KEPT.get_or_init(|| std::env::var("LARP_RT_OFF_FOG").is_ok_and(|v| v.trim() == "1"))
+impl FogMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Indoors => "indoors",
+            Self::Keep => "keep",
+            Self::Skip => "skip",
+        }
+    }
+}
+
+fn parse_rt_off_fog(set: Option<&str>) -> FogMode {
+    let Some(set) = set.map(str::trim).filter(|v| !v.is_empty()) else {
+        return FogMode::Indoors;
+    };
+    if set == "1" || set.eq_ignore_ascii_case("keep") {
+        FogMode::Keep
+    } else if set == "0" || set.eq_ignore_ascii_case("skip") {
+        FogMode::Skip
+    } else if set.eq_ignore_ascii_case("indoors") || set.eq_ignore_ascii_case("auto") {
+        FogMode::Indoors
+    } else {
+        FogMode::Indoors
+    }
+}
+
+fn rt_off_fog_mode() -> FogMode {
+    static MODE: OnceLock<FogMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_rt_off_fog(std::env::var("LARP_RT_OFF_FOG").ok().as_deref());
+        tracing::info!(
+            mode = mode.as_str(),
+            "RT off: fog composite 577248728544d74b mode (LARP_RT_OFF_FOG=indoors|auto|1|keep|0|skip)"
+        );
+        mode
+    })
+}
+
+fn rt_off_left_out(hash: &str, rt_expected_on: bool, mode: FogMode) -> bool {
+    !rt_expected_on && mode == FogMode::Skip && hash == RT_OFF_FOG
+}
+
+fn rt_off_fog_skip_dispatch_for(
+    hash: &str,
+    rt_active: bool,
+    mode: FogMode,
+    indoors: impl FnOnce(f32, f32) -> f32,
+) -> bool {
+    !rt_active && mode == FogMode::Indoors && hash == RT_OFF_FOG && indoors(0.9, 0.6) > 0.5
+}
+
+/// Whether a compute dispatch of `hash` should be skipped right now because hardware
+/// ray tracing is off, `LARP_RT_OFF_FOG` is in `indoors` mode, and the view is indoors.
+#[inline]
+pub(crate) fn rt_off_fog_skip_dispatch(hash: &str) -> bool {
+    if hash != RT_OFF_FOG || crate::rt::active() || rt_off_fog_mode() != FogMode::Indoors {
+        return false;
+    }
+    let skip = rt_off_fog_skip_dispatch_for(hash, false, FogMode::Indoors, crate::ambient::indoor_weight);
+    if skip {
+        static SAID_SKIP: std::sync::Once = std::sync::Once::new();
+        SAID_SKIP.call_once(|| {
+            tracing::info!(
+                "RT off: fog composite 577248728544d74b skipped indoors (LARP_RT_OFF_FOG=1 keeps always)"
+            );
+        });
+    } else {
+        static SAID_KEEP: std::sync::Once = std::sync::Once::new();
+        SAID_KEEP.call_once(|| {
+            tracing::info!(
+                "RT off: fog composite 577248728544d74b kept outdoors (clouds and aerial haze active)"
+            );
+        });
+    }
+    skip
 }
 
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     if let Some(shader) = shaders.iter().find(|s| s.hash == RT_OFF_FOG)
-        && rt_off_left_out(&shader.hash, crate::rt::expected_on(), rt_off_fog_kept())
+        && rt_off_left_out(&shader.hash, crate::rt::expected_on(), rt_off_fog_mode())
     {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            tracing::info!("RT off: the fog composite is left out, its sky light would haze rooms (LARP_RT_OFF_FOG=1 keeps it)");
+            tracing::info!(
+                "RT off: fog composite 577248728544d74b unconditionally dropped (LARP_RT_OFF_FOG=0|skip)"
+            );
         });
         return Some(shader.hash.as_str());
     }
@@ -2022,7 +2103,7 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 fn has_skip_pipelines() -> bool {
     // 0 = uninitialized, 1 = none (common fast path), 2 = configured.
     static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    if !crate::rt::expected_on() && !rt_off_fog_kept() {
+    if !crate::rt::expected_on() && rt_off_fog_mode() == FogMode::Skip {
         return true;
     }
     match STATE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2700,6 +2781,38 @@ mod stream_tests {
         assert_eq!(parse_quad_prewarm(Some(" Masked ")), QuadPrewarm::Masked);
         assert_eq!(parse_quad_prewarm(Some("mesh")), QuadPrewarm::Mesh);
         assert_eq!(parse_quad_prewarm(Some("all")), QuadPrewarm::Mesh);
+    }
+
+    #[test]
+    fn rt_off_fog_parses_and_gates_by_indoor_weight() {
+        use super::{
+            FogMode, RT_OFF_FOG, parse_rt_off_fog, rt_off_fog_skip_dispatch_for, rt_off_left_out,
+        };
+        assert_eq!(parse_rt_off_fog(None), FogMode::Indoors);
+        assert_eq!(parse_rt_off_fog(Some("")), FogMode::Indoors);
+        assert_eq!(parse_rt_off_fog(Some("  indoors ")), FogMode::Indoors);
+        assert_eq!(parse_rt_off_fog(Some("AUTO")), FogMode::Indoors);
+        assert_eq!(parse_rt_off_fog(Some("unknown")), FogMode::Indoors);
+        assert_eq!(parse_rt_off_fog(Some("1")), FogMode::Keep);
+        assert_eq!(parse_rt_off_fog(Some("KEEP")), FogMode::Keep);
+        assert_eq!(parse_rt_off_fog(Some("0")), FogMode::Skip);
+        assert_eq!(parse_rt_off_fog(Some("skip")), FogMode::Skip);
+
+        // Only `FogMode::Skip` drops the pipeline at build/bind time.
+        assert!(!rt_off_left_out(RT_OFF_FOG, false, FogMode::Indoors));
+        assert!(!rt_off_left_out(RT_OFF_FOG, false, FogMode::Keep));
+        assert!(rt_off_left_out(RT_OFF_FOG, false, FogMode::Skip));
+        assert!(!rt_off_left_out(RT_OFF_FOG, true, FogMode::Skip));
+        assert!(!rt_off_left_out("0000000000000000", false, FogMode::Skip));
+
+        // Outdoor dispatch (`iw=0.0`) runs; transition (`iw=0.5`) runs; indoor (`iw=1.0`) skips.
+        assert!(!rt_off_fog_skip_dispatch_for(RT_OFF_FOG, false, FogMode::Indoors, |_, _| 0.0));
+        assert!(!rt_off_fog_skip_dispatch_for(RT_OFF_FOG, false, FogMode::Indoors, |_, _| 0.5));
+        assert!(rt_off_fog_skip_dispatch_for(RT_OFF_FOG, false, FogMode::Indoors, |_, _| 1.0));
+        assert!(!rt_off_fog_skip_dispatch_for(RT_OFF_FOG, false, FogMode::Keep, |_, _| 1.0));
+        assert!(!rt_off_fog_skip_dispatch_for(RT_OFF_FOG, false, FogMode::Skip, |_, _| 1.0));
+        assert!(!rt_off_fog_skip_dispatch_for(RT_OFF_FOG, true, FogMode::Indoors, |_, _| 1.0));
+        assert!(!rt_off_fog_skip_dispatch_for("0000000000000000", false, FogMode::Indoors, |_, _| 1.0));
     }
 
     #[test]
