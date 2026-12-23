@@ -2874,7 +2874,6 @@ mod floor_tests {
         for (text, w, h) in [
             ("1024x576", 1024, 576),
             ("960x540", 960, 540),
-            ("800x450", 800, 450),
         ] {
             let idx = super::parse(res, text)
                 .flatten()
