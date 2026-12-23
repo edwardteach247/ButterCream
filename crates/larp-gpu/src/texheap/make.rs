@@ -83,20 +83,35 @@ fn default_mode_for_target(target: Option<u64>) -> u8 {
     }
 }
 
+/// Resolves `LARP_TEX_MAKE` and whether the result is safe to latch:
+/// explicit env overrides latch immediately; auto mode waits until the first
+/// DXGI `cardmem` sample (`target.is_some()`) so pre-init texture creation
+/// cannot permanently pin auto recycling to OFF (`0`).
+fn resolve_mode(env: Option<&str>, target: Option<u64>) -> (u8, bool, bool) {
+    match env.map(str::trim) {
+        None | Some("") => (default_mode_for_target(target), target.is_some(), false),
+        Some(text) => match parse_mode(text) {
+            Some(m) => (m, true, false),
+            None => (0, true, true),
+        },
+    }
+}
+
 fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
+    if let Some(&m) = MODE.get() {
+        return m;
+    }
+    let env = std::env::var("LARP_TEX_MAKE").ok();
+    let target = crate::cardmem::cached_figures().map(|f| f.target());
+    let (m, should_latch, invalid) = resolve_mode(env.as_deref(), target);
+    if !should_latch {
+        return m;
+    }
     *MODE.get_or_init(|| {
-        let env = std::env::var("LARP_TEX_MAKE").ok();
-        let m = match env.as_deref().map(str::trim) {
-            None | Some("") => default_mode_for_target(crate::cardmem::cached_figures().map(|f| f.target())),
-            Some(text) => match parse_mode(text) {
-                Some(m) => m,
-                None => {
-                    tracing::warn!(value = %text, "LARP_TEX_MAKE: off, recycle, or ahead; anything else is off");
-                    0
-                }
-            },
-        };
+        if invalid && let Some(text) = env.as_deref().map(str::trim) {
+            tracing::warn!(value = %text, "LARP_TEX_MAKE: off, recycle, or ahead; anything else is off");
+        }
         let sharded = sharded_enabled();
         if m == 1 {
             tracing::info!(
@@ -372,25 +387,21 @@ impl<T> Shard<T> {
         Some(p)
     }
 
-    /// Pops the lowest-`seq` entry in this shard (checking front and back of each key's deque,
-    /// since `started == 0` deferred entries are inserted at front and normal parks at back).
+    /// Pops the lowest-`seq` entry in this shard. Deferred re-parks take a
+    /// fresh `seq` and insert at the front, so a deque is not seq-sorted:
+    /// the minimum may sit in the interior, so scan every entry.
     fn pop_oldest(&mut self) -> Option<Parked<T>> {
-        let mut best: Option<(Key, bool, u64)> = None;
+        let mut best: Option<(Key, usize, u64)> = None;
         for (&k, q) in &self.by {
-            if let Some(f) = q.front()
-                && best.is_none_or(|(_, _, s)| f.seq < s)
-            {
-                best = Some((k, true, f.seq));
-            }
-            if let Some(b) = q.back()
-                && best.is_none_or(|(_, _, s)| b.seq < s)
-            {
-                best = Some((k, false, b.seq));
+            for (idx, p) in q.iter().enumerate() {
+                if best.is_none_or(|(_, _, s)| p.seq < s) {
+                    best = Some((k, idx, p.seq));
+                }
             }
         }
-        let (k, from_front, _) = best?;
+        let (k, idx, _) = best?;
         let q = self.by.get_mut(&k)?;
-        let p = if from_front { q.pop_front()? } else { q.pop_back()? };
+        let p = q.remove(idx)?;
         if q.is_empty() {
             self.by.remove(&k);
         }
@@ -944,6 +955,38 @@ mod tests {
             }
         }
         assert!(seen.count_ones() >= 56, "expected broad shard spread, got {} / 64", seen.count_ones());
+    }
+
+    #[test]
+    fn resolve_mode_defers_latch_until_first_dxgi_sample() {
+        assert_eq!(resolve_mode(None, None), (0, false, false));
+        assert_eq!(resolve_mode(Some(""), None), (0, false, false));
+        assert_eq!(resolve_mode(None, Some(11 << 30)), (3, true, false));
+        assert_eq!(resolve_mode(None, Some(16 << 30)), (1, true, false));
+        assert_eq!(resolve_mode(Some("recycle"), None), (1, true, false));
+        assert_eq!(resolve_mode(Some("off"), None), (0, true, false));
+        assert_eq!(resolve_mode(Some("bogus"), None), (0, true, true));
+    }
+
+    #[test]
+    fn pop_oldest_finds_interior_minimum_after_deferred_front_insert() {
+        // Deferred re-parks take a fresh (newer) seq and insert at the
+        // front, so the deque is not seq-sorted: the oldest entry can sit
+        // in the interior. pop_oldest must still return it first.
+        let mut shard: Shard<u32> = Shard::default();
+        let k = test_key(256, 256, 4, 71);
+        let state = D3D12_RESOURCE_STATE_COPY_DEST;
+        shard.insert_back(k, Parked { seq: 1, texture: 100, bytes: 64 << 10, started: 50, state });
+        shard.insert_back(k, Parked { seq: 2, texture: 101, bytes: 64 << 10, started: 50, state });
+        shard.insert_back(k, Parked { seq: 3, texture: 102, bytes: 64 << 10, started: 50, state });
+        // Deferred re-park: newest seq, inserted at front.
+        shard.insert_front(k, Parked { seq: 4, texture: 200, bytes: 64 << 10, started: 0, state });
+        assert_eq!(shard.pop_oldest().unwrap().texture, 100);
+        assert_eq!(shard.pop_oldest().unwrap().texture, 101);
+        assert_eq!(shard.pop_oldest().unwrap().texture, 102);
+        assert_eq!(shard.pop_oldest().unwrap().texture, 200);
+        assert!(shard.pop_oldest().is_none());
+        assert_eq!(shard.bytes, 0);
     }
 
     #[test]
