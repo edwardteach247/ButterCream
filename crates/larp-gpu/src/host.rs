@@ -39014,6 +39014,7 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        let left_out = crate::draw::take_left_out() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
         crate::w4::line();
@@ -39306,10 +39307,17 @@ impl Meter {
                     du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
                 );
             }
+            let left_out_suffix = if left_out >= 0.5 {
+                format!(", {left_out:.0} intentionally left out")
+            } else if left_out > 0.0 {
+                format!(", {left_out:.1} intentionally left out")
+            } else {
+                String::new()
+            };
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions{left_out_suffix}",
                 making = crate::pipeline::making(),
             );
             crate::list::staged_texture_copy_line();
