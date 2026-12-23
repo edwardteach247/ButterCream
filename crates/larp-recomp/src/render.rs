@@ -1194,7 +1194,7 @@ fn flush_gfx_table_opt_counters(calls: u32, short_batched: u32, long_pipelined: 
         GFX_TABLE_OPT_SHORT.fetch_add(u64::from(short_batched), Relaxed) + u64::from(short_batched);
     let total_long =
         GFX_TABLE_OPT_LONG.fetch_add(u64::from(long_pipelined), Relaxed) + u64::from(long_pipelined);
-    if !GFX_TABLE_OPT_LOGGED.swap(true, Relaxed) || (total & 0x3_FFFF) == 0 {
+    if !GFX_TABLE_OPT_LOGGED.swap(true, Relaxed) || (total & 0xFF_FFFF) == 0 {
         tracing::info!(
             calls = total,
             short_batched = total_short,

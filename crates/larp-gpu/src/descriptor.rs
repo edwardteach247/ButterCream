@@ -3014,7 +3014,7 @@ fn fast_buf_shape_enabled() -> bool {
 fn flush_fast_buf_shape_hits(n: u32) {
     use std::sync::atomic::Ordering::Relaxed;
     let total = FAST_BUF_SHAPE_HITS.fetch_add(u64::from(n), Relaxed) + u64::from(n);
-    if !FAST_BUF_SHAPE_LOGGED.swap(true, Relaxed) || (total & 0x3_FFFF) == 0 {
+    if !FAST_BUF_SHAPE_LOGGED.swap(true, Relaxed) || total == 65_536 || (total & 0xFF_FFFF) == 0 {
         tracing::info!(
             hits = total,
             misses = FAST_BUF_SHAPE_MISSES.load(Relaxed),

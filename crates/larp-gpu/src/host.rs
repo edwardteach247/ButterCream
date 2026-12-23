@@ -4507,8 +4507,13 @@ fn land_async_drop_on() -> bool {
 }
 
 enum ReaperItem {
+    // Payloads are never read; variants exist solely to drop their COM/heap
+    // allocations on the `larp-reaper` thread inside `drop_reaper_item`.
+    #[allow(dead_code)]
     Release(ReleaseEntry),
+    #[allow(dead_code)]
     ReleaseBatch(Vec<ReleaseEntry>),
+    #[allow(dead_code)]
     RetiredBatch(Vec<(u64, Retired)>),
 }
 
@@ -4673,7 +4678,11 @@ fn note_reaper_offload(objects: usize, is_retired: bool, overflow_saved: bool) {
     } else {
         REAPER_OVERFLOW_SAVED.load(Ordering::Relaxed)
     };
-    if prev == 0 || (overflow_saved && saved_now == 1) || (batch_idx & 1023 == 0) {
+    if prev == 0
+        || batch_idx == 1024
+        || (overflow_saved && saved_now == 1)
+        || (batch_idx & 0xFFFF == 0)
+    {
         tracing::info!(
             async_drop = land_async_drop_on(),
             offloaded_batches = batch_idx,
