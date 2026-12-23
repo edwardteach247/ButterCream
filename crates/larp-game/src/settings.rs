@@ -574,6 +574,9 @@ pub const SETTINGS: &[Setting] = &[
             c("1664x936", size(1664, 936)),
             c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
+            c("1024x576", size(1024, 576)),
+            c("960x540", size(960, 540)),
+            c("800x450", size(800, 450)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
@@ -1609,6 +1612,21 @@ mod level_tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), res.choices.len(), "duplicate resolution preset");
+    }
+
+    #[test]
+    fn sub_720p_16x9_presets_parse_and_route_through_native_mode_patch() {
+        let res = SETTINGS.iter().find(|s| s.key == "resolution").expect("resolution");
+        for (text, w, h) in [
+            ("1024x576", 1024, 576),
+            ("960x540", 960, 540),
+            ("800x450", 800, 450),
+        ] {
+            let c = res.choices.iter().find(|c| c.text == text).unwrap_or_else(|| panic!("missing {text}"));
+            assert_eq!(super::size_of(c.value), (w, h));
+            assert!(!super::title_lists(w, h), "{text} must route through ultrawide_output");
+            assert_eq!(w * 9, h * 16, "{text} must be exact 16:9");
+        }
     }
 
     #[test]

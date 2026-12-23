@@ -274,7 +274,16 @@ fn native_allowed(console: crate::console::Console, upscaler: u32, output: Optio
         || (matches!(upscaler, DLSS | DLSS_RR | FSR | XESS)
             && matches!(
                 output,
-                Some((1280, 720 | 800) | (1664, 936) | (1680, 1050) | (1920, 1080 | 1200) | (2560, 1440))
+                Some(
+                    (800, 450)
+                        | (960, 540)
+                        | (1024, 576)
+                        | (1280, 720 | 800)
+                        | (1664, 936)
+                        | (1680, 1050)
+                        | (1920, 1080 | 1200)
+                        | (2560, 1440)
+                )
             ))
 }
 
@@ -761,12 +770,17 @@ mod own_scale_and_series_s_tests {
             assert!(native_allowed(Console::SeriesS, backend, Some((2560, 1440))));
             assert!(native_allowed(Console::SeriesS, backend, Some((1920, 1080))));
             assert!(native_allowed(Console::SeriesS, backend, Some((1280, 720))));
+            assert!(native_allowed(Console::SeriesS, backend, Some((1024, 576))));
+            assert!(native_allowed(Console::SeriesS, backend, Some((960, 540))));
+            assert!(native_allowed(Console::SeriesS, backend, Some((800, 450))));
             assert!(!native_allowed(Console::SeriesS, backend, Some((3840, 2160))));
             assert!(!native_allowed(Console::SeriesS, backend, None));
             assert_eq!(resolved_scale(1.0, Console::SeriesS, backend, Some((2560, 1440))), 1.0);
+            assert_eq!(resolved_scale(1.0, Console::SeriesS, backend, Some((960, 540))), 1.0);
             assert_eq!(resolved_scale(1.0, Console::SeriesS, backend, Some((3840, 2160))), QUALITY);
         }
         assert!(!native_allowed(Console::SeriesS, OWN, Some((1920, 1080))));
+        assert!(!native_allowed(Console::SeriesS, OWN, Some((960, 540))));
         assert_eq!(resolved_scale(1.0, Console::SeriesS, OWN, Some((1280, 720))), QUALITY);
         assert_eq!(scaled_size_for(1920, 1080, 1.0, DLSS), (1920, 1080));
         assert_eq!(scaled_size_for(3440, 1440, 0.58, DLSS), (2000, 832));
@@ -4075,6 +4089,31 @@ mod crop_tests {
         assert_eq!(rendered(1920, 1080, 1.0), (1920, 1080));
         assert_eq!(rendered(1664, 936, 1.0), (1664, 936));
         assert_eq!(rendered(1920, 1080, 0.5), (960, 544));
+        // Sub-720p 16:9 presets keep exact even native sizes and 16-px aligned scaled sizes >= 144 px.
+        assert_eq!(rendered(1024, 576, 1.0), (1024, 576));
+        assert_eq!(rendered(1024, 576, 2.0 / 3.0), (688, 384));
+        assert_eq!(rendered(1024, 576, 0.58), (592, 336));
+        assert_eq!(rendered(1024, 576, 0.5), (512, 288));
+        assert_eq!(rendered(960, 540, 1.0), (960, 540));
+        assert_eq!(rendered(960, 540, 2.0 / 3.0), (640, 368));
+        assert_eq!(rendered(960, 540, 0.58), (560, 320));
+        assert_eq!(rendered(960, 540, 0.5), (480, 272));
+        assert_eq!(rendered(800, 450, 1.0), (800, 450));
+        assert_eq!(rendered(800, 450, 2.0 / 3.0), (528, 304));
+        assert_eq!(rendered(800, 450, 0.58), (464, 256));
+        assert_eq!(rendered(800, 450, 0.5), (400, 224));
+        for (w, h) in [(1024, 576), (960, 540), (800, 450)] {
+            for s in [1.0, 0.77, 2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0] {
+                let (rw, rh) = rendered(w, h, s);
+                assert!(rw >= 128 && rh >= 128 && rw <= w && rh <= h);
+                assert_eq!(rw % 2, 0);
+                assert_eq!(rh % 2, 0);
+                if s < 1.0 {
+                    assert_eq!(rw % GRID, 0);
+                    assert_eq!(rh % GRID, 0);
+                }
+            }
+        }
     }
 
     #[test]

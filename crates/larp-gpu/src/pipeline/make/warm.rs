@@ -255,12 +255,18 @@ const BOOST_MIN_AVAIL_COMMIT: u64 = 6 << 30;
 const BOOST_MIN_AVAIL_PHYS: u64 = 4 << 30;
 const BOOST_MIN_AVAIL_VRAM: u64 = 1536 << 20;
 const BOOST_MIN_AVAIL_VRAM_FLOOR: u64 = 384 << 20;
+const BOOST_ULTRA_LOW_VRAM_BUDGET: u64 = 4608 << 20;
+const BOOST_ULTRA_LOW_AVAIL_VRAM_FLOOR: u64 = 256 << 20;
+const BOOST_ULTRA_LOW_AVAIL_VRAM_CAP: u64 = 512 << 20;
 
 static BOOST_STARTED: AtomicBool = AtomicBool::new(false);
 static BOOST_RETIRED: AtomicBool = AtomicBool::new(false);
 
 fn min_avail_vram_for_budget(budget: Option<u64>) -> u64 {
     match budget {
+        Some(b) if b > 0 && b <= BOOST_ULTRA_LOW_VRAM_BUDGET => {
+            (b / 8).clamp(BOOST_ULTRA_LOW_AVAIL_VRAM_FLOOR, BOOST_ULTRA_LOW_AVAIL_VRAM_CAP)
+        }
         Some(b) if b > 0 => (b / 4).clamp(BOOST_MIN_AVAIL_VRAM_FLOOR, BOOST_MIN_AVAIL_VRAM),
         _ => BOOST_MIN_AVAIL_VRAM,
     }
@@ -947,21 +953,35 @@ mod tests {
 
     #[test]
     fn warm_boost_vram_floor_scales_proportionally_for_small_cards() {
-        assert_eq!(min_avail_vram_for_budget(Some(2564 << 20)), 641 << 20);
+        assert_eq!(min_avail_vram_for_budget(Some(1024 << 20)), 256 << 20);
+        assert_eq!(min_avail_vram_for_budget(Some(2564 << 20)), (2564 << 20) / 8);
+        assert_eq!(min_avail_vram_for_budget(Some(2564 << 20)) >> 20, 320);
+        assert_eq!(min_avail_vram_for_budget(Some(4096 << 20)), 512 << 20);
+        assert_eq!(min_avail_vram_for_budget(Some(4608 << 20)), 512 << 20);
+        assert_eq!(min_avail_vram_for_budget(Some(5120 << 20)), 1280 << 20);
+        assert_eq!(min_avail_vram_for_budget(Some(6144 << 20)), 1536 << 20);
         assert_eq!(min_avail_vram_for_budget(Some(7162 << 20)), 1536 << 20);
         assert_eq!(min_avail_vram_for_budget(Some(11264 << 20)), 1536 << 20);
         assert_eq!(min_avail_vram_for_budget(None), 1536 << 20);
         assert_eq!(min_avail_vram_for_budget(Some(0)), 1536 << 20);
-        assert_eq!(min_avail_vram_for_budget(Some(1024 << 20)), 384 << 20);
 
         let ok_ram = Some((10 << 30, 8 << 30));
-        // 3 GB GTX 970M (budget = 2,564 MiB -> floor = 641 MiB): stays active at 900 MiB, retires at 600 MiB.
+        // 3 GB GTX 970M (budget = 2,564 MiB -> floor = 320 MiB): stays active at 542 MiB, retires at 300 MiB.
         assert_eq!(
-            boost_should_retire(true, true, 0, ok_ram, Some(900 << 20), Some(2564 << 20)),
+            boost_should_retire(true, true, 0, ok_ram, Some(542 << 20), Some(2564 << 20)),
             (false, None)
         );
         assert_eq!(
-            boost_should_retire(true, true, 0, ok_ram, Some(600 << 20), Some(2564 << 20)),
+            boost_should_retire(true, true, 0, ok_ram, Some(300 << 20), Some(2564 << 20)),
+            (true, Some("VRAM headroom below safe floor"))
+        );
+        // 4 GB card (budget = 4,096 MiB -> floor = 512 MiB).
+        assert_eq!(
+            boost_should_retire(true, true, 0, ok_ram, Some(512 << 20), Some(4096 << 20)),
+            (false, None)
+        );
+        assert_eq!(
+            boost_should_retire(true, true, 0, ok_ram, Some(500 << 20), Some(4096 << 20)),
             (true, Some("VRAM headroom below safe floor"))
         );
         // 8 GB / 12 GB cards keep the exact 1,536 MiB floor.

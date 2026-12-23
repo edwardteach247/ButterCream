@@ -2867,4 +2867,19 @@ mod floor_tests {
         assert!(error.is_err());
         assert_eq!(entries, 3);
     }
+
+    #[test]
+    fn sub_720p_16x9_resolutions_parse_from_settings_choices() {
+        let res = SETTINGS.iter().find(|s| s.key == "resolution").expect("resolution");
+        for (text, w, h) in [
+            ("1024x576", 1024, 576),
+            ("960x540", 960, 540),
+            ("800x450", 800, 450),
+        ] {
+            let idx = super::parse(res, text)
+                .flatten()
+                .unwrap_or_else(|| panic!("{text} failed to parse"));
+            assert_eq!(size_of(res.choices[idx].value), (w, h));
+        }
+    }
 }
