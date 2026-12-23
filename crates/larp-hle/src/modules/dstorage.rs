@@ -396,6 +396,7 @@ const BATCH_SCRATCH_MAX_BYTES_TIGHT: usize = 8 << 20;
 const SHARED_POOL_MIN_CLASS: usize = 256 << 10;
 const SHARED_POOL_CLASS_COUNT: usize = 7;
 const SHARED_POOL_LARGE_FIRST_CLASS: usize = 5; // 8 MiB (index 5), 16 MiB (index 6)
+const SHARED_POOL_CLASS_16M: usize = 6;
 const SHARED_POOL_CLASSES: [usize; SHARED_POOL_CLASS_COUNT] = [
     256 << 10,
     512 << 10,
@@ -493,12 +494,16 @@ fn par_large_enabled() -> bool {
             pressure_low,
         );
         let pool_budget = shared_pool_budget_for_host(ram, headroom, scale_on, pressure_low);
+        let uninit_on = uninit_scratch_enabled();
+        let max_16m_slots =
+            shared_pool_max_16m_slots_for_host(ram, headroom, scale_on, on, uninit_on, pressure_low);
         LARGE_UNBUF_CAP.store(init_cap, Ordering::Relaxed);
-        shared_aligned_pool().configure(pool_budget, init_cap);
+        shared_aligned_pool().configure_with_16m_cap(pool_budget, init_cap, max_16m_slots);
         tracing::info!(
             on,
             unbuf_retain_cap_mib = init_cap >> 20,
             shared_pool_budget_mib = pool_budget >> 20,
+            shared_pool_max_16m_slots = max_16m_slots,
             zlib_batch_cap_mib = WORK_BATCH_MAX_ZLIB_DST_BYTES >> 20,
             bcpack_unified_cap_mib = WORK_BATCH_MAX_BCPACK_DST_UNIFIED >> 20,
             "dstorage: large-chunk zero-copy/batch-split & parallel BCPack fan-out (LARP_DSTORAGE_PAR_LARGE=0: legacy)"
@@ -570,6 +575,39 @@ fn shared_pool_budget_for_host(
     }
 }
 
+/// Maximum `16 MiB` slots retained in `SharedAlignedPool`:
+/// - Calm `>= 24 GiB` RAM (ample): bounded only by `large_budget` (`usize::MAX`).
+/// - Calm `14..=23 GiB` RAM (16 GiB class and 24 GB machines reporting `23 GiB`) with
+///   `par_large` + `uninit_scratch` ON and healthy commit headroom (`>= 4 GiB` or `None`
+///   at init): `1` bounded process-wide `16 MiB` slot so `12.75 MiB` (`0xcc0000`) zlib
+///   chunks avoid `VirtualAlloc`/`VirtualFree` churn without per-worker `BatchScratch` blowup.
+/// - Tight headroom (`< 4 GiB`), pressure, `< 14 GiB` RAM, unknown RAM, or
+///   `LARP_DSTORAGE_PAR_LARGE=0`: `0`.
+fn shared_pool_max_16m_slots_for_host(
+    ram_gib: Option<u64>,
+    headroom_gib: Option<u64>,
+    scale_on: bool,
+    par_large: bool,
+    uninit_scratch: bool,
+    pressure_low: bool,
+) -> usize {
+    if !par_large {
+        return 0;
+    }
+    if !scale_on {
+        return usize::MAX;
+    }
+    let tight_headroom = headroom_gib.is_some_and(|h| h < 4);
+    if pressure_low || tight_headroom {
+        return 0;
+    }
+    match ram_gib {
+        Some(24..) => usize::MAX,
+        Some(14..=23) if uninit_scratch => 1,
+        _ => 0,
+    }
+}
+
 #[inline]
 fn bucket_aligned_len(len: usize, retain_cap: usize) -> usize {
     if len == 0 || len > retain_cap {
@@ -599,17 +637,27 @@ fn update_large_unbuf_cap_with_pressure(
     scale_on: bool,
     pressure_low: bool,
 ) {
+    let par_large = par_large_enabled();
+    let uninit_scratch = uninit_scratch_enabled();
     let cap = scratch_retain_cap_for_host(
         ram_gib,
         headroom_gib,
         scale_on,
-        par_large_enabled(),
-        uninit_scratch_enabled(),
+        par_large,
+        uninit_scratch,
         pressure_low,
     );
     let pool_budget = shared_pool_budget_for_host(ram_gib, headroom_gib, scale_on, pressure_low);
+    let max_16m_slots = shared_pool_max_16m_slots_for_host(
+        ram_gib,
+        headroom_gib,
+        scale_on,
+        par_large,
+        uninit_scratch,
+        pressure_low,
+    );
     LARGE_UNBUF_CAP.store(cap, Ordering::Relaxed);
-    shared_aligned_pool().configure(pool_budget, cap);
+    shared_aligned_pool().configure_with_16m_cap(pool_budget, cap, max_16m_slots);
 }
 
 fn update_large_unbuf_cap(ram_gib: Option<u64>, headroom_gib: Option<u64>, scale_on: bool) {
@@ -1025,6 +1073,7 @@ struct SharedAlignedPoolState {
     total_bytes: usize,
     budget: usize,
     retain_cap: usize,
+    max_16m_slots: usize,
     last_activity: Option<std::time::Instant>,
 }
 
@@ -1035,7 +1084,21 @@ impl SharedAlignedPoolState {
             total_bytes: 0,
             budget,
             retain_cap,
+            max_16m_slots: if retain_cap >= LARGE_UNBUFFERED_SCRATCH_CAP {
+                usize::MAX
+            } else {
+                0
+            },
             last_activity: None,
+        }
+    }
+
+    #[inline]
+    fn effective_retain_cap(&self) -> usize {
+        if self.max_16m_slots > 0 {
+            self.retain_cap.max(LARGE_UNBUFFERED_SCRATCH_CAP)
+        } else {
+            self.retain_cap
         }
     }
 
@@ -1073,10 +1136,15 @@ impl SharedAlignedPoolState {
 
     fn evict_for_insert(&mut self, class: usize, cap: usize, evicted: &mut Vec<AlignedBuf>) -> bool {
         let budget = self.budget;
-        if budget == 0 || cap > self.retain_cap || cap > budget {
+        if budget == 0 || cap > self.effective_retain_cap() || cap > budget {
             return false;
         }
         if class >= SHARED_POOL_LARGE_FIRST_CLASS {
+            if class == SHARED_POOL_CLASS_16M
+                && self.buckets[SHARED_POOL_CLASS_16M].len() >= self.max_16m_slots
+            {
+                return false;
+            }
             let large_cap = Self::large_budget(budget);
             if cap > large_cap {
                 return false;
@@ -1168,15 +1236,36 @@ struct SharedAlignedPool {
     avail_mask: AtomicU8,
     total_bytes: AtomicUsize,
     budget: AtomicUsize,
+    max_16m_slots: AtomicUsize,
 }
 
 impl SharedAlignedPool {
     const fn new(budget: usize, retain_cap: usize) -> Self {
+        let max_16m = if retain_cap >= LARGE_UNBUFFERED_SCRATCH_CAP {
+            usize::MAX
+        } else {
+            0
+        };
         Self {
             state: Mutex::new(SharedAlignedPoolState::new(budget, retain_cap)),
             avail_mask: AtomicU8::new(0),
             total_bytes: AtomicUsize::new(0),
             budget: AtomicUsize::new(budget),
+            max_16m_slots: AtomicUsize::new(max_16m),
+        }
+    }
+
+    #[inline]
+    fn allows_16m_slot(&self) -> bool {
+        self.budget.load(Ordering::Relaxed) > 0 && self.max_16m_slots.load(Ordering::Relaxed) > 0
+    }
+
+    #[inline]
+    fn effective_max_cap(&self, retain_cap: usize) -> usize {
+        if self.allows_16m_slot() {
+            retain_cap.max(LARGE_UNBUFFERED_SCRATCH_CAP)
+        } else {
+            retain_cap
         }
     }
 
@@ -1237,7 +1326,7 @@ impl SharedAlignedPool {
     }
 
     fn give(&self, buf: AlignedBuf) -> bool {
-        self.give_with_max_cap(buf, current_unbuf_retain_cap())
+        self.give_with_max_cap(buf, self.effective_max_cap(current_unbuf_retain_cap()))
     }
 
     fn give_with_max_cap(&self, buf: AlignedBuf, max_cap: usize) -> bool {
@@ -1252,7 +1341,11 @@ impl SharedAlignedPool {
         let mut evicted = Vec::new();
         let accepted = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.budget == 0 || cap > state.retain_cap || cap > max_cap || cap > state.budget {
+            if state.budget == 0
+                || cap > state.effective_retain_cap()
+                || cap > max_cap
+                || cap > state.budget
+            {
                 false
             } else if state.evict_for_insert(class, cap, &mut evicted) {
                 state.buckets[class].push(buf);
@@ -1277,23 +1370,46 @@ impl SharedAlignedPool {
     }
 
     fn configure(&self, budget: usize, retain_cap: usize) -> usize {
+        let max_16m_slots = if retain_cap >= LARGE_UNBUFFERED_SCRATCH_CAP {
+            usize::MAX
+        } else {
+            0
+        };
+        self.configure_with_16m_cap(budget, retain_cap, max_16m_slots)
+    }
+
+    fn configure_with_16m_cap(
+        &self,
+        budget: usize,
+        retain_cap: usize,
+        max_16m_slots: usize,
+    ) -> usize {
         self.budget.store(budget, Ordering::Release);
+        self.max_16m_slots.store(max_16m_slots, Ordering::Release);
         let mut evicted = Vec::new();
         let freed = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.budget = budget;
             state.retain_cap = retain_cap;
+            state.max_16m_slots = max_16m_slots;
             let mut bytes = 0usize;
             if budget == 0 {
                 bytes = state.drain_all(&mut evicted);
             } else {
-                // Drop any buffer exceeding the new retain_cap first.
+                let effective_cap = state.effective_retain_cap();
+                // Drop any buffer exceeding the new effective retain cap first.
                 for (c, bucket) in state.buckets.iter_mut().enumerate() {
-                    if SHARED_POOL_CLASSES[c] > retain_cap {
+                    if SHARED_POOL_CLASSES[c] > effective_cap {
                         for buf in bucket.drain(..) {
                             bytes = bytes.saturating_add(buf.cap());
                             evicted.push(buf);
                         }
+                    }
+                }
+                while state.buckets[SHARED_POOL_CLASS_16M].len() > max_16m_slots {
+                    if let Some(buf) = state.buckets[SHARED_POOL_CLASS_16M].pop() {
+                        bytes = bytes.saturating_add(buf.cap());
+                        evicted.push(buf);
                     }
                 }
                 state.total_bytes = state.total_bytes.saturating_sub(bytes);
@@ -1441,15 +1557,16 @@ fn with_unbuf_aligned<R>(len: usize, align: usize, f: impl FnOnce(&mut AlignedBu
         return Some(f(&mut empty));
     }
     let retain_cap = current_unbuf_retain_cap();
-    if len > retain_cap {
+    let pool_cap = shared_aligned_pool().effective_max_cap(retain_cap);
+    if len > pool_cap {
         if len > UNBUFFERED_SCRATCH_CAP {
             LARGE_SCRATCH_OVER_CAP_ALLOCS.fetch_add(1, Ordering::Relaxed);
         }
         let mut fresh = AlignedBuf::new(len, align)?;
         return Some(f(&mut fresh));
     }
-    let want = bucket_aligned_len(len, retain_cap);
-    let buf = if let Some(pooled) = shared_aligned_pool().take(want, align, retain_cap) {
+    let want = bucket_aligned_len(len, pool_cap);
+    let buf = if let Some(pooled) = shared_aligned_pool().take(want, align, pool_cap) {
         if len > UNBUFFERED_SCRATCH_CAP {
             LARGE_SCRATCH_HITS.fetch_add(1, Ordering::Relaxed);
         }
@@ -2654,11 +2771,13 @@ pub fn cap_workers_for_discrete_vram(n: usize, vram_mib: u64, is_uma: bool) -> u
     larp_gpu::storage_threads_for_vram(n, vram_mib, is_uma)
 }
 
-/// Host RAM threshold (GiB) at or above which DirectStorage keeps its full
-/// CPU-scaled worker count even on `<= 8.5 GiB` discrete GPUs: DStorage
+/// Host RAM threshold (GiB, `ullTotalPhys >> 30`) at or above which DirectStorage
+/// keeps its full CPU-scaled worker count even on `<= 8.5 GiB` discrete GPUs:
+/// `14 GiB` covers nominal `>= 16 GiB` RAM hosts after BIOS/hardware reservation
+/// (`15 GiB` on 16 GB PCs, `23 GiB` on 24 GB laptops like GTX 970M). DStorage
 /// staging, scratch, and decode buffers live in host RAM, while GPU VRAM is
 /// bounded independently by `pager` / `cardmem` / `texheap`.
-const AMPLE_RAM_WORKERS_GIB: u64 = 24;
+const AMPLE_RAM_WORKERS_GIB: u64 = 14;
 
 fn default_worker_count(base: usize, vram_mib: u64, is_uma: bool, ram_gib: Option<u64>) -> usize {
     if ram_gib.is_some_and(|gb| gb >= AMPLE_RAM_WORKERS_GIB) {
@@ -3184,12 +3303,35 @@ fn burst_boost_mode() -> u8 {
 }
 
 #[inline(always)]
-fn burst_boost_enabled() -> bool {
-    match burst_boost_mode() {
+fn burst_boost_enabled_for(
+    mode: u8,
+    holding_input: bool,
+    frame: u64,
+    world_drawn: Option<std::time::Duration>,
+    pending: usize,
+) -> bool {
+    match mode {
         0 => false,
         2 => true,
-        _ => larp_gpu::pipeline::holding_input() || larp_gpu::frame::current() < 180,
+        _ => {
+            holding_input
+                || frame < 180
+                || world_drawn.is_none()
+                || (world_drawn.is_some_and(|d| d < WORLD_LOAD_SETTLE)
+                    && pending >= BURST_BOOST_PENDING_LOAD)
+        }
     }
+}
+
+#[inline(always)]
+fn burst_boost_enabled(pending: usize) -> bool {
+    burst_boost_enabled_for(
+        burst_boost_mode(),
+        larp_gpu::pipeline::holding_input(),
+        larp_gpu::frame::current(),
+        larp_gpu::hdr::world_drawn_for(),
+        pending,
+    )
 }
 
 /// Best-effort `PrefetchVirtualMemory` read-ahead of the next queued file read.
@@ -3206,6 +3348,8 @@ fn prefetch_enabled() -> bool {
 }
 
 const BURST_BOOST_PENDING: usize = 4;
+const BURST_BOOST_PENDING_LOAD: usize = 8;
+const WORLD_LOAD_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
 const BACKLOG_UNPIN_PENDING: usize = 32;
 const BACKLOG_UNPIN_PENDING_SMALL: usize = 16;
 const BACKLOG_REPIN_PENDING: usize = 4;
@@ -3325,11 +3469,12 @@ impl BatchScratch {
             }
             None => {
                 let retain_cap = current_unbuf_retain_cap();
+                let pool_cap = shared_aligned_pool().effective_max_cap(retain_cap);
                 // Coarse power-of-2 bucketing across [256 KiB .. 4 MiB] and >4 MiB up to
-                // `retain_cap` so sequential reads hit warm local or shared-pool slots.
-                let want = bucket_aligned_len(len, retain_cap);
-                if len <= retain_cap
-                    && let Some(pooled) = shared_aligned_pool().take(want, align, retain_cap)
+                // `pool_cap` so sequential reads hit warm local or shared-pool slots.
+                let want = bucket_aligned_len(len, pool_cap);
+                if len <= pool_cap
+                    && let Some(pooled) = shared_aligned_pool().take(want, align, pool_cap)
                 {
                     if len > UNBUFFERED_SCRATCH_CAP {
                         LARGE_SCRATCH_HITS.fetch_add(1, Ordering::Relaxed);
@@ -3337,7 +3482,7 @@ impl BatchScratch {
                     pooled
                 } else {
                     if len > UNBUFFERED_SCRATCH_CAP {
-                        if len > retain_cap {
+                        if len > pool_cap {
                             LARGE_SCRATCH_OVER_CAP_ALLOCS.fetch_add(1, Ordering::Relaxed);
                         } else {
                             LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
@@ -3356,7 +3501,13 @@ impl BatchScratch {
         self.in_use_bytes = self.in_use_bytes.saturating_sub(used_len);
         let retain_cap = current_unbuf_retain_cap();
         let cap = buf.cap();
-        if cap == 0 || cap > retain_cap {
+        if cap == 0 {
+            return;
+        }
+        if cap > retain_cap {
+            if cap == LARGE_UNBUFFERED_SCRATCH_CAP && shared_aligned_pool().allows_16m_slot() {
+                shared_aligned_pool().give(buf);
+            }
             return;
         }
         let is_large = cap > UNBUFFERED_SCRATCH_CAP;
@@ -4085,7 +4236,7 @@ fn work(
             let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
             LAST_PENDING_READS.store(pending, Ordering::Relaxed);
             if drop_in_play {
-                if burst_boost_enabled() {
+                if burst_boost_enabled(pending) {
                     if pending >= BURST_BOOST_PENDING {
                         burst_boosted = true;
                     } else if pending == 0 {
@@ -8485,15 +8636,22 @@ mod queue_tests {
 
     #[test]
     fn ram_aware_worker_count_split_lane_detile_and_backlog_hysteresis() {
-        // Ample host RAM (>= 24 GiB) keeps full CPU-scaled workers even on 8 GB discrete GPUs.
+        // Nominal >= 16 GiB host RAM (`>= 14 GiB` usable after reservation, incl. 15 GiB
+        // 16 GB PCs and 23 GiB 24 GB laptops) keeps full CPU-scaled workers even on
+        // <= 8.5 GiB discrete GPUs.
         assert_eq!(default_worker_count(8, 7899, false, Some(31)), 8);
         assert_eq!(default_worker_count(8, 8192, false, Some(24)), 8);
-        // Tight/unknown host RAM preserves the 4-worker V4-B1 OOM guard on <= 8.5 GiB discrete GPUs.
-        assert_eq!(default_worker_count(8, 7899, false, Some(16)), 4);
+        assert_eq!(default_worker_count(6, 8192, false, Some(31)), 6);
+        assert_eq!(default_worker_count(6, 8192, false, Some(15)), 6);
+        assert_eq!(default_worker_count(4, 3072, false, Some(23)), 4);
+        assert_eq!(default_worker_count(8, 7899, false, Some(14)), 8);
+        // Tight (< 14 GiB usable) or unknown host RAM preserves the 4-worker V4-B1 guard.
+        assert_eq!(default_worker_count(8, 7899, false, Some(13)), 4);
+        assert_eq!(default_worker_count(8, 7899, false, Some(8)), 4);
         assert_eq!(default_worker_count(8, 7899, false, None), 4);
-        // UMA APUs and > 8.5 GiB discrete GPUs stay uncapped even at 16 GiB RAM.
-        assert_eq!(default_worker_count(8, 7899, true, Some(16)), 8);
-        assert_eq!(default_worker_count(8, 12_288, false, Some(16)), 8);
+        // UMA APUs and > 8.5 GiB discrete GPUs keep existing uncapped behavior.
+        assert_eq!(default_worker_count(8, 7899, true, Some(12)), 8);
+        assert_eq!(default_worker_count(8, 12_288, false, Some(12)), 8);
 
         // Split-lane fast worker counts & detile scaling.
         assert_eq!(split_lane_fast_workers(8), 2);
@@ -8982,6 +9140,23 @@ mod queue_tests {
     }
 
     #[test]
+    fn burst_boost_stays_active_during_world_load_and_early_bursts() {
+        use std::time::Duration;
+        // Mode 0 disables unconditionally; mode 2 forces always-on.
+        assert!(!burst_boost_enabled_for(0, true, 0, None, 64));
+        assert!(burst_boost_enabled_for(2, false, 10_000, Some(Duration::from_secs(60)), 0));
+        // Default mode 1: stays active past frame 180 while `!world_entered`.
+        assert!(burst_boost_enabled_for(1, false, 500, None, 0));
+        assert!(burst_boost_enabled_for(1, false, 10, Some(Duration::from_secs(30)), 0));
+        assert!(burst_boost_enabled_for(1, true, 500, Some(Duration::from_secs(30)), 0));
+        // First 5 s after entering world: boosts only on active bursts (`pending >= 8`).
+        assert!(!burst_boost_enabled_for(1, false, 500, Some(Duration::from_secs(2)), 7));
+        assert!(burst_boost_enabled_for(1, false, 500, Some(Duration::from_secs(2)), 8));
+        // Settled gameplay (`>= 5 s`): drops back to BELOW_NORMAL even with queued reads.
+        assert!(!burst_boost_enabled_for(1, false, 500, Some(WORLD_LOAD_SETTLE), 32));
+    }
+
+    #[test]
     fn par_large_batch_mode_and_ram_scaled_scratch_caps_lock_invariants() {
         // Kill-switch (`=0`/`off`) falls back cleanly on both batch mode and scratch caps.
         assert!(default_on_flag(None));
@@ -9025,6 +9200,7 @@ mod queue_tests {
         let _cap_guard = LARGE_UNBUF_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_cap = LARGE_UNBUF_CAP.swap(LARGE_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
         let prev_pool = shared_aligned_pool().config();
+        let prev_max_16m = shared_aligned_pool().max_16m_slots.load(Ordering::Acquire);
         shared_aligned_pool().drain();
         shared_aligned_pool().configure(SHARED_POOL_MAX_BYTES_AMPLE, LARGE_UNBUFFERED_SCRATCH_CAP);
         let mut bs = BatchScratch::new();
@@ -9058,9 +9234,11 @@ mod queue_tests {
         assert!(bs.release_idle() > 0);
         assert!(!bs.holding());
 
-        // Calm 16 GiB cap (8 MiB): retains up to 1 <= 8 MiB AlignedBuf with 12 MiB total cap,
-        // drops > 8 MiB immediately, and releases immediately on `release_idle()`.
+        // Calm 16 GiB cap (8 MiB, without shared 16 MiB slot): retains up to 1 <= 8 MiB
+        // AlignedBuf with 12 MiB total cap, drops > 8 MiB immediately, and releases
+        // immediately on `release_idle()`.
         LARGE_UNBUF_CAP.store(MID_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        shared_aligned_pool().configure(SHARED_POOL_MAX_BYTES_MID, MID_UNBUFFERED_SCRATCH_CAP);
         let m1 = bs.take_aligned(7 << 20, 4096).unwrap();
         let m2 = bs.take_aligned(8 << 20, 4096).unwrap();
         let m3 = bs.take_aligned(9 << 20, 4096).unwrap();
@@ -9082,6 +9260,7 @@ mod queue_tests {
 
         // Tight cap (4 MiB) drops >4 MiB buffers immediately (pressure/tight-headroom safety).
         LARGE_UNBUF_CAP.store(UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        shared_aligned_pool().configure(SHARED_POOL_MAX_BYTES_TIGHT, UNBUFFERED_SCRATCH_CAP);
         let big = bs.take_aligned(6 << 20, 4096).unwrap();
         assert_eq!(big.cap(), 6 << 20, "over-cap 6 MiB read stays unbucketed under 4 MiB cap");
         bs.give_aligned(big, 6 << 20);
@@ -9091,6 +9270,7 @@ mod queue_tests {
         // `give_aligned` evicts excess plain buffers (keeping `total_capacity() <= total_cap`),
         // and `trim_at` retains `aligned_bufs` before `bufs`.
         LARGE_UNBUF_CAP.store(MID_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        shared_aligned_pool().configure(SHARED_POOL_MAX_BYTES_MID, MID_UNBUFFERED_SCRATCH_CAP);
         let mut bs_evict = BatchScratch::new();
         for sz in [4 << 20, 4 << 20, 2 << 20] {
             let mut v = Vec::with_capacity(sz);
@@ -9155,7 +9335,7 @@ mod queue_tests {
 
         LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
         shared_aligned_pool().drain();
-        shared_aligned_pool().configure(prev_pool.0, prev_pool.1);
+        shared_aligned_pool().configure_with_16m_cap(prev_pool.0, prev_pool.1, prev_max_16m);
     }
 
     static LARGE_UNBUF_CAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -9963,5 +10143,66 @@ mod queue_tests {
         LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
         shared_aligned_pool().drain();
         shared_aligned_pool().configure(prev_pool.0, prev_pool.1);
+    }
+
+    #[test]
+    fn calm_mid_ram_hosts_allow_single_bounded_16m_shared_slot() {
+        // Policy gating across RAM, headroom, pressure, par_large, and uninit_scratch.
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(31), Some(20), true, true, true, false), usize::MAX);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(24), Some(4), true, true, true, false), usize::MAX);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(23), Some(12), true, true, true, false), 1);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(15), Some(4), true, true, true, false), 1);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(14), None, true, true, true, false), 1);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(15), Some(3), true, true, true, false), 0);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(15), Some(12), true, true, true, true), 0);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(15), Some(12), true, true, false, false), 0);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(15), Some(12), true, false, true, false), 0);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(13), Some(12), true, true, true, false), 0);
+        assert_eq!(shared_pool_max_16m_slots_for_host(None, Some(12), true, true, true, false), 0);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(15), Some(12), false, true, true, false), usize::MAX);
+
+        // Isolated pool enforces strictly 1 x 16 MiB slot while keeping 8 MiB headroom.
+        let pool = SharedAlignedPool::new(SHARED_POOL_MAX_BYTES_MID, MID_UNBUFFERED_SCRATCH_CAP);
+        pool.configure_with_16m_cap(SHARED_POOL_MAX_BYTES_MID, MID_UNBUFFERED_SCRATCH_CAP, 1);
+        let first_16m = AlignedBuf::new_with_mode(16 << 20, 4096, true).unwrap();
+        let second_16m = AlignedBuf::new_with_mode(16 << 20, 4096, true).unwrap();
+        let one_8m = AlignedBuf::new_with_mode(8 << 20, 4096, true).unwrap();
+        assert!(pool.give_with_max_cap(first_16m, LARGE_UNBUFFERED_SCRATCH_CAP));
+        assert!(!pool.give_with_max_cap(second_16m, LARGE_UNBUFFERED_SCRATCH_CAP));
+        assert!(pool.give_with_max_cap(one_8m, LARGE_UNBUFFERED_SCRATCH_CAP));
+        assert_eq!(pool.total_bytes(), 24 << 20);
+        assert_eq!(pool.configure_with_16m_cap(0, UNBUFFERED_SCRATCH_CAP, 0), 24 << 20);
+        assert_eq!(pool.total_bytes(), 0);
+
+        // Global reuse for 12.75 MiB (`0xcc0000`) chunks on calm mid-RAM config:
+        // `BatchScratch` never retains 16 MiB locally, instead sharing the 1 global slot.
+        let _cap_guard = LARGE_UNBUF_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cap = LARGE_UNBUF_CAP.swap(MID_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        let prev_pool = shared_aligned_pool().config();
+        let prev_max_16m = shared_aligned_pool().max_16m_slots.load(Ordering::Acquire);
+        shared_aligned_pool().drain();
+        shared_aligned_pool().configure_with_16m_cap(
+            SHARED_POOL_MAX_BYTES_MID,
+            MID_UNBUFFERED_SCRATCH_CAP,
+            1,
+        );
+        let large0 = OS_ALIGNED_ALLOCS_LARGE.load(Ordering::Relaxed);
+        let p1 = with_unbuf_aligned(0xcc0000, 4096, |buf| {
+            assert_eq!(buf.cap(), 16 << 20);
+            buf.as_ptr() as usize
+        })
+        .unwrap();
+        let mut bs = BatchScratch::new();
+        let reused = bs.take_aligned(0xcc0000, 4096).unwrap();
+        assert_eq!(reused.cap(), 16 << 20);
+        assert_eq!(reused.as_ptr() as usize, p1);
+        assert_eq!(OS_ALIGNED_ALLOCS_LARGE.load(Ordering::Relaxed) - large0, 1);
+        bs.give_aligned(reused, 0xcc0000);
+        assert!(!bs.holding(), "mid-RAM BatchScratch must hand 16 MiB back to the shared slot");
+        assert_eq!(shared_aligned_pool().total_bytes(), 16 << 20);
+
+        LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
+        shared_aligned_pool().drain();
+        shared_aligned_pool().configure_with_16m_cap(prev_pool.0, prev_pool.1, prev_max_16m);
     }
 }

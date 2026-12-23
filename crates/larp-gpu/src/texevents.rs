@@ -2415,6 +2415,25 @@ fn tex_pool_notify(pool: &'static TexPoolState, all: bool) {
     }
 }
 
+/// Default parallel texture detile/precreate worker count (`LARP_TEXTURE_THREADS`):
+/// - `<= 6T`: `2`
+/// - `8T` (4C/8T, e.g. Laptop-970M): `3` at `BELOW_NORMAL` priority so workers
+///   overlap detile/precreate across SMT slots during world-load without starving
+///   the 4 physical cores of render/title threads during gameplay.
+/// - `9..=12T`: `3`, `>= 16T`: `4`.
+fn default_texture_threads(logical: usize) -> usize {
+    if logical == 8 {
+        3
+    } else {
+        (logical / 4).clamp(2, 4)
+    }
+}
+
+#[inline]
+fn lower_texture_worker_priority(logical: usize, count: usize) -> bool {
+    logical <= 8 && count >= 3
+}
+
 fn tex_pool() -> Option<&'static TexPoolState> {
     static POOL: OnceLock<Option<&'static TexPoolState>> = OnceLock::new();
     *POOL.get_or_init(|| {
@@ -2423,7 +2442,8 @@ fn tex_pool() -> Option<&'static TexPoolState> {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 8))
-            .unwrap_or_else(|| (logical / 4).clamp(2, 4));
+            .unwrap_or_else(|| default_texture_threads(logical));
+        let lower_prio = lower_texture_worker_priority(logical, count);
         let unified = crate::encode::global_pool::is_installed();
         let max_drainers = if unified {
             unified_subsystem_drainer_cap(logical, crate::cpus::this_pc().fast_cores)
@@ -2451,6 +2471,16 @@ fn tex_pool() -> Option<&'static TexPoolState> {
         for i in 0..count {
             let work = move || {
                 crate::host::bulk_thread("textures");
+                #[cfg(windows)]
+                if lower_prio {
+                    // SAFETY: plain priority adjustment on our own worker thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                }
                 loop {
                     let task = {
                         let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -2472,7 +2502,11 @@ fn tex_pool() -> Option<&'static TexPoolState> {
             tracing::warn!("texture events: no texture worker threads, the drains read the textures' bytes");
             None
         } else {
-            tracing::info!(workers = spawned, "texture events: parallel detile workers started (LARP_TEXTURE_THREADS)");
+            tracing::info!(
+                workers = spawned,
+                below_normal = lower_prio,
+                "texture events: parallel detile workers started (LARP_TEXTURE_THREADS)"
+            );
             Some(pool)
         }
     })
@@ -8729,6 +8763,16 @@ mod reading_and_filled_tests {
         assert_eq!(unified_subsystem_drainer_cap(24, 12), 3);
         assert_eq!(unified_subsystem_drainer_cap(32, 16), 4);
         assert_eq!(unified_subsystem_drainer_cap(4, 4), 1);
+        assert_eq!(default_texture_threads(4), 2);
+        assert_eq!(default_texture_threads(6), 2);
+        assert_eq!(default_texture_threads(8), 3);
+        assert_eq!(default_texture_threads(12), 3);
+        assert_eq!(default_texture_threads(16), 4);
+        assert_eq!(default_texture_threads(24), 4);
+        assert!(!lower_texture_worker_priority(4, 2));
+        assert!(lower_texture_worker_priority(8, 3));
+        assert!(!lower_texture_worker_priority(12, 3));
+        assert!(!lower_texture_worker_priority(16, 4));
 
         const PRODUCERS: usize = 4;
         const PER_PRODUCER: usize = 250;
