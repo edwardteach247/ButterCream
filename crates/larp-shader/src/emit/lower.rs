@@ -7831,7 +7831,17 @@ pub fn set_host_nvidia(on: bool) {
 
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
 pub fn host_nvidia() -> bool {
+    #[cfg(test)]
+    if let Some(nv) = TEST_HOST_NVIDIA.get() {
+        return nv;
+    }
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Default for [`ps_keep_waterfall_enabled`]; set once at device startup (`true` only on
@@ -8035,6 +8045,20 @@ pub fn host_rdna2() -> bool {
     HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Sorted list of pixel programs whose dynamic descriptor-heap indices are divergent across
+/// lanes (including per-lane guarded `select(invalid, 1, slot)` fallbacks) and therefore must
+/// bypass Windows AMD `LARP_HEAP_FIRST_LANE` (`WaveReadLaneFirst`) and mark handles
+/// `NonUniformResourceIndex = true` on all AMD GPUs (`host_amd()`).
+///
+/// Live-verified on RX 6700 XT: fixes diagonal emerald-green -> cyan -> royal-blue falling rain
+/// streaks in `PS_Weather_Particle*_74a7a22c` (saturated streaks `8,633 -> 70`, restoring exact
+/// neutral silver-grey rain matching NVIDIA reference with 0 crashes/errors).
+const AMD_HEAP_NONUNIFORM: &[u64] = &[
+    0x175b_7bea_0cfc_9a9c, // PS_Weather_Particle_74a7a22c_Wrapped
+    0x6497_4027_a11d_aa59, // PS_Weather_Particle_Prepass_74a7a22c_Wrapped
+    0x89e9_ab13_95b5_d1c9, // PS_Weather_Particle_Transmission_74a7a22c_Wrapped
+];
+
 /// Sorted list of program hashes whose dynamic descriptor-heap handles must be marked
 /// non-uniform on Windows AMD RDNA 2 (`amdxc64.dll`), preventing GPU page faults on
 /// projected decals (`0x3e28_ebd6_128b_d351`, `37-legend d2447ea`) and indirect lighting
@@ -8086,14 +8110,19 @@ fn heap_nonuniform_override() -> &'static NonUniformOverride {
     })
 }
 
-fn resolve_heap_nonuniform(rdna2: bool, ov: &NonUniformOverride) -> Vec<u64> {
+fn resolve_heap_nonuniform(amd: bool, rdna2: bool, ov: &NonUniformOverride) -> Vec<u64> {
     match ov {
         NonUniformOverride::Default => {
-            if rdna2 {
-                RDNA2_HEAP_NONUNIFORM.to_vec()
-            } else {
-                Vec::new()
+            let mut out = Vec::new();
+            if amd || rdna2 {
+                out.extend_from_slice(AMD_HEAP_NONUNIFORM);
             }
+            if rdna2 {
+                out.extend_from_slice(RDNA2_HEAP_NONUNIFORM);
+            }
+            out.sort_unstable();
+            out.dedup();
+            out
         }
         NonUniformOverride::Off => Vec::new(),
         NonUniformOverride::List(list) => list.clone(),
@@ -8103,7 +8132,7 @@ fn resolve_heap_nonuniform(rdna2: bool, ov: &NonUniformOverride) -> Vec<u64> {
 /// Sorted, deduplicated list of program hashes whose dynamic descriptor-heap handles
 /// are forced non-uniform (`LARP_HEAP_NONUNIFORM`, `W8D-4`).
 pub fn heap_nonuniform_programs() -> Vec<u64> {
-    resolve_heap_nonuniform(host_rdna2(), heap_nonuniform_override())
+    resolve_heap_nonuniform(host_amd(), host_rdna2(), heap_nonuniform_override())
 }
 
 /// Whether the program currently being lowered on this thread forces dynamic
@@ -8115,7 +8144,9 @@ pub(super) fn heap_nonuniform_here() -> bool {
     }
     match heap_nonuniform_override() {
         NonUniformOverride::Default => {
-            host_rdna2() && RDNA2_HEAP_NONUNIFORM.binary_search(&h).is_ok()
+            let rdna2 = host_rdna2();
+            ((host_amd() || rdna2) && AMD_HEAP_NONUNIFORM.binary_search(&h).is_ok())
+                || (rdna2 && RDNA2_HEAP_NONUNIFORM.binary_search(&h).is_ok())
         }
         NonUniformOverride::Off => false,
         NonUniformOverride::List(list) => list.binary_search(&h).is_ok(),

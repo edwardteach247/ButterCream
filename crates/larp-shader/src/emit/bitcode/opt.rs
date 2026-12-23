@@ -16329,7 +16329,17 @@ impl Module {
                 };
                 match &m.insts[id as usize].op {
                     Op::Call(f, args) => match m.funcs[*f as usize].name.as_str() {
-                        "dx.op.annotateHandle" if args.len() >= 2 => work.push(args[1]),
+                        "dx.op.annotateHandle" if args.len() >= 2 => {
+                            // Typed UAVs (`ResourceKind` 1..=10: Texture1D..Texture2DMSArray,
+                            // TypedBuffer) require `ATOMIC_TYPED64` even when sourced from
+                            // `createHandleFromHeap`, matching `dxc.exe` & `lower.rs:24989`.
+                            if annotation(v)
+                                .is_some_and(|(kind, _)| matches!(kind & 0xff, 1..=10))
+                            {
+                                typed = true;
+                            }
+                            work.push(args[1]);
+                        }
                         "dx.op.createHandleFromHeap" => heap = true,
                         "dx.op.createHandleFromBinding" | "dx.op.createHandle" => typed = true,
                         _ => unknown = true,
@@ -27346,6 +27356,56 @@ mod pr3145_tests {
         let MdDef::Node(live_ops) = &m.mds[srvs[0].unwrap().0 as usize] else { panic!() };
         let MdDef::Value(_, V::Const(ci)) = &m.mds[live_ops[0].unwrap().0 as usize] else { panic!() };
         assert_eq!(m.consts[*ci as usize].1, Const::Int(0), "surviving range_id must renumber to 0");
+    }
+
+    #[test]
+    fn rust_dxil_finalize_typed_heap_atomic64_sets_both_typed_and_heap_flags() {
+        use crate::emit::shader::flags;
+
+        let run_case = |kind_word: u32, comp_word: u32| -> u64 {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let i64t = m.int(64);
+            let i8t = m.int(8);
+            let i1t = m.int(1);
+            let i8_ptr = m.ptr(i8t);
+            let h_ty = m.named_struct("dx.types.Handle", vec![i8_ptr]);
+            let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let heap_ty = m.func_ty(h_ty, vec![i32t, i32t, i1t, i1t]);
+            let heap_fn = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+            let ann_ty = m.func_ty(h_ty, vec![i32t, h_ty, props_ty]);
+            let ann_fn = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+            let atomic_ty = m.func_ty(i64t, vec![i32t, h_ty, i32t, i32t, i32t, i32t, i64t]);
+            let atomic_fn = m.function("dx.op.atomicBinOp.i64", atomic_ty, Some(Attr::NoUnwind), false);
+
+            let blk = m.new_block();
+            let op218 = m.i32(218);
+            let op216 = m.i32(216);
+            let op78 = m.i32(78);
+            let z = m.i32(0);
+            let f = m.bool(false);
+            let u = m.undef(i32t);
+            let v1 = m.int_const(i64t, 1);
+            let raw_h = m.call(blk, heap_fn, vec![op218, z, f, f]);
+            let kw = m.i32(kind_word);
+            let cw = m.i32(comp_word);
+            let props = m.aggregate(props_ty, &[kw, cw]);
+            let ann_h = m.call(blk, ann_fn, vec![op216, raw_h, props]);
+            let _old = m.call(blk, atomic_fn, vec![op78, ann_h, z, z, z, u, v1]);
+            m.terminate(blk, Term::Ret);
+            m.rust_dxil_finalize(0, false, true, false, false).flags
+        };
+
+        // Typed RWTexture2D<U64> (kind=2 | 0x1000 UAV) from descriptor heap: BOTH bits required.
+        let typed_heap = run_case(2 | 0x1000, 0x0108);
+        assert_ne!(typed_heap & flags::ATOMIC_TYPED64, 0, "typed heap UAV must set ATOMIC_TYPED64");
+        assert_ne!(typed_heap & flags::ATOMIC_HEAP64, 0, "typed heap UAV must set ATOMIC_HEAP64");
+        assert_ne!(typed_heap & flags::RESOURCE_HEAP, 0);
+
+        // Raw RWByteAddressBuffer (kind=11 | 0x1000 UAV) from descriptor heap: HEAP only, not TYPED.
+        let raw_heap = run_case(11 | 0x1000, 0);
+        assert_eq!(raw_heap & flags::ATOMIC_TYPED64, 0, "raw heap UAV must not set ATOMIC_TYPED64");
+        assert_ne!(raw_heap & flags::ATOMIC_HEAP64, 0, "raw heap UAV must set ATOMIC_HEAP64");
     }
 
     #[test]

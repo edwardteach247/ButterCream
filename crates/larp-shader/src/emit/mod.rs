@@ -1992,6 +1992,9 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     let hash = by_hash::hash(c);
+    if by_hash::pascal_no_live_quads_of(hash) && !structure::live_quad_sources(p).is_empty() {
+        return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
     if no_live_quads().takes(live_quads_host(), hash) && !structure::live_quad_sources(p).is_empty() {
         if kills_go_on_takes(kills_go_on(), kills_go_on_host(), hash) {
             return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
@@ -4389,5 +4392,73 @@ mod cache_key_completeness_tests {
             v.validate(&mut zeroed.dxil.clone())
                 .expect("zeroed quad_mask_ps DXIL validation failed");
         }
+    }
+
+    #[test]
+    fn pascal_driver_workarounds_strictly_gated_to_nvidia_legacy() {
+        let std_hashes = [
+            0x6297_43ca_4122_96d4u64,
+            0xa150_9a88_82a8_9054,
+            0xace4_9ab0_2fd5_9ea2,
+            0xe52a_e174_2beb_610f,
+            0xf04b_f071_260c_6dc8,
+        ];
+        let nlq_hash = 0x82b7_719a_9232_280bu64;
+
+        let check = |nv: bool, legacy_mask: u8, expect_active: bool| {
+            let prev_nv = super::lower::TEST_HOST_NVIDIA.replace(Some(nv));
+            let prev_mask = super::legacy::TEST_MASK.replace(Some(legacy_mask));
+            for &h in &std_hashes {
+                let prof = super::by_hash::opt_profile_of(h);
+                if expect_active {
+                    assert_eq!(prof, super::by_hash::OptProfile::Standard, "hash {h:016x}");
+                } else {
+                    assert_eq!(prof, super::by_hash::OptProfile::Auto, "hash {h:016x}");
+                }
+            }
+            assert_eq!(super::by_hash::pascal_no_live_quads_of(nlq_hash), expect_active);
+            assert!(!super::by_hash::pascal_no_live_quads_of(nlq_hash ^ 1));
+            super::legacy::TEST_MASK.set(prev_mask);
+            super::lower::TEST_HOST_NVIDIA.set(prev_nv);
+        };
+
+        // RTX (NVIDIA, legacy mask 0): completely inert
+        check(true, 0, false);
+        // AMD / Intel modern or legacy (non-NVIDIA): completely inert
+        check(false, 0, false);
+        check(false, super::legacy::BIT_MESH_EMUL | super::legacy::BIT_NO_RT_MISS, false);
+        // NVIDIA Pascal (host_nvidia && legacy mask != 0): active for all 6 hashes
+        check(true, super::legacy::BIT_MESH_EMUL | super::legacy::BIT_NO_RT_MISS, true);
+    }
+
+    #[test]
+    fn amd_weather_particle_heap_nonuniform_strictly_gated_to_amd() {
+        let rain_hashes = [
+            0x175b_7bea_0cfc_9a9cu64,
+            0x6497_4027_a11d_aa59,
+            0x89e9_ab13_95b5_d1c9,
+        ];
+        let rdna2_only = [0x3e28_ebd6_128b_d351u64, 0x3e7c_51f5_a390_d0f0];
+
+        let prev_amd = super::lower::TEST_HOST_AMD.replace(Some(false));
+        let prev_rdna2 = super::lower::TEST_HOST_RDNA2.replace(Some(false));
+        assert!(super::heap_nonuniform_programs().is_empty());
+
+        // AMD RDNA 3/4 (host_amd=true, rdna2=false): weather particle shaders only
+        super::lower::TEST_HOST_AMD.set(Some(true));
+        let amd_only = super::heap_nonuniform_programs();
+        assert_eq!(amd_only, rain_hashes);
+
+        // AMD RDNA 2 (host_amd=true, rdna2=true): weather particle + RDNA 2 decal/lighting shaders
+        super::lower::TEST_HOST_RDNA2.set(Some(true));
+        let rdna2_list = super::heap_nonuniform_programs();
+        for &h in rain_hashes.iter().chain(rdna2_only.iter()) {
+            assert!(rdna2_list.contains(&h), "missing {h:016x} in {rdna2_list:?}");
+        }
+        assert_eq!(rdna2_list.len(), rain_hashes.len() + rdna2_only.len());
+        assert!(rdna2_list.windows(2).all(|w| w[0] < w[1]), "must be sorted & unique");
+
+        super::lower::TEST_HOST_RDNA2.set(prev_rdna2);
+        super::lower::TEST_HOST_AMD.set(prev_amd);
     }
 }

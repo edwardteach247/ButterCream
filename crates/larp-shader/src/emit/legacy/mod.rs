@@ -126,7 +126,7 @@ static MASK: AtomicU8 = AtomicU8::new(0);
 
 #[cfg(test)]
 thread_local! {
-    static TEST_MASK: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_MASK: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
 /// Sets the process-wide legacy shader compatibility configuration before translation.

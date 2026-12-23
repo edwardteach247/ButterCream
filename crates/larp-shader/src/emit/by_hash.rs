@@ -453,6 +453,39 @@ fn env_profiles() -> &'static EnvProfiles {
     })
 }
 
+/// Sorted list of Pascal (`GTX 10xx`, `host_nvidia() && legacy::mask() != 0`) `AlphaPrepass`
+/// pixel shaders that trigger an access violation in `nvgpucomp64.dll` (`0x8007000E`, driver
+/// `560.94`) when compiled with `OptProfile::Auto`'s loop/remat/wide-load tiers, and compile
+/// cleanly (`0` drops across boot, `visual.txt`, and `moving-shadows.txt`) under
+/// `OptProfile::Standard`. Strictly gated so RTX/AMD/Intel DXIL and cache keys are untouched.
+const PASCAL_STANDARD_PROFILES: [u64; 5] = [
+    0x6297_43ca_4122_96d4,
+    0xa150_9a88_82a8_9054,
+    0xace4_9ab0_2fd5_9ea2,
+    0xe52a_e174_2beb_610f,
+    0xf04b_f071_260c_6dc8,
+];
+
+/// Sorted list of Pascal (`host_nvidia() && legacy::mask() != 0`) pixel shaders that trigger
+/// an access violation in `nvgpucomp64.dll` (`0x8007000E`, driver `560.94`) under whole-quad
+/// `live_quads` lowering and compile cleanly with `structure::without_live_quads`.
+const PASCAL_NO_LIVE_QUADS: [u64; 1] = [
+    0x82b7_719a_9232_280b,
+];
+
+/// Distinct `rules_for` digest tag for [`pascal_no_live_quads_of`].
+const PASCAL_NO_LIVE_QUADS_TAG: u64 = 54;
+
+#[inline]
+fn is_nvidia_legacy_host() -> bool {
+    super::lower::host_nvidia() && super::legacy::mask() != 0
+}
+
+/// Whether `h` requires `structure::without_live_quads` on NVIDIA Pascal/legacy GPUs.
+pub(super) fn pascal_no_live_quads_of(h: u64) -> bool {
+    is_nvidia_legacy_host() && PASCAL_NO_LIVE_QUADS.binary_search(&h).is_ok()
+}
+
 pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
     if h == 0 {
         return OptProfile::Auto;
@@ -463,6 +496,9 @@ pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
     }
     if let Some(prof) = env.wildcard {
         return prof;
+    }
+    if is_nvidia_legacy_host() && PASCAL_STANDARD_PROFILES.binary_search(&h).is_ok() {
+        return OptProfile::Standard;
     }
     PROFILE_GROUPS
         .iter()
@@ -1880,6 +1916,11 @@ fn rules_for_with_phone(
     // (tag 53) `LARP_DECAL_WHOLE`: try `Rule::ConsoleBranches` first for `DECAL_RESOLVE`
     if console_branches_first_of(h) {
         f.u64(DECAL_WHOLE_TAG);
+        any = true;
+    }
+    // (tag 54) Pascal-only `without_live_quads` override (`nvgpucomp64.dll` 0x8007000E AV fix)
+    if pascal_no_live_quads_of(h) {
+        f.u64(PASCAL_NO_LIVE_QUADS_TAG);
         any = true;
     }
     any |= raw_sites::feed_rr_raw(h, &mut f);
