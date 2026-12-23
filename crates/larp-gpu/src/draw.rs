@@ -25078,7 +25078,7 @@ impl State {
                 self.quad_mask.is_some(),
                 !self.upload_blocks.is_empty(),
                 diag_capture,
-                fsr_reactive_active(),
+                !p.mesh && fsr_reactive_active(),
             ) && crate::indirect::corner_mdei_gather_ready();
             if corner_mdei {
                 (None, args_buf_raw, offset, DRAW, 16, false, false)
@@ -25204,7 +25204,7 @@ impl State {
             && at.is_multiple_of(4)
             && at.saturating_add(mdei_range_len) <= u64::from(u32::MAX)
             && crate::indirect::mdei_enabled()
-            && (is_compute || !fsr_reactive_active())
+            && (is_compute || p.mesh || !fsr_reactive_active())
             && (!is_compute
                 || (crate::indirect::mdei_compute_enabled()
                     && !pure_rt_water_guard
