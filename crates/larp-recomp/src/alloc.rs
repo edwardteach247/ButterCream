@@ -269,13 +269,14 @@ unsafe fn alloc_lcm_bump_core(
     pool_base: u64,
     state_atomic: &AtomicU64,
 ) -> Option<u64> {
-    // `align == 0` would make the non-power-of-two path compute `lcm == 0`
-    // and divide by zero in `align_*_rel_slow`. The TLS fast path already
-    // rejects zero alignments; do the same here (callers trap as OOM).
-    if align1 == 0 || align2 == 0 {
-        return None;
-    }
     if !align1.is_power_of_two() || !align2.is_power_of_two() {
+        // `0u64.is_power_of_two()` is `false`, so checking here adds zero
+        // branches to the power-of-two hot path. `(0, 0)` would divide by
+        // zero in `lcm_u64_slow`, and a single `0` would yield `lcm == 0`
+        // and divide by zero in `align_*_rel_inner`. Match the TLS fast path.
+        if align1 == 0 || align2 == 0 {
+            return None;
+        }
         let lcm = lcm_u64_slow(align1, align2);
         return unsafe { alloc_lcm_bump_general(size, from_top, lcm, base_off, pool_base, state_atomic) };
     }
@@ -969,7 +970,7 @@ mod tests {
     fn zero_alignment_is_rejected_not_a_division_by_zero() {
         let state = AtomicU64::new(0x1000u64 << 32);
         let pool_base = 0x1_0000_0000u64;
-        for (align1, align2) in [(0u64, 16u64), (16, 0), (0, 0), (3, 0)] {
+        for (align1, align2) in [(0u64, 16u64), (16, 0), (0, 0), (3, 0), (0, 3)] {
             assert_eq!(
                 unsafe { alloc_lcm_bump_core(0x30, 0, align1, align2, 0, pool_base, &state) },
                 None,
