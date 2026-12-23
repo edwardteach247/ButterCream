@@ -352,9 +352,10 @@ pub fn run(
     crate::thread_policy::start();
     // The settings file and pad remapping config before the hooks that read them.
     let settings_file = larp_hle::runtime::title().settings_file();
-    larp_hle::bug_bundle::set_settings_file(settings_file.clone());
+    let effective_settings = larp_hle::settings::effective_settings_path(&settings_file);
+    larp_hle::bug_bundle::set_settings_file(effective_settings.clone());
     larp_hle::modules::gameinput::padcfg::load(&settings_file);
-    crate::ps5_pro::apply_if_requested(&settings_file);
+    crate::ps5_pro::apply_if_requested(&effective_settings);
     larp_hle::settings::load(settings_file);
     // Opt-in Reflex 2 Frame Warp (`LARP_FRAME_WARP=1`, default OFF).
     larp_hle::framewarp::init_from_env();

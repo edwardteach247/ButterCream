@@ -1007,9 +1007,34 @@ pub fn sync_raw_reflections(settings: &Path) -> bool {
     on
 }
 
-/// The menu's own file beside the settings file (`menu::menu_file`).
+static MENU_BASE_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Resolves the effective `settings.ini` path from `LARP_SETTINGS_PATH` (when set
+/// and valid) so managed launcher presets can isolate `settings.ini` per preset
+/// while keeping `menu_style.ini`, `native-input/`, and `padcfg` in the shared
+/// title directory.
+pub fn resolve_settings_path(default_path: &Path, env_override: Option<&str>) -> PathBuf {
+    let Some(raw) = env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+    else {
+        return default_path.to_path_buf();
+    };
+    PathBuf::from(raw)
+}
+
+pub fn effective_settings_path(default_path: &Path) -> PathBuf {
+    let raw = std::env::var("LARP_SETTINGS_PATH").ok();
+    resolve_settings_path(default_path, raw.as_deref())
+}
+
+/// The menu's own file beside the shared title settings directory (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
-    settings.with_file_name("menu_style.ini")
+    MENU_BASE_PATH
+        .get()
+        .map(PathBuf::as_path)
+        .unwrap_or(settings)
+        .with_file_name("menu_style.ini")
 }
 
 /// The menu's own file as key and value.
@@ -1146,7 +1171,16 @@ pub fn low_preset() -> bool {
     })
 }
 
-pub fn load(path: PathBuf) {
+pub fn load(default_path: PathBuf) {
+    let path = effective_settings_path(&default_path);
+    if path != default_path {
+        let _ = MENU_BASE_PATH.set(default_path.clone());
+        println!(
+            "settings       isolated settings file: {} (menu_style.ini shared in {})",
+            path.display(),
+            default_path.parent().unwrap_or(&default_path).display()
+        );
+    }
     sync_raw_reflections(&path);
     // False when the file is there but did not read: the menu then writes nothing over it.
     let mut writable = true;
@@ -1185,7 +1219,7 @@ pub fn load(path: PathBuf) {
         }
     };
     let file = file::File::parse(&text);
-    let sync_log = sync::SyncLog::new(&path, sync::enabled());
+    let sync_log = sync::SyncLog::new(&default_path, sync::enabled());
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -2866,5 +2900,19 @@ mod floor_tests {
         assert_eq!(contents, "second");
         assert!(error.is_err());
         assert_eq!(entries, 3);
+    }
+
+    #[test]
+    fn resolve_settings_path_isolates_override_and_rejects_invalid() {
+        let base = Path::new(r"C:\bc\data\7952987A\settings.ini");
+        assert_eq!(super::resolve_settings_path(base, None), base);
+        assert_eq!(super::resolve_settings_path(base, Some("")), base);
+        assert_eq!(super::resolve_settings_path(base, Some("   ")), base);
+        assert_eq!(super::resolve_settings_path(base, Some("bad\0path.ini")), base);
+        let iso = r"C:\bc\data\runtime\std-seriess\settings.ini";
+        assert_eq!(
+            super::resolve_settings_path(base, Some(&format!("  {iso}  "))),
+            PathBuf::from(iso)
+        );
     }
 }
