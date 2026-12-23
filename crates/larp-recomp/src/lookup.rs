@@ -9,7 +9,7 @@
 //!   convoluted pointer-subtraction linear probing with clean `(idx + 1) & mask`
 //!   power-of-two probing.
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use super::{FunctionTarget, RecompStatus};
 
@@ -235,6 +235,12 @@ struct ShaderParamCache {
     miss_valid: [u64; SHADER_PARAM_CACHE_LEN / 64],
     replace_way: [u64; SHADER_PARAM_CACHE_SETS / 64],
     miss_stamp: u32,
+    // Per-thread Stage 0 counters for `lookup_shader_param_multi_avx2` (cold metadata line;
+    // flushed to relaxed global atomics once every 4,096 calls per thread — zero per-call
+    // atomic contention and never touched by `count == 1` positive hits).
+    multi_pending_calls: u32,
+    multi_pending_hits: u64,
+    multi_pending_misses: u64,
 }
 
 impl ShaderParamCache {
@@ -243,6 +249,9 @@ impl ShaderParamCache {
         miss_valid: [0; SHADER_PARAM_CACHE_LEN / 64],
         replace_way: [0; SHADER_PARAM_CACHE_SETS / 64],
         miss_stamp: 0,
+        multi_pending_calls: 0,
+        multi_pending_hits: 0,
+        multi_pending_misses: 0,
     };
 
     #[inline(always)]
@@ -289,11 +298,137 @@ thread_local! {
         const { std::cell::UnsafeCell::new(ShaderParamCache::EMPTY) };
 }
 
+/// Returns the set index in `0..SHADER_PARAM_CACHE_SETS` from a pre-multiplied
+/// `needle_hash = needle.wrapping_mul(0x85eb_ca6b)`.
+#[inline(always)]
+fn shader_param_cache_idx_hashed(table: usize, needle_hash: u32) -> usize {
+    let h = ((table >> 4) as u32).wrapping_mul(0x9e37_79b9) ^ needle_hash;
+    ((h >> 25) ^ h) as usize & (SHADER_PARAM_CACHE_SETS - 1)
+}
+
 /// Returns the set index in `0..SHADER_PARAM_CACHE_SETS`.
 #[inline(always)]
 fn shader_param_cache_idx(table: usize, needle: u32) -> usize {
-    let h = ((table >> 4) as u32).wrapping_mul(0x9e37_79b9) ^ needle.wrapping_mul(0x85eb_ca6b);
-    ((h >> 25) ^ h) as usize & (SHADER_PARAM_CACHE_SETS - 1)
+    shader_param_cache_idx_hashed(table, needle.wrapping_mul(0x85eb_ca6b))
+}
+
+#[cfg(target_arch = "x86_64")]
+const SHADER_PARAM_MULTI_FLUSH_CALLS: u32 = 4096;
+
+#[cfg(target_arch = "x86_64")]
+static SHADER_PARAM_MULTI_CALLS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "x86_64")]
+static SHADER_PARAM_MULTI_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "x86_64")]
+static SHADER_PARAM_MULTI_MISSES: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "x86_64")]
+static SHADER_PARAM_MULTI_FLUSHES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+unsafe fn flush_shader_param_multi_stats(cache: *mut ShaderParamCache) {
+    let (dc, dh, dm) = unsafe {
+        let c = &mut *cache;
+        let out = (
+            u64::from(c.multi_pending_calls),
+            c.multi_pending_hits,
+            c.multi_pending_misses,
+        );
+        c.multi_pending_calls = 0;
+        c.multi_pending_hits = 0;
+        c.multi_pending_misses = 0;
+        out
+    };
+    let calls = SHADER_PARAM_MULTI_CALLS.fetch_add(dc, Relaxed).wrapping_add(dc);
+    let hits = SHADER_PARAM_MULTI_HITS.fetch_add(dh, Relaxed).wrapping_add(dh);
+    let misses = SHADER_PARAM_MULTI_MISSES.fetch_add(dm, Relaxed).wrapping_add(dm);
+    let flush = SHADER_PARAM_MULTI_FLUSHES.fetch_add(1, Relaxed).wrapping_add(1);
+    if flush.is_power_of_two() {
+        tracing::info!(
+            multi_calls = calls,
+            hits,
+            misses,
+            "shader_param_multi_avx2 stats (Stage 0)"
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+unsafe fn read_u16_split_cold(p: *const u8) -> u16 {
+    unsafe { u16::from_le_bytes([p.read(), p.add(1).read()]) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+unsafe fn read_u32_split_cold(p: *const u8) -> u32 {
+    let split = 64 - (p as usize & 63);
+    let mut bytes = [0u8; 4];
+    unsafe {
+        for (i, b) in bytes[..split].iter_mut().enumerate() {
+            *b = p.add(i).read();
+        }
+        for (i, b) in bytes[split..4].iter_mut().enumerate() {
+            *b = p.add(split + i).read();
+        }
+    }
+    u32::from_le_bytes(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+unsafe fn read_u64_split_cold(p: *const u8) -> u64 {
+    let split = 64 - (p as usize & 63);
+    let mut bytes = [0u8; 8];
+    unsafe {
+        for (i, b) in bytes[..split].iter_mut().enumerate() {
+            *b = p.add(i).read();
+        }
+        for (i, b) in bytes[split..8].iter_mut().enumerate() {
+            *b = p.add(split + i).read();
+        }
+    }
+    u64::from_le_bytes(bytes)
+}
+
+/// Reads a guest `u16` without issuing a 64B cache-line-crossing (or 4K page-crossing)
+/// load on Zen 4 (`MISALIGNED_LOADS`, PMCx047).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn read_u16_no_split(p: *const u8) -> u16 {
+    if (p as usize & 63) <= 62 {
+        unsafe { p.cast::<u16>().read_unaligned() }
+    } else {
+        unsafe { read_u16_split_cold(p) }
+    }
+}
+
+/// Reads a guest `u32` without issuing a 64B cache-line-crossing (or 4K page-crossing)
+/// load on Zen 4 (`MISALIGNED_LOADS`, PMCx047).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn read_u32_no_split(p: *const u8) -> u32 {
+    if (p as usize & 63) <= 60 {
+        unsafe { p.cast::<u32>().read_unaligned() }
+    } else {
+        unsafe { read_u32_split_cold(p) }
+    }
+}
+
+/// Reads a guest `u64` without issuing a 64B cache-line-crossing (or 4K page-crossing)
+/// load on Zen 4 (`MISALIGNED_LOADS`, PMCx047).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn read_u64_no_split(p: *const u8) -> u64 {
+    if (p as usize & 63) <= 56 {
+        unsafe { p.cast::<u64>().read_unaligned() }
+    } else {
+        unsafe { read_u64_split_cold(p) }
+    }
 }
 
 /// AVX2 pair scan inlined into the outlined [`probe_shader_param_miss_cold`] helper
@@ -404,7 +539,7 @@ unsafe extern "C" fn probe_shader_param_miss_cold(
 ) -> u8 {
     unsafe {
         let n = table.add(3).read() as usize;
-        let off = (table.add(0x0e) as *const u16).read();
+        let off = read_u16_no_split(table.add(0x0e));
         let pairs = table.add(usize::from(off)) as *const u32;
         let set = shader_param_cache_idx(table as usize, needle);
         let cache = &mut *cache;
@@ -450,15 +585,18 @@ unsafe extern "C" fn probe_shader_param_miss_cold(
     }
 }
 
-/// Scalar integer-only cache-probe fast path. Returns `Some(found)` on a confirmed
-/// positive hit, valid cached miss, or empty table (`n == 0`); returns `None` when
-/// the caller should invoke [`probe_shader_param_miss_cold`].
+/// Scalar integer-only cache-probe fast path with branchless 2-way tag matching
+/// and 64B split-safe guest reads. Returns `Some(found)` on a confirmed positive
+/// hit, valid cached miss, or empty table (`n == 0`); returns `None` when the caller
+/// should invoke [`probe_shader_param_miss_cold`].
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn probe_shader_param_hit(
     cache: &ShaderParamCache,
     table: *const u8,
     needle: u32,
+    needle_hash: u32,
+    image_base: usize,
     cur_stamp: &mut u64,
 ) -> Option<bool> {
     unsafe {
@@ -466,43 +604,44 @@ unsafe fn probe_shader_param_hit(
         if n == 0 {
             return Some(false);
         }
-        let off = (table.add(0x0e) as *const u16).read();
-        let base_idx = shader_param_cache_idx(table as usize, needle) * SHADER_PARAM_CACHE_WAYS;
+        let off = read_u16_no_split(table.add(0x0e));
+        let base_idx = shader_param_cache_idx_hashed(table as usize, needle_hash) * SHADER_PARAM_CACHE_WAYS;
         let set_ptr = cache.entries.as_ptr().add(base_idx) as *const u64;
         let want_hi = u64::from(needle) | (u64::from(off) << 32) | ((n as u64) << 48);
-        for way in 0..SHADER_PARAM_CACHE_WAYS {
-            let entry_ptr = set_ptr.add(way * 2);
-            let lo = entry_ptr.read();
-            let hi = entry_ptr.add(1).read();
-            if lo == table as u64 && ((hi ^ want_hi) << 8) == 0 {
-                let slot = (hi >> 56) as u8;
-                if slot != u8::MAX {
-                    // `pairs` is 4-byte aligned (not guaranteed 8-byte aligned when `off % 8 == 4`):
-                    // read aligned `u32` words to eliminate misaligned `u64` loads / 64B line splits
-                    // and skip loading `val` whenever key or low tag bits reject the slot.
-                    let pair_p =
-                        (table.add(usize::from(off)) as *const u32).add(usize::from(slot) * 2);
-                    let packed = pair_p.read();
-                    // `needle` is already 30-bit (`key & 0x3fff_ffff`), so `(packed >> 2) == needle`
-                    // compares directly against the register-resident `needle` instead of spilling
-                    // `needle << 2` onto the stack in `lookup_shader_param_multi_avx2`.
-                    if (packed >> 2) == needle {
-                        return Some((packed & 3) == 0 && pair_p.add(1).read() != u32::MAX);
-                    }
-                } else {
-                    let base = IMAGE_BASE.load(Relaxed);
-                    if base != 0 {
-                        let mut stamp = *cur_stamp;
-                        if stamp == STAMP_UNLOADED {
-                            stamp = u64::from(((base + FRAME_STAMP_RVA) as *const u32).read());
-                            *cur_stamp = stamp;
-                        }
-                        if cache.is_miss_valid(base_idx + way, stamp as u32) {
-                            return Some(false);
-                        }
-                    }
-                }
-                return None;
+        // Both ways occupy one 32B-aligned half cache line; match both tags branchlessly
+        // so Zen 4 avoids mispredicting way-0 vs way-1 vs miss.
+        let lo0 = set_ptr.read();
+        let hi0 = set_ptr.add(1).read();
+        let lo1 = set_ptr.add(2).read();
+        let hi1 = set_ptr.add(3).read();
+        let table_u64 = table as u64;
+        let miss0 = (lo0 ^ table_u64) | ((hi0 ^ want_hi) << 8);
+        let miss1 = (lo1 ^ table_u64) | ((hi1 ^ want_hi) << 8);
+        let hit0 = miss0 == 0;
+        let hit1 = miss1 == 0;
+        if !(hit0 | hit1) {
+            return None;
+        }
+        let hi = core::hint::select_unpredictable(hit0, hi0, hi1);
+        let way = usize::from(!hit0);
+        let slot = (hi >> 56) as u8;
+        if slot != u8::MAX {
+            let pair_p = table.add(usize::from(off)).add(usize::from(slot) * 8);
+            let packed = read_u32_no_split(pair_p);
+            // `needle` is already 30-bit (`key & 0x3fff_ffff`), so `(packed >> 2) == needle`
+            // compares directly against the register-resident `needle`.
+            if (packed >> 2) == needle {
+                let val = read_u32_no_split(pair_p.add(4));
+                return Some(((packed & 3) == 0) & (val != u32::MAX));
+            }
+        } else if image_base != 0 {
+            let mut stamp = *cur_stamp;
+            if stamp == STAMP_UNLOADED {
+                stamp = u64::from(read_u32_no_split((image_base + FRAME_STAMP_RVA) as *const u8));
+                *cur_stamp = stamp;
+            }
+            if cache.is_miss_valid(base_idx + way, stamp as u32) {
+                return Some(false);
             }
         }
         None
@@ -526,50 +665,84 @@ unsafe extern "C" fn lookup_shader_param_multi_avx2(
 ) -> u8 {
     use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 
+    let image_base = IMAGE_BASE.load(Relaxed);
+    let needle_hash = needle.wrapping_mul(0x85eb_ca6b);
     let mut cur_stamp = STAMP_UNLOADED;
     let cache_ptr = SHADER_PARAM_CACHE.with(std::cell::UnsafeCell::get);
+    let mut local_hits = 0u64;
+    let mut local_misses = 0u64;
 
     // SAFETY: `count >= 2` and `array` holds `count` valid parameter tables.
-    // Prefetch only the next pointer slot (`*array.add(next_i)`) instead of triple
-    // pointer-chasing `**array.add(next_i) -> *(obj + 0xc98) -> next_raw + 8` before
-    // checking whether table `i` hits `Some(true)`, eliminating wasted DRAM/dTLB walks.
+    // Issue 2-level non-stalling prefetch: warm `next_obj + 0xc98` (3,224 B past
+    // `next_obj`, missed by the HW stream prefetcher) and `array[i + 2]`'s `obj`
+    // slot while probing `table[i]`.
     unsafe {
         let mut i = 0usize;
-        loop {
-            let cur_obj = **array.add(i);
+        let ret = loop {
+            let cur_entry = read_u64_no_split(array.add(i).cast()) as *const *const u8;
+            let cur_obj = read_u64_no_split(cur_entry.cast()) as *const u8;
+            let cur_raw = read_u64_no_split(cur_obj.add(0xc98)) as *const u8;
             let next_i = i + 1;
             if next_i < count {
-                _mm_prefetch((*array.add(next_i)).cast(), _MM_HINT_T0);
+                let next_entry = read_u64_no_split(array.add(next_i).cast()) as *const *const u8;
+                let next_obj = read_u64_no_split(next_entry.cast()) as *const u8;
+                _mm_prefetch(next_obj.add(0xc98).cast(), _MM_HINT_T0);
+                if next_i + 1 < count {
+                    let next2_entry =
+                        read_u64_no_split(array.add(next_i + 1).cast()) as *const *const u8;
+                    _mm_prefetch(next2_entry.cast(), _MM_HINT_T0);
+                }
             }
-            let cur_raw = (cur_obj.add(0xc98) as *const *const u8).read();
             let table = cur_raw.add(8);
-            match probe_shader_param_hit(&*cache_ptr, table, needle, &mut cur_stamp) {
-                Some(true) => return 1,
-                Some(false) => {}
+            match probe_shader_param_hit(
+                &*cache_ptr,
+                table,
+                needle,
+                needle_hash,
+                image_base,
+                &mut cur_stamp,
+            ) {
+                Some(true) => {
+                    local_hits += 1;
+                    break 1;
+                }
+                Some(false) => {
+                    local_hits += 1;
+                }
                 None => {
+                    local_misses += 1;
                     let mut stamp_slot = cur_stamp;
-                    let found = probe_shader_param_miss_cold(cache_ptr, table, needle, &mut stamp_slot);
+                    let found =
+                        probe_shader_param_miss_cold(cache_ptr, table, needle, &mut stamp_slot);
                     cur_stamp = stamp_slot;
                     if found != 0 {
-                        return 1;
+                        break 1;
                     }
                 }
             }
             i = next_i;
             if i == count {
-                return 0;
+                break 0;
             }
+        };
+        let c = &mut *cache_ptr;
+        c.multi_pending_calls = c.multi_pending_calls.wrapping_add(1);
+        c.multi_pending_hits = c.multi_pending_hits.wrapping_add(local_hits);
+        c.multi_pending_misses = c.multi_pending_misses.wrapping_add(local_misses);
+        if c.multi_pending_calls >= SHADER_PARAM_MULTI_FLUSH_CALLS {
+            flush_shader_param_multi_stats(cache_ptr);
         }
+        ret
     }
 }
 
 /// Replaces `FUN_1401d7580` (inlining `FUN_144f42210` and `FUN_144f42240`).
 ///
 /// Unified 2-way 128-set (256-entry) 16B-aligned per-thread cache (zero 64B line splits,
-/// 4 KiB single-page `entries`, lazy `IMAGE_BASE` / `FRAME_STAMP_RVA` load, 2x `u64` tag
-/// compare, aligned `u32` pair validation) with an outlined `extern "C"` AVX2 miss helper
-/// so the `count == 1` fast path stays a zero-callee-save tail-calling leaf and `count >= 2`
-/// tail-calls the scalar multi-table loop.
+/// 4 KiB single-page `entries`, hoisted `IMAGE_BASE` / lazy `FRAME_STAMP_RVA` load,
+/// branchless 2-way `u64` tag compare, split-safe guest reads) with an outlined
+/// `extern "C"` AVX2 miss helper so the `count == 1` fast path stays a zero-callee-save
+/// tail-calling leaf and `count >= 2` tail-calls the scalar multi-table loop.
 /// # Safety
 /// Caller must guarantee the CPU supports AVX2 (required by the outlined
 /// [`probe_shader_param_miss_cold`] and [`lookup_shader_param_multi_avx2`] callees)
@@ -585,10 +758,20 @@ unsafe fn lookup_shader_param_avx512(
     unsafe {
         if count == 1 {
             let cache_ptr = SHADER_PARAM_CACHE.with(std::cell::UnsafeCell::get);
-            let obj = *(*array);
-            let table = (obj.add(0xc98) as *const *const u8).read().add(8);
+            let obj = read_u64_no_split((read_u64_no_split(array.cast()) as *const u8).cast())
+                as *const u8;
+            let table = (read_u64_no_split(obj.add(0xc98)) as *const u8).add(8);
+            let image_base = IMAGE_BASE.load(Relaxed);
+            let needle_hash = needle.wrapping_mul(0x85eb_ca6b);
             let mut cur_stamp = STAMP_UNLOADED;
-            if let Some(found) = probe_shader_param_hit(&*cache_ptr, table, needle, &mut cur_stamp) {
+            if let Some(found) = probe_shader_param_hit(
+                &*cache_ptr,
+                table,
+                needle,
+                needle_hash,
+                image_base,
+                &mut cur_stamp,
+            ) {
                 return u8::from(found);
             }
             return probe_shader_param_miss_cold(cache_ptr, table, needle, std::ptr::null_mut());
@@ -1099,6 +1282,11 @@ unsafe fn lookup_entity_fade_params_core(
     }
     unsafe {
         let entry = tbl.add((idx as usize) * 24);
+        // 24-byte `entry` records straddle a 64B cache-line boundary 37.5% of the time
+        // between `+0x00` and `+0x14` (`flags`): prefetch `+0x00` before reading `+0x14`
+        // so both cache lines fetch in parallel instead of serially.
+        #[cfg(target_arch = "x86_64")]
+        std::arch::x86_64::_mm_prefetch(entry.cast(), std::arch::x86_64::_MM_HINT_T0);
         let flags = entry.add(0x14).read();
         if (flags & 1) == 0 {
             return ([0; 6], true);
@@ -1194,8 +1382,11 @@ unsafe fn lookup_entity_fade_params_write_from(
         let base2 = *base2_slot;
         let entry = tbl.add((idx as usize) * 24);
         // 24-byte `entry` records straddle a 64B cache-line boundary 37.5% of the time
-        // between `+0x00` (`r14`/`edi`/`sub_idx`) and `+0x14` (`flags`): check `flags`
-        // first so disabled records skip line-0 loads (and never dereference `base2`).
+        // between `+0x00` (`r14`/`edi`/`sub_idx`) and `+0x14` (`flags`): prefetch `+0x00`
+        // before reading `+0x14` so both cache lines fetch in parallel while disabled
+        // records still skip line-0 scalar loads and never dereference `base2`.
+        #[cfg(target_arch = "x86_64")]
+        std::arch::x86_64::_mm_prefetch(entry.cast(), std::arch::x86_64::_MM_HINT_T0);
         let flags = entry.add(0x14).read();
         if (flags & 1) == 0 {
             out_a.write(0);
@@ -2074,6 +2265,357 @@ mod tests {
         assert_eq!(run(1 | 2 | 4, 0, 1), ([101, 101, 505, 0, 303, 404], true)); // flag2
         assert_eq!(run(1 | 8, 0, 1), ([0x3f80_0000, 0x3f80_0000, 505, 707, 303, 404], true)); // flag8
         assert_eq!(run(1, 0, 1), ([101, 202, 505, 707, 303, 404], true)); // default
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn probe_shader_param_hit_branchless_two_way_cases() {
+        let make_table = |n: u8, off: u16, entries: &[(u32, u32, u32)]| -> Vec<u8> {
+            let mut raw = vec![0u8; usize::from(off) + entries.len() * 8 + 16];
+            raw[3] = n;
+            raw[0x0e..0x10].copy_from_slice(&off.to_le_bytes());
+            for (slot, &(key, flags, val)) in entries.iter().enumerate() {
+                let p = usize::from(off) + slot * 8;
+                raw[p..p + 4].copy_from_slice(&((key << 2) | flags).to_le_bytes());
+                raw[p + 4..p + 8].copy_from_slice(&val.to_le_bytes());
+            }
+            raw
+        };
+
+        let t0 = make_table(3, 0x10, &[(0x11, 0, 42), (0x22, 1, 9), (0x33, 0, u32::MAX)]);
+        let t1 = make_table(2, 0x10, &[(0x44, 0, 77), (0x55, 0, 88)]);
+        let t0_ptr = t0.as_ptr() as usize;
+        let t1_ptr = t1.as_ptr() as usize;
+
+        // Compute a synthetic base pointer so `fake_base + FRAME_STAMP_RVA` points at `stamp_word`
+        // without allocating ~177 MiB or touching global `IMAGE_BASE` across parallel tests.
+        let stamp_word = 0x1234u32;
+        let fake_base = (&raw const stamp_word as usize).wrapping_sub(FRAME_STAMP_RVA);
+
+        let needle0 = 0x11u32;
+        let hash0 = needle0.wrapping_mul(0x85eb_ca6b);
+        let real_set = shader_param_cache_idx_hashed(t0_ptr, hash0);
+        let real_base = real_set * SHADER_PARAM_CACHE_WAYS;
+
+        let mut cache = ShaderParamCache::EMPTY;
+        // Way 0 positive hit (`slot = 0`, `flags = 0`, valid `val`).
+        cache.entries[real_base] = ShaderParamCacheEntry {
+            table: t0_ptr,
+            needle: needle0,
+            off: 0x10,
+            n: 3,
+            slot: 0,
+        };
+        // Way 1 holds a colliding/different entry in the same set.
+        cache.entries[real_base + 1] = ShaderParamCacheEntry {
+            table: t1_ptr,
+            needle: needle0,
+            off: 0x10,
+            n: 2,
+            slot: 1,
+        };
+        let mut stamp = STAMP_UNLOADED;
+        assert_eq!(
+            unsafe { probe_shader_param_hit(&cache, t0.as_ptr(), needle0, hash0, fake_base, &mut stamp) },
+            Some(true)
+        );
+        // Way 1 hit with matching set index (put `t1` with key `0x44` into way 1, dummy in way 0).
+        let needle_t1 = 0x44u32;
+        let hash_t1 = needle_t1.wrapping_mul(0x85eb_ca6b);
+        let set_t1 = shader_param_cache_idx_hashed(t1_ptr, hash_t1);
+        let base_t1 = set_t1 * SHADER_PARAM_CACHE_WAYS;
+        cache.entries[base_t1] = ShaderParamCacheEntry {
+            table: 0xdead_0000,
+            needle: 0x99,
+            off: 0x10,
+            n: 1,
+            slot: 0,
+        };
+        cache.entries[base_t1 + 1] = ShaderParamCacheEntry {
+            table: t1_ptr,
+            needle: needle_t1,
+            off: 0x10,
+            n: 2,
+            slot: 0,
+        };
+        assert_eq!(
+            unsafe { probe_shader_param_hit(&cache, t1.as_ptr(), needle_t1, hash_t1, fake_base, &mut stamp) },
+            Some(true)
+        );
+        // Tag mismatch (different `n` or `off`) -> miss (`None`).
+        cache.entries[base_t1 + 1].n = 3;
+        assert_eq!(
+            unsafe { probe_shader_param_hit(&cache, t1.as_ptr(), needle_t1, hash_t1, fake_base, &mut stamp) },
+            None
+        );
+        cache.entries[base_t1 + 1].n = 2;
+        cache.entries[base_t1 + 1].off = 0x14;
+        assert_eq!(
+            unsafe { probe_shader_param_hit(&cache, t1.as_ptr(), needle_t1, hash_t1, fake_base, &mut stamp) },
+            None
+        );
+        // Both ways occupied by other keys -> miss (`None`).
+        assert_eq!(
+            unsafe { probe_shader_param_hit(&cache, t1.as_ptr(), 0x55, 0x55u32.wrapping_mul(0x85eb_ca6b), fake_base, &mut stamp) },
+            None
+        );
+        // Valid cached miss in way 1, then stale stamp eviction.
+        let miss_needle = 0x77u32;
+        let miss_hash = miss_needle.wrapping_mul(0x85eb_ca6b);
+        let miss_base = shader_param_cache_idx_hashed(t0_ptr, miss_hash) * SHADER_PARAM_CACHE_WAYS;
+        cache.entries[miss_base] = ShaderParamCacheEntry {
+            table: 0xbeef_0000,
+            needle: 0x1,
+            off: 0x10,
+            n: 1,
+            slot: 0,
+        };
+        cache.entries[miss_base + 1] = ShaderParamCacheEntry {
+            table: t0_ptr,
+            needle: miss_needle,
+            off: 0x10,
+            n: 3,
+            slot: u8::MAX,
+        };
+        cache.mark_miss(miss_base + 1, stamp_word);
+        let mut stamp_mut = STAMP_UNLOADED;
+        assert_eq!(
+            unsafe { probe_shader_param_hit(&cache, t0.as_ptr(), miss_needle, miss_hash, fake_base, &mut stamp_mut) },
+            Some(false)
+        );
+        assert_eq!(stamp_mut, u64::from(stamp_word));
+        // Stale frame stamp forces cache miss (`None`) so caller rescans.
+        let mut stale_stamp = u64::from(stamp_word + 1);
+        assert_eq!(
+            unsafe { probe_shader_param_hit(&cache, t0.as_ptr(), miss_needle, miss_hash, fake_base, &mut stale_stamp) },
+            None
+        );
+        // Non-zero low flags or sentinel value in cached positive slot return `Some(false)`.
+        let flag_needle = 0x22u32;
+        let flag_hash = flag_needle.wrapping_mul(0x85eb_ca6b);
+        let flag_base = shader_param_cache_idx_hashed(t0_ptr, flag_hash) * SHADER_PARAM_CACHE_WAYS;
+        cache.entries[flag_base] = ShaderParamCacheEntry {
+            table: t0_ptr,
+            needle: flag_needle,
+            off: 0x10,
+            n: 3,
+            slot: 1,
+        };
+        assert_eq!(
+            unsafe { probe_shader_param_hit(&cache, t0.as_ptr(), flag_needle, flag_hash, fake_base, &mut stamp_mut) },
+            Some(false)
+        );
+        let sentinel_needle = 0x33u32;
+        let sentinel_hash = sentinel_needle.wrapping_mul(0x85eb_ca6b);
+        let sentinel_base =
+            shader_param_cache_idx_hashed(t0_ptr, sentinel_hash) * SHADER_PARAM_CACHE_WAYS;
+        cache.entries[sentinel_base] = ShaderParamCacheEntry {
+            table: t0_ptr,
+            needle: sentinel_needle,
+            off: 0x10,
+            n: 3,
+            slot: 2,
+        };
+        assert_eq!(
+            unsafe {
+                probe_shader_param_hit(
+                    &cache,
+                    t0.as_ptr(),
+                    sentinel_needle,
+                    sentinel_hash,
+                    fake_base,
+                    &mut stamp_mut,
+                )
+            },
+            Some(false)
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn lookup_shader_param_multi_avx2_counts_and_unaligned_addresses() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        #[repr(align(64))]
+        struct AlignedBuf([u8; 4096]);
+
+        // Test aligned tables across count = 0, 1, 2, 4, 8 plus mixed hits/misses & Stage 0 stats.
+        let mut raw_tables: Vec<Box<AlignedBuf>> = Vec::new();
+        let mut objs: Vec<Vec<u8>> = Vec::new();
+        for t_idx in 0usize..8 {
+            let mut raw = Box::new(AlignedBuf([0u8; 4096]));
+            let n = if t_idx == 0 { 0 } else { 4 };
+            // Place `table` at `cur_raw + 8`, with `off = 0x10` (aligned) or odd/split below.
+            let t = 8usize;
+            raw.0[t + 3] = n as u8;
+            raw.0[t + 0x0e..t + 0x10].copy_from_slice(&0x10u16.to_le_bytes());
+            for j in 0..n {
+                let p = t + 0x10 + j * 8;
+                let key = (t_idx as u32) * 100 + j as u32;
+                let (flags, val) = if j == 2 { (1u32, 55u32) } else { (0u32, 1000 + j as u32) };
+                raw.0[p..p + 4].copy_from_slice(&((key << 2) | flags).to_le_bytes());
+                raw.0[p + 4..p + 8].copy_from_slice(&val.to_le_bytes());
+            }
+            let mut obj = vec![0u8; 0xca8];
+            let raw_ptr = raw.0.as_ptr() as usize;
+            obj[0xc98..0xca0].copy_from_slice(&raw_ptr.to_le_bytes());
+            raw_tables.push(raw);
+            objs.push(obj);
+        }
+        let obj_ptrs: Vec<*const u8> = objs.iter().map(|o| o.as_ptr()).collect();
+        let entry_ptrs: Vec<*const *const u8> =
+            obj_ptrs.iter().map(|p| p as *const *const u8).collect();
+
+        // `count = 0` via public AVX2 detour entry.
+        assert_eq!(
+            unsafe { recomp_lookup_shader_param_avx512(entry_ptrs.as_ptr(), 0, 100) },
+            0
+        );
+
+        let before = SHADER_PARAM_CACHE.with(|c| {
+            let s = unsafe { &*c.get() };
+            (s.multi_pending_calls, s.multi_pending_hits, s.multi_pending_misses)
+        });
+        for count in [1u16, 2, 4, 8] {
+            for probe in [100u32, 102, 301, 703, 999] {
+                let expected =
+                    unsafe { lookup_shader_param_scalar(entry_ptrs.as_ptr(), usize::from(count), probe) };
+                let got1 =
+                    unsafe { recomp_lookup_shader_param_avx512(entry_ptrs.as_ptr(), count, probe) };
+                let got2 =
+                    unsafe { recomp_lookup_shader_param_avx512(entry_ptrs.as_ptr(), count, probe) };
+                assert_eq!(got1, expected, "count={count} probe={probe} pass1");
+                assert_eq!(got2, expected, "count={count} probe={probe} pass2");
+            }
+        }
+        let after = SHADER_PARAM_CACHE.with(|c| {
+            let s = unsafe { &*c.get() };
+            (s.multi_pending_calls, s.multi_pending_hits, s.multi_pending_misses)
+        });
+        assert!(after.0 > before.0, "multi_calls must advance: {before:?} -> {after:?}");
+        assert!(after.1 > before.1, "hits must advance on repeated probes: {before:?} -> {after:?}");
+        assert!(after.2 > before.2, "misses must advance on cold probes: {before:?} -> {after:?}");
+
+        // Explicitly place `cur_raw`, `table + 0x0e` (`u16` @ 63), `pair_p` (`u32` @ 61..63),
+        // and `obj + 0xc98` (`u64` @ 57..63) across 64-byte cache-line boundaries.
+        // Note: `0xc98 % 64 == 24`, so `obj_start in 33..40` puts `obj + 0xc98` at `57..63`;
+        // `table = raw_off + 8`, so `raw_off == 41` puts `table + 0x0e` at `63`.
+        for (idx, align_shift) in [33usize, 36, 39, 41, 55, 57, 60, 62, 63].into_iter().enumerate() {
+            let mut raw = Box::new(AlignedBuf([0u8; 4096]));
+            let raw_off = align_shift;
+            let t = raw_off + 8;
+            let target_mod = [61usize, 62, 63, 61, 62, 63, 60, 62, 63][idx];
+            let pair_off = ((128 - (t & 63)) + target_mod) as u16;
+            assert_eq!((t + usize::from(pair_off)) & 63, target_mod);
+            if align_shift == 41 {
+                assert_eq!((t + 0x0e) & 63, 63);
+            }
+            if align_shift == 33 || align_shift == 36 || align_shift == 39 {
+                assert!(((align_shift + 0xc98) & 63) > 56);
+            }
+            raw.0[t + 3] = 2;
+            raw.0[t + 0x0e..t + 0x10].copy_from_slice(&pair_off.to_le_bytes());
+            let p0 = t + usize::from(pair_off);
+            raw.0[p0..p0 + 4].copy_from_slice(&((0xabcdu32 << 2)).to_le_bytes());
+            raw.0[p0 + 4..p0 + 8].copy_from_slice(&777u32.to_le_bytes());
+            let p1 = p0 + 8;
+            raw.0[p1..p1 + 4].copy_from_slice(&((0x1234u32 << 2) | 1).to_le_bytes());
+            raw.0[p1 + 4..p1 + 8].copy_from_slice(&888u32.to_le_bytes());
+
+            let mut obj_buf = Box::new(AlignedBuf([0u8; 4096]));
+            let obj_start = align_shift;
+            let raw_ptr = unsafe { raw.0.as_ptr().add(raw_off) } as usize;
+            obj_buf.0[obj_start + 0xc98..obj_start + 0xca0]
+                .copy_from_slice(&raw_ptr.to_le_bytes());
+            let obj_ptr = unsafe { obj_buf.0.as_ptr().add(obj_start) };
+            let entry_arr = [obj_ptr, obj_ptr];
+            let entries = [entry_arr.as_ptr(), unsafe { entry_arr.as_ptr().add(1) }];
+
+            for probe in [0xabcdu32, 0x1234, 0x5555] {
+                let want = u8::from(probe == 0xabcd);
+                let got1 = unsafe { lookup_shader_param_multi_avx2(entries.as_ptr(), 2, probe) };
+                let got2 = unsafe { lookup_shader_param_multi_avx2(entries.as_ptr(), 2, probe) };
+                assert_eq!(got1, want, "align_shift={align_shift} probe={probe:#x} pass1");
+                assert_eq!(got2, want, "align_shift={align_shift} probe={probe:#x} pass2");
+            }
+        }
+    }
+
+    #[test]
+    fn entity_fade_params_split_cacheline_24b_entry() {
+        #[repr(align(64))]
+        struct AlignedLine([u8; 256]);
+
+        let mut arr16 = [0u32; 8];
+        arr16[1] = 11;
+        arr16[2] = 22;
+        let mut rec32 = [0u32; 8];
+        rec32[1] = 101;
+        rec32[2] = 202;
+        rec32[3] = 303;
+        rec32[4] = 404;
+        rec32[5] = 505;
+        rec32[7] = 707;
+        let mut node = [0usize; 8];
+        node[1] = arr16.as_ptr() as usize;
+        node[3] = rec32.as_ptr() as usize;
+        let mut base2 = [0usize; 4];
+        base2[1] = node.as_ptr() as usize;
+        let base2_ptr = base2.as_ptr().cast::<u8>();
+
+        // Test every 4-byte starting offset (incl. 44, 48, 52, 56, 60 where the 24B entry
+        // straddles the 64B cache-line boundary between `+0x00` and `+0x14`).
+        let mut tbl_buf = Box::new(AlignedLine([0u8; 256]));
+        for start in (0usize..64).step_by(4) {
+            for (flags, want, want_f) in [
+                (0u8, [0u32; 6], true),
+                (1 | 2, [11, 11, 0, 0, 22, 22], true),
+                (1 | 2 | 4, [101, 101, 505, 0, 303, 404], true),
+                (1 | 8, [0x3f80_0000, 0x3f80_0000, 505, 707, 303, 404], true),
+                (1, [101, 202, 505, 707, 303, 404], true),
+            ] {
+                tbl_buf.0.fill(0);
+                // Put active entry at index 2 (`start + 48`, straddling 64B line boundary).
+                let e = start + 48;
+                tbl_buf.0[e + 0x14] = flags;
+                let mut out = [0xdead_beefu32; 6];
+                let tbl_ptr = unsafe { tbl_buf.0.as_ptr().add(start) };
+                unsafe {
+                    lookup_entity_fade_params_write_from(
+                        2,
+                        3,
+                        tbl_ptr,
+                        &base2_ptr,
+                        &mut out[0],
+                        &mut out[1],
+                        &mut out[2],
+                        &mut out[3],
+                        &mut out[4],
+                        &mut out[5],
+                    );
+                }
+                assert_eq!(&out[..5], &want[..5], "start={start} flags={flags:#x}");
+                assert_eq!(out[5], if want_f { want[5] } else { 0xdead_beef });
+                // Verify `count <= idx` leaves `out_f` untouched on split boundary.
+                let mut oob = [0xdead_beefu32; 6];
+                unsafe {
+                    lookup_entity_fade_params_write_from(
+                        2,
+                        2,
+                        tbl_ptr,
+                        &base2_ptr,
+                        &mut oob[0],
+                        &mut oob[1],
+                        &mut oob[2],
+                        &mut oob[3],
+                        &mut oob[4],
+                        &mut oob[5],
+                    );
+                }
+                assert_eq!(oob, [0x3f80_0000, 0x3f80_0000, 0, 0, 0, 0xdead_beef]);
+            }
+        }
     }
 
     #[test]
