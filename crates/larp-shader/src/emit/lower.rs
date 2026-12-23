@@ -43,18 +43,35 @@ mod reflections;
 /// Intel Windows dead old-lane-select elision (`51-larp-battlemage b330528`, WD-6).
 #[path = "lower/keep_old.rs"]
 mod keep_old;
+/// Preserve valid probe reflection history under RR (`09-darner 1ceb03e0 #1088`, `W15D-2`).
+#[path = "lower/reflection_color.rs"]
+mod reflection_color;
 use super::meshexact::MeshExact;
 
 type Why = &'static str;
 
-/// Console dimension 5 can also name a cube array (`67-moist-larp` `9dcc486e`, `W14D-6`).
-/// Only the 6 distant-light profile `image_sample_lz` sites switch to DXIL cube array (9).
-fn array_kind(op: &str, byte: usize) -> u32 {
-    if op == "image_sample_lz" && super::by_hash::current_lowering().lamp_profile == Some(byte) {
+/// Pure helper for [`array_kind`]: switches `image_sample_lz` at a listed `lamp_profile`
+/// (`67-moist-larp` `9dcc486e`, `W14D-6`) or `cube_array_sample` (`03-gimzzy` `1045105`,
+/// `W16D-3`) site from DXIL 2D array (7) to cube array (9).
+fn array_kind_for(
+    op: &str,
+    byte: usize,
+    lamp_profile: Option<usize>,
+    cube_array_sample: Option<usize>,
+) -> u32 {
+    if op == "image_sample_lz" && (lamp_profile == Some(byte) || cube_array_sample == Some(byte)) {
         9
     } else {
         7
     }
+}
+
+/// Console dimension 5 can also name a cube array (`67-moist-larp` `9dcc486e`, `W14D-6`,
+/// `03-gimzzy` `1045105`, `W16D-3`).
+fn array_kind(op: &str, byte: usize) -> u32 {
+    let lowering = super::by_hash::current_lowering();
+    let cube_array_sample: Option<usize> = None; // WAVE-D-INTEGRATE: lowering.cube_array_sample
+    array_kind_for(op, byte, lowering.lamp_profile, cube_array_sample)
 }
 
 /// A singleton pixel helper lane can supply its own value for an idempotent reduction
@@ -3175,6 +3192,10 @@ pub(super) struct Lower<'a> {
     rules: super::by_hash::Rules,
     /// Opt-in `LARP_REFLECTION_QUALITY` transform for this program (`lower/reflections.rs`).
     reflections: Option<super::by_hash::Reflections>,
+    /// Preserve valid probe reflection history on `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`
+    /// (`09-darner` `1ceb03e0` `#1088`, `W15D-2`).
+    probe_history: bool,
+    probe_taps: Option<reflection_color::ProbeTaps>,
     /// `by_hash::SUBMERGED_VOLUME_COLUMNS` (`LARP_SUBMERGED_VOLUME_COLUMNS=1`): partition 3D
     /// volume stores across dispatch-group-owned XY columns.
     submerged_volume_columns: bool,
@@ -7997,6 +8018,43 @@ pub fn host_amd_windows() -> bool {
     host_amd_windows_for(host_amd(), super::on_wine())
 }
 
+/// Widening a divergent scalar-descriptor join can crash `amdxc64.dll` or hang RDNA
+/// devices (`VODKA #2848`, `12-funk-larp` `52e262d` `#14`, `W15D-1`). Keep the per-lane
+/// fallback on Windows AMD while preserving Wine/Proton `RADV`/`vkd3d-proton` widening
+/// (`W9D-3c` / `replay.rs`).
+fn widen_joins_on_host() -> bool {
+    #[cfg(test)]
+    if let Some(amd_win) = TEST_HOST_AMD_WINDOWS.get() {
+        return !amd_win;
+    }
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return !amd;
+    }
+    !host_amd_windows()
+}
+
+/// Number of times lowering refused a shader reading a sampler's descriptor as data
+/// (`W15D-4` Stage 0 measurement gate; no companion `space 2` SRV is allocated).
+static SAMPLER_AS_DATA_REFUSALS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Returns how many times lowering hit `"a sampler's descriptor read as data"`.
+pub fn sampler_as_data_refusals() -> u64 {
+    SAMPLER_AS_DATA_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn record_sampler_as_data_refusal(offset: usize) -> u64 {
+    let prev = SAMPLER_AS_DATA_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if prev == 0 {
+        eprintln!(
+            "[w15d4] first refusal: a sampler's descriptor read as data (hash={:016x}, offset=0x{offset:x})",
+            super::by_hash::current_hash()
+        );
+    }
+    prev + 1
+}
+
 /// Whether the host GPU needs RDNA 2-specific descriptor-heap workarounds on native Windows
 /// (`37-legend d2447ea`, `W8D-4`).
 pub fn set_host_rdna2(rdna2: bool) {
@@ -10405,6 +10463,11 @@ impl<'a> Lower<'a> {
             abort: None,
             rules: super::by_hash::current(),
             reflections: super::by_hash::current_lowering().reflections,
+            probe_history: reflection_color::probe_history_for(
+                x.native.stage,
+                super::by_hash::current_hash(),
+            ),
+            probe_taps: None,
             submerged_volume_columns: super::by_hash::current_lowering().submerged_volume_columns,
             submerged_pixel_uv: None,
             meets: Vec::new(),
@@ -19056,6 +19119,7 @@ impl<'a> Lower<'a> {
             let sampler = self.readers.sampler_loads.contains(&site);
             if sampler {
                 self.stale.extend(inst.writes.iter().map(|w| w.1));
+                record_sampler_as_data_refusal(inst.machine.offset);
                 return Err("a sampler's descriptor read as data");
             }
             // A buffer view the code only takes the address of, to walk
@@ -19902,7 +19966,7 @@ impl<'a> Lower<'a> {
         let wave = if self.x.native.wave64 { 64 } else { 32 };
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
             && !(self.x.native.wave64 && host_uses_wave32())
-            && !host_amd_windows()
+            && widen_joins_on_host()
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
             && self.whole_blocks().is_some();
@@ -21797,7 +21861,10 @@ impl<'a> Lower<'a> {
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
                     "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
                     "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
-                    "v_mul_legacy_f32" => self.legacy_mul(inst, a, bb),
+                    "v_mul_legacy_f32" => {
+                        let bb = self.probe_multiplier(inst.machine.offset, bb);
+                        self.legacy_mul(inst, a, bb)
+                    }
                     _ => {
                         let max = name == "v_max_f32";
                         // With a normal constant the operands cannot both be zero.
@@ -22013,7 +22080,10 @@ impl<'a> Lower<'a> {
                 let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
                 let acc = self.float_of(acc)?;
                 let r = match name {
-                    "v_fmac_f32" => self.fused(a, bb, acc),
+                    "v_fmac_f32" => {
+                        let bb = self.probe_multiplier(inst.machine.offset, bb);
+                        self.fused(a, bb, acc)
+                    }
                     // Keep `v_mac_f32` / `v_mac_legacy_f32` unfused (`fmul` + `fadd`),
                     // matching RDNA2 hardware semantics. Turning unfused MAC into DXIL
                     // `FMad` breaks 1-ULP `SV_Position` invariance between depth prepass
@@ -25354,17 +25424,11 @@ impl<'a> Lower<'a> {
                     *slot = to_float(l, x);
                 }
                 if cube {
-                    // Console encodes profile * 8 + face in z; DXIL takes profile in w.
-                    let mut face = l.s.m.cast(l.cur, Cast::FpToUi, cs[2], l.s.t.i32);
-                    if kind == 9 {
-                        let shift = l.s.m.i32(3);
-                        let layer = l.s.m.bin(l.cur, Bin::LShr, face, shift);
-                        cs[3] = l.s.m.cast(l.cur, Cast::UiToFp, layer, l.s.t.f32);
-                        let mask = l.s.m.i32(7);
-                        face = l.s.m.bin(l.cur, Bin::And, face, mask);
-                    }
-                    let dir = l.cube_direction(cs[0], cs[1], face);
+                    let (dir, slice) = l.cube_direction(cs[0], cs[1], cs[2], kind == 9);
                     cs[..3].copy_from_slice(&dir);
+                    if let Some(slice) = slice {
+                        cs[3] = slice;
+                    }
                 }
                 if let Some(sh_size) = unorm_size_h {
                     // Texel coordinates: divided by the size of level 0.
@@ -25465,7 +25529,7 @@ impl<'a> Lower<'a> {
             if op == 62
                 && super::by_hash::current_lowering().rounded_point_samples
                 && !*unorm
-                && kind != 5
+                && !cube
                 && let Source::Constant(w) = ss
                 && let [w0, w1, w2, w3, ..] = w[..]
                 && point_rounds(w0, w2)
@@ -25855,6 +25919,9 @@ impl<'a> Lower<'a> {
                     let mut rs = Vec::new();
                     for &sh in &shs {
                         args[1] = sh;
+                        if self.probe_history && inst.machine.offset == 0x1508 && opcode == 73 {
+                            self.probe_taps = Some(self.probe_taps(b, &args)?);
+                        }
                         rs.push(self.s.op(c, op_name, Attr::ReadOnly, self.s.t.res_ret, opcode, &args));
                     }
                     rs
@@ -26397,9 +26464,9 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 Ã— the slice).
-    fn cube_direction(&mut self, s: V, t: V, f: V) -> [V; 3] {
+    /// With `array` the view is a cube array, whose third coordinate is the face plus 8 times
+    /// the slice: returns the slice too, as the host's sampler takes it (`03-gimzzy` `1045105`).
+    fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -26413,13 +26480,21 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Sub, z, v),
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
+        let mut f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut slice = None;
+        if array {
+            let (three, seven) = (self.s.m.i32(3), self.s.m.i32(7));
+            let n = self.s.m.bin(c, Bin::LShr, f, three);
+            slice = Some(self.s.m.cast(c, Cast::UiToFp, n, self.s.t.f32));
+            f = self.s.m.bin(c, Bin::And, f, seven);
+        }
         // Per face +x, -x, +y, -y, +z, -z.
         let table = [
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
         ];
-        table.map(|row| {
+        let dir = table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
@@ -26427,7 +26502,8 @@ impl<'a> Lower<'a> {
                 r = self.s.m.select(c, is, x, r);
             }
             r
-        })
+        });
+        (dir, slice)
     }
 
     /// A buffer atomic `op` (an `atomicBinOp` operation, or `u32::MAX` for
@@ -31267,6 +31343,28 @@ mod w9d_phase1_tests {
         assert_ne!(amd64_dxil, other64_dxil);
     }
 
+    #[test]
+    fn w15d1_widen_joins_on_host_and_amd_per_lane_guard() {
+        use super::{TEST_HOST_AMD, widen_joins_on_host};
+        let prev_win = TEST_HOST_AMD_WINDOWS.replace(None);
+        let prev_amd = TEST_HOST_AMD.replace(Some(true));
+        assert!(!widen_joins_on_host(), "TEST_HOST_AMD=true must not widen joins");
+        TEST_HOST_AMD.set(Some(false));
+        assert!(widen_joins_on_host(), "TEST_HOST_AMD=false must allow widening");
+        TEST_HOST_AMD_WINDOWS.set(Some(true));
+        assert!(
+            !widen_joins_on_host(),
+            "TEST_HOST_AMD_WINDOWS=true overrides widen_joins_on_host"
+        );
+        TEST_HOST_AMD_WINDOWS.set(Some(false));
+        assert!(
+            widen_joins_on_host(),
+            "TEST_HOST_AMD_WINDOWS=false preserves Wine/Proton RADV behavior"
+        );
+        TEST_HOST_AMD.set(prev_amd);
+        TEST_HOST_AMD_WINDOWS.set(prev_win);
+    }
+
     /// W9D-4 (`12-funk-larp` `d996b820` + `11-larp-rtx` `74936197`): pixel helper lane
     /// takes its own operand in a wave-minimum waterfall loop (matching `4af5fbd951bb410a`).
     fn waterfall_min() -> Vec<u32> {
@@ -32678,5 +32776,26 @@ mod peg_wave1_tests {
         assert!(!user_zero_for_mode(true, HwStage::Cs, UserZeroMode::AllGfx));
         assert!(!user_zero_for_mode(true, HwStage::Ms, UserZeroMode::Off));
         assert!(!user_zero_for_mode(false, HwStage::Ps, UserZeroMode::AllGfx));
+    }
+
+    #[test]
+    fn w16d3_cube_array_kind_for_handles_cube_array_sample_and_lamp_profile() {
+        use super::array_kind_for;
+        assert_eq!(array_kind_for("image_sample_lz", 0x64, None, None), 7);
+        assert_eq!(array_kind_for("image_sample_lz", 0x64, None, Some(0x60)), 7);
+        assert_eq!(array_kind_for("image_sample_lz", 0x64, None, Some(0x64)), 9);
+        assert_eq!(array_kind_for("image_load", 0x64, None, Some(0x64)), 7);
+        assert_eq!(array_kind_for("image_sample_lz", 0x1600, Some(0x1600), None), 9);
+        assert_eq!(array_kind_for("image_sample_lz", 0x64, Some(0x1600), Some(0x64)), 9);
+    }
+
+    #[test]
+    fn w15d4_sampler_as_data_refusal_counter_increments() {
+        use super::{record_sampler_as_data_refusal, sampler_as_data_refusals};
+        let before = sampler_as_data_refusals();
+        let after_call = record_sampler_as_data_refusal(0x42);
+        let after = sampler_as_data_refusals();
+        assert!(after_call > before);
+        assert!(after >= after_call);
     }
 }
