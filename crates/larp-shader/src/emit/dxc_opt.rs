@@ -1,9 +1,14 @@
 //! Optional `IDxcOptimizer` (`dxcompiler.dll`) LLVM pass pipeline over emitted
-//! DXIL bitcode (`LARP_DXC_OPT`, default ON when `dxcompiler.dll` is present).
+//! DXIL bitcode (`LARP_DXC_OPT`).
 //!
-//! Runs DXC's native LLVM 3.7 optimization passes (SROA, EarlyCSE, InstCombine,
-//! SimplifyCFG, GVN, LICM, ADCE, DCE) on the LLVM bitcode emitted by
-//! `Module::write()`, before wrapping in the DXBC container.
+//! As of `V7-D2b` (Wave D1: `671/671`, `0` fallback), default-ON
+//! `LARP_RUST_FINALIZE=1` + `LARP_RUST_DXC_OPT=1` finalize shaders in pure Rust
+//! (`opt::rust_dxil_finalize()`) and bypass `dxcompiler.dll` completely.
+//! The `LARP_RUST_FINALIZE=0` kill-switch remains intact for burn-in soak,
+//! falling back to `DxcOptMode::RustPreRematEmit` via `IDxcOptimizer`.
+//!
+//! When invoked, runs DXC's native LLVM 3.7 optimization passes on the LLVM
+//! bitcode emitted by `Module::write()`, before wrapping in the DXBC container.
 //!
 //! Fail-closed: if `dxcompiler.dll` is absent, fails to load, rejects any
 //! module, or produces output without valid LLVM bitcode magic (`BC\xC0\xDE`),
@@ -937,17 +942,9 @@ thread_local! {
     static TLS_OPT: RefCell<Option<Option<Optimizer>>> = const { RefCell::new(None) };
 }
 
-/// Runs `IDxcOptimizer` over raw LLVM 3.7 DXIL `bitcode` when `LARP_DXC_OPT` is on
-/// and `dxcompiler.dll` is available. Returns `Some((optimized_bitcode, reflected_sfi0))`
-/// on success, or `None` when disabled/unavailable/failed (fail-closed fallback).
-#[allow(dead_code)]
-pub(crate) fn optimize_with_sfi0(bitcode: &[u8], dxil_header: &[u8; 24]) -> Option<(Vec<u8>, Option<u64>)> {
-    optimize_with_sfi0_mode(bitcode, dxil_header, DxcOptMode::Standard)
-}
-
 /// Mode-scoped `IDxcOptimizer` pass runner (Wave E.1): uses `PostRemat` (no `-early-cse`)
 /// after `sink_and_rematerialize()`, `LowPressure` (`+ -bdce`) on low-pressure non-RT
-/// shaders, or `Standard` otherwise.
+/// shaders, `RustPreRematEmit` when `LARP_RUST_FINALIZE=0`, or `Standard` otherwise.
 pub(crate) fn optimize_with_sfi0_mode(
     bitcode: &[u8],
     dxil_header: &[u8; 24],

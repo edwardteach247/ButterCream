@@ -217,7 +217,21 @@ const REPLACE_OVERLAP_PINS: &[u64] = &[
 ];
 
 static RETIRED_PINS_HIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PROFILES_AUTO_BUDGET_APPLIED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static PROFILES_AUTO_BUDGET_APPLIED_LOGGED: std::sync::Once = std::sync::Once::new();
+static CFG_ANALYSIS_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CFG_ANALYSIS_REBUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RETIRED_PINS_LOGGED: std::sync::Once = std::sync::Once::new();
+
+#[cfg(test)]
+pub(super) fn opt_stage0_stats() -> (u64, u64, u64) {
+    (
+        PROFILES_AUTO_BUDGET_APPLIED.load(std::sync::atomic::Ordering::Relaxed),
+        CFG_ANALYSIS_REUSED.load(std::sync::atomic::Ordering::Relaxed),
+        CFG_ANALYSIS_REBUILT.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
 
 pub(crate) fn retire_profile_pins_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -898,6 +912,7 @@ enum UsageCall {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
+#[derive(Clone)]
 pub(super) struct Tree {
     pub(super) order: Vec<usize>,
     pub(super) rpo: Vec<usize>,
@@ -906,6 +921,318 @@ pub(super) struct Tree {
     pub(super) preds: Vec<Vec<usize>>,
     pub(super) idom: Vec<usize>,
     pub(super) depth: Vec<usize>,
+}
+
+/// Zero-allocation cached successor list for one basic block.
+#[derive(Clone, Copy)]
+pub(super) struct CachedSuccs {
+    to: [usize; 2],
+    len: u8,
+}
+
+impl CachedSuccs {
+    pub(super) fn as_slice(&self) -> &[usize] {
+        &self.to[..usize::from(self.len)]
+    }
+}
+
+/// Compact CSR def-use chains built lazily over reached blocks in [`CfgAnalysis`].
+pub(super) struct DefUse {
+    offsets: Vec<u32>,
+    users: Vec<u32>,
+    term_used: Vec<bool>,
+}
+
+impl DefUse {
+    fn build(m: &Module, reached: &[bool]) -> Self {
+        let ni = m.insts.len();
+        let mut counts = vec![0u32; ni];
+        let mut term_used = vec![false; ni];
+        for (b, blk) in m.blocks.iter().enumerate() {
+            if !reached.get(b).copied().unwrap_or(false) {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&m.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        counts[u as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term {
+                term_used[u as usize] = true;
+            }
+        }
+        let mut offsets = Vec::with_capacity(ni + 1);
+        let mut total = 0u32;
+        offsets.push(0);
+        for c in counts {
+            total += c;
+            offsets.push(total);
+        }
+        let mut cursor = offsets[..ni].to_vec();
+        let mut users = vec![0u32; total as usize];
+        for (b, blk) in m.blocks.iter().enumerate() {
+            if !reached.get(b).copied().unwrap_or(false) {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&m.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        let slot = &mut cursor[u as usize];
+                        users[*slot as usize] = id;
+                        *slot += 1;
+                    }
+                });
+            }
+        }
+        Self {
+            offsets,
+            users,
+            term_used,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn users_of(&self, inst: u32) -> &[u32] {
+        let i = inst as usize;
+        if i + 1 >= self.offsets.len() {
+            return &[];
+        }
+        &self.users[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+    }
+
+    pub(super) fn has_uses(&self, inst: u32) -> bool {
+        let i = inst as usize;
+        if i + 1 >= self.offsets.len() {
+            return false;
+        }
+        self.term_used[i] || self.offsets[i] < self.offsets[i + 1]
+    }
+}
+
+/// Unified lazy CFG, dominator, natural-loop, def-use, and live-VGPR cache
+/// shared across `opt.rs` passes (`V7-D2`).
+///
+/// - Call [`CfgAnalysis::invalidate_cfg`] ONLY when a pass mutates CFG edges
+///   or blocks (clears `reached`, `succs`, `tree`, `natural_loops`, `def_use`,
+///   and `peak_live_vgpr`).
+/// - Call [`CfgAnalysis::invalidate_values`] when a pass mutates instructions
+///   or values without changing CFG edges (keeps `reached`, `succs`, `tree`,
+///   and `natural_loops` intact; clears only `def_use` and `peak_live_vgpr`).
+#[derive(Default)]
+pub(super) struct CfgAnalysis {
+    reached: Option<Vec<bool>>,
+    succs: Option<Vec<CachedSuccs>>,
+    tree: Option<Tree>,
+    natural_loops: Option<Vec<u32>>,
+    def_use: Option<DefUse>,
+    /// Cached `(peak_scalars, max_loop_backedge_scalars, peak_predicates)`.
+    peak_live_vgpr: Option<(usize, usize, usize)>,
+    pub(super) cfg_rebuilds: u64,
+    pub(super) cfg_hits: u64,
+    pub(super) value_rebuilds: u64,
+    pub(super) value_hits: u64,
+}
+
+impl CfgAnalysis {
+    #[inline]
+    fn record_cfg_hit(&mut self) {
+        self.cfg_hits += 1;
+        CFG_ANALYSIS_REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_cfg_rebuild(&mut self) {
+        self.cfg_rebuilds += 1;
+        CFG_ANALYSIS_REBUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_val_hit(&mut self) {
+        self.value_hits += 1;
+        CFG_ANALYSIS_REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_val_rebuild(&mut self) {
+        self.value_rebuilds += 1;
+        CFG_ANALYSIS_REBUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Invalidates all CFG- and value-dependent cached analyses.
+    pub(super) fn invalidate_cfg(&mut self) {
+        self.reached = None;
+        self.succs = None;
+        self.tree = None;
+        self.natural_loops = None;
+        self.def_use = None;
+        self.peak_live_vgpr = None;
+    }
+
+    /// Invalidates only value-dependent caches (`def_use`, `peak_live_vgpr`),
+    /// preserving `reached`, `succs`, `tree` (`rpo`/`preds`/`idom`), and `natural_loops`.
+    pub(super) fn invalidate_values(&mut self) {
+        self.def_use = None;
+        self.peak_live_vgpr = None;
+    }
+
+    pub(super) fn ensure_reached(&mut self, m: &Module) -> &[bool] {
+        if self.reached.is_some() {
+            self.record_cfg_hit();
+        } else if let Some(tree) = &self.tree {
+            let derived = tree.idom.iter().map(|&d| d != usize::MAX).collect();
+            self.reached = Some(derived);
+            self.record_cfg_hit();
+        } else {
+            self.reached = Some(m.reached());
+            self.record_cfg_rebuild();
+        }
+        self.reached.as_deref().unwrap()
+    }
+
+    pub(super) fn ensure_tree(&mut self, m: &Module) -> &Tree {
+        if self.tree.is_some() {
+            self.record_cfg_hit();
+        } else {
+            self.tree = Some(m.dominator_tree());
+            self.record_cfg_rebuild();
+        }
+        self.tree.as_ref().unwrap()
+    }
+
+    pub(super) fn ensure_rpo_and_succs(&mut self, m: &Module) -> (&[usize], &[CachedSuccs]) {
+        if self.tree.is_some() {
+            self.record_cfg_hit();
+        } else {
+            self.tree = Some(m.dominator_tree());
+            self.record_cfg_rebuild();
+        }
+        if self.succs.is_some() {
+            self.record_cfg_hit();
+        } else {
+            let built: Vec<CachedSuccs> = m
+                .blocks
+                .iter()
+                .map(|blk| {
+                    let s = successors(blk.term);
+                    let mut to = [0usize; 2];
+                    let mut len = 0u8;
+                    for &dst in s.iter() {
+                        to[usize::from(len)] = dst;
+                        len += 1;
+                    }
+                    CachedSuccs { to, len }
+                })
+                .collect();
+            self.succs = Some(built);
+            self.record_cfg_rebuild();
+        }
+        (
+            self.tree.as_ref().unwrap().order.as_slice(),
+            self.succs.as_deref().unwrap(),
+        )
+    }
+
+    pub(super) fn ensure_natural_loops(&mut self, m: &Module) -> &[u32] {
+        if self.natural_loops.is_some() {
+            self.record_cfg_hit();
+        } else {
+            if self.tree.is_none() {
+                self.tree = Some(m.dominator_tree());
+                self.record_cfg_rebuild();
+            }
+            let depths = m.loop_depths(self.tree.as_ref().unwrap());
+            self.natural_loops = Some(depths);
+            self.record_cfg_rebuild();
+        }
+        self.natural_loops.as_deref().unwrap()
+    }
+
+    pub(super) fn ensure_def_use(&mut self, m: &Module) -> &DefUse {
+        if self.def_use.is_some() {
+            self.record_val_hit();
+        } else {
+            if self.reached.is_none() {
+                if let Some(tree) = &self.tree {
+                    let derived = tree.idom.iter().map(|&d| d != usize::MAX).collect();
+                    self.reached = Some(derived);
+                    self.record_cfg_hit();
+                } else {
+                    self.reached = Some(m.reached());
+                    self.record_cfg_rebuild();
+                }
+            }
+            let du = DefUse::build(m, self.reached.as_deref().unwrap());
+            self.def_use = Some(du);
+            self.record_val_rebuild();
+        }
+        self.def_use.as_ref().unwrap()
+    }
+
+    pub(super) fn ensure_reached_and_def_use(&mut self, m: &Module) -> (&[bool], &DefUse) {
+        if self.reached.is_some() {
+            self.record_cfg_hit();
+        } else if let Some(tree) = &self.tree {
+            let derived = tree.idom.iter().map(|&d| d != usize::MAX).collect();
+            self.reached = Some(derived);
+            self.record_cfg_hit();
+        } else {
+            self.reached = Some(m.reached());
+            self.record_cfg_rebuild();
+        }
+        if self.def_use.is_some() {
+            self.record_val_hit();
+        } else {
+            let du = DefUse::build(m, self.reached.as_deref().unwrap());
+            self.def_use = Some(du);
+            self.record_val_rebuild();
+        }
+        (
+            self.reached.as_deref().unwrap(),
+            self.def_use.as_ref().unwrap(),
+        )
+    }
+
+    pub(super) fn ensure_peak_live_vgpr(&mut self, m: &Module) -> (usize, usize, usize) {
+        if let Some(cached) = self.peak_live_vgpr {
+            self.record_val_hit();
+            return cached;
+        }
+        let metrics = if m.blocks.is_empty() {
+            (0, 0, 0)
+        } else {
+            if self.tree.is_none() {
+                self.tree = Some(m.dominator_tree());
+                self.record_cfg_rebuild();
+            } else {
+                self.record_cfg_hit();
+            }
+            let p = pressure::ScalarPressure::analyze_with_tree(
+                m,
+                self.tree.as_ref().unwrap().clone(),
+            );
+            (p.peak_scalars, p.max_loop_backedge_scalars, p.peak_predicates)
+        };
+        self.peak_live_vgpr = Some(metrics);
+        self.record_val_rebuild();
+        metrics
+    }
+
+    #[cfg(test)]
+    pub(super) fn rpo(&mut self, m: &Module) -> &[usize] {
+        &self.ensure_tree(m).order
+    }
+
+    #[cfg(test)]
+    pub(super) fn preds(&mut self, m: &Module) -> &[Vec<usize>] {
+        &self.ensure_tree(m).preds
+    }
+
+    #[cfg(test)]
+    pub(super) fn idom(&mut self, m: &Module) -> &[usize] {
+        &self.ensure_tree(m).idom
+    }
 }
 
 impl Tree {
@@ -1802,19 +2129,25 @@ impl Module {
         let mut profile = crate::emit::by_hash::current_opt_profile();
         let retire_all = retire_profile_pins_enabled();
         let auto_budget = profiles_auto_budget_enabled();
+        let mut auto_budget_applied_here = false;
         if (retire_all || auto_budget) && profile != crate::emit::by_hash::OptProfile::Auto {
             let h = crate::emit::by_hash::current_hash();
             if should_retire_profile_pin(h, retire_all, auto_budget) {
                 RETIRED_PINS_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if !retire_all && auto_budget {
+                    PROFILES_AUTO_BUDGET_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    auto_budget_applied_here = true;
+                }
                 profile = crate::emit::by_hash::OptProfile::Auto;
             }
         }
+        let mut cfg_cache = CfgAnalysis::default();
         let pressure = if passes & DEAD != 0 && !self.blocks.is_empty() {
             // V3-5.2 (triaged in Wave 5E): run `drop_dead_insts()` + local `FOLD`-only
             // (NO `REUSE`, NO cross-block CSE!) before measuring VGPR pressure so
             // `OptProfile::Aggressive` (`AllBlockLocal`) and `Balanced` (`LocalPressureOps`)
             // never have their pressure-relief CSE scope defeated by a pre-measure pass.
-            p.run(self, "pre_drop_dead_insts", Self::drop_dead_insts);
+            p.run(self, "pre_drop_dead_insts", |m| m.drop_dead_insts_cached(&mut cfg_cache));
             let pre_passes = passes & FOLD;
             if pre_passes != 0 {
                 let pre_cfg = OptConfig {
@@ -1826,33 +2159,33 @@ impl Module {
                     sink_remat: SinkRematMode::None,
                     wide_shifted_loads: false,
                 };
-                let mut pre_tree = None;
-                if p.run(self, "pre_merge", |m| m.merge(pre_passes, pre_cfg, &mut pre_tree)) {
-                    p.run(self, "pre_drop_dead_insts", Self::drop_dead_insts);
+                if p.run(self, "pre_merge", |m| m.merge_cached(pre_passes, pre_cfg, &mut cfg_cache)) {
+                    p.run(self, "pre_drop_dead_insts", |m| m.drop_dead_insts_cached(&mut cfg_cache));
                 }
             }
-            self.compute_pressure_profile()
+            self.compute_pressure_profile_cached(&mut cfg_cache)
         } else {
             PressureProfile::default()
         };
-        let cfg = self.opt_config_for(passes, profile, ctx, &pressure);
+        let cfg = self.opt_config_for_cached(passes, profile, ctx, &pressure, &mut cfg_cache);
         let mut used_sink_remat = false;
         if two_wave::exact_two_wave_enabled()
             && !self.blocks.is_empty()
             && p.run(self, "exact_two_wave_entry", |m| m.exact_two_wave_entry(ctx))
-            && passes & DEAD != 0
         {
-            p.run(self, "drop_dead_insts", Self::drop_dead_insts);
+            cfg_cache.invalidate_cfg();
+            if passes & DEAD != 0 {
+                p.run(self, "drop_dead_insts", |m| m.drop_dead_insts_cached(&mut cfg_cache));
+            }
         }
-        if passes & RAYQ != 0 {
-            p.run(self, "coalesce_ray_queries", Self::coalesce_ray_queries);
+        if passes & RAYQ != 0 && p.run(self, "coalesce_ray_queries", Self::coalesce_ray_queries) {
+            cfg_cache.invalidate_cfg();
         }
         if passes & ((MODULE & !DEAD & !WIDE & !JUMPS & !TAILS & !RAYQ) | GUARDED_FACTS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
-            // Keep the dominator tree across rounds until a pass changes the CFG.
-            let mut tree = None;
+            // Share `cfg_cache` across rounds until a pass changes the CFG.
             let mut hoisted_per_loop: FxHashMap<usize, usize> = FxHashMap::default();
             for _ in 0..6 {
                 let mut changed = false;
@@ -1860,7 +2193,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= p.run(self, "factor_select_i1", Self::factor_select_i1);
                 }
-                changed |= p.run(self, "merge", |m| m.merge(passes, cfg, &mut tree));
+                changed |= p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
                 let rev_mask = revert::revert_mask();
                 if passes & FOLD != 0 && rev_mask != 0 {
                     // After merge: shared subexpressions are deduplicated so exact
@@ -1958,37 +2291,48 @@ impl Module {
                     changed |= rewritten;
                 }
                 if cfg_changed {
-                    tree = None;
+                    cfg_cache.invalidate_cfg();
+                } else if changed {
+                    cfg_cache.invalidate_values();
                 }
                 if !changed {
                     break;
                 }
             }
         } else if passes & WIDE != 0 {
+            let mut wide_changed = false;
             if cfg.wide_shifted_loads {
-                p.run(self, "reassociate_aligned_add_or", Self::reassociate_aligned_add_or);
+                wide_changed |= p.run(self, "reassociate_aligned_add_or", Self::reassociate_aligned_add_or);
             }
-            p.run(self, "coalesce_raw_loads", Self::coalesce_raw_loads);
+            wide_changed |= p.run(self, "coalesce_raw_loads", Self::coalesce_raw_loads);
+            if wide_changed {
+                cfg_cache.invalidate_values();
+            }
         }
         if passes & (GUARDS | DEAD) == (GUARDS | DEAD) && !self.blocks.is_empty() {
-            p.run(self, "drop_dead", Self::drop_dead);
+            p.run(self, "drop_dead", |m| m.drop_dead_cached(&mut cfg_cache));
             if p.run(self, "remove_guarded_selects", Self::remove_guarded_selects) {
-                p.run(self, "merge", |m| m.merge(passes, cfg, &mut None));
+                cfg_cache.invalidate_cfg();
+                p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
             }
         }
         if passes & FIXED != 0 && cfg.descriptors != DescMode::None && !self.blocks.is_empty() {
             if passes & REUSE != 0
                 && p.run(self, "reuse_descriptors", super::reuse::descriptors)
             {
-                p.run(self, "merge", |m| m.merge(passes, cfg, &mut None));
+                cfg_cache.invalidate_values();
+                p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
             }
             p.run(self, "place_descriptors", |m| m.place_descriptors(cfg.descriptors));
-            if passes & WIDE != 0 {
-                p.run(self, "coalesce_raw_loads", Self::coalesce_raw_loads);
+            cfg_cache.invalidate_cfg();
+            if passes & WIDE != 0 && p.run(self, "coalesce_raw_loads", Self::coalesce_raw_loads) {
+                cfg_cache.invalidate_values();
             }
         }
         if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) && !self.blocks.is_empty() {
-            let _ = p.run(self, "fold_simple_diamonds", Self::fold_simple_diamonds);
+            if p.run(self, "fold_simple_diamonds", Self::fold_simple_diamonds) {
+                cfg_cache.invalidate_cfg();
+            }
         }
         // Provably bounded natural-loop guard elimination (`57-larp-more-better` / `Native-Runtime-AMD`, W9D+-2).
         if passes & (FOLD | DEAD) == (FOLD | DEAD)
@@ -1996,14 +2340,23 @@ impl Module {
             && !self.blocks.is_empty()
             && p.run(self, "strip_bounded_loop_guards", Self::strip_bounded_loop_guards)
         {
+            cfg_cache.invalidate_cfg();
             for _ in 0..4 {
-                let mut changed = p.run(self, "merge", |m| m.merge(passes, cfg, &mut None));
+                let mut changed = p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
+                let mut cfg_changed = false;
                 if passes & FOLD != 0 {
-                    changed |= p.run(self, "prune", Self::prune);
+                    let pruned = p.run(self, "prune", Self::prune);
+                    cfg_changed |= pruned;
+                    changed |= pruned;
                     if passes & DEAD != 0 {
-                        p.run(self, "drop_dead_insts", Self::drop_dead_insts);
+                        p.run(self, "drop_dead_insts", |m| m.drop_dead_insts_cached(&mut cfg_cache));
                     }
-                    changed |= p.run(self, "simplify_cfg", |m| m.simplify_cfg(None));
+                    let simplified = p.run(self, "simplify_cfg", |m| m.simplify_cfg(None));
+                    cfg_changed |= simplified;
+                    changed |= simplified;
+                }
+                if cfg_changed {
+                    cfg_cache.invalidate_cfg();
                 }
                 if !changed {
                     break;
@@ -2018,11 +2371,15 @@ impl Module {
             if crate::emit::f16_ssa_enabled() {
                 post |= p.run(self, "split_f16x2_joins", Self::split_f16x2_joins);
             }
-            if post && passes & (FOLD | REUSE) != 0 {
-                p.run(self, "merge", |m| m.merge(passes, cfg, &mut None));
+            if post {
+                cfg_cache.invalidate_values();
+                if passes & (FOLD | REUSE) != 0 {
+                    p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
+                }
             }
             if !self.whole_quad.is_empty() {
                 p.run(self, "fold_quad_derivatives", Self::fold_quad_derivatives);
+                cfg_cache.invalidate_values();
             }
         }
         if self.fast_fp
@@ -2030,25 +2387,31 @@ impl Module {
             && passes & (FOLD | DEAD) == (FOLD | DEAD)
         {
             p.run(self, "contract_non_strict_fmad", Self::contract_non_strict_fmad);
+            cfg_cache.invalidate_values();
         }
         if passes & (FOLD | DEAD) == (FOLD | DEAD) {
             p.run(self, "merge_linear_blocks", Self::merge_linear_blocks);
+            cfg_cache.invalidate_cfg();
         }
         if passes & WIDE != 0 {
             if p.run(self, "reassociate_aligned_add_or", Self::reassociate_aligned_add_or) {
-                p.run(self, "coalesce_raw_loads", Self::coalesce_raw_loads);
+                cfg_cache.invalidate_values();
+                if p.run(self, "coalesce_raw_loads", Self::coalesce_raw_loads) {
+                    cfg_cache.invalidate_values();
+                }
             }
         }
         if passes & LOADS != 0 {
             p.run(self, "coalesce_raw_reads", Self::coalesce_raw_reads);
+            cfg_cache.invalidate_values();
         }
         if passes & GUARDS != 0 && passes & (REUSE | FIXED) != 0 {
             // Retyping and widening can expose matches after the first walk.
-            p.run(self, "merge", |m| m.merge(passes & (REUSE | FIXED), cfg, &mut None));
+            p.run(self, "merge", |m| m.merge_cached(passes & (REUSE | FIXED), cfg, &mut cfg_cache));
         }
         if passes & REUSE != 0 && !self.blocks.is_empty() {
-            if lanes::dedup_quad_lanes() {
-                p.run(self, "dedup_lane_reads", |m| m.dedup_lane_reads() > 0);
+            if lanes::dedup_quad_lanes() && p.run(self, "dedup_lane_reads", |m| m.dedup_lane_reads() > 0) {
+                cfg_cache.invalidate_values();
             }
             if lanes::dedup_wave_reads() {
                 p.run(
@@ -2056,11 +2419,13 @@ impl Module {
                     "dedup_quad_and_wave_reads",
                     Self::dedup_quad_and_wave_reads,
                 );
+                cfg_cache.invalidate_values();
             }
         }
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
             p.run(self, "narrow_raw_loads", Self::narrow_raw_loads);
             p.run(self, "reuse_local_buffer_loads", Self::reuse_local_buffer_loads);
+            cfg_cache.invalidate_values();
         }
         if passes & (FOLD | REUSE | LOADS) == (FOLD | REUSE | LOADS)
             && ctx.host_wave == 32
@@ -2071,13 +2436,15 @@ impl Module {
             p.run(self, "factor_table_addresses", |m| {
                 m.factor_table_addresses(ctx)
             });
+            cfg_cache.invalidate_cfg();
         }
         if crate::emit::e3_uniform_viewid_enabled()
             && passes & FOLD != 0
             && !self.blocks.is_empty()
             && p.run(self, "pass_read_lane_elim", Self::pass_read_lane_elim)
         {
-            p.run(self, "merge", |m| m.merge(passes, cfg, &mut None));
+            cfg_cache.invalidate_values();
+            p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
         }
         // `FINITE_MUL` (`27-cnf-kittygasm`) + `Mangrove` `spec.rs` sound proofs.
         let mut proof_changed = false;
@@ -2092,8 +2459,11 @@ impl Module {
                 proof_changed |= p.run(self, "prove_clamps", |m| m.prove_clamps().proven > 0);
             }
         }
-        if proof_changed && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-            p.run(self, "merge", |m| m.merge(passes, cfg, &mut None));
+        if proof_changed {
+            cfg_cache.invalidate_values();
+            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
+            }
         }
         // D2 title-neutral exact lifting passes (Atlas Package / `larpception` `b8164b8`).
         if passes & D2 != 0 && !self.blocks.is_empty() {
@@ -2120,86 +2490,110 @@ impl Module {
             if passes & MEMFENCE != 0 {
                 d2_changed |= p.run(self, "pass_memfence", |m| m.pass_memfence(ctx));
             }
-            if d2_changed && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                let mut tree = None;
-                for _ in 0..4 {
-                    let mut changed = p.run(self, "merge", |m| m.merge(passes, cfg, &mut tree));
-                    let mut cfg_changed = false;
-                    if passes & FOLD != 0 {
-                        let pruned = p.run(self, "prune", Self::prune);
-                        cfg_changed |= pruned;
-                        changed |= pruned;
-                    }
-                    if cfg_changed {
-                        tree = None;
-                    }
-                    if !changed {
-                        break;
+            if d2_changed {
+                cfg_cache.invalidate_cfg();
+                if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                    for _ in 0..4 {
+                        let mut changed = p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
+                        let mut cfg_changed = false;
+                        if passes & FOLD != 0 {
+                            let pruned = p.run(self, "prune", Self::prune);
+                            cfg_changed |= pruned;
+                            changed |= pruned;
+                        }
+                        if cfg_changed {
+                            cfg_cache.invalidate_cfg();
+                        }
+                        if !changed {
+                            break;
+                        }
                     }
                 }
             }
         }
-        if passes & JUMPS != 0 && !self.blocks.is_empty() {
-            p.run(self, "forward", Self::forward);
+        if passes & JUMPS != 0 && !self.blocks.is_empty() && p.run(self, "forward", Self::forward) {
+            cfg_cache.invalidate_cfg();
         }
         if passes & FOLD != 0 && guarded::lighting_gates_enabled() && !self.blocks.is_empty() {
             p.run(self, "guard_material_work", |m| m.guard_material_work(ctx));
+            cfg_cache.invalidate_cfg();
         }
         if passes & DEAD != 0 {
             if ctx.pixel_stage && dedup_discards_enabled() {
                 p.run(self, "dedup_discards", Self::dedup_discards);
+                cfg_cache.invalidate_values();
             }
             if crate::emit::shader_signs_enabled() {
                 p.run(self, "drop_zero_signs", Self::drop_zero_signs);
+                cfg_cache.invalidate_values();
             }
             if passes & IDIOMS != 0 {
                 // After the last merge: exposing a narrowing here must not enable
                 // another fast-fp round-trip fold. DCE immediately discards unused packs.
                 p.run(self, "bypass_half_packs", Self::bypass_half_packs);
+                cfg_cache.invalidate_values();
             }
             // Diamond folding and late merges can leave a branch on a fresh negation
             // (`60-vodka-rdna` `08c8d04`); normalize before dead code drops the xor.
             if passes & FOLD != 0 && !self.blocks.is_empty() {
                 p.run(self, "branch_on_plain_conditions_late", Self::branch_on_plain_conditions);
+                cfg_cache.invalidate_values();
                 if crate::emit::lds::lds_opt_enabled() {
-                    p.run(self, "simplify_guard_conditions_late", Self::simplify_guard_conditions);
+                    if p.run(self, "simplify_guard_conditions_late", Self::simplify_guard_conditions) {
+                        cfg_cache.invalidate_cfg();
+                    }
                 }
             }
             // `V7-D2`: absorb `-sccp`, `-bdce`, `-dse`, and `-instcombine` in Rust
-            // before `sink_and_rematerialize()` so post-remat `IDxcOptimizer` can be skipped.
+            // before `sink_and_rematerialize()` using one shared `CfgAnalysis` cache.
             if crate::emit::dxc_opt::rust_dxc_opt_enabled() && !self.blocks.is_empty() {
                 let mut pre_remat_changed = false;
                 if passes & FOLD != 0 {
-                    pre_remat_changed |= p.run(self, "rust_sccp", Self::rust_sccp);
-                    pre_remat_changed |= p.run(self, "rust_bdce", Self::rust_bdce);
+                    pre_remat_changed |= p.run(self, "rust_sccp", |m| m.rust_sccp_cached(&mut cfg_cache).0);
+                    pre_remat_changed |= p.run(self, "rust_bdce", |m| m.rust_bdce_cached(&mut cfg_cache));
                 }
-                pre_remat_changed |= p.run(self, "rust_dse", Self::rust_dse);
+                pre_remat_changed |= p.run(self, "rust_dse", |m| m.rust_dse_cached(&mut cfg_cache));
                 if pre_remat_changed && passes & FOLD != 0 {
-                    p.run(self, "rust_instcombine_pre_remat", Self::rust_instcombine_pre_remat);
+                    p.run(self, "rust_instcombine_pre_remat", |m| {
+                        m.rust_instcombine_pre_remat_cached(&mut cfg_cache)
+                    });
                 }
             }
-            if crate::emit::waterfall::waterfall_opt_enabled() && !self.blocks.is_empty() {
-                p.run(self, "sink_single_arm_branch_defs", Self::sink_single_arm_branch_defs);
+            if crate::emit::waterfall::waterfall_opt_enabled()
+                && !self.blocks.is_empty()
+                && p.run(self, "sink_single_arm_branch_defs", Self::sink_single_arm_branch_defs)
+            {
+                cfg_cache.invalidate_values();
             }
-            p.run(self, "drop_dead", Self::drop_dead);
+            p.run(self, "drop_dead", |m| m.drop_dead_cached(&mut cfg_cache));
             p.run(self, "dedup_barriers", Self::dedup_barriers);
+            cfg_cache.invalidate_values();
             let cliff = self.cliff_cap.is_some();
             if !self.blocks.is_empty()
                 && (crate::emit::demand_sink_exit_loads_on()
                     || (cliff && !crate::emit::demand_sink_explicitly_off()))
-            {
-                p.run(self, "demand_sink_exit_loads", |m| {
+                && p.run(self, "demand_sink_exit_loads", |m| {
                     m.demand_sink_exit_loads(passes)
-                });
+                })
+            {
+                cfg_cache.invalidate_cfg();
             }
-            if !self.blocks.is_empty() && crate::emit::sink_lca_enabled() && !cliff {
-                p.run(self, "sink_to_lca", Self::sink_to_lca);
+            if !self.blocks.is_empty()
+                && crate::emit::sink_lca_enabled()
+                && !cliff
+                && p.run(self, "sink_to_lca", |m| m.sink_to_lca_cached(&mut cfg_cache))
+            {
+                cfg_cache.invalidate_values();
             }
-            if !self.blocks.is_empty() && crate::emit::w32_cbv_remat_enabled() && !cliff {
-                p.run(self, "pass_w32_cbv_remat", Self::pass_w32_cbv_remat);
+            if !self.blocks.is_empty()
+                && crate::emit::w32_cbv_remat_enabled()
+                && !cliff
+                && p.run(self, "pass_w32_cbv_remat", Self::pass_w32_cbv_remat)
+            {
+                cfg_cache.invalidate_values();
             }
-            if passes & JUMPS != 0 && !self.blocks.is_empty() {
-                p.run(self, "forward", Self::forward);
+            if passes & JUMPS != 0 && !self.blocks.is_empty() && p.run(self, "forward", Self::forward) {
+                cfg_cache.invalidate_cfg();
             }
             if passes & REUSE != 0
                 && cfg.sink_remat != SinkRematMode::None
@@ -2212,32 +2606,43 @@ impl Module {
                 // pre-sink peaks and destroyed texture/buffer load-latency hiding on
                 // 64ea0f34 +36%, 8bbcbda6 +47%, 87df9971 +34%, 776d835d +16%, -1.5 FPS).
                 if p.run(self, "sink_and_rematerialize", |m| {
-                    m.sink_and_rematerialize(cfg.sink_remat)
+                    m.sink_and_rematerialize_cached(cfg.sink_remat, &mut cfg_cache)
                 }) {
                     used_sink_remat = true;
-                    p.run(self, "drop_dead", Self::drop_dead);
+                    p.run(self, "drop_dead", |m| m.drop_dead_cached(&mut cfg_cache));
                 }
                 // V5-C1 / V7-D2c: continuous DXIL peak-live-scalar pressure-guided sinking
-                // & rematerialization. Runs AFTER `sink_and_rematerialize` strictly on
-                // calibrated high-pressure / spilling shaders (`cfg.sink_remat != None`).
-                let budget = loop_vgpr_pressure_budget(
-                    0,
-                    pressure.est_vgprs,
-                    pressure.loop_backedge_vgprs,
-                    false,
-                );
+                // & rematerialization driven by live cached `CfgAnalysis` pressure.
+                // Skips `sink.rs`/`remat.rs` (and their redundant `ScalarPressure::analyze`
+                // + `dominator_tree()` rebuilds) whenever `cur_peak < sink_remat_threshold`.
+                let (mut cur_peak, mut cur_backedge, _) = cfg_cache.ensure_peak_live_vgpr(self);
+                let mut budget = loop_vgpr_pressure_budget(0, cur_peak, cur_backedge, false);
                 let mut pressure_changed = false;
-                pressure_changed |= p.run(self, "pressure_sink", |m| {
-                    let s = m.pressure_sink(budget.sink_remat_threshold);
-                    s.sunk_cross_block + s.sunk_intra_block > 0
-                });
-                pressure_changed |= p.run(self, "pressure_remat", |m| {
-                    let r = m.pressure_remat(budget.sink_remat_threshold);
-                    r.remat_cross_block + r.remat_intra_block > 0
-                });
+                if cur_peak >= budget.sink_remat_threshold {
+                    let sunk = p.run(self, "pressure_sink", |m| {
+                        let s = m.pressure_sink(budget.sink_remat_threshold);
+                        s.sunk_cross_block + s.sunk_intra_block > 0
+                    });
+                    if sunk {
+                        pressure_changed = true;
+                        cfg_cache.invalidate_values();
+                        (cur_peak, cur_backedge, _) = cfg_cache.ensure_peak_live_vgpr(self);
+                        budget = loop_vgpr_pressure_budget(0, cur_peak, cur_backedge, false);
+                    }
+                }
+                if cur_peak >= budget.sink_remat_threshold {
+                    let remat = p.run(self, "pressure_remat", |m| {
+                        let r = m.pressure_remat(budget.sink_remat_threshold);
+                        r.remat_cross_block + r.remat_intra_block > 0
+                    });
+                    if remat {
+                        pressure_changed = true;
+                        cfg_cache.invalidate_values();
+                    }
+                }
                 if pressure_changed {
                     used_sink_remat = true;
-                    p.run(self, "drop_dead", Self::drop_dead);
+                    p.run(self, "drop_dead", |m| m.drop_dead_cached(&mut cfg_cache));
                 }
             }
             // Opt-in `Mangrove` live-range, latency, group & view-bases passes.
@@ -2309,6 +2714,16 @@ impl Module {
         self.cliff_cap = None;
         self.allow_byte_loop = false;
         p.finish();
+        if auto_budget_applied_here {
+            PROFILES_AUTO_BUDGET_APPLIED_LOGGED.call_once(|| {
+                larp_core::out::stderr(format_args!(
+                    "larp-shader: stage0 profiles_auto_budget_applied={} cfg_analysis_reused={} cfg_analysis_rebuilt={}\n",
+                    PROFILES_AUTO_BUDGET_APPLIED.load(std::sync::atomic::Ordering::Relaxed),
+                    CFG_ANALYSIS_REUSED.load(std::sync::atomic::Ordering::Relaxed),
+                    CFG_ANALYSIS_REBUILT.load(std::sync::atomic::Ordering::Relaxed),
+                ));
+            });
+        }
         OptSummary {
             used_sink_remat,
             est_vgprs: pressure.est_vgprs,
@@ -2756,17 +3171,26 @@ impl Module {
     }
 
     fn sink_and_rematerialize(&mut self, mode: SinkRematMode) -> bool {
+        let mut cache = CfgAnalysis::default();
+        self.sink_and_rematerialize_cached(mode, &mut cache)
+    }
+
+    fn sink_and_rematerialize_cached(
+        &mut self,
+        mode: SinkRematMode,
+        cache: &mut CfgAnalysis,
+    ) -> bool {
         if mode == SinkRematMode::None || self.blocks.is_empty() {
             return false;
         }
         const SINK_THRESHOLD: usize = 48;
         const REMAT_THRESHOLD: usize = 64;
-        let tree = self.dominator_tree();
+        let tree = cache.ensure_tree(self).clone();
         let (_, _, _, _, _, initial_peak) = self.compute_liveness_info(&tree);
         if initial_peak < SINK_THRESHOLD {
             return false;
         }
-        let loop_depth = self.loop_depths(&tree);
+        let loop_depth = cache.ensure_natural_loops(self).to_vec();
         let effects = self.effects();
         let mut changed = false;
 
@@ -3019,6 +3443,9 @@ impl Module {
         }
 
         if mode != SinkRematMode::CrossBlockRematAndIntraBlock {
+            if changed {
+                cache.invalidate_values();
+            }
             return changed;
         }
         let (cross_idx, words, _, live_out, _, _) = self.compute_liveness_info(&tree);
@@ -3121,7 +3548,7 @@ impl Module {
     /// 32-bit = 1, 64-bit = 2, struct/array = sum of elements, bound handles = 0),
     /// separates 1-bit `i1` predicates (NVIDIA 7-predicate cliff `P0..P6`), tracks
     /// loop-backedge scalar pressure, and detects inline `RayQuery::Proceed` loops.
-    fn compute_pressure_profile(&self) -> PressureProfile {
+    fn compute_pressure_profile_cached(&self, cache: &mut CfgAnalysis) -> PressureProfile {
         if self.blocks.is_empty() {
             return PressureProfile::default();
         }
@@ -3129,18 +3556,11 @@ impl Module {
             .funcs
             .iter()
             .any(|f| f.name == "dx.op.rayQuery_Proceed" || f.name.starts_with("dx.op.rayQuery_"));
-        let Some(p) = pressure::ScalarPressure::analyze(self) else {
-            return PressureProfile {
-                est_vgprs: 0,
-                loop_backedge_vgprs: 0,
-                peak_predicates: 0,
-                has_rt_proceed,
-            };
-        };
+        let (est_vgprs, loop_backedge_vgprs, peak_predicates) = cache.ensure_peak_live_vgpr(self);
         PressureProfile {
-            est_vgprs: p.peak_scalars,
-            loop_backedge_vgprs: p.max_loop_backedge_scalars,
-            peak_predicates: p.peak_predicates,
+            est_vgprs,
+            loop_backedge_vgprs,
+            peak_predicates,
             has_rt_proceed,
         }
     }
@@ -3150,11 +3570,10 @@ impl Module {
         pressure::ScalarPressure::analyze(self).map_or(0, |p| p.peak_scalars)
     }
 
-    fn count_invariant_heap_handles(&self) -> usize {
+    fn count_invariant_heap_handles_with_tree(&self, tree: &Tree) -> usize {
         if self.blocks.is_empty() {
             return 0;
         }
-        let tree = self.dominator_tree();
         let mut keys: HashMap<Key, usize> = HashMap::new();
         let mut values: Vec<u32> = Vec::new();
         let mut numbers = vec![None::<usize>; self.insts.len()];
@@ -3242,12 +3661,25 @@ impl Module {
         }
     }
 
+    #[cfg(test)]
     fn opt_config_for(
         &self,
         passes: u32,
         profile: crate::emit::by_hash::OptProfile,
         ctx: &OptContext,
         pressure: &PressureProfile,
+    ) -> OptConfig {
+        let mut cache = CfgAnalysis::default();
+        self.opt_config_for_cached(passes, profile, ctx, pressure, &mut cache)
+    }
+
+    fn opt_config_for_cached(
+        &self,
+        passes: u32,
+        profile: crate::emit::by_hash::OptProfile,
+        ctx: &OptContext,
+        pressure: &PressureProfile,
+        cache: &mut CfgAnalysis,
     ) -> OptConfig {
         use crate::emit::by_hash::OptProfile;
         if profile != OptProfile::Auto {
@@ -3269,7 +3701,7 @@ impl Module {
         const HIGH_LDS_VGPR_CLIFF: usize = 72;
         if passes & DEAD != 0 && !self.blocks.is_empty() {
             let vgprs = pressure.est_vgprs;
-            let inv = self.count_invariant_heap_handles();
+            let inv = self.count_invariant_heap_handles_with_tree(cache.ensure_tree(self));
             let lds_bytes = ctx.total_lds_dwords.saturating_mul(4);
             if pressure.loop_backedge_vgprs > EXTREME_LOOP_BACKEDGE_VGPRS {
                 return OptConfig {
@@ -5713,7 +6145,12 @@ impl Module {
     /// Strips phi incoming edges originating from blocks rendered unreachable
     /// after folding a `CondBr` into an unconditional `Br`.
     fn cleanup_unreachable_phi_edges(&mut self) {
-        let reached = self.reached();
+        let mut cache = CfgAnalysis::default();
+        self.cleanup_unreachable_phi_edges_cached(&mut cache);
+    }
+
+    fn cleanup_unreachable_phi_edges_cached(&mut self, cache: &mut CfgAnalysis) {
+        let reached = cache.ensure_reached(self);
         let (blocks, insts) = (&self.blocks, &mut self.insts);
         for (_, blk) in blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
             for &p in &blk.phis {
@@ -6089,7 +6526,15 @@ impl Module {
 
     /// `V7-D2` (`-sccp`): Wegman-Zadeck sparse conditional constant propagation
     /// over reachable CFG edges and integer/i1 SSA lattices (`undef` = `Overdefined`).
+    #[cfg(test)]
     fn rust_sccp(&mut self) -> bool {
+        let mut cache = CfgAnalysis::default();
+        self.rust_sccp_cached(&mut cache).0
+    }
+
+    /// Cached [`Self::rust_sccp`] sharing RPO & successor lists from `cache`.
+    /// Returns `(changed, cfg_changed)` and invalidates `cache` strictly on mutation.
+    fn rust_sccp_cached(&mut self, cache: &mut CfgAnalysis) -> (bool, bool) {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Lat {
             Top,
@@ -6099,7 +6544,7 @@ impl Module {
         let nb = self.blocks.len();
         let ni = self.insts.len();
         if nb == 0 || ni == 0 {
-            return false;
+            return (false, false);
         }
         let val_lat = |m: &Module, lats: &[Lat], v: V| -> Lat {
             match v {
@@ -6229,6 +6674,7 @@ impl Module {
             }
         };
 
+        let (rpo, succs) = cache.ensure_rpo_and_succs(self);
         let mut reachable = vec![false; nb];
         let mut lats = vec![Lat::Top; ni];
         reachable[0] = true;
@@ -6236,7 +6682,7 @@ impl Module {
         let mut converged = false;
         for _ in 0..max_iters {
             let mut progressed = false;
-            for b in 0..nb {
+            for &b in rpo {
                 if !reachable[b] {
                     continue;
                 }
@@ -6249,9 +6695,13 @@ impl Module {
                     }
                 }
                 match self.blocks[b].term {
-                    Some(Term::Br(t)) if !reachable[t] => {
-                        reachable[t] = true;
-                        progressed = true;
+                    Some(Term::Br(_)) => {
+                        for &t in succs[b].as_slice() {
+                            if !reachable[t] {
+                                reachable[t] = true;
+                                progressed = true;
+                            }
+                        }
                     }
                     Some(Term::CondBr(c, t, f)) => match val_lat(self, &lats, c) {
                         Lat::Const(1, 1) => {
@@ -6268,13 +6718,11 @@ impl Module {
                         }
                         Lat::Top => {}
                         _ => {
-                            if !reachable[t] {
-                                reachable[t] = true;
-                                progressed = true;
-                            }
-                            if !reachable[f] {
-                                reachable[f] = true;
-                                progressed = true;
+                            for &s in succs[b].as_slice() {
+                                if !reachable[s] {
+                                    reachable[s] = true;
+                                    progressed = true;
+                                }
                             }
                         }
                     },
@@ -6288,14 +6736,14 @@ impl Module {
         }
         // Fail closed: never rewrite from an unconverged SCCP lattice.
         if !converged {
-            return false;
+            return (false, false);
         }
 
         let mut repl: Vec<Option<V>> = vec![None; ni];
         let mut const_repls: Vec<(u32, Ty, i64)> = Vec::new();
         let mut changed = false;
         let mut any_br_folded = false;
-        for b in 0..nb {
+        for &b in rpo {
             if !reachable[b] {
                 continue;
             }
@@ -6337,18 +6785,29 @@ impl Module {
             self.rewrite_values(&repl);
         }
         if any_br_folded {
-            self.cleanup_unreachable_phi_edges();
+            cache.invalidate_cfg();
+            self.cleanup_unreachable_phi_edges_cached(cache);
+        } else if changed {
+            cache.invalidate_values();
         }
-        changed
+        (changed, any_br_folded)
     }
 
     /// `V7-D2` (`-bdce`): backward demanded-bits analysis eliminating dead integer
     /// masks and shifts before `sink_and_rematerialize()`.
+    #[cfg(test)]
     fn rust_bdce(&mut self) -> bool {
+        let mut cache = CfgAnalysis::default();
+        self.rust_bdce_cached(&mut cache)
+    }
+
+    /// Cached [`Self::rust_bdce`] reusing `reached` and CSR `def_use` chains from `cache`.
+    fn rust_bdce_cached(&mut self, cache: &mut CfgAnalysis) -> bool {
         let ni = self.insts.len();
         if ni == 0 || self.blocks.is_empty() {
             return false;
         }
+        let (reached, def_use) = cache.ensure_reached_and_def_use(self);
         let mut dem = vec![0u64; ni];
         let full = |m: &Module, id: u32| -> u64 {
             m.int_bits(m.insts[id as usize].ty).map_or(0, mask)
@@ -6359,7 +6818,10 @@ impl Module {
             }
         };
         // Seed roots: side-effecting ops, terminators, memory, calls, non-int consumers.
-        for blk in &self.blocks {
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
             if let Some(Term::CondBr(c, _, _)) = blk.term {
                 add_dem(&mut dem, c, 1);
             }
@@ -6387,8 +6849,14 @@ impl Module {
         let mut converged = false;
         for _ in 0..max_iters {
             let mut changed = false;
-            for blk in self.blocks.iter().rev() {
+            for (b, blk) in self.blocks.iter().enumerate().rev() {
+                if !reached[b] {
+                    continue;
+                }
                 for &id in blk.body.iter().rev().chain(blk.phis.iter().rev()) {
+                    if !def_use.has_uses(id) {
+                        continue;
+                    }
                     let d = dem[id as usize];
                     if d == 0 {
                         continue;
@@ -6504,8 +6972,14 @@ impl Module {
         let mut repl: Vec<Option<V>> = vec![None; ni];
         let mut zero_repls: Vec<(u32, Ty)> = Vec::new();
         let mut any = false;
-        for blk in &self.blocks {
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
             for &id in &blk.body {
+                if !def_use.has_uses(id) {
+                    continue;
+                }
                 let d = dem[id as usize];
                 let Some(bits) = self.int_bits(self.insts[id as usize].ty) else {
                     continue;
@@ -6557,6 +7031,7 @@ impl Module {
         }
         if any {
             self.rewrite_values(&repl);
+            cache.invalidate_values();
         }
         any
     }
@@ -6564,7 +7039,14 @@ impl Module {
     /// `V7-D2` (`-dse`): backward intra-block dead-store elimination strictly for
     /// non-escaping per-invocation private globals (`global.private && space != 3`).
     /// Never eliminates LDS (`space == 3`) or UAV/texture/raw buffer stores.
+    #[cfg(test)]
     fn rust_dse(&mut self) -> bool {
+        let mut cache = CfgAnalysis::default();
+        self.rust_dse_cached(&mut cache)
+    }
+
+    /// Cached [`Self::rust_dse`] reusing `reached` from `cache`.
+    fn rust_dse_cached(&mut self, cache: &mut CfgAnalysis) -> bool {
         let is_private_slot = |m: &Module, ptr: V| -> Option<u32> {
             match ptr {
                 V::Global(g)
@@ -6577,9 +7059,10 @@ impl Module {
                 _ => None,
             }
         };
+        let reached = cache.ensure_reached(self);
         let mut any = false;
         for b in 0..self.blocks.len() {
-            if self.blocks[b].body.len() < 2 {
+            if !reached[b] || self.blocks[b].body.len() < 2 {
                 continue;
             }
             let body = std::mem::take(&mut self.blocks[b].body);
@@ -6639,6 +7122,9 @@ impl Module {
             } else {
                 self.blocks[b].body = body;
             }
+        }
+        if any {
+            cache.invalidate_values();
         }
         any
     }
@@ -6749,7 +7235,15 @@ impl Module {
     /// `V7-D2` (`-instcombine` pre-remat cleanup): folds integer, bitmask, select,
     /// and strict-FP-safe float identities exposed by `rust_sccp` / `rust_bdce` /
     /// `rust_dse` right before `sink_and_rematerialize()`.
+    #[cfg(test)]
     fn rust_instcombine_pre_remat(&mut self) -> bool {
+        let mut cache = CfgAnalysis::default();
+        self.rust_instcombine_pre_remat_cached(&mut cache)
+    }
+
+    /// Cached [`Self::rust_instcombine_pre_remat`] reusing `reached` from `cache`.
+    fn rust_instcombine_pre_remat_cached(&mut self, cache: &mut CfgAnalysis) -> bool {
+        let reached = cache.ensure_reached(self);
         let ni = self.insts.len();
         let mut repl: Vec<Option<V>> = vec![None; ni];
         let mut zero_int_repls: Vec<(u32, Ty)> = Vec::new();
@@ -6786,7 +7280,10 @@ impl Module {
                     | (TypeDef::Half, Const::Half(0x3c00))
             )
         };
-        for blk in &self.blocks {
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
             for &id in &blk.body {
                 let ty = self.insts[id as usize].ty;
                 // Exact select simplifications (integer, float, pointer, bool).
@@ -7049,6 +7546,7 @@ impl Module {
         }
         if any {
             self.rewrite_values(&repl);
+            cache.invalidate_values();
         }
         any
     }
@@ -11077,6 +11575,23 @@ impl Module {
         kinds
     }
 
+    fn merge_cached(&mut self, passes: u32, cfg: OptConfig, cache: &mut CfgAnalysis) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        if cache.tree.is_some() {
+            cache.record_cfg_hit();
+        } else {
+            cache.tree = Some(self.dominator_tree());
+            cache.record_cfg_rebuild();
+        }
+        let changed = self.merge(passes, cfg, &mut cache.tree);
+        if changed {
+            cache.invalidate_values();
+        }
+        changed
+    }
+
     /// One walk over the dominator tree (`tree`, made here when the caller has none).
     /// Returns whether anything changed.
     fn merge(&mut self, passes: u32, cfg: OptConfig, tree: &mut Option<Tree>) -> bool {
@@ -11782,8 +12297,15 @@ impl Module {
     /// across lanes (`67-moist-larp` `4282b19`, `moistman7`, GPL-3.0-or-later,
     /// W12D-9a).
     fn drop_dead_insts(&mut self) {
+        let mut cache = CfgAnalysis::default();
+        self.drop_dead_insts_cached(&mut cache);
+    }
+
+    /// Cached [`Self::drop_dead_insts`] reusing `reached` from `cache` and
+    /// invalidating only value caches if any instruction was removed.
+    fn drop_dead_insts_cached(&mut self, cache: &mut CfgAnalysis) -> bool {
         let effects = self.effects();
-        let reached = self.reached();
+        let reached = cache.ensure_reached(self);
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mut shared_stores: Vec<Vec<u32>> = vec![Vec::new(); self.globals.len()];
@@ -11864,15 +12386,31 @@ impl Module {
                 mark(&mut live, &mut work, v);
             });
         }
+        let mut dropped = false;
         for (b, blk) in self.blocks.iter_mut().enumerate() {
             if reached[b] {
+                let old_body = blk.body.len();
+                let old_phis = blk.phis.len();
                 blk.body.retain(|&i| live[i as usize]);
                 blk.phis.retain(|&i| live[i as usize]);
+                dropped |= blk.body.len() != old_body || blk.phis.len() != old_phis;
             } else {
+                dropped |= !blk.body.is_empty() || !blk.phis.is_empty();
                 blk.body.clear();
                 blk.phis.clear();
             }
         }
+        if dropped {
+            cache.invalidate_values();
+        }
+        dropped
+    }
+
+    fn drop_dead_cached(&mut self, cache: &mut CfgAnalysis) -> bool {
+        let dropped = self.drop_dead_insts_cached(cache);
+        self.drop_unused_functions();
+        self.drop_unused_tables();
+        dropped
     }
 
     pub(super) fn drop_dead(&mut self) {
@@ -19107,11 +19645,11 @@ impl Module {
 
     /// Expanded 2-pass dominator-tree LCA sinking of pure `<=1` VGPR-operand ops
     /// and constant-row CBV loads (`LARP_SHADER_SINK_LCA`; `57-larp-more-better`, W9D+-5).
-    fn sink_to_lca(&mut self) -> bool {
+    fn sink_to_lca_cached(&mut self, cache: &mut CfgAnalysis) -> bool {
         if self.blocks.len() < 2 || self.insts.is_empty() {
             return false;
         }
-        let tree = self.dominator_tree();
+        let tree = cache.ensure_tree(self);
         if tree.order.len() < 2 {
             return false;
         }
@@ -19153,9 +19691,10 @@ impl Module {
             l.sort_unstable();
             l.dedup();
         }
-        let moved = self.sink_to_lca_pass(&tree, &depth, &block_loops);
+        let moved = self.sink_to_lca_pass(tree, &depth, &block_loops);
         if moved {
-            self.sink_to_lca_pass(&tree, &depth, &block_loops);
+            self.sink_to_lca_pass(tree, &depth, &block_loops);
+            cache.invalidate_values();
         }
         moved
     }
@@ -26791,6 +27330,119 @@ mod pr3145_tests {
                 ..m.opt_config_of(crate::emit::by_hash::OptProfile::Aggressive)
             }
         );
+    }
+
+    #[test]
+    fn cfg_analysis_caches_reuses_and_invalidates_cleanly() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let entry = m.new_block();
+        let t_blk = m.new_block();
+        let f_blk = m.new_block();
+        let join = m.new_block();
+        let g = m.private_global("g", i32t);
+        let k1 = m.i32(1);
+        let k2 = m.i32(2);
+        let k3 = m.i32(3);
+        let c_true = m.bool(true);
+        let x = m.load(entry, g);
+        let sum = m.bin(entry, Bin::Add, x, k1);
+        let _dead = m.bin(entry, Bin::Add, sum, k2);
+        // Non-constant branch first so no-op passes keep CFG intact.
+        let cond = m.cmp(entry, pred::NE, x, k3);
+        m.terminate(entry, Term::CondBr(cond, t_blk, f_blk));
+        let a = m.bin(t_blk, Bin::Add, x, k1);
+        m.terminate(t_blk, Term::Br(join));
+        let b = m.bin(f_blk, Bin::Add, x, k2);
+        m.terminate(f_blk, Term::Br(join));
+        let phi = m.phi(join, i32t);
+        m.set_phi(phi, vec![(a, t_blk), (b, f_blk)]);
+        m.store(join, g, phi);
+        m.terminate(join, Term::Ret);
+
+        let before = opt_stage0_stats();
+        let mut cache = CfgAnalysis::default();
+
+        // Cold build across SCCP, BDCE, DSE, instcombine, and pressure.
+        assert_eq!(m.rust_sccp_cached(&mut cache), (false, false));
+        assert!(!m.rust_bdce_cached(&mut cache));
+        assert!(!m.rust_dse_cached(&mut cache));
+        assert!(!m.rust_instcombine_pre_remat_cached(&mut cache));
+        assert_eq!(cache.rpo(&m)[0], entry);
+        let mut join_preds = cache.preds(&m)[join].clone();
+        join_preds.sort_unstable();
+        assert_eq!(join_preds, vec![t_blk, f_blk]);
+        assert_eq!(cache.idom(&m)[join], entry);
+        let _ = cache.ensure_natural_loops(&m);
+        let _ = cache.ensure_peak_live_vgpr(&m);
+        let V::Inst(cond_id) = cond else { panic!("expected inst cond") };
+        assert!(cache.ensure_def_use(&m).has_uses(cond_id));
+        let V::Inst(dead_id) = _dead else { panic!("expected inst dead") };
+        assert!(!cache.ensure_def_use(&m).has_uses(dead_id));
+        let V::Inst(a_id) = a else { panic!("expected inst a") };
+        let V::Inst(phi_id) = phi else { panic!("expected inst phi") };
+        assert_eq!(cache.ensure_def_use(&m).users_of(a_id), &[phi_id]);
+
+        let cfg_rebuilds_cold = cache.cfg_rebuilds;
+        let val_rebuilds_cold = cache.value_rebuilds;
+        let cfg_hits_cold = cache.cfg_hits;
+        let val_hits_cold = cache.value_hits;
+
+        // Repeated no-op pass sequence MUST produce 0 rebuilds and strictly higher hits.
+        assert_eq!(m.rust_sccp_cached(&mut cache), (false, false));
+        assert!(!m.rust_bdce_cached(&mut cache));
+        assert!(!m.rust_dse_cached(&mut cache));
+        assert!(!m.rust_instcombine_pre_remat_cached(&mut cache));
+        let _ = cache.ensure_natural_loops(&m);
+        let _ = cache.ensure_peak_live_vgpr(&m);
+        assert_eq!(cache.cfg_rebuilds, cfg_rebuilds_cold, "no-op passes must not rebuild CFG");
+        assert_eq!(cache.value_rebuilds, val_rebuilds_cold, "no-op passes must not rebuild values");
+        assert!(cache.cfg_hits > cfg_hits_cold, "expected CFG cache hits");
+        assert!(cache.value_hits > val_hits_cold, "expected value cache hits");
+
+        // Value-only mutation invalidates only values, keeping CFG/tree/loops warm.
+        assert!(m.drop_dead_insts_cached(&mut cache));
+        let _ = cache.ensure_tree(&m);
+        let _ = cache.ensure_natural_loops(&m);
+        assert_eq!(cache.cfg_rebuilds, cfg_rebuilds_cold, "value drop must preserve CFG cache");
+        let _ = cache.ensure_def_use(&m);
+        assert_eq!(cache.value_rebuilds, val_rebuilds_cold + 1, "value drop must invalidate def_use");
+
+        // CFG mutation (folding CondBr -> Br via SCCP) MUST invalidate CFG and rebuild cleanly.
+        m.blocks[entry].term = Some(Term::CondBr(c_true, t_blk, f_blk));
+        cache.invalidate_cfg();
+        let (changed, cfg_changed) = m.rust_sccp_cached(&mut cache);
+        assert!(changed && cfg_changed);
+        assert!(cache.cfg_rebuilds > cfg_rebuilds_cold, "CFG mutation must trigger rebuild");
+        assert!(!cache.ensure_reached(&m)[f_blk], "folded-away block must be unreachable");
+        m.verify().expect("valid SSA after cached SCCP fold");
+
+        let after = opt_stage0_stats();
+        assert!(after.1 > before.1, "global cfg_analysis_reused counter must increment");
+        assert!(after.2 > before.2, "global cfg_analysis_rebuilt counter must increment");
+
+        // Verify all 5 `REPLACE_OVERLAP_PINS` are strictly sorted and exist in `shaders/replace/`.
+        for w in REPLACE_OVERLAP_PINS.windows(2) {
+            assert!(w[0] < w[1], "REPLACE_OVERLAP_PINS must be strictly sorted");
+        }
+        let replace_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("shaders")
+            .join("replace");
+        if replace_dir.is_dir() {
+            let names: Vec<String> = std::fs::read_dir(&replace_dir)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+                .collect();
+            for &h in REPLACE_OVERLAP_PINS {
+                let prefix = format!("{h:016x}.");
+                assert!(
+                    names.iter().any(|n| n.starts_with(&prefix) && n.ends_with(".hlsl")),
+                    "expected shaders/replace/{prefix}*.hlsl for overlap pin {h:#018x}"
+                );
+            }
+        }
     }
 }
 

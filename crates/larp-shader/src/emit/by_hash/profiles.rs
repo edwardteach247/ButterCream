@@ -6,7 +6,9 @@
 // - `LARP_PROFILES_AUTO_BUDGET=1` (default OFF) routes 31/97 non-replacement-overlapping
 //   audited pins through `Auto`'s continuous per-loop VGPR pressure budget (preserving the
 //   5 `shaders/replace/` overlaps in that set: `2561af95`, `48e74d16`, `940c2635`,
-//   `d9fcb8a4`, `df11dcd0`).
+//   `d9fcb8a4`, `df11dcd0`, which are default-path dead under `LARP_SHADER_REPLACE=1`
+//   and retained strictly for `LARP_SHADER_REPLACE=0` fallback until replacement
+//   retirement completes).
 // - `LARP_RETIRE_PROFILE_PINS=1` (default OFF for safe A/B testing with `visual-guard` + `CardTimes`)
 //   retires all **36 redundant pins** covered by `Auto`'s generalized register-pressure budgeting
 //   (exact table `RETIRED_PIN_CANDIDATES` in `bitcode/opt.rs`, logged once with count `36/97`):
