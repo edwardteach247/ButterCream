@@ -276,14 +276,22 @@ pub(crate) fn is_disabled() -> bool {
 }
 
 /// Whether hardware ray tracing is disabled or expected to be disabled based on
-/// `LARP_HW_RT` and (if the host device already exists) RDNA 2 default-off.
+/// `DISABLED`, `legacy::compat().no_rt_miss` (Pascal/GTX 10, Polaris, etc.),
+/// `LARP_HW_RT`, and (if the host device already exists) RDNA 2 default-off.
 /// Never triggers lazy D3D12 device creation.
+#[inline]
+fn hw_rt_expected_off_for(disabled: bool, no_rt_miss: bool, asked: Option<bool>, rdna2: bool) -> bool {
+    disabled || no_rt_miss || !hw_rt_enabled_for(asked, rdna2)
+}
+
 pub(crate) fn hw_rt_expected_off() -> bool {
-    if DISABLED.load(Ordering::Acquire) {
-        return true;
-    }
     let rdna2 = host_if_ready().is_some_and(|h| h.is_amd_rdna2());
-    !hw_rt_enabled_for(parse_hw_rt_env(), rdna2)
+    hw_rt_expected_off_for(
+        DISABLED.load(Ordering::Acquire),
+        crate::legacy::compat().no_rt_miss,
+        parse_hw_rt_env(),
+        rdna2,
+    )
 }
 
 /// Whether hardware ray tracing is supported (`!no_rt_miss`) and expected to be enabled
@@ -292,7 +300,7 @@ pub(crate) fn hw_rt_expected_off() -> bool {
 /// for all 5 local RT shadow-ray shaders on RTX 20/30/40/50 and RDNA 3/4 GPUs).
 #[inline]
 pub(crate) fn expected_on() -> bool {
-    !crate::legacy::compat().no_rt_miss && !hw_rt_expected_off()
+    !hw_rt_expected_off()
 }
 
 #[inline]
@@ -20347,12 +20355,32 @@ mod live_parts_tests {
 
     #[test]
     fn hw_rt_enabled_policy_matrix() {
-        use crate::rt::hw_rt_enabled_for;
+        use crate::rt::{hw_rt_enabled_for, hw_rt_expected_off_for};
         // Default ON except AMD RDNA 2; explicit env overrides always win.
         assert!(hw_rt_enabled_for(None, false));
         assert!(!hw_rt_enabled_for(None, true));
         assert!(hw_rt_enabled_for(Some(true), true));
         assert!(!hw_rt_enabled_for(Some(false), false));
+
+        // `hw_rt_expected_off_for` must include `no_rt_miss` (Pascal/Polaris) and
+        // stay strictly equivalent to `!expected_on()` across all inputs.
+        for disabled in [false, true] {
+            for no_rt_miss in [false, true] {
+                for asked in [None, Some(false), Some(true)] {
+                    for rdna2 in [false, true] {
+                        let expected_off = disabled || no_rt_miss || !hw_rt_enabled_for(asked, rdna2);
+                        let got_off = hw_rt_expected_off_for(disabled, no_rt_miss, asked, rdna2);
+                        assert_eq!(
+                            got_off, expected_off,
+                            "mismatch for disabled={disabled} no_rt_miss={no_rt_miss} asked={asked:?} rdna2={rdna2}"
+                        );
+                        if no_rt_miss {
+                            assert!(got_off, "no_rt_miss must report hw_rt_expected_off=true");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

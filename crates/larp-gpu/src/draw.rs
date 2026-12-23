@@ -15525,6 +15525,9 @@ impl State {
             self.clear_miss_image(list, p);
             return;
         }
+        if !crate::rt::active() && self.rt_off_fog_skip(p) {
+            return;
+        }
         if !self.bind(list, p, true) {
             note_dropped();
             return;
@@ -23856,6 +23859,9 @@ impl State {
         if kind == DISPATCH && !crate::rt::active() && self.maybe_skip_sky_miss_cold(list, p) {
             return IndirectOutcome::Dropped;
         }
+        if kind == DISPATCH && !crate::rt::active() && self.rt_off_fog_skip(p) {
+            return IndirectOutcome::Dropped;
+        }
         // Full-res stochastic reflection spatial filters (`+64`) & water temporal
         // resolve (`-64`) indirect dispatch record alignment (`GimzzyLarp` Nerr 5.1/5.2),
         // validated against the argument resource bounds (`W9C-6` / `50-larp-nerr 32382ef`).
@@ -31877,6 +31883,13 @@ impl State {
                 _ => None,
             })
             .unwrap_or(u32::MAX)
+    }
+
+    #[inline]
+    fn rt_off_fog_skip(&self, p: &HostPipeline) -> bool {
+        p.stages
+            .first()
+            .is_some_and(|s| crate::pipeline::rt_off_fog_skip_dispatch(&s.shader.hash))
     }
 
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
