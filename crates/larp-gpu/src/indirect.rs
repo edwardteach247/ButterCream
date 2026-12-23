@@ -1050,6 +1050,45 @@ static CORNER_INDIRECT_NO_BUDGET: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static CORNER_MDEI_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CORNER_MDEI_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORNER_PREPASS_BATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CORNER_PREPASS_SOLO_DRAWS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CORNER_PREPASS_MDEI_DRAWS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Burn-in kill-switch for hoisting `CornerVs` indirect arg-expansion (both solo
+/// `n == 1` and multi-draw `n >= 2`) into `PrePass` / `PassGatherBatch`
+/// (`LARP_CORNER_PREPASS=0|off|false|no` disables; default ON when
+/// [`corner_mdei_enabled`] and [`mdei_pass_hoist_enabled`]).
+#[inline(always)]
+pub(crate) fn corner_prepass_enabled() -> bool {
+    if !corner_mdei_enabled() || !mdei_pass_hoist_enabled() {
+        return false;
+    }
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on =
+                parse_bool_default_on(std::env::var("LARP_CORNER_PREPASS").ok().as_deref());
+            tracing::info!(
+                on,
+                "indirect: hoist CornerVs arg-expand into PrePass (LARP_CORNER_PREPASS, Cycle 6C)"
+            );
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        on
+    }
+    init()
+}
 
 /// Default ON (`LARP_CORNER_MDEI=0|off|false|no` restores per-draw `CornerVs`
 /// indirect expansion). Requires [`corner_indirect_opt_enabled`] and [`mdei_enabled`].
@@ -1162,19 +1201,52 @@ pub(crate) fn corner_mdei_stats() -> (u64, u64) {
     )
 }
 
+/// Stage 0 counter: `PrePass` hoisted gather batches containing `CornerVs` draws,
+/// plus total solo (`n == 1`) and multi-draw MDEI (`n >= 2`) `CornerVs` draws hoisted.
+#[inline]
+pub(crate) fn note_corner_prepass_batch(solo_draws: u64, mdei_draws: u64) {
+    if solo_draws == 0 && mdei_draws == 0 {
+        return;
+    }
+    let b = CORNER_PREPASS_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if solo_draws > 0 {
+        CORNER_PREPASS_SOLO_DRAWS.fetch_add(solo_draws, std::sync::atomic::Ordering::Relaxed);
+    }
+    if mdei_draws > 0 {
+        CORNER_PREPASS_MDEI_DRAWS.fetch_add(mdei_draws, std::sync::atomic::Ordering::Relaxed);
+    }
+    if b == 1 || b.is_multiple_of(50_000) {
+        report_corner_indirect_stats();
+    }
+}
+
+/// Snapshot of `(corner_prepass_batches, corner_prepass_solo_draws, corner_prepass_mdei_draws)`.
+pub(crate) fn corner_prepass_stats() -> (u64, u64, u64) {
+    (
+        CORNER_PREPASS_BATCHES.load(std::sync::atomic::Ordering::Relaxed),
+        CORNER_PREPASS_SOLO_DRAWS.load(std::sync::atomic::Ordering::Relaxed),
+        CORNER_PREPASS_MDEI_DRAWS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn report_corner_indirect_stats() {
     let (corner_topo_elided, corner_indirect_cache_hits, corner_indirect_no_budget) =
         corner_indirect_stats();
     let (corner_mdei_batches, corner_mdei_draws) = corner_mdei_stats();
+    let (corner_prepass_batches, corner_prepass_solo_draws, corner_prepass_mdei_draws) =
+        corner_prepass_stats();
     tracing::info!(
         corner_topo_elided,
         corner_indirect_cache_hits,
         corner_indirect_no_budget,
         corner_mdei_batches,
         corner_mdei_draws,
-        "corner mesh indirect opt counters (LARP_CORNER_INDIRECT_OPT / LARP_CORNER_MDEI)"
+        corner_prepass_batches,
+        corner_prepass_solo_draws,
+        corner_prepass_mdei_draws,
+        "corner mesh indirect opt counters (LARP_CORNER_INDIRECT_OPT / LARP_CORNER_MDEI / LARP_CORNER_PREPASS)"
     );
 }
 
@@ -4028,6 +4100,9 @@ pub(crate) struct PassGatherRunDesc<'a> {
     pub src_offsets: &'a [u64],
     /// Contiguous CPU-packed prefix words (`src_offsets.len() * prefix_dw` dwords).
     pub prefix_words: &'a [u32],
+    /// Non-zero for Tier-A `CornerVs` arg-expansion (`corner_mdei_gather()` using
+    /// [`corner_mdei_header`]); `0` selects regular `mdei_gather()`.
+    pub corner_vpg: u32,
 }
 
 /// Role of one buffer barrier in a [`PassGatherPlan`].
@@ -4054,7 +4129,8 @@ pub(crate) struct PassGatherBarrierSpec {
     pub access_after: D3D12_BARRIER_ACCESS,
 }
 
-/// One coalesced `gather_cs` compute dispatch covering all pass draws sharing `(src_buf_raw, dst_buf_raw)`.
+/// One coalesced `gather_cs` / `corner_mdei_gather` compute dispatch covering all
+/// pass draws sharing `(src_buf_raw, dst_buf_raw, corner_vpg)`.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PassGatherDispatchSpec {
@@ -4063,6 +4139,8 @@ pub(crate) struct PassGatherDispatchSpec {
     pub jobs_offset_dw: u32,
     pub job_count: u32,
     pub groups_x: u32,
+    /// `0` = regular `mdei_gather()`, `> 0` = `corner_mdei_gather()` with `corner_mdei_header`.
+    pub corner_vpg: u32,
 }
 
 /// Deterministic compiled execution plan for one render-pass-boundary hoisted MDEI gather.
@@ -4087,12 +4165,18 @@ struct PassGatherDstRange {
     end: u64,
 }
 
-/// Reusable render-pass-boundary MDEI gather batcher (`V5-D3`).
+#[derive(Clone, Copy)]
+struct PassGatherJob {
+    raw: MdeiRawJob,
+    corner_vpg: u32,
+}
+
+/// Reusable render-pass-boundary MDEI gather batcher (`V5-D3` / Cycle 6C `CornerVs`).
 ///
-/// Collects deferred `gather_cs` argument-copy requests across all eligible indirect
-/// draw runs of a render pass (including prior-write-resolved slots whose source writes
-/// occurred earlier on the same `HostList` before `pass_boundary_epoch`, eliminating
-/// `skip_prior_write` drops without mid-pass Gfx<->Compute WFI switches).
+/// Collects deferred `gather_cs` and `corner_mdei_gather` argument-copy requests across
+/// all eligible indirect draw runs of a render pass (including prior-write-resolved slots
+/// whose source writes occurred earlier on the same `HostList` before `pass_boundary_epoch`,
+/// eliminating `skip_prior_write` and mid-pass `CornerVs` Gfx<->Compute WFI switches).
 #[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct PassGatherBatch {
@@ -4101,7 +4185,8 @@ pub(crate) struct PassGatherBatch {
     dst_bufs: Vec<usize>,
     dst_ranges: Vec<PassGatherDstRange>,
     prefix_words: Vec<u32>,
-    jobs: Vec<MdeiRawJob>,
+    jobs: Vec<PassGatherJob>,
+    has_corner_jobs: bool,
     run_count: usize,
     prior_write_jobs: u32,
 }
@@ -4125,6 +4210,7 @@ impl PassGatherBatch {
         self.dst_ranges.clear();
         self.prefix_words.clear();
         self.jobs.clear();
+        self.has_corner_jobs = false;
         self.run_count = 0;
         self.prior_write_jobs = 0;
     }
@@ -4170,7 +4256,11 @@ impl PassGatherBatch {
         if desc.src_buf_raw == desc.dst_buf_raw {
             return Err(PassGatherReject::AliasHazard);
         }
-        if !(3..=5).contains(&desc.args_len) {
+        if desc.corner_vpg != 0 {
+            if desc.args_len != 4 {
+                return Err(PassGatherReject::InvalidLayout);
+            }
+        } else if !(3..=5).contains(&desc.args_len) {
             return Err(PassGatherReject::InvalidLayout);
         }
         let min_stride = desc
@@ -4208,7 +4298,12 @@ impl PassGatherBatch {
         if dst_end > u64::from(u32::MAX) {
             return Err(PassGatherReject::OffsetOverflow);
         }
-        let arg_bytes = u64::from(desc.args_len) * 4;
+        // `CORNER_MDEI_GATHER_SOURCE` reads 3 dwords (12 B) from `src_args` and writes 4 dwords (16 B) to `dst_cmds`.
+        let arg_bytes = if desc.corner_vpg != 0 {
+            12
+        } else {
+            u64::from(desc.args_len) * 4
+        };
         for &src_off in desc.src_offsets {
             if !src_off.is_multiple_of(4) {
                 return Err(PassGatherReject::InvalidLayout);
@@ -4286,15 +4381,21 @@ impl PassGatherBatch {
         self.jobs.reserve(count);
         for (draw_i, &src_off) in desc.src_offsets.iter().enumerate() {
             let draw_u32 = draw_i as u32;
-            self.jobs.push(MdeiRawJob {
-                src_buf_idx: src_idx,
-                dst_buf_idx: dst_idx,
-                dst_dw: dst_base_dw + draw_u32 * desc.stride_dw,
-                src_dw: (src_off / 4) as u32,
-                prefix_dw: base_prefix_dw + draw_u32 * desc.prefix_dw,
-                prefix_len: desc.prefix_dw,
-                args_len: desc.args_len,
+            self.jobs.push(PassGatherJob {
+                raw: MdeiRawJob {
+                    src_buf_idx: src_idx,
+                    dst_buf_idx: dst_idx,
+                    dst_dw: dst_base_dw + draw_u32 * desc.stride_dw,
+                    src_dw: (src_off / 4) as u32,
+                    prefix_dw: base_prefix_dw + draw_u32 * desc.prefix_dw,
+                    prefix_len: desc.prefix_dw,
+                    args_len: desc.args_len,
+                },
+                corner_vpg: desc.corner_vpg,
             });
+        }
+        if desc.corner_vpg != 0 {
+            self.has_corner_jobs = true;
         }
         if desc.src_write_epoch > 0 {
             self.prior_write_jobs = self.prior_write_jobs.saturating_add(count_u32);
@@ -4355,11 +4456,19 @@ impl PassGatherBatch {
             });
         }
 
-        // Group jobs by `(src_buf_idx, dst_buf_idx)` so all draws in the render pass
-        // sharing the same `(src_buf, dst_buf)` execute in ONE single `Dispatch`.
-        let mut sorted: Vec<MdeiRawJob> = self.jobs.clone();
-        if self.src_bufs.len() > 1 || self.dst_bufs.len() > 1 {
-            sorted.sort_unstable_by_key(|j| (j.src_buf_idx, j.dst_buf_idx));
+        // Group jobs with all regular (`corner_vpg == 0`) first and all `CornerVs`
+        // (`corner_vpg != 0`) second, then by `(src_buf_idx, dst_buf_idx, corner_vpg)`,
+        // so each gather PSO binds at most once and consecutive dispatches reuse t0/u0.
+        let mut sorted: Vec<PassGatherJob> = self.jobs.clone();
+        if self.src_bufs.len() > 1 || self.dst_bufs.len() > 1 || self.has_corner_jobs {
+            sorted.sort_unstable_by_key(|j| {
+                (
+                    j.corner_vpg != 0,
+                    j.raw.src_buf_idx,
+                    j.raw.dst_buf_idx,
+                    j.corner_vpg,
+                )
+            });
         }
 
         let mut upload_words = Vec::with_capacity(self.prefix_words.len() + sorted.len() * 5);
@@ -4367,11 +4476,21 @@ impl PassGatherBatch {
         let mut dispatches = Vec::with_capacity(self.src_bufs.len().max(1));
         let mut idx = 0usize;
         while idx < sorted.len() {
-            let pair = (sorted[idx].src_buf_idx, sorted[idx].dst_buf_idx);
+            let key = (
+                sorted[idx].raw.src_buf_idx,
+                sorted[idx].raw.dst_buf_idx,
+                sorted[idx].corner_vpg,
+            );
             let jobs_offset_dw = upload_words.len() as u32;
             let mut job_count = 0u32;
-            while idx < sorted.len() && (sorted[idx].src_buf_idx, sorted[idx].dst_buf_idx) == pair {
-                let j = sorted[idx];
+            while idx < sorted.len()
+                && (
+                    sorted[idx].raw.src_buf_idx,
+                    sorted[idx].raw.dst_buf_idx,
+                    sorted[idx].corner_vpg,
+                ) == key
+            {
+                let j = sorted[idx].raw;
                 upload_words.extend_from_slice(&[
                     j.dst_dw,
                     j.src_dw,
@@ -4383,11 +4502,12 @@ impl PassGatherBatch {
                 idx += 1;
             }
             dispatches.push(PassGatherDispatchSpec {
-                src_buf_raw: self.src_bufs[usize::from(pair.0)],
-                dst_buf_raw: self.dst_bufs[usize::from(pair.1)],
+                src_buf_raw: self.src_bufs[usize::from(key.0)],
+                dst_buf_raw: self.dst_bufs[usize::from(key.1)],
                 jobs_offset_dw,
                 job_count,
                 groups_x: job_count.div_ceil(64),
+                corner_vpg: key.2,
             });
         }
 
@@ -4462,7 +4582,8 @@ unsafe fn emit_pass_gather_barriers(
 
 /// Records a compiled [`PassGatherPlan`] immediately BEFORE a render pass begins:
 /// 1. ONE pre-barrier group (`plan.pre_barriers`),
-/// 2. ONE `gather_cs` RS+PSO bind + coalesced `Dispatch` per unique `(src_buf, dst_buf)`,
+/// 2. `mdei_gather` RS+PSO bind once for all `corner_vpg == 0` dispatches, then
+///    `corner_mdei_gather` RS+PSO bind once for all `corner_vpg != 0` dispatches,
 /// 3. ONE post-barrier group (`plan.post_barriers`: `COMPUTE UAV -> EXECUTE_INDIRECT`).
 ///
 /// Caller is responsible for ensuring all raw `ID3D12Resource` pointers in `plan` stay
@@ -4479,15 +4600,31 @@ pub(crate) fn record_pass_gather_plan(
     if plan.dispatches.is_empty() || plan.total_jobs == 0 {
         return false;
     }
-    let Some(g) = mdei_gather() else {
-        return false;
+    let need_regular = plan.dispatches.iter().any(|d| d.corner_vpg == 0);
+    let need_corner = plan.dispatches.iter().any(|d| d.corner_vpg != 0);
+    let regular_g = if need_regular {
+        let Some(g) = mdei_gather() else {
+            return false;
+        };
+        Some(g)
+    } else {
+        None
+    };
+    let corner_g = if need_corner {
+        let Some(g) = corner_mdei_gather() else {
+            return false;
+        };
+        Some(g)
+    } else {
+        None
     };
     let Some((_upload_buf, upload_gpu)) = mdei_alloc_upload(&plan.upload_words) else {
         return false;
     };
     // Resolve all GPU virtual addresses up front before emitting any barriers or dispatches
     // so failure cannot leave an unmatched pre-barrier on the list.
-    let mut resolved: Vec<(u64, u64, u32, u32, u32)> = Vec::with_capacity(plan.dispatches.len());
+    let mut resolved: Vec<(u64, u64, u32, u32, u32, u32)> =
+        Vec::with_capacity(plan.dispatches.len());
     for d in &plan.dispatches {
         let src_ptr = d.src_buf_raw as *mut std::ffi::c_void;
         let dst_ptr = d.dst_buf_raw as *mut std::ffi::c_void;
@@ -4498,27 +4635,52 @@ pub(crate) fn record_pass_gather_plan(
         ) else {
             return false;
         };
-        let (src_gpu, dst_gpu) = unsafe { (src_res.GetGPUVirtualAddress(), dst_res.GetGPUVirtualAddress()) };
+        let (src_gpu, dst_gpu) =
+            unsafe { (src_res.GetGPUVirtualAddress(), dst_res.GetGPUVirtualAddress()) };
         if src_gpu == 0 || dst_gpu == 0 {
             return false;
         }
-        resolved.push((src_gpu, dst_gpu, d.jobs_offset_dw, d.job_count, d.groups_x));
+        resolved.push((
+            src_gpu,
+            dst_gpu,
+            d.jobs_offset_dw,
+            d.job_count,
+            d.groups_x,
+            d.corner_vpg,
+        ));
     }
 
     // 1. ONE deduplicated pre-barrier group (sources -> COMPUTE SRV, dsts -> COMPUTE UAV WAR).
     // SAFETY: open command list; every buffer pointer in `plan` is live and validated above.
     unsafe { emit_pass_gather_barriers(list7, &plan.pre_barriers) };
 
-    // 2. ONE compute RS+PSO bind + coalesced `gather_cs` dispatch(es).
-    // SAFETY: open command list; `g.root`/`g.pso` are immortal; `upload_gpu` is fence-guarded.
+    // 2. Bind each gather PSO at most once (resetting root SRV/UAV caches on root sig switch).
+    // SAFETY: open command list; `regular_g`/`corner_g` are immortal; `upload_gpu` is fence-guarded.
     unsafe {
-        list.SetComputeRootSignature(&g.root);
-        list.SetPipelineState(&g.pso);
-        list.SetComputeRootShaderResourceView(2, upload_gpu);
+        let mut bound_corner: Option<bool> = None;
         let mut last_src_gpu = u64::MAX;
         let mut last_dst_gpu = u64::MAX;
-        for &(src_gpu, dst_gpu, jobs_off_dw, job_count, groups_x) in &resolved {
-            let header = [job_count, jobs_off_dw, 0u32, 0u32];
+        for &(src_gpu, dst_gpu, jobs_off_dw, job_count, groups_x, corner_vpg) in &resolved {
+            let is_corner = corner_vpg != 0;
+            if bound_corner != Some(is_corner) {
+                let g = if is_corner {
+                    corner_g.expect("validated corner_g")
+                } else {
+                    regular_g.expect("validated regular_g")
+                };
+                list.SetComputeRootSignature(&g.root);
+                list.SetPipelineState(&g.pso);
+                list.SetComputeRootShaderResourceView(2, upload_gpu);
+                // Switching root signatures invalidates all compute root args.
+                last_src_gpu = u64::MAX;
+                last_dst_gpu = u64::MAX;
+                bound_corner = Some(is_corner);
+            }
+            let header = if is_corner {
+                corner_mdei_header(job_count, jobs_off_dw, corner_vpg)
+            } else {
+                [job_count, jobs_off_dw, 0u32, 0u32]
+            };
             list.SetComputeRoot32BitConstants(0, 4, header.as_ptr().cast(), 0);
             if src_gpu != last_src_gpu {
                 list.SetComputeRootShaderResourceView(1, src_gpu);
@@ -5643,6 +5805,7 @@ mod tests {
                 src_write_epoch: 0,
                 src_offsets: &o1,
                 prefix_words: &p1,
+                corner_vpg: 0,
             }),
             Ok(4)
         );
@@ -5661,6 +5824,7 @@ mod tests {
                 src_write_epoch: 10,
                 src_offsets: &o2,
                 prefix_words: &p2,
+                corner_vpg: 0,
             }),
             Ok(65)
         );
@@ -5677,6 +5841,7 @@ mod tests {
         assert_eq!(plan.dispatches[0].dst_buf_raw, 0x9000);
         assert_eq!(plan.dispatches[0].job_count, 69);
         assert_eq!(plan.dispatches[0].groups_x, 2, "ceil(69 / 64) == 2 threadgroups");
+        assert_eq!(plan.dispatches[0].corner_vpg, 0);
 
         // Verify barrier ordering & exact D3D12 sync/access masks:
         // Pre-barrier group: [src 0x1000 writer -> COMPUTE SRV, dst 0x9000 EXECUTE_INDIRECT -> COMPUTE UAV WAR].
@@ -5735,6 +5900,7 @@ mod tests {
             src_write_epoch: 20,
             src_offsets: &[0],
             prefix_words: &pre,
+            corner_vpg: 0,
         };
 
         // Mid-pass write (`src_write_epoch > pass_boundary_epoch`) MUST be rejected!
@@ -5994,6 +6160,197 @@ mod tests {
         let (b1, d1) = corner_mdei_stats();
         assert_eq!(b1 - b0, 2);
         assert_eq!(d1 - d0, 66);
+
+        let (pb0, ps0, pm0) = corner_prepass_stats();
+        note_corner_prepass_batch(0, 0);
+        assert_eq!(corner_prepass_stats(), (pb0, ps0, pm0));
+        note_corner_prepass_batch(3, 12);
+        note_corner_prepass_batch(1, 0);
+        let (pb1, ps1, pm1) = corner_prepass_stats();
+        assert_eq!(pb1 - pb0, 2);
+        assert_eq!(ps1 - ps0, 4);
+        assert_eq!(pm1 - pm0, 12);
+    }
+
+    #[test]
+    fn pass_gather_batch_groups_mixed_regular_and_corner_vpg_with_single_barriers() {
+        let mut batch = PassGatherBatch::new();
+        batch.begin_pass(5);
+
+        // Interleave CornerVs vpg=384 solo, regular, CornerVs vpg=192 MDEI, CornerVs vpg=384 MDEI
+        // sharing (src=0x1000, dst=0x9000), plus a second CornerVs source 0x2000.
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc {
+                src_buf_raw: 0x1000,
+                dst_buf_raw: 0x9000,
+                dst_off: 0,
+                stride_dw: 4,
+                prefix_dw: 0,
+                args_len: 4,
+                src_write_epoch: 4,
+                src_offsets: &[12],
+                prefix_words: &[],
+                corner_vpg: 384,
+            }),
+            Ok(1)
+        );
+        let reg_pre = [10u32, 11, 20, 21];
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc {
+                src_buf_raw: 0x1000,
+                dst_buf_raw: 0x9000,
+                dst_off: 256,
+                stride_dw: 6,
+                prefix_dw: 2,
+                args_len: 4,
+                src_write_epoch: 0,
+                src_offsets: &[64, 80],
+                prefix_words: &reg_pre,
+                corner_vpg: 0,
+            }),
+            Ok(2)
+        );
+        let c192_pre = [30u32, 31, 40, 41];
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc {
+                src_buf_raw: 0x1000,
+                dst_buf_raw: 0x9000,
+                dst_off: 512,
+                stride_dw: 6,
+                prefix_dw: 2,
+                args_len: 4,
+                src_write_epoch: 5,
+                src_offsets: &[128, 140],
+                prefix_words: &c192_pre,
+                corner_vpg: 192,
+            }),
+            Ok(2)
+        );
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc {
+                src_buf_raw: 0x1000,
+                dst_buf_raw: 0x9000,
+                dst_off: 768,
+                stride_dw: 4,
+                prefix_dw: 0,
+                args_len: 4,
+                src_write_epoch: 5,
+                src_offsets: &[160, 172],
+                prefix_words: &[],
+                corner_vpg: 384,
+            }),
+            Ok(2)
+        );
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc {
+                src_buf_raw: 0x2000,
+                dst_buf_raw: 0x9000,
+                dst_off: 1024,
+                stride_dw: 4,
+                prefix_dw: 0,
+                args_len: 4,
+                src_write_epoch: 0,
+                src_offsets: &[0],
+                prefix_words: &[],
+                corner_vpg: 384,
+            }),
+            Ok(1)
+        );
+
+        let plan = batch.build_plan(false).expect("mixed plan");
+        assert_eq!(plan.total_jobs, 8);
+        assert_eq!(plan.prior_write_jobs, 5);
+        // ONE shared pre-barrier group (2 unique srcs + 1 unique dst) & ONE post-barrier group (1 unique dst).
+        assert_eq!(plan.pre_barriers.len(), 3);
+        assert_eq!(
+            plan.pre_barriers.iter().filter(|b| b.role == PassGatherBarrierRole::SrcReadReady).count(),
+            2
+        );
+        assert_eq!(
+            plan.pre_barriers.iter().filter(|b| b.role == PassGatherBarrierRole::DstWriteWar).count(),
+            1
+        );
+        assert_eq!(plan.post_barriers.len(), 1);
+        assert_eq!(plan.post_barriers[0].role, PassGatherBarrierRole::DstIndirectReady);
+
+        // Regular (`corner_vpg == 0`) first, then `CornerVs` grouped by `(src_buf_raw, dst_buf_raw, corner_vpg)`.
+        assert_eq!(plan.dispatches.len(), 4);
+        assert_eq!(
+            (plan.dispatches[0].src_buf_raw, plan.dispatches[0].dst_buf_raw, plan.dispatches[0].corner_vpg, plan.dispatches[0].job_count),
+            (0x1000, 0x9000, 0, 2)
+        );
+        assert_eq!(
+            (plan.dispatches[1].src_buf_raw, plan.dispatches[1].dst_buf_raw, plan.dispatches[1].corner_vpg, plan.dispatches[1].job_count),
+            (0x1000, 0x9000, 192, 2)
+        );
+        assert_eq!(
+            (plan.dispatches[2].src_buf_raw, plan.dispatches[2].dst_buf_raw, plan.dispatches[2].corner_vpg, plan.dispatches[2].job_count),
+            (0x1000, 0x9000, 384, 3)
+        );
+        assert_eq!(
+            (plan.dispatches[3].src_buf_raw, plan.dispatches[3].dst_buf_raw, plan.dispatches[3].corner_vpg, plan.dispatches[3].job_count),
+            (0x2000, 0x9000, 384, 1)
+        );
+        // Header encoding matches `corner_mdei_header` for every corner dispatch.
+        for d in &plan.dispatches[1..] {
+            assert_eq!(
+                corner_mdei_header(d.job_count, d.jobs_offset_dw, d.corner_vpg),
+                [d.job_count, d.jobs_offset_dw, d.corner_vpg, ONE_DIM_MESH]
+            );
+        }
+        // Solo CornerVs vpg=384 job 0 from src=0x1000 packs `[dst_dw=0, src_dw=3, pre_dw=0, pre_len=0, args_len=4]`.
+        // The later two vpg=384 jobs were pushed after 8 prefix dwords (reg_pre + c192_pre); `pre_len=0` skips reading `pre_dw`.
+        let j_384 = plan.dispatches[2].jobs_offset_dw as usize;
+        assert_eq!(&plan.upload_words[j_384..j_384 + 5], &[0, 3, 0, 0, 4]);
+        assert_eq!(&plan.upload_words[j_384 + 5..j_384 + 10], &[192, 40, 8, 0, 4]);
+        assert_eq!(&plan.upload_words[j_384 + 10..j_384 + 15], &[196, 43, 8, 0, 4]);
+
+        // CornerVs validates 12-byte (3-dword) source reads and 16-byte (4-dword) dest writes.
+        // At `u32::MAX - 15` (0xFFFF_FFF0): +12 = 0xFFFF_FFFC fits (CornerVs Ok), while +16 overflows (regular Err).
+        let mut corner_edge = PassGatherBatch::new();
+        corner_edge.begin_pass(1);
+        let ok_corner = PassGatherRunDesc {
+            src_buf_raw: 0x3000,
+            dst_buf_raw: 0x9000,
+            dst_off: 0,
+            stride_dw: 4,
+            prefix_dw: 0,
+            args_len: 4,
+            src_write_epoch: 0,
+            src_offsets: &[u64::from(u32::MAX) - 15],
+            prefix_words: &[],
+            corner_vpg: 256,
+        };
+        assert_eq!(corner_edge.push_run(ok_corner), Ok(1));
+        assert_eq!(
+            corner_edge.push_run(PassGatherRunDesc {
+                dst_off: 256,
+                corner_vpg: 0,
+                ..ok_corner
+            }),
+            Err(PassGatherReject::OffsetOverflow)
+        );
+        assert_eq!(
+            corner_edge.push_run(PassGatherRunDesc {
+                dst_off: 256,
+                src_offsets: &[u64::from(u32::MAX) - 11],
+                ..ok_corner
+            }),
+            Err(PassGatherReject::OffsetOverflow)
+        );
+        assert_eq!(
+            corner_edge.push_run(PassGatherRunDesc { dst_off: 256, args_len: 3, ..ok_corner }),
+            Err(PassGatherReject::InvalidLayout)
+        );
+        assert_eq!(
+            corner_edge.push_run(PassGatherRunDesc { dst_off: 256, args_len: 5, ..ok_corner }),
+            Err(PassGatherReject::InvalidLayout)
+        );
+        assert_eq!(
+            corner_edge.push_run(PassGatherRunDesc { dst_off: 256, stride_dw: 3, ..ok_corner }),
+            Err(PassGatherReject::InvalidLayout)
+        );
+        assert_eq!(corner_edge.job_count(), 1);
     }
 
     #[test]

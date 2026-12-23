@@ -25240,11 +25240,30 @@ impl State {
                 batch.clear();
             }
         }
-        let allow_pass_hoist = mdei_base_eligible
-            && !corner_mdei
+        let allow_corner_prepass = corner_mdei
+            && mdei_base_eligible
             && !is_compute
-            && pass_hoist_mode != PassHoistMode::Off
-            && pass_hoist_epoch_allows(self.pass_boundary_epoch, cur_ind_epoch, self.pass_has_drawn);
+            && corner_prepass_allowed(
+                crate::indirect::corner_prepass_enabled(),
+                pass_hoist_mode,
+                self.pass_boundary_epoch,
+                cur_ind_epoch,
+                self.pass_has_drawn,
+                p.any_uav_writes || p.any_stores,
+                p.window_visibility_barrier,
+            );
+        let allow_pass_hoist = mdei_base_eligible
+            && !is_compute
+            && if corner_mdei {
+                allow_corner_prepass
+            } else {
+                pass_hoist_mode != PassHoistMode::Off
+                    && pass_hoist_epoch_allows(
+                        self.pass_boundary_epoch,
+                        cur_ind_epoch,
+                        self.pass_has_drawn,
+                    )
+            };
         let prior_indirect_hazard =
             if mdei_base_eligible && (!(allow_inline || allow_pass_hoist) || cfg!(feature = "diagnostics")) {
                 list.has_indirect_hazard_for(bounded_raw as usize, at, u64::from(exec_stride))
@@ -25305,7 +25324,11 @@ impl State {
                 && !(p.any_uav_writes || p.any_stores)
                 && !p.window_visibility_barrier
                 && matches!(exec_kind, DRAW | INDEXED)
-                && crate::indirect::mdei_gather_ready()
+                && if corner_mdei {
+                    crate::indirect::corner_mdei_gather_ready()
+                } else {
+                    crate::indirect::mdei_gather_ready()
+                }
                 && self.can_queue_prepass_with_current_state(cur_list_id);
             if !can_stay_prepass {
                 self.flush_prepass_queue_cold(list);
@@ -25395,6 +25418,9 @@ impl State {
             if !re_ran {
                 why("prepare failed");
                 return IndirectOutcome::Dropped;
+            }
+            if corner_mdei {
+                self.ensure_corner_triangle_topology(list);
             }
         }
         let (_keep_corner_dst, submit_raw, submit_at) = if corner_mdei {
@@ -26155,7 +26181,7 @@ impl State {
             return false;
         }
         if self.mdei_run.prepass_pending
-            && (corner_vpg != 0
+            && (!allow_pass_hoist
                 || !matches!(exec_kind, DRAW | INDEXED)
                 || is_compute
                 || p.any_uav_writes
@@ -26177,8 +26203,16 @@ impl State {
         }
         self.mdei_run.direct = false;
         if corner_vpg != 0 {
-            self.mdei_run.inline_gather = true;
-            self.mdei_run.pass_hoist = false;
+            if allow_pass_hoist && !p.window_visibility_barrier && !(p.any_uav_writes || p.any_stores) {
+                self.mdei_run.pass_hoist = true;
+                self.mdei_run.inline_gather = false;
+                if self.pass_boundary_epoch == u64::MAX {
+                    self.pass_boundary_epoch = list.indirect_epoch();
+                }
+            } else {
+                self.mdei_run.inline_gather = true;
+                self.mdei_run.pass_hoist = false;
+            }
         } else if hazard_after_prep {
             if allow_pass_hoist && !allow_inline {
                 self.mdei_run.pass_hoist = true;
@@ -26467,7 +26501,7 @@ impl State {
                             && let Some(src_buf_idx) = self.mdei_run.intern_buf_raw(bounded_raw as usize)
                         {
                             if hazard_now && !self.mdei_run.inline_gather {
-                                if allow_pass_hoist && !allow_inline {
+                                if allow_pass_hoist && (corner_vpg != 0 || !allow_inline) {
                                     self.mdei_run.pass_hoist = true;
                                     if self.pass_boundary_epoch == u64::MAX {
                                         self.pass_boundary_epoch = list.indirect_epoch();
@@ -27516,8 +27550,13 @@ impl State {
         let plain_sig_raw = self.mdei_run.plain_sig_raw as *mut std::ffi::c_void;
 
         let mode = mdei_pass_hoist_mode();
+        let corner_prepass_on = corner_vpg != 0 && crate::indirect::corner_prepass_enabled();
         let min_run = if corner_vpg != 0 {
-            2
+            if pass_hoist && mode == PassHoistMode::PrePass && corner_prepass_on {
+                1
+            } else {
+                2
+            }
         } else if direct {
             crate::indirect::mdei_direct_min_run()
         } else if inline_gather {
@@ -27529,30 +27568,54 @@ impl State {
         } else {
             crate::indirect::mdei_min_run()
         };
-        let defer_prepass = corner_vpg == 0
-            && pass_hoist
-            && mode == PassHoistMode::PrePass
-            && !compute
-            && !writes_uav
-            && !self.pass_has_drawn
-            && !self.mdei_run.window_visibility_barrier
-            && n >= min_run
-            && crate::indirect::mdei_gather_ready()
-            && self.can_defer_prepass_entry(list);
+        let gather_ready = if corner_vpg != 0 {
+            crate::indirect::corner_mdei_gather_ready()
+        } else {
+            crate::indirect::mdei_gather_ready()
+        };
+        let defer_prepass = mdei_defer_prepass_ok(
+            corner_vpg,
+            corner_prepass_on,
+            pass_hoist,
+            mode,
+            compute,
+            writes_uav,
+            self.pass_has_drawn,
+            self.mdei_run.window_visibility_barrier,
+            n,
+            min_run,
+            gather_ready,
+            self.can_defer_prepass_entry(list),
+        );
 
         if defer_prepass {
-            match self.try_emit_mdei_batch(list, kind, compute, direct, true) {
-                MdeiEmitOutcome::StagedPrepass => {
+            if corner_vpg != 0 && n == 1 {
+                if self.try_stage_corner_solo_prepass(list, corner_vpg, plain_sig_raw as usize) {
                     self.mdei_run.clear_for_reuse();
                     self.clear_mdei_ff_deferred();
                     return;
                 }
-                MdeiEmitOutcome::Emitted => {
-                    self.finish_mdei_flush(list, kind, compute, writes_uav, window_visibility_barrier);
-                    return;
+            } else {
+                match self.try_emit_mdei_batch(list, kind, compute, direct, true) {
+                    MdeiEmitOutcome::StagedPrepass => {
+                        self.mdei_run.clear_for_reuse();
+                        self.clear_mdei_ff_deferred();
+                        return;
+                    }
+                    MdeiEmitOutcome::Emitted => {
+                        self.finish_mdei_flush(list, kind, compute, writes_uav, window_visibility_barrier);
+                        return;
+                    }
+                    MdeiEmitOutcome::Failed => {}
                 }
-                MdeiEmitOutcome::Failed => {}
             }
+        }
+        // If `CornerVs` `PrePass` deferral was unavailable or rejected, fall back cleanly
+        // to existing `inline_gather` (`n >= 2`) or `expand_corner_mesh_draw` (`n == 1`)
+        // without ever emitting a mid-pass `hoist_pass_gathers` switch.
+        if corner_vpg != 0 && self.mdei_run.pass_hoist {
+            self.mdei_run.pass_hoist = false;
+            self.mdei_run.inline_gather = true;
         }
 
         // Before emitting Draw #0 (or any non-prepass run/fallback), flush all
@@ -27563,7 +27626,7 @@ impl State {
                 list.id(),
                 crate::host::frame_compiler::PodFallbackReason::Indirect,
             );
-            let baseline = self.snapshot_prepass_entry(0, 0, 0, 0, kind, false, false);
+            let baseline = self.snapshot_prepass_entry(0, 0, 0, 0, kind, false, false, corner_vpg);
             debug_assert!(
                 baseline.is_some(),
                 "active MDEI run while prepass_pending must be snapshottable"
@@ -28025,7 +28088,7 @@ impl State {
         let corner_vpg = self.mdei_run.corner_verts_per_group;
         let inline_gather = !direct && self.mdei_run.inline_gather;
         let pass_hoist = !direct && !inline_gather && self.mdei_run.pass_hoist;
-        debug_assert!(corner_vpg == 0 || (inline_gather && !direct && !pass_hoist));
+        debug_assert!(corner_vpg == 0 || (!direct && (inline_gather || pass_hoist)));
         let root_raw_ptr = self.mdei_run.root_raw as *mut std::ffi::c_void;
         // SAFETY: `p.root` stays alive for all in-flight lists via `host::retire`.
         let Some(root_sig) = (unsafe { ID3D12RootSignature::from_raw_borrowed(&root_raw_ptr) }) else {
@@ -28401,6 +28464,14 @@ impl State {
             if mode == PassHoistMode::PrePass && self.pass_has_drawn {
                 return MdeiEmitOutcome::Failed;
             }
+            // Cycle 6C: `CornerVs` `pass_hoist` is strictly `PrePass`-deferred (never mid-pass).
+            if corner_vpg != 0
+                && (mode != PassHoistMode::PrePass
+                    || !allow_defer_prepass
+                    || !crate::indirect::corner_prepass_enabled())
+            {
+                return MdeiEmitOutcome::Failed;
+            }
             let reset_per_run = mode == PassHoistMode::Legacy;
             let boundary_epoch = if self.pass_boundary_epoch == u64::MAX {
                 list.indirect_epoch()
@@ -28411,7 +28482,10 @@ impl State {
                 .prepass_queue
                 .as_deref()
                 .is_some_and(|q| !q.entries.is_empty());
-            let will_defer_prepass = allow_defer_prepass && mode == PassHoistMode::PrePass && !self.pass_has_drawn;
+            let will_defer_prepass = allow_defer_prepass
+                && mode == PassHoistMode::PrePass
+                && !self.pass_has_drawn
+                && (corner_vpg == 0 || crate::indirect::corner_prepass_enabled());
             let batch_non_empty = self.pass_gather_batch.as_deref().is_some_and(|b| !b.is_empty());
             let batch_epoch = self
                 .pass_gather_batch
@@ -28443,6 +28517,7 @@ impl State {
                     kind,
                     vbv_count > 0,
                     has_ibv,
+                    corner_vpg,
                 ) else {
                     return MdeiEmitOutcome::Failed;
                 };
@@ -28454,37 +28529,22 @@ impl State {
                 let batch = self
                     .pass_gather_batch
                     .get_or_insert_with(|| Box::new(crate::indirect::PassGatherBatch::new()));
-                if reset_per_run {
-                    stage_mdei_run_into_pass_batch_with_epoch(
-                        batch,
-                        boundary_epoch,
-                        boundary_epoch,
-                        dst_buf.as_raw() as usize,
-                        dst_off,
-                        stride_dw,
-                        prefix_dw,
-                        args_dw,
-                        &self.mdei_run.buf_raws,
-                        &self.mdei_run.entry_scratch,
-                        &self.mdei_run.prefix_scratch,
-                        &mut self.mdei_run.pass_hoist_offsets,
-                        true,
-                    )
-                } else {
-                    stage_mdei_run_into_pass_batch(
-                        batch,
-                        boundary_epoch,
-                        dst_buf.as_raw() as usize,
-                        dst_off,
-                        stride_dw,
-                        prefix_dw,
-                        args_dw,
-                        &self.mdei_run.buf_raws,
-                        &self.mdei_run.entry_scratch,
-                        &self.mdei_run.prefix_scratch,
-                        &mut self.mdei_run.pass_hoist_offsets,
-                    )
-                }
+                stage_mdei_run_into_pass_batch_with_corner(
+                    batch,
+                    boundary_epoch,
+                    boundary_epoch,
+                    dst_buf.as_raw() as usize,
+                    dst_off,
+                    stride_dw,
+                    prefix_dw,
+                    args_dw,
+                    &self.mdei_run.buf_raws,
+                    &self.mdei_run.entry_scratch,
+                    &self.mdei_run.prefix_scratch,
+                    &mut self.mdei_run.pass_hoist_offsets,
+                    reset_per_run,
+                    corner_vpg,
+                )
             };
             if !staged_ok {
                 if !has_staged_prepass
@@ -28691,6 +28751,121 @@ impl State {
             && self.can_defer_prepass_state(list_id, self.mdei_run.pso_raw, self.mdei_run.root_raw)
     }
 
+    /// Stages one solo (`n == 1`) Tier-A `CornerVs` indirect draw into `prepass_queue`
+    /// and `PassGatherBatch` (`prefix_dw = 0`, `args_dw = 4`, `stride_dw = 4`, 16 B slice
+    /// in `mdei_alloc_dst`, executed with `corner_mesh_draw_signature()`).
+    #[inline(never)]
+    fn try_stage_corner_solo_prepass(
+        &mut self,
+        list: &HostList,
+        corner_vpg: u32,
+        plain_sig_raw: usize,
+    ) -> bool {
+        if corner_vpg == 0
+            || plain_sig_raw == 0
+            || self.mdei_run.draws.len() != 1
+            || mdei_pass_hoist_mode() != PassHoistMode::PrePass
+            || self.pass_has_drawn
+            || self.mdei_run.writes_uav
+            || self.mdei_run.window_visibility_barrier
+            || !crate::indirect::corner_prepass_enabled()
+        {
+            return false;
+        }
+        let d0 = &self.mdei_run.draws[0];
+        let d0_src_buf_idx = d0.src_buf_idx;
+        let d0_src_at = d0.src_at;
+        if self.mdei_run.buf_raws.get(usize::from(d0_src_buf_idx)).is_none()
+            || !d0_src_at.is_multiple_of(4)
+            || d0_src_at.saturating_add(12) > u64::from(u32::MAX)
+        {
+            return false;
+        }
+        let boundary_epoch = if self.pass_boundary_epoch == u64::MAX {
+            list.indirect_epoch()
+        } else {
+            self.pass_boundary_epoch
+        };
+        let has_staged_prepass = self
+            .prepass_queue
+            .as_deref()
+            .is_some_and(|q| !q.entries.is_empty());
+        let batch_non_empty = self.pass_gather_batch.as_deref().is_some_and(|b| !b.is_empty());
+        let batch_epoch = self
+            .pass_gather_batch
+            .as_deref()
+            .map_or(boundary_epoch, |b| b.pass_boundary_epoch());
+        if !prepass_guard_allows_immediate_stage(
+            has_staged_prepass,
+            true,
+            false,
+            batch_non_empty,
+            batch_epoch,
+            boundary_epoch,
+        ) {
+            return false;
+        }
+        let Some((dst_buf, dst_off)) = crate::indirect::mdei_alloc_dst(16, 4) else {
+            return false;
+        };
+        if !dst_off.is_multiple_of(4) || dst_off.saturating_add(16) > u64::from(u32::MAX) {
+            return false;
+        }
+        let Some(entry) = self.snapshot_prepass_entry(
+            plain_sig_raw,
+            dst_buf.as_raw() as usize,
+            dst_off,
+            1,
+            0, // DRAW
+            false,
+            false,
+            corner_vpg,
+        ) else {
+            return false;
+        };
+        let staged_ok = {
+            let batch = self
+                .pass_gather_batch
+                .get_or_insert_with(|| Box::new(crate::indirect::PassGatherBatch::new()));
+            let solo_entry = [(d0_src_buf_idx, d0_src_at)];
+            stage_mdei_run_into_pass_batch_with_corner(
+                batch,
+                boundary_epoch,
+                boundary_epoch,
+                dst_buf.as_raw() as usize,
+                dst_off,
+                4, // stride_dw
+                0, // prefix_dw
+                4, // args_dw
+                &self.mdei_run.buf_raws,
+                &solo_entry,
+                &[],
+                &mut self.mdei_run.pass_hoist_offsets,
+                false,
+                corner_vpg,
+            )
+        };
+        if !staged_ok {
+            if !has_staged_prepass
+                && let Some(batch) = self.pass_gather_batch.as_deref_mut()
+                && batch.pass_boundary_epoch() != boundary_epoch
+            {
+                batch.clear();
+            }
+            return false;
+        }
+        let queue = self
+            .prepass_queue
+            .get_or_insert_with(|| Box::new(PrepassMdeiQueue::default()));
+        if queue.entries.is_empty() {
+            queue.list_id = list.id();
+            queue.heaps = self.host_heaps;
+        }
+        queue.entries.push(entry);
+        self.mdei_run.prepass_pending = true;
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn snapshot_prepass_entry(
         &self,
@@ -28701,6 +28876,7 @@ impl State {
         kind: u32,
         modifies_vb: bool,
         modifies_ib: bool,
+        corner_vpg: u32,
     ) -> Option<PrepassDrawEntry> {
         if self.mdei_run.pso_raw == 0
             || self.mdei_run.root_raw == 0
@@ -28747,6 +28923,11 @@ impl State {
         let vbv_mask = MDEI_VBV_TRACKED_MASK;
         let vbvs = self.mdei_run.last_bound_vbvs;
         let ibv = (kind == 1).then_some(self.mdei_run.last_bound_ibv);
+        let host_topology = if corner_vpg != 0 {
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32
+        } else {
+            self.host_topology
+        };
         Some(PrepassDrawEntry {
             pso_raw: self.mdei_run.pso_raw,
             root_raw: self.mdei_run.root_raw,
@@ -28755,7 +28936,8 @@ impl State {
             dst_off,
             n,
             kind,
-            host_topology: self.host_topology,
+            corner_vpg,
+            host_topology,
             blend: self.blend,
             stencil: self.stencil,
             viewports,
@@ -28883,6 +29065,8 @@ impl State {
         list.mark_gpu_clamp_work();
         let mut last_pso = 0usize;
         let mut last_root = 0usize;
+        let mut corner_solo_draws = 0u64;
+        let mut corner_mdei_draws = 0u64;
         for entry in &queue.entries {
             let sig_ptr = entry.mdei_sig_raw as *mut std::ffi::c_void;
             let dst_ptr = entry.dst_buf_raw as *mut std::ffi::c_void;
@@ -28899,15 +29083,29 @@ impl State {
                         .ExecuteIndirect(sig, entry.n, dst_buf, entry.dst_off, None, 0);
                 }
             }
+            if entry.corner_vpg != 0 {
+                if entry.n == 1 {
+                    corner_solo_draws += 1;
+                } else {
+                    corner_mdei_draws += u64::from(entry.n);
+                }
+            }
             last_pso = entry.pso_raw;
             last_root = entry.root_raw;
             #[cfg(feature = "diagnostics")]
             {
-                mdei_stats::add(mdei_stats::BATCHES, 1);
-                mdei_stats::add(mdei_stats::DRAWS_BATCHED, u64::from(entry.n));
-                mdei_stats::add(mdei_stats::CALLS_SAVED, u64::from(entry.n.saturating_sub(1)));
+                if entry.n == 1 {
+                    mdei_stats::add(mdei_stats::SOLO_RUNS, 1);
+                } else {
+                    mdei_stats::add(mdei_stats::BATCHES, 1);
+                    mdei_stats::add(mdei_stats::DRAWS_BATCHED, u64::from(entry.n));
+                    mdei_stats::add(mdei_stats::CALLS_SAVED, u64::from(entry.n.saturating_sub(1)));
+                }
                 mdei_stats::maybe_report();
             }
+        }
+        if corner_solo_draws > 0 || corner_mdei_draws > 0 {
+            crate::indirect::note_corner_prepass_batch(corner_solo_draws, corner_mdei_draws);
         }
         // Unconditionally close the pre-pass boundary after Draw #0..#K so ZERO
         // mid-pass `Gfx -> Compute -> Gfx` switches can ever occur in this render pass.
@@ -29706,6 +29904,7 @@ struct PrepassDrawEntry {
     n: u32,
     #[allow(dead_code)]
     kind: u32,
+    corner_vpg: u32,
     host_topology: u32,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
@@ -29833,6 +30032,51 @@ const fn pass_hoist_epoch_allows(
     pass_has_drawn: bool,
 ) -> bool {
     !pass_has_drawn && (pass_boundary_epoch == u64::MAX || cur_indirect_epoch == pass_boundary_epoch)
+}
+
+#[inline(always)]
+const fn corner_prepass_allowed(
+    corner_prepass_on: bool,
+    pass_hoist_mode: PassHoistMode,
+    pass_boundary_epoch: u64,
+    cur_ind_epoch: u64,
+    pass_has_drawn: bool,
+    writes_uav: bool,
+    window_visibility_barrier: bool,
+) -> bool {
+    corner_prepass_on
+        && matches!(pass_hoist_mode, PassHoistMode::PrePass)
+        && pass_hoist_epoch_allows(pass_boundary_epoch, cur_ind_epoch, pass_has_drawn)
+        && !writes_uav
+        && !window_visibility_barrier
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+const fn mdei_defer_prepass_ok(
+    corner_vpg: u32,
+    corner_prepass_on: bool,
+    pass_hoist: bool,
+    mode: PassHoistMode,
+    compute: bool,
+    writes_uav: bool,
+    pass_has_drawn: bool,
+    window_visibility_barrier: bool,
+    n: usize,
+    min_run: usize,
+    gather_ready: bool,
+    can_defer_entry: bool,
+) -> bool {
+    pass_hoist
+        && matches!(mode, PassHoistMode::PrePass)
+        && !compute
+        && !writes_uav
+        && !pass_has_drawn
+        && !window_visibility_barrier
+        && (corner_vpg == 0 || corner_prepass_on)
+        && n >= min_run
+        && gather_ready
+        && can_defer_entry
 }
 
 /// Eligibility predicate for batched `CornerVs` arg-expand MDEI (`LARP_CORNER_MDEI`),
@@ -29967,6 +30211,41 @@ fn stage_mdei_run_into_pass_batch_with_epoch(
     offsets_scratch: &mut Vec<u64>,
     reset_per_run: bool,
 ) -> bool {
+    stage_mdei_run_into_pass_batch_with_corner(
+        batch,
+        pass_boundary_epoch,
+        src_write_epoch,
+        dst_buf_raw,
+        dst_off,
+        stride_dw,
+        prefix_dw,
+        args_dw,
+        buf_raws,
+        entries,
+        prefix_words,
+        offsets_scratch,
+        reset_per_run,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_mdei_run_into_pass_batch_with_corner(
+    batch: &mut crate::indirect::PassGatherBatch,
+    pass_boundary_epoch: u64,
+    src_write_epoch: u64,
+    dst_buf_raw: usize,
+    dst_off: u64,
+    stride_dw: u32,
+    prefix_dw: u32,
+    args_dw: u32,
+    buf_raws: &[usize],
+    entries: &[(u16, u64)],
+    prefix_words: &[u32],
+    offsets_scratch: &mut Vec<u64>,
+    reset_per_run: bool,
+    corner_vpg: u32,
+) -> bool {
     if entries.is_empty() {
         return false;
     }
@@ -30007,6 +30286,7 @@ fn stage_mdei_run_into_pass_batch_with_epoch(
             src_write_epoch,
             src_offsets: offsets_scratch,
             prefix_words: sub_prefixes,
+            corner_vpg,
         };
         if batch.push_run(desc).is_err() {
             return false;
@@ -35945,7 +36225,7 @@ mod r2_integration_tests {
     fn v6_e2_can_defer_prepass_matches_snapshot_prepass_entry() {
         let assert_equiv = |s: &State| {
             let can = s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw);
-            let snap = s.snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false).is_some();
+            let snap = s.snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false, 0).is_some();
             if can {
                 assert!(snap, "can_defer_prepass_state accepted state rejected by snapshot_prepass_entry");
             }
@@ -35960,16 +36240,16 @@ mod r2_integration_tests {
         s.sent.const_slot[0][3] = 0;
         s.sent.inline_consts[0][0].len = 4;
         assert!(s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
-        assert!(s.snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false).is_some());
+        assert!(s.snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false, 0).is_some());
 
         // Zero PSO / root rejected by both.
         s.mdei_run.pso_raw = 0;
         assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
-        assert!(s.snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false).is_none());
+        assert!(s.snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false, 0).is_none());
         s.mdei_run.pso_raw = 0x1000;
         s.mdei_run.root_raw = 0;
         assert!(!s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
-        assert!(s.snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false).is_none());
+        assert!(s.snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false, 0).is_none());
         s.mdei_run.root_raw = 0x2000;
 
         // `Arg::Constants` with missing `const_slot` (`u8::MAX`) rejected by both.
@@ -36033,7 +36313,7 @@ mod r2_integration_tests {
             entries: Vec::new(),
         };
         let entry = s
-            .snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false)
+            .snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false, 0)
             .expect("baseline entry");
         q.entries.push(entry);
         s.host_heaps = HeapPair([0x11, 0x22]);
@@ -36049,7 +36329,7 @@ mod r2_integration_tests {
         s.host_heaps = HeapPair([0x11, 0x22]);
         while s.prepass_queue.as_ref().unwrap().entries.len() < PREPASS_MAX_RUNS {
             let e = s
-                .snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false)
+                .snapshot_prepass_entry(0xCAFE, 0xBEEF, 0, 2, 1, false, false, 0)
                 .unwrap();
             s.prepass_queue.as_mut().unwrap().entries.push(e);
         }
@@ -36094,7 +36374,7 @@ mod r2_integration_tests {
         s.mdei_run.pso_raw = 0x1000;
         s.mdei_run.root_raw = 0x2000;
         let e = s
-            .snapshot_prepass_entry(0xCAFE, 0x9000, 0, 2, 1, false, false)
+            .snapshot_prepass_entry(0xCAFE, 0x9000, 0, 2, 1, false, false, 0)
             .expect("entry");
         s.prepass_queue = Some(Box::new(PrepassMdeiQueue {
             list_id: 1,
@@ -36590,6 +36870,121 @@ mod r2_integration_tests {
         assert!(!check(10, 0, 5, 0, 16, 0xAAA, 0xBBB, 384, 384, cap, false));
         // Non-corner runs keep existing behavior unaffected by inline source cap.
         assert!(check(10, 0, 5, 0, 16, 0xAAA, 0xBBB, 0, 0, cap, false));
+    }
+
+    #[test]
+    fn corner_prepass_gating_order_topology_and_fallbacks() {
+        const TRI: u32 =
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32;
+        const STRIP: u32 =
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP.0 as u32;
+
+        // 1. `corner_prepass_allowed` enforces kill-switch, PrePass mode, epoch, !pass_has_drawn, !uav, !window_vis.
+        assert!(corner_prepass_allowed(true, PassHoistMode::PrePass, 7, 7, false, false, false));
+        assert!(corner_prepass_allowed(true, PassHoistMode::PrePass, u64::MAX, 42, false, false, false));
+        assert!(!corner_prepass_allowed(false, PassHoistMode::PrePass, 7, 7, false, false, false));
+        assert!(!corner_prepass_allowed(true, PassHoistMode::Legacy, 7, 7, false, false, false));
+        assert!(!corner_prepass_allowed(true, PassHoistMode::MultiRun, 7, 7, false, false, false));
+        assert!(!corner_prepass_allowed(true, PassHoistMode::Off, 7, 7, false, false, false));
+        assert!(!corner_prepass_allowed(true, PassHoistMode::PrePass, 7, 8, false, false, false));
+        assert!(!corner_prepass_allowed(true, PassHoistMode::PrePass, 7, 7, true, false, false));
+        assert!(!corner_prepass_allowed(true, PassHoistMode::PrePass, 7, 7, false, true, false));
+        assert!(!corner_prepass_allowed(true, PassHoistMode::PrePass, 7, 7, false, false, true));
+
+        // 2. `mdei_defer_prepass_ok` allows solo (`n == 1`) and MDEI (`n >= 2`) CornerVs when ON,
+        //    and cleanly falls back when `LARP_CORNER_PREPASS=0` or `pass_has_drawn == true`.
+        assert!(mdei_defer_prepass_ok(384, true, true, PassHoistMode::PrePass, false, false, false, false, 1, 1, true, true));
+        assert!(mdei_defer_prepass_ok(384, true, true, PassHoistMode::PrePass, false, false, false, false, 4, 1, true, true));
+        assert!(!mdei_defer_prepass_ok(384, false, true, PassHoistMode::PrePass, false, false, false, false, 1, 1, true, true));
+        assert!(!mdei_defer_prepass_ok(384, false, true, PassHoistMode::PrePass, false, false, false, false, 4, 2, true, true));
+        assert!(!mdei_defer_prepass_ok(384, true, true, PassHoistMode::PrePass, false, false, true, false, 1, 1, true, true));
+        assert!(!mdei_defer_prepass_ok(384, true, true, PassHoistMode::PrePass, false, false, false, false, 1, 1, false, true));
+        assert!(!mdei_defer_prepass_ok(384, true, true, PassHoistMode::PrePass, false, false, false, false, 1, 1, true, false));
+        // Regular draws keep `min_run` independent of `corner_prepass_on`.
+        assert!(mdei_defer_prepass_ok(0, false, true, PassHoistMode::PrePass, false, false, false, false, 2, 2, true, true));
+        assert!(!mdei_defer_prepass_ok(0, false, true, PassHoistMode::PrePass, false, false, false, false, 1, 2, true, true));
+
+        // 3. Interleaved regular -> CornerVs solo -> CornerVs MDEI -> regular inside `prepass_queue`
+        //    preserves exact draw order, retains PSO switches without flushing, and preserves TRIANGLELIST.
+        let mut s = State::default();
+        s.mdei_run.list_id = 1;
+        s.host_heaps = HeapPair([0x11, 0x22]);
+        s.heaps = HeapPair([0x11, 0x22]);
+        let mut batch = crate::indirect::PassGatherBatch::new();
+        let mut offsets = Vec::new();
+        let bufs = [0x1000usize];
+        let mut q = PrepassMdeiQueue { list_id: 1, heaps: s.host_heaps, entries: Vec::new() };
+
+        // Draw 0: regular indexed run (TRIANGLESTRIP)
+        s.mdei_run.pso_raw = 0xA000;
+        s.mdei_run.root_raw = 0x2000;
+        s.host_topology = STRIP;
+        assert!(stage_mdei_run_into_pass_batch_with_corner(
+            &mut batch, 9, 9, 0x9000, 0, 7, 2, 5, &bufs, &[(0, 0), (0, 20)], &[1, 2, 3, 4], &mut offsets, false, 0,
+        ));
+        q.entries.push(s.snapshot_prepass_entry(0xC001, 0x9000, 0, 2, 1, false, false, 0).unwrap());
+
+        // Draw 1: solo CornerVs (vpg=384, prefix_dw=0, args_dw=4, stride_dw=4, 16 B slice)
+        s.mdei_run.pso_raw = 0xB000;
+        s.mdei_run.root_raw = 0x2100;
+        s.host_topology = STRIP; // CornerVs snapshot MUST force TRIANGLELIST.
+        assert!(s.can_queue_prepass_with_current_state(1));
+        assert!(stage_mdei_run_into_pass_batch_with_corner(
+            &mut batch, 9, 9, 0x9000, 256, 4, 0, 4, &bufs, &[(0, 64)], &[], &mut offsets, false, 384,
+        ));
+        q.entries.push(s.snapshot_prepass_entry(0xC002, 0x9000, 256, 1, 0, false, false, 384).unwrap());
+
+        // Draw 2: multi-draw CornerVs (vpg=192, n=3, prefix_dw=2, args_dw=4, stride_dw=6)
+        s.mdei_run.pso_raw = 0xC000;
+        s.mdei_run.root_raw = 0x2200;
+        assert!(s.can_defer_prepass_state(1, s.mdei_run.pso_raw, s.mdei_run.root_raw));
+        assert!(stage_mdei_run_into_pass_batch_with_corner(
+            &mut batch, 9, 9, 0x9000, 512, 6, 2, 4, &bufs, &[(0, 96), (0, 108), (0, 120)], &[10, 11, 20, 21, 30, 31], &mut offsets, false, 192,
+        ));
+        q.entries.push(s.snapshot_prepass_entry(0xC003, 0x9000, 512, 3, 0, false, false, 192).unwrap());
+
+        // Draw 3: regular run (TRIANGLESTRIP) after CornerVs
+        s.mdei_run.pso_raw = 0xD000;
+        s.mdei_run.root_raw = 0x2300;
+        s.host_topology = STRIP;
+        assert!(stage_mdei_run_into_pass_batch_with_corner(
+            &mut batch, 9, 9, 0x9000, 768, 7, 2, 5, &bufs, &[(0, 200), (0, 220)], &[5, 6, 7, 8], &mut offsets, false, 0,
+        ));
+        q.entries.push(s.snapshot_prepass_entry(0xC004, 0x9000, 768, 2, 1, false, false, 0).unwrap());
+
+        // Draw order, topology, and corner_vpg metadata match verbatim.
+        let order: Vec<(usize, u32, u32, u32)> = q
+            .entries
+            .iter()
+            .map(|e| (e.pso_raw, e.n, e.corner_vpg, e.host_topology))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (0xA000, 2, 0, STRIP),
+                (0xB000, 1, 384, TRI),
+                (0xC000, 3, 192, TRI),
+                (0xD000, 2, 0, STRIP),
+            ]
+        );
+        // Single coalesced plan: 1 pre-barrier group (1 src + 1 dst), 1 post-barrier group,
+        // 1 regular dispatch (4 jobs) + 2 corner dispatches (vpg=192: 3 jobs, vpg=384: 1 job).
+        let plan = batch.build_plan(false).expect("mixed prepass plan");
+        assert_eq!(plan.pre_barriers.len(), 2);
+        assert_eq!(plan.post_barriers.len(), 1);
+        assert_eq!(plan.dispatches.len(), 3);
+        assert_eq!(plan.dispatches[0].corner_vpg, 0);
+        assert_eq!(plan.dispatches[0].job_count, 4);
+        assert_eq!(plan.dispatches[1].corner_vpg, 192);
+        assert_eq!(plan.dispatches[1].job_count, 3);
+        assert_eq!(plan.dispatches[2].corner_vpg, 384);
+        assert_eq!(plan.dispatches[2].job_count, 1);
+
+        // Failed overlapping CornerVs push leaves all prior staged runs intact.
+        assert!(!stage_mdei_run_into_pass_batch_with_corner(
+            &mut batch, 9, 9, 0x9000, 256, 4, 0, 4, &bufs, &[(0, 64)], &[], &mut offsets, false, 384,
+        ));
+        assert_eq!(batch.job_count(), 8);
     }
 
     #[test]
