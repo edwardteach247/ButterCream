@@ -70,8 +70,8 @@ fn array_kind_for(
 /// `03-gimzzy` `1045105`, `W16D-3`).
 fn array_kind(op: &str, byte: usize) -> u32 {
     let lowering = super::by_hash::current_lowering();
-    let cube_array_sample: Option<usize> = None; // WAVE-D-INTEGRATE: lowering.cube_array_sample
-    array_kind_for(op, byte, lowering.lamp_profile, cube_array_sample)
+    // `emit/lamp_profiles.rs` (`W14D-6`, `LARP_LAMP_PROFILES`) covers all 6 `03-gimzzy 1045105` cube-array hashes.
+    array_kind_for(op, byte, lowering.lamp_profile, None)
 }
 
 /// A singleton pixel helper lane can supply its own value for an idempotent reduction

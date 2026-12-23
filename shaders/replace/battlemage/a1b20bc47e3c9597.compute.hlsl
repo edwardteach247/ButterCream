@@ -225,9 +225,9 @@ void comp_main()
     // first-active-lane WaveReadLaneFirst chain, preserving BC's `NULL_SLOT` bound.
     uint _175 = min(asuint(asfloat(_39.Load<uint>((min((((_89 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
     uint _192 = heap_rwbuf_uint(min(asuint(asfloat(_39.Load<uint>((min((((_119 + 1920u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[min((asuint(asfloat(heap_srv_raw(_175).Load<uint>(shifted(_175, (min(((asuint(table_cbv(asuint(asfloat(_39.Load<uint>((min((((_89 + 352u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 0u)).x & 31u) << 3u), 2147483584u) >> 2u) * 4 + 0)))) + (_75 >> 1u)), 134217727u)];
-    uint _203 = (_192 >> 16u) & 65535u;
-    uint _204 = ((_192 >> 8u) & 255u) << 4u;
-    uint _205 = (_192 & 255u) << 4u;
+    uint _203 = ((_192 >> 16u) & 65535u) | 1u;
+    uint _204 = ((_192 >> 9u) & 255u) << 4u;
+    uint _205 = (_192 & 511u) << 4u;
     uint _211 = min(asuint(asfloat(_39.Load<uint>((_97 >> 2u) * 4 + 0))), NULL_SLOT);
     uint _213 = min(68u, 2147483584u);
     uint _219 = min(72u, 2147483584u);

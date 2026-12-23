@@ -304,7 +304,7 @@ static STAT_PAIR_LIFTED: AtomicU64 = AtomicU64::new(0);
 
 /// Snapshot of [`bvh_lift`] Stage 0 outcome counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LiftStatsSnapshot {
+pub struct LiftStatsSnapshot {
     pub lifted: u64,
     pub wave64_lifted: u64,
     pub multiblock_lifted: u64,
@@ -314,7 +314,7 @@ pub(crate) struct LiftStatsSnapshot {
 
 /// Returns the cumulative Stage 0 lift counters across all compilations in this process.
 #[allow(dead_code)]
-pub(crate) fn lift_stats() -> LiftStatsSnapshot {
+pub fn lift_stats() -> LiftStatsSnapshot {
     LiftStatsSnapshot {
         lifted: STAT_LIFTED.load(Ordering::Relaxed),
         wave64_lifted: STAT_WAVE64_LIFTED.load(Ordering::Relaxed),

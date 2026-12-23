@@ -31,7 +31,8 @@ pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
         0x7310..=0x737f => Some(AmdGen::Rdna1),
         // RX 7600M XT (0x73F0, Navi 33) is an RDNA 3 exception inside the Navi 23 range (`17-revive 8e77947`).
         0x73f0 | 0x7440..=0x749f => Some(AmdGen::Rdna3),
-        0x73a0..=0x73ff | 0x7420..=0x743f => Some(AmdGen::Rdna2),
+        // RX 6000 discrete + Rembrandt RDNA 2 APU (`0x1681`, `gfx1035`, `L10-univied ff0ef27`).
+        0x73a0..=0x73ff | 0x7420..=0x743f | 0x1681 => Some(AmdGen::Rdna2),
         // Strix Halo (0x1586: Radeon 8060S/8050S/8040S), Strix Point (0x150e: 890M/880M),
         // Krackan Point (0x1114: 860M/840M).
         0x1586 | 0x150e | 0x1114 => Some(AmdGen::Rdna35),

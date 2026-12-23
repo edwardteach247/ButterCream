@@ -196,14 +196,14 @@ void main(uint3 group_id : SV_GroupID, uint index : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();          // 0x104c
 
     // 0x1050-0x10fc: per class of the thread, its element: the class's first, dword 2 c of table 1 +0x20
-    // (stride 8; descriptor 0x1050, load 0x10a8), plus the group's, the wave's and the lane's; there the word
-    // (y << 8) | x | (word << 16), in the four components of table 0 +0x780's typed buffer.
+    // (stride 8; descriptor 0x1050, load 0x10a8), plus the group's, the wave's and the lane's; there the widened
+    // 9-bit tile word in the four components of table 0 +0x780's typed buffer (W16B-4, 01-vodka d43fc84).
     if (live)
     {
         uint fe = list_word(table1, 32u);
         uint fs = view_shift(fe);
         RWByteAddressBuffer fv = ResourceDescriptorHeap[min(fe, NULL_SLOT)];
-        uint value = (y << 8u) | x | (word << 16u);
+        uint value = x | (y << 9u) | ((word << 16u) & 0xfffe0000u);
         [unroll]
         for (uint c = 0u; c < 25u; c += 1u)     // 0x10f8
         {

@@ -147,7 +147,6 @@ mod store_provenance;
 pub use store_provenance::{StoreKind, StoreProvenance};
 mod threading;
 pub(crate) mod tile_balance;
-mod tiles;
 mod unseen_old;
 pub use unseen_old::{same_loads, trim_guards};
 pub mod validator;
@@ -160,14 +159,16 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use amd::separate_texture_size_handles;
 pub use bitcode::opt::scene_opt_enabled;
+pub use bvh_lift::{LiftStatsSnapshot as BvhLiftStats, lift_stats as bvh_lift_stats};
 pub use by_hash::{
     glass_rays, glass_rays_refused, reflection_program, reflection_quality,
     reflection_quality_refused,
 };
 pub use dxc_opt::{
     active as dxc_opt_active, dll_fingerprint as dxc_opt_fingerprint, enabled as dxc_opt_enabled,
-    stats as dxc_opt_stats,
+    finalize_stats as dxc_finalize_stats, stats as dxc_opt_stats,
 };
+pub use lower::sampler_as_data_refusals;
 pub use sampler::{CANONICAL_SAMPLERS, MIP_LOD_BIAS_MAX, MIP_LOD_BIAS_MIN, StaticSampler, lod_bias};
 
 /// A static sampler's filter as a comparison sampler: replaces the reduction bits

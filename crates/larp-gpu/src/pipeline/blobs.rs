@@ -4665,6 +4665,25 @@ pub(super) fn finish_offline_writes() -> Result<(), &'static str> {
         pack.flush_index();
     }
     crate::shader_cache::flush();
+    {
+        let (rust_finalized, dxc_fallback, double_write_saved) = larp_shader::emit::dxc_finalize_stats();
+        let bvh = larp_shader::emit::bvh_lift_stats();
+        let sampler_refusals = larp_shader::emit::sampler_as_data_refusals();
+        if rust_finalized > 0 || dxc_fallback > 0 || bvh.lifted > 0 || sampler_refusals > 0 {
+            tracing::info!(
+                rust_finalized,
+                dxc_fallback,
+                double_write_saved,
+                bvh_lifted = bvh.lifted,
+                bvh_wave64 = bvh.wave64_lifted,
+                bvh_multiblock = bvh.multiblock_lifted,
+                bvh_dynamic_ssa = bvh.dynamic_ssa_lifted,
+                bvh_pair = bvh.pair_lifted,
+                sampler_as_data_refusals = sampler_refusals,
+                "shader translator: Wave D session totals (V7-D1/V7-D2/W15D-4)"
+            );
+        }
+    }
     if COUNTS.queue.load(Relaxed) != 0
         || WRITER_SKIPPED.load(Relaxed) != 0
         || COUNTS.write_failed.load(Relaxed) != 0
