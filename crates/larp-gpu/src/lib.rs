@@ -360,6 +360,24 @@ pub use pipeline::blobs::{
     spawn_warm_driver_blobs, warm_driver_blobs,
 };
 
+/// Build-time `warm-manifest-v2.bin` source-closure digest (`LARP_PIPELINE_SOURCES`).
+#[inline]
+pub fn pipeline_sources_digest() -> &'static str {
+    env!("LARP_PIPELINE_SOURCES")
+}
+
+/// Build-time `Cargo.lock` dependency-closure digest for pipeline/shader crates.
+#[inline]
+pub fn pipeline_lock_digest() -> &'static str {
+    env!("LARP_PIPELINE_LOCK_DIGEST")
+}
+
+/// On-disk `VSH1` shader cache encoding format version.
+#[inline]
+pub fn shader_cache_format_version() -> u32 {
+    shader_cache::FORMAT_VERSION
+}
+
 /// Enables or disables Q3-gated indirect dispatch splitting for full-res SR / 8 px ScreenProbes.
 /// Lightweight DXGI adapter probe returning the maximum dedicated hardware VRAM
 /// in bytes across available GPUs (used before D3D12 device init to auto-scale

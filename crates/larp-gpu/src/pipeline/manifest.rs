@@ -1647,25 +1647,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
         u8::from(larp_shader::emit::host_ultra_gi_reflections()),
     ]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-    hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
-    for name in larp_shader::SWITCHES {
-        if *name == "LARP_HOST_NATIVE16" {
-            continue;
-        }
-        hash.update(&(name.len() as u64).to_le_bytes());
-        hash.update(name.as_bytes());
-        match std::env::var_os(name) {
-            Some(value) => {
-                let value = value.as_encoded_bytes();
-                hash.update(&[1]);
-                hash.update(&(value.len() as u64).to_le_bytes());
-                hash.update(value);
-            }
-            None => {
-                hash.update(&[0]);
-            }
-        }
-    }
+    crate::shader_cache::hash_active_switches(&mut hash, false);
     *hash.finalize().as_bytes()
 }
 

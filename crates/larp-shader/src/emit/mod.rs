@@ -3901,6 +3901,10 @@ mod cache_key_completeness_tests {
             "emit/widen_tests.rs",
             "ir/tests.rs",
         ];
+        /// Metadata/switch-registry module kept outside `larp_shader::sources()` so
+        /// registering new metadata constants or default-OFF switches never busts
+        /// unaffected shader caches.
+        const METADATA_ONLY: &[&str] = &["meta.rs"];
         /// AMD-only policy file hashed into the cache key exclusively on AMD hosts via
         /// `emit::amd::source()`.
         const AMD_ONLY: &str = "emit/amd.rs";
@@ -3960,6 +3964,7 @@ mod cache_key_completeness_tests {
                     && s != AMD_ONLY
                     && !is_hash_table(s)
                     && !TEST_ONLY.contains(&s)
+                    && !METADATA_ONLY.contains(&s)
             })
             .collect();
         assert!(

@@ -15,12 +15,8 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(larp_pgo_gen)");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=d3d12ma");
-    println!("cargo:rerun-if-changed=src/shader_cache.rs");
     println!("cargo:rerun-if-changed=../larp-shader/src_hash.rs");
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let cache_digest = src_hash::digest(&here, &[PathBuf::from("src/shader_cache.rs")])
-        .expect("src/shader_cache.rs read");
-    println!("cargo:rustc-env=LARP_SHADER_CACHE_SOURCE={cache_digest}");
     let root = here
         .parent()
         .and_then(Path::parent)
@@ -688,10 +684,173 @@ fn collect_rs_files(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Parses `larp_shader::sources()` from `crates/larp-shader/src/lib.rs` so
+/// `LARP_PIPELINE_SOURCES` tracks only core translator sources (excluding
+/// `SCOPED_SOURCES`, `emit/by_hash/`, `emit/sites/`, and `emit/amd.rs`, which
+/// are already verified per pipeline by `entry_scope_for` / `rules_for` and
+/// `translation_settings_for`).
+fn shader_core_sources(root: &Path) -> Vec<PathBuf> {
+    let lib_path = root.join("crates").join("larp-shader").join("src").join("lib.rs");
+    println!("cargo:rerun-if-changed={}", lib_path.display());
+    let lib = std::fs::read_to_string(&lib_path).expect("larp-shader src/lib.rs");
+    let start = lib.find("pub fn sources()").expect("larp_shader::sources() in src/lib.rs");
+    let body = &lib[start..];
+    let end = body.find("\n}").expect("end of larp_shader::sources()");
+    let files: Vec<PathBuf> = body[..end]
+        .split("include_str!(\"")
+        .skip(1)
+        .map(|rest| {
+            let name = &rest[..rest.find('"').expect("closing quote in larp_shader::sources()")];
+            PathBuf::from("crates").join("larp-shader").join("src").join(name)
+        })
+        .collect();
+    assert!(!files.is_empty(), "larp_shader::sources() returned empty list");
+    files
+}
+
+/// Computes a deterministic BLAKE3 digest over the `Cargo.lock` dependency
+/// closure reachable from `roots` (so unrelated crates such as UI/menu, audio,
+/// or CLI dependencies never invalidate `warm-manifest-v2.bin`).
+fn pipeline_lock_digest(lock_text: &str, roots: &[&str]) -> String {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+    #[derive(Default)]
+    struct Pkg {
+        name: String,
+        version: String,
+        source: String,
+        checksum: String,
+        deps: Vec<String>,
+    }
+
+    fn parse_str_value(line: &str) -> Option<String> {
+        let (_, rhs) = line.split_once('=')?;
+        let trimmed = rhs.trim();
+        let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+        Some(inner.to_owned())
+    }
+
+    let mut pkgs: Vec<Pkg> = Vec::new();
+    let mut cur: Option<Pkg> = None;
+    let mut in_deps = false;
+    for raw in lock_text.lines() {
+        let line = raw.trim();
+        if line == "[[package]]" {
+            if let Some(p) = cur.take() {
+                pkgs.push(p);
+            }
+            cur = Some(Pkg::default());
+            in_deps = false;
+            continue;
+        }
+        let Some(p) = cur.as_mut() else { continue };
+        if in_deps {
+            if line == "]" {
+                in_deps = false;
+                continue;
+            }
+            if let Some(inner) = line.strip_prefix('"').and_then(|s| s.split('"').next())
+                && !inner.is_empty()
+            {
+                p.deps.push(inner.to_owned());
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name") && rest.trim_start().starts_with('=') {
+            if let Some(v) = parse_str_value(line) {
+                p.name = v;
+            }
+        } else if let Some(rest) = line.strip_prefix("version") && rest.trim_start().starts_with('=') {
+            if let Some(v) = parse_str_value(line) {
+                p.version = v;
+            }
+        } else if let Some(rest) = line.strip_prefix("source") && rest.trim_start().starts_with('=') {
+            if let Some(v) = parse_str_value(line) {
+                p.source = v;
+            }
+        } else if let Some(rest) = line.strip_prefix("checksum") && rest.trim_start().starts_with('=') {
+            if let Some(v) = parse_str_value(line) {
+                p.checksum = v;
+            }
+        } else if let Some(rest) = line.strip_prefix("dependencies") && rest.trim_start().starts_with('=') {
+            if let Some(bracket) = rest.find('[') {
+                let after = &rest[bracket + 1..];
+                if let Some(close) = after.find(']') {
+                    for part in after[..close].split(',') {
+                        let t = part.trim();
+                        if let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                            && !inner.is_empty()
+                        {
+                            p.deps.push(inner.to_owned());
+                        }
+                    }
+                } else {
+                    in_deps = true;
+                }
+            }
+        }
+    }
+    if let Some(p) = cur.take() {
+        pkgs.push(p);
+    }
+
+    let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, p) in pkgs.iter().enumerate() {
+        by_name.entry(p.name.clone()).or_default().push(idx);
+    }
+
+    let mut visited: BTreeSet<usize> = BTreeSet::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for &root_name in roots {
+        if let Some(idxs) = by_name.get(root_name) {
+            for &idx in idxs {
+                if visited.insert(idx) {
+                    queue.push_back(idx);
+                }
+            }
+        }
+    }
+    while let Some(idx) = queue.pop_front() {
+        let deps = pkgs[idx].deps.clone();
+        for dep in deps {
+            let mut parts = dep.split_whitespace();
+            let Some(dep_name) = parts.next() else { continue };
+            let dep_ver = parts.next();
+            let Some(cands) = by_name.get(dep_name) else { continue };
+            for &cand in cands {
+                if dep_ver.is_none_or(|v| pkgs[cand].version == v) && visited.insert(cand) {
+                    queue.push_back(cand);
+                }
+            }
+        }
+    }
+
+    let mut entries: Vec<(&str, &str, &str, &str)> = visited
+        .into_iter()
+        .map(|i| {
+            let p = &pkgs[i];
+            (p.name.as_str(), p.version.as_str(), p.source.as_str(), p.checksum.as_str())
+        })
+        .collect();
+    entries.sort_unstable();
+
+    let mut h = blake3::Hasher::new();
+    h.update(b"larp-pipeline-lock-v1\0");
+    h.update(&(entries.len() as u64).to_le_bytes());
+    for (name, ver, src, sum) in entries {
+        for part in [name.as_bytes(), ver.as_bytes(), src.as_bytes(), sum.as_bytes()] {
+            h.update(&(part.len() as u64).to_le_bytes());
+            h.update(part);
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
 /// Emits deterministic build-time source-closure fingerprints (`LARP_PIPELINE_SOURCES`,
-/// `LARP_PIPELINE_SOURCE_FILES`, `LARP_BUILD_CONFIG`, `LARP_RUSTC_VERSION`) for
-/// `pipeline/manifest.rs` (`warm-manifest-v2.bin`, `01-vodka dcd9837` / `12-funk-larp d84cc6ed`).
-/// Allows CPU/HLE/loader/draw rebuilds to keep `warm-manifest-v2.bin` valid across builds.
+/// `LARP_PIPELINE_SOURCE_FILES`, `LARP_PIPELINE_LOCK_DIGEST`, `LARP_BUILD_CONFIG`,
+/// `LARP_RUSTC_VERSION`) for `pipeline/manifest.rs` (`warm-manifest-v2.bin`).
+/// Allows CPU/HLE/loader/UI/dependency edits and scoped/by_hash shader rule edits
+/// to keep unaffected `warm-manifest-v2.bin` entries valid across builds.
 fn emit_pipeline_fingerprint(here: &Path, root: &Path) {
     println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
     println!("cargo:rerun-if-env-changed=RUSTC");
@@ -758,7 +917,7 @@ fn emit_pipeline_fingerprint(here: &Path, root: &Path) {
     let mut files: Vec<PathBuf> = Vec::new();
     collect_rs_files(&here.join("src").join("pipeline"), root, &mut files);
     collect_rs_files(&here.join("src").join("ambient"), root, &mut files);
-    collect_rs_files(&root.join("crates").join("larp-shader").join("src"), root, &mut files);
+    files.extend(shader_core_sources(root));
 
     const EXTRA_GPU_FILES: &[&str] = &[
         "src/pipeline.rs",
@@ -797,22 +956,25 @@ fn emit_pipeline_fingerprint(here: &Path, root: &Path) {
         println!("cargo:rerun-if-changed={}", lock_path.display());
     }
 
+    let lock_digest = std::fs::read_to_string(&lock_path)
+        .map(|text| pipeline_lock_digest(&text, &["larp-gpu", "larp-shader", "larp-pipeline"]))
+        .unwrap_or_else(|_| "none".to_owned());
+
     let rust_digest = src_hash::digest(root, &files).expect("pipeline source closure digest");
     let mut final_hash = blake3::Hasher::new();
-    final_hash.update(b"larp-pipeline-sources-v2\0");
+    final_hash.update(b"larp-pipeline-sources-v3\0");
     final_hash.update(rust_digest.as_bytes());
     final_hash.update(b"\0");
     final_hash.update(rustc_version.as_bytes());
-    if let Ok(lock_bytes) = std::fs::read(&lock_path) {
-        final_hash.update(b"\0Cargo.lock\0");
-        final_hash.update(&lock_bytes);
-    }
+    final_hash.update(b"\0lock\0");
+    final_hash.update(lock_digest.as_bytes());
     let sources_hex = final_hash.finalize().to_hex().to_string();
     let file_list = files
         .iter()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .collect::<Vec<_>>()
         .join(";");
+    println!("cargo:rustc-env=LARP_PIPELINE_LOCK_DIGEST={lock_digest}");
     println!("cargo:rustc-env=LARP_PIPELINE_SOURCES={sources_hex}");
     println!("cargo:rustc-env=LARP_PIPELINE_SOURCE_FILES={file_list}");
 }

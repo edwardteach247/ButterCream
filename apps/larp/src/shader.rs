@@ -244,6 +244,10 @@ pub struct ShaderAbi {
     pub schema: u32,
     pub build_id: String,
     pub translator_sources: String,
+    pub rules_tables_digest: String,
+    pub pipeline_sources: String,
+    pub pipeline_lock_digest: String,
+    pub format_version: u32,
     pub scoped_digest: String,
     pub switches_digest: String,
     pub switch_count: usize,
@@ -271,6 +275,37 @@ pub fn compute_abi(
     replace_mode: &str,
     replace_entries: &[(String, u64)],
 ) -> ShaderAbi {
+    compute_abi_full(
+        build_id,
+        translator_sources,
+        larp_shader::RULES_TABLES_DIGEST,
+        larp_hle::pipeline_sources_digest(),
+        larp_hle::pipeline_lock_digest(),
+        larp_hle::shader_cache_format_version(),
+        scoped_digests,
+        switches,
+        shader_opt,
+        env_vars,
+        replace_mode,
+        replace_entries,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_abi_full(
+    build_id: &str,
+    translator_sources: &str,
+    rules_tables_digest: &str,
+    pipeline_sources: &str,
+    pipeline_lock_digest: &str,
+    format_version: u32,
+    scoped_digests: &[(&str, [u8; 32])],
+    switches: &[&str],
+    shader_opt: u32,
+    env_vars: &[(String, Vec<u8>)],
+    replace_mode: &str,
+    replace_entries: &[(String, u64)],
+) -> ShaderAbi {
     let mut scoped_hasher = blake3::Hasher::new();
     feed_part(&mut scoped_hasher, b"larp-shader-abi-scoped\0");
     let mut sorted_scoped: Vec<(&str, [u8; 32])> = scoped_digests.to_vec();
@@ -281,35 +316,39 @@ pub fn compute_abi(
     }
     let scoped_digest = scoped_hasher.finalize().to_hex().to_string();
 
+    // Hash only set, non-empty switches (matching `shader_cache::host_profile_hash`
+    // and `pipeline::manifest::translation_settings_for`) so registering a new
+    // default-OFF switch does not alter `switches_digest` or `abi_digest`.
+    let mut active_switches: Vec<(&str, &[u8])> = switches
+        .iter()
+        .copied()
+        .filter(|&name| name != "LARP_HOST_NATIVE16")
+        .filter_map(|name| {
+            env_vars
+                .iter()
+                .rev()
+                .find(|(k, _)| k == name)
+                .filter(|(_, val)| !val.is_empty())
+                .map(|(_, val)| (name, val.as_slice()))
+        })
+        .collect();
+    active_switches.sort_by_key(|(name, _)| *name);
     let mut switches_hasher = blake3::Hasher::new();
-    feed_part(&mut switches_hasher, b"larp-shader-abi-switches\0");
-    switches_hasher.update(&(switches.len() as u64).to_le_bytes());
-    let mut switch_overrides = 0usize;
-    for &name in switches {
+    feed_part(&mut switches_hasher, b"larp-shader-abi-active-switches-v1\0");
+    let switch_overrides = active_switches.len();
+    switches_hasher.update(&(switch_overrides as u64).to_le_bytes());
+    for (name, val) in active_switches {
         feed_part(&mut switches_hasher, name.as_bytes());
-        if let Some((_, val)) = env_vars.iter().rev().find(|(k, _)| k == name) {
-            switch_overrides += 1;
-            switches_hasher.update(&[1]);
-            feed_part(&mut switches_hasher, val);
-        } else {
-            switches_hasher.update(&[0]);
-        }
+        feed_part(&mut switches_hasher, val);
     }
     let switches_digest = switches_hasher.finalize().to_hex().to_string();
 
-    let mut replace_hasher = blake3::Hasher::new();
-    feed_part(&mut replace_hasher, b"larp-shader-abi-replace\0");
-    feed_part(&mut replace_hasher, replace_mode.as_bytes());
-    replace_hasher.update(&(replace_entries.len() as u64).to_le_bytes());
-    for (name, len) in replace_entries {
-        feed_part(&mut replace_hasher, name.as_bytes());
-        replace_hasher.update(&len.to_le_bytes());
-    }
-    let replace_digest = replace_hasher.finalize().to_hex().to_string();
+    let replace_digest = compute_replace_digest(replace_mode, replace_entries);
 
     let mut abi_hasher = blake3::Hasher::new();
     feed_part(&mut abi_hasher, b"larp-shader-abi-v1\0");
     abi_hasher.update(&SHADER_ABI_SCHEMA.to_le_bytes());
+    abi_hasher.update(&format_version.to_le_bytes());
     feed_part(&mut abi_hasher, build_id.as_bytes());
     feed_part(&mut abi_hasher, translator_sources.as_bytes());
     feed_part(&mut abi_hasher, scoped_digest.as_bytes());
@@ -322,6 +361,10 @@ pub fn compute_abi(
         schema: SHADER_ABI_SCHEMA,
         build_id: build_id.to_owned(),
         translator_sources: translator_sources.to_owned(),
+        rules_tables_digest: rules_tables_digest.to_owned(),
+        pipeline_sources: pipeline_sources.to_owned(),
+        pipeline_lock_digest: pipeline_lock_digest.to_owned(),
+        format_version,
         scoped_digest,
         switches_digest,
         switch_count: switches.len(),
@@ -331,6 +374,24 @@ pub fn compute_abi(
         replace_digest,
         abi_digest,
     }
+}
+
+fn compute_replace_digest(replace_mode: &str, replace_entries: &[(String, u64)]) -> String {
+    let mut replace_hasher = blake3::Hasher::new();
+    feed_part(&mut replace_hasher, b"larp-shader-abi-replace\0");
+    feed_part(&mut replace_hasher, replace_mode.as_bytes());
+    replace_hasher.update(&(replace_entries.len() as u64).to_le_bytes());
+    for (name, len) in replace_entries {
+        feed_part(&mut replace_hasher, name.as_bytes());
+        replace_hasher.update(&len.to_le_bytes());
+    }
+    replace_hasher.finalize().to_hex().to_string()
+}
+
+/// Returns `(replace_mode, replace_digest_hex)` for the active `shader-replace` directory.
+pub(crate) fn replace_digest() -> (&'static str, String) {
+    let (mode, entries) = collect_replace_metadata();
+    (mode, compute_replace_digest(mode, &entries))
 }
 
 fn collect_replace_metadata() -> (&'static str, Vec<(String, u64)>) {
@@ -399,10 +460,14 @@ fn json_escape(s: &str) -> String {
 impl ShaderAbi {
     pub fn format_kv(&self) -> String {
         format!(
-            "schema={}\nbuild_id={}\ntranslator_sources={}\nscoped_digest={}\nswitches_digest={}\nswitch_count={}\nswitch_overrides={}\nshader_opt={:#010x}\nreplace_mode={}\nreplace_digest={}\nabi_digest={}",
+            "schema={}\nformat_version={}\nbuild_id={}\ntranslator_sources={}\nrules_tables_digest={}\npipeline_sources={}\npipeline_lock_digest={}\nscoped_digest={}\nswitches_digest={}\nswitch_count={}\nswitch_overrides={}\nshader_opt={:#010x}\nreplace_mode={}\nreplace_digest={}\nabi_digest={}",
             self.schema,
+            self.format_version,
             self.build_id,
             self.translator_sources,
+            self.rules_tables_digest,
+            self.pipeline_sources,
+            self.pipeline_lock_digest,
             self.scoped_digest,
             self.switches_digest,
             self.switch_count,
@@ -416,10 +481,14 @@ impl ShaderAbi {
 
     pub fn format_json(&self) -> String {
         format!(
-            "{{\"schema\":{},\"build_id\":\"{}\",\"translator_sources\":\"{}\",\"scoped_digest\":\"{}\",\"switches_digest\":\"{}\",\"switch_count\":{},\"switch_overrides\":{},\"shader_opt\":\"{:#010x}\",\"replace_mode\":\"{}\",\"replace_digest\":\"{}\",\"abi_digest\":\"{}\"}}",
+            "{{\"schema\":{},\"format_version\":{},\"build_id\":\"{}\",\"translator_sources\":\"{}\",\"rules_tables_digest\":\"{}\",\"pipeline_sources\":\"{}\",\"pipeline_lock_digest\":\"{}\",\"scoped_digest\":\"{}\",\"switches_digest\":\"{}\",\"switch_count\":{},\"switch_overrides\":{},\"shader_opt\":\"{:#010x}\",\"replace_mode\":\"{}\",\"replace_digest\":\"{}\",\"abi_digest\":\"{}\"}}",
             self.schema,
+            self.format_version,
             json_escape(&self.build_id),
             json_escape(&self.translator_sources),
+            json_escape(&self.rules_tables_digest),
+            json_escape(&self.pipeline_sources),
+            json_escape(&self.pipeline_lock_digest),
             json_escape(&self.scoped_digest),
             json_escape(&self.switches_digest),
             self.switch_count,
@@ -477,7 +546,34 @@ mod abi_tests {
         assert!(is_hex64(&a.scoped_digest));
         assert!(is_hex64(&a.switches_digest));
         assert!(is_hex64(&a.replace_digest));
+        assert!(is_hex64(&a.pipeline_sources));
+        assert!(is_hex64(&a.pipeline_lock_digest));
+        assert!(is_hex64(&a.rules_tables_digest));
         assert_eq!(a.switch_overrides, 0);
+
+        // Adding an unset switch name must not change switches_digest or abi_digest.
+        let with_extra_unset = compute_abi(
+            "build-1",
+            "abcd",
+            &scoped,
+            &["LARP_SHADER_OPT", "LARP_HYPOTHETICAL_DEFAULT_OFF"],
+            0x1fff,
+            &[],
+            "none",
+            &[],
+        );
+        let without_extra = compute_abi(
+            "build-1",
+            "abcd",
+            &scoped,
+            &["LARP_SHADER_OPT"],
+            0x1fff,
+            &[],
+            "none",
+            &[],
+        );
+        assert_eq!(without_extra.switches_digest, with_extra_unset.switches_digest);
+        assert_eq!(without_extra.abi_digest, with_extra_unset.abi_digest);
 
         let override_var = [(String::from("LARP_SHADER_OPT"), b"1".to_vec())];
         let c = compute_abi("build-1", "abcd", &scoped, larp_shader::SWITCHES, 0x1fff, &override_var, "none", &[]);

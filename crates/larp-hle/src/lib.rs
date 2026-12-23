@@ -133,7 +133,10 @@ pub use larp_gpu::pipeline::{
 pub use larp_gpu::postfx;
 pub use larp_gpu::texture_override;
 pub use larp_gpu::wcheap;
-pub use larp_gpu::{NvHeapTarget, note_nv_shader_heap};
+pub use larp_gpu::{
+    NvHeapTarget, note_nv_shader_heap, pipeline_lock_digest, pipeline_sources_digest,
+    shader_cache_format_version,
+};
 
 /// Runs `f` while holding the game-save writer lock so bug bundles read a consistent snapshot.
 pub fn with_save_guard(f: &mut dyn FnMut()) {

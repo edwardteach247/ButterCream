@@ -39,7 +39,7 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`) and `LARP_SHADER_CACHE_SOURCE`.
+# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`) and `LARP_PIPELINE_SOURCES`.
 [build-dependencies]
 cc = "1"
 blake3.workspace = true

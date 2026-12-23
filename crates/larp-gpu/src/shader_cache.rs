@@ -32,7 +32,7 @@ use larp_shader::{HwStage, RootType};
 /// Bump whenever the encoded layout changes instead of hashing `shader_cache.rs`
 /// source text (which would unnecessarily invalidate the entire shader cache on
 /// unrelated edits to lookup logic or comments).
-const FORMAT_VERSION: u32 = 5;
+pub(crate) const FORMAT_VERSION: u32 = 5;
 /// Converter version for [`CacheKey`] (v1 lacked wave32 host separation; v3 covers
 /// the coordinated Wave 11D+11D+ translator changes and `LRPCHK1\0` async framing).
 const CACHE_VERSION: u32 = 3;
@@ -356,11 +356,9 @@ impl EpochManifest {
 
 fn epoch_sources_digest() -> String {
     let mut hash = blake3::Hasher::new();
-    hash.update(b"larp-shader-epoch-sources\0");
-    for source in [larp_shader::SOURCES, env!("LARP_SHADER_CACHE_SOURCE")] {
-        hash.update(&(source.len() as u64).to_le_bytes());
-        hash.update(source.as_bytes());
-    }
+    hash.update(b"larp-shader-epoch-sources-v2\0");
+    hash.update(&(larp_shader::SOURCES.len() as u64).to_le_bytes());
+    hash.update(larp_shader::SOURCES.as_bytes());
     hash.finalize().to_hex()[..32].to_owned()
 }
 
@@ -612,6 +610,42 @@ fn rv_neutral_build() -> &'static [u8; 32] {
     BUILD.get_or_init(|| build_hash_of(true))
 }
 
+/// Hashes only switches from `switches` that are set and non-empty in `vars`
+/// (excluding `LARP_HOST_NATIVE16` and, when `omit_rv_switches`, `RV_SWITCHES`).
+/// Keeping unset/empty switches out of the digest lets new default-OFF switches
+/// be registered in `larp_shader::SWITCHES` without invalidating existing caches.
+fn hash_active_switches_from(
+    hash: &mut blake3::Hasher,
+    switches: &[&str],
+    omit_rv_switches: bool,
+    mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) {
+    let mut active: Vec<(&str, std::ffi::OsString)> = switches
+        .iter()
+        .copied()
+        .filter(|&name| {
+            name != "LARP_HOST_NATIVE16" && !(omit_rv_switches && RV_SWITCHES.contains(&name))
+        })
+        .filter_map(|name| lookup(name).filter(|v| !v.is_empty()).map(|v| (name, v)))
+        .collect();
+    active.sort_by(|a, b| a.0.cmp(b.0));
+    hash.update(b"active_switches_v1\0");
+    hash.update(&(active.len() as u64).to_le_bytes());
+    for (name, value) in active {
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        let bytes = value.as_encoded_bytes();
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+}
+
+pub(crate) fn hash_active_switches(hash: &mut blake3::Hasher, omit_rv_switches: bool) {
+    hash_active_switches_from(hash, larp_shader::SWITCHES, omit_rv_switches, |name| {
+        std::env::var_os(name)
+    });
+}
+
 fn host_profile_hash(omit_rv_switches: bool) -> [u8; 32] {
     // Latch HDR join settings before capturing host-dependent translation keys.
     let _ = crate::hdr::hdr_enabled();
@@ -688,20 +722,7 @@ fn host_profile_hash(omit_rv_switches: bool) -> [u8; 32] {
         u8::from(larp_shader::emit::postfx_grid_enabled()),
         u8::from(larp_shader::emit::host_ultra_gi_reflections()),
     ]);
-    for name in larp_shader::SWITCHES {
-        if *name == "LARP_HOST_NATIVE16" {
-            continue;
-        }
-        if omit_rv_switches && RV_SWITCHES.contains(name) {
-            continue;
-        }
-        hash.update(name.as_bytes());
-        hash.update(b"=");
-        if let Some(value) = std::env::var_os(name) {
-            hash.update(value.as_encoded_bytes());
-        }
-        hash.update(&[0]);
-    }
+    hash_active_switches(&mut hash, omit_rv_switches);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     *hash.finalize().as_bytes()
 }
@@ -711,10 +732,8 @@ fn build_hash_of(omit_rv_switches: bool) -> [u8; 32] {
     if omit_rv_switches {
         hash.update(RV_TAG);
     }
-    for source in [larp_shader::SOURCES, env!("LARP_SHADER_CACHE_SOURCE")] {
-        hash.update(&(source.len() as u64).to_le_bytes());
-        hash.update(source.as_bytes());
-    }
+    hash.update(&(larp_shader::SOURCES.len() as u64).to_le_bytes());
+    hash.update(larp_shader::SOURCES.as_bytes());
     hash.update(&FORMAT_VERSION.to_le_bytes());
     hash.update(env!("CARGO_PKG_VERSION").as_bytes());
     hash.update(&host_profile_hash(omit_rv_switches));
@@ -1872,6 +1891,30 @@ fn viccert1_rekeys_certified_entry_and_rejects_tampered_payload() {
     cache.wait_for_writes_for_test();
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn active_switches_hash_ignores_unset_and_empty_switches() {
+    let digest = |switches: &[&str], vars: &[(&str, &str)]| {
+        let mut h = blake3::Hasher::new();
+        hash_active_switches_from(&mut h, switches, false, |name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| std::ffi::OsString::from(v))
+        });
+        *h.finalize().as_bytes()
+    };
+
+    let base = digest(&["LARP_FOO"], &[]);
+    // Adding an unset or empty switch must NOT change the digest.
+    assert_eq!(base, digest(&["LARP_FOO", "LARP_NEW_DEFAULT_OFF"], &[]));
+    assert_eq!(base, digest(&["LARP_FOO", "LARP_NEW_DEFAULT_OFF"], &[("LARP_NEW_DEFAULT_OFF", "")]));
+    // Setting a non-empty value MUST change the digest, independent of slice order.
+    let with_bar = digest(&["LARP_FOO", "LARP_BAR"], &[("LARP_BAR", "1")]);
+    assert_ne!(base, with_bar);
+    assert_eq!(with_bar, digest(&["LARP_BAR", "LARP_FOO"], &[("LARP_BAR", "1")]));
+    assert_ne!(with_bar, digest(&["LARP_FOO", "LARP_BAR"], &[("LARP_BAR", "2")]));
 }
 
 #[cfg(test)]

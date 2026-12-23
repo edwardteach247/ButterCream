@@ -68,8 +68,9 @@ pub(crate) fn progress_stalled(
 /// writes are dropped and flushed between chunks instead of accumulating across
 /// the full shard.
 const WORKER_BATCH_SIZE: usize = 2048;
-const STAMP_PREFIX: &str = "v2";
-const STAMP_DOMAIN: &[u8] = b"larp-precompile-stamp-v2\0";
+const STAMP_PREFIX: &str = "v3";
+const STAMP_FILE: &str = "precompiled-current.stamp";
+const STAMP_DOMAIN: &[u8] = b"larp-precompile-stamp-v3\0";
 
 /// Parent-side `larp precompile` options.
 #[derive(Clone, Debug)]
@@ -188,26 +189,34 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         .as_deref()
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned());
-    let probed_digest = precompile_stamp_digest(
+    let (_, replace_digest_hex) = crate::shader::replace_digest();
+    let probed_stamp = compute_stamp_components(
         env!("BC_BUILD_ID"),
         larp_shader::SOURCES,
+        larp_shader::SCOPED_DIGESTS,
+        larp_shader::RULES_TABLES_DIGEST,
+        larp_shader::emit::amd::source(),
         &pipelines_dir,
         probed_scope_name.as_deref(),
+        &replace_digest_hex,
         std::env::vars_os(),
     );
-    let stamp = shaders_dir.join(format!("precompiled-{}.stamp", env!("BC_BUILD_ID")));
+    let stamp = shaders_dir.join(STAMP_FILE);
+    let prev_stamp_text = std::fs::read_to_string(&stamp).ok();
     let mode_str = if opts.used_only { "used" } else { "all" };
+    let probed_cache_present = probed_scope
+        .as_deref()
+        .is_some_and(larp_hle::precompile::scope_has_cache);
     if opts.limit.is_none()
         && !opts.exact
-        && let Some(ref ps) = probed_scope
-        && larp_hle::precompile::scope_has_cache(ps)
-        && let Ok(text) = std::fs::read_to_string(&stamp)
-        && stamp_matches(&text, &probed_digest, opts.used_only)
+        && probed_cache_present
+        && let Some(ref text) = prev_stamp_text
+        && stamp_matches(text, &probed_stamp.digest, opts.used_only)
     {
-        let (total, listed) = parse_stamp_counts(&text);
+        let (total, listed) = parse_stamp_counts(text);
         if opts.check {
             println!(
-                "PRECOMPILE_CHECK listed={listed} selected={total} cached={total} to_compile=0 unresolved=0 needs_rebuild=false mode={mode_str} fast_stamp=true"
+                "PRECOMPILE_CHECK listed={listed} selected={total} cached={total} to_compile=0 unresolved=0 needs_rebuild=false mode={mode_str} fast_stamp=true reasons=none"
             );
             let _ = std::io::stdout().flush();
             return Ok(());
@@ -220,7 +229,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
             println!(
                 "precompile: cache already warm for build {} ({}, mode={mode_str})",
                 env!("BC_BUILD_ID"),
-                &probed_digest[..12]
+                &probed_stamp.digest[..12]
             );
             let _ = std::io::stdout().flush();
             return Ok(());
@@ -241,19 +250,30 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     // Always lock, read, and merge the EXACT active scope workers write into (`sdk<N>[-compatXX]`).
     let scope = larp_hle::precompile::active_scope(&pipelines_dir).map_err(anyhow::Error::msg)?;
     let scope_name = scope.file_name().map(|n| n.to_string_lossy().into_owned());
-    let stamp_digest = precompile_stamp_digest(
+    let stamp_inputs = compute_stamp_components(
         env!("BC_BUILD_ID"),
         larp_shader::SOURCES,
+        larp_shader::SCOPED_DIGESTS,
+        larp_shader::RULES_TABLES_DIGEST,
+        larp_shader::emit::amd::source(),
         &pipelines_dir,
         scope_name.as_deref(),
+        &replace_digest_hex,
         std::env::vars_os(),
     );
+    let mut reasons = diff_stamp_reasons(prev_stamp_text.as_deref(), &stamp_inputs, opts.used_only);
+    if opts.exact && !reasons.iter().any(|r| r == "forced_exact") {
+        reasons.push("forced_exact".to_owned());
+    }
+    if !probed_cache_present && !larp_hle::precompile::scope_has_cache(&scope) && !reasons.iter().any(|r| r == "cache_empty") {
+        reasons.push("cache_empty".to_owned());
+    }
     let hold = larp_hle::precompile::hold_scope(&scope).map_err(anyhow::Error::msg)?;
     let plan = larp_hle::precompile::plan(opts.used_only, opts.limit).map_err(anyhow::Error::msg)?;
     if plan.listed == 0 {
         if opts.check {
             println!(
-                "PRECOMPILE_CHECK listed=0 selected=0 cached=0 to_compile=0 unresolved=0 needs_rebuild=false mode={mode_str} fast_stamp=false"
+                "PRECOMPILE_CHECK listed=0 selected=0 cached=0 to_compile=0 unresolved=0 needs_rebuild=false mode={mode_str} fast_stamp=false reasons=no_catalog"
             );
             let _ = std::io::stdout().flush();
             return Ok(());
@@ -269,23 +289,32 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         .collect();
     let total = plan.records.len();
     let already = total.saturating_sub(todo_indices.len());
+    if !todo_indices.is_empty() && reasons.is_empty() {
+        reasons.push("markers_missing".to_owned());
+    }
+    let reasons_str = if reasons.is_empty() {
+        "none".to_owned()
+    } else {
+        reasons.join(",")
+    };
     if opts.check {
         let to_compile = todo_indices.len();
         let needs_rebuild = to_compile > 0;
         println!(
-            "PRECOMPILE_CHECK listed={} selected={} cached={} to_compile={} unresolved={} needs_rebuild={} mode={} fast_stamp=false",
-            plan.listed, total, already, to_compile, plan.unresolved, needs_rebuild, mode_str
+            "PRECOMPILE_CHECK listed={} selected={} cached={} to_compile={} unresolved={} needs_rebuild={} mode={} fast_stamp=false reasons={}",
+            plan.listed, total, already, to_compile, plan.unresolved, needs_rebuild, mode_str, reasons_str
         );
         let _ = std::io::stdout().flush();
         return Ok(());
     }
     println!(
-        "precompile     {} listed, {} selected ({} cached, {} to compile, {} unresolved)",
+        "precompile     {} listed, {} selected ({} cached, {} to compile, {} unresolved) reasons={}",
         plan.listed,
         total,
         already,
         todo_indices.len(),
-        plan.unresolved
+        plan.unresolved,
+        reasons_str
     );
     let _ = std::io::stdout().flush();
 
@@ -298,7 +327,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         let merged = hold.merge().map_err(anyhow::Error::msg)?;
         verdict(&[], &[], merged.unmerged_shards)?;
         if opts.limit.is_none() {
-            write_stamp(&stamp, &stamp_digest, opts.used_only, total, plan.listed);
+            write_stamp(&stamp, &stamp_inputs, opts.used_only, total, plan.listed);
         }
         driver_blobs::record_outcome(&pipelines_dir, own_exe.as_deref(), opts.used_only, Ok(()));
         if opts.progress {
@@ -628,7 +657,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     let driver_loaded = driver_loaded_count.into_inner();
     let faulty = faulty_count.into_inner();
     if opts.limit.is_none() {
-        write_stamp(&stamp, &stamp_digest, opts.used_only, total, plan.listed);
+        write_stamp(&stamp, &stamp_inputs, opts.used_only, total, plan.listed);
     }
     if opts.progress {
         println!("progress {total}/{total} done 100");
@@ -802,94 +831,271 @@ pub(crate) fn stamp_env_affects_blobs(upper_key: &str) -> bool {
         && !STAMP_RUNTIME_ONLY_PREFIXES.iter().any(|prefix| upper_key.starts_with(prefix))
 }
 
-/// Computes the deterministic `--if-needed` stamp digest covering build ID,
-/// shader translator sources, active pipeline directory & hardware scope
-/// (`probe_scope`), `diagnostics` feature, every `larp_shader::SWITCHES` value,
-/// and all non-runtime-only `LARP_*`/`VKD3D_*` environment variables.
-pub(crate) fn precompile_stamp_digest(
+/// Component-wise inputs to the fast `--if-needed` / `--check` precompile stamp.
+/// Deliberately excludes `build_id` from `digest` (recording it only for diagnostics)
+/// so CPU/HLE/UI commits that leave shader sources, rules, switches, and scope
+/// unchanged match the fast stamp cleanly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StampComponents {
+    pub(crate) digest: String,
+    pub(crate) build_id: String,
+    pub(crate) translator_sources: String,
+    pub(crate) scoped: String,
+    pub(crate) rules_tables: String,
+    pub(crate) amd_source: String,
+    pub(crate) scope: String,
+    pub(crate) diagnostics: String,
+    pub(crate) switches: String,
+    pub(crate) switch_names: String,
+    pub(crate) env: String,
+    pub(crate) env_names: String,
+    pub(crate) replace: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_stamp_components(
     build_id: &str,
     shader_sources: &str,
+    scoped_digests: &[(&str, [u8; 32])],
+    rules_tables_digest: &str,
+    amd_source: &str,
     pipelines_dir: &Path,
     scope_name: Option<&str>,
+    replace_digest: &str,
     vars: impl IntoIterator<Item = (OsString, OsString)>,
-) -> String {
+) -> StampComponents {
     let mut normalized: Vec<(String, Vec<u8>)> = vars
         .into_iter()
         .map(|(k, v)| (k.to_string_lossy().to_ascii_uppercase(), v.as_encoded_bytes().to_vec()))
         .collect();
     normalized.sort();
 
-    let mut hash = blake3::Hasher::new();
-    let mut part = |bytes: &[u8]| {
+    let feed = |hash: &mut blake3::Hasher, bytes: &[u8]| {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    part(STAMP_DOMAIN);
-    part(build_id.as_bytes());
-    part(shader_sources.as_bytes());
-    part(pipelines_dir.as_os_str().as_encoded_bytes());
+
+    let mut scoped_h = blake3::Hasher::new();
+    let mut sorted_scoped: Vec<(&str, [u8; 32])> = scoped_digests.to_vec();
+    sorted_scoped.sort_by_key(|(name, _)| *name);
+    for (name, dig) in &sorted_scoped {
+        feed(&mut scoped_h, name.as_bytes());
+        feed(&mut scoped_h, dig);
+    }
+    let scoped = scoped_h.finalize().to_hex().to_string();
+
+    let amd_hex = blake3::hash(amd_source.as_bytes()).to_hex().to_string();
+
+    let mut scope_h = blake3::Hasher::new();
+    feed(&mut scope_h, pipelines_dir.as_os_str().as_encoded_bytes());
     match scope_name {
         Some(name) => {
-            part(&[1]);
-            part(name.as_bytes());
+            scope_h.update(&[1]);
+            feed(&mut scope_h, name.as_bytes());
         }
-        None => part(&[0]),
-    }
-    part(&[u8::from(cfg!(feature = "diagnostics"))]);
-    part(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
-    for &name in larp_shader::SWITCHES {
-        part(name.as_bytes());
-        if let Some((_, val)) = normalized.iter().rev().find(|(k, _)| k == name) {
-            part(&[1]);
-            part(val);
-        } else {
-            part(&[0]);
+        None => {
+            scope_h.update(&[0]);
         }
     }
-    let extras: Vec<&(String, Vec<u8>)> = normalized
+    let scope = scope_h.finalize().to_hex().to_string();
+
+    let diagnostics = if cfg!(feature = "diagnostics") { "1" } else { "0" }.to_owned();
+
+    // Hash only set, non-empty `SWITCHES` values so adding a new default-OFF switch
+    // to `larp_shader::SWITCHES` never invalidates existing precompile stamps.
+    let mut active_switches: Vec<(&str, &[u8])> = larp_shader::SWITCHES
         .iter()
-        .filter(|(k, _)| !larp_shader::SWITCHES.contains(&k.as_str()) && stamp_env_affects_blobs(k))
+        .copied()
+        .filter(|&name| name != "LARP_HOST_NATIVE16")
+        .filter_map(|name| {
+            normalized
+                .iter()
+                .rev()
+                .find(|(k, _)| k == name)
+                .filter(|(_, val)| !val.is_empty())
+                .map(|(_, val)| (name, val.as_slice()))
+        })
         .collect();
-    part(&(extras.len() as u64).to_le_bytes());
-    for (k, v) in extras {
-        part(k.as_bytes());
-        part(v);
+    active_switches.sort_by_key(|(name, _)| *name);
+    let mut sw_h = blake3::Hasher::new();
+    sw_h.update(&(active_switches.len() as u64).to_le_bytes());
+    let mut sw_names = Vec::with_capacity(active_switches.len());
+    for (name, val) in active_switches {
+        feed(&mut sw_h, name.as_bytes());
+        feed(&mut sw_h, val);
+        sw_names.push(name);
     }
-    hash.finalize().to_hex().to_string()
+    let switches = sw_h.finalize().to_hex().to_string();
+    let switch_names = sw_names.join(",");
+
+    let mut extras: Vec<(&str, &[u8])> = normalized
+        .iter()
+        .filter(|(k, val)| {
+            !val.is_empty()
+                && !larp_shader::SWITCHES.contains(&k.as_str())
+                && stamp_env_affects_blobs(k)
+        })
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    extras.sort_by_key(|(k, _)| *k);
+    extras.dedup_by(|a, b| a.0 == b.0);
+    let mut env_h = blake3::Hasher::new();
+    env_h.update(&(extras.len() as u64).to_le_bytes());
+    let mut env_name_list = Vec::with_capacity(extras.len());
+    for (k, v) in extras {
+        feed(&mut env_h, k.as_bytes());
+        feed(&mut env_h, v);
+        env_name_list.push(k);
+    }
+    let env = env_h.finalize().to_hex().to_string();
+    let env_names = env_name_list.join(",");
+
+    let mut hash = blake3::Hasher::new();
+    feed(&mut hash, STAMP_DOMAIN);
+    feed(&mut hash, shader_sources.as_bytes());
+    feed(&mut hash, scoped.as_bytes());
+    feed(&mut hash, rules_tables_digest.as_bytes());
+    feed(&mut hash, amd_hex.as_bytes());
+    feed(&mut hash, scope.as_bytes());
+    feed(&mut hash, diagnostics.as_bytes());
+    feed(&mut hash, switches.as_bytes());
+    feed(&mut hash, env.as_bytes());
+    feed(&mut hash, replace_digest.as_bytes());
+    let digest = hash.finalize().to_hex().to_string();
+
+    StampComponents {
+        digest,
+        build_id: build_id.to_owned(),
+        translator_sources: shader_sources.to_owned(),
+        scoped,
+        rules_tables: rules_tables_digest.to_owned(),
+        amd_source: amd_hex,
+        scope,
+        diagnostics,
+        switches,
+        switch_names,
+        env,
+        env_names,
+        replace: replace_digest.to_owned(),
+    }
+}
+
+fn parse_stamp_kv(contents: &str) -> Option<HashMap<&str, &str>> {
+    let mut map = HashMap::new();
+    for line in contents.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let (k, v) = line.split_once('=')?;
+        map.insert(k, v);
+    }
+    (map.get("version").copied() == Some(STAMP_PREFIX)).then_some(map)
+}
+
+fn symmetric_csv_diff(prev: &str, cur: &str) -> Vec<String> {
+    let a: BTreeSet<&str> = prev.split(',').filter(|s| !s.is_empty()).collect();
+    let b: BTreeSet<&str> = cur.split(',').filter(|s| !s.is_empty()).collect();
+    a.symmetric_difference(&b).copied().map(str::to_owned).collect()
+}
+
+pub(crate) fn diff_stamp_reasons(
+    prev_contents: Option<&str>,
+    cur: &StampComponents,
+    used_only: bool,
+) -> Vec<String> {
+    let Some(text) = prev_contents else {
+        return vec!["no_stamp".to_owned()];
+    };
+    let Some(prev) = parse_stamp_kv(text) else {
+        return vec!["legacy_stamp".to_owned()];
+    };
+    let mut reasons = Vec::new();
+    let check = |key: &str, cur_val: &str, label: &str, out: &mut Vec<String>| {
+        if prev.get(key).copied() != Some(cur_val) {
+            out.push(label.to_owned());
+        }
+    };
+    check("translator_sources", &cur.translator_sources, "translator_core", &mut reasons);
+    check("scoped", &cur.scoped, "scoped_sources", &mut reasons);
+    check("rules_tables", &cur.rules_tables, "rules_tables", &mut reasons);
+    check("amd_source", &cur.amd_source, "amd_policy", &mut reasons);
+    check("scope", &cur.scope, "hardware_scope", &mut reasons);
+    check("diagnostics", &cur.diagnostics, "diagnostics_feature", &mut reasons);
+    if prev.get("switches").copied() != Some(cur.switches.as_str()) {
+        let diff = symmetric_csv_diff(
+            prev.get("switch_names").copied().unwrap_or(""),
+            &cur.switch_names,
+        );
+        if diff.is_empty() {
+            reasons.push("switches".to_owned());
+        } else {
+            reasons.push(format!("switches({})", diff.join(",")));
+        }
+    }
+    if prev.get("env").copied() != Some(cur.env.as_str()) {
+        let diff = symmetric_csv_diff(
+            prev.get("env_names").copied().unwrap_or(""),
+            &cur.env_names,
+        );
+        if diff.is_empty() {
+            reasons.push("env".to_owned());
+        } else {
+            reasons.push(format!("env({})", diff.join(",")));
+        }
+    }
+    check("replace", &cur.replace, "shader_replace", &mut reasons);
+    if !used_only && prev.get("mode").copied() == Some("used") {
+        reasons.push("mode_upgrade".to_owned());
+    }
+    reasons
 }
 
 pub(crate) fn stamp_matches(contents: &str, expected_digest: &str, used_only: bool) -> bool {
-    let mut parts = contents.split_whitespace();
-    if parts.next() != Some(STAMP_PREFIX) {
-        return false;
-    }
-    let Some(mode) = parts.next() else {
+    let Some(map) = parse_stamp_kv(contents) else {
         return false;
     };
-    let Some(digest) = parts.next() else {
+    let Some(mode) = map.get("mode").copied() else {
+        return false;
+    };
+    let Some(digest) = map.get("digest").copied() else {
         return false;
     };
     digest == expected_digest && (mode == "all" || (used_only && mode == "used"))
 }
 
 pub(crate) fn parse_stamp_counts(contents: &str) -> (usize, usize) {
-    let mut parts = contents.split_whitespace();
-    let _ = parts.next(); // version
-    let _ = parts.next(); // mode
-    let _ = parts.next(); // digest
-    let total = parts.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-    let listed = parts.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(total);
+    let Some(map) = parse_stamp_kv(contents) else {
+        return (0, 0);
+    };
+    let total = map.get("total").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let listed = map.get("listed").and_then(|v| v.parse::<usize>().ok()).unwrap_or(total);
     (total, listed)
 }
 
-fn write_stamp(path: &Path, digest: &str, used_only: bool, total: usize, listed: usize) {
+fn format_stamp(c: &StampComponents, used_only: bool, total: usize, listed: usize) -> String {
+    let mode = if used_only { "used" } else { "all" };
+    format!(
+        "version={STAMP_PREFIX}\nmode={mode}\ndigest={}\ntotal={total}\nlisted={listed}\nbuild_id={}\ntranslator_sources={}\nscoped={}\nrules_tables={}\namd_source={}\nscope={}\ndiagnostics={}\nswitches={}\nswitch_names={}\nenv={}\nenv_names={}\nreplace={}\n",
+        c.digest,
+        c.build_id,
+        c.translator_sources,
+        c.scoped,
+        c.rules_tables,
+        c.amd_source,
+        c.scope,
+        c.diagnostics,
+        c.switches,
+        c.switch_names,
+        c.env,
+        c.env_names,
+        c.replace,
+    )
+}
+
+fn write_stamp(path: &Path, c: &StampComponents, used_only: bool, total: usize, listed: usize) {
     if used_only
-        && std::fs::read_to_string(path).is_ok_and(|cur| stamp_matches(&cur, digest, false))
+        && std::fs::read_to_string(path).is_ok_and(|cur| stamp_matches(&cur, &c.digest, false))
     {
         return;
     }
-    let mode = if used_only { "used" } else { "all" };
-    let _ = std::fs::write(path, format!("{STAMP_PREFIX} {mode} {digest} {total} {listed}\n"));
+    let _ = std::fs::write(path, format_stamp(c, used_only, total, listed));
 }
 
 pub(crate) fn translate_threads(logical: usize, ram_gib: Option<u64>) -> usize {
@@ -1196,59 +1402,68 @@ mod tests {
     }
 
     #[test]
-    fn stamp_digest_tracks_shader_env_scope_and_mode() {
+    fn stamp_digest_tracks_shader_env_scope_mode_and_reports_reasons() {
         let dir = Path::new(r"C:\cache\pipelines");
+        let scoped = [("emit/sites.rs", [0x11u8; 32])];
         let env = |pairs: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
             pairs.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect()
         };
-        let base = precompile_stamp_digest("abc12345", "src1", dir, Some("blobs-a"), env(&[]));
-        // Runtime-only env vars do not invalidate the stamp.
-        let with_rt = precompile_stamp_digest(
-            "abc12345",
-            "src1",
-            dir,
-            Some("blobs-a"),
-            env(&[
-                ("LARP_WARM", "used_only"),
-                ("LARP_D3D_BG_CORES", "2"),
-                ("LARP_LOG", "debug"),
-                ("LARP_FRAME_CAP", "60"),
-                ("UNRELATED_VAR", "1"),
-            ]),
-        );
-        assert_eq!(base, with_rt);
+        let make = |build: &str, src: &str, rules: &str, scope: &str, rep: &str, pairs: &[(&str, &str)]| {
+            compute_stamp_components(build, src, &scoped, rules, "amd1", dir, Some(scope), rep, env(pairs))
+        };
+        let base = make("abc12345", "src1", "rules1", "blobs-a", "rep1", &[]);
+        // Pure CPU/UI commit (`build_id` change) and runtime-only env vars keep the stamp valid.
+        let other_commit = make("def67890", "src1", "rules1", "blobs-a", "rep1", &[
+            ("LARP_WARM", "used_only"),
+            ("LARP_D3D_BG_CORES", "2"),
+            ("LARP_LOG", "debug"),
+            ("LARP_FRAME_CAP", "60"),
+            ("UNRELATED_VAR", "1"),
+        ]);
+        assert_eq!(base.digest, other_commit.digest);
 
-        // Shader switches and non-runtime-only LARP_*/VKD3D_* env vars DO invalidate it.
-        let switch_changed = precompile_stamp_digest(
-            "abc12345",
-            "src1",
-            dir,
-            Some("blobs-a"),
-            env(&[("LARP_INDIRECTION_TABLE", "0")]),
-        );
-        assert_ne!(base, switch_changed);
-        let heat_haze = precompile_stamp_digest(
-            "abc12345",
-            "src1",
-            dir,
-            Some("blobs-a"),
-            env(&[("LARP_HEAT_HAZE", "0")]),
-        );
-        assert_ne!(base, heat_haze);
-        let scope_changed = precompile_stamp_digest("abc12345", "src1", dir, Some("blobs-b"), env(&[]));
-        assert_ne!(base, scope_changed);
-        let src_changed = precompile_stamp_digest("abc12345", "src2", dir, Some("blobs-a"), env(&[]));
-        assert_ne!(base, src_changed);
+        // Shader switches, rules, scope, sources, and non-runtime-only env vars DO invalidate it.
+        let switch_changed = make("abc12345", "src1", "rules1", "blobs-a", "rep1", &[("LARP_INDIRECTION_TABLE", "0")]);
+        assert_ne!(base.digest, switch_changed.digest);
+        let heat_haze = make("abc12345", "src1", "rules1", "blobs-a", "rep1", &[("LARP_HEAT_HAZE", "0")]);
+        assert_ne!(base.digest, heat_haze.digest);
+        let scope_changed = make("abc12345", "src1", "rules1", "blobs-b", "rep1", &[]);
+        assert_ne!(base.digest, scope_changed.digest);
+        let src_changed = make("abc12345", "src2", "rules1", "blobs-a", "rep1", &[]);
+        assert_ne!(base.digest, src_changed.digest);
+        let rules_changed = make("abc12345", "src1", "rules2", "blobs-a", "rep1", &[]);
+        assert_ne!(base.digest, rules_changed.digest);
+        let rep_changed = make("abc12345", "src1", "rules1", "blobs-a", "rep2", &[]);
+        assert_ne!(base.digest, rep_changed.digest);
 
-        // Legacy stamps do not match; `all` satisfies both `used_only` and full; `used` only satisfies `used_only`.
-        assert!(!stamp_matches("12345\n", &base, true));
-        assert!(stamp_matches(&format!("v2 all {base} 500\n"), &base, false));
-        assert!(stamp_matches(&format!("v2 all {base} 500\n"), &base, true));
-        assert_eq!(parse_stamp_counts(&format!("v2 all {base} 500\n")), (500, 500));
-        assert_eq!(parse_stamp_counts(&format!("v2 used {base} 7302 93895\n")), (7302, 93895));
-        assert!(stamp_matches(&format!("v2 used {base} 100\n"), &base, true));
-        assert!(!stamp_matches(&format!("v2 used {base} 100\n"), &base, false));
-        assert!(!stamp_matches(&format!("v2 all {switch_changed} 500\n"), &base, true));
+        let all_text = format_stamp(&base, false, 500, 500);
+        let used_text = format_stamp(&base, true, 7302, 93895);
+        assert!(!stamp_matches("v2 all deadbeef 500\n", &base.digest, true));
+        assert!(stamp_matches(&all_text, &base.digest, false));
+        assert!(stamp_matches(&all_text, &base.digest, true));
+        assert_eq!(parse_stamp_counts(&all_text), (500, 500));
+        assert_eq!(parse_stamp_counts(&used_text), (7302, 93895));
+        assert!(stamp_matches(&used_text, &base.digest, true));
+        assert!(!stamp_matches(&used_text, &base.digest, false));
+        assert!(!stamp_matches(&format_stamp(&switch_changed, false, 500, 500), &base.digest, true));
+
+        // Reason diff identifies the exact invalidated component(s).
+        assert_eq!(diff_stamp_reasons(None, &base, true), vec!["no_stamp"]);
+        assert_eq!(diff_stamp_reasons(Some("v2 all x 1\n"), &base, true), vec!["legacy_stamp"]);
+        assert!(diff_stamp_reasons(Some(&all_text), &other_commit, true).is_empty());
+        assert_eq!(diff_stamp_reasons(Some(&used_text), &base, false), vec!["mode_upgrade"]);
+        assert_eq!(
+            diff_stamp_reasons(Some(&all_text), &switch_changed, true),
+            vec!["switches(LARP_INDIRECTION_TABLE)"]
+        );
+        assert_eq!(
+            diff_stamp_reasons(Some(&all_text), &heat_haze, true),
+            vec!["env(LARP_HEAT_HAZE)"]
+        );
+        assert_eq!(diff_stamp_reasons(Some(&all_text), &src_changed, true), vec!["translator_core"]);
+        assert_eq!(diff_stamp_reasons(Some(&all_text), &rules_changed, true), vec!["rules_tables"]);
+        assert_eq!(diff_stamp_reasons(Some(&all_text), &scope_changed, true), vec!["hardware_scope"]);
+        assert_eq!(diff_stamp_reasons(Some(&all_text), &rep_changed, true), vec!["shader_replace"]);
 
         // Worker batch tag stays unchanged for single-batch shards and unique for multi-batch.
         assert_eq!(worker_batch_tag("w0-1-0", 0, 1), "w0-1-0");
