@@ -4465,6 +4465,93 @@ static REAPER_OVERFLOW_SAVED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static REAPER_INLINE_FALLBACKS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+/// Stage 0 counters for `HostList::hold_copy_miss` (`first_holds` vs
+/// `COPIES_HELD_LATELY` `conflict_evictions` and `direct_holds`), batched in
+/// TLS and flushed every 4,096 misses per thread with zero hot-path contention.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HoldCopyMissStats {
+    total_misses: u64,
+    first_holds: u64,
+    conflict_evictions: u64,
+    direct_holds: u64,
+}
+
+const HOLD_COPY_MISS_FLUSH_MASK: u64 = 0x0FFF;
+const HOLD_COPY_MISS_LOG_SHIFT: u32 = 18; // log every 262,144 total misses (and first flush)
+
+static HOLD_COPY_MISS_TOTAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static HOLD_COPY_MISS_FIRST: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static HOLD_COPY_MISS_CONFLICT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static HOLD_COPY_MISS_DIRECT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static HOLD_COPY_MISS_TLS: std::cell::Cell<HoldCopyMissStats> =
+        const { std::cell::Cell::new(HoldCopyMissStats {
+            total_misses: 0,
+            first_holds: 0,
+            conflict_evictions: 0,
+            direct_holds: 0,
+        }) };
+}
+
+#[inline(always)]
+fn accumulate_hold_copy_miss(stats: &mut HoldCopyMissStats, first: bool, is_direct: bool) {
+    let f = u64::from(first);
+    stats.total_misses += 1;
+    stats.first_holds += f;
+    stats.conflict_evictions += 1 - f;
+    stats.direct_holds += u64::from(first & is_direct);
+}
+
+#[cold]
+#[inline(never)]
+fn flush_hold_copy_miss_stats(batch: HoldCopyMissStats) {
+    let prev_total = HOLD_COPY_MISS_TOTAL.fetch_add(batch.total_misses, Ordering::Relaxed);
+    let new_total = prev_total + batch.total_misses;
+    let first_holds =
+        HOLD_COPY_MISS_FIRST.fetch_add(batch.first_holds, Ordering::Relaxed) + batch.first_holds;
+    let conflict_evictions = HOLD_COPY_MISS_CONFLICT
+        .fetch_add(batch.conflict_evictions, Ordering::Relaxed)
+        + batch.conflict_evictions;
+    let direct_holds =
+        HOLD_COPY_MISS_DIRECT.fetch_add(batch.direct_holds, Ordering::Relaxed) + batch.direct_holds;
+    if prev_total == 0
+        || (prev_total >> HOLD_COPY_MISS_LOG_SHIFT) != (new_total >> HOLD_COPY_MISS_LOG_SHIFT)
+    {
+        let conflict_pct = if new_total > 0 {
+            conflict_evictions as f64 * 100.0 / new_total as f64
+        } else {
+            0.0
+        };
+        tracing::info!(
+            total_misses = new_total,
+            first_holds,
+            conflict_evictions,
+            direct_holds,
+            conflict_pct,
+            "host: hold_copy_miss stats (Stage 0)"
+        );
+    }
+}
+
+#[inline(always)]
+fn record_hold_copy_miss(first: bool, is_direct: bool) {
+    HOLD_COPY_MISS_TLS.with(|cell| {
+        let mut stats = cell.get();
+        accumulate_hold_copy_miss(&mut stats, first, is_direct);
+        if (stats.total_misses & HOLD_COPY_MISS_FLUSH_MASK) == 0 {
+            cell.set(HoldCopyMissStats::default());
+            flush_hold_copy_miss_stats(stats);
+        } else {
+            cell.set(stats);
+        }
+    });
+}
+
 static REAPER_INLINE_FALLBACK_OBJECTS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -7900,7 +7987,8 @@ fn held_lately_slot(ptr: usize) -> usize {
 }
 
 /// 4-way set-associative lookup on an aligned 4-slot set (32 B, half cache line)
-/// in a `*_lately` cache (32 sets x 4 ways in the same 128-slot 1 KiB footprint).
+/// in a `*_lately` cache (`HELD_LATELY` / `USES_LATELY`: 128 sets x 4 ways = 4 KiB;
+/// `COPIES_HELD_LATELY`: 256 sets x 4 ways = 8 KiB).
 #[inline(always)]
 fn lately_has<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) -> bool {
     let p = slot & !3;
@@ -13901,26 +13989,44 @@ impl<K: GenKey, V> GenIndexMap<K, V> {
         let h = key.gen_hash_u64();
         let wanted = epoch_hi | Self::tag_of(h);
         let mut i = (h as usize) & mask;
-        loop {
-            // SAFETY: `grow_index` ensures `self.index.len()` is a power of two >= 16 and `i <= mask`.
-            let (meta, idx) = unsafe { *self.index.get_unchecked(i) };
-            if (meta & Self::EPOCH_MASK) != epoch_hi {
-                let new_idx = self.items.len();
-                self.items.push((key, make()));
-                // SAFETY: `i <= mask < self.index.len()` and `new_idx == self.items.len() - 1`.
-                unsafe {
-                    *self.index.get_unchecked_mut(i) = (wanted, new_idx as u32);
-                    return (&mut self.items.get_unchecked_mut(new_idx).1, true);
+        // Peel slot 0 so branch prediction tracks first-slot outcomes separately
+        // from linear-probe collision steps, and keep `items.push` outside the loop.
+        // SAFETY: `grow_index` ensures `self.index.len()` is a power of two >= 16 and `i <= mask`.
+        let (meta0, idx0) = unsafe { *self.index.get_unchecked(i) };
+        debug_assert_eq!((meta0 & Self::EPOCH_MASK) != epoch_hi, meta0 < epoch_hi);
+        let insert_at = if meta0 < epoch_hi {
+            i
+        } else if meta0 == wanted && {
+            debug_assert!((idx0 as usize) < self.items.len());
+            // SAFETY: `meta0 == wanted` carries the live `epoch_hi`, so `idx0 < self.items.len()`.
+            unsafe { self.items.get_unchecked(idx0 as usize).0 == key }
+        } {
+            // SAFETY: matched `key` at `idx0 < self.items.len()`.
+            return (unsafe { &mut self.items.get_unchecked_mut(idx0 as usize).1 }, false);
+        } else {
+            loop {
+                i = (i + 1) & mask;
+                // SAFETY: `i <= mask < self.index.len()`.
+                let (meta, idx) = unsafe { *self.index.get_unchecked(i) };
+                debug_assert_eq!((meta & Self::EPOCH_MASK) != epoch_hi, meta < epoch_hi);
+                if meta < epoch_hi {
+                    break i;
+                }
+                if meta == wanted {
+                    debug_assert!((idx as usize) < self.items.len());
+                    // SAFETY: `meta == wanted` carries the live `epoch_hi`, so `idx < self.items.len()`.
+                    if unsafe { self.items.get_unchecked(idx as usize).0 == key } {
+                        return (unsafe { &mut self.items.get_unchecked_mut(idx as usize).1 }, false);
+                    }
                 }
             }
-            if meta == wanted {
-                debug_assert!((idx as usize) < self.items.len());
-                // SAFETY: `meta == wanted` carries the live `epoch_hi`, so `idx < self.items.len()`.
-                if unsafe { self.items.get_unchecked(idx as usize).0 == key } {
-                    return (unsafe { &mut self.items.get_unchecked_mut(idx as usize).1 }, false);
-                }
-            }
-            i = (i + 1) & mask;
+        };
+        let new_idx = self.items.len();
+        self.items.push((key, make()));
+        // SAFETY: `insert_at <= mask < self.index.len()` and `new_idx == self.items.len() - 1`.
+        unsafe {
+            *self.index.get_unchecked_mut(insert_at) = (wanted, new_idx as u32);
+            (&mut self.items.get_unchecked_mut(new_idx).1, true)
         }
     }
 
@@ -35788,6 +35894,13 @@ impl HostList {
             }
             shadow.prefetch_cl0();
         }
+        // `self.direct` is immutable on CL0 (already L1D-hot from `shadow.fed()`).
+        // Hoist CL2 `prefetchw` ahead of `self.deferred()` and `GenIndexMap` probing
+        // to hide RFO latency before `note_held_direct()`'s `SeqCst` `fetch_add`.
+        let is_direct = shadow.has_direct();
+        if is_direct {
+            shadow.prefetch_held();
+        }
         let mut deferred = self.deferred();
         // Only recording holds may populate `held_lately`. A replay hold
         // in `refresh_holds` is dropped when a closed list is re-executed.
@@ -35807,28 +35920,14 @@ impl HostList {
             }
             return first;
         }
-        let (_, first) = deferred.copies_held.get_or_insert_with(copy, || {
-            let is_direct = shadow.has_direct();
-            if is_direct {
-                shadow.prefetch_held();
-            }
-            self.note_shadow_held_with(shadow, is_direct)
-        });
-        if let Some((cache, _)) = cache_tag {
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: `slot & !3 < COPIES_HELD_LATELY`; `prefetcht0` is a non-faulting
-            // hint overlapping the `held_lately` cache-line fetch with `drop(deferred)`.
-            unsafe {
-                std::arch::x86_64::_mm_prefetch(
-                    cache.held_lately.as_ptr().add(slot & !3).cast::<i8>(),
-                    std::arch::x86_64::_MM_HINT_T0,
-                );
-            }
-        }
+        let (_, first) = deferred
+            .copies_held
+            .get_or_insert_with(copy, || self.note_shadow_held_with(shadow, is_direct));
         drop(deferred);
         if let Some((cache, t)) = cache_tag {
             lately_put_miss(&cache.held_lately, slot, t);
         }
+        record_hold_copy_miss(first, is_direct);
         #[cfg(feature = "diagnostics")]
         {
             use crate::descriptor::host::drawstat;
@@ -48633,5 +48732,146 @@ mod fault_clock_and_card_work_tests {
         })
         .join();
         assert_eq!(lock_unless_busy(&poisoned).as_deref(), Some(&7));
+    }
+}
+
+#[cfg(test)]
+mod hold_copy_miss_and_gen_index_tests {
+    use super::{
+        GenIndexMap, GenKey, HoldCopyMissStats, MAP_KEEP_BYTES, Reuse, accumulate_hold_copy_miss,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    struct FixedHashKey {
+        id: u32,
+        hash: u64,
+    }
+
+    impl PartialEq for FixedHashKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+
+    impl Eq for FixedHashKey {}
+
+    impl GenKey for FixedHashKey {
+        fn gen_hash_u64(self) -> u64 {
+            self.hash
+        }
+    }
+
+    #[test]
+    fn gen_index_map_first_insert_repeat_wraparound_collisions_and_reuse() {
+        let mut map = GenIndexMap::<FixedHashKey, u32>::default();
+
+        // Slot 15 (`mask == 15` on initial 16-slot index): force probe wraparound 15 -> 0 -> 1 -> 2.
+        let k_wrap0 = FixedHashKey { id: 1, hash: 15 };
+        let k_wrap1_same_tag = FixedHashKey { id: 2, hash: 15 };
+        let k_wrap2_diff_tag = FixedHashKey { id: 3, hash: (1u64 << 16) | 15 };
+        let k_wrap3_same_slot = FixedHashKey { id: 4, hash: (2u64 << 16) | 15 };
+        let k_missing = FixedHashKey { id: 999, hash: 15 };
+
+        for (k, val) in [
+            (k_wrap0, 10),
+            (k_wrap1_same_tag, 20),
+            (k_wrap2_diff_tag, 30),
+            (k_wrap3_same_slot, 40),
+        ] {
+            let (slot_val, inserted) = map.get_or_insert_with(k, || val);
+            assert!(inserted);
+            assert_eq!(*slot_val, val);
+            *slot_val += 1;
+
+            let (repeat_val, inserted_again) = map.get_or_insert_with(k, || unreachable!());
+            assert!(!inserted_again);
+            assert_eq!(*repeat_val, val + 1);
+            assert_eq!(map.get(&k), Some(&(val + 1)));
+        }
+        assert_eq!(map.index.len(), 16);
+        assert_eq!(map.get(&k_missing), None);
+
+        // Exceed 62.5% load across multiple resizes (16 -> 32 -> 64) with colliding chains.
+        let mut all = vec![
+            (k_wrap0, 11),
+            (k_wrap1_same_tag, 21),
+            (k_wrap2_diff_tag, 31),
+            (k_wrap3_same_slot, 41),
+        ];
+        for i in 0..40u32 {
+            let hash = match i % 4 {
+                0 => 15,
+                1 => 31,
+                2 => 0,
+                _ => (u64::from(i) << 16) | 15,
+            };
+            let k = FixedHashKey { id: 100 + i, hash };
+            let v = 1_000 + i;
+            let (inserted_val, inserted) = map.get_or_insert_with(k, || v);
+            assert!(inserted);
+            assert_eq!(*inserted_val, v);
+            all.push((k, v));
+        }
+        assert!(map.index.len() >= 64);
+        assert_eq!(map.len(), all.len());
+        for (k, v) in &all {
+            let (got, inserted) = map.get_or_insert_with(*k, || unreachable!());
+            assert!(!inserted);
+            assert_eq!(*got, *v);
+            assert_eq!(map.get(k), Some(v));
+        }
+        assert_eq!(map.get(&k_missing), None);
+
+        // Reuse below MAP_KEEP_BYTES retains capacity, bumps epoch, and hides prior keys.
+        let retained_cap = map.index.capacity();
+        map.reuse();
+        assert!(map.is_empty());
+        assert_eq!(map.index.capacity(), retained_cap);
+        assert_eq!(map.epoch, 2);
+        assert_eq!(map.get(&k_wrap0), None);
+
+        // Epoch wrap via drain() zeroes stale index slots and restarts at epoch 1.
+        let (v, inserted) = map.get_or_insert_with(k_wrap0, || 77);
+        assert!(inserted);
+        assert_eq!(*v, 77);
+        map.epoch = u16::MAX;
+        let drained: Vec<_> = map.drain().collect();
+        assert_eq!(drained, vec![(k_wrap0, 77)]);
+        assert_eq!(map.epoch, 1);
+        assert!(map.index.iter().all(|&(meta, idx)| meta == 0 && idx == 0));
+        assert_eq!(map.get(&k_wrap0), None);
+        let (_, reinserted) = map.get_or_insert_with(k_wrap0, || 88);
+        assert!(reinserted);
+        assert_eq!(map.get(&k_wrap0), Some(&88));
+
+        // Reuse above MAP_KEEP_BYTES drops oversized backing allocations.
+        let mut big = GenIndexMap::<FixedHashKey, u32>::default();
+        let entry_count = (MAP_KEEP_BYTES / std::mem::size_of::<(FixedHashKey, u32)>()) + 16;
+        big.items.reserve(entry_count);
+        big.get_or_insert_with(k_wrap0, || 5);
+        big.reuse();
+        assert!(big.is_empty());
+        assert_eq!(big.index.len(), 0);
+        assert_eq!(big.epoch, 1);
+    }
+
+    #[test]
+    fn hold_copy_miss_stage0_accounting_invariants() {
+        let mut stats = HoldCopyMissStats::default();
+        accumulate_hold_copy_miss(&mut stats, true, false);
+        accumulate_hold_copy_miss(&mut stats, true, true);
+        accumulate_hold_copy_miss(&mut stats, false, false);
+        accumulate_hold_copy_miss(&mut stats, false, true);
+        assert_eq!(
+            stats,
+            HoldCopyMissStats {
+                total_misses: 4,
+                first_holds: 2,
+                conflict_evictions: 2,
+                direct_holds: 1,
+            }
+        );
+        assert_eq!(stats.first_holds + stats.conflict_evictions, stats.total_misses);
+        assert!(stats.direct_holds <= stats.first_holds);
     }
 }
