@@ -755,6 +755,7 @@ impl Director {
         let _ = g.set_traffic_density(None);
         let _ = g.set_parked_vehicle_density(None);
         if let Ok(me) = g.player() {
+            let _ = me.entity().reset_alpha();
             let _ = me.set_invincible(false);
             let _ = me.set_proof(DamageType::EXPLOSION, false);
             let _ = me.set_proof(DamageType::FIRE, false);
@@ -850,6 +851,11 @@ impl Director {
                 let sc = self.scenes.len() as u32;
                 let idx = self.scene_idx as u32;
                 if let Ok(me) = g.player() {
+                    if scene.hide_player {
+                        let _ = me.entity().set_alpha(0);
+                    } else {
+                        let _ = me.entity().reset_alpha();
+                    }
                     let _ = me.set_invincible(true);
                     let _ = me.set_proof(DamageType::EXPLOSION, true);
                     let _ = me.set_proof(DamageType::FIRE, true);
@@ -985,8 +991,17 @@ impl Director {
                     }
                 }
 
-                let ground_hit = g
-                    .raycast(
+                let ground_hit = if scene.exact_z {
+                    g.raycast(
+                        self.target_pos + Vec3::new(0.0, 0.0, 1.0),
+                        self.target_pos - Vec3::new(0.0, 0.0, 2.5),
+                        Hits::MAP,
+                        None,
+                    )
+                    .ok()
+                    .flatten()
+                } else {
+                    g.raycast(
                         self.target_pos + Vec3::new(0.0, 0.0, 25.0),
                         self.target_pos - Vec3::new(0.0, 0.0, 25.0),
                         Hits::MAP,
@@ -1003,10 +1018,16 @@ impl Director {
                         )
                         .ok()
                         .flatten()
-                    });
+                    })
+                };
                 let ground_ok = ground_hit.is_some();
                 if (ground_ok && elapsed >= 2000 && away < 15.0) || elapsed >= 10_000 {
-                    if let Some(hit) = ground_hit {
+                    if scene.exact_z {
+                        if let Ok(me) = g.player() {
+                            let _ = me.teleport(self.target_pos);
+                            let _ = me.entity().set_velocity(Vec3::ZERO);
+                        }
+                    } else if let Some(hit) = ground_hit {
                         self.target_pos.z = hit.position.z;
                         if let Ok(me) = g.player() {
                             let _ = me.teleport(self.target_pos + Vec3::new(0.0, 0.0, 0.5));

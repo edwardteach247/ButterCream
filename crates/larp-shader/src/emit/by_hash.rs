@@ -2949,4 +2949,23 @@ mod wide_tiles_audit {
         }
         super::super::lower::TEST_HOST_AMD.set(prev_amd);
     }
+
+    #[test]
+    fn b30b0ce52e51bc0c_dither_bypass_decodes_cleanly() {
+        let rules: Vec<&Code> = code_rules_for(448, 0x75cb_95ef_e872_bb60).collect();
+        assert_eq!(rules.len(), 1, "b30b0ce52e51bc0c rule must match uniquely");
+        let rule = rules[0];
+        assert!(rule.every_host, "b30b0ce52e51bc0c fix must apply on all GPU vendors");
+        assert_eq!((rule.from, rule.to), (0xd0, 0xd8));
+        let mut bytes = Vec::with_capacity(12);
+        for w in rule.words.iter().copied().chain([S_NOP, 0xBF81_0000]) {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let insns = crate::gfx10::decode(&bytes).expect("patch words must decode as GFX10");
+        assert_eq!(insns.len(), 3);
+        assert_eq!(insns[0].name(), Some("v_mov_b32"));
+        assert_eq!(insns[0].text(true), "v_mov_b32 v11, 0");
+        assert_eq!(insns[1].name(), Some("s_nop"));
+        assert_eq!(insns[2].name(), Some("s_endpgm"));
+    }
 }

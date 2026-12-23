@@ -1812,6 +1812,15 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0xFA00_0040, 0xBE8D_0380,
         ],
     },
+    // b30b0ce52e51bc0c (10-bit f24 -> 8-bit f28 final SDR copy/dither pass): runs right
+    // after PS_Composite* (e.g. 6318f669e4f17d65) and reads the exact same 64x64x8 blue-noise
+    // texel (ix, iy, frmBuf[0x5f0] & 31) with uniform [-1, +1] * cb[0x18c], stacking coherently
+    // with PS_Composite*'s dither to ~±2 LSB animated flickering noise (GH #69/#70). Zero the
+    // duplicate noise term (`v_fma_f32 v11, v0, 2.0, -1.0` -> `v_mov_b32 v11, 0; s_nop 0`) so
+    // only PS_Composite* dithers (at <=0.5/255 TPDF in replaced 7c649c42/6318f669).
+    Code { len: 448, fnv: 0x75cb_95ef_e872_bb60, every_host: true, from: 0xd0, to: 0xd8,
+        words: &[0x7E16_0280],
+    },
     // Note: the `28-vodka-gtx10` `5c29a39` `L^1.5/512` emissive override for
     // `909d7b7af414d9e0` (`PS_DeferredTextured`, `fnv: 0x9d88_3fda_e7bb_eed0`) was
     // removed because on RTGI-capable GPUs it multiplied phone-screen emissive up to

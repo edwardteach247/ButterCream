@@ -80,6 +80,8 @@ pub struct SceneSpec {
     pub chaos: Option<ChaosSpec>,
     pub ped: Option<PedSpec>,
     pub look: Option<LookSpec>,
+    pub exact_z: bool,
+    pub hide_player: bool,
 }
 
 fn parse_u32_hex_or_dec(s: &str) -> Option<u32> {
@@ -288,6 +290,8 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
         let mut cam_pitch_deg = 0.0;
         let mut ped = None;
         let mut look = None;
+        let mut exact_z = false;
+        let mut hide_player = false;
         if let Some(extras) = cols.get(16..) {
             for col in extras {
                 if chaos.is_none() {
@@ -307,6 +311,14 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
                         look = Some(l);
                         continue;
                     }
+                }
+                if col.eq_ignore_ascii_case("exact_z") || col.eq_ignore_ascii_case("interior") {
+                    exact_z = true;
+                    continue;
+                }
+                if col.eq_ignore_ascii_case("hide_player") {
+                    hide_player = true;
+                    continue;
                 }
                 if let Some(p) = parse_pitch(col) {
                     cam_pitch_deg = p;
@@ -336,6 +348,8 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
             chaos,
             ped,
             look,
+            exact_z,
+            hide_player,
         });
     }
     scenes
