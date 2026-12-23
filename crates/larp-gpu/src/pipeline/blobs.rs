@@ -2906,13 +2906,24 @@ pub(crate) fn prepare_host() {
     );
 }
 
-/// Idle gate for pipeline-blob garbage collection (`01-vodka d6cfdf4`, `W16C-6`).
-#[allow(dead_code)]
+/// Idle gate for pipeline-blob garbage collection (`01-vodka d6cfdf4`, `W16C-6` / `W17C-3`).
 pub(super) fn gc_idle() -> bool {
     super::make::waiting() == 0
         && super::make::making_now() == 0
         && !super::make::bulk_building()
         && COUNTS.queue.load(Acquire) == 0
+}
+
+/// Schedules background `THREAD_PRIORITY_IDLE` cache GC (`crate::cache_gc`)
+/// wired directly to [`gc_idle`]. Coordinator passes `manifest::decode`,
+/// atomic publish, and removal callback.
+pub(crate) fn schedule_cache_gc(
+    current_manifest: &Path,
+    decode: crate::cache_gc::Decode,
+    publish: crate::cache_gc::Publish,
+    removed: fn(&[u8; 16]),
+) {
+    crate::cache_gc::schedule(current_manifest, decode, publish, gc_idle, removed);
 }
 
 /// Host pipelines made, and created from their blobs, since the start.
