@@ -27,8 +27,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$PgoDir = $(if ($env:BUTTERCREAM_ROOT) { Join-Path $env:BUTTERCREAM_ROOT 'runs\ButterCream\pgo-data' } else { Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'runs\ButterCream\pgo-data' }),
-    [string]$TrainOutRoot = $(if ($env:BUTTERCREAM_ROOT) { Join-Path $env:BUTTERCREAM_ROOT 'runs\ButterCream\pgo-train-runs' } else { Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'runs\ButterCream\pgo-train-runs' }),
+    [string]$PgoDir = '',
+    [string]$TrainOutRoot = '',
     [string]$CacheDir = $(Join-Path $env:LOCALAPPDATA 'larp\cache'),
     [string]$WarmMode = 'used_only',
     [ValidateSet('fat', 'thin')]
@@ -48,6 +48,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$workspaceRoot = if ($env:BUTTERCREAM_ROOT) { $env:BUTTERCREAM_ROOT } else { Split-Path $repoRoot -Parent }
+if (-not $PgoDir) { $PgoDir = Join-Path $workspaceRoot 'runs\ButterCream\pgo-data' }
+if (-not $TrainOutRoot) { $TrainOutRoot = Join-Path $workspaceRoot 'runs\ButterCream\pgo-train-runs' }
 $sep = [char]0x1f
 $prevDxc = [Environment]::GetEnvironmentVariable('DXC', 'Process')
 $prevLto = [Environment]::GetEnvironmentVariable('CARGO_PROFILE_RELEASE_LTO', 'Process')
