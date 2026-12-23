@@ -581,15 +581,21 @@ pub mod chase_lev {
     /// Type-erased one-shot work item executed by [`UnifiedWorkPool`].
     pub type Job = Box<dyn FnOnce() + Send + 'static>;
 
+    struct QueuedJob {
+        job: Job,
+        /// Captured only for Background-tier jobs so Frame-tier submits stay zero-overhead.
+        enqueued_at: Option<std::time::Instant>,
+    }
+
     struct Shared {
-        deques: Vec<ChaseLevDeque<Job>>,
-        injector: Mutex<VecDeque<Job>>,
+        deques: Vec<ChaseLevDeque<QueuedJob>>,
+        injector: Mutex<VecDeque<QueuedJob>>,
         wake: Condvar,
         sleeping: AtomicUsize,
         shutdown: AtomicBool,
         steals: AtomicUsize,
         executed: AtomicUsize,
-        translators_awaited_yields: AtomicUsize,
+        bg_max_wait_us: std::sync::atomic::AtomicU64,
         cpu_sets_active: AtomicUsize,
         cpu_sets_fallback: AtomicUsize,
         domain_cpu_set_count: AtomicUsize,
@@ -606,6 +612,7 @@ pub mod chase_lev {
         workers: Mutex<Vec<JoinHandle<()>>>,
         worker_count: usize,
         pool_id: usize,
+        background: bool,
     }
 
     impl UnifiedWorkPool {
@@ -651,7 +658,7 @@ pub mod chase_lev {
                 shutdown: AtomicBool::new(false),
                 steals: AtomicUsize::new(0),
                 executed: AtomicUsize::new(0),
-                translators_awaited_yields: AtomicUsize::new(0),
+                bg_max_wait_us: std::sync::atomic::AtomicU64::new(0),
                 cpu_sets_active: AtomicUsize::new(0),
                 cpu_sets_fallback: AtomicUsize::new(0),
                 domain_cpu_set_count: AtomicUsize::new(0),
@@ -674,7 +681,7 @@ pub mod chase_lev {
                             }
                         }
                         CURRENT_WORKER.with(|cell| cell.set(Some((pool_id, idx))));
-                        worker_loop(&s, idx, background);
+                        worker_loop(&s, idx);
                         CURRENT_WORKER.with(|cell| cell.set(None));
                     })
                     .expect("spawn chase-lev worker");
@@ -685,6 +692,7 @@ pub mod chase_lev {
                 workers: Mutex::new(workers),
                 worker_count,
                 pool_id,
+                background,
             }
         }
 
@@ -703,9 +711,9 @@ pub mod chase_lev {
             self.shared.executed.load(Ordering::Relaxed)
         }
 
-        /// Total Tier-2 background yields honoring `larp_core::backoff_if_translators_awaited()`.
-        pub fn translators_awaited_yields(&self) -> usize {
-            self.shared.translators_awaited_yields.load(Ordering::Relaxed)
+        /// Peak queue wait time in microseconds observed on Background-tier jobs (`0` on Frame tier).
+        pub fn max_wait_us(&self) -> u64 {
+            self.shared.bg_max_wait_us.load(Ordering::Relaxed)
         }
 
         /// Workers where `SetThreadSelectedCpuSets` succeeded.
@@ -730,7 +738,10 @@ pub mod chase_lev {
             if self.shared.shutdown.load(Ordering::Acquire) {
                 return;
             }
-            let boxed: Job = Box::new(job);
+            let boxed = QueuedJob {
+                job: Box::new(job),
+                enqueued_at: self.background.then(std::time::Instant::now),
+            };
             let local = CURRENT_WORKER.with(Cell::get);
             if let Some((pid, idx)) = local
                 && pid == self.pool_id
@@ -775,7 +786,7 @@ pub mod chase_lev {
         }
     }
 
-    fn steal_from_siblings(shared: &Shared, self_idx: usize) -> Option<Job> {
+    fn steal_from_siblings(shared: &Shared, self_idx: usize) -> Option<QueuedJob> {
         let n = shared.deques.len();
         if n <= 1 {
             return None;
@@ -797,7 +808,7 @@ pub mod chase_lev {
         None
     }
 
-    fn pop_injector(shared: &Shared) -> Option<Job> {
+    fn pop_injector(shared: &Shared) -> Option<QueuedJob> {
         shared
             .injector
             .lock()
@@ -806,40 +817,42 @@ pub mod chase_lev {
     }
 
     #[inline]
-    fn run_job(shared: &Shared, job: Job, background: bool) {
-        if background && larp_core::backoff_if_translators_awaited() {
-            shared
-                .translators_awaited_yields
-                .fetch_add(1, Ordering::Relaxed);
+    fn run_job(shared: &Shared, queued: QueuedJob) {
+        if let Some(enqueued_at) = queued.enqueued_at {
+            let wait_us = enqueued_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            shared.bg_max_wait_us.fetch_max(wait_us, Ordering::Relaxed);
         }
-        job();
+        // V7-E6a: Do NOT call coarse `backoff_if_translators_awaited()` here —
+        // it added a 250 us yield on every unified BG wakeup and doubled up
+        // with `dstorage::inflate`'s fine-grained yield.
+        (queued.job)();
         shared.executed.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn worker_loop(shared: &Shared, idx: usize, background: bool) {
+    fn worker_loop(shared: &Shared, idx: usize) {
         let mine = &shared.deques[idx];
         loop {
             // 1. Local LIFO pop (warmest cache line).
             // SAFETY: thread `idx` is the sole owner of `deques[idx]`.
             if let Some(job) = unsafe { mine.pop() } {
-                run_job(shared, job, background);
+                run_job(shared, job);
                 continue;
             }
             // 2. Lock-free FIFO steal from siblings.
             if let Some(job) = steal_from_siblings(shared, idx) {
-                run_job(shared, job, background);
+                run_job(shared, job);
                 continue;
             }
             // 3. Shared injector queue.
             if let Some(job) = pop_injector(shared) {
-                run_job(shared, job, background);
+                run_job(shared, job);
                 continue;
             }
             // 4. Park cleanly with Dekker recheck so no local or external push is missed.
             let mut inj = shared.injector.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = inj.pop_front() {
                 drop(inj);
-                run_job(shared, job, background);
+                run_job(shared, job);
                 continue;
             }
             shared.sleeping.fetch_add(1, Ordering::SeqCst);
@@ -966,8 +979,18 @@ pub mod chase_lev {
                     let bg_workers = pools.background.worker_count();
                     let fg_domain_cpu_sets = pools.frame.domain_cpu_set_count();
                     let bg_domain_cpu_sets = pools.background.domain_cpu_set_count();
-                    let translators_awaited_yields =
-                        pools.background.translators_awaited_yields();
+                    let bcpack_unified_jobs =
+                        larp_hle::modules::dstorage::global_pool_bcpack_unified_jobs();
+                    let bcpack_parallel_batches =
+                        larp_hle::modules::dstorage::global_pool_bcpack_parallel_batches();
+                    let detile_slices =
+                        larp_hle::modules::dstorage::global_pool_detile_slices();
+                    let tex_slices = larp_hle::modules::dstorage::global_pool_tex_slices();
+                    let inflate_backoff_yields =
+                        larp_hle::modules::dstorage::global_pool_inflate_backoff_yields();
+                    let inflate_backoff_skipped =
+                        larp_hle::modules::dstorage::global_pool_inflate_backoff_skipped();
+                    let bg_max_wait_us = pools.background.max_wait_us();
                     let cpu_sets_active = pools.frame.cpu_sets_active_count()
                         + pools.background.cpu_sets_active_count();
                     let cpu_sets_fallback = pools.frame.cpu_sets_fallback_count()
@@ -981,7 +1004,13 @@ pub mod chase_lev {
                         bg_domain_cpu_sets,
                         cpu_sets_active,
                         cpu_sets_fallback,
-                        translators_awaited_yields,
+                        bcpack_unified_jobs,
+                        bcpack_parallel_batches,
+                        detile_slices,
+                        tex_slices,
+                        bg_max_wait_us,
+                        inflate_backoff_yields,
+                        inflate_backoff_skipped,
                         jobs_executed,
                         frame_executed = pools.frame.executed_count(),
                         bg_executed = pools.background.executed_count(),
@@ -1145,23 +1174,59 @@ pub mod chase_lev {
         }
 
         #[test]
-        fn background_tier_yields_when_translators_awaited() {
-            let pool = UnifiedWorkPool::new_for_test_tier(2, true);
-            let done = Arc::new(AtomicBool::new(false));
-            let done_job = Arc::clone(&done);
-            let _wait = larp_core::TranslatorWaitGuard::enter();
+        fn background_tier_skips_coarse_translator_backoff_and_tracks_wait_us() {
+            let pool = UnifiedWorkPool::new_for_test_tier(1, true);
+            // Warm up the single worker so timing measures job dispatch, not thread spawn.
+            let ready = Arc::new(AtomicBool::new(false));
+            let ready_job = Arc::clone(&ready);
             pool.submit(move || {
-                done_job.store(true, Ordering::Release);
+                ready_job.store(true, Ordering::Release);
             });
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+            while !ready.load(Ordering::Acquire) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(1));
             }
+            assert!(ready.load(Ordering::Acquire));
+
+            // With coarse 250 us backoff present, 400 jobs on 1 worker would take >= 100 ms.
+            const FAST_JOBS: usize = 400;
+            let done = Arc::new(AtomicUsize::new(0));
+            let _wait = larp_core::TranslatorWaitGuard::enter();
+            let started = Instant::now();
+            for _ in 0..FAST_JOBS {
+                let d = Arc::clone(&done);
+                pool.submit(move || {
+                    d.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while done.load(Ordering::Acquire) < FAST_JOBS && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let elapsed = started.elapsed();
             drop(_wait);
-            assert!(done.load(Ordering::Acquire));
+            assert_eq!(done.load(Ordering::Acquire), FAST_JOBS);
             assert!(
-                pool.translators_awaited_yields() >= 1,
-                "expected background worker to honor backoff_if_translators_awaited()"
+                elapsed < Duration::from_millis(60),
+                "expected no coarse 250us translator backoff on unified bg pool, took {elapsed:?}"
+            );
+
+            // Confirm `bg_max_wait_us` observes queued wait duration.
+            let waited = Arc::new(AtomicBool::new(false));
+            let waited_job = Arc::clone(&waited);
+            pool.submit(move || std::thread::sleep(Duration::from_millis(5)));
+            pool.submit(move || {
+                waited_job.store(true, Ordering::Release);
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !waited.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(waited.load(Ordering::Acquire));
+            assert!(
+                pool.max_wait_us() >= 1_000,
+                "expected bg_max_wait_us to capture >=1ms wait, got {}",
+                pool.max_wait_us()
             );
             pool.shutdown();
         }

@@ -113,6 +113,13 @@ pub(crate) fn unified_tier_split(cap: usize) -> (usize, usize) {
     (frame, bg)
 }
 
+/// Fair per-subsystem cap on concurrent background drainers (`dstorage-detile`,
+/// `larp-textures`) sharing the unified Background tier so neither subsystem
+/// can occupy every background worker and starve the other (or BCPack fan-out).
+pub(crate) fn unified_subsystem_drainer_cap(bg_workers: usize) -> usize {
+    (bg_workers / 2).max(1)
+}
+
 /// Win32 thread priority for each unified pool tier:
 /// - Tier 1 (Frame, `background = false`): `THREAD_PRIORITY_ABOVE_NORMAL`
 /// - Tier 2 (Background, `background = true`): `THREAD_PRIORITY_BELOW_NORMAL`
@@ -985,6 +992,11 @@ mod tests {
         assert_eq!(unified_tier_split(32), (6, 8));
         assert_eq!(unified_tier_split(36), (6, 8));
         assert_eq!(unified_tier_split(2), (1, 1));
+        assert_eq!(unified_subsystem_drainer_cap(1), 1);
+        assert_eq!(unified_subsystem_drainer_cap(2), 1);
+        assert_eq!(unified_subsystem_drainer_cap(4), 2);
+        assert_eq!(unified_subsystem_drainer_cap(6), 3);
+        assert_eq!(unified_subsystem_drainer_cap(8), 4);
 
         // Thread priority separation: Frame ABOVE_NORMAL > NORMAL > Background BELOW_NORMAL.
         let fg_prio = tier_thread_priority(false);
