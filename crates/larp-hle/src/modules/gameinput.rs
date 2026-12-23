@@ -2834,18 +2834,28 @@ mod viper_chord {
         Cfg { start_select: pad_menu && start_select, menu_key }
     }
 
-    fn load_cfg() -> Cfg {
+    fn viper_toml_candidates(
+        viper_home: Option<&std::ffi::OsStr>,
+        exe: Option<&std::path::Path>,
+    ) -> Vec<std::path::PathBuf> {
         let mut candidates = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                if let Some(root) = dir.parent() {
-                    candidates.push(root.join("viper").join("viper.toml"));
-                }
-                candidates.push(dir.join("viper").join("viper.toml"));
+        if let Some(home) = viper_home.filter(|v| !v.is_empty()) {
+            candidates.push(std::path::PathBuf::from(home).join("viper.toml"));
+        }
+        if let Some(dir) = exe.and_then(|p| p.parent()) {
+            if let Some(root) = dir.parent() {
+                candidates.push(root.join("viper").join("viper.toml"));
             }
+            candidates.push(dir.join("viper").join("viper.toml"));
         }
         candidates.push(std::path::PathBuf::from("viper").join("viper.toml"));
-        for path in candidates {
+        candidates
+    }
+
+    fn load_cfg() -> Cfg {
+        let home = std::env::var_os("VIPER_HOME");
+        let exe = std::env::current_exe().ok();
+        for path in viper_toml_candidates(home.as_deref(), exe.as_deref()) {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 let cfg = parse_viper_toml(&text);
                 tracing::info!(
@@ -2992,6 +3002,19 @@ menu = "F4, M"
             let unbound = parse_viper_toml("[viper]\npad_menu_chord = \"View+Menu\"\n[keys]\nmenu = \"none\"\n");
             assert!(unbound.start_select);
             assert_eq!(unbound.menu_key, None);
+        }
+
+        #[test]
+        fn viper_toml_candidates_checks_viper_home_first() {
+            let exe = std::path::Path::new(r"C:\BC\bin\ButterCream.exe");
+            let cands = viper_toml_candidates(Some(std::ffi::OsStr::new(r"C:\Custom\viper")), Some(exe));
+            assert_eq!(cands[0], std::path::PathBuf::from(r"C:\Custom\viper\viper.toml"));
+            assert_eq!(cands[1], std::path::PathBuf::from(r"C:\BC\viper\viper.toml"));
+            assert_eq!(cands[2], std::path::PathBuf::from(r"C:\BC\bin\viper\viper.toml"));
+            assert_eq!(cands[3], std::path::PathBuf::from("viper").join("viper.toml"));
+
+            let empty = viper_toml_candidates(Some(std::ffi::OsStr::new("")), Some(exe));
+            assert_eq!(empty[0], std::path::PathBuf::from(r"C:\BC\viper\viper.toml"));
         }
     }
 }

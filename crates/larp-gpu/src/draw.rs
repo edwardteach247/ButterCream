@@ -24146,6 +24146,7 @@ impl State {
                     && !p.post_temporal_barrier
                     && !p.rt_gather_primary_far
                     && !p.rt_gather_irradiance_far
+                    && !(!crate::rt::active() && p.rt_off_post_dispatch)
                     && !(crate::barriers::exposure_wait_active()
                         && p.stages.iter().any(|s| s.shader.hash.eq_ignore_ascii_case("214cae4f6e1ef745")))
                     && rr_guard.0.is_none()));
@@ -24732,7 +24733,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             self.note_dispatched();
-            if !crate::rt::active() {
+            if !crate::rt::active() && p.rt_off_post_dispatch {
                 self.maybe_run_ambient_cold(list, p);
             }
         } else {
@@ -24954,6 +24955,9 @@ impl State {
             {
                 self.host_compute_lost();
             }
+        }
+        if self.sky_gather_zero(list, p) || self.gloss(list, p).is_some() {
+            self.host_compute_lost();
         }
     }
 
@@ -31702,12 +31706,14 @@ impl State {
         use crate::ambient::gloss;
         let stage = p.stages.first()?;
         let layout = stage.shader.gloss?;
-        if !gloss::enabled(layout.depth == 688) || self.heaps[0] == 0 {
+        let is_rough = layout.depth == 688;
+        let (run_cache, run_clamp) = gloss::pass_actions(is_rough);
+        if (!run_cache && !run_clamp) || self.heaps[0] == 0 {
             return None;
         }
         static SEEN: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
-        SEEN[usize::from(layout.depth == 688)].call_once(|| {
-            tracing::info!(program = %stage.shader.hash, depth = layout.depth, "RT off gloss program seen");
+        SEEN[usize::from(is_rough)].call_once(|| {
+            tracing::info!(program = %stage.shader.hash, depth = layout.depth, run_cache, run_clamp, "RT off gloss program seen");
         });
         let title = crate::descriptor::heap(self.heaps[0] as This);
         let heap = title.host()?;
@@ -31743,18 +31749,24 @@ impl State {
             Some(([d.Width as u32, d.Height], h, offset))
         };
         let (size, depth, _) = resolve(0, layout.depth)?;
-        let stencil = if layout.depth == 688 {
+        let stencil = if is_rough {
             Some(resolve(0, 464).filter(|v| v.0 == size)?.1)
         } else {
             None
         };
-        let (_, target, offset) = layout.targets.into_iter().find_map(|at| resolve(1, at).filter(|v| v.0 == size))?;
+        let (target, offset) = if run_clamp {
+            let (_, target, offset) =
+                layout.targets.into_iter().find_map(|at| resolve(1, at).filter(|v| v.0 == size))?;
+            (Some(target), Some(offset))
+        } else {
+            (None, None)
+        };
         static LOG: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
         LOG[usize::from(stencil.is_some())].call_once(|| {
             tracing::info!(program = %stage.shader.hash, ?size, depth = layout.depth, stencil = ?stencil.map(|_| 464),
-                uav = offset, "RT off gloss resolved views");
+                uav = ?offset, run_cache, run_clamp, "RT off gloss resolved views");
         });
-        gloss::record(list, size, depth, stencil, target).then_some(())
+        gloss::record(list, size, depth, stencil, target, run_clamp).then_some(())
     }
 
     fn sky_gather_zero(&mut self, list: &HostList, p: &HostPipeline) -> bool {

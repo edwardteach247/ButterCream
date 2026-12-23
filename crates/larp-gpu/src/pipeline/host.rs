@@ -1758,6 +1758,10 @@ pub(crate) struct HostPipeline {
     /// Precomputed: `b58eb3ca6ee46427` far-structure irradiance RT gather tracing RTAS
     /// (`cuddlyblanket/larp-frontier 44bb4db` / `ka1qux/clancy-larp de8f57a`, W11A-11).
     pub(crate) rt_gather_irradiance_far: bool,
+    /// Precomputed: true for compute pipelines that need RT-off post-dispatch stand-in
+    /// passes (`ambient`, `gloss`, or `sky_gather_zero`) so indirect dispatch excludes
+    /// them from MDEI batching when RT is off (`GH #65/#67`).
+    pub(crate) rt_off_post_dispatch: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -2746,6 +2750,11 @@ impl HostPipeline {
             let (window_visibility_barrier, rt_gather_primary_far, rt_gather_irradiance_far) = stages
                 .first()
                 .map_or((false, false, false), |s| classify_compute_barriers(&s.shader.hash, s.plan.structures));
+            let rt_off_post_dispatch = stages.first().is_some_and(|s| {
+                s.shader.ambient.is_some()
+                    || s.shader.gloss.is_some()
+                    || crate::pipeline::sky_gather_slot(&s.shader.hash).is_some()
+            });
             let pure_rt_water = stages
                 .first()
                 .map_or(PureRtWaterRole::None, |s| PureRtWaterRole::classify(&s.shader.hash));
@@ -2797,6 +2806,7 @@ impl HostPipeline {
                 window_visibility_barrier,
                 rt_gather_primary_far,
                 rt_gather_irradiance_far,
+                rt_off_post_dispatch,
                 name,
                 name_id,
                 slots: 0,
@@ -3720,6 +3730,7 @@ impl HostPipeline {
                     window_visibility_barrier: false,
                     rt_gather_primary_far: false,
                     rt_gather_irradiance_far: false,
+                    rt_off_post_dispatch: false,
                     name,
                     name_id,
                     slots: 0,
@@ -3891,6 +3902,7 @@ impl HostPipeline {
                 window_visibility_barrier: false,
                 rt_gather_primary_far: false,
                 rt_gather_irradiance_far: false,
+                rt_off_post_dispatch: false,
                 name,
                 name_id,
                 slots: 0,
@@ -4127,6 +4139,7 @@ impl HostPipeline {
             window_visibility_barrier: false,
             rt_gather_primary_far: false,
             rt_gather_irradiance_far: false,
+            rt_off_post_dispatch: false,
             name,
             name_id,
             slots: if zero_gs_rect { 0 } else { g.slots() },

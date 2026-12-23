@@ -744,6 +744,12 @@ fn pick_overlay_for(
     }
 }
 
+/// True when `file` binds a `RaytracingAccelerationStructure` or declares RTAS
+/// structure/heap views (requires hardware DXR 1.1 ray queries when active).
+fn requires_rt(file: &File) -> bool {
+    !file.views.is_empty() || file.heap || file.bindings.iter().any(|b| b.structure)
+}
+
 /// Selects the active variant of `file`: rejects `intel_only` files on non-Intel GPUs
 /// (`0` NVIDIA/AMD change), selects Battlemage (`battlemage/`) or guarded (`intel/`) on Intel
 /// (and AMD for [`AMD_COMMITTED_GUARD_HASHES`]), active opt-in W8B-4 variants
@@ -770,6 +776,13 @@ fn select_variant_for(hash: ReplacementHash, file: &File, rt_active: bool) -> Op
             } else {
                 Some(miss)
             };
+        }
+        // When RT is off and no clean-miss variant exists, skip RTAS-dependent
+        // replacements cleanly rather than handing a DXR 1.1 RayQuery shader to
+        // a non-RT host (prevents 46x fallback WARNs on GTX 10xx/16xx and bogus
+        // `positions_read=true` with RT off; GH #62/#65).
+        if requires_rt(file) {
+            return None;
         }
     }
     if file.miss_only {
@@ -4167,6 +4180,17 @@ mod tests {
         let h = ReplacementHash::parse("0000000000000001").unwrap();
         assert_eq!(select_variant_for(h, &parent, true).unwrap().bytes, b"base");
         assert_eq!(select_variant_for(h, &parent, false).unwrap().bytes, b"miss");
+        // RT-requiring replacement without `.miss` is skipped cleanly when RT is off (GH #62/#65).
+        let mut rt_no_miss = mk("rt-base");
+        rt_no_miss.views.push(View { k: 0, slot: 1, dword: 0, positions: false });
+        assert_eq!(select_variant_for(h, &rt_no_miss, true).unwrap().bytes, b"rt-base");
+        assert!(select_variant_for(h, &rt_no_miss, false).is_none());
+        let mut rt_binding_only = mk("rt-binding");
+        rt_binding_only.bindings.push(Binding { kind: 4, space: ROOT_CBV_SPACE, lower: 248, upper: 248, structure: true });
+        assert!(select_variant_for(h, &rt_binding_only, false).is_none());
+        // Non-RT replacement without `.miss` remains selected when RT is off.
+        let non_rt = mk("non-rt");
+        assert_eq!(select_variant_for(h, &non_rt, false).unwrap().bytes, b"non-rt");
         let mut standalone = mk("miss-only-parent");
         standalone.miss_only = true;
         standalone.miss = Some(Box::new(mk("miss-only")));

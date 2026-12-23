@@ -58,10 +58,28 @@ fn parse(raw: Option<&str>) -> u8 {
         _ => 2,
     }
 }
-pub(crate) fn enabled(rough: bool) -> bool {
+fn mode() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
-    let mode = *ON.get_or_init(|| parse(std::env::var("LARP_RT_OFF_GLOSS").ok().as_deref()));
-    !crate::rt::active() && mode & if rough { 1 } else { 2 } != 0
+    *ON.get_or_init(|| parse(std::env::var("LARP_RT_OFF_GLOSS").ok().as_deref()))
+}
+
+/// Returns `(run_cache, run_clamp)` for a gloss layout (`is_rough` = `depth == 688`,
+/// which carries the interior stencil SRV `(0, 464)`). In default `smooth` mode (`2`),
+/// `depth == 688` still MUST run `cache_interior` so `mask[160*90]` is populated for
+/// the smooth `depth == 752` pass (`GH #65/#67`).
+fn pass_actions_for(rt_active: bool, mode: u8, is_rough: bool) -> (bool, bool) {
+    if rt_active || mode == 0 {
+        return (false, false);
+    }
+    if is_rough {
+        (true, (mode & 1) != 0)
+    } else {
+        (false, (mode & 2) != 0)
+    }
+}
+
+pub(crate) fn pass_actions(is_rough: bool) -> (bool, bool) {
+    pass_actions_for(crate::rt::active(), mode(), is_rough)
 }
 
 const SOURCE: &str = r#"
@@ -169,31 +187,37 @@ pub(crate) fn record(
     size: [u32; 2],
     depth: D3D12_GPU_DESCRIPTOR_HANDLE,
     stencil: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
-    target: D3D12_GPU_DESCRIPTOR_HANDLE,
+    target: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    run_clamp: bool,
 ) -> bool {
     static PASS: OnceLock<Option<Passes>> = OnceLock::new();
-    if !KEPT.load(AtomicOrdering::Relaxed) {
+    if !KEPT.load(AtomicOrdering::Relaxed) || (stencil.is_none() && (!run_clamp || target.is_none())) {
         return false;
     }
     let (Some(p), Some(ambient)) = (PASS.get_or_init(make), super::pass()) else {
         return false;
     };
     let l = &list.list;
+    // Stamp with the recording frame counter (`frame::current()`), NOT `queue::presented()`,
+    // so async presentation between `depth == 688` (`cache_interior`) and `depth == 752`
+    // (`clamp_spec`) can never mismatch `cell.y != frame` mid-frame.
+    let frame_tag = (crate::frame::current() as u32).wrapping_add(1).max(1);
     let words = [
         size[0],
         size[1],
-        (crate::queue::presented() as u32).wrapping_add(1).max(1),
+        frame_tag,
         u32::from(stencil.is_some()),
     ];
     crate::barriers::compute_uav_sync(list);
     // SAFETY: live descriptors from this dispatch, persistent buffers. The smooth
-    // path never loads t1. Bind a valid SRV there even when stencil is absent.
+    // path never loads t1, and cache-only rough passes never touch u0; bind valid
+    // descriptors in unused slots to satisfy D3D12 descriptor-table validation.
     unsafe {
         l.SetComputeRootSignature(&p.root);
         l.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, depth);
         l.SetComputeRootDescriptorTable(2, stencil.unwrap_or(depth));
-        l.SetComputeRootDescriptorTable(3, target);
+        l.SetComputeRootDescriptorTable(3, target.unwrap_or(depth));
         l.SetComputeRootUnorderedAccessView(4, p.mask.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(
             5,
@@ -204,10 +228,12 @@ pub(crate) fn record(
             l.Dispatch(20, 12, 1);
             crate::barriers::compute_uav_sync(list);
         }
-        l.SetPipelineState(&p.clamp);
-        l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        if run_clamp && target.is_some() {
+            l.SetPipelineState(&p.clamp);
+            l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+            crate::barriers::compute_uav_sync(list);
+        }
     }
-    crate::barriers::compute_uav_sync(list);
     true
 }
 
@@ -218,6 +244,23 @@ mod tests {
     fn settings() {
         assert_eq!([parse(None), parse(Some("1")), parse(Some(""))], [2, 3, 2]);
         assert_eq!([parse(Some(" 0 ")), parse(Some("off")), parse(Some("rough")), parse(Some(" smooth "))], [0, 0, 1, 2]);
+    }
+    #[test]
+    fn pass_actions_populate_stencil_mask_in_default_smooth_mode() {
+        // RT active or mode=0: never runs.
+        assert_eq!(pass_actions_for(true, 2, true), (false, false));
+        assert_eq!(pass_actions_for(true, 3, false), (false, false));
+        assert_eq!(pass_actions_for(false, 0, true), (false, false));
+        assert_eq!(pass_actions_for(false, 0, false), (false, false));
+        // Default smooth mode (2): rough pass (depth=688) caches stencil mask ONLY; smooth pass (depth=752) clamps.
+        assert_eq!(pass_actions_for(false, 2, true), (true, false));
+        assert_eq!(pass_actions_for(false, 2, false), (false, true));
+        // Rough-only (1): caches + clamps on rough; skips smooth.
+        assert_eq!(pass_actions_for(false, 1, true), (true, true));
+        assert_eq!(pass_actions_for(false, 1, false), (false, false));
+        // Both (3): caches + clamps on rough; clamps on smooth.
+        assert_eq!(pass_actions_for(false, 3, true), (true, true));
+        assert_eq!(pass_actions_for(false, 3, false), (false, true));
     }
     #[test]
     fn shaders_compile() {

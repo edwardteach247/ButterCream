@@ -588,9 +588,27 @@ fn p76_split_enabled() -> bool {
     *ON.get_or_init(|| env_default_on("LARP_P76_SPLIT"))
 }
 
+fn parse_env_default_off(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim),
+        Some("1" | "true" | "on" | "yes" | "TRUE" | "ON" | "YES")
+    )
+}
+
+/// 2-way cascade shadow-map splitting (`p24`/`p25`/`p26` at `0x0111_C540` ->
+/// `0x0111_C550`) defaults **OFF** (diagnostic opt-in `LARP_CASCADE_SPLIT=1`).
+/// Unlike the six G-buffer splits (`p69`/`p76`/`p67`/`p70`/`p77`/`p74`, all
+/// clean), `0x0111_C550` executes `LockRT` (`0x050A_5DA0`), a per-cascade depth
+/// slice clear quad (`0x0329_5650` at `0x0111_C733`), dual-pass shadow
+/// `RenderDrawBucket`, and `UnlockRT` (`0x04FA_7AB0`) against a shared
+/// double-buffered shadow atlas (`[r15+0x3268]`). Splitting Part A/Part B across
+/// workers wiped or dropped shadow cascades frame-to-frame (GH `#62`/`#65`/`#67`:
+/// `ftf=29.83`, `spark=82.85`, missing overpass/building shadows even with
+/// `LARP_BUCKET_STEAL=0`) AND ran slower (`50.5` vs `52.8` FPS) than running
+/// `0x0111_C550` unsplit.
 fn cascade_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_default_on("LARP_CASCADE_SPLIT"))
+    *ON.get_or_init(|| parse_env_default_off(std::env::var("LARP_CASCADE_SPLIT").ok().as_deref()))
 }
 
 fn bucket_steal_enabled() -> bool {
@@ -3210,7 +3228,7 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
                 (Ok(()), Ok(())) => {
                     BUCKET_SPLIT_INSTALLED.store(true, Ordering::Release);
                     tracing::info!(
-                        "bucket splits: installed via RenderDrawBucket (0x04ff4760) — steal={} ext(p26/67/70/77/74)={} p69={} p76={} cascade24/25={}",
+                        "bucket splits: installed via RenderDrawBucket (0x04ff4760) — steal={} ext(p67/70/77/74)={} p69={} p76={} cascade24/25/26={}",
                         bucket_steal_enabled(),
                         extended_bucket_splits_enabled(),
                         p69_split_enabled(),
@@ -3475,6 +3493,19 @@ mod tests {
         let null_state: *const u8 = std::ptr::null();
         // SAFETY: `null_state` is a valid aligned pointer holding null.
         assert_eq!(unsafe { lighting_dil_snapshot(&raw const null_state) }, None);
+    }
+
+    #[test]
+    fn cascade_split_defaults_off_and_honors_opt_in() {
+        assert!(!parse_env_default_off(None));
+        assert!(!parse_env_default_off(Some("")));
+        assert!(!parse_env_default_off(Some("0")));
+        assert!(!parse_env_default_off(Some("false")));
+        assert!(!parse_env_default_off(Some("off")));
+        assert!(parse_env_default_off(Some("1")));
+        assert!(parse_env_default_off(Some("true")));
+        assert!(parse_env_default_off(Some("ON")));
+        assert!(parse_env_default_off(Some(" yes ")));
     }
 
     #[test]
