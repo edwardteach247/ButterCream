@@ -1034,6 +1034,61 @@ struct DxbcSigElem<'a> {
     rw_mask: u8,
 }
 
+/// Companion raw `ByteAddressBuffer` SRV (`t0, space4`) for sampler descriptors read
+/// as numeric data (`W15D-4`; matches `larp_shader::emit::lower::SAMPLER_DATA_SPACE` /
+/// `SAMPLER_DATA_SLOT`). Zero collisions with `space0..=space3`.
+pub(crate) const SAMPLER_DATA_SPACE: u32 = 4;
+pub(crate) const SAMPLER_DATA_SLOT: u8 = 0;
+
+/// Returns whether a DXIL container's `PSV0` resource binding table declares a raw SRV
+/// (`kind == 4`) covering `(space, register)`. Zero-allocation scan; returns `false` on
+/// empty/malformed/non-PSV0 inputs.
+pub(crate) fn dxil_uses_srv(dxil: &[u8], space: u32, register: u32) -> bool {
+    let Ok(container) = larp_shader::Container::parse(dxil) else {
+        return false;
+    };
+    let Some(psv) = container.part(larp_shader::FourCC::PSV0) else {
+        return false;
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(psv.data.get(at..at + 4)?.try_into().ok()?))
+    };
+    let Some(info_sz) = u32_at(0).map(|n| n as usize) else {
+        return false;
+    };
+    let Some(pos) = 4usize.checked_add(info_sz) else {
+        return false;
+    };
+    let Some(res_cnt) = u32_at(pos).map(|n| n as usize) else {
+        return false;
+    };
+    if res_cnt == 0 {
+        return false;
+    }
+    let Some(res_sz) = u32_at(pos + 4).map(|n| n as usize) else {
+        return false;
+    };
+    if res_sz < 24 {
+        return false;
+    }
+    let Some(table_start) = pos.checked_add(8) else {
+        return false;
+    };
+    for i in 0..res_cnt {
+        let Some(at) = i.checked_mul(res_sz).and_then(|off| table_start.checked_add(off)) else {
+            return false;
+        };
+        if u32_at(at) == Some(4)
+            && u32_at(at + 4) == Some(space)
+            && u32_at(at + 8).is_some_and(|lo| lo <= register)
+            && u32_at(at + 12).is_some_and(|hi| register <= hi)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parses a DXBC `ISG1`/`OSG1` part into its signature elements.
 fn parse_dxbc_sig(part: &[u8]) -> Option<Vec<DxbcSigElem<'_>>> {
     let u32_at = |at: usize| -> Option<u32> {
@@ -1172,6 +1227,11 @@ pub(crate) struct Stage {
     pub(crate) plan: Arc<Plan>,
     /// Root-SRV `t252` span for the 37-word NVIDIA hair-strand compute PSO (`03-gimzzy b64ac7a`).
     pub(crate) fixed_list: Option<FixedList>,
+    /// Root SRV parameter for the companion `t0, space4` sampler-data raw buffer (`W15D-4`).
+    /// `None` for all shaders that do not read sampler descriptor words as numeric data.
+    /// Read by the `draw.rs` coordinator bind hook via `self.sent.set_srv`.
+    #[allow(dead_code)]
+    pub(crate) sampler_data_srv: Option<u32>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -2194,6 +2254,17 @@ impl HostPipeline {
             let mut stage_bindings: Vec<StageBindingTuple> = Vec::with_capacity(stages.len());
             let mut sampler_places = Vec::new();
             let mut combined_global_samplers = 0u32;
+            let mut shared_sampler_data_srv: Option<u32> = None;
+            let multi_sampler_data = stages
+                .iter()
+                .enumerate()
+                .filter(|&(i, &(s, _, q, u))| {
+                    translation(s, q, fallback, lean.of(i), u).is_some_and(|tr| {
+                        dxil_uses_srv(&tr.dxil(), SAMPLER_DATA_SPACE, u32::from(SAMPLER_DATA_SLOT))
+                    })
+                })
+                .count()
+                > 1;
             // On AMD (`is_amd()`), hoist every stage's user-data root constants ahead
             // of all root views/tables so per-draw constants stay in the first user-data
             // SGPRs (`#5401`). On NVIDIA (`!is_amd`), `constants_first` is false so
@@ -2400,7 +2471,29 @@ impl HostPipeline {
                 } else {
                     (None, None)
                 };
-                stage_bindings.push((user_data, layer_constants, layer_constants_cbv, root_cbvs, root_srvs, root_uavs));
+                let sampler_data_srv = if dxil_uses_srv(
+                    &translated.dxil(),
+                    SAMPLER_DATA_SPACE,
+                    u32::from(SAMPLER_DATA_SLOT),
+                ) {
+                    if multi_sampler_data && let Some(param) = shared_sampler_data_srv {
+                        Some(param)
+                    } else {
+                        let vis = if multi_sampler_data {
+                            D3D12_SHADER_VISIBILITY_ALL
+                        } else {
+                            visibility
+                        };
+                        let param = push_sampler_data_srv(&mut params, &mut param_keys, vis);
+                        if multi_sampler_data {
+                            shared_sampler_data_srv = Some(param);
+                        }
+                        Some(param)
+                    }
+                } else {
+                    None
+                };
+                stage_bindings.push((user_data, layer_constants, layer_constants_cbv, root_cbvs, root_srvs, root_uavs, sampler_data_srv));
             }
             if combined_global_samplers != 0 {
                 let mut gmask = combined_global_samplers;
@@ -2529,7 +2622,7 @@ impl HostPipeline {
                 .map(
                     |(
                         (stage_idx, &(shader, _, quad, unpacked)),
-                        (user_data, layer_constants, layer_constants_cbv, root_cbvs, mut root_srvs, root_uavs),
+                        (user_data, layer_constants, layer_constants_cbv, root_cbvs, mut root_srvs, root_uavs, sampler_data_srv),
                     )| {
                         let stage_lean = lean.of(stage_idx);
                         let translated =
@@ -2578,6 +2671,7 @@ impl HostPipeline {
                             layer_constants_cbv,
                             plan: translated.plan(),
                             fixed_list,
+                            sampler_data_srv,
                         }
                     },
                 )
@@ -3102,6 +3196,7 @@ impl HostPipeline {
                                 layer_constants_cbv,
                                 plan: translated.plan(),
                                 fixed_list: None,
+                                sampler_data_srv: None,
                             })
                         };
 
@@ -4613,6 +4708,7 @@ type StageBindingTuple = (
     Vec<(u8, u32)>,
     Vec<(u8, u32)>,
     Vec<(u8, u32)>,
+    Option<u32>,
 );
 
 /// Phase 12A (`LARP_GLOBAL_ROOT_SIG=1`): constructs or fetches one of the 3
@@ -4653,7 +4749,11 @@ fn try_global_root_signature<'a>(
         {
             return None;
         }
-        let t = &translation(shader, quad, fallback, stage_lean, unpacked)?.host;
+        let tr = translation(shader, quad, fallback, stage_lean, unpacked)?;
+        if dxil_uses_srv(&tr.dxil(), SAMPLER_DATA_SPACE, u32::from(SAMPLER_DATA_SLOT)) {
+            return None;
+        }
+        let t = &tr.host;
         if !t.static_samplers.is_empty() || (!direct_cbv_global && !t.root_cbvs.is_empty()) {
             return None;
         }
@@ -4710,7 +4810,7 @@ fn try_global_root_signature<'a>(
                 root_uavs.push((slot, param));
             }
             let user_data = (dwords > 0).then_some((14, dwords));
-            bindings.push((user_data, None, None, root_cbvs, root_srvs, root_uavs));
+            bindings.push((user_data, None, None, root_cbvs, root_srvs, root_uavs, None));
         } else if use_global_gfx {
             if !t.root_uavs.is_empty() {
                 return None;
@@ -4763,7 +4863,7 @@ fn try_global_root_signature<'a>(
                 root_srvs.push((slot, param));
             }
             let user_data = (dwords > 0).then_some((if is_primary { 6 } else { 7 }, dwords));
-            bindings.push((user_data, None, None, root_cbvs, root_srvs, Vec::new()));
+            bindings.push((user_data, None, None, root_cbvs, root_srvs, Vec::new(), None));
         } else {
             if !t.root_uavs.is_empty() || !t.root_cbvs.is_empty() {
                 return None;
@@ -4801,7 +4901,7 @@ fn try_global_root_signature<'a>(
                 root_srvs.push((slot, param));
             }
             let user_data = (dwords > 0).then_some((if is_primary { 7 } else { 8 }, dwords));
-            bindings.push((user_data, None, None, Vec::new(), root_srvs, Vec::new()));
+            bindings.push((user_data, None, None, Vec::new(), root_srvs, Vec::new(), None));
         }
     }
 
@@ -5087,6 +5187,34 @@ pub(crate) fn is_global_root_raw(raw: usize) -> bool {
             || GLOBAL_ROOT_RAWS[1].load(std::sync::atomic::Ordering::Relaxed) == raw
             || GLOBAL_ROOT_RAWS[2].load(std::sync::atomic::Ordering::Relaxed) == raw
             || GLOBAL_ROOT_RAWS[3].load(std::sync::atomic::Ordering::Relaxed) == raw)
+}
+
+fn push_sampler_data_srv(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    param_keys: &mut Vec<RootParamKey>,
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> u32 {
+    let param = params.len() as u32;
+    let flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+    param_keys.push(RootParamKey::Descriptor {
+        param_type: D3D12_ROOT_PARAMETER_TYPE_SRV.0,
+        shader_register: u32::from(SAMPLER_DATA_SLOT),
+        register_space: SAMPLER_DATA_SPACE,
+        flags: flags.0,
+        visibility: visibility.0,
+    });
+    params.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: u32::from(SAMPLER_DATA_SLOT),
+                RegisterSpace: SAMPLER_DATA_SPACE,
+                Flags: flags,
+            },
+        },
+        ShaderVisibility: visibility,
+    });
+    param
 }
 
 fn push_user_data(
@@ -6025,6 +6153,65 @@ mod graphics_state_tests {
             false,
             true,
             Some(128 << 20),
+        ));
+    }
+
+    #[test]
+    fn w15d4_dxil_uses_srv_and_root_param_cost() {
+        let dxbc_with_psv0 = |bindings: &[(u32, u32, u32, u32)]| -> Vec<u8> {
+            let mut psv = Vec::new();
+            psv.extend_from_slice(&48u32.to_le_bytes()); // PSVRuntimeInfo v2 size
+            psv.extend_from_slice(&[0u8; 48]);
+            psv.extend_from_slice(&(bindings.len() as u32).to_le_bytes());
+            if !bindings.is_empty() {
+                psv.extend_from_slice(&24u32.to_le_bytes());
+                for &(kind, space, lo, hi) in bindings {
+                    for w in [kind, space, lo, hi, 11, 0] {
+                        psv.extend_from_slice(&w.to_le_bytes());
+                    }
+                }
+            }
+            let part_offset = 0x20u32 + 4;
+            let total = part_offset + 8 + psv.len() as u32;
+            let mut out = Vec::with_capacity(total as usize);
+            out.extend_from_slice(b"DXBC");
+            out.extend_from_slice(&[0u8; 16]);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&total.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&part_offset.to_le_bytes());
+            out.extend_from_slice(b"PSV0");
+            out.extend_from_slice(&(psv.len() as u32).to_le_bytes());
+            out.extend_from_slice(&psv);
+            out
+        };
+
+        let space4 = dxbc_with_psv0(&[(4, SAMPLER_DATA_SPACE, 0, 0)]);
+        let space2 = dxbc_with_psv0(&[(4, 2, 0, 0)]);
+        let space1 = dxbc_with_psv0(&[(4, ROOT_CBV_SPACE, 0, 0)]);
+        let cbv_s4 = dxbc_with_psv0(&[(2, SAMPLER_DATA_SPACE, 0, 0)]);
+        let empty = dxbc_with_psv0(&[]);
+        assert!(dxil_uses_srv(&space4, SAMPLER_DATA_SPACE, u32::from(SAMPLER_DATA_SLOT)));
+        assert!(!dxil_uses_srv(&space2, SAMPLER_DATA_SPACE, u32::from(SAMPLER_DATA_SLOT)));
+        assert!(!dxil_uses_srv(&space1, SAMPLER_DATA_SPACE, u32::from(SAMPLER_DATA_SLOT)));
+        assert!(!dxil_uses_srv(&cbv_s4, SAMPLER_DATA_SPACE, u32::from(SAMPLER_DATA_SLOT)));
+        assert!(!dxil_uses_srv(&empty, SAMPLER_DATA_SPACE, u32::from(SAMPLER_DATA_SLOT)));
+        assert!(!dxil_uses_srv(&[], SAMPLER_DATA_SPACE, u32::from(SAMPLER_DATA_SLOT)));
+
+        let mut params = Vec::new();
+        let mut keys = Vec::new();
+        assert_eq!(root_cost(&params), (0, 0));
+        let idx = push_sampler_data_srv(&mut params, &mut keys, D3D12_SHADER_VISIBILITY_PIXEL);
+        assert_eq!(idx, 0);
+        assert_eq!(root_cost(&params), (2, 2));
+        assert!(matches!(
+            keys[0],
+            RootParamKey::Descriptor {
+                shader_register: 0,
+                register_space: SAMPLER_DATA_SPACE,
+                ..
+            }
         ));
     }
 }

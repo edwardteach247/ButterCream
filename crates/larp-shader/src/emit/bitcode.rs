@@ -665,22 +665,6 @@ impl Module {
         }
     }
 
-    /// Test helper: detects the 4-bit nibble shift-and-mask emitted by `LARP_PROMO_CBV_ULDC`
-    /// (`W14D-4`, after `L3-vibox f31270a6` / `sh4rron/vcrr v0.4.1`).
-    #[cfg(test)]
-    pub(super) fn uses_promo_nibble(&self) -> bool {
-        self.insts.iter().any(|inst| {
-            let Op::Bin(Bin::And, V::Inst(source), mask) = inst.op else {
-                return false;
-            };
-            self.int_value(mask) == Some(15)
-                && matches!(
-                    self.insts[source as usize].op,
-                    Op::Bin(Bin::LShr, ..) | Op::Extract(_, 0)
-                )
-        })
-    }
-
     /// The value of an f32 constant; `None` for anything else.
     /// Half-precision IEEE-754 bit pattern of `v` when known at translation time
     /// (`02-larpcity` `0a7a86bd`, W11D-7f).
