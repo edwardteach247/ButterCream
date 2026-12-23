@@ -348,10 +348,23 @@ impl IndirectionTable {
         self.virtual_count
     }
 
-    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn phys_cap(&self) -> u32 {
         self.phys_cap
+    }
+
+    /// Lock-free approximate count of immediately allocatable physical slots
+    /// (cold bump headroom + freelist slots; quarantined slots remain counted
+    /// in `live_phys` until reclaimed).
+    #[inline(always)]
+    pub(crate) fn free_phys_slots(&self) -> u32 {
+        self.phys_cap.saturating_sub(self.live_phys.load(Ordering::Relaxed))
+    }
+
+    /// Lock-free count of currently quarantined physical slots.
+    #[inline(always)]
+    pub(crate) fn quarantine_len(&self) -> u32 {
+        self.quarantine_len.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -1920,12 +1933,18 @@ mod tests {
 
         // Once landed_frame reaches 11, capped drains reclaim all 32 slots cleanly.
         assert!(tbl.has_drainable_quarantine(11));
+        assert_eq!(tbl.free_phys_slots(), 0);
+        assert_eq!(tbl.quarantine_len(), 32);
         let mut reclaimed = HashSet::new();
-        for _ in 0..4 {
+        for step in 0..4 {
             let n = tbl.drain_quarantine_capped(11, 8, |p| {
                 assert!(reclaimed.insert(p), "double-reclaimed physical slot {p}");
             });
             assert_eq!(n, 8);
+            let done = (step + 1) * 8;
+            assert_eq!(tbl.free_phys_slots(), done);
+            assert_eq!(tbl.quarantine_len(), 32 - done);
+            assert_eq!(tbl.has_drainable_quarantine(11), done < 32);
         }
         assert_eq!(reclaimed.len(), 32);
         assert!(!tbl.has_drainable_quarantine(11));

@@ -2966,6 +2966,61 @@ fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
     None
 }
 
+/// Default per-pass reclamation budget inside [`HostHeap::buffer_changes`] so
+/// post-teleport quarantine bursts never stall `HEAP_PICKS.lock()` for ms.
+const DEFAULT_QUARANTINE_CAP: usize = 256;
+/// Bypass the cap when free physical slots drop to or below `min(phys_cap / 16, 4096)`
+/// so allocation can never starve under heavy churn.
+const QUARANTINE_PRESSURE_FLOOR: u32 = 4096;
+
+static QUARANTINE_CAPPED_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QUARANTINE_PRESSURE_BYPASSES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static QUARANTINE_RECLAIMED_TOTAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static QUARANTINE_MAX_BACKLOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn parse_quarantine_cap(raw: Option<&str>) -> usize {
+    match raw.map(str::trim) {
+        None | Some("") => DEFAULT_QUARANTINE_CAP,
+        Some(s) if matches!(s.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => {
+            usize::MAX
+        }
+        Some(s) => s
+            .parse::<usize>()
+            .ok()
+            .map_or(DEFAULT_QUARANTINE_CAP, |n| n.max(1)),
+    }
+}
+
+/// `LARP_QUARANTINE_CAP` (default `256`; set `0`/`off` for unbounded burn-in
+/// bisecting). Caps per-pass `IndirectionTable` quarantine reclamation inside
+/// [`HostHeap::buffer_changes`] to bound `collect_ms` spikes.
+#[inline(always)]
+fn quarantine_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_quarantine_cap(std::env::var("LARP_QUARANTINE_CAP").ok().as_deref());
+        if cap == usize::MAX {
+            tracing::info!("views: IndirectionTable quarantine cap disabled (LARP_QUARANTINE_CAP=0)");
+        }
+        cap
+    })
+}
+
+#[inline(always)]
+fn quarantine_drain_limit(cap: usize, phys_cap: u32, free_slots: u32) -> (usize, bool) {
+    if cap == usize::MAX {
+        return (usize::MAX, false);
+    }
+    let pressure_floor = (phys_cap / 16).min(QUARANTINE_PRESSURE_FLOOR);
+    if free_slots <= pressure_floor {
+        (usize::MAX, true)
+    } else {
+        (cap.max(1), false)
+    }
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -3282,10 +3337,60 @@ impl HostHeap {
         }
     }
 
-    /// Reclaims quarantined physical slots whose retirement frame has landed on the GPU.
-    #[inline]
-    pub(crate) fn drain_indirection_quarantine(&self, landed_frame: u64) -> u32 {
-        self.drain_indirection_quarantine_capped(landed_frame, usize::MAX)
+    /// Reclaims up to [`quarantine_cap`] landed quarantine entries (or all of
+    /// them when free physical slots drop into the pressure floor or
+    /// `LARP_QUARANTINE_CAP=0`). Returns `true` if drainable backlog remains.
+    fn drain_buffer_changes_quarantine(&self, landed_frame: u64) -> bool {
+        let Some(ind) = &self.indirection else {
+            return false;
+        };
+        if !ind.has_drainable_quarantine(landed_frame) {
+            return false;
+        }
+        let cap = quarantine_cap();
+        let free_slots = ind.free_phys_slots();
+        let (limit, bypassed) = quarantine_drain_limit(cap, ind.phys_cap(), free_slots);
+        let backlog_before = ind.quarantine_len();
+        let reclaimed = self.drain_indirection_quarantine_capped(landed_frame, limit);
+        if reclaimed != 0 {
+            QUARANTINE_RECLAIMED_TOTAL.fetch_add(u64::from(reclaimed), Relaxed);
+        }
+        let more_drainable = ind.has_drainable_quarantine(landed_frame);
+        if more_drainable && !bypassed && limit != usize::MAX && reclaimed as usize >= limit {
+            let max_backlog = QUARANTINE_MAX_BACKLOG
+                .fetch_max(u64::from(backlog_before), Relaxed)
+                .max(u64::from(backlog_before));
+            let passes = QUARANTINE_CAPPED_PASSES.fetch_add(1, Relaxed) + 1;
+            if passes == 1 || passes.is_power_of_two() {
+                tracing::info!(
+                    quarantine_capped_passes = passes,
+                    quarantine_reclaimed_total = QUARANTINE_RECLAIMED_TOTAL.load(Relaxed),
+                    quarantine_max_backlog = max_backlog,
+                    remaining = ind.quarantine_len(),
+                    cap = limit,
+                    free_slots,
+                    "views: IndirectionTable quarantine drain capped"
+                );
+            }
+        } else if bypassed && backlog_before as usize > cap {
+            let max_backlog = QUARANTINE_MAX_BACKLOG
+                .fetch_max(u64::from(backlog_before), Relaxed)
+                .max(u64::from(backlog_before));
+            let bypasses = QUARANTINE_PRESSURE_BYPASSES.fetch_add(1, Relaxed) + 1;
+            if bypasses == 1 || bypasses.is_power_of_two() {
+                tracing::info!(
+                    quarantine_pressure_bypasses = bypasses,
+                    quarantine_capped_passes = QUARANTINE_CAPPED_PASSES.load(Relaxed),
+                    quarantine_reclaimed_total = QUARANTINE_RECLAIMED_TOTAL.load(Relaxed),
+                    quarantine_max_backlog = max_backlog,
+                    remaining = ind.quarantine_len(),
+                    cap,
+                    free_slots,
+                    "views: IndirectionTable quarantine cap bypassed under slot pressure"
+                );
+            }
+        }
+        more_drainable
     }
 
     /// Reclaims up to `max_reclaim` quarantined physical slots whose retirement frame
@@ -3668,12 +3773,22 @@ impl HostHeap {
     }
 
     /// The title slots whose buffer view was written, or went, since the
-    /// last call.
+    /// last call. Bounds `IndirectionTable` quarantine reclamation to
+    /// [`quarantine_cap`] slots per pass (bypassed under slot pressure or
+    /// `LARP_QUARANTINE_CAP=0`) and keeps `ANY_BUFFER_CHANGES` armed when a
+    /// landed quarantine backlog remains for the next pass.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        if self.indirection.is_some() {
-            self.drain_indirection_quarantine(crate::host::last_landed_frame());
+        let landed = crate::host::last_landed_frame();
+        let more_quarantine = if self.indirection.is_some() {
+            self.drain_buffer_changes_quarantine(landed)
+        } else {
+            false
+        };
+        let out = self.changed.drain();
+        if more_quarantine {
+            ANY_BUFFER_CHANGES.store(true, std::sync::atomic::Ordering::Release);
         }
-        self.changed.drain()
+        out
     }
 
     /// Whether title slot `index` is among those the next
@@ -10451,5 +10566,36 @@ mod tests {
         drop(locks);
         result.expect("invalid indices must bypass all stripes");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn quarantine_cap_parsing_and_pressure_bypass() {
+        use super::{DEFAULT_QUARANTINE_CAP, parse_quarantine_cap, quarantine_drain_limit};
+
+        assert_eq!(parse_quarantine_cap(None), DEFAULT_QUARANTINE_CAP);
+        assert_eq!(parse_quarantine_cap(Some("")), DEFAULT_QUARANTINE_CAP);
+        assert_eq!(parse_quarantine_cap(Some("  ")), DEFAULT_QUARANTINE_CAP);
+        assert_eq!(parse_quarantine_cap(Some("0")), usize::MAX);
+        assert_eq!(parse_quarantine_cap(Some("off")), usize::MAX);
+        assert_eq!(parse_quarantine_cap(Some("FALSE")), usize::MAX);
+        assert_eq!(parse_quarantine_cap(Some("no")), usize::MAX);
+        assert_eq!(parse_quarantine_cap(Some("1")), 1);
+        assert_eq!(parse_quarantine_cap(Some("128")), 128);
+        assert_eq!(parse_quarantine_cap(Some("invalid")), DEFAULT_QUARANTINE_CAP);
+
+        // Kill-switch (`usize::MAX`) returns unbounded without flagging pressure bypass.
+        assert_eq!(quarantine_drain_limit(usize::MAX, 65_536, 0), (usize::MAX, false));
+
+        // Normal headroom keeps the cap active (`>= 1`).
+        assert_eq!(quarantine_drain_limit(256, 524_288, 10_000), (256, false));
+        assert_eq!(quarantine_drain_limit(0, 524_288, 10_000), (1, false));
+
+        // Low free physical slots (`<= min(phys_cap / 16, 4096)`) bypass the cap.
+        assert_eq!(quarantine_drain_limit(256, 524_288, 4096), (usize::MAX, true));
+        assert_eq!(quarantine_drain_limit(256, 524_288, 4097), (256, false));
+
+        // Small heaps scale the floor down to `phys_cap / 16`.
+        assert_eq!(quarantine_drain_limit(8, 64, 4), (usize::MAX, true));
+        assert_eq!(quarantine_drain_limit(8, 64, 5), (8, false));
     }
 }
