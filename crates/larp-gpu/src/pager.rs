@@ -444,16 +444,44 @@ fn ultra_low_pool_cap(room: u64, asked: u64, own: u64) -> u64 {
     ((room / 2) & !0xFFFF).max(asked).min(own)
 }
 
+/// Opt-in explicit MiB cap for `LARP_STREAM_HARD_CAP=<MB>` (e.g. `850` or `900`
+/// for 3 GB VRAM survival presets paired with `LARP_TEXTURE_DETAIL=3`).
+/// Floored at `768 MiB` so `series-s` menu entry never stalls.
+const HARD_CAP_EXPLICIT_MIN: u64 = 768 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HardCapEnv {
+    Off,
+    Auto,
+    ExplicitMb(u64),
+}
+
+fn parse_hard_cap_env(raw: Option<&str>) -> Option<HardCapEnv> {
+    let s = raw?.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "1" | "on" | "true" | "yes" => Some(HardCapEnv::Auto),
+        "0" | "off" | "false" | "no" => Some(HardCapEnv::Off),
+        _ => s
+            .parse::<u64>()
+            .ok()
+            .filter(|&mb| mb >= (HARD_CAP_EXPLICIT_MIN >> 20))
+            .map(HardCapEnv::ExplicitMb),
+    }
+}
+
 fn resolve_hard_cap(
     requested: u64,
-    env_hard_cap: Option<bool>,
+    env_hard_cap: Option<HardCapEnv>,
     ultra_low_discrete_room: Option<u64>,
     asked: u64,
     own: u64,
 ) -> (bool, u64, bool) {
     if requested != 0 {
         (true, asked, false)
-    } else if env_hard_cap == Some(true) {
+    } else if let Some(HardCapEnv::ExplicitMb(mb)) = env_hard_cap {
+        let cap = ((mb << 20) & !0xFFFF).max(HARD_CAP_EXPLICIT_MIN).min(own);
+        (true, cap, ultra_low_discrete_room.is_some())
+    } else if env_hard_cap == Some(HardCapEnv::Auto) {
         if let Some(room) = ultra_low_discrete_room {
             (true, ultra_low_pool_cap(room, asked, own), true)
         } else {
@@ -616,16 +644,8 @@ fn category_budget(index: usize, cat: u64, asked: u64, own: u64) -> u64 {
 /// By default only explicit `--stream-budget` lowers the hard cap; automatic
 /// budgets lower the category budgets (soft eviction targets) while keeping
 /// the pool hard cap intact so the title never starves or pops out assets.
-fn hard_cap_env() -> Option<bool> {
-    match std::env::var("LARP_STREAM_HARD_CAP")
-        .ok()
-        .map(|v| v.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("1" | "on" | "true" | "yes") => Some(true),
-        Some("0" | "off" | "false" | "no") => Some(false),
-        _ => None,
-    }
+fn hard_cap_env() -> Option<HardCapEnv> {
+    parse_hard_cap_env(std::env::var("LARP_STREAM_HARD_CAP").ok().as_deref())
 }
 
 fn lower_budget(arena_len: u64) {
@@ -4887,15 +4907,23 @@ mod tests {
             (false, 0, false)
         );
         assert_eq!(
-            resolve_hard_cap(0, Some(false), Some(2_564 * MIB), gtx970m, 3_977 * MIB),
+            resolve_hard_cap(0, Some(HardCapEnv::Off), Some(2_564 * MIB), gtx970m, 3_977 * MIB),
             (false, 0, false)
         );
         assert_eq!(
-            resolve_hard_cap(0, Some(true), Some(2_564 * MIB), gtx970m, 3_977 * MIB),
+            resolve_hard_cap(0, Some(HardCapEnv::Auto), Some(2_564 * MIB), gtx970m, 3_977 * MIB),
             (true, 1_282 * MIB, true)
         );
         assert_eq!(
-            resolve_hard_cap(0, Some(true), None, 2_400 * MIB, 3_977 * MIB),
+            resolve_hard_cap(0, Some(HardCapEnv::ExplicitMb(850)), Some(2_564 * MIB), gtx970m, 3_977 * MIB),
+            (true, 850 * MIB, true)
+        );
+        assert_eq!(parse_hard_cap_env(Some("850")), Some(HardCapEnv::ExplicitMb(850)));
+        assert_eq!(parse_hard_cap_env(Some("512")), None);
+        assert_eq!(parse_hard_cap_env(Some("1")), Some(HardCapEnv::Auto));
+        assert_eq!(parse_hard_cap_env(Some("0")), Some(HardCapEnv::Off));
+        assert_eq!(
+            resolve_hard_cap(0, Some(HardCapEnv::Auto), None, 2_400 * MIB, 3_977 * MIB),
             (true, 2_400 * MIB, false)
         );
         assert_eq!(
