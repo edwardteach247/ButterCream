@@ -1317,9 +1317,18 @@ pub(crate) fn pod_record_execute_indirect(
     });
 }
 
+/// Validated `D3D12_BARRIER_SUBRESOURCE_RANGE` check for POD capture/replay:
+/// rejects `NumMipLevels == 0` whenever `IndexOrFirstMipLevel != u32::MAX`
+/// so zero unexpanded/invalid subresource ranges reach `D3d12ReplaySink`.
+#[inline(always)]
+pub(crate) const fn is_valid_pod_tex_sub(sub: [u32; 6]) -> bool {
+    !(sub[1] == 0 && sub[0] != u32::MAX)
+}
+
 /// Captures Enhanced Texture Barriers while pinning every referenced `ID3D12Resource`
 /// in `PodReplayResources::resources`, normalizing `SYNC_ALL` (never ORed with other
-/// bits) and failing closed on the NVIDIA `SYNC_COPY + ACCESS_COMMON` quirk.
+/// bits) and failing closed on the NVIDIA `SYNC_COPY + ACCESS_COMMON` quirk or
+/// `NumMipLevels == 0` with `IndexOrFirstMipLevel != u32::MAX`.
 #[inline(always)]
 pub(crate) fn pod_record_texture_barriers(
     list_id: u64,
@@ -1333,6 +1342,10 @@ pub(crate) fn pod_record_texture_barriers(
     let sync_copy = crate::barriers::SYNC_COPY;
     let acc_common = crate::barriers::ACCESS_COMMON;
     for b in tex_barriers {
+        if !is_valid_pod_tex_sub(b.sub) {
+            mark_pod_fallback_slow(list_id, PodFallbackReason::TexBarrier);
+            return false;
+        }
         let sa = if (b.sync_after & sync_all) != 0 { sync_all } else { b.sync_after };
         if (sa & sync_copy) != 0 && (b.acc_after == acc_common || b.acc_before == acc_common) {
             mark_pod_fallback_slow(list_id, PodFallbackReason::TexBarrier);
@@ -3654,5 +3667,15 @@ mod tests {
         assert!(sink.events.contains(&"clrdsv:6".to_string()));
         assert!(sink.events.contains(&"cpyres:11->12".to_string()));
         assert!(sink.events.contains(&"discard:15".to_string()));
+    }
+
+    #[test]
+    fn pod_tex_subresource_rejects_zero_mips_unless_all_subresources() {
+        assert!(is_valid_pod_tex_sub([u32::MAX, 0, 0, 0, 0, 0]));
+        assert!(is_valid_pod_tex_sub([0, 1, 0, 1, 0, 1]));
+        assert!(is_valid_pod_tex_sub([2, 3, 1, 4, 0, 1]));
+        assert!(!is_valid_pod_tex_sub([0, 0, 0, 0, 0, 0]));
+        assert!(!is_valid_pod_tex_sub([3, 0, 0, 0, 0, 0]));
+        assert!(!is_valid_pod_tex_sub([1, 0, 2, 1, 0, 1]));
     }
 }

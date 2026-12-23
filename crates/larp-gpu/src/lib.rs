@@ -160,6 +160,8 @@ pub(crate) mod igdext;
 pub(crate) mod mesh_rest;
 pub(crate) mod posfetch;
 pub(crate) mod hudless;
+#[path = "host/fedscatter.rs"]
+pub mod fedscatter;
 mod host;
 mod hostcaps;
 pub mod vendor;

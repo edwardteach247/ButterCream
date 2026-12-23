@@ -6858,6 +6858,117 @@ pub(crate) fn card_copy_after(
     record(&list.list7, &[], &barriers[..count], &[]);
 }
 
+/// What fills the slabs of a prelude's fed snapshots (`W17C-2`, `01-vodka #5258`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Capture {
+    Copy,
+    /// A compute scatter shader reads the sources as SRVs and writes the slabs as UAVs.
+    Dispatch,
+}
+
+impl Capture {
+    fn source(self, compute: bool, raytracing: bool, resource: *mut core::ffi::c_void) -> Buffer {
+        let writer_sync = if compute {
+            SYNC_COMPUTE_SHADING | SYNC_CLEAR_UAV | SYNC_COPY
+        } else if raytracing {
+            SYNC_ALL_SHADING | SYNC_RAYTRACING | SYNC_CLEAR_UAV | SYNC_COPY
+        } else {
+            SYNC_ALL_SHADING | SYNC_CLEAR_UAV | SYNC_COPY
+        };
+        let (sync_after, acc_after) = match self {
+            Self::Copy => (SYNC_COPY, ACCESS_COPY_SOURCE),
+            Self::Dispatch => (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE),
+        };
+        Buffer {
+            sync: [writer_sync, sync_after],
+            access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, acc_after],
+            resource,
+            offset: 0,
+            size: u64::MAX,
+        }
+    }
+
+    fn destination(self, compute: bool, raytracing: bool, resource: *mut core::ffi::c_void) -> Buffer {
+        let dst_read_sync = if compute {
+            SYNC_COMPUTE_SHADING
+        } else if raytracing {
+            SYNC_DRAW | SYNC_ALL_SHADING | SYNC_RAYTRACING
+        } else {
+            SYNC_DRAW | SYNC_ALL_SHADING
+        };
+        let (sync_before, acc_before) = match self {
+            Self::Copy => (SYNC_COPY, ACCESS_COPY_DEST),
+            Self::Dispatch => (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS),
+        };
+        Buffer {
+            sync: [sync_before, dst_read_sync],
+            access: [acc_before, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+            resource,
+            offset: 0,
+            size: u64::MAX,
+        }
+    }
+}
+
+fn snapshot_barriers(
+    by: Capture,
+    compute: bool,
+    raytracing: bool,
+    sources: impl Iterator<Item = *mut core::ffi::c_void>,
+    slabs: impl Iterator<Item = *mut core::ffi::c_void>,
+) -> (Vec<Buffer>, Vec<Buffer>) {
+    let mut before: Vec<Buffer> = Vec::new();
+    // Private slabs start unwritten/unreadable in each prelude submission.
+    // Distinct snapshot slices can share a source buffer, so deduplicate by raw pointer.
+    let mut after: Vec<Buffer> = slabs
+        .map(|dst| by.destination(compute, raytracing, dst))
+        .collect();
+    for src in sources {
+        if !before.iter().any(|b| b.resource == src) {
+            let barrier = by.source(compute, raytracing, src);
+            before.push(barrier);
+            after.push(Buffer {
+                sync: [barrier.sync[1], barrier.sync[0]],
+                access: [barrier.access[1], barrier.access[0]],
+                resource: barrier.resource,
+                offset: barrier.offset,
+                size: barrier.size,
+            });
+        }
+    }
+    (before, after)
+}
+
+/// Brackets a prelude's disjoint fed-snapshot copies or scatter dispatches with
+/// Enhanced Buffer Barriers (`ID3D12GraphicsCommandList7::Barrier` via [`record`]).
+/// The read-only zero upload is never written and stays outside the source set.
+pub(crate) fn fed_snapshots<'a>(
+    list: &ID3D12GraphicsCommandList7,
+    by: Capture,
+    sources: impl Iterator<Item = &'a ID3D12Resource>,
+    slabs: &[ID3D12Resource],
+    work: impl FnOnce(),
+) {
+    use windows::core::Interface;
+    // SAFETY: caller supplies an open graphics or compute prelude command list.
+    let compute = unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    let raytracing = !compute && crate::rt::active();
+    let (before, after) = snapshot_barriers(
+        by,
+        compute,
+        raytracing,
+        sources.map(Interface::as_raw),
+        slabs.iter().map(Interface::as_raw),
+    );
+    if !before.is_empty() {
+        record(list, &[], &before, &[]);
+    }
+    work();
+    if !after.is_empty() {
+        record(list, &[], &after, &[]);
+    }
+}
+
 /// W9A+-3 (`26-mandy d16e4e2c1`/`d45466954`): Resource-scoped Enhanced Buffer
 /// Barriers ordering prior shader/raytracing/clear/copy writes before
 /// `CopyBufferRegion` on `PreludeWork::Fills`, `copyback/readbacks`, and
@@ -8174,6 +8285,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                             list.set_last_global_barrier(read.kept[0]);
                         }
                     }
+                } else {
+                    // Loom deferred/rewrote the barriers after `note_barriers` ran: fail closed for POD.
+                    crate::host::frame_compiler::mark_pod_fallback_reason(
+                        list.id(),
+                        crate::host::frame_compiler::PodFallbackReason::TexBarrier,
+                    );
                 }
                 #[cfg(feature = "diagnostics")]
                 recorded(list, stats::SITE_TITLE);
@@ -8420,6 +8537,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.note_barriers(&read.kept, &read.buffers, &read.textures);
             } else {
                 list.mark_gpu_barrier_work();
+                crate::host::frame_compiler::mark_pod_fallback_reason(
+                    list.id(),
+                    crate::host::frame_compiler::PodFallbackReason::TexBarrier,
+                );
             }
             if !loom::title_with_spans(
                 list,
@@ -8448,6 +8569,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                         list.set_last_global_barrier(read.kept[0]);
                     }
                 }
+            } else {
+                // Loom deferred/rewrote the barriers after `note_barriers` ran: fail closed for POD.
+                crate::host::frame_compiler::mark_pod_fallback_reason(
+                    list.id(),
+                    crate::host::frame_compiler::PodFallbackReason::TexBarrier,
+                );
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -14139,5 +14266,56 @@ mod device_copy_source_tests {
         assert_eq!(queue_safe_sync(SYNC_ALL_SHADING, D3D12_COMMAND_LIST_TYPE_DIRECT), SYNC_ALL_SHADING);
         assert_eq!(queue_safe_sync(SYNC_COPY | SYNC_ALL_SHADING, D3D12_COMMAND_LIST_TYPE_COPY), SYNC_COPY);
         assert_eq!(queue_safe_sync(SYNC_RENDER_TARGET, D3D12_COMMAND_LIST_TYPE_COPY), SYNC_ALL);
+    }
+
+    #[test]
+    fn fed_snapshots_capture_copy_and_dispatch_enhanced_barriers() {
+        use crate::barriers::{
+            ACCESS_CONSTANT_BUFFER, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE,
+            ACCESS_UNORDERED_ACCESS, Capture, SYNC_ALL_SHADING, SYNC_CLEAR_UAV,
+            SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_DRAW, SYNC_RAYTRACING, snapshot_barriers,
+        };
+        let src_a = 0x1000usize as *mut core::ffi::c_void;
+        let src_b = 0x2000usize as *mut core::ffi::c_void;
+        let slab_0 = 0x3000usize as *mut core::ffi::c_void;
+        let slab_1 = 0x4000usize as *mut core::ffi::c_void;
+
+        // Dispatch on graphics queue with RT active: deduplicates `src_a` and widens writer sync.
+        let (before, after) = snapshot_barriers(
+            Capture::Dispatch,
+            false,
+            true,
+            [src_a, src_b, src_a].into_iter(),
+            [slab_0, slab_1].into_iter(),
+        );
+        assert_eq!(before.len(), 2);
+        assert_eq!(after.len(), 4);
+        assert_eq!(before[0].resource, src_a);
+        assert_eq!(before[0].sync[0], SYNC_ALL_SHADING | SYNC_RAYTRACING | SYNC_CLEAR_UAV | SYNC_COPY);
+        assert_eq!(before[0].sync[1], SYNC_COMPUTE_SHADING);
+        assert_eq!(before[0].access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(after[0].resource, slab_0);
+        assert_eq!(after[0].sync, [SYNC_COMPUTE_SHADING, SYNC_DRAW | SYNC_ALL_SHADING | SYNC_RAYTRACING]);
+        assert_eq!(after[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE]);
+        assert_eq!(after[2].resource, src_a);
+        assert_eq!(after[2].sync, [before[0].sync[1], before[0].sync[0]]);
+        assert_eq!(after[2].access, [before[0].access[1], before[0].access[0]]);
+
+        // Copy on compute queue: never emits `SYNC_RAYTRACING`.
+        let (cb, ca) = snapshot_barriers(
+            Capture::Copy,
+            true,
+            true,
+            [src_a].into_iter(),
+            [slab_0].into_iter(),
+        );
+        assert_eq!(cb.len(), 1);
+        assert_eq!(ca.len(), 2);
+        assert_eq!(cb[0].sync, [SYNC_COMPUTE_SHADING | SYNC_CLEAR_UAV | SYNC_COPY, SYNC_COPY]);
+        assert_eq!(cb[0].access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE]);
+        assert_eq!(ca[0].sync, [SYNC_COPY, SYNC_COMPUTE_SHADING]);
+        assert_eq!(ca[0].access, [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE]);
+        assert_eq!(ca[1].sync, [SYNC_COPY, cb[0].sync[0]]);
+        assert_eq!(ca[1].access, [ACCESS_COPY_SOURCE, cb[0].access[0]]);
     }
 }
