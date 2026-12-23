@@ -3520,7 +3520,23 @@ impl HostPipeline {
                             )
                         }
                         .map_err(|e| {
-                            super::make::note_graphics_error(&e);
+                            let hr = e.code().0 as u32;
+                            let ms_hash = first.hash.as_str();
+                            let ps_hash = stages.get(1).map(|(ps, _, _, _)| ps.hash.as_str());
+                            let headroom = super::make::memory_headroom().map(|(avail, _)| avail);
+                            let device_ok = crate::host::removed_reason(&host.device).is_ok();
+                            let quarantine_on = super::make::tier_b_oom_quarantine_on();
+                            let quarantined = tier_b_oom_should_quarantine(
+                                hr,
+                                super::blobs::passed_over(),
+                                cached_only,
+                                device_ok,
+                                headroom,
+                                quarantine_on,
+                            ) && super::make::quarantine_tier_b_oom(ms_hash, ps_hash, hr);
+                            if !quarantined {
+                                super::make::note_graphics_error(&e);
+                            }
                             format!("legacy Tier-B pull-VS PSO refused: {e}")
                         })?;
 
@@ -5334,6 +5350,9 @@ fn note_root_cost(params: &[D3D12_ROOT_PARAMETER1]) {
     }
 }
 
+const PSO_E_OUTOFMEMORY: u32 = 0x8007_000E;
+const MIN_COMMIT_HEADROOM: u64 = 512 << 20;
+
 /// Whether a Tier-A `MeshCorner` graphics PSO creation failure may fall back to
 /// Tier-B `ExpandedCs` (`GH #40`/`#41`: GTX 1080 driver `560.94` catches an internal
 /// `nvgpucomp64.dll+0xde3095` AV and returns `0x8007000E` on 35 shader pairs with
@@ -5346,15 +5365,34 @@ fn corner_pso_error_allows_tier_b(
     device_ok: bool,
     commit_headroom_bytes: Option<u64>,
 ) -> bool {
-    const E_OUTOFMEMORY: u32 = 0x8007_000E;
     const E_FAIL: u32 = 0x8000_4005;
     const E_INVALIDARG: u32 = 0x8007_0057;
-    const MIN_COMMIT_HEADROOM: u64 = 512 << 20;
     !passed_over
         && !cached_only
         && device_ok
-        && matches!(hr, E_OUTOFMEMORY | E_FAIL | E_INVALIDARG)
+        && matches!(hr, PSO_E_OUTOFMEMORY | E_FAIL | E_INVALIDARG)
         && commit_headroom_bytes.is_none_or(|free| free >= MIN_COMMIT_HEADROOM)
+}
+
+/// Whether a Tier-B pull-VS `E_OUTOFMEMORY` failure should be quarantined in
+/// `warm-bad.txt` (Pascal `560.94` catches an internal `nvgpucomp64.dll+0xde3095`
+/// AV and returns `0x8007000E` even with healthy commit headroom). Fails safe
+/// when commit headroom cannot be verified (`None`), when the device is removed,
+/// or when `LARP_TIER_B_OOM_QUARANTINE=0`.
+fn tier_b_oom_should_quarantine(
+    hr: u32,
+    passed_over: bool,
+    cached_only: bool,
+    device_ok: bool,
+    commit_headroom_bytes: Option<u64>,
+    quarantine_enabled: bool,
+) -> bool {
+    quarantine_enabled
+        && !passed_over
+        && !cached_only
+        && device_ok
+        && hr == PSO_E_OUTOFMEMORY
+        && commit_headroom_bytes.is_some_and(|free| free >= MIN_COMMIT_HEADROOM)
 }
 
 #[cfg(test)]
@@ -6167,6 +6205,89 @@ mod graphics_state_tests {
             true,
             Some(128 << 20),
         ));
+    }
+
+    #[test]
+    fn tier_b_oom_quarantine_predicate_checks_commit_device_and_kill_switch() {
+        const E_OUTOFMEMORY: u32 = 0x8007_000E;
+        const E_FAIL: u32 = 0x8000_4005;
+        const E_INVALIDARG: u32 = 0x8007_0057;
+        const DXGI_DEVICE_HUNG: u32 = 0x887A_0006;
+        const GB: u64 = 1 << 30;
+        assert!(super::tier_b_oom_should_quarantine(
+            E_OUTOFMEMORY,
+            false,
+            false,
+            true,
+            Some(9 * GB),
+            true,
+        ));
+        assert!(super::tier_b_oom_should_quarantine(
+            E_OUTOFMEMORY,
+            false,
+            false,
+            true,
+            Some(super::MIN_COMMIT_HEADROOM),
+            true,
+        ));
+        assert!(!super::tier_b_oom_should_quarantine(
+            E_OUTOFMEMORY,
+            false,
+            false,
+            true,
+            Some(super::MIN_COMMIT_HEADROOM - 1),
+            true,
+        ));
+        assert!(!super::tier_b_oom_should_quarantine(
+            E_OUTOFMEMORY,
+            false,
+            false,
+            true,
+            None,
+            true,
+        ));
+        assert!(!super::tier_b_oom_should_quarantine(
+            E_OUTOFMEMORY,
+            false,
+            false,
+            true,
+            Some(9 * GB),
+            false,
+        ));
+        assert!(!super::tier_b_oom_should_quarantine(
+            E_OUTOFMEMORY,
+            false,
+            false,
+            false,
+            Some(9 * GB),
+            true,
+        ));
+        assert!(!super::tier_b_oom_should_quarantine(
+            E_OUTOFMEMORY,
+            true,
+            false,
+            true,
+            Some(9 * GB),
+            true,
+        ));
+        assert!(!super::tier_b_oom_should_quarantine(
+            E_OUTOFMEMORY,
+            false,
+            true,
+            true,
+            Some(9 * GB),
+            true,
+        ));
+        for hr in [E_FAIL, E_INVALIDARG, DXGI_DEVICE_HUNG] {
+            assert!(!super::tier_b_oom_should_quarantine(
+                hr,
+                false,
+                false,
+                true,
+                Some(9 * GB),
+                true,
+            ));
+        }
     }
 
     #[test]
