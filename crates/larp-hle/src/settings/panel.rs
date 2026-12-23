@@ -1106,6 +1106,7 @@ impl Panel {
         lock(&EVENTS).clear();
         OPEN.store(true, Relaxed);
         self.show();
+        tracing::info!(tab = self.scene.tab, "native panel: opened");
     }
 
     /// Opens on the key changes page, with `cards` to answer, which bring the file to version `to`.
@@ -1137,6 +1138,7 @@ impl Panel {
         self.closing = self.held & by;
         let mut shown = lock(&SHOWN);
         *shown = (shown.0 + 1, None);
+        tracing::info!(by, "native panel: closed");
     }
 
     fn show(&mut self) {

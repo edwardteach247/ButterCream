@@ -642,7 +642,7 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
-    // Syncable `jfmmm/jf-pc-native-controls` integration (opt-in `LARP_NATIVE_INPUT=1` or `LARP_PHONE_TOUCH=1`).
+    // Syncable `jfmmm/jf-pc-native-controls` integration (default ON; `LARP_NATIVE_INPUT=0` disables; `LARP_PHONE_TOUCH=1` enables phone-only).
     larp_native::install(&hash, image.base());
     // Shared script-event dispatcher, native pause-menu `<Settings> PC` entry (#2530),
     // and opt-in pause-menu Exit Game clean shutdown (`exit_game = on` or `LARP_EXIT_GAME=1`).
@@ -1204,7 +1204,7 @@ pub fn menu_choices(
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
@@ -1283,6 +1283,11 @@ pub fn menu_choices(
         }),
         ("legacy_skip_grass", "LARP_LEGACY_SKIP_GRASS", |v| (v == "1").then_some("1")),
         ("legacy_nan_scrub", "LARP_NAN_SCRUB", |v| (v == "1").then_some("1")),
+        ("native_input", "LARP_NATIVE_INPUT", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
     ];
     for (key, var, to) in vars {
         if std::env::var_os(var).is_some() {
