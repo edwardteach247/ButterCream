@@ -2965,6 +2965,9 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 impl Drop for State {
     fn drop(&mut self) {
         self.flush_draw_counts();
+        if crate::descriptor::indirection::gpu_desc_patcher_v2_bypass_enabled() {
+            crate::descriptor::indirection::log_v2_bypass_shutdown();
+        }
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -19002,6 +19005,15 @@ impl State {
         let mut owing_hi = 0usize;
         let hv_range = ctx.host.heap_view_range();
         let unbuilt = (bind_flags() & BIND_FLAG_UNBUILT) != 0;
+        let bypass_on = crate::descriptor::indirection::gpu_desc_patcher_v2_bypass_enabled();
+        if bypass_on {
+            crate::descriptor::indirection::guest_va_bypass_sync_context(
+                crate::frame::current(),
+                ctx.heap_key as u64,
+                req.now.moved,
+            );
+            crate::descriptor::indirection::maybe_log_v2_bypass_5s(crate::host::now_ms());
+        }
         let is_transient = req.is_transient;
         #[cfg(not(feature = "diagnostics"))]
         let packed_null = pack_table_word_from(req.shifts, title_null, req.pack_t252);
@@ -19234,43 +19246,66 @@ impl State {
                         let kind = entry_kind(e);
                         // SAFETY: `i < n_entries` guarantees `n_entries > 0` so `stage_ctx` is `Some`.
                         let stage_ctx = unsafe { stage_ctx.unwrap_unchecked() };
-                        #[cfg(not(feature = "diagnostics"))]
-                        if prefetch_next_tls && i + 1 < n_entries {
-                            // SAFETY: `i + 1 < n_entries == built.entries.len()`.
-                            let next_k = unsafe { (*entries_ptr.add(i + 1)) & tablefill::INDEX };
-                            if req.reads.has_fast(reads_single, reads_bits0, next_k) {
-                                let next_ptr = (req.table + u64::from(next_k) * 32) as *const [u64; 4];
-                                // SAFETY: thread-private immutable transient table; `all_in_heap`
-                                // guarantees 32 readable bytes (already prefetched at `i + 4`).
-                                let next_rec = unsafe { next_ptr.read_unaligned() };
-                                let (w0, w1, w3_lo) = (next_rec[0], next_rec[1], next_rec[3] as u32);
-                                let next_tls = if let Some((next_n, next_q, next_kept)) =
-                                    stage_ctx.tls_peek_kept_for_raw(w0, w1, w3_lo)
-                                {
-                                    if !self.seen.is_named_fast(next_n) {
-                                        crate::descriptor::stage::prefetch_kept(next_kept);
-                                    }
-                                    Some((next_q, next_kept))
-                                } else {
-                                    None
-                                };
-                                prefetched_idx = i + 1;
-                                prefetched_rec = next_rec;
-                                prefetched_tls = next_tls;
+                        let bypassed = if bypass_on
+                            && in_range
+                            && ctx.staged_here
+                            && kind == ResourceType::Srv
+                            && let crate::descriptor::ParsedRecord::Staged(r) = &parsed
+                            && let Some(guest_va) = crate::descriptor::placed_address(r.i, r.generation)
+                        {
+                            try_bypass_resolve_srv(
+                                ctx.host,
+                                title_null,
+                                r,
+                                guest_va,
+                                is_read,
+                                stage_ctx,
+                                &mut self.seen,
+                            )
+                        } else {
+                            None
+                        };
+                        let entry = if let Some(entry) = bypassed {
+                            entry
+                        } else {
+                            #[cfg(not(feature = "diagnostics"))]
+                            if prefetch_next_tls && i + 1 < n_entries {
+                                // SAFETY: `i + 1 < n_entries == built.entries.len()`.
+                                let next_k = unsafe { (*entries_ptr.add(i + 1)) & tablefill::INDEX };
+                                if req.reads.has_fast(reads_single, reads_bits0, next_k) {
+                                    let next_ptr = (req.table + u64::from(next_k) * 32) as *const [u64; 4];
+                                    // SAFETY: thread-private immutable transient table; `all_in_heap`
+                                    // guarantees 32 readable bytes (already prefetched at `i + 4`).
+                                    let next_rec = unsafe { next_ptr.read_unaligned() };
+                                    let (w0, w1, w3_lo) = (next_rec[0], next_rec[1], next_rec[3] as u32);
+                                    let next_tls = if let Some((next_n, next_q, next_kept)) =
+                                        stage_ctx.tls_peek_kept_for_raw(w0, w1, w3_lo)
+                                    {
+                                        if !self.seen.is_named_fast(next_n) {
+                                            crate::descriptor::stage::prefetch_kept(next_kept);
+                                        }
+                                        Some((next_q, next_kept))
+                                    } else {
+                                        None
+                                    };
+                                    prefetched_idx = i + 1;
+                                    prefetched_rec = next_rec;
+                                    prefetched_tls = next_tls;
+                                }
                             }
-                        }
-                        let entry = self.list_entry(
-                            ctx,
-                            in_range,
-                            handle_k,
-                            kind,
-                            is_read,
-                            None,
-                            Some(&parsed),
-                            stage_ctx,
-                            None,
-                            pre_tls,
-                        )?;
+                            self.list_entry(
+                                ctx,
+                                in_range,
+                                handle_k,
+                                kind,
+                                is_read,
+                                None,
+                                Some(&parsed),
+                                stage_ctx,
+                                None,
+                                pre_tls,
+                            )?
+                        };
                         #[cfg(not(feature = "diagnostics"))]
                         let packed_for_cache = if in_range
                             && kind != ResourceType::Uav
@@ -21394,6 +21429,13 @@ impl State {
                     crate::nullviews::note(crate::nullviews::buffer_why(why), 0, 0, taken.view());
                 }
                 let index = taken.index();
+                if why == 0
+                    && kind == ResourceType::Srv
+                    && !taken.is_texture()
+                    && crate::descriptor::indirection::gpu_desc_patcher_v2_bypass_enabled()
+                {
+                    try_bypass_populate_srv(ctx.heap_key, r, &taken, index);
+                }
                 count_view(match (taken.made, taken.found) {
                     (true, _) => Sight::Made,
                     (false, Found::Table) => Sight::Table,
@@ -34927,4 +34969,275 @@ fn om_dsv_key(host_resource: usize, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>
         }
     }
     v2_bind::OmViewKey { host_resource, desc: out }
+}
+
+/// Extracts `(raw_fmt, meta_or_stride, span_bytes)` for persistent placed buffer SRVs
+/// eligible for `V7-E3` `GuestVaToBindlessTable` bypass (`LARP_GPU_DESC_PATCHER_V2_BYPASS=1`).
+#[inline]
+fn extract_bypass_buffer_srv_info(view: &View, base_va: u64) -> Option<(u8, u32, u64)> {
+    const BUFFER: u32 = 1;
+    let View::Placed(false, resource, _) = view else {
+        return None;
+    };
+    if resource[0] != BUFFER || base_va == 0 {
+        return None;
+    }
+    let (range_va, range_len, fmt, stride, _is_raw) = omm_inspect_buffer_view(view)?;
+    if range_len == 0 || fmt > u8::MAX as u32 {
+        return None;
+    }
+    let span_bytes = range_va.saturating_add(range_len).saturating_sub(base_va);
+    if span_bytes == 0 {
+        return None;
+    }
+    Some((fmt as u8, stride, span_bytes))
+}
+
+/// Verifies that `HostHeap::resolve_guest_va_bypass_entry` matches the exact
+/// `RawDesc32::decode_to_bypass_entry` result for `(guest_va, expected_kind, expected_fmt, expected_meta)`.
+#[inline]
+fn verify_bypass_entry_matches(
+    raw32: crate::descriptor::indirection::RawDesc32,
+    resolved: crate::descriptor::indirection::SlotTableBypassEntry,
+    guest_va: u64,
+    expected_kind: u8,
+    expected_fmt: u8,
+    expected_meta: u32,
+    null_slot: u32,
+) -> Option<u32> {
+    let decoded = raw32.decode_to_bypass_entry(null_slot, None);
+    let masked_va = guest_va & crate::descriptor::indirection::GUEST_VA_MASK_48;
+    if decoded.is_null(null_slot)
+        || resolved.is_null(null_slot)
+        || resolved != decoded
+        || resolved.guest_va() != masked_va
+        || resolved.kind() != expected_kind
+        || resolved.raw_fmt() != expected_fmt
+        || resolved.meta_or_stride != expected_meta
+    {
+        return None;
+    }
+    Some(resolved.bindless_index)
+}
+
+/// Decides whether a verified bypass slot can skip `list_entry` without skipping
+/// required per-`HostList` `readable_staged` work.
+#[inline]
+fn bypass_entry_decision(
+    is_read: bool,
+    named: bool,
+    ready: Option<Lasts>,
+    slot: u32,
+    domain: u8,
+) -> Option<Entry> {
+    if !is_read {
+        return Some(Entry {
+            word: slot,
+            owed: !named || ready.is_none(),
+            lasts: if named { ready.unwrap_or(Lasts::Counts) } else { Lasts::Counts },
+            own: Own::None,
+            domain,
+            list_dynamic: false,
+        });
+    }
+    if named && let Some(lasts) = ready {
+        return Some(Entry {
+            word: slot,
+            owed: false,
+            lasts,
+            own: Own::None,
+            domain,
+            list_dynamic: false,
+        });
+    }
+    None
+}
+
+/// Populates the global `GuestVaToBindlessTable` for persistent placed buffer SRVs
+/// (strictly `<60` updates/frame, `try_lock()`, `DOMAIN_TABLE | DOMAIN_PLACED` only).
+#[inline]
+fn try_bypass_populate_srv(
+    heap_key: usize,
+    r: &crate::descriptor::Record,
+    taken: &crate::descriptor::stage::Taken,
+    index: u32,
+) {
+    use crate::descriptor::indirection;
+    use crate::descriptor::stage::{DOMAIN_PLACED, DOMAIN_SHARED_FRAMED, DOMAIN_TABLE};
+    if (taken.domain & (DOMAIN_TABLE | DOMAIN_PLACED)) == 0
+        || (taken.domain & DOMAIN_SHARED_FRAMED) != 0
+    {
+        return;
+    }
+    let Some(guest_va) = crate::descriptor::placed_address(r.i, r.generation) else {
+        return;
+    };
+    let Some((raw_fmt, meta_or_stride, span_bytes)) =
+        extract_bypass_buffer_srv_info(taken.view(), guest_va)
+    else {
+        return;
+    };
+    let record_key = (u64::from(r.generation) << 32) | u64::from(r.i);
+    let _ = indirection::guest_va_bypass_try_upsert(
+        crate::frame::current(),
+        heap_key as u64,
+        crate::descriptor::stage::moved_domains(),
+        guest_va,
+        span_bytes,
+        index,
+        indirection::BYPASS_KIND_BUFFER,
+        raw_fmt,
+        meta_or_stride,
+        taken.domain,
+        record_key,
+    );
+}
+
+/// Looks up an eligible placed buffer SRV in `GuestVaToBindlessTable` and validates
+/// via `RawDesc32::decode_to_bypass_entry` + `HostHeap::resolve_guest_va_bypass_entry`.
+#[inline]
+fn try_bypass_resolve_srv(
+    host: &crate::descriptor::host::HostHeap,
+    title_null: u32,
+    r: &crate::descriptor::Record,
+    guest_va: u64,
+    is_read: bool,
+    stage_ctx: &crate::descriptor::stage::StageLookupCtx,
+    seen: &mut Seen,
+) -> Option<Entry> {
+    use crate::descriptor::indirection;
+    if !indirection::guest_va_bypass_has_entries() {
+        indirection::note_v2_bypass_miss();
+        return None;
+    }
+    let record_key = (u64::from(r.generation) << 32) | u64::from(r.i);
+    let Some((raw32, domain, expected_fmt, expected_meta)) =
+        indirection::guest_va_bypass_lookup_raw32(guest_va, record_key)
+    else {
+        indirection::note_v2_bypass_miss();
+        return None;
+    };
+    let resolved = host.resolve_guest_va_bypass_entry(guest_va);
+    let Some(slot) = verify_bypass_entry_matches(
+        raw32,
+        resolved,
+        guest_va,
+        indirection::BYPASS_KIND_BUFFER,
+        expected_fmt,
+        expected_meta,
+        title_null,
+    ) else {
+        indirection::note_v2_bypass_miss();
+        return None;
+    };
+    let Some(n) = stage_ctx.numbered(slot) else {
+        indirection::note_v2_bypass_miss();
+        return None;
+    };
+    let (named, ready) = seen.named_and_ready(n, ResourceType::Srv);
+    if !is_read && !named {
+        seen.mark_named(n, false);
+    }
+    match bypass_entry_decision(is_read, named, ready, slot, domain) {
+        Some(entry) => {
+            indirection::note_v2_bypass_hit();
+            Some(entry)
+        }
+        None => {
+            indirection::note_v2_bypass_miss();
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod v2_bypass_tests {
+    use super::*;
+    use crate::descriptor::indirection::{
+        BYPASS_KIND_BUFFER, BYPASS_KIND_TEX2D, RawDesc32, SlotTableBypassEntry,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+
+    #[test]
+    fn verify_bypass_entry_matches_and_decision_semantics() {
+        let null_slot = 770_622;
+        let va = 0xFFFF_0001_2345_6000u64;
+        let raw = RawDesc32::new_entry(va, 0x2000, 128, BYPASS_KIND_BUFFER, 41, 16);
+        let decoded = raw.decode_to_bypass_entry(null_slot, None);
+        assert_eq!(
+            verify_bypass_entry_matches(raw, decoded, va, BYPASS_KIND_BUFFER, 41, 16, null_slot),
+            Some(128)
+        );
+        // Any field mismatch or null entry rejects cleanly.
+        assert_eq!(
+            verify_bypass_entry_matches(raw, decoded, va + 4, BYPASS_KIND_BUFFER, 41, 16, null_slot),
+            None
+        );
+        assert_eq!(
+            verify_bypass_entry_matches(raw, decoded, va, BYPASS_KIND_TEX2D, 41, 16, null_slot),
+            None
+        );
+        assert_eq!(
+            verify_bypass_entry_matches(raw, decoded, va, BYPASS_KIND_BUFFER, 42, 16, null_slot),
+            None
+        );
+        assert_eq!(
+            verify_bypass_entry_matches(raw, decoded, va, BYPASS_KIND_BUFFER, 41, 32, null_slot),
+            None
+        );
+        assert_eq!(
+            verify_bypass_entry_matches(
+                raw,
+                SlotTableBypassEntry::null(null_slot),
+                va,
+                BYPASS_KIND_BUFFER,
+                41,
+                16,
+                null_slot
+            ),
+            None
+        );
+
+        let dom = crate::descriptor::stage::DOMAIN_PLACED;
+        // Unread slot bypasses even before first read (`owed: true`).
+        let unread = bypass_entry_decision(false, false, None, 128, dom).unwrap();
+        assert!(unread.owed && unread.word == 128 && unread.domain == dom);
+        // Read slot requires both `named` and steady `ready` so `readable_staged` is never skipped.
+        assert!(bypass_entry_decision(true, false, None, 128, dom).is_none());
+        assert!(bypass_entry_decision(true, true, None, 128, dom).is_none());
+        let hit = bypass_entry_decision(true, true, Some(Lasts::Counts), 128, dom).unwrap();
+        assert!(!hit.owed && hit.word == 128 && hit.lasts == Lasts::Counts);
+
+        // Only read-only placed buffers are eligible.
+        let mut resource = [0u32; 14];
+        resource[0] = 1; // BUFFER
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 4,
+                    NumElements: 64,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let mut words = [0u32; 16];
+        // SAFETY: 40-byte copy of `D3D12_SHADER_RESOURCE_VIEW_DESC` into `words[..10]`.
+        let src = unsafe { std::slice::from_raw_parts(std::ptr::from_ref(&desc).cast::<u32>(), 10) };
+        words[..10].copy_from_slice(src);
+        let base = 0x0000_0070_0010_0000u64;
+        words[10] = base as u32;
+        words[11] = (base >> 32) as u32;
+        assert_eq!(
+            extract_bypass_buffer_srv_info(&View::Placed(false, resource, words), base),
+            Some((DXGI_FORMAT_R32_TYPELESS.0 as u8, 4, 16 + 256))
+        );
+        assert_eq!(
+            extract_bypass_buffer_srv_info(&View::Placed(true, resource, words), base),
+            None
+        );
+    }
 }

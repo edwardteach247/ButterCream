@@ -980,7 +980,6 @@ pub(crate) const BYPASS_UNMAPPED_BINDLESS: u32 = u32::MAX;
 pub(crate) const GUEST_VA_UPDATE_BUDGET_PER_FRAME: u64 = 60;
 
 pub(crate) const BYPASS_KIND_NULL: u8 = 0;
-#[allow(dead_code)]
 pub(crate) const BYPASS_KIND_BUFFER: u8 = 1;
 #[allow(dead_code)]
 pub(crate) const BYPASS_KIND_TEX2D: u8 = 2;
@@ -990,6 +989,54 @@ pub(crate) const BYPASS_KIND_TEX3D: u8 = 3;
 pub(crate) const BYPASS_KIND_CUBE: u8 = 4;
 #[allow(dead_code)]
 pub(crate) const BYPASS_KIND_SAMPLER: u8 = 5;
+
+#[inline]
+fn parse_patcher_v2_bypass_enabled(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+#[inline]
+fn parse_patcher_v2_bypass_gate(v2_on: bool, raw: Option<&str>) -> bool {
+    v2_on && parse_patcher_v2_bypass_enabled(raw)
+}
+
+/// `LARP_GPU_DESC_PATCHER_V2_BYPASS` (default `0`; active only when BOTH
+/// `LARP_GPU_DESC_PATCHER_V2=1` AND `LARP_GPU_DESC_PATCHER_V2_BYPASS=1`).
+/// When off, costs one relaxed `AtomicU8` load with zero behavior change.
+#[inline(always)]
+pub(crate) fn gpu_desc_patcher_v2_bypass_enabled() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    fn init() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let raw_env = std::env::var("LARP_GPU_DESC_PATCHER_V2_BYPASS").ok();
+            let raw_on = parse_patcher_v2_bypass_enabled(raw_env.as_deref());
+            let v2_on = super::mirror::gpu_desc_patcher_v2_enabled();
+            let on = parse_patcher_v2_bypass_gate(v2_on, raw_env.as_deref());
+            if on {
+                tracing::info!(
+                    "descriptor: V7-E3 GuestVaToBindlessTable CPU bypass enabled (LARP_GPU_DESC_PATCHER_V2=1, LARP_GPU_DESC_PATCHER_V2_BYPASS=1)"
+                );
+            } else if raw_on && !v2_on {
+                tracing::warn!(
+                    "descriptor: LARP_GPU_DESC_PATCHER_V2_BYPASS=1 ignored because LARP_GPU_DESC_PATCHER_V2 is off"
+                );
+            }
+            on
+        })
+    }
+    let on = init();
+    STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
 
 #[inline(always)]
 pub(crate) const fn pack_va_hi_kind_fmt(va: u64, kind: u8, raw_fmt: u8) -> u32 {
@@ -1113,7 +1160,6 @@ impl SlotTableBypassEntry {
         ((self.guest_va_hi_and_kind >> 24) & 0xFF) as u8
     }
 
-    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) const fn is_null(&self, null_phys_slot: u32) -> bool {
         self.kind() == BYPASS_KIND_NULL || self.bindless_index == null_phys_slot
@@ -1158,6 +1204,10 @@ pub(crate) struct GuestVaRange {
     pub raw_fmt: u8,
     pub meta_or_stride: u32,
     pub generation: u64,
+    /// Stage invalidation domain bit (`DOMAIN_TABLE`/`DOMAIN_PLACED`; `0` for untagged inserts).
+    pub domain: u8,
+    /// Exact descriptor identity `(generation << 32) | i` (`0` for untagged VA-only inserts).
+    pub record_key: u64,
 }
 
 impl GuestVaRange {
@@ -1188,6 +1238,8 @@ pub(crate) struct GuestVaToBindlessTable {
     entries: Vec<GuestVaRange>,
     generation: u64,
     frame_id: u64,
+    heap_key: u64,
+    moved_domains: [u64; 3],
     updates_this_frame: u64,
     frame_marked_over_budget: bool,
     total_updates: u64,
@@ -1207,6 +1259,8 @@ impl GuestVaToBindlessTable {
             entries: Vec::new(),
             generation: 0,
             frame_id: 0,
+            heap_key: 0,
+            moved_domains: [0; 3],
             updates_this_frame: 0,
             frame_marked_over_budget: false,
             total_updates: 0,
@@ -1221,7 +1275,6 @@ impl GuestVaToBindlessTable {
         self.entries.len()
     }
 
-    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -1233,13 +1286,59 @@ impl GuestVaToBindlessTable {
         self.generation
     }
 
-    #[allow(dead_code)]
     #[inline]
     pub(crate) fn begin_frame(&mut self, frame_id: u64) {
         if frame_id != self.frame_id {
             self.frame_id = frame_id;
             self.updates_this_frame = 0;
             self.frame_marked_over_budget = false;
+        }
+    }
+
+    /// Synchronizes frame budget, heap identity, and stage invalidation domains.
+    /// Clears all entries on shader-visible heap switch and drops only entries
+    /// matching any advanced `moved_domains` slot. Monotonic against stale snapshots.
+    pub(crate) fn sync_context(
+        &mut self,
+        frame_id: u64,
+        heap_key: u64,
+        moved_domains: [u64; 3],
+    ) {
+        if frame_id > self.frame_id {
+            self.begin_frame(frame_id);
+        }
+        if heap_key != 0 && self.heap_key != heap_key {
+            if !self.entries.is_empty() {
+                self.entries.clear();
+                self.generation = self.generation.saturating_add(1);
+            }
+            self.heap_key = heap_key;
+            self.moved_domains = [
+                self.moved_domains[0].max(moved_domains[0]),
+                self.moved_domains[1].max(moved_domains[1]),
+                self.moved_domains[2].max(moved_domains[2]),
+            ];
+            return;
+        }
+        let mut invalidated_mask = 0u8;
+        if moved_domains[0] > self.moved_domains[0] {
+            invalidated_mask |= super::stage::DOMAIN_TABLE;
+            self.moved_domains[0] = moved_domains[0];
+        }
+        if moved_domains[1] > self.moved_domains[1] {
+            invalidated_mask |= super::stage::DOMAIN_PLACED;
+            self.moved_domains[1] = moved_domains[1];
+        }
+        if moved_domains[2] > self.moved_domains[2] {
+            invalidated_mask |= super::stage::DOMAIN_SHARED_FRAMED;
+            self.moved_domains[2] = moved_domains[2];
+        }
+        if invalidated_mask != 0 && !self.entries.is_empty() {
+            let before = self.entries.len();
+            self.entries.retain(|e| (e.domain & invalidated_mask) == 0);
+            if self.entries.len() != before {
+                self.generation = self.generation.saturating_add(1);
+            }
         }
     }
 
@@ -1259,7 +1358,7 @@ impl GuestVaToBindlessTable {
     /// Inserts or updates a disjoint guest VA range. Returns `false` if invalid
     /// (`base_va == 0`, `size_bytes == 0`, `kind == BYPASS_KIND_NULL`) or an exact
     /// duplicate of an existing range (deduped without consuming frame budget).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn upsert(
         &mut self,
         base_va: u64,
@@ -1312,6 +1411,91 @@ impl GuestVaToBindlessTable {
                 raw_fmt,
                 meta_or_stride,
                 generation: self.generation,
+                domain: 0,
+                record_key: 0,
+            },
+        );
+        true
+    }
+
+    /// Budgeted, non-thrashing upsert for production `draw.rs` bypass caching.
+    /// Strictly enforces `< GUEST_VA_UPDATE_BUDGET_PER_FRAME` (`<= 59` updates/frame),
+    /// deduplicates exact matches for free, and refuses to evict distinct overlapping views.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upsert_view_bypass(
+        &mut self,
+        base_va: u64,
+        size_bytes: u64,
+        bindless_base: u32,
+        kind: u8,
+        raw_fmt: u8,
+        meta_or_stride: u32,
+        domain: u8,
+        record_key: u64,
+    ) -> bool {
+        let base_va = base_va & GUEST_VA_MASK_48;
+        if base_va == 0
+            || size_bytes == 0
+            || kind == BYPASS_KIND_NULL
+            || bindless_base == BYPASS_UNMAPPED_BINDLESS
+            || domain == 0
+            || record_key == 0
+        {
+            return false;
+        }
+        let end_va = base_va.saturating_add(size_bytes).min(GUEST_VA_MASK_48 + 1);
+        let size_bytes = end_va.saturating_sub(base_va);
+        if size_bytes == 0 {
+            return false;
+        }
+
+        let pos = self.entries.partition_point(|e| e.base_va < base_va);
+        if let Some(existing) = self.entries.get(pos)
+            && existing.base_va == base_va
+            && existing.size_bytes == size_bytes
+            && existing.bindless_base == bindless_base
+            && existing.kind == kind
+            && existing.raw_fmt == raw_fmt
+            && existing.meta_or_stride == meta_or_stride
+            && existing.domain == domain
+            && existing.record_key == record_key
+        {
+            self.total_deduped_noops = self.total_deduped_noops.saturating_add(1);
+            return false;
+        }
+
+        // O(log N) overlap check against neighbors so distinct sub-range views never thrash.
+        let check_from = pos.saturating_sub(1);
+        for e in &self.entries[check_from..] {
+            if e.base_va >= end_va {
+                break;
+            }
+            if e.end_va() > base_va && e.record_key != record_key {
+                return false;
+            }
+        }
+
+        // Enforce strictly `< GUEST_VA_UPDATE_BUDGET_PER_FRAME` updates/frame.
+        if self.updates_this_frame.saturating_add(1) >= GUEST_VA_UPDATE_BUDGET_PER_FRAME {
+            return false;
+        }
+
+        self.entries
+            .retain(|e| e.end_va() <= base_va || e.base_va >= end_va);
+        let insert_pos = self.entries.partition_point(|e| e.base_va < base_va);
+        self.note_update();
+        self.entries.insert(
+            insert_pos,
+            GuestVaRange {
+                base_va,
+                size_bytes,
+                bindless_base,
+                kind,
+                raw_fmt,
+                meta_or_stride,
+                generation: self.generation,
+                domain,
+                record_key,
             },
         );
         true
@@ -1391,7 +1575,33 @@ impl GuestVaToBindlessTable {
         }
     }
 
-    #[allow(dead_code)]
+    /// Looks up an exact `(base_va, record_key)` bypass entry and returns its
+    /// `RawDesc32` staging record plus `(domain, raw_fmt, meta_or_stride)`.
+    #[inline]
+    pub(crate) fn lookup_bypass_raw32(
+        &self,
+        va: u64,
+        record_key: u64,
+    ) -> Option<(RawDesc32, u8, u8, u32)> {
+        let va = va & GUEST_VA_MASK_48;
+        if va == 0 || record_key == 0 {
+            return None;
+        }
+        let r = self.lookup_va(va)?;
+        if r.base_va != va || r.record_key != record_key {
+            return None;
+        }
+        let raw = RawDesc32::new_entry(
+            va,
+            r.size_bytes,
+            r.bindless_base,
+            r.kind,
+            r.raw_fmt,
+            r.meta_or_stride,
+        );
+        Some((raw, r.domain, r.raw_fmt, r.meta_or_stride))
+    }
+
     #[inline]
     pub(crate) fn stats(&self) -> GuestVaBindlessStats {
         GuestVaBindlessStats {
@@ -1410,6 +1620,216 @@ impl GuestVaToBindlessTable {
 pub(crate) fn guest_va_bindless_table() -> &'static Mutex<GuestVaToBindlessTable> {
     static TABLE: OnceLock<Mutex<GuestVaToBindlessTable>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(GuestVaToBindlessTable::new()))
+}
+
+static BYPASS_HAS_ENTRIES: AtomicBool = AtomicBool::new(false);
+/// Packed `(frame_id << 8) | updates_in_frame`; `u64::MAX` guarantees frame `0` never falsely matches.
+static BYPASS_FRAME_BUDGET: AtomicU64 = AtomicU64::new(u64::MAX);
+static BYPASS_LAST_HEAP_KEY: AtomicU64 = AtomicU64::new(0);
+static BYPASS_LAST_MOVED: [AtomicU64; 3] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static V2_BYPASS_UPSERTS: AtomicU64 = AtomicU64::new(0);
+static V2_BYPASS_HITS: AtomicU64 = AtomicU64::new(0);
+static V2_BYPASS_MISSES: AtomicU64 = AtomicU64::new(0);
+static V2_BYPASS_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static V2_BYPASS_LAST_LOGGED_SUM: AtomicU64 = AtomicU64::new(0);
+
+#[inline(always)]
+pub(crate) fn guest_va_bypass_has_entries() -> bool {
+    BYPASS_HAS_ENTRIES.load(Ordering::Relaxed)
+}
+
+#[inline(always)]
+pub(crate) fn note_v2_bypass_hit() {
+    V2_BYPASS_HITS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub(crate) fn note_v2_bypass_miss() {
+    V2_BYPASS_MISSES.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn guest_va_bypass_sync_context(
+    frame_id: u64,
+    heap_key: u64,
+    moved_domains: [u64; 3],
+) {
+    let packed = BYPASS_FRAME_BUDGET.load(Ordering::Relaxed);
+    let last_frame = if packed == u64::MAX { 0 } else { packed >> 8 };
+    let needs_sync = frame_id > last_frame
+        || (heap_key != 0 && BYPASS_LAST_HEAP_KEY.load(Ordering::Relaxed) != heap_key)
+        || moved_domains[0] > BYPASS_LAST_MOVED[0].load(Ordering::Relaxed)
+        || moved_domains[1] > BYPASS_LAST_MOVED[1].load(Ordering::Relaxed)
+        || moved_domains[2] > BYPASS_LAST_MOVED[2].load(Ordering::Relaxed);
+    if !needs_sync {
+        return;
+    }
+    let Ok(mut tbl) = guest_va_bindless_table().try_lock() else {
+        return;
+    };
+    tbl.sync_context(frame_id, heap_key, moved_domains);
+    BYPASS_HAS_ENTRIES.store(!tbl.is_empty(), Ordering::Relaxed);
+    BYPASS_FRAME_BUDGET.store(
+        (tbl.frame_id << 8) | (tbl.updates_this_frame & 0xFF),
+        Ordering::Relaxed,
+    );
+    BYPASS_LAST_HEAP_KEY.store(tbl.heap_key, Ordering::Relaxed);
+    for (i, slot) in BYPASS_LAST_MOVED.iter().enumerate() {
+        slot.store(tbl.moved_domains[i], Ordering::Relaxed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn guest_va_bypass_try_upsert(
+    frame_id: u64,
+    heap_key: u64,
+    moved_domains: [u64; 3],
+    base_va: u64,
+    size_bytes: u64,
+    bindless_base: u32,
+    kind: u8,
+    raw_fmt: u8,
+    meta_or_stride: u32,
+    domain: u8,
+    record_key: u64,
+) -> bool {
+    let packed = BYPASS_FRAME_BUDGET.load(Ordering::Relaxed);
+    if packed != u64::MAX
+        && (packed >> 8) == frame_id
+        && (packed & 0xFF).saturating_add(1) >= GUEST_VA_UPDATE_BUDGET_PER_FRAME
+    {
+        return false;
+    }
+    let Ok(mut tbl) = guest_va_bindless_table().try_lock() else {
+        return false;
+    };
+    // Refuse to cache a view captured against an older moved_domains epoch.
+    if (0..3).any(|d| moved_domains[d] < tbl.moved_domains[d]) {
+        return false;
+    }
+    tbl.sync_context(frame_id, heap_key, moved_domains);
+    let inserted = tbl.upsert_view_bypass(
+        base_va,
+        size_bytes,
+        bindless_base,
+        kind,
+        raw_fmt,
+        meta_or_stride,
+        domain,
+        record_key,
+    );
+    BYPASS_HAS_ENTRIES.store(!tbl.is_empty(), Ordering::Relaxed);
+    BYPASS_FRAME_BUDGET.store(
+        (tbl.frame_id << 8) | (tbl.updates_this_frame & 0xFF),
+        Ordering::Relaxed,
+    );
+    BYPASS_LAST_HEAP_KEY.store(tbl.heap_key, Ordering::Relaxed);
+    for (i, slot) in BYPASS_LAST_MOVED.iter().enumerate() {
+        slot.store(tbl.moved_domains[i], Ordering::Relaxed);
+    }
+    if inserted {
+        V2_BYPASS_UPSERTS.fetch_add(1, Ordering::Relaxed);
+    }
+    inserted
+}
+
+#[inline]
+pub(crate) fn guest_va_bypass_lookup_raw32(
+    guest_va: u64,
+    record_key: u64,
+) -> Option<(RawDesc32, u8, u8, u32)> {
+    let tbl = guest_va_bindless_table().try_lock().ok()?;
+    tbl.lookup_bypass_raw32(guest_va, record_key)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BypassStatsSnapshot {
+    pub v2_bypass_upserts: u64,
+    pub v2_bypass_hits: u64,
+    pub v2_bypass_misses: u64,
+}
+
+#[inline]
+pub(crate) fn v2_bypass_stats() -> BypassStatsSnapshot {
+    BypassStatsSnapshot {
+        v2_bypass_upserts: V2_BYPASS_UPSERTS.load(Ordering::Relaxed),
+        v2_bypass_hits: V2_BYPASS_HITS.load(Ordering::Relaxed),
+        v2_bypass_misses: V2_BYPASS_MISSES.load(Ordering::Relaxed),
+    }
+}
+
+fn log_v2_bypass_counters(reason: &'static str) {
+    let s = v2_bypass_stats();
+    let (table_entries, deduped_noops, over_budget_frames) = guest_va_bindless_table()
+        .try_lock()
+        .map_or((0, 0, 0), |tbl| {
+            let st = tbl.stats();
+            (st.entry_count, st.total_deduped_noops, st.over_budget_frames)
+        });
+    tracing::info!(
+        v2_bypass_upserts = s.v2_bypass_upserts,
+        v2_bypass_hits = s.v2_bypass_hits,
+        v2_bypass_misses = s.v2_bypass_misses,
+        table_entries,
+        deduped_noops,
+        over_budget_frames,
+        "V7-E3 guest_va bypass {reason} telemetry"
+    );
+}
+
+pub(crate) fn maybe_log_v2_bypass_5s(now_ms: u64) {
+    let prev_ms = V2_BYPASS_LAST_LOG_MS.load(Ordering::Relaxed);
+    if prev_ms == 0 {
+        let _ = V2_BYPASS_LAST_LOG_MS.compare_exchange(
+            0,
+            now_ms.max(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        return;
+    }
+    if now_ms.saturating_sub(prev_ms) < 5_000 {
+        return;
+    }
+    if V2_BYPASS_LAST_LOG_MS
+        .compare_exchange(prev_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let s = v2_bypass_stats();
+    let sum = s
+        .v2_bypass_upserts
+        .saturating_add(s.v2_bypass_hits)
+        .saturating_add(s.v2_bypass_misses);
+    V2_BYPASS_LAST_LOGGED_SUM.store(sum, Ordering::Relaxed);
+    log_v2_bypass_counters("5s");
+}
+
+pub(crate) fn log_v2_bypass_shutdown() {
+    let s = v2_bypass_stats();
+    let sum = s
+        .v2_bypass_upserts
+        .saturating_add(s.v2_bypass_hits)
+        .saturating_add(s.v2_bypass_misses);
+    if sum == 0 {
+        return;
+    }
+    let prev = V2_BYPASS_LAST_LOGGED_SUM.load(Ordering::Relaxed);
+    if sum <= prev {
+        return;
+    }
+    if V2_BYPASS_LAST_LOGGED_SUM
+        .compare_exchange(prev, sum, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        log_v2_bypass_counters("shutdown");
+    }
 }
 
 #[cfg(test)]
@@ -1795,5 +2215,85 @@ mod tests {
         assert!(tbl.lookup_va(0x10_0000).is_none());
         tbl.clear();
         assert!(tbl.is_empty());
+    }
+
+    #[test]
+    fn bypass_gate_budget_cap_overlap_and_domain_invalidation() {
+        // Opt-in kill-switch requires BOTH patcher_v2=1 AND bypass=1.
+        assert!(!parse_patcher_v2_bypass_gate(false, None));
+        assert!(!parse_patcher_v2_bypass_gate(false, Some("1")));
+        assert!(!parse_patcher_v2_bypass_gate(true, None));
+        assert!(!parse_patcher_v2_bypass_gate(true, Some("0")));
+        assert!(!parse_patcher_v2_bypass_gate(true, Some("off")));
+        assert!(parse_patcher_v2_bypass_gate(true, Some("1")));
+        assert!(parse_patcher_v2_bypass_gate(true, Some("ON")));
+        assert!(parse_patcher_v2_bypass_gate(true, Some("true")));
+        assert!(parse_patcher_v2_bypass_gate(true, Some("yes")));
+
+        let mut tbl = GuestVaToBindlessTable::new();
+        tbl.sync_context(10, 0xAAA, [1, 2, 3]);
+
+        let dom_table = super::super::stage::DOMAIN_TABLE;
+        let dom_placed = super::super::stage::DOMAIN_PLACED;
+
+        // Invalid domain / record_key rejected.
+        assert!(!tbl.upsert_view_bypass(0x10_0000, 0x1000, 42, BYPASS_KIND_BUFFER, 0, 4, 0, 1));
+        assert!(!tbl.upsert_view_bypass(0x10_0000, 0x1000, 42, BYPASS_KIND_BUFFER, 0, 4, dom_placed, 0));
+
+        // Insert table-domain and placed-domain entries.
+        assert!(tbl.upsert_view_bypass(0x10_0000, 0x1000, 42, BYPASS_KIND_BUFFER, 41, 4, dom_table, 0x11));
+        assert!(tbl.upsert_view_bypass(0x20_0000, 0x2000, 43, BYPASS_KIND_BUFFER, 0, 16, dom_placed, 0x22));
+
+        // Exact duplicate is free and does not consume budget.
+        assert!(!tbl.upsert_view_bypass(0x10_0000, 0x1000, 42, BYPASS_KIND_BUFFER, 41, 4, dom_table, 0x11));
+        assert_eq!(tbl.stats().total_updates, 2);
+        assert_eq!(tbl.stats().total_deduped_noops, 1);
+
+        // Distinct overlapping view does not evict/thrash existing entry.
+        assert!(!tbl.upsert_view_bypass(0x10_0800, 0x1000, 99, BYPASS_KIND_BUFFER, 0, 8, dom_table, 0x33));
+        assert!(tbl.lookup_bypass_raw32(0x10_0000, 0x11).is_some());
+        assert!(tbl.lookup_bypass_raw32(0x10_0800, 0x33).is_none());
+
+        // Exact (va, record_key) mismatch returns None.
+        assert!(tbl.lookup_bypass_raw32(0x10_0000, 0x99).is_none());
+        assert!(tbl.lookup_bypass_raw32(0x10_0040, 0x11).is_none());
+        let (raw32, dom, fmt, meta) = tbl.lookup_bypass_raw32(0x10_0000, 0x11).unwrap();
+        assert_eq!((dom, fmt, meta), (dom_table, 41, 4));
+        let dec = raw32.decode_to_bypass_entry(770_622, None);
+        assert_eq!(dec.guest_va(), 0x10_0000);
+        assert_eq!(dec.raw_fmt(), 41);
+        assert_eq!(dec.bindless_index, 42);
+        assert_eq!(dec.meta_or_stride, 4);
+
+        // Advancing DOMAIN_TABLE invalidates only table-domain entries; stale snapshots do not downgrade.
+        tbl.sync_context(10, 0xAAA, [2, 2, 3]);
+        assert!(tbl.lookup_bypass_raw32(0x10_0000, 0x11).is_none());
+        assert!(tbl.lookup_bypass_raw32(0x20_0000, 0x22).is_some());
+        tbl.sync_context(10, 0xAAA, [1, 1, 1]);
+        assert!(tbl.lookup_bypass_raw32(0x20_0000, 0x22).is_some());
+
+        // Switching shader-visible heap clears all entries cleanly.
+        tbl.sync_context(10, 0xBBB, [2, 2, 3]);
+        assert!(tbl.is_empty());
+
+        // Strict `<60` updates/frame cap accepts exactly 59 updates in a frame.
+        tbl.sync_context(11, 0xBBB, [2, 2, 3]);
+        let mut accepted = 0u64;
+        for i in 0..70u64 {
+            if tbl.upsert_view_bypass(
+                0x40_0000 + i * 0x100,
+                0x80,
+                500 + i as u32,
+                BYPASS_KIND_BUFFER,
+                0,
+                4,
+                dom_placed,
+                100 + i,
+            ) {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, GUEST_VA_UPDATE_BUDGET_PER_FRAME - 1);
+        assert_eq!(tbl.stats().over_budget_frames, 0);
     }
 }
