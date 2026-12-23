@@ -1056,6 +1056,35 @@ static CORNER_PREPASS_SOLO_DRAWS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static CORNER_PREPASS_MDEI_DRAWS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+/// Stage 0 rejection counters explaining why a `corner_mdei` draw did not enter `PrePass`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum CornerPrepassReject {
+    Drawn = 0,
+    Epoch = 1,
+    KillOrUav = 2,
+    StateExtra = 3,
+    StateWords = 4,
+    StateVpSc = 5,
+    StateVrsDirty = 6,
+    StateQueue = 7,
+    StateOther = 8,
+    Stage = 9,
+}
+
+const CORNER_PREPASS_REJECT_COUNT: usize = 10;
+static CORNER_PREPASS_REJECTS: [std::sync::atomic::AtomicU64; CORNER_PREPASS_REJECT_COUNT] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
 
 /// Burn-in kill-switch for hoisting `CornerVs` indirect arg-expansion (both solo
 /// `n == 1` and multi-draw `n >= 2`) into `PrePass` / `PassGatherBatch`
@@ -1229,6 +1258,22 @@ pub(crate) fn corner_prepass_stats() -> (u64, u64, u64) {
     )
 }
 
+/// Stage 0 counter: records why a `corner_mdei` draw did not enter `PrePass`.
+#[inline]
+pub(crate) fn note_corner_prepass_reject(reason: CornerPrepassReject) {
+    let n = CORNER_PREPASS_REJECTS[reason as usize]
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    if n == 1 || n.is_multiple_of(500_000) {
+        report_corner_indirect_stats();
+    }
+}
+
+/// Snapshot of rejection counts indexed by [`CornerPrepassReject`] `as usize`.
+pub(crate) fn corner_prepass_reject_stats() -> [u64; CORNER_PREPASS_REJECT_COUNT] {
+    std::array::from_fn(|i| CORNER_PREPASS_REJECTS[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn report_corner_indirect_stats() {
@@ -1237,6 +1282,7 @@ pub(crate) fn report_corner_indirect_stats() {
     let (corner_mdei_batches, corner_mdei_draws) = corner_mdei_stats();
     let (corner_prepass_batches, corner_prepass_solo_draws, corner_prepass_mdei_draws) =
         corner_prepass_stats();
+    let rej = corner_prepass_reject_stats();
     tracing::info!(
         corner_topo_elided,
         corner_indirect_cache_hits,
@@ -1246,6 +1292,16 @@ pub(crate) fn report_corner_indirect_stats() {
         corner_prepass_batches,
         corner_prepass_solo_draws,
         corner_prepass_mdei_draws,
+        corner_prepass_rej_drawn = rej[CornerPrepassReject::Drawn as usize],
+        corner_prepass_rej_epoch = rej[CornerPrepassReject::Epoch as usize],
+        corner_prepass_rej_kill = rej[CornerPrepassReject::KillOrUav as usize],
+        corner_prepass_rej_state_extra = rej[CornerPrepassReject::StateExtra as usize],
+        corner_prepass_rej_state_words = rej[CornerPrepassReject::StateWords as usize],
+        corner_prepass_rej_state_vp_sc = rej[CornerPrepassReject::StateVpSc as usize],
+        corner_prepass_rej_state_vrs_dirty = rej[CornerPrepassReject::StateVrsDirty as usize],
+        corner_prepass_rej_state_queue = rej[CornerPrepassReject::StateQueue as usize],
+        corner_prepass_rej_state_other = rej[CornerPrepassReject::StateOther as usize],
+        corner_prepass_rej_stage = rej[CornerPrepassReject::Stage as usize],
         "corner mesh indirect opt counters (LARP_CORNER_INDIRECT_OPT / LARP_CORNER_MDEI / LARP_CORNER_PREPASS)"
     );
 }
@@ -6170,6 +6226,29 @@ mod tests {
         assert_eq!(pb1 - pb0, 2);
         assert_eq!(ps1 - ps0, 4);
         assert_eq!(pm1 - pm0, 12);
+
+        let r0 = corner_prepass_reject_stats();
+        let all = [
+            CornerPrepassReject::Drawn,
+            CornerPrepassReject::Epoch,
+            CornerPrepassReject::KillOrUav,
+            CornerPrepassReject::StateExtra,
+            CornerPrepassReject::StateWords,
+            CornerPrepassReject::StateVpSc,
+            CornerPrepassReject::StateVrsDirty,
+            CornerPrepassReject::StateQueue,
+            CornerPrepassReject::StateOther,
+            CornerPrepassReject::Stage,
+        ];
+        for (idx, reason) in all.iter().copied().enumerate() {
+            for _ in 0..=idx {
+                note_corner_prepass_reject(reason);
+            }
+        }
+        let r1 = corner_prepass_reject_stats();
+        for (idx, reason) in all.iter().copied().enumerate() {
+            assert_eq!(r1[reason as usize] - r0[reason as usize], (idx + 1) as u64, "mismatch for {reason:?}");
+        }
     }
 
     #[test]
