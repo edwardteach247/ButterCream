@@ -161,43 +161,42 @@ pub(crate) fn record_mixed_enhanced(
 }
 
 /// Returns a `HostTexture` wrapper's layout hint when the list tracks it; falls back to
-/// `LAYOUT_COMMON` until coordinator wires `HostList::layout_behind`.
+/// `LAYOUT_COMMON` for legacy callers without a `&HostList`.
 #[inline]
 pub(crate) fn layout_behind(copy: &crate::resource::HostTexture, _binding: super::Binding) -> Option<u32> {
     copy.layout_of(0).or(Some(LAYOUT_COMMON))
 }
 
-/// Minimal queue-fence handle matching `01-vodka`'s `host::QueueFence` until
-/// the coordinator wires `HostList::after_signal` and `host::capture_completed`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct QueueFence {
-    pub queue: usize,
-    pub value: u64,
-}
-
-impl QueueFence {
-    #[inline]
-    pub(crate) fn reached(self, completed: impl FnOnce(usize) -> u64) -> bool {
-        completed(self.queue) >= self.value
-    }
-
-    #[inline]
-    pub(crate) fn is_complete(self) -> bool {
-        self.reached(capture_completed)
-    }
-}
-
-/// Returns the completed fence value for `queue` (0 until coordinator wires
-/// `host::capture_completed`; never `u64::MAX`, which signals device removal).
+/// Real per-list layout lookup backed by `HostList::layout_behind` (`W17D-1`).
 #[inline]
-pub(crate) fn capture_completed(_queue: usize) -> u64 {
-    0
+#[allow(dead_code)] // For `rrraw.rs` / `guides/surfaces.rs` follow-up callers.
+pub(crate) fn layout_behind_on(
+    list: &HostList,
+    copy: &std::sync::Arc<crate::resource::HostTexture>,
+    binding: super::Binding,
+) -> Option<u32> {
+    list.layout_behind(copy, binding)
 }
 
-/// Registers a post-signal callback on `list` (no-op stub until coordinator
-/// wires `HostList::after_signal` on unowned `host.rs`).
+/// Real per-list subresource layout lookup backed by `HostList::layout_of_now` (`W17D-1`).
 #[inline]
-pub(crate) fn after_signal(_list: &HostList, _f: impl FnOnce(QueueFence) + Send + 'static) {}
+#[allow(dead_code)] // For `rrraw.rs` / `guides/surfaces.rs` follow-up callers.
+pub(crate) fn layout_of_now(
+    list: &HostList,
+    copy: &std::sync::Arc<crate::resource::HostTexture>,
+    subresource: u32,
+) -> Option<u32> {
+    list.layout_of_now(copy, subresource)
+}
+
+/// Real queue-fence handle and completed-fence query wired to `host.rs` (`W17D-1`).
+pub(crate) use crate::host::{QueueFence, capture_completed};
+
+/// Registers a post-signal callback on `list` backed by `HostList::after_signal` (`W17D-1`).
+#[inline]
+pub(crate) fn after_signal(list: &HostList, f: impl FnOnce(QueueFence) + Send + 'static) {
+    list.after_signal(f);
+}
 
 /// Presents counter (uses `crate::queue::presented()`, with thread-local override for unit tests).
 #[inline]
