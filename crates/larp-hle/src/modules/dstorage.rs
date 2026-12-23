@@ -442,6 +442,7 @@ static UNINIT_ALIGNED_ALLOCS: AtomicU64 = AtomicU64::new(0);
 static UNINIT_ALIGNED_BYTES: AtomicU64 = AtomicU64::new(0);
 static ZLIB_RS_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static SOLO_PRECHECK_SPLITS: AtomicU64 = AtomicU64::new(0);
+static CLASS3_FIFO_PICKS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_HITS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_INSERTS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_REPEAT_SEEN: AtomicU64 = AtomicU64::new(0);
@@ -648,6 +649,7 @@ fn maybe_log_stage0_stats() {
     let os_aligned_allocs_large = OS_ALIGNED_ALLOCS_LARGE.load(Ordering::Relaxed);
     let zlib_rs_fallbacks = ZLIB_RS_FALLBACKS.load(Ordering::Relaxed);
     let solo_precheck_splits = SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed);
+    let class3_fifo_picks = CLASS3_FIFO_PICKS.load(Ordering::Relaxed);
     let large_zlib_batch_direct_hits = LARGE_ZLIB_BATCH_DIRECT_HITS.load(Ordering::Relaxed);
     let zlib_cache_large_hits = ZLIB_CACHE_LARGE_HITS.load(Ordering::Relaxed);
     let zlib_cache_large_inserts = ZLIB_CACHE_LARGE_INSERTS.load(Ordering::Relaxed);
@@ -664,6 +666,7 @@ fn maybe_log_stage0_stats() {
         && os_aligned_allocs_large == 0
         && zlib_rs_fallbacks == 0
         && solo_precheck_splits == 0
+        && class3_fifo_picks == 0
         && large_zlib_batch_direct_hits == 0
         && zlib_cache_large_hits == 0
         && zlib_cache_large_inserts == 0
@@ -704,6 +707,8 @@ fn maybe_log_stage0_stats() {
         bcpack_pool_batches = pool_batches,
         bcpack_pool_jobs = PAR_BCPACK_POOL_JOBS.load(Ordering::Relaxed),
         bcpack_par_fallbacks = PAR_BCPACK_FALLBACKS.load(Ordering::Relaxed),
+        barrier_prio = barrier_prio_enabled(),
+        class3_fifo_picks,
         barrier_overrides = notice::barrier_override_count(),
         shield_raises,
         shield_fallbacks,
@@ -4833,6 +4838,7 @@ impl Lanes {
         let staged = self.staged;
         let staging = self.staging;
         let oldest = self.oldest;
+        let barrier_prio = self.barrier_prio;
         let mut best: Option<((u64, usize, u64, u64), u64, usize)> = None;
         for (&id, lane) in &self.lanes {
             let scan = lane.reads.len().min(FAST_LANE_SCAN_WINDOW);
@@ -4857,7 +4863,14 @@ impl Lanes {
                     *saw_blocked = true;
                     continue;
                 }
-                let within = if oldest { seq } else { lane.clock };
+                // Order realtime (class 3) queues FIFO by submission sequence when `barrier_prio`
+                // is active so the title's 16-slot streaming ring drains in retirement order
+                // (`01-vodka e06be485`; `LARP_DSTORAGE_BARRIER_PRIO=0` reverts).
+                let within = if oldest || (barrier_prio && lane.class == 3) {
+                    0
+                } else {
+                    lane.clock
+                };
                 let rank = (clock[lane.class], lane_tie_order(lane.class, urgent_roads_first()), within, seq);
                 if best.is_none_or(|(b, _, _)| rank < b) {
                     best = Some((rank, id, pos));
@@ -4923,7 +4936,9 @@ impl Lanes {
         let mut inc_bypass = false;
         let mut barrier_override = None;
         let mut reset_barrier_overrides = false;
+        let mut from_express = false;
         let (id, pos, arrival_floor) = if let Some((id, pos)) = self.pick_express(fast_only, &mut saw_blocked) {
+            from_express = true;
             (id, pos, None)
         } else if fast_only {
             if let Some((id, pos)) = self.pick_fast_non_bulk(bulk_limit, &mut saw_blocked) {
@@ -4938,9 +4953,17 @@ impl Lanes {
             let clock = self.clock;
             let staged = self.staged;
             let oldest = self.oldest;
+            let barrier_prio = self.barrier_prio;
             let urgent = urgent_roads_first();
             let key = |l: &Lane, seq: u64| {
-                let within = if oldest { seq } else { l.clock };
+                // Order realtime (class 3) queues FIFO by submission sequence when `barrier_prio`
+                // is active so the title's 16-slot streaming ring drains in retirement order
+                // (`01-vodka e06be485`; `LARP_DSTORAGE_BARRIER_PRIO=0` reverts).
+                let within = if oldest || (barrier_prio && l.class == 3) {
+                    0
+                } else {
+                    l.clock
+                };
                 // On virtual-clock ties (boot/idle wake), higher priority class wins
                 // (Realtime=3 > High=2 > Normal=1 > Low=0; `LARP_DSTORAGE_URGENT_ROADS=0` reverts).
                 (clock[l.class], lane_tie_order(l.class, urgent), within, seq)
@@ -5059,6 +5082,9 @@ impl Lanes {
         }
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
+        if !from_express && self.barrier_prio && class == 3 && barrier_override.is_none() {
+            CLASS3_FIFO_PICKS.fetch_add(1, Ordering::Relaxed);
+        }
         let (seq, request, queued, into) = if pos == 0 {
             lane.reads.pop_front()?
         } else {
@@ -9667,6 +9693,102 @@ mod queue_tests {
         assert_eq!(resumed.request.tag, 23);
         lanes.finish(&resumed, Ok(()));
         release(arr);
+    }
+
+    #[test]
+    fn class3_fifo_under_fair_mode_and_kill_switch_restores_lane_clock() {
+        let push_plain = |lanes: &mut Lanes, id: u64, dst: usize, src: usize, len: u32, tag: u64| {
+            let r = mem_req(dst, len, src, len, MEMORY_SOURCE, tag);
+            lanes
+                .lanes
+                .get_mut(&id)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Read(QueuedRequest::new(r), None));
+        };
+
+        // 1. Ordinary path (`start(false)`): with `oldest = false` (`fair`) and `barrier_prio = true`,
+        //    class-3 lane 1 keeps winning by `seq` even after accruing `lane.clock`.
+        let mut fifo = test_lanes(64 << 20);
+        fifo.barrier_prio = true;
+        fifo.lanes.insert(1, Lane::new(2, 16));
+        fifo.lanes.insert(2, Lane::new(2, 16));
+        push_plain(&mut fifo, 1, 0x100_0000, 0x800_0000, 512 << 10, 1);
+        push_plain(&mut fifo, 1, 0x110_0000, 0x810_0000, 512 << 10, 2);
+        fifo.submit(1);
+        let before_picks = CLASS3_FIFO_PICKS.load(Ordering::Relaxed);
+        let first = fifo.start(false).expect("first class-3 read");
+        assert_eq!((first.lane, first.request.tag), (1, 1));
+        fifo.finish(&first, Ok(()));
+        push_plain(&mut fifo, 2, 0x200_0000, 0x900_0000, 512 << 10, 3);
+        fifo.submit(2);
+        let second = fifo.start(false).expect("second class-3 read stays FIFO on lane 1");
+        assert_eq!((second.lane, second.request.tag), (1, 2));
+        fifo.finish(&second, Ok(()));
+        assert!(CLASS3_FIFO_PICKS.load(Ordering::Relaxed) >= before_picks + 2);
+
+        // 2. `pick_fast_non_bulk` path (`start(true)`): 300 KiB plain reads are neither Express
+        //    (`> 256 KiB`) nor bulk (`< 512 KiB`), so `within` controls cross-lane tie-breaking.
+        let mut fast = test_lanes(64 << 20);
+        fast.barrier_prio = true;
+        fast.lanes.insert(1, Lane::new(2, 16));
+        fast.lanes.insert(2, Lane::new(2, 16));
+        push_plain(&mut fast, 1, 0x100_0000, 0x800_0000, 300 << 10, 10);
+        push_plain(&mut fast, 1, 0x110_0000, 0x810_0000, 300 << 10, 11);
+        fast.submit(1);
+        let fast_before = CLASS3_FIFO_PICKS.load(Ordering::Relaxed);
+        let f1 = fast.start(true).expect("first fast non-bulk class-3 read");
+        assert_eq!((f1.lane, f1.request.tag), (1, 10));
+        fast.finish(&f1, Ok(()));
+        push_plain(&mut fast, 2, 0x200_0000, 0x900_0000, 300 << 10, 12);
+        fast.submit(2);
+        let f2 = fast.start(true).expect("second fast non-bulk class-3 read stays FIFO");
+        assert_eq!((f2.lane, f2.request.tag), (1, 11));
+        fast.finish(&f2, Ok(()));
+        assert!(CLASS3_FIFO_PICKS.load(Ordering::Relaxed) >= fast_before + 2);
+
+        // 3. Non-class-3 (`priority = 1`, class 2) keeps byte-fair `lane.clock` order under `fair`.
+        let mut high = test_lanes(64 << 20);
+        high.barrier_prio = true;
+        high.lanes.insert(1, Lane::new(1, 16));
+        high.lanes.insert(2, Lane::new(1, 16));
+        push_plain(&mut high, 1, 0x100_0000, 0x800_0000, 512 << 10, 20);
+        push_plain(&mut high, 1, 0x110_0000, 0x810_0000, 512 << 10, 21);
+        high.submit(1);
+        let h1 = high.start(false).expect("first class-2 read");
+        assert_eq!((h1.lane, h1.request.tag), (1, 20));
+        high.finish(&h1, Ok(()));
+        push_plain(&mut high, 2, 0x200_0000, 0x900_0000, 512 << 10, 22);
+        high.submit(2);
+        // Raise lane 1's clock past lane 2's arrival floor so byte-fair picks lane 2.
+        high.lanes.get_mut(&1).unwrap().clock += 1024;
+        let h2 = high.start(false).expect("class-2 stays byte-fair");
+        assert_eq!((h2.lane, h2.request.tag), (2, 22));
+        high.finish(&h2, Ok(()));
+
+        // 4. Kill-switch (`barrier_prio = false`, `LARP_DSTORAGE_BARRIER_PRIO=0`) restores
+        //    byte-fair `lane.clock` ordering for class 3 on both `start(false)` and `start(true)`
+        //    and does not increment `CLASS3_FIFO_PICKS`.
+        for (fast_only, size) in [(false, 512 << 10), (true, 300 << 10)] {
+            let mut wrr = test_lanes(64 << 20);
+            wrr.barrier_prio = false;
+            wrr.lanes.insert(1, Lane::new(2, 16));
+            wrr.lanes.insert(2, Lane::new(2, 16));
+            push_plain(&mut wrr, 1, 0x100_0000, 0x800_0000, size, 30);
+            push_plain(&mut wrr, 1, 0x110_0000, 0x810_0000, size, 31);
+            wrr.submit(1);
+            let off_before = CLASS3_FIFO_PICKS.load(Ordering::Relaxed);
+            let w1 = wrr.start(fast_only).expect("first wrr read");
+            assert_eq!((w1.lane, w1.request.tag), (1, 30));
+            wrr.finish(&w1, Ok(()));
+            push_plain(&mut wrr, 2, 0x200_0000, 0x900_0000, size, 32);
+            wrr.submit(2);
+            wrr.lanes.get_mut(&1).unwrap().clock += 1024;
+            let w2 = wrr.start(fast_only).expect("second wrr read picks lower lane clock");
+            assert_eq!((w2.lane, w2.request.tag), (2, 32));
+            wrr.finish(&w2, Ok(()));
+            assert_eq!(CLASS3_FIFO_PICKS.load(Ordering::Relaxed), off_before);
+        }
     }
 
     #[test]
