@@ -1321,7 +1321,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(align(16))]
+#[repr(align(32))]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1342,7 +1342,7 @@ pub(crate) enum View {
 
 const _: () = {
     assert!(std::mem::size_of::<View>() == 128);
-    assert!(std::mem::align_of::<View>() == 16);
+    assert!(std::mem::align_of::<View>() == 32);
     assert!(std::mem::size_of::<Option<View>>() == 128);
 };
 
@@ -2968,13 +2968,17 @@ static FAST_BUF_SHAPE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 static FAST_BUF_SHAPE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FAST_BUF_SHAPE_NONSTD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FAST_BUF_SHAPE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "diagnostics")]
 const FAST_BUF_SHAPE_FLUSH_BATCH: u32 = 4096;
 
 thread_local! {
     static HOT_BUF_SHAPES: std::cell::UnsafeCell<[BufHotShapeSlot; HOT_BUF_SHAPES_LEN]> =
         const { std::cell::UnsafeCell::new([BufHotShapeSlot::EMPTY; HOT_BUF_SHAPES_LEN]) };
+    #[cfg(feature = "diagnostics")]
     static FAST_BUF_SHAPE_TLS_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    #[cfg(feature = "diagnostics")]
     static FAST_BUF_SHAPE_TLS_MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    #[cfg(feature = "diagnostics")]
     static FAST_BUF_SHAPE_TLS_NONSTD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -3026,6 +3030,7 @@ fn flush_fast_buf_shape_hits(n: u32) {
 
 #[inline(always)]
 fn count_fast_buf_shape_hit() {
+    #[cfg(feature = "diagnostics")]
     FAST_BUF_SHAPE_TLS_HITS.with(|c| {
         let next = c.get().wrapping_add(1);
         if next >= FAST_BUF_SHAPE_FLUSH_BATCH {
@@ -3035,10 +3040,15 @@ fn count_fast_buf_shape_hit() {
             c.set(next);
         }
     });
+    #[cfg(not(feature = "diagnostics"))]
+    if !FAST_BUF_SHAPE_LOGGED.load(std::sync::atomic::Ordering::Relaxed) {
+        flush_fast_buf_shape_hits(1);
+    }
 }
 
 #[inline(always)]
 fn count_fast_buf_shape_miss() {
+    #[cfg(feature = "diagnostics")]
     FAST_BUF_SHAPE_TLS_MISSES.with(|c| {
         let next = c.get().wrapping_add(1);
         if next >= FAST_BUF_SHAPE_FLUSH_BATCH {
@@ -3052,6 +3062,7 @@ fn count_fast_buf_shape_miss() {
 
 #[inline(always)]
 fn count_fast_buf_shape_nonstd() {
+    #[cfg(feature = "diagnostics")]
     FAST_BUF_SHAPE_TLS_NONSTD.with(|c| {
         let next = c.get().wrapping_add(1);
         if next >= FAST_BUF_SHAPE_FLUSH_BATCH {
@@ -4538,12 +4549,75 @@ fn read_record_slow<const N: usize>(handle: u64, stripe: &std::sync::atomic::Ato
     }
 }
 
+/// One-shot Stage 0 bitmask confirming which alignment paths execute in
+/// production for `load_placed_buffer_srv_lanes` and `read_words`, with zero
+/// per-call atomic RMWs or TLS traffic on non-diagnostic builds.
+static DESC_ALIGN_SEEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const ALIGN_SEEN_SRV_8: u8 = 1 << 0;
+const ALIGN_SEEN_SRV_4: u8 = 1 << 1;
+const ALIGN_SEEN_SRV_UNALIGN: u8 = 1 << 2;
+const ALIGN_SEEN_RW_16: u8 = 1 << 3;
+const ALIGN_SEEN_RW_8: u8 = 1 << 4;
+const ALIGN_SEEN_RW_4: u8 = 1 << 5;
+const ALIGN_SEEN_RW_UNALIGN: u8 = 1 << 6;
+
+#[cfg(feature = "diagnostics")]
+static DESC_ALIGN_COUNTS: [std::sync::atomic::AtomicU64; 7] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+#[cold]
+#[inline(never)]
+fn note_desc_align_seen_cold(bit: u8) {
+    let prev = DESC_ALIGN_SEEN.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+    if prev & bit == 0 {
+        let path = match bit {
+            ALIGN_SEEN_SRV_8 => "srv_align8",
+            ALIGN_SEEN_SRV_4 => "srv_align4",
+            ALIGN_SEEN_SRV_UNALIGN => "srv_unaligned",
+            ALIGN_SEEN_RW_16 => "rw_align16",
+            ALIGN_SEEN_RW_8 => "rw_align8",
+            ALIGN_SEEN_RW_4 => "rw_align4",
+            ALIGN_SEEN_RW_UNALIGN => "rw_unaligned",
+            _ => "unknown",
+        };
+        tracing::info!(
+            path,
+            mask = prev | bit,
+            "views: descriptor aligned load path active (DESC_ALIGN_SEEN)"
+        );
+    }
+}
+
+#[inline(always)]
+fn note_desc_align_seen(bit: u8) {
+    #[cfg(feature = "diagnostics")]
+    DESC_ALIGN_COUNTS[bit.trailing_zeros() as usize]
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if DESC_ALIGN_SEEN.load(std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+        note_desc_align_seen_cold(bit);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn read_words_unaligned<const N: usize>(handle: u64) -> [u32; N] {
+    #[cfg(feature = "diagnostics")]
+    DESC_ALIGN_COUNTS[ALIGN_SEEN_RW_UNALIGN.trailing_zeros() as usize]
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    note_desc_align_seen_cold(ALIGN_SEEN_RW_UNALIGN);
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    unsafe { (handle as *const [u32; N]).read_unaligned() }
+}
+
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
-/// title's heaps) by 16-byte loads, each one access.
+/// title's heaps) by 16-byte loads, each one access; otherwise by exact-width
+/// naturally aligned 8-byte/4-byte volatile loads so Zen 4 never executes
+/// 64-byte cache-line-splitting or 4 KiB page-splitting loads.
 #[inline(always)]
 pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(target_arch = "x86_64")]
     if handle & 15 == 0 {
+        note_desc_align_seen(ALIGN_SEEN_RW_16);
         if N == 8 {
             // Fast path for full 32-byte view records: two aligned 16-byte volatile
             // loads without zero-init or chunk loop (VODKA `8d16ed3`).
@@ -4574,8 +4648,68 @@ pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
         }
         return words;
     }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    unsafe { (handle as *const [u32; N]).read_unaligned() }
+    #[cfg(target_endian = "little")]
+    if handle & 7 == 0 {
+        note_desc_align_seen(ALIGN_SEEN_RW_8);
+        let p = handle as *const u64;
+        // SAFETY: `handle` is 8-byte aligned and points to `N` readable `u32` words;
+        // volatile exact-width loads prevent LLVM from widening into cache-line-splitting 16B loads.
+        unsafe {
+            if N == 8 {
+                let quads = [
+                    p.read_volatile(),
+                    p.add(1).read_volatile(),
+                    p.add(2).read_volatile(),
+                    p.add(3).read_volatile(),
+                ];
+                return std::mem::transmute_copy::<[u64; 4], [u32; N]>(&quads);
+            }
+            if N == 3 {
+                let lo = p.read_volatile();
+                let w2 = p.add(1).cast::<u32>().read_volatile();
+                let three = [lo as u32, (lo >> 32) as u32, w2];
+                return std::mem::transmute_copy::<[u32; 3], [u32; N]>(&three);
+            }
+            let mut words = [0u32; N];
+            let pairs = N / 2;
+            for k in 0..pairs {
+                let q = p.add(k).read_volatile();
+                words[k * 2] = q as u32;
+                words[k * 2 + 1] = (q >> 32) as u32;
+            }
+            if N & 1 != 0 {
+                words[N - 1] = p.add(pairs).cast::<u32>().read_volatile();
+            }
+            return words;
+        }
+    }
+    if handle & 3 == 0 {
+        note_desc_align_seen(ALIGN_SEEN_RW_4);
+        let p = handle as *const u32;
+        // SAFETY: `handle` is 4-byte aligned and points to `N` readable `u32` words;
+        // volatile exact-width 4B loads can never cross a 64B cache line or 4 KiB page.
+        unsafe {
+            if N == 3 {
+                let three = [p.read_volatile(), p.add(1).read_volatile(), p.add(2).read_volatile()];
+                return std::mem::transmute_copy::<[u32; 3], [u32; N]>(&three);
+            }
+            if N == 8 {
+                let eight = [
+                    p.read_volatile(),
+                    p.add(1).read_volatile(),
+                    p.add(2).read_volatile(),
+                    p.add(3).read_volatile(),
+                    p.add(4).read_volatile(),
+                    p.add(5).read_volatile(),
+                    p.add(6).read_volatile(),
+                    p.add(7).read_volatile(),
+                ];
+                return std::mem::transmute_copy::<[u32; 8], [u32; N]>(&eight);
+            }
+            return std::array::from_fn(|k| p.add(k).read_volatile());
+        }
+    }
+    read_words_unaligned::<N>(handle)
 }
 
 /// Diagnostics, per frame: record reads that read again for a write of the
@@ -4611,6 +4745,14 @@ pub(crate) fn records_line(frames: f64) {
          the null (the slot held, shown or made again since); {remade:.1} slots made again whatever their record, \
          {kept:.2} of them kept on what they showed"
     );
+    let [srv8, srv4, srv_u, rw16, rw8, rw4, rw_u] =
+        DESC_ALIGN_COUNTS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if srv8 + srv4 + srv_u + rw16 + rw8 + rw4 + rw_u > 0.0 {
+        tracing::debug!(
+            "  descriptor align paths per frame: srv8={srv8:.1} srv4={srv4:.1} srv_unaligned={srv_u:.2} \
+             rw16={rw16:.1} rw8={rw8:.1} rw4={rw4:.1} rw_unaligned={rw_u:.2}"
+        );
+    }
 }
 
 /// Table entries whose view a release ended ([`forget`]): the last
@@ -5191,36 +5333,143 @@ fn create_placed_srv_buffer_non_dim1(
     }
 }
 
+#[cfg(target_endian = "little")]
+#[inline(always)]
+unsafe fn load_placed_res_lanes_aligned8(rp: *const u32) -> [u64; 6] {
+    // SAFETY: caller verified `rp` is 8-byte aligned and covers 14 `u32`s.
+    // Exact-width `read_volatile` prevents LLVM from widening adjacent `u64`s
+    // into 16B `vmovups xmm` loads (which split 64B cache lines at `48 mod 64`)
+    // and eliminates duplicate loads / `ymm` stack spills in `create_placed_srv`.
+    unsafe {
+        [
+            rp.add(2).cast::<u64>().read_volatile(),
+            rp.add(4).cast::<u64>().read_volatile(),
+            rp.add(6).cast::<u64>().read_volatile(),
+            rp.add(8).cast::<u64>().read_volatile(),
+            rp.add(10).cast::<u64>().read_volatile(),
+            u64::from(rp.add(12).read_volatile()),
+        ]
+    }
+}
+
+#[cfg(target_endian = "little")]
+#[inline(always)]
+unsafe fn load_placed_res_lanes_aligned4(rp: *const u32) -> [u64; 6] {
+    // SAFETY: caller verified `rp` is 4-byte aligned and covers 14 `u32`s.
+    // Naturally 4-byte-aligned `read_volatile::<u32>` loads can never cross a
+    // 64B cache line or 4 KiB page and prevent LLVM from re-fusing to unaligned 8B/16B.
+    let pack = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+    unsafe {
+        [
+            pack(rp.add(2).read_volatile(), rp.add(3).read_volatile()),
+            pack(rp.add(4).read_volatile(), rp.add(5).read_volatile()),
+            pack(rp.add(6).read_volatile(), rp.add(7).read_volatile()),
+            pack(rp.add(8).read_volatile(), rp.add(9).read_volatile()),
+            pack(rp.add(10).read_volatile(), rp.add(11).read_volatile()),
+            u64::from(rp.add(12).read_volatile()),
+        ]
+    }
+}
+
+#[cfg(target_endian = "little")]
+#[inline(always)]
+unsafe fn load_placed_desc_lanes_aligned8(dp: *const u32) -> ([u64; 5], u64) {
+    // SAFETY: caller verified `dp` is 8-byte aligned and covers 16 `u32`s (`dp[1] == 1`).
+    unsafe {
+        let d = [
+            u64::from(dp.read_volatile()) | (1u64 << 32),
+            u64::from(dp.add(2).read_volatile()),
+            dp.add(4).cast::<u64>().read_volatile(),
+            dp.add(6).cast::<u64>().read_volatile(),
+            u64::from(dp.add(8).read_volatile()),
+        ];
+        let address = dp.add(10).cast::<u64>().read_volatile();
+        (d, address)
+    }
+}
+
+#[cfg(target_endian = "little")]
+#[inline(always)]
+unsafe fn load_placed_desc_lanes_aligned4(dp: *const u32) -> ([u64; 5], u64) {
+    // SAFETY: caller verified `dp` is 4-byte aligned and covers 16 `u32`s (`dp[1] == 1`).
+    let pack = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+    unsafe {
+        let d = [
+            pack(dp.read_volatile(), 1),
+            u64::from(dp.add(2).read_volatile()),
+            pack(dp.add(4).read_volatile(), dp.add(5).read_volatile()),
+            pack(dp.add(6).read_volatile(), dp.add(7).read_volatile()),
+            u64::from(dp.add(8).read_volatile()),
+        ];
+        let address = pack(dp.add(10).read_volatile(), dp.add(11).read_volatile());
+        (d, address)
+    }
+}
+
+#[cfg(target_endian = "little")]
+#[cold]
+#[inline(never)]
+unsafe fn load_placed_buffer_srv_lanes_unaligned(rp: *const u32, dp: *const u32) -> ([u64; 12], u64) {
+    #[cfg(feature = "diagnostics")]
+    DESC_ALIGN_COUNTS[ALIGN_SEEN_SRV_UNALIGN.trailing_zeros() as usize]
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    note_desc_align_seen_cold(ALIGN_SEEN_SRV_UNALIGN);
+    let pack = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+    // SAFETY: caller verified `rp` covers 14 `u32`s (`rp[0] == 1`) and `dp` covers 16 (`dp[1] == 1`).
+    unsafe {
+        let lanes = [
+            1u64,
+            pack(rp.add(2).read_unaligned(), rp.add(3).read_unaligned()),
+            pack(rp.add(4).read_unaligned(), rp.add(5).read_unaligned()),
+            pack(rp.add(6).read_unaligned(), rp.add(7).read_unaligned()),
+            pack(rp.add(8).read_unaligned(), rp.add(9).read_unaligned()),
+            pack(rp.add(10).read_unaligned(), rp.add(11).read_unaligned()),
+            u64::from(rp.add(12).read_unaligned()),
+            pack(dp.read_unaligned(), 1),
+            u64::from(dp.add(2).read_unaligned()),
+            pack(dp.add(4).read_unaligned(), dp.add(5).read_unaligned()),
+            pack(dp.add(6).read_unaligned(), dp.add(7).read_unaligned()),
+            u64::from(dp.add(8).read_unaligned()),
+        ];
+        let address = pack(dp.add(10).read_unaligned(), dp.add(11).read_unaligned());
+        (lanes, address)
+    }
+}
+
 /// Loads normalized placed buffer SRV words (`resource[0] == 1, desc[1] == 1`)
-/// directly into 12 `u64` register lanes + `address` using 8-byte/4-byte loads,
-/// avoiding 32B `vmovdqu` cache-line splits on 8B-aligned guest stack structs
-/// and mixed-width store-to-load forwarding stalls through `AlignedShapeWords`.
+/// directly into 12 `u64` register lanes + `address` using exact-width
+/// naturally aligned 8-byte/4-byte volatile loads, eliminating 64-byte
+/// cache-line-splitting loads (both `mod 8 == 4` `u64` splits and LLVM-widened
+/// `vmovups xmm` / duplicate `ymm` spills) on Zen 4.
 #[inline(always)]
 pub(super) unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> ([u64; 12], u64) {
     // SAFETY: caller verified `rp` points to 14 `u32`s (`rp[0] == 1`) and
     // `dp` points to 16 `u32`s (`dp[1] == 1`). Words `dp[12..16]` are unused.
-    // On x86-64, `read_unaligned` emits identical `mov` instructions as aligned
-    // reads when pointers are 8B-aligned, avoiding a branch mispredict and halved
-    // I-cache footprint when guest structs mix 4B and 8B alignment.
     unsafe {
         #[cfg(target_endian = "little")]
         {
-            let lanes = [
-                1u64,
-                rp.add(2).cast::<u64>().read_unaligned(),
-                rp.add(4).cast::<u64>().read_unaligned(),
-                rp.add(6).cast::<u64>().read_unaligned(),
-                rp.add(8).cast::<u64>().read_unaligned(),
-                rp.add(10).cast::<u64>().read_unaligned(),
-                u64::from(rp.add(12).read_unaligned()),
-                u64::from(dp.read_unaligned()) | (1u64 << 32),
-                u64::from(dp.add(2).read_unaligned()),
-                dp.add(4).cast::<u64>().read_unaligned(),
-                dp.add(6).cast::<u64>().read_unaligned(),
-                u64::from(dp.add(8).read_unaligned()),
-            ];
-            let address = dp.add(10).cast::<u64>().read_unaligned();
-            (lanes, address)
+            let align_bits = (rp as usize) | (dp as usize);
+            if align_bits & 7 == 0 {
+                note_desc_align_seen(ALIGN_SEEN_SRV_8);
+                let [r1, r2, r3, r4, r5, r6] = load_placed_res_lanes_aligned8(rp);
+                let ([d0, d1, d2, d3, d4], address) = load_placed_desc_lanes_aligned8(dp);
+                ([1u64, r1, r2, r3, r4, r5, r6, d0, d1, d2, d3, d4], address)
+            } else if align_bits & 3 == 0 {
+                note_desc_align_seen(ALIGN_SEEN_SRV_4);
+                let [r1, r2, r3, r4, r5, r6] = if (rp as usize) & 7 == 0 {
+                    load_placed_res_lanes_aligned8(rp)
+                } else {
+                    load_placed_res_lanes_aligned4(rp)
+                };
+                let ([d0, d1, d2, d3, d4], address) = if (dp as usize) & 7 == 0 {
+                    load_placed_desc_lanes_aligned8(dp)
+                } else {
+                    load_placed_desc_lanes_aligned4(dp)
+                };
+                ([1u64, r1, r2, r3, r4, r5, r6, d0, d1, d2, d3, d4], address)
+            } else {
+                load_placed_buffer_srv_lanes_unaligned(rp, dp)
+            }
         }
         #[cfg(not(target_endian = "little"))]
         {
@@ -5311,6 +5560,15 @@ pub(crate) extern "system" fn create_placed_srv(
             create_placed_srv_buffer_non_dim1(resource, desc, handle);
             return;
         }
+        // Resolve the shader-visible heap slot early and issue T0 prefetches for
+        // `made[index]`, `is_buffer`, and `is_registry_tex` before descriptor loading,
+        // shape lookup, and staging work to hide L1D miss latency in `try_fast_fed_buf_mirror`.
+        let resolved = shader_slot(handle);
+        if let Some((heap, index)) = resolved
+            && let Some(Some(host)) = heap.host.get()
+        {
+            host.prefetch_mirror_slot_for_buf(index);
+        }
         // SAFETY: `r0 == 1` and `dp[1] == 1`. Keep `lanes` strictly in SSA registers
         // (never pass `&lanes` to any `#[inline(never)]` callee) so LLVM avoids
         // spilling all 96 bytes onto the stack with cache-line-splitting `vmovdqu` loads.
@@ -5384,7 +5642,7 @@ pub(crate) extern "system" fn create_placed_srv(
                 generation,
             )
         };
-        if let Some((heap, index)) = shader_slot(handle) {
+        if let Some((heap, index)) = resolved {
             let slot = PlacedSrvShaderSlot {
                 rp,
                 dp,
@@ -6131,6 +6389,137 @@ mod null_view_tests {
         assert_eq!(hot_shape_lookup_u64s(bh, false, &lanes), Some(77));
         assert_eq!(hot_shape_lookup_u64s(bh, true, &lanes), None);
         assert_eq!(lanes_to_words24(&lanes), expected.0);
+    }
+
+    #[test]
+    fn load_placed_buffer_srv_lanes_matches_across_all_alignments() {
+        #[repr(align(64))]
+        struct Buf([u8; 256]);
+        let res_words: [u32; 14] = [
+            1,
+            0xAAAA_BBBB,
+            0,
+            u32::MAX,
+            0x8000_0000,
+            0x7FFF_FFFF,
+            0xDEAD_BEEF,
+            0xCAFE_BABE,
+            0xFFFF_FFFE,
+            1,
+            0x0123_4567,
+            0x89AB_CDEF,
+            0xF00D_FACE,
+            0x5555_5555,
+        ];
+        let desc_words: [u32; 16] = [
+            0x1357_9BDF,
+            1,
+            0x8000_0001,
+            0x9999_9999,
+            u32::MAX,
+            u32::MAX,
+            0,
+            0x8000_0000,
+            0xFFFF_FFFE,
+            0x7777_7777,
+            0xFEDC_BA98,
+            0x7654_3210,
+            0x1111_1111,
+            0x2222_2222,
+            0x3333_3333,
+            0x4444_4444,
+        ];
+        let pack = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+        let expected_lanes = [
+            1u64,
+            pack(res_words[2], res_words[3]),
+            pack(res_words[4], res_words[5]),
+            pack(res_words[6], res_words[7]),
+            pack(res_words[8], res_words[9]),
+            pack(res_words[10], res_words[11]),
+            u64::from(res_words[12]),
+            pack(desc_words[0], 1),
+            u64::from(desc_words[2]),
+            pack(desc_words[4], desc_words[5]),
+            pack(desc_words[6], desc_words[7]),
+            u64::from(desc_words[8]),
+        ];
+        let expected_addr = pack(desc_words[10], desc_words[11]);
+
+        let mut res_buf = Buf([0xCC; 256]);
+        let mut desc_buf = Buf([0xDD; 256]);
+        // Cover mod 16 = 0/4/8/12, explicit 64B cache-line-crossing offsets (52/56/60), and unaligned offsets.
+        let offsets = [0usize, 4, 8, 12, 52, 56, 60, 1, 3, 5, 7];
+        for &ro in &offsets {
+            for &doff in &offsets {
+                let rp = unsafe { res_buf.0.as_mut_ptr().add(ro) };
+                let dp = unsafe { desc_buf.0.as_mut_ptr().add(doff) };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        res_words.as_ptr().cast::<u8>(),
+                        rp,
+                        std::mem::size_of_val(&res_words),
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        desc_words.as_ptr().cast::<u8>(),
+                        dp,
+                        std::mem::size_of_val(&desc_words),
+                    );
+                    let (lanes, addr) = load_placed_buffer_srv_lanes(rp.cast::<u32>(), dp.cast::<u32>());
+                    assert_eq!(lanes, expected_lanes, "lanes mismatch ro={ro} doff={doff}");
+                    assert_eq!(addr, expected_addr, "addr mismatch ro={ro} doff={doff}");
+                }
+            }
+        }
+        #[cfg(target_endian = "little")]
+        {
+            let mask = DESC_ALIGN_SEEN.load(std::sync::atomic::Ordering::Relaxed);
+            let want = ALIGN_SEEN_SRV_8 | ALIGN_SEEN_SRV_4 | ALIGN_SEEN_SRV_UNALIGN;
+            assert_eq!(mask & want, want, "expected all SRV alignment paths seen, mask={mask:#x}");
+        }
+    }
+
+    #[test]
+    fn read_words_matches_across_all_alignments_and_sizes() {
+        #[repr(align(64))]
+        struct Buf([u8; 256]);
+        let words: [u32; 8] = [
+            0,
+            u32::MAX,
+            0x8000_0000,
+            0x7FFF_FFFF,
+            0xDEAD_BEEF,
+            0xCAFE_BABE,
+            0x0123_4567,
+            0xFFFF_FFFE,
+        ];
+        let mut buf = Buf([0xAA; 256]);
+        let offsets = [0usize, 4, 8, 12, 16, 52, 56, 60, 1, 3, 5];
+        for &off in &offsets {
+            let p = unsafe { buf.0.as_mut_ptr().add(off) };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    words.as_ptr().cast::<u8>(),
+                    p,
+                    std::mem::size_of_val(&words),
+                );
+            }
+            let h = p as u64;
+            assert_eq!(read_words::<1>(h), [words[0]], "N=1 off={off}");
+            assert_eq!(read_words::<3>(h), [words[0], words[1], words[2]], "N=3 off={off}");
+            assert_eq!(
+                read_words::<5>(h),
+                [words[0], words[1], words[2], words[3], words[4]],
+                "N=5 off={off}"
+            );
+            assert_eq!(read_words::<8>(h), words, "N=8 off={off}");
+        }
+        #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+        {
+            let mask = DESC_ALIGN_SEEN.load(std::sync::atomic::Ordering::Relaxed);
+            let want = ALIGN_SEEN_RW_16 | ALIGN_SEEN_RW_8 | ALIGN_SEEN_RW_4 | ALIGN_SEEN_RW_UNALIGN;
+            assert_eq!(mask & want, want, "expected all read_words alignment paths seen, mask={mask:#x}");
+        }
     }
 
     #[test]
