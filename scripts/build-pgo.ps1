@@ -12,10 +12,11 @@
     into `merged.profdata`. Optional `-ContextSensitive` (`-CsPgo`) adds Stage 1b LLVM CS-PGO instrumentation
     via `lld-link` `/lto-cs-profile-generate` -> train -> `llvm-profdata merge` -> `/lto-cs-profile-file:<cs-merged.profdata>`.
     Stage 2 compiles the final PGO + `x86-64-v3` release binary (default `lto="thin"`, `codegen-units=16`,
-    `-HotCallsiteThreshold 0` — proven V6 uProf `inst_access` winner), linking with rustup's `lld-link.exe`
-    (`/call-graph-profile-sort` + `/print-symbol-order:<PgoDir>\symbol-order.txt`) by default when available
-    (opt-out via `-UseMsvcLink` or `-UseLld:$false`; opt-in `-Stage2Lto fat`, `-Stage2Cgu <n>`, and
-    `-HotCallsiteThreshold <n>` for LTO/inliner A/B).
+    `-HotCallsiteThreshold 0` — proven V6/V7 uProf `inst_access` winner), linking with MSVC `link.exe` by
+    default (`V7-A1` uProf `inst_access` proved `lld-link /call-graph-profile-sort` regressed `IC_MISSES`
+    `43.40 -> 47.07 PTI` and `execute_indirect` OpCache miss `80.0% -> 90.0%`). Pass opt-in `-UseLld`
+    (with optional `-ContextSensitive`) for `lld-link` / CS-PGO experiments; opt-in `-Stage2Lto fat`,
+    `-Stage2Cgu <n>`, and `-HotCallsiteThreshold <n>` for LTO/inliner A/B.
 .EXAMPLE
     .\scripts\build-pgo.ps1
 .EXAMPLE
@@ -37,7 +38,7 @@ param(
     [int]$Stage2Cgu = 16,
     [ValidateRange(0, 100000)]
     [int]$HotCallsiteThreshold = 0,
-    [switch]$UseLld = $true,
+    [switch]$UseLld,
     [switch]$UseMsvcLink,
     [Alias('CsPgo')]
     [switch]$ContextSensitive,
