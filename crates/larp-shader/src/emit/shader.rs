@@ -1471,6 +1471,13 @@ impl Shader {
         Ok(self.serialize(ud_size, opt_summary))
     }
 
+    fn should_place_shared(&self) -> bool {
+        self.threads.is_some()
+            && self.mesh.is_none()
+            && super::lower::host_amd()
+            && super::bitcode::opt::place_values()
+    }
+
     fn prepare(&mut self) -> (u32, super::bitcode::opt::OptSummary) {
         self.prepare_with(super::early_depth_recover_enabled())
     }
@@ -1569,7 +1576,9 @@ impl Shader {
                     self.m.verify_after("pre_remat_simplify");
                 }
             }
-            opt_summary = self.m.optimise_with(passes, &ctx);
+            opt_summary = self
+                .m
+                .optimise_with_placement(passes, &ctx, self.should_place_shared());
             self.m.verify_after("optimise");
             let cleanup = passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD);
             if super::load_groups_enabled()
@@ -3062,6 +3071,43 @@ const JOIN_EDGE_PROGRAMS: &[u64] = &[
 #[cfg(test)]
 mod w12d_tests {
     use super::*;
+
+    #[test]
+    fn shared_values_only_for_radeon_compute() {
+        // Each child gets a fresh `LARP_PLACE_VALUES` switch cache.
+        const CHILD: &str = "TEST_PLACE_VALUES";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let mut compute = Shader::new(false);
+            compute.threads = Some([64, 1, 1]);
+            for amd in [false, true] {
+                let prev_amd = super::super::lower::TEST_HOST_AMD.replace(Some(amd));
+                assert_eq!(compute.should_place_shared(), amd && mode == "default");
+                assert!(!Shader::new(true).should_place_shared());
+                assert!(!Shader::new(false).should_place_shared());
+                super::super::lower::TEST_HOST_AMD.set(prev_amd);
+            }
+            return;
+        }
+        for mode in ["default", "disabled"] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "emit::shader::w12d_tests::shared_values_only_for_radeon_compute",
+            ])
+            .env(CHILD, mode)
+            .env_remove("LARP_PLACE_VALUES");
+            if mode == "disabled" {
+                cmd.env("LARP_PLACE_VALUES", "0");
+            }
+            let output = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
     #[test]
     fn force_nonuniform_keeps_nonuniform_flag_when_heap_first_lane_is_off() {
