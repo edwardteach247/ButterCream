@@ -4354,90 +4354,90 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
     if split_active {
         return fail();
     }
-    let Some(p) = crate::pipeline::resolve_ready(title_pso as crate::object::This) else {
-        return fail();
-    };
-    if !p.compute
-        || p.stages.len() != 1
-        || p.ser.is_some()
-        || p.group_base.is_some()
-        || p.window_visibility_barrier
-        || p.post_temporal_barrier
-        || p.rt_gather_primary_far
-        || p.rt_gather_irradiance_far
-        || crate::native::is_candidate_enabled(p)
-        || crate::gametaa::follows(p)
-        || crate::barriers::exposure_wait_active()
-        || crate::pipeline::spec::mode() != crate::pipeline::spec::Mode::Off
-    {
-        return fail();
-    }
+    let _ = title_pso; // RAGE grcPipelineState* wrapper; resolve real host PSO from `State` bound by the anchor dispatch.
     let ridx_u8 = title_ridx as u8;
-    let stage = &p.stages[0];
-    if stage
-        .plan
-        .structure_user
-        .iter()
-        .any(|opt| opt.is_some_and(|(s, _)| s == ridx_u8))
-        || stage
-            .plan
-            .tables
-            .iter()
-            .any(|tb| tb.indexed.iter().any(|ix| ix.constant_slot == ridx_u8))
-    {
-        return fail();
-    }
-    let Some((host_param, host_dwords)) = stage.user_data else {
-        return fail();
-    };
-    let Ok(host_param_u8) = u8::try_from(host_param) else {
-        return fail();
-    };
-    let Some(plan) = plan_rt_build_const_layout(
-        &stage.translated().host.user_data,
-        ridx_u8,
-        num_consts,
-        host_dwords,
-    ) else {
-        return fail();
-    };
     // SAFETY: caller supplies `count` initialized `RtBuildDispatchItem` records.
     let slice = unsafe { std::slice::from_raw_parts(items, count) };
     let tiny_sim = crate::draw::infinite_gpu_sim() == crate::draw::InfiniteGpuSim::Tiny;
 
-    thread_local! {
-        static SCRATCH: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let packed = SCRATCH.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        pack_rt_build_indirect_words(&plan, slice, tiny_sim, &mut buf).ok()?;
-        mdei_alloc_upload_offset(&buf, 4)
-    });
-    let Some((upload_buf, upload_off)) = packed else {
-        return fail();
-    };
-    let sig_raw = match plan {
-        RtBuildConstPlan::PureDispatch => {
-            let Some(sig) = expanded_mesh_dispatch_signature() else {
-                return fail();
-            };
-            sig.as_raw()
-        }
-        RtBuildConstPlan::SingleConstSlice { dest_off, len, .. } => {
-            let key = rt_build_mdei_key(p.root.as_raw() as usize, host_param_u8, dest_off, len);
-            let Some(raw) = mdei_command_signature_raw(key, &p.root) else {
-                return fail();
-            };
-            raw
-        }
-    };
-    // SAFETY: immortal TLS/global cached command signature.
-    let Some(sig) = (unsafe { ID3D12CommandSignature::from_raw_borrowed(&sig_raw) }) else {
-        return fail();
-    };
-
     let mut emitted = false;
     crate::list::with_state(cmd_list.cast::<crate::object::Object>(), |list, state| {
+        let Some(p) = state.resolve_pipeline() else {
+            return;
+        };
+        if !p.compute
+            || p.stages.len() != 1
+            || p.ser.is_some()
+            || p.group_base.is_some()
+            || p.window_visibility_barrier
+            || p.post_temporal_barrier
+            || p.rt_gather_primary_far
+            || p.rt_gather_irradiance_far
+            || crate::native::is_candidate_enabled(p)
+            || crate::gametaa::follows(p)
+            || crate::barriers::exposure_wait_active()
+            || crate::pipeline::spec::mode() != crate::pipeline::spec::Mode::Off
+        {
+            return;
+        }
+        let stage = &p.stages[0];
+        if stage
+            .plan
+            .structure_user
+            .iter()
+            .any(|opt| opt.is_some_and(|(s, _)| s == ridx_u8))
+            || stage
+                .plan
+                .tables
+                .iter()
+                .any(|tb| tb.indexed.iter().any(|ix| ix.constant_slot == ridx_u8))
+        {
+            return;
+        }
+        let Some((host_param, host_dwords)) = stage.user_data else {
+            return;
+        };
+        let Ok(host_param_u8) = u8::try_from(host_param) else {
+            return;
+        };
+        let Some(plan) = plan_rt_build_const_layout(
+            &stage.translated().host.user_data,
+            ridx_u8,
+            num_consts,
+            host_dwords,
+        ) else {
+            return;
+        };
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let packed = SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            pack_rt_build_indirect_words(&plan, slice, tiny_sim, &mut buf).ok()?;
+            mdei_alloc_upload_offset(&buf, 4)
+        });
+        let Some((upload_buf, upload_off)) = packed else {
+            return;
+        };
+        let sig_raw = match plan {
+            RtBuildConstPlan::PureDispatch => {
+                let Some(sig) = expanded_mesh_dispatch_signature() else {
+                    return;
+                };
+                sig.as_raw()
+            }
+            RtBuildConstPlan::SingleConstSlice { dest_off, len, .. } => {
+                let key = rt_build_mdei_key(p.root.as_raw() as usize, host_param_u8, dest_off, len);
+                let Some(raw) = mdei_command_signature_raw(key, &p.root) else {
+                    return;
+                };
+                raw
+            }
+        };
+        // SAFETY: immortal TLS/global cached command signature.
+        let Some(sig) = (unsafe { ID3D12CommandSignature::from_raw_borrowed(&sig_raw) }) else {
+            return;
+        };
         if !state.bind(list, p, true) {
             return;
         }

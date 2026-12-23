@@ -10317,7 +10317,7 @@ impl State {
     }
 
     #[inline(always)]
-    fn resolve_pipeline(&mut self) -> Option<&'static HostPipeline> {
+    pub(crate) fn resolve_pipeline(&mut self) -> Option<&'static HostPipeline> {
         let p = self.pipeline;
         if p == 0 {
             return None;
