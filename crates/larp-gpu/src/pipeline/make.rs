@@ -216,6 +216,20 @@ fn initial_active_workers(max_workers: usize, headroom: Option<(u64, u64)>, offl
     by_phys.min(by_commit).clamp(2, max_w)
 }
 
+fn initial_active_workers_for(
+    max_workers: usize,
+    headroom: Option<(u64, u64)>,
+    offline: bool,
+    legacy_compact: bool,
+) -> usize {
+    let base = initial_active_workers(max_workers, headroom, offline);
+    if legacy_compact && !offline {
+        base.min(LEGACY_COLD_CAP)
+    } else {
+        base
+    }
+}
+
 /// The system's commit left (`ullAvailPageFile` plus remaining page-file growth
 /// capped by each drive's own free space).
 pub(super) fn commit_left() -> Option<u64> {
@@ -4506,6 +4520,41 @@ fn slash_dynamic_worker_limit() {
     *guard = Some(Instant::now());
 }
 
+fn aimd_cold_cap(max_workers: usize, offline: bool, legacy_compact: bool) -> usize {
+    let max_w = max_workers.max(2);
+    if legacy_compact && !offline {
+        max_w.min(LEGACY_COLD_CAP)
+    } else {
+        max_w
+    }
+}
+
+/// Computes the next `DYNAMIC_WORKER_LIMIT` from live memory headroom and
+/// warm-boost policy. On `legacy_compact` GPUs, the non-boosted/cold AIMD
+/// ceiling is locked to [`LEGACY_COLD_CAP`] (`3`), and warm boost only activates
+/// once at least one cached blob has hydrated (`loaded_blobs > 0`) and while
+/// `uncached_made <= BOOST_MAX_UNCACHED`.
+#[allow(clippy::too_many_arguments)]
+fn dynamic_worker_limit_step(
+    cur: usize,
+    max_workers: usize,
+    commit: u64,
+    phys: u64,
+    offline: bool,
+    legacy_compact: bool,
+    legacy_warm_boost: bool,
+    loaded_blobs: u64,
+    boost: impl FnOnce(usize, usize) -> usize,
+) -> usize {
+    let max_w = max_workers.max(2);
+    let aimd_max = aimd_cold_cap(max_w, offline, legacy_compact);
+    let aimd = aimd_next_worker_limit(cur, aimd_max, commit, phys, offline);
+    if offline || (legacy_compact && (!legacy_warm_boost || loaded_blobs == 0)) {
+        return aimd;
+    }
+    boost(aimd, max_w)
+}
+
 /// Refreshes [`DYNAMIC_WORKER_LIMIT`] at most once every 250 ms from live OS
 /// memory headroom and returns the current allowed active worker count.
 fn tune_dynamic_worker_limit(total_workers: usize) -> usize {
@@ -4520,23 +4569,37 @@ fn tune_dynamic_worker_limit(total_workers: usize) -> usize {
         return cur;
     }
     let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
+    let legacy_compact = legacy_compact_compile_cap();
+    let legacy_warm_boost = legacy_warm_boost_enabled();
     let next = match memory_headroom() {
         Some((commit, phys)) => {
-            let aimd = aimd_next_worker_limit(cur, max_w, commit, phys, offline);
-            let next = if offline {
-                aimd
-            } else {
-                warm::boost_target(
-                    aimd,
-                    max_w,
-                    HOLD.load(Ordering::Relaxed),
-                    explicit_workers_set(),
-                    !amd_host() && !crate::vendor::is_intel_native(),
-                    super::blobs::MADE.load(Ordering::Relaxed),
-                    Some((commit, phys)),
-                    crate::cardmem::room().1,
-                )
-            };
+            let vram_budget = crate::cardmem::cached_figures()
+                .map(|f| f.budget)
+                .filter(|&b| b > 0)
+                .or_else(|| crate::host::host().map(|h| h.adapter_memory()).filter(|&b| b > 0));
+            let next = dynamic_worker_limit_step(
+                cur,
+                max_w,
+                commit,
+                phys,
+                offline,
+                legacy_compact,
+                legacy_warm_boost,
+                super::blobs::LOADED.load(Ordering::Relaxed),
+                |aimd, max_w| {
+                    warm::boost_target(
+                        aimd,
+                        max_w,
+                        HOLD.load(Ordering::Relaxed),
+                        explicit_workers_set(),
+                        !amd_host() && !crate::vendor::is_intel_native(),
+                        super::blobs::MADE.load(Ordering::Relaxed),
+                        Some((commit, phys)),
+                        crate::cardmem::room().1,
+                        vram_budget,
+                    )
+                },
+            );
             if next != cur {
                 DYNAMIC_WORKER_LIMIT.store(next, Ordering::Release);
                 tracing::debug!(
@@ -4546,6 +4609,8 @@ fn tune_dynamic_worker_limit(total_workers: usize) -> usize {
                     avail_phys_mb = phys >> 20,
                     avail_commit_mb = commit >> 20,
                     offline,
+                    legacy_compact,
+                    legacy_warm_boost,
                     "pipeline workers: dynamically scaled active concurrency from live RAM/commit headroom"
                 );
             }
@@ -6629,6 +6694,14 @@ fn is_windows_amd_rdna4() -> bool {
 /// honors `LARP_THREADS_AUTO=0` and trims compact homogeneous `<=16T` CPUs to
 /// `(logical / 2).clamp(2, 8)`), capped by RAM and native AMD stability limits
 /// (`WIN_AMD_RDNA4_BUSY_CAP` on native Windows RDNA 4, `6` on other AMD).
+const LEGACY_COLD_CAP: usize = 3;
+const LEGACY_WARM_MAX_WORKERS: usize = 16;
+
+fn legacy_warm_boost_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LEGACY_WARM_BOOST").is_none_or(|v| v != "0"))
+}
+
 fn legacy_compact_compile_cap() -> bool {
     crate::legacy::compat().mesh_emul
         && (nv_shader_heap_mb().is_some_and(|mb| mb <= NV_SHADER_HEAP_COMPACT_MAX_MB)
@@ -6644,7 +6717,7 @@ fn default_worker_count_for(
     legacy_compact: bool,
 ) -> usize {
     let base = default_worker_count(pool_threads, logical, ram_cap, windows_amd_rdna4, vendor);
-    if legacy_compact { base.min(3) } else { base }
+    if legacy_compact { base.min(LEGACY_COLD_CAP) } else { base }
 }
 
 fn default_worker_count(
@@ -6716,7 +6789,8 @@ fn worker_count() -> usize {
 ///   logical CPUs while [`DYNAMIC_WORKER_LIMIT`] continuously tunes active threads
 ///   every 250 ms from live free RAM + commit headroom.
 /// - Native Windows AMD keeps conservative driver compiler caps (`amdxc64` stability).
-fn startup_worker_count(
+#[allow(clippy::too_many_arguments)]
+fn startup_worker_count_for(
     logical: usize,
     ram_mib: Option<u64>,
     in_play: usize,
@@ -6724,6 +6798,8 @@ fn startup_worker_count(
     is_win_rdna4: bool,
     vendor: Option<u32>,
     offline: bool,
+    legacy_compact: bool,
+    legacy_warm_boost: bool,
 ) -> usize {
     if explicit_workers {
         return in_play.clamp(1, 64);
@@ -6734,11 +6810,37 @@ fn startup_worker_count(
     if vendor == Some(0x1002) {
         return (logical / 2).clamp(2, 6).max(in_play);
     }
-    if !explicit_workers && legacy_compact_compile_cap() {
-        return in_play.clamp(1, 4);
+    if legacy_compact {
+        if offline || !legacy_warm_boost {
+            return in_play.clamp(1, 4);
+        }
+        let ram_ceiling = ram_burst_ceiling(ram_mib, offline);
+        return logical.min(ram_ceiling).clamp(2, LEGACY_WARM_MAX_WORKERS).max(in_play);
     }
     let ram_ceiling = ram_burst_ceiling(ram_mib, offline);
     logical.min(ram_ceiling).clamp(2, 64).max(in_play)
+}
+
+fn startup_worker_count(
+    logical: usize,
+    ram_mib: Option<u64>,
+    in_play: usize,
+    explicit_workers: bool,
+    is_win_rdna4: bool,
+    vendor: Option<u32>,
+    offline: bool,
+) -> usize {
+    startup_worker_count_for(
+        logical,
+        ram_mib,
+        in_play,
+        explicit_workers,
+        is_win_rdna4,
+        vendor,
+        offline,
+        legacy_compact_compile_cap(),
+        legacy_warm_boost_enabled(),
+    )
 }
 
 /// The pipeline workers' stack size (`8 MiB` default on native Windows per
@@ -6926,12 +7028,14 @@ fn workers() -> bool {
             );
         }
         IN_PLAY_WORKERS.store(in_play, Ordering::Relaxed);
+        let legacy_compact = legacy_compact_compile_cap();
+        let legacy_warm_boost = legacy_warm_boost_enabled();
         let initial_active = if explicit_workers || cautious {
             startup
         } else if offline && vendor != Some(0x1002) {
             warm::precompile_worker_cap(startup, ram_mib, memory_headroom(), true)
         } else {
-            initial_active_workers(startup, memory_headroom(), offline)
+            initial_active_workers_for(startup, memory_headroom(), offline, legacy_compact)
         };
         DYNAMIC_WORKER_LIMIT.store(initial_active, Ordering::Release);
         let driver_cap = is_windows_amd_non_rdna4()
@@ -6947,6 +7051,8 @@ fn workers() -> bool {
             logical,
             ram_gib = ram_mib.map(|m| m >> 10),
             offline,
+            legacy_compact,
+            legacy_warm_boost,
             urgent_lanes,
             urgent_req_lanes,
             "host pipeline workers: adaptive RAM+core pool sized (dynamic AIMD boot/headless/menu burst, LOWEST play + P-core ABOVE_NORMAL urgent lanes)"
@@ -8923,6 +9029,74 @@ mod tests {
         // Offline precompile uses leaner reserves (no game loaded).
         assert_eq!(aimd_next_worker_limit(16, 24, 3600 * MIB, 2400 * MIB, true), 18);
         assert_eq!(aimd_next_worker_limit(16, 24, 1000 * MIB, 600 * MIB, true), 8);
+    }
+
+    #[test]
+    fn legacy_compact_warm_boost_scales_cached_loads_and_caps_cold_compiles() {
+        const GIB_IN_MIB: u64 = 1024;
+        const MIB: u64 = 1 << 20;
+        let ok_ram = (16_384 * MIB, 12_288 * MIB);
+
+        // GTX 1080 (8C/16T, 32 GB RAM): in_play=3, warm startup spawns 16, cold/disabled stays <= 3.
+        assert_eq!(
+            startup_worker_count_for(16, Some(32 * GIB_IN_MIB), 3, false, false, Some(0x10DE), false, true, true),
+            16
+        );
+        assert_eq!(
+            startup_worker_count_for(16, Some(32 * GIB_IN_MIB), 3, false, false, Some(0x10DE), false, true, false),
+            3
+        );
+        assert_eq!(
+            startup_worker_count_for(16, Some(32 * GIB_IN_MIB), 3, false, false, Some(0x10DE), true, true, true),
+            3
+        );
+        // GTX 970M (4C/8T, 24 GB RAM): in_play=3, warm startup spawns 8, cold/disabled stays <= 3.
+        assert_eq!(
+            startup_worker_count_for(8, Some(24 * GIB_IN_MIB), 3, false, false, Some(0x10DE), false, true, true),
+            8
+        );
+        assert_eq!(
+            startup_worker_count_for(8, Some(24 * GIB_IN_MIB), 3, false, false, Some(0x10DE), false, true, false),
+            3
+        );
+
+        // Initial active workers start capped at LEGACY_COLD_CAP (3) even when startup pool is 16/8.
+        assert_eq!(initial_active_workers_for(16, Some(ok_ram), false, true), 3);
+        assert_eq!(initial_active_workers_for(8, Some(ok_ram), false, true), 3);
+        assert_eq!(initial_active_workers_for(16, Some(ok_ram), false, false), 16);
+
+        // Cold start (loaded_blobs == 0) keeps worker limit at 3.
+        assert_eq!(
+            dynamic_worker_limit_step(3, 16, ok_ram.0, ok_ram.1, false, true, true, 0, |aimd, max_w| {
+                warm::eval_boost(aimd, max_w, true, false, false, true, false, true, 0, Some(ok_ram), Some(4096 * MIB), Some(7162 * MIB)).target
+            }),
+            3
+        );
+        // Warm hydrated startup (loaded_blobs > 0, uncached_made <= 8) boosts straight to 16 (1080) and 8 (970M).
+        let warm_1080 = dynamic_worker_limit_step(3, 16, ok_ram.0, ok_ram.1, false, true, true, 1, |aimd, max_w| {
+            let d = warm::eval_boost(aimd, max_w, true, false, false, true, false, true, 8, Some(ok_ram), Some(4096 * MIB), Some(7162 * MIB));
+            assert!(d.start && !d.retire);
+            d.target
+        });
+        assert_eq!(warm_1080, 16);
+        let warm_970m = dynamic_worker_limit_step(3, 8, ok_ram.0, ok_ram.1, false, true, true, 4, |aimd, max_w| {
+            let d = warm::eval_boost(aimd, max_w, true, true, false, true, false, true, 0, Some(ok_ram), Some(900 * MIB), Some(2564 * MIB));
+            assert!(!d.retire);
+            d.target
+        });
+        assert_eq!(warm_970m, 8);
+        // Cold compile transition (uncached_made > 8) retires boost and drops straight back to LEGACY_COLD_CAP (3).
+        let retired_1080 = dynamic_worker_limit_step(16, 16, ok_ram.0, ok_ram.1, false, true, true, 4, |aimd, max_w| {
+            let d = warm::eval_boost(aimd, max_w, true, true, false, true, false, true, 9, Some(ok_ram), Some(4096 * MIB), Some(7162 * MIB));
+            assert!(d.retire);
+            d.target
+        });
+        assert_eq!(retired_1080, 3);
+        // Kill-switch LARP_LEGACY_WARM_BOOST=0 never boosts past 3.
+        assert_eq!(
+            dynamic_worker_limit_step(3, 16, ok_ram.0, ok_ram.1, false, true, false, 100, |_, max_w| max_w),
+            3
+        );
     }
 
     #[test]
