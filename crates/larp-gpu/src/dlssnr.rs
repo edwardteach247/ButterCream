@@ -1335,20 +1335,27 @@ fn trip_oom(stage: &str) {
     }
 }
 
-struct OwnedNgxHandle(*mut c_void);
+struct OwnedNgxHandle {
+    handle: *mut c_void,
+    release: Option<crate::dlss::ReleaseFeature>,
+}
 
 // SAFETY: NGX feature handle is released under `crate::dlss::lock()`.
 unsafe impl Send for OwnedNgxHandle {}
 
 impl Drop for OwnedNgxHandle {
     fn drop(&mut self) {
-        if !self.0.is_null()
-            && let Some(ngx) = crate::dlss::ngx()
-        {
+        if self.handle.is_null() {
+            return;
+        }
+        let release = self
+            .release
+            .or_else(|| crate::dlss::ngx().map(|ngx| ngx.release));
+        if let Some(release) = release {
             let _guard = crate::dlss::lock();
-            // SAFETY: live handle produced by `ngx.create`.
+            // SAFETY: live handle produced by the paired route's `create` export.
             unsafe {
-                let _ = (ngx.release)(self.0);
+                let _ = release(self.handle);
             }
         }
     }
@@ -1720,9 +1727,9 @@ pub(crate) fn record_world_plane0_with_guides(
         map.set_resource(params::DEPTH, guides.depth.map_or(std::ptr::null_mut(), Interface::as_raw));
         map.set_resource(params::MOTION_VECTORS, guides.motion_vectors.map_or(std::ptr::null_mut(), Interface::as_raw));
 
-        let (create_fn, eval_fn) = match state.route.as_ref() {
-            Some(DispatchRoute::SignedNgx) => (ngx.create, ngx.evaluate),
-            Some(DispatchRoute::SignedDirect(direct)) => (direct.create, direct.evaluate),
+        let (create_fn, eval_fn, release_fn) = match state.route.as_ref() {
+            Some(DispatchRoute::SignedNgx) => (ngx.create, ngx.evaluate, ngx.release),
+            Some(DispatchRoute::SignedDirect(direct)) => (direct.create, direct.evaluate, direct.release),
             None => {
                 unsafe {
                     let _ = (ngx.destroy)(params_ptr);
@@ -1738,7 +1745,10 @@ pub(crate) fn record_world_plane0_with_guides(
             let create_rc = unsafe { (create_fn)(list.as_raw(), NGX_FEAT_DLSS_NR, params_ptr, &mut handle) };
             match state.oom.classify(create_rc) {
                 EvalOutcome::Applied if !handle.is_null() => {
-                    state.handle = Some(OwnedNgxHandle(handle));
+                    state.handle = Some(OwnedNgxHandle {
+                        handle,
+                        release: Some(release_fn),
+                    });
                 }
                 EvalOutcome::DisabledOom => {
                     unsafe {
@@ -1767,7 +1777,7 @@ pub(crate) fn record_world_plane0_with_guides(
             }
         }
 
-        let Some(handle) = state.handle.as_ref().map(|h| h.0) else {
+        let Some(handle) = state.handle.as_ref().map(|h| h.handle) else {
             unsafe {
                 let _ = (ngx.destroy)(params_ptr);
             }

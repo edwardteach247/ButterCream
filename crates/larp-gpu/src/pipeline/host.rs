@@ -1848,6 +1848,8 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Record-time raw reflection sibling PSOs for Beer RR's five programs (`crate::rrraw`).
+    pub(crate) raw: Option<Box<crate::rrraw::sibling::RawSibling>>,
     /// Compute shader specialization variants (`LARP_SHADER_SPECIALIZE`).
     pub(crate) spec: Arc<super::spec::Spec>,
 }
@@ -1951,6 +1953,42 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    /// The pipeline a compute dispatch under `token` runs: the raw form while the frame is raw.
+    #[inline]
+    pub(crate) fn bound_pso(&self, token: crate::rrraw::state::Token) -> &ID3D12PipelineState {
+        self.raw.as_ref().and_then(|raw| raw.bound(token)).unwrap_or(&self.pso)
+    }
+
+    pub(crate) fn raw_program(&self) -> Option<u64> {
+        self.raw_programs().next()
+    }
+
+    pub(crate) fn raw_programs(&self) -> impl Iterator<Item = u64> + Clone + '_ {
+        self.stages.iter().filter_map(crate::rrraw::sibling::program_of)
+    }
+
+    pub(crate) fn raw_executed(
+        &self,
+        list: &crate::host::HostList,
+        program: u64,
+        token: crate::rrraw::state::Token,
+        boot: Option<crate::rrraw::state::BootFrame>,
+        pso: usize,
+    ) {
+        use crate::rrraw::state::{BootNote, Taint, boot_note, note_bound, taint};
+        let sibling = self
+            .raw
+            .as_ref()
+            .and_then(|raw| raw.bound(token))
+            .is_some_and(|raw| windows::core::Interface::as_raw(raw) as usize == pso);
+        match boot {
+            Some(frame) => boot_note(list, frame, BootNote::Dispatch { program, sibling }),
+            None if sibling => note_bound(program, token),
+            None if token.raw => taint(Taint::Refused(crate::rrraw::SIBLING_ABSENT)),
+            None => {}
+        }
+    }
+
     /// Looks up the precomputed union of `named_bits` across stages sharing
     /// root table `slot`, if at least two stages of this pipeline read `slot`.
     #[inline]
@@ -2873,6 +2911,16 @@ impl HostPipeline {
             } else {
                 None
             };
+            let raw = match &stages[..] {
+                [stage]
+                    if crate::rrraw::state::preparing()
+                        && crate::rrraw::sibling::program_of(stage).is_some_and(larp_shader::emit::rr_raw) =>
+                {
+                    let bytes = stage.shader.container();
+                    crate::rrraw::sibling::RawSibling::of(stage, &root, &bytes)
+                }
+                _ => None,
+            };
             return Some(HostPipeline {
                 depth_bias: None,
                 _shared_shadow: None,
@@ -2911,6 +2959,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                raw,
                 spec: Arc::default(),
             });
         }
@@ -3852,6 +3901,7 @@ impl HostPipeline {
                     sample_mask: g.sample_mask,
                     quad_stage: quad_stage.is_some(),
                     card_name: std::sync::OnceLock::new(),
+                    raw: None,
                     spec: Arc::default(),
                 });
             }
@@ -4024,6 +4074,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                raw: None,
                 spec: Arc::default(),
             });
         }
@@ -4266,6 +4317,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            raw: None,
             spec: Arc::default(),
             #[cfg(feature = "diagnostics")]
             state: {

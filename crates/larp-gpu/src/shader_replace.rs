@@ -942,9 +942,29 @@ fn select_variant(hash: ReplacementHash, file: &File) -> Option<&File> {
     select_variant_for(hash, file, rt_active)
 }
 
+/// `CS_GenerateMaterialMasks`, one of the five programs with a raw form (`crate::rrraw`).
+const RAW_MATERIAL: ReplacementKey = (ReplacementHash(0xf0c9_1b4d_2578_f5bf), "compute");
+
+/// True when `(hash, stage)` is `CS_GenerateMaterialMasks` and raw reflections
+/// (`LARP_RR_RAW`) are requested, so the translated `rr_raw` sibling runs instead.
+#[inline]
+fn skip_raw_material(hash: ReplacementHash, stage: &str) -> bool {
+    (hash, stage) == RAW_MATERIAL && crate::rrraw::requested()
+}
+
+#[inline]
+fn skip_raw_material_str(hash: &str, stage: &str) -> bool {
+    stage == RAW_MATERIAL.1
+        && hash.eq_ignore_ascii_case("f0c91b4d2578f5bf")
+        && crate::rrraw::requested()
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: ReplacementHash, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
+    if skip_raw_material(hash, stage) {
+        return None;
+    }
     if is_packaged_road(hash, stage)
         && !road_supported(
             larp_shader::emit::view_heap_limit(),
@@ -970,6 +990,7 @@ pub(crate) fn binds_space0_sampler(hash: &str, stage: &str) -> bool {
         || skip_audited_w10b1(hash, stage)
         || skip_bvh_lift_pilot(hash, stage)
         || skip_quad_fallback(hash, stage)
+        || skip_raw_material_str(hash, stage)
         || amd_excluded_unless_rt_off_miss(hash, stage)
     {
         return false;
@@ -1110,6 +1131,7 @@ pub(crate) fn entry_identity(hash: &str, stage: &str) -> [u8; 32] {
         || skip_audited_w10b1(hash, stage)
         || skip_bvh_lift_pilot(hash, stage)
         || skip_quad_fallback(hash, stage)
+        || skip_raw_material_str(hash, stage)
         || amd_excluded_unless_rt_off_miss(hash, stage)
     {
         return *blake3::hash(b"entry-replace:none").as_bytes();
@@ -5453,5 +5475,35 @@ mod tests {
         };
         let n = case.parse::<usize>().unwrap();
         assert_eq!(upscaler_bias_is_whole(), cases[n].2);
+    }
+
+    #[test]
+    fn raw_material_skip_follows_rrraw_requested() {
+        const CHILD: &str = "LARP_TEST_RAW_MATERIAL_SKIP";
+        let Ok(case) = std::env::var(CHILD) else {
+            for case in ["0", "1"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, case)
+                    .env("LARP_RR_RAW", case)
+                    .env("LARP_RR", "1")
+                    .env_remove("LARP_UPSCALER")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "case {case}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let expect_skip = case == "1";
+        assert_eq!(crate::rrraw::requested(), expect_skip);
+        assert_eq!(skip_raw_material(RAW_MATERIAL.0, RAW_MATERIAL.1), expect_skip);
+        assert_eq!(skip_raw_material_str("f0c91b4d2578f5bf", "compute"), expect_skip);
+        assert!(!skip_raw_material_str("f0c91b4d2578f5bf", "pixel"));
+        assert!(!skip_raw_material_str("0000000000000042", "compute"));
     }
 }
