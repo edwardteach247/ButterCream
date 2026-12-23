@@ -539,8 +539,38 @@ fn gi_ultra_probes_enabled() -> bool {
     *ON.get_or_init(|| super::lower::parse_switch_default_on("LARP_GI_ULTRA_PROBES_16X16"))
 }
 
+// Ported from @challi1337's #3916, adapted from fablinoo/kelvaroq (GPL-3.0-or-later).
+// Lighting tiles are 16 pixels wide. An eight-bit column wraps at pixel 4096,
+// leaving the right edge unlit at 5120x2160. Both the native programs and
+// the replacements share the same buffer, so the nine-bit format must apply
+// unconditionally on every host. See crate::wide_tiles for the layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TileRole {
+    Writer,
+    Reader,
+}
+
+pub(crate) struct WideTile {
+    /// Used by the table audit. Translation applies both roles together.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub role: TileRole,
+    pub code: Code,
+}
+
+const WIDE_TILES: &[WideTile] = include!("by_hash/wide_tiles.rs");
+
+fn wide_tile_rules(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    WIDE_TILES
+        .iter()
+        .map(|t| &t.code)
+        .filter(move |r| r.len == len && r.fnv == fnv)
+}
+
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+    code_rules_for(code.len(), code_key(code))
+}
+
+fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     let amd: &[Code] = if super::host_amd() { CODE_AMD } else { &[] };
     let opt_in: &[Code] = if no_vignette() { NO_VIGNETTE } else { &[] };
     let fog: &[Code] = if fog_tile_bounds() { FOG_TILE_BOUNDS } else { &[] };
@@ -558,6 +588,7 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
         .chain(probes)
         .chain(amd)
         .chain(opt_in)
+        .chain(wide_tile_rules(len, fnv))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| ultra_gi || !is_ultra_gi_cache_widening(r))
         .filter(move |r| r.len == len && r.fnv == fnv)
@@ -694,7 +725,6 @@ pub(crate) fn replace_code(code: &mut Vec<u8>) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
     }
-    let _ = super::tiles::patch_gfx10(code);
 }
 
 fn program_changes(code: &[u8]) -> &'static [Change] {
@@ -1042,26 +1072,15 @@ fn local_wave_body() -> bool {
     })
 }
 
-/// Program-specific `ActivateRays` hash (`76-kestrel-next` `1ac5261`, `W14D-5`).
-pub(super) const ACTIVATE_RAYS_HASH: u64 = 0x39f0_e9ae_b156_a61c;
 /// AMD RDNA 2 pixel shader whose `waveReadLaneFirst` / non-uniform heap index must be kept
 /// (`80-vcrr` `11eeb7b`, `W14D-8`; already listed in `lower::RDNA2_HEAP_NONUNIFORM`).
 pub(super) const RDNA2_KEEP_RLF_HASH: u64 = 0x3e28_ebd6_128b_d351;
-
-static DRIVE_RAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-/// Sets host-device opt-in for `ActivateRays` scoped placement (`76-kestrel-next` `1ac5261`).
-#[allow(dead_code)]
-pub fn set_host_drive_rays(enabled: bool) {
-    let _ = DRIVE_RAYS.set(enabled);
-}
 
 #[cfg(test)]
 thread_local! {
     pub(super) static TEST_LAMP_PROFILES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_LOCAL_VISIBILITY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_DIFFUSE_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    pub(super) static TEST_DRIVE_RAYS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 fn lamp_profiles_enabled() -> bool {
@@ -1089,23 +1108,6 @@ fn diffuse_guard_enabled() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| super::lower::parse_switch_default_on("LARP_DIFFUSE_GUARD"))
-}
-
-pub(super) fn drive_rays_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_DRIVE_RAYS.get() {
-        return on;
-    }
-    if let Some(&on) = DRIVE_RAYS.get() {
-        return on;
-    }
-    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENV.get_or_init(|| super::lower::parse_switch_on("LARP_DRIVE_RAYS"))
-}
-
-/// True only for `ActivateRays` (`0x39f0_e9ae_b156_a61c`) when host opt-in is enabled (`W14D-5`).
-pub(super) fn drive_rays(h: u64) -> bool {
-    h == ACTIVATE_RAYS_HASH && drive_rays_enabled()
 }
 
 /// True for AMD RDNA 2 pixel shader `0x3e28_ebd6_128b_d351` that must preserve
@@ -1212,8 +1214,6 @@ pub(super) struct Lowering {
     pub local_visibility: Option<usize>,
     /// Single-program diffuse-history dip guard splice (`0x34fb_51b8_a031_2e82`, `W14D-6`).
     pub splice: Option<&'static Splice>,
-    /// Scoped `ActivateRays` placement tag (`0x39f0_e9ae_b156_a61c`, `W14D-5`).
-    pub drive_rays: bool,
     /// Fast-math denylist flag (`89-larp-antigravity` `75e1bf5`, `W14D-10`).
     pub fast_math_denied: bool,
 }
@@ -1276,7 +1276,6 @@ fn lowering_for(h: u64, raw: &[u8]) -> Lowering {
             .flatten(),
         splice: (diffuse_guard_enabled() && h == super::diffuse_guard::DIFFUSE_GUARD.hash)
             .then_some(&super::diffuse_guard::DIFFUSE_GUARD),
-        drive_rays: drive_rays(h),
         fast_math_denied: fast_math_denied(h),
     }
 }
@@ -1303,7 +1302,6 @@ thread_local! {
             lamp_profile: None,
             local_visibility: None,
             splice: None,
-            drive_rays: false,
             fast_math_denied: false,
         }) };
 }
@@ -1404,7 +1402,6 @@ const LOOP_LIMIT_TAG: u64 = 51;
 const LATCHES_KEPT_TAG: u64 = 52;
 const DECAL_WHOLE_TAG: u64 = 53;
 const SUBMERGED_VOLUME_COLUMNS_TAG: u64 = 54;
-const ACTIVATE_RAYS_TAG: u64 = 55;
 const LAMP_PROFILES_TAG: u64 = 56;
 const LOCAL_VISIBILITY_TAG: u64 = 57;
 const DIFFUSE_GUARD_TAG: u64 = 58;
@@ -1672,7 +1669,6 @@ fn rules_for_with_phone(
             lamp_profile,
             local_visibility,
             splice,
-            drive_rays,
             fast_math_denied,
         } = l;
         f.u64(4);
@@ -1719,9 +1715,6 @@ fn rules_for_with_phone(
         if submerged_volume_columns {
             f.u64(SUBMERGED_VOLUME_COLUMNS_TAG);
         }
-        if drive_rays {
-            f.u64(ACTIVATE_RAYS_TAG);
-        }
         if let Some(byte) = lamp_profile {
             f.u64(LAMP_PROFILES_TAG);
             f.usize(byte);
@@ -1760,11 +1753,6 @@ fn rules_for_with_phone(
     if let Some(mask) = opt_passes_of(h) {
         f.u64(9);
         f.u32(mask);
-        any = true;
-    }
-    // (tag 10) >4096px lighting tile-list bit-30 rewrite
-    if !phone_patched && program.as_ref().is_some_and(|p| super::tiles::would_patch(&p.code)) {
-        f.u64(10);
         any = true;
     }
     // (tag 11) per-shader OptProfile override (`by_hash/profiles.rs` / `LARP_SHADER_PROFILES`)
@@ -2688,19 +2676,6 @@ mod w12d3_by_hash_tests {
     }
 
     #[test]
-    fn activate_rays_drive_rays_only_keys_39f0e9aeb156a61c() {
-        let prev = TEST_DRIVE_RAYS.replace(Some(false));
-        assert!(!drive_rays(ACTIVATE_RAYS_HASH));
-        let off = rules_for_with_phone(ACTIVATE_RAYS_HASH, &[], Rules::default(), None, None, 0);
-        TEST_DRIVE_RAYS.set(Some(true));
-        assert!(drive_rays(ACTIVATE_RAYS_HASH));
-        assert!(!drive_rays(ACTIVATE_RAYS_HASH ^ 1));
-        let on = rules_for_with_phone(ACTIVATE_RAYS_HASH, &[], Rules::default(), None, None, 0);
-        assert_ne!(off, on);
-        TEST_DRIVE_RAYS.set(prev);
-    }
-
-    #[test]
     fn fast_math_denylist_covers_all_21_hashes_and_keep_rlf_scopes_amd() {
         assert_eq!(FAST_MATH_DENYLIST.len(), 21);
         for &h in FAST_MATH_DENYLIST {
@@ -2752,5 +2727,156 @@ mod w12d3_by_hash_tests {
         TEST_GI_ULTRA_PROBES.set(Some(false));
         assert!(!gi_ultra_probes_enabled());
         TEST_GI_ULTRA_PROBES.set(prev);
+    }
+}
+
+#[cfg(test)]
+mod wide_tiles_audit {
+    use super::*;
+
+    const WRITER: &str = "b8f3f7979d6bbc50.compute.hlsl";
+    const SHADERS: [&str; 16] = [
+        "1250dc0656b3c091.compute.hlsl",
+        "17829ac71aab4e8d.compute.hlsl",
+        "191ecaed66eea3b1.compute.hlsl",
+        "221925bf9ed4e06e.compute.hlsl",
+        "22f3f0f74693bff9.compute.hlsl",
+        "534b3645dd344ab2.compute.hlsl",
+        "693d1d787d4a22eb.compute.hlsl",
+        "7ec122fc9eedf367.compute.hlsl",
+        "813783478ebb80e6.compute.hlsl",
+        "a1b20bc47e3c9597.compute.hlsl",
+        "a41f0b553a07e79d.compute.hlsl",
+        "afeea48bbb9913ad.compute.hlsl",
+        WRITER,
+        "e8c962358d862e3f.compute.hlsl",
+        "fb515ca95d694c18.compute.hlsl",
+        "ffd9788ba9fec033.compute.hlsl",
+    ];
+
+    const SITES: &[(&str, &str, &str)] = &[
+        ("1250dc0656b3c091.compute.hlsl", "_236 = (_225 >> 16u) & 65535u;", "_236 = ((_225 >> 16u) & 65535u) | 1u;"),
+        ("1250dc0656b3c091.compute.hlsl", "_237 = ((_225 >> 8u) & 255u) << 4u;", "_237 = ((_225 >> 9u) & 255u) << 4u;"),
+        ("1250dc0656b3c091.compute.hlsl", "_238 = (_225 & 255u) << 4u;", "_238 = (_225 & 511u) << 4u;"),
+        ("17829ac71aab4e8d.compute.hlsl", "uint _240 = ((_234 & 255u) << 4u) | (12u & (((_91 & 1u) | (6u & _111)) << 2u));", "uint _240 = ((_234 & 511u) << 4u) | (12u & (((_91 & 1u) | (6u & _111)) << 2u));"),
+        ("17829ac71aab4e8d.compute.hlsl", "uint _242 = (((_234 >> 8u) & 255u) << 4u) | (12u & (_91 << 1u));", "uint _242 = (((_234 >> 9u) & 255u) << 4u) | (12u & (_91 << 1u));"),
+        ("17829ac71aab4e8d.compute.hlsl", "uint _334 = _234 >> 16u;", "uint _334 = (_234 >> 16u) | 1u;"),
+        ("191ecaed66eea3b1.compute.hlsl", "tile_x = (tile & 0xffu) << 4u;", "tile_x = (tile & 0x1ffu) << 4u;"),
+        ("191ecaed66eea3b1.compute.hlsl", "tile_y = ((tile >> 8u) & 0xffu) << 4u;", "tile_y = ((tile >> 9u) & 0xffu) << 4u;"),
+        ("191ecaed66eea3b1.compute.hlsl", "tile_flags = tile >> 16u;", "tile_flags = (tile >> 16u) | 1u;"),
+        ("221925bf9ed4e06e.compute.hlsl", "_234 = (_223 >> 16u) & 65535u;", "_234 = ((_223 >> 16u) & 65535u) | 1u;"),
+        ("221925bf9ed4e06e.compute.hlsl", "_235 = ((_223 >> 8u) & 255u) << 4u;", "_235 = ((_223 >> 9u) & 255u) << 4u;"),
+        ("221925bf9ed4e06e.compute.hlsl", "_236 = (_223 & 255u) << 4u;", "_236 = (_223 & 511u) << 4u;"),
+        ("22f3f0f74693bff9.compute.hlsl", "_238 = (_227 >> 16u) & 65535u;", "_238 = ((_227 >> 16u) & 65535u) | 1u;"),
+        ("22f3f0f74693bff9.compute.hlsl", "_239 = (_227 & 255u) << 4u;", "_239 = (_227 & 511u) << 4u;"),
+        ("22f3f0f74693bff9.compute.hlsl", "_240 = ((_227 >> 8u) & 255u) << 4u;", "_240 = ((_227 >> 9u) & 255u) << 4u;"),
+        ("534b3645dd344ab2.compute.hlsl", "_231 = (_220 >> 16u) & 65535u;", "_231 = ((_220 >> 16u) & 65535u) | 1u;"),
+        ("534b3645dd344ab2.compute.hlsl", "_232 = ((_220 >> 8u) & 255u) << 4u;", "_232 = ((_220 >> 9u) & 255u) << 4u;"),
+        ("534b3645dd344ab2.compute.hlsl", "_233 = (_220 & 255u) << 4u;", "_233 = (_220 & 511u) << 4u;"),
+        ("693d1d787d4a22eb.compute.hlsl", "_243 = (_232 >> 16u) & 65535u;", "_243 = ((_232 >> 16u) & 65535u) | 1u;"),
+        ("693d1d787d4a22eb.compute.hlsl", "_244 = (_232 & 255u) << 4u;", "_244 = (_232 & 511u) << 4u;"),
+        ("693d1d787d4a22eb.compute.hlsl", "_245 = ((_232 >> 8u) & 255u) << 4u;", "_245 = ((_232 >> 9u) & 255u) << 4u;"),
+        ("7ec122fc9eedf367.compute.hlsl", "_238 = (_227 >> 16u) & 65535u;", "_238 = ((_227 >> 16u) & 65535u) | 1u;"),
+        ("7ec122fc9eedf367.compute.hlsl", "_239 = ((_227 >> 8u) & 255u) << 4u;", "_239 = ((_227 >> 9u) & 255u) << 4u;"),
+        ("7ec122fc9eedf367.compute.hlsl", "_240 = (_227 & 255u) << 4u;", "_240 = (_227 & 511u) << 4u;"),
+        ("813783478ebb80e6.compute.hlsl", "_231 = (_220 >> 16u) & 65535u;", "_231 = ((_220 >> 16u) & 65535u) | 1u;"),
+        ("813783478ebb80e6.compute.hlsl", "_232 = ((_220 >> 8u) & 255u) << 4u;", "_232 = ((_220 >> 9u) & 255u) << 4u;"),
+        ("813783478ebb80e6.compute.hlsl", "_233 = (_220 & 255u) << 4u;", "_233 = (_220 & 511u) << 4u;"),
+        ("a1b20bc47e3c9597.compute.hlsl", "uint _203 = (_192 >> 16u) & 65535u;", "uint _203 = ((_192 >> 16u) & 65535u) | 1u;"),
+        ("a1b20bc47e3c9597.compute.hlsl", "uint _204 = ((_192 >> 8u) & 255u) << 4u;", "uint _204 = ((_192 >> 9u) & 255u) << 4u;"),
+        ("a1b20bc47e3c9597.compute.hlsl", "uint _205 = (_192 & 255u) << 4u;", "uint _205 = (_192 & 511u) << 4u;"),
+        ("a41f0b553a07e79d.compute.hlsl", "_240 = (_229 >> 16u) & 65535u;", "_240 = ((_229 >> 16u) & 65535u) | 1u;"),
+        ("a41f0b553a07e79d.compute.hlsl", "_241 = ((_229 >> 8u) & 255u) << 4u;", "_241 = ((_229 >> 9u) & 255u) << 4u;"),
+        ("a41f0b553a07e79d.compute.hlsl", "_242 = (_229 & 255u) << 4u;", "_242 = (_229 & 511u) << 4u;"),
+        ("afeea48bbb9913ad.compute.hlsl", "uint _242 = ((_236 & 255u) << 4u) | (12u & (((_91 & 1u) | (6u & _111)) << 2u));", "uint _242 = ((_236 & 511u) << 4u) | (12u & (((_91 & 1u) | (6u & _111)) << 2u));"),
+        ("afeea48bbb9913ad.compute.hlsl", "uint _244 = (((_236 >> 8u) & 255u) << 4u) | (12u & (_91 << 1u));", "uint _244 = (((_236 >> 9u) & 255u) << 4u) | (12u & (_91 << 1u));"),
+        ("afeea48bbb9913ad.compute.hlsl", "uint _338 = _236 >> 16u;", "uint _338 = (_236 >> 16u) | 1u;"),
+        ("b8f3f7979d6bbc50.compute.hlsl", "uint value = (y << 8u) | x | (word << 16u);", "uint value = x | (y << 9u) | ((word << 16u) & 0xfffe0000u);"),
+        ("e8c962358d862e3f.compute.hlsl", "_205 = (_194 >> 16u) & 65535u;", "_205 = ((_194 >> 16u) & 65535u) | 1u;"),
+        ("e8c962358d862e3f.compute.hlsl", "_206 = ((_194 >> 8u) & 255u) << 4u;", "_206 = ((_194 >> 9u) & 255u) << 4u;"),
+        ("e8c962358d862e3f.compute.hlsl", "_207 = (_194 & 255u) << 4u;", "_207 = (_194 & 511u) << 4u;"),
+        ("fb515ca95d694c18.compute.hlsl", "_236 = (_225 >> 16u) & 65535u;", "_236 = ((_225 >> 16u) & 65535u) | 1u;"),
+        ("fb515ca95d694c18.compute.hlsl", "_237 = ((_225 >> 8u) & 255u) << 4u;", "_237 = ((_225 >> 9u) & 255u) << 4u;"),
+        ("fb515ca95d694c18.compute.hlsl", "_238 = (_225 & 255u) << 4u;", "_238 = (_225 & 511u) << 4u;"),
+        ("ffd9788ba9fec033.compute.hlsl", "_245 = (_234 >> 16u) & 65535u;", "_245 = ((_234 >> 16u) & 65535u) | 1u;"),
+        ("ffd9788ba9fec033.compute.hlsl", "_246 = ((_234 >> 8u) & 255u) << 4u;", "_246 = ((_234 >> 9u) & 255u) << 4u;"),
+        ("ffd9788ba9fec033.compute.hlsl", "_247 = (_234 & 255u) << 4u;", "_247 = (_234 & 511u) << 4u;"),
+    ];
+
+    // Two readers extract coordinates and flags in separate stretches.
+    // Compare byte ranges by stored code key, including siblings in this table.
+    #[test]
+    fn the_wide_tiles_table_is_well_formed_and_clear_of_the_other_tables() {
+        let writers = WIDE_TILES.iter().filter(|t| t.role == TileRole::Writer).count();
+        assert_eq!((writers, WIDE_TILES.len() - writers), (2, 34));
+        let mut programs = std::collections::HashSet::new();
+        for (i, tile) in WIDE_TILES.iter().enumerate() {
+            let c = &tile.code;
+            programs.insert((c.len, c.fnv));
+            assert!(c.every_host);
+            assert!(c.from < c.to && c.to <= c.len);
+            assert_eq!(c.from % 4, 0);
+            assert_eq!(c.to - c.from, std::mem::size_of_val(c.words));
+
+            for &(_, offset) in super::super::lamp_profiles::LAMP_PROFILES {
+                assert!(!(c.from..c.to).contains(&offset));
+            }
+            for &(_, from, to) in LOCAL_WAVE_BODY {
+                assert!(c.to <= from || to <= c.from);
+            }
+
+            for other in CODE
+                .iter()
+                .chain(CODE_AMD)
+                .chain(SHADOW_ATLAS_LINEAR)
+                .chain(FOG_TILE_BOUNDS)
+                .chain(SUN_TILE_PACK)
+                .chain(GI_ULTRA_PROBES)
+                .chain(NO_VIGNETTE)
+                .chain(WIDE_TILES[..i].iter().map(|t| &t.code))
+            {
+                if (c.len, c.fnv) == (other.len, other.fnv) {
+                    assert!(
+                        c.to <= other.from || other.to <= c.from,
+                        "program {:#x}:{:#x}: {:#x}..{:#x} overlaps {:#x}..{:#x}",
+                        c.len, c.fnv, c.from, c.to, other.from, other.to
+                    );
+                }
+            }
+        }
+        assert_eq!(programs.len(), 34);
+    }
+
+    #[test]
+    fn both_wave_sizes_apply_every_wide_tile_site() {
+        let check = || {
+            for tile in WIDE_TILES {
+                let c = &tile.code;
+                let active = code_rules_for(c.len, c.fnv);
+                assert_eq!(active.filter(|r| r.from == c.from && r.words == c.words).count(), 1);
+                assert!(wide_tile_rules(c.len, c.fnv ^ 1).next().is_none());
+                assert!(wide_tile_rules(c.len + 4, c.fnv).next().is_none());
+            }
+        };
+        super::super::lower::with_forced_wave32(check);
+        super::super::lower::with_lane_pairs(check);
+    }
+
+    #[test]
+    fn every_wide_tile_replacement_site_uses_the_9bit_layout() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let names: std::collections::HashSet<_> = SHADERS.into_iter().collect();
+        assert_eq!(names.len(), 16);
+        assert_eq!(SITES.len(), 46);
+        for name in SHADERS {
+            let text = std::fs::read_to_string(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            let matching: Vec<_> = SITES.iter().filter(|(f, _, _)| *f == name).collect();
+            assert_eq!(matching.len(), if name == WRITER { 1 } else { 3 }, "{name}");
+            for &&(_, old, new) in &matching {
+                assert!(!lines.iter().any(|&l| l == old), "{name} still carries {old:?}");
+                assert_eq!(lines.iter().filter(|&&l| l == new).count(), 1, "{name} must carry {new:?} once");
+            }
+        }
     }
 }

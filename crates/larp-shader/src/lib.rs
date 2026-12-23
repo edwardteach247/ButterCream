@@ -20,6 +20,7 @@ pub mod resource;
 pub mod spill;
 pub mod structure;
 mod tile_alloc;
+pub mod wide_tiles;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -166,6 +167,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("spill.rs"),
         include_str!("structure.rs"),
         include_str!("tile_alloc.rs"),
+        include_str!("wide_tiles.rs"),
     ]
 }
 
@@ -194,7 +196,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_DIRECT_BUFFERS",
     "LARP_DIRECT_BUFFERS_SRV",
     "LARP_DIRECT_CBV",
-    "LARP_DRIVE_RAYS",
     "LARP_DXC_OPT",
     "LARP_DXC_POST_REMAT",
     "LARP_DXIL_REVERT",
