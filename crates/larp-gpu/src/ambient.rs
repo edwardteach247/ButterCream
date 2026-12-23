@@ -2274,6 +2274,23 @@ fn miss_reflection_allowed(outdoor: OutdoorPolicy) -> bool {
     !outdoor.enabled || outdoor.specular_explicit || outdoor.indoor_weight > 0.5
 }
 
+/// Effective `most` cap (`words[9]`) for `raise()`: outdoors with RT off and
+/// no explicit `LARP_AMBIENT_MOST`, lift the default `1.0` clamp to `2.0` so
+/// the title's own sky-bounce fill is preserved instead of capped at `1.0x`
+/// the screen-space estimate.
+fn resolve_most(rt_active: bool, configured_most: f32, outdoor: OutdoorPolicy) -> f32 {
+    if !rt_active
+        && outdoor.enabled
+        && !outdoor.most_explicit
+        && outdoor.indoor_weight <= 0.5
+        && configured_most == 1.0
+    {
+        2.0
+    } else {
+        configured_most
+    }
+}
+
 /// Whether `raise()` should zero the title's own skylight (`words[20] = estimate_only`).
 fn resolve_estimate_only(rt_active: bool, most: f32, outdoor: OutdoorPolicy) -> bool {
     !rt_active && most == 1.0 && (!outdoor.enabled || outdoor.most_explicit || outdoor.indoor_weight > 0.5)
@@ -2584,8 +2601,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
+    let effective_most = resolve_most(rt_active, most(), outdoor);
     words[8] = follow(role).to_bits();
-    words[9] = most().to_bits();
+    words[9] = effective_most.to_bits();
     words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
@@ -2598,7 +2616,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[17] = scrub_bits(role == Role::Alpha);
     words[18] = 1.0f32.to_bits();
     words[19] = cell_rise().to_bits();
-    let est_only = resolve_estimate_only(rt_active, most(), outdoor);
+    let est_only = resolve_estimate_only(rt_active, effective_most, outdoor);
     if role == Role::Resolve && !rt_active && outdoor.enabled && !outdoor.most_explicit {
         if est_only {
             static SAID_EST_INDOOR: std::sync::Once = std::sync::Once::new();
@@ -2613,6 +2631,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             SAID_EST_OUTDOOR.call_once(|| {
                 tracing::info!(
                     iw = outdoor.indoor_weight,
+                    most = effective_most,
                     "RT off ambient outdoor parity: estimate_only=0 outdoors (title skylight preserved)"
                 );
             });
@@ -3101,7 +3120,7 @@ mod tests {
             indoor_weight,
         };
 
-        // Outdoors (iw=0.0): skip Role::Miss reflection overwrite and disable estimate_only.
+        // Outdoors (iw=0.0): skip Role::Miss reflection overwrite, lift default most to 2.0, and disable estimate_only.
         let out = mk(true, false, false, 0.0);
         assert!(!miss_reflection_allowed(out));
         assert_eq!(
@@ -3109,7 +3128,10 @@ mod tests {
             RoleDecision::Skip { note_miss_not_ready: false }
         );
         assert!(matches!(role_decision_with_outdoor(Role::Resolve, base, out), RoleDecision::Run { .. }));
-        assert!(!resolve_estimate_only(false, 1.0, out));
+        assert_eq!(resolve_most(false, 1.0, out), 2.0);
+        assert_eq!(resolve_most(true, 1.0, out), 1.0);
+        assert_eq!(resolve_most(false, 1.5, out), 1.5);
+        assert!(!resolve_estimate_only(false, resolve_most(false, 1.0, out), out));
 
         // Transition (iw=0.5): hold outdoor parity until crossing indoor threshold.
         let mid = mk(true, false, false, 0.5);
@@ -3118,31 +3140,39 @@ mod tests {
             role_decision_with_outdoor(Role::Miss, base, mid),
             RoleDecision::Skip { note_miss_not_ready: false }
         );
-        assert!(!resolve_estimate_only(false, 1.0, mid));
+        assert_eq!(resolve_most(false, 1.0, mid), 2.0);
+        assert!(!resolve_estimate_only(false, resolve_most(false, 1.0, mid), mid));
 
         // Indoors (iw=1.0): preserve 100% of existing indoor behavior.
         let inn = mk(true, false, false, 1.0);
         assert!(miss_reflection_allowed(inn));
         assert!(matches!(role_decision_with_outdoor(Role::Miss, base, inn), RoleDecision::Run { .. }));
-        assert!(resolve_estimate_only(false, 1.0, inn));
-        assert!(!resolve_estimate_only(true, 1.0, inn));
+        assert_eq!(resolve_most(false, 1.0, inn), 1.0);
+        assert_eq!(resolve_most(true, 1.0, inn), 1.0);
+        assert!(resolve_estimate_only(false, resolve_most(false, 1.0, inn), inn));
+        assert!(!resolve_estimate_only(true, resolve_most(true, 1.0, inn), inn));
         assert!(!resolve_estimate_only(false, 2.0, inn));
 
         // Explicit env overrides win even outdoors.
         let sp_ov = mk(true, true, false, 0.0);
         assert!(miss_reflection_allowed(sp_ov));
         assert!(matches!(role_decision_with_outdoor(Role::Miss, base, sp_ov), RoleDecision::Run { .. }));
-        assert!(!resolve_estimate_only(false, 1.0, sp_ov));
+        assert_eq!(resolve_most(false, 1.0, sp_ov), 2.0);
+        assert!(!resolve_estimate_only(false, resolve_most(false, 1.0, sp_ov), sp_ov));
 
         let most_ov = mk(true, false, true, 0.0);
         assert!(!miss_reflection_allowed(most_ov));
-        assert!(resolve_estimate_only(false, 1.0, most_ov));
+        assert_eq!(resolve_most(false, 1.0, most_ov), 1.0);
+        assert_eq!(resolve_most(false, 3.0, most_ov), 3.0);
+        assert!(resolve_estimate_only(false, resolve_most(false, 1.0, most_ov), most_ov));
+        assert!(!resolve_estimate_only(false, resolve_most(false, 3.0, most_ov), most_ov));
 
         // Kill-switch (`LARP_AMBIENT_OUTDOOR_PARITY=0`) restores legacy unconditional behavior.
         let off = mk(false, false, false, 0.0);
         assert!(miss_reflection_allowed(off));
         assert!(matches!(role_decision_with_outdoor(Role::Miss, base, off), RoleDecision::Run { .. }));
-        assert!(resolve_estimate_only(false, 1.0, off));
+        assert_eq!(resolve_most(false, 1.0, off), 1.0);
+        assert!(resolve_estimate_only(false, resolve_most(false, 1.0, off), off));
     }
 
     #[test]
