@@ -123,6 +123,7 @@ mod fsrfg;
 mod mvfg;
 pub mod nr;
 pub mod rr;
+pub mod rrraw;
 pub mod capture;
 pub mod screenshot;
 pub mod console;

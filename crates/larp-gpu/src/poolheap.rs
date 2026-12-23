@@ -1443,9 +1443,168 @@ fn place_with_token(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D1
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Why {
     Busy,
     NoHeap,
+}
+
+/// The three title trace formats read by raw reflections (`R11G11B10_FLOAT`,
+/// `R16G16_FLOAT`, `R32_UINT`): colour, distances, and owners.
+pub(crate) const RAW_REFLECTIONS: [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT; 3] = [
+    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT,
+    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_FLOAT,
+    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+];
+
+/// Format-isolation policy coordinating `poolheap` with `rrraw` (`01-vodka` PR #5285).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AliasPolicy {
+    pub own: Vec<i32>,
+    /// Formats isolated solely for active raw reflections ([`AliasPolicy::for_raw_reflections`]).
+    pub raw: Vec<i32>,
+    pub automatic: bool,
+}
+
+impl AliasPolicy {
+    pub(crate) fn new(own: Option<&str>, automatic_default: bool) -> Self {
+        let mut parsed = Vec::new();
+        if let Some(text) = own {
+            for part in text.split(',') {
+                if let Ok(fmt) = part.trim().parse::<i32>()
+                    && !parsed.contains(&fmt)
+                {
+                    parsed.push(fmt);
+                }
+            }
+        } else if automatic_default {
+            parsed.push(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT.0);
+        }
+        Self { own: parsed, raw: Vec::new(), automatic: own.is_none() }
+    }
+
+    /// Adds [`RAW_REFLECTIONS`] (`[R11G11B10_FLOAT, R16G16_FLOAT, R32_UINT]`) without
+    /// mutating the player's own isolation list.
+    pub(crate) fn for_raw_reflections(&self) -> Self {
+        let raw: Vec<i32> = RAW_REFLECTIONS
+            .iter()
+            .map(|f| f.0)
+            .filter(|f| !self.own.contains(f))
+            .collect();
+        Self {
+            own: self.own.iter().chain(&raw).copied().collect(),
+            raw,
+            automatic: self.automatic,
+        }
+    }
+
+    pub(crate) fn sharing_all(&self) -> Self {
+        Self { own: Vec::new(), raw: Vec::new(), automatic: false }
+    }
+
+    pub(crate) fn optional_bytes(&self, members: impl Iterator<Item = (i32, u64)>) -> u64 {
+        let optional = if self.automatic { &self.own } else { &self.raw };
+        members.filter_map(|(format, size)| optional.contains(&format).then_some(size)).sum()
+    }
+
+    /// Whether `bytes` of extra isolated memory still fit within local VRAM headroom.
+    pub(crate) fn fits(memory: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
+        bytes == 0 || memory.is_some_and(|f| {
+            let cap = if f.system != 0 { f.system } else { f.budget };
+            bytes <= cap.saturating_sub(f.used)
+        })
+    }
+}
+
+/// Evaluates `raw` format isolation before falling back to the player's policy.
+/// If VRAM cannot keep [`RAW_REFLECTIONS`] isolated, invokes `end_raw` before retrying.
+fn by_policy<T>(
+    player: &AliasPolicy,
+    raw: bool,
+    holds: impl Fn(&[i32]) -> bool,
+    mut lay: impl FnMut(&AliasPolicy) -> Result<T, Why>,
+    end_raw: impl FnOnce(),
+) -> Result<T, Why> {
+    if raw {
+        let policy = player.for_raw_reflections();
+        match lay(&policy) {
+            Err(Why::NoHeap) if holds(&RAW_REFLECTIONS.map(|f| f.0)) => {
+                tracing::warn!("alias pool: no room for raw reflections, whose formats need memory of their own");
+                end_raw();
+            }
+            result => return result,
+        }
+    }
+    match lay(player) {
+        Err(Why::NoHeap) if player.automatic && holds(&player.own) => {
+            tracing::warn!("alias pool: retrying without automatic isolation");
+            lay(&player.sharing_all())
+        }
+        result => result,
+    }
+}
+
+/// Lightweight transient slot pool allowing non-overlapping `rrraw` stages to reuse
+/// compatible committed buffers/textures instead of allocating new VRAM per stage.
+#[derive(Default)]
+pub(crate) struct TransientAliasPool {
+    slots: Mutex<Vec<TransientSlot>>,
+}
+
+struct TransientSlot {
+    width: u64,
+    height: u32,
+    format: i32,
+    flags: i32,
+    in_use: bool,
+    resource: ID3D12Resource,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for TransientSlot {}
+// SAFETY: guarded by `Mutex`.
+unsafe impl Sync for TransientSlot {}
+
+impl TransientAliasPool {
+    pub(crate) const fn new() -> Self {
+        Self { slots: Mutex::new(Vec::new()) }
+    }
+
+    /// Borrows a compatible idle resource matching `(width, height, format, flags)` or
+    /// creates one via `make`, tracking reuse count without aliasing live consumers.
+    pub(crate) fn acquire_or_create(
+        &self,
+        width: u64,
+        height: u32,
+        format: i32,
+        flags: i32,
+        make: impl FnOnce() -> Result<ID3D12Resource, &'static str>,
+    ) -> Result<(ID3D12Resource, usize), &'static str> {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((idx, slot)) = slots
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| !s.in_use && s.width == width && s.height == height && s.format == format && s.flags == flags)
+        {
+            slot.in_use = true;
+            return Ok((slot.resource.clone(), idx));
+        }
+        let resource = make()?;
+        let idx = slots.len();
+        slots.push(TransientSlot { width, height, format, flags, in_use: true, resource: resource.clone() });
+        Ok((resource, idx))
+    }
+
+    pub(crate) fn release(&self, idx: usize) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = slots.get_mut(idx) {
+            slot.in_use = false;
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
@@ -1874,10 +2033,16 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     let limit_overlap = alias_overlap_limit();
     let keep_packed_apart = packed_apart_on();
+    let raw_isolating = crate::rrraw::state::isolating();
+    let raw_formats = RAW_REFLECTIONS.map(|f| f.0);
     let heaps_n = if one_heap { 1 } else { 3 };
-    let pack = |isolate_packed: bool| -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>) {
+    let pack_with = |isolate_packed: bool, isolate_raw: bool| -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>) {
         let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
         let mut offsets = vec![0u64; ones.len()];
+        let isolated = |desc: &D3D12_RESOURCE_DESC| {
+            (isolate_packed && is_packed_float(desc))
+                || (isolate_raw && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && raw_formats.contains(&desc.Format.0))
+        };
         if limit_overlap {
             // Overlap-limited packer: checks exact host byte overlap <= allowed_overlap(),
             // with `LARP_POOL_PACK` / `LARP_UHD_PACK` multi-order optimization (`20-tequila 53d17a9`).
@@ -1885,7 +2050,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 if !shares[i][j] {
                     return 0;
                 }
-                if isolate_packed && (is_packed_float(&ones[i].desc) || is_packed_float(&ones[j].desc)) {
+                if isolated(&ones[i].desc) || isolated(&ones[j].desc) {
                     return 0;
                 }
                 if incompatible_float_alias((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common[i][j]) {
@@ -1966,12 +2131,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 let mut conflict = BitMatrix::new(m);
                 for a in 0..m {
                     let ia = of[a];
-                    let a_apart = isolate_packed && is_packed_float(&ones[ia].desc);
+                    let a_apart = isolated(&ones[ia].desc);
                     for b in (a + 1)..m {
                         let ib = of[b];
                         let apart = !shares[ia][ib]
                             || a_apart
-                            || (isolate_packed && is_packed_float(&ones[ib].desc))
+                            || isolated(&ones[ib].desc)
                             || incompatible_float_alias(
                                 (&ones[ia].desc, ones[ia].bytes),
                                 (&ones[ib].desc, ones[ib].bytes),
@@ -2014,7 +2179,44 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     } else {
         0
     };
-    let (mut offsets, placed) = if packed_apart_members > 0 {
+    let pack = |isolate_packed: bool| pack_with(isolate_packed, false);
+    let raw_member_bytes = if raw_isolating {
+        let player_policy = AliasPolicy::new(None, keep_packed_apart);
+        let raw_policy = player_policy.for_raw_reflections();
+        raw_policy.optional_bytes(ones.iter().map(|o| (o.desc.Format.0, o.size)))
+    } else {
+        0
+    };
+    let (mut offsets, placed) = if raw_isolating {
+        let (off_raw, pl_raw) = pack_with(keep_packed_apart, true);
+        let (_, pl_plain) = pack_with(keep_packed_apart, false);
+        let extra = placed_bytes(&pl_raw).saturating_sub(placed_bytes(&pl_plain));
+        let figures = crate::cardmem::figures();
+        let has_raw = ones.iter().any(|o| raw_formats.contains(&o.desc.Format.0));
+        let player = AliasPolicy::new(None, keep_packed_apart);
+        let chosen = by_policy(
+            &player,
+            true,
+            |fmts| ones.iter().any(|o| fmts.contains(&o.desc.Format.0)),
+            |policy| {
+                let want_raw = !policy.raw.is_empty();
+                let fits = if want_raw {
+                    AliasPolicy::fits(figures, extra.max(if raw_member_bytes == 0 { 0 } else { extra }))
+                } else {
+                    true
+                };
+                if want_raw && has_raw && !fits {
+                    Err(Why::NoHeap)
+                } else if want_raw {
+                    Ok((off_raw.clone(), pl_raw.clone()))
+                } else {
+                    Ok(pack(keep_packed_apart))
+                }
+            },
+            || crate::rrraw::state::refuse_reads("too little video memory for their textures"),
+        );
+        chosen.unwrap_or_else(|_| pack(false))
+    } else if packed_apart_members > 0 {
         let (off_apart, pl_apart) = pack(true);
         let (off_together, pl_together) = pack(false);
         let extra = placed_bytes(&pl_apart).saturating_sub(placed_bytes(&pl_together));
@@ -3870,5 +4072,46 @@ mod tests {
         assert_eq!(effective_slab_bytes(Some("512"), Some("256")), 256 << 20);
         assert_eq!(effective_slab_bytes(Some("64"), Some("512")), 64 << 20);
         assert_eq!(effective_slab_bytes(Some("256"), Some("0")), 256 << 20);
+    }
+
+    #[test]
+    fn raw_reflections_isolate_all_three_trace_formats_and_refuse_on_tight_vram() {
+        use super::{AliasPolicy, RAW_REFLECTIONS, Why, by_policy};
+        use crate::cardmem::Figures;
+
+        assert_eq!(RAW_REFLECTIONS.map(|f| f.0), [26, 34, 42]);
+        for (asked, own) in [
+            (None, vec![26, 34, 42]),
+            (Some(""), vec![26, 34, 42]),
+            (Some("10,34"), vec![10, 34, 26, 42]),
+        ] {
+            let player = AliasPolicy::new(asked, true);
+            let policy = player.for_raw_reflections();
+            assert_eq!(policy.own, own);
+            assert_eq!(policy.automatic, player.automatic);
+            assert!(player.raw.is_empty());
+        }
+
+        const MIB: u64 = 1 << 20;
+        let members = [(26i32, 32 * MIB), (34, 16 * MIB), (42, 8 * MIB)];
+        let tight = Figures { budget: 4096 * MIB, system: 4096 * MIB, used: 4080 * MIB };
+        let player = AliasPolicy::new(None, true);
+        let ended = std::cell::Cell::new(false);
+        let out = by_policy(
+            &player,
+            true,
+            |fmts| members.iter().any(|(f, _)| fmts.contains(f)),
+            |policy| {
+                let extra = policy.optional_bytes(members.iter().copied());
+                if !policy.raw.is_empty() && !AliasPolicy::fits(Some(tight), extra) {
+                    Err(Why::NoHeap)
+                } else {
+                    Ok(policy.own.clone())
+                }
+            },
+            || ended.set(true),
+        );
+        assert!(ended.get());
+        assert_eq!(out.unwrap(), vec![26]);
     }
 }

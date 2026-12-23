@@ -30,6 +30,7 @@ const SCOPED_SOURCES: &[&str] = &[
     "emit/legacy/mesh_expand.rs",
     "emit/legacy/mod.rs",
     "emit/lower/perm.rs",
+    "emit/lower/rr_raw.rs",
     "emit/own_bits.rs",
     "emit/rayquery.rs",
     "emit/sites.rs",

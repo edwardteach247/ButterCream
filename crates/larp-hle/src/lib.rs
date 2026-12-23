@@ -42,6 +42,7 @@ macro_rules! eprintln {
 }
 
 pub mod achievements;
+pub mod beer;
 pub mod crashguard;
 pub mod exitgame;
 pub mod firstperson;

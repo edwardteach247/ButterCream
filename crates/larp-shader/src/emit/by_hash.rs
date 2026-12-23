@@ -30,6 +30,11 @@
 //! Containers that differ only around the code share either of the first two keys, so such a
 //! rule holds for each of them; a rule of the third kind is for the one container.
 
+#[path = "by_hash/rr_raw.rs"]
+pub(super) mod raw_sites;
+pub use raw_sites::{RR_RAW, RrRaw, rr_raw};
+pub(super) use raw_sites::with_rr_raw;
+
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
 
@@ -732,7 +737,11 @@ fn program_changes(code: &[u8]) -> &'static [Change] {
     let Some(i) = RAYS.iter().position(|r| r.len == code.len() && r.fnv == code_key(code)) else {
         return &[];
     };
-    if reflection_quality() && REFLECTED.iter().any(|r| r.hash == RAYS[i].hash) {
+    if (reflection_quality() && REFLECTED.iter().any(|r| r.hash == RAYS[i].hash))
+        || u64::from_str_radix(RAYS[i].hash, 16)
+            .ok()
+            .is_some_and(|h| raw_sites::scoped_rr_raw(h).is_some())
+    {
         return &[];
     }
     let changes = RAYS[i].forms[mode];
@@ -1254,7 +1263,7 @@ fn lowering_for(h: u64, raw: &[u8]) -> Lowering {
             .iter()
             .find(|e| e.0 == h && local_wave_body())
             .map(|e| (e.1, e.2)),
-        reflections: if reflection_quality() {
+        reflections: if reflection_quality() && raw_sites::scoped_rr_raw(h).is_none() {
             reflected(h).map(|i| REFLECTED[i].part)
         } else {
             None
@@ -1873,6 +1882,7 @@ fn rules_for_with_phone(
         f.u64(DECAL_WHOLE_TAG);
         any = true;
     }
+    any |= raw_sites::feed_rr_raw(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -1885,7 +1895,7 @@ fn scoped_gates(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 17] {
+) -> [(&'static str, bool); 18] {
     let all = program.is_none() || sited;
     let ms = program.as_ref().is_none_or(|p| {
         p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
@@ -1930,6 +1940,7 @@ fn scoped_gates(
         ("emit/exchanges.rs", all || wave32_cs64),
         ("emit/intersect.rs", all || features.bvh),
         ("emit/lower/perm.rs", all || features.perm_or_movrel),
+        ("emit/lower/rr_raw.rs", all || raw_sites::rr_raw(h)),
         ("emit/own_bits.rs", all || cs64),
         ("emit/rayquery.rs", all),
         ("emit/sites.rs", all),
@@ -1967,7 +1978,7 @@ pub(crate) fn scoped_gates_for_test(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 17] {
+) -> [(&'static str, bool); 18] {
     scoped_gates(h, program, sited, alike)
 }
 

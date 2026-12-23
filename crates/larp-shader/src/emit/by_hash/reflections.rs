@@ -1,6 +1,9 @@
 // The entries of `by_hash::REFLECTED`: data only, read by the code there. GLASS-RAYS-1 part B,
 // `LARP_REFLECTION_QUALITY`: the programs of the title's reflections that are changed for Ray Reconstruction,
 // and the words of the instructions each change is made at. From Darner / Mangrove VIr (GPL-3.0).
+// Note: the 5 `RR_RAW` siblings (`03e3e26783a5799b`, `f0c91b4d2578f5bf`, `fd8393c7f4e0e3da`,
+// `049459e0c78e0d50`, `11276d0c8bbe180a`) are coordinated with `emit/by_hash/rr_raw.rs`:
+// inside `with_raw_reflections`, `rr_raw` takes precedence and `REFLECTED` yields cleanly.
 [
     Reflected {
         hash: "03e3e26783a5799b", // CS_RayBudgeting_Cull_RayBinning
