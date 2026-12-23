@@ -929,9 +929,310 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// Persistent offline DXIL validation cache (`validated-dxil.bin`) keyed by
+/// `BLAKE3(dxil.dll)` and each emitted shader's `BLAKE3(DXIL)` digest.
+///
+/// Format: `VDXV0001` | 32-byte `BLAKE3(dxil.dll)` | sorted 32-byte
+/// `BLAKE3(DXIL)` entries | 32-byte trailing BLAKE3 checksum.
+/// Missing, oversized, corrupt, or validator-mismatched files load cold.
+pub(crate) mod validation_cache {
+    use anyhow::{Context, Result, ensure};
+    use std::collections::HashSet;
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::path::{Path, PathBuf};
+
+    pub(crate) const MAX_FINGERPRINTS: usize = 1 << 20;
+    const MAGIC: &[u8; 8] = b"VDXV0001";
+    const HEADER_LEN: usize = 8 + 32;
+
+    pub(crate) type Fingerprints = HashSet<[u8; 32]>;
+
+    pub(crate) fn file_blake3_hex(path: &Path) -> Result<String> {
+        let mut h = blake3::Hasher::new();
+        h.update_reader(fs::File::open(path).with_context(|| format!("opening {}", path.display()))?)?;
+        Ok(h.finalize().to_hex().to_string())
+    }
+
+    pub(crate) fn validation_header(validator_hash: &str) -> Result<[u8; HEADER_LEN]> {
+        let mut header = [0u8; HEADER_LEN];
+        header[..8].copy_from_slice(MAGIC);
+        header[8..].copy_from_slice(blake3::Hash::from_hex(validator_hash)?.as_bytes());
+        Ok(header)
+    }
+
+    pub(crate) fn load_fingerprint_set(path: &Path, header: &[u8]) -> Fingerprints {
+        fn read(path: &Path, header: &[u8]) -> Option<Fingerprints> {
+            let mut file = fs::File::open(path).ok()?;
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let len = usize::try_from(meta.len()).ok()?;
+            let payload = len.checked_sub(header.len() + 32)?;
+            if payload > MAX_FINGERPRINTS * 32 || !payload.is_multiple_of(32) {
+                return None;
+            }
+            let mut data = vec![0u8; len];
+            file.read_exact(&mut data).ok()?;
+            let (body, checksum) = data.split_at(len - 32);
+            if !body.starts_with(header) || blake3::hash(body).as_bytes() != checksum {
+                return None;
+            }
+            Some(
+                body[header.len()..]
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .copied()
+                    .collect(),
+            )
+        }
+        read(path, header).unwrap_or_default()
+    }
+
+    pub(crate) fn save_fingerprint_set<'a>(
+        path: &Path,
+        header: &[u8],
+        set: impl ExactSizeIterator<Item = &'a [u8; 32]>,
+    ) -> std::io::Result<()> {
+        if set.len() > MAX_FINGERPRINTS {
+            return Err(std::io::Error::other("too many shader fingerprints"));
+        }
+        let mut data = Vec::with_capacity(header.len() + (set.len() + 1) * 32);
+        data.extend_from_slice(header);
+        for hash in set {
+            data.extend_from_slice(hash);
+        }
+        let checksum = blake3::hash(&data);
+        data.extend_from_slice(checksum.as_bytes());
+
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
+        let temp = path.with_extension(format!("{}-{nonce}.tmp", std::process::id()));
+        let mut file = fs::File::create_new(&temp)?;
+        let write = file.write_all(&data).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(error) = write.and_then(|_| fs::rename(&temp, path)) {
+            let _ = fs::remove_file(temp);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_copy(
+        dxil: &[u8],
+        validate: impl FnOnce(&mut [u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        validate(&mut dxil.to_vec())
+    }
+
+    /// Returns `Ok(true)` on cache hit (validator skipped), `Ok(false)` on cache
+    /// miss after validating a cloned buffer, or `Err(msg)` on rejection.
+    pub(crate) fn validate_dxil(
+        prior: &Fingerprints,
+        digest: &[u8; 32],
+        dxil: &[u8],
+        validate: impl FnOnce(&mut [u8]) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        if prior.contains(digest) {
+            return Ok(true);
+        }
+        validate_copy(dxil, validate)?;
+        Ok(false)
+    }
+
+    pub(crate) struct ValidationCache {
+        path: PathBuf,
+        temporary: bool,
+    }
+
+    impl ValidationCache {
+        pub(crate) fn new(
+            persistent: Option<PathBuf>,
+            scratch: &Path,
+            inputs: &[PathBuf],
+        ) -> Result<Self> {
+            let Some(path) = persistent else {
+                return Ok(Self {
+                    path: scratch.join("validated-dxil.bin"),
+                    temporary: true,
+                });
+            };
+            if path.try_exists()? {
+                let cache = path.canonicalize()?;
+                ensure!(cache.is_file(), "validation cache must be a file");
+                for input in inputs {
+                    ensure!(
+                        input.canonicalize()? != cache,
+                        "validation cache would overwrite a shader input"
+                    );
+                }
+            } else if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            Ok(Self {
+                path,
+                temporary: false,
+            })
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+
+        #[cfg(test)]
+        pub(crate) fn load(&self, validator_hash: &str) -> Result<Fingerprints> {
+            Ok(load_fingerprint_set(
+                &self.path,
+                &validation_header(validator_hash)?,
+            ))
+        }
+
+        #[cfg(test)]
+        pub(crate) fn save_sorted(&self, validator_hash: &str, set: &Fingerprints) -> Result<()> {
+            let mut sorted: Vec<_> = set.iter().collect();
+            sorted.sort_unstable();
+            save_fingerprint_set(
+                &self.path,
+                &validation_header(validator_hash)?,
+                sorted.into_iter(),
+            )?;
+            Ok(())
+        }
+    }
+
+    impl Drop for ValidationCache {
+        fn drop(&mut self) {
+            if self.temporary {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn temp_dir(tag: &str) -> PathBuf {
+            let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+            let dir = std::env::temp_dir().join(format!("bc-{tag}-{}-{nonce}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn validation_cache_hit_miss_and_validator_hash_invalidation() {
+            let dir = temp_dir("vcache-hit");
+            let path = dir.join("validated-dxil.bin");
+            let dxil = b"shader-bytes";
+            let digest = *blake3::hash(dxil).as_bytes();
+            let dll_v1 = blake3::hash(b"dxil-dll-v1").to_hex().to_string();
+            let dll_v2 = blake3::hash(b"dxil-dll-v2").to_hex().to_string();
+            let cache = ValidationCache::new(Some(path.clone()), &dir, &[]).unwrap();
+
+            assert!(cache.load(&dll_v1).unwrap().is_empty());
+            let mut called = 0usize;
+            let hit = validate_dxil(&Fingerprints::new(), &digest, dxil, |bytes| {
+                called += 1;
+                bytes.fill(0);
+                Ok(())
+            })
+            .unwrap();
+            assert!(!hit);
+            assert_eq!(called, 1);
+            assert_eq!(dxil, b"shader-bytes");
+
+            cache.save_sorted(&dll_v1, &Fingerprints::from([digest])).unwrap();
+            let loaded = cache.load(&dll_v1).unwrap();
+            let hit = validate_dxil(&loaded, &digest, dxil, |_| {
+                panic!("validator must be skipped on exact digest + validator hit")
+            })
+            .unwrap();
+            assert!(hit);
+
+            // Changed DXIL bytes must miss and invoke validator.
+            let changed = b"shader-byteS";
+            let other = *blake3::hash(changed).as_bytes();
+            let err = validate_dxil(&loaded, &other, changed, |_| Err("called".into())).unwrap_err();
+            assert_eq!(err, "called");
+
+            // Changed validator DLL hash invalidates the cache.
+            let mismatch = cache.load(&dll_v2).unwrap();
+            assert!(mismatch.is_empty());
+            let err = validate_dxil(&mismatch, &digest, dxil, |_| Err("revalidated".into())).unwrap_err();
+            assert_eq!(err, "revalidated");
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn validation_cache_is_sorted_atomic_and_cold_on_corruption() {
+            let dir = temp_dir("vcache-corrupt");
+            let path = dir.join("cache.bin");
+            let dll = blake3::hash(b"validator").to_hex().to_string();
+            let header = validation_header(&dll).unwrap();
+            let load = || load_fingerprint_set(&path, &header);
+            assert!(load().is_empty());
+
+            let hashes = Fingerprints::from([[3; 32], [1; 32], [2; 32]]);
+            let cache = ValidationCache::new(Some(path.clone()), &dir, &[]).unwrap();
+            fs::write(&path, b"old").unwrap();
+            cache.save_sorted(&dll, &hashes).unwrap();
+            assert_eq!(load(), hashes);
+
+            let data = fs::read(&path).unwrap();
+            assert_eq!(&data[..8], MAGIC);
+            assert_eq!(&data[8..40], blake3::Hash::from_hex(&dll).unwrap().as_bytes());
+            assert_eq!(&data[40..136], [[1; 32], [2; 32], [3; 32]].concat());
+            for len in [0, 39, data.len() - 32, data.len() - 1] {
+                fs::write(&path, &data[..len]).unwrap();
+                assert!(load().is_empty());
+            }
+            for offset in [7, 40, data.len() - 1] {
+                let mut damaged = data.clone();
+                damaged[offset] ^= 1;
+                fs::write(&path, damaged).unwrap();
+                assert!(load().is_empty());
+            }
+
+            // Failed rename onto a directory must clean up its temporary file.
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            assert!(cache.save_sorted(&dll, &hashes).is_err());
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn only_session_validation_cache_is_removed() {
+            let scratch = temp_dir("vcache-drop");
+            let session = ValidationCache::new(None, &scratch, &[]).unwrap();
+            let temporary = session.path().to_path_buf();
+            fs::write(&temporary, []).unwrap();
+            drop(session);
+            assert!(!temporary.exists());
+
+            let path = scratch.join("persistent/cache.bin");
+            let persistent = ValidationCache::new(Some(path.clone()), &scratch, &[]).unwrap();
+            fs::write(persistent.path(), b"saved").unwrap();
+            drop(persistent);
+            assert!(
+                ValidationCache::new(Some(path.clone()), &scratch, std::slice::from_ref(&path))
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"saved");
+            fs::remove_dir_all(scratch).unwrap();
+        }
+    }
+}
+
+#[path = "shader_manifest.rs"]
+pub(crate) mod shader_manifest;
 
 #[cfg(test)]
 mod tests {
