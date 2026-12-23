@@ -184,7 +184,7 @@ pub use lower::{
     exchange_pair_enabled, f16_carry_free,
     flag_gates_lowered, global_gfx_rs_enabled, global_root_sig_enabled, hdr_clamp_on,
     heap_nonuniform_programs, host_amd, host_amd_windows, host_float_bits, host_max_wave,
-    host_native_16bit, host_native16,
+    host_native_16bit, host_native_16bit_verified, host_native16,
     host_native_amd, host_nvidia, host_rdna2, host_rt_tier, host_shader_model, host_supports_dxr12,
     host_supports_sm610, host_supports_work_graphs, host_ultra_gi_reflections, host_uses_wave32,
     host_work_graphs_tier, moves_user_data, nan_guard_on, packed_t252_enabled,
@@ -592,7 +592,7 @@ const FAST_MUL_LEGACY: u32 = 256;
 /// emulations.
 pub(crate) const FAST_FP: u32 = 512;
 
-/// Native `fptrunc` to `half` when `host_native_16bit()` is true (`G5`, JAXE).
+/// Native `fptrunc` to `half` when `host_native_16bit_verified()` is true (`G5`, JAXE).
 pub(crate) const OPT_NATIVE_F16: u32 = 0x4000;
 /// Bit-exact RNE tie-break correction on `fptrunc` (`G5`, JAXE — required on RDNA).
 pub(crate) const OPT_F16_RNE: u32 = 0x8000;
@@ -606,7 +606,7 @@ pub(crate) const OPT_MINMAX_EQUAL: u32 = 0x4_0000;
 const ALL_FP16_OPTS: u32 = OPT_NATIVE_F16 | OPT_F16_RNE | OPT_F16_OPS | OPT_F16_WIDEN;
 
 pub(crate) fn f16_native_opt() -> bool {
-    host_native_16bit() && (shader_opt() & OPT_NATIVE_F16 != 0)
+    host_native_16bit_verified() && (shader_opt() & OPT_NATIVE_F16 != 0)
 }
 
 /// What `LARP_HOST_NATIVE16` asks for (`None` when unset or unrecognized;
@@ -644,15 +644,15 @@ pub fn native_f16() -> bool {
 }
 
 pub(crate) fn f16_rne_opt() -> bool {
-    host_native_16bit() && (shader_opt() & OPT_F16_RNE != 0)
+    host_native_16bit_verified() && (shader_opt() & OPT_F16_RNE != 0)
 }
 
 pub(crate) fn f16_ops() -> bool {
-    host_native_16bit() && (shader_opt() & OPT_F16_OPS != 0)
+    host_native_16bit_verified() && (shader_opt() & OPT_F16_OPS != 0)
 }
 
 pub(crate) fn f16_widen_opt() -> bool {
-    host_native_16bit() && (shader_opt() & OPT_F16_WIDEN != 0)
+    host_native_16bit_verified() && (shader_opt() & OPT_F16_WIDEN != 0)
 }
 
 pub(crate) fn minmax_equal_opt() -> bool {

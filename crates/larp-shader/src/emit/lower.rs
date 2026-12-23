@@ -8240,6 +8240,8 @@ pub fn set_host_native_16bit(on: bool) {
 thread_local! {
     pub(super) static TEST_NATIVE_16BIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_NATIVE16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_NATIVE16_SET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_AMD_CBV_RAW_LOAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the host GPU supports SM 6.2+ native 16-bit shader ops.
@@ -8256,12 +8258,23 @@ pub fn host_native_16bit() -> bool {
 
 /// See [`set_host_native16`].
 static HOST_NATIVE16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_NATIVE16_SET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the host device passed [`super::fp16_probe::check`] (native SM 6.2 `half` rounding,
 /// fused `FMad`, denormals, signed zeros, and all 13 compares match the console). Defaults to
 /// `false` until probed or set (`02-larpcity` `0a7a86bd`, W11D-7f).
 pub fn set_host_native16(on: bool) {
     HOST_NATIVE16.store(on, std::sync::atomic::Ordering::Relaxed);
+    HOST_NATIVE16_SET.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn host_native16_probed() -> bool {
+    #[cfg(test)]
+    if let Some(set) = TEST_NATIVE16_SET.get() {
+        return set;
+    }
+    HOST_NATIVE16_SET.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The answer of [`set_host_native16`], defaulting conservatively to `false` before probing.
@@ -8274,6 +8287,13 @@ pub fn host_native16() -> bool {
         return on;
     }
     HOST_NATIVE16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether native 16-bit shader lowering is supported by hardware and did not fail
+/// the runtime `fp16_probe` (once [`set_host_native16`] has run). Before probing
+/// (e.g. offline tests), falls back to [`host_native_16bit`].
+pub fn host_native_16bit_verified() -> bool {
+    host_native_16bit() && (!host_native16_probed() || host_native16())
 }
 
 /// Highest D3D12 shader model reported by the host GPU (`0x66` = 6.6, `0x69` = 6.9, `0x6a` = 6.10).
@@ -8354,7 +8374,7 @@ pub fn host_supports_work_graphs() -> bool {
 }
 
 /// Whether native SM 6.2/6.6 `half` lowering is enabled (`LARP_NATIVE_HALF`,
-/// default ON when `host_native_16bit()` is true; `0`/`off` disables).
+/// default ON when `host_native_16bit_verified()` is true; `0`/`off` disables).
 pub(crate) fn native_half_enabled() -> bool {
     static ALLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let allow = *ALLOW.get_or_init(|| {
@@ -8362,7 +8382,7 @@ pub(crate) fn native_half_enabled() -> bool {
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
     });
-    allow && host_native_16bit()
+    allow && host_native_16bit_verified()
 }
 
 #[cfg(test)]
@@ -8717,9 +8737,10 @@ pub fn wave_local_lds_fence_enabled() -> bool {
 }
 
 /// `LARP_NATIVE_NARROW` (`37-legend` `29a0040`, `W14D-6`, default ON when native 16-bit is
-/// supported; `=0` disables for A/B). Always suppressed when `legacy::no_native_16bit()` is true.
+/// supported and probe-verified; `=0` disables for A/B). Always suppressed when
+/// `legacy::no_native_16bit()` is true or `fp16_probe` failed.
 pub fn native_narrow_enabled() -> bool {
-    if super::legacy::no_native_16bit() || !host_native_16bit() {
+    if super::legacy::no_native_16bit() || !host_native_16bit_verified() {
         return false;
     }
     #[cfg(test)]
@@ -8728,6 +8749,18 @@ pub fn native_narrow_enabled() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_switch_default_on("LARP_NATIVE_NARROW"))
+}
+
+/// `LARP_AMD_CBV_RAW_LOAD` (default ON; `0|off|false|no` disables): on AMD (`host_amd()`),
+/// dispatch `VIEW_CONSTANT` slots hit by read-only `ResourceHeap` `buffer_load`s (narrow
+/// and vector) to `cbufferLoadLegacy` using the unshifted byte offset instead of returning 0.
+pub fn amd_cbv_raw_load_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_AMD_CBV_RAW_LOAD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_switch_default_on("LARP_AMD_CBV_RAW_LOAD"))
 }
 
 /// `LARP_SAFE_XGATHER` (`20-tequila` `1d76056` / `5144d99`, `W14D-6`, default ON; `=0` disables):
@@ -20452,21 +20485,9 @@ impl<'a> Lower<'a> {
         Ok(Some((handles, phi)))
     }
 
-    /// The bytes per element of the buffer view `src` names, if the program
-    /// picks it from the view heap at an index it computes (root type
-    /// `ResourceHeap`): read from the host's table by heap slot in the
-    /// current block.
-    fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let word = self.slot_word(src)?;
-        Ok(word.map(|word| {
-            let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
-            self.s.m.bin(self.cur, Bin::And, word, bits)
-        }))
-    }
-
     /// Whether the typed buffer view `src` names is one of an integer format,
     /// and whether a signed one ([`super::shader::VIEW_INTEGER`]), as
-    /// [`Self::slot_stride`] reads the host's table (`None`: a view the
+    /// [`Self::slot_word`] reads the host's table (`None`: a view the
     /// program does not pick from the heap).
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
         let Some(word) = self.slot_word(src)? else {
@@ -26544,7 +26565,11 @@ impl<'a> Lower<'a> {
         // element's byte. (Also tells the host this shader reads such
         // buffers.)
         let mut index = index;
-        let heap_stride = self.slot_stride(src)?;
+        let heap_word = self.slot_word(src)?;
+        let heap_stride = heap_word.map(|word| {
+            let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+            self.s.m.bin(self.cur, Bin::And, word, bits)
+        });
         if let Some(stride) = heap_stride
             && let Some(element) = index
             && !typed
@@ -26635,6 +26660,9 @@ impl<'a> Lower<'a> {
             off = self.s.m.select(c, g, off, z);
             index = index.map(|i| self.s.m.select(c, g, i, z));
         }
+        // Save the unshifted byte offset for `VIEW_CONSTANT` CBV fallback reads on AMD:
+        // `view_shift` only applies to raw buffer views, never constant buffers.
+        let raw_off = off;
         // Every access through a raw handle (all but typed ones through a
         // format view) reads and writes at its byte plus the bytes the
         // host's raw view begins before the console's view
@@ -26671,23 +26699,27 @@ impl<'a> Lower<'a> {
             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
             if !store {
                 // Guard read-only ResourceHeap raw loads on `t255` on AMD (`04-jaxe` `0d0dc76`):
-                // `heap_stride` (`word & VIEW_STRIDE_BITS`) is 0 for null/texture/RTAS/CBV slots
-                // (`VIEW_CONSTANT` leaves `VIEW_STRIDE_BITS == 0`), returning 0 without touching
-                // a mismatched descriptor. 0 NVIDIA DXIL change.
-                let load_guard = if !uav
+                // `heap_stride` (`word & VIEW_STRIDE_BITS`) is 0 for null/texture/RTAS/CBV slots.
+                // When `amd_cbv_raw_load_enabled()` is on, `VIEW_CONSTANT` slots dispatch to
+                // `cbufferLoadLegacy.i32` at unshifted `raw_off` instead of returning 0.
+                // 0 NVIDIA DXIL change.
+                let amd_heap = if !uav
                     && !typed
                     && used.is_none()
                     && host_amd()
-                    && let Some(stride) = heap_stride
+                    && let (Some(word), Some(stride)) = (heap_word, heap_stride)
                 {
-                    let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
-                    Some(match guard {
-                        Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
-                        None => is_buffer,
-                    })
+                    Some((word, stride))
                 } else {
                     None
                 };
+                let load_guard = amd_heap.map(|(_, stride)| {
+                    let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+                    match guard {
+                        Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
+                        None => is_buffer,
+                    }
+                });
                 let at = self.begin_guarded(load_guard);
                 let h = self.handle(site, src, false, (11 | u, 0))?;
                 let mask = self.s.m.i8(1);
@@ -26724,7 +26756,46 @@ impl<'a> Lower<'a> {
                     x = self.s.m.bin(b, Bin::Shl, x, up);
                     x = self.s.m.bin(b, Bin::AShr, x, up);
                 }
-                let x = self.end_guarded(at, &[(x, zero)])[0];
+                let raw_x = self.end_guarded(at, &[(x, zero)])[0];
+                let x = if let Some((word, _)) = amd_heap
+                    && amd_cbv_raw_load_enabled()
+                {
+                    let cbv_bit = self.s.m.i32(super::shader::VIEW_CONSTANT);
+                    let cbv_masked = self.s.m.bin(self.cur, Bin::And, word, cbv_bit);
+                    let is_cbv = self.s.m.cmp(self.cur, pred::NE, cbv_masked, zero);
+                    let cbv_guard = match guard {
+                        Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_cbv),
+                        None => is_cbv,
+                    };
+                    let cbv_at = self.begin_guarded(Some(cbv_guard));
+                    let h = self.handle(site, src, false, (13, 0x1_0000))?;
+                    let b = self.cur;
+                    let cbv_within = self.s.m.bin(b, Bin::And, raw_off, k3);
+                    let cbv_aligned = self.s.m.bin(b, Bin::Sub, raw_off, cbv_within);
+                    let cbv_shift = self.s.m.bin(b, Bin::Shl, cbv_within, k3);
+                    let cbv_low = self.cbuffer_dwords(h, cbv_aligned, 1)[0];
+                    let mut cx = self.s.m.bin(self.cur, Bin::LShr, cbv_low, cbv_shift);
+                    if bits == 16 {
+                        let b = self.cur;
+                        let cbv_next = self.s.m.bin(b, Bin::Add, cbv_aligned, four);
+                        let cbv_straddles = self.s.m.cmp(b, pred::EQ, cbv_within, k3);
+                        let second = self.begin_guarded(Some(cbv_straddles));
+                        let cbv_high = self.cbuffer_dwords(h, cbv_next, 1)[0];
+                        let cbv_high = self.s.m.bin(self.cur, Bin::Shl, cbv_high, k8);
+                        let cbv_high = self.end_guarded(second, &[(cbv_high, zero)])[0];
+                        cx = self.s.m.bin(self.cur, Bin::Or, cx, cbv_high);
+                    }
+                    let b = self.cur;
+                    cx = self.s.m.bin(b, Bin::And, cx, ones);
+                    if signed {
+                        let up = self.s.m.i32(32 - bits);
+                        cx = self.s.m.bin(b, Bin::Shl, cx, up);
+                        cx = self.s.m.bin(b, Bin::AShr, cx, up);
+                    }
+                    self.end_guarded(cbv_at, &[(cx, raw_x)])[0]
+                } else {
+                    raw_x
+                };
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
@@ -27014,9 +27085,10 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         // Guard read-only ResourceHeap vector `rawBufferLoad` on `t255` on AMD (`04-jaxe`
-        // `0d0dc76`): non-buffer / null / Texture2D / CBV slots have `heap_stride == 0`
-        // (`VIEW_CONSTANT` leaves `VIEW_STRIDE_BITS == 0`) and safely return 0 without
-        // executing a buffer load on a mismatched descriptor. 0 NVIDIA DXIL change.
+        // `0d0dc76`): non-buffer / null / Texture2D / CBV slots have `heap_stride == 0`.
+        // When `amd_cbv_raw_load_enabled()` is on, `VIEW_CONSTANT` slots dispatch to
+        // `cbufferLoadLegacy.i32` at unshifted `raw_off` instead of returning 0.
+        // 0 NVIDIA DXIL change.
         if !typed
             && !uav
             && used.is_none()
@@ -27024,7 +27096,7 @@ impl<'a> Lower<'a> {
             && !d16
             && !halves
             && host_amd()
-            && let Some(stride) = heap_stride
+            && let (Some(word), Some(stride)) = (heap_word, heap_stride)
         {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
@@ -27054,7 +27126,23 @@ impl<'a> Lower<'a> {
                 let x = self.as_int(x);
                 vals.push((x, zero));
             }
-            let vals = self.end_guarded(at, &vals);
+            let raw_vals = self.end_guarded(at, &vals);
+            let vals = if amd_cbv_raw_load_enabled() {
+                let cbv_bit = self.s.m.i32(super::shader::VIEW_CONSTANT);
+                let cbv_masked = self.s.m.bin(self.cur, Bin::And, word, cbv_bit);
+                let is_cbv = self.s.m.cmp(self.cur, pred::NE, cbv_masked, zero);
+                let cbv_guard = match guard {
+                    Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_cbv),
+                    None => is_cbv,
+                };
+                let cbv_at = self.begin_guarded(Some(cbv_guard));
+                let h = self.handle(site, src, false, (13, 0x1_0000))?;
+                let cbv_vals = self.cbuffer_dwords(h, raw_off, count);
+                let both: Vec<_> = cbv_vals.into_iter().zip(raw_vals).collect();
+                self.end_guarded(cbv_at, &both)
+            } else {
+                raw_vals
+            };
             for (k, x) in vals.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
@@ -32758,5 +32846,265 @@ mod peg_wave1_tests {
         assert_eq!(sampler_as_data_resolved(), r1);
         assert_eq!(sampler_as_data_refusals(), f1);
         assert!(!psv_has_srv(&dead.dxil, SAMPLER_DATA_SPACE, u32::from(SAMPLER_DATA_SLOT)));
+    }
+
+    #[test]
+    fn c4_amd_resource_heap_buffer_load_dispatches_cbv_and_preserves_nvidia() {
+        use super::{
+            HwStage, NativeProgram, RootType, StageIo, TEST_AMD_CBV_RAW_LOAD, TEST_HOST_AMD,
+        };
+        use crate::native::RootParam;
+
+        const fn s_mov_b32(dst: u8, imm: u32) -> [u32; 2] {
+            [0xBE80_03FF | (dst as u32) << 16, imm]
+        }
+        const fn s_load_dwordx4_at(dst: u8, base: u8, soffset: u8) -> [u32; 2] {
+            [
+                0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+                (soffset as u32) << 25,
+            ]
+        }
+        const fn mubuf(op: u8, vdata: u8, vaddr: u8, srsrc: u8, offen: bool, byte_off: u16) -> [u32; 2] {
+            [
+                0x38 << 26
+                    | (op as u32 >> 7 & 1) << 25
+                    | (op as u32 & 0x7F) << 18
+                    | (offen as u32) << 12
+                    | (byte_off as u32 & 0xFFF),
+                0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+            ]
+        }
+        const fn v_mov_b32_imm(vdst: u8, imm: u32) -> [u32; 2] {
+            [0x7E00_02FF | (vdst as u32) << 17, imm]
+        }
+        const S_ENDPGM: u32 = 0xBF81_0000;
+
+        let lower_case = |load_op: u8, byte_off: u16, offen: bool, amd: bool, cbv_on: bool| -> Vec<u8> {
+            let mut words = Vec::new();
+            // Load descriptor from ResourceHeap (`s[0:1] + 0x80`), then issue read-only
+            // `buffer_load_{ubyte,ushort,dwordx2}` and export `v0..v3` to mrt0 so DCE keeps it.
+            words.extend_from_slice(&s_mov_b32(1, 0));
+            words.extend_from_slice(&s_mov_b32(2, 0x80));
+            words.extend_from_slice(&s_load_dwordx4_at(8, 0, 2));
+            if offen {
+                words.extend_from_slice(&v_mov_b32_imm(2, 0));
+            }
+            words.extend_from_slice(&mubuf(load_op, 0, if offen { 2 } else { 0 }, 8, offen, byte_off));
+            words.extend_from_slice(&[0xF800_180F, 0x0302_0100, S_ENDPGM]);
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![RootParam {
+                    root: RootType::ResourceHeap,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                used: Vec::new(),
+                io: StageIo::Ps {
+                    inputs: Vec::new(),
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    cb_shader_mask: 0,
+                    patches: Vec::new(),
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let target = super::SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = crate::structure::structure(&p).expect("structure");
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = crate::io::raise(&p, &native).expect("io::raise");
+            let prev_amd = TEST_HOST_AMD.replace(Some(amd));
+            let prev_cbv = TEST_AMD_CBV_RAW_LOAD.replace(Some(cbv_on));
+            let out = super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: vec![target],
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            TEST_HOST_AMD.set(prev_amd);
+            TEST_AMD_CBV_RAW_LOAD.set(prev_cbv);
+            out.dxil
+        };
+
+        let mut validator = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        )
+        .ok();
+        let cbv_bit_dec = super::super::shader::VIEW_CONSTANT.to_string();
+        let stride_bits_dec = super::super::shader::VIEW_STRIDE_BITS.to_string();
+
+        for (label, load_op, byte_off, offen) in [
+            ("ubyte", 0x08u8, 19u16, false),
+            ("ushort_straddle", 0x0au8, 15u16, false),
+            ("dwordx2_span", 0x0du8, 12u16, false),
+        ] {
+            let mut amd_on = lower_case(load_op, byte_off, offen, true, true);
+            let mut amd_off = lower_case(load_op, byte_off, offen, true, false);
+            let mut nv = lower_case(load_op, byte_off, offen, false, true);
+            let nv_off = lower_case(load_op, byte_off, offen, false, false);
+            assert_eq!(nv, nv_off, "{label}: NVIDIA DXIL must ignore LARP_AMD_CBV_RAW_LOAD");
+
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut amd_on)
+                    .unwrap_or_else(|e| panic!("{label} amd_on failed validation: {e:?}"));
+                v.validate(&mut amd_off)
+                    .unwrap_or_else(|e| panic!("{label} amd_off failed validation: {e:?}"));
+                v.validate(&mut nv)
+                    .unwrap_or_else(|e| panic!("{label} nv failed validation: {e:?}"));
+            }
+
+            if let Some(ir_on) = crate::emit::dxc_opt::disassemble_dxil(&amd_on) {
+                assert!(
+                    ir_on.contains("dx.op.rawBufferLoad.f32"),
+                    "{label} amd_on missing rawBufferLoad.f32:\n{ir_on}"
+                );
+                assert!(
+                    ir_on.contains("dx.op.cbufferLoadLegacy.i32"),
+                    "{label} amd_on missing cbufferLoadLegacy.i32:\n{ir_on}"
+                );
+                assert!(
+                    ir_on.contains(&stride_bits_dec) && ir_on.contains(&cbv_bit_dec),
+                    "{label} amd_on missing VIEW_STRIDE_BITS/VIEW_CONSTANT tests:\n{ir_on}"
+                );
+                // Ensure the CBV branch reads at the unshifted offset (`raw_off`), never adding
+                // the `VIEW_SHIFT_MASK` raw-view shift into the `cbufferLoadLegacy` row index.
+                let cbv_lines: Vec<&str> = ir_on
+                    .lines()
+                    .filter(|l| l.contains("call ") && l.contains("dx.op.cbufferLoadLegacy.i32"))
+                    .collect();
+                assert_eq!(
+                    cbv_lines.len(),
+                    if label == "ubyte" { 1 } else { 2 },
+                    "{label} unexpected cbufferLoadLegacy count:\n{ir_on}"
+                );
+                let expected_row = (byte_off / 16).to_string();
+                assert!(
+                    cbv_lines.iter().any(|l| l.contains(&format!(", i32 {expected_row})"))),
+                    "{label} cbufferLoadLegacy should use unshifted row {expected_row} (no view_shift):\n{cbv_lines:?}\n{ir_on}"
+                );
+                if label == "ushort_straddle" {
+                    let next_row = ((byte_off + 1) / 16).to_string();
+                    assert!(
+                        cbv_lines.iter().any(|l| l.contains(&format!(", i32 {next_row})"))),
+                        "{label} missing straddling CBV row {next_row}:\n{cbv_lines:?}"
+                    );
+                }
+                if label == "dwordx2_span" {
+                    let next_row = ((byte_off + 4) / 16).to_string();
+                    assert!(
+                        cbv_lines.iter().any(|l| l.contains(&format!(", i32 {next_row})"))),
+                        "{label} missing second spanned CBV row {next_row}:\n{cbv_lines:?}"
+                    );
+                }
+                // Sanity: rawBufferLoad still receives the `(word >> 25) & 12` view_shift
+                // (proving `raw_off` and shifted `off` remain cleanly separated).
+                assert!(
+                    ir_on.contains("lshr i32") && ir_on.contains(", 25") && ir_on.contains(", 12"),
+                    "{label} expected raw path to keep view_shift:\n{ir_on}"
+                );
+            }
+            if let Some(ir_off) = crate::emit::dxc_opt::disassemble_dxil(&amd_off) {
+                assert!(ir_off.contains("dx.op.rawBufferLoad.f32"), "{label} amd_off missing rawBufferLoad");
+                assert!(
+                    !ir_off.contains("dx.op.cbufferLoadLegacy.i32"),
+                    "{label} amd_off must not emit cbufferLoadLegacy:\n{ir_off}"
+                );
+            }
+            if let Some(ir_nv) = crate::emit::dxc_opt::disassemble_dxil(&nv) {
+                assert!(ir_nv.contains("dx.op.rawBufferLoad.f32"), "{label} nv missing rawBufferLoad");
+                assert!(
+                    !ir_nv.contains("dx.op.cbufferLoadLegacy.i32"),
+                    "{label} nv must not emit cbufferLoadLegacy:\n{ir_nv}"
+                );
+                assert!(
+                    !ir_nv.contains(&cbv_bit_dec),
+                    "{label} nv must not reference VIEW_CONSTANT:\n{ir_nv}"
+                );
+            }
+        }
+        assert!(crate::SWITCHES.contains(&"LARP_AMD_CBV_RAW_LOAD"));
+    }
+
+    #[test]
+    fn c4_host_native_16bit_verified_respects_fp16_probe() {
+        use super::{
+            TEST_NATIVE_16BIT, TEST_NATIVE_NARROW, TEST_NATIVE16, TEST_NATIVE16_SET,
+            host_native_16bit_verified, native_half_enabled, native_narrow_enabled,
+        };
+        struct Restore(Option<bool>, Option<bool>, Option<bool>, Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_NATIVE_16BIT.set(self.0);
+                TEST_NATIVE16.set(self.1);
+                TEST_NATIVE16_SET.set(self.2);
+                TEST_NATIVE_NARROW.set(self.3);
+            }
+        }
+        let _restore = Restore(
+            TEST_NATIVE_16BIT.get(),
+            TEST_NATIVE16.get(),
+            TEST_NATIVE16_SET.get(),
+            TEST_NATIVE_NARROW.get(),
+        );
+        TEST_NATIVE_NARROW.set(Some(true));
+
+        // Unprobed + hw_16bit=true -> offline tests keep native 16-bit enabled.
+        TEST_NATIVE_16BIT.set(Some(true));
+        TEST_NATIVE16_SET.set(Some(false));
+        TEST_NATIVE16.set(Some(false));
+        assert!(host_native_16bit_verified());
+        assert!(native_narrow_enabled());
+        assert!(native_half_enabled());
+
+        // Probed + passed (e.g. RTX 3080 Ti / 5060 Ti) -> true.
+        TEST_NATIVE16_SET.set(Some(true));
+        TEST_NATIVE16.set(Some(true));
+        assert!(host_native_16bit_verified());
+        assert!(native_narrow_enabled());
+        assert!(native_half_enabled());
+
+        // Probed + failed (e.g. RX 6700 XT) -> ALL native f16 gates disabled.
+        TEST_NATIVE16.set(Some(false));
+        assert!(!host_native_16bit_verified());
+        assert!(!native_half_enabled());
+        assert!(!native_narrow_enabled());
+        assert!(!super::super::f16_native_opt());
+        assert!(!super::super::f16_rne_opt());
+        assert!(!super::super::f16_ops());
+        assert!(!super::super::f16_widen_opt());
+
+        // hw_16bit=false (e.g. GTX 1080 Pascal) -> false regardless of probe bit.
+        TEST_NATIVE_16BIT.set(Some(false));
+        TEST_NATIVE16.set(Some(true));
+        assert!(!host_native_16bit_verified());
+        assert!(!native_half_enabled());
+        assert!(!native_narrow_enabled());
+        assert!(!super::super::f16_native_opt());
+        assert!(!super::super::f16_rne_opt());
+        assert!(!super::super::f16_ops());
+        assert!(!super::super::f16_widen_opt());
     }
 }
