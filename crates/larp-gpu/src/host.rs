@@ -39480,10 +39480,13 @@ impl Meter {
             crate::nullviews::line(frames);
         }
         crate::overlay::perf::second(card_clock_line(frames, ms, [cpu, gpu]), copy_mb, cpu);
+        // Runs outside `if debug_on` so `LARP_VRAM_BREAKDOWN=1` and the first
+        // over-budget `WARN` (`W11E++-1`) fire at INFO; `hostmem::second()` has
+        // its own fast early-return.
+        crate::hostmem::second();
         // Offload 1-second periodic maintenance off the presenting thread (`larp-housekeeping`).
         let mut housekeeping_woken = false;
         if debug_on {
-            crate::hostmem::second();
             crate::heapfeed::line(frames);
             copy_line(frames);
             presents_ahead_line();

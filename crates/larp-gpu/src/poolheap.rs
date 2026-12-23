@@ -425,8 +425,15 @@ pub(crate) fn span_of(resource: &ID3D12Resource) -> Option<(usize, u64, u64)> {
 /// asynchronously boot-preallocated `ID3D12Heap`s eliminates the `83-122 ms` mid-frame
 /// `create_heap` stall completely.
 const DEFAULT_SLAB_BYTES: u64 = 128 << 20;
+const DEFAULT_SLAB_BYTES_ULTRA_LOW_VRAM: u64 = 64 << 20;
 const DEFAULT_ALIAS_HEAP_MAX_MB: u64 = 512;
 const BOOT_SLAB_ALIGN: u64 = 4 << 20;
+
+fn is_ultra_low_vram() -> bool {
+    crate::cardmem::cached_figures()
+        .or_else(crate::cardmem::figures)
+        .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget))
+}
 
 /// Resolves the maximum placed alias-pool heap size (`LARP_ALIAS_HEAP_MAX_MB`,
 /// default `512 MiB`, `0` disables the extra cap — `60-vodka-rdna c020da7`, `W16C-3`).
@@ -438,11 +445,16 @@ fn alias_heap_max_bytes_for(raw: Option<&str>) -> u64 {
     }
 }
 
-fn effective_slab_bytes(slab_raw: Option<&str>, max_raw: Option<&str>) -> u64 {
+fn effective_slab_bytes_for(slab_raw: Option<&str>, max_raw: Option<&str>, ultra_low_vram: bool) -> u64 {
+    let default_slab = if ultra_low_vram {
+        DEFAULT_SLAB_BYTES_ULTRA_LOW_VRAM
+    } else {
+        DEFAULT_SLAB_BYTES
+    };
     let slab = match slab_raw.and_then(|v| v.trim().parse::<u64>().ok()) {
         Some(0) => 0,
         Some(mb) => mb.clamp(32, 512) << 20,
-        None => DEFAULT_SLAB_BYTES,
+        None => default_slab,
     };
     let max_bytes = alias_heap_max_bytes_for(max_raw);
     match (slab, max_bytes) {
@@ -453,14 +465,31 @@ fn effective_slab_bytes(slab_raw: Option<&str>, max_raw: Option<&str>) -> u64 {
     }
 }
 
+fn prewarm_count_for(
+    env_raw: Option<&str>,
+    low_vram: bool,
+    mid_or_low_vram: bool,
+    ultra_low_vram: bool,
+) -> usize {
+    match env_raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) => n.min(12),
+        None if ultra_low_vram => 0,
+        None if low_vram => 3,
+        None if mid_or_low_vram => 8,
+        None => 10,
+    }
+}
+
 fn slab_bytes() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
         let slab_raw = std::env::var("LARP_POOLHEAP_SLAB_MB").ok();
         let max_raw = std::env::var("LARP_ALIAS_HEAP_MAX_MB").ok();
-        let bytes = effective_slab_bytes(slab_raw.as_deref(), max_raw.as_deref());
+        let ultra_low_vram = is_ultra_low_vram();
+        let bytes = effective_slab_bytes_for(slab_raw.as_deref(), max_raw.as_deref(), ultra_low_vram);
         tracing::info!(
             slab_mb = bytes >> 20,
+            ultra_low_vram,
             "alias pool: max placed heap split size (LARP_POOLHEAP_SLAB_MB / LARP_ALIAS_HEAP_MAX_MB)"
         );
         bytes
@@ -488,18 +517,23 @@ pub(crate) fn prewarm_slabs(device: &windows::Win32::Graphics::Direct3D12::ID3D1
     if crate::hostcaps::of(device).heap_tier < D3D12_RESOURCE_HEAP_TIER_2.0 {
         return;
     }
-    let count: usize = match std::env::var("LARP_POOLHEAP_PREALLOC").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
-        Some(n) => n.min(12),
-        None => {
-            if crate::cardmem::low_vram() {
-                3
-            } else if crate::cardmem::mid_or_low_vram() {
-                8
-            } else {
-                10
-            }
-        }
-    };
+    let prealloc_raw = std::env::var("LARP_POOLHEAP_PREALLOC").ok();
+    let ultra_low_vram = is_ultra_low_vram();
+    let low_vram = crate::cardmem::low_vram();
+    let mid_or_low_vram = crate::cardmem::mid_or_low_vram();
+    let count = prewarm_count_for(
+        prealloc_raw.as_deref(),
+        low_vram,
+        mid_or_low_vram,
+        ultra_low_vram,
+    );
+    tracing::info!(
+        prewarm_count = count,
+        slab_mb = sb >> 20,
+        low_vram,
+        ultra_low_vram,
+        "alias pool: boot slab prewarm plan (LARP_POOLHEAP_PREALLOC)"
+    );
     if count == 0 {
         return;
     }
@@ -4065,13 +4099,31 @@ mod tests {
 
     #[test]
     fn alias_heap_max_mb_caps_slab_bytes_and_defaults_to_512_mib() {
-        use super::{DEFAULT_SLAB_BYTES, effective_slab_bytes};
-        assert_eq!(effective_slab_bytes(None, None), DEFAULT_SLAB_BYTES);
-        assert_eq!(effective_slab_bytes(Some("0"), None), 512 << 20);
-        assert_eq!(effective_slab_bytes(Some("0"), Some("0")), 0);
-        assert_eq!(effective_slab_bytes(Some("512"), Some("256")), 256 << 20);
-        assert_eq!(effective_slab_bytes(Some("64"), Some("512")), 64 << 20);
-        assert_eq!(effective_slab_bytes(Some("256"), Some("0")), 256 << 20);
+        use super::{
+            DEFAULT_SLAB_BYTES, DEFAULT_SLAB_BYTES_ULTRA_LOW_VRAM, effective_slab_bytes_for,
+            prewarm_count_for,
+        };
+        assert_eq!(effective_slab_bytes_for(None, None, false), DEFAULT_SLAB_BYTES);
+        assert_eq!(
+            effective_slab_bytes_for(None, None, true),
+            DEFAULT_SLAB_BYTES_ULTRA_LOW_VRAM
+        );
+        assert_eq!(effective_slab_bytes_for(Some("0"), None, false), 512 << 20);
+        assert_eq!(effective_slab_bytes_for(Some("0"), Some("0"), false), 0);
+        assert_eq!(effective_slab_bytes_for(Some("512"), Some("256"), false), 256 << 20);
+        assert_eq!(effective_slab_bytes_for(Some("64"), Some("512"), false), 64 << 20);
+        assert_eq!(effective_slab_bytes_for(Some("256"), Some("0"), false), 256 << 20);
+        assert_eq!(effective_slab_bytes_for(Some("128"), None, true), 128 << 20);
+        assert_eq!(effective_slab_bytes_for(None, Some("32"), true), 32 << 20);
+
+        assert_eq!(prewarm_count_for(None, true, true, true), 0);
+        assert_eq!(prewarm_count_for(None, false, true, true), 0);
+        assert_eq!(prewarm_count_for(None, true, true, false), 3);
+        assert_eq!(prewarm_count_for(None, false, true, false), 8);
+        assert_eq!(prewarm_count_for(None, false, false, false), 10);
+        assert_eq!(prewarm_count_for(Some("4"), true, true, true), 4);
+        assert_eq!(prewarm_count_for(Some("20"), false, false, false), 12);
+        assert_eq!(prewarm_count_for(Some("bad"), true, true, true), 0);
     }
 
     #[test]

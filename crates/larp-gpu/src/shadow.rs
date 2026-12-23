@@ -422,6 +422,46 @@ const CARD_LEAST: u64 = 1 << 20;
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
 const CARD_MOST_LOW_VRAM: u64 = 384 << 20;
+const CARD_MOST_ULTRA_LOW_VRAM: u64 = 128 << 20;
+
+/// Resolves the card-side copy byte cap (`LARP_SHADOW_CARD_MOST_MB`, `0` disables
+/// card-side copies). On `<= 4.5 GiB` GPUs (`ultra_low_vram`), defaults to `128 MiB`
+/// to save `~256-512 MiB` VRAM (including before-twins) vs `384 MiB` on `low_vram`.
+fn card_most_bytes_for(low_vram: bool, ultra_low_vram: bool, env_mb: Option<&str>) -> u64 {
+    if let Some(mb) = env_mb.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return mb.min(4096) << 20;
+    }
+    if ultra_low_vram {
+        CARD_MOST_ULTRA_LOW_VRAM
+    } else if low_vram {
+        CARD_MOST_LOW_VRAM
+    } else {
+        CARD_MOST
+    }
+}
+
+fn card_most_bytes() -> u64 {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let env_raw = ENV.get_or_init(|| std::env::var("LARP_SHADOW_CARD_MOST_MB").ok());
+    let figs = crate::cardmem::cached_figures().or_else(crate::cardmem::figures);
+    let ultra_low = figs.is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
+    let low = crate::cardmem::low_vram();
+    let most = card_most_bytes_for(low, ultra_low, env_raw.as_deref());
+    if !LOGGED.load(Ordering::Relaxed)
+        && (figs.is_some() || env_raw.is_some())
+        && !LOGGED.swap(true, Ordering::Relaxed)
+    {
+        tracing::info!(
+            card_most_mb = most >> 20,
+            low_vram = low,
+            ultra_low_vram = ultra_low,
+            env_override = env_raw.as_deref().unwrap_or(""),
+            "shadow: card-side copy cap (LARP_SHADOW_CARD_MOST_MB)"
+        );
+    }
+    most
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -470,8 +510,8 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
     let least = CARD_LEAST;
-    let most = if crate::cardmem::low_vram() { CARD_MOST_LOW_VRAM } else { CARD_MOST };
-    if size < least || size >= 1 << 30 {
+    let most = card_most_bytes();
+    if most == 0 || size < least || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
@@ -12696,8 +12736,9 @@ pub(crate) fn place_can_move(copy: &Arc<Shadow>, bytes: u64) -> bool {
         let most = window_mapped_limit();
         MAPPED[0].load(Ordering::Relaxed) + bytes <= most
     } else {
-        let most = if crate::cardmem::low_vram() { CARD_MOST_LOW_VRAM } else { CARD_MOST };
-        (CARD_LEAST..1 << 30).contains(&bytes)
+        let most = card_most_bytes();
+        most > 0
+            && (CARD_LEAST..1 << 30).contains(&bytes)
             && host.card_ready()
             && CARD_BYTES[0].load(Ordering::Relaxed) + bytes <= most
     }
@@ -14932,5 +14973,18 @@ mod shadow_dir_tests {
         // Exact 256 B multiple requires zero extra bytes.
         assert_eq!(card_srv_padded_plan_with(256, 256, true), Some((256, 0, 256)));
         assert_eq!(card_srv_padded_plan_with(512, 512, true), Some((512, 0, 512)));
+    }
+
+    #[test]
+    fn card_most_bytes_selects_ultra_low_low_high_and_env_override() {
+        use super::{CARD_MOST, CARD_MOST_LOW_VRAM, CARD_MOST_ULTRA_LOW_VRAM, card_most_bytes_for};
+        assert_eq!(card_most_bytes_for(false, false, None), CARD_MOST);
+        assert_eq!(card_most_bytes_for(true, false, None), CARD_MOST_LOW_VRAM);
+        assert_eq!(card_most_bytes_for(true, true, None), CARD_MOST_ULTRA_LOW_VRAM);
+        assert_eq!(card_most_bytes_for(false, true, None), CARD_MOST_ULTRA_LOW_VRAM);
+        assert_eq!(card_most_bytes_for(true, true, Some("0")), 0);
+        assert_eq!(card_most_bytes_for(true, true, Some(" 256 ")), 256 << 20);
+        assert_eq!(card_most_bytes_for(false, false, Some("9999")), 4096 << 20);
+        assert_eq!(card_most_bytes_for(true, false, Some("bad")), CARD_MOST_LOW_VRAM);
     }
 }

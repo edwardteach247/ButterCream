@@ -422,8 +422,10 @@ const ULTRA_LOW_FLOOR: u64 = 640 << 20;
 const ULTRA_LOW_CAP: u64 = 1024 << 20;
 
 /// `LARP_ULTRA_LOW_VRAM_STREAM` (default ON unless `0|off|false|no`):
-/// extends `85-vodka-slim`'s `< 5632 MiB` tier to `< 4096 MiB` discrete cards and arms
-/// an elastic pool cap (`ultra_low_pool_cap`). Zero effect on `>= 4096 MiB` GPUs.
+/// extends `85-vodka-slim`'s `< 5632 MiB` category soft-budget scaling tier to `< 4096 MiB`
+/// discrete cards. The pool hard cap stays intact by default unless explicitly requested via
+/// `--stream-budget` or `LARP_STREAM_HARD_CAP=1` (which uses [`ultra_low_pool_cap`]).
+/// Zero effect on `>= 4096 MiB` GPUs.
 pub(crate) fn ultra_low_vram_stream_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -433,13 +435,33 @@ pub(crate) fn ultra_low_vram_stream_enabled() -> bool {
     })
 }
 
-/// Elastic pool hard cap for `< 4096 MiB` discrete cards: `room / 2`, floored at the
-/// category soft target `asked` and clamped to `<= own`. On a 3 GB GTX 970M
-/// (`room = 2564 MiB`), `asked = 854 MiB` and `pool_cap = 1282 MiB` — keeps headroom above
-/// both Series S (`420 MiB`) and Series X (`900 MiB`) `fxdb` while arming `elastic_tick`
-/// so the title cannot allocate blindly up to `3977 MiB`.
+/// Elastic pool hard cap for `< 4096 MiB` discrete cards when `LARP_STREAM_HARD_CAP=1`
+/// is explicitly set: `room / 2`, floored at the category soft target `asked` and clamped
+/// to `<= own`. On a 3 GB GTX 970M (`room = 2564 MiB`), `asked = 854 MiB` and
+/// `pool_cap = 1282 MiB` — not enabled automatically because lowering `t.budget` stalled
+/// `series-x` menu entry (`streaming pause held budget to 746 MB`).
 fn ultra_low_pool_cap(room: u64, asked: u64, own: u64) -> u64 {
     ((room / 2) & !0xFFFF).max(asked).min(own)
+}
+
+fn resolve_hard_cap(
+    requested: u64,
+    env_hard_cap: Option<bool>,
+    ultra_low_discrete_room: Option<u64>,
+    asked: u64,
+    own: u64,
+) -> (bool, u64, bool) {
+    if requested != 0 {
+        (true, asked, false)
+    } else if env_hard_cap == Some(true) {
+        if let Some(room) = ultra_low_discrete_room {
+            (true, ultra_low_pool_cap(room, asked, own), true)
+        } else {
+            (true, asked, false)
+        }
+    } else {
+        (false, 0, false)
+    }
 }
 
 fn auto_stream_budget_with_ultra(
@@ -694,15 +716,7 @@ fn lower_budget(arena_len: u64) {
     }
     let env_hard_cap = hard_cap_env();
     let (lower_hard_cap, pool_cap, is_ultra_low_cap) =
-        if requested != 0 || env_hard_cap == Some(true) {
-            (true, asked, false)
-        } else if env_hard_cap == Some(false) {
-            (false, 0, false)
-        } else if let Some(room) = ultra_low_discrete_room {
-            (true, ultra_low_pool_cap(room, asked, own), true)
-        } else {
-            (false, 0, false)
-        };
+        resolve_hard_cap(requested, env_hard_cap, ultra_low_discrete_room, asked, own);
     if lower_hard_cap {
         // SAFETY: the title's pool budget, as above.
         unsafe { (t.budget as *mut u64).write_volatile(pool_cap) };
@@ -744,6 +758,20 @@ fn lower_budget(arena_len: u64) {
             "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
             own >> 20,
             pool_cap >> 20,
+            source,
+            mb(0),
+            mb(1)
+        );
+    } else if let Some(room) = ultra_low_discrete_room {
+        tracing::info!(
+            asked_mb = asked >> 20,
+            own_mb = own >> 20,
+            room_mb = room >> 20,
+            ultra_low = true,
+            hard_cap_lowered = false,
+            "streamed memory: ultra-low-VRAM (<4 GiB) scaled category budgets to {} MB while keeping the title's {} MB pool hard cap intact ({}; set LARP_STREAM_HARD_CAP=1 to also cap pool): {} MB -> {} MB",
+            asked >> 20,
+            own >> 20,
             source,
             mb(0),
             mb(1)
@@ -4851,6 +4879,29 @@ mod tests {
         // Never raises above `own` and never drops below `asked`.
         assert_eq!(ultra_low_pool_cap(2_564 * MIB, gtx970m, 1_000 * MIB), 1_000 * MIB);
         assert_eq!(ultra_low_pool_cap(1_024 * MIB, 640 * MIB, 3_977 * MIB), 640 * MIB);
+
+        // Cycle 2 fix: ultra-low-VRAM keeps soft category scaling without auto-lowering `t.budget`
+        // unless `--stream-budget` or `LARP_STREAM_HARD_CAP=1` is explicitly requested.
+        assert_eq!(
+            resolve_hard_cap(0, None, Some(2_564 * MIB), gtx970m, 3_977 * MIB),
+            (false, 0, false)
+        );
+        assert_eq!(
+            resolve_hard_cap(0, Some(false), Some(2_564 * MIB), gtx970m, 3_977 * MIB),
+            (false, 0, false)
+        );
+        assert_eq!(
+            resolve_hard_cap(0, Some(true), Some(2_564 * MIB), gtx970m, 3_977 * MIB),
+            (true, 1_282 * MIB, true)
+        );
+        assert_eq!(
+            resolve_hard_cap(0, Some(true), None, 2_400 * MIB, 3_977 * MIB),
+            (true, 2_400 * MIB, false)
+        );
+        assert_eq!(
+            resolve_hard_cap(1_500 * MIB, None, Some(2_564 * MIB), 1_500 * MIB, 3_977 * MIB),
+            (true, 1_500 * MIB, false)
+        );
 
         // Series S `[1029, 96, 100, 80, 100, 16, 8, 16, 1, 0]` (`own = 3,977 MiB`):
         // small categories (41 MiB total) stay 100% intact, Cat 0 scales into 200..350 MiB,
