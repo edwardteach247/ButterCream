@@ -3,12 +3,13 @@
 //! Clean-room design after `DanShag/deVIant` (`e55e973`, GPL-3.0-or-later):
 //! - Zero compute shader pass, zero UAV scratch VRAM, zero CS->VS barriers, zero extra root params.
 //! - Direct `DispatchMesh(gx, 1, 1)` becomes `DrawInstanced(vertices_per_group, gx, 0, 0)` on
-//!   `D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST`.
+//!   `D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST` (topology deduplicated via `State::v2_bind`).
 //! - Indirect `ExecuteIndirect` mesh draws rewrite 3-dword `[gx, gy, gz]` records into 4-dword
 //!   `D3D12_DRAW_ARGUMENTS` `[verts_per_group, clamped_gx, 0, 0]` via `crate::indirect`'s
-//!   `cs_5_1` clamp shader (`CORNER_MESH_EXPAND`), preserving `count_buf` and budget limits.
+//!   `cs_5_1` clamp shader (`CORNER_MESH_EXPAND`, using budget-free `CORNER_MESH_NO_BUDGET`
+//!   when `LARP_CORNER_INDIRECT_OPT` is ON and `!diagnostics`), preserving `count_buf`,
+//!   `MAX_MESH_1D`, and per-record vertex bounds.
 
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 
@@ -147,13 +148,16 @@ where
 }
 
 /// Emits a direct Corner `vs_6_6` mesh draw (`DrawInstanced(vertices_per_group, gx, 0, 0)`).
+///
+/// Caller must ensure `D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST` is already bound on `list`
+/// (routed through `draw::State::ensure_corner_triangle_topology` to elide redundant
+/// `IASetPrimitiveTopology` calls).
 pub(crate) fn dispatch_corner_mesh(list: &HostList, vertices_per_group: u32, group_count_x: u32) {
     if vertices_per_group == 0 || group_count_x == 0 {
         return;
     }
-    // SAFETY: live open graphics command list with Corner VS PSO bound.
+    // SAFETY: live open graphics command list with Corner VS PSO and TRIANGLELIST topology bound.
     unsafe {
-        list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list.list.DrawInstanced(vertices_per_group, group_count_x, 0, 0);
     }
 }
@@ -218,5 +222,13 @@ mod tests {
         };
         let err = build_corner_mesh_pso(&orig, &empty, |_, _| unreachable!()).unwrap_err();
         assert!(err.contains("empty VS DXIL"));
+    }
+
+    #[test]
+    fn corner_trianglelist_topology_matches_d3d12_value_4() {
+        assert_eq!(
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0,
+            4
+        );
     }
 }

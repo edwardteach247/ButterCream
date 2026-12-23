@@ -60,7 +60,10 @@ cbuffer Record : register(b0) {
     // DispatchMesh (x > 0, 0, 0) -> (x, 1, 1) (`WL-A7`, `66-native-runtime-amd`
     // `e84e67cc`). Bit 8: Tier-A Corner Mesh 3-dword `[gx, gy, gz]` -> 4-dword
     // `D3D12_DRAW_ARGUMENTS` `[verts_per_group, gx, 0, 0]` (`NM-2c`; uses bit 8
-    // because bits 6 and 7 are already assigned).
+    // because bits 6 and 7 are already assigned). Bit 10: budget-free Tier-A
+    // Corner Mesh fast rewrite (paired with bit 8, skips `budget` atomics and
+    // group sync while keeping `count_buf`, `MAX_MESH_1D`, 1D normalization, and
+    // a per-record `verts_per_group * gx <= BUDGET` TDR guard).
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -155,6 +158,37 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     dst_args[dst_at + off] = src_args[src_at + off];
                 }
             }
+        }
+        return;
+    }
+    // Bit 8 + Bit 10 (uniform across the dispatch): Tier-A Corner Mesh fast
+    // rewrite without cross-dispatch budget atomics or group sync. Still
+    // validates `count_buf`, `MAX_MESH_1D`, 1D normalization (`64u`/`128u`), and
+    // per-record `verts_per_group * gx <= BUDGET` so garbage records cannot TDR.
+    if ((has_count & 1280u) == 1280u) {
+        if ((has_count & 1u) != 0) {
+            eff_count = min(eff_count, count_buf[count_offset / 4u]);
+        }
+        if (id.x < eff_count) {
+            uint stride_words = stride / 4u;
+            uint src_at = (args_offset / 4u) + id.x * stride_words;
+            uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+            if (g.x > MAX_MESH_1D || verts_per_group == 0u || g.x > (BUDGET / max(verts_per_group, 1u))) {
+                g = uint3(0u, 0u, 0u);
+            } else if ((has_count & 64u) != 0 && g.x != 0u) {
+                g = uint3(g.x, 1u, 1u);
+            } else if ((has_count & 128u) != 0 && g.x != 0u && g.y == 0u && g.z == 0u) {
+                g = uint3(g.x, 1u, 1u);
+            } else if (g.y == 0u || g.z == 0u) {
+                g = uint3(0u, 0u, 0u);
+            }
+            uint draw_at = id.x * 4u;
+            uint gx = g.x;
+            uint vpg = (gx == 0u) ? 0u : verts_per_group;
+            dst_args[draw_at] = vpg;
+            dst_args[draw_at + 1u] = gx;
+            dst_args[draw_at + 2u] = 0u;
+            dst_args[draw_at + 3u] = 0u;
         }
         return;
     }
@@ -1000,6 +1034,103 @@ pub(crate) const CORNER_MESH_EXPAND: u32 = 256;
 /// `D3D12_DISPATCH_ARGUMENTS` `[gx, 1, 1, 0]` at +0 and `D3D12_DRAW_ARGUMENTS`
 /// `[verts_per_group, gx, 0, 0]` at +16, clamping `gx <= max_groups`.
 pub(crate) const EXPANDED_MESH_INDIRECT: u32 = 512;
+/// Fast Tier-A Corner Mesh rewrite without cross-dispatch `budget` atomics or
+/// group sync (`LARP_CORNER_INDIRECT_OPT`, default ON; paired with
+/// [`CORNER_MESH_EXPAND`]).
+pub(crate) const CORNER_MESH_NO_BUDGET: u32 = 1024;
+
+static CORNER_TOPO_ELIDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORNER_INDIRECT_CACHE_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CORNER_INDIRECT_NO_BUDGET: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Default ON (`LARP_CORNER_INDIRECT_OPT=0|off|false|no` disables both the
+/// same-list MRU cache and budget-free `CORNER_MESH_NO_BUDGET` clamp fast path).
+#[inline(always)]
+pub(crate) fn corner_indirect_opt_enabled() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = parse_bool_default_on(
+                std::env::var("LARP_CORNER_INDIRECT_OPT").ok().as_deref(),
+            );
+            tracing::info!(
+                on,
+                "indirect: corner mesh MRU cache & budget-free rewrite (LARP_CORNER_INDIRECT_OPT)"
+            );
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+/// Stage 0 counter: redundant `IASetPrimitiveTopology(TRIANGLELIST)` elided on `CornerVs`.
+#[inline]
+pub(crate) fn note_corner_topo_elided() {
+    let n = CORNER_TOPO_ELIDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(100_000) {
+        report_corner_indirect_stats();
+    }
+}
+
+/// Stage 0 counter: indirect `CornerVs` same-list MRU cache hits.
+#[inline]
+pub(crate) fn note_corner_indirect_cache_hit() {
+    let n = CORNER_INDIRECT_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(10_000) {
+        report_corner_indirect_stats();
+    }
+}
+
+/// Stage 0 counter: indirect `CornerVs` expansions routed via budget-free `CORNER_MESH_NO_BUDGET`.
+#[inline]
+pub(crate) fn note_corner_indirect_no_budget() {
+    let n = CORNER_INDIRECT_NO_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(10_000) {
+        report_corner_indirect_stats();
+    }
+}
+
+/// Snapshot of `(corner_topo_elided, corner_indirect_cache_hits, corner_indirect_no_budget)`.
+pub(crate) fn corner_indirect_stats() -> (u64, u64, u64) {
+    (
+        CORNER_TOPO_ELIDED.load(std::sync::atomic::Ordering::Relaxed),
+        CORNER_INDIRECT_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        CORNER_INDIRECT_NO_BUDGET.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn report_corner_indirect_stats() {
+    let (corner_topo_elided, corner_indirect_cache_hits, corner_indirect_no_budget) =
+        corner_indirect_stats();
+    tracing::info!(
+        corner_topo_elided,
+        corner_indirect_cache_hits,
+        corner_indirect_no_budget,
+        "corner mesh indirect opt counters (LARP_CORNER_INDIRECT_OPT)"
+    );
+}
+
+#[inline]
+const fn corner_mesh_expand_how(no_budget: bool) -> u32 {
+    if no_budget {
+        CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET | ONE_DIM_MESH
+    } else {
+        CORNER_MESH_EXPAND | ONE_DIM_MESH
+    }
+}
 
 /// Packs `(verts_per_group, max_groups)` into `verts_per_group` root constant for
 /// [`EXPANDED_MESH_INDIRECT`]: low 12 bits hold `verts_per_group` (`<= 3,069`),
@@ -1157,9 +1288,25 @@ pub(crate) fn rewrite_corner_mesh_record(
     [verts_per_group, gx, 0, 0]
 }
 
+/// Pure reference model of `CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET` matching
+/// `SOURCE`'s `has_count & 1280u == 1280u` branch word-for-word.
+#[cfg(test)]
+pub(crate) fn rewrite_corner_mesh_no_budget_record(
+    src: [u32; 3],
+    verts_per_group: u32,
+    max_mesh_1d: u32,
+    one_dim_x: bool,
+) -> [u32; 4] {
+    const BUDGET: u32 = 1u32 << 29;
+    let over_record_cap =
+        verts_per_group == 0 || src[0] > (BUDGET / verts_per_group.max(1));
+    rewrite_corner_mesh_record(src, verts_per_group, max_mesh_1d, over_record_cap, one_dim_x)
+}
+
 /// Records, in `list`, a `cs_5_1` clamp+rewrite pass converting `records` 3-dword mesh
-/// records `[gx, gy, gz]` (respecting `count_buf` and the per-list budget) into 4-dword
-/// `D3D12_DRAW_ARGUMENTS` `[verts_per_group, clamped_gx, 0, 0]` (`NM-2c`).
+/// records `[gx, gy, gz]` (respecting `count_buf`, `MAX_MESH_1D`, and per-record or
+/// per-list budget limits) into 4-dword `D3D12_DRAW_ARGUMENTS`
+/// `[verts_per_group, clamped_gx, 0, 0]` (`NM-2c`).
 pub(crate) fn expand_corner_mesh_draw(
     list: &HostList,
     src: (&ID3D12Resource, u64),
@@ -1173,9 +1320,23 @@ pub(crate) fn expand_corner_mesh_draw(
     if records == 0 || verts_per_group == 0 {
         return None;
     }
-    let (c, budget) = (clamp()?, list.budget()?);
+    let no_budget = !cfg!(feature = "diagnostics") && corner_indirect_opt_enabled();
+    let how = corner_mesh_expand_how(no_budget);
+    let c = clamp()?;
     let dst_bytes = u64::from(records).checked_mul(16)?;
     let (dst, at) = list.indirect_slot(dst_bytes)?;
+    let budget = if no_budget {
+        debug_assert!(!clamp_uses_budget(how));
+        note_corner_indirect_no_budget();
+        // Neither `SOURCE` (`has_count & 1280u == 1280u`) nor the caller reads or
+        // writes `budget` (`u1`) on this path. Bind the live 4B-aligned scratch UAV
+        // address instead of calling `list.budget()` to avoid `WriteBufferImmediate`,
+        // legacy transitions, and list-close GPU->CPU budget readback copies.
+        // SAFETY: `dst` is a live device-local scratch UAV buffer returned by `indirect_slot`.
+        unsafe { dst.GetGPUVirtualAddress() }.checked_add(at)?
+    } else {
+        list.budget()?
+    };
     clamp_into_at_with_verts(
         list,
         c,
@@ -1184,7 +1345,7 @@ pub(crate) fn expand_corner_mesh_draw(
         src,
         count,
         spec,
-        CORNER_MESH_EXPAND | ONE_DIM_MESH,
+        how,
         verts_per_group,
     )
     .then_some((dst, at))
@@ -1221,13 +1382,15 @@ pub(crate) fn corner_mesh_draw_signature() -> Option<&'static ID3D12CommandSigna
 }
 
 /// Whether clamp mode `how` reads or writes the per-`HostList` `budget` UAV (`u1`).
-/// Zero-GS `TOPO(19)` rect expansion (`RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED`)
-/// returns before touching `budget` in both `SOURCE` and Work Graphs
-/// `IndirectClampSplitNode`, so skipping `HostList::budget()` eliminates lazy
+/// Zero-GS `TOPO(19)` rect expansion (`RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED`) and
+/// budget-free Tier-A Corner Mesh expansion (`CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET`)
+/// return before touching `budget`, so skipping `HostList::budget()` eliminates lazy
 /// `WriteBufferImmediate` + legacy `ResourceBarrier` + list-close readback copies.
 #[inline]
 pub(crate) const fn clamp_uses_budget(how: u32) -> bool {
     (how & (RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED)) == 0
+        && (how & (CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET))
+            != (CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET)
 }
 
 /// Scales a console `TOPO(19)` (`RECTANGLES`) vertex/index count or start offset
@@ -4777,10 +4940,21 @@ mod tests {
 
     #[test]
     fn indirect_clamp_source_compiles_with_rect_expand() {
-        for (fits, diag) in [(true, false), (true, true), (false, false), (false, true)] {
-            match compile_source(SOURCE, fits, diag, false) {
+        for (fits, diag, single) in [
+            (true, false, false),
+            (true, true, false),
+            (false, false, false),
+            (false, true, false),
+            (true, false, true),
+            (true, true, true),
+            (false, false, true),
+            (false, true, true),
+        ] {
+            match compile_source(SOURCE, fits, diag, single) {
                 Ok(code) => assert!(unsafe { code.GetBufferSize() } > 0),
-                Err((e, msg)) => panic!("indirect SOURCE failed (fits={fits}, diag={diag}): {e} {msg:?}"),
+                Err((e, msg)) => panic!(
+                    "indirect SOURCE failed (fits={fits}, diag={diag}, single={single}): {e} {msg:?}"
+                ),
             }
         }
     }
@@ -5027,12 +5201,80 @@ mod tests {
     fn clamp_uses_budget_skips_budget_for_rect_expand_modes() {
         assert!(clamp_uses_budget(0));
         assert!(clamp_uses_budget(IN_PARTS));
+        assert!(clamp_uses_budget(CORNER_MESH_EXPAND));
+        assert!(clamp_uses_budget(CORNER_MESH_EXPAND | ONE_DIM_MESH));
+        assert!(clamp_uses_budget(CORNER_MESH_NO_BUDGET));
         assert!(!clamp_uses_budget(RECT_EXPAND_DRAW));
         assert!(!clamp_uses_budget(RECT_EXPAND_INDEXED));
+        assert!(!clamp_uses_budget(CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET));
+        assert!(!clamp_uses_budget(corner_mesh_expand_how(true)));
+        assert!(clamp_uses_budget(corner_mesh_expand_how(false)));
         // Rect-expand fast path in HLSL must return before touching `budget`.
         let fast_start = SOURCE.find("if ((has_count & 48u) != 0)").expect("rect-expand block");
         let fast_end = SOURCE[fast_start..].find("return;").expect("rect-expand early return");
         assert!(!SOURCE[fast_start..fast_start + fast_end].contains("budget"));
+        // Corner-mesh budget-free fast path must return before touching `budget`
+        // while keeping `count_buf`, `MAX_MESH_1D`, 1D normalization, and per-record cap.
+        assert_eq!(
+            CORNER_MESH_NO_BUDGET
+                & (CORNER_MESH_EXPAND
+                    | EXPANDED_MESH_INDIRECT
+                    | ONE_DIM_MESH
+                    | MESH_1D_ZERO_YZ
+                    | IN_PARTS
+                    | RECT_EXPAND_DRAW
+                    | RECT_EXPAND_INDEXED
+                    | 8
+                    | 1),
+            0
+        );
+        assert!(!workgraph_clamp_eligible(corner_mesh_expand_how(true)));
+        let c_start = SOURCE
+            .find("if ((has_count & 1280u) == 1280u)")
+            .expect("corner-mesh no-budget block");
+        let c_end = SOURCE[c_start..]
+            .find("return;")
+            .expect("corner-mesh no-budget early return");
+        let c_block = &SOURCE[c_start..c_start + c_end];
+        assert!(!c_block.contains("budget"));
+        assert!(c_block.contains("MAX_MESH_1D"));
+        assert!(c_block.contains("count_buf"));
+        assert!(c_block.contains("has_count & 64u"));
+        assert!(c_block.contains("has_count & 128u"));
+        assert!(c_block.contains("BUDGET / max(verts_per_group, 1u)"));
+        assert_eq!(
+            rewrite_corner_mesh_no_budget_record([32, 1, 1], 384, 65_535, true),
+            [384, 32, 0, 0]
+        );
+        assert_eq!(
+            rewrite_corner_mesh_no_budget_record([32, 0, 0], 384, 65_535, true),
+            [384, 32, 0, 0]
+        );
+        assert_eq!(
+            rewrite_corner_mesh_no_budget_record([65_535, 1, 1], 384, 65_535, true),
+            [384, 65_535, 0, 0]
+        );
+        assert_eq!(
+            rewrite_corner_mesh_no_budget_record([65_536, 1, 1], 384, 65_535, true),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(
+            rewrite_corner_mesh_no_budget_record([2_000_000, 1, 1], 384, 16_777_215, true),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(
+            rewrite_corner_mesh_no_budget_record([32, 0, 1], 384, 65_535, false),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(
+            rewrite_corner_mesh_no_budget_record([32, 1, 1], 0, 65_535, true),
+            [0, 0, 0, 0]
+        );
+        assert!(parse_bool_default_on(None));
+        assert!(parse_bool_default_on(Some("1")));
+        assert!(!parse_bool_default_on(Some("0")));
+        assert!(!parse_bool_default_on(Some("off")));
+        let _ = corner_indirect_stats();
     }
 
     #[test]
