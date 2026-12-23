@@ -5041,11 +5041,18 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     removed
 }
 
+static OVERLAP_LEFT_EVICTED: AtomicU64 = AtomicU64::new(0);
+
 /// Removes entries in `[start, start + len)` and claims sole [`Hosted`] owners
 /// via `Arc::into_inner()` strictly after releasing `REGISTRY` (`02-larpcity #489`),
 /// preventing inline `Hosted::drop` under `REGISTRY` and eliminating TOCTOU
 /// `Arc::strong_count == 1` races against concurrent external drops.
 fn release_collecting(start: u64, len: u64, why: usize) -> (u64, Vec<Hosted>) {
+    let partial_unmap = crate::pager::partial_unmap_enabled();
+    release_collecting_inner(start, len, why, partial_unmap)
+}
+
+fn release_collecting_inner(start: u64, len: u64, why: usize, partial_unmap: bool) -> (u64, Vec<Hosted>) {
     if len == 0 {
         return (0, Vec::new());
     }
@@ -5054,7 +5061,7 @@ fn release_collecting(start: u64, len: u64, why: usize) -> (u64, Vec<Hosted>) {
     // The staged views' entries of every view written of the range end,
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
-    let (count, removed_entries, removed_hosted) = {
+    let (count, removed_entries, removed_hosted, overlap_left) = {
         let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         let r = g.get_or_insert_with(|| Registry::counted(&SHOWN));
         let gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
@@ -5064,15 +5071,63 @@ fn release_collecting(start: u64, len: u64, why: usize) -> (u64, Vec<Hosted>) {
             told(*a);
         }
         add(REMOVED, gone.len() as u64);
-        if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
+        let mut overlap_left = Vec::new();
+        if partial_unmap {
+            const MAX_MISSES: usize = 64;
+            const MAX_SCAN_SPAN: u64 = 256 << 20;
+            let same_ns = crate::mips::is_handle(start);
+            let mut misses = 0usize;
+            for (&a, e) in r.entries.range(..start).rev() {
+                if crate::mips::is_handle(a) != same_ns || start.saturating_sub(a) > MAX_SCAN_SPAN {
+                    break;
+                }
+                if e.shape.meets(a, start, end) {
+                    overlap_left.push(a);
+                    misses = 0;
+                } else {
+                    misses += 1;
+                    if misses >= MAX_MISSES {
+                        break;
+                    }
+                }
+            }
+            for &a in &overlap_left {
+                r.remove_entry_into(a, &mut removed_entries);
+                told(a);
+            }
+            if !overlap_left.is_empty() {
+                let evicted_count = overlap_left.len() as u64;
+                add(REMOVED, evicted_count);
+                add(OVERLAP_LEFT, evicted_count);
+                let total = OVERLAP_LEFT_EVICTED.fetch_add(evicted_count, Relaxed) + evicted_count;
+                if total == evicted_count || total == 64 || total == 1024 || total.is_multiple_of(16384) {
+                    tracing::info!(
+                        overlap_left_evicted = total,
+                        count = evicted_count,
+                        start = format_args!("{start:#x}"),
+                        end = format_args!("{end:#x}"),
+                        first_left = format_args!("{:#x}", overlap_left[0]),
+                        "texture events: evicted OVERLAP_LEFT entries spanning freed range (LARP_PAGER_PARTIAL_UNMAP)"
+                    );
+                }
+            }
+        } else if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
             add(OVERLAP_LEFT, 1);
         }
-        let unbind = r.release_slots(start, end);
+        let mut unbind = r.release_slots(start, end);
+        for &a in &overlap_left {
+            if let Some(next) = a.checked_add(1) {
+                unbind.extend(r.release_slots(a, next));
+            }
+        }
         with_queue(|q| {
             // Before the memory goes: a read of it that has not ended is
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
-            for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
+            for p in q.uploads.iter().filter(|p| {
+                (start..end).contains(&p.late.address)
+                    || (!overlap_left.is_empty() && overlap_left.contains(&p.late.address))
+            }) {
                 let Some(bytes) = drop_for_release(&p.late.state, &p.late.settled) else {
                     continue;
                 };
@@ -5091,8 +5146,13 @@ fn release_collecting(start: u64, len: u64, why: usize) -> (u64, Vec<Hosted>) {
         } else {
             std::mem::take(&mut r.evicted_hosted)
         };
-        (gone.len() as u64, removed_entries, removed_hosted)
+        (gone.len() as u64 + overlap_left.len() as u64, removed_entries, removed_hosted, overlap_left)
     };
+    for &a in &overlap_left {
+        if let Some(next) = a.checked_add(1) {
+            crate::descriptor::stage::left(a, next);
+        }
+    }
     // Claim sole ownership outside `REGISTRY` using atomic `Arc::into_inner()`.
     let mut owners = Vec::new();
     for entry in removed_entries {
@@ -5179,6 +5239,116 @@ pub fn video_skipped(why: VideoSkip) {
         },
         1,
     );
+}
+
+#[cfg(test)]
+mod partial_unmap_tests {
+    use super::*;
+
+    fn test_shape(len: u64) -> Arc<Shape> {
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let base = handle_shape(&key, 0).expect("test handle shape");
+        Arc::new(Shape {
+            layout: base.layout.clone(),
+            base: base.base,
+            held: base.held,
+            levels: base.levels,
+            size: len as usize,
+            runs: vec![(0, len)],
+            len,
+            desc: base.desc,
+            footprints: OnceLock::new(),
+        })
+    }
+
+    fn test_entry(hosted: Arc<Hosted>, shape: Arc<Shape>, serial: u64) -> Entry {
+        Entry {
+            key: [0; 14],
+            first: 0,
+            serial,
+            kind: NEW,
+            shape,
+            hosted,
+            hash: None,
+            frame: 0,
+            #[cfg(feature = "diagnostics")]
+            chain: Default::default(),
+        }
+    }
+
+    #[test]
+    fn overlap_left_entries_are_evicted_when_partial_unmap_enabled() {
+        let base = 0x0000_0040_5EED_0000u64;
+        assert!(!crate::mips::is_handle(base));
+        let addr_a = base;
+        let addr_b = base + 0x2000;
+        let addr_c = base + 0x6000;
+        let free_start = base + 0x4000;
+        let free_len = 0x1000;
+        let slot_a = 0x0000_0040_9999_0001u64;
+
+        let shape_a = test_shape(0x5000); // spans [base, base + 0x5000), overlaps [free_start, free_start + 0x1000)
+        let shape_b = test_shape(0x1000); // sits between A and free_start without overlapping
+        let shape_c = test_shape(0x1000); // lies past free_start + free_len
+
+        let hosted_a = Hosted::dummy_for_test();
+        let hosted_b = Hosted::dummy_for_test();
+        let hosted_c = Hosted::dummy_for_test();
+        let late_a = Late::new(hosted_a.clone(), shape_a.clone(), addr_a);
+
+        {
+            let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let r = g.get_or_insert_with(|| Registry::counted(&SHOWN));
+            r.entries.insert(addr_a, test_entry(hosted_a.clone(), shape_a.clone(), 1));
+            r.entries.insert(addr_b, test_entry(hosted_b.clone(), shape_b.clone(), 2));
+            r.entries.insert(addr_c, test_entry(hosted_c.clone(), shape_c.clone(), 3));
+            r.by_handle.insert(slot_a, Shown { address: addr_a, key: [0; 14], view: [0; 10], hosted: hosted_a.clone() });
+            r.by_address.entry(addr_a).or_default().push((slot_a, hosted_a.clone()));
+            r.recompute_title_envelope();
+        }
+        with_queue(|q| {
+            q.uploads.push(Pending { late: late_a.clone(), frame: 0 });
+        });
+
+        // Kill-switch off: legacy behavior keeps overlapping-left entry, slot, and queued upload.
+        let (removed_off, _) = release_collecting_inner(free_start, free_len, UNMAPS, false);
+        assert_eq!(removed_off, 0);
+        {
+            let g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let r = g.as_ref().unwrap();
+            assert!(r.entries.contains_key(&addr_a));
+            assert!(r.entries.contains_key(&addr_b));
+            assert!(r.entries.contains_key(&addr_c));
+            assert!(r.by_address.contains_key(&addr_a));
+        }
+        assert!(matches!(*late_a.state(), Bytes::Waiting));
+
+        // Kill-switch on: evicts A across the non-overlapping sibling B, drops A's queued upload,
+        // and releases A's showing slot into lingering while preserving B and C.
+        let before_evicted = OVERLAP_LEFT_EVICTED.load(Relaxed);
+        let (removed_on, _) = release_collecting_inner(free_start, free_len, UNMAPS, true);
+        assert_eq!(removed_on, 1);
+        assert_eq!(OVERLAP_LEFT_EVICTED.load(Relaxed), before_evicted + 1);
+        assert!(matches!(*late_a.state(), Bytes::Dropped));
+        {
+            let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let r = g.as_mut().unwrap();
+            assert!(!r.entries.contains_key(&addr_a));
+            assert!(r.entries.contains_key(&addr_b));
+            assert!(r.entries.contains_key(&addr_c));
+            assert!(!r.by_address.contains_key(&addr_a));
+            assert!(r.lingering.contains_key(&slot_a));
+            // Clean up synthetic test entries so parallel tests see clean global state.
+            r.entries.remove(&addr_b);
+            r.entries.remove(&addr_c);
+            r.lingering.remove(&slot_a);
+            r.recompute_title_envelope();
+        }
+        with_queue(|q| {
+            q.uploads.retain(|p| p.late.address != addr_a);
+            q.unbind.retain(|(h, _)| *h != slot_a);
+        });
+    }
 }
 
 /// `LARP_WATER_CLEAR` (default ON; `0`/`off`/`false`/`no` disables; `37-legend f097f56`):

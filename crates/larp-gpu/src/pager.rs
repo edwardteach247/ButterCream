@@ -3293,8 +3293,16 @@ impl State {
 
     /// A refused map's slots were never `published` to the title, so no storage
     /// read can target them and rollback skips the in-flight check.
-    fn unslot_with_cap(&mut self, t: &Locked, address: usize, n: u32, what: &str, warm_cap: usize, published: bool) {
-        self.unslot_with_probe(t, address, n, what, warm_cap, published, Self::written_range);
+    fn unslot_with_cap(
+        &mut self,
+        t: &Locked,
+        address: usize,
+        n: u32,
+        what: &str,
+        warm_cap: usize,
+        published: bool,
+    ) -> Option<crate::texevents::UnmapReap> {
+        self.unslot_with_probe(t, address, n, what, warm_cap, published, Self::written_range)
     }
 
     fn unslot_with_probe(
@@ -3306,17 +3314,44 @@ impl State {
         warm_cap: usize,
         published: bool,
         probe: impl Fn(usize, usize) -> bool,
-    ) {
+    ) -> Option<crate::texevents::UnmapReap> {
+        let partial_unmap = partial_unmap_enabled();
+        self.unslot_with_probe_evict(
+            t,
+            address,
+            n,
+            what,
+            warm_cap,
+            published,
+            partial_unmap,
+            probe,
+            |at, len| Some(crate::texevents::unmapped_deferred(at, len)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unslot_with_probe_evict<R>(
+        &mut self,
+        t: &Locked,
+        address: usize,
+        n: u32,
+        what: &str,
+        warm_cap: usize,
+        published: bool,
+        partial_unmap: bool,
+        probe: impl Fn(usize, usize) -> bool,
+        mut evict: impl FnMut(usize, usize) -> Option<R>,
+    ) -> Option<R> {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
-            return;
+            return None;
         };
         let slot = ((address - self.address(page)) / SLOT) as u32;
         if n == 0 || slot + n > 16 || address % SLOT != 0 {
             breach(format_args!(
                 "{what}: {n} slots from {address:#x} do not lie in one small page; nothing is given back"
             ));
-            return;
+            return None;
         }
         if !self.small.contains_key(&page) {
             match self.blocks.get(&page) {
@@ -3330,7 +3365,7 @@ impl State {
                     breach(format_args!(
                         "{what}: {n} slots from {address:#x}, a page that is no small page; nothing is given back"
                     ));
-                    return;
+                    return None;
                 }
             }
         }
@@ -3342,7 +3377,7 @@ impl State {
                  given back",
                 s.used
             ));
-            return;
+            return None;
         }
         if crate::pieces::released(address, (n as usize) << 12) {
             s.had_piece = true;
@@ -3359,7 +3394,22 @@ impl State {
                 add(RESTED_SLOTS, u64::from(written.count_ones()));
             }
             self.set_small(page, s);
-            return;
+            if published && s.gpu && partial_unmap {
+                let bytes = (n as usize) << 12;
+                let count = PARTIAL_UNMAP_EVICTED.fetch_add(1, Relaxed) + 1;
+                let total_bytes = PARTIAL_UNMAP_BYTES.fetch_add(bytes as u64, Relaxed) + bytes as u64;
+                if count == 1 || count == 1024 || count == 65536 || count.is_multiple_of(262_144) {
+                    tracing::info!(
+                        partial_unmap_evicted = count,
+                        partial_unmap_bytes = total_bytes,
+                        at = format_args!("{address:#x}"),
+                        len = bytes,
+                        "streamed: partial-slot GPU unmap eviction (LARP_PAGER_PARTIAL_UNMAP)"
+                    );
+                }
+                return evict(address, bytes);
+            }
+            return None;
         }
         // The entire page now goes through give_with_cap's whole-block check.
         if s.resting != 0 {
@@ -3372,7 +3422,10 @@ impl State {
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
         let at = self.address(page);
-        crate::texevents::unmapped(at, PAGE);
+        if published && s.gpu {
+            return evict(at, PAGE);
+        }
+        None
     }
 }
 
@@ -3814,7 +3867,8 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8, warm_cap: usize) -> (Handed
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                st.unslot_with_cap(t, at, slots_for(s), "a refused map's hand-out back", warm_cap, false);
+                let reap = st.unslot_with_cap(t, at, slots_for(s), "a refused map's hand-out back", warm_cap, false);
+                debug_assert!(reap.is_none());
                 if gpu {
                     freed_gpu_slots = true;
                 } else {
@@ -3870,6 +3924,9 @@ fn slots_for(size: u64) -> u32 {
 
 pub unsafe fn free_map(map: *mut u8) {
     let warm_cap = cached_warm_cap();
+    // Declared before `t` and `g` so any deferred `UnmapReap` drops strictly
+    // after releasing `STATE` and the title's pager lock even on unwind.
+    let mut reaps: Vec<crate::texevents::UnmapReap> = Vec::new();
     let t = Locked::take();
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
@@ -3888,7 +3945,7 @@ pub unsafe fn free_map(map: *mut u8) {
     if kept != 0 && virtuals != 0 {
         let i = virtuals - 1;
         let (at, size) = (field(i, 1) as usize, field(i, 2));
-        trim(st, &t, at, size, kept, warm_cap);
+        trim(st, &t, at, size, kept, warm_cap, &mut reaps);
         freed_cpu_slots = true;
         virtuals -= 1;
     } else if kept != 0 {
@@ -3904,7 +3961,9 @@ pub unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            st.unslot_with_cap(&t, at, slots_for(size), "a map's small chunk", warm_cap, true);
+            if let Some(reap) = st.unslot_with_cap(&t, at, slots_for(size), "a map's small chunk", warm_cap, true) {
+                reaps.push(reap);
+            }
             if gpu {
                 freed_gpu_slots = true;
             } else {
@@ -3930,7 +3989,7 @@ pub unsafe fn free_map(map: *mut u8) {
         t.set_used(before.saturating_sub(exact_bytes));
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
-            crate::texevents::unmapped(at, exact_bytes as usize);
+            reaps.push(crate::texevents::unmapped_deferred(at, exact_bytes as usize));
         }
     }
     st.warm.evict_over(warm_cap, &mut st.pending_decommits);
@@ -3940,10 +3999,21 @@ pub unsafe fn free_map(map: *mut u8) {
     drop(g);
     drop(t);
     finish_decommits(pending);
+    for reap in reaps {
+        reap.reap();
+    }
     notify_freed(freed_budget, freed_cpu_slots, freed_gpu_slots);
 }
 
-fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16, warm_cap: usize) {
+fn trim(
+    st: &mut State,
+    t: &Locked,
+    at: usize,
+    size: u64,
+    kept: u16,
+    warm_cap: usize,
+    reaps: &mut Vec<crate::texevents::UnmapReap>,
+) {
     add(TRIMS, 1);
     if kept > 16 || size > PAGE as u64 {
         breach(format_args!("invalid one-page trim at {at:#x}, {size} bytes to {kept} slots"));
@@ -3969,7 +4039,11 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16, warm_cap: u
             return;
         }
         if kept & 0xF != 0 {
-            st.unslot_with_cap(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim", warm_cap, true);
+            if let Some(reap) =
+                st.unslot_with_cap(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim", warm_cap, true)
+            {
+                reaps.push(reap);
+            }
         }
         return;
     }
@@ -3981,7 +4055,11 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16, warm_cap: u
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        st.unslot_with_cap(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk", warm_cap, true);
+        if let Some(reap) =
+            st.unslot_with_cap(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk", warm_cap, true)
+        {
+            reaps.push(reap);
+        }
     }
 }
 
@@ -4040,6 +4118,29 @@ static REFUSED_FOR_BUDGET: AtomicU64 = AtomicU64::new(0);
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
+/// Stage 0 counters for partial-slot GPU unmap eviction (`LARP_PAGER_PARTIAL_UNMAP`).
+static PARTIAL_UNMAP_EVICTED: AtomicU64 = AtomicU64::new(0);
+static PARTIAL_UNMAP_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn partial_unmap_value(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Runtime kill-switch for partial-slot GPU unmap eviction (default ON;
+/// `LARP_PAGER_PARTIAL_UNMAP=0|off|false|no` restores the legacy skip).
+pub(crate) fn partial_unmap_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_PAGER_PARTIAL_UNMAP").ok();
+        let on = partial_unmap_value(raw.as_deref());
+        tracing::info!(
+            on,
+            "streamed memory: partial-slot GPU unmap eviction (LARP_PAGER_PARTIAL_UNMAP)"
+        );
+        on
+    })
+}
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
@@ -4668,9 +4769,9 @@ mod tests {
         let locked = Locked(t_ref);
         let mut st = State::new(PAGE, 4);
         let b0 = BREACHES.load(Relaxed);
-        trim(&mut st, &locked, PAGE, PAGE as u64, 17, 0);
+        trim(&mut st, &locked, PAGE, PAGE as u64, 17, 0, &mut Vec::new());
         assert_eq!(BREACHES.load(Relaxed), b0 + 1);
-        trim(&mut st, &locked, PAGE, PAGE as u64 + 1, 1, 0);
+        trim(&mut st, &locked, PAGE, PAGE as u64 + 1, 1, 0, &mut Vec::new());
         assert_eq!(BREACHES.load(Relaxed), b0 + 2);
         drop(locked);
     }
@@ -4756,8 +4857,8 @@ mod tests {
                 let st = g.as_mut().unwrap();
                 let a0 = u64::from_le_bytes(m[24..32].try_into().unwrap()) as usize;
                 let a1 = u64::from_le_bytes(m[48..56].try_into().unwrap()) as usize;
-                st.unslot_with_cap(&locked, a0, 1, "test", 0, false);
-                st.unslot_with_cap(&locked, a1, 1, "test", 0, false);
+                let _ = st.unslot_with_cap(&locked, a0, 1, "test", 0, false);
+                let _ = st.unslot_with_cap(&locked, a1, 1, "test", 0, false);
             }
             assert_eq!(USED.load(Relaxed), budget - 2 * PAGE as u64);
 
@@ -4836,8 +4937,8 @@ mod tests {
 
             // Overlapping reads: two on slot 0, one inside slot 1 (leaving slot 2 free).
             reads.borrow_mut().extend([(s0, SLOT), (s0, SLOT), (s1 + 100, SLOT - 100)]);
-            st.unslot_with_probe(&locked, s1, 2, "test", 0, true, probe);
-            st.unslot_with_probe(&locked, s0, 1, "test", 0, true, probe);
+            let _ = st.unslot_with_probe(&locked, s1, 2, "test", 0, true, probe);
+            let _ = st.unslot_with_probe(&locked, s0, 1, "test", 0, true, probe);
             assert_eq!(st.small[&0].resting, 0b011);
             assert_eq!(st.resting_small, vec![0], "page must be listed once");
             // Freeing slot 2 had no read: it is immediately reusable while 0 and 1 stay resting.
@@ -4846,7 +4947,7 @@ mod tests {
 
             // Refused (unpublished) release must never ask probe or mark resting.
             let asks_before = asks.get();
-            st.unslot_with_probe(&locked, got2, 1, "test", 0, false, probe);
+            let _ = st.unslot_with_probe(&locked, got2, 1, "test", 0, false, probe);
             assert_eq!(asks.get(), asks_before);
             assert_eq!(st.small[&0].resting, 0b011);
 
@@ -4880,11 +4981,11 @@ mod tests {
 
             // Last-owner release while a slot still rests removes the page from resting_small.
             reads.borrow_mut().push((s0, SLOT));
-            st.unslot_with_probe(&locked, got0, 1, "test", 0, true, probe);
+            let _ = st.unslot_with_probe(&locked, got0, 1, "test", 0, true, probe);
             assert_eq!(st.resting_small, vec![0]);
-            st.unslot_with_probe(&locked, got1, 1, "test", 0, true, probe);
-            st.unslot_with_probe(&locked, _got2, 1, "test", 0, true, probe);
-            st.unslot_with_probe(&locked, s3, 13, "test", 0, true, probe);
+            let _ = st.unslot_with_probe(&locked, got1, 1, "test", 0, true, probe);
+            let _ = st.unslot_with_probe(&locked, _got2, 1, "test", 0, true, probe);
+            let _ = st.unslot_with_probe(&locked, s3, 13, "test", 0, true, probe);
             assert!(st.resting_small.is_empty());
             assert!(!st.small.contains_key(&0));
             assert_eq!(st.counted, 0);
@@ -4906,5 +5007,147 @@ mod tests {
         assert_eq!(warm_cap_for(true, Some(10 * g), Some((0, 40 * g)), CommitPressure::Normal), 1 << 30);
         assert_eq!(warm_cap_for(true, Some(80 * g), Some((0, 90 * g)), CommitPressure::Normal), WARM_CAP_KEEP);
         assert_eq!(warm_cap_for(true, Some(10 * g + 5), Some((0, 40 * g)), CommitPressure::Normal) % PAGE, 0);
+    }
+}
+
+#[cfg(test)]
+mod partial_unmap_tests {
+    use super::*;
+
+    fn test_title() -> &'static Title {
+        extern "system" fn noop(_: usize) {}
+        static USED: AtomicU64 = AtomicU64::new(0);
+        static BUDGET: AtomicU64 = AtomicU64::new(4 * PAGE as u64);
+        static STARVED: AtomicU8 = AtomicU8::new(0);
+        static PEAK: AtomicU64 = AtomicU64::new(0);
+        static CATS: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
+        static PAUSE: AtomicU8 = AtomicU8::new(0);
+        static TEST_TITLE: OnceLock<Title> = OnceLock::new();
+        TEST_TITLE.get_or_init(|| Title {
+            lock: 0,
+            lock_fn: noop as *const () as usize,
+            unlock_fn: noop as *const () as usize,
+            used: (&raw const USED) as usize,
+            budget: (&raw const BUDGET) as usize,
+            starved: (&raw const STARVED) as usize,
+            peak: (&raw const PEAK) as usize,
+            categories: (&raw const CATS) as usize,
+            pause: (&raw const PAUSE) as usize,
+        })
+    }
+
+    fn reset_title(t: &Title) {
+        // SAFETY: points to statics in `test_title`.
+        unsafe {
+            (*(t.used as *const AtomicU64)).store(0, Relaxed);
+            (*(t.budget as *const AtomicU64)).store(4 * PAGE as u64, Relaxed);
+            (*(t.starved as *const AtomicU8)).store(0, Relaxed);
+            (*(t.peak as *const AtomicU64)).store(0, Relaxed);
+        }
+    }
+
+    struct ReserveGuard(usize);
+    impl Drop for ReserveGuard {
+        fn drop(&mut self) {
+            // SAFETY: matching reservation from VirtualAlloc below.
+            unsafe {
+                windows_sys::Win32::System::Memory::VirtualFree(
+                    self.0 as *mut _,
+                    0,
+                    windows_sys::Win32::System::Memory::MEM_RELEASE,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_slot_gpu_unmap_evicts_only_freed_range_and_respects_gates() {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+        let t_ref = test_title();
+        // SAFETY: private reservation released on drop via ReserveGuard.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        let _guard = ReserveGuard(base);
+
+        // (a) Kill-switch parsing: default ON; 0/off/false/no disable.
+        assert!(partial_unmap_value(None));
+        assert!(partial_unmap_value(Some("1")));
+        assert!(partial_unmap_value(Some("true")));
+        assert!(!partial_unmap_value(Some("0")));
+        assert!(!partial_unmap_value(Some("off")));
+        assert!(!partial_unmap_value(Some("FALSE")));
+        assert!(!partial_unmap_value(Some(" no ")));
+
+        let no_probe = |_: usize, _: usize| false;
+
+        // (b) Published GPU small page: freeing 1..15 slots evicts only [address, address + n*4096)
+        // and leaves sibling slots allocated.
+        reset_title(t_ref);
+        let mut st = State::new(base, 1);
+        let locked = Locked(t_ref);
+        let mut checked = [false; 2];
+        let s0 = st.slots_with_probe(&locked, 1, true, 0, 0, &mut checked, no_probe).unwrap();
+        let s1 = st.slots_with_probe(&locked, 3, true, 0, 0, &mut checked, no_probe).unwrap();
+        let s4 = st.slots_with_probe(&locked, 12, true, 0, 0, &mut checked, no_probe).unwrap();
+        assert_eq!((s0, s1, s4), (base, base + SLOT, base + 4 * SLOT));
+
+        let before_evicted = PARTIAL_UNMAP_EVICTED.load(Relaxed);
+        let before_bytes = PARTIAL_UNMAP_BYTES.load(Relaxed);
+        let mut calls = Vec::new();
+        let res = st.unslot_with_probe_evict(&locked, s1, 3, "test", 0, true, true, no_probe, |at, len| {
+            calls.push((at, len));
+            Some(())
+        });
+        assert_eq!(res, Some(()));
+        assert_eq!(calls, vec![(s1, 3 * SLOT)]);
+        assert_eq!(st.small[&0].used, 0b1111_1111_1111_0001);
+        assert_eq!(PARTIAL_UNMAP_EVICTED.load(Relaxed), before_evicted + 1);
+        assert_eq!(PARTIAL_UNMAP_BYTES.load(Relaxed), before_bytes + (3 * SLOT) as u64);
+
+        // (c) Kill-switch off (`partial_unmap = false`) disables partial-slot eviction.
+        let mut calls = Vec::new();
+        let res = st.unslot_with_probe_evict(&locked, s0, 1, "test", 0, true, false, no_probe, |at, len| {
+            calls.push((at, len));
+            Some(())
+        });
+        assert_eq!(res, None);
+        assert!(calls.is_empty());
+        assert_eq!(st.small[&0].used, 0b1111_1111_1111_0000);
+
+        // (d) Unpublished GPU release does not trigger GPU texture eviction (partial or whole page).
+        let mut calls = Vec::new();
+        let res = st.unslot_with_probe_evict(&locked, s4, 12, "test", 0, false, true, no_probe, |at, len| {
+            calls.push((at, len));
+            Some(())
+        });
+        assert_eq!(res, None);
+        assert!(calls.is_empty());
+        assert!(!st.small.contains_key(&0));
+        st.drain_recycled();
+
+        // (e) Non-GPU (CPU) small page never triggers GPU texture eviction (partial or whole page).
+        reset_title(t_ref);
+        let mut st = State::new(base, 1);
+        let mut checked = [false; 2];
+        let c0 = st.slots_with_probe(&locked, 2, false, 0, 0, &mut checked, no_probe).unwrap();
+        let c2 = st.slots_with_probe(&locked, 14, false, 0, 0, &mut checked, no_probe).unwrap();
+        let mut calls = Vec::new();
+        assert_eq!(
+            st.unslot_with_probe_evict(&locked, c0, 2, "test", 0, true, true, no_probe, |at, len| {
+                calls.push((at, len));
+                Some(())
+            }),
+            None
+        );
+        assert_eq!(
+            st.unslot_with_probe_evict(&locked, c2, 14, "test", 0, true, true, no_probe, |at, len| {
+                calls.push((at, len));
+                Some(())
+            }),
+            None
+        );
+        assert!(calls.is_empty());
+        assert!(!st.small.contains_key(&0));
+        st.drain_recycled();
     }
 }
