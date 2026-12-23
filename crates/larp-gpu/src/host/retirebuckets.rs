@@ -122,9 +122,10 @@ pub(super) fn retire_release(at: u64, bytes: usize, object: Box<dyn std::any::An
     q.len()
 }
 
-/// Drains finished plain retired objects (dropping them after releasing the
-/// lock) and returns the remaining queued count.
-pub(super) fn drain_retired(finished: u64) -> usize {
+/// Drains finished plain retired objects without dropping them under lock (or
+/// inline), returning `(entries, remaining_count)` so `larp-land-*` can offload
+/// COM `Release()` / `Evict()` onto `larp-reaper`.
+pub(super) fn take_retired(finished: u64) -> (Vec<(u64, Retired)>, usize) {
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     let mut done = Vec::new();
@@ -135,6 +136,13 @@ pub(super) fn drain_retired(finished: u64) -> usize {
     };
     #[cfg(feature = "diagnostics")]
     count_time(&BURY, began);
+    (done, remaining)
+}
+
+/// Drains finished plain retired objects (dropping them after releasing the
+/// lock) and returns the remaining queued count.
+pub(super) fn drain_retired(finished: u64) -> usize {
+    let (done, remaining) = take_retired(finished);
     drop(done);
     remaining
 }
@@ -231,5 +239,36 @@ mod tests {
         assert_eq!(q.spare.len(), RetirementQueue::<u64>::SPARE);
         q.push(500, 1);
         assert_eq!(q.spare.len(), RetirementQueue::<u64>::SPARE - 1);
+    }
+
+    #[test]
+    fn take_ready_transfers_ownership_without_dropping() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountDrop(Arc<AtomicUsize>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let mut q = RetirementQueue::new();
+        q.push(1, CountDrop(Arc::clone(&dropped)));
+        q.push(2, CountDrop(Arc::clone(&dropped)));
+        let mut done = Vec::new();
+        q.take_ready(1, &mut done);
+        assert_eq!(done.len(), 1);
+        assert_eq!(q.len(), 1);
+        assert_eq!(
+            dropped.load(Ordering::Acquire),
+            0,
+            "take_ready must transfer ownership so callers can drop off-thread"
+        );
+        drop(done);
+        assert_eq!(dropped.load(Ordering::Acquire), 1);
+        drop(q);
+        assert_eq!(dropped.load(Ordering::Acquire), 2);
     }
 }
