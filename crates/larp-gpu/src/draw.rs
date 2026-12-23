@@ -677,6 +677,7 @@ fn batch_rect_expand_records(
 }
 
 const RECT_INDIRECT_CACHE_SLOTS: usize = 16;
+const CORNER_INDIRECT_CACHE_SLOTS: usize = 8;
 
 /// What a depth view does with its texture ([`depth_state`]): writes it
 /// or only tests it, as the legacy state of each
@@ -1386,6 +1387,11 @@ pub(crate) struct State {
     /// Fast 1-byte guard avoiding a 4-slot loop in `clear_rect_indirect_cache()`
     /// across all `dispatch` and `execute_indirect` calls when no rect cache entry exists.
     has_rect_indirect_cache: bool,
+    /// Cached Tier-A `CornerVs` expanded indirect draw buffers (lazily allocated
+    /// 8-entry MRU so native-mesh GPUs pay zero cache-line footprint).
+    corner_indirect_cache: Option<Box<[Option<CornerIndirectCache>; CORNER_INDIRECT_CACHE_SLOTS]>>,
+    /// Fast 1-byte guard avoiding touching `corner_indirect_cache` when empty.
+    has_corner_indirect_cache: bool,
     /// Per-slot resolved root-SRV fast cache for `only_held` buffers on the active list,
     /// guarded by a 1-byte per-bind-point valid bitmask so `State::clear_into` touches
     /// zero cache lines on lists that bound no root SRVs.
@@ -2166,6 +2172,27 @@ struct RectIndirectCache {
 }
 // SAFETY: D3D12 resources are free-threaded COM objects.
 unsafe impl Send for RectIndirectCache {}
+
+/// Cache key for Tier-A `CornerVs` expanded indirect draws on the active host list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CornerIndirectKey {
+    list_id: u64,
+    epoch: u64,
+    stride: u32,
+    records: u32,
+    arguments: u64,
+    count: Option<u64>,
+    vertices_per_group: u32,
+}
+
+/// Cached Tier-A `CornerVs` expanded indirect draw buffer on the active host list.
+struct CornerIndirectCache {
+    key: CornerIndirectKey,
+    buffer: ID3D12Resource,
+    offset: u64,
+}
+// SAFETY: D3D12 resources are free-threaded COM objects.
+unsafe impl Send for CornerIndirectCache {}
 
 /// What a recording of the vertex buffers or the index buffer on a host list
 /// rests on, beside the title's own set calls (which empty the note): the
@@ -10975,6 +11002,8 @@ impl State {
             input_copies,
             rect_indirect_cache,
             has_rect_indirect_cache,
+            corner_indirect_cache,
+            has_corner_indirect_cache,
             #[cfg(not(feature = "diagnostics"))]
             root_srv_cache_mask,
             #[cfg(not(feature = "diagnostics"))]
@@ -11205,6 +11234,14 @@ impl State {
                 *slot = None;
             }
             *has_rect_indirect_cache = false;
+        }
+        if *has_corner_indirect_cache {
+            if let Some(cache) = corner_indirect_cache.as_deref_mut() {
+                for slot in cache.iter_mut() {
+                    *slot = None;
+                }
+            }
+            *has_corner_indirect_cache = false;
         }
         #[cfg(not(feature = "diagnostics"))]
         {
@@ -11870,14 +11907,71 @@ impl State {
     }
 
     #[inline]
+    fn has_any_indirect_cache(&self) -> bool {
+        self.has_rect_indirect_cache || self.has_corner_indirect_cache
+    }
+
+    #[inline]
     fn clear_rect_indirect_cache(&mut self) {
-        if !self.has_rect_indirect_cache {
-            return;
+        if self.has_rect_indirect_cache {
+            for slot in &mut self.rect_indirect_cache {
+                *slot = None;
+            }
+            self.has_rect_indirect_cache = false;
         }
-        for slot in &mut self.rect_indirect_cache {
-            *slot = None;
+        if self.has_corner_indirect_cache {
+            if let Some(cache) = self.corner_indirect_cache.as_deref_mut() {
+                for slot in cache.iter_mut() {
+                    *slot = None;
+                }
+            }
+            self.has_corner_indirect_cache = false;
         }
-        self.has_rect_indirect_cache = false;
+    }
+
+    #[inline]
+    const fn title_host_topology(topology: u32) -> u32 {
+        match topology {
+            RECTANGLES | TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => 4,
+            t => t,
+        }
+    }
+
+    /// Updates `v2_bind`, `host_topology`, `ff_host_set`, and `ff_dirty` for a
+    /// Tier-A `CornerVs` draw requiring `D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST` (4).
+    /// Returns `true` iff the caller must emit `IASetPrimitiveTopology(TRIANGLELIST)`.
+    #[inline]
+    fn apply_corner_triangle_topology(&mut self) -> bool {
+        const TRI: u32 =
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32;
+        let switched = self.v2_bind.check_and_update_topology(TRI as i32);
+        if switched {
+            self.bump_draw_state();
+        } else {
+            crate::indirect::note_corner_topo_elided();
+        }
+        self.host_topology = TRI;
+        self.ff_host_set |= FF_TOPOLOGY;
+        if self.topology_set && Self::title_host_topology(self.topology) != TRI {
+            self.ff_dirty |= FF_TOPOLOGY;
+        } else {
+            self.ff_dirty &= !FF_TOPOLOGY;
+        }
+        switched
+    }
+
+    /// Ensures `D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST` is bound on `list` for a
+    /// Tier-A `CornerVs` draw without invalidating `v2_bind` on every draw.
+    #[inline]
+    fn ensure_corner_triangle_topology(&mut self, list: &HostList) {
+        if self.apply_corner_triangle_topology() {
+            // SAFETY: live open graphics command list with Corner VS PSO bound.
+            unsafe {
+                list.list.IASetPrimitiveTopology(
+                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                );
+            }
+        }
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -16023,7 +16117,7 @@ impl State {
         self.flush_mdei_only(list);
         list.note_prior_indirect_hazard();
         self.invalidate_last_draw();
-        if self.has_rect_indirect_cache {
+        if self.has_any_indirect_cache() {
             self.clear_rect_indirect_cache();
             list.bump_indirect_epoch();
         }
@@ -17400,7 +17494,7 @@ impl State {
         }
         self.flush_mdei(list);
         self.invalidate_last_draw();
-        if self.has_rect_indirect_cache {
+        if self.has_any_indirect_cache() {
             self.clear_rect_indirect_cache();
             list.bump_indirect_epoch();
         }
@@ -17482,8 +17576,10 @@ impl State {
                         list.id(),
                         crate::host::frame_compiler::PodFallbackReason::DispatchMesh,
                     );
-                    crate::legacy::mesh_corner::dispatch_corner_mesh(list, vertices_per_group, mx);
-                    self.v2_bind.invalidate_topology();
+                    if vertices_per_group != 0 && mx != 0 {
+                        self.ensure_corner_triangle_topology(list);
+                        crate::legacy::mesh_corner::dispatch_corner_mesh(list, vertices_per_group, mx);
+                    }
                 }
                 crate::legacy::MeshExec::ExpandedCs(ref pipe) => {
                     crate::host::frame_compiler::mark_pod_fallback_reason(
@@ -24374,6 +24470,88 @@ impl State {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn expand_indirect_corner_mesh(
+        &mut self,
+        list: &HostList,
+        stride: u32,
+        max: u32,
+        arguments: u64,
+        count: Option<u64>,
+        args_buf_raw: *mut std::ffi::c_void,
+        offset: u64,
+        counter_raw: Option<(*mut std::ffi::c_void, u64)>,
+        vertices_per_group: u32,
+    ) -> Option<(Option<ID3D12Resource>, *mut std::ffi::c_void, u64, bool)> {
+        let opt_on = crate::indirect::corner_indirect_opt_enabled();
+        let key = CornerIndirectKey {
+            list_id: list.id(),
+            epoch: list.indirect_epoch(),
+            stride,
+            records: max,
+            arguments,
+            count,
+            vertices_per_group,
+        };
+        if opt_on
+            && self.has_corner_indirect_cache
+            && let Some(cache) = self.corner_indirect_cache.as_deref_mut()
+            && let Some(idx) = cache
+                .iter()
+                .position(|slot| slot.as_ref().is_some_and(|c| c.key == key))
+        {
+            if idx > 0 {
+                cache.swap(0, idx);
+            }
+            let c = cache[0].as_ref().unwrap();
+            let dst = c.buffer.clone();
+            let dst_raw = dst.as_raw();
+            let dst_at = c.offset;
+            crate::indirect::note_corner_indirect_cache_hit();
+            return Some((Some(dst), dst_raw, dst_at, false));
+        }
+        self.flush_mdei(list);
+        // SAFETY: `args_buf_raw` and `counter_raw` remain alive via `list.hold_copy`.
+        let args_res = unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }?;
+        let cnt_res = counter_raw
+            .as_ref()
+            .and_then(|(raw, _)| unsafe { ID3D12Resource::from_raw_borrowed(raw) });
+        let cnt_arg = cnt_res
+            .as_ref()
+            .zip(counter_raw)
+            .map(|(r, (_, off))| (*r, off));
+        let (dst, dst_at) = crate::indirect::expand_corner_mesh_draw(
+            list,
+            (args_res, offset),
+            cnt_arg,
+            stride,
+            max,
+            vertices_per_group,
+        )?;
+        let dst_raw = dst.as_raw();
+        if opt_on {
+            let post_key = CornerIndirectKey {
+                epoch: list.indirect_epoch(),
+                ..key
+            };
+            let cache = self
+                .corner_indirect_cache
+                .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+            for i in (1..CORNER_INDIRECT_CACHE_SLOTS).rev() {
+                cache[i] = cache[i - 1].take();
+            }
+            cache[0] = Some(CornerIndirectCache {
+                key: post_key,
+                buffer: dst.clone(),
+                offset: dst_at,
+            });
+            self.has_corner_indirect_cache = true;
+        }
+        Some((Some(dst), dst_raw, dst_at, true))
+    }
+
+    #[cold]
+    #[inline(never)]
     fn split_indirect_dispatch(
         &mut self,
         list: &HostList,
@@ -24839,34 +25017,26 @@ impl State {
                 self.queried(list, false);
                 return IndirectOutcome::Ran;
             }
-            self.flush_mdei(list);
-            let Some(args_res) = (unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }) else {
-                why("legacy corner mesh indirect: missing args resource");
-                return IndirectOutcome::Dropped;
-            };
-            let cnt_res = counter_raw
-                .as_ref()
-                .and_then(|(raw, _)| unsafe { ID3D12Resource::from_raw_borrowed(raw) });
-            let cnt_arg = cnt_res
-                .as_ref()
-                .zip(counter_raw)
-                .map(|(r, (_, off))| (*r, off));
-            let Some((dst, dst_at)) = crate::indirect::expand_corner_mesh_draw(
+            let Some((dst, dst_raw, dst_at, did_compute)) = self.expand_indirect_corner_mesh(
                 list,
-                (args_res, offset),
-                cnt_arg,
                 stride,
                 max,
+                arguments,
+                count,
+                args_buf_raw,
+                offset,
+                counter_raw,
                 vertices_per_group,
             ) else {
                 why("legacy corner mesh indirect: expand_corner_mesh_draw failed");
                 return IndirectOutcome::Dropped;
             };
-            let dst_raw = dst.as_raw();
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
-            self.bump_draw_state();
-            (Some(dst), dst_raw, dst_at, DRAW, 16, true, false)
+            if did_compute {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                self.bump_draw_state();
+            }
+            (dst, dst_raw, dst_at, DRAW, 16, did_compute, false)
         } else if needs_rewrite {
             let Some(rewritten) = self.execute_indirect_rewrite_cold(
                 list,
@@ -25471,11 +25641,7 @@ impl State {
                         list.id(),
                         crate::host::frame_compiler::PodFallbackReason::Indirect,
                     );
-                    unsafe {
-                        list.list
-                            .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    }
-                    self.v2_bind.invalidate_topology();
+                    self.ensure_corner_triangle_topology(list);
                 }
                 // Optional raw-reflections indirect count gate (`crate::rrraw::indirect::gate`).
                 // Drops borrowed resource refs before rebinding when `gate` ran its own compute PSO.
@@ -25610,7 +25776,10 @@ impl State {
         if let Some(m) = self.ia_mirror.as_deref_mut() {
             m.after_simple_indirect(kind);
         }
-        if self.has_rect_indirect_cache && (matches!(kind, DISPATCH | MESH) || p.any_stores) {
+        let is_corner_mesh = matches!(p.mesh_exec, crate::legacy::MeshExec::CornerVs { .. });
+        if self.has_any_indirect_cache()
+            && (kind == DISPATCH || (kind == MESH && !is_corner_mesh) || p.any_stores)
+        {
             list.bump_indirect_epoch();
             self.clear_rect_indirect_cache();
         }
@@ -27176,7 +27345,7 @@ impl State {
                 list.note_prior_gpu_write();
             }
         }
-        if self.has_rect_indirect_cache && (matches!(kind, DISPATCH | MESH) || writes_uav) {
+        if self.has_any_indirect_cache() && (matches!(kind, DISPATCH | MESH) || writes_uav) {
             list.bump_indirect_epoch();
             self.clear_rect_indirect_cache();
         }
@@ -35877,6 +36046,85 @@ mod r2_integration_tests {
         assert!(!super::before_sized_for(4, 3, 2, 4, 4));
         assert!(!super::before_sized_for(5, 3, 3, 4, 4));
         assert!(!super::before_sized_for(4, 3, 3, 4, 3));
+    }
+
+    #[test]
+    fn corner_triangle_topology_elides_repeats_and_restores_non_triangles() {
+        let mut state = super::State::default();
+        // Title topology already mapped to TRIANGLELIST: first emits, repeat elides.
+        state.set_topology(4);
+        assert!(state.apply_corner_triangle_topology());
+        assert_eq!(state.host_topology, 4);
+        assert_ne!(state.ff_host_set & super::FF_TOPOLOGY, 0);
+        assert_eq!(state.ff_dirty & super::FF_TOPOLOGY, 0);
+        let before = crate::indirect::corner_indirect_stats().0;
+        assert!(!state.apply_corner_triangle_topology());
+        assert_eq!(state.ff_dirty & super::FF_TOPOLOGY, 0);
+        assert!(crate::indirect::corner_indirect_stats().0 > before);
+
+        // Console triangle-equivalent topologies also stay clean after CornerVs.
+        for topo in [
+            super::RECTANGLES,
+            super::TRIANGLE_FAN,
+            super::LINE_LOOP,
+            super::QUADS,
+            super::QUAD_STRIP,
+        ] {
+            state.set_topology(topo);
+            assert!(!state.apply_corner_triangle_topology());
+            assert_eq!(state.ff_dirty & super::FF_TOPOLOGY, 0);
+        }
+
+        // Non-triangle title topology (LINELIST / POINTLIST): CornerVs switches to 4 and
+        // marks FF_TOPOLOGY dirty so the next non-corner draw restores cleanly.
+        for topo in [1u32, 2u32, 5u32] {
+            state.set_topology(topo);
+            state.v2_bind.set_topology(topo as i32);
+            state.host_topology = topo;
+            state.ff_dirty &= !super::FF_TOPOLOGY;
+            assert!(state.apply_corner_triangle_topology());
+            assert_eq!(state.host_topology, 4);
+            assert_ne!(state.ff_host_set & super::FF_TOPOLOGY, 0);
+            assert_ne!(state.ff_dirty & super::FF_TOPOLOGY, 0);
+        }
+
+        // Unset title topology: does not dirty FF_TOPOLOGY with undefined 0, yet updates
+        // host_topology so a later set_topology(2) dirties and set_topology(4) stays clean.
+        let mut unset = super::State::default();
+        assert!(unset.apply_corner_triangle_topology());
+        assert_eq!(unset.host_topology, 4);
+        assert_eq!(unset.ff_dirty & super::FF_TOPOLOGY, 0);
+        assert!(!unset.apply_corner_triangle_topology());
+        unset.set_topology(2);
+        assert_ne!(unset.ff_dirty & super::FF_TOPOLOGY, 0);
+        unset.set_topology(4);
+        assert_eq!(unset.ff_dirty & super::FF_TOPOLOGY, 0);
+
+        // Invalidated v2_bind forces re-emit.
+        unset.v2_bind.invalidate_topology();
+        assert!(unset.apply_corner_triangle_topology());
+    }
+
+    #[test]
+    fn corner_indirect_cache_key_distinguishes_every_field() {
+        let base = super::CornerIndirectKey {
+            list_id: 7,
+            epoch: 3,
+            stride: 12,
+            records: 64,
+            arguments: 0x1000,
+            count: Some(0x2000),
+            vertices_per_group: 384,
+        };
+        assert_eq!(base, base);
+        assert_ne!(base, super::CornerIndirectKey { list_id: 8, ..base });
+        assert_ne!(base, super::CornerIndirectKey { epoch: 4, ..base });
+        assert_ne!(base, super::CornerIndirectKey { stride: 16, ..base });
+        assert_ne!(base, super::CornerIndirectKey { records: 65, ..base });
+        assert_ne!(base, super::CornerIndirectKey { arguments: 0x1004, ..base });
+        assert_ne!(base, super::CornerIndirectKey { count: None, ..base });
+        assert_ne!(base, super::CornerIndirectKey { count: Some(0x2004), ..base });
+        assert_ne!(base, super::CornerIndirectKey { vertices_per_group: 192, ..base });
     }
 
     #[test]
