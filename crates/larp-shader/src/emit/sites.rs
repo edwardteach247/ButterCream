@@ -412,6 +412,25 @@ pub fn program_hash(k: usize) -> Option<u64> {
 /// ordinals (`0..sites_listed()`) and `SLOT_RT_COUNTS` indices never collide.
 pub(crate) const DYNAMIC_ORDINAL_BASE: u32 = 1 << 20;
 
+/// Static constant or runtime SSA register operand for ray flags or instance mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SsaU32 {
+    Const(u32),
+    Reg(Reg),
+}
+
+/// First-class SSA descriptor for `flags` / `mask` / `tmin` recovered by `bvh_lift`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DynamicSsa {
+    pub flags: SsaU32,
+    /// Static flag bits guaranteed unconditionally (e.g., `FORCE_OPAQUE` / `ACCEPT_FIRST_HIT_AND_END_SEARCH`)
+    /// even when additional bits (such as culling) are computed dynamically at runtime.
+    #[allow(dead_code)]
+    pub flags_static: u32,
+    pub mask: SsaU32,
+    pub tmin: Tmin,
+}
+
 /// Whether `ordinal` names a dynamically discovered `bvh_lift` site.
 #[inline]
 pub(crate) fn is_dynamic(ordinal: u32) -> bool {
@@ -434,6 +453,7 @@ struct DynamicKey {
     outputs: Vec<(u8, u8)>,
     loads: Vec<(usize, u8)>,
     body: Option<(usize, usize, u8, u8, u32)>,
+    pair: Option<usize>,
 }
 
 fn meaning_tag(m: Meaning) -> u8 {
@@ -462,7 +482,7 @@ fn field_tag(f: Field) -> u8 {
 
 #[derive(Default)]
 struct DynamicRegistry {
-    entries: Vec<(&'static Site, u32)>,
+    entries: Vec<(&'static Site, u32, Option<DynamicSsa>)>,
     index: HashMap<DynamicKey, u32>,
 }
 
@@ -471,7 +491,7 @@ fn dynamic_registry() -> &'static std::sync::RwLock<DynamicRegistry> {
     REG.get_or_init(Default::default)
 }
 
-fn register_dynamic(hash: u64, site: &Site, view_slot: u32) -> u32 {
+fn register_dynamic(hash: u64, site: &Site, view_slot: u32, ssa: Option<DynamicSsa>) -> u32 {
     let key = DynamicKey {
         hash,
         entry: site.entry,
@@ -493,6 +513,7 @@ fn register_dynamic(hash: u64, site: &Site, view_slot: u32) -> u32 {
             Commit::Eq(v) => (b.c, b.j, b.decision, 0, v),
             Commit::Ne(v) => (b.c, b.j, b.decision, 1, v),
         }),
+        pair: site.pair,
     };
     let mut reg = dynamic_registry().write().unwrap_or_else(|e| e.into_inner());
     if let Some(&ord) = reg.index.get(&key) {
@@ -500,7 +521,7 @@ fn register_dynamic(hash: u64, site: &Site, view_slot: u32) -> u32 {
     }
     let ord = DYNAMIC_ORDINAL_BASE + reg.entries.len() as u32;
     let leaked: &'static Site = Box::leak(Box::new(site.clone()));
-    reg.entries.push((leaked, view_slot));
+    reg.entries.push((leaked, view_slot, ssa));
     reg.index.insert(key, ord);
     ord
 }
@@ -510,9 +531,20 @@ pub(crate) fn site(n: u32) -> Option<&'static Site> {
     if is_dynamic(n) {
         let idx = (n - DYNAMIC_ORDINAL_BASE) as usize;
         let reg = dynamic_registry().read().unwrap_or_else(|e| e.into_inner());
-        return reg.entries.get(idx).map(|&(s, _)| s);
+        return reg.entries.get(idx).map(|&(s, _, _)| s);
     }
     TABLE.iter().flat_map(|e| e.sites.iter()).nth(n as usize)
+}
+
+/// Dynamic SSA `flags`/`mask`/`tmin` metadata recorded for a lifted site ordinal.
+#[allow(dead_code)]
+pub(crate) fn dynamic_ssa(n: u32) -> Option<DynamicSsa> {
+    if !is_dynamic(n) {
+        return None;
+    }
+    let idx = (n - DYNAMIC_ORDINAL_BASE) as usize;
+    let reg = dynamic_registry().read().unwrap_or_else(|e| e.into_inner());
+    reg.entries.get(idx).and_then(|&(_, _, ssa)| ssa)
 }
 
 /// The structure view of the site with ordinal `n`: the place of its view load among the
@@ -521,7 +553,7 @@ pub fn view_slot(n: u32) -> Option<u32> {
     if is_dynamic(n) {
         let idx = (n - DYNAMIC_ORDINAL_BASE) as usize;
         let reg = dynamic_registry().read().unwrap_or_else(|e| e.into_inner());
-        return reg.entries.get(idx).map(|&(_, slot)| slot);
+        return reg.entries.get(idx).map(|&(_, slot, _)| slot);
     }
     let mut first = 0;
     for e in TABLE {
@@ -907,19 +939,30 @@ pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Opt
     let res = crate::resource::track(p, &native.layout, native.stage, Some(&st))
         .ok()
         .unwrap_or_default();
-    let discovered = bvh_lift::discover_sites(p, &st, &res);
-    if discovered.is_empty() {
+    let lifted = bvh_lift::discover_lifted_sites(p, &st, &res);
+    if lifted.is_empty() {
         return None;
     }
+    // Fail closed if any discovered site carries truly runtime SSA flags or mask operands:
+    // `rayquery.rs` currently encodes `site.flags` / `site.mask` as static `i32` constants.
+    // Runtime `Tmin::Reg` IS supported natively by `rayquery.rs` and proceeds through `check_all`.
+    if lifted.iter().any(|l| {
+        matches!(l.ssa.flags, SsaU32::Reg(_)) || matches!(l.ssa.mask, SsaU32::Reg(_))
+    }) {
+        return Some(Err(
+            "auto-bvh-lift: runtime SSA flags/mask discovered (pending rayquery.rs dynamic operand lowering)".into(),
+        ));
+    }
+    let discovered: Vec<Site> = lifted.iter().map(|l| l.site.clone()).collect();
     let verified = match check_all(&discovered, None, native, p) {
         Ok(plan) => plan,
         Err(why) => return Some(Err(format!("auto-bvh-lift: {why}"))),
     };
     let views = program_views(&discovered);
     let mut plan = verified;
-    for planned in &mut plan.sites {
+    for (idx, planned) in plan.sites.iter_mut().enumerate() {
         let slot = views.iter().position(|&v| v == planned.site.view).unwrap_or(0) as u32;
-        planned.ordinal = register_dynamic(hash, &planned.site, slot);
+        planned.ordinal = register_dynamic(hash, &planned.site, slot, Some(lifted[idx].ssa));
     }
     Some(Ok(plan))
 }
@@ -955,10 +998,22 @@ struct End<'a> {
     vcc_kept: bool,
 }
 
+#[inline]
+fn is_exec(r: Reg, wave64: bool) -> bool {
+    r == Reg::S(EXEC) || (wave64 && r == Reg::S(EXEC + 1))
+}
+
+#[inline]
+fn writes_exec(inst: &Inst, wave64: bool) -> bool {
+    inst.write(Reg::S(EXEC)).is_some() || (wave64 && inst.write(Reg::S(EXEC + 1)).is_some())
+}
+
+#[inline]
+fn reads_exec(inst: &Inst, wave64: bool) -> bool {
+    inst.read(Reg::S(EXEC)).is_some() || (wave64 && inst.read(Reg::S(EXEC + 1)).is_some())
+}
+
 fn check_all(sites_in: &[Site], first_ordinal: Option<u32>, native: &crate::NativeProgram, p: &Program) -> Result<Plan, String> {
-    if p.wave64 {
-        return Err("a wave64 program (the sites are read for wave32)".into());
-    }
     let first = first_ordinal.unwrap_or(DYNAMIC_ORDINAL_BASE);
     // Spare VGPRs: above every register the program names.
     let mut spare = p.vgprs.max(highest_vgpr(p).map_or(0, |v| u16::from(v) + 1));
@@ -1089,7 +1144,7 @@ fn lane_checks(
         let defined = walk_defs(p, w, end.body.as_ref(), end.vcc_kept);
         let x = x_reach(lanes, k, end.x);
         let read = live[end.x].iter().find(|(r, reads)| {
-            **r != Reg::S(EXEC) && defined.contains(r) && !end.site.output(**r) && may_read(lanes, x, reads)
+            !is_exec(**r, p.wave64) && defined.contains(r) && !end.site.output(**r) && may_read(lanes, x, reads)
         });
         if let Some((r, _)) = read {
             return Err(format!(
@@ -1099,7 +1154,7 @@ fn lane_checks(
         }
         if let Some(range) = &end.body {
             let into = |r: &Reg, reads: &Reads| {
-                *r != Reg::S(EXEC)
+                !is_exec(*r, p.wave64)
                     && defined.contains(r)
                     && !end.site.candidate(*r)
                     && reads.keys().any(|&b| b == ANYWHERE || range.blocks[b])
@@ -1329,7 +1384,7 @@ fn commit_check(body: &Body, p: &Program, range: &Range) -> Result<(), String> {
             select = Some((k, inst, v));
             break;
         }
-        if inst.write(Reg::V(cand)).is_some() || inst.write(Reg::S(EXEC)).is_some() {
+        if inst.write(Reg::V(cand)).is_some() || writes_exec(inst, p.wave64) {
             return Err(format!("commit: J's block writes the candidate pointer or EXEC at {:#x} before its select", inst.machine.offset));
         }
     }
@@ -1422,6 +1477,9 @@ fn walk_defs(p: &Program, w: &[bool], body: Option<&Range>, vcc_kept: bool) -> H
     }
     if body.is_some() && !vcc_kept {
         defined.insert(Reg::S(crate::ir::VCC));
+        if p.wave64 {
+            defined.insert(Reg::S(crate::ir::VCC + 1));
+        }
     }
     defined
 }
@@ -1646,10 +1704,12 @@ fn check_site(site: &Site, p: &Program) -> Result<Vec<bool>, String> {
 /// an AND or OR of two such registers is it again; any other write ends it.
 fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
     let exec = Reg::S(EXEC);
+    let wave64 = p.wave64;
     if let Some(first) = p.blocks[x].insts.first()
-        && first.name() == "s_mov_b32"
+        && matches!(first.name(), "s_mov_b32" | "s_mov_b64")
         && first.write(exec).is_some()
-        && first.read(exec).is_none()
+        && (!wave64 || first.write(Reg::S(EXEC + 1)).is_some())
+        && !reads_exec(first, wave64)
     {
         return true;
     }
@@ -1661,26 +1721,45 @@ fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
             _ => Vec::new(),
         };
         let single = |k: usize| match src.get(k).map(Vec::as_slice) {
-            Some(&[r]) => Some(r),
+            Some(&[r]) if !wave64 => Some(r),
+            Some(&[lo, hi]) if wave64 => match (lo, hi) {
+                (Reg::S(a), Reg::S(b)) if b == a + 1 => Some(lo),
+                _ => None,
+            },
             _ => None,
         };
         let dst = match &inst.fields {
             Fields::Sop { dst: Some(d), .. } => match regs_of(d)[..] {
-                [r] => Some(r),
+                [r] if !wave64 => Some(r),
+                [lo, hi] if wave64 => match (lo, hi) {
+                    (Reg::S(a), Reg::S(b)) if b == a + 1 => Some(lo),
+                    _ => None,
+                },
                 _ => None,
             },
             _ => None,
         };
         let carried = match name {
-            "s_mov_b32" => single(0).is_some_and(|s| before.contains(&s)),
-            "s_and_b32" | "s_or_b32" => {
+            "s_mov_b32" if !wave64 => single(0).is_some_and(|s| before.contains(&s)),
+            "s_mov_b64" if wave64 => single(0).is_some_and(|s| before.contains(&s)),
+            "s_and_b32" | "s_or_b32" if !wave64 => {
                 single(0).is_some_and(|s| before.contains(&s)) && single(1).is_some_and(|s| before.contains(&s))
             }
-            _ if name.contains("saveexec") => before.contains(&exec),
+            "s_and_b64" | "s_or_b64" if wave64 => {
+                single(0).is_some_and(|s| before.contains(&s)) && single(1).is_some_and(|s| before.contains(&s))
+            }
+            _ if name.contains("saveexec")
+                && (!wave64 && name.ends_with("_b32") || wave64 && name.ends_with("_b64")) =>
+            {
+                before.contains(&exec)
+            }
             _ => false,
         };
         for (r, _) in &inst.writes {
             held.remove(r);
+            if wave64 && let Reg::S(s) = *r && s > 0 {
+                held.remove(&Reg::S(s - 1));
+            }
         }
         if carried && let Some(d) = dst {
             held.insert(d);
@@ -2269,7 +2348,9 @@ fn lane_live_in(
         for b in (0..p.blocks.len()).rev() {
             if let Some(k) = ends.iter().position(|end| end.e == b) {
                 let mut now = head(lanes, &live, &at_c, k);
-                for r in ends[k].site.inputs().into_iter().chain([Reg::S(EXEC)]) {
+                for r in ends[k].site.inputs().into_iter().chain(
+                    (0..(1 + u8::from(p.wave64))).map(|i| Reg::S(EXEC + i)),
+                ) {
                     add_read(lanes, &mut now, r, b, Bool::TRUE);
                 }
                 if now != live[b] {
@@ -2383,7 +2464,7 @@ fn x_reach(lanes: &mut Lanes, k: usize, x: usize) -> Bool {
 /// before it writes EXEC; otherwise taken as guarded.
 fn entry_guarded(p: &Program, guards: &[Vec<Option<Bool>>], e: usize) -> bool {
     for (k, inst) in p.blocks[e].insts.iter().enumerate() {
-        if inst.write(Reg::S(EXEC)).is_some() || guards[e][k].is_some() {
+        if writes_exec(inst, p.wave64) || guards[e][k].is_some() {
             return true;
         }
         if !matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) {
