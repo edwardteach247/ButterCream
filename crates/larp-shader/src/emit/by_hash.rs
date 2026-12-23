@@ -2931,4 +2931,22 @@ mod wide_tiles_audit {
             }
         }
     }
+
+    #[test]
+    fn amd_weather_particle_family_excluded_from_code_amd_wqm_override() {
+        let prev_amd = super::super::lower::TEST_HOST_AMD.replace(Some(true));
+        let excluded = [
+            (8896usize, 0x6aed_f0ff_ae60_afacu64), // 175b7bea0cfc9a9c (PS_Weather_Particle_74a7a22c_Wrapped)
+            (4416usize, 0x13f0_69f6_805e_466cu64), // 64974027a11daa59 (PS_Weather_Particle_Prepass_74a7a22c_Wrapped)
+            (4096usize, 0xb705_4dc3_fbda_ced8u64), // 89e9ab1395b5d1c9 (PS_Weather_Particle_Transmission_74a7a22c_Wrapped)
+        ];
+        for (len, fnv) in excluded {
+            assert_eq!(
+                code_rules_for(len, fnv).count(),
+                0,
+                "weather particle shader (len={len}, fnv={fnv:#018x}) must not match CODE_AMD"
+            );
+        }
+        super::super::lower::TEST_HOST_AMD.set(prev_amd);
+    }
 }

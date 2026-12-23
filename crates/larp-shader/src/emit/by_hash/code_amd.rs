@@ -203,50 +203,11 @@
             0xBE84_0434, // 3b0 s_mov_b64 s[4:5], s[52:53] (s_wqm_b64 s[4:5], s[52:53])
         ],
     },
-    Code {
-        // pixel 89e9ab1395b5d1c9
-        len: 4096,
-        fnv: 0xb705_4dc3_fbda_ced8,
-        from: 0x178,
-        to: 0x17c,
-        every_host: true,
-        words: &[
-            0xBE8E_040A, // 178 s_mov_b64 s[14:15], s[10:11] (s_wqm_b64 s[14:15], s[10:11])
-        ],
-    },
-    Code {
-        // pixel 89e9ab1395b5d1c9
-        len: 4096,
-        fnv: 0xb705_4dc3_fbda_ced8,
-        from: 0x474,
-        to: 0x478,
-        every_host: true,
-        words: &[
-            0xBE8E_040A, // 474 s_mov_b64 s[14:15], s[10:11] (s_wqm_b64 s[14:15], s[10:11])
-        ],
-    },
-    Code {
-        // pixel 89e9ab1395b5d1c9
-        len: 4096,
-        fnv: 0xb705_4dc3_fbda_ced8,
-        from: 0x47c,
-        to: 0x480,
-        every_host: true,
-        words: &[
-            0xBE8E_040A, // 47c s_mov_b64 s[14:15], s[10:11] (s_wqm_b64 s[14:15], s[10:11])
-        ],
-    },
-    Code {
-        // pixel 89e9ab1395b5d1c9
-        len: 4096,
-        fnv: 0xb705_4dc3_fbda_ced8,
-        from: 0x634,
-        to: 0x638,
-        every_host: true,
-        words: &[
-            0xBE84_040A, // 634 s_mov_b64 s[4:5], s[10:11] (s_wqm_b64 s[4:5], s[10:11])
-        ],
-    },
+    // NOTE: The 3 `PS_Weather_Particle*_74a7a22c_Wrapped` shaders (`175b7bea0cfc9a9c`,
+    // `64974027a11daa59`, `89e9ab1395b5d1c9`) are intentionally excluded from `CODE_AMD`:
+    // they prove all waterfall loops cleanly without `s_wqm_b64 -> s_mov_b64` (`wab=0`,
+    // `wra=0`, `wrlf=0`) and are protected by `AMD_HEAP_NONUNIFORM`; replacing `s_wqm_b64`
+    // with `s_mov_b64` corrupts falling rain streaks into a green->cyan->blue gradient on AMD.
     // The same fix as the 59b1 family's above, for every pixel program of a player's pipeline cache with the
     // pattern under other registers (`s_wqm_b64 sD, sS` right after the discard's `s_andn2_b64 sS, sS, exec`, any D
     // and S): 318 programs, 919 sites, each one whose translation still left waterfall loops refused. A second
@@ -1161,17 +1122,4 @@
     Code { len: 47232, fnv: 0xca55_d0c3_e511_7599, from: 0x338, to: 0x33c, every_host: true, words: &[0xBE82_0444] }, // pixel 3d499e23d7d12320: s_mov_b64 s[2:3], s[68:69] (s_wqm_b64)
     Code { len: 47232, fnv: 0xca55_d0c3_e511_7599, from: 0x388c, to: 0x3890, every_host: true, words: &[0xBE84_0444] }, // pixel 3d499e23d7d12320: s_mov_b64 s[4:5], s[68:69] (s_wqm_b64)
     Code { len: 47232, fnv: 0xca55_d0c3_e511_7599, from: 0x3894, to: 0x3898, every_host: true, words: &[0xBE84_0444] }, // pixel 3d499e23d7d12320: s_mov_b64 s[4:5], s[68:69] (s_wqm_b64)
-    Code { len: 4416, fnv: 0x13f0_69f6_805e_466c, from: 0x7c, to: 0x80, every_host: true, words: &[0xBE82_040A] }, // pixel 64974027a11daa59: s_mov_b64 s[2:3], s[10:11] (s_wqm_b64)
-    Code { len: 4416, fnv: 0x13f0_69f6_805e_466c, from: 0x3fc, to: 0x400, every_host: true, words: &[0xBE82_040A] }, // pixel 64974027a11daa59: s_mov_b64 s[2:3], s[10:11] (s_wqm_b64)
-    Code { len: 4416, fnv: 0x13f0_69f6_805e_466c, from: 0x404, to: 0x408, every_host: true, words: &[0xBE82_040A] }, // pixel 64974027a11daa59: s_mov_b64 s[2:3], s[10:11] (s_wqm_b64)
-    Code { len: 4416, fnv: 0x13f0_69f6_805e_466c, from: 0x748, to: 0x74c, every_host: true, words: &[0xBE82_040A] }, // pixel 64974027a11daa59: s_mov_b64 s[2:3], s[10:11] (s_wqm_b64)
-    Code { len: 4416, fnv: 0x13f0_69f6_805e_466c, from: 0xeb0, to: 0xeb4, every_host: true, words: &[0xBE82_040A] }, // pixel 64974027a11daa59: s_mov_b64 s[2:3], s[10:11] (s_wqm_b64)
-    Code { len: 4416, fnv: 0x13f0_69f6_805e_466c, from: 0xeb8, to: 0xebc, every_host: true, words: &[0xBE82_040A] }, // pixel 64974027a11daa59: s_mov_b64 s[2:3], s[10:11] (s_wqm_b64)
-    Code { len: 8896, fnv: 0x6aed_f0ff_ae60_afac, from: 0x6c, to: 0x70, every_host: true, words: &[0xBE82_0406] }, // pixel 175b7bea0cfc9a9c: s_mov_b64 s[2:3], s[6:7] (s_wqm_b64)
-    Code { len: 8896, fnv: 0x6aed_f0ff_ae60_afac, from: 0x170, to: 0x174, every_host: true, words: &[0xBE8E_0406] }, // pixel 175b7bea0cfc9a9c: s_mov_b64 s[14:15], s[6:7] (s_wqm_b64)
-    Code { len: 8896, fnv: 0x6aed_f0ff_ae60_afac, from: 0x204, to: 0x208, every_host: true, words: &[0xBE82_0406] }, // pixel 175b7bea0cfc9a9c: s_mov_b64 s[2:3], s[6:7] (s_wqm_b64)
-    Code { len: 8896, fnv: 0x6aed_f0ff_ae60_afac, from: 0x20c, to: 0x210, every_host: true, words: &[0xBE82_0406] }, // pixel 175b7bea0cfc9a9c: s_mov_b64 s[2:3], s[6:7] (s_wqm_b64)
-    Code { len: 8896, fnv: 0x6aed_f0ff_ae60_afac, from: 0x4c4, to: 0x4c8, every_host: true, words: &[0xBE82_0406] }, // pixel 175b7bea0cfc9a9c: s_mov_b64 s[2:3], s[6:7] (s_wqm_b64)
-    Code { len: 8896, fnv: 0x6aed_f0ff_ae60_afac, from: 0x4cc, to: 0x4d0, every_host: true, words: &[0xBE82_0406] }, // pixel 175b7bea0cfc9a9c: s_mov_b64 s[2:3], s[6:7] (s_wqm_b64)
-    Code { len: 8896, fnv: 0x6aed_f0ff_ae60_afac, from: 0x818, to: 0x81c, every_host: true, words: &[0xBE82_0406] }, // pixel 175b7bea0cfc9a9c: s_mov_b64 s[2:3], s[6:7] (s_wqm_b64)
 ]
