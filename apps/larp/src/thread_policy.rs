@@ -116,6 +116,7 @@ pub(crate) fn unified_tier_split(cap: usize) -> (usize, usize) {
 /// Fair per-subsystem cap on concurrent background drainers (`dstorage-detile`,
 /// `larp-textures`) sharing the unified Background tier so neither subsystem
 /// can occupy every background worker and starve the other (or BCPack fan-out).
+#[cfg(test)]
 pub(crate) fn unified_subsystem_drainer_cap(bg_workers: usize) -> usize {
     (bg_workers / 2).max(1)
 }
