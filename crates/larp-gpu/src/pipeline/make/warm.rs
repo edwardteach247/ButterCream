@@ -253,6 +253,9 @@ pub(super) const BOOST_MAX_WORKERS: usize = 24;
 pub(super) const BOOST_MAX_UNCACHED: u64 = 8;
 const BOOST_MIN_AVAIL_COMMIT: u64 = 6 << 30;
 const BOOST_MIN_AVAIL_PHYS: u64 = 4 << 30;
+const BOOST_COMPACT_MIN_AVAIL_COMMIT: u64 = 4 << 30;
+const BOOST_COMPACT_MIN_AVAIL_PHYS: u64 = 2 << 30;
+const BOOST_COMPACT_MIN_TOTAL_RAM_GIB: u64 = 16;
 const BOOST_MIN_AVAIL_VRAM: u64 = 1536 << 20;
 const BOOST_MIN_AVAIL_VRAM_FLOOR: u64 = 384 << 20;
 const BOOST_ULTRA_LOW_VRAM_BUDGET: u64 = 4608 << 20;
@@ -261,6 +264,21 @@ const BOOST_ULTRA_LOW_AVAIL_VRAM_CAP: u64 = 512 << 20;
 
 static BOOST_STARTED: AtomicBool = AtomicBool::new(false);
 static BOOST_RETIRED: AtomicBool = AtomicBool::new(false);
+
+fn min_avail_ram_for_boost(
+    vram_budget: Option<u64>,
+    total_ram_gib: Option<u64>,
+    warm_replay_opt: bool,
+) -> (u64, u64) {
+    if warm_replay_opt
+        && vram_budget.is_some_and(|b| b > 0 && b <= BOOST_ULTRA_LOW_VRAM_BUDGET)
+        && total_ram_gib.is_some_and(|g| g >= BOOST_COMPACT_MIN_TOTAL_RAM_GIB)
+    {
+        (BOOST_COMPACT_MIN_AVAIL_COMMIT, BOOST_COMPACT_MIN_AVAIL_PHYS)
+    } else {
+        (BOOST_MIN_AVAIL_COMMIT, BOOST_MIN_AVAIL_PHYS)
+    }
+}
 
 fn min_avail_vram_for_budget(budget: Option<u64>) -> u64 {
     match budget {
@@ -277,6 +295,7 @@ fn boost_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_WARM_BOOST").is_none_or(|v| v != "0"))
 }
 
+#[cfg(test)]
 fn boost_should_retire(
     started: bool,
     holding: bool,
@@ -285,23 +304,62 @@ fn boost_should_retire(
     avail_vram: Option<u64>,
     vram_budget: Option<u64>,
 ) -> (bool, Option<&'static str>) {
-    if uncached_made > BOOST_MAX_UNCACHED {
+    boost_should_retire_for(
+        started,
+        holding,
+        uncached_made,
+        headroom,
+        avail_vram,
+        vram_budget,
+        None,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn boost_should_retire_for(
+    started: bool,
+    holding: bool,
+    uncached_made: u64,
+    headroom: Option<(u64, u64)>,
+    avail_vram: Option<u64>,
+    vram_budget: Option<u64>,
+    total_ram_gib: Option<u64>,
+    cold_compile_gated: bool,
+    warm_replay_opt: bool,
+) -> (bool, Option<&'static str>) {
+    if !cold_compile_gated && uncached_made > BOOST_MAX_UNCACHED {
         return (true, Some("more than 8 uncached blobs created"));
     }
     if !holding {
-        return (started, started.then_some("startup hold ended"));
+        return (
+            started && !warm_replay_opt,
+            started.then_some("startup hold ended"),
+        );
     }
     let Some((avail_commit, avail_phys)) = headroom else {
-        return (started, Some("memory headroom unavailable"));
+        return (
+            started && !cold_compile_gated,
+            Some("memory headroom unavailable"),
+        );
     };
-    if avail_commit < BOOST_MIN_AVAIL_COMMIT || avail_phys < BOOST_MIN_AVAIL_PHYS {
-        return (started, Some("RAM or commit headroom below safe floor"));
+    let (min_commit, min_phys) =
+        min_avail_ram_for_boost(vram_budget, total_ram_gib, warm_replay_opt);
+    if avail_commit < min_commit || avail_phys < min_phys {
+        return (
+            started && !cold_compile_gated,
+            Some("RAM or commit headroom below safe floor"),
+        );
     }
     let min_vram = min_avail_vram_for_budget(vram_budget);
     if let Some(vram) = avail_vram
         && vram < min_vram
     {
-        return (started, Some("VRAM headroom below safe floor"));
+        return (
+            started && !cold_compile_gated,
+            Some("VRAM headroom below safe floor"),
+        );
     }
     (false, None)
 }
@@ -320,6 +378,7 @@ pub(super) struct BoostDecision {
     pub(super) reason: Option<&'static str>,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_boost(
     base: usize,
@@ -335,16 +394,56 @@ pub(super) fn eval_boost(
     avail_vram: Option<u64>,
     vram_budget: Option<u64>,
 ) -> BoostDecision {
+    eval_boost_with_policy(
+        base,
+        max_workers,
+        enabled,
+        started,
+        retired,
+        holding,
+        explicit_workers,
+        vendor_safe,
+        uncached_made,
+        headroom,
+        avail_vram,
+        vram_budget,
+        None,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_boost_with_policy(
+    base: usize,
+    max_workers: usize,
+    enabled: bool,
+    started: bool,
+    retired: bool,
+    holding: bool,
+    explicit_workers: bool,
+    vendor_safe: bool,
+    uncached_made: u64,
+    headroom: Option<(u64, u64)>,
+    avail_vram: Option<u64>,
+    vram_budget: Option<u64>,
+    total_ram_gib: Option<u64>,
+    cold_compile_gated: bool,
+    warm_replay_opt: bool,
+) -> BoostDecision {
     if !enabled || explicit_workers || !vendor_safe || retired {
         return BoostDecision { target: base, start: false, retire: false, reason: None };
     }
-    let (retire, reason) = boost_should_retire(
+    let (retire, reason) = boost_should_retire_for(
         started,
         holding,
         uncached_made,
         headroom,
         avail_vram,
         vram_budget,
+        total_ram_gib,
+        cold_compile_gated,
+        warm_replay_opt,
     );
     if let Some(reason) = reason {
         return BoostDecision { target: base, start: false, retire, reason: Some(reason) };
@@ -360,9 +459,12 @@ pub(super) fn eval_boost(
     }
 }
 
-/// Returns the boosted active worker target during warm startup hold when
-/// enabled, on a non-AMD/non-Intel GPU, unretired, with `<= 8` uncached blobs
-/// and safe RAM/commit/VRAM headroom; otherwise returns `base`.
+/// Returns the boosted active worker target during warm startup/phase hold when
+/// enabled, on a non-AMD/non-Intel GPU, unretired, and within safe RAM/commit/VRAM
+/// headroom; otherwise returns `base`. When `cold_compile_gated` is true, uncached
+/// `create(None)` compiles are bounded separately to `<= 3` in `blobs.rs`, so
+/// `uncached_made > 8` and transient window/headroom pauses do not permanently
+/// retire warm replay boost.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn boost_target(
     base: usize,
@@ -374,8 +476,11 @@ pub(super) fn boost_target(
     headroom: Option<(u64, u64)>,
     avail_vram: Option<u64>,
     vram_budget: Option<u64>,
+    total_ram_gib: Option<u64>,
+    cold_compile_gated: bool,
+    warm_replay_opt: bool,
 ) -> usize {
-    let decision = eval_boost(
+    let decision = eval_boost_with_policy(
         base,
         max_workers,
         boost_enabled(),
@@ -388,6 +493,9 @@ pub(super) fn boost_target(
         headroom,
         avail_vram,
         vram_budget,
+        total_ram_gib,
+        cold_compile_gated,
+        warm_replay_opt,
     );
     if let Some(reason) = decision.reason {
         if decision.retire && !BOOST_RETIRED.swap(true, Relaxed) {
@@ -403,12 +511,17 @@ pub(super) fn boost_target(
         return decision.target;
     }
     if decision.start && !BOOST_STARTED.swap(true, Relaxed) {
+        let (min_commit, min_phys) =
+            min_avail_ram_for_boost(vram_budget, total_ram_gib, warm_replay_opt);
         tracing::info!(
             target = decision.target,
             base,
             max_workers,
+            cold_compile_gated,
+            min_avail_commit_mb = min_commit >> 20,
+            min_avail_phys_mb = min_phys >> 20,
             min_avail_vram_mb = min_avail_vram_for_budget(vram_budget) >> 20,
-            "warm boost: enabled startup worker boost (retires if >8 uncached blobs or low RAM/VRAM)"
+            "warm boost: enabled startup/phase worker boost"
         );
     }
     decision.target
@@ -1054,5 +1167,55 @@ mod tests {
             precompile_worker_cap(24, Some(16 * 1024), Some((4 << 30, 2200 << 20)), true),
             2
         );
+    }
+
+    #[test]
+    fn warm_boost_compact_laptop_and_gated_replay_policy() {
+        // <= 4.5 GiB VRAM laptop with >= 16 GiB RAM stays boosted at 2 GiB free phys / 4 GiB commit.
+        let tight_laptop_ram = Some((4 << 30, 2 << 30));
+        let ok_970m_vram = Some(900 << 20);
+        let budget_970m = Some(2564 << 20);
+        let d_970m = eval_boost_with_policy(
+            3, 8, true, false, false, true, false, true, 0, tight_laptop_ram, ok_970m_vram, budget_970m, Some(24), true, true,
+        );
+        assert_eq!(d_970m.target, 8);
+        assert!(d_970m.start && !d_970m.retire);
+
+        // Same headroom without >= 16 GiB system RAM or on > 4.5 GiB card keeps strict 6 GiB / 4 GiB floor.
+        let d_low_sys = eval_boost_with_policy(
+            3, 8, true, true, false, true, false, true, 0, tight_laptop_ram, ok_970m_vram, budget_970m, Some(12), true, true,
+        );
+        assert_eq!(d_low_sys.target, 3);
+        assert!(!d_low_sys.retire);
+        let d_big_vram = eval_boost_with_policy(
+            3, 16, true, true, false, true, false, true, 0, tight_laptop_ram, Some(4 << 30), Some(7162 << 20), Some(32), true, true,
+        );
+        assert_eq!(d_big_vram.target, 3);
+        assert!(!d_big_vram.retire);
+
+        // Gated cold compiles (<= 3 in blobs.rs) do NOT retire boost on uncached_made > 8.
+        let d_uncached = eval_boost_with_policy(
+            3, 16, true, true, false, true, false, true, 64, Some((10 << 30, 8 << 30)), Some(4 << 30), Some(7162 << 20), Some(32), true, true,
+        );
+        assert_eq!(d_uncached.target, 16);
+        assert!(!d_uncached.retire);
+
+        // Leaving HOLD with warm_replay_opt=true pauses (does NOT permanently retire), so AT_PHASES re-boosts.
+        let d_gap = eval_boost_with_policy(
+            3, 16, true, true, false, false, false, true, 0, Some((10 << 30, 8 << 30)), Some(4 << 30), Some(7162 << 20), Some(32), true, true,
+        );
+        assert_eq!(d_gap.target, 3);
+        assert!(!d_gap.retire);
+
+        // Legacy kill-switch (warm_replay_opt=false, cold_compile_gated=false) retains permanent retirement.
+        let d_legacy_gap = eval_boost_with_policy(
+            3, 16, true, true, false, false, false, true, 0, Some((10 << 30, 8 << 30)), Some(4 << 30), Some(7162 << 20), Some(32), false, false,
+        );
+        assert_eq!(d_legacy_gap.target, 3);
+        assert!(d_legacy_gap.retire);
+        let d_legacy_uncached = eval_boost_with_policy(
+            3, 16, true, true, false, true, false, true, 9, Some((10 << 30, 8 << 30)), Some(4 << 30), Some(7162 << 20), Some(32), false, false,
+        );
+        assert!(d_legacy_uncached.retire);
     }
 }
