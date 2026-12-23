@@ -2843,6 +2843,38 @@ static SLOTS: PostSlotRing<PostBuild> = PostSlotRing::new();
 /// `sem_hash` hashes semantic `(flags, count, per-geom (type, geom_flags, vb, ib,
 /// idx_count, vtx_count, stride_word, idx_fmt, vtx_fmt, has_xform))` — NEVER
 /// transient `hdr[4..6]`!
+const BLAS_TPL_RING_CAP_LARGE: usize = 16384;
+const BLAS_TPL_RING_CAP_LEGACY: usize = POST_RING_CAP;
+const BLAS_TPL_RING_PROBE_LARGE: usize = 32;
+const BLAS_TPL_RING_PROBE_LEGACY: usize = POST_RING_PROBE;
+
+#[inline]
+fn parse_blas_tpl_large(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+}
+
+#[inline]
+fn blas_tpl_cap_for(raw: Option<&str>) -> usize {
+    if parse_blas_tpl_large(raw) {
+        BLAS_TPL_RING_CAP_LARGE
+    } else {
+        BLAS_TPL_RING_CAP_LEGACY
+    }
+}
+
+#[inline]
+fn blas_tpl_large_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_blas_tpl_large(std::env::var("LARP_RT_BLAS_TPL_LARGE").ok().as_deref())
+    })
+}
+
 struct BlasTemplate {
     sem_hash: u64,
     copy_len: (u64, u64),
@@ -2875,27 +2907,138 @@ impl BlasTemplateSlot {
     }
 }
 
+struct BlasTemplateTable {
+    slots: Box<[BlasTemplateSlot]>,
+    mask: usize,
+    probe: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlasTemplateStats {
+    hits: u64,
+    misses: u64,
+    evicts_collision: u64,
+    evicts_sem_change: u64,
+    evicts_gone: u64,
+    cap: usize,
+}
+
+impl BlasTemplateStats {
+    #[inline]
+    fn evicts_total(self) -> u64 {
+        self.evicts_collision
+            .saturating_add(self.evicts_sem_change)
+            .saturating_add(self.evicts_gone)
+    }
+
+    #[inline]
+    fn hit_pct(self) -> f64 {
+        let total = self.hits.saturating_add(self.misses);
+        if total == 0 {
+            0.0
+        } else {
+            ((self.hits as f64) * 1000.0 / (total as f64)).round() / 10.0
+        }
+    }
+}
+
 struct BlasTemplateRing {
-    slots: [BlasTemplateSlot; POST_RING_CAP],
+    /// Lazily heap-allocated ring (`BLAS_TPL_RING_CAP_LARGE` by default, or
+    /// `BLAS_TPL_RING_CAP_LEGACY` when `LARP_RT_BLAS_TPL_LARGE=0`) for zero `.bss` bloat.
+    table: OnceLock<BlasTemplateTable>,
+    /// Fixed capacity override for unit tests (`0` = follow `LARP_RT_BLAS_TPL_LARGE`).
+    cap_override: usize,
     count: AtomicU64,
     epoch: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
-    evicts: AtomicU64,
+    evicts_collision: AtomicU64,
+    evicts_sem_change: AtomicU64,
+    evicts_gone: AtomicU64,
     writers: Mutex<()>,
 }
 
 impl BlasTemplateRing {
     const fn new() -> Self {
         Self {
-            slots: [const { BlasTemplateSlot::empty() }; POST_RING_CAP],
+            table: OnceLock::new(),
+            cap_override: 0,
             count: AtomicU64::new(0),
             epoch: AtomicU64::new(1),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
-            evicts: AtomicU64::new(0),
+            evicts_collision: AtomicU64::new(0),
+            evicts_sem_change: AtomicU64::new(0),
+            evicts_gone: AtomicU64::new(0),
             writers: Mutex::new(()),
         }
+    }
+
+    #[cfg(test)]
+    fn with_capacity(cap: usize) -> Self {
+        assert!(cap.is_power_of_two() && cap >= POST_RING_PROBE);
+        Self {
+            table: OnceLock::new(),
+            cap_override: cap,
+            count: AtomicU64::new(0),
+            epoch: AtomicU64::new(1),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evicts_collision: AtomicU64::new(0),
+            evicts_sem_change: AtomicU64::new(0),
+            evicts_gone: AtomicU64::new(0),
+            writers: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    fn configured_cap(&self) -> usize {
+        if self.cap_override != 0 {
+            self.cap_override
+        } else if blas_tpl_large_enabled() {
+            BLAS_TPL_RING_CAP_LARGE
+        } else {
+            BLAS_TPL_RING_CAP_LEGACY
+        }
+    }
+
+    #[inline]
+    fn cap(&self) -> usize {
+        if let Some(t) = self.table.get() {
+            t.slots.len()
+        } else {
+            self.configured_cap()
+        }
+    }
+
+    fn table(&self) -> &BlasTemplateTable {
+        self.table.get_or_init(|| {
+            let cap = self.configured_cap();
+            debug_assert!(cap.is_power_of_two() && cap >= POST_RING_PROBE);
+            let mut slots = Vec::with_capacity(cap);
+            slots.resize_with(cap, BlasTemplateSlot::empty);
+            let probe = if cap >= BLAS_TPL_RING_CAP_LARGE {
+                BLAS_TPL_RING_PROBE_LARGE
+            } else {
+                BLAS_TPL_RING_PROBE_LEGACY
+            };
+            BlasTemplateTable {
+                slots: slots.into_boxed_slice(),
+                mask: cap - 1,
+                probe,
+            }
+        })
+    }
+
+    #[inline]
+    fn hash(dest: u64, mask: usize) -> usize {
+        let mut x = dest ^ (dest >> 3);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        x ^= x >> 33;
+        (x as usize) & mask
     }
 
     #[inline]
@@ -2904,9 +3047,13 @@ impl BlasTemplateRing {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let start = PostSlotRing::<PostBuild>::hash(dest);
-        for step in 0..POST_RING_PROBE {
-            let slot = &self.slots[(start + step) & POST_RING_MASK];
+        let Some(table) = self.table.get() else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let start = Self::hash(dest, table.mask);
+        for step in 0..table.probe {
+            let slot = &table.slots[(start + step) & table.mask];
             let key = slot.dest.load(Ordering::Acquire);
             if key == 0 {
                 break;
@@ -2947,24 +3094,29 @@ impl BlasTemplateRing {
         None
     }
 
-    fn insert(&self, dest: u64, tpl: Arc<BlasTemplate>) {
+    fn insert(&self, dest: u64, mut tpl: Arc<BlasTemplate>) {
         if dest == 0 || tpl.sem_hash == 0 {
             return;
         }
+        let table = self.table();
         let sem_hash = tpl.sem_hash;
-        let (old, evicted) = {
+        let (old, evict_kind) = {
             let _w = self.writers.lock().unwrap_or_else(|e| e.into_inner());
-            let start = PostSlotRing::<PostBuild>::hash(dest);
+            let start = Self::hash(dest, table.mask);
             let mut target = None;
+            let mut dead_idx = None;
             let mut oldest_idx = start;
             let mut oldest_gen = u64::MAX;
-            for step in 0..POST_RING_PROBE {
-                let idx = (start + step) & POST_RING_MASK;
-                let slot = &self.slots[idx];
+            for step in 0..table.probe {
+                let idx = (start + step) & table.mask;
+                let slot = &table.slots[idx];
                 let key = slot.dest.load(Ordering::Relaxed);
                 if key == dest || key == 0 {
                     target = Some((idx, key == 0));
                     break;
+                }
+                if dead_idx.is_none() && slot.sem_hash.load(Ordering::Relaxed) == 0 {
+                    dead_idx = Some(idx);
                 }
                 let g = slot.epoch.load(Ordering::Relaxed);
                 if g < oldest_gen {
@@ -2972,8 +3124,10 @@ impl BlasTemplateRing {
                     oldest_idx = idx;
                 }
             }
-            let (idx, was_empty) = target.unwrap_or((oldest_idx, false));
-            let slot = &self.slots[idx];
+            let (idx, was_empty) = target
+                .or_else(|| dead_idx.map(|i| (i, false)))
+                .unwrap_or((oldest_idx, false));
+            let slot = &table.slots[idx];
             let epoch = self.epoch.fetch_add(1, Ordering::Relaxed);
             slot.state.fetch_or(POST_WRITER_LOCK, Ordering::Acquire);
             while (slot.state.load(Ordering::Acquire) & !POST_WRITER_LOCK) != 0 {
@@ -2981,6 +3135,27 @@ impl BlasTemplateRing {
             }
             let prev_dest = slot.dest.load(Ordering::Relaxed);
             let prev_hash = slot.sem_hash.load(Ordering::Relaxed);
+            // Never let a `copy_len`-only batch insert wipe an existing populated
+            // `decode_plan` for the exact same `(dest, sem_hash)`.
+            if prev_dest == dest && prev_hash == sem_hash && tpl.decode_plan.is_empty() {
+                // SAFETY: `WRITER_LOCK` is set and all active readers have drained with `Release`.
+                let existing = unsafe { (&*slot.tpl.get()).as_ref() };
+                if let Some(existing) = existing
+                    && !existing.decode_plan.is_empty()
+                {
+                    if existing.copy_len == tpl.copy_len {
+                        slot.epoch.store(epoch, Ordering::Relaxed);
+                        slot.state.fetch_and(!POST_WRITER_LOCK, Ordering::Release);
+                        return;
+                    }
+                    tpl = Arc::new(BlasTemplate {
+                        sem_hash,
+                        copy_len: tpl.copy_len,
+                        decode_bytes: existing.decode_bytes,
+                        decode_plan: existing.decode_plan.clone(),
+                    });
+                }
+            }
             // SAFETY: `WRITER_LOCK` is set and all active readers have drained with `Release`.
             let old = unsafe { (&mut *slot.tpl.get()).replace(tpl) };
             slot.sem_hash.store(sem_hash, Ordering::Relaxed);
@@ -2990,11 +3165,27 @@ impl BlasTemplateRing {
             if was_empty {
                 self.count.fetch_add(1, Ordering::Release);
             }
-            let evicted = old.is_some() && (prev_dest != dest || prev_hash != sem_hash);
-            (old, evicted)
+            let evict_kind = if old.is_some() {
+                if prev_dest != dest {
+                    1u8
+                } else if prev_hash != sem_hash {
+                    2u8
+                } else {
+                    0u8
+                }
+            } else {
+                0u8
+            };
+            (old, evict_kind)
         };
-        if evicted {
-            self.evicts.fetch_add(1, Ordering::Relaxed);
+        match evict_kind {
+            1 => {
+                self.evicts_collision.fetch_add(1, Ordering::Relaxed);
+            }
+            2 => {
+                self.evicts_sem_change.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
         }
         drop(old);
     }
@@ -3003,13 +3194,16 @@ impl BlasTemplateRing {
         if dest == 0 || self.count.load(Ordering::Relaxed) == 0 {
             return;
         }
+        let Some(table) = self.table.get() else {
+            return;
+        };
         let old = {
             let _w = self.writers.lock().unwrap_or_else(|e| e.into_inner());
-            let start = PostSlotRing::<PostBuild>::hash(dest);
+            let start = Self::hash(dest, table.mask);
             let mut found = None;
-            for step in 0..POST_RING_PROBE {
-                let idx = (start + step) & POST_RING_MASK;
-                let slot = &self.slots[idx];
+            for step in 0..table.probe {
+                let idx = (start + step) & table.mask;
+                let slot = &table.slots[idx];
                 let key = slot.dest.load(Ordering::Relaxed);
                 if key == 0 {
                     break;
@@ -3022,7 +3216,7 @@ impl BlasTemplateRing {
             let Some(idx) = found else {
                 return;
             };
-            let slot = &self.slots[idx];
+            let slot = &table.slots[idx];
             slot.state.fetch_or(POST_WRITER_LOCK, Ordering::Acquire);
             while (slot.state.load(Ordering::Acquire) & !POST_WRITER_LOCK) != 0 {
                 std::hint::spin_loop();
@@ -3034,18 +3228,21 @@ impl BlasTemplateRing {
             old
         };
         if old.is_some() {
-            self.evicts.fetch_add(1, Ordering::Relaxed);
+            self.evicts_gone.fetch_add(1, Ordering::Relaxed);
         }
         drop(old);
     }
 
     #[inline]
-    fn stats(&self) -> (u64, u64, u64) {
-        (
-            self.hits.load(Ordering::Relaxed),
-            self.misses.load(Ordering::Relaxed),
-            self.evicts.load(Ordering::Relaxed),
-        )
+    fn stats(&self) -> BlasTemplateStats {
+        BlasTemplateStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evicts_collision: self.evicts_collision.load(Ordering::Relaxed),
+            evicts_sem_change: self.evicts_sem_change.load(Ordering::Relaxed),
+            evicts_gone: self.evicts_gone.load(Ordering::Relaxed),
+            cap: self.cap(),
+        }
     }
 }
 
@@ -18202,13 +18399,18 @@ pub(crate) fn second() {
     }
     {
         static LAST_TPL_SEEN: AtomicU64 = AtomicU64::new(0);
-        let (hits, misses, evicts) = BLAS_TEMPLATES.stats();
-        let total = hits.saturating_add(misses);
+        let st = BLAS_TEMPLATES.stats();
+        let total = st.hits.saturating_add(st.misses);
         if total > 0 && LAST_TPL_SEEN.swap(total, Ordering::Relaxed) != total {
             tracing::info!(
-                blas_template_hits = hits,
-                blas_template_misses = misses,
-                blas_template_evicts = evicts,
+                blas_template_hits = st.hits,
+                blas_template_misses = st.misses,
+                blas_template_hit_pct = st.hit_pct(),
+                blas_template_evicts = st.evicts_total(),
+                blas_template_evicts_collision = st.evicts_collision,
+                blas_template_evicts_sem_change = st.evicts_sem_change,
+                blas_template_evicts_gone = st.evicts_gone,
+                blas_template_cap = st.cap,
                 "rt::blas_templates (Stage 0)"
             );
         }
@@ -20633,9 +20835,193 @@ mod live_parts_tests {
         assert!(ring.get_matching(dest, h_b).is_none(), "semantic mismatch must miss");
         ring.invalidate(dest);
         assert!(ring.get_matching(dest, h_a).is_none(), "invalidated dest must miss");
-        let (hits, misses, evicts) = ring.stats();
-        assert_eq!(hits, 1);
-        assert_eq!(misses, 3);
-        assert_eq!(evicts, 1);
+        let st = ring.stats();
+        assert_eq!(st.hits, 1);
+        assert_eq!(st.misses, 3);
+        assert_eq!(st.evicts_collision, 0);
+        assert_eq!(st.evicts_sem_change, 0);
+        assert_eq!(st.evicts_gone, 1);
+        assert_eq!(st.evicts_total(), 1);
+        assert_eq!(st.hit_pct(), 25.0);
+        assert_eq!(st.cap, super::blas_tpl_cap_for(std::env::var("LARP_RT_BLAS_TPL_LARGE").ok().as_deref()));
+    }
+
+    #[test]
+    fn blas_template_large_cap_and_kill_switch() {
+        assert_eq!(super::BLAS_TPL_RING_CAP_LARGE, 16384);
+        assert_eq!(super::BLAS_TPL_RING_CAP_LEGACY, 2048);
+        assert_eq!(super::blas_tpl_cap_for(None), 16384);
+        assert_eq!(super::blas_tpl_cap_for(Some("1")), 16384);
+        assert_eq!(super::blas_tpl_cap_for(Some("0")), 2048);
+        assert_eq!(super::blas_tpl_cap_for(Some(" 0 ")), 2048);
+        assert_eq!(super::blas_tpl_cap_for(Some("false")), 2048);
+        assert_eq!(super::blas_tpl_cap_for(Some("off")), 2048);
+        assert_eq!(super::blas_tpl_cap_for(Some("no")), 2048);
+
+        let working_set = 4096usize;
+        let large = super::BlasTemplateRing::with_capacity(super::BLAS_TPL_RING_CAP_LARGE);
+        let legacy = super::BlasTemplateRing::with_capacity(super::BLAS_TPL_RING_CAP_LEGACY);
+        for i in 0..working_set {
+            let dest = 0x1_0000_0000u64 + (i as u64) * 0x1000;
+            let sem = (i as u64) + 1;
+            let tpl = std::sync::Arc::new(super::BlasTemplate {
+                sem_hash: sem,
+                copy_len: (256, 10),
+                decode_bytes: 0,
+                decode_plan: Box::new([]),
+            });
+            large.insert(dest, tpl.clone());
+            legacy.insert(dest, tpl);
+        }
+        for i in 0..working_set {
+            let dest = 0x1_0000_0000u64 + (i as u64) * 0x1000;
+            let sem = (i as u64) + 1;
+            assert!(large.get_matching(dest, sem).is_some(), "large ring must retain entry {i}");
+            let _ = legacy.get_matching(dest, sem);
+        }
+        let st_large = large.stats();
+        let st_legacy = legacy.stats();
+        assert_eq!(st_large.cap, 16384);
+        assert_eq!(st_large.hits, working_set as u64);
+        assert_eq!(st_large.misses, 0);
+        assert_eq!(st_large.evicts_collision, 0);
+        assert_eq!(st_large.evicts_sem_change, 0);
+        assert_eq!(st_large.evicts_gone, 0);
+        assert_eq!(st_legacy.cap, 2048);
+        assert!(st_legacy.evicts_collision >= (working_set - 2048) as u64);
+        assert!(st_legacy.misses >= (working_set - 2048) as u64);
+    }
+
+    #[test]
+    fn blas_template_copy_len_insert_preserves_decode_plan() {
+        let ring = super::BlasTemplateRing::with_capacity(super::BLAS_TPL_RING_CAP_LARGE);
+        let dest = 0x2000_0000u64;
+        let sem = 0xABC123u64;
+        ring.insert(
+            dest,
+            std::sync::Arc::new(super::BlasTemplate {
+                sem_hash: sem,
+                copy_len: (1024, 32),
+                decode_bytes: 512,
+                decode_plan: vec![(0, true), (256, false)].into_boxed_slice(),
+            }),
+        );
+        // Same `(dest, sem_hash)` and `copy_len` with empty `decode_plan` must preserve full plan.
+        ring.insert(
+            dest,
+            std::sync::Arc::new(super::BlasTemplate {
+                sem_hash: sem,
+                copy_len: (1024, 32),
+                decode_bytes: 0,
+                decode_plan: Box::new([]),
+            }),
+        );
+        let hit = ring.get_matching(dest, sem).expect("template retained");
+        assert_eq!(hit.copy_len, (1024, 32));
+        assert_eq!(hit.decode_bytes, 512);
+        assert_eq!(hit.decode_plan.as_ref(), &[(0, true), (256, false)]);
+
+        // Same `(dest, sem_hash)` with updated `copy_len` and empty `decode_plan` merges copy_len
+        // without wiping `decode_plan` or `decode_bytes`.
+        ring.insert(
+            dest,
+            std::sync::Arc::new(super::BlasTemplate {
+                sem_hash: sem,
+                copy_len: (2048, 64),
+                decode_bytes: 0,
+                decode_plan: Box::new([]),
+            }),
+        );
+        let hit2 = ring.get_matching(dest, sem).expect("template merged");
+        assert_eq!(hit2.copy_len, (2048, 64));
+        assert_eq!(hit2.decode_bytes, 512);
+        assert_eq!(hit2.decode_plan.as_ref(), &[(0, true), (256, false)]);
+        let st = ring.stats();
+        assert_eq!(st.evicts_total(), 0);
+    }
+
+    #[test]
+    fn blas_template_evicts_split_counters() {
+        let ring = super::BlasTemplateRing::with_capacity(super::BLAS_TPL_RING_CAP_LEGACY);
+        // 1. `evicts_gone`: invalidating a live slot counts once; repeating does not double-count.
+        let dest_gone = 0x3000_0000u64;
+        ring.insert(
+            dest_gone,
+            std::sync::Arc::new(super::BlasTemplate {
+                sem_hash: 1,
+                copy_len: (64, 1),
+                decode_bytes: 0,
+                decode_plan: Box::new([]),
+            }),
+        );
+        ring.invalidate(dest_gone);
+        ring.invalidate(dest_gone);
+        let st = ring.stats();
+        assert_eq!(st.evicts_gone, 1);
+        assert_eq!(st.evicts_sem_change, 0);
+        assert_eq!(st.evicts_collision, 0);
+
+        // 2. `evicts_sem_change`: overwriting same `dest` with a different `sem_hash`.
+        let dest_sem = 0x4000_0000u64;
+        ring.insert(
+            dest_sem,
+            std::sync::Arc::new(super::BlasTemplate {
+                sem_hash: 10,
+                copy_len: (64, 1),
+                decode_bytes: 0,
+                decode_plan: Box::new([]),
+            }),
+        );
+        ring.insert(
+            dest_sem,
+            std::sync::Arc::new(super::BlasTemplate {
+                sem_hash: 20,
+                copy_len: (64, 1),
+                decode_bytes: 0,
+                decode_plan: Box::new([]),
+            }),
+        );
+        // Re-inserting same `dest` + `sem_hash` is NOT an eviction.
+        ring.insert(
+            dest_sem,
+            std::sync::Arc::new(super::BlasTemplate {
+                sem_hash: 20,
+                copy_len: (128, 2),
+                decode_bytes: 256,
+                decode_plan: vec![(0, true)].into_boxed_slice(),
+            }),
+        );
+        let st = ring.stats();
+        assert_eq!(st.evicts_gone, 1);
+        assert_eq!(st.evicts_sem_change, 1);
+        assert_eq!(st.evicts_collision, 0);
+
+        // 3. `evicts_collision`: forcing a 17-way collision in the same bucket.
+        let mask = super::BLAS_TPL_RING_CAP_LEGACY - 1;
+        let base_bucket = super::BlasTemplateRing::hash(0x5000_0000, mask);
+        let mut same_bucket = Vec::new();
+        let mut cand = 0x5000_0000u64;
+        while same_bucket.len() < super::BLAS_TPL_RING_PROBE_LEGACY + 1 {
+            if super::BlasTemplateRing::hash(cand, mask) == base_bucket {
+                same_bucket.push(cand);
+            }
+            cand += 0x100;
+        }
+        for (i, d) in same_bucket.into_iter().enumerate() {
+            ring.insert(
+                d,
+                std::sync::Arc::new(super::BlasTemplate {
+                    sem_hash: (i as u64) + 100,
+                    copy_len: (64, 1),
+                    decode_bytes: 0,
+                    decode_plan: Box::new([]),
+                }),
+            );
+        }
+        let st = ring.stats();
+        assert_eq!(st.evicts_gone, 1);
+        assert_eq!(st.evicts_sem_change, 1);
+        assert_eq!(st.evicts_collision, 1);
+        assert_eq!(st.evicts_total(), 3);
     }
 }
