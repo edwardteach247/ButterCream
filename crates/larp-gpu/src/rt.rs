@@ -13032,7 +13032,7 @@ fn record_jobs(
     };
     let mut offsets = sc.decode_offsets.iter().copied();
     let enhanced_io = enhanced_barriers();
-    let mut decoded_res: Option<(u64, usize)> = None;
+    let mut decoded_res: Option<(u64, ID3D12Resource)> = None;
     if decoded > 0
         && let Some((out, mut recycle, init_state)) = take_transient_rt_io(decoded, "ray tracing decoded inputs")
     {
@@ -13234,7 +13234,7 @@ fn record_jobs(
         if decode_bound || pos_dispatched {
             passes = true;
         }
-        decoded_res = Some((base, sc.written.len()));
+        decoded_res = Some((base, out.clone()));
         sc.written.push((out, recycle));
     } else if decoded > 0 {
         // No buffer: the structures with uncached packed indices or quantised positions get none.
@@ -14875,7 +14875,7 @@ fn record_jobs(
     let has_writes = !sc.writes.is_empty();
     // The copies of the positions, from what the builds read.
     if has_writes {
-        let decoded_buf = decoded_res.map(|(b, idx)| (b, &sc.written[idx].0));
+        let decoded_buf = decoded_res.as_ref().map(|(b, res)| (*b, res));
         write_copies(
             ready,
             l,
