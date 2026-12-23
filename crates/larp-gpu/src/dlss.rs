@@ -3440,27 +3440,30 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             None => None,
         };
         // Reflections hit distance (`LARP_RR_SPECULAR`, default ON): eliminates specular smearing.
+        // Skipped when `LARP_RR_RAW` Beer boot mode generates full-res `R16_FLOAT` hit distance directly.
+        let rr_raw_active = rr && crate::rrraw::state::boot_mode();
         let hit = match &rr_inputs {
-            Some((guides, _)) if crate::rrspec::on() => crate::rrspec::record(list, guides.size, render),
+            Some((guides, _)) if crate::rrspec::on() && !rr_raw_active => {
+                crate::rrspec::record(list, guides.size, render)
+            }
             _ => None,
         };
         // Raw reflections (`LARP_RR_RAW`, default ON only when NVIDIA DLSS + RR is active):
         // complete no-op when non-RR or `rrraw` boot mode is inactive.
-        let rr_raw_active = rr && crate::rrraw::state::boot_mode();
         let raw_eval = rr_raw_active.then(|| crate::rrraw::begin_eval(true));
         let raw_frame = rr_raw_active.then(crate::rrraw::state::boot_frame).flatten();
         let raw_evaluate_id = raw_frame.map_or(0, |_| crate::rrraw::state::evaluate_id());
         let mut raw_hit_failure = None;
         let raw_hit = if let (Some(frame), Some(outputs), Some((_, cam_mats))) = (raw_frame, &guides, &rr_inputs) {
             let live_render = raw_render().unwrap_or(render);
-            let hit_res = hit.as_ref().map(|h| &h.texture);
+            let hit_res = crate::rr::hit_target(live_render);
             match raw_guides_for_dlss(
                 list,
                 frame,
                 raw_evaluate_id,
                 outputs,
                 title_depth,
-                hit_res,
+                hit_res.as_ref(),
                 live_render,
                 raw_jitter,
                 cam_mats[1],
@@ -3679,15 +3682,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         match classify_ngx_result(result) {
             None => {
                 if let Some(frame) = raw_frame {
-                    crate::rrraw::state::boot_evaluated(
-                        frame,
-                        upscale,
-                        crate::rrraw::state::Picture::cleaned(
-                            raw_evaluate_id,
-                            raw_hit.is_some(),
-                            raw_hit_failure,
-                        ),
-                    );
+                    let hit_ok = raw_hit.is_some();
+                    list.after_signal(move |fence| {
+                        if fence.queue != crate::queues::GRAPHICS || fence.value == u64::MAX {
+                            return;
+                        }
+                        crate::rrraw::state::boot_evaluated(
+                            frame,
+                            upscale,
+                            crate::rrraw::state::Picture::cleaned(
+                                raw_evaluate_id,
+                                hit_ok,
+                                raw_hit_failure,
+                            ),
+                        );
+                    });
                 }
                 if guides.is_some() {
                     ctx.hold.lock().unwrap_or_else(|e| e.into_inner()).evaluated();
@@ -3720,6 +3729,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     }
                 } else {
                     RR_LIVE_STATE.store(0, Relaxed);
+                    if crate::rrraw::state::boot_mode() {
+                        use crate::rrraw::state::{Outcome, boot_shown};
+                        boot_shown(
+                            list,
+                            upscale,
+                            if rr_inputs.is_none() { Outcome::Menu } else { Outcome::Unfiltered },
+                        );
+                    }
                 }
                 EVALUATED.fetch_add(1, Relaxed);
                 RECONSTRUCTED.fetch_add(u64::from(rr), Relaxed);

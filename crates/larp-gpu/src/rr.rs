@@ -734,6 +734,11 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     }
 }
 
+/// Dedicated `R16_FLOAT` hit-distance target for `LARP_RR_RAW` (`W17D-1`).
+pub(crate) fn hit_target(render: [u32; 2]) -> Option<ID3D12Resource> {
+    convert::hit_target(render)
+}
+
 /// Releases the picture buffer raw reflections clean ahead of Ray Reconstruction.
 #[allow(dead_code)]
 pub(crate) fn release_raw_picture() {

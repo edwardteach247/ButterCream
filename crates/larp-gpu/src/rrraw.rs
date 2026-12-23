@@ -380,7 +380,7 @@ fn opaque_output(list: &HostList, lookup: Lookup<'_>, index: usize) -> Result<Bo
 }
 
 fn output_view(
-    _list: &HostList,
+    list: &HostList,
     view: View,
     resolve: impl FnOnce(View) -> Option<Bound>,
     transition: bool,
@@ -416,7 +416,7 @@ fn output_view(
             return Err("UAV does not select mip and plane zero");
         }
     }
-    let layout = crate::rrraw::compat::layout_behind(&target.copy, target.binding).ok_or("UAV layout is untracked")?;
+    let layout = list.layout_behind(&target.copy, target.binding).ok_or("UAV layout is untracked")?;
     if layout == crate::barriers::LAYOUT_UNDEFINED {
         return Err("UAV layout is UNDEFINED");
     }
@@ -610,7 +610,7 @@ fn copy_to_stable(
     let resource = &copy.texture;
     energy::check_texture(resource, extent, format)?;
     crate::rrraw::compat::flush_barriers(list);
-    let layout = crate::rrraw::compat::layout_behind(copy, binding)
+    let layout = list.layout_behind(copy, binding)
         .filter(|layout| *layout != crate::barriers::LAYOUT_UNDEFINED)
         .ok_or("raw reflection copy source layout is unknown")?;
     let bracket = (!crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE))
@@ -958,7 +958,7 @@ fn readable<'a, 'tex>(
     }
     let (mut to, mut back) = (Vec::new(), Vec::new());
     for (copy, binding) in all {
-        match crate::rrraw::compat::layout_behind(copy, binding.unwrap_or(Binding::None)) {
+        match list.layout_behind(copy, binding.unwrap_or(Binding::None)) {
             None | Some(crate::barriers::LAYOUT_UNDEFINED) => return Err("a raw reflection input has no defined layout"),
             Some(layout) if crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE) => {}
             Some(layout) => {

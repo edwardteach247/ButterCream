@@ -592,10 +592,32 @@ struct HeldTargets(Option<Targets<ID3D12Resource>>);
 // SAFETY: D3D12 resources are free-threaded; accessed under `TARGETS`.
 unsafe impl Send for HeldTargets {}
 static TARGETS: Mutex<HeldTargets> = Mutex::new(HeldTargets(None));
+static RAW_HIT_TARGET: Mutex<Option<([u32; 2], ID3D12Resource)>> = Mutex::new(None);
+
+/// Dedicated `DXGI_FORMAT_R16_FLOAT` hit-distance guide target for Beer raw reflections
+/// (`W17D-1`), avoiding allocating duplicate albedo/specular/normal targets when `rrdecode`
+/// owns those guides.
+pub(super) fn hit_target(size: [u32; 2]) -> Option<ID3D12Resource> {
+    if size[0] == 0 || size[1] == 0 {
+        return None;
+    }
+    let mut held = RAW_HIT_TARGET.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((made, tex)) = held.as_ref()
+        && *made == size
+    {
+        return Some(tex.clone());
+    }
+    let host = crate::host::host()?;
+    let tex = create_texture(&host.device, size, HIT_FORMAT).ok()?;
+    *held = Some((size, tex.clone()));
+    Some(tex)
+}
 
 pub(super) fn release_targets() {
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(targets);
+    let raw_hit = RAW_HIT_TARGET.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(raw_hit);
     let ring = RING.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(ring);
 }

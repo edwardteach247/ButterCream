@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{Interface, s};
 
 use crate::barriers::{
-    self, ACCESS_COMMON, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON, SYNC_ALL, SYNC_ALL_SHADING,
+    self, ACCESS_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_ALL, SYNC_ALL_SHADING,
     SYNC_COMPUTE_SHADING,
 };
 use crate::descriptor::View;
@@ -156,14 +156,6 @@ pub(crate) fn record_mixed_enhanced(
             aa,
         );
     }
-}
-
-/// Returns a `HostTexture` wrapper's layout hint when the list tracks it; falls back to
-/// `LAYOUT_COMMON` for legacy callers without a `&HostList`.
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn layout_behind(copy: &crate::resource::HostTexture, _binding: super::Binding) -> Option<u32> {
-    copy.layout_of(0).or(Some(LAYOUT_COMMON))
 }
 
 /// Real per-list layout lookup backed by `HostList::layout_behind` (`W17D-1`).

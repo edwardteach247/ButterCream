@@ -39,8 +39,9 @@ const RING: usize = 4;
 pub(crate) const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// `#4029` / `01-vodka` (`b97d1a94`): whether the reflection distance/motion copy path is enabled.
+/// Disabled when `LARP_RR_RAW` Beer boot mode owns full-res hit distance directly (`W17D-1`).
 pub(crate) fn enabled() -> bool {
-    asked()
+    !crate::rrraw::state::boot_mode() && asked()
 }
 
 /// Whether `LARP_RR_HIT` allows the `#4029` pooled snapshot/motion path (`=0` or `=old` disables).

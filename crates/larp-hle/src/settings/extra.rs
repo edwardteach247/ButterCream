@@ -316,7 +316,7 @@ pub(super) fn raw_reflections_status_note(s: &State) -> String {
     if !dlss_on || !rr_on {
         "Gated\tInactive until both DLSS and Ray Reconstruction are active.".to_owned()
     } else if raw_reflections_active(dlss_on, rr_on, env_override.as_deref(), menu_on) {
-        "Active (pending W17D-1)\tEnabled while DLSS + Ray Reconstruction run; set Off or LARP_RR_RAW=0 to disable.".to_owned()
+        "Active\tFull-res raw RT reflections fed directly to DLSS Ray Reconstruction; set Off or LARP_RR_RAW=0 to disable.".to_owned()
     } else {
         "Disabled\tTurned off by menu setting or LARP_RR_RAW=0 kill-switch.".to_owned()
     }

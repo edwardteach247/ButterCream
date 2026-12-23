@@ -40681,6 +40681,7 @@ impl Host {
             if !pq_live {
                 crate::cardzones::layer_close(list);
             }
+            crate::rrraw::present(&copy);
             if pq_live
                 && let Some(panel) = overlay.as_ref()
             {
