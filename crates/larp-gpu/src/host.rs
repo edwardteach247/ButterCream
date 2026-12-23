@@ -633,6 +633,11 @@ pub(crate) struct Host {
     stream_copy_submitted: std::sync::atomic::AtomicU64,
     stream_copy_waited: [std::sync::atomic::AtomicU64; 2],
     stream_tiles_waited: std::sync::atomic::AtomicU64,
+    /// Highest `copy_fence` value carrying geometry `UpdateTileMappings`
+    /// (`CopyJob::FrameTiles`) on `COPY_FRAME`, waited on by `COPY_STREAM`
+    /// before executing `pieces_fresh` DMA into newly mapped sparse chunks.
+    geo_tiles_copy_fence: std::sync::atomic::AtomicU64,
+    stream_geo_tiles_waited: std::sync::atomic::AtomicU64,
     /// Signalled on the graphics queue behind each send that maps (legacy) or unmaps
     /// chunks of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -1293,6 +1298,7 @@ enum CopyJob {
         use_stream: bool,
         signal_val: u64,
         wait_tiles_fence: u64,
+        wait_copy_fence: u64,
         ahead_waits: [u64; 2],
         reader_waits: [u64; 2],
         order_waits: Option<([ID3D12Fence; 2], [u64; 2])>,
@@ -1960,6 +1966,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 use_stream,
                 signal_val,
                 wait_tiles_fence,
+                wait_copy_fence,
                 ahead_waits,
                 reader_waits,
                 order_waits,
@@ -2096,6 +2103,22 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 } else {
                     if wait_tiles_fence > 0 {
                         wait_tiles_copy();
+                    }
+                    if use_stream
+                        && wait_copy_fence > host.stream_geo_tiles_waited.load(Ordering::Relaxed)
+                    {
+                        host.wait_copy_submitted(wait_copy_fence, 0, 0, 0);
+                        host.stream_geo_tiles_waited.store(wait_copy_fence, Ordering::Relaxed);
+                        if fence_completed_value(&host.copy_fence) < wait_copy_fence {
+                            // SAFETY: explicit Wait on `copy_fence` already submitted on `larp-copy-frame`.
+                            if let Err(e) = unsafe {
+                                queue_wait(target_queue, &host.copy_fence, wait_copy_fence)
+                            } {
+                                fail(format_args!(
+                                    "the stream copy queue could not wait for geometry tile mappings ({e})"
+                                ));
+                            }
+                        }
                     }
                     let mut refs: Vec<CopyRef<'_>> = Vec::with_capacity(
                         pieces.len()
@@ -2448,6 +2471,35 @@ pub(crate) fn stream_copy_queue_on() -> bool {
         }
         on
     })
+}
+
+/// Burn-in kill-switch (`LARP_STREAM_PIECES_FRESH=0`, default ON): routes fresh
+/// (non-overwrite) geometry `pieces_fresh` DMA onto `COPY_STREAM` when Dual Copy
+/// Engine is active, overlapping PCIe DMA with `COPY_FRAME` while ordering behind
+/// `tiles_fence` and `geo_tiles_copy_fence` (`copy_fence`).
+#[inline]
+pub(crate) fn stream_pieces_fresh_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let env = std::env::var("LARP_STREAM_PIECES_FRESH").ok();
+        let on = parse_env_override(env.as_deref(), true);
+        if env.is_some() || !on {
+            tracing::info!(
+                on,
+                "pieces_fresh routed to COPY_STREAM (LARP_STREAM_PIECES_FRESH=0 routes to COPY_FRAME)"
+            );
+        }
+        on
+    })
+}
+
+#[inline]
+fn route_pieces_fresh_to_stream(
+    stream_copy_q: bool,
+    stream_pieces_fresh: bool,
+    has_fresh: bool,
+) -> bool {
+    stream_copy_q && stream_pieces_fresh && has_fresh
 }
 
 /// Since the last frame line: host submissions whose queue was to go behind
@@ -7224,6 +7276,8 @@ fn create() -> windows::core::Result<Host> {
             stream_copy_submitted: std::sync::atomic::AtomicU64::new(0),
             stream_copy_waited: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             stream_tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            geo_tiles_copy_fence: std::sync::atomic::AtomicU64::new(0),
+            stream_geo_tiles_waited: std::sync::atomic::AtomicU64::new(0),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -21181,6 +21235,7 @@ impl Host {
                     use_stream: false,
                     signal_val,
                     wait_tiles_fence: 0,
+                    wait_copy_fence: 0,
                     ahead_waits,
                     reader_waits,
                     order_waits: None,
@@ -21267,9 +21322,23 @@ impl Host {
         tracker: &mut CopyFenceTracker,
     ) {
         tracker.sync_floor(self.copy_queued.load(Ordering::Acquire));
+        let pieces_fresh = if route_pieces_fresh_to_stream(
+            stream_copy_queue_on(),
+            stream_pieces_fresh_on(),
+            !pieces_fresh.is_empty(),
+        ) {
+            let wait_geo_copy_fence = self.geo_tiles_copy_fence.load(Ordering::Acquire);
+            self.emit_single_stream_pieces_batch(pieces_fresh, wait_tiles_fence, wait_geo_copy_fence);
+            Vec::new()
+        } else {
+            pieces_fresh
+        };
         if !crate::queue::ahead::on() || !crate::queue::ahead::is_outstanding() {
             let mut pieces_all = pieces_fresh;
             pieces_all.extend(pieces_overwrite);
+            if up.is_empty() && heap.is_none() && pieces_all.is_empty() {
+                return;
+            }
             let non_pieces = !up.is_empty() || heap.is_some();
             let split_for_tiles = !pieces_all.is_empty() && non_pieces && tiles_pending;
             #[cfg(feature = "diagnostics")]
@@ -21471,6 +21540,32 @@ impl Host {
         }
     }
 
+    fn emit_single_stream_pieces_batch(
+        &self,
+        pieces: Vec<CopyUp>,
+        wait_tiles_fence: u64,
+        wait_copy_fence: u64,
+    ) -> u64 {
+        let stream_fence_val = self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
+        crate::pieces::sent(&pieces);
+        let order_waits = self.signal_pieces_order();
+        enqueue_copy_job(CopyJob::Batch {
+            use_stream: true,
+            signal_val: stream_fence_val,
+            wait_tiles_fence,
+            wait_copy_fence,
+            ahead_waits: [0; 2],
+            reader_waits: [0; 2],
+            order_waits,
+            up: Vec::new(),
+            heap: None,
+            pieces,
+            staged_dir: None,
+            pieces_after_tiles: false,
+        });
+        stream_fence_val
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_single_frame_copy_batch(
         &self,
@@ -21502,6 +21597,7 @@ impl Host {
             use_stream: false,
             signal_val: copy_fence_val,
             wait_tiles_fence,
+            wait_copy_fence: 0,
             ahead_waits,
             reader_waits,
             order_waits,
@@ -21727,6 +21823,7 @@ impl Host {
                 use_stream,
                 signal_val,
                 wait_tiles_fence: 0,
+                wait_copy_fence: 0,
                 ahead_waits,
                 reader_waits: [0; 2],
                 order_waits,
@@ -22376,8 +22473,17 @@ impl Host {
         }
         crate::sparse::send(self);
         if async_copy_submit_on() {
-            crate::pieces::sent(&copies);
             let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
+            if route_pieces_fresh_to_stream(
+                stream_copy_queue_on(),
+                stream_pieces_fresh_on(),
+                !pieces_overwrite,
+            ) {
+                let wait_geo_copy_fence = self.geo_tiles_copy_fence.load(Ordering::Acquire);
+                self.emit_single_stream_pieces_batch(copies, wait_tiles_fence, wait_geo_copy_fence);
+                return;
+            }
+            crate::pieces::sent(&copies);
             let ahead_waits = self.compute_copy_ahead_barrier(false, pieces_overwrite);
             let copy_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
             let order_waits = self.signal_pieces_order();
@@ -22385,6 +22491,7 @@ impl Host {
                 use_stream: false,
                 signal_val: copy_val,
                 wait_tiles_fence,
+                wait_copy_fence: 0,
                 ahead_waits,
                 reader_waits: [0; 2],
                 order_waits,
@@ -27401,6 +27508,7 @@ impl Host {
         if async_copy_submit_on() {
             let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
             let signal_copy_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
+            self.geo_tiles_copy_fence.fetch_max(signal_copy_val, Ordering::Release);
             enqueue_copy_job(CopyJob::FrameTiles {
                 ops,
                 wait_tiles_fence,
@@ -47153,6 +47261,18 @@ mod pending_write_tests {
         assert_eq!(z_tracker.trailing.len(), 1);
         let req = required_copy_fence_for_batches(z_tracker.floor, &[(22, "other")], |&s| s == "mine");
         assert_eq!(req.max(21), 21, "slab zero fence at 21 must not force wait on trailing batch 22");
+    }
+
+    #[test]
+    fn route_pieces_fresh_to_stream_honors_dual_queue_and_kill_switch() {
+        assert!(route_pieces_fresh_to_stream(true, true, true));
+        assert!(!route_pieces_fresh_to_stream(false, true, true));
+        assert!(!route_pieces_fresh_to_stream(true, false, true));
+        assert!(!route_pieces_fresh_to_stream(true, true, false));
+        assert!(parse_env_override(None, true));
+        assert!(!parse_env_override(Some("0"), true));
+        assert!(!parse_env_override(Some("off"), true));
+        assert!(parse_env_override(Some("1"), true));
     }
 
     #[test]
