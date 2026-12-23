@@ -373,8 +373,13 @@ const UNBUFFERED_MIN_BYTES: usize = 64 * 1024;
 const UNBUFFERED_MIN_SECTOR: usize = 4096;
 const UNBUFFERED_MAX_SECTOR: usize = 64 * 1024;
 /// Maximum retained byte capacity of the per-thread unbuffered alignment scratch buffer
-/// on tight/16 GiB hosts (or when `LARP_DSTORAGE_PAR_LARGE=0`).
+/// on tight/16 GiB-under-pressure hosts (or when `LARP_DSTORAGE_PAR_LARGE=0`).
 const UNBUFFERED_SCRATCH_CAP: usize = 4 << 20;
+/// Maximum retained byte capacity on calm 16 GiB-class hosts (`Some(14..=23)`,
+/// `headroom_gib >= 4` or `None` at init, no RAM/commit pressure, and
+/// `LARP_DSTORAGE_UNINIT_SCRATCH` enabled) so `4..8 MiB` chunks reuse 1 warm
+/// `AlignedBuf` without thrashing allocation every read.
+const MID_UNBUFFERED_SCRATCH_CAP: usize = 8 << 20;
 /// Maximum retained byte capacity on ample-RAM hosts (`>= 24 GiB`, `>= 4 GiB` headroom)
 /// so `4..16 MiB` compressed chunks (`0xcc0000` / `0x7b0000` / `0x1010000`) reuse one
 /// warm `AlignedBuf` instead of allocating/zeroing/freeing per read.
@@ -385,6 +390,7 @@ const LARGE_ZLIB_DST_BYTES: usize = 4 << 20;
 const LARGE_ZLIB_DIRECT_MIN_SRC: usize = 1 << 20;
 /// Per-worker total retained `BatchScratch` caps (prevents `16 * 16 MiB` blowup).
 const BATCH_SCRATCH_MAX_BYTES_AMPLE: usize = 24 << 20;
+const BATCH_SCRATCH_MAX_BYTES_MID: usize = 12 << 20;
 const BATCH_SCRATCH_MAX_BYTES_TIGHT: usize = 8 << 20;
 /// Maximum cumulative `ZLIB`-only decoded output bytes popped into one worker batch
 /// so one `0xcc0000` (12.75 MiB) inflate never hoards peer huge chunks or traps trailing reads.
@@ -396,6 +402,7 @@ const STAGE0_LOG_INTERVAL_MS: u64 = 10_000;
 const LARGE_ZLIB_SLOW_DIAG_LIMIT: u64 = 6;
 
 static LARGE_UNBUF_CAP: AtomicUsize = AtomicUsize::new(UNBUFFERED_SCRATCH_CAP);
+static LOW_RAM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PAR_BCPACK_POOL_BATCHES: AtomicU64 = AtomicU64::new(0);
 static PAR_BCPACK_POOL_JOBS: AtomicU64 = AtomicU64::new(0);
 static PAR_BCPACK_FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -407,7 +414,32 @@ static LARGE_ZLIB_MAX_US: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_SLOW_LOGS: AtomicU64 = AtomicU64::new(0);
 static LARGE_SCRATCH_HITS: AtomicU64 = AtomicU64::new(0);
 static LARGE_SCRATCH_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static UNINIT_ALIGNED_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static UNINIT_ALIGNED_BYTES: AtomicU64 = AtomicU64::new(0);
+static ZLIB_RS_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static STAGE0_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_DSTORAGE_UNINIT_SCRATCH` (default ON; `=0|off|false|no` burn-in kill-switch):
+/// allocates `AlignedBuf` via `std::alloc::alloc` (skipping 4..23 MiB zero-faulting
+/// before unbuffered OS reads overwrite it) and unlocks calm-pressure `8 MiB` retention
+/// (`12 MiB` total cap) on 16 GiB-class hosts (`Some(14..=23)`).
+fn uninit_scratch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = default_on_flag(std::env::var("LARP_DSTORAGE_UNINIT_SCRATCH").ok().as_deref());
+        tracing::info!(
+            on,
+            "dstorage: uninit AlignedBuf scratch & calm 16 GiB 8 MiB retention (LARP_DSTORAGE_UNINIT_SCRATCH=0: alloc_zeroed + 4 MiB cap)"
+        );
+        on
+    })
+}
+
+#[inline]
+fn current_pressure_low() -> bool {
+    LOW_RAM_ACTIVE.load(Ordering::Relaxed)
+        || (zlib_reclaim_enabled() && ZLIB_UNDER_PRESSURE.load(Ordering::Relaxed))
+}
 
 /// `LARP_DSTORAGE_PAR_LARGE` (default ON; `=0|off|false|no` burn-in kill-switch):
 /// enables large-chunk `ZLIB` batch-splitting (`4 MiB` cap), zero-copy single-job
@@ -423,6 +455,8 @@ fn par_large_enabled() -> bool {
             larp_gpu::commit_pressure::last_headroom_bytes().map(|b| b >> 30),
             commit_scale_enabled(),
             on,
+            uninit_scratch_enabled(),
+            current_pressure_low(),
         );
         LARGE_UNBUF_CAP.store(init_cap, Ordering::Relaxed);
         tracing::info!(
@@ -437,39 +471,65 @@ fn par_large_enabled() -> bool {
 }
 
 /// Computes the per-buffer aligned/retained scratch ceiling for this host.
-/// Strictly keeps `4 MiB` on `<= 16 GiB` RAM, unknown RAM, tight commit headroom
-/// (`< 4 GiB`), or when `LARP_DSTORAGE_PAR_LARGE=0`.
+/// - `>= 24 GiB` RAM, healthy commit headroom (`>= 4 GiB` or `None` at init), calm: `16 MiB`.
+/// - `14..=23 GiB` RAM (16 GiB class), healthy headroom, calm, `uninit_scratch` ON: `8 MiB`.
+/// - `< 14 GiB` RAM, unknown RAM (`None`), tight headroom (`< 4 GiB`), pressure,
+///   `LARP_DSTORAGE_PAR_LARGE=0`, or 16 GiB with `LARP_DSTORAGE_UNINIT_SCRATCH=0`: `4 MiB`.
 fn scratch_retain_cap_for_host(
     ram_gib: Option<u64>,
     headroom_gib: Option<u64>,
     scale_on: bool,
     par_large: bool,
+    uninit_scratch: bool,
+    pressure_low: bool,
 ) -> usize {
     if !par_large {
         return UNBUFFERED_SCRATCH_CAP;
     }
-    if scale_on {
-        let tight_ram = !matches!(ram_gib, Some(24..));
-        let tight_headroom = headroom_gib.is_some_and(|h| h < 4);
-        if tight_ram || tight_headroom {
-            return UNBUFFERED_SCRATCH_CAP;
-        }
+    if !scale_on {
+        return LARGE_UNBUFFERED_SCRATCH_CAP;
     }
-    LARGE_UNBUFFERED_SCRATCH_CAP
+    let tight_headroom = headroom_gib.is_some_and(|h| h < 4);
+    if pressure_low || tight_headroom {
+        return UNBUFFERED_SCRATCH_CAP;
+    }
+    match ram_gib {
+        Some(24..) => LARGE_UNBUFFERED_SCRATCH_CAP,
+        Some(14..=23) if uninit_scratch => MID_UNBUFFERED_SCRATCH_CAP,
+        _ => UNBUFFERED_SCRATCH_CAP,
+    }
 }
 
 #[inline]
 fn batch_scratch_total_cap(retain_cap: usize) -> usize {
-    if retain_cap > UNBUFFERED_SCRATCH_CAP {
+    if retain_cap >= LARGE_UNBUFFERED_SCRATCH_CAP {
         BATCH_SCRATCH_MAX_BYTES_AMPLE
+    } else if retain_cap > UNBUFFERED_SCRATCH_CAP {
+        BATCH_SCRATCH_MAX_BYTES_MID
     } else {
         BATCH_SCRATCH_MAX_BYTES_TIGHT
     }
 }
 
-fn update_large_unbuf_cap(ram_gib: Option<u64>, headroom_gib: Option<u64>, scale_on: bool) {
-    let cap = scratch_retain_cap_for_host(ram_gib, headroom_gib, scale_on, par_large_enabled());
+fn update_large_unbuf_cap_with_pressure(
+    ram_gib: Option<u64>,
+    headroom_gib: Option<u64>,
+    scale_on: bool,
+    pressure_low: bool,
+) {
+    let cap = scratch_retain_cap_for_host(
+        ram_gib,
+        headroom_gib,
+        scale_on,
+        par_large_enabled(),
+        uninit_scratch_enabled(),
+        pressure_low,
+    );
     LARGE_UNBUF_CAP.store(cap, Ordering::Relaxed);
+}
+
+fn update_large_unbuf_cap(ram_gib: Option<u64>, headroom_gib: Option<u64>, scale_on: bool) {
+    update_large_unbuf_cap_with_pressure(ram_gib, headroom_gib, scale_on, current_pressure_low());
 }
 
 #[inline]
@@ -497,12 +557,20 @@ fn maybe_log_stage0_stats() {
     let large_reqs = LARGE_ZLIB_REQS.load(Ordering::Relaxed);
     let pool_batches = PAR_BCPACK_POOL_BATCHES.load(Ordering::Relaxed);
     let unified_batches = BCPACK_PARALLEL_BATCHES.load(Ordering::Relaxed);
-    if large_reqs == 0 && pool_batches == 0 && unified_batches == 0 {
+    let uninit_allocs = UNINIT_ALIGNED_ALLOCS.load(Ordering::Relaxed);
+    let zlib_rs_fallbacks = ZLIB_RS_FALLBACKS.load(Ordering::Relaxed);
+    if large_reqs == 0
+        && pool_batches == 0
+        && unified_batches == 0
+        && uninit_allocs == 0
+        && zlib_rs_fallbacks == 0
+    {
         return;
     }
     let [shield_raises, shield_fallbacks, shield_contended_drops] = shield::stats();
     tracing::info!(
         par_large = par_large_enabled(),
+        uninit_scratch = uninit_scratch_enabled(),
         unbuf_cap_mib = current_unbuf_retain_cap() >> 20,
         large_zlib_reqs = large_reqs,
         large_zlib_direct_hits = LARGE_ZLIB_DIRECT_HITS.load(Ordering::Relaxed),
@@ -511,6 +579,9 @@ fn maybe_log_stage0_stats() {
         large_zlib_max_ms = LARGE_ZLIB_MAX_US.load(Ordering::Relaxed) / 1000,
         large_scratch_hits = LARGE_SCRATCH_HITS.load(Ordering::Relaxed),
         large_scratch_allocs = LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed),
+        uninit_aligned_allocs = uninit_allocs,
+        uninit_aligned_bytes = UNINIT_ALIGNED_BYTES.load(Ordering::Relaxed),
+        zlib_rs_fallbacks,
         bcpack_unified_batches = unified_batches,
         bcpack_unified_jobs = BCPACK_UNIFIED_JOBS.load(Ordering::Relaxed),
         bcpack_pool_batches = pool_batches,
@@ -657,12 +728,17 @@ fn is_invalid_parameter(error: &std::io::Error) -> bool {
 }
 
 /// Heap buffer aligned to a power-of-two sector size for `FILE_FLAG_NO_BUFFERING`.
-/// Zero-initialized on allocation so `&mut [u8]` is always initialized; returns
-/// `None` on OOM instead of aborting so callers fall back to buffered I/O.
+/// Under `LARP_DSTORAGE_UNINIT_SCRATCH` (default ON), allocates uninitialized pages
+/// via `std::alloc::alloc` so Windows does not zero-fault 4..23 MiB right before
+/// `ReadFile` / `IoRing` overwrites them; `init_len` tracks the contiguous initialized
+/// prefix `[0..init_len]` so [`Self::as_slice`] / [`Self::as_mut_slice`] can never
+/// expose uninitialized bytes. Returns `None` on OOM instead of aborting so callers
+/// fall back to buffered I/O.
 struct AlignedBuf {
     ptr: *mut u8,
     cap: usize,
     align: usize,
+    init_len: usize,
 }
 
 // SAFETY: `AlignedBuf` exclusively owns its allocation and is never aliased.
@@ -670,10 +746,14 @@ unsafe impl Send for AlignedBuf {}
 
 impl AlignedBuf {
     const fn empty() -> Self {
-        Self { ptr: std::ptr::null_mut(), cap: 0, align: 1 }
+        Self { ptr: std::ptr::null_mut(), cap: 0, align: 1, init_len: 0 }
     }
 
     fn new(min_len: usize, align: usize) -> Option<Self> {
+        Self::new_with_mode(min_len, align, uninit_scratch_enabled())
+    }
+
+    fn new_with_mode(min_len: usize, align: usize, uninit: bool) -> Option<Self> {
         if align == 0 || !align.is_power_of_two() || align > UNBUFFERED_MAX_SECTOR {
             return None;
         }
@@ -683,11 +763,22 @@ impl AlignedBuf {
         let cap = min_len.checked_next_multiple_of(align)?;
         let layout = std::alloc::Layout::from_size_align(cap, align).ok()?;
         // SAFETY: `layout.size() == cap > 0` and `align` is a valid power of two.
-        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-        if ptr.is_null() {
-            return None;
-        }
-        Some(Self { ptr, cap, align })
+        let (ptr, init_len) = if uninit {
+            let p = unsafe { std::alloc::alloc(layout) };
+            if p.is_null() {
+                return None;
+            }
+            UNINIT_ALIGNED_ALLOCS.fetch_add(1, Ordering::Relaxed);
+            UNINIT_ALIGNED_BYTES.fetch_add(cap as u64, Ordering::Relaxed);
+            (p, 0)
+        } else {
+            let p = unsafe { std::alloc::alloc_zeroed(layout) };
+            if p.is_null() {
+                return None;
+            }
+            (p, cap)
+        };
+        Some(Self { ptr, cap, align, init_len })
     }
 
     #[inline]
@@ -701,28 +792,86 @@ impl AlignedBuf {
     }
 
     #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn init_len(&self) -> usize {
+        self.init_len
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+
+    #[inline]
     fn fits(&self, len: usize, align: usize) -> bool {
         self.cap >= len && self.align >= align && (self.ptr as usize).is_multiple_of(align)
     }
 
+    /// Marks the contiguous prefix `[0..len]` as initialized after OS I/O wrote it.
+    ///
+    /// # Safety
+    /// Caller guarantees bytes `[0..len]` have been initialized.
     #[inline]
-    fn as_slice(&self, len: usize) -> &[u8] {
+    unsafe fn assume_init(&mut self, len: usize) {
         assert!(len <= self.cap);
-        if len == 0 {
-            return &[];
+        if len > self.init_len {
+            self.init_len = len;
         }
-        // SAFETY: `ptr` points to `cap >= len` initialized bytes exclusively owned by `self`.
-        unsafe { std::slice::from_raw_parts(self.ptr, len) }
+    }
+
+    #[cfg(test)]
+    fn zero_prefix(&mut self, len: usize) {
+        assert!(len <= self.cap);
+        if len > 0 {
+            // SAFETY: `ptr` exclusively owns `cap >= len` writable bytes.
+            unsafe { std::ptr::write_bytes(self.ptr, 0, len) };
+            if len > self.init_len {
+                self.init_len = len;
+            }
+        }
     }
 
     #[inline]
+    fn as_slice(&self, len: usize) -> &[u8] {
+        assert!(len <= self.init_len);
+        if len == 0 {
+            return &[];
+        }
+        // SAFETY: `ptr` points to `init_len >= len` initialized bytes exclusively owned by `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr, len) }
+    }
+
+    #[cfg(test)]
+    #[inline]
     fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
-        assert!(len <= self.cap);
+        assert!(len <= self.init_len);
         if len == 0 {
             return &mut [];
         }
-        // SAFETY: `ptr` points to `cap >= len` initialized bytes exclusively owned by `self`.
+        // SAFETY: `ptr` points to `init_len >= len` initialized bytes exclusively owned by `self`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, len) }
+    }
+
+    /// Exposes `[start..start + len]` as a write-only destination slice solely for
+    /// `ioring::read_batch`, whose `BatchReadOp::out` is currently typed `&mut [u8]`
+    /// (outside this file's ownership). `ioring.rs` never reads from `out` before the
+    /// OS writes it; callers must call [`Self::assume_init`] only over `[0..bytes_read]`.
+    ///
+    /// # Safety
+    /// Caller must never read any byte from the returned slice before OS I/O writes it.
+    #[inline]
+    unsafe fn as_mut_io_buf(&mut self, start: usize, len: usize) -> &mut [u8] {
+        assert!(start.checked_add(len).is_some_and(|end| end <= self.cap));
+        if len == 0 {
+            return &mut [];
+        }
+        // SAFETY: exclusive ownership of `cap >= start + len` bytes; write-only OS DMA sink.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), len) }
     }
 
     fn clear_and_free(&mut self) -> usize {
@@ -763,9 +912,10 @@ fn release_unbuf_scratch() -> usize {
     freed
 }
 
-fn with_unbuf_scratch<R>(len: usize, align: usize, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+fn with_unbuf_aligned<R>(len: usize, align: usize, f: impl FnOnce(&mut AlignedBuf) -> R) -> Option<R> {
     if len == 0 {
-        return Some(f(&mut []));
+        let mut empty = AlignedBuf::empty();
+        return Some(f(&mut empty));
     }
     let retain_cap = current_unbuf_retain_cap();
     if len > retain_cap {
@@ -773,7 +923,7 @@ fn with_unbuf_scratch<R>(len: usize, align: usize, f: impl FnOnce(&mut [u8]) -> 
             LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
         }
         let mut fresh = AlignedBuf::new(len, align)?;
-        return Some(f(fresh.as_mut_slice(len)));
+        return Some(f(&mut fresh));
     }
     let want = len.checked_next_multiple_of(align.max(64 * 1024))?.min(retain_cap);
     let mut f = Some(f);
@@ -793,7 +943,7 @@ fn with_unbuf_scratch<R>(len: usize, align: usize, f: impl FnOnce(&mut [u8]) -> 
         } else if len > UNBUFFERED_SCRATCH_CAP {
             LARGE_SCRATCH_HITS.fetch_add(1, Ordering::Relaxed);
         }
-        Some(f.take().unwrap()(guard.as_mut_slice(len)))
+        Some(f.take().unwrap()(&mut *guard))
     }) {
         return Some(res);
     }
@@ -801,7 +951,7 @@ fn with_unbuf_scratch<R>(len: usize, align: usize, f: impl FnOnce(&mut [u8]) -> 
         LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
     }
     let mut fresh = AlignedBuf::new(len, align)?;
-    Some(f.take().unwrap()(fresh.as_mut_slice(len)))
+    Some(f.take().unwrap()(&mut fresh))
 }
 
 struct ThreadEvent(windows_sys::Win32::Foundation::HANDLE);
@@ -829,12 +979,15 @@ thread_local! {
     static READ_EVENT: ThreadEvent = ThreadEvent::new();
 }
 
-/// Reads up to 64 MiB from a `FILE_FLAG_OVERLAPPED` handle at `offset` using a
-/// per-thread event so Win10 / non-IoRing workers bypass `FILE_OBJECT->Lock`
-/// without opening a separate synchronous kernel handle per worker.
-fn read_overlapped_chunk(
+/// Raw-pointer variant of [`read_overlapped_chunk`] so uninitialized `AlignedBuf`
+/// memory can be passed directly to `ReadFile` without forming `&mut [u8]` over uninit bytes.
+///
+/// # Safety
+/// `out_ptr` must be valid for writes of `out_len` bytes until this function returns.
+unsafe fn read_overlapped_chunk_raw(
     handle: windows_sys::Win32::Foundation::HANDLE,
-    out: &mut [u8],
+    out_ptr: *mut u8,
+    out_len: usize,
     offset: u64,
 ) -> std::io::Result<usize> {
     use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError};
@@ -847,7 +1000,7 @@ fn read_overlapped_chunk(
     if event.is_null() {
         return Err(std::io::Error::last_os_error());
     }
-    let to_read = out.len().min(64 << 20) as u32;
+    let to_read = out_len.min(64 << 20) as u32;
     let mut ov = OVERLAPPED {
         Internal: 0,
         InternalHigh: 0,
@@ -860,9 +1013,10 @@ fn read_overlapped_chunk(
         hEvent: event,
     };
     let mut read_bytes = 0u32;
-    // SAFETY: `handle` is live (`FILE_FLAG_OVERLAPPED`), `out` stays valid until
-    // `GetOverlappedResult(..., TRUE)` completes, and `ov` lives on this stack frame.
-    let ok = unsafe { ReadFile(handle, out.as_mut_ptr().cast(), to_read, &mut read_bytes, &mut ov) };
+    // SAFETY: `handle` is live (`FILE_FLAG_OVERLAPPED`), `out_ptr` stays valid for writes of
+    // `to_read <= out_len` bytes until `GetOverlappedResult(..., TRUE)` completes, and `ov`
+    // lives on this stack frame.
+    let ok = unsafe { ReadFile(handle, out_ptr.cast(), to_read, &mut read_bytes, &mut ov) };
     if ok != 0 {
         return Ok(read_bytes as usize);
     }
@@ -885,6 +1039,18 @@ fn read_overlapped_chunk(
         return Ok(0);
     }
     Err(std::io::Error::from_raw_os_error(err as i32))
+}
+
+/// Reads up to 64 MiB from a `FILE_FLAG_OVERLAPPED` handle at `offset` using a
+/// per-thread event so Win10 / non-IoRing workers bypass `FILE_OBJECT->Lock`
+/// without opening a separate synchronous kernel handle per worker.
+fn read_overlapped_chunk(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    out: &mut [u8],
+    offset: u64,
+) -> std::io::Result<usize> {
+    // SAFETY: `out` is uniquely valid for writes of `out.len()` bytes for the entire call.
+    unsafe { read_overlapped_chunk_raw(handle, out.as_mut_ptr(), out.len(), offset) }
 }
 
 thread_local! {
@@ -1222,8 +1388,12 @@ impl File {
             return false;
         };
         let sector = self.unbuffered_sector;
-        let Some(res) = with_unbuf_scratch(sector, sector, |buf| {
-            read_overlapped_chunk(ub.as_raw_handle(), buf, 0)
+        let Some(res) = with_unbuf_aligned(sector, sector, |buf| {
+            // SAFETY: `buf.cap() >= sector` and `ReadFile` writes strictly into `[0..sector]`.
+            let n = unsafe { read_overlapped_chunk_raw(ub.as_raw_handle(), buf.as_mut_ptr(), sector, 0) }?;
+            // SAFETY: `ReadFile` initialized `[0..n.min(sector)]`.
+            unsafe { buf.assume_init(n.min(sector)) };
+            Ok::<usize, std::io::Error>(n)
         }) else {
             return false;
         };
@@ -3135,7 +3305,8 @@ fn execute_batch_slot(
         Some(BatchSlot::ArchiveAligned { buf, range, req_len, op: op_i }) => {
             let res = match batch_op_results[op_i] {
                 Ok(_) => {
-                    let view = &buf.as_slice(range.len)[range.head_skip..range.head_skip + req_len];
+                    let end = range.head_skip + req_len;
+                    let view = &buf.as_slice(end)[range.head_skip..end];
                     execute_with_preread(&job.request, job.into.as_ref(), next, Some(view))
                 }
                 Err(hr) => Err(fail(&job.request, hr, "reading the source")),
@@ -3485,12 +3656,14 @@ fn work(
                                 let entry = unsafe { &*req.source.cast::<Instance<File>>() };
                                 let sync_file = &entry.state.file;
                                 let buf_align = buf.align();
-                                let out = buf.as_mut_slice(range.len);
                                 let use_ub = entry.state.active_unbuffered(*req_len).is_some_and(|(_, s)| {
                                     entry.state.is_unbuffered_probed()
                                         && buf_align.is_multiple_of(s)
-                                        && is_unbuffered_aligned(out.as_ptr() as usize, range.offset, out.len(), s)
+                                        && is_unbuffered_aligned(buf.as_ptr() as usize, range.offset, range.len, s)
                                 });
+                                // SAFETY: `ioring::read_batch` only writes into `out`; we mark
+                                // `[0..done]` initialized immediately after `read_batch` returns.
+                                let out = unsafe { buf.as_mut_io_buf(0, range.len) };
                                 let ioring_file = if use_ub {
                                     entry.state.unbuffered_for(foreground).unwrap()
                                 } else {
@@ -3602,6 +3775,15 @@ fn work(
                             Ok(op.done)
                         });
                     }
+                    drop(ops);
+                    for slot in &mut batch_slots {
+                        if let Some(BatchSlot::ArchiveAligned { buf, range, op, .. }) = slot
+                            && let Some(Ok(done)) = batch_op_results.get(*op).copied()
+                        {
+                            // SAFETY: `ioring::read_batch` wrote contiguous bytes `[0..done]`.
+                            unsafe { buf.assume_init(done.min(range.len)) };
+                        }
+                    }
                 }));
             } else {
                 // Only 0 or 1 batchable read; return scratch and run normal single-request path.
@@ -3653,12 +3835,13 @@ fn work(
                     let read_started = std::time::Instant::now();
                     let outcome = hitch_phase(larp_gpu::hitch::DstoragePhase::Read, || {
                         stats::timed(Phase::Read, || {
-                            read_unbuffered_aligned(
+                            read_unbuffered_aligned_buf(
                                 entry,
                                 ub,
                                 sector,
                                 range.offset,
-                                buf.as_mut_slice(range.len),
+                                &mut buf,
+                                range.len,
                                 range.head_skip + req_len,
                                 use_ioring,
                             )
@@ -5644,7 +5827,6 @@ fn read_uncached_at(file: &std::fs::File, offset: u64, len: usize) -> Result<Pag
 }
 
 fn low_ram() -> bool {
-    static LOW: AtomicBool = AtomicBool::new(false);
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_OS_PROBE_MS: AtomicU64 = AtomicU64::new(0);
     static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -5682,23 +5864,30 @@ fn low_ram() -> bool {
         if let Some(headroom) = headroom {
             let headroom_gib = headroom >> 30;
             let scale_on = commit_scale_enabled();
-            reuse::update_budget_for_host(total_ram_gib(), Some(headroom_gib), scale_on);
-            update_large_unbuf_cap(total_ram_gib(), Some(headroom_gib), scale_on);
-            let was = LOW.load(Ordering::Relaxed);
+            let was = LOW_RAM_ACTIVE.load(Ordering::Relaxed);
             let is_low = if was {
                 headroom < LOW_RAM_RELEASE_BYTES
             } else {
                 headroom < LOW_RAM_ENGAGE_BYTES
             };
             if is_low != was {
-                LOW.store(is_low, Ordering::Release);
+                LOW_RAM_ACTIVE.store(is_low, Ordering::Release);
                 if is_low {
                     request_zlib_cache_release();
                 }
             }
+            let pressure_low =
+                is_low || (zlib_reclaim_enabled() && ZLIB_UNDER_PRESSURE.load(Ordering::Relaxed));
+            reuse::update_budget_for_host(total_ram_gib(), Some(headroom_gib), scale_on);
+            update_large_unbuf_cap_with_pressure(
+                total_ram_gib(),
+                Some(headroom_gib),
+                scale_on,
+                pressure_low,
+            );
         }
     }
-    LOW.load(Ordering::Acquire)
+    LOW_RAM_ACTIVE.load(Ordering::Acquire)
 }
 
 /// Releases optional queued store copies and lock-free zlib RAM cache shards
@@ -5739,6 +5928,11 @@ pub fn ram_pressure(low: bool) {
     if low {
         zlib_ram_cache().release_pending.store(true, Ordering::Release);
     }
+    update_large_unbuf_cap(
+        total_ram_gib(),
+        larp_gpu::commit_pressure::last_headroom_bytes().map(|b| b >> 30),
+        commit_scale_enabled(),
+    );
 }
 
 #[inline]
@@ -6284,6 +6478,7 @@ fn inflate_into_mode(source: &[u8], out: &mut [u8], libdeflate: bool) -> Result<
         if let Some(written) = fast {
             return Ok(written);
         }
+        ZLIB_RS_FALLBACKS.fetch_add(1, Ordering::Relaxed);
     }
     if let Ok(written) =
         RAW_INFLATE.with_borrow_mut(|state| inflate_run(state, false, raw_src, out))
@@ -6421,38 +6616,47 @@ fn note_retried_read(error: &std::io::Error) {
     }
 }
 
-/// Reads at least `required` bytes (up to `buf.len()`) from `entry.unbuffered` at `offset`
-/// into `buf`, where `(buf.as_ptr(), offset, buf.len())` are strictly `sector`-aligned.
-/// Returns `None` to fall back cleanly to the buffered path (e.g. `ERROR_INVALID_PARAMETER`).
-fn read_unbuffered_aligned(
+/// Reads at least `required` bytes (up to `buf_len`) from `entry.unbuffered` at `offset`
+/// into raw pointer `ptr`, where `(ptr, offset, buf_len)` are strictly `sector`-aligned.
+/// Returns `Some(Ok(done))` with `done >= required` initialized bytes, or `None` to fall
+/// back cleanly to the buffered path (e.g. `ERROR_INVALID_PARAMETER`).
+///
+/// # Safety
+/// `ptr` must be exclusively valid for writes of `buf_len` bytes for the duration of this call.
+unsafe fn read_unbuffered_aligned_raw(
     entry: &File,
     ub: &std::fs::File,
     sector: usize,
     offset: u64,
-    buf: &mut [u8],
+    ptr: *mut u8,
+    buf_len: usize,
     required: usize,
     use_ioring: bool,
-) -> Option<Result<(), HRESULT>> {
+) -> Option<Result<usize, HRESULT>> {
     if required == 0 {
-        return Some(Ok(()));
+        return Some(Ok(0));
     }
-    if required > buf.len() || !is_unbuffered_aligned(buf.as_ptr() as usize, offset, buf.len(), sector) {
+    if required > buf_len || !is_unbuffered_aligned(ptr as usize, offset, buf_len, sector) {
         return None;
     }
     let mut done = 0usize;
     let mut waited = 0usize;
-    let mut chunk_cap = buf.len();
+    let mut chunk_cap = buf_len;
     while done < required {
         let at = match checked_read_offset(offset, done) {
             Ok(at) => at,
             Err(hr) => return Some(Err(hr)),
         };
-        let want = (buf.len() - done).min(chunk_cap);
+        let want = (buf_len - done).min(chunk_cap);
         let can_ioring = use_ioring && entry.is_unbuffered_probed() && want > IORING_REG_BOUNCE_MAX;
         let read_res = if can_ioring {
-            ioring::read_with_fallback(ub, &entry.file, &mut buf[done..done + want], at)
+            // SAFETY: `ioring::read_with_fallback` only writes into the disjoint chunk
+            // `[done..done + want]` (outside this file's ownership, typed `&mut [u8]`).
+            let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.add(done), want) };
+            ioring::read_with_fallback(ub, &entry.file, chunk, at)
         } else {
-            read_overlapped_chunk(ub.as_raw_handle(), &mut buf[done..done + want], at)
+            // SAFETY: `ptr + done` is valid for writes of `want` bytes within `buf_len`.
+            unsafe { read_overlapped_chunk_raw(ub.as_raw_handle(), ptr.add(done), want, at) }
         };
         match read_res {
             Ok(0) => return Some(Err(END_OF_FILE)),
@@ -6463,7 +6667,7 @@ fn read_unbuffered_aligned(
                 }
                 done += n;
                 if done >= required {
-                    return Some(Ok(()));
+                    return Some(Ok(done));
                 }
                 // A short read not on a sector boundary occurs at EOF (or an unusual FS);
                 // avoid issuing a follow-up unaligned `NO_BUFFERING` read.
@@ -6489,7 +6693,60 @@ fn read_unbuffered_aligned(
             Err(error) => return Some(Err(from_win32(&error))),
         }
     }
-    Some(Ok(()))
+    Some(Ok(done))
+}
+
+fn read_unbuffered_aligned_buf(
+    entry: &File,
+    ub: &std::fs::File,
+    sector: usize,
+    offset: u64,
+    buf: &mut AlignedBuf,
+    buf_len: usize,
+    required: usize,
+    use_ioring: bool,
+) -> Option<Result<(), HRESULT>> {
+    if buf_len > buf.cap() {
+        return None;
+    }
+    let ptr = buf.as_mut_ptr();
+    // SAFETY: `buf` exclusively owns `buf.cap() >= buf_len` writable bytes.
+    let res = unsafe {
+        read_unbuffered_aligned_raw(entry, ub, sector, offset, ptr, buf_len, required, use_ioring)
+    }?;
+    match res {
+        Ok(done) => {
+            // SAFETY: OS read initialized contiguous bytes `[0..done]`.
+            unsafe { buf.assume_init(done.min(buf_len)) };
+            Some(Ok(()))
+        }
+        Err(hr) => Some(Err(hr)),
+    }
+}
+
+fn read_unbuffered_aligned(
+    entry: &File,
+    ub: &std::fs::File,
+    sector: usize,
+    offset: u64,
+    buf: &mut [u8],
+    required: usize,
+    use_ioring: bool,
+) -> Option<Result<(), HRESULT>> {
+    // SAFETY: `buf` is uniquely valid for writes of `buf.len()` bytes.
+    unsafe {
+        read_unbuffered_aligned_raw(
+            entry,
+            ub,
+            sector,
+            offset,
+            buf.as_mut_ptr(),
+            buf.len(),
+            required,
+            use_ioring,
+        )
+    }
+    .map(|r| r.map(|_| ()))
 }
 
 fn read_from_unbuffered(
@@ -6505,10 +6762,19 @@ fn read_from_unbuffered(
     }
     let range = align_unbuffered_range(offset, out.len(), sector)?;
     let required = range.head_skip + out.len();
-    let res = with_unbuf_scratch(range.len, sector, |scratch| {
-        let outcome = read_unbuffered_aligned(entry, ub, sector, range.offset, scratch, required, use_ioring);
+    let res = with_unbuf_aligned(range.len, sector, |scratch| {
+        let outcome = read_unbuffered_aligned_buf(
+            entry,
+            ub,
+            sector,
+            range.offset,
+            scratch,
+            range.len,
+            required,
+            use_ioring,
+        );
         if matches!(outcome, Some(Ok(()))) {
-            out.copy_from_slice(&scratch[range.head_skip..required]);
+            out.copy_from_slice(&scratch.as_slice(required)[range.head_skip..required]);
         }
         outcome
     })?;
@@ -7233,6 +7499,7 @@ mod queue_tests {
         // Zero-copy aligned read (> 64 KiB so IoRing raw path is also exercised).
         let aligned_len = 65_536 + sector;
         let mut abuf = AlignedBuf::new(aligned_len, sector).unwrap();
+        abuf.zero_prefix(aligned_len);
         for use_ioring in [false, true] {
             let slice = abuf.as_mut_slice(aligned_len);
             slice.fill(0);
@@ -7315,7 +7582,7 @@ mod queue_tests {
         // `BatchScratch` aligned pool accounting and idle release.
         let mut bs = BatchScratch::new();
         let b = bs.take_aligned(70_000, sector).unwrap();
-        assert!((b.as_slice(70_000).as_ptr() as usize).is_multiple_of(sector));
+        assert!((b.as_ptr() as usize).is_multiple_of(sector));
         bs.give_aligned(b, 70_000);
         assert!(bs.holding());
         assert!(bs.total_capacity() >= 70_000);
@@ -7922,17 +8189,27 @@ mod queue_tests {
         assert_eq!(bcpack_batch_mode(true, true, true, 1, 1), BcpackBatchMode::Serial);
         assert_eq!(bcpack_batch_mode(true, false, true, 4, 1), BcpackBatchMode::Serial);
 
-        // 16 GiB RAM (pc-6700xt / 8 GB boxes), unknown RAM, tight headroom (<4 GiB), and
+        // 16 GiB RAM (pc-6700xt) gets 8 MiB calm reuse when `uninit_scratch` is ON; tight
+        // headroom (<4 GiB), pressure, `uninit_scratch=false`, `<14 GiB`, unknown RAM, and
         // `par_large=false` MUST stay strictly at 4 MiB; ample RAM (>=24 GiB) gets 16 MiB.
-        assert_eq!(scratch_retain_cap_for_host(Some(16), Some(12), true, true), 4 << 20);
-        assert_eq!(scratch_retain_cap_for_host(Some(15), Some(10), true, true), 4 << 20);
-        assert_eq!(scratch_retain_cap_for_host(None, Some(20), true, true), 4 << 20);
-        assert_eq!(scratch_retain_cap_for_host(Some(32), Some(3), true, true), 4 << 20);
-        assert_eq!(scratch_retain_cap_for_host(Some(32), Some(64), true, false), 4 << 20);
-        assert_eq!(scratch_retain_cap_for_host(Some(31), Some(64), true, true), 16 << 20);
-        assert_eq!(scratch_retain_cap_for_host(Some(24), Some(4), true, true), 16 << 20);
-        assert_eq!(scratch_retain_cap_for_host(Some(16), Some(12), false, true), 16 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(16), Some(12), true, true, true, false), 8 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(15), Some(10), true, true, true, false), 8 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(15), None, true, true, true, false), 8 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(14), Some(4), true, true, true, false), 8 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(23), Some(4), true, true, true, false), 8 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(15), Some(3), true, true, true, false), 4 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(16), Some(12), true, true, true, true), 4 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(16), Some(12), true, true, false, false), 4 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(13), Some(12), true, true, true, false), 4 << 20);
+        assert_eq!(scratch_retain_cap_for_host(None, Some(20), true, true, true, false), 4 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(32), Some(3), true, true, true, false), 4 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(32), Some(12), true, true, true, true), 4 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(32), Some(64), true, false, true, false), 4 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(31), Some(64), true, true, true, false), 16 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(24), Some(4), true, true, true, false), 16 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(16), Some(12), false, true, true, false), 16 << 20);
         assert_eq!(batch_scratch_total_cap(4 << 20), 8 << 20);
+        assert_eq!(batch_scratch_total_cap(8 << 20), 12 << 20);
         assert_eq!(batch_scratch_total_cap(16 << 20), 24 << 20);
 
         // `BatchScratch` retains at most ONE large (>4 MiB) aligned or plain buffer per worker.
@@ -7940,13 +8217,13 @@ mod queue_tests {
         let mut bs = BatchScratch::new();
         let a1 = bs.take_aligned(7 << 20, 4096).unwrap();
         let a2 = bs.take_aligned(8 << 20, 4096).unwrap();
-        let a1_ptr = a1.as_slice(1).as_ptr();
+        let a1_ptr = a1.as_ptr();
         bs.give_aligned(a1, 7 << 20);
         bs.give_aligned(a2, 8 << 20);
         assert_eq!(bs.aligned_bufs.len(), 1, "at most 1 >4 MiB aligned buf retained per worker");
         assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
         let reused = bs.take_aligned(6 << 20, 4096).unwrap();
-        assert_eq!(reused.as_slice(1).as_ptr(), a1_ptr, "smaller large read reuses warm 7 MiB buf");
+        assert_eq!(reused.as_ptr(), a1_ptr, "smaller large read reuses warm 7 MiB buf");
         bs.give_aligned(reused, 6 << 20);
         let v1 = bs.take_retained(6 << 20);
         let v2 = bs.take_retained(6 << 20);
@@ -7957,12 +8234,82 @@ mod queue_tests {
         assert!(bs.release_idle() > 0);
         assert!(!bs.holding());
 
-        // Tight cap (4 MiB) drops >4 MiB buffers immediately (16 GiB RAM safety).
+        // Calm 16 GiB cap (8 MiB): retains up to 1 <= 8 MiB AlignedBuf with 12 MiB total cap,
+        // drops > 8 MiB immediately, and releases immediately on `release_idle()`.
+        LARGE_UNBUF_CAP.store(MID_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        let m1 = bs.take_aligned(7 << 20, 4096).unwrap();
+        let m2 = bs.take_aligned(8 << 20, 4096).unwrap();
+        let m3 = bs.take_aligned(9 << 20, 4096).unwrap();
+        let m1_ptr = m1.as_ptr();
+        bs.give_aligned(m3, 9 << 20);
+        assert!(!bs.holding(), "8 MiB mid cap must drop 9 MiB aligned buf immediately");
+        bs.give_aligned(m1, 7 << 20);
+        bs.give_aligned(m2, 8 << 20);
+        assert_eq!(bs.aligned_bufs.len(), 1, "16 GiB calm retains at most 1 <=8 MiB aligned buf");
+        assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_MID);
+        let m_reused = bs.take_aligned(5 << 20, 4096).unwrap();
+        assert_eq!(m_reused.as_ptr(), m1_ptr, "16 GiB calm reuses warm 7 MiB buf");
+        bs.give_aligned(m_reused, 5 << 20);
+        assert!(bs.release_idle() > 0);
+        assert!(!bs.holding());
+
+        // Tight cap (4 MiB) drops >4 MiB buffers immediately (pressure/tight-headroom safety).
         LARGE_UNBUF_CAP.store(UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
         let big = bs.take_aligned(6 << 20, 4096).unwrap();
         bs.give_aligned(big, 6 << 20);
         assert!(!bs.holding(), "4 MiB tight cap must drop 6 MiB aligned buf immediately");
         LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn aligned_buf_uninit_partial_write_and_bounds() {
+        let before_allocs = UNINIT_ALIGNED_ALLOCS.load(Ordering::Relaxed);
+        let before_bytes = UNINIT_ALIGNED_BYTES.load(Ordering::Relaxed);
+        let mut buf = AlignedBuf::new_with_mode(5000, 4096, true).unwrap();
+        assert_eq!(buf.cap(), 8192);
+        assert_eq!(buf.init_len(), 0);
+        assert!(UNINIT_ALIGNED_ALLOCS.load(Ordering::Relaxed) >= before_allocs + 1);
+        assert!(UNINIT_ALIGNED_BYTES.load(Ordering::Relaxed) >= before_bytes + 8192);
+
+        // Reading past `init_len` (0) panics instead of forming `&[u8]` over uninit bytes.
+        let past_init = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| buf.as_slice(1)));
+        assert!(past_init.is_err());
+
+        // Simulate raw OS partial write into `[0..128]` and verify slice bounds.
+        let payload = [0xA5u8; 128];
+        // SAFETY: `buf` exclusively owns `cap == 8192 >= 128` writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), buf.as_mut_ptr(), payload.len());
+            buf.assume_init(payload.len());
+        }
+        assert_eq!(buf.init_len(), 128);
+        assert_eq!(buf.as_slice(128), &payload);
+        let past_partial = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| buf.as_slice(129)));
+        assert!(past_partial.is_err());
+
+        // Zeroed fallback mode initializes the entire allocation immediately.
+        let zeroed = AlignedBuf::new_with_mode(5000, 4096, false).unwrap();
+        assert_eq!(zeroed.cap(), 8192);
+        assert_eq!(zeroed.init_len(), 8192);
+        assert!(zeroed.as_slice(8192).iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn zlib_rs_fallback_counter_increments_on_libdeflate_failure() {
+        let mut out = [0u8; 32];
+        let bad_zlib = b"\x78\x9c\xff\xff\xff\xff\xff\xff";
+
+        // `libdeflate = false` must NOT count as a libdeflate -> zlib-rs fallback.
+        let b0 = ZLIB_RS_FALLBACKS.load(Ordering::Relaxed);
+        let _ = inflate_into_mode(bad_zlib, &mut out, false);
+        assert_eq!(ZLIB_RS_FALLBACKS.load(Ordering::Relaxed), b0);
+
+        // `libdeflate = true` rejecting corrupt/unsupported bytes MUST increment fallback counter.
+        let _ = inflate_into_mode(bad_zlib, &mut out, true);
+        assert!(
+            ZLIB_RS_FALLBACKS.load(Ordering::Relaxed) >= b0 + 1,
+            "expected ZLIB_RS_FALLBACKS increment when libdeflate falls back to zlib-rs"
+        );
     }
 
     #[test]
