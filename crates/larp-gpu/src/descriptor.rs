@@ -2920,6 +2920,218 @@ fn hot_shapes_ptr() -> *mut HotShapeSlot {
     HOT_SHAPES.with(std::cell::UnsafeCell::get).cast::<HotShapeSlot>()
 }
 
+/// 128-entry direct-mapped (`8 KiB` = half of `HOT_SHAPES`) single-cache-line
+/// (64-byte) TLS front cache for standard D3D12 `DIMENSION_BUFFER` placed SRVs
+/// (`r[0]==1, r[6]==1, r[7]==0x0001_0001, r[8]==0, r[9]==1, r[10]==0, r[11]==1, d[1]==1`).
+/// Cuts `create_placed_srv` hot lookup from 2 cache lines (128 B, 16 KiB TLS) +
+/// 12 chained `imul`s to 1 cache line (64 B, 8 KiB TLS) + 2 parallel `imul`s,
+/// while comparing all 18 variable words bit-for-bit with zero false positives.
+const HOT_BUF_SHAPES_LEN: usize = 128;
+const STD_BUF_LANE3: u64 = 1u64 | (0x0001_0001u64 << 32);
+const STD_BUF_LANE4: u64 = 1u64 << 32;
+const STD_BUF_LANE5: u64 = 1u64 << 32;
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct BufHotShapeSlot {
+    alignment: u64,
+    width: u64,
+    first_element: u64,
+    num_elements_stride: u64,
+    r_flags_format: u64,
+    mapping_d_flags: u64,
+    stored: u32,
+    _pad: [u8; 12],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<BufHotShapeSlot>() == 64);
+    assert!(std::mem::align_of::<BufHotShapeSlot>() == 64);
+    assert!(std::mem::size_of::<[BufHotShapeSlot; HOT_BUF_SHAPES_LEN]>() == 8192);
+};
+
+impl BufHotShapeSlot {
+    const EMPTY: Self = Self {
+        alignment: 0,
+        width: 0,
+        first_element: 0,
+        num_elements_stride: 0,
+        r_flags_format: 0,
+        mapping_d_flags: 0,
+        stored: 0,
+        _pad: [0; 12],
+    };
+}
+
+static FAST_BUF_SHAPE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static FAST_BUF_SHAPE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FAST_BUF_SHAPE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FAST_BUF_SHAPE_NONSTD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FAST_BUF_SHAPE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const FAST_BUF_SHAPE_FLUSH_BATCH: u32 = 4096;
+
+thread_local! {
+    static HOT_BUF_SHAPES: std::cell::UnsafeCell<[BufHotShapeSlot; HOT_BUF_SHAPES_LEN]> =
+        const { std::cell::UnsafeCell::new([BufHotShapeSlot::EMPTY; HOT_BUF_SHAPES_LEN]) };
+    static FAST_BUF_SHAPE_TLS_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static FAST_BUF_SHAPE_TLS_MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static FAST_BUF_SHAPE_TLS_NONSTD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn fast_buf_shape_setting(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether the 1-CL `HOT_BUF_SHAPES` fast path in `create_placed_srv` is enabled
+/// (default ON; `LARP_FAST_BUF_SHAPE=0` disables and restores `HOT_SHAPES`-only).
+#[inline(always)]
+fn fast_buf_shape_enabled() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = FAST_BUF_SHAPE_STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *INIT.get_or_init(|| {
+            let on = fast_buf_shape_setting(std::env::var("LARP_FAST_BUF_SHAPE").ok().as_deref());
+            tracing::info!(
+                on,
+                "views: 1-CL standard placed-buffer shape cache (LARP_FAST_BUF_SHAPE)"
+            );
+            on
+        });
+        FAST_BUF_SHAPE_STATE.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    init()
+}
+
+#[cold]
+#[inline(never)]
+fn flush_fast_buf_shape_hits(n: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let total = FAST_BUF_SHAPE_HITS.fetch_add(u64::from(n), Relaxed) + u64::from(n);
+    if !FAST_BUF_SHAPE_LOGGED.swap(true, Relaxed) || (total & 0x3_FFFF) == 0 {
+        tracing::info!(
+            hits = total,
+            misses = FAST_BUF_SHAPE_MISSES.load(Relaxed),
+            nonstd = FAST_BUF_SHAPE_NONSTD.load(Relaxed),
+            "views: fast_buf_shape active (LARP_FAST_BUF_SHAPE)"
+        );
+    }
+}
+
+#[inline(always)]
+fn count_fast_buf_shape_hit() {
+    FAST_BUF_SHAPE_TLS_HITS.with(|c| {
+        let next = c.get().wrapping_add(1);
+        if next >= FAST_BUF_SHAPE_FLUSH_BATCH {
+            c.set(0);
+            flush_fast_buf_shape_hits(next);
+        } else {
+            c.set(next);
+        }
+    });
+}
+
+#[inline(always)]
+fn count_fast_buf_shape_miss() {
+    FAST_BUF_SHAPE_TLS_MISSES.with(|c| {
+        let next = c.get().wrapping_add(1);
+        if next >= FAST_BUF_SHAPE_FLUSH_BATCH {
+            c.set(0);
+            FAST_BUF_SHAPE_MISSES.fetch_add(u64::from(next), std::sync::atomic::Ordering::Relaxed);
+        } else {
+            c.set(next);
+        }
+    });
+}
+
+#[inline(always)]
+fn count_fast_buf_shape_nonstd() {
+    FAST_BUF_SHAPE_TLS_NONSTD.with(|c| {
+        let next = c.get().wrapping_add(1);
+        if next >= FAST_BUF_SHAPE_FLUSH_BATCH {
+            c.set(0);
+            FAST_BUF_SHAPE_NONSTD.fetch_add(u64::from(next), std::sync::atomic::Ordering::Relaxed);
+        } else {
+            c.set(next);
+        }
+    });
+}
+
+#[inline(always)]
+fn hot_buf_shapes_ptr() -> *mut BufHotShapeSlot {
+    HOT_BUF_SHAPES.with(std::cell::UnsafeCell::get).cast::<BufHotShapeSlot>()
+}
+
+#[inline(always)]
+fn is_std_buf_srv_lanes(lanes: &[u64; 12]) -> bool {
+    ((lanes[3] ^ STD_BUF_LANE3) | (lanes[4] ^ STD_BUF_LANE4) | (lanes[5] ^ STD_BUF_LANE5)) == 0
+}
+
+#[inline(always)]
+fn pack_buf_rf_fmt(lanes: &[u64; 12]) -> u64 {
+    u64::from(lanes[6] as u32) | (lanes[7] << 32)
+}
+
+#[inline(always)]
+fn pack_buf_mp_df(lanes: &[u64; 12]) -> u64 {
+    u64::from(lanes[8] as u32) | (lanes[11] << 32)
+}
+
+/// 2-multiply parallel index hash for `HOT_BUF_SHAPES` (~4 cyc critical path
+/// vs ~15 cyc for `shape_hash_u64s`'s 12 chained multiplies).
+#[inline(always)]
+fn buf_hot_shape_index(lanes: &[u64; 12]) -> usize {
+    const M0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const M1: u64 = 0xBF58_476D_1CE4_E5B9;
+    let rf_fmt = pack_buf_rf_fmt(lanes);
+    let mp_df = pack_buf_mp_df(lanes);
+    let a = lanes[2] ^ lanes[1].rotate_left(17) ^ lanes[9].rotate_left(31);
+    let b = lanes[10] ^ rf_fmt.rotate_left(13);
+    let x = (a ^ mp_df).wrapping_mul(M0) ^ (b ^ mp_df.rotate_left(23)).wrapping_mul(M1);
+    (((x ^ (x >> 32)) >> 25) as usize) & (HOT_BUF_SHAPES_LEN - 1)
+}
+
+#[inline(always)]
+fn buf_hot_shape_slot_eq(slot: &BufHotShapeSlot, lanes: &[u64; 12]) -> bool {
+    let rf_fmt = pack_buf_rf_fmt(lanes);
+    let mp_df = pack_buf_mp_df(lanes);
+    let d0 = (slot.alignment ^ lanes[1]) | (slot.width ^ lanes[2]) | (slot.first_element ^ lanes[9]);
+    let d1 = (slot.num_elements_stride ^ lanes[10])
+        | (slot.r_flags_format ^ rf_fmt)
+        | (slot.mapping_d_flags ^ mp_df);
+    (d0 | d1) == 0
+}
+
+#[inline(always)]
+fn hot_buf_shape_lookup(idx: usize, lanes: &[u64; 12]) -> Option<u32> {
+    // SAFETY: leaf TLS access, no re-entrancy; index masked to `0..HOT_BUF_SHAPES_LEN`.
+    let slot = unsafe { &*hot_buf_shapes_ptr().add(idx & (HOT_BUF_SHAPES_LEN - 1)) };
+    if slot.stored != 0 && buf_hot_shape_slot_eq(slot, lanes) {
+        Some(slot.stored - 1)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn hot_buf_shape_put(idx: usize, lanes: &[u64; 12], number: u32) {
+    // SAFETY: leaf TLS access, no re-entrancy; index masked to `0..HOT_BUF_SHAPES_LEN`.
+    let slot = unsafe { &mut *hot_buf_shapes_ptr().add(idx & (HOT_BUF_SHAPES_LEN - 1)) };
+    slot.alignment = lanes[1];
+    slot.width = lanes[2];
+    slot.first_element = lanes[9];
+    slot.num_elements_stride = lanes[10];
+    slot.r_flags_format = pack_buf_rf_fmt(lanes);
+    slot.mapping_d_flags = pack_buf_mp_df(lanes);
+    slot.stored = number + 1;
+}
+
 #[inline(always)]
 fn hot_shape_slot_eq_u64s(slot: &HotShapeSlot, lanes: &[u64; 12]) -> bool {
     let sp = slot.words.0.as_ptr().cast::<u64>();
@@ -5103,19 +5315,52 @@ pub(crate) extern "system" fn create_placed_srv(
         // (never pass `&lanes` to any `#[inline(never)]` callee) so LLVM avoids
         // spilling all 96 bytes onto the stack with cache-line-splitting `vmovdqu` loads.
         let (lanes, address) = unsafe { load_placed_buffer_srv_lanes(rp, dp) };
-        let h = shape_hash_u64s(false, &lanes);
-        let [i, generation] = if address >> PLACED_ADDRESS_BITS == 0
-            && let Some(n) = hot_shape_lookup_u64s(h, false, &lanes)
-        {
-            #[cfg(feature = "diagnostics")]
-            {
-                SHAPES_NUMBERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let [i, generation] = 'words: {
+            let fast_on = fast_buf_shape_enabled() && address >> PLACED_ADDRESS_BITS == 0;
+            let mut std_idx = usize::MAX;
+            if fast_on {
+                if is_std_buf_srv_lanes(&lanes) {
+                    let idx = buf_hot_shape_index(&lanes);
+                    if let Some(n) = hot_buf_shape_lookup(idx, &lanes) {
+                        count_fast_buf_shape_hit();
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            SHAPES_NUMBERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        break 'words placed_words(n, address);
+                    }
+                    count_fast_buf_shape_miss();
+                    std_idx = idx;
+                } else {
+                    count_fast_buf_shape_nonstd();
+                }
             }
-            placed_words(n, address)
-        } else {
-            // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
-            unsafe { words_for_placed_buffer_srv_miss_raw(rp, dp, h, address) }
+            let h = shape_hash_u64s(false, &lanes);
+            if address >> PLACED_ADDRESS_BITS == 0
+                && let Some(n) = hot_shape_lookup_u64s(h, false, &lanes)
+            {
+                if std_idx != usize::MAX && n < setnames::FRAMED_SHAPE {
+                    hot_buf_shape_put(std_idx, &lanes, n);
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    SHAPES_NUMBERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                placed_words(n, address)
+            } else {
+                // SAFETY: `rp` and `dp` remain live and validated (`r0 == 1 && dp[1] == 1`).
+                let [i, generation] =
+                    unsafe { words_for_placed_buffer_srv_miss_raw(rp, dp, h, address) };
+                if std_idx != usize::MAX && generation >> KIND_SHIFT == PLACED {
+                    let n = (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32;
+                    if n < setnames::FRAMED_SHAPE {
+                        hot_buf_shape_put(std_idx, &lanes, n);
+                    }
+                }
+                [i, generation]
+            }
         };
         let width = lanes[2];
         let format = lanes[7] as u32;
@@ -6069,6 +6314,83 @@ mod null_view_tests {
         assert!(!got_u);
         assert!(aligned_words_eq(got_words, &words));
         assert_eq!(got_words.split_parts(), (&shape.1, &shape.2));
+    }
+
+    #[test]
+    fn fast_buf_shape_cache_exact_equivalence_and_guards() {
+        assert!(!fast_buf_shape_setting(Some("0")));
+        assert!(!fast_buf_shape_setting(Some(" false ")));
+        assert!(!fast_buf_shape_setting(Some("OFF")));
+        assert!(fast_buf_shape_setting(Some("1")));
+        assert!(fast_buf_shape_setting(None));
+
+        let mut raw_res = [0u32; 14];
+        raw_res[0] = 1; // BUFFER
+        raw_res[2] = 0x1_0000; // alignment lo
+        raw_res[4] = 8192; // width lo
+        raw_res[6] = 1; // height
+        raw_res[7] = 0x0001_0001; // depth=1, mips=1
+        raw_res[8] = 0; // format=UNKNOWN
+        raw_res[9] = 1; // sample_count
+        raw_res[10] = 0; // sample_quality
+        raw_res[11] = 1; // layout=ROW_MAJOR
+        raw_res[12] = 0x4; // resource flags
+        let mut raw_desc = [0u32; 16];
+        raw_desc[0] = 41; // R32_TYPELESS
+        raw_desc[1] = 1; // BUFFER
+        raw_desc[2] = 5768; // component mapping
+        raw_desc[4] = 16; // first_element lo
+        raw_desc[6] = 2048; // num_elements
+        raw_desc[7] = 0; // stride
+        raw_desc[8] = 1; // RAW
+        raw_desc[10] = 0x2000;
+
+        let (lanes, _) = unsafe { load_placed_buffer_srv_lanes(raw_res.as_ptr(), raw_desc.as_ptr()) };
+        assert!(is_std_buf_srv_lanes(&lanes));
+
+        // Any deviation in standard D3D12 buffer invariant lanes must reject to `HOT_SHAPES`.
+        for fixed_lane in 3..=5 {
+            let mut nonstd = lanes;
+            nonstd[fixed_lane] ^= 1;
+            assert!(!is_std_buf_srv_lanes(&nonstd), "lane {fixed_lane} must reject non-std buffer");
+        }
+
+        // Empty slot misses, shape number 0 hits (`stored == 1`).
+        let idx = buf_hot_shape_index(&lanes);
+        unsafe { *hot_buf_shapes_ptr().add(idx) = BufHotShapeSlot::EMPTY };
+        assert_eq!(hot_buf_shape_lookup(idx, &lanes), None);
+        hot_buf_shape_put(idx, &lanes, 0);
+        assert_eq!(hot_buf_shape_lookup(idx, &lanes), Some(0));
+
+        // Every single variable word across all 18 variable u32s must miss when flipped by 1 bit.
+        let variable_bits: &[(usize, u64)] = &[
+            (1, 1),
+            (1, 1 << 32),
+            (2, 1),
+            (2, 1 << 32),
+            (6, 1),
+            (7, 1),
+            (8, 1),
+            (9, 1),
+            (9, 1 << 32),
+            (10, 1),
+            (10, 1 << 32),
+            (11, 1),
+        ];
+        for &(lane, bit) in variable_bits {
+            let mut flipped = lanes;
+            flipped[lane] ^= bit;
+            assert_eq!(
+                hot_buf_shape_lookup(idx, &flipped),
+                None,
+                "variable lane {lane} bit {bit:#x} mismatch must miss"
+            );
+        }
+
+        // Stage 0 counter increments cleanly across batch flush.
+        let before = FAST_BUF_SHAPE_HITS.load(std::sync::atomic::Ordering::Relaxed);
+        flush_fast_buf_shape_hits(1);
+        assert!(FAST_BUF_SHAPE_HITS.load(std::sync::atomic::Ordering::Relaxed) >= before + 1);
     }
 
     #[test]
