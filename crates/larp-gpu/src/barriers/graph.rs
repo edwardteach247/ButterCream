@@ -3282,6 +3282,7 @@ pub(crate) fn record_full_overwrite_clear_on(
 
 /// Parameters describing a fullscreen opaque draw candidate for
 /// [`apply_full_overwrite_draw_in`] / [`record_full_overwrite_draw_on`].
+#[cfg_attr(not(test), allow(dead_code))] // V7-E2 prerequisite: fullscreen/G-buffer overwrite hook.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FullOverwriteDrawArgs {
     pub(crate) resource: usize,
@@ -3302,6 +3303,7 @@ pub(crate) struct FullOverwriteDrawArgs {
 /// [`FullOverwriteDrawArgs`], applies it to `pending`, and increments
 /// `rg_overwrite_draws` (`C_RG_OVERWRITE_DRAWS`) when one or more pending
 /// discards are proven overwritten.
+#[cfg_attr(not(test), allow(dead_code))] // V7-E2 prerequisite: fullscreen/G-buffer overwrite hook.
 #[inline]
 pub(crate) fn apply_full_overwrite_draw_in(
     pending: &mut Vec<PendingDiscard>,
@@ -3333,6 +3335,7 @@ pub(crate) fn apply_full_overwrite_draw_in(
 
 /// Feeds a verified fullscreen opaque draw [`FullOverwriteProof`] into `list`'s
 /// intra-list discard tracker (for `pipeline.rs`/`draw.rs` fullscreen/G-buffer passes).
+#[allow(dead_code)] // V7-E2 prerequisite: fullscreen/G-buffer overwrite hook.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_full_overwrite_draw_on(
@@ -3789,17 +3792,9 @@ pub(crate) fn build_dag_from_run_snapshots(
 }
 
 /// Builds a submission-level [`RenderGraphDag`] from pre-resolved virtual barrier
-/// batches (hoisted out of `record_batches` so planning runs before queue selection).
-pub(crate) fn build_dag_from_batches(
-    batch_groups: &[Vec<Batch>],
-    span_of: &dyn Fn(*mut core::ffi::c_void) -> Span,
-) -> RenderGraphDag {
-    build_dag_from_batches_with_runs(batch_groups, &[], span_of)
-}
-
-/// Variant of [`build_dag_from_batches`] tagging each pass with its owning
-/// `run_idx` and `is_compute_list` flag so virtual-barrier compute lists are not
-/// falsely rejected as `DirectListType`.
+/// batches (hoisted out of `record_batches` so planning runs before queue selection),
+/// tagging each pass with its owning `run_idx` and `is_compute_list` flag so
+/// virtual-barrier compute lists are not falsely rejected as `DirectListType`.
 pub(crate) fn build_dag_from_batches_with_runs(
     batch_groups: &[Vec<Batch>],
     run_is_compute: &[bool],

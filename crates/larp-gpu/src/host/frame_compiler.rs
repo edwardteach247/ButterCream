@@ -161,13 +161,6 @@ pub(crate) fn record_pod_physical_lists_submitted(count: u64) {
 }
 
 #[inline]
-pub(crate) fn record_pod_state_elided(count: u64) {
-    if count > 0 {
-        STATS_POD_STATE_ELIDED.fetch_add(count, Ordering::Relaxed);
-    }
-}
-
-#[inline]
 pub(crate) fn record_submit_telemetry(
     logical_lists: u64,
     physical_lists: u64,
@@ -474,19 +467,6 @@ pub(crate) fn take_list_stream_with_res(
     Some((stream, std::sync::Arc::new(entry.res)))
 }
 
-/// Checks whether `list_id` is currently marked fail-closed (`pod_fallback`).
-#[inline(always)]
-pub(crate) fn is_pod_fallback(list_id: u64) -> bool {
-    if POD_FRAME_COMPILER_CACHE.load(Ordering::Relaxed) != 2 {
-        return false;
-    }
-    let guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .as_ref()
-        .and_then(|m| m.get(&list_id))
-        .is_some_and(|e| e.fallback)
-}
-
 /// Checks whether `list_id` holds a non-fallback, non-empty captured POD stream.
 #[inline(always)]
 pub(crate) fn has_list_pod_stream(list_id: u64) -> bool {
@@ -506,11 +486,6 @@ impl super::HostList {
     #[inline(always)]
     pub(crate) fn take_pod_stream(&self) -> Option<(PodStream, std::sync::Arc<PodReplayResources>)> {
         take_list_stream_with_res(self.id())
-    }
-
-    #[inline(always)]
-    pub(crate) fn pod_fallback(&self) -> bool {
-        is_pod_fallback(self.id())
     }
 
     #[inline(always)]
@@ -851,13 +826,6 @@ pub(crate) fn pod_record_enhanced_barriers(
             );
         }
     });
-}
-
-/// Takes the recorded [`PodStream`] for `list_id` (legacy `host.rs:29501`
-/// signature; prefer `HostList::take_pod_stream()` to retrieve pinned COM refs).
-#[inline(always)]
-pub(crate) fn take_recorded_stream(list_id: u64) -> Option<PodStream> {
-    take_list_stream_with_res(list_id).map(|(stream, _)| stream)
 }
 
 /// Publishes state-elision and replay opcode counts from `pod_replay`.

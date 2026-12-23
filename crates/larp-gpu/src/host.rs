@@ -676,16 +676,9 @@ pub(crate) struct Host {
     /// touched ray tracing (`rt_read || rt_write || has_rt_boundary`), passed to `rt::buildq::boundary`.
     last_rt_touch_fence: [std::sync::atomic::AtomicU64; 2],
     /// Split per-host-queue RT watermarks for `rt::buildq` Stage 0 wait attribution
-    /// and `LARP_RT_DECOUPLE_GFX_STEP` (`last_rt_touch_fence` stays the conservative
-    /// max for legacy callers and `=0`).
+    /// (`last_rt_touch_fence` stays the conservative max for legacy callers and `=0`).
     last_rt_write_fence: [std::sync::atomic::AtomicU64; 2],
     last_rt_read_fence: [std::sync::atomic::AtomicU64; 2],
-    /// Highest `GRAPHICS` fence value covering buffer/UAV/copy/upload/unknown writes
-    /// or pre-`send_groups_rt` queue waits (`copy_fence`, `stream_copy_fence`,
-    /// `upload_fence`, `queue::ahead`, `Host::order`), backing `LARP_RT_DECOUPLE_GFX_STEP`.
-    last_gfx_step_buf_fence: std::sync::atomic::AtomicU64,
-    last_gfx_step_copy_fence: std::sync::atomic::AtomicU64,
-    last_gfx_step_order_waited: std::sync::atomic::AtomicU64,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -6302,6 +6295,10 @@ fn host_init() -> Option<&'static Host> {
         .as_ref();
     HOST_PTR.store(res.map_or(1, |h| std::ptr::from_ref(h) as usize), Ordering::Release);
     if let Some(host) = res {
+        // Must run AFTER `HOST` finishes initializing so `cardmem::share_buffers()`
+        // -> `cardmem::figures()` -> `host()` cannot re-enter `HOST.get_or_init`,
+        // and BEFORE `poolheap::prewarm_slabs` / any RT builds fire.
+        host.configure_infoqueue_filters();
         static HEAPS_BOOT_WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !HEAPS_BOOT_WARM.load(Ordering::Relaxed) && !HEAPS_BOOT_WARM.swap(true, Ordering::AcqRel) {
             let adapter_name = CHOSEN_ADAPTER
@@ -6625,6 +6622,8 @@ fn create() -> windows::core::Result<Host> {
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         tracing::info!(dynamic_depth_bias, "host shadow pipelines");
+        // InfoQueue `id=926` filter is applied in `host_init()` after `HOST` publishes
+        // so `cardmem::share_buffers()` can query live DXGI budget without re-entering `OnceLock`.
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -6814,9 +6813,6 @@ fn create() -> windows::core::Result<Host> {
             last_rt_touch_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             last_rt_write_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             last_rt_read_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
-            last_gfx_step_buf_fence: std::sync::atomic::AtomicU64::new(0),
-            last_gfx_step_copy_fence: std::sync::atomic::AtomicU64::new(0),
-            last_gfx_step_order_waited: std::sync::atomic::AtomicU64::new(0),
             event,
             rtv_size,
             messages,
@@ -26209,45 +26205,15 @@ impl Host {
         rt: &[(usize, crate::rt::buildq::Boundary)],
         mut rt_tiles_wait: Option<(&'a ID3D12Fence, u64)>,
         jobs: Vec<(usize, QueueJob)>,
-        gfx_step_ctx: &mut GfxStepCtx<'_>,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         if !lists.is_empty() {
             self.prepare_execute_flush();
         }
-        let decouple_on = queue == crate::queues::GRAPHICS
-            && gfx_step_ctx.enabled
-            && crate::rt::buildq::decouple_gfx_step_enabled();
         let mut marks = Vec::with_capacity(ends.len());
         let mut jobs = jobs.into_iter().peekable();
         let (mut start, mut e, mut r) = (0, 0, 0);
-        let mut unsignalled_start = 0usize;
-        let mut unsignalled_rt_read = false;
         let mut needs_signal = false;
         let mut last_signal = self.signalled[queue].load(Ordering::Acquire);
-        // When `LARP_RT_DECOUPLE_GFX_STEP=1` and a pre-list `copy`/`upload`/`ahead`/`order`
-        // wait (or deferred send) occurred before `send_groups_rt`, emit one fence signal
-        // ahead of `lists[0..first_at]` if that first launch slice is clean so `COMPUTE`
-        // can wait on the pre-list wait without stalling behind `lists[0..first_at]`.
-        if decouple_on
-            && gfx_step_ctx.had_pre_wait
-            && let Some(&(first_at, _)) = rt.iter().find(|(_, b)| !b.launches.is_empty())
-            && first_at > 0
-        {
-            let first_flags = slice_gfx_step_flags(gfx_step_ctx.list_flags, 0, first_at);
-            if (first_flags
-                & (crate::rt::buildq::GFX_STEP_RT_WRITE
-                    | crate::rt::buildq::GFX_STEP_BUF_WRITE
-                    | crate::rt::buildq::GFX_STEP_UNKNOWN))
-                == 0
-            {
-                let pre_wait_sig = self.signal(submitted, queue)?;
-                last_signal = pre_wait_sig;
-                self.last_gfx_step_copy_fence.fetch_max(pre_wait_sig, Ordering::Release);
-                self.last_gfx_step_order_waited
-                    .fetch_max(gfx_step_ctx.order_waited, Ordering::Release);
-                gfx_step_ctx.had_pre_wait = false;
-            }
-        }
         loop {
             while let Some((_, b)) = rt.get(r) {
                 if b.launches.is_empty() && !crate::rt::buildq::has_unwaited_on(queue) {
@@ -26261,7 +26227,6 @@ impl Host {
                 (a, b) => (*a.unwrap_or(&usize::MAX)).min(b.map_or(usize::MAX, |b| b.0)),
             };
             let launches = rt[r..].iter().take_while(|b| b.0 == at).any(|b| !b.1.launches.is_empty());
-            let has_wait_at = rt[r..].iter().take_while(|b| b.0 == at).any(|b| b.1.wait);
             let is_end = ends.get(e) == Some(&at);
             let (do_exec, do_signal) = send_group_rt_step(start, at, is_end, launches, needs_signal, last_signal != 0);
             if do_exec {
@@ -26339,98 +26304,26 @@ impl Host {
             } else {
                 self.signalled[other].load(Ordering::Acquire)
             };
-            let slice_flags = if decouple_on {
-                let mut f = slice_gfx_step_flags(gfx_step_ctx.list_flags, unsignalled_start, at);
-                if unsignalled_rt_read {
-                    f |= crate::rt::buildq::GFX_STEP_RT_READ;
-                }
-                f
-            } else {
-                crate::rt::buildq::GFX_STEP_CLEAN
-            };
-            let slice_writes_arc = if launches && decouple_on {
-                let mut merged = crate::rt::buildq::SliceWriteRanges::new();
-                if let Some(lw) = gfx_step_ctx.list_writes.get(unsignalled_start..at) {
-                    for sw in lw {
-                        merged.merge_from(sw);
-                    }
-                } else {
-                    merged.mark_unknown();
-                }
-                Some(std::sync::Arc::new(merged))
-            } else {
-                None
-            };
-            let (gfx_step_decoupled_target, gfx_step_decoupled_stream_target, gfx_step_reason) =
-                if launches && decouple_on {
-                    crate::rt::buildq::classify_gfx_step_slice_with_ranges(
-                        true,
-                        queue,
-                        targeted,
-                        sparse_bumped,
-                        gfx_step_ctx.had_pre_wait,
-                        slice_flags,
-                        slice_writes_arc.as_deref(),
-                        self.last_rt_write_fence[queue].load(Ordering::Acquire),
-                        self.last_rt_read_fence[queue].load(Ordering::Acquire),
-                        self.last_gfx_step_buf_fence.load(Ordering::Acquire),
-                        self.last_gfx_step_copy_fence.load(Ordering::Acquire),
-                        mark.unwrap_or(0),
-                    )
-                } else {
-                    (0, 0, crate::rt::buildq::GfxStepReason::Conservative)
-                };
             let wait_meta = crate::rt::buildq::LaunchWaitMeta {
                 launch_queue: queue,
                 sparse_bumped,
                 other_non_targeted: !targeted,
                 other_rt_read: self.last_rt_read_fence[other].load(Ordering::Acquire),
                 other_rt_write: self.last_rt_write_fence[other].load(Ordering::Acquire),
-                gfx_step_decoupled_target,
-                gfx_step_decoupled_stream_target,
-                gfx_step_reason,
             };
             while let Some((_, b)) = rt.get(r).filter(|b| b.0 == at) {
                 self.queue_op(queue);
-                crate::rt::buildq::boundary_with_writes(
+                crate::rt::buildq::boundary(
                     queue,
                     &self.queues[queue],
                     &self.fences,
                     mark,
                     other_rt_fence,
                     wait_meta,
-                    slice_writes_arc.as_ref(),
                     rt_tiles_wait,
                     b,
                 );
                 r += 1;
-            }
-            if decouple_on {
-                if let Some(m) = mark.filter(|_| do_signal || sparse_bumped) {
-                    if gfx_step_ctx.had_pre_wait {
-                        self.last_gfx_step_copy_fence.fetch_max(m, Ordering::Release);
-                        self.last_gfx_step_order_waited
-                            .fetch_max(gfx_step_ctx.order_waited, Ordering::Release);
-                        gfx_step_ctx.had_pre_wait = false;
-                    }
-                    if (slice_flags & crate::rt::buildq::GFX_STEP_RT_WRITE) != 0 || sparse_bumped {
-                        self.last_rt_write_fence[queue].fetch_max(m, Ordering::Release);
-                    }
-                    if (slice_flags & crate::rt::buildq::GFX_STEP_RT_READ) != 0 || has_wait_at {
-                        self.last_rt_read_fence[queue].fetch_max(m, Ordering::Release);
-                    }
-                    if (slice_flags
-                        & (crate::rt::buildq::GFX_STEP_BUF_WRITE
-                            | crate::rt::buildq::GFX_STEP_UNKNOWN))
-                        != 0
-                    {
-                        self.last_gfx_step_buf_fence.fetch_max(m, Ordering::Release);
-                    }
-                    unsignalled_start = at;
-                    unsignalled_rt_read = false;
-                } else if has_wait_at {
-                    unsignalled_rt_read = true;
-                }
             }
             if is_end {
                 while let Some((_, job)) = jobs.next_if(|&(pos, _)| pos <= at) {
@@ -26855,7 +26748,6 @@ impl Host {
                     self.last_rt_write_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
                     self.last_rt_touch_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
                 }
-                self.last_gfx_step_copy_fence.fetch_max(value, Ordering::Release);
             }
             Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
         }
@@ -28551,19 +28443,6 @@ impl Host {
         let skip_empty_on = late && !own && crate::perf_flags::opt_skip_empty_lists() && !cardzones_on;
         let coalesce = crate::encode::coalesce_lists() || fc_on;
         let rt_buildq_on = crate::rt::buildq::mode() != crate::rt::buildq::OFF;
-        let decouple_gfx_step = late && is_graphics && rt_buildq_on && crate::rt::buildq::decouple_gfx_step_enabled();
-        let mut list_flags: Vec<u8> = if decouple_gfx_step {
-            Vec::with_capacity(runs.len().saturating_mul(2))
-        } else {
-            Vec::new()
-        };
-        let mut list_writes: Vec<crate::rt::buildq::SliceWriteRanges> = if decouple_gfx_step {
-            Vec::with_capacity(runs.len().saturating_mul(2))
-        } else {
-            Vec::new()
-        };
-        let mut tail_flag: u8 = crate::rt::buildq::GFX_STEP_CLEAN;
-        let mut tail_writes = crate::rt::buildq::SliceWriteRanges::new();
         let direct_trust = crate::shadow::direct_heap_trust();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         // Pass 1: batch tracked-only non-empty lists under a single `Place::Steps`
@@ -28705,10 +28584,6 @@ impl Host {
                                 leading_solo = Some(list);
                             }
                             lists.push(Some(list.list.clone().into()));
-                            if decouple_gfx_step {
-                                list_flags.push(host_list_gfx_step_flags(list));
-                                list_writes.push(host_list_gfx_step_writes(list));
-                            }
                             groups_of.push(ends.len());
                             ends.push(lists.len());
                         } else {
@@ -28727,31 +28602,12 @@ impl Host {
                     }
                     let standalone = if write_mark || separate {
                         if parallel_preludes && !prelude.is_empty() {
-                            let (pf, pw) = if decouple_gfx_step {
-                                (prelude_work_gfx_step_flags(prelude), prelude_work_gfx_step_writes(prelude))
-                            } else {
-                                (crate::rt::buildq::GFX_STEP_CLEAN, crate::rt::buildq::SliceWriteRanges::new())
-                            };
                             let spare = free_prelude_vecs.pop().unwrap_or_default();
                             pending_preludes.push((lists.len(), std::mem::replace(prelude, spare)));
                             lists.push(None);
-                            if decouple_gfx_step {
-                                list_flags.push(pf);
-                                list_writes.push(pw);
-                            }
                             true
                         } else {
-                            let (pf, pw) = if decouple_gfx_step {
-                                (prelude_work_gfx_step_flags(prelude), prelude_work_gfx_step_writes(prelude))
-                            } else {
-                                (crate::rt::buildq::GFX_STEP_CLEAN, crate::rt::buildq::SliceWriteRanges::new())
-                            };
-                            let pushed = self.flush_prelude(this_submission, prelude, lists);
-                            if decouple_gfx_step && pushed {
-                                list_flags.push(pf);
-                                list_writes.push(pw);
-                            }
-                            pushed
+                            self.flush_prelude(this_submission, prelude, lists)
                         }
                     } else {
                         false
@@ -28790,39 +28646,16 @@ impl Host {
                             leading_solo = Some(solo);
                         }
                         lists.push(Some(solo.list.clone().into()));
-                        if decouple_gfx_step {
-                            list_flags.push(host_list_gfx_step_flags(solo));
-                            list_writes.push(host_list_gfx_step_writes(solo));
-                        }
                         false
                     } else {
                         materialize_solo(&mut pending_solo, prelude);
                         if parallel_preludes && !prelude.is_empty() {
-                            let (pf, pw) = if decouple_gfx_step {
-                                (prelude_work_gfx_step_flags(prelude), prelude_work_gfx_step_writes(prelude))
-                            } else {
-                                (crate::rt::buildq::GFX_STEP_CLEAN, crate::rt::buildq::SliceWriteRanges::new())
-                            };
                             let spare = free_prelude_vecs.pop().unwrap_or_default();
                             pending_preludes.push((lists.len(), std::mem::replace(prelude, spare)));
                             lists.push(None);
-                            if decouple_gfx_step {
-                                list_flags.push(pf);
-                                list_writes.push(pw);
-                            }
                             true
                         } else {
-                            let (pf, pw) = if decouple_gfx_step {
-                                (prelude_work_gfx_step_flags(prelude), prelude_work_gfx_step_writes(prelude))
-                            } else {
-                                (crate::rt::buildq::GFX_STEP_CLEAN, crate::rt::buildq::SliceWriteRanges::new())
-                            };
-                            let pushed = self.flush_prelude(this_submission, prelude, lists);
-                            if decouple_gfx_step && pushed {
-                                list_flags.push(pf);
-                                list_writes.push(pw);
-                            }
-                            pushed
+                            self.flush_prelude(this_submission, prelude, lists)
                         }
                     }
                 } else {
@@ -28843,10 +28676,6 @@ impl Host {
                     }
                     list.layouts_submitted();
                     lists.push(Some(list.list.clone().into()));
-                    if decouple_gfx_step {
-                        list_flags.push(host_list_gfx_step_flags(list));
-                        list_writes.push(host_list_gfx_step_writes(list));
-                    }
                     if hudless != 0 {
                         crate::hudless::submitted(list.take_hudless());
                     }
@@ -28916,12 +28745,10 @@ impl Host {
             let firsts_opt = Some(firsts.as_mut_slice());
             #[cfg(not(feature = "diagnostics"))]
             let firsts_opt: Option<&mut [usize]> = None;
-            let merged = coalesce_adjacent_preludes_with_flags_and_writes(
+            let merged = coalesce_adjacent_preludes(
                 pending_preludes,
                 |work| recycle_prelude_vec(work, free_prelude_vecs),
                 lists,
-                decouple_gfx_step.then_some(&mut list_flags),
-                decouple_gfx_step.then_some(&mut list_writes),
                 ends,
                 &mut rt_at,
                 &mut jobs,
@@ -28944,10 +28771,6 @@ impl Host {
             && let Some(solo) = pending_solo.take()
         {
             if share_trailing_prelude(true, late && fold_barriers) {
-                if decouple_gfx_step {
-                    tail_flag = host_list_gfx_step_flags(solo);
-                    tail_writes = host_list_gfx_step_writes(solo);
-                }
                 Some(SubmissionTail::SoloBarrier {
                     host: self,
                     solo,
@@ -28955,31 +28778,14 @@ impl Host {
                 })
             } else {
                 lists.push(Some(solo.list.clone().into()));
-                if decouple_gfx_step {
-                    list_flags.push(host_list_gfx_step_flags(solo));
-                    list_writes.push(host_list_gfx_step_writes(solo));
-                }
                 None
             }
         } else {
             materialize_solo(&mut pending_solo, prelude);
-            let (pf, pw) = if decouple_gfx_step {
-                (prelude_work_gfx_step_flags(prelude), prelude_work_gfx_step_writes(prelude))
-            } else {
-                (crate::rt::buildq::GFX_STEP_CLEAN, crate::rt::buildq::SliceWriteRanges::new())
-            };
             if share_trailing_prelude(!prelude.is_empty(), late && fold_barriers) {
-                if decouple_gfx_step {
-                    tail_flag = pf;
-                    tail_writes = pw;
-                }
                 Some(self.open_prelude(prelude))
             } else {
-                let pushed = self.flush_prelude(this_submission, prelude, lists);
-                if decouple_gfx_step && pushed {
-                    list_flags.push(pf);
-                    list_writes.push(pw);
-                }
+                self.flush_prelude(this_submission, prelude, lists);
                 None
             }
         };
@@ -29233,28 +29039,10 @@ impl Host {
             self.finish_parallel_preludes(this_submission, pending_preludes, free_prelude_vecs, lists);
         }
         if let Some(tail) = tail {
-            let (tf, tw) = if matches!(&tail, SubmissionTail::CopyBack(..)) {
-                let mut w = crate::rt::buildq::SliceWriteRanges::new();
-                w.mark_unknown();
-                (crate::rt::buildq::GFX_STEP_BUF_WRITE, w)
-            } else {
-                (tail_flag, tail_writes)
-            };
-            let before = lists.len();
             tail.close(this_submission, lists);
-            if decouple_gfx_step && lists.len() > before {
-                list_flags.resize(lists.len(), tf);
-                list_writes.resize(lists.len(), tw);
-            }
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
-            if decouple_gfx_step {
-                list_flags.push(crate::rt::buildq::GFX_STEP_BUF_WRITE);
-                let mut w = crate::rt::buildq::SliceWriteRanges::new();
-                w.mark_unknown();
-                list_writes.push(w);
-            }
         }
         let deferred_pending_sends =
             self.sends_signal_for_submit(&mut submitted, late, is_graphics, active_compute_mask);
@@ -29295,15 +29083,8 @@ impl Host {
                 // `pre.has_open()` was true, so `finish()` flushed the merged
                 // upload+prelude list as the final entry of `pre_vec`.
                 lists[0] = pre_vec.pop().expect("merged PreBatch produced a closed list");
-                if decouple_gfx_step && !list_flags.is_empty() {
-                    list_flags[0] |= crate::rt::buildq::GFX_STEP_BUF_WRITE;
-                    if let Some(w0) = list_writes.first_mut() {
-                        w0.note_excluded_prebatch();
-                    }
-                }
                 pre_sends_mask = sends_mask;
             }
-            let pre_lists_count = pre_vec.len();
             if !card_pre_exec.is_empty() {
                 pre_vec.extend(card_pre_exec);
                 sends_mask |= ScopedSendTracker::effective_mask(crate::queues::SEND_COPIES, scoped_sends);
@@ -29322,36 +29103,8 @@ impl Host {
                 }
                 if pre_count == 1 {
                     lists.insert(0, pre_vec.pop().unwrap());
-                    if decouple_gfx_step {
-                        list_flags.insert(0, crate::rt::buildq::GFX_STEP_BUF_WRITE);
-                        let mut w = crate::rt::buildq::SliceWriteRanges::new();
-                        if pre_lists_count == 1 {
-                            w.note_excluded_prebatch();
-                        } else {
-                            w.mark_unknown();
-                        }
-                        list_writes.insert(0, w);
-                    }
                 } else {
                     lists.splice(0..0, pre_vec);
-                    if decouple_gfx_step {
-                        list_flags.splice(
-                            0..0,
-                            std::iter::repeat_n(crate::rt::buildq::GFX_STEP_BUF_WRITE, pre_count),
-                        );
-                        list_writes.splice(
-                            0..0,
-                            (0..pre_count).map(|idx| {
-                                let mut w = crate::rt::buildq::SliceWriteRanges::new();
-                                if idx < pre_lists_count {
-                                    w.note_excluded_prebatch();
-                                } else {
-                                    w.mark_unknown();
-                                }
-                                w
-                            }),
-                        );
-                    }
                 }
                 // Place an early fence mark right after `[pre_lists..., card_before...]`
                 // ONLY when recent async `COMPUTE` actually consumes a bit in
@@ -29499,8 +29252,6 @@ impl Host {
             } else {
                 Vec::new()
             };
-            let mut pre_wait_pending = false;
-            let mut order_waited_snap = 0u64;
             let (mut pod_coalesced, mut pod_physical) = (0usize, 0usize);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -29514,7 +29265,7 @@ impl Host {
                 // substitution for eligible contiguous runs. Require exact 1:1
                 // `pre_count + runs.len() == lists.len()` so interleaved preludes
                 // or split chunks never shift `runs[i]` vs `lists[pre_count + i]`.
-                if fc_on && late && !decouple_gfx_step && pre_count + runs.len() == lists.len() {
+                if fc_on && late && pre_count + runs.len() == lists.len() {
                     let alloc_kind = if queue == crate::queues::COMPUTE {
                         crate::allocators::COMPUTE
                     } else {
@@ -29553,8 +29304,8 @@ impl Host {
                     slab_zeros_fence = slab_zeros_fence.max(fence);
                 }
                 let copy_wait_limit = copy_wait_limit.max(slab_zeros_fence);
-                let waited_copies = self.behind_copies_up_to(queue, copy_wait_limit);
-                let waited_upload = self.behind_upload(queue);
+                let _ = self.behind_copies_up_to(queue, copy_wait_limit);
+                let _ = self.behind_upload(queue);
                 let rt_tiles_wait = if has_rt_work {
                     self.behind_rt_tiles(queue)
                 } else {
@@ -29566,22 +29317,6 @@ impl Host {
                         let _ = self.order(queue, gfx_rt, crate::queues::WHY_SHARED);
                     }
                 }
-                if decouple_gfx_step {
-                    debug_assert_eq!(list_flags.len(), lists.len());
-                    debug_assert_eq!(list_writes.len(), lists.len());
-                    order_waited_snap = self.waited_atomic[queue].load(Ordering::Acquire);
-                    let order_bumped =
-                        order_waited_snap > self.last_gfx_step_order_waited.load(Ordering::Acquire);
-                    pre_wait_pending =
-                        waited_copies || waited_upload || deferred_pending_sends != 0 || order_bumped;
-                }
-                let mut gfx_step_ctx = GfxStepCtx {
-                    enabled: decouple_gfx_step,
-                    list_flags: &list_flags,
-                    list_writes: &list_writes,
-                    had_pre_wait: pre_wait_pending,
-                    order_waited: order_waited_snap,
-                };
                 let res = if rt_at.is_empty() {
                     self.send_groups(&mut submitted, queue, &lists, &ends, jobs)
                 } else {
@@ -29593,10 +29328,8 @@ impl Host {
                         &rt_at,
                         rt_tiles_wait,
                         jobs,
-                        &mut gfx_step_ctx,
                     )
                 };
-                pre_wait_pending = gfx_step_ctx.had_pre_wait;
                 // Release `QUEUE_ORDER` immediately after `send_groups`/`send_groups_rt`
                 // has queued any deferred `card_before` lists on `GRAPHICS`.
                 drop(card_order_guard.take());
@@ -29669,20 +29402,6 @@ impl Host {
             }
             if has_rt_work {
                 self.last_rt_touch_fence[queue].fetch_max(fence, Ordering::Release);
-            }
-            if decouple_gfx_step {
-                if pre_wait_pending {
-                    self.last_gfx_step_copy_fence.fetch_max(fence, Ordering::Release);
-                    self.last_gfx_step_order_waited
-                        .fetch_max(order_waited_snap, Ordering::Release);
-                }
-                if list_flags.iter().any(|&f| {
-                    (f & (crate::rt::buildq::GFX_STEP_BUF_WRITE
-                        | crate::rt::buildq::GFX_STEP_UNKNOWN))
-                        != 0
-                }) {
-                    self.last_gfx_step_buf_fence.fetch_max(fence, Ordering::Release);
-                }
             }
             if queue == crate::queues::COMPUTE {
                 let uses_view_heap = (compute_send_mask_val & SEND_BIT_EVENT_TEXTURES) != 0;
@@ -30469,6 +30188,40 @@ impl Host {
             queue.ClearStoredMessages();
         }
         first_error
+    }
+
+    /// Suppresses benign `id=926` (`D3D12_MESSAGE_ID_HEAP_ADDRESS_RANGE_INTERSECTS_MULTIPLE_BUFFERS`)
+    /// InfoQueue spam when `cardmem::share_buffers()` intentionally aliases placed resources
+    /// on shared 128 MiB `poolheap` slabs (unless `LARP_D3D12_DEBUG_KEEP_926=1`).
+    fn configure_infoqueue_filters(&self) {
+        let Some(queue) = &self.messages else {
+            return;
+        };
+        let share = crate::cardmem::share_buffers();
+        let keep_env = std::env::var("LARP_D3D12_DEBUG_KEEP_926").ok();
+        if !should_filter_infoqueue_id_926(share, keep_env.as_deref()) {
+            return;
+        }
+        let mut deny_ids = [D3D12_MESSAGE_ID_HEAP_ADDRESS_RANGE_INTERSECTS_MULTIPLE_BUFFERS];
+        let filter = D3D12_INFO_QUEUE_FILTER {
+            AllowList: D3D12_INFO_QUEUE_FILTER_DESC::default(),
+            DenyList: D3D12_INFO_QUEUE_FILTER_DESC {
+                NumIDs: deny_ids.len() as u32,
+                pIDList: deny_ids.as_mut_ptr(),
+                ..D3D12_INFO_QUEUE_FILTER_DESC::default()
+            },
+        };
+        // SAFETY: `filter` and `deny_ids` remain live and properly aligned across `PushStorageFilter`.
+        match unsafe { queue.PushStorageFilter(&filter) } {
+            Ok(()) => tracing::info!(
+                id = D3D12_MESSAGE_ID_HEAP_ADDRESS_RANGE_INTERSECTS_MULTIPLE_BUFFERS.0,
+                "D3D12 InfoQueue: filtering benign id=926 (share_buffers() active; poolheap alias slabs intentionally overlap; set LARP_D3D12_DEBUG_KEEP_926=1 to keep)"
+            ),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "D3D12 InfoQueue: failed to push id=926 storage filter"
+            ),
+        }
     }
 
     /// This thread's own view heaps ([`TargetViews`]): the start of each,
@@ -44353,142 +44106,25 @@ fn send_group_step(start: usize, end: usize, needs_signal: bool, has_prior_fence
     (do_exec, do_signal)
 }
 
+/// Decides whether the D3D12 debug InfoQueue should filter benign `id=926`
+/// (`D3D12_MESSAGE_ID_HEAP_ADDRESS_RANGE_INTERSECTS_MULTIPLE_BUFFERS`): only
+/// when `share_buffers` is active and `LARP_D3D12_DEBUG_KEEP_926` is not truthy.
+#[inline]
+fn should_filter_infoqueue_id_926(share_buffers: bool, keep_926_env: Option<&str>) -> bool {
+    let keep = keep_926_env.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    });
+    share_buffers && !keep
+}
+
 /// Decides for a single cut `at` inside [`Host::send_groups_rt`] whether to
 /// execute `&lists[start..at]` and whether to emit a queue `Signal`. Always
 /// signals when `launches` is true so `rt::buildq` waits behind any preceding
 /// copy-fence wait, deferred sends, or executed lists; for `is_end && !launches`
 /// delegates to [`send_group_step`] so empty cuts reuse the prior fence.
-struct GfxStepCtx<'a> {
-    enabled: bool,
-    list_flags: &'a [u8],
-    list_writes: &'a [crate::rt::buildq::SliceWriteRanges],
-    had_pre_wait: bool,
-    order_waited: u64,
-}
-
-#[inline]
-fn slice_gfx_step_flags(list_flags: &[u8], start: usize, end: usize) -> u8 {
-    if end <= start {
-        return crate::rt::buildq::GFX_STEP_CLEAN;
-    }
-    if list_flags.len() < end {
-        return crate::rt::buildq::GFX_STEP_UNKNOWN;
-    }
-    let mut out = crate::rt::buildq::GFX_STEP_CLEAN;
-    for &f in &list_flags[start..end] {
-        out |= f;
-    }
-    out
-}
-
-#[inline]
-fn host_list_gfx_step_flags(list: &HostList) -> u8 {
-    use crate::rt::buildq::{
-        GFX_STEP_BUF_WRITE, GFX_STEP_CLEAN, GFX_STEP_RT_READ, GFX_STEP_RT_WRITE,
-    };
-    let mut flags = GFX_STEP_CLEAN;
-    if list.rt_read.load(Ordering::Relaxed) {
-        flags |= GFX_STEP_RT_READ;
-    }
-    if list.rt_write.load(Ordering::Relaxed) || list.has_rt_built.load(Ordering::Relaxed) {
-        flags |= GFX_STEP_RT_WRITE;
-    }
-    if list.has_prior_gpu_write.load(Ordering::Relaxed)
-        || list.has_gpu_write.load(Ordering::Relaxed)
-        || list.has_fills_writes.load(Ordering::Relaxed)
-        || list.has_card_declared.load(Ordering::Relaxed)
-        || list.has_card_closed.load(Ordering::Relaxed)
-        || list.has_raw_backs.load(Ordering::Relaxed)
-        || list.has_queue_job.load(Ordering::Relaxed)
-        || list.has_budget.load(Ordering::Relaxed)
-        || list.has_writes.load(Ordering::Relaxed)
-    {
-        flags |= GFX_STEP_BUF_WRITE;
-    }
-    flags
-}
-
-#[inline]
-fn host_list_gfx_step_writes(list: &HostList) -> crate::rt::buildq::SliceWriteRanges {
-    let mut sw = crate::rt::buildq::SliceWriteRanges::new();
-    // Fail closed for untracked shader/UAV/queue-job/readback writes whose exact
-    // buffer VA ranges are not enumerated below.
-    if list.has_prior_gpu_write.load(Ordering::Relaxed)
-        || list.has_gpu_write.load(Ordering::Relaxed)
-        || list.has_fills_writes.load(Ordering::Relaxed)
-        || list.has_raw_backs.load(Ordering::Relaxed)
-        || list.has_queue_job.load(Ordering::Relaxed)
-        || list.has_budget.load(Ordering::Relaxed)
-    {
-        sw.mark_unknown();
-        return sw;
-    }
-    let has_copies = list.has_copies.load(Ordering::Relaxed);
-    let has_writes = list.has_writes.load(Ordering::Relaxed);
-    let has_held = list.has_held_ranges.load(Ordering::Relaxed);
-    if has_copies || has_writes || has_held {
-        let d = list.deferred_ro();
-        if has_writes {
-            for &(addr, _, bytes) in d.writes.iter() {
-                sw.add_write_len(addr as u64, bytes as u64);
-            }
-        }
-        if has_copies {
-            for step in &d.copies {
-                match step {
-                    Step::Copy(dst, _, len, _) => sw.add_write_len(*dst as u64, *len as u64),
-                    Step::Refresh(_, addr, len, _)
-                    | Step::Exact(_, addr, len, _)
-                    | Step::GpuWrite(_, addr, len) => sw.add_write_len(*addr as u64, *len as u64),
-                    Step::Run(_) | Step::Host(_) => sw.mark_unknown(),
-                    Step::Fill(..) | Step::HostRead(..) => {}
-                }
-            }
-        }
-        if has_held {
-            for ranges in d.held_writes.values() {
-                for &(a, b) in ranges {
-                    sw.add_write(a as u64, b as u64);
-                }
-            }
-        }
-    }
-    if list.has_card_declared.load(Ordering::Relaxed) {
-        for &(_, address, len) in list.cold_lock().card_declared.iter() {
-            sw.add_write_len(address as u64, len as u64);
-        }
-    }
-    if list.has_card_closed.load(Ordering::Relaxed) {
-        for &(_, address, len, _) in list.cold_lock().card_closed.iter() {
-            sw.add_write_len(address as u64, len as u64);
-        }
-    }
-    sw
-}
-
-#[inline]
-fn prelude_work_gfx_step_flags(work: &[PreludeWork<CardFill>]) -> u8 {
-    use crate::rt::buildq::{GFX_STEP_BUF_WRITE, GFX_STEP_CLEAN};
-    for item in work {
-        if matches!(item, PreludeWork::Fills(_) | PreludeWork::MdeiGather(_)) {
-            return GFX_STEP_BUF_WRITE;
-        }
-    }
-    GFX_STEP_CLEAN
-}
-
-#[inline]
-fn prelude_work_gfx_step_writes(work: &[PreludeWork<CardFill>]) -> crate::rt::buildq::SliceWriteRanges {
-    let mut sw = crate::rt::buildq::SliceWriteRanges::new();
-    for item in work {
-        if matches!(item, PreludeWork::Fills(_) | PreludeWork::MdeiGather(_)) {
-            sw.mark_unknown();
-            break;
-        }
-    }
-    sw
-}
-
 #[inline]
 fn send_group_rt_step(
     start: usize,
@@ -44567,39 +44203,11 @@ fn merge_prelude_work<T>(dst: &mut Vec<PreludeWork<T>>, mut src: Vec<PreludeWork
 /// intervening fence mark `ends`, RT boundary `rt_at`, or `QueueJob` cut at
 /// `next_slot`) into a single prelude command list and remaps slot indices in
 /// one `O(N)` pass. Returns the number of eliminated native prelude lists.
-fn coalesce_adjacent_preludes<T, L, R, J>(
-    pending: &mut Vec<(usize, Vec<PreludeWork<T>>)>,
-    on_recycle: impl FnMut(Vec<PreludeWork<T>>),
-    lists: &mut Vec<Option<L>>,
-    ends: &mut [usize],
-    rt_at: &mut [(usize, R)],
-    jobs: &mut [(usize, J)],
-    firsts: Option<&mut [usize]>,
-) -> usize {
-    coalesce_adjacent_preludes_with_flags_and_writes(pending, on_recycle, lists, None, None, ends, rt_at, jobs, firsts)
-}
-
-#[allow(dead_code)]
-fn coalesce_adjacent_preludes_with_flags<T, L, R, J>(
-    pending: &mut Vec<(usize, Vec<PreludeWork<T>>)>,
-    on_recycle: impl FnMut(Vec<PreludeWork<T>>),
-    lists: &mut Vec<Option<L>>,
-    flags: Option<&mut Vec<u8>>,
-    ends: &mut [usize],
-    rt_at: &mut [(usize, R)],
-    jobs: &mut [(usize, J)],
-    firsts: Option<&mut [usize]>,
-) -> usize {
-    coalesce_adjacent_preludes_with_flags_and_writes(pending, on_recycle, lists, flags, None, ends, rt_at, jobs, firsts)
-}
-
 #[allow(clippy::too_many_arguments)]
-fn coalesce_adjacent_preludes_with_flags_and_writes<T, L, R, J>(
+fn coalesce_adjacent_preludes<T, L, R, J>(
     pending: &mut Vec<(usize, Vec<PreludeWork<T>>)>,
     mut on_recycle: impl FnMut(Vec<PreludeWork<T>>),
     lists: &mut Vec<Option<L>>,
-    mut flags: Option<&mut Vec<u8>>,
-    mut writes: Option<&mut Vec<crate::rt::buildq::SliceWriteRanges>>,
     ends: &mut [usize],
     rt_at: &mut [(usize, R)],
     jobs: &mut [(usize, J)],
@@ -44620,21 +44228,6 @@ fn coalesce_adjacent_preludes_with_flags_and_writes<T, L, R, J>(
             && !rt_at.iter().any(|&(p, _)| p == next_slot)
             && !jobs.iter().any(|&(p, _)| p == next_slot);
         if can_merge {
-            let dst_slot = pending[write_p].0;
-            if let Some(flags) = flags.as_deref_mut() {
-                if let Some(&src_f) = flags.get(next_slot)
-                    && let Some(dst_f) = flags.get_mut(dst_slot)
-                {
-                    *dst_f |= src_f;
-                }
-            }
-            if let Some(writes) = writes.as_deref_mut()
-                && next_slot < writes.len()
-                && dst_slot < writes.len()
-            {
-                let src_w = writes[next_slot].clone();
-                writes[dst_slot].merge_from(&src_w);
-            }
             let next_work = std::mem::take(&mut pending[read_p].1);
             let recycled = merge_prelude_work(&mut pending[write_p].1, next_work);
             on_recycle(recycled);
@@ -44662,33 +44255,11 @@ fn coalesce_adjacent_preludes_with_flags_and_writes<T, L, R, J>(
         } else {
             if out_i != in_i {
                 lists.swap(out_i, in_i);
-                if let Some(flags) = flags.as_deref_mut()
-                    && in_i < flags.len()
-                    && out_i < flags.len()
-                {
-                    flags.swap(out_i, in_i);
-                }
-                if let Some(writes) = writes.as_deref_mut()
-                    && in_i < writes.len()
-                    && out_i < writes.len()
-                {
-                    writes.swap(out_i, in_i);
-                }
             }
             out_i += 1;
         }
     }
     lists.truncate(out_i);
-    if let Some(flags) = flags.as_deref_mut()
-        && out_i < flags.len()
-    {
-        flags.truncate(out_i);
-    }
-    if let Some(writes) = writes.as_deref_mut()
-        && out_i < writes.len()
-    {
-        writes.truncate(out_i);
-    }
 
     let shift_boundary = |pos: usize| -> usize { pos - removed.partition_point(|&r| r < pos) };
     for (slot, _) in pending.iter_mut() {
@@ -47068,6 +46639,21 @@ mod pending_write_tests {
         assert!(def.mdei_words.is_empty());
         assert!(def.mdei_raw_jobs.is_empty());
         assert!(def.mdei_batches.is_none());
+    }
+
+    #[test]
+    fn infoqueue_id_926_filter_requires_share_buffers_and_respects_keep_env() {
+        assert!(!should_filter_infoqueue_id_926(false, None));
+        assert!(!should_filter_infoqueue_id_926(false, Some("0")));
+        assert!(!should_filter_infoqueue_id_926(false, Some("1")));
+        assert!(should_filter_infoqueue_id_926(true, None));
+        assert!(should_filter_infoqueue_id_926(true, Some("")));
+        assert!(should_filter_infoqueue_id_926(true, Some("0")));
+        assert!(should_filter_infoqueue_id_926(true, Some("false")));
+        assert!(!should_filter_infoqueue_id_926(true, Some("1")));
+        assert!(!should_filter_infoqueue_id_926(true, Some(" ON ")));
+        assert!(!should_filter_infoqueue_id_926(true, Some("true")));
+        assert!(!should_filter_infoqueue_id_926(true, Some("YES")));
     }
 
     #[test]
