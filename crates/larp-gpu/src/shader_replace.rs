@@ -601,6 +601,54 @@ const AMD_EXCLUDED: &[&str] = &[
     "f607780aa8e502d0",
 ];
 
+/// `V7-D1`: opt-in pilot cohort (`LARP_BVH_LIFT_PILOT=1|on|true`, default OFF `0`) that
+/// defers verified non-`positions` / non-`heap_structures` root RT compute replacements to
+/// the IR-native `bvh_lift` / `sites::table` translator path for Stage 0 + `visual-guard ab`
+/// + `shader_ab` parity verification.
+const BVH_LIFT_PILOT_HASHES: &[&str] = &[
+    // Unlisted root RT compute replacements (no `positions`, no `heap_structures`).
+    "0f9382de73901605",
+    "43ce3255529b200a",
+    "47c46db387f30d7e",
+    // Dual-covered `sites::table` / `AMD_EXCLUDED` RT compute replacements (no `positions`, no `heap_structures`).
+    "0873f80dd84a3c5c",
+    "32ed072b9f845048",
+    "3592426e3e9142d8",
+    "36f04a4ed0ad1d9b",
+    "f22a76fcb967ee59",
+    "f607780aa8e502d0",
+];
+
+fn bvh_lift_pilot_enabled_for(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn bvh_lift_pilot_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = bvh_lift_pilot_enabled_for(std::env::var("LARP_BVH_LIFT_PILOT").ok().as_deref());
+        if on {
+            tracing::info!(
+                count = BVH_LIFT_PILOT_HASHES.len(),
+                hashes = ?BVH_LIFT_PILOT_HASHES,
+                "LARP_BVH_LIFT_PILOT=1: deferring {} pilot RT hashes to IR-native bvh_lift",
+                BVH_LIFT_PILOT_HASHES.len()
+            );
+        }
+        on
+    })
+}
+
+fn skip_bvh_lift_pilot_for(hash: &str, stage: &str, pilot_on: bool) -> bool {
+    pilot_on
+        && stage == "compute"
+        && BVH_LIFT_PILOT_HASHES.iter().any(|h| h.eq_ignore_ascii_case(hash))
+}
+
+fn skip_bvh_lift_pilot(hash: &str, stage: &str) -> bool {
+    skip_bvh_lift_pilot_for(hash, stage, bvh_lift_pilot_enabled())
+}
+
 fn amd_excluded_for(hash: &str, stage: &str, amd: bool, asked: Option<&str>) -> bool {
     if !amd || stage != "compute" {
         return false;
@@ -855,6 +903,7 @@ pub(crate) fn binds_space0_sampler(hash: &str, stage: &str) -> bool {
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
+        || skip_bvh_lift_pilot(hash, stage)
         || skip_quad_fallback(hash, stage)
         || amd_excluded_unless_rt_off_miss(hash, stage)
     {
@@ -994,6 +1043,7 @@ pub(crate) fn entry_identity(hash: &str, stage: &str) -> [u8; 32] {
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
+        || skip_bvh_lift_pilot(hash, stage)
         || skip_quad_fallback(hash, stage)
         || amd_excluded_unless_rt_off_miss(hash, stage)
     {
@@ -2815,6 +2865,7 @@ pub(crate) fn has_file(hash: &str, stage: &str) -> bool {
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
+        || skip_bvh_lift_pilot(hash, stage)
         || skip_quad_fallback(hash, stage)
         || amd_excluded_unless_rt_off_miss(hash, stage)
     {
@@ -2883,6 +2934,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
         || skip_audited_w10b1(hash, stage)
+        || skip_bvh_lift_pilot(hash, stage)
         || skip_quad_fallback(hash, stage)
     {
         return None;
@@ -3154,6 +3206,7 @@ pub fn ser_raygen(hash: &str, host: &HostShader) -> Option<SerRayGen> {
         || FOLDER.get().and_then(|f| f.as_ref().ok()).is_none()
         || skipped_by_filter(hash)
         || skip_audited_w10b1(hash, "compute")
+        || skip_bvh_lift_pilot(hash, "compute")
         || amd_excluded(hash, "compute")
     {
         return None;
@@ -5205,5 +5258,43 @@ mod tests {
             }
         }
         assert!(checked >= 3, "expected source AMD underwater .compute.interface sidecars");
+    }
+
+    #[test]
+    fn bvh_lift_pilot_off_by_default_and_releases_verified_cohort() {
+        assert!(!bvh_lift_pilot_enabled_for(None));
+        assert!(!bvh_lift_pilot_enabled_for(Some("")));
+        assert!(!bvh_lift_pilot_enabled_for(Some("0")));
+        assert!(!bvh_lift_pilot_enabled_for(Some("off")));
+        assert!(!bvh_lift_pilot_enabled_for(Some("false")));
+        assert!(!bvh_lift_pilot_enabled_for(Some("no")));
+        assert!(bvh_lift_pilot_enabled_for(Some("1")));
+        assert!(bvh_lift_pilot_enabled_for(Some("ON")));
+        assert!(bvh_lift_pilot_enabled_for(Some("true")));
+        assert!(bvh_lift_pilot_enabled_for(Some("yes")));
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        for &h in BVH_LIFT_PILOT_HASHES {
+            assert!(!skip_bvh_lift_pilot_for(h, "compute", false), "{h} must stay replaced when OFF");
+            assert!(skip_bvh_lift_pilot_for(h, "compute", true), "{h} must defer when ON");
+            assert!(
+                skip_bvh_lift_pilot_for(&h.to_ascii_uppercase(), "compute", true),
+                "{h} uppercase"
+            );
+            assert!(!skip_bvh_lift_pilot_for(h, "pixel", true), "{h} pixel must stay untouched");
+
+            let views_path = root.join("shaders").join("replace").join(format!("{h}.compute.views"));
+            let txt = std::fs::read_to_string(&views_path)
+                .unwrap_or_else(|e| panic!("missing {}: {e}", views_path.display()));
+            for line in txt.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                assert!(
+                    !line.contains("positions") && !line.contains("heap"),
+                    "pilot hash {h} .views must not require positions/heap: {line}"
+                );
+            }
+        }
+        // Positions-reading and non-RT hashes must never be deferred by the pilot cohort.
+        assert!(!skip_bvh_lift_pilot_for("08e50a381bf0a55d", "compute", true));
+        assert!(!skip_bvh_lift_pilot_for("a1bf269d5b19f025", "compute", true));
     }
 }

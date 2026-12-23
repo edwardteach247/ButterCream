@@ -1671,7 +1671,7 @@ fn discover_mask_ssa(
     defs: &DefMap,
     region: &Region,
     body: Option<&BodyRange>,
-) -> Option<SsaU32> {
+) -> Option<(SsaU32, bool)> {
     let in_body = |b: usize, i: usize| body.is_some_and(|r| r.contains(b, i));
     let mut inst48_vals: HashSet<Value> = HashSet::new();
     for &b in &cfg.rpo {
@@ -1692,22 +1692,23 @@ fn discover_mask_ssa(
     }
 
     let mut top_byte_vals: HashSet<Value> = HashSet::new();
-    let mut found: Option<SsaU32> = None;
-    let mut record = |m: SsaU32| -> bool {
+    let mut found: Option<(SsaU32, bool)> = None;
+    let mut record = |m: SsaU32, shifted_24: bool| -> bool {
         if let SsaU32::Const(c) = m
             && (c == 0 || c > 0xFF)
         {
             return false;
         }
+        let norm_shift = matches!(m, SsaU32::Reg(_)) && shifted_24;
         match found {
             None => {
-                found = Some(m);
+                found = Some((m, norm_shift));
                 true
             }
-            Some(prev) => prev == m,
+            Some((prev, prev_shift)) => prev == m && prev_shift == norm_shift,
         }
     };
-    let resolve_mask_op = |inst: &Inst, op: &Operand, shifted_24: bool| -> Option<SsaU32> {
+    let resolve_mask_op = |inst: &Inst, op: &Operand, shifted_24: bool| -> Option<(SsaU32, bool)> {
         if let Some(k) = sites::constant(op).or_else(|| {
             let r = sites::regs_of(op).into_iter().next()?;
             resolve_const_u32(p, defs, inst.read(r)?, 8)
@@ -1716,15 +1717,15 @@ fn discover_mask_ssa(
                 if k & 0x00FF_FFFF != 0 || k >> 24 == 0 {
                     return None;
                 }
-                return Some(SsaU32::Const(k >> 24));
+                return Some((SsaU32::Const(k >> 24), false));
             }
-            return Some(SsaU32::Const(k));
+            return Some((SsaU32::Const(k), false));
         }
         let r = sites::regs_of(op).into_iter().next()?;
         if reg_written_in_walk(p, &region.w, body, r) {
             return None;
         }
-        Some(SsaU32::Reg(r))
+        Some((SsaU32::Reg(r), shifted_24))
     };
 
     for &b in &cfg.rpo {
@@ -1761,8 +1762,8 @@ fn discover_mask_ssa(
                     } else {
                         continue;
                     };
-                    let m = resolve_mask_op(inst, k_op, shifted_24)?;
-                    if !record(m) {
+                    let (m, s24) = resolve_mask_op(inst, k_op, shifted_24)?;
+                    if !record(m, s24) {
                         return None;
                     }
                 }
@@ -1781,7 +1782,7 @@ fn discover_mask_ssa(
                         if off == 24 && width == 8 {
                             top_byte_vals.extend(inst.writes.iter().map(|w| w.1));
                         } else if off >= 24 && off < 32 && width == 1 {
-                            if !record(SsaU32::Const(1u32 << (off - 24))) {
+                            if !record(SsaU32::Const(1u32 << (off - 24)), false) {
                                 return None;
                             }
                         }
@@ -1792,7 +1793,7 @@ fn discover_mask_ssa(
                         || (reads_from(&v.src[1], &top_byte_vals)
                             && sites::constant(&v.src[0]) == Some(0))
                     {
-                        if !record(SsaU32::Const(0xFF)) {
+                        if !record(SsaU32::Const(0xFF), false) {
                             return None;
                         }
                     }
@@ -1803,7 +1804,7 @@ fn discover_mask_ssa(
                         || (reads_from(&v.src[1], &inst48_vals)
                             && sites::constant(&v.src[0]) == Some(0x0100_0000))
                     {
-                        if !record(SsaU32::Const(0xFF)) {
+                        if !record(SsaU32::Const(0xFF), false) {
                             return None;
                         }
                     }
@@ -3241,7 +3242,8 @@ fn lift_one_test(
         &tv,
         body.as_ref().map(|b| &b.range),
     )?;
-    let mask_ssa = discover_mask_ssa(p, cfg, defs, &region, body.as_ref().map(|b| &b.range))?;
+    let (mask_ssa, mask_shifted_24) =
+        discover_mask_ssa(p, cfg, defs, &region, body.as_ref().map(|b| &b.range))?;
     let (outputs, loads, hit_reg) =
         classify_outputs_and_loads(p, cfg, defs, &region, ray, &tv, body.as_ref())?;
     let (flags_ssa, flags_static) =
@@ -3268,6 +3270,7 @@ fn lift_one_test(
         flags: flags_ssa,
         flags_static,
         mask: mask_ssa,
+        mask_shifted_24,
         tmin,
     };
     let site = Site {
@@ -3456,7 +3459,7 @@ mod tests {
         w.push(v_mov_b32(7, 128));
         // v24 = runtime mask loaded from table/constant buffer outside W (never a folded constant).
         if dynamic_mask {
-            w.extend(s_load_dword_off(14, 8, 64));
+            w.extend(s_load_dword_off(14, 4, 64));
             w.push(v_mov_b32(24, 14));
         }
         // Save EXEC before entering the walk (matching real RDNA2 compiled inline RT loops).
@@ -3827,8 +3830,8 @@ mod tests {
         });
 
         // 2. Dynamic non-constant instance mask -> lifted as first-class SSA Reg in
-        //    `discover_lifted_sites`, omitted from static `discover_sites`, and fail-closed
-        //    in `sites::plan` (never silently emitting a bogus constant mask to `rayquery.rs`).
+        //    `discover_lifted_sites`, omitted from static `discover_sites`, and lowered
+        //    end-to-end through `sites::plan` -> `rayquery.rs` -> valid `dx.op.rayQuery_TraceRayInline` DXIL.
         let before = lift_stats();
         let (native_dyn, p_dyn) = build_synthetic_bvh64(false, true, 0.0_f32.to_bits(), false, false);
         let st_dyn = structure::structure(&p_dyn).expect("structure");
@@ -3838,14 +3841,10 @@ mod tests {
         let lifted_dyn = discover_lifted_sites(&p_dyn, &st_dyn, &res_dyn);
         assert_eq!(lifted_dyn.len(), 1);
         assert_eq!(lifted_dyn[0].ssa.mask, SsaU32::Reg(Reg::V(24)));
+        assert!(lifted_dyn[0].ssa.mask_shifted_24);
         assert!(lift_stats().dynamic_ssa_lifted > before.dynamic_ssa_lifted);
         assert!(discover_sites(&p_dyn, &st_dyn, &res_dyn).is_empty());
-        with_lift_mode(LiftMode::Auto, || {
-            assert!(matches!(
-                sites::plan(0xDEAD_BEEF_CAFE_0005u64, &native_dyn, &p_dyn),
-                Some(Err(_))
-            ));
-        });
+        lower_and_validate(0xDEAD_BEEF_CAFE_0005u64, &native_dyn, &p_dyn);
 
         // 2b. Dynamic non-constant cull multiplier (runtime SSA `flags`): lifted as `SsaU32::Reg`
         //     while preserving proven static `FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH`.
@@ -3918,12 +3917,7 @@ mod tests {
             FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH
         );
         assert!(lift_stats().dynamic_ssa_lifted > before_f.dynamic_ssa_lifted);
-        with_lift_mode(LiftMode::Auto, || {
-            assert!(matches!(
-                sites::plan(0xDEAD_BEEF_CAFE_0006u64, &fnative, &fp),
-                Some(Err(_))
-            ));
-        });
+        lower_and_validate(0xDEAD_BEEF_CAFE_0006u64, &fnative, &fp);
 
         // 3. LARP_AUTO_BVH_LIFT=0 disables auto-discovery on unmapped hashes.
         let (native_ok, p_ok) = build_synthetic_bvh64(false, false, 0.0_f32.to_bits(), false, false);

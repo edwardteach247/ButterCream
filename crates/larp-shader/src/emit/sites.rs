@@ -425,9 +425,11 @@ pub(crate) struct DynamicSsa {
     pub flags: SsaU32,
     /// Static flag bits guaranteed unconditionally (e.g., `FORCE_OPAQUE` / `ACCEPT_FIRST_HIT_AND_END_SEARCH`)
     /// even when additional bits (such as culling) are computed dynamically at runtime.
-    #[allow(dead_code)]
     pub flags_static: u32,
     pub mask: SsaU32,
+    /// When `mask` is [`SsaU32::Reg`], `true` if the register holds the mask in bits `24..31`
+    /// (ANDed directly against raw instance header `+48`), or `false` if already in bits `0..7`.
+    pub mask_shifted_24: bool,
     pub tmin: Tmin,
 }
 
@@ -448,6 +450,8 @@ struct DynamicKey {
     view: usize,
     flags: u32,
     mask: u32,
+    ssa_flags: Option<Reg>,
+    ssa_mask: Option<(Reg, bool)>,
     tmin_bits: u64,
     roots: Vec<usize>,
     outputs: Vec<(u8, u8)>,
@@ -502,6 +506,14 @@ fn register_dynamic(hash: u64, site: &Site, view_slot: u32, ssa: Option<DynamicS
         view: site.view,
         flags: site.flags,
         mask: site.mask,
+        ssa_flags: ssa.and_then(|d| match d.flags {
+            SsaU32::Reg(r) => Some(r),
+            SsaU32::Const(_) => None,
+        }),
+        ssa_mask: ssa.and_then(|d| match d.mask {
+            SsaU32::Reg(r) => Some((r, d.mask_shifted_24)),
+            SsaU32::Const(_) => None,
+        }),
         tmin_bits: match site.tmin {
             Tmin::Const(f) => u64::from(f.to_bits()),
             Tmin::Reg { reg, test } => (1u64 << 63) | ((test as u64) << 8) | u64::from(reg),
@@ -537,7 +549,6 @@ pub(crate) fn site(n: u32) -> Option<&'static Site> {
 }
 
 /// Dynamic SSA `flags`/`mask`/`tmin` metadata recorded for a lifted site ordinal.
-#[allow(dead_code)]
 pub(crate) fn dynamic_ssa(n: u32) -> Option<DynamicSsa> {
     if !is_dynamic(n) {
         return None;
@@ -819,10 +830,21 @@ impl Synthetic {
     pub(crate) fn operand_reads(self, lanes: u8) -> Vec<Reg> {
         let Some(site) = site(self.site) else { return Vec::new() };
         let exec = (0..lanes).map(|i| Reg::S(EXEC + i));
+        let dyn_regs = dynamic_ssa(self.site).into_iter().flat_map(|d| {
+            let f = match d.flags {
+                SsaU32::Reg(r) => Some(r),
+                SsaU32::Const(_) => None,
+            };
+            let m = match d.mask {
+                SsaU32::Reg(r) => Some(r),
+                SsaU32::Const(_) => None,
+            };
+            [f, m].into_iter().flatten()
+        });
         match self.kind {
-            Kind::Query => dedup(site.inputs().into_iter().chain(exec).collect()),
+            Kind::Query => dedup(site.inputs().into_iter().chain(dyn_regs).chain(exec).collect()),
             Kind::Init => Vec::new(),
-            Kind::Trace => dedup(site.ray_inputs().into_iter().chain(exec).collect()),
+            Kind::Trace => dedup(site.ray_inputs().into_iter().chain(dyn_regs).chain(exec).collect()),
             Kind::Proceed | Kind::Candidate => exec.collect(),
             Kind::Commit => {
                 let decision = site.body.as_ref().map(|b| Reg::V(b.decision));
@@ -943,16 +965,6 @@ pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Opt
     if lifted.is_empty() {
         return None;
     }
-    // Fail closed if any discovered site carries truly runtime SSA flags or mask operands:
-    // `rayquery.rs` currently encodes `site.flags` / `site.mask` as static `i32` constants.
-    // Runtime `Tmin::Reg` IS supported natively by `rayquery.rs` and proceeds through `check_all`.
-    if lifted.iter().any(|l| {
-        matches!(l.ssa.flags, SsaU32::Reg(_)) || matches!(l.ssa.mask, SsaU32::Reg(_))
-    }) {
-        return Some(Err(
-            "auto-bvh-lift: runtime SSA flags/mask discovered (pending rayquery.rs dynamic operand lowering)".into(),
-        ));
-    }
     let discovered: Vec<Site> = lifted.iter().map(|l| l.site.clone()).collect();
     let verified = match check_all(&discovered, None, native, p) {
         Ok(plan) => plan,
@@ -960,10 +972,28 @@ pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Opt
     };
     let views = program_views(&discovered);
     let mut plan = verified;
+    let mut wave64_n = 0usize;
+    let mut multiblock_n = 0usize;
+    let mut paired_n = 0usize;
+    let mut dynamic_ssa_n = 0usize;
     for (idx, planned) in plan.sites.iter_mut().enumerate() {
         let slot = views.iter().position(|&v| v == planned.site.view).unwrap_or(0) as u32;
-        planned.ordinal = register_dynamic(hash, &planned.site, slot, Some(lifted[idx].ssa));
+        let ls = &lifted[idx];
+        wave64_n += usize::from(ls.wave64);
+        multiblock_n += usize::from(ls.multiblock_body);
+        paired_n += usize::from(ls.paired);
+        dynamic_ssa_n += usize::from(
+            matches!(ls.ssa.flags, SsaU32::Reg(_)) || matches!(ls.ssa.mask, SsaU32::Reg(_)),
+        );
+        planned.ordinal = register_dynamic(hash, &planned.site, slot, Some(ls.ssa));
     }
+    note(
+        hash,
+        &format!(
+            "auto-bvh-lift verified {} site(s) (wave64={wave64_n}, multiblock={multiblock_n}, paired={paired_n}, dynamic_ssa={dynamic_ssa_n})",
+            plan.sites.len()
+        ),
+    );
     Some(Ok(plan))
 }
 
