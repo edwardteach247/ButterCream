@@ -365,8 +365,152 @@ const UNBUFFERED_MIN_BYTES: usize = 64 * 1024;
 /// both 512e and 4Kn NVMe drives; <= 64 KiB divides `ioring`'s 512 KiB chunks).
 const UNBUFFERED_MIN_SECTOR: usize = 4096;
 const UNBUFFERED_MAX_SECTOR: usize = 64 * 1024;
-/// Maximum retained byte capacity of the per-thread unbuffered alignment scratch buffer.
+/// Maximum retained byte capacity of the per-thread unbuffered alignment scratch buffer
+/// on tight/16 GiB hosts (or when `LARP_DSTORAGE_PAR_LARGE=0`).
 const UNBUFFERED_SCRATCH_CAP: usize = 4 << 20;
+/// Maximum retained byte capacity on ample-RAM hosts (`>= 24 GiB`, `>= 4 GiB` headroom)
+/// so `4..16 MiB` compressed chunks (`0xcc0000` / `0x7b0000` / `0x1010000`) reuse one
+/// warm `AlignedBuf` instead of allocating/zeroing/freeing per read.
+const LARGE_UNBUFFERED_SCRATCH_CAP: usize = 16 << 20;
+/// Destination threshold (`4 MiB`) identifying large `ZLIB` streaming chunks (`0xcc0000`).
+const LARGE_ZLIB_DST_BYTES: usize = 4 << 20;
+/// Minimum compressed source size for single-job zero-copy `AlignedBuf` streaming.
+const LARGE_ZLIB_DIRECT_MIN_SRC: usize = 1 << 20;
+/// Per-worker total retained `BatchScratch` caps (prevents `16 * 16 MiB` blowup).
+const BATCH_SCRATCH_MAX_BYTES_AMPLE: usize = 24 << 20;
+const BATCH_SCRATCH_MAX_BYTES_TIGHT: usize = 8 << 20;
+/// Maximum cumulative `ZLIB`-only decoded output bytes popped into one worker batch
+/// so one `0xcc0000` (12.75 MiB) inflate never hoards peer huge chunks or traps trailing reads.
+const WORK_BATCH_MAX_ZLIB_DST_BYTES: u64 = 4 << 20;
+/// Under `LARP_UNIFIED_WORK_POOL=1`, allow batching up to `4 MiB` of BCPack output so
+/// multiple `>= 1 MiB` BC6H/BC7 jobs fan out concurrently via `global_pool::submit_bg`.
+const WORK_BATCH_MAX_BCPACK_DST_UNIFIED: u64 = 4 << 20;
+const STAGE0_LOG_INTERVAL_MS: u64 = 10_000;
+const LARGE_ZLIB_SLOW_DIAG_LIMIT: u64 = 6;
+
+static LARGE_UNBUF_CAP: AtomicUsize = AtomicUsize::new(UNBUFFERED_SCRATCH_CAP);
+static PAR_BCPACK_POOL_BATCHES: AtomicU64 = AtomicU64::new(0);
+static PAR_BCPACK_POOL_JOBS: AtomicU64 = AtomicU64::new(0);
+static PAR_BCPACK_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_REQS: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_DIRECT_HITS: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_READ_US_TOTAL: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_DECODE_US_TOTAL: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_MAX_US: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_SLOW_LOGS: AtomicU64 = AtomicU64::new(0);
+static LARGE_SCRATCH_HITS: AtomicU64 = AtomicU64::new(0);
+static LARGE_SCRATCH_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static STAGE0_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_DSTORAGE_PAR_LARGE` (default ON; `=0|off|false|no` burn-in kill-switch):
+/// enables large-chunk `ZLIB` batch-splitting (`4 MiB` cap), zero-copy single-job
+/// `AlignedBuf` reads, ample-RAM (`>= 24 GiB`) `16 MiB` large-scratch retention,
+/// `UnifiedWorkPool` `4 MiB` BCPack batch fan-out, and default `bcpack::Pool::run`
+/// batch fan-out (with zero extra OS threads).
+fn par_large_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = default_on_flag(std::env::var("LARP_DSTORAGE_PAR_LARGE").ok().as_deref());
+        let init_cap = scratch_retain_cap_for_host(
+            total_ram_gib(),
+            larp_gpu::commit_pressure::last_headroom_bytes().map(|b| b >> 30),
+            commit_scale_enabled(),
+            on,
+        );
+        LARGE_UNBUF_CAP.store(init_cap, Ordering::Relaxed);
+        tracing::info!(
+            on,
+            unbuf_retain_cap_mib = init_cap >> 20,
+            zlib_batch_cap_mib = WORK_BATCH_MAX_ZLIB_DST_BYTES >> 20,
+            bcpack_unified_cap_mib = WORK_BATCH_MAX_BCPACK_DST_UNIFIED >> 20,
+            "dstorage: large-chunk zero-copy/batch-split & parallel BCPack fan-out (LARP_DSTORAGE_PAR_LARGE=0: legacy)"
+        );
+        on
+    })
+}
+
+/// Computes the per-buffer aligned/retained scratch ceiling for this host.
+/// Strictly keeps `4 MiB` on `<= 16 GiB` RAM, unknown RAM, tight commit headroom
+/// (`< 4 GiB`), or when `LARP_DSTORAGE_PAR_LARGE=0`.
+fn scratch_retain_cap_for_host(
+    ram_gib: Option<u64>,
+    headroom_gib: Option<u64>,
+    scale_on: bool,
+    par_large: bool,
+) -> usize {
+    if !par_large {
+        return UNBUFFERED_SCRATCH_CAP;
+    }
+    if scale_on {
+        let tight_ram = !matches!(ram_gib, Some(24..));
+        let tight_headroom = headroom_gib.is_some_and(|h| h < 4);
+        if tight_ram || tight_headroom {
+            return UNBUFFERED_SCRATCH_CAP;
+        }
+    }
+    LARGE_UNBUFFERED_SCRATCH_CAP
+}
+
+#[inline]
+fn batch_scratch_total_cap(retain_cap: usize) -> usize {
+    if retain_cap > UNBUFFERED_SCRATCH_CAP {
+        BATCH_SCRATCH_MAX_BYTES_AMPLE
+    } else {
+        BATCH_SCRATCH_MAX_BYTES_TIGHT
+    }
+}
+
+fn update_large_unbuf_cap(ram_gib: Option<u64>, headroom_gib: Option<u64>, scale_on: bool) {
+    let cap = scratch_retain_cap_for_host(ram_gib, headroom_gib, scale_on, par_large_enabled());
+    LARGE_UNBUF_CAP.store(cap, Ordering::Relaxed);
+}
+
+#[inline]
+fn current_unbuf_retain_cap() -> usize {
+    if !par_large_enabled() {
+        UNBUFFERED_SCRATCH_CAP
+    } else {
+        LARGE_UNBUF_CAP.load(Ordering::Relaxed)
+    }
+}
+
+fn maybe_log_stage0_stats() {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let prev = STAGE0_LAST_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < STAGE0_LOG_INTERVAL_MS {
+        return;
+    }
+    if STAGE0_LAST_MS
+        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let large_reqs = LARGE_ZLIB_REQS.load(Ordering::Relaxed);
+    let pool_batches = PAR_BCPACK_POOL_BATCHES.load(Ordering::Relaxed);
+    let unified_batches = BCPACK_PARALLEL_BATCHES.load(Ordering::Relaxed);
+    if large_reqs == 0 && pool_batches == 0 && unified_batches == 0 {
+        return;
+    }
+    tracing::info!(
+        par_large = par_large_enabled(),
+        unbuf_cap_mib = current_unbuf_retain_cap() >> 20,
+        large_zlib_reqs = large_reqs,
+        large_zlib_direct_hits = LARGE_ZLIB_DIRECT_HITS.load(Ordering::Relaxed),
+        large_zlib_read_ms_total = LARGE_ZLIB_READ_US_TOTAL.load(Ordering::Relaxed) / 1000,
+        large_zlib_decode_ms_total = LARGE_ZLIB_DECODE_US_TOTAL.load(Ordering::Relaxed) / 1000,
+        large_zlib_max_ms = LARGE_ZLIB_MAX_US.load(Ordering::Relaxed) / 1000,
+        large_scratch_hits = LARGE_SCRATCH_HITS.load(Ordering::Relaxed),
+        large_scratch_allocs = LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed),
+        bcpack_unified_batches = unified_batches,
+        bcpack_unified_jobs = BCPACK_UNIFIED_JOBS.load(Ordering::Relaxed),
+        bcpack_pool_batches = pool_batches,
+        bcpack_pool_jobs = PAR_BCPACK_POOL_JOBS.load(Ordering::Relaxed),
+        bcpack_par_fallbacks = PAR_BCPACK_FALLBACKS.load(Ordering::Relaxed),
+        "dstorage: par_large stage0 counters"
+    );
+}
 /// Maximum payload size eligible for a one-shot unbuffered-to-buffered fallback retry (`V6-A9`).
 const UNBUFFERED_RETRY_MAX_BYTES: usize = 4 << 20;
 /// Per-archive and process-wide idle reopened reader handle caps (`OPEN_LIMIT = 64`, `V6-C2`).
@@ -611,26 +755,38 @@ fn with_unbuf_scratch<R>(len: usize, align: usize, f: impl FnOnce(&mut [u8]) -> 
     if len == 0 {
         return Some(f(&mut []));
     }
-    if len > UNBUFFERED_SCRATCH_CAP {
+    let retain_cap = current_unbuf_retain_cap();
+    if len > retain_cap {
+        if len > UNBUFFERED_SCRATCH_CAP {
+            LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
         let mut fresh = AlignedBuf::new(len, align)?;
         return Some(f(fresh.as_mut_slice(len)));
     }
-    let want = len.checked_next_multiple_of(align.max(64 * 1024))?.min(UNBUFFERED_SCRATCH_CAP);
+    let want = len.checked_next_multiple_of(align.max(64 * 1024))?.min(retain_cap);
     let mut f = Some(f);
     if let Ok(Some(res)) = UNBUF_SCRATCH.try_with(|cell| {
         let mut guard = cell.try_borrow_mut().ok()?;
         if !guard.fits(len, align) {
             let grown = if guard.cap() > 0 {
-                want.max(guard.cap().saturating_mul(2)).min(UNBUFFERED_SCRATCH_CAP)
+                want.max(guard.cap().saturating_mul(2)).min(retain_cap)
             } else {
                 want
             };
             guard.clear_and_free();
+            if len > UNBUFFERED_SCRATCH_CAP {
+                LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
+            }
             *guard = AlignedBuf::new(grown, align)?;
+        } else if len > UNBUFFERED_SCRATCH_CAP {
+            LARGE_SCRATCH_HITS.fetch_add(1, Ordering::Relaxed);
         }
         Some(f.take().unwrap()(guard.as_mut_slice(len)))
     }) {
         return Some(res);
+    }
+    if len > UNBUFFERED_SCRATCH_CAP {
+        LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
     }
     let mut fresh = AlignedBuf::new(len, align)?;
     Some(f.take().unwrap()(fresh.as_mut_slice(len)))
@@ -1795,6 +1951,11 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
+        update_large_unbuf_cap(
+            total_ram_gib(),
+            larp_gpu::commit_pressure::last_headroom_bytes().map(|b| b >> 30),
+            commit_scale_enabled(),
+        );
         tracing::info!(
             workers = started,
             fast_workers,
@@ -2285,7 +2446,17 @@ impl BatchScratch {
 
     fn give_retained(&mut self, v: Vec<u8>, used_len: usize) {
         self.in_use_bytes = self.in_use_bytes.saturating_sub(used_len);
-        if self.bufs.len() < WORK_BATCH_BULK && v.capacity() <= (4 << 20) {
+        let retain_cap = current_unbuf_retain_cap();
+        let cap = v.capacity();
+        if self.bufs.len() >= WORK_BATCH_BULK || cap > retain_cap {
+            return;
+        }
+        if cap > UNBUFFERED_SCRATCH_CAP
+            && self.bufs.iter().any(|b| b.capacity() > UNBUFFERED_SCRATCH_CAP)
+        {
+            return;
+        }
+        if self.total_capacity().saturating_add(cap) <= batch_scratch_total_cap(retain_cap) {
             self.bufs.push(v);
         }
     }
@@ -2299,16 +2470,25 @@ impl BatchScratch {
             .min_by_key(|(_, b)| b.cap())
             .map(|(i, _)| i);
         let buf = match best {
-            Some(i) => self.aligned_bufs.swap_remove(i),
+            Some(i) => {
+                if len > UNBUFFERED_SCRATCH_CAP {
+                    LARGE_SCRATCH_HITS.fetch_add(1, Ordering::Relaxed);
+                }
+                self.aligned_bufs.swap_remove(i)
+            }
             None => {
-                // Quantize pooled aligned allocations to 64 KiB steps (within `UNBUFFERED_SCRATCH_CAP`)
+                let retain_cap = current_unbuf_retain_cap();
+                // Quantize pooled aligned allocations to 64 KiB steps (within `retain_cap`)
                 // so slightly varying sector-aligned reads reuse buffers instead of reallocating.
-                let want = if len <= UNBUFFERED_SCRATCH_CAP {
+                let want = if len <= retain_cap {
                     len.checked_next_multiple_of(align.max(64 * 1024))
-                        .map_or(len, |w| w.min(UNBUFFERED_SCRATCH_CAP))
+                        .map_or(len, |w| w.min(retain_cap))
                 } else {
                     len
                 };
+                if len > UNBUFFERED_SCRATCH_CAP {
+                    LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
+                }
                 AlignedBuf::new(want, align)?
             }
         };
@@ -2319,7 +2499,17 @@ impl BatchScratch {
 
     fn give_aligned(&mut self, buf: AlignedBuf, used_len: usize) {
         self.in_use_bytes = self.in_use_bytes.saturating_sub(used_len);
-        if self.aligned_bufs.len() < WORK_BATCH_BULK && buf.cap() > 0 && buf.cap() <= UNBUFFERED_SCRATCH_CAP {
+        let retain_cap = current_unbuf_retain_cap();
+        let cap = buf.cap();
+        if self.aligned_bufs.len() >= WORK_BATCH_BULK || cap == 0 || cap > retain_cap {
+            return;
+        }
+        if cap > UNBUFFERED_SCRATCH_CAP
+            && self.aligned_bufs.iter().any(|b| b.cap() > UNBUFFERED_SCRATCH_CAP)
+        {
+            return;
+        }
+        if self.total_capacity().saturating_add(cap) <= batch_scratch_total_cap(retain_cap) {
             self.aligned_bufs.push(buf);
         }
     }
@@ -2550,6 +2740,7 @@ where
     for _ in 0..helpers {
         let s = Arc::clone(&shared);
         if !submit_bg(Box::new(move || drain_shared(&s, true))) {
+            PAR_BCPACK_FALLBACKS.fetch_add(1, Ordering::Relaxed);
             break;
         }
     }
@@ -2562,6 +2753,95 @@ where
     }
     shared
         .results
+        .iter()
+        .map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BcpackBatchMode {
+    Unified,
+    BcpackPool,
+    Serial,
+}
+
+fn bcpack_batch_mode(
+    par_large: bool,
+    unified_installed: bool,
+    has_bcpack_pool: bool,
+    batch_len: usize,
+    eligible: usize,
+) -> BcpackBatchMode {
+    if batch_len < 2 || eligible < 2 {
+        return BcpackBatchMode::Serial;
+    }
+    if unified_installed {
+        BcpackBatchMode::Unified
+    } else if par_large && has_bcpack_pool {
+        BcpackBatchMode::BcpackPool
+    } else {
+        BcpackBatchMode::Serial
+    }
+}
+
+thread_local! {
+    /// Marks threads currently executing a whole BCPack request inside `bcpack::Pool::run`
+    /// so `unpack_bcpack` passes `helpers = None` and can never recurse/deadlock on the pool.
+    static IN_BCPACK_POOL_JOB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct InBcpackPoolGuard(bool);
+
+impl InBcpackPoolGuard {
+    fn enter() -> Self {
+        Self(IN_BCPACK_POOL_JOB.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for InBcpackPoolGuard {
+    fn drop(&mut self) {
+        IN_BCPACK_POOL_JOB.with(|c| c.set(self.0));
+    }
+}
+
+/// Fans out `>= 2` BC6H/BC7 BCPack jobs across the existing `bcpack::Pool` threads
+/// (`larp bcpack 0..N`) when `LARP_UNIFIED_WORK_POOL=0` (default) so rANS lanes,
+/// block-resolve, and packing all run concurrently with zero extra OS threads.
+/// Wraps every job in `catch_unwind` so `Pool::run` can never panic/abort.
+fn run_parallel_bcpack_batch_with_pool<T, R, F>(
+    pool: &bcpack::Pool,
+    items: Vec<T>,
+    work: F,
+) -> Vec<Option<R>>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+    F: Fn(T) -> R + Send + Sync + 'static,
+{
+    let n = items.len();
+    if n <= 1 || pool.threads() == 0 {
+        return items.into_iter().map(|item| Some(work(item))).collect();
+    }
+    let slots: Arc<Vec<Mutex<Option<T>>>> =
+        Arc::new(items.into_iter().map(|item| Mutex::new(Some(item))).collect());
+    let results: Arc<Vec<Mutex<Option<R>>>> =
+        Arc::new((0..n).map(|_| Mutex::new(None)).collect());
+    let work = Arc::new(work);
+    let slots_run = Arc::clone(&slots);
+    let results_run = Arc::clone(&results);
+    let work_run = Arc::clone(&work);
+    PAR_BCPACK_POOL_BATCHES.fetch_add(1, Ordering::Relaxed);
+    pool.run(n, move |idx| {
+        let Some(item) = slots_run[idx].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let _guard = InBcpackPoolGuard::enter();
+        if let Ok(val) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work_run(item))) {
+            *results_run[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+            PAR_BCPACK_POOL_JOBS.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    results
         .iter()
         .map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
         .collect()
@@ -2718,6 +2998,8 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool, unpi
     let do_prefetch = prefetch_enabled();
     let use_ioring = ioring_v3_enabled();
     let mip_normal = mip_normal_priority_enabled();
+    let par_large = par_large_enabled();
+    let unified_on = larp_gpu::gpu_decomp::global_pool::is_installed();
     let max_batch = if fast_only { WORK_BATCH_FAST } else { WORK_BATCH_BULK };
     let mut batch: Vec<Job> = Vec::with_capacity(max_batch);
     let mut done_now: Vec<(Job, Result<Served, HRESULT>)> = Vec::with_capacity(max_batch);
@@ -2752,7 +3034,13 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool, unpi
                 pending_starved = true;
             }
             batch.clear();
-            lanes.start_batch(fast_only, if use_ioring { max_batch } else { 1 }, &mut batch);
+            lanes.start_batch_with_limits(
+                fast_only,
+                if use_ioring { max_batch } else { 1 },
+                par_large,
+                unified_on,
+                &mut batch,
+            );
             if batch.is_empty() && (pending_starved || pending_finished || !wakes.is_empty()) {
                 drop(lanes);
                 wake_status_addrs(&mut wakes);
@@ -2815,7 +3103,13 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool, unpi
                         };
                     }
                 }
-                lanes.start_batch(fast_only, if use_ioring { max_batch } else { 1 }, &mut batch);
+                lanes.start_batch_with_limits(
+                    fast_only,
+                    if use_ioring { max_batch } else { 1 },
+                    par_large,
+                    unified_on,
+                    &mut batch,
+                );
             }
             let next = if do_prefetch && batch.len() == 1 {
                 lanes
@@ -3154,20 +3448,118 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool, unpi
             }
         }
 
+        // Single-job zero-copy `AlignedBuf` path for large `ZLIB` chunks (`>= 1 MiB` src,
+        // `>= 4 MiB` dst, e.g. `0xcc0000`) when `LARP_DSTORAGE_PAR_LARGE` is enabled:
+        // reads straight from `FILE_FLAG_NO_BUFFERING` into one warm thread-local/batch
+        // `AlignedBuf` and feeds `libdeflate` directly, skipping `reuse::Slot` allocation
+        // and the redundant `4..12 MiB` `memcpy` from `UNBUF_SCRATCH`.
+        let mut single_read_us = 0u64;
+        let mut single_direct_hit = false;
+        if par_large && batch.len() == 1 && use_ioring {
+            let job = &batch[0];
+            let req = &job.request;
+            let opts = req.options;
+            let req_len = req.source_size as usize;
+            if (opts & (ZLIB | BCPACK) == ZLIB)
+                && (opts & (PAGE_DESTINATION | MEMORY_SOURCE) == 0)
+                && !req.source.is_null()
+                && !req.destination.is_null()
+                && req_len >= LARGE_ZLIB_DIRECT_MIN_SRC
+                && (req.destination_size as usize) >= LARGE_ZLIB_DST_BYTES
+                && batch_needs_archive_read(req, job.into.as_ref())
+            {
+                let foreground = read_is_foreground(mip_normal, job.class, job.into.as_ref());
+                // SAFETY: `job` holds a `QueuedRequest` ref on `File`.
+                let entry = &unsafe { &*req.source.cast::<Instance<File>>() }.state;
+                if let Some((ub, sector)) = entry.active_unbuffered_for(req_len, foreground)
+                    && let Some(range) = align_unbuffered_range(req.offset, req_len, sector)
+                    && let Some(mut buf) = scratch.take_aligned(range.len, sector)
+                {
+                    let read_started = std::time::Instant::now();
+                    let outcome = hitch_phase(larp_gpu::hitch::DstoragePhase::Read, || {
+                        stats::timed(Phase::Read, || {
+                            read_unbuffered_aligned(
+                                entry,
+                                ub,
+                                sector,
+                                range.offset,
+                                buf.as_mut_slice(range.len),
+                                range.head_skip + req_len,
+                                use_ioring,
+                            )
+                        })
+                    });
+                    single_read_us = read_started.elapsed().as_micros() as u64;
+                    if matches!(outcome, Some(Ok(()))) {
+                        batch_op_results.push(Ok(range.head_skip + req_len));
+                        batch_slots.push(Some(BatchSlot::ArchiveAligned {
+                            buf,
+                            range,
+                            req_len,
+                            op: 0,
+                        }));
+                        single_direct_hit = true;
+                        LARGE_ZLIB_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        scratch.give_aligned(buf, range.len);
+                    }
+                }
+            }
+        }
+
         // Phase 3: Decompress + write destinations for every job in the batch.
         // Under `LARP_UNIFIED_WORK_POOL=1`, fan out `>= 2` BC6H/BC7 BCPack jobs
-        // across `global_pool::submit_bg` with a work-sharing wait barrier so
-        // world-entry texture bursts stay parallel with zero dedicated BCPack threads.
+        // across `global_pool::submit_bg`; under default mode (`LARP_DSTORAGE_PAR_LARGE!=0`),
+        // fan out across the existing `bcpack::Pool` threads (with `InBcpackPoolGuard`
+        // preventing recursive pool submission) so lanes/resolve/pack all run in parallel
+        // with zero extra OS threads.
         done_now.clear();
         to_detile.clear();
+        let was_batched = batch.len() > 1;
         let mut record_completed = |mut job: Job,
                                     result: Result<Served, HRESULT>,
                                     give_back: SlotGiveBack,
-                                    elapsed_us: u64| {
+                                    decode_us: u64,
+                                    read_us: u64,
+                                    direct_aligned: bool| {
+            let elapsed_us = decode_us.saturating_add(read_us);
             DSTORAGE_WAIT_US_TOTAL.fetch_add(elapsed_us, Ordering::Relaxed);
             DSTORAGE_WAIT_US_MAX.fetch_max(elapsed_us, Ordering::Relaxed);
             if larp_gpu::hitch::enabled() {
                 larp_gpu::hitch::record_dstorage_wait(elapsed_us, u64::from(job.request.destination_size));
+            }
+            let is_large_zlib = (job.request.options & (ZLIB | BCPACK) == ZLIB)
+                && (job.request.destination_size as usize) >= LARGE_ZLIB_DST_BYTES;
+            if is_large_zlib {
+                LARGE_ZLIB_REQS.fetch_add(1, Ordering::Relaxed);
+                LARGE_ZLIB_READ_US_TOTAL.fetch_add(read_us, Ordering::Relaxed);
+                LARGE_ZLIB_DECODE_US_TOTAL.fetch_add(decode_us, Ordering::Relaxed);
+                LARGE_ZLIB_MAX_US.fetch_max(elapsed_us, Ordering::Relaxed);
+                if elapsed_us >= 20_000
+                    && LARGE_ZLIB_SLOW_LOGS.fetch_add(1, Ordering::Relaxed)
+                        < LARGE_ZLIB_SLOW_DIAG_LIMIT
+                {
+                    let path = if job.request.options & MEMORY_SOURCE != 0 {
+                        "(memory)"
+                    } else {
+                        source_path(&job.request)
+                    };
+                    tracing::info!(
+                        path,
+                        offset = job.request.offset,
+                        source_size = job.request.source_size,
+                        destination_size = job.request.destination_size,
+                        options = format_args!("{:#x}", job.request.options),
+                        class = job.class,
+                        batched = was_batched,
+                        direct_aligned,
+                        read_ms = read_us / 1000,
+                        decode_ms = decode_us / 1000,
+                        total_ms = elapsed_us / 1000,
+                        served = ?result.as_ref().ok(),
+                        "dstorage: large zlib slow request breakdown (sample)"
+                    );
+                }
             }
             if elapsed_us >= 100_000 {
                 let slow_n = DSTORAGE_SLOW_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3206,7 +3598,7 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool, unpi
                 done_now.push((job, result));
             }
         };
-        let parallel_eligible = if larp_gpu::gpu_decomp::global_pool::is_installed() && batch.len() >= 2 {
+        let parallel_eligible = if batch.len() >= 2 && (unified_on || par_large) {
             batch
                 .iter()
                 .enumerate()
@@ -3217,7 +3609,19 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool, unpi
         } else {
             0
         };
-        if parallel_eligible >= 2 {
+        let pool_for_batch = if !unified_on && par_large && parallel_eligible >= 2 {
+            bcpack_helpers()
+        } else {
+            None
+        };
+        let mode = bcpack_batch_mode(
+            par_large,
+            unified_on,
+            pool_for_batch.is_some(),
+            batch.len(),
+            parallel_eligible,
+        );
+        if mode != BcpackBatchMode::Serial {
             let mut parallel_items: Vec<(Job, Option<BatchSlot>, Arc<Vec<Result<usize, HRESULT>>>)> =
                 Vec::with_capacity(parallel_eligible);
             let mut serial_items: Vec<(Job, Option<BatchSlot>)> =
@@ -3231,42 +3635,60 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool, unpi
                     serial_items.push((job, slot));
                 }
             }
-            let max_helpers = unified_bg_workers(
-                larp_gpu::cpus::usable(),
-                larp_gpu::cpus::this_pc().fast_cores,
-            )
-            .saturating_sub(1)
-            .max(1);
-            let done_parallel = run_parallel_bcpack_batch(
-                parallel_items,
-                max_helpers,
-                |f| larp_gpu::gpu_decomp::global_pool::submit_bg(f),
-                move |(job, slot, ops)| {
-                    let (result, give_back, elapsed_us) =
-                        execute_batch_slot(&job, slot, &ops, None, mip_normal);
-                    (job, result, give_back, elapsed_us)
-                },
-            );
+            let done_parallel = match mode {
+                BcpackBatchMode::Unified => {
+                    let max_helpers = unified_bg_workers(
+                        larp_gpu::cpus::usable(),
+                        larp_gpu::cpus::this_pc().fast_cores,
+                    )
+                    .saturating_sub(1)
+                    .max(1);
+                    run_parallel_bcpack_batch(
+                        parallel_items,
+                        max_helpers,
+                        |f| larp_gpu::gpu_decomp::global_pool::submit_bg(f),
+                        move |(job, slot, ops)| {
+                            let (result, give_back, elapsed_us) =
+                                execute_batch_slot(&job, slot, &ops, None, mip_normal);
+                            (job, result, give_back, elapsed_us)
+                        },
+                    )
+                }
+                BcpackBatchMode::BcpackPool => run_parallel_bcpack_batch_with_pool(
+                    pool_for_batch.expect("BcpackPool mode requires pool"),
+                    parallel_items,
+                    move |(job, slot, ops)| {
+                        let (result, give_back, elapsed_us) =
+                            execute_batch_slot(&job, slot, &ops, None, mip_normal);
+                        (job, result, give_back, elapsed_us)
+                    },
+                ),
+                BcpackBatchMode::Serial => unreachable!(),
+            };
             for (job, slot) in serial_items {
                 stats::started(job.queued);
                 let (result, give_back, elapsed_us) =
                     execute_batch_slot(&job, slot, &batch_op_results, next.as_ref(), mip_normal);
-                record_completed(job, result, give_back, elapsed_us);
+                record_completed(job, result, give_back, elapsed_us, 0, false);
             }
             for finished in done_parallel.into_iter().flatten() {
                 let (job, result, give_back, elapsed_us) = finished;
                 stats::started(job.queued);
-                record_completed(job, result, give_back, elapsed_us);
+                record_completed(job, result, give_back, elapsed_us, 0, false);
             }
         } else {
+            if parallel_eligible >= 2 && par_large {
+                PAR_BCPACK_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            }
             for (idx, job) in batch.drain(..).enumerate() {
                 stats::started(job.queued);
                 let slot = batch_slots.get_mut(idx).and_then(Option::take);
                 let (result, give_back, elapsed_us) =
                     execute_batch_slot(&job, slot, &batch_op_results, next.as_ref(), mip_normal);
-                record_completed(job, result, give_back, elapsed_us);
+                record_completed(job, result, give_back, elapsed_us, single_read_us, single_direct_hit);
             }
         }
+        maybe_log_stage0_stats();
 
         // Phase 4: Push detile tasks in ONE unlocked batch (zeroing their
         // `job.staging` into `detile_staging`), then let the top of the next
@@ -3612,26 +4034,44 @@ impl Lanes {
     }
 
     /// Pops up to `max_batch` non-conflicting eligible jobs in ONE lock
-    /// acquisition, bounded by `WORK_BATCH_MAX_SRC_BYTES` and
-    /// `WORK_BATCH_MAX_BCPACK_DST_BYTES` so no single worker hoards medium/large
-    /// BCPack texture decodes from peer workers during streaming bursts.
+    /// acquisition, bounded by `WORK_BATCH_MAX_SRC_BYTES`, `max_bcpack_dst`,
+    /// and (under `LARP_DSTORAGE_PAR_LARGE!=0`) `max_zlib_dst` so no single
+    /// worker hoards medium/large BCPack or `0xcc0000` ZLIB decodes from peers.
+    #[cfg(test)]
     fn start_batch(&mut self, fast_only: bool, max_batch: usize, out: &mut Vec<Job>) {
+        self.start_batch_with_limits(fast_only, max_batch, par_large_enabled(), false, out);
+    }
+
+    fn start_batch_with_limits(
+        &mut self,
+        fast_only: bool,
+        max_batch: usize,
+        par_large: bool,
+        unified_installed: bool,
+        out: &mut Vec<Job>,
+    ) {
+        let (max_src, max_bcpack_dst, max_zlib_dst) = start_batch_limits(par_large, unified_installed);
         let mut bytes = 0u64;
         let mut bcpack_dst = 0u64;
+        let mut zlib_dst = 0u64;
         for _ in 0..max_batch.max(1) {
             let Some(job) = self.start(fast_only) else {
                 break;
             };
             let src_sz = u64::from(job.request.source_size);
-            if (job.request.options & BCPACK) != 0 {
+            let opts = job.request.options;
+            if (opts & BCPACK) != 0 {
                 bcpack_dst = bcpack_dst.saturating_add(u64::from(job.request.destination_size));
+            } else if (opts & ZLIB) != 0 {
+                zlib_dst = zlib_dst.saturating_add(u64::from(job.request.destination_size));
             }
             bytes = bytes.saturating_add(src_sz);
             out.push(job);
-            // BCPack textures take milliseconds of CPU decode; cap cumulative
-            // decoded output bytes per worker batch so peer bulk workers grab
-            // subsequent textures immediately instead of one worker hoarding 16.
-            if bcpack_dst >= WORK_BATCH_MAX_BCPACK_DST_BYTES || bytes >= WORK_BATCH_MAX_SRC_BYTES {
+            // BCPack textures and multi-MiB ZLIB chunks (`0xcc0000` = 12.75 MiB)
+            // take milliseconds of CPU decode; cap cumulative decoded output bytes
+            // per worker batch so peer bulk workers grab subsequent large chunks
+            // immediately and trailing small reads are never trapped behind one inflate.
+            if bcpack_dst >= max_bcpack_dst || zlib_dst >= max_zlib_dst || bytes >= max_src {
                 break;
             }
         }
@@ -4728,6 +5168,18 @@ fn bcpack_fast_asked(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+fn start_batch_limits(par_large: bool, unified_installed: bool) -> (u64, u64, u64) {
+    if !par_large {
+        return (WORK_BATCH_MAX_SRC_BYTES, WORK_BATCH_MAX_BCPACK_DST_BYTES, u64::MAX);
+    }
+    let bcpack_cap = if unified_installed {
+        WORK_BATCH_MAX_BCPACK_DST_UNIFIED
+    } else {
+        WORK_BATCH_MAX_BCPACK_DST_BYTES
+    };
+    (WORK_BATCH_MAX_SRC_BYTES, bcpack_cap, WORK_BATCH_MAX_ZLIB_DST_BYTES)
+}
+
 fn unpack_bcpack(
     bc: u8,
     source: &[u8],
@@ -4736,7 +5188,12 @@ fn unpack_bcpack(
     records: Option<&mut Vec<u8>>,
 ) -> Result<usize, bcpack::Error> {
     if bcpack_fast() {
-        bcpack::unpack_in(bc, source, out, tables, bcpack_helpers(), records)
+        let helpers = if IN_BCPACK_POOL_JOB.with(|c| c.get()) {
+            None
+        } else {
+            bcpack_helpers()
+        };
+        bcpack::unpack_in(bc, source, out, tables, helpers, records)
     } else {
         bcpack::decode_streaming(bc, source, out, tables)
     }
@@ -4960,11 +5417,10 @@ fn low_ram() -> bool {
             Some(c.limit.saturating_sub(c.used).saturating_add(growth))
         });
         if let Some(headroom) = headroom {
-            reuse::update_budget_for_host(
-                total_ram_gib(),
-                Some(headroom >> 30),
-                commit_scale_enabled(),
-            );
+            let headroom_gib = headroom >> 30;
+            let scale_on = commit_scale_enabled();
+            reuse::update_budget_for_host(total_ram_gib(), Some(headroom_gib), scale_on);
+            update_large_unbuf_cap(total_ram_gib(), Some(headroom_gib), scale_on);
             let was = LOW.load(Ordering::Relaxed);
             let is_low = if was {
                 headroom < LOW_RAM_RELEASE_BYTES
@@ -5297,6 +5753,7 @@ fn zlib_ram_cache() -> &'static ZlibRamCache {
         let headroom = current_commit_headroom_gib();
         let scale_on = commit_scale_enabled();
         reuse::update_budget_for_host(ram, headroom, scale_on);
+        update_large_unbuf_cap(ram, headroom, scale_on);
         let mb = std::env::var("LARP_INFLATE_CACHE_MB")
             .or_else(|_| std::env::var("LARP_DSTORAGE_ZLIB_CACHE_MB"))
             .ok()
@@ -7157,5 +7614,186 @@ mod queue_tests {
         assert!(should_skip_inflate_backoff(false, 1000, BURST_BOOST_PENDING));
         assert!(!should_skip_inflate_backoff(false, 180, BURST_BOOST_PENDING - 1));
         assert!(!should_skip_inflate_backoff(false, 1000, 0));
+    }
+
+    #[test]
+    fn par_large_batch_mode_and_ram_scaled_scratch_caps_lock_invariants() {
+        // Kill-switch (`=0`/`off`) falls back cleanly on both batch mode and scratch caps.
+        assert!(default_on_flag(None));
+        assert!(!default_on_flag(Some("0")));
+        assert!(!default_on_flag(Some("off")));
+
+        // `bcpack_batch_mode` routing across UnifiedWorkPool, default bcpack::Pool, and serial.
+        assert_eq!(bcpack_batch_mode(true, true, false, 2, 2), BcpackBatchMode::Unified);
+        assert_eq!(bcpack_batch_mode(false, true, false, 2, 2), BcpackBatchMode::Unified);
+        assert_eq!(bcpack_batch_mode(true, false, true, 2, 2), BcpackBatchMode::BcpackPool);
+        assert_eq!(bcpack_batch_mode(false, false, true, 2, 2), BcpackBatchMode::Serial);
+        assert_eq!(bcpack_batch_mode(true, false, false, 2, 2), BcpackBatchMode::Serial);
+        assert_eq!(bcpack_batch_mode(true, true, true, 1, 1), BcpackBatchMode::Serial);
+        assert_eq!(bcpack_batch_mode(true, false, true, 4, 1), BcpackBatchMode::Serial);
+
+        // 16 GiB RAM (pc-6700xt / 8 GB boxes), unknown RAM, tight headroom (<4 GiB), and
+        // `par_large=false` MUST stay strictly at 4 MiB; ample RAM (>=24 GiB) gets 16 MiB.
+        assert_eq!(scratch_retain_cap_for_host(Some(16), Some(12), true, true), 4 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(15), Some(10), true, true), 4 << 20);
+        assert_eq!(scratch_retain_cap_for_host(None, Some(20), true, true), 4 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(32), Some(3), true, true), 4 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(32), Some(64), true, false), 4 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(31), Some(64), true, true), 16 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(24), Some(4), true, true), 16 << 20);
+        assert_eq!(scratch_retain_cap_for_host(Some(16), Some(12), false, true), 16 << 20);
+        assert_eq!(batch_scratch_total_cap(4 << 20), 8 << 20);
+        assert_eq!(batch_scratch_total_cap(16 << 20), 24 << 20);
+
+        // `BatchScratch` retains at most ONE large (>4 MiB) aligned or plain buffer per worker.
+        let prev_cap = LARGE_UNBUF_CAP.swap(LARGE_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        let mut bs = BatchScratch::new();
+        let a1 = bs.take_aligned(7 << 20, 4096).unwrap();
+        let a2 = bs.take_aligned(8 << 20, 4096).unwrap();
+        let a1_ptr = a1.as_slice(1).as_ptr();
+        bs.give_aligned(a1, 7 << 20);
+        bs.give_aligned(a2, 8 << 20);
+        assert_eq!(bs.aligned_bufs.len(), 1, "at most 1 >4 MiB aligned buf retained per worker");
+        assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
+        let reused = bs.take_aligned(6 << 20, 4096).unwrap();
+        assert_eq!(reused.as_slice(1).as_ptr(), a1_ptr, "smaller large read reuses warm 7 MiB buf");
+        bs.give_aligned(reused, 6 << 20);
+        let v1 = bs.take_retained(6 << 20);
+        let v2 = bs.take_retained(6 << 20);
+        bs.give_retained(v1, 6 << 20);
+        bs.give_retained(v2, 6 << 20);
+        assert_eq!(bs.bufs.len(), 1, "at most 1 >4 MiB retained Vec per worker");
+        assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
+        assert!(bs.release_idle() > 0);
+        assert!(!bs.holding());
+
+        // Tight cap (4 MiB) drops >4 MiB buffers immediately (16 GiB RAM safety).
+        LARGE_UNBUF_CAP.store(UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        let big = bs.take_aligned(6 << 20, 4096).unwrap();
+        bs.give_aligned(big, 6 << 20);
+        assert!(!bs.holding(), "4 MiB tight cap must drop 6 MiB aligned buf immediately");
+        LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn start_batch_splits_large_zlib_and_batches_unified_bcpack_without_ordering_loss() {
+        // Two 12.75 MiB (`0xcc0000`) ZLIB chunks (6 MiB compressed each):
+        // - `par_large=true` splits into 1 per batch so peer bulk workers run concurrently.
+        // - `par_large=false` (kill-switch) restores legacy batching (both in one batch).
+        assert_eq!(
+            start_batch_limits(false, false),
+            (WORK_BATCH_MAX_SRC_BYTES, WORK_BATCH_MAX_BCPACK_DST_BYTES, u64::MAX)
+        );
+        assert_eq!(
+            start_batch_limits(true, false),
+            (WORK_BATCH_MAX_SRC_BYTES, WORK_BATCH_MAX_BCPACK_DST_BYTES, WORK_BATCH_MAX_ZLIB_DST_BYTES)
+        );
+        assert_eq!(
+            start_batch_limits(true, true),
+            (WORK_BATCH_MAX_SRC_BYTES, WORK_BATCH_MAX_BCPACK_DST_UNIFIED, WORK_BATCH_MAX_ZLIB_DST_BYTES)
+        );
+
+        let mut lanes = test_lanes(128 << 20);
+        let status_arr: Array = Instance::create(
+            Object::new("dstorage status array", &STATUS_VTABLE),
+            StatusArray { entries: Box::new([AtomicI32::new(E_PENDING)]) },
+        )
+        .cast();
+        let lane = lanes.lanes.get_mut(&0).unwrap();
+        for i in 0..2usize {
+            let r = mem_req(
+                0x100_0000 + i * 0x100_0000,
+                0xcc_0000,
+                0x8000_0000 + i * 0x80_0000,
+                6 << 20,
+                MEMORY_SOURCE | ZLIB,
+                i as u64,
+            );
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
+        }
+        add_ref_instance(status_arr);
+        lane.unsubmitted.push(Command::Status(Status {
+            array: status_arr,
+            index: 0,
+            submitted: Stamp::now(),
+        }));
+        lanes.submit(0);
+
+        let mut b1 = Vec::new();
+        lanes.start_batch_with_limits(false, WORK_BATCH_BULK, true, false, &mut b1);
+        assert_eq!(b1.len(), 1, "first 0xcc0000 ZLIB read must not hoard the second");
+        let mut b2 = Vec::new();
+        lanes.start_batch_with_limits(false, WORK_BATCH_BULK, true, false, &mut b2);
+        assert_eq!(b2.len(), 1, "second 0xcc0000 ZLIB read stays available to peer worker");
+
+        // Completing second before first must NOT publish status until both finish.
+        lanes.finish(&b2[0], Ok(()));
+        assert_eq!(unsafe { (*status_arr).state.entries[0].load(Ordering::Acquire) }, E_PENDING);
+        lanes.finish(&b1[0], Ok(()));
+        assert_eq!(unsafe { (*status_arr).state.entries[0].load(Ordering::Acquire) }, S_OK);
+        release(status_arr);
+
+        // Legacy kill-switch batches both 6 MiB-src ZLIB chunks together (<= 16 MiB src).
+        let mut legacy = test_lanes(128 << 20);
+        let lane = legacy.lanes.get_mut(&0).unwrap();
+        for i in 0..2usize {
+            let r = mem_req(
+                0x100_0000 + i * 0x100_0000,
+                0xcc_0000,
+                0x8000_0000 + i * 0x80_0000,
+                6 << 20,
+                MEMORY_SOURCE | ZLIB,
+                i as u64,
+            );
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
+        }
+        legacy.submit(0);
+        let mut bl = Vec::new();
+        legacy.start_batch_with_limits(false, WORK_BATCH_BULK, false, false, &mut bl);
+        assert_eq!(bl.len(), 2);
+        for job in bl {
+            legacy.finish(&job, Ok(()));
+        }
+
+        // Under UnifiedWorkPool, two 1 MiB BC7 reads batch together for parallel fan-out.
+        let mut uni = test_lanes(128 << 20);
+        let lane = uni.lanes.get_mut(&0).unwrap();
+        for i in 0..4usize {
+            let r = mem_req(
+                0x100_0000 + i * 0x20_0000,
+                1 << 20,
+                0x8000_0000 + i * 0x10_0000,
+                400 << 10,
+                MEMORY_SOURCE | (7 << 1),
+                i as u64,
+            );
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
+        }
+        uni.submit(0);
+        let mut bu = Vec::new();
+        uni.start_batch_with_limits(false, WORK_BATCH_BULK, true, true, &mut bu);
+        assert_eq!(bu.len(), 4, "4x1 MiB BC7 batch together under UnifiedWorkPool 4 MiB cap");
+        for job in bu {
+            uni.finish(&job, Ok(()));
+        }
+    }
+
+    #[test]
+    fn run_parallel_bcpack_batch_with_pool_is_concurrent_and_panic_safe() {
+        let pool = bcpack::Pool::new(2, "larp bcpack test", || {});
+        let before_batches = PAR_BCPACK_POOL_BATCHES.load(Ordering::Relaxed);
+        let before_jobs = PAR_BCPACK_POOL_JOBS.load(Ordering::Relaxed);
+        let out = run_parallel_bcpack_batch_with_pool(&pool, vec![1usize, 2, 3, 4], |v| {
+            assert!(IN_BCPACK_POOL_JOB.with(|c| c.get()), "recursion guard must be set");
+            if v == 2 {
+                panic!("simulated bcpack pool panic");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            v * 10
+        });
+        assert_eq!(out, vec![Some(10), None, Some(30), Some(40)]);
+        assert!(PAR_BCPACK_POOL_BATCHES.load(Ordering::Relaxed) > before_batches);
+        assert!(PAR_BCPACK_POOL_JOBS.load(Ordering::Relaxed) >= before_jobs + 3);
+        assert!(!IN_BCPACK_POOL_JOB.with(|c| c.get()), "recursion guard must reset after batch");
     }
 }
