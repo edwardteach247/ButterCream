@@ -5245,6 +5245,12 @@ fn read_into_with_full(
     bflags: u16,
     after_full: bool,
 ) {
+    if !read.copies.is_empty() {
+        read.copies.clear();
+    }
+    if read.has_cold {
+        read.clear_cold();
+    }
     // Unconditional `.clear()` on `Copy`-element scratch `Vec`s (1 store each, zero branches).
     read.kept.clear();
     read.buffers.clear();
@@ -5254,29 +5260,9 @@ fn read_into_with_full(
     read.tex_no_elide.clear();
     read.tex_res_spans.clear();
     read.says.clear();
-    read.dropped = [0; 2];
-    read.covered_reads = 0;
-    #[cfg(feature = "diagnostics")]
-    {
-        read.split_begins = 0;
-    }
-    read.orders_indirect = false;
-    read.has_full = false;
-    read.widened = 0;
-    read.any_access = 0;
-    if !read.copies.is_empty() {
-        read.copies.clear();
-    }
-    if read.has_cold {
-        read.clear_cold();
-    }
-    read.refused = 0;
-    read.invalidates_twin = false;
-    read.has_tex_ro_noop = false;
-    read.tex_twin_hi = false;
-    read.tex_aliased_zero_hi = false;
-    read.tex_twin_mask = 0;
-    read.tex_aliased_zero_mask = 0;
+    // Reset all contiguous `#[repr(C)]` hot scalars in declaration order with zero
+    // intervening calls or branches so LLVM coalesces them into 2-3 wide zero stores.
+    read.reset_hot_scalars();
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -5615,6 +5601,30 @@ impl Read {
             }
         }
         self.buffers.truncate(out_len);
+    }
+
+    /// Resets the contiguous `#[repr(C)]` hot scalar block (`dropped..=tex_aliased_zero_mask`)
+    /// without touching `copy_gen`, allowing LLVM to emit wide coalesced zero stores.
+    #[inline(always)]
+    fn reset_hot_scalars(&mut self) {
+        self.dropped = [0; 2];
+        self.covered_reads = 0;
+        #[cfg(feature = "diagnostics")]
+        {
+            self.split_begins = 0;
+        }
+        self.widened = 0;
+        self.any_access = 0;
+        self.refused = 0;
+        self.orders_indirect = false;
+        self.has_full = false;
+        self.invalidates_twin = false;
+        self.tex_twin_hi = false;
+        self.tex_aliased_zero_hi = false;
+        self.has_cold = false;
+        self.has_tex_ro_noop = false;
+        self.tex_twin_mask = 0;
+        self.tex_aliased_zero_mask = 0;
     }
 
     /// One texture entry of a group, as a barrier on the texture's host
@@ -8393,6 +8403,203 @@ fn after_full_state(
     }
 }
 
+static TITLE_GROUPS_FAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TITLE_GROUPS_COLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TITLE_GROUPS_LOG_BUCKET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cold]
+#[inline(never)]
+fn flush_title_groups_stats(fast: u64, cold: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let total_fast = TITLE_GROUPS_FAST.fetch_add(fast, Relaxed) + fast;
+    let total_cold = TITLE_GROUPS_COLD.fetch_add(cold, Relaxed) + cold;
+    let total = total_fast + total_cold;
+    if total == 0 {
+        return;
+    }
+    let bucket = u64::BITS - total.leading_zeros();
+    if bucket > TITLE_GROUPS_LOG_BUCKET.fetch_max(bucket, Relaxed)
+        || (cold != 0 && total_cold == cold)
+    {
+        tracing::info!(
+            fast = total_fast,
+            cold = total_cold,
+            "barriers: title_groups outlined split active"
+        );
+    }
+}
+
+/// TLS-batched Stage 0 power-of-two counter tracking straight-line hot vs
+/// outlined-cold `title_groups` calls (zero atomics per call; flushes every 1024).
+#[inline(always)]
+fn note_title_groups(hit_cold: bool) {
+    use std::cell::Cell;
+    thread_local! {
+        static TLS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+    TLS.with(|cell| {
+        let (f, c) = cell.get();
+        let f = f + u64::from(!hit_cold);
+        let c = c + u64::from(hit_cold);
+        if ((f + c) & 1023) == 0 {
+            cell.set((0, 0));
+            flush_title_groups_stats(f, c);
+        } else {
+            cell.set((f, c));
+        }
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn note_pure_global_acquires_cold(list: &HostList, acquires: &[(usize, u32, u32)]) {
+    let (stage_gen, cs_ep, gfx_r_ep, gfx_u_ep) = list.barrier_epochs();
+    list.with_barrier_tracker(|tracker| {
+        tracker.note_buffer_acquires(acquires, stage_gen, cs_ep, gfx_r_ep, gfx_u_ep);
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn title_groups_rt_drain_global_cold(list: &HostList, read: &mut Read) {
+    let prev_st = list.stage_state();
+    if (prev_st & STAGE_RAYTRACING) != 0 {
+        widen_batch_for_raytracing(&mut read.kept, &mut [], &mut [], prev_st);
+        if read.kept.iter().any(|g| global_drains_raytracing_to_all(*g)) {
+            list.set_stage_state(prev_st & !STAGE_RAYTRACING);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn title_groups_rt_drain_cold(list: &HostList, read: &mut Read) {
+    let prev_st = list.stage_state();
+    if (prev_st & STAGE_RAYTRACING) != 0 {
+        widen_batch_for_raytracing(&mut read.kept, &mut read.buffers, &mut read.textures, prev_st);
+        if read.kept.iter().any(|g| global_drains_raytracing_to_all(*g)) {
+            list.set_stage_state(prev_st & !STAGE_RAYTRACING);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn mark_pod_tex_barrier_cold(list: &HostList) {
+    crate::host::frame_compiler::mark_pod_fallback_reason(
+        list.id(),
+        crate::host::frame_compiler::PodFallbackReason::TexBarrier,
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn mark_side_effect_pod_cold(list: &HostList) {
+    list.mark_gpu_barrier_work();
+    crate::host::frame_compiler::mark_pod_fallback_reason(
+        list.id(),
+        crate::host::frame_compiler::PodFallbackReason::TexBarrier,
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn title_groups_pre_state_cold(
+    list: &HostList,
+    read: &mut Read,
+    is_compute: bool,
+) -> (bool, bool, bool) {
+    let (do_clears, do_copies) = if !is_compute {
+        (!read.aliased_clears.is_empty(), !read.aliased_copies.is_empty())
+    } else {
+        (false, false)
+    };
+    let s3_l2_flush = do_clears & s3_l2_flush_enabled();
+    if s3_l2_flush {
+        list.prior_in_list_states(
+            &read.copies,
+            &read.textures,
+            &read.aliased_clears,
+            &mut read.prior_in_list,
+        );
+    } else if !read.prior_in_list.is_empty() {
+        read.prior_in_list.clear();
+    }
+    (do_clears, do_copies, s3_l2_flush)
+}
+
+#[cold]
+#[inline(never)]
+fn title_groups_collect_spans_cold(read: &mut Read, need_split_spans: bool) {
+    use windows::core::Interface;
+    read.tex_res_spans.reserve(read.copies.len());
+    for c in &read.copies {
+        read.tex_res_spans.push((
+            c.texture.as_raw() as usize,
+            discard_zero::fast_resource_backing_span(c),
+        ));
+    }
+    if need_split_spans {
+        graph::note_resource_spans(&read.tex_res_spans);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn title_groups_post_state_cold(
+    list: &HostList,
+    read: &mut Read,
+    do_clears: bool,
+    do_copies: bool,
+    s3_l2_flush: bool,
+) {
+    read.post_clear_barriers.clear();
+    if !read.copy_zero_there.is_empty() {
+        read.copy_zero_there.clear();
+        read.copy_zero_back.clear();
+        read.copy_zero_copies.clear();
+        read.copy_zero_picked.clear();
+    }
+    if do_clears | do_copies {
+        prepare_aliased_zeros(read, do_clears, do_copies, s3_l2_flush);
+        if !read.widened_sync.is_empty() {
+            list.widen_stated_entry_sync(&read.stated_entry_indices, &read.widened_sync);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn title_groups_cold_holds_cold(list: &HostList, read: &Read) {
+    if !read.buffer_copies.is_empty() {
+        list.hold_copies(&read.buffer_copies);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn title_groups_cold_forget_cold(list: &HostList, read: &Read) {
+    if !read.forget.is_empty() {
+        for &at in &read.forget {
+            list.twin_forget(Some(&read.copies[at]));
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn observe_pending_discards_cold(list: &HostList, read: &Read) {
+    graph::observe_discard_barriers_on(list, &read.textures, &read.tex_res_spans);
+}
+
+#[cold]
+#[inline(never)]
+fn note_discard_acqs_cold(list: &HostList, acqs: &[graph::PendingDiscard]) {
+    if !acqs.is_empty() {
+        graph::note_discard_acquisitions_on(list, acqs);
+    }
+}
+
 /// [`Read::widen`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
@@ -8407,6 +8614,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         let bflags = barrier_flags();
         let after_full = loom::is_after_full_barrier(list);
         read_into_with_full(Some(list), count, groups, read, bflags, after_full);
+        let mut hit_cold = false;
         // Fast path for pure-global barrier calls: collapses hot + cold empty checks
         // into one bitwise-OR using `read.has_cold` (keeps all 7 cold `Vec`s untouched).
         let non_global_len = read.buffers.len()
@@ -8418,10 +8626,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 && (bflags & BF_EXACT_BARRIER_SYNC) != 0
                 && list.alloc_kind() != crate::allocators::COMPUTE
             {
-                let (stage_gen, cs_ep, gfx_r_ep, gfx_u_ep) = list.barrier_epochs();
-                list.with_barrier_tracker(|tracker| {
-                    tracker.note_buffer_acquires(&read.buf_acquires, stage_gen, cs_ep, gfx_r_ep, gfx_u_ep);
-                });
+                hit_cold = true;
+                note_pure_global_acquires_cold(list, &read.buf_acquires);
             }
             if !read.kept.is_empty() {
                 if (bflags & BF_SCOPED_INDIRECT_WIDEN) == 0 {
@@ -8444,6 +8650,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                         }
                     }
                     if (st & STAGE_RAYTRACING) != 0 {
+                        hit_cold = true;
                         widen_batch_for_raytracing(&mut read.kept, &mut [], &mut [], st);
                     }
                     for g in &read.kept {
@@ -8453,13 +8660,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                         list.set_stage_state(st);
                     }
                 } else {
-                    let prev_st = list.stage_state();
-                    if (prev_st & STAGE_RAYTRACING) != 0 {
-                        widen_batch_for_raytracing(&mut read.kept, &mut [], &mut [], prev_st);
-                        if read.kept.iter().any(|g| global_drains_raytracing_to_all(*g)) {
-                            list.set_stage_state(prev_st & !STAGE_RAYTRACING);
-                        }
-                    }
+                    hit_cold = true;
+                    title_groups_rt_drain_global_cold(list, read);
                 }
             }
             #[cfg(feature = "diagnostics")]
@@ -8509,10 +8711,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                     }
                 } else {
                     // Loom deferred/rewrote the barriers after `note_barriers` ran: fail closed for POD.
-                    crate::host::frame_compiler::mark_pod_fallback_reason(
-                        list.id(),
-                        crate::host::frame_compiler::PodFallbackReason::TexBarrier,
-                    );
+                    hit_cold = true;
+                    mark_pod_tex_barrier_cold(list);
                 }
                 #[cfg(feature = "diagnostics")]
                 recorded(list, stats::SITE_TITLE);
@@ -8524,6 +8724,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             } else {
                 list.loom.set_after_full(false);
             }
+            note_title_groups(hit_cold);
             return read.orders_indirect;
         }
         if (bflags & BF_SCOPED_INDIRECT_WIDEN) == 0 && (!read.kept.is_empty() || !read.buffers.is_empty()) {
@@ -8540,32 +8741,17 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
         }
         let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
-        let (do_clears, do_copies) = if read.has_cold & (!is_compute) {
-            (!read.aliased_clears.is_empty(), !read.aliased_copies.is_empty())
+        let (do_clears, do_copies, s3_l2_flush) = if read.has_cold {
+            hit_cold = true;
+            title_groups_pre_state_cold(list, read, is_compute)
         } else {
-            (false, false)
+            (false, false, false)
         };
         let do_zeros = do_clears | do_copies;
-        let s3_l2_flush = do_clears & s3_l2_flush_enabled();
-        if s3_l2_flush {
-            list.prior_in_list_states(&read.copies, &read.textures, &read.aliased_clears, &mut read.prior_in_list);
-        } else if !read.prior_in_list.is_empty() {
-            read.prior_in_list.clear();
-        }
         let graph_on = graph::on();
         let need_split_spans = graph_on && graph::render_graph_split_on();
         if !read.textures.is_empty() && (need_split_spans || list.has_pending_discards()) {
-            use windows::core::Interface;
-            read.tex_res_spans.reserve(read.copies.len());
-            for c in &read.copies {
-                read.tex_res_spans.push((
-                    c.texture.as_raw() as usize,
-                    discard_zero::fast_resource_backing_span(c),
-                ));
-            }
-            if need_split_spans {
-                graph::note_resource_spans(&read.tex_res_spans);
-            }
+            title_groups_collect_spans_cold(read, need_split_spans);
         }
         if !read.textures.is_empty() {
             let _zst = larp_tracy::zone_fine!("barrier: stated_batch");
@@ -8589,19 +8775,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.invalidate_twin_contents();
         }
         if read.has_cold {
-            read.post_clear_barriers.clear();
-            if !read.copy_zero_there.is_empty() {
-                read.copy_zero_there.clear();
-                read.copy_zero_back.clear();
-                read.copy_zero_copies.clear();
-                read.copy_zero_picked.clear();
-            }
-        }
-        if do_zeros {
-            prepare_aliased_zeros(read, do_clears, do_copies, s3_l2_flush);
-            if !read.widened_sync.is_empty() {
-                list.widen_stated_entry_sync(&read.stated_entry_indices, &read.widened_sync);
-            }
+            title_groups_post_state_cold(list, read, do_clears, do_copies, s3_l2_flush);
         }
         // Narrow concrete single-purpose (and explicit-access `*GENERIC_READ`) texture barriers
         // BEFORE `tracker.process_textures` and `deep::refine_textures` while `read.tex_no_elide`
@@ -8693,6 +8867,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 }
             }
             if (st & STAGE_RAYTRACING) != 0 {
+                hit_cold = true;
                 widen_batch_for_raytracing(&mut read.kept, &mut read.buffers, &mut read.textures, st);
             }
             for g in &read.kept {
@@ -8702,16 +8877,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.set_stage_state(st);
             }
         } else if any_entries {
-            let prev_st = list.stage_state();
-            if (prev_st & STAGE_RAYTRACING) != 0 {
-                widen_batch_for_raytracing(&mut read.kept, &mut read.buffers, &mut read.textures, prev_st);
-                if read.kept.iter().any(|g| global_drains_raytracing_to_all(*g)) {
-                    list.set_stage_state(prev_st & !STAGE_RAYTRACING);
-                }
-            }
+            hit_cold = true;
+            title_groups_rt_drain_cold(list, read);
         }
-        if read.has_cold && !read.buffer_copies.is_empty() {
-            list.hold_copies(&read.buffer_copies);
+        if read.has_cold {
+            title_groups_cold_holds_cold(list, read);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -8731,10 +8901,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        if read.has_cold && !read.forget.is_empty() {
-            for &at in &read.forget {
-                list.twin_forget(Some(&read.copies[at]));
-            }
+        if read.has_cold {
+            title_groups_cold_forget_cold(list, read);
         }
         let has_side_effects = read.has_cold
             && (do_zeros
@@ -8742,6 +8910,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 | ((read.twins.len() | read.twin_aliases.len() | read.twin_uavs.len()) != 0));
         let pure_global = ((read.buffers.len() | read.textures.len()) == 0) & (!has_side_effects);
         if has_side_effects {
+            hit_cold = true;
             apply_side_effects_before(list, read, is_compute);
         }
         if pure_global && (bflags & BF_DEDUP_GLOBAL) != 0 && !read.kept.is_empty() {
@@ -8758,11 +8927,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if !has_side_effects {
                 list.note_barriers(&read.kept, &read.buffers, &read.textures);
             } else {
-                list.mark_gpu_barrier_work();
-                crate::host::frame_compiler::mark_pod_fallback_reason(
-                    list.id(),
-                    crate::host::frame_compiler::PodFallbackReason::TexBarrier,
-                );
+                mark_side_effect_pod_cold(list);
             }
             if !loom::title_with_spans(
                 list,
@@ -8793,22 +8958,20 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 }
             } else {
                 // Loom deferred/rewrote the barriers after `note_barriers` ran: fail closed for POD.
-                crate::host::frame_compiler::mark_pod_fallback_reason(
-                    list.id(),
-                    crate::host::frame_compiler::PodFallbackReason::TexBarrier,
-                );
+                hit_cold = true;
+                mark_pod_tex_barrier_cold(list);
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
         if !read.textures.is_empty() && list.has_pending_discards() {
-            graph::observe_discard_barriers_on(list, &read.textures, &read.tex_res_spans);
+            observe_pending_discards_cold(list, read);
         }
         if has_side_effects {
             apply_side_effects_after(list, read, is_compute, do_clears, invalidates_twin);
         }
-        if read.has_cold && !read.aliased_discard_acqs.is_empty() {
-            graph::note_discard_acquisitions_on(list, &read.aliased_discard_acqs);
+        if read.has_cold {
+            note_discard_acqs_cold(list, &read.aliased_discard_acqs);
         }
         let full_after = after_full_state(
             after_full,
@@ -8836,6 +8999,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if read.has_cold {
             read.clear_cold();
         }
+        note_title_groups(hit_cold);
         read.orders_indirect
     })
 }
@@ -14883,5 +15047,68 @@ mod device_copy_source_tests {
         note_buf_fast(3);
         assert_eq!(BUF_FAST_CALLS.load(Relaxed), c0 + 1024);
         assert_eq!(BUF_FAST_SAME_RES_SKIPS.load(Relaxed), s0 + 3072);
+    }
+
+    #[test]
+    fn c9_barriers_reset_hot_scalars_preserves_copy_gen() {
+        use super::Read;
+
+        let mut r = Read::default();
+        r.copy_gen = 77;
+        r.dropped = [3, 9];
+        r.covered_reads = 11;
+        #[cfg(feature = "diagnostics")]
+        {
+            r.split_begins = 5;
+        }
+        r.widened = 13;
+        r.any_access = 17;
+        r.refused = 19;
+        r.orders_indirect = true;
+        r.has_full = true;
+        r.invalidates_twin = true;
+        r.tex_twin_hi = true;
+        r.tex_aliased_zero_hi = true;
+        r.has_cold = true;
+        r.has_tex_ro_noop = true;
+        r.tex_twin_mask = 0xdead_beef;
+        r.tex_aliased_zero_mask = 0xcafe_babe;
+
+        r.reset_hot_scalars();
+        assert_eq!(r.copy_gen, 77);
+        assert_eq!(r.dropped, [0, 0]);
+        assert_eq!(r.covered_reads, 0);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(r.split_begins, 0);
+        assert_eq!(r.widened, 0);
+        assert_eq!(r.any_access, 0);
+        assert_eq!(r.refused, 0);
+        assert!(!r.orders_indirect);
+        assert!(!r.has_full);
+        assert!(!r.invalidates_twin);
+        assert!(!r.tex_twin_hi);
+        assert!(!r.tex_aliased_zero_hi);
+        assert!(!r.has_cold);
+        assert!(!r.has_tex_ro_noop);
+        assert_eq!(r.tex_twin_mask, 0);
+        assert_eq!(r.tex_aliased_zero_mask, 0);
+    }
+
+    #[test]
+    fn c9_barriers_note_title_groups_batches_and_flushes_at_1024() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use super::{TITLE_GROUPS_COLD, TITLE_GROUPS_FAST, note_title_groups};
+
+        let f0 = TITLE_GROUPS_FAST.load(Relaxed);
+        let c0 = TITLE_GROUPS_COLD.load(Relaxed);
+        for i in 0..1023 {
+            note_title_groups(i % 4 == 0);
+        }
+        assert_eq!(TITLE_GROUPS_FAST.load(Relaxed), f0);
+        assert_eq!(TITLE_GROUPS_COLD.load(Relaxed), c0);
+        note_title_groups(false);
+        // 0, 4, ..., 1020 => 256 cold, 768 fast.
+        assert_eq!(TITLE_GROUPS_FAST.load(Relaxed), f0 + 768);
+        assert_eq!(TITLE_GROUPS_COLD.load(Relaxed), c0 + 256);
     }
 }
