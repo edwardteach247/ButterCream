@@ -3,7 +3,6 @@
 //! This bounds the lookup only. It cannot restore missing entries.
 //! Opt-in via `LARP_TITLE_WATCHDOG=table-probe`.
 
-#[allow(dead_code)] // Wired by coordinator in hooks.rs.
 pub const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 struct Probe {
@@ -58,7 +57,6 @@ impl Probe {
 
 /// Installs the opt-in AVX hash-probe loop guards when `LARP_TITLE_WATCHDOG=table-probe`.
 /// Caller must verify the image hash matches [`BUILD`] and title threads have not started.
-#[allow(dead_code)] // Wired by coordinator in hooks.rs.
 pub fn install(base: usize) {
     if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "table-probe") {
         return;

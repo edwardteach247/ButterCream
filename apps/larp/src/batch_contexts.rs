@@ -4,7 +4,6 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[allow(dead_code)] // Wired by coordinator in hooks.rs.
 pub const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const CALL: usize = 0x5ad_a160;
 const ORIGINAL: [u8; 5] = [0xe8, 0xdb, 0x4d, 0x5f, 0xff];
@@ -47,7 +46,6 @@ extern "system" fn batch_count(table: usize, buckets: u32, pool: u32, default: u
 
 /// Hooks the startup frame-batch context pool lookup at `base + 0x5ad_a160`.
 /// Caller must verify `hash == BUILD`, `base` maps that image, and title execution has not started.
-#[allow(dead_code)] // Wired by coordinator in hooks.rs.
 pub fn install(base: usize) {
     if base == 0 {
         tracing::warn!("frame batch pool expansion skipped: null title base");

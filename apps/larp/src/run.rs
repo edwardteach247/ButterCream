@@ -152,7 +152,23 @@ pub fn run(
     // GH #13: keep `dred-next-start` under the Safe-Mode-invariant `cache\pipelines`
     // root so a TDR arm from Safe Mode (`cache\safe-pipelines`) still activates on
     // the next normal launch (and vice versa).
-    larp_hle::modules::d3d12x::set_dred_mark_folder(cfg.cache_subdir("pipelines")?);
+    let dred_base = cfg.cache_subdir("pipelines")?;
+    let user_dred = std::env::var_os(larp_hle::gpu_details::SWITCH);
+    let gpu_details_cfg = larp_hle::gpu_details::GpuDetailsConfig::default();
+    if let Some(dred_val) = larp_hle::gpu_details::desired_dred_env(
+        &dred_base,
+        gpu_details_cfg,
+        user_dred.as_deref(),
+    ) {
+        // SAFETY: single-threaded startup before D3D12 device creation or title threads.
+        unsafe { std::env::set_var(larp_hle::gpu_details::SWITCH, dred_val) };
+        tracing::info!(
+            value = dred_val,
+            clean_exits_left = larp_hle::gpu_details::clean_exits_remaining(&dred_base),
+            "gpu_details: auto light-DRED armed for this launch"
+        );
+    }
+    larp_hle::modules::d3d12x::set_dred_mark_folder(dred_base.clone());
     // Set `pipelines` BEFORE `use_shader_cache` so `OnceLock` honors `LARP_PIPELINE_CACHE_DIR`.
     larp_hle::modules::d3d12x::use_pipeline_cache(pipelines_dir);
     larp_hle::modules::d3d12x::use_shader_cache(shaders_dir);
@@ -340,6 +356,8 @@ pub fn run(
     larp_hle::modules::gameinput::padcfg::load(&settings_file);
     crate::ps5_pro::apply_if_requested(&settings_file);
     larp_hle::settings::load(settings_file);
+    // Opt-in Reflex 2 Frame Warp (`LARP_FRAME_WARP=1`, default OFF).
+    larp_hle::framewarp::init_from_env();
     let mut original_cache: Option<Vec<u8>> = None;
     fn load_verified_original<'a>(
         cache: &'a mut Option<Vec<u8>>,
@@ -531,6 +549,7 @@ pub fn run(
     crate::hooks::global_cbuf_upload(&hash, image.base());
     crate::hooks::fw_pool_guard(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::frame_batch_take(&hash, image.base());
+    crate::hooks::wave17_title_hooks(&hash, image.base());
     crate::hooks::vtable_guard(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::underwater_glass(&hash, image.base());
     crate::hooks::phone_exposure(&hash, image.base());
@@ -554,6 +573,29 @@ pub fn run(
     crate::hooks::reflection_tiles(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     let settings_hooked = crate::hooks::settings(&hash, image.base());
+    // Sync `raw_reflections` with `larp_gpu::rrraw` and arm Beer BEFORE
+    // `rr_reflections::install` so `rr_reflections` skips bypass/car-paint patches
+    // when Beer owns reflection globals while keeping the `DESTROY` guard active.
+    let menu_raw_refl = larp_hle::settings::raw_reflections();
+    let env_raw_refl = std::env::var("LARP_RR_RAW").ok();
+    let rr_at_start = larp_hle::dlss::live()
+        && larp_hle::rr::asked()
+        && larp_hle::rr::active_backend().is_none();
+    if !larp_hle::settings::raw_reflections_active(
+        larp_hle::dlss::live(),
+        rr_at_start,
+        env_raw_refl.as_deref(),
+        menu_raw_refl,
+    ) {
+        larp_hle::rrraw::ask(false);
+    }
+    if build.is_some() {
+        // SAFETY: mapped retail image; no title thread runs yet; bytes verified inside `arm_at_boot`.
+        unsafe { larp_hle::beer::arm_at_boot(image.base(), rr_at_start) }
+            .map_err(anyhow::Error::msg)?;
+    } else {
+        larp_hle::rrraw::decline();
+    }
     // SAFETY: mapped retail image; no title thread runs yet; bytes verified inside `install`.
     unsafe { crate::rr_reflections::install(&hash, image.base(), image.info().size_of_image as usize, settings_hooked) };
     crate::hooks::ultra_reflection_ranges(&hash, image.base());
@@ -710,6 +752,12 @@ pub fn run(
     larp_hle::joinwake::at_exit();
     larp_hle::mips::viewkeep::log_summary();
     crate::subrender_order::at_exit();
+    let _ = larp_hle::gpu_details::record_run_outcome(
+        &dred_base,
+        gpu_details_cfg,
+        user_dred.as_deref(),
+        None,
+    );
     println!("title exited with {code}");
     Ok(())
 }

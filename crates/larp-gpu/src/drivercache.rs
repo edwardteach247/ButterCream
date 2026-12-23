@@ -502,7 +502,11 @@ fn run_probe_bounded() -> &'static str {
     if worker.is_err() {
         return "spawn failed";
     }
-    match recv.recv_timeout(Duration::from_secs(15)) {
+    let received = {
+        let _planned = crate::stall::planned_wait();
+        recv.recv_timeout(Duration::from_secs(15))
+    };
+    match received {
         Ok(true) => "compiled",
         Ok(false) => "compile failed",
         Err(RecvTimeoutError::Timeout) => "timed out",

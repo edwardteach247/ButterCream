@@ -819,7 +819,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_COMPILE_BANNER_MIN",
     "LARP_CRASH_EXIT_S",
     "LARP_DS_TRIGGER_VIBRATION",
-    "LARP_ENTITY_FAULT",
     "LARP_EXPERIMENTAL_VIRTUAL_HUD",
     "LARP_FEED_ON_STALL",
     "LARP_FIRST_PERSON_FOV",
@@ -828,7 +827,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_NULL_GUARDS",
     "LARP_PARACHUTE_GUARD",
     "LARP_RECGUARD",
-    "LARP_SCRIPT_FAULT",
     "LARP_STALL_FEEDS",
     "LARP_WIDE_BARS",
     "RAVANA_VEHICLE_MENU",
@@ -973,6 +971,28 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_IORING_V3",
     // V7 Stroke 5 (HA-PF1) zero-cache runtime-only env var.
     "LARP_ENCODE_PLACEMENT",
+    // Wave 17 runtime-only switches (`LARP_TITLE_WATCHDOG` listed above;
+    // `LARP_AUDIO_MMCSS` has no literal env read and is covered by `LARP_AUDIO_`;
+    // `LARP_FRAME_WARP_REACH` has no literal env read; `LARP_FRAME_WARP_MAX_DEG` is active).
+    "LARP_SCRIPT_GUARD",
+    "LARP_MOUSE_RAW_BATCH",
+    "LARP_FRAME_BATCH_POOL",
+    "LARP_DSTORAGE_BARRIER_PRIO",
+    "LARP_DSTORAGE_SHIELD",
+    "LARP_STREAM_SCORE",
+    "LARP_DSTORAGE_ZLIB_RECLAIM",
+    "LARP_COMPACT_TEXTURES",
+    "LARP_CACHE_GC",
+    "LARP_CACHE_GC_GRACE_DAYS",
+    "LARP_RESIDENCY_IDLE_LOW",
+    "LARP_STREAM_SPEED_RULE",
+    "LARP_RR_WATER",
+    "LARP_FRAME_WARP",
+    "LARP_FRAME_WARP_MAX_DEG",
+    "LARP_SNAPSHOT_SCATTER",
+    "LARP_UW_MAP",
+    "LARP_AUDIO_BUFFER_MS",
+    "LARP_RR_RAW",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
@@ -1251,7 +1271,15 @@ fn save_to_path(
 }
 
 pub(crate) fn flush() -> Option<io::Result<usize>> {
-    flush_loaded(MANIFEST.get()?, MAX_MANIFESTS)
+    let loaded = MANIFEST.get()?;
+    let result = flush_loaded(loaded, MAX_MANIFESTS);
+    if !matches!(result, Some(Err(_))) && !state_read(loaded).dirty {
+        let _ = crate::cache_gc::startup_drained();
+        if crate::cache_gc::ready() {
+            super::blobs::schedule_cache_gc(&loaded.path, decode_for_gc, write_whole, |_| {});
+        }
+    }
+    result
 }
 
 fn flush_loaded(loaded: &Loaded, max_kept: usize) -> Option<io::Result<usize>> {
@@ -1304,6 +1332,10 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
         entries.insert(key, (scope, name));
     }
     Some(entries)
+}
+
+fn decode_for_gc(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<HashMap<[u8; 16], [u8; 16]>> {
+    decode(bytes, identity).map(|entries| entries.into_iter().map(|(k, (_, name))| (k, name)).collect())
 }
 
 fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16], [u8; 16])>) -> Vec<u8> {
