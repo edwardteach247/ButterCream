@@ -415,6 +415,7 @@ static LARGE_ZLIB_MAX_US: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_SLOW_LOGS: AtomicU64 = AtomicU64::new(0);
 static LARGE_SCRATCH_HITS: AtomicU64 = AtomicU64::new(0);
 static LARGE_SCRATCH_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static LARGE_SCRATCH_OVER_CAP_ALLOCS: AtomicU64 = AtomicU64::new(0);
 static UNINIT_ALIGNED_ALLOCS: AtomicU64 = AtomicU64::new(0);
 static UNINIT_ALIGNED_BYTES: AtomicU64 = AtomicU64::new(0);
 static ZLIB_RS_FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -603,6 +604,7 @@ fn maybe_log_stage0_stats() {
         zlib_cache_io_skipped,
         large_scratch_hits = LARGE_SCRATCH_HITS.load(Ordering::Relaxed),
         large_scratch_allocs = LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed),
+        large_scratch_over_cap_allocs = LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed),
         uninit_aligned_allocs = uninit_allocs,
         uninit_aligned_bytes = UNINIT_ALIGNED_BYTES.load(Ordering::Relaxed),
         zlib_rs_fallbacks,
@@ -944,7 +946,7 @@ fn with_unbuf_aligned<R>(len: usize, align: usize, f: impl FnOnce(&mut AlignedBu
     let retain_cap = current_unbuf_retain_cap();
     if len > retain_cap {
         if len > UNBUFFERED_SCRATCH_CAP {
-            LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
+            LARGE_SCRATCH_OVER_CAP_ALLOCS.fetch_add(1, Ordering::Relaxed);
         }
         let mut fresh = AlignedBuf::new(len, align)?;
         return Some(f(&mut fresh));
@@ -2839,16 +2841,24 @@ impl BatchScratch {
             }
             None => {
                 let retain_cap = current_unbuf_retain_cap();
-                // Quantize pooled aligned allocations to 64 KiB steps (within `retain_cap`)
-                // so slightly varying sector-aligned reads reuse buffers instead of reallocating.
-                let want = if len <= retain_cap {
+                // Power-of-2 bucket pool-eligible >4 MiB aligned reads (clamped to `retain_cap`)
+                // so bursts across e.g. 4.04..6.82..9.31 MiB hit a warm 8/16 MiB slot instead of
+                // thrashing; keep <=4 MiB at 64 KiB steps to avoid over-allocating small reads.
+                let want = if len > UNBUFFERED_SCRATCH_CAP && len <= retain_cap {
+                    len.checked_next_power_of_two()
+                        .map_or(retain_cap, |w| w.min(retain_cap))
+                } else if len <= retain_cap {
                     len.checked_next_multiple_of(align.max(64 * 1024))
                         .map_or(len, |w| w.min(retain_cap))
                 } else {
                     len
                 };
                 if len > UNBUFFERED_SCRATCH_CAP {
-                    LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
+                    if len > retain_cap {
+                        LARGE_SCRATCH_OVER_CAP_ALLOCS.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 AlignedBuf::new(want, align)?
             }
@@ -2862,23 +2872,46 @@ impl BatchScratch {
         self.in_use_bytes = self.in_use_bytes.saturating_sub(used_len);
         let retain_cap = current_unbuf_retain_cap();
         let cap = buf.cap();
-        if self.aligned_bufs.len() >= WORK_BATCH_BULK || cap == 0 || cap > retain_cap {
+        if cap == 0 || cap > retain_cap {
             return;
         }
         let is_large = cap > UNBUFFERED_SCRATCH_CAP;
-        if is_large
-            && self.aligned_bufs.iter().any(|b| b.cap() > UNBUFFERED_SCRATCH_CAP)
-        {
+        // Keep-largest single >4 MiB slot: drop incoming <= existing, otherwise
+        // replace the smaller slot (accounting for its freed bytes against `total_cap`).
+        let (replace_idx, replace_cap) = if is_large {
+            match self
+                .aligned_bufs
+                .iter()
+                .enumerate()
+                .find(|(_, b)| b.cap() > UNBUFFERED_SCRATCH_CAP)
+            {
+                Some((_, existing)) if existing.cap() >= cap => return,
+                Some((i, existing)) => (Some(i), existing.cap()),
+                None => (None, 0),
+            }
+        } else {
+            (None, 0)
+        };
+        if replace_idx.is_none() && self.aligned_bufs.len() >= WORK_BATCH_BULK {
             return;
         }
         let total_cap = batch_scratch_total_cap(retain_cap);
-        if is_large && self.total_capacity().saturating_add(cap) > total_cap {
-            // Only evict plain `Vec<u8>` buffers if aligned buffers alone leave
-            // room for the single hot large `AlignedBuf` within `total_cap`.
-            let aligned_total: usize = self.aligned_bufs.iter().map(AlignedBuf::cap).sum();
+        let projected_total = self
+            .total_capacity()
+            .saturating_sub(replace_cap)
+            .saturating_add(cap);
+        if is_large && projected_total > total_cap {
+            // Only evict plain `Vec<u8>` buffers if aligned buffers alone (after
+            // swapping out any smaller large slot) leave room within `total_cap`.
+            let aligned_total: usize = self
+                .aligned_bufs
+                .iter()
+                .map(AlignedBuf::cap)
+                .sum::<usize>()
+                .saturating_sub(replace_cap);
             if aligned_total.saturating_add(cap) <= total_cap {
-                let mut total = self.total_capacity();
-                while total.saturating_add(cap) > total_cap && !self.bufs.is_empty() {
+                let mut total = projected_total;
+                while total > total_cap && !self.bufs.is_empty() {
                     let victim = self
                         .bufs
                         .iter()
@@ -2891,7 +2924,15 @@ impl BatchScratch {
                 }
             }
         }
-        if self.total_capacity().saturating_add(cap) <= total_cap {
+        if self
+            .total_capacity()
+            .saturating_sub(replace_cap)
+            .saturating_add(cap)
+            <= total_cap
+        {
+            if let Some(i) = replace_idx {
+                self.aligned_bufs.swap_remove(i);
+            }
             self.aligned_bufs.push(buf);
         }
     }
@@ -8444,19 +8485,32 @@ mod queue_tests {
         assert_eq!(batch_scratch_total_cap(8 << 20), 12 << 20);
         assert_eq!(batch_scratch_total_cap(16 << 20), 24 << 20);
 
-        // `BatchScratch` retains at most ONE large (>4 MiB) aligned or plain buffer per worker.
+        // `BatchScratch` retains at most ONE large (>4 MiB) aligned or plain buffer per worker,
+        // keeping the larger aligned buffer when a bigger >4 MiB bucket arrives.
+        let _cap_guard = LARGE_UNBUF_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_cap = LARGE_UNBUF_CAP.swap(LARGE_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
         let mut bs = BatchScratch::new();
         let a1 = bs.take_aligned(7 << 20, 4096).unwrap();
-        let a2 = bs.take_aligned(8 << 20, 4096).unwrap();
-        let a1_ptr = a1.as_ptr();
+        let a2 = bs.take_aligned(9 << 20, 4096).unwrap();
+        assert_eq!(a1.cap(), 8 << 20, "7 MiB read buckets to 8 MiB");
+        assert_eq!(a2.cap(), 16 << 20, "9 MiB read buckets to 16 MiB");
+        let a2_ptr = a2.as_ptr();
         bs.give_aligned(a1, 7 << 20);
-        bs.give_aligned(a2, 8 << 20);
+        bs.give_aligned(a2, 9 << 20);
         assert_eq!(bs.aligned_bufs.len(), 1, "at most 1 >4 MiB aligned buf retained per worker");
+        assert_eq!(bs.aligned_bufs[0].cap(), 16 << 20, "give_aligned ratchets up to larger 16 MiB buf");
         assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
-        let reused = bs.take_aligned(6 << 20, 4096).unwrap();
-        assert_eq!(reused.as_ptr(), a1_ptr, "smaller large read reuses warm 7 MiB buf");
-        bs.give_aligned(reused, 6 << 20);
+        let smaller = bs.take_aligned(5 << 20, 4096).unwrap();
+        assert_eq!(smaller.as_ptr(), a2_ptr, "smaller large read reuses warm 16 MiB buf");
+        bs.give_aligned(smaller, 5 << 20);
+        let extra_8m = bs.take_aligned(5 << 20, 4096).unwrap();
+        assert_eq!(extra_8m.as_ptr(), a2_ptr);
+        let extra_small = bs.take_aligned(6 << 20, 4096).unwrap();
+        assert_eq!(extra_small.cap(), 8 << 20);
+        bs.give_aligned(extra_8m, 5 << 20);
+        bs.give_aligned(extra_small, 6 << 20);
+        assert_eq!(bs.aligned_bufs.len(), 1);
+        assert_eq!(bs.aligned_bufs[0].as_ptr(), a2_ptr, "smaller 8 MiB buf must not replace 16 MiB");
         let v1 = bs.take_retained(6 << 20);
         let v2 = bs.take_retained(6 << 20);
         bs.give_retained(v1, 6 << 20);
@@ -8472,6 +8526,9 @@ mod queue_tests {
         let m1 = bs.take_aligned(7 << 20, 4096).unwrap();
         let m2 = bs.take_aligned(8 << 20, 4096).unwrap();
         let m3 = bs.take_aligned(9 << 20, 4096).unwrap();
+        assert_eq!(m1.cap(), 8 << 20, "7 MiB buckets to 8 MiB under 16 GiB calm cap");
+        assert_eq!(m2.cap(), 8 << 20);
+        assert_eq!(m3.cap(), 9 << 20, "over-cap 9 MiB read stays unbucketed");
         let m1_ptr = m1.as_ptr();
         bs.give_aligned(m3, 9 << 20);
         assert!(!bs.holding(), "8 MiB mid cap must drop 9 MiB aligned buf immediately");
@@ -8480,7 +8537,7 @@ mod queue_tests {
         assert_eq!(bs.aligned_bufs.len(), 1, "16 GiB calm retains at most 1 <=8 MiB aligned buf");
         assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_MID);
         let m_reused = bs.take_aligned(5 << 20, 4096).unwrap();
-        assert_eq!(m_reused.as_ptr(), m1_ptr, "16 GiB calm reuses warm 7 MiB buf");
+        assert_eq!(m_reused.as_ptr(), m1_ptr, "16 GiB calm reuses warm 8 MiB buf");
         bs.give_aligned(m_reused, 5 << 20);
         assert!(bs.release_idle() > 0);
         assert!(!bs.holding());
@@ -8488,6 +8545,7 @@ mod queue_tests {
         // Tight cap (4 MiB) drops >4 MiB buffers immediately (pressure/tight-headroom safety).
         LARGE_UNBUF_CAP.store(UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
         let big = bs.take_aligned(6 << 20, 4096).unwrap();
+        assert_eq!(big.cap(), 6 << 20, "over-cap 6 MiB read stays unbucketed under 4 MiB cap");
         bs.give_aligned(big, 6 << 20);
         assert!(!bs.holding(), "4 MiB tight cap must drop 6 MiB aligned buf immediately");
 
@@ -8506,13 +8564,13 @@ mod queue_tests {
         let hot = bs_evict.take_aligned(6 << 20, 4096).unwrap();
         let hot_ptr = hot.as_ptr();
         bs_evict.give_aligned(hot, 6 << 20);
-        assert_eq!(bs_evict.aligned_bufs.len(), 1, "6 MiB AlignedBuf must be retained despite plain bufs");
+        assert_eq!(bs_evict.aligned_bufs.len(), 1, "bucketed 8 MiB AlignedBuf must be retained despite plain bufs");
         assert!(
             bs_evict.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_MID,
             "evicting plain bufs must enforce 12 MiB total cap"
         );
         let hot_reused = bs_evict.take_aligned(6 << 20, 4096).unwrap();
-        assert_eq!(hot_reused.as_ptr(), hot_ptr, "re-take must reuse retained 6 MiB AlignedBuf");
+        assert_eq!(hot_reused.as_ptr(), hot_ptr, "re-take must reuse retained 8 MiB AlignedBuf");
         bs_evict.give_aligned(hot_reused, 6 << 20);
         assert!(bs_evict.release_idle() > 0);
 
@@ -8545,11 +8603,159 @@ mod queue_tests {
             bs_trim.tracker.note(2 << 20);
             freed += bs_trim.trim_at(t0 + scratch::WINDOW * (w + 1));
         }
-        assert_eq!(freed, 4 << 20, "trim_at must drop 4 MiB plain Vec before 6 MiB AlignedBuf");
+        assert_eq!(freed, 4 << 20, "trim_at must drop 4 MiB plain Vec before 8 MiB AlignedBuf");
         assert_eq!(bs_trim.bufs.len(), 0);
         assert_eq!(bs_trim.aligned_bufs.len(), 1);
         assert_eq!(bs_trim.aligned_bufs[0].as_ptr(), t_aligned_ptr);
         assert!(bs_trim.release_idle() > 0);
+
+        LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
+    }
+
+    static LARGE_UNBUF_CAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn batch_scratch_large_pow2_bucket_and_over_cap_stats() {
+        let _cap_guard = LARGE_UNBUF_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cap = LARGE_UNBUF_CAP.swap(LARGE_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        let mut bs = BatchScratch::new();
+
+        // 32 GiB calm (retain_cap = 16 MiB, total_cap = 24 MiB).
+        let h0 = LARGE_SCRATCH_HITS.load(Ordering::Relaxed);
+        let a0 = LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed);
+        let o0 = LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed);
+
+        let b_4_1 = bs.take_aligned((4 << 20) + (100 << 10), 4096).unwrap();
+        assert_eq!(b_4_1.cap(), 8 << 20, "4.1 MiB buckets to 8 MiB");
+        let ptr_8m = b_4_1.as_ptr();
+        bs.give_aligned(b_4_1, (4 << 20) + (100 << 10));
+        assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
+        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a0, 1);
+        assert_eq!(LARGE_SCRATCH_HITS.load(Ordering::Relaxed) - h0, 0);
+        assert_eq!(LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed) - o0, 0);
+
+        let b_6_5 = bs.take_aligned((6 << 20) + (512 << 10), 4096).unwrap();
+        assert_eq!(b_6_5.as_ptr(), ptr_8m, "6.5 MiB hits warm 8 MiB bucket");
+        assert_eq!(LARGE_SCRATCH_HITS.load(Ordering::Relaxed) - h0, 1);
+        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a0, 1);
+
+        let b_9_3 = bs.take_aligned((9 << 20) + (300 << 10), 4096).unwrap();
+        assert_eq!(b_9_3.cap(), 16 << 20, "9.3 MiB buckets to 16 MiB");
+        let ptr_16m = b_9_3.as_ptr();
+        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a0, 2);
+        assert_eq!(LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed) - o0, 0);
+
+        bs.give_aligned(b_6_5, (6 << 20) + (512 << 10));
+        bs.give_aligned(b_9_3, (9 << 20) + (300 << 10));
+        assert_eq!(bs.aligned_bufs.len(), 1);
+        assert_eq!(bs.aligned_bufs[0].cap(), 16 << 20, "give_aligned replaces 8 MiB with 16 MiB");
+        assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
+
+        let b_12 = bs.take_aligned(12 << 20, 4096).unwrap();
+        assert_eq!(b_12.as_ptr(), ptr_16m, "12 MiB hits warm 16 MiB bucket");
+        assert_eq!(LARGE_SCRATCH_HITS.load(Ordering::Relaxed) - h0, 2);
+        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a0, 2);
+        bs.give_aligned(b_12, 12 << 20);
+        assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
+
+        // Over-cap request (17.56 MiB > 16 MiB) counts in OVER_CAP, stays unbucketed,
+        // and is dropped immediately without evicting the warm 16 MiB slot.
+        let over_len: usize = (17 << 20) + (573 << 10);
+        let expected_over = over_len.next_multiple_of(4096);
+        let b_over = bs.take_aligned(over_len, 4096).unwrap();
+        assert_eq!(b_over.cap(), expected_over);
+        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a0, 2);
+        assert_eq!(LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed) - o0, 1);
+        bs.give_aligned(b_over, over_len);
+        assert_eq!(bs.aligned_bufs.len(), 1);
+        assert_eq!(bs.aligned_bufs[0].as_ptr(), ptr_16m);
+        assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
+        assert!(bs.release_idle() > 0);
+
+        // Replacing 8 MiB -> 16 MiB accounts for freed 8 MiB:
+        // (1) No plain eviction when 8 + 4 + 4 -> 16 + 4 + 4 = 24 MiB fits exactly.
+        let mut bs_exact = BatchScratch::new();
+        for sz in [4 << 20, 4 << 20] {
+            bs_exact.give_retained(Vec::with_capacity(sz), 0);
+        }
+        let ex_8m = bs_exact.take_aligned(5 << 20, 4096).unwrap();
+        let ex_16m = bs_exact.take_aligned(9 << 20, 4096).unwrap();
+        bs_exact.give_aligned(ex_8m, 5 << 20);
+        bs_exact.give_aligned(ex_16m, 9 << 20);
+        assert_eq!(bs_exact.bufs.len(), 2, "must not evict plain bufs when replacement fits total_cap");
+        assert_eq!(bs_exact.aligned_bufs.len(), 1);
+        assert_eq!(bs_exact.aligned_bufs[0].cap(), 16 << 20);
+        assert_eq!(bs_exact.total_capacity(), BATCH_SCRATCH_MAX_BYTES_AMPLE);
+        assert!(bs_exact.release_idle() > 0);
+
+        // (2) Evicts only minimal plain bufs when small aligned + replacement exceed total_cap.
+        let mut bs_rep_evict = BatchScratch::new();
+        for sz in [4 << 20, 4 << 20, 2 << 20] {
+            bs_rep_evict.give_retained(Vec::with_capacity(sz), 0);
+        }
+        let re_2m = bs_rep_evict.take_aligned(2 << 20, 4096).unwrap();
+        let re_8m = bs_rep_evict.take_aligned(5 << 20, 4096).unwrap();
+        let re_16m = bs_rep_evict.take_aligned(9 << 20, 4096).unwrap();
+        bs_rep_evict.give_aligned(re_2m, 2 << 20);
+        bs_rep_evict.give_aligned(re_8m, 5 << 20);
+        bs_rep_evict.give_aligned(re_16m, 9 << 20);
+        assert_eq!(bs_rep_evict.aligned_bufs.len(), 2);
+        assert!(bs_rep_evict.aligned_bufs.iter().any(|b| b.cap() == 16 << 20));
+        assert_eq!(bs_rep_evict.bufs.len(), 1, "only minimal plain bufs evicted to stay <= 24 MiB");
+        assert!(bs_rep_evict.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
+        assert!(bs_rep_evict.release_idle() > 0);
+
+        // (3) Feasibility guard on replacement: keep existing 8 MiB and plain buf if non-large
+        // aligned buffers alone leave no room for 16 MiB.
+        let mut bs_rep_nofit = BatchScratch::new();
+        bs_rep_nofit.give_retained(Vec::with_capacity(2 << 20), 0);
+        let nf_4a = bs_rep_nofit.take_aligned(4 << 20, 4096).unwrap();
+        let nf_4b = bs_rep_nofit.take_aligned(4 << 20, 4096).unwrap();
+        let nf_2 = bs_rep_nofit.take_aligned(2 << 20, 4096).unwrap();
+        let nf_8 = bs_rep_nofit.take_aligned(5 << 20, 4096).unwrap();
+        let nf_16 = bs_rep_nofit.take_aligned(9 << 20, 4096).unwrap();
+        bs_rep_nofit.give_aligned(nf_4a, 4 << 20);
+        bs_rep_nofit.give_aligned(nf_4b, 4 << 20);
+        bs_rep_nofit.give_aligned(nf_2, 2 << 20);
+        bs_rep_nofit.give_aligned(nf_8, 5 << 20);
+        bs_rep_nofit.give_aligned(nf_16, 9 << 20);
+        assert_eq!(bs_rep_nofit.bufs.len(), 1, "plain buf stays when replacement cannot fit");
+        assert!(bs_rep_nofit.aligned_bufs.iter().any(|b| b.cap() == 8 << 20));
+        assert!(bs_rep_nofit.aligned_bufs.iter().all(|b| b.cap() < (16 << 20)));
+        assert!(bs_rep_nofit.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
+        assert!(bs_rep_nofit.release_idle() > 0);
+
+        // 16 GiB calm (retain_cap = 8 MiB, total_cap = 12 MiB).
+        LARGE_UNBUF_CAP.store(MID_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        let a_mid = LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed);
+        let o_mid = LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed);
+        let mid_ok = bs.take_aligned((4 << 20) + (100 << 10), 4096).unwrap();
+        assert_eq!(mid_ok.cap(), 8 << 20);
+        bs.give_aligned(mid_ok, (4 << 20) + (100 << 10));
+        assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_MID);
+        let mid_over = bs.take_aligned(9 << 20, 4096).unwrap();
+        assert_eq!(mid_over.cap(), 9 << 20);
+        bs.give_aligned(mid_over, 9 << 20);
+        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a_mid, 1);
+        assert_eq!(LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed) - o_mid, 1);
+        assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_MID);
+        assert!(bs.release_idle() > 0);
+
+        // Pressure / tight host (retain_cap = 4 MiB, total_cap = 8 MiB): >4 MiB never pooled,
+        // <=4 MiB stays at 64 KiB quantization.
+        LARGE_UNBUF_CAP.store(UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        let a_tight = LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed);
+        let o_tight = LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed);
+        let tight_small = bs.take_aligned((3 << 20) + (900 << 10), 4096).unwrap();
+        assert_eq!(tight_small.cap(), (3 << 20) + (960 << 10), "<=4 MiB keeps 64 KiB quantization");
+        bs.give_aligned(tight_small, (3 << 20) + (900 << 10));
+        let tight_over = bs.take_aligned((4 << 20) + (100 << 10), 4096).unwrap();
+        assert_eq!(tight_over.cap(), (4 << 20) + (100 << 10));
+        bs.give_aligned(tight_over, (4 << 20) + (100 << 10));
+        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a_tight, 0);
+        assert_eq!(LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed) - o_tight, 1);
+        assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_TIGHT);
+        assert!(bs.release_idle() > 0);
 
         LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
     }
