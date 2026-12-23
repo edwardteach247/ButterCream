@@ -3,16 +3,23 @@
 //! kept in its history: it shows as small black squares that fade over a few
 //! frames (near the sun, on car paint, on glass). The title's own textures are
 //! never written: a pooled float texture of the same format gets every texel of
-//! the render area, with each non-finite component replaced by 0 (and, for the
-//! colour, each negative one by 0), and DLSS reads that copy instead.
+//! the render area, and DLSS reads that copy instead.
+//!
+//! For colour inputs, `LARP_DLSS_FIREFLY_CLAMP` (default on; `=0` reverts to
+//! legacy NaN-only zeroing) replaces non-finite RGB and isolated HDR firefly
+//! spikes (`mx > 1024.0 || (mx > 64.0 && mx > mn * 8.0 + 16.0)`) with a
+//! 4-neighbor finite average (hue-preserving clamp at `64.0`, zero only when
+//! all 4 neighbors are also non-finite). Motion vectors always use bitwise
+//! non-finite -> `0.0` so signed negative vectors are preserved.
 //!
 //! Only float formats are copied; a unorm input cannot hold a NaN and is passed
 //! through. `LARP_DLSS_SANITIZE=0` (or `off`, `false`, `no`) binds the title's
 //! textures as before.
 //!
 //! Ported from `71-larp-gabagool` `8621dd0` / `20-tequila` `0bda4d6` (GPL-3.0-or-later);
-//! root signature serialized on the host and bitwise IEEE-754 finite check used for
-//! Wine/vkd3d-shader compatibility.
+//! firefly predicate and 4-neighbor replacement match `xess.rs` (`51-larp-battlemage`
+//! `f49af38`, GPL-3.0-or-later). Root signature serialized on the host and bitwise
+//! IEEE-754 finite check used for Wine/vkd3d-shader compatibility.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -29,6 +36,7 @@ const VIEWS: u32 = 2;
 const CONSTANTS: u32 = 3;
 const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 const NON_NEGATIVE: u32 = 1;
+const FIREFLY_CLAMP: u32 = 2;
 
 // Root signature is serialized on the host (`root_signature`) rather than via
 // `[RootSignature(...)]`, which Wine's `vkd3d-shader` drops.
@@ -42,6 +50,8 @@ cbuffer Constants : register(b0)
 Texture2D<float4> source_in : register(t0);
 RWTexture2D<float4> clean_out : register(u0);
 
+static const float HDR_CAP = 64.0;
+
 float clean(float v, bool non_negative)
 {
     // Bitwise IEEE-754 exponent check: catches NaN, +Inf and -Inf without SM 5 `isfinite`.
@@ -50,15 +60,103 @@ float clean(float v, bool non_negative)
     return non_negative ? max(v, 0.0) : v;
 }
 
+bool is_nonfinite_rgb(float3 rgb)
+{
+    uint3 b = asuint(rgb);
+    return any((b & 0x7f800000u) == 0x7f800000u);
+}
+
+bool is_firefly_rgb(float3 rgb, float cap)
+{
+    if (is_nonfinite_rgb(rgb)) return true;
+    float mx = max(rgb.x, max(rgb.y, rgb.z));
+    float mn = max(0.0, min(rgb.x, min(rgb.y, rgb.z)));
+    if (mx > 1024.0) return true;
+    if (mx > cap && mx > mn * 8.0 + 16.0) return true;
+    return false;
+}
+
+float3 clamp_hdr(float3 rgb, float cap)
+{
+    rgb = max(rgb, 0.0.xxx);
+    float mx = max(rgb.x, max(rgb.y, rgb.z));
+    if (mx > cap)
+        rgb *= (cap / mx);
+    return rgb;
+}
+
 [numthreads(8, 8, 1)]
 void larp_dlss_sanitize(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= width || id.y >= height)
         return;
     bool non_negative = (flags & 1u) != 0u;
+    bool firefly_clamp = non_negative && ((flags & 2u) != 0u);
     float4 v = source_in.Load(int3(id.xy, 0));
-    clean_out[id.xy] = float4(clean(v.x, non_negative), clean(v.y, non_negative),
-                              clean(v.z, non_negative), clean(v.w, non_negative));
+    if (!firefly_clamp)
+    {
+        clean_out[id.xy] = float4(clean(v.x, non_negative), clean(v.y, non_negative),
+                                  clean(v.z, non_negative), clean(v.w, non_negative));
+        return;
+    }
+    bool nonfin = is_nonfinite_rgb(v.xyz);
+    float3 rgb;
+    if (nonfin || is_firefly_rgb(v.xyz, HDR_CAP))
+    {
+        float3 sum = 0.0.xxx;
+        float cnt = 0.0;
+        int2 p = int2(id.xy);
+        int2 lim = int2(width - 1, height - 1);
+        int2 offs[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+        [unroll]
+        for (int i = 0; i < 4; ++i)
+        {
+            int2 q = clamp(p + offs[i], int2(0, 0), lim);
+            float3 n = source_in.Load(int3(q, 0)).xyz;
+            if (!is_firefly_rgb(n, HDR_CAP))
+            {
+                sum += clamp_hdr(n, HDR_CAP);
+                cnt += 1.0;
+            }
+        }
+        if (nonfin)
+        {
+            if (cnt > 0.0)
+            {
+                rgb = sum / cnt;
+            }
+            else
+            {
+                float3 fsum = 0.0.xxx;
+                float fcnt = 0.0;
+                [unroll]
+                for (int i = 0; i < 4; ++i)
+                {
+                    int2 q = clamp(p + offs[i], int2(0, 0), lim);
+                    float3 n = source_in.Load(int3(q, 0)).xyz;
+                    if (!is_nonfinite_rgb(n))
+                    {
+                        fsum += clamp_hdr(n, HDR_CAP);
+                        fcnt += 1.0;
+                    }
+                }
+                rgb = (fcnt > 0.0) ? (fsum / fcnt) : 0.0.xxx;
+            }
+        }
+        else if (cnt >= 3.0)
+        {
+            rgb = sum / cnt;
+        }
+        else
+        {
+            rgb = clamp_hdr(v.xyz, HDR_CAP);
+        }
+    }
+    else
+    {
+        rgb = clamp_hdr(v.xyz, HDR_CAP);
+    }
+    clean_out[id.xy] = float4(rgb, clean(v.w, true));
 }
 "#;
 
@@ -79,14 +177,36 @@ fn enabled_for(value: Option<&str>) -> bool {
     !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
 }
 
+fn flags_for(kind: Kind, firefly_clamp: bool) -> u32 {
+    match kind {
+        Kind::Color => {
+            if firefly_clamp {
+                NON_NEGATIVE | FIREFLY_CLAMP
+            } else {
+                NON_NEGATIVE
+            }
+        }
+        Kind::Vectors => 0,
+    }
+}
+
+/// Whether 4-neighbor replacement and HDR firefly clamping run on colour inputs
+/// (`LARP_DLSS_FIREFLY_CLAMP`, default on; `=0` reverts to legacy NaN-only zeroing).
+pub(super) fn firefly_clamp() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled_for(std::env::var("LARP_DLSS_FIREFLY_CLAMP").ok().as_deref()))
+}
+
 /// Whether the copies are made (`LARP_DLSS_SANITIZE`, default on).
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = enabled_for(std::env::var("LARP_DLSS_SANITIZE").ok().as_deref());
+        let firefly_clamp = firefly_clamp();
         tracing::info!(
             on,
-            "DLSS: non-finite colour and motion vectors are cleaned before DLSS and RR (LARP_DLSS_SANITIZE)"
+            firefly_clamp,
+            "DLSS: non-finite colour and motion vectors are cleaned before DLSS and RR (LARP_DLSS_SANITIZE, LARP_DLSS_FIREFLY_CLAMP)"
         );
         on
     })
@@ -340,7 +460,7 @@ pub(super) fn record(
     let out = acquire_output(device, Key { kind, format, size })?;
     let heap = acquire_heap(device)?;
     let [width, height] = area(render, size);
-    let words: [u32; 3] = [width, height, if kind == Kind::Color { NON_NEGATIVE } else { 0 }];
+    let words: [u32; 3] = [width, height, flags_for(kind, firefly_clamp())];
     crate::barriers::loom_work(list);
     list.mark_gpu_work();
     crate::cardzones::own(list, "layer: DLSS input cleaning");
@@ -405,7 +525,28 @@ mod tests {
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect();
         assert!(!code.contains("isfinite("));
+        assert!(!code.contains("isnan("));
+        assert!(!code.contains("isinf("));
         assert!(!code.contains("[RootSignature("));
+    }
+
+    #[test]
+    fn firefly_clamp_defaults_on_unless_disabled() {
+        assert!(enabled_for(None));
+        for on in ["", "1", "on", " TRUE ", "yes"] {
+            assert!(enabled_for(Some(on)), "{on:?}");
+        }
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert!(!enabled_for(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn flags_encoding_matches_kind_and_firefly_clamp() {
+        assert_eq!(flags_for(Kind::Color, true), NON_NEGATIVE | FIREFLY_CLAMP);
+        assert_eq!(flags_for(Kind::Color, false), NON_NEGATIVE);
+        assert_eq!(flags_for(Kind::Vectors, true), 0);
+        assert_eq!(flags_for(Kind::Vectors, false), 0);
     }
 
     #[test]
