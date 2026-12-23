@@ -2081,7 +2081,22 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();
+    crate::stream_speed::frame(None);
     original(token)
+}
+
+/// Installs Wave 17 title-side hooks before any title thread starts:
+/// - `batch_contexts` (frame-job context pool expansion, `LARP_FRAME_BATCH_POOL`)
+/// - `watchdog_table` (opt-in `LARP_TITLE_WATCHDOG=table-probe` AVX probe guard)
+/// - `stream_speed` (`LARP_STREAM_SCORE` / `LARP_STREAM_SPEED_RULE`)
+pub fn wave17_title_hooks(blake3_hex: &str, base: usize) {
+    if blake3_hex == crate::batch_contexts::BUILD {
+        crate::batch_contexts::install(base);
+    }
+    if blake3_hex == crate::watchdog_table::BUILD {
+        crate::watchdog_table::install(base);
+    }
+    crate::stream_speed::install(blake3_hex, base);
 }
 
 /// Detours the title's in-game tick and its render thread's posting of a

@@ -286,6 +286,62 @@ fn stack_reason(said: u32) -> Option<&'static str> {
     }
 }
 
+/// How many planned waits are under way ([`planned_wait`]).
+static PLANNED: AtomicU32 = AtomicU32::new(0);
+
+/// A wait of ours under way that is meant to take long.
+#[must_use = "the wait is planned while this lives"]
+pub(crate) struct PlannedWait(&'static AtomicU32);
+
+impl Drop for PlannedWait {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Marks a wait that holds frames on purpose (such as a driver cache probe)
+/// while the returned guard lives, capped at [`PLANNED_MOST`] (`610 s`).
+pub(crate) fn planned_wait() -> PlannedWait {
+    planned_in(&PLANNED)
+}
+
+fn planned_in(count: &'static AtomicU32) -> PlannedWait {
+    count.fetch_add(1, Relaxed);
+    PlannedWait(count)
+}
+
+/// Longest consecutive duration planned waits suppress stall reports (`610 s`).
+const PLANNED_MOST: std::time::Duration = std::time::Duration::from_secs(610);
+
+#[derive(Default)]
+struct PlannedSince(Option<std::time::Instant>);
+
+impl PlannedSince {
+    fn holds(&mut self, marks: u32, now: std::time::Instant) -> bool {
+        if marks == 0 {
+            self.0 = None;
+            return false;
+        }
+        now.duration_since(*self.0.get_or_insert(now)) < PLANNED_MOST
+    }
+}
+
+/// Whether the stall thread queries the device for a removal now: once a
+/// second from the first stall report on, until a frame begins again.
+fn removal_check_due(said: u32, s: u64, checked_s: u64) -> bool {
+    said > 0 && s > checked_s
+}
+
+/// Optional post-report device-removal callback registered by `host.rs`
+/// (`host::fail_if_removed_in_stall(elapsed_s, frame)`).
+static REMOVAL_CHECK: std::sync::OnceLock<fn(u64, u64)> = std::sync::OnceLock::new();
+
+/// Registers the once-per-second post-stall-report device-removal check.
+#[allow(dead_code)] // Registered by Wave 17 Glue Worker B in host.rs.
+pub(crate) fn removal_check_from(check: fn(u64, u64)) {
+    let _ = REMOVAL_CHECK.set(check);
+}
+
 /// Starts the stall/lease/VRAM-sample watcher threads, once.
 /// Always starts even when `LARP_STALL_S=0` so `COARSE`, `SubmissionStall`
 /// watchdog lease tracking, and spill trims stay active; only stall reports
@@ -306,6 +362,8 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0u32;
+            let mut checked_s = 0u64;
+            let mut planned = PlannedSince::default();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 crate::host::tick();
@@ -322,14 +380,27 @@ pub(crate) fn start() {
                     crate::host::feed_title_watchdog();
                 }
                 let now = crate::frame::current();
+                if planned.holds(PLANNED.load(Relaxed), std::time::Instant::now()) {
+                    (frame, since, said, checked_s, last_fed) =
+                        (now, std::time::Instant::now(), 0, 0, None);
+                    continue;
+                }
                 if now != frame {
-                    (frame, since, said, last_fed) = (now, std::time::Instant::now(), 0, None);
+                    (frame, since, said, checked_s, last_fed) =
+                        (now, std::time::Instant::now(), 0, 0, None);
                     continue;
                 }
                 let limit = after_s();
                 let s = since.elapsed().as_secs();
-                if limit > 0 && ((said == 0 && s >= limit) || (said == 1 && s >= 3 * limit)) {
-                    said += 1;
+                let report = limit > 0 && ((said == 0 && s >= limit) || (said == 1 && s >= 3 * limit));
+                said += u32::from(report);
+                if removal_check_due(said, s, checked_s) {
+                    checked_s = s;
+                    if let Some(check) = REMOVAL_CHECK.get() {
+                        check(s, frame);
+                    }
+                }
+                if report {
                     say(&format!("no frame begun for {s} s (frame {frame})"));
                     if let Some(reason) = stack_reason(said) {
                         stacks(reason);
@@ -1133,5 +1204,30 @@ mod submission_stall_tests {
             removing.see(32_000, u64::MAX, 26, true, (6, 5)),
             CardWatchSeen::Ended { stood_ms: 31_000, end: StallEnd::Removed }
         );
+    }
+
+    #[test]
+    fn planned_wait_holds_until_drop_or_610s_cap() {
+        let count = Box::leak(Box::new(AtomicU32::new(0)));
+        let mut since = PlannedSince::default();
+        let t0 = std::time::Instant::now();
+        assert!(!since.holds(count.load(Relaxed), t0));
+        let guard = planned_in(count);
+        assert!(since.holds(count.load(Relaxed), t0));
+        assert!(since.holds(count.load(Relaxed), t0 + std::time::Duration::from_secs(609)));
+        assert!(!since.holds(count.load(Relaxed), t0 + PLANNED_MOST));
+        drop(guard);
+        assert_eq!(count.load(Relaxed), 0);
+        assert!(!since.holds(count.load(Relaxed), t0 + std::time::Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn removal_check_due_runs_once_per_second_after_first_report() {
+        assert!(!removal_check_due(0, 19, 0));
+        assert!(!removal_check_due(0, 25, 0));
+        assert!(removal_check_due(1, 20, 0));
+        assert!(!removal_check_due(1, 20, 20));
+        assert!(removal_check_due(1, 21, 20));
+        assert!(removal_check_due(2, 60, 59));
     }
 }

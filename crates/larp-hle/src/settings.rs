@@ -987,7 +987,26 @@ fn ours_status(target: Target) -> String {
     }
 }
 
-pub use extra::{set_by_menu, shader_heap_is};
+pub use extra::{raw_reflections_active, set_by_menu, shader_heap_is};
+pub(crate) use file::{read_ini_for_cas, save_ini_checked};
+
+/// Cached `raw_reflections` menu choice (`menu_style.ini`, default `true` = on).
+static RAW_REFLECTIONS: AtomicBool = AtomicBool::new(true);
+
+/// Whether `raw_reflections` is enabled in the settings menu (default `true`).
+pub fn raw_reflections() -> bool {
+    RAW_REFLECTIONS.load(Ordering::Relaxed)
+}
+
+/// Syncs `raw_reflections` from `menu_style.ini` beside `settings`.
+pub fn sync_raw_reflections(settings: &Path) -> bool {
+    let on = !matches!(
+        menu_value(settings, "raw_reflections").as_deref().map(str::trim),
+        Some("0" | "off" | "false" | "no")
+    );
+    RAW_REFLECTIONS.store(on, Ordering::Relaxed);
+    on
+}
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
@@ -1129,6 +1148,7 @@ pub fn low_preset() -> bool {
 }
 
 pub fn load(path: PathBuf) {
+    sync_raw_reflections(&path);
     // False when the file is there but did not read: the menu then writes nothing over it.
     let mut writable = true;
     let text = match std::fs::read(&path) {

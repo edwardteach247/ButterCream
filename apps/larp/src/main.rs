@@ -470,6 +470,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Verify or write the 2-pass deterministic shader output-digest manifest.
+    ShaderManifest(translate::shader_manifest::ManifestArgs),
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
     Translate {
@@ -770,6 +772,7 @@ fn main() -> Result<()> {
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
         Command::ShaderAbi { json } => shader::print_abi(json),
+        Command::ShaderManifest(args) => translate::shader_manifest::run_args(args),
         Command::Translate {
             paths,
             validate,
@@ -1150,5 +1153,11 @@ mod precompile_cli_tests {
         assert!(super::is_shader_abi_argv(&["larp".into(), "shader-abi".into()]));
         assert!(super::is_shader_abi_argv(&["larp".into(), "--lang".into(), "en".into(), "shader-abi".into()]));
         assert!(!super::is_shader_abi_argv(&["larp".into(), "inspect".into(), "shader-abi".into()]));
+    }
+
+    #[test]
+    fn shader_manifest_cli_parses() {
+        let cli = Cli::try_parse_from(["larp", "shader-manifest", "--check", "--out", "out_dir"]).unwrap();
+        assert!(matches!(cli.command, Command::ShaderManifest(ref args) if args.check && !args.write));
     }
 }
