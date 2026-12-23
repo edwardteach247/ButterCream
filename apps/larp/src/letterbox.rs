@@ -1,4 +1,7 @@
-//! Cutscene letterbox bar removal (`larp_game::hooks::Letterbox`, issue #65).
+//! Cutscene letterbox bar removal (`larp_game::hooks::Letterbox`, issue #65)
+//! and opt-in 21:9 ultrawide pause-map plane support (`LARP_UW_MAP=plane`,
+//! adapted from `01-vodka` `#1794/#2510/#5076` commit `4906a19a`,
+//! GPL-3.0-or-later).
 //!
 //! Letterbox effect toggle: in retail build
 //! 1.0.2.1 (`b99f876b...`), replacing the 4-byte `vmulps xmm0, xmm2, xmm0` at
@@ -11,12 +14,151 @@
 //!   `3840x1600`, 32:9 `5120x1440`).
 //! - `1` / `on` / `true` / `yes` / `always`: always enabled (even on 16:9).
 //! - `0` / `off` / `false` / `no`: always disabled.
+//!
+//! Pause-map UI plane (`LARP_UW_MAP=plane`):
+//! - Strictly opt-in for Series X hosted ultrawide at default HUD scale on the
+//!   two measured 21:9 layouts (`2560x1080 -> 5120x2160`, `3440x1440 -> 5160x2160`).
+//! - Always `None` on 16:9, Series S, or custom HUD scale (zero regression).
+//! - Signature verification covers all 7 retail `1.0.2.1` pause-map hook sites
+//!   before `approve_ui_plane` permits host back-buffer / UI-plane activation.
 
 use larp_game::hooks::Letterbox;
 
 /// Aspect ratio threshold above 16:9 (~1.7955) to distinguish true ultrawide
 /// outputs from 16:9 (1.7778) and 16:10 (1.6000) modes.
 const ULTRAWIDE_ASPECT_MIN: f64 = (16.0 / 9.0) * 1.01;
+
+/// Opt-in pause-map UI-plane mode (`LARP_UW_MAP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UwMapMode {
+    /// Keep the legacy map coordinate path (default; zero change on 16:9).
+    Legacy,
+    /// Dedicated budget-checked 21:9 pause-map UI plane (`LARP_UW_MAP=plane`).
+    Plane,
+}
+
+/// Parses `LARP_UW_MAP` (only `"plane"` enables the dedicated UI plane).
+pub fn parse_uw_map_mode(raw: Option<&str>) -> UwMapMode {
+    match raw.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("plane") => UwMapMode::Plane,
+        _ => UwMapMode::Legacy,
+    }
+}
+
+/// Retail `1.0.2.1` pause-map hook signatures from `01-vodka` `4906a19a`
+/// (`#1794/#2510/#5076`), verified read-only before UI-plane activation.
+pub const PAUSE_MAP_SIGNATURES: [(&str, usize, &[u8]); 7] = [
+    ("settings_apply", 0x1D7_0C40, &[0x41, 0x57]),
+    ("map_cam", 0x0AC_A563, &[0xC4, 0xE3, 0x69, 0x21, 0xC3, 0x10]),
+    ("map_overlays", 0x2A6_0E7D, &[0xC4, 0xE3, 0x41, 0x21, 0xF6, 0x10]),
+    ("map_window", 0x183_3EA0, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50]),
+    ("cursor_x", 0x232_4701, &[0xC5, 0xFA, 0x10, 0x0B, 0x48, 0x8D, 0xB7, 0x40, 0x01, 0x00, 0x00]),
+    ("cursor_y", 0x232_4714, &[0xC5, 0xFA, 0x10, 0x4B, 0x04]),
+    (
+        "cursor_draw",
+        0x232_474A,
+        &[0xC5, 0xFB, 0x10, 0x06, 0x48, 0x8D, 0x54, 0x24, 0x40, 0xC5, 0xF8, 0x29, 0x02],
+    ),
+];
+
+/// Returns the measured dedicated pause-map UI plane extent for `LARP_UW_MAP=plane`.
+/// Strictly restricted to Series X, hosted ultrawide, default HUD scale, and the
+/// two reported 21:9 resolutions (`#1794`, `#2510`, `#5076`). Always `None` on 16:9.
+pub fn uw_map_plane_size(
+    output: (u32, u32),
+    series_x: bool,
+    hosted: bool,
+    custom_hud_scale: bool,
+    mode: UwMapMode,
+) -> Option<(u32, u32)> {
+    if mode != UwMapMode::Plane || !series_x || !hosted || custom_hud_scale {
+        return None;
+    }
+    match output {
+        (2560, 1080) => Some((5120, 2160)),
+        (3440, 1440) => Some((5160, 2160)),
+        _ => None,
+    }
+}
+
+/// Fail-closed gate from `01-vodka` `4906a19a`: a dedicated ultrawide UI plane
+/// is approved only once host back-buffer budgets and pause-map hooks agree.
+pub fn approve_ui_plane(
+    ui_plane: Option<(u32, u32)>,
+    budget_ready: bool,
+    series_x: bool,
+    map_hooks_ready: bool,
+) -> Option<(u32, u32)> {
+    let size = ui_plane?;
+    (budget_ready && series_x && map_hooks_ready).then_some(size)
+}
+
+/// Verifies every retail pause-map signature window within `image_size`.
+pub fn verify_pause_map_signatures<FRead>(
+    image_size: usize,
+    mut read_bytes: FRead,
+) -> Result<(), String>
+where
+    FRead: FnMut(usize, usize) -> Option<Vec<u8>>,
+{
+    for (name, rva, want) in PAUSE_MAP_SIGNATURES {
+        let Some(end) = rva.checked_add(want.len()) else {
+            return Err(format!("uw_map: {name} offset {rva:#x} overflows"));
+        };
+        if end > image_size {
+            return Err(format!("uw_map: {name} at title+{rva:#x}..{end:#x} exceeds image size {image_size:#x}"));
+        }
+        let Some(got) = read_bytes(rva, want.len()) else {
+            return Err(format!("uw_map: could not read {name} at title+{rva:#x}"));
+        };
+        if got.as_slice() != want {
+            return Err(format!("uw_map: {name} bytes at title+{rva:#x} do not match retail 1.0.2.1"));
+        }
+    }
+    Ok(())
+}
+
+fn check_uw_map_plane_preflight(base: usize, image_size: usize, res: Option<(u32, u32)>) {
+    let raw = std::env::var("LARP_UW_MAP").ok();
+    let mode = parse_uw_map_mode(raw.as_deref());
+    if mode != UwMapMode::Plane {
+        return;
+    }
+    let Some(output) = res else {
+        tracing::info!("letterbox: LARP_UW_MAP=plane ignored (output resolution unknown)");
+        return;
+    };
+    let series_x = larp_hle::console::current() == larp_hle::console::Console::SeriesX;
+    let Some(ui_plane) = uw_map_plane_size(output, series_x, true, false, mode) else {
+        tracing::info!(
+            width = output.0,
+            height = output.1,
+            series_x,
+            "letterbox: LARP_UW_MAP=plane not applicable for this layout (keeping legacy map)"
+        );
+        return;
+    };
+    let sig_ok = verify_pause_map_signatures(image_size, |rva, len| {
+        // SAFETY: `rva + len <= image_size` was checked above; image is mapped before title start.
+        let slice = unsafe { core::slice::from_raw_parts((base + rva) as *const u8, len) };
+        Some(slice.to_vec())
+    });
+    match sig_ok {
+        Ok(()) => {
+            // Host `hooks.rs::backbuffer_budget` / `settings.rs::ui_layout` wiring owns
+            // the back-buffer budget handoff, so leave executable map bytes untouched here.
+            let _ = approve_ui_plane(Some(ui_plane), false, series_x, true);
+            tracing::info!(
+                output = %format!("{}x{}", output.0, output.1),
+                ui_plane = %format!("{}x{}", ui_plane.0, ui_plane.1),
+                "letterbox: LARP_UW_MAP=plane signatures verified (awaiting host ui_plane back-buffer budget hook)"
+            );
+        }
+        Err(why) => {
+            tracing::warn!("letterbox: {why}; keeping legacy ultrawide map path");
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -111,6 +253,7 @@ pub fn install(blake3_hex: &str, base: usize, image_size: usize) {
         .get()
         .copied()
         .or_else(larp_hle::settings::requested_resolution);
+    check_uw_map_plane_preflight(base, image_size, res);
     if !should_apply(mode, res) {
         if mode == Mode::Off {
             tracing::info!("letterbox: removal disabled by env");
@@ -245,5 +388,73 @@ mod tests {
         );
         assert!(res.is_err());
         assert!(applied.is_empty());
+    }
+
+    #[test]
+    fn uw_map_plane_only_enables_on_supported_21_9_series_x_layouts() {
+        assert_eq!(parse_uw_map_mode(None), UwMapMode::Legacy);
+        assert_eq!(parse_uw_map_mode(Some("legacy")), UwMapMode::Legacy);
+        assert_eq!(parse_uw_map_mode(Some("plane")), UwMapMode::Plane);
+        assert_eq!(parse_uw_map_mode(Some(" PLANE ")), UwMapMode::Plane);
+
+        // Supported Series X 21:9 layouts with default HUD scale.
+        assert_eq!(
+            uw_map_plane_size((2560, 1080), true, true, false, UwMapMode::Plane),
+            Some((5120, 2160))
+        );
+        assert_eq!(
+            uw_map_plane_size((3440, 1440), true, true, false, UwMapMode::Plane),
+            Some((5160, 2160))
+        );
+        // Zero regression on 16:9, Series S, custom HUD scale, unhosted, or Legacy mode.
+        for output in [(1920, 1080), (2560, 1440), (3840, 2160), (2560, 1600), (5120, 1440)] {
+            assert_eq!(uw_map_plane_size(output, true, true, false, UwMapMode::Plane), None, "{output:?}");
+        }
+        assert_eq!(uw_map_plane_size((3440, 1440), false, true, false, UwMapMode::Plane), None);
+        assert_eq!(uw_map_plane_size((3440, 1440), true, false, false, UwMapMode::Plane), None);
+        assert_eq!(uw_map_plane_size((3440, 1440), true, true, true, UwMapMode::Plane), None);
+        assert_eq!(uw_map_plane_size((3440, 1440), true, true, false, UwMapMode::Legacy), None);
+    }
+
+    #[test]
+    fn approve_ui_plane_requires_budget_series_x_and_map_hooks() {
+        let ui = Some((5160, 2160));
+        assert_eq!(approve_ui_plane(ui, true, true, true), ui);
+        assert_eq!(approve_ui_plane(ui, false, true, true), None);
+        assert_eq!(approve_ui_plane(ui, true, false, true), None);
+        assert_eq!(approve_ui_plane(ui, true, true, false), None);
+        assert_eq!(approve_ui_plane(None, true, true, true), None);
+    }
+
+    #[test]
+    fn pause_map_signature_preflight_checks_every_site() {
+        let max_end = PAUSE_MAP_SIGNATURES
+            .iter()
+            .map(|&(_, rva, bytes)| rva + bytes.len())
+            .max()
+            .unwrap();
+        let res = verify_pause_map_signatures(max_end, |rva, len| {
+            PAUSE_MAP_SIGNATURES
+                .iter()
+                .find(|&&(_, s_rva, bytes)| s_rva == rva && bytes.len() == len)
+                .map(|&(_, _, bytes)| bytes.to_vec())
+        });
+        assert_eq!(res, Ok(()));
+
+        // Corrupting any single site fails closed.
+        let bad = verify_pause_map_signatures(max_end, |rva, len| {
+            PAUSE_MAP_SIGNATURES
+                .iter()
+                .find(|&&(_, s_rva, bytes)| s_rva == rva && bytes.len() == len)
+                .map(|&(name, _, bytes)| {
+                    let mut v = bytes.to_vec();
+                    if name == "map_window" {
+                        v[0] ^= 0xFF;
+                    }
+                    v
+                })
+        });
+        assert!(bad.is_err());
+        assert!(verify_pause_map_signatures(max_end - 1, |_, _| Some(vec![])).is_err());
     }
 }

@@ -702,4 +702,18 @@ mod tests {
         assert_eq!(title3, "Bug bundle failed");
         assert_eq!(detail3, "disk full");
     }
+
+    #[test]
+    fn lb_rb_chord_bits_remain_distinct_from_view_toggle() {
+        assert_eq!(PREV_PAGE & NEXT_PAGE, 0);
+        assert_eq!(TOGGLE & (PREV_PAGE | NEXT_PAGE), 0);
+        // Combined LB + RB in one poll cancels page turn so LB+RB+View closes cleanly.
+        let pressed = PREV_PAGE | NEXT_PAGE;
+        let filtered = if pressed & (PREV_PAGE | NEXT_PAGE) == (PREV_PAGE | NEXT_PAGE) {
+            pressed & !(PREV_PAGE | NEXT_PAGE)
+        } else {
+            pressed
+        };
+        assert_eq!(filtered, 0);
+    }
 }

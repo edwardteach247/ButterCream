@@ -76,10 +76,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Performance",
         &[
-            ("Upscaling", &["upscaler", "fsr_version", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "fsr4_int8", "ray_reconstruction", "wronggpu_sr", "taa"]),
+            ("Upscaling", &["upscaler", "fsr_version", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "+upscaler_sharpener", "fsr4_int8", "ray_reconstruction", "+raw_reflections", "wronggpu_sr", "taa"]),
             ("Neural Rendering (DLSS 5)", &["+nr_enabled", "+nr_style", "+nr_intensity", "+nr_structure", "+nr_tone", "+nr_skin", "+nr_color", "+nr_scale"]),
             ("Frames & Latency", &["frame_rate", "frame_cap", "frame_pacing", "frame_generation", "frame_generator", "dlss_mfg_unlock", "mfg_unlocker", "reflex", "anti_lag2", "sync_interval"]),
-            ("Detail & Density", &["texture_detail", "draw_scale", "crowd_density", "traffic_density", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "full_size_reflections", "graphics"]),
+            ("Detail & Density", &["texture_detail", "+texture_sharpness", "draw_scale", "crowd_density", "traffic_density", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "full_size_reflections", "graphics"]),
             ("Memory & Budgets", &["+stream_budget", "+card_budget", "*heap", "texture_cache", "nvapi_cvv"]),
         ],
     ),
@@ -87,7 +87,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "Display",
         &[
             ("Window & Output", &["*console", "+display_mode", "monitor", "resolution", "+stretch"]),
-            ("Image & HDR", &["gamma", "exposure", "+heat_haze", "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits", "hdr_tonemap", "hdr_peak_nits", "hdr_game_nits", "hdr_black_floor", "hdr_highlights", "hdr_shadows", "hdr_contrast", "hdr_saturation", "hdr_vignette"]),
+            ("Image & HDR", &["gamma", "exposure", "+color_filter", "+heat_haze", "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits", "hdr_tonemap", "hdr_peak_nits", "hdr_game_nits", "hdr_black_floor", "hdr_highlights", "hdr_shadows", "hdr_contrast", "hdr_saturation", "hdr_vignette"]),
             ("Camera & Motion", &["first_person", "fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle", "motion_blur", "motion_blur_limit", "motion_blur_scale"]),
             ("HUD", &["hud_scale", "hud_placement"]),
         ],
@@ -316,6 +316,10 @@ fn start_label(key: &str) -> String {
         "legacy_skip_shadow_mesh" => "Skip shadow cascades",
         "legacy_skip_grass" => "Skip grass meshes",
         "legacy_nan_scrub" => "Pascal NaN scrub",
+        "upscaler_sharpener" => "Upscaler sharpener",
+        "raw_reflections" => "Raw Reflections",
+        "texture_sharpness" => "Texture sharpness",
+        "color_filter" => "Color filter (yellow-cast)",
         "native_input" => "Native PC Controls (F2)",
         "phone_touch" => "Phone Touch Mouse",
         _ => key,
@@ -336,6 +340,10 @@ fn start_about(key: &str) -> String {
         "panel_color" => "Selects the tinted dark-glass palette for the painted F9 performance bar. Takes effect immediately.",
         "panel_small_detail" => "Shows or hides the frame time and 1% low readout next to FPS on the compact F9 bar. Takes effect immediately.",
         "overlay_theme" => "Switches the color palette across the F10 settings menu, the F9 performance panel, and the shader compile banner live.",
+        "upscaler_sharpener" => "Selects the upscaler sharpening filter: RCAS (default), CAS, or NIS (LARP_SHARPEN_MODE; NIS currently falls back to RCAS until the NIS pass lands). Takes effect at the next start.",
+        "raw_reflections" => "Default ON, auto-gated to activate only when DLSS and Ray Reconstruction are active. Hands unfiltered reflections to Ray Reconstruction (LARP_RR_RAW=0 kill-switch). Ready for Wave 17D W17D-1.",
+        "texture_sharpness" => "Controls upscaler texture LOD bias (Sharp keeps full detail, Soft softens shimmering grating/fabric by one level, Off disables bias). Aligned with W17B-2 road normal mip-bias (LARP_TEXTURE_SHARPNESS).",
+        "color_filter" => "Linear-light yellow-cast reduction (#3069): 0% leaves the picture unchanged; 100% applies maximum reduction (LARP_COLOR_FILTER).",
         "native_input" => "Opt-in jf-pc-native-controls integration: native RAGE per-action bindings, prompt rebinding, minigames (gym/pool/golf/meditation/lockpick/fishing), GTA V PC mouse steering, weapon hotkeys, phone touch, and F2 Berry Espresso key-rebind panel. Takes effect on restart; keeps DualSense/Switch/XInput pads live.",
         "phone_touch" => "Standalone phone touchscreen emulation by mouse (tap, drag/inertia scroll, swipe, RMB back, MMB peek). Works with ButterCream's existing KBM or controllers without enabling full native KBM. Takes effect on restart.",
         "nr_enabled" => "Toggles DLSS 5 Neural Rendering live without tearing down the resident Vulkan network (same as pressing F6).",
@@ -736,6 +744,8 @@ struct View {
     see: u8,
     /// The text's own scale (letters and button prompts, not the layout).
     text: f32,
+    /// Optional lock-free header VRAM usage / target bar snapshot (`#5092`).
+    vram: Option<larp_gpu::cardmem_observed::HeaderVram>,
     words: Words,
 }
 
@@ -993,6 +1003,9 @@ fn view(s: &State) -> View {
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }
+            if o.key == "raw_reflections" {
+                notes.push(super::extra::raw_reflections_status_note(s));
+            }
             (
                 start_label(o.key),
                 start_about(o.key),
@@ -1165,6 +1178,7 @@ fn view(s: &State) -> View {
         staged,
         see: menu::see(s),
         text: text_size(s).2,
+        vram: larp_gpu::cardmem_observed::header_vram(),
         words: Words {
             options: t("look.options").to_owned(),
             buttons: [
@@ -1294,7 +1308,10 @@ struct LookPalette {
     accent_light: Rgb,
     accent_2: Rgb,
     accent_fg: Rgb,
+    ok: Rgb,
     warn: Rgb,
+    danger: Rgb,
+    track: Rgb,
     switch_off: Rgb,
     switch_off_picked: Rgb,
     knob: Rgb,
@@ -1332,7 +1349,10 @@ impl LookPalette {
             },
             accent_2,
             accent_fg,
+            ok: rgb(p.ok),
             warn: rgb(p.warn),
+            danger: rgb(p.danger),
+            track: surf,
             switch_off: mix_rgb(surf_hov, rgb(p.border_strong), 0.55),
             switch_off_picked: mix_rgb(rgb(p.border_strong), accent_fg, 0.28),
             knob: if is_light { bg_elev } else { fg },
@@ -1994,6 +2014,41 @@ fn paint_close(c: &mut Canvas, v: &View, geo: Geo, lp: &LookPalette, w: u32, h: 
     foot_button(c, geo, lp, right, foot_mid, "APPLY", 'A', v.pad, foot_px);
 }
 
+/// Compact top-right VRAM target/budget bar (`#5092`) in Whipped ButterCream & Berry Espresso.
+fn paint_header_vram(c: &mut Canvas, geo: Geo, lp: &LookPalette, vram: larp_gpu::cardmem_observed::HeaderVram) {
+    use larp_gpu::cardmem_observed::VramTone;
+    let fill_rgb = match vram.tone() {
+        VramTone::Normal => lp.ok,
+        VramTone::Tight => lp.warn,
+        VramTone::OverBudget => lp.danger,
+    };
+    let (x0, y0, x1, y1) = (geo.x(1410.0), geo.y(22.0), geo.x(1884.0), geo.y(66.0));
+    c.rect(x0, y0, x1, y1, lp.bg_bl, 0.78, true);
+    c.outline(x0, y0, x1, y1, geo.s(1.2).max(1.0), lp.card_border, 1.0);
+    let lf = (BODY_FACE, geo.px(18.0), 600);
+    let rf = (BODY_FACE, geo.px(18.0), 400);
+    let row_mid = geo.y(36.0);
+    c.text(x0 + geo.s(12.0), row_mid, "VRAM", lf, lp.fg);
+    let readout = vram.readout();
+    let rw = c.width(&readout, rf);
+    c.text(x1 - geo.s(12.0) - rw, row_mid, &readout, rf, lp.fg);
+    let (bx0, by0, bx1, by1) = (x0 + geo.s(12.0), geo.y(51.0), x1 - geo.s(12.0), geo.y(59.0));
+    c.rect(bx0, by0, bx1, by1, lp.track, 1.0, true);
+    let frac = vram.fill_fraction();
+    if frac > 0.0 {
+        let fx1 = (bx0 + (bx1 - bx0) * frac).min(bx1);
+        c.rect(bx0, by0, fx1, by1, fill_rgb, 1.0, true);
+    }
+    if let Some(tf) = vram.target_fraction()
+        && tf > 0.0
+        && tf < 0.999
+    {
+        let tx = bx0 + (bx1 - bx0) * tf;
+        let tw = geo.s(2.5).max(2.0);
+        c.rect(tx - tw / 2.0, by0 - geo.s(2.0), tx + tw / 2.0, by1 + geo.s(2.0), lp.accent, 1.0, true);
+    }
+}
+
 /// The picture of `v` for an output `w` x `h`.
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
@@ -2031,6 +2086,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.text(geo.x(76.0) + bw, geo.y(45.0), &format!(" {rest}"), title_font, lp.fg);
     } else {
         c.text(geo.x(76.0), geo.y(45.0), &v.title, title_font, lp.accent);
+    }
+    if let Some(vram) = v.vram {
+        paint_header_vram(&mut c, geo, &lp, vram);
     }
     // Tab bar: slanted translucent blocks, active tab in ButterCream Gold with Deep Espresso ink.
     let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
@@ -2393,6 +2451,7 @@ mod tests {
             staged: 0,
             see: 20,
             text: 1.0,
+            vram: None,
             words: Words {
                 options: "Options".into(),
                 buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)),
@@ -2524,6 +2583,12 @@ mod tests {
             staged: 2,
             see: 12,
             text: 1.0,
+            vram: Some(larp_gpu::cardmem_observed::HeaderVram::from_figures(
+                8 * (1u64 << 30),
+                12 * (1u64 << 30),
+                11 * (1u64 << 30),
+                true,
+            )),
             words: Words {
                 options: "Options".into(),
                 buttons: [
@@ -2599,5 +2664,53 @@ mod tests {
         let mvfg_st = backend_status_for(fg_def, mvfg_idx).expect("mvfg status");
         assert!(mvfg_st.usable);
         assert_eq!(mvfg_st.badge, "Built-in");
+    }
+
+    #[test]
+    fn header_vram_bar_paints_brand_status_tokens() {
+        let gib = 1u64 << 30;
+        let lp = LookPalette::from_overlay(larp_gpu::overlay::OverlayPalette::BUTTERCREAM);
+        assert_eq!(lp.ok, (0x6E, 0xE7, 0xA8));
+        assert_eq!(lp.warn, (0xF5, 0xB9, 0x42));
+        assert_eq!(lp.danger, (0xF2, 0x6D, 0x7D));
+        assert_eq!(lp.accent, (0xF4, 0xC9, 0x7A));
+        assert_eq!(lp.accent_fg, (0x1A, 0x11, 0x0C));
+        assert_eq!(lp.fg, (0xFF, 0xF5, 0xE4));
+
+        larp_gpu::overlay::set_theme("buttercream");
+        for (used, rgb) in [
+            (5 * gib, [0x6E, 0xE7, 0xA8]),
+            (10 * gib, [0xF5, 0xB9, 0x42]),
+            (12 * gib, [0xF2, 0x6D, 0x7D]),
+        ] {
+            let mut v = sample(false);
+            v.vram = Some(larp_gpu::cardmem_observed::HeaderVram::from_figures(
+                used, 12 * gib, 11 * gib, true,
+            ));
+            let (_, _, px) = paint(&v, 1920, 1080).expect("painted with vram bar");
+            assert!(
+                px.iter().any(|p| p[0] == rgb[0] && p[1] == rgb[1] && p[2] == rgb[2]),
+                "missing expected VRAM status token {rgb:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn w17e_settings_keys_are_placed_in_layout() {
+        let keys: Vec<&str> = LAYOUT
+            .iter()
+            .flat_map(|(_, secs)| secs.iter().flat_map(|(_, ks)| ks.iter().copied()))
+            .collect();
+        for required in [
+            "+upscaler_sharpener",
+            "+raw_reflections",
+            "+texture_sharpness",
+            "+color_filter",
+            "+perf_overlay",
+            "full_size_reflections",
+            "hdr_vignette",
+        ] {
+            assert!(keys.contains(&required), "missing F10 LAYOUT entry: {required}");
+        }
     }
 }

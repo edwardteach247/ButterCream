@@ -27,6 +27,10 @@ const PINK: Rgb = (0xF0, 0x6E, 0x9C);    // Berry Rose secondary accent
 const DIM: Rgb = (0xC7, 0xAF, 0x99);     // Muted Warm Cream
 /// A key that is not its default (Caramel Warn).
 const GOLD: Rgb = (0xF5, 0xB9, 0x42);
+/// Whipped ButterCream status + bar track tokens (`BRAND_AND_UI_STYLE_GUIDE.md`).
+const TRACK: Rgb = (0x26, 0x1E, 0x19);
+const MINT: Rgb = (0x6E, 0xE7, 0xA8);
+const CHERRY: Rgb = (0xF2, 0x6D, 0x7D);
 
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
 const BODY_FACE: &str = "Bahnschrift SemiCondensed";
@@ -307,6 +311,14 @@ pub(super) fn paint(s: &Scene, k: f32) -> Option<Picture> {
 fn header(b: &mut Brush, s: &Scene) {
     let close = close_rect(s.tab);
     b.rect((0.0, 0.0, width(s.tab), 58.0), INK, if s.under == Some(Spot::Title) { 0.62 } else { 0.5 });
+    let mut title_end = close.0 - 12.0;
+    if let Some(vram) = s.vram {
+        let bar_w = if width(s.tab) >= 1000.0 { 248.0 } else { 196.0 };
+        let rx1 = close.0 - 14.0;
+        let rx0 = rx1 - bar_w;
+        header_vram_bar(b, (rx0, 10.0, rx1, 48.0), vram);
+        title_end = rx0 - 12.0;
+    }
     let title = b.font(HEAD_FACE, 30.0);
     let name = match s.tab {
         PHONE_PAGE => tr!("title-phone"),
@@ -314,7 +326,7 @@ fn header(b: &mut Brush, s: &Scene) {
         WARN_PAGE => tr!("title-warning"),
         _ => tr!("title-menu"),
     };
-    b.text(24.0, close.0 - 12.0, 30.0, &name, title, WHITE);
+    b.text(24.0, title_end, 30.0, &name, title, WHITE);
     let over = s.under == Some(Spot::Close);
     if over {
         b.rect(close, PINK, 1.0);
@@ -331,6 +343,39 @@ fn header(b: &mut Brush, s: &Scene) {
         let on = s.tab == i;
         b.centred((r.0, r.1, r.2, r.3 - 4.0), name, font, if on || s.under == Some(Spot::Tab(i)) { WHITE } else { LILAC });
         b.rect((r.0, r.3 - if on { 4.0 } else { 1.0 }, r.2, r.3), if on { PINK } else { LILAC }, if on { 1.0 } else { 0.5 });
+    }
+}
+
+/// Compact live VRAM usage / budget bar in the panel header (`#5092`).
+fn header_vram_bar(b: &mut Brush, r: Rect, vram: larp_gpu::cardmem_observed::HeaderVram) {
+    use larp_gpu::cardmem_observed::VramTone;
+    let fill = match vram.tone() {
+        VramTone::Normal => MINT,
+        VramTone::Tight => GOLD,
+        VramTone::OverBudget => CHERRY,
+    };
+    b.rect(r, PLUM_TL, 0.85);
+    b.outline(r, LILAC);
+    let font = b.font(BODY_FACE, 13.0);
+    let readout = vram.readout();
+    let mid = r.1 + 11.0;
+    b.text(r.0 + 8.0, r.0 + 48.0, mid, "VRAM", font, IVORY);
+    let rw = b.width(&readout, font);
+    let rx = (r.2 - 8.0 - rw).max(r.0 + 48.0);
+    b.text(rx, r.2 - 8.0, mid, &readout, font, WHITE);
+    let bar: Rect = (r.0 + 8.0, r.3 - 11.0, r.2 - 8.0, r.3 - 5.0);
+    b.rect(bar, TRACK, 1.0);
+    let frac = vram.fill_fraction();
+    if frac > 0.0 {
+        let fx1 = (bar.0 + (bar.2 - bar.0) * frac).min(bar.2);
+        b.rect((bar.0, bar.1, fx1, bar.3), fill, 1.0);
+    }
+    if let Some(tf) = vram.target_fraction()
+        && tf > 0.0
+        && tf < 0.999
+    {
+        let tx = bar.0 + (bar.2 - bar.0) * tf;
+        b.rect((tx - 1.0, bar.1 - 2.0, tx + 1.0, bar.3 + 2.0), IVORY, 1.0);
     }
 }
 

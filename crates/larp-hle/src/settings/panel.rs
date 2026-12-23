@@ -525,6 +525,8 @@ struct Scene {
     /// The languages there are, and the place of the menu's.
     languages: Vec<i18n::Choice>,
     language: usize,
+    /// Optional lock-free VRAM usage / budget readout for the panel header (`#5092`).
+    vram: Option<larp_gpu::cardmem_observed::HeaderVram>,
 }
 
 impl Scene {
@@ -896,10 +898,13 @@ pub struct Shown {
 
 /// `drawn`: the number of what is on the screen now, 0 for nothing.
 pub fn shown(drawn: u64, width: u32, height: u32) -> Option<Shown> {
-    let (number, scene) = {
+    let (number, mut scene) = {
         let shown = lock(&SHOWN);
         (shown.0, shown.1.clone()?)
     };
+    if scene.vram.is_none() {
+        scene.vram = larp_gpu::cardmem_observed::header_vram();
+    }
     let geo = geo((width as f32, height as f32), scene.place, scene.tab);
     let picture = if drawn == number { None } else { Some(paint::paint(&scene, geo.k)?) };
     Some(Shown { number, left: geo.x as i32, top: geo.y as i32, picture })
