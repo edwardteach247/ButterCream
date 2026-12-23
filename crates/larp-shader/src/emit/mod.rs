@@ -168,7 +168,7 @@ pub use dxc_opt::{
     active as dxc_opt_active, dll_fingerprint as dxc_opt_fingerprint, enabled as dxc_opt_enabled,
     stats as dxc_opt_stats,
 };
-pub use sampler::{CANONICAL_SAMPLERS, StaticSampler};
+pub use sampler::{CANONICAL_SAMPLERS, MIP_LOD_BIAS_MAX, MIP_LOD_BIAS_MIN, StaticSampler, lod_bias};
 
 /// A static sampler's filter as a comparison sampler: replaces the reduction bits
 /// (`0x180`) with comparison (`0x80`) instead of ORing (which turned min `0x100` into
@@ -675,15 +675,13 @@ pub(crate) fn cap_handle_hoist_on() -> bool {
 
 /// `LARP_SHADER_D2`: exact D2 DXIL lifting passes (`BARRIER`, `LDSRANGE`, `WAVESPLIT`,
 /// `DESCHOIST`, `MEMFENCE` in `bitcode::d2`; Atlas Package + `larpception` `b8164b8`).
-/// Default ON; `0`/`off`/`false`/`no` disables.
+/// Default OFF on AMD RDNA 2/3 (`W14D-8`, `80-vcrr` #24); default ON elsewhere.
+/// Explicit env overrides (`1`/`on`/`true`/`yes` or `0`/`false`/`off`/`no`) always win.
 pub(crate) fn shader_d2() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_SHADER_D2").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| parse_bool_env_opt("LARP_SHADER_D2"))
+        .unwrap_or_else(|| !amd::is_rdna2_or_3())
 }
 
 /// `LARP_MESH_DECL_BOUNDS` (`Mangrove` DC-ARCH-1): statically lower declared
@@ -1173,17 +1171,28 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     s.inputs = vec![position];
     let b = s.entry;
     let h = s.user_data_handle();
-    s.user_data = 1;
+    // The row plus the host's zero, as `lower::Lower::user_at` does (`USER_ZERO`).
+    let zeroed = lower::user_zero_wanted(HwStage::Ps);
+    s.user_data = 1 + u32::from(zeroed);
     let row = s.m.i32(0);
-    let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    let mut r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    if zeroed {
+        let zero = s.m.extract(b, r, 1);
+        let row = s.m.bin(b, bitcode::Bin::Add, row, zero);
+        r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    }
     let mask = s.m.extract(b, r, 0);
     s.kill_by_quad_mask(b, 0, mask);
     s.m.terminate(b, bitcode::Term::Ret);
     let ud_reg = s.user_data_reg() as u8;
+    let mut user_data = vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }];
+    if zeroed {
+        user_data.push(UserData { index: 1, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 });
+    }
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil: s.finish(),
-        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
+        user_data,
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         global_samplers_mask: 0,
@@ -1256,11 +1265,19 @@ pub(crate) fn sink_lca_explicitly_off() -> bool {
     })
 }
 
-fn parse_bool_env_default(key: &str, default: bool) -> bool {
-    match std::env::var(key).ok().as_deref().map(str::trim) {
-        None | Some("") => default,
-        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+fn parse_bool_env_str(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim) {
+        None | Some("") => None,
+        Some(v) => Some(!matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")),
     }
+}
+
+fn parse_bool_env_opt(key: &str) -> Option<bool> {
+    parse_bool_env_str(std::env::var(key).ok().as_deref())
+}
+
+fn parse_bool_env_default(key: &str, default: bool) -> bool {
+    parse_bool_env_opt(key).unwrap_or(default)
 }
 
 fn with_opt_override<R>(
@@ -1456,13 +1473,17 @@ pub(crate) fn w4_cliff() -> bool {
 }
 
 pub(crate) fn w32_pressure_hoist_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_bool_env_default("LARP_W32_PRESSURE_HOIST", true))
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| parse_bool_env_opt("LARP_W32_PRESSURE_HOIST"))
+        .unwrap_or_else(|| !amd::is_rdna2_or_3())
 }
 
 pub(crate) fn w32_pressure_v2_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_bool_env_default("LARP_W32_PRESSURE_V2", true))
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| parse_bool_env_opt("LARP_W32_PRESSURE_V2"))
+        .unwrap_or_else(|| !amd::is_rdna2_or_3())
 }
 
 pub(crate) fn w32_cbv_remat_enabled() -> bool {
@@ -4222,6 +4243,133 @@ mod cache_key_completeness_tests {
                 out.status.success() && stdout.contains("1 passed"),
                 "raw={raw:?} expect={expect}: {stdout}"
             );
+        }
+    }
+
+    #[test]
+    fn w14d8_amd_rdna2_rdna3_default_off_for_d2_and_w32_pressure() {
+        use super::amd::{self, Generation};
+        use super::{
+            parse_bool_env_str, shader_d2, w32_pressure_hoist_enabled, w32_pressure_v2_enabled,
+        };
+        for (generation, want_default) in [
+            (Generation::Rdna2, false),
+            (Generation::Rdna3, false),
+            (Generation::Rdna4, true),
+            (Generation::NotAmd, true),
+            (Generation::Other, true),
+            (Generation::Older, true),
+        ] {
+            let resolve = |raw| parse_bool_env_str(raw).unwrap_or(!amd::is_rdna2_or_3_gen(generation));
+            assert_eq!(resolve(None), want_default, "{generation:?} unset");
+            assert_eq!(resolve(Some("")), want_default, "{generation:?} empty");
+            assert!(resolve(Some("1")), "{generation:?} =1 override");
+            assert!(resolve(Some("on")), "{generation:?} =on override");
+            assert!(!resolve(Some("0")), "{generation:?} =0 override");
+            assert!(!resolve(Some("off")), "{generation:?} =off override");
+        }
+
+        if let Ok(expect) = std::env::var("LARP_TEST_W14D8_EXPECT") {
+            let check = |amd: bool, rdna2: bool, expected: bool| {
+                let prev_amd = super::lower::TEST_HOST_AMD.replace(Some(amd));
+                let prev_rdna2 = super::lower::TEST_HOST_RDNA2.replace(Some(rdna2));
+                let got = (
+                    shader_d2(),
+                    w32_pressure_hoist_enabled(),
+                    w32_pressure_v2_enabled(),
+                );
+                super::lower::TEST_HOST_RDNA2.set(prev_rdna2);
+                super::lower::TEST_HOST_AMD.set(prev_amd);
+                assert_eq!(got, (expected, expected, expected), "expect={expect} amd={amd} rdna2={rdna2}");
+            };
+            match expect.as_str() {
+                "unset" => {
+                    check(true, true, false);
+                    check(false, false, true);
+                    check(true, false, true);
+                }
+                "1" => {
+                    check(true, true, true);
+                    check(false, false, true);
+                    check(true, false, true);
+                }
+                "0" => {
+                    check(true, true, false);
+                    check(false, false, false);
+                    check(true, false, false);
+                }
+                other => panic!("unexpected LARP_TEST_W14D8_EXPECT={other}"),
+            }
+            return;
+        }
+
+        let (_, here) = module_path!().split_once("::").unwrap();
+        let inner = format!("{here}::w14d8_amd_rdna2_rdna3_default_off_for_d2_and_w32_pressure");
+        for (raw, expect) in [(None, "unset"), (Some("1"), "1"), (Some("0"), "0")] {
+            let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+            run.args([inner.as_str(), "--exact", "--test-threads=1"]);
+            run.env("LARP_TEST_W14D8_EXPECT", expect);
+            for var in [
+                "LARP_SHADER_D2",
+                "LARP_W32_PRESSURE_HOIST",
+                "LARP_W32_PRESSURE_V2",
+            ] {
+                match raw {
+                    Some(v) => run.env(var, v),
+                    None => run.env_remove(var),
+                };
+            }
+            let out = run.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "raw={raw:?} expect={expect}: {stdout}"
+            );
+        }
+    }
+
+    #[test]
+    fn quad_mask_ps_pushes_user_zero_and_adds_row_when_wanted() {
+        use super::{HostShader, RootType, USER_QUAD_MASK, USER_ZERO, quad_mask_ps};
+        let mut part: Vec<u8> = [1u32, 8, 0, 40, 0, 1, 3, 0, 0xf, 0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        part.extend(b"SV_Position\0");
+        let mut first = b"DXBC".to_vec();
+        first.extend([0; 16]);
+        for v in [1, 44 + part.len() as u32, 1, 36] {
+            first.extend(v.to_le_bytes());
+        }
+        first.extend(b"OSG1");
+        first.extend((part.len() as u32).to_le_bytes());
+        first.extend(part);
+
+        let emit = |zero: bool| {
+            let prev = super::lower::TEST_USER_ZERO.replace(Some(zero));
+            let res = quad_mask_ps(&first);
+            super::lower::TEST_USER_ZERO.set(prev);
+            res.unwrap()
+        };
+        let (plain, zeroed) = (emit(false), emit(true));
+        let dwords = |h: &HostShader| {
+            h.user_data
+                .iter()
+                .map(|u| (u.index, u.root))
+                .collect::<Vec<_>>()
+        };
+        let mask = RootType::Other(USER_QUAD_MASK);
+        let zero = RootType::Other(USER_ZERO);
+        assert_eq!(dwords(&plain), [(0, mask)]);
+        assert_eq!(dwords(&zeroed), [(0, mask), (1, zero)]);
+        assert_ne!(plain.dxil, zeroed.dxil, "USER_ZERO path must emit row+zero load");
+        if let Ok(mut v) =
+            super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut plain.dxil.clone())
+                .expect("plain quad_mask_ps DXIL validation failed");
+            v.validate(&mut zeroed.dxil.clone())
+                .expect("zeroed quad_mask_ps DXIL validation failed");
         }
     }
 }
