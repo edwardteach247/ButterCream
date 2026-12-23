@@ -10,9 +10,9 @@
 //! Batch 2 `host.rs` / `descriptor/host.rs` submit hook is wired and proven
 //! in A/B testing).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::{ManuallyDrop, align_of, size_of};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -49,6 +49,93 @@ pub(crate) const PATCH_FLAG_CLEAR_META: u8 = 1 << 4;
 /// (`value` for table writes, `src_or_phys` for `PATCH_FLAG_META_ONLY`) instead
 /// of `dst_slot`, and never overwrite `dst_meta[null_phys_slot]`.
 pub(crate) const PATCH_FLAG_META_AT_PHYS: u8 = 1 << 5;
+/// Decode a 32-byte raw ReBAR descriptor (`RawDesc32`) from `t1` into a 16-byte
+/// `SlotTableBypassEntry` written to `u0` when `PATCH_DISPATCH_RAW32_REBAR` is set.
+#[allow(dead_code)]
+pub(crate) const PATCH_FLAG_DECODE_RAW32: u8 = 1 << 6;
+
+/// Global `PatchConstants::dispatch_flags` bit enabling raw 32 B ReBAR decode.
+#[allow(dead_code)]
+pub(crate) const PATCH_DISPATCH_RAW32_REBAR: u32 = 1 << 0;
+
+/// Default dirty-slot coalesce threshold for `PatchCoalescePolicy::default()`.
+pub(crate) const DEFAULT_PATCHER_V2_COALESCE_THRESHOLD: usize = 16;
+/// Maximum consecutive submits that may defer a tiny dirty burst before flushing.
+pub(crate) const DEFAULT_PATCHER_V2_MAX_DEFERRED_SUBMITS: u32 = 4;
+
+/// Coalescing policy gating async `COMPUTE` descriptor-patch dispatches so tiny
+/// dirty bursts do not inject per-submit cross-queue fence bubbles on `1440p`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PatchCoalescePolicy {
+    pub min_dirty_slots: usize,
+    pub max_deferred_submits: u32,
+}
+
+impl Default for PatchCoalescePolicy {
+    fn default() -> Self {
+        Self {
+            min_dirty_slots: DEFAULT_PATCHER_V2_COALESCE_THRESHOLD,
+            max_deferred_submits: DEFAULT_PATCHER_V2_MAX_DEFERRED_SUBMITS,
+        }
+    }
+}
+
+/// Returns `true` when the current submit should dispatch `patcher.hlsl`.
+/// Always flushes on full-sync requests, frame boundaries, when threshold `<= 1`,
+/// when accumulated dirty slots meet `min_dirty_slots`, or once
+/// `deferred_submits >= max_deferred_submits`.
+#[inline]
+pub(crate) fn should_dispatch_for_submit(
+    dirty_slots: usize,
+    has_full_sync: bool,
+    is_frame_boundary: bool,
+    deferred_submits: u32,
+    policy: PatchCoalescePolicy,
+) -> bool {
+    if dirty_slots == 0 && !has_full_sync {
+        return false;
+    }
+    if has_full_sync || is_frame_boundary || policy.min_dirty_slots <= 1 {
+        return true;
+    }
+    if dirty_slots >= policy.min_dirty_slots {
+        return true;
+    }
+    policy.max_deferred_submits > 0 && deferred_submits >= policy.max_deferred_submits
+}
+
+/// Reads `LARP_GPU_DESC_PATCHER_V2_COALESCE` (defaults to `1` for zero-staleness
+/// same-submit safety when `skip_cpu_mirror` is active without a frame-boundary
+/// glue hook; set e.g. `=16`/`=32` when paired with `dispatch_async_compute_frame_boundary`).
+#[inline(always)]
+pub(crate) fn patcher_v2_coalesce_threshold() -> usize {
+    static VAL: AtomicUsize = AtomicUsize::new(0);
+    let cached = VAL.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    #[cold]
+    fn init() -> usize {
+        static PARSED: OnceLock<usize> = OnceLock::new();
+        *PARSED.get_or_init(|| {
+            let parsed = std::env::var("LARP_GPU_DESC_PATCHER_V2_COALESCE")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+                .max(1);
+            if parsed > 1 {
+                tracing::info!(
+                    min_dirty_slots = parsed,
+                    "descriptor: patcher_v2 submit coalescing threshold enabled (LARP_GPU_DESC_PATCHER_V2_COALESCE)"
+                );
+            }
+            parsed
+        })
+    }
+    let v = init();
+    VAL.store(v, Ordering::Relaxed);
+    v
+}
 
 /// Mask of flags controlling `dst_table[dst_slot]`.
 const TABLE_FLAGS_MASK: u8 = PATCH_FLAG_SET_NULL | PATCH_FLAG_COPY_FROM_SRC | PATCH_FLAG_META_ONLY;
@@ -134,6 +221,38 @@ impl PatchRecord {
             src_and_flags: Self::pack_src_and_flags(
                 phys_slot,
                 PATCH_FLAG_META_ONLY | PATCH_FLAG_WRITE_META | PATCH_FLAG_META_AT_PHYS,
+            ),
+            meta,
+            epoch_lo,
+        }
+    }
+
+    /// Creates a raw 32 B ReBAR descriptor decode record (`PATCH_DISPATCH_RAW32_REBAR`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) const fn new_decode_raw32(dst_slot: u32, raw_src_idx: u32, epoch_lo: u32) -> Self {
+        Self {
+            dst_slot,
+            src_and_flags: Self::pack_src_and_flags(raw_src_idx, PATCH_FLAG_DECODE_RAW32),
+            meta: 0,
+            epoch_lo,
+        }
+    }
+
+    /// Creates a raw 32 B ReBAR descriptor decode record with an explicit `SLOT_META` override.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) const fn new_decode_raw32_with_meta(
+        dst_slot: u32,
+        raw_src_idx: u32,
+        meta: u32,
+        epoch_lo: u32,
+    ) -> Self {
+        Self {
+            dst_slot,
+            src_and_flags: Self::pack_src_and_flags(
+                raw_src_idx,
+                PATCH_FLAG_DECODE_RAW32 | PATCH_FLAG_WRITE_META,
             ),
             meta,
             epoch_lo,
@@ -335,6 +454,7 @@ pub(crate) struct EncodedPatchDispatch {
 pub(crate) struct PatchBatchEncoder {
     records: Vec<PatchRecord>,
     slot_index: HashMap<u32, usize>,
+    meta_seen: HashSet<u32>,
     drained_slots: Vec<u32>,
     last_epoch: u64,
     overflow: bool,
@@ -351,6 +471,7 @@ impl PatchBatchEncoder {
         Self {
             records: Vec::new(),
             slot_index: HashMap::new(),
+            meta_seen: HashSet::new(),
             drained_slots: Vec::new(),
             last_epoch: 0,
             overflow: false,
@@ -362,6 +483,7 @@ impl PatchBatchEncoder {
     pub(crate) fn begin(&mut self) {
         self.records.clear();
         self.slot_index.clear();
+        self.meta_seen.clear();
         self.drained_slots.clear();
         self.overflow = false;
     }
@@ -439,9 +561,10 @@ impl PatchBatchEncoder {
 
     /// Returns `true` if any two records in this batch would write the same
     /// destination `dst_meta` slot (used to verify conflict-free UAV updates).
+    /// Reuses `self.meta_seen` to avoid per-call `HashSet` allocations.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn has_meta_slot_conflict(&self) -> bool {
-        let mut seen = std::collections::HashSet::new();
+    pub(crate) fn has_meta_slot_conflict(&mut self) -> bool {
+        self.meta_seen.clear();
         for rec in &self.records {
             let flags = rec.flags();
             if (flags & (PATCH_FLAG_WRITE_META | PATCH_FLAG_CLEAR_META)) == 0 {
@@ -455,7 +578,7 @@ impl PatchBatchEncoder {
             } else {
                 rec.dst_slot
             };
-            if !seen.insert(meta_slot) {
+            if !self.meta_seen.insert(meta_slot) {
                 return true;
             }
         }
@@ -1172,6 +1295,8 @@ pub(crate) struct PatcherV2Stats {
     dispatches: AtomicU64,
     slots_patched: AtomicU64,
     waits_elided: AtomicU64,
+    coalesced_skips: AtomicU64,
+    frame_boundary_dispatches: AtomicU64,
     rebar_reclaims: AtomicU64,
     fallbacks: AtomicU64,
     last_log_ms: AtomicU64,
@@ -1182,6 +1307,8 @@ pub(crate) struct PatcherV2Telemetry {
     pub patcher_v2_dispatches: u64,
     pub patcher_v2_slots_patched: u64,
     pub patcher_v2_waits_elided: u64,
+    pub patcher_v2_coalesced_skips: u64,
+    pub patcher_v2_frame_boundary_dispatches: u64,
     pub patcher_v2_rebar_reclaims: u64,
     pub patcher_v2_fallbacks: u64,
 }
@@ -1193,6 +1320,10 @@ impl PatcherV2Stats {
             patcher_v2_dispatches: self.dispatches.load(Ordering::Relaxed),
             patcher_v2_slots_patched: self.slots_patched.load(Ordering::Relaxed),
             patcher_v2_waits_elided: self.waits_elided.load(Ordering::Relaxed),
+            patcher_v2_coalesced_skips: self.coalesced_skips.load(Ordering::Relaxed),
+            patcher_v2_frame_boundary_dispatches: self
+                .frame_boundary_dispatches
+                .load(Ordering::Relaxed),
             patcher_v2_rebar_reclaims: self.rebar_reclaims.load(Ordering::Relaxed),
             patcher_v2_fallbacks: self.fallbacks.load(Ordering::Relaxed),
         }
@@ -1224,6 +1355,8 @@ impl PatcherV2Stats {
             patcher_v2_dispatches = s.patcher_v2_dispatches,
             patcher_v2_slots_patched = s.patcher_v2_slots_patched,
             patcher_v2_waits_elided = s.patcher_v2_waits_elided,
+            patcher_v2_coalesced_skips = s.patcher_v2_coalesced_skips,
+            patcher_v2_frame_boundary_dispatches = s.patcher_v2_frame_boundary_dispatches,
             patcher_v2_rebar_reclaims = s.patcher_v2_rebar_reclaims,
             patcher_v2_fallbacks = s.patcher_v2_fallbacks,
             "V7-E3 async compute patcher_v2 5s telemetry"
@@ -1235,6 +1368,8 @@ static PATCHER_V2_STATS: PatcherV2Stats = PatcherV2Stats {
     dispatches: AtomicU64::new(0),
     slots_patched: AtomicU64::new(0),
     waits_elided: AtomicU64::new(0),
+    coalesced_skips: AtomicU64::new(0),
+    frame_boundary_dispatches: AtomicU64::new(0),
     rebar_reclaims: AtomicU64::new(0),
     fallbacks: AtomicU64::new(0),
     last_log_ms: AtomicU64::new(0),
@@ -1292,12 +1427,20 @@ impl AsyncWaitTracker {
         self.last_waited_fence = target;
         Some(target)
     }
+    /// Checks whether a previously submitted async dispatch still requires a
+    /// consumer `Wait`, without treating future unsubmitted epochs as needing a
+    /// duplicate wait on an already-waited fence.
+    #[inline]
+    pub(crate) fn required_wait_for_submitted(&mut self, raw_completed: u64) -> Option<u64> {
+        self.required_wait(self.last_submitted_epoch, raw_completed)
+    }
 }
 
 const MAX_ASYNC_ALLOCATORS: usize = 16;
 
 struct AsyncComputeState {
     next_fence: u64,
+    deferred_submits: u32,
     free_allocs: Vec<ID3D12CommandAllocator>,
     in_flight_allocs: VecDeque<(u64, ID3D12CommandAllocator)>,
     cmd_list: Option<ID3D12GraphicsCommandList7>,
@@ -1317,6 +1460,7 @@ struct AsyncComputePatchQueue {
     fence: ID3D12Fence,
     staging: Option<RebarRing>,
     state: Mutex<AsyncComputeState>,
+    collect_scratch: Mutex<CollectedPatchWork>,
 }
 
 impl AsyncComputePatchQueue {
@@ -1369,12 +1513,14 @@ impl AsyncComputePatchQueue {
             staging,
             state: Mutex::new(AsyncComputeState {
                 next_fence: 1,
+                deferred_submits: 0,
                 free_allocs: Vec::new(),
                 in_flight_allocs: VecDeque::new(),
                 cmd_list: None,
                 in_flight_uploads: VecDeque::new(),
                 wait_tracker: AsyncWaitTracker::default(),
             }),
+            collect_scratch: Mutex::new(CollectedPatchWork::default()),
         })
     }
 
@@ -1594,6 +1740,54 @@ impl GpuDescriptorPatcher {
             params,
             capacity,
         )?))
+    }
+
+    /// Encodes a batch of raw 32 B ReBAR descriptor decode requests matching
+    /// `patcher.hlsl` (`PATCH_DISPATCH_RAW32_REBAR` / `PATCH_FLAG_DECODE_RAW32`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn encode_raw32_bypass_into_ring(
+        ring: &RebarRing,
+        raw_descs: &[super::super::indirection::RawDesc32],
+        requests: &[(u32, u32, Option<u32>)],
+        dst_table_count: u32,
+        null_phys_slot: u32,
+        dst_meta_count: u32,
+        epoch: u64,
+    ) -> Result<Option<(EncodedPatchDispatch, u64)>, RebarAllocError> {
+        if requests.is_empty() {
+            return Ok(None);
+        }
+        let raw_bytes_len = raw_descs.len() * size_of::<super::super::indirection::RawDesc32>();
+        let raw_slice = if raw_bytes_len > 0 {
+            // SAFETY: `RawDesc32` is `#[repr(C, align(16))]` of 8 initialized `u32`s with no padding.
+            let raw_bytes = unsafe {
+                std::slice::from_raw_parts(raw_descs.as_ptr().cast::<u8>(), raw_bytes_len)
+            };
+            ring.alloc_and_write(raw_bytes, align_of::<super::super::indirection::RawDesc32>() as u64)?
+        } else {
+            return Ok(None);
+        };
+        let mut enc = PatchBatchEncoder::new();
+        enc.begin();
+        enc.set_last_epoch(epoch);
+        for &(dst_slot, raw_idx, override_meta) in requests {
+            let rec = match override_meta {
+                Some(m) => PatchRecord::new_decode_raw32_with_meta(dst_slot, raw_idx, m, epoch as u32),
+                None => PatchRecord::new_decode_raw32(dst_slot, raw_idx, epoch as u32),
+            };
+            enc.push(rec);
+        }
+        let params = PatchDispatchParams {
+            dst_table_count,
+            null_phys_slot,
+            src_table_count: raw_descs.len() as u32,
+            dst_meta_count,
+            dispatch_flags: PATCH_DISPATCH_RAW32_REBAR,
+        };
+        let Some(encoded) = enc.encode_into_ring(ring, &params)? else {
+            return Ok(None);
+        };
+        Ok(Some((encoded, raw_slice.gpu_va)))
     }
 
     /// Upload-heap fallback for small patch batches when `LARP_REBAR_DESC_RING=1`
@@ -2227,6 +2421,7 @@ struct PendingDispatch {
     used_rebar: bool,
 }
 
+#[derive(Default)]
 struct CollectedPatchWork {
     pending_one: Option<PendingDispatch>,
     pending_more: Vec<PendingDispatch>,
@@ -2236,21 +2431,68 @@ struct CollectedPatchWork {
     escalations: u64,
 }
 
+impl CollectedPatchWork {
+    /// Drops all COM refs while retaining backing `Vec` allocations across calls.
+    #[inline]
+    fn clear(&mut self) {
+        self.pending_one = None;
+        self.pending_more.clear();
+        self.full_syncs.clear();
+        self.fallback_uploads.clear();
+        self.max_epoch = 0;
+        self.escalations = 0;
+    }
+}
+
+/// Peeks total estimated dirty slots and whether any heap requires a full-sync
+/// without consuming `dirty_ring` entries or `needs_full_sync`.
+fn peek_pending_dirty_state() -> (usize, bool) {
+    let mut dirty_est = 0usize;
+    let mut has_full_sync = false;
+    super::super::host::for_each_view_heap(|heap| {
+        let Some(ind) = heap.indirection() else {
+            return;
+        };
+        if !ind.is_uav_capable() || ind.buffer().is_none() {
+            return;
+        }
+        let sync_meta = heap.strides_uav_capable()
+            && heap.strides_buffer().is_some()
+            && heap.skip_cpu_strides_mirror();
+        if !should_gpu_patch_heap(ind.skip_cpu_mirror(), sync_meta) {
+            return;
+        }
+        if ind.needs_full_sync() {
+            has_full_sync = true;
+            return;
+        }
+        let cur_epoch = heap.dirty_ring().epoch();
+        let prev_epoch = heap.patch_encoder().last_epoch();
+        let delta = cur_epoch.saturating_sub(prev_epoch);
+        dirty_est = dirty_est.saturating_add(delta as usize);
+    });
+    (dirty_est, has_full_sync)
+}
+
 /// Drains coalesced dirty entries across all active view heaps while holding
 /// `SHADER_HEAPS.read()` + `patch_encoder` locks, and returns only owned
 /// dispatch records so callers drop BOTH locks before opening command lists.
+/// Reuses `work`'s pre-allocated `Vec` buffers (`pending_more`, `full_syncs`,
+/// `fallback_uploads`) and per-heap `PatchBatchEncoder` scratch maps.
 fn collect_pending_heaps(
     host: &crate::host::Host,
     patcher: &GpuDescriptorPatcher,
     staging: Option<&RebarRing>,
-) -> CollectedPatchWork {
+    work: &mut CollectedPatchWork,
+) {
+    work.clear();
     let rebar_fallback_on = super::rebar_desc_ring_enabled();
-    let mut fallback_uploads: Vec<ID3D12Resource> = Vec::new();
-    let mut pending_one: Option<PendingDispatch> = None;
-    let mut pending_more: Vec<PendingDispatch> = Vec::new();
-    let mut full_syncs: Vec<FullSyncJob> = Vec::new();
-    let mut max_epoch = 0u64;
-    let mut escalations = 0u64;
+    let fallback_uploads = &mut work.fallback_uploads;
+    let pending_one = &mut work.pending_one;
+    let pending_more = &mut work.pending_more;
+    let full_syncs = &mut work.full_syncs;
+    let max_epoch = &mut work.max_epoch;
+    let escalations = &mut work.escalations;
 
     super::super::host::for_each_view_heap(|heap| {
         let Some(ind) = heap.indirection() else {
@@ -2280,13 +2522,13 @@ fn collect_pending_heaps(
         if force_full_sync {
             let cur_epoch = dirty.epoch();
             enc.set_last_epoch(cur_epoch);
-            max_epoch = max_epoch.max(cur_epoch);
+            *max_epoch = (*max_epoch).max(cur_epoch);
             tracing::debug!(
                 epoch = enc.last_epoch(),
                 sync_meta,
                 "V6-E3 desc patcher: executing requested full-sync recovery"
             );
-            recover_full_sync(host, heap, ind, dst_buf, true, sync_meta, &mut full_syncs);
+            recover_full_sync(host, heap, ind, dst_buf, true, sync_meta, full_syncs);
             return;
         }
         let prev_epoch = enc.last_epoch();
@@ -2314,15 +2556,15 @@ fn collect_pending_heaps(
         match drain {
             DirtyDrain::Unchanged => return,
             DirtyDrain::Overflow { current_epoch } => {
-                max_epoch = max_epoch.max(current_epoch);
+                *max_epoch = (*max_epoch).max(current_epoch);
                 if skip_cpu || sync_meta {
-                    escalations += 1;
+                    *escalations += 1;
                     tracing::debug!(
                         current_epoch,
                         sync_meta,
                         "V6-E3 desc patcher: dirty ring overflow with CPU mirror skipped; scheduling atomic full-sync upload"
                     );
-                    recover_full_sync(host, heap, ind, dst_buf, false, sync_meta, &mut full_syncs);
+                    recover_full_sync(host, heap, ind, dst_buf, false, sync_meta, full_syncs);
                 } else {
                     tracing::debug!(
                         current_epoch,
@@ -2332,18 +2574,18 @@ fn collect_pending_heaps(
                 return;
             }
             DirtyDrain::Exact { current_epoch, .. } => {
-                max_epoch = max_epoch.max(current_epoch);
+                *max_epoch = (*max_epoch).max(current_epoch);
             }
         }
         if enc.is_empty() {
             return;
         }
         if sync_meta && enc.has_meta_slot_conflict() {
-            escalations += 1;
+            *escalations += 1;
             tracing::debug!(
                 "V6-E3 desc patcher: concurrent physical SLOT_META conflict detected; escalating to full-sync"
             );
-            recover_full_sync(host, heap, ind, dst_buf, false, sync_meta, &mut full_syncs);
+            recover_full_sync(host, heap, ind, dst_buf, false, sync_meta, full_syncs);
             return;
         }
         let params = PatchDispatchParams {
@@ -2366,7 +2608,7 @@ fn collect_pending_heaps(
                     used_rebar: true,
                 };
                 if pending_one.is_none() {
-                    pending_one = Some(item);
+                    *pending_one = Some(item);
                 } else {
                     pending_more.push(item);
                 }
@@ -2377,7 +2619,7 @@ fn collect_pending_heaps(
                     && let Some((encoded, upload_buf)) =
                         patcher.encode_upload_fallback(host, &enc, &params)
                 {
-                    escalations += 1;
+                    *escalations += 1;
                     let stats = REBAR_RING_STATS.snapshot(staging);
                     tracing::debug!(
                         ?err,
@@ -2399,17 +2641,17 @@ fn collect_pending_heaps(
                         used_rebar: false,
                     };
                     if pending_one.is_none() {
-                        pending_one = Some(item);
+                        *pending_one = Some(item);
                     } else {
                         pending_more.push(item);
                     }
                 } else if skip_cpu || sync_meta {
-                    escalations += 1;
+                    *escalations += 1;
                     tracing::debug!(
                         ?err,
                         "V6-E3 desc patcher: ReBAR staging full with CPU mirror skipped; escalating to full-sync"
                     );
-                    recover_full_sync(host, heap, ind, dst_buf, false, sync_meta, &mut full_syncs);
+                    recover_full_sync(host, heap, ind, dst_buf, false, sync_meta, full_syncs);
                 } else {
                     enc.set_last_epoch(prev_epoch);
                     tracing::debug!(
@@ -2420,32 +2662,53 @@ fn collect_pending_heaps(
             }
         }
     });
-
-    CollectedPatchWork {
-        pending_one,
-        pending_more,
-        full_syncs,
-        fallback_uploads,
-        max_epoch,
-        escalations,
-    }
 }
 
-/// `V7-E3` async `COMPUTE`-queue descriptor patcher v2 (`LARP_GPU_DESC_PATCHER_V2=1`).
-///
-/// Uses a dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (or optional caller
-/// `compute_queue`), monotonic `ID3D12Fence` reclamation (sanitizing `u64::MAX`
-/// TDR sentinels), and `COMPUTE`-legal Enhanced `emit_buffer_barriers7`.
-/// Drops `SHADER_HEAPS.read()` and `patch_encoder` locks strictly before
-/// opening command lists, preserves `PATCH_FLAG_META_AT_PHYS` null-guards and
-/// `has_meta_slot_conflict()` full-sync escalation, and returns
-/// `Some((fence, fence_val))` only when a patch batch actually ran so consumers
-/// elide redundant `Wait` calls whenever `dirty_ring.epoch()` has not advanced.
+#[inline]
+fn return_collect_scratch(slot: &Mutex<CollectedPatchWork>, mut work: CollectedPatchWork) {
+    work.clear();
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = work;
+}
+
+/// `V7-E3` per-submit async `COMPUTE`-queue descriptor patcher v2 (`LARP_GPU_DESC_PATCHER_V2=1`).
+/// Delegates to [`dispatch_async_compute_pending_if_needed`] with `is_frame_boundary = false`.
 #[allow(dead_code)]
 pub(crate) fn dispatch_async_compute_pending(
     host: &crate::host::Host,
     device: &ID3D12Device,
     compute_queue: Option<&ID3D12CommandQueue>,
+) -> Option<(ID3D12Fence, u64)> {
+    dispatch_async_compute_pending_if_needed(host, device, compute_queue, false)
+}
+
+/// `V7-E3` frame-boundary async `COMPUTE` flush (`LARP_GPU_DESC_PATCHER_V2=1`).
+/// Forces any coalesced dirty slots to dispatch on the `COMPUTE` queue WITHOUT
+/// blocking the end of the current frame (leaves `last_waited_fence` untouched
+/// so the next graphics submit calls `wait_tracker.required_wait_for_submitted`
+/// and elides the wait completely if the GPU already finished over the boundary).
+#[allow(dead_code)]
+pub(crate) fn dispatch_async_compute_frame_boundary(
+    host: &crate::host::Host,
+    device: &ID3D12Device,
+    compute_queue: Option<&ID3D12CommandQueue>,
+) -> Option<(ID3D12Fence, u64)> {
+    dispatch_async_compute_pending_if_needed(host, device, compute_queue, true)
+}
+
+/// `V7-E3` coalescing async `COMPUTE`-queue descriptor patcher v2 (`LARP_GPU_DESC_PATCHER_V2=1`).
+///
+/// Uses a dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (or optional caller
+/// `compute_queue`), monotonic `ID3D12Fence` reclamation (sanitizing `u64::MAX`
+/// TDR sentinels), and `COMPUTE`-legal Enhanced `emit_buffer_barriers7`.
+/// Actually consults `AsyncWaitTracker::required_wait` (no longer discarded!)
+/// and returns `Some((fence, fence_val))` ONLY when the consumer queue strictly
+/// must wait on an unfinished async patch fence.
+#[allow(dead_code)]
+pub(crate) fn dispatch_async_compute_pending_if_needed(
+    host: &crate::host::Host,
+    device: &ID3D12Device,
+    compute_queue: Option<&ID3D12CommandQueue>,
+    is_frame_boundary: bool,
 ) -> Option<(ID3D12Fence, u64)> {
     if !super::gpu_desc_patcher_enabled()
         || !super::gpu_desc_patcher_v2_enabled()
@@ -2476,7 +2739,7 @@ pub(crate) fn dispatch_async_compute_pending(
                 .fetch_add(spans, Ordering::Relaxed);
         }
     }
-    {
+    let deferred_submits = {
         let mut st = async_q.state.lock().unwrap_or_else(|e| e.into_inner());
         while let Some((f, _)) = st.in_flight_allocs.front() {
             if *f <= completed {
@@ -2494,35 +2757,87 @@ pub(crate) fn dispatch_async_compute_pending(
                 break;
             }
         }
+        st.deferred_submits
+    };
+
+    // Coalesce gate: avoid draining tiny dirty bursts below threshold on non-boundary submits.
+    let policy = PatchCoalescePolicy {
+        min_dirty_slots: patcher_v2_coalesce_threshold(),
+        max_deferred_submits: DEFAULT_PATCHER_V2_MAX_DEFERRED_SUBMITS,
+    };
+    if !is_frame_boundary && policy.min_dirty_slots > 1 {
+        let (dirty_est, has_full_sync) = peek_pending_dirty_state();
+        if !should_dispatch_for_submit(
+            dirty_est,
+            has_full_sync,
+            false,
+            deferred_submits,
+            policy,
+        ) {
+            let mut st = async_q.state.lock().unwrap_or_else(|e| e.into_inner());
+            if dirty_est > 0 {
+                st.deferred_submits = st.deferred_submits.saturating_add(1);
+                PATCHER_V2_STATS
+                    .coalesced_skips
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let wait_target = st.wait_tracker.required_wait_for_submitted(completed);
+            drop(st);
+            if wait_target.is_none() {
+                PATCHER_V2_STATS.waits_elided.fetch_add(1, Ordering::Relaxed);
+            }
+            PATCHER_V2_STATS.maybe_log_5s(crate::host::now_ms());
+            return wait_target.map(|f| (async_q.fence.clone(), f));
+        }
     }
 
+    // Take reusable scratch buffers without holding `async_q.state` or `SHADER_HEAPS`.
+    let mut work = std::mem::take(
+        &mut *async_q
+            .collect_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
     // `SHADER_HEAPS.read()` and `patch_encoder` are acquired and released
     // strictly inside `collect_pending_heaps` before touching D3D12 command lists.
-    let work = collect_pending_heaps(host, patcher, async_q.staging.as_ref());
+    collect_pending_heaps(host, patcher, async_q.staging.as_ref(), &mut work);
     if work.escalations > 0 {
         PATCHER_V2_STATS
             .fallbacks
             .fetch_add(work.escalations, Ordering::Relaxed);
     }
     if work.pending_one.is_none() && work.full_syncs.is_empty() {
-        PATCHER_V2_STATS.waits_elided.fetch_add(1, Ordering::Relaxed);
+        return_collect_scratch(&async_q.collect_scratch, work);
+        let wait_target = if is_frame_boundary {
+            None
+        } else {
+            let mut st = async_q.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.deferred_submits = 0;
+            st.wait_tracker.required_wait_for_submitted(completed)
+        };
+        if wait_target.is_none() {
+            PATCHER_V2_STATS.waits_elided.fetch_add(1, Ordering::Relaxed);
+        }
         PATCHER_V2_STATS.maybe_log_5s(crate::host::now_ms());
-        return None;
+        return wait_target.map(|f| (async_q.fence.clone(), f));
     }
 
     let mut st = async_q.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.deferred_submits = 0;
     let fence_val = st.next_fence;
     if crate::host::lost() {
         if let Some(ring) = async_q.staging.as_ref() {
             ring.commit_fence(fence_val);
         }
-        for buf in work.fallback_uploads {
+        for buf in work.fallback_uploads.drain(..) {
             st.in_flight_uploads.push_back((fence_val, buf));
         }
-        for job in work.full_syncs {
+        for job in work.full_syncs.drain(..) {
             st.in_flight_uploads.push_back((fence_val, job.src_upload));
         }
         st.next_fence = st.next_fence.saturating_add(1);
+        drop(st);
+        return_collect_scratch(&async_q.collect_scratch, work);
         note_v2_fallback();
         return None;
     }
@@ -2549,14 +2864,15 @@ pub(crate) fn dispatch_async_compute_pending(
                     if let Some(ring) = async_q.staging.as_ref() {
                         ring.commit_fence(fence_val);
                     }
-                    for buf in work.fallback_uploads {
+                    for buf in work.fallback_uploads.drain(..) {
                         st.in_flight_uploads.push_back((fence_val, buf));
                     }
-                    for job in work.full_syncs {
+                    for job in work.full_syncs.drain(..) {
                         st.in_flight_uploads.push_back((fence_val, job.src_upload));
                     }
                     st.next_fence = st.next_fence.saturating_add(1);
                     drop(st);
+                    return_collect_scratch(&async_q.collect_scratch, work);
                     note_v2_fallback();
                     request_full_sync_all_uav_heaps();
                     return None;
@@ -2567,14 +2883,15 @@ pub(crate) fn dispatch_async_compute_pending(
             if let Some(ring) = async_q.staging.as_ref() {
                 ring.commit_fence(fence_val);
             }
-            for buf in work.fallback_uploads {
+            for buf in work.fallback_uploads.drain(..) {
                 st.in_flight_uploads.push_back((fence_val, buf));
             }
-            for job in work.full_syncs {
+            for job in work.full_syncs.drain(..) {
                 st.in_flight_uploads.push_back((fence_val, job.src_upload));
             }
             st.next_fence = st.next_fence.saturating_add(1);
             drop(st);
+            return_collect_scratch(&async_q.collect_scratch, work);
             note_v2_fallback();
             request_full_sync_all_uav_heaps();
             return None;
@@ -2590,6 +2907,7 @@ pub(crate) fn dispatch_async_compute_pending(
         }
         st.next_fence = st.next_fence.saturating_add(1);
         drop(st);
+        return_collect_scratch(&async_q.collect_scratch, work);
         note_v2_fallback();
         request_full_sync_all_uav_heaps();
         return None;
@@ -2607,6 +2925,7 @@ pub(crate) fn dispatch_async_compute_pending(
                 }
                 st.next_fence = st.next_fence.saturating_add(1);
                 drop(st);
+                return_collect_scratch(&async_q.collect_scratch, work);
                 note_v2_fallback();
                 request_full_sync_all_uav_heaps();
                 return None;
@@ -2631,6 +2950,7 @@ pub(crate) fn dispatch_async_compute_pending(
                     }
                     st.next_fence = st.next_fence.saturating_add(1);
                     drop(st);
+                    return_collect_scratch(&async_q.collect_scratch, work);
                     note_v2_fallback();
                     request_full_sync_all_uav_heaps();
                     return None;
@@ -2676,6 +2996,7 @@ pub(crate) fn dispatch_async_compute_pending(
         }
         st.next_fence = st.next_fence.saturating_add(1);
         drop(st);
+        return_collect_scratch(&async_q.collect_scratch, work);
         note_v2_fallback();
         request_full_sync_all_uav_heaps();
         return None;
@@ -2691,10 +3012,10 @@ pub(crate) fn dispatch_async_compute_pending(
     if let Some(ring) = async_q.staging.as_ref() {
         ring.commit_fence(fence_val);
     }
-    for buf in work.fallback_uploads {
+    for buf in work.fallback_uploads.drain(..) {
         st.in_flight_uploads.push_back((fence_val, buf));
     }
-    for job in work.full_syncs {
+    for job in work.full_syncs.drain(..) {
         st.in_flight_uploads.push_back((fence_val, job.src_upload));
     }
     st.in_flight_allocs.push_back((fence_val, alloc));
@@ -2702,13 +3023,23 @@ pub(crate) fn dispatch_async_compute_pending(
     if let Err(err) = signal_res {
         tracing::warn!(?err, fence_val, "V7-E3 patcher_v2: queue Signal failed");
         drop(st);
+        return_collect_scratch(&async_q.collect_scratch, work);
         note_v2_fallback();
         request_full_sync_all_uav_heaps();
         return None;
     }
     st.wait_tracker.record_submit(work.max_epoch, fence_val);
-    let _ = st.wait_tracker.required_wait(work.max_epoch, completed_now);
+    // Frame-boundary dispatches are fire-and-forget overlap: do NOT call
+    // `required_wait` here so `last_waited_fence` stays behind `fence_val` and
+    // the next graphics submit verifies completion (often already done -> 0 wait).
+    let wait_target = if is_frame_boundary {
+        None
+    } else {
+        st.wait_tracker
+            .required_wait(work.max_epoch, async_q.completed_fence())
+    };
     drop(st);
+    return_collect_scratch(&async_q.collect_scratch, work);
 
     if dispatches_sent > 0 {
         PATCHER_V2_STATS
@@ -2717,9 +3048,17 @@ pub(crate) fn dispatch_async_compute_pending(
         PATCHER_V2_STATS
             .slots_patched
             .fetch_add(slots_sent, Ordering::Relaxed);
+        if is_frame_boundary {
+            PATCHER_V2_STATS
+                .frame_boundary_dispatches
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if wait_target.is_none() {
+        PATCHER_V2_STATS.waits_elided.fetch_add(1, Ordering::Relaxed);
     }
     PATCHER_V2_STATS.maybe_log_5s(crate::host::now_ms());
-    Some((async_q.fence.clone(), fence_val))
+    wait_target.map(|f| (async_q.fence.clone(), f))
 }
 
 /// Drains coalesced dirty `IndirectionTable` (and, when
@@ -2757,9 +3096,13 @@ pub(crate) fn flush_active_heaps(
         ring.reclaim_completed(gfx_done);
     }
     patcher.reclaim_uploads(gfx_done);
-    let work = collect_pending_heaps(host, patcher, patcher.staging());
+    static V1_COLLECT_SCRATCH: OnceLock<Mutex<CollectedPatchWork>> = OnceLock::new();
+    let scratch_slot = V1_COLLECT_SCRATCH.get_or_init(|| Mutex::new(CollectedPatchWork::default()));
+    let mut work = std::mem::take(&mut *scratch_slot.lock().unwrap_or_else(|e| e.into_inner()));
+    collect_pending_heaps(host, patcher, patcher.staging(), &mut work);
 
     if work.pending_one.is_none() && work.full_syncs.is_empty() {
+        return_collect_scratch(scratch_slot, work);
         PATCHER_STATS.maybe_log_5s(crate::host::now_ms(), crate::frame::current(), patcher.staging());
         return 0;
     }
@@ -2819,12 +3162,13 @@ pub(crate) fn flush_active_heaps(
     if let Some(ring) = patcher.staging() {
         ring.commit_fence(commit_fence);
     }
-    for buf in work.fallback_uploads {
+    for buf in work.fallback_uploads.drain(..) {
         patcher.retain_upload(commit_fence, buf);
     }
-    for job in work.full_syncs {
+    for job in work.full_syncs.drain(..) {
         patcher.retain_upload(commit_fence, job.src_upload);
     }
+    return_collect_scratch(scratch_slot, work);
     dispatched
 }
 
@@ -3502,6 +3846,8 @@ mod tests {
         s.dispatches.store(4, Ordering::Relaxed);
         s.slots_patched.store(128, Ordering::Relaxed);
         s.waits_elided.store(9, Ordering::Relaxed);
+        s.coalesced_skips.store(6, Ordering::Relaxed);
+        s.frame_boundary_dispatches.store(2, Ordering::Relaxed);
         s.rebar_reclaims.store(3, Ordering::Relaxed);
         s.fallbacks.store(1, Ordering::Relaxed);
         assert_eq!(
@@ -3510,9 +3856,128 @@ mod tests {
                 patcher_v2_dispatches: 4,
                 patcher_v2_slots_patched: 128,
                 patcher_v2_waits_elided: 9,
+                patcher_v2_coalesced_skips: 6,
+                patcher_v2_frame_boundary_dispatches: 2,
                 patcher_v2_rebar_reclaims: 3,
                 patcher_v2_fallbacks: 1,
             }
         );
+    }
+
+    #[test]
+    fn coalesce_policy_and_frame_boundary_wait_tracker_prevent_bubbles() {
+        let policy = PatchCoalescePolicy {
+            min_dirty_slots: 16,
+            max_deferred_submits: 4,
+        };
+        // Zero dirty slots without full-sync never dispatches.
+        assert!(!should_dispatch_for_submit(0, false, false, 0, policy));
+        assert!(!should_dispatch_for_submit(0, false, true, 10, policy));
+        // Tiny burst deferred until threshold, max_deferred, full-sync, or frame boundary.
+        assert!(!should_dispatch_for_submit(5, false, false, 0, policy));
+        assert!(!should_dispatch_for_submit(15, false, false, 3, policy));
+        assert!(should_dispatch_for_submit(16, false, false, 0, policy));
+        assert!(should_dispatch_for_submit(1, false, false, 4, policy));
+        assert!(should_dispatch_for_submit(1, false, true, 0, policy));
+        assert!(should_dispatch_for_submit(0, true, false, 0, policy));
+        // Threshold <= 1 flushes any non-empty burst immediately.
+        let strict = PatchCoalescePolicy {
+            min_dirty_slots: 1,
+            max_deferred_submits: 0,
+        };
+        assert!(should_dispatch_for_submit(1, false, false, 0, strict));
+
+        // Frame-boundary fire-and-forget submit records fence without advancing last_waited_fence.
+        let mut tracker = AsyncWaitTracker::default();
+        tracker.record_submit(10, 5);
+        // Next submit sees fence 5 already finished -> wait elided!
+        assert_eq!(tracker.required_wait_for_submitted(5), None);
+        // New frame-boundary submit at fence 6 not yet done -> consumer waits once.
+        tracker.record_submit(20, 6);
+        assert_eq!(tracker.required_wait_for_submitted(5), Some(6));
+        // Later deferred epoch (25 > 20) does NOT spuriously re-wait already-waited fence 6!
+        assert_eq!(tracker.required_wait_for_submitted(5), None);
+    }
+
+    #[test]
+    fn raw32_bypass_dispatch_encodes_exact_hlsl_abi() {
+        let ring = RebarRing::new_mock(2048, 0x40_0000).unwrap();
+        let raw = [
+            crate::descriptor::indirection::RawDesc32::new_entry(
+                0x1234_5678_9ABC,
+                4096,
+                77,
+                crate::descriptor::indirection::BYPASS_KIND_BUFFER,
+                0x0A,
+                16,
+            ),
+            crate::descriptor::indirection::RawDesc32::null(),
+        ];
+        let reqs = [(5u32, 0u32, Some(32u32)), (6u32, 1u32, None)];
+        let (encoded, raw_va) = GpuDescriptorPatcher::encode_raw32_bypass_into_ring(
+            &ring,
+            &raw,
+            &reqs,
+            128,
+            770_622,
+            64,
+            99,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(raw_va, 0x40_0000);
+        assert_eq!(encoded.constants.dispatch_flags, PATCH_DISPATCH_RAW32_REBAR);
+        assert_eq!(encoded.constants.src_table_count, 2);
+        assert_eq!(encoded.constants.dst_table_count, 128);
+        assert_eq!(encoded.constants.dst_meta_count, 64);
+        assert_eq!(encoded.record_count, 2);
+        assert_eq!(encoded.groups_x, 1);
+
+        let store = ring._mock_store.as_ref().unwrap();
+        // Record 0 starts immediately after 2 x 32 B raw descriptors (offset 64).
+        let r0_dst = u32::from_le_bytes(store[64..68].try_into().unwrap());
+        let r0_sf = u32::from_le_bytes(store[68..72].try_into().unwrap());
+        let r0_meta = u32::from_le_bytes(store[72..76].try_into().unwrap());
+        assert_eq!(r0_dst, 5);
+        assert_eq!(
+            r0_sf,
+            ((PATCH_FLAG_DECODE_RAW32 | PATCH_FLAG_WRITE_META) as u32) << PATCH_FLAGS_SHIFT
+        );
+        assert_eq!(r0_meta, 32);
+
+        // Verify meta_seen reuse across repeated calls keeps capacity and catches conflicts.
+        let mut enc = PatchBatchEncoder::new();
+        enc.begin();
+        enc.push(PatchRecord::new_direct(1, 10, 1).with_meta_at_phys(5));
+        enc.push(PatchRecord::new_direct(2, 10, 2).with_meta_at_phys(6));
+        assert!(enc.has_meta_slot_conflict());
+        let cap = enc.meta_seen.capacity();
+        assert!(cap > 0);
+        enc.begin();
+        enc.push(PatchRecord::new_direct(1, 10, 3).with_meta_at_phys(5));
+        enc.push(PatchRecord::new_direct(2, 11, 4).with_meta_at_phys(6));
+        assert!(!enc.has_meta_slot_conflict());
+        assert_eq!(enc.meta_seen.capacity(), cap);
+    }
+
+    #[test]
+    fn collected_patch_work_clear_retains_vec_capacity() {
+        let mut work = CollectedPatchWork::default();
+        work.pending_more.reserve(4);
+        work.full_syncs.reserve(2);
+        work.fallback_uploads.reserve(3);
+        work.max_epoch = 42;
+        work.escalations = 7;
+        let (pm_cap, fs_cap, fu_cap) = (
+            work.pending_more.capacity(),
+            work.full_syncs.capacity(),
+            work.fallback_uploads.capacity(),
+        );
+        work.clear();
+        assert_eq!(work.max_epoch, 0);
+        assert_eq!(work.escalations, 0);
+        assert_eq!(work.pending_more.capacity(), pm_cap);
+        assert_eq!(work.full_syncs.capacity(), fs_cap);
+        assert_eq!(work.fallback_uploads.capacity(), fu_cap);
     }
 }

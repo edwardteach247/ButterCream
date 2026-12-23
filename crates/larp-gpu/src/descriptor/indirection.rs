@@ -285,7 +285,6 @@ impl IndirectionTable {
         self.needs_full_sync.store(true, Ordering::Release);
     }
 
-    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn needs_full_sync(&self) -> bool {
         self.needs_full_sync.load(Ordering::Acquire)
@@ -963,6 +962,456 @@ pub(crate) fn slot_table_ring_alloc(bytes: u64, align: u64) -> Option<(usize, u6
     Some((r.chunk_raw, offset, ptr, quad_abs))
 }
 
+// ============================================================================
+// V7-E3 CPU-Bypass Foundation: `GuestVaToBindlessTable` + `SlotTableBypassEntry`
+// ============================================================================
+
+/// Size of a raw ReBAR-staged guest descriptor read by `patcher.hlsl` (`RawDesc32`).
+#[allow(dead_code)]
+pub(crate) const RAW_DESC_BYTES: usize = 32;
+/// Size of a decoded SM 6.6 bypass entry written by `patcher.hlsl` (`SlotTableBypassEntry`).
+#[allow(dead_code)]
+pub(crate) const BYPASS_ENTRY_BYTES: usize = 16;
+/// Mask for canonical 48-bit guest virtual addresses.
+pub(crate) const GUEST_VA_MASK_48: u64 = 0x0000_FFFF_FFFF_FFFF;
+/// Sentinel indicating no mapped SM 6.6 `ResourceDescriptorHeap[]` slot.
+pub(crate) const BYPASS_UNMAPPED_BINDLESS: u32 = u32::MAX;
+/// Target steady-state update budget (`<60` updates/frame) for `GuestVaToBindlessTable`.
+pub(crate) const GUEST_VA_UPDATE_BUDGET_PER_FRAME: u64 = 60;
+
+pub(crate) const BYPASS_KIND_NULL: u8 = 0;
+#[allow(dead_code)]
+pub(crate) const BYPASS_KIND_BUFFER: u8 = 1;
+#[allow(dead_code)]
+pub(crate) const BYPASS_KIND_TEX2D: u8 = 2;
+#[allow(dead_code)]
+pub(crate) const BYPASS_KIND_TEX3D: u8 = 3;
+#[allow(dead_code)]
+pub(crate) const BYPASS_KIND_CUBE: u8 = 4;
+#[allow(dead_code)]
+pub(crate) const BYPASS_KIND_SAMPLER: u8 = 5;
+
+#[inline(always)]
+pub(crate) const fn pack_va_hi_kind_fmt(va: u64, kind: u8, raw_fmt: u8) -> u32 {
+    let va_hi = ((va >> 32) & 0xFFFF) as u32;
+    va_hi | ((kind as u32) << 16) | ((raw_fmt as u32) << 24)
+}
+
+/// 32-byte raw ReBAR staging descriptor matching `decode_raw32_bypass_entry` in `patcher.hlsl`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RawDesc32 {
+    pub guest_va_lo: u32,
+    pub guest_va_hi_and_kind: u32,
+    pub meta_or_stride: u32,
+    pub bindless_index: u32,
+    pub byte_size_lo: u32,
+    pub byte_size_hi_and_flags: u32,
+    pub dim_xy: u32,
+    pub reserved: u32,
+}
+
+impl RawDesc32 {
+    #[inline(always)]
+    pub(crate) const fn null() -> Self {
+        Self {
+            guest_va_lo: 0,
+            guest_va_hi_and_kind: 0,
+            meta_or_stride: 0,
+            bindless_index: BYPASS_UNMAPPED_BINDLESS,
+            byte_size_lo: 0,
+            byte_size_hi_and_flags: 0,
+            dim_xy: 0,
+            reserved: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn new_entry(
+        guest_va: u64,
+        byte_size: u64,
+        bindless_index: u32,
+        kind: u8,
+        raw_fmt: u8,
+        meta_or_stride: u32,
+    ) -> Self {
+        let masked_va = guest_va & GUEST_VA_MASK_48;
+        Self {
+            guest_va_lo: masked_va as u32,
+            guest_va_hi_and_kind: pack_va_hi_kind_fmt(masked_va, kind, raw_fmt),
+            meta_or_stride,
+            bindless_index,
+            byte_size_lo: byte_size as u32,
+            byte_size_hi_and_flags: ((byte_size >> 32) & 0xFFFF) as u32,
+            dim_xy: 0,
+            reserved: 0,
+        }
+    }
+
+    /// Mirrors `patcher.hlsl::decode_raw32_bypass_entry` bit-for-bit.
+    #[inline]
+    pub(crate) const fn decode_to_bypass_entry(
+        &self,
+        null_phys_slot: u32,
+        override_meta: Option<u32>,
+    ) -> SlotTableBypassEntry {
+        let va_hi = self.guest_va_hi_and_kind & 0xFFFF;
+        let kind = (self.guest_va_hi_and_kind >> 16) & 0xFF;
+        let meta = match override_meta {
+            Some(m) => m,
+            None => self.meta_or_stride,
+        };
+        if (self.guest_va_lo == 0 && va_hi == 0)
+            || kind == 0
+            || self.bindless_index == BYPASS_UNMAPPED_BINDLESS
+        {
+            SlotTableBypassEntry::null(null_phys_slot)
+        } else {
+            SlotTableBypassEntry {
+                guest_va_lo: self.guest_va_lo,
+                guest_va_hi_and_kind: self.guest_va_hi_and_kind,
+                bindless_index: self.bindless_index,
+                meta_or_stride: meta,
+            }
+        }
+    }
+}
+
+/// 16-byte SM 6.6 decoded bypass entry matching `patcher.hlsl::dst_table.Store4`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SlotTableBypassEntry {
+    pub guest_va_lo: u32,
+    pub guest_va_hi_and_kind: u32,
+    pub bindless_index: u32,
+    pub meta_or_stride: u32,
+}
+
+impl SlotTableBypassEntry {
+    #[inline(always)]
+    pub(crate) const fn null(null_phys_slot: u32) -> Self {
+        Self {
+            guest_va_lo: 0,
+            guest_va_hi_and_kind: 0,
+            bindless_index: null_phys_slot,
+            meta_or_stride: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn guest_va(&self) -> u64 {
+        (self.guest_va_lo as u64) | (((self.guest_va_hi_and_kind & 0xFFFF) as u64) << 32)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn kind(&self) -> u8 {
+        ((self.guest_va_hi_and_kind >> 16) & 0xFF) as u8
+    }
+
+    #[inline(always)]
+    pub(crate) const fn raw_fmt(&self) -> u8 {
+        ((self.guest_va_hi_and_kind >> 24) & 0xFF) as u8
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) const fn is_null(&self, null_phys_slot: u32) -> bool {
+        self.kind() == BYPASS_KIND_NULL || self.bindless_index == null_phys_slot
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) const fn as_dwords(&self) -> [u32; 4] {
+        [
+            self.guest_va_lo,
+            self.guest_va_hi_and_kind,
+            self.bindless_index,
+            self.meta_or_stride,
+        ]
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<RawDesc32>() == RAW_DESC_BYTES);
+    assert!(std::mem::align_of::<RawDesc32>() == 16);
+    assert!(std::mem::offset_of!(RawDesc32, guest_va_lo) == 0);
+    assert!(std::mem::offset_of!(RawDesc32, guest_va_hi_and_kind) == 4);
+    assert!(std::mem::offset_of!(RawDesc32, meta_or_stride) == 8);
+    assert!(std::mem::offset_of!(RawDesc32, bindless_index) == 12);
+    assert!(std::mem::offset_of!(RawDesc32, byte_size_lo) == 16);
+
+    assert!(std::mem::size_of::<SlotTableBypassEntry>() == BYPASS_ENTRY_BYTES);
+    assert!(std::mem::align_of::<SlotTableBypassEntry>() == 16);
+    assert!(std::mem::offset_of!(SlotTableBypassEntry, guest_va_lo) == 0);
+    assert!(std::mem::offset_of!(SlotTableBypassEntry, guest_va_hi_and_kind) == 4);
+    assert!(std::mem::offset_of!(SlotTableBypassEntry, bindless_index) == 8);
+    assert!(std::mem::offset_of!(SlotTableBypassEntry, meta_or_stride) == 12);
+};
+
+/// Active guest buffer/texture VA range mapped to an SM 6.6 `ResourceDescriptorHeap[]` base index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GuestVaRange {
+    pub base_va: u64,
+    pub size_bytes: u64,
+    pub bindless_base: u32,
+    pub kind: u8,
+    pub raw_fmt: u8,
+    pub meta_or_stride: u32,
+    pub generation: u64,
+}
+
+impl GuestVaRange {
+    #[inline(always)]
+    pub(crate) const fn end_va(&self) -> u64 {
+        self.base_va.saturating_add(self.size_bytes)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn contains(&self, va: u64) -> bool {
+        va >= self.base_va && va < self.end_va()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GuestVaBindlessStats {
+    pub entry_count: usize,
+    pub generation: u64,
+    pub updates_this_frame: u64,
+    pub total_updates: u64,
+    pub total_deduped_noops: u64,
+    pub over_budget_frames: u64,
+}
+
+/// Sorted, disjoint guest VA range -> SM 6.6 `ResourceDescriptorHeap[]` base index table.
+/// Designed for low-churn active heap/pool mappings (`<60` updates/frame) with O(log N) lookup.
+pub(crate) struct GuestVaToBindlessTable {
+    entries: Vec<GuestVaRange>,
+    generation: u64,
+    frame_id: u64,
+    updates_this_frame: u64,
+    frame_marked_over_budget: bool,
+    total_updates: u64,
+    total_deduped_noops: u64,
+    over_budget_frames: u64,
+}
+
+impl Default for GuestVaToBindlessTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GuestVaToBindlessTable {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            generation: 0,
+            frame_id: 0,
+            updates_this_frame: 0,
+            frame_marked_over_budget: false,
+            total_updates: 0,
+            total_deduped_noops: 0,
+            over_budget_frames: 0,
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn begin_frame(&mut self, frame_id: u64) {
+        if frame_id != self.frame_id {
+            self.frame_id = frame_id;
+            self.updates_this_frame = 0;
+            self.frame_marked_over_budget = false;
+        }
+    }
+
+    #[inline]
+    fn note_update(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        self.updates_this_frame = self.updates_this_frame.saturating_add(1);
+        self.total_updates = self.total_updates.saturating_add(1);
+        if self.updates_this_frame > GUEST_VA_UPDATE_BUDGET_PER_FRAME
+            && !self.frame_marked_over_budget
+        {
+            self.frame_marked_over_budget = true;
+            self.over_budget_frames = self.over_budget_frames.saturating_add(1);
+        }
+    }
+
+    /// Inserts or updates a disjoint guest VA range. Returns `false` if invalid
+    /// (`base_va == 0`, `size_bytes == 0`, `kind == BYPASS_KIND_NULL`) or an exact
+    /// duplicate of an existing range (deduped without consuming frame budget).
+    #[allow(dead_code)]
+    pub(crate) fn upsert(
+        &mut self,
+        base_va: u64,
+        size_bytes: u64,
+        bindless_base: u32,
+        kind: u8,
+        raw_fmt: u8,
+        meta_or_stride: u32,
+    ) -> bool {
+        let base_va = base_va & GUEST_VA_MASK_48;
+        if base_va == 0
+            || size_bytes == 0
+            || kind == BYPASS_KIND_NULL
+            || bindless_base == BYPASS_UNMAPPED_BINDLESS
+        {
+            return false;
+        }
+        let end_va = base_va.saturating_add(size_bytes).min(GUEST_VA_MASK_48 + 1);
+        let size_bytes = end_va.saturating_sub(base_va);
+        if size_bytes == 0 {
+            return false;
+        }
+
+        // Exact duplicate fast-path avoids burning generation or `<60`/f budget.
+        let pos = self.entries.partition_point(|e| e.base_va < base_va);
+        if let Some(existing) = self.entries.get(pos)
+            && existing.base_va == base_va
+            && existing.size_bytes == size_bytes
+            && existing.bindless_base == bindless_base
+            && existing.kind == kind
+            && existing.raw_fmt == raw_fmt
+            && existing.meta_or_stride == meta_or_stride
+        {
+            self.total_deduped_noops = self.total_deduped_noops.saturating_add(1);
+            return false;
+        }
+
+        // Maintain strict disjoint sorted invariant by evicting any overlapping range.
+        self.entries
+            .retain(|e| e.end_va() <= base_va || e.base_va >= end_va);
+        let insert_pos = self.entries.partition_point(|e| e.base_va < base_va);
+        self.note_update();
+        self.entries.insert(
+            insert_pos,
+            GuestVaRange {
+                base_va,
+                size_bytes,
+                bindless_base,
+                kind,
+                raw_fmt,
+                meta_or_stride,
+                generation: self.generation,
+            },
+        );
+        true
+    }
+
+    /// Removes all ranges overlapping `[base_va, base_va + size_bytes)`.
+    #[allow(dead_code)]
+    pub(crate) fn remove_range(&mut self, base_va: u64, size_bytes: u64) -> usize {
+        let base_va = base_va & GUEST_VA_MASK_48;
+        if size_bytes == 0 {
+            return 0;
+        }
+        let end_va = base_va.saturating_add(size_bytes);
+        let before = self.entries.len();
+        self.entries
+            .retain(|e| e.end_va() <= base_va || e.base_va >= end_va);
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.note_update();
+        }
+        removed
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            self.entries.clear();
+            self.note_update();
+        }
+    }
+
+    /// O(log N) lookup returning the active range containing `va`, if any.
+    #[inline]
+    pub(crate) fn lookup_va(&self, va: u64) -> Option<GuestVaRange> {
+        let va = va & GUEST_VA_MASK_48;
+        if va == 0 {
+            return None;
+        }
+        let idx = self.entries.partition_point(|e| e.base_va <= va);
+        let cand = idx.checked_sub(1)?;
+        let entry = self.entries[cand];
+        entry.contains(va).then_some(entry)
+    }
+
+    /// Resolves `va` directly into a 16-byte `SlotTableBypassEntry` (`null_phys_slot` if unmapped).
+    #[inline]
+    pub(crate) fn resolve_bypass_entry(&self, va: u64, null_phys_slot: u32) -> SlotTableBypassEntry {
+        match self.lookup_va(va) {
+            Some(r) => SlotTableBypassEntry {
+                guest_va_lo: (va & GUEST_VA_MASK_48) as u32,
+                guest_va_hi_and_kind: pack_va_hi_kind_fmt(va & GUEST_VA_MASK_48, r.kind, r.raw_fmt),
+                bindless_index: r.bindless_base,
+                meta_or_stride: r.meta_or_stride,
+            },
+            None => SlotTableBypassEntry::null(null_phys_slot),
+        }
+    }
+
+    /// Encodes `va` as a 32-byte `RawDesc32` ready for `patcher.hlsl` (`PATCH_DISPATCH_RAW32_REBAR`).
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn encode_raw32_for_va(&self, va: u64) -> RawDesc32 {
+        match self.lookup_va(va) {
+            Some(r) => {
+                let masked = va & GUEST_VA_MASK_48;
+                let remaining = r.end_va().saturating_sub(masked);
+                RawDesc32::new_entry(
+                    masked,
+                    remaining,
+                    r.bindless_base,
+                    r.kind,
+                    r.raw_fmt,
+                    r.meta_or_stride,
+                )
+            }
+            None => RawDesc32::null(),
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn stats(&self) -> GuestVaBindlessStats {
+        GuestVaBindlessStats {
+            entry_count: self.entries.len(),
+            generation: self.generation,
+            updates_this_frame: self.updates_this_frame,
+            total_updates: self.total_updates,
+            total_deduped_noops: self.total_deduped_noops,
+            over_budget_frames: self.over_budget_frames,
+        }
+    }
+}
+
+/// Global lazy-initialized `GuestVaToBindlessTable` shared across descriptor heaps.
+#[inline]
+pub(crate) fn guest_va_bindless_table() -> &'static Mutex<GuestVaToBindlessTable> {
+    static TABLE: OnceLock<Mutex<GuestVaToBindlessTable>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(GuestVaToBindlessTable::new()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1280,5 +1729,71 @@ mod tests {
         assert_eq!(q_tail, 1);
         assert!(tail < big, "64 KiB bypass must preserve existing TLS chunk tail");
         assert_eq!(g.cursor.0.load(Ordering::Acquire), before_big + TLS_RING_CHUNK_BYTES);
+    }
+
+    #[test]
+    fn guest_va_to_bindless_table_disjoint_lookup_dedup_and_raw32_roundtrip() {
+        let mut tbl = GuestVaToBindlessTable::new();
+        tbl.begin_frame(1);
+
+        // Invalid entries rejected without consuming budget.
+        assert!(!tbl.upsert(0, 1024, 10, BYPASS_KIND_BUFFER, 0, 16));
+        assert!(!tbl.upsert(0x1000, 0, 10, BYPASS_KIND_BUFFER, 0, 16));
+        assert!(!tbl.upsert(0x1000, 1024, 10, BYPASS_KIND_NULL, 0, 16));
+        assert!(!tbl.upsert(0x1000, 1024, BYPASS_UNMAPPED_BINDLESS, BYPASS_KIND_BUFFER, 0, 16));
+        assert_eq!(tbl.stats().total_updates, 0);
+
+        // Insert two disjoint ranges (incl. >48-bit high bits masked cleanly).
+        assert!(tbl.upsert(0xFFFF_0001_0000_0000, 0x2000, 100, BYPASS_KIND_BUFFER, 3, 16));
+        assert!(tbl.upsert(0x0000_0002_0000_0000, 0x4000, 200, BYPASS_KIND_TEX2D, 7, 0));
+        assert_eq!(tbl.len(), 2);
+        assert_eq!(tbl.stats().updates_this_frame, 2);
+
+        // Exact duplicate upsert is a no-op and does not burn `<60`/f budget.
+        assert!(!tbl.upsert(0x0000_0001_0000_0000, 0x2000, 100, BYPASS_KIND_BUFFER, 3, 16));
+        assert_eq!(tbl.stats().total_updates, 2);
+        assert_eq!(tbl.stats().total_deduped_noops, 1);
+
+        // O(log N) lookup hits inside range and misses outside.
+        let r = tbl.lookup_va(0x0000_0001_0000_1234).unwrap();
+        assert_eq!(r.bindless_base, 100);
+        assert_eq!(r.kind, BYPASS_KIND_BUFFER);
+        assert_eq!(r.raw_fmt, 3);
+        assert_eq!(r.meta_or_stride, 16);
+        assert!(tbl.lookup_va(0x0000_0001_0000_2000).is_none());
+
+        // RawDesc32 <-> SlotTableBypassEntry round-trip matches HLSL decode rules.
+        let raw = tbl.encode_raw32_for_va(0x0000_0001_0000_0100);
+        let decoded = raw.decode_to_bypass_entry(770_622, None);
+        assert_eq!(decoded.guest_va(), 0x0000_0001_0000_0100);
+        assert_eq!(decoded.kind(), BYPASS_KIND_BUFFER);
+        assert_eq!(decoded.raw_fmt(), 3);
+        assert_eq!(decoded.bindless_index, 100);
+        assert_eq!(decoded.meta_or_stride, 16);
+        assert!(!decoded.is_null(770_622));
+
+        let decoded_override = raw.decode_to_bypass_entry(770_622, Some(64));
+        assert_eq!(decoded_override.meta_or_stride, 64);
+
+        let null_entry = tbl.resolve_bypass_entry(0x0000_0009_0000_0000, 770_622);
+        assert!(null_entry.is_null(770_622));
+        assert_eq!(null_entry.bindless_index, 770_622);
+
+        // Overlapping upsert evicts prior range to keep strict sorted disjointness.
+        assert!(tbl.upsert(0x0000_0001_0000_1000, 0x0000_0001_0000_0000, 300, BYPASS_KIND_BUFFER, 0, 32));
+        assert_eq!(tbl.len(), 1);
+        assert_eq!(tbl.lookup_va(0x0000_0001_0000_1500).unwrap().bindless_base, 300);
+
+        // Budget tracking counts over-60 update frames once per frame.
+        tbl.begin_frame(2);
+        for i in 0..61u64 {
+            assert!(tbl.upsert(0x10_0000 + i * 0x100, 0x80, 400 + i as u32, BYPASS_KIND_BUFFER, 0, 4));
+        }
+        assert_eq!(tbl.stats().over_budget_frames, 1);
+
+        assert_eq!(tbl.remove_range(0x10_0000, 0x100), 1);
+        assert!(tbl.lookup_va(0x10_0000).is_none());
+        tbl.clear();
+        assert!(tbl.is_empty());
     }
 }
