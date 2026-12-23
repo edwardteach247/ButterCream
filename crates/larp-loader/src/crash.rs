@@ -736,6 +736,15 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { crate::parachute_guard::recover(&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // Checked retail 1.0.2.1 script handle-release and entity-search guards (`LARP_SCRIPT_GUARD=0` disables).
+    // SAFETY: the system passes valid exception pointers.
+    if unsafe {
+        let fault = &*(*info).ExceptionRecord;
+        fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+            && crate::script_guard::recover(fault, &mut *(*info).ContextRecord)
+    } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // SAFETY: as above.
     let (code, at, data) = unsafe {
         let record = &*(*info).ExceptionRecord;
@@ -1228,6 +1237,53 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     ));
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
+    }
+    if let Some(counts) = crate::script_guard::counts() {
+        line(format!("  {counts}"));
+    }
+    if let Some(read) = crate::script_report::empty_read(record, context) {
+        use std::fmt::Write;
+        let mut text = String::from("  script");
+        let _ = match read.script {
+            Some((id, at)) => write!(text, " {id:#010x} at {at:#x}, stack"),
+            None => write!(text, " unknown, stack"),
+        };
+        for slot in read.stack {
+            let _ = match slot {
+                Some(value) => write!(text, " {value:#x}"),
+                None => write!(text, " unreadable"),
+            };
+        }
+        line(text);
+        if let Some((kind, slot, args)) = read.method {
+            line(format!(
+                "  script called method {kind:#x} slot {slot}, {args} arguments, on no object"
+            ));
+        }
+        if read.callers[0].is_some() {
+            let mut text = String::from("  script called from");
+            for (id, at) in read.callers.into_iter().flatten() {
+                let _ = write!(text, " {id:#010x} at {at:#x},");
+            }
+            line(text.trim_end_matches(',').to_owned());
+        }
+        if let Some(code) = read.code {
+            let mut text = String::from("  script code up to there: ");
+            for byte in code {
+                let _ = write!(text, "{byte:02x}");
+            }
+            line(text);
+        }
+        // The published count stops at 16. The whole title's queue, not this script's.
+        match read.backlog {
+            Some((waiting, ms)) => {
+                let more = if waiting >= 16 { " or more" } else { "" };
+                line(format!(
+                    "  storage reads queued in the title: {waiting}{more}, oldest for {ms} ms"
+                ));
+            }
+            None => line("  storage reads queued in the title: unknown".to_owned()),
+        }
     }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists

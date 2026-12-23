@@ -819,6 +819,7 @@ const STAMP_RUNTIME_ONLY: &[&str] = &[
     "LARP_MEM_LINES",
     "LARP_HITCH_MS",
     "LARP_FRAME_TIMES_FILE",
+    "LARP_SCRIPT_GUARD",
 ];
 
 pub(crate) fn stamp_env_affects_blobs(upper_key: &str) -> bool {

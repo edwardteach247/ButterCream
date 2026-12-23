@@ -223,8 +223,8 @@ struct State {
     /// update is hooked (changes at once).
     manager: Option<&'static SettingsManager>,
     live: bool,
-    /// The title's first apply was seen.
-    applied: bool,
+    /// The last block seen by the apply hook, before any later F10 edits.
+    applied: Option<AppliedDraw>,
     /// Two-way Launcher <-> F10 sync log (`LARP_LAUNCHER_SYNC=1`, `f10-sync.json`).
     sync: sync::SyncLog,
     /// `heat_haze` (`W8E-3` / `LARP_HEAT_HAZE`) in `settings.ini`: `None` = default (`on`).
@@ -1347,7 +1347,7 @@ pub fn load(path: PathBuf) {
         menu: menu::Menu::default(),
         manager: None,
         live: false,
-        applied: false,
+        applied: None,
         sync: sync_log,
         heat_haze_wanted,
         heat_haze_running,
@@ -1680,6 +1680,68 @@ fn effective_block_value(
     None
 }
 
+// The settings manager and the world have separate copies of object
+// distance. Record the final f32s, including per-field overrides and floors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AppliedDraw {
+    lod_scale: f32,
+    grass_lod: f32,
+    small_cull_threshold: f32,
+}
+
+impl AppliedDraw {
+    /// # Safety
+    /// A readable settings block of BLOCK_SIZE bytes.
+    unsafe fn read(block: *const u8) -> Self {
+        let field = |key: &str| {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect("draw field");
+            // SAFETY: the caller's block and a field from the settings table.
+            unsafe { get(block, def.target).expect("draw field in block") as f32 }
+        };
+        Self {
+            lod_scale: field("lod_scale"),
+            grass_lod: field("grass_lod"),
+            small_cull_threshold: field("small_cull_threshold"),
+        }
+    }
+
+    fn restore(self, opts: &[Opt], world: &mut f32) {
+        // Releasing an override can leave the block byte-identical. Check
+        // ownership now, even when that edit never triggered another apply.
+        let owned = opts.iter().any(|o| {
+            matches!(o.def.key, "draw_scale" | "lod_scale") && o.written().is_some()
+        });
+        if owned && *world == 1.0 && self.lod_scale != *world
+            && self.lod_scale > 0.0 && self.lod_scale <= 4.0
+        {
+            *world = self.lod_scale;
+        }
+    }
+}
+
+static CHECK_DRAW: AtomicBool = AtomicBool::new(false);
+
+/// The title just initialized its world LOD independently of the settings
+/// manager. A second set of the same block would be discarded as unchanged.
+///
+/// # Safety
+/// `world` is the first float owned exclusively by this initializer.
+pub unsafe fn lod_initialized(world: *mut f32) {
+    if world.is_null() {
+        return;
+    }
+    let guard = state();
+    let Some(s) = guard.as_ref() else { return };
+    // SAFETY: the caller owns this float until the initializer returns.
+    let world = unsafe { &mut *world };
+    let before = *world;
+    if let Some(draw) = s.applied {
+        draw.restore(&s.opts, world);
+    }
+    tracing::info!("settings: LOD init world_lod={before} -> {world}, last apply={:?}", s.applied);
+    CHECK_DRAW.store(true, Ordering::Release);
+}
+
 fn is_draw_scale_controlled(key: &str) -> bool {
     matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold")
 }
@@ -1762,8 +1824,7 @@ pub unsafe fn applying(block: *mut u8) {
     crate::modules::gameinput::set_feedback_strength(feedback_strength);
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
-    let first = !s.applied;
-    s.applied = true;
+    let first = s.applied.is_none();
     let external_upscaler =
         larp_gpu::dlss::external_active() || larp_gpu::dlss::external_requested();
     let keep_taa = keep_game_taa();
@@ -1862,6 +1923,12 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
+    // SAFETY: all distance fields in the caller's block are final now.
+    let draw = unsafe { AppliedDraw::read(block) };
+    if s.applied.replace(draw) != Some(draw) {
+        tracing::info!("settings: draw apply {draw:?}");
+        CHECK_DRAW.store(true, Ordering::Release);
+    }
     // SAFETY: the caller supplies the complete writable settings block.
     unsafe { apply_motion_blur_floor(block) };
     if first {
@@ -1934,7 +2001,25 @@ fn hdr_refresh_nudge(target: f64) -> f64 {
     }
 }
 
-pub unsafe fn asking(manager: usize) {
+pub unsafe fn asking(manager: usize, world_lod: *const f32) {
+    if CHECK_DRAW.load(Ordering::Acquire) && larp_gpu::hdr::world_drawn_for().is_some() {
+        let guard = state();
+        if let Some(s) = guard.as_ref()
+            && let Some(m) = s.manager
+            && s.applied.is_some()
+        {
+            CHECK_DRAW.store(false, Ordering::Release);
+            // SAFETY: current is stable at the condition, as for the copy below.
+            let current = unsafe { AppliedDraw::read((manager + m.current_at) as *const u8) };
+            // SAFETY: the checked image's world scale at the same boundary.
+            let live = if world_lod.is_null() {
+                None
+            } else {
+                Some(unsafe { world_lod.read() })
+            };
+            tracing::info!("settings: world draw current={current:?} world_lod={live:?}");
+        }
+    }
     #[cfg(feature = "diagnostics")]
     count::asked();
     let queued = QUEUED.load(Ordering::Acquire);
@@ -1953,7 +2038,7 @@ pub unsafe fn asking(manager: usize) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let Some(m) = s.manager else { return };
-    let apply_hw_rt_off = s.applied && hw_rt_off_sync;
+    let apply_hw_rt_off = s.applied.is_some() && hw_rt_off_sync;
     if !queued && !hdr_due && !apply_hw_rt_off {
         return;
     }
@@ -2041,7 +2126,7 @@ pub unsafe fn asking(manager: usize) {
         && larp_gpu::hdr::world_drawn_for().is_some()
     {
         HDR_REFRESH.store(HDR_REFRESH_DONE, Ordering::Release);
-    } else if s.applied && hdr_due {
+    } else if s.applied.is_some() && hdr_due {
         if hdr_state == HDR_REFRESH_RESTORE {
             for key in ["hdr_peak_brightness", "hdr_black_level", "hdr_brightness"] {
                 if key == "hdr_peak_brightness" && hdr_peak_queued {
@@ -2648,6 +2733,96 @@ mod floor_tests {
                 assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
                 assert!(!path.exists());
             }
+        }
+    }
+
+    #[test]
+    fn world_init_restores_only_the_applied_object_distance() {
+        let choice_index = |def: &Setting, text: &str| {
+            def.choices.iter().position(|c| c.text == text)
+        };
+        let mut opts: Vec<Opt> = SETTINGS
+            .iter()
+            .map(|def| Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: is_draw_scale_controlled(def.key)
+                    .then_some(if def.key == "small_cull_threshold" { 0.0 } else { 1.0 }),
+                env: None,
+                staged: false,
+            })
+            .collect();
+        let mut block = [0u8; BLOCK_SIZE];
+        for (choice, expected_lod, expected_grass, expected_cull) in [
+            ("50%", 0.5, 0.5, 1.25),
+            ("40%", 0.4, 0.4, 1.5),
+        ] {
+            let scale = opts.iter_mut().find(|o| o.def.key == "draw_scale").unwrap();
+            scale.running = choice_index(scale.def, choice);
+            let scale_val = scale.written();
+            // SAFETY: a full block with the same fields as the title's.
+            let draw = unsafe {
+                apply_draw_scale(block.as_mut_ptr(), &opts, scale_val);
+                AppliedDraw::read(block.as_ptr())
+            };
+            assert_eq!(
+                (draw.lod_scale, draw.grass_lod, draw.small_cull_threshold),
+                (expected_lod, expected_grass, expected_cull)
+            );
+            let mut lanes = [1.0; 4];
+            draw.restore(&opts, &mut lanes[0]);
+            assert_eq!(lanes, [expected_lod, 1.0, 1.0, 1.0]);
+        }
+
+        let scale = opts.iter_mut().find(|o| o.def.key == "draw_scale").unwrap();
+        scale.running = None;
+        // SAFETY: the same block, initially carrying a previous override.
+        let default = unsafe { AppliedDraw::read(block.as_ptr()) };
+        let mut live = 1.0;
+        default.restore(&opts, &mut live);
+        assert_eq!(live, 1.0);
+        let lod = opts.iter_mut().find(|o| o.def.key == "lod_scale").unwrap();
+        lod.running = choice_index(lod.def, "4");
+        // SAFETY: the explicit field is in this block and wins over scaling.
+        let explicit = unsafe {
+            put(block.as_mut_ptr(), lod.def.target, lod.written().unwrap());
+            apply_draw_scale(block.as_mut_ptr(), &opts, Some(0.5));
+            AppliedDraw::read(block.as_ptr())
+        };
+        explicit.restore(&opts, &mut live);
+        assert_eq!(live, 4.0);
+        live = 0.75;
+        explicit.restore(&opts, &mut live);
+        assert_eq!(live, 0.75);
+        opts.iter_mut().find(|o| o.def.key == "lod_scale").unwrap().running = None;
+        live = 1.0;
+        explicit.restore(&opts, &mut live);
+        assert_eq!(live, 1.0);
+    }
+
+    #[test]
+    fn world_init_honors_an_environment_scale_and_rejects_invalid_lod() {
+        let mut opts: Vec<Opt> = SETTINGS
+            .iter()
+            .map(|def| Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+                staged: false,
+            })
+            .collect();
+        let scale = opts.iter_mut().find(|o| o.def.key == "draw_scale").unwrap();
+        scale.env = Some(("75%".into(), 0.75));
+        for (lod_scale, expected) in [(0.75, 0.75), (0.0, 1.0), (f32::NAN, 1.0), (5.0, 1.0)] {
+            let draw = AppliedDraw { lod_scale, grass_lod: 1.0, small_cull_threshold: 0.0 };
+            let mut live = 1.0;
+            draw.restore(&opts, &mut live);
+            assert_eq!(live, expected);
         }
     }
 

@@ -652,7 +652,7 @@ mod tests {
             menu: Menu::default(),
             manager: None,
             live: false,
-            applied: false,
+            applied: None,
             sync: super::super::sync::SyncLog::new(&dir.join("settings.ini"), false),
             heat_haze_wanted: None,
             heat_haze_running: true,
