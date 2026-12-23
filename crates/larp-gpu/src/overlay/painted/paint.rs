@@ -62,8 +62,12 @@ pub(super) struct FullDetails {
     pub(super) ray_regen: Option<(String, bool)>,
     pub(super) antilag: Option<(String, bool)>,
     pub(super) ram_gb: f64,
+    /// System-wide physical RAM `(used_gb, total_gb, pct)` via `GlobalMemoryStatusEx`.
+    pub(super) sys_ram: Option<(f64, f64, f32)>,
     pub(super) vram: Option<[[u64; 4]; 2]>,
     pub(super) vram_target: u64,
+    /// Whether detailed VRAM pool type breakdown is toggled ON (`panel_advanced_info`).
+    pub(super) show_advanced_vram: bool,
     /// `(pool_name, bytes, colour)` sorted largest first, plus unnamed and free slices.
     pub(super) vram_pools: Vec<(&'static str, u64, [u8; 3])>,
     pub(super) vram_free: u64,
@@ -75,6 +79,8 @@ pub(super) struct FullDetails {
     pub(super) pad: Option<(String, [u8; 3])>,
     pub(super) world_pos: Option<String>,
     pub(super) heading_time: Option<String>,
+    pub(super) cam_pos: Option<String>,
+    pub(super) cam_angles: Option<String>,
     pub(super) playtime: Option<String>,
     /// Optional F2 Bottleneck Advisor lines: `(label, value, colour)`.
     pub(super) advisor: Vec<(&'static str, String, [u8; 3])>,

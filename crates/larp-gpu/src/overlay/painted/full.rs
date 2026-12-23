@@ -1,7 +1,8 @@
 //! Modern full F9 performance dashboard: branded ButterCream header, hero FPS & lows block,
 //! live frame-time graph (green >=30 FPS, yellow 15-30 FPS, red <15 FPS) with 30/15 FPS guides,
-//! GPU & CPU load progress bars (green <=50%, yellow 50-90%, red >90%), segmented VRAM pool bar
-//! with compact 2-column legend, tight system/display readout grid, and optional F2 Advisor.
+//! unified RESOURCES block (GPU, CPU, VRAM, RAM progress bars — green <=50%, yellow 50-90%,
+//! red >90% — with subtext info and optional F10-gated VRAM pool breakdown), tight system/display
+//! grid, player `Pos` + actual camera pose `CamPos`, and optional F2 Advisor callout.
 
 use super::super::panels;
 use super::canvas::{Align, Canvas};
@@ -11,7 +12,7 @@ use super::paint::{
 };
 
 const REF_H: f32 = 941.0;
-const CARD_W_REF: f32 = 286.0;
+const CARD_W_REF: f32 = 288.0;
 const PAD_L: f32 = 12.0;
 const PAD_R: f32 = 11.0;
 const ROW_LEAST_BYTES: u64 = 64 << 20;
@@ -49,8 +50,10 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
     let pal = super::super::palette();
     let full = s.full.as_ref();
 
-    // Build VRAM pool legend items (compact 2-column grid).
-    let (vram_legend, vram_scale_bytes, vram_segments) = if let Some(fd) = full
+    // Build VRAM pool breakdown only when F10 "F9 advanced info" is toggled ON.
+    let show_adv_vram = full.is_some_and(|fd| fd.show_advanced_vram && fd.vram.is_some());
+    let (vram_legend, vram_scale_bytes, vram_segments) = if show_adv_vram
+        && let Some(fd) = full
         && let Some(g) = fd.vram
     {
         let budget = g[0][0];
@@ -80,7 +83,6 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
         if small > 0 {
             parts.push(("Other", small, pal.fg_subtle));
         }
-        // Cap displayed legend chips to 6 entries (3 rows x 2 cols) for a sleek compact footprint.
         if parts.len() > 6 {
             let overflow: u64 = parts[5..].iter().map(|p| p.1).sum();
             parts.truncate(5);
@@ -179,8 +181,12 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
     }
 
     let has_pos = full.is_some_and(|fd| fd.world_pos.is_some() || fd.heading_time.is_some());
+    let has_cam = full.is_some_and(|fd| fd.cam_pos.is_some() || fd.cam_angles.is_some());
     let has_gpu_sub = full.is_some_and(|fd| {
-        fd.gpu_stats.is_some() || fd.copied_mb.is_some() || s.gpu_edge_c.is_some() || s.gpu_hotspot_c.is_some()
+        fd.gpu_stats.is_some()
+            || fd.copied_mb.is_some()
+            || s.gpu_edge_c.is_some()
+            || s.gpu_hotspot_c.is_some()
     });
     let has_cpu_sub = full.is_some_and(|fd| {
         fd.prep_ms.is_some() || fd.cpu_frame_ms.is_some() || !fd.top_threads.is_empty()
@@ -195,18 +201,35 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
     let hero_ref = 35.0;
     let graph_hdr_ref = 13.0;
     let graph_box_ref = 46.0;
-    let util_hdr_ref = 12.0;
-    let bar_row_ref = 14.0;
-    let sub_ref = 11.0;
-    let mem_hdr_ref = 12.0;
-    let vram_bar_ref = 10.0;
-    let vram_leg_row_ref = 10.5;
-    let ram_row_ref = 12.0;
+    let res_hdr_ref = 12.0;
+    let bar_row_ref = 13.5;
+    let sub_ref = 10.5;
+    let bar_gap_ref = 3.0;
+    let vram_adv_bar_ref = 9.5;
+    let vram_leg_row_ref = 10.0;
     let sys_hdr_ref = 12.0;
     let kv_row_ref = 12.0;
-    let pos_row_ref = 11.5;
+    let pose_row_ref = 11.5;
     let adv_ref = if advisor_rows > 0 {
         16.0 + advisor_rows as f32 * 11.5 + 4.0
+    } else {
+        0.0
+    };
+
+    let vram_block_ref = if has_vram {
+        bar_gap_ref
+            + bar_row_ref
+            + sub_ref
+            + if show_adv_vram {
+                2.0 + vram_adv_bar_ref + vram_rows as f32 * vram_leg_row_ref + 1.0
+            } else {
+                0.0
+            }
+    } else {
+        0.0
+    };
+    let pose_block_ref = if has_pos || has_cam {
+        5.0 + if has_pos { pose_row_ref } else { 0.0 } + if has_cam { pose_row_ref } else { 0.0 }
     } else {
         0.0
     };
@@ -218,24 +241,20 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
         + graph_hdr_ref
         + graph_box_ref
         + 7.0
-        + util_hdr_ref
+        + res_hdr_ref
         + bar_row_ref
         + if has_gpu_sub { sub_ref } else { 0.0 }
-        + 4.0
+        + bar_gap_ref
         + bar_row_ref
         + if has_cpu_sub { sub_ref } else { 0.0 }
-        + 7.0
-        + mem_hdr_ref
-        + if has_vram {
-            vram_bar_ref + vram_rows as f32 * vram_leg_row_ref + 2.0
-        } else {
-            0.0
-        }
-        + ram_row_ref
+        + vram_block_ref
+        + bar_gap_ref
+        + bar_row_ref
+        + sub_ref
         + 7.0
         + sys_hdr_ref
         + kv_rows as f32 * kv_row_ref
-        + if has_pos { pos_row_ref + 1.0 } else { 0.0 }
+        + pose_block_ref
         + if advisor_rows > 0 { 6.0 + adv_ref } else { 0.0 }
         + 7.0;
 
@@ -301,80 +320,34 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
     );
 
     let mut cy = (header_h_px as f32) + 2.5 * k;
-
-    // Helper: faint section divider rule.
     let divider = |c: &mut Canvas, y_pos: f32| {
         c.fill_rect(x0 as i32, y_pos.round() as i32, inner_w as i32, 1, O_LABEL, 0.16);
     };
 
-    // 2. Hero FPS row (left: big FPS + FG; right: frame ms, jitter, 1%, 0.1%, max).
+    // 2. Hero FPS row.
     let hero_y = cy;
-    let hero_fps_sz = 23.0 * k;
     let fps_str = if s.fps > 0.0 {
         format!("{:.0}", s.fps)
     } else {
         "—".to_owned()
     };
-    let fps_w = out.text(
-        x0,
-        hero_y + 1.0 * k,
-        hero_fps_sz,
-        600,
-        O_WHITE,
-        1.0,
-        Align::Left,
-        &fps_str,
-    );
-    let mut fx = x0 + fps_w + 5.0 * k;
+    let fps_w = out.text(x0, hero_y + 1.0 * k, 23.0 * k, 600, O_WHITE, 1.0, Align::Left, &fps_str);
+    let fx = x0 + fps_w + 5.0 * k;
     if s.generation.0 > 1 {
         let fg_str = format!("{:.0}", s.screen_fps);
-        out.text(
-            fx,
-            hero_y + 5.0 * k,
-            8.2 * k,
-            400,
-            O_LABEL,
-            0.95,
-            Align::Left,
-            "FG",
-        );
-        let fw = out.text(
-            fx,
-            hero_y + 13.5 * k,
-            11.0 * k,
-            600,
-            pal.accent,
-            1.0,
-            Align::Left,
-            &fg_str,
-        );
-        fx += fw + 6.0 * k;
+        out.text(fx, hero_y + 5.0 * k, 8.2 * k, 400, O_LABEL, 0.95, Align::Left, "FG");
+        out.text(fx, hero_y + 13.5 * k, 11.0 * k, 600, pal.accent, 1.0, Align::Left, &fg_str);
     } else {
-        out.text(
-            fx,
-            hero_y + 13.5 * k,
-            9.5 * k,
-            400,
-            O_LABEL,
-            0.95,
-            Align::Left,
-            "FPS",
-        );
-        fx += 24.0 * k;
+        out.text(fx, hero_y + 13.5 * k, 9.5 * k, 400, O_LABEL, 0.95, Align::Left, "FPS");
     }
-    let _ = fx;
 
-    // Right stacked mini stats (2 columns x 2 rows).
     let stat_c2 = xr;
     let stat_c1 = xr - 72.0 * k;
     let r1_y = hero_y + 4.5 * k;
     let r2_y = hero_y + 18.0 * k;
-    let s_lbl = 8.0 * k;
-    let s_val = 9.4 * k;
-
     let draw_stat_pair = |c: &mut Canvas, rx: f32, ry: f32, lbl: &str, val: &str, col: [u8; 3]| {
-        let vw = c.text_right(rx, ry - 0.5 * k, s_val, 600, col, 1.0, val);
-        c.text_right(rx - vw - 3.5 * k, ry + 1.0 * k, s_lbl, 400, O_LABEL, 0.90, lbl);
+        let vw = c.text_right(rx, ry - 0.5 * k, 9.4 * k, 600, col, 1.0, val);
+        c.text_right(rx - vw - 3.5 * k, ry + 1.0 * k, 8.0 * k, 400, O_LABEL, 0.90, lbl);
     };
     let ft_col = super::paint::frametime_color(s.frame_ms as f32, &pal);
     draw_stat_pair(&mut out, stat_c1, r1_y, "avg", &format!("{:.1}ms", s.frame_ms), ft_col);
@@ -386,7 +359,6 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
         pal.danger
     };
     draw_stat_pair(&mut out, stat_c1, r2_y, "jtr", &format!("{:.1}ms", s.jitter_ms), jtr_col);
-
     if s.counted {
         draw_stat_pair(&mut out, stat_c2, r1_y, "1%", &format!("{:.0}", s.low1_fps), O_WHITE);
         draw_stat_pair(&mut out, stat_c2, r2_y, "0.1%", &format!("{:.0}", s.low01_fps), O_LABEL);
@@ -401,8 +373,7 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
     cy += 4.5 * k;
 
     // 3. Frame-Time Graph Card (green >=30 FPS, yellow 15-30 FPS, red <15 FPS).
-    let ghdr_sz = 7.8 * k;
-    let lw = out.text(x0, cy, ghdr_sz, 600, O_LABEL, 0.95, Align::Left, "FRAME TIME");
+    let lw = out.text(x0, cy, 7.8 * k, 600, O_LABEL, 0.95, Align::Left, "FRAME TIME");
     let mut lx = x0 + lw + 8.0 * k;
     for &(col, txt) in &[(pal.ok, ">30"), (pal.warn, "15-30"), (pal.danger, "<15")] {
         out.fill_circle(lx + 2.2 * k, cy + 4.8 * k, 2.2 * k, col, 0.95);
@@ -444,26 +415,36 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
     divider(&mut out, cy);
     cy += 4.5 * k;
 
-    // 4. Utilization Section: GPU & CPU load progress bars (green <=50%, yellow 50-90%, red >90%).
-    out.text(x0, cy, 7.6 * k, 600, O_LABEL, 0.92, Align::Left, "UTILIZATION");
-    cy += util_hdr_ref * k;
+    // 4. Unified RESOURCES section: GPU -> CPU -> VRAM -> RAM G/Y/R bars with subtext info.
+    out.text(x0, cy, 7.6 * k, 600, O_LABEL, 0.92, Align::Left, "RESOURCES");
+    cy += res_hdr_ref * k;
 
-    let draw_util_row = |c: &mut Canvas, y_pos: f32, name: &str, pct: Option<f32>| {
+    let label_col_w = 34.0 * k;
+    let draw_resource_row = |c: &mut Canvas, y_pos: f32, name: &str, pct: Option<f32>| {
         let mid = y_pos + bar_row_ref * k * 0.5;
-        c.text(x0, mid - 9.0 * 0.58 * k, 9.0 * k, 600, O_WHITE, 0.96, Align::Left, name);
+        c.text(x0, mid - 8.8 * 0.58 * k, 8.8 * k, 600, O_WHITE, 0.96, Align::Left, name);
         let pct_str = pct
             .filter(|v| v.is_finite())
             .map_or_else(|| "—".to_owned(), |v| format!("{:.0}%", v.clamp(0.0, 100.0)));
         let pct_col = pct.map_or(O_SUBTLE, |v| load_color(v, &pal));
-        let bar_x = x0 + 30.0 * k;
+        let bar_x = x0 + label_col_w;
         let val_room = 32.0 * k;
         let bar_w = (xr - val_room - bar_x).max(40.0 * k);
-        let bar_h = (8.0 * k).round().max(6.0);
+        let bar_h = (7.5 * k).round().max(6.0);
         draw_load_bar(c, bar_x, mid - bar_h * 0.5, bar_w, bar_h, pct, &pal);
-        c.text_right(xr, mid - 10.0 * super::canvas::FIGURES * 0.56 * k, 10.0 * k, 600, pct_col, 1.0, &pct_str);
+        c.text_right(
+            xr,
+            mid - 9.8 * super::canvas::FIGURES * 0.56 * k,
+            9.8 * k,
+            600,
+            pct_col,
+            1.0,
+            &pct_str,
+        );
     };
 
-    draw_util_row(&mut out, cy, "GPU", s.gpu_util_pct);
+    // GPU
+    draw_resource_row(&mut out, cy, "GPU", s.gpu_util_pct);
     cy += bar_row_ref * k;
     if has_gpu_sub && let Some(fd) = full {
         let mut parts: Vec<String> = Vec::with_capacity(5);
@@ -497,13 +478,14 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
         }
         let line = parts.join(" · ");
         if !line.is_empty() {
-            out.text(x0 + 30.0 * k, cy, 7.3 * k, 400, O_LABEL, 0.85, Align::Left, &line);
+            out.text(x0 + label_col_w, cy, 7.2 * k, 400, O_LABEL, 0.86, Align::Left, &line);
         }
         cy += sub_ref * k;
     }
-    cy += 3.5 * k;
 
-    draw_util_row(&mut out, cy, "CPU", s.cpu_util_pct);
+    // CPU
+    cy += bar_gap_ref * k;
+    draw_resource_row(&mut out, cy, "CPU", s.cpu_util_pct);
     cy += bar_row_ref * k;
     if has_cpu_sub && let Some(fd) = full {
         let mut parts: Vec<String> = Vec::with_capacity(4);
@@ -519,114 +501,135 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
         }
         let line = parts.join(" · ");
         if !line.is_empty() {
-            out.text(x0 + 30.0 * k, cy, 7.3 * k, 400, O_LABEL, 0.85, Align::Left, &line);
+            out.text(x0 + label_col_w, cy, 7.2 * k, 400, O_LABEL, 0.86, Align::Left, &line);
         }
         cy += sub_ref * k;
     }
-    cy += 4.5 * k;
-    divider(&mut out, cy);
-    cy += 4.5 * k;
 
-    // 5. Memory Section: segmented VRAM pool bar + 2-column legend + RAM / Shared.
-    out.text(x0, cy, 7.6 * k, 600, O_LABEL, 0.92, Align::Left, "MEMORY");
-    if let Some(fd) = full
-        && let Some(g) = fd.vram
-    {
-        let over = g[0][1] > g[0][0];
-        let v_text = format!(
-            "VRAM {:.1} / {:.1} GB (t {:.1})",
-            gb(g[0][1]),
-            gb(g[0][0]),
-            gb(fd.vram_target)
-        );
-        out.text_right(
-            xr,
-            cy,
-            7.4 * k,
-            400,
-            if over { pal.danger } else { pal.accent },
-            0.95,
-            &v_text,
-        );
-    }
-    cy += mem_hdr_ref * k;
-
+    // VRAM (G/Y/R bar + subtext; detailed pool breakdown shown ONLY when F10 Advanced Info is ON)
     if has_vram && let Some(fd) = full && let Some(g) = fd.vram {
-        let bh = (6.5 * k).round().max(5.0);
-        let r = bh * 0.5;
-        out.fill_rounded_rect(x0, cy, inner_w, bh, r, [10, 8, 7], 0.60);
-        out.stroke_rounded_rect(x0, cy, inner_w, bh, r, 1.0, pal.border_strong, 0.45);
-        let inner_pad = 1.0;
-        let tw = (inner_w - 2.0).max(1.0);
-        let th = (bh - 2.0).max(2.0);
-        let tr = th * 0.5;
-        let inner_y = cy + inner_pad;
-        let mut sx = x0 + inner_pad;
-        for &(bytes, col) in &vram_segments {
-            let sw = (bytes as f64 / vram_scale_bytes as f64 * f64::from(tw)) as f32;
-            if sw >= 1.0 {
-                let seg_end = (sx + sw).min(x0 + inner_pad + tw);
-                let px0 = sx.floor() as i32;
-                let px1 = seg_end.ceil() as i32;
-                let py0 = inner_y.floor() as i32;
-                let py1 = (inner_y + th).ceil() as i32;
-                // Clip every segment cleanly to the rounded pill inner bounds.
-                let cx_mid = x0 + inner_pad + tw * 0.5;
-                let cy_mid = inner_y + th * 0.5;
-                let hw = (tw * 0.5 - tr).max(0.0);
-                let hh = (th * 0.5 - tr).max(0.0);
-                for py in py0..py1 {
-                    let dy = (py as f32 + 0.5 - cy_mid).abs() - hh;
-                    for px in px0..px1 {
-                        let fpx = px as f32 + 0.5;
-                        let dx = (fpx - cx_mid).abs() - hw;
-                        let out_d = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
-                        let in_d = dx.max(dy).min(0.0);
-                        let pill_cov = (0.5 - (out_d + in_d - tr)).clamp(0.0, 1.0);
-                        let seg_cov = ((fpx - sx).min(seg_end - fpx) + 0.5).clamp(0.0, 1.0);
-                        let cov = pill_cov * seg_cov;
-                        if cov > 0.0 {
-                            out.fill_rect(px, py, 1, 1, col, 0.92 * cov);
+        cy += bar_gap_ref * k;
+        let vram_pct = if g[0][0] > 0 {
+            Some(((g[0][1] as f64 / g[0][0] as f64) * 100.0).clamp(0.0, 100.0) as f32)
+        } else {
+            None
+        };
+        draw_resource_row(&mut out, cy, "VRAM", vram_pct);
+        cy += bar_row_ref * k;
+
+        let mut v_parts = vec![
+            format!("{:.1} / {:.1} GB", gb(g[0][1]), gb(g[0][0])),
+            format!("target {:.1} GB", gb(fd.vram_target)),
+        ];
+        if g[1][1] >= (1 << 29) {
+            v_parts.push(format!("shared {:.1}/{:.1} GB", gb(g[1][1]), gb(g[1][0])));
+        }
+        let over = g[0][1] > g[0][0] || (g[1][1] >= (1 << 29) && g[1][1] > g[1][0]);
+        out.text(
+            x0 + label_col_w,
+            cy,
+            7.2 * k,
+            400,
+            if over { pal.danger } else { O_LABEL },
+            0.88,
+            Align::Left,
+            &v_parts.join(" · "),
+        );
+        cy += sub_ref * k;
+
+        if show_adv_vram {
+            cy += 2.0 * k;
+            let bar_x = x0 + label_col_w;
+            let bar_w = (xr - bar_x).max(40.0 * k);
+            let bh = (6.0 * k).round().max(5.0);
+            let r = bh * 0.5;
+            out.fill_rounded_rect(bar_x, cy, bar_w, bh, r, [10, 8, 7], 0.60);
+            out.stroke_rounded_rect(bar_x, cy, bar_w, bh, r, 1.0, pal.border_strong, 0.45);
+            let inner_pad = 1.0;
+            let tw = (bar_w - 2.0).max(1.0);
+            let th = (bh - 2.0).max(2.0);
+            let tr = th * 0.5;
+            let inner_y = cy + inner_pad;
+            let mut sx = bar_x + inner_pad;
+            for &(bytes, col) in &vram_segments {
+                let sw = (bytes as f64 / vram_scale_bytes as f64 * f64::from(tw)) as f32;
+                if sw >= 1.0 {
+                    let seg_end = (sx + sw).min(bar_x + inner_pad + tw);
+                    let cx_mid = bar_x + inner_pad + tw * 0.5;
+                    let cy_mid = inner_y + th * 0.5;
+                    let hw = (tw * 0.5 - tr).max(0.0);
+                    let hh = (th * 0.5 - tr).max(0.0);
+                    for py in inner_y.floor() as i32..(inner_y + th).ceil() as i32 {
+                        let dy = (py as f32 + 0.5 - cy_mid).abs() - hh;
+                        for px in sx.floor() as i32..seg_end.ceil() as i32 {
+                            let fpx = px as f32 + 0.5;
+                            let dx = (fpx - cx_mid).abs() - hw;
+                            let out_d = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+                            let in_d = dx.max(dy).min(0.0);
+                            let pill_cov = (0.5 - (out_d + in_d - tr)).clamp(0.0, 1.0);
+                            let seg_cov = ((fpx - sx).min(seg_end - fpx) + 0.5).clamp(0.0, 1.0);
+                            let cov = pill_cov * seg_cov;
+                            if cov > 0.0 {
+                                out.fill_rect(px, py, 1, 1, col, 0.92 * cov);
+                            }
                         }
                     }
+                    sx += sw;
                 }
-                sx += sw;
             }
-        }
-        // Budget marker line.
-        let bx = (x0 + inner_pad + (g[0][0] as f64 / vram_scale_bytes as f64 * f64::from(tw)) as f32)
-            .min(x0 + inner_w - 2.0);
-        out.fill_rect(bx.round() as i32, (cy - 1.0).round() as i32, 1, (bh + 2.0).round() as i32, O_WHITE, 0.90);
-        cy += vram_bar_ref * k;
+            let bmark_x = (bar_x
+                + inner_pad
+                + (g[0][0] as f64 / vram_scale_bytes as f64 * f64::from(tw)) as f32)
+                .min(bar_x + bar_w - 2.0);
+            out.fill_rect(
+                bmark_x.round() as i32,
+                (cy - 1.0).round() as i32,
+                1,
+                (bh + 2.0).round() as i32,
+                O_WHITE,
+                0.90,
+            );
+            cy += vram_adv_bar_ref * k;
 
-        let col_gap = 10.0 * k;
-        let cw = (inner_w - col_gap) * 0.5;
-        for (i, &(name, bytes, col)) in vram_legend.iter().enumerate() {
-            let row = i / 2;
-            let col_idx = i % 2;
-            let lx = x0 + col_idx as f32 * (cw + col_gap);
-            let ly = cy + row as f32 * vram_leg_row_ref * k;
-            out.fill_circle(lx + 2.3 * k, ly + 4.3 * k, 2.2 * k, col, 0.95);
-            out.text(lx + 6.5 * k, ly, 7.3 * k, 400, O_LABEL, 0.90, Align::Left, name);
-            out.text_right(lx + cw, ly, 7.3 * k, 400, O_WHITE, 0.92, &fmt_size(bytes));
+            let col_gap = 10.0 * k;
+            let cw = (bar_w - col_gap) * 0.5;
+            for (i, &(name, bytes, col)) in vram_legend.iter().enumerate() {
+                let row = i / 2;
+                let col_idx = i % 2;
+                let lx = bar_x + col_idx as f32 * (cw + col_gap);
+                let ly = cy + row as f32 * vram_leg_row_ref * k;
+                out.fill_circle(lx + 2.1 * k, ly + 4.1 * k, 2.0 * k, col, 0.95);
+                out.text(lx + 6.0 * k, ly, 7.1 * k, 400, O_LABEL, 0.88, Align::Left, name);
+                out.text_right(lx + cw, ly, 7.1 * k, 400, O_WHITE, 0.92, &fmt_size(bytes));
+            }
+            cy += vram_rows as f32 * vram_leg_row_ref * k + 1.0 * k;
         }
-        cy += vram_rows as f32 * vram_leg_row_ref * k + 2.0 * k;
     }
 
-    if let Some(fd) = full {
-        out.text(x0, cy, 8.0 * k, 400, O_LABEL, 0.90, Align::Left, "RAM");
-        out.text(x0 + 26.0 * k, cy, 8.0 * k, 400, O_WHITE, 0.95, Align::Left, &format!("{:.1} GB", fd.ram_gb));
-        if let Some(g) = fd.vram && g[1][1] >= (1 << 29) {
-            let over = g[1][1] > g[1][0];
-            let sh = format!("Shared {:.1}/{:.1} GB", gb(g[1][1]), gb(g[1][0]));
-            out.text_right(xr, cy, 7.8 * k, 400, if over { pal.danger } else { O_LABEL }, 0.92, &sh);
+    // RAM (G/Y/R bar on system RAM %, subtext showing process resident + sys used/total).
+    cy += bar_gap_ref * k;
+    let (ram_pct, ram_sub) = if let Some(fd) = full {
+        if let Some((sys_used, sys_total, pct)) = fd.sys_ram {
+            (
+                Some(pct),
+                format!("proc {:.1} GB · sys {:.1} / {:.1} GB", fd.ram_gb, sys_used, sys_total),
+            )
+        } else {
+            (None, format!("proc {:.1} GB", fd.ram_gb))
         }
+    } else {
+        (None, String::new())
+    };
+    draw_resource_row(&mut out, cy, "RAM", ram_pct);
+    cy += bar_row_ref * k;
+    if !ram_sub.is_empty() {
+        out.text(x0 + label_col_w, cy, 7.2 * k, 400, O_LABEL, 0.86, Align::Left, &ram_sub);
     }
-    cy += ram_row_ref * k + 4.0 * k;
+    cy += sub_ref * k + 4.5 * k;
     divider(&mut out, cy);
     cy += 4.5 * k;
 
-    // 6. System & Display 2-column grid.
+    // 5. System & Display 2-column grid.
     out.text(x0, cy, 7.6 * k, 600, O_LABEL, 0.92, Align::Left, "PIPELINE & DISPLAY");
     cy += sys_hdr_ref * k;
     let col_gap = 10.0 * k;
@@ -641,23 +644,49 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
     }
     cy += kv_rows as f32 * kv_row_ref * k;
 
-    if has_pos && let Some(fd) = full {
-        if let Some(pos) = &fd.world_pos {
-            out.text(x0, cy, 7.2 * k, 400, O_LABEL, 0.86, Align::Left, &format!("Pos {pos}"));
+    // Player character position (`Pos`) + actual rendered camera pose (`CamPos`).
+    if (has_pos || has_cam) && let Some(fd) = full {
+        cy += 2.0 * k;
+        divider(&mut out, cy);
+        cy += 3.0 * k;
+        if has_pos {
+            if let Some(pos) = &fd.world_pos {
+                let lw = out.text(x0, cy, 7.2 * k, 400, O_LABEL, 0.88, Align::Left, "Pos  ");
+                out.text(x0 + lw, cy, 7.2 * k, 400, O_WHITE, 0.96, Align::Left, pos);
+            }
+            if let Some(ht) = &fd.heading_time {
+                out.text_right(xr, cy, 7.2 * k, 400, O_LABEL, 0.90, ht);
+            }
+            cy += pose_row_ref * k;
         }
-        if let Some(ht) = &fd.heading_time {
-            out.text_right(xr, cy, 7.2 * k, 400, O_LABEL, 0.90, ht);
+        if has_cam {
+            if let Some(cp) = &fd.cam_pos {
+                let lw = out.text(x0, cy, 7.2 * k, 400, O_LABEL, 0.88, Align::Left, "CamPos  ");
+                out.text(x0 + lw, cy, 7.2 * k, 400, pal.accent, 0.96, Align::Left, cp);
+            }
+            if let Some(ca) = &fd.cam_angles {
+                out.text_right(xr, cy, 7.2 * k, 400, O_LABEL, 0.90, ca);
+            }
+            cy += pose_row_ref * k;
         }
-        cy += pos_row_ref * k;
     }
 
-    // 7. Optional F2 Bottleneck Advisor callout card.
+    // 6. Optional F2 Bottleneck Advisor callout card.
     if let Some(fd) = full && !fd.advisor.is_empty() {
         cy += 4.0 * k;
         let box_h = 14.0 * k + fd.advisor.len() as f32 * 11.5 * k + 3.0 * k;
         out.fill_rounded_rect(x0, cy, inner_w, box_h, 3.5 * k, pal.surface_hover, 0.50);
         out.stroke_rounded_rect(x0, cy, inner_w, box_h, 3.5 * k, 1.0, pal.accent, 0.45);
-        out.text(x0 + 6.0 * k, cy + 3.0 * k, 7.6 * k, 600, pal.accent, 1.0, Align::Left, "ADVISOR (F2)");
+        out.text(
+            x0 + 6.0 * k,
+            cy + 3.0 * k,
+            7.6 * k,
+            600,
+            pal.accent,
+            1.0,
+            Align::Left,
+            "ADVISOR (F2)",
+        );
         let mut ay = cy + 14.5 * k;
         for (lbl, val, col) in &fd.advisor {
             out.text(x0 + 6.0 * k, ay, 7.5 * k, 400, O_LABEL, 0.92, Align::Left, lbl);

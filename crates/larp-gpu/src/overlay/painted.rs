@@ -325,8 +325,9 @@ fn build_full_details(
     } else {
         None
     };
+    let show_advanced_vram = super::panels::shows(super::panels::Part::AdvancedInfo);
     let vram_target = vram.map_or(0, |g| crate::cardmem::figures().map_or(g[0][0], |f| f.target()));
-    let (vram_pools, vram_free, vram_unnamed) = if let Some(g) = vram {
+    let (vram_pools, vram_free, vram_unnamed) = if show_advanced_vram && let Some(g) = vram {
         let a = crate::hostmem::now();
         let pools: Vec<(&'static str, u64, [u8; 3])> = a
             .largest(crate::hostmem::Place::Card)
@@ -344,8 +345,17 @@ fn build_full_details(
     };
     let pad = super::perf::pad_text(&pal);
     let wt = super::perf::world_telemetry();
-    let world_pos = wt.map(|w| format!("{:.0}, {:.0}, {:.0}", w.x, w.y, w.z));
-    let heading_time = wt.map(|w| format!("{:.0}°  {:02}:{:02}", w.heading_deg, w.hour, w.minute));
+    let world_pos = wt.map(|w| format!("{:.1}, {:.1}, {:.1}", w.x, w.y, w.z));
+    let heading_time = wt.map(|w| format!("hdg {:.0}°  {:02}:{:02}", w.heading_deg, w.hour, w.minute));
+    let cp = super::perf::camera_pose();
+    let cam_pos = cp.map(|c| format!("{:.1}, {:.1}, {:.1}", c.x, c.y, c.z));
+    let cam_angles = cp.map(|c| {
+        if c.roll_deg.abs() >= 0.5 {
+            format!("h {:.0}° p {:.0}° r {:.0}° f {:.0}°", c.yaw_deg, c.pitch_deg, c.roll_deg, c.fov_deg)
+        } else {
+            format!("h {:.0}° p {:.0}° f {:.0}°", c.yaw_deg, c.pitch_deg, c.fov_deg)
+        }
+    });
     let advisor = if super::perf::advisor_enabled() {
         super::perf::advisor_summary(avg_fps, avg_ms, gpu_util_pct.unwrap_or(f32::NAN), making, vram, &pal)
     } else {
@@ -365,8 +375,10 @@ fn build_full_details(
         ray_regen,
         antilag,
         ram_gb: crate::host::private_resident() as f64 / f64::from(1u32 << 30),
+        sys_ram: super::perf::system_ram(),
         vram,
         vram_target,
+        show_advanced_vram,
         vram_pools,
         vram_free,
         vram_unnamed,
@@ -377,6 +389,8 @@ fn build_full_details(
         pad,
         world_pos,
         heading_time,
+        cam_pos,
+        cam_angles,
         playtime: super::playtime::line(),
         advisor,
     }
@@ -633,8 +647,10 @@ mod tests {
             ray_regen: Some(("RR (128f)".into(), true)),
             antilag: None,
             ram_gb: 14.2,
+            sys_ram: Some((21.8, 32.0, 68.1)),
             vram: Some([[12 << 30, (8.4 * (1u64 << 30) as f64) as u64, 0, 0], [16 << 30, 700 << 20, 0, 0]]),
             vram_target: (10.6 * (1u64 << 30) as f64) as u64,
+            show_advanced_vram: super::super::panels::shows(super::super::panels::Part::AdvancedInfo),
             vram_pools: vec![
                 ("Streamed", (3.2 * (1u64 << 30) as f64) as u64, [86, 156, 255]),
                 ("Textures", (2.8 * (1u64 << 30) as f64) as u64, [255, 146, 72]),
@@ -649,10 +665,16 @@ mod tests {
             misses: 0,
             compiling: None,
             pad: Some(("XBOX 82%".into(), pal.accent)),
-            world_pos: Some("124, -88, 14".into()),
-            heading_time: Some("92°  14:30".into()),
+            world_pos: Some("124.2, -88.5, 14.1".into()),
+            heading_time: Some("hdg 92°  14:30".into()),
+            cam_pos: Some("127.8, -91.2, 16.0".into()),
+            cam_angles: Some("h 94° p -6° f 50°".into()),
             playtime: Some("12h 34m".into()),
-            advisor: vec![("LIMIT", format!("GPU bound ({gpu:.0}%)"), pal.warn)],
+            advisor: vec![(
+                "LIMIT",
+                format!("GPU bound ({gpu:.0}%)"),
+                if gpu > 90.0 { pal.danger } else if gpu > 50.0 { pal.warn } else { pal.ok },
+            )],
         });
         Snapshot {
             kind,
@@ -811,10 +833,17 @@ mod tests {
         save_day_night("modern-compact-minimal-1080p.ppm", small::paint(&s_min, 1080));
         let _ = super::super::panels::set("panel_small_detail", "1");
 
-        // Full modern dashboard: 720p, 1080p (red GPU / green CPU), 1440p (yellow GPU / red CPU).
+        // Full modern dashboard (default: advanced info OFF — clean GPU/CPU/VRAM/RAM bars + CamPos).
+        let _ = super::super::panels::set("panel_advanced_info", "0");
         for (w, h, gpu, cpu) in [(1280u32, 720u32, 95.0, 42.0), (1920, 1080, 95.0, 42.0), (2560, 1440, 72.0, 93.0)] {
             let s = sample_snapshot(PanelKind::Full, w, h, gpu, cpu);
             save_day_night(&format!("modern-full-{h}p.ppm"), full::paint(&s, w, h));
         }
+
+        // Full modern dashboard with F10 "F9 advanced info" ON (shows VRAM pool breakdown under VRAM bar).
+        let _ = super::super::panels::set("panel_advanced_info", "1");
+        let s_adv = sample_snapshot(PanelKind::Full, 1920, 1080, 95.0, 42.0);
+        save_day_night("modern-full-advanced-1080p.ppm", full::paint(&s_adv, 1920, 1080));
+        let _ = super::super::panels::set("panel_advanced_info", "0");
     }
 }

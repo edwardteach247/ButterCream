@@ -103,7 +103,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "System",
         &[
-            ("Performance Panel (F9)", &["+perf_overlay", "+panel_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+advisor"]),
+            ("Performance Panel (F9)", &["+perf_overlay", "+panel_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+panel_advanced_info", "+advisor"]),
             ("Menu & Language", &["language", "+overlay_theme", "*see", "*text"]),
             ("Legacy GPU Compatibility", &["*legacy_status", "+legacy_bary_mode", "+legacy_skip_shadow_mesh", "+legacy_skip_grass", "+legacy_nan_scrub"]),
             ("Session", &["exit_game", "*bug_bundle", "*restart", "*quit"]),
@@ -301,6 +301,7 @@ fn start_label(key: &str) -> String {
         "panel_opacity" => "F9 panel opacity",
         "panel_color" => "F9 panel color",
         "panel_small_detail" => "F9 bar detail",
+        "panel_advanced_info" => "F9 advanced info",
         "overlay_theme" => "Menu & overlay theme",
         "nr_enabled" => "DLSS 5 Neural Rendering (F6)",
         "nr_style" => "NR style preset",
@@ -339,6 +340,7 @@ fn start_about(key: &str) -> String {
         "panel_opacity" => "Adjusts the backdrop opacity behind the painted F9 performance bar. Takes effect immediately.",
         "panel_color" => "Selects the tinted dark-glass palette for the painted F9 performance bar. Takes effect immediately.",
         "panel_small_detail" => "Shows or hides the frame time and 1% low readout next to FPS on the compact F9 bar. Takes effect immediately.",
+        "panel_advanced_info" => "Shows or hides the detailed VRAM pool type breakdown in the full F9 performance panel. Takes effect immediately.",
         "overlay_theme" => "Switches the color palette across the F10 settings menu, the F9 performance panel, and the shader compile banner live.",
         "upscaler_sharpener" => "Selects the upscaler sharpening filter: RCAS (default), CAS, or NIS (LARP_SHARPEN_MODE; NIS currently falls back to RCAS until the NIS pass lands). Takes effect at the next start.",
         "raw_reflections" => "Default ON, auto-gated to activate only when DLSS and Ray Reconstruction are active. Hands unfiltered reflections to Ray Reconstruction (LARP_RR_RAW=0 kill-switch). Ready for Wave 17D W17D-1.",

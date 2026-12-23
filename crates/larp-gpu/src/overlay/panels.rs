@@ -14,10 +14,15 @@ use super::OverlayPalette;
 pub enum Part {
     /// The frame time and the 1 % low after the rate (small).
     SmallDetail = 0,
+    /// Detailed VRAM pool type breakdown in the full F9 panel (defaults OFF).
+    AdvancedInfo = 1,
 }
 
-/// Each part's start variable and key in the menu's file.
-pub const PARTS: [(Part, &str); 1] = [(Part::SmallDetail, "panel_small_detail")];
+/// Each part's start variable, key in the menu's file, and default visibility.
+pub const PARTS: [(Part, &str, bool); 2] = [
+    (Part::SmallDetail, "panel_small_detail", true),
+    (Part::AdvancedInfo, "panel_advanced_info", false),
+];
 
 const UNREAD: u32 = u32::MAX;
 /// The hidden parts, a bit each ([`UNREAD`] until the start was read).
@@ -83,9 +88,11 @@ fn hidden() -> u32 {
     if h != UNREAD {
         return h;
     }
-    let read = PARTS.iter().fold(0, |acc, (part, key)| match var(key) {
-        Some(v) if off(&v) => acc | 1 << *part as u32,
-        _ => acc,
+    let read = PARTS.iter().fold(0, |acc, &(part, key, default_on)| match var(key) {
+        Some(v) if off(&v) => acc | (1 << part as u32),
+        Some(_) => acc,
+        None if !default_on => acc | (1 << part as u32),
+        None => acc,
     });
     let _ = HIDDEN.compare_exchange(UNREAD, read, Ordering::AcqRel, Ordering::Acquire);
     HIDDEN.load(Ordering::Acquire)
@@ -142,7 +149,7 @@ pub fn set(key: &str, value: &str) -> bool {
         "panel_scale" => SCALE.store(value.trim().parse::<u32>().map_or(100, |v| v.clamp(50, 200)) as u8, Ordering::Relaxed),
         "panel_color" => COLOUR.store(COLOURS.iter().position(|c| c.0 == value.trim()).unwrap_or(0) as u8, Ordering::Relaxed),
         _ => {
-            let Some(&(part, _)) = PARTS.iter().find(|(_, k)| *k == key) else { return false };
+            let Some(&(part, _, _)) = PARTS.iter().find(|(_, k, _)| *k == key) else { return false };
             let bit = 1 << part as u32;
             let now = hidden();
             let _ = HIDDEN.compare_exchange(now, if off(value) { now | bit } else { now & !bit }, Ordering::AcqRel, Ordering::Acquire);
@@ -508,5 +515,20 @@ mod tests {
         let banner = ConflictBanner::from_kind(ConflictKind::Fixed60HighFg);
         assert_eq!(banner.kind.fix_pair(), ("frame_generation", "2x"));
         assert_eq!(banner.to_panel().rows.len(), 2);
+    }
+
+    #[test]
+    fn advanced_info_defaults_off_and_toggles_live() {
+        assert_eq!(PARTS[1], (Part::AdvancedInfo, "panel_advanced_info", false));
+        // Only assert default when env var wasn't overridden by caller.
+        if std::env::var_os("LARP_PANEL_ADVANCED_INFO").is_none() {
+            HIDDEN.store(UNREAD, Ordering::Release);
+            assert!(!shows(Part::AdvancedInfo));
+            assert!(shows(Part::SmallDetail));
+        }
+        assert!(set("panel_advanced_info", "1"));
+        assert!(shows(Part::AdvancedInfo));
+        assert!(set("panel_advanced_info", "0"));
+        assert!(!shows(Part::AdvancedInfo));
     }
 }

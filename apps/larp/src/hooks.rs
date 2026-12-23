@@ -2871,6 +2871,27 @@ fn camera() -> Option<larp_hle::dlssfg::Camera> {
     }
 }
 
+/// Fallback camera pose reader for the Full F9 panel when no upscaler/FG calls
+/// `dlssfg::camera_now()` (reads the active render viewport index without TLS).
+fn camera_pose_fallback() -> Option<larp_hle::overlay::perf::CameraPose> {
+    let (v, base, _tls_index) = VIEWPORTS.get()?;
+    // SAFETY: read-only `.data` globals of the verified build; index bounded to `0..16`.
+    unsafe {
+        let mut index = ((base + v.index[1]) as *const i32).read_volatile();
+        if !(0..16).contains(&index) {
+            index = ((base + v.index[0]) as *const i32).read_volatile();
+        }
+        if !(0..16).contains(&index) {
+            return None;
+        }
+        let record = base + v.table + index as usize * v.record;
+        let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
+        let [_near, _far, fov_degrees, _aspect] =
+            ((record + v.perspective) as *const [f32; 4]).read_volatile();
+        larp_hle::overlay::perf::camera_pose_from_matrix(matrix, fov_degrees)
+    }
+}
+
 /// Gives frame generation the title's camera, if this build's viewport
 /// records are known; false if not. Call before the title runs.
 pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
@@ -2882,6 +2903,7 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     };
     let _ = VIEWPORTS.set((viewports, base, tls_index));
     larp_hle::dlssfg::set_camera_source(camera);
+    larp_hle::overlay::perf::set_camera_reader(camera_pose_fallback);
     true
 }
 

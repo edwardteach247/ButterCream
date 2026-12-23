@@ -323,6 +323,117 @@ pub struct WorldTelemetry {
     pub minute: u32,
 }
 
+/// Actual rendered camera pose in world space (`Pos` + orientation + vertical FOV)
+/// for Full F9 debug/viewpoint alignment (`CamPos`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraPose {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub roll_deg: f32,
+    pub fov_deg: f32,
+}
+
+/// Converts a RAGE camera-to-world matrix (rows: `right`, `up`, `back`, `pos`) and vertical
+/// FOV (degrees) into a validated [`CameraPose`], rejecting non-finite or non-orthonormal data.
+pub fn camera_pose_from_matrix(matrix: [[f32; 4]; 4], fov_deg: f32) -> Option<CameraPose> {
+    let axis = |i: usize| [matrix[i][0], matrix[i][1], matrix[i][2]];
+    let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
+    if ![right, up, back, at].iter().flatten().all(|v| v.is_finite())
+        || !fov_deg.is_finite()
+        || !(1.0..=170.0).contains(&fov_deg)
+    {
+        return None;
+    }
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if (dot(right, right) - 1.0).abs() > 0.05
+        || (dot(up, up) - 1.0).abs() > 0.05
+        || (dot(back, back) - 1.0).abs() > 0.05
+    {
+        return None;
+    }
+    // Look direction is `-back` in right-handed Z-up RAGE camera matrices.
+    let (fx, fy, fz) = (-back[0], -back[1], -back[2]);
+    let horiz = (fx * fx + fy * fy).sqrt();
+    // Match `vehicle::world_telemetry` heading convention: 0° = +Y (North), CCW positive.
+    let yaw_deg = if horiz > 1e-4 {
+        (-fx).atan2(fy).to_degrees().rem_euclid(360.0)
+    } else {
+        0.0
+    };
+    let pitch_deg = fz.atan2(horiz).to_degrees();
+    // Roll angle of camera `right` relative to horizontal world right.
+    let world_up = [0.0f32, 0.0, 1.0];
+    let flat_rx = fy * world_up[2] - fz * world_up[1];
+    let flat_ry = fz * world_up[0] - fx * world_up[2];
+    let flat_rz = fx * world_up[1] - fy * world_up[0];
+    let flat_len = (flat_rx * flat_rx + flat_ry * flat_ry + flat_rz * flat_rz).sqrt();
+    let roll_deg = if flat_len > 1e-4 {
+        let fr = [flat_rx / flat_len, flat_ry / flat_len, flat_rz / flat_len];
+        let sin_r = dot(up, fr);
+        let cos_r = dot(right, fr);
+        sin_r.atan2(cos_r).to_degrees()
+    } else {
+        0.0
+    };
+    Some(CameraPose {
+        x: at[0],
+        y: at[1],
+        z: at[2],
+        yaw_deg,
+        pitch_deg,
+        roll_deg,
+        fov_deg,
+    })
+}
+
+static CAMERA_POSE_SAMPLE: std::sync::Mutex<Option<(Instant, CameraPose)>> =
+    std::sync::Mutex::new(None);
+static CAMERA_READER: OnceLock<fn() -> Option<CameraPose>> = OnceLock::new();
+
+/// Publishes the active camera pose from `dlssfg::camera_now()` (called only while Full F9 is open).
+pub(crate) fn record_camera_pose(matrix: [[f32; 4]; 4], fov_deg: f32) {
+    let Some(pose) = camera_pose_from_matrix(matrix, fov_deg) else {
+        return;
+    };
+    *CAMERA_POSE_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), pose));
+}
+
+/// Registers a fallback camera pose reader used when no upscaler/FG calls `dlssfg::camera_now()`.
+pub fn set_camera_reader(reader: fn() -> Option<CameraPose>) {
+    let _ = CAMERA_READER.set(reader);
+}
+
+/// Returns the latest camera pose (prefers fresh `dlssfg::camera_now()` sample, else fallback reader).
+pub(super) fn camera_pose() -> Option<CameraPose> {
+    if let Some((at, pose)) = *CAMERA_POSE_SAMPLE.lock().unwrap_or_else(|e| e.into_inner())
+        && at.elapsed() <= Duration::from_millis(500)
+    {
+        return Some(pose);
+    }
+    CAMERA_READER.get().and_then(|f| f())
+}
+
+/// System-wide physical memory usage `(used_gb, total_gb, pct)` via `GlobalMemoryStatusEx`.
+pub(super) fn system_ram() -> Option<(f64, f64, f32)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: properly sized `MEMORYSTATUSEX`.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 || status.ullTotalPhys == 0 {
+        return None;
+    }
+    let total = status.ullTotalPhys as f64;
+    let avail = status.ullAvailPhys.min(status.ullTotalPhys) as f64;
+    let used = total - avail;
+    let gb = f64::from(1u32 << 30);
+    Some((used / gb, total / gb, ((used / total) * 100.0).clamp(0.0, 100.0) as f32))
+}
+
 static WORLD_READER: OnceLock<fn() -> Option<WorldTelemetry>> = OnceLock::new();
 
 /// Registers the reader queried at 4 Hz only while the Full F9 panel is visible.
@@ -662,8 +773,8 @@ pub(crate) fn visible() -> bool {
     mode() != 0 || ADVISOR.load(Ordering::Acquire)
 }
 
-/// Whether the F9 Full panel is active (gates 1 Hz thread/NVML samplers).
-fn full_visible() -> bool {
+/// Whether the F9 Full panel is active (gates 1 Hz thread/NVML samplers and camera pose publish).
+pub(crate) fn full_visible() -> bool {
     mode() == 2
 }
 
@@ -1464,6 +1575,40 @@ mod sampler {
                     rows.push(line("larp submit", format!("{:.0}%", sub.percent), Tone::Dim));
                 }
             }
+            if let Some(g) = vram {
+                let pct = if g[0][0] > 0 {
+                    ((g[0][1] as f64 / g[0][0] as f64) * 100.0).clamp(0.0, 100.0) as f32
+                } else {
+                    0.0
+                };
+                rows.push(line("VRAM", format!("{pct:.0}%"), Tone::Rgb(classic_load_color(pct))));
+                rows.push(classic_load_meter(pct));
+                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
+                rows.push(line(
+                    "VRAM use",
+                    format!("{:.1}/{:.1}G (t {:.1})", gb(g[0][1]), gb(g[0][0]), gb(target)),
+                    Tone::Dim,
+                ));
+                if super::super::panels::shows(super::super::panels::Part::AdvancedInfo) {
+                    memory(&mut rows, g[0][0], g[0][1]);
+                }
+                if g[1][1] >= 1 << 29 {
+                    let over = if g[1][1] > g[1][0] { Tone::Fixed } else { Tone::Dim };
+                    rows.push(line(
+                        larp_core::i18n::text("perf.shared"),
+                        format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])),
+                        over,
+                    ));
+                }
+            }
+            let proc_ram_gb = gb(crate::host::private_resident());
+            if let Some((sys_used, sys_total, sys_pct)) = super::system_ram() {
+                rows.push(line("RAM", format!("{sys_pct:.0}%"), Tone::Rgb(classic_load_color(sys_pct))));
+                rows.push(classic_load_meter(sys_pct));
+                rows.push(line("RAM use", format!("{proc_ram_gb:.1}G ({sys_used:.1}/{sys_total:.0}G)"), Tone::Dim));
+            } else {
+                rows.push(line("RAM", format!("{proc_ram_gb:.1} GB"), Tone::Value));
+            }
             let (gw, gh) = (GAME_W.load(Ordering::Relaxed), GAME_H.load(Ordering::Relaxed));
             let (ow, oh) = if gw > 0 && gh > 0 {
                 (gw, gh)
@@ -1521,20 +1666,6 @@ mod sampler {
                     None => rows.push(line("Anti-Lag 2", larp_core::i18n::text("menu.choice.off"), Tone::Dim)),
                 }
             }
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
-            if let Some(g) = vram {
-                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
-                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
-                rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
-                memory(&mut rows, g[0][0], g[0][1]);
-                if g[1][1] >= 1 << 29 {
-                    rows.push(line(
-                        larp_core::i18n::text("perf.shared"),
-                        format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])),
-                        over(g[1]),
-                    ));
-                }
-            }
             rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
             rows.push(integrity_row(
                 crate::draw::dropped_total() + crate::list::indirect_dropped_total(),
@@ -1559,6 +1690,14 @@ mod sampler {
                     Tone::Value,
                 ));
             }
+            if let Some(cp) = super::camera_pose() {
+                rows.push(line("CamPos", format!("{:.1},{:.1},{:.1}", cp.x, cp.y, cp.z), Tone::Value));
+                rows.push(line(
+                    "Cam h/p/fov",
+                    format!("{:.0}/{:.0}/{:.0} deg", cp.yaw_deg, cp.pitch_deg, cp.fov_deg),
+                    Tone::Dim,
+                ));
+            }
             if let Some(pt) = super::super::playtime::line() {
                 rows.push(line("Playtime", pt, Tone::Dim));
             }
@@ -1572,6 +1711,40 @@ mod sampler {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn camera_pose_extracts_position_yaw_pitch_and_rejects_bad_matrices() {
+            // Facing North (+Y), level horizon.
+            let north = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [124.5, -88.25, 16.0, 1.0],
+            ];
+            let p = super::super::camera_pose_from_matrix(north, 50.0).expect("valid north pose");
+            assert_eq!((p.x, p.y, p.z), (124.5, -88.25, 16.0));
+            assert!(p.yaw_deg.abs() < 1e-3, "north yaw should be 0, got {}", p.yaw_deg);
+            assert!(p.pitch_deg.abs() < 1e-3, "level pitch should be 0, got {}", p.pitch_deg);
+            assert!(p.roll_deg.abs() < 1e-3, "level roll should be 0, got {}", p.roll_deg);
+            assert_eq!(p.fov_deg, 50.0);
+
+            // Facing East (+X): back = (-1, 0, 0), right = (0, -1, 0), up = (0, 0, 1) -> yaw 270 deg.
+            let east = [
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [1.0, 2.0, 3.0, 1.0],
+            ];
+            let pe = super::super::camera_pose_from_matrix(east, 60.0).expect("valid east pose");
+            assert!((pe.yaw_deg - 270.0).abs() < 1e-3, "east yaw got {}", pe.yaw_deg);
+
+            // Non-unit / NaN / invalid FOV must fail closed.
+            let mut bad = north;
+            bad[0][0] = 5.0;
+            assert!(super::super::camera_pose_from_matrix(bad, 50.0).is_none());
+            assert!(super::super::camera_pose_from_matrix(north, 0.0).is_none());
+            assert!(super::super::camera_pose_from_matrix(north, f32::NAN).is_none());
+        }
 
         #[test]
         fn brand_header_row_shows_cupcake_band_brand_and_version_within_columns() {
