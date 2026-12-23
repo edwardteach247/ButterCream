@@ -1651,15 +1651,42 @@ fn feature_reserve_bytes(rr: bool, fg_generated_each: u32) -> u64 {
     reserve
 }
 
+/// FSR FG keeps its `fsrfg::Context` alive across `LARP_FG_PAUSE_IDLE`, menu
+/// skips, and dynamic-res drops below `max_render` (and drops the old context
+/// before recreating on resize/flags change), so it does not need the
+/// 512–768 MiB DLSS-G recreate headroom reserve on `<13 GiB` GPUs.
+fn fg_generated_each_for(
+    generated_each: u32,
+    running: Option<crate::dlssfg::Generator>,
+    asked_count: u32,
+    dlss_chosen: bool,
+    skodar_asked: bool,
+    xe_fg: u32,
+) -> u32 {
+    let dlss_asked = if dlss_chosen || skodar_asked { asked_count } else { 0 };
+    let dlss_fg = if running == Some(crate::dlssfg::Generator::Fsr) {
+        dlss_asked
+    } else {
+        generated_each
+            .max(u32::from(running.is_some()))
+            .max(dlss_asked)
+    };
+    dlss_fg.max(xe_fg)
+}
+
 fn active_fg_generated_each() -> u32 {
-    let dlss_fg = crate::dlssfg::generated_each()
-        .max(u32::from(crate::dlssfg::running().is_some()))
-        .max(crate::dlssfg::asked_count());
     // Check `xefg::on()` pre-first-present as well as `xefg::presents()`.
     let xe_fg = crate::dlssfg::asked_xess_multiplier()
         .saturating_sub(1)
         .max(u32::from(crate::xefg::on() || crate::xefg::presents()));
-    dlss_fg.max(xe_fg)
+    fg_generated_each_for(
+        crate::dlssfg::generated_each(),
+        crate::dlssfg::running(),
+        crate::dlssfg::asked_count(),
+        crate::dlssfg::dlss_chosen(),
+        crate::dlssfg::skodar_asked(),
+        xe_fg,
+    )
 }
 
 pub(crate) fn effective_placeable_cap(budget: u64) -> u64 {
@@ -3177,5 +3204,32 @@ mod tests {
         assert!(!super::budget_triggers_share_for(6 << 30, false, false, 0, false, true));
         assert!(super::budget_triggers_share_for(6 << 30, false, false, 0, false, false));
         assert!(super::budget_triggers_share_for(6 << 30, false, true, 0, false, true));
+    }
+
+    #[test]
+    fn fsr_fg_skips_dlssg_headroom_reserve_while_dlss_and_skodar_keep_it() {
+        use super::{feature_reserve_bytes, fg_generated_each_for};
+        use crate::dlssfg::Generator;
+
+        // FSR FG running, paused, or pre-first-present returns 0 (no 512–768 MiB reserve).
+        assert_eq!(fg_generated_each_for(1, Some(Generator::Fsr), 1, false, false, 0), 0);
+        assert_eq!(fg_generated_each_for(0, Some(Generator::Fsr), 1, false, false, 0), 0);
+        assert_eq!(fg_generated_each_for(0, None, 1, false, false, 0), 0);
+        assert_eq!(feature_reserve_bytes(false, fg_generated_each_for(1, Some(Generator::Fsr), 1, false, false, 0)), 0);
+        // Switching mid-run from FSR to DLSS or Skodar reserves headroom for next present.
+        assert_eq!(fg_generated_each_for(1, Some(Generator::Fsr), 1, true, false, 0), 1);
+        assert_eq!(fg_generated_each_for(1, Some(Generator::Fsr), 2, false, true, 0), 2);
+        // DLSS-G and Skodar keep full reserve across active, paused, and pre-first-present states.
+        assert_eq!(fg_generated_each_for(1, Some(Generator::Dlss), 1, true, false, 0), 1);
+        assert_eq!(fg_generated_each_for(0, Some(Generator::Dlss), 1, true, false, 0), 1);
+        assert_eq!(fg_generated_each_for(0, None, 3, true, false, 0), 3);
+        assert_eq!(fg_generated_each_for(0, None, 1, false, true, 0), 1);
+        assert_eq!(
+            feature_reserve_bytes(false, fg_generated_each_for(1, Some(Generator::Dlss), 1, true, false, 0)),
+            512 << 20
+        );
+        // Non-FSR generators retain their existing reserve while running, and XeFG is untouched.
+        assert_eq!(fg_generated_each_for(1, Some(Generator::Mvfg), 1, false, false, 0), 1);
+        assert_eq!(fg_generated_each_for(1, Some(Generator::Fsr), 1, false, false, 2), 2);
     }
 }

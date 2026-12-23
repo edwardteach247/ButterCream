@@ -10,6 +10,7 @@
 //! uploads.
 #![deny(unsafe_code)]
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -28,6 +29,101 @@ const NONE: u32 = u32::MAX;
 static LOOKED: AtomicU64 = AtomicU64::new(0);
 static HITS: AtomicU64 = AtomicU64::new(0);
 static STORED: AtomicU64 = AtomicU64::new(0);
+
+const STAT_FLUSH_EVERY: u64 = 4096;
+
+struct TlsStats {
+    looked: Cell<u64>,
+    hits: Cell<u64>,
+    stored: Cell<u64>,
+}
+
+impl TlsStats {
+    const fn new() -> Self {
+        Self {
+            looked: Cell::new(0),
+            hits: Cell::new(0),
+            stored: Cell::new(0),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_into(&self, looked_dst: &AtomicU64, hits_dst: &AtomicU64, stored_dst: &AtomicU64) {
+        let looked = self.looked.replace(0);
+        if looked != 0 {
+            looked_dst.fetch_add(looked, Ordering::Relaxed);
+        }
+        let hits = self.hits.replace(0);
+        if hits != 0 {
+            hits_dst.fetch_add(hits, Ordering::Relaxed);
+        }
+        let stored = self.stored.replace(0);
+        if stored != 0 {
+            stored_dst.fetch_add(stored, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn flush(&self) {
+        self.flush_into(&LOOKED, &HITS, &STORED);
+    }
+
+    #[inline]
+    fn bump(&self, slot: &Cell<u64>, looked_dst: &AtomicU64, hits_dst: &AtomicU64, stored_dst: &AtomicU64) {
+        let next = slot.get() + 1;
+        slot.set(next);
+        if next >= STAT_FLUSH_EVERY {
+            self.flush_into(looked_dst, hits_dst, stored_dst);
+        }
+    }
+}
+
+impl Drop for TlsStats {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+thread_local! {
+    static TLS_STATS: TlsStats = const { TlsStats::new() };
+}
+
+#[inline]
+fn record_looked() {
+    if TLS_STATS
+        .try_with(|s| s.bump(&s.looked, &LOOKED, &HITS, &STORED))
+        .is_err()
+    {
+        LOOKED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn record_hit() {
+    if TLS_STATS
+        .try_with(|s| s.bump(&s.hits, &LOOKED, &HITS, &STORED))
+        .is_err()
+    {
+        HITS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn record_stored() {
+    if TLS_STATS
+        .try_with(|s| s.bump(&s.stored, &LOOKED, &HITS, &STORED))
+        .is_err()
+    {
+        STORED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Flushes the calling thread's batched `table_reuse` counters into the globals.
+#[cfg(test)]
+pub(super) fn flush_tls_stats() {
+    let _ = TLS_STATS.try_with(TlsStats::flush);
+}
 
 #[inline]
 pub(super) fn parse_flag_on(value: Option<&str>) -> bool {
@@ -177,7 +273,7 @@ impl KeptLists {
         reads_mask: [u64; 2],
         mut read_record: impl FnMut(u32) -> [u64; 4],
     ) -> u64 {
-        LOOKED.fetch_add(1, Ordering::Relaxed);
+        record_looked();
         self.looked.clear();
         self.looked.reserve(entries.len());
         let mut h = Hasher::new(layout, count, entries.len(), reads_mask);
@@ -219,7 +315,7 @@ impl KeptLists {
                     .zip(entries)
                     .all(|(a, b)| (a ^ b) & SHAPE == 0);
                 if shape_ok && self.records[from..from + entries.len()] == self.looked[..] {
-                    HITS.fetch_add(1, Ordering::Relaxed);
+                    record_hit();
                     return Some(kept);
                 }
             }
@@ -288,7 +384,7 @@ impl KeptLists {
         self.at.extend_from_slice(&ins.at_slots[..wl]);
         self.entries.extend_from_slice(ins.entries);
         self.records.extend_from_slice(&self.looked);
-        STORED.fetch_add(1, Ordering::Relaxed);
+        record_stored();
         true
     }
 }
@@ -399,5 +495,78 @@ mod tests {
         cache.set_ground(Ground { list_id: 11, ..g });
         let key2 = cache.prepare(&entries, 0xABCD, 2, reads, |k| raw[k as usize]);
         assert!(cache.find(key2, 0xABCD, 2, reads, &entries, 2).is_none());
+    }
+
+    #[test]
+    fn tls_stats_batch_flush_at_threshold_explicit_flush_and_thread_drop() {
+        let looked = AtomicU64::new(0);
+        let hits = AtomicU64::new(0);
+        let stored = AtomicU64::new(0);
+        let local = TlsStats::new();
+
+        for _ in 0..(STAT_FLUSH_EVERY - 1) {
+            local.bump(&local.looked, &looked, &hits, &stored);
+        }
+        local.bump(&local.hits, &looked, &hits, &stored);
+        local.bump(&local.stored, &looked, &hits, &stored);
+        assert_eq!(
+            (looked.load(Ordering::Relaxed), hits.load(Ordering::Relaxed), stored.load(Ordering::Relaxed)),
+            (0, 0, 0)
+        );
+
+        // Hitting STAT_FLUSH_EVERY on one counter flushes all three atomically per counter.
+        local.bump(&local.looked, &looked, &hits, &stored);
+        assert_eq!(
+            (looked.load(Ordering::Relaxed), hits.load(Ordering::Relaxed), stored.load(Ordering::Relaxed)),
+            (STAT_FLUSH_EVERY, 1, 1)
+        );
+
+        // Remaining buffered increments flush cleanly via explicit flush_into.
+        local.bump(&local.looked, &looked, &hits, &stored);
+        local.bump(&local.hits, &looked, &hits, &stored);
+        local.bump(&local.hits, &looked, &hits, &stored);
+        local.bump(&local.stored, &looked, &hits, &stored);
+        local.flush_into(&looked, &hits, &stored);
+        assert_eq!(
+            (looked.load(Ordering::Relaxed), hits.load(Ordering::Relaxed), stored.load(Ordering::Relaxed)),
+            (STAT_FLUSH_EVERY + 1, 3, 2)
+        );
+
+        // Real TLS path flushes deterministically via flush_tls_stats().
+        flush_tls_stats();
+        let l0 = LOOKED.load(Ordering::Relaxed);
+        let h0 = HITS.load(Ordering::Relaxed);
+        let s0 = STORED.load(Ordering::Relaxed);
+        for _ in 0..4 {
+            record_looked();
+        }
+        record_hit();
+        record_hit();
+        record_stored();
+        flush_tls_stats();
+        assert!(LOOKED.load(Ordering::Relaxed) >= l0 + 4);
+        assert!(HITS.load(Ordering::Relaxed) >= h0 + 2);
+        assert!(STORED.load(Ordering::Relaxed) >= s0 + 1);
+
+        // Real TLS Drop flushes buffered counts on thread exit.
+        let l1 = LOOKED.load(Ordering::Relaxed);
+        let h1 = HITS.load(Ordering::Relaxed);
+        let s1 = STORED.load(Ordering::Relaxed);
+        std::thread::spawn(|| {
+            for _ in 0..7 {
+                record_looked();
+            }
+            for _ in 0..5 {
+                record_hit();
+            }
+            for _ in 0..3 {
+                record_stored();
+            }
+        })
+        .join()
+        .expect("tls stats worker thread");
+        assert!(LOOKED.load(Ordering::Relaxed) >= l1 + 7);
+        assert!(HITS.load(Ordering::Relaxed) >= h1 + 5);
+        assert!(STORED.load(Ordering::Relaxed) >= s1 + 3);
     }
 }
