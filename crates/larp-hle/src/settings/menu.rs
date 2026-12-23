@@ -374,9 +374,6 @@ pub(super) fn defer_until_close(def: &larp_game::settings::Setting) -> bool {
         Target::Exposure
         | Target::Sharpening
         | Target::HdrPaperWhite
-        | Target::HdrMinNits
-        | Target::HdrMaxNits
-        | Target::HdrFullFrameNits
         | Target::HdrTonemap { .. }
         | Target::HudPlacement
         | Target::HudScale

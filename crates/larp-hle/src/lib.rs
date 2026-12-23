@@ -119,6 +119,7 @@ pub use larp_gpu::streamed;
 pub use larp_gpu::tablefill;
 pub use larp_gpu::texevents;
 pub use larp_gpu::ask_heat_haze;
+pub use larp_gpu::legacy;
 pub use larp_gpu::bug_bundle;
 pub use larp_gpu::hdr;
 pub use larp_gpu::pipeline::{

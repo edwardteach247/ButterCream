@@ -1404,6 +1404,7 @@ extern "system" fn p76_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
 #[inline(never)]
 extern "system" fn p25_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     P25_B_CALLS.fetch_add(1, Ordering::Relaxed);
+    let _skip = larp_hle::legacy::enter_skip_phase_draws(25);
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: retail cascade shadows (`pid=25`) body at `base + 0x0111_C550`.
     let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x0111_C550) };
@@ -1413,6 +1414,7 @@ extern "system" fn p25_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
 #[inline(never)]
 extern "system" fn p24_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     P24_B_CALLS.fetch_add(1, Ordering::Relaxed);
+    let _skip = larp_hle::legacy::enter_skip_phase_draws(24);
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: retail cascade shadows (`pid=24`) body at `base + 0x0111_C550`.
     let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x0111_C550) };
@@ -1421,6 +1423,7 @@ extern "system" fn p24_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
 
 #[inline(never)]
 extern "system" fn p26_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
+    let _skip = larp_hle::legacy::enter_skip_phase_draws(26);
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: retail cascade shadows 3 (`pid=26`) body at `base + 0x0111_C550`.
     let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x0111_C550) };
@@ -1445,6 +1448,7 @@ extern "system" fn p70_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
 
 #[inline(never)]
 extern "system" fn p77_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
+    let _skip = larp_hle::legacy::enter_skip_phase_draws(77);
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: retail g-buffer grass (`pid=77`) body at `base + 0x00EC_9F40`.
     let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x00EC_9F40) };
