@@ -1096,6 +1096,14 @@ impl LibShardVault {
         self.load_slot(&slot).is_some()
     }
 
+    /// Parallel pre-maps and opens sealed shards via `CreatePipelineLibrary`
+    /// using atomic work-stealing across `1..=8` threads, preserving
+    /// `SealedLibShard`'s safety-critical drop order (`lib` before `_mapping`).
+    fn premap_shards(&self, shard_indices: &[usize]) -> usize {
+        let threads = crate::cpus::usable().clamp(1, 8);
+        premap_indices_parallel(shard_indices, threads, |idx| self.ensure_sealed_loaded(idx))
+    }
+
     fn lookup_slot_and_load(&self, key: &[u8; 16]) -> Option<(Arc<ShardSlot>, Arc<SealedLibShard>)> {
         let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
         let shard_idx = *self.index[s].read().unwrap_or_else(|e| e.into_inner()).get(key)?;
@@ -2188,6 +2196,86 @@ pub(crate) fn prewarm_disk_index() {
             }
         });
     });
+}
+
+fn premap_indices_parallel(
+    shard_indices: &[usize],
+    max_threads: usize,
+    load_one: impl Fn(usize) -> bool + Sync,
+) -> usize {
+    if shard_indices.is_empty() {
+        return 0;
+    }
+    let workers = max_threads.clamp(1, shard_indices.len());
+    if workers == 1 {
+        return shard_indices.iter().filter(|&&idx| load_one(idx)).count();
+    }
+    let next = AtomicUsize::new(0);
+    let loaded = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next = &next;
+            let loaded = &loaded;
+            let load_one = &load_one;
+            scope.spawn(move || loop {
+                let i = next.fetch_add(1, Relaxed);
+                let Some(&shard_idx) = shard_indices.get(i) else { break };
+                if load_one(shard_idx) {
+                    loaded.fetch_add(1, Relaxed);
+                }
+            });
+        }
+    });
+    loaded.load(Relaxed)
+}
+
+/// Parallel pre-opens and maps manifest-active `ID3D12PipelineLibrary1` shards
+/// (`shard_indices_for_keys`). Skips cleanly under RenderDoc or when disabled,
+/// and never latches `lib_vault` before the host device is published.
+pub(super) fn premap_manifest_shards(active_pipe_keys: &std::collections::HashSet<String>) -> usize {
+    if !super::make::warm_replay_opt_enabled()
+        || renderdoc_loaded()
+        || !pipeline_library_enabled()
+        || active_pipe_keys.is_empty()
+        || crate::host::host().is_none()
+    {
+        return 0;
+    }
+    let Some(s) = store() else { return 0 };
+    let Some(vault) = s.lib_vault() else { return 0 };
+    let manifest_keys = super::manifest::blob_keys_for(active_pipe_keys);
+    let shard_indices = vault.shard_indices_for_keys(&manifest_keys);
+    if shard_indices.is_empty() {
+        return 0;
+    }
+    let began = Instant::now();
+    let loaded = vault.premap_shards(&shard_indices);
+    tracing::debug!(
+        shards = shard_indices.len(),
+        loaded,
+        ms = began.elapsed().as_millis() as u64,
+        "pipeline library: parallel pre-mapped manifest-active shards"
+    );
+    loaded
+}
+
+/// Spawns [`premap_manifest_shards`] on a background thread right after
+/// `manifest::load()` so shard mapping overlaps with catalog scanning and early
+/// worker dispatch.
+pub(super) fn spawn_premap_manifest_shards(active_pipe_keys: std::collections::HashSet<String>) {
+    if !super::make::warm_replay_opt_enabled()
+        || renderdoc_loaded()
+        || !pipeline_library_enabled()
+        || active_pipe_keys.is_empty()
+        || crate::host::host().is_none()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("larp-shard-premap".into())
+        .spawn(move || {
+            let _ = premap_manifest_shards(&active_pipe_keys);
+        });
 }
 
 /// `LARP_PIPELINE_BLOBS=0` disables disk pipeline blob reads/writes for
@@ -3900,7 +3988,10 @@ fn open_driver_cache<T>(create: &impl Fn(Option<&[u8]>) -> windows::core::Result
             return;
         }
         let began = Instant::now();
-        let made = create(None).is_ok();
+        let made = {
+            let _legacy_cold = acquire_legacy_cold_gate();
+            create(None).is_ok()
+        };
         tracing::info!(
             made,
             ms = began.elapsed().as_millis() as u64,
@@ -4029,6 +4120,7 @@ fn pipeline_in_mode<T>(
     let created = Instant::now();
     let pso = {
         let _igc = acquire_igc_gate();
+        let _legacy_cold = acquire_legacy_cold_gate();
         let _call = call("make", name);
         create(None)?
     };
@@ -4915,6 +5007,56 @@ fn acquire_igc_gate() -> IgcGateGuard {
     state.active += 1;
     state.bg_active += 1;
     IgcGateGuard { gated: true, background: true }
+}
+
+/// Strict bounded concurrency gate (`<= LEGACY_COLD_CAP = 3`) applied ONLY to
+/// uncached `create(None)` driver compiles on compact legacy GPUs, preserving
+/// `nvgpucomp64` `E_OUTOFMEMORY` protection while cached `Load*Pipeline` replay
+/// runs at full CPU/RAM-safe concurrency.
+struct ColdCompileGate {
+    active: Mutex<usize>,
+    cv: Condvar,
+}
+
+struct ColdCompileGateGuard<'a> {
+    gate: &'a ColdCompileGate,
+}
+
+impl ColdCompileGate {
+    const fn new() -> Self {
+        Self {
+            active: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, limit: usize) -> Option<ColdCompileGateGuard<'_>> {
+        if limit == 0 {
+            return None;
+        }
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= limit {
+            active = self.cv.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Some(ColdCompileGateGuard { gate: self })
+    }
+}
+
+impl Drop for ColdCompileGateGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.gate.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        self.gate.cv.notify_one();
+    }
+}
+
+fn acquire_legacy_cold_gate() -> Option<ColdCompileGateGuard<'static>> {
+    if !super::make::warm_replay_opt_enabled() || !super::make::legacy_compact_compile_cap() {
+        return None;
+    }
+    static GATE: ColdCompileGate = ColdCompileGate::new();
+    GATE.acquire(super::make::LEGACY_COLD_CAP)
 }
 
 /// Default wall-clock budget for one resumable `LARP_WARM_DRIVER_BLOBS` pass.
@@ -6334,5 +6476,52 @@ mod w11_blobs_tests {
         assert!(cur_pix.exists(), "current-driver pix-sdk620 preserved");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_cold_compile_gate_caps_concurrent_permits_at_three() {
+        let gate = ColdCompileGate::new();
+        assert!(gate.acquire(0).is_none());
+
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let completed = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| {
+                    let _guard = gate.acquire(super::super::make::LEGACY_COLD_CAP).unwrap();
+                    let cur = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(12));
+                    active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(completed.load(Relaxed), 12);
+        assert_eq!(active.load(Relaxed), 0);
+        assert!(peak.load(Relaxed) <= super::super::make::LEGACY_COLD_CAP);
+        assert_eq!(peak.load(Relaxed), super::super::make::LEGACY_COLD_CAP);
+    }
+
+    #[test]
+    fn premap_indices_parallel_fans_out_and_counts_loaded() {
+        assert_eq!(premap_indices_parallel(&[], 4, |_| true), 0);
+        assert_eq!(premap_indices_parallel(&[7], 4, |idx| idx == 7), 1);
+
+        let indices: Vec<usize> = (0..16).collect();
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let loaded = premap_indices_parallel(&indices, 4, |idx| {
+            let cur = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            peak.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(8));
+            active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            idx % 2 == 0
+        });
+        assert_eq!(loaded, 8);
+        assert_eq!(active.load(Relaxed), 0);
+        assert!(peak.load(Relaxed) > 1);
+        assert!(peak.load(Relaxed) <= 4);
     }
 }

@@ -1125,7 +1125,12 @@ impl Pending {
             // Pre-translate shaders BEFORE entering `drivercomp::admit` so no thread
             // holds a driver compilation slot while waiting on another thread's translation.
             let is_quad = self.base.is_some();
+            let mesh_emul = crate::legacy::compat().mesh_emul;
+            let replay_opt = warm_replay_opt_enabled();
             for s in &self.shaders {
+                if should_skip_pretranslate_stage(s.stage, mesh_emul, replay_opt) {
+                    continue;
+                }
                 if is_quad && s.stage == "pixel" {
                     let _ = s.quad_translated();
                 } else {
@@ -4170,6 +4175,17 @@ fn listed() {
             .filter_map(|k| super::manifest::parse_key16(k))
             .collect();
         let used_exact = used_at_start();
+        let has_cache = !used_exact.is_empty()
+            || !with_variant.is_empty()
+            || super::blobs::cache_present();
+        WARMING_FROM_CACHE.store(has_cache, Ordering::Release);
+        MANIFEST_CHECKED.store(true, Ordering::Release);
+        if warm_replay_opt_enabled() && has_cache {
+            let mut active = used_exact.clone();
+            active.extend(super::created::dispatched());
+            active.extend(with_variant.iter().cloned());
+            super::blobs::spawn_premap_manifest_shards(active);
+        }
         let used_raw: crate::host::FastSet<[u8; 16]> = used_exact
             .iter()
             .filter_map(|k| super::manifest::parse_key16(k))
@@ -4400,6 +4416,15 @@ pub(super) fn precompile(used_only: bool) -> Result<u64, &'static str> {
     super::manifest::load();
     let used = super::created::used();
     let variants = super::created::quads();
+    let has_cache = !used.is_empty() || !variants.is_empty() || super::blobs::cache_present();
+    WARMING_FROM_CACHE.store(has_cache, Ordering::Release);
+    MANIFEST_CHECKED.store(true, Ordering::Release);
+    if warm_replay_opt_enabled() && has_cache {
+        let mut active = used.clone();
+        active.extend(super::created::dispatched());
+        active.extend(variants.iter().cloned());
+        super::blobs::spawn_premap_manifest_shards(active);
+    }
     let catalog = super::created::container_catalog();
     let shd_idx = super::created::open_shader_index(&catalog);
     let mut stored = super::created::ListedShaders::indexed(catalog.bytes(), &shd_idx);
@@ -4530,10 +4555,11 @@ fn aimd_cold_cap(max_workers: usize, offline: bool, legacy_compact: bool) -> usi
 }
 
 /// Computes the next `DYNAMIC_WORKER_LIMIT` from live memory headroom and
-/// warm-boost policy. On `legacy_compact` GPUs, the non-boosted/cold AIMD
-/// ceiling is locked to [`LEGACY_COLD_CAP`] (`3`), and warm boost only activates
-/// once at least one cached blob has hydrated (`loaded_blobs > 0`) and while
-/// `uncached_made <= BOOST_MAX_UNCACHED`.
+/// warm-boost policy. When `warm_replay_opt` is disabled (or `LARP_LEGACY_WARM_BOOST=0`),
+/// `legacy_compact` GPUs lock the non-boosted/cold AIMD ceiling to [`LEGACY_COLD_CAP`] (`3`).
+/// When `warm_replay_opt` is enabled, uncached `create(None)` compiles are gated separately
+/// in `blobs.rs`, so cached replay scales up to `max_workers` whenever warming from cache
+/// or `loaded_blobs > 0` across both `HOLD` and `AT_PHASES`.
 #[allow(clippy::too_many_arguments)]
 fn dynamic_worker_limit_step(
     cur: usize,
@@ -4544,16 +4570,26 @@ fn dynamic_worker_limit_step(
     legacy_compact: bool,
     legacy_warm_boost: bool,
     loaded_blobs: u64,
+    warm_replay_opt: bool,
+    warming_from_manifest: bool,
     boost: impl FnOnce(usize, usize) -> usize,
 ) -> usize {
     let max_w = max_workers.max(2);
-    let aimd_max = aimd_cold_cap(max_w, offline, legacy_compact);
+    let cap_all_legacy = legacy_compact && (!warm_replay_opt || !legacy_warm_boost);
+    let aimd_max = aimd_cold_cap(max_w, offline, cap_all_legacy);
     let aimd = aimd_next_worker_limit(cur, aimd_max, commit, phys, offline);
-    if offline || (legacy_compact && (!legacy_warm_boost || loaded_blobs == 0)) {
-        return aimd;
+    let cold_stall = legacy_compact
+        && (!legacy_warm_boost
+            || (loaded_blobs == 0 && !(warm_replay_opt && warming_from_manifest)));
+    if offline || cold_stall {
+        return if legacy_compact { aimd.min(LEGACY_COLD_CAP) } else { aimd };
     }
     boost(aimd, max_w)
 }
+
+/// Set after `manifest::load()` reports whether an active warm cache or manifest exists.
+static MANIFEST_CHECKED: AtomicBool = AtomicBool::new(false);
+static WARMING_FROM_CACHE: AtomicBool = AtomicBool::new(false);
 
 /// Refreshes [`DYNAMIC_WORKER_LIMIT`] at most once every 250 ms from live OS
 /// memory headroom and returns the current allowed active worker count.
@@ -4571,6 +4607,12 @@ fn tune_dynamic_worker_limit(total_workers: usize) -> usize {
     let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
     let legacy_compact = legacy_compact_compile_cap();
     let legacy_warm_boost = legacy_warm_boost_enabled();
+    let warm_replay_opt = warm_replay_opt_enabled();
+    let warming_from_manifest =
+        !MANIFEST_CHECKED.load(Ordering::Acquire) || WARMING_FROM_CACHE.load(Ordering::Acquire);
+    let in_warm_window =
+        HOLD.load(Ordering::Relaxed) || (warm_replay_opt && AT_PHASES.load(Ordering::Relaxed));
+    let total_ram_gib = crate::host::total_physical_ram().map(|b| b >> 30);
     let next = match memory_headroom() {
         Some((commit, phys)) => {
             let vram_budget = crate::cardmem::cached_figures()
@@ -4586,17 +4628,22 @@ fn tune_dynamic_worker_limit(total_workers: usize) -> usize {
                 legacy_compact,
                 legacy_warm_boost,
                 super::blobs::LOADED.load(Ordering::Relaxed),
+                warm_replay_opt,
+                warming_from_manifest,
                 |aimd, max_w| {
                     warm::boost_target(
                         aimd,
                         max_w,
-                        HOLD.load(Ordering::Relaxed),
+                        in_warm_window,
                         explicit_workers_set(),
                         !amd_host() && !crate::vendor::is_intel_native(),
                         super::blobs::MADE.load(Ordering::Relaxed),
                         Some((commit, phys)),
                         crate::cardmem::room().1,
                         vram_budget,
+                        total_ram_gib,
+                        legacy_compact && warm_replay_opt,
+                        warm_replay_opt,
                     )
                 },
             );
@@ -4611,6 +4658,9 @@ fn tune_dynamic_worker_limit(total_workers: usize) -> usize {
                     offline,
                     legacy_compact,
                     legacy_warm_boost,
+                    warm_replay_opt,
+                    warming_from_manifest,
+                    in_warm_window,
                     "pipeline workers: dynamically scaled active concurrency from live RAM/commit headroom"
                 );
             }
@@ -6694,15 +6744,31 @@ fn is_windows_amd_rdna4() -> bool {
 /// honors `LARP_THREADS_AUTO=0` and trims compact homogeneous `<=16T` CPUs to
 /// `(logical / 2).clamp(2, 8)`), capped by RAM and native AMD stability limits
 /// (`WIN_AMD_RDNA4_BUSY_CAP` on native Windows RDNA 4, `6` on other AMD).
-const LEGACY_COLD_CAP: usize = 3;
+pub(super) const LEGACY_COLD_CAP: usize = 3;
 const LEGACY_WARM_MAX_WORKERS: usize = 16;
+
+/// Cycle 5 Lane A2 (`LARP_WARM_REPLAY_OPT`, default ON; `0` restores legacy
+/// whole-pool `LEGACY_COLD_CAP` throttling, `ms_6_6` pre-translation, and serial
+/// shard loading).
+pub(super) fn warm_replay_opt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_WARM_REPLAY_OPT").is_none_or(|v| v != "0"))
+}
+
+/// True when pre-translation of `"mesh"` stages should be skipped because
+/// `mesh_emul` lowers Tier-A `CornerVs` directly from console bytecode and
+/// never uses native `ms_6_6` DXIL.
+#[inline]
+fn should_skip_pretranslate_stage(stage: &str, mesh_emul: bool, warm_replay_opt: bool) -> bool {
+    warm_replay_opt && mesh_emul && stage == "mesh"
+}
 
 fn legacy_warm_boost_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_LEGACY_WARM_BOOST").is_none_or(|v| v != "0"))
 }
 
-fn legacy_compact_compile_cap() -> bool {
+pub(super) fn legacy_compact_compile_cap() -> bool {
     crate::legacy::compat().mesh_emul
         && (nv_shader_heap_mb().is_some_and(|mb| mb <= NV_SHADER_HEAP_COMPACT_MAX_MB)
             || crate::vendor::own_mb() <= 8_704)
@@ -7030,12 +7096,18 @@ fn workers() -> bool {
         IN_PLAY_WORKERS.store(in_play, Ordering::Relaxed);
         let legacy_compact = legacy_compact_compile_cap();
         let legacy_warm_boost = legacy_warm_boost_enabled();
+        let warm_replay_opt = warm_replay_opt_enabled();
         let initial_active = if explicit_workers || cautious {
             startup
         } else if offline && vendor != Some(0x1002) {
             warm::precompile_worker_cap(startup, ram_mib, memory_headroom(), true)
         } else {
-            initial_active_workers_for(startup, memory_headroom(), offline, legacy_compact)
+            initial_active_workers_for(
+                startup,
+                memory_headroom(),
+                offline,
+                legacy_compact && (!warm_replay_opt || !legacy_warm_boost),
+            )
         };
         DYNAMIC_WORKER_LIMIT.store(initial_active, Ordering::Release);
         let driver_cap = is_windows_amd_non_rdna4()
@@ -7053,6 +7125,7 @@ fn workers() -> bool {
             offline,
             legacy_compact,
             legacy_warm_boost,
+            warm_replay_opt,
             urgent_lanes,
             urgent_req_lanes,
             "host pipeline workers: adaptive RAM+core pool sized (dynamic AIMD boot/headless/menu burst, LOWEST play + P-core ABOVE_NORMAL urgent lanes)"
@@ -9060,43 +9133,76 @@ mod tests {
             3
         );
 
-        // Initial active workers start capped at LEGACY_COLD_CAP (3) even when startup pool is 16/8.
+        // Initial active workers start capped at LEGACY_COLD_CAP (3) when warm_replay_opt is off,
+        // and use full RAM-safe concurrency (16/8) when warm_replay_opt separates uncached compiles.
         assert_eq!(initial_active_workers_for(16, Some(ok_ram), false, true), 3);
         assert_eq!(initial_active_workers_for(8, Some(ok_ram), false, true), 3);
         assert_eq!(initial_active_workers_for(16, Some(ok_ram), false, false), 16);
+        assert_eq!(initial_active_workers_for(8, Some(ok_ram), false, false), 8);
 
-        // Cold start (loaded_blobs == 0) keeps worker limit at 3.
+        // Legacy kill-switch (warm_replay_opt=false): cold start (loaded_blobs == 0) keeps worker limit at 3.
         assert_eq!(
-            dynamic_worker_limit_step(3, 16, ok_ram.0, ok_ram.1, false, true, true, 0, |aimd, max_w| {
+            dynamic_worker_limit_step(3, 16, ok_ram.0, ok_ram.1, false, true, true, 0, false, false, |aimd, max_w| {
                 warm::eval_boost(aimd, max_w, true, false, false, true, false, true, 0, Some(ok_ram), Some(4096 * MIB), Some(7162 * MIB)).target
             }),
             3
         );
         // Warm hydrated startup (loaded_blobs > 0, uncached_made <= 8) boosts straight to 16 (1080) and 8 (970M).
-        let warm_1080 = dynamic_worker_limit_step(3, 16, ok_ram.0, ok_ram.1, false, true, true, 1, |aimd, max_w| {
+        let warm_1080 = dynamic_worker_limit_step(3, 16, ok_ram.0, ok_ram.1, false, true, true, 1, false, false, |aimd, max_w| {
             let d = warm::eval_boost(aimd, max_w, true, false, false, true, false, true, 8, Some(ok_ram), Some(4096 * MIB), Some(7162 * MIB));
             assert!(d.start && !d.retire);
             d.target
         });
         assert_eq!(warm_1080, 16);
-        let warm_970m = dynamic_worker_limit_step(3, 8, ok_ram.0, ok_ram.1, false, true, true, 4, |aimd, max_w| {
+        let warm_970m = dynamic_worker_limit_step(3, 8, ok_ram.0, ok_ram.1, false, true, true, 4, false, false, |aimd, max_w| {
             let d = warm::eval_boost(aimd, max_w, true, true, false, true, false, true, 0, Some(ok_ram), Some(900 * MIB), Some(2564 * MIB));
             assert!(!d.retire);
             d.target
         });
         assert_eq!(warm_970m, 8);
-        // Cold compile transition (uncached_made > 8) retires boost and drops straight back to LEGACY_COLD_CAP (3).
-        let retired_1080 = dynamic_worker_limit_step(16, 16, ok_ram.0, ok_ram.1, false, true, true, 4, |aimd, max_w| {
+        // Legacy kill-switch cold compile transition (uncached_made > 8) retires boost and drops to 3.
+        let retired_1080 = dynamic_worker_limit_step(16, 16, ok_ram.0, ok_ram.1, false, true, true, 4, false, false, |aimd, max_w| {
             let d = warm::eval_boost(aimd, max_w, true, true, false, true, false, true, 9, Some(ok_ram), Some(4096 * MIB), Some(7162 * MIB));
             assert!(d.retire);
             d.target
         });
         assert_eq!(retired_1080, 3);
+        // Cycle 5 Lane A2 (warm_replay_opt=true): manifest warm does NOT stall on loaded_blobs == 0
+        // and does NOT retire when uncached_made > 8 (blobs.rs enforces <= 3 uncached compiles).
+        let replay_1080 = dynamic_worker_limit_step(16, 16, ok_ram.0, ok_ram.1, false, true, true, 0, true, true, |aimd, max_w| {
+            let d = warm::eval_boost_with_policy(
+                aimd, max_w, true, true, false, true, false, true, 42, Some(ok_ram), Some(4096 * MIB), Some(7162 * MIB), Some(32), true, true,
+            );
+            assert!(!d.retire);
+            d.target
+        });
+        assert_eq!(replay_1080, 16);
+        let replay_970m = dynamic_worker_limit_step(8, 8, 4096 * MIB, 2048 * MIB, false, true, true, 0, true, true, |aimd, max_w| {
+            let d = warm::eval_boost_with_policy(
+                aimd, max_w, true, false, false, true, false, true, 12, Some((4096 * MIB, 2048 * MIB)), Some(900 * MIB), Some(2564 * MIB), Some(24), true, true,
+            );
+            assert!(!d.retire);
+            d.target
+        });
+        assert_eq!(replay_970m, 8);
+        // Genuinely empty cold cache (loaded_blobs == 0, warming_from_manifest == false) stays <= 3.
+        let empty_cold = dynamic_worker_limit_step(16, 16, ok_ram.0, ok_ram.1, false, true, true, 0, true, false, |_, max_w| max_w);
+        assert_eq!(empty_cold, 3);
         // Kill-switch LARP_LEGACY_WARM_BOOST=0 never boosts past 3.
         assert_eq!(
-            dynamic_worker_limit_step(3, 16, ok_ram.0, ok_ram.1, false, true, false, 100, |_, max_w| max_w),
+            dynamic_worker_limit_step(3, 16, ok_ram.0, ok_ram.1, false, true, false, 100, true, true, |_, max_w| max_w),
             3
         );
+    }
+
+    #[test]
+    fn mesh_emul_skips_native_ms_6_6_pretranslate_only() {
+        assert!(should_skip_pretranslate_stage("mesh", true, true));
+        assert!(!should_skip_pretranslate_stage("pixel", true, true));
+        assert!(!should_skip_pretranslate_stage("vertex", true, true));
+        assert!(!should_skip_pretranslate_stage("compute", true, true));
+        assert!(!should_skip_pretranslate_stage("mesh", false, true));
+        assert!(!should_skip_pretranslate_stage("mesh", true, false));
     }
 
     #[test]
