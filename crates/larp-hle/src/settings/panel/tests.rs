@@ -1186,3 +1186,27 @@ fn the_warning_page_paints_and_ok_closes() {
     p.open();
     assert_eq!(p.scene.tab, 0, "F2 later opens on the keys");
 }
+
+#[test]
+fn header_vram_bar_paints_on_wide_and_narrow_tabs_with_buttercream_tokens() {
+    let gib = 1u64 << 30;
+    for tab in [0usize, MENU_TAB] {
+        for (used, rgb) in [
+            (5 * gib, [0x6E, 0xE7, 0xA8]),   // Mint normal
+            (10 * gib, [0xF5, 0xB9, 0x42]),  // Caramel tight
+            (12 * gib, [0xF2, 0x6D, 0x7D]),  // Cherry Glaze over budget
+        ] {
+            let mut s = scene();
+            s.tab = tab;
+            s.vram = Some(larp_gpu::cardmem_observed::HeaderVram::from_figures(
+                used, 12 * gib, 11 * gib, true,
+            ));
+            let pic = paint::paint(&s, 1.0).expect("painted panel header with VRAM bar");
+            // `Picture.pixels` stores premultiplied BGRA bytes.
+            assert!(
+                pic.pixels.iter().any(|p| p[2] == rgb[0] && p[1] == rgb[1] && p[0] == rgb[2]),
+                "tab {tab} missing VRAM status token {rgb:?}"
+            );
+        }
+    }
+}

@@ -1,10 +1,12 @@
-//! PS5 Pro console quality profile (`W14E-4`, adapted from `84-victory-ma`
-//! `e556164`, GPL-3.0-or-later).
+//! PS5 Pro console quality profile (`W14E-4` + `W17E-2`, adapted from
+//! `84-victory-ma` `e556164` and `01-vodka` `574b2a7a`, GPL-3.0-or-later).
 //!
-//! Runs on Xbox Series X memory budgets with the 47 curated high-detail native
-//! overrides plus vendor-aware NVIDIA defaults (`ray_reconstruction = on`,
-//! `reflex = boost`). Switching back to Series X or Series S (`LARP_PS5_PRO=0`)
-//! reverts only entries that still match this preset, leaving manual user tweaks intact.
+//! Runs on Xbox Series X memory budgets with the 48 curated high-detail native
+//! overrides (including the 8 `574b2a7a` detail upgrades while leaving HDR,
+//! display, upscaler, and density untouched) plus vendor-aware NVIDIA defaults
+//! (`ray_reconstruction = auto`, `reflex = boost`). Switching back to Series X
+//! or Series S (`LARP_PS5_PRO=0`) reverts only entries that still match this
+//! preset, leaving manual user tweaks intact.
 
 use std::path::Path;
 
@@ -15,7 +17,8 @@ pub(crate) const DETAIL: &[(&str, &str)] = &[
     ("rt_lod_light_shadows", "on"),
     ("rt_dynamic_shadows", "on"),
     ("global_illumination_quality", "high"),
-    ("reflection_quality", "high"),
+    ("reflection_quality", "ultra"),
+    ("full_reflections", "on"),
     ("mirror_quality", "high"),
     ("directional_shadow_quality", "high"),
     ("local_shadow_quality", "high"),
@@ -26,7 +29,7 @@ pub(crate) const DETAIL: &[(&str, &str)] = &[
     ("subsurface_scatter_quality", "high"),
     ("tessellation", "high"),
     ("texture_quality", "high"),
-    ("volumetrics_quality", "medium"),
+    ("volumetrics_quality", "high"),
     ("water_quality", "high"),
     ("async_compute_enabled", "on"),
     ("damage_models_enabled", "on"),
@@ -36,9 +39,9 @@ pub(crate) const DETAIL: &[(&str, &str)] = &[
     ("fur_display_quality", "high"),
     ("hair_gpu_memory_budget", "high"),
     ("hair_simulation_quality", "high"),
-    ("texture_streaming_quality", "medium"),
-    ("ped_max_texture_quality", "high"),
-    ("ped_prop_max_texture_quality", "high"),
+    ("texture_streaming_quality", "high"),
+    ("ped_max_texture_quality", "ultra"),
+    ("ped_prop_max_texture_quality", "ultra"),
     ("pom_quality", "high"),
     ("shadow_alpha_shadow_quality", "high"),
     ("shadow_alpha_tinted_shadows", "on"),
@@ -53,9 +56,9 @@ pub(crate) const DETAIL: &[(&str, &str)] = &[
     ("water_lighting_quality", "high"),
     ("water_simulation_quality", "high"),
     ("water_surface_wave_sim_quality", "high"),
-    ("weapon_max_texture_quality", "medium"),
+    ("weapon_max_texture_quality", "high"),
     ("map_msaa", "on"),
-    ("vrs_enabled", "on"),
+    ("vrs_enabled", "off"),
     ("timecycle_quality", "medium"),
 ];
 
@@ -275,15 +278,36 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn detail_table_has_47_unique_entries_and_nvidia_extras() {
-        assert_eq!(DETAIL.len(), 47);
+    fn detail_table_has_48_unique_entries_with_574b2a7a_upgrades_and_preserves_hdr() {
+        assert_eq!(DETAIL.len(), 48);
         let mut seen = HashSet::new();
         for &(key, val) in DETAIL {
             assert!(!key.is_empty() && !val.is_empty());
             assert!(seen.insert(key), "duplicate PS5 Pro key: {key}");
+            assert!(!key.starts_with("hdr"), "PS5 Pro preset must preserve HDR setting: {key}");
         }
-        assert_eq!(target_entries(false).len(), 47);
-        assert_eq!(target_entries(true).len(), 49);
+        assert_eq!(target_entries(false).len(), 48);
+        assert_eq!(target_entries(true).len(), 50);
+        for expected in [
+            ("reflection_quality", "ultra"),
+            ("full_reflections", "on"),
+            ("volumetrics_quality", "high"),
+            ("texture_streaming_quality", "high"),
+            ("ped_max_texture_quality", "ultra"),
+            ("ped_prop_max_texture_quality", "ultra"),
+            ("weapon_max_texture_quality", "high"),
+            ("vrs_enabled", "off"),
+        ] {
+            assert!(DETAIL.contains(&expected), "missing upgraded PS5 Pro entry: {expected:?}");
+        }
+        // Existing HDR lines remain untouched across preset updates.
+        let ini = "hdr = on\nhdr_paper_white = 200\nreflection_quality = medium\n";
+        let (updated, changed) = update_ini_text(ini, DETAIL);
+        assert!(changed > 0);
+        assert!(updated.contains("hdr = on\n"));
+        assert!(updated.contains("hdr_paper_white = 200\n"));
+        assert!(updated.contains("reflection_quality = ultra\n"));
+        assert!(updated.contains("vrs_enabled = off\n"));
     }
 
     #[test]

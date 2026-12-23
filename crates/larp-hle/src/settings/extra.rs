@@ -224,6 +224,42 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_NATIVE_INPUT"),
     },
     Start {
+        key: "upscaler_sharpener",
+        store: Store::Menu,
+        values: &[("rcas", "RCAS"), ("cas", "CAS"), ("nis", "NIS")],
+        first: Some("LARP_SHARPEN_MODE"),
+    },
+    Start {
+        key: "raw_reflections",
+        store: Store::Menu,
+        values: ON_OFF,
+        first: Some("LARP_RR_RAW"),
+    },
+    Start {
+        key: "texture_sharpness",
+        store: Store::Menu,
+        values: &[("sharp", "Sharp"), ("soft", "Soft"), ("off", "Off")],
+        first: Some("LARP_TEXTURE_SHARPNESS"),
+    },
+    Start {
+        key: "color_filter",
+        store: Store::Menu,
+        values: &[
+            ("0", "0%"),
+            ("10", "10%"),
+            ("20", "20%"),
+            ("30", "30%"),
+            ("40", "40%"),
+            ("50", "50%"),
+            ("60", "60%"),
+            ("70", "70%"),
+            ("80", "80%"),
+            ("90", "90%"),
+            ("100", "100%"),
+        ],
+        first: Some("LARP_COLOR_FILTER"),
+    },
+    Start {
         key: "phone_touch",
         store: Store::Menu,
         values: OFF_ON,
@@ -233,6 +269,57 @@ pub(super) const STARTS: &[Start] = &[
 
 pub(super) fn start(key: &str) -> Option<usize> {
     STARTS.iter().position(|s| s.key == key)
+}
+
+/// Evaluates whether `Raw Reflections` should run: default ON (`menu_on=true`),
+/// auto-gated strictly to active DLSS + Ray Reconstruction, cleanly disableable
+/// via F10 or the `LARP_RR_RAW=0` kill-switch (`W17E-1` / `W17D-1`).
+pub fn raw_reflections_active(
+    dlss_on: bool,
+    rr_on: bool,
+    env_override: Option<&str>,
+    menu_on: bool,
+) -> bool {
+    if !dlss_on || !rr_on {
+        return false;
+    }
+    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return !matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no");
+    }
+    menu_on
+}
+
+/// Human-readable live gating status shown in the F10 info pane for `raw_reflections`.
+pub(super) fn raw_reflections_status_note(s: &State) -> String {
+    let dlss_on = s
+        .opts
+        .iter()
+        .find(|o| o.def.key == "upscaler")
+        .is_some_and(|o| {
+            o.env
+                .as_ref()
+                .map(|(_, v)| *v == 1.0)
+                .unwrap_or_else(|| o.wanted.is_some_and(|i| o.def.choices[i].text.eq_ignore_ascii_case("dlss")))
+        });
+    let rr_on = s
+        .opts
+        .iter()
+        .find(|o| o.def.key == "ray_reconstruction")
+        .is_some_and(|o| {
+            o.env
+                .as_ref()
+                .map(|(_, v)| *v != 0.0)
+                .unwrap_or_else(|| o.wanted.is_some_and(|i| !o.def.choices[i].text.eq_ignore_ascii_case("off")))
+        });
+    let env_override = std::env::var("LARP_RR_RAW").ok();
+    let menu_on = start("raw_reflections").is_none_or(|idx| current(s, idx) == 0);
+    if !dlss_on || !rr_on {
+        "Gated\tInactive until both DLSS and Ray Reconstruction are active.".to_owned()
+    } else if raw_reflections_active(dlss_on, rr_on, env_override.as_deref(), menu_on) {
+        "Active (pending W17D-1)\tEnabled while DLSS + Ray Reconstruction run; set Off or LARP_RR_RAW=0 to disable.".to_owned()
+    } else {
+        "Disabled\tTurned off by menu setting or LARP_RR_RAW=0 kill-switch.".to_owned()
+    }
 }
 
 /// A value's name as shown.
@@ -692,5 +779,32 @@ mod tests {
                 seen.push(v);
             }
         }
+    }
+
+    #[test]
+    fn raw_reflections_is_default_on_gated_to_dlss_plus_rr_and_kill_switchable() {
+        let rr = &STARTS[start("raw_reflections").expect("raw_reflections in STARTS")];
+        assert_eq!(rr.values[0].0, "1");
+        assert_eq!(rr.first, Some("LARP_RR_RAW"));
+
+        assert!(!raw_reflections_active(false, false, None, true));
+        assert!(!raw_reflections_active(true, false, None, true));
+        assert!(!raw_reflections_active(false, true, None, true));
+        assert!(raw_reflections_active(true, true, None, true));
+        assert!(!raw_reflections_active(true, true, None, false));
+        assert!(!raw_reflections_active(true, true, Some("0"), true));
+        assert!(!raw_reflections_active(true, true, Some("off"), true));
+        assert!(raw_reflections_active(true, true, Some("1"), false));
+
+        let sharp = &STARTS[start("upscaler_sharpener").expect("upscaler_sharpener")];
+        assert_eq!(sharp.values.iter().map(|v| v.0).collect::<Vec<_>>(), vec!["rcas", "cas", "nis"]);
+
+        let cf = &STARTS[start("color_filter").expect("color_filter")];
+        assert_eq!(cf.values[0], ("0", "0%"));
+        assert_eq!(cf.values.last().copied(), Some(("100", "100%")));
+        assert_eq!(cf.values.len(), 11);
+
+        let ts = &STARTS[start("texture_sharpness").expect("texture_sharpness")];
+        assert_eq!(ts.values.iter().map(|v| v.0).collect::<Vec<_>>(), vec!["sharp", "soft", "off"]);
     }
 }
