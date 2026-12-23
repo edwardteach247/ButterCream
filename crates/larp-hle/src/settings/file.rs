@@ -229,6 +229,50 @@ pub(super) fn default_text() -> String {
     out
 }
 
+/// Reads an INI file for compare-and-swap writes (`Ok(None)` when absent).
+/// Uses [`decode`] so UTF-8 and UTF-16 BOM files match cleanly.
+#[allow(dead_code)] // Re-exported by coordinator in settings.rs.
+pub(crate) fn read_ini_for_cas(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(decode(&bytes).0)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Atomically writes `text` to `path` via a per-writer exclusive temp file,
+/// refusing to overwrite when the file on disk no longer matches `previous`
+/// (`#4951`).
+#[allow(dead_code)] // Re-exported by coordinator in settings.rs.
+pub(crate) fn save_ini_checked(
+    path: &std::path::Path,
+    text: &str,
+    previous: Option<&str>,
+) -> std::io::Result<()> {
+    save_ini_checked_with(path, text, previous, |temp, dest| std::fs::rename(temp, dest))
+}
+
+#[allow(dead_code)] // Re-exported by coordinator in settings.rs.
+pub(crate) fn save_ini_checked_with(
+    path: &std::path::Path,
+    text: &str,
+    previous: Option<&str>,
+    mut publish: impl FnMut(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    super::save_ini_with(path, text, |temp, dest| {
+        let current = read_ini_for_cas(dest)?;
+        if current.as_deref() != previous {
+            return Err(std::io::Error::other("settings file changed while saving"));
+        }
+        publish(temp, dest)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +288,32 @@ mod tests {
             "[picture]\nhdr = on ; earlier\n\thdr\t=  default\t# old = off\nfov=85; note\n"
         );
         assert_eq!(file.entries().last().unwrap().value, "85");
+    }
+
+    #[test]
+    fn save_ini_checked_rejects_concurrent_edit_and_creation() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-file-cas-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("controls.ini");
+
+        // Concurrent creation when caller observed missing file.
+        std::fs::write(&path, "sensitivity = 2.0\n").unwrap();
+        assert!(save_ini_checked(&path, "sensitivity = 1.5\n", None).is_err());
+        assert_eq!(read_ini_for_cas(&path).unwrap().as_deref(), Some("sensitivity = 2.0\n"));
+
+        // Matching previous succeeds.
+        save_ini_checked(&path, "sensitivity = 1.5\n", Some("sensitivity = 2.0\n")).unwrap();
+        assert_eq!(read_ini_for_cas(&path).unwrap().as_deref(), Some("sensitivity = 1.5\n"));
+
+        // Stale previous refuses to overwrite concurrent edit.
+        std::fs::write(&path, "sensitivity = 3.0\n").unwrap();
+        assert!(save_ini_checked(&path, "sensitivity = 1.2\n", Some("sensitivity = 1.5\n")).is_err());
+        assert_eq!(read_ini_for_cas(&path).unwrap().as_deref(), Some("sensitivity = 3.0\n"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

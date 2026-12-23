@@ -164,6 +164,8 @@ pub(crate) mod hudless;
 #[path = "host/fedscatter.rs"]
 pub mod fedscatter;
 mod host;
+#[path = "host/ending.rs"]
+pub mod host_ending;
 mod hostcaps;
 pub mod vendor;
 mod vrs;
