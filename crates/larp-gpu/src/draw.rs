@@ -5777,6 +5777,19 @@ pub(crate) fn dropped_now() -> u64 {
 pub(crate) fn dropped_total() -> u64 {
     DROPPED_TOTAL.load(Ordering::Relaxed)
 }
+
+/// Draws, mesh dispatches and dispatches intentionally skipped because their
+/// pipeline was marked `left_out` by policy since the last call.
+pub(crate) fn take_left_out() -> u64 {
+    LEFT_OUT.swap(0, Ordering::Relaxed)
+}
+
+/// Monotonic session total of intentionally left-out draws, mesh dispatches
+/// and dispatches (never reset by [`take_left_out`]).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn left_out_total() -> u64 {
+    LEFT_OUT_TOTAL.load(Ordering::Relaxed)
+}
 /// A root UAV's dynamic slot in a list, the host copy it shows, and whether a
 /// shader that stores can reuse it (`W14A-5`, `02-larpcity #370` `b1b80864a`).
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>, bool);
@@ -8245,11 +8258,48 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// Every draw, mesh dispatch and dispatch counted in [`DROPPED`] since the start, never
 /// reset by [`take_dropped`] (drives the F9 `drops / misses` integrity row).
 static DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Intentional `Pending::is_left_out()` skips separated from genuine missing-PSO drops.
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+static LEFT_OUT_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropClass {
+    Dropped,
+    LeftOut,
+}
+
+#[inline]
+const fn classify_missing_pipeline(unresolved: bool, left_out: bool) -> DropClass {
+    if unresolved && left_out {
+        DropClass::LeftOut
+    } else {
+        DropClass::Dropped
+    }
+}
 
 #[inline]
 fn note_dropped() {
     DROPPED.fetch_add(1, Ordering::Relaxed);
     DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+fn note_left_out() {
+    LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+    LEFT_OUT_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+fn record_missing_draw_drop(unresolved: bool, pipeline: usize) {
+    let left_out = unresolved && crate::pipeline::is_left_out(pipeline as This);
+    match classify_missing_pipeline(unresolved, left_out) {
+        DropClass::LeftOut => note_left_out(),
+        DropClass::Dropped => {
+            note_dropped();
+            #[cfg(feature = "diagnostics")]
+            dropped(pipeline);
+        }
+    }
 }
 
 /// Marks the last traced draw as not run on the host.
@@ -15481,26 +15531,32 @@ impl State {
         }
         let Some(p) = self.resolve_pipeline() else {
             self.flush_pending_window_visibility(list);
-            note_dropped();
-            if crate::pipeline::is_skipped(self.pipeline as This) {
-                #[cfg(feature = "diagnostics")]
-                crate::pipeline::note_drop(self.pipeline as This);
-            } else if crate::pipeline::is_builder(self.pipeline as This) {
-                once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
-                #[cfg(feature = "diagnostics")]
-                crate::pipeline::note_why_of(
-                    self.pipeline as This,
-                    "a stage of the console's ray-tracing structure builder, which never runs".to_owned(),
-                );
-            } else {
-                once!(
-                    pipeline = format_args!("{:#x}", self.pipeline),
-                    "dispatch: dropped, no host pipeline"
-                );
-                #[cfg(feature = "diagnostics")]
-                {
-                    crate::pipeline::note_drop(self.pipeline as This);
-                    self.list_dropped_roots([x, y, z]);
+            let left_out = crate::pipeline::is_left_out(self.pipeline as This);
+            match classify_missing_pipeline(true, left_out) {
+                DropClass::LeftOut => note_left_out(),
+                DropClass::Dropped => {
+                    note_dropped();
+                    if crate::pipeline::is_skipped(self.pipeline as This) {
+                        #[cfg(feature = "diagnostics")]
+                        crate::pipeline::note_drop(self.pipeline as This);
+                    } else if crate::pipeline::is_builder(self.pipeline as This) {
+                        once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
+                        #[cfg(feature = "diagnostics")]
+                        crate::pipeline::note_why_of(
+                            self.pipeline as This,
+                            "a stage of the console's ray-tracing structure builder, which never runs".to_owned(),
+                        );
+                    } else {
+                        once!(
+                            pipeline = format_args!("{:#x}", self.pipeline),
+                            "dispatch: dropped, no host pipeline"
+                        );
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            crate::pipeline::note_drop(self.pipeline as This);
+                            self.list_dropped_roots([x, y, z]);
+                        }
+                    }
                 }
             }
             return;
@@ -16952,9 +17008,7 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            note_dropped();
-            #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            record_missing_draw_drop(ready.is_none(), self.pipeline);
         }
     }
 
@@ -22923,9 +22977,7 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            note_dropped();
-            #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            record_missing_draw_drop(prepared.is_none(), self.pipeline);
         }
     }
 
@@ -23475,9 +23527,7 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            note_dropped();
-            #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            record_missing_draw_drop(prepared.is_none(), self.pipeline);
         }
     }
 }
@@ -35300,5 +35350,32 @@ mod v2_bypass_tests {
             extract_bypass_buffer_srv_info(&View::Placed(true, resource, words), base),
             None
         );
+    }
+
+    #[test]
+    fn left_out_accounting_separates_policy_skips_from_dropped() {
+        assert_eq!(classify_missing_pipeline(true, true), DropClass::LeftOut);
+        assert_eq!(classify_missing_pipeline(true, false), DropClass::Dropped);
+        assert_eq!(classify_missing_pipeline(false, true), DropClass::Dropped);
+        assert_eq!(classify_missing_pipeline(false, false), DropClass::Dropped);
+
+        // Drain any prior test increments, then verify independent atomic counters.
+        let _ = take_dropped();
+        let _ = take_left_out();
+        let drop_total_before = dropped_total();
+        let left_total_before = left_out_total();
+
+        note_left_out();
+        note_left_out();
+        assert_eq!(dropped_now(), 0);
+        assert_eq!(dropped_total(), drop_total_before);
+        assert_eq!(take_left_out(), 2);
+        assert_eq!(left_out_total(), left_total_before + 2);
+        assert_eq!(take_left_out(), 0);
+
+        note_dropped();
+        assert_eq!(take_dropped(), 1);
+        assert_eq!(dropped_total(), drop_total_before + 1);
+        assert_eq!(left_out_total(), left_total_before + 2);
     }
 }

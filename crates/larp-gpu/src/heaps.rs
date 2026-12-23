@@ -137,12 +137,30 @@ const STEP: u64 = 64 << 10;
 /// immediately stall on a 24 ms synchronous `CreateHeap(32 MiB)` on the next wave.
 const IDLE_MS: u64 = 2_500;
 const IDLE_MS_CALM_CARD: u64 = 15_000;
+/// Under calm PC RAM & commit headroom (`!LOW_RAM && CommitPressure::Normal`,
+/// both physical RAM and commit headroom `>= 4 GiB`), hold the 2nd empty
+/// 64 MiB `Upload` spare for 8 s instead of 2.5 s so HighwayGlide/streaming
+/// bursts don't drop it between waves and stall on a 34-59 ms synchronous
+/// `CreateHeap(64 MiB)`. Kill-switch: `LARP_UPLOAD_WARM_FIX=0`.
+const IDLE_MS_CALM_UPLOAD: u64 = 8_000;
+const CALM_UPLOAD_HEADROOM_FLOOR: u64 = 4 << 30;
+/// Bounded wait & retry cap for `larp-heap-warm` when foreground momentarily
+/// holds `UPLOAD_REFILL` while an `Upload` spare is still needed.
+const UPLOAD_WARM_RETRY_WAIT: Duration = Duration::from_millis(25);
+const UPLOAD_WARM_MAX_RETRIES: u32 = 8;
 /// VRAM target usage threshold below which non-low-VRAM card pools get calm
 /// idle hysteresis & `CardPinned`/`CardUpload` burst slack.
 const CALM_CARD_VRAM_PERCENT: u32 = 82;
 /// Hard burst headroom above `spare_cap` before `put_back` immediately sheds
 /// excess empty heaps even within the idle hysteresis window.
 const BURST_SLACK: usize = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleClass {
+    Standard,
+    CalmCard,
+    CalmUpload,
+}
 
 #[inline]
 const fn burst_slack_for(kind: usize, calm_vram: bool) -> usize {
@@ -157,14 +175,58 @@ const fn burst_slack_for(kind: usize, calm_vram: bool) -> usize {
 }
 
 #[inline]
-const fn idle_ms_for(card_pressure: bool, calm_vram: bool) -> u64 {
+const fn idle_ms_for_class(card_pressure: bool, class: IdleClass) -> u64 {
     if card_pressure {
         0
-    } else if calm_vram {
-        IDLE_MS_CALM_CARD
     } else {
-        IDLE_MS
+        match class {
+            IdleClass::Standard => IDLE_MS,
+            IdleClass::CalmCard => IDLE_MS_CALM_CARD,
+            IdleClass::CalmUpload => IDLE_MS_CALM_UPLOAD,
+        }
     }
+}
+
+/// Kill-switch `LARP_UPLOAD_WARM_FIX` (default ON; `0|off|false|no` restores
+/// legacy 2.5 s `Upload` idle hold and skip-on-busy warm behavior).
+fn parse_upload_warm_fix(asked: Option<&str>) -> bool {
+    !asked.map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
+fn upload_warm_fix_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("LARP_UPLOAD_WARM_FIX").ok();
+        let on = parse_upload_warm_fix(asked.as_deref());
+        tracing::info!(enabled = on, "heaps: upload warm fix (LARP_UPLOAD_WARM_FIX)");
+        on
+    })
+}
+
+static UPLOAD_WARM_RETRIES: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_WARM_FILLED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn note_upload_warm_retry() -> u64 {
+    let n = UPLOAD_WARM_RETRIES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_power_of_two() {
+        tracing::info!(retries = n, "heaps: upload warm retry after busy UPLOAD_REFILL");
+    }
+    n
+}
+
+#[inline]
+fn note_upload_warm_filled(after_retry: bool) -> u64 {
+    let n = UPLOAD_WARM_FILLED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_power_of_two() {
+        tracing::info!(filled = n, retried = after_retry, "heaps: upload warm filled spare heap");
+    }
+    n
 }
 
 const KINDS: usize = 9;
@@ -610,6 +672,66 @@ fn pc_spare_limit() -> usize {
     pc_spare_limit_for(commit, headroom, avail_ram)
 }
 
+#[inline]
+const fn calm_upload_for(
+    fix_on: bool,
+    kind: usize,
+    low_ram: bool,
+    commit: crate::commit_pressure::CommitPressure,
+    commit_headroom: Option<u64>,
+    avail_ram: Option<u64>,
+) -> bool {
+    if !fix_on || kind != Kind::Upload as usize || low_ram {
+        return false;
+    }
+    if !matches!(commit, crate::commit_pressure::CommitPressure::Normal) {
+        return false;
+    }
+    let commit_ok = match commit_headroom {
+        Some(c) => c >= CALM_UPLOAD_HEADROOM_FLOOR,
+        None => false,
+    };
+    let ram_ok = match avail_ram {
+        Some(r) => r >= CALM_UPLOAD_HEADROOM_FLOOR,
+        None => false,
+    };
+    commit_ok && ram_ok
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UploadWarmBusyAction {
+    Drop,
+    WaitAndRetry,
+}
+
+#[inline]
+const fn upload_warm_busy_action(
+    fix_on: bool,
+    needs_warm: bool,
+    retries_used: u32,
+) -> UploadWarmBusyAction {
+    if fix_on && needs_warm && retries_used < UPLOAD_WARM_MAX_RETRIES {
+        UploadWarmBusyAction::WaitAndRetry
+    } else {
+        UploadWarmBusyAction::Drop
+    }
+}
+
+fn upload_needs_warm_now(hs: u64) -> bool {
+    let pc_limit = pc_spare_limit();
+    if device_lost() || pc_limit == 0 {
+        return false;
+    }
+    let target_spares = effective_pc_spare_cap(
+        Kind::Upload as usize,
+        spare_cap_for(Kind::Upload as usize, false, false),
+        pc_limit,
+        crate::cardmem::over_target(),
+    );
+    let pool = pool(Kind::Upload as usize);
+    pool_needs_warm(&pool, Kind::Upload, hs, target_spares)
+}
+
 /// Effective spare cap for `kind` including critical OS commit/RAM pressure
 /// (`54-opex a3646e6`) and over-target PC `ReadBack`/`Shared` trimming
 /// (`52-larp-on-arc 65eebacb`).
@@ -758,15 +880,27 @@ fn start_warmer() {
             // of the time and only wakes to asynchronously CreateHeap before a
             // foreground render/submit thread runs out of runway. DestroyHeap drops
             // run on the dedicated `larp-heap-retire` thread so they never block here.
+            let mut upload_retry: Option<(Instant, u32)> = None;
             loop {
                 let mask = {
                     let mut g = WARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
-                        let m = WARM_MASK.swap(0, Ordering::AcqRel);
+                        let mut m = WARM_MASK.swap(0, Ordering::AcqRel);
+                        if let Some((deadline, _)) = upload_retry
+                            && Instant::now() >= deadline
+                        {
+                            m |= 1u16 << (Kind::Upload as u16);
+                        }
                         if m != 0 {
                             break m;
                         }
-                        g = WARM_WAKE.wait(g).unwrap_or_else(|e| e.into_inner());
+                        if let Some((deadline, _)) = upload_retry {
+                            let wait = deadline.saturating_duration_since(Instant::now());
+                            let (g2, _) = WARM_WAKE.wait_timeout(g, wait).unwrap_or_else(|e| e.into_inner());
+                            g = g2;
+                        } else {
+                            g = WARM_WAKE.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
                     }
                 };
                 let Some(host) = crate::host::host() else { continue };
@@ -776,10 +910,42 @@ fn start_warmer() {
                     }
                     let Some(kind) = kind_from_index(idx) else { continue };
                     let hs = heap_size(kind);
-                    // Don't compete with a foreground CreateHeap of the same kind.
+                    // Don't compete with a foreground CreateHeap of the same kind,
+                    // except bounded retry for `Upload` when a spare is still needed.
+                    let mut upload_retried = false;
                     let _upload_permit = if kind == Kind::Upload {
-                        let Some(p) = UPLOAD_REFILL.begin(Duration::ZERO) else { continue };
-                        Some(p)
+                        if let Some(p) = UPLOAD_REFILL.begin(Duration::ZERO) {
+                            upload_retry = None;
+                            Some(p)
+                        } else {
+                            let fix_on = upload_warm_fix_enabled();
+                            let needs_warm = fix_on && upload_needs_warm_now(hs);
+                            let retries_used = upload_retry.map_or(0, |(_, n)| n);
+                            match upload_warm_busy_action(fix_on, needs_warm, retries_used) {
+                                UploadWarmBusyAction::Drop => {
+                                    upload_retry = None;
+                                    continue;
+                                }
+                                UploadWarmBusyAction::WaitAndRetry => {
+                                    note_upload_warm_retry();
+                                    upload_retried = true;
+                                    if let Some(p) = UPLOAD_REFILL.begin(UPLOAD_WARM_RETRY_WAIT) {
+                                        upload_retry = None;
+                                        Some(p)
+                                    } else {
+                                        if upload_needs_warm_now(hs) && retries_used + 1 < UPLOAD_WARM_MAX_RETRIES {
+                                            upload_retry = Some((
+                                                Instant::now() + UPLOAD_WARM_RETRY_WAIT,
+                                                retries_used + 1,
+                                            ));
+                                        } else {
+                                            upload_retry = None;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         None
                     };
@@ -852,6 +1018,10 @@ fn start_warmer() {
                         }
                         pool.total_free += hs;
                         pool.empty_count += 1;
+                        drop(pool);
+                        if kind == Kind::Upload {
+                            note_upload_warm_filled(upload_retried);
+                        }
                     }
                     drop(_creating);
                     drop(_upload_permit);
@@ -1166,14 +1336,29 @@ const fn should_release_immediately(
 }
 
 #[inline]
-const fn idle_expired(empty_since: Option<u64>, now: u64, card_pressure: bool, calm_vram: bool) -> bool {
-    if card_pressure {
+const fn idle_expired_class(
+    empty_since: Option<u64>,
+    now: u64,
+    pressure: bool,
+    class: IdleClass,
+) -> bool {
+    if pressure {
         return true;
     }
     match empty_since {
-        Some(t) => now.saturating_sub(t) >= idle_ms_for(false, calm_vram),
+        Some(t) => now.saturating_sub(t) >= idle_ms_for_class(false, class),
         None => true,
     }
+}
+
+#[inline]
+const fn idle_expired(empty_since: Option<u64>, now: u64, card_pressure: bool, calm_vram: bool) -> bool {
+    idle_expired_class(
+        empty_since,
+        now,
+        card_pressure,
+        if calm_vram { IdleClass::CalmCard } else { IdleClass::Standard },
+    )
 }
 
 /// A piece free again: joined with the free pieces beside it. A heap it
@@ -1256,7 +1441,18 @@ pub(crate) fn trim_idle(now: u64) {
     let mut to_retire: Vec<(usize, ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
     let card_over_target = crate::cardmem::over_target();
     let urgent_trim = crate::cardmem::take_urgent_trim();
-    let pc_limit = pc_spare_limit();
+    let commit = crate::commit_pressure::current();
+    let commit_headroom = crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used));
+    let avail_ram = crate::host::available_physical_ram();
+    let pc_limit = pc_spare_limit_for(commit, commit_headroom, avail_ram);
+    let upload_calm = calm_upload_for(
+        upload_warm_fix_enabled(),
+        Kind::Upload as usize,
+        low_ram(),
+        commit,
+        commit_headroom,
+        avail_ram,
+    );
     for kind in 0..KINDS {
         let hs = heap_size_idx(kind);
         let card_pressure = is_card_idx(kind)
@@ -1268,6 +1464,13 @@ pub(crate) fn trim_idle(now: u64) {
         let pc_pressure = !is_card_idx(kind) && (pc_limit == 0 || (card_over_target && matches!(kind, 2 | 3)));
         let tight = tight_card_vram(kind);
         let calm = !card_pressure && !tight && calm_card_vram(kind);
+        let idle_class = if calm {
+            IdleClass::CalmCard
+        } else if kind == Kind::Upload as usize && !pc_pressure && upload_calm {
+            IdleClass::CalmUpload
+        } else {
+            IdleClass::Standard
+        };
         let spare_cap = effective_pc_spare_cap(
             kind,
             trim_idle_cap_for(kind, card_pressure, tight, calm),
@@ -1284,8 +1487,9 @@ pub(crate) fn trim_idle(now: u64) {
             if p.empty_count <= spare_cap {
                 break;
             }
-            if slot.as_ref().is_some_and(|h| h.empty(hs) && idle_expired(h.empty_since, now, card_pressure || pc_pressure, calm))
-                && let Some(h) = slot.take()
+            if slot.as_ref().is_some_and(|h| {
+                h.empty(hs) && idle_expired_class(h.empty_since, now, card_pressure || pc_pressure, idle_class)
+            }) && let Some(h) = slot.take()
             {
                 p.total_free -= hs;
                 p.empty_count -= 1;
@@ -2181,5 +2385,64 @@ mod tests {
         assert_eq!(effective_pc_spare_cap(Kind::Shared as usize, 1, 1, true), 0);
         assert_eq!(effective_pc_spare_cap(Kind::Upload as usize, 2, 1, true), 2);
         assert_eq!(effective_pc_spare_cap(Kind::ReadBack as usize, 1, 1, false), 1);
+    }
+
+    #[test]
+    fn upload_warm_fix_holds_calm_8s_and_retries_only_when_needed() {
+        use crate::commit_pressure::CommitPressure;
+        const GIB: u64 = 1 << 30;
+        let up = Kind::Upload as usize;
+
+        assert!(parse_upload_warm_fix(None));
+        assert!(parse_upload_warm_fix(Some("1")));
+        assert!(parse_upload_warm_fix(Some("")));
+        for off in ["0", " off ", "false", "NO"] {
+            assert!(!parse_upload_warm_fix(Some(off)), "{off}");
+        }
+
+        // Calm Upload requires fix ON, Upload kind, !low_ram, Normal commit, and >= 4 GiB headroom & RAM.
+        assert!(calm_upload_for(true, up, false, CommitPressure::Normal, Some(4 * GIB), Some(4 * GIB)));
+        assert!(!calm_upload_for(false, up, false, CommitPressure::Normal, Some(8 * GIB), Some(8 * GIB)));
+        assert!(!calm_upload_for(true, Kind::ReadBack as usize, false, CommitPressure::Normal, Some(8 * GIB), Some(8 * GIB)));
+        assert!(!calm_upload_for(true, up, true, CommitPressure::Normal, Some(8 * GIB), Some(8 * GIB)));
+        assert!(!calm_upload_for(true, up, false, CommitPressure::Tight, Some(8 * GIB), Some(8 * GIB)));
+        assert!(!calm_upload_for(true, up, false, CommitPressure::Critical, Some(8 * GIB), Some(8 * GIB)));
+        assert!(!calm_upload_for(true, up, false, CommitPressure::Normal, Some(4 * GIB - 1), Some(8 * GIB)));
+        assert!(!calm_upload_for(true, up, false, CommitPressure::Normal, Some(8 * GIB), Some(4 * GIB - 1)));
+        assert!(!calm_upload_for(true, up, false, CommitPressure::Normal, None, Some(8 * GIB)));
+        assert!(!calm_upload_for(true, up, false, CommitPressure::Normal, Some(8 * GIB), None));
+
+        // 8 s calm Upload hold vs 2.5 s standard/pressure vs 15 s calm card.
+        assert_eq!(idle_ms_for_class(false, IdleClass::Standard), 2_500);
+        assert_eq!(idle_ms_for_class(false, IdleClass::CalmUpload), 8_000);
+        assert_eq!(idle_ms_for_class(false, IdleClass::CalmCard), 15_000);
+        assert_eq!(idle_ms_for_class(true, IdleClass::CalmUpload), 0);
+        assert!(!idle_expired_class(Some(10_000), 17_999, false, IdleClass::CalmUpload));
+        assert!(idle_expired_class(Some(10_000), 18_000, false, IdleClass::CalmUpload));
+        assert!(idle_expired_class(Some(10_000), 12_500, false, IdleClass::Standard));
+        assert!(idle_expired_class(Some(10_000), 10_001, true, IdleClass::CalmUpload));
+
+        // Retry policy: waits & retries only when fix ON, spare genuinely needed, and below cap.
+        assert_eq!(upload_warm_busy_action(true, true, 0), UploadWarmBusyAction::WaitAndRetry);
+        assert_eq!(upload_warm_busy_action(true, true, UPLOAD_WARM_MAX_RETRIES - 1), UploadWarmBusyAction::WaitAndRetry);
+        assert_eq!(upload_warm_busy_action(true, true, UPLOAD_WARM_MAX_RETRIES), UploadWarmBusyAction::Drop);
+        assert_eq!(upload_warm_busy_action(true, false, 0), UploadWarmBusyAction::Drop);
+        assert_eq!(upload_warm_busy_action(false, true, 0), UploadWarmBusyAction::Drop);
+    }
+
+    #[test]
+    fn offer_idle_spare_keeps_entry_when_queue_busy_and_pops_when_ready() {
+        let mut heaps = vec![Some(10u64), Some(20u64)];
+        // Queue busy: restores heap unchanged.
+        assert!(!offer_idle_spare(&mut heaps, |&v| v == 20, Some));
+        assert_eq!(heaps, vec![Some(10), Some(20)]);
+        // Queue ready: removes exactly one matching idle heap.
+        let mut taken = None;
+        assert!(offer_idle_spare(&mut heaps, |&v| v == 20, |v| {
+            taken = Some(v);
+            None
+        }));
+        assert_eq!(taken, Some(20));
+        assert_eq!(heaps, vec![Some(10), None]);
     }
 }

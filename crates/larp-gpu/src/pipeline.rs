@@ -1580,6 +1580,14 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// Whether this title pipeline was intentionally left out by policy
+/// (e.g. `LARP_AMD_SKIP_LENS_PREPASS`, `AMD_RDNA2_FAULTING_SHADERS`,
+/// `LARP_LEAVE_OUT`, or RT-off skips) rather than missing or failing to build.
+#[inline]
+pub(crate) fn is_left_out(this: This) -> bool {
+    !this.is_null() && pipeline(this).host.is_left_out().is_some()
+}
+
 /// Monotonic invalidation epoch bumped whenever a title pipeline is released
 /// or a host pipeline is evicted (`make::take_back_for_pressure`, `make::trim_unused`).
 /// Allows `draw::State` to validate its cached `HostPipeline` pointer in one load.
