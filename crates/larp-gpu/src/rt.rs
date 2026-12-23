@@ -2858,6 +2858,7 @@ fn parse_blas_tpl_large(raw: Option<&str>) -> bool {
     })
 }
 
+#[cfg(test)]
 #[inline]
 fn blas_tpl_cap_for(raw: Option<&str>) -> usize {
     if parse_blas_tpl_large(raw) {
@@ -2875,6 +2876,19 @@ fn blas_tpl_large_enabled() -> bool {
     })
 }
 
+#[inline]
+fn parse_blas_tpl_admit(raw: Option<&str>) -> bool {
+    parse_blas_tpl_large(raw)
+}
+
+#[inline]
+fn blas_tpl_admit_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_blas_tpl_admit(std::env::var("LARP_RT_BLAS_TPL_ADMIT").ok().as_deref())
+    })
+}
+
 struct BlasTemplate {
     sem_hash: u64,
     copy_len: (u64, u64),
@@ -2887,6 +2901,8 @@ struct BlasTemplateSlot {
     dest: AtomicU64,
     sem_hash: AtomicU64,
     epoch: AtomicU64,
+    cand_dest: AtomicU64,
+    cand_hash: AtomicU64,
     tpl: std::cell::UnsafeCell<Option<Arc<BlasTemplate>>>,
 }
 
@@ -2902,6 +2918,8 @@ impl BlasTemplateSlot {
             dest: AtomicU64::new(0),
             sem_hash: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
+            cand_dest: AtomicU64::new(0),
+            cand_hash: AtomicU64::new(0),
             tpl: std::cell::UnsafeCell::new(None),
         }
     }
@@ -2920,6 +2938,7 @@ struct BlasTemplateStats {
     evicts_collision: u64,
     evicts_sem_change: u64,
     evicts_gone: u64,
+    admit_rejected: u64,
     cap: usize,
 }
 
@@ -2948,6 +2967,8 @@ struct BlasTemplateRing {
     table: OnceLock<BlasTemplateTable>,
     /// Fixed capacity override for unit tests (`0` = follow `LARP_RT_BLAS_TPL_LARGE`).
     cap_override: usize,
+    /// Optional 2-hit admission-filter override for unit tests (`None` = follow `LARP_RT_BLAS_TPL_ADMIT`).
+    admit_override: Option<bool>,
     count: AtomicU64,
     epoch: AtomicU64,
     hits: AtomicU64,
@@ -2955,6 +2976,7 @@ struct BlasTemplateRing {
     evicts_collision: AtomicU64,
     evicts_sem_change: AtomicU64,
     evicts_gone: AtomicU64,
+    admit_rejected: AtomicU64,
     writers: Mutex<()>,
 }
 
@@ -2963,6 +2985,7 @@ impl BlasTemplateRing {
         Self {
             table: OnceLock::new(),
             cap_override: 0,
+            admit_override: None,
             count: AtomicU64::new(0),
             epoch: AtomicU64::new(1),
             hits: AtomicU64::new(0),
@@ -2970,16 +2993,28 @@ impl BlasTemplateRing {
             evicts_collision: AtomicU64::new(0),
             evicts_sem_change: AtomicU64::new(0),
             evicts_gone: AtomicU64::new(0),
+            admit_rejected: AtomicU64::new(0),
             writers: Mutex::new(()),
         }
     }
 
     #[cfg(test)]
     fn with_capacity(cap: usize) -> Self {
+        Self::with_capacity_impl(cap, None)
+    }
+
+    #[cfg(test)]
+    fn with_capacity_and_admit(cap: usize, admit_enabled: bool) -> Self {
+        Self::with_capacity_impl(cap, Some(admit_enabled))
+    }
+
+    #[cfg(test)]
+    fn with_capacity_impl(cap: usize, admit_override: Option<bool>) -> Self {
         assert!(cap.is_power_of_two() && cap >= POST_RING_PROBE);
         Self {
             table: OnceLock::new(),
             cap_override: cap,
+            admit_override,
             count: AtomicU64::new(0),
             epoch: AtomicU64::new(1),
             hits: AtomicU64::new(0),
@@ -2987,8 +3022,14 @@ impl BlasTemplateRing {
             evicts_collision: AtomicU64::new(0),
             evicts_sem_change: AtomicU64::new(0),
             evicts_gone: AtomicU64::new(0),
+            admit_rejected: AtomicU64::new(0),
             writers: Mutex::new(()),
         }
+    }
+
+    #[inline]
+    fn admit_enabled(&self) -> bool {
+        self.admit_override.unwrap_or_else(blas_tpl_admit_enabled)
     }
 
     #[inline]
@@ -3094,6 +3135,54 @@ impl BlasTemplateRing {
         None
     }
 
+    /// Lock-free 2-hit admission filter (gated by `LARP_RT_BLAS_TPL_ADMIT`, default ON).
+    /// Returns `true` only on the 2nd sighting of the exact same `(dest, sem_hash)` so
+    /// 1-hit dynamic BLAS `sem_hash` churn never allocates `Arc<BlasTemplate>`, locks
+    /// `writers`, or evicts a live static template.
+    #[inline]
+    fn admit(&self, dest: u64, sem_hash: u64) -> bool {
+        if !self.admit_enabled() {
+            return true;
+        }
+        if dest == 0 || sem_hash == 0 {
+            return false;
+        }
+        let table = self.table();
+        let start = Self::hash(dest, table.mask);
+        let mut target_idx = None;
+        let mut dead_idx = None;
+        let mut oldest_idx = start;
+        let mut oldest_gen = u64::MAX;
+        for step in 0..table.probe {
+            let idx = (start + step) & table.mask;
+            let slot = &table.slots[idx];
+            let key = slot.dest.load(Ordering::Acquire);
+            if key == dest || key == 0 {
+                target_idx = Some(idx);
+                break;
+            }
+            if dead_idx.is_none() && slot.sem_hash.load(Ordering::Relaxed) == 0 {
+                dead_idx = Some(idx);
+            }
+            let g = slot.epoch.load(Ordering::Relaxed);
+            if g < oldest_gen {
+                oldest_gen = g;
+                oldest_idx = idx;
+            }
+        }
+        let idx = target_idx.or(dead_idx).unwrap_or(oldest_idx);
+        let slot = &table.slots[idx];
+        if slot.cand_dest.load(Ordering::Relaxed) == dest
+            && slot.cand_hash.load(Ordering::Relaxed) == sem_hash
+        {
+            return true;
+        }
+        slot.cand_dest.store(dest, Ordering::Relaxed);
+        slot.cand_hash.store(sem_hash, Ordering::Relaxed);
+        self.admit_rejected.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
     fn insert(&self, dest: u64, mut tpl: Arc<BlasTemplate>) {
         if dest == 0 || tpl.sem_hash == 0 {
             return;
@@ -3191,7 +3280,7 @@ impl BlasTemplateRing {
     }
 
     fn invalidate(&self, dest: u64) {
-        if dest == 0 || self.count.load(Ordering::Relaxed) == 0 {
+        if dest == 0 {
             return;
         }
         let Some(table) = self.table.get() else {
@@ -3204,6 +3293,10 @@ impl BlasTemplateRing {
             for step in 0..table.probe {
                 let idx = (start + step) & table.mask;
                 let slot = &table.slots[idx];
+                if slot.cand_dest.load(Ordering::Relaxed) == dest {
+                    slot.cand_dest.store(0, Ordering::Relaxed);
+                    slot.cand_hash.store(0, Ordering::Relaxed);
+                }
                 let key = slot.dest.load(Ordering::Relaxed);
                 if key == 0 {
                     break;
@@ -3222,6 +3315,8 @@ impl BlasTemplateRing {
                 std::hint::spin_loop();
             }
             slot.sem_hash.store(0, Ordering::Relaxed);
+            slot.cand_dest.store(0, Ordering::Relaxed);
+            slot.cand_hash.store(0, Ordering::Relaxed);
             // SAFETY: `WRITER_LOCK` is set and all active readers have drained with `Release`.
             let old = unsafe { (&mut *slot.tpl.get()).take() };
             slot.state.fetch_and(!POST_WRITER_LOCK, Ordering::Release);
@@ -3241,6 +3336,7 @@ impl BlasTemplateRing {
             evicts_collision: self.evicts_collision.load(Ordering::Relaxed),
             evicts_sem_change: self.evicts_sem_change.load(Ordering::Relaxed),
             evicts_gone: self.evicts_gone.load(Ordering::Relaxed),
+            admit_rejected: self.admit_rejected.load(Ordering::Relaxed),
             cap: self.cap(),
         }
     }
@@ -13153,6 +13249,7 @@ fn record_jobs(
         && (!has_blas_decodes || jobs.iter().any(|j| !j.refused && j.cached.is_none() && !j.decodes.is_empty()));
     let any_decode_work = any_uncached_idx || any_positions;
     let mut single_decode_tpl: Option<(usize, Arc<BlasTemplate>)> = None;
+    let mut single_decode_admit_idx: Option<usize> = None;
     let decoded = if any_decode_work {
         let mut active_decode_job = None;
         let mut active_decode_jobs = 0usize;
@@ -13202,14 +13299,18 @@ fn record_jobs(
                         .map(|&(_, src, n, stride)| DecodeKey::Positions(src, n, stride));
                     let bytes =
                         decode_plan_into(idx_keys.chain(pos_keys), &mut sc.decode_seen, &mut sc.decode_offsets);
-                    let tpl = Arc::new(BlasTemplate {
-                        sem_hash: j.template_sem_hash,
-                        copy_len: copy_len(&j.geometries),
-                        decode_bytes: bytes,
-                        decode_plan: sc.decode_offsets.as_slice().into(),
-                    });
-                    BLAS_TEMPLATES.insert(j.dest, tpl.clone());
-                    single_decode_tpl = Some((idx, tpl));
+                    // Prevent `:14125` from probing `admit` a second time for the same job in one call.
+                    single_decode_admit_idx = Some(idx);
+                    if BLAS_TEMPLATES.admit(j.dest, j.template_sem_hash) {
+                        let tpl = Arc::new(BlasTemplate {
+                            sem_hash: j.template_sem_hash,
+                            copy_len: copy_len(&j.geometries),
+                            decode_bytes: bytes,
+                            decode_plan: sc.decode_offsets.as_slice().into(),
+                        });
+                        BLAS_TEMPLATES.insert(j.dest, tpl.clone());
+                        single_decode_tpl = Some((idx, tpl));
+                    }
                     hit_bytes = Some(if any_uncached_idx { bytes.max(256) } else { bytes });
                 }
             }
@@ -14121,20 +14222,24 @@ fn record_jobs(
                     && tk == k
                 {
                     tpl.copy_len
+                } else if single_decode_admit_idx == Some(k) {
+                    copy_len(&job.geometries)
                 } else if job.template_sem_hash != 0 {
                     if let Some(tpl) = BLAS_TEMPLATES.get_matching(job.dest, job.template_sem_hash) {
                         tpl.copy_len
                     } else {
                         let cl = copy_len(&job.geometries);
-                        BLAS_TEMPLATES.insert(
-                            job.dest,
-                            Arc::new(BlasTemplate {
-                                sem_hash: job.template_sem_hash,
-                                copy_len: cl,
-                                decode_bytes: 0,
-                                decode_plan: Box::new([]),
-                            }),
-                        );
+                        if BLAS_TEMPLATES.admit(job.dest, job.template_sem_hash) {
+                            BLAS_TEMPLATES.insert(
+                                job.dest,
+                                Arc::new(BlasTemplate {
+                                    sem_hash: job.template_sem_hash,
+                                    copy_len: cl,
+                                    decode_bytes: 0,
+                                    decode_plan: Box::new([]),
+                                }),
+                            );
+                        }
                         cl
                     }
                 } else {
@@ -18398,10 +18503,16 @@ pub(crate) fn second() {
         tracing::info!("rt::p78_retained_soa: {msg}");
     }
     {
-        static LAST_TPL_SEEN: AtomicU64 = AtomicU64::new(0);
+        static LAST_TPL_LOGGED: AtomicU64 = AtomicU64::new(0);
         let st = BLAS_TEMPLATES.stats();
         let total = st.hits.saturating_add(st.misses);
-        if total > 0 && LAST_TPL_SEEN.swap(total, Ordering::Relaxed) != total {
+        let last = LAST_TPL_LOGGED.load(Ordering::Relaxed);
+        if total > 0
+            && (last == 0 || total.saturating_sub(last) >= 65_536)
+            && LAST_TPL_LOGGED
+                .compare_exchange(last, total, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
             tracing::info!(
                 blas_template_hits = st.hits,
                 blas_template_misses = st.misses,
@@ -18410,6 +18521,8 @@ pub(crate) fn second() {
                 blas_template_evicts_collision = st.evicts_collision,
                 blas_template_evicts_sem_change = st.evicts_sem_change,
                 blas_template_evicts_gone = st.evicts_gone,
+                blas_template_admit_rejected = st.admit_rejected,
+                blas_template_admit_enabled = blas_tpl_admit_enabled(),
                 blas_template_cap = st.cap,
                 "rt::blas_templates (Stage 0)"
             );
@@ -21022,6 +21135,146 @@ mod live_parts_tests {
         assert_eq!(st.evicts_gone, 1);
         assert_eq!(st.evicts_sem_change, 1);
         assert_eq!(st.evicts_collision, 1);
+        assert_eq!(st.admit_rejected, 0);
         assert_eq!(st.evicts_total(), 3);
+    }
+
+    #[test]
+    fn blas_tpl_admit_filters_1hit_thrash_and_preserves_static() {
+        let mk_tpl = |sem: u64| {
+            std::sync::Arc::new(super::BlasTemplate {
+                sem_hash: sem,
+                copy_len: (256, 8),
+                decode_bytes: 0,
+                decode_plan: Box::new([]),
+            })
+        };
+
+        // (a) 1-hit dynamic thrash on the same `dest` is rejected with 0 inserts.
+        let ring = super::BlasTemplateRing::with_capacity_and_admit(
+            super::BLAS_TPL_RING_CAP_LEGACY,
+            true,
+        );
+        let dyn_dest = 0x6000_0000u64;
+        let mut inserts = 0u64;
+        for h in 1..=64u64 {
+            assert!(ring.get_matching(dyn_dest, h).is_none());
+            if ring.admit(dyn_dest, h) {
+                ring.insert(dyn_dest, mk_tpl(h));
+                inserts += 1;
+            }
+        }
+        assert_eq!(inserts, 0);
+        assert_eq!(ring.stats().admit_rejected, 64);
+        assert_eq!(ring.stats().evicts_total(), 0);
+        assert_eq!(ring.count.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // (b) 2nd repeat of identical `(dest, sem_hash)` admits; 3rd hits.
+        let static_dest = 0x6001_0000u64;
+        let h_static = 0xCAFE_BABEu64;
+        assert!(ring.get_matching(static_dest, h_static).is_none());
+        assert!(!ring.admit(static_dest, h_static));
+        assert_eq!(ring.stats().admit_rejected, 65);
+        assert!(ring.get_matching(static_dest, h_static).is_none());
+        assert!(ring.admit(static_dest, h_static));
+        ring.insert(static_dest, mk_tpl(h_static));
+        assert_eq!(ring.stats().admit_rejected, 65);
+        assert!(ring.get_matching(static_dest, h_static).is_some());
+
+        // (c) Live static template is NOT evicted by 1-hit `sem_hash` mismatches or collisions.
+        for h in 0x100..0x110u64 {
+            assert!(ring.get_matching(static_dest, h).is_none());
+            assert!(!ring.admit(static_dest, h));
+        }
+        assert!(
+            ring.get_matching(static_dest, h_static).is_some(),
+            "live static template must survive 1-hit sem_hash churn"
+        );
+        assert_eq!(ring.stats().evicts_sem_change, 0);
+        assert_eq!(ring.stats().admit_rejected, 65 + 16);
+
+        // Full probe bucket collision must also survive a 1-hit collider.
+        let mask = super::BLAS_TPL_RING_CAP_LEGACY - 1;
+        let bucket_base = 0x7000_0000u64;
+        let bucket = super::BlasTemplateRing::hash(bucket_base, mask);
+        let mut same_bucket = Vec::new();
+        let mut cand = bucket_base;
+        while same_bucket.len() < super::BLAS_TPL_RING_PROBE_LEGACY + 1 {
+            if super::BlasTemplateRing::hash(cand, mask) == bucket {
+                same_bucket.push(cand);
+            }
+            cand += 0x100;
+        }
+        let collider = same_bucket.pop().unwrap();
+        for (i, &d) in same_bucket.iter().enumerate() {
+            let h = 0x200 + i as u64;
+            assert!(!ring.admit(d, h));
+            assert!(ring.admit(d, h));
+            ring.insert(d, mk_tpl(h));
+        }
+        assert!(!ring.admit(collider, 0x9999));
+        assert_eq!(ring.stats().evicts_collision, 0);
+        for (i, &d) in same_bucket.iter().enumerate() {
+            assert!(ring.get_matching(d, 0x200 + i as u64).is_some());
+        }
+
+        // Legitimate permanent 2-hit change still replaces the old static template.
+        let h_new = 0xBEEF_0001u64;
+        assert!(!ring.admit(static_dest, h_new));
+        assert!(ring.admit(static_dest, h_new));
+        ring.insert(static_dest, mk_tpl(h_new));
+        assert!(ring.get_matching(static_dest, h_new).is_some());
+        assert_eq!(ring.stats().evicts_sem_change, 1);
+
+        // (d) `invalidate` clears candidate state for both uninserted and live entries.
+        let cand_only = 0x6002_0000u64;
+        let h_cand = 0xDEAD_1234u64;
+        assert!(!ring.admit(cand_only, h_cand));
+        ring.invalidate(cand_only);
+        assert!(
+            !ring.admit(cand_only, h_cand),
+            "invalidate must clear candidate state on empty slot"
+        );
+        assert!(ring.admit(cand_only, h_cand));
+
+        ring.invalidate(static_dest);
+        assert!(ring.get_matching(static_dest, h_new).is_none());
+        assert!(
+            !ring.admit(static_dest, h_new),
+            "invalidate must clear candidate state on live slot"
+        );
+        assert!(ring.admit(static_dest, h_new));
+        assert_eq!(ring.stats().evicts_gone, 1);
+    }
+
+    #[test]
+    fn blas_tpl_admit_kill_switch_restores_1hit_insert() {
+        assert!(super::parse_blas_tpl_admit(None));
+        assert!(super::parse_blas_tpl_admit(Some("1")));
+        assert!(!super::parse_blas_tpl_admit(Some("0")));
+        assert!(!super::parse_blas_tpl_admit(Some(" 0 ")));
+        assert!(!super::parse_blas_tpl_admit(Some("false")));
+        assert!(!super::parse_blas_tpl_admit(Some("off")));
+        assert!(!super::parse_blas_tpl_admit(Some("no")));
+
+        let ring = super::BlasTemplateRing::with_capacity_and_admit(
+            super::BLAS_TPL_RING_CAP_LEGACY,
+            false,
+        );
+        let dest = 0x8000_0000u64;
+        let h = 0x4242u64;
+        assert!(ring.admit(dest, h), "kill-switch=0 must admit on first sighting");
+        ring.insert(
+            dest,
+            std::sync::Arc::new(super::BlasTemplate {
+                sem_hash: h,
+                copy_len: (128, 4),
+                decode_bytes: 0,
+                decode_plan: Box::new([]),
+            }),
+        );
+        assert!(ring.get_matching(dest, h).is_some());
+        assert_eq!(ring.stats().admit_rejected, 0);
+        assert_eq!(ring.stats().hits, 1);
     }
 }
