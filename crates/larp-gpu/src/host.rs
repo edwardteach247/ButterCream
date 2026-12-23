@@ -8665,6 +8665,12 @@ pub(crate) struct HostList {
     /// Title barriers recorded while the list is still foldable into a prelude.
     barrier_batches: Mutex<crate::barriers::BarrierArena>,
     has_barriers: std::sync::atomic::AtomicBool,
+    /// True when any barrier on this list was NOT captured into POD (fail-closed
+    /// guard preventing double-emission or dropped barriers under `LARP_POD_FRAME_COMPILER=1`).
+    has_unrecorded_barriers: std::sync::atomic::AtomicBool,
+    /// Single-thread scoped flag set by `list.rs::barrier_on` while invoking
+    /// `barriers::title_transitions` for transitions already captured into POD.
+    pod_capturing_barrier: std::sync::atomic::AtomicBool,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
@@ -18958,6 +18964,8 @@ impl Host {
                 has_synced_twin: std::sync::atomic::AtomicBool::new(false),
                 barrier_batches: Mutex::default(),
                 has_barriers: std::sync::atomic::AtomicBool::new(false),
+                has_unrecorded_barriers: std::sync::atomic::AtomicBool::new(false),
+                pod_capturing_barrier: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
                 has_card_reads: std::sync::atomic::AtomicBool::new(false),
@@ -28440,6 +28448,7 @@ impl Host {
         let passthrough = prelude_passthrough();
         let parallel_preludes = !cardzones_on;
         let fc_on = frame_compiler::enabled();
+        let mut run_to_slot: Vec<Option<usize>> = if fc_on { vec![None; runs.len()] } else { Vec::new() };
         let skip_empty_on = late && !own && crate::perf_flags::opt_skip_empty_lists() && !cardzones_on;
         let coalesce = crate::encode::coalesce_lists() || fc_on;
         let rt_buildq_on = crate::rt::buildq::mode() != crate::rt::buildq::OFF;
@@ -28583,6 +28592,9 @@ impl Host {
                             if lists.is_empty() && pre_lists.is_some() && fold_barriers && !cardzones_on {
                                 leading_solo = Some(list);
                             }
+                            if fc_on {
+                                run_to_slot[i] = Some(lists.len());
+                            }
                             lists.push(Some(list.list.clone().into()));
                             groups_of.push(ends.len());
                             ends.push(lists.len());
@@ -28675,6 +28687,9 @@ impl Host {
                         crate::allocators::sent_untouched();
                     }
                     list.layouts_submitted();
+                    if fc_on && hudless == 0 {
+                        run_to_slot[i] = Some(lists.len());
+                    }
                     lists.push(Some(list.list.clone().into()));
                     if hudless != 0 {
                         crate::hudless::submitted(list.take_hudless());
@@ -28693,6 +28708,7 @@ impl Host {
                     }
                 }
             } else {
+                let slot_ref = fc_on.then(|| &mut run_to_slot[i]);
                 self.submit_compute_run(
                     i,
                     queue,
@@ -28710,6 +28726,7 @@ impl Host {
                     &mut groups_of,
                     ends,
                     &mut jobs,
+                    slot_ref,
                 );
             }
         }
@@ -28753,6 +28770,7 @@ impl Host {
                 &mut rt_at,
                 &mut jobs,
                 firsts_opt,
+                fc_on.then_some(run_to_slot.as_mut_slice()),
             );
             if merged > 0 {
                 COALESCE_STATS[CS_ADJACENT_PRELUDES].fetch_add(merged as u64, Ordering::Relaxed);
@@ -29101,6 +29119,11 @@ impl Host {
                 for (pos, _) in &mut rt_at {
                     *pos += pre_count;
                 }
+                if fc_on {
+                    for slot in run_to_slot.iter_mut().flatten() {
+                        *slot += pre_count;
+                    }
+                }
                 if pre_count == 1 {
                     lists.insert(0, pre_vec.pop().unwrap());
                 } else {
@@ -29254,35 +29277,46 @@ impl Host {
             };
             let (mut pod_coalesced, mut pod_physical) = (0usize, 0usize);
             let signalled = crate::submitzones::host(|| {
-                // The compute queue's lists and the relay's fetch go to the
-                // queues one at a time ([`Host::behind_fetch`]).
-                let _order = (queue == crate::queues::COMPUTE).then(|| {
-                    let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-                    self.behind_fetch();
-                    order
-                });
                 // V7-E1: pre-`send_groups` POD replay & physical command-list
-                // substitution for eligible contiguous runs. Require exact 1:1
-                // `pre_count + runs.len() == lists.len()` so interleaved preludes
-                // or split chunks never shift `runs[i]` vs `lists[pre_count + i]`.
-                if fc_on && late && pre_count + runs.len() == lists.len() {
+                // substitution using exact `run_to_slot` mapping so folded,
+                // dropped, or interleaved prelude lists never block or misalign
+                // substitution.
+                let mut async_split = None;
+                if fc_on && late {
                     let alloc_kind = if queue == crate::queues::COMPUTE {
                         crate::allocators::COMPUTE
                     } else {
                         crate::allocators::DIRECT
                     };
-                    (pod_coalesced, pod_physical) = pod_replay::substitute_eligible_pod_runs(
-                        &self.device,
-                        alloc_kind,
-                        runs,
-                        lists,
-                        pre_count,
-                        ends,
-                        &mut rt_at,
-                        &mut jobs,
-                        this_submission,
-                    );
+                    let allow_async_split = queue == crate::queues::GRAPHICS
+                        && !own
+                        && !has_rt_work
+                        && crate::queues::compute_queue()
+                        && crate::barriers::graph::rg_async_overlap_on();
+                    (pod_coalesced, pod_physical, async_split) =
+                        pod_replay::substitute_eligible_pod_runs_mapped(
+                            &self.device,
+                            alloc_kind,
+                            runs,
+                            &run_to_slot,
+                            lists,
+                            ends,
+                            &mut rt_at,
+                            &mut jobs,
+                            this_submission,
+                            allow_async_split,
+                        );
                 }
+                // The compute queue's lists and the relay's fetch go to the
+                // queues one at a time ([`Host::behind_fetch`]); serialize
+                // POD-extracted async-compute fork/join submissions identically.
+                let _order = (queue == crate::queues::COMPUTE || async_split.is_some()).then(|| {
+                    let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                    if queue == crate::queues::COMPUTE {
+                        self.behind_fetch();
+                    }
+                    order
+                });
                 // A group that would end with the submission's last list
                 // is the submission itself.
                 ends.retain(|&end| end < lists.len());
@@ -29317,7 +29351,23 @@ impl Host {
                         let _ = self.order(queue, gfx_rt, crate::queues::WHY_SHARED);
                     }
                 }
-                let res = if rt_at.is_empty() {
+                let res = if let Some(split) = async_split {
+                    let split_at = split.split_slot.min(lists.len());
+                    if split_at > 0 {
+                        self.notify_title_send(queue);
+                        presentq::title_send(self, queue);
+                        crate::cardzones::sending(self, queue);
+                        self.execute_split(&mut submitted, queue, &lists[..split_at])?;
+                    }
+                    let fork_fence = self.signal_with(&mut submitted, queue, true)?;
+                    let _ = self.order(crate::queues::COMPUTE, fork_fence, crate::queues::WHY_SHARED);
+                    let cmp_opts: Vec<Option<ID3D12CommandList>> =
+                        split.async_compute_lists.into_iter().map(Some).collect();
+                    self.execute_split(&mut submitted, crate::queues::COMPUTE, &cmp_opts)?;
+                    let join_fence = self.signal_with(&mut submitted, crate::queues::COMPUTE, true)?;
+                    let _ = self.order(queue, join_fence, crate::queues::WHY_SHARED);
+                    self.send_groups(&mut submitted, queue, &lists[split_at..], &[], Vec::new())
+                } else if rt_at.is_empty() {
                     self.send_groups(&mut submitted, queue, &lists, &ends, jobs)
                 } else {
                     self.send_groups_rt(
@@ -29382,6 +29432,8 @@ impl Host {
                     .max(pod_coalesced as u64);
                 let exec_calls = (ends.len() + usize::from(lists.len() > ends.last().copied().unwrap_or(0))) as u64;
                 let sync_splits = (rt_at.len() + job_positions.len() + submit_plan.sync_exec_splits) as u64;
+                // `pod_physical` batches remain pinned in `pod_replay::PHYSICAL_POOL`
+                // until `Host::bury(finished)` passes `this_submission`.
                 let _ = pod_physical;
                 frame_compiler::compile_submission_pod_stream(
                     &pod_stream,
@@ -30954,6 +31006,8 @@ impl HostList {
             if (cold_bits & COLD_BARRIERS) != 0 && std::mem::replace(self.has_barriers.get_mut(), false) {
                 self.barrier_batches.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
             }
+            *self.has_unrecorded_barriers.get_mut() = false;
+            *self.pod_capturing_barrier.get_mut() = false;
             if (cold_bits & COLD_TWINS) != 0 && std::mem::replace(self.has_twins.get_mut(), false) {
                 self.twins.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
             }
@@ -31369,6 +31423,8 @@ impl HostList {
                 self.has_barriers.store(false, Ordering::Relaxed);
                 self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
             }
+            self.has_unrecorded_barriers.store(false, Ordering::Relaxed);
+            self.pod_capturing_barrier.store(false, Ordering::Relaxed);
             if (cold & COLD_TWINS) != 0 && self.has_twins.load(Ordering::Relaxed) {
                 self.has_twins.store(false, Ordering::Relaxed);
                 self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -33102,9 +33158,24 @@ impl HostList {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(globals, buffers, textures);
             self.has_barriers.store(true, Ordering::Relaxed);
+            if !self.pod_capturing_barrier.load(Ordering::Relaxed) {
+                self.has_unrecorded_barriers.store(true, Ordering::Relaxed);
+            }
             self.mark_cold(COLD_BARRIERS);
             self.gpu_work.store(GPU_BARRIERS, Ordering::Relaxed);
+        } else if !self.pod_capturing_barrier.load(Ordering::Relaxed) {
+            self.has_unrecorded_barriers.store(true, Ordering::Relaxed);
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_unrecorded_barriers(&self) -> bool {
+        self.has_unrecorded_barriers.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_pod_capturing_barrier(&self, capturing: bool) {
+        self.pod_capturing_barrier.store(capturing, Ordering::Relaxed);
     }
 
     /// Bumps the list's indirect-argument invalidation epoch when a GPU
@@ -43947,6 +44018,7 @@ impl Host {
         groups_of: &mut Vec<usize>,
         ends: &mut Vec<usize>,
         jobs: &mut Vec<(usize, QueueJob)>,
+        out_slot: Option<&mut Option<usize>>,
     ) {
         let job = list.take_queue_job();
         let has_job = job.is_some();
@@ -43979,6 +44051,11 @@ impl Host {
                 crate::allocators::sent_untouched();
             }
             list.layouts_submitted();
+            if hudless == 0
+                && let Some(slot_ref) = out_slot
+            {
+                *slot_ref = Some(lists.len());
+            }
             lists.push(Some(list.list.clone().into()));
             if hudless != 0 {
                 crate::hudless::submitted(list.take_hudless());
@@ -44212,6 +44289,7 @@ fn coalesce_adjacent_preludes<T, L, R, J>(
     rt_at: &mut [(usize, R)],
     jobs: &mut [(usize, J)],
     firsts: Option<&mut [usize]>,
+    run_to_slot: Option<&mut [Option<usize>]>,
 ) -> usize {
     if pending.len() < 2 {
         return 0;
@@ -44277,6 +44355,11 @@ fn coalesce_adjacent_preludes<T, L, R, J>(
     if let Some(firsts) = firsts {
         for f in firsts.iter_mut() {
             *f -= removed.partition_point(|&r| r <= *f);
+        }
+    }
+    if let Some(slots) = run_to_slot {
+        for slot in slots.iter_mut().flatten() {
+            *slot = shift_boundary(*slot);
         }
     }
     removed.len()
@@ -46691,6 +46774,7 @@ mod pending_write_tests {
             &mut rt_at,
             &mut jobs,
             Some(&mut firsts),
+            None,
         );
         assert_eq!(merged, 2, "slots 1 and 5 must merge into slots 0 and 4");
         assert_eq!(recycled, 2);
@@ -46773,7 +46857,7 @@ mod pending_write_tests {
         let mut rt_at: Vec<(usize, ())> = Vec::new();
         let mut jobs: Vec<(usize, ())> = Vec::new();
         assert_eq!(
-            coalesce_adjacent_preludes(&mut pending, |_| {}, &mut lists, &mut ends, &mut rt_at, &mut jobs, None),
+            coalesce_adjacent_preludes(&mut pending, |_| {}, &mut lists, &mut ends, &mut rt_at, &mut jobs, None, None),
             1
         );
         assert_eq!(lists.len(), 1);

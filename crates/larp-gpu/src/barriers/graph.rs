@@ -63,7 +63,8 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
-use super::discard_zero::{Span, meet};
+pub(crate) use super::discard_zero::Span;
+use super::discard_zero::meet;
 use super::{
     ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_READ,
     ACCESS_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET, ACCESS_RESOLVE_DEST,
@@ -103,7 +104,7 @@ fn parse_env_default_on(raw: Option<&str>) -> bool {
 /// Whether `LARP_BARRIER_GRAPH` is enabled (default ON; `0`/`off`/`false`/`no` disables).
 /// Cached in an `AtomicU8` (`0` = uninit, `1` = off, `2` = on) for a single relaxed load.
 #[inline(always)]
-pub(super) fn on() -> bool {
+pub(crate) fn on() -> bool {
     static STATE: AtomicU8 = AtomicU8::new(0);
     let s = STATE.load(Relaxed);
     if s != 0 {
@@ -425,8 +426,47 @@ pub(super) fn merge_sync(a: u32, b: u32) -> u32 {
     }
 }
 
+/// Publishes POD-level cross-batch `SYNC_SPLIT` hoist counts into RenderGraph telemetry.
+#[inline]
+pub(crate) fn record_pod_split_hoist_stats(hoisted: u64, blocked: u64) {
+    count(C_RG_SPLITS_HOISTED, hoisted);
+    count(C_RG_SPLITS_BLOCKED, blocked);
+}
+
 #[inline(always)]
-fn has_split(sync: [u32; 2]) -> bool {
+pub(crate) fn loom_has_pending_or_owed_or_rt(loom: &super::loom::ListState) -> bool {
+    loom.has_pending_or_owed_or_rt()
+}
+
+#[inline(always)]
+pub(crate) fn tex_resource(t: &Texture) -> *mut core::ffi::c_void {
+    t.resource
+}
+
+#[inline(always)]
+pub(crate) fn tex_flags(t: &Texture) -> u32 {
+    t.flags
+}
+
+#[inline(always)]
+pub(crate) fn tex_discards_contents(t: &Texture) -> bool {
+    t.discards_contents()
+}
+
+#[inline(always)]
+pub(crate) fn make_tex_barrier(
+    sync: [u32; 2],
+    access: [u32; 2],
+    layout: [u32; 2],
+    resource: *mut core::ffi::c_void,
+    sub: [u32; 6],
+    flags: u32,
+) -> Texture {
+    Texture { sync, access, layout, resource, sub, flags }
+}
+
+#[inline(always)]
+pub(crate) fn has_split(sync: [u32; 2]) -> bool {
     ((sync[0] | sync[1]) & SYNC_SPLIT) != 0
 }
 
@@ -1748,7 +1788,7 @@ fn tex_conflicts_with_batch(
 /// Validates that both sides of a `SYNC_SPLIT` Begin/End half satisfy D3D12's
 /// bidirectional [`super::pair_legal`] invariant (never weakening `pair_legal`).
 #[inline(always)]
-fn split_pair_legal(begin: Texture, end: Texture) -> bool {
+pub(crate) fn split_pair_legal(begin: Texture, end: Texture) -> bool {
     begin.sync[1] == SYNC_SPLIT
         && end.sync[0] == SYNC_SPLIT
         && begin.layout[0] != LAYOUT_UNDEFINED
@@ -2468,7 +2508,7 @@ pub(super) fn can_split_across(
 /// `(begin, end)` halves sharing identical `access`, `layout`, `resource`, and `sub`,
 /// normalizing `SYNC_ALL` on `begin.sync[0]` so `SYNC_ALL` is never combined with other bits.
 #[inline]
-pub(super) fn hoist_split_pair(tex: Texture) -> (Texture, Texture) {
+pub(crate) fn hoist_split_pair(tex: Texture) -> (Texture, Texture) {
     let s0 = normalize_sync_all(tex.sync[0]);
     let s1 = normalize_sync_all(tex.sync[1]);
     let begin = Texture { sync: [s0, SYNC_SPLIT], flags: 0, ..tex };
@@ -3282,7 +3322,6 @@ pub(crate) fn record_full_overwrite_clear_on(
 
 /// Parameters describing a fullscreen opaque draw candidate for
 /// [`apply_full_overwrite_draw_in`] / [`record_full_overwrite_draw_on`].
-#[cfg_attr(not(test), allow(dead_code))] // V7-E2 prerequisite: fullscreen/G-buffer overwrite hook.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FullOverwriteDrawArgs {
     pub(crate) resource: usize,
@@ -3303,7 +3342,6 @@ pub(crate) struct FullOverwriteDrawArgs {
 /// [`FullOverwriteDrawArgs`], applies it to `pending`, and increments
 /// `rg_overwrite_draws` (`C_RG_OVERWRITE_DRAWS`) when one or more pending
 /// discards are proven overwritten.
-#[cfg_attr(not(test), allow(dead_code))] // V7-E2 prerequisite: fullscreen/G-buffer overwrite hook.
 #[inline]
 pub(crate) fn apply_full_overwrite_draw_in(
     pending: &mut Vec<PendingDiscard>,
@@ -3335,7 +3373,6 @@ pub(crate) fn apply_full_overwrite_draw_in(
 
 /// Feeds a verified fullscreen opaque draw [`FullOverwriteProof`] into `list`'s
 /// intra-list discard tracker (for `pipeline.rs`/`draw.rs` fullscreen/G-buffer passes).
-#[allow(dead_code)] // V7-E2 prerequisite: fullscreen/G-buffer overwrite hook.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_full_overwrite_draw_on(
@@ -3743,6 +3780,89 @@ pub(crate) struct RunSnapshot {
     pub(crate) has_gpu_work: bool,
     pub(crate) textures: Vec<(*mut core::ffi::c_void, [u32; 6], bool, bool)>,
     pub(crate) buffers: Vec<RunBufferAccessSnap>,
+}
+
+/// Per-texture access snapshot extracted from a POD stream for
+/// [`build_dag_from_pod_streams`] (`V7-E2`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PodStreamTextureAccess {
+    pub(crate) raw: *mut core::ffi::c_void,
+    pub(crate) sub: [u32; 6],
+    pub(crate) readonly: bool,
+    pub(crate) discard: bool,
+}
+
+/// Per-stream POD metadata fed into [`build_dag_from_pod_streams`] so conflict-free
+/// compute `Dispatch` segments inside POD streams can be split onto a `COMPUTE`-typed
+/// physical command-list batch (`LARP_RG_ASYNC_OVERLAP=1`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PodStreamPassSpec {
+    pub(crate) has_draw: bool,
+    pub(crate) has_dispatch: bool,
+    pub(crate) has_copy: bool,
+    pub(crate) has_discard: bool,
+    pub(crate) has_global_barrier: bool,
+    pub(crate) is_compute_only: bool,
+    pub(crate) textures: Vec<PodStreamTextureAccess>,
+    pub(crate) buffers: Vec<RunBufferAccessSnap>,
+}
+
+/// Builds a [`RenderGraphDag`] directly over captured POD stream segments (`V7-E2`),
+/// marking conflict-free compute-only dispatch segments as [`PassKind::ComputePass`]
+/// while conservatively treating global-barrier, discard, or mixed draw/copy segments
+/// as non-async (`RenderPass` / `CopyPass` / `BarrierPass`).
+pub(crate) fn build_dag_from_pod_streams(
+    specs: &[PodStreamPassSpec],
+    span_of: &dyn Fn(*mut core::ffi::c_void) -> Span,
+) -> RenderGraphDag {
+    let mut dag = RenderGraphDag::default();
+    let mut accs = Vec::new();
+    for (idx, spec) in specs.iter().enumerate() {
+        accs.clear();
+        for t in &spec.textures {
+            let span = span_of(t.raw);
+            let kind = if t.discard {
+                PassAccessKind::DiscardWrite
+            } else if t.readonly {
+                PassAccessKind::Read
+            } else {
+                PassAccessKind::Write
+            };
+            accs.push(PassAccess {
+                dep: ResourceDep::texture(t.raw as usize, t.sub, span),
+                kind,
+            });
+        }
+        for b in &spec.buffers {
+            let span = span_of(b.raw);
+            let kind = if b.readonly { PassAccessKind::Read } else { PassAccessKind::Write };
+            accs.push(PassAccess {
+                dep: ResourceDep::buffer(b.raw as usize, b.offset, b.size, span),
+                kind,
+            });
+        }
+        let kind = if spec.has_discard || spec.has_global_barrier || spec.has_draw {
+            PassKind::RenderPass
+        } else if spec.has_copy {
+            PassKind::CopyPass
+        } else if spec.has_dispatch && spec.is_compute_only {
+            PassKind::ComputePass
+        } else {
+            PassKind::BarrierPass
+        };
+        dag.add_pass_with_run(kind, &accs, Some(idx), Some(spec.is_compute_only && !spec.has_draw));
+    }
+    dag
+}
+
+/// Evaluates POD stream segments for legal async-compute window extraction (`V7-E2`).
+pub(crate) fn plan_pod_async_compute_split(
+    specs: &[PodStreamPassSpec],
+    span_of: &dyn Fn(*mut core::ffi::c_void) -> Span,
+    min_independent_passes: usize,
+) -> AsyncOverlapPlan {
+    let dag = build_dag_from_pod_streams(specs, span_of);
+    classify_async_compute_batches(&dag, min_independent_passes)
 }
 
 /// Builds a submission-level [`RenderGraphDag`] from lock-free per-run snapshots
@@ -6736,5 +6856,75 @@ mod tests {
         let good = FullOverwriteDrawArgs { blend_enabled: false, ..bad };
         assert_eq!(apply_full_overwrite_draw_in(&mut tracker.pending, good, span), 1);
         assert!(C[C_RG_OVERWRITE_DRAWS].load(Relaxed) >= before + 1);
+    }
+
+    #[test]
+    fn build_dag_from_pod_streams_extracts_only_conflict_free_compute_windows() {
+        let s_gfx = Some((1, 0x0, 0x1000));
+        let s_cmp0 = Some((2, 0x2000, 0x3000));
+        let s_cmp1 = Some((3, 0x4000, 0x5000));
+        let span_of = |raw: *mut core::ffi::c_void| match raw as usize {
+            0x100 => s_gfx,
+            0x200 => s_cmp0,
+            0x300 => s_cmp1,
+            _ => None,
+        };
+        let specs = [
+            PodStreamPassSpec {
+                has_draw: true,
+                textures: vec![PodStreamTextureAccess {
+                    raw: 0x100 as *mut _,
+                    sub: WHOLE,
+                    readonly: false,
+                    discard: false,
+                }],
+                ..Default::default()
+            },
+            PodStreamPassSpec {
+                has_dispatch: true,
+                is_compute_only: true,
+                buffers: vec![RunBufferAccessSnap {
+                    raw: 0x200 as *mut _,
+                    offset: 0,
+                    size: 256,
+                    readonly: false,
+                }],
+                ..Default::default()
+            },
+            PodStreamPassSpec {
+                has_dispatch: true,
+                is_compute_only: true,
+                buffers: vec![RunBufferAccessSnap {
+                    raw: 0x300 as *mut _,
+                    offset: 0,
+                    size: 256,
+                    readonly: false,
+                }],
+                ..Default::default()
+            },
+        ];
+        let plan = plan_pod_async_compute_split(&specs, &span_of, 2);
+        assert_eq!(plan.windows.len(), 1);
+        assert_eq!((plan.windows[0].first_pass, plan.windows[0].last_pass), (1, 2));
+
+        // Conflict with graphics texture blocks async extraction cleanly.
+        let mut conflicting = specs.to_vec();
+        conflicting[1].textures.push(PodStreamTextureAccess {
+            raw: 0x100 as *mut _,
+            sub: WHOLE,
+            readonly: true,
+            discard: false,
+        });
+        let blocked = plan_pod_async_compute_split(&conflicting, &span_of, 2);
+        assert!(blocked.windows.is_empty());
+
+        // Unknown span or global barrier also blocks async extraction fail-closed.
+        let mut unknown = specs.to_vec();
+        unknown[2].buffers[0].raw = 0x999 as *mut _;
+        assert!(plan_pod_async_compute_split(&unknown, &span_of, 2).windows.is_empty());
+
+        let mut global = specs.to_vec();
+        global[1].has_global_barrier = true;
+        assert!(plan_pod_async_compute_split(&global, &span_of, 2).windows.is_empty());
     }
 }
