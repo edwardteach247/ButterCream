@@ -72,6 +72,7 @@ pub(super) fn clear_mesh_link_cache() {
         guard.clear();
         guard.shrink_to_fit();
     }
+    crate::legacy::clear_expanded_mesh_cache();
 }
 
 /// `LARP_MESH_LINK=0|off|false|no` disables mesh-to-pixel signature linking at pipeline creation
@@ -3481,6 +3482,9 @@ impl HostPipeline {
                                 .map_err(|e| format!("legacy Tier-B pull-VS root sig refused: {e}"))?;
 
                         // 3) Compile CS PSO (compute_pipeline reuses `-compatXX` cache blobs).
+                        // Keep `name_root_places` here: `cs_dxil` depends on `ps_dxil`, which is not
+                        // a separate hash input in this single-part key, so avoiding `name_cached_keyed`
+                        // guarantees exact `-compatXX` key compatibility with zero collisions.
                         let cs_name = super::blobs::name_root_places(
                             "mesh expand cs",
                             &cs_root_blob,
@@ -3516,13 +3520,28 @@ impl HostPipeline {
                         // 4) Compile pull-VS graphics PSO (empty InputLayout, TRIANGLE, depth_bounds).
                         let ps_bytes = expanded.ps_dxil.as_deref().unwrap_or(&[]);
                         let vs_name = g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
-                            super::blobs::name_root_places(
-                                "mesh expand vs",
-                                &vs_root_blob,
-                                &vs_sampler_places,
-                                &[&expanded.vs_dxil, ps_bytes],
-                                state,
-                            )
+                            if can_cache_name && crate::legacy::mesh_lowering().is_none() {
+                                let ms_id = Arc::as_ptr(first) as usize;
+                                let ps_id = stage_codes
+                                    .get(1)
+                                    .and_then(Option::as_ref)
+                                    .map_or(0, |(tr_ptr, _)| *tr_ptr);
+                                super::blobs::name_cached_keyed(
+                                    "mesh expand vs",
+                                    &vs_root_blob,
+                                    &vs_sampler_places,
+                                    &[(ms_id, &expanded.vs_dxil), (ps_id, ps_bytes)],
+                                    state,
+                                )
+                            } else {
+                                super::blobs::name_root_places(
+                                    "mesh expand vs",
+                                    &vs_root_blob,
+                                    &vs_sampler_places,
+                                    &[&expanded.vs_dxil, ps_bytes],
+                                    state,
+                                )
+                            }
                         });
                         if !warming || !super::blobs::has_blob_on_disk(&vs_name) {
                             super::blobs::label(format!("{shaders:?} (legacy expanded vs)"));
@@ -3665,13 +3684,28 @@ impl HostPipeline {
                         ))
                     } else {
                         let pso_name = g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
-                            super::blobs::name_root_places(
-                                "mesh corner",
-                                &root_blob,
-                                &sampler_places,
-                                &[&vs_dxil, pixel_bytes],
-                                state,
-                            )
+                            if can_cache_name {
+                                let vs_id = std::ptr::from_ref(corner_t) as usize;
+                                let ps_id = stage_codes
+                                    .get(1)
+                                    .and_then(Option::as_ref)
+                                    .map_or(0, |(tr_ptr, _)| *tr_ptr);
+                                super::blobs::name_cached_keyed(
+                                    "mesh corner",
+                                    &root_blob,
+                                    &sampler_places,
+                                    &[(vs_id, &vs_dxil), (ps_id, pixel_bytes)],
+                                    state,
+                                )
+                            } else {
+                                super::blobs::name_root_places(
+                                    "mesh corner",
+                                    &root_blob,
+                                    &sampler_places,
+                                    &[&vs_dxil, pixel_bytes],
+                                    state,
+                                )
+                            }
                         });
                         if !warming || !super::blobs::has_blob_on_disk(&pso_name) {
                             super::blobs::label(format!("{shaders:?} (legacy corner)"));
@@ -3752,8 +3786,10 @@ impl HostPipeline {
                         root_uavs: ms.host.root_uavs.clone(),
                     };
                     let corner_hr = std::cell::Cell::new(None);
-                    let built = crate::legacy::build_mesh_pipeline(
+                    let skip_corner = matches!(first.legacy_corner.get(), Some(None));
+                    let built = crate::legacy::build_mesh_pipeline_opts(
                         &req,
+                        skip_corner,
                         |artifact| {
                             if let MissingCapAction::Refuse(why) =
                                 missing_cap_action(caps, &artifact.vs_dxil, false)
