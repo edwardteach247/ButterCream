@@ -406,17 +406,21 @@ pub fn run(
     larp_loader::report_fixup_misses(image.base(), &source_hash);
     if larp_loader::enable_parachute_guard(&hash, image.base()) {
         if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
-            tracing::info!(
-                "null guards: parachute mission, Script VM (+0x3de5030/+0x3de5cea/+0x3de5f4f), and entity-search (+0x4aad563) VEH guards armed"
-            );
-        } else {
-            tracing::info!(
-                "null guards: Script VM (+0x3de5030/+0x3de5cea/+0x3de5f4f) and entity-search (+0x4aad563) VEH guards armed"
-            );
+            tracing::info!("parachute mission guard armed (LARP_PARACHUTE_GUARD=1)");
         }
     } else if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
         tracing::warn!("parachute mission guard unavailable for this title image");
     }
+    // On unless 0. The handler only counts; the stall observer's thread asks for what to log.
+    if std::env::var("LARP_SCRIPT_GUARD").is_ok_and(|value| value.trim() == "0") {
+        tracing::info!("script guard off (LARP_SCRIPT_GUARD=0)");
+    } else if larp_loader::enable_script_guard(&hash, image.base()) {
+        larp_hle::modules::d3d12x::notices_from(larp_loader::script_guard_notice);
+        tracing::info!("script guard on (handle-release +0x3de5030, entity-search +0x4aad563)");
+    } else {
+        tracing::info!("script guard off: not the title image it knows");
+    }
+    larp_loader::report_script_faults(&hash, image.base(), || None);
     // Prevent Windows D3DSCache.dll from NTFS-compressing newly written shader
     // cache files in this process (`W15A-1`, 95-butucas-build f053dc1).
     larp_hle::driver_store::keep_plain();

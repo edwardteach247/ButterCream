@@ -49,6 +49,8 @@ pub mod frame_batch_take;
 pub mod fwpool;
 mod hooks;
 mod parachute_guard;
+mod script_guard;
+mod script_report;
 pub mod prepare;
 pub mod ps5_rumble;
 pub mod rt_bvh_heap;
@@ -76,6 +78,8 @@ pub use crash::{
 };
 pub use fixup_miss::report_fixup_misses;
 pub use parachute_guard::enable_parachute_guard;
+pub use script_guard::{enable_script_guard, script_guard_notice};
+pub use script_report::report_script_faults;
 pub use after::{after_routine_panics, after_unpaired, call_after};
 #[cfg(windows)]
 pub use console_insn::patches_start;

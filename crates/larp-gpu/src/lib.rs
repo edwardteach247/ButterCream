@@ -227,7 +227,7 @@ pub use host::{
     note_title_window, on_bulk_thread, on_every_report, on_failure, on_frame_thread, on_report,
     presentation_hwnd, set_borderless, window_destroyed,
 };
-pub use stall::our_wait_open;
+pub use stall::{notices_from, our_wait_open};
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

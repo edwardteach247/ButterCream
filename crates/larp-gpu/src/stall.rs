@@ -312,6 +312,9 @@ pub(crate) fn start() {
                 if let Some((seen, steps)) = TOLD.take() {
                     tell(seen, steps);
                 }
+                if let Some(text) = NOTICES.get().and_then(|take| take()) {
+                    tracing::warn!("{text}");
+                }
                 if feeds_title_watchdog()
                     && last_fed.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1))
                 {
@@ -340,6 +343,15 @@ pub(crate) fn start() {
 /// What prints every thread's stack (`larp_loader::dump_stacks`,
 /// [`stacks_with`]).
 static STACKS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// What has something to log now and then ([`notices_from`]).
+static NOTICES: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
+
+/// Has the stall thread ask `take` for something to log at each look, ten times a second: for code that runs
+/// where it may not log itself.
+pub fn notices_from(take: fn() -> Option<String>) {
+    let _ = NOTICES.set(take);
+}
 
 /// Keeps `dump` for [`stacks`].
 pub(crate) fn stacks_with(dump: fn()) {
