@@ -703,6 +703,43 @@ fn keep_used_siblings() -> bool {
     })
 }
 
+/// Selects up to `cap` unique keys from `used-pipelines.txt`.
+/// When `recency` is true (`LARP_PIPE_HITCH_FIX`), preserves the
+/// most-recently-appended (tail) unique keys so recently played combat,
+/// explosion, and highway PSOs survive 16 GiB RAM caps instead of dropping
+/// arbitrary hex hashes via alphabetical truncation.
+fn cap_used_keys(listed: &str, cap: usize, recency: bool) -> (HashSet<String>, usize, usize) {
+    let listed = listed.strip_prefix('\u{feff}').unwrap_or(listed);
+    if cap == 0 {
+        let unique: HashSet<&str> = listed.lines().filter(|l| !l.is_empty()).collect();
+        let total = unique.len();
+        return (HashSet::new(), total, total);
+    }
+    if recency {
+        let mut unique: HashSet<&str> = HashSet::new();
+        let mut kept: HashSet<String> = HashSet::new();
+        for line in listed.lines().rev().filter(|l| !l.is_empty()) {
+            if unique.insert(line) && kept.len() < cap {
+                kept.insert(line.to_owned());
+            }
+        }
+        let total = unique.len();
+        let dropped = total.saturating_sub(kept.len());
+        return (kept, total, dropped);
+    }
+    let mut set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+    let total = set.len();
+    if total > cap {
+        // Legacy deterministic alphabetical truncation when `LARP_PIPE_HITCH_FIX=0`.
+        let mut sorted: Vec<String> = set.into_iter().collect();
+        sorted.sort_unstable();
+        sorted.truncate(cap);
+        set = sorted.into_iter().collect();
+    }
+    let dropped = total.saturating_sub(set.len());
+    (set, total, dropped)
+}
+
 /// Keys loaded from `used-pipelines.txt` once at startup (capped at `LARP_KEEP_USED_PSOS`).
 fn used_at_start() -> &'static HashSet<String> {
     static USED: OnceLock<HashSet<String>> = OnceLock::new();
@@ -711,20 +748,18 @@ fn used_at_start() -> &'static HashSet<String> {
         if cap == 0 {
             return HashSet::new();
         }
-        let mut set = super::created::used();
-        let raw_len = set.len();
-        if raw_len > cap {
-            // Deterministic truncation instead of random HashSet iteration order.
-            let mut sorted: Vec<String> = set.into_iter().collect();
-            sorted.sort_unstable();
-            sorted.truncate(cap);
-            set = sorted.into_iter().collect();
-        }
+        let recency = pipe_hitch_fix_enabled();
+        let listed = super::blobs::dir()
+            .and_then(|dir| std::fs::read_to_string(dir.join("used-pipelines.txt")).ok())
+            .unwrap_or_default();
+        let (set, raw_len, dropped) = cap_used_keys(&listed, cap, recency);
         if !set.is_empty() {
             tracing::info!(
                 used_keys = set.len(),
                 total_on_disk = raw_len,
                 cap,
+                used_keys_dropped = dropped,
+                used_keys_mode = if recency { "recency_tail" } else { "alpha_legacy" },
                 "pipelines: loaded drawn graphics keys for warm residency (LARP_KEEP_USED_PSOS)"
             );
         }
@@ -1301,6 +1336,23 @@ impl Pending {
             && self.graphics_state().is_some_and(GraphicsState::is_depth_tested_geometry)
     }
 
+    /// Depth-tested graphics PSO with `DepthWriteMask == ZERO` (transparent VFX,
+    /// explosions, smoke, fire, decals) that still uses a real depth buffer and
+    /// is therefore distinct from fullscreen no-depth lighting/post-process passes.
+    fn is_depth_tested_no_write(&self) -> bool {
+        if self.lasting() {
+            return false;
+        }
+        let Some(g) = self.graphics_state() else {
+            return false;
+        };
+        if g.is_depth_tested_geometry() {
+            return false;
+        }
+        let (raster, _) = g.host_raster(false);
+        g.with_described_raster(raster, false, false, is_depth_tested_from_desc)
+    }
+
     /// Its shaders with the title's names for them, from their containers
     /// (diagnostics).
     #[cfg(feature = "diagnostics")]
@@ -1765,33 +1817,72 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     }
                 }
             }
-        } else if !cull
-            && p.is_async_geometry()
-            && !wait_all_graphics()
-            && crate::hitch::world_frames_drawn() >= 180
-            && let Some(budget) = unseen_gfx_wait_budget()
-            && (p.first_asked.get_or_init(Instant::now).elapsed() < Duration::from_millis(15_000)
-                || p.queue_state.load(Ordering::Relaxed) == MAKING)
-        {
-            start(p, REQUESTED);
-            // Warm gameplay past world entry: if a cached PSO blob already exists
-            // on disk, spend at most a brief micro-wait (<= 2 ms) so fast blob
-            // loads draw on the very first frame with zero pop-in; slow/uncached
-            // compiles return asynchronously without stalling the recording thread.
-            if has_blob(p) {
-                wait_budgeted(p, frame, budget.min(Duration::from_millis(2)));
-            }
-        } else if waits_for_all() || cull {
-            // Claim-before-start (Stage 2.1, Wall 20): claim `p` directly on this
-            // foreground P-core thread BEFORE waking background LOWEST/E-core
-            // workers via `start(p, REQUESTED)`, eliminating priority-inversion
-            // `PipelineWait` stalls where a background worker races to steal `p`.
-            wait_for(p, frame);
         } else {
-            start(p, REQUESTED);
-            wait(p, frame);
-            if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                wait_lasting(p, frame);
+            let world_frames = crate::hitch::world_frames_drawn();
+            let unseen_budget = if !cull && !p.lasting() && !wait_all_graphics() && world_frames >= 180 {
+                unseen_gfx_wait_budget()
+            } else {
+                None
+            };
+            let is_async = unseen_budget.is_some() && p.is_async_geometry();
+            let hitch_fix = pipe_hitch_fix_enabled();
+            let is_nowrite = unseen_budget.is_some() && !is_async && hitch_fix && p.is_depth_tested_no_write();
+            let within_window = (is_async || is_nowrite)
+                && (p.first_asked.get_or_init(Instant::now).elapsed() < Duration::from_millis(15_000)
+                    || p.queue_state.load(Ordering::Relaxed) == MAKING);
+            match classify_warm_unseen_gfx(
+                cull,
+                p.lasting(),
+                wait_all_graphics(),
+                world_frames,
+                unseen_budget.is_some(),
+                is_async,
+                is_nowrite,
+                hitch_fix,
+                within_window,
+            ) {
+                WarmUnseenAction::AsyncGeometry => {
+                    let budget = unseen_budget.unwrap();
+                    start(p, REQUESTED);
+                    // Warm gameplay past world entry: if a cached PSO blob already exists
+                    // on disk, spend at most a brief micro-wait (<= 2 ms) so fast blob
+                    // loads draw on the very first frame with zero pop-in; slow/uncached
+                    // compiles return asynchronously without stalling the recording thread.
+                    if has_blob(p) {
+                        wait_budgeted(p, frame, budget.min(Duration::from_millis(2)));
+                    }
+                }
+                WarmUnseenAction::BoundedDepthNoWrite => {
+                    let budget = unseen_budget.unwrap();
+                    let blob = has_blob(p);
+                    start_urgent(p);
+                    wait_budgeted(p, frame, budget);
+                    let n = UNSEEN_NOWRITE_BOUNDED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 4 || n.is_power_of_two() {
+                        tracing::info!(
+                            key = %p.key(),
+                            frame,
+                            has_blob = blob,
+                            budget_ms = budget.as_millis() as u64,
+                            unseen_nowrite_bounded = n,
+                            "pipeline: warm-gameplay depth-tested no-write PSO used bounded wait (LARP_PIPE_HITCH_FIX)"
+                        );
+                    }
+                }
+                WarmUnseenAction::SyncWait if waits_for_all() || cull => {
+                    // Claim-before-start (Stage 2.1, Wall 20): claim `p` directly on this
+                    // foreground P-core thread BEFORE waking background LOWEST/E-core
+                    // workers via `start(p, REQUESTED)`, eliminating priority-inversion
+                    // `PipelineWait` stalls where a background worker races to steal `p`.
+                    wait_for(p, frame);
+                }
+                WarmUnseenAction::SyncWait => {
+                    start(p, REQUESTED);
+                    wait(p, frame);
+                    if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                        wait_lasting(p, frame);
+                    }
+                }
             }
         }
     }
@@ -2154,6 +2245,97 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
+/// Warm-gameplay unseen depth-tested `DepthWriteMask == ZERO` PSOs diverted to
+/// bounded `start_urgent` + `wait_budgeted` (`LARP_PIPE_HITCH_FIX`).
+static UNSEEN_NOWRITE_BOUNDED: AtomicU64 = AtomicU64::new(0);
+
+fn parse_pipe_hitch_fix(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Burn-in kill-switch for Cycle 3 pipeline hitch fixes (`LARP_PIPE_HITCH_FIX`,
+/// default ON; `0`/`off`/`false`/`no` disables `bgidle` wait-deferral,
+/// `used-pipelines.txt` recency-tail truncation, and bounded warm-gameplay
+/// waits for depth-tested `DepthWriteMask == ZERO` VFX/explosion/decal PSOs).
+pub(crate) fn pipe_hitch_fix_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_pipe_hitch_fix(std::env::var("LARP_PIPE_HITCH_FIX").ok().as_deref());
+        tracing::info!(
+            on,
+            "pipelines: hitch fixes (bgidle wait-deferral, used-pipelines recency tail, bounded depth-no-write wait; LARP_PIPE_HITCH_FIX=0 disables)"
+        );
+        on
+    })
+}
+
+/// Extracts `DepthEnable != 0 && depth_format != DXGI_FORMAT_UNKNOWN` from a
+/// formatted `GraphicsState` description (`host::GraphicsState::with_described_raster`).
+/// Keeps fullscreen no-depth lighting/post-process/UI passes strictly synchronous.
+fn is_depth_tested_from_desc(desc: &str) -> bool {
+    let Some((_, ds_section)) = desc.split_once("D3D12_DEPTH_STENCIL_DESC") else {
+        return false;
+    };
+    let Some((_, rest)) = ds_section.split_once("DepthEnable:") else {
+        return false;
+    };
+    let val = rest.trim_start();
+    let depth_enabled = if let Some(after) = val.strip_prefix("BOOL(") {
+        after
+            .split(')')
+            .next()
+            .and_then(|n| n.trim().parse::<i32>().ok())
+            .is_some_and(|n| n != 0)
+    } else {
+        val.starts_with("true") || val.starts_with("TRUE")
+    };
+    if !depth_enabled {
+        return false;
+    }
+    let Some(before_samples) = desc.split("DXGI_SAMPLE_DESC").next() else {
+        return false;
+    };
+    before_samples
+        .split_whitespace()
+        .last()
+        .and_then(|tok| tok.parse::<i32>().ok())
+        .is_some_and(|fmt| fmt != 0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmUnseenAction {
+    SyncWait,
+    AsyncGeometry,
+    BoundedDepthNoWrite,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_warm_unseen_gfx(
+    cull: bool,
+    lasting: bool,
+    wait_all_graphics: bool,
+    world_frames: u64,
+    has_budget: bool,
+    is_async_geometry: bool,
+    is_depth_tested_no_write: bool,
+    hitch_fix_on: bool,
+    within_window: bool,
+) -> WarmUnseenAction {
+    if cull || lasting || wait_all_graphics || world_frames < 180 || !has_budget || !within_window {
+        return WarmUnseenAction::SyncWait;
+    }
+    if is_async_geometry {
+        return WarmUnseenAction::AsyncGeometry;
+    }
+    if hitch_fix_on && is_depth_tested_no_write {
+        return WarmUnseenAction::BoundedDepthNoWrite;
+    }
+    WarmUnseenAction::SyncWait
+}
+
 /// Bounded per-frame wait budget (`LARP_UNSEEN_GFX_WAIT_MS`, default `4` ms;
 /// `0`/`off` disables) for brand-new unseen non-lasting graphics pipelines
 /// during warm gameplay after world entry (`world_frames_drawn() >= 180`).
@@ -2330,6 +2512,33 @@ fn feeds_always() -> bool {
 
 /// Title threads waiting in [`wait_for`] now.
 static IN_WAIT: AtomicU64 = AtomicU64::new(0);
+/// Foreground threads currently inside [`until_made`] (`wait` / `wait_lasting` / `wait_budgeted`).
+static FOREGROUND_BOOST_ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+/// Returns true while any foreground thread is blocked in [`wait_for`] or
+/// [`until_made`] waiting on a PSO compile/load (so `bgidle` never re-lowers
+/// `D3D Background Thread`s back to idle mid-stall).
+#[inline]
+pub(crate) fn is_wait_active() -> bool {
+    IN_WAIT.load(Ordering::Acquire) > 0 || FOREGROUND_BOOST_ACTIVE.load(Ordering::Acquire) > 0
+}
+
+struct ForegroundBoostGuard;
+
+impl ForegroundBoostGuard {
+    #[inline]
+    fn enter() -> Self {
+        FOREGROUND_BOOST_ACTIVE.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ForegroundBoostGuard {
+    #[inline]
+    fn drop(&mut self) {
+        FOREGROUND_BOOST_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// A stretch of time in which title threads waited for pipelines
 /// ([`wait_for`]), from the first wait to the last one's end with less
@@ -2376,7 +2585,7 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
-    if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
+    if IN_WAIT.fetch_add(1, Ordering::AcqRel) == 0 {
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
         match episode.as_mut() {
             Some(e) => e.ended = None,
@@ -2535,6 +2744,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             "bake"
         } else if p.graphics_state().is_some_and(GraphicsState::is_depth_tested_geometry) {
             "graphics_depth"
+        } else if p.is_depth_tested_no_write() {
+            "graphics_depth_nowrite"
         } else {
             "graphics_no_depth"
         };
@@ -2553,11 +2764,11 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     if let Some(e) = episode.as_mut() {
         e.waits += 1;
         e.longest = e.longest.max(waited);
-        if IN_WAIT.fetch_sub(1, Ordering::Relaxed) == 1 {
+        if IN_WAIT.fetch_sub(1, Ordering::AcqRel) == 1 {
             e.ended = Some(Instant::now());
         }
     } else {
-        IN_WAIT.fetch_sub(1, Ordering::Relaxed);
+        IN_WAIT.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -2965,6 +3176,7 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
+    let _fg_boost = ForegroundBoostGuard::enter();
     let _driver_boost = super::drivercomp::boost_guard();
     let tid = p.maker_tid.load(Ordering::Acquire);
     if tid != 0 {
@@ -9481,5 +9693,161 @@ mod tests {
         let _ = tr_fail_p.made.set(None);
         assert_eq!(tr_fail_p.is_left_out(), None);
         assert_eq!(missing(&tr_fail_p).as_deref(), Some(expected_fail.as_str()));
+    }
+
+    #[test]
+    fn cap_used_keys_preserves_recency_tail_and_handles_edge_cases() {
+        let listed = "\u{feff}ffff\r\n\r\n0001\r\n0002\r\naaaa\r\nbbbb\r\n";
+        // Recency mode keeps the most-recently-appended unique keys (tail order).
+        let (kept, total, dropped) = cap_used_keys(listed, 2, true);
+        assert_eq!(total, 5);
+        assert_eq!(dropped, 3);
+        assert_eq!(kept, HashSet::from(["aaaa".to_owned(), "bbbb".to_owned()]));
+
+        // Duplicate re-appended at tail counts as most recent and is deduplicated.
+        let duped = "0001\n0002\n0003\n0001\n";
+        let (kept, total, dropped) = cap_used_keys(duped, 2, true);
+        assert_eq!(total, 3);
+        assert_eq!(dropped, 1);
+        assert_eq!(kept, HashSet::from(["0001".to_owned(), "0003".to_owned()]));
+
+        // Legacy mode (LARP_PIPE_HITCH_FIX=0) keeps alphabetical prefix.
+        let (legacy, total, dropped) = cap_used_keys(listed, 2, false);
+        assert_eq!(total, 5);
+        assert_eq!(dropped, 3);
+        assert_eq!(legacy, HashSet::from(["0001".to_owned(), "0002".to_owned()]));
+
+        // Cap 0 returns empty set; cap >= total keeps everything.
+        assert_eq!(cap_used_keys(listed, 0, true), (HashSet::new(), 5, 5));
+        let (all, total, dropped) = cap_used_keys(listed, 10, true);
+        assert_eq!(all.len(), 5);
+        assert_eq!((total, dropped), (5, 0));
+    }
+
+    #[test]
+    fn pipe_hitch_fix_kill_switch_and_wait_active_guard() {
+        assert!(parse_pipe_hitch_fix(None));
+        assert!(parse_pipe_hitch_fix(Some("1")));
+        assert!(parse_pipe_hitch_fix(Some("")));
+        assert!(parse_pipe_hitch_fix(Some("true")));
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(!parse_pipe_hitch_fix(Some(off)), "{off:?}");
+        }
+
+        let before = is_wait_active();
+        assert!(!before || IN_WAIT.load(Ordering::Acquire) > 0 || FOREGROUND_BOOST_ACTIVE.load(Ordering::Acquire) > 0);
+        let guard = ForegroundBoostGuard::enter();
+        assert!(is_wait_active());
+        drop(guard);
+        let prev = IN_WAIT.fetch_add(1, Ordering::AcqRel);
+        assert!(is_wait_active());
+        assert_eq!(IN_WAIT.fetch_sub(1, Ordering::AcqRel), prev + 1);
+    }
+
+    #[test]
+    fn warm_unseen_classification_and_depth_no_write_detection() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_WRITE_MASK, D3D12_DEPTH_WRITE_MASK_ALL,
+            D3D12_DEPTH_WRITE_MASK_ZERO,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_UNKNOWN,
+        };
+
+        let make_state =
+            |depth_enable: bool, write_mask: D3D12_DEPTH_WRITE_MASK, fmt: DXGI_FORMAT| -> GraphicsState {
+                let mut g = GraphicsState::default();
+                let ds = D3D12_DEPTH_STENCIL_DESC {
+                    DepthEnable: depth_enable.into(),
+                    DepthWriteMask: write_mask,
+                    ..Default::default()
+                };
+                let mut sub11 = [0u8; 4 + std::mem::size_of::<D3D12_DEPTH_STENCIL_DESC>()];
+                sub11[..4].copy_from_slice(&11u32.to_le_bytes());
+                // SAFETY: writing initialized plain-data desc into aligned byte buffer read with `read_unaligned`.
+                unsafe {
+                    std::ptr::write_unaligned(sub11.as_mut_ptr().add(4).cast(), ds);
+                    g.read(11, sub11.as_ptr());
+                }
+                let mut sub16 = [0u8; 8];
+                sub16[..4].copy_from_slice(&16u32.to_le_bytes());
+                sub16[4..8].copy_from_slice(&(fmt.0 as u32).to_le_bytes());
+                // SAFETY: DSV format subobject (kind 16) is 4-byte tag + 4-byte DXGI_FORMAT.
+                unsafe {
+                    g.read(16, sub16.as_ptr());
+                }
+                g
+            };
+
+        let vs = test_shader("vertex", "1111222233334444");
+        let ps = test_shader("pixel", "5555666677778888");
+        let opaque = Pending::new(
+            vec![vs.clone(), ps.clone()],
+            Some(make_state(true, D3D12_DEPTH_WRITE_MASK_ALL, DXGI_FORMAT_D32_FLOAT).intern()),
+        );
+        let nowrite = Pending::new(
+            vec![vs.clone(), ps.clone()],
+            Some(make_state(true, D3D12_DEPTH_WRITE_MASK_ZERO, DXGI_FORMAT_D32_FLOAT).intern()),
+        );
+        let fullscreen = Pending::new(
+            vec![vs.clone(), ps.clone()],
+            Some(make_state(false, D3D12_DEPTH_WRITE_MASK_ZERO, DXGI_FORMAT_D32_FLOAT).intern()),
+        );
+        let no_dsv = Pending::new(
+            vec![vs, ps],
+            Some(make_state(true, D3D12_DEPTH_WRITE_MASK_ZERO, DXGI_FORMAT_UNKNOWN).intern()),
+        );
+
+        assert!(opaque.is_async_geometry());
+        assert!(!opaque.is_depth_tested_no_write());
+        assert!(!nowrite.is_async_geometry());
+        assert!(nowrite.is_depth_tested_no_write());
+        assert!(!fullscreen.is_async_geometry());
+        assert!(!fullscreen.is_depth_tested_no_write());
+        assert!(!no_dsv.is_async_geometry());
+        assert!(!no_dsv.is_depth_tested_no_write());
+
+        // `cull`, `lasting`, `wait_all_graphics`, early world, no budget, expired window,
+        // and fullscreen/no-dsv PSOs must stay strictly synchronous.
+        assert_eq!(
+            classify_warm_unseen_gfx(true, false, false, 500, true, true, true, true, true),
+            WarmUnseenAction::SyncWait
+        );
+        assert_eq!(
+            classify_warm_unseen_gfx(false, true, false, 500, true, true, true, true, true),
+            WarmUnseenAction::SyncWait
+        );
+        assert_eq!(
+            classify_warm_unseen_gfx(false, false, true, 500, true, true, true, true, true),
+            WarmUnseenAction::SyncWait
+        );
+        assert_eq!(
+            classify_warm_unseen_gfx(false, false, false, 179, true, true, true, true, true),
+            WarmUnseenAction::SyncWait
+        );
+        assert_eq!(
+            classify_warm_unseen_gfx(false, false, false, 500, false, true, true, true, true),
+            WarmUnseenAction::SyncWait
+        );
+        assert_eq!(
+            classify_warm_unseen_gfx(false, false, false, 500, true, false, true, true, false),
+            WarmUnseenAction::SyncWait
+        );
+        assert_eq!(
+            classify_warm_unseen_gfx(false, false, false, 500, true, false, false, true, true),
+            WarmUnseenAction::SyncWait
+        );
+        assert_eq!(
+            classify_warm_unseen_gfx(false, false, false, 500, true, false, true, false, true),
+            WarmUnseenAction::SyncWait
+        );
+        assert_eq!(
+            classify_warm_unseen_gfx(false, false, false, 500, true, true, false, true, true),
+            WarmUnseenAction::AsyncGeometry
+        );
+        assert_eq!(
+            classify_warm_unseen_gfx(false, false, false, 500, true, false, true, true, true),
+            WarmUnseenAction::BoundedDepthNoWrite
+        );
     }
 }
