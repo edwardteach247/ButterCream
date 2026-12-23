@@ -417,6 +417,10 @@ static LARGE_SCRATCH_ALLOCS: AtomicU64 = AtomicU64::new(0);
 static UNINIT_ALIGNED_ALLOCS: AtomicU64 = AtomicU64::new(0);
 static UNINIT_ALIGNED_BYTES: AtomicU64 = AtomicU64::new(0);
 static ZLIB_RS_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static SOLO_PRECHECK_SPLITS: AtomicU64 = AtomicU64::new(0);
+static ZLIB_CACHE_LARGE_HITS: AtomicU64 = AtomicU64::new(0);
+static ZLIB_CACHE_LARGE_INSERTS: AtomicU64 = AtomicU64::new(0);
+static ZLIB_CACHE_LARGE_REPEAT_SEEN: AtomicU64 = AtomicU64::new(0);
 static STAGE0_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
 /// `LARP_DSTORAGE_UNINIT_SCRATCH` (default ON; `=0|off|false|no` burn-in kill-switch):
@@ -559,11 +563,19 @@ fn maybe_log_stage0_stats() {
     let unified_batches = BCPACK_PARALLEL_BATCHES.load(Ordering::Relaxed);
     let uninit_allocs = UNINIT_ALIGNED_ALLOCS.load(Ordering::Relaxed);
     let zlib_rs_fallbacks = ZLIB_RS_FALLBACKS.load(Ordering::Relaxed);
+    let solo_precheck_splits = SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed);
+    let zlib_cache_large_hits = ZLIB_CACHE_LARGE_HITS.load(Ordering::Relaxed);
+    let zlib_cache_large_inserts = ZLIB_CACHE_LARGE_INSERTS.load(Ordering::Relaxed);
+    let zlib_cache_large_repeat_seen = ZLIB_CACHE_LARGE_REPEAT_SEEN.load(Ordering::Relaxed);
     if large_reqs == 0
         && pool_batches == 0
         && unified_batches == 0
         && uninit_allocs == 0
         && zlib_rs_fallbacks == 0
+        && solo_precheck_splits == 0
+        && zlib_cache_large_hits == 0
+        && zlib_cache_large_inserts == 0
+        && zlib_cache_large_repeat_seen == 0
     {
         return;
     }
@@ -577,6 +589,10 @@ fn maybe_log_stage0_stats() {
         large_zlib_read_ms_total = LARGE_ZLIB_READ_US_TOTAL.load(Ordering::Relaxed) / 1000,
         large_zlib_decode_ms_total = LARGE_ZLIB_DECODE_US_TOTAL.load(Ordering::Relaxed) / 1000,
         large_zlib_max_ms = LARGE_ZLIB_MAX_US.load(Ordering::Relaxed) / 1000,
+        solo_precheck_splits,
+        zlib_cache_large_hits,
+        zlib_cache_large_inserts,
+        zlib_cache_large_repeat_seen,
         large_scratch_hits = LARGE_SCRATCH_HITS.load(Ordering::Relaxed),
         large_scratch_allocs = LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed),
         uninit_aligned_allocs = uninit_allocs,
@@ -3227,7 +3243,7 @@ fn execute_batch_slot(
                         && let Some(fid) = file_id(&job.request)
                     {
                         let key = ZlibKey::File(store::Key::of(fid, &job.request));
-                        if matches!(zlib_ram_cache().lookup_or_admit(&key), ZlibLookup::Admit) {
+                        if matches!(zlib_ram_cache().lookup_or_admit(&key, body.len()), ZlibLookup::Admit) {
                             zlib_ram_cache().insert(key, Arc::from(&*body));
                         }
                     }
@@ -3260,7 +3276,7 @@ fn execute_batch_slot(
                 };
                 let admit = zlib_key
                     .as_ref()
-                    .is_some_and(|k| matches!(zlib_ram_cache().lookup_or_admit(k), ZlibLookup::Admit));
+                    .is_some_and(|k| matches!(zlib_ram_cache().lookup_or_admit(k, n), ZlibLookup::Admit));
                 let mut promoted: Option<Arc<[u8]>> = None;
                 let res = hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
                     stats::timed(Phase::Write, || {
@@ -4286,6 +4302,10 @@ impl Lanes {
     /// split-lane `fast_only` isolation and bounded `MAX_HOL_BYPASS` when the
     /// winning read temporarily exceeds remaining staging space.
     fn start(&mut self, fast_only: bool) -> Option<Job> {
+        self.start_inner(fast_only, false)
+    }
+
+    fn start_inner(&mut self, fast_only: bool, stop_before_large_zlib: bool) -> Option<Job> {
         if let Some(blocked) = self.blocked {
             let still_front = self
                 .lanes
@@ -4300,6 +4320,10 @@ impl Lanes {
         let staging = self.staging;
         let bulk_limit = staging.saturating_sub(EXPRESS_STAGING_RESERVE).max(staging / 2);
         let mut saw_blocked = false;
+        let mut clear_blocked_for_fit = false;
+        let mut inc_bypass = false;
+        let mut barrier_override = None;
+        let mut reset_barrier_overrides = false;
         let (id, pos, arrival_floor) = if let Some((id, pos)) = self.pick_express(fast_only, &mut saw_blocked) {
             (id, pos, None)
         } else if fast_only {
@@ -4353,7 +4377,7 @@ impl Lanes {
 
             let (ordinary_id, winner_overridden) = if winner_fits {
                 if self.blocked.is_some_and(|b| b.seq == winner_seq) {
-                    self.blocked = None;
+                    clear_blocked_for_fit = true;
                 }
                 (winner_id, false)
             } else {
@@ -4388,9 +4412,7 @@ impl Lanes {
                     larp_gpu::hitch::record_dstorage_refusal();
                     return None;
                 };
-                if let Some(blocked) = &mut self.blocked {
-                    blocked.bypasses += 1;
-                }
+                inc_bypass = true;
                 (bypass_id, true)
             };
             let mut id = ordinary_id;
@@ -4406,15 +4428,36 @@ impl Lanes {
                     {
                         id = candidate;
                         arrival_floor = Some(ordinary_clock);
-                        self.barrier_overrides += 1;
-                        notice::barrier_override(candidate);
+                        barrier_override = Some(candidate);
                     } else {
-                        self.barrier_overrides = 0;
+                        reset_barrier_overrides = true;
                     }
                 }
             }
             (id, 0, arrival_floor)
         };
+        if stop_before_large_zlib
+            && self
+                .lanes
+                .get(&id)
+                .and_then(|l| l.reads.get(pos))
+                .is_some_and(|(_, req, _, _)| is_large_solo_zlib(req))
+        {
+            SOLO_PRECHECK_SPLITS.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if clear_blocked_for_fit {
+            self.blocked = None;
+        }
+        if inc_bypass && let Some(blocked) = &mut self.blocked {
+            blocked.bypasses += 1;
+        }
+        if let Some(candidate) = barrier_override {
+            self.barrier_overrides += 1;
+            notice::barrier_override(candidate);
+        } else if reset_barrier_overrides {
+            self.barrier_overrides = 0;
+        }
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, queued, into) = if pos == 0 {
@@ -4467,9 +4510,14 @@ impl Lanes {
         let mut bcpack_dst = 0u64;
         let mut zlib_dst = 0u64;
         for _ in 0..max_batch.max(1) {
-            let Some(job) = self.start(fast_only) else {
+            // Under `par_large`, split BEFORE popping a solo-eligible large ZLIB job
+            // when `out` is non-empty so it starts the next batch with `batch.len() == 1`
+            // and qualifies for the zero-copy unbuffered `AlignedBuf` direct path.
+            let stop_before_large_zlib = par_large && !out.is_empty();
+            let Some(job) = self.start_inner(fast_only, stop_before_large_zlib) else {
                 break;
             };
+            let solo_zlib = par_large && is_large_solo_zlib(&job.request);
             let src_sz = u64::from(job.request.source_size);
             let opts = job.request.options;
             if (opts & BCPACK) != 0 {
@@ -4483,7 +4531,11 @@ impl Lanes {
             // take milliseconds of CPU decode; cap cumulative decoded output bytes
             // per worker batch so peer bulk workers grab subsequent large chunks
             // immediately and trailing small reads are never trapped behind one inflate.
-            if bcpack_dst >= max_bcpack_dst || zlib_dst >= max_zlib_dst || bytes >= max_src {
+            if solo_zlib
+                || bcpack_dst >= max_bcpack_dst
+                || zlib_dst >= max_zlib_dst
+                || bytes >= max_src
+            {
                 break;
             }
         }
@@ -5313,7 +5365,7 @@ fn execute_with_preread(
     };
     let mut zlib_admit = false;
     if let Some(key) = zlib_only_key {
-        match zlib_ram_cache().lookup_or_admit(&key) {
+        match zlib_ram_cache().lookup_or_admit(&key, size) {
             ZlibLookup::Hit(cached) => {
                 let n = cached.len().min(size);
                 hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
@@ -5614,6 +5666,13 @@ fn bcpack_fast_asked(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+#[inline]
+fn is_large_solo_zlib(req: &Request) -> bool {
+    (req.options & (ZLIB | BCPACK) == ZLIB)
+        && (req.source_size as usize) >= LARGE_ZLIB_DIRECT_MIN_SRC
+        && (req.destination_size as usize) >= LARGE_ZLIB_DST_BYTES
+}
+
 fn start_batch_limits(par_large: bool, unified_installed: bool) -> (u64, u64, u64) {
     if !par_large {
         return (WORK_BATCH_MAX_SRC_BYTES, WORK_BATCH_MAX_BCPACK_DST_BYTES, u64::MAX);
@@ -5690,7 +5749,43 @@ fn below_normal() {
 /// `MEMORY_SOURCE` support.
 const ZLIB_CACHE_SHARDS: usize = 16;
 const ZLIB_CACHE_MAX_ENTRY: usize = 4 << 20;
+const ZLIB_CACHE_MAX_ENTRY_LARGE: usize = 32 << 20;
 const ZLIB_CACHE_MAX_ENTRIES_PER_SHARD: usize = 4096;
+
+/// `LARP_DSTORAGE_LARGE_ZLIB_CACHE` (default ON; `=0|off|false|no` burn-in kill-switch):
+/// allows `ZlibRamCache` entries up to `32 MiB` (still clamped to `shard_budget` and
+/// gated by 2-hit admission) on calm `>= 24 GiB` hosts.
+fn large_zlib_cache_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = default_on_flag(
+            std::env::var("LARP_DSTORAGE_LARGE_ZLIB_CACHE").ok().as_deref(),
+        );
+        tracing::info!(
+            on,
+            max_entry_mib = zlib_cache_max_entry_for_host(
+                total_ram_gib(),
+                current_pressure_low(),
+                on,
+            ) >> 20,
+            "dstorage: RAM-scaled large zlib cache entries on >=24 GiB calm hosts (LARP_DSTORAGE_LARGE_ZLIB_CACHE=0: 4 MiB cap)"
+        );
+        on
+    })
+}
+
+#[inline]
+fn zlib_cache_max_entry_for_host(
+    ram_gib: Option<u64>,
+    under_pressure: bool,
+    enabled: bool,
+) -> usize {
+    if enabled && matches!(ram_gib, Some(24..)) && !under_pressure {
+        ZLIB_CACHE_MAX_ENTRY_LARGE
+    } else {
+        ZLIB_CACHE_MAX_ENTRY
+    }
+}
 const ZLIB_ADMIT_SETS: usize = 128;
 const ZLIB_ADMIT_WAYS: usize = 4;
 const UNCACHED_RETRY_SECTOR: usize = 4096;
@@ -5987,16 +6082,25 @@ struct ZlibShard {
 
 struct ZlibRamCache {
     shard_budget: usize,
+    ram_gib: Option<u64>,
+    large_entry_enabled: bool,
     cached_bytes: AtomicUsize,
     release_pending: AtomicBool,
     shards: [Mutex<ZlibShard>; ZLIB_CACHE_SHARDS],
 }
 
 impl ZlibRamCache {
+    #[cfg(test)]
     fn new(total_bytes: usize) -> Self {
+        Self::new_for_host(total_bytes, None, false)
+    }
+
+    fn new_for_host(total_bytes: usize, ram_gib: Option<u64>, large_entry_enabled: bool) -> Self {
         let shard_budget = total_bytes / ZLIB_CACHE_SHARDS;
         Self {
             shard_budget,
+            ram_gib,
+            large_entry_enabled,
             cached_bytes: AtomicUsize::new(0),
             release_pending: AtomicBool::new(false),
             shards: std::array::from_fn(|_| {
@@ -6013,10 +6117,11 @@ impl ZlibRamCache {
 
     #[inline]
     fn accepts_at(&self, len: usize, low_ram: bool) -> bool {
+        let max_entry = zlib_cache_max_entry_for_host(self.ram_gib, low_ram, self.large_entry_enabled);
         !low_ram
             && self.shard_budget > 0
             && len > 0
-            && len <= ZLIB_CACHE_MAX_ENTRY
+            && len <= max_entry
             && len <= self.shard_budget
     }
 
@@ -6049,7 +6154,7 @@ impl ZlibRamCache {
             .contains_key(key)
     }
 
-    fn lookup_or_admit_at(&self, key: &ZlibKey, low_ram: bool) -> ZlibLookup {
+    fn lookup_or_admit_at(&self, key: &ZlibKey, entry_len: usize, low_ram: bool) -> ZlibLookup {
         if self.shard_budget == 0 || low_ram {
             return ZlibLookup::Skip;
         }
@@ -6058,6 +6163,9 @@ impl ZlibRamCache {
             .unwrap_or_else(|e| e.into_inner());
         if let Some((hit, referenced)) = shard.map.get_mut(key) {
             *referenced = true;
+            if hit.len() > ZLIB_CACHE_MAX_ENTRY {
+                ZLIB_CACHE_LARGE_HITS.fetch_add(1, Ordering::Relaxed);
+            }
             return ZlibLookup::Hit(hit.clone());
         }
         let tag = Self::key_tag(key);
@@ -6065,6 +6173,9 @@ impl ZlibRamCache {
         let pos = (shard.seen_pos[set] as usize) & (ZLIB_ADMIT_WAYS - 1);
         let ways = &mut shard.seen[set];
         if ways[0] == tag || ways[1] == tag || ways[2] == tag || ways[3] == tag {
+            if entry_len > ZLIB_CACHE_MAX_ENTRY {
+                ZLIB_CACHE_LARGE_REPEAT_SEEN.fetch_add(1, Ordering::Relaxed);
+            }
             return ZlibLookup::Admit;
         }
         ways[pos] = tag;
@@ -6072,8 +6183,8 @@ impl ZlibRamCache {
         ZlibLookup::Skip
     }
 
-    fn lookup_or_admit(&self, key: &ZlibKey) -> ZlibLookup {
-        self.lookup_or_admit_at(key, zlib_under_pressure())
+    fn lookup_or_admit(&self, key: &ZlibKey, entry_len: usize) -> ZlibLookup {
+        self.lookup_or_admit_at(key, entry_len, zlib_under_pressure())
     }
 
     fn insert_at(&self, key: ZlibKey, bytes: Arc<[u8]>, low_ram: bool) {
@@ -6113,6 +6224,9 @@ impl ZlibRamCache {
             self.cached_bytes.fetch_add(len, Ordering::Relaxed);
             shard.map.insert(key, (bytes, false));
             shard.order.push_back(key);
+            if len > ZLIB_CACHE_MAX_ENTRY {
+                ZLIB_CACHE_LARGE_INSERTS.fetch_add(1, Ordering::Relaxed);
+            }
         }
         drop(evicted);
     }
@@ -6230,6 +6344,7 @@ fn zlib_ram_cache() -> &'static ZlibRamCache {
         let ram = total_ram_gib();
         let headroom = current_commit_headroom_gib();
         let scale_on = commit_scale_enabled();
+        let large_on = large_zlib_cache_enabled();
         reuse::update_budget_for_host(ram, headroom, scale_on);
         update_large_unbuf_cap(ram, headroom, scale_on);
         let mb = std::env::var("LARP_INFLATE_CACHE_MB")
@@ -6243,9 +6358,11 @@ fn zlib_ram_cache() -> &'static ZlibRamCache {
             ram_gib = ?ram,
             headroom_gib = ?headroom,
             commit_scale = scale_on,
-            "dstorage: in-memory second-chance CLOCK zlib chunk cache (LARP_INFLATE_CACHE_MB / LARP_DSTORAGE_ZLIB_CACHE_MB=0 disables; LARP_DSTORAGE_COMMIT_SCALE=0 disables scaling)"
+            large_entry = large_on,
+            max_entry_mib = zlib_cache_max_entry_for_host(ram, current_pressure_low(), large_on) >> 20,
+            "dstorage: in-memory second-chance CLOCK zlib chunk cache (LARP_INFLATE_CACHE_MB / LARP_DSTORAGE_ZLIB_CACHE_MB=0 disables; LARP_DSTORAGE_COMMIT_SCALE=0 disables scaling; LARP_DSTORAGE_LARGE_ZLIB_CACHE=0 caps entries at 4 MiB)"
         );
-        ZlibRamCache::new(mb << 20)
+        ZlibRamCache::new_for_host(mb << 20, ram, large_on)
     })
 }
 
@@ -7070,12 +7187,12 @@ mod queue_tests {
         let k1 = ZlibKey::File(store::Key::from_seed(1));
         let k2 = ZlibKey::File(store::Key::from_seed(2));
         // First sight is Skip (do not allocate/insert one-shot streaming chunks).
-        assert!(matches!(cache.lookup_or_admit(&k1), ZlibLookup::Skip));
-        assert!(matches!(cache.lookup_or_admit(&k2), ZlibLookup::Skip));
+        assert!(matches!(cache.lookup_or_admit(&k1, 1024), ZlibLookup::Skip));
+        assert!(matches!(cache.lookup_or_admit(&k2, 1024), ZlibLookup::Skip));
         // Second sight of k1 promotes to Admit; after insert, third sight Hits.
-        assert!(matches!(cache.lookup_or_admit(&k1), ZlibLookup::Admit));
+        assert!(matches!(cache.lookup_or_admit(&k1, 1024), ZlibLookup::Admit));
         cache.insert(k1, Arc::from([42u8; 1024].as_slice()));
-        match cache.lookup_or_admit(&k1) {
+        match cache.lookup_or_admit(&k1, 1024) {
             ZlibLookup::Hit(data) => assert_eq!(data.len(), 1024),
             _ => panic!("expected cache hit after 2-hit admission"),
         }
@@ -7090,16 +7207,69 @@ mod queue_tests {
         let cache = ZlibRamCache::new(64 << 20);
         let k1 = ZlibKey::File(store::Key::from_seed(7));
         assert!(!cache.accepts_at(1024, true));
-        assert!(matches!(cache.lookup_or_admit_at(&k1, true), ZlibLookup::Skip));
+        assert!(matches!(cache.lookup_or_admit_at(&k1, 1024, true), ZlibLookup::Skip));
         cache.insert_at(k1, Arc::from([9u8; 1024].as_slice()), true);
         assert_eq!(cache.cached_bytes.load(Ordering::Relaxed), 0);
 
         cache.insert_at(k1, Arc::from([9u8; 2048].as_slice()), false);
         assert_eq!(cache.cached_bytes.load(Ordering::Relaxed), 2048);
-        assert!(matches!(cache.lookup_or_admit_at(&k1, true), ZlibLookup::Skip));
+        assert!(matches!(cache.lookup_or_admit_at(&k1, 2048, true), ZlibLookup::Skip));
         assert_eq!(cache.try_clear_lockfree(), 2048);
         assert_eq!(cache.cached_bytes.load(Ordering::Relaxed), 0);
-        assert!(matches!(cache.lookup_or_admit_at(&k1, false), ZlibLookup::Skip));
+        assert!(matches!(cache.lookup_or_admit_at(&k1, 2048, false), ZlibLookup::Skip));
+    }
+
+    #[test]
+    fn zlib_cache_max_entry_scales_on_calm_24gib_plus_and_tracks_large_counters() {
+        assert_eq!(zlib_cache_max_entry_for_host(Some(32), false, true), 32 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(24), false, true), 32 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(23), false, true), 4 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(16), false, true), 4 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(15), false, true), 4 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(None, false, true), 4 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(32), true, true), 4 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(32), false, false), 4 << 20);
+
+        const CHUNK: usize = 0xcc_0000; // 12.75 MiB
+        let small_host = ZlibRamCache::new_for_host(192 << 20, Some(16), true);
+        assert!(!small_host.accepts_at(CHUNK, false));
+        let disabled = ZlibRamCache::new_for_host(512 << 20, Some(32), false);
+        assert!(!disabled.accepts_at(CHUNK, false));
+
+        // 512 MiB total -> 32 MiB/shard on calm 32 GiB host.
+        let cache = ZlibRamCache::new_for_host(512 << 20, Some(32), true);
+        assert!(cache.accepts_at(CHUNK, false));
+        assert!(!cache.accepts_at(CHUNK, true));
+        assert!(!cache.accepts_at((32 << 20) + 1, false));
+        // Still clamped to shard_budget (20 MiB/shard < 32 MiB max_entry).
+        let narrow = ZlibRamCache::new_for_host(320 << 20, Some(32), true);
+        assert!(narrow.accepts_at(20 << 20, false));
+        assert!(!narrow.accepts_at(21 << 20, false));
+
+        let k = ZlibKey::File(store::Key::from_seed(0xcc));
+        let before_repeat = ZLIB_CACHE_LARGE_REPEAT_SEEN.load(Ordering::Relaxed);
+        let before_inserts = ZLIB_CACHE_LARGE_INSERTS.load(Ordering::Relaxed);
+        let before_hits = ZLIB_CACHE_LARGE_HITS.load(Ordering::Relaxed);
+
+        assert!(matches!(cache.lookup_or_admit_at(&k, CHUNK, false), ZlibLookup::Skip));
+        assert!(matches!(cache.lookup_or_admit_at(&k, CHUNK, false), ZlibLookup::Admit));
+        assert!(ZLIB_CACHE_LARGE_REPEAT_SEEN.load(Ordering::Relaxed) >= before_repeat + 1);
+
+        let payload: Arc<[u8]> = Arc::from(vec![0x5au8; CHUNK]);
+        cache.insert_at(k, payload, false);
+        assert!(ZLIB_CACHE_LARGE_INSERTS.load(Ordering::Relaxed) >= before_inserts + 1);
+        assert_eq!(cache.cached_bytes.load(Ordering::Relaxed), CHUNK);
+
+        match cache.lookup_or_admit_at(&k, CHUNK, false) {
+            ZlibLookup::Hit(data) => assert_eq!(data.len(), CHUNK),
+            _ => panic!("expected large 12.75 MiB cache hit after 2-hit admission"),
+        }
+        assert!(ZLIB_CACHE_LARGE_HITS.load(Ordering::Relaxed) >= before_hits + 1);
+
+        // Under pressure, lookup/accepts stop and clear drops the large entry cleanly.
+        assert!(matches!(cache.lookup_or_admit_at(&k, CHUNK, true), ZlibLookup::Skip));
+        assert_eq!(cache.clear(), CHUNK as u64);
+        assert_eq!(cache.cached_bytes.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -8413,6 +8583,57 @@ mod queue_tests {
         assert_eq!(bu.len(), 4, "4x1 MiB BC7 batch together under UnifiedWorkPool 4 MiB cap");
         for job in bu {
             uni.finish(&job, Ok(()));
+        }
+    }
+
+    #[test]
+    fn start_batch_precheck_isolates_large_zlib_between_small_jobs_fifo() {
+        let mut lanes = test_lanes(128 << 20);
+        let lane = lanes.lanes.get_mut(&0).unwrap();
+        let reqs = [
+            // Non-Express (> EXPRESS_MAX_BYTES = 256 KiB) so FIFO order applies.
+            mem_req(0x100_0000, 512 << 10, 0x8000_0000, 256 << 10, MEMORY_SOURCE | ZLIB, 10),
+            mem_req(0x200_0000, 0xcc_0000, 0x8100_0000, 6 << 20, MEMORY_SOURCE | ZLIB, 20),
+            mem_req(0x400_0000, 512 << 10, 0x8800_0000, 256 << 10, MEMORY_SOURCE | ZLIB, 30),
+        ];
+        for r in reqs {
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
+        }
+        lanes.submit(0);
+
+        let before_splits = SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed);
+        let mut b1 = Vec::new();
+        lanes.start_batch_with_limits(false, WORK_BATCH_BULK, true, false, &mut b1);
+        assert_eq!(b1.len(), 1);
+        assert_eq!(b1[0].request.tag, 10);
+        assert!(SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed) >= before_splits + 1);
+
+        let mut b2 = Vec::new();
+        lanes.start_batch_with_limits(false, WORK_BATCH_BULK, true, false, &mut b2);
+        assert_eq!(b2.len(), 1, "12.75 MiB ZLIB must run solo for direct AlignedBuf path");
+        assert_eq!(b2[0].request.tag, 20);
+
+        let mut b3 = Vec::new();
+        lanes.start_batch_with_limits(false, WORK_BATCH_BULK, true, false, &mut b3);
+        assert_eq!(b3.len(), 1);
+        assert_eq!(b3[0].request.tag, 30);
+
+        for job in b1.into_iter().chain(b2).chain(b3) {
+            lanes.finish(&job, Ok(()));
+        }
+
+        // Legacy kill-switch (`par_large = false`) keeps all 3 in one batch.
+        let mut legacy = test_lanes(128 << 20);
+        let lane = legacy.lanes.get_mut(&0).unwrap();
+        for r in reqs {
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
+        }
+        legacy.submit(0);
+        let mut bl = Vec::new();
+        legacy.start_batch_with_limits(false, WORK_BATCH_BULK, false, false, &mut bl);
+        assert_eq!(bl.len(), 3);
+        for job in bl {
+            legacy.finish(&job, Ok(()));
         }
     }
 
