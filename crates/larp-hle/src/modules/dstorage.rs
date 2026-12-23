@@ -392,6 +392,23 @@ const LARGE_ZLIB_DIRECT_MIN_SRC: usize = 1 << 20;
 const BATCH_SCRATCH_MAX_BYTES_AMPLE: usize = 24 << 20;
 const BATCH_SCRATCH_MAX_BYTES_MID: usize = 12 << 20;
 const BATCH_SCRATCH_MAX_BYTES_TIGHT: usize = 8 << 20;
+/// Shared process-wide aligned scratch pool size classes (`256 KiB .. 16 MiB`).
+const SHARED_POOL_MIN_CLASS: usize = 256 << 10;
+const SHARED_POOL_CLASS_COUNT: usize = 7;
+const SHARED_POOL_LARGE_FIRST_CLASS: usize = 5; // 8 MiB (index 5), 16 MiB (index 6)
+const SHARED_POOL_CLASSES: [usize; SHARED_POOL_CLASS_COUNT] = [
+    256 << 10,
+    512 << 10,
+    1 << 20,
+    2 << 20,
+    4 << 20,
+    8 << 20,
+    16 << 20,
+];
+/// Host-RAM-scaled caps for `SharedAlignedPool` (zeroed on low-RAM / tight commit headroom).
+const SHARED_POOL_MAX_BYTES_AMPLE: usize = 64 << 20;
+const SHARED_POOL_MAX_BYTES_MID: usize = 32 << 20;
+const SHARED_POOL_MAX_BYTES_TIGHT: usize = 24 << 20;
 /// Maximum cumulative `ZLIB`-only decoded output bytes popped into one worker batch
 /// so one `0xcc0000` (12.75 MiB) inflate never hoards peer huge chunks or traps trailing reads.
 const WORK_BATCH_MAX_ZLIB_DST_BYTES: u64 = 4 << 20;
@@ -416,6 +433,11 @@ static LARGE_ZLIB_SLOW_LOGS: AtomicU64 = AtomicU64::new(0);
 static LARGE_SCRATCH_HITS: AtomicU64 = AtomicU64::new(0);
 static LARGE_SCRATCH_ALLOCS: AtomicU64 = AtomicU64::new(0);
 static LARGE_SCRATCH_OVER_CAP_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static SHARED_POOL_HITS: AtomicU64 = AtomicU64::new(0);
+static SHARED_POOL_RETURNS: AtomicU64 = AtomicU64::new(0);
+static SHARED_POOL_EVICTS: AtomicU64 = AtomicU64::new(0);
+static OS_ALIGNED_ALLOCS_SMALL: AtomicU64 = AtomicU64::new(0);
+static OS_ALIGNED_ALLOCS_LARGE: AtomicU64 = AtomicU64::new(0);
 static UNINIT_ALIGNED_ALLOCS: AtomicU64 = AtomicU64::new(0);
 static UNINIT_ALIGNED_BYTES: AtomicU64 = AtomicU64::new(0);
 static ZLIB_RS_FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -457,18 +479,25 @@ fn par_large_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = default_on_flag(std::env::var("LARP_DSTORAGE_PAR_LARGE").ok().as_deref());
+        let ram = total_ram_gib();
+        let headroom = larp_gpu::commit_pressure::last_headroom_bytes().map(|b| b >> 30);
+        let scale_on = commit_scale_enabled();
+        let pressure_low = current_pressure_low();
         let init_cap = scratch_retain_cap_for_host(
-            total_ram_gib(),
-            larp_gpu::commit_pressure::last_headroom_bytes().map(|b| b >> 30),
-            commit_scale_enabled(),
+            ram,
+            headroom,
+            scale_on,
             on,
             uninit_scratch_enabled(),
-            current_pressure_low(),
+            pressure_low,
         );
+        let pool_budget = shared_pool_budget_for_host(ram, headroom, scale_on, pressure_low);
         LARGE_UNBUF_CAP.store(init_cap, Ordering::Relaxed);
+        shared_aligned_pool().configure(pool_budget, init_cap);
         tracing::info!(
             on,
             unbuf_retain_cap_mib = init_cap >> 20,
+            shared_pool_budget_mib = pool_budget >> 20,
             zlib_batch_cap_mib = WORK_BATCH_MAX_ZLIB_DST_BYTES >> 20,
             bcpack_unified_cap_mib = WORK_BATCH_MAX_BCPACK_DST_UNIFIED >> 20,
             "dstorage: large-chunk zero-copy/batch-split & parallel BCPack fan-out (LARP_DSTORAGE_PAR_LARGE=0: legacy)"
@@ -518,6 +547,51 @@ fn batch_scratch_total_cap(retain_cap: usize) -> usize {
     }
 }
 
+/// Computes the byte budget for `SharedAlignedPool` across all DStorage workers.
+/// Drains to `0` on low-RAM pressure or tight commit headroom (`< 4 GiB`).
+fn shared_pool_budget_for_host(
+    ram_gib: Option<u64>,
+    headroom_gib: Option<u64>,
+    scale_on: bool,
+    pressure_low: bool,
+) -> usize {
+    if !scale_on {
+        return SHARED_POOL_MAX_BYTES_AMPLE;
+    }
+    let tight_headroom = headroom_gib.is_some_and(|h| h < 4);
+    if pressure_low || tight_headroom {
+        return 0;
+    }
+    match ram_gib {
+        Some(24..) => SHARED_POOL_MAX_BYTES_AMPLE,
+        Some(14..=23) => SHARED_POOL_MAX_BYTES_MID,
+        _ => SHARED_POOL_MAX_BYTES_TIGHT,
+    }
+}
+
+#[inline]
+fn bucket_aligned_len(len: usize, retain_cap: usize) -> usize {
+    if len == 0 || len > retain_cap {
+        return len;
+    }
+    let target = len
+        .max(SHARED_POOL_MIN_CLASS)
+        .checked_next_power_of_two()
+        .unwrap_or(retain_cap);
+    target.min(retain_cap)
+}
+
+#[inline]
+fn pool_class_index(cap: usize) -> Option<usize> {
+    if !cap.is_power_of_two()
+        || cap < SHARED_POOL_MIN_CLASS
+        || cap > LARGE_UNBUFFERED_SCRATCH_CAP
+    {
+        return None;
+    }
+    Some((cap.trailing_zeros() - SHARED_POOL_MIN_CLASS.trailing_zeros()) as usize)
+}
+
 fn update_large_unbuf_cap_with_pressure(
     ram_gib: Option<u64>,
     headroom_gib: Option<u64>,
@@ -532,7 +606,9 @@ fn update_large_unbuf_cap_with_pressure(
         uninit_scratch_enabled(),
         pressure_low,
     );
+    let pool_budget = shared_pool_budget_for_host(ram_gib, headroom_gib, scale_on, pressure_low);
     LARGE_UNBUF_CAP.store(cap, Ordering::Relaxed);
+    shared_aligned_pool().configure(pool_budget, cap);
 }
 
 fn update_large_unbuf_cap(ram_gib: Option<u64>, headroom_gib: Option<u64>, scale_on: bool) {
@@ -565,6 +641,11 @@ fn maybe_log_stage0_stats() {
     let pool_batches = PAR_BCPACK_POOL_BATCHES.load(Ordering::Relaxed);
     let unified_batches = BCPACK_PARALLEL_BATCHES.load(Ordering::Relaxed);
     let uninit_allocs = UNINIT_ALIGNED_ALLOCS.load(Ordering::Relaxed);
+    let shared_pool_hits = SHARED_POOL_HITS.load(Ordering::Relaxed);
+    let shared_pool_returns = SHARED_POOL_RETURNS.load(Ordering::Relaxed);
+    let shared_pool_evicts = SHARED_POOL_EVICTS.load(Ordering::Relaxed);
+    let os_aligned_allocs_small = OS_ALIGNED_ALLOCS_SMALL.load(Ordering::Relaxed);
+    let os_aligned_allocs_large = OS_ALIGNED_ALLOCS_LARGE.load(Ordering::Relaxed);
     let zlib_rs_fallbacks = ZLIB_RS_FALLBACKS.load(Ordering::Relaxed);
     let solo_precheck_splits = SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed);
     let large_zlib_batch_direct_hits = LARGE_ZLIB_BATCH_DIRECT_HITS.load(Ordering::Relaxed);
@@ -576,6 +657,11 @@ fn maybe_log_stage0_stats() {
         && pool_batches == 0
         && unified_batches == 0
         && uninit_allocs == 0
+        && shared_pool_hits == 0
+        && shared_pool_returns == 0
+        && shared_pool_evicts == 0
+        && os_aligned_allocs_small == 0
+        && os_aligned_allocs_large == 0
         && zlib_rs_fallbacks == 0
         && solo_precheck_splits == 0
         && large_zlib_batch_direct_hits == 0
@@ -605,6 +691,11 @@ fn maybe_log_stage0_stats() {
         large_scratch_hits = LARGE_SCRATCH_HITS.load(Ordering::Relaxed),
         large_scratch_allocs = LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed),
         large_scratch_over_cap_allocs = LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed),
+        shared_pool_hits,
+        shared_pool_returns,
+        shared_pool_evicts,
+        os_aligned_allocs_small,
+        os_aligned_allocs_large,
         uninit_aligned_allocs = uninit_allocs,
         uninit_aligned_bytes = UNINIT_ALIGNED_BYTES.load(Ordering::Relaxed),
         zlib_rs_fallbacks,
@@ -804,6 +895,11 @@ impl AlignedBuf {
             }
             (p, cap)
         };
+        if cap > UNBUFFERED_SCRATCH_CAP {
+            OS_ALIGNED_ALLOCS_LARGE.fetch_add(1, Ordering::Relaxed);
+        } else {
+            OS_ALIGNED_ALLOCS_SMALL.fetch_add(1, Ordering::Relaxed);
+        }
         Some(Self { ptr, cap, align, init_len })
     }
 
@@ -900,6 +996,7 @@ impl AlignedBuf {
         unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), len) }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn clear_and_free(&mut self) -> usize {
         let old = std::mem::replace(self, Self::empty());
         old.cap
@@ -918,24 +1015,419 @@ impl Drop for AlignedBuf {
     }
 }
 
-thread_local! {
-    static UNBUF_SCRATCH: std::cell::RefCell<AlignedBuf> = const { std::cell::RefCell::new(AlignedBuf::empty()) };
+struct SharedAlignedPoolState {
+    buckets: [Vec<AlignedBuf>; SHARED_POOL_CLASS_COUNT],
+    total_bytes: usize,
+    budget: usize,
+    retain_cap: usize,
+    last_activity: Option<std::time::Instant>,
+}
+
+impl SharedAlignedPoolState {
+    const fn new(budget: usize, retain_cap: usize) -> Self {
+        Self {
+            buckets: [const { Vec::new() }; SHARED_POOL_CLASS_COUNT],
+            total_bytes: 0,
+            budget,
+            retain_cap,
+            last_activity: None,
+        }
+    }
+
+    #[inline]
+    fn large_bytes(&self) -> usize {
+        (SHARED_POOL_LARGE_FIRST_CLASS..SHARED_POOL_CLASS_COUNT)
+            .map(|c| self.buckets[c].len() * SHARED_POOL_CLASSES[c])
+            .sum()
+    }
+
+    #[inline]
+    fn large_budget(budget: usize) -> usize {
+        if budget >= (32 << 20) {
+            (budget / 4) * 3
+        } else {
+            budget
+        }
+    }
+
+    fn pop_from_class(&mut self, class: usize) -> Option<AlignedBuf> {
+        let buf = self.buckets[class].pop()?;
+        self.total_bytes = self.total_bytes.saturating_sub(buf.cap());
+        Some(buf)
+    }
+
+    fn avail_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        for (c, bucket) in self.buckets.iter().enumerate() {
+            if !bucket.is_empty() {
+                mask |= 1 << c;
+            }
+        }
+        mask
+    }
+
+    fn evict_for_insert(&mut self, class: usize, cap: usize, evicted: &mut Vec<AlignedBuf>) -> bool {
+        let budget = self.budget;
+        if budget == 0 || cap > self.retain_cap || cap > budget {
+            return false;
+        }
+        if class >= SHARED_POOL_LARGE_FIRST_CLASS {
+            let large_cap = Self::large_budget(budget);
+            if cap > large_cap {
+                return false;
+            }
+            let evictable_large: usize = (SHARED_POOL_LARGE_FIRST_CLASS..class)
+                .map(|c| self.buckets[c].len() * SHARED_POOL_CLASSES[c])
+                .sum();
+            if self
+                .large_bytes()
+                .saturating_sub(evictable_large)
+                .saturating_add(cap)
+                > large_cap
+            {
+                return false;
+            }
+            // Evict surplus strictly-smaller large slots first (e.g., 8 MiB making room for 16 MiB).
+            while self.large_bytes().saturating_add(cap) > large_cap {
+                let victim = (SHARED_POOL_LARGE_FIRST_CLASS..class)
+                    .filter(|&c| !self.buckets[c].is_empty())
+                    .max_by_key(|&c| (self.buckets[c].len() > 1, SHARED_POOL_CLASSES[c]));
+                let Some(c) = victim else {
+                    return false;
+                };
+                if let Some(buf) = self.pop_from_class(c) {
+                    evicted.push(buf);
+                }
+            }
+            // Evict excess small (<= 4 MiB) slots (duplicates first, largest first).
+            while self.total_bytes.saturating_add(cap) > budget {
+                let victim = (0..SHARED_POOL_LARGE_FIRST_CLASS)
+                    .filter(|&c| !self.buckets[c].is_empty())
+                    .max_by_key(|&c| (self.buckets[c].len() > 1, SHARED_POOL_CLASSES[c]));
+                let Some(c) = victim else {
+                    return false;
+                };
+                if let Some(buf) = self.pop_from_class(c) {
+                    evicted.push(buf);
+                }
+            }
+            true
+        } else {
+            // Never let small (<= 4 MiB) buffers evict large (> 4 MiB) slots or unique classes;
+            // only reclaim duplicate small slots when full.
+            let dup_bytes: usize = (0..SHARED_POOL_LARGE_FIRST_CLASS)
+                .map(|c| self.buckets[c].len().saturating_sub(1) * SHARED_POOL_CLASSES[c])
+                .sum();
+            if self
+                .total_bytes
+                .saturating_sub(dup_bytes)
+                .saturating_add(cap)
+                > budget
+            {
+                return false;
+            }
+            while self.total_bytes.saturating_add(cap) > budget {
+                let victim = (0..SHARED_POOL_LARGE_FIRST_CLASS)
+                    .filter(|&c| self.buckets[c].len() > 1)
+                    .max_by_key(|&c| (SHARED_POOL_CLASSES[c], self.buckets[c].len()));
+                let Some(c) = victim else {
+                    return false;
+                };
+                if let Some(buf) = self.pop_from_class(c) {
+                    evicted.push(buf);
+                }
+            }
+            true
+        }
+    }
+
+    fn drain_all(&mut self, evicted: &mut Vec<AlignedBuf>) -> usize {
+        let mut freed = 0usize;
+        for bucket in &mut self.buckets {
+            for buf in bucket.drain(..) {
+                freed = freed.saturating_add(buf.cap());
+                evicted.push(buf);
+            }
+        }
+        self.total_bytes = 0;
+        self.last_activity = None;
+        freed
+    }
+}
+
+/// Process-wide, bounded aligned scratch pool shared by `BatchScratch` and
+/// `with_unbuf_aligned` so DStorage workers reuse warm power-of-two `AlignedBuf`
+/// allocations instead of cold-allocating and page-faulting independently.
+struct SharedAlignedPool {
+    state: Mutex<SharedAlignedPoolState>,
+    avail_mask: AtomicU8,
+    total_bytes: AtomicUsize,
+    budget: AtomicUsize,
+}
+
+impl SharedAlignedPool {
+    const fn new(budget: usize, retain_cap: usize) -> Self {
+        Self {
+            state: Mutex::new(SharedAlignedPoolState::new(budget, retain_cap)),
+            avail_mask: AtomicU8::new(0),
+            total_bytes: AtomicUsize::new(0),
+            budget: AtomicUsize::new(budget),
+        }
+    }
+
+    #[inline]
+    fn is_non_empty(&self) -> bool {
+        self.total_bytes.load(Ordering::Acquire) > 0
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn config(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.budget, state.retain_cap)
+    }
+
+    fn sync_atomics(&self, state: &SharedAlignedPoolState) {
+        self.avail_mask.store(state.avail_mask(), Ordering::Release);
+        self.total_bytes.store(state.total_bytes, Ordering::Release);
+    }
+
+    fn take(&self, want: usize, align: usize, max_cap: usize) -> Option<AlignedBuf> {
+        if self.budget.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let start_class = pool_class_index(want)?;
+        let max_class = if start_class >= SHARED_POOL_LARGE_FIRST_CLASS {
+            SHARED_POOL_CLASS_COUNT - 1
+        } else {
+            (start_class + 1).min(SHARED_POOL_LARGE_FIRST_CLASS - 1)
+        };
+        let eligible_mask = ((1u16 << (max_class + 1)) - (1u16 << start_class)) as u8;
+        if (self.avail_mask.load(Ordering::Acquire) & eligible_mask) == 0 {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.budget == 0 {
+            return None;
+        }
+        for c in start_class..=max_class {
+            if SHARED_POOL_CLASSES[c] > max_cap {
+                break;
+            }
+            if let Some(pos) = state.buckets[c].iter().position(|b| b.fits(want, align)) {
+                let buf = state.buckets[c].swap_remove(pos);
+                state.total_bytes = state.total_bytes.saturating_sub(buf.cap());
+                state.last_activity = Some(std::time::Instant::now());
+                self.sync_atomics(&state);
+                drop(state);
+                SHARED_POOL_HITS.fetch_add(1, Ordering::Relaxed);
+                return Some(buf);
+            }
+        }
+        None
+    }
+
+    fn give(&self, buf: AlignedBuf) -> bool {
+        self.give_with_max_cap(buf, current_unbuf_retain_cap())
+    }
+
+    fn give_with_max_cap(&self, buf: AlignedBuf, max_cap: usize) -> bool {
+        let cap = buf.cap();
+        let Some(class) = pool_class_index(cap) else {
+            return false;
+        };
+        let budget = self.budget.load(Ordering::Relaxed);
+        if budget == 0 || cap > max_cap || cap > budget {
+            return false;
+        }
+        let mut evicted = Vec::new();
+        let accepted = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.budget == 0 || cap > state.retain_cap || cap > max_cap || cap > state.budget {
+                false
+            } else if state.evict_for_insert(class, cap, &mut evicted) {
+                state.buckets[class].push(buf);
+                state.total_bytes = state.total_bytes.saturating_add(cap);
+                state.last_activity = Some(std::time::Instant::now());
+                self.sync_atomics(&state);
+                true
+            } else {
+                false
+            }
+        };
+        let evicted_count = evicted.len() as u64;
+        if evicted_count > 0 {
+            SHARED_POOL_EVICTS.fetch_add(evicted_count, Ordering::Relaxed);
+        }
+        // Drop evicted buffers outside the pool lock so OS frees never stall peer workers.
+        drop(evicted);
+        if accepted {
+            SHARED_POOL_RETURNS.fetch_add(1, Ordering::Relaxed);
+        }
+        accepted
+    }
+
+    fn configure(&self, budget: usize, retain_cap: usize) -> usize {
+        self.budget.store(budget, Ordering::Release);
+        let mut evicted = Vec::new();
+        let freed = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.budget = budget;
+            state.retain_cap = retain_cap;
+            let mut bytes = 0usize;
+            if budget == 0 {
+                bytes = state.drain_all(&mut evicted);
+            } else {
+                // Drop any buffer exceeding the new retain_cap first.
+                for (c, bucket) in state.buckets.iter_mut().enumerate() {
+                    if SHARED_POOL_CLASSES[c] > retain_cap {
+                        for buf in bucket.drain(..) {
+                            bytes = bytes.saturating_add(buf.cap());
+                            evicted.push(buf);
+                        }
+                    }
+                }
+                state.total_bytes = state.total_bytes.saturating_sub(bytes);
+                let large_cap = SharedAlignedPoolState::large_budget(budget);
+                while state.large_bytes() > large_cap {
+                    let victim = (SHARED_POOL_LARGE_FIRST_CLASS..SHARED_POOL_CLASS_COUNT)
+                        .filter(|&c| !state.buckets[c].is_empty())
+                        .max_by_key(|&c| (state.buckets[c].len() > 1, SHARED_POOL_CLASSES[c]));
+                    let Some(c) = victim else {
+                        break;
+                    };
+                    if let Some(buf) = state.pop_from_class(c) {
+                        bytes = bytes.saturating_add(buf.cap());
+                        evicted.push(buf);
+                    }
+                }
+                while state.total_bytes > budget {
+                    let victim = (0..SHARED_POOL_LARGE_FIRST_CLASS)
+                        .filter(|&c| !state.buckets[c].is_empty())
+                        .max_by_key(|&c| (state.buckets[c].len() > 1, SHARED_POOL_CLASSES[c]))
+                        .or_else(|| {
+                            (SHARED_POOL_LARGE_FIRST_CLASS..SHARED_POOL_CLASS_COUNT)
+                                .filter(|&c| !state.buckets[c].is_empty())
+                                .max_by_key(|&c| SHARED_POOL_CLASSES[c])
+                        });
+                    let Some(c) = victim else {
+                        break;
+                    };
+                    if let Some(buf) = state.pop_from_class(c) {
+                        bytes = bytes.saturating_add(buf.cap());
+                        evicted.push(buf);
+                    }
+                }
+                if state.total_bytes == 0 {
+                    state.last_activity = None;
+                }
+            }
+            self.sync_atomics(&state);
+            bytes
+        };
+        let evicted_count = evicted.len() as u64;
+        if evicted_count > 0 {
+            SHARED_POOL_EVICTS.fetch_add(evicted_count, Ordering::Relaxed);
+        }
+        drop(evicted);
+        if freed > 0 {
+            scratch::record_released(freed);
+        }
+        freed
+    }
+
+    fn drain(&self) -> usize {
+        if !self.is_non_empty() {
+            return 0;
+        }
+        let mut evicted = Vec::new();
+        let freed = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let bytes = state.drain_all(&mut evicted);
+            self.sync_atomics(&state);
+            bytes
+        };
+        drop(evicted);
+        if freed > 0 {
+            scratch::record_released_idle(freed);
+        }
+        freed
+    }
+
+    fn idle_remaining(&self, now: std::time::Instant, idle: std::time::Duration) -> Option<std::time::Duration> {
+        if !self.is_non_empty() {
+            return None;
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.total_bytes == 0 {
+            return None;
+        }
+        let elapsed = state
+            .last_activity
+            .map_or(idle, |t| now.saturating_duration_since(t));
+        Some(idle.saturating_sub(elapsed))
+    }
+
+    fn release_if_idle(&self, now: std::time::Instant, idle: std::time::Duration) -> usize {
+        if !self.is_non_empty() {
+            return 0;
+        }
+        let mut evicted = Vec::new();
+        let freed = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.total_bytes == 0 {
+                return 0;
+            }
+            if state
+                .last_activity
+                .is_some_and(|t| now.saturating_duration_since(t) < idle)
+            {
+                return 0;
+            }
+            let bytes = state.drain_all(&mut evicted);
+            self.sync_atomics(&state);
+            bytes
+        };
+        drop(evicted);
+        if freed > 0 {
+            scratch::record_released_idle(freed);
+        }
+        freed
+    }
+}
+
+fn shared_aligned_pool() -> &'static SharedAlignedPool {
+    static POOL: OnceLock<SharedAlignedPool> = OnceLock::new();
+    POOL.get_or_init(|| SharedAlignedPool::new(0, UNBUFFERED_SCRATCH_CAP))
+}
+
+struct PooledAlignedGuard(Option<AlignedBuf>);
+
+impl PooledAlignedGuard {
+    #[inline]
+    fn as_mut(&mut self) -> &mut AlignedBuf {
+        self.0.as_mut().expect("PooledAlignedGuard active")
+    }
+}
+
+impl Drop for PooledAlignedGuard {
+    fn drop(&mut self) {
+        if let Some(buf) = self.0.take() {
+            shared_aligned_pool().give(buf);
+        }
+    }
 }
 
 fn holds_unbuf_scratch() -> bool {
-    UNBUF_SCRATCH
-        .try_with(|c| c.try_borrow().is_ok_and(|b| b.cap() > 0))
-        .unwrap_or(false)
+    shared_aligned_pool().is_non_empty()
 }
 
 fn release_unbuf_scratch() -> usize {
-    let freed = UNBUF_SCRATCH
-        .try_with(|c| c.try_borrow_mut().map_or(0, |mut b| b.clear_and_free()))
-        .unwrap_or(0);
-    if freed > 0 {
-        scratch::record_released_idle(freed);
-    }
-    freed
+    shared_aligned_pool().drain()
 }
 
 fn with_unbuf_aligned<R>(len: usize, align: usize, f: impl FnOnce(&mut AlignedBuf) -> R) -> Option<R> {
@@ -951,33 +1443,20 @@ fn with_unbuf_aligned<R>(len: usize, align: usize, f: impl FnOnce(&mut AlignedBu
         let mut fresh = AlignedBuf::new(len, align)?;
         return Some(f(&mut fresh));
     }
-    let want = len.checked_next_multiple_of(align.max(64 * 1024))?.min(retain_cap);
-    let mut f = Some(f);
-    if let Ok(Some(res)) = UNBUF_SCRATCH.try_with(|cell| {
-        let mut guard = cell.try_borrow_mut().ok()?;
-        if !guard.fits(len, align) {
-            let grown = if guard.cap() > 0 {
-                want.max(guard.cap().saturating_mul(2)).min(retain_cap)
-            } else {
-                want
-            };
-            guard.clear_and_free();
-            if len > UNBUFFERED_SCRATCH_CAP {
-                LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
-            }
-            *guard = AlignedBuf::new(grown, align)?;
-        } else if len > UNBUFFERED_SCRATCH_CAP {
+    let want = bucket_aligned_len(len, retain_cap);
+    let buf = if let Some(pooled) = shared_aligned_pool().take(want, align, retain_cap) {
+        if len > UNBUFFERED_SCRATCH_CAP {
             LARGE_SCRATCH_HITS.fetch_add(1, Ordering::Relaxed);
         }
-        Some(f.take().unwrap()(&mut *guard))
-    }) {
-        return Some(res);
-    }
-    if len > UNBUFFERED_SCRATCH_CAP {
-        LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
-    }
-    let mut fresh = AlignedBuf::new(len, align)?;
-    Some(f.take().unwrap()(&mut fresh))
+        pooled
+    } else {
+        if len > UNBUFFERED_SCRATCH_CAP {
+            LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        AlignedBuf::new(want, align)?
+    };
+    let mut guard = PooledAlignedGuard(Some(buf));
+    Some(f(guard.as_mut()))
 }
 
 struct ThreadEvent(windows_sys::Win32::Foundation::HANDLE);
@@ -2841,26 +3320,26 @@ impl BatchScratch {
             }
             None => {
                 let retain_cap = current_unbuf_retain_cap();
-                // Power-of-2 bucket pool-eligible >4 MiB aligned reads (clamped to `retain_cap`)
-                // so bursts across e.g. 4.04..6.82..9.31 MiB hit a warm 8/16 MiB slot instead of
-                // thrashing; keep <=4 MiB at 64 KiB steps to avoid over-allocating small reads.
-                let want = if len > UNBUFFERED_SCRATCH_CAP && len <= retain_cap {
-                    len.checked_next_power_of_two()
-                        .map_or(retain_cap, |w| w.min(retain_cap))
-                } else if len <= retain_cap {
-                    len.checked_next_multiple_of(align.max(64 * 1024))
-                        .map_or(len, |w| w.min(retain_cap))
-                } else {
-                    len
-                };
-                if len > UNBUFFERED_SCRATCH_CAP {
-                    if len > retain_cap {
-                        LARGE_SCRATCH_OVER_CAP_ALLOCS.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
+                // Coarse power-of-2 bucketing across [256 KiB .. 4 MiB] and >4 MiB up to
+                // `retain_cap` so sequential reads hit warm local or shared-pool slots.
+                let want = bucket_aligned_len(len, retain_cap);
+                if len <= retain_cap
+                    && let Some(pooled) = shared_aligned_pool().take(want, align, retain_cap)
+                {
+                    if len > UNBUFFERED_SCRATCH_CAP {
+                        LARGE_SCRATCH_HITS.fetch_add(1, Ordering::Relaxed);
                     }
+                    pooled
+                } else {
+                    if len > UNBUFFERED_SCRATCH_CAP {
+                        if len > retain_cap {
+                            LARGE_SCRATCH_OVER_CAP_ALLOCS.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    AlignedBuf::new(want, align)?
                 }
-                AlignedBuf::new(want, align)?
             }
         };
         self.in_use_bytes = self.in_use_bytes.saturating_add(len);
@@ -2876,64 +3355,82 @@ impl BatchScratch {
             return;
         }
         let is_large = cap > UNBUFFERED_SCRATCH_CAP;
-        // Keep-largest single >4 MiB slot: drop incoming <= existing, otherwise
-        // replace the smaller slot (accounting for its freed bytes against `total_cap`).
-        let (replace_idx, replace_cap) = if is_large {
+        // Keep-largest single >4 MiB slot: hand incoming <= existing to the shared pool,
+        // otherwise displace the smaller slot into the shared pool after preserving `buf`.
+        let replace_idx = if is_large {
             match self
                 .aligned_bufs
                 .iter()
                 .enumerate()
                 .find(|(_, b)| b.cap() > UNBUFFERED_SCRATCH_CAP)
             {
-                Some((_, existing)) if existing.cap() >= cap => return,
-                Some((i, existing)) => (Some(i), existing.cap()),
-                None => (None, 0),
+                Some((_, existing)) if existing.cap() >= cap => {
+                    shared_aligned_pool().give(buf);
+                    return;
+                }
+                Some((i, _)) => Some(i),
+                None => None,
             }
         } else {
-            (None, 0)
+            None
         };
-        if replace_idx.is_none() && self.aligned_bufs.len() >= WORK_BATCH_BULK {
+        let total_cap = batch_scratch_total_cap(retain_cap);
+        if !is_large {
+            if self.aligned_bufs.len() >= WORK_BATCH_BULK
+                || self.total_capacity().saturating_add(cap) > total_cap
+            {
+                shared_aligned_pool().give(buf);
+            } else {
+                self.aligned_bufs.push(buf);
+            }
             return;
         }
-        let total_cap = batch_scratch_total_cap(retain_cap);
-        let projected_total = self
-            .total_capacity()
-            .saturating_sub(replace_cap)
-            .saturating_add(cap);
-        if is_large && projected_total > total_cap {
-            // Only evict plain `Vec<u8>` buffers if aligned buffers alone (after
-            // swapping out any smaller large slot) leave room within `total_cap`.
-            let aligned_total: usize = self
+        if cap > total_cap {
+            shared_aligned_pool().give(buf);
+            return;
+        }
+        let displaced = replace_idx.map(|i| self.aligned_bufs.swap_remove(i));
+        let mut projected_total = self.total_capacity().saturating_add(cap);
+        // Evict plain `Vec<u8>` buffers first (smallest first) to keep aligned buffers warm.
+        while projected_total > total_cap && !self.bufs.is_empty() {
+            let victim = self
+                .bufs
+                .iter()
+                .enumerate()
+                .min_by_key(|&(i, b)| (b.capacity(), i))
+                .map(|(i, _)| i)
+                .unwrap();
+            let removed = self.bufs.swap_remove(victim);
+            projected_total = projected_total.saturating_sub(removed.capacity());
+        }
+        // Evict excess small (<= 4 MiB) aligned slots (largest first) into the shared pool
+        // instead of dropping the hot > 4 MiB slot when `aligned_total + cap > total_cap`.
+        while projected_total > total_cap || self.aligned_bufs.len() >= WORK_BATCH_BULK {
+            let Some((victim, _)) = self
                 .aligned_bufs
                 .iter()
-                .map(AlignedBuf::cap)
-                .sum::<usize>()
-                .saturating_sub(replace_cap);
-            if aligned_total.saturating_add(cap) <= total_cap {
-                let mut total = projected_total;
-                while total > total_cap && !self.bufs.is_empty() {
-                    let victim = self
-                        .bufs
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|&(i, b)| (b.capacity(), i))
-                        .map(|(i, _)| i)
-                        .unwrap();
-                    let removed = self.bufs.swap_remove(victim);
-                    total = total.saturating_sub(removed.capacity());
-                }
-            }
+                .enumerate()
+                .filter(|(_, b)| b.cap() <= UNBUFFERED_SCRATCH_CAP)
+                .max_by_key(|&(i, b)| (b.cap(), i))
+            else {
+                break;
+            };
+            let removed = self.aligned_bufs.swap_remove(victim);
+            projected_total = projected_total.saturating_sub(removed.cap());
+            shared_aligned_pool().give(removed);
         }
-        if self
-            .total_capacity()
-            .saturating_sub(replace_cap)
-            .saturating_add(cap)
-            <= total_cap
+        if self.total_capacity().saturating_add(cap) <= total_cap
+            && self.aligned_bufs.len() < WORK_BATCH_BULK
         {
-            if let Some(i) = replace_idx {
-                self.aligned_bufs.swap_remove(i);
-            }
             self.aligned_bufs.push(buf);
+            if let Some(old) = displaced {
+                shared_aligned_pool().give(old);
+            }
+        } else {
+            if let Some(old) = displaced {
+                self.aligned_bufs.push(old);
+            }
+            shared_aligned_pool().give(buf);
         }
     }
 
@@ -3510,21 +4007,28 @@ fn work(
                     backlog_unpinned = false;
                 }
                 let holds_reuse = reuse::holding();
-                let holds_scratch = scratch.holding() || scratch::holds_reader() || holds_unbuf_scratch();
-                if !holds_reuse && !holds_scratch {
+                let holds_local_scratch = scratch.holding() || scratch::holds_reader();
+                let pool_left = shared_aligned_pool()
+                    .idle_remaining(std::time::Instant::now(), scratch::IDLE);
+                let holds_any_scratch = holds_local_scratch || pool_left.is_some();
+                if !holds_reuse && !holds_any_scratch {
                     idle_since = None;
                     lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
                 } else {
                     let since = *idle_since.get_or_insert_with(std::time::Instant::now);
                     let elapsed = since.elapsed();
-                    let drop_scratch = holds_scratch && elapsed >= scratch::IDLE;
+                    let drop_local = holds_local_scratch && elapsed >= scratch::IDLE;
+                    let drop_pool = matches!(pool_left, Some(d) if d.is_zero());
                     let drop_reuse = holds_reuse && elapsed >= reuse::IDLE;
-                    if drop_scratch || drop_reuse {
+                    if drop_local || drop_pool || drop_reuse {
                         drop(lanes);
-                        if drop_scratch {
+                        if drop_local {
                             scratch.release_idle();
                             scratch::release_reader_idle();
-                            release_unbuf_scratch();
+                        }
+                        if drop_pool {
+                            shared_aligned_pool()
+                                .release_if_idle(std::time::Instant::now(), scratch::IDLE);
                         }
                         if drop_reuse {
                             reuse::hand_back();
@@ -3532,23 +4036,24 @@ fn work(
                         if !reuse::holding()
                             && !scratch.holding()
                             && !scratch::holds_reader()
-                            && !holds_unbuf_scratch()
+                            && !shared_aligned_pool().is_non_empty()
                         {
                             idle_since = None;
                         }
                         lanes = scheduler.lock();
                     } else {
-                        let left_scratch = if holds_scratch {
+                        let left_local = if holds_local_scratch {
                             scratch::IDLE.saturating_sub(elapsed)
                         } else {
                             std::time::Duration::MAX
                         };
+                        let left_pool = pool_left.unwrap_or(std::time::Duration::MAX);
                         let left_reuse = if holds_reuse {
                             reuse::IDLE.saturating_sub(elapsed)
                         } else {
                             std::time::Duration::MAX
                         };
-                        let left = left_scratch.min(left_reuse);
+                        let left = left_local.min(left_pool).min(left_reuse);
                         lanes = match scheduler.work.wait_timeout(lanes, left) {
                             Ok((lanes, _)) => lanes,
                             Err(e) => e.into_inner().0,
@@ -6093,6 +6598,7 @@ fn low_ram() -> bool {
 #[cold]
 fn release_caches() {
     let _ = store::release_queued();
+    let _ = shared_aligned_pool().drain();
     let _ = try_release_zlib_cache_on_oom();
 }
 
@@ -7853,9 +8359,11 @@ mod queue_tests {
         }
 
         // `BatchScratch` aligned pool accounting and idle release.
+        let _pool_guard = LARGE_UNBUF_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut bs = BatchScratch::new();
         let b = bs.take_aligned(70_000, sector).unwrap();
         assert!((b.as_ptr() as usize).is_multiple_of(sector));
+        assert_eq!(b.cap(), SHARED_POOL_MIN_CLASS);
         bs.give_aligned(b, 70_000);
         assert!(bs.holding());
         assert!(bs.total_capacity() >= 70_000);
@@ -7863,6 +8371,7 @@ mod queue_tests {
         assert!(!bs.holding());
         release_unbuf_scratch();
         assert!(!holds_unbuf_scratch());
+        drop(_pool_guard);
 
         drop((f_off, f_hdd, f_auto, f_on, f_bad));
         let _ = std::fs::remove_file(&path);
@@ -8489,6 +8998,9 @@ mod queue_tests {
         // keeping the larger aligned buffer when a bigger >4 MiB bucket arrives.
         let _cap_guard = LARGE_UNBUF_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_cap = LARGE_UNBUF_CAP.swap(LARGE_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        let prev_pool = shared_aligned_pool().config();
+        shared_aligned_pool().drain();
+        shared_aligned_pool().configure(SHARED_POOL_MAX_BYTES_AMPLE, LARGE_UNBUFFERED_SCRATCH_CAP);
         let mut bs = BatchScratch::new();
         let a1 = bs.take_aligned(7 << 20, 4096).unwrap();
         let a2 = bs.take_aligned(9 << 20, 4096).unwrap();
@@ -8574,8 +9086,9 @@ mod queue_tests {
         bs_evict.give_aligned(hot_reused, 6 << 20);
         assert!(bs_evict.release_idle() > 0);
 
-        // Feasibility guard: if `aligned_bufs` alone prevent fitting inside `total_cap`,
-        // `give_aligned` must NOT evict plain `bufs` pointlessly.
+        // Small aligned slots must NOT drop a hot large `AlignedBuf`:
+        // `give_aligned` evicts plain buffers and then small <=4 MiB aligned slots into
+        // `SharedAlignedPool` so the 8 MiB slot stays warm inside `total_cap`.
         let mut bs_nofit = BatchScratch::new();
         let p_keep = Vec::with_capacity(2 << 20);
         bs_nofit.give_retained(p_keep, 0);
@@ -8583,12 +9096,17 @@ mod queue_tests {
         let al2 = bs_nofit.take_aligned(4 << 20, 4096).unwrap();
         bs_nofit.give_aligned(al1, 4 << 20);
         bs_nofit.give_aligned(al2, 4 << 20);
+        shared_aligned_pool().drain();
         let al_big = bs_nofit.take_aligned(6 << 20, 4096).unwrap();
+        let al_big_ptr = al_big.as_ptr();
         bs_nofit.give_aligned(al_big, 6 << 20);
-        assert_eq!(bs_nofit.bufs.len(), 1, "plain buf must stay when aligned_bufs alone exceed cap");
-        assert_eq!(bs_nofit.aligned_bufs.len(), 2);
+        assert_eq!(bs_nofit.bufs.len(), 0, "plain buf evicted before dropping large aligned slot");
+        assert_eq!(bs_nofit.aligned_bufs.len(), 2, "retains 8 MiB large + 4 MiB small aligned slot");
+        assert!(bs_nofit.aligned_bufs.iter().any(|b| b.as_ptr() == al_big_ptr));
+        assert_eq!(shared_aligned_pool().total_bytes(), 4 << 20, "evicted 4 MiB slot handed to shared pool");
         assert!(bs_nofit.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_MID);
         assert!(bs_nofit.release_idle() > 0);
+        shared_aligned_pool().drain();
 
         // `trim_at` retains `aligned_bufs` BEFORE `bufs` when budget only fits one.
         let mut bs_trim = BatchScratch::new();
@@ -8610,6 +9128,8 @@ mod queue_tests {
         assert!(bs_trim.release_idle() > 0);
 
         LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
+        shared_aligned_pool().drain();
+        shared_aligned_pool().configure(prev_pool.0, prev_pool.1);
     }
 
     static LARGE_UNBUF_CAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -8618,6 +9138,9 @@ mod queue_tests {
     fn batch_scratch_large_pow2_bucket_and_over_cap_stats() {
         let _cap_guard = LARGE_UNBUF_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_cap = LARGE_UNBUF_CAP.swap(LARGE_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        let prev_pool = shared_aligned_pool().config();
+        shared_aligned_pool().drain();
+        shared_aligned_pool().configure(SHARED_POOL_MAX_BYTES_AMPLE, LARGE_UNBUFFERED_SCRATCH_CAP);
         let mut bs = BatchScratch::new();
 
         // 32 GiB calm (retain_cap = 16 MiB, total_cap = 24 MiB).
@@ -8705,8 +9228,8 @@ mod queue_tests {
         assert!(bs_rep_evict.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
         assert!(bs_rep_evict.release_idle() > 0);
 
-        // (3) Feasibility guard on replacement: keep existing 8 MiB and plain buf if non-large
-        // aligned buffers alone leave no room for 16 MiB.
+        // (3) Replacement evicts plain buf + excess 4 MiB aligned slot to shared pool so
+        // the incoming 16 MiB slot is preserved while the displaced 8 MiB moves to the pool.
         let mut bs_rep_nofit = BatchScratch::new();
         bs_rep_nofit.give_retained(Vec::with_capacity(2 << 20), 0);
         let nf_4a = bs_rep_nofit.take_aligned(4 << 20, 4096).unwrap();
@@ -8714,19 +9237,28 @@ mod queue_tests {
         let nf_2 = bs_rep_nofit.take_aligned(2 << 20, 4096).unwrap();
         let nf_8 = bs_rep_nofit.take_aligned(5 << 20, 4096).unwrap();
         let nf_16 = bs_rep_nofit.take_aligned(9 << 20, 4096).unwrap();
+        let nf_16_ptr = nf_16.as_ptr();
         bs_rep_nofit.give_aligned(nf_4a, 4 << 20);
         bs_rep_nofit.give_aligned(nf_4b, 4 << 20);
         bs_rep_nofit.give_aligned(nf_2, 2 << 20);
         bs_rep_nofit.give_aligned(nf_8, 5 << 20);
+        shared_aligned_pool().drain();
         bs_rep_nofit.give_aligned(nf_16, 9 << 20);
-        assert_eq!(bs_rep_nofit.bufs.len(), 1, "plain buf stays when replacement cannot fit");
-        assert!(bs_rep_nofit.aligned_bufs.iter().any(|b| b.cap() == 8 << 20));
-        assert!(bs_rep_nofit.aligned_bufs.iter().all(|b| b.cap() < (16 << 20)));
+        assert_eq!(bs_rep_nofit.bufs.len(), 0, "plain buf evicted before dropping 16 MiB slot");
+        assert!(bs_rep_nofit.aligned_bufs.iter().any(|b| b.as_ptr() == nf_16_ptr));
+        assert!(bs_rep_nofit.aligned_bufs.iter().all(|b| b.cap() != (8 << 20)));
+        assert_eq!(
+            shared_aligned_pool().total_bytes(),
+            12 << 20,
+            "evicted 4 MiB + displaced 8 MiB handed to shared pool"
+        );
         assert!(bs_rep_nofit.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
         assert!(bs_rep_nofit.release_idle() > 0);
 
         // 16 GiB calm (retain_cap = 8 MiB, total_cap = 12 MiB).
         LARGE_UNBUF_CAP.store(MID_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        shared_aligned_pool().drain();
+        shared_aligned_pool().configure(SHARED_POOL_MAX_BYTES_MID, MID_UNBUFFERED_SCRATCH_CAP);
         let a_mid = LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed);
         let o_mid = LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed);
         let mid_ok = bs.take_aligned((4 << 20) + (100 << 10), 4096).unwrap();
@@ -8742,12 +9274,14 @@ mod queue_tests {
         assert!(bs.release_idle() > 0);
 
         // Pressure / tight host (retain_cap = 4 MiB, total_cap = 8 MiB): >4 MiB never pooled,
-        // <=4 MiB stays at 64 KiB quantization.
+        // <=4 MiB uses coarse power-of-two bucketing ([256 KiB .. 4 MiB]).
         LARGE_UNBUF_CAP.store(UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        shared_aligned_pool().drain();
+        shared_aligned_pool().configure(SHARED_POOL_MAX_BYTES_TIGHT, UNBUFFERED_SCRATCH_CAP);
         let a_tight = LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed);
         let o_tight = LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed);
         let tight_small = bs.take_aligned((3 << 20) + (900 << 10), 4096).unwrap();
-        assert_eq!(tight_small.cap(), (3 << 20) + (960 << 10), "<=4 MiB keeps 64 KiB quantization");
+        assert_eq!(tight_small.cap(), 4 << 20, "<=4 MiB uses coarse pow2 bucketing");
         bs.give_aligned(tight_small, (3 << 20) + (900 << 10));
         let tight_over = bs.take_aligned((4 << 20) + (100 << 10), 4096).unwrap();
         assert_eq!(tight_over.cap(), (4 << 20) + (100 << 10));
@@ -8758,6 +9292,8 @@ mod queue_tests {
         assert!(bs.release_idle() > 0);
 
         LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
+        shared_aligned_pool().drain();
+        shared_aligned_pool().configure(prev_pool.0, prev_pool.1);
     }
 
     #[test]
@@ -9155,5 +9691,155 @@ mod queue_tests {
         assert!(shield::eligible_flags(false, 1, 0, false, true));
         assert!(!shield::eligible_flags(true, 0, 0, false, true));
         assert!(!shield::eligible_flags(false, 2, 0, false, true));
+    }
+
+    #[test]
+    fn shared_aligned_pool_pow2_bucketing_ram_caps_and_idle_drain() {
+        // Host RAM & commit-pressure budgets.
+        assert_eq!(shared_pool_budget_for_host(Some(32), Some(20), true, false), 64 << 20);
+        assert_eq!(shared_pool_budget_for_host(Some(24), Some(4), true, false), 64 << 20);
+        assert_eq!(shared_pool_budget_for_host(Some(16), Some(12), true, false), 32 << 20);
+        assert_eq!(shared_pool_budget_for_host(Some(14), None, true, false), 32 << 20);
+        assert_eq!(shared_pool_budget_for_host(Some(12), Some(8), true, false), 24 << 20);
+        assert_eq!(shared_pool_budget_for_host(None, Some(8), true, false), 24 << 20);
+        assert_eq!(shared_pool_budget_for_host(Some(32), Some(3), true, false), 0);
+        assert_eq!(shared_pool_budget_for_host(Some(16), Some(12), true, true), 0);
+        assert_eq!(shared_pool_budget_for_host(Some(16), Some(12), false, false), 64 << 20);
+
+        // Coarse pow2 bucketing across [256 KiB .. 16 MiB] (over-cap stays unbucketed).
+        assert_eq!(bucket_aligned_len(0, 16 << 20), 0);
+        assert_eq!(bucket_aligned_len(4096, 4 << 20), 256 << 10);
+        assert_eq!(bucket_aligned_len(256 << 10, 4 << 20), 256 << 10);
+        assert_eq!(bucket_aligned_len((256 << 10) + 1, 4 << 20), 512 << 10);
+        assert_eq!(bucket_aligned_len(700 << 10, 4 << 20), 1 << 20);
+        assert_eq!(bucket_aligned_len(1500 << 10, 4 << 20), 2 << 20);
+        assert_eq!(bucket_aligned_len((3 << 20) + (900 << 10), 4 << 20), 4 << 20);
+        assert_eq!(bucket_aligned_len((4 << 20) + 1, 4 << 20), (4 << 20) + 1);
+        assert_eq!(bucket_aligned_len((4 << 20) + 1, 8 << 20), 8 << 20);
+        assert_eq!(bucket_aligned_len((8 << 20) + 1, 16 << 20), 16 << 20);
+        assert_eq!(bucket_aligned_len((16 << 20) + 1, 16 << 20), (16 << 20) + 1);
+
+        // Isolated pool checks: eviction keeps large slots, never exceeds budget,
+        // `configure` shrinks/drains on pressure, and `release_if_idle` respects elapsed time.
+        let pool = SharedAlignedPool::new(32 << 20, MID_UNBUFFERED_SCRATCH_CAP);
+        for _ in 0..3 {
+            let b = AlignedBuf::new_with_mode(8 << 20, 4096, true).unwrap();
+            assert!(pool.give_with_max_cap(b, MID_UNBUFFERED_SCRATCH_CAP));
+        }
+        assert_eq!(pool.total_bytes(), 24 << 20, "3x 8 MiB fills 75% large cap on 32 MiB pool");
+        let extra_large = AlignedBuf::new_with_mode(8 << 20, 4096, true).unwrap();
+        assert!(!pool.give_with_max_cap(extra_large, MID_UNBUFFERED_SCRATCH_CAP));
+        for _ in 0..2 {
+            let s = AlignedBuf::new_with_mode(4 << 20, 4096, true).unwrap();
+            assert!(pool.give_with_max_cap(s, MID_UNBUFFERED_SCRATCH_CAP));
+        }
+        assert_eq!(pool.total_bytes(), 32 << 20);
+        // Duplicate 4 MiB CAN make room for a distinct 2 MiB slot (32 - 4 + 2 = 30 MiB).
+        let e0 = SHARED_POOL_EVICTS.load(Ordering::Relaxed);
+        let extra_small = AlignedBuf::new_with_mode(2 << 20, 4096, true).unwrap();
+        assert!(pool.give_with_max_cap(extra_small, MID_UNBUFFERED_SCRATCH_CAP));
+        assert!(SHARED_POOL_EVICTS.load(Ordering::Relaxed) >= e0 + 1);
+        assert_eq!(pool.total_bytes(), 30 << 20);
+        // With no duplicate small slots left (3x 8M + 1x 4M + 1x 2M), a 4 MiB overflow
+        // cannot evict large 8 MiB slots or unique small classes.
+        let extra_4m = AlignedBuf::new_with_mode(4 << 20, 4096, true).unwrap();
+        assert!(!pool.give_with_max_cap(extra_4m, MID_UNBUFFERED_SCRATCH_CAP));
+        assert_eq!(pool.total_bytes(), 30 << 20);
+        // 256 KiB fits cleanly in the remaining 2 MiB headroom.
+        let tiny = AlignedBuf::new_with_mode(256 << 10, 4096, true).unwrap();
+        assert!(pool.give_with_max_cap(tiny, MID_UNBUFFERED_SCRATCH_CAP));
+        assert_eq!(pool.total_bytes(), (30 << 20) + (256 << 10));
+
+        // Idle drain respects `scratch::IDLE`.
+        let now = std::time::Instant::now();
+        assert!(pool.idle_remaining(now, scratch::IDLE).is_some_and(|d| d > std::time::Duration::ZERO));
+        assert_eq!(pool.release_if_idle(now, scratch::IDLE), 0);
+        assert!(pool.release_if_idle(now + scratch::IDLE + std::time::Duration::from_secs(1), scratch::IDLE) > 0);
+        assert_eq!(pool.total_bytes(), 0);
+        assert!(pool.idle_remaining(now, scratch::IDLE).is_none());
+
+        // Pressure shrink/drain via `configure`.
+        let b16 = AlignedBuf::new_with_mode(16 << 20, 4096, true).unwrap();
+        let b8 = AlignedBuf::new_with_mode(8 << 20, 4096, true).unwrap();
+        pool.configure(64 << 20, LARGE_UNBUFFERED_SCRATCH_CAP);
+        assert!(pool.give_with_max_cap(b16, LARGE_UNBUFFERED_SCRATCH_CAP));
+        assert!(pool.give_with_max_cap(b8, LARGE_UNBUFFERED_SCRATCH_CAP));
+        assert_eq!(pool.total_bytes(), 24 << 20);
+        let freed_mid = pool.configure(32 << 20, MID_UNBUFFERED_SCRATCH_CAP);
+        assert_eq!(freed_mid, 16 << 20, "lowering retain_cap to 8 MiB must evict 16 MiB");
+        assert_eq!(pool.total_bytes(), 8 << 20);
+        let freed_zero = pool.configure(0, UNBUFFERED_SCRATCH_CAP);
+        assert_eq!(freed_zero, 8 << 20, "pressure budget 0 must drain entire pool");
+        assert_eq!(pool.total_bytes(), 0);
+    }
+
+    #[test]
+    fn shared_aligned_pool_reuses_across_threads_and_unbuf_aligned() {
+        let _cap_guard = LARGE_UNBUF_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cap = LARGE_UNBUF_CAP.swap(MID_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        let prev_pool = shared_aligned_pool().config();
+        shared_aligned_pool().drain();
+        shared_aligned_pool().configure(SHARED_POOL_MAX_BYTES_MID, MID_UNBUFFERED_SCRATCH_CAP);
+
+        let hits0 = SHARED_POOL_HITS.load(Ordering::Relaxed);
+        let rets0 = SHARED_POOL_RETURNS.load(Ordering::Relaxed);
+        let small0 = OS_ALIGNED_ALLOCS_SMALL.load(Ordering::Relaxed);
+        let large0 = OS_ALIGNED_ALLOCS_LARGE.load(Ordering::Relaxed);
+
+        // `with_unbuf_aligned` populates the shared pool; a second thread's `BatchScratch`
+        // reuses the exact same 8 MiB allocation with zero extra OS allocation!
+        let unbuf_ptr = with_unbuf_aligned(6 << 20, 4096, |buf| {
+            assert_eq!(buf.cap(), 8 << 20);
+            buf.as_ptr() as usize
+        })
+        .expect("unbuf 6 MiB");
+        assert_eq!(OS_ALIGNED_ALLOCS_LARGE.load(Ordering::Relaxed) - large0, 1);
+        assert_eq!(SHARED_POOL_RETURNS.load(Ordering::Relaxed) - rets0, 1);
+
+        let peer_ptr = std::thread::spawn(|| {
+            let mut peer = BatchScratch::new();
+            let buf = peer.take_aligned(5 << 20, 4096).expect("peer 5 MiB");
+            assert_eq!(buf.cap(), 8 << 20);
+            let p = buf.as_ptr() as usize;
+            peer.give_aligned(buf, 5 << 20);
+            let mut peer_extra = BatchScratch::new();
+            // Returning into a full-large peer hands it back to the shared pool.
+            let b_other = peer_extra.take_aligned(5 << 20, 4096).unwrap();
+            peer.give_aligned(b_other, 5 << 20);
+            peer.release_idle();
+            p
+        })
+        .join()
+        .unwrap();
+        assert_eq!(peer_ptr, unbuf_ptr, "worker thread must reuse unbuf_aligned 8 MiB buffer");
+        assert!(SHARED_POOL_HITS.load(Ordering::Relaxed) >= hits0 + 1);
+        assert_eq!(OS_ALIGNED_ALLOCS_LARGE.load(Ordering::Relaxed) - large0, 2);
+
+        // Small pow2 read (300 KiB -> 512 KiB) shares between `with_unbuf_aligned` and `BatchScratch`.
+        let small_ptr = with_unbuf_aligned(300 << 10, 4096, |buf| {
+            assert_eq!(buf.cap(), 512 << 10);
+            buf.as_ptr() as usize
+        })
+        .unwrap();
+        let mut bs = BatchScratch::new();
+        let small_hit = bs.take_aligned(400 << 10, 4096).unwrap();
+        assert_eq!(small_hit.as_ptr() as usize, small_ptr);
+        assert_eq!(OS_ALIGNED_ALLOCS_SMALL.load(Ordering::Relaxed) - small0, 1);
+        bs.give_aligned(small_hit, 400 << 10);
+        bs.release_idle();
+
+        // Panic inside `with_unbuf_aligned` still returns the buffer to the shared pool via RAII.
+        let before_panic_ret = SHARED_POOL_RETURNS.load(Ordering::Relaxed);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_unbuf_aligned(512 << 10, 4096, |_buf| -> () {
+                panic!("simulated unbuf panic");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(SHARED_POOL_RETURNS.load(Ordering::Relaxed) >= before_panic_ret + 1);
+
+        LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
+        shared_aligned_pool().drain();
+        shared_aligned_pool().configure(prev_pool.0, prev_pool.1);
     }
 }
