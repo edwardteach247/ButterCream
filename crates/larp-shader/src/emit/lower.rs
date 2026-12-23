@@ -468,9 +468,6 @@ pub(crate) struct Lowered {
     pub mesh_shape: Option<super::meshexact::Shape>,
     /// `LARP_F16_NATIVE` active: the 16-bit float narrowings, by producing operation.
     pub f16_sites: super::f16native::Sites,
-    /// Opt-in `W14D-4` ULDC bindings (empty unless `LARP_FLAT_TABLE_ULDC` / `LARP_PROMO_CBV_ULDC=1`).
-    #[cfg(test)]
-    pub(super) uldc: UldcBindings,
 }
 
 pub(crate) struct Parts<'a> {
@@ -2110,7 +2107,7 @@ pub fn rv_free_end() -> Option<bool> {
 #[cfg(test)]
 thread_local! {
     static TEST_PROMOTED_CBV_BOUNDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    static TEST_ULDC: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+    static TEST_SAMPLER_DATA_SRV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `LARP_PROMOTED_CBV_BOUNDS` (`20-tequila` `abfdbaa`, `W14D-2`, default ON; `=0` disables for A/B):
@@ -2147,82 +2144,9 @@ fn cbv_read_allows_promotion(inst: &Inst, bounds_on: bool) -> Option<u32> {
     (end <= (1 << 16) && end.is_multiple_of(4)).then_some(end)
 }
 
-/// `W14D-4`: Unified default-OFF root-CBV promotion & flat-table bindings, adapted from
-/// `sh4rron/vcrr v0.4.1 (6c2200c, GPL-3.0-or-later)` via `L3-vibox f31270a6`.
-/// Strictly guarded by `W14D-2` (`promoted_cbv_bounds()` + `cbv_read_allows_promotion(inst, true)`).
-#[allow(dead_code)]
-pub const PROMO_CBV_SPACE: u32 = 2;
-#[allow(dead_code)]
-pub const FLAT_TABLE_SPACE: u32 = 3;
-#[allow(dead_code)]
-pub const PROMO_DELTA_REGISTER: u8 = 8;
-#[allow(dead_code)]
-pub const FLAT_TABLE_MAX_ENTRIES: u32 = 16_384;
-pub const PROMO_CBV_MAX_BYTES: u32 = 65_280;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PromoCbv {
-    pub reg: u8,
-    pub table_slot: u8,
-    pub entry: u32,
-    pub max_bytes: u32,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct UldcBindings {
-    /// Table slot and exclusive entry reach.
-    pub flat_tables: Vec<(u8, u32)>,
-    pub promo_cbvs: Vec<PromoCbv>,
-}
-
-impl UldcBindings {
-    #[allow(dead_code)]
-    pub fn root_dwords(&self) -> u32 {
-        2 * (self.flat_tables.len() + self.promo_cbvs.len()) as u32
-            + 4 * u32::from(!self.promo_cbvs.is_empty())
-    }
-
-    #[allow(dead_code)]
-    pub fn fits_root(&self, occupied_dwords: u32) -> bool {
-        occupied_dwords
-            .checked_add(self.root_dwords())
-            .is_some_and(|cost| cost <= 64)
-    }
-}
-
-/// Reads `(LARP_FLAT_TABLE_ULDC, LARP_PROMO_CBV_ULDC)`; both default strictly OFF for safe A/B.
-pub fn uldc_config() -> (bool, bool) {
-    #[cfg(test)]
-    if let Some(cfg) = TEST_ULDC.get() {
-        return cfg;
-    }
-    static FLAGS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-    *FLAGS.get_or_init(|| {
-        (
-            std::env::var_os("LARP_FLAT_TABLE_ULDC").is_some_and(|v| v == "1"),
-            std::env::var_os("LARP_PROMO_CBV_ULDC").is_some_and(|v| v == "1"),
-        )
-    })
-}
-
-/// Creates a CBV handle in an explicit ULDC register space (e.g. `PROMO_CBV_SPACE`) without
-/// mutating `Shader::root_cbvs`.
-fn uldc_cbv_handle(s: &mut Shader, space: u32, reg: u8, bytes: u32) -> V {
-    let r = s.m.i32(u32::from(reg));
-    let bind = [r, r, s.m.i32(space), s.m.i8(2)];
-    let bind = s.m.aggregate(s.t.bind, &bind);
-    let f = s.m.bool(false);
-    let block = s.entry;
-    let h = s.op(
-        block,
-        "createHandleFromBinding",
-        Attr::ReadNone,
-        s.t.handle,
-        217,
-        &[bind, r, f],
-    );
-    s.annotate(block, h, 13, bytes)
-}
+// Tombstone (W14D-4 Bucket 4): deleted dead default-OFF `LARP_FLAT_TABLE_ULDC` /
+// `LARP_PROMO_CBV_ULDC` / `PROMO_CBV_SPACE` / `uldc_cbv_handle` (0 non-test `larp-gpu`
+// consumers; revisit only with a host-bound flat-table & promo-delta RS design).
 
 /// Table views promoted to direct root views (`SLOT_DIRECT_BASE + k`) in a lowering attempt.
 #[derive(Default)]
@@ -2481,7 +2405,7 @@ fn lower_with_ieee<'a>(
         usize::from(super::shader::MAX_DIRECT_SLOTS)
     };
     let need_rv = RV_ASKED.get();
-    let want_direct = !LISTS.get() && direct_views() && uldc_config() == (false, false);
+    let want_direct = !LISTS.get() && direct_views();
     let mut candidates = if need_rv || want_direct {
         if need_rv {
             let free = LISTS.get() || direct_candidates_of(parts, &shared.scalar, true).is_empty();
@@ -3102,9 +3026,6 @@ pub(super) struct Lower<'a> {
     /// Compute shader with group barriers + memory load + store/atomic: mark UAV handles
     /// globally coherent (`0x4000`) for AMD WGP L0 coherence (`80-vcrr` `11eeb7b`, `W14D-8`).
     coherent_views: bool,
-    /// Default-OFF `W14D-4` ULDC bindings and cached `PROMO_CBV_SPACE` handles.
-    uldc: UldcBindings,
-    uldc_handles: HashMap<(u32, u8), V>,
     /// Pre-reserved single-use non-loop ping-pong `gone_site` banks past bank 0:
     /// `(next_bank, end_bank, bank_stride_dwords)`.
     gone_pp: (u32, u32, u32),
@@ -8034,14 +7955,43 @@ fn widen_joins_on_host() -> bool {
     !host_amd_windows()
 }
 
+/// Dedicated register space (`space4`) and slot (`t0`) for the companion raw
+/// `ByteAddressBuffer` SRV backing sampler descriptors read as data (`W15D-4`).
+/// Zero collisions with `space0` (user data), `space1` (`ROOT_CBV_SPACE`),
+/// `space2` (`LEGACY_MESH_SPACE` / `GLOBAL_SAMPLER_SPACE`), or `space3` (host table).
+pub const SAMPLER_DATA_SPACE: u32 = 4;
+pub const SAMPLER_DATA_SLOT: u8 = 0;
+
+/// Kill-switch `LARP_SAMPLER_DATA_SRV` (default ON; `=0` restores refusal fallback).
+pub fn sampler_data_srv_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SAMPLER_DATA_SRV.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_switch_default_on("LARP_SAMPLER_DATA_SRV"))
+}
+
 /// Number of times lowering refused a shader reading a sampler's descriptor as data
-/// (`W15D-4` Stage 0 measurement gate; no companion `space 2` SRV is allocated).
+/// (`W15D-4`, e.g. when `LARP_SAMPLER_DATA_SRV=0` or the base address is unavailable).
 static SAMPLER_AS_DATA_REFUSALS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Returns how many times lowering hit `"a sampler's descriptor read as data"`.
+/// Number of times lowering resolved a sampler descriptor read as data via the
+/// companion `t0, space4` raw SRV (`W15D-4`).
+static SAMPLER_AS_DATA_RESOLVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Returns how many times lowering hit `"a sampler's descriptor read as data"` refusal.
 pub fn sampler_as_data_refusals() -> u64 {
     SAMPLER_AS_DATA_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Returns how many times lowering resolved sampler descriptor words via `t0, space4`.
+/// Re-exported by coordinator in `emit/mod.rs` for `pipeline/blobs.rs` telemetry.
+#[allow(dead_code)]
+pub fn sampler_as_data_resolved() -> u64 {
+    SAMPLER_AS_DATA_RESOLVED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn record_sampler_as_data_refusal(offset: usize) -> u64 {
@@ -8049,6 +7999,17 @@ fn record_sampler_as_data_refusal(offset: usize) -> u64 {
     if prev == 0 {
         eprintln!(
             "[w15d4] first refusal: a sampler's descriptor read as data (hash={:016x}, offset=0x{offset:x})",
+            super::by_hash::current_hash()
+        );
+    }
+    prev + 1
+}
+
+fn record_sampler_as_data_resolved(offset: usize) -> u64 {
+    let prev = SAMPLER_AS_DATA_RESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if prev == 0 {
+        eprintln!(
+            "[w15d4] first resolved via t0,space4 raw SRV (hash={:016x}, offset=0x{offset:x})",
             super::by_hash::current_hash()
         );
     }
@@ -10414,8 +10375,6 @@ impl<'a> Lower<'a> {
             exchange_pp,
             ping_pong_exchange,
             coherent_views,
-            uldc: UldcBindings::default(),
-            uldc_handles: HashMap::new(),
             gone_pp,
             wave_split,
             halves,
@@ -11939,8 +11898,6 @@ impl<'a> Lower<'a> {
             mesh_class: None,
             mesh_shape: None,
             f16_sites: std::mem::take(&mut self.f16_sites),
-            #[cfg(test)]
-            uldc: UldcBindings::default(),
         })
     }
 
@@ -12257,8 +12214,6 @@ impl<'a> Lower<'a> {
             mesh_class: self.mesh_class,
             mesh_shape,
             f16_sites: std::mem::take(&mut self.f16_sites),
-            #[cfg(test)]
-            uldc: std::mem::take(&mut self.uldc),
         })
     }
 
@@ -18839,66 +18794,6 @@ impl<'a> Lower<'a> {
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
         let end = constant.map(|base| base.saturating_add(4 * count));
-        // Opt-in `W14D-4`: promoted root CBV in `PROMO_CBV_SPACE` (`b0..b7` + nibble delta `b8`),
-        // strictly guarded by `W14D-2` (`promoted_cbv_bounds()` + fixed `soffset == NULL`).
-        if uldc_config().1
-            && promoted_cbv_bounds()
-            && cbv_read_allows_promotion(inst, true).is_some()
-            && kind.is_some_and(|u| u.kind == ResourceType::Cbv)
-            && let Some(base) = constant.filter(|base| base.is_multiple_of(4))
-            && let Some(promo_end) =
-                base.checked_add(4 * count).filter(|&e| e <= PROMO_CBV_MAX_BYTES)
-            && let Source::Loaded { load, first } = *src
-            && let Some((table_slot, entry)) = self.static_table_entry(load, first)
-            && let Some(reg) = self.promote_cbv(table_slot, entry, promo_end)
-        {
-            self.note_constants(src, Some(promo_end));
-            let h = *self
-                .uldc_handles
-                .entry((PROMO_CBV_SPACE, reg))
-                .or_insert_with(|| uldc_cbv_handle(&mut self.s, PROMO_CBV_SPACE, reg, 65_536));
-            let deltas = *self
-                .uldc_handles
-                .entry((PROMO_CBV_SPACE, PROMO_DELTA_REGISTER))
-                .or_insert_with(|| {
-                    uldc_cbv_handle(&mut self.s, PROMO_CBV_SPACE, PROMO_DELTA_REGISTER, 16)
-                });
-            let zero = self.s.m.i32(0);
-            let word = self.s.op(
-                c,
-                "cbufferLoadLegacy.i32",
-                Attr::ReadOnly,
-                self.s.t.cbuf_ret,
-                59,
-                &[deltas, zero],
-            );
-            let word = self.s.m.extract(c, word, 0);
-            let shift = self.s.m.i32(4 * u32::from(reg));
-            let nibble = self.s.m.bin(c, Bin::LShr, word, shift);
-            let mask = self.s.m.i32(15);
-            let delta = self.s.m.bin(c, Bin::And, nibble, mask);
-            let mut row = None;
-            for k in 0..count {
-                let byte = base + 4 * k;
-                let index = byte / 16;
-                if row.is_none_or(|(prev, _)| prev != index) {
-                    let imm = self.s.m.i32(index);
-                    let index_v = self.s.m.bin(c, Bin::Add, delta, imm);
-                    let value = self.s.op(
-                        c,
-                        "cbufferLoadLegacy.i32",
-                        Attr::ReadOnly,
-                        self.s.t.cbuf_ret,
-                        59,
-                        &[h, index_v],
-                    );
-                    row = Some((index, value));
-                }
-                let value = self.s.m.extract(c, row.unwrap().1, (byte / 4) % 4);
-                self.write(inst, Reg::S(code + k as u8), value, None);
-            }
-            return Ok(());
-        }
         if let Some((h, at)) = self.table_constants(src, end)? {
             self.note_constants(src, end);
             if super::smem_vec() && constant.is_none() && count > 1 {
@@ -19113,14 +19008,39 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            // A sampler's descriptor: no program reads its dwords as numbers, so where one
-            // meets numbers at a join the register is dead on that path (`dead`), as a
-            // descriptor's address or format is.
+            // A sampler's descriptor: when never read as numeric data (only handed to
+            // sampler instructions), leave it stale without refusing or allocating an SRV.
+            // When read as numbers (`W15D-4`), load its raw dwords from the companion
+            // `ByteAddressBuffer` SRV (`t0, space4`, `LARP_SAMPLER_DATA_SRV=0` kill-switch).
             let sampler = self.readers.sampler_loads.contains(&site);
             if sampler {
-                self.stale.extend(inst.writes.iter().map(|w| w.1));
-                record_sampler_as_data_refusal(inst.machine.offset);
-                return Err("a sampler's descriptor read as data");
+                if !self.read_as_numbers(site, inst) {
+                    for w in &inst.writes {
+                        self.vals.insert(w.1, Val::Missing(OTHER));
+                        self.stale.insert(w.1);
+                    }
+                    return Ok(());
+                }
+                if !sampler_data_srv_enabled() {
+                    self.stale.extend(inst.writes.iter().map(|w| w.1));
+                    record_sampler_as_data_refusal(inst.machine.offset);
+                    return Err("a sampler's descriptor read as data");
+                }
+                let Ok(addr) = self.sampler_data_byte_addr(inst, site) else {
+                    self.stale.extend(inst.writes.iter().map(|w| w.1));
+                    record_sampler_as_data_refusal(inst.machine.offset);
+                    return Err("a sampler's descriptor read as data");
+                };
+                let h = self
+                    .s
+                    .raw_srv_handle_in_space(SAMPLER_DATA_SPACE, SAMPLER_DATA_SLOT);
+                let mut out = Vec::with_capacity(count as usize);
+                self.raw_load_dwords(self.cur, h, addr, None, count, &mut out);
+                for (k, x) in out.into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                record_sampler_as_data_resolved(inst.machine.offset);
+                return Ok(());
             }
             // A buffer view the code only takes the address of, to walk
             // the memory behind it (a ray-tracing structure): the address
@@ -21070,15 +20990,6 @@ impl<'a> Lower<'a> {
             };
             LIST_READS.with_borrow_mut(|c| c[why as usize] += 1);
         }
-        // Opt-in `W14D-4`: flat descriptor table CBV in `FLAT_TABLE_SPACE` (`b<slot>, space3`).
-        if uldc_config().0
-            && !sampler
-            && root == RootType::Table
-            && let Some((slot, entry)) = self.static_table_entry(load, first)
-            && let Some(value) = self.flat_table_word(slot, entry)
-        {
-            return Ok(value);
-        }
         // A view table's fixed 32-byte-aligned entry: read its list word directly from root
         // constants (`LARP_USER_TABLE_WORDS`) when within `WORD_BUDGET` (`02-larpcity #324`).
         if root == RootType::Table
@@ -21473,78 +21384,43 @@ impl<'a> Lower<'a> {
         Ok((r, enable))
     }
 
-    fn static_table_entry(&self, load: Site, first: u8) -> Option<(u8, u32)> {
-        let a = *self.scalar.get(&load)?;
-        if a.dynamic.is_some() || self.x.res.waterfall.loads.contains(&load) {
-            return None;
-        }
-        let rp = self
-            .x
-            .native
-            .layout
-            .get(a.param)
-            .filter(|p| p.root == RootType::Table)?;
-        let dword = a.offset / 4 + u32::from(first);
-        dword.is_multiple_of(8).then_some((rp.slot, dword / 8))
-    }
-
-    fn flat_table_word(&mut self, slot: u8, entry: u32) -> Option<V> {
-        if !promoted_cbv_bounds() || entry >= FLAT_TABLE_MAX_ENTRIES {
-            return None;
-        }
-        let cap = if self.x.native.stage == HwStage::Cs {
-            8
-        } else {
-            4
+    /// Byte offset (4-byte aligned) into the companion `t0, space4` sampler-data raw SRV
+    /// (`W15D-4`) for a scalar load of a sampler descriptor read as numeric data.
+    fn sampler_data_byte_addr(&mut self, inst: &Inst, site: Site) -> Result<V, Why> {
+        let Fields::Smem {
+            base,
+            offset,
+            soffset,
+            ..
+        } = &inst.fields
+        else {
+            return Err("a sampler's descriptor read as data");
         };
-        if let Some((_, reach)) = self.uldc.flat_tables.iter_mut().find(|(s, _)| *s == slot) {
-            *reach = (*reach).max(entry + 1);
-        } else {
-            if self.uldc.flat_tables.len() >= cap {
-                return None;
-            }
-            self.uldc.flat_tables.push((slot, entry + 1));
-        }
-        let h = *self
-            .uldc_handles
-            .entry((FLAT_TABLE_SPACE, slot))
-            .or_insert_with(|| uldc_cbv_handle(&mut self.s, FLAT_TABLE_SPACE, slot, 65_536));
-        let row = self.s.m.i32(entry / 4);
-        let value = self.s.op(
-            self.cur,
-            "cbufferLoadLegacy.i32",
-            Attr::ReadOnly,
-            self.s.t.cbuf_ret,
-            59,
-            &[h, row],
-        );
-        Some(self.s.m.extract(self.cur, value, entry % 4))
-    }
-
-    fn promote_cbv(&mut self, table_slot: u8, entry: u32, end: u32) -> Option<u8> {
-        if !promoted_cbv_bounds() || end > PROMO_CBV_MAX_BYTES {
-            return None;
-        }
-        if let Some(existing) = self
-            .uldc
-            .promo_cbvs
-            .iter_mut()
-            .find(|p| p.table_slot == table_slot && p.entry == entry)
+        let c = self.cur;
+        let mut addr = if let Operand::Scalar { code, .. } = *base
+            && let Some(bval) = inst.read(Reg::S(code))
+            && let Ok(a) = self.i32_of(bval)
         {
-            existing.max_bytes = existing.max_bytes.max(end);
-            return Some(existing.reg);
-        }
-        if self.uldc.promo_cbvs.len() >= usize::from(PROMO_DELTA_REGISTER) {
-            return None;
-        }
-        let reg = self.uldc.promo_cbvs.len() as u8;
-        self.uldc.promo_cbvs.push(PromoCbv {
-            reg,
-            table_slot,
-            entry,
-            max_bytes: end,
-        });
-        Some(reg)
+            let k = self.s.m.i32(*offset as u32);
+            let mut sum = self.s.m.bin(c, Bin::Add, a, k);
+            if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+                let so = self.operand(inst, soffset)?;
+                sum = self.s.m.bin(c, Bin::Add, sum, so);
+            }
+            sum
+        } else if let Some(a) = self.scalar.get(&site).copied() {
+            let mut sum = self.s.m.i32(a.offset);
+            if let Some(dval) = a.dynamic {
+                let d = self.i32_of(dval)?;
+                sum = self.s.m.bin(c, Bin::Add, sum, d);
+            }
+            sum
+        } else {
+            return Err("a sampler's descriptor read as data");
+        };
+        let whole = self.s.m.i32(!3u32);
+        addr = self.s.m.bin(c, Bin::And, addr, whole);
+        Ok(addr)
     }
 
     /// The matched program has one SSA definition for this weight (`67-moist-larp` `0b06b117`,
@@ -32586,105 +32462,7 @@ mod peg_wave1_tests {
         }
     }
 
-    #[test]
-    fn w14d4_uldc_defaults_off_and_root_budget_checks() {
-        use super::super::bitcode::{Bin, Module};
-        use super::{PromoCbv, TEST_PROMOTED_CBV_BOUNDS, TEST_ULDC, UldcBindings, uldc_config};
-        assert_eq!(uldc_config(), (false, false));
-        let layout = UldcBindings {
-            flat_tables: vec![(3, 32)],
-            promo_cbvs: vec![PromoCbv {
-                reg: 0,
-                table_slot: 3,
-                entry: 1,
-                max_bytes: 16,
-            }],
-        };
-        assert_eq!(layout.root_dwords(), 8);
-        assert!(layout.fits_root(56));
-        assert!(!layout.fits_root(57));
-
-        // Verify `Module::uses_promo_nibble` detects the `(word >> shift) & 15` sequence.
-        let mut m = Module::default();
-        let blk = m.new_block();
-        let word = m.i32(0x1234);
-        let shift = m.i32(4);
-        let mask = m.i32(15);
-        assert!(!m.uses_promo_nibble());
-        let shifted = m.bin(blk, Bin::LShr, word, shift);
-        let _nibble = m.bin(blk, Bin::And, shifted, mask);
-        assert!(m.uses_promo_nibble());
-
-        // End-to-end Lowered.uldc check for `W14D-4` guarded by `W14D-2`.
-        let to_bytes = |ws: &[u32]| -> Vec<u8> { ws.iter().flat_map(|w| w.to_le_bytes()).collect() };
-        // s_mov_b32 s1, 0; s_load_dwordx4 s[4:7], s[0:1], 0x20; s_buffer_load_dword s8, s[4:7], 0x0; s_endpgm
-        let fixed_cbv = [0xBE81_0380u32, 0xF408_0100, 0xFA00_0020, 0xF420_0202, 0xFA00_0000, 0xBF81_0000];
-        let dyn_cbv = [0xBE81_0380u32, 0xF408_0100, 0xFA00_0020, 0xF420_0202, 0x0A00_0000, 0xBF81_0000];
-        let run_cbv = |words: &[u32], uldc: (bool, bool), bounds: bool| -> super::Lowered {
-            let prev_u = TEST_ULDC.replace(Some(uldc));
-            let prev_b = TEST_PROMOTED_CBV_BOUNDS.replace(Some(bounds));
-            let code = to_bytes(words);
-            let native = crate::native::NativeProgram {
-                stage: crate::HwStage::Cs,
-                wave64: true,
-                vgprs: 8,
-                layout: vec![crate::native::RootParam {
-                    root: crate::native::RootType::Table,
-                    table_offset_dwords: 0,
-                    sgprs: 1,
-                    base_register: 0,
-                    user_data: 0,
-                    slot: 1,
-                }],
-                used: vec![crate::native::UsedResource {
-                    root: crate::native::RootType::Table,
-                    user_data: 0,
-                    table_offset_dwords: 8,
-                    kind: crate::native::ResourceType::Cbv,
-                    stride: 0,
-                    lower_bound: 0,
-                    dwords: 4,
-                    slot: 1,
-                }],
-                io: crate::native::StageIo::Cs(crate::native::ComputeIo {
-                    rsrc2: 0,
-                    threads: [64, 1, 1],
-                }),
-                code,
-            };
-            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
-            let st = crate::structure::structure(&p).expect("st");
-            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
-            let io = crate::io::raise(&p, &native).expect("io");
-            let parts = super::Parts {
-                native: &native,
-                p: &p,
-                st: &st,
-                io: &io,
-                res: &res,
-                inputs: Vec::new(),
-                outputs: Vec::new(),
-                prims: Vec::new(),
-                mesh_stride: 0,
-            };
-            let out = super::lower(&parts).expect("lower");
-            TEST_ULDC.set(prev_u);
-            TEST_PROMOTED_CBV_BOUNDS.set(prev_b);
-            out
-        };
-        let off = run_cbv(&fixed_cbv, (false, false), true);
-        assert_eq!(off.uldc.root_dwords(), 0);
-        let flat = run_cbv(&fixed_cbv, (true, false), true);
-        assert_eq!(flat.uldc.flat_tables, vec![(1, 2)]);
-        assert!(flat.uldc.promo_cbvs.is_empty());
-        let promo = run_cbv(&fixed_cbv, (false, true), true);
-        assert_eq!(promo.uldc.promo_cbvs.len(), 1);
-        assert_eq!(promo.uldc.promo_cbvs[0].entry, 1);
-        let unguarded = run_cbv(&fixed_cbv, (false, true), false);
-        assert!(unguarded.uldc.promo_cbvs.is_empty(), "W14D-2=0 must refuse ULDC promotion");
-        let computed = run_cbv(&dyn_cbv, (false, true), true);
-        assert!(computed.uldc.promo_cbvs.is_empty(), "computed soffset must refuse ULDC promotion");
-    }
+    // Tombstone (W14D-4 Bucket 4): `w14d4_uldc_defaults_off_and_root_budget_checks` deleted with dead `LARP_*_ULDC` code.
 
     #[test]
     fn w14d6_lamp_array_kind_is_specific_to_one_instruction() {
@@ -32791,11 +32569,184 @@ mod peg_wave1_tests {
 
     #[test]
     fn w15d4_sampler_as_data_refusal_counter_increments() {
-        use super::{record_sampler_as_data_refusal, sampler_as_data_refusals};
+        use super::{
+            record_sampler_as_data_refusal, record_sampler_as_data_resolved,
+            sampler_as_data_refusals, sampler_as_data_resolved,
+        };
         let before = sampler_as_data_refusals();
         let after_call = record_sampler_as_data_refusal(0x42);
         let after = sampler_as_data_refusals();
         assert!(after_call > before);
         assert!(after >= after_call);
+        let r_before = sampler_as_data_resolved();
+        let r_after_call = record_sampler_as_data_resolved(0x44);
+        assert!(r_after_call > r_before);
+        assert!(sampler_as_data_resolved() >= r_after_call);
+    }
+
+    #[test]
+    fn w15d4_sampler_data_srv_resolves_to_space4_and_validates() {
+        use super::{
+            SAMPLER_DATA_SLOT, SAMPLER_DATA_SPACE, TEST_SAMPLER_DATA_SRV,
+            sampler_as_data_refusals, sampler_as_data_resolved,
+        };
+        let psv_has_srv = |dxil: &[u8], space: u32, reg: u32| -> bool {
+            let Ok(c) = crate::dxbc::Container::parse(dxil) else {
+                return false;
+            };
+            let Some(p) = c.part(crate::dxbc::FourCC::PSV0) else {
+                return false;
+            };
+            let u32_at = |at: usize| -> Option<u32> {
+                Some(u32::from_le_bytes(p.data.get(at..at + 4)?.try_into().ok()?))
+            };
+            let Some(info_sz) = u32_at(0).map(|n| n as usize) else {
+                return false;
+            };
+            let pos = 4 + info_sz;
+            let Some(cnt) = u32_at(pos).map(|n| n as usize) else {
+                return false;
+            };
+            if cnt == 0 {
+                return false;
+            }
+            let Some(stride) = u32_at(pos + 4).map(|n| n as usize) else {
+                return false;
+            };
+            if stride < 24 {
+                return false;
+            }
+            (0..cnt).any(|i| {
+                let b = pos + 8 + i * stride;
+                u32_at(b) == Some(4)
+                    && u32_at(b + 4) == Some(space)
+                    && u32_at(b + 8).is_some_and(|lo| lo <= reg)
+                    && u32_at(b + 12).is_some_and(|hi| reg <= hi)
+            })
+        };
+        let to_bytes = |ws: &[u32]| -> Vec<u8> { ws.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let build_case = |read_as_data: bool| -> Vec<u8> {
+            let mut ws = vec![
+                0xBE81_0380u32, // s_mov_b32 s1, 0 (high half of SamplerHeap s[0:1])
+                0xBE83_0380,    // s_mov_b32 s3, 0 (high half of Table s[2:3])
+                0xF408_0100,    // s_load_dwordx4 s[4:7], s[0:1], 0x10 (sampler)
+                0xFA00_0010,
+                0xF40C_0201,    // s_load_dwordx8 s[8:15], s[2:3], 0x20 (image SRV)
+                0xFA00_0020,
+                0xF408_0401,    // s_load_dwordx4 s[16:19], s[2:3], 0x40 (raw UAV)
+                0xFA00_0040,
+                0x7E00_0280,    // v_mov_b32 v0, 0
+                0x7E02_0280,    // v_mov_b32 v1, 0
+                0xF09C_0108,    // image_sample_lz v2, v[0:1], s[8:15], s[4:7] dmask:1 dim:2D
+                0x0022_0200,
+            ];
+            if read_as_data {
+                // v_add_u32_e32 v2, s4, v2 (reads sampler dword 0 as numeric data)
+                ws.push(0x4A04_0404);
+            }
+            // buffer_store_dword v2, off, s[16:19], 0
+            ws.push(0xE070_0000);
+            ws.push(0x8004_0200);
+            ws.push(0xBF81_0000); // s_endpgm
+            to_bytes(&ws)
+        };
+        let run = |code: Vec<u8>, enabled: bool| -> Result<super::Lowered, crate::ShaderError> {
+            let prev = TEST_SAMPLER_DATA_SRV.replace(Some(enabled));
+            let native = crate::native::NativeProgram {
+                stage: crate::HwStage::Cs,
+                wave64: true,
+                vgprs: 8,
+                layout: vec![
+                    crate::native::RootParam {
+                        root: crate::native::RootType::SamplerHeap,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    crate::native::RootParam {
+                        root: crate::native::RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 2,
+                        slot: 1,
+                    },
+                ],
+                used: vec![
+                    crate::native::UsedResource {
+                        root: crate::native::RootType::Table,
+                        user_data: 2,
+                        table_offset_dwords: 8,
+                        kind: crate::native::ResourceType::Srv,
+                        stride: 0,
+                        lower_bound: 0,
+                        dwords: 8,
+                        slot: 1,
+                    },
+                    crate::native::UsedResource {
+                        root: crate::native::RootType::Table,
+                        user_data: 2,
+                        table_offset_dwords: 16,
+                        kind: crate::native::ResourceType::Uav,
+                        stride: 0,
+                        lower_bound: 0,
+                        dwords: 4,
+                        slot: 1,
+                    },
+                ],
+                io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                    rsrc2: 0,
+                    threads: [64, 1, 1],
+                }),
+                code,
+            };
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+            let st = crate::structure::structure(&p).expect("st");
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            let io = crate::io::raise(&p, &native).expect("io");
+            let parts = super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower(&parts);
+            TEST_SAMPLER_DATA_SRV.set(prev);
+            out
+        };
+
+        // 1. Live sampler-as-data load resolves to `t0, space4`, zero `space2` SRV collision, validates via dxil.dll.
+        let r0 = sampler_as_data_resolved();
+        let f0 = sampler_as_data_refusals();
+        let mut ok = run(build_case(true), true).expect("sampler-as-data must lower via t0,space4");
+        assert!(sampler_as_data_resolved() > r0, "expected SAMPLER_AS_DATA_RESOLVED increment");
+        assert_eq!(sampler_as_data_refusals(), f0, "resolved path must not increment refusals");
+        assert!(psv_has_srv(&ok.dxil, SAMPLER_DATA_SPACE, u32::from(SAMPLER_DATA_SLOT)));
+        assert!(!psv_has_srv(&ok.dxil, 2, u32::from(SAMPLER_DATA_SLOT)));
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut ok.dxil).expect("space4 sampler-data DXIL failed dxil.dll validation");
+        }
+
+        // 2. Kill-switch `LARP_SAMPLER_DATA_SRV=0` refuses and increments `SAMPLER_AS_DATA_REFUSALS`.
+        let err = run(build_case(true), false).err().expect("kill-switch must refuse");
+        assert!(err.to_string().contains("sampler's descriptor read as data"), "got: {err}");
+        assert!(sampler_as_data_refusals() > f0);
+
+        // 3. Sampler only passed to image_sample (not read as data): no refusal, no space4 SRV.
+        let r1 = sampler_as_data_resolved();
+        let f1 = sampler_as_data_refusals();
+        let dead = run(build_case(false), true).expect("dead sampler load must succeed");
+        assert_eq!(sampler_as_data_resolved(), r1);
+        assert_eq!(sampler_as_data_refusals(), f1);
+        assert!(!psv_has_srv(&dead.dxil, SAMPLER_DATA_SPACE, u32::from(SAMPLER_DATA_SLOT)));
     }
 }
