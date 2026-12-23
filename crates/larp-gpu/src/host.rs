@@ -6829,8 +6829,10 @@ unsafe fn acquire_dred_settings() -> Option<(ID3D12DeviceRemovedExtendedDataSett
 }
 
 fn create() -> windows::core::Result<Host> {
-    // Before D3D12CreateDevice: start the bounded failure-report deadline thread (`W17A-5`).
+    // Before D3D12CreateDevice: start the bounded failure-report deadline thread (`W17A-5`)
+    // and wire stall-time device-removal checks into `stall.rs`.
     crate::host_ending::prepare();
+    crate::stall::removal_check_from(|_, _| fail_if_removed_in_stall());
     // Before any D3D12 call: preview runtime for SM 6.10 position fetch (`LARP_RT_POSITION_FETCH=1`).
     crate::posfetch::before_device();
     // Before the device: vkd3d-proton reads its options when it is made.

@@ -187,7 +187,7 @@ impl TitleView {
     }
 
     /// Its layout right behind the program that has it bound.
-    fn layout_behind(&self, _list: &HostList) -> Option<u32> {
+    fn layout_behind(&self, list: &HostList) -> Option<u32> {
         if self.binding == Binding::None {
             return None;
         }
@@ -197,7 +197,7 @@ impl TitleView {
                 if copy.rest().is_some() {
                     return copy.layout_of(0);
                 }
-                crate::rrraw::compat::layout_behind(copy, self.binding)
+                crate::rrraw::compat::layout_behind_on(list, copy, self.binding)
                     .filter(|&layout| layout != barriers::LAYOUT_UNDEFINED)
             }
         }
@@ -824,7 +824,7 @@ pub(crate) struct Place {
 
 impl Place {
     pub(crate) fn of(list: &HostList) -> Self {
-        Self { list: list.id(), called: None }
+        Self { list: list.id(), called: crate::list::translating() }
     }
 
     fn called(&self) -> u64 {

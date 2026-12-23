@@ -3531,7 +3531,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "requires coordinator dlss::dlss_chosen() and ask_upscaler hold glue on unowned dlss.rs"]
     fn beer_leaves_the_run_at_a_frame_reset_and_holds_the_menus_until_the_title_filters_again() {
         if !alone("LARP_TEST_RR_RAW_STAND_DOWN", &[]) {
             return;

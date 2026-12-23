@@ -36,7 +36,6 @@ thread_local! {
 }
 
 /// Active deferred-recording call token on this thread, if any (`rrraw::guides::surfaces::Place::of`).
-#[allow(dead_code)]
 pub(crate) fn translating() -> Option<Called> {
     TRANSLATING.with_borrow(Clone::clone)
 }

@@ -28,6 +28,7 @@ const NOT_TRANSLATION: &[&str] = &[
     "LARP_AUDIT_DIR",
     "LARP_AUDIT_MAX_WAVE",
     "LARP_AUDIT_OUT",
+    "LARP_CORPUS",
     "LARP_D3D12_ADAPTER",
     "LARP_D3D12_DEBUG",
     "LARP_DXC_DIR",
@@ -39,13 +40,17 @@ const NOT_TRANSLATION: &[&str] = &[
     "LARP_HDR_TEST_OUTPUT",
     "LARP_PASS_STATS",
     "LARP_PRINT_AFTER",
+    "LARP_PROBE_ALL",
     "LARP_REPLAY_DIR",
+    "LARP_SHADER_RULES_TABLES_DIGEST",
     "LARP_SHADER_SOURCES",
     "LARP_SHADER_SOURCE_FILES",
     "LARP_TEST_HEATHAZE_DIR",
+    "LARP_TEST_SINK_LCA_EXPECT",
     "LARP_TEST_STATIC_TUNE_MODE",
     "LARP_TEST_TOP_CS_DIR",
     "LARP_TEST_TOP_CS_OUT",
+    "LARP_TEST_W14D8_EXPECT",
     "LARP_VERIFY",
     "LARP_WARP",
 ];
@@ -78,7 +83,7 @@ fn named() -> BTreeMap<String, usize> {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
-            for prefix in ["LARP_", "RAVANA_"] {
+            for prefix in ["LARP_", "RAVANA_", "VCRR_"] {
                 let needle = format!("\"{prefix}");
                 for (at, _) in text.match_indices(&needle) {
                     let rest = &text[at + 1..];

@@ -988,7 +988,6 @@ fn ours_status(target: Target) -> String {
 }
 
 pub use extra::{raw_reflections_active, set_by_menu, shader_heap_is};
-pub(crate) use file::{read_ini_for_cas, save_ini_checked};
 
 /// Cached `raw_reflections` menu choice (`menu_style.ini`, default `true` = on).
 static RAW_REFLECTIONS: AtomicBool = AtomicBool::new(true);

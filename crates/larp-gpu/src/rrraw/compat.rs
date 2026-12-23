@@ -3,8 +3,6 @@
 //! `resource.rs`, `vendor.rs`, `descriptor/host.rs`, `list.rs`) untouched until
 //! the coordinator wires final glue.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{Interface, s};
 
@@ -162,6 +160,7 @@ pub(crate) fn record_mixed_enhanced(
 
 /// Returns a `HostTexture` wrapper's layout hint when the list tracks it; falls back to
 /// `LAYOUT_COMMON` for legacy callers without a `&HostList`.
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn layout_behind(copy: &crate::resource::HostTexture, _binding: super::Binding) -> Option<u32> {
     copy.layout_of(0).or(Some(LAYOUT_COMMON))
@@ -169,7 +168,6 @@ pub(crate) fn layout_behind(copy: &crate::resource::HostTexture, _binding: super
 
 /// Real per-list layout lookup backed by `HostList::layout_behind` (`W17D-1`).
 #[inline]
-#[allow(dead_code)] // For `rrraw.rs` / `guides/surfaces.rs` follow-up callers.
 pub(crate) fn layout_behind_on(
     list: &HostList,
     copy: &std::sync::Arc<crate::resource::HostTexture>,
@@ -297,58 +295,42 @@ pub(crate) fn wait_for_test(host: &crate::host::Host, lists: &[&HostList]) {
     }
 }
 
-/// Checks whether the user chose DLSS (non-FSR, non-XeSS) before full `dlss.rs` glue lands.
+/// Checks whether the user chose DLSS (backed by `dlss::dlss_chosen()`).
 #[inline]
 pub(crate) fn dlss_chosen() -> bool {
-    let up = crate::dlss::upscaler();
-    if up != crate::dlss::OWN {
-        return matches!(up, crate::dlss::DLSS | crate::dlss::DLSS_RR);
-    }
-    let env = std::env::var("LARP_UPSCALER").ok().unwrap_or_default();
-    let low = env.trim().to_ascii_lowercase();
-    !matches!(low.as_str(), "fsr" | "fsr3" | "fsr4" | "xess" | "off" | "none" | "taau" | "game")
+    crate::dlss::dlss_chosen()
 }
 
-/// Current live render size `(w, h)` from `dlss::live_sizes()`.
+/// Current live render size `(w, h)` (backed by `dlss::raw_render()`).
 #[inline]
 pub(crate) fn raw_render() -> Option<[u32; 2]> {
-    TEST_RAW_RENDER.with(|r| r.get()).or_else(|| crate::dlss::live_sizes().map(|(render, _)| render))
-}
-
-thread_local! {
-    static TEST_RAW_RENDER: std::cell::Cell<Option<[u32; 2]>> = const { std::cell::Cell::new(None) };
+    crate::dlss::raw_render()
 }
 
 #[cfg(test)]
 pub(crate) fn set_test_raw_render(size: [u32; 2]) {
-    TEST_RAW_RENDER.set(Some(size));
+    crate::dlss::raw_render_for_test(size);
 }
 
 pub(crate) mod rr_bridge {
-    use super::*;
-
-    static GIVEN_UP: AtomicBool = AtomicBool::new(false);
-    static CREATION_FAILED: AtomicU32 = AtomicU32::new(0);
-
     #[inline]
     pub(crate) fn own_choice() -> bool {
-        // Native NVIDIA DLSS-RR (not FSR-RR / WrongGPU fallback).
-        crate::rr::asked() && crate::rr::active_backend().is_none()
+        crate::rr::own_choice()
     }
 
     #[inline]
     pub(crate) fn given_up() -> bool {
-        GIVEN_UP.load(Relaxed)
+        crate::rr::given_up()
     }
 
     #[inline]
-    pub(crate) fn creation_failed() -> bool {
-        CREATION_FAILED.load(Relaxed) != 0
+    pub(crate) fn creation_failed() {
+        crate::rr::creation_failed();
     }
 
     #[inline]
     pub(crate) fn release_raw_picture() {
-        crate::rr::release_guides();
+        crate::rr::release_raw_picture();
     }
 }
 
@@ -367,7 +349,7 @@ impl crate::rr::Backend {}
 /// Shim for `rr::own_choice` exposed cleanly inside `compat`.
 #[inline]
 pub(crate) fn rr_own_choice() -> bool {
-    crate::rr::asked() && crate::rr::active_backend().is_none()
+    crate::rr::own_choice()
 }
 
 /// Safe `buffer_copy` helper over `descriptor::host::buffer_range` returning `(shadow, addr, size)`.
