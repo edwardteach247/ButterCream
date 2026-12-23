@@ -5,9 +5,10 @@
     Stage 1 compiles an instrumented release binary (`lto="thin"`, `codegen-units=16`, `--cfg larp_pgo_gen`)
     so cross-crate inlining and CFG hashes stay closely aligned with Stage 2 while keeping Stage 1
     parallel and fast, and `bench_ipc` explicitly flushes `__llvm_profile_write_file()` before
-    `std::process::exit(0)` on Windows. Training runs execute `tour-explosion maxfps144`, `tour-explosion 1440p`,
-    and `tour-explosion infgpu` (CPU-bound hot paths + full multi-biome city tour + viper_bench vehicle-spawn &
-    explosion chaos) against an isolated `LARP_CACHE_DIR`. `llvm-profdata merge` combines all `.profraw` files
+    `std::process::exit(0)` on Windows. Training runs execute `tour-explosion_highway` (single-boot 8 scenes:
+    `keys_clear_noon` -> 3x cold `HighwayGlide` [`63.5 / 75.5 / 151.0 m/s`] -> 4x Vice City explosion chaos)
+    across `maxfps144`, `1440p`, and `infgpu` (CPU-bound hot paths + full multi-biome city tour + high-speed
+    asset streaming + viper_bench vehicle-spawn & explosion chaos) against an isolated `LARP_CACHE_DIR`. `llvm-profdata merge` combines all `.profraw` files
     into `merged.profdata`. Stage 2 compiles the final PGO + `x86-64-v3` release binary (default `lto="thin"`,
     `codegen-units=16`, `-HotCallsiteThreshold 0` — proven V6 uProf `inst_access` winner: `-7.94 MB` exe,
     `+2.9 FPS` `infgpu` [`60.9 FPS` / `30.4` 1%], `+1.0 FPS` `maxfps`, `40.3 FPS` `1440p` by eliminating
@@ -85,6 +86,8 @@ try {
 
         $profPat = Join-Path $PgoDir 'larp-train-%p-%m.profraw'
         $benchScript = Join-Path $repoRoot 'scripts\bench\buttercream-bench.ps1'
+        $combinedTourHelper = Join-Path $repoRoot 'scripts\bench\new-combined-tour.ps1'
+        $combinedTour = & $combinedTourHelper -OutPath (Join-Path $PgoDir 'explosion_highway.txt')
         $larpExe = Join-Path $repoRoot 'target\release\larp.exe'
 
         Write-Host "[build-pgo] Ensuring warm PSO cache in '$CacheDir' before training..."
@@ -104,8 +107,8 @@ try {
         }
         if ($precompileExit -ne 0) { throw "PGO precompile --if-needed failed (exit $precompileExit)." }
 
-        Write-Host '[build-pgo] Training 1/3: tour-explosion maxfps (144 Hz)...'
-        & $benchScript -Tour explosion -Profile release -Mode maxfps -Cycle 0 -Label pgo-train-explosion-maxfps144 -OutRoot $TrainOutRoot -ExtraEnv @{
+        Write-Host '[build-pgo] Training 1/3: tour-explosion_highway maxfps (144 Hz, 8 scenes incl. 3x cold HighwayGlide)...'
+        & $benchScript -Tour $combinedTour -Profile release -Mode maxfps -Cycle 0 -Label pgo-train-explosion-hwy-maxfps144 -OutRoot $TrainOutRoot -ExtraEnv @{
             LARP_CACHE_DIR    = $CacheDir
             LARP_WARM         = $WarmMode
             LARP_FRAME_RATE   = '144'
@@ -113,16 +116,16 @@ try {
         }
         if ($LASTEXITCODE -ne 0) { throw "Training tour 1 failed (exit $LASTEXITCODE)." }
 
-        Write-Host '[build-pgo] Training 2/3: tour-explosion 1440p...'
-        & $benchScript -Tour explosion -Profile release -Mode 1440p -Cycle 0 -Label pgo-train-explosion-1440p -OutRoot $TrainOutRoot -ExtraEnv @{
+        Write-Host '[build-pgo] Training 2/3: tour-explosion_highway 1440p (8 scenes incl. 3x cold HighwayGlide)...'
+        & $benchScript -Tour $combinedTour -Profile release -Mode 1440p -Cycle 0 -Label pgo-train-explosion-hwy-1440p -OutRoot $TrainOutRoot -ExtraEnv @{
             LARP_CACHE_DIR    = $CacheDir
             LARP_WARM         = $WarmMode
             LLVM_PROFILE_FILE = $profPat
         }
         if ($LASTEXITCODE -ne 0) { throw "Training tour 2 failed (exit $LASTEXITCODE)." }
 
-        Write-Host '[build-pgo] Training 3/3: tour-explosion infgpu (CPU-bound hot paths)...'
-        & $benchScript -Tour explosion -Profile release -Mode infgpu -Cycle 0 -Label pgo-train-explosion-infgpu -OutRoot $TrainOutRoot -ExtraEnv @{
+        Write-Host '[build-pgo] Training 3/3: tour-explosion_highway infgpu (CPU-bound + streaming hot paths)...'
+        & $benchScript -Tour $combinedTour -Profile release -Mode infgpu -Cycle 0 -Label pgo-train-explosion-hwy-infgpu -OutRoot $TrainOutRoot -ExtraEnv @{
             LARP_CACHE_DIR    = $CacheDir
             LARP_WARM         = $WarmMode
             LLVM_PROFILE_FILE = $profPat

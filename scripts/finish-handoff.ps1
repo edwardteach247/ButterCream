@@ -73,6 +73,7 @@ $packagerBat = Join-Path $workspaceRoot "Package-ButterCream-Release.bat"
 $mirrorPublishPs1 = Join-Path $workspaceRoot "ButterCream-Launcher\Publish-ForgejoRelease.ps1"
 $pgoScript = Join-Path $repoRoot "scripts\build-pgo.ps1"
 $benchScript = Join-Path $repoRoot "scripts\bench\buttercream-bench.ps1"
+$combinedTourHelper = Join-Path $repoRoot "scripts\bench\new-combined-tour.ps1"
 $deltaLedgerPath = Join-Path $BenchOutRoot "handoff_deltas.md"
 
 function Find-LatestBaselineRun([string]$OutRoot, [string]$ModeName, [string]$PreferredPreset) {
@@ -177,22 +178,30 @@ function Build-HandoffDeltaMarkdown([string]$HandoffTitle, [string]$ReleaseTag, 
             if ($cur.scenes -and $base.scenes) {
                 $baseMap = @{}
                 foreach ($bs in $base.scenes) { $baseMap[$bs.scene_id] = $bs }
-                $matched = @($cur.scenes | Where-Object { $baseMap.ContainsKey($_.scene_id) })
-                if ($matched.Count -gt 0) {
+                if (@($cur.scenes).Count -gt 0) {
                     [void]$sb.AppendLine("| Scene | Steady Avg (Delta) | Steady 1% Low (Delta) | Pan Avg (Delta) | Pan 1% Low (Delta) |")
                     [void]$sb.AppendLine("| --- | ---: | ---: | ---: | ---: |")
-                    foreach ($cs in $matched) {
-                        $bs = $baseMap[$cs.scene_id]
-                        $dsAvg = [double]$cs.steady_hold.avg_fps - [double]$bs.steady_hold.avg_fps
-                        $ds1p = [double]$cs.steady_hold.true_1pct_low_fps - [double]$bs.steady_hold.true_1pct_low_fps
-                        $dpAvg = [double]$cs.camera_pan.avg_fps - [double]$bs.camera_pan.avg_fps
-                        $dp1p = [double]$cs.camera_pan.true_1pct_low_fps - [double]$bs.camera_pan.true_1pct_low_fps
-                        [void]$sb.AppendLine(("| ``{0}`` | {1:F1} (``{2}``) | {3:F1} (``{4}``) | {5:F1} (``{6}``) | {7:F1} (``{8}``) |" -f `
-                            $cs.scene_id,
-                            [double]$cs.steady_hold.avg_fps, (Format-Signed $dsAvg "F1"),
-                            [double]$cs.steady_hold.true_1pct_low_fps, (Format-Signed $ds1p "F1"),
-                            [double]$cs.camera_pan.avg_fps, (Format-Signed $dpAvg "F1"),
-                            [double]$cs.camera_pan.true_1pct_low_fps, (Format-Signed $dp1p "F1")))
+                    foreach ($cs in $cur.scenes) {
+                        if ($baseMap.ContainsKey($cs.scene_id)) {
+                            $bs = $baseMap[$cs.scene_id]
+                            $dsAvg = [double]$cs.steady_hold.avg_fps - [double]$bs.steady_hold.avg_fps
+                            $ds1p = [double]$cs.steady_hold.true_1pct_low_fps - [double]$bs.steady_hold.true_1pct_low_fps
+                            $dpAvg = [double]$cs.camera_pan.avg_fps - [double]$bs.camera_pan.avg_fps
+                            $dp1p = [double]$cs.camera_pan.true_1pct_low_fps - [double]$bs.camera_pan.true_1pct_low_fps
+                            [void]$sb.AppendLine(("| ``{0}`` | {1:F1} (``{2}``) | {3:F1} (``{4}``) | {5:F1} (``{6}``) | {7:F1} (``{8}``) |" -f `
+                                $cs.scene_id,
+                                [double]$cs.steady_hold.avg_fps, (Format-Signed $dsAvg "F1"),
+                                [double]$cs.steady_hold.true_1pct_low_fps, (Format-Signed $ds1p "F1"),
+                                [double]$cs.camera_pan.avg_fps, (Format-Signed $dpAvg "F1"),
+                                [double]$cs.camera_pan.true_1pct_low_fps, (Format-Signed $dp1p "F1")))
+                        } else {
+                            [void]$sb.AppendLine(("| ``{0}`` | {1:F1} (``new``) | {2:F1} (``new``) | {3:F1} (``new``) | {4:F1} (``new``) |" -f `
+                                $cs.scene_id,
+                                [double]$cs.steady_hold.avg_fps,
+                                [double]$cs.steady_hold.true_1pct_low_fps,
+                                [double]$cs.camera_pan.avg_fps,
+                                [double]$cs.camera_pan.true_1pct_low_fps))
+                        }
                     }
                     [void]$sb.AppendLine("")
                 }
@@ -205,6 +214,19 @@ function Build-HandoffDeltaMarkdown([string]$HandoffTitle, [string]$ReleaseTag, 
                 [double]$cur.combined.p99_ms, [int]$cur.combined.hitches_50ms, [int]$cur.combined.hitches_100ms))
             [void]$sb.AppendLine(('- Subsystems: CPU Prep `{0:F2} ms` | Peak VRAM `{1:F0} MiB` | Peak Private RAM `{2:F0} MB`' -f `
                 [double]$cur.cpu_prep_avg_ms, [double]$cur.gpu_combined.peak_vram_mb, [double]$cur.ram_private_peak_mb))
+            if ($cur.scenes -and @($cur.scenes).Count -gt 0) {
+                [void]$sb.AppendLine("")
+                [void]$sb.AppendLine("| Scene | Steady Avg | Steady 1% Low | Pan Avg | Pan 1% Low |")
+                [void]$sb.AppendLine("| --- | ---: | ---: | ---: | ---: |")
+                foreach ($cs in $cur.scenes) {
+                    [void]$sb.AppendLine(("| ``{0}`` | {1:F1} | {2:F1} | {3:F1} | {4:F1} |" -f `
+                        $cs.scene_id,
+                        [double]$cs.steady_hold.avg_fps,
+                        [double]$cs.steady_hold.true_1pct_low_fps,
+                        [double]$cs.camera_pan.avg_fps,
+                        [double]$cs.camera_pan.true_1pct_low_fps))
+                }
+            }
             [void]$sb.AppendLine("")
         }
         [void]$sb.AppendLine("- Full report: ``$(Join-Path $r.AfterDir 'report.md')``")
@@ -331,9 +353,20 @@ function Build-ReleaseNotesMarkdown(
         [void]$sb.AppendLine('')
     }
 
-    # 3. Performance increases (Baseline -> After Tour-Explosion results)
+    # 3. Performance increases (Baseline -> After Tour-Explosion / + 3x HighwayGlide results)
     if ($Runs -and $Runs.Count -gt 0) {
-        [void]$sb.AppendLine('## Performance Results (`Tour-Explosion`)')
+        $hasHwy = $false
+        foreach ($r in $Runs) {
+            $cp = Join-Path $r.AfterDir "summary.json"
+            if (Test-Path -LiteralPath $cp -PathType Leaf) {
+                try {
+                    $cj = Get-Content -LiteralPath $cp -Raw -Encoding UTF8 | ConvertFrom-Json
+                    if ($cj.preset -eq "tour-explosion_highway") { $hasHwy = $true; break }
+                } catch {}
+            }
+        }
+        $perfHeading = if ($hasHwy) { '## Performance Results (`Tour-Explosion + 3x HighwayGlide`)' } else { '## Performance Results (`Tour-Explosion`)' }
+        [void]$sb.AppendLine($perfHeading)
         [void]$sb.AppendLine('')
         [void]$sb.AppendLine('| Preset | Avg FPS | 1% Low | Steady Avg | Hitches (>=50ms) | Peak VRAM |')
         [void]$sb.AppendLine('| --- | ---: | ---: | ---: | ---: | ---: |')
@@ -448,15 +481,16 @@ try {
     $dirtyLines = @(& git -c safe.directory=* -C $repoRoot status --porcelain 2>$null)
     $ErrorActionPreference = $prevEap
 
+    $preferredBenchPreset = if ($Tier -eq 3) { "tour-explosion_highway" } else { "tour-explosion" }
     $resolvedBaseMaxFps = $BaselineMaxFpsDir
     $resolvedBase1440p = $Baseline1440pDir
     if (-not $SkipBench) {
         if ([string]::IsNullOrWhiteSpace($resolvedBaseMaxFps)) {
-            $autoMax = Find-LatestBaselineRun $BenchOutRoot "maxfps" "tour-explosion"
+            $autoMax = Find-LatestBaselineRun $BenchOutRoot "maxfps" $preferredBenchPreset
             if ($autoMax) { $resolvedBaseMaxFps = $autoMax.Path }
         }
         if ([string]::IsNullOrWhiteSpace($resolvedBase1440p)) {
-            $auto1440 = Find-LatestBaselineRun $BenchOutRoot "1440p" "tour-explosion"
+            $auto1440 = Find-LatestBaselineRun $BenchOutRoot "1440p" $preferredBenchPreset
             if ($auto1440) { $resolvedBase1440p = $auto1440.Path }
         }
     }
@@ -496,7 +530,7 @@ try {
         }
         if (-not $SkipBench) {
             if ($Tier -eq 3) {
-                Write-Host "  3.  buttercream-bench.ps1 -Tour explosion -Profile release -Mode maxfps (-BaselineDir) AND -Mode 1440p -CaptureWorld (-BaselineDir)"
+                Write-Host "  3.  buttercream-bench.ps1 -Tour explosion_highway.txt (8 scenes: keys_clear_noon -> 3x cold HighwayGlide -> 4x Vice City explosion) -Profile release -Mode maxfps (-BaselineDir) AND -Mode 1440p (-BaselineDir) AND -Tour smoke -Mode 1440p -CaptureWorld"
             } else {
                 $secMode = if ($PrimaryMode -eq "1440p") { "maxfps" } else { "1440p" }
                 Write-Host "  3.  buttercream-bench.ps1 -Tour explosion -Profile release -Mode $PrimaryMode -CaptureWorld (-BaselineDir) AND -Tour smoke -Mode $secMode"
@@ -592,21 +626,24 @@ try {
     if (-not $SkipBench) {
         Write-Host "[3/6] Running Tier $Tier Tour-Explosion verification benchmarks..." -ForegroundColor Cyan
         if ($Tier -eq 3) {
+            $combinedTour = & $combinedTourHelper -OutPath (Join-Path $BenchOutRoot "explosion_highway.txt")
+            Write-Host "[3/6] Running Tier 3 Tour-Explosion + 3x HighwayGlide (8 scenes, single boot)..." -ForegroundColor Cyan
+
             $lblMax = "$safeSlug-$Tag-maxfps"
             $t0 = (Get-Date).ToUniversalTime()
-            $benchArgs = @{ Tour = "explosion"; Profile = "release"; Mode = "maxfps"; Cycle = $Cycle; Label = $lblMax; OutRoot = $BenchOutRoot }
+            $benchArgs = @{ Tour = $combinedTour; Profile = "release"; Mode = "maxfps"; Cycle = $Cycle; Label = $lblMax; OutRoot = $BenchOutRoot }
             if ($resolvedBaseMaxFps) { $benchArgs.BaselineDir = $resolvedBaseMaxFps }
             & $benchScript @benchArgs
-            if ($LASTEXITCODE -ne 0) { throw "Tier 3 maxfps Tour-Explosion failed (exit $LASTEXITCODE)." }
+            if ($LASTEXITCODE -ne 0) { throw "Tier 3 maxfps Tour-Explosion + 3x HighwayGlide failed (exit $LASTEXITCODE)." }
             $afterMax = Find-NewestRunAfter $BenchOutRoot $lblMax $t0
             if ($afterMax) { $recordedRuns += [PSCustomObject]@{ Mode = "maxfps"; AfterDir = $afterMax; BaseDir = $resolvedBaseMaxFps } }
 
             $lbl1440 = "$safeSlug-$Tag-1440p"
             $t1 = (Get-Date).ToUniversalTime()
-            $benchArgs2 = @{ Tour = "explosion"; Profile = "release"; Mode = "1440p"; Cycle = $Cycle; Label = $lbl1440; OutRoot = $BenchOutRoot }
+            $benchArgs2 = @{ Tour = $combinedTour; Profile = "release"; Mode = "1440p"; Cycle = $Cycle; Label = $lbl1440; OutRoot = $BenchOutRoot }
             if ($resolvedBase1440p) { $benchArgs2.BaselineDir = $resolvedBase1440p }
             & $benchScript @benchArgs2
-            if ($LASTEXITCODE -ne 0) { throw "Tier 3 1440p Tour-Explosion failed (exit $LASTEXITCODE)." }
+            if ($LASTEXITCODE -ne 0) { throw "Tier 3 1440p Tour-Explosion + 3x HighwayGlide failed (exit $LASTEXITCODE)." }
             $after1440 = Find-NewestRunAfter $BenchOutRoot $lbl1440 $t1
             if ($after1440) { $recordedRuns += [PSCustomObject]@{ Mode = "1440p"; AfterDir = $after1440; BaseDir = $resolvedBase1440p } }
 
