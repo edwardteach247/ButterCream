@@ -191,10 +191,12 @@ pub(crate) fn hoist_loops_enabled() -> bool {
     hoist_loops_for(asked, crate::emit::by_hash::current_hash())
 }
 
-/// `V7-D2`: `LARP_RETIRE_PROFILE_PINS=1` (default OFF for safe A/B testing with
-/// `visual-guard` + `CardTimes`) retires the 36 redundant `by_hash/profiles.rs` pins
-/// already covered by `OptProfile::Auto`'s generalized register-pressure budgeting
-/// (`23 AggressiveSinkRematWide + 10 WideLoads + 3 BalancedRematWide`).
+/// `V7-D2`: `LARP_RETIRE_PROFILE_PINS=1` (or `LARP_PROFILES_AUTO_BUDGET=1`, default OFF
+/// for safe A/B testing with `visual-guard` + `CardTimes`) retires the 36 redundant
+/// `by_hash/profiles.rs` pins already covered by `OptProfile::Auto`'s generalized
+/// register-pressure budgeting (`23 AggressiveSinkRematWide + 10 WideLoads + 3 BalancedRematWide`).
+/// `LARP_PROFILES_AUTO_BUDGET=1` additionally preserves the 5 replacement-overlapping
+/// hashes in that set (`2561af95`, `48e74d16`, `940c2635`, `d9fcb8a4`, `df11dcd0`).
 const RETIRED_PIN_CANDIDATES: &[u64] = &[
     0x02ff12078399abd9, 0x0a2ea81ca59d6510, 0x19acd330dacc8f32, 0x2561af9577c47289,
     0x2932083e85355dab, 0x3488a0567a9d10df, 0x34b1a6c42a5041a5, 0x407e2119439e40e1,
@@ -205,6 +207,13 @@ const RETIRED_PIN_CANDIDATES: &[u64] = &[
     0x9be0368502fe75a0, 0x9c15f00bc28065f6, 0xa944b2f732760372, 0xc1d64482b14e4034,
     0xc7feccae4e01e454, 0xd6dba265fd10bc2b, 0xd9978c76c746d809, 0xd9fcb8a4425fc59b,
     0xdf11dcd012cd7382, 0xdf4b2c7798c14c90, 0xed734c953c0eac78, 0xf8f50ab85e7b10bb,
+];
+
+/// Hashes in `RETIRED_PIN_CANDIDATES` that also have entries in `shaders/replace/`.
+/// Kept pinned under `LARP_PROFILES_AUTO_BUDGET=1` until replacement retirement completes.
+const REPLACE_OVERLAP_PINS: &[u64] = &[
+    0x2561af9577c47289, 0x48e74d16cbfa45e3, 0x940c2635dc1312f4, 0xd9fcb8a4425fc59b,
+    0xdf11dcd012cd7382,
 ];
 
 static RETIRED_PINS_HIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -223,6 +232,79 @@ pub(crate) fn retire_profile_pins_enabled() -> bool {
     }
     on
 }
+
+/// `V7-D2c`: `LARP_PROFILES_AUTO_BUDGET=1` (default OFF) routes non-replacement-overlapping
+/// audited `OptProfile` pins through `OptProfile::Auto`'s continuous per-loop VGPR budget.
+pub(crate) fn profiles_auto_budget_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| env_switch_opt_in("LARP_PROFILES_AUTO_BUDGET"));
+    if on {
+        RETIRED_PINS_LOGGED.call_once(|| {
+            larp_core::out::stderr(format_args!(
+                "larp-shader: LARP_PROFILES_AUTO_BUDGET=1 active (routing {}/97 redundant OptProfile pins to Auto; keeping {} shaders/replace overlaps pinned)\n",
+                RETIRED_PIN_CANDIDATES.len() - REPLACE_OVERLAP_PINS.len(),
+                REPLACE_OVERLAP_PINS.len()
+            ));
+        });
+    }
+    on
+}
+
+fn should_retire_profile_pin(hash: u64, retire_all: bool, auto_budget: bool) -> bool {
+    if RETIRED_PIN_CANDIDATES.binary_search(&hash).is_err() {
+        return false;
+    }
+    retire_all || (auto_budget && REPLACE_OVERLAP_PINS.binary_search(&hash).is_err())
+}
+
+/// Continuous per-loop VGPR pressure budget (`V7-D2c`) shared by `pressure_sink`,
+/// `pressure_remat`, `hoist_loop_invariant` (`opt.rs`), and `deschoist_loops` (`d2.rs`).
+/// Replaces coarse step cliffs at `400` / `500` instructions and `24` / `72` scalars with
+/// pure-integer monotonic curves anchored to Wave 5E calibrated occupancy zones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LoopVgprBudget {
+    pub licm_live_in_cap: usize,
+    pub deschoist_live_in_cap: usize,
+    pub sink_remat_threshold: usize,
+}
+
+pub(super) fn loop_vgpr_pressure_budget(
+    loop_insts: usize,
+    est_vgprs: usize,
+    loop_backedge_vgprs: usize,
+    restrained: bool,
+) -> LoopVgprBudget {
+    let peak_vgprs = est_vgprs.max(loop_backedge_vgprs);
+    // Normalize loop size over 128..=MEGA_LOOP_INSTS (1500) -> 0..=1000 permille.
+    let size_span = MEGA_LOOP_INSTS.saturating_sub(128).max(1);
+    let size_pm = (loop_insts.saturating_sub(128).saturating_mul(1000) / size_span).min(1000);
+    // Normalize live VGPR pressure over 40..=88 -> 0..=1000 permille.
+    let pressure_pm = (peak_vgprs.saturating_sub(40).saturating_mul(1000) / 48).min(1000);
+    let combined_pm = (pressure_pm * 7 + size_pm * 3) / 10;
+
+    let licm_live_in_cap = if restrained {
+        28usize.saturating_sub((combined_pm * 14) / 1000).max(12)
+    } else {
+        36usize.saturating_sub((combined_pm * 16) / 1000).max(16)
+    };
+    let deschoist_live_in_cap = if restrained {
+        40usize.saturating_sub((combined_pm * 24) / 1000).max(16)
+    } else {
+        48usize.saturating_sub((combined_pm * 20) / 1000).max(24)
+    };
+    // Smooth scalar threshold from 84 (<=40 VGPRs) through 70 (~64 VGPRs) to 56 (>=88 VGPRs).
+    let sink_remat_threshold = 84usize.saturating_sub((pressure_pm * 28) / 1000).max(56);
+
+    LoopVgprBudget {
+        licm_live_in_cap,
+        deschoist_live_in_cap,
+        sink_remat_threshold,
+    }
+}
+
+/// The asphalt road's material pixel program, by its own hash
+/// ([`Module::road_normal_gradients`], `W16B-3` / `01-vodka` `643a8c3` `#1566`).
+const ROAD_MATERIAL: u64 = 0xd4f7_cbbb_f181_e452;
 
 pub(super) const MEGA_LOOP_INSTS: usize = 1500;
 
@@ -455,6 +537,13 @@ struct OptConfig {
     descriptors: DescMode,
     sink_remat: SinkRematMode,
     wide_shifted_loads: bool,
+}
+
+pub(crate) struct RustFinalizeReport {
+    pub flags: u64,
+    pub atomic_groupshared64: bool,
+    /// Dead bindings removed from `dx.resources`, as `(psv_kind, space, lower_bound)`.
+    pub pruned_bindings: Vec<(u8, u32, u32)>,
 }
 
 /// What the instructions a module writes use, of the features a shader
@@ -1711,9 +1800,11 @@ impl Module {
             None
         };
         let mut profile = crate::emit::by_hash::current_opt_profile();
-        if retire_profile_pins_enabled() && profile != crate::emit::by_hash::OptProfile::Auto {
+        let retire_all = retire_profile_pins_enabled();
+        let auto_budget = profiles_auto_budget_enabled();
+        if (retire_all || auto_budget) && profile != crate::emit::by_hash::OptProfile::Auto {
             let h = crate::emit::by_hash::current_hash();
-            if RETIRED_PIN_CANDIDATES.binary_search(&h).is_ok() {
+            if should_retire_profile_pin(h, retire_all, auto_budget) {
                 RETIRED_PINS_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 profile = crate::emit::by_hash::OptProfile::Auto;
             }
@@ -2126,20 +2217,22 @@ impl Module {
                     used_sink_remat = true;
                     p.run(self, "drop_dead", Self::drop_dead);
                 }
-                // V5-C1: DXIL peak-live-scalar pressure-guided sinking & rematerialization.
-                // Runs AFTER `sink_and_rematerialize` strictly on calibrated high-pressure
-                // / spilling shaders (`cfg.sink_remat != None`) so `< 84` VGPR `WideLoads`
-                // shaders preserve full LICM and load-latency hiding while truly spilling
-                // shaders get tight live-range placement and rematerialization.
-                const PRESSURE_SINK_THRESHOLD: usize = 72;
-                const PRESSURE_REMAT_THRESHOLD: usize = 72;
+                // V5-C1 / V7-D2c: continuous DXIL peak-live-scalar pressure-guided sinking
+                // & rematerialization. Runs AFTER `sink_and_rematerialize` strictly on
+                // calibrated high-pressure / spilling shaders (`cfg.sink_remat != None`).
+                let budget = loop_vgpr_pressure_budget(
+                    0,
+                    pressure.est_vgprs,
+                    pressure.loop_backedge_vgprs,
+                    false,
+                );
                 let mut pressure_changed = false;
                 pressure_changed |= p.run(self, "pressure_sink", |m| {
-                    let s = m.pressure_sink(PRESSURE_SINK_THRESHOLD);
+                    let s = m.pressure_sink(budget.sink_remat_threshold);
                     s.sunk_cross_block + s.sunk_intra_block > 0
                 });
                 pressure_changed |= p.run(self, "pressure_remat", |m| {
-                    let r = m.pressure_remat(PRESSURE_REMAT_THRESHOLD);
+                    let r = m.pressure_remat(budget.sink_remat_threshold);
                     r.remat_cross_block + r.remat_intra_block > 0
                 });
                 if pressure_changed {
@@ -2202,6 +2295,12 @@ impl Module {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
             p.run(self, "drop_unused_functions", Self::drop_unused_functions);
+        }
+        // W16B-3 (`01-vodka` `643a8c3`, adapted from #1566 by @rison1337):
+        // after every pass that moves or merges a value, so that the gradients
+        // stay at the join they are made in.
+        if crate::emit::by_hash::current_hash() == ROAD_MATERIAL && !self.blocks.is_empty() {
+            p.run(self, "road_normal_gradients", Self::road_normal_gradients);
         }
         // Last: side-entered loop tail duplication (`17-revive` / `Edynu`, 1/8 budget rollback).
         if passes & TAILS != 0 && !self.blocks.is_empty() {
@@ -6544,16 +6643,245 @@ impl Module {
         any
     }
 
-    /// `V7-D2` (`-instcombine` pre-remat cleanup): folds integer identities exposed
-    /// by `rust_sccp` / `rust_bdce` / `rust_dse` right before `sink_and_rematerialize()`.
+    /// The road material ([`ROAD_MATERIAL`]) reads the normals of its four
+    /// layers each in a branch of its own, all at one of the same two
+    /// parallax-corrected coordinate pairs. Neighbouring pixels can leave
+    /// out different layers, so the implicit gradient of such a read can
+    /// take a pixel that never made the coordinates: a steep normal on a
+    /// single pixel, which flashes dark under headlights.
+    ///
+    /// The gradients of both pairs are made where the pairs join, above
+    /// every branch, and each read takes those of the pair it selects. The
+    /// reads stay in their branches: no more of them, the same views, and
+    /// the same level clamp and sampler bias.
+    ///
+    /// Nothing changes unless all four reads have this shape. Adapted from
+    /// @rison1337's VODKA #1566 (`01-vodka` `643a8c3`, `W16B-3`).
+    fn road_normal_gradients(&mut self) -> bool {
+        let Some(&sample) = self.func_ids.get("dx.op.sample.f32") else {
+            return false;
+        };
+        let reached = self.reached();
+        let blocks = || self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]);
+        let mut joins = HashMap::new();
+        let mut channels = HashMap::<u32, u32>::new();
+        for (block, b) in blocks() {
+            joins.extend(b.phis.iter().map(|&id| (V::Inst(id), block)));
+            for &id in &b.body {
+                if let Op::Extract(V::Inst(read), channel) = self.insts[id as usize].op {
+                    *channels.entry(read).or_default() |= 1 << channel;
+                }
+            }
+        }
+
+        // The normals are the only reads of two channels (dmask 3) at a
+        // selected pair. Register and block numbers differ between hosts.
+        let mut sites = Vec::new();
+        for (block, b) in blocks() {
+            for (at, &id) in b.body.iter().enumerate() {
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                if *f != sample || args.len() != 11 || channels.get(&id) != Some(&3) {
+                    continue;
+                }
+                let (Some(&Op::Select(cond, u, s)), Some(&Op::Select(other, v, t))) =
+                    (self.op_of(args[3]), self.op_of(args[4]))
+                else {
+                    continue;
+                };
+                let uv = [u, v, s, t];
+                let Some(&join) = joins.get(&u) else {
+                    continue;
+                };
+                if cond == other && uv.iter().all(|x| joins.get(x) == Some(&join)) {
+                    sites.push((block, at, id, cond, join, uv));
+                }
+            }
+        }
+        let &[(.., join, uv), _, _, _] = sites.as_slice() else {
+            return false;
+        };
+        let tree = self.dominator_tree();
+        if !sites.iter().all(|&(block, .., j, pairs)| {
+            j == join && pairs == uv && block != join && Self::dominates(&tree.idom, join, block)
+        }) {
+            return false;
+        }
+
+        // At the end of the join's body: below its phis, above its branch.
+        let float = self.float();
+        let gradients = [85, 86].map(|fine| {
+            uv.map(|x| self.emit_dx_op(join, "unary.f32", Attr::ReadNone, float, fine, &[x]))
+        });
+        let undef = self.undef(float);
+        // From the last read of a block to its first: `at` stays right.
+        for &(block, at, id, cond, ..) in sites.iter().rev() {
+            let rest = self.blocks[block].body.split_off(at);
+            let axes = gradients.map(|[u, v, s, t]| {
+                let x = self.select(block, cond, u, s);
+                [x, self.select(block, cond, v, t), undef]
+            });
+            let Op::Call(_, args) = &self.insts[id as usize].op else {
+                unreachable!()
+            };
+            // The same arguments, with the gradients before the level clamp.
+            let mut args = args[1..].to_vec();
+            args.splice(9..9, axes.into_iter().flatten());
+            let ret = self.insts[id as usize].ty;
+            let V::Inst(read) =
+                self.emit_dx_op(block, "sampleGrad.f32", Attr::ReadOnly, ret, 63, &args)
+            else {
+                unreachable!()
+            };
+            // The read keeps its number: what extracts from it stands.
+            self.blocks[block].body.pop();
+            self.insts[id as usize].op =
+                std::mem::replace(&mut self.insts[read as usize].op, Op::Extract(undef, 0));
+            self.blocks[block].body.extend(rest);
+        }
+        // The validator refuses a declaration nothing calls, should these
+        // have been the program's only implicit reads.
+        self.drop_unused_functions();
+        true
+    }
+
+    /// `V7-D2` (`-instcombine` pre-remat cleanup): folds integer, bitmask, select,
+    /// and strict-FP-safe float identities exposed by `rust_sccp` / `rust_bdce` /
+    /// `rust_dse` right before `sink_and_rematerialize()`.
     fn rust_instcombine_pre_remat(&mut self) -> bool {
         let ni = self.insts.len();
         let mut repl: Vec<Option<V>> = vec![None; ni];
-        let mut zero_repls: Vec<(u32, Ty)> = Vec::new();
+        let mut zero_int_repls: Vec<(u32, Ty)> = Vec::new();
+        let mut all_ones_int_repls: Vec<(u32, Ty)> = Vec::new();
+        let mut pos_zero_f32_repls: Vec<u32> = Vec::new();
+        let mut pos_zero_f16_repls: Vec<u32> = Vec::new();
+        let strict_fp = self.strict_fp_insts();
         let mut any = false;
+        let is_not_of = |m: &Self, v: V, bits: u32, x: V| -> bool {
+            matches!(
+                m.op_of(v),
+                Some(&Op::Bin(Bin::Xor, a, b))
+                    if (a == x && m.int_k(b) == Some((bits, mask(bits))))
+                        || (b == x && m.int_k(a) == Some((bits, mask(bits))))
+            )
+        };
+        let is_fconst_signed_zero = |m: &Self, v: V, ty: Ty| -> Option<bool> {
+            let V::Const(ci) = v else { return None };
+            match (&m.types[ty.0 as usize], &m.consts[ci as usize].1) {
+                (TypeDef::Float, Const::Float(bits)) if bits & 0x7fff_ffff == 0 => {
+                    Some(bits & 0x8000_0000 != 0)
+                }
+                (TypeDef::Half, Const::Half(bits)) if bits & 0x7fff == 0 => {
+                    Some(bits & 0x8000 != 0)
+                }
+                _ => None,
+            }
+        };
+        let is_fconst_one = |m: &Self, v: V, ty: Ty| -> bool {
+            let V::Const(ci) = v else { return false };
+            matches!(
+                (&m.types[ty.0 as usize], &m.consts[ci as usize].1),
+                (TypeDef::Float, Const::Float(0x3f80_0000))
+                    | (TypeDef::Half, Const::Half(0x3c00))
+            )
+        };
         for blk in &self.blocks {
             for &id in &blk.body {
                 let ty = self.insts[id as usize].ty;
+                // Exact select simplifications (integer, float, pointer, bool).
+                match self.insts[id as usize].op {
+                    Op::Select(_, t, f) if t == f => {
+                        repl[id as usize] = Some(t);
+                        any = true;
+                        continue;
+                    }
+                    Op::Select(c, t, f) => {
+                        if let Some((1, k)) = self.int_k(c) {
+                            repl[id as usize] = Some(if k != 0 { t } else { f });
+                            any = true;
+                            continue;
+                        }
+                        if self.int_bits(ty) == Some(1)
+                            && self.int_k(t) == Some((1, 1))
+                            && self.int_k(f) == Some((1, 0))
+                        {
+                            repl[id as usize] = Some(c);
+                            any = true;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                // Float identities: respect `!dx.precise` (`strict_fp`) and IEEE-754
+                // NaN / signed-zero semantics strictly.
+                if matches!(self.types[ty.0 as usize], TypeDef::Float | TypeDef::Half) {
+                    let is_strict = strict_fp.get(id as usize).copied().unwrap_or(true);
+                    let allow_fast = self.fast_fp && !is_strict;
+                    let mut matched = false;
+                    match self.insts[id as usize].op {
+                        Op::Bin(Bin::Add, a, b) => {
+                            // `x + (-0.0) == x` is exact in IEEE-754 round-to-nearest-even
+                            // (except sNaN quieting, guarded by `!is_strict`).
+                            // `x + (+0.0) == x` turns `-0.0` -> `+0.0`, requiring `allow_fast`.
+                            if let Some(neg) = is_fconst_signed_zero(self, b, ty)
+                                && ((neg && !is_strict) || allow_fast)
+                            {
+                                repl[id as usize] = Some(a);
+                                matched = true;
+                            } else if let Some(neg) = is_fconst_signed_zero(self, a, ty)
+                                && ((neg && !is_strict) || allow_fast)
+                            {
+                                repl[id as usize] = Some(b);
+                                matched = true;
+                            }
+                        }
+                        Op::Bin(Bin::Sub, a, b) => {
+                            // `x - (+0.0) == x` preserves signed zero; `x - (-0.0)` needs `allow_fast`.
+                            if let Some(neg) = is_fconst_signed_zero(self, b, ty)
+                                && ((!neg && !is_strict) || allow_fast)
+                            {
+                                repl[id as usize] = Some(a);
+                                matched = true;
+                            } else if allow_fast && a == b {
+                                match self.types[ty.0 as usize] {
+                                    TypeDef::Float => pos_zero_f32_repls.push(id),
+                                    TypeDef::Half => pos_zero_f16_repls.push(id),
+                                    _ => {}
+                                }
+                                matched = true;
+                            }
+                        }
+                        Op::Bin(Bin::Mul, a, b) => {
+                            if !is_strict && is_fconst_one(self, b, ty) {
+                                repl[id as usize] = Some(a);
+                                matched = true;
+                            } else if !is_strict && is_fconst_one(self, a, ty) {
+                                repl[id as usize] = Some(b);
+                                matched = true;
+                            } else if allow_fast
+                                && (is_fconst_signed_zero(self, b, ty).is_some()
+                                    || is_fconst_signed_zero(self, a, ty).is_some())
+                            {
+                                match self.types[ty.0 as usize] {
+                                    TypeDef::Float => pos_zero_f32_repls.push(id),
+                                    TypeDef::Half => pos_zero_f16_repls.push(id),
+                                    _ => {}
+                                }
+                                matched = true;
+                            }
+                        }
+                        Op::Bin(Bin::SDiv, a, b) if !is_strict && is_fconst_one(self, b, ty) => {
+                            repl[id as usize] = Some(a);
+                            matched = true;
+                        }
+                        _ => {}
+                    }
+                    if matched {
+                        any = true;
+                    }
+                    continue;
+                }
                 let Some(bits) = self.int_bits(ty) else {
                     continue;
                 };
@@ -6563,6 +6891,7 @@ impl Module {
                 enum InstCombRepl {
                     Val(V),
                     Zero(Ty),
+                    AllOnes(Ty),
                 }
                 let to = match self.insts[id as usize].op {
                     Op::Bin(Bin::Add | Bin::Or | Bin::Xor, a, b) if self.int_k(b) == Some((bits, 0)) => {
@@ -6576,24 +6905,116 @@ impl Module {
                     {
                         Some(InstCombRepl::Val(a))
                     }
+                    Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, a, _)
+                        if self.int_k(a) == Some((bits, 0)) =>
+                    {
+                        Some(InstCombRepl::Zero(ty))
+                    }
                     Op::Bin(Bin::And, a, b) if self.int_k(b) == Some((bits, mask(bits))) => {
                         Some(InstCombRepl::Val(a))
                     }
                     Op::Bin(Bin::And, a, b) if self.int_k(a) == Some((bits, mask(bits))) => {
                         Some(InstCombRepl::Val(b))
                     }
+                    Op::Bin(Bin::Or, _, b) if self.int_k(b) == Some((bits, mask(bits))) => {
+                        Some(InstCombRepl::AllOnes(ty))
+                    }
+                    Op::Bin(Bin::Or, a, _) if self.int_k(a) == Some((bits, mask(bits))) => {
+                        Some(InstCombRepl::AllOnes(ty))
+                    }
                     Op::Bin(Bin::And, a, b)
                         if self.int_k(b) == Some((bits, 0)) || self.int_k(a) == Some((bits, 0)) =>
                     {
                         Some(InstCombRepl::Zero(ty))
                     }
-                    Op::Bin(Bin::Mul, _, b) if self.int_k(b) == Some((bits, 0)) => {
+                    Op::Bin(Bin::Mul, a, b)
+                        if self.int_k(b) == Some((bits, 0)) || self.int_k(a) == Some((bits, 0)) =>
+                    {
                         Some(InstCombRepl::Zero(ty))
                     }
                     Op::Bin(Bin::Mul, a, b) if self.int_k(b) == Some((bits, 1)) => {
                         Some(InstCombRepl::Val(a))
                     }
-                    Op::Select(_, t, f) if t == f => Some(InstCombRepl::Val(t)),
+                    Op::Bin(Bin::Mul, a, b) if self.int_k(a) == Some((bits, 1)) => {
+                        Some(InstCombRepl::Val(b))
+                    }
+                    // Idempotence and self-cancellation.
+                    Op::Bin(Bin::Sub | Bin::Xor, a, b) if a == b => Some(InstCombRepl::Zero(ty)),
+                    Op::Bin(Bin::And | Bin::Or, a, b) if a == b => Some(InstCombRepl::Val(a)),
+                    // Bitwise complement identities: `~(~x) -> x`, `x & ~x -> 0`, `x | ~x -> -1`.
+                    Op::Bin(Bin::Xor, a, b)
+                        if self.int_k(b) == Some((bits, mask(bits)))
+                            && matches!(
+                                self.op_of(a),
+                                Some(&Op::Bin(Bin::Xor, _x, k))
+                                    if self.int_k(k) == Some((bits, mask(bits)))
+                            ) =>
+                    {
+                        if let Some(&Op::Bin(Bin::Xor, x, _)) = self.op_of(a) {
+                            Some(InstCombRepl::Val(x))
+                        } else {
+                            None
+                        }
+                    }
+                    Op::Bin(Bin::Xor, a, b)
+                        if self.int_k(a) == Some((bits, mask(bits)))
+                            && matches!(
+                                self.op_of(b),
+                                Some(&Op::Bin(Bin::Xor, _x, k))
+                                    if self.int_k(k) == Some((bits, mask(bits)))
+                            ) =>
+                    {
+                        if let Some(&Op::Bin(Bin::Xor, x, _)) = self.op_of(b) {
+                            Some(InstCombRepl::Val(x))
+                        } else {
+                            None
+                        }
+                    }
+                    Op::Bin(Bin::And, a, b) if is_not_of(self, b, bits, a) || is_not_of(self, a, bits, b) => {
+                        Some(InstCombRepl::Zero(ty))
+                    }
+                    Op::Bin(Bin::Or, a, b) if is_not_of(self, b, bits, a) || is_not_of(self, a, bits, b) => {
+                        Some(InstCombRepl::AllOnes(ty))
+                    }
+                    // Absorption: `x & (x | y) -> x`, `x | (x & y) -> x`.
+                    Op::Bin(Bin::And, a, b)
+                        if matches!(self.op_of(b), Some(&Op::Bin(Bin::Or, u, v)) if u == a || v == a) =>
+                    {
+                        Some(InstCombRepl::Val(a))
+                    }
+                    Op::Bin(Bin::And, a, b)
+                        if matches!(self.op_of(a), Some(&Op::Bin(Bin::Or, u, v)) if u == b || v == b) =>
+                    {
+                        Some(InstCombRepl::Val(b))
+                    }
+                    Op::Bin(Bin::Or, a, b)
+                        if matches!(self.op_of(b), Some(&Op::Bin(Bin::And, u, v)) if u == a || v == a) =>
+                    {
+                        Some(InstCombRepl::Val(a))
+                    }
+                    Op::Bin(Bin::Or, a, b)
+                        if matches!(self.op_of(a), Some(&Op::Bin(Bin::And, u, v)) if u == b || v == b) =>
+                    {
+                        Some(InstCombRepl::Val(b))
+                    }
+                    // Cancellation: `(x ^ y) ^ y -> x`, `(x + y) - y -> x`, `(x - y) + y -> x`.
+                    Op::Bin(Bin::Xor, a, b) => match (self.op_of(a), self.op_of(b)) {
+                        (Some(&Op::Bin(Bin::Xor, x, y)), _) if y == b => Some(InstCombRepl::Val(x)),
+                        (Some(&Op::Bin(Bin::Xor, x, y)), _) if x == b => Some(InstCombRepl::Val(y)),
+                        (_, Some(&Op::Bin(Bin::Xor, x, y))) if y == a => Some(InstCombRepl::Val(x)),
+                        (_, Some(&Op::Bin(Bin::Xor, x, y))) if x == a => Some(InstCombRepl::Val(y)),
+                        _ => None,
+                    },
+                    Op::Bin(Bin::Sub, a, b) => match self.op_of(a) {
+                        Some(&Op::Bin(Bin::Add, x, y)) if y == b => Some(InstCombRepl::Val(x)),
+                        Some(&Op::Bin(Bin::Add, x, y)) if x == b => Some(InstCombRepl::Val(y)),
+                        _ => None,
+                    },
+                    Op::Bin(Bin::Add, a, b) => match (self.op_of(a), self.op_of(b)) {
+                        (Some(&Op::Bin(Bin::Sub, x, y)), _) if y == b => Some(InstCombRepl::Val(x)),
+                        (_, Some(&Op::Bin(Bin::Sub, x, y))) if y == a => Some(InstCombRepl::Val(x)),
+                        _ => None,
+                    },
                     _ => None,
                 };
                 match to {
@@ -6602,15 +7023,29 @@ impl Module {
                         any = true;
                     }
                     Some(InstCombRepl::Zero(zty)) => {
-                        zero_repls.push((id, zty));
+                        zero_int_repls.push((id, zty));
+                        any = true;
+                    }
+                    Some(InstCombRepl::AllOnes(oty)) => {
+                        all_ones_int_repls.push((id, oty));
                         any = true;
                     }
                     None => {}
                 }
             }
         }
-        for (id, zty) in zero_repls {
+        for (id, zty) in zero_int_repls {
             repl[id as usize] = Some(self.int_const(zty, 0));
+        }
+        for (id, oty) in all_ones_int_repls {
+            let bits = self.int_bits(oty).unwrap_or(32);
+            repl[id as usize] = Some(self.int_const(oty, mask(bits) as i64));
+        }
+        for id in pos_zero_f32_repls {
+            repl[id as usize] = Some(self.f32(0));
+        }
+        for id in pos_zero_f16_repls {
+            repl[id as usize] = Some(self.f16(0));
         }
         if any {
             self.rewrite_values(&repl);
@@ -12673,7 +13108,6 @@ impl Module {
         hoisted_per_loop: &mut FxHashMap<usize, usize>,
     ) -> bool {
         const MAX_HOIST_PER_LOOP: usize = 96;
-        const MAX_LOOP_LIVE_INS: usize = 24;
         const MAX_HIGH_PRESSURE_HOIST: usize = 12;
         if mode == LicmMode::None
             || self.blocks.len() < 2
@@ -12861,11 +13295,13 @@ impl Module {
                     );
                     let v2 = crate::emit::w32_pressure_v2_enabled() && ph;
                     let restrained = ph && !(v2 && loop_inst_count < MEGA_LOOP_INSTS);
-                    if restrained && loop_inst_count >= 500 {
-                        24
-                    } else {
-                        MAX_LOOP_LIVE_INS
-                    }
+                    loop_vgpr_pressure_budget(
+                        loop_inst_count,
+                        ext_use_count.len(),
+                        0,
+                        restrained,
+                    )
+                    .licm_live_in_cap
                 };
                 let mut live_ins_count: usize = if cliff {
                     ext_use_count
@@ -13427,7 +13863,10 @@ impl Module {
                     true
                 }
                 Op::Call(f, args) => {
-                    let name = self.funcs[*f as usize].name.as_str();
+                    let Some(func) = self.funcs.get(*f as usize) else {
+                        return false;
+                    };
+                    let name = func.name.as_str();
                     let short = name.strip_prefix("dx.op.").unwrap_or(name);
                     if short.starts_with("groupId.")
                         || short.starts_with("waveReadLaneFirst.")
@@ -15187,6 +15626,425 @@ impl Module {
             if let MdDef::Value(_, v) = md {
                 *v = renumber(*v);
             }
+        }
+    }
+
+    /// Output of [`Module::rust_dxil_finalize`] (`V7-D2b`): pruned `dx.resources`
+    /// bindings (in `PSV0` `(kind, space, lower_bound)` coordinates) plus exact
+    /// post-optimization `ShaderFlags` derived from live reached DXIL instructions.
+    pub(crate) fn rust_dxil_finalize(
+        &mut self,
+        pre_flags: u64,
+        pixel: bool,
+        compute: bool,
+        has_stencil_ref: bool,
+        has_bary_input: bool,
+    ) -> RustFinalizeReport {
+        use crate::emit::shader::flags;
+        // 1. ADCE + GlobalDCE + dead constant/LDS table pruning.
+        self.drop_dead();
+
+        // 2. Scan live reached instructions for used bindings and exact DXIL feature flags.
+        let reached = self.reached();
+        let mut can_prune_class = [true; 4];
+        let mut live_ranges: [Vec<(u32, u32, u32)>; 4] = Default::default();
+        let mut doubles = false;
+        let mut int64 = false;
+        let mut native_16bit = false;
+        let mut wave_ops = false;
+        let mut rovs = false;
+        let mut typed_uav_loads = false;
+        let mut heap_views = false;
+        let mut heap_samplers = false;
+        let mut atomic_typed64 = false;
+        let mut atomic_heap64 = false;
+        let mut atomic_groupshared64 = false;
+        let mut msad = false;
+        let mut barycentrics = false;
+        let mut raytracing = false;
+        let mut raw_ops = false;
+        let mut has_uav_write = false;
+
+        let annotate_id = self.func_ids.get("dx.op.annotateHandle").copied();
+        let annotation = |h: V| -> Option<(i64, i64)> {
+            let target = annotate_id?;
+            let V::Inst(a) = h else { return None };
+            let Op::Call(f, args) = &self.insts[a as usize].op else {
+                return None;
+            };
+            if *f != target {
+                return None;
+            }
+            let V::Const(props) = *args.get(2)? else {
+                return None;
+            };
+            let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+                return None;
+            };
+            match (
+                &self.consts[fields[0] as usize].1,
+                &self.consts[fields[1] as usize].1,
+            ) {
+                (Const::Int(kind), Const::Int(components)) => Some((*kind, *components)),
+                _ => None,
+            }
+        };
+        let trace_atomic64_handle = |m: &Self, start: V| -> (bool, bool) {
+            let mut work = vec![start];
+            let mut seen = HashSet::new();
+            let mut typed = false;
+            let mut heap = false;
+            let mut unknown = false;
+            while let Some(v) = work.pop() {
+                if !seen.insert(v) {
+                    continue;
+                }
+                let V::Inst(id) = v else {
+                    unknown = true;
+                    continue;
+                };
+                match &m.insts[id as usize].op {
+                    Op::Call(f, args) => match m.funcs[*f as usize].name.as_str() {
+                        "dx.op.annotateHandle" if args.len() >= 2 => work.push(args[1]),
+                        "dx.op.createHandleFromHeap" => heap = true,
+                        "dx.op.createHandleFromBinding" | "dx.op.createHandle" => typed = true,
+                        _ => unknown = true,
+                    },
+                    Op::Select(_, t, f) => {
+                        work.push(*t);
+                        work.push(*f);
+                    }
+                    Op::Phi(inc) => {
+                        for &(x, _) in inc {
+                            work.push(x);
+                        }
+                    }
+                    _ => unknown = true,
+                }
+            }
+            if unknown || (!typed && !heap) {
+                (true, true)
+            } else {
+                (typed, heap)
+            }
+        };
+
+        for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                let inst = &self.insts[i as usize];
+                let check_ty = |t: Ty, doubles: &mut bool, int64: &mut bool, low16: &mut bool| {
+                    match self.types[t.0 as usize] {
+                        TypeDef::Double => *doubles = true,
+                        TypeDef::Int(64) => *int64 = true,
+                        TypeDef::Half | TypeDef::Int(16) => *low16 = true,
+                        _ => {}
+                    }
+                };
+                check_ty(inst.ty, &mut doubles, &mut int64, &mut native_16bit);
+                for_each_operand(&inst.op, |v| {
+                    check_ty(self.type_of(v), &mut doubles, &mut int64, &mut native_16bit);
+                });
+                match &inst.op {
+                    Op::AtomicRmw(_, ptr, _) | Op::CmpXchg(ptr, _, _) => {
+                        let is_i64 = match &inst.op {
+                            Op::AtomicRmw(_, _, val) => self.types[self.type_of(*val).0 as usize] == TypeDef::Int(64),
+                            Op::CmpXchg(_, cmp, _) => self.types[self.type_of(*cmp).0 as usize] == TypeDef::Int(64),
+                            _ => false,
+                        };
+                        if is_i64 && self.is_lds_ptr(*ptr) {
+                            atomic_groupshared64 = true;
+                        }
+                    }
+                    Op::Call(f, args) => {
+                        let full = self.funcs[*f as usize].name.as_str();
+                        let name = full.strip_prefix("dx.op.").unwrap_or(full);
+                        if name == "createHandle" {
+                            can_prune_class = [false; 4];
+                        } else if name == "createHandleFromBinding" {
+                            let bind = args.get(1).and_then(|&v| match v {
+                                V::Const(ci) => match &self.consts[ci as usize].1 {
+                                    Const::Aggregate(fields) if fields.len() == 4 => {
+                                        let get = |k: usize| match &self.consts[fields[k] as usize].1 {
+                                            Const::Int(n) => Some(*n),
+                                            _ => None,
+                                        };
+                                        Some((get(0)?, get(1)?, get(2)?, get(3)?))
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            });
+                            if let Some((lower, upper, space, class)) = bind
+                                && (0..4).contains(&class)
+                            {
+                                live_ranges[class as usize].push((
+                                    space as u32,
+                                    lower as u32,
+                                    upper as u32,
+                                ));
+                            } else {
+                                can_prune_class = [false; 4];
+                            }
+                        } else if name == "createHandleFromHeap" {
+                            match args.get(2).and_then(|&s| self.int_k(s)) {
+                                Some((_, 0)) => heap_views = true,
+                                _ => heap_samplers = true,
+                            }
+                        } else if name == "annotateHandle" {
+                            rovs |= annotation(V::Inst(i))
+                                .is_some_and(|(kind, _)| kind & 0x2000 != 0);
+                        } else if name.starts_with("wave") || name.starts_with("quad") {
+                            wave_ops = true;
+                        } else if name.starts_with("atomic") && name.ends_with(".i64") {
+                            has_uav_write = true;
+                            if args
+                                .get(1)
+                                .and_then(|&h| annotation(h))
+                                .is_some_and(|(kind, _)| matches!(kind & 0xff, 11 | 12))
+                            {
+                                raw_ops = true;
+                            }
+                            let (t, h) = args
+                                .get(1)
+                                .map_or((true, true), |&handle| trace_atomic64_handle(self, handle));
+                            atomic_typed64 |= t;
+                            atomic_heap64 |= h;
+                        } else if name.starts_with("rawBufferStore")
+                            || name.starts_with("rawBufferVectorStore")
+                            || name.starts_with("bufferStore")
+                            || name.starts_with("textureStore")
+                            || name.starts_with("atomic")
+                            || name.starts_with("writeSamplerFeedback")
+                            || name == "bufferUpdateCounter"
+                        {
+                            has_uav_write = true;
+                            if name.starts_with("rawBuffer")
+                                || name == "bufferUpdateCounter"
+                                || args
+                                    .get(1)
+                                    .and_then(|&h| annotation(h))
+                                    .is_some_and(|(kind, _)| matches!(kind & 0xff, 11 | 12))
+                            {
+                                raw_ops = true;
+                            }
+                        } else if name.starts_with("rawBufferLoad")
+                            || name.starts_with("rawBufferVectorLoad")
+                        {
+                            raw_ops = true;
+                        } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
+                            if name.starts_with("bufferLoad")
+                                && args
+                                    .get(1)
+                                    .and_then(|&h| annotation(h))
+                                    .is_some_and(|(kind, _)| matches!(kind & 0xff, 11 | 12))
+                            {
+                                raw_ops = true;
+                            }
+                            typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
+                                |(kind, components)| {
+                                    kind & 0x1000 != 0 && components >> 8 & 0xff > 1
+                                },
+                            );
+                        } else if name == "tertiary.i32"
+                            && args.first().and_then(|&c| self.int_value(c)) == Some(50)
+                        {
+                            msad = true;
+                        } else if name.starts_with("attributeAtVertex") {
+                            barycentrics = true;
+                        } else if name.starts_with("rayQuery_") || name.starts_with("traceRay") {
+                            raytracing = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 3. Prune dead `dx.resources` bindings (renumbering surviving `range_id` 0..N per class)
+        //    and collect surviving resource properties (`has_live_uav`, `has_raw`, `has_rtas`).
+        let mut pruned_bindings: Vec<(u8, u32, u32)> = Vec::new();
+        let mut has_live_uav = false;
+        let mut has_live_raw_or_struct = false;
+        let mut has_live_rtas = false;
+        let res_root = self
+            .named
+            .iter()
+            .find(|(n, _)| n == "dx.resources")
+            .and_then(|(_, nodes)| nodes.first().copied());
+        if let Some(root_md) = res_root {
+            let class_mds = match &self.mds[root_md.0 as usize] {
+                MdDef::Node(ops) if ops.len() == 4 => Some(ops.clone()),
+                _ => None,
+            };
+            if let Some(mut class_mds) = class_mds {
+                let psv_kind_of = [4u8, 7u8, 2u8, 1u8];
+                let mut changed_classes = false;
+                for (class, slot_opt) in class_mds.iter_mut().enumerate() {
+                    let Some(list_md) = *slot_opt else {
+                        continue;
+                    };
+                    let entries = match &self.mds[list_md.0 as usize] {
+                        MdDef::Node(list) => list.clone(),
+                        _ => continue,
+                    };
+                    let md_u32 = |m: &Self, md: Option<super::Md>| -> Option<u32> {
+                        let super::Md(id) = md?;
+                        match &m.mds[id as usize] {
+                            MdDef::Value(_, V::Const(ci)) => match &m.consts[*ci as usize].1 {
+                                Const::Int(n) => Some(*n as u32),
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                    };
+                    let mut kept = Vec::with_capacity(entries.len());
+                    let mut renumber_ops: Vec<(super::Md, u32)> = Vec::new();
+                    let mut class_pruned = false;
+                    for entry_opt in entries {
+                        let Some(entry_md) = entry_opt else {
+                            continue;
+                        };
+                        let ops = match &self.mds[entry_md.0 as usize] {
+                            MdDef::Node(ops) => ops.clone(),
+                            _ => {
+                                kept.push(Some(entry_md));
+                                continue;
+                            }
+                        };
+                        let space = md_u32(self, ops.get(3).copied().flatten());
+                        let lower = md_u32(self, ops.get(4).copied().flatten());
+                        let size = md_u32(self, ops.get(5).copied().flatten());
+                        let shape = md_u32(self, ops.get(6).copied().flatten());
+                        let is_live = match (can_prune_class[class], space, lower, size) {
+                            (true, Some(sp), Some(lo), Some(sz)) => {
+                                let b_hi = if sz == u32::MAX {
+                                    u32::MAX
+                                } else {
+                                    lo.saturating_add(sz.saturating_sub(1))
+                                };
+                                live_ranges[class].iter().any(|&(l_sp, l_lo, l_hi)| {
+                                    l_sp == sp && l_lo <= b_hi && l_hi >= lo
+                                })
+                            }
+                            _ => true,
+                        };
+                        if is_live {
+                            let new_id = kept.len() as u32;
+                            if md_u32(self, ops.first().copied().flatten()) != Some(new_id) {
+                                renumber_ops.push((entry_md, new_id));
+                            }
+                            kept.push(Some(entry_md));
+                            if class == 1 {
+                                has_live_uav = true;
+                            }
+                            if (class == 0 || class == 1) && matches!(shape, Some(11 | 12)) {
+                                has_live_raw_or_struct = true;
+                            }
+                            if class == 0 && shape == Some(16) {
+                                has_live_rtas = true;
+                            }
+                        } else if let (Some(sp), Some(lo)) = (space, lower) {
+                            pruned_bindings.push((psv_kind_of[class], sp, lo));
+                            class_pruned = true;
+                        }
+                    }
+                    if class_pruned || !renumber_ops.is_empty() {
+                        changed_classes = true;
+                        for (entry_md, new_id) in renumber_ops {
+                            let id_val = self.i32(new_id);
+                            let id_md = self.md_value(id_val);
+                            if let MdDef::Node(ops) = &mut self.mds[entry_md.0 as usize]
+                                && !ops.is_empty()
+                            {
+                                ops[0] = Some(id_md);
+                            }
+                        }
+                        if kept.is_empty() {
+                            *slot_opt = None;
+                        } else {
+                            self.mds[list_md.0 as usize] = MdDef::Node(kept);
+                        }
+                    }
+                }
+                if changed_classes {
+                    if class_mds.iter().all(Option::is_none) {
+                        self.named.retain(|(n, _)| n != "dx.resources");
+                        let ep_root = self
+                            .named
+                            .iter()
+                            .find(|(n, _)| n == "dx.entryPoints")
+                            .and_then(|(_, nodes)| nodes.first().copied());
+                        if let Some(ep_md) = ep_root
+                            && let MdDef::Node(ops) = &mut self.mds[ep_md.0 as usize]
+                            && ops.len() > 3
+                        {
+                            ops[3] = None;
+                        }
+                    } else {
+                        self.mds[root_md.0 as usize] = MdDef::Node(class_mds);
+                    }
+                }
+            }
+        }
+
+        // 4. Derive exact post-optimization `ShaderFlags`.
+        let mut out_flags = pre_flags & flags::EARLY_DEPTH;
+        if doubles {
+            out_flags |= flags::DOUBLES;
+        }
+        // `m_bEnableRawAndStructuredBuffers` (`RAW_BUFFERS`, bit 4) matches DXIL validator
+        // usage only when a live raw/structured op targets a declared raw/structured
+        // `dx.resources` binding or a descriptor-heap view.
+        if raw_ops && (has_live_raw_or_struct || heap_views) {
+            out_flags |= flags::RAW_BUFFERS;
+        }
+        if msad {
+            out_flags |= flags::SHADER_EXTENSIONS_11_1;
+        }
+        if pixel && has_stencil_ref {
+            out_flags |= flags::STENCIL_REF;
+        }
+        if typed_uav_loads {
+            out_flags |= flags::TYPED_UAV_LOADS;
+        }
+        if !pixel && !compute && (has_live_uav || has_uav_write) {
+            out_flags |= flags::UAVS_EVERY_STAGE;
+        }
+        if rovs {
+            out_flags |= flags::ROVS;
+        }
+        if wave_ops {
+            out_flags |= flags::WAVE_OPS;
+        }
+        if int64 {
+            out_flags |= flags::INT64;
+        }
+        if barycentrics || has_bary_input {
+            out_flags |= flags::BARYCENTRICS;
+        }
+        if native_16bit {
+            out_flags |= flags::NATIVE_16BIT;
+        }
+        if raytracing || has_live_rtas {
+            out_flags |= flags::RAYTRACING_TIER_1_1;
+        }
+        if atomic_typed64 {
+            out_flags |= flags::ATOMIC_TYPED64;
+        }
+        if atomic_heap64 {
+            out_flags |= flags::ATOMIC_HEAP64;
+        }
+        if heap_views {
+            out_flags |= flags::RESOURCE_HEAP;
+        }
+        if heap_samplers {
+            out_flags |= flags::SAMPLER_HEAP;
+        }
+
+        RustFinalizeReport {
+            flags: out_flags,
+            atomic_groupshared64,
+            pruned_bindings,
         }
     }
 
@@ -18162,7 +19020,10 @@ impl Module {
                             && args.get(2).is_some_and(|&row| self.int_k(row).is_some())
                 ),
                 Op::Call(f, args) => {
-                    let name = self.funcs[*f as usize].name.as_str();
+                    let Some(func) = self.funcs.get(*f as usize) else {
+                        return false;
+                    };
+                    let name = func.name.as_str();
                     name.starts_with("dx.op.cbufferLoadLegacy.")
                         && args.get(2).is_some_and(|&row| self.int_k(row).is_some())
                 }
@@ -25658,5 +26519,563 @@ mod pr3145_tests {
         assert_eq!(barrier_count, 2, "middle RAR barrier between pure LDS reads must drop");
         assert!(matches!(wrapped, V::Inst(i) if m.blocks[b].body.contains(&i)));
         m.verify().expect("oracle 6 valid SSA");
+    }
+
+    #[test]
+    fn rust_dxil_finalize_prunes_dead_resources_and_derives_exact_sfi0() {
+        use crate::emit::shader::flags;
+        use crate::emit::dxc_opt::sfi0_from_flags;
+        use crate::emit::validator::Validator;
+
+        // Build a compute shader with:
+        // - live SRV t0 + live UAV u1
+        // - dead CBV b2 + dead SRV t3 + dead sampler s0
+        // - live `dx.op.waveActiveSum.i32` + live `i64` arithmetic + live `half`
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        s.samplers = 1;
+        let b = s.entry;
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let _dead_cbv = s.root_cbv_handle(2);
+        let _dead_srv = s.root_srv_handle(3);
+        let _dead_samp = s.sampler_handle(b, 0);
+        let z = s.m.i32(0);
+        let u = s.m.undef(s.t.i32);
+        let four = s.m.i32(4);
+        let m1 = s.m.i8(1);
+        let res_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+        let ld = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[h_srv, z, u, m1, four]);
+        let x32 = s.m.extract(b, ld, 0);
+        let op_wave = s.m.i32(119);
+        let i8_0 = s.m.i8(0);
+        let wsum = s.op(b, "waveActiveOp.i32", Attr::NoUnwind, s.t.i32, 119, &[x32, i8_0, i8_0]);
+        let _ = op_wave;
+        let i64t = s.m.int(64);
+        let x64 = s.m.cast(b, Cast::ZExt, wsum, i64t);
+        let mulk = s.m.int_const(i64t, 0x1_0000_0005);
+        let p64 = s.m.bin(b, Bin::Mul, x64, mulk);
+        let sh32 = s.m.int_const(i64t, 32);
+        let hi = s.m.bin(b, Bin::LShr, p64, sh32);
+        let out32 = s.m.cast(b, Cast::Trunc, hi, s.t.i32);
+        let i16t = s.m.int(16);
+        let f16t = s.m.half();
+        let lo16 = s.m.cast(b, Cast::Trunc, out32, i16t);
+        let h16 = s.m.cast(b, Cast::Bitcast, lo16, f16t);
+        let h16_2 = s.m.bin(b, Bin::Add, h16, h16);
+        let back16 = s.m.cast(b, Cast::Bitcast, h16_2, i16t);
+        let back32 = s.m.cast(b, Cast::ZExt, back16, s.t.i32);
+        let voidt = s.t.void;
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, z, u, back32, u, u, u, m1, four]);
+        s.m.terminate(b, Term::Ret);
+        // Set stale unused flags that `rust_dxil_finalize` must strip.
+        s.flags |= flags::DOUBLES | flags::ROVS | flags::SAMPLER_HEAP | flags::RESOURCE_HEAP | flags::RAYTRACING_TIER_1_1;
+        let mut dxil = crate::emit::dxc_opt::with_rust_dxc_opt(true, || {
+            crate::emit::dxc_opt::with_rust_finalize(true, || s.finish())
+        });
+        let c = crate::dxbc::Container::parse(&dxil).expect("parse container");
+        let sfi0 = u64::from_le_bytes(
+            c.part(crate::dxbc::FourCC(*b"SFI0")).expect("SFI0").data[..8]
+                .try_into()
+                .unwrap(),
+        );
+        // Expect WAVE_OPS (0x4000), INT64 (0x8000), NATIVE_16BIT (0x4_0000 | 0x10).
+        // Dead DOUBLES (0x1), ROVS (0x1000), RAYTRACING_TIER_1_1 (0x10_0000),
+        // RESOURCE_HEAP (0x200_0000), SAMPLER_HEAP (0x400_0000) must be cleared.
+        let expected = sfi0_from_flags(
+            flags::WAVE_OPS | flags::INT64 | flags::NATIVE_16BIT | flags::RAW_BUFFERS,
+            false,
+        );
+        assert_eq!(sfi0, expected, "unexpected SFI0: {sfi0:#x} != {expected:#x}");
+        assert_eq!(sfi0_from_flags(0, true), 0x80_0000);
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut dxil).expect("rust_dxil_finalize output failed dxil.dll validation");
+        }
+        // Directly verify dead `dx.resources` pruning on a Module.
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let i8_ptr = m.ptr(i8t);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i8_ptr]);
+        let i1t = m.int(1);
+        let cb_fn_ty = m.func_ty(h_ty, vec![i32t, bind_ty, i32t, i1t]);
+        let cb_fn = m.function("dx.op.createHandleFromBinding", cb_fn_ty, Some(Attr::ReadNone), false);
+        let blk = m.new_block();
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c0_i8 = m.i8(0);
+        let b_srv0 = m.aggregate(bind_ty, &[c0, c0, c1, c0_i8]);
+        let op217 = m.i32(217);
+        let zero = m.i32(0);
+        let f = m.bool(false);
+        let h0 = m.call(blk, cb_fn, vec![op217, b_srv0, zero, f]);
+        let void_ty = m.void();
+        let sink_ty = m.func_ty(void_ty, vec![h_ty]);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+        m.call(blk, sink, vec![h0]);
+        m.terminate(blk, Term::Ret);
+        let empty = m.md_str("");
+        let make_res = |m: &mut Module, id: u32, space: u32, lo: u32, shape: u32| {
+            let v_id = m.i32(id);
+            let m_id = m.md_value(v_id);
+            let p_i32 = m.ptr(i32t);
+            let v_u = m.undef(p_i32);
+            let m_u = m.md_value(v_u);
+            let v_sp = m.i32(space);
+            let m_sp = m.md_value(v_sp);
+            let v_lo = m.i32(lo);
+            let m_lo = m.md_value(v_lo);
+            let v_sz = m.i32(1);
+            let m_sz = m.md_value(v_sz);
+            let v_sh = m.i32(shape);
+            let m_sh = m.md_value(v_sh);
+            let v_z = m.i32(0);
+            let m_z = m.md_value(v_z);
+            let ops = vec![
+                Some(m_id),
+                Some(m_u),
+                Some(empty),
+                Some(m_sp),
+                Some(m_lo),
+                Some(m_sz),
+                Some(m_sh),
+                Some(m_z),
+                None,
+            ];
+            m.md_node(ops)
+        };
+        let dead_srv_md = make_res(&mut m, 0, 1, 9, 11);
+        let live_srv_md = make_res(&mut m, 1, 1, 0, 11);
+        let dead_cbv_md = make_res(&mut m, 0, 0, 0, 16);
+        let srv_list = m.md_node(vec![Some(dead_srv_md), Some(live_srv_md)]);
+        let cbv_list = m.md_node(vec![Some(dead_cbv_md)]);
+        let res_root = m.md_node(vec![Some(srv_list), None, Some(cbv_list), None]);
+        m.named_md("dx.resources", vec![res_root]);
+        let rep = m.rust_dxil_finalize(flags::DOUBLES | flags::INT64, false, true, false, false);
+        assert!(rep.pruned_bindings.contains(&(4, 1, 9)));
+        assert!(rep.pruned_bindings.contains(&(2, 0, 0)));
+        assert_eq!(rep.pruned_bindings.len(), 2);
+        assert_eq!(rep.flags, 0);
+        let MdDef::Node(cls) = &m.mds[res_root.0 as usize] else { panic!() };
+        assert!(cls[0].is_some() && cls[2].is_none());
+        let MdDef::Node(srvs) = &m.mds[cls[0].unwrap().0 as usize] else { panic!() };
+        assert_eq!(srvs.len(), 1);
+        let MdDef::Node(live_ops) = &m.mds[srvs[0].unwrap().0 as usize] else { panic!() };
+        let MdDef::Value(_, V::Const(ci)) = &m.mds[live_ops[0].unwrap().0 as usize] else { panic!() };
+        assert_eq!(m.consts[*ci as usize].1, Const::Int(0), "surviving range_id must renumber to 0");
+    }
+
+    #[test]
+    fn rust_instcombine_pre_remat_respects_strict_fp_and_folds_identities() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let i1t = m.int(1);
+        let void = m.void();
+        let rd_ty = m.func_ty(i32t, vec![i32t]);
+        let wr_ty = m.func_ty(void, vec![i32t]);
+        let rd = m.function("dx.op.bufferLoad.i32", rd_ty, Some(Attr::ReadOnly), false);
+        let wr = m.function("dx.op.bufferStore.i32", wr_ty, Some(Attr::NoUnwind), false);
+        let b = m.new_block();
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let cm1 = m.i32(u32::MAX);
+        let x = m.call(b, rd, vec![c0]);
+        let y = m.call(b, rd, vec![c1]);
+        // Integer complement, absorption, cancellation, and select(i1, 1, 0).
+        let nx = m.bin(b, Bin::Xor, x, cm1);
+        let nnx = m.bin(b, Bin::Xor, nx, cm1);
+        let or_xy = m.bin(b, Bin::Or, x, y);
+        let absorb = m.bin(b, Bin::And, x, or_xy);
+        let add_xy = m.bin(b, Bin::Add, x, y);
+        let sub_cancel = m.bin(b, Bin::Sub, add_xy, y);
+        let cond = m.cmp(b, pred::EQ, x, y);
+        let b_true = m.bool(true);
+        let b_false = m.bool(false);
+        let sel_bool = m.select(b, cond, b_true, b_false);
+        let sel_ext = m.cast(b, Cast::ZExt, sel_bool, i32t);
+        // Exact IEEE-754 float identities on a finite `f32` (`uitofp i32`) + fast-math-only `x + (+0.0)`.
+        // Also verify `fdiv x, 1.0` stays untouched because `strict_fp_insts()` marks `fdiv` strict.
+        let xf = m.cast(b, Cast::UiToFp, x, f32t);
+        let neg0 = m.f32(0x8000_0000);
+        let pos0 = m.f32(0);
+        let one = m.f32(1.0f32.to_bits());
+        let f_add_neg0 = m.bin(b, Bin::Add, xf, neg0);
+        let f_add_pos0 = m.bin(b, Bin::Add, xf, pos0);
+        let f_mul_one = m.bin(b, Bin::Mul, f_add_neg0, one);
+        let f_div_one = m.bin(b, Bin::SDiv, f_mul_one, one);
+        let out_a = m.bin(b, Bin::Add, nnx, absorb);
+        let out_b = m.bin(b, Bin::Add, sub_cancel, sel_ext);
+        let out_f1 = m.cast(b, Cast::Bitcast, f_mul_one, i32t);
+        let out_f2 = m.cast(b, Cast::Bitcast, f_add_pos0, i32t);
+        let out_f3 = m.cast(b, Cast::Bitcast, f_div_one, i32t);
+        let out_i = m.bin(b, Bin::Add, out_a, out_b);
+        let out_f12 = m.bin(b, Bin::Add, out_f1, out_f2);
+        let out_f = m.bin(b, Bin::Add, out_f12, out_f3);
+        let out = m.bin(b, Bin::Add, out_i, out_f);
+        m.call(b, wr, vec![out]);
+        m.terminate(b, Term::Ret);
+
+        // With `fast_fp = false`, exact IEEE identities fold while `x + (+0.0)` and strict `fdiv` stay.
+        m.set_fast_fp(false);
+        assert!(m.rust_instcombine_pre_remat());
+        // Run a second pass to collapse the chained `f_mul_one -> f_add_neg0 -> xf`.
+        let _ = m.rust_instcombine_pre_remat();
+        let V::Inst(out_f1_id) = out_f1 else { panic!() };
+        assert_eq!(m.insts[out_f1_id as usize].op, Op::Cast(Cast::Bitcast, xf));
+        let V::Inst(out_f2_id) = out_f2 else { panic!() };
+        assert_eq!(m.insts[out_f2_id as usize].op, Op::Cast(Cast::Bitcast, f_add_pos0));
+        let V::Inst(out_f3_id) = out_f3 else { panic!() };
+        assert_eq!(m.insts[out_f3_id as usize].op, Op::Cast(Cast::Bitcast, f_div_one));
+        let V::Inst(sel_ext_id) = sel_ext else { panic!() };
+        assert_eq!(m.insts[sel_ext_id as usize].op, Op::Cast(Cast::ZExt, cond));
+        // With `fast_fp = true`, non-strict `x + (+0.0)` folds cleanly to `xf`.
+        m.set_fast_fp(true);
+        assert!(m.rust_instcombine_pre_remat());
+        assert_eq!(m.insts[out_f2_id as usize].op, Op::Cast(Cast::Bitcast, xf));
+        // And `i1` select type stays unused / valid SSA.
+        let _ = i1t;
+        m.verify().expect("valid SSA after expanded rust_instcombine_pre_remat");
+    }
+
+    #[test]
+    fn loop_vgpr_pressure_budget_is_monotonic_and_auto_budget_preserves_replace_overlaps() {
+        let mut prev = loop_vgpr_pressure_budget(0, 20, 0, true);
+        for v in [32, 44, 52, 64, 72, 84, 96, 120] {
+            let cur = loop_vgpr_pressure_budget(400, v, 0, true);
+            assert!(cur.licm_live_in_cap <= prev.licm_live_in_cap);
+            assert!(cur.deschoist_live_in_cap <= prev.deschoist_live_in_cap);
+            assert!(cur.sink_remat_threshold <= prev.sink_remat_threshold);
+            prev = cur;
+        }
+        assert!(loop_vgpr_pressure_budget(0, 32, 0, false).licm_live_in_cap >= 32);
+        assert!(loop_vgpr_pressure_budget(2000, 96, 0, true).licm_live_in_cap == 14);
+        assert!(loop_vgpr_pressure_budget(0, 40, 0, false).sink_remat_threshold == 84);
+        assert!(loop_vgpr_pressure_budget(0, 88, 0, false).sink_remat_threshold == 56);
+
+        // Verify `LARP_PROFILES_AUTO_BUDGET` keeps the 5 `shaders/replace/` overlap pins.
+        assert_eq!(REPLACE_OVERLAP_PINS.len(), 5);
+        for &h in REPLACE_OVERLAP_PINS {
+            assert!(RETIRED_PIN_CANDIDATES.binary_search(&h).is_ok());
+            assert!(should_retire_profile_pin(h, true, false));
+            assert!(!should_retire_profile_pin(h, false, true));
+        }
+        let non_overlap = 0x5a51_983c_7d66_607b;
+        assert!(should_retire_profile_pin(non_overlap, false, true));
+
+        // Prove `OptProfile::Auto` produces identical `OptConfig` on the 3 audited tiers.
+        let mut m = Module::default();
+        m.new_block();
+        let ctx = OptContext::default();
+        let low = PressureProfile { est_vgprs: 48, loop_backedge_vgprs: 40, ..Default::default() };
+        assert_eq!(
+            m.opt_config_for(DEAD | REUSE, crate::emit::by_hash::OptProfile::Auto, &ctx, &low),
+            m.opt_config_of(crate::emit::by_hash::OptProfile::WideLoads)
+        );
+        let high = PressureProfile { est_vgprs: 88, loop_backedge_vgprs: 60, ..Default::default() };
+        assert_eq!(
+            m.opt_config_for(DEAD | REUSE, crate::emit::by_hash::OptProfile::Auto, &ctx, &high),
+            OptConfig {
+                sink_remat: SinkRematMode::CrossBlockAndRemat,
+                wide_shifted_loads: true,
+                ..m.opt_config_of(crate::emit::by_hash::OptProfile::Balanced)
+            }
+        );
+        let extreme = PressureProfile { est_vgprs: 96, loop_backedge_vgprs: 88, ..Default::default() };
+        assert_eq!(
+            m.opt_config_for(DEAD | REUSE, crate::emit::by_hash::OptProfile::Auto, &ctx, &extreme),
+            OptConfig {
+                sink_remat: SinkRematMode::CrossBlockRematAndIntraBlock,
+                wide_shifted_loads: true,
+                ..m.opt_config_of(crate::emit::by_hash::OptProfile::Aggressive)
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod road_tests {
+    use super::*;
+    use crate::emit::{by_hash, container::SigElement, shader::Shader, validator::Validator};
+
+    const SAMPLE: &str = "dx.op.sample.f32";
+    const GRAD: &str = "dx.op.sampleGrad.f32";
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Shape {
+        Road,
+        ThreeChannels,
+        MixedSelect,
+        SwappedPair,
+        OtherJoin,
+        InJoin,
+        Layers(usize),
+    }
+
+    struct Road {
+        s: Shader,
+        join: usize,
+        uv: [V; 4],
+        sites: Vec<(usize, V, V)>,
+    }
+
+    fn element(name: &str, kind: u8, interp: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        }
+    }
+
+    fn road(shape: Shape) -> Road {
+        let mut s = Shader::new(true);
+        let f32t = s.t.f32;
+        s.inputs.push(element("TEXCOORD", 0, 2));
+        s.outputs.push(element("SV_Target", 16, 0));
+        s.samplers = 1;
+        let entry = s.entry;
+        let (zero, undef_i, undef) = (s.m.i32(0), s.m.undef(s.t.i32), s.m.undef(f32t));
+        let input = [0, 1, 2, 3].map(|c| {
+            let col = s.m.i8(c);
+            let id = s.m.i32(0);
+            s.op(entry, "loadInput.f32", Attr::ReadNone, f32t, 4, &[id, zero, col, undef_i])
+        });
+        let image = s.heap_handle(entry, zero, false, false, (2, 0x409));
+        let sampler = s.sampler_handle(entry, 0);
+        let level = s.m.f32(0);
+        let k = |s: &mut Shader, x: f32| s.m.f32(x.to_bits());
+
+        let (left, right, join) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+        let half = k(&mut s, 0.5);
+        let steep = s.m.cmp(entry, pred::OGT, input[2], half);
+        s.m.terminate(entry, Term::CondBr(steep, left, right));
+        let arms = [left, right].map(|b| {
+            let r = s.op(b, "sampleLevel.f32", Attr::ReadOnly, s.t.res_ret, 62,
+                &[image, sampler, input[0], input[1], undef, undef, zero, zero, undef_i, level]);
+            let height = s.m.extract(b, r, u32::from(b == right));
+            let uv = [0, 1, 2, 3].map(|n| {
+                let by = k(&mut s, 0.25 * (n + 1) as f32);
+                let by = s.m.bin(b, Bin::Mul, height, by);
+                s.m.bin(b, Bin::Add, input[n % 2], by)
+            });
+            s.m.terminate(b, Term::Br(join));
+            uv
+        });
+        let uv = [0, 1, 2, 3].map(|n| {
+            let phi = s.m.phi(join, f32t);
+            s.m.set_phi(phi, vec![(arms[0][n], left), (arms[1][n], right)]);
+            phi
+        });
+        let mut sum = [s.m.bin(join, Bin::Mul, uv[0], uv[3]); 2];
+
+        let layers = if let Shape::Layers(n) = shape { n } else { 4 };
+        let (mut at, mut pair, mut sites) = (join, uv, Vec::new());
+        for n in 0..layers {
+            let odd = n + 1 == layers;
+            if odd && shape == Shape::OtherJoin {
+                let (arm, next) = (s.m.new_block(), s.m.new_block());
+                let one = k(&mut s, 0.125);
+                let c = s.m.cmp(at, pred::OGT, sum[0], one);
+                s.m.terminate(at, Term::CondBr(c, arm, next));
+                let r = s.op(arm, "sampleLevel.f32", Attr::ReadOnly, s.t.res_ret, 62,
+                    &[image, sampler, uv[0], uv[1], undef, undef, zero, zero, undef_i, level]);
+                let moved = s.m.extract(arm, r, 2);
+                s.m.terminate(arm, Term::Br(next));
+                pair = uv.map(|x| {
+                    let phi = s.m.phi(next, f32t);
+                    s.m.set_phi(phi, vec![(x, at), (moved, arm)]);
+                    phi
+                });
+                at = next;
+            }
+            let in_join = n == 0 && shape == Shape::InJoin;
+            let (layer, next) = if in_join { (at, at) } else { (s.m.new_block(), s.m.new_block()) };
+            let edge = k(&mut s, 0.1 * (n + 1) as f32);
+            if !in_join {
+                let weight = s.m.cmp(at, pred::OGT, input[3], edge);
+                s.m.terminate(at, Term::CondBr(weight, layer, next));
+            }
+            let cond = s.m.cmp(layer, pred::OLT, input[2], edge);
+            let other = if odd && shape == Shape::MixedSelect {
+                s.m.cmp(layer, pred::OLT, input[3], edge)
+            } else {
+                cond
+            };
+            let [u, v, s1, t] = pair;
+            let mut xy = [s.m.select(layer, cond, u, s1), s.m.select(layer, other, v, t)];
+            if odd && shape == Shape::SwappedPair {
+                xy.swap(0, 1);
+            }
+            let clamp = k(&mut s, n as f32);
+            let shift = s.m.i32(n as u32);
+            let read = s.op(layer, "sample.f32", Attr::ReadOnly, s.t.res_ret, 60,
+                &[image, sampler, xy[0], xy[1], undef, undef, shift, zero, undef_i, clamp]);
+            let mut xy = [0, 1].map(|c| s.m.extract(layer, read, c));
+            if odd && shape == Shape::ThreeChannels {
+                let z = s.m.extract(layer, read, 2);
+                xy[1] = s.m.bin(layer, Bin::Mul, xy[1], z);
+            }
+            sites.push((layer, read, cond));
+            let added = [0, 1].map(|c| s.m.bin(layer, Bin::Add, sum[c], xy[c]));
+            if in_join {
+                sum = added;
+                continue;
+            }
+            s.m.terminate(layer, Term::Br(next));
+            sum = [0, 1].map(|c| {
+                let phi = s.m.phi(next, f32t);
+                s.m.set_phi(phi, vec![(sum[c], at), (added[c], layer)]);
+                phi
+            });
+            at = next;
+        }
+        for c in 0..4u8 {
+            let (id, col) = (s.m.i32(0), s.m.i8(c));
+            let x = sum[usize::from(c % 2)];
+            s.op(at, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[id, zero, col, x]);
+        }
+        s.m.terminate(at, Term::Ret);
+        Road { s, join, uv, sites }
+    }
+
+    fn count(m: &Module, name: &str) -> usize {
+        let calls = |b: &super::super::Block| b.body.iter().filter(|&&i| m.call_args(V::Inst(i), name).is_some()).count();
+        m.blocks.iter().map(calls).sum()
+    }
+
+    fn validate(mut dxil: Vec<u8>, what: &str) {
+        if let Some(path) = Validator::default_path() {
+            let mut v = Validator::load(Some(&path)).unwrap();
+            v.validate(&mut dxil).unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+    }
+
+    fn gradients_of(m: &Module, join: usize, x: V) -> [V; 2] {
+        [85, 86].map(|fine| {
+            let of_x = |&v: &V| {
+                m.call_args(v, "dx.op.unary.f32")
+                    .is_some_and(|a| a.len() == 2 && m.int_value(a[0]) == Some(fine) && a[1] == x)
+            };
+            let made: Vec<V> = m.blocks[join].body.iter().map(|&i| V::Inst(i)).filter(of_x).collect();
+            assert_eq!(made.len(), 1, "opcode {fine}");
+            made[0]
+        })
+    }
+
+    #[test]
+    fn road_reads_take_the_gradients_of_the_pair_they_select() {
+        let Road { mut s, join, uv, sites } = road(Shape::Road);
+        let before: Vec<Vec<V>> = sites
+            .iter()
+            .map(|&(_, read, _)| s.m.call_args(read, SAMPLE).unwrap().to_vec())
+            .collect();
+        let phis = s.m.blocks[join].phis.clone();
+        let body = s.m.blocks[join].body.clone();
+        let reads_below = count(&s.m, "dx.op.sampleLevel.f32");
+        assert!(s.m.road_normal_gradients());
+
+        let m = &s.m;
+        assert_eq!(m.blocks[join].phis, phis);
+        assert_eq!(m.blocks[join].body[..body.len()], body);
+        assert_eq!(m.blocks[join].body.len(), body.len() + 8);
+        assert!(matches!(m.term(join), Some(Term::CondBr(..))));
+        assert_eq!(count(m, "dx.op.unary.f32"), 8);
+        let [du, dv, ds, dt] = uv.map(|x| gradients_of(m, join, x));
+
+        assert_eq!((count(m, SAMPLE), count(m, GRAD)), (0, 4));
+        assert_eq!(count(m, "dx.op.sampleLevel.f32"), reads_below);
+        for (&(block, read, cond), old) in sites.iter().zip(&before) {
+            let V::Inst(id) = read else { unreachable!() };
+            let at = m.blocks[block].body.iter().position(|&i| i == id).expect("read in its branch");
+            let args = m.call_args(read, GRAD).unwrap();
+            assert_eq!((old.len(), args.len()), (11, 17));
+            assert_eq!(m.int_value(args[0]), Some(63));
+            assert_eq!(args[1..10], old[1..10]);
+            assert_eq!(args[16], old[10]);
+            for axis in 0..2 {
+                let g = &args[10 + 3 * axis..13 + 3 * axis];
+                for (x, yes, no) in [(g[0], du, ds), (g[1], dv, dt)] {
+                    let V::Inst(i) = x else { panic!("a select") };
+                    assert!(m.blocks[block].body[..at].contains(&i));
+                    let Op::Select(c, a, b) = m.insts[i as usize].op else { panic!("a select") };
+                    assert_eq!((c, a, b), (cond, yes[axis], no[axis]));
+                }
+                assert!(m.undef_value(g[2]));
+            }
+        }
+        assert!(!m.func_ids.contains_key(SAMPLE));
+        assert!(!s.m.road_normal_gradients());
+        validate(s.finish(), "rewritten");
+    }
+
+    #[test]
+    fn other_shapes_keep_every_read_and_byte() {
+        for shape in [
+            Shape::ThreeChannels,
+            Shape::MixedSelect,
+            Shape::SwappedPair,
+            Shape::OtherJoin,
+            Shape::InJoin,
+            Shape::Layers(3),
+            Shape::Layers(5),
+        ] {
+            let Road { mut s, sites, .. } = road(shape);
+            let before = s.m.write();
+            assert!(!s.m.road_normal_gradients(), "{shape:?}");
+            assert_eq!(s.m.write(), before, "{shape:?}");
+            assert_eq!((count(&s.m, SAMPLE), count(&s.m, GRAD)), (sites.len(), 0));
+            validate(s.finish(), &format!("{shape:?}"));
+        }
+    }
+
+    #[test]
+    fn a_read_the_join_does_not_dominate_is_refused() {
+        let Road { mut s, join, sites, .. } = road(Shape::Road);
+        let Some(Term::CondBr(weight, ..)) = s.m.term(join) else { panic!() };
+        let (entry, bypass) = (s.entry, s.m.new_block());
+        let Some(Term::CondBr(steep, left, right)) = s.m.term(entry) else { panic!() };
+        let around = s.m.new_block();
+        s.m.terminate(entry, Term::CondBr(steep, left, bypass));
+        s.m.terminate(bypass, Term::CondBr(steep, right, around));
+        s.m.terminate(around, Term::Br(sites[0].0));
+        assert!(matches!(s.m.term(join), Some(Term::CondBr(c, to, _)) if c == weight && to == sites[0].0));
+        let insts = s.m.insts.len();
+        assert!(!s.m.road_normal_gradients());
+        assert_eq!(s.m.insts.len(), insts);
+        assert_eq!((count(&s.m, SAMPLE), count(&s.m, GRAD)), (4, 0));
+    }
+
+    #[test]
+    fn only_the_road_program_is_rewritten() {
+        let finish = |hash| {
+            let _hash = by_hash::enter_hash(hash);
+            road(Shape::Road).s.finish()
+        };
+        let plain = finish(0);
+        validate(plain.clone(), "plain");
+        let rewritten = finish(ROAD_MATERIAL);
+        assert_ne!(rewritten, plain);
+        assert_eq!(rewritten, finish(ROAD_MATERIAL));
+        validate(rewritten, "road");
+        let near = (0..64).map(|bit| ROAD_MATERIAL ^ 1 << bit);
+        for hash in near.chain([ROAD_MATERIAL.swap_bytes(), u64::MAX, 0x922e_1d0e_e1e1_9a85]) {
+            assert_eq!(finish(hash), plain, "{hash:016x}");
+        }
+        for passes in [DEAD, DEAD | FOLD | REUSE, MODULE] {
+            for (hash, reads) in [(ROAD_MATERIAL, (0, 4)), (ROAD_MATERIAL ^ 1, (4, 0))] {
+                let _hash = by_hash::enter_hash(hash);
+                let mut s = road(Shape::Road).s;
+                s.m.optimise(passes);
+                assert_eq!((count(&s.m, SAMPLE), count(&s.m, GRAD)), reads, "{passes} {hash:016x}");
+            }
+        }
     }
 }

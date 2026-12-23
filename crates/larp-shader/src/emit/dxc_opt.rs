@@ -415,8 +415,12 @@ pub(crate) enum DxcOptMode {
     RustPreRematEmit,
     /// `V7-D2` (`LARP_RUST_DXC_OPT=1`, default ON): shader ran `sink_and_rematerialize()`,
     /// so skip post-remat `IDxcOptimizer` completely to avoid re-hoisting or
-    /// register-pressure blowup, falling back cleanly to Rust-computed `SFI0`.
+    /// register-pressure blowup, finalizing cleanly in pure Rust.
     SkipPostRemat,
+    /// `V7-D2b` (`LARP_RUST_FINALIZE=1`, default ON): run `opt::rust_dxil_finalize()`
+    /// in pure Rust (ADCE + GlobalDCE + dead `dx.resources` pruning + exact `SFI0`
+    /// bit derivation) and bypass `dxcompiler.dll` completely.
+    RustFinalize,
 }
 
 impl DxcOptMode {
@@ -427,7 +431,7 @@ impl DxcOptMode {
             Self::PostRemat => POST_REMAT_PASS_NAMES,
             Self::PostRematStrict => POST_REMAT_STRICT_PASS_NAMES,
             Self::RustPreRematEmit => RUST_PRE_REMAT_EMIT_PASS_NAMES,
-            Self::SkipPostRemat => &[],
+            Self::SkipPostRemat | Self::RustFinalize => &[],
         }
     }
 }
@@ -435,6 +439,8 @@ impl DxcOptMode {
 #[cfg(test)]
 thread_local! {
     static TEST_RUST_DXC_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_RUST_FINALIZE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_TLS_DXC_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Runtime gate `LARP_RUST_DXC_OPT` (`V7-D2`, default ON; `=0` reverts to legacy
@@ -448,12 +454,89 @@ pub(crate) fn rust_dxc_opt_enabled() -> bool {
     *ON.get_or_init(|| super::bitcode::opt::env_switch_default_on("LARP_RUST_DXC_OPT"))
 }
 
+/// Burn-in kill-switch `LARP_RUST_FINALIZE` (`V7-D2b`, default ON; `=0` falls back
+/// to `dxcompiler.dll` `RustPreRematEmit` for non-remat shaders).
+pub(crate) fn rust_finalize_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RUST_FINALIZE.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::bitcode::opt::env_switch_default_on("LARP_RUST_FINALIZE"))
+}
+
 #[cfg(test)]
 pub(crate) fn with_rust_dxc_opt<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let prev = TEST_RUST_DXC_OPT.replace(Some(on));
     let out = f();
     TEST_RUST_DXC_OPT.set(prev);
     out
+}
+
+#[cfg(test)]
+pub(crate) fn with_rust_finalize<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_RUST_FINALIZE.replace(Some(on));
+    let out = f();
+    TEST_RUST_FINALIZE.set(prev);
+    out
+}
+
+/// Derives the exact `SFI0` `FeatureInfo` bitmask from finalized `ShaderFlags`.
+pub(crate) fn sfi0_from_flags(shader_flags: u64, atomic_groupshared64: bool) -> u64 {
+    use super::shader::flags;
+    let mut features = 0u64;
+    if shader_flags & flags::DOUBLES != 0 {
+        features |= 0x1;
+    }
+    if shader_flags & flags::UAVS_EVERY_STAGE != 0 {
+        features |= 0x4;
+    }
+    if shader_flags & flags::SHADER_EXTENSIONS_11_1 != 0 {
+        features |= 0x40;
+    }
+    if shader_flags & flags::STENCIL_REF != 0 {
+        features |= 0x200;
+    }
+    if shader_flags & flags::TYPED_UAV_LOADS != 0 {
+        features |= 0x800;
+    }
+    if shader_flags & flags::ROVS != 0 {
+        features |= 0x1000;
+    }
+    if shader_flags & flags::WAVE_OPS != 0 {
+        features |= 0x4000;
+    }
+    if shader_flags & flags::INT64 != 0 {
+        features |= 0x8000;
+    }
+    if shader_flags & flags::BARYCENTRICS != 0 {
+        features |= 0x2_0000;
+    }
+    if shader_flags & flags::NATIVE_16BIT != 0 {
+        // `flags::NATIVE_16BIT` maps to `SHADER_FEATURE_NATIVE_16BIT_OPS` (`0x4_0000`,
+        // matching `legacy::SFI0_NATIVE_16BIT`); `0x10` is legacy min-precision only and
+        // fails `dxil.dll` `Feature Info` validation on native SM 6.2+ `half`/`i16` modules.
+        features |= 0x4_0000;
+    }
+    if shader_flags & flags::RESOURCE_HEAP != 0 {
+        features |= 0x200_0000;
+    }
+    if shader_flags & flags::SAMPLER_HEAP != 0 {
+        features |= 0x400_0000;
+    }
+    if shader_flags & flags::ATOMIC_TYPED64 != 0 {
+        features |= 0x40_0000;
+    }
+    if atomic_groupshared64 {
+        features |= 0x80_0000;
+    }
+    if shader_flags & flags::ATOMIC_HEAP64 != 0 {
+        features |= 0x1000_0000;
+    }
+    if shader_flags & flags::RAYTRACING_TIER_1_1 != 0 {
+        features |= 0x10_0000;
+    }
+    features
 }
 
 /// Opt-in `LARP_DXC_POST_REMAT` policy (default `Off`).
@@ -509,6 +592,8 @@ pub(crate) fn select_mode(
     if rust_dxc_opt_enabled() {
         return if used_sink_remat {
             DxcOptMode::SkipPostRemat
+        } else if rust_finalize_enabled() {
+            DxcOptMode::RustFinalize
         } else {
             DxcOptMode::RustPreRematEmit
         };
@@ -638,7 +723,7 @@ fn encoded_passes(mode: DxcOptMode) -> &'static EncodedPasses {
         DxcOptMode::RustPreRematEmit => {
             RUST_PRE_REMAT_EMIT.get_or_init(|| encode_pass_list(RUST_PRE_REMAT_EMIT_PASS_NAMES))
         }
-        DxcOptMode::SkipPostRemat => {
+        DxcOptMode::SkipPostRemat | DxcOptMode::RustFinalize => {
             static EMPTY: OnceLock<EncodedPasses> = OnceLock::new();
             EMPTY.get_or_init(|| encode_pass_list(&[]))
         }
@@ -710,6 +795,9 @@ fn fingerprint_for_policy(dxcompiler_path: &Path, policy: PostRematPolicy) -> [u
     h.update(&[0]);
     h.update(b"rust_dxc_opt=");
     h.update(&[u8::from(rust_dxc_opt_enabled())]);
+    h.update(&[0]);
+    h.update(b"rust_finalize=");
+    h.update(&[u8::from(rust_finalize_enabled())]);
     h.update(&[0]);
     for mode in [
         DxcOptMode::Standard,
@@ -819,7 +907,31 @@ pub fn active() -> bool {
 
 static STATS_OK: AtomicU64 = AtomicU64::new(0);
 static STATS_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static STATS_RUST_FINALIZED: AtomicU64 = AtomicU64::new(0);
+static STATS_DXC_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static STATS_DOUBLE_WRITE_SAVED: AtomicU64 = AtomicU64::new(0);
 static LOGGED_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn note_rust_finalized() {
+    STATS_RUST_FINALIZED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_dxc_fallback() {
+    STATS_DXC_FALLBACK.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_double_write_saved() {
+    STATS_DOUBLE_WRITE_SAVED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Stage 0 counters `(rust_finalized, dxc_fallback, double_write_saved)` for `V7-D2a`/`V7-D2b`.
+pub fn finalize_stats() -> (u64, u64, u64) {
+    (
+        STATS_RUST_FINALIZED.load(Ordering::Relaxed),
+        STATS_DXC_FALLBACK.load(Ordering::Relaxed),
+        STATS_DOUBLE_WRITE_SAVED.load(Ordering::Relaxed),
+    )
+}
 
 thread_local! {
     static TLS_OPT: RefCell<Option<Option<Optimizer>>> = const { RefCell::new(None) };
@@ -841,13 +953,15 @@ pub(crate) fn optimize_with_sfi0_mode(
     dxil_header: &[u8; 24],
     mode: DxcOptMode,
 ) -> Option<(Vec<u8>, Option<u64>)> {
-    if mode == DxcOptMode::SkipPostRemat {
+    if matches!(mode, DxcOptMode::SkipPostRemat | DxcOptMode::RustFinalize) {
         return None;
     }
     if !enabled() || !bitcode.starts_with(b"BC\xC0\xDE") {
         return None;
     }
     let create_fn = load_create_instance()?;
+    #[cfg(test)]
+    TEST_TLS_DXC_RUNS.with(|c| c.set(c.get() + 1));
     let passes = encoded_passes(mode);
     let res = TLS_OPT.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -878,6 +992,7 @@ pub(crate) fn optimize_with_sfi0_mode(
         }
         Err(hr) => {
             STATS_FALLBACK.fetch_add(1, Ordering::Relaxed);
+            STATS_DXC_FALLBACK.fetch_add(1, Ordering::Relaxed);
             if !LOGGED_FALLBACK.swap(true, Ordering::Relaxed) {
                 larp_core::out::stderr(format_args!(
                     "larp-shader: IDxcOptimizer fallback on a module (hr={hr:#x}); using built-in DXIL optimizer\n"
@@ -996,7 +1111,7 @@ mod tests {
         let zero = s.m.i32(0);
         let _dead = s.m.bin(c, crate::emit::bitcode::Bin::Add, sum, zero);
         s.m.terminate(c, crate::emit::bitcode::Term::Ret);
-        let mut container = s.finish();
+        let mut container = with_rust_finalize(false, || s.finish());
         assert!(STATS_OK.load(Ordering::Relaxed) >= 1, "expected IDxcOptimizer to run");
         if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
             v.validate(&mut container).expect("IDxcOptimizer output failed dxil.dll validation!");
@@ -1199,7 +1314,16 @@ mod tests {
             matches!(with_rust_dxc_opt(true, || select_mode(true, false, 90, PostRematPolicy::Off)), DxcOptMode::SkipPostRemat)
         );
         assert!(
-            matches!(with_rust_dxc_opt(true, || select_mode(false, false, 32, PostRematPolicy::Off)), DxcOptMode::RustPreRematEmit)
+            matches!(
+                with_rust_dxc_opt(true, || with_rust_finalize(true, || select_mode(false, false, 32, PostRematPolicy::Off))),
+                DxcOptMode::RustFinalize
+            )
+        );
+        assert!(
+            matches!(
+                with_rust_dxc_opt(true, || with_rust_finalize(false, || select_mode(false, false, 32, PostRematPolicy::Off))),
+                DxcOptMode::RustPreRematEmit
+            )
         );
         assert!(
             matches!(with_rust_dxc_opt(false, || select_mode(true, false, 90, PostRematPolicy::Strict)), DxcOptMode::PostRematStrict)
@@ -1460,13 +1584,54 @@ mod tests {
             assert_eq!(select_mode(true, true, 96, PostRematPolicy::Cleanup), DxcOptMode::PostRemat);
             assert_eq!(select_mode(true, true, 96, PostRematPolicy::Strict), DxcOptMode::PostRematStrict);
         });
-        // Default-ON `LARP_RUST_DXC_OPT=1` skips post-remat DXC and uses finalizer-only pre-remat.
+        // Default-ON `LARP_RUST_DXC_OPT=1` skips post-remat DXC; `LARP_RUST_FINALIZE=1`
+        // bypasses `dxcompiler.dll` completely while `=0` falls back to `RustPreRematEmit`.
         with_rust_dxc_opt(true, || {
             assert_eq!(select_mode(true, false, 32, PostRematPolicy::Off), DxcOptMode::SkipPostRemat);
             assert_eq!(select_mode(true, true, 96, PostRematPolicy::Strict), DxcOptMode::SkipPostRemat);
-            assert_eq!(select_mode(false, false, 32, PostRematPolicy::Off), DxcOptMode::RustPreRematEmit);
-            assert_eq!(select_mode(false, true, 64, PostRematPolicy::Off), DxcOptMode::RustPreRematEmit);
+            with_rust_finalize(true, || {
+                assert_eq!(select_mode(false, false, 32, PostRematPolicy::Off), DxcOptMode::RustFinalize);
+                assert_eq!(select_mode(false, true, 64, PostRematPolicy::Off), DxcOptMode::RustFinalize);
+            });
+            with_rust_finalize(false, || {
+                assert_eq!(select_mode(false, false, 32, PostRematPolicy::Off), DxcOptMode::RustPreRematEmit);
+                assert_eq!(select_mode(false, true, 64, PostRematPolicy::Off), DxcOptMode::RustPreRematEmit);
+            });
         });
+        assert_eq!(DxcOptMode::RustFinalize.pass_names(), &[] as &[&str]);
+        let before_stats = finalize_stats();
+        let before_tls_runs = TEST_TLS_DXC_RUNS.get();
+        let mut s_rf = Shader::new(false);
+        s_rf.threads = Some([64, 1, 1]);
+        let b_rf = s_rf.entry;
+        let h_srv = s_rf.root_srv_handle(0);
+        let h_uav = s_rf.root_uav_handle(1);
+        let _dead_cbv = s_rf.root_cbv_handle(2);
+        let z = s_rf.m.i32(0);
+        let u = s_rf.m.undef(s_rf.t.i32);
+        let four = s_rf.m.i32(4);
+        let m1 = s_rf.m.i8(1);
+        let res_i32 = s_rf.m.named_struct("dx.types.ResRet.i32", vec![s_rf.t.i32; 5]);
+        let ld = s_rf.op(b_rf, "rawBufferLoad.i32", crate::emit::bitcode::Attr::ReadOnly, res_i32, 139, &[h_srv, z, u, m1, four]);
+        let x32 = s_rf.m.extract(b_rf, ld, 0);
+        let voidt = s_rf.t.void;
+        s_rf.op(b_rf, "rawBufferStore.i32", crate::emit::bitcode::Attr::NoUnwind, voidt, 140, &[h_uav, z, u, x32, u, u, u, m1, four]);
+        s_rf.m.terminate(b_rf, crate::emit::bitcode::Term::Ret);
+        let mut rf_dxil = with_rust_dxc_opt(true, || with_rust_finalize(true, || s_rf.finish()));
+        let after_stats = finalize_stats();
+        assert_eq!(TEST_TLS_DXC_RUNS.get(), before_tls_runs, "RustFinalize must bypass dxcompiler.dll");
+        assert!(after_stats.0 > before_stats.0, "rust_finalized counter must increment");
+        if active() {
+            assert!(after_stats.2 > before_stats.2, "double_write_saved counter must increment when dxc_active");
+        }
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut rf_dxil).expect("RustFinalize output with dead CBV failed dxil.dll validation");
+        }
+        // Fingerprint must also change when `LARP_RUST_FINALIZE` toggles.
+        let dummy_rf = Path::new("nonexistent-dxcompiler.dll");
+        let fp_rf_on = with_rust_finalize(true, || fingerprint_for_policy(dummy_rf, PostRematPolicy::Off));
+        let fp_rf_off = with_rust_finalize(false, || fingerprint_for_policy(dummy_rf, PostRematPolicy::Off));
+        assert_ne!(fp_rf_on, fp_rf_off);
 
         let forbidden_post_remat = [
             "-early-cse",

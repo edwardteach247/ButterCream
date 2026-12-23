@@ -2035,18 +2035,43 @@ impl Shader {
             None
         };
         // A pixel shader with an SV_StencilRef output (as DXC collects it).
-        if self.pixel && self.outputs.iter().any(|o| o.kind == 20) {
+        let has_stencil_ref = self.pixel && self.outputs.iter().any(|o| o.kind == 20);
+        if has_stencil_ref {
             self.flags |= flags::STENCIL_REF;
         }
+        let has_bary_input = self
+            .inputs
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case("SV_Barycentrics"));
+
+        // (`LARP_JOIN_EDGES`, ported from `JAXE` / `cool_fox` `1e316adbe`: one exit block
+        // for a loop whose exits all lead to one join, before latches are unified. Restricted
+        // strictly to the 64 classified light-gather compute programs in `JOIN_EDGE_PROGRAMS`.)
+        if super::join_edges()
+            && JOIN_EDGE_PROGRAMS
+                .binary_search(&super::by_hash::current_hash())
+                .is_ok()
+        {
+            self.m.skip_empty_edges();
+        }
+        // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
+        // the module as the lowering made it, once every loop has one latch.
+        // On native Windows AMD D3D12 (`host_native_amd`), skip extra multi-latch
+        // unification blocks (`17-revive` `99dafbf` / `Edynu/larp-amd-rdna`).
+        self.m.single_latches(!super::host_native_amd());
+        // Opt-in DXC-style loop structurization for Linux/vkd3d-proton (`Whiskey`, `LARP_LOOP_SHAPE=1`).
+        self.m.shape_loops();
+
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).
-        // When `IDxcOptimizer` is active, omit instruction-derived flags before
-        // running `-hlsl-dxilload` .. `-hlsl-dxilfinalize` .. `-hlsl-dxilemit`
-        // so DXC recomputes the exact post-optimization flags (e.g. dropping
-        // `INT64` when instcombine narrows 64-bit shifts to 32-bit).
-        // Keep `UseNativeLowPrecision` (`1 << 23`, part of `NATIVE_16BIT`) in `initial_flags`
-        // because `-hlsl-dxilfinalize` treats `1 << 23` as an opt-in compiler mode flag
-        // (without it, DXC lowers `half`/`i16` as min-precision and rejects `bitcast i16 <-> half`).
+        // Decide `dxc_mode` BEFORE constructing `flags_md` and calling `self.m.write()`
+        // (`V7-D2a` / `V7-D2b`):
+        // - `SkipPostRemat` and `RustFinalize` run `opt::rust_dxil_finalize()` in pure Rust
+        //   (ADCE + GlobalDCE + dead `dx.resources` pruning + exact `SFI0` flags), keeping
+        //   a single `self.m.write()` and bypassing `dxcompiler.dll` completely.
+        // - Legacy `IDxcOptimizer` modes and `LARP_RUST_FINALIZE=0` (`RustPreRematEmit`)
+        //   omit instruction-derived flags before running `-hlsl-dxilfinalize` so DXC
+        //   recomputes post-optimization flags, keeping `UseNativeLowPrecision` (`1 << 23`).
         const DXC_DERIVABLE_FLAGS: u64 = flags::RAW_BUFFERS
             | flags::DOUBLES
             | flags::TYPED_UAV_LOADS
@@ -2061,7 +2086,50 @@ impl Shader {
             | flags::RESOURCE_HEAP
             | flags::SAMPLER_HEAP;
         let dxc_active = super::dxc_opt::active();
-        let initial_flags = if dxc_active {
+        let dxc_mode = super::dxc_opt::select_mode(
+            opt_summary.used_sink_remat,
+            opt_summary.has_rt_proceed,
+            opt_summary.est_vgprs,
+            super::dxc_opt::post_remat_policy(),
+        );
+        let use_rust_finalize = matches!(
+            dxc_mode,
+            super::dxc_opt::DxcOptMode::SkipPostRemat | super::dxc_opt::DxcOptMode::RustFinalize
+        );
+        let will_try_dxc = dxc_active && !use_rust_finalize;
+        let pre_finalize_flags = self.flags;
+        let mut atomic_groupshared64 = false;
+        if use_rust_finalize {
+            let report = self.m.rust_dxil_finalize(
+                self.flags,
+                self.pixel,
+                compute,
+                has_stencil_ref,
+                has_bary_input,
+            );
+            self.flags = report.flags;
+            atomic_groupshared64 = report.atomic_groupshared64;
+            if !report.pruned_bindings.is_empty() {
+                bindings.retain(|b| {
+                    !report
+                        .pruned_bindings
+                        .contains(&(b.kind as u8, b.space, b.register))
+                });
+                // Clear `resources` if `rust_dxil_finalize` removed all 4 resource classes.
+                if bindings.is_empty() {
+                    resources = None;
+                }
+            }
+            super::dxc_opt::note_rust_finalized();
+            if dxc_active && pre_finalize_flags != (pre_finalize_flags & !DXC_DERIVABLE_FLAGS) {
+                super::dxc_opt::note_double_write_saved();
+            }
+        } else if will_try_dxc
+            && dxc_mode == super::dxc_opt::DxcOptMode::RustPreRematEmit
+        {
+            super::dxc_opt::note_dxc_fallback();
+        }
+        let initial_flags = if will_try_dxc {
             self.flags & !DXC_DERIVABLE_FLAGS
         } else {
             self.flags
@@ -2108,10 +2176,19 @@ impl Shader {
                 }
             }
         }
+        let sm_minor = self.effective_sm_minor();
         if let Some(n) = self.wave_size {
-            props.push(i32c(&mut self, 11));
-            let n = Some(i32c(&mut self, n));
-            props.push(self.m.md_node(vec![n]));
+            if sm_minor >= 8 {
+                // DXIL 1.8+ (SM 6.8/6.9) uses `kDxilWaveRangeTag` (23): `{min, max, pref}`
+                // (`kDxilWaveSizeTag = 11` is rejected by `dxil.dll` outside SM 6.6/6.7).
+                props.push(i32c(&mut self, 23));
+                let vals = [n, n, 0].map(|v| Some(i32c(&mut self, v)));
+                props.push(self.m.md_node(vals.to_vec()));
+            } else {
+                props.push(i32c(&mut self, 11));
+                let n = Some(i32c(&mut self, n));
+                props.push(self.m.md_node(vec![n]));
+            }
         }
         let props =
             (!props.is_empty()).then(|| self.m.md_node(props.into_iter().map(Some).collect()));
@@ -2124,7 +2201,6 @@ impl Shader {
         let ident = self.m.md_str("larp");
         let ident = self.m.md_node(vec![Some(ident)]);
         self.m.named_md("llvm.ident", vec![ident]);
-        let sm_minor = self.effective_sm_minor();
         let one = i32c(&mut self, 1);
         let six = i32c(&mut self, 6);
         let minor_md = i32c(&mut self, sm_minor);
@@ -2144,23 +2220,6 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
-        // (`LARP_JOIN_EDGES`, ported from `JAXE` / `cool_fox` `1e316adbe`: one exit block
-        // for a loop whose exits all lead to one join, before latches are unified. Restricted
-        // strictly to the 64 classified light-gather compute programs in `JOIN_EDGE_PROGRAMS`.)
-        if super::join_edges()
-            && JOIN_EDGE_PROGRAMS
-                .binary_search(&super::by_hash::current_hash())
-                .is_ok()
-        {
-            self.m.skip_empty_edges();
-        }
-        // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
-        // the module as the lowering made it, once every loop has one latch.
-        // On native Windows AMD D3D12 (`host_native_amd`), skip extra multi-latch
-        // unification blocks (`17-revive` `99dafbf` / `Edynu/larp-amd-rdna`).
-        self.m.single_latches(!super::host_native_amd());
-        // Opt-in DXC-style loop structurization for Linux/vkd3d-proton (`Whiskey`, `LARP_LOOP_SHAPE=1`).
-        self.m.shape_loops();
         let mut bitcode = self.m.write();
         let sm_word = kind << 16 | (0x60 | sm_minor);
         let dxil_ver = 0x100u32 | sm_minor;
@@ -2170,13 +2229,7 @@ impl Shader {
         dxil_header[12..16].copy_from_slice(&dxil_ver.to_le_bytes());
         dxil_header[16..20].copy_from_slice(&16u32.to_le_bytes());
         let mut reflected_sfi0 = None;
-        if dxc_active {
-            let dxc_mode = super::dxc_opt::select_mode(
-                opt_summary.used_sink_remat,
-                opt_summary.has_rt_proceed,
-                opt_summary.est_vgprs,
-                super::dxc_opt::post_remat_policy(),
-            );
+        if will_try_dxc {
             if let Some((opt_bc, sfi0)) =
                 super::dxc_opt::optimize_with_sfi0_mode(&bitcode, &dxil_header, dxc_mode)
                 && sfi0.is_some()
@@ -2202,58 +2255,8 @@ impl Shader {
         dxil.extend((bitcode.len() as u32).to_le_bytes());
         dxil.extend(&bitcode);
 
-        let features = reflected_sfi0.unwrap_or_else(|| {
-            let mut features = 0u64;
-            if self.flags & flags::DOUBLES != 0 {
-                features |= 0x1;
-            }
-            if self.flags & flags::UAVS_EVERY_STAGE != 0 {
-                features |= 0x4;
-            }
-            if self.flags & flags::SHADER_EXTENSIONS_11_1 != 0 {
-                features |= 0x40;
-            }
-            if self.flags & flags::STENCIL_REF != 0 {
-                features |= 0x200;
-            }
-            if self.flags & flags::TYPED_UAV_LOADS != 0 {
-                features |= 0x800;
-            }
-            if self.flags & flags::ROVS != 0 {
-                features |= 0x1000;
-            }
-            if self.flags & flags::WAVE_OPS != 0 {
-                features |= 0x4000;
-            }
-            if self.flags & flags::INT64 != 0 {
-                features |= 0x8000;
-            }
-            if self.flags & flags::BARYCENTRICS != 0 {
-                features |= 0x2_0000;
-            }
-            if self.flags & flags::NATIVE_16BIT != 0 {
-                // `flags::NATIVE_16BIT` sets both `UseNativeLowPrecision` (1 << 23 -> 0x4_0000)
-                // and `LowPrecisionPresent` (1 << 5 -> 0x10 = SHADER_FEATURE_MINIMUM_PRECISION);
-                // `dxil.dll` checks both bits in `SFI0`.
-                features |= 0x4_0000 | 0x10;
-            }
-            if self.flags & flags::RESOURCE_HEAP != 0 {
-                features |= 0x200_0000;
-            }
-            if self.flags & flags::SAMPLER_HEAP != 0 {
-                features |= 0x400_0000;
-            }
-            if self.flags & flags::ATOMIC_TYPED64 != 0 {
-                features |= 0x40_0000;
-            }
-            if self.flags & flags::ATOMIC_HEAP64 != 0 {
-                features |= 0x1000_0000;
-            }
-            if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
-                features |= 0x10_0000;
-            }
-            features
-        });
+        let features = reflected_sfi0
+            .unwrap_or_else(|| super::dxc_opt::sfi0_from_flags(self.flags, atomic_groupshared64));
         let sfi0 = features.to_le_bytes();
         let isg1 = program_signature(&self.inputs, true);
         let osg1 = program_signature(&self.outputs, false);

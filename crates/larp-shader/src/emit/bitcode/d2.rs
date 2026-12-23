@@ -2428,14 +2428,22 @@ impl Module {
             if live_in.len() > MAX_LOOP_LIVE_IN {
                 continue;
             }
-            let loop_insts: usize = if pressure_hoist {
-                lp.body.iter().map(|&b| self.blocks[b].body.len()).sum()
-            } else {
-                0
-            };
+            let loop_insts: usize = lp
+                .body
+                .iter()
+                .map(|&b| self.blocks[b].body.len())
+                .sum();
             let short_of_mega = v2 && loop_insts < super::opt::MEGA_LOOP_INSTS;
-            if pressure_hoist && !short_of_mega && loop_insts >= 400 && live_in.len() >= 28 {
-                continue;
+            if pressure_hoist && !short_of_mega {
+                let budget = super::opt::loop_vgpr_pressure_budget(
+                    loop_insts,
+                    live_in.len(),
+                    0,
+                    true,
+                );
+                if live_in.len() > budget.deschoist_live_in_cap {
+                    continue;
+                }
             }
             // Blackwell sm_120 UR0..UR62 headroom cap: never push loop uniform live-ins past 44 URs.
             const MAX_BLACKWELL_UR: usize = 44;
