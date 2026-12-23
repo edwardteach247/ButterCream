@@ -916,6 +916,23 @@ const fn adaptive_seal_budgets(
     (soft_weight, hard_draws, hard_weight)
 }
 
+/// Bounded frame-tier slice cap so `drain_on_unified` yields back to the
+/// `UnifiedWorkPool` Frame tier instead of monopolizing a worker forever.
+const MAX_ENCODE_JOBS_PER_SLICE: usize = 4;
+
+fn encode_place_frame() -> bool {
+    static PLACE: OnceLock<bool> = OnceLock::new();
+    *PLACE.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_ENCODE_PLACEMENT")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("recorder" | "helper")
+        )
+    })
+}
+
 fn pool() -> &'static Arc<EncodePool> {
     POOL.get_or_init(|| {
         let workers = config().workers.max(1);
@@ -938,13 +955,7 @@ fn pool() -> &'static Arc<EncodePool> {
                 "encode: routed onto UnifiedWorkPool frame tier (0 dedicated larp-encode threads)"
             );
         } else {
-            let place_frame = matches!(
-                std::env::var("LARP_ENCODE_PLACEMENT")
-                    .ok()
-                    .map(|v| v.trim().to_ascii_lowercase())
-                    .as_deref(),
-                Some("recorder" | "helper")
-            );
+            let place_frame = encode_place_frame();
             if place_frame {
                 tracing::info!(
                     mode = %std::env::var("LARP_ENCODE_PLACEMENT").unwrap_or_default(),
@@ -975,6 +986,8 @@ fn pool() -> &'static Arc<EncodePool> {
 }
 
 fn kick_unified_drainer(p: &Arc<EncodePool>) {
+    // Dekker counterpart to `drain_on_unified` releasing `active_drainers` before checking `queued`.
+    std::sync::atomic::fence(Ordering::SeqCst);
     loop {
         let cur = p.active_drainers.load(Ordering::Acquire);
         if cur >= p.max_drainers {
@@ -994,7 +1007,18 @@ fn kick_unified_drainer(p: &Arc<EncodePool>) {
 }
 
 fn drain_on_unified(pool: Arc<EncodePool>) {
-    loop {
+    crate::profile::role(crate::profile::RECORDS);
+    if encode_place_frame() {
+        thread_local! {
+            static PLACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if !PLACED.with(std::cell::Cell::get) {
+            crate::host::frame_thread();
+            PLACED.with(|c| c.set(true));
+        }
+    }
+    let mut ran = 0usize;
+    while ran < MAX_ENCODE_JOBS_PER_SLICE {
         let run = {
             let mut qs = larp_tracy::lock_mutex(&pool.queue, larp_tracy::location!("lock wait: encode::queue"));
             let run = EncodePool::pop_initial_run_locked(&mut qs, coalesce_lists());
@@ -1004,15 +1028,16 @@ fn drain_on_unified(pool: Arc<EncodePool>) {
             run
         };
         if let Some((first, extras)) = run {
+            ran += 1;
             run_worker_job(&pool, first, extras);
             continue;
         }
-        pool.active_drainers.fetch_sub(1, Ordering::AcqRel);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if pool.queued.load(Ordering::Acquire) > 0 {
-            kick_unified_drainer(&pool);
-        }
-        return;
+        break;
+    }
+    pool.active_drainers.fetch_sub(1, Ordering::AcqRel);
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if pool.queued.load(Ordering::Acquire) > 0 {
+        kick_unified_drainer(&pool);
     }
 }
 

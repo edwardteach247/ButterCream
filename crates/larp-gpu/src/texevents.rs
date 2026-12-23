@@ -2244,6 +2244,38 @@ impl TexQueueState {
         self.detile.push_back(Arc::downgrade(late));
         true
     }
+
+    fn has_pending(&self) -> bool {
+        !self.precreate.is_empty()
+            || !self.stated_copy.is_empty()
+            || !self.detile.is_empty()
+            || self.warm_arena
+    }
+}
+
+/// Bounded task slice per unified BG wakeup so `drain_tex_unified` yields back
+/// to `UnifiedWorkPool` and never starves `dstorage-detile` or BCPack fan-out.
+const MAX_TEX_TASKS_PER_SLICE: usize = 2;
+static TEX_UNIFIED_SLICES: AtomicU64 = AtomicU64::new(0);
+
+/// Number of bounded `drain_tex_unified` slices executed (Stage 0 telemetry).
+pub fn unified_tex_slices() -> u64 {
+    TEX_UNIFIED_SLICES.load(Relaxed)
+}
+
+/// Mirrors `apps/larp/src/thread_policy.rs::{unified_worker_cap, unified_tier_split}`
+/// to size fair per-subsystem unified background drainer caps without cross-crate deps.
+fn unified_subsystem_drainer_cap(usable_logical: usize, fast_cores: usize) -> usize {
+    let hard_cap = if fast_cores <= 8 { 24 } else { 36 };
+    let cap = usable_logical.clamp(2, hard_cap);
+    let bg_workers = if cap < 8 {
+        let frame = (cap / 2).clamp(1, 3);
+        cap.saturating_sub(frame).max(1)
+    } else {
+        let frame = (cap / 4).clamp(4, 6);
+        (cap / 4).clamp(4, 8).min(cap.saturating_sub(frame).max(1))
+    };
+    (bg_workers / 2).max(1)
 }
 
 struct TexPoolState {
@@ -2299,6 +2331,8 @@ fn run_tex_task(task: TexTask) {
 }
 
 fn kick_tex_unified(pool: &'static TexPoolState) {
+    // Dekker counterpart to `drain_tex_slice` releasing `active_drainers` before checking queue.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     loop {
         let cur = pool.active_drainers.load(std::sync::atomic::Ordering::Acquire);
         if cur >= pool.max_drainers {
@@ -2322,35 +2356,58 @@ fn kick_tex_unified(pool: &'static TexPoolState) {
     }
 }
 
-fn drain_tex_unified(pool: &'static TexPoolState) {
-    loop {
+fn drain_tex_slice<Item>(
+    queue: &Mutex<TexQueueState>,
+    active_drainers: &std::sync::atomic::AtomicUsize,
+    max_tasks: usize,
+    mut pop: impl FnMut(&mut TexQueueState) -> Option<Item>,
+    mut run_item: impl FnMut(Item),
+    mut kick: impl FnMut(),
+) -> usize {
+    let mut ran = 0usize;
+    while ran < max_tasks {
         let task = {
-            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.pop()
+            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+            pop(&mut q)
         };
-        if let Some(task) = task {
-            run_tex_task(task);
-            continue;
-        }
-        pool.active_drainers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        let more = {
-            let q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
-            !q.precreate.is_empty()
-                || !q.stated_copy.is_empty()
-                || !q.detile.is_empty()
-                || q.warm_arena
+        let Some(task) = task else {
+            break;
         };
-        if more {
-            kick_tex_unified(pool);
-        }
-        return;
+        ran += 1;
+        run_item(task);
     }
+    if ran > 0 {
+        TEX_UNIFIED_SLICES.fetch_add(1, Relaxed);
+    }
+    active_drainers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    let more = {
+        let q = queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.has_pending()
+    };
+    if more {
+        kick();
+    }
+    ran
+}
+
+fn drain_tex_unified(pool: &'static TexPoolState) {
+    drain_tex_slice(
+        &pool.queue,
+        &pool.active_drainers,
+        MAX_TEX_TASKS_PER_SLICE,
+        TexQueueState::pop,
+        run_tex_task,
+        || kick_tex_unified(pool),
+    );
 }
 
 fn tex_pool_notify(pool: &'static TexPoolState, all: bool) {
     if pool.unified {
-        kick_tex_unified(pool);
+        let kicks = if all { pool.max_drainers } else { 1 };
+        for _ in 0..kicks {
+            kick_tex_unified(pool);
+        }
     } else if all {
         pool.cv.notify_all();
     } else {
@@ -2368,17 +2425,24 @@ fn tex_pool() -> Option<&'static TexPoolState> {
             .map(|n| n.clamp(1, 8))
             .unwrap_or_else(|| (logical / 4).clamp(2, 4));
         let unified = crate::encode::global_pool::is_installed();
+        let max_drainers = if unified {
+            unified_subsystem_drainer_cap(logical, crate::cpus::this_pc().fast_cores)
+        } else {
+            count
+        };
         let pool: &'static TexPoolState = Box::leak(Box::new(TexPoolState {
             queue: Mutex::new(TexQueueState::default()),
             cv: std::sync::Condvar::new(),
             unified,
-            max_drainers: count,
+            max_drainers,
             active_drainers: std::sync::atomic::AtomicUsize::new(0),
         }));
         if unified {
             crate::encode::global_pool::note_threads_avoided(count as u64);
             tracing::info!(
                 avoided = count,
+                max_drainers,
+                max_tasks_per_slice = MAX_TEX_TASKS_PER_SLICE,
                 "texture events: routed onto UnifiedWorkPool background tier (0 dedicated larp-textures threads)"
             );
             return Some(pool);
@@ -8341,5 +8405,124 @@ mod reading_and_filled_tests {
         }
         tx.send(None).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn unified_tex_drainer_slices_fairly_and_strands_zero_items() {
+        use std::sync::atomic::AtomicUsize;
+
+        assert_eq!(unified_subsystem_drainer_cap(16, 8), 2);
+        assert_eq!(unified_subsystem_drainer_cap(24, 12), 3);
+        assert_eq!(unified_subsystem_drainer_cap(32, 16), 4);
+        assert_eq!(unified_subsystem_drainer_cap(4, 4), 1);
+
+        const PRODUCERS: usize = 4;
+        const PER_PRODUCER: usize = 250;
+        const TOTAL: usize = PRODUCERS * PER_PRODUCER;
+        const MAX_DRAINERS: usize = 2;
+
+        struct Mock {
+            queue: Mutex<TexQueueState>,
+            active: AtomicUsize,
+            processed: AtomicUsize,
+            max_slice: AtomicUsize,
+            slices: AtomicUsize,
+            tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        }
+
+        fn kick(m: &Arc<Mock>) {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            loop {
+                let cur = m.active.load(std::sync::atomic::Ordering::Acquire);
+                if cur >= MAX_DRAINERS {
+                    return;
+                }
+                if m.active
+                    .compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    if let Some(tx) = m.tx.lock().unwrap().as_ref() {
+                        let _ = tx.send(());
+                    }
+                    return;
+                }
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let mock = Arc::new(Mock {
+            queue: Mutex::new(TexQueueState::default()),
+            active: AtomicUsize::new(0),
+            processed: AtomicUsize::new(0),
+            max_slice: AtomicUsize::new(0),
+            slices: AtomicUsize::new(0),
+            tx: Mutex::new(Some(tx)),
+        });
+        let rx = Arc::new(Mutex::new(rx));
+
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let m = Arc::clone(&mock);
+                let rx = Arc::clone(&rx);
+                std::thread::spawn(move || {
+                    while rx.lock().unwrap().recv().is_ok() {
+                        let m_kick = Arc::clone(&m);
+                        let ran = drain_tex_slice(
+                            &m.queue,
+                            &m.active,
+                            MAX_TEX_TASKS_PER_SLICE,
+                            |q| q.stated_copy.pop_front(),
+                            |_| {
+                                m.processed.fetch_add(1, Relaxed);
+                            },
+                            move || kick(&m_kick),
+                        );
+                        if ran > 0 {
+                            m.slices.fetch_add(1, Relaxed);
+                            m.max_slice.fetch_max(ran, Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let producers: Vec<_> = (0..PRODUCERS)
+            .map(|p| {
+                let m = Arc::clone(&mock);
+                std::thread::spawn(move || {
+                    for i in 0..PER_PRODUCER {
+                        {
+                            let mut q = m.queue.lock().unwrap();
+                            q.stated_copy.push_back(p * PER_PRODUCER + i);
+                        }
+                        kick(&m);
+                    }
+                })
+            })
+            .collect();
+        for p in producers {
+            p.join().unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while mock.processed.load(std::sync::atomic::Ordering::Acquire) < TOTAL
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(mock.processed.load(std::sync::atomic::Ordering::Acquire), TOTAL);
+        assert_eq!(mock.active.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(mock.max_slice.load(Relaxed) <= MAX_TEX_TASKS_PER_SLICE);
+        assert!(mock.slices.load(Relaxed) >= TOTAL / MAX_TEX_TASKS_PER_SLICE);
+        mock.tx.lock().unwrap().take();
+        drop(mock);
+        drop(rx);
+        for w in workers {
+            let _ = w.join();
+        }
     }
 }
