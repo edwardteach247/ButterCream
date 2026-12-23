@@ -28,7 +28,7 @@
 
 use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -51,7 +51,20 @@ pub const NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY: u32 = crate::dlss::NVSDK_NGX_RESULT
 pub(crate) const WORLD_OUT_AFTER: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
 
-/// NGX parameter keys for Feature 18 (Preset B FP8).
+/// Minimum driver version (`610.88`) required for Blackwell `SignedDirect` Feature 18.
+pub const MIN_DIRECT_DRIVER: u32 = 61088;
+/// Minimum chained pass count (`1x`).
+pub const PASSES_MIN: u32 = 1;
+/// Maximum chained pass count (`3x`, gated on `dedicated VRAM > 8 GiB`).
+pub const PASSES_MAX: u32 = 3;
+/// Strict dedicated VRAM floor (`> 8 GiB`) required before multi-pass stacking (`2x`/`3x`).
+pub const STACK_MIN_VRAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// `DLSSNR.Style` values.
+pub const STYLE_STANDARD: u32 = 0;
+pub const STYLE_NATURAL: u32 = 1;
+pub const STYLE_CINEMATIC: u32 = 2;
+
+/// NGX parameter keys for Feature 18 (Preset B FP8 + live per-frame knobs + guides).
 pub mod params {
     use std::ffi::CStr;
 
@@ -60,6 +73,8 @@ pub mod params {
     pub const OUT_WIDTH: &CStr = c"OutWidth";
     pub const OUT_HEIGHT: &CStr = c"OutHeight";
     pub const COLOR: &CStr = c"Color";
+    pub const DEPTH: &CStr = c"Depth";
+    pub const MOTION_VECTORS: &CStr = c"MotionVectors";
     pub const OUTPUT: &CStr = c"Output";
     pub const RESET: &CStr = c"Reset";
     pub const PERF_QUALITY: &CStr = c"PerfQualityValue";
@@ -69,8 +84,292 @@ pub mod params {
     pub const PRECISION: &CStr = c"DLSSNR.Precision";
     pub const HDR_MODE: &CStr = c"DLSSNR.HdrMode";
     pub const PAPER_WHITE_NITS: &CStr = c"DLSSNR.PaperWhiteNits";
+    pub const STYLE: &CStr = c"DLSSNR.Style";
+    pub const INTENSITY: &CStr = c"DLSSNR.Intensity";
+    pub const LOCAL_STRUCTURE_STRENGTH: &CStr = c"DLSSNR.LocalStructureStrength";
+    pub const LOCAL_TONE_STRENGTH: &CStr = c"DLSSNR.LocalToneStrength";
+    pub const SKIN_STRUCTURE_STRENGTH: &CStr = c"DLSSNR.SkinStructureStrength";
+    pub const USE_AUTO_MASK: &CStr = c"DLSSNR.UseAutoMask";
     pub const AVAILABLE: &CStr = c"DLSSNR.Available";
+    pub const NEEDS_UPDATED_DRIVER: &CStr = c"DLSSNR.NeedsUpdatedDriver";
     pub const INIT_RESULT: &CStr = c"DLSSNR.FeatureInitResult";
+}
+
+/// Optional guide textures supplied alongside the scene color for Feature 18.
+#[derive(Clone, Copy, Default)]
+pub struct GuideInputs<'a> {
+    pub depth: Option<&'a ID3D12Resource>,
+    pub motion_vectors: Option<&'a ID3D12Resource>,
+}
+
+/// Six live per-frame tuning knobs applied on Feature 18 create and every evaluate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveTuning {
+    pub style: u32,
+    pub intensity: f32,
+    pub local_structure_strength: f32,
+    pub local_tone_strength: f32,
+    pub skin_structure_strength: f32,
+    pub use_auto_mask: bool,
+}
+
+impl Default for LiveTuning {
+    fn default() -> Self {
+        Self {
+            style: STYLE_NATURAL,
+            intensity: 1.0,
+            local_structure_strength: 1.0,
+            local_tone_strength: 0.0,
+            skin_structure_strength: -1.0,
+            use_auto_mask: true,
+        }
+    }
+}
+
+impl LiveTuning {
+    fn apply(self, map: &crate::dlss::Map) {
+        map.set_u32(params::STYLE, self.style);
+        map.set_f32(params::INTENSITY, self.intensity);
+        map.set_f32(params::LOCAL_STRUCTURE_STRENGTH, self.local_structure_strength);
+        map.set_f32(params::LOCAL_TONE_STRENGTH, self.local_tone_strength);
+        map.set_f32(params::SKIN_STRUCTURE_STRENGTH, self.skin_structure_strength);
+        map.set_u32(params::USE_AUTO_MASK, u32::from(self.use_auto_mask));
+    }
+}
+
+/// Supported NVIDIA RTX architecture families for signed Feature 18 routing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NrCard {
+    Legacy,
+    Ada,
+    Blackwell,
+}
+
+fn strip_mobile_suffix<'a>(model: &'a [&'a str]) -> &'a [&'a str] {
+    match model {
+        [base @ .., "LAPTOP" | "MOBILE", "GPU"] | [base @ .., "LAPTOP" | "MOBILE"] => base,
+        _ => model,
+    }
+}
+
+fn classify_workstation_nr(model: &[&str]) -> Option<NrCard> {
+    match model {
+        ["PRO", "6000", "BLACKWELL", "WORKSTATION", "EDITION"]
+        | ["PRO", "6000", "BLACKWELL", "MAX-Q", "WORKSTATION", "EDITION"]
+        | ["PRO", "4000", "BLACKWELL", "SFF", "EDITION"] => return Some(NrCard::Blackwell),
+        _ => {}
+    }
+    match strip_mobile_suffix(model) {
+        ["A400" | "A500" | "A1000" | "A2000" | "A3000" | "A4000" | "A4500" | "A5000" | "A5500" | "A6000"]
+        | ["A1000", "6GB"]
+        | ["A2000", "8GB" | "12GB"]
+        | ["A3000", "12GB"] => Some(NrCard::Legacy),
+        ["2000" | "3000" | "3500" | "4000" | "5000" | "6000", "ADA", tail @ ..]
+        | ["4000", "SFF", "ADA", tail @ ..]
+            if matches!(tail, [] | ["GENERATION"]) =>
+        {
+            Some(NrCard::Ada)
+        }
+        ["PRO", "500" | "1000" | "2000" | "3000" | "4000" | "4500" | "5000" | "6000", "BLACKWELL", tail @ ..]
+        | ["PRO", "5000", "48GB" | "72GB", "BLACKWELL", tail @ ..]
+            if matches!(tail, [] | ["GENERATION"]) =>
+        {
+            Some(NrCard::Blackwell)
+        }
+        _ => None,
+    }
+}
+
+/// Classifies an NVIDIA RTX GPU for signed Feature 18 routing, including
+/// `RTX PRO 5000 48GB|72GB Blackwell` workstation cards.
+pub fn classify_nr_card(vendor_id: u32, on_wine: bool, name: &str) -> Option<NrCard> {
+    if vendor_id != 0x10DE || on_wine {
+        return None;
+    }
+    let upper = name.to_ascii_uppercase();
+    let parts: Vec<&str> = upper.trim_end_matches('\0').split_ascii_whitespace().collect();
+    let parts = parts.strip_prefix(&["NVIDIA"]).unwrap_or(&parts);
+    if let ["RTX", workstation @ ..] = parts {
+        return classify_workstation_nr(workstation);
+    }
+    let geforce = parts.iter().position(|word| *word == "GEFORCE")?;
+    let ["RTX", model, tail @ ..] = &parts[geforce + 1..] else {
+        return None;
+    };
+    let digits = model.strip_suffix("TI").or_else(|| model.strip_suffix('D')).unwrap_or(model);
+    match digits.as_bytes() {
+        [b'4', b'0', b'5'..=b'9', b'0']
+            if geforce == 0 && matches!(strip_mobile_suffix(tail), [] | ["TI" | "D" | "SUPER"] | ["TI", "SUPER"]) =>
+        {
+            Some(NrCard::Ada)
+        }
+        [b'2'..=b'4', b'0', b'1'..=b'9', b'0'..=b'9'] => Some(NrCard::Legacy),
+        [b'5', b'0', b'1'..=b'9', b'0'..=b'9'] => Some(NrCard::Blackwell),
+        _ => None,
+    }
+}
+
+/// Driver-reported NGX Feature 18 capabilities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NrCapabilities {
+    pub available: Option<i32>,
+    pub needs_driver: Option<i32>,
+    pub init_result: Option<u32>,
+}
+
+impl NrCapabilities {
+    pub fn needs_update(self) -> bool {
+        const OUT_OF_DATE: u32 = 0xBAD0_000C;
+        self.needs_driver.is_some_and(|v| v != 0) || self.init_result == Some(OUT_OF_DATE)
+    }
+
+    pub fn silent(self) -> bool {
+        self.available.is_none() && self.needs_driver.is_none() && self.init_result.is_none()
+    }
+}
+
+/// Strictly signed-only Feature 18 dispatch routes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// Standard driver `_nvngx.dll` Feature 18 path.
+    SignedNgx,
+    /// Direct calls into a `WinVerifyTrust`-verified NVIDIA-signed `nvngx_dlssnr.dll`
+    /// on Blackwell when the driver meets [`MIN_DIRECT_DRIVER`] (`61088`) and caps are silent.
+    SignedDirect,
+}
+
+/// Fail-closed route selection: unsigned DLLs are unconditionally rejected.
+pub fn select_route(
+    card: NrCard,
+    signed_verified: bool,
+    driver: Option<u32>,
+    caps: NrCapabilities,
+) -> Result<Route, &'static str> {
+    if !signed_verified {
+        return Err("official NVIDIA-signed nvngx_dlssnr.dll required");
+    }
+    if driver.is_some_and(|v| v < MIN_DIRECT_DRIVER) || caps.needs_update() {
+        return Err("NVIDIA driver 610.88 or newer required for DLSS 5 NR");
+    }
+    if card == NrCard::Blackwell && caps.init_result.is_some_and(|r| !crate::dlss::succeeded(r)) {
+        return Err("NGX reported a DLSS 5 NR initialization error");
+    }
+    if caps.available == Some(1) {
+        return Ok(Route::SignedNgx);
+    }
+    if card == NrCard::Blackwell && caps.silent() {
+        driver.ok_or("cannot verify NVIDIA driver version for Blackwell SignedDirect")?;
+        return Ok(Route::SignedDirect);
+    }
+    Err("NGX did not offer signed DLSS 5 Feature 18 on this adapter/driver")
+}
+
+/// Caps requested Feature 18 stacking count (`1x..=3x`) to `1x` unless dedicated VRAM
+/// strictly exceeds `8 GiB` and memory pressure is not tight.
+#[inline]
+pub const fn effective_passes(requested: u32, dedicated_vram_bytes: u64, pressure_tight: bool) -> u32 {
+    let clamped = if requested < PASSES_MIN {
+        PASSES_MIN
+    } else if requested > PASSES_MAX {
+        PASSES_MAX
+    } else {
+        requested
+    };
+    if dedicated_vram_bytes <= STACK_MIN_VRAM_BYTES || pressure_tight {
+        PASSES_MIN
+    } else {
+        clamped
+    }
+}
+
+static ASKED_PASSES: AtomicU32 = AtomicU32::new(PASSES_MIN);
+static ACTIVE_PASSES: AtomicU32 = AtomicU32::new(PASSES_MIN);
+static ASKED_STYLE: AtomicU32 = AtomicU32::new(STYLE_NATURAL);
+static ASKED_INTENSITY: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static ASKED_LOCAL_STRUCTURE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static ASKED_LOCAL_TONE: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
+static ASKED_SKIN_STRUCTURE: AtomicU32 = AtomicU32::new((-1.0_f32).to_bits());
+static ASKED_AUTO_MASK: AtomicBool = AtomicBool::new(true);
+
+pub fn ask_passes(count: Option<u32>) {
+    ASKED_PASSES.store(count.map_or(PASSES_MIN, |n| n.clamp(PASSES_MIN, PASSES_MAX)), Ordering::Relaxed);
+}
+pub fn passes() -> u32 {
+    ASKED_PASSES.load(Ordering::Relaxed)
+}
+pub fn active_passes() -> u32 {
+    ACTIVE_PASSES.load(Ordering::Relaxed)
+}
+
+pub fn ask_style(style: Option<u32>) {
+    let v = match style {
+        Some(STYLE_STANDARD) => STYLE_STANDARD,
+        Some(STYLE_CINEMATIC) => STYLE_CINEMATIC,
+        _ => STYLE_NATURAL,
+    };
+    ASKED_STYLE.store(v, Ordering::Relaxed);
+}
+pub fn style() -> u32 {
+    ASKED_STYLE.load(Ordering::Relaxed)
+}
+
+pub fn ask_intensity(intensity: Option<f64>) {
+    let v = intensity.filter(|v| v.is_finite()).map_or(1.0, |v| (v as f32).clamp(0.2, 1.0));
+    ASKED_INTENSITY.store(v.to_bits(), Ordering::Relaxed);
+}
+pub fn intensity() -> f32 {
+    f32::from_bits(ASKED_INTENSITY.load(Ordering::Relaxed))
+}
+
+pub fn ask_local_structure(detail: Option<f64>) {
+    let v = detail.filter(|v| v.is_finite()).map_or(1.0, |v| (v as f32).clamp(0.0, 1.0));
+    ASKED_LOCAL_STRUCTURE.store(v.to_bits(), Ordering::Relaxed);
+}
+pub fn local_structure() -> f32 {
+    f32::from_bits(ASKED_LOCAL_STRUCTURE.load(Ordering::Relaxed))
+}
+
+pub fn ask_local_tone(tone: Option<f64>) {
+    let v = tone.filter(|v| v.is_finite()).map_or(0.0, |v| (v as f32).clamp(0.0, 1.0));
+    ASKED_LOCAL_TONE.store(v.to_bits(), Ordering::Relaxed);
+}
+pub fn local_tone() -> f32 {
+    f32::from_bits(ASKED_LOCAL_TONE.load(Ordering::Relaxed))
+}
+
+pub fn ask_skin_structure(skin: Option<f64>) {
+    let v = match skin.filter(|v| v.is_finite()) {
+        Some(s) if s >= 0.0 => (s as f32).clamp(0.0, 1.0),
+        _ => -1.0,
+    };
+    ASKED_SKIN_STRUCTURE.store(v.to_bits(), Ordering::Relaxed);
+}
+pub fn skin_structure() -> f32 {
+    f32::from_bits(ASKED_SKIN_STRUCTURE.load(Ordering::Relaxed))
+}
+
+pub fn ask_auto_mask(on: Option<bool>) {
+    ASKED_AUTO_MASK.store(on.unwrap_or(true), Ordering::Relaxed);
+}
+pub fn auto_mask() -> bool {
+    ASKED_AUTO_MASK.load(Ordering::Relaxed)
+}
+
+pub fn live_tuning() -> LiveTuning {
+    LiveTuning {
+        style: style(),
+        intensity: intensity(),
+        local_structure_strength: local_structure(),
+        local_tone_strength: local_tone(),
+        skin_structure_strength: skin_structure(),
+        use_auto_mask: auto_mask(),
+    }
+}
+
+/// Public alias for [`verify_official_signature`] used by signed-only NVIDIA runtimes
+/// (including `crate::framewarp` for `nvngx_latewarp.dll`).
+pub fn verify_nvidia_signature(path: &Path) -> Result<(), VerifyError> {
+    verify_official_signature(path)
 }
 
 /// Official DLL filename searched in NGX core folders (never unsigned alternatives).
@@ -111,11 +410,16 @@ static const float C1 = 0.8359375;
 static const float C2 = 18.8515625;
 static const float C3 = 18.6875;
 
+// Bitwise IEEE-754 finite check (SM 5 under Wine/vkd3d-shader lacks SM 6 finite intrinsic).
+bool finite1(float x) {
+    return (asuint(x) & 0x7f800000u) != 0x7f800000u;
+}
+
 float3 sanitize_nonneg(float3 c) {
     float3 clean = float3(
-        isfinite(c.x) ? c.x : 0.0,
-        isfinite(c.y) ? c.y : 0.0,
-        isfinite(c.z) ? c.z : 0.0
+        finite1(c.x) ? c.x : 0.0,
+        finite1(c.y) ? c.y : 0.0,
+        finite1(c.z) ? c.z : 0.0
     );
     return max(clean, 0.0);
 }
@@ -264,7 +568,7 @@ pub const fn align16(v: u32) -> u32 {
 
 /// `W14C-11` (`87-lnx-xsp 9f82bd2`): selectable working-resolution quarters via
 /// `LARP_DLSS_NR_SCALE` (`2` = 50%, `3` = 75%, `4` = 100%; unset keeps default 67%).
-/// Runs ONLY with official Authenticode-signed `nvngx_dlssnr.dll` (never openNR).
+/// Runs ONLY with official Authenticode-signed `nvngx_dlssnr.dll` (signed-only).
 pub fn parse_nr_scale_quarters(raw: Option<&str>) -> Option<u32> {
     match raw.map(str::trim) {
         Some("2" | "50" | "50%") => Some(2),
@@ -855,14 +1159,12 @@ fn probe_official_dll() -> Option<PathBuf> {
     None
 }
 
-fn probe_ngx_feature_18() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    if let Some(&cached) = AVAILABLE.get() {
+fn probe_ngx_capabilities() -> Option<NrCapabilities> {
+    static CAPS: OnceLock<Option<NrCapabilities>> = OnceLock::new();
+    if let Some(&cached) = CAPS.get() {
         return cached;
     }
-    let Some(ngx) = crate::dlss::ngx() else {
-        return false;
-    };
+    let ngx = crate::dlss::ngx()?;
     let _guard = crate::dlss::lock();
     let mut caps = std::ptr::null_mut();
     // SAFETY: NGX capability export under `dlss::lock()`.
@@ -871,28 +1173,29 @@ fn probe_ngx_feature_18() -> bool {
         if rc == NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY {
             trip_oom("capability query");
         }
-        return *AVAILABLE.get_or_init(|| false);
+        return *CAPS.get_or_init(|| None);
     }
     let map = crate::dlss::Map { params: caps, layout: ngx.layout };
-    let available = map.get_i32(params::AVAILABLE).unwrap_or(0);
-    let init_rc = map.get_i32(params::INIT_RESULT);
+    let probed = NrCapabilities {
+        available: map.get_i32(params::AVAILABLE),
+        needs_driver: map.get_i32(params::NEEDS_UPDATED_DRIVER),
+        init_result: map.get_i32(params::INIT_RESULT).map(|v| v as u32),
+    };
     // SAFETY: capability bag returned by `get_capability`, released here as in `dlss.rs`.
     unsafe {
         let _ = (ngx.destroy)(caps);
     }
-    let ok = available == 1;
-    if !ok {
-        tracing::info!(
-            available,
-            init_result = ?init_rc,
-            feature = NGX_FEAT_DLSS_NR,
-            "dlssnr: driver _nvngx.dll does not report NGX Feature 18 available"
-        );
-    }
-    *AVAILABLE.get_or_init(|| ok)
+    *CAPS.get_or_init(|| Some(probed))
 }
 
-fn populate_create_params(map: &crate::dlss::Map, cfg: EvalConfig) {
+fn probe_adapter_card() -> Option<NrCard> {
+    let host = crate::host::host()?;
+    let desc = unsafe { host.adapter()?.GetDesc1().ok()? };
+    let name = String::from_utf16_lossy(&desc.Description);
+    classify_nr_card(desc.VendorId, crate::host::on_wine(), &name)
+}
+
+fn populate_create_params(map: &crate::dlss::Map, cfg: EvalConfig, tuning: LiveTuning) {
     map.set_u32(params::WIDTH, cfg.work_w);
     map.set_u32(params::HEIGHT, cfg.work_h);
     map.set_u32(params::OUT_WIDTH, cfg.work_w);
@@ -904,6 +1207,95 @@ fn populate_create_params(map: &crate::dlss::Map, cfg: EvalConfig) {
     map.set_u32(params::HDR_MODE, cfg.hdr as u32);
     map.set_f32(params::PAPER_WHITE_NITS, cfg.paper_white_nits());
     map.set_u32(params::PERF_QUALITY, 1);
+    tuning.apply(map);
+}
+
+struct SignedDirectExports {
+    create: crate::dlss::CreateFeature,
+    evaluate: crate::dlss::EvaluateFeature,
+    release: crate::dlss::ReleaseFeature,
+    shutdown: unsafe extern "C" fn(*mut c_void) -> u32,
+    device: ID3D12Device,
+    module: windows_sys::Win32::Foundation::HMODULE,
+}
+
+// SAFETY: loaded System32-isolated NVIDIA-signed module pinned until `Shutdown1` + `FreeLibrary`.
+unsafe impl Send for SignedDirectExports {}
+unsafe impl Sync for SignedDirectExports {}
+
+impl Drop for SignedDirectExports {
+    fn drop(&mut self) {
+        let _guard = crate::dlss::lock();
+        // SAFETY: paired with successful `NVSDK_NGX_D3D12_Init_Ext` on the same device.
+        unsafe {
+            let _ = (self.shutdown)(self.device.as_raw());
+            windows_sys::Win32::Foundation::FreeLibrary(self.module);
+        }
+    }
+}
+
+impl SignedDirectExports {
+    /// Opens a verified NVIDIA-signed `nvngx_dlssnr.dll` strictly on Blackwell >= `MIN_DIRECT_DRIVER`.
+    fn open(dll: &Path, device: &ID3D12Device, caps_params: *mut crate::dlss::Params) -> Result<Self, String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        const APP_ID: u64 = 0x2448_0451;
+        const NGX_VERSION_API: u32 = 0x15;
+        verify_nvidia_signature(dll).map_err(|e| format!("signature check failed: {e:?}"))?;
+        let wide: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: absolute path to a WinVerifyTrust-verified NVIDIA DLL; dependencies restricted to System32.
+        let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() {
+            return Err(format!("LoadLibraryExW failed: {}", std::io::Error::last_os_error()));
+        }
+        let sym = |name: &CStr| -> Result<usize, String> {
+            // SAFETY: live verified module and NUL-terminated ASCII export name.
+            let p = unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+                .ok_or_else(|| format!("missing export {name:?}"))?;
+            Ok(p as usize)
+        };
+        type InitExt = unsafe extern "C" fn(u64, *const u16, *mut c_void, u32, *mut crate::dlss::Params) -> u32;
+        type Shutdown = unsafe extern "C" fn(*mut c_void) -> u32;
+        let loaded = (|| {
+            let init = sym(c"NVSDK_NGX_D3D12_Init_Ext")?;
+            let create = sym(c"NVSDK_NGX_D3D12_CreateFeature")?;
+            let evaluate = sym(c"NVSDK_NGX_D3D12_EvaluateFeature")?;
+            let release = sym(c"NVSDK_NGX_D3D12_ReleaseFeature")?;
+            let shutdown = sym(c"NVSDK_NGX_D3D12_Shutdown1")?;
+            let data: Vec<u16> = std::env::temp_dir().as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: exact D3D12 NGX ABI signatures on verified official nvngx_dlssnr.dll.
+            unsafe {
+                let init: InitExt = std::mem::transmute(init);
+                let rc = init(APP_ID, data.as_ptr(), device.as_raw(), NGX_VERSION_API, caps_params);
+                if !crate::dlss::succeeded(rc) {
+                    return Err(format!("NVSDK_NGX_D3D12_Init_Ext failed: {rc:#x}"));
+                }
+                Ok(Self {
+                    create: std::mem::transmute(create),
+                    evaluate: std::mem::transmute(evaluate),
+                    release: std::mem::transmute(release),
+                    shutdown: std::mem::transmute::<usize, Shutdown>(shutdown),
+                    device: device.clone(),
+                    module,
+                })
+            }
+        })();
+        if loaded.is_err() {
+            // SAFETY: balances `LoadLibraryExW` on failure before `Self` owns it.
+            unsafe {
+                FreeLibrary(module);
+            }
+        }
+        loaded
+    }
+}
+
+enum DispatchRoute {
+    SignedNgx,
+    SignedDirect(SignedDirectExports),
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -964,6 +1356,7 @@ impl Drop for OwnedNgxHandle {
 
 struct SlotResources {
     work_tex: ID3D12Resource,
+    ping_tex: Option<ID3D12Resource>,
     out_tex: ID3D12Resource,
     format: DXGI_FORMAT,
     cfg: EvalConfig,
@@ -979,6 +1372,7 @@ struct UpsamplePipeline {
 }
 
 struct RuntimeState {
+    route: Option<DispatchRoute>,
     handle: Option<OwnedNgxHandle>,
     last_cfg: LastEvalConfig,
     slots: [Option<SlotResources>; OUTPUT_RING],
@@ -1136,15 +1530,46 @@ pub(crate) fn record_world_plane0(
     format: DXGI_FORMAT,
     is_world_plane_0: bool,
 ) -> Option<ID3D12Resource> {
+    record_world_plane0_with_guides(
+        device,
+        list,
+        scene_tex,
+        size,
+        format,
+        is_world_plane_0,
+        GuideInputs::default(),
+    )
+}
+
+/// Evaluates official signed NGX Feature 18 (`DLSS 5 Neural Rendering`) with optional
+/// Depth and MotionVector guides, 6 live per-frame knobs, VRAM-capped `1x..3x` stacking
+/// (`dedicated > 8 GiB`), and Blackwell `SignedDirect` (`MIN_DRIVER=61088` + `WinVerifyTrust`).
+pub(crate) fn record_world_plane0_with_guides(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    scene_tex: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    is_world_plane_0: bool,
+    guides: GuideInputs<'_>,
+) -> Option<ID3D12Resource> {
     if !enabled() {
         return None;
     }
-    let dll_ok = PROBED.get_or_init(probe_official_dll).is_some();
-    let ngx_18 = dll_ok && probe_ngx_feature_18();
+    let dll_path = PROBED.get_or_init(probe_official_dll).as_ref();
+    let dll_ok = dll_path.is_some();
+    let caps = if dll_ok { probe_ngx_capabilities() } else { None };
+    let card = probe_adapter_card();
+    let driver = crate::dlss::driver_version();
+    let route_choice = match (dll_ok, card, caps) {
+        (true, Some(card), Some(caps)) => select_route(card, true, driver, caps).ok(),
+        (true, None, Some(caps)) if caps.available == Some(1) => Some(Route::SignedNgx),
+        _ => None,
+    };
     let verdict = evaluate_gates(GateInputs {
         env_enabled: true,
         signed_dll_verified: dll_ok,
-        ngx_feature_18: ngx_18,
+        ngx_feature_18: route_choice.is_some(),
         world_plane_0: is_world_plane_0,
         width: size[0],
         height: size[1],
@@ -1152,9 +1577,14 @@ pub(crate) fn record_world_plane0(
     if verdict != GateVerdict::Ready || !supported_output_format(format) {
         return None;
     }
+    let route_choice = route_choice?;
     let hdr = HdrTransfer::from_active();
     let paper_white = crate::hdr::paper_white();
     let cfg = EvalConfig::new(size[0], size[1], hdr, paper_white)?;
+    let tuning = live_tuning();
+    let dedicated_vram = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let pressure_tight = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+    let eff_passes = effective_passes(passes(), dedicated_vram, pressure_tight);
     let ngx = crate::dlss::ngx()?;
     let slot_idx = (FRAME_SEQ.fetch_add(1, Ordering::Relaxed) as usize) % OUTPUT_RING;
     let mut retired_handle: Option<OwnedNgxHandle> = None;
@@ -1162,6 +1592,7 @@ pub(crate) fn record_world_plane0(
     let result = {
         let mut guard = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         let state = guard.get_or_insert_with(|| RuntimeState {
+            route: None,
             handle: None,
             last_cfg: LastEvalConfig::new(),
             slots: [None, None, None, None],
@@ -1170,6 +1601,42 @@ pub(crate) fn record_world_plane0(
         });
         if state.oom.is_tripped() {
             return None;
+        }
+        if state.route.is_none() {
+            state.route = Some(match route_choice {
+                Route::SignedNgx => DispatchRoute::SignedNgx,
+                Route::SignedDirect => {
+                    let Some(dll) = dll_path else { return None };
+                    let _ngx_guard = crate::dlss::lock();
+                    let mut caps_ptr = std::ptr::null_mut();
+                    // SAFETY: NGX capability export under `dlss::lock()`.
+                    let rc = unsafe { (ngx.capability)(&mut caps_ptr) };
+                    if !crate::dlss::succeeded(rc) || caps_ptr.is_null() {
+                        return None;
+                    }
+                    match SignedDirectExports::open(dll, device, caps_ptr) {
+                        Ok(direct) => {
+                            // SAFETY: releases capability bag created solely for Init_Ext.
+                            unsafe {
+                                let _ = (ngx.destroy)(caps_ptr);
+                            }
+                            tracing::info!(
+                                path = %dll.display(),
+                                ?driver,
+                                "dlssnr: initialized Blackwell SignedDirect Feature 18 session"
+                            );
+                            DispatchRoute::SignedDirect(direct)
+                        }
+                        Err(why) => {
+                            unsafe {
+                                let _ = (ngx.destroy)(caps_ptr);
+                            }
+                            tracing::warn!(%why, "dlssnr: Blackwell SignedDirect initialization refused");
+                            return None;
+                        }
+                    }
+                }
+            });
         }
         if state.pipe.is_none() {
             match make_upsample_pipeline(device) {
@@ -1181,9 +1648,15 @@ pub(crate) fn record_world_plane0(
                 }
             }
         }
-        let slot_stale = state.slots[slot_idx]
-            .as_ref()
-            .is_none_or(|s| s.cfg.target_w != cfg.target_w || s.cfg.target_h != cfg.target_h || s.cfg.work_w != cfg.work_w || s.cfg.work_h != cfg.work_h || s.format != format);
+        let need_ping = eff_passes > 1;
+        let slot_stale = state.slots[slot_idx].as_ref().is_none_or(|s| {
+            s.cfg.target_w != cfg.target_w
+                || s.cfg.target_h != cfg.target_h
+                || s.cfg.work_w != cfg.work_w
+                || s.cfg.work_h != cfg.work_h
+                || s.format != format
+                || (need_ping && s.ping_tex.is_none())
+        });
         if slot_stale {
             let work_tex = match create_uav_texture(device, cfg.work_w, cfg.work_h, WORKING_FORMAT) {
                 Ok(t) => t,
@@ -1199,6 +1672,11 @@ pub(crate) fn record_world_plane0(
                     return None;
                 }
             };
+            let ping_tex = if need_ping {
+                create_uav_texture(device, cfg.work_w, cfg.work_h, WORKING_FORMAT).ok()
+            } else {
+                None
+            };
             let out_tex = match create_uav_texture(device, cfg.target_w, cfg.target_h, format) {
                 Ok(t) => t,
                 Err(_) => {
@@ -1213,7 +1691,7 @@ pub(crate) fn record_world_plane0(
                     return None;
                 }
             };
-            state.slots[slot_idx] = Some(SlotResources { work_tex, out_tex, format, cfg });
+            state.slots[slot_idx] = Some(SlotResources { work_tex, ping_tex, out_tex, format, cfg });
         }
         let action = state.last_cfg.record(cfg);
         let need_create = action == ConfigAction::Recreate || state.handle.is_none();
@@ -1237,20 +1715,32 @@ pub(crate) fn record_world_plane0(
             return None;
         }
         let map = crate::dlss::Map { params: params_ptr, layout: ngx.layout };
-        populate_create_params(&map, cfg);
+        populate_create_params(&map, cfg, tuning);
         map.set_u32(params::RESET, u32::from(reset));
+        map.set_resource(params::DEPTH, guides.depth.map_or(std::ptr::null_mut(), Interface::as_raw));
+        map.set_resource(params::MOTION_VECTORS, guides.motion_vectors.map_or(std::ptr::null_mut(), Interface::as_raw));
+
+        let (create_fn, eval_fn) = match state.route.as_ref() {
+            Some(DispatchRoute::SignedNgx) => (ngx.create, ngx.evaluate),
+            Some(DispatchRoute::SignedDirect(direct)) => (direct.create, direct.evaluate),
+            None => {
+                unsafe {
+                    let _ = (ngx.destroy)(params_ptr);
+                }
+                return None;
+            }
+        };
 
         if need_create {
             retired_handle = state.handle.take();
             let mut handle = std::ptr::null_mut();
-            // SAFETY: creates NGX Feature 18 handle under `dlss::lock()`.
-            let create_rc = unsafe { (ngx.create)(list.as_raw(), NGX_FEAT_DLSS_NR, params_ptr, &mut handle) };
+            // SAFETY: creates NGX Feature 18 handle under `dlss::lock()` through signed route.
+            let create_rc = unsafe { (create_fn)(list.as_raw(), NGX_FEAT_DLSS_NR, params_ptr, &mut handle) };
             match state.oom.classify(create_rc) {
                 EvalOutcome::Applied if !handle.is_null() => {
                     state.handle = Some(OwnedNgxHandle(handle));
                 }
                 EvalOutcome::DisabledOom => {
-                    // SAFETY: destroys allocated param bag.
                     unsafe {
                         let _ = (ngx.destroy)(params_ptr);
                     }
@@ -1264,7 +1754,6 @@ pub(crate) fn record_world_plane0(
                     return None;
                 }
                 _ => {
-                    // SAFETY: destroys allocated param bag.
                     unsafe {
                         let _ = (ngx.destroy)(params_ptr);
                     }
@@ -1279,14 +1768,13 @@ pub(crate) fn record_world_plane0(
         }
 
         let Some(handle) = state.handle.as_ref().map(|h| h.0) else {
-            // SAFETY: destroys allocated param bag.
             unsafe {
                 let _ = (ngx.destroy)(params_ptr);
             }
             return None;
         };
         let slot = state.slots[slot_idx].as_ref()?;
-        // SAFETY: internal resources created in `COMMON`.
+        let run_passes = if slot.ping_tex.is_some() { eff_passes } else { 1 };
         crate::barriers::record_state_transitions(
             list,
             &[
@@ -1294,11 +1782,64 @@ pub(crate) fn record_world_plane0(
                 (&slot.out_tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ],
         );
-        map.set_resource(params::COLOR, scene_tex.as_raw());
-        map.set_resource(params::OUTPUT, slot.work_tex.as_raw());
-        // SAFETY: evaluates Feature 18 on live list under `dlss::lock()`.
-        let eval_rc = unsafe { (ngx.evaluate)(list.as_raw(), handle, params_ptr, std::ptr::null()) };
-        // SAFETY: destroys allocated param bag.
+        if let Some(ping) = slot.ping_tex.as_ref() {
+            crate::barriers::record_state_transitions(
+                list,
+                &[(ping, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)],
+            );
+        }
+        let mut eval_rc = 0x0000_0001u32;
+        let mut final_work = &slot.work_tex;
+        let mut work_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let mut ping_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        for pass_idx in 0..run_passes {
+            let (in_tex, out_tex) = if pass_idx == 0 {
+                (scene_tex, &slot.work_tex)
+            } else if pass_idx % 2 == 1 {
+                let ping = slot.ping_tex.as_ref().unwrap_or(&slot.work_tex);
+                if work_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE {
+                    crate::barriers::record_state_transitions(
+                        list,
+                        &[(&slot.work_tex, work_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)],
+                    );
+                    work_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                }
+                if ping_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                    crate::barriers::record_state_transitions(
+                        list,
+                        &[(ping, ping_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)],
+                    );
+                    ping_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                }
+                (&slot.work_tex, ping)
+            } else {
+                let ping = slot.ping_tex.as_ref().unwrap_or(&slot.work_tex);
+                if ping_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE {
+                    crate::barriers::record_state_transitions(
+                        list,
+                        &[(ping, ping_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)],
+                    );
+                    ping_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                }
+                if work_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                    crate::barriers::record_state_transitions(
+                        list,
+                        &[(&slot.work_tex, work_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)],
+                    );
+                    work_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                }
+                (ping, &slot.work_tex)
+            };
+            tuning.apply(&map);
+            map.set_resource(params::COLOR, in_tex.as_raw());
+            map.set_resource(params::OUTPUT, out_tex.as_raw());
+            // SAFETY: evaluates Feature 18 on live list under `dlss::lock()` through signed route.
+            eval_rc = unsafe { (eval_fn)(list.as_raw(), handle, params_ptr, std::ptr::null()) };
+            final_work = out_tex;
+            if !crate::dlss::succeeded(eval_rc) {
+                break;
+            }
+        }
         unsafe {
             let _ = (ngx.destroy)(params_ptr);
         }
@@ -1306,6 +1847,7 @@ pub(crate) fn record_world_plane0(
 
         match state.oom.classify(eval_rc) {
             EvalOutcome::Applied => {
+                ACTIVE_PASSES.store(run_passes, Ordering::Relaxed);
                 let pipe = state.pipe.as_ref()?;
                 let base_idx = slot_idx * 3;
                 let cpu = |offset: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -1344,21 +1886,26 @@ pub(crate) fn record_world_plane0(
                     cfg.work_h,
                     cfg.hdr as u32,
                     cfg.paper_white_nits().to_bits(),
-                    1.0f32.to_bits(),
+                    tuning.intensity.to_bits(),
                     0,
                 ];
-                // SAFETY: valid descriptors, heap, root sig, PSO, and barriers for our owned resources.
+                // SAFETY: valid descriptors, heap, root sig, PSO, and Enhanced Barriers for owned resources.
                 unsafe {
                     crate::barriers::record_state_transitions(
                         list,
                         &[(
-                            &slot.work_tex,
+                            final_work,
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         )],
                     );
+                    if std::ptr::eq(final_work, &slot.work_tex) {
+                        work_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    } else {
+                        ping_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    }
                     device.CreateShaderResourceView(scene_tex, Some(&srv_scene), cpu(0));
-                    device.CreateShaderResourceView(&slot.work_tex, Some(&srv_work), cpu(1));
+                    device.CreateShaderResourceView(final_work, Some(&srv_work), cpu(1));
                     device.CreateUnorderedAccessView(&slot.out_tex, None, Some(&uav_out), cpu(2));
                     list.SetDescriptorHeaps(&[Some(pipe.heap.clone())]);
                     list.SetComputeRootSignature(&pipe.root);
@@ -1370,26 +1917,33 @@ pub(crate) fn record_world_plane0(
                     crate::barriers::record_state_transitions(
                         list,
                         &[
-                            (
-                                &slot.work_tex,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                D3D12_RESOURCE_STATE_COMMON,
-                            ),
+                            (&slot.work_tex, work_state, D3D12_RESOURCE_STATE_COMMON),
                             (&slot.out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WORLD_OUT_AFTER),
                         ],
                     );
+                    if let Some(ping) = slot.ping_tex.as_ref() {
+                        crate::barriers::record_state_transitions(
+                            list,
+                            &[(ping, ping_state, D3D12_RESOURCE_STATE_COMMON)],
+                        );
+                    }
                 }
                 Some(slot.out_tex.clone())
             }
             EvalOutcome::DisabledOom => {
-                // SAFETY: restore internal resources to `COMMON` before dropping.
                 crate::barriers::record_state_transitions(
                     list,
                     &[
-                        (&slot.work_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+                        (&slot.work_tex, work_state, D3D12_RESOURCE_STATE_COMMON),
                         (&slot.out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
                     ],
                 );
+                if let Some(ping) = slot.ping_tex.as_ref() {
+                    crate::barriers::record_state_transitions(
+                        list,
+                        &[(ping, ping_state, D3D12_RESOURCE_STATE_COMMON)],
+                    );
+                }
                 state.slots = [None, None, None, None];
                 if let Some(old) = state.handle.take() {
                     retired_handle = Some(old);
@@ -1398,14 +1952,19 @@ pub(crate) fn record_world_plane0(
                 None
             }
             EvalOutcome::Skipped => {
-                // SAFETY: restore internal resources to `COMMON` on passthrough.
                 crate::barriers::record_state_transitions(
                     list,
                     &[
-                        (&slot.work_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+                        (&slot.work_tex, work_state, D3D12_RESOURCE_STATE_COMMON),
                         (&slot.out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
                     ],
                 );
+                if let Some(ping) = slot.ping_tex.as_ref() {
+                    crate::barriers::record_state_transitions(
+                        list,
+                        &[(ping, ping_state, D3D12_RESOURCE_STATE_COMMON)],
+                    );
+                }
                 None
             }
         }
@@ -1557,5 +2116,82 @@ mod tests {
         assert_eq!(guard.classify(0xBAD0_000D), EvalOutcome::DisabledOom);
         assert!(guard.is_tripped());
         assert_eq!(guard.classify(0x0000_0001), EvalOutcome::DisabledOom);
+    }
+
+    #[test]
+    fn guided_upsample_hlsl_compiles_without_isfinite_or_legacy_barriers() {
+        assert!(!GUIDED_RESIDUAL_UPSAMPLE_HLSL.contains("isfinite("));
+        let src = include_str!("dlssnr.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(!src.contains(".ResourceBarrier("));
+        let code = crate::host::compile(
+            GUIDED_RESIDUAL_UPSAMPLE_HLSL,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .expect("DLSS NR guided residual HLSL must compile under FXC cs_5_1");
+        assert!(!code.is_empty());
+    }
+
+    #[test]
+    fn rtx_pro_5000_blackwell_signed_direct_and_vram_capped_stacking() {
+        assert_eq!(
+            classify_nr_card(0x10DE, false, "NVIDIA RTX PRO 5000 48GB Blackwell"),
+            Some(NrCard::Blackwell)
+        );
+        assert_eq!(
+            classify_nr_card(0x10DE, false, "NVIDIA RTX PRO 5000 72GB Blackwell Generation"),
+            Some(NrCard::Blackwell)
+        );
+        assert_eq!(
+            classify_nr_card(0x10DE, false, "NVIDIA GeForce RTX 5090"),
+            Some(NrCard::Blackwell)
+        );
+        assert_eq!(
+            classify_nr_card(0x10DE, false, "NVIDIA GeForce RTX 4090"),
+            Some(NrCard::Ada)
+        );
+        assert_eq!(classify_nr_card(0x10DE, true, "NVIDIA GeForce RTX 5090"), None);
+        assert_eq!(classify_nr_card(0x1002, false, "AMD Radeon RX 9070 XT"), None);
+
+        let silent = NrCapabilities::default();
+        let avail = NrCapabilities { available: Some(1), ..silent };
+        assert_eq!(select_route(NrCard::Blackwell, true, Some(MIN_DIRECT_DRIVER), avail), Ok(Route::SignedNgx));
+        assert_eq!(select_route(NrCard::Blackwell, true, Some(MIN_DIRECT_DRIVER), silent), Ok(Route::SignedDirect));
+        assert!(select_route(NrCard::Blackwell, false, Some(MIN_DIRECT_DRIVER), silent).is_err());
+        assert!(select_route(NrCard::Blackwell, true, Some(MIN_DIRECT_DRIVER - 1), silent).is_err());
+        assert!(select_route(NrCard::Ada, true, Some(MIN_DIRECT_DRIVER), silent).is_err());
+        assert!(select_route(NrCard::Legacy, true, Some(MIN_DIRECT_DRIVER), silent).is_err());
+
+        // Strict > 8 GiB VRAM stacking gate.
+        let eight_gib = 8 * 1024 * 1024 * 1024;
+        assert_eq!(effective_passes(3, eight_gib, false), 1);
+        assert_eq!(effective_passes(3, eight_gib + 1, false), 3);
+        assert_eq!(effective_passes(3, eight_gib + 1, true), 1);
+        assert_eq!(effective_passes(9, 16 * 1024 * 1024 * 1024, false), 3);
+        assert_eq!(effective_passes(0, 16 * 1024 * 1024 * 1024, false), 1);
+
+        // Live 6-knob bounds and parameter key coverage.
+        ask_style(Some(STYLE_CINEMATIC));
+        ask_intensity(Some(0.05));
+        ask_local_structure(Some(0.6));
+        ask_local_tone(Some(0.4));
+        ask_skin_structure(Some(0.75));
+        ask_auto_mask(Some(false));
+        let t = live_tuning();
+        assert_eq!(t.style, STYLE_CINEMATIC);
+        assert!((t.intensity - 0.2).abs() < 1e-6);
+        assert!((t.local_structure_strength - 0.6).abs() < 1e-6);
+        assert!((t.local_tone_strength - 0.4).abs() < 1e-6);
+        assert!((t.skin_structure_strength - 0.75).abs() < 1e-6);
+        assert!(!t.use_auto_mask);
+        assert_eq!(params::DEPTH.to_str().unwrap(), "Depth");
+        assert_eq!(params::MOTION_VECTORS.to_str().unwrap(), "MotionVectors");
+        // Restore defaults.
+        ask_style(None);
+        ask_intensity(None);
+        ask_local_structure(None);
+        ask_local_tone(None);
+        ask_skin_structure(None);
+        ask_auto_mask(None);
     }
 }

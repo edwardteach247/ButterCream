@@ -99,6 +99,7 @@ pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
 pub mod dlssnr;
+pub mod framewarp;
 pub mod skodar;
 pub mod slfg;
 pub mod mfg_unlock;
