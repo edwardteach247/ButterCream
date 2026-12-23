@@ -11706,10 +11706,10 @@ impl<'a> Lower<'a> {
         if self.s.lds_dwords != 0 {
             return Err(unsupported(0, "LDS in MeshCorner shader"));
         }
-        // COORDINATOR_STITCH: set self.s.corner_mesh = true; check post-DCE wave_ops after finish_lowered
-        if (self.s.flags & flags::WAVE_OPS) != 0 {
-            return Err(unsupported(0, "wave ops in MeshCorner shader"));
-        }
+        // Enable `bitcode::opt::JUMPS` and defer `WAVE_OPS` rejection until after DCE
+        // inside `Shader::finish_stage_inner` (so dead Pass-A wave ops no longer force
+        // false Tier-B `MeshExpand` fallbacks while `skip_gates` `waveAnyTrue` stays allowed).
+        self.s.corner_mesh = true;
         let _ = (max_vertices, mesh_corner::is_corner_eligible);
         self.s.mesh = None;
         self.s.threads = None;
