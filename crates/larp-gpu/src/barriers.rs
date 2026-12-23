@@ -1873,6 +1873,13 @@ pub(crate) struct Buffer {
     size: u64,
 }
 
+impl Buffer {
+    #[inline(always)]
+    pub(crate) fn pod_fields(&self) -> ([u32; 2], [u32; 2], *mut core::ffi::c_void, u64, u64) {
+        (self.sync, self.access, self.resource, self.offset, self.size)
+    }
+}
+
 /// Access bits legal on a `D3D12_BUFFER_BARRIER` (excludes texture-only access
 /// bits like `RENDER_TARGET`, `DEPTH_STENCIL_*`, `RESOLVE_*`, `SHADING_RATE_SOURCE`,
 /// and `ACCESS_NO_ACCESS`, plus RTAS accesses which live on separate host RTAS buffers).
@@ -2032,6 +2039,11 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 const BARRIER_FLAG_DISCARD: u32 = 1;
 
 impl Texture {
+    #[inline(always)]
+    pub(crate) fn pod_fields(&self) -> ([u32; 2], [u32; 2], [u32; 2], *mut core::ffi::c_void, [u32; 6], u32) {
+        (self.sync, self.access, self.layout, self.resource, self.sub, self.flags)
+    }
+
     #[inline(always)]
     fn discards_contents(&self) -> bool {
         ((self.flags & BARRIER_FLAG_DISCARD) != 0)

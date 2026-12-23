@@ -33153,20 +33153,106 @@ impl HostList {
         textures: &[crate::barriers::Texture],
     ) {
         self.bump_indirect_epoch();
+        let captured_in_pod = if self.pod_capturing_barrier.load(Ordering::Relaxed) {
+            true
+        } else if frame_compiler::enabled()
+            && (!globals.is_empty() || !buffers.is_empty() || !textures.is_empty())
+        {
+            self.capture_note_barriers_in_pod(globals, buffers, textures)
+        } else {
+            false
+        };
         if self.gpu_work.load(Ordering::Relaxed) < GPU_COMMANDS {
             self.barrier_batches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(globals, buffers, textures);
             self.has_barriers.store(true, Ordering::Relaxed);
-            if !self.pod_capturing_barrier.load(Ordering::Relaxed) {
+            if !captured_in_pod {
                 self.has_unrecorded_barriers.store(true, Ordering::Relaxed);
             }
             self.mark_cold(COLD_BARRIERS);
             self.gpu_work.store(GPU_BARRIERS, Ordering::Relaxed);
-        } else if !self.pod_capturing_barrier.load(Ordering::Relaxed) {
+        } else if !captured_in_pod {
             self.has_unrecorded_barriers.store(true, Ordering::Relaxed);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn capture_note_barriers_in_pod(
+        &self,
+        globals: &[crate::barriers::Global],
+        buffers: &[crate::barriers::Buffer],
+        textures: &[crate::barriers::Texture],
+    ) -> bool {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_ACCESS, D3D12_BARRIER_SYNC, D3D12_GLOBAL_BARRIER, ID3D12Resource,
+        };
+        use windows::core::Interface;
+
+        let q = if self.alloc_kind() == crate::allocators::COMPUTE {
+            crate::queues::COMPUTE as u32
+        } else {
+            crate::queues::GRAPHICS as u32
+        };
+        let sync_all = crate::barriers::SYNC_ALL;
+        let mut pod_globals = Vec::with_capacity(globals.len());
+        for g in globals {
+            let sb = if (g.sync[0] & sync_all) != 0 { sync_all } else { g.sync[0] };
+            let sa = if (g.sync[1] & sync_all) != 0 { sync_all } else { g.sync[1] };
+            pod_globals.push(D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+                SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+                AccessBefore: D3D12_BARRIER_ACCESS(g.access[0] as i32),
+                AccessAfter: D3D12_BARRIER_ACCESS(g.access[1] as i32),
+            });
+        }
+        let mut pod_buffers = Vec::with_capacity(buffers.len());
+        for b in buffers {
+            let (sync, access, raw, off, size) = b.pod_fields();
+            if raw.is_null() {
+                return false;
+            }
+            // SAFETY: barrier buffer resources are kept alive on `self` through submission.
+            let Some(res) = (unsafe { ID3D12Resource::from_raw_borrowed(&raw) }) else {
+                return false;
+            };
+            let sb = if (sync[0] & sync_all) != 0 { sync_all } else { sync[0] };
+            let sa = if (sync[1] & sync_all) != 0 { sync_all } else { sync[1] };
+            pod_buffers.push((res.clone(), sb, sa, access[0], access[1], off, size));
+        }
+        let mut pod_textures = Vec::with_capacity(textures.len());
+        for t in textures {
+            let (sync, access, layout, raw, sub, flags) = t.pod_fields();
+            if raw.is_null() {
+                return false;
+            }
+            // SAFETY: barrier texture resources are kept alive on `self` through submission.
+            let Some(res) = (unsafe { ID3D12Resource::from_raw_borrowed(&raw) }) else {
+                return false;
+            };
+            pod_textures.push(frame_compiler::PodTextureBarrierInput {
+                resource: res.clone(),
+                sync_before: sync[0],
+                sync_after: sync[1],
+                acc_before: access[0],
+                acc_after: access[1],
+                layout_before: layout[0],
+                layout_after: layout[1],
+                sub,
+                flags,
+            });
+        }
+        if !pod_globals.is_empty() || !pod_buffers.is_empty() {
+            frame_compiler::pod_record_enhanced_barriers(self.id(), q, &pod_globals, &pod_buffers);
+        }
+        if !pod_textures.is_empty()
+            && !frame_compiler::pod_record_texture_barriers(self.id(), q, &pod_textures)
+        {
+            return false;
+        }
+        true
     }
 
     #[inline(always)]

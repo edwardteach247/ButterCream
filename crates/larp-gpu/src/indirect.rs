@@ -4297,7 +4297,7 @@ pub extern "C" fn larp_rt_build_indirect_stats(
     out_items: *mut u64,
     out_fallbacks: *mut u64,
 ) {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::Ordering::Relaxed;
     // SAFETY: nullable output pointers checked before write.
     unsafe {
         if !out_batches.is_null() {
@@ -4392,10 +4392,12 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
             reason = 3;
             return;
         };
+        let group_base_overflow =
+            p.group_base.is_some() && slice.iter().any(|it| it.groups_x > crate::indirect::PART);
         if !p.compute
             || p.stages.len() != 1
             || p.ser.is_some()
-            || p.group_base.is_some()
+            || group_base_overflow
             || p.window_visibility_barrier
             || p.post_temporal_barrier
             || p.rt_gather_primary_far
