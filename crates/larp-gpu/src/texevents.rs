@@ -5072,13 +5072,16 @@ fn release_collecting_inner(start: u64, len: u64, why: usize, partial_unmap: boo
         }
         add(REMOVED, gone.len() as u64);
         let mut overlap_left = Vec::new();
-        if partial_unmap {
+        // Mip handles (`crate::mips::is_handle`) are discrete 1-unit integer IDs,
+        // NOT byte addresses; `Shape::meets` adds byte-length `shape.len`, so
+        // overlap-left scanning must run ONLY on byte-addressed GPU VRAM ranges.
+        let is_handle = crate::mips::is_handle(start);
+        if partial_unmap && !is_handle {
             const MAX_MISSES: usize = 64;
             const MAX_SCAN_SPAN: u64 = 256 << 20;
-            let same_ns = crate::mips::is_handle(start);
             let mut misses = 0usize;
             for (&a, e) in r.entries.range(..start).rev() {
-                if crate::mips::is_handle(a) != same_ns || start.saturating_sub(a) > MAX_SCAN_SPAN {
+                if crate::mips::is_handle(a) || start.saturating_sub(a) > MAX_SCAN_SPAN {
                     break;
                 }
                 if e.shape.meets(a, start, end) {
@@ -5111,7 +5114,12 @@ fn release_collecting_inner(start: u64, len: u64, why: usize, partial_unmap: boo
                     );
                 }
             }
-        } else if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
+        } else if !is_handle
+            && r.entries
+                .range(..start)
+                .next_back()
+                .is_some_and(|(a, e)| !crate::mips::is_handle(*a) && e.shape.meets(*a, start, end))
+        {
             add(OVERLAP_LEFT, 1);
         }
         let mut unbind = r.release_slots(start, end);
@@ -5348,6 +5356,42 @@ mod partial_unmap_tests {
             q.uploads.retain(|p| p.late.address != addr_a);
             q.unbind.retain(|(h, _)| *h != slot_a);
         });
+    }
+
+    #[test]
+    fn mip_handle_release_never_evicts_neighboring_handles() {
+        let h_prev = 0x4000_0000_7E57_013Fu64;
+        let h_free = 0x4000_0000_7E57_0140u64;
+        assert!(crate::mips::is_handle(h_prev));
+        assert!(crate::mips::is_handle(h_free));
+
+        // Even though `shape_prev` has a 64 KiB byte length (`h_prev + 0x10000 > h_free`),
+        // mip handles are discrete 1-unit integer IDs and must never trigger OVERLAP_LEFT.
+        let shape_prev = test_shape(0x10000);
+        let shape_free = test_shape(0x10000);
+        let hosted_prev = Hosted::dummy_for_test();
+        let hosted_free = Hosted::dummy_for_test();
+
+        {
+            let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let r = g.get_or_insert_with(|| Registry::counted(&SHOWN));
+            r.entries.insert(h_prev, test_entry(hosted_prev, shape_prev, 1));
+            r.entries.insert(h_free, test_entry(hosted_free, shape_free, 2));
+            r.recompute_title_envelope();
+        }
+
+        let before_evicted = OVERLAP_LEFT_EVICTED.load(Relaxed);
+        let (removed, _) = release_collecting_inner(h_free, 1, UNMAPS, true);
+        assert_eq!(removed, 1);
+        assert_eq!(OVERLAP_LEFT_EVICTED.load(Relaxed), before_evicted);
+        {
+            let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let r = g.as_mut().unwrap();
+            assert!(r.entries.contains_key(&h_prev), "adjacent mip handle must stay alive");
+            assert!(!r.entries.contains_key(&h_free), "released mip handle must be removed");
+            r.entries.remove(&h_prev);
+            r.recompute_title_envelope();
+        }
     }
 }
 
