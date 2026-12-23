@@ -210,6 +210,7 @@ fn upload_warm_fix_enabled() -> bool {
 
 static UPLOAD_WARM_RETRIES: AtomicU64 = AtomicU64::new(0);
 static UPLOAD_WARM_FILLED: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_OFFER_DEFERRED: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn note_upload_warm_retry() -> u64 {
@@ -225,6 +226,20 @@ fn note_upload_warm_filled(after_retry: bool) -> u64 {
     let n = UPLOAD_WARM_FILLED.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || n.is_power_of_two() {
         tracing::info!(filled = n, retried = after_retry, "heaps: upload warm filled spare heap");
+    }
+    n
+}
+
+#[inline]
+fn note_upload_offer_deferred(empty_count: usize, cap: usize) -> u64 {
+    let n = UPLOAD_OFFER_DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_power_of_two() {
+        tracing::info!(
+            deferred = n,
+            empty_count,
+            cap,
+            "heaps: upload offer deferred (UPLOAD_OFFER_DEFERRED)"
+        );
     }
     n
 }
@@ -772,7 +787,7 @@ const fn spare_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -> us
         // Upload (64 MiB PC RAM) keeps 2 empty spares during active bursts
         // (128 MiB = 4 x 32 MiB upload rings, 0 MiB VRAM) so world-entry and
         // teleport bursts never hit a 51 ms synchronous `CreateHeap(64 MiB)`.
-        // Idle `trim_idle` tapers Upload back to 1 spare after `IDLE_MS`.
+        // Idle `trim_idle` keeps 2 while `upload_calm` holds, else tapers to 1 after `IDLE_MS`.
         1 => 2,
         // Other PC pools keep 1 empty spare.
         _ => 1,
@@ -780,14 +795,38 @@ const fn spare_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -> us
 }
 
 #[inline]
-const fn trim_idle_cap_for(kind: usize, card_pressure: bool, tight_vram: bool, calm_vram: bool) -> usize {
+const fn trim_idle_cap_for(
+    kind: usize,
+    card_pressure: bool,
+    tight_vram: bool,
+    calm_vram: bool,
+    upload_calm: bool,
+) -> usize {
     match kind {
-        1 => 1,
+        // Keep 2 warm 64 MiB `Upload` spares (128 MiB PC RAM, 0 MiB VRAM) while
+        // `LARP_UPLOAD_WARM_FIX` is ON and host RAM/commit headroom are calm
+        // (`!LOW_RAM`, `CommitPressure::Normal`, `>= 4 GiB` headroom & RAM);
+        // taper immediately back to 1 under `LOW_RAM`, pressure, or kill-switch OFF.
+        1 => if upload_calm { 2 } else { 1 },
         // Retain 1 warm 32 MiB `CardPinned` spare while VRAM is comfortably calm
         // (<82% target) so BLAS slab waves don't drop & synchronously `CreateHeap`,
         // tapering immediately back to 0 once VRAM crosses 82% or enters pressure.
         6 => if !card_pressure && !tight_vram && calm_vram { 1 } else { 0 },
         _ => spare_cap_for(kind, card_pressure, tight_vram),
+    }
+}
+
+/// Effective `(spare_cap, idle_class)` for `offer_idle_pc_spares`.
+/// Keeps calm `Upload` spares up to `2` for `IDLE_MS_CALM_UPLOAD` (8 s) when
+/// `LARP_UPLOAD_WARM_FIX` is ON with ample RAM & commit headroom, while
+/// preserving strict `pc_limit` (`1`, or `0` under critical pressure) and
+/// `IDLE_MS` (2.5 s) for `ReadBack`/`Shared` and any pressured or `LOW_RAM` host.
+#[inline]
+const fn offer_idle_policy_for(kind: usize, pc_limit: usize, upload_calm: bool) -> (usize, IdleClass) {
+    if kind == Kind::Upload as usize && pc_limit > 0 && upload_calm {
+        (2, IdleClass::CalmUpload)
+    } else {
+        (pc_limit, IdleClass::Standard)
     }
 }
 
@@ -1223,12 +1262,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         let us = t0.elapsed().as_micros() as u64;
         crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, us, hs);
         if us >= 15_000 && crate::hitch::world_frames_drawn() >= 10 {
+            let empty_count = pool(kind as usize).empty_count;
             tracing::warn!(
                 target: "larp_gpu::hitch",
                 source = "heaps",
                 kind = ?kind,
                 ms = format_args!("{:.1}", us as f64 / 1000.0),
                 size = format_args!("{hs:#x}"),
+                empty_count,
                 frame = crate::frame::current(),
                 "create_heap_src"
             );
@@ -1351,6 +1392,7 @@ const fn idle_expired_class(
     }
 }
 
+#[cfg(test)]
 #[inline]
 const fn idle_expired(empty_since: Option<u64>, now: u64, card_pressure: bool, calm_vram: bool) -> bool {
     idle_expired_class(
@@ -1473,7 +1515,7 @@ pub(crate) fn trim_idle(now: u64) {
         };
         let spare_cap = effective_pc_spare_cap(
             kind,
-            trim_idle_cap_for(kind, card_pressure, tight, calm),
+            trim_idle_cap_for(kind, card_pressure, tight, calm, upload_calm),
             pc_limit,
             card_over_target,
         );
@@ -1530,23 +1572,88 @@ fn offer_idle_spare<H>(
     false
 }
 
+/// Result of evaluating one PC pool in `offer_idle_pc_spares`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OfferOutcome {
+    Offered,
+    Deferred,
+    NoneEligible,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn offer_idle_pc_with_policy<H>(
+    heaps: &mut [Option<H>],
+    empty_count: usize,
+    kind: usize,
+    pc_limit: usize,
+    upload_calm: bool,
+    now: u64,
+    is_empty: impl Fn(&H) -> bool,
+    empty_since: impl Fn(&H) -> Option<u64>,
+    offer: impl FnOnce(H) -> Option<H>,
+) -> OfferOutcome {
+    let (spare_cap, idle_class) = offer_idle_policy_for(kind, pc_limit, upload_calm);
+    let urgent = pc_limit == 0;
+    let is_calm_upload = kind == Kind::Upload as usize && pc_limit > 0 && upload_calm;
+    if empty_count <= spare_cap {
+        let saved_by_calm = is_calm_upload
+            && empty_count > pc_limit
+            && heaps.iter().flatten().any(|h| {
+                is_empty(h) && idle_expired_class(empty_since(h), now, urgent, IdleClass::Standard)
+            });
+        return if saved_by_calm { OfferOutcome::Deferred } else { OfferOutcome::NoneEligible };
+    }
+    if offer_idle_spare(
+        heaps,
+        |h| is_empty(h) && idle_expired_class(empty_since(h), now, urgent, idle_class),
+        offer,
+    ) {
+        return OfferOutcome::Offered;
+    }
+    let held_by_calm = is_calm_upload
+        && heaps.iter().flatten().any(|h| {
+            is_empty(h)
+                && idle_expired_class(empty_since(h), now, urgent, IdleClass::Standard)
+                && !idle_expired_class(empty_since(h), now, urgent, idle_class)
+        });
+    if held_by_calm { OfferOutcome::Deferred } else { OfferOutcome::NoneEligible }
+}
+
 /// Offers at most one idle empty PC-memory spare per kind (`Upload`, `ReadBack`,
 /// `Shared`) to the background retirer thread without blocking or destroying on
 /// the caller thread (`01-vodka f1a64c91`). Skips any busy pool lock.
+/// Under `LARP_UPLOAD_WARM_FIX` on calm hosts (`!LOW_RAM`, `CommitPressure::Normal`,
+/// `>= 4 GiB` commit headroom & available RAM), `Upload` honors `IDLE_MS_CALM_UPLOAD`
+/// (8 s) and keeps up to `2` spares (128 MiB PC RAM, 0 VRAM).
 pub(crate) fn offer_idle_pc_spares() {
     let now = crate::host::now_ms();
     let kinds = [Kind::Upload as usize, Kind::ReadBack as usize, Kind::Shared as usize];
-    let pc_limit = pc_spare_limit();
+    let commit = crate::commit_pressure::current();
+    let commit_headroom = crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used));
+    let avail_ram = crate::host::available_physical_ram();
+    let pc_limit = pc_spare_limit_for(commit, commit_headroom, avail_ram);
+    let upload_calm = calm_upload_for(
+        upload_warm_fix_enabled(),
+        Kind::Upload as usize,
+        low_ram(),
+        commit,
+        commit_headroom,
+        avail_ram,
+    );
     for kind in kinds {
         let hs = heap_size_idx(kind);
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
-        if p.empty_count <= pc_limit {
-            continue;
-        }
-        let offered = offer_idle_spare(
+        let (spare_cap, _) = offer_idle_policy_for(kind, pc_limit, upload_calm);
+        let outcome = offer_idle_pc_with_policy(
             &mut p.heaps,
-            |h| h.empty(hs) && idle_expired(h.empty_since, now, pc_limit == 0, false),
+            p.empty_count,
+            kind,
+            pc_limit,
+            upload_calm,
+            now,
+            |h| h.empty(hs),
+            |h| h.empty_since,
             |heap| {
                 let Ok(mut q) = RETIRE.try_lock() else {
                     return Some(heap);
@@ -1563,11 +1670,17 @@ pub(crate) fn offer_idle_pc_spares() {
                 None
             },
         );
-        if offered {
-            p.total_free -= hs;
-            p.empty_count -= 1;
-            GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
-            crate::ram::gave(crate::ram::Source::Heaps, hs);
+        match outcome {
+            OfferOutcome::Offered => {
+                p.total_free -= hs;
+                p.empty_count -= 1;
+                GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+                crate::ram::gave(crate::ram::Source::Heaps, hs);
+            }
+            OfferOutcome::Deferred => {
+                note_upload_offer_deferred(p.empty_count, spare_cap);
+            }
+            OfferOutcome::NoneEligible => {}
         }
     }
     if prewarm_enabled() {
@@ -2196,7 +2309,8 @@ mod tests {
         assert_eq!(spare_cap_for(Kind::CardGeometry as usize, false, true), 1);
         assert_eq!(spare_cap_for(Kind::CardGeometry as usize, true, true), 0);
         assert_eq!(spare_cap_for(Kind::Upload as usize, false, false), 2);
-        assert_eq!(trim_idle_cap_for(Kind::Upload as usize, false, false, false), 1);
+        assert_eq!(trim_idle_cap_for(Kind::Upload as usize, false, false, false, false), 1);
+        assert_eq!(trim_idle_cap_for(Kind::Upload as usize, false, false, false, true), 2);
         // CardPinned lazily allows 1 spare when VRAM has headroom (<88%), keeps 1 idle spare
         // & 1 burst slack while VRAM is comfortably calm (<82%), and drops both to 0 once
         // VRAM crosses 82% / tight / pressured.
@@ -2205,10 +2319,10 @@ mod tests {
         assert_eq!(spare_cap_for(Kind::CardPinned as usize, true, true), 0);
         assert_eq!(burst_slack_for(Kind::CardPinned as usize, false), 0);
         assert_eq!(burst_slack_for(Kind::CardPinned as usize, true), BURST_SLACK);
-        assert_eq!(trim_idle_cap_for(Kind::CardPinned as usize, false, false, true), 1);
-        assert_eq!(trim_idle_cap_for(Kind::CardPinned as usize, false, false, false), 0);
-        assert_eq!(trim_idle_cap_for(Kind::CardPinned as usize, false, true, false), 0);
-        assert_eq!(trim_idle_cap_for(Kind::CardPinned as usize, true, false, true), 0);
+        assert_eq!(trim_idle_cap_for(Kind::CardPinned as usize, false, false, true, false), 1);
+        assert_eq!(trim_idle_cap_for(Kind::CardPinned as usize, false, false, false, false), 0);
+        assert_eq!(trim_idle_cap_for(Kind::CardPinned as usize, false, true, false, false), 0);
+        assert_eq!(trim_idle_cap_for(Kind::CardPinned as usize, true, false, true, true), 0);
         assert_eq!(spare_cap_for(Kind::CardUpload as usize, false, false), 1);
         assert_eq!(spare_cap_for(Kind::CardUpload as usize, false, true), 0);
         assert_eq!(spare_cap_for(Kind::CardUpload as usize, true, true), 0);
@@ -2428,6 +2542,83 @@ mod tests {
         assert_eq!(upload_warm_busy_action(true, true, UPLOAD_WARM_MAX_RETRIES), UploadWarmBusyAction::Drop);
         assert_eq!(upload_warm_busy_action(true, false, 0), UploadWarmBusyAction::Drop);
         assert_eq!(upload_warm_busy_action(false, true, 0), UploadWarmBusyAction::Drop);
+
+        // `trim_idle_cap_for(Upload)` follows `calm_upload_for`: 2 only when calm & fix ON, else 1.
+        let cap_for = |fix_on, low, pressure, commit_hr, ram| {
+            let calm = calm_upload_for(fix_on, up, low, pressure, commit_hr, ram);
+            trim_idle_cap_for(up, false, false, false, calm)
+        };
+        assert_eq!(cap_for(true, false, CommitPressure::Normal, Some(8 * GIB), Some(8 * GIB)), 2);
+        assert_eq!(cap_for(false, false, CommitPressure::Normal, Some(8 * GIB), Some(8 * GIB)), 1);
+        assert_eq!(cap_for(true, true, CommitPressure::Normal, Some(8 * GIB), Some(8 * GIB)), 1);
+        assert_eq!(cap_for(true, false, CommitPressure::Tight, Some(8 * GIB), Some(8 * GIB)), 1);
+        assert_eq!(cap_for(true, false, CommitPressure::Critical, Some(8 * GIB), Some(8 * GIB)), 1);
+        assert_eq!(cap_for(true, false, CommitPressure::Normal, Some(4 * GIB - 1), Some(8 * GIB)), 1);
+        assert_eq!(cap_for(true, false, CommitPressure::Normal, Some(8 * GIB), Some(4 * GIB - 1)), 1);
+
+        // `offer_idle_policy_for` honors `cap=2` + 8 s `CalmUpload` only for calm Upload when pc_limit > 0.
+        assert_eq!(offer_idle_policy_for(up, 1, true), (2, IdleClass::CalmUpload));
+        assert_eq!(offer_idle_policy_for(up, 1, false), (1, IdleClass::Standard));
+        assert_eq!(offer_idle_policy_for(up, 0, true), (0, IdleClass::Standard));
+        assert_eq!(offer_idle_policy_for(Kind::ReadBack as usize, 1, true), (1, IdleClass::Standard));
+        assert_eq!(offer_idle_policy_for(Kind::Shared as usize, 1, true), (1, IdleClass::Standard));
+    }
+
+    #[test]
+    fn offer_idle_pc_with_policy_honors_calm_upload_8s_and_low_ram_trim() {
+        let up = Kind::Upload as usize;
+        let rb = Kind::ReadBack as usize;
+        let t0 = 10_000u64;
+        // Exact 3.18 s gap observed on 32 GiB `pc-gtx1080` between f=16360 and f=16411.
+        let t_gap = t0 + 3_180;
+
+        // Calm Upload with 2 spares at 3.18 s: keeps both (cap=2) and reports Deferred.
+        let mut two = vec![Some(t0), Some(t_gap)];
+        let outcome = offer_idle_pc_with_policy(&mut two, 2, up, 1, true, t_gap, |_| true, |&t| Some(t), |_| None);
+        assert_eq!(outcome, OfferOutcome::Deferred);
+        assert_eq!(two, vec![Some(t0), Some(t_gap)]);
+
+        // Calm Upload with 2 spares below 2.5 s: legacy wouldn't evict either, so NoneEligible.
+        let mut fresh = vec![Some(t0), Some(t0 + 1_000)];
+        let outcome = offer_idle_pc_with_policy(&mut fresh, 2, up, 1, true, t0 + 2_000, |_| true, |&t| Some(t), |_| None);
+        assert_eq!(outcome, OfferOutcome::NoneEligible);
+        assert_eq!(fresh.len(), 2);
+
+        // Calm Upload with 3 spares all at 3.18 s: held by 8 s CalmUpload window, reports Deferred.
+        let mut three_warm = vec![Some(t0), Some(t0), Some(t0)];
+        let outcome = offer_idle_pc_with_policy(&mut three_warm, 3, up, 1, true, t_gap, |_| true, |&t| Some(t), |_| None);
+        assert_eq!(outcome, OfferOutcome::Deferred);
+        assert_eq!(three_warm, vec![Some(t0), Some(t0), Some(t0)]);
+
+        // Calm Upload with 3 spares once 8 s elapsed: offers exactly one, leaving 2 warm.
+        let mut three_old = vec![Some(t0), Some(t0 + 5_000), Some(t0 + 6_000)];
+        let mut popped = None;
+        let outcome = offer_idle_pc_with_policy(&mut three_old, 3, up, 1, true, t0 + 8_000, |_| true, |&t| Some(t), |v| {
+            popped = Some(v);
+            None
+        });
+        assert_eq!(outcome, OfferOutcome::Offered);
+        assert_eq!(popped, Some(t0));
+        assert_eq!(three_old, vec![None, Some(t0 + 5_000), Some(t0 + 6_000)]);
+
+        // LOW_RAM / pressure / kill-switch OFF (`upload_calm=false`) with 2 spares at 3.18 s:
+        // trims immediately down to pc_limit=1 after 2.5 s!
+        let mut pressured = vec![Some(t0), Some(t_gap)];
+        let outcome = offer_idle_pc_with_policy(&mut pressured, 2, up, 1, false, t_gap, |_| true, |&t| Some(t), |_| None);
+        assert_eq!(outcome, OfferOutcome::Offered);
+        assert_eq!(pressured, vec![None, Some(t_gap)]);
+
+        // Critical commit/RAM pressure (`pc_limit=0`): trims immediately even before 2.5 s.
+        let mut critical = vec![Some(t0)];
+        let outcome = offer_idle_pc_with_policy(&mut critical, 1, up, 0, false, t0 + 1, |_| true, |&t| Some(t), |_| None);
+        assert_eq!(outcome, OfferOutcome::Offered);
+        assert_eq!(critical, vec![None]);
+
+        // ReadBack is unaffected by `upload_calm=true` and still trims at 2.5 s to pc_limit=1.
+        let mut readback = vec![Some(t0), Some(t_gap)];
+        let outcome = offer_idle_pc_with_policy(&mut readback, 2, rb, 1, true, t_gap, |_| true, |&t| Some(t), |_| None);
+        assert_eq!(outcome, OfferOutcome::Offered);
+        assert_eq!(readback, vec![None, Some(t_gap)]);
     }
 
     #[test]
