@@ -20,8 +20,10 @@ pub(crate) mod fsr_rr;
 pub(crate) mod gbuffer;
 pub(crate) mod hit;
 pub(crate) mod lean;
+pub(crate) mod motion;
 pub(crate) mod projection;
 pub(crate) mod sources;
+pub(crate) mod water;
 pub(crate) mod wronggpu;
 pub mod wronggpu_sr;
 
@@ -144,9 +146,23 @@ fn guide_age_limit(value: &str) -> u64 {
     value.trim().parse::<u64>().unwrap_or(MAX_FRESH_FRAMES).clamp(1, MAX_FRESH_FRAMES)
 }
 
-fn fresh_frames() -> u64 {
+pub(super) fn fresh_frames() -> u64 {
     static LIMIT: OnceLock<u64> = OnceLock::new();
     *LIMIT.get_or_init(|| guide_age_limit(&std::env::var("LARP_RR_FRESH_FRAMES").unwrap_or_default()))
+}
+
+pub(super) fn checking() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_flag("LARP_RR_CHECK") == Some(true))
+}
+
+pub(super) fn said_once(why: String) {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != why {
+        tracing::warn!("Ray Reconstruction: {why}");
+        *last = why;
+    }
 }
 
 /// Override from `settings.rs`: `u8::MAX` = unset (use env), else `Backend as u8`.
@@ -484,7 +500,7 @@ impl Map {
     }
 }
 
-fn map() -> Option<Result<&'static Map, &'static str>> {
+pub(super) fn map() -> Option<Result<&'static Map, &'static str>> {
     static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
         let raw = std::env::var("LARP_RR_GBUFFER")
@@ -628,7 +644,7 @@ fn translation_off() -> bool {
     turned_off(&OFF, "LARP_RR_TRANSLATION", None)
 }
 
-fn hit_off() -> bool {
+pub(super) fn hit_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
 }
@@ -683,6 +699,7 @@ pub(crate) fn eval_succeeded() {
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
     sources::reset(keep_frame);
+    water::forget(|frame| Some(frame) != keep_frame);
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     if keep_frame.is_none() {
@@ -722,6 +739,7 @@ pub(crate) fn release_guides() {
     convert::release_targets();
     fsr_rr::release_targets();
     hit::release();
+    water::release();
 }
 
 pub(crate) fn eval_failed(why: &str) {
@@ -740,6 +758,7 @@ pub(crate) struct Guides {
     #[allow(dead_code)]
     pub reactive: Option<ID3D12Resource>,
     pub specular_mv: Option<ID3D12Resource>,
+    pub water: Option<water::Taken>,
     pub packed: bool,
     #[allow(dead_code)]
     pub converted: bool,
@@ -792,9 +811,23 @@ pub(crate) fn gather(
     flags: u32,
     color: Option<&ID3D12Resource>,
 ) -> Option<Guides> {
+    gather_with_depth(list, render, flags, color, None)
+}
+
+/// Gathers converted or raw RR guides, optionally overlaying turn-stamped water guides
+/// ([`water::take`]) when the caller provides `(scene_depth, depth_srv_format)`.
+pub(crate) fn gather_with_depth(
+    list: &HostList,
+    render: [u32; 2],
+    flags: u32,
+    color: Option<&ID3D12Resource>,
+    scene_depth: Option<(&ID3D12Resource, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT)>,
+) -> Option<Guides> {
     if !ready() {
         return None;
     }
+    // Always consume this frame's water turn once before any fallible check so stale water never carries over.
+    let taken_water = water::take(render);
     // Shed cached guide targets on menu/loading frames under VRAM pressure before
     // returning the frame's own fallback reason (`02-larpcity aeee6dc0`).
     let pressured = shed_guides_if_pressured(vram_headroom());
@@ -884,7 +917,22 @@ pub(crate) fn gather(
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
+        let water_ctx = taken_water.as_ref().zip(scene_depth).map(|(w, (d, fmt))| convert::Water {
+            surface: w.surface.clone(),
+            depth: w.depth.clone(),
+            turn: w.turn,
+            scene_depth: (d.clone(), fmt),
+        });
+        let made = match convert::record(
+            list,
+            render,
+            convert::Kinds::of(map),
+            &inputs,
+            hit_tex.as_ref(),
+            color,
+            view,
+            water_ctx.as_ref(),
+        ) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
@@ -897,6 +945,7 @@ pub(crate) fn gather(
             hit,
             reactive,
             specular_mv,
+            water: taken_water.filter(|_| water_ctx.is_some()),
             packed: true,
             converted: true,
             view,
@@ -935,6 +984,7 @@ pub(crate) fn gather(
         hit,
         reactive: None,
         specular_mv,
+        water: None,
         packed: map.roughness == Roughness::Packed,
         converted: false,
         view,

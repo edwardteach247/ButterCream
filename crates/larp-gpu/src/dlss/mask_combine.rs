@@ -47,7 +47,8 @@ RWTexture2D<unorm float> mask_out : register(u0);
 
 float clean_mask(float v)
 {
-    return isfinite(v) ? saturate(v) : 0.0;
+    // Bitwise IEEE-754 finite check (SM 5 under Wine/vkd3d-shader lacks SM 6 isfinite).
+    return ((asuint(v) & 0x7f800000u) != 0x7f800000u) ? saturate(v) : 0.0;
 }
 
 [RootSignature(LARP_MASK_ROOT)]
@@ -413,6 +414,7 @@ mod tests {
         let code = crate::host::compile(&source(), s!("larp_dlss_mask_combine"), s!("cs_5_1"))
             .expect("mask combiner HLSL must compile");
         assert!(!code.is_empty());
+        assert!(!SOURCE.contains("isfinite("));
         assert_eq!(srv_format_and_alpha(DXGI_FORMAT_R8_UNORM), Some((DXGI_FORMAT_R8_UNORM, false)));
         assert_eq!(srv_format_and_alpha(DXGI_FORMAT_R8_TYPELESS), Some((DXGI_FORMAT_R8_UNORM, false)));
         assert_eq!(srv_format_and_alpha(DXGI_FORMAT_R16_FLOAT), Some((DXGI_FORMAT_R16_FLOAT, false)));

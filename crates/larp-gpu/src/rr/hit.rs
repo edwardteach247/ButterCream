@@ -16,7 +16,7 @@
 
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -37,6 +37,130 @@ pub(crate) const VIEW_DESCRIPTOR_BYTES: u64 = 32;
 const RING: usize = 4;
 /// The snapshots' state between their copies: compute shader read only (legal on both Direct and Compute lists).
 pub(crate) const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+/// `#4029` / `01-vodka` (`b97d1a94`): whether the reflection distance/motion copy path is enabled.
+pub(crate) fn enabled() -> bool {
+    asked()
+}
+
+/// Whether `LARP_RR_HIT` allows the `#4029` pooled snapshot/motion path (`=0` or `=old` disables).
+pub(super) fn asked() -> bool {
+    static NEW: OnceLock<bool> = OnceLock::new();
+    *NEW.get_or_init(|| {
+        !super::hit_off()
+            && !std::env::var("LARP_RR_HIT").is_ok_and(|s| s.trim().eq_ignore_ascii_case("old"))
+    })
+}
+
+/// Counts allocations refused because the `#4029` pool was busy or over budget.
+#[allow(dead_code)]
+pub(super) static BUSY: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Key {
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    heap_type: D3D12_HEAP_TYPE,
+}
+
+impl Key {
+    fn new(size: [u32; 2], format: DXGI_FORMAT) -> Self {
+        Self { size, format, heap_type: super::convert::DEFAULT_HEAP.Type }
+    }
+}
+
+struct Slot {
+    key: Key,
+    texture: ID3D12Resource,
+}
+
+// SAFETY: immutable metadata and a free-threaded D3D12 resource. Recording lists retain `Arc<Slot>`
+// through retirement before another write can select the slot.
+unsafe impl Send for Slot {}
+unsafe impl Sync for Slot {}
+
+/// Bounded 3-4 slot retired-texture reuse pool (`01-vodka` / `#4029`).
+#[derive(Default)]
+pub(super) struct Pool(Vec<Arc<Slot>>);
+
+fn idle<T>(slots: &mut [Arc<T>]) -> Option<usize> {
+    slots.iter_mut().position(|s| Arc::get_mut(s).is_some())
+}
+
+/// Never shrink the warm working set just because pressure fluctuated. Keep 3 warm slots for
+/// frames in flight; trim only an unused 4th spare slot under level-3 pressure.
+fn reuse<T>(slots: &mut Vec<Arc<T>>, pressure: u32, matches: impl Fn(&T) -> bool) -> Option<Arc<T>> {
+    // Re-check compatibility at selection time in case a busy old allocation retired after retain.
+    let index = slots.iter_mut().position(|s| matches(s) && Arc::get_mut(s).is_some())?;
+    let slot = slots[index].clone();
+    if pressure >= 3
+        && slots.len() > 3
+        && let Some(i) = idle(slots)
+    {
+        slots.swap_remove(i);
+    }
+    Some(slot)
+}
+
+/// Allow growing a cold pool up to 3 slots under any pressure, and a 4th spare only at pressure 0
+/// when the spare allocation still fits within the VRAM target.
+fn can_grow(count: usize, pressure: u32, fits_budget: impl FnOnce() -> bool) -> bool {
+    count < 3 || (count == 3 && pressure == 0 && fits_budget())
+}
+
+/// Validates that a traced reflection grid matches full or half render dimensions.
+#[allow(dead_code)]
+pub(super) fn fits(size: [u32; 2], render: [u32; 2]) -> bool {
+    size == render || size == render.map(|n| n.div_ceil(2)) || size == render.map(|n| n / 2)
+}
+
+fn pressure_level(figures: Option<crate::cardmem::Figures>) -> u32 {
+    let Some(m) = figures else { return 0 };
+    if m.budget == 0 {
+        return 0;
+    }
+    let target = m.target();
+    if m.used >= m.budget {
+        3
+    } else if m.used >= target {
+        2
+    } else if m.used >= target.saturating_mul(9) / 10 {
+        1
+    } else {
+        0
+    }
+}
+
+impl Pool {
+    pub(super) fn output(&mut self, list: &HostList, size: [u32; 2]) -> Option<ID3D12Resource> {
+        let slot = self.reserve(Key::new(size, DXGI_FORMAT_R16G16_FLOAT))?;
+        let texture = slot.texture.clone();
+        list.hold(Box::new(slot));
+        Some(texture)
+    }
+
+    fn reserve(&mut self, key: Key) -> Option<Arc<Slot>> {
+        // Keep busy slots alive across resizes; never grow past 4 live allocations.
+        self.0.retain(|s| s.key == key || Arc::strong_count(s) > 1);
+        let figures = crate::cardmem::figures();
+        let pressure = pressure_level(figures);
+        if let Some(slot) = reuse(&mut self.0, pressure, |s| s.key == key) {
+            return Some(slot);
+        }
+        let Key { size, format, .. } = key;
+        if !can_grow(self.0.len(), pressure, || {
+            let bytes = u64::from(size[0]) * u64::from(size[1]) * 8;
+            figures.is_none_or(|m| m.used.saturating_add(bytes) <= m.target())
+        }) {
+            BUSY.fetch_add(1, Relaxed);
+            return None;
+        }
+        let texture = super::convert::create_texture(&crate::host::host()?.device, size, format).ok()?;
+        let slot = Arc::new(Slot { key, texture });
+        self.0.push(slot.clone());
+        Some(slot)
+    }
+}
 
 /// A captured hit-distance snapshot paired atomically with its active guide dimensions and
 /// a per-slot in-flight lease that prevents ring wrap from overwriting the texture until
@@ -687,5 +811,57 @@ mod tests {
         assert_eq!(read_cbv_refl_size(addr as u64, 8), None);
         assert!(crate::regions::untake(addr).is_some());
         assert_eq!(read_cbv_refl_size(addr as u64, 8), Some([1112.0, 624.0]));
+    }
+
+    #[test]
+    fn pool_retirement_between_pruning_and_reuse_checks_key() {
+        let key = Key::new([1712, 960], DXGI_FORMAT_R16G16_FLOAT);
+        for old in [
+            Key { size: [1280, 720], ..key },
+            Key { format: DXGI_FORMAT_R32_FLOAT, ..key },
+            Key { heap_type: D3D12_HEAP_TYPE_UPLOAD, ..key },
+        ] {
+            let mut slots = vec![Arc::new(old)];
+            let list = slots[0].clone();
+            slots.retain(|s| **s == key || Arc::strong_count(s) > 1);
+            drop(list);
+            assert!(reuse(&mut slots, 0, |s| *s == key).is_none());
+            slots.push(Arc::new(key));
+            assert_eq!(*reuse(&mut slots, 3, |s| *s == key).unwrap(), key);
+        }
+    }
+
+    #[test]
+    fn pool_growth_pressure_trim_and_fits_validation() {
+        for level in [3, 2, 1, 0, 4] {
+            for count in 0..3 {
+                assert!(can_grow(count, level, || false));
+            }
+            assert!(!can_grow(3, level, || false));
+            assert_eq!(can_grow(3, level, || true), level == 0);
+            assert!(!can_grow(4, level, || true));
+        }
+        let mut slots: Vec<_> = (0..4).map(Arc::new).collect();
+        let busy = slots[0].clone();
+        for level in [0, 1, 2, 1, 2] {
+            let slot = reuse(&mut slots, level, |_| true).unwrap();
+            assert_ne!(slot, busy);
+            assert_eq!(slots.len(), 4);
+        }
+        for level in [3, 4, 1, 3, 0] {
+            let slot = reuse(&mut slots, level, |_| true).unwrap();
+            assert_ne!(slot, busy);
+            assert_eq!(slots.len(), 3);
+        }
+        let _in_flight = slots.clone();
+        assert!(reuse(&mut slots, 3, |_| true).is_none());
+        assert_eq!(slots.len(), 3);
+        assert_eq!(idle(&mut slots), None);
+
+        let size = [1920, 1080];
+        assert!(fits(size, size));
+        assert!(fits([960, 540], size));
+        assert!(fits([641, 361], [1281, 721]));
+        assert!(!fits([960, 540], [1280, 720]));
     }
 }
