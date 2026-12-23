@@ -216,7 +216,9 @@ static UINT64 small_block_for(UINT64 block) {
 
 static UINT64 large_block_for(UINT64 block, bool ultra_low_blocks) {
     const UINT64 doubled = block * 2ULL;
-    const UINT64 floor = ultra_low_blocks ? (16ULL << 20) : (64ULL << 20);
+    // Keep large-pool floor >= 32 MiB on ultra_low_vram so 16-32 MiB textures stay
+    // pooled (with MinBlockCount=0) instead of spilling into committed own-heaps.
+    const UINT64 floor = ultra_low_blocks ? (32ULL << 20) : (64ULL << 20);
     return doubled > floor ? doubled : floor;
 }
 

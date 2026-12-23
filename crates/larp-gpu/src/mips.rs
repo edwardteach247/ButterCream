@@ -4860,6 +4860,7 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
         drop(ready_stale);
         return;
     };
+    gate.set_ultra_low_vram(ultra_low_vram);
     if ready_moved > 0 {
         gate.scanned(frame, crate::host::started(), ready_moved);
     }
@@ -4901,7 +4902,11 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
     }
     let (_, most_textures, _) = crate::texheap::compact_limits(card_over);
     let choose_cap = if card_over { CHOOSE_TIME_OVER } else { CHOOSE_TIME_NORMAL };
-    let full_cap = leave_slice_budget(card_over, leave_slices_enabled());
+    let full_cap = if ultra_low_vram && card_over && leave_slices_enabled() {
+        std::time::Duration::from_millis(4)
+    } else {
+        leave_slice_budget(card_over, leave_slices_enabled())
+    };
     // Default (`mode == 1` or `2`): offload `choose` + `place_moves` onto the
     // `BELOW_NORMAL` `larp-mip-compaction` worker and keep publish inline in `mips_send`.
     // `LARP_COMPACT_TEXTURES=sync` (`mode == 3`) restores inline placement.

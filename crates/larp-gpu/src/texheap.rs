@@ -105,7 +105,7 @@ pub(crate) const fn is_ultra_low_vram_budget(budget: u64) -> bool {
 }
 
 /// Burn-in kill-switch for ultra-low-VRAM D3D12MA block sizing
-/// (`8 MiB` regular / `4 MiB` small / `16 MiB` large, `MinBlockCount = 0`;
+/// (`8 MiB` regular / `4 MiB` small / `32 MiB` large, `MinBlockCount = 0`;
 /// `LARP_TEXHEAP_ULTRA_LOW_BLOCKS`, default ON; `0|off|false|no` restores
 /// legacy `32 / 8 / 64 MiB` and `MinBlockCount = 1`).
 fn parse_ultra_low_blocks_enabled(val: Option<&str>) -> bool {
@@ -753,7 +753,9 @@ fn small_block_size() -> u64 {
 #[inline]
 const fn large_block_size_for_tier(block: u64, ultra_low_blocks: bool) -> u64 {
     let doubled = block.saturating_mul(2);
-    let floor = if ultra_low_blocks { 16 << 20 } else { 64 << 20 };
+    // Keep large-pool floor >= 32 MiB even on ultra_low_vram so 16-32 MiB textures
+    // stay pooled (with MinBlockCount=0) instead of spilling into committed own-heaps.
+    let floor = if ultra_low_blocks { 32 << 20 } else { 64 << 20 };
     if doubled > floor { doubled } else { floor }
 }
 
@@ -2942,6 +2944,10 @@ pub(crate) fn take_pooled_freed() -> bool {
 
 /// Minimum frame cooldown between compaction scans even when `moved > 0`,
 /// preventing frequent `check_compaction` stalls on `< 10 GiB` GPUs.
+/// On `<= 4.5 GiB` GPUs running at low FPS, an 8-frame over-budget cooldown
+/// (`~0.8-1.0 s` at `8-10 FPS` instead of `3.2-4.5 s`) lets background
+/// compaction reclaim fragmented texture heaps promptly.
+pub(crate) const MIN_SCAN_GAP_OVER_ULTRA_LOW: u64 = 8;
 pub(crate) const MIN_SCAN_GAP_OVER: u64 = 32;
 pub(crate) const MIN_SCAN_GAP_NORMAL: u64 = 96;
 
@@ -2955,6 +2961,7 @@ pub(crate) struct CompactionGate {
     last_scan_frame: u64,
     has_scanned: bool,
     was_over: bool,
+    ultra_low_vram: bool,
     skip_frames: u64,
     retry_at: u64,
 }
@@ -2962,14 +2969,25 @@ pub(crate) struct CompactionGate {
 #[allow(dead_code)]
 impl CompactionGate {
     #[inline]
-    const fn min_gap(card_over: bool) -> u64 {
-        if card_over { MIN_SCAN_GAP_OVER } else { MIN_SCAN_GAP_NORMAL }
+    pub(crate) fn set_ultra_low_vram(&mut self, ultra_low_vram: bool) {
+        self.ultra_low_vram = ultra_low_vram;
+    }
+
+    #[inline]
+    const fn min_gap(card_over: bool, ultra_low_vram: bool) -> u64 {
+        if card_over {
+            if ultra_low_vram { MIN_SCAN_GAP_OVER_ULTRA_LOW } else { MIN_SCAN_GAP_OVER }
+        } else {
+            MIN_SCAN_GAP_NORMAL
+        }
     }
 
     pub(crate) fn notify_freed(&mut self) {
         self.skip_frames = 0;
         if self.has_scanned && self.retry_at != 0 {
-            let floor = self.last_scan_frame.saturating_add(Self::min_gap(self.was_over));
+            let floor = self
+                .last_scan_frame
+                .saturating_add(Self::min_gap(self.was_over, self.ultra_low_vram));
             self.retry_at = floor;
         }
     }
@@ -2987,7 +3005,7 @@ impl CompactionGate {
     pub(crate) fn scanned(&mut self, frame: u64, flight: u64, moved: usize) {
         self.last_scan_frame = frame;
         self.has_scanned = true;
-        let min_gap = Self::min_gap(self.was_over);
+        let min_gap = Self::min_gap(self.was_over, self.ultra_low_vram);
         if moved > 0 {
             self.last_compact_flight = flight;
             self.skip_frames = 0;
@@ -3925,21 +3943,21 @@ mod tests {
         assert!(!parse_ultra_low_blocks_enabled(Some("FALSE")));
         assert!(!parse_ultra_low_blocks_enabled(Some("no")));
 
-        // ultra_low_vram (<= 4,608 MiB): (8 MiB, 4 MiB, 16 MiB) + MinBlockCount = 0 flag.
+        // ultra_low_vram (<= 4,608 MiB): (8 MiB, 4 MiB, 32 MiB) + MinBlockCount = 0 flag.
         assert_eq!(
             block_sizes_for_budget(Some(2_488 * MIB), true, PX_540P, None, true),
-            (8 * MIB, 4 * MIB, 16 * MIB, true)
+            (8 * MIB, 4 * MIB, 32 * MIB, true)
         );
         assert_eq!(
             block_sizes_for_budget(Some(4_608 * MIB), true, PX_720P, None, true),
-            (8 * MIB, 4 * MIB, 16 * MIB, true)
+            (8 * MIB, 4 * MIB, 32 * MIB, true)
         );
         // Kill-switch off restores legacy (32 MiB, 8 MiB, 64 MiB) + MinBlockCount = 1.
         assert_eq!(
             block_sizes_for_budget(Some(2_488 * MIB), true, PX_540P, None, false),
             (32 * MIB, 8 * MIB, 64 * MIB, false)
         );
-        // Explicit LARP_TEXHEAP_BLOCK_MB=32 still honors block override and max(2*block, 16 MiB).
+        // Explicit LARP_TEXHEAP_BLOCK_MB=32 still honors block override and max(2*block, 32 MiB).
         assert_eq!(
             block_sizes_for_budget(Some(2_488 * MIB), true, PX_540P, Some(32), true),
             (32 * MIB, 8 * MIB, 64 * MIB, true)
@@ -3981,5 +3999,13 @@ mod tests {
         wake_compaction();
         assert!(take_pooled_freed());
         assert!(!take_pooled_freed());
+
+        // ultra_low_vram compaction gate uses 8-frame over-budget cooldown (vs 32 normal).
+        let mut gate = super::CompactionGate::default();
+        gate.set_ultra_low_vram(true);
+        assert!(gate.ready(10, 1, true));
+        gate.scanned(10, 2, 1);
+        assert!(!gate.ready(17, 2, true));
+        assert!(gate.ready(18, 2, true));
     }
 }

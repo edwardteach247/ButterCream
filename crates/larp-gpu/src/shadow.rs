@@ -602,40 +602,6 @@ fn is_ultra_low_vram_gpu() -> bool {
         .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget))
 }
 
-/// Resolves whether `Shadow::uploaded_copy` (`bufobj`) backs buffers in
-/// CPU-cached L0 `CUSTOM WRITE_BACK` host RAM via `placed_shared_buffer_zeroed`
-/// instead of `DEFAULT` VRAM slabs/copyheaps/placed heaps.
-/// Default ON on `<= 4.5 GiB` GPUs (`ultra_low_vram`); `LARP_ULTRA_LOW_HOST_COPIES=0`
-/// disables, `=1` forces ON for testing on larger GPUs.
-fn ultra_low_host_copies_for(ultra_low_vram: bool, env_raw: Option<&str>) -> bool {
-    match env_raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "true" | "yes") => true,
-        Some("0" | "off" | "false" | "no") => false,
-        _ => ultra_low_vram,
-    }
-}
-
-fn ultra_low_host_copies() -> bool {
-    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let env_raw = ENV.get_or_init(|| std::env::var("LARP_ULTRA_LOW_HOST_COPIES").ok());
-    let figs = crate::cardmem::cached_figures().or_else(crate::cardmem::figures);
-    let ultra_low = figs.is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
-    let on = ultra_low_host_copies_for(ultra_low, env_raw.as_deref());
-    if !LOGGED.load(Ordering::Relaxed)
-        && (figs.is_some() || env_raw.is_some())
-        && !LOGGED.swap(true, Ordering::Relaxed)
-    {
-        tracing::info!(
-            on,
-            ultra_low_vram = ultra_low,
-            env_override = env_raw.as_deref().unwrap_or(""),
-            "shadow: ultra-low-VRAM host-RAM uploaded copies (LARP_ULTRA_LOW_HOST_COPIES)"
-        );
-    }
-    on
-}
-
 fn window_mapped_limit() -> u64 {
     static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let override_bytes = *OVERRIDE.get_or_init(|| {
@@ -4255,11 +4221,8 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>, zeroed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let host_copies = ultra_low_host_copies();
-        let wb_l0_target =
-            !host_copies && !zeroed && len > 0 && len <= 512 << 10 && crate::host::wb_uploads();
-        let direct_sub = if !host_copies
-            && !zeroed
+        let wb_l0_target = !zeroed && len > 0 && len <= 512 << 10 && crate::host::wb_uploads();
+        let direct_sub = if !zeroed
             && !wb_l0_target
             && len > 0
             && len <= slab::MAX_LEN
@@ -4269,23 +4232,7 @@ impl Shadow {
         } else {
             None
         };
-        let (mut shadow, tracked_size, made_zeroed) = if host_copies
-            && let Some(h) = host()
-            && let Some((buffer, direct)) = h.placed_shared_buffer_zeroed(crate::hostmem::Pool::Copies, size)
-        {
-            crate::host::name(&buffer, || {
-                format!("buffer object {start:#x}+{len:#x}, uploaded (ultra-low host L0)")
-            });
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
-            if !zeroed && !direct.is_null() {
-                shadow.direct = direct;
-                shadow.wb_l0 = true;
-                *shadow.direct_ready.get_mut() = false;
-            }
-            (shadow, size, true)
-        } else if wb_l0_target
+        let (mut shadow, tracked_size, made_zeroed) = if wb_l0_target
             && let Some(h) = host()
             && let Some((buffer, direct)) = h.uav_buffer_wb_l0(crate::hostmem::Pool::Copies, size)
         {
@@ -15111,20 +15058,5 @@ mod shadow_dir_tests {
             window_mapped_limit_for(false, false, false, 24 << 30, None),
             WINDOW_MAPPED_MOST_ULTRA_VRAM
         );
-    }
-
-    #[test]
-    fn ultra_low_host_copies_defaults_on_only_for_ultra_low_and_respects_env() {
-        use super::ultra_low_host_copies_for;
-        assert!(ultra_low_host_copies_for(true, None));
-        assert!(!ultra_low_host_copies_for(false, None));
-        assert!(!ultra_low_host_copies_for(true, Some("0")));
-        assert!(!ultra_low_host_copies_for(true, Some(" off ")));
-        assert!(!ultra_low_host_copies_for(true, Some("FALSE")));
-        assert!(!ultra_low_host_copies_for(true, Some("no")));
-        assert!(ultra_low_host_copies_for(false, Some("1")));
-        assert!(ultra_low_host_copies_for(false, Some(" true ")));
-        assert!(ultra_low_host_copies_for(true, Some("bad")));
-        assert!(!ultra_low_host_copies_for(false, Some("bad")));
     }
 }

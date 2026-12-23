@@ -31,8 +31,11 @@ const WARM_MARGIN: u64 = 128 << 20;
 const WARM_INTERVAL: Duration = Duration::from_millis(1_000);
 const HIGH_INTERVAL: Duration = Duration::from_millis(250);
 /// `12-funk-larp` Critical/OverBudget drain bump: halve urgent cooldown (`100 -> 50 ms`)
-/// so sustained oversubscription sheds caches promptly.
+/// while bytes are actively reclaimed, and back off to `500 ms` once caches are
+/// already empty (`reclaimed == 0`) so sustained spill on 3-4 GB GPUs avoids
+/// 20 Hz redundant lock-walks.
 const OVER_BUDGET_INTERVAL: Duration = Duration::from_millis(50);
+const OVER_BUDGET_IDLE_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Band {
@@ -164,6 +167,7 @@ pub(crate) fn classify(snap: super::Snapshot, commit: CommitPressure) -> Band {
 struct Gate {
     last_band: Band,
     last_run: Option<Instant>,
+    over_budget_idle: bool,
 }
 
 impl Gate {
@@ -171,23 +175,37 @@ impl Gate {
         Self {
             last_band: Band::Calm,
             last_run: None,
+            over_budget_idle: false,
         }
     }
 
     fn should_run(&mut self, band: Band, now: Instant, woken: bool) -> bool {
-        let Some(interval) = band.interval() else {
+        let Some(base_interval) = band.interval() else {
             self.last_band = Band::Calm;
+            self.over_budget_idle = false;
             return false;
         };
         let escalated = band > self.last_band;
+        let interval = if band == Band::OverBudget && self.over_budget_idle {
+            OVER_BUDGET_IDLE_INTERVAL
+        } else {
+            base_interval
+        };
         let elapsed_ok = self.last_run.is_none_or(|t| now.saturating_duration_since(t) >= interval);
         if woken || escalated || elapsed_ok {
             self.last_band = band;
             self.last_run = Some(now);
+            if escalated || woken || band != Band::OverBudget {
+                self.over_budget_idle = false;
+            }
             true
         } else {
             false
         }
+    }
+
+    fn note_result(&mut self, band: Band, reclaimed: u64) {
+        self.over_budget_idle = band == Band::OverBudget && reclaimed == 0;
     }
 }
 
@@ -274,6 +292,9 @@ fn tick_step(
     let reclaimed = execute(actions, over_bytes);
     if reclaimed > 0 {
         counters.reclaimed_bytes.fetch_add(reclaimed, Ordering::Relaxed);
+    }
+    if let Ok(mut g) = gate.try_lock() {
+        g.note_result(bands.overall(), reclaimed);
     }
 }
 
@@ -623,6 +644,7 @@ mod tests {
         assert_eq!(counters.stats().urgent_runs, 1);
 
         // Explicit wake bypasses the 50 ms cooldown and clears `wake`.
+        // Returning 0 reclaimed bytes engages the 500 ms idle OverBudget backoff.
         wake.store(true, Ordering::Relaxed);
         tick_step(
             true,
@@ -639,7 +661,7 @@ mod tests {
         assert_eq!(counters.stats().urgent_runs, 2);
         assert_eq!(counters.stats().over_budget_urgent, 2);
 
-        // Next call after a full 50 ms interval from the woken tick fires again.
+        // After a 0-reclaim OverBudget pass, +50 ms (t0+80ms) is throttled to avoid 20 Hz lock-walks.
         tick_step(
             true,
             over,
@@ -648,13 +670,30 @@ mod tests {
             &wake,
             t0 + Duration::from_millis(80),
             &counters,
-            |_, _| 0,
+            |_, _| {
+                called += 1;
+                0
+            },
+        );
+        assert_eq!(called, 0);
+        assert_eq!(counters.stats().ticks, 2);
+
+        // After the full 500 ms idle backoff (t0+530ms), fires again and resets to 50 ms when bytes are reclaimed.
+        tick_step(
+            true,
+            over,
+            CommitPressure::Normal,
+            &gate,
+            &wake,
+            t0 + Duration::from_millis(530),
+            &counters,
+            |_, _| MB,
         );
         assert_eq!(counters.stats().ticks, 3);
         assert_eq!(counters.stats().urgent_runs, 3);
         assert_eq!(counters.stats().over_budget_urgent, 3);
 
-        // Discrete GPU with green VRAM + Critical OS commit ticks without bumping urgent_runs.
+        // Discrete GPU with green VRAM + Critical OS commit ticks after 50 ms (reclaimed > 0 reset idle backoff).
         let mut pc_seen = None;
         tick_step(
             true,
@@ -662,7 +701,7 @@ mod tests {
             CommitPressure::Critical,
             &gate,
             &wake,
-            t0 + Duration::from_millis(130),
+            t0 + Duration::from_millis(580),
             &counters,
             |a, ob| {
                 pc_seen = Some((a, ob));
@@ -688,7 +727,7 @@ mod tests {
                 ticks: 4,
                 urgent_runs: 3,
                 over_budget_urgent: 3,
-                reclaimed_bytes: 64 * MB,
+                reclaimed_bytes: 65 * MB,
             }
         );
 
@@ -696,7 +735,7 @@ mod tests {
         counters.urgent_runs.fetch_add(2, Ordering::Relaxed);
         assert_eq!(
             format_summary_line(true, counters.stats()),
-            "; vram trim (LARP_VRAM_TRIM=on): 4 ticks, 5 urgent (3 over-budget, 2 oom; 64 MB reclaimed)"
+            "; vram trim (LARP_VRAM_TRIM=on): 4 ticks, 5 urgent (3 over-budget, 2 oom; 65 MB reclaimed)"
         );
         assert_eq!(
             format_summary_line(false, TrimStats { ticks: 0, urgent_runs: 0, over_budget_urgent: 0, reclaimed_bytes: 0 }),
