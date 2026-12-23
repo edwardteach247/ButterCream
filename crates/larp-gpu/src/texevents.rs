@@ -2416,22 +2416,16 @@ fn tex_pool_notify(pool: &'static TexPoolState, all: bool) {
 }
 
 /// Default parallel texture detile/precreate worker count (`LARP_TEXTURE_THREADS`):
-/// - `<= 6T`: `2`
-/// - `8T` (4C/8T, e.g. Laptop-970M): `3` at `BELOW_NORMAL` priority so workers
-///   overlap detile/precreate across SMT slots during world-load without starving
-///   the 4 physical cores of render/title threads during gameplay.
+/// - `<= 8T` (incl. 4C/8T Laptop-970M): `2` at normal priority (avoids `BELOW_NORMAL`
+///   priority-inversion `create_tex` lock stalls measured on 4C/8T Maxwell).
 /// - `9..=12T`: `3`, `>= 16T`: `4`.
 fn default_texture_threads(logical: usize) -> usize {
-    if logical == 8 {
-        3
-    } else {
-        (logical / 4).clamp(2, 4)
-    }
+    (logical / 4).clamp(2, 4)
 }
 
 #[inline]
-fn lower_texture_worker_priority(logical: usize, count: usize) -> bool {
-    logical <= 8 && count >= 3
+fn lower_texture_worker_priority(_logical: usize, _count: usize) -> bool {
+    false
 }
 
 fn tex_pool() -> Option<&'static TexPoolState> {
@@ -8765,12 +8759,12 @@ mod reading_and_filled_tests {
         assert_eq!(unified_subsystem_drainer_cap(4, 4), 1);
         assert_eq!(default_texture_threads(4), 2);
         assert_eq!(default_texture_threads(6), 2);
-        assert_eq!(default_texture_threads(8), 3);
+        assert_eq!(default_texture_threads(8), 2);
         assert_eq!(default_texture_threads(12), 3);
         assert_eq!(default_texture_threads(16), 4);
         assert_eq!(default_texture_threads(24), 4);
         assert!(!lower_texture_worker_priority(4, 2));
-        assert!(lower_texture_worker_priority(8, 3));
+        assert!(!lower_texture_worker_priority(8, 3));
         assert!(!lower_texture_worker_priority(12, 3));
         assert!(!lower_texture_worker_priority(16, 4));
 

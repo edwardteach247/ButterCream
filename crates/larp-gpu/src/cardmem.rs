@@ -922,9 +922,12 @@ pub fn ask_texture_drop(levels: u32) {
     }
 }
 
-/// The most levels [`ask_texture_drop`] takes: the bands are four, and the
-/// coarsest stays.
-const MOST_TEXTURE_DROP: u32 = 2;
+/// The most levels [`ask_texture_drop`] takes: the bands are four (`0..=3`),
+/// and `band.saturating_sub(3)` keeps the coarsest band `0` (opt-in `3` is for
+/// 3–4 GB VRAM survival presets; default stays `0` / `"full"`).
+const MOST_TEXTURE_DROP: u32 = 3;
+/// Cap for automatic `LARP_THIN_FAR` pressure thinning (preserves finer near bands).
+const MOST_AUTO_TEXTURE_DROP: u32 = 2;
 
 /// The levels below the title's choice; read at every band the title
 /// chooses.
@@ -1434,7 +1437,7 @@ fn adaptive_drop(level: u32, band: u32) -> u32 {
             2 => 1,
             _ => 0,
         },
-        _ => if band <= 2 { MOST_TEXTURE_DROP } else { 1 },
+        _ => if band <= 2 { MOST_AUTO_TEXTURE_DROP } else { 1 },
     }
 }
 

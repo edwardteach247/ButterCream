@@ -2473,20 +2473,26 @@ pub(crate) fn stream_copy_queue_on() -> bool {
     })
 }
 
-/// Burn-in kill-switch (`LARP_STREAM_PIECES_FRESH=0`, default ON): routes fresh
+/// Burn-in kill-switch (`LARP_STREAM_PIECES_FRESH=0|1`): routes fresh
 /// (non-overwrite) geometry `pieces_fresh` DMA onto `COPY_STREAM` when Dual Copy
 /// Engine is active, overlapping PCIe DMA with `COPY_FRAME` while ordering behind
 /// `tiles_fence` and `geo_tiles_copy_fence` (`copy_fence`).
+/// Default OFF on `ultra_low_vram` (`<= 4.5 GiB`, e.g. single-DMA-engine Maxwell
+/// 970M where cross-queue copy waits measured `1.42 ms/f` and disabling recovered
+/// `+0.70 FPS` median); default ON on `> 4.5 GiB` GPUs (GTX 1080 / RTX / RDNA).
 #[inline]
 pub(crate) fn stream_pieces_fresh_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let env = std::env::var("LARP_STREAM_PIECES_FRESH").ok();
-        let on = parse_env_override(env.as_deref(), true);
+        let default_on = !crate::cardmem::figures()
+            .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
+        let on = parse_env_override(env.as_deref(), default_on);
         if env.is_some() || !on {
             tracing::info!(
                 on,
-                "pieces_fresh routed to COPY_STREAM (LARP_STREAM_PIECES_FRESH=0 routes to COPY_FRAME)"
+                default_on,
+                "pieces_fresh routed to COPY_STREAM (LARP_STREAM_PIECES_FRESH=0|1 overrides)"
             );
         }
         on

@@ -2430,61 +2430,72 @@ struct MdeiRings {
 unsafe impl Send for MdeiRings {}
 unsafe impl Sync for MdeiRings {}
 
+/// Effective MDEI ring capacity (power-of-two multiple of `4 MiB`):
+/// caps to `card_heap_bytes` so `heaps::buffer(Kind::Card, ...)` never silently
+/// returns `None` on `ultra_low_vram` (`8 MiB` heaps) or `LARP_HEAP_SMALL_16MB=1`
+/// (`16 MiB` heaps), while saving `24 MiB` of VRAM on `<= 4 GB` cards.
+#[inline]
+const fn mdei_ring_bytes_for(card_heap_bytes: u64) -> u64 {
+    const MIN_RING: u64 = 4 << 20;
+    if card_heap_bytes >= MDEI_RING_BYTES {
+        MDEI_RING_BYTES
+    } else if card_heap_bytes >= MIN_RING {
+        card_heap_bytes
+    } else {
+        MIN_RING
+    }
+}
+
 fn mdei_rings() -> Option<&'static MdeiRings> {
     static RINGS: std::sync::OnceLock<Option<MdeiRings>> = std::sync::OnceLock::new();
     RINGS
         .get_or_init(|| {
-            let device = &host()?.device;
+            let h = host()?;
+            let device = &h.device;
+            let ring_bytes = mdei_ring_bytes_for(crate::heaps::heap_size(crate::heaps::Kind::Card));
             let dst_buf = crate::heaps::buffer(
                 device,
                 crate::heaps::Kind::Card,
                 crate::hostmem::Pool::Bind,
-                MDEI_RING_BYTES,
+                ring_bytes,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            )?;
-            crate::host::name(&dst_buf, || format!("mdei dst ring {MDEI_RING_BYTES:#x}"));
+            )
+            .or_else(|| h.uav_buffer(crate::hostmem::Pool::Bind, ring_bytes))?;
+            crate::host::name(&dst_buf, || format!("mdei dst ring {ring_bytes:#x}"));
             // Wave D.3: promote `MdeiRings::upload_buf` to ReBAR `GPU_UPLOAD` VRAM
             // (`host.card_mapped_buffer`, `COMMON` state with implicit promote/decay
             // to `INDIRECT_ARGUMENT`/`NON_PIXEL_SHADER_RESOURCE`) so Direct MDEI
             // `ExecuteIndirect(N)` and prelude gathers read local VRAM instead of PCIe.
             let (upload_buf, mapped_ptr) = if let Some((buf, ptr)) =
-                host()?.card_mapped_buffer(crate::hostmem::Pool::Bind, MDEI_RING_BYTES)
+                h.card_mapped_buffer(crate::hostmem::Pool::Bind, ring_bytes)
             {
-                crate::host::name(&buf, || format!("mdei gpu-upload ring {MDEI_RING_BYTES:#x}"));
+                crate::host::name(&buf, || format!("mdei gpu-upload ring {ring_bytes:#x}"));
                 (buf, ptr.cast::<u32>())
             } else {
-                let upload_buf = crate::heaps::buffer(
-                    device,
-                    crate::heaps::Kind::Upload,
-                    crate::hostmem::Pool::Bind,
-                    MDEI_RING_BYTES,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    D3D12_RESOURCE_FLAG_NONE,
-                )?;
-                crate::host::name(&upload_buf, || format!("mdei upload ring {MDEI_RING_BYTES:#x}"));
-                let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
-                // SAFETY: upload heap buffer supports persistent write-only CPU mapping.
-                unsafe {
-                    upload_buf
-                        .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut mapped))
-                        .ok()?;
-                }
-                if mapped.is_null() {
+                let (upload_buf, ptr) =
+                    h.upload_buffer(crate::hostmem::Pool::Bind, ring_bytes)?;
+                if ptr.is_null() {
                     return None;
                 }
-                (upload_buf, mapped.cast::<u32>())
+                crate::host::name(&upload_buf, || format!("mdei upload ring {ring_bytes:#x}"));
+                (upload_buf, ptr.cast::<u32>())
             };
             // SAFETY: live D3D12 buffer.
             let upload_gpu = unsafe { upload_buf.GetGPUVirtualAddress() };
+            tracing::info!(
+                ring_mb = ring_bytes >> 20,
+                card_heap_mb = crate::heaps::heap_size(crate::heaps::Kind::Card) >> 20,
+                "mdei: allocated command rings"
+            );
             Some(MdeiRings {
                 dst_buf,
-                dst_cap: MDEI_RING_BYTES,
+                dst_cap: ring_bytes,
                 dst_ring: GuardedRing::new(),
                 upload_buf,
                 upload_ptr: mapped_ptr,
                 upload_gpu,
-                upload_cap: MDEI_RING_BYTES,
+                upload_cap: ring_bytes,
                 upload_ring: GuardedRing::new(),
             })
         })
@@ -5983,5 +5994,14 @@ mod tests {
         let (b1, d1) = corner_mdei_stats();
         assert_eq!(b1 - b0, 2);
         assert_eq!(d1 - d0, 66);
+    }
+
+    #[test]
+    fn mdei_ring_bytes_fits_ultra_low_and_small_card_heaps() {
+        assert_eq!(mdei_ring_bytes_for(8 << 20), 8 << 20);
+        assert_eq!(mdei_ring_bytes_for(16 << 20), 16 << 20);
+        assert_eq!(mdei_ring_bytes_for(32 << 20), 32 << 20);
+        assert_eq!(mdei_ring_bytes_for(64 << 20), 32 << 20);
+        assert_eq!(mdei_ring_bytes_for(2 << 20), 4 << 20);
     }
 }

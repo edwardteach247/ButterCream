@@ -335,7 +335,7 @@ fn note_upload_offer_deferred(empty_count: usize, cap: usize) -> u64 {
 const KINDS: usize = 9;
 
 #[inline]
-fn heap_size(kind: Kind) -> u64 {
+pub(crate) fn heap_size(kind: Kind) -> u64 {
     heap_size_idx(kind as usize)
 }
 
