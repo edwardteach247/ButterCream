@@ -168,6 +168,28 @@ static TIER_A_COUNT: AtomicU64 = AtomicU64::new(0);
 static TIER_B_COUNT: AtomicU64 = AtomicU64::new(0);
 static SHADOW_MESH_FAR_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static CORNER_REJECT_LOGS: AtomicU64 = AtomicU64::new(0);
+static EXPANDED_MESH_CACHE: OnceLock<
+    std::sync::Mutex<
+        crate::host::FastMap<crate::shader_cache::ExpandedMeshCacheKey, Arc<mesh_expand::ExpandedMeshArtifact>>,
+    >,
+> = OnceLock::new();
+
+/// Clears the in-RAM `ExpandedMeshArtifact` cache (invoked from `host::clear_mesh_link_cache`
+/// so no lowered Tier-B bytecodes stay pinned in RAM after world load).
+pub(crate) fn clear_expanded_mesh_cache() {
+    if let Some(cache) = EXPANDED_MESH_CACHE.get() {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
+#[cfg(test)]
+fn expanded_mesh_cache_len() -> usize {
+    EXPANDED_MESH_CACHE
+        .get()
+        .map_or(0, |m| m.lock().unwrap_or_else(|e| e.into_inner()).len())
+}
 
 /// Records one far shadow-cascade mesh draw skipped by `LARP_SKIP_SHADOW_MESH=far`.
 #[inline]
@@ -486,8 +508,57 @@ pub fn status_summary() -> String {
     status_summary_of(&compat())
 }
 
-/// Lowers a mesh shader container to Tier-B (`ExpandedCs`) compute-expansion artifacts.
-pub(crate) fn lower_expanded_mesh(
+fn expanded_with_ps(
+    base: &mesh_expand::ExpandedMeshArtifact,
+    ps_dxil: Option<&[u8]>,
+) -> mesh_expand::ExpandedMeshArtifact {
+    mesh_expand::ExpandedMeshArtifact {
+        cs_dxil: base.cs_dxil.clone(),
+        vs_dxil: base.vs_dxil.clone(),
+        ps_dxil: ps_dxil.map(|b| b.to_vec()),
+        cs_bindings: base.cs_bindings.clone(),
+        max_vertices: base.max_vertices,
+        max_primitives: base.max_primitives,
+        threads_per_group: base.threads_per_group,
+        record_bytes_per_group: base.record_bytes_per_group,
+    }
+}
+
+fn lower_expanded_mesh_with_cache(
+    req: &MeshLowerRequest<'_>,
+    build: [u8; 32],
+    nan_scrub: bool,
+    disk_cache: Option<&larp_pipeline::Cache>,
+    translate: impl FnOnce(&MeshLowerRequest<'_>) -> Result<mesh_expand::ExpandedMeshArtifact, String>,
+) -> Result<mesh_expand::ExpandedMeshArtifact, String> {
+    let key = crate::shader_cache::ExpandedMeshCacheKey::new(
+        build,
+        req.bary_mode,
+        nan_scrub,
+        req.ms_container,
+        req.ps_dxil,
+    );
+    let ram = EXPANDED_MESH_CACHE.get_or_init(|| std::sync::Mutex::new(crate::host::FastMap::default()));
+    if let Some(hit) = ram.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+        return Ok(expanded_with_ps(&hit, req.ps_dxil));
+    }
+    let make = move || {
+        let mut art = translate(req)?;
+        art.ps_dxil = None;
+        Ok(art)
+    };
+    let base = match disk_cache {
+        Some(cache) => crate::shader_cache::legacy_expanded_disk_cached_in(cache, &key, make)?,
+        None => make()?,
+    };
+    let arc = Arc::new(base);
+    ram.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, Arc::clone(&arc));
+    Ok(expanded_with_ps(&arc, req.ps_dxil))
+}
+
+fn translate_expanded_mesh_raw(
     req: &MeshLowerRequest<'_>,
 ) -> Result<mesh_expand::ExpandedMeshArtifact, String> {
     let expanded = larp_shader::emit::legacy::translate_expanded_mesh(req.ms_container, req.ps_dxil)
@@ -504,7 +575,7 @@ pub(crate) fn lower_expanded_mesh(
     Ok(mesh_expand::ExpandedMeshArtifact {
         cs_dxil: expanded.compute.dxil,
         vs_dxil: expanded.vertex.dxil,
-        ps_dxil: req.ps_dxil.map(|b| b.to_vec()),
+        ps_dxil: None,
         cs_bindings,
         max_vertices: expanded.layout.max_vertices,
         max_primitives: expanded.layout.max_primitives,
@@ -513,59 +584,117 @@ pub(crate) fn lower_expanded_mesh(
     })
 }
 
-/// Default lowering adapter backed directly by `larp_shader::emit::legacy`.
-pub(crate) fn lower_mesh_with_shader_crate(req: &MeshLowerRequest<'_>) -> Result<LoweredMesh, String> {
-    if larp_shader::emit::legacy::is_corner_eligible_container(req.ms_container) {
-        match larp_shader::emit::legacy::translate_corner_mesh(req.ms_container) {
-            Ok(corner) => {
-                let bindings = BindingParity {
-                    user_data_dwords: corner.vertex.user_data_dwords(),
-                    static_sampler_count: corner.vertex.static_samplers.len(),
-                    root_cbvs: corner.vertex.root_cbvs.clone(),
-                    root_srvs: corner.vertex.root_srvs.clone(),
-                    root_uavs: corner.vertex.root_uavs.clone(),
-                };
-                return Ok(LoweredMesh::Corner(CornerMeshArtifact {
-                    vs_dxil: corner.vertex.dxil,
-                    ps_dxil: req.ps_dxil.map(|b| b.to_vec()),
-                    vertices_per_group: corner.vertices_per_group,
-                    bindings,
-                }));
-            }
-            Err(why) => {
-                let n = CORNER_REJECT_LOGS.fetch_add(1, Ordering::Relaxed) + 1;
-                if n <= 25 {
-                    let (tier_a, tier_b) = tier_counts();
-                    tracing::info!(
-                        n,
-                        hash = req.ms_hash,
-                        tier_a,
-                        tier_b,
-                        reason = %why,
-                        "MeshCorner rejected shader; falling back to Tier-B MeshExpand"
-                    );
-                }
-            }
-        }
-    }
-    Ok(LoweredMesh::Expanded(lower_expanded_mesh(req)?))
+/// Lowers a mesh shader container to Tier-B (`ExpandedCs`) compute-expansion artifacts,
+/// cached in an in-RAM `FastMap` (cleared by `clear_mesh_link_cache`) and `shader_cache`.
+pub(crate) fn lower_expanded_mesh(
+    req: &MeshLowerRequest<'_>,
+) -> Result<mesh_expand::ExpandedMeshArtifact, String> {
+    lower_expanded_mesh_with_cache(
+        req,
+        *crate::shader_cache::build_digest(),
+        compat().nan_scrub,
+        crate::shader_cache::disk_cache(),
+        translate_expanded_mesh_raw,
+    )
 }
 
-/// Builds a lowered Tier-A (`CornerVs`) or Tier-B (`ExpandedCs`) mesh pipeline through
-/// the registered [`MeshLowerFn`] adapter (falling back directly to `larp_shader::emit::legacy`).
-pub(crate) fn build_mesh_pipeline<T>(
+fn lower_mesh_with_fns(
     req: &MeshLowerRequest<'_>,
+    skip_corner: bool,
+    try_corner: impl FnOnce(&MeshLowerRequest<'_>) -> Option<CornerMeshArtifact>,
+    lower_expanded: impl FnOnce(&MeshLowerRequest<'_>) -> Result<mesh_expand::ExpandedMeshArtifact, String>,
+) -> Result<LoweredMesh, String> {
+    if !skip_corner
+        && let Some(corner) = try_corner(req)
+    {
+        return Ok(LoweredMesh::Corner(corner));
+    }
+    Ok(LoweredMesh::Expanded(lower_expanded(req)?))
+}
+
+/// Like [`lower_mesh_with_shader_crate`], optionally skipping the Tier-A `MeshCorner`
+/// attempt when `Shader::legacy_corner()` already ran and returned `None`.
+pub(crate) fn lower_mesh_with_shader_crate_opts(
+    req: &MeshLowerRequest<'_>,
+    skip_corner: bool,
+) -> Result<LoweredMesh, String> {
+    lower_mesh_with_fns(
+        req,
+        skip_corner,
+        |req| {
+            if !larp_shader::emit::legacy::is_corner_eligible_container(req.ms_container) {
+                return None;
+            }
+            match larp_shader::emit::legacy::translate_corner_mesh(req.ms_container) {
+                Ok(corner) => {
+                    let bindings = BindingParity {
+                        user_data_dwords: corner.vertex.user_data_dwords(),
+                        static_sampler_count: corner.vertex.static_samplers.len(),
+                        root_cbvs: corner.vertex.root_cbvs.clone(),
+                        root_srvs: corner.vertex.root_srvs.clone(),
+                        root_uavs: corner.vertex.root_uavs.clone(),
+                    };
+                    Some(CornerMeshArtifact {
+                        vs_dxil: corner.vertex.dxil,
+                        ps_dxil: req.ps_dxil.map(|b| b.to_vec()),
+                        vertices_per_group: corner.vertices_per_group,
+                        bindings,
+                    })
+                }
+                Err(why) => {
+                    let n = CORNER_REJECT_LOGS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 25 {
+                        let (tier_a, tier_b) = tier_counts();
+                        tracing::info!(
+                            n,
+                            hash = req.ms_hash,
+                            tier_a,
+                            tier_b,
+                            reason = %why,
+                            "MeshCorner rejected shader; falling back to Tier-B MeshExpand"
+                        );
+                    }
+                    None
+                }
+            }
+        },
+        lower_expanded_mesh,
+    )
+}
+
+/// Default lowering adapter backed directly by `larp_shader::emit::legacy`.
+#[allow(dead_code)]
+pub(crate) fn lower_mesh_with_shader_crate(req: &MeshLowerRequest<'_>) -> Result<LoweredMesh, String> {
+    lower_mesh_with_shader_crate_opts(req, false)
+}
+
+/// Like [`build_mesh_pipeline`], optionally skipping a redundant second
+/// `translate_corner_mesh` call when the caller already tried corner lowering.
+pub(crate) fn build_mesh_pipeline_opts<T>(
+    req: &MeshLowerRequest<'_>,
+    skip_corner: bool,
     build_corner: impl FnOnce(CornerMeshArtifact) -> Result<T, String>,
     build_expanded: impl FnOnce(mesh_expand::ExpandedMeshArtifact) -> Result<T, String>,
 ) -> Result<T, String> {
     let lowered = match mesh_lowering() {
         Some(lower) => lower(req)?,
-        None => lower_mesh_with_shader_crate(req)?,
+        None => lower_mesh_with_shader_crate_opts(req, skip_corner)?,
     };
     match lowered {
         LoweredMesh::Corner(artifact) => build_corner(artifact),
         LoweredMesh::Expanded(artifact) => build_expanded(artifact),
     }
+}
+
+/// Builds a lowered Tier-A (`CornerVs`) or Tier-B (`ExpandedCs`) mesh pipeline through
+/// the registered [`MeshLowerFn`] adapter (falling back directly to `larp_shader::emit::legacy`).
+#[allow(dead_code)]
+pub(crate) fn build_mesh_pipeline<T>(
+    req: &MeshLowerRequest<'_>,
+    build_corner: impl FnOnce(CornerMeshArtifact) -> Result<T, String>,
+    build_expanded: impl FnOnce(mesh_expand::ExpandedMeshArtifact) -> Result<T, String>,
+) -> Result<T, String> {
+    build_mesh_pipeline_opts(req, false, build_corner, build_expanded)
 }
 
 #[cfg(test)]
@@ -660,5 +789,136 @@ mod tests {
         };
         let err = build_mesh_pipeline(&req, |_| Ok(()), |_| Ok(())).unwrap_err();
         assert!(err.contains("not a DXBC container") || err.contains("not registered"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn expanded_mesh_ram_and_disk_cache_and_clear() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "larp-expanded-ram-cache-{}-{unique}",
+            std::process::id()
+        ));
+        let cache = larp_pipeline::Cache::open(&dir).unwrap();
+        let build = [0xC3u8; 32];
+        let container = format!("mesh-container-{unique}");
+        let ps = b"pixel-shader-dxil";
+        let req = MeshLowerRequest {
+            ms_hash: "0000000000000002",
+            ms_container: container.as_bytes(),
+            ps_hash: Some("0000000000000003"),
+            ps_dxil: Some(ps),
+            bary_mode: LegacyBaryMode::Fast,
+        };
+        let sample = mesh_expand::ExpandedMeshArtifact {
+            cs_dxil: vec![11, 22, 33],
+            vs_dxil: vec![44, 55, 66, 77],
+            ps_dxil: None,
+            cs_bindings: mesh_expand::ExpandedCsBindings::default(),
+            max_vertices: 64,
+            max_primitives: 32,
+            threads_per_group: 128,
+            record_bytes_per_group: 2048,
+        };
+
+        // Cold miss -> translates once, populates RAM + disk.
+        let mut translates = 0u32;
+        let a1 = lower_expanded_mesh_with_cache(
+            &req,
+            build,
+            false,
+            Some(&cache),
+            |_| {
+                translates += 1;
+                Ok(sample.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(translates, 1);
+        assert_eq!(a1.cs_dxil, sample.cs_dxil);
+        assert_eq!(a1.ps_dxil.as_deref(), Some(ps.as_slice()));
+        assert!(expanded_mesh_cache_len() >= 1);
+
+        // Warm RAM hit -> neither disk nor translator invoked.
+        let a2 = lower_expanded_mesh_with_cache(
+            &req,
+            build,
+            false,
+            None,
+            |_| panic!("RAM hit must skip translator"),
+        )
+        .unwrap();
+        assert_eq!(a2.vs_dxil, sample.vs_dxil);
+        assert_eq!(a2.ps_dxil.as_deref(), Some(ps.as_slice()));
+
+        // Clearing RAM cache releases entries, then disk cache serves the next lookup.
+        clear_expanded_mesh_cache();
+        assert_eq!(expanded_mesh_cache_len(), 0);
+        cache.wait_for_writes_for_test();
+        let a3 = lower_expanded_mesh_with_cache(
+            &req,
+            build,
+            false,
+            Some(&cache),
+            |_| panic!("warm disk cache must skip translator after RAM clear"),
+        )
+        .unwrap();
+        assert_eq!(a3.cs_dxil, sample.cs_dxil);
+        assert_eq!(a3.ps_dxil.as_deref(), Some(ps.as_slice()));
+        assert!(expanded_mesh_cache_len() >= 1);
+
+        clear_expanded_mesh_cache();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lower_mesh_skip_corner_avoids_second_corner_attempt() {
+        let req = MeshLowerRequest {
+            ms_hash: "0000000000000004",
+            ms_container: b"container",
+            ps_hash: None,
+            ps_dxil: None,
+            bary_mode: LegacyBaryMode::Fast,
+        };
+        let dummy = mesh_expand::ExpandedMeshArtifact {
+            cs_dxil: vec![1],
+            vs_dxil: vec![2],
+            ps_dxil: None,
+            cs_bindings: mesh_expand::ExpandedCsBindings::default(),
+            max_vertices: 3,
+            max_primitives: 1,
+            threads_per_group: 128,
+            record_bytes_per_group: 64,
+        };
+
+        let mut corner_calls = 0u32;
+        let out = lower_mesh_with_fns(
+            &req,
+            false,
+            |_| {
+                corner_calls += 1;
+                None
+            },
+            |_| Ok(dummy.clone()),
+        )
+        .unwrap();
+        assert_eq!(corner_calls, 1);
+        assert!(matches!(out, LoweredMesh::Expanded(_)));
+
+        let mut corner_calls_skipped = 0u32;
+        let out_skipped = lower_mesh_with_fns(
+            &req,
+            true,
+            |_| {
+                corner_calls_skipped += 1;
+                None
+            },
+            |_| Ok(dummy),
+        )
+        .unwrap();
+        assert_eq!(corner_calls_skipped, 0, "skip_corner=true must not retry corner lowering");
+        assert!(matches!(out_skipped, LoweredMesh::Expanded(_)));
     }
 }
