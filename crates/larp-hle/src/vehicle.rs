@@ -398,6 +398,27 @@ fn resolve_seat_with_persistence(
     }
 }
 
+/// The `eVehicleType` of what the player drives; `None` as a passenger or on foot.
+pub(crate) fn driven_type() -> Option<u32> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: pointer-checked 1.0.2.1 local player & vehicle entity state.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let veh = vehicle_ped_is_in(base, player, handle)?;
+        if !is_driver_of(base, veh, player) {
+            return None;
+        }
+        vehicle_model_type(veh)
+    }
+}
+
 /// Where the local player sits: none on foot, out of play, or when neither
 /// feature nor another reader ([`know_image`]) is on.
 pub fn seat() -> Seat {

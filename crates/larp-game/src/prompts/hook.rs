@@ -213,6 +213,8 @@ static MODE: AtomicU8 = AtomicU8::new(0);
 static AUTO_STYLE: AtomicU8 = AtomicU8::new(Style::KeyCaps as u8);
 /// Whether custom button icons are enabled (`F10 > Keyboard icons`); `false` falls back to Xbox icons.
 static ICONS: AtomicBool = AtomicBool::new(true);
+/// While `on`, left-stick icons show their mouse look for mouse-driven minigames (`jf-pc-native-controls`).
+static STICK_AS_MOUSE: AtomicBool = AtomicBool::new(false);
 /// Remaining render-thread `EntryChanges` sweeps needed after a style transition.
 static PENDING_SWEEPS: AtomicU8 = AtomicU8::new(0);
 /// Set once at least one live icon shape group has been captured from Scaleform.
@@ -279,6 +281,21 @@ pub fn active_style() -> Style {
         PromptMode::Auto => Style::from_u8(AUTO_STYLE.load(Ordering::Acquire)),
         PromptMode::Fixed(style) => style,
     }
+}
+
+/// Whether the icon movie currently displays PC keyboard key caps.
+pub fn showing_key_caps() -> bool {
+    active_style() == Style::KeyCaps
+}
+
+/// While `on`, in key caps, minigame left-stick prompts may display their mouse look.
+pub fn show_left_stick_as_mouse(on: bool) {
+    STICK_AS_MOUSE.store(on, Ordering::Relaxed);
+}
+
+/// Whether minigame left-stick prompts should currently display their mouse look.
+pub fn left_stick_as_mouse() -> bool {
+    STICK_AS_MOUSE.load(Ordering::Relaxed) && showing_key_caps()
 }
 
 /// Schedules a live Scaleform refresh when `before != after`.

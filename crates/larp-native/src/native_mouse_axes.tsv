@@ -1,0 +1,46 @@
+# Minigame actions that read the right stick, and how the mouse drives them.
+# Credit: larpcity/larp#2092 (nicolasferreiraxn, keymap_mouse_axes.tsv): the action list and
+# the position / delta split. Names are hashed with action_hash (joaat), as in the bindings file.
+# action<TAB>axis (X|Y)<TAB>mode (position|delta)
+#   position: the mouse is a held stick position (accumulates, stays where the mouse stops)
+#   delta:    the mouse is per-frame motion, and the camera does not turn meanwhile
+#   step:     each short movement is one full push of the stick (a menu's up / down / left / right)
+#   aim: position, pushed only while the attack button is held (a twin-stick shooter fires off center)
+#   scroll: the mouse wheel is the stick up / down; the camera does not turn meanwhile
+#   turn: a shop's camera screen; the mouse holds the stick where it leaves it (in a vehicle, the tuner: a push that stops
+#         with the mouse); the mouse buttons are the triggers (zoom), not back
+#   reel: position, only while the aim button is held; the camera does not turn meanwhile
+INPUT_LOCKPICK_RIGHT_LR	X	position
+INPUT_LOCKPICK_RIGHT_UD	Y	position
+INPUT_LOCKPICK_SINGLE_STICK_LR	X	position
+INPUT_LOCKPICK_SINGLE_STICK_UD	Y	position
+INPUT_SCRIPT_RIGHT_AXIS_X	X	delta
+INPUT_SCRIPT_RIGHT_AXIS_Y	Y	delta
+INPUT_MINIGAME_ROTATE_RIGHT_STICK_X	X	delta
+INPUT_MINIGAME_ROTATE_RIGHT_STICK_Y	Y	delta
+# The vehicle menu (radio, on demand, vehicle settings), seen active only while that menu is open.
+INPUT_HUD_QUICK_SELECT_STICK_RIGHT	X	step
+INPUT_HUD_QUICK_SELECT_STICK_LEFT	X	step
+INPUT_HUD_QUICK_SELECT_STICK_UP	Y	step
+INPUT_HUD_QUICK_SELECT_STICK_DOWN	Y	step
+# Fishing: with the aim button held, rolling the mouse winds the line in.
+INPUT_MINIGAME_FISHING_RIGHT_AXIS_X	X	reel
+INPUT_MINIGAME_FISHING_RIGHT_AXIS_Y	Y	reel
+INPUT_MINIGAME_FISHING_RIGHT_AXIS_DOWN_ONLY	Y	reel
+# A book's text, opened from its page (on in menus and the map, not in play): the wheel scrolls it.
+INPUT_GAME_MENU_RIGHT_AXIS_Y	Y	scroll
+# The barber's mirror: the right stick turns the head. Told by this left-stick action, on only in such a shop's menu.
+INPUT_SHOP_MENU_STICK_LEFT	X	turn
+# The console's top-down arcade shooter: the aim direction, aimed with the mouse, fired with the attack button.
+INPUT_MINIGAME_TOPDOWN_AIM_LR	X	aim
+INPUT_MINIGAME_TOPDOWN_AIM_UD	Y	aim
+# Pool (billiards): any of these active is the table's game; the mouse is the cue's while the aim
+# button is held (native_pool.rs): aim = ADJUST_AIM_LR (a rate, per-frame counts), the tip (F held)
+# and the stroke = the left stick the placement actions read, power = SET_POWER's RT.
+INPUT_MINIGAME_POOL_ADJUST_AIM_LR	X	pool
+INPUT_MINIGAME_POOL_SHOOT_UD	Y	pool
+INPUT_MINIGAME_POOL_REPOSITION_CUE_BALL_LR	X	pool
+INPUT_MINIGAME_POOL_REPOSITION_CUE_BALL_UD	Y	pool
+INPUT_MINIGAME_POOL_SET_POWER	X	pool
+INPUT_MINIGAME_POOL_SET_CUE_BALL_POSITION	X	pool
+INPUT_MINIGAME_POOL_RESET_SPIN	X	pool

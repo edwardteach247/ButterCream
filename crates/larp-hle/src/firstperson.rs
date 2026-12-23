@@ -247,6 +247,16 @@ pub unsafe fn install_fov(base: usize) {
     }
 }
 
+/// Requests a first-person/third-person toggle from native PC controls (`jf-pc-native-controls`).
+pub fn next_view() {
+    let next = !on();
+    set(next);
+    if !next && crate::native::enabled() {
+        crate::mouselook::keep_heading();
+    }
+    tracing::debug!(next, "firstperson: toggled view for native controls");
+}
+
 /// Sets the first-person view switch (`crate::settings`).
 pub fn set(on: bool) {
     NATIVE_SYNC.store(SYNC_NONE, Ordering::Release);

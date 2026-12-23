@@ -2886,6 +2886,8 @@ fn handle_relative_motion(dx: i32, dy: i32) {
             super::note_kb_mouse();
         }
     }
+    // Feed `larp-native` raw motion when active (for minigames, phone touch, steering, wheels).
+    crate::native::add_motion(dx, dy);
     // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
     if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
         crate::mousehook::add_motion(dx, dy);
@@ -3143,6 +3145,15 @@ pub fn handle_window_message(
     if super::pad_cursor::handle(hwnd, message, wparam, lparam) {
         return true;
     }
+    // Forward messages to the Berry Espresso `F2` native-controls panel when active.
+    if (crate::native::enabled() || crate::native::phone_only())
+        && crate::settings::panel::window_message(hwnd, message, wparam, lparam).is_some()
+    {
+        if CAPTURED.load(Ordering::Relaxed) && crate::settings::panel::is_open() {
+            set_capture(hwnd, false);
+        }
+        return true;
+    }
     if !REGISTERED.load(Ordering::Relaxed) {
         register_raw_mouse(hwnd);
     }
@@ -3346,6 +3357,7 @@ pub fn handle_window_message(
                 }
             }
             if CAPTURED.load(Ordering::Relaxed) && delta != 0 {
+                crate::native::add_wheel(i32::from(delta));
                 WHEEL_KEY_ACCUM.fetch_add(i32::from(delta), Ordering::Relaxed);
                 let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
                     -i32::from(delta)

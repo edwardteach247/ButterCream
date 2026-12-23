@@ -20,6 +20,10 @@ larp-opus.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true
+i18n-embed.workspace = true
+i18n-embed-fl.workspace = true
+fluent-syntax.workspace = true
+unic-langid.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
 windows-sys = { workspace = true, features = [

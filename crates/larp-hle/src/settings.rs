@@ -18,11 +18,16 @@
 //! boundary before it makes the renderer's resources again
 //! (`larp_game::settings::When::Reset`).
 
+pub mod binds;
 mod extra;
 mod file;
+pub mod gamesettings;
 mod handback;
+pub mod i18n;
+pub mod keychanges;
 mod look;
 mod menu;
+pub mod panel;
 pub mod pause;
 pub mod share;
 mod sync;
@@ -38,6 +43,54 @@ pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad, input,
     input_with_keys, is_open,
 };
+
+/// Atomic compare-and-swap INI writer used by `settings::{binds, keychanges}` (`jf-pc-native-controls`).
+pub(super) fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Atomic compare-and-swap INI writer used by `settings::{binds, keychanges}` (`jf-pc-native-controls`).
+pub(super) fn save_checked(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let new = path.with_extension(format!("ini.{}.{id}.new", std::process::id()));
+    let mut file = std::fs::File::create_new(&new)?;
+    let result = (|| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        let current = match std::fs::read(path) {
+            Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(prev) = previous
+            && current.as_deref() != Some(prev)
+        {
+            return Err(std::io::Error::other("bindings file changed while saving"));
+        }
+        for attempt in 0..8 {
+            match std::fs::rename(&new, path) {
+                Ok(()) => return Ok(()),
+                Err(_) if attempt < 7 => std::thread::sleep(std::time::Duration::from_millis(25)),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    result
+}
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).

@@ -97,6 +97,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("Mouse", &["+sensitivity", "+invert_y", "+wheel_invert", "+mouse_linear_look", "+vehicle_auto_center"]),
             ("Controller & Prompts", &["+prompts", "key_icons", "+ds_triggers", "ds_trigger_strength"]),
+            ("Native PC Controls (JF)", &["+native_input", "+phone_touch"]),
         ],
     ),
     (
@@ -315,6 +316,8 @@ fn start_label(key: &str) -> String {
         "legacy_skip_shadow_mesh" => "Skip shadow cascades",
         "legacy_skip_grass" => "Skip grass meshes",
         "legacy_nan_scrub" => "Pascal NaN scrub",
+        "native_input" => "Native PC Controls (F2)",
+        "phone_touch" => "Phone Touch Mouse",
         _ => key,
     }
     .to_owned()
@@ -333,6 +336,8 @@ fn start_about(key: &str) -> String {
         "panel_color" => "Selects the tinted dark-glass palette for the painted F9 performance bar. Takes effect immediately.",
         "panel_small_detail" => "Shows or hides the frame time and 1% low readout next to FPS on the compact F9 bar. Takes effect immediately.",
         "overlay_theme" => "Switches the color palette across the F10 settings menu, the F9 performance panel, and the shader compile banner live.",
+        "native_input" => "Opt-in jf-pc-native-controls integration: native RAGE per-action bindings, prompt rebinding, minigames (gym/pool/golf/meditation/lockpick/fishing), GTA V PC mouse steering, weapon hotkeys, phone touch, and F2 Berry Espresso key-rebind panel. Takes effect on restart; keeps DualSense/Switch/XInput pads live.",
+        "phone_touch" => "Standalone phone touchscreen emulation by mouse (tap, drag/inertia scroll, swipe, RMB back, MMB peek). Works with ButterCream's existing KBM or controllers without enabling full native KBM. Takes effect on restart.",
         "nr_enabled" => "Toggles DLSS 5 Neural Rendering live without tearing down the resident Vulkan network (same as pressing F6).",
         "nr_style" => "Selects the neural rendering style preset in dlssnr-amd.ini (Standard, Natural, Cinematic). Takes effect at the next start.",
         "nr_intensity" => "Adjusts neural rendering blend strength in dlssnr-amd.ini. Takes effect at the next start.",

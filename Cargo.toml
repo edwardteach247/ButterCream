@@ -20,6 +20,7 @@ larp-shader = { path = "crates/larp-shader" }
 larp-formats = { path = "crates/larp-formats" }
 larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
+larp-native = { path = "crates/larp-native" }
 larp-tracy = { path = "crates/larp-tracy" }
 larp-simd = { path = "crates/larp-simd" }
 larp-deflate = { path = "crates/larp-deflate" }
@@ -47,6 +48,11 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# Fluent, Mozilla's translation system, for the native-controls F2 menu (MIT / Apache-2.0).
+i18n-embed = { version = "0.16.0", features = ["fluent-system"] }
+i18n-embed-fl = "0.10.1"
+fluent-syntax = "0.12.0"
+unic-langid = "0.9.6"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

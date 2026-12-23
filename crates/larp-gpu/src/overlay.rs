@@ -110,9 +110,10 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Low = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Low];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -133,7 +134,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -205,6 +206,17 @@ pub fn show_painted(painter: Painter) {
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
+}
+
+/// Shows a painted RGBA picture in the low meter slot (used by `larp-native` gym / rev gauges).
+/// Drawn directly inside the swapchain frame across windowed, borderless, fullscreen, and HDR.
+pub fn show_painted_low(painter: Painter) {
+    put_content(Place::Low, Content::Painted(painter));
+}
+
+/// Clears the low meter slot.
+pub fn hide_low() {
+    take_away(Place::Low);
 }
 
 /// Shows `panel` in the top left corner from the next present on, in place
@@ -2382,6 +2394,7 @@ mod copy {
                 (x, y)
             }
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Low => ((width - f.Width) / 2, height.saturating_sub(f.Height + inset)),
         };
         Some(PreparedPlace::Opaque {
             slot: Arc::clone(slot),
@@ -2565,7 +2578,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Low => {
                     let mut sc = corner_scale(height);
                     let mut look = Look::corner(sc);
                     let (w, h) = size(panel, &look);

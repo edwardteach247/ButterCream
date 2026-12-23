@@ -1,0 +1,6 @@
+# Where the `fl!` macro finds the menu's text at build time (`src/settings/i18n.rs` has it at run time).
+fallback_language = "en"
+
+[fluent]
+assets_dir = "i18n"
+domain = "menu"

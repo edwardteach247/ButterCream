@@ -310,6 +310,9 @@ pub fn run(
             // Always register MnK controls.ini bindings when MnK is enabled so
             // disconnecting a controller mid-game displays the player's real keybinds.
             if larp_hle::modules::gameinput::mouse::mnk_enabled() {
+                if larp_hle::native::requested() {
+                    larp_game::prompts::add_icons_for_every_key();
+                }
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
@@ -592,6 +595,8 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Syncable `jfmmm/jf-pc-native-controls` integration (opt-in `LARP_NATIVE_INPUT=1` or `LARP_PHONE_TOUCH=1`).
+    larp_native::install(&hash, image.base());
     // Shared script-event dispatcher, native pause-menu `<Settings> PC` entry (#2530),
     // and opt-in pause-menu Exit Game clean shutdown (`exit_game = on` or `LARP_EXIT_GAME=1`).
     if build.is_some() {

@@ -11,6 +11,7 @@
 //! and the title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, PoisonError, RwLock};
 
 use larp_core::pad::{
@@ -22,11 +23,16 @@ use larp_formats::gfx::{
 };
 
 #[cfg(windows)]
+mod added;
 mod font;
 #[cfg(windows)]
 pub mod hook;
+mod mouse;
 mod nintendo;
 mod playstation;
+
+/// Vector mouse button / wheel icons (`jfmmm/jf-pc-native-controls`, `ch3bastian`/`eitchtee` #2).
+pub use mouse::{RED as MOUSE_RED, picture as mouse_picture};
 
 /// Number of distinct button prompt styles.
 pub const STYLE_COUNT: usize = 4;
@@ -290,7 +296,7 @@ const FACE_BUTTONS: [PadControl; 4] = [PadControl::A, PadControl::B, PadControl:
 
 /// One icon cell: 64 pixels of 20 twips, the size of the title's own icon
 /// pictures (Series 1.0.2.1).
-const CELL_TWIPS: i32 = 1280;
+pub const CELL_TWIPS: i32 = 1280;
 /// The cap's distance from the cell's edge and its corner radius.
 const CAP_MARGIN_TWIPS: i32 = 50;
 const CAP_RADIUS_TWIPS: i32 = 220;
@@ -317,11 +323,89 @@ pub(crate) struct Glyph {
     pub(crate) advance_ems: f64,
 }
 
+/// Virtual key code used by `jf-pc-native-controls` for moving the mouse.
+pub const MOUSE_CAP: u8 = 0x0E;
+
+/// Whether the icon movie gets an added sprite for every key (`0x100 + vk`) for native per-action rebinding.
+static EVERY_KEY: AtomicBool = AtomicBool::new(false);
+/// Whether the last built movie actually got the added per-key sprites.
+static ADDED: AtomicBool = AtomicBool::new(false);
+/// Separate "down" key shown in multi-D-pad icons when native input splits minimap from lists.
+static PAIRED_DOWN: OnceLock<u8> = OnceLock::new();
+/// Number base for added per-key sprites (`0x100 + virtual_key`), above all title icon numbers.
+const ADDED_FROM: u32 = 0x100;
+
+/// Requests that the key-cap movie include an icon sprite for every labelled virtual key.
+pub fn add_icons_for_every_key() {
+    EVERY_KEY.store(true, Ordering::Relaxed);
+}
+
+/// Sets the key shown for "down" inside multi-D-pad icons (lists / choices) before hook installation.
+pub fn use_paired_down(key: u8) {
+    let _ = PAIRED_DOWN.set(key);
+}
+
+/// Returns the added sprite number for `virtual_key` (or an existing single-control icon).
+pub fn icon_for_key(virtual_key: u8) -> Option<u32> {
+    match key_label(virtual_key) {
+        Some(_) if ADDED.load(Ordering::Relaxed) => Some(ADDED_FROM + u32::from(virtual_key)),
+        _ => icon_showing(virtual_key),
+    }
+}
+
+/// Returns an existing single-control icon whose cap currently displays `virtual_key`.
+pub fn icon_showing(virtual_key: u8) -> Option<u32> {
+    let wanted = key_label(virtual_key)?;
+    let bound = BOUND_KEYS.read().unwrap_or_else(PoisonError::into_inner).base.clone();
+    ICONS
+        .iter()
+        .filter(|(_, controls)| controls.len() == 1)
+        .find(|(_, controls)| labels_for(bound.as_deref(), controls).is_some_and(|l| l == [wanted]))
+        .map(|&(number, _)| number)
+}
+
+/// Returns the added icon number when a single-control icon's binding moved away from the baked movie.
+pub fn moved_icon(number: u32, now: &[(PadControl, Vec<u8>)]) -> Option<u32> {
+    if !ADDED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let &[control] = controls(number)? else { return None };
+    let first = |keys: &[(PadControl, Vec<u8>)]| {
+        keys.iter()
+            .filter(|(bound_to, _)| *bound_to == control)
+            .flat_map(|(_, keys)| keys)
+            .copied()
+            .find(|&key| key_label(key).is_some())
+    };
+    let drawn = BOUND_KEYS.read().unwrap_or_else(PoisonError::into_inner).base.clone()?;
+    let key = first(now)?;
+    (first(&drawn) != Some(key)).then_some(ADDED_FROM + u32::from(key))
+}
+
+fn paired(
+    keys: &[(PadControl, Vec<u8>)],
+    controls: &[PadControl],
+    down: Option<u8>,
+) -> Option<Vec<(PadControl, Vec<u8>)>> {
+    let down = down.filter(|_| controls.len() > 1 && controls.contains(&PadControl::Down))?;
+    let mut keys: Vec<_> = keys.iter().filter(|k| k.0 != PadControl::Down).cloned().collect();
+    keys.push((PadControl::Down, vec![down]));
+    Some(keys)
+}
+
 /// What a key cap shows for a virtual key; `None` for a key without one.
 /// Mouse buttons (virtual keys 1, 2, 4, 5 and 6) and the modifiers are there
 /// for the mouse and keyboard bindings ([`use_bound_keys`]); the stand-in
 /// pad binds none of them.
 fn key_label(virtual_key: u8) -> Option<&'static str> {
+    if EVERY_KEY.load(Ordering::Relaxed) {
+        match virtual_key {
+            0x0A => return Some("Wh\u{2191}"),
+            0x0B => return Some("Wh\u{2193}"),
+            MOUSE_CAP => return Some("Mouse"),
+            _ => {}
+        }
+    }
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const DIGITS: &str = "0123456789";
     Some(match virtual_key {
@@ -577,10 +661,53 @@ fn labels_for_pc(
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
 /// the first of its keys that has a label; without, the stand-in pad's key.
+fn find_shape_tag_locations(movie: &[u8]) -> HashMap<u16, gfx::ShapeTagLocation> {
+    let mut map = HashMap::new();
+    let Some(&fb) = movie.get(8) else { return map };
+    let field_bits = usize::from(fb >> 3);
+    let mut at = 8 + (5 + 4 * field_bits).div_ceil(8) + 4;
+    while at + 2 <= movie.len() {
+        let head = u16::from_le_bytes([movie[at], movie[at + 1]]);
+        let code = head >> 6;
+        let (data, len) = match head & 0x3F {
+            0x3F => {
+                if at + 6 > movie.len() {
+                    break;
+                }
+                let l = u32::from_le_bytes([movie[at + 2], movie[at + 3], movie[at + 4], movie[at + 5]]) as usize;
+                (at + 6, l)
+            }
+            s => (at + 2, usize::from(s)),
+        };
+        if data.saturating_add(len) > movie.len() {
+            break;
+        }
+        if code == 32 && len >= 2 {
+            let id = u16::from_le_bytes([movie[data], movie[data + 1]]);
+            map.insert(
+                id,
+                gfx::ShapeTagLocation {
+                    id,
+                    tag_offset: at as i32,
+                    tag_length: (data + len - at) as i32,
+                    tag_data_offset: data as i32,
+                },
+            );
+        }
+        if code == 0 {
+            break;
+        }
+        at = data + len;
+    }
+    map
+}
+
 fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
 ) -> Option<Vec<&'static str>> {
+    let pair = bound.and_then(|b| paired(b, controls, PAIRED_DOWN.get().copied()));
+    let bound = pair.as_deref().or(bound);
     controls
         .iter()
         .map(|&control| match bound {
@@ -823,6 +950,31 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws key caps")
 )]
+fn drawing(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<([Vec<Contour>; 2], [u8; 4])> {
+    if let [key] = keys {
+        let alias = match *key {
+            "MWU" => "Wh\u{2191}",
+            "MWD" => "Wh\u{2193}",
+            other => other,
+        };
+        if let Some(picture) = mouse::picture(alias) {
+            return Some((picture, mouse::RED));
+        }
+    }
+    Some(([vec![cap()], label(keys, glyphs)?], BLACK))
+}
+
+fn add_key_icons(movie: &[u8], glyphs: &HashMap<char, Glyph>) -> Result<Vec<u8>, &'static str> {
+    let icons: Vec<added::NewIcon> = (1..=0xFEu8)
+        .filter_map(|key| {
+            let number = ADDED_FROM + u32::from(key);
+            let ([cap, label], colour) = drawing(&[key_label(key)?], glyphs)?;
+            Some(added::NewIcon { number, cap, label, colour })
+        })
+        .collect();
+    added::add_icons(movie, &icons).map(|(movie, _)| movie)
+}
+
 fn key_caps_bodies_for(
     icons: &[(u32, Vec<u16>)],
     bound: Option<&[(PadControl, Vec<u8>)]>,
@@ -843,6 +995,15 @@ fn key_caps_bodies_for(
             glyphs.insert(character, found);
         }
     }
+    if EVERY_KEY.load(Ordering::Relaxed) {
+        for character in (1..=0xFEu8).filter_map(key_label).flat_map(str::chars) {
+            if asked.insert(character)
+                && let Some(found) = glyph(character)
+            {
+                glyphs.insert(character, found);
+            }
+        }
+    }
     let mut bodies: Vec<ShapeBody> = Vec::new();
     for (number, shapes) in icons {
         // The back shape becomes the cap, the next one the label, and any
@@ -853,13 +1014,15 @@ fn key_caps_bodies_for(
         let Some(keys) = controls(*number).and_then(|c| labels_for_pc(bound, c)) else {
             continue;
         };
-        let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
-        else {
+        let Some(([cap_contours, label_contours], colour)) = drawing(&keys, &glyphs) else {
+            continue;
+        };
+        let Some(label) = gfx::shape(*front, colour, &label_contours) else {
             continue;
         };
         // Fill style 0, as the title's own shapes have it: with the cap's
         // colour as style 1, the first screen stayed black in one run.
-        bodies.push(gfx::shape(*back, WHITE, &[cap()]).ok_or(Refusal::Unreadable)?);
+        bodies.push(gfx::shape(*back, WHITE, &cap_contours).ok_or(Refusal::Unreadable)?);
         bodies.push(label);
         for &shape in rest {
             bodies.push(gfx::shape(shape, BLACK, &[]).ok_or(Refusal::Unreadable)?);
@@ -1034,11 +1197,42 @@ pub(crate) fn build_multi_style_for_context(
         }
     }
 
-    let (bytes, locations) = movie
+    let (mut bytes, locations) = movie
         .replace_and_append_shapes(&replacements, &extras)
         .ok_or(Refusal::Unreadable)?;
-    let mut tags = Vec::with_capacity(locations.len());
-    for loc in locations {
+    let mut final_locations = locations;
+    if EVERY_KEY.load(Ordering::Relaxed) {
+        let mut asked = HashSet::new();
+        let mut glyphs: HashMap<char, Glyph> = HashMap::new();
+        for character in (1..=0xFEu8).filter_map(key_label).flat_map(str::chars) {
+            if asked.insert(character)
+                && let Some(found) = glyph(character)
+            {
+                glyphs.insert(character, found);
+            }
+        }
+        match add_key_icons(&bytes, &glyphs) {
+            Ok(with_keys) => {
+                let by_id = find_shape_tag_locations(&with_keys);
+                let refreshed: Option<Vec<_>> = final_locations
+                    .iter()
+                    .map(|loc| by_id.get(&loc.id).copied())
+                    .collect();
+                if let Some(refreshed) = refreshed {
+                    final_locations = refreshed;
+                }
+                bytes = with_keys;
+                ADDED.store(true, Ordering::Relaxed);
+                tracing::info!(bytes = bytes.len(), "prompts: an icon of its own added for every key");
+            }
+            Err(why) => {
+                ADDED.store(false, Ordering::Relaxed);
+                tracing::info!(why, "prompts: no icons added for single keys");
+            }
+        }
+    }
+    let mut tags = Vec::with_capacity(final_locations.len());
+    for loc in final_locations {
         let &(group_idx, is_live, styles_mask) =
             emitted_roles.get(&loc.id).ok_or(Refusal::Unreadable)?;
         tags.push(LiveTagSpec {
@@ -1773,16 +1967,23 @@ mod tests {
             assert!(labels_for_pc(Some(&bound), ctrls).is_some(), "icon {icon} missing PC label");
         }
 
-        // Render movie: all 38/38 sprites must be redrawn (white cap + black label).
+        // Render movie: all 38/38 sprites must be redrawn (white cap/mouse body + black text or red mouse highlight).
+        const RED_FILL: [u8; 8] = [1, 0, 0xE0, 0x24, 0x2B, 0xFF, 0, 0x10];
         let original = icon_movie(&known_icons());
         let redrawn = key_caps_with_bound(&original, Some(&bound), &square).unwrap();
         let bodies = shape_bodies(&redrawn);
         assert_eq!(bodies.len(), 3 * 38);
         for (id, body) in bodies {
+            let sprite = id / 100;
+            let is_mouse_icon = matches!(sprite, 21..=25 | 35 | 37);
             match id % 100 {
-                0 => assert_eq!(fill(body), WHITE_FILL, "sprite {} cap", id / 100),
-                1 => assert_eq!(fill(body), BLACK_FILL, "sprite {} label", id / 100),
-                _ => assert_ne!(body, picture(id), "sprite {} tail cleared", id / 100),
+                0 => assert_eq!(fill(body), WHITE_FILL, "sprite {sprite} cap"),
+                1 => assert_eq!(
+                    fill(body),
+                    if is_mouse_icon { RED_FILL } else { BLACK_FILL },
+                    "sprite {sprite} label"
+                ),
+                _ => assert_ne!(body, picture(id), "sprite {sprite} tail cleared"),
             }
         }
 

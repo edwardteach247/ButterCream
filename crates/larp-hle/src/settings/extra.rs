@@ -217,6 +217,18 @@ pub(super) const STARTS: &[Start] = &[
         values: OFF_ON,
         first: Some("LARP_NAN_SCRUB"),
     },
+    Start {
+        key: "native_input",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_NATIVE_INPUT"),
+    },
+    Start {
+        key: "phone_touch",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_PHONE_TOUCH"),
+    },
 ];
 
 pub(super) fn start(key: &str) -> Option<usize> {

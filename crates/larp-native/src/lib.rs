@@ -1,0 +1,151 @@
+//! In-process integration of `jfmmm/jf-pc-native-controls` (`v1.3.3` @ `d0c7879`, GPL-3.0-or-later).
+//!
+//! All 24 upstream gameplay/input modules sit in this crate with their original filenames so
+//! future BuildWatch syncs are a single `git diff` against `UPSTREAM_SYNC.md`.
+//!
+//! Modes:
+//! - `LARP_NATIVE_INPUT=1`: full native RAGE KBM action bindings, prompt rebinding,
+//!   minigames (gym, pool, mini golf, meditation, Wyatt rev, lockpick, fishing, shop cams),
+//!   GTA V PC mouse steering, weapon/item hotkeys, phone touchscreen, and Berry Espresso `F2` UI.
+//! - `LARP_PHONE_TOUCH=1`: standalone phone touchscreen only (keeps ButterCream's existing
+//!   KBM/pad input untouched; `F2` shows only phone touch dot settings).
+//! - Both off (default): zero hooks installed, zero runtime overhead.
+
+#![cfg(windows)]
+
+mod analog_sdk;
+mod chords;
+mod item_use;
+mod middle_finger;
+mod migrate;
+mod native_dial;
+mod native_gym;
+mod native_input;
+mod native_live;
+mod native_meditation;
+mod native_pool;
+mod native_rev;
+mod native_steer;
+mod nitrous;
+mod phone_overlay;
+mod photo;
+mod presets;
+mod prompt_rebind;
+mod vehicle_menu;
+mod wardrobe;
+mod wheel_keys;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+static OVERLAY_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Installs `larp-native` hooks for the mapped build `blake3_hex` at `base`.
+///
+/// Safe to call unconditionally from `apps/larp/src/run.rs` before the title runs:
+/// returns immediately when neither `LARP_NATIVE_INPUT=1` nor `LARP_PHONE_TOUCH=1` is active.
+pub fn install(blake3_hex: &str, base: usize) {
+    let want_native = larp_hle::native::requested();
+    let want_phone = larp_hle::native::phone_touch_requested();
+    if !want_native && !want_phone {
+        return;
+    }
+    if !blake3_hex.eq_ignore_ascii_case(larp_hle::mouselook::BUILD) {
+        tracing::warn!(blake3 = blake3_hex, "larp-native: build hash mismatch; leaving stock controls active");
+        return;
+    }
+
+    larp_hle::native_prefs::reload_live();
+    larp_hle::settings::i18n::refresh();
+    larp_hle::mouselook::install_phone(base);
+
+    if want_native {
+        let dir = larp_hle::native::config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        larp_game::prompts::add_icons_for_every_key();
+        // Keep upstream hooks in the exact init order (`apps/native-mod/src/image.rs`).
+        native_input::install(blake3_hex, base);
+        prompt_rebind::install(base);
+        item_use::install(base);
+        photo::install(base);
+        tracing::info!(
+            installed = larp_hle::native::enabled(),
+            dir = %dir.display(),
+            "larp-native: native PC controls initialized (F2 opens Berry Espresso binding panel)"
+        );
+    } else {
+        tracing::info!("larp-native: standalone phone touchscreen mode initialized (F2 opens phone settings)");
+    }
+
+    start_panel_pump();
+}
+
+/// Forwards a window message to the `F2` Berry Espresso binding panel.
+/// Returns `Some(result)` when the panel consumed the message.
+pub fn window_message(
+    hwnd: *mut std::ffi::c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> Option<isize> {
+    if !larp_hle::native::enabled() && !larp_hle::native::phone_only() {
+        return None;
+    }
+    larp_hle::settings::panel::window_message(hwnd, message, wparam, lparam)
+}
+
+/// Renders the `F2` Berry Espresso binding panel directly into ButterCream's GPU overlay slot
+/// (`Place::Middle`) whenever open and `F10` is closed. Runs off the hot render threads.
+fn start_panel_pump() {
+    if OVERLAY_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("larp-native: panel".into())
+        .spawn(|| {
+            let last_drawn = AtomicU64::new(0);
+            let mut was_showing = false;
+            loop {
+                std::thread::sleep(Duration::from_millis(16));
+                let open = larp_hle::settings::panel::is_open() && !larp_hle::settings::is_open();
+                if open {
+                    let drawn = last_drawn.load(Ordering::Relaxed);
+                    // Only repaint when the panel marks itself dirty.
+                    if let Some(shown) = larp_hle::settings::panel::shown(drawn, 1920, 1080) {
+                        last_drawn.store(shown.number, Ordering::Release);
+                        let Some(pic) = shown.picture else {
+                            continue;
+                        };
+                        let (w, h) = (pic.width, pic.height);
+                        // Convert premultiplied BGRA -> straight RGBA for `larp_gpu::overlay`.
+                        let rgba: Vec<[u8; 4]> = pic
+                            .pixels
+                            .into_iter()
+                            .map(|[b, g, r, a]| {
+                                if a == 0 {
+                                    [0, 0, 0, 0]
+                                } else {
+                                    let unpre = |c: u8| ((u16::from(c) * 255) / u16::from(a)).min(255) as u8;
+                                    [unpre(r), unpre(g), unpre(b), a]
+                                }
+                            })
+                            .collect();
+                        larp_gpu::overlay::show_painted(Arc::new(move |ow, oh| {
+                            if w == 0 || h == 0 || w > ow || h > oh {
+                                return None;
+                            }
+                            Some((w, h, rgba.clone()))
+                        }));
+                    }
+                    was_showing = true;
+                } else if was_showing {
+                    if !larp_hle::settings::is_open() {
+                        larp_gpu::overlay::hide();
+                    }
+                    last_drawn.store(0, Ordering::Release);
+                    was_showing = false;
+                }
+            }
+        });
+}

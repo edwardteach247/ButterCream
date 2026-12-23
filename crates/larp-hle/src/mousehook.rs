@@ -349,6 +349,11 @@ fn look_live_at(now: u64) -> bool {
     last != 0 && motion_fresh(gap_us, motion_age_us)
 }
 
+/// Whether the direct `look_pull` mouse hook is installed.
+pub fn installed() -> bool {
+    BASE.load(Ordering::Acquire) != 0
+}
+
 /// Whether the mouse turns the camera directly now: the hook is in, the
 /// title asked for the camera lately (or fresh motion bridged a short hitch),
 /// and no weapon / radio wheel is open. Otherwise the mouse goes to the right stick.
@@ -423,13 +428,26 @@ fn look_returned(block: u64) {
         return;
     }
     let (dx, dy) = take_motion(block as usize);
+    let pending_turn = if crate::native::enabled() || crate::mouselook::phone_installed() {
+        crate::mouselook::due_turn()
+    } else {
+        None
+    };
     notify_turn(dx != 0 || dy != 0);
-    if dx == 0 && dy == 0 {
+    if dx == 0 && dy == 0 && pending_turn.is_none() {
         return;
+    }
+    if dx != 0 || dy != 0 {
+        crate::mouselook::note_moved(dx, dy);
     }
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = *CAMERA_SENS * mouse::look_sensitivity();
+        let base_sens = *CAMERA_SENS * mouse::look_sensitivity();
+        let sens = if crate::native::enabled() {
+            crate::mouselook::scope_sensitivity(base_sens)
+        } else {
+            base_sens
+        };
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
@@ -445,8 +463,9 @@ fn look_returned(block: u64) {
             let (sx, sy) = fov_zoom_scale(raw_sx, raw_sy);
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let (turn_h, turn_p) = pending_turn.unwrap_or((0.0, 0.0));
+            let dh = -(dx as f32) * sens * sx + turn_h;
+            let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy + turn_p;
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();

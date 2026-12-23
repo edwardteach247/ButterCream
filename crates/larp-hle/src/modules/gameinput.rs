@@ -2212,6 +2212,17 @@ impl Hub {
             pad.buttons &= TITLE_BUTTONS;
         }
         let blocked = menu_taken || larp_gpu::pipeline::holding_input();
+        if crate::native::enabled() {
+            // Native PC controls own KBM bindings; keep all physical controllers
+            // (DualSense/DS4/Switch Pro/XInput, BT haptics, padcfg, triggers) live.
+            crate::native::set_blocked(blocked);
+            crate::native::set_pad_buttons(
+                pads.iter().flatten().map(|p| (p.buttons, p.left_trigger, p.right_trigger)),
+            );
+            crate::native::set_pad_sticks(
+                pads.iter().flatten().map(|p| [p.left_x, p.left_y, p.right_x, p.right_y]),
+            );
+        }
         let events = self.state().poll(self, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
@@ -2309,18 +2320,19 @@ impl State {
                 viper_chord::on_start_select(now_inst);
             }
         }
+        let native_active = crate::native::enabled();
         let mnk_disabled = mouse::live_disabled_by_user();
         let truekeys = mouse::truekeys_active();
         if mnk_disabled {
             // F10 M&K disabled (#86): release latched virtual pad/tap state immediately;
-            // keep keyboard keys unstripped when TrueKeys owns native PC input (#117).
-            if !truekeys {
+            // keep keyboard keys unstripped when TrueKeys or larp-native owns native PC input (#117).
+            if !truekeys && !native_active {
                 keys.clear();
             }
             self.taps = Default::default();
             mouse::clear_latched_input();
         }
-        let mapped = !blocked && !mnk_disabled && maps_keys();
+        let mapped = !blocked && !mnk_disabled && !native_active && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
             // must not all become one turn of the camera on hand-off.
