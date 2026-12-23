@@ -188,20 +188,20 @@ pub fn nan_scrub() -> bool {
     (mask() & BIT_NAN_SCRUB) != 0
 }
 
-/// Replaces NaN and ±Inf with `replacement_bits` using pure ordered IEEE-754 bounds
-/// (`-FLT_MAX <= f <= +FLT_MAX`) — zero exotic intrinsics and safe under fast-math.
+/// Replaces NaN and ±Inf with `replacement_bits` using pure bitwise IEEE-754 exponent
+/// masking (`(bitcast i32 f & 0x7F80_0000) != 0x7F80_0000`) — never SM6 `isfinite()` and
+/// zero `fcmp` ops (immune to `nnan`/`ninf` fast-math, FTZ, and `strict_fp_insts`).
 pub(crate) fn scrub_non_finite_f32(
     s: &mut Shader,
     block: usize,
     f: super::bitcode::V,
     replacement_bits: u32,
 ) -> super::bitcode::V {
-    use super::bitcode::{Bin, pred};
-    let lo = s.m.f32((-f32::MAX).to_bits());
-    let hi = s.m.f32(f32::MAX.to_bits());
-    let ge_lo = s.m.cmp(block, pred::OGE, f, lo);
-    let le_hi = s.m.cmp(block, pred::OLE, f, hi);
-    let finite = s.m.bin(block, Bin::And, ge_lo, le_hi);
+    use super::bitcode::{Bin, Cast, pred};
+    let bits = s.m.cast(block, Cast::Bitcast, f, s.t.i32);
+    let exp_mask = s.m.i32(0x7F80_0000);
+    let exp = s.m.bin(block, Bin::And, bits, exp_mask);
+    let finite = s.m.cmp(block, pred::NE, exp, exp_mask);
     let rep = s.m.f32(replacement_bits);
     s.m.select(block, finite, f, rep)
 }
@@ -520,6 +520,28 @@ mod tests {
             );
         }
         s.m.terminate(b, Term::Ret);
+        // Confirm bitwise IEEE-754 mask (Cast(Bitcast) + Bin(And, 0x7F80_0000) + Cmp(33/NE)),
+        // zero fcmp (pred 0..=15) and zero SM6 isfinite.
+        let ir = s.m.print_ir();
+        assert!(ir.contains("Cast(Bitcast,"), "expected Cast(Bitcast) in IR:\n{ir}");
+        assert!(
+            ir.contains("Int(2139095040)"),
+            "expected 0x7F80_0000 exponent mask constant in IR:\n{ir}"
+        );
+        assert!(ir.contains("Bin(And,"), "expected Bin(And) in IR:\n{ir}");
+        assert!(
+            ir.contains(&format!("Cmp({},", super::super::bitcode::pred::NE)),
+            "expected integer icmp ne (pred::NE=33) in IR:\n{ir}"
+        );
+        assert!(
+            !ir.contains("fcmp")
+                && !(1..=15u8).any(|p| ir.contains(&format!("Cmp({p},"))),
+            "scrub_non_finite_f32 must never emit fcmp:\n{ir}"
+        );
+        assert!(
+            !ir.to_ascii_lowercase().contains("isfinite"),
+            "scrub_non_finite_f32 must never emit SM6 isfinite:\n{ir}"
+        );
         let mut dxil = s.finish();
         if let Some(p) = super::super::validator::Validator::default_path() {
             let mut v = super::super::validator::Validator::load(Some(&p)).unwrap();

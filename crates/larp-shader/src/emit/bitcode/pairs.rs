@@ -195,13 +195,20 @@ impl Module {
     /// dword, the group meets, each wave's first lane adds 64 and the wave takes what it
     /// found. In the entry block, which every thread runs.
     pub fn pair_lanes(&mut self, counter: Option<(V, u32, u32)>) -> Result<(), Why> {
-        // Multi-wave paired groups (`counter.is_some()`) share group memory across host waves
-        // that cannot synchronize at a barrier; a single console wave (`counter.is_none()`) is
-        // one host wave and carries its group memory & barriers (`02-larpcity` `c35dbc4c` #6131).
+        // Multi-wave paired groups (`counter.is_some()`) and single-wave groups alike can
+        // carry `addrspace(3)` TGSM (`GROUP_SHARED`) and uniform group barriers: in DXIL,
+        // `dx.op.barrier(80, 1|8)` synchronizes all physical threads (all host waves) in the
+        // threadgroup and orders TGSM across the whole group. Non-shared or private
+        // uninitialized globals (e.g. stack/per-invocation memory) stay strictly rejected.
         let own = counter.map(|c| c.0);
         let one_wave = counter.is_none();
         if !one_wave
-            && (0..self.globals.len()).any(|g| self.globals[g].init.is_none() && own != Some(V::Global(g as u32)))
+            && (0..self.globals.len()).any(|g| {
+                let glob = &self.globals[g];
+                glob.init.is_none()
+                    && own != Some(V::Global(g as u32))
+                    && (glob.space != GROUP_SHARED || glob.private)
+            })
         {
             return Err(MEMORY);
         }
@@ -326,7 +333,6 @@ impl Module {
                     return Err(NOT_KNOWN);
                 }
                 match code {
-                    BARRIER if !one_wave => return Err(MEMORY),
                     BARRIER if head[b].is_some() => {
                         let Op::Call(_, args) = &inst.op else { unreachable!() };
                         let waits = args
@@ -1228,17 +1234,69 @@ mod one_wave_lds_tests {
     }
 
     #[test]
-    fn one_wave_group_allows_lds_and_barrier_while_multi_wave_refuses() {
+    fn multi_wave_group_allows_tgsm_and_uniform_barrier_while_rejecting_unsafe_cases() {
         let mut s = one_wave_lds_shader(64, true);
         s.pair_lanes(1 | 8).expect("64-thread single wave should pair with LDS + barrier");
         assert_eq!(s.threads, Some([32, 1, 1]));
         assert_eq!(s.wave_size, Some(32));
 
         let mut multi = one_wave_lds_shader(128, false);
-        assert_eq!(multi.pair_lanes(1 | 8), Err(MEMORY));
+        multi.pair_lanes(1 | 8).expect("128-thread paired group should allow TGSM without barrier");
+        assert_eq!(multi.threads, Some([64, 1, 1]));
+        assert_eq!(multi.wave_size, Some(32));
 
         let mut multi_bar = one_wave_lds_shader(128, true);
-        assert_eq!(multi_bar.pair_lanes(1 | 8), Err(MEMORY));
+        multi_bar.pair_lanes(1 | 8).expect("128-thread paired group should allow TGSM + uniform barrier");
+        assert_eq!(multi_bar.threads, Some([64, 1, 1]));
+        assert_eq!(multi_bar.wave_size, Some(32));
+        // Validate the emitted multi-wave DXIL container when dxil.dll is available.
+        if let Some(p) = crate::emit::validator::Validator::default_path() {
+            let mut dxil = multi_bar.finish();
+            let mut v = crate::emit::validator::Validator::load(Some(&p)).unwrap();
+            v.validate(&mut dxil).expect("validate multi-wave TGSM + barrier CS DXIL");
+        }
+
+        // Per-lane waiting barrier must still be rejected on multi-wave groups.
+        let mut div_bar = Shader::new(false);
+        div_bar.threads = Some([128, 1, 1]);
+        div_bar.wave_size = Some(64);
+        div_bar.lds_dwords = 64;
+        let (b, i32t, void) = (div_bar.entry, div_bar.t.i32, div_bar.t.void);
+        let lane = div_bar.op(b, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let k16 = div_bar.m.i32(16);
+        let cond = div_bar.m.cmp(b, pred::IULT, lane, k16);
+        let then_b = div_bar.m.new_block();
+        let join_b = div_bar.m.new_block();
+        div_bar.m.terminate(b, Term::CondBr(cond, then_b, join_b));
+        let lds = div_bar.lds();
+        let ptr = div_bar.m.element(then_b, lds, lane);
+        div_bar.m.store(then_b, ptr, lane);
+        let mode = div_bar.m.i32(1 | 8);
+        div_bar.op(then_b, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        div_bar.m.terminate(then_b, Term::Br(join_b));
+        div_bar.m.terminate(join_b, Term::Ret);
+        assert_eq!(div_bar.pair_lanes(1 | 8), Err(BARRIER_IN_REGION));
+
+        // Non-TGSM uninitialized global (addrspace 0) must still be rejected.
+        let mut non_tgsm = Shader::new(false);
+        non_tgsm.threads = Some([128, 1, 1]);
+        non_tgsm.wave_size = Some(64);
+        let arr = non_tgsm.m.array(4, non_tgsm.t.i32);
+        let _bad = non_tgsm.m.global("scratch", arr, 0);
+        non_tgsm.m.terminate(non_tgsm.entry, Term::Ret);
+        assert_eq!(non_tgsm.pair_lanes(1 | 8), Err(MEMORY));
+
+        // Private per-invocation global must still be rejected even in addrspace 3.
+        let mut priv_g = Shader::new(false);
+        priv_g.threads = Some([128, 1, 1]);
+        priv_g.wave_size = Some(64);
+        let arr = priv_g.m.array(4, priv_g.t.i32);
+        let pg = priv_g.m.global("priv", arr, GROUP_SHARED);
+        if let V::Global(idx) = pg {
+            priv_g.m.globals[idx as usize].private = true;
+        }
+        priv_g.m.terminate(priv_g.entry, Term::Ret);
+        assert_eq!(priv_g.pair_lanes(1 | 8), Err(MEMORY));
     }
 
     #[test]

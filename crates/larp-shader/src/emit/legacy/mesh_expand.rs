@@ -306,13 +306,21 @@ pub(crate) fn translate_expanded_mesh_built(
 
 /// Lowers Tier-B `MeshExpand` `cs_6_6`, adding NVIDIA-only (`wave64 && host_uses_wave32()`)
 /// recovery when `wave64 -> wave32` half-wave exchange hits a divergent branch (`GH #36`):
-/// - For whole 64-lane console-wave groups with no LDS (`threads % 64 == 0 && lds == 0`,
-///   e.g. `threads=128, lds=0`), lowers as exact 64-lane `lane_pairs` (each host wave of 32
-///   threads runs console lanes `n` and `n + 32` with zero cross-wave exchange barriers).
+/// - For whole 64-lane console-wave groups (`threads >= 64 && threads % 64 == 0 && threads <= 2048`,
+///   including `lds_bytes > 0`, e.g. `threads=128` or `256` with TGSM + uniform barriers), lowers
+///   as exact 64-lane `lane_pairs` (each host Wave32 runs console lanes `n` and `n + 32` with
+///   zero cross-wave exchange barriers). Multi-wave `pair_lanes` (`emit/bitcode/pairs.rs`) keeps
+///   non-TGSM uninitialized globals and per-lane waiting barriers strictly rejected, while
+///   uniform `dx.op.barrier(80, 1|8)` synchronizes all host waves across the group.
 /// - For single-console-wave groups (`threads <= 64`), falls back to the widened-branch
 ///   retry loop.
 ///
 /// AMD wave64 (`!host_uses_wave32()`) takes the untouched single-pass path identically.
+#[inline]
+fn can_try_lane_pairs(ms: &MeshIo) -> bool {
+    ms.threads.is_multiple_of(64) && ms.threads >= 64 && ms.threads <= 2048
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_expanded_with_widen(
     native: &NativeProgram,
@@ -336,7 +344,7 @@ fn lower_expanded_with_widen(
     if !stuck {
         return initial;
     }
-    if ms.threads.is_multiple_of(64) && ms.lds_bytes == 0
+    if can_try_lane_pairs(ms)
         && let Ok(paired) =
             lower_expanded_lane_pairs(native, p, st, io_data, res, base_parts, layout)
     {
@@ -1004,6 +1012,85 @@ mod tests {
             v.validate(&mut vs_dxil).expect("validate MeshExpand pull-VS");
             v.validate(&mut vs_pruned).expect("validate pruned MeshExpand pull-VS");
         }
+    }
+
+    #[test]
+    fn lane_pairs_gate_and_multi_wave_lds_mesh_expand_validate() {
+        let mesh_io = |threads: u32, lds_bytes: u32| MeshIo {
+            outputs: Vec::new(),
+            clip_cntl: 0,
+            threads,
+            max_vertices: 64,
+            max_primitives: 32,
+            topology: 2,
+            lds_bytes,
+        };
+        assert!(can_try_lane_pairs(&mesh_io(64, 256)));
+        assert!(can_try_lane_pairs(&mesh_io(128, 256)));
+        assert!(can_try_lane_pairs(&mesh_io(256, 1024)));
+        assert!(!can_try_lane_pairs(&mesh_io(0, 0)));
+        assert!(!can_try_lane_pairs(&mesh_io(96, 256)));
+        assert!(!can_try_lane_pairs(&mesh_io(2112, 256)));
+
+        let outputs = vec![sig_el("SV_Position", 3, 9, 4, 0, 4)];
+        let layout = ExpandedMeshLayout::new(&outputs, &[], 64, 32).unwrap();
+
+        let build_cs = |threads: u32, lds_dwords: u32| {
+            let mut cs = Shader::new(false);
+            cs.threads = Some([threads, 1, 1]);
+            cs.wave_size = Some(64);
+            cs.lds_dwords = lds_dwords;
+            let (records, group_base, body) = emit_cs_prologue_with_block(&mut cs, &layout);
+            let state = ExpandState {
+                layout: layout.clone(),
+                records_uav: records,
+                group_base,
+            };
+            let flat = cs.op(body, "flattenedThreadIdInGroup.i32", Attr::ReadNone, cs.t.i32, 96, &[]);
+            let lds = cs.lds();
+            let mask = cs.m.i32(lds_dwords - 1);
+            let w_idx = cs.m.bin(body, Bin::And, flat, mask);
+            let w_ptr = cs.m.element(body, lds, w_idx);
+            cs.m.store(body, w_ptr, flat);
+            // Uniform group memory barrier synchronizes all physical Wave32 host waves.
+            let bar_mode = cs.m.i32(1 | 8);
+            cs.op(body, "barrier", Attr::NoDuplicate, cs.t.void, 80, &[bar_mode]);
+            let xor64 = cs.m.i32(64);
+            let peer = cs.m.bin(body, Bin::Xor, flat, xor64);
+            let r_idx = cs.m.bin(body, Bin::And, peer, mask);
+            let r_ptr = cs.m.element(body, lds, r_idx);
+            let val = cs.m.load(body, r_ptr);
+            let max_v = cs.m.i32(layout.max_vertices);
+            let in_v = cs.m.cmp(body, pred::IULT, flat, max_v);
+            let st_blk = cs.m.new_block();
+            let done_blk = cs.m.new_block();
+            cs.m.terminate(body, Term::CondBr(in_v, st_blk, done_blk));
+            store_soa_component(&mut cs, st_blk, &state, false, 0, 0, flat, val);
+            cs.m.terminate(st_blk, Term::Br(done_blk));
+            cs.m.terminate(done_blk, Term::Ret);
+            cs
+        };
+
+        for (threads, lds_dwords) in [(128u32, 128u32), (256u32, 256u32)] {
+            let mut cs = build_cs(threads, lds_dwords);
+            cs.pair_lanes(1 | 8)
+                .unwrap_or_else(|e| panic!("pair_lanes failed for threads={threads}: {e}"));
+            assert_eq!(cs.threads, Some([threads / 2, 1, 1]));
+            assert_eq!(cs.wave_size, Some(32));
+            let mut dxil = cs.finish();
+            assert_eq!(read_sfi0(&dxil) & SFI0_FORBIDDEN_LEGACY, 0);
+            if let Some(p) = Validator::default_path() {
+                let mut v = Validator::load(Some(&p)).unwrap();
+                v.validate(&mut dxil)
+                    .unwrap_or_else(|e| panic!("DXIL invalid for threads={threads}: {e}"));
+            } else {
+                panic!("dxil.dll validator not found");
+            }
+        }
+
+        // Non-multiple-of-64 wave groups (`threads == 96`) remain refused cleanly.
+        let mut cs96 = build_cs(96, 128);
+        assert!(cs96.pair_lanes(1 | 8).is_err());
     }
 
     #[test]
