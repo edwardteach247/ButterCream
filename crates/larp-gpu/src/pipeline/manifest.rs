@@ -997,6 +997,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_UW_MAP",
     "LARP_AUDIO_BUFFER_MS",
     "LARP_RR_RAW",
+    "LARP_QUARANTINE_CAP",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

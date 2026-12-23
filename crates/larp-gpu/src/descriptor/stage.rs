@@ -2970,7 +2970,7 @@ impl StageLookupCtx {
                     deferred.words,
                     deferred.index,
                     deferred.flags,
-                    deferred.kept,
+                    deferred.kept.as_ptr().cast_const(),
                 );
             }
         }
@@ -2994,21 +2994,17 @@ impl StageLookupCtx {
     }
 }
 
-/// Flush thread-local Cycle 7 Stage 0 counters every 4,096 calls (zero per-call atomics).
+/// Flush thread-local Cycle 8 Stage 0 counters every 4,096 calls (zero per-call atomics).
 const TLS_STAT_FLUSH_MASK: u32 = 4096 - 1;
 
-static OPT_PUT_KEPT_SKIP: AtomicU64 = AtomicU64::new(0);
-static OPT_PUT_KEPT_LRU_ONLY: AtomicU64 = AtomicU64::new(0);
 static OPT_PUT_KEPT_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OPT_KEPT_PREFETCH_HOISTED: AtomicU64 = AtomicU64::new(0);
 static OPT_STAT_LOGS: AtomicU64 = AtomicU64::new(0);
 
-/// Trailing cacheline-isolated TLS accumulators so exact-match `put_kept_synced`
-/// skips never dirty either `sets[idx]` or `StageTlsCache`'s read-mostly header line.
+/// Trailing cacheline-isolated TLS accumulators so periodic stat updates never
+/// dirty either `sets[idx]` or `StageTlsCache`'s read-mostly header line.
 #[repr(C, align(64))]
 struct TlsOptStats {
-    put_kept_skip: u32,
-    put_kept_lru_only: u32,
     put_kept_written: u32,
     put_kept_calls: u32,
     kept_prefetch_hoisted: u32,
@@ -3238,21 +3234,9 @@ impl StageTlsCache {
     #[cold]
     #[inline(never)]
     fn flush_opt_stats(&mut self) {
-        let d_skip = u64::from(std::mem::take(&mut self.opt_stats.put_kept_skip));
-        let d_lru = u64::from(std::mem::take(&mut self.opt_stats.put_kept_lru_only));
         let d_written = u64::from(std::mem::take(&mut self.opt_stats.put_kept_written));
         let d_hoisted = u64::from(std::mem::take(&mut self.opt_stats.kept_prefetch_hoisted));
         self.opt_stats.put_kept_calls = 0;
-        let skip = if d_skip != 0 {
-            OPT_PUT_KEPT_SKIP.fetch_add(d_skip, Relaxed) + d_skip
-        } else {
-            OPT_PUT_KEPT_SKIP.load(Relaxed)
-        };
-        let lru_only = if d_lru != 0 {
-            OPT_PUT_KEPT_LRU_ONLY.fetch_add(d_lru, Relaxed) + d_lru
-        } else {
-            OPT_PUT_KEPT_LRU_ONLY.load(Relaxed)
-        };
         let written = if d_written != 0 {
             OPT_PUT_KEPT_WRITTEN.fetch_add(d_written, Relaxed) + d_written
         } else {
@@ -3267,11 +3251,9 @@ impl StageTlsCache {
         if flushes.is_power_of_two() {
             tracing::info!(
                 flushes,
-                put_kept_redundant_skip = skip,
-                put_kept_lru_only = lru_only,
                 put_kept_written = written,
                 kept_prefetch_hoisted = hoisted,
-                "stage: c7 put_kept_synced + kept_prefetch_hoisted stats"
+                "stage: c8 put_kept_synced + kept_prefetch_hoisted stats"
             );
         }
     }
@@ -3289,48 +3271,23 @@ impl StageTlsCache {
             let s = &self.sets[idx];
             (s.tag[0], s.epoch[0], s.tag[1], s.epoch[1], s.lru)
         };
-        let (way, matched) = if t0 == words && e0 == ep {
-            (0, true)
+        let way = if t0 == words && e0 == ep {
+            0
         } else if t1 == words && e1 == ep {
-            (1, true)
+            1
         } else if !self.way_valid(t0, e0) {
-            (0, false)
+            0
         } else if !self.way_valid(t1, e1) {
-            (1, false)
+            1
         } else {
-            ((lru & 1) as usize, false)
+            (lru & 1) as usize
         };
-        let next_lru = (way ^ 1) as u8;
-        if matched {
-            let s = &self.sets[idx];
-            if s.packed[way] == packed && s.kept[way] == kept {
-                if s.lru == next_lru {
-                    // Exact match and already MRU: leave the 64B cache line clean (0 stores).
-                    self.opt_stats.put_kept_skip = self.opt_stats.put_kept_skip.wrapping_add(1);
-                    self.record_put_kept_flush();
-                    return;
-                }
-                self.sets[idx].lru = next_lru;
-                self.opt_stats.put_kept_lru_only = self.opt_stats.put_kept_lru_only.wrapping_add(1);
-                self.record_put_kept_flush();
-                return;
-            }
-            let s = &mut self.sets[idx];
-            s.packed[way] = packed;
-            s.kept[way] = kept;
-            if s.lru != next_lru {
-                s.lru = next_lru;
-            }
-            self.opt_stats.put_kept_written = self.opt_stats.put_kept_written.wrapping_add(1);
-            self.record_put_kept_flush();
-            return;
-        }
         let s = &mut self.sets[idx];
         s.tag[way] = words;
         s.packed[way] = packed;
         s.epoch[way] = ep;
         s.kept[way] = kept;
-        s.lru = next_lru;
+        s.lru = (way ^ 1) as u8;
         self.opt_stats.put_kept_written = self.opt_stats.put_kept_written.wrapping_add(1);
         self.record_put_kept_flush();
     }
@@ -3611,6 +3568,10 @@ pub(crate) enum Found {
 
 /// A staged view's slot as a live list takes it ([`take`], [`find`]), and
 /// what the view is. It is used within the bind that took it.
+/// Aligned to 32 bytes so `Got::Staged(Taken)` fills `0x20..0x40` cleanly inside
+/// `#[repr(C, u8)] enum Got` (eliminating the `+0x1b` / `+5 mod 32` tail slice
+/// that caused 64B cache-line-split `vmovups`/`vmovdqu` loads in Cycle 7).
+#[repr(align(32))]
 pub(crate) struct Taken {
     shows: Shows,
     /// Where it was found ([`Found`]); whether it was made now.
@@ -3877,6 +3838,10 @@ impl Taken {
 }
 
 /// What a record's entry of a table's list is.
+/// `#[repr(C, u8)]` places the tag at `0x00` and the 32B-aligned payload union
+/// (`Taken` or `View`) at `0x20`, keeping size at 160 B with every boundary on
+/// a 32-byte alignment (no `+5 mod 32` unaligned loads across 64B cache lines).
+#[repr(C, u8)]
 pub(crate) enum Got {
     /// A staged view.
     Staged(Taken),
@@ -4340,13 +4305,30 @@ fn prefetch_kept_target(k: &Kept) {
 /// after `draw::State::list_entry_finish_take` finishes `Seen` checks and
 /// `readable_staged`, so the 144 KiB TLS cache does not evict hot `Seen` or
 /// target lines before they are consumed.
+/// Uses `NonNull<Kept>` so `Option<DeferredTlsPut>` niche-packs to 24 B (align 8).
 #[derive(Clone, Copy)]
+#[repr(C, align(8))]
 pub(crate) struct DeferredTlsPut {
     words: u64,
-    kept: *const Kept,
+    kept: std::ptr::NonNull<Kept>,
     index: u32,
     flags: u32,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<TlsSet>() == 64);
+    assert!(std::mem::align_of::<TlsSet>() == 64);
+    assert!(std::mem::size_of::<SharedSet>() == 64);
+    assert!(std::mem::align_of::<SharedSet>() == 64);
+    assert!(std::mem::size_of::<Taken>() == 32);
+    assert!(std::mem::align_of::<Taken>() == 32);
+    assert!(std::mem::size_of::<Got>() == 160);
+    assert!(std::mem::align_of::<Got>() == 32);
+    assert!(std::mem::size_of::<DeferredTlsPut>() == 24);
+    assert!(std::mem::align_of::<DeferredTlsPut>() == 8);
+    assert!(std::mem::size_of::<Option<DeferredTlsPut>>() == 24);
+};
 
 /// By-reference entry point of [`finish_take_ctx`] so callers holding `&StageLookupCtx`
 /// and `&QuickHint` avoid copying 64B/32B structs on the fast path, and
@@ -4418,12 +4400,18 @@ pub(crate) fn finish_take_ctx_ref_defer(
                 prefetch_kept_target(k);
                 let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
                 touch(&entry.used, ctx.frame_now.get());
-                let deferred = (!ctx.tls.is_null()).then_some(DeferredTlsPut {
-                    words,
-                    kept,
-                    index,
-                    flags,
-                });
+                let deferred = if !ctx.tls.is_null() {
+                    // SAFETY: checked `!kept.is_null()` above; `commit_deferred_tls`
+                    // converts `NonNull::as_ptr()` back to `*const Kept` (read-only).
+                    Some(DeferredTlsPut {
+                        words,
+                        kept: unsafe { std::ptr::NonNull::new_unchecked(kept.cast_mut()) },
+                        index,
+                        flags,
+                    })
+                } else {
+                    None
+                };
                 return (
                     Got::Staged(Taken {
                         shows: Shows::Kept(kept),
@@ -6974,7 +6962,7 @@ mod ranged_tests {
     }
 
     #[test]
-    fn put_kept_synced_skips_exact_match_preserves_lru_and_updates_on_delta() {
+    fn put_kept_synced_reuses_way_preserves_lru_and_updates_on_delta() {
         use super::{Kept, OF_NOTHING, StageTlsCache, TEXTURE};
 
         let mut cache = StageTlsCache::new_boxed();
@@ -7000,15 +6988,6 @@ mod ranged_tests {
         // Initial insert writes way 0 (MRU => lru victim = 1).
         cache.put_kept(m0, 0, w, 128, TEXTURE, k1);
         assert_eq!(cache.opt_stats.put_kept_written, 1);
-        assert_eq!(cache.opt_stats.put_kept_skip, 0);
-        assert_eq!(cache.opt_stats.put_kept_lru_only, 0);
-        assert_eq!(cache.sets[idx].lru, 1);
-
-        // Exact match while already MRU skips all writes to `sets[idx]`.
-        cache.put_kept(m0, 0, w, 128, TEXTURE, k1);
-        assert_eq!(cache.opt_stats.put_kept_written, 1);
-        assert_eq!(cache.opt_stats.put_kept_skip, 1);
-        assert_eq!(cache.opt_stats.put_kept_lru_only, 0);
         assert_eq!(cache.sets[idx].lru, 1);
 
         // Colliding key fills way 1 (MRU => lru victim = 0), making `w` LRU.
@@ -7016,44 +6995,42 @@ mod ranged_tests {
         assert_eq!(cache.opt_stats.put_kept_written, 2);
         assert_eq!(cache.sets[idx].lru, 0);
 
-        // Exact match while LRU promotes `w` back to MRU via `lru`-only update.
+        // Re-inserting existing `w` updates way 0 in place (no duplicate way) and flips MRU.
         cache.put_kept(m0, 0, w, 128, TEXTURE, k1);
-        assert_eq!(cache.opt_stats.put_kept_written, 2);
-        assert_eq!(cache.opt_stats.put_kept_skip, 1);
-        assert_eq!(cache.opt_stats.put_kept_lru_only, 1);
+        assert_eq!(cache.opt_stats.put_kept_written, 3);
         assert_eq!(cache.sets[idx].lru, 1);
+        assert_eq!(cache.sets[idx].tag[0], w);
+        assert_eq!(cache.sets[idx].tag[1], same_set[0]);
 
         // 3rd colliding key must evict `same_set[0]` (LRU way 1), keeping `w` (MRU way 0).
         cache.put_kept(m0, 0, same_set[1], 512, 0, k_third);
-        assert_eq!(cache.opt_stats.put_kept_written, 3);
+        assert_eq!(cache.opt_stats.put_kept_written, 4);
         assert!(cache.get(m0, 0, w).is_some(), "MRU way survives eviction");
         assert!(cache.get(m0, 0, same_set[1]).is_some(), "new way inserted");
         assert!(cache.get(m0, 0, same_set[0]).is_none(), "LRU way evicted");
 
-        // Changing `packed` (flags or index) updates the entry and increments `written`.
+        // Changing `packed` (flags or index) updates the entry cleanly.
         cache.put_kept(m0, 0, w, 128, TEXTURE | OF_NOTHING, k1);
-        assert_eq!(cache.opt_stats.put_kept_written, 4);
+        assert_eq!(cache.opt_stats.put_kept_written, 5);
         assert_eq!(cache.get(m0, 0, w), Some((128, TEXTURE | OF_NOTHING, k1)));
 
         cache.put_kept(m0, 0, w, 192, TEXTURE | OF_NOTHING, k1);
-        assert_eq!(cache.opt_stats.put_kept_written, 5);
+        assert_eq!(cache.opt_stats.put_kept_written, 6);
         assert_eq!(cache.get(m0, 0, w), Some((192, TEXTURE | OF_NOTHING, k1)));
 
         // Changing `kept` updates the entry (including null -> non-null upgrade).
         cache.put_kept(m0, 0, w, 192, TEXTURE | OF_NOTHING, k2);
-        assert_eq!(cache.opt_stats.put_kept_written, 6);
+        assert_eq!(cache.opt_stats.put_kept_written, 7);
         assert_eq!(cache.get(m0, 0, w), Some((192, TEXTURE | OF_NOTHING, k2)));
 
         // Domain epoch bump invalidates the old way and re-inserts cleanly.
         let m_bumped = [11u64, 20, 30];
         cache.put_kept(m_bumped, 0, w, 192, TEXTURE | OF_NOTHING, k2);
-        assert_eq!(cache.opt_stats.put_kept_written, 7);
+        assert_eq!(cache.opt_stats.put_kept_written, 8);
         assert_eq!(cache.get(m_bumped, 0, w), Some((192, TEXTURE | OF_NOTHING, k2)));
 
         // Flush resets TLS accumulators without panicking.
         cache.flush_opt_stats();
-        assert_eq!(cache.opt_stats.put_kept_skip, 0);
-        assert_eq!(cache.opt_stats.put_kept_lru_only, 0);
         assert_eq!(cache.opt_stats.put_kept_written, 0);
         assert_eq!(cache.opt_stats.put_kept_calls, 0);
     }
@@ -7154,7 +7131,7 @@ mod ranged_tests {
         let w_table = (3u64 << 32) | 11;
         ctx.commit_deferred_tls(DeferredTlsPut {
             words: w_table,
-            kept: &*k_table,
+            kept: std::ptr::NonNull::from(&*k_table),
             index: 256,
             flags: TEXTURE,
         });
@@ -7167,7 +7144,7 @@ mod ranged_tests {
         let w_placed = (u64::from(placed_gen) << 32) | 22;
         stale_ctx.commit_deferred_tls(DeferredTlsPut {
             words: w_placed,
-            kept: &*k_placed,
+            kept: std::ptr::NonNull::from(&*k_placed),
             index: 512,
             flags: 0,
         });
