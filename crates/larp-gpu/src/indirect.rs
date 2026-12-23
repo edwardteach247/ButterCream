@@ -4156,11 +4156,19 @@ static RT_BUILD_INDIRECT_ITEMS: std::sync::atomic::AtomicU64 =
 static RT_BUILD_INDIRECT_FALLBACKS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Default ON (`LARP_RT_BUILD_INDIRECT=0|off|false|no` disables).
+/// Opt-in (`LARP_RT_BUILD_INDIRECT=1|on|true|yes` enables; Bucket 3 regime gate:
+/// cuts Loop 5 CPU recording `-76%` (`0.38->0.09 ms/f`) on CPU-bound/low-res runs,
+/// while constant-mutating `ExecuteIndirect` from sysmem upload heap + `note_prior_indirect_hazard`
+/// adds `+0.39 ms` `GPUBusy` (`49.0->47.9 FPS`) on GPU-bound `1440p` RTX 3080 Ti).
 pub(crate) fn rt_build_indirect_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_bool_default_on(std::env::var("LARP_RT_BUILD_INDIRECT").ok().as_deref());
+        let on = std::env::var("LARP_RT_BUILD_INDIRECT").ok().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        });
         tracing::info!(
             on,
             "indirect: rt_build Loop 1/5 ExecuteIndirect batching (LARP_RT_BUILD_INDIRECT)"
