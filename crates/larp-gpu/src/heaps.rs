@@ -568,6 +568,17 @@ fn warm_threshold(kind: Kind) -> u64 {
 /// retire off-lock immediately.
 const PC_CRITICAL_COMMIT_FLOOR: u64 = 2_560 << 20;
 const PC_CRITICAL_RAM_FLOOR: u64 = 1 << 30;
+static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Shared low-RAM flag updated by `crate::ram::tick` (`01-vodka f1a64c91`).
+#[inline]
+pub(crate) fn low_ram() -> bool {
+    LOW_RAM.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_low_ram(low: bool) {
+    LOW_RAM.store(low, Ordering::Relaxed);
+}
 
 #[inline]
 const fn pc_spare_limit_for(
@@ -1285,6 +1296,78 @@ pub(crate) fn trim_idle(now: u64) {
     for (kind, heap, place, hs) in to_retire {
         GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
         retire_heap(heap, place, hs);
+    }
+}
+
+/// Maximum queued relief offers before `offer_idle_spare` leaves a spare in
+/// the pool for retry on the next 1 s tick instead of stalling the caller.
+const IDLE_OFFER_CAP: usize = 4;
+
+/// Non-blocking single-heap offer for idle empty PC spares (`01-vodka f1a64c91`):
+/// takes at most one empty spare whose idle time elapsed and hands it to the
+/// caller's `offer` closure. If `offer` returns `Some(heap)` (queue busy), the
+/// spare is restored untouched for retry on the next tick.
+fn offer_idle_spare<H>(
+    heaps: &mut [Option<H>],
+    empty: impl Fn(&H) -> bool,
+    offer: impl FnOnce(H) -> Option<H>,
+) -> bool {
+    for slot in heaps.iter_mut() {
+        if slot.as_ref().is_some_and(&empty)
+            && let Some(heap) = slot.take()
+        {
+            if let Some(back) = offer(heap) {
+                *slot = Some(back);
+                return false;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Offers at most one idle empty PC-memory spare per kind (`Upload`, `ReadBack`,
+/// `Shared`) to the background retirer thread without blocking or destroying on
+/// the caller thread (`01-vodka f1a64c91`). Skips any busy pool lock.
+pub(crate) fn offer_idle_pc_spares() {
+    let now = crate::host::now_ms();
+    let kinds = [Kind::Upload as usize, Kind::ReadBack as usize, Kind::Shared as usize];
+    let pc_limit = pc_spare_limit();
+    for kind in kinds {
+        let hs = heap_size_idx(kind);
+        let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
+        let p = &mut *guard;
+        if p.empty_count <= pc_limit {
+            continue;
+        }
+        let offered = offer_idle_spare(
+            &mut p.heaps,
+            |h| h.empty(hs) && idle_expired(h.empty_since, now, pc_limit == 0, false),
+            |heap| {
+                let Ok(mut q) = RETIRE.try_lock() else {
+                    return Some(heap);
+                };
+                if q.len() >= IDLE_OFFER_CAP {
+                    return Some(heap);
+                }
+                let was_empty = q.is_empty();
+                q.push(RetiredHeap { heap: heap.heap, place: place_idx(kind), bytes: hs });
+                drop(q);
+                if was_empty {
+                    RETIRE_WAKE.notify_one();
+                }
+                None
+            },
+        );
+        if offered {
+            p.total_free -= hs;
+            p.empty_count -= 1;
+            GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+            crate::ram::gave(crate::ram::Source::Heaps, hs);
+        }
+    }
+    if prewarm_enabled() {
+        start_retirer();
     }
 }
 

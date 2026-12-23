@@ -1495,13 +1495,15 @@ pub(crate) fn tick_pause() {
 }
 
 /// Periodic elastic stream budget tick (`12-funk-larp 485522a7`, `47-clancy-larp 3944eff/84d6553`,
-/// `48-amer 43caa0d`), called from `cardmem::pressure_tick` outside title locks.
-pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
+/// `48-amer 43caa0d`, `01-vodka 002f402b`/`cd44b4d4`), called from `cardmem::pressure_tick`
+/// outside title locks. Returns `(next_budget, ram_held)` where `ram_held` is `true` iff
+/// `heaps::low_ram()` blocked growth while shrinking remained active.
+pub(crate) fn elastic_tick(card: u64, target: u64) -> (Option<u64>, bool) {
     tick_pause();
     let base = ELASTIC_BASE.load(Relaxed);
     if base == 0 || ARENA[1].load(Ordering::Acquire) == 0 || CEILING.load(Relaxed) != 0 {
         ELASTIC_STALLED_FRAMES.store(0, Relaxed);
-        return None;
+        return (None, false);
     }
     let most = ELASTIC_MOST.load(Relaxed);
     let current = ELASTIC_NOW.load(Relaxed).max(base);
@@ -1511,16 +1513,26 @@ pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
     let used = title_use().unwrap_or(current);
     let mut calm = ELASTIC_CALM_FRAMES.load(Relaxed);
     let mut cool = ELASTIC_SHRINK_COOL.load(Relaxed);
-    let next = elastic_next(current, base, most, used, refused_new, card, target, &mut calm, &mut cool);
+    let low_ram = crate::heaps::low_ram();
+    let mut ram_held = false;
+    let next = match elastic_next(current, base, most, used, refused_new, card, target, &mut calm, &mut cool) {
+        Some(n) if low_ram && n > current => {
+            ram_held = true;
+            None
+        }
+        other => other,
+    };
     ELASTIC_CALM_FRAMES.store(calm, Relaxed);
     ELASTIC_SHRINK_COOL.store(cool, Relaxed);
     let grew = next.is_some_and(|n| n > current);
-    if refused_new && !grew {
+    if refused_new && !grew && !ram_held {
         ELASTIC_STALLED_FRAMES.fetch_add(1, Relaxed);
     } else if grew || !refused_new {
         ELASTIC_STALLED_FRAMES.store(0, Relaxed);
     }
-    let next = next?;
+    let Some(next) = next else {
+        return (None, ram_held);
+    };
     ELASTIC_NOW.store(next, Relaxed);
     if TITLE.get().is_some() {
         let l = Locked::take();
@@ -1546,7 +1558,7 @@ pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
         drop(l);
     }
     tracing::debug!(from_mb = current >> 20, to_mb = next >> 20, "streamed memory: elastic budget adjusted");
-    Some(next)
+    (Some(next), ram_held)
 }
 
 fn clear_arena() {
@@ -1976,44 +1988,175 @@ fn warm_cap_for(
     (grown as usize) & !(PAGE - 1)
 }
 
-/// Refreshes both `WarmPool` cap and calm soft-decommit cooldown strictly OUTSIDE
+/// Unified warm-pool caps (`01-vodka a8b052b7`, `53f208aa`): `keep` steps down
+/// by [`CAP_FALL`] (64 MiB per 250 ms refresh) only once the pool reaches the
+/// last step, while `admit` drops immediately to `target` so freed blocks do
+/// not refill what is being returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Caps {
+    keep: u64,
+    admit: u64,
+}
+
+const CAP_FALL: u64 = 64 << 20;
+const CAP_RISE: u64 = 512 << 20;
+const SWEEP_PAUSE: std::time::Duration = std::time::Duration::from_millis(16);
+static LAST_KEEP: AtomicU64 = AtomicU64::new(WARM_CAP_NORMAL as u64);
+static LAST_ADMIT: AtomicU64 = AtomicU64::new(WARM_CAP_NORMAL as u64);
+
+impl Caps {
+    fn flat(cap: u64) -> Self {
+        Self { keep: cap, admit: cap }
+    }
+
+    fn last() -> Self {
+        Self { keep: LAST_KEEP.load(Relaxed), admit: LAST_ADMIT.load(Relaxed) }
+    }
+
+    fn store(self) {
+        LAST_KEEP.store(self.keep, Relaxed);
+        LAST_ADMIT.store(self.admit, Relaxed);
+    }
+
+    fn settle(self, held: Option<u64>, target: u64, risen: u64) -> Self {
+        let admit = if target < self.admit { target } else { self.admit.max(risen) };
+        let keep = if target >= self.keep {
+            self.keep.max(admit)
+        } else if let Some(held) = held.filter(|&held| held <= self.keep) {
+            target.max(held.saturating_sub(CAP_FALL) & !(PAGE as u64 - 1))
+        } else {
+            self.keep
+        };
+        Self { keep, admit }
+    }
+
+    fn next(
+        self,
+        held: Option<u64>,
+        giving: bool,
+        keep: bool,
+        avail_phys: Option<u64>,
+        commit: Option<(u64, u64)>,
+        commit_level: crate::commit_pressure::CommitPressure,
+    ) -> Self {
+        let cap = |avail, com| {
+            if giving { 0 } else { warm_cap_for(keep, avail, com, commit_level) as u64 }
+        };
+        let target = cap(avail_phys, commit);
+        let less_avail = avail_phys.map(|a| a.saturating_sub(CAP_RISE));
+        let less_commit = commit.map(|(u, l)| (u.saturating_add(CAP_RISE), l));
+        self.settle(held, target, cap(less_avail, less_commit))
+    }
+}
+
+/// Bytes kept in `WarmPool`, `None` while `STATE` is busy.
+pub(crate) fn kept_bytes() -> Option<u64> {
+    let guard = STATE.try_lock().ok()?;
+    Some(guard.as_ref().map_or(0, |st| st.warm.bytes as u64))
+}
+
+/// Steps kept warm-pool bytes down to `caps.keep` in at most 16 decommits off
+/// the present thread (`01-vodka a8b052b7`, `53f208aa`).
+fn sweep_kept(caps: Caps) -> Option<u64> {
+    let (pending, relief) = {
+        let mut guard = STATE.try_lock().ok()?;
+        let Some(st) = guard.as_mut() else { return Some(0) };
+        let before = st.warm.bytes as u64;
+        let cap = caps.keep as usize;
+        for _ in 0..16 {
+            if st.warm.bytes <= cap {
+                break;
+            }
+            let Some(item) = st.warm.evict_oldest() else { break };
+            st.pending_decommits.push(item);
+        }
+        let relieved = before.saturating_sub(st.warm.bytes as u64);
+        (st.take_pending_batch(), relieved)
+    };
+    finish_decommits(pending);
+    if relief != 0 {
+        crate::ram::gave(crate::ram::Source::KeptPages, relief);
+    }
+    kept_bytes()
+}
+
+/// Reclaims kept warm pages on a dedicated thread so the present thread never
+/// runs blocking `VirtualFree(MEM_DECOMMIT)` calls (`01-vodka a8b052b7`, `53f208aa`).
+pub(crate) fn reclaim_kept() {
+    use std::sync::mpsc;
+    static WORKER: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("larp-stream-trim".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    while crate::ram::giving() {
+                        let caps = cached_caps();
+                        std::thread::sleep(match sweep_kept(caps) {
+                            Some(0) => break,
+                            Some(held) if held > caps.keep => SWEEP_PAUSE,
+                            _ => WARM_HEADROOM_REFRESH,
+                        });
+                    }
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(tx) = worker {
+        let _ = tx.try_send(());
+    }
+}
+
+/// Refreshes both `WarmPool` caps and calm soft-decommit cooldown strictly OUTSIDE
 /// `Locked::take()` and `STATE.lock()` at most once per `WARM_HEADROOM_REFRESH`
 /// (250 ms, CAS-guarded so concurrent threads never duplicate OS memory queries).
-fn refresh_headroom_policy() -> (usize, u64) {
+fn refresh_headroom_policy() -> (Caps, u64) {
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
-    static CACHED_CAP: AtomicUsize = AtomicUsize::new(WARM_CAP_NORMAL);
     static CACHED_SOFT_COOLDOWN_MS: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
     let prev = LAST_MS.load(Relaxed);
     if prev != 0 && now.saturating_sub(prev) < WARM_HEADROOM_REFRESH.as_millis() as u64 {
-        return (CACHED_CAP.load(Relaxed), CACHED_SOFT_COOLDOWN_MS.load(Relaxed));
+        return (Caps::last(), CACHED_SOFT_COOLDOWN_MS.load(Relaxed));
     }
     let next_ts = now.max(1);
     if LAST_MS
         .compare_exchange(prev, next_ts, Ordering::AcqRel, Relaxed)
         .is_err()
     {
-        return (CACHED_CAP.load(Relaxed), CACHED_SOFT_COOLDOWN_MS.load(Relaxed));
+        return (Caps::last(), CACHED_SOFT_COOLDOWN_MS.load(Relaxed));
     }
     let total_phys = crate::host::total_physical_ram();
     let avail_phys = crate::host::available_physical_ram();
     let commit = crate::host::system_commit();
     let commit_level = crate::commit_pressure::current();
     let memman_hint = crate::memman::budget_hint();
-    let cap = warm_cap_for(keep_commit(), avail_phys, commit, commit_level);
+    let caps = Caps::last().next(
+        kept_bytes(),
+        crate::ram::giving(),
+        keep_commit(),
+        avail_phys,
+        commit,
+        commit_level,
+    );
+    caps.store();
     let cooldown = soft_decommit_cooldown_ms(total_phys, avail_phys, commit, commit_level, memman_hint);
-    CACHED_CAP.store(cap, Relaxed);
     CACHED_SOFT_COOLDOWN_MS.store(cooldown, Relaxed);
-    (cap, cooldown)
+    (caps, cooldown)
 }
 
-/// Computes the current `WarmPool` cap strictly OUTSIDE `Locked::take()` and `STATE.lock()`
-/// (`#6758`, lock-free 250 ms cache).
-fn cached_warm_cap() -> usize {
+fn cached_caps() -> Caps {
     if let Some(cap) = warm_cap_override() {
-        return cap;
+        return Caps::flat(cap as u64);
     }
     refresh_headroom_policy().0
+}
+
+/// Computes the current `WarmPool` keep cap strictly OUTSIDE `Locked::take()` and
+/// `STATE.lock()` (`#6758`, lock-free 250 ms cache).
+fn cached_warm_cap() -> usize {
+    cached_caps().keep as usize
 }
 
 fn cached_soft_cooldown_ms() -> u64 {
@@ -2772,10 +2915,19 @@ impl State {
 
     fn release_or_stage(&mut self, page: u32, order: usize, committed: u32, warm_cap: usize) {
         let block_bytes = committed as usize * PAGE;
-        if warm_cap > 0 && block_bytes <= warm_cap {
-            self.warm.evict_over(warm_cap.saturating_sub(block_bytes), &mut self.pending_decommits);
-            if self.warm.push(page, order, committed) {
-                return;
+        // Admission stops immediately at `LAST_ADMIT` while `keep` steps down
+        // 64 MiB/250 ms so freed blocks do not refill what is being returned.
+        let admit = (LAST_ADMIT.load(Relaxed) as usize).min(warm_cap);
+        if warm_cap > 0 && admit > 0 && block_bytes <= admit {
+            if self.warm.bytes.saturating_add(block_bytes) <= admit {
+                if self.warm.push(page, order, committed) {
+                    return;
+                }
+            } else if admit == warm_cap {
+                self.warm.evict_over(admit.saturating_sub(block_bytes), &mut self.pending_decommits);
+                if self.warm.push(page, order, committed) {
+                    return;
+                }
             }
         }
         self.pending_decommits.push(PendingDecommit {
@@ -4495,6 +4647,38 @@ mod tests {
         assert_eq!(elastic_next(most, base, most, used, true, target + 1, target, &mut calm, &mut cool), Some(5 * step));
         // Below target with room -> grows.
         assert_eq!(elastic_next(3 * step, base, most, used, true, target - step, target, &mut calm, &mut cool), Some(4 * step));
+    }
+
+    #[test]
+    fn falling_warm_caps_step_keep_and_block_admit_immediately() {
+        use crate::commit_pressure::CommitPressure;
+        const GB: u64 = 1 << 30;
+        let next = |last: Caps, held, phys| {
+            last.next(held, false, false, Some(phys), Some((0, 40 * GB)), CommitPressure::Normal)
+        };
+        let full = Caps::flat(WARM_CAP_NORMAL as u64);
+        let mut caps = full;
+        let mut steps = 0;
+        while caps.keep != 0 {
+            let to = next(caps, Some(caps.keep), 1 * GB);
+            assert!(to.keep < caps.keep && caps.keep - to.keep <= CAP_FALL);
+            assert_eq!(to.admit, 0);
+            caps = to;
+            steps += 1;
+        }
+        assert_eq!(steps, 8);
+        // Step waits when held > keep or pager is busy (None).
+        let step = Caps { keep: 448 << 20, admit: 0 };
+        assert_eq!(next(step, Some((448 << 20) + PAGE as u64), 1 * GB), step);
+        assert_eq!(next(step, None, 1 * GB), step);
+        assert_eq!(next(step, Some(448 << 20), 1 * GB), Caps { keep: 384 << 20, admit: 0 });
+        // Rises only past CAP_RISE hysteresis margin.
+        let none = Caps::flat(0);
+        assert_eq!(next(none, Some(0), WARM_HEADROOM_LOW + CAP_RISE - 1), none);
+        assert_eq!(
+            next(none, Some(0), WARM_HEADROOM_LOW + CAP_RISE),
+            Caps::flat(WARM_CAP_LOW as u64)
+        );
     }
 
     #[test]

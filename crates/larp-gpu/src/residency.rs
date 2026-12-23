@@ -928,9 +928,11 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
-/// The tier of a committed texture by its `D3D12_RESOURCE_FLAGS`, or `None` to
-/// leave read-only / streamed textures at default `NORMAL`.
-pub(crate) fn for_texture_flags(flags: u32) -> Option<Priority> {
+fn prioritize_committed(budget: Option<u64>, sharing: impl FnOnce() -> bool) -> bool {
+    budget.is_some_and(|b| b != 0) && !sharing()
+}
+
+fn texture_tier(flags: u32) -> Option<Priority> {
     const ALLOW_RENDER_TARGET: u32 = 0x1;
     const ALLOW_DEPTH_STENCIL: u32 = 0x2;
     const ALLOW_UNORDERED_ACCESS: u32 = 0x4;
@@ -941,6 +943,16 @@ pub(crate) fn for_texture_flags(flags: u32) -> Option<Priority> {
     } else {
         None
     }
+}
+
+/// The tier of a committed texture by its `D3D12_RESOURCE_FLAGS`, or `None` to
+/// leave read-only / streamed textures at default `NORMAL`. Follows the latched
+/// alias-pool sharing decision (`!share_pool()`) so a later budget dip cannot
+/// change priority independently of the heap backing (`01-vodka 05c43d6b`).
+pub(crate) fn for_texture_flags(flags: u32) -> Option<Priority> {
+    let tier = texture_tier(flags)?;
+    prioritize_committed(crate::cardmem::figures().map(|f| f.budget), crate::cardmem::share_pool)
+        .then_some(tier)
 }
 
 /// Sets the priority of a committed resource (never a placed one: set its heap's).
@@ -998,7 +1010,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
 
 #[cfg(test)]
 mod tests {
-    use super::{Priority, flag_on, for_texture_flags};
+    use super::{Priority, flag_on, prioritize_committed, texture_tier};
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESIDENCY_PRIORITY_MAXIMUM, D3D12_RESIDENCY_PRIORITY_MINIMUM,
         D3D12_RESIDENCY_PRIORITY_NORMAL,
@@ -1036,11 +1048,24 @@ mod tests {
 
     #[test]
     fn texture_tiers() {
-        assert_eq!(for_texture_flags(0), None);
-        assert_eq!(for_texture_flags(0x8), None);
-        assert_eq!(for_texture_flags(0x1), Some(Priority::Critical));
-        assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
-        assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
+        assert_eq!(texture_tier(0), None);
+        assert_eq!(texture_tier(0x8), None);
+        assert_eq!(texture_tier(0x1), Some(Priority::Critical));
+        assert_eq!(texture_tier(0x2 | 0x4), Some(Priority::Critical));
+        assert_eq!(texture_tier(0x4), Some(Priority::Elevated));
+    }
+
+    #[test]
+    fn committed_priority_tracks_the_sharing_decision_across_budget_changes() {
+        for budget in [None, Some(0)] {
+            assert!(!prioritize_committed(budget, || panic!("no usable figures")));
+        }
+        // Automatic sharing stays latched across a dip. Explicit sharing
+        // and disabling sharing use the same decision at either budget.
+        for budget in [12 << 30, 9953 << 20, 8 << 30, 12 << 30] {
+            assert!(prioritize_committed(Some(budget), || false));
+            assert!(!prioritize_committed(Some(budget), || true));
+        }
     }
 
     #[test]

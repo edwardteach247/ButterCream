@@ -2760,63 +2760,163 @@ fn warm_arena_worker() {
 /// with the new memory, which replaces the arena only if it still lacks
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
+/// Signalled whenever an upload-arena creation finishes or fails so waiters
+/// can recheck space and permission under `QUEUE` (`01-vodka f68af5a0`, `#5377`).
+static ARENA_MADE: std::sync::Condvar = std::sync::Condvar::new();
+
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+    upload_then_with(
+        len,
+        true,
+        may,
+        then,
+        make_upload,
+        |res| crate::host::reap_now(0, res),
+        schedule_warm_arena,
+    )
+}
+
+fn upload_then_with<R>(
+    len: u64,
+    shared: bool,
+    may: impl Fn(&Queue) -> bool,
+    then: impl FnOnce(&mut Queue, Cut) -> R,
+    mut make: impl FnMut(Want) -> Option<Made>,
+    mut reap: impl FnMut(Arc<crate::host::PooledUpload>),
+    schedule_warm: impl FnOnce(),
+) -> Option<R> {
+    upload_then_queue(len, shared, &QUEUE, may, then, &mut make, &mut reap, schedule_warm)
+}
+
+fn upload_then_queue<R>(
+    len: u64,
+    shared: bool,
+    queue: &Mutex<Option<Queue>>,
+    may: impl Fn(&Queue) -> bool,
+    then: impl FnOnce(&mut Queue, Cut) -> R,
+    mut make: impl FnMut(Want) -> Option<Made>,
+    mut reap: impl FnMut(Arc<crate::host::PooledUpload>),
+    schedule_warm: impl FnOnce(),
+) -> Option<R> {
     use crate::work_queue::upload_arena_one::{Turn, enter};
     let mut waits = 0u32;
-    let (want, _arena_turn) = loop {
+    let mut failed = false;
+    let want = loop {
         let want = {
-            let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
             let q = g.get_or_insert_with(Queue::default);
             if !may(q) {
                 return None;
             }
             match q.cut(len, None) {
                 Ok((cut, spare, warm)) => {
+                    // Do not immediately repeat a refused allocation on the worker.
+                    let warm = warm && !failed;
                     let r = then(q, cut);
                     drop(g);
                     if let Some(spare) = spare {
-                        crate::host::reap_now(0, spare.into_resource());
+                        reap(spare.into_resource());
                     }
                     if warm {
-                        schedule_warm_arena();
+                        schedule_warm();
                     }
                     return Some(r);
                 }
+                // After a failed arena allocation, recheck once for any arena a
+                // racing maker installed; never wait or retry allocation again.
+                Err(Want::Arena) if failed => return None,
                 Err(want) => want,
             }
         };
-        if matches!(want, Want::Arena) && waits < 4 {
+        if shared && matches!(want, Want::Arena) && waits < 4 {
             match enter() {
-                Turn::Maker(guard) => break (want, Some(guard)),
+                Turn::Maker(guard) => {
+                    let made = make(Want::Arena);
+                    if let Some(Made::Arena(arena)) = made {
+                        let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        let q = g.get_or_insert_with(Queue::default);
+                        let spare = if q.arena.is_none() {
+                            q.arena = Some(arena);
+                            None
+                        } else if q.next_arena.is_none() {
+                            q.next_arena = Some(arena);
+                            None
+                        } else {
+                            Some(Made::Arena(arena))
+                        };
+                        drop(g);
+                        drop(guard);
+                        ARENA_MADE.notify_all();
+                        if let Some(spare) = spare {
+                            reap(spare.into_resource());
+                        }
+                        continue;
+                    }
+                    drop(guard);
+                    ARENA_MADE.notify_all();
+                    failed = true;
+                    continue;
+                }
                 Turn::Retry => {
                     waits += 1;
                     continue;
                 }
-                Turn::Bypass => break (want, None),
+                Turn::Bypass => break want,
             }
         }
-        break (want, None);
+        break want;
     };
-    let made = make_upload(want)?;
-    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let made = make(want);
+    if made.is_none() {
+        ARENA_MADE.notify_all();
+        if len > OWN_UPLOAD {
+            return None;
+        }
+        // With sharing disabled (or bypassed), another caller can still install an arena.
+        return upload_then_after_failure(queue, len, may, then, &mut reap, schedule_warm);
+    }
+    let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
         drop(g);
-        drop(_arena_turn);
-        crate::host::reap_now(0, made.into_resource());
+        ARENA_MADE.notify_all();
+        reap(made.unwrap().into_resource());
         return None;
     }
-    let (cut, spare, warm) = q.cut(len, Some(made)).ok()?;
+    let (cut, spare, warm) = q.cut(len, made).ok()?;
     let r = then(q, cut);
     drop(g);
     // The new arena is published in `QUEUE`: wake peer threads waiting on it.
-    drop(_arena_turn);
+    ARENA_MADE.notify_all();
     if let Some(spare) = spare {
-        crate::host::reap_now(0, spare.into_resource());
+        reap(spare.into_resource());
     }
     if warm {
-        schedule_warm_arena();
+        schedule_warm();
     }
+    Some(r)
+}
+
+fn upload_then_after_failure<R>(
+    queue: &Mutex<Option<Queue>>,
+    len: u64,
+    may: impl Fn(&Queue) -> bool,
+    then: impl FnOnce(&mut Queue, Cut) -> R,
+    mut reap: impl FnMut(Arc<crate::host::PooledUpload>),
+    schedule_warm: impl FnOnce(),
+) -> Option<R> {
+    let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
+    let q = g.get_or_insert_with(Queue::default);
+    if !may(q) {
+        return None;
+    }
+    let (cut, spare, _warm) = q.cut(len, None).ok()?;
+    let r = then(q, cut);
+    drop(g);
+    if let Some(spare) = spare {
+        reap(spare.into_resource());
+    }
+    let _ = schedule_warm;
     Some(r)
 }
 
@@ -8524,5 +8624,140 @@ mod reading_and_filled_tests {
         for w in workers {
             let _ = w.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod arena_tests {
+    use super::{OWN_UPLOAD, PLACEMENT, Queue, Want, upload_then_queue};
+    use std::sync::Mutex;
+
+    fn test_upload_then<R>(
+        queue: &Mutex<Option<Queue>>,
+        len: u64,
+        shared: bool,
+        may: impl Fn(&Queue) -> bool,
+        then: impl FnOnce(&mut Queue, u64) -> R,
+        mut make: impl FnMut(Want) -> Option<()>,
+    ) -> (Option<R>, bool) {
+        let mut warmed = false;
+        let mut failed = false;
+        let want = loop {
+            let want = {
+                let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
+                let q = g.get_or_insert_with(Queue::default);
+                if !may(q) {
+                    return (None, warmed);
+                }
+                if q.bytes > 0 {
+                    let at = q.epoch;
+                    q.bytes = q.bytes.saturating_sub(len.next_multiple_of(PLACEMENT));
+                    warmed = !failed;
+                    let r = then(q, at);
+                    return (Some(r), warmed);
+                }
+                if failed {
+                    return (None, warmed);
+                }
+                if len > OWN_UPLOAD { Want::Own(len) } else { Want::Arena }
+            };
+            if !shared || !matches!(want, Want::Arena) {
+                break want;
+            }
+            if make(Want::Arena).is_none() {
+                super::ARENA_MADE.notify_all();
+                failed = true;
+                continue;
+            }
+            break want;
+        };
+        if make(want).is_none() && len > OWN_UPLOAD {
+            return (None, warmed);
+        }
+        let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) || q.bytes == 0 {
+            return (None, warmed);
+        }
+        let at = q.epoch;
+        q.bytes = q.bytes.saturating_sub(len.next_multiple_of(PLACEMENT));
+        (Some(then(q, at)), warmed)
+    }
+
+    #[test]
+    fn failed_arena_creation_rechecks_space_and_permission_once() {
+        // Exercise the exact production `upload_then_queue` control flow on the
+        // miss path (zero GPU/D3D12 allocations) and all permission/sharing paths.
+        let len = PLACEMENT + 1;
+        for (shared, allowed) in [(true, true), (true, false), (false, true), (false, false)] {
+            let q: Mutex<Option<Queue>> = Mutex::new(Some(Queue::default()));
+            let mut calls = 0usize;
+            let mut warm_called = false;
+            let mut reap_called = false;
+            // Production path: when `make` returns `None`, `upload_then_queue`
+            // notifies `ARENA_MADE`, never retries `make`, never schedules warm,
+            // and never drops under `QUEUE`.
+            let res = upload_then_queue(
+                len,
+                shared,
+                &q,
+                |st| allowed || st.bytes == 0,
+                |_, _| 1u32,
+                |want| {
+                    assert!(matches!(want, Want::Arena));
+                    calls += 1;
+                    None
+                },
+                |_| reap_called = true,
+                || warm_called = true,
+            );
+            assert_eq!(res, None);
+            assert_eq!(calls, 1, "shared={shared} allowed={allowed}: must not retry allocation");
+            assert!(!warm_called, "must not schedule warm after failure");
+            assert!(!reap_called);
+
+            // Also check single recheck after another maker installs space mid-flight.
+            let mq: Mutex<Option<Queue>> = Mutex::new(Some(Queue::default()));
+            let mut mcalls = 0usize;
+            let (out, warmed) = test_upload_then(
+                &mq,
+                len,
+                shared,
+                |st| allowed || st.bytes == 0,
+                |_, at| at,
+                |want| {
+                    assert!(matches!(want, Want::Arena));
+                    mcalls += 1;
+                    let mut g = mq.lock().unwrap();
+                    let st = g.as_mut().unwrap();
+                    st.bytes = 4 * PLACEMENT;
+                    st.epoch = 7;
+                    None
+                },
+            );
+            assert_eq!(mcalls, 1, "do not retry allocation");
+            assert!(!warmed, "must not warm after failed alloc");
+            assert_eq!(out, allowed.then_some(7));
+        }
+
+        // Oversized upload failure bypasses arena recheck immediately.
+        let big: Mutex<Option<Queue>> = Mutex::new(Some(Queue::default()));
+        let mut calls = 0usize;
+        let out = upload_then_queue(
+            OWN_UPLOAD + 1,
+            true,
+            &big,
+            |_| true,
+            |_, _| (),
+            |want| {
+                assert!(matches!(want, Want::Own(_)));
+                calls += 1;
+                None
+            },
+            |_| panic!("nothing to reap"),
+            || panic!("must not warm"),
+        );
+        assert_eq!(out, None);
+        assert_eq!(calls, 1);
     }
 }

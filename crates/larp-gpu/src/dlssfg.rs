@@ -1098,9 +1098,10 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<(u64
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
     let key = [depth_key, vectors_key];
+    let mut old_sets = Vec::new();
     let mut slot = held(&COPIES);
     if slot.sets.first().is_some_and(|c| c.made_for != key) {
-        slot.sets.clear();
+        old_sets = std::mem::take(&mut slot.sets);
         slot.next = 0;
         slot.generation = slot.generation.wrapping_add(1).max(1);
     }
@@ -1124,7 +1125,10 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<(u64
         let i = (slot.next + step) % count;
         if Arc::strong_count(&slot.sets[i]) == 1 || want == 1 {
             slot.next = (i + 1) % count;
-            return Some((generation, slot.sets[i].clone()));
+            let chosen = slot.sets[i].clone();
+            drop(slot);
+            drop(old_sets);
+            return Some((generation, chosen));
         }
     }
     let like = |mut desc: D3D12_RESOURCE_DESC| {
@@ -1132,11 +1136,18 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<(u64
         desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         desc
     };
-    let made = Arc::new(InputCopies {
-        depth: texture(&like(depth_desc), INPUT_REST)?,
-        vectors: texture(&like(vectors_desc), INPUT_REST)?,
-        made_for: key,
-    });
+    let made = match (texture(&like(depth_desc), INPUT_REST), texture(&like(vectors_desc), INPUT_REST)) {
+        (Some(depth), Some(vectors)) => Arc::new(InputCopies {
+            depth,
+            vectors,
+            made_for: key,
+        }),
+        _ => {
+            drop(slot);
+            drop(old_sets);
+            return None;
+        }
+    };
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
         depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
@@ -1147,6 +1158,8 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<(u64
         slot.sets.push(made.clone());
     }
     slot.next = slot.sets.len().max(1) % cap.max(1);
+    drop(slot);
+    drop(old_sets);
     Some((generation, made))
 }
 
@@ -2307,6 +2320,54 @@ fn fence_device_removed(done: u64) -> bool {
 #[inline]
 fn fence_done_reached(done: u64, target: u64) -> bool {
     !fence_device_removed(done) && done >= target
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Finished(u64);
+
+fn completion(value: u64) -> Option<Finished> {
+    (!fence_device_removed(value)).then_some(Finished(value))
+}
+
+// An inactive presenter can still have tag lists in flight. Take the whole
+// pool after the last submission so the caller can drop it unlocked
+// (`01-vodka cb6da9f2`, `#5407`).
+fn take_stopped_lists<T>(finished: Finished, sent: u64, lists: &mut Vec<T>) -> Option<Vec<T>> {
+    (finished.0 >= sent).then(|| std::mem::take(lists))
+}
+
+impl Presenting {
+    fn reap(&mut self) -> Option<Finished> {
+        // SAFETY: our fence; `u64::MAX` (device removed) returns `None`.
+        let value = unsafe { self.fence.GetCompletedValue() };
+        let done = completion(value)?;
+        self.retiring.retain(|(target, _)| *target > done.0);
+        Some(done)
+    }
+
+    fn release_images(&mut self) {
+        self.retiring.clear();
+        self.pictures = None;
+        self.unsettled.clear();
+        self.car = None;
+    }
+}
+
+fn release_stopped_skodar_side() {
+    let mut dlss = held(&SKODAR_SIDE);
+    if let Some(side) = dlss.as_mut()
+        && (!side.lists.is_empty()
+            || !side.retiring.is_empty()
+            || side.pictures.is_some()
+            || !side.unsettled.is_empty()
+            || side.car.is_some())
+        && let Some(done) = side.reap()
+        && let Some(lists) = take_stopped_lists(done, side.sent, &mut side.lists)
+    {
+        side.release_images();
+        drop(dlss);
+        drop(lists);
+    }
 }
 
 /// Takes `slot` out so the pacer sees `None` while waiting outside the lock;
@@ -3712,6 +3773,7 @@ pub(crate) fn present_with_descs(
             reflex,
         );
     }
+    release_stopped_skodar_side();
     if target.1 == 0 && !armed() && !DRAIN_PENDING.load(Acquire) {
         // Off, and nothing of ours is left.
         return false;
@@ -6407,5 +6469,22 @@ mod fg_mv_and_generation_tests {
         st.finish(dlss, None);
         assert_eq!(st.inflight, None);
         assert!(st.take_ready(dlss).is_none());
+    }
+
+    #[test]
+    fn stopped_dlss_lists_wait_for_the_last_signal() {
+        use super::{completion, take_stopped_lists};
+        use std::sync::Arc;
+        let mut lists = vec![Arc::new(1), Arc::new(2)];
+        let refs = [Arc::downgrade(&lists[0]), Arc::downgrade(&lists[1])];
+        for value in [0, 1, u64::MAX] {
+            assert!(completion(value).and_then(|done| take_stopped_lists(done, 2, &mut lists)).is_none());
+            assert_eq!(lists.len(), 2);
+        }
+        let detached = take_stopped_lists(completion(2).unwrap(), 2, &mut lists).unwrap();
+        assert!(lists.is_empty());
+        assert!(refs.iter().all(|r| r.upgrade().is_some()));
+        drop(detached);
+        assert!(refs.iter().all(|r| r.upgrade().is_none()));
     }
 }
