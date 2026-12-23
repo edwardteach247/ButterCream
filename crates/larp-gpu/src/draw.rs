@@ -21675,10 +21675,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let &ListEntryCtx { list, stores, .. } = ctx;
-        let cold_view = match stage::finish_take_ctx_ref(r, &self.live, stage_ctx, kept_hint) {
+        let (got, deferred_tls) = stage::finish_take_ctx_ref_defer(r, &self.live, stage_ctx, kept_hint);
+        let cold_view = match got {
             Got::Staged(taken) => {
                 #[cfg(not(feature = "diagnostics"))]
-                if read && matches!(kept_hint, stage::QuickHint::Kept(_) | stage::QuickHint::None) {
+                if read && matches!(kept_hint, stage::QuickHint::None) {
                     taken.prefetch_target();
                 }
                 if let Some(t) = touched_counts.as_deref_mut() {
@@ -21714,6 +21715,9 @@ impl State {
                     let (named, ready) = self.seen.named_and_ready(n, kind);
                     count_view(if named { Sight::Repeat } else { Sight::First });
                     if named && let Some(lasts) = ready {
+                        if let Some(d) = deferred_tls {
+                            stage_ctx.commit_deferred_tls(d);
+                        }
                         #[cfg(feature = "diagnostics")]
                         {
                             drawstat::add(drawstat::LIST_STAGED, 1);
@@ -21780,6 +21784,9 @@ impl State {
                 } else {
                     None
                 };
+                if let Some(d) = deferred_tls {
+                    stage_ctx.commit_deferred_tls(d);
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     drawstat::add(drawstat::LIST_STAGED, 1);
