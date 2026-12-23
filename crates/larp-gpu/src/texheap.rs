@@ -74,6 +74,21 @@ fn spare_pool_enabled() -> bool {
     spare_target_env() != Some(0)
 }
 
+/// Burn-in kill-switch for RTDS + sharded-small spare prewarming, priority
+/// replenishment, and 8 GB VRAM large-bucket gating (`LARP_TEXHEAP_PREWARM_RTDS`,
+/// default ON; `0|off|false|no` restores legacy `non_small_planned` / 4-small behavior).
+fn parse_prewarm_rtds(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn prewarm_rtds_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_prewarm_rtds(std::env::var("LARP_TEXHEAP_PREWARM_RTDS").ok().as_deref()))
+}
+
 #[inline]
 fn warmer_count() -> usize {
     if crate::cpus::usable() >= 8 { 3 } else { 1 }
@@ -201,6 +216,13 @@ fn adaptive_spare_target(env_override: Option<usize>, used_pct: Option<u32>, ava
 const SPARE_HYSTERESIS_BYTES: u64 = 256 << 20;
 static LAST_SPARE_TARGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LAST_MAY_GROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static LAST_LOW_VRAM: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free cached `cardmem::low_vram()` safe under `D3D12MA::BlockVector::m_Mutex`.
+#[inline]
+fn cached_low_vram() -> bool {
+    LAST_LOW_VRAM.load(Ordering::Relaxed)
+}
 
 /// Lock-free spare target safe to call while `D3D12MA::BlockVector::m_Mutex` is held
 /// (`larp_texheap_take_spare`): never invokes `cardmem::may_grow()`, `cardmem::over_target()`,
@@ -271,6 +293,7 @@ fn effective_spare_target() -> usize {
     let vram_headroom_2g = figures.is_some_and(|f| f.budget.saturating_sub(f.used) >= (2u64 << 30));
     let may_grow = crate::cardmem::may_grow(block_size());
     LAST_MAY_GROW.store(may_grow, Ordering::Relaxed);
+    LAST_LOW_VRAM.store(crate::cardmem::low_vram(), Ordering::Relaxed);
     let settling = crate::cardmem::settling();
     let trim_active = TRIM_EXCESS.load(Ordering::Acquire) > 0;
     let over_target = crate::cardmem::over_target();
@@ -351,6 +374,13 @@ static SPARE_HITS: AtomicU64 = AtomicU64::new(0);
 static SPARE_RECYCLED: AtomicU64 = AtomicU64::new(0);
 static SPARE_MISSES: AtomicU64 = AtomicU64::new(0);
 static SPARE_BYTES: AtomicU64 = AtomicU64::new(0);
+// Stage 0 per-category spare telemetry (`[RegNonRtds, RegRtds, Small, Large]`).
+static SPARE_HITS_BY_KIND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SPARE_MISSES_BY_KIND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SPARE_WARMED_BY_KIND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SPARE_DROPPED_POST: AtomicU64 = AtomicU64::new(0);
+static SPARE_MAY_GROW_DENIED: AtomicU64 = AtomicU64::new(0);
+static SPARE_CREATE_FAIL: AtomicU64 = AtomicU64::new(0);
 /// Excess VRAM bytes to trim off idle spare heaps (0 = no trim requested).
 static TRIM_EXCESS: AtomicU64 = AtomicU64::new(0);
 /// True while at least one known bucket is below its spare target (fast-path
@@ -420,8 +450,15 @@ fn small_block_size() -> u64 {
 }
 
 #[inline]
+const fn large_block_size_for(block: u64) -> u64 {
+    let doubled = block.saturating_mul(2);
+    let floor = 64 << 20;
+    if doubled > floor { doubled } else { floor }
+}
+
+#[inline]
 fn large_block_size() -> u64 {
-    (block_size().saturating_mul(2)).max(64 << 20)
+    large_block_size_for(block_size())
 }
 
 #[inline]
@@ -429,27 +466,47 @@ fn is_pooled_block_size(size: u64) -> bool {
     size == block_size() || size == large_block_size() || size == small_block_size()
 }
 
-#[inline]
-fn warm_priority_key(planned: usize, rtds: bool, size: u64, regular_block: u64) -> (bool, usize, bool, bool) {
-    let is_regular_non_rtds = !rtds && size == regular_block;
-    // Keep 1 warm spare in every active bucket first (preventing cold misses
-    // across small/large/RTDS pools), then prioritize regular non-RTDS spares
-    // (~95% of streamed textures) ahead of 2nd spares in secondary buckets.
-    let defer = !is_regular_non_rtds && planned >= 1;
-    (defer, planned, rtds, size != regular_block)
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum SpareKind {
+    RegNonRtds = 0,
+    RegRtds = 1,
+    Small = 2,
+    Large = 3,
+}
+
+impl SpareKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::RegNonRtds => "reg_non_rtds",
+            Self::RegRtds => "reg_rtds",
+            Self::Small => "small",
+            Self::Large => "large",
+        }
+    }
 }
 
 #[inline]
-fn bucket_target_for(spec: SpareSpec, effective_base: usize, has_rtds: bool, regular_block: u64) -> usize {
+fn spare_kind(spec: SpareSpec, regular_block: u64) -> SpareKind {
     if spec.size > regular_block {
-        // Large / MSAA pools (> block, up to max(2*block, 64 MiB)): keep at most 1
-        // pre-warmed spare per bucket while headroom allows (`effective_base >= 4`).
-        return usize::from(effective_base >= 4);
+        SpareKind::Large
+    } else if !is_rtds(spec) && spec.size < regular_block {
+        SpareKind::Small
+    } else if is_rtds(spec) {
+        SpareKind::RegRtds
+    } else {
+        SpareKind::RegNonRtds
     }
-    if spec.size < regular_block {
-        // Sharded small (<=128 KiB) non-RT/DS pools (`small_block`, 4-16 MiB):
-        // keep 4 warm spares when headroom is comfortable (`effective_base >= 6`,
-        // <= 32 MiB on 32 MiB blocks), tapering 4 -> 2 -> 1 -> 0 as pressure rises.
+}
+
+#[inline]
+fn is_large_bucket(spec: SpareSpec, regular_block: u64) -> bool {
+    spec.size > regular_block
+}
+
+#[inline]
+fn small_bucket_target(effective_base: usize, low_vram: bool, prewarm_rtds: bool) -> usize {
+    if !prewarm_rtds {
         return if effective_base >= 6 {
             4
         } else if effective_base >= 4 {
@@ -459,6 +516,95 @@ fn bucket_target_for(spec: SpareSpec, effective_base: usize, has_rtds: bool, reg
         } else {
             0
         };
+    }
+    if low_vram {
+        // 8 GB GPUs (`low_vram = true`) run only 1+1 small shards (1 cold pool):
+        // cap small spares tightly to avoid bloating VRAM or triggering eviction/spill.
+        if effective_base >= 6 {
+            2
+        } else if effective_base >= 4 {
+            1
+        } else {
+            0
+        }
+    } else if effective_base >= 6 {
+        // >= 10 GiB GPUs run 4+2 small shards (5 cold pools): hold 6 warm spares
+        // (<= 48 MiB on 32 MiB blocks) to absorb simultaneous load/burst misses.
+        6
+    } else if effective_base >= 4 {
+        3
+    } else if effective_base >= 3 {
+        1
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn large_bucket_target(effective_base: usize, low_vram: bool, prewarm_rtds: bool) -> usize {
+    if !prewarm_rtds {
+        return usize::from(effective_base >= 4);
+    }
+    if low_vram {
+        // Never reserve idle 64 MiB large spares on 8 GB GPUs (`128 MiB` saved).
+        0
+    } else {
+        usize::from(effective_base >= 6)
+    }
+}
+
+#[inline]
+fn warm_priority_key_for(
+    planned: usize,
+    rtds: bool,
+    size: u64,
+    regular_block: u64,
+    prewarm_rtds: bool,
+) -> (u8, usize, bool, bool) {
+    let is_regular_non_rtds = !rtds && size == regular_block;
+    let is_regular_rtds = rtds && size == regular_block;
+    let is_small = !rtds && size < regular_block;
+    if !prewarm_rtds {
+        let defer = u8::from(!is_regular_non_rtds && planned >= 1);
+        return (defer, planned, rtds, size != regular_block);
+    }
+    // Tier 0: 1 spare in every active bucket first.
+    // Tier 1: small non-RT/DS burst depth (tiny) + 2nd regular RT/DS spare (32 MiB 0x84)
+    //         before filling regular non-RT/DS past 1 (prevents RTDS/small starvation).
+    // Tier 2: regular non-RT/DS & remaining regular RT/DS spares balanced by depth.
+    // Tier 3: large/MSAA overflow spares.
+    let tier = if planned == 0 {
+        0
+    } else if is_small || (is_regular_rtds && planned < 2) {
+        1
+    } else if is_regular_non_rtds || is_regular_rtds {
+        2
+    } else {
+        3
+    };
+    (tier, planned, rtds, size != regular_block)
+}
+
+#[cfg(test)]
+#[inline]
+fn warm_priority_key(planned: usize, rtds: bool, size: u64, regular_block: u64) -> (u8, usize, bool, bool) {
+    warm_priority_key_for(planned, rtds, size, regular_block, false)
+}
+
+#[inline]
+fn bucket_target_for_tier(
+    spec: SpareSpec,
+    effective_base: usize,
+    has_rtds: bool,
+    regular_block: u64,
+    low_vram: bool,
+    prewarm_rtds: bool,
+) -> usize {
+    if is_large_bucket(spec, regular_block) {
+        return large_bucket_target(effective_base, low_vram, prewarm_rtds);
+    }
+    if spec.size < regular_block {
+        return small_bucket_target(effective_base, low_vram, prewarm_rtds);
     }
     let rtds_share = if effective_base >= 10 {
         3
@@ -478,18 +624,50 @@ fn bucket_target_for(spec: SpareSpec, effective_base: usize, has_rtds: bool, reg
     }
 }
 
+#[cfg(test)]
+#[inline]
+fn bucket_target_for(spec: SpareSpec, effective_base: usize, has_rtds: bool, regular_block: u64) -> usize {
+    bucket_target_for_tier(spec, effective_base, has_rtds, regular_block, false, false)
+}
+
 #[inline]
 fn is_small_bucket(spec: SpareSpec, regular_block: u64) -> bool {
     !is_rtds(spec) && spec.size < regular_block
 }
 
-/// Whether `spec` may warm another spare heap given the non-small
-/// (`regular` + `large`) planned count vs `effective`.
-/// Small non-RT/DS buckets (`4–16 MiB`, capped at `<= 4` spares) use their own
-/// bounded allowance instead of competing with `regular_non_rtds + rtds == effective`,
-/// which otherwise permanently starves small-bucket refills once regular pools
-/// fill `effective`. Still gated by `bucket_target_for(...) > 0`, `TRIM_EXCESS == 0`,
-/// and off-lock `cardmem::may_grow(req_bytes)`.
+/// Whether `spec` counts against the shared `effective` regular spare quota.
+/// Small non-RT/DS buckets (`4–16 MiB`) always carry their own bounded cap;
+/// when `prewarm_rtds` is enabled, large (`> regular_block`) buckets also carry
+/// their own VRAM-gated cap so they never steal slots from regular `0x84` RTDS
+/// or `0x1044` non-RT/DS pools.
+#[inline]
+fn counts_in_group_quota(spec: SpareSpec, regular_block: u64, prewarm_rtds: bool) -> bool {
+    !is_small_bucket(spec, regular_block) && !(prewarm_rtds && is_large_bucket(spec, regular_block))
+}
+
+/// Whether `spec` may warm another spare heap given the group (`regular` when
+/// `prewarm_rtds`, else `regular + large`) planned count vs `effective`.
+#[inline]
+fn bucket_needs_warm_for(
+    spec: SpareSpec,
+    planned_here: usize,
+    cap: usize,
+    group_planned: usize,
+    effective: usize,
+    regular_block: u64,
+    prewarm_rtds: bool,
+) -> bool {
+    if planned_here >= cap {
+        return false;
+    }
+    if counts_in_group_quota(spec, regular_block, prewarm_rtds) {
+        group_planned < effective
+    } else {
+        true
+    }
+}
+
+#[cfg(test)]
 #[inline]
 fn bucket_needs_warm(
     spec: SpareSpec,
@@ -499,18 +677,32 @@ fn bucket_needs_warm(
     effective: usize,
     regular_block: u64,
 ) -> bool {
-    if planned_here >= cap {
-        return false;
-    }
-    if is_small_bucket(spec, regular_block) {
-        true
-    } else {
-        non_small_planned < effective
-    }
+    bucket_needs_warm_for(spec, planned_here, cap, non_small_planned, effective, regular_block, false)
 }
 
 /// Whether a newly minted or recycled heap matching `spec` may be retained in
-/// its spare bucket under `effective` (matching [`bucket_needs_warm`] accounting).
+/// its spare bucket under `effective` (matching [`bucket_needs_warm_for`] accounting).
+#[inline]
+fn bucket_can_store_for(
+    spec: SpareSpec,
+    heaps_here: usize,
+    cap: usize,
+    group_heaps: usize,
+    effective: usize,
+    regular_block: u64,
+    prewarm_rtds: bool,
+) -> bool {
+    if heaps_here >= cap {
+        return false;
+    }
+    if counts_in_group_quota(spec, regular_block, prewarm_rtds) {
+        group_heaps < effective
+    } else {
+        true
+    }
+}
+
+#[cfg(test)]
 #[inline]
 fn bucket_can_store(
     spec: SpareSpec,
@@ -520,35 +712,69 @@ fn bucket_can_store(
     effective: usize,
     regular_block: u64,
 ) -> bool {
-    if heaps_here >= cap {
-        return false;
-    }
-    if is_small_bucket(spec, regular_block) {
-        true
-    } else {
-        non_small_heaps < effective
-    }
+    bucket_can_store_for(spec, heaps_here, cap, non_small_heaps, effective, regular_block, false)
 }
 
 #[inline]
-fn adaptive_cap_bytes(effective: usize, regular_block: u64) -> u64 {
-    let small_cap = if effective >= 6 {
-        4u64
-    } else if effective >= 4 {
-        2u64
-    } else if effective >= 3 {
-        1u64
+fn adaptive_cap_bytes_for(effective: usize, regular_block: u64, low_vram: bool, prewarm_rtds: bool) -> u64 {
+    let small_bytes = (small_bucket_target(effective, low_vram, prewarm_rtds) as u64)
+        .saturating_mul(small_block_size_for(regular_block));
+    let large_bytes = if prewarm_rtds && large_bucket_target(effective, low_vram, true) > 0 {
+        2u64.saturating_mul(large_block_size_for(regular_block))
     } else {
         0u64
     };
     (effective as u64)
         .saturating_mul(regular_block)
-        .saturating_add(small_cap.saturating_mul(small_block_size_for(regular_block)))
+        .saturating_add(small_bytes)
+        .saturating_add(large_bytes)
+}
+
+#[cfg(test)]
+#[inline]
+fn adaptive_cap_bytes(effective: usize, regular_block: u64) -> u64 {
+    adaptive_cap_bytes_for(effective, regular_block, false, false)
 }
 
 #[inline]
 fn bucket_target(spec: SpareSpec, effective_base: usize, has_rtds: bool) -> usize {
-    bucket_target_for(spec, effective_base, has_rtds, block_size())
+    bucket_target_for_tier(
+        spec,
+        effective_base,
+        has_rtds,
+        block_size(),
+        cached_low_vram(),
+        prewarm_rtds_enabled(),
+    )
+}
+
+fn log_spare_stats(reason: &'static str) {
+    tracing::info!(
+        target: "larp_gpu::texheap",
+        reason,
+        prewarm_rtds = prewarm_rtds_enabled(),
+        low_vram = cached_low_vram(),
+        hits_total = SPARE_HITS.load(Ordering::Relaxed),
+        misses_total = SPARE_MISSES.load(Ordering::Relaxed),
+        recycled = SPARE_RECYCLED.load(Ordering::Relaxed),
+        hits_reg_non_rtds = SPARE_HITS_BY_KIND[SpareKind::RegNonRtds as usize].load(Ordering::Relaxed),
+        hits_reg_rtds = SPARE_HITS_BY_KIND[SpareKind::RegRtds as usize].load(Ordering::Relaxed),
+        hits_small = SPARE_HITS_BY_KIND[SpareKind::Small as usize].load(Ordering::Relaxed),
+        hits_large = SPARE_HITS_BY_KIND[SpareKind::Large as usize].load(Ordering::Relaxed),
+        misses_reg_non_rtds = SPARE_MISSES_BY_KIND[SpareKind::RegNonRtds as usize].load(Ordering::Relaxed),
+        misses_reg_rtds = SPARE_MISSES_BY_KIND[SpareKind::RegRtds as usize].load(Ordering::Relaxed),
+        misses_small = SPARE_MISSES_BY_KIND[SpareKind::Small as usize].load(Ordering::Relaxed),
+        misses_large = SPARE_MISSES_BY_KIND[SpareKind::Large as usize].load(Ordering::Relaxed),
+        warmed_reg_non_rtds = SPARE_WARMED_BY_KIND[SpareKind::RegNonRtds as usize].load(Ordering::Relaxed),
+        warmed_reg_rtds = SPARE_WARMED_BY_KIND[SpareKind::RegRtds as usize].load(Ordering::Relaxed),
+        warmed_small = SPARE_WARMED_BY_KIND[SpareKind::Small as usize].load(Ordering::Relaxed),
+        warmed_large = SPARE_WARMED_BY_KIND[SpareKind::Large as usize].load(Ordering::Relaxed),
+        dropped_post = SPARE_DROPPED_POST.load(Ordering::Relaxed),
+        may_grow_denied = SPARE_MAY_GROW_DENIED.load(Ordering::Relaxed),
+        create_fail = SPARE_CREATE_FAIL.load(Ordering::Relaxed),
+        idle_mb = SPARE_BYTES.load(Ordering::Relaxed) >> 20,
+        "texheap_spare_stats"
+    );
 }
 
 /// Signals the background prewarmer thread to gradually trim idle spare heaps
@@ -574,7 +800,12 @@ pub(crate) fn maybe_trim_to_adaptive() {
     if bytes == 0 {
         return;
     }
-    let cap_bytes = adaptive_cap_bytes(effective_spare_target(), block_size());
+    let cap_bytes = adaptive_cap_bytes_for(
+        effective_spare_target(),
+        block_size(),
+        cached_low_vram(),
+        prewarm_rtds_enabled(),
+    );
     if bytes > cap_bytes
         && let Some(pool) = SPARE_POOL.get()
     {
@@ -663,10 +894,11 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 }
                                 let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
                                 let regular_block = block_size();
+                                let prewarm_rtds = prewarm_rtds_enabled();
                                 let mut to_drop = Vec::new();
                                 let mut dropped_bytes = 0u64;
                                 // First trim any bucket strictly above its own target (e.g.
-                                // small bucket tapering 2 -> 1 -> 0, or RT/DS share shrinking).
+                                // small bucket tapering, large gated off on 8 GB, or RT/DS share shrinking).
                                 for b in &mut st.buckets {
                                     let cap = bucket_target(b.spec, effective, has_rtds);
                                     while b.heaps.len() > cap {
@@ -678,20 +910,24 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                         }
                                     }
                                 }
-                                // Then enforce the non-small (`regular` + `large`) cap <= `effective`.
-                                let non_small_heaps: usize = st
+                                // Then enforce the quota-group (`regular` when `prewarm_rtds`, else
+                                // `regular` + `large`) cap <= `effective`.
+                                let group_heaps: usize = st
                                     .buckets
                                     .iter()
-                                    .filter(|b| !is_small_bucket(b.spec, regular_block))
+                                    .filter(|b| counts_in_group_quota(b.spec, regular_block, prewarm_rtds))
                                     .map(|b| b.heaps.len())
                                     .sum();
-                                if non_small_heaps > effective {
-                                    let drop_n = non_small_heaps - effective;
+                                if group_heaps > effective {
+                                    let drop_n = group_heaps - effective;
                                     for _ in 0..drop_n {
                                         if let Some(b) = st
                                             .buckets
                                             .iter_mut()
-                                            .filter(|b| !is_small_bucket(b.spec, regular_block) && !b.heaps.is_empty())
+                                            .filter(|b| {
+                                                counts_in_group_quota(b.spec, regular_block, prewarm_rtds)
+                                                    && !b.heaps.is_empty()
+                                            })
                                             .max_by_key(|b| {
                                                 let excess_here = b
                                                     .heaps
@@ -719,19 +955,14 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                                     continue;
                                 }
-                                let non_small_planned: usize = st
+                                let group_planned: usize = st
                                     .buckets
                                     .iter()
-                                    .filter(|b| !is_small_bucket(b.spec, regular_block))
+                                    .filter(|b| counts_in_group_quota(b.spec, regular_block, prewarm_rtds))
                                     .map(|b| b.heaps.len() + b.in_flight)
                                     .sum();
                                 let in_flight_bytes: u64 =
                                     st.buckets.iter().map(|b| (b.in_flight as u64).saturating_mul(b.spec.size)).sum();
-                                // Fill every active bucket to 1 warm spare first, then prioritize
-                                // regular non-RTDS (~95% of streamed textures) before 2nd spares.
-                                // Small non-RT/DS buckets (4-16 MiB, <= 2 spares) use their own
-                                // bounded allowance so `regular_non_rtds + rtds == effective`
-                                // never permanently starves them.
                                 let needed = st
                                     .buckets
                                     .iter()
@@ -739,16 +970,23 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     .filter_map(|(i, b)| {
                                         let t = bucket_target(b.spec, effective, has_rtds);
                                         let planned = b.heaps.len() + b.in_flight;
-                                        bucket_needs_warm(
+                                        bucket_needs_warm_for(
                                             b.spec,
                                             planned,
                                             t,
-                                            non_small_planned,
+                                            group_planned,
                                             effective,
                                             regular_block,
+                                            prewarm_rtds,
                                         )
                                         .then_some((
-                                            warm_priority_key(planned, is_rtds(b.spec), b.spec.size, regular_block),
+                                            warm_priority_key_for(
+                                                planned,
+                                                is_rtds(b.spec),
+                                                b.spec.size,
+                                                regular_block,
+                                                prewarm_rtds,
+                                            ),
                                             planned,
                                             is_rtds(b.spec),
                                             i,
@@ -773,6 +1011,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     if crate::cardmem::may_grow(req_bytes) {
                                         break (spec, target);
                                     }
+                                    SPARE_MAY_GROW_DENIED.fetch_add(1, Ordering::Relaxed);
                                     st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                                     st.warming_workers = st.warming_workers.saturating_sub(1);
                                     if let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec) {
@@ -808,7 +1047,20 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 match crate::residency::create_resident_heap(&host.device, &desc, prio) {
                                     Ok(h) => Some(h),
                                     Err(e) => {
-                                        let _ = crate::heaps::creation_lost(&e, "a prewarmed texture heap's creation");
+                                        let fails = SPARE_CREATE_FAIL.fetch_add(1, Ordering::Relaxed) + 1;
+                                        if !crate::heaps::creation_lost(&e, "a prewarmed texture heap's creation")
+                                            && fails <= 8
+                                        {
+                                            tracing::warn!(
+                                                target: "larp_gpu::texheap",
+                                                fails,
+                                                size_mb = spec.size >> 20,
+                                                alignment = spec.alignment,
+                                                flags = format_args!("{:#x}", spec.flags),
+                                                error = %e,
+                                                "texheap_spare_create_fail"
+                                            );
+                                        }
                                         None
                                     }
                                 }
@@ -828,28 +1080,33 @@ fn spare_pool() -> &'static Arc<SparePool> {
                             }
                             if let Some(h) = made_heap {
                                 let regular_block = block_size();
+                                let prewarm_rtds = prewarm_rtds_enabled();
                                 let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
                                 let post_cap = bucket_target(spec, post_effective, has_rtds).min(target);
-                                let non_small_heaps: usize = st
+                                let group_heaps: usize = st
                                     .buckets
                                     .iter()
-                                    .filter(|b| !is_small_bucket(b.spec, regular_block))
+                                    .filter(|b| counts_in_group_quota(b.spec, regular_block, prewarm_rtds))
                                     .map(|b| b.heaps.len())
                                     .sum();
                                 if TRIM_EXCESS.load(Ordering::Acquire) == 0
                                     && let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec)
-                                    && bucket_can_store(
+                                    && bucket_can_store_for(
                                         spec,
                                         b.heaps.len(),
                                         post_cap,
-                                        non_small_heaps,
+                                        group_heaps,
                                         post_effective,
                                         regular_block,
+                                        prewarm_rtds,
                                     )
                                 {
                                     b.heaps.push(h);
                                     SPARE_BYTES.fetch_add(spec.size, Ordering::Relaxed);
+                                    SPARE_WARMED_BY_KIND[spare_kind(spec, regular_block) as usize]
+                                        .fetch_add(1, Ordering::Relaxed);
                                 } else {
+                                    SPARE_DROPPED_POST.fetch_add(1, Ordering::Relaxed);
                                     drop_outside = Some(h);
                                 }
                             }
@@ -895,17 +1152,26 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
     let wake_for_garbage = {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
         let regular_block = block_size();
-        let non_small_heaps: usize = st
+        let prewarm_rtds = prewarm_rtds_enabled();
+        let group_heaps: usize = st
             .buckets
             .iter()
-            .filter(|b| !is_small_bucket(b.spec, regular_block))
+            .filter(|b| counts_in_group_quota(b.spec, regular_block, prewarm_rtds))
             .map(|b| b.heaps.len())
             .sum();
         let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
         let cap = bucket_target(spec, effective, has_rtds);
         if under_target
             && let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec)
-            && bucket_can_store(spec, b.heaps.len(), cap, non_small_heaps, effective, regular_block)
+            && bucket_can_store_for(
+                spec,
+                b.heaps.len(),
+                cap,
+                group_heaps,
+                effective,
+                regular_block,
+                prewarm_rtds,
+            )
         {
             b.heaps.push(heap);
             SPARE_BYTES.fetch_add(spec.size, Ordering::Relaxed);
@@ -934,8 +1200,11 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
         return std::ptr::null_mut();
     }
     let spec = SpareSpec { size, alignment, flags };
+    let regular_block = block_size();
+    let kind = spare_kind(spec, regular_block);
+    let prewarm_rtds = prewarm_rtds_enabled();
     let pool = spare_pool();
-    let (popped, target) = {
+    let (popped, target, cap, in_flight) = {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
         let idx = match st.buckets.iter().position(|b| b.spec == spec) {
             Some(i) => i,
@@ -958,17 +1227,25 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
         // write lock, so calling `cardmem::may_grow()` -> `look_full()` -> `empty_bytes()`
         // would self-deadlock on `m_Mutex`. `larp-texheap-warm` refreshes the target off-lock.
         let effective = cached_spare_target();
-        let regular_block = block_size();
-        let non_small_planned: usize = st
+        let group_planned: usize = st
             .buckets
             .iter()
-            .filter(|b| !is_small_bucket(b.spec, regular_block))
+            .filter(|b| counts_in_group_quota(b.spec, regular_block, prewarm_rtds))
             .map(|b| b.heaps.len() + b.in_flight)
             .sum();
         let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
         let cap = bucket_target(spec, effective, has_rtds);
-        let planned_here = st.buckets[idx].heaps.len() + st.buckets[idx].in_flight;
-        let need_more = bucket_needs_warm(spec, planned_here, cap, non_small_planned, effective, regular_block);
+        let in_flight = st.buckets[idx].in_flight;
+        let planned_here = st.buckets[idx].heaps.len() + in_flight;
+        let need_more = bucket_needs_warm_for(
+            spec,
+            planned_here,
+            cap,
+            group_planned,
+            effective,
+            regular_block,
+            prewarm_rtds,
+        );
         if need_more {
             SPARE_NEEDED.store(true, Ordering::Relaxed);
         }
@@ -977,32 +1254,50 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
         if need_wake {
             pool.wake.notify_all();
         }
-        (popped, effective)
+        (popped, effective, cap, in_flight)
     };
     match popped {
         Some(heap) => {
             let hits = SPARE_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+            SPARE_HITS_BY_KIND[kind as usize].fetch_add(1, Ordering::Relaxed);
             if hits == 1 {
                 tracing::info!(
                     target,
-                    block_mb = block_size() >> 20,
+                    block_mb = regular_block >> 20,
+                    prewarm_rtds,
+                    low_vram = cached_low_vram(),
                     "placed textures: async spare texture heap pool active (LARP_TEXHEAP_SPARES)"
                 );
+                log_spare_stats("first_hit");
+            } else if hits.is_multiple_of(32) {
+                log_spare_stats("periodic");
             }
             heap.into_raw()
         }
         None => {
             let misses = SPARE_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+            let kind_misses = SPARE_MISSES_BY_KIND[kind as usize].fetch_add(1, Ordering::Relaxed) + 1;
             if SPARE_HITS.load(Ordering::Relaxed) > 0 && crate::hitch::enabled() && misses <= 32 {
                 tracing::warn!(
                     target: "larp_gpu::hitch",
                     misses,
+                    kind = kind.label(),
+                    kind_misses,
                     hits = SPARE_HITS.load(Ordering::Relaxed),
                     recycled = SPARE_RECYCLED.load(Ordering::Relaxed),
                     size = format_args!("{size:#x}"),
                     size_mb = size >> 20,
                     alignment,
                     flags = format_args!("{flags:#x}"),
+                    effective = target,
+                    cap,
+                    in_flight,
+                    warmed = SPARE_WARMED_BY_KIND[kind as usize].load(Ordering::Relaxed),
+                    dropped_post = SPARE_DROPPED_POST.load(Ordering::Relaxed),
+                    may_grow_denied = SPARE_MAY_GROW_DENIED.load(Ordering::Relaxed),
+                    create_fail = SPARE_CREATE_FAIL.load(Ordering::Relaxed),
+                    low_vram = cached_low_vram(),
+                    prewarm_rtds,
                     may_grow = LAST_MAY_GROW.load(Ordering::Relaxed),
                     "texheap_spare_miss: synchronous CreateHeap fallback"
                 );
@@ -1561,33 +1856,36 @@ fn preseed_boot_spares(block: u64) {
     if !spare_pool_enabled() {
         return;
     }
-    // Wave B.5 (Wall V2-20): Pre-seed both regular block buckets AND
-    // `large_block_size()` buckets (when `effective_spare_target() >= 4`) so
-    // early MSAA / large render-target allocations hit pre-warmed resident heaps
-    // instead of stalling synchronously on frame 5.
+    let low_vram = crate::cardmem::low_vram();
+    LAST_LOW_VRAM.store(low_vram, Ordering::Relaxed);
+    let prewarm_rtds = prewarm_rtds_enabled();
+    let effective = effective_spare_target();
+    let small = small_block_size_for(block);
+    let large = large_block_size_for(block);
+    let small_cap = small_bucket_target(effective, low_vram, prewarm_rtds);
+    let large_cap = large_bucket_target(effective, low_vram, prewarm_rtds);
+    let rtds_spec = SpareSpec {
+        size: block,
+        alignment: 4 << 20,
+        // Match `d3d12ma/shim.cpp`: RT/DS pools omit `CREATE_NOT_ZEROED` (`id=1422`).
+        flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32,
+    };
     let mut specs = vec![
         SpareSpec {
             size: block,
             alignment: 64 << 10,
             flags: (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0 | D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0) as u32,
         },
-        SpareSpec {
-            size: block,
-            alignment: 4 << 20,
-            // Match `d3d12ma/shim.cpp`: RT/DS pools omit `CREATE_NOT_ZEROED` (`id=1422`).
-            flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32,
-        },
+        rtds_spec,
     ];
-    let small = small_block_size_for(block);
-    if small < block {
+    if small < block && small_cap > 0 {
         specs.push(SpareSpec {
             size: small,
             alignment: 64 << 10,
             flags: (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0 | D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0) as u32,
         });
     }
-    let large = large_block_size();
-    if large > block && effective_spare_target() >= 4 {
+    if large > block && large_cap > 0 {
         specs.push(SpareSpec {
             size: large,
             alignment: 64 << 10,
@@ -1599,6 +1897,25 @@ fn preseed_boot_spares(block: u64) {
             flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32,
         });
     }
+    static BOOT_LOGGED: std::sync::Once = std::sync::Once::new();
+    BOOT_LOGGED.call_once(|| {
+        let reg_rtds_cap = bucket_target_for_tier(rtds_spec, effective, true, block, low_vram, prewarm_rtds);
+        let cap_mb = adaptive_cap_bytes_for(effective, block, low_vram, prewarm_rtds) >> 20;
+        tracing::info!(
+            target: "larp_gpu::texheap",
+            prewarm_rtds,
+            low_vram,
+            block_mb = block >> 20,
+            small_mb = small >> 20,
+            large_mb = large >> 20,
+            effective,
+            reg_rtds_cap,
+            small_cap,
+            large_cap,
+            cap_mb,
+            "texheap_prewarm_rtds: spare pool configured (LARP_TEXHEAP_PREWARM_RTDS)"
+        );
+    });
     let pool = spare_pool();
     {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2741,5 +3058,139 @@ mod tests {
             true
         });
         assert_eq!(pool.blocks, [[19, 32]]);
+    }
+
+    #[test]
+    fn prewarm_rtds_locks_8gb_vs_12gb_caps_bucket_matching_and_kill_switch() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
+        };
+        use super::{
+            SpareKind, SpareSpec, adaptive_cap_bytes_for, bucket_can_store_for, bucket_needs_warm_for,
+            bucket_target_for_tier, counts_in_group_quota, is_rtds, large_block_size_for,
+            parse_prewarm_rtds, small_block_size_for, spare_kind, warm_priority_key_for,
+        };
+
+        // Kill-switch parser (`LARP_TEXHEAP_PREWARM_RTDS`, default ON).
+        assert!(parse_prewarm_rtds(None));
+        assert!(parse_prewarm_rtds(Some("1")));
+        assert!(parse_prewarm_rtds(Some("on")));
+        assert!(!parse_prewarm_rtds(Some("0")));
+        assert!(!parse_prewarm_rtds(Some("off")));
+        assert!(!parse_prewarm_rtds(Some("FALSE")));
+        assert!(!parse_prewarm_rtds(Some("no")));
+
+        // Exact bucket matching for observed w17-d2-default misses:
+        // 8 MiB flags=0x1044, 32 MiB flags=0x1044, 32 MiB flags=0x84 align=4 MiB.
+        let b32 = 32u64 << 20;
+        let b8 = 8u64 << 20;
+        assert_eq!(small_block_size_for(b32), b8);
+        assert_eq!(large_block_size_for(b32), 64 << 20);
+        assert_eq!(large_block_size_for(b8), 64 << 20);
+
+        let non_rtds_flags = 0x1000 | (D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0 as u32);
+        let rtds_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32;
+        assert_eq!(non_rtds_flags, 0x1044);
+        assert_eq!(rtds_flags, 0x84);
+
+        let small_8m = SpareSpec { size: b8, alignment: 64 << 10, flags: non_rtds_flags };
+        let reg_32m = SpareSpec { size: b32, alignment: 64 << 10, flags: non_rtds_flags };
+        let rtds_32m = SpareSpec { size: b32, alignment: 4 << 20, flags: rtds_flags };
+        let large_64m = SpareSpec { size: 64 << 20, alignment: 64 << 10, flags: non_rtds_flags };
+        let large_rtds_64m = SpareSpec { size: 64 << 20, alignment: 4 << 20, flags: rtds_flags };
+
+        assert!(!is_rtds(small_8m));
+        assert!(!is_rtds(reg_32m));
+        assert!(is_rtds(rtds_32m));
+        assert!(!is_rtds(large_64m));
+        assert!(is_rtds(large_rtds_64m));
+
+        assert!(spare_kind(small_8m, b32) == SpareKind::Small);
+        assert!(spare_kind(reg_32m, b32) == SpareKind::RegNonRtds);
+        assert!(spare_kind(rtds_32m, b32) == SpareKind::RegRtds);
+        assert!(spare_kind(large_64m, b32) == SpareKind::Large);
+        assert!(spare_kind(large_rtds_64m, b32) == SpareKind::Large);
+
+        // 8 GB VRAM (`low_vram = true`): strictly leaner than legacy at every effective level.
+        for (eff, exp_reg, exp_rtds, exp_small, exp_large, exp_cap_mb) in [
+            (12usize, 9usize, 3usize, 2usize, 0usize, 400u64), // legacy: 480 MiB (-80 MiB)
+            (6, 4, 2, 2, 0, 208),                              // legacy: 352 MiB (-144 MiB)
+            (4, 2, 2, 1, 0, 136),                              // legacy: 208 MiB (-72 MiB)
+            (3, 2, 1, 0, 0, 96),                               // legacy: 104 MiB (-8 MiB)
+            (2, 1, 1, 0, 0, 64),
+            (1, 1, 0, 0, 0, 32),
+            (0, 0, 0, 0, 0, 0),
+        ] {
+            assert_eq!(bucket_target_for_tier(reg_32m, eff, true, b32, true, true), exp_reg);
+            assert_eq!(bucket_target_for_tier(rtds_32m, eff, true, b32, true, true), exp_rtds);
+            assert_eq!(bucket_target_for_tier(small_8m, eff, true, b32, true, true), exp_small);
+            assert_eq!(bucket_target_for_tier(large_64m, eff, true, b32, true, true), exp_large);
+            assert_eq!(bucket_target_for_tier(large_rtds_64m, eff, true, b32, true, true), exp_large);
+            assert_eq!(adaptive_cap_bytes_for(eff, b32, true, true), exp_cap_mb << 20);
+        }
+
+        // 12 GB VRAM (`low_vram = false`): full 6-spare 8 MiB burst coverage + unstarved RTDS 32 MiB
+        // + large gated off at eff <= 4 (saves 56 MiB at 83-91% VRAM vs legacy 208 MiB).
+        for (eff, exp_reg, exp_rtds, exp_small, exp_large, exp_cap_mb) in [
+            (12usize, 9usize, 3usize, 6usize, 1usize, 560u64),
+            (6, 4, 2, 6, 1, 368),
+            (4, 2, 2, 3, 0, 152),
+            (3, 2, 1, 1, 0, 104),
+            (2, 1, 1, 0, 0, 64),
+            (1, 1, 0, 0, 0, 32),
+            (0, 0, 0, 0, 0, 0),
+        ] {
+            assert_eq!(bucket_target_for_tier(reg_32m, eff, true, b32, false, true), exp_reg);
+            assert_eq!(bucket_target_for_tier(rtds_32m, eff, true, b32, false, true), exp_rtds);
+            assert_eq!(bucket_target_for_tier(small_8m, eff, true, b32, false, true), exp_small);
+            assert_eq!(bucket_target_for_tier(large_64m, eff, true, b32, false, true), exp_large);
+            assert_eq!(bucket_target_for_tier(large_rtds_64m, eff, true, b32, false, true), exp_large);
+            assert_eq!(adaptive_cap_bytes_for(eff, b32, false, true), exp_cap_mb << 20);
+        }
+
+        // Large buckets never steal regular slots when `prewarm_rtds = true`, but share quota when off.
+        assert!(!counts_in_group_quota(large_64m, b32, true));
+        assert!(counts_in_group_quota(large_64m, b32, false));
+        assert!(counts_in_group_quota(rtds_32m, b32, true));
+        assert!(counts_in_group_quota(reg_32m, b32, true));
+        assert!(!counts_in_group_quota(small_8m, b32, true));
+
+        assert!(bucket_needs_warm_for(large_64m, 0, 1, 12, 12, b32, true));
+        assert!(bucket_can_store_for(large_64m, 0, 1, 12, 12, b32, true));
+        assert!(!bucket_needs_warm_for(large_64m, 0, 1, 12, 12, b32, false));
+        assert!(!bucket_can_store_for(large_64m, 0, 1, 12, 12, b32, false));
+
+        // Kill-switch off (`prewarm_rtds = false`) restores legacy 4-small & eff>=4 large caps.
+        assert_eq!(bucket_target_for_tier(small_8m, 12, true, b32, false, false), 4);
+        assert_eq!(bucket_target_for_tier(small_8m, 12, true, b32, true, false), 4);
+        assert_eq!(bucket_target_for_tier(large_64m, 4, true, b32, true, false), 1);
+        assert_eq!(adaptive_cap_bytes_for(12, b32, false, false), 12 * b32 + (32 << 20));
+
+        // Warm priority with `prewarm_rtds = true`: 1st spare in every bucket first,
+        // then small 8 MiB burst depth & 2nd RTDS 32 MiB before 2nd..9th regular 32 MiB.
+        assert!(
+            warm_priority_key_for(0, false, b32, b32, true)
+                < warm_priority_key_for(0, true, b32, b32, true)
+        );
+        assert!(
+            warm_priority_key_for(0, true, 64 << 20, b32, true)
+                < warm_priority_key_for(1, false, b8, b32, true)
+        );
+        assert!(
+            warm_priority_key_for(1, false, b8, b32, true)
+                < warm_priority_key_for(1, false, b32, b32, true)
+        );
+        assert!(
+            warm_priority_key_for(1, true, b32, b32, true)
+                < warm_priority_key_for(1, false, b32, b32, true)
+        );
+        assert!(
+            warm_priority_key_for(2, false, b32, b32, true)
+                < warm_priority_key_for(2, true, b32, b32, true)
+        );
+        assert!(
+            warm_priority_key_for(8, false, b32, b32, true)
+                < warm_priority_key_for(1, false, 64 << 20, b32, true)
+        );
     }
 }
