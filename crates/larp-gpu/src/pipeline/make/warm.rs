@@ -254,9 +254,17 @@ pub(super) const BOOST_MAX_UNCACHED: u64 = 8;
 const BOOST_MIN_AVAIL_COMMIT: u64 = 6 << 30;
 const BOOST_MIN_AVAIL_PHYS: u64 = 4 << 30;
 const BOOST_MIN_AVAIL_VRAM: u64 = 1536 << 20;
+const BOOST_MIN_AVAIL_VRAM_FLOOR: u64 = 384 << 20;
 
 static BOOST_STARTED: AtomicBool = AtomicBool::new(false);
 static BOOST_RETIRED: AtomicBool = AtomicBool::new(false);
+
+fn min_avail_vram_for_budget(budget: Option<u64>) -> u64 {
+    match budget {
+        Some(b) if b > 0 => (b / 4).clamp(BOOST_MIN_AVAIL_VRAM_FLOOR, BOOST_MIN_AVAIL_VRAM),
+        _ => BOOST_MIN_AVAIL_VRAM,
+    }
+}
 
 fn boost_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -269,6 +277,7 @@ fn boost_should_retire(
     uncached_made: u64,
     headroom: Option<(u64, u64)>,
     avail_vram: Option<u64>,
+    vram_budget: Option<u64>,
 ) -> (bool, Option<&'static str>) {
     if uncached_made > BOOST_MAX_UNCACHED {
         return (true, Some("more than 8 uncached blobs created"));
@@ -282,8 +291,9 @@ fn boost_should_retire(
     if avail_commit < BOOST_MIN_AVAIL_COMMIT || avail_phys < BOOST_MIN_AVAIL_PHYS {
         return (started, Some("RAM or commit headroom below safe floor"));
     }
+    let min_vram = min_avail_vram_for_budget(vram_budget);
     if let Some(vram) = avail_vram
-        && vram < BOOST_MIN_AVAIL_VRAM
+        && vram < min_vram
     {
         return (started, Some("VRAM headroom below safe floor"));
     }
@@ -295,6 +305,53 @@ fn boost_target_for(base: usize, max_workers: usize, active: bool) -> usize {
         return base;
     }
     base.max(BOOST_MAX_WORKERS.min(max_workers)).min(max_workers)
+}
+
+pub(super) struct BoostDecision {
+    pub(super) target: usize,
+    pub(super) start: bool,
+    pub(super) retire: bool,
+    pub(super) reason: Option<&'static str>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_boost(
+    base: usize,
+    max_workers: usize,
+    enabled: bool,
+    started: bool,
+    retired: bool,
+    holding: bool,
+    explicit_workers: bool,
+    vendor_safe: bool,
+    uncached_made: u64,
+    headroom: Option<(u64, u64)>,
+    avail_vram: Option<u64>,
+    vram_budget: Option<u64>,
+) -> BoostDecision {
+    if !enabled || explicit_workers || !vendor_safe || retired {
+        return BoostDecision { target: base, start: false, retire: false, reason: None };
+    }
+    let (retire, reason) = boost_should_retire(
+        started,
+        holding,
+        uncached_made,
+        headroom,
+        avail_vram,
+        vram_budget,
+    );
+    if let Some(reason) = reason {
+        return BoostDecision { target: base, start: false, retire, reason: Some(reason) };
+    }
+    if !holding {
+        return BoostDecision { target: base, start: false, retire: false, reason: None };
+    }
+    BoostDecision {
+        target: boost_target_for(base, max_workers, true),
+        start: !started,
+        retire: false,
+        reason: None,
+    }
 }
 
 /// Returns the boosted active worker target during warm startup hold when
@@ -310,35 +367,45 @@ pub(super) fn boost_target(
     uncached_made: u64,
     headroom: Option<(u64, u64)>,
     avail_vram: Option<u64>,
+    vram_budget: Option<u64>,
 ) -> usize {
-    if !boost_enabled() || explicit_workers || !vendor_safe || BOOST_RETIRED.load(Relaxed) {
-        return base;
-    }
-    let started = BOOST_STARTED.load(Relaxed);
-    let (retire, reason) = boost_should_retire(started, holding, uncached_made, headroom, avail_vram);
-    if let Some(reason) = reason {
-        if retire && !BOOST_RETIRED.swap(true, Relaxed) {
+    let decision = eval_boost(
+        base,
+        max_workers,
+        boost_enabled(),
+        BOOST_STARTED.load(Relaxed),
+        BOOST_RETIRED.load(Relaxed),
+        holding,
+        explicit_workers,
+        vendor_safe,
+        uncached_made,
+        headroom,
+        avail_vram,
+        vram_budget,
+    );
+    if let Some(reason) = decision.reason {
+        if decision.retire && !BOOST_RETIRED.swap(true, Relaxed) {
             tracing::info!(
                 reason,
                 uncached_made,
                 base,
+                avail_vram_mb = avail_vram.map(|v| v >> 20),
+                min_avail_vram_mb = min_avail_vram_for_budget(vram_budget) >> 20,
                 "warm boost: retired startup worker boost"
             );
         }
-        return base;
+        return decision.target;
     }
-    if !holding {
-        return base;
-    }
-    if !BOOST_STARTED.swap(true, Relaxed) {
+    if decision.start && !BOOST_STARTED.swap(true, Relaxed) {
         tracing::info!(
-            target = boost_target_for(base, max_workers, true),
+            target = decision.target,
             base,
             max_workers,
+            min_avail_vram_mb = min_avail_vram_for_budget(vram_budget) >> 20,
             "warm boost: enabled startup worker boost (retires if >8 uncached blobs or low RAM/VRAM)"
         );
     }
-    boost_target_for(base, max_workers, true)
+    decision.target
 }
 
 static IN_WORLD: AtomicBool = AtomicBool::new(false);
@@ -866,16 +933,42 @@ mod tests {
     fn warm_boost_scales_to_24_and_retires_on_uncached_or_low_headroom() {
         let ok_ram = Some((10 << 30, 8 << 30));
         let ok_vram = Some(4 << 30);
-        assert_eq!(boost_should_retire(false, false, 0, ok_ram, ok_vram), (false, None));
-        assert!(boost_should_retire(true, false, 0, ok_ram, ok_vram).0);
-        assert_eq!(boost_should_retire(false, true, 8, ok_ram, ok_vram), (false, None));
-        assert!(boost_should_retire(false, true, 9, ok_ram, ok_vram).0);
-        assert!(boost_should_retire(false, true, 0, Some((5 << 30, 8 << 30)), ok_vram).1.is_some());
-        assert!(boost_should_retire(false, true, 0, Some((10 << 30, 3 << 30)), ok_vram).1.is_some());
-        assert!(boost_should_retire(false, true, 0, ok_ram, Some(1024 << 20)).1.is_some());
+        assert_eq!(boost_should_retire(false, false, 0, ok_ram, ok_vram, None), (false, None));
+        assert!(boost_should_retire(true, false, 0, ok_ram, ok_vram, None).0);
+        assert_eq!(boost_should_retire(false, true, 8, ok_ram, ok_vram, None), (false, None));
+        assert!(boost_should_retire(false, true, 9, ok_ram, ok_vram, None).0);
+        assert!(boost_should_retire(false, true, 0, Some((5 << 30, 8 << 30)), ok_vram, None).1.is_some());
+        assert!(boost_should_retire(false, true, 0, Some((10 << 30, 3 << 30)), ok_vram, None).1.is_some());
+        assert!(boost_should_retire(false, true, 0, ok_ram, Some(1024 << 20), None).1.is_some());
         assert_eq!(boost_target_for(8, 32, true), 24);
         assert_eq!(boost_target_for(8, 16, true), 16);
         assert_eq!(boost_target_for(8, 32, false), 8);
+    }
+
+    #[test]
+    fn warm_boost_vram_floor_scales_proportionally_for_small_cards() {
+        assert_eq!(min_avail_vram_for_budget(Some(2564 << 20)), 641 << 20);
+        assert_eq!(min_avail_vram_for_budget(Some(7162 << 20)), 1536 << 20);
+        assert_eq!(min_avail_vram_for_budget(Some(11264 << 20)), 1536 << 20);
+        assert_eq!(min_avail_vram_for_budget(None), 1536 << 20);
+        assert_eq!(min_avail_vram_for_budget(Some(0)), 1536 << 20);
+        assert_eq!(min_avail_vram_for_budget(Some(1024 << 20)), 384 << 20);
+
+        let ok_ram = Some((10 << 30, 8 << 30));
+        // 3 GB GTX 970M (budget = 2,564 MiB -> floor = 641 MiB): stays active at 900 MiB, retires at 600 MiB.
+        assert_eq!(
+            boost_should_retire(true, true, 0, ok_ram, Some(900 << 20), Some(2564 << 20)),
+            (false, None)
+        );
+        assert_eq!(
+            boost_should_retire(true, true, 0, ok_ram, Some(600 << 20), Some(2564 << 20)),
+            (true, Some("VRAM headroom below safe floor"))
+        );
+        // 8 GB / 12 GB cards keep the exact 1,536 MiB floor.
+        assert_eq!(
+            boost_should_retire(true, true, 0, ok_ram, Some(1500 << 20), Some(11264 << 20)),
+            (true, Some("VRAM headroom below safe floor"))
+        );
     }
 
     #[test]
