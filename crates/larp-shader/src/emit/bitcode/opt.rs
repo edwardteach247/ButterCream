@@ -72,8 +72,10 @@ mod signs;
 mod table_addr;
 mod trial;
 mod two_wave;
+mod values;
 mod widen;
 
+pub(crate) use values::place_values;
 pub(crate) use widen::widen_32_groups;
 pub use scene::scene_opt_enabled;
 
@@ -99,6 +101,23 @@ pub(crate) fn reset_wave4_notes() {
 pub(crate) fn ps_uniform_skip_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| env_switch_opt_in("LARP_PS_UNIFORM_SKIP"))
+}
+
+/// On RDNA 2, sharing lane masks between blocks in the irradiance cache
+/// (`Shade` `0xa53a_7977_fe76_2268`, `ShadeVerify` `0x5a51_983c_7d66_607b`)
+/// can make `ShadeVerify` reject too many probes and `Shade` take much longer
+/// at night. Keep just those masks local, preserving the other profile choices
+/// (`01-vodka` #4113).
+fn local_lane_masks() -> bool {
+    local_lane_masks_for(
+        crate::emit::by_hash::current_hash(),
+        crate::emit::lower::host_amd(),
+        crate::emit::lower::host_rdna2(),
+    )
+}
+
+fn local_lane_masks_for(hash: u64, amd: bool, rdna2: bool) -> bool {
+    amd && rdna2 && matches!(hash, 0xa53a_7977_fe76_2268 | 0x5a51_983c_7d66_607b)
 }
 
 /// Opt-in (`LARP_DEDUP_DISCARDS=1`, default OFF): drop `discard(false)` and duplicate
@@ -490,7 +509,7 @@ pub(crate) struct OptSummary {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct PressureProfile {
+pub(super) struct PressureProfile {
     est_vgprs: usize,
     loop_backedge_vgprs: usize,
     peak_predicates: usize,
@@ -2121,6 +2140,37 @@ impl Module {
     /// Runs clean-up passes plus any requested D2 lifting passes ([`D2`], enabled
     /// by default via `LARP_SHADER_D2`) and per-shader `OptProfile` pressure tuning.
     pub(crate) fn optimise_with(&mut self, passes: u32, ctx: &OptContext) -> OptSummary {
+        self.optimise_with_limits(passes, ctx, false, values::MIN_MERGED, values::MIN_SHARE)
+            .0
+    }
+
+    /// Runs [`Self::optimise_with`] with optional Radeon compute shared-value
+    /// placement (`opt::values`; `LARP_PLACE_VALUES`).
+    pub(crate) fn optimise_with_placement(
+        &mut self,
+        passes: u32,
+        ctx: &OptContext,
+        place_shared: bool,
+    ) -> OptSummary {
+        self.optimise_with_limits(
+            passes,
+            ctx,
+            place_shared,
+            values::MIN_MERGED,
+            values::MIN_SHARE,
+        )
+        .0
+    }
+
+    /// Returns the optimization summary and whether shared value placement was kept.
+    fn optimise_with_limits(
+        &mut self,
+        passes: u32,
+        ctx: &OptContext,
+        place_shared: bool,
+        least_merged: usize,
+        least_share: usize,
+    ) -> (OptSummary, bool) {
         let mut p = super::pass::Pipeline::start(super::pass::Instrument::from_env(), self);
         self.allow_byte_loop = self.exact_mesh_counts
             && !self.lane_pairs
@@ -2524,6 +2574,24 @@ impl Module {
             p.run(self, "guard_material_work", |m| m.guard_material_work(ctx));
             cfg_cache.invalidate_cfg();
         }
+        // Placement ends with a merge that can expose another negated branch;
+        // run before `branch_on_plain_conditions_late` (`01-vodka` #3586).
+        let placed = place_shared
+            && !self.blocks.is_empty()
+            && p.run(self, "place_shared_values", |m| {
+                m.place_shared_values(passes, cfg, least_merged, least_share)
+            });
+        if placed {
+            cfg_cache.invalidate_values();
+            if passes & DEAD == 0 && passes & FOLD != 0 {
+                p.run(
+                    self,
+                    "branch_on_plain_conditions_late",
+                    Self::branch_on_plain_conditions,
+                );
+                cfg_cache.invalidate_values();
+            }
+        }
         if passes & DEAD != 0 {
             if ctx.pixel_stage && dedup_discards_enabled() {
                 p.run(self, "dedup_discards", Self::dedup_discards);
@@ -2730,12 +2798,15 @@ impl Module {
                 ));
             });
         }
-        OptSummary {
-            used_sink_remat,
-            est_vgprs: pressure.est_vgprs,
-            peak_predicates: pressure.peak_predicates,
-            has_rt_proceed: pressure.has_rt_proceed,
-        }
+        (
+            OptSummary {
+                used_sink_remat,
+                est_vgprs: pressure.est_vgprs,
+                peak_predicates: pressure.peak_predicates,
+                has_rt_proceed: pressure.has_rt_proceed,
+            },
+            placed,
+        )
     }
 
     /// Runs ONLY the requested `DEAD`, `FOLD`, and/or `LOADS` cleanup passes
@@ -3640,6 +3711,12 @@ impl Module {
             .name
             .starts_with("dx.op.cbufferLoadLegacy.")
             && args.get(2).is_some_and(|&idx| self.int_k(idx).is_some())
+    }
+
+    fn is_lane_mask(&self, i: u32) -> bool {
+        let inst = &self.insts[i as usize];
+        matches!(inst.op, Op::Bin(Bin::And | Bin::Or | Bin::Xor, ..))
+            && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(1))
     }
 
     fn is_pressure_local_op(&self, i: u32) -> bool {
@@ -11605,6 +11682,7 @@ impl Module {
         if self.blocks.is_empty() {
             return false;
         }
+        let local_lane_masks = local_lane_masks();
         let mut index_kinds = self.heap_index_kinds();
         let kinds_apart = |kinds: &[u8], i: u32, first: V| {
             let V::Inst(f) = first else { return false };
@@ -11863,6 +11941,7 @@ impl Module {
                         }
                         CseScope::AllBlockLocal => true,
                     };
+                    let keep_local = keep_local || (local_lane_masks && self.is_lane_mask(i));
                     if keep_local {
                         if let Lookup::Hit(first) = local_known.get_or_insert(&ctx, i)
                             && !kinds_apart(&index_kinds, i, first)
@@ -21756,15 +21835,15 @@ mod pr3145_tests {
     use super::*;
 
     /// `main` with one block and a function of each kind of effect.
-    struct Kit {
-        m: Module,
-        b: usize,
-        pure: V,
-        reads: V,
-        writes: V,
+    pub(super) struct Kit {
+        pub(super) m: Module,
+        pub(super) b: usize,
+        pub(super) pure: V,
+        pub(super) reads: V,
+        pub(super) writes: V,
     }
 
-    fn kit() -> Kit {
+    pub(super) fn kit() -> Kit {
         let mut m = Module::default();
         let i32t = m.int(32);
         let void = m.void();
@@ -22072,6 +22151,34 @@ mod pr3145_tests {
             then,
             other,
             join,
+        }
+    }
+
+    #[test]
+    fn lane_masks_are_only_boolean_logic() {
+        let Diamond { mut k, x, y, c, .. } = diamond();
+        let d = k.m.cmp(k.b, pred::IULT, y, x);
+        let is_mask = |m: &Module, v| {
+            let V::Inst(i) = v else { unreachable!() };
+            m.is_lane_mask(i)
+        };
+        assert!(!is_mask(&k.m, d));
+        for op in [Bin::And, Bin::Or, Bin::Xor] {
+            let mask = k.m.bin(k.b, op, c, d);
+            let word = k.m.bin(k.b, op, x, y);
+            assert!(is_mask(&k.m, mask));
+            assert!(!is_mask(&k.m, word));
+        }
+    }
+
+    #[test]
+    fn local_lane_masks_only_for_rdna2_irradiance_cache() {
+        for hash in [0xa53a_7977_fe76_2268, 0x5a51_983c_7d66_607b] {
+            assert!(local_lane_masks_for(hash, true, true));
+            assert!(!local_lane_masks_for(hash, true, false));
+            assert!(!local_lane_masks_for(hash, false, true));
+            assert!(!local_lane_masks_for(hash, false, false));
+            assert!(!local_lane_masks_for(hash ^ 1, true, true));
         }
     }
 
@@ -23216,6 +23323,7 @@ mod pr3145_tests {
     #[test]
     fn every_pass_leaves_what_random_programs_store() {
         let mut removed = 0;
+        let mut placements = 0;
         for seed in 1..=400u64 {
             let plain = random_program(seed);
             let inputs: Vec<Vec<u32>> = (0..6u32)
@@ -23265,8 +23373,36 @@ mod pr3145_tests {
                 }
                 m.write();
             }
+            // Small random programs rarely meet either production threshold.
+            let mut placed = random_program(seed);
+            if placed
+                .optimise_with_limits(ALL, &OptContext::default(), true, 0, 0)
+                .1
+            {
+                placements += 1;
+            }
+            // Placement can leave a branch on a negated test, which AMD's
+            // driver can take the wrong way (`branch_on_plain_conditions`).
+            for (block, _) in placed
+                .blocks
+                .iter()
+                .zip(placed.reached())
+                .filter(|(_, r)| *r)
+            {
+                if let Some(Term::CondBr(c, t, f)) = block.term {
+                    assert!(
+                        t == f || placed.bool_not(c).is_none(),
+                        "seed {seed}, negated branch"
+                    );
+                }
+            }
+            for (i, want) in inputs.iter().zip(&expected) {
+                assert_eq!(&run(&placed, i), want, "seed {seed}, shared values");
+            }
+            placed.write();
         }
         // The programs are of the wasteful kind: the passes find work.
+        assert!(placements > 0, "no random program exercised placement");
         assert!(removed > 4000, "{removed} instructions removed");
     }
 
