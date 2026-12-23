@@ -3235,8 +3235,15 @@ pub(crate) fn build_b_prof_summary(frames: f64) -> Option<String> {
         let ticks = BUILD_B_STAGE_TSC[idx].load(Ordering::Relaxed) as f64;
         (ticks * us_per_gtick / 1e12) / frames
     };
+    let mut ind_batches = 0u64;
+    let mut ind_items = 0u64;
+    let mut ind_fallbacks = 0u64;
+    // SAFETY: valid local stack pointers for cumulative atomic counters.
+    unsafe {
+        larp_rt_build_indirect_stats(&mut ind_batches, &mut ind_items, &mut ind_fallbacks);
+    }
     Some(format!(
-        "pre={:.2} l1={:.2} l2={:.2} 2e8={:.2} l3={:.2} 2e0b={:.2} 2f0={:.2} 2e0t={:.2} l4={:.2} l5={:.2}",
+        "pre={:.2} l1={:.2} l2={:.2} 2e8={:.2} l3={:.2} 2e0b={:.2} 2f0={:.2} 2e0t={:.2} l4={:.2} l5={:.2} rt_build_indirect_batches={ind_batches} rt_build_indirect_items={ind_items} rt_build_indirect_fallbacks={ind_fallbacks}",
         ms(BB_PRE as usize),
         ms(BB_L1 as usize),
         ms(BB_L2 as usize),
@@ -3332,6 +3339,22 @@ fn build_b_emit_all_stubs(
 fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
     // SAFETY: pre-launch single-threaded init before `spawn_main`.
     let recomp_active = unsafe { larp_recomp::rt_build::install(blake3_hex, base) };
+    if recomp_active {
+        // Wire default-ON ExecuteIndirect batching for Loop 1 & Loop 5 (`GPU-2d`;
+        // `LARP_RT_BUILD_INDIRECT=0` disables without rebuilding).
+        extern "C" fn batch_cb(
+            cmd_list: *mut u8,
+            title_pso: usize,
+            title_ridx: u32,
+            num_consts: u32,
+            items: *const larp_recomp::rt_build::RtBuildDispatchItem,
+            count: usize,
+        ) -> u32 {
+            // SAFETY: `larp_recomp::rt_build` passes verified live pointers and `count` items.
+            unsafe { larp_rt_build_dispatch_batch(cmd_list, title_pso, title_ridx, num_consts, items, count) }
+        }
+        larp_recomp::rt_build::set_batch_dispatch_cb(Some(batch_cb));
+    }
     // W11C-10d (`58-lmb-biscuit 6b63303`, Utkarsh Mahajan): stamp exact `ebx * 64`
     // written byte range into the RT instance-ring unlock struct at `+0x758DB`.
     let _ = unsafe { larp_recomp::rt_ring::install(blake3_hex, base) };
@@ -3433,6 +3456,19 @@ unsafe extern "C" {
         len: usize,
         out_count: *mut u32,
         out_hash: *mut u64,
+    );
+    fn larp_rt_build_dispatch_batch(
+        cmd_list: *mut u8,
+        title_pso: usize,
+        title_ridx: u32,
+        num_consts: u32,
+        items: *const larp_recomp::rt_build::RtBuildDispatchItem,
+        count: usize,
+    ) -> u32;
+    fn larp_rt_build_indirect_stats(
+        out_batches: *mut u64,
+        out_items: *mut u64,
+        out_fallbacks: *mut u64,
     );
 }
 

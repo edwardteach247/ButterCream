@@ -4137,6 +4137,343 @@ pub(crate) fn mdei_gather_ready() -> bool {
     mdei_gather().is_some()
 }
 
+// ---------------------------------------------------------------------------
+// GPU-2d: `rt_build` Loop 1 & Loop 5 `ExecuteIndirect(RootConstants+Dispatch)`
+// ---------------------------------------------------------------------------
+
+/// C-ABI dispatch item mirroring `larp_recomp::rt_build::RtBuildDispatchItem`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtBuildDispatchItem {
+    pub consts: [u32; 4],
+    pub groups_x: u32,
+}
+
+static RT_BUILD_INDIRECT_BATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static RT_BUILD_INDIRECT_ITEMS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static RT_BUILD_INDIRECT_FALLBACKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Default ON (`LARP_RT_BUILD_INDIRECT=0|off|false|no` disables).
+pub(crate) fn rt_build_indirect_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_bool_default_on(std::env::var("LARP_RT_BUILD_INDIRECT").ok().as_deref());
+        tracing::info!(
+            on,
+            "indirect: rt_build Loop 1/5 ExecuteIndirect batching (LARP_RT_BUILD_INDIRECT)"
+        );
+        on
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RtBuildConstPlan {
+    /// Shader ignores `title_ridx`; pure 1-arg `DISPATCH` (`ByteStride = 16`).
+    PureDispatch,
+    /// `title_ridx` maps to one contiguous slice inside `user_data` (`ByteStride = (len + 3) * 4`).
+    SingleConstSlice {
+        dest_off: u8,
+        len: u8,
+        src_dwords: [u8; 8],
+    },
+}
+
+/// Pure planner mapping `title_ridx` dwords (`0..num_consts`) into the host
+/// `user_data` root constant parameter layout. Rejects disjoint multi-slices,
+/// duplicates, or out-of-range offsets so the caller falls back cleanly.
+pub(crate) fn plan_rt_build_const_layout(
+    user_data: &[larp_shader::emit::UserData],
+    title_ridx: u8,
+    num_consts: u32,
+    host_param_dwords: u32,
+) -> Option<RtBuildConstPlan> {
+    if host_param_dwords == 0 || host_param_dwords > 64 || num_consts == 0 || num_consts > 4 {
+        return None;
+    }
+    let mut entries = [(0u32, 0u8); 8];
+    let mut n = 0usize;
+    for u in user_data {
+        if u.root == larp_shader::RootType::Constants && u.slot == title_ridx {
+            if n >= entries.len() || u.dword >= num_consts || u.index >= host_param_dwords {
+                return None;
+            }
+            entries[n] = (u.index, u.dword as u8);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return Some(RtBuildConstPlan::PureDispatch);
+    }
+    entries[..n].sort_unstable_by_key(|&(dst, _)| dst);
+    let base = entries[0].0;
+    let mut src_dwords = [0u8; 8];
+    src_dwords[0] = entries[0].1;
+    for i in 1..n {
+        let prev = entries[i - 1].0;
+        let cur = entries[i].0;
+        if cur != prev + 1 {
+            return None;
+        }
+        src_dwords[i] = entries[i].1;
+    }
+    Some(RtBuildConstPlan::SingleConstSlice {
+        dest_off: u8::try_from(base).ok()?,
+        len: u8::try_from(n).ok()?,
+        src_dwords,
+    })
+}
+
+/// Packs `items` into contiguous D3D12 indirect command records matching
+/// either `expanded_mesh_dispatch_signature()` (`PureDispatch`) or the
+/// 1-constant + `DISPATCH` `MdeiSigKey` (`SingleConstSlice`).
+/// Returns the command stride in dwords.
+pub(crate) fn pack_rt_build_indirect_words(
+    plan: &RtBuildConstPlan,
+    items: &[RtBuildDispatchItem],
+    tiny_sim: bool,
+    out: &mut Vec<u32>,
+) -> Result<u32, &'static str> {
+    if items.len() < 2 {
+        return Err("count_lt_2");
+    }
+    out.clear();
+    let stride_dw = match *plan {
+        RtBuildConstPlan::PureDispatch => {
+            out.reserve(items.len().checked_mul(4).ok_or("overflow")?);
+            for it in items {
+                if it.groups_x == 0 || it.groups_x > PART {
+                    return Err("bad_groups_x");
+                }
+                let gx = if tiny_sim { 1 } else { it.groups_x };
+                out.extend_from_slice(&[gx, 1, 1, 0]);
+            }
+            4
+        }
+        RtBuildConstPlan::SingleConstSlice { len, src_dwords, .. } => {
+            let l = usize::from(len);
+            let sd = u32::from(len) + 3;
+            out.reserve(items.len().checked_mul(sd as usize).ok_or("overflow")?);
+            for it in items {
+                if it.groups_x == 0 || it.groups_x > PART {
+                    return Err("bad_groups_x");
+                }
+                for &dw in &src_dwords[..l] {
+                    out.push(it.consts[usize::from(dw)]);
+                }
+                let gx = if tiny_sim { 1 } else { it.groups_x };
+                out.extend_from_slice(&[gx, 1, 1]);
+            }
+            sd
+        }
+    };
+    Ok(stride_dw)
+}
+
+#[inline]
+fn rt_build_mdei_key(root_raw: usize, host_param: u8, dest_off: u8, len: u8) -> MdeiSigKey {
+    MdeiSigKey {
+        root_raw,
+        kind: 2,
+        has_ibv: false,
+        vbv_count: 0,
+        vbv_slots: [0; MDEI_MAX_VBVS],
+        desc_count: 0,
+        desc_params: [0; MDEI_MAX_DESCS],
+        desc_kinds: [0; MDEI_MAX_DESCS],
+        const_count: 1,
+        const_params: [host_param, 0, 0],
+        const_offsets: [dest_off, 0, 0],
+        const_lens: [len, 0, 0],
+    }
+}
+
+/// C-ABI bridge returning cumulative Stage 0 counters for `build_b_prof_summary`.
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_rt_build_indirect_stats(
+    out_batches: *mut u64,
+    out_items: *mut u64,
+    out_fallbacks: *mut u64,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: nullable output pointers checked before write.
+    unsafe {
+        if !out_batches.is_null() {
+            *out_batches = RT_BUILD_INDIRECT_BATCHES.load(Relaxed);
+        }
+        if !out_items.is_null() {
+            *out_items = RT_BUILD_INDIRECT_ITEMS.load(Relaxed);
+        }
+        if !out_fallbacks.is_null() {
+            *out_fallbacks = RT_BUILD_INDIRECT_FALLBACKS.load(Relaxed);
+        }
+    }
+}
+
+/// C-ABI bridge invoked by `larp-recomp::rt_build` Loop 1 & Loop 5 to emit
+/// `items[0..count]` as one `ExecuteIndirect` call after the anchor dispatch.
+/// Returns `1` on success, `0` when the caller must fall back per-item.
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_rt_build_dispatch_batch(
+    cmd_list: *mut std::ffi::c_void,
+    title_pso: usize,
+    title_ridx: u32,
+    num_consts: u32,
+    items: *const RtBuildDispatchItem,
+    count: usize,
+) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::core::Interface;
+
+    let fail = || -> u32 {
+        RT_BUILD_INDIRECT_FALLBACKS.fetch_add(1, Relaxed);
+        0
+    };
+    if !rt_build_indirect_enabled()
+        || cmd_list.is_null()
+        || title_pso == 0
+        || title_ridx > u8::MAX as u32
+        || !(1..=4).contains(&num_consts)
+        || items.is_null()
+        || count < 2
+        || count > u32::MAX as usize
+    {
+        return fail();
+    }
+    let hooks = crate::list::direct_list_hooks();
+    // SAFETY: title command lists are COM objects whose first word is their vtable pointer.
+    let vtbl = unsafe { cmd_list.cast::<usize>().read() };
+    if vtbl != hooks.vtable_std && vtbl != hooks.vtable_newer {
+        return fail();
+    }
+    // `list.rs::tests::state_cell_dirty_tracking_and_list_hot_layout` locks
+    // `offset_of!(List, split_active) == 0x980`; never bypass an active split encoder.
+    let split_active = unsafe { cmd_list.cast::<u8>().add(0x980).read() != 0 };
+    if split_active {
+        return fail();
+    }
+    let Some(p) = crate::pipeline::resolve_ready(title_pso as crate::object::This) else {
+        return fail();
+    };
+    if !p.compute
+        || p.stages.len() != 1
+        || p.ser.is_some()
+        || p.group_base.is_some()
+        || p.window_visibility_barrier
+        || p.post_temporal_barrier
+        || p.rt_gather_primary_far
+        || p.rt_gather_irradiance_far
+        || crate::native::is_candidate_enabled(p)
+        || crate::gametaa::follows(p)
+        || crate::barriers::exposure_wait_active()
+        || crate::pipeline::spec::mode() != crate::pipeline::spec::Mode::Off
+    {
+        return fail();
+    }
+    let ridx_u8 = title_ridx as u8;
+    let stage = &p.stages[0];
+    if stage
+        .plan
+        .structure_user
+        .iter()
+        .any(|opt| opt.is_some_and(|(s, _)| s == ridx_u8))
+        || stage
+            .plan
+            .tables
+            .iter()
+            .any(|tb| tb.indexed.iter().any(|ix| ix.constant_slot == ridx_u8))
+    {
+        return fail();
+    }
+    let Some((host_param, host_dwords)) = stage.user_data else {
+        return fail();
+    };
+    let Ok(host_param_u8) = u8::try_from(host_param) else {
+        return fail();
+    };
+    let Some(plan) = plan_rt_build_const_layout(
+        &stage.translated().host.user_data,
+        ridx_u8,
+        num_consts,
+        host_dwords,
+    ) else {
+        return fail();
+    };
+    // SAFETY: caller supplies `count` initialized `RtBuildDispatchItem` records.
+    let slice = unsafe { std::slice::from_raw_parts(items, count) };
+    let tiny_sim = crate::draw::infinite_gpu_sim() == crate::draw::InfiniteGpuSim::Tiny;
+
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let packed = SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        pack_rt_build_indirect_words(&plan, slice, tiny_sim, &mut buf).ok()?;
+        mdei_alloc_upload_offset(&buf, 4)
+    });
+    let Some((upload_buf, upload_off)) = packed else {
+        return fail();
+    };
+    let sig_raw = match plan {
+        RtBuildConstPlan::PureDispatch => {
+            let Some(sig) = expanded_mesh_dispatch_signature() else {
+                return fail();
+            };
+            sig.as_raw()
+        }
+        RtBuildConstPlan::SingleConstSlice { dest_off, len, .. } => {
+            let key = rt_build_mdei_key(p.root.as_raw() as usize, host_param_u8, dest_off, len);
+            let Some(raw) = mdei_command_signature_raw(key, &p.root) else {
+                return fail();
+            };
+            raw
+        }
+    };
+    // SAFETY: immortal TLS/global cached command signature.
+    let Some(sig) = (unsafe { ID3D12CommandSignature::from_raw_borrowed(&sig_raw) }) else {
+        return fail();
+    };
+
+    let mut emitted = false;
+    crate::list::with_state(cmd_list.cast::<crate::object::Object>(), |list, state| {
+        if !state.bind(list, p, true) {
+            return;
+        }
+        crate::host::frame_compiler::mark_pod_fallback(list.id());
+        crate::barriers::loom_dispatch(list);
+        // SAFETY: open command list; `sig` and `upload_buf` (GENERIC_READ) stay live
+        // until the fence retires; `upload_off` is 256-byte aligned and sized for `count`.
+        unsafe {
+            list.list
+                .ExecuteIndirect(sig, count as u32, upload_buf, upload_off, None, 0);
+        }
+        list.note_compute_work();
+        list.note_prior_indirect_hazard();
+        let last = slice[slice.len() - 1];
+        state.set_constants(true, title_ridx, &last.consts[..num_consts as usize], 0);
+        // `ExecuteIndirect` mutated host root constants outside `State::sent`;
+        // force the next dispatch/draw to re-bind root sig/PSO (`sent.begin(true)`).
+        state.host_compute_lost();
+        emitted = true;
+    });
+    if emitted {
+        let batches = RT_BUILD_INDIRECT_BATCHES.fetch_add(1, Relaxed) + 1;
+        let total_items = RT_BUILD_INDIRECT_ITEMS.fetch_add(count as u64, Relaxed) + count as u64;
+        if batches == 1 {
+            tracing::info!(
+                batches,
+                total_items,
+                "indirect: rt_build ExecuteIndirect batching active (first batch emitted)"
+            );
+        }
+        1
+    } else {
+        fail()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4954,5 +5291,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rt_build_indirect_layout_planning_and_packing() {
+        use super::{
+            RtBuildConstPlan, RtBuildDispatchItem, pack_rt_build_indirect_words,
+            plan_rt_build_const_layout, rt_build_mdei_key,
+        };
+        use larp_shader::RootType;
+        use larp_shader::emit::UserData;
+
+        assert_eq!(std::mem::size_of::<RtBuildDispatchItem>(), 20);
+        assert_eq!(std::mem::align_of::<RtBuildDispatchItem>(), 4);
+        assert_eq!(std::mem::offset_of!(RtBuildDispatchItem, consts), 0);
+        assert_eq!(std::mem::offset_of!(RtBuildDispatchItem, groups_x), 16);
+
+        // Single contiguous slice at offset 2 (preceded by unrelated Table entry).
+        let ud = [
+            UserData { index: 0, slot: 1, root: RootType::Table, dword: 0 },
+            UserData { index: 4, slot: 0, root: RootType::Constants, dword: 2 },
+            UserData { index: 2, slot: 0, root: RootType::Constants, dword: 0 },
+            UserData { index: 5, slot: 0, root: RootType::Constants, dword: 3 },
+            UserData { index: 3, slot: 0, root: RootType::Constants, dword: 1 },
+        ];
+        let plan = plan_rt_build_const_layout(&ud, 0, 4, 8).expect("single contiguous slice");
+        assert_eq!(
+            plan,
+            RtBuildConstPlan::SingleConstSlice {
+                dest_off: 2,
+                len: 4,
+                src_dwords: [0, 1, 2, 3, 0, 0, 0, 0],
+            }
+        );
+
+        let items = [
+            RtBuildDispatchItem { consts: [10, 11, 12, 13], groups_x: 7 },
+            RtBuildDispatchItem { consts: [20, 21, 22, 23], groups_x: 9 },
+        ];
+        let mut words = Vec::new();
+        let stride_dw = pack_rt_build_indirect_words(&plan, &items, false, &mut words).unwrap();
+        assert_eq!(stride_dw, 7);
+        assert_eq!(
+            words,
+            vec![10, 11, 12, 13, 7, 1, 1, 20, 21, 22, 23, 9, 1, 1]
+        );
+        let key = rt_build_mdei_key(0x1234, 3, 2, 4);
+        assert_eq!(key.stride_dwords(), stride_dw);
+        assert_eq!(key.byte_stride(), stride_dw * 4);
+        assert!(!key.has_64bit());
+
+        // Count < 2 rejected cleanly.
+        assert_eq!(
+            pack_rt_build_indirect_words(&plan, &items[..1], false, &mut words),
+            Err("count_lt_2")
+        );
+        // Zero / over-limit groups_x rejected cleanly.
+        let bad = [
+            items[0],
+            RtBuildDispatchItem { consts: [1, 2, 3, 4], groups_x: 0 },
+        ];
+        assert_eq!(
+            pack_rt_build_indirect_words(&plan, &bad, false, &mut words),
+            Err("bad_groups_x")
+        );
+        let over = [
+            items[0],
+            RtBuildDispatchItem { consts: [1, 2, 3, 4], groups_x: super::PART + 1 },
+        ];
+        assert_eq!(
+            pack_rt_build_indirect_words(&plan, &over, false, &mut words),
+            Err("bad_groups_x")
+        );
+        // PureDispatch fallback when title_ridx is unused (16-byte stride).
+        let pure = plan_rt_build_const_layout(&ud, 9, 4, 8).unwrap();
+        assert_eq!(pure, RtBuildConstPlan::PureDispatch);
+        let pure_stride = pack_rt_build_indirect_words(&pure, &items, false, &mut words).unwrap();
+        assert_eq!(pure_stride, 4);
+        assert_eq!(words, vec![7, 1, 1, 0, 9, 1, 1, 0]);
+        // Disjoint slices rejected so caller falls back cleanly.
+        let gap = [
+            UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 },
+            UserData { index: 2, slot: 0, root: RootType::Constants, dword: 1 },
+        ];
+        assert_eq!(plan_rt_build_const_layout(&gap, 0, 4, 8), None);
+        // Out-of-range dword rejected.
+        let oob = [UserData { index: 0, slot: 0, root: RootType::Constants, dword: 4 }];
+        assert_eq!(plan_rt_build_const_layout(&oob, 0, 4, 8), None);
     }
 }

@@ -157,9 +157,255 @@ const RVA_856_268C: usize = 0x0856_268C;
 const RVA_8D7_A9D0: usize = 0x08D7_A9D0;
 const RVA_999_EF14: usize = 0x0999_EF14;
 
+// Compute/graphics command-context vtables (retail 1.0.2.1).
+const VTBL_GFX_CTX_RVA: usize = 0x061E_D2C0;
+const VTBL_CMP_CTX_RVA: usize = 0x061E_CFC0;
+const CTX_GFX_CMD_LIST_OFF: usize = 0x127C8;
+const CTX_CMP_CMD_LIST_OFF: usize = 0x12348;
+const CTX_GFX_ROOT_CONSTS_OFF: usize = 0x475A0;
+const CTX_CMP_ROOT_CONSTS_OFF: usize = 0x47120;
+const CTX_DIRTY_MASK_OFF: usize = 0x20;
+const CTX_DIRTY_ROOT_CONSTS_BIT: u64 = 1u64 << 38;
+const MIN_INDIRECT_TAIL: usize = 2;
+
+/// C-ABI dispatch record passed from `rt_build` Loop 1 / Loop 5 to the host
+/// `larp-gpu::indirect` `ExecuteIndirect` batcher (`GPU-2d`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtBuildDispatchItem {
+    pub consts: [u32; 4],
+    pub groups_x: u32,
+}
+
+/// Host callback emitting `items[0..count]` as one `ExecuteIndirect` call
+/// after the caller has already executed the anchor dispatch for the same PSO.
+/// Returns `1` if all `count` items were emitted, `0` to fall back per-item.
+pub type RtBuildDispatchBatchFn = extern "C" fn(
+    cmd_list: *mut u8,
+    title_pso: usize,
+    title_ridx: u32,
+    num_consts: u32,
+    items: *const RtBuildDispatchItem,
+    count: usize,
+) -> u32;
+
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static STAGE_PROBE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+static BATCH_DISPATCH_CB: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Default ON (`LARP_RT_BUILD_INDIRECT=0|off|false|no` disables): batches
+/// consecutive same-PSO Loop 1 & Loop 5 dispatches into `ExecuteIndirect`.
+#[inline]
+pub fn batch_indirect_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RT_BUILD_INDIRECT")
+            .ok()
+            .is_some_and(|v| crate::parse_bool(&v) == Some(false))
+    })
+}
+
+/// Registers (or clears) the host `ExecuteIndirect` batch callback wired by
+/// `apps/larp/src/p78_parallel.rs`.
+pub fn set_batch_dispatch_cb(cb: Option<RtBuildDispatchBatchFn>) {
+    let ptr = cb.map_or(std::ptr::null_mut(), |f| f as *mut ());
+    BATCH_DISPATCH_CB.store(ptr, Ordering::Release);
+}
+
+#[inline(always)]
+fn batch_dispatch_cb() -> Option<RtBuildDispatchBatchFn> {
+    if !batch_indirect_enabled() {
+        return None;
+    }
+    let ptr = BATCH_DISPATCH_CB.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `ptr` was stored from a valid `RtBuildDispatchBatchFn`.
+        Some(unsafe { std::mem::transmute::<*mut (), RtBuildDispatchBatchFn>(ptr) })
+    }
+}
+
+#[inline]
+fn ctx_offsets_for_vtable(base: usize, vtbl: usize) -> Option<(usize, usize)> {
+    if vtbl == base + VTBL_GFX_CTX_RVA {
+        Some((CTX_GFX_CMD_LIST_OFF, CTX_GFX_ROOT_CONSTS_OFF))
+    } else if vtbl == base + VTBL_CMP_CTX_RVA {
+        Some((CTX_CMP_CMD_LIST_OFF, CTX_CMP_ROOT_CONSTS_OFF))
+    } else {
+        None
+    }
+}
+
+#[inline]
+unsafe fn resolve_ctx_dispatch_info(base: usize, ctx: *mut u8) -> Option<(*mut u8, *mut u8, u32, u32, usize)> {
+    unsafe {
+        if ctx.is_null() {
+            return None;
+        }
+        let vtbl = *(ctx as *const usize);
+        let (cmd_list_off, root_consts_off) = ctx_offsets_for_vtable(base, vtbl)?;
+        let inner = *(ctx.add(8) as *const *mut u8);
+        if inner.is_null() {
+            return None;
+        }
+        let pipe = *(inner.add(0x10) as *const *const u8);
+        let cmd_list = *(inner.add(cmd_list_off) as *const *mut u8);
+        if pipe.is_null() || cmd_list.is_null() {
+            return None;
+        }
+        let ridx = u32::from(*pipe.add(0x10E));
+        let num_consts = u32::from(*pipe.add(0x10F));
+        if num_consts == 0 || num_consts > 4 {
+            return None;
+        }
+        Some((inner, cmd_list, ridx, num_consts, root_consts_off))
+    }
+}
+
+#[inline(always)]
+fn should_attempt_indirect_batch(tail_len: usize) -> bool {
+    tail_len >= MIN_INDIRECT_TAIL
+}
+
+/// Ordered same-PSO run batcher shared by Loop 1 and Loop 5 (`GPU-2d`).
+/// Splits runs immediately on PSO change or `ran_slow` flush so memory and
+/// command-list ordering match the unbatched loop verbatim.
+struct RtBuildBatcher<'a> {
+    pso: usize,
+    items: &'a mut Vec<RtBuildDispatchItem>,
+    tail: &'a mut Vec<RtBuildDispatchItem>,
+}
+
+impl<'a> RtBuildBatcher<'a> {
+    #[inline]
+    fn new(items: &'a mut Vec<RtBuildDispatchItem>, tail: &'a mut Vec<RtBuildDispatchItem>) -> Self {
+        items.clear();
+        tail.clear();
+        Self { pso: 0, items, tail }
+    }
+
+    #[inline]
+    fn push(
+        &mut self,
+        pso: usize,
+        item: RtBuildDispatchItem,
+        mut flush: impl FnMut(usize, &[RtBuildDispatchItem], &mut Vec<RtBuildDispatchItem>),
+    ) {
+        if !self.items.is_empty() && self.pso != pso {
+            flush(self.pso, self.items, self.tail);
+            self.items.clear();
+        }
+        if self.items.is_empty() {
+            self.pso = pso;
+        }
+        self.items.push(item);
+    }
+
+    #[inline]
+    fn flush(
+        &mut self,
+        mut flush: impl FnMut(usize, &[RtBuildDispatchItem], &mut Vec<RtBuildDispatchItem>),
+    ) {
+        if !self.items.is_empty() {
+            flush(self.pso, self.items, self.tail);
+            self.items.clear();
+        }
+    }
+}
+
+#[inline]
+unsafe fn emit_anchored_run(
+    base: usize,
+    ctx: *mut u8,
+    pso: usize,
+    items: &[RtBuildDispatchItem],
+    tail: &mut Vec<RtBuildDispatchItem>,
+    batch_cb: Option<RtBuildDispatchBatchFn>,
+) {
+    type VtSetPso = unsafe extern "win64" fn(*mut u8, usize);
+    type Vt70 = unsafe extern "win64" fn(*mut u8, u32, u32, u32, u32);
+    type Vt160 = unsafe extern "win64" fn(*mut u8, u32, u32, u32);
+
+    if items.is_empty() {
+        return;
+    }
+    unsafe {
+        let final_consts = items[items.len() - 1].consts;
+        let Some(first_nz) = items.iter().position(|it| it.groups_x != 0) else {
+            vtbl_fn::<Vt70>(ctx, 0x70)(
+                ctx,
+                final_consts[0],
+                final_consts[1],
+                final_consts[2],
+                final_consts[3],
+            );
+            return;
+        };
+        let cur_pso = *(*(ctx.add(8) as *const *const usize)).add(2);
+        if cur_pso != pso {
+            vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso);
+        }
+        let anchor = items[first_nz];
+        vtbl_fn::<Vt70>(ctx, 0x70)(
+            ctx,
+            anchor.consts[0],
+            anchor.consts[1],
+            anchor.consts[2],
+            anchor.consts[3],
+        );
+        vtbl_fn::<Vt160>(ctx, 0x160)(ctx, anchor.groups_x, 1, 1);
+
+        tail.clear();
+        for &it in &items[first_nz + 1..] {
+            if it.groups_x != 0 {
+                tail.push(it);
+            }
+        }
+        if tail.is_empty() {
+            if first_nz != items.len() - 1 {
+                vtbl_fn::<Vt70>(ctx, 0x70)(
+                    ctx,
+                    final_consts[0],
+                    final_consts[1],
+                    final_consts[2],
+                    final_consts[3],
+                );
+            }
+            return;
+        }
+        if should_attempt_indirect_batch(tail.len())
+            && let Some(cb) = batch_cb
+            && let Some((inner, cmd_list, ridx, num_consts, root_consts_off)) =
+                resolve_ctx_dispatch_info(base, ctx)
+            && cb(cmd_list, pso, ridx, num_consts, tail.as_ptr(), tail.len()) != 0
+        {
+            // Keep title context's root-constant shadow buffer and dirty bit in
+            // lockstep with the final item of the batch (including trailing gx==0).
+            let dst = inner.add(root_consts_off) as *mut u32;
+            for (k, &w) in final_consts.iter().enumerate() {
+                dst.add(k).write(w);
+            }
+            let dirty = inner.add(CTX_DIRTY_MASK_OFF) as *mut u64;
+            dirty.write(dirty.read() | CTX_DIRTY_ROOT_CONSTS_BIT);
+            return;
+        }
+        for &it in tail.iter() {
+            vtbl_fn::<Vt70>(ctx, 0x70)(ctx, it.consts[0], it.consts[1], it.consts[2], it.consts[3]);
+            vtbl_fn::<Vt160>(ctx, 0x160)(ctx, it.groups_x, 1, 1);
+        }
+        if items[items.len() - 1].groups_x == 0 {
+            vtbl_fn::<Vt70>(ctx, 0x70)(
+                ctx,
+                final_consts[0],
+                final_consts[1],
+                final_consts[2],
+                final_consts[3],
+            );
+        }
+    }
+}
 
 #[inline]
 pub fn enabled() -> bool {
@@ -326,6 +572,8 @@ struct BuildBScratch {
     blas_a: Vec<usize>,
     blas_b: Vec<usize>,
     blas_c: Vec<u8>,
+    batch_items: Vec<RtBuildDispatchItem>,
+    batch_tail: Vec<RtBuildDispatchItem>,
 }
 
 impl BuildBScratch {
@@ -341,6 +589,8 @@ impl BuildBScratch {
             blas_a: Vec::new(),
             blas_b: Vec::new(),
             blas_c: Vec::new(),
+            batch_items: Vec::new(),
+            batch_tail: Vec::new(),
         }
     }
 }
@@ -650,6 +900,8 @@ unsafe fn build_b_impl(
             scratch.memo.reserve(count1);
             let mut pso_tbl = PsoTable::load(base, RVA_PSO_L1_OBJ, RVA_PSO_L1_IDX);
             let mut prefix_sum = 0u32;
+            let batch_cb = batch_dispatch_cb();
+            let mut batcher = RtBuildBatcher::new(&mut scratch.batch_items, &mut scratch.batch_tail);
 
             for i in 0..count1 {
                 if i + 4 < count1 {
@@ -768,14 +1020,6 @@ unsafe fn build_b_impl(
                 let d10 = *(p58_now.add(0x10) as *const i32);
                 let pso_off = select_loop1_pso_offset(kind, word0, flag_a, flag_b, d8e1, has_p8, w38, d10);
                 let pso = pso_tbl.lookup(pso_off, 5);
-                // Both `0x1461ed2c0+0x60` and `0x1461ecfc0+0x60` target `0x145161cf0`, which
-                // immediately returns when `*(*(ctx + 8) + 0x10) == pso`. Checking the live
-                // slot avoids a stale local `last_pso` if `vtbl+0x160` rolls a command list.
-                let cur_pso = *(*(ctx.add(8) as *const *const usize)).add(2);
-                if cur_pso != pso {
-                    vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso);
-                }
-
                 let groups_x = r14d.wrapping_add(0x1F) >> 5;
                 let dil = u32::from(d8e1);
                 let kind_now = (*(r12 as *const u32)) & 0xF;
@@ -783,11 +1027,46 @@ unsafe fn build_b_impl(
                 let cur28 = *(r12.add(0x28) as *const *const u8);
                 let a5_u32 = *(p58_now.add(0x30) as *const u32);
                 let r8d = *(cur28.add(0x18) as *const u32) & 0x7FFF_FFFF;
-                vtbl_fn::<Vt70>(ctx, 0x70)(ctx, prefix_sum, r8d, r9d, a5_u32);
-                vtbl_fn::<Vt160>(ctx, 0x160)(ctx, groups_x, 1, 1);
-                let step = *((*(r12.add(0x28) as *const *const u8)).add(0x18) as *const u32);
-                prefix_sum = prefix_sum.wrapping_add(step & 0x7FFF_FFFF);
+
+                if ran_slow {
+                    // Flush any prior batched run strictly before taking the exact slow path.
+                    batcher.flush(|run_pso, run_items, run_tail| {
+                        emit_anchored_run(base, ctx, run_pso, run_items, run_tail, batch_cb);
+                    });
+                    // Both `0x1461ed2c0+0x60` and `0x1461ecfc0+0x60` target `0x145161cf0`, which
+                    // immediately returns when `*(*(ctx + 8) + 0x10) == pso`. Checking the live
+                    // slot avoids a stale local `last_pso` if `vtbl+0x160` rolls a command list.
+                    let cur_pso = *(*(ctx.add(8) as *const *const usize)).add(2);
+                    if cur_pso != pso {
+                        vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso);
+                    }
+                    vtbl_fn::<Vt70>(ctx, 0x70)(ctx, prefix_sum, r8d, r9d, a5_u32);
+                    vtbl_fn::<Vt160>(ctx, 0x160)(ctx, groups_x, 1, 1);
+                    let step = *((*(r12.add(0x28) as *const *const u8)).add(0x18) as *const u32);
+                    prefix_sum = prefix_sum.wrapping_add(step & 0x7FFF_FFFF);
+                } else if batch_cb.is_some() {
+                    let item_rec = RtBuildDispatchItem {
+                        consts: [prefix_sum, r8d, r9d, a5_u32],
+                        groups_x,
+                    };
+                    batcher.push(pso, item_rec, |run_pso, run_items, run_tail| {
+                        emit_anchored_run(base, ctx, run_pso, run_items, run_tail, batch_cb);
+                    });
+                    prefix_sum = prefix_sum.wrapping_add(r8d);
+                } else {
+                    let cur_pso = *(*(ctx.add(8) as *const *const usize)).add(2);
+                    if cur_pso != pso {
+                        vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso);
+                    }
+                    vtbl_fn::<Vt70>(ctx, 0x70)(ctx, prefix_sum, r8d, r9d, a5_u32);
+                    vtbl_fn::<Vt160>(ctx, 0x160)(ctx, groups_x, 1, 1);
+                    let step = *((*(r12.add(0x28) as *const *const u8)).add(0x18) as *const u32);
+                    prefix_sum = prefix_sum.wrapping_add(step & 0x7FFF_FFFF);
+                }
             }
+            batcher.flush(|run_pso, run_items, run_tail| {
+                emit_anchored_run(base, ctx, run_pso, run_items, run_tail, batch_cb);
+            });
         }
 
         // Post-Loop-1 fixed dispatches + marker end (0x143261522..0x14326171D).
@@ -1056,6 +1335,11 @@ unsafe fn build_b_impl(
             let count5 = *((base + RVA_ITEMS_D894) as *const u32) as usize;
             if count5 != 0 {
                 let items5 = *((base + RVA_ITEMS_D898) as *const *const u8);
+                let batch_cb = batch_dispatch_cb();
+                if batch_cb.is_some() {
+                    scratch.batch_items.clear();
+                    scratch.batch_items.reserve(count5);
+                }
                 for i in 0..count5 {
                     if i + 4 < count5 {
                         prefetch_t0(items5.add((i + 4) * 16));
@@ -1080,8 +1364,26 @@ unsafe fn build_b_impl(
                         *(rec.add(0x38) as *const u32),
                         *(rec.add(0x40) as *const u32),
                     );
-                    vtbl_fn::<Vt70>(ctx, 0x70)(ctx, edx, r8d, r9d, a5_u32);
-                    vtbl_fn::<Vt160>(ctx, 0x160)(ctx, gx, 1, 1);
+                    if batch_cb.is_some() {
+                        scratch.batch_items.push(RtBuildDispatchItem {
+                            consts: [edx, r8d, r9d, a5_u32],
+                            groups_x: gx,
+                        });
+                    } else {
+                        vtbl_fn::<Vt70>(ctx, 0x70)(ctx, edx, r8d, r9d, a5_u32);
+                        vtbl_fn::<Vt160>(ctx, 0x160)(ctx, gx, 1, 1);
+                    }
+                }
+                if batch_cb.is_some() && !scratch.batch_items.is_empty() {
+                    emit_anchored_run(
+                        base,
+                        ctx,
+                        pso5,
+                        &scratch.batch_items,
+                        &mut scratch.batch_tail,
+                        batch_cb,
+                    );
+                    scratch.batch_items.clear();
                 }
             }
             if is_mode_1_or_2(ctx) {
@@ -1205,5 +1507,57 @@ mod tests {
         assert_eq!(pe_size_of_image(fake.as_ptr() as usize), Some(0x0B00_0000));
         // Wrong build hash always fails closed.
         assert!(!unsafe { install("0000000000000000", fake.as_ptr() as usize) });
+    }
+
+    #[test]
+    fn rt_build_batcher_splits_on_pso_and_slow_path_and_matches_abi_layout() {
+        assert_eq!(std::mem::size_of::<RtBuildDispatchItem>(), 20);
+        assert_eq!(std::mem::align_of::<RtBuildDispatchItem>(), 4);
+        assert_eq!(std::mem::offset_of!(RtBuildDispatchItem, consts), 0);
+        assert_eq!(std::mem::offset_of!(RtBuildDispatchItem, groups_x), 16);
+
+        assert!(!should_attempt_indirect_batch(0));
+        assert!(!should_attempt_indirect_batch(1));
+        assert!(should_attempt_indirect_batch(2));
+        assert!(should_attempt_indirect_batch(8));
+
+        assert_eq!(
+            ctx_offsets_for_vtable(0x1_4000_0000, 0x1_461E_D2C0),
+            Some((0x127C8, 0x475A0))
+        );
+        assert_eq!(
+            ctx_offsets_for_vtable(0x1_4000_0000, 0x1_461E_CFC0),
+            Some((0x12348, 0x47120))
+        );
+        assert_eq!(ctx_offsets_for_vtable(0x1_4000_0000, 0x1_4600_0000), None);
+
+        let mk = |tag: u32, gx: u32| RtBuildDispatchItem { consts: [tag, 1, 2, 3], groups_x: gx };
+        let mut items = Vec::new();
+        let mut tail = Vec::new();
+        let events = RefCell::new(Vec::<(usize, Vec<u32>)>::new());
+        let mut b = RtBuildBatcher::new(&mut items, &mut tail);
+        let mut rec = |pso: usize, run: &[RtBuildDispatchItem], _: &mut Vec<RtBuildDispatchItem>| {
+            events.borrow_mut().push((pso, run.iter().map(|it| it.consts[0]).collect()));
+        };
+
+        // Two items on PSO 1, then PSO 2, then ran_slow flush, then PSO 2 again.
+        b.push(0x100, mk(10, 4), &mut rec);
+        b.push(0x100, mk(11, 5), &mut rec);
+        b.push(0x200, mk(20, 6), &mut rec);
+        b.push(0x200, mk(21, 7), &mut rec);
+        b.flush(&mut rec); // ran_slow barrier
+        events.borrow_mut().push((0x999, vec![99]));
+        b.push(0x200, mk(30, 8), &mut rec);
+        b.flush(&mut rec);
+
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                (0x100, vec![10, 11]),
+                (0x200, vec![20, 21]),
+                (0x999, vec![99]),
+                (0x200, vec![30]),
+            ]
+        );
     }
 }
