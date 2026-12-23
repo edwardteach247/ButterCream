@@ -3753,6 +3753,22 @@ impl HostHeap {
         self.patch_encoder.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// `V7-E3`: resolves a guest VA against the global `GuestVaToBindlessTable`
+    /// into a 16-byte `SlotTableBypassEntry` matching `patcher.hlsl`
+    /// (`PATCH_DISPATCH_RAW32_REBAR`), falling back to `self.title_null()`.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn resolve_guest_va_bypass_entry(
+        &self,
+        guest_va: u64,
+    ) -> super::indirection::SlotTableBypassEntry {
+        let null_slot = self.title_null();
+        super::indirection::guest_va_bindless_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_bypass_entry(guest_va, null_slot)
+    }
+
     #[inline(always)]
     fn store_made(&self, index: u32, val: u64) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
