@@ -3885,71 +3885,10 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
                 }
             }
             if !transitions.is_empty() {
-                let pod_on = crate::host::frame_compiler::enabled();
-                let mut captured = false;
-                if pod_on && !crate::barriers::graph::loom_has_pending_or_owed_or_rt(&list.loom) {
-                    let mut tex_inputs = Vec::with_capacity(transitions.len());
-                    let mut all_ok = true;
-                    for t in transitions.iter() {
-                        let Some((copy, twin)) = crate::resource::host_side(t.resource as This)
-                        else {
-                            all_ok = false;
-                            break;
-                        };
-                        if twin.is_some() || copy.rest().is_some() {
-                            all_ok = false;
-                            break;
-                        }
-                        let lb = crate::barriers::state_layout(t.before);
-                        let la = crate::barriers::state_layout(t.after);
-                        if lb == crate::barriers::LAYOUT_UNDEFINED
-                            || la == crate::barriers::LAYOUT_UNDEFINED
-                        {
-                            all_ok = false;
-                            break;
-                        }
-                        tex_inputs.push(crate::host::frame_compiler::PodTextureBarrierInput {
-                            resource: copy.texture.clone(),
-                            sync_before: crate::barriers::SYNC_ALL,
-                            sync_after: crate::barriers::SYNC_ALL,
-                            acc_before: crate::barriers::ACCESS_COMMON,
-                            acc_after: crate::barriers::ACCESS_COMMON,
-                            layout_before: lb,
-                            layout_after: la,
-                            sub: [t.sub, 0, 0, 0, 0, 0],
-                            flags: 0,
-                        });
-                    }
-                    if all_ok
-                        && crate::host::frame_compiler::pod_record_texture_barriers(
-                            list.id(),
-                            if list.alloc_kind() == crate::allocators::COMPUTE {
-                                crate::queues::COMPUTE as u32
-                            } else {
-                                crate::queues::GRAPHICS as u32
-                            },
-                            &tex_inputs,
-                        )
-                    {
-                        captured = true;
-                        struct CaptureGuard<'a>(&'a crate::host::HostList);
-                        impl Drop for CaptureGuard<'_> {
-                            fn drop(&mut self) {
-                                self.0.set_pod_capturing_barrier(false);
-                            }
-                        }
-                        list.set_pod_capturing_barrier(true);
-                        let _guard = CaptureGuard(list);
-                        crate::barriers::title_transitions(list, transitions);
-                    }
-                }
-                if !captured {
-                    crate::host::frame_compiler::mark_pod_fallback_reason(
-                        list.id(),
-                        crate::host::frame_compiler::PodFallbackReason::TexBarrier,
-                    );
-                    crate::barriers::title_transitions(list, transitions);
-                }
+                // Let `barriers::title_transitions` -> `title_groups` -> `HostList::note_barriers`
+                // capture the real sanitized post-read barriers (never fake `SYNC_ALL/ACCESS_COMMON`
+                // with `set_pod_capturing_barrier(true)`).
+                crate::barriers::title_transitions(list, transitions);
             }
         });
         // Buffers have host shadow copies, not title resources the barrier can
@@ -4393,6 +4332,7 @@ fn pod_record_barriers_from_tex_slice(
     for t in texs {
         let raw = crate::barriers::graph::tex_resource(t);
         if raw.is_null()
+            || !crate::host::frame_compiler::is_valid_pod_tex_sub(t.sub)
             || t.layout[0] == crate::barriers::LAYOUT_UNDEFINED
             || t.layout[1] == crate::barriers::LAYOUT_UNDEFINED
         {
@@ -4443,14 +4383,17 @@ pub(crate) fn copy_resource_on(list: &crate::host::HostList, dst: This, src: Thi
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         list.leave_mesh_pipeline();
         list.mark_gpu_work();
-        if !crate::barriers::loom_flush_with_textures(list, &to_copy) {
+        let loom_clear = !crate::barriers::graph::loom_has_pending_or_owed_or_rt(&list.loom);
+        let flushed_by_loom = crate::barriers::loom_flush_with_textures(list, &to_copy);
+        if !flushed_by_loom {
             crate::barriers::loom_work(list);
             crate::barriers::record_textures7(&list.list7, &to_copy);
         }
         // SAFETY: an open list and live textures.
         let pod_on = crate::host::frame_compiler::enabled();
         let pod_copy_ok = pod_on
-            && !crate::barriers::graph::loom_has_pending_or_owed_or_rt(&list.loom)
+            && loom_clear
+            && !flushed_by_loom
             && !crate::fsr_reactive::active();
         if pod_copy_ok {
             let q = if list.alloc_kind() == crate::allocators::COMPUTE {
@@ -4478,21 +4421,27 @@ pub(crate) fn copy_resource_on(list: &crate::host::HostList, dst: This, src: Thi
         crate::fsr_reactive::after_title_copy(list, src, from, to);
         if !back_from_copy.is_empty() {
             list.keep(from);
-            if pod_copy_ok {
-                let q = if list.alloc_kind() == crate::allocators::COMPUTE {
-                    crate::queues::COMPUTE as u32
-                } else {
-                    crate::queues::GRAPHICS as u32
-                };
-                if !pod_record_barriers_from_tex_slice(list.id(), q, &back_from_copy) {
-                    crate::host::frame_compiler::mark_pod_fallback_reason(
-                        list.id(),
-                        crate::host::frame_compiler::PodFallbackReason::CopyClear,
-                    );
-                }
-            }
             if !crate::barriers::loom_push_textures(list, &back_from_copy) {
+                if pod_copy_ok {
+                    let q = if list.alloc_kind() == crate::allocators::COMPUTE {
+                        crate::queues::COMPUTE as u32
+                    } else {
+                        crate::queues::GRAPHICS as u32
+                    };
+                    if !pod_record_barriers_from_tex_slice(list.id(), q, &back_from_copy) {
+                        crate::host::frame_compiler::mark_pod_fallback_reason(
+                            list.id(),
+                            crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                        );
+                    }
+                }
                 crate::barriers::record_textures7(&list.list7, &back_from_copy);
+            } else if pod_on {
+                // Loom deferred `back_from_copy`: fail closed so POD never records them prematurely.
+                crate::host::frame_compiler::mark_pod_fallback_reason(
+                    list.id(),
+                    crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                );
             }
         }
     } else if let (Some((to, a)), Some((from, b))) = (
@@ -5117,6 +5066,10 @@ fn stage_cross_format_texture_copy(
                     },
                 };
                 let src_box_ptr = plan.src_box.as_ref().map(|b| b as *const D3D12_BOX);
+                crate::host::frame_compiler::mark_pod_fallback_reason(
+                    list.id(),
+                    crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                );
                 crate::barriers::transition_buffer_enhanced7(
                     &list.list7,
                     &through,
@@ -5391,7 +5344,9 @@ pub(crate) fn copy_texture_region_on(
         assert!(align_of::<[u32; 6]>() == align_of::<D3D12_BOX>());
     };
     list.mark_gpu_work();
-    if !crate::barriers::loom_flush_with_textures(list, &copy_bracket.0) {
+    let loom_clear = !crate::barriers::graph::loom_has_pending_or_owed_or_rt(&list.loom);
+    let flushed_by_loom = crate::barriers::loom_flush_with_textures(list, &copy_bracket.0);
+    if !flushed_by_loom {
         crate::barriers::loom_work(list);
         crate::barriers::record_textures7(&list.list7, &copy_bracket.0);
     }
@@ -5401,7 +5356,7 @@ pub(crate) fn copy_texture_region_on(
         crate::queues::GRAPHICS as u32
     };
     let mut pod_tex_copy_ok = false;
-    if pod_on && !crate::barriers::graph::loom_has_pending_or_owed_or_rt(&list.loom) {
+    if pod_on && loom_clear && !flushed_by_loom {
         let mut from_raw: *mut std::ffi::c_void = from.resource.cast_mut().cast();
         // SAFETY: `from.resource` is kept alive in `_upload` or `_src_copy`.
         if let Some(src_res) = unsafe {
@@ -5466,18 +5421,34 @@ pub(crate) fn copy_texture_region_on(
         )
     };
     if !copy_bracket.1.is_empty() {
-        if pod_tex_copy_ok && !pod_record_barriers_from_tex_slice(list.id(), pod_q, &copy_bracket.1) {
-            crate::host::frame_compiler::mark_pod_fallback_reason(
-                list.id(),
-                crate::host::frame_compiler::PodFallbackReason::CopyClear,
-            );
-        }
         if let Some(src_tex) = crate::resource::host_resource(src.resource) {
             list.keep(src_tex);
             if !crate::barriers::loom_push_textures(list, &copy_bracket.1) {
+                if pod_tex_copy_ok
+                    && !pod_record_barriers_from_tex_slice(list.id(), pod_q, &copy_bracket.1)
+                {
+                    crate::host::frame_compiler::mark_pod_fallback_reason(
+                        list.id(),
+                        crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                    );
+                }
                 crate::barriers::record_textures7(&list.list7, &copy_bracket.1);
+            } else if pod_on {
+                // Loom deferred `copy_bracket.1`: fail closed so POD never records them prematurely.
+                crate::host::frame_compiler::mark_pod_fallback_reason(
+                    list.id(),
+                    crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                );
             }
         } else {
+            if pod_tex_copy_ok
+                && !pod_record_barriers_from_tex_slice(list.id(), pod_q, &copy_bracket.1)
+            {
+                crate::host::frame_compiler::mark_pod_fallback_reason(
+                    list.id(),
+                    crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                );
+            }
             crate::barriers::record_textures7(&list.list7, &copy_bracket.1);
         }
     }
@@ -5514,6 +5485,10 @@ fn owned_footprint_source(
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
     list.mark_gpu_work();
+    crate::host::frame_compiler::mark_pod_fallback_reason(
+        list.id(),
+        crate::host::frame_compiler::PodFallbackReason::CopyClear,
+    );
     unsafe {
         list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
         crate::barriers::transition_buffer_enhanced7(
@@ -5774,6 +5749,10 @@ pub(crate) fn copy_into_block(
     }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
+    crate::host::frame_compiler::mark_pod_fallback_reason(
+        list.id(),
+        crate::host::frame_compiler::PodFallbackReason::CopyClear,
+    );
     unsafe {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(buffer),

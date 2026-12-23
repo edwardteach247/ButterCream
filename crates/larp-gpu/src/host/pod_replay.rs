@@ -1304,6 +1304,13 @@ impl ReplaySink for D3d12ReplaySink {
             BARRIER_SCOPE_TEXTURE
                 if elem_size as usize == std::mem::size_of::<D3D12_TEXTURE_BARRIER>() =>
             {
+                if !validate_pod_texture_barriers(raw_bytes, count, elem_size) {
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
+                    return;
+                }
                 let mut copied = Vec::<D3D12_TEXTURE_BARRIER>::with_capacity(count as usize);
                 // SAFETY: `raw_bytes` has `count * size_of::<D3D12_TEXTURE_BARRIER>()` bytes;
                 // `pResource` is `ManuallyDrop` and pinned inside `self.resources`.
@@ -1629,6 +1636,44 @@ fn merge_pod_resources(inputs: &[PodRunInput]) -> (PodReplayResources, MergedRem
         maps.push(sr);
     }
     (merged, MergedRemapper { maps })
+}
+
+/// Rejects malformed or invalid `D3D12_TEXTURE_BARRIER` payloads before they
+/// can reach `ID3D12GraphicsCommandList7::Barrier` in [`D3d12ReplaySink`],
+/// guaranteeing zero `NumMipLevels == 0` barriers with
+/// `IndexOrFirstMipLevel != u32::MAX` are ever emitted.
+pub(crate) fn validate_pod_texture_barriers(raw_bytes: &[u8], count: u32, elem_size: u32) -> bool {
+    let expected_elem = std::mem::size_of::<D3D12_TEXTURE_BARRIER>();
+    if elem_size as usize != expected_elem {
+        return false;
+    }
+    let Some(expected_len) = (count as usize).checked_mul(expected_elem) else {
+        return false;
+    };
+    if raw_bytes.len() < expected_len {
+        return false;
+    }
+    let sub_off = std::mem::offset_of!(D3D12_TEXTURE_BARRIER, Subresources);
+    for i in 0..count as usize {
+        let base = i * expected_elem + sub_off;
+        let idx = u32::from_ne_bytes(raw_bytes[base..base + 4].try_into().unwrap());
+        let num_mips = u32::from_ne_bytes(raw_bytes[base + 4..base + 8].try_into().unwrap());
+        let first_slice = u32::from_ne_bytes(raw_bytes[base + 8..base + 12].try_into().unwrap());
+        let num_slices = u32::from_ne_bytes(raw_bytes[base + 12..base + 16].try_into().unwrap());
+        let first_plane = u32::from_ne_bytes(raw_bytes[base + 16..base + 20].try_into().unwrap());
+        let num_planes = u32::from_ne_bytes(raw_bytes[base + 20..base + 24].try_into().unwrap());
+        if !frame_compiler::is_valid_pod_tex_sub([
+            idx,
+            num_mips,
+            first_slice,
+            num_slices,
+            first_plane,
+            num_planes,
+        ]) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Converts a raw `D3D12_TEXTURE_BARRIER` byte slice inside a POD stream into
@@ -2959,5 +3004,68 @@ mod tests {
         let specs = build_pod_stream_pass_specs(&[s_cmp, s_mesh]);
         assert!(specs[0].is_compute_only && specs[0].has_dispatch);
         assert!(!specs[1].is_compute_only && specs[1].has_draw);
+    }
+
+    #[test]
+    fn validate_pod_texture_barriers_blocks_zero_num_mip_levels() {
+        let elem = std::mem::size_of::<D3D12_TEXTURE_BARRIER>() as u32;
+        let pack = |sub: D3D12_BARRIER_SUBRESOURCE_RANGE| {
+            let b = D3D12_TEXTURE_BARRIER {
+                Subresources: sub,
+                ..Default::default()
+            };
+            let mut bytes = vec![0u8; elem as usize];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    std::ptr::from_ref(&b).cast::<u8>(),
+                    bytes.as_mut_ptr(),
+                    elem as usize,
+                );
+            }
+            bytes
+        };
+        let all_subs = pack(D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: u32::MAX,
+            NumMipLevels: 0,
+            FirstArraySlice: 0,
+            NumArraySlices: 0,
+            FirstPlane: 0,
+            NumPlanes: 0,
+        });
+        let explicit_mip = pack(D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: 0,
+            NumMipLevels: 1,
+            FirstArraySlice: 0,
+            NumArraySlices: 1,
+            FirstPlane: 0,
+            NumPlanes: 1,
+        });
+        let bad_mip0 = pack(D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: 0,
+            NumMipLevels: 0,
+            FirstArraySlice: 0,
+            NumArraySlices: 0,
+            FirstPlane: 0,
+            NumPlanes: 0,
+        });
+        let bad_mip3 = pack(D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: 3,
+            NumMipLevels: 0,
+            FirstArraySlice: 0,
+            NumArraySlices: 0,
+            FirstPlane: 0,
+            NumPlanes: 0,
+        });
+
+        assert!(validate_pod_texture_barriers(&all_subs, 1, elem));
+        assert!(validate_pod_texture_barriers(&explicit_mip, 1, elem));
+        assert!(!validate_pod_texture_barriers(&bad_mip0, 1, elem));
+        assert!(!validate_pod_texture_barriers(&bad_mip3, 1, elem));
+        // Mixed batch containing one invalid zero-mip barrier must fail closed.
+        let mut mixed = all_subs.clone();
+        mixed.extend_from_slice(&bad_mip3);
+        assert!(!validate_pod_texture_barriers(&mixed, 2, elem));
+        assert!(!validate_pod_texture_barriers(&all_subs, 2, elem));
+        assert!(!validate_pod_texture_barriers(&all_subs, 1, elem - 1));
     }
 }

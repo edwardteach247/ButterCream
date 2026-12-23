@@ -15801,6 +15801,10 @@ impl State {
             return refuse(Refusal::Table);
         }
         if !mode.checks() {
+            crate::host::frame_compiler::mark_pod_fallback_reason(
+                list.id(),
+                crate::host::frame_compiler::PodFallbackReason::Other,
+            );
             if let Some(k) = &konst {
                 self.native_konst_record(list, p, param, k);
             }
@@ -15830,6 +15834,10 @@ impl State {
                 let Some(slot) = self.single(heap_key, host) else { return refuse(Refusal::Scratch) };
                 host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
                 let number = native::check_number(i);
+                crate::host::frame_compiler::mark_pod_fallback_reason(
+                    list.id(),
+                    crate::host::frame_compiler::PodFallbackReason::Other,
+                );
                 unsafe {
                     list.list.SetComputeRoot32BitConstant(param, slot, 5);
                     list.list.SetComputeRoot32BitConstant(param, x | y << 16, 6);
@@ -15861,6 +15869,10 @@ impl State {
                 if let Some(k) = &konst {
                     self.native_konst_record(list, p, param, k);
                 }
+                crate::host::frame_compiler::mark_pod_fallback_reason(
+                    list.id(),
+                    crate::host::frame_compiler::PodFallbackReason::Other,
+                );
                 unsafe {
                     list.list.SetComputeRoot32BitConstant(param, slot | number << 21, dword);
                     list.list.SetPipelineState(&p.pso);
@@ -15998,6 +16010,10 @@ impl State {
     }
 
     fn native_konst_record(&mut self, list: &HostList, p: &HostPipeline, param: u32, k: &crate::native::Konst) {
+        crate::host::frame_compiler::mark_pod_fallback_reason(
+            list.id(),
+            crate::host::frame_compiler::PodFallbackReason::Other,
+        );
         unsafe {
             list.list.SetComputeRoot32BitConstant(param, k.uav, k.dword);
             list.list.SetPipelineState(&k.prepass);
@@ -25214,6 +25230,10 @@ impl State {
         match nat {
             crate::native::Indirect::No => exec(),
             crate::native::Indirect::Run { i, pso } => {
+                crate::host::frame_compiler::mark_pod_fallback_reason(
+                    list.id(),
+                    crate::host::frame_compiler::PodFallbackReason::Indirect,
+                );
                 unsafe { list.list.SetPipelineState(&pso) };
                 if !exec() {
                     return false;
@@ -25224,6 +25244,10 @@ impl State {
                 true
             }
             crate::native::Indirect::Check { i, pso, param, dword, word, number, scratch } => {
+                crate::host::frame_compiler::mark_pod_fallback_reason(
+                    list.id(),
+                    crate::host::frame_compiler::PodFallbackReason::Indirect,
+                );
                 if !exec() {
                     return false;
                 }
@@ -26573,6 +26597,10 @@ impl State {
         // SAFETY: open list, immortal plain signature or direct draw, live source buffers.
         unsafe {
             if direct {
+                crate::host::frame_compiler::mark_pod_fallback_reason(
+                    list.id(),
+                    crate::host::frame_compiler::PodFallbackReason::Indirect,
+                );
                 let a0 = self.mdei_run.draws[0].direct_args;
                 if kind == 1 {
                     list.list.DrawIndexedInstanced(a0[0], a0[1], a0[2], a0[3] as i32, a0[4]);
