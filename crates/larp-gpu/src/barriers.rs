@@ -7100,6 +7100,23 @@ fn sanitize_compute_barriers(globals: &mut Vec<Global>, buffers: &mut Vec<Buffer
     });
 }
 
+/// Sanitizes global/buffer/texture barriers in-place (`sanitize_compute_barriers`
+/// on compute lists + `repair_pairs` on textures) so both native `record_in_place`
+/// and `V7-E1` POD barrier capture record identical D3D12-legal barrier structs.
+pub(crate) fn sanitize_for_pod(
+    is_compute: bool,
+    globals: &mut Vec<Global>,
+    buffers: &mut Vec<Buffer>,
+    textures: &mut Vec<Texture>,
+) {
+    if is_compute && crate::queues::compute_queue() {
+        sanitize_compute_barriers(globals, buffers, textures);
+    }
+    if !textures.is_empty() {
+        repair_pairs(textures);
+    }
+}
+
 /// Hot-path variant of [`record`] for `title_groups`: avoids virtual COM `list7.GetType()`
 /// (`~667+/f`) via `is_compute` (`list.alloc_kind() == COMPUTE`) and sanitizes the caller's
 /// reusable TLS scratch `Vec`s in-place with zero heap allocations.
@@ -7110,14 +7127,9 @@ fn record_in_place(
     buffers: &mut Vec<Buffer>,
     textures: &mut Vec<Texture>,
 ) {
-    if is_compute && crate::queues::compute_queue() {
-        sanitize_compute_barriers(globals, buffers, textures);
-        if globals.is_empty() && buffers.is_empty() && textures.is_empty() {
-            return;
-        }
-    }
-    if !textures.is_empty() {
-        repair_pairs(textures);
+    sanitize_for_pod(is_compute, globals, buffers, textures);
+    if globals.is_empty() && buffers.is_empty() && textures.is_empty() {
+        return;
     }
     record_plain_checked(list7, globals, buffers, textures);
 }

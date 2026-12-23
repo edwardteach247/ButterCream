@@ -33197,14 +33197,27 @@ impl HostList {
         };
         use windows::core::Interface;
 
-        let q = if self.alloc_kind() == crate::allocators::COMPUTE {
+        let is_compute = self.alloc_kind() == crate::allocators::COMPUTE;
+        let q = if is_compute {
             crate::queues::COMPUTE as u32
         } else {
             crate::queues::GRAPHICS as u32
         };
+        let mut clean_globals = globals.to_vec();
+        let mut clean_buffers = buffers.to_vec();
+        let mut clean_textures = textures.to_vec();
+        crate::barriers::sanitize_for_pod(
+            is_compute,
+            &mut clean_globals,
+            &mut clean_buffers,
+            &mut clean_textures,
+        );
+        if clean_globals.is_empty() && clean_buffers.is_empty() && clean_textures.is_empty() {
+            return true;
+        }
         let sync_all = crate::barriers::SYNC_ALL;
-        let mut pod_globals = Vec::with_capacity(globals.len());
-        for g in globals {
+        let mut pod_globals = Vec::with_capacity(clean_globals.len());
+        for g in &clean_globals {
             let sb = if (g.sync[0] & sync_all) != 0 { sync_all } else { g.sync[0] };
             let sa = if (g.sync[1] & sync_all) != 0 { sync_all } else { g.sync[1] };
             pod_globals.push(D3D12_GLOBAL_BARRIER {
@@ -33214,8 +33227,8 @@ impl HostList {
                 AccessAfter: D3D12_BARRIER_ACCESS(g.access[1] as i32),
             });
         }
-        let mut pod_buffers = Vec::with_capacity(buffers.len());
-        for b in buffers {
+        let mut pod_buffers = Vec::with_capacity(clean_buffers.len());
+        for b in &clean_buffers {
             let (sync, access, raw, off, size) = b.pod_fields();
             if raw.is_null() {
                 return false;
@@ -33228,8 +33241,8 @@ impl HostList {
             let sa = if (sync[1] & sync_all) != 0 { sync_all } else { sync[1] };
             pod_buffers.push((res.clone(), sb, sa, access[0], access[1], off, size));
         }
-        let mut pod_textures = Vec::with_capacity(textures.len());
-        for t in textures {
+        let mut pod_textures = Vec::with_capacity(clean_textures.len());
+        for t in &clean_textures {
             let (sync, access, layout, raw, sub, flags) = t.pod_fields();
             if raw.is_null() {
                 return false;
