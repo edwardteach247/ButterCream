@@ -220,7 +220,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "native_input",
         store: Store::Menu,
-        values: OFF_ON,
+        values: ON_OFF,
         first: Some("LARP_NATIVE_INPUT"),
     },
     Start {

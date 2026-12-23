@@ -184,11 +184,27 @@ static ZOOM_SENS_MULT: LazyLock<f32> = LazyLock::new(|| {
         .clamp(0.1, 4.0)
 });
 
-/// `LARP_MOUSE_CAMERA=direct`, with mouse and keyboard on.
+/// Whether direct 1:1 mouse camera (`look_pull` detour) should install.
+/// Explicit `LARP_MOUSE_CAMERA` wins (`direct`/`1`/`native` enables; `0`/`off`/`false`/`no`/`stick`/`pad` disables);
+/// when unset, follows `larp-native` (`native_req`) so default-ON native PC controls have their required look hook.
+pub(crate) fn mouse_camera_wanted(raw: Option<&str>, mnk_on: bool, native_req: bool) -> bool {
+    if !mnk_on {
+        return false;
+    }
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("direct" | "1" | "native") => true,
+        Some("0" | "off" | "false" | "no" | "stick" | "pad") => false,
+        _ => native_req,
+    }
+}
+
+/// `LARP_MOUSE_CAMERA=direct` (or unset when `larp-native` is requested), with mouse and keyboard on.
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled()
-        && std::env::var("LARP_MOUSE_CAMERA")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "direct" | "1" | "native"))
+    mouse_camera_wanted(
+        std::env::var("LARP_MOUSE_CAMERA").ok().as_deref(),
+        mouse::mnk_enabled(),
+        crate::native::requested(),
+    )
 });
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
@@ -828,6 +844,19 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod turn_callback_tests {
     use super::*;
+
+    #[test]
+    fn mouse_camera_follows_native_unless_explicit() {
+        assert!(mouse_camera_wanted(None, true, true));
+        assert!(!mouse_camera_wanted(None, true, false));
+        assert!(!mouse_camera_wanted(None, false, true));
+        assert!(mouse_camera_wanted(Some("direct"), true, false));
+        assert!(mouse_camera_wanted(Some("1"), true, false));
+        assert!(!mouse_camera_wanted(Some("off"), true, true));
+        assert!(!mouse_camera_wanted(Some("stick"), true, true));
+        assert!(!mouse_camera_wanted(Some("0"), true, true));
+        assert!(!mouse_camera_wanted(Some("direct"), false, true));
+    }
     use std::sync::Mutex;
 
     static RECORDED: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());

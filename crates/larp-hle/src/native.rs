@@ -1,4 +1,4 @@
-//! What native input (`apps/larp` `native_input`, `LARP_NATIVE_INPUT=1`) needs
+//! What native input (`crates/larp-native`, default ON; `LARP_NATIVE_INPUT=0` disables) needs
 //! from the host side: the mouse, and whether the title shows a menu. The
 //! keyboard's stand-in pad is off while it is on, so a key or click never
 //! presses both itself and a pad button.
@@ -20,8 +20,20 @@ pub const NATIVE_LT: u32 = 0x1_0000;
 pub const NATIVE_RT: u32 = 0x2_0000;
 pub const NATIVE_LEFT_STICK: u32 = 0x4_0000;
 
+/// Default ON unless explicitly disabled with `0`, `off`, `false`, or `no`
+/// (trimmed, ASCII case-insensitive).
+pub(crate) fn parse_native_flag(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
 fn switch(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|v| v == "1")
+    let val = std::env::var_os(name);
+    parse_native_flag(val.as_deref().and_then(|v| v.to_str()))
 }
 
 /// The settings menu (or the shader prewarm) has the input: native input,
@@ -103,14 +115,16 @@ pub fn default_bindings() -> Option<&'static str> {
     DEFAULT_BINDINGS.get().map(String::as_str)
 }
 
-/// `LARP_NATIVE_INPUT=1` is set, whether or not it can be followed ([`requested`]).
+/// Whether `LARP_NATIVE_INPUT` allows native input (default ON; `0|off|false|no`
+/// disables), whether or not mouse and keyboard are enabled ([`requested`]).
 pub fn flag_set() -> bool {
     switch("LARP_NATIVE_INPUT")
 }
 
-/// Native input is asked for: `LARP_NATIVE_INPUT=1`, with mouse and keyboard on
-/// (`Enabled = 1` in `bindings.ini`, the default). Says nothing of whether it got placed:
-/// `larp_native::install` does that and tells [`set_installed`].
+/// Native input is asked for: `LARP_NATIVE_INPUT` is not explicitly disabled
+/// (default ON), with mouse and keyboard on (`Enabled = 1` in `bindings.ini`, the
+/// default). Says nothing of whether it got placed: `larp_native::install` does
+/// that and tells [`set_installed`].
 pub fn requested() -> bool {
     // Without the flag the controls' settings are not looked at any earlier than usual.
     static ON: LazyLock<bool> = LazyLock::new(|| {
@@ -829,5 +843,21 @@ mod tests {
         // Asked for, placed: on; pad mode: never placed on, so never on.
         assert!(decide(asked(true, true), true));
         assert!(!decide(asked(true, false), true));
+    }
+
+    #[test]
+    fn native_flag_defaults_on_and_disables_explicitly() {
+        use super::parse_native_flag;
+        assert!(parse_native_flag(None));
+        assert!(parse_native_flag(Some("")));
+        assert!(parse_native_flag(Some("1")));
+        assert!(parse_native_flag(Some(" on ")));
+        assert!(parse_native_flag(Some("true")));
+        assert!(parse_native_flag(Some("YES")));
+        assert!(!parse_native_flag(Some("0")));
+        assert!(!parse_native_flag(Some(" 0 ")));
+        assert!(!parse_native_flag(Some("off")));
+        assert!(!parse_native_flag(Some("FALSE")));
+        assert!(!parse_native_flag(Some("No")));
     }
 }
