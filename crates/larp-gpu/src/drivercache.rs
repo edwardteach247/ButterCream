@@ -521,7 +521,69 @@ fn run_probe_bounded() -> &'static str {
 /// `ID3D12PipelineLibrary1` (`MADE == 0`), `auto` skips probing to avoid gratuitously
 /// mapping multi-GiB `*.nvph` into RAM. Skippable via `LARP_DXCACHE_WARM=0`.
 const LARGE_VIEW_BYTES: u64 = 1 << 30;
-const PROBE_RAM_MARGIN: u64 = 2 << 30;
+const RAM_MARGIN: u64 = 512 << 20;
+/// With this much RAM free and one large file already mapped, only the largest
+/// unmapped file plus [`ONE_FILE_MARGIN`] must fit (`01-vodka 01a27665`, `#4984`).
+/// Below 16 GiB free, all unmapped large files plus [`RAM_MARGIN`] must fit.
+const ONE_FILE_FREE: u64 = 16 << 30;
+const ONE_FILE_MARGIN: u64 = 256 << 20;
+/// When the driver-cache worker's cooldown ends (`c6e423b3`): published on every
+/// pass (even a pass that found nothing to trim).
+static RESTED_MS: AtomicU64 = AtomicU64::new(0);
+const PRESSURE_RETRIM_COOLDOWN_MS: u64 = 60_000;
+
+/// Opt-in hook called by `crate::ram::second`. Preserves `W15A-0`: returns
+/// `false` unless `LARP_DRIVER_CACHE_RETRIM=1` is explicitly enabled and the
+/// worker cooldown has expired.
+pub(crate) fn on_low_ram(headroom: Option<(u64, u64)>) -> bool {
+    if !retrim_enabled() || last_mapped_mb() == 0 {
+        return false;
+    }
+    let Some((_, physical)) = headroom else {
+        return false;
+    };
+    if physical >= (2 << 30) {
+        return false;
+    }
+    let now = crate::host::now_ms();
+    if now < RESTED_MS.load(Ordering::Relaxed) {
+        return false;
+    }
+    RESTED_MS.store(now.saturating_add(PRESSURE_RETRIM_COOLDOWN_MS), Ordering::Relaxed);
+    RETRIM_PENDING.store(true, Ordering::Release);
+    let (lock, cv) = &WAKE;
+    let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *pending = true;
+    cv.notify_one();
+    true
+}
+
+/// What the driver's folder holds for a startup probe to map (`01-vodka 01a27665`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Inventory {
+    files: usize,
+    bytes: u64,
+    unmapped: u64,
+    largest: u64,
+}
+
+impl Inventory {
+    fn of(files: &[(String, u64)], mapped_paths: &[String]) -> Self {
+        let mut all = Self { files: files.len(), ..Self::default() };
+        for (name, size) in files {
+            all.bytes = all.bytes.saturating_add(*size);
+            if *size >= LARGE_VIEW_BYTES
+                && !mapped_paths.iter().any(|path| {
+                    path.rsplit('\\').next().unwrap_or_default().eq_ignore_ascii_case(name)
+                })
+            {
+                all.unmapped = all.unmapped.saturating_add(*size);
+                all.largest = all.largest.max(*size);
+            }
+        }
+        all
+    }
+}
 
 fn cache_dir() -> Option<std::path::PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")?;
@@ -552,6 +614,7 @@ fn cache_inventory(dir: &std::path::Path) -> Option<Vec<(String, u64)>> {
 
 /// Matches disk cache files against NT leaf names across NTFS junctions
 /// (`01-vodka b968b0a`, `#4984`). Returns total bytes of unmapped `>= 1 GiB` files.
+#[cfg(test)]
 fn unmapped_large_bytes(files: &[(String, u64)], mapped_paths: &[String]) -> u64 {
     files
         .iter()
@@ -564,28 +627,39 @@ fn unmapped_large_bytes(files: &[(String, u64)], mapped_paths: &[String]) -> u64
         .fold(0u64, |sum, (_, size)| sum.saturating_add(*size))
 }
 
-fn probe_headroom_ok(avail_phys: Option<u64>, unmapped_bytes: u64) -> bool {
-    let Some(avail) = avail_phys else {
-        return false;
-    };
-    avail >= unmapped_bytes.saturating_add(PROBE_RAM_MARGIN)
+/// Free RAM required to probe `files` (`None`: unknown refuses the probe).
+/// On `>= 16 GiB` free with one large file already mapped, checks the largest
+/// unmapped file + `256 MiB`; below `16 GiB` free (or when nothing is mapped
+/// yet), checks all unmapped large files + `512 MiB` (`01-vodka 01a27665`).
+fn probe_ram(free: u64, first: bool, files: Option<Inventory>) -> Option<u64> {
+    let files = files?;
+    let all = if first { files.bytes } else { files.unmapped }.checked_add(RAM_MARGIN)?;
+    let one = files.largest.saturating_add(ONE_FILE_MARGIN);
+    Some(if !first && free >= ONE_FILE_FREE { all.min(one) } else { all })
 }
 
 /// Decides whether repeat-launch startup (`MADE == 0`) should probe for an unmapped
-/// large NVIDIA DXCache file while keeping low-RAM hosts safe (`#4984`).
+/// large NVIDIA DXCache file while keeping low-RAM hosts safe (`#4984`, `01a27665`,
+/// `9c450bb5`). Refuses when the folder inventory is unknown (`None`) or empty.
 fn should_probe_repeat_launch(
     made: u64,
-    unmapped_bytes: Option<u64>,
+    first: bool,
+    files: Option<Inventory>,
     avail_phys: Option<u64>,
 ) -> bool {
     if made > 0 {
         return true;
     }
-    match unmapped_bytes {
-        Some(0) => false,
-        Some(bytes) => probe_headroom_ok(avail_phys, bytes),
-        None => false,
+    let Some(files) = files else {
+        return false;
+    };
+    if files.files == 0 || (!first && files.unmapped == 0) {
+        return false;
     }
+    let Some(free) = avail_phys else {
+        return false;
+    };
+    probe_ram(free, first, Some(files)).is_some_and(|needed| free >= needed)
 }
 
 /// Returns mapped DXCache NT paths for views `>= LARGE_VIEW_BYTES` (no locks held).
@@ -631,17 +705,20 @@ pub(crate) fn warm_at_startup() {
     let force_on = matches!(mode, Some("1" | "on" | "true" | "yes"));
     let made = crate::pipeline::blobs::MADE.load(Ordering::Relaxed);
     let avail_early = crate::host::available_physical_ram();
-    let unmapped_bytes = if !force_on && made == 0 {
+    let (files, first) = if !force_on && made == 0 {
         let mapped_paths = find_mapped_cache_paths();
-        cache_dir()
+        let first = mapped_paths.is_empty();
+        let inv = cache_dir()
             .and_then(|dir| cache_inventory(&dir))
-            .map(|files| unmapped_large_bytes(&files, &mapped_paths))
+            .map(|list| Inventory::of(&list, &mapped_paths));
+        (inv, first)
     } else {
-        None
+        (None, true)
     };
-    if !force_on && !should_probe_repeat_launch(made, unmapped_bytes, avail_early) {
+    if !force_on && !should_probe_repeat_launch(made, first, files, avail_early) {
         tracing::info!(
-            unmapped_mb = unmapped_bytes.map(|b| b >> 20),
+            unmapped_mb = files.map(|f| f.unmapped >> 20),
+            largest_mb = files.map(|f| f.largest >> 20),
             avail_mb = avail_early.map(|b| b >> 20),
             "driver shader cache: startup warm-map skipped (all boot pipelines warm; no probeable unmapped >=1 GiB DXCache)"
         );
@@ -739,6 +816,10 @@ fn run(every: u64) {
             *pending = false;
         }
         looks = looks.saturating_add(1);
+        RESTED_MS.store(
+            crate::host::now_ms().saturating_add(PRESSURE_RETRIM_COOLDOWN_MS),
+            Ordering::Relaxed,
+        );
         let is_early = EARLY_PENDING.swap(false, Ordering::AcqRel);
         let raw_retrim = RETRIM_PENDING.swap(false, Ordering::AcqRel);
         let is_pressure_wake = PRESSURE_WAKE_PENDING.swap(false, Ordering::AcqRel);
@@ -1943,12 +2024,29 @@ mod tests {
         let mapped = vec![r"\Device\HarddiskVolume5\Other\a.nvph".to_owned()];
         assert_eq!(unmapped_large_bytes(&files, &mapped), 2 * large);
         assert_eq!(unmapped_large_bytes(&files[..1], &mapped), 0);
-        // Repeat launch (`made == 0`) probes only when unmapped >= 1 GiB exists AND RAM has 2 GiB margin.
-        assert!(!should_probe_repeat_launch(0, Some(0), Some(32 << 30)));
-        assert!(!should_probe_repeat_launch(0, None, Some(32 << 30)));
-        assert!(!should_probe_repeat_launch(0, Some(2 * large), Some(3 * large)));
-        assert!(!should_probe_repeat_launch(0, Some(2 * large), None));
-        assert!(should_probe_repeat_launch(0, Some(2 * large), Some(4 * large)));
-        assert!(should_probe_repeat_launch(1, Some(0), None));
+        // Repeat launch (`made == 0`) refuses unknown/empty inventory, checks
+        // largest unmapped + 256 MiB at >= 16 GiB free, and all unmapped + 512 MiB
+        // below 16 GiB free (`01-vodka 01a27665`, `9c450bb5`).
+        let empty = Inventory::default();
+        let inv = Inventory::of(&files, &mapped);
+        assert!(!should_probe_repeat_launch(0, false, Some(empty), Some(32 << 30)));
+        assert!(!should_probe_repeat_launch(0, true, Some(empty), Some(32 << 30)));
+        assert!(!should_probe_repeat_launch(0, false, None, Some(32 << 30)));
+        assert!(!should_probe_repeat_launch(0, true, None, Some(32 << 30)));
+        assert!(!should_probe_repeat_launch(0, false, Some(inv), Some(2 * large + RAM_MARGIN - 1)));
+        assert!(!should_probe_repeat_launch(0, false, Some(inv), None));
+        assert!(should_probe_repeat_launch(0, false, Some(inv), Some(2 * large + RAM_MARGIN)));
+        // #4984: two 16 GiB + three 1 GiB files, one 16 GiB mapped, 16,808 MiB free.
+        let mut h_files = vec![("a.nvph".to_owned(), 16 * large), ("b.nvph".to_owned(), 16 * large)];
+        h_files.extend(["c", "d", "e"].map(|n| (format!("{n}.nvph"), large)));
+        let h_inv = Inventory::of(&h_files, &[r"\Device\HarddiskVolume3\NVIDIA\DXCache\a.nvph".to_owned()]);
+        assert!(should_probe_repeat_launch(0, false, Some(h_inv), Some(16_808 << 20)));
+        assert!(!should_probe_repeat_launch(0, false, Some(h_inv), Some(16 * large + ONE_FILE_MARGIN - 1)));
+        assert!(should_probe_repeat_launch(0, false, Some(h_inv), Some(16 * large + ONE_FILE_MARGIN)));
+        assert!(!should_probe_repeat_launch(0, true, Some(h_inv), Some(16_808 << 20)));
+        assert!(should_probe_repeat_launch(1, true, Some(empty), None));
+        // W15A-0 preserved: on_low_ram is a no-op when LARP_DRIVER_CACHE_RETRIM is unset.
+        assert!(!retrim_enabled());
+        assert!(!on_low_ram(Some((8 * large, large))));
     }
 }

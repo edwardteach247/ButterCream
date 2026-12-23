@@ -949,6 +949,13 @@ static PRESSURE_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 #[derive(Clone, Copy, Debug)]
 struct PressureSampleInput {
     refused: u64,
+    /// Whether the elastic budget would have grown for these refusals if the
+    /// PC itself were not short of memory: the card has room, so near textures
+    /// stay whole (`01-vodka 002f402b`).
+    ram_held: bool,
+    /// Whether the PC is short of memory (`heaps::low_ram`), blocking near-mip
+    /// recovery/drop churn while finer mips would take PC memory (`cd44b4d4`).
+    low_ram: bool,
     card_over: bool,
     card_over_budget: bool,
     protect_near: bool,
@@ -993,7 +1000,7 @@ impl Pressure {
         }
         let card_cap = if s.card_over_budget { MOST_PRESSURE } else { CARD_OVER_MOST };
         let card_pressed = (s.card_over || s.card_over_budget) && self.level < card_cap;
-        let can_thin = self.level < CARD_OVER_MOST || !s.protect_near;
+        let can_thin = self.level < CARD_OVER_MOST || (!s.protect_near && !(s.ram_held && !s.card_over_budget));
         let want_raise = card_pressed || (s.refused > 0 && can_thin);
         if want_raise && self.level < MOST_PRESSURE {
             self.calm = 0;
@@ -1003,7 +1010,15 @@ impl Pressure {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                     self.since_lower = u32::MAX;
                 }
-                let max_target = if s.refused > 0 && can_thin { MOST_PRESSURE } else { card_cap };
+                let max_target = if s.card_over_budget {
+                    MOST_PRESSURE
+                } else if s.ram_held {
+                    CARD_OVER_MOST
+                } else if s.refused > 0 && can_thin {
+                    MOST_PRESSURE
+                } else {
+                    card_cap
+                };
                 self.level = (self.level + 1).min(max_target);
                 self.hot = 0;
                 return Some((self.level, true));
@@ -1027,8 +1042,9 @@ impl Pressure {
         }
         // Above `CARD_OVER_MOST` (emergency L3/L4): recover quickly (120 frames) once
         // card is under budget and refusals stopped or near-band protection holds (`12-funk-larp 485522a7`).
+        // Do not restore finer near mips while the PC itself is short of RAM (`01-vodka cd44b4d4`).
         if self.level > CARD_OVER_MOST {
-            if !s.card_over_budget && (s.refused == 0 || s.protect_near) {
+            if !s.card_over_budget && !s.low_ram && (s.refused == 0 || s.protect_near) {
                 self.calm = self.calm.saturating_add(elapsed);
                 if self.calm >= LOWER_EMERGENCY_FRAMES {
                     self.level -= 1;
@@ -1429,13 +1445,15 @@ pub fn band_drop(band: u32) -> u32 {
 /// stream budget (`12-funk-larp 485522a7`), plus opt-in `LARP_THIN_FAR=1` pressure thinning.
 pub(crate) fn pressure_tick() {
     let fig = cached_figures().filter(|f| f.budget != 0);
+    let mut held = false;
     if let Some(f) = fig {
         if let Ok(mut w) = BUDGET_WINDOW.try_lock() {
             w.record(f);
         }
         repromote_after_spill(f);
         let elastic_cap = elastic_cap_for(f, ASKED.load(Relaxed));
-        let _ = crate::pager::elastic_tick(f.used, elastic_cap);
+        let (_next, h) = crate::pager::elastic_tick(f.used, elastic_cap);
+        held = h;
     }
     // Check lock-free paging stall counter outside descriptor-heap and submit locks (`V7-A7d`).
     let stalls = crate::residency::paging_stalls();
@@ -1482,11 +1500,16 @@ pub(crate) fn pressure_tick() {
     // W9A-8 (`47-clancy-larp 3944eff`): if elastic budget has been stalled under budget
     // refusals for >= 30 frames, re-arm pressure by disabling `protect_near`.
     let elastic_stalled = crate::pager::elastic_stalled();
+    // An allocation the arena has no space for still needs full relief (`01-vodka 002f402b`).
+    let ram_held = held && ps.room_refusals == 0;
+    let low_ram = crate::heaps::low_ram();
     let sample = PressureSampleInput {
         refused: ps.budget_refusals.saturating_add(ps.room_refusals),
+        ram_held,
+        low_ram,
         card_over,
         card_over_budget,
-        protect_near: !elastic_stalled && protect_near(ps.automatic, ps.room_refusals, fig),
+        protect_near: !low_ram && !elastic_stalled && protect_near(ps.automatic, ps.room_refusals, fig),
     };
     let frame = crate::frame::current();
     let Ok(mut p) = PRESSURE.try_lock() else { return };
@@ -2718,8 +2741,8 @@ mod tests {
         assert_eq!(apart_slack_for(large, true), APART_SLACK);
 
         let mut p = Pressure::new();
-        let hot = PressureSampleInput { refused: 0, card_over: true, card_over_budget: false, protect_near: false };
-        let calm = PressureSampleInput { refused: 0, card_over: false, card_over_budget: false, protect_near: false };
+        let hot = PressureSampleInput { refused: 0, ram_held: false, low_ram: false, card_over: true, card_over_budget: false, protect_near: false };
+        let calm = PressureSampleInput { refused: 0, ram_held: false, low_ram: false, card_over: false, card_over_budget: false, protect_near: false };
         let mut frame = 1u64;
         for _ in 0..8 {
             p.step(hot, frame);
@@ -2786,6 +2809,8 @@ mod tests {
             p.step(
                 PressureSampleInput {
                     refused: 1,
+                    ram_held: false,
+                    low_ram: false,
                     card_over: false,
                     card_over_budget: false,
                     protect_near: true,
@@ -2800,6 +2825,8 @@ mod tests {
             p.step(
                 PressureSampleInput {
                     refused: 0,
+                    ram_held: false,
+                    low_ram: false,
                     card_over: true,
                     card_over_budget: true,
                     protect_near: false,
@@ -2813,6 +2840,8 @@ mod tests {
             p.step(
                 PressureSampleInput {
                     refused: 0,
+                    ram_held: false,
+                    low_ram: false,
                     card_over: false,
                     card_over_budget: false,
                     protect_near: true,
@@ -2820,6 +2849,60 @@ mod tests {
                 frame,
             );
             frame += 1;
+        }
+        assert_eq!(p.level, MOST_PRESSURE - 1);
+    }
+
+    #[test]
+    fn refusals_held_by_the_pcs_memory_leave_the_nearest_textures_whole() {
+        use super::{CARD_OVER_MOST, MOST_PRESSURE, Pressure, PressureSampleInput, adaptive_drop};
+        let held = PressureSampleInput {
+            refused: 1000,
+            ram_held: true,
+            low_ram: true,
+            card_over: false,
+            card_over_budget: false,
+            protect_near: false,
+        };
+        let mut p = Pressure::new();
+        for frame in 1..=200 {
+            p.step(held, frame);
+        }
+        assert_eq!(p.level, CARD_OVER_MOST);
+        assert_eq!(adaptive_drop(p.level, 3), 0);
+
+        // True card over-budget still reaches MOST_PRESSURE, and low_ram holds near recovery.
+        for frame in 201..=260 {
+            p.step(PressureSampleInput { card_over: true, card_over_budget: true, ..held }, frame);
+        }
+        assert_eq!(p.level, MOST_PRESSURE);
+        for frame in 261..=450 {
+            p.step(
+                PressureSampleInput {
+                    refused: 0,
+                    ram_held: false,
+                    low_ram: true,
+                    card_over: false,
+                    card_over_budget: false,
+                    protect_near: true,
+                },
+                frame,
+            );
+        }
+        assert_eq!(p.level, MOST_PRESSURE);
+        // Once RAM recovers, near mips recover cleanly.
+        for frame in 451..=600 {
+            p.step(
+                PressureSampleInput {
+                    refused: 0,
+                    ram_held: false,
+                    low_ram: false,
+                    card_over: false,
+                    card_over_budget: false,
+                    protect_near: true,
+                },
+                frame,
+            );
         }
         assert_eq!(p.level, MOST_PRESSURE - 1);
     }
@@ -3188,6 +3271,8 @@ mod tests {
         let mut frame = 1u64;
         let calm = super::PressureSampleInput {
             refused: 0,
+            ram_held: false,
+            low_ram: false,
             card_over: false,
             card_over_budget: false,
             protect_near: false,

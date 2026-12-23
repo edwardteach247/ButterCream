@@ -46,6 +46,15 @@ static MAX_NITS_OVERRIDE_BITS: AtomicU32 = AtomicU32::new(0);
 /// `0.0` means automatic (use monitor EDID max full-frame luminance).
 static FULL_FRAME_NITS_OVERRIDE_BITS: AtomicU32 = AtomicU32::new(0);
 static HDR_MODE: AtomicU8 = AtomicU8::new(HdrMode::Off as u8);
+/// The presenter serializes creation and resize. Publish one HDR10 negotiation
+/// result for the title, F10, and compositors while keeping display capability
+/// separate so later 10-bit chains retry (`01-vodka 72eb4356`, `#4134`).
+const PENDING: u8 = 0;
+const NOT_TEN_BIT: u8 = 1;
+const REFUSED: u8 = 2;
+const ACTIVE: u8 = 3;
+static SWAP_CHAIN: AtomicU8 = AtomicU8::new(PENDING);
+static DISPLAY_QUERY_FAILED: AtomicBool = AtomicBool::new(false);
 /// Startup one-frame HDR refresh flag (`01-vodka 1c0235c`): arms when HDR is
 /// initially applied and clears on the first present refresh so DWM latches
 /// PQ/scRGB metadata reliably after the first swap-chain flip.
@@ -425,26 +434,84 @@ pub fn full_frame_nits_override() -> Option<f32> {
     (v > 0.0 && v.is_finite()).then_some(v)
 }
 
+/// Host display HDR luminance `[min, max, max_full_frame]` for title queries.
+/// Allows HDR before the first 10-bit picture (including an 8-bit startup
+/// screen), and reports SDR after a 10-bit swap chain refused HDR10 until a
+/// later 10-bit chain succeeds (`01-vodka 72eb4356`, `#4134`).
+pub fn title_display_info() -> Option<[f32; 3]> {
+    let info = display_info()?;
+    title_info(info, SWAP_CHAIN.load(Ordering::Relaxed))
+}
+
+fn title_info(info: [f32; 3], state: u8) -> Option<[f32; 3]> {
+    (state != REFUSED).then_some(info)
+}
+
+/// Remember a refusal across the resulting SDR pictures. A new 10-bit
+/// chain always negotiates against `display_info`, even after a refusal.
+fn chain_after(before: u8, display: bool, ten_bit: bool, ok: bool) -> u8 {
+    match (display, ten_bit, ok) {
+        (false, ..) => PENDING,
+        (true, true, true) => ACTIVE,
+        (true, true, false) => REFUSED,
+        (true, false, _) if before == REFUSED => REFUSED,
+        (true, false, _) => NOT_TEN_BIT,
+    }
+}
+
+/// Why HDR10 output is not active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoHdr10 {
+    NotAsked,
+    NoDisplay,
+    WindowsHdrOff,
+    NotTenBit,
+    Refused,
+}
+
 /// Status string for the F10 settings menu.
 pub fn status() -> String {
-    let pw = paper_white().round() as u32;
-    match hdr_mode() {
-        HdrMode::Hdr10Pq => {
-            let max = display_info().map_or(1000, |d| d[1].round() as u32);
-            format!("Active: HDR10 PQ ({max} nits peak, {pw} nits paper white).")
-        }
-        HdrMode::ScRgb => format!("Active: scRGB linear HDR ({pw} nits paper white)."),
-        HdrMode::Off => {
-            if hdr_enabled() {
-                if DISPLAY_QUERIED.load(Ordering::Relaxed) && !DISPLAY_IS_HDR.load(Ordering::Relaxed) {
-                    "Requested, but Windows HDR is off on this monitor (presenting SDR).".to_owned()
-                } else {
-                    "Requested (takes effect at the next start).".to_owned()
-                }
-            } else {
-                String::new()
+    let mode = hdr_mode();
+    let pw = paper_white();
+    let max = if mode == HdrMode::Hdr10Pq {
+        display_info().map_or(1000, |d| d[1].round() as u32)
+    } else {
+        1000
+    };
+    let why = if mode != HdrMode::Off {
+        None
+    } else if !hdr_enabled() {
+        Some(NoHdr10::NotAsked)
+    } else {
+        match SWAP_CHAIN.load(Ordering::Relaxed) {
+            NOT_TEN_BIT => Some(NoHdr10::NotTenBit),
+            REFUSED => Some(NoHdr10::Refused),
+            _ if DISPLAY_QUERY_FAILED.load(Ordering::Relaxed) => Some(NoHdr10::NoDisplay),
+            _ if DISPLAY_QUERIED.load(Ordering::Relaxed) && !DISPLAY_IS_HDR.load(Ordering::Relaxed) => {
+                Some(NoHdr10::WindowsHdrOff)
             }
+            _ => None,
         }
+    };
+    status_text(mode, max, why, pw)
+}
+
+fn status_text(mode: HdrMode, max_nits: u32, why: Option<NoHdr10>, paper_white: f32) -> String {
+    let pw = paper_white.round() as u32;
+    match mode {
+        HdrMode::Hdr10Pq => format!("Active: HDR10 PQ ({max_nits} nits peak, {pw} nits paper white)."),
+        HdrMode::ScRgb => format!("Active: scRGB linear HDR ({pw} nits paper white)."),
+        HdrMode::Off => match why {
+            None | Some(NoHdr10::NotAsked) => String::new(),
+            Some(NoHdr10::NoDisplay) => {
+                "Requested, but the display could not be queried (presenting SDR).".to_owned()
+            }
+            Some(NoHdr10::WindowsHdrOff) => {
+                "Windows HDR was off on this monitor (presenting SDR).".to_owned()
+            }
+            Some(NoHdr10::NotTenBit) => "The current picture is not 10-bit (presenting SDR).".to_owned(),
+            Some(NoHdr10::Refused) => "The swap chain refused HDR10 (presenting SDR).".to_owned(),
+        },
     }
 }
 
@@ -591,12 +658,14 @@ fn sanitize_luminance(d: &DXGI_OUTPUT_DESC1) -> [f32; 3] {
 fn record_display_desc(d: Option<DXGI_OUTPUT_DESC1>, log: bool) {
     let Some(d) = d else {
         DISPLAY_IS_HDR.store(false, Ordering::Relaxed);
+        DISPLAY_QUERY_FAILED.store(true, Ordering::Relaxed);
         DISPLAY_QUERIED.store(true, Ordering::Release);
         if log {
             tracing::warn!("HDR: could not query DXGI output; falling back to SDR");
         }
         return;
     };
+    DISPLAY_QUERY_FAILED.store(false, Ordering::Relaxed);
     let is_hdr = d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     let [min, max, max_full] = sanitize_luminance(&d);
     DISPLAY_MIN_NITS.store(min.to_bits(), Ordering::Relaxed);
@@ -718,6 +787,9 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     };
     let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
     let active_mode = if ok { target_mode } else { HdrMode::Off };
+    let hdr_pic = matches!(format, DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT);
+    let before = SWAP_CHAIN.load(Ordering::Relaxed);
+    SWAP_CHAIN.store(chain_after(before, display_hdr, hdr_pic, ok), Ordering::Relaxed);
     HDR_MODE.store(active_mode as u8, Ordering::Relaxed);
     if active_mode != HdrMode::Off {
         STARTUP_REFRESH_PENDING.store(true, Ordering::Release);
@@ -828,5 +900,47 @@ mod tests {
         assert_eq!(hdr_join_settings_from(true, None, Some("0"), None, None, None), (true, false, false));
         assert_eq!(hdr_join_settings_from(true, Some("off"), None, None, None, None), (false, false, false));
         assert_eq!(hdr_join_settings_from(false, None, None, Some("0"), None, None), (false, false, true));
+    }
+
+    #[test]
+    fn a_refusal_holds_until_a_ten_bit_picture_asks_again() {
+        let info = [0.001, 1000.0, 400.0];
+        assert_eq!(title_info(info, PENDING), Some(info));
+        let startup = chain_after(PENDING, true, false, true);
+        assert_eq!(startup, NOT_TEN_BIT);
+        assert_eq!(title_info(info, startup), Some(info));
+
+        let refused = chain_after(startup, true, true, false);
+        assert_eq!(title_info(info, refused), None);
+        let fallback = chain_after(refused, true, false, true);
+        assert_eq!(title_info(info, fallback), None);
+        let recovered = chain_after(fallback, true, true, true);
+        assert_eq!(recovered, ACTIVE);
+        assert_eq!(title_info(info, recovered), Some(info));
+        assert_eq!(chain_after(recovered, true, true, false), REFUSED);
+        assert_eq!(chain_after(recovered, true, false, true), NOT_TEN_BIT);
+        assert_eq!(chain_after(refused, false, true, true), PENDING);
+    }
+
+    #[test]
+    fn hdr_status_says_why_hdr10_is_not_active() {
+        assert_eq!(
+            status_text(HdrMode::Hdr10Pq, 1000, None, 203.0),
+            "Active: HDR10 PQ (1000 nits peak, 203 nits paper white)."
+        );
+        assert_eq!(
+            status_text(HdrMode::ScRgb, 1000, None, 203.0),
+            "Active: scRGB linear HDR (203 nits paper white)."
+        );
+        assert_eq!(status_text(HdrMode::Off, 0, None, 203.0), "");
+        assert_eq!(status_text(HdrMode::Off, 0, Some(NoHdr10::NotAsked), 203.0), "");
+        for (why, says) in [
+            (NoHdr10::NoDisplay, "could not be queried"),
+            (NoHdr10::WindowsHdrOff, "was off"),
+            (NoHdr10::NotTenBit, "not 10-bit"),
+            (NoHdr10::Refused, "refused HDR10"),
+        ] {
+            assert!(status_text(HdrMode::Off, 0, Some(why), 203.0).contains(says), "{why:?}");
+        }
     }
 }

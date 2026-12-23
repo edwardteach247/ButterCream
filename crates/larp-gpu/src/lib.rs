@@ -81,6 +81,7 @@ pub mod heapfeed;
 mod passes;
 pub mod pager;
 pub mod pieces;
+pub mod ram;
 pub mod ramcut;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;

@@ -57,9 +57,12 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 1: enabled (HDR10 when `LARP_HDR=1` and the display is in HDR), 2: disabled (SDR).
+/// 1: enabled (HDR10 when `LARP_HDR=1` and the display is in HDR),
+/// 2: disabled (SDR), also once the swap chain refused HDR10 for a 10-bit picture
+/// (`larp_gpu::hdr::title_display_info`), so a title asking again renders SDR instead of PQ into an
+/// SDR swap chain. Its asks before the first swap chain are answered by the display alone.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
-    if let Some([min, max, max_full]) = larp_gpu::hdr::display_info() {
+    if let Some([min, max, max_full]) = larp_gpu::hdr::title_display_info() {
         if !info.is_null() {
             // XDisplayHdrModeInfo: { f32 minToneMapLuminance, maxToneMapLuminance, maxFullFrameToneMapLuminance }
             // SAFETY: title-provided out struct of 3 f32s.

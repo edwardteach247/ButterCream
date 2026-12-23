@@ -261,6 +261,9 @@ fn kind_of(vtable: usize) -> Kind {
 struct Piece {
     /// Which making this is (a copy queued for an older one is dropped).
     id: u64,
+    /// A compute alias may name this piece only after its first upload
+    /// is queued or written. The object index is needed earlier for retirement.
+    ready: AtomicBool,
     /// The slot of its buffer, its offset there and its bytes (on 256).
     slot: u32,
     offset: u64,
@@ -285,6 +288,16 @@ struct Piece {
     /// A bind was answered from it (diagnostics).
     #[cfg(feature = "diagnostics")]
     bound: bool,
+}
+
+impl Piece {
+    #[inline]
+    fn queued(&self, refill: Option<u64>) {
+        // A refill can start at zero while the first upload is still in flight.
+        if refill.is_none() {
+            self.ready.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// Immutable system-range summary stored inline in `State::by_system` buckets
@@ -875,6 +888,17 @@ impl State {
         found
     }
 
+    /// Live piece at `address` if it is still generation `id`.
+    fn current(&self, address: u64, id: u64) -> Option<&Piece> {
+        self.pieces.get(&address).filter(|p| p.id == id)
+    }
+
+    fn alias(&self, object: usize) -> Option<(u64, &Piece)> {
+        let &address = self.by_object.get(&object)?;
+        let piece = self.pieces.get(&address)?;
+        piece.ready.load(Ordering::Acquire).then_some((address, piece))
+    }
+
     /// Whether any live piece's system range meets `[a, b)` (zero `Vec` allocation
     /// and zero `pieces` `BTreeMap` lookups).
     fn has_meeting(&self, a: usize, b: usize) -> bool {
@@ -1348,6 +1372,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     address,
                     Piece {
                         id,
+                        ready: AtomicBool::new(len == 0),
                         slot,
                         offset,
                         len: plen,
@@ -1501,6 +1526,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 address,
                 Piece {
                     id,
+                    ready: AtomicBool::new(len == 0),
                     slot,
                     offset: 0,
                     len: plen,
@@ -1571,6 +1597,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 address,
                 Piece {
                     id,
+                    ready: AtomicBool::new(len == 0),
                     slot,
                     offset,
                     len: plen,
@@ -1599,10 +1626,15 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
+    let uploaded = go_up(address, id, system, len, None, false);
+    let Some(address) = initial_address(&STATE, address, id, uploaded) else {
+        #[cfg(feature = "diagnostics")]
+        add(MADE_US, began.elapsed().as_micros() as u64);
+        return None;
+    };
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    let uploaded = go_up(address, id, system, len, 0, false);
     // Opt-in `LARP_DECOMMIT_GEOMETRY=1` (default OFF: RAGE reads `bind=9` `VB|SRV`
     // placed buffers on CPU; excluded via `bind & 8`).
     if uploaded
@@ -1660,6 +1692,28 @@ pub(crate) fn debug_owner_at_system(at: usize) -> Option<(u16, usize, u8, bool)>
     Some((p.bind, p.used, p.kind as u8, p.decommitted))
 }
 
+/// A failed first upload must not expose old buffer contents. Preparation
+/// ran without the table lock, so the address may already have a new owner.
+fn initial_address(
+    table: &RwLock<Option<State>>,
+    address: u64,
+    id: u64,
+    uploaded: bool,
+) -> Option<u64> {
+    if uploaded {
+        return Some(address);
+    }
+    add(REFUSED, 1);
+    let rel = {
+        let mut g = table.write().unwrap_or_else(|e| e.into_inner());
+        g.as_mut().and_then(|s| s.current(address, id).is_some().then(|| s.release(address)).flatten())
+    };
+    if let Some(r) = rel {
+        finish_released(&[r]);
+    }
+    None
+}
+
 /// The piece made at `address` was not used after all (the title's
 /// creation failed after it): released at once.
 pub fn unmade(address: u64) {
@@ -1698,14 +1752,15 @@ pub fn ended(object: usize, system: usize) {
     }
 }
 
-/// `len` bytes of the system copy at `system` go up to `at` bytes into the
-/// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then. Returns `true` iff the bytes were read and staged
-/// (or written directly to ReBAR VRAM) cleanly.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: bool) -> bool {
+/// Send `len` bytes at `system` to piece `id` at `address`. Only a refill
+/// has an offset (possibly zero). Publish only if the piece is still live
+/// after preparing the upload. Returns `true` iff the bytes were read and
+/// staged (or written directly to ReBAR VRAM) cleanly.
+fn go_up(address: u64, id: u64, system: usize, len: usize, refill: Option<u64>, overwrite: bool) -> bool {
     if len == 0 {
         return true;
     }
+    let at = refill.unwrap_or(0);
     // `LARP_PIECES_DIRECT`: direct write into CPU-visible ReBAR VRAM backing.
     if !overwrite && pieces_direct_enabled() {
         let g = state_read();
@@ -1715,6 +1770,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
             // SAFETY: `[p.offset + at, p.offset + at + len)` lies inside the buffer mapping.
             Some(unsafe { base.add((p.offset + at) as usize) })
         }) {
+            drop(g);
             let mut read_ok = true;
             if !crate::safecopy::copy_known(system as *const u8, dst_ptr, len) {
                 // SAFETY: writable CPU-visible VRAM slice of `len` bytes.
@@ -1731,6 +1787,14 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
             // SAFETY: flush write-combining buffers before GPU visibility.
             unsafe {
                 std::arch::x86_64::_mm_sfence();
+            }
+            if read_ok {
+                let g = state_read();
+                if let Some(p) = g.as_ref().and_then(|s| s.current(address, id)) {
+                    p.queued(refill);
+                } else {
+                    return false;
+                }
             }
             return read_ok;
         }
@@ -1775,10 +1839,11 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
     // across the push guarantees `release()` (which takes `STATE.write()` before
     // cancelling in `COPY_QUEUE`) cannot miss an in-flight `go_up()`.
     let g = state_read();
-    let to = g
-        .as_ref()
-        .and_then(|s| s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset))));
-    let Some((to, offset_in)) = to else {
+    let to = g.as_ref().and_then(|s| {
+        let p = s.current(address, id)?;
+        Some((p, s.buffers.get(&p.slot)?.resource.clone(), p.offset))
+    });
+    let Some((piece, to, offset_in)) = to else {
         drop(g);
         drop(ring_hold);
         release_room(len as u64);
@@ -1804,6 +1869,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
         HAS_FILLED_COPIES.store(true, Ordering::Release);
     }
     HAS_COPIES.store(true, Ordering::Release);
+    if read_ok {
+        piece.queued(refill);
+    }
     read_ok
 }
 
@@ -1992,7 +2060,7 @@ pub(crate) fn filled(system: usize, len: usize) {
         add(FILLS_NO_PIECE, 1);
     }
     for (address, id, from, n, at) in found {
-        go_up(address, id, from, n, at, true);
+        go_up(address, id, from, n, Some(at), true);
         add(FILLS, 1);
         add(FILL_BYTES, n as u64);
     }
@@ -2407,11 +2475,11 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
     }
     let g = state_read();
     let s = g.as_ref()?;
-    let Some(&address) = s.by_object.get(&object) else {
+    let Some((address, piece)) = s.alias(object) else {
         add(ALIAS_NO_PIECE, 1);
         return None;
     };
-    if s.at(address).is_some_and(|(a, p)| address - a + size > p.len) {
+    if size > piece.len {
         add(ALIAS_PAST_END, 1);
     }
     Some(address)
@@ -3014,5 +3082,78 @@ mod tests {
             bitmap_clear(base, len, &bits, base_part + p);
         }
         assert!(bitmap_empty(base, len, &bits, base, base + len));
+    }
+
+    fn insert_test_piece(s: &mut State, address: u64, system: usize, used: usize) {
+        s.pieces.insert(
+            address,
+            Piece {
+                id: address,
+                ready: AtomicBool::new(true),
+                slot: 0,
+                offset: address,
+                len: (used as u64).max(1).next_multiple_of(UNIT),
+                system,
+                used,
+                object: address as usize,
+                bind: 0,
+                kind: Kind::Other,
+                written: false,
+                decommitted: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        s.index_system(address, system, used);
+        s.by_object.insert(address as usize, address);
+    }
+
+    #[test]
+    fn pending_piece_can_be_retired_but_not_aliased() {
+        let mut s = State::default();
+        insert_test_piece(&mut s, UNIT, REACH, 32);
+        s.pieces.get(&UNIT).unwrap().ready.store(false, Ordering::Release);
+        assert!(s.alias(UNIT as usize).is_none());
+        assert_eq!(s.by_object.get(&(UNIT as usize)), Some(&UNIT));
+        s.pieces.get(&UNIT).unwrap().queued(Some(0));
+        assert!(s.alias(UNIT as usize).is_none());
+        s.pieces.get(&UNIT).unwrap().queued(None);
+        assert_eq!(s.alias(UNIT as usize).unwrap().0, UNIT);
+        s.pieces.get(&UNIT).unwrap().queued(Some(16));
+        assert_eq!(s.alias(UNIT as usize).unwrap().0, UNIT);
+    }
+
+    #[test]
+    fn failed_initial_upload_retires_only_the_piece_that_failed() {
+        let mut s = State::default();
+        insert_test_piece(&mut s, UNIT, REACH - 1, 2);
+        let p = s.pieces.get(&UNIT).unwrap();
+        p.ready.store(false, Ordering::Release);
+        p.queued(Some(0));
+        assert!(s.alias(UNIT as usize).is_none());
+        let started = crate::host::submissions().0;
+        let table = RwLock::new(Some(s));
+        assert_eq!(initial_address(&table, UNIT, UNIT, false), None);
+        {
+            let mut g = table.write().unwrap();
+            let s = g.as_mut().unwrap();
+            assert!(s.pieces.is_empty() && s.by_object.is_empty() && s.by_system.is_empty());
+            assert_eq!(s.resting.len(), 1);
+            let (until, rest) = s.resting.front().unwrap();
+            assert!(*until >= started);
+            assert!(matches!(rest, Rest::Units(0, 1, 1, None)));
+            insert_test_piece(s, UNIT, REACH, 32);
+            s.pieces.get_mut(&UNIT).unwrap().id = UNIT + 1;
+        }
+        // An older completion must not release a replacement at the same address.
+        assert_eq!(initial_address(&table, UNIT, UNIT, false), None);
+        assert_eq!(initial_address(&table, UNIT, UNIT + 1, true), Some(UNIT));
+        let g = table.read().unwrap();
+        let s = g.as_ref().unwrap();
+        assert!(s.current(UNIT, UNIT + 1).is_some());
+        assert_eq!(s.by_object.get(&(UNIT as usize)), Some(&UNIT));
+        assert_eq!(s.meeting(REACH, REACH + 32), [UNIT]);
+        assert_eq!(s.resting.len(), 1);
     }
 }
