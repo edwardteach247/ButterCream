@@ -4513,6 +4513,57 @@ impl Default for CopyLut {
     }
 }
 
+impl CopyLut {
+    #[inline(always)]
+    fn slot(key: usize) -> usize {
+        ((key >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) >> 58
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn seed_keys(&mut self, copy_gen: &mut u32, keys: impl Iterator<Item = usize>) {
+        *copy_gen = copy_gen.wrapping_add(1);
+        if *copy_gen == 0 {
+            self.0.fill((0, 0, 0));
+            *copy_gen = 1;
+        }
+        let epoch = *copy_gen;
+        for (idx, k) in keys.enumerate() {
+            self.0[Self::slot(k)] = (k, epoch, idx as u16);
+        }
+    }
+
+    /// Looks up `copy_key` in the direct-mapped LUT, falling back to a linear scan on
+    /// epoch-matching hash collisions. Returns `Some(at)` if already present, else
+    /// records `len` in the LUT (when `len <= u16::MAX`) and returns `None`.
+    #[inline]
+    fn intern_key(
+        &mut self,
+        copy_gen: u32,
+        copy_key: usize,
+        len: usize,
+        keys: impl Iterator<Item = usize>,
+    ) -> Option<usize> {
+        let lut_slot = Self::slot(copy_key);
+        let entry = self.0[lut_slot];
+        if entry.1 == copy_gen && entry.0 == copy_key {
+            return Some(entry.2 as usize);
+        }
+        if entry.1 == copy_gen
+            && let Some(at) = keys.enumerate().find_map(|(i, k)| (k == copy_key).then_some(i))
+        {
+            if at <= u16::MAX as usize {
+                self.0[lut_slot] = (copy_key, copy_gen, at as u16);
+            }
+            return Some(at);
+        }
+        if len <= u16::MAX as usize {
+            self.0[lut_slot] = (copy_key, copy_gen, len as u16);
+        }
+        None
+    }
+}
+
 /// Register-resident 1-entry cache for consecutive multi-subresource barriers on the
 /// same title texture inside a single `read_into` call (borrows `Twin` directly from
 /// `resource::host_side_ref` with zero `Arc::clone` / `Drop` overhead).
@@ -4790,123 +4841,262 @@ fn read_buffer_multi_nolist(
     }
 }
 
+static BUF_FAST_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BUF_FAST_SAME_RES_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BUF_FAST_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cold]
+#[inline(never)]
+fn flush_buf_fast(calls: u64, same_res_skips: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let total_c = BUF_FAST_CALLS.fetch_add(calls, Relaxed) + calls;
+    let total_s = BUF_FAST_SAME_RES_SKIPS.fetch_add(same_res_skips, Relaxed) + same_res_skips;
+    if total_s != 0 && !BUF_FAST_LOGGED.load(Relaxed) && !BUF_FAST_LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            calls = total_c,
+            same_res_skips = total_s,
+            "barriers: read_buffer_group_fast / same_res_skip active"
+        );
+    }
+}
+
+/// TLS-batched Stage 0 counter confirming `read_buffer_group_fast` and its
+/// dedup / single-copy same-resource skip paths fire in production without
+/// per-call atomic RMW traffic or inline `tracing` formatting bloat.
+#[inline(always)]
+fn note_buf_fast(same_res_skips: u32) {
+    use std::cell::Cell;
+    thread_local! {
+        static TLS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+    TLS.with(|cell| {
+        let (c, s) = cell.get();
+        let c = c + 1;
+        let s = s + u64::from(same_res_skips);
+        if (c & 1023) == 0 {
+            cell.set((0, 0));
+            flush_buf_fast(c, s);
+        } else {
+            cell.set((c, s));
+        }
+    });
+}
+
+trait BufferCopyResolver {
+    fn buffer_bytes(&mut self, res: usize) -> Option<(*mut u8, u64)>;
+    fn existing_copies(
+        &mut self,
+        ptr: u64,
+        len: u64,
+        scratch: &mut Vec<std::sync::Arc<crate::shadow::Shadow>>,
+        on_raw: impl FnMut(usize),
+    ) -> crate::shadow::ExistingCopies;
+}
+
+struct LiveBufferCopyResolver<'a> {
+    list: &'a HostList,
+    last_held_raw: [usize; 2],
+}
+
+impl BufferCopyResolver for LiveBufferCopyResolver<'_> {
+    #[inline(always)]
+    fn buffer_bytes(&mut self, res: usize) -> Option<(*mut u8, u64)> {
+        crate::resource::buffer_bytes(res as crate::object::This)
+    }
+
+    #[inline(always)]
+    fn existing_copies(
+        &mut self,
+        ptr: u64,
+        len: u64,
+        scratch: &mut Vec<std::sync::Arc<crate::shadow::Shadow>>,
+        mut on_raw: impl FnMut(usize),
+    ) -> crate::shadow::ExistingCopies {
+        let list = self.list;
+        let last_held_raw = &mut self.last_held_raw;
+        crate::shadow::existing_copies_with(ptr, len, scratch, |shadow| {
+            let raw_addr = shadow.buffer.as_raw() as usize;
+            if (raw_addr != last_held_raw[0]) & (raw_addr != last_held_raw[1]) {
+                list.hold_copy(shadow);
+                last_held_raw[1] = last_held_raw[0];
+                last_held_raw[0] = raw_addr;
+            }
+            on_raw(raw_addr);
+        })
+    }
+}
+
 #[inline(always)]
 fn read_buffer_group_fast(list: &HostList, records: &[BufferRecord], read: &mut Read, covered: bool) {
+    let mut resolver = LiveBufferCopyResolver {
+        list,
+        last_held_raw: [0; 2],
+    };
+    let same_res_skips = read_buffer_group_fast_with(records, read, covered, &mut resolver);
+    note_buf_fast(same_res_skips);
+}
+
+#[inline(always)]
+fn read_buffer_group_fast_with<R: BufferCopyResolver>(
+    records: &[BufferRecord],
+    read: &mut Read,
+    covered: bool,
+    resolver: &mut R,
+) -> u32 {
     const _: () = assert!(
         (SYNC_SPLIT & SYNC_IMAGE) == 0
             && (BUFFER_ACCESS_MASK & !ACCESS_IMAGE) == ACCESS_STREAM_OUTPUT
             && (ACCESS_STREAM_OUTPUT & BUFFER_WRITE_ACCESS) != 0
             && (ACCESS_STREAM_OUTPUT & PURE_READ_ACCESSES) == 0
+            && (PURE_READ_ACCESSES & !ACCESS_IMAGE) == 0
+            && (PURE_READ_ACCESSES & ACCESS_NO_ACCESS) == 0
+            && ACCESS_NO_ACCESS != 0
+            && (ACCESS_NO_ACCESS & BUFFER_ACCESS_MASK) == 0
     );
+    // Sentinel encodings for `last_scoped_raw` (valid COM pointers are non-null, aligned, < MAX).
+    const SCOPED_UNCACHED: usize = 0;
+    const SCOPED_NO_BYTES: usize = 1;
+    const SCOPED_NONE_BACKED: usize = usize::MAX;
+
     read.buffers.reserve(records.len());
     read.buf_title_keys.reserve(records.len());
     let mut last_res_key: usize = 0;
     let mut last_sync_key: u64 = 0;
     let mut last_access_key: u64 = 0;
     let mut last_res: usize = 0;
-    let mut last_bytes: Option<(*mut u8, u64)> = None;
-    let mut last_held_raw: [usize; 2] = [0; 2];
-    // 1-entry single-copy result cache on consecutive records sharing `r.resource` with
-    // distinct `(sync, access)`: `0` = uncached/multi, `usize::MAX` = `NoneBacked`, else
-    // raw `ID3D12Resource` pointer already held on `list`.
-    let mut last_scoped_raw: usize = 0;
+    let mut last_bytes: (*mut u8, u64) = (std::ptr::null_mut(), 0);
+    // 1-entry cache on consecutive records sharing `r.resource` with distinct `(sync, access)`.
+    let mut last_scoped_raw: usize = SCOPED_UNCACHED;
+    let mut same_res_skips: u32 = 0;
     for (idx, r) in records.iter().enumerate() {
         if let Some(next) = records.get(idx + 2) {
             prefetch_resource_t0(next.resource, false);
         }
-        let sync_key = u64::from(r.sync[0]) | (u64::from(r.sync[1]) << 32);
-        let access_key = u64::from(r.access[0]) | (u64::from(r.access[1]) << 32);
-        let diff = ((r.resource ^ last_res_key) as u64) | (sync_key ^ last_sync_key) | (access_key ^ last_access_key);
-        if (r.resource != 0) & (diff == 0) {
+        let res = r.resource;
+        let sync0 = r.sync[0];
+        let sync1 = r.sync[1];
+        let acc0 = r.access[0];
+        let acc1 = r.access[1];
+        let sync_key = u64::from(sync0) | (u64::from(sync1) << 32);
+        let access_key = u64::from(acc0) | (u64::from(acc1) << 32);
+        let diff = ((res ^ last_res_key) as u64) | (sync_key ^ last_sync_key) | (access_key ^ last_access_key);
+        if (res != 0) & (diff == 0) {
+            same_res_skips += 1;
             continue;
         }
-        last_res_key = r.resource;
+        last_res_key = res;
         last_sync_key = sync_key;
         last_access_key = access_key;
-        let g = Global { sync: r.sync, access: r.access };
-        if (r.sync[0] == SYNC_NONE) | (r.sync[1] == SYNC_NONE) {
-            if (r.resource != 0)
-                & (r.sync[0] == SYNC_NONE)
-                & (r.sync[1] != SYNC_NONE)
-                & (r.sync[1] != SYNC_SPLIT)
-                & (r.access[0] == ACCESS_NO_ACCESS)
-                & g.known()
-            {
-                read.buf_acquires.push((r.resource, r.sync[1], r.access[1]));
+        let g = Global { sync: [sync0, sync1], access: [acc0, acc1] };
+        let known = g.known();
+        // Handle acquire/release (`SYNC_NONE`) directly without re-testing `covered` or `known`.
+        if (sync0 == SYNC_NONE) | (sync1 == SYNC_NONE) {
+            #[cfg(feature = "diagnostics")]
+            if sync1 == SYNC_SPLIT {
+                read.split_begins += 1;
             }
-            read.take_buffer(g, false);
+            if known {
+                if (res != 0) & (sync0 == SYNC_NONE) & (sync1 != SYNC_NONE) & (acc0 == ACCESS_NO_ACCESS) {
+                    read.buf_acquires.push((res, sync1, acc1));
+                }
+                read.dropped[usize::from(sync0 != SYNC_NONE)] += 1;
+            } else {
+                read.record_unknown_value();
+            }
             continue;
         }
-        if is_buffer_readonly_access(r.access[0]) & is_buffer_readonly_access(r.access[1]) {
-            if g.buffer_reads() {
-                if covered {
-                    read.covered_reads += 1;
-                } else {
-                    #[cfg(feature = "diagnostics")]
-                    stats::add(stats::BUFFER_RAR_ELIDED, 1);
-                }
+        // Pure RAR elision: `sync0 != NONE && sync1 != NONE` is guaranteed, and
+        // `is_buffer_readonly_access` implies valid non-`NO_ACCESS` `ACCESS_IMAGE` bits.
+        let is_rar = is_buffer_readonly_access(acc0)
+            & is_buffer_readonly_access(acc1)
+            & known
+            & !g.orders_indirect();
+        if is_rar {
+            read.covered_reads += u32::from(covered);
+            #[cfg(feature = "diagnostics")]
+            if !covered {
+                stats::add(stats::BUFFER_RAR_ELIDED, 1);
+            }
+            continue;
+        }
+        // Hoist `res == 0` and ineligible `(sync, access)` directly to `take_buffer`.
+        if (res == 0) | !buffer_barrier_eligible([sync0, sync1], [acc0, acc1]) {
+            read.take_buffer(g, covered);
+            continue;
+        }
+        // Branchless sentinel mask: yields `SCOPED_UNCACHED` (0) whenever `res != last_res`.
+        let same_res = res == last_res;
+        let cached = last_scoped_raw & 0usize.wrapping_sub(usize::from(same_res));
+        if cached.wrapping_sub(2) < usize::MAX - 2 {
+            same_res_skips += 1;
+            read.orders_indirect |= g.orders_indirect();
+            read.buffers.push(Buffer {
+                sync: [sync0, sync1],
+                access: [acc0, acc1],
+                resource: cached as *mut core::ffi::c_void,
+                offset: 0,
+                size: u64::MAX,
+            });
+            read.buf_title_keys.push(res);
+            continue;
+        }
+        if cached != SCOPED_UNCACHED {
+            same_res_skips += 1;
+            if cached == SCOPED_NO_BYTES {
+                read.take_buffer(g, covered);
+            }
+            continue;
+        }
+        let (ptr, len) = if same_res {
+            // `SCOPED_NO_BYTES` exited above, so `last_bytes` is already populated.
+            same_res_skips += 1;
+            last_bytes
+        } else {
+            last_res = res;
+            let Some(bytes) = resolver.buffer_bytes(res) else {
+                last_scoped_raw = SCOPED_NO_BYTES;
+                read.take_buffer(g, covered);
+                continue;
+            };
+            last_bytes = bytes;
+            bytes
+        };
+        let mut single_raw = 0usize;
+        let mut count_seen = 0u32;
+        let buffers = &mut read.buffers;
+        let buf_title_keys = &mut read.buf_title_keys;
+        let outcome = resolver.existing_copies(ptr as u64, len, &mut read.copy_scratch, |raw_addr| {
+            debug_assert!(raw_addr > SCOPED_NO_BYTES && raw_addr != SCOPED_NONE_BACKED);
+            single_raw = raw_addr;
+            count_seen += 1;
+            buffers.push(Buffer {
+                sync: [sync0, sync1],
+                access: [acc0, acc1],
+                resource: raw_addr as *mut core::ffi::c_void,
+                offset: 0,
+                size: u64::MAX,
+            });
+            buf_title_keys.push(res);
+        });
+        match outcome {
+            crate::shadow::ExistingCopies::Scoped(_) => {
+                // Branchless select: cache `single_raw` only when `count_seen == 1`.
+                last_scoped_raw = single_raw & 0usize.wrapping_sub(usize::from(count_seen == 1));
+                read.orders_indirect |= g.orders_indirect();
                 continue;
             }
-        }
-        if (r.resource != 0) & buffer_barrier_eligible(r.sync, r.access) {
-            if r.resource == last_res {
-                if last_scoped_raw != 0 {
-                    if last_scoped_raw != usize::MAX {
-                        read.orders_indirect |= g.orders_indirect();
-                        read.buffers.push(Buffer {
-                            sync: r.sync,
-                            access: r.access,
-                            resource: last_scoped_raw as *mut core::ffi::c_void,
-                            offset: 0,
-                            size: u64::MAX,
-                        });
-                        read.buf_title_keys.push(r.resource);
-                    }
-                    continue;
-                }
-            } else {
-                last_res = r.resource;
-                last_scoped_raw = 0;
-                last_bytes = crate::resource::buffer_bytes(r.resource as crate::object::This);
+            crate::shadow::ExistingCopies::NoneBacked => {
+                last_scoped_raw = SCOPED_NONE_BACKED;
+                continue;
             }
-            if let Some((ptr, len)) = last_bytes {
-                let mut single_raw = 0usize;
-                let mut count_seen = 0u32;
-                match crate::shadow::existing_copies_with(ptr as u64, len, &mut read.copy_scratch, |shadow| {
-                    let raw = shadow.buffer.as_raw();
-                    let raw_addr = raw as usize;
-                    if (raw_addr != last_held_raw[0]) & (raw_addr != last_held_raw[1]) {
-                        list.hold_copy(shadow);
-                        last_held_raw[1] = last_held_raw[0];
-                        last_held_raw[0] = raw_addr;
-                    }
-                    single_raw = raw_addr;
-                    count_seen += 1;
-                    read.buffers.push(Buffer {
-                        sync: r.sync,
-                        access: r.access,
-                        resource: raw,
-                        offset: 0,
-                        size: u64::MAX,
-                    });
-                    read.buf_title_keys.push(r.resource);
-                }) {
-                    crate::shadow::ExistingCopies::Scoped(_) => {
-                        last_scoped_raw = if count_seen == 1 { single_raw } else { 0 };
-                        read.orders_indirect |= g.orders_indirect();
-                        continue;
-                    }
-                    crate::shadow::ExistingCopies::NoneBacked => {
-                        last_scoped_raw = usize::MAX;
-                        continue;
-                    }
-                    crate::shadow::ExistingCopies::Fallback => {}
-                }
+            crate::shadow::ExistingCopies::Fallback => {
+                last_scoped_raw = SCOPED_NO_BYTES;
             }
-            // `read.take_buffer` handles `ACCESS_STREAM_OUTPUT` (outside `ACCESS_IMAGE`) identically to `read_buffer_group_slow`.
         }
+        // `read.take_buffer` handles `ACCESS_STREAM_OUTPUT` (outside `ACCESS_IMAGE`) identically to `read_buffer_group_slow`.
         read.take_buffer(g, covered);
     }
+    same_res_skips
 }
 
 #[cold]
@@ -5663,6 +5853,91 @@ impl Read {
         self.keep(FULL);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn copy_lut_seed(&mut self) {
+        self.copy_lut.seed_keys(
+            &mut self.copy_gen,
+            self.copies.iter().map(|c| std::sync::Arc::as_ptr(c) as usize),
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn copy_lut_intern(
+        &mut self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        copy_key: usize,
+    ) -> usize {
+        let len = self.copies.len();
+        if let Some(at) = self.copy_lut.intern_key(
+            self.copy_gen,
+            copy_key,
+            len,
+            self.copies.iter().map(|c| std::sync::Arc::as_ptr(c) as usize),
+        ) {
+            return at;
+        }
+        self.copies.push(std::sync::Arc::clone(copy));
+        len
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn maybe_keep_guide_layout(&self, r: &TextureRecord, at: usize) -> bool {
+        if let Some(slot) = crate::gbuffer::guide_slot(r.resource)
+            && crate::gbuffer::keeps_guide_layout(
+                r.layout,
+                r.flags,
+                self.copies[at].pooled(),
+                crate::resource::alias_of(r.resource as crate::object::This).is_some(),
+            )
+        {
+            crate::gbuffer::guide_layout_kept(slot);
+            return true;
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn texture_discard_zero(
+        &mut self,
+        r: &TextureRecord,
+        tex_idx: usize,
+        at: usize,
+        after_layout: u32,
+        discard_mode: DiscardZeroMode,
+        birth_cleared: &mut bool,
+    ) -> (bool, bool) {
+        let copy_ref = &self.copies[at];
+        if should_zero_on_discard(
+            discard_mode,
+            copy_ref.aliased(),
+            copy_ref.in_alias_pool(),
+            copy_ref.clear_color().is_some(),
+            false,
+        ) {
+            *birth_cleared = true;
+            let _ = copy_ref.take_birth_discard();
+            self.texture_aliased(r, tex_idx, at, after_layout)
+        } else {
+            if !*birth_cleared {
+                copy_ref.clear_known_zero_at_birth();
+                *birth_cleared = true;
+            }
+            (false, false)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_birth_discard(&mut self, at: usize) -> bool {
+        self.birth_discards.push(at);
+        self.has_cold = true;
+        true
+    }
+
     /// says to the list and to the texture's twin.
     fn texture_with<'a>(
         &mut self,
@@ -5680,7 +5955,8 @@ impl Read {
                 LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS
             )
         };
-        let need_twin_layout = is_uav_layout(from) || is_uav_layout(to) || !scoped_multi_barriers();
+        let to_uav = is_uav_layout(to);
+        let need_twin_layout = is_uav_layout(from) || to_uav || !scoped_multi_barriers();
         let (at, tex_raw, depth_unordered, twin_opt) = if (r.resource != 0)
             & (r.resource == last_tex.resource)
             & !(last_tex.depth_unordered & need_twin_layout & last_tex.twin.is_none())
@@ -5736,44 +6012,14 @@ impl Read {
                 } else {
                     self.copies.push(std::sync::Arc::clone(copy));
                     // Crossing from 8 -> 9 distinct textures: lazily bump `copy_gen` once and
-                    // seed `copy_lut` with all 9 entries so larger batches stay O(1).
+                    // seed `copy_lut` on the cold path so larger batches stay O(1).
                     if copies_len == 8 {
-                        self.copy_gen = self.copy_gen.wrapping_add(1);
-                        if self.copy_gen == 0 {
-                            self.copy_lut.0.fill((0, 0, 0));
-                            self.copy_gen = 1;
-                        }
-                        let epoch = self.copy_gen;
-                        for (idx, c) in self.copies.iter().enumerate() {
-                            let k = std::sync::Arc::as_ptr(c) as usize;
-                            let s = ((k >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) >> 58;
-                            self.copy_lut.0[s] = (k, epoch, idx as u16);
-                        }
+                        self.copy_lut_seed();
                     }
                     copies_len
                 }
             } else {
-                let copy_key = copy_ptr as usize;
-                let lut_slot = ((copy_key >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) >> 58;
-                let epoch = self.copy_gen;
-                let entry = self.copy_lut.0[lut_slot];
-                if entry.1 == epoch && entry.0 == copy_key {
-                    entry.2 as usize
-                } else if entry.1 == epoch
-                    && let Some(at) = self.copies.iter().position(|c| std::sync::Arc::as_ptr(c) == copy_ptr)
-                {
-                    if at <= u16::MAX as usize {
-                        self.copy_lut.0[lut_slot] = (copy_key, epoch, at as u16);
-                    }
-                    at
-                } else {
-                    let at = copies_len;
-                    self.copies.push(std::sync::Arc::clone(copy));
-                    if at <= u16::MAX as usize {
-                        self.copy_lut.0[lut_slot] = (copy_key, epoch, at as u16);
-                    }
-                    at
-                }
+                self.copy_lut_intern(copy, copy_ptr as usize)
             };
             let twin_opt = twin_ref;
             *last_tex = LastTex {
@@ -5793,23 +6039,13 @@ impl Read {
         // `LAYOUT_UNDEFINED` without discard before the upscaler reads them.
         if r.layout[1] == LAYOUT_UNDEFINED
             && r.layout[0] != LAYOUT_UNDEFINED
-            && let Some(slot) = crate::gbuffer::guide_slot(r.resource)
-            && crate::gbuffer::keeps_guide_layout(
-                r.layout,
-                r.flags,
-                self.copies[at].pooled(),
-                crate::resource::alias_of(r.resource as crate::object::This).is_some(),
-            )
+            && self.maybe_keep_guide_layout(r, at)
         {
             // Keep legal `(sync, access, layout)` instead of `SYNC_NONE` / `NO_ACCESS`,
             // which poisons subsequent accesses in the same ExecuteCommandLists scope (`id=1417`).
             after = before;
-            crate::gbuffer::guide_layout_kept(slot);
         }
-        if matches!(
-            r.layout[1],
-            LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS
-        ) {
+        if to_uav {
             note_shader_written(&self.copies[at]);
         }
         let has_twin = twin_opt.is_some();
@@ -5828,9 +6064,8 @@ impl Read {
         }
         let tex_idx = self.textures.len();
         let is_discard = (r.layout[0] == LAYOUT_UNDEFINED) | ((r.flags & 1) != 0);
-        let copy_ref = &self.copies[at];
         #[cfg(feature = "diagnostics")]
-        if copy_ref.aliased_depth() {
+        if self.copies[at].aliased_depth() {
             if is_discard {
                 crate::poolheap::shared_depth::note_depth_barrier(0);
             } else if r.layout[1] == LAYOUT_DEPTH_STENCIL_WRITE {
@@ -5839,35 +6074,21 @@ impl Read {
                 crate::poolheap::shared_depth::note_depth_barrier(2);
             }
         }
-        let (is_aliased_clear, is_aliased_copy) = if direct
-            && is_discard
-            && should_zero_on_discard(
-                discard_mode,
-                copy_ref.aliased(),
-                copy_ref.in_alias_pool(),
-                copy_ref.clear_color().is_some(),
-                false,
-            )
-        {
-            last_tex.birth_cleared = true;
-            let _ = copy_ref.take_birth_discard();
-            self.texture_aliased(r, tex_idx, at, after.0)
+        let (is_aliased_clear, is_aliased_copy) = if direct && is_discard {
+            self.texture_discard_zero(r, tex_idx, at, after.0, discard_mode, &mut last_tex.birth_cleared)
         } else {
             if !last_tex.birth_cleared {
-                copy_ref.clear_known_zero_at_birth();
+                self.copies[at].clear_known_zero_at_birth();
                 last_tex.birth_cleared = true;
             }
             (false, false)
         };
         let did_birth_discard = if direct
-            && !is_aliased_clear
-            && !is_aliased_copy
+            && !(is_aliased_clear | is_aliased_copy)
             && matches!(after.0, LAYOUT_RENDER_TARGET | LAYOUT_DEPTH_STENCIL_WRITE)
             && self.copies[at].take_birth_discard()
         {
-            self.birth_discards.push(at);
-            self.has_cold = true;
-            true
+            self.push_birth_discard(at)
         } else {
             false
         };
@@ -10951,6 +11172,7 @@ pub(crate) mod stats {
              and {:.1} depth textures what the twin holds (leaving it), {:.1} not given (a range of a depth texture \
              with a stencil plane; must be 0); sync_wait 0x420 decoded: {:.1} skipped (RO_CACHE_ONLY), {:.1} narrowed; \
              buffer barriers: {:.1} RAR elided, {:.1} covered reads elided (post-FULL), {:.1} split begins kept, {:.1} WAR narrowed; \
+             fast buf groups (total): {} calls, {} same_res/dedup skips; \
              copy-zero unorderable skipped (total): {}",
             c[BRACKETS],
             c[TWINS_IN],
@@ -10962,6 +11184,8 @@ pub(crate) mod stats {
             c[READS_ELIDED],
             c[SPLIT_BEGINS_KEPT],
             c[BUFFER_WAR_NARROWED],
+            super::BUF_FAST_CALLS.load(Relaxed),
+            super::BUF_FAST_SAME_RES_SKIPS.load(Relaxed),
             super::unorderable_skipped(),
         );
         {
@@ -14318,5 +14542,346 @@ mod device_copy_source_tests {
         assert_eq!(ca[0].access, [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE]);
         assert_eq!(ca[1].sync, [SYNC_COPY, cb[0].sync[0]]);
         assert_eq!(ca[1].access, [ACCESS_COPY_SOURCE, cb[0].access[0]]);
+    }
+
+    #[test]
+    fn c8_barriers_read_buffer_group_fast_matches_reference_all_cases() {
+        use std::collections::HashMap;
+        use super::{
+            ACCESS_COMMON, ACCESS_CONSTANT_BUFFER, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE,
+            ACCESS_INDIRECT_ARGUMENT, ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE,
+            ACCESS_STREAM_OUTPUT, ACCESS_UNORDERED_ACCESS, Buffer, BufferCopyResolver,
+            BufferRecord, Global, Read, SYNC_ALL, SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING,
+            SYNC_COPY, SYNC_EXECUTE_INDIRECT, SYNC_NONE, SYNC_SPLIT, buffer_barrier_eligible,
+            is_buffer_readonly_access, read_buffer_group_fast_with,
+        };
+        use crate::shadow::ExistingCopies;
+
+        #[derive(Clone)]
+        enum MockCopies {
+            Scoped(Vec<usize>),
+            NoneBacked,
+            Fallback,
+        }
+
+        struct MockResolver {
+            bytes: HashMap<usize, (*mut u8, u64)>,
+            copies: HashMap<u64, MockCopies>,
+            bytes_calls: HashMap<usize, u32>,
+            copies_calls: HashMap<u64, u32>,
+        }
+
+        impl BufferCopyResolver for MockResolver {
+            fn buffer_bytes(&mut self, res: usize) -> Option<(*mut u8, u64)> {
+                *self.bytes_calls.entry(res).or_insert(0) += 1;
+                self.bytes.get(&res).copied()
+            }
+
+            fn existing_copies(
+                &mut self,
+                ptr: u64,
+                _len: u64,
+                _scratch: &mut Vec<std::sync::Arc<crate::shadow::Shadow>>,
+                mut on_raw: impl FnMut(usize),
+            ) -> ExistingCopies {
+                *self.copies_calls.entry(ptr).or_insert(0) += 1;
+                match self.copies.get(&ptr) {
+                    Some(MockCopies::Scoped(ptrs)) => {
+                        for &raw in ptrs {
+                            on_raw(raw);
+                        }
+                        ExistingCopies::Scoped(ptrs.len())
+                    }
+                    Some(MockCopies::NoneBacked) => ExistingCopies::NoneBacked,
+                    Some(MockCopies::Fallback) | None => ExistingCopies::Fallback,
+                }
+            }
+        }
+
+        // Exact unoptimized model of the pre-edit `read_buffer_group_fast`.
+        fn read_buffer_group_ref(
+            records: &[BufferRecord],
+            read: &mut Read,
+            covered: bool,
+            resolver: &mut MockResolver,
+        ) {
+            let mut last_res_key: usize = 0;
+            let mut last_sync_key: u64 = 0;
+            let mut last_access_key: u64 = 0;
+            let mut last_res: usize = 0;
+            let mut last_bytes: Option<(*mut u8, u64)> = None;
+            let mut last_scoped_raw: usize = 0;
+            for r in records {
+                let sync_key = u64::from(r.sync[0]) | (u64::from(r.sync[1]) << 32);
+                let access_key = u64::from(r.access[0]) | (u64::from(r.access[1]) << 32);
+                let diff = ((r.resource ^ last_res_key) as u64)
+                    | (sync_key ^ last_sync_key)
+                    | (access_key ^ last_access_key);
+                if (r.resource != 0) & (diff == 0) {
+                    continue;
+                }
+                last_res_key = r.resource;
+                last_sync_key = sync_key;
+                last_access_key = access_key;
+                let g = Global { sync: r.sync, access: r.access };
+                if (r.sync[0] == SYNC_NONE) | (r.sync[1] == SYNC_NONE) {
+                    if (r.resource != 0)
+                        & (r.sync[0] == SYNC_NONE)
+                        & (r.sync[1] != SYNC_NONE)
+                        & (r.sync[1] != SYNC_SPLIT)
+                        & (r.access[0] == ACCESS_NO_ACCESS)
+                        & g.known()
+                    {
+                        read.buf_acquires.push((r.resource, r.sync[1], r.access[1]));
+                    }
+                    read.take_buffer(g, false);
+                    continue;
+                }
+                if is_buffer_readonly_access(r.access[0]) & is_buffer_readonly_access(r.access[1]) {
+                    if g.buffer_reads() {
+                        if covered {
+                            read.covered_reads += 1;
+                        }
+                        continue;
+                    }
+                }
+                if (r.resource != 0) & buffer_barrier_eligible(r.sync, r.access) {
+                    if r.resource == last_res {
+                        if last_scoped_raw != 0 {
+                            if last_scoped_raw != usize::MAX {
+                                read.orders_indirect |= g.orders_indirect();
+                                read.buffers.push(Buffer {
+                                    sync: r.sync,
+                                    access: r.access,
+                                    resource: last_scoped_raw as *mut core::ffi::c_void,
+                                    offset: 0,
+                                    size: u64::MAX,
+                                });
+                                read.buf_title_keys.push(r.resource);
+                            }
+                            continue;
+                        }
+                    } else {
+                        last_res = r.resource;
+                        last_scoped_raw = 0;
+                        last_bytes = resolver.buffer_bytes(r.resource);
+                    }
+                    if let Some((ptr, len)) = last_bytes {
+                        let mut single_raw = 0usize;
+                        let mut count_seen = 0u32;
+                        match resolver.existing_copies(
+                            ptr as u64,
+                            len,
+                            &mut read.copy_scratch,
+                            |raw_addr| {
+                                single_raw = raw_addr;
+                                count_seen += 1;
+                                read.buffers.push(Buffer {
+                                    sync: r.sync,
+                                    access: r.access,
+                                    resource: raw_addr as *mut core::ffi::c_void,
+                                    offset: 0,
+                                    size: u64::MAX,
+                                });
+                                read.buf_title_keys.push(r.resource);
+                            },
+                        ) {
+                            ExistingCopies::Scoped(_) => {
+                                last_scoped_raw = if count_seen == 1 { single_raw } else { 0 };
+                                read.orders_indirect |= g.orders_indirect();
+                                continue;
+                            }
+                            ExistingCopies::NoneBacked => {
+                                last_scoped_raw = usize::MAX;
+                                continue;
+                            }
+                            ExistingCopies::Fallback => {}
+                        }
+                    }
+                }
+                read.take_buffer(g, covered);
+            }
+        }
+
+        let mk_resolver = || {
+            let mut bytes = HashMap::new();
+            let mut copies = HashMap::new();
+            bytes.insert(0x1010, (0xA000usize as *mut u8, 256)); // Scoped(1)
+            copies.insert(0xA000, MockCopies::Scoped(vec![0x5001_0000]));
+            bytes.insert(0x1020, (0xB000usize as *mut u8, 512)); // Scoped(2)
+            copies.insert(0xB000, MockCopies::Scoped(vec![0x5002_0000, 0x5003_0000]));
+            bytes.insert(0x1030, (0xC000usize as *mut u8, 128)); // NoneBacked
+            copies.insert(0xC000, MockCopies::NoneBacked);
+            bytes.insert(0x1040, (0xD000usize as *mut u8, 128)); // Fallback
+            copies.insert(0xD000, MockCopies::Fallback);
+            // 0x1050 intentionally absent from `bytes` => buffer_bytes() == None.
+            MockResolver {
+                bytes,
+                copies,
+                bytes_calls: HashMap::new(),
+                copies_calls: HashMap::new(),
+            }
+        };
+
+        let rec = |res: usize, sync: [u32; 2], access: [u32; 2]| BufferRecord {
+            sync,
+            access,
+            resource: res,
+            offset: 0,
+            size: u64::MAX,
+        };
+
+        let records = vec![
+            // Res 0 records are never deduplicated.
+            rec(0, [SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS]),
+            rec(0, [SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS]),
+            // Scoped(1): first lookup, exact dedup, SYNC_NONE acquire (cache kept), RO elision (cache kept),
+            // same-res cache hit with indirect ordering, and res=0 in between (cache kept).
+            rec(0x1010, [SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS]),
+            rec(0x1010, [SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS]),
+            rec(0x1010, [SYNC_NONE, SYNC_COPY], [ACCESS_NO_ACCESS, ACCESS_COPY_SOURCE]),
+            rec(0x1010, [SYNC_COPY, SYNC_NONE], [ACCESS_COPY_SOURCE, ACCESS_NO_ACCESS]),
+            rec(0x1010, [SYNC_NONE, SYNC_NONE], [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS]),
+            rec(0x1010, [SYNC_NONE, SYNC_SPLIT], [ACCESS_NO_ACCESS, ACCESS_COPY_SOURCE]),
+            rec(0x1010, [SYNC_SPLIT, SYNC_COPY], [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST]),
+            rec(0x1010, [SYNC_COPY, SYNC_SPLIT], [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]),
+            rec(0x1010, [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_SHADER_RESOURCE, ACCESS_CONSTANT_BUFFER]),
+            rec(0, [SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]),
+            rec(0x1010, [SYNC_COPY, SYNC_EXECUTE_INDIRECT], [ACCESS_COPY_DEST, ACCESS_INDIRECT_ARGUMENT]),
+            // ACCESS_COMMON and ACCESS_NO_ACCESS are not RO-elided.
+            rec(0x1010, [SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE]),
+            rec(0x1010, [SYNC_COPY, SYNC_COPY], [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS]),
+            // Switch to NoneBacked (cache masked to 0 -> must not reuse 0x1010's pointer!).
+            rec(0x1030, [SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS]),
+            rec(0x1030, [SYNC_COMPUTE_SHADING, SYNC_COPY], [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE]),
+            // Back to 0x1010 (fresh lookup, emits 0x5001_0000).
+            rec(0x1010, [SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]),
+            // Multi-copy Scoped(2) consecutive records (bytes cached, copies re-queried).
+            rec(0x1020, [SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS]),
+            rec(0x1020, [SYNC_COMPUTE_SHADING, SYNC_COPY], [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST]),
+            // Fallback consecutive records (bytes & copies queried once in optimized path).
+            rec(0x1040, [SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS]),
+            rec(0x1040, [SYNC_COMPUTE_SHADING, SYNC_COPY], [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST]),
+            // Missing buffer_bytes() == None consecutive records (bytes queried once).
+            rec(0x1050, [SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS]),
+            rec(0x1050, [SYNC_COMPUTE_SHADING, SYNC_COPY], [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST]),
+            // ACCESS_STREAM_OUTPUT (outside ACCESS_IMAGE, eligible for buffer barrier; falls back to FULL on 0x1050).
+            rec(0x1010, [SYNC_COPY, SYNC_ALL_SHADING], [ACCESS_COPY_DEST, ACCESS_STREAM_OUTPUT]),
+            rec(0x1050, [SYNC_COPY, SYNC_ALL_SHADING], [ACCESS_COPY_DEST, ACCESS_STREAM_OUTPUT]),
+            // res=0 acquire must not push to buf_acquires.
+            rec(0, [SYNC_NONE, SYNC_COPY], [ACCESS_NO_ACCESS, ACCESS_COPY_SOURCE]),
+            // Non-NO_ACCESS acquire must not push to buf_acquires.
+            rec(0x1010, [SYNC_NONE, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE]),
+        ];
+
+        for covered in [false, true] {
+            let mut fast_read = Read::default();
+            let mut ref_read = Read::default();
+            let mut fast_res = mk_resolver();
+            let mut ref_res = mk_resolver();
+
+            let skips = read_buffer_group_fast_with(&records, &mut fast_read, covered, &mut fast_res);
+            read_buffer_group_ref(&records, &mut ref_read, covered, &mut ref_res);
+
+            assert!(skips > 0, "expected dedup/same_res skips");
+            let fast_bufs: Vec<_> = fast_read.buffers.iter().map(Buffer::pod_fields).collect();
+            let ref_bufs: Vec<_> = ref_read.buffers.iter().map(Buffer::pod_fields).collect();
+            assert_eq!(fast_bufs, ref_bufs, "buffers mismatch (covered={covered})");
+            assert_eq!(fast_read.buf_title_keys, ref_read.buf_title_keys);
+            assert_eq!(fast_read.buf_acquires, ref_read.buf_acquires);
+            assert_eq!(fast_read.kept, ref_read.kept);
+            assert_eq!(fast_read.dropped, ref_read.dropped);
+            assert_eq!(fast_read.covered_reads, ref_read.covered_reads);
+            assert_eq!(fast_read.orders_indirect, ref_read.orders_indirect);
+            assert_eq!(fast_read.has_full, ref_read.has_full);
+            #[cfg(feature = "diagnostics")]
+            assert_eq!(fast_read.split_begins, ref_read.split_begins);
+
+            // Optimized path skips redundant `buffer_bytes` and `Fallback` lookups.
+            assert_eq!(fast_res.bytes_calls.get(&0x1020), Some(&1));
+            assert_eq!(fast_res.bytes_calls.get(&0x1030), Some(&1));
+            assert_eq!(fast_res.bytes_calls.get(&0x1040), Some(&1));
+            assert_eq!(fast_res.bytes_calls.get(&0x1050), Some(&2)); // 2 separate runs (0x1050x2, then 0x1010, then 0x1050)
+            assert_eq!(fast_res.copies_calls.get(&0xB000), Some(&2)); // multi-copy re-queries
+            assert_eq!(fast_res.copies_calls.get(&0xC000), Some(&1)); // NoneBacked cached
+            assert_eq!(fast_res.copies_calls.get(&0xD000), Some(&1)); // Fallback cached
+        }
+    }
+
+    #[test]
+    fn c8_barriers_copy_lut_seed_intern_collision_and_wraparound() {
+        use super::CopyLut;
+
+        let mut lut = CopyLut::default();
+        let mut copy_gen: u32 = 0;
+        let mut keys: Vec<usize> = (0..9).map(|i| 0x10000usize + i * 0x100).collect();
+
+        // Find a distinct key `collide` that hashes to the same LUT slot as `keys[0]`.
+        let target_slot = CopyLut::slot(keys[0]);
+        let collide = (100usize..10_000)
+            .map(|i| 0x10000usize + i * 0x100)
+            .find(|&k| CopyLut::slot(k) == target_slot && !keys.contains(&k))
+            .expect("must find hash collision in 64-slot LUT");
+
+        // 8 -> 9 transition seeds LUT and bumps `copy_gen` from 0 to 1.
+        lut.seed_keys(&mut copy_gen, keys.iter().copied());
+        assert_eq!(copy_gen, 1);
+
+        // Existing entry hits LUT directly.
+        assert_eq!(lut.intern_key(copy_gen, keys[0], keys.len(), keys.iter().copied()), Some(0));
+
+        // New colliding key misses, records `len` (9) into `target_slot`, and evicts `keys[0]`.
+        assert_eq!(lut.intern_key(copy_gen, collide, keys.len(), keys.iter().copied()), None);
+        keys.push(collide);
+        assert_eq!(lut.intern_key(copy_gen, collide, keys.len(), keys.iter().copied()), Some(9));
+
+        // Evicted `keys[0]` still resolves to index 0 via epoch-matching collision linear scan.
+        assert_eq!(lut.intern_key(copy_gen, keys[0], keys.len(), keys.iter().copied()), Some(0));
+
+        // `copy_gen == u32::MAX` wraparound clears stale entries and resets epoch to 1.
+        copy_gen = u32::MAX;
+        let stale_key = 0xDEAD_0000usize;
+        lut.0[CopyLut::slot(stale_key)] = (stale_key, 1, 7);
+        lut.seed_keys(&mut copy_gen, keys[..9].iter().copied());
+        assert_eq!(copy_gen, 1);
+        assert_ne!(lut.0[CopyLut::slot(stale_key)].0, stale_key);
+    }
+
+    #[test]
+    fn c8_barriers_should_zero_on_discard_matrix() {
+        use super::{DiscardZeroMode, should_zero_on_discard};
+
+        for mode in [
+            DiscardZeroMode::Auto,
+            DiscardZeroMode::Pooled,
+            DiscardZeroMode::All,
+            DiscardZeroMode::Off,
+        ] {
+            assert!(!should_zero_on_discard(mode, true, true, true, true), "own texture never zeroes");
+        }
+        assert!(should_zero_on_discard(DiscardZeroMode::Auto, true, false, false, false));
+        assert!(should_zero_on_discard(DiscardZeroMode::Auto, false, true, true, false));
+        assert!(!should_zero_on_discard(DiscardZeroMode::Auto, false, true, false, false));
+        assert!(should_zero_on_discard(DiscardZeroMode::Pooled, true, false, false, false));
+        assert!(!should_zero_on_discard(DiscardZeroMode::Pooled, false, true, true, false));
+        assert!(should_zero_on_discard(DiscardZeroMode::All, false, false, false, false));
+        assert!(!should_zero_on_discard(DiscardZeroMode::Off, true, true, true, false));
+    }
+
+    #[test]
+    fn c8_barriers_note_buf_fast_batches_and_flushes_at_1024() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use super::{BUF_FAST_CALLS, BUF_FAST_SAME_RES_SKIPS, note_buf_fast};
+
+        let c0 = BUF_FAST_CALLS.load(Relaxed);
+        let s0 = BUF_FAST_SAME_RES_SKIPS.load(Relaxed);
+        for _ in 0..1023 {
+            note_buf_fast(3);
+        }
+        assert_eq!(BUF_FAST_CALLS.load(Relaxed), c0);
+        assert_eq!(BUF_FAST_SAME_RES_SKIPS.load(Relaxed), s0);
+        note_buf_fast(3);
+        assert_eq!(BUF_FAST_CALLS.load(Relaxed), c0 + 1024);
+        assert_eq!(BUF_FAST_SAME_RES_SKIPS.load(Relaxed), s0 + 3072);
     }
 }
