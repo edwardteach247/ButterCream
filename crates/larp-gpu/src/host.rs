@@ -4437,10 +4437,320 @@ static RETIRED_RELEASE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic
 /// never completion side effects such as `rt::Remake`.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
-/// Approximate upload bytes currently queued in `larp-reaper`; batches that
-/// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
+/// Approximate upload bytes currently queued/in-flight in `larp-reaper`.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Approximate object entries currently queued/in-flight in `larp-reaper`.
+static REAPER_OBJECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Legacy soft byte budget for `larp-reaper` (`LARP_LAND_ASYNC_DROP=0` and context resets).
 const REAPER_BYTE_BUDGET: usize = 256 * 1024 * 1024;
+/// Emergency hard byte ceiling when `LARP_LAND_ASYNC_DROP` is ON (default): keeps
+/// `256 MiB` overflow drops off `larp-land-*` under 8 GB VRAM paging while bounding
+/// queued memory against runaway OOM.
+const REAPER_HARD_BYTE_CAP: usize = 1024 * 1024 * 1024;
+/// Legacy bounded batch depth when `LARP_LAND_ASYNC_DROP=0`.
+const REAPER_LEGACY_MAX_BATCHES: usize = 256;
+/// Emergency hard queued/in-flight object ceiling when `LARP_LAND_ASYNC_DROP` is ON.
+const REAPER_HARD_MAX_OBJECTS: usize = 65_536;
+/// Log `Place::Land` sub-phase breakdown strictly when total wall time exceeds 8.0 ms.
+const LAND_SLOW_WARN_US: u64 = 8_000;
+
+/// Stage 0 counters for async drop/reaper offloading (`LARP_LAND_ASYNC_DROP`).
+static REAPER_OFFLOADED_BATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static REAPER_OFFLOADED_OBJECTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static REAPER_RETIRED_OFFLOADED_OBJECTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static REAPER_OVERFLOW_SAVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static REAPER_INLINE_FALLBACKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static REAPER_INLINE_FALLBACK_OBJECTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+const fn parse_land_async_drop_str(s: &str) -> bool {
+    !matches!(
+        s.as_bytes(),
+        b"0" | b"off" | b"OFF" | b"Off" | b"false" | b"FALSE" | b"False" | b"no" | b"NO" | b"No"
+    )
+}
+
+fn parse_land_async_drop(val: Option<&str>) -> bool {
+    match val {
+        None => true,
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                true
+            } else {
+                parse_land_async_drop_str(&trimmed.to_ascii_lowercase())
+            }
+        }
+    }
+}
+
+/// Runtime kill-switch `LARP_LAND_ASYNC_DROP` (default ON; `=0` restores legacy
+/// inline `drain_retired` + `256 MiB` / `256`-batch `larp-reaper` fallbacks).
+#[inline]
+fn land_async_drop_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_land_async_drop(std::env::var("LARP_LAND_ASYNC_DROP").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "reaper: LARP_LAND_ASYNC_DROP=0 — legacy inline drain_retired and 256 MiB / 256-batch fallbacks restored"
+            );
+        }
+        on
+    })
+}
+
+enum ReaperItem {
+    Release(ReleaseEntry),
+    ReleaseBatch(Vec<ReleaseEntry>),
+    RetiredBatch(Vec<(u64, Retired)>),
+}
+
+struct ReaperState {
+    queue: Vec<(ReaperItem, usize, usize)>,
+    sleeping: bool,
+}
+
+impl ReaperState {
+    const fn new() -> Self {
+        Self {
+            queue: Vec::new(),
+            sleeping: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReaperDecision {
+    Enqueue { overflow_saved: bool },
+    Fallback(&'static str),
+}
+
+const fn reaper_plan_enqueue(
+    async_drop: bool,
+    queued_batches: usize,
+    cur_bytes: usize,
+    cur_objects: usize,
+    charge: usize,
+    objects: usize,
+) -> ReaperDecision {
+    let next_bytes = cur_bytes.saturating_add(charge);
+    if !async_drop {
+        if charge > REAPER_BYTE_BUDGET || next_bytes > REAPER_BYTE_BUDGET {
+            return ReaperDecision::Fallback("legacy_budget");
+        }
+        if queued_batches >= REAPER_LEGACY_MAX_BATCHES {
+            return ReaperDecision::Fallback("legacy_queue_full");
+        }
+        return ReaperDecision::Enqueue {
+            overflow_saved: false,
+        };
+    }
+    let next_objects = cur_objects.saturating_add(objects);
+    if charge > REAPER_HARD_BYTE_CAP || next_bytes > REAPER_HARD_BYTE_CAP {
+        return ReaperDecision::Fallback("hard_byte_cap");
+    }
+    if objects > REAPER_HARD_MAX_OBJECTS || next_objects > REAPER_HARD_MAX_OBJECTS {
+        return ReaperDecision::Fallback("hard_obj_cap");
+    }
+    let overflow_saved = charge > REAPER_BYTE_BUDGET
+        || next_bytes > REAPER_BYTE_BUDGET
+        || queued_batches >= REAPER_LEGACY_MAX_BATCHES;
+    ReaperDecision::Enqueue { overflow_saved }
+}
+
+fn reaper_try_push(
+    state: &mut ReaperState,
+    live_bytes: &std::sync::atomic::AtomicUsize,
+    live_objects: &std::sync::atomic::AtomicUsize,
+    item: ReaperItem,
+    bytes: usize,
+    objects: usize,
+    async_drop: bool,
+) -> Result<(bool, bool), (&'static str, ReaperItem)> {
+    let cur_bytes = live_bytes.load(Ordering::Relaxed);
+    let cur_objects = live_objects.load(Ordering::Relaxed);
+    match reaper_plan_enqueue(
+        async_drop,
+        state.queue.len(),
+        cur_bytes,
+        cur_objects,
+        bytes,
+        objects,
+    ) {
+        ReaperDecision::Enqueue { overflow_saved } => {
+            if bytes != 0 {
+                live_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+            if objects != 0 {
+                live_objects.fetch_add(objects, Ordering::Relaxed);
+            }
+            state.queue.push((item, bytes, objects));
+            let wake = state.sleeping;
+            if wake {
+                state.sleeping = false;
+            }
+            Ok((overflow_saved, wake))
+        }
+        ReaperDecision::Fallback(reason) => Err((reason, item)),
+    }
+}
+
+fn drop_reaper_item(item: ReaperItem, bytes: usize, objects: usize) {
+    struct ReleaseGuard {
+        bytes: usize,
+        objects: usize,
+    }
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            if self.bytes != 0 {
+                REAPER_BYTES.fetch_sub(self.bytes, Ordering::Release);
+            }
+            if self.objects != 0 {
+                REAPER_OBJECTS.fetch_sub(self.objects, Ordering::Release);
+            }
+        }
+    }
+    let _guard = ReleaseGuard { bytes, objects };
+    drop(item);
+}
+
+static REAPER_STATE: Mutex<ReaperState> = Mutex::new(ReaperState::new());
+static REAPER_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+fn ensure_reaper_started() -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("larp-reaper".into())
+            .spawn(|| {
+                bulk_thread("reaper");
+                #[cfg(windows)]
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                loop {
+                    let batch = {
+                        let mut state = REAPER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                        while state.queue.is_empty() {
+                            state.sleeping = true;
+                            state = REAPER_CV.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                        state.sleeping = false;
+                        std::mem::take(&mut state.queue)
+                    };
+                    for (item, bytes, objects) in batch {
+                        drop_reaper_item(item, bytes, objects);
+                    }
+                }
+            })
+            .is_ok()
+    })
+}
+
+fn note_reaper_offload(objects: usize, is_retired: bool, overflow_saved: bool) {
+    let prev = REAPER_OFFLOADED_BATCHES.fetch_add(1, Ordering::Relaxed);
+    let batch_idx = prev + 1;
+    let total_objects =
+        REAPER_OFFLOADED_OBJECTS.fetch_add(objects as u64, Ordering::Relaxed) + objects as u64;
+    let retired_objects = if is_retired {
+        REAPER_RETIRED_OFFLOADED_OBJECTS.fetch_add(objects as u64, Ordering::Relaxed)
+            + objects as u64
+    } else {
+        REAPER_RETIRED_OFFLOADED_OBJECTS.load(Ordering::Relaxed)
+    };
+    let saved_now = if overflow_saved {
+        REAPER_OVERFLOW_SAVED.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        REAPER_OVERFLOW_SAVED.load(Ordering::Relaxed)
+    };
+    if prev == 0 || (overflow_saved && saved_now == 1) || (batch_idx & 1023 == 0) {
+        tracing::info!(
+            async_drop = land_async_drop_on(),
+            offloaded_batches = batch_idx,
+            offloaded_objects = total_objects,
+            retired_offloaded = retired_objects,
+            overflow_saved = saved_now,
+            inline_fallbacks = REAPER_INLINE_FALLBACKS.load(Ordering::Relaxed),
+            inline_fallback_objects = REAPER_INLINE_FALLBACK_OBJECTS.load(Ordering::Relaxed),
+            reaper_bytes_mb = REAPER_BYTES.load(Ordering::Relaxed) >> 20,
+            reaper_objects = REAPER_OBJECTS.load(Ordering::Relaxed),
+            soft_budget_mb = REAPER_BYTE_BUDGET >> 20,
+            hard_cap_mb = REAPER_HARD_BYTE_CAP >> 20,
+            "reaper: async drop counters (LARP_LAND_ASYNC_DROP)"
+        );
+    }
+}
+
+fn note_reaper_fallback(objects: usize, reason: &'static str) {
+    let prev = REAPER_INLINE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    let fallbacks = prev + 1;
+    let fallback_objects = REAPER_INLINE_FALLBACK_OBJECTS
+        .fetch_add(objects as u64, Ordering::Relaxed)
+        + objects as u64;
+    if prev == 0 || (fallbacks & 255 == 0) {
+        tracing::warn!(
+            reason,
+            async_drop = land_async_drop_on(),
+            inline_fallbacks = fallbacks,
+            inline_fallback_objects = fallback_objects,
+            offloaded_batches = REAPER_OFFLOADED_BATCHES.load(Ordering::Relaxed),
+            offloaded_objects = REAPER_OFFLOADED_OBJECTS.load(Ordering::Relaxed),
+            retired_offloaded = REAPER_RETIRED_OFFLOADED_OBJECTS.load(Ordering::Relaxed),
+            overflow_saved = REAPER_OVERFLOW_SAVED.load(Ordering::Relaxed),
+            reaper_bytes_mb = REAPER_BYTES.load(Ordering::Relaxed) >> 20,
+            reaper_objects = REAPER_OBJECTS.load(Ordering::Relaxed),
+            "reaper: inline drop fallback (LARP_LAND_ASYNC_DROP)"
+        );
+    }
+}
+
+fn enqueue_reaper_item(
+    item: ReaperItem,
+    bytes: usize,
+    objects: usize,
+    is_retired: bool,
+    async_drop: bool,
+) {
+    if !ensure_reaper_started() {
+        note_reaper_fallback(objects, "spawn_failed");
+        drop(item);
+        return;
+    }
+    let result = {
+        let mut state = REAPER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        reaper_try_push(
+            &mut state,
+            &REAPER_BYTES,
+            &REAPER_OBJECTS,
+            item,
+            bytes,
+            objects,
+            async_drop,
+        )
+    };
+    match result {
+        Ok((overflow_saved, wake)) => {
+            if wake {
+                REAPER_CV.notify_one();
+            }
+            note_reaper_offload(objects, is_retired, overflow_saved);
+        }
+        Err((reason, item)) => {
+            note_reaper_fallback(objects, reason);
+            drop(item);
+        }
+    }
+}
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     let Some(started) = retire_at() else {
@@ -4481,35 +4791,6 @@ pub(crate) fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usiz
     RETIRED_RELEASE_COUNT.store(retired.len(), Ordering::Release);
 }
 
-fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
-    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
-        OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(256);
-        std::thread::Builder::new()
-            .name("larp-reaper".into())
-            .spawn(move || {
-                bulk_thread("reaper");
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
-                while let Ok((bytes, batch)) = rx.recv() {
-                    drop(batch);
-                    if bytes != 0 {
-                        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-                    }
-                }
-            })
-            .ok()
-            .map(|_| tx)
-    })
-    .as_ref()
-}
-
 /// Effective byte weight charged against `REAPER_BYTE_BUDGET` (`02-larpcity db915815e`,
 /// GPL-3.0-or-later): `Arc` handles with `strong_count > 1` only decrement a refcount
 /// when dropped and do not hold backing memory exclusively inside `larp-reaper`, so
@@ -4544,11 +4825,21 @@ fn reaper_charge_bytes(bytes: usize, obj: &(dyn std::any::Any + Send)) -> usize 
 }
 
 /// Drops what waited for submissions up to `finished`.
-/// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
-/// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
-/// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
-/// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
+/// When called from synchronous paths (`submit`, `settle_unlocked`,
+/// `drain_for_context_reset`), `RETIRED` (which may hold completion actions like
+/// `rt::Remake`) is dropped synchronously before returning; when called via
+/// [`bury_from_land`] with `LARP_LAND_ASYNC_DROP` ON, `RETIRED` and `RETIRED_RELEASE`
+/// (including `256 MiB` overflow up to `REAPER_HARD_BYTE_CAP`) are offloaded onto
+/// `larp-reaper` (`BELOW_NORMAL`) so `larp-land-*` never stalls on WDDM `Release()`.
 fn bury(finished: u64) {
+    bury_inner(finished, false, land_async_drop_on());
+}
+
+fn bury_from_land(finished: u64) {
+    bury_inner(finished, true, land_async_drop_on());
+}
+
+fn bury_inner(finished: u64, from_land: bool, allow_overflow: bool) {
     frame_arena::on_fence_land(finished);
     frame_compiler::on_fence_land(finished);
     line_dir::try_reclaim();
@@ -4615,10 +4906,29 @@ fn bury(finished: u64) {
             }
         }
     }
+    let opt_reaper = crate::perf_flags::opt_release_held();
+    let async_retired = from_land && allow_overflow && opt_reaper;
     if RETIRED_COUNT.load(Ordering::Acquire) > 0 {
         if bucketed {
-            let rem = retirebuckets::drain_retired(finished);
-            RETIRED_COUNT.store(rem, Ordering::Release);
+            if from_land {
+                let (done, rem) = retirebuckets::take_retired(finished);
+                RETIRED_COUNT.store(rem, Ordering::Release);
+                if !done.is_empty() {
+                    if async_retired {
+                        let count = done.len();
+                        enqueue_reaper_item(ReaperItem::RetiredBatch(done), 0, count, true, true);
+                    } else {
+                        note_reaper_fallback(
+                            done.len(),
+                            if !opt_reaper { "opt_release_held_off" } else { "disabled" },
+                        );
+                        drop(done);
+                    }
+                }
+            } else {
+                let rem = retirebuckets::drain_retired(finished);
+                RETIRED_COUNT.store(rem, Ordering::Release);
+            }
         } else {
             let mut done: Vec<(u64, Retired)> = Vec::new();
             {
@@ -4633,7 +4943,20 @@ fn bury(finished: u64) {
                 }
                 RETIRED_COUNT.store(retired.len(), Ordering::Release);
             }
-            drop(done);
+            if !done.is_empty() {
+                if async_retired {
+                    let count = done.len();
+                    enqueue_reaper_item(ReaperItem::RetiredBatch(done), 0, count, true, true);
+                } else {
+                    if from_land {
+                        note_reaper_fallback(
+                            done.len(),
+                            if !opt_reaper { "opt_release_held_off" } else { "disabled" },
+                        );
+                    }
+                    drop(done);
+                }
+            }
         }
     }
     if RETIRED_RELEASE_COUNT.load(Ordering::Acquire) == 0 {
@@ -4663,32 +4986,18 @@ fn bury(finished: u64) {
     let batch_bytes = release_done
         .iter()
         .fold(0usize, |acc, (_, b, obj)| acc.saturating_add(reaper_charge_bytes(*b, obj.as_ref())));
-    if crate::perf_flags::opt_release_held()
-        && batch_bytes <= REAPER_BYTE_BUDGET
-        && let Some(tx) = reaper_tx()
-    {
-        let prev = if batch_bytes != 0 {
-            REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed)
-        } else {
-            REAPER_BYTES.load(Ordering::Relaxed)
-        };
-        if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((bytes, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
-            ) = tx.try_send((batch_bytes, release_done))
-            {
-                if bytes != 0 {
-                    REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-                }
-                drop(batch);
-            }
-            return;
-        }
-        if batch_bytes != 0 {
-            REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
-        }
+    let count = release_done.len();
+    if opt_reaper {
+        enqueue_reaper_item(
+            ReaperItem::ReleaseBatch(release_done),
+            batch_bytes,
+            count,
+            false,
+            allow_overflow,
+        );
+        return;
     }
+    note_reaper_fallback(count, "opt_release_held_off");
     drop(release_done);
 }
 
@@ -4709,7 +5018,7 @@ pub(crate) fn drain_for_context_reset() {
     }
     let _clear = Clear;
     let done = finished();
-    bury(done);
+    bury_inner(done, false, false);
     let orphans = crate::shadow::sweep_orphaned_taken();
     crate::shadow::drain_for_context_reset();
     crate::heapfeed::trim_uploads(done, now_ms());
@@ -4725,36 +5034,22 @@ pub(crate) fn drain_for_context_reset() {
 }
 
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
-/// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
+/// when `LARP_OPT_RELEASE_HELD` is active and within budget (up to
+/// `REAPER_HARD_BYTE_CAP` when `LARP_LAND_ASYNC_DROP` is ON); else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     let charge = reaper_charge_bytes(bytes, &object);
-    if crate::perf_flags::opt_release_held()
-        && charge <= REAPER_BYTE_BUDGET
-        && let Some(tx) = reaper_tx()
-    {
-        let prev = if charge != 0 {
-            REAPER_BYTES.fetch_add(charge, Ordering::Relaxed)
-        } else {
-            REAPER_BYTES.load(Ordering::Relaxed)
-        };
-        if prev.saturating_add(charge) <= REAPER_BYTE_BUDGET {
-            let entry: ReleaseEntry = (0, charge, Box::new(object));
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((b, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
-            ) = tx.try_send((charge, vec![entry]))
-            {
-                if b != 0 {
-                    REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
-                }
-                drop(batch);
-            }
-            return;
-        }
-        if charge != 0 {
-            REAPER_BYTES.fetch_sub(charge, Ordering::Relaxed);
-        }
+    if crate::perf_flags::opt_release_held() {
+        let entry: ReleaseEntry = (0, charge, Box::new(object));
+        enqueue_reaper_item(
+            ReaperItem::Release(entry),
+            charge,
+            1,
+            false,
+            land_async_drop_on(),
+        );
+        return;
     }
+    note_reaper_fallback(1, "opt_release_held_off");
     drop(object);
 }
 
@@ -15798,17 +16093,17 @@ static BURY_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 static RETIRE_BUILDQ_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BURY_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn try_run_land_maintenance() {
+fn try_run_land_maintenance() -> (u64, u64) {
     if BURY_PENDING.load(Ordering::Acquire) == 0
         && !RETIRE_BUILDQ_PENDING.load(Ordering::Acquire)
     {
-        return;
+        return (0, 0);
     }
     if BURY_BUSY
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
-        return;
+        return (0, 0);
     }
     struct ResetBusy;
     impl Drop for ResetBusy {
@@ -15817,6 +16112,8 @@ fn try_run_land_maintenance() {
         }
     }
     let _busy = ResetBusy;
+    let mut bury_us = 0u64;
+    let mut retire_completed_us = 0u64;
     loop {
         let target = if BURY_PENDING.load(Ordering::Acquire) != 0 {
             BURY_PENDING.swap(0, Ordering::AcqRel)
@@ -15829,12 +16126,18 @@ fn try_run_land_maintenance() {
             break;
         }
         if target > 0 {
-            bury(target);
+            let t = std::time::Instant::now();
+            bury_from_land(target);
+            bury_us = bury_us.saturating_add(t.elapsed().as_micros() as u64);
         }
         if do_rt {
+            let t = std::time::Instant::now();
             crate::rt::buildq::retire_completed();
+            retire_completed_us =
+                retire_completed_us.saturating_add(t.elapsed().as_micros() as u64);
         }
     }
+    (bury_us, retire_completed_us)
 }
 
 type PendingWrite = (Option<(usize, u64, u64)>, usize, crate::queue::Written, usize);
@@ -17870,15 +18173,46 @@ fn lander(worker_idx: usize, workers: usize) {
             (earliest, out, do_maint)
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
-        if !batch.is_empty() {
+        let flights = batch.len();
+        let land_start = std::time::Instant::now();
+        let after_recycle = if !batch.is_empty() {
             crate::list::recycle_batch(batch);
             if let Some(at) = earliest {
                 LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
-        }
+            std::time::Instant::now()
+        } else {
+            land_start
+        };
+        let recycle_us = after_recycle.duration_since(land_start).as_micros() as u64;
         try_reap_finished_small_and_copy_lists();
-        if do_maint {
-            try_run_land_maintenance();
+        let after_reap = std::time::Instant::now();
+        let reap_small_us = after_reap.duration_since(after_recycle).as_micros() as u64;
+        let (bury_us, retire_completed_us) = if do_maint {
+            try_run_land_maintenance()
+        } else {
+            (0, 0)
+        };
+        let total_us = land_start.elapsed().as_micros() as u64;
+        if total_us >= LAND_SLOW_WARN_US {
+            tracing::warn!(
+                worker = worker_idx,
+                flights,
+                total_ms = format_args!("{:.2}", total_us as f64 / 1000.0),
+                recycle_batch_ms = format_args!("{:.2}", recycle_us as f64 / 1000.0),
+                reap_small_ms = format_args!("{:.2}", reap_small_us as f64 / 1000.0),
+                bury_ms = format_args!("{:.2}", bury_us as f64 / 1000.0),
+                retire_completed_ms = format_args!("{:.2}", retire_completed_us as f64 / 1000.0),
+                async_drop = land_async_drop_on(),
+                reaper_bytes_mb = REAPER_BYTES.load(Ordering::Relaxed) >> 20,
+                reaper_objects = REAPER_OBJECTS.load(Ordering::Relaxed),
+                offloaded_batches = REAPER_OFFLOADED_BATCHES.load(Ordering::Relaxed),
+                offloaded_objects = REAPER_OFFLOADED_OBJECTS.load(Ordering::Relaxed),
+                retired_offloaded = REAPER_RETIRED_OFFLOADED_OBJECTS.load(Ordering::Relaxed),
+                overflow_saved = REAPER_OVERFLOW_SAVED.load(Ordering::Relaxed),
+                inline_fallbacks = REAPER_INLINE_FALLBACKS.load(Ordering::Relaxed),
+                "land: slow Place::Land call (>8 ms) sub-phase breakdown"
+            );
         }
     }
 }
@@ -47358,6 +47692,197 @@ mod pending_write_tests {
             dropped_after_end.load(Ordering::Acquire),
             "ending an idle closed list's live_stamp must unblock bury()"
         );
+    }
+
+    #[test]
+    fn land_async_drop_toggle_and_enqueue_caps() {
+        assert!(parse_land_async_drop(None));
+        assert!(parse_land_async_drop(Some("")));
+        assert!(parse_land_async_drop(Some("1")));
+        assert!(parse_land_async_drop(Some("on")));
+        assert!(parse_land_async_drop(Some("true")));
+        for v in ["0", " 0 ", "off", "OFF", "false", "False", "no", "NO"] {
+            assert!(!parse_land_async_drop(Some(v)), "{v:?} must disable");
+        }
+
+        // Legacy mode (LARP_LAND_ASYNC_DROP=0): 256 MiB / 256-batch caps.
+        assert_eq!(
+            reaper_plan_enqueue(false, 0, 0, 0, REAPER_BYTE_BUDGET, 1),
+            ReaperDecision::Enqueue {
+                overflow_saved: false
+            }
+        );
+        assert_eq!(
+            reaper_plan_enqueue(false, 0, 0, 0, REAPER_BYTE_BUDGET + 1, 1),
+            ReaperDecision::Fallback("legacy_budget")
+        );
+        assert_eq!(
+            reaper_plan_enqueue(false, 0, REAPER_BYTE_BUDGET, 0, 1, 1),
+            ReaperDecision::Fallback("legacy_budget")
+        );
+        assert_eq!(
+            reaper_plan_enqueue(false, REAPER_LEGACY_MAX_BATCHES, 0, 0, 0, 1),
+            ReaperDecision::Fallback("legacy_queue_full")
+        );
+
+        // Default async-drop mode: absorbs >256 MiB and >256 batches up to hard caps.
+        assert_eq!(
+            reaper_plan_enqueue(true, 0, 0, 0, REAPER_BYTE_BUDGET + 1, 1),
+            ReaperDecision::Enqueue {
+                overflow_saved: true
+            }
+        );
+        assert_eq!(
+            reaper_plan_enqueue(true, REAPER_LEGACY_MAX_BATCHES, 0, 0, 0, 1),
+            ReaperDecision::Enqueue {
+                overflow_saved: true
+            }
+        );
+        assert_eq!(
+            reaper_plan_enqueue(true, 0, 0, 0, REAPER_HARD_BYTE_CAP, 1),
+            ReaperDecision::Enqueue {
+                overflow_saved: true
+            }
+        );
+        // Hard emergency caps protect 8 GB VRAM / RAM from runaway queue growth.
+        assert_eq!(
+            reaper_plan_enqueue(true, 0, 0, 0, REAPER_HARD_BYTE_CAP + 1, 1),
+            ReaperDecision::Fallback("hard_byte_cap")
+        );
+        assert_eq!(
+            reaper_plan_enqueue(true, 0, REAPER_HARD_BYTE_CAP, 0, 1, 1),
+            ReaperDecision::Fallback("hard_byte_cap")
+        );
+        assert_eq!(
+            reaper_plan_enqueue(true, 0, 0, REAPER_HARD_MAX_OBJECTS, 0, 1),
+            ReaperDecision::Fallback("hard_obj_cap")
+        );
+
+        // Isolated ReaperState transitions: tracks bytes, objects, wake edge, and fallback.
+        let mut state = ReaperState {
+            queue: Vec::new(),
+            sleeping: true,
+        };
+        let bytes = std::sync::atomic::AtomicUsize::new(0);
+        let objects = std::sync::atomic::AtomicUsize::new(0);
+        let Ok((saved, wake)) = reaper_try_push(
+            &mut state,
+            &bytes,
+            &objects,
+            ReaperItem::Release((0, 0, Box::new(1u8))),
+            REAPER_BYTE_BUDGET + 64,
+            3,
+            true,
+        ) else {
+            panic!("overflow batch must enqueue under async_drop");
+        };
+        assert!(saved);
+        assert!(wake);
+        assert!(!state.sleeping);
+        assert_eq!(bytes.load(Ordering::Relaxed), REAPER_BYTE_BUDGET + 64);
+        assert_eq!(objects.load(Ordering::Relaxed), 3);
+
+        let err = reaper_try_push(
+            &mut state,
+            &bytes,
+            &objects,
+            ReaperItem::Release((0, 0, Box::new(2u8))),
+            REAPER_HARD_BYTE_CAP,
+            1,
+            true,
+        );
+        assert!(matches!(err, Err(("hard_byte_cap", _))));
+        assert_eq!(bytes.load(Ordering::Relaxed), REAPER_BYTE_BUDGET + 64);
+        assert_eq!(objects.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn reaper_offloads_retired_and_overflow_off_caller_thread() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct ThreadProbe(mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for ThreadProbe {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+
+        let caller = std::thread::current().id();
+        let fallbacks_before = REAPER_INLINE_FALLBACKS.load(Ordering::Acquire);
+        let saved_before = REAPER_OVERFLOW_SAVED.load(Ordering::Acquire);
+        let retired_before = REAPER_RETIRED_OFFLOADED_OBJECTS.load(Ordering::Acquire);
+
+        // 1. Plain `Retired` batch runs its Drop on `larp-reaper`, not caller thread.
+        let (tx, rx) = mpsc::channel();
+        enqueue_reaper_item(
+            ReaperItem::RetiredBatch(vec![(1, Retired(Box::new(ThreadProbe(tx))))]),
+            0,
+            1,
+            true,
+            true,
+        );
+        let drop_tid = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("retired item dropped on reaper");
+        assert_ne!(drop_tid, caller, "retired batch must drop off-thread");
+        assert!(REAPER_RETIRED_OFFLOADED_OBJECTS.load(Ordering::Acquire) > retired_before);
+        assert!(REAPER_OFFLOADED_BATCHES.load(Ordering::Acquire) >= 1);
+        assert!(REAPER_OFFLOADED_OBJECTS.load(Ordering::Acquire) >= 1);
+
+        // 2. >256 MiB release batch is saved from inline drop when async_drop=true.
+        let (tx, rx) = mpsc::channel();
+        enqueue_reaper_item(
+            ReaperItem::Release((0, 0, Box::new(ThreadProbe(tx)))),
+            REAPER_BYTE_BUDGET + 4096,
+            1,
+            false,
+            true,
+        );
+        let drop_tid = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("overflow release dropped on reaper");
+        assert_ne!(drop_tid, caller, "overflow release must drop off-thread");
+        assert!(REAPER_OVERFLOW_SAVED.load(Ordering::Acquire) > saved_before);
+
+        // Wait for `ReleaseGuard` to release the charged bytes after `Drop` returned.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while REAPER_BYTES.load(Ordering::Acquire) >= REAPER_BYTE_BUDGET
+            && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        assert!(
+            REAPER_BYTES.load(Ordering::Acquire) < REAPER_BYTE_BUDGET,
+            "REAPER_BYTES must drain after Drop finishes"
+        );
+
+        // 3. `async_drop=false` (LARP_LAND_ASYNC_DROP=0) falls back inline at >256 MiB.
+        let (tx, rx) = mpsc::channel();
+        enqueue_reaper_item(
+            ReaperItem::Release((0, 0, Box::new(ThreadProbe(tx)))),
+            REAPER_BYTE_BUDGET + 1,
+            1,
+            false,
+            false,
+        );
+        let drop_tid = rx.recv_timeout(Duration::from_secs(1)).expect("legacy fallback dropped");
+        assert_eq!(drop_tid, caller, "legacy overflow must drop inline");
+        assert!(REAPER_INLINE_FALLBACKS.load(Ordering::Acquire) > fallbacks_before);
+
+        // 4. Hard emergency cap (>1024 MiB) falls back inline even with async_drop=true.
+        let fallbacks_mid = REAPER_INLINE_FALLBACKS.load(Ordering::Acquire);
+        let (tx, rx) = mpsc::channel();
+        enqueue_reaper_item(
+            ReaperItem::Release((0, 0, Box::new(ThreadProbe(tx)))),
+            REAPER_HARD_BYTE_CAP + 1,
+            1,
+            false,
+            true,
+        );
+        let drop_tid = rx.recv_timeout(Duration::from_secs(1)).expect("hard-cap fallback dropped");
+        assert_eq!(drop_tid, caller, "hard-cap overflow must drop inline");
+        assert!(REAPER_INLINE_FALLBACKS.load(Ordering::Acquire) > fallbacks_mid);
     }
 
     #[test]
