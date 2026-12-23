@@ -32651,7 +32651,7 @@ impl HostList {
     }
 
     #[inline(always)]
-    fn current_bound_view_heap(&self) -> usize {
+    pub(crate) fn current_bound_view_heap(&self) -> usize {
         let h = self.bound_view_heap.load(Ordering::Relaxed);
         if h == BOUND_VIEW_HEAP_CLOBBERED { 0 } else { h }
     }

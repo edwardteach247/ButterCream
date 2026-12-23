@@ -1982,17 +1982,53 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
     if runs.len() < 2 || run_to_slot.len() != runs.len() {
         return (0, 0, None);
     }
+    use std::sync::atomic::Ordering;
     let eligible: Vec<bool> = runs
         .iter()
         .enumerate()
         .map(|(i, r)| {
-            r.pod_submit_safe()
-                && run_to_slot[i].is_some_and(|s| {
-                    lists
-                        .get(s)
-                        .and_then(Option::as_ref)
-                        .is_some_and(|cmd| cmd.as_raw() == r.list.as_raw())
-                })
+            let rej = &frame_compiler::STATS_POD_REJ;
+            if r.has_away.load(Ordering::Relaxed) {
+                rej[0].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if r.has_at_close.load(Ordering::Relaxed) {
+                rej[1].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if r.has_budget.load(Ordering::Relaxed) {
+                rej[2].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if r.has_unrecorded_barriers() {
+                rej[3].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if crate::barriers::graph::loom_has_pending_or_owed_or_rt(&r.loom) {
+                rej[4].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if r.has_rt_boundary.load(Ordering::Relaxed)
+                || r.has_rt_wait.load(Ordering::Relaxed)
+                || r.has_queue_job.load(Ordering::Relaxed)
+            {
+                rej[5].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if !r.has_recorded_pod_stream() {
+                rej[6].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            let slot_ok = run_to_slot[i].is_some_and(|s| {
+                lists
+                    .get(s)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|cmd| cmd.as_raw() == r.list.as_raw())
+            });
+            if !slot_ok {
+                rej[7].fetch_add(1, Ordering::Relaxed);
+            }
+            slot_ok
         })
         .collect();
     let mut bounds: Vec<usize> = Vec::with_capacity(ends.len() + rt_at.len() + jobs.len());
@@ -2005,6 +2041,9 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
     }
     let planned = plan_pod_substitution_runs_mapped(&eligible, run_to_slot, &bounds, lists.len());
     if planned.is_empty() {
+        if eligible.iter().any(|&e| e) {
+            frame_compiler::STATS_POD_REJ[8].fetch_add(1, Ordering::Relaxed);
+        }
         return (0, 0, None);
     }
 
@@ -2089,6 +2128,7 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
             }
             Ok(_) | Err(_) => {
                 // Fail-closed: leave original native command lists intact.
+                frame_compiler::STATS_POD_REJ[9].fetch_add(1, Ordering::Relaxed);
             }
         }
     }

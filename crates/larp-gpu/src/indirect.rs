@@ -4297,7 +4297,7 @@ pub extern "C" fn larp_rt_build_indirect_stats(
     out_items: *mut u64,
     out_fallbacks: *mut u64,
 ) {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     // SAFETY: nullable output pointers checked before write.
     unsafe {
         if !out_batches.is_null() {
@@ -4324,11 +4324,36 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
     items: *const RtBuildDispatchItem,
     count: usize,
 ) -> u32 {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use windows::core::Interface;
 
-    let fail = || -> u32 {
-        RT_BUILD_INDIRECT_FALLBACKS.fetch_add(1, Relaxed);
+    static RT_BUILD_FB_REASONS: [AtomicU64; 11] = [
+        AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+        AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+        AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    ];
+    let fail = |reason: usize| -> u32 {
+        RT_BUILD_FB_REASONS[reason.min(10)].fetch_add(1, Relaxed);
+        let total = RT_BUILD_INDIRECT_FALLBACKS.fetch_add(1, Relaxed) + 1;
+        if total == 100 {
+            tracing::info!(
+                args = RT_BUILD_FB_REASONS[0].load(Relaxed),
+                vtbl = RT_BUILD_FB_REASONS[1].load(Relaxed),
+                split = RT_BUILD_FB_REASONS[2].load(Relaxed),
+                no_pso = RT_BUILD_FB_REASONS[3].load(Relaxed),
+                pso_flags = RT_BUILD_FB_REASONS[4].load(Relaxed),
+                struct_idx = RT_BUILD_FB_REASONS[5].load(Relaxed),
+                no_user_data = RT_BUILD_FB_REASONS[6].load(Relaxed),
+                const_plan = RT_BUILD_FB_REASONS[7].load(Relaxed),
+                upload = RT_BUILD_FB_REASONS[8].load(Relaxed),
+                sig = RT_BUILD_FB_REASONS[9].load(Relaxed),
+                bind = RT_BUILD_FB_REASONS[10].load(Relaxed),
+                title_ridx,
+                num_consts,
+                count,
+                "indirect: rt_build_indirect first-100 fallback reason breakdown"
+            );
+        }
         0
     };
     if !rt_build_indirect_enabled()
@@ -4340,19 +4365,19 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
         || count < 2
         || count > u32::MAX as usize
     {
-        return fail();
+        return fail(0);
     }
     let hooks = crate::list::direct_list_hooks();
     // SAFETY: title command lists are COM objects whose first word is their vtable pointer.
     let vtbl = unsafe { cmd_list.cast::<usize>().read() };
     if vtbl != hooks.vtable_std && vtbl != hooks.vtable_newer {
-        return fail();
+        return fail(1);
     }
     // `list.rs::tests::state_cell_dirty_tracking_and_list_hot_layout` locks
     // `offset_of!(List, split_active) == 0x980`; never bypass an active split encoder.
     let split_active = unsafe { cmd_list.cast::<u8>().add(0x980).read() != 0 };
     if split_active {
-        return fail();
+        return fail(2);
     }
     let _ = title_pso; // RAGE grcPipelineState* wrapper; resolve real host PSO from `State` bound by the anchor dispatch.
     let ridx_u8 = title_ridx as u8;
@@ -4361,8 +4386,10 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
     let tiny_sim = crate::draw::infinite_gpu_sim() == crate::draw::InfiniteGpuSim::Tiny;
 
     let mut emitted = false;
+    let mut reason = 3usize;
     crate::list::with_state(cmd_list.cast::<crate::object::Object>(), |list, state| {
         let Some(p) = state.resolve_pipeline() else {
+            reason = 3;
             return;
         };
         if !p.compute
@@ -4378,6 +4405,7 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
             || crate::barriers::exposure_wait_active()
             || crate::pipeline::spec::mode() != crate::pipeline::spec::Mode::Off
         {
+            reason = 4;
             return;
         }
         let stage = &p.stages[0];
@@ -4392,12 +4420,15 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
                 .iter()
                 .any(|tb| tb.indexed.iter().any(|ix| ix.constant_slot == ridx_u8))
         {
+            reason = 5;
             return;
         }
         let Some((host_param, host_dwords)) = stage.user_data else {
+            reason = 6;
             return;
         };
         let Ok(host_param_u8) = u8::try_from(host_param) else {
+            reason = 6;
             return;
         };
         let Some(plan) = plan_rt_build_const_layout(
@@ -4406,6 +4437,7 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
             num_consts,
             host_dwords,
         ) else {
+            reason = 7;
             return;
         };
         thread_local! {
@@ -4417,11 +4449,13 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
             mdei_alloc_upload_offset(&buf, 4)
         });
         let Some((upload_buf, upload_off)) = packed else {
+            reason = 8;
             return;
         };
         let sig_raw = match plan {
             RtBuildConstPlan::PureDispatch => {
                 let Some(sig) = expanded_mesh_dispatch_signature() else {
+                    reason = 9;
                     return;
                 };
                 sig.as_raw()
@@ -4429,6 +4463,7 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
             RtBuildConstPlan::SingleConstSlice { dest_off, len, .. } => {
                 let key = rt_build_mdei_key(p.root.as_raw() as usize, host_param_u8, dest_off, len);
                 let Some(raw) = mdei_command_signature_raw(key, &p.root) else {
+                    reason = 9;
                     return;
                 };
                 raw
@@ -4436,9 +4471,11 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
         };
         // SAFETY: immortal TLS/global cached command signature.
         let Some(sig) = (unsafe { ID3D12CommandSignature::from_raw_borrowed(&sig_raw) }) else {
+            reason = 9;
             return;
         };
         if !state.bind(list, p, true) {
+            reason = 10;
             return;
         }
         crate::host::frame_compiler::mark_pod_fallback(list.id());
@@ -4470,7 +4507,7 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
         }
         1
     } else {
-        fail()
+        fail(reason)
     }
 }
 

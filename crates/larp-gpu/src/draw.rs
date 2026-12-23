@@ -26350,11 +26350,11 @@ impl State {
         // Before emitting Draw #0 (or any non-prepass run/fallback), flush all
         // staged pre-pass indirect runs under ONE single coalesced `gather_cs`
         // strictly BEFORE Draw #0 and latch `self.pass_has_drawn = true`.
-        crate::host::frame_compiler::mark_pod_fallback_reason(
-            list.id(),
-            crate::host::frame_compiler::PodFallbackReason::Indirect,
-        );
         if self.mdei_run.prepass_pending {
+            crate::host::frame_compiler::mark_pod_fallback_reason(
+                list.id(),
+                crate::host::frame_compiler::PodFallbackReason::Indirect,
+            );
             let baseline = self.snapshot_prepass_entry(0, 0, 0, 0, kind, false, false);
             debug_assert!(
                 baseline.is_some(),
@@ -26399,13 +26399,35 @@ impl State {
                         list.list.DrawInstanced(a[0], a[1], a[2], a[3]);
                     }
                 }
+                crate::host::frame_compiler::pod_record_draw(
+                    list.id(),
+                    pod_queue_id(list),
+                    crate::host::frame_arena::DrawOp {
+                        pso_id: 0,
+                        vertex_or_index_count: a[0],
+                        instance_count: a[1],
+                        first_vertex_or_index: a[2],
+                        base_vertex: if kind == 1 { a[3] as i32 } else { 0 },
+                        first_instance: if kind == 1 { a[4] } else { a[3] },
+                        pass_id: 0,
+                        flags: u32::from(kind == 1),
+                    },
+                );
             } else {
                 let src_raw = self.mdei_run.buf_raws[usize::from(d0.src_buf_idx)] as *mut std::ffi::c_void;
                 // SAFETY: open list, immortal plain signature, live source buffer held by `list.hold_copy` / `rect_indirect_cache`.
                 unsafe {
                     if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2 {
+                        crate::host::frame_compiler::mark_pod_fallback_reason(
+                            list.id(),
+                            crate::host::frame_compiler::PodFallbackReason::Indirect,
+                        );
                         list.list.Dispatch(1, 1, 1);
                     } else if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10 {
+                        crate::host::frame_compiler::mark_pod_fallback_reason(
+                            list.id(),
+                            crate::host::frame_compiler::PodFallbackReason::Indirect,
+                        );
                         list.list7.DispatchMesh(1, 1, 1);
                     } else if let (Some(sig), Some(src_buf)) = (
                         ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw),
@@ -26414,12 +26436,32 @@ impl State {
                         #[cfg(not(feature = "diagnostics"))]
                         list.note_program(|| format!("{} kind={kind} n=1", self.program_text("mdei_solo")));
                         list.list.ExecuteIndirect(sig, 1, src_buf, d0.src_at, None, 0);
+                        crate::host::frame_compiler::pod_record_execute_indirect(
+                            list.id(),
+                            pod_queue_id(list),
+                            sig,
+                            1,
+                            src_buf,
+                            d0.src_at,
+                            None,
+                        );
+                    } else {
+                        crate::host::frame_compiler::mark_pod_fallback_reason(
+                            list.id(),
+                            crate::host::frame_compiler::PodFallbackReason::Indirect,
+                        );
                     }
                 }
             }
             self.finish_mdei_flush(list, kind, compute, writes_uav, window_visibility_barrier);
             return;
         }
+
+        // Multi-draw MDEI batch or multi-draw solo replay (n >= 2) stays fail-closed.
+        crate::host::frame_compiler::mark_pod_fallback_reason(
+            list.id(),
+            crate::host::frame_compiler::PodFallbackReason::Indirect,
+        );
 
         if n >= min_run && self.try_emit_mdei_batch(list, kind, compute, direct, false) == MdeiEmitOutcome::Emitted {
             self.finish_mdei_flush(list, kind, compute, writes_uav, window_visibility_barrier);

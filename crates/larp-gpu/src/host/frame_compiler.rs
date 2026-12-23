@@ -120,6 +120,10 @@ static STATS_FB_COPY_CLEAR: AtomicU64 = AtomicU64::new(0);
 static STATS_FB_INDIRECT: AtomicU64 = AtomicU64::new(0);
 static STATS_FB_STATE: AtomicU64 = AtomicU64::new(0);
 static STATS_FB_OTHER: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STATS_POD_REJ: [AtomicU64; 10] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
 
 /// Categorized Stage 0 fallback reason recorded once per list on first fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1557,6 +1561,16 @@ pub(crate) fn maybe_log_stats() {
             fb_indirect = s.fb_indirect,
             fb_state = s.fb_state,
             fb_other = s.fb_other,
+            rej_away = STATS_POD_REJ[0].load(Ordering::Relaxed),
+            rej_at_close = STATS_POD_REJ[1].load(Ordering::Relaxed),
+            rej_budget = STATS_POD_REJ[2].load(Ordering::Relaxed),
+            rej_unrec_bar = STATS_POD_REJ[3].load(Ordering::Relaxed),
+            rej_loom = STATS_POD_REJ[4].load(Ordering::Relaxed),
+            rej_rt_job = STATS_POD_REJ[5].load(Ordering::Relaxed),
+            rej_no_stream = STATS_POD_REJ[6].load(Ordering::Relaxed),
+            rej_slot = STATS_POD_REJ[7].load(Ordering::Relaxed),
+            rej_no_run = STATS_POD_REJ[8].load(Ordering::Relaxed),
+            rej_err = STATS_POD_REJ[9].load(Ordering::Relaxed),
             "frame_compiler: logical_lists/f physical_lists/f coalesced/f execute_calls/f state_elided/f pod_opcodes/f"
         );
     }

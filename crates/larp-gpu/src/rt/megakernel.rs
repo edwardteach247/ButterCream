@@ -72,18 +72,52 @@ pub(super) fn parse_enabled(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// `LARP_RT_MEGA_BINDLESS` (default ON; `0`/`off`/`false`/`no` falls back to root-bound megakernels).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindlessMode {
+    Off,
+    ComputeOnly,
+    All,
+}
+
+/// `LARP_RT_MEGA_BINDLESS` (default `compute`: bindless SM 6.6 on dedicated
+/// `COMPUTE` RT build lists only, avoiding graphics-queue `SetDescriptorHeaps`
+/// pipeline flushes; `1`/`all`/`on` enables on graphics+compute; `0`/`off` disables).
+#[inline]
+fn bindless_mode() -> BindlessMode {
+    static MODE: OnceLock<BindlessMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_RT_MEGA_BINDLESS").ok();
+        let m = match raw.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "off" | "false" | "no") => BindlessMode::Off,
+            Some("1" | "all" | "on" | "true" | "yes") => BindlessMode::All,
+            Some("compute" | "cmp" | "auto") | None => BindlessMode::ComputeOnly,
+            Some(_) => BindlessMode::ComputeOnly,
+        };
+        match m {
+            BindlessMode::Off => tracing::info!("LARP_RT_MEGA_BINDLESS=0: using root-bound RT megakernels"),
+            BindlessMode::ComputeOnly => tracing::info!(
+                "LARP_RT_MEGA_BINDLESS=compute: SM 6.6 bindless megakernels on dedicated COMPUTE lists only (LARP_RT_MEGA_BINDLESS=all for gfx+cmp, 0 disables)"
+            ),
+            BindlessMode::All => tracing::info!(
+                "LARP_RT_MEGA_BINDLESS=all: SM 6.6 bindless megakernels on graphics + compute lists"
+            ),
+        }
+        m
+    })
+}
+
 #[inline]
 pub(super) fn bindless_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let raw = std::env::var("LARP_RT_MEGA_BINDLESS").ok();
-        let on = parse_enabled(raw.as_deref());
-        if !on {
-            tracing::info!("LARP_RT_MEGA_BINDLESS=0: using root-bound RT megakernels");
-        }
-        on
-    })
+    bindless_mode() != BindlessMode::Off
+}
+
+#[inline]
+fn bindless_allowed_on_list(l: &HostList) -> bool {
+    match bindless_mode() {
+        BindlessMode::Off => false,
+        BindlessMode::ComputeOnly => l.is_compute_list(),
+        BindlessMode::All => true,
+    }
 }
 
 /// `LARP_RT_MEGAKERNEL` (default ON; `0`/`off`/`false`/`no` falls back to per-geometry dispatches).
@@ -958,13 +992,19 @@ impl BindlessState {
             std::ptr::copy_nonoverlapping(items.as_ptr().cast::<u8>(), data, bytes as usize);
         }
         // Hold descriptor slots until the command list completes on the GPU.
+        use windows::core::Interface;
         l.hold(Box::new(lease));
-        // SAFETY: open list; `self.heap` lives for process lifetime; notify `HostList`
-        // that the bound guest CBV/SRV/UAV descriptor heap was replaced.
-        unsafe {
-            l.list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+        let heap_raw = self.heap.as_raw() as usize;
+        let is_cmp = l.is_compute_list();
+        // SAFETY: open list; `self.heap` lives for process lifetime. On dedicated
+        // COMPUTE lists no guest view heap is bound, so cache `heap_raw` to elide
+        // redundant back-to-back DECODE/POSITIONS/TRIANGLES `SetDescriptorHeaps` calls.
+        if !is_cmp || l.current_bound_view_heap() != heap_raw {
+            unsafe {
+                l.list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+            }
+            l.set_bound_view_heap(if is_cmp { heap_raw } else { 0 });
         }
-        l.set_bound_view_heap(0);
         pass.bind(l);
         l.mark_gpu_work();
         for b in batches {
@@ -1055,7 +1095,7 @@ impl Megakernels {
                 ..
             } = sc;
             plan_decode_into(specs, order, items, batches);
-            if batches.len() >= 2 {
+            if batches.len() >= 2 && bindless_allowed_on_list(l) {
                 if let Some(bl) = &self.bindless {
                     view_cache.clear();
                     let mut lease = HeapLease { pool: Arc::clone(&bl.pool), slots: Vec::new() };
@@ -1177,7 +1217,7 @@ impl Megakernels {
                 ..
             } = sc;
             plan_position_into(specs, order, items, batches);
-            if batches.len() >= 2 {
+            if batches.len() >= 2 && bindless_allowed_on_list(l) {
                 if let Some(bl) = &self.bindless {
                     view_cache.clear();
                     let mut lease = HeapLease { pool: Arc::clone(&bl.pool), slots: Vec::new() };
@@ -1319,7 +1359,7 @@ impl Megakernels {
                 ..
             } = sc;
             plan_triangle_into(specs, order, items, batches);
-            if batches.len() >= 2 {
+            if batches.len() >= 2 && bindless_allowed_on_list(l) {
                 if let Some(bl) = &self.bindless {
                     view_cache.clear();
                     let mut lease = HeapLease { pool: Arc::clone(&bl.pool), slots: Vec::new() };
