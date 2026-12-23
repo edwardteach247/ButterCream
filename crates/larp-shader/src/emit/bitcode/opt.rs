@@ -224,8 +224,7 @@ static CFG_ANALYSIS_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 static CFG_ANALYSIS_REBUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RETIRED_PINS_LOGGED: std::sync::Once = std::sync::Once::new();
 
-#[cfg(test)]
-pub(super) fn opt_stage0_stats() -> (u64, u64, u64) {
+pub fn opt_stage0_stats() -> (u64, u64, u64) {
     (
         PROFILES_AUTO_BUDGET_APPLIED.load(std::sync::atomic::Ordering::Relaxed),
         CFG_ANALYSIS_REUSED.load(std::sync::atomic::Ordering::Relaxed),
@@ -939,6 +938,7 @@ impl CachedSuccs {
 /// Compact CSR def-use chains built lazily over reached blocks in [`CfgAnalysis`].
 pub(super) struct DefUse {
     offsets: Vec<u32>,
+    #[cfg(test)]
     users: Vec<u32>,
     term_used: Vec<bool>,
 }
@@ -970,24 +970,29 @@ impl DefUse {
             total += c;
             offsets.push(total);
         }
-        let mut cursor = offsets[..ni].to_vec();
-        let mut users = vec![0u32; total as usize];
-        for (b, blk) in m.blocks.iter().enumerate() {
-            if !reached.get(b).copied().unwrap_or(false) {
-                continue;
+        #[cfg(test)]
+        let users = {
+            let mut cursor = offsets[..ni].to_vec();
+            let mut users = vec![0u32; total as usize];
+            for (b, blk) in m.blocks.iter().enumerate() {
+                if !reached.get(b).copied().unwrap_or(false) {
+                    continue;
+                }
+                for &id in blk.phis.iter().chain(&blk.body) {
+                    for_each_operand(&m.insts[id as usize].op, |v| {
+                        if let V::Inst(u) = v {
+                            let slot = &mut cursor[u as usize];
+                            users[*slot as usize] = id;
+                            *slot += 1;
+                        }
+                    });
+                }
             }
-            for &id in blk.phis.iter().chain(&blk.body) {
-                for_each_operand(&m.insts[id as usize].op, |v| {
-                    if let V::Inst(u) = v {
-                        let slot = &mut cursor[u as usize];
-                        users[*slot as usize] = id;
-                        *slot += 1;
-                    }
-                });
-            }
-        }
+            users
+        };
         Self {
             offsets,
+            #[cfg(test)]
             users,
             term_used,
         }
@@ -1149,6 +1154,7 @@ impl CfgAnalysis {
         self.natural_loops.as_deref().unwrap()
     }
 
+    #[cfg(test)]
     pub(super) fn ensure_def_use(&mut self, m: &Module) -> &DefUse {
         if self.def_use.is_some() {
             self.record_val_hit();
@@ -3170,6 +3176,7 @@ impl Module {
         (cross_idx, words, live_in, live_out, peak_in_blk, peak)
     }
 
+    #[cfg(test)]
     fn sink_and_rematerialize(&mut self, mode: SinkRematMode) -> bool {
         let mut cache = CfgAnalysis::default();
         self.sink_and_rematerialize_cached(mode, &mut cache)

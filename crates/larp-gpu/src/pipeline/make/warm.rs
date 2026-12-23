@@ -61,6 +61,7 @@ fn stamp() -> Option<String> {
         "LARP_SAMPLER_ORDER",
         "LARP_SHADER_REPLACE",
         "LARP_SHADER_REPLACE_SKIP",
+        "LARP_BVH_LIFT_PILOT",
         "LARP_MESH_FOLIAGE_REPLACE",
         "LARP_NO_VIGNETTE",
         "LARP_HDR_TONEMAP",

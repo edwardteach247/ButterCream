@@ -28435,10 +28435,10 @@ impl Host {
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         // `LARP_RT_BUILD_QUEUE=compute`: places in `lists` with RT build launches or waits.
         let mut rt_at: Vec<(usize, crate::rt::buildq::Boundary)> = Vec::new();
-        let mut pending_solo: Option<&HostList> = None;
+        let mut pending_solo: Option<(usize, &HostList)> = None;
         let mut leading_solo: Option<&HostList> = None;
-        let materialize_solo = |pending_solo: &mut Option<&HostList>, prelude: &mut Vec<PreludeWork<CardFill>>| {
-            if let Some(solo) = pending_solo.take() {
+        let materialize_solo = |pending_solo: &mut Option<(usize, &HostList)>, prelude: &mut Vec<PreludeWork<CardFill>>| {
+            if let Some((_, solo)) = pending_solo.take() {
                 if let Some(batches) = solo.fold_barriers(true, unique) {
                     queue_barriers(prelude, batches);
                 }
@@ -28600,7 +28600,7 @@ impl Host {
                             groups_of.push(ends.len());
                             ends.push(lists.len());
                         } else {
-                            pending_solo = Some(list);
+                            pending_solo = Some((i, list));
                             groups_of.push(ends.len());
                         }
                         continue;
@@ -28649,7 +28649,7 @@ impl Host {
                 let send_title_list = !released && !skip_empty;
                 let standalone = if send_title_list || write_mark || separate || rt_boundary.is_some() {
                     if prelude.is_empty()
-                        && let Some(solo) = pending_solo.take()
+                        && let Some((solo_i, solo)) = pending_solo.take()
                     {
                         if lists.is_empty()
                             && pre_lists.is_some()
@@ -28657,6 +28657,9 @@ impl Host {
                             && !cardzones_on
                         {
                             leading_solo = Some(solo);
+                        }
+                        if fc_on {
+                            run_to_slot[solo_i] = Some(lists.len());
                         }
                         lists.push(Some(solo.list.clone().into()));
                         false
@@ -28787,7 +28790,7 @@ impl Host {
             self.finish_parallel_preludes(this_submission, pending_preludes, free_prelude_vecs, lists);
         }
         let mut tail = if prelude.is_empty()
-            && let Some(solo) = pending_solo.take()
+            && let Some((solo_i, solo)) = pending_solo.take()
         {
             if share_trailing_prelude(true, late && fold_barriers) {
                 Some(SubmissionTail::SoloBarrier {
@@ -28796,6 +28799,9 @@ impl Host {
                     unique,
                 })
             } else {
+                if fc_on {
+                    run_to_slot[solo_i] = Some(lists.len());
+                }
                 lists.push(Some(solo.list.clone().into()));
                 None
             }

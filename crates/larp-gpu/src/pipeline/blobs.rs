@@ -4667,19 +4667,32 @@ pub(super) fn finish_offline_writes() -> Result<(), &'static str> {
     crate::shader_cache::flush();
     {
         let (rust_finalized, dxc_fallback, double_write_saved) = larp_shader::emit::dxc_finalize_stats();
+        let (auto_budget, cfg_reused, cfg_rebuilt) = larp_shader::emit::opt_stage0_stats();
         let bvh = larp_shader::emit::bvh_lift_stats();
         let sampler_refusals = larp_shader::emit::sampler_as_data_refusals();
-        if rust_finalized > 0 || dxc_fallback > 0 || bvh.lifted > 0 || sampler_refusals > 0 {
+        let sampler_resolved = larp_shader::emit::sampler_as_data_resolved();
+        if rust_finalized > 0
+            || dxc_fallback > 0
+            || bvh.lifted > 0
+            || sampler_refusals > 0
+            || sampler_resolved > 0
+            || cfg_reused > 0
+            || auto_budget > 0
+        {
             tracing::info!(
                 rust_finalized,
                 dxc_fallback,
                 double_write_saved,
+                cfg_reused,
+                cfg_rebuilt,
+                auto_budget,
                 bvh_lifted = bvh.lifted,
                 bvh_wave64 = bvh.wave64_lifted,
                 bvh_multiblock = bvh.multiblock_lifted,
                 bvh_dynamic_ssa = bvh.dynamic_ssa_lifted,
                 bvh_pair = bvh.pair_lifted,
                 sampler_as_data_refusals = sampler_refusals,
+                sampler_as_data_resolved = sampler_resolved,
                 "shader translator: Wave D session totals (V7-D1/V7-D2/W15D-4)"
             );
         }

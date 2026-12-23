@@ -158,7 +158,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use amd::separate_texture_size_handles;
-pub use bitcode::opt::scene_opt_enabled;
+pub use bitcode::opt::{opt_stage0_stats, scene_opt_enabled};
 pub use bvh_lift::{LiftStatsSnapshot as BvhLiftStats, lift_stats as bvh_lift_stats};
 pub use by_hash::{
     glass_rays, glass_rays_refused, reflection_program, reflection_quality,
@@ -168,7 +168,9 @@ pub use dxc_opt::{
     active as dxc_opt_active, dll_fingerprint as dxc_opt_fingerprint, enabled as dxc_opt_enabled,
     finalize_stats as dxc_finalize_stats, stats as dxc_opt_stats,
 };
-pub use lower::sampler_as_data_refusals;
+pub use lower::{
+    SAMPLER_DATA_SLOT, SAMPLER_DATA_SPACE, sampler_as_data_refusals, sampler_as_data_resolved,
+};
 pub use sampler::{CANONICAL_SAMPLERS, MIP_LOD_BIAS_MAX, MIP_LOD_BIAS_MIN, StaticSampler, lod_bias};
 
 /// A static sampler's filter as a comparison sampler: replaces the reduction bits

@@ -13557,6 +13557,14 @@ impl State {
                     }
                 }
             }
+            if let Some(param) = stage.sampler_data_srv {
+                // `W15D-4`: fail-closed zero-buffer binding for companion `t0, space4`
+                // raw SRV if any shader emits numeric reads of a sampler descriptor.
+                once!(pipeline = %p.name, "w15d4: binding fail-closed zero buffer to t0,space4 sampler_data_srv");
+                if !self.bind_heap_table_zeros(list, param, compute) {
+                    return false;
+                }
+            }
             if !stage.root_srvs.is_empty() || !stage.root_uavs.is_empty() {
                 // The instance arrays of the top levels bound to the structure views (`crate::rt`).
                 let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
