@@ -151,7 +151,7 @@ const RESUME_COMMIT: u64 = 10 << 30;
 
 /// Real available commit and physical RAM `(ullAvailPageFile, ullAvailPhys)`
 /// without hypothetical page-file growth, for the compile-memory OOM throttle.
-fn memory_headroom() -> Option<(u64, u64)> {
+pub(super) fn memory_headroom() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -619,6 +619,9 @@ pub(crate) struct Pending {
     /// Cached per-pipeline `warm-manifest-v2.bin` scope (rules + active replacements +
     /// quad/rect topology) so unrelated replacement edits leave unaffected entries warm.
     entry_scope: OnceLock<[u8; 16]>,
+    /// Intentional `left_out` reason (`LARP_LEAVE_OUT`, AMD workarounds,
+    /// `glass_resolve`, etc.) separating policy skips from compile failures.
+    left_out_reason: OnceLock<&'static str>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -862,6 +865,7 @@ impl Pending {
             maker_tid: AtomicU32::new(0),
             lazy: AtomicBool::new(false),
             entry_scope: OnceLock::new(),
+            left_out_reason: OnceLock::new(),
         }
     }
 
@@ -905,6 +909,7 @@ impl Pending {
             maker_tid: AtomicU32::new(0),
             lazy: AtomicBool::new(false),
             entry_scope: OnceLock::new(),
+            left_out_reason: OnceLock::new(),
         }
     }
 
@@ -941,7 +946,28 @@ impl Pending {
             maker_tid: AtomicU32::new(0),
             lazy: AtomicBool::new(false),
             entry_scope: OnceLock::new(),
+            left_out_reason: OnceLock::new(),
         }
+    }
+
+    /// Intentional `left_out` reason, if this pipeline was skipped by policy
+    /// rather than failing to translate or compile.
+    #[cfg_attr(not(any(feature = "diagnostics", test)), allow(dead_code))]
+    pub(crate) fn is_left_out(&self) -> Option<&'static str> {
+        self.left_out_reason.get().copied()
+    }
+
+    fn mark_left_out(&self, why: &'static str) {
+        let _ = self.left_out_reason.set(why);
+        let left_out_hits = LEFT_OUT_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::info!(
+            pipeline = %self.key,
+            reason = why,
+            left_out_hits,
+            "pipeline: left out"
+        );
+        let _ = self.made.set(None);
+        self.completion.notify();
     }
 
     /// Whether a draw or dispatch asked for this pipeline (`drivercomp::admit`).
@@ -1041,9 +1067,7 @@ impl Pending {
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
-            tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            let _ = self.made.set(None);
-            self.completion.notify();
+            self.mark_left_out(why);
             return;
         }
         let _making = CurrentPipelineGuard::enter(self.key.as_str());
@@ -1386,14 +1410,18 @@ pub(crate) fn note_dropped(p: &Pending) {
     );
 }
 
-/// Why a pipeline has no host pipeline (diagnostics): its shaders that do
-/// not translate, else "refused" or "being made"; `None` if it has one.
-#[cfg(feature = "diagnostics")]
+/// Why a pipeline has no host pipeline (diagnostics): its intentional
+/// `left_out` reason, its shaders that do not translate, else "refused" or
+/// "being made"; `None` if it has one.
+#[cfg(any(feature = "diagnostics", test))]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
         None => Some("being made".into()),
         Some(None) => {
+            if let Some(reason) = p.is_left_out() {
+                return Some(format!("left out ({reason})"));
+            }
             let failed: Vec<String> = p
                 .shaders
                 .iter()
@@ -6997,6 +7025,8 @@ fn say_drained() {
             created_compute = CREATED[1].load(Ordering::Relaxed),
             skipped_compiler_crash_list = SKIPPED_BAD.load(Ordering::Relaxed),
             workers_lost_to_compiler_crashes = GUARD_CAUGHT.load(Ordering::Relaxed),
+            tier_b_oom_quarantined = TIER_B_OOM_QUARANTINED.load(Ordering::Relaxed),
+            left_out_hits = LEFT_OUT_HITS.load(Ordering::Relaxed),
             short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
             short_wait_episode_ms = SHORT[1].load(Ordering::Relaxed),
             watchdog_feeds = FEEDS.load(Ordering::Relaxed),
@@ -7344,7 +7374,82 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 pub(crate) const WARM_BAD_FILE: &str = "warm-bad.txt";
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
 static GUARD_CAUGHT: AtomicU64 = AtomicU64::new(0);
+static TIER_B_OOM_QUARANTINED: AtomicU64 = AtomicU64::new(0);
+static LEFT_OUT_HITS: AtomicU64 = AtomicU64::new(0);
 static BAD_KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn tier_b_oom_quarantine_enabled(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
+/// Kill-switch `LARP_TIER_B_OOM_QUARANTINE=0` (default ON) controlling
+/// `warm-bad.txt` quarantine of Tier-B pull-VS `E_OUTOFMEMORY` driver AVs.
+pub(super) fn tier_b_oom_quarantine_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        tier_b_oom_quarantine_enabled(std::env::var_os("LARP_TIER_B_OOM_QUARANTINE").as_deref())
+    })
+}
+
+fn format_tier_b_oom_reason(ms_hash: &str, ps_hash: Option<&str>, hr: u32) -> String {
+    format!(
+        "tier-b-pull-vs-oom ms={ms_hash} ps={} hr=0x{hr:08X}",
+        ps_hash.unwrap_or("none")
+    )
+}
+
+/// Quarantines the current thread's pipeline in `warm-bad.txt` after a Tier-B
+/// pull-VS `CreateGraphicsPipelineState` returned `E_OUTOFMEMORY` with healthy
+/// commit headroom and a live device (Pascal `560.94` internal driver AV).
+/// Clears the thread-local `OUT_OF_MEMORY` flag so `make_unguarded` immediately
+/// commits `None` instead of retrying on subsequent frames.
+pub(super) fn quarantine_tier_b_oom(ms_hash: &str, ps_hash: Option<&str>, hr: u32) -> bool {
+    if !tier_b_oom_quarantine_on() || warm_bad_disabled() {
+        return false;
+    }
+    let Some(key) = making_on_this_thread() else {
+        tracing::warn!(
+            ms_hash = %ms_hash,
+            ps_hash = ps_hash.unwrap_or("none"),
+            stage = "tier_b_pull_vs",
+            hresult = format_args!("0x{hr:08X}"),
+            "pipeline: Tier-B pull-VS E_OUTOFMEMORY with no active pipeline key; cannot quarantine"
+        );
+        return false;
+    };
+    OUT_OF_MEMORY.set(false);
+    let inserted = bad_keys(|keys| keys.insert(key.clone()));
+    if inserted {
+        let quarantined = TIER_B_OOM_QUARANTINED.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::warn!(
+            pipeline = %key,
+            ms_hash = %ms_hash,
+            ps_hash = ps_hash.unwrap_or("none"),
+            stage = "tier_b_pull_vs",
+            hresult = format_args!("0x{hr:08X}"),
+            quarantined,
+            "pipeline: Tier-B pull-VS returned E_OUTOFMEMORY with healthy commit; quarantined in warm-bad.txt (LARP_TIER_B_OOM_QUARANTINE=0 disables)"
+        );
+        if let Some(dir) = super::blobs::dir() {
+            use std::io::Write;
+            let reason = format_tier_b_oom_reason(ms_hash, ps_hash, hr);
+            let fingerprint = warm_fingerprint();
+            let entry = format_bad_entry(&key, &fingerprint, &reason);
+            let path = dir.join(WARM_BAD_FILE);
+            match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                Ok(mut f) => {
+                    if let Err(err) = writeln!(f, "{entry}") {
+                        tracing::warn!(pipeline = %key, error = %err, "pipeline: failed to write Tier-B OOM entry to warm-bad.txt");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(pipeline = %key, error = %err, "pipeline: failed to open warm-bad.txt for Tier-B OOM entry");
+                }
+            }
+        }
+    }
+    true
+}
 
 fn warm_bad_disabled() -> bool {
     std::env::var_os("LARP_WARM_BAD").is_some_and(|v| v == "0")
@@ -9317,5 +9422,64 @@ mod tests {
         assert!(needs_driver_warm(false, true));
         assert!(!needs_driver_warm(true, true));
         assert!(!needs_driver_warm(false, false));
+    }
+
+    #[test]
+    fn tier_b_oom_quarantine_kill_switch_and_first_strike_parse() {
+        use std::ffi::OsStr;
+        assert!(tier_b_oom_quarantine_enabled(None));
+        assert!(tier_b_oom_quarantine_enabled(Some(OsStr::new("1"))));
+        assert!(tier_b_oom_quarantine_enabled(Some(OsStr::new(""))));
+        assert!(!tier_b_oom_quarantine_enabled(Some(OsStr::new("0"))));
+
+        let key = "0123456789abcdef0123456789abcdef";
+        let fp = "a1b2c3d4e5f60718";
+        let other_fp = "1111222233334444";
+        let reason = format_tier_b_oom_reason("ms_deadbeef", Some("ps_cafebabe"), 0x8007_000E);
+        assert_eq!(
+            reason,
+            "tier-b-pull-vs-oom ms=ms_deadbeef ps=ps_cafebabe hr=0x8007000E"
+        );
+        let entry = format_bad_entry(key, fp, &reason);
+        let parsed = parse_bad_list(&entry, fp, true);
+        assert!(parsed.keys.contains(key));
+        assert!(!parsed.by_removal.contains(key));
+        let other = parse_bad_list(&entry, other_fp, true);
+        assert!(!other.keys.contains(key));
+
+        let no_ps = format_tier_b_oom_reason("ms_only", None, 0x8007_000E);
+        assert_eq!(no_ps, "tier-b-pull-vs-oom ms=ms_only ps=none hr=0x8007000E");
+    }
+
+    #[test]
+    fn pending_left_out_reason_distinguishes_from_compile_failure() {
+        let vs = test_shader("vertex", "aaaa1111bbbb2222");
+        let ps = test_shader("pixel", "cccc3333dddd4444");
+
+        let left_out_p = Pending::new(vec![vs.clone(), ps.clone()], None);
+        assert_eq!(left_out_p.is_left_out(), None);
+        assert_eq!(missing(&left_out_p).as_deref(), Some("being made"));
+        let before = LEFT_OUT_HITS.load(Ordering::Relaxed);
+        left_out_p.mark_left_out("test intentional skip");
+        assert!(LEFT_OUT_HITS.load(Ordering::Relaxed) >= before + 1);
+        assert_eq!(left_out_p.is_left_out(), Some("test intentional skip"));
+        assert_eq!(
+            missing(&left_out_p).as_deref(),
+            Some("left out (test intentional skip)")
+        );
+
+        let refused_p = Pending::new(vec![vs.clone(), ps], None);
+        let _ = refused_p.made.set(None);
+        assert_eq!(refused_p.is_left_out(), None);
+        let refused_msg = missing(&refused_p).unwrap();
+        assert!(refused_msg.starts_with("refused "), "got {refused_msg}");
+
+        let fail_vs = test_shader("vertex", "eeee5555ffff6666");
+        let expected_fail = format!("vertex {}", fail_vs.hash);
+        let _ = fail_vs.translated.set(None);
+        let tr_fail_p = Pending::new(vec![fail_vs], None);
+        let _ = tr_fail_p.made.set(None);
+        assert_eq!(tr_fail_p.is_left_out(), None);
+        assert_eq!(missing(&tr_fail_p).as_deref(), Some(expected_fail.as_str()));
     }
 }
