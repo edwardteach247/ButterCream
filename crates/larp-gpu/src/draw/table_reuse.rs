@@ -15,6 +15,30 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::host::Reuse;
+use super::RawRecord;
+
+/// 32-byte-aligned block of 8 `u32` words (`words` / `entries` slab storage) so
+/// every cached table starts on a 32-byte boundary for aligned AVX2 loads without
+/// introducing `unsafe` in this module.
+#[repr(C, align(32))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct WordsBlock(pub(super) [u32; 8]);
+
+/// 32-byte-aligned block of 16 `u16` slot indices (`at` slab storage) so every
+/// cached table starts on a 32-byte boundary for aligned AVX2 loads without
+/// introducing `unsafe` in this module.
+#[repr(C, align(32))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct AtBlock(pub(super) [u16; 16]);
+
+const _: () = {
+    assert!(std::mem::size_of::<WordsBlock>() == 32);
+    assert!(std::mem::align_of::<WordsBlock>() == 32);
+    assert!(!std::mem::needs_drop::<WordsBlock>());
+    assert!(std::mem::size_of::<AtBlock>() == 32);
+    assert!(std::mem::align_of::<AtBlock>() == 32);
+    assert!(!std::mem::needs_drop::<AtBlock>());
+};
 
 /// Entry bits defining the layout shape of a table entry (`INDEX | CLASS`).
 pub(super) const SHAPE: u32 = crate::tablefill::INDEX | (3 << crate::tablefill::CLASS_SHIFT);
@@ -24,18 +48,29 @@ pub(super) const MAX_REUSE_COUNT: u32 = 128;
 const LISTS_MOST: usize = 512;
 const ENTRIES_MOST: usize = 8192;
 const WORDS_MOST: usize = 16384;
+// Block caps include worst-case per-table 32-byte tail padding so every insert
+// set allowed by the original unpadded caps still fits (+14/+15/+14 KiB max).
+const WORDS_BLOCKS_MOST: usize = (WORDS_MOST + LISTS_MOST * 7).div_ceil(8);
+const AT_BLOCKS_MOST: usize = (WORDS_MOST + LISTS_MOST * 15).div_ceil(16);
+const ENTRIES_BLOCKS_MOST: usize = (ENTRIES_MOST + LISTS_MOST * 7).div_ceil(8);
 const NONE: u32 = u32::MAX;
 
 static LOOKED: AtomicU64 = AtomicU64::new(0);
 static HITS: AtomicU64 = AtomicU64::new(0);
 static STORED: AtomicU64 = AtomicU64::new(0);
+static ALIGNED_RECORD_COPIES: AtomicU64 = AtomicU64::new(0);
+static UNALIGNED_RECORD_COPIES: AtomicU64 = AtomicU64::new(0);
+static LAST_STATS_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
 const STAT_FLUSH_EVERY: u64 = 4096;
+const STATS_LOG_EVERY_MS: u64 = 5_000;
 
 struct TlsStats {
     looked: Cell<u64>,
     hits: Cell<u64>,
     stored: Cell<u64>,
+    aligned_record_copies: Cell<u64>,
+    unaligned_record_copies: Cell<u64>,
 }
 
 impl TlsStats {
@@ -44,12 +79,22 @@ impl TlsStats {
             looked: Cell::new(0),
             hits: Cell::new(0),
             stored: Cell::new(0),
+            aligned_record_copies: Cell::new(0),
+            unaligned_record_copies: Cell::new(0),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn flush_into(&self, looked_dst: &AtomicU64, hits_dst: &AtomicU64, stored_dst: &AtomicU64) {
+    fn flush_into(
+        &self,
+        looked_dst: &AtomicU64,
+        hits_dst: &AtomicU64,
+        stored_dst: &AtomicU64,
+        aligned_dst: &AtomicU64,
+        unaligned_dst: &AtomicU64,
+    ) -> bool {
+        let mut flushed_copies = false;
         let looked = self.looked.replace(0);
         if looked != 0 {
             looked_dst.fetch_add(looked, Ordering::Relaxed);
@@ -62,20 +107,61 @@ impl TlsStats {
         if stored != 0 {
             stored_dst.fetch_add(stored, Ordering::Relaxed);
         }
+        let aligned = self.aligned_record_copies.replace(0);
+        if aligned != 0 {
+            aligned_dst.fetch_add(aligned, Ordering::Relaxed);
+            flushed_copies = true;
+        }
+        let unaligned = self.unaligned_record_copies.replace(0);
+        if unaligned != 0 {
+            unaligned_dst.fetch_add(unaligned, Ordering::Relaxed);
+            flushed_copies = true;
+        }
+        flushed_copies
     }
 
     #[inline]
     fn flush(&self) {
-        self.flush_into(&LOOKED, &HITS, &STORED);
+        let flushed_copies = self.flush_into(
+            &LOOKED,
+            &HITS,
+            &STORED,
+            &ALIGNED_RECORD_COPIES,
+            &UNALIGNED_RECORD_COPIES,
+        );
+        if flushed_copies {
+            maybe_log_stats_cold();
+        }
     }
 
     #[inline]
-    fn bump(&self, slot: &Cell<u64>, looked_dst: &AtomicU64, hits_dst: &AtomicU64, stored_dst: &AtomicU64) {
+    fn bump(&self, slot: &Cell<u64>, flush_global: bool) {
         let next = slot.get() + 1;
         slot.set(next);
-        if next >= STAT_FLUSH_EVERY {
-            self.flush_into(looked_dst, hits_dst, stored_dst);
+        if next >= STAT_FLUSH_EVERY && flush_global {
+            self.flush();
         }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn maybe_log_stats_cold() {
+    let now = crate::host::now_ms();
+    let last = LAST_STATS_LOG_MS.load(Ordering::Relaxed);
+    if (last == 0 || now.saturating_sub(last) >= STATS_LOG_EVERY_MS)
+        && LAST_STATS_LOG_MS
+            .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::info!(
+            looked = LOOKED.load(Ordering::Relaxed),
+            hits = HITS.load(Ordering::Relaxed),
+            stored = STORED.load(Ordering::Relaxed),
+            aligned_record_copies = ALIGNED_RECORD_COPIES.load(Ordering::Relaxed),
+            unaligned_record_copies = UNALIGNED_RECORD_COPIES.load(Ordering::Relaxed),
+            "draw: table_reuse aligned copy stats"
+        );
     }
 }
 
@@ -92,7 +178,7 @@ thread_local! {
 #[inline]
 fn record_looked() {
     if TLS_STATS
-        .try_with(|s| s.bump(&s.looked, &LOOKED, &HITS, &STORED))
+        .try_with(|s| s.bump(&s.looked, true))
         .is_err()
     {
         LOOKED.fetch_add(1, Ordering::Relaxed);
@@ -102,7 +188,7 @@ fn record_looked() {
 #[inline]
 fn record_hit() {
     if TLS_STATS
-        .try_with(|s| s.bump(&s.hits, &LOOKED, &HITS, &STORED))
+        .try_with(|s| s.bump(&s.hits, true))
         .is_err()
     {
         HITS.fetch_add(1, Ordering::Relaxed);
@@ -112,10 +198,30 @@ fn record_hit() {
 #[inline]
 fn record_stored() {
     if TLS_STATS
-        .try_with(|s| s.bump(&s.stored, &LOOKED, &HITS, &STORED))
+        .try_with(|s| s.bump(&s.stored, true))
         .is_err()
     {
         STORED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Records whether a `table_reuse` hit copy had all 32-byte-aligned backing
+/// slice pointers (`aligned_record_copies` vs `unaligned_record_copies`).
+#[inline]
+pub(super) fn record_copy_alignment(aligned: bool) {
+    let res = TLS_STATS.try_with(|s| {
+        if aligned {
+            s.bump(&s.aligned_record_copies, true);
+        } else {
+            s.bump(&s.unaligned_record_copies, true);
+        }
+    });
+    if res.is_err() {
+        if aligned {
+            ALIGNED_RECORD_COPIES.fetch_add(1, Ordering::Relaxed);
+        } else {
+            UNALIGNED_RECORD_COPIES.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -181,9 +287,10 @@ pub(super) struct Kept {
     pub(super) count: u32,
     pub(super) word_len: u32,
     next: u32,
-    words_at: u32,
-    at_at: u32,
-    entries_at: u32,
+    words_block: u32,
+    at_block: u32,
+    entries_block: u32,
+    records_at: u32,
     entries_len: u32,
     reads_lo: u64,
     reads_hi: u64,
@@ -216,16 +323,18 @@ pub(super) struct KeptInsert<'a> {
 
 /// Intra-list cache of resolved transient descriptor tables keyed by
 /// `(layout, count, entries.len(), reads_mask, entry shapes, raw 32B records)`.
+/// Every slice backing (`words`, `at`, `entries`, `records`, `looked`) is
+/// 32-byte aligned and per-table slice starts begin on fresh 32-byte blocks.
 #[derive(Default)]
 pub(super) struct KeptLists {
     ground: Ground,
     heads: crate::host::FastMap<u64, u32>,
     lists: Vec<Kept>,
-    words: Vec<u32>,
-    at: Vec<u16>,
-    entries: Vec<u32>,
-    records: Vec<[u64; 4]>,
-    looked: Vec<[u64; 4]>,
+    words: Vec<WordsBlock>,
+    at: Vec<AtBlock>,
+    entries: Vec<WordsBlock>,
+    records: Vec<RawRecord>,
+    looked: Vec<RawRecord>,
 }
 
 impl KeptLists {
@@ -256,11 +365,11 @@ impl KeptLists {
         std::mem::size_of::<Self>()
             + self.heads.capacity() * std::mem::size_of::<(u64, u32)>()
             + self.lists.capacity() * std::mem::size_of::<Kept>()
-            + self.words.capacity() * std::mem::size_of::<u32>()
-            + self.at.capacity() * std::mem::size_of::<u16>()
-            + self.entries.capacity() * std::mem::size_of::<u32>()
-            + self.records.capacity() * std::mem::size_of::<[u64; 4]>()
-            + self.looked.capacity() * std::mem::size_of::<[u64; 4]>()
+            + self.words.capacity() * std::mem::size_of::<WordsBlock>()
+            + self.at.capacity() * std::mem::size_of::<AtBlock>()
+            + self.entries.capacity() * std::mem::size_of::<WordsBlock>()
+            + self.records.capacity() * std::mem::size_of::<RawRecord>()
+            + self.looked.capacity() * std::mem::size_of::<RawRecord>()
     }
 
     /// Reads the raw 32-byte guest descriptors for `entries` via `read_record`
@@ -281,7 +390,7 @@ impl KeptLists {
             let k = e & crate::tablefill::INDEX;
             let rec = read_record(k);
             h.entry(e & SHAPE, &rec);
-            self.looked.push(rec);
+            self.looked.push(RawRecord(rec));
         }
         h.finish()
     }
@@ -308,13 +417,11 @@ impl KeptLists {
                 && kept.reads_hi == reads_mask[1]
                 && (kept.ring_quad_abs == 0 || ring_quad_now == kept.ring_quad_abs - 1)
             {
-                let from = kept.entries_at as usize;
-                let kept_entries = &self.entries[from..from + entries.len()];
-                let shape_ok = kept_entries
-                    .iter()
-                    .zip(entries)
-                    .all(|(a, b)| (a ^ b) & SHAPE == 0);
-                if shape_ok && self.records[from..from + entries.len()] == self.looked[..] {
+                let eb_from = kept.entries_block as usize;
+                let eb_len = entries.len().div_ceil(8);
+                let rf = kept.records_at as usize;
+                let shape_ok = entries_shape_eq(&self.entries[eb_from..eb_from + eb_len], entries);
+                if shape_ok && self.records[rf..rf + entries.len()] == self.looked[..] {
                     record_hit();
                     return Some(kept);
                 }
@@ -328,17 +435,25 @@ impl KeptLists {
     pub(super) fn slices<'a>(
         &'a self,
         kept: &Kept,
-    ) -> (&'a [u32], &'a [u16], &'a [u32], &'a [[u64; 4]]) {
-        let wf = kept.words_at as usize;
-        let wl = kept.word_len as usize;
-        let af = kept.at_at as usize;
-        let ef = kept.entries_at as usize;
+    ) -> (
+        &'a [WordsBlock],
+        &'a [AtBlock],
+        &'a [WordsBlock],
+        &'a [RawRecord],
+    ) {
+        let wb_from = kept.words_block as usize;
+        let wb_len = (kept.word_len as usize).div_ceil(8);
+        let ab_from = kept.at_block as usize;
+        let ab_len = (kept.word_len as usize).div_ceil(16);
+        let eb_from = kept.entries_block as usize;
+        let eb_len = (kept.entries_len as usize).div_ceil(8);
+        let rf = kept.records_at as usize;
         let el = kept.entries_len as usize;
         (
-            &self.words[wf..wf + wl],
-            &self.at[af..af + wl],
-            &self.entries[ef..ef + el],
-            &self.records[ef..ef + el],
+            &self.words[wb_from..wb_from + wb_len],
+            &self.at[ab_from..ab_from + ab_len],
+            &self.entries[eb_from..eb_from + eb_len],
+            &self.records[rf..rf + el],
         )
     }
 
@@ -347,14 +462,18 @@ impl KeptLists {
     pub(super) fn insert(&mut self, ins: KeptInsert<'_>) -> bool {
         let n = ins.entries.len();
         let wl = ins.words.len();
+        let wb = wl.div_ceil(8);
+        let ab = wl.div_ceil(16);
+        let eb = n.div_ceil(8);
         if ins.count > MAX_REUSE_COUNT
             || ins.chunk == 0
             || self.looked.len() != n
             || ins.at_slots.len() < wl
             || self.lists.len() >= LISTS_MOST
-            || self.entries.len() + n > ENTRIES_MOST
-            || self.words.len() + wl > WORDS_MOST
-            || self.at.len() + wl > WORDS_MOST
+            || self.entries.len() + eb > ENTRIES_BLOCKS_MOST
+            || self.records.len() + n > ENTRIES_MOST
+            || self.words.len() + wb > WORDS_BLOCKS_MOST
+            || self.at.len() + ab > AT_BLOCKS_MOST
         {
             return false;
         }
@@ -366,9 +485,10 @@ impl KeptLists {
             count: ins.count,
             word_len: wl as u32,
             next,
-            words_at: self.words.len() as u32,
-            at_at: self.at.len() as u32,
-            entries_at: self.entries.len() as u32,
+            words_block: self.words.len() as u32,
+            at_block: self.at.len() as u32,
+            entries_block: self.entries.len() as u32,
+            records_at: self.records.len() as u32,
             entries_len: n as u32,
             reads_lo: ins.reads_mask[0],
             reads_hi: ins.reads_mask[1],
@@ -380,12 +500,67 @@ impl KeptLists {
             has_dynamic_slots: ins.has_dynamic_slots,
             has_fed_heap_ref: ins.has_fed_heap_ref,
         });
-        self.words.extend_from_slice(ins.words);
-        self.at.extend_from_slice(&ins.at_slots[..wl]);
-        self.entries.extend_from_slice(ins.entries);
+        push_words_blocks(&mut self.words, ins.words);
+        push_at_blocks(&mut self.at, &ins.at_slots[..wl]);
+        push_words_blocks(&mut self.entries, ins.entries);
         self.records.extend_from_slice(&self.looked);
         record_stored();
         true
+    }
+}
+
+#[inline]
+fn entries_shape_eq(blocks: &[WordsBlock], want: &[u32]) -> bool {
+    let mut chunks = want.chunks_exact(8);
+    for (blk, chunk) in blocks.iter().zip(&mut chunks) {
+        for i in 0..8 {
+            if ((blk.0[i] ^ chunk[i]) & SHAPE) != 0 {
+                return false;
+            }
+        }
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let blk = &blocks[want.len() / 8];
+        for (i, &w) in rem.iter().enumerate() {
+            if ((blk.0[i] ^ w) & SHAPE) != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn push_words_blocks(dst: &mut Vec<WordsBlock>, src: &[u32]) {
+    dst.reserve(src.len().div_ceil(8));
+    let mut chunks = src.chunks_exact(8);
+    for c in &mut chunks {
+        dst.push(WordsBlock([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u32; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        dst.push(WordsBlock(tail));
+    }
+}
+
+#[inline]
+fn push_at_blocks(dst: &mut Vec<AtBlock>, src: &[u16]) {
+    dst.reserve(src.len().div_ceil(16));
+    let mut chunks = src.chunks_exact(16);
+    for c in &mut chunks {
+        dst.push(AtBlock([
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+            c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15],
+        ]));
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u16; 16];
+        tail[..rem.len()].copy_from_slice(rem);
+        dst.push(AtBlock(tail));
     }
 }
 
@@ -438,6 +613,18 @@ mod tests {
         assert!(!parse_flag_on(Some("no")));
     }
 
+    fn flatten_words(blocks: &[WordsBlock], len: usize) -> Vec<u32> {
+        blocks.iter().flat_map(|b| b.0).take(len).collect()
+    }
+
+    fn flatten_at(blocks: &[AtBlock], len: usize) -> Vec<u16> {
+        blocks.iter().flat_map(|b| b.0).take(len).collect()
+    }
+
+    fn flatten_records(recs: &[RawRecord]) -> Vec<[u64; 4]> {
+        recs.iter().map(|r| r.0).collect()
+    }
+
     #[test]
     fn kept_lists_hit_miss_reads_mask_ring_quad_and_ground_invalidation() {
         let mut cache = KeptLists::default();
@@ -478,11 +665,18 @@ mod tests {
             has_fed_heap_ref: false,
         }));
 
-        // Exact match with matching ReBAR ring quadrant hits.
+        // Exact match with matching ReBAR ring quadrant hits and stays 32B-aligned.
         let hit = cache.find(key, 0xABCD, 2, reads, &entries, 2).expect("cache hit");
         assert_eq!((hit.chunk, hit.offset, hit.word_len), (7, 64, 2));
-        let (w, a, e, r) = cache.slices(hit);
-        assert_eq!((w, a, e, r), (&[11, 22][..], &[1, 2][..], &entries[..], &raw[..]));
+        let (wb, ab, eb, r) = cache.slices(hit);
+        assert_eq!((wb.as_ptr() as usize) % 32, 0);
+        assert_eq!((ab.as_ptr() as usize) % 32, 0);
+        assert_eq!((eb.as_ptr() as usize) % 32, 0);
+        assert_eq!((r.as_ptr() as usize) % 32, 0);
+        assert_eq!(flatten_words(wb, hit.word_len as usize), vec![11, 22]);
+        assert_eq!(flatten_at(ab, hit.word_len as usize), vec![1, 2]);
+        assert_eq!(flatten_words(eb, hit.entries_len as usize), entries);
+        assert_eq!(flatten_records(r), raw);
 
         // Rotated ReBAR ring quadrant refuses stale slab pointer.
         assert!(cache.find(key, 0xABCD, 2, reads, &entries, 3).is_none());
@@ -498,60 +692,231 @@ mod tests {
     }
 
     #[test]
+    fn kept_lists_slices_are_32b_aligned_and_match_unaligned_reference() {
+        let mut cache = KeptLists::default();
+        let g = Ground {
+            part: 7,
+            list_id: 99,
+            live_serial: 1,
+            heap_key: 4,
+            moved: [0, 0, 0],
+            buffers: 1,
+            textures: 2,
+            objects: 3,
+            shift_epoch: 5,
+            pack_t252: false,
+        };
+        cache.set_ground(g);
+
+        let shapes: &[(usize, usize)] = &[(1, 1), (3, 3), (9, 7), (17, 13), (33, 25), (8, 8), (16, 16)];
+        struct Expected {
+            key: u64,
+            layout: u64,
+            count: u32,
+            reads: [u64; 2],
+            entries: Vec<u32>,
+            words: Vec<u32>,
+            at_slots: Vec<u16>,
+            raw: Vec<[u64; 4]>,
+        }
+        let mut expected = Vec::new();
+        for (idx, &(wl, el)) in shapes.iter().enumerate() {
+            let layout = 0x1000 + idx as u64;
+            let count = wl as u32;
+            let reads = [0xAAAA_5555_1234_5678u64 ^ idx as u64, idx as u64];
+            let entries: Vec<u32> = (0..el)
+                .map(|j| j as u32 | (((j + idx) & 3) as u32) << crate::tablefill::CLASS_SHIFT)
+                .collect();
+            let raw: Vec<[u64; 4]> = (0..el)
+                .map(|j| {
+                    let s = (idx as u64) << 16 | j as u64;
+                    [s, s ^ 0xDEAD_BEEF, s.wrapping_mul(37), !s]
+                })
+                .collect();
+            let words: Vec<u32> = (0..wl).map(|j| (idx as u32 * 1000) + j as u32 + 1).collect();
+            let at_slots: Vec<u16> = (0..wl).map(|j| (idx as u16 * 100) + j as u16 + 1).collect();
+            let key = cache.prepare(&entries, layout, count, reads, |k| raw[k as usize]);
+            assert!(cache.insert(KeptInsert {
+                key,
+                layout,
+                layout_hdr: layout ^ 0x55,
+                count,
+                reads_mask: reads,
+                entries: &entries,
+                words: &words,
+                at_slots: &at_slots,
+                chunk: idx + 1,
+                offset: (idx * 64) as u64,
+                ring_quad_abs: 0,
+                lasts_mask: 0,
+                stage_domains: 0,
+                has_dynamic_slots: false,
+                has_fed_heap_ref: false,
+            }));
+            expected.push(Expected {
+                key,
+                layout,
+                count,
+                reads,
+                entries,
+                words,
+                at_slots,
+                raw,
+            });
+        }
+
+        // Verify every table keeps 32B-aligned slice starts, zeroed tail padding,
+        // exact logical slices, and tail-lane shape sensitivity.
+        for ex in &expected {
+            let key = cache.prepare(&ex.entries, ex.layout, ex.count, ex.reads, |k| ex.raw[k as usize]);
+            assert_eq!(key, ex.key);
+            let hit = cache
+                .find(key, ex.layout, ex.count, ex.reads, &ex.entries, 0)
+                .expect("aligned hit");
+            let (wb, ab, eb, r) = cache.slices(hit);
+            assert_eq!((wb.as_ptr() as usize) % 32, 0);
+            assert_eq!((ab.as_ptr() as usize) % 32, 0);
+            assert_eq!((eb.as_ptr() as usize) % 32, 0);
+            assert_eq!((r.as_ptr() as usize) % 32, 0);
+            assert_eq!(hit.word_len as usize, ex.words.len());
+            assert_eq!(hit.entries_len as usize, ex.entries.len());
+            assert_eq!(flatten_words(wb, ex.words.len()), ex.words);
+            assert_eq!(flatten_at(ab, ex.at_slots.len()), ex.at_slots);
+            assert_eq!(flatten_words(eb, ex.entries.len()), ex.entries);
+            assert_eq!(flatten_records(r), ex.raw);
+            let w_rem = ex.words.len() % 8;
+            if w_rem != 0 {
+                assert!(wb.last().unwrap().0[w_rem..].iter().all(|&x| x == 0));
+            }
+            let a_rem = ex.at_slots.len() % 16;
+            if a_rem != 0 {
+                assert!(ab.last().unwrap().0[a_rem..].iter().all(|&x| x == 0));
+            }
+            let e_rem = ex.entries.len() % 8;
+            if e_rem != 0 {
+                assert!(eb.last().unwrap().0[e_rem..].iter().all(|&x| x == 0));
+            }
+            if ex.entries.len() > 8 {
+                let mut mutated = ex.entries.clone();
+                let tail = mutated.len() - 1;
+                mutated[tail] ^= 1 << crate::tablefill::CLASS_SHIFT;
+                assert!(
+                    cache
+                        .find(ex.key, ex.layout, ex.count, ex.reads, &mutated, 0)
+                        .is_none(),
+                    "mutated tail entry shape must miss"
+                );
+            }
+        }
+
+        // Verify worst-case awkward odd lengths still accept all LISTS_MOST tables.
+        cache.clear();
+        cache.set_ground(g);
+        let odd_entries: Vec<u32> = (0..9u32).collect();
+        let odd_raw: Vec<[u64; 4]> = (0..9u64).map(|j| [j, j + 1, j + 2, j + 3]).collect();
+        let odd_words = [1u32; 17];
+        let odd_at = [1u16; 17];
+        for i in 0..LISTS_MOST {
+            let key = cache.prepare(&odd_entries, 0x5000 + i as u64, 17, [1, 0], |k| odd_raw[k as usize]);
+            assert!(
+                cache.insert(KeptInsert {
+                    key,
+                    layout: 0x5000 + i as u64,
+                    layout_hdr: 0,
+                    count: 17,
+                    reads_mask: [1, 0],
+                    entries: &odd_entries,
+                    words: &odd_words,
+                    at_slots: &odd_at,
+                    chunk: 1,
+                    offset: i as u64 * 32,
+                    ring_quad_abs: 0,
+                    lasts_mask: 0,
+                    stage_domains: 0,
+                    has_dynamic_slots: false,
+                    has_fed_heap_ref: false,
+                }),
+                "LISTS_MOST table {i} should fit with 32B block padding"
+            );
+        }
+    }
+
+    #[test]
     fn tls_stats_batch_flush_at_threshold_explicit_flush_and_thread_drop() {
         let looked = AtomicU64::new(0);
         let hits = AtomicU64::new(0);
         let stored = AtomicU64::new(0);
+        let aligned = AtomicU64::new(0);
+        let unaligned = AtomicU64::new(0);
         let local = TlsStats::new();
 
         for _ in 0..(STAT_FLUSH_EVERY - 1) {
-            local.bump(&local.looked, &looked, &hits, &stored);
+            local.bump(&local.looked, false);
         }
-        local.bump(&local.hits, &looked, &hits, &stored);
-        local.bump(&local.stored, &looked, &hits, &stored);
+        local.bump(&local.hits, false);
+        local.bump(&local.stored, false);
+        local.bump(&local.aligned_record_copies, false);
+        local.bump(&local.aligned_record_copies, false);
+        local.bump(&local.unaligned_record_copies, false);
         assert_eq!(
-            (looked.load(Ordering::Relaxed), hits.load(Ordering::Relaxed), stored.load(Ordering::Relaxed)),
-            (0, 0, 0)
+            (
+                looked.load(Ordering::Relaxed),
+                hits.load(Ordering::Relaxed),
+                stored.load(Ordering::Relaxed),
+                aligned.load(Ordering::Relaxed),
+                unaligned.load(Ordering::Relaxed),
+            ),
+            (0, 0, 0, 0, 0)
         );
 
-        // Hitting STAT_FLUSH_EVERY on one counter flushes all three atomically per counter.
-        local.bump(&local.looked, &looked, &hits, &stored);
+        // Explicit flush reports all five counters and signals copy-counter activity.
+        local.bump(&local.looked, false);
+        assert!(local.flush_into(&looked, &hits, &stored, &aligned, &unaligned));
         assert_eq!(
-            (looked.load(Ordering::Relaxed), hits.load(Ordering::Relaxed), stored.load(Ordering::Relaxed)),
-            (STAT_FLUSH_EVERY, 1, 1)
+            (
+                looked.load(Ordering::Relaxed),
+                hits.load(Ordering::Relaxed),
+                stored.load(Ordering::Relaxed),
+                aligned.load(Ordering::Relaxed),
+                unaligned.load(Ordering::Relaxed),
+            ),
+            (STAT_FLUSH_EVERY, 1, 1, 2, 1)
         );
 
-        // Remaining buffered increments flush cleanly via explicit flush_into.
-        local.bump(&local.looked, &looked, &hits, &stored);
-        local.bump(&local.hits, &looked, &hits, &stored);
-        local.bump(&local.hits, &looked, &hits, &stored);
-        local.bump(&local.stored, &looked, &hits, &stored);
-        local.flush_into(&looked, &hits, &stored);
-        assert_eq!(
-            (looked.load(Ordering::Relaxed), hits.load(Ordering::Relaxed), stored.load(Ordering::Relaxed)),
-            (STAT_FLUSH_EVERY + 1, 3, 2)
-        );
+        // Flushing again with zero copy increments reports false.
+        local.bump(&local.looked, false);
+        assert!(!local.flush_into(&looked, &hits, &stored, &aligned, &unaligned));
+        assert_eq!(looked.load(Ordering::Relaxed), STAT_FLUSH_EVERY + 1);
 
         // Real TLS path flushes deterministically via flush_tls_stats().
         flush_tls_stats();
         let l0 = LOOKED.load(Ordering::Relaxed);
         let h0 = HITS.load(Ordering::Relaxed);
         let s0 = STORED.load(Ordering::Relaxed);
+        let a0 = ALIGNED_RECORD_COPIES.load(Ordering::Relaxed);
+        let u0 = UNALIGNED_RECORD_COPIES.load(Ordering::Relaxed);
         for _ in 0..4 {
             record_looked();
         }
         record_hit();
         record_hit();
         record_stored();
+        record_copy_alignment(true);
+        record_copy_alignment(true);
+        record_copy_alignment(false);
         flush_tls_stats();
         assert!(LOOKED.load(Ordering::Relaxed) >= l0 + 4);
         assert!(HITS.load(Ordering::Relaxed) >= h0 + 2);
         assert!(STORED.load(Ordering::Relaxed) >= s0 + 1);
+        assert!(ALIGNED_RECORD_COPIES.load(Ordering::Relaxed) >= a0 + 2);
+        assert!(UNALIGNED_RECORD_COPIES.load(Ordering::Relaxed) >= u0 + 1);
 
         // Real TLS Drop flushes buffered counts on thread exit.
         let l1 = LOOKED.load(Ordering::Relaxed);
         let h1 = HITS.load(Ordering::Relaxed);
         let s1 = STORED.load(Ordering::Relaxed);
+        let a1 = ALIGNED_RECORD_COPIES.load(Ordering::Relaxed);
+        let u1 = UNALIGNED_RECORD_COPIES.load(Ordering::Relaxed);
         std::thread::spawn(|| {
             for _ in 0..7 {
                 record_looked();
@@ -562,11 +927,17 @@ mod tests {
             for _ in 0..3 {
                 record_stored();
             }
+            record_copy_alignment(true);
+            record_copy_alignment(true);
+            record_copy_alignment(true);
+            record_copy_alignment(false);
         })
         .join()
         .expect("tls stats worker thread");
         assert!(LOOKED.load(Ordering::Relaxed) >= l1 + 7);
         assert!(HITS.load(Ordering::Relaxed) >= h1 + 5);
         assert!(STORED.load(Ordering::Relaxed) >= s1 + 3);
+        assert!(ALIGNED_RECORD_COPIES.load(Ordering::Relaxed) >= a1 + 3);
+        assert!(UNALIGNED_RECORD_COPIES.load(Ordering::Relaxed) >= u1 + 1);
     }
 }

@@ -3118,11 +3118,13 @@ const _: () = assert!(crate::tablefill::INDEX <= TableSlot::MAX as u32);
 /// 32-byte-aligned descriptor record cached in [`Built::records`] so AVX2
 /// 32-byte loads/stores never straddle a 64-byte cache-line boundary.
 #[repr(C, align(32))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct RawRecord([u64; 4]);
 
 const _: () = {
     assert!(std::mem::size_of::<RawRecord>() == 32);
     assert!(std::mem::align_of::<RawRecord>() == 32);
+    assert!(!std::mem::needs_drop::<RawRecord>());
 };
 
 /// Sentinel words in [`Built::records`] for an entry past the heap's end
@@ -9156,22 +9158,165 @@ unsafe fn copy_u16_seq_inline(mut src: *const u16, mut dst: *mut u16, n: usize) 
     }
 }
 
-/// Ascending inline copy of 32-byte raw descriptor records (`n <= 32` = `<= 1 KiB`),
+/// Strictly ascending, non-overlapping inline copy from a 32-byte-aligned `u32`
+/// source (`WordsBlock`-backed `table_reuse` slabs) into `dst`.
+///
+/// # Safety
+/// `src` must be 32-byte aligned and valid for `n` `u32` elements; `dst` must
+/// be valid for `n` `u32` elements and must not overlap `src`.
+#[allow(unused_mut)]
+#[inline(always)]
+unsafe fn copy_u32_aligned32_src_inline(mut src: *const u32, mut dst: *mut u32, n: usize) {
+    debug_assert!((src as usize).is_multiple_of(32));
+    // SAFETY: caller guarantees `src` is 32-byte aligned and both ranges are valid and non-overlapping.
+    unsafe {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::*;
+            if n > 128 {
+                std::ptr::copy_nonoverlapping(src, dst, n);
+                return;
+            }
+            let mut rem = n;
+            while rem >= 32 {
+                let a = _mm256_load_si256(src.cast());
+                let b = _mm256_load_si256(src.add(8).cast());
+                let c = _mm256_load_si256(src.add(16).cast());
+                let d = _mm256_load_si256(src.add(24).cast());
+                _mm256_storeu_si256(dst.cast(), a);
+                _mm256_storeu_si256(dst.add(8).cast(), b);
+                _mm256_storeu_si256(dst.add(16).cast(), c);
+                _mm256_storeu_si256(dst.add(24).cast(), d);
+                src = src.add(32);
+                dst = dst.add(32);
+                rem -= 32;
+            }
+            if (rem & 16) != 0 {
+                let a = _mm256_load_si256(src.cast());
+                let b = _mm256_load_si256(src.add(8).cast());
+                _mm256_storeu_si256(dst.cast(), a);
+                _mm256_storeu_si256(dst.add(8).cast(), b);
+                src = src.add(16);
+                dst = dst.add(16);
+            }
+            if (rem & 8) != 0 {
+                _mm256_storeu_si256(dst.cast(), _mm256_load_si256(src.cast()));
+                src = src.add(8);
+                dst = dst.add(8);
+            }
+            if (rem & 4) != 0 {
+                _mm_storeu_si128(dst.cast(), _mm_load_si128(src.cast()));
+                src = src.add(4);
+                dst = dst.add(4);
+            }
+            if (rem & 2) != 0 {
+                dst.cast::<u64>().write_unaligned(src.cast::<u64>().read());
+                src = src.add(2);
+                dst = dst.add(2);
+            }
+            if (rem & 1) != 0 {
+                dst.write(src.read());
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            if n >= 32 {
+                std::ptr::copy_nonoverlapping(src, dst, n);
+                return;
+            }
+            let mut i = 0;
+            while i + 2 <= n {
+                dst.add(i).cast::<u64>().write_unaligned(src.add(i).cast::<u64>().read());
+                i += 2;
+            }
+            if i < n {
+                dst.add(i).write(src.add(i).read());
+            }
+        }
+    }
+}
+
+/// Strictly ascending, non-overlapping inline copy from a 32-byte-aligned `u16`
+/// source (`AtBlock`-backed `table_reuse` slabs) into `dst`.
+///
+/// # Safety
+/// `src` must be 32-byte aligned and valid for `n` `u16` elements; `dst` must
+/// be valid for `n` `u16` elements and must not overlap `src`.
+#[allow(unused_mut)]
+#[inline(always)]
+unsafe fn copy_u16_aligned32_src_inline(mut src: *const u16, mut dst: *mut u16, n: usize) {
+    debug_assert!((src as usize).is_multiple_of(32));
+    // SAFETY: caller guarantees `src` is 32-byte aligned and both ranges are valid and non-overlapping.
+    unsafe {
+        if n > 128 {
+            std::ptr::copy_nonoverlapping(src, dst, n);
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::*;
+            let mut rem = n;
+            while rem >= 32 {
+                let a = _mm256_load_si256(src.cast());
+                let b = _mm256_load_si256(src.add(16).cast());
+                _mm256_storeu_si256(dst.cast(), a);
+                _mm256_storeu_si256(dst.add(16).cast(), b);
+                src = src.add(32);
+                dst = dst.add(32);
+                rem -= 32;
+            }
+            if (rem & 16) != 0 {
+                _mm256_storeu_si256(dst.cast(), _mm256_load_si256(src.cast()));
+                src = src.add(16);
+                dst = dst.add(16);
+            }
+            if (rem & 8) != 0 {
+                _mm_storeu_si128(dst.cast(), _mm_load_si128(src.cast()));
+                src = src.add(8);
+                dst = dst.add(8);
+            }
+            if (rem & 4) != 0 {
+                dst.cast::<u64>().write_unaligned(src.cast::<u64>().read());
+                src = src.add(4);
+                dst = dst.add(4);
+            }
+            if (rem & 2) != 0 {
+                dst.cast::<u32>().write_unaligned(src.cast::<u32>().read());
+                src = src.add(2);
+                dst = dst.add(2);
+            }
+            if (rem & 1) != 0 {
+                dst.write(src.read());
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            let mut i = 0;
+            while i + 4 <= n {
+                dst.add(i).cast::<u64>().write_unaligned(src.add(i).cast::<u64>().read());
+                i += 4;
+            }
+            while i < n {
+                dst.add(i).write(src.add(i).read());
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Ascending inline copy of 32-byte-aligned raw descriptor records (`n <= 32` = `<= 1 KiB`),
 /// avoiding CRT `memcpy` / `MoveSmall4` / `Mov0YmmBlocks` calls on `table_reuse` hits.
 ///
 /// # Safety
-/// `src` and `dst` must be valid for `n` elements and non-overlapping; `dst` is 32-byte aligned.
+/// `src` and `dst` must be 32-byte aligned, valid for `n` elements, and non-overlapping.
 #[inline(always)]
-unsafe fn copy_raw_records_inline(src: *const [u64; 4], dst: *mut RawRecord, n: usize) {
-    const { assert!(std::mem::size_of::<RawRecord>() == std::mem::size_of::<[u64; 4]>()) };
+unsafe fn copy_raw_records_inline(src: *const RawRecord, dst: *mut RawRecord, n: usize) {
+    debug_assert!((src as usize).is_multiple_of(32));
+    debug_assert!((dst as usize).is_multiple_of(32));
     // SAFETY: caller guarantees valid non-overlapping `n`-element ranges; `RawRecord` is align(32), size 32.
     unsafe {
         if n > 32 {
-            std::ptr::copy_nonoverlapping(
-                src.cast::<u8>(),
-                dst.cast::<u8>(),
-                n * std::mem::size_of::<RawRecord>(),
-            );
+            std::ptr::copy_nonoverlapping(src, dst, n);
             return;
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -9179,7 +9324,7 @@ unsafe fn copy_raw_records_inline(src: *const [u64; 4], dst: *mut RawRecord, n: 
             use std::arch::x86_64::*;
             let mut i = 0usize;
             while i < n {
-                let v = _mm256_loadu_si256(src.add(i).cast());
+                let v = _mm256_load_si256(src.add(i).cast());
                 _mm256_store_si256(dst.add(i).cast(), v);
                 i += 1;
             }
@@ -9188,7 +9333,7 @@ unsafe fn copy_raw_records_inline(src: *const [u64; 4], dst: *mut RawRecord, n: 
         {
             let mut i = 0usize;
             while i < n {
-                std::ptr::addr_of_mut!((*dst.add(i)).0).write(src.add(i).read());
+                dst.add(i).write(src.add(i).read());
                 i += 1;
             }
         }
@@ -9248,6 +9393,36 @@ unsafe fn zero_bytes_inline(mut dst: *mut u8, n: usize) {
         if (rem & 1) != 0 {
             dst.write(0);
         }
+    }
+}
+
+#[inline(always)]
+fn replace_copy_u32_blocks_inline(dst: &mut Vec<u32>, src: &[table_reuse::WordsBlock], n: usize) {
+    debug_assert!(n <= src.len().saturating_mul(8));
+    dst.clear();
+    if dst.capacity() < n {
+        dst.reserve(n);
+    }
+    // SAFETY: `dst` has capacity >= `n`, `src` is 32-byte aligned with at least `n`
+    // initialized `u32` elements and does not alias `dst`, `u32` is `Copy`.
+    unsafe {
+        copy_u32_aligned32_src_inline(src.as_ptr().cast::<u32>(), dst.as_mut_ptr(), n);
+        dst.set_len(n);
+    }
+}
+
+#[inline(always)]
+fn replace_copy_u16_blocks_inline(dst: &mut Vec<u16>, src: &[table_reuse::AtBlock], n: usize) {
+    debug_assert!(n <= src.len().saturating_mul(16));
+    dst.clear();
+    if dst.capacity() < n {
+        dst.reserve(n);
+    }
+    // SAFETY: `dst` has capacity >= `n`, `src` is 32-byte aligned with at least `n`
+    // initialized `u16` elements and does not alias `dst`, `u16` is `Copy`.
+    unsafe {
+        copy_u16_aligned32_src_inline(src.as_ptr().cast::<u16>(), dst.as_mut_ptr(), n);
+        dst.set_len(n);
     }
 }
 
@@ -19172,18 +19347,27 @@ impl State {
             });
             let ring_quad_now = crate::descriptor::indirection::slot_table_ring_current_quad();
             if let Some(kept) = cache.find(key, req.layout, count, reads_mask, &built.entries, ring_quad_now) {
-                let (words, at_slots, entries, records) = cache.slices(kept);
-                let wl = words.len();
-                replace_copy_u32_inline(&mut built.words, words);
-                replace_copy_u16_inline(&mut built.at, at_slots);
-                replace_copy_u32_inline(&mut built.entries, entries);
+                let (words_blocks, at_blocks, entries_blocks, records) = cache.slices(kept);
+                let wl = kept.word_len as usize;
+                replace_copy_u32_blocks_inline(&mut built.words, words_blocks, wl);
+                replace_copy_u16_blocks_inline(&mut built.at, at_blocks, wl);
+                replace_copy_u32_blocks_inline(&mut built.entries, entries_blocks, records.len());
                 built.records.clear();
                 if built.records.capacity() < records.len() {
                     built.records.reserve(records.len());
                 }
-                // SAFETY: `RawRecord([u64; 4])` is `#[repr(C, align(32))]` with size 32 ==
-                // `size_of::<[u64; 4]>()`, no padding, and no `Drop`. `reserve()` guarantees
-                // capacity for `records.len()` elements and `records` does not alias `built.records`.
+                let all_aligned32 = ((words_blocks.as_ptr() as usize
+                    | at_blocks.as_ptr() as usize
+                    | entries_blocks.as_ptr() as usize
+                    | records.as_ptr() as usize
+                    | built.records.as_ptr() as usize)
+                    & 31)
+                    == 0;
+                debug_assert!(all_aligned32);
+                table_reuse::record_copy_alignment(all_aligned32);
+                // SAFETY: `RawRecord([u64; 4])` is `#[repr(C, align(32))]` with size 32,
+                // no padding, and no `Drop`. `reserve()` guarantees capacity for
+                // `records.len()` elements, and `records` does not alias `built.records`.
                 unsafe {
                     copy_raw_records_inline(
                         records.as_ptr(),
@@ -19302,7 +19486,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let mut prefetched_idx: usize = usize::MAX;
         #[cfg(not(feature = "diagnostics"))]
-        let mut prefetched_rec: [u64; 4] = [0; 4];
+        let mut prefetched_rec: RawRecord = RawRecord([0; 4]);
         #[cfg(not(feature = "diagnostics"))]
         let mut prefetched_tls: Option<(crate::descriptor::stage::Quick, *const crate::descriptor::stage::Kept)> = None;
         for i in 0..n_entries {
@@ -19323,7 +19507,7 @@ impl State {
             let (record, pre_tls): ([u64; 4], Option<(crate::descriptor::stage::Quick, *const crate::descriptor::stage::Kept)>) =
                 if prefetched_idx == i {
                     prefetched_idx = usize::MAX;
-                    (prefetched_rec, prefetched_tls)
+                    (prefetched_rec.0, prefetched_tls)
                 } else {
                     let rec = if !in_range {
                         NO_RECORD
@@ -19553,7 +19737,7 @@ impl State {
                                         None
                                     };
                                     prefetched_idx = i + 1;
-                                    prefetched_rec = next_rec;
+                                    prefetched_rec = RawRecord(next_rec);
                                     prefetched_tls = next_tls;
                                 }
                             }
@@ -31348,18 +31532,62 @@ mod retained_capacity_tests {
             assert_eq!(&dst[..n], &src16[..n], "u16 n={n}");
             assert_eq!(&dst[n..], &[S16; 4], "u16 guard n={n}");
         }
-        let recs: Vec<[u64; 4]> = (0..40u64)
-            .map(|i| [i, i ^ 0xAAAA, i.wrapping_mul(31), !i])
+        let recs: Vec<RawRecord> = (0..40u64)
+            .map(|i| RawRecord([i, i ^ 0xAAAA, i.wrapping_mul(31), !i]))
             .collect();
+        assert_eq!((recs.as_ptr() as usize) % 32, 0);
         let sentinel_rec = RawRecord([0xDEAD_BEEF; 4]);
         for n in 0..=40 {
             let mut dst: Vec<RawRecord> = (0..n + 2).map(|_| RawRecord([0xDEAD_BEEF; 4])).collect();
+            assert_eq!((dst.as_ptr() as usize) % 32, 0);
             unsafe { copy_raw_records_inline(recs.as_ptr(), dst.as_mut_ptr(), n) };
             for i in 0..n {
-                assert_eq!(dst[i].0, recs[i], "rec n={n} i={i}");
+                assert_eq!(dst[i].0, recs[i].0, "rec n={n} i={i}");
             }
             assert_eq!(dst[n].0, sentinel_rec.0, "rec guard0 n={n}");
             assert_eq!(dst[n + 1].0, sentinel_rec.0, "rec guard1 n={n}");
+        }
+        let word_blocks: Vec<table_reuse::WordsBlock> = (0..20usize)
+            .map(|b| {
+                let base = (b * 8) as u32;
+                table_reuse::WordsBlock(std::array::from_fn(|j| {
+                    (base + j as u32).wrapping_mul(0x9E37_79B9) ^ 0x1357_2468
+                }))
+            })
+            .collect();
+        let word_flat: Vec<u32> = word_blocks.iter().flat_map(|b| b.0).collect();
+        let at_blocks: Vec<table_reuse::AtBlock> = (0..10usize)
+            .map(|b| {
+                let base = (b * 16) as u16;
+                table_reuse::AtBlock(std::array::from_fn(|j| {
+                    (base + j as u16).wrapping_mul(0x9E37) ^ 0x5A3C
+                }))
+            })
+            .collect();
+        let at_flat: Vec<u16> = at_blocks.iter().flat_map(|b| b.0).collect();
+        assert_eq!((word_blocks.as_ptr() as usize) % 32, 0);
+        assert_eq!((at_blocks.as_ptr() as usize) % 32, 0);
+        for n in 0..=160 {
+            let mut dst32 = vec![0xCAFE_BABEu32; n + 4];
+            let mut ref32 = vec![0xCAFE_BABEu32; n + 4];
+            unsafe {
+                copy_u32_aligned32_src_inline(word_blocks.as_ptr().cast(), dst32.as_mut_ptr(), n);
+                copy_u32_seq_inline(word_flat.as_ptr(), ref32.as_mut_ptr(), n);
+            }
+            assert_eq!(dst32, ref32, "u32 aligned32 n={n}");
+            let mut dst16 = vec![S16; n + 4];
+            let mut ref16 = vec![S16; n + 4];
+            unsafe {
+                copy_u16_aligned32_src_inline(at_blocks.as_ptr().cast(), dst16.as_mut_ptr(), n);
+                copy_u16_seq_inline(at_flat.as_ptr(), ref16.as_mut_ptr(), n);
+            }
+            assert_eq!(dst16, ref16, "u16 aligned32 n={n}");
+            let mut v32 = vec![99u32; 3];
+            replace_copy_u32_blocks_inline(&mut v32, &word_blocks[..n.div_ceil(8)], n);
+            assert_eq!(v32, word_flat[..n], "replace_copy_u32_blocks n={n}");
+            let mut v16 = vec![77u16; 3];
+            replace_copy_u16_blocks_inline(&mut v16, &at_blocks[..n.div_ceil(16)], n);
+            assert_eq!(v16, at_flat[..n], "replace_copy_u16_blocks n={n}");
         }
         let heap = crate::descriptor::test_view_heap();
         let (h_start, h_shift, h_span) = heap.bounds().expect("view heap bounds");
