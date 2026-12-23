@@ -10,6 +10,7 @@
 //! Ported from `05-larp-dilih` `fc49d61` (credit `cRxw21`, GPL-3.0-or-later).
 
 use std::ffi::OsStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree, STILL_ACTIVE};
@@ -31,6 +32,25 @@ const PASSES_S: [u64; 15] = [0, 2, 5, 10, 20, 30, 45, 60, 90, 120, 180, 240, 300
 
 /// Snapshot discovery cadence once [`PASSES_S`] finishes.
 const TAIL_SCAN_INTERVAL_S: u64 = 60;
+
+/// Stage 0 counter: periodic sweeps deferred because a pipeline wait/boost was active.
+static DEFERRED_FOR_WAIT: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn should_defer_clamp(fix_enabled: bool, wait_active: bool) -> bool {
+    fix_enabled && wait_active
+}
+
+/// Returns `Some(new_count)` when `bgidle` must skip clamping & scanning so it
+/// never re-lowers `D3D Background Thread`s while a foreground thread waits.
+#[inline]
+fn maybe_defer_for_wait(fix_enabled: bool, wait_active: bool, counter: &AtomicU64) -> Option<u64> {
+    if should_defer_clamp(fix_enabled, wait_active) {
+        Some(counter.fetch_add(1, Ordering::Relaxed) + 1)
+    } else {
+        None
+    }
+}
 
 /// Minimum seconds between steady-state re-lower summary logs.
 const RELOWER_LOG_INTERVAL_S: u64 = 30;
@@ -283,9 +303,13 @@ fn run(wanted: Wanted) {
     let mut next_poll = Duration::ZERO;
     let mut pending_relowered = 0usize;
     let mut last_relower_log: Option<Instant> = None;
+    let mut deferred_active = false;
+    let mut last_defer_log: Option<Instant> = None;
 
     loop {
-        let wake = if tracked.is_empty() {
+        let wake = if deferred_active {
+            next_poll
+        } else if tracked.is_empty() {
             next_scan
         } else {
             next_scan.min(next_poll)
@@ -300,6 +324,30 @@ fn run(wanted: Wanted) {
         let elapsed = now.saturating_duration_since(began);
         let elapsed_s = elapsed.as_secs();
         let do_scan = elapsed >= next_scan;
+
+        if let Some(deferred) = maybe_defer_for_wait(
+            crate::pipeline::make::pipe_hitch_fix_enabled(),
+            crate::pipeline::make::is_wait_active(),
+            &DEFERRED_FOR_WAIT,
+        ) {
+            deferred_active = true;
+            next_poll = elapsed + Duration::from_secs(poll_interval_s(elapsed_s));
+            if deferred == 1
+                || deferred.is_power_of_two()
+                || last_defer_log
+                    .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(RELOWER_LOG_INTERVAL_S))
+            {
+                last_defer_log = Some(now);
+                tracing::info!(
+                    after_s = elapsed_s,
+                    found = tracked.len(),
+                    bgidle_deferred_for_wait = deferred,
+                    "LARP_D3D_BG_IDLE: deferred clamp while pipeline wait/boost active (bgidle_deferred_for_wait)"
+                );
+            }
+            continue;
+        }
+        deferred_active = false;
 
         tracked.retain(|t| is_thread_alive(t.handle.0));
 
@@ -334,6 +382,7 @@ fn run(wanted: Wanted) {
                 eco_qos = pass.eco_qos,
                 pinned = pass.pinned,
                 affinity_mask = %affinity_label,
+                bgidle_deferred_for_wait = DEFERRED_FOR_WAIT.load(Ordering::Relaxed),
                 unnamed_compiler_threads_left = pass.compiler_left,
                 threads = %summary_of(&tracked),
                 "LARP_D3D_BG_IDLE: the driver's background compile threads at idle priority"
@@ -349,6 +398,7 @@ fn run(wanted: Wanted) {
                 relowered,
                 already_idle = pass.already,
                 affinity_mask = %affinity_label,
+                bgidle_deferred_for_wait = DEFERRED_FOR_WAIT.load(Ordering::Relaxed),
                 threads = %summary_of(&tracked),
                 "LARP_D3D_BG_IDLE: re-lowered background compile threads back to idle priority"
             );
@@ -669,5 +719,17 @@ mod tests {
         let mut pass = Pass::default();
         scan(Wanted::NamedAndCompiler, &mut tracked, None, &mut pass);
         assert!(tracked.iter().all(|t| !t.name.starts_with("larp")));
+    }
+
+    #[test]
+    fn defer_clamp_only_when_fix_enabled_and_wait_active() {
+        let counter = AtomicU64::new(0);
+        assert_eq!(maybe_defer_for_wait(true, false, &counter), None);
+        assert_eq!(maybe_defer_for_wait(false, true, &counter), None);
+        assert_eq!(maybe_defer_for_wait(false, false, &counter), None);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        assert_eq!(maybe_defer_for_wait(true, true, &counter), Some(1));
+        assert_eq!(maybe_defer_for_wait(true, true, &counter), Some(2));
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
     }
 }
