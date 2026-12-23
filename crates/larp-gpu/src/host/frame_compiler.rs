@@ -124,6 +124,16 @@ pub(crate) static STATS_POD_REJ: [AtomicU64; 10] = [
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
 ];
+/// 4-bucket breakdown of `STATS_POD_REJ[9]` (`rej_err`):
+/// `[0] = err_compile`, `[1] = err_replay_d3d`, `[2] = err_no_shrink`, `[3] = err_empty`.
+pub(crate) static STATS_POD_ERR: [AtomicU64; 4] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+/// 3-bucket breakdown of `STATS_POD_REJ[7]` (`rej_slot`):
+/// `[0] = slot_none_barrier`, `[1] = slot_none_other`, `[2] = slot_mismatch`.
+pub(crate) static STATS_POD_SLOT: [AtomicU64; 3] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
 
 /// Categorized Stage 0 fallback reason recorded once per list on first fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -723,21 +733,6 @@ impl super::HostList {
     #[inline(always)]
     pub(crate) fn has_recorded_pod_stream(&self) -> bool {
         has_list_pod_stream(self.id())
-    }
-
-    /// True when this `HostList` has a clean, non-fallback recorded `PodStream`
-    /// and zero deferred/hidden native commands recorded outside the stream.
-    #[inline(always)]
-    pub(crate) fn pod_submit_safe(&self) -> bool {
-        !self.has_away.load(Ordering::Relaxed)
-            && !self.has_at_close.load(Ordering::Relaxed)
-            && !self.has_budget.load(Ordering::Relaxed)
-            && !self.has_unrecorded_barriers()
-            && !crate::barriers::graph::loom_has_pending_or_owed_or_rt(&self.loom)
-            && !self.has_rt_boundary.load(Ordering::Relaxed)
-            && !self.has_rt_wait.load(Ordering::Relaxed)
-            && !self.has_queue_job.load(Ordering::Relaxed)
-            && self.has_recorded_pod_stream()
     }
 }
 
@@ -1548,6 +1543,9 @@ pub(crate) fn maybe_log_stats() {
             pool_created = pool.created,
             pool_reused = pool.reused,
             pool_reclaimed = pool.reclaimed,
+            pool_recycled_unsub = pool.recycled_unsubmitted,
+            pool_dropped = pool.dropped_over_cap,
+            pool_idle = pool.idle_total,
             pool_in_flight = pool.in_flight,
             pod_recorded_lists = s.pod_recorded_lists,
             pod_fallback_lists = s.pod_fallback_lists,
@@ -1569,8 +1567,15 @@ pub(crate) fn maybe_log_stats() {
             rej_rt_job = STATS_POD_REJ[5].load(Ordering::Relaxed),
             rej_no_stream = STATS_POD_REJ[6].load(Ordering::Relaxed),
             rej_slot = STATS_POD_REJ[7].load(Ordering::Relaxed),
+            slot_none_bar = STATS_POD_SLOT[0].load(Ordering::Relaxed),
+            slot_none_other = STATS_POD_SLOT[1].load(Ordering::Relaxed),
+            slot_mismatch = STATS_POD_SLOT[2].load(Ordering::Relaxed),
             rej_no_run = STATS_POD_REJ[8].load(Ordering::Relaxed),
             rej_err = STATS_POD_REJ[9].load(Ordering::Relaxed),
+            err_compile = STATS_POD_ERR[0].load(Ordering::Relaxed),
+            err_replay_d3d = STATS_POD_ERR[1].load(Ordering::Relaxed),
+            err_no_shrink = STATS_POD_ERR[2].load(Ordering::Relaxed),
+            err_empty = STATS_POD_ERR[3].load(Ordering::Relaxed),
             "frame_compiler: logical_lists/f physical_lists/f coalesced/f execute_calls/f state_elided/f pod_opcodes/f"
         );
     }

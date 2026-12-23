@@ -161,6 +161,7 @@ pub(crate) struct PoolStats {
     pub(crate) created: u64,
     pub(crate) reused: u64,
     pub(crate) reclaimed: u64,
+    pub(crate) recycled_unsubmitted: u64,
     pub(crate) dropped_over_cap: u64,
     pub(crate) in_flight: usize,
     pub(crate) idle_total: usize,
@@ -181,6 +182,7 @@ pub(crate) struct FenceRetirementQueue<T> {
     created: u64,
     reused: u64,
     reclaimed: u64,
+    recycled_unsubmitted: u64,
     dropped_over_cap: u64,
 }
 
@@ -193,6 +195,7 @@ impl<T> FenceRetirementQueue<T> {
             created: 0,
             reused: 0,
             reclaimed: 0,
+            recycled_unsubmitted: 0,
             dropped_over_cap: 0,
         }
     }
@@ -215,6 +218,21 @@ impl<T> FenceRetirementQueue<T> {
     #[inline]
     pub(crate) fn retire(&mut self, submission: u64, kind: usize, item: T) {
         self.retired.push_back((submission, kind.min(1), item));
+    }
+
+    /// Returns a closed, never-submitted entry straight into the idle pool
+    /// (preventing failed replay runs from leaking allocator/list pairs!).
+    #[inline]
+    pub(crate) fn return_idle(&mut self, kind: usize, mut item: T, mut on_recycle: impl FnMut(&mut T)) {
+        let q = kind.min(1);
+        on_recycle(&mut item);
+        if self.idle[q].len() < self.max_idle_per_kind {
+            self.idle[q].push(item);
+        } else {
+            self.dropped_over_cap += 1;
+        }
+        self.reclaimed += 1;
+        self.recycled_unsubmitted += 1;
     }
 
     /// Reclaims every entry with `submission <= finished`, tolerating out-of-order
@@ -246,6 +264,7 @@ impl<T> FenceRetirementQueue<T> {
             created: self.created,
             reused: self.reused,
             reclaimed: self.reclaimed,
+            recycled_unsubmitted: self.recycled_unsubmitted,
             dropped_over_cap: self.dropped_over_cap,
             in_flight: self.retired.len(),
             idle_total: self.idle[0].len() + self.idle[1].len(),
@@ -344,6 +363,28 @@ pub(crate) fn retire_batch(submission: u64, batch: PhysicalCmdBatch) {
         .retire(submission, bucket, batch);
 }
 
+/// Immediately returns a **closed, never-submitted** physical batch to the idle
+/// pool (called when replay aborts before submitting `ID3D12CommandList`s).
+#[inline]
+fn return_closed_idle_batch(batch: PhysicalCmdBatch) {
+    let bucket = pool_bucket(batch.alloc_kind);
+    PHYSICAL_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .return_idle(bucket, batch, |b| {
+            b.pinned_resources = None;
+        });
+}
+
+/// Closes an open, never-submitted physical batch and returns it to the idle
+/// pool if `Close()` succeeds. Never resets the allocator if `Close()` fails.
+#[inline]
+fn recycle_unsubmitted_batch(mut batch: PhysicalCmdBatch) {
+    if batch.close_into().is_ok() {
+        return_closed_idle_batch(batch);
+    }
+}
+
 /// Reclaims all retired physical command-list batches completed by `finished`
 /// (`Host::bury(finished)`).
 pub(crate) fn on_fence_land(finished: u64) -> usize {
@@ -399,6 +440,73 @@ impl PodSplitPlan {
     }
 }
 
+/// Exact stage tag classifying `rej_err` D3D12/compile failures (`V7-E1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplayErrStage {
+    MaterializeHeaps,
+    AcquireBatch,
+    SetRtsOob,
+    SetDsvOob,
+    SetDepthBiasCast,
+    CopyInvalid,
+    CloseD3d,
+}
+
+impl ReplayErrStage {
+    #[inline]
+    pub(crate) const fn is_compile(self) -> bool {
+        matches!(self, Self::MaterializeHeaps | Self::AcquireBatch)
+    }
+
+    #[inline]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::MaterializeHeaps => "materialize_heaps",
+            Self::AcquireBatch => "acquire_batch",
+            Self::SetRtsOob => "set_rts_oob",
+            Self::SetDsvOob => "set_dsv_oob",
+            Self::SetDepthBiasCast => "set_depth_bias_cast",
+            Self::CopyInvalid => "copy_invalid",
+            Self::CloseD3d => "close_d3d",
+        }
+    }
+}
+
+pub(crate) struct PodReplayError {
+    pub(crate) stage: ReplayErrStage,
+    pub(crate) err: windows::core::Error,
+    pub(crate) last_op: &'static str,
+    pub(crate) ops: u32,
+}
+
+impl PodReplayError {
+    #[inline]
+    pub(crate) const fn is_compile(&self) -> bool {
+        self.stage.is_compile()
+    }
+}
+
+static REPLAY_ERR_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cold]
+#[inline(never)]
+fn log_replay_err_limited(e: &PodReplayError, span_len: usize, alloc_kind: usize) {
+    let n = REPLAY_ERR_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 8 {
+        tracing::warn!(
+            target: "larp_gpu::frame_compiler",
+            stage = e.stage.as_str(),
+            hr = format_args!("{:#010x}", e.err.code().0 as u32),
+            msg = %e.err.message(),
+            last_op = e.last_op,
+            ops = e.ops,
+            span_len,
+            alloc_kind,
+            "pod_replay: replay failed; recycling unsubmitted batch and falling back to native lists"
+        );
+    }
+}
+
 /// Real D3D12 [`ReplaySink`] targeting pooled `ID3D12GraphicsCommandList7` batches.
 ///
 /// Uses `Arc<PodReplayResources>` so COM objects stay alive until the GPU passes
@@ -413,7 +521,15 @@ pub(crate) struct D3d12ReplaySink {
     pending_retire: Vec<PhysicalCmdBatch>,
     split_plan: Option<PodSplitPlan>,
     last_was_compute: bool,
-    failed: Option<windows::core::Error>,
+    last_op_tag: &'static str,
+    recorded_ops: u32,
+    failed: Option<(ReplayErrStage, windows::core::Error)>,
+}
+
+impl Drop for D3d12ReplaySink {
+    fn drop(&mut self) {
+        self.recycle_all_unsubmitted();
+    }
 }
 
 impl D3d12ReplaySink {
@@ -433,6 +549,8 @@ impl D3d12ReplaySink {
             pending_retire: Vec::new(),
             split_plan: None,
             last_was_compute: alloc_kind == crate::allocators::COMPUTE,
+            last_op_tag: "none",
+            recorded_ops: 0,
             failed: None,
         }
     }
@@ -444,19 +562,63 @@ impl D3d12ReplaySink {
         self
     }
 
-    pub(crate) fn finish(mut self) -> windows::core::Result<Vec<ID3D12CommandList>> {
-        if let Some(err) = self.failed.take() {
-            return Err(err);
+    #[inline]
+    fn fail(&mut self, stage: ReplayErrStage, err: windows::core::Error) {
+        if self.failed.is_none() {
+            self.failed = Some((stage, err));
+        }
+    }
+
+    #[inline]
+    fn note_op(&mut self, tag: &'static str) {
+        self.last_op_tag = tag;
+        self.recorded_ops = self.recorded_ops.saturating_add(1);
+    }
+
+    /// Returns any closed unsubmitted batches (and any open batch that closes cleanly)
+    /// straight back to `PHYSICAL_POOL` idle storage so error aborts never leak pairs.
+    fn recycle_all_unsubmitted(&mut self) {
+        if let Some(open) = self.active.take() {
+            recycle_unsubmitted_batch(open);
+        }
+        for batch in self.pending_retire.drain(..) {
+            return_closed_idle_batch(batch);
+        }
+        self.out_lists.clear();
+    }
+
+    pub(crate) fn finish(mut self) -> Result<Vec<ID3D12CommandList>, PodReplayError> {
+        if let Some((stage, err)) = self.failed.take() {
+            let last_op = self.last_op_tag;
+            let ops = self.recorded_ops;
+            self.recycle_all_unsubmitted();
+            return Err(PodReplayError { stage, err, last_op, ops });
         }
         if let Some(mut open) = self.active.take() {
-            let cmd = open.close_into()?;
-            self.out_lists.push(cmd);
-            self.pending_retire.push(open);
+            match open.close_into() {
+                Ok(cmd) => {
+                    self.out_lists.push(cmd);
+                    self.pending_retire.push(open);
+                }
+                Err(err) => {
+                    let last_op = self.last_op_tag;
+                    let ops = self.recorded_ops;
+                    // `open` failed `Close()`; drop poisoned pair without resetting its allocator.
+                    drop(open);
+                    self.recycle_all_unsubmitted();
+                    return Err(PodReplayError {
+                        stage: ReplayErrStage::CloseD3d,
+                        err,
+                        last_op,
+                        ops,
+                    });
+                }
+            }
         }
         for batch in self.pending_retire.drain(..) {
             retire_batch(self.submission, batch);
         }
-        Ok(self.out_lists)
+        Ok(std::mem::take(&mut self.out_lists))
     }
 
     #[inline]
@@ -473,6 +635,8 @@ impl ReplaySink for D3d12ReplaySink {
         if self.failed.is_some() {
             return;
         }
+        self.last_op_tag = "begin_batch";
+        self.recorded_ops = 0;
         // Always match the submitting queue's command-list type (`self.alloc_kind`):
         // a `DIRECT` queue submission can contain compute-only guest lists (`queue_id == COMPUTE`),
         // and submitting a `D3D12_COMMAND_LIST_TYPE_COMPUTE` list onto `DIRECT` crashes `nvwgf2umx.dll`.
@@ -483,11 +647,15 @@ impl ReplaySink for D3d12ReplaySink {
                 self.last_was_compute = kind == crate::allocators::COMPUTE;
                 self.active = Some(cmd);
             }
-            Err(e) => self.failed = Some(e),
+            Err(e) => self.fail(ReplayErrStage::AcquireBatch, e),
         }
     }
 
     fn set_pso(&mut self, pso_key: u64) {
+        if self.failed.is_some() {
+            return;
+        }
+        self.note_op("set_pso");
         let Some(list7) = self.list7() else { return };
         if let Some(pso) = self.resources.psos.get(pso_key as usize) {
             // SAFETY: open list; strong COM ref pinned inside `self.resources`.
@@ -496,6 +664,10 @@ impl ReplaySink for D3d12ReplaySink {
     }
 
     fn set_gfx_root_signature(&mut self, root_key: u64) {
+        if self.failed.is_some() {
+            return;
+        }
+        self.note_op("set_gfx_root_sig");
         let Some(rs) = self.resources.root_sigs.get(root_key as usize).cloned() else {
             return;
         };
@@ -510,6 +682,10 @@ impl ReplaySink for D3d12ReplaySink {
     }
 
     fn set_cmp_root_signature(&mut self, root_key: u64) {
+        if self.failed.is_some() {
+            return;
+        }
+        self.note_op("set_cmp_root_sig");
         let Some(rs) = self.resources.root_sigs.get(root_key as usize).cloned() else {
             return;
         };
@@ -524,6 +700,10 @@ impl ReplaySink for D3d12ReplaySink {
     }
 
     fn set_descriptor_heaps(&mut self, view_heap: u64, sampler_heap: u64) {
+        if self.failed.is_some() {
+            return;
+        }
+        self.note_op("set_descriptor_heaps");
         let Some(list7) = self.list7() else { return };
         let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
         let mut count = 0usize;
@@ -549,11 +729,18 @@ impl ReplaySink for D3d12ReplaySink {
     }
 
     fn set_render_targets(&mut self, rts: &[u64], dsv: u64) {
+        if self.failed.is_some() {
+            return;
+        }
+        self.note_op("set_render_targets");
         let Some(list7) = self.list7() else { return };
         let mut rtv_handles: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(rts.len());
         for &idx in rts {
             let Some(&ptr) = self.resources.rtv_handle_ptrs.get(idx as usize) else {
-                self.failed = Some(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+                self.fail(
+                    ReplayErrStage::SetRtsOob,
+                    windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                );
                 return;
             };
             rtv_handles.push(D3D12_CPU_DESCRIPTOR_HANDLE { ptr });
@@ -562,7 +749,10 @@ impl ReplaySink for D3d12ReplaySink {
             None
         } else {
             let Some(&ptr) = self.resources.dsv_handle_ptrs.get((dsv - 1) as usize) else {
-                self.failed = Some(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+                self.fail(
+                    ReplayErrStage::SetDsvOob,
+                    windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                );
                 return;
             };
             Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr })
@@ -655,13 +845,17 @@ impl ReplaySink for D3d12ReplaySink {
     }
 
     fn set_depth_bias(&mut self, bias: [f32; 3]) {
+        if self.failed.is_some() {
+            return;
+        }
+        self.note_op("set_depth_bias");
         let Some(list7) = self.list7() else { return };
         match list7.cast::<ID3D12GraphicsCommandList9>() {
             Ok(list9) => {
                 // SAFETY: open list supporting dynamic depth bias (`ID3D12GraphicsCommandList9`).
                 unsafe { list9.RSSetDepthBias(bias[0], bias[1], bias[2]) };
             }
-            Err(e) => self.failed = Some(e),
+            Err(e) => self.fail(ReplayErrStage::SetDepthBiasCast, e),
         }
     }
 
@@ -678,6 +872,10 @@ impl ReplaySink for D3d12ReplaySink {
     }
 
     fn bind_table(&mut self, op: BindTableOp) {
+        if self.failed.is_some() {
+            return;
+        }
+        self.note_op("bind_table");
         let Some(list7) = self.list7() else { return };
         let param = op.root_param as u32;
         let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: op.gpu_handle };
@@ -699,6 +897,10 @@ impl ReplaySink for D3d12ReplaySink {
     }
 
     fn set_root_const(&mut self, root_param: u16, dest_offset: u16, words: &[u32]) {
+        if self.failed.is_some() {
+            return;
+        }
+        self.note_op("set_root_const");
         self.emit_root_const(root_param, dest_offset, self.last_was_compute, words);
     }
 
@@ -709,10 +911,18 @@ impl ReplaySink for D3d12ReplaySink {
         stage_mask: u32,
         words: &[u32],
     ) {
+        if self.failed.is_some() {
+            return;
+        }
+        self.note_op("set_root_const_staged");
         self.emit_root_const(root_param, dest_offset, stage_mask == ROOT_STAGE_CMP, words);
     }
 
     fn draw(&mut self, op: DrawOp, _flags: u8) {
+        if self.failed.is_some() {
+            return;
+        }
+        self.note_op("draw");
         let Some(list7) = self.list7() else { return };
         if op.vertex_or_index_count == 0 || op.instance_count == 0 {
             return;
@@ -739,6 +949,14 @@ impl ReplaySink for D3d12ReplaySink {
     }
 
     fn dispatch(&mut self, op: DispatchOp, _flags: u8) {
+        if self.failed.is_some() {
+            return;
+        }
+        self.note_op(if (op.flags & DISPATCH_FLAG_MESH) != 0 {
+            "dispatch_mesh"
+        } else {
+            "dispatch"
+        });
         let Some(list7) = self.list7() else { return };
         if op.groups_x == 0 || op.groups_y == 0 || op.groups_z == 0 {
             return;
@@ -757,6 +975,20 @@ impl ReplaySink for D3d12ReplaySink {
     }
 
     fn copy_with_payload(&mut self, op: CopyOp, _flags: u8, payload: &[u8]) {
+        if self.failed.is_some() {
+            return;
+        }
+        let op_tag = match op.kind {
+            COPY_KIND_BUFFER_REGION => "copy_buffer_region",
+            COPY_KIND_RESOURCE => "copy_resource",
+            COPY_KIND_TEXTURE_REGION => "copy_texture_region",
+            COPY_KIND_CLEAR_RTV => "clear_rtv",
+            COPY_KIND_CLEAR_DSV => "clear_dsv",
+            COPY_KIND_EXECUTE_INDIRECT => "execute_indirect",
+            COPY_KIND_DISCARD_RESOURCE => "discard_resource",
+            _ => "copy_other",
+        };
+        self.note_op(op_tag);
         let Some(list7) = self.list7() else { return };
         if op.len_bytes == 0 {
             return;
@@ -767,7 +999,10 @@ impl ReplaySink for D3d12ReplaySink {
                     self.resources.resources.get(op.dst_addr as usize),
                     self.resources.resources.get(op.src_addr as usize),
                 ) else {
-                    self.failed = Some(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
                     return;
                 };
                 let (dst_offset, src_offset) = decode_copy_offsets(payload);
@@ -779,7 +1014,10 @@ impl ReplaySink for D3d12ReplaySink {
                     self.resources.resources.get(op.dst_addr as usize),
                     self.resources.resources.get(op.src_addr as usize),
                 ) else {
-                    self.failed = Some(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
                     return;
                 };
                 // SAFETY: open list; resources pinned in `self.resources`.
@@ -790,11 +1028,17 @@ impl ReplaySink for D3d12ReplaySink {
                     self.resources.resources.get(op.dst_addr as usize),
                     self.resources.resources.get(op.src_addr as usize),
                 ) else {
-                    self.failed = Some(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
                     return;
                 };
                 if payload.len() < std::mem::size_of::<CopyTextureRegionPod>() {
-                    self.failed = Some(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
                     return;
                 }
                 let mut pod = CopyTextureRegionPod::default();
@@ -823,13 +1067,19 @@ impl ReplaySink for D3d12ReplaySink {
             }
             COPY_KIND_CLEAR_RTV => {
                 let Some(&ptr) = self.resources.rtv_handle_ptrs.get(op.dst_addr as usize) else {
-                    self.failed = Some(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
                     return;
                 };
                 let rect_count = op.src_addr as usize;
                 let need_bytes = (4 + rect_count.saturating_mul(4)).saturating_mul(4);
                 if payload.len() < need_bytes {
-                    self.failed = Some(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
                     return;
                 }
                 let color = [
@@ -855,13 +1105,19 @@ impl ReplaySink for D3d12ReplaySink {
             }
             COPY_KIND_CLEAR_DSV => {
                 let Some(&ptr) = self.resources.dsv_handle_ptrs.get(op.dst_addr as usize) else {
-                    self.failed = Some(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
                     return;
                 };
                 let rect_count = op.src_addr as usize;
                 let need_bytes = (4 + rect_count.saturating_mul(4)).saturating_mul(4);
                 if payload.len() < need_bytes {
-                    self.failed = Some(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
                     return;
                 }
                 let clear_flags = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
@@ -892,7 +1148,10 @@ impl ReplaySink for D3d12ReplaySink {
             }
             COPY_KIND_EXECUTE_INDIRECT => {
                 if payload.len() < std::mem::size_of::<ExecuteIndirectPod>() {
-                    self.failed = Some(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
                     return;
                 }
                 let mut ei = ExecuteIndirectPod::default();
@@ -907,14 +1166,20 @@ impl ReplaySink for D3d12ReplaySink {
                     self.resources.cmd_sigs.get(ei.sig_idx as usize),
                     self.resources.resources.get(op.dst_addr as usize),
                 ) else {
-                    self.failed = Some(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
                     return;
                 };
                 let cnt_buf = if op.src_addr == POD_HANDLE_NONE {
                     None
                 } else {
                     let Some(buf) = self.resources.resources.get(op.src_addr as usize) else {
-                        self.failed = Some(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+                        self.fail(
+                            ReplayErrStage::CopyInvalid,
+                            windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                        );
                         return;
                     };
                     Some(buf)
@@ -933,7 +1198,10 @@ impl ReplaySink for D3d12ReplaySink {
             }
             COPY_KIND_DISCARD_RESOURCE => {
                 let Some(res) = self.resources.resources.get(op.dst_addr as usize) else {
-                    self.failed = Some(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
                     return;
                 };
                 let region = if payload.len() >= 16 {
@@ -969,6 +1237,15 @@ impl ReplaySink for D3d12ReplaySink {
         sync_scope: u32,
         raw_bytes: &[u8],
     ) {
+        if self.failed.is_some() {
+            return;
+        }
+        self.note_op(match sync_scope {
+            BARRIER_SCOPE_GLOBAL => "barrier_global",
+            BARRIER_SCOPE_BUFFER => "barrier_buffer",
+            BARRIER_SCOPE_TEXTURE => "barrier_texture",
+            _ => "barrier_other",
+        });
         let Some(list7) = self.list7() else { return };
         if count == 0 || raw_bytes.is_empty() {
             return;
@@ -1079,7 +1356,9 @@ impl ReplaySink for D3d12ReplaySink {
 
     fn end_batch(&mut self, batch: &CompiledBatch) {
         if self.failed.is_some() {
-            self.active = None;
+            if let Some(open) = self.active.take() {
+                recycle_unsubmitted_batch(open);
+            }
             return;
         }
         if let Some(plan) = self.split_plan.as_ref()
@@ -1095,7 +1374,11 @@ impl ReplaySink for D3d12ReplaySink {
                     self.out_lists.push(cmd);
                     self.pending_retire.push(open);
                 }
-                Err(e) => self.failed = Some(e),
+                Err(e) => {
+                    // `open` failed `Close()`; drop poisoned pair without resetting its allocator.
+                    drop(open);
+                    self.fail(ReplayErrStage::CloseD3d, e);
+                }
             }
         }
     }
@@ -1546,6 +1829,55 @@ pub(crate) fn plan_pod_batch_split_hoists(
     plan
 }
 
+const COMPUTE_SAFE_SYNC_MASK: u32 = (D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32)
+    | (D3D12_BARRIER_SYNC_RAYTRACING.0 as u32)
+    | (D3D12_BARRIER_SYNC_COPY.0 as u32)
+    | (D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32)
+    | (D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32)
+    | (D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32)
+    | (D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32)
+    | (D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0 as u32)
+    | (D3D12_BARRIER_SYNC_SPLIT.0 as u32);
+
+const GFX_ONLY_ACCESS_MASK: u32 = (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32)
+    | (D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32)
+    | (D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32)
+    | (D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32)
+    | (D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32)
+    | (D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0 as u32)
+    | (D3D12_BARRIER_ACCESS_RESOLVE_DEST.0 as u32)
+    | (D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32)
+    | (D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32);
+
+#[inline]
+const fn is_compute_queue_sync_safe(sync: u32) -> bool {
+    sync == 0
+        || sync == (D3D12_BARRIER_SYNC_ALL.0 as u32)
+        || (sync & !COMPUTE_SAFE_SYNC_MASK) == 0
+}
+
+#[inline]
+const fn is_compute_queue_access_safe(access: u32) -> bool {
+    (access & GFX_ONLY_ACCESS_MASK) == 0
+}
+
+#[inline]
+const fn is_compute_queue_layout_safe(layout: u32) -> bool {
+    layout == (D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32)
+        || layout == (D3D12_BARRIER_LAYOUT_COMMON.0 as u32)
+        || layout == (D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32)
+        || layout == (D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32)
+        || layout == (D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32)
+        || layout == (D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32)
+        || layout == (D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32)
+        || layout == (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON.0 as u32)
+        || layout == (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ.0 as u32)
+        || layout == (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32)
+        || layout == (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32)
+        || layout == (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE.0 as u32)
+        || layout == (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST.0 as u32)
+}
+
 /// Extracts [`crate::barriers::graph::PodStreamPassSpec`] summaries from POD
 /// streams so conflict-free compute `Dispatch` segments can run on a `COMPUTE`-typed
 /// `PhysicalCmdBatch` under `LARP_RG_ASYNC_OVERLAP=1` (`V7-E2`).
@@ -1605,6 +1937,13 @@ pub(crate) fn build_pod_stream_pass_specs(
                                                 elem,
                                             );
                                         }
+                                        if !is_compute_queue_sync_safe(bb.SyncBefore.0 as u32)
+                                            || !is_compute_queue_sync_safe(bb.SyncAfter.0 as u32)
+                                            || !is_compute_queue_access_safe(bb.AccessBefore.0 as u32)
+                                            || !is_compute_queue_access_safe(bb.AccessAfter.0 as u32)
+                                        {
+                                            saw_non_compute_state = true;
+                                        }
                                         let ptr = bb
                                             .pResource
                                             .as_ref()
@@ -1626,6 +1965,15 @@ pub(crate) fn build_pod_stream_pass_specs(
                                     let discard = crate::barriers::graph::tex_discards_contents(&t);
                                     if discard {
                                         spec.has_discard = true;
+                                    }
+                                    if !is_compute_queue_sync_safe(t.sync[0])
+                                        || !is_compute_queue_sync_safe(t.sync[1])
+                                        || !is_compute_queue_access_safe(t.access[0])
+                                        || !is_compute_queue_access_safe(t.access[1])
+                                        || !is_compute_queue_layout_safe(t.layout[0])
+                                        || !is_compute_queue_layout_safe(t.layout[1])
+                                    {
+                                        saw_non_compute_state = true;
                                     }
                                     spec.textures.push(PodStreamTextureAccess {
                                         raw: crate::barriers::graph::tex_resource(&t),
@@ -1655,7 +2003,18 @@ pub(crate) fn build_pod_stream_pass_specs(
                                 | frame_compiler::STATE_DEPTH_BOUNDS
                                 | frame_compiler::STATE_DEPTH_BIAS
                                 | frame_compiler::STATE_SHADING_RATE
+                                | BIND_GFX_TABLE
+                                | BIND_GFX_CBV
+                                | BIND_GFX_SRV
+                                | BIND_GFX_UAV
                         )
+                    {
+                        saw_non_compute_state = true;
+                    }
+                }
+                super::frame_arena::OpcodeKind::RootConst => {
+                    if let Some(rc) = op.as_root_const()
+                        && rc.stage_mask != ROOT_STAGE_CMP
                     {
                         saw_non_compute_state = true;
                     }
@@ -1690,16 +2049,6 @@ pub(crate) struct PodReplayResult {
 /// COM refs across lists by raw pointer identity, materializing immutable CPU
 /// RTV/DSV descriptor heaps, and pinning `Arc<PodReplayResources>` on every
 /// produced `PhysicalCmdBatch` until `on_fence_land(finished)`.
-pub(crate) fn replay_contiguous_pod_runs(
-    device: &ID3D12Device,
-    alloc_kind: usize,
-    inputs: Vec<PodRunInput>,
-    submission: u64,
-    config: FrameCompilerConfig,
-) -> windows::core::Result<PodReplayResult> {
-    replay_contiguous_pod_runs_inner(device, alloc_kind, inputs, submission, config, false)
-}
-
 pub(crate) fn replay_contiguous_pod_runs_inner(
     device: &ID3D12Device,
     alloc_kind: usize,
@@ -1707,7 +2056,7 @@ pub(crate) fn replay_contiguous_pod_runs_inner(
     submission: u64,
     config: FrameCompilerConfig,
     allow_async_split: bool,
-) -> windows::core::Result<PodReplayResult> {
+) -> Result<PodReplayResult, PodReplayError> {
     if inputs.is_empty() {
         return Ok(PodReplayResult {
             lists: Vec::new(),
@@ -1716,7 +2065,14 @@ pub(crate) fn replay_contiguous_pod_runs_inner(
         });
     }
     let (mut merged_res, remapper) = merge_pod_resources(&inputs);
-    materialize_descriptor_heaps(device, &mut merged_res)?;
+    if let Err(err) = materialize_descriptor_heaps(device, &mut merged_res) {
+        return Err(PodReplayError {
+            stage: ReplayErrStage::MaterializeHeaps,
+            err,
+            last_op: "materialize_descriptor_heaps",
+            ops: 0,
+        });
+    }
     let merged_res = Arc::new(merged_res);
     let streams: Vec<PodStream> = inputs.into_iter().map(|i| i.stream).collect();
 
@@ -1732,7 +2088,7 @@ pub(crate) fn replay_contiguous_pod_runs_inner(
         let frame = crate::frame::current();
         crate::barriers::graph::with_cross_list_span_lookup(frame, |span_of| {
             let plan = crate::barriers::graph::plan_pod_async_compute_split(&specs, span_of, 2);
-            (plan.windows.len() == 1).then(|| plan.windows[0])
+            plan.windows.iter().copied().max_by_key(|w| w.pass_count)
         })
     } else {
         None
@@ -1744,7 +2100,7 @@ pub(crate) fn replay_contiguous_pod_runs_inner(
         let mut ops_total = 0u64;
         let mut batches_total = 0u64;
         let mut replay_slice =
-            |kind: usize, slice: &[PodStream], s_offset: usize| -> windows::core::Result<Vec<ID3D12CommandList>> {
+            |kind: usize, slice: &[PodStream], s_offset: usize| -> Result<Vec<ID3D12CommandList>, PodReplayError> {
                 if slice.is_empty() {
                     return Ok(Vec::new());
                 }
@@ -1839,6 +2195,7 @@ pub(crate) fn replay_contiguous_pod_runs_inner(
 
 /// Plans contiguous runs of `>= 2` eligible `HostList` indices strictly inside
 /// hard `[ends, rt_at, jobs]` boundaries (offset relative to `pre_count`).
+#[cfg(test)]
 pub(crate) fn plan_pod_substitution_runs(
     eligible: &[bool],
     boundaries: &[usize],
@@ -2019,15 +2376,25 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
                 rej[6].fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            let slot_ok = run_to_slot[i].is_some_and(|s| {
-                lists
-                    .get(s)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|cmd| cmd.as_raw() == r.list.as_raw())
-            });
-            if !slot_ok {
-                rej[7].fetch_add(1, Ordering::Relaxed);
-            }
+            let slot_ok = match run_to_slot[i] {
+                None => {
+                    rej[7].fetch_add(1, Ordering::Relaxed);
+                    let bucket = usize::from(!r.is_barrier_only());
+                    frame_compiler::STATS_POD_SLOT[bucket].fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+                Some(s) => {
+                    let matched = lists
+                        .get(s)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|cmd| cmd.as_raw() == r.list.as_raw());
+                    if !matched {
+                        rej[7].fetch_add(1, Ordering::Relaxed);
+                        frame_compiler::STATS_POD_SLOT[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    matched
+                }
+            };
             slot_ok
         })
         .collect();
@@ -2070,6 +2437,8 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
             }
         }
         if !ok || inputs.len() < 2 {
+            frame_compiler::STATS_POD_REJ[9].fetch_add(1, Ordering::Relaxed);
+            frame_compiler::STATS_POD_ERR[0].fetch_add(1, Ordering::Relaxed);
             for input in inputs {
                 let _ = frame_compiler::seal_worker_stream_for_fence(input.stream, submission);
             }
@@ -2126,9 +2495,22 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
                 total_physical += phys_len;
                 frame_compiler::record_pod_physical_lists_submitted(phys_len as u64);
             }
-            Ok(_) | Err(_) => {
+            Ok(result) if result.lists.is_empty() => {
                 // Fail-closed: leave original native command lists intact.
                 frame_compiler::STATS_POD_REJ[9].fetch_add(1, Ordering::Relaxed);
+                frame_compiler::STATS_POD_ERR[3].fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(_) => {
+                // Fail-closed: batch did not shrink list count (`lists.len() >= span_len`).
+                frame_compiler::STATS_POD_REJ[9].fetch_add(1, Ordering::Relaxed);
+                frame_compiler::STATS_POD_ERR[2].fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+                // Fail-closed: leave original native command lists intact.
+                frame_compiler::STATS_POD_REJ[9].fetch_add(1, Ordering::Relaxed);
+                let bucket = usize::from(!e.is_compile());
+                frame_compiler::STATS_POD_ERR[bucket].fetch_add(1, Ordering::Relaxed);
+                log_replay_err_limited(&e, span_len, alloc_kind);
             }
         }
     }
@@ -2150,7 +2532,7 @@ pub(crate) fn replay_pod_streams_to_d3d12(
     let mut sink = D3d12ReplaySink::new(device.clone(), alloc_kind, submission, resources);
     let (compiled, elided, emitted) =
         frame_compiler::compile_and_replay_streams(streams, config, &mut sink);
-    let lists = sink.finish()?;
+    let lists = sink.finish().map_err(|e| e.err)?;
     let stats = compiled.stats();
     frame_compiler::record_replay_stats(elided, emitted, stats.input_ops, stats.output_batches as u64);
     Ok((lists, stats.output_batches, elided, emitted))
@@ -2437,6 +2819,119 @@ mod tests {
         assert!(blocked.blocked_count >= 1);
         let _ = OPCODE_FLAG_HAS_PAYLOAD;
         // Guard against leaking fake raw COM pointer through `std::mem::forget` not needed (copied bytes).
+    }
+
+    #[test]
+    fn fence_retirement_queue_multi_frame_reuse_stays_bounded() {
+        let mut q = FenceRetirementQueue::<u64>::new(MAX_IDLE_PER_KIND);
+        let mut next_id = 1u64;
+        // Simulate 700 frames with peak 7 in-flight and 659 failed runs returned unsubmitted.
+        for frame in 1u64..=700 {
+            if frame > 7 {
+                q.reclaim(frame - 7, |_| {});
+            }
+            let item = q.pop_idle(0).unwrap_or_else(|| {
+                q.note_created();
+                let id = next_id;
+                next_id += 1;
+                id
+            });
+            if frame <= 659 {
+                q.return_idle(0, item, |_| {});
+            } else {
+                q.retire(frame, 0, item);
+            }
+        }
+        let st = q.stats();
+        assert!(st.created <= 8, "expected bounded pool creation, got {}", st.created);
+        assert_eq!(st.recycled_unsubmitted, 659);
+        assert!(st.reused >= 692, "expected high reuse, got {}", st.reused);
+        assert_eq!(st.dropped_over_cap, 0);
+        assert_eq!(st.in_flight, 7);
+    }
+
+    #[test]
+    fn build_pod_stream_pass_specs_rejects_gfx_binds_and_barriers_from_compute() {
+        use super::super::frame_arena::PodStreamWriter;
+        let mut s_cmp = PodStream::new(1024, 0, 0, 1);
+        PodStreamWriter::new(&mut s_cmp).write_dispatch(
+            DispatchOp { pso_id: 0, groups_x: 2, groups_y: 1, groups_z: 1, pass_id: 0, flags: 0 },
+            0,
+            &[],
+        );
+        let mut s_gfx_tbl = PodStream::new(1024, 0, 0, 2);
+        {
+            let mut w = PodStreamWriter::new(&mut s_gfx_tbl);
+            w.write_bind_table(
+                BindTableOp {
+                    gpu_handle: 1,
+                    root_param: 0,
+                    heap_kind: BIND_GFX_TABLE,
+                    word_count: 0,
+                    stage_mask: 0,
+                    flags: 0,
+                },
+                0,
+                &[],
+            );
+            w.write_dispatch(
+                DispatchOp { pso_id: 0, groups_x: 1, groups_y: 1, groups_z: 1, pass_id: 0, flags: 0 },
+                0,
+                &[],
+            );
+        }
+        let mut s_gfx_rc = PodStream::new(1024, 0, 0, 3);
+        {
+            let mut w = PodStreamWriter::new(&mut s_gfx_rc);
+            w.write_root_const(0, 0, frame_compiler::ROOT_STAGE_GFX, 0, 0, &[1, 2]);
+            w.write_dispatch(
+                DispatchOp { pso_id: 0, groups_x: 1, groups_y: 1, groups_z: 1, pass_id: 0, flags: 0 },
+                0,
+                &[],
+            );
+        }
+        let mut s_gfx_bar = PodStream::new(1024, 0, 0, 4);
+        {
+            let mut w = PodStreamWriter::new(&mut s_gfx_bar);
+            let mut tb = D3D12_TEXTURE_BARRIER::default();
+            tb.SyncBefore = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+            tb.SyncAfter = D3D12_BARRIER_SYNC_PIXEL_SHADING;
+            tb.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+            tb.AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+            tb.LayoutBefore = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
+            tb.LayoutAfter = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct RawT([u8; std::mem::size_of::<D3D12_TEXTURE_BARRIER>()]);
+            unsafe impl super::super::frame_arena::Pod for RawT {}
+            let mut raw = RawT([0; std::mem::size_of::<D3D12_TEXTURE_BARRIER>()]);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    std::ptr::from_ref(&tb).cast::<u8>(),
+                    raw.0.as_mut_ptr(),
+                    raw.0.len(),
+                );
+            }
+            w.write_barrier_pod(BARRIER_SCOPE_TEXTURE, 0, 0, &[raw]);
+            w.write_dispatch(
+                DispatchOp { pso_id: 0, groups_x: 1, groups_y: 1, groups_z: 1, pass_id: 0, flags: 0 },
+                0,
+                &[],
+            );
+        }
+        let specs = build_pod_stream_pass_specs(&[s_cmp, s_gfx_tbl, s_gfx_rc, s_gfx_bar]);
+        assert!(specs[0].is_compute_only);
+        assert!(!specs[1].is_compute_only);
+        assert!(!specs[2].is_compute_only);
+        assert!(!specs[3].is_compute_only);
+        assert!(is_compute_queue_sync_safe(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32));
+        assert!(is_compute_queue_sync_safe(D3D12_BARRIER_SYNC_ALL.0 as u32));
+        assert!(!is_compute_queue_sync_safe(D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32));
+        assert!(!is_compute_queue_layout_safe(D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32));
+        assert!(ReplayErrStage::MaterializeHeaps.is_compile());
+        assert!(ReplayErrStage::AcquireBatch.is_compile());
+        assert!(!ReplayErrStage::SetRtsOob.is_compile());
+        assert!(!ReplayErrStage::CloseD3d.is_compile());
     }
 
     #[test]
