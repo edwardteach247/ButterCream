@@ -150,6 +150,14 @@ if ($UProfSessionDir) {
             throw "AMDuProfCLI completed without producing '$genCsv'."
         }
         $resolvedProfiles.Add($genCsv)
+        $extraUprofCsvs = @(Get-ChildItem -LiteralPath $uprofOut -Filter '*.csv' -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -ne $genCsv -and $_.Name -match 'call|css|graph' })
+        foreach ($extra in $extraUprofCsvs) {
+            if (-not $resolvedProfiles.Contains($extra.FullName)) {
+                Write-Host "[larp-bolt] Including AMDuProfCLI call-graph CSV: $($extra.FullName)"
+                $resolvedProfiles.Add($extra.FullName)
+            }
+        }
     }
 }
 
@@ -199,11 +207,45 @@ if ($EtlPath) {
         }
         if ($stackExit -ne 0 -or $stackBytes -eq 0) {
             if ($Source -eq 'etw-stackwalk') {
-                throw "xperf call-stack export failed (exit=$stackExit, bytes=$stackBytes) for '$EtlPath'."
+                Write-Warning "xperf call-stack butterfly export failed (exit=$stackExit, bytes=$stackBytes); attempting xperf -a dumper Stack, extraction."
+            } else {
+                Write-Warning "ETW trace did not yield butterfly edges (exit=$stackExit, bytes=$stackBytes); attempting xperf -a dumper Stack, extraction."
             }
-            Write-Warning "ETW trace did not yield call-stack edges (exit=$stackExit, bytes=$stackBytes); continuing with flat profile only."
         } else {
-            $resolvedProfiles.Add($etwStacks)
+            $hasTitleButterfly = [bool](Select-String -LiteralPath $etwStacks -Pattern 'larp-image|game_scarlett|larp-bolt-' -Quiet -ErrorAction SilentlyContinue)
+            if ($hasTitleButterfly) {
+                $resolvedProfiles.Add($etwStacks)
+            } else {
+                Write-Warning "xperf -a stack -butterfly produced no title-module frames; attempting xperf -a dumper Stack, extraction."
+            }
+        }
+
+        if (-not ($resolvedProfiles | Where-Object { $_ -eq $etwStacks })) {
+            $etwDumperRaw = Join-Path $WorkDir 'etw_dumper_raw.txt'
+            $etwDumperStacks = Join-Path $WorkDir 'etw_dumper_stacks.txt'
+            Write-Host "[larp-bolt] Exporting ETW -stackwalk Profile frames (xperf -a dumper) -> $etwDumperStacks"
+            & $xperf.Source -i $EtlPath -o $etwDumperRaw -a dumper
+            $dumperExit = $LASTEXITCODE
+            if ($dumperExit -eq 0 -and (Test-Path -LiteralPath $etwDumperRaw -PathType Leaf)) {
+                $keptLines = New-Object System.Collections.Generic.List[string]
+                if ($detectedEtlBase) {
+                    $keptLines.Add("# aslr_base=$detectedEtlBase")
+                }
+                foreach ($line in [System.IO.File]::ReadLines($etwDumperRaw)) {
+                    if ($line -match '^(?:\s*)(?:I-DCStart|ImageLoad|Stack),' -and $line -match 'larp-image|game_scarlett|larp-bolt-') {
+                        $keptLines.Add($line)
+                    }
+                }
+                Remove-Item -LiteralPath $etwDumperRaw -Force -ErrorAction SilentlyContinue
+                if ($keptLines.Count -gt 0) {
+                    [System.IO.File]::WriteAllLines($etwDumperStacks, $keptLines, [System.Text.Encoding]::UTF8)
+                    $resolvedProfiles.Add($etwDumperStacks)
+                } elseif ($Source -eq 'etw-stackwalk') {
+                    throw "xperf -a dumper yielded 0 title-module Stack, call-graph rows for '$EtlPath'."
+                }
+            } elseif ($Source -eq 'etw-stackwalk') {
+                throw "xperf call-stack export failed (butterfly exit=$stackExit, dumper exit=$dumperExit) for '$EtlPath'."
+            }
         }
     }
 }
@@ -318,6 +360,7 @@ foreach ($line in $outputLines) {
 }
 
 Write-Host "[larp-bolt] Summary  : budget=${HotBudgetMb}MiB | moved=($movedSummary) | texthot=($hotSummary)"
+Write-Host "[larp-bolt] Note     : .texthot is 2 MiB-aligned (0x200000) for MEM_LARGE_PAGES backing when SeLockMemoryPrivilege is enabled."
 Write-Host "[larp-bolt] To use   : set LARP_BOLT_IMAGE=$outFull"
 
 if ($CopyToCacheDir -and $sourceHash.Length -ge 16) {
