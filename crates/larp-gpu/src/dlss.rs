@@ -1836,7 +1836,34 @@ const JITTER_STEPS: [f64; 2] = [0.754_877_666_246_692_7, 0.569_840_290_998_053_2
 const JITTER_SLACK: f64 = 1e-3;
 const NATIVE_JITTER_PHASES: u64 = 8;
 const MIN_JITTER_PHASES: u32 = 16;
+const RR_MIN_PHASES: u32 = 32;
 const MOST_JITTER_PHASES: u32 = 1024;
+
+fn parse_jitter_32(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn jitter_32_override() -> Option<bool> {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    *ASKED.get_or_init(|| parse_jitter_32(std::env::var("LARP_DLSS_JITTER_32").ok().as_deref()))
+}
+
+fn rr_jitter_floor_32() -> bool {
+    static LOGGED_FLOOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let floor_32 = jitter_32_override().unwrap_or_else(|| crate::rr::asked() && crate::rr::ready());
+    let floor = if floor_32 { RR_MIN_PHASES as u8 } else { MIN_JITTER_PHASES as u8 };
+    if LOGGED_FLOOR.swap(floor, Relaxed) != floor {
+        tracing::info!(
+            dlss_jitter_floor = u32::from(floor),
+            "DLSS: Halton jitter phase floor active (LARP_DLSS_JITTER_32)"
+        );
+    }
+    floor_32
+}
 
 fn jitter_phases(render_w: u32, output_w: u32) -> Option<u32> {
     let wide = u64::from(output_w) * u64::from(output_w);
@@ -1853,11 +1880,12 @@ fn jitter_phases(render_w: u32, output_w: u32) -> Option<u32> {
         .filter(|c| (1..=MOST_JITTER_PHASES).contains(c))
 }
 
-/// The jitter phases Super Resolution asks for a render width of `render`
-/// and an output width of `display`: NVIDIA's count, 8 times the ratio of
-/// pixel areas, rounded up, and never fewer than 16, so that DLAA and Ultra
-/// Quality keep a full cycle of sub-pixel positions (`70-fidelity d03c0b3`).
-fn jitter_phase_count(render: u32, display: u32) -> i32 {
+/// The jitter phases DLSS asks for a render width of `render` and an output
+/// width of `display`: NVIDIA's count, `ceil(8 * (display / render)^2)` using
+/// exact `u128::div_ceil` arithmetic, with a floor of 16 under SR and 32 while
+/// Ray Reconstruction is active (`70-fidelity d03c0b3`, `09-darner ae6d50b3`,
+/// `12-funk-larp 73be0b4`; `LARP_DLSS_JITTER_32=0|1` overrides).
+fn jitter_phase_count_with(render: u32, display: u32, floor_32: bool) -> i32 {
     // Exact integer arithmetic (`09-darner ae6d50b3`, `W15A-9`): avoid `f32::ceil()`
     // rounding jitter on exact ratios (e.g. 2.0x -> 32 instead of 33).
     let num = u128::from(NATIVE_JITTER_PHASES)
@@ -1865,8 +1893,13 @@ fn jitter_phase_count(render: u32, display: u32) -> i32 {
         * u128::from(display);
     let r = u128::from(render.max(1));
     let den = r * r;
-    let phases = num.div_ceil(den).max(u128::from(MIN_JITTER_PHASES));
+    let floor = u128::from(if floor_32 { RR_MIN_PHASES } else { MIN_JITTER_PHASES });
+    let phases = num.div_ceil(den).max(floor);
     i32::try_from(phases).unwrap_or(i32::MAX)
+}
+
+fn jitter_phase_count(render: u32, display: u32) -> i32 {
+    jitter_phase_count_with(render, display, rr_jitter_floor_32())
 }
 
 fn jitter_at(phase: u32) -> [f64; 2] {
@@ -2137,8 +2170,11 @@ mod history_tests {
     }
 
     #[test]
-    fn sr_idle_reclaims_on_8gb_and_latches_backoff_on_quick_recreate() {
-        use super::{SrBackoff, SrIdle, keep_sr_room, sr_override};
+    fn sr_idle_reclaims_on_8gb_300_rr_on_big_gpu_and_backs_off_on_quick_recreate() {
+        use super::{
+            SR_STANDBY_RR_DISPATCHES, SrBackoff, SrIdle, keep_sr_room, resolve_keep_sr_override,
+            sr_override,
+        };
         use std::sync::Mutex;
         let gb = 1u64 << 30;
         assert!(!keep_sr_room(8 * gb, 4 * gb));
@@ -2147,6 +2183,11 @@ mod history_tests {
         assert_eq!(sr_override("1"), Some(true));
         assert_eq!(sr_override("off"), Some(false));
         assert_eq!(sr_override("auto"), None);
+        assert_eq!(resolve_keep_sr_override(None, None), None);
+        assert_eq!(resolve_keep_sr_override(None, Some("1")), Some(true));
+        assert_eq!(resolve_keep_sr_override(None, Some("0")), None);
+        assert_eq!(resolve_keep_sr_override(Some("1"), None), Some(true));
+        assert_eq!(resolve_keep_sr_override(Some("0"), Some("1")), Some(false));
 
         let backoff = Mutex::new(SrBackoff::Armed);
         let mut idle = SrIdle::default();
@@ -2159,10 +2200,47 @@ mod history_tests {
         assert!(!idle.after_rr(6, None, t0 + Duration::from_secs(6), &backoff, || false));
         assert!(idle.after_rr(7, None, t0 + Duration::from_secs(7), &backoff, || false));
 
-        // Quick SR recreate (<15s) latches session backoff disabled.
+        // On >=10 GiB GPUs (`room() == true`), standby SR still releases at 300 consecutive RR dispatches.
+        let backoff_big = Mutex::new(SrBackoff::Armed);
+        let mut idle_big = SrIdle::default();
+        for n in 1..u64::from(SR_STANDBY_RR_DISPATCHES) {
+            assert!(
+                !idle_big.after_rr(n, None, t0 + Duration::from_millis(n * 16), &backoff_big, || true),
+                "standby SR released early at dispatch {n}"
+            );
+        }
+        assert!(idle_big.after_rr(
+            u64::from(SR_STANDBY_RR_DISPATCHES),
+            None,
+            t0 + Duration::from_millis(u64::from(SR_STANDBY_RR_DISPATCHES) * 16),
+            &backoff_big,
+            || true,
+        ));
+
+        // Non-contiguous dispatch resets the 300-dispatch counter as well.
+        let backoff_gap = Mutex::new(SrBackoff::Armed);
+        let mut idle_gap = SrIdle::default();
+        assert!(!idle_gap.after_rr(1, None, t0, &backoff_gap, || true));
+        assert!(!idle_gap.after_rr(2, None, t0 + Duration::from_millis(16), &backoff_gap, || true));
+        assert!(!idle_gap.after_rr(4, None, t0 + Duration::from_millis(32), &backoff_gap, || true));
+        for step in 1..u64::from(SR_STANDBY_RR_DISPATCHES - 1) {
+            assert!(!idle_gap.after_rr(4 + step, None, t0 + Duration::from_millis(32 + step), &backoff_gap, || true));
+        }
+        assert!(idle_gap.after_rr(
+            4 + u64::from(SR_STANDBY_RR_DISPATCHES - 1),
+            None,
+            t0 + Duration::from_secs(2),
+            &backoff_gap,
+            || true,
+        ));
+
+        // Quick SR recreate (<15s) latches session backoff disabled even at 300 RR dispatches.
         backoff.lock().unwrap().created(t0 + Duration::from_secs(10));
         let mut idle2 = SrIdle::default();
-        assert!(!(1..=5).any(|n| idle2.after_rr(n, None, t0 + Duration::from_secs(20 + n), &backoff, || false)));
+        assert!(
+            !(1..=u64::from(SR_STANDBY_RR_DISPATCHES + 10))
+                .any(|n| idle2.after_rr(n, None, t0 + Duration::from_secs(20) + Duration::from_millis(n), &backoff, || true))
+        );
     }
 }
 
@@ -2287,6 +2365,7 @@ fn pause(last: &AtomicU64, now_us: u64) -> Option<u64> {
 /// were not the title's.
 static CREATED: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+static SR_STANDBY_RELEASED: AtomicU64 = AtomicU64::new(0);
 static FORCED: AtomicU64 = AtomicU64::new(0);
 /// Since the last report: evaluations, failed evaluations or creations,
 /// resets asked, dispatches with nothing recorded (no host list or
@@ -2535,7 +2614,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // Super Resolution's count ([`jitter_phase_count`], floor 16).
+            // Super Resolution/Ray Reconstruction jitter phase count (floor 16 SR, 32 RR).
             let count = jitter_phase_count(render, display);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
@@ -2645,6 +2724,12 @@ fn perf_quality(ratio: f32) -> i32 {
     }
 }
 
+/// NGX DLSS-RR contract: never set `DLSS_AUTO_EXPOSURE` on Ray Reconstruction;
+/// `ExposureTexture` is bound when present and NULL when absent (`12-funk-larp 73be0b4`).
+fn effective_auto_exposure(auto_exposure: bool, rr: bool) -> bool {
+    auto_exposure && !rr
+}
+
 /// Makes a feature on `list` for a render size up to `render` and an output
 /// of `output`.
 fn make_feature(
@@ -2657,6 +2742,7 @@ fn make_feature(
     rr: bool,
 ) -> Result<Feature, MakeError> {
     let _zone = larp_tracy::zone!("upscaler: make the feature");
+    let auto_exposure = effective_auto_exposure(auto_exposure, rr);
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
@@ -2764,6 +2850,7 @@ fn make_feature(
         perf_quality = quality,
         preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
+        auto_exposure,
         ray_reconstruction = rr,
         "DLSS: feature made"
     );
@@ -2898,13 +2985,29 @@ fn sr_override(value: &str) -> Option<bool> {
     }
 }
 
+fn resolve_keep_sr_override(keep_sr_env: Option<&str>, rr_standby_env: Option<&str>) -> Option<bool> {
+    if let Some(choice) = keep_sr_env.and_then(sr_override) {
+        return Some(choice);
+    }
+    if rr_standby_env.and_then(sr_override) == Some(true) {
+        return Some(true);
+    }
+    None
+}
+
 /// `LARP_DLSS_KEEP_SR`: `1`/`on` keeps SR resident, `0`/`off` releases it on
-/// the first RR success; unset/`auto` auto-releases idle SR on `<10 GiB` or
-/// `<1 GiB` free VRAM after `>=4` consecutive RR dispatches & `>=3 s`, with a
-/// `15 s` thrash-backoff latch (`01-vodka 90aeb8f`).
+/// the first RR success; `LARP_RR_STANDBY=1` also opts in to keeping standby SR
+/// resident. When unset/`auto`, idle SR is reclaimed after `>=4` consecutive RR
+/// dispatches & `>=3 s` under `<10 GiB` or `<1 GiB` free VRAM, or after `300`
+/// consecutive RR dispatches even on `>=10 GiB` GPUs (with a `15 s` thrash-backoff latch).
 fn keep_sr_override() -> Option<bool> {
     static KEEP: OnceLock<Option<bool>> = OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("LARP_DLSS_KEEP_SR").ok().and_then(|s| sr_override(&s)))
+    *KEEP.get_or_init(|| {
+        resolve_keep_sr_override(
+            std::env::var("LARP_DLSS_KEEP_SR").ok().as_deref(),
+            std::env::var("LARP_RR_STANDBY").ok().as_deref(),
+        )
+    })
 }
 
 enum SrBackoff {
@@ -2930,11 +3033,17 @@ impl SrBackoff {
     }
 }
 
+const SR_STANDBY_RR_DISPATCHES: u32 = 300;
+const SR_PRESSURE_MIN_DISPATCHES: u32 = 4;
+const SR_PRESSURE_WAIT: Duration = Duration::from_secs(3);
+const SR_ROOM_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
 #[derive(Default)]
 struct SrIdle {
     last_rr: u64,
     clean: u32,
     since: Option<Instant>,
+    room_checked_at: Option<Instant>,
 }
 
 impl SrIdle {
@@ -2955,14 +3064,28 @@ impl SrIdle {
         self.last_rr = dispatch;
         self.clean = self.clean.saturating_add(1);
         let since = *self.since.get_or_insert(now);
-        if self.clean < 4 || now.duration_since(since) < Duration::from_secs(3) {
+        let standby_due = self.clean >= SR_STANDBY_RR_DISPATCHES;
+        let pressure_due = self.clean >= SR_PRESSURE_MIN_DISPATCHES
+            && now.duration_since(since) >= SR_PRESSURE_WAIT
+            && self
+                .room_checked_at
+                .is_none_or(|t| now.duration_since(t) >= SR_ROOM_CHECK_INTERVAL);
+        if !standby_due && !pressure_due {
             return false;
+        }
+        let mut backoff = backoff.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*backoff, SrBackoff::Disabled) {
+            *self = Self::default();
+            return false;
+        }
+        if !standby_due {
+            self.room_checked_at = Some(now);
+            if room() {
+                // Keep counting consecutive RR dispatches so >=10 GiB GPUs still reclaim at 300.
+                return false;
+            }
         }
         *self = Self::default();
-        let mut backoff = backoff.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*backoff, SrBackoff::Disabled) || room() {
-            return false;
-        }
         *backoff = SrBackoff::Released(now);
         true
     }
@@ -3190,8 +3313,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         list.mark_gpu_work();
         let raw = list.list.as_raw();
         let wanted_render = feature_render(ctx.max_render, render, upscale);
-        // With no exposure texture the feature finds the exposure.
-        let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+        // With no exposure texture the SR feature finds the exposure; NGX RR always uses `false`.
+        let sr_auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
         // Ray reconstruction where its guides and camera are available; ride out short
         // missing-guide gaps (`crate::rrhold`) before switching to Super Resolution.
         let rr_inputs = ctx.rr.then(|| rr_inputs(render, planes, fov, depth_inverted));
@@ -3200,7 +3323,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 ctx.hold.lock().unwrap_or_else(|e| e.into_inner()).found();
                 None
             }
-            Some(Err(why)) => hold_frame(ctx, why, render, upscale, auto_exposure),
+            Some(Err(why)) => hold_frame(ctx, why, render, upscale, effective_auto_exposure(sr_auto_exposure, true)),
             None => None,
         };
         if let Some(inputs) = rr_inputs.as_ref().filter(|_| held.is_none()) {
@@ -3208,6 +3331,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         let rr_inputs = rr_inputs.and_then(Result::ok);
         let rr = rr_inputs.is_some() || held.is_some();
+        let auto_exposure = effective_auto_exposure(sr_auto_exposure, rr);
         if ctx.rr && !rr && crate::rr::under_pressure(crate::rr::vram_headroom()) {
             // Release cached decoded DLSS-RR guide buffers on skipped menu/loading frames under VRAM pressure;
             // in-flight command lists retain their own `Arc` / COM references (`02-larpcity aeee6dc0`).
@@ -3392,11 +3516,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())[0]
                 .as_ref()
-                .is_some_and(|f| taken_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, false));
+                .is_some_and(|f| taken_fits(f, ctx.flags, wanted_render, upscale, sr_auto_exposure, false));
             if !has_sr {
                 let standby = {
                     let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, false)
+                    make_feature(ngx, ctx, raw, wanted_render, upscale, sr_auto_exposure, false)
                 };
                 match standby {
                     Ok(standby) => {
@@ -3737,7 +3861,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         };
                         if released.is_some() {
                             drop(released);
-                            tracing::info!("DLSS: released idle SR slot while RR is active");
+                            let total = SR_STANDBY_RELEASED.fetch_add(1, Relaxed) + 1;
+                            tracing::info!(
+                                dlss_sr_standby_released = total,
+                                "DLSS: released idle SR slot while RR is active (dlss_sr_standby_released={total})"
+                            );
                         }
                     }
                 } else {
@@ -3987,7 +4115,7 @@ pub(crate) fn report(frames: f64) {
         "  upscaler (LARP_UPSCALER) per frame: DLSS {:.2} evaluated ({:.2} by Ray Reconstruction), {:.2} failed, {:.2} resets, {:.2} dispatches \
          with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; queries {:.2} \
          phase counts, {:.2} jitters, {:.2} memory, {:.2} other; jitter passed {jitter}; pre-exposure passed {pre}; \
-         last render {}x{}, output {}x{}; since the start {} DLSS features made, {} released, {} mode picks answered \
+         last render {}x{}, output {}x{}; since the start {} DLSS features made, {} released (dlss_sr_standby_released={}), {} mode picks answered \
          with FidelityFX",
         per(&EVALUATED),
         per(&RECONSTRUCTED),
@@ -4005,6 +4133,7 @@ pub(crate) fn report(frames: f64) {
         s[3],
         CREATED.load(Relaxed),
         RELEASED.load(Relaxed),
+        SR_STANDBY_RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
 }
@@ -4544,6 +4673,61 @@ mod jitter_sign_tests {
         assert_eq!(jitter_phases(1712, 2560), Some(18));
         assert_eq!(jitter_phases(960, 1920), Some(32));
         assert_eq!(jitter_phases(0, 1920), None);
+    }
+
+    #[test]
+    fn rr_jitter_phase_floor_is_32_with_exact_u128_math_and_kill_switch() {
+        use super::{jitter_phase_count_with, parse_jitter_32};
+        for (render, display, sr, rr) in [
+            (2560, 2560, 16, 32),
+            (1968, 2560, 16, 32),
+            (2656, 3440, 16, 32),
+            (1712, 2560, 18, 32),
+            (1488, 2560, 24, 32),
+            (1280, 2560, 32, 32),
+            (848, 2560, 73, 73),
+        ] {
+            assert_eq!(jitter_phase_count_with(render, display, false), sr, "{render}->{display} sr");
+            assert_eq!(jitter_phase_count_with(render, display, true), rr, "{render}->{display} rr");
+        }
+        assert_eq!(parse_jitter_32(None), None);
+        assert_eq!(parse_jitter_32(Some("1")), Some(true));
+        assert_eq!(parse_jitter_32(Some("on")), Some(true));
+        assert_eq!(parse_jitter_32(Some("true")), Some(true));
+        assert_eq!(parse_jitter_32(Some("0")), Some(false));
+        assert_eq!(parse_jitter_32(Some("off")), Some(false));
+        assert_eq!(parse_jitter_32(Some("false")), Some(false));
+        assert_eq!(parse_jitter_32(Some("auto")), None);
+    }
+
+    #[test]
+    fn rr_never_requests_auto_exposure_and_still_fits_spare_check() {
+        use super::{Feature, History, Mutex, effective_auto_exposure, spare_fits};
+        assert!(!effective_auto_exposure(true, true));
+        assert!(!effective_auto_exposure(false, true));
+        assert!(effective_auto_exposure(true, false));
+        assert!(!effective_auto_exposure(false, false));
+
+        let rr_feature = Feature {
+            handle: 0,
+            params: 0,
+            render: [1712, 960],
+            output: [2560, 1440],
+            auto_exposure: effective_auto_exposure(true, true),
+            rr: true,
+            camera: Mutex::new([[[0.0; 4]; 4]; 2]),
+            history: History::default(),
+            ctx_flags: 0x10,
+        };
+        assert!(!rr_feature.auto_exposure);
+        assert!(spare_fits(
+            &rr_feature,
+            0x10,
+            [1712, 960],
+            [2560, 1440],
+            effective_auto_exposure(true, true),
+            true,
+        ));
     }
 
     #[test]
