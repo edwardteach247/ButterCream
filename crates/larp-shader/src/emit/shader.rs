@@ -2180,10 +2180,6 @@ impl Shader {
             if dxc_active && pre_finalize_flags != (pre_finalize_flags & !DXC_DERIVABLE_FLAGS) {
                 super::dxc_opt::note_double_write_saved();
             }
-        } else if will_try_dxc
-            && dxc_mode == super::dxc_opt::DxcOptMode::RustPreRematEmit
-        {
-            super::dxc_opt::note_dxc_fallback();
         }
         let initial_flags = if will_try_dxc {
             self.flags & !DXC_DERIVABLE_FLAGS
@@ -2321,13 +2317,21 @@ impl Shader {
         } else {
             self.outputs.iter().any(|o| o.kind == 3)
         };
+        let mesh_psv = self.mesh.map(|m| {
+            let declared_bytes = self.lds_dwords.saturating_mul(4);
+            let live_bytes = container::bitcode_live_lds_bytes(&bitcode).unwrap_or(declared_bytes);
+            if declared_bytes > 0 && live_bytes == 0 {
+                super::dxc_opt::note_mesh_lds_psv0_zeroed();
+            }
+            (m, live_bytes)
+        });
         let psv0 = container::psv(&Psv {
             stage: kind as u8,
             flag: flag && self.threads.is_none(),
             inputs: &self.inputs,
             outputs: &self.outputs,
             prims: &self.prims,
-            mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
+            mesh: mesh_psv,
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
@@ -3805,5 +3809,150 @@ mod wave64_min_lanes_gate {
         if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
             v.validate(&mut gated_dxil).expect("skip_gates corner VS failed validation");
         }
+    }
+
+    #[test]
+    fn mesh_psv0_zeroes_unused_lds_and_preserves_live_lds() {
+        use crate::dxbc::{Container, FourCC};
+
+        fn psv0_mesh_shared_bytes(dxil: &[u8]) -> u32 {
+            let c = Container::parse(dxil).expect("parse DXBC");
+            let psv = c.part(FourCC::PSV0).expect("PSV0").data;
+            assert_eq!(psv.get(28), Some(&13), "expected mesh stage in PSV0");
+            u32::from_le_bytes(psv[4..8].try_into().unwrap())
+        }
+
+        fn build_mesh(lds_dwords: u32, mode: u8) -> Vec<u8> {
+            let mut s = Shader::new(false);
+            s.threads = Some([32, 1, 1]);
+            s.mesh = Some(Mesh {
+                max_vertices: 3,
+                max_primitives: 1,
+                topology: 2,
+            });
+            s.outputs.push(SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            });
+            s.lds_dwords = lds_dwords;
+            let b = s.entry;
+            let voidt = s.t.void;
+            let i32t = s.t.i32;
+            let three = s.m.i32(3);
+            let one = s.m.i32(1);
+            let zero = s.m.i32(0);
+            let c0 = s.m.i8(0);
+            let f_one = s.m.f32(1.0f32.to_bits());
+            s.op(b, "setMeshOutputCounts", Attr::NoUnwind, voidt, 168, &[three, one]);
+            let mut pos_w = f_one;
+            match mode {
+                // mode 0: lds_dwords > 0, never materialized.
+                0 => {}
+                // mode 1: @lds materialized with dead store only (pruned by rust_dxil_finalize).
+                1 => {
+                    let lds = s.lds();
+                    let p0 = s.m.element(b, lds, zero);
+                    s.m.store(b, p0, one);
+                }
+                // mode 2: @lds live (store + barrier + load feeds SV_Position.w).
+                2 => {
+                    let lds = s.lds();
+                    let p0 = s.m.element(b, lds, zero);
+                    s.m.store(b, p0, one);
+                    let bm = s.m.i32(9);
+                    s.op(b, "barrier", Attr::NoDuplicate, voidt, 80, &[bm]);
+                    let loaded = s.m.load(b, p0);
+                    pos_w = s.m.cast(b, super::super::bitcode::Cast::SiToFp, loaded, s.t.f32);
+                }
+                _ => unreachable!(),
+            }
+            for col in 0..4u8 {
+                let c = s.m.i8(col);
+                let val = if col == 3 { pos_w } else { f_one };
+                s.op(
+                    b,
+                    "storeVertexOutput.f32",
+                    Attr::NoUnwind,
+                    voidt,
+                    171,
+                    &[zero, zero, c, val, zero],
+                );
+            }
+            let two = s.m.i32(2);
+            s.op(b, "emitIndices", Attr::NoUnwind, voidt, 169, &[zero, zero, one, two]);
+            let _ = (i32t, c0);
+            s.m.terminate(b, super::super::bitcode::Term::Ret);
+            s.finish()
+        }
+
+        let before = super::super::dxc_opt::tls_phase4_stats();
+
+        // 1. lds_dwords = 16, @lds never materialized -> PSV0 shared bytes = 0, zeroed += 1.
+        let mut ms_unmat = build_mesh(16, 0);
+        assert_eq!(psv0_mesh_shared_bytes(&ms_unmat), 0);
+        assert_eq!(
+            super::super::dxc_opt::tls_phase4_stats().mesh_lds_psv0_zeroed,
+            before.mesh_lds_psv0_zeroed + 1
+        );
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut ms_unmat).expect("mesh with unmaterialized LDS failed validation");
+        }
+
+        // 2. lds_dwords = 64, dead store to @lds pruned -> PSV0 shared bytes = 0, zeroed += 2.
+        let mut ms_dead = build_mesh(64, 1);
+        assert_eq!(psv0_mesh_shared_bytes(&ms_dead), 0);
+        assert_eq!(
+            super::super::dxc_opt::tls_phase4_stats().mesh_lds_psv0_zeroed,
+            before.mesh_lds_psv0_zeroed + 2
+        );
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut ms_dead).expect("mesh with dead LDS failed validation");
+        }
+
+        // 3. lds_dwords = 64, live LDS load/store -> PSV0 shared bytes = 256, zeroed unchanged.
+        let mut ms_live = build_mesh(64, 2);
+        assert_eq!(psv0_mesh_shared_bytes(&ms_live), 256);
+        assert_eq!(
+            super::super::dxc_opt::tls_phase4_stats().mesh_lds_psv0_zeroed,
+            before.mesh_lds_psv0_zeroed + 2
+        );
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut ms_live).expect("mesh with live LDS failed validation");
+        }
+
+        // 4. Compute shader with dead @lds -> zero addrspace(3) globals in finalized bitcode.
+        let mut cs = Shader::new(false);
+        cs.threads = Some([64, 1, 1]);
+        cs.lds_dwords = 32;
+        let lds = cs.lds();
+        let z = cs.m.i32(0);
+        let p = cs.m.element(cs.entry, lds, z);
+        cs.m.store(cs.entry, p, z);
+        let h_uav = cs.root_uav_handle(0);
+        let u = cs.m.undef(cs.t.i32);
+        let m1 = cs.m.i8(1);
+        let four = cs.m.i32(4);
+        let voidt = cs.t.void;
+        cs.op(
+            cs.entry,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            voidt,
+            140,
+            &[h_uav, z, u, z, u, u, u, m1, four],
+        );
+        cs.m.terminate(cs.entry, super::super::bitcode::Term::Ret);
+        let cs_dxil = cs.finish();
+        let c_cs = Container::parse(&cs_dxil).expect("parse CS DXBC");
+        let dxil_part = c_cs.part(FourCC::DXIL).expect("DXIL").data;
+        assert_eq!(container::bitcode_live_lds_bytes(&dxil_part[24..]), Some(0));
     }
 }

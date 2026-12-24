@@ -445,7 +445,52 @@ impl DxcOptMode {
 thread_local! {
     static TEST_RUST_DXC_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_RUST_FINALIZE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_ALLOW_DXC_FALLBACK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_TLS_DXC_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_TLS_RUST_FINALIZE_OK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_TLS_DXC_FALLBACK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_TLS_MESH_LDS_ZEROED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_TLS_MESH_ROWS_PRUNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Strictly opt-in diagnostic escape hatch `LARP_ALLOW_DXC_FALLBACK=1` (default OFF).
+///
+/// Under Phase 4 pure-Rust DXIL finalization (`FN2-SHD.1`), 100% of optimization
+/// profiles finalize in pure Rust with zero runtime `dxcompiler.dll` fallback unless
+/// this diagnostic switch is explicitly enabled.
+pub(crate) fn allow_dxc_fallback() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ALLOW_DXC_FALLBACK.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_ALLOW_DXC_FALLBACK")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "on" | "true" | "yes")
+        )
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_allow_dxc_fallback<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_ALLOW_DXC_FALLBACK.replace(Some(on));
+    let out = f();
+    TEST_ALLOW_DXC_FALLBACK.set(prev);
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn tls_phase4_stats() -> FinalizeSummary {
+    FinalizeSummary {
+        rust_finalize_ok: TEST_TLS_RUST_FINALIZE_OK.get(),
+        dxc_fallback_count: TEST_TLS_DXC_FALLBACK.get(),
+        mesh_lds_psv0_zeroed: TEST_TLS_MESH_LDS_ZEROED.get(),
+        mesh_rows_pruned: TEST_TLS_MESH_ROWS_PRUNED.get(),
+    }
 }
 
 /// Runtime gate `LARP_RUST_DXC_OPT` (`V7-D2`, default ON; `=0` reverts to legacy
@@ -588,12 +633,24 @@ pub(crate) fn post_remat_enabled() -> bool {
 }
 
 /// Selects the post-emission `IDxcOptimizer` pass pipeline from `OptSummary` and policy.
+///
+/// Unless diagnostic escape hatch `LARP_ALLOW_DXC_FALLBACK=1` is explicitly enabled,
+/// 100% of optimization profiles (`Standard`, `LowPressure`, `PostRemat*`,
+/// `RustPreRematEmit`, etc.) finalize purely in Rust (`SkipPostRemat` / `RustFinalize`)
+/// with zero runtime `dxcompiler.dll` fallback.
 pub(crate) fn select_mode(
     used_sink_remat: bool,
     has_rt_proceed: bool,
     est_vgprs: usize,
     policy: PostRematPolicy,
 ) -> DxcOptMode {
+    if !allow_dxc_fallback() {
+        return if used_sink_remat {
+            DxcOptMode::SkipPostRemat
+        } else {
+            DxcOptMode::RustFinalize
+        };
+    }
     if rust_dxc_opt_enabled() {
         return if used_sink_remat {
             DxcOptMode::SkipPostRemat
@@ -804,6 +861,9 @@ fn fingerprint_for_policy(dxcompiler_path: &Path, policy: PostRematPolicy) -> [u
     h.update(b"rust_finalize=");
     h.update(&[u8::from(rust_finalize_enabled())]);
     h.update(&[0]);
+    h.update(b"allow_dxc_fallback=");
+    h.update(&[u8::from(allow_dxc_fallback())]);
+    h.update(&[0]);
     for mode in [
         DxcOptMode::Standard,
         DxcOptMode::LowPressure,
@@ -895,9 +955,13 @@ fn enabled_for(explicit: Option<bool>, vendor: u32, wine: bool) -> bool {
     }
 }
 
-/// Whether `LARP_DXC_OPT` is enabled: default ON on native Windows NVIDIA (and unknown/test host);
-/// auto-disabled on Windows AMD/Intel and Wine unless explicitly forced via `LARP_DXC_OPT=1|0`.
+/// Whether `IDxcOptimizer` is explicitly opted in via `LARP_ALLOW_DXC_FALLBACK=1`
+/// and `LARP_DXC_OPT` policy (default OFF: pure-Rust finalization handles 100% of
+/// shaders without loading `dxcompiler.dll` at runtime).
 pub fn enabled() -> bool {
+    if !allow_dxc_fallback() {
+        return false;
+    }
     static EXPLICIT: OnceLock<Option<bool>> = OnceLock::new();
     let explicit = *EXPLICIT.get_or_init(|| {
         parse_explicit_switch(std::env::var("LARP_DXC_OPT").ok().as_deref())
@@ -905,9 +969,19 @@ pub fn enabled() -> bool {
     enabled_for(explicit, super::host_vendor(), super::on_wine())
 }
 
-/// Whether `IDxcOptimizer` is both enabled and backed by a loadable `dxcompiler.dll`.
+/// Whether `IDxcOptimizer` is enabled (via `LARP_ALLOW_DXC_FALLBACK=1`) and backed
+/// by a loadable `dxcompiler.dll`.
 pub fn active() -> bool {
     enabled() && load_create_instance().is_some()
+}
+
+/// Always-on Stage 0 summary counters for Phase 4 (`FN2-SHD.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FinalizeSummary {
+    pub rust_finalize_ok: u64,
+    pub dxc_fallback_count: u64,
+    pub mesh_lds_psv0_zeroed: u64,
+    pub mesh_rows_pruned: u64,
 }
 
 static STATS_OK: AtomicU64 = AtomicU64::new(0);
@@ -915,18 +989,105 @@ static STATS_FALLBACK: AtomicU64 = AtomicU64::new(0);
 static STATS_RUST_FINALIZED: AtomicU64 = AtomicU64::new(0);
 static STATS_DXC_FALLBACK: AtomicU64 = AtomicU64::new(0);
 static STATS_DOUBLE_WRITE_SAVED: AtomicU64 = AtomicU64::new(0);
+static STATS_MESH_LDS_PSV0_ZEROED: AtomicU64 = AtomicU64::new(0);
+static STATS_MESH_ROWS_PRUNED: AtomicU64 = AtomicU64::new(0);
 static LOGGED_FALLBACK: AtomicBool = AtomicBool::new(false);
 
+#[cfg(all(not(test), target_os = "windows"))]
+fn ensure_shutdown_log() {
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        extern "C" fn on_process_exit() {
+            let s = finalize_summary();
+            if s.rust_finalize_ok > 0
+                || s.dxc_fallback_count > 0
+                || s.mesh_lds_psv0_zeroed > 0
+                || s.mesh_rows_pruned > 0
+            {
+                let _ = std::panic::catch_unwind(log_finalize_summary);
+            }
+        }
+        unsafe extern "C" {
+            fn atexit(cb: extern "C" fn()) -> i32;
+        }
+        // SAFETY: `on_process_exit` is a static `extern "C"` function that never unwinds.
+        unsafe {
+            let _ = atexit(on_process_exit);
+        }
+    });
+}
+
+#[cfg(not(all(not(test), target_os = "windows")))]
+fn ensure_shutdown_log() {}
+
+/// Logs the Stage 0 Phase 4 finalizer & mesh-pruning summary line to stderr.
+pub fn log_finalize_summary() {
+    let s = finalize_summary();
+    larp_core::out::stderr(format_args!(
+        "larp-shader: finalize_summary rust_finalize_ok={} dxc_fallback_count={} mesh_lds_psv0_zeroed={} mesh_rows_pruned={}\n",
+        s.rust_finalize_ok,
+        s.dxc_fallback_count,
+        s.mesh_lds_psv0_zeroed,
+        s.mesh_rows_pruned,
+    ));
+}
+
 pub(crate) fn note_rust_finalized() {
-    STATS_RUST_FINALIZED.fetch_add(1, Ordering::Relaxed);
+    ensure_shutdown_log();
+    #[cfg(test)]
+    TEST_TLS_RUST_FINALIZE_OK.with(|c| c.set(c.get() + 1));
+    let n = STATS_RUST_FINALIZED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(1024) {
+        log_finalize_summary();
+    }
 }
 
 pub(crate) fn note_dxc_fallback() {
-    STATS_DXC_FALLBACK.fetch_add(1, Ordering::Relaxed);
+    ensure_shutdown_log();
+    #[cfg(test)]
+    TEST_TLS_DXC_FALLBACK.with(|c| c.set(c.get() + 1));
+    let n = STATS_DXC_FALLBACK.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(256) {
+        log_finalize_summary();
+    }
 }
 
 pub(crate) fn note_double_write_saved() {
     STATS_DOUBLE_WRITE_SAVED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_mesh_lds_psv0_zeroed() {
+    ensure_shutdown_log();
+    #[cfg(test)]
+    TEST_TLS_MESH_LDS_ZEROED.with(|c| c.set(c.get() + 1));
+    let n = STATS_MESH_LDS_PSV0_ZEROED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(256) {
+        log_finalize_summary();
+    }
+}
+
+pub(crate) fn note_mesh_rows_pruned(rows: u64) {
+    if rows == 0 {
+        return;
+    }
+    ensure_shutdown_log();
+    #[cfg(test)]
+    TEST_TLS_MESH_ROWS_PRUNED.with(|c| c.set(c.get() + rows));
+    let prev = STATS_MESH_ROWS_PRUNED.fetch_add(rows, Ordering::Relaxed);
+    let next = prev + rows;
+    if prev == 0 || prev / 256 != next / 256 {
+        log_finalize_summary();
+    }
+}
+
+/// Public Stage 0 summary getter for Phase 4 pure-Rust finalization & mesh pruning.
+pub fn finalize_summary() -> FinalizeSummary {
+    FinalizeSummary {
+        rust_finalize_ok: STATS_RUST_FINALIZED.load(Ordering::Relaxed),
+        dxc_fallback_count: STATS_DXC_FALLBACK.load(Ordering::Relaxed),
+        mesh_lds_psv0_zeroed: STATS_MESH_LDS_PSV0_ZEROED.load(Ordering::Relaxed),
+        mesh_rows_pruned: STATS_MESH_ROWS_PRUNED.load(Ordering::Relaxed),
+    }
 }
 
 /// Stage 0 counters `(rust_finalized, dxc_fallback, double_write_saved)` for `V7-D2a`/`V7-D2b`.
@@ -942,9 +1103,9 @@ thread_local! {
     static TLS_OPT: RefCell<Option<Option<Optimizer>>> = const { RefCell::new(None) };
 }
 
-/// Mode-scoped `IDxcOptimizer` pass runner (Wave E.1): uses `PostRemat` (no `-early-cse`)
-/// after `sink_and_rematerialize()`, `LowPressure` (`+ -bdce`) on low-pressure non-RT
-/// shaders, `RustPreRematEmit` when `LARP_RUST_FINALIZE=0`, or `Standard` otherwise.
+/// Mode-scoped `IDxcOptimizer` pass runner (Wave E.1): strictly gated behind the
+/// opt-in diagnostic escape hatch `LARP_ALLOW_DXC_FALLBACK=1`. Under default
+/// settings, returns `None` immediately without loading `dxcompiler.dll`.
 pub(crate) fn optimize_with_sfi0_mode(
     bitcode: &[u8],
     dxil_header: &[u8; 24],
@@ -953,10 +1114,11 @@ pub(crate) fn optimize_with_sfi0_mode(
     if matches!(mode, DxcOptMode::SkipPostRemat | DxcOptMode::RustFinalize) {
         return None;
     }
-    if !enabled() || !bitcode.starts_with(b"BC\xC0\xDE") {
+    if !allow_dxc_fallback() || !enabled() || !bitcode.starts_with(b"BC\xC0\xDE") {
         return None;
     }
     let create_fn = load_create_instance()?;
+    note_dxc_fallback();
     #[cfg(test)]
     TEST_TLS_DXC_RUNS.with(|c| c.set(c.get() + 1));
     let passes = encoded_passes(mode);
@@ -989,7 +1151,6 @@ pub(crate) fn optimize_with_sfi0_mode(
         }
         Err(hr) => {
             STATS_FALLBACK.fetch_add(1, Ordering::Relaxed);
-            STATS_DXC_FALLBACK.fetch_add(1, Ordering::Relaxed);
             if !LOGGED_FALLBACK.swap(true, Ordering::Relaxed) {
                 larp_core::out::stderr(format_args!(
                     "larp-shader: IDxcOptimizer fallback on a module (hr={hr:#x}); using built-in DXIL optimizer\n"
@@ -1108,7 +1269,8 @@ mod tests {
         let zero = s.m.i32(0);
         let _dead = s.m.bin(c, crate::emit::bitcode::Bin::Add, sum, zero);
         s.m.terminate(c, crate::emit::bitcode::Term::Ret);
-        let mut container = with_rust_finalize(false, || s.finish());
+        let mut container =
+            with_allow_dxc_fallback(true, || with_rust_finalize(false, || s.finish()));
         assert!(STATS_OK.load(Ordering::Relaxed) >= 1, "expected IDxcOptimizer to run");
         if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
             v.validate(&mut container).expect("IDxcOptimizer output failed dxil.dll validation!");
@@ -1307,72 +1469,74 @@ mod tests {
         hdr7.copy_from_slice(&dxil_part7[..24]);
         let bc7 = &dxil_part7[24..];
         let mut val7 = Validator::load(Validator::default_path().as_deref()).ok();
-        assert!(
-            matches!(with_rust_dxc_opt(true, || select_mode(true, false, 90, PostRematPolicy::Off)), DxcOptMode::SkipPostRemat)
-        );
-        assert!(
-            matches!(
-                with_rust_dxc_opt(true, || with_rust_finalize(true, || select_mode(false, false, 32, PostRematPolicy::Off))),
-                DxcOptMode::RustFinalize
-            )
-        );
-        assert!(
-            matches!(
-                with_rust_dxc_opt(true, || with_rust_finalize(false, || select_mode(false, false, 32, PostRematPolicy::Off))),
-                DxcOptMode::RustPreRematEmit
-            )
-        );
-        assert!(
-            matches!(with_rust_dxc_opt(false, || select_mode(true, false, 90, PostRematPolicy::Strict)), DxcOptMode::PostRematStrict)
-        );
-        assert!(
-            matches!(with_rust_dxc_opt(false, || select_mode(false, false, 32, PostRematPolicy::Off)), DxcOptMode::LowPressure)
-        );
-        assert!(
-            !RUST_PRE_REMAT_EMIT_PASS_NAMES
-                .iter()
-                .any(|&p| matches!(p, "-instcombine" | "-sccp" | "-bdce" | "-dse" | "-early-cse"))
-        );
-        for mode in [
-            DxcOptMode::Standard,
-            DxcOptMode::LowPressure,
-            DxcOptMode::PostRemat,
-            DxcOptMode::PostRematStrict,
-            DxcOptMode::RustPreRematEmit,
-        ] {
-            let (opt_bc, sfi0) = optimize_with_sfi0_mode(bc7, &hdr7, mode)
-                .unwrap_or_else(|| panic!("DXC mode {mode:?} pass list failed"));
-            assert!(opt_bc.starts_with(b"BC\xC0\xDE"));
-            let sfi0 = sfi0.expect("reflected SFI0");
-            if let Some(ref mut v) = val7 {
-                let mut new_dxil = Vec::with_capacity(24 + opt_bc.len());
-                new_dxil.extend_from_slice(&dxil_part7[..4]);
-                new_dxil.extend_from_slice(&(((24 + opt_bc.len()) / 4) as u32).to_le_bytes());
-                new_dxil.extend_from_slice(&dxil_part7[8..20]);
-                new_dxil.extend_from_slice(&(opt_bc.len() as u32).to_le_bytes());
-                new_dxil.extend_from_slice(&opt_bc);
-                let sfi_bytes = sfi0.to_le_bytes();
-                let owned: Vec<([u8; 4], Vec<u8>)> = c7
-                    .parts
+        with_allow_dxc_fallback(true, || {
+            assert!(
+                matches!(with_rust_dxc_opt(true, || select_mode(true, false, 90, PostRematPolicy::Off)), DxcOptMode::SkipPostRemat)
+            );
+            assert!(
+                matches!(
+                    with_rust_dxc_opt(true, || with_rust_finalize(true, || select_mode(false, false, 32, PostRematPolicy::Off))),
+                    DxcOptMode::RustFinalize
+                )
+            );
+            assert!(
+                matches!(
+                    with_rust_dxc_opt(true, || with_rust_finalize(false, || select_mode(false, false, 32, PostRematPolicy::Off))),
+                    DxcOptMode::RustPreRematEmit
+                )
+            );
+            assert!(
+                matches!(with_rust_dxc_opt(false, || select_mode(true, false, 90, PostRematPolicy::Strict)), DxcOptMode::PostRematStrict)
+            );
+            assert!(
+                matches!(with_rust_dxc_opt(false, || select_mode(false, false, 32, PostRematPolicy::Off)), DxcOptMode::LowPressure)
+            );
+            assert!(
+                !RUST_PRE_REMAT_EMIT_PASS_NAMES
                     .iter()
-                    .map(|p| {
-                        let d = if p.fourcc == FourCC::DXIL {
-                            new_dxil.clone()
-                        } else if p.fourcc.0 == *b"SFI0" {
-                            sfi_bytes.to_vec()
-                        } else {
-                            p.data.to_vec()
-                        };
-                        (p.fourcc.0, d)
-                    })
-                    .collect();
-                let refs: Vec<(&[u8; 4], &[u8])> =
-                    owned.iter().map(|(cc, d)| (cc, d.as_slice())).collect();
-                let mut rebuilt = crate::emit::container::build(&refs);
-                v.validate(&mut rebuilt)
-                    .unwrap_or_else(|e| panic!("DXC mode {mode:?} failed dxil.dll validation: {e}"));
+                    .any(|&p| matches!(p, "-instcombine" | "-sccp" | "-bdce" | "-dse" | "-early-cse"))
+            );
+            for mode in [
+                DxcOptMode::Standard,
+                DxcOptMode::LowPressure,
+                DxcOptMode::PostRemat,
+                DxcOptMode::PostRematStrict,
+                DxcOptMode::RustPreRematEmit,
+            ] {
+                let (opt_bc, sfi0) = optimize_with_sfi0_mode(bc7, &hdr7, mode)
+                    .unwrap_or_else(|| panic!("DXC mode {mode:?} pass list failed"));
+                assert!(opt_bc.starts_with(b"BC\xC0\xDE"));
+                let sfi0 = sfi0.expect("reflected SFI0");
+                if let Some(ref mut v) = val7 {
+                    let mut new_dxil = Vec::with_capacity(24 + opt_bc.len());
+                    new_dxil.extend_from_slice(&dxil_part7[..4]);
+                    new_dxil.extend_from_slice(&(((24 + opt_bc.len()) / 4) as u32).to_le_bytes());
+                    new_dxil.extend_from_slice(&dxil_part7[8..20]);
+                    new_dxil.extend_from_slice(&(opt_bc.len() as u32).to_le_bytes());
+                    new_dxil.extend_from_slice(&opt_bc);
+                    let sfi_bytes = sfi0.to_le_bytes();
+                    let owned: Vec<([u8; 4], Vec<u8>)> = c7
+                        .parts
+                        .iter()
+                        .map(|p| {
+                            let d = if p.fourcc == FourCC::DXIL {
+                                new_dxil.clone()
+                            } else if p.fourcc.0 == *b"SFI0" {
+                                sfi_bytes.to_vec()
+                            } else {
+                                p.data.to_vec()
+                            };
+                            (p.fourcc.0, d)
+                        })
+                        .collect();
+                    let refs: Vec<(&[u8; 4], &[u8])> =
+                        owned.iter().map(|(cc, d)| (cc, d.as_slice())).collect();
+                    let mut rebuilt = crate::emit::container::build(&refs);
+                    v.validate(&mut rebuilt)
+                        .unwrap_or_else(|e| panic!("DXC mode {mode:?} failed dxil.dll validation: {e}"));
+                }
             }
-        }
+        });
     }
 
     #[test]
@@ -1571,28 +1735,29 @@ mod tests {
             assert_eq!(parse_post_remat_policy(Some(v)), PostRematPolicy::Strict, "{v:?}");
         }
 
-        // Legacy `IDxcOptimizer` mode (`LARP_RUST_DXC_OPT=0`) keeps LowPressure/Standard/PostRemat.
-        with_rust_dxc_opt(false, || {
-            assert_eq!(select_mode(true, false, 32, PostRematPolicy::Off), DxcOptMode::LowPressure);
-            assert_eq!(select_mode(true, true, 32, PostRematPolicy::Off), DxcOptMode::Standard);
-            assert_eq!(select_mode(false, false, 32, PostRematPolicy::Cleanup), DxcOptMode::LowPressure);
-            assert_eq!(select_mode(false, false, 64, PostRematPolicy::Strict), DxcOptMode::Standard);
-            assert_eq!(select_mode(true, false, 32, PostRematPolicy::Cleanup), DxcOptMode::PostRemat);
-            assert_eq!(select_mode(true, true, 96, PostRematPolicy::Cleanup), DxcOptMode::PostRemat);
-            assert_eq!(select_mode(true, true, 96, PostRematPolicy::Strict), DxcOptMode::PostRematStrict);
-        });
-        // Default-ON `LARP_RUST_DXC_OPT=1` skips post-remat DXC; `LARP_RUST_FINALIZE=1`
-        // bypasses `dxcompiler.dll` completely while `=0` falls back to `RustPreRematEmit`.
-        with_rust_dxc_opt(true, || {
-            assert_eq!(select_mode(true, false, 32, PostRematPolicy::Off), DxcOptMode::SkipPostRemat);
-            assert_eq!(select_mode(true, true, 96, PostRematPolicy::Strict), DxcOptMode::SkipPostRemat);
-            with_rust_finalize(true, || {
-                assert_eq!(select_mode(false, false, 32, PostRematPolicy::Off), DxcOptMode::RustFinalize);
-                assert_eq!(select_mode(false, true, 64, PostRematPolicy::Off), DxcOptMode::RustFinalize);
+        // Legacy `IDxcOptimizer` mode (`LARP_ALLOW_DXC_FALLBACK=1` + `LARP_RUST_DXC_OPT=0`)
+        // keeps LowPressure/Standard/PostRemat strictly as an explicit diagnostic escape hatch.
+        with_allow_dxc_fallback(true, || {
+            with_rust_dxc_opt(false, || {
+                assert_eq!(select_mode(true, false, 32, PostRematPolicy::Off), DxcOptMode::LowPressure);
+                assert_eq!(select_mode(true, true, 32, PostRematPolicy::Off), DxcOptMode::Standard);
+                assert_eq!(select_mode(false, false, 32, PostRematPolicy::Cleanup), DxcOptMode::LowPressure);
+                assert_eq!(select_mode(false, false, 64, PostRematPolicy::Strict), DxcOptMode::Standard);
+                assert_eq!(select_mode(true, false, 32, PostRematPolicy::Cleanup), DxcOptMode::PostRemat);
+                assert_eq!(select_mode(true, true, 96, PostRematPolicy::Cleanup), DxcOptMode::PostRemat);
+                assert_eq!(select_mode(true, true, 96, PostRematPolicy::Strict), DxcOptMode::PostRematStrict);
             });
-            with_rust_finalize(false, || {
-                assert_eq!(select_mode(false, false, 32, PostRematPolicy::Off), DxcOptMode::RustPreRematEmit);
-                assert_eq!(select_mode(false, true, 64, PostRematPolicy::Off), DxcOptMode::RustPreRematEmit);
+            with_rust_dxc_opt(true, || {
+                assert_eq!(select_mode(true, false, 32, PostRematPolicy::Off), DxcOptMode::SkipPostRemat);
+                assert_eq!(select_mode(true, true, 96, PostRematPolicy::Strict), DxcOptMode::SkipPostRemat);
+                with_rust_finalize(true, || {
+                    assert_eq!(select_mode(false, false, 32, PostRematPolicy::Off), DxcOptMode::RustFinalize);
+                    assert_eq!(select_mode(false, true, 64, PostRematPolicy::Off), DxcOptMode::RustFinalize);
+                });
+                with_rust_finalize(false, || {
+                    assert_eq!(select_mode(false, false, 32, PostRematPolicy::Off), DxcOptMode::RustPreRematEmit);
+                    assert_eq!(select_mode(false, true, 64, PostRematPolicy::Off), DxcOptMode::RustPreRematEmit);
+                });
             });
         });
         assert_eq!(DxcOptMode::RustFinalize.pass_names(), &[] as &[&str]);
@@ -1624,11 +1789,14 @@ mod tests {
         if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
             v.validate(&mut rf_dxil).expect("RustFinalize output with dead CBV failed dxil.dll validation");
         }
-        // Fingerprint must also change when `LARP_RUST_FINALIZE` toggles.
+        // Fingerprint must also change when `LARP_RUST_FINALIZE` or `LARP_ALLOW_DXC_FALLBACK` toggles.
         let dummy_rf = Path::new("nonexistent-dxcompiler.dll");
         let fp_rf_on = with_rust_finalize(true, || fingerprint_for_policy(dummy_rf, PostRematPolicy::Off));
         let fp_rf_off = with_rust_finalize(false, || fingerprint_for_policy(dummy_rf, PostRematPolicy::Off));
         assert_ne!(fp_rf_on, fp_rf_off);
+        let fp_fb_off = with_allow_dxc_fallback(false, || fingerprint_for_policy(dummy_rf, PostRematPolicy::Off));
+        let fp_fb_on = with_allow_dxc_fallback(true, || fingerprint_for_policy(dummy_rf, PostRematPolicy::Off));
+        assert_ne!(fp_fb_off, fp_fb_on);
 
         let forbidden_post_remat = [
             "-early-cse",
@@ -1671,5 +1839,74 @@ mod tests {
         assert_ne!(fp_off, fp_clean);
         assert_ne!(fp_off, fp_strict);
         assert_ne!(fp_clean, fp_strict);
+    }
+
+    #[test]
+    fn default_pure_rust_finalizer_zero_dxc_fallback_all_profiles() {
+        assert!(!allow_dxc_fallback(), "LARP_ALLOW_DXC_FALLBACK must default OFF");
+        assert!(!enabled(), "dxc_opt::enabled() must be false without LARP_ALLOW_DXC_FALLBACK=1");
+        assert!(!active(), "dxc_opt::active() must be false without LARP_ALLOW_DXC_FALLBACK=1");
+
+        // Every combination of switches, policies, remat, RT Proceed, and VGPR pressure
+        // must route purely to Rust (`SkipPostRemat` / `RustFinalize`) by default.
+        for rust_opt in [false, true] {
+            for rust_fin in [false, true] {
+                for policy in [PostRematPolicy::Off, PostRematPolicy::Cleanup, PostRematPolicy::Strict] {
+                    for has_rt in [false, true] {
+                        for vgprs in [16usize, 96usize] {
+                            let mode_no_remat = with_rust_dxc_opt(rust_opt, || {
+                                with_rust_finalize(rust_fin, || {
+                                    select_mode(false, has_rt, vgprs, policy)
+                                })
+                            });
+                            assert_eq!(mode_no_remat, DxcOptMode::RustFinalize);
+                            let mode_remat = with_rust_dxc_opt(rust_opt, || {
+                                with_rust_finalize(rust_fin, || {
+                                    select_mode(true, has_rt, vgprs, policy)
+                                })
+                            });
+                            assert_eq!(mode_remat, DxcOptMode::SkipPostRemat);
+                        }
+                    }
+                }
+            }
+        }
+
+        let before = tls_phase4_stats();
+        let before_runs = TEST_TLS_DXC_RUNS.get();
+        let before_global = finalize_summary();
+        let dummy_hdr = [0u8; 24];
+        for mode in [
+            DxcOptMode::Standard,
+            DxcOptMode::LowPressure,
+            DxcOptMode::PostRemat,
+            DxcOptMode::PostRematStrict,
+            DxcOptMode::RustPreRematEmit,
+            DxcOptMode::SkipPostRemat,
+            DxcOptMode::RustFinalize,
+        ] {
+            assert!(
+                optimize_with_sfi0_mode(b"BC\xC0\xDE\0\0\0\0", &dummy_hdr, mode).is_none(),
+                "mode {mode:?} must not invoke dxcompiler.dll when LARP_ALLOW_DXC_FALLBACK is off"
+            );
+        }
+
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let a = s.m.i32(7);
+        let c = s.m.i32(9);
+        let _ = s.m.bin(b, crate::emit::bitcode::Bin::Add, a, c);
+        s.m.terminate(b, crate::emit::bitcode::Term::Ret);
+        let mut dxil = s.finish();
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut dxil).expect("default pure-Rust finalizer output failed dxil.dll validation");
+        }
+
+        let after = tls_phase4_stats();
+        assert_eq!(TEST_TLS_DXC_RUNS.get(), before_runs, "dxcompiler.dll must never execute by default");
+        assert_eq!(after.dxc_fallback_count, before.dxc_fallback_count, "dxc_fallback_count must stay 0");
+        assert_eq!(after.rust_finalize_ok, before.rust_finalize_ok + 1, "rust_finalize_ok must increment");
+        assert!(finalize_summary().rust_finalize_ok > before_global.rust_finalize_ok);
     }
 }
