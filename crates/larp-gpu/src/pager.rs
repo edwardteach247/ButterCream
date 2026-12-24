@@ -909,8 +909,36 @@ struct BlockGenMeta {
 
 static BLOCK_GEN: OnceLock<BlockGenMeta> = OnceLock::new();
 static NEXT_BLOCK_GEN: AtomicU64 = AtomicU64::new(1);
-static PAGER_DECOMMIT_GPU_PAGES: AtomicU64 = AtomicU64::new(0);
 static PAGER_DECOMMIT_GPU_BYTES: AtomicU64 = AtomicU64::new(0);
+static PAGER_GPU_SKIP_NOT_GPU_BLOCK: AtomicU64 = AtomicU64::new(0);
+static PAGER_GPU_SKIP_CPU_LOCKED: AtomicU64 = AtomicU64::new(0);
+static PAGER_GPU_SKIP_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free query for whether the 64 KiB arena page containing `at` already
+/// has any 4 KiB sub-page marked soft-decommitted (`SOFT_SUB_MASK != 0`).
+#[inline]
+pub(crate) fn page_has_any_soft_decommit(at: usize) -> bool {
+    let Some(sm) = SOFT_META.get() else {
+        return false;
+    };
+    let Some(off) = at.checked_sub(sm.base) else {
+        return false;
+    };
+    let p64 = off >> 16;
+    if p64 >= sm.pages {
+        return false;
+    }
+    (sm.meta[p64].load(Ordering::Acquire) & SOFT_SUB_MASK) != 0
+}
+
+/// Stage 0 `(not_gpu_block, cpu_locked, in_flight)` skip counts for `try_decommit_gpu_only_pages`.
+pub(crate) fn gpu_only_skip_stats() -> (u64, u64, u64) {
+    (
+        PAGER_GPU_SKIP_NOT_GPU_BLOCK.load(Relaxed),
+        PAGER_GPU_SKIP_CPU_LOCKED.load(Relaxed),
+        PAGER_GPU_SKIP_IN_FLIGHT.load(Relaxed),
+    )
+}
 
 #[inline]
 fn next_block_gen() -> u64 {
@@ -1069,6 +1097,13 @@ pub(crate) fn try_decommit_gpu_only_pages(at: usize, len: usize) -> u64 {
                 let already = (sm.meta[p64 as usize].load(Ordering::Acquire) & SOFT_SUB_MASK) == SOFT_SUB_MASK;
                 let cpu_locked = is_page_cpu_locked(p64 as usize);
                 let in_flight = is_gpu_block && !already && !cpu_locked && State::written_range(p_addr, PAGE);
+                if !is_gpu_block {
+                    PAGER_GPU_SKIP_NOT_GPU_BLOCK.fetch_add(1, Relaxed);
+                } else if cpu_locked {
+                    PAGER_GPU_SKIP_CPU_LOCKED.fetch_add(1, Relaxed);
+                } else if in_flight {
+                    PAGER_GPU_SKIP_IN_FLIGHT.fetch_add(1, Relaxed);
+                }
                 let info = PageDecommitInfo {
                     is_gpu_block,
                     is_full_64k: (p_addr & (PAGE - 1)) == 0,
@@ -1095,22 +1130,22 @@ pub(crate) fn try_decommit_gpu_only_pages(at: usize, len: usize) -> u64 {
         return 0;
     }
     let mut queued = 0u64;
-    let mut queued_pages = 0u64;
     let mut run_start = 0usize;
     let mut run_end = 0usize;
     let mut run_marked: Vec<(u64, u64)> = Vec::new();
-    let mut flush_run = |rs: usize, re: usize, marked: &mut Vec<(u64, u64)>| {
+    let flush_run = |rs: usize, re: usize, marked: &mut Vec<(u64, u64)>| -> u64 {
+        let mut flushed = 0u64;
         if re > rs {
             let bytes = enqueue_soft_decommit_inner(rs, re - rs, true);
             if bytes > 0 {
-                queued += bytes;
-                queued_pages += bytes / PAGE as u64;
+                flushed = bytes;
             } else if !marked.is_empty() {
                 // Never leave `p.decommitted = true` when enqueueing returned 0.
                 crate::pieces::unmark_gpu_only_pieces(marked);
             }
         }
         marked.clear();
+        flushed
     };
     for (p_addr, expected_gen) in candidates {
         // Re-verify block generation and CPU-lock state before marking pieces.
@@ -1121,21 +1156,46 @@ pub(crate) fn try_decommit_gpu_only_pages(at: usize, len: usize) -> u64 {
         if is_page_cpu_locked(p64) || State::written_range(p_addr, PAGE) {
             continue;
         }
-        let Some(newly_marked) = crate::pieces::try_mark_gpu_only_page_decommitted(p_addr, PAGE) else {
+        let already_soft_mask = (sm.meta[p64].load(Ordering::Acquire) & SOFT_SUB_MASK) as u16;
+        if already_soft_mask == SOFT_SUB_MASK as u16 {
+            continue;
+        }
+        let Some(plan) =
+            crate::pieces::try_mark_gpu_only_page_decommitted(p_addr, PAGE, already_soft_mask)
+        else {
             continue;
         };
-        if run_end == p_addr {
-            run_end = p_addr + PAGE;
+        if plan.ranges.len() == 1 && plan.ranges[0] == (p_addr, p_addr + PAGE) {
+            if run_end == p_addr {
+                run_end = p_addr + PAGE;
+            } else {
+                queued += flush_run(run_start, run_end, &mut run_marked);
+                run_start = p_addr;
+                run_end = p_addr + PAGE;
+            }
+            run_marked.extend(plan.newly_marked);
         } else {
-            flush_run(run_start, run_end, &mut run_marked);
-            run_start = p_addr;
-            run_end = p_addr + PAGE;
+            // Mixed texture + pure-GPU 64 KiB page: flush any full-64 KiB run first
+            // and enqueue strictly the pure-GPU 4 KiB sub-ranges without touching
+            // already-soft-decommitted texture sub-pages.
+            queued += flush_run(run_start, run_end, &mut run_marked);
+            run_start = 0;
+            run_end = 0;
+            let mut page_queued = 0u64;
+            for (ra, rb) in plan.ranges {
+                if rb > ra {
+                    page_queued += enqueue_soft_decommit_inner(ra, rb - ra, true);
+                }
+            }
+            if page_queued > 0 {
+                queued += page_queued;
+            } else if !plan.newly_marked.is_empty() {
+                crate::pieces::unmark_gpu_only_pieces(&plan.newly_marked);
+            }
         }
-        run_marked.extend(newly_marked);
     }
-    flush_run(run_start, run_end, &mut run_marked);
+    queued += flush_run(run_start, run_end, &mut run_marked);
     if queued > 0 {
-        PAGER_DECOMMIT_GPU_PAGES.fetch_add(queued_pages, Relaxed);
         PAGER_DECOMMIT_GPU_BYTES.fetch_add(queued, Relaxed);
         crate::pieces::maybe_log_mem_singletruth();
     }
@@ -1151,10 +1211,8 @@ pub(crate) fn decommit_stage0_stats() -> (u64, u64) {
 
 /// Stage 0 `(gpu_only_64k_pages, gpu_only_mib)` queued by `try_decommit_gpu_only_pages`.
 pub(crate) fn gpu_only_decommit_stage0_stats() -> (u64, u64) {
-    (
-        PAGER_DECOMMIT_GPU_PAGES.load(Relaxed),
-        PAGER_DECOMMIT_GPU_BYTES.load(Relaxed) >> 20,
-    )
+    let bytes = PAGER_DECOMMIT_GPU_BYTES.load(Relaxed);
+    (bytes / PAGE as u64, bytes >> 20)
 }
 
 /// Geometry soft-decommit toggle (`LARP_DECOMMIT_GEOMETRY`, default OFF: RAGE CPU
@@ -4834,14 +4892,16 @@ pub(crate) fn line(frames: f64) {
     let (m_no_gen, m_kind, m_bind, m_partial, m_reverse, m_not_uploaded) =
         crate::pieces::dedup_miss_stage0_stats();
     let (decommit_pages, decommit_mib) = decommit_stage0_stats();
+    let (gpu_only_pages, gpu_only_mib) = gpu_only_decommit_stage0_stats();
+    let (skip_not_gpu, skip_cpu_lock, skip_inflight) = gpu_only_skip_stats();
     tracing::debug!(
         "mem_singletruth: pieces_dedup_hits={dedup_hits} pieces_dedup_bytes={dedup_bytes} \
          dedup_miss_no_gen={m_no_gen} dedup_miss_kind={m_kind} dedup_miss_bind={m_bind} \
          dedup_miss_partial={m_partial} dedup_miss_reverse={m_reverse} dedup_miss_not_uploaded={m_not_uploaded} \
          pager_decommit_pages={decommit_pages} pager_decommit_mib={decommit_mib} \
-         gpu_only_pages={} gpu_only_mib={}",
-        PAGER_DECOMMIT_GPU_PAGES.load(Relaxed),
-        PAGER_DECOMMIT_GPU_BYTES.load(Relaxed) >> 20,
+         gpu_only_pages={gpu_only_pages} gpu_only_mib={gpu_only_mib} \
+         gpu_only_skip_not_gpu={skip_not_gpu} gpu_only_skip_cpu_lock={skip_cpu_lock} \
+         gpu_only_skip_inflight={skip_inflight}",
     );
     tracing::debug!(
         "streamed memory per frame (the layer's allocator): handed out {:.1} CPU blocks, {:.1} GPU blocks, {:.1} CPU \
