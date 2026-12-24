@@ -29,11 +29,12 @@ use super::frame_arena::{
 use super::frame_compiler::{
     self, BIND_CMP_CBV, BIND_CMP_SRV, BIND_CMP_TABLE, BIND_CMP_UAV, BIND_GFX_CBV, BIND_GFX_SRV,
     BIND_GFX_TABLE, BIND_GFX_UAV, COPY_KIND_BUFFER_REGION, COPY_KIND_CLEAR_DSV,
-    COPY_KIND_CLEAR_RTV, COPY_KIND_DISCARD_RESOURCE, COPY_KIND_EXECUTE_INDIRECT,
-    COPY_KIND_RESOURCE, COPY_KIND_TEXTURE_REGION, CopyTextureRegionPod, DISPATCH_FLAG_MESH,
-    ExecuteIndirectPod, HandleRemapper, IndexBufferViewPod, POD_HANDLE_NONE, ROOT_STAGE_CMP,
-    ReplaySink, ScissorPod, VertexBufferViewPod, ViewSnapshotKey, ViewportPod, dsv_snapshot_key,
-    rtv_snapshot_key,
+    COPY_KIND_CLEAR_RTV, COPY_KIND_CLEAR_UAV_FLOAT, COPY_KIND_CLEAR_UAV_UINT,
+    COPY_KIND_DISCARD_RESOURCE, COPY_KIND_EXECUTE_INDIRECT, COPY_KIND_RESOLVE, COPY_KIND_RESOURCE,
+    COPY_KIND_TEXTURE_REGION, CopyTextureRegionPod, DISPATCH_FLAG_MESH, ExecuteIndirectPod,
+    HandleRemapper, IndexBufferViewPod, POD_HANDLE_NONE, ROOT_STAGE_CMP, ReplaySink, ResolvePod,
+    ScissorPod, VertexBufferViewPod, ViewSnapshotKey, ViewportPod, dsv_snapshot_key,
+    rtv_snapshot_key, uav_snapshot_key,
 };
 use super::FastMap;
 
@@ -59,8 +60,17 @@ pub(crate) struct DsvSnapshot {
     pub(crate) desc: Option<D3D12_DEPTH_STENCIL_VIEW_DESC>,
 }
 
+/// Immutable `(ID3D12Resource, UAV desc)` snapshot materialized into a dedicated
+/// non-shader-visible CPU CBV/SRV/UAV heap pinned until GPU fence land (never
+/// reusing per-thread scratch descriptor slots across deferred replay!).
+#[derive(Clone)]
+pub(crate) struct UavSnapshot {
+    pub(crate) resource: ID3D12Resource,
+    pub(crate) desc: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+}
+
 /// Strong COM side-table keeping every pipeline state, root signature, heap,
-/// resource, command signature, and immutable CPU RTV/DSV heap alive until its
+/// resource, command signature, and immutable CPU RTV/DSV/UAV heap alive until its
 /// retired physical batch lands on the GPU (`on_fence_land`).
 #[derive(Default)]
 pub(crate) struct PodReplayResources {
@@ -71,10 +81,13 @@ pub(crate) struct PodReplayResources {
     pub(crate) cmd_sigs: Vec<ID3D12CommandSignature>,
     pub(crate) rtv_snapshots: Vec<RtvSnapshot>,
     pub(crate) dsv_snapshots: Vec<DsvSnapshot>,
+    pub(crate) uav_snapshots: Vec<UavSnapshot>,
     pub(crate) rtv_heap: Option<ID3D12DescriptorHeap>,
     pub(crate) rtv_handle_ptrs: Vec<usize>,
     pub(crate) dsv_heap: Option<ID3D12DescriptorHeap>,
     pub(crate) dsv_handle_ptrs: Vec<usize>,
+    pub(crate) uav_heap: Option<ID3D12DescriptorHeap>,
+    pub(crate) uav_handle_ptrs: Vec<usize>,
 }
 
 /// Allocates at most one non-shader-visible CPU RTV heap and one CPU DSV heap
@@ -137,6 +150,35 @@ fn materialize_descriptor_heaps(
             res.dsv_handle_ptrs.push(handle.ptr);
         }
         res.dsv_heap = Some(heap);
+    }
+    if !res.uav_snapshots.is_empty() && res.uav_heap.is_none() {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: res.uav_snapshots.len() as u32,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: live device; CPU-only CBV/SRV/UAV heap stays pinned inside `Arc<PodReplayResources>`.
+        let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc)? };
+        let inc = unsafe {
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        } as usize;
+        let base = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        res.uav_handle_ptrs.clear();
+        res.uav_handle_ptrs.reserve(res.uav_snapshots.len());
+        for (i, snap) in res.uav_snapshots.iter().enumerate() {
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + i * inc };
+            unsafe {
+                device.CreateUnorderedAccessView(
+                    &snap.resource,
+                    None::<&ID3D12Resource>,
+                    snap.desc.as_ref().map(|d| d as *const _),
+                    handle,
+                );
+            }
+            res.uav_handle_ptrs.push(handle.ptr);
+        }
+        res.uav_heap = Some(heap);
     }
     Ok(())
 }
@@ -984,6 +1026,9 @@ impl ReplaySink for D3d12ReplaySink {
             COPY_KIND_TEXTURE_REGION => "copy_texture_region",
             COPY_KIND_CLEAR_RTV => "clear_rtv",
             COPY_KIND_CLEAR_DSV => "clear_dsv",
+            COPY_KIND_CLEAR_UAV_UINT => "clear_uav_uint",
+            COPY_KIND_CLEAR_UAV_FLOAT => "clear_uav_float",
+            COPY_KIND_RESOLVE => "resolve",
             COPY_KIND_EXECUTE_INDIRECT => "execute_indirect",
             COPY_KIND_DISCARD_RESOURCE => "discard_resource",
             _ => "copy_other",
@@ -1219,6 +1264,119 @@ impl ReplaySink for D3d12ReplaySink {
                 };
                 // SAFETY: open list; resource pinned in `self.resources`.
                 unsafe { list7.DiscardResource(res, region.as_ref().map(|r| r as *const _)) };
+            }
+            COPY_KIND_CLEAR_UAV_UINT | COPY_KIND_CLEAR_UAV_FLOAT => {
+                if payload.len() < 32 {
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
+                    return;
+                }
+                let (Some(&cpu_ptr), Some(res)) = (
+                    self.resources.uav_handle_ptrs.get(op.dst_addr as usize),
+                    self.resources.resources.get(op.src_addr as usize),
+                ) else {
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
+                    return;
+                };
+                let gpu_ptr = u64::from_ne_bytes(payload[0..8].try_into().unwrap());
+                let rect_count = u32::from_ne_bytes(payload[8..12].try_into().unwrap()) as usize;
+                let need_bytes = 32usize.saturating_add(rect_count.saturating_mul(16));
+                if payload.len() < need_bytes {
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
+                    return;
+                }
+                let mut rects = Vec::<RECT>::with_capacity(rect_count);
+                for i in 0..rect_count {
+                    let off = 32 + i * 16;
+                    rects.push(RECT {
+                        left: i32::from_ne_bytes(payload[off..off + 4].try_into().unwrap()),
+                        top: i32::from_ne_bytes(payload[off + 4..off + 8].try_into().unwrap()),
+                        right: i32::from_ne_bytes(payload[off + 8..off + 12].try_into().unwrap()),
+                        bottom: i32::from_ne_bytes(payload[off + 12..off + 16].try_into().unwrap()),
+                    });
+                }
+                let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_ptr };
+                let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_ptr };
+                if op.kind == COPY_KIND_CLEAR_UAV_UINT {
+                    let vals = [
+                        u32::from_ne_bytes(payload[16..20].try_into().unwrap()),
+                        u32::from_ne_bytes(payload[20..24].try_into().unwrap()),
+                        u32::from_ne_bytes(payload[24..28].try_into().unwrap()),
+                        u32::from_ne_bytes(payload[28..32].try_into().unwrap()),
+                    ];
+                    // SAFETY: open list; CPU UAV handle & resource pinned in `self.resources`;
+                    // GPU descriptor slot lives inside the currently bound shader-visible heap.
+                    unsafe { list7.ClearUnorderedAccessViewUint(gpu, cpu, res, &vals, &rects) };
+                } else {
+                    let vals = [
+                        f32::from_ne_bytes(payload[16..20].try_into().unwrap()),
+                        f32::from_ne_bytes(payload[20..24].try_into().unwrap()),
+                        f32::from_ne_bytes(payload[24..28].try_into().unwrap()),
+                        f32::from_ne_bytes(payload[28..32].try_into().unwrap()),
+                    ];
+                    // SAFETY: open list; CPU UAV handle & resource pinned in `self.resources`.
+                    unsafe { list7.ClearUnorderedAccessViewFloat(gpu, cpu, res, &vals, &rects) };
+                }
+            }
+            COPY_KIND_RESOLVE => {
+                let (Some(dst), Some(src)) = (
+                    self.resources.resources.get(op.dst_addr as usize),
+                    self.resources.resources.get(op.src_addr as usize),
+                ) else {
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
+                    return;
+                };
+                if payload.len() < std::mem::size_of::<ResolvePod>() {
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
+                    return;
+                }
+                let mut rp = ResolvePod::default();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        payload.as_ptr(),
+                        std::ptr::from_mut(&mut rp).cast::<u8>(),
+                        std::mem::size_of::<ResolvePod>(),
+                    );
+                }
+                let fmt = DXGI_FORMAT(rp.format as i32);
+                // SAFETY: open list; both `dst` and `src` COM resources pinned in `self.resources`.
+                unsafe {
+                    if rp.has_rect != 0 {
+                        let rect = RECT {
+                            left: rp.rect.left,
+                            top: rp.rect.top,
+                            right: rp.rect.right,
+                            bottom: rp.rect.bottom,
+                        };
+                        list7.ResolveSubresourceRegion(
+                            dst,
+                            rp.dst_sub,
+                            0,
+                            0,
+                            src,
+                            rp.src_sub,
+                            Some(&rect),
+                            fmt,
+                            D3D12_RESOLVE_MODE_AVERAGE,
+                        );
+                    } else {
+                        list7.ResolveSubresource(dst, rp.dst_sub, src, rp.src_sub, fmt);
+                    }
+                }
             }
             _ => {}
         }
@@ -1487,6 +1645,7 @@ struct StreamRemap {
     cmd_sigs: Vec<u64>,
     rtvs: Vec<u64>,
     dsvs: Vec<u64>,
+    uavs: Vec<u64>,
 }
 
 struct MergedRemapper {
@@ -1543,6 +1702,13 @@ impl HandleRemapper for MergedRemapper {
             .and_then(|m| m.dsvs.get(key as usize).copied())
             .unwrap_or(POD_HANDLE_NONE)
     }
+    #[inline(always)]
+    fn map_uav(&self, stream_idx: usize, key: u64) -> u64 {
+        self.maps
+            .get(stream_idx)
+            .and_then(|m| m.uavs.get(key as usize).copied())
+            .unwrap_or(POD_HANDLE_NONE)
+    }
 }
 
 fn intern_by_key<T: Clone>(
@@ -1584,6 +1750,7 @@ fn merge_pod_resources(inputs: &[PodRunInput]) -> (PodReplayResources, MergedRem
     let mut sig_dedup = FastMap::<usize, u64>::default();
     let mut rtv_dedup = FastMap::<ViewSnapshotKey, u64>::default();
     let mut dsv_dedup = FastMap::<ViewSnapshotKey, u64>::default();
+    let mut uav_dedup = FastMap::<ViewSnapshotKey, u64>::default();
     let mut maps = Vec::with_capacity(inputs.len());
     for input in inputs {
         let mut sr = StreamRemap {
@@ -1594,6 +1761,7 @@ fn merge_pod_resources(inputs: &[PodRunInput]) -> (PodReplayResources, MergedRem
             cmd_sigs: Vec::with_capacity(input.resources.cmd_sigs.len()),
             rtvs: Vec::with_capacity(input.resources.rtv_snapshots.len()),
             dsvs: Vec::with_capacity(input.resources.dsv_snapshots.len()),
+            uavs: Vec::with_capacity(input.resources.uav_snapshots.len()),
         };
         for p in &input.resources.psos {
             sr.psos.push(intern_by_key(p.as_raw() as usize, p, &mut merged.psos, &mut pso_dedup));
@@ -1632,6 +1800,10 @@ fn merge_pod_resources(inputs: &[PodRunInput]) -> (PodReplayResources, MergedRem
         for dsv in &input.resources.dsv_snapshots {
             let key = dsv_snapshot_key(&dsv.resource, dsv.desc.as_ref());
             sr.dsvs.push(intern_view_by_key(key, dsv, &mut merged.dsv_snapshots, &mut dsv_dedup));
+        }
+        for uav in &input.resources.uav_snapshots {
+            let key = uav_snapshot_key(&uav.resource, uav.desc.as_ref());
+            sr.uavs.push(intern_view_by_key(key, uav, &mut merged.uav_snapshots, &mut uav_dedup));
         }
         maps.push(sr);
     }
@@ -1959,7 +2131,10 @@ pub(crate) fn build_pod_stream_pass_specs(
                         }
                         if matches!(
                             c.kind,
-                            COPY_KIND_CLEAR_RTV | COPY_KIND_CLEAR_DSV | COPY_KIND_EXECUTE_INDIRECT
+                            COPY_KIND_CLEAR_RTV
+                                | COPY_KIND_CLEAR_DSV
+                                | COPY_KIND_EXECUTE_INDIRECT
+                                | COPY_KIND_RESOLVE
                         ) {
                             saw_non_compute_state = true;
                         }
@@ -2120,6 +2295,7 @@ pub(crate) fn replay_contiguous_pod_runs_inner(
     }
     let merged_res = Arc::new(merged_res);
     let streams: Vec<PodStream> = inputs.into_iter().map(|i| i.stream).collect();
+    frame_compiler::maybe_dump_bcpod(&streams, crate::frame::current());
 
     // V7-E2: optional POD-level async-compute pass extraction onto a COMPUTE-typed
     // physical command list (`LARP_RG_ASYNC_OVERLAP=1`), never mixing queue types.
@@ -2161,6 +2337,7 @@ pub(crate) fn replay_contiguous_pod_runs_inner(
                     fn map_cmd_sig(&self, s: usize, k: u64) -> u64 { self.inner.map_cmd_sig(s + self.off, k) }
                     fn map_rtv(&self, s: usize, k: u64) -> u64 { self.inner.map_rtv(s + self.off, k) }
                     fn map_dsv(&self, s: usize, k: u64) -> u64 { self.inner.map_dsv(s + self.off, k) }
+                    fn map_uav(&self, s: usize, k: u64) -> u64 { self.inner.map_uav(s + self.off, k) }
                 }
                 let mut sink =
                     D3d12ReplaySink::new(device.clone(), kind, submission, Arc::clone(&merged_res));
