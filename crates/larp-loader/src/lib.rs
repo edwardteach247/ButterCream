@@ -51,8 +51,9 @@ mod hooks;
 mod parachute_guard;
 mod script_guard;
 mod script_report;
-pub mod prepare;
+mod prepare;
 pub mod ps5_rumble;
+mod relay;
 pub mod rt_bvh_heap;
 pub mod vehicle_notch;
 pub mod vtable_guard;
@@ -83,7 +84,12 @@ pub use script_report::report_script_faults;
 pub use after::{after_routine_panics, after_unpaired, call_after};
 #[cfg(windows)]
 pub use console_insn::patches_start;
-pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace, whole_instructions};
+pub use detour::{
+    AtomicRelayHook, DetourError, RelayPatchPlan, RelayStats, RelayZone, call_site, call_stub,
+    detour, log_relay_stats, near_data, patch, plan_relay_patch, plan_relay_patch_bytes,
+    record_verify_mismatch, relay_stats, replace, whole_instructions,
+};
+pub use larp_titledb::{self, HookMode};
 pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};

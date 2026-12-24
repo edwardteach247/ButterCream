@@ -66,7 +66,24 @@ pub enum DetourError {
     Reach(usize),
     #[error("the code at {0:#x} cannot be made writable")]
     Protect(usize),
+    #[error("function prologue is too short ({0} bytes) for a relay jump")]
+    TooShort(usize),
+    #[error("an incoming branch targets {0:#x} inside the stolen prologue bytes")]
+    IncomingBranch(usize),
+    #[error("unsupported relocation or call placement at +{0:#x}")]
+    UnsupportedRelocation(usize),
+    #[error("failed to register synthetic .pdata unwind metadata for {0:#x}")]
+    UnwindFailed(usize),
+    #[error("relay code zone is already sealed")]
+    AlreadySealed,
+    #[error("target address {0:#x} is not a mapped executable function start")]
+    InvalidTarget(usize),
 }
+
+pub use crate::relay::{
+    AtomicRelayHook, RelayPatchPlan, RelayStats, RelayZone, log_relay_stats, plan_relay_patch,
+    plan_relay_patch_bytes, record_verify_mismatch, relay_stats,
+};
 
 /// Puts `hook` in place of the function at `target`, whose first bytes are
 /// `displaced`, and stores in `original` what to call for the function as
