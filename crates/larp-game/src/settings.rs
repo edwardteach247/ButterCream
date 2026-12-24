@@ -401,7 +401,6 @@ const QUALITY_TO_HIGH: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 
 const DIRECTIONAL_SHADOW_QUALITY: &[Choice] = &[c("low", 1.0), c("medium", 0.0), c("high", 2.0), c("ultra", 3.0)];
 /// Normalized `[0.0..=1.0]` float quality scale (values above `1.0` are clamped by the title).
 const UNIT_FLOAT: &[Choice] = &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)];
-const QUALITY_MEDIUM_UP: &[Choice] = &[c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 /// Ray-tracing structure quality also offers level 4 (`ultra+`, `13-larp-rt` / `sov87/larp-rt-ultra`).
 const BVH_QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0), c("ultra+", 4.0)];
 
@@ -1432,7 +1431,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun: Medium at least when RT is full (Low left blocky shadows).", 0x588, Kind::I32, QUALITY_MEDIUM_UP, When::Now),
+    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun (Low matches stock Series X for max FPS; Medium+ sharpens shadow edges).", 0x588, Kind::I32, QUALITY, When::Now),
     // Boot-time local RT shadow pool is 1 slot at Low vs 33 at Medium+ (`12-funk-larp f4785db`, W11A-21).
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title sizes the local RT shadow pool once at boot (1 slot at Low, 33 at Medium+)")),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
@@ -1746,5 +1745,20 @@ mod level_tests {
                 assert!(pair[0].1 <= pair[1].0, "offset collision: {pair:?}");
             }
         }
+    }
+
+    #[test]
+    fn rt_directional_shadows_exposes_low_through_ultra() {
+        let rt_sun = SETTINGS
+            .iter()
+            .find(|s| s.key == "rt_directional_shadows")
+            .expect("rt_directional_shadows");
+        assert_eq!(rt_sun.target, field(0x588, Kind::I32));
+        assert_eq!(rt_sun.choices, QUALITY);
+        assert_eq!(
+            rt_sun.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            vec![("low", 0.0), ("medium", 1.0), ("high", 2.0), ("ultra", 3.0)]
+        );
+        assert_eq!(rt_sun.when, super::When::Now);
     }
 }
