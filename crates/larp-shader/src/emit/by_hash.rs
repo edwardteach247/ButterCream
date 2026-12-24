@@ -1451,7 +1451,6 @@ const LAMP_PROFILES_TAG: u64 = 56;
 const LOCAL_VISIBILITY_TAG: u64 = 57;
 const DIFFUSE_GUARD_TAG: u64 = 58;
 const FAST_MATH_DENY_TAG: u64 = 59;
-const HOT4K_TAG: u64 = 0x0048_4f54_344b;
 const USE_RECOMPUTE_TAG: u64 = 0x5553_4552_4543_4f4d;
 
 /// CS_ProjDecalResolve_Vectorized and CS_ProjDecalResolve_Scalarized (64 x 1 x 1, one console
@@ -1925,14 +1924,10 @@ fn rules_for_with_phone(
         f.u64(PASCAL_NO_LIVE_QUADS_TAG);
         any = true;
     }
-    // Wave B2 Blackwell `sm_120` 4K tuning (`hot4k`, `sm120_picks`, `use_recompute`).
+    // Wave B2 Blackwell `sm_120` 4K tuning (`sm120_picks`, `use_recompute`).
     // Strictly inactive on non-Blackwell hosts (`HOST_BLACKWELL=false`) and non-listed hashes.
     {
-        use super::bitcode::opt::{hot4k, sm120_picks, use_recompute};
-        if hot4k::any_for(h) {
-            f.u64(HOT4K_TAG);
-            any = true;
-        }
+        use super::bitcode::opt::{sm120_picks, use_recompute};
         if let Some(tag) = sm120_picks::Pick::of(h).tag() {
             f.u64(tag);
             any = true;
@@ -1965,7 +1960,7 @@ fn scoped_gates(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 23] {
+) -> [(&'static str, bool); 21] {
     let all = program.is_none() || sited;
     let ms = program.as_ref().is_none_or(|p| {
         p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
@@ -1996,8 +1991,6 @@ fn scoped_gates(
     let legacy_bary_exact = legacy_bary && super::legacy::bary_exact();
     let legacy_no_16bit = super::legacy::no_native_16bit();
     let legacy_no_rt = super::legacy::no_rt_miss();
-    let b2_hot4k = super::bitcode::opt::hot4k::any_for(h);
-    let b2_certain = super::bitcode::opt::hot4k::uses_certain_loads(h);
     let b2_picks =
         super::bitcode::opt::sm120_picks::Pick::of(h) != super::bitcode::opt::sm120_picks::Pick::Stock;
     let b2_recompute = ps && super::bitcode::opt::use_recompute::recompute_config(h).is_some();
@@ -2011,8 +2004,6 @@ fn scoped_gates(
         ("emit/join.rs", all || super::hdr_join::cache_tag(h) == Some(41)),
         ("emit/alike.rs", all || alike || wave32_cs64),
         ("emit/bitcode/mesh_fold.rs", all || ms),
-        ("emit/bitcode/opt/certain_loads.rs", b2_certain),
-        ("emit/bitcode/opt/hot4k.rs", b2_hot4k),
         ("emit/bitcode/opt/mesh_fold_v2.rs", all || ms),
         ("emit/bitcode/opt/sm120_picks.rs", b2_picks),
         ("emit/bitcode/opt/use_recompute.rs", b2_recompute),
@@ -2059,7 +2050,7 @@ pub(crate) fn scoped_gates_for_test(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 23] {
+) -> [(&'static str, bool); 21] {
     scoped_gates(h, program, sited, alike)
 }
 
@@ -3029,35 +3020,30 @@ mod wide_tiles_audit {
 
     #[test]
     fn b2_blackwell_passes_stay_isolated_from_non_blackwell_digests() {
-        use super::super::bitcode::opt::{hot4k, sm120_picks, use_recompute};
+        use super::super::bitcode::opt::{sm120_picks, use_recompute};
         let prev_bw = super::super::TEST_HOST_BLACKWELL.replace(None);
         let prev_nv = super::super::lower::TEST_HOST_NVIDIA.replace(Some(true));
         let prev_w = super::super::lower::TEST_HOST_WAVE32.replace(Some(true));
-        let prev_h4k = hot4k::TEST_HOT4K.replace(Some(true));
         let prev_picks = sm120_picks::TEST_SM120_PICKS.replace(Some(true));
         let prev_rec = use_recompute::TEST_USE_RECOMPUTE.replace(Some(use_recompute::RecomputeSwitch::Measured));
 
-        let hot_h = 0x0016_7d58_cc5a_78d7u64; // Plan::Local(24)
         let unsunk_h = 0x6d7f_e774_5ab9_c6d8u64; // Pick::Unsunk
         let unhoist_h = 0xc418_3d3c_bee2_8e8eu64; // Pick::UnsunkUnhoisted
         let rec_h = 0x002e_93a6_cc2a_a355u64; // Reach::TablesWide
         let plain_h = 0x1234_5678_9abc_def0u64;
         let b2_files = [
-            "emit/bitcode/opt/hot4k.rs",
             "emit/bitcode/opt/sm120_picks.rs",
-            "emit/bitcode/opt/certain_loads.rs",
             "emit/bitcode/opt/use_recompute.rs",
             "emit/bitcode/opt/use_recompute/measured.rs",
         ];
 
         // Non-Blackwell host: ZERO digest change vs Blackwell kill-switch-off and ZERO open B2 gates.
-        // (`program = None` opens the 13 pre-existing `all` scoped sources, never any of the 5 B2 files.)
+        // (`program = None` opens the pre-existing `all` scoped sources, never any of the 3 B2 files.)
         super::super::TEST_HOST_BLACKWELL.set(Some(false));
         let mut non_bw_digests = Vec::new();
-        for h in [hot_h, unsunk_h, unhoist_h, rec_h, plain_h] {
+        for h in [unsunk_h, unhoist_h, rec_h, plain_h] {
             let d = rules_for_with_phone(h, &[], Rules::default(), None, None, 0);
             non_bw_digests.push((h, d));
-            assert_eq!(hot4k::plan(h), hot4k::Plan::Stock);
             assert_eq!(sm120_picks::Pick::of(h), sm120_picks::Pick::Stock);
             assert_eq!(use_recompute::recompute_config(h), None);
             let gates = scoped_gates(h, None, false, false);
@@ -3069,28 +3055,23 @@ mod wide_tiles_audit {
 
         // Blackwell host: listed hashes get distinct tags and open only their own gates.
         super::super::TEST_HOST_BLACKWELL.set(Some(true));
-        let d_hot = rules_for_with_phone(hot_h, &[], Rules::default(), None, None, 0);
         let d_unsunk = rules_for_with_phone(unsunk_h, &[], Rules::default(), None, None, 0);
         let d_unhoist = rules_for_with_phone(unhoist_h, &[], Rules::default(), None, None, 0);
         let d_rec = rules_for_with_phone(rec_h, &[], Rules::default(), None, None, 0);
         let d_plain = rules_for_with_phone(plain_h, &[], Rules::default(), None, None, 0);
         assert_eq!(d_plain, base_of(plain_h));
-        assert_ne!(d_hot, base_of(hot_h));
         assert_ne!(d_unsunk, base_of(unsunk_h));
         assert_ne!(d_unhoist, base_of(unhoist_h));
         assert_ne!(d_rec, base_of(rec_h));
         assert_ne!(d_unsunk, d_unhoist);
-        let g_hot = scoped_gates(hot_h, None, false, false);
-        assert!(g_hot.iter().find(|(n, _)| *n == "emit/bitcode/opt/hot4k.rs").unwrap().1);
-        assert!(g_hot.iter().find(|(n, _)| *n == "emit/bitcode/opt/certain_loads.rs").unwrap().1);
-        assert!(!g_hot.iter().find(|(n, _)| *n == "emit/bitcode/opt/sm120_picks.rs").unwrap().1);
-        assert!(!g_hot.iter().find(|(n, _)| *n == "emit/bitcode/opt/use_recompute.rs").unwrap().1);
+        let g_unsunk = scoped_gates(unsunk_h, None, false, false);
+        assert!(g_unsunk.iter().find(|(n, _)| *n == "emit/bitcode/opt/sm120_picks.rs").unwrap().1);
+        assert!(!g_unsunk.iter().find(|(n, _)| *n == "emit/bitcode/opt/use_recompute.rs").unwrap().1);
         let g_rec = scoped_gates(rec_h, None, false, false);
         assert!(g_rec.iter().find(|(n, _)| *n == "emit/bitcode/opt/use_recompute.rs").unwrap().1);
         assert!(g_rec.iter().find(|(n, _)| *n == "emit/bitcode/opt/use_recompute/measured.rs").unwrap().1);
 
         // Kill-switches restore the exact non-Blackwell digest even on Blackwell.
-        hot4k::TEST_HOT4K.set(Some(false));
         sm120_picks::TEST_SM120_PICKS.set(Some(false));
         use_recompute::TEST_USE_RECOMPUTE.set(Some(use_recompute::RecomputeSwitch::Off));
         for (h, base) in non_bw_digests {
@@ -3098,7 +3079,6 @@ mod wide_tiles_audit {
         }
 
         // Also check non-listed hashes stay NO_RULES with all B2 switches enabled on Blackwell.
-        hot4k::TEST_HOT4K.set(Some(true));
         sm120_picks::TEST_SM120_PICKS.set(Some(true));
         use_recompute::TEST_USE_RECOMPUTE.set(Some(use_recompute::RecomputeSwitch::Measured));
         let g_plain = scoped_gates(plain_h, None, false, false);
@@ -3109,7 +3089,6 @@ mod wide_tiles_audit {
         super::super::TEST_HOST_BLACKWELL.set(prev_bw);
         super::super::lower::TEST_HOST_NVIDIA.set(prev_nv);
         super::super::lower::TEST_HOST_WAVE32.set(prev_w);
-        hot4k::TEST_HOT4K.set(prev_h4k);
         sm120_picks::TEST_SM120_PICKS.set(prev_picks);
         use_recompute::TEST_USE_RECOMPUTE.set(prev_rec);
     }

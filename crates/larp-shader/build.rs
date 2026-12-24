@@ -20,8 +20,6 @@ const SCOPED_SOURCES: &[&str] = &[
     "emit/join.rs",
     "emit/alike.rs",
     "emit/bitcode/mesh_fold.rs",
-    "emit/bitcode/opt/certain_loads.rs",
-    "emit/bitcode/opt/hot4k.rs",
     "emit/bitcode/opt/mesh_fold_v2.rs",
     "emit/bitcode/opt/sm120_picks.rs",
     "emit/bitcode/opt/use_recompute.rs",
