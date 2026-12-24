@@ -2065,6 +2065,252 @@ fn is_alpha_blend_pipeline(g: &GraphicsState) -> bool {
         && !additive
 }
 
+/// Conservative `no_depth_stencil_reject` proof for `FN2-MEM.5` / `V7-E2`:
+/// true iff depth bounds and stencil testing are disabled and depth testing
+/// is either disabled or `ALWAYS` (never true if any depth/stencil test can reject).
+#[inline]
+fn compute_no_depth_stencil_reject(depth: &D3D12_DEPTH_STENCIL_DESC, depth_bounds: bool) -> bool {
+    !depth_bounds
+        && !depth.StencilEnable.as_bool()
+        && (!depth.DepthEnable.as_bool() || depth.DepthFunc == D3D12_COMPARISON_FUNC_ALWAYS)
+}
+
+/// Scans a pixel shader DXIL container's `OSG1` (rejecting `SV_Coverage`, sys_val 14)
+/// and LLVM 3.7 module-level `VALUE_SYMTAB_BLOCK` (id 14, unabbreviated `VST_CODE_ENTRY`)
+/// to prove the shader contains no `dx.op.discard`. Fails closed (`false`) on non-pixel
+/// shaders, abbreviated bitcode (e.g. `dxc` replacements), missing symtab, or malformed bytes.
+fn dxil_ps_no_discard(ps_dxil: &[u8]) -> bool {
+    struct BitReader<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        total_bits: usize,
+    }
+    impl<'a> BitReader<'a> {
+        #[inline]
+        fn read(&mut self, width: usize) -> Option<u64> {
+            if width == 0 || width > 64 || self.pos.checked_add(width)? > self.total_bits {
+                return None;
+            }
+            let mut out = 0u64;
+            let mut written = 0usize;
+            while written < width {
+                let byte_idx = self.pos >> 3;
+                let bit_off = self.pos & 7;
+                let take = (8 - bit_off).min(width - written);
+                let mask = ((1u16 << take) - 1) as u8;
+                let chunk = (self.bytes[byte_idx] >> bit_off) & mask;
+                out |= u64::from(chunk) << written;
+                self.pos += take;
+                written += take;
+            }
+            Some(out)
+        }
+        #[inline]
+        fn vbr(&mut self, width: usize) -> Option<u64> {
+            if !(2..=32).contains(&width) {
+                return None;
+            }
+            let hi = 1u64 << (width - 1);
+            let lo = hi - 1;
+            let mut out = 0u64;
+            let mut shift = 0usize;
+            loop {
+                let chunk = self.read(width)?;
+                if shift >= 64 {
+                    return None;
+                }
+                let payload = chunk & lo;
+                if shift + (width - 1) > 64 && (payload >> (64 - shift)) != 0 {
+                    return None;
+                }
+                out |= payload << shift;
+                if (chunk & hi) == 0 {
+                    return Some(out);
+                }
+                shift += width - 1;
+            }
+        }
+        #[inline]
+        fn align32(&mut self) -> Option<()> {
+            let rem = self.pos & 31;
+            if rem != 0 {
+                let next = self.pos.checked_add(32 - rem)?;
+                if next > self.total_bits {
+                    return None;
+                }
+                self.pos = next;
+            }
+            Some(())
+        }
+    }
+
+    const LLVM_BITCODE_MAGIC: [u8; 4] = [0x42, 0x43, 0xC0, 0xDE];
+    const MODULE_BLOCK: u64 = 8;
+    const VALUE_SYMTAB_BLOCK: u64 = 14;
+    const D3D_NAME_COVERAGE: u32 = 14;
+    const DISCARD_NAME: &[u8] = b"dx.op.discard";
+
+    let Ok(container) = larp_shader::Container::parse(ps_dxil) else {
+        return false;
+    };
+    let Some(dxil_part) = container.part(larp_shader::FourCC::DXIL) else {
+        return false;
+    };
+    let Ok(prog) = larp_shader::DxilProgram::parse(dxil_part.data) else {
+        return false;
+    };
+    if prog.kind != larp_shader::ShaderKind::Pixel {
+        return false;
+    }
+    if let Some(osg) = container.part(larp_shader::FourCC::OSG1) {
+        let Some(outputs) = parse_dxbc_sig(osg.data) else {
+            return false;
+        };
+        if outputs.iter().any(|o| o.sys_val == D3D_NAME_COVERAGE) {
+            return false;
+        }
+    }
+    let bc = prog.bitcode;
+    if bc.len() < 4 || bc[..4] != LLVM_BITCODE_MAGIC || !bc.len().is_multiple_of(4) {
+        return false;
+    }
+
+    let mut br = BitReader {
+        bytes: bc,
+        pos: 32,
+        total_bits: bc.len() * 8,
+    };
+    // Stack holds at most [MODULE_BLOCK, VALUE_SYMTAB_BLOCK]: `(block_id, abbrev_width, end_bit)`.
+    let mut stack = [(0u64, 0usize, 0usize); 2];
+    let mut depth = 0usize;
+    let mut saw_symtab = false;
+
+    while br.pos < br.total_bits {
+        let (cur_blk, width) = if depth == 0 {
+            (0u64, 2usize)
+        } else {
+            (stack[depth - 1].0, stack[depth - 1].1)
+        };
+        let Some(abbrev) = br.read(width) else {
+            return false;
+        };
+        match abbrev {
+            0 => {
+                // END_BLOCK
+                if depth == 0 || br.align32().is_none() {
+                    return false;
+                }
+                let expected_end = stack[depth - 1].2;
+                if br.pos != expected_end {
+                    return false;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return saw_symtab;
+                }
+            }
+            1 => {
+                // ENTER_SUBBLOCK
+                let (Some(id), Some(new_width), Some(()), Some(len_words)) = (
+                    br.vbr(8),
+                    br.vbr(4).map(|w| w as usize),
+                    br.align32(),
+                    br.read(32).map(|w| w as usize),
+                ) else {
+                    return false;
+                };
+                if !(1..=32).contains(&new_width) {
+                    return false;
+                }
+                let Some(block_bits) = len_words.checked_mul(32) else {
+                    return false;
+                };
+                let Some(block_end) = br.pos.checked_add(block_bits) else {
+                    return false;
+                };
+                if block_end > br.total_bits {
+                    return false;
+                }
+                if depth == 0 {
+                    if id != MODULE_BLOCK {
+                        return false;
+                    }
+                    stack[0] = (id, new_width, block_end);
+                    depth = 1;
+                } else if depth == 1 && cur_blk == MODULE_BLOCK && id == VALUE_SYMTAB_BLOCK {
+                    saw_symtab = true;
+                    stack[1] = (id, new_width, block_end);
+                    depth = 2;
+                } else {
+                    // Skip non-VALUE_SYMTAB blocks (TYPE, CONSTANTS, FUNCTION, METADATA, BLOCKINFO).
+                    br.pos = block_end;
+                }
+            }
+            3 => {
+                // UNABBREV_RECORD
+                let (Some(code), Some(n)) = (br.vbr(6), br.vbr(6).map(|v| v as usize)) else {
+                    return false;
+                };
+                if cur_blk == VALUE_SYMTAB_BLOCK && code == 1 && n > 1 {
+                    if br.vbr(6).is_none() {
+                        return false;
+                    }
+                    let name_len = n - 1;
+                    let mut matches_discard = name_len == DISCARD_NAME.len();
+                    for idx in 0..name_len {
+                        let Some(ch) = br.vbr(6) else {
+                            return false;
+                        };
+                        if ch > 255 {
+                            return false;
+                        }
+                        if matches_discard && ch as u8 != DISCARD_NAME[idx] {
+                            matches_discard = false;
+                        }
+                    }
+                    if matches_discard {
+                        return false;
+                    }
+                } else {
+                    for _ in 0..n {
+                        if br.vbr(6).is_none() {
+                            return false;
+                        }
+                    }
+                }
+            }
+            // DEFINE_ABBREV (2) or custom abbreviation (>= 4): fail closed.
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Computes immutable `FN2-MEM.5` full-overwrite proof fields from the final host
+/// blend state, depth-stencil state, depth-bounds flag, and optional pixel shader DXIL:
+/// `(rt0_color_write_mask, rt0_blend_enabled, logic_op_enabled, no_depth_stencil_reject, no_shader_discard)`.
+fn compute_overwrite_flags(
+    blend: &D3D12_BLEND_DESC,
+    depth: &D3D12_DEPTH_STENCIL_DESC,
+    depth_bounds: bool,
+    ps_dxil: Option<&[u8]>,
+) -> (u8, bool, bool, bool, bool) {
+    let rt0 = &blend.RenderTarget[0];
+    let rt0_color_write_mask = rt0.RenderTargetWriteMask;
+    let rt0_blend_enabled = rt0.BlendEnable.as_bool();
+    let logic_op_enabled = rt0.LogicOpEnable.as_bool();
+    let no_depth_stencil_reject = compute_no_depth_stencil_reject(depth, depth_bounds);
+    let no_shader_discard =
+        !blend.AlphaToCoverageEnable.as_bool() && ps_dxil.is_some_and(dxil_ps_no_discard);
+    (
+        rt0_color_write_mask,
+        rt0_blend_enabled,
+        logic_op_enabled,
+        no_depth_stencil_reject,
+        no_shader_discard,
+    )
+}
+
 /// Serializes the first `SetPipelineState` of each host PSO across threads
 /// (`01-vodka 42d8d12`, `W16A-10 #1`, #2624/#911). Subsequent binds cost one Acquire load.
 /// `LARP_PSO_FIRST_BIND_LOCK=0` disables it.
@@ -2125,6 +2371,13 @@ pub(crate) struct HostPipeline {
     /// (available in release builds too so FSR reactive-mask tagging does not rely on
     /// diagnostics-only `state` text).
     pub(crate) alpha_blend: bool,
+    /// Immutable `FN2-MEM.5` RT0 full-overwrite proof fields (from final host blend,
+    /// depth-stencil, depth-bounds, and pixel shader DXIL metadata).
+    pub(crate) rt0_color_write_mask: u8,
+    pub(crate) rt0_blend_enabled: bool,
+    pub(crate) logic_op_enabled: bool,
+    pub(crate) no_depth_stencil_reject: bool,
+    pub(crate) no_shader_discard: bool,
     /// Dynamic RGB blend-factor scaling for `PS_corona` (`aa234683ca380edb`, `crate::corona`).
     pub(crate) corona: bool,
     pub(crate) pso: ID3D12PipelineState,
@@ -3307,6 +3560,11 @@ impl HostPipeline {
                 mesh: false,
                 mesh_exec: crate::legacy::MeshExec::Native,
                 alpha_blend: false,
+                rt0_color_write_mask: 0,
+                rt0_blend_enabled: false,
+                logic_op_enabled: false,
+                no_depth_stencil_reject: false,
+                no_shader_discard: false,
                 corona: false,
                 pso,
                 ser,
@@ -4311,7 +4569,16 @@ impl HostPipeline {
                 let simple_draw_eligible =
                     compute_simple_draw_eligible(false, any_uav_writes, traces_structures, &stages);
                 let alpha_blend = is_alpha_blend_pipeline(g);
-                let ff_reads = compute_ff_reads(&host_blend(&g.blend, &g.targets), &g.depth, depth_bounds);
+                let hb = host_blend(&g.blend, &g.targets);
+                let ff_reads = compute_ff_reads(&hb, &g.depth, depth_bounds);
+                let ps_dxil = stages.get(1).map(|s| s.translated().dxil());
+                let (
+                    rt0_color_write_mask,
+                    rt0_blend_enabled,
+                    logic_op_enabled,
+                    no_depth_stencil_reject,
+                    no_shader_discard,
+                ) = compute_overwrite_flags(&hb, &g.depth, depth_bounds, ps_dxil.as_deref());
                 return Some(HostPipeline {
                     depth_bias,
                     _shared_shadow: None,
@@ -4320,6 +4587,11 @@ impl HostPipeline {
                     mesh: true,
                     mesh_exec,
                     alpha_blend,
+                    rt0_color_write_mask,
+                    rt0_blend_enabled,
+                    logic_op_enabled,
+                    no_depth_stencil_reject,
+                    no_shader_discard,
                     corona: false,
                     pso,
                     ser: None,
@@ -4507,7 +4779,16 @@ impl HostPipeline {
             let shared_table_reads = compute_shared_table_reads(&stages);
             let simple_draw_eligible = compute_simple_draw_eligible(false, any_uav_writes, traces_structures, &stages);
             let alpha_blend = is_alpha_blend_pipeline(g);
-            let ff_reads = compute_ff_reads(&host_blend(&g.blend, &g.targets), &g.depth, depth_bounds);
+            let hb = host_blend(&g.blend, &g.targets);
+            let ff_reads = compute_ff_reads(&hb, &g.depth, depth_bounds);
+            let ps_dxil = stages.get(1).map(|s| s.translated().dxil());
+            let (
+                rt0_color_write_mask,
+                rt0_blend_enabled,
+                logic_op_enabled,
+                no_depth_stencil_reject,
+                no_shader_discard,
+            ) = compute_overwrite_flags(&hb, &g.depth, depth_bounds, ps_dxil.as_deref());
             return Some(HostPipeline {
                 depth_bias,
                 _shared_shadow: shared,
@@ -4516,6 +4797,11 @@ impl HostPipeline {
                 mesh: true,
                 mesh_exec: crate::legacy::MeshExec::Native,
                 alpha_blend,
+                rt0_color_write_mask,
+                rt0_blend_enabled,
+                logic_op_enabled,
+                no_depth_stencil_reject,
+                no_shader_discard,
                 corona: false,
                 pso,
                 ser: None,
@@ -4766,6 +5052,19 @@ impl HostPipeline {
         let simple_draw_eligible = compute_simple_draw_eligible(false, any_uav_writes, traces_structures, &stages);
         let alpha_blend = is_alpha_blend_pipeline(g);
         let ff_reads = compute_ff_reads(&desc.BlendState, &g.depth, depth_bounds);
+        let ps_bytes = code_bytes(&desc.PS);
+        let (
+            rt0_color_write_mask,
+            rt0_blend_enabled,
+            logic_op_enabled,
+            no_depth_stencil_reject,
+            no_shader_discard,
+        ) = compute_overwrite_flags(
+            &desc.BlendState,
+            &g.depth,
+            depth_bounds,
+            (!ps_bytes.is_empty()).then_some(ps_bytes),
+        );
         Some(HostPipeline {
             depth_bias,
             _shared_shadow: shared,
@@ -4774,6 +5073,11 @@ impl HostPipeline {
             mesh: false,
             mesh_exec: crate::legacy::MeshExec::Native,
             alpha_blend,
+            rt0_color_write_mask,
+            rt0_blend_enabled,
+            logic_op_enabled,
+            no_depth_stencil_reject,
+            no_shader_discard,
             corona,
             pso,
             ser: None,
@@ -6632,6 +6936,222 @@ mod graphics_state_tests {
         alpha.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
         alpha.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
         assert!(is_alpha_blend_pipeline(&alpha));
+    }
+
+    fn test_dxil_container(
+        kind: u16,
+        symtab_names: &[&[u8]],
+        include_symtab: bool,
+        inject_define_abbrev: bool,
+        osg_sys_vals: Option<&[u32]>,
+    ) -> Vec<u8> {
+        struct Writer {
+            bytes: Vec<u8>,
+            cur: u64,
+            bits: u32,
+            stack: Vec<(u32, usize)>,
+        }
+        impl Writer {
+            fn new() -> Self {
+                Self { bytes: vec![0x42, 0x43, 0xC0, 0xDE], cur: 0, bits: 0, stack: Vec::new() }
+            }
+            fn width(&self) -> u32 { self.stack.last().map_or(2, |s| s.0) }
+            fn emit(&mut self, v: u64, n: u32) {
+                self.cur |= v << self.bits;
+                self.bits += n;
+                while self.bits >= 32 {
+                    self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
+                    self.cur >>= 32;
+                    self.bits -= 32;
+                }
+            }
+            fn vbr(&mut self, mut v: u64, w: u32) {
+                let hi = 1u64 << (w - 1);
+                while v >= hi {
+                    self.emit((v & (hi - 1)) | hi, w);
+                    v >>= w - 1;
+                }
+                self.emit(v, w);
+            }
+            fn align(&mut self) {
+                if self.bits > 0 {
+                    self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
+                    self.cur = 0;
+                    self.bits = 0;
+                }
+            }
+            fn enter(&mut self, id: u64, w: u32) {
+                self.emit(1, self.width());
+                self.vbr(id, 8);
+                self.vbr(u64::from(w), 4);
+                self.align();
+                self.bytes.extend_from_slice(&0u32.to_le_bytes());
+                self.stack.push((w, self.bytes.len()));
+            }
+            fn exit(&mut self) {
+                self.emit(0, self.width());
+                self.align();
+                let (_, start) = self.stack.pop().unwrap();
+                let words = ((self.bytes.len() - start) / 4) as u32;
+                self.bytes[start - 4..start].copy_from_slice(&words.to_le_bytes());
+            }
+            fn record_bytes(&mut self, code: u64, prefix: &[u64], raw: &[u8]) {
+                self.emit(3, self.width());
+                self.vbr(code, 6);
+                self.vbr((prefix.len() + raw.len()) as u64, 6);
+                for &o in prefix {
+                    self.vbr(o, 6);
+                }
+                for &b in raw {
+                    self.vbr(u64::from(b), 6);
+                }
+            }
+        }
+
+        let mut w = Writer::new();
+        w.enter(8, 3);
+        if inject_define_abbrev {
+            // Emit DEFINE_ABBREV (abbrev id 2) to simulate dxc-abbreviated bitcode.
+            w.emit(2, w.width());
+            w.vbr(1, 5);
+            w.emit(1, 1);
+            w.vbr(1, 8);
+        }
+        // Dummy FUNCTION_BLOCK (id 12) skipped via len_words.
+        w.enter(12, 4);
+        w.emit(0, 4);
+        w.exit();
+        if include_symtab {
+            w.enter(14, 4);
+            for (i, name) in symtab_names.iter().enumerate() {
+                w.record_bytes(1, &[i as u64], name);
+            }
+            w.exit();
+        }
+        w.exit();
+        let bc = w.bytes;
+
+        let mut dxil_part = Vec::with_capacity(24 + bc.len());
+        let version = (u32::from(kind) << 16) | 0x0066;
+        let total_size = 24 + bc.len();
+        dxil_part.extend_from_slice(&version.to_le_bytes());
+        dxil_part.extend_from_slice(&((total_size / 4) as u32).to_le_bytes());
+        dxil_part.extend_from_slice(b"DXIL");
+        dxil_part.extend_from_slice(&0x0001_0006u32.to_le_bytes());
+        dxil_part.extend_from_slice(&16u32.to_le_bytes());
+        dxil_part.extend_from_slice(&(bc.len() as u32).to_le_bytes());
+        dxil_part.extend_from_slice(&bc);
+
+        let mut parts: Vec<([u8; 4], Vec<u8>)> = vec![(*b"DXIL", dxil_part)];
+        if let Some(sys_vals) = osg_sys_vals {
+            let mut osg = Vec::new();
+            let count = sys_vals.len() as u32;
+            osg.extend_from_slice(&count.to_le_bytes());
+            osg.extend_from_slice(&8u32.to_le_bytes());
+            let name_off = (8 + sys_vals.len() * 32) as u32;
+            for &sv in sys_vals {
+                let mut entry = [0u8; 32];
+                entry[4..8].copy_from_slice(&name_off.to_le_bytes());
+                entry[12..16].copy_from_slice(&sv.to_le_bytes());
+                osg.extend_from_slice(&entry);
+            }
+            osg.extend_from_slice(b"SV_Target\0");
+            parts.push((*b"OSG1", osg));
+        }
+
+        let header_size = 32 + 4 * parts.len();
+        let mut out = vec![0u8; header_size];
+        out[0..4].copy_from_slice(b"DXBC");
+        out[24..28].copy_from_slice(&1u32.to_le_bytes());
+        out[28..32].copy_from_slice(&(parts.len() as u32).to_le_bytes());
+        for (i, (fourcc, data)) in parts.iter().enumerate() {
+            let off = out.len() as u32;
+            let slot = 32 + i * 4;
+            out[slot..slot + 4].copy_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        let total_len = out.len() as u32;
+        out[24..28].copy_from_slice(&total_len.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn overwrite_flags_accept_opaque_unmasked_always_depth_and_no_discard_ps() {
+        let ps_clean = test_dxil_container(0, &[b"main", b"dx.op.storeOutput.f32"], true, false, Some(&[0]));
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        let depth_off = D3D12_DEPTH_STENCIL_DESC::default();
+        assert_eq!(
+            compute_overwrite_flags(&blend, &depth_off, false, Some(&ps_clean)),
+            (0xF, false, false, true, true)
+        );
+        let depth_always = D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: true.into(),
+            DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_overwrite_flags(&blend, &depth_always, false, Some(&ps_clean)),
+            (0xF, false, false, true, true)
+        );
+    }
+
+    #[test]
+    fn overwrite_flags_reject_blend_logic_op_a2c_mask_depth_stencil_bounds_and_discard() {
+        let ps_clean = test_dxil_container(0, &[b"main", b"dx.op.storeOutput.f32"], true, false, None);
+        let ps_discard = test_dxil_container(0, &[b"main", b"dx.op.discard", b"dx.op.storeOutput.f32"], true, false, None);
+        let ps_abbrev = test_dxil_container(0, &[b"main"], true, true, None);
+        let ps_no_symtab = test_dxil_container(0, &[], false, false, None);
+        let ps_coverage = test_dxil_container(0, &[b"main"], true, false, Some(&[14]));
+        let vs_clean = test_dxil_container(1, &[b"main"], true, false, None);
+
+        let mut base = D3D12_BLEND_DESC::default();
+        base.RenderTarget[0].RenderTargetWriteMask = 0xF;
+        let depth_off = D3D12_DEPTH_STENCIL_DESC::default();
+
+        // Masked write.
+        let mut masked = base;
+        masked.RenderTarget[0].RenderTargetWriteMask = 0x7;
+        assert_eq!(compute_overwrite_flags(&masked, &depth_off, false, Some(&ps_clean)).0, 0x7);
+
+        // Blended / logic-op / alpha-to-coverage.
+        let mut blended = base;
+        blended.RenderTarget[0].BlendEnable = true.into();
+        assert!(compute_overwrite_flags(&blended, &depth_off, false, Some(&ps_clean)).1);
+
+        let mut logic = base;
+        logic.RenderTarget[0].LogicOpEnable = true.into();
+        assert!(compute_overwrite_flags(&logic, &depth_off, false, Some(&ps_clean)).2);
+
+        let mut a2c = base;
+        a2c.AlphaToCoverageEnable = true.into();
+        assert!(!compute_overwrite_flags(&a2c, &depth_off, false, Some(&ps_clean)).4);
+
+        // Depth test / stencil / depth bounds.
+        let depth_less = D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: true.into(),
+            DepthFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+            ..Default::default()
+        };
+        assert!(!compute_overwrite_flags(&base, &depth_less, false, Some(&ps_clean)).3);
+
+        let stencil_on = D3D12_DEPTH_STENCIL_DESC {
+            StencilEnable: true.into(),
+            ..Default::default()
+        };
+        assert!(!compute_overwrite_flags(&base, &stencil_on, false, Some(&ps_clean)).3);
+        assert!(!compute_overwrite_flags(&base, &depth_off, true, Some(&ps_clean)).3);
+
+        // Discard, missing PS, abbreviated bitcode, missing symtab, SV_Coverage, non-PS, malformed.
+        assert!(!compute_overwrite_flags(&base, &depth_off, false, None).4);
+        assert!(!compute_overwrite_flags(&base, &depth_off, false, Some(&ps_discard)).4);
+        assert!(!compute_overwrite_flags(&base, &depth_off, false, Some(&ps_abbrev)).4);
+        assert!(!compute_overwrite_flags(&base, &depth_off, false, Some(&ps_no_symtab)).4);
+        assert!(!compute_overwrite_flags(&base, &depth_off, false, Some(&ps_coverage)).4);
+        assert!(!compute_overwrite_flags(&base, &depth_off, false, Some(&vs_clean)).4);
+        assert!(!compute_overwrite_flags(&base, &depth_off, false, Some(b"not dxil")).4);
     }
 
     #[test]
