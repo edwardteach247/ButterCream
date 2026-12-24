@@ -796,10 +796,13 @@ fn tile64_enabled() -> bool {
     *ON.get_or_init(|| tile64_enabled_for(std::env::var("LARP_TILE_64").ok().as_deref()))
 }
 
-/// Cycle 13 Lane A: `2561af9577c47289` (`ptfx_CS_lightAtlas_Sprite`, RayQuery-free) native
-/// `[WaveSize(64)]` barrier-free `tile64/` variant. Default-ON on AMD GPUs reporting Wave64
-/// support (`WaveLaneCountMin <= 64 <= WaveLaneCountMax`), with `LARP_SPRITE_WAVE64=0` kill-switch.
+/// Cycle 13 Lane A: `2561af9577c47289` (`ptfx_CS_lightAtlas_Sprite`, RayQuery-free) and
+/// Cycle 14 Lane B: `c06aa62112ffba4c` (`ptfx_CS_lightAtlas_Trail`, RayQuery-free) native
+/// `[WaveSize(64)]` barrier-free `tile64/` variants. Default-ON on AMD GPUs reporting Wave64
+/// support (`WaveLaneCountMin <= 64 <= WaveLaneCountMax`), with per-shader kill-switches
+/// `LARP_SPRITE_WAVE64=0` and `LARP_TRAIL_WAVE64=0`.
 const SPRITE_WAVE64_HASH: ReplacementHash = ReplacementHash(0x2561_af95_77c4_7289);
+const TRAIL_WAVE64_HASH: ReplacementHash = ReplacementHash(0xc06a_a621_12ff_ba4c);
 
 fn sprite_wave64_override(val: Option<&str>) -> Option<bool> {
     match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
@@ -813,6 +816,13 @@ fn sprite_wave64_allowed_by_env() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
     *ALLOWED.get_or_init(|| {
         sprite_wave64_override(std::env::var("LARP_SPRITE_WAVE64").ok().as_deref()) != Some(false)
+    })
+}
+
+fn trail_wave64_allowed_by_env() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        sprite_wave64_override(std::env::var("LARP_TRAIL_WAVE64").ok().as_deref()) != Some(false)
     })
 }
 
@@ -831,6 +841,17 @@ fn sprite_wave64_enabled() -> bool {
     }
     static ENV: OnceLock<Option<String>> = OnceLock::new();
     let env = ENV.get_or_init(|| std::env::var("LARP_SPRITE_WAVE64").ok());
+    let waves = crate::host::initialized(crate::host::host_cell())
+        .map(|h| crate::hostcaps::of(&h.device).waves);
+    sprite_wave64_enabled_for(env.as_deref(), amd_vendor(), waves)
+}
+
+fn trail_wave64_enabled() -> bool {
+    if NO_HOST.load(Relaxed) {
+        return false;
+    }
+    static ENV: OnceLock<Option<String>> = OnceLock::new();
+    let env = ENV.get_or_init(|| std::env::var("LARP_TRAIL_WAVE64").ok());
     let waves = crate::host::initialized(crate::host::host_cell())
         .map(|h| crate::hostcaps::of(&h.device).waves);
     sprite_wave64_enabled_for(env.as_deref(), amd_vendor(), waves)
@@ -994,7 +1015,9 @@ fn select_variant_for_tile64(
 }
 
 fn select_variant_for(hash: ReplacementHash, file: &File, rt_active: bool) -> Option<&File> {
-    let tile64_on = tile64_enabled() || (hash == SPRITE_WAVE64_HASH && sprite_wave64_enabled());
+    let tile64_on = tile64_enabled()
+        || (hash == SPRITE_WAVE64_HASH && sprite_wave64_enabled())
+        || (hash == TRAIL_WAVE64_HASH && trail_wave64_enabled());
     select_variant_for_tile64(hash, file, rt_active, tile64_on)
 }
 
@@ -1268,6 +1291,7 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         u8::from(battlemage_copies()),
         u8::from(upscaler_bias_is_whole()),
         u8::from(sprite_wave64_allowed_by_env()),
+        u8::from(trail_wave64_allowed_by_env()),
     ]);
     let mut subdirs: Vec<String> = vec![
         String::new(),
@@ -1308,22 +1332,30 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         subdirs.push(format!("{TILE64_DIR}/heap-2097152"));
         subdirs.push(format!("{TILE64_DIR}/{INDIRECTION_DIR}"));
         subdirs.push(format!("{TILE64_DIR}/{INDIRECTION_DIR}/heap-2097152"));
-    } else if sprite_wave64_allowed_by_env() {
-        let sprite_name = format!("{SPRITE_WAVE64_HASH}.compute.dxil");
-        for sub in [
-            TILE64_DIR,
-            "tile64/heap-2097152",
-            "tile64/indirection",
-            "tile64/indirection/heap-2097152",
+    } else {
+        for (allowed, target_hash) in [
+            (sprite_wave64_allowed_by_env(), SPRITE_WAVE64_HASH),
+            (trail_wave64_allowed_by_env(), TRAIL_WAVE64_HASH),
         ] {
-            let path = dir.join(sub).join(&sprite_name);
-            hash.update(&(sub.len() as u64).to_le_bytes());
-            hash.update(sub.as_bytes());
-            if let Ok(bytes) = std::fs::read(&path) {
-                hash.update(&(bytes.len() as u64).to_le_bytes());
-                hash.update(&bytes);
-            } else {
-                hash.update(&0u64.to_le_bytes());
+            if !allowed {
+                continue;
+            }
+            let name = format!("{target_hash}.compute.dxil");
+            for sub in [
+                TILE64_DIR,
+                "tile64/heap-2097152",
+                "tile64/indirection",
+                "tile64/indirection/heap-2097152",
+            ] {
+                let path = dir.join(sub).join(&name);
+                hash.update(&(sub.len() as u64).to_le_bytes());
+                hash.update(sub.as_bytes());
+                if let Ok(bytes) = std::fs::read(&path) {
+                    hash.update(&(bytes.len() as u64).to_le_bytes());
+                    hash.update(&bytes);
+                } else {
+                    hash.update(&0u64.to_le_bytes());
+                }
             }
         }
     }
@@ -1811,6 +1843,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     let ns_dir = noise_shuffle_enabled().then(|| dir.join(NOISE_SHUFFLE_DIR));
     let t64_dir = tile64_enabled().then(|| dir.join(TILE64_DIR));
     let sprite_t64_dir = sprite_wave64_allowed_by_env().then(|| dir.join(TILE64_DIR));
+    let trail_t64_dir = trail_wave64_allowed_by_env().then(|| dir.join(TILE64_DIR));
     for (&k, file) in &mut files {
         attach_model(file, &dir_6_9, "6.9", false, &mut refused);
         file.raygen_6_9 = load_raygen(file, &dir_6_9, k, "6.9", &mut refused);
@@ -1875,7 +1908,8 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         }
         let t64_for_file = t64_dir
             .as_ref()
-            .or_else(|| (k == (SPRITE_WAVE64_HASH, "compute")).then_some(sprite_t64_dir.as_ref()).flatten());
+            .or_else(|| (k == (SPRITE_WAVE64_HASH, "compute")).then_some(sprite_t64_dir.as_ref()).flatten())
+            .or_else(|| (k == (TRAIL_WAVE64_HASH, "compute")).then_some(trail_t64_dir.as_ref()).flatten());
         if let Some(d) = t64_for_file
             && let Some(mut t64) = load_overlay(file, d, "tile64", &mut refused)
         {
@@ -3323,6 +3357,15 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             file = %file.path.display(),
             "shader replacement: 2561af9577c47289 selected native Wave64 barrier-free tile64 variant (LARP_SPRITE_WAVE64=0 to disable)"
         );
+    } else if replacement_hash == TRAIL_WAVE64_HASH
+        && stage == "compute"
+        && is_tile64_variant_path(&file.path)
+    {
+        tracing::info!(
+            hash,
+            file = %file.path.display(),
+            "shader replacement: c06aa62112ffba4c selected native Wave64 barrier-free tile64 variant (LARP_TRAIL_WAVE64=0 to disable)"
+        );
     }
     tracing::info!(
         hash,
@@ -4010,6 +4053,7 @@ const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     // 0x8dd8_d739_047f_e557 retired: corrupted RT shader bins (water glints & dim reflections); native Rule::ConsoleBranches is clean
     0xa25e_d0e3_d4d5_21ba, // compute
     0xb8f3_f797_9d6b_bc50, // CS_WriteRasterClassificationResults (W9B-3)
+    0xc06a_a621_12ff_ba4c, // ptfx_CS_lightAtlas_Trail (bc_table_abi.hlsli, native Wave64 tile64)
     0xc9da_71da_40af_2e28, // ptfx_CS_PreRenderSprite (wave-agnostic, 0 barriers, 16 skips restored)
     0xdf11_dcd0_12cd_7382, // TAA resolve (W9B-4)
     0xe71c_92f2_a86c_8760, // volumetric froxel march B (volumetric_froxel_march.hlsli, W9B-5)
@@ -4305,6 +4349,36 @@ mod tests {
             select_variant_for_tile64(SPRITE_WAVE64_HASH, &sprite, true, amd_on).unwrap().path,
             Path::new("2561af9577c47289.compute.dxil")
         );
+
+        // End-to-end variant selection for `c06aa62112ffba4c` (`ptfx_CS_lightAtlas_Trail`).
+        for yes in [
+            "out/tile64/c06aa62112ffba4c.compute.dxil",
+            "out/tile64/heap-2097152/c06aa62112ffba4c.compute.dxil",
+            "out/tile64/indirection/c06aa62112ffba4c.compute.dxil",
+            "out/tile64/indirection/heap-2097152/c06aa62112ffba4c.compute.dxil",
+        ] {
+            assert!(is_tile64_variant_path(Path::new(yes)), "{yes}");
+        }
+        let mut trail = mk("c06aa62112ffba4c.compute.dxil");
+        trail.tile64 = Some(Box::new(mk("tile64/c06aa62112ffba4c.compute.dxil")));
+        assert_eq!(
+            select_variant_for_tile64(TRAIL_WAVE64_HASH, &trail, true, amd_on).unwrap().path,
+            Path::new("tile64/c06aa62112ffba4c.compute.dxil")
+        );
+        assert_eq!(
+            select_variant_for_tile64(TRAIL_WAVE64_HASH, &trail, true, killed).unwrap().path,
+            Path::new("c06aa62112ffba4c.compute.dxil")
+        );
+        assert_eq!(
+            select_variant_for_tile64(TRAIL_WAVE64_HASH, &trail, true, nvidia).unwrap().path,
+            Path::new("c06aa62112ffba4c.compute.dxil")
+        );
+        trail.tile64 = None;
+        assert_eq!(
+            select_variant_for_tile64(TRAIL_WAVE64_HASH, &trail, true, amd_on).unwrap().path,
+            Path::new("c06aa62112ffba4c.compute.dxil")
+        );
+        assert!(!AMD_COMMITTED_GUARD_HASHES.contains(&TRAIL_WAVE64_HASH.0));
     }
 
     #[test]

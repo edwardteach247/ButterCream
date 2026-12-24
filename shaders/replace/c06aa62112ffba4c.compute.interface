@@ -1,0 +1,9 @@
+# c06aa62112ffba4c.compute.hlsl: ptfx_CS_lightAtlas_Trail (64 x 1 x 1, barrier-free).
+# Console layout: user data 4 table 0, 5 table 1, 7 zero (0x10a), t252 table_lists, t253 view_shifts.
+# Sampler words match 55-larp-lite c06aa62112ffba4c.compute.interface (s2 is SamplerComparisonState).
+sampler 0 00000092 00c00000 14500000 00000000          # s0
+sampler 1 00000002 00c00000 18500000 00000000          # s1
+sampler 2 00003092 00c00000 18500000 00000000 compare  # s2 (SamplerComparisonState)
+sampler 3 000001b6 00c00000 18500000 00000000          # s3
+sampler 4 00000092 00c00000 18500000 00000000          # s4
+sampler 5 00000000 00c00000 18500000 00000000          # s5

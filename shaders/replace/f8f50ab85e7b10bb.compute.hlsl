@@ -74,14 +74,6 @@ float prng_f32(uint stream_id, uint base_v35)
     return mul_legacy(asfloat(0x33800000u), float(prng_u24(stream_id, base_v35)));
 }
 
-void bc_raw_srv_desc(uint table_base, uint byte_off, out uint slot, out uint base_off)
-{
-    uint w = bc_table_word(table_base, byte_off);
-    bool hi = (w >> 31u) != 0u;
-    base_off = hi ? ((w << 4u) | ((w >> 26u) & 12u)) : WaveReadLaneFirst(t_shifts.Load(min(w, BC_SHIFT_MAX_SLOT) << 2u));
-    slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_SLOT);
-}
-
 void bc_raw_uav_desc(uint table_base, uint byte_off, out uint slot, out uint base_off)
 {
     uint w = bc_table_word(table_base, byte_off);
@@ -220,19 +212,10 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
         s_288 = asfloat(srv_0c0.Load(bc_off(srv0c0_base, cb_base + 0x288u)));
     }
     const float s14_blend = asfloat(srv_080.Load(bc_off(srv080_base, 0u)));
-    uint srv5e0_slot = NULL_SLOT;
-    uint srv5e0_base = 0u;
-    [branch]
-    if (s14_blend > 0.0f)
-    {
-        bc_raw_srv_desc(t0, 0x5e0u, srv5e0_slot, srv5e0_base);
-    }
 
     const uint s4_a0 = srv_0a0.Load(bc_off(srv0a0_base, s6 * 12u));
     const uint2 s4_5 = srv_040.Load2(bc_off(srv040_base, s6 * 8u));
     const bool spawn = (s4_5.x != 0u);
-    uint srv000_slot = NULL_SLOT;
-    uint srv000_base = 0u;
     uint uav140_slot = NULL_SLOT;
     uint uav140_base = 0u;
     uint uav180_slot = NULL_SLOT;
@@ -244,7 +227,6 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
     [branch]
     if (spawn)
     {
-        bc_raw_srv_desc(t1, 0x000u, srv000_slot, srv000_base);
         bc_raw_uav_desc(t1, 0x140u, uav140_slot, uav140_base);
         bc_raw_uav_desc(t1, 0x180u, uav180_slot, uav180_base);
         s3_31c = srv_0c0.Load(bc_off(srv0c0_base, cb_base + 0x31cu));
@@ -539,7 +521,8 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
     [branch]
     if (s14_blend > 0.0f)
     {
-        ByteAddressBuffer srv_5e0 = ResourceDescriptorHeap[srv5e0_slot];
+        uint srv5e0_base;
+        ByteAddressBuffer srv_5e0 = bc_open_raw_srv(t0, 0x5e0u, srv5e0_base);
         const float inv255 = asfloat(0x3b808081u);
         float ov_r = out_r;
         float ov_g = out_g;
@@ -593,7 +576,8 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
     }
 
     // 0x3a18..0x3e04: Compute spawn sprite record (uav_140, stride 164) & sort entry (uav_180, stride 8).
-    ByteAddressBuffer srv_000 = ResourceDescriptorHeap[srv000_slot];
+    uint srv000_base;
+    ByteAddressBuffer srv_000 = bc_open_raw_srv(t1, 0x000u, srv000_base);
     RWByteAddressBuffer uav_140 = ResourceDescriptorHeap[uav140_slot];
     RWByteAddressBuffer uav_180 = ResourceDescriptorHeap[uav180_slot];
     const uint3 v52_54 = srv_000.Load3(bc_off(srv000_base, v25 * 12u));
