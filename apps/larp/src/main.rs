@@ -554,6 +554,9 @@ enum Command {
         /// Start in strict Safe Mode (also disables upscaler and replacement shaders).
         #[arg(long)]
         safe_strict: bool,
+        /// Enable FN2-GFX.3 dry-run shadow equivalence verification for `grcContext::Flush` and `table_fill`.
+        #[arg(long)]
+        verify_flush: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -588,6 +591,9 @@ enum Command {
         /// Start in strict Safe Mode (also disables upscaler and replacement shaders).
         #[arg(long)]
         safe_strict: bool,
+        /// Enable FN2-GFX.3 dry-run shadow equivalence verification for `grcContext::Flush` and `table_fill`.
+        #[arg(long)]
+        verify_flush: bool,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -839,7 +845,13 @@ fn main() -> Result<()> {
             card_budget,
             safe,
             safe_strict,
+            verify_flush,
         } => {
+            if verify_flush {
+                // SAFETY: single-threaded startup before spawning any worker or title threads.
+                unsafe { std::env::set_var("LARP_VERIFY_FLUSH", "1") };
+                tracing::info!("grc_flush: --verify-flush enabled (dry-run shadow equivalence mode)");
+            }
             // SAFETY: single-threaded startup before spawning worker threads; auto-skips if stdout is redirected.
             if let Some(log_path) = unsafe { play_log::start() } {
                 println!("play log       {}", log_path.display());
@@ -912,8 +924,14 @@ fn main() -> Result<()> {
             card_budget,
             safe,
             safe_strict,
+            verify_flush,
             title_args,
         } => {
+            if verify_flush {
+                // SAFETY: single-threaded startup before spawning any worker or title threads.
+                unsafe { std::env::set_var("LARP_VERIFY_FLUSH", "1") };
+                tracing::info!("grc_flush: --verify-flush enabled (dry-run shadow equivalence mode)");
+            }
             if execute {
                 // Reserve 32-bit placeholder window + low-4G VA cushion BEFORE play_log/driver DLLs/mods load.
                 larp_hle::modules::xmem::reserve_low_window();
@@ -1159,5 +1177,15 @@ mod precompile_cli_tests {
     fn shader_manifest_cli_parses() {
         let cli = Cli::try_parse_from(["larp", "shader-manifest", "--check", "--out", "out_dir"]).unwrap();
         assert!(matches!(cli.command, Command::ShaderManifest(ref args) if args.check && !args.write));
+    }
+
+    #[test]
+    fn verify_flush_cli_parses_on_play_and_run() {
+        let play = Cli::try_parse_from(["larp", "play", "--verify-flush"]).unwrap();
+        assert!(matches!(play.command, Command::Play { verify_flush: true, .. }));
+        let run = Cli::try_parse_from(["larp", "run", "Game.exe", "--verify-flush"]).unwrap();
+        assert!(matches!(run.command, Command::Run { verify_flush: true, .. }));
+        let default_play = Cli::try_parse_from(["larp", "play"]).unwrap();
+        assert!(matches!(default_play.command, Command::Play { verify_flush: false, .. }));
     }
 }

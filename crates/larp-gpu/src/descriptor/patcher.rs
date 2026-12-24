@@ -104,6 +104,30 @@ pub(crate) fn should_dispatch_for_submit(
     policy.max_deferred_submits > 0 && deferred_submits >= policy.max_deferred_submits
 }
 
+/// `FN2-GFX.3` coexistence check: returns `true` when `patcher_v2` should process
+/// a dirty descriptor batch (all legacy/unhooked command paths), and `false` when
+/// the command already bypassed descriptor tables via direct native `grcContext::Flush`
+/// persistent 1:1 SM 6.6 bindless slots (avoiding double-patching).
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline(always)]
+pub(crate) fn should_route_legacy_patch(
+    from_native_grc_flush: bool,
+    dirty_slots: usize,
+    has_full_sync: bool,
+) -> bool {
+    if from_native_grc_flush && !has_full_sync {
+        return false;
+    }
+    dirty_slots > 0 || has_full_sync
+}
+
+/// Returns whether the legacy/unhooked `patcher_v2` async `COMPUTE` path is armed.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline(always)]
+pub(crate) fn patcher_v2_legacy_path_ready() -> bool {
+    super::gpu_desc_patcher_enabled() && super::gpu_desc_patcher_v2_enabled()
+}
+
 /// Reads `LARP_GPU_DESC_PATCHER_V2_COALESCE` (defaults to `1` for zero-staleness
 /// same-submit safety when `skip_cpu_mirror` is active without a frame-boundary
 /// glue hook; set e.g. `=16`/`=32` when paired with `dispatch_async_compute_frame_boundary`).
@@ -3979,5 +4003,14 @@ mod tests {
         assert_eq!(work.pending_more.capacity(), pm_cap);
         assert_eq!(work.full_syncs.capacity(), fs_cap);
         assert_eq!(work.fallback_uploads.capacity(), fu_cap);
+    }
+
+    #[test]
+    fn legacy_patch_routing_skips_native_grc_flush_unless_full_sync() {
+        assert!(!should_route_legacy_patch(true, 12, false));
+        assert!(should_route_legacy_patch(true, 0, true));
+        assert!(should_route_legacy_patch(false, 1, false));
+        assert!(!should_route_legacy_patch(false, 0, false));
+        let _ = patcher_v2_legacy_path_ready();
     }
 }

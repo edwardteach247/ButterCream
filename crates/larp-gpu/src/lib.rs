@@ -144,6 +144,7 @@ pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
 pub mod descriptor;
+pub mod grc_flush;
 pub mod device;
 mod draw;
 mod encode;

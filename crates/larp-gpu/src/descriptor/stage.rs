@@ -915,9 +915,12 @@ impl Drop for Live {
 /// the last [`LOG`] of them, including which changed the gaps between taken buffers.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 /// Subset of [`SEQ`] counting only buffer-copy changes (`20-tequila e0120c4` /
-/// LMB v0.6.1 B7). Placed-texture and mip-handle changes move [`SEQ`] alone so
-/// pure buffer caches are not flushed by texture streaming.
+/// LMB v0.6.1 B7). Placed-texture and mip-handle changes move [`SEQ`] and
+/// [`MIP_EPOCH`] alone so pure buffer caches are not flushed by texture streaming.
 static BUFFER_SEQ: Apart<AtomicU64> = Apart(AtomicU64::new(0));
+/// Strictly isolated mip-handle / placed-texture swap epoch (`W18C-1` / `FN2-GFX.3`).
+/// Never incremented by buffer mutations; never bumps [`BUFFER_SEQ`].
+static MIP_EPOCH: Apart<AtomicU64> = Apart(AtomicU64::new(0));
 static CHANGES: Mutex<VecDeque<Change>> = Mutex::new(VecDeque::new());
 
 struct Change {
@@ -973,10 +976,12 @@ fn record_change(start: u64, end: u64, taken: bool, buffer: bool) {
     }
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-        // Under the lock: bump `BUFFER_SEQ` before `SEQ` so readers never observe
-        // `BUFFER_SEQ` ahead of the shared sequence (`20-tequila e0120c4`).
+        // Under the lock: bump `BUFFER_SEQ` (or `MIP_EPOCH` for texture/mip swaps)
+        // before `SEQ` so readers never observe either ahead of the shared sequence.
         if buffer {
             BUFFER_SEQ.fetch_add(1, SeqCst);
+        } else {
+            MIP_EPOCH.fetch_add(1, SeqCst);
         }
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
         let consumed = CHANGES_CONSUMED.load(Relaxed);
@@ -1096,6 +1101,8 @@ fn changed_points_inner(points: &[u64], buffer: bool) {
             }
             if buffer {
                 BUFFER_SEQ.fetch_add(1, SeqCst);
+            } else {
+                MIP_EPOCH.fetch_add(1, SeqCst);
             }
             let seq = SEQ.fetch_add(1, SeqCst) + 1;
             let consumed = CHANGES_CONSUMED.load(Relaxed);
@@ -1292,6 +1299,20 @@ pub(crate) fn buffer_seq() -> u64 {
     } else {
         seq()
     }
+}
+
+/// Strictly isolated placed-texture / mip-handle swap epoch (`W18C-1` / `FN2-GFX.3`).
+/// Advances only on texture/mip swaps and never on buffer mutations.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline(always)]
+pub(crate) fn mip_epoch() -> u64 {
+    MIP_EPOCH.load(SeqCst)
+}
+
+/// Reads `(seq, mip_epoch, buffer_seq)` together for persistent 1:1 bindless slot tagging.
+#[inline(always)]
+pub(crate) fn seq_and_mip_and_buffer_epochs() -> (u64, u64, u64) {
+    (SEQ.load(SeqCst), MIP_EPOCH.load(SeqCst), BUFFER_SEQ.load(SeqCst))
 }
 
 /// The changes told with counts in `(after, upto]` as (start, end); `None`
@@ -6952,14 +6973,15 @@ mod ranged_tests {
         use super::*;
         let counts = || {
             let _log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-            (SEQ.load(SeqCst), BUFFER_SEQ.load(SeqCst))
+            (SEQ.load(SeqCst), MIP_EPOCH.load(SeqCst), BUFFER_SEQ.load(SeqCst))
         };
         let addr = 0xFA00_0000_0000_0100_u64;
-        let (seq_before, buf_before) = counts();
+        let (seq_before, mip_before, buf_before) = counts();
         placed_texture_changed(addr);
         placed_textures_changed(&[addr + 0x10, addr + 0x20]);
-        let (seq_after, buf_after) = counts();
+        let (seq_after, mip_after, buf_after) = counts();
         assert_eq!(seq_after - seq_before, 3);
+        assert_eq!(mip_after - mip_before, 3);
         assert_eq!(buf_after, buf_before);
         assert!(met_since(seq_before, (addr, addr + 1)));
         if let Some(ch) = changes_in(seq_before, seq_after) {
@@ -6967,8 +6989,9 @@ mod ranged_tests {
             assert!(ch.ranges.contains(&(addr + 0x10, addr + 0x11)));
         }
         changed(addr, addr + 1);
-        let (seq_last, buf_last) = counts();
+        let (seq_last, mip_last, buf_last) = counts();
         assert_eq!(seq_last, seq_after + 1);
+        assert_eq!(mip_last, mip_after, "buffer mutations must never bump MIP_EPOCH");
         assert_eq!(buf_last, buf_after + 1);
 
         assert!(buffer_seq_isolated(None));
@@ -6979,19 +7002,21 @@ mod ranged_tests {
             assert!(!buffer_seq_isolated(Some(off)), "{off}");
         }
         assert!(buffer_seq() <= seq());
+        assert!(mip_epoch() <= seq());
 
         let mip_addr = 0xFA00_0000_0001_0000_u64;
         let key = 0x5A5A_0000_0000_0001_u64;
         if let Some((i, generation)) = named(key, mip_addr) {
-            let (before_mip, buf_before_mip) = counts();
+            let (before_mip, before_mip_ep, buf_before_mip) = counts();
             placed_mip_changed(mip_addr);
             let guard = TableGuard::enter();
             if let Some(entry) = PLACED_TABLE.made(&guard, i) {
                 assert!(!answers(entry.key.load(Acquire), generation));
             }
             assert!(NAMED.lock().unwrap().as_ref().unwrap().by_record.get(&key).is_none());
-            let (after_mip, buf_after_mip) = counts();
+            let (after_mip, after_mip_ep, buf_after_mip) = counts();
             assert_eq!(after_mip, before_mip + 1);
+            assert_eq!(after_mip_ep, before_mip_ep + 1);
             assert_eq!(buf_after_mip, buf_before_mip);
         }
     }
