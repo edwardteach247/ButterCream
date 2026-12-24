@@ -215,7 +215,13 @@ fn settings() -> &'static Settings {
 
 /// Whether the pass is asked for (and not given up).
 pub(crate) fn on() -> bool {
-    settings().on() && GIVEN_UP.get().is_none()
+    (settings().on() || crate::color_filter::reduction_percent() > 0) && GIVEN_UP.get().is_none()
+}
+
+/// Complete HLSL source including shared `color_filter` linear-light helpers
+/// (zero `isfinite()` calls).
+fn shader_source() -> String {
+    format!("{}{SOURCE}", crate::color_filter::HLSL_FUNCTIONS)
 }
 
 const SOURCE: &str = r#"
@@ -227,6 +233,8 @@ cbuffer Constants : register(b0) {
     float3 balance;
     float pad2;
     int2 last;
+    float cf_reduction;
+    uint cf_flags;
 };
 Texture2D<float4> picture : register(t0);
 
@@ -275,15 +283,25 @@ float4 ps(float4 position : SV_Position) : SV_Target {
         float eff_vib = vibrance * hl_guard;
         rgb = luma + (rgb - luma) * (1.0 + eff_vib * balance * (1.0 - saturate(saturation)));
     }
-    return float4(clean_rgb(rgb), colour.a);
+    rgb = clean_rgb(rgb);
+    if (cf_reduction > 0.0) {
+        rgb = cf_reduce_yellow_cast(rgb, cf_reduction, cf_flags);
+    }
+    return float4(rgb, colour.a);
 }
 "#;
 
 /// The shader's constants: strength, clamp, vibrance, (pad), balance,
-/// (pad), the last pixel.
-const CONSTANTS: u32 = 10;
+/// (pad), the last pixel, yellow-cast reduction strength, color-filter flags.
+const CONSTANTS: u32 = 12;
 
-fn constants(s: &Settings, width: u32, height: u32) -> [u32; CONSTANTS as usize] {
+fn constants(
+    s: &Settings,
+    width: u32,
+    height: u32,
+    cf_reduction: f32,
+    cf_flags: u32,
+) -> [u32; CONSTANTS as usize] {
     let f = f32::to_bits;
     [
         f(s.sharpen),
@@ -296,6 +314,8 @@ fn constants(s: &Settings, width: u32, height: u32) -> [u32; CONSTANTS as usize]
         0,
         width.saturating_sub(1),
         height.saturating_sub(1),
+        f(cf_reduction),
+        cf_flags,
     ]
 }
 
@@ -410,8 +430,9 @@ impl Pass {
 
     fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let vs = crate::host::compile(SOURCE, s!("vs"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("ps"), s!("ps_5_1"))?;
+        let hlsl = shader_source();
+        let vs = crate::host::compile(&hlsl, s!("vs"), s!("vs_5_1"))?;
+        let ps = crate::host::compile(&hlsl, s!("ps"), s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
@@ -481,6 +502,7 @@ impl Pass {
             format = desc.Format.0,
             luma_sharpen = s.sharpen,
             vibrance = s.vibrance,
+            color_filter = crate::color_filter::reduction_percent(),
             "picture pass after the title's composite: a copy of its target made for its size and format"
         );
         *copy = Some(made.clone());
@@ -536,7 +558,10 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
     let pipeline = pass.pipeline(&host.device, format)?;
     let copy = pass.copy(&host.device, &desc)?;
     let (width, height) = (desc.Width as u32, desc.Height);
-    let constants = constants(settings(), width, height);
+    let cf_pct = crate::color_filter::reduction_percent();
+    let cf_flags = crate::color_filter::flags_for(format, crate::hdr::hdr_pq_active());
+    let cf_reduction = f32::from(cf_pct) / 100.0;
+    let constants = constants(settings(), width, height, cf_reduction, cf_flags);
     let bound_slot = list.alloc_bound_heap_slots(1);
     let kept_heaps = bound_slot.is_some();
     let (cpu, gpu) = if let Some((c, g, _)) = bound_slot {
@@ -600,6 +625,9 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
         l.DrawInstanced(3, 1, 0, 0);
     }
     list.keep(&copy);
+    if cf_pct > 0 {
+        crate::color_filter::note_applied(format, cf_flags, cf_pct);
+    }
     PASSES.fetch_add(1, Relaxed);
     Some(kept_heaps)
 }
@@ -696,11 +724,12 @@ mod tests {
     #[test]
     fn constants_layout() {
         let s = Settings { sharpen: 0.65, clamp: 0.035, vibrance: 0.15, balance: [1.0, 2.0, 3.0] };
-        let c = constants(&s, 2560, 1440);
+        let c = constants(&s, 2560, 1440, 0.5, crate::color_filter::FLAG_PQ);
         let f = f32::from_bits;
         assert_eq!((f(c[0]), f(c[1]), f(c[2])), (0.65, 0.035, 0.15));
         assert_eq!((f(c[4]), f(c[5]), f(c[6])), (1.0, 2.0, 3.0));
         assert_eq!((c[8], c[9]), (2559, 1439));
+        assert_eq!((f(c[10]), c[11]), (0.5, crate::color_filter::FLAG_PQ));
     }
 
     #[test]
@@ -761,7 +790,9 @@ mod tests {
     #[test]
     fn shader_compiles() {
         use windows::core::s;
-        crate::host::compile(SOURCE, s!("vs"), s!("vs_5_1")).expect("vertex shader compiles");
-        crate::host::compile(SOURCE, s!("ps"), s!("ps_5_1")).expect("pixel shader compiles");
+        let hlsl = shader_source();
+        assert!(!hlsl.contains("isfinite("));
+        crate::host::compile(&hlsl, s!("vs"), s!("vs_5_1")).expect("vertex shader compiles");
+        crate::host::compile(&hlsl, s!("ps"), s!("ps_5_1")).expect("pixel shader compiles");
     }
 }

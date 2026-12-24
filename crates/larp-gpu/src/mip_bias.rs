@@ -271,8 +271,9 @@ fn adjust_beside(desc: D3D12_SAMPLER_DESC, biased: impl FnOnce() -> bool) -> D3D
     let first = *stats.first.get_or_insert_with(Instant::now);
     if !stats.announced {
         stats.announced = true;
+        let sharpness = crate::sampler::texture_sharpness_name().unwrap_or("default");
         tracing::info!(
-            "LARP_MIP_BIAS: {}; offset now {:+.3} (render/display {})",
+            "LARP_MIP_BIAS: {}; offset now {:+.3} (render/display {}, texture_sharpness {sharpness})",
             describe(mode),
             offset(mode, ratio),
             ratio.map_or("n/a, upscaler off".to_string(), |r| format!("{r:.3}"))
@@ -353,6 +354,9 @@ mod tests {
             assert_eq!(offset_beside(Mode::Offset(0.5), ratio, biased), 0.5);
             assert_eq!(offset_beside(Mode::Off, ratio, biased), 0.0);
         }
+        // When explicit LARP_TEXTURE_SHARPNESS applies word 12, auto skips double-biasing.
+        assert_eq!(offset_beside(Mode::Auto, Some(2.0 / 3.0), true), 0.0);
+        assert_eq!(offset_beside(Mode::AutoSoft, Some(0.5), true), 0.0);
     }
 
     #[test]

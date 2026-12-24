@@ -119,6 +119,7 @@ mod rrspec;
 /// (`LARP_RT_GATHER_BARRIER`, `LARP_RT_PRIMARY_ISOLATE`), after Kelvaroq (`45-larp-frontier 44bb4db`).
 mod rtgather;
 mod upscale_fallback;
+pub mod color_filter;
 pub mod postfx;
 pub mod ffx;
 pub mod fsr;
@@ -197,6 +198,7 @@ pub mod root;
 pub mod rootsize;
 mod rt;
 mod sampler;
+pub use sampler::{ask_texture_sharpness, parse_texture_sharpness};
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;

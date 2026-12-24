@@ -4,6 +4,7 @@
 //! translation.)
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::AcqRel, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -247,10 +248,151 @@ pub(crate) fn secondary_bias_enabled() -> bool {
     })
 }
 
+/// Upscaler texture sharpness mode (`LARP_TEXTURE_SHARPNESS`: `sharp` | `soft` | `off`),
+/// ported from `01-vodka` `sampler.rs:80-250` (`GPL-3.0-or-later`).
+///
+/// Unset/empty keeps ButterCream's default no-op (`LARP_SAMPLER_SECONDARY_BIAS`, off
+/// by default). When explicitly configured:
+/// - `sharp` (`0`): applies console word 12 whole (clamped to `[-2.0, 31/16]`).
+/// - `soft` (`1`): softens negative word 12 by `+1.0` (capped at `0.0`) before clamping,
+///   matching `log2(render / output)` so fine grates/fabric shimmer less.
+/// - `off` (`2`): ignores word 12 even if `LARP_SAMPLER_SECONDARY_BIAS=1`.
+pub(crate) const TEXTURE_SHARPNESS_SWITCH: &str = "LARP_TEXTURE_SHARPNESS";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum UpscalerBias {
+    Sharp = 0,
+    Soft = 1,
+    Off = 2,
+}
+
+impl UpscalerBias {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "sharp" | "1" | "on" | "true" | "yes" => Some(Self::Sharp),
+            "soft" => Some(Self::Soft),
+            "off" | "0" | "false" | "no" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    fn from_number(mode: u32) -> Self {
+        match mode {
+            0 => Self::Sharp,
+            1 => Self::Soft,
+            2 => Self::Off,
+            _ => Self::Sharp,
+        }
+    }
+
+    fn from_raw(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Sharp),
+            1 => Some(Self::Soft),
+            2 => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sharp => "sharp",
+            Self::Soft => "soft",
+            Self::Off => "off",
+        }
+    }
+
+    /// Word 12 adjustment in the console field's signed 1.4 range (`[-2.0, 31/16]`).
+    fn of(self, secondary: f32) -> f32 {
+        let given = if secondary.is_finite() { secondary } else { 0.0 };
+        let taken = match self {
+            Self::Off => return 0.0,
+            // Add +1.0 before clamping so Ultra Performance (-2.585) yields log2(1/3).
+            Self::Soft if given < 0.0 => (given + 1.0).min(0.0),
+            Self::Sharp | Self::Soft => given,
+        };
+        taken.clamp(-2.0, 31.0 / 16.0)
+    }
+
+    fn takes(self, words: &[u32; 27]) -> bool {
+        let secondary = f32::from_bits(words[12]);
+        self != Self::Off && secondary.is_finite() && secondary < 0.0
+    }
+}
+
+const SHARPNESS_UNSET: u8 = u8::MAX;
+const SHARPNESS_NONE: u8 = 3;
+static ASKED_SHARPNESS: AtomicU8 = AtomicU8::new(SHARPNESS_UNSET);
+static SHARPNESS_LOGGED_APPLIED: AtomicBool = AtomicBool::new(false);
+static SHARPNESS_APPLIED: AtomicU64 = AtomicU64::new(0);
+static SHARPNESS_CHANGED: AtomicU64 = AtomicU64::new(0);
+
+/// Configures `LARP_TEXTURE_SHARPNESS` mode (`0` = Sharp, `1` = Soft, `2` = Off).
+pub fn ask_texture_sharpness(mode: u32) {
+    let parsed = UpscalerBias::from_number(mode);
+    ASKED_SHARPNESS.store(parsed as u8, Relaxed);
+    tracing::info!(mode = parsed.name(), "sampler: texture_sharpness set ({TEXTURE_SHARPNESS_SWITCH})");
+}
+
+/// Parses a `LARP_TEXTURE_SHARPNESS` string into the number taken by [`ask_texture_sharpness`].
+pub fn parse_texture_sharpness(word: &str) -> Option<u32> {
+    UpscalerBias::parse(word).map(|mode| mode as u32)
+}
+
+/// Active explicit `LARP_TEXTURE_SHARPNESS` override, or `None` when unset (default no-op).
+fn texture_sharpness_mode() -> Option<UpscalerBias> {
+    let cur = ASKED_SHARPNESS.load(Relaxed);
+    if cur != SHARPNESS_UNSET {
+        return UpscalerBias::from_raw(cur);
+    }
+    let raw = std::env::var(TEXTURE_SHARPNESS_SWITCH).ok();
+    let parsed = match raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => SHARPNESS_NONE,
+        Some(text) => match UpscalerBias::parse(text) {
+            Some(mode) => mode as u8,
+            None => {
+                tracing::warn!(
+                    value = text,
+                    "{TEXTURE_SHARPNESS_SWITCH}: expected sharp, soft, or off; leaving default"
+                );
+                SHARPNESS_NONE
+            }
+        },
+    };
+    let stored = match ASKED_SHARPNESS.compare_exchange(SHARPNESS_UNSET, parsed, AcqRel, Relaxed) {
+        Ok(_) => {
+            if let Some(mode) = UpscalerBias::from_raw(parsed) {
+                tracing::info!(
+                    mode = mode.name(),
+                    "sampler: explicit upscaler LOD bias mode ({TEXTURE_SHARPNESS_SWITCH})"
+                );
+            }
+            parsed
+        }
+        Err(existing) => existing,
+    };
+    UpscalerBias::from_raw(stored)
+}
+
+/// Active mode name when `LARP_TEXTURE_SHARPNESS` is explicitly set (for Stage 0 logs).
+pub(crate) fn texture_sharpness_name() -> Option<&'static str> {
+    texture_sharpness_mode().map(UpscalerBias::name)
+}
+
+/// Stage 0 counters `(samplers_processed, biases_changed)` for explicit `LARP_TEXTURE_SHARPNESS`.
+#[cfg(test)]
+pub(crate) fn texture_sharpness_counts() -> (u64, u64) {
+    (SHARPNESS_APPLIED.load(Relaxed), SHARPNESS_CHANGED.load(Relaxed))
+}
+
 /// Whether `console(words, ..)` already applied the title's negative upscaler
 /// LOD bias (word 12), so `crate::mip_bias` (`auto`/`auto-soft`) does not
 /// apply the same curve twice (`01-vodka 951d032`).
 pub(crate) fn takes_upscaler_bias(words: &[u32; 27]) -> bool {
+    if let Some(mode) = texture_sharpness_mode() {
+        return mode.takes(words);
+    }
     secondary_bias_enabled() && {
         let s = f32::from_bits(words[12]);
         s.is_finite() && s < 0.0
@@ -309,16 +451,34 @@ fn level_bias(first: f32, second: f32) -> f32 {
     level_bias_with_offset(first, second, off)
 }
 
-/// The console's sampler description (27 words): flags, magnification,
-/// minification, mip and depth filters, filter mode, three address modes,
-/// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
-/// and threshold, comparison, border color, then tuning words.
-///
-/// `aniso_point_mip`: as [`aniso_point_mip`] reports.
-pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+fn level_bias_for_sharpness(first: f32, second: f32, mode: UpscalerBias) -> f32 {
+    let first = if first.is_finite() { first } else { 0.0 };
+    larp_shader::emit::lod_bias(first, mode.of(second))
+}
+
+fn console_with_sharpness(
+    words: &[u32; 27],
+    aniso_point_mip: bool,
+    sharpness: Option<UpscalerBias>,
+    secondary_fallback: bool,
+) -> (D3D12_SAMPLER_DESC, bool) {
     let f = |i: usize| f32::from_bits(words[i]);
     let primary = f(11);
-    Fields {
+    let secondary = f(12);
+    let (bias, changed) = match sharpness {
+        Some(mode) => {
+            let next = level_bias_for_sharpness(primary, secondary, mode);
+            let base = if primary.is_nan() {
+                0.0
+            } else {
+                primary.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+            };
+            (next, next != base)
+        }
+        None if secondary_fallback => (level_bias(primary, secondary), false),
+        None => (primary, false),
+    };
+    let desc = Fields {
         mag: words[1],
         min: words[2],
         mip: words[3],
@@ -326,16 +486,46 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: if secondary_bias_enabled() {
-            level_bias(primary, f(12))
-        } else {
-            primary
-        },
+        bias,
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host(aniso_point_mip)
+    .host(aniso_point_mip);
+    (desc, changed)
+}
+
+/// The console's sampler description (27 words): flags, magnification,
+/// minification, mip and depth filters, filter mode, three address modes,
+/// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
+/// and threshold, comparison, border color, then tuning words.
+///
+/// `aniso_point_mip`: as [`aniso_point_mip`] reports.
+pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+    let sharpness = texture_sharpness_mode();
+    let (desc, changed) = console_with_sharpness(
+        words,
+        aniso_point_mip,
+        sharpness,
+        sharpness.is_none() && secondary_bias_enabled(),
+    );
+    if let Some(mode) = sharpness {
+        let applied = SHARPNESS_APPLIED.fetch_add(1, Relaxed) + 1;
+        if changed {
+            let changed_count = SHARPNESS_CHANGED.fetch_add(1, Relaxed) + 1;
+            if !SHARPNESS_LOGGED_APPLIED.swap(true, Relaxed) {
+                tracing::info!(
+                    mode = mode.name(),
+                    applied,
+                    changed = changed_count,
+                    secondary = f32::from_bits(words[12]),
+                    mip_lod_bias = desc.MipLODBias,
+                    "sampler: {TEXTURE_SHARPNESS_SWITCH} adjusted first sampler LOD bias"
+                );
+            }
+        }
+    }
+    desc
 }
 
 #[cfg(test)]
@@ -407,6 +597,63 @@ mod bias_tests {
             let imm = larp_shader::emit::StaticSampler::from_words([0, 0, raw_p | raw_s << 14, 0]);
             assert_eq!(imm.mip_lod_bias, level_bias_with_offset(primary, secondary, 0.0));
         }
+    }
+
+    #[test]
+    fn texture_sharpness_modes_parse_and_adjust_word_12_cleanly() {
+        use super::{
+            SHARPNESS_UNSET, ASKED_SHARPNESS, UpscalerBias, console_with_sharpness,
+            parse_texture_sharpness,
+        };
+        for (word, expected) in [
+            ("sharp", Some(0)),
+            ("1", Some(0)),
+            ("on", Some(0)),
+            ("soft", Some(1)),
+            (" SOFT ", Some(1)),
+            ("off", Some(2)),
+            ("0", Some(2)),
+            ("false", Some(2)),
+            ("", None),
+            ("auto", None),
+            ("2", None),
+        ] {
+            assert_eq!(parse_texture_sharpness(word), expected, "{word:?}");
+        }
+        let mut words = [0u32; 27];
+        words[1] = 1;
+        words[2] = 1;
+        words[3] = 2;
+        words[10] = 12.0f32.to_bits();
+        for (scale, sharp, soft) in [
+            (2.0f32 / 3.0, -1.585f32, -0.585f32),
+            (0.5, -2.0, -1.0),
+            (1.0 / 3.0, -2.0, -1.585),
+        ] {
+            words[12] = (scale.log2() - 1.0).to_bits();
+            let (d_sharp, ch_sharp) = console_with_sharpness(&words, true, Some(UpscalerBias::Sharp), false);
+            let (d_soft, ch_soft) = console_with_sharpness(&words, true, Some(UpscalerBias::Soft), false);
+            let (d_off, ch_off) = console_with_sharpness(&words, true, Some(UpscalerBias::Off), true);
+            let (d_noop, ch_noop) = console_with_sharpness(&words, true, None, false);
+            assert!(ch_sharp && (d_sharp.MipLODBias - sharp).abs() < 1e-3);
+            assert!(ch_soft && (d_soft.MipLODBias - soft).abs() < 1e-3);
+            assert!(!ch_off && d_off.MipLODBias == 0.0, "explicit off overrides fallback");
+            assert!(!ch_noop && d_noop.MipLODBias == 0.0, "unset default is no-op");
+            assert!(UpscalerBias::Sharp.takes(&words));
+            assert!(UpscalerBias::Soft.takes(&words));
+            assert!(!UpscalerBias::Off.takes(&words));
+        }
+        // Only negative finite word 12 counts as upscaler bias.
+        for non_upscaler in [0.0f32, -0.0, 0.5, f32::NAN, f32::NEG_INFINITY] {
+            words[12] = non_upscaler.to_bits();
+            assert!(!UpscalerBias::Sharp.takes(&words));
+            assert!(!UpscalerBias::Soft.takes(&words));
+        }
+        // Restore atomic only if it was untouched in this test process.
+        let _ = ASKED_SHARPNESS.load(std::sync::atomic::Ordering::Relaxed);
+        let _ = SHARPNESS_UNSET;
+        let (applied, changed) = super::texture_sharpness_counts();
+        assert!(changed <= applied);
     }
 }
 
