@@ -14738,6 +14738,9 @@ struct Sent {
     sent_at: crate::cardzones::Sending,
     /// Per-`SEND_*`-kind mask of resources this flight may observe (`COMPUTE`).
     send_reader_mask: u8,
+    /// Keeps `HOST_SUBMIT_PUBLISHING` raised from right before `ExecuteCommandLists`
+    /// until `QUEUE_RINGS[flight_q].push(...)` completes (`LARP_SHADOW_HOST_SETTLE`).
+    _publish: Option<HostPublishGuard>,
 }
 
 /// What a flight's lists touch (`larpcity/larp` #1447, ExzoTikStyle):
@@ -16266,6 +16269,61 @@ impl QueueFlightRing {
         // SAFETY: only the consumer pops `head`.
         let f = unsafe { &*ptr };
         Some((f.number, f.fence, f.has_cpu_writeback()))
+    }
+
+    /// Consumer-only (`larp-relay`): whether the head flight declares any
+    /// `!carded()` writeback range that may race with live GPU writes.
+    #[inline]
+    fn peek_head_has_host_back(&self) -> bool {
+        let h = self.head.0.load(Ordering::Relaxed);
+        let raw_t = self.tail.0.load(Ordering::Acquire);
+        let t = raw_t & !QUEUE_RING_OVERFLOW_BIT;
+        if h == t {
+            if (raw_t & QUEUE_RING_OVERFLOW_BIT) == 0 {
+                return false;
+            }
+            let ov = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+            return ov.front().is_some_and(|f| flight_has_host_back(f));
+        }
+        let ptr = self.slots[h & QUEUE_RING_MASK].load(Ordering::Acquire);
+        if ptr.is_null() {
+            return false;
+        }
+        // SAFETY: only the consumer pops `head`.
+        flight_has_host_back(unsafe { &*ptr })
+    }
+
+    /// Consumer-only (`larp-relay`): if the head flight's `!carded()` `back`
+    /// ranges overlap any unfinished GPU writer in `unfinished`, returns the
+    /// max blocking fence per queue.
+    #[inline]
+    fn peek_head_host_back_guard(
+        &self,
+        unfinished: &[(usize, usize, usize, usize, u64)],
+        reads_buf: &mut Vec<(usize, usize, usize)>,
+    ) -> Option<[Option<u64>; 2]> {
+        if unfinished.is_empty() {
+            return None;
+        }
+        let h = self.head.0.load(Ordering::Relaxed);
+        let raw_t = self.tail.0.load(Ordering::Acquire);
+        let t = raw_t & !QUEUE_RING_OVERFLOW_BIT;
+        if h == t {
+            if (raw_t & QUEUE_RING_OVERFLOW_BIT) == 0 {
+                return None;
+            }
+            let ov = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+            let f = ov.front()?;
+            flight_host_back_reads(f, reads_buf);
+            return crate::shadow::overlapping_host_writer_fences(reads_buf, unfinished);
+        }
+        let ptr = self.slots[h & QUEUE_RING_MASK].load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: only the consumer pops `head`.
+        flight_host_back_reads(unsafe { &*ptr }, reads_buf);
+        crate::shadow::overlapping_host_writer_fences(reads_buf, unfinished)
     }
 
     /// Consumer-only (`larp-relay`): visits all active flights (TDR reporting).
@@ -18679,6 +18737,8 @@ fn relay_worker() {
     let mut max_landed_num: u64 = 0;
     let mut spsc_drain_buf: Vec<sendprep::SubmitEntry> = Vec::new();
     let mut lf_drain_buf: Vec<frame_arena::SubmitBatchRecord> = Vec::new();
+    let mut unfinished_writers: Vec<(usize, usize, usize, usize, u64)> = Vec::new();
+    let mut reads_buf: Vec<(usize, usize, usize)> = Vec::new();
     loop {
         if sendprep::spsc_submit_enabled() {
             spsc_drain_buf.clear();
@@ -18729,11 +18789,39 @@ fn relay_worker() {
                 oldest_pending_num = oldest_pending_num.min(num);
             }
         }
+        let host_settle_on = crate::shadow::host_settle_enabled();
+        let mut defer_wait: [Option<u64>; 2] = [None, None];
+        let mut head_blocked = [false; 2];
+        unfinished_writers.clear();
+        if host_settle_on
+            && (0..2).any(|q| {
+                heads[q].is_some_and(|(_, fence, has_wb)| has_wb && fence <= completed[q])
+                    && QUEUE_RINGS[q].peek_head_has_host_back()
+            })
+        {
+            collect_unfinished_host_writers(completed, &mut unfinished_writers);
+            if !unfinished_writers.is_empty() {
+                for q in 0..2 {
+                    if let Some((num, fence, has_wb)) = heads[q]
+                        && has_wb
+                        && fence <= completed[q]
+                        && let Some(block) =
+                            QUEUE_RINGS[q].peek_head_host_back_guard(&unfinished_writers, &mut reads_buf)
+                    {
+                        head_blocked[q] = true;
+                        oldest_pending_num = oldest_pending_num.min(num);
+                        merge_defer_wait(&mut defer_wait, block, completed);
+                        note_host_relay_guard(reads_buf.len(), block);
+                    }
+                }
+            }
+        }
 
         let mut ready_flights: Vec<Box<Flight>> = Vec::new();
         let mut any_poppable = false;
         for (q, head) in heads.iter().enumerate() {
             if let Some((num, fence, has_wb)) = *head
+                && !head_blocked[q]
                 && fence <= completed[q]
                 && (!has_wb || num < oldest_pending_num)
             {
@@ -18746,11 +18834,25 @@ fn relay_worker() {
             RELAY_SETTLING.store(true, Ordering::SeqCst);
             if any_poppable {
                 for q in 0..2 {
+                    if head_blocked[q] {
+                        continue;
+                    }
                     while let Some((num, fence, has_wb)) = QUEUE_RINGS[q].peek_head_info() {
                         if fence > completed[q] {
                             break;
                         }
                         if has_wb && num >= oldest_pending_num {
+                            break;
+                        }
+                        if host_settle_on
+                            && has_wb
+                            && !unfinished_writers.is_empty()
+                            && let Some(block) = QUEUE_RINGS[q]
+                                .peek_head_host_back_guard(&unfinished_writers, &mut reads_buf)
+                        {
+                            oldest_pending_num = oldest_pending_num.min(num);
+                            merge_defer_wait(&mut defer_wait, block, completed);
+                            note_host_relay_guard(reads_buf.len(), block);
                             break;
                         }
                         if let Some(flight) = QUEUE_RINGS[q].pop_head() {
@@ -18815,7 +18917,14 @@ fn relay_worker() {
                         }
                     });
                 }
-                host.relay_land_batch(ready_flights, ready_writes, ready_signals, safe_finished, &mut fetch);
+                host.relay_land_batch(
+                    ready_flights,
+                    ready_writes,
+                    ready_signals,
+                    safe_finished,
+                    &mut fetch,
+                    &events,
+                );
                 continue;
             }
             // Nothing was ready to land after all (e.g., pending side events still waiting on GPU).
@@ -18826,18 +18935,24 @@ fn relay_worker() {
             }
         }
 
-        // Wait on active head fence events + lock-free `push_event` with Dekker re-check.
-        let pending = [
-            QUEUE_RINGS[0].peek_head_info().map(|(_, fence, _)| fence),
-            QUEUE_RINGS[1].peek_head_info().map(|(_, fence, _)| fence),
-        ];
+        // Wait on active head/defer fence events + lock-free `push_event` with Dekker re-check.
+        // Only arm fences strictly above `completed[q]` so a completed head waiting on
+        // a cross-queue writer never busy-spins on `SetEventOnCompletion`.
+        let pending = [0, 1].map(|q| {
+            defer_wait[q].or_else(|| {
+                QUEUE_RINGS[q]
+                    .peek_head_info()
+                    .map(|(_, fence, _)| fence)
+                    .filter(|&fence| fence > completed[q])
+            })
+        });
         let idle = pending[0].is_none() && pending[1].is_none();
         let watch_mask = u8::from(pending[0].is_some())
             | (u8::from(pending[1].is_some()) << 1)
             | if idle { 0b100 } else { 0 };
         RELAY_WATCHING_MASK.store(watch_mask, Ordering::SeqCst);
-        let missed = (pending[0].is_none() && !QUEUE_RINGS[0].is_empty())
-            || (pending[1].is_none() && !QUEUE_RINGS[1].is_empty())
+        let missed = (heads[0].is_none() && !QUEUE_RINGS[0].is_empty())
+            || (heads[1].is_none() && !QUEUE_RINGS[1].is_empty())
             || (idle && SIDE_EVENTS_NONEMPTY.load(Ordering::SeqCst));
         if missed {
             RELAY_WATCHING_MASK.store(0, Ordering::Relaxed);
@@ -18895,6 +19010,261 @@ fn relay_worker() {
             RELAY_STATS[2].fetch_add(wait_us, Ordering::Relaxed);
             ADAPTIVE_GPU_WAIT_US.fetch_add(wait_us, Ordering::Relaxed);
         }
+    }
+}
+
+/// Dekker SeqCst handshake preventing `relay_hand_back` from reading live
+/// `!carded()` `Shadow::data` concurrently with an active or just-submitted
+/// GPU writer (`LARP_SHADOW_HOST_SETTLE`, Cycle 12 Lane 1).
+///
+/// Lock/wait order invariant:
+/// - `relay_hand_back_guarded` NEVER holds `Host::submitted`, `LINE`,
+///   `QUEUE_ORDER`, or waits on GPU fences while `RELAY_READING_HOST_BACK > 0`.
+/// - `Host::submit` NEVER calls `relay_wait` / `settle_guard` while holding
+///   `HostPublishGuard` (`HOST_SUBMIT_PUBLISHING > 0`), and drops it right
+///   after `QUEUE_RINGS[flight_q].push(...)`.
+static HOST_SUBMIT_PUBLISHING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static RELAY_READING_HOST_BACK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct HostPublishGuard;
+
+impl HostPublishGuard {
+    #[inline]
+    fn enter() -> Self {
+        let mut spins = 0u32;
+        loop {
+            while RELAY_READING_HOST_BACK.load(Ordering::SeqCst) > 0 {
+                if spins < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+                spins = spins.saturating_add(1);
+            }
+            HOST_SUBMIT_PUBLISHING.fetch_add(1, Ordering::SeqCst);
+            if RELAY_READING_HOST_BACK.load(Ordering::SeqCst) == 0 {
+                return Self;
+            }
+            HOST_SUBMIT_PUBLISHING.fetch_sub(1, Ordering::SeqCst);
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+            spins = spins.saturating_add(1);
+        }
+    }
+}
+
+impl Drop for HostPublishGuard {
+    #[inline]
+    fn drop(&mut self) {
+        HOST_SUBMIT_PUBLISHING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct RelayHostReadGuard;
+
+impl RelayHostReadGuard {
+    #[inline]
+    fn enter() -> Self {
+        RELAY_READING_HOST_BACK.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for RelayHostReadGuard {
+    #[inline]
+    fn drop(&mut self) {
+        RELAY_READING_HOST_BACK.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[inline]
+fn flight_has_host_back(flight: &Flight) -> bool {
+    flight.back.iter().any(|(s, r)| !s.carded() && !r.is_empty())
+}
+
+#[inline]
+fn flight_host_back_reads(flight: &Flight, out: &mut Vec<(usize, usize, usize)>) {
+    out.clear();
+    for (shadow, ranges) in &flight.back {
+        if shadow.carded() {
+            continue;
+        }
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        for &(a, b) in ranges {
+            if a < b {
+                out.push((ptr, a, b));
+            }
+        }
+    }
+}
+
+#[inline]
+fn declared_host_back_reads(back: &[Declared], out: &mut Vec<(usize, usize, usize)>) {
+    out.clear();
+    for (shadow, ranges) in back {
+        if shadow.carded() {
+            continue;
+        }
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        for &(a, b) in ranges {
+            if a < b {
+                out.push((ptr, a, b));
+            }
+        }
+    }
+}
+
+/// Consumer-only (`larp-relay`): collects unfinished `!carded()` GPU writer
+/// ranges (`back` and `closed`) currently in `QUEUE_RINGS[0..2]`.
+fn collect_unfinished_host_writers(
+    completed: [u64; 2],
+    out: &mut Vec<(usize, usize, usize, usize, u64)>,
+) {
+    out.clear();
+    for q in 0..2 {
+        QUEUE_RINGS[q].for_each_consumer(|f| {
+            if f.fence <= completed[f.queue] {
+                return;
+            }
+            for (shadow, ranges) in &f.back {
+                if shadow.carded() {
+                    continue;
+                }
+                let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+                for &(a, b) in ranges {
+                    if a < b {
+                        out.push((ptr, a, b, f.queue, f.fence));
+                    }
+                }
+            }
+            for (shadow, ranges, _) in &f.closed {
+                if shadow.carded() {
+                    continue;
+                }
+                let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+                for &(a, b) in ranges {
+                    if a < b {
+                        out.push((ptr, a, b, f.queue, f.fence));
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[inline]
+fn merge_defer_wait(defer_wait: &mut [Option<u64>; 2], block: [Option<u64>; 2], completed: [u64; 2]) {
+    for q in 0..2 {
+        if let Some(f) = block[q]
+            && f > completed[q]
+        {
+            defer_wait[q] = Some(defer_wait[q].map_or(f, |prev| prev.max(f)));
+        }
+    }
+}
+
+fn note_host_relay_guard(read_ranges: usize, block_fences: [Option<u64>; 2]) {
+    let hits = crate::shadow::HOST_RELAY_GUARDS.fetch_add(1, Ordering::Relaxed) + 1;
+    if hits == 1 {
+        tracing::info!(
+            read_ranges,
+            gfx_fence = block_fences[0].unwrap_or(0),
+            cmp_fence = block_fences[1].unwrap_or(0),
+            "shadow: guarded !carded relay readback against overlapping in-flight GPU writer (LARP_SHADOW_HOST_SETTLE)"
+        );
+    }
+}
+
+/// Consumer-only (`larp-relay`): waits on `block_fences` using `larp-relay`'s
+/// owned auto-reset `events` without holding `RELAY_READING_HOST_BACK`.
+fn wait_host_writer_fences(fences: &[ID3D12Fence; 2], events: &[HANDLE; 2], block_fences: [Option<u64>; 2]) {
+    let mut handles = [HANDLE::default(); 2];
+    let mut n_handles = 0usize;
+    let mut first_q = crate::queues::GRAPHICS;
+    let mut armed_ok = true;
+    for (q, target) in block_fences.iter().enumerate() {
+        if let Some(t) = *target {
+            // SAFETY: live host fence and `larp-relay`-owned auto-reset event.
+            if unsafe { fences[q].SetEventOnCompletion(t, events[q]) }.is_ok() {
+                if n_handles == 0 {
+                    first_q = q;
+                }
+                handles[n_handles] = events[q];
+                n_handles += 1;
+            } else {
+                armed_ok = false;
+                break;
+            }
+        }
+    }
+    if armed_ok && n_handles > 0 {
+        let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+        // SAFETY: `handles[..n_handles]` are valid Win32 event handles.
+        let res = unsafe {
+            windows::Win32::System::Threading::WaitForMultipleObjects(
+                &handles[..n_handles],
+                false,
+                10_000,
+            )
+        };
+        if res == windows::Win32::Foundation::WAIT_TIMEOUT {
+            drop(_noted);
+            wait_card(events[first_q], "the relay host writeback guard");
+        }
+    } else if n_handles > 0 || block_fences[0].is_some() || block_fences[1].is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Guards [`relay_hand_back`] against concurrent GPU writes to `!carded()`
+/// `Shadow::data` by coordinating with `HostPublishGuard` and re-checking
+/// `QUEUE_RINGS[0..2]` under `RELAY_READING_HOST_BACK`.
+fn relay_hand_back_guarded(back: &[Declared], fences: &[ID3D12Fence; 2], events: &[HANDLE; 2]) {
+    if !crate::shadow::host_settle_enabled() {
+        relay_hand_back(back);
+        return;
+    }
+    let mut reads = Vec::new();
+    declared_host_back_reads(back, &mut reads);
+    if reads.is_empty() {
+        return;
+    }
+    let mut writers = Vec::new();
+    let mut spins = 0u32;
+    loop {
+        let read_guard = RelayHostReadGuard::enter();
+        if HOST_SUBMIT_PUBLISHING.load(Ordering::SeqCst) > 0 {
+            drop(read_guard);
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+            spins = spins.saturating_add(1);
+            continue;
+        }
+        // SAFETY: plain fence queries.
+        let raw_completed = fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+        if raw_completed.contains(&u64::MAX) {
+            drop(read_guard);
+            return;
+        }
+        collect_unfinished_host_writers(raw_completed, &mut writers);
+        if let Some(block_fences) = crate::shadow::overlapping_host_writer_fences(&reads, &writers) {
+            drop(read_guard);
+            note_host_relay_guard(reads.len(), block_fences);
+            wait_host_writer_fences(fences, events, block_fences);
+            spins = 0;
+            continue;
+        }
+        relay_hand_back(back);
+        drop(read_guard);
+        return;
     }
 }
 
@@ -26176,6 +26546,7 @@ impl Host {
         ready_signals: Vec<(usize, u64)>,
         safe_finished: u64,
         fetch: &mut Option<RelayFetch>,
+        events: &[HANDLE; 2],
     ) {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
@@ -26238,7 +26609,7 @@ impl Host {
                         }
                     }
                     if !back.is_empty() {
-                        relay_hand_back(&back);
+                        relay_hand_back_guarded(&back, &self.fences, events);
                     }
                 }
                 if has_release {
@@ -27940,6 +28311,7 @@ impl Host {
             line.sync_late_met_active();
         }
         let lists_count = order.len().max(1);
+        let publish_guard = sent._publish;
         QUEUE_RINGS[flight_q].push(Box::new(Flight {
             number: flight_num,
             queue: flight_q,
@@ -27961,6 +28333,7 @@ impl Host {
             lists_count,
         }));
         PUSHED_MAX.fetch_max(flight_num, Ordering::Release);
+        drop(publish_guard);
         // The flight is published on `QUEUE_RINGS[flight_q]` and `LINE`; drop
         // `self.submitted` before `enqueue_submit_record`, `wake_relay_for_queue`
         // (Win32 `SetEvent`), and `relay_wait(WHY_MOST)` so `execute_present_copy`
@@ -28412,6 +28785,7 @@ impl Host {
             }
             line.sync_late_met_active();
         }
+        let publish_guard = sent._publish;
         QUEUE_RINGS[flight_q].push(Box::new(Flight {
             number,
             queue: flight_q,
@@ -28433,6 +28807,7 @@ impl Host {
             lists_count: 1,
         }));
         PUSHED_MAX.fetch_max(number, Ordering::Release);
+        drop(publish_guard);
         drop(submitted);
         crate::relaywatch::note_submit();
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -29998,6 +30373,7 @@ impl Host {
                 Vec::new()
             };
             let (mut pod_coalesced, mut pod_physical) = (0usize, 0usize);
+            let mut host_publish: Option<HostPublishGuard> = None;
             let signalled = crate::submitzones::host(|| {
                 // V7-E1: pre-`send_groups` POD replay & physical command-list
                 // substitution using exact `run_to_slot` mapping so folded,
@@ -30072,6 +30448,16 @@ impl Host {
                     if gfx_rt > 0 {
                         let _ = self.order(queue, gfx_rt, crate::queues::WHY_SHARED);
                     }
+                }
+                if late
+                    && crate::shadow::host_settle_enabled()
+                    && runs.iter().any(|l| {
+                        l.has_gpu_write.load(Ordering::Relaxed)
+                            || l.has_card_declared.load(Ordering::Relaxed)
+                            || l.has_card_closed.load(Ordering::Relaxed)
+                    })
+                {
+                    host_publish = Some(HostPublishGuard::enter());
                 }
                 let res = if let Some(split) = async_split {
                     let split_at = split.split_slot.min(lists.len());
@@ -30324,6 +30710,7 @@ impl Host {
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
                 send_reader_mask: compute_send_mask_val,
+                _publish: host_publish,
             };
             working(was_working);
             return Some((submitted, sent));
@@ -39766,12 +40153,17 @@ impl Meter {
                     let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
                     let merge: [f64; 4] =
                         std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
+                    let host_merge_settles =
+                        crate::shadow::HOST_MERGE_SETTLES.swap(0, Ordering::Relaxed) as f64 / frames_5s;
+                    let host_relay_guards =
+                        crate::shadow::HOST_RELAY_GUARDS.swap(0, Ordering::Relaxed) as f64 / frames_5s;
                     tracing::debug!(
                         "small title buffers' copies (under the least size of a copy in the card's memory) alive: {} in the \
                          PC's memory; per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
                          settles asked by the merge of title bytes under flights' writes, per frame, by why: not \
                          write-watched {:.2}, the journal could not say {:.2}, no snapshot {:.2}, too many changed runs for \
-                         copies in the card's memory {:.2}",
+                         copies in the card's memory {:.2}, host-RAM !carded settle {:.2}; \
+                         relay !carded overlap guards {:.2}/frame",
                         SMALL[0].load(Ordering::Relaxed),
                         taken[0],
                         taken[1],
@@ -39779,6 +40171,8 @@ impl Meter {
                         merge[1],
                         merge[2],
                         merge[3],
+                        host_merge_settles,
+                        host_relay_guards,
                     );
                 }
                 {
