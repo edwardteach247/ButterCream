@@ -463,6 +463,7 @@ static ZLIB_CACHE_LARGE_INSERTS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_REPEAT_SEEN: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_IO_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_NON_IORING_IO_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static NON_IORING_SMALL_SYNC_READS: AtomicU64 = AtomicU64::new(0);
 static STAGE0_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
 /// `LARP_DSTORAGE_UNINIT_SCRATCH` (default ON; `=0|off|false|no` burn-in kill-switch):
@@ -723,6 +724,7 @@ fn maybe_log_stage0_stats() {
     let zlib_cache_io_skipped = ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed);
     let zlib_cache_non_ioring_io_skipped =
         ZLIB_CACHE_NON_IORING_IO_SKIPPED.load(Ordering::Relaxed);
+    let non_ioring_small_sync_reads = NON_IORING_SMALL_SYNC_READS.load(Ordering::Relaxed);
     let large_zlib_non_direct_reqs = LARGE_ZLIB_NON_DIRECT_REQS.load(Ordering::Relaxed);
     let [shield_raises, shield_fallbacks, shield_contended_drops, shield_small_skipped] =
         shield::stats();
@@ -748,6 +750,7 @@ fn maybe_log_stage0_stats() {
         && zlib_cache_large_repeat_seen == 0
         && zlib_cache_io_skipped == 0
         && zlib_cache_non_ioring_io_skipped == 0
+        && non_ioring_small_sync_reads == 0
         && shield_small_skipped == 0
     {
         return;
@@ -774,6 +777,7 @@ fn maybe_log_stage0_stats() {
         zlib_cache_large_repeat_seen,
         zlib_cache_io_skipped,
         zlib_cache_non_ioring_io_skipped,
+        non_ioring_small_sync_reads,
         large_scratch_hits = LARGE_SCRATCH_HITS.load(Ordering::Relaxed),
         large_scratch_allocs = LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed),
         large_scratch_over_cap_allocs = LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed),
@@ -8009,6 +8013,37 @@ fn read_from_unbuffered(
     res
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BufferedReadPath {
+    IoRing,
+    Win32Overlapped,
+    Win32SyncShared,
+    Win32SyncReaderPool,
+}
+
+#[inline]
+fn buffered_read_path(
+    use_ioring: bool,
+    overlapped_on: bool,
+    has_ov: bool,
+    len: usize,
+) -> BufferedReadPath {
+    if use_ioring {
+        BufferedReadPath::IoRing
+    } else if len < UNBUFFERED_MIN_BYTES {
+        // On Win10 (`!use_ioring`), route `<64 KiB` OS-cached reads through the
+        // shared synchronous `entry.file` handle (`FILE_FLAG_SEQUENTIAL_SCAN`),
+        // matching Cycle 5b/7 (`40-50` slow calls, `~1.15 s`) instead of
+        // `entry.overlapped` (`FILE_FLAG_OVERLAPPED`, no `SEQUENTIAL_SCAN`),
+        // which triggered `602-780` synchronized `24-39 ms` stalls (`18.8-24.3 s`).
+        BufferedReadPath::Win32SyncShared
+    } else if overlapped_on && has_ov {
+        BufferedReadPath::Win32Overlapped
+    } else {
+        BufferedReadPath::Win32SyncReaderPool
+    }
+}
+
 fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) -> Result<(), HRESULT> {
     if out.is_empty() {
         return Ok(());
@@ -8028,11 +8063,19 @@ fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) 
             );
         }
     }
-    let ov_handle = entry.overlapped_for(foreground);
-    let use_overlapped = !use_ioring && overlapped_io_enabled() && ov_handle.is_some();
-    let owned = (!use_overlapped && (!use_ioring || ov_handle.is_none()))
-        .then(|| entry.reader_for(foreground))
+    let small_non_ioring = !use_ioring && out.len() < UNBUFFERED_MIN_BYTES;
+    let ov_handle = (!small_non_ioring)
+        .then(|| entry.overlapped_for(foreground))
         .flatten();
+    let path = buffered_read_path(use_ioring, overlapped_io_enabled(), ov_handle.is_some(), out.len());
+    if path == BufferedReadPath::Win32SyncShared {
+        NON_IORING_SMALL_SYNC_READS.fetch_add(1, Ordering::Relaxed);
+    }
+    let owned = match path {
+        BufferedReadPath::IoRing => ov_handle.is_none().then(|| entry.reader_for(foreground)).flatten(),
+        BufferedReadPath::Win32SyncReaderPool => entry.reader_for(foreground),
+        BufferedReadPath::Win32Overlapped | BufferedReadPath::Win32SyncShared => None,
+    };
     let sync_file = owned.as_ref().map_or(&entry.file, |(f, _)| f);
     let ioring_file = ov_handle.unwrap_or(sync_file);
     let mut done = 0;
@@ -8047,12 +8090,17 @@ fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) 
             Err(hr) => break Err(hr),
         };
         let want = (out.len() - done).min(chunk_cap);
-        let read_res = if use_ioring {
-            ioring::read_with_fallback(ioring_file, sync_file, &mut out[done..done + want], at)
-        } else if let Some(ov) = ov_handle.filter(|_| use_overlapped) {
-            read_overlapped_chunk(ov.as_raw_handle(), &mut out[done..done + want], at)
-        } else {
-            shield::file_read(|| sync_file.seek_read(&mut out[done..done + want], at))
+        let read_res = match path {
+            BufferedReadPath::IoRing => {
+                ioring::read_with_fallback(ioring_file, sync_file, &mut out[done..done + want], at)
+            }
+            BufferedReadPath::Win32Overlapped => {
+                let ov = ov_handle.expect("Win32Overlapped requires ov_handle");
+                read_overlapped_chunk(ov.as_raw_handle(), &mut out[done..done + want], at)
+            }
+            BufferedReadPath::Win32SyncShared | BufferedReadPath::Win32SyncReaderPool => {
+                shield::file_read(|| sync_file.seek_read(&mut out[done..done + want], at))
+            }
         };
         match read_res {
             Ok(0) => break Err(END_OF_FILE),
@@ -10853,5 +10901,65 @@ mod queue_tests {
         LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
         shared_aligned_pool().drain();
         shared_aligned_pool().configure_with_16m_cap(prev_pool.0, prev_pool.1, prev_max_16m);
+    }
+
+    #[test]
+    fn win10_small_buffered_reads_use_sync_shared_handle_and_keep_large_direct() {
+        // Pure selector covers Win11 IoRing, Win10 <64 KiB sync shared handle,
+        // and Win10 >=64 KiB overlapped/reader-pool fallback.
+        assert_eq!(buffered_read_path(true, true, true, 0x3000), BufferedReadPath::IoRing);
+        assert_eq!(buffered_read_path(true, false, false, 0x20000), BufferedReadPath::IoRing);
+        assert_eq!(
+            buffered_read_path(false, true, true, 0x3000),
+            BufferedReadPath::Win32SyncShared
+        );
+        assert_eq!(
+            buffered_read_path(false, true, true, UNBUFFERED_MIN_BYTES - 1),
+            BufferedReadPath::Win32SyncShared
+        );
+        assert_eq!(
+            buffered_read_path(false, true, true, UNBUFFERED_MIN_BYTES),
+            BufferedReadPath::Win32Overlapped
+        );
+        assert_eq!(
+            buffered_read_path(false, false, true, UNBUFFERED_MIN_BYTES),
+            BufferedReadPath::Win32SyncReaderPool
+        );
+        assert_eq!(
+            buffered_read_path(false, true, false, UNBUFFERED_MIN_BYTES),
+            BufferedReadPath::Win32SyncReaderPool
+        );
+
+        // End-to-end Win10 (`!use_ioring`) <64 KiB read hits `Win32SyncShared`,
+        // returns exact bytes, and bumps `NON_IORING_SMALL_SYNC_READS` once;
+        // >=64 KiB unbuffered reads bypass it, and large ZLIB stays direct-eligible.
+        let path = std::env::temp_dir().join(format!(
+            "larp-dstorage-win10-small-sync-{}.bin",
+            std::process::id()
+        ));
+        let payload: Vec<u8> = (0..(128 << 10)).map(|i| (i * 31 + 7) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let entry = File::new_with_mode(
+            path.to_string_lossy().into_owned(),
+            file,
+            Some(false),
+            None,
+            UnbufferedMode::Auto,
+        );
+        let before = NON_IORING_SMALL_SYNC_READS.load(Ordering::Relaxed);
+        let mut small = vec![0u8; 0x3000];
+        assert_eq!(read_entry_into(&entry, 0x1234, &mut small, false), Ok(()));
+        assert_eq!(small, payload[0x1234..0x1234 + 0x3000]);
+        assert_eq!(NON_IORING_SMALL_SYNC_READS.load(Ordering::Relaxed), before + 1);
+
+        let mut large = vec![0u8; UNBUFFERED_MIN_BYTES];
+        assert_eq!(read_entry_into(&entry, 0, &mut large, false), Ok(()));
+        assert_eq!(large, payload[..UNBUFFERED_MIN_BYTES]);
+        assert_eq!(NON_IORING_SMALL_SYNC_READS.load(Ordering::Relaxed), before + 1);
+
+        assert!(par_large_direct_eligible(true, 1, ZLIB, 1 << 20, 4 << 20, true));
+        drop(entry);
+        let _ = std::fs::remove_file(&path);
     }
 }
