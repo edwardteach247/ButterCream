@@ -132,7 +132,7 @@ fn current_idle_us() -> u64 {
     us
 }
 
-/// What a buffer is for, for the counts.
+/// What a buffer or virtual texture is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Class {
@@ -142,10 +142,12 @@ pub(crate) enum Class {
     Structures = 1,
     /// The buffers of streamed geometry's pieces.
     Geometry = 2,
+    /// Persistent `CreateReservedResource` virtual streamed mip textures (`FN2-MEM.1`).
+    StreamedMips = 3,
 }
 
 /// How many [`Class`]es there are.
-const CLASSES: usize = 3;
+const CLASSES: usize = 4;
 
 impl Class {
     /// The pool of the memory account its chunks' memory is counted in.
@@ -153,16 +155,19 @@ impl Class {
         match self {
             Class::Positions | Class::Structures => crate::hostmem::Pool::RayTracing,
             Class::Geometry => crate::hostmem::Pool::Geometry,
+            Class::StreamedMips => crate::hostmem::Pool::Streamed,
         }
     }
 
-    /// The least tiled resources tier a buffer of it is reserved at: where nothing touches a
-    /// chunk that is not mapped, the first; where a read or a late write may (module comment,
-    /// the pieces' buffers), the second.
+    /// The least tiled resources tier a buffer or texture of it is reserved at:
+    /// where nothing touches a chunk that is not mapped, the first; where a read
+    /// or a late write may (the pieces' buffers), the second; virtual 2D/Array
+    /// streamed mip textures require tier 3 (`FN2-MEM.1`).
     fn tier(self) -> i32 {
         match self {
             Class::Positions | Class::Structures => D3D12_TILED_RESOURCES_TIER_1.0,
             Class::Geometry => D3D12_TILED_RESOURCES_TIER_2.0,
+            Class::StreamedMips => D3D12_TILED_RESOURCES_TIER_3.0,
         }
     }
 }
@@ -627,6 +632,7 @@ impl Sparse {
         let host = crate::host::host()?;
         let heap_kind = match self.class {
             Class::Geometry => crate::heaps::Kind::CardGeometry,
+            Class::StreamedMips => crate::heaps::Kind::CardTexTiles,
             Class::Positions | Class::Structures => crate::heaps::rt_tile_kind(),
         };
         let mut stash: Vec<(u32, crate::heaps::Tiles)> = Vec::new();
@@ -925,6 +931,1025 @@ pub(crate) fn send(host: &crate::host::Host) {
             t0.elapsed().as_micros() as u64,
             (rt_maps_len + legacy_geo_maps.len() + geo_maps_len + unmaps.len()) as u64,
         );
+    }
+    send_texture_maps_now(host);
+    send_texture_unmaps(host);
+}
+
+// ---------------------------------------------------------------------------
+// FN2-MEM.1: Persistent D3D12 `CreateReservedResource` virtual streamed mips.
+//
+// Lock order: `TEX_REGISTRY` is strictly a leaf lock taken under `crate::mips`
+// / `crate::texevents` (never before either), and never held across `heaps::tiles`
+// or `UpdateTileMappings`.
+// ---------------------------------------------------------------------------
+
+/// Parses the `LARP_VIRTUAL_MIPS` burn-in kill-switch (default ON; `0|off|false|no` disables).
+#[inline]
+pub(crate) fn parse_virtual_mips_enabled(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether persistent virtual streamed mip textures are enabled (kill-switch `LARP_VIRTUAL_MIPS=0`).
+pub(crate) fn virtual_mips_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_virtual_mips_enabled(std::env::var("LARP_VIRTUAL_MIPS").ok().as_deref());
+        tracing::info!(
+            enabled = on,
+            "sparse: virtual streamed mip pool (LARP_VIRTUAL_MIPS)"
+        );
+        on
+    })
+}
+
+/// True when the adapter's tiled resources tier meets `Class::StreamedMips` (`TIER_3+`).
+#[inline]
+pub(crate) fn virtual_mips_tier_ok(tier: i32) -> bool {
+    tier >= D3D12_TILED_RESOURCES_TIER_3.0
+}
+
+/// Formats supported for `D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE` virtual
+/// streamed non-RT/DS 2D/Array textures (`BC1`–`BC7`, common RGBA/RG/R/HDR formats
+/// and their typeless variants; rejects depth/stencil, multi-plane/YUV, and unknown).
+#[inline]
+pub(crate) fn is_virtual_mip_format_supported(
+    fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    matches!(
+        fmt,
+        DXGI_FORMAT_BC1_TYPELESS
+            | DXGI_FORMAT_BC1_UNORM
+            | DXGI_FORMAT_BC1_UNORM_SRGB
+            | DXGI_FORMAT_BC2_TYPELESS
+            | DXGI_FORMAT_BC2_UNORM
+            | DXGI_FORMAT_BC2_UNORM_SRGB
+            | DXGI_FORMAT_BC3_TYPELESS
+            | DXGI_FORMAT_BC3_UNORM
+            | DXGI_FORMAT_BC3_UNORM_SRGB
+            | DXGI_FORMAT_BC4_TYPELESS
+            | DXGI_FORMAT_BC4_UNORM
+            | DXGI_FORMAT_BC4_SNORM
+            | DXGI_FORMAT_BC5_TYPELESS
+            | DXGI_FORMAT_BC5_UNORM
+            | DXGI_FORMAT_BC5_SNORM
+            | DXGI_FORMAT_BC6H_TYPELESS
+            | DXGI_FORMAT_BC6H_UF16
+            | DXGI_FORMAT_BC6H_SF16
+            | DXGI_FORMAT_BC7_TYPELESS
+            | DXGI_FORMAT_BC7_UNORM
+            | DXGI_FORMAT_BC7_UNORM_SRGB
+            | DXGI_FORMAT_R8G8B8A8_TYPELESS
+            | DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            | DXGI_FORMAT_R8G8B8A8_UINT
+            | DXGI_FORMAT_R8G8B8A8_SNORM
+            | DXGI_FORMAT_R8G8B8A8_SINT
+            | DXGI_FORMAT_B8G8R8A8_TYPELESS
+            | DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8X8_TYPELESS
+            | DXGI_FORMAT_B8G8R8X8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+            | DXGI_FORMAT_R10G10B10A2_TYPELESS
+            | DXGI_FORMAT_R10G10B10A2_UNORM
+            | DXGI_FORMAT_R10G10B10A2_UINT
+            | DXGI_FORMAT_R11G11B10_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_TYPELESS
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_UNORM
+            | DXGI_FORMAT_R16G16B16A16_UINT
+            | DXGI_FORMAT_R16G16B16A16_SNORM
+            | DXGI_FORMAT_R16G16B16A16_SINT
+            | DXGI_FORMAT_R32G32B32A32_TYPELESS
+            | DXGI_FORMAT_R32G32B32A32_FLOAT
+            | DXGI_FORMAT_R32G32B32A32_UINT
+            | DXGI_FORMAT_R32G32B32A32_SINT
+            | DXGI_FORMAT_R16G16_TYPELESS
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R16G16_UNORM
+            | DXGI_FORMAT_R16G16_UINT
+            | DXGI_FORMAT_R16G16_SNORM
+            | DXGI_FORMAT_R16G16_SINT
+            | DXGI_FORMAT_R32G32_TYPELESS
+            | DXGI_FORMAT_R32G32_FLOAT
+            | DXGI_FORMAT_R32G32_UINT
+            | DXGI_FORMAT_R32G32_SINT
+            | DXGI_FORMAT_R8G8_TYPELESS
+            | DXGI_FORMAT_R8G8_UNORM
+            | DXGI_FORMAT_R8G8_UINT
+            | DXGI_FORMAT_R8G8_SNORM
+            | DXGI_FORMAT_R8G8_SINT
+            | DXGI_FORMAT_R32_TYPELESS
+            | DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R32_UINT
+            | DXGI_FORMAT_R32_SINT
+            | DXGI_FORMAT_R16_TYPELESS
+            | DXGI_FORMAT_R16_FLOAT
+            | DXGI_FORMAT_R16_UNORM
+            | DXGI_FORMAT_R16_UINT
+            | DXGI_FORMAT_R16_SNORM
+            | DXGI_FORMAT_R16_SINT
+            | DXGI_FORMAT_R8_TYPELESS
+            | DXGI_FORMAT_R8_UNORM
+            | DXGI_FORMAT_R8_UINT
+            | DXGI_FORMAT_R8_SNORM
+            | DXGI_FORMAT_R8_SINT
+    )
+}
+
+/// Pure eligibility gate for persistent virtual streamed mip textures.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_virtual_mip_eligible(
+    desc: &D3D12_RESOURCE_DESC,
+    is_in_place: bool,
+    cpu_read: bool,
+    shifted: bool,
+    base_zero: bool,
+    tier: i32,
+    enabled: bool,
+) -> bool {
+    enabled
+        && virtual_mips_tier_ok(tier)
+        && is_in_place
+        && !cpu_read
+        && !shifted
+        && base_zero
+        && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Width > 0
+        && desc.Height > 0
+        && desc.DepthOrArraySize >= 1
+        && desc.MipLevels >= 2
+        && desc.SampleDesc.Count == 1
+        && desc.Flags == D3D12_RESOURCE_FLAG_NONE
+        && is_virtual_mip_format_supported(desc.Format)
+}
+
+/// One standard (non-packed) mip level's tile geometry from `GetResourceTiling`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StandardMipTiling {
+    pub(crate) width_in_tiles: u32,
+    pub(crate) height_in_tiles: u32,
+    pub(crate) tile_count: u32,
+}
+
+/// Subresource tile layout plan for a 2D / 2D-Array `CreateReservedResource` texture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TexTilePlan {
+    pub(crate) mip_levels: u32,
+    pub(crate) array_size: u32,
+    pub(crate) num_standard_mips: u32,
+    pub(crate) num_packed_mips: u32,
+    pub(crate) num_tiles_for_packed: u32,
+    pub(crate) standard: Vec<StandardMipTiling>,
+}
+
+impl TexTilePlan {
+    #[inline]
+    pub(crate) fn subresource(&self, mip: u32, slice: u32) -> u32 {
+        slice * self.mip_levels + mip
+    }
+}
+
+/// Validates a `TexTilePlan` queried from `GetResourceTiling` so callers fail
+/// closed on inconsistent driver tiling metadata.
+pub(crate) fn validate_tex_tile_plan(plan: &TexTilePlan) -> bool {
+    if plan.mip_levels < 2 || plan.array_size == 0 {
+        return false;
+    }
+    if plan.num_standard_mips.saturating_add(plan.num_packed_mips) != plan.mip_levels {
+        return false;
+    }
+    if plan.num_packed_mips > 0 && plan.num_tiles_for_packed == 0 {
+        return false;
+    }
+    if plan.standard.len() != plan.num_standard_mips as usize {
+        return false;
+    }
+    plan.standard.iter().all(|s| {
+        s.width_in_tiles > 0
+            && s.height_in_tiles > 0
+            && s.width_in_tiles.checked_mul(s.height_in_tiles) == Some(s.tile_count)
+            && s.tile_count > 0
+    })
+}
+
+/// Splits `total_tiles` into contiguous chunks each at most `max_chunk_tiles`
+/// so allocations stay within `heaps::max_tile_chunk_bytes(Kind::CardTexTiles)`.
+pub(crate) fn split_tile_chunks(mut total_tiles: u32, max_chunk_tiles: u32) -> Vec<u32> {
+    if total_tiles == 0 || max_chunk_tiles == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(total_tiles.div_ceil(max_chunk_tiles) as usize);
+    while total_tiles > 0 {
+        let take = total_tiles.min(max_chunk_tiles);
+        out.push(take);
+        total_tiles -= take;
+    }
+    out
+}
+
+/// Computes the raster-order start coordinate inside `subresource` for linear
+/// tile offset `tile_offset` (when a subresource spans multiple `heaps::Tiles`).
+#[inline]
+pub(crate) fn tile_start_coord(
+    subresource: u32,
+    width_in_tiles: u32,
+    tile_offset: u32,
+) -> D3D12_TILED_RESOURCE_COORDINATE {
+    let w = width_in_tiles.max(1);
+    D3D12_TILED_RESOURCE_COORDINATE {
+        X: tile_offset % w,
+        Y: tile_offset / w,
+        Z: 0,
+        Subresource: subresource,
+    }
+}
+
+/// Returns the `(mip, slice)` keys for standard mips in `[desired_first, num_standard_mips)`.
+pub(crate) fn standard_mip_keys(
+    desired_first: u32,
+    num_standard_mips: u32,
+    array_size: u32,
+) -> Vec<(u32, u32)> {
+    if desired_first >= num_standard_mips || array_size == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(((num_standard_mips - desired_first) * array_size) as usize);
+    for mip in desired_first..num_standard_mips {
+        for slice in 0..array_size {
+            out.push((mip, slice));
+        }
+    }
+    out
+}
+
+/// Converts `desc` into the reserved-resource 64 KiB undefined-swizzle description.
+pub(crate) fn virtual_tex_desc(desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
+    let mut out = *desc;
+    out.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+    out.Flags = D3D12_RESOURCE_FLAG_NONE;
+    out
+}
+
+/// One texture-tile range mapping (or unmapping when `heap` is `None`).
+struct TexOp {
+    resource: ID3D12Resource,
+    subresource: u32,
+    x: u32,
+    y: u32,
+    tiles: u32,
+    heap: Option<(ID3D12Heap, u32)>,
+}
+
+// SAFETY: D3D12 resources and heaps are free-threaded.
+unsafe impl Send for TexOp {}
+
+struct TileRun {
+    offset_tiles: u32,
+    tile_count: u32,
+    tiles: crate::heaps::Tiles,
+}
+
+struct SubTileState {
+    width_in_tiles: u32,
+    runs: Vec<TileRun>,
+    mapped: bool,
+    unmap_after_finished: Option<u64>,
+}
+
+struct TexEntry {
+    resource: ID3D12Resource,
+    plan: TexTilePlan,
+    /// Packed mip tails (one entry per array slice), pinned for the handle's lifetime.
+    packed: Vec<(u32, Vec<TileRun>)>,
+    packed_mapped: bool,
+    /// Standard (non-packed) subresources keyed by `(mip, slice)`.
+    standard: BTreeMap<(u32, u32), SubTileState>,
+    dead: bool,
+}
+
+struct TexRegistry {
+    entries: BTreeMap<u64, TexEntry>,
+    next: u64,
+    /// `(id, mip, slice)` where `mip == u32::MAX` denotes the pinned packed tail.
+    to_map: BTreeSet<(u64, u32, u32)>,
+    dead: Vec<u64>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for TexRegistry {}
+
+static TEX_REGISTRY: Mutex<TexRegistry> = Mutex::new(TexRegistry {
+    entries: BTreeMap::new(),
+    next: 1,
+    to_map: BTreeSet::new(),
+    dead: Vec::new(),
+});
+
+static TEX_PENDING: AtomicBool = AtomicBool::new(false);
+static TEX_UNMAP_PENDING: AtomicBool = AtomicBool::new(false);
+static TEX_FALLBACK_INELIGIBLE: AtomicU64 = AtomicU64::new(0);
+
+fn tex_registry() -> std::sync::MutexGuard<'static, TexRegistry> {
+    TEX_REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Fast lock-free check for whether `send_texture_maps_now` or `send_texture_unmaps` has work.
+#[inline]
+pub(crate) fn virtual_ops_pending() -> bool {
+    TEX_PENDING.load(Ordering::Acquire) || TEX_UNMAP_PENDING.load(Ordering::Acquire)
+}
+
+/// Records one ineligible `Kind::InPlace` handle that fell back to placed-texture swap.
+#[inline]
+pub(crate) fn note_virtual_fallback_ineligible() {
+    TEX_FALLBACK_INELIGIBLE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Stage 0 counters for virtual streamed mip textures:
+/// `(active_handles, tiles_mapped, tiles_unmapped, fallback_ineligible)`.
+pub(crate) fn virtual_tex_counters() -> (u64, u64, u64, u64) {
+    let i = Class::StreamedMips as usize;
+    (
+        BUFFERS[i].load(Ordering::Relaxed),
+        MAPS[i].load(Ordering::Relaxed),
+        UNMAPS[i].load(Ordering::Relaxed),
+        TEX_FALLBACK_INELIGIBLE.load(Ordering::Relaxed),
+    )
+}
+
+/// Allocates `total_tiles` worth of `heaps::Tiles` from `Kind::CardTexTiles`
+/// (outside `TEX_REGISTRY` lock), splitting across `max_chunk_tiles` if needed.
+fn alloc_tex_tile_runs(device: &ID3D12Device, total_tiles: u32) -> Option<Vec<TileRun>> {
+    let max_bytes = crate::heaps::max_tile_chunk_bytes(crate::heaps::Kind::CardTexTiles);
+    let max_chunk_tiles = (max_bytes / TILE) as u32;
+    let chunks = split_tile_chunks(total_tiles, max_chunk_tiles);
+    if chunks.is_empty() {
+        return None;
+    }
+    let mut runs = Vec::with_capacity(chunks.len());
+    let mut offset_tiles = 0u32;
+    for tile_count in chunks {
+        let bytes = u64::from(tile_count) * TILE;
+        let Some(tiles) = crate::heaps::tiles(
+            device,
+            crate::heaps::Kind::CardTexTiles,
+            Class::StreamedMips.pool(),
+            bytes,
+        ) else {
+            REFUSED[Class::StreamedMips as usize].fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        runs.push(TileRun { offset_tiles, tile_count, tiles });
+        offset_tiles += tile_count;
+    }
+    Some(runs)
+}
+
+fn query_tex_tile_plan(device: &ID3D12Device, resource: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Option<TexTilePlan> {
+    let mip_levels = u32::from(desc.MipLevels);
+    let array_size = u32::from(desc.DepthOrArraySize);
+    let mut total_tiles = 0u32;
+    let mut packed = D3D12_PACKED_MIP_INFO::default();
+    let mut shape = D3D12_TILE_SHAPE::default();
+    let mut num_tilings = 0u32;
+    // SAFETY: queries tiling counts for a live reserved 2D/Array texture.
+    unsafe {
+        device.GetResourceTiling(
+            resource,
+            Some(&mut total_tiles),
+            Some(&mut packed),
+            Some(&mut shape),
+            Some(&mut num_tilings),
+            0,
+            std::ptr::null_mut(),
+        );
+    }
+    let num_tilings = num_tilings.max(mip_levels);
+    let mut tilings = vec![D3D12_SUBRESOURCE_TILING::default(); num_tilings as usize];
+    let mut actual_tilings = num_tilings;
+    // SAFETY: `tilings` has capacity `actual_tilings` for `GetResourceTiling`.
+    unsafe {
+        device.GetResourceTiling(
+            resource,
+            Some(&mut total_tiles),
+            Some(&mut packed),
+            Some(&mut shape),
+            Some(&mut actual_tilings),
+            0,
+            tilings.as_mut_ptr(),
+        );
+    }
+    let num_standard_mips = u32::from(packed.NumStandardMips);
+    let num_packed_mips = u32::from(packed.NumPackedMips);
+    let mut standard = Vec::with_capacity(num_standard_mips as usize);
+    for mip in 0..num_standard_mips {
+        let t = tilings.get(mip as usize)?;
+        let height_in_tiles = u32::from(t.HeightInTiles);
+        let depth_in_tiles = u32::from(t.DepthInTiles.max(1));
+        let tile_count = t.WidthInTiles.checked_mul(height_in_tiles)?.checked_mul(depth_in_tiles)?;
+        standard.push(StandardMipTiling {
+            width_in_tiles: t.WidthInTiles,
+            height_in_tiles,
+            tile_count,
+        });
+    }
+    let plan = TexTilePlan {
+        mip_levels,
+        array_size,
+        num_standard_mips,
+        num_packed_mips,
+        num_tiles_for_packed: packed.NumTilesForPackedMips,
+        standard,
+    };
+    validate_tex_tile_plan(&plan).then_some(plan)
+}
+
+/// Persistent `CreateReservedResource` virtual 2D/Array texture backing one `Kind::InPlace` handle.
+pub(crate) struct VirtualTex {
+    id: u64,
+    resource: ID3D12Resource,
+    desc: D3D12_RESOURCE_DESC,
+    num_standard_mips: u32,
+    array_size: u32,
+    mip_levels: u32,
+    has_packed: bool,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for VirtualTex {}
+// SAFETY: as above.
+unsafe impl Sync for VirtualTex {}
+
+impl VirtualTex {
+    /// Creates a reserved 64 KiB-tiled 2D/Array texture (`D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE`)
+    /// with its packed mip tail pinned and initial standard mips `[initial_first, num_standard_mips)`
+    /// allocated and queued for mapping on `GRAPHICS`. Returns `None` if disabled, Tier < 3,
+    /// unsupported format/layout, or out of tile memory.
+    pub(crate) fn new(desc: &D3D12_RESOURCE_DESC, initial_first: u32) -> Option<Arc<VirtualTex>> {
+        if !virtual_mips_enabled() {
+            return None;
+        }
+        let host = crate::host::host()?;
+        let t = tier(&host.device);
+        if !is_virtual_mip_eligible(desc, true, false, false, true, t, true) {
+            return None;
+        }
+        let vdesc = virtual_tex_desc(desc);
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: valid reserved 2D/Array texture desc in `COPY_DEST`.
+        let hr = unsafe {
+            host.device
+                .CreateReservedResource(&vdesc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)
+        };
+        let Some(resource) = hr.as_ref().ok().and(made) else {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    error = ?hr.err(),
+                    width = vdesc.Width,
+                    height = vdesc.Height,
+                    mips = vdesc.MipLevels,
+                    "sparse: CreateReservedResource for virtual mip texture failed; falling back to placed swaps (said once)"
+                );
+            });
+            return None;
+        };
+        let plan = query_tex_tile_plan(&host.device, &resource, &vdesc)?;
+        // Allocate packed mip tails + initial standard mips outside `TEX_REGISTRY`.
+        let mut packed_allocs = Vec::new();
+        let mut held_bytes = 0u64;
+        if plan.num_packed_mips > 0 {
+            packed_allocs.reserve(plan.array_size as usize);
+            for slice in 0..plan.array_size {
+                let runs = alloc_tex_tile_runs(&host.device, plan.num_tiles_for_packed)?;
+                held_bytes += u64::from(plan.num_tiles_for_packed) * TILE;
+                packed_allocs.push((slice, runs));
+            }
+        }
+        let mut standard_allocs = BTreeMap::new();
+        for (mip, slice) in standard_mip_keys(initial_first, plan.num_standard_mips, plan.array_size) {
+            let st = plan.standard[mip as usize];
+            let runs = alloc_tex_tile_runs(&host.device, st.tile_count)?;
+            held_bytes += u64::from(st.tile_count) * TILE;
+            standard_allocs.insert(
+                (mip, slice),
+                SubTileState {
+                    width_in_tiles: st.width_in_tiles,
+                    runs,
+                    mapped: false,
+                    unmap_after_finished: None,
+                },
+            );
+        }
+        let has_packed = plan.num_packed_mips > 0;
+        let num_standard_mips = plan.num_standard_mips;
+        let array_size = plan.array_size;
+        let mip_levels = plan.mip_levels;
+        let id = {
+            let mut r = tex_registry();
+            let id = r.next;
+            r.next = r.next.wrapping_add(1).max(1);
+            if has_packed {
+                r.to_map.insert((id, u32::MAX, 0));
+            }
+            for &(mip, slice) in standard_allocs.keys() {
+                r.to_map.insert((id, mip, slice));
+            }
+            r.entries.insert(
+                id,
+                TexEntry {
+                    resource: resource.clone(),
+                    plan,
+                    packed: packed_allocs,
+                    packed_mapped: !has_packed,
+                    standard: standard_allocs,
+                    dead: false,
+                },
+            );
+            if !r.to_map.is_empty() {
+                TEX_PENDING.store(true, Ordering::Release);
+            }
+            id
+        };
+        let cls = Class::StreamedMips as usize;
+        BUFFERS[cls].fetch_add(1, Ordering::Relaxed);
+        HELD[cls].fetch_add(held_bytes, Ordering::Relaxed);
+        Some(Arc::new(VirtualTex {
+            id,
+            resource,
+            desc: vdesc,
+            num_standard_mips,
+            array_size,
+            mip_levels,
+            has_packed,
+        }))
+    }
+
+    #[inline]
+    pub(crate) fn resource(&self) -> &ID3D12Resource {
+        &self.resource
+    }
+
+    #[inline]
+    pub(crate) fn desc(&self) -> &D3D12_RESOURCE_DESC {
+        &self.desc
+    }
+
+    #[inline]
+    pub(crate) fn num_standard_mips(&self) -> u32 {
+        self.num_standard_mips
+    }
+
+    #[inline]
+    pub(crate) fn mip_levels(&self) -> u32 {
+        self.mip_levels
+    }
+
+    /// Ensures standard mips `[first, num_standard_mips)` across all slices have
+    /// tile backing allocated and queued for mapping; cancels any pending unmaps on them.
+    pub(crate) fn ensure_resident(&self, first: u32) -> bool {
+        let Some(host) = crate::host::host() else { return false };
+        let wanted = standard_mip_keys(first, self.num_standard_mips, self.array_size);
+        if wanted.is_empty() {
+            return true;
+        }
+        let mut stash: Vec<((u32, u32), u32, u32, Vec<TileRun>)> = Vec::new();
+        loop {
+            let missing: Vec<(u32, u32, u32, u32)> = {
+                let mut r = tex_registry();
+                let TexRegistry { entries, to_map, .. } = &mut *r;
+                let Some(entry) = entries.get_mut(&self.id) else {
+                    drop(r);
+                    drop(stash);
+                    return false;
+                };
+                // First cancel pending unmaps on any already-held wanted subresources.
+                let mut need = Vec::new();
+                for &(mip, slice) in &wanted {
+                    if let Some(sub) = entry.standard.get_mut(&(mip, slice)) {
+                        sub.unmap_after_finished = None;
+                    } else if !stash.iter().any(|&(k, ..)| k == (mip, slice)) {
+                        let st = entry.plan.standard[mip as usize];
+                        need.push((mip, slice, st.width_in_tiles, st.tile_count));
+                    }
+                }
+                if need.is_empty() {
+                    let mut added_bytes = 0u64;
+                    let mut added_map = false;
+                    for (key, width_in_tiles, tile_count, runs) in stash {
+                        if !entry.standard.contains_key(&key) {
+                            entry.standard.insert(
+                                key,
+                                SubTileState {
+                                    width_in_tiles,
+                                    runs,
+                                    mapped: false,
+                                    unmap_after_finished: None,
+                                },
+                            );
+                            to_map.insert((self.id, key.0, key.1));
+                            added_bytes += u64::from(tile_count) * TILE;
+                            added_map = true;
+                        }
+                    }
+                    if added_map {
+                        TEX_PENDING.store(true, Ordering::Release);
+                    }
+                    if added_bytes > 0 {
+                        HELD[Class::StreamedMips as usize].fetch_add(added_bytes, Ordering::Relaxed);
+                    }
+                    return true;
+                }
+                need
+            };
+            // Allocate missing tile runs strictly outside `TEX_REGISTRY`.
+            for (mip, slice, width_in_tiles, tile_count) in missing {
+                let Some(runs) = alloc_tex_tile_runs(&host.device, tile_count) else {
+                    drop(stash);
+                    return false;
+                };
+                stash.push(((mip, slice), width_in_tiles, tile_count, runs));
+            }
+        }
+    }
+
+    /// Schedules standard mips `< keep_from` for unmapping after `after_finished`
+    /// (`u64::MAX` keeps them held until [`Self::arm_unmap_after`] stamps the GPU retirement fence).
+    pub(crate) fn schedule_unmap_before(&self, keep_from: u32, after_finished: u64) {
+        let mut freed_bytes = 0u64;
+        let mut dropped_runs = Vec::new();
+        let mut pending_unmap = false;
+        {
+            let mut r = tex_registry();
+            let TexRegistry { entries, to_map, .. } = &mut *r;
+            let Some(entry) = entries.get_mut(&self.id) else { return };
+            let limit = keep_from.min(entry.plan.num_standard_mips);
+            let mut remove_unmapped = Vec::new();
+            for (&(mip, slice), sub) in &mut entry.standard {
+                if mip >= limit {
+                    continue;
+                }
+                if sub.mapped {
+                    sub.unmap_after_finished = Some(match sub.unmap_after_finished {
+                        Some(prev) if prev != u64::MAX && after_finished != u64::MAX => {
+                            prev.max(after_finished)
+                        }
+                        _ => after_finished,
+                    });
+                    if after_finished != u64::MAX {
+                        pending_unmap = true;
+                    }
+                } else {
+                    remove_unmapped.push((mip, slice));
+                }
+            }
+            for key in remove_unmapped {
+                if let Some(sub) = entry.standard.remove(&key) {
+                    to_map.remove(&(self.id, key.0, key.1));
+                    let tiles: u32 = sub.runs.iter().map(|run| run.tile_count).sum();
+                    freed_bytes += u64::from(tiles) * TILE;
+                    dropped_runs.push(sub.runs);
+                }
+            }
+            if pending_unmap {
+                TEX_UNMAP_PENDING.store(true, Ordering::Release);
+            }
+        }
+        if freed_bytes > 0 {
+            HELD[Class::StreamedMips as usize].fetch_sub(freed_bytes, Ordering::Relaxed);
+        }
+        drop(dropped_runs);
+    }
+
+    /// Arms previously deferred (`u64::MAX`) unmaps on standard mips `< keep_from`
+    /// so they execute strictly once `host::finished() >= after_finished`.
+    pub(crate) fn arm_unmap_after(&self, keep_from: u32, after_finished: u64) {
+        let mut armed = false;
+        {
+            let mut r = tex_registry();
+            let Some(entry) = r.entries.get_mut(&self.id) else { return };
+            let limit = keep_from.min(entry.plan.num_standard_mips);
+            for (&(mip, _), sub) in &mut entry.standard {
+                if mip < limit && sub.mapped && sub.unmap_after_finished == Some(u64::MAX) {
+                    sub.unmap_after_finished = Some(after_finished);
+                    armed = true;
+                }
+            }
+            if armed {
+                TEX_UNMAP_PENDING.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Returns `true` iff the pinned packed tail (if any) and every standard mip in
+    /// `[first, num_standard_mips)` across all slices are currently mapped on the GPU queue.
+    pub(crate) fn range_mapped(&self, first: u32) -> bool {
+        let r = tex_registry();
+        let Some(entry) = r.entries.get(&self.id) else { return false };
+        if self.has_packed && !entry.packed_mapped {
+            return false;
+        }
+        for mip in first..self.num_standard_mips {
+            for slice in 0..self.array_size {
+                if !entry.standard.get(&(mip, slice)).is_some_and(|s| s.mapped) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Drop for VirtualTex {
+    fn drop(&mut self) {
+        let mut freed_bytes = 0u64;
+        let mut dropped_runs = Vec::new();
+        let ended = {
+            let mut r = tex_registry();
+            let TexRegistry { entries, to_map, dead, .. } = &mut *r;
+            let Some(entry) = entries.get_mut(&self.id) else { return };
+            // Drop unmapped standard mips immediately; defer mapped ones + packed tail.
+            let unmapped: Vec<(u32, u32)> = entry
+                .standard
+                .iter()
+                .filter(|(_, s)| !s.mapped)
+                .map(|(&k, _)| k)
+                .collect();
+            for k in unmapped {
+                to_map.remove(&(self.id, k.0, k.1));
+                if let Some(sub) = entry.standard.remove(&k) {
+                    let tiles: u32 = sub.runs.iter().map(|run| run.tile_count).sum();
+                    freed_bytes += u64::from(tiles) * TILE;
+                    dropped_runs.push(sub.runs);
+                }
+            }
+            if !entry.packed_mapped {
+                to_map.remove(&(self.id, u32::MAX, 0));
+                for (_, runs) in std::mem::take(&mut entry.packed) {
+                    let tiles: u32 = runs.iter().map(|run| run.tile_count).sum();
+                    freed_bytes += u64::from(tiles) * TILE;
+                    dropped_runs.push(runs);
+                }
+                entry.packed_mapped = true;
+            }
+            if entry.standard.is_empty() && entry.packed.is_empty() {
+                BUFFERS[Class::StreamedMips as usize].fetch_sub(1, Ordering::Relaxed);
+                entries.remove(&self.id).map(|e| e.resource)
+            } else {
+                entry.dead = true;
+                dead.push(self.id);
+                TEX_UNMAP_PENDING.store(true, Ordering::Release);
+                None
+            }
+        };
+        if freed_bytes > 0 {
+            HELD[Class::StreamedMips as usize].fetch_sub(freed_bytes, Ordering::Relaxed);
+        }
+        drop(dropped_runs);
+        if let Some(resource) = ended {
+            crate::host::retire_release(0, resource);
+        }
+    }
+}
+
+/// Immediately flushes queued virtual-texture tile maps onto `GRAPHICS`
+/// strictly before `mips::OPS` uploads for those textures are pushed.
+pub(crate) fn send_texture_maps_now(host: &crate::host::Host) {
+    if !TEX_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let mut maps = Vec::new();
+    let mut mapped_tiles = 0u64;
+    {
+        let mut r = tex_registry();
+        let TexRegistry { entries, to_map, .. } = &mut *r;
+        for (id, mip, slice) in std::mem::take(to_map) {
+            let Some(e) = entries.get_mut(&id) else { continue };
+            if e.dead {
+                continue;
+            }
+            if mip == u32::MAX {
+                if e.packed_mapped {
+                    continue;
+                }
+                e.packed_mapped = true;
+                for &(s, ref runs) in &e.packed {
+                    let sub = e.plan.subresource(e.plan.num_standard_mips, s);
+                    for run in runs {
+                        maps.push(TexOp {
+                            resource: e.resource.clone(),
+                            subresource: sub,
+                            x: run.offset_tiles,
+                            y: 0,
+                            tiles: run.tile_count,
+                            heap: Some((run.tiles.heap().clone(), (run.tiles.at() / TILE) as u32)),
+                        });
+                        mapped_tiles += u64::from(run.tile_count);
+                    }
+                }
+            } else {
+                let Some(sub_state) = e.standard.get_mut(&(mip, slice)) else { continue };
+                if sub_state.mapped {
+                    continue;
+                }
+                sub_state.mapped = true;
+                let sub = e.plan.subresource(mip, slice);
+                let width = sub_state.width_in_tiles;
+                for run in &sub_state.runs {
+                    let coord = tile_start_coord(sub, width, run.offset_tiles);
+                    maps.push(TexOp {
+                        resource: e.resource.clone(),
+                        subresource: sub,
+                        x: coord.X,
+                        y: coord.Y,
+                        tiles: run.tile_count,
+                        heap: Some((run.tiles.heap().clone(), (run.tiles.at() / TILE) as u32)),
+                    });
+                    mapped_tiles += u64::from(run.tile_count);
+                }
+            }
+        }
+        TEX_PENDING.store(!to_map.is_empty(), Ordering::Release);
+    }
+    if !maps.is_empty() {
+        host.tiles_send(false, |queue| update_tex_ops(queue, &mut maps));
+        MAPS[Class::StreamedMips as usize].fetch_add(mapped_tiles, Ordering::Relaxed);
+    }
+}
+
+/// Unmaps retired fine-mip tiles and dead virtual textures once
+/// `host::finished() >= unmap_after_finished`, returning `heaps::Tiles` via `retire_release`.
+pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
+    if !TEX_UNMAP_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let finished = crate::host::finished();
+    let mut unmaps = Vec::new();
+    let mut back: Vec<crate::heaps::Tiles> = Vec::new();
+    let mut ended: Vec<ID3D12Resource> = Vec::new();
+    let mut unmapped_tiles = 0u64;
+    let mut freed_bytes = 0u64;
+    {
+        let mut r = tex_registry();
+        let TexRegistry { entries, dead, .. } = &mut *r;
+        let mut still_pending = false;
+        for entry in entries.values_mut().filter(|e| !e.dead) {
+            let mut ready_keys = Vec::new();
+            for (&k, sub) in &entry.standard {
+                if let Some(after) = sub.unmap_after_finished {
+                    if finished >= after {
+                        ready_keys.push(k);
+                    } else {
+                        still_pending = true;
+                    }
+                }
+            }
+            for (mip, slice) in ready_keys {
+                if let Some(sub_state) = entry.standard.remove(&(mip, slice)) {
+                    let sub = entry.plan.subresource(mip, slice);
+                    let width = sub_state.width_in_tiles;
+                    for run in sub_state.runs {
+                        let coord = tile_start_coord(sub, width, run.offset_tiles);
+                        unmaps.push(TexOp {
+                            resource: entry.resource.clone(),
+                            subresource: sub,
+                            x: coord.X,
+                            y: coord.Y,
+                            tiles: run.tile_count,
+                            heap: None,
+                        });
+                        unmapped_tiles += u64::from(run.tile_count);
+                        freed_bytes += u64::from(run.tile_count) * TILE;
+                        back.push(run.tiles);
+                    }
+                }
+            }
+        }
+        for id in std::mem::take(dead) {
+            let Some(entry) = entries.remove(&id) else { continue };
+            for (s, runs) in entry.packed {
+                let sub = entry.plan.subresource(entry.plan.num_standard_mips, s);
+                for run in runs {
+                    unmaps.push(TexOp {
+                        resource: entry.resource.clone(),
+                        subresource: sub,
+                        x: run.offset_tiles,
+                        y: 0,
+                        tiles: run.tile_count,
+                        heap: None,
+                    });
+                    unmapped_tiles += u64::from(run.tile_count);
+                    freed_bytes += u64::from(run.tile_count) * TILE;
+                    back.push(run.tiles);
+                }
+            }
+            for ((mip, slice), sub_state) in entry.standard {
+                let sub = entry.plan.subresource(mip, slice);
+                let width = sub_state.width_in_tiles;
+                for run in sub_state.runs {
+                    let coord = tile_start_coord(sub, width, run.offset_tiles);
+                    unmaps.push(TexOp {
+                        resource: entry.resource.clone(),
+                        subresource: sub,
+                        x: coord.X,
+                        y: coord.Y,
+                        tiles: run.tile_count,
+                        heap: None,
+                    });
+                    unmapped_tiles += u64::from(run.tile_count);
+                    freed_bytes += u64::from(run.tile_count) * TILE;
+                    back.push(run.tiles);
+                }
+            }
+            BUFFERS[Class::StreamedMips as usize].fetch_sub(1, Ordering::Relaxed);
+            ended.push(entry.resource);
+        }
+        TEX_UNMAP_PENDING.store(still_pending || !dead.is_empty(), Ordering::Release);
+    }
+    if freed_bytes > 0 {
+        HELD[Class::StreamedMips as usize].fetch_sub(freed_bytes, Ordering::Relaxed);
+    }
+    if !unmaps.is_empty() {
+        host.tiles_send(true, |queue| update_tex_ops(queue, &mut unmaps));
+        UNMAPS[Class::StreamedMips as usize].fetch_add(unmapped_tiles, Ordering::Relaxed);
+    }
+    if !back.is_empty() || !ended.is_empty() {
+        crate::host::retire_release(0, (ended, back));
+    }
+}
+
+/// Issues coalesced `ID3D12CommandQueue::UpdateTileMappings` for virtual texture ops.
+fn update_tex_ops(queue: &ID3D12CommandQueue, ops: &mut [TexOp]) {
+    let key = |o: &TexOp| {
+        (
+            o.resource.as_raw() as usize,
+            o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize),
+        )
+    };
+    ops.sort_by_key(|o| (key(o), o.subresource, o.y, o.x));
+    for group in ops.chunk_by(|a, b| key(a) == key(b)) {
+        let mut coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = Vec::with_capacity(group.len());
+        let mut sizes: Vec<D3D12_TILE_REGION_SIZE> = Vec::with_capacity(group.len());
+        let mut flags: Vec<D3D12_TILE_RANGE_FLAGS> = Vec::with_capacity(group.len());
+        let mut offsets: Vec<u32> = Vec::with_capacity(group.len());
+        let mut counts: Vec<u32> = Vec::with_capacity(group.len());
+        for o in group {
+            let heap_off = o.heap.as_ref().map_or(0, |h| h.1);
+            let merge = if let (Some(last_coord), Some(last_size), Some(&last_off)) =
+                (coords.last(), sizes.last(), offsets.last())
+            {
+                let res_contig = last_coord.Subresource == o.subresource
+                    && last_coord.Y == o.y
+                    && last_coord.X.checked_add(last_size.NumTiles) == Some(o.x);
+                let heap_contig =
+                    o.heap.is_none() || last_off.checked_add(last_size.NumTiles) == Some(heap_off);
+                res_contig && heap_contig
+            } else {
+                false
+            };
+            if merge {
+                sizes.last_mut().unwrap().NumTiles += o.tiles;
+                *counts.last_mut().unwrap() += o.tiles;
+            } else {
+                coords.push(D3D12_TILED_RESOURCE_COORDINATE {
+                    X: o.x,
+                    Y: o.y,
+                    Z: 0,
+                    Subresource: o.subresource,
+                });
+                sizes.push(D3D12_TILE_REGION_SIZE {
+                    NumTiles: o.tiles,
+                    UseBox: false.into(),
+                    ..Default::default()
+                });
+                flags.push(if o.heap.is_some() {
+                    D3D12_TILE_RANGE_FLAG_NONE
+                } else {
+                    D3D12_TILE_RANGE_FLAG_NULL
+                });
+                offsets.push(heap_off);
+                counts.push(o.tiles);
+            }
+        }
+        let n = coords.len() as u32;
+        // SAFETY: live queue, reserved texture, heap (when mapping), and matching slices of length `n`.
+        unsafe {
+            queue.UpdateTileMappings(
+                &group[0].resource,
+                n,
+                Some(coords.as_ptr()),
+                Some(sizes.as_ptr()),
+                group[0].heap.as_ref().map(|h| &h.0),
+                n,
+                Some(flags.as_ptr()),
+                Some(offsets.as_ptr()),
+                Some(counts.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
     }
 }
 
@@ -1366,6 +2391,116 @@ mod tests {
         assert_eq!(checked_reserved_width(u64::MAX, TILE), None);
         assert_eq!(checked_reserved_width(TILE, TILE), Some(TILE));
         assert_eq!(checked_reserved_width(TILE * (u64::from(u32::MAX) + 1), TILE), None);
+    }
+
+    #[test]
+    fn virtual_mips_kill_switch_and_eligibility_filter() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        assert!(parse_virtual_mips_enabled(None));
+        assert!(parse_virtual_mips_enabled(Some("1")));
+        assert!(parse_virtual_mips_enabled(Some("on")));
+        assert!(!parse_virtual_mips_enabled(Some("0")));
+        assert!(!parse_virtual_mips_enabled(Some(" OFF ")));
+        assert!(!parse_virtual_mips_enabled(Some("false")));
+        assert!(!parse_virtual_mips_enabled(Some("no")));
+
+        assert!(!virtual_mips_tier_ok(D3D12_TILED_RESOURCES_TIER_1.0));
+        assert!(!virtual_mips_tier_ok(D3D12_TILED_RESOURCES_TIER_2.0));
+        assert!(virtual_mips_tier_ok(D3D12_TILED_RESOURCES_TIER_3.0));
+        assert!(virtual_mips_tier_ok(D3D12_TILED_RESOURCES_TIER_4.0));
+
+        let mut desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 2048,
+            Height: 2048,
+            DepthOrArraySize: 1,
+            MipLevels: 12,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let t3 = D3D12_TILED_RESOURCES_TIER_3.0;
+        assert!(is_virtual_mip_eligible(&desc, true, false, false, true, t3, true));
+        // BC1-BC7 + RGBA supported; depth/stencil/YUV/unknown rejected.
+        for ok_fmt in [
+            DXGI_FORMAT_BC1_UNORM,
+            DXGI_FORMAT_BC3_UNORM_SRGB,
+            DXGI_FORMAT_BC5_SNORM,
+            DXGI_FORMAT_BC6H_UF16,
+            DXGI_FORMAT_BC7_TYPELESS,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        ] {
+            desc.Format = ok_fmt;
+            assert!(is_virtual_mip_eligible(&desc, true, false, false, true, t3, true), "{ok_fmt:?}");
+        }
+        for bad_fmt in [
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_FORMAT_D32_FLOAT,
+            DXGI_FORMAT_R24G8_TYPELESS,
+            DXGI_FORMAT_NV12,
+        ] {
+            desc.Format = bad_fmt;
+            assert!(!is_virtual_mip_eligible(&desc, true, false, false, true, t3, true), "{bad_fmt:?}");
+        }
+        desc.Format = DXGI_FORMAT_BC7_UNORM;
+        // Tier < 3, kill-switch off, non-InPlace, cpu_read, shifted, non-zero base all fail closed.
+        assert!(!is_virtual_mip_eligible(&desc, true, false, false, true, D3D12_TILED_RESOURCES_TIER_2.0, true));
+        assert!(!is_virtual_mip_eligible(&desc, true, false, false, true, t3, false));
+        assert!(!is_virtual_mip_eligible(&desc, false, false, false, true, t3, true));
+        assert!(!is_virtual_mip_eligible(&desc, true, true, false, true, t3, true));
+        assert!(!is_virtual_mip_eligible(&desc, true, false, true, true, t3, true));
+        assert!(!is_virtual_mip_eligible(&desc, true, false, false, false, t3, true));
+        // Volumes, 1-mip, MSAA, RT/UAV flags rejected.
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        assert!(!is_virtual_mip_eligible(&desc, true, false, false, true, t3, true));
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.MipLevels = 1;
+        assert!(!is_virtual_mip_eligible(&desc, true, false, false, true, t3, true));
+        desc.MipLevels = 12;
+        desc.SampleDesc.Count = 4;
+        assert!(!is_virtual_mip_eligible(&desc, true, false, false, true, t3, true));
+        desc.SampleDesc.Count = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        assert!(!is_virtual_mip_eligible(&desc, true, false, false, true, t3, true));
+        // 2D arrays are eligible on Tier 3+.
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        desc.DepthOrArraySize = 6;
+        assert!(is_virtual_mip_eligible(&desc, true, false, false, true, t3, true));
+    }
+
+    #[test]
+    fn virtual_mip_tile_plan_packed_tail_and_chunk_splitting() {
+        let plan = TexTilePlan {
+            mip_levels: 11,
+            array_size: 2,
+            num_standard_mips: 5,
+            num_packed_mips: 6,
+            num_tiles_for_packed: 2,
+            standard: vec![
+                StandardMipTiling { width_in_tiles: 8, height_in_tiles: 8, tile_count: 64 },
+                StandardMipTiling { width_in_tiles: 4, height_in_tiles: 4, tile_count: 16 },
+                StandardMipTiling { width_in_tiles: 2, height_in_tiles: 2, tile_count: 4 },
+                StandardMipTiling { width_in_tiles: 1, height_in_tiles: 1, tile_count: 1 },
+                StandardMipTiling { width_in_tiles: 1, height_in_tiles: 1, tile_count: 1 },
+            ],
+        };
+        assert!(validate_tex_tile_plan(&plan));
+        // Mip 6 is inside packed tail -> zero standard mip keys returned (tail stays pinned).
+        assert!(standard_mip_keys(6, plan.num_standard_mips, plan.array_size).is_empty());
+        assert_eq!(standard_mip_keys(3, plan.num_standard_mips, plan.array_size), vec![(3, 0), (3, 1), (4, 0), (4, 1)]);
+        // Subresource indices include array stride `mip_levels`.
+        assert_eq!(plan.subresource(plan.num_standard_mips, 0), 5);
+        assert_eq!(plan.subresource(plan.num_standard_mips, 1), 16);
+        // Zero tiles for packed mips invalidates plan.
+        let mut bad = plan.clone();
+        bad.num_tiles_for_packed = 0;
+        assert!(!validate_tex_tile_plan(&bad));
+        // Multi-chunk splitting & raster coordinates for >32 MiB subresources.
+        assert_eq!(split_tile_chunks(1200, 512), vec![512, 512, 176]);
+        let coord = tile_start_coord(0, 16, 35);
+        assert_eq!((coord.Subresource, coord.X, coord.Y, coord.Z), (0, 3, 2, 0));
     }
 }
 

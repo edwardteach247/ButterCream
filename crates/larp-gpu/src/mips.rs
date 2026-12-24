@@ -953,11 +953,11 @@ struct Change {
     done: PieceMasks,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
-    /// Its texture was found in the store ([`Store::find`]): the change is
-    /// one of its users and reads nothing (but with [`kept_check`]); with
-    /// the texture's hashes.
+    /// Found in the store or reused persistent virtual handle.
     found: bool,
     found_hashes: Option<Arc<Hashes>>,
+    /// True if `VirtualTex::ensure_resident` failed on this mip-in (must not lower clamp).
+    virtual_map_failed: bool,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
 }
@@ -987,12 +987,11 @@ struct Record {
     /// image once they all are.
     cpu_slices: BTreeMap<u32, Vec<u8>>,
     cpu_image: Option<CpuImage>,
-    /// A loaded handle's own ([`hand_out_loaded`]); none for a mip handle.
-    /// A loaded handle's `range` is its texture as one load: the texture
-    /// object for the texinfo, no class, kind [`Kind::Whole`] from level 0,
-    /// its bytes' size; it has no changes, and shows its one texture from
-    /// its hand-out on.
+    /// Loaded handles' own (`hand_out_loaded`); none for a mip handle.
     loaded: Option<Box<Loading>>,
+    /// Persistent `CreateReservedResource` virtual streamed mip texture (`FN2-MEM.1`):
+    /// `(full_shape, virtual_hosted)`.
+    virtual_state: Option<(Arc<Shape>, Arc<Hosted>)>,
 }
 
 /// A transient buffer: the destination of one read of a handle.
@@ -1108,7 +1107,18 @@ struct Mips {
     /// keyed by `Arc::as_ptr(&hosted) as usize`:
     /// `(weak_hosted, content, paint_ptr, optional_original_backup)`.
     overridden: crate::host::FastMap<usize, (std::sync::Weak<Hosted>, Content, usize, Option<Arc<Hosted>>)>,
+    /// Virtual streamed mip ops awaiting `sparse::send_texture_maps_now(host)`
+    /// before being pushed into `OPS`: `(handle, hosted, required_first, op)`.
+    pending_virtual_ops: Vec<(u64, Arc<Hosted>, u32, Op)>,
 }
+
+/// Lock-free shadow of `!Mips::pending_virtual_ops.is_empty()`.
+static VIRTUAL_OPS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Stage 0 counters for persistent virtual streamed mip textures (`FN2-MEM.1`).
+static VIRTUAL_ACTIVE_HANDLES: AtomicU64 = AtomicU64::new(0);
+static VIRTUAL_MIP_UPDATES: AtomicU64 = AtomicU64::new(0);
+static WHOLE_TEX_SWAPS: AtomicU64 = AtomicU64::new(0);
+static MIP_COPY_BYTES_ELIDED: AtomicU64 = AtomicU64::new(0);
 
 /// Fast lock-free check so periodic override pruning skips `MIPS` when no
 /// overridden textures are tracked (`04-jaxe 6a57cb3`).
@@ -2046,30 +2056,86 @@ fn open_change(
     new: (u32, u32),
     precomputed_shape: Option<Option<Arc<Shape>>>,
 ) {
-    let shape = precomputed_shape.unwrap_or_else(|| crate::texevents::handle_shape(&r.key, first));
-    let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
-    let found = match (&shape, name) {
-        (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
-        _ => None,
-    };
-    let (hosted, found, found_hashes) = match found {
-        Some((hosted, hashes)) => (Some(hosted), true, hashes),
-        None => {
-            let h = shape.as_deref().and_then(Hosted::for_handle);
-            if let Some(hosted) = &h {
-                match decide_ahead_enqueue(hosted.settled(), crate::commit_pressure::current()) {
-                    AheadEnqueue::Queued => {
-                        prewarm.push(hosted.clone());
-                        crate::texheap::make::ahead(hosted);
+    let mut virtual_map_failed = false;
+    let (shape, hosted, found, found_hashes) = if let Some((full_shape, vhosted)) = r.virtual_state.clone() {
+        let mut ok = true;
+        if let Some(vtex) = vhosted.virtual_tex() {
+            ok = vtex.ensure_resident(first);
+            if !ok {
+                crate::sparse::note_virtual_fallback_ineligible();
+            }
+        }
+        virtual_map_failed = !ok;
+        (Some(full_shape), Some(vhosted), false, None)
+    } else {
+        let shape = precomputed_shape.unwrap_or_else(|| crate::texevents::handle_shape(&r.key, first));
+        // Initial `Kind::InPlace` hand-out: try persistent `CreateReservedResource` virtual mip pool.
+        let virtual_made = if r.shown.is_none()
+            && r.changes.is_empty()
+            && r.range.kind == Kind::InPlace
+            && !r.range.cpu_read
+            && !r.range.shifted
+            && crate::sparse::virtual_mips_enabled()
+        {
+            match crate::texevents::handle_shape(&r.key, 0) {
+                Some(full_shape) if full_shape.levels().0 == 0 => {
+                    if let Some(host_desc) = crate::resource::placed_host_desc(full_shape.desc())
+                        && let Some(vtex) = crate::sparse::VirtualTex::new(&host_desc, first)
+                    {
+                        let vhosted = Hosted::for_virtual_handle(&full_shape, vtex, first);
+                        r.virtual_state = Some((full_shape.clone(), vhosted.clone()));
+                        VIRTUAL_ACTIVE_HANDLES.fetch_add(1, Relaxed);
+                        Some((full_shape, vhosted))
+                    } else {
+                        crate::sparse::note_virtual_fallback_ineligible();
+                        None
                     }
-                    AheadEnqueue::CriticalPressure => {
-                        AHEAD_SKIPS.record_enqueue_critical();
-                    }
-                    AheadEnqueue::Settled => {}
+                }
+                _ => {
+                    crate::sparse::note_virtual_fallback_ineligible();
+                    None
                 }
             }
-            (h, false, None)
+        } else {
+            if r.shown.is_none() && r.changes.is_empty() && r.range.kind == Kind::InPlace {
+                crate::sparse::note_virtual_fallback_ineligible();
+            }
+            None
+        };
+        if let Some((full_shape, vhosted)) = virtual_made {
+            (Some(full_shape), Some(vhosted), false, None)
+        } else {
+            let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
+            let found = match (&shape, name) {
+                (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
+                _ => None,
+            };
+            let (hosted, found, found_hashes) = match found {
+                Some((hosted, hashes)) => (Some(hosted), true, hashes),
+                None => {
+                    let h = shape.as_deref().and_then(Hosted::for_handle);
+                    if let Some(hosted) = &h {
+                        match decide_ahead_enqueue(hosted.settled(), crate::commit_pressure::current()) {
+                            AheadEnqueue::Queued => {
+                                prewarm.push(hosted.clone());
+                                crate::texheap::make::ahead(hosted);
+                            }
+                            AheadEnqueue::CriticalPressure => {
+                                AHEAD_SKIPS.record_enqueue_critical();
+                            }
+                            AheadEnqueue::Settled => {}
+                        }
+                    }
+                    (h, false, None)
+                }
+            };
+            (shape, hosted, found, found_hashes)
         }
+    };
+    let name = if r.virtual_state.is_some() {
+        None
+    } else {
+        r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first })
     };
     if shape.is_none() {
         premise(PLACE, || {
@@ -2095,6 +2161,7 @@ fn open_change(
         name,
         found,
         found_hashes,
+        virtual_map_failed,
         hashes: Hashes::new(),
     });
 }
@@ -2121,6 +2188,7 @@ pub fn hand_out(range: &Range) -> u64 {
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
         loaded: None,
+        virtual_state: None,
     };
     let shape = crate::texevents::handle_shape(&record.key, range.first);
     let mips = shape.as_deref().map_or(0, |s| s.layout().desc.mips);
@@ -2168,6 +2236,9 @@ fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
     if let Some(old_record) = slot.record.take() {
+        if old_record.virtual_state.is_some() {
+            VIRTUAL_ACTIVE_HANDLES.fetch_sub(1, Relaxed);
+        }
         notify_unstored_release(&old_record);
         m.evicted_records.push(old_record);
         LIVE_HANDLES.fetch_sub(1, std::sync::atomic::Ordering::Release);
@@ -2302,7 +2373,8 @@ pub fn issued(handle: u64) {
             Some(c) => c.issued = true,
             None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
         }
-        advance(&mut m.store, &mut m.prewarm_hosted, handle, r);
+        let pending_vops = &mut m.pending_virtual_ops;
+        advance(&mut m.store, &mut m.prewarm_hosted, pending_vops, handle, r);
     });
 }
 
@@ -2565,7 +2637,8 @@ pub fn landed(into: Destination, ok: bool) {
         // (Nothing to detile: the change goes on without it.)
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
         c.open -= 1;
-        advance(&mut m.store, &mut m.prewarm_hosted, handle, r);
+        let pending_vops = &mut m.pending_virtual_ops;
+        advance(&mut m.store, &mut m.prewarm_hosted, pending_vops, handle, r);
         None
     });
     let Some((b, work)) = complete else { return };
@@ -2600,7 +2673,9 @@ pub fn landed(into: Destination, ok: bool) {
             // Ensure the host texture is placed on this background IO thread before
             // queuing `Op::Upload`, keeping D3D12MA CreatePlacedResource/CreateHeap
             // off the critical submit thread in `Host::mips_send`.
-            let _ = hosted.texture(crate::texevents::Maker::Thread);
+            if !hosted.is_virtual() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             let image = shifted_image(image);
             let paint = if crate::texture_override::has_overrides() {
                 content.and_then(crate::texture_override::paint_for)
@@ -2656,8 +2731,18 @@ pub fn landed(into: Destination, ok: bool) {
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
+        // Virtual streamed mip textures stage uploads until `sparse::send_texture_maps_now`
+        // submits `UpdateTileMappings(map)` on `GRAPHICS`.
         if let Some(upload) = d.upload {
-            queue([upload]);
+            let is_virtual = r.virtual_state.is_some();
+            if is_virtual {
+                if let Some((_, vhosted)) = r.virtual_state.clone() {
+                    m.pending_virtual_ops.push((handle, vhosted, new.0, upload));
+                    VIRTUAL_OPS_PENDING.store(true, Ordering::Release);
+                }
+            } else {
+                queue([upload]);
+            }
         }
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
@@ -2671,7 +2756,8 @@ pub fn landed(into: Destination, ok: bool) {
         record_pieces(c, new, slices, d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
-        advance(&mut m.store, &mut m.prewarm_hosted, handle, r);
+        let pending_vops = &mut m.pending_virtual_ops;
+        advance(&mut m.store, &mut m.prewarm_hosted, pending_vops, handle, r);
     });
 }
 
@@ -3220,10 +3306,16 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
 
 /// Completes `r`'s changes that are complete, oldest first: each only once
 /// the one before it is.
-fn advance(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &mut Record) {
+fn advance(
+    store: &mut Store,
+    prewarm: &mut Vec<Arc<Hosted>>,
+    pending_vops: &mut Vec<(u64, Arc<Hosted>, u32, Op)>,
+    handle: u64,
+    r: &mut Record,
+) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else { break };
-        complete(store, prewarm, handle, r, c);
+        complete(store, prewarm, pending_vops, handle, r, c);
     }
 }
 
@@ -3251,8 +3343,86 @@ fn stays_back(whole: bool, shown_whole: bool, stay_enabled: bool) -> bool {
     !whole && shown_whole && stay_enabled
 }
 
-fn complete(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &mut Record, c: Change) {
+fn complete(
+    store: &mut Store,
+    prewarm: &mut Vec<Arc<Hosted>>,
+    pending_vops: &mut Vec<(u64, Arc<Hosted>, u32, Op)>,
+    handle: u64,
+    r: &mut Record,
+    c: Change,
+) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
+    // Persistent virtual streamed mip handle (`FN2-MEM.1`): ZERO whole-texture
+    // allocation, ZERO GPU-to-GPU kept-mip copy, ZERO `Store` caching.
+    if hosted.is_virtual() {
+        let layout = shape.layout();
+        let missing = missing_pieces(&shape, c.new, &c.done);
+        if missing > 0 {
+            premise(PLACE, || {
+                format!(
+                    "handle {handle:#x}: {missing} of the (level, slice) pieces of levels {}..{} it brings were in no read \
+                     whole: not uploaded",
+                    c.new.0, c.new.1
+                )
+            });
+        }
+        if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first) {
+            return;
+        }
+        let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
+        if r.shown.is_some() && !kept.is_empty() {
+            let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+            let mut elided = 0u64;
+            for &level in &kept {
+                for slice in 0..slices {
+                    if let Some(sub) = subresource(&shape, &hosted, level, slice) {
+                        elided += footprint(hosted.desc(), sub).map_or(0, |f| f.3);
+                    }
+                }
+            }
+            if elided > 0 {
+                MIP_COPY_BYTES_ELIDED.fetch_add(elided, Relaxed);
+            }
+        }
+        let prev_first = r.shown.as_ref().map(|(f, ..)| *f);
+        let safe_first = match prev_first {
+            Some(prev) if c.first < prev => {
+                // Mip-in: keep `min_lod` at `prev` until map + upload retire before readers.
+                if missing == 0 && !c.virtual_map_failed {
+                    hosted.prepare_virtual_mip_in(c.first);
+                    VIRTUAL_MIP_UPDATES.fetch_add(1, Relaxed);
+                    c.first
+                } else {
+                    add(KEPT_BACK, 1);
+                    prev
+                }
+            }
+            Some(prev) if c.first > prev => {
+                // Mip-out: raise `ResourceMinLODClamp` / `min_lod` immediately; unmap after GPU retirement.
+                let keep_from = r.changes.iter().map(|ch| ch.first).fold(c.first, u32::min);
+                hosted.virtual_mip_out(c.first, keep_from);
+                VIRTUAL_MIP_UPDATES.fetch_add(1, Relaxed);
+                c.first
+            }
+            Some(prev) => prev,
+            None => c.first,
+        };
+        let whole = prev_first.map_or(missing == 0, |prev| {
+            if c.first < prev { missing == 0 && !c.virtual_map_failed && r.shown_whole } else { r.shown_whole }
+        });
+        let has_staged = pending_vops.iter().any(|(h, ..)| *h == handle);
+        if has_staged {
+            crate::texevents::handle_shows(handle, r.key, safe_first, shape.clone(), hosted.clone());
+            pending_vops.push((handle, hosted.clone(), safe_first, Op::Shows { handle, hosted: hosted.clone() }));
+            VIRTUAL_OPS_PENDING.store(true, Ordering::Release);
+            add(EXCHANGED, 1);
+        } else {
+            exchange(handle, r, safe_first, shape.clone(), hosted.clone(), Vec::new());
+        }
+        r.shown = Some((safe_first, shape, hosted));
+        (r.shown_name, r.shown_whole, r.shown_hashes) = (None, whole, None);
+        return;
+    }
     if c.found {
         let Some(name) = c.name else { return };
         // The texture it shows already: the change's hold is let go.
@@ -3353,6 +3523,9 @@ fn complete(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &
         add(CARD_COPIES, card_copies);
         #[cfg(feature = "diagnostics")]
         add(CARD_BYTES, card_bytes);
+        if r.shown.is_some() {
+            WHOLE_TEX_SWAPS.fetch_add(1, Relaxed);
+        }
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
@@ -4512,7 +4685,84 @@ pub(crate) struct SubmissionTimings {
 /// (`Host::mips_send`). Skips locking `MIPS` when this frame's DXGI budget
 /// check has already run, and uses non-blocking `try_lock` so the critical
 /// submit thread never stalls behind background `dstorage` workers.
+/// Flushes pending virtual-texture tile maps (strictly before uploads enter `OPS`),
+/// unmaps retired fine-mip tiles, and drains ready staged ops per handle in FIFO order.
+fn flush_virtual_mips_on_submit() {
+    let Some(host) = crate::host::host_if_initialized() else { return };
+    if crate::sparse::virtual_ops_pending() {
+        crate::sparse::send_texture_maps_now(host);
+        crate::sparse::send_texture_unmaps(host);
+    }
+    if !VIRTUAL_OPS_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(mut g) = MIPS.try_lock() else { return };
+    let Some(m) = g.as_mut() else {
+        VIRTUAL_OPS_PENDING.store(false, Ordering::Release);
+        return;
+    };
+    let mut ready = Vec::new();
+    let mut deferred = Vec::new();
+    let mut blocked_handles = crate::host::FastSet::default();
+    for (handle, hosted, req_first, op) in std::mem::take(&mut m.pending_virtual_ops) {
+        if blocked_handles.contains(&handle) {
+            deferred.push((handle, hosted, req_first, op));
+            continue;
+        }
+        let mapped = hosted
+            .virtual_tex()
+            .is_some_and(|vt| vt.range_mapped(req_first));
+        if mapped {
+            ready.push(op);
+        } else {
+            blocked_handles.insert(handle);
+            deferred.push((handle, hosted, req_first, op));
+        }
+    }
+    let still_pending = !deferred.is_empty();
+    m.pending_virtual_ops = deferred;
+    VIRTUAL_OPS_PENDING.store(still_pending, Ordering::Release);
+    drop(g);
+    if !ready.is_empty() {
+        queue(ready);
+    }
+}
+
+fn log_virtual_mips() {
+    let on = crate::sparse::virtual_mips_enabled();
+    let active_handles = VIRTUAL_ACTIVE_HANDLES.load(Relaxed);
+    let virtual_mip_updates = VIRTUAL_MIP_UPDATES.load(Relaxed);
+    let whole_tex_swaps = WHOLE_TEX_SWAPS.load(Relaxed);
+    let (_vactive, tiles_mapped, tiles_unmapped, fallback_ineligible) =
+        crate::sparse::virtual_tex_counters();
+    let mip_copy_bytes_elided = MIP_COPY_BYTES_ELIDED.load(Relaxed);
+    tracing::info!(
+        "virtual_mips: on={on} active_handles={active_handles} virtual_mip_updates={virtual_mip_updates} \
+         whole_tex_swaps={whole_tex_swaps} tiles_mapped={tiles_mapped} tiles_unmapped={tiles_unmapped} \
+         mip_copy_bytes_elided={mip_copy_bytes_elided} fallback_ineligible={fallback_ineligible}"
+    );
+}
+
+fn maybe_log_virtual_mips() {
+    static LAST_US: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_us();
+    let prev = LAST_US.load(Relaxed);
+    if now.saturating_sub(prev) < 5_000_000 {
+        return;
+    }
+    if LAST_US
+        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        log_virtual_mips();
+    }
+}
+
 pub(crate) fn submission() -> Option<SubmissionTimings> {
+    if crate::sparse::virtual_ops_pending() || VIRTUAL_OPS_PENDING.load(Ordering::Acquire) {
+        flush_virtual_mips_on_submit();
+    }
+    maybe_log_virtual_mips();
     let frame = crate::frame::current();
     static LAST_VRAM_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let trim_park = LAST_VRAM_TRIM_FRAME.load(Relaxed) != frame;
@@ -5405,6 +5655,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
+        virtual_state: None,
         loaded: Some(Box::new(Loading {
             field: false,
             told: false,
@@ -6488,6 +6739,7 @@ pub(crate) fn line(frames: f64) {
     } else if unlanded_views != 0 {
         tracing::info!("mip handles: views_before_copy={views_before_copy} unlanded_views={unlanded_views}");
     }
+    log_virtual_mips();
 }
 
 /// `RAVANA_LEVEL_PACE` (`46-ravana db8b66a5`): frame-interval-driven level
@@ -7010,12 +7262,14 @@ mod paced_tests {
                     name: None,
                     found: false,
                     found_hashes: None,
+                    virtual_map_failed: false,
                     hashes: Hashes::new(),
                 }]),
                 next_change: 2,
                 cpu_slices: BTreeMap::new(),
                 cpu_image: None,
                 loaded: None,
+                virtual_state: None,
             };
 
             // Partial read never widens.

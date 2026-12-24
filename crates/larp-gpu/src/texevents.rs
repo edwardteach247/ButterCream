@@ -168,6 +168,11 @@ impl Shape {
         &self.layout
     }
 
+    /// The host texture's console description words (`from base on`).
+    pub(crate) fn desc(&self) -> &[u32; 14] {
+        &self.desc
+    }
+
     /// The title level that is the host texture's level 0, and the first
     /// title level it holds.
     pub(crate) fn levels(&self) -> (u32, u32) {
@@ -591,6 +596,89 @@ const AGAIN: usize = 3;
 /// [`Hosted`]'s counts (no event's kind is [`AGAIN`]).
 const MIP_HANDLE: usize = 3;
 
+/// Pure monotonic LOD-clamp and unmap-deferral state machine for a persistent
+/// virtual streamed mip texture (`FN2-MEM.1`).
+///
+/// Safety invariants:
+/// - **Mip-in (`target < min_lod`)**: never lowers `min_lod` until `on_shows_sent`
+///   stamps `upload_sub > 0` AND `poll_lower(finished)` observes `finished + 1 >= upload_sub`.
+/// - **Mip-out (`new_first > min_lod`)**: raises `min_lod` IMMEDIATELY, cancels any
+///   pending lower below `new_first`, and defers `VirtualTex::arm_unmap_after` until
+///   `on_shows_sent` finishes scheduling SRV remakes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VirtualLodPolicy {
+    min_lod: u32,
+    pending_lower: Option<(u32, u64)>,
+    pending_unmap_keep: Option<u32>,
+}
+
+impl VirtualLodPolicy {
+    const fn new(initial_first: u32) -> Self {
+        Self { min_lod: initial_first, pending_lower: None, pending_unmap_keep: None }
+    }
+
+    fn prepare_mip_in(&mut self, target_first: u32) {
+        if target_first < self.min_lod {
+            self.pending_lower = Some((target_first, 0));
+        }
+    }
+
+    fn mip_out(&mut self, new_first: u32, keep_from: u32) {
+        if new_first > self.min_lod {
+            self.min_lod = new_first;
+        }
+        if self.pending_lower.is_some_and(|(t, _)| t < self.min_lod) {
+            self.pending_lower = None;
+        }
+        self.pending_unmap_keep = Some(match self.pending_unmap_keep {
+            Some(prev) => prev.min(keep_from),
+            None => keep_from,
+        });
+    }
+
+    /// Called when an `Op::Shows` batch for this handle has been submitted on `GRAPHICS`.
+    /// Returns `(arm_unmap_keep, register_pending_lower)`.
+    fn on_shows_sent(&mut self, upload_sub: u64) -> (Option<u32>, bool) {
+        let arm_unmap = self.pending_unmap_keep.take();
+        let mut need_poll = false;
+        if let Some((target, 0)) = self.pending_lower {
+            if target < self.min_lod {
+                self.pending_lower = Some((target, upload_sub.max(1)));
+                need_poll = true;
+            } else {
+                self.pending_lower = None;
+            }
+        }
+        (arm_unmap, need_poll)
+    }
+
+    /// Returns `Some(new_min_lod)` once the mapped+uploaded submission is ordered
+    /// before every still-running or future reader (`finished + 1 >= upload_sub`).
+    fn poll_lower(&mut self, finished: u64) -> Option<u32> {
+        let (target, sub) = self.pending_lower?;
+        if sub == 0 || finished.saturating_add(1) < sub {
+            return None;
+        }
+        self.pending_lower = None;
+        if target < self.min_lod {
+            self.min_lod = target;
+            Some(target)
+        } else {
+            None
+        }
+    }
+}
+
+struct VirtualState {
+    virtual_tex: Arc<crate::sparse::VirtualTex>,
+    /// Lock-free mirror of `policy.min_lod` read inside `texevents::find`.
+    min_lod: std::sync::atomic::AtomicU32,
+    policy: Mutex<VirtualLodPolicy>,
+}
+
+static VIRTUAL_PENDING_LOWER: Mutex<Vec<(u64, std::sync::Weak<Hosted>)>> = Mutex::new(Vec::new());
+static VIRTUAL_LOWER_PENDING: AtomicBool = AtomicBool::new(false);
+
 /// A host texture of the registry.
 ///
 /// The event that makes it only describes it. The texture itself is made
@@ -675,6 +763,8 @@ pub(crate) struct Hosted {
     /// last read that went into a copy (`NEVER_READ` / `NONE_THERE`): used by
     /// `LARP_FILLED_LEVELS` ([`find`], [`filled_read`]) and `crate::texlevels`.
     present: std::sync::atomic::AtomicU32,
+    /// Present only on persistent `CreateReservedResource` virtual streamed mip textures (`FN2-MEM.1`).
+    virtual_state: Option<Box<VirtualState>>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Hosted {}
@@ -768,6 +858,7 @@ impl Hosted {
             max_view_stamp: AtomicU64::new(0),
             first_view: OnceLock::new(),
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
+            virtual_state: None,
         })
     }
 
@@ -798,6 +889,7 @@ impl Hosted {
             max_view_stamp: AtomicU64::new(0),
             first_view: OnceLock::new(),
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
+            virtual_state: None,
         })
     }
 
@@ -817,6 +909,118 @@ impl Hosted {
             hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
         }
         Some(Arc::new(hosted))
+    }
+
+    /// For a persistent `CreateReservedResource` virtual streamed mip handle (`FN2-MEM.1`).
+    /// Sets `copy_eligible = false` so uploads always record on `DIRECT`/`GRAPHICS` strictly
+    /// ordered behind `sparse::send_texture_maps_now`.
+    pub(crate) fn for_virtual_handle(
+        full_shape: &Shape,
+        virtual_tex: Arc<crate::sparse::VirtualTex>,
+        initial_first: u32,
+    ) -> Arc<Hosted> {
+        let made = OnceLock::new();
+        let _ = made.set(Some((virtual_tex.resource().clone(), 0)));
+        let desc = *virtual_tex.desc();
+        Arc::new(Hosted {
+            desc,
+            title: full_shape.desc,
+            made,
+            make_lock: Mutex::new(()),
+            kind: MIP_HANDLE,
+            ready: AtomicBool::new(false),
+            unlanded: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            stream_fence: AtomicU64::new(0),
+            exposed_unheld: AtomicBool::new(false),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            loaded: false,
+            copy_eligible: false,
+            first_state: std::sync::atomic::AtomicU32::new(D3D12_RESOURCE_STATE_COPY_DEST.0 as u32),
+            urgent: AtomicBool::new(false),
+            heap: AtomicU64::new(0),
+            early_counted: AtomicU64::new(0),
+            viewed: Mutex::new(Vec::new()),
+            max_view_stamp: AtomicU64::new(0),
+            first_view: OnceLock::new(),
+            present: std::sync::atomic::AtomicU32::new(NEVER_READ),
+            virtual_state: Some(Box::new(VirtualState {
+                virtual_tex,
+                min_lod: std::sync::atomic::AtomicU32::new(initial_first),
+                policy: Mutex::new(VirtualLodPolicy::new(initial_first)),
+            })),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn is_virtual(&self) -> bool {
+        self.virtual_state.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn virtual_tex(&self) -> Option<&Arc<crate::sparse::VirtualTex>> {
+        self.virtual_state.as_ref().map(|vs| &vs.virtual_tex)
+    }
+
+    #[inline]
+    pub(crate) fn virtual_min_lod(&self) -> Option<u32> {
+        self.virtual_state.as_ref().map(|vs| vs.min_lod.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Prepares a mip-in transition (`target_first < current min_lod`): leaves `min_lod`
+    /// unchanged until tile mapping + upload submission retire before readers.
+    pub(crate) fn prepare_virtual_mip_in(&self, target_first: u32) {
+        if let Some(vs) = &self.virtual_state {
+            vs.policy.lock().unwrap_or_else(|e| e.into_inner()).prepare_mip_in(target_first);
+        }
+    }
+
+    /// Raises `min_lod` IMMEDIATELY on mip-out and schedules unmapping fine-mip tiles
+    /// `< keep_from` strictly after `Op::Shows` remakes SRVs and GPU readers retire.
+    pub(crate) fn virtual_mip_out(&self, new_first: u32, keep_from: u32) {
+        if let Some(vs) = &self.virtual_state {
+            let new_min = {
+                let mut pol = vs.policy.lock().unwrap_or_else(|e| e.into_inner());
+                pol.mip_out(new_first, keep_from);
+                pol.min_lod
+            };
+            vs.min_lod.store(new_min, std::sync::atomic::Ordering::Release);
+            vs.virtual_tex.schedule_unmap_before(keep_from, u64::MAX);
+        }
+    }
+
+    fn on_virtual_shows_sent(self: &Arc<Self>, handle: u64, upload_sub: u64) {
+        let Some(vs) = &self.virtual_state else { return };
+        let (arm_unmap, need_poll) = vs
+            .policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_shows_sent(upload_sub);
+        if let Some(keep_from) = arm_unmap {
+            vs.virtual_tex
+                .arm_unmap_after(keep_from, upload_sub.saturating_add(1));
+        }
+        if need_poll {
+            let mut list = VIRTUAL_PENDING_LOWER.lock().unwrap_or_else(|e| e.into_inner());
+            if !list.iter().any(|(h, _)| *h == handle) {
+                list.push((handle, Arc::downgrade(self)));
+            }
+            VIRTUAL_LOWER_PENDING.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn poll_lower_virtual_lod(&self, finished: u64) -> Option<u32> {
+        let vs = self.virtual_state.as_ref()?;
+        let new_min = vs
+            .policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .poll_lower(finished)?;
+        vs.min_lod.store(new_min, std::sync::atomic::Ordering::Release);
+        Some(new_min)
     }
 
     /// The state each drain leaves it in ([`Hosted::rest`]).
@@ -895,6 +1099,7 @@ impl Hosted {
             max_view_stamp: AtomicU64::new(0),
             first_view: OnceLock::new(),
             present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
+            virtual_state: None,
         })
     }
 
@@ -1376,6 +1581,12 @@ pub(crate) fn view_age_line() {
 impl Drop for Hosted {
     fn drop(&mut self) {
         self.clear_early_counted();
+        // Virtual mip textures own their reserved resource via `VirtualState::virtual_tex`;
+        // never return them to `texheap::make::park` or subtract `ALIVE`.
+        if self.virtual_state.is_some() {
+            let _ = self.made.take();
+            return;
+        }
         // (One that left before any needed it was never made.)
         let Some(Some((texture, bytes))) = self.made.take() else { return };
         ALIVE[0].fetch_sub(1, Relaxed);
@@ -3732,8 +3943,13 @@ fn find(r: &Registry, view: &View) -> Found {
     let Ok(mut words) = <[u32; 10]>::try_from(&desc[..10]) else {
         return Found { texture: Err(Miss::Other), miss: None, clamped };
     };
-    let held = shown_from(e.shape.held, e.hosted.present.load(Relaxed), e.shape.base + e.shape.levels);
-    if held > 0 && !from_level(&mut words, e.shape.base, held, e.shape.levels) && e.shape.held > 0 {
+    let is_virtual = e.hosted.is_virtual();
+    let held = if let Some(vmin) = e.hosted.virtual_min_lod() {
+        vmin.max(shown_from(e.shape.held, e.hosted.present.load(Relaxed), e.shape.base + e.shape.levels))
+    } else {
+        shown_from(e.shape.held, e.hosted.present.load(Relaxed), e.shape.base + e.shape.levels)
+    };
+    if held > 0 && !from_level(&mut words, e.shape.base, held, e.shape.levels) && (e.shape.held > 0 || is_virtual) {
         return Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped };
     }
     Found { texture: Ok((e.hosted.clone(), words)), miss: None, clamped }
@@ -3765,7 +3981,8 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
     };
     w[4] = host_first;
     let clamp = f32::from_bits(w[clamp_at]);
-    w[clamp_at] = (clamp - base as f32).max(0.0).to_bits();
+    let min_rel = held.saturating_sub(base.saturating_add(host_first)) as f32;
+    w[clamp_at] = (clamp - base as f32).max(min_rel).max(0.0).to_bits();
     true
 }
 
@@ -5028,12 +5245,26 @@ pub(crate) fn handle_released(handle: u64) {
 pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
+    let effective_first = hosted.virtual_min_lod().unwrap_or(first);
     let replaced = with_registry(|r| {
-        let waits = hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
+        let same_virtual = hosted.is_virtual()
+            && r.entries
+                .get(&handle)
+                .is_some_and(|e| Arc::ptr_eq(&e.hosted, &hosted));
+        if same_virtual {
+            if let Some(e) = r.entries.get_mut(&handle) {
+                let prev_first = e.first;
+                e.first = effective_first;
+                e.serial = serial;
+                e.frame = frame;
+                return effective_first != prev_first;
+            }
+        }
+        let waits = !hosted.is_virtual() && hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
         hosted.enter();
         let entry = Entry {
             key,
-            first,
+            first: effective_first,
             serial,
             kind: LEVELS,
             shape,
@@ -5102,6 +5333,12 @@ fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
 /// single `Host::mips_send`, taking `REGISTRY` lock once instead of `2 * N` times
 /// and offloading all evicted `Entry` COM drops to `larp-reaper`.
 pub(crate) fn handle_sent_and_slots(shows: &[(u64, Arc<Hosted>)]) -> (Vec<u64>, u64) {
+    let started = crate::host::started();
+    for (handle, hosted) in shows {
+        if hosted.is_virtual() {
+            hosted.on_virtual_shows_sent(*handle, started.saturating_add(1));
+        }
+    }
     let (made_handles, all_slots, remade_count) = with_registry(|r| {
         let mut made_handles = Vec::new();
         let mut all_slots = Vec::new();
@@ -6706,7 +6943,49 @@ pub(crate) struct Drained {
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
+/// Collects descriptor slot handles for persistent virtual mip textures whose
+/// mip-in upload submission has now ordered before every reader (`finished + 1 >= upload_sub`),
+/// lowering their `min_lod` right before `Host::texture_send` runs `remake_batch`.
+fn take_virtual_lod_remakes() -> Vec<u64> {
+    if !VIRTUAL_LOWER_PENDING.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    let finished = crate::host::finished();
+    let lowered: Vec<(u64, u32)> = {
+        let mut list = VIRTUAL_PENDING_LOWER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ready = Vec::new();
+        list.retain(|(handle, weak)| {
+            let Some(hosted) = weak.upgrade() else { return false };
+            match hosted.poll_lower_virtual_lod(finished) {
+                Some(new_min) => {
+                    ready.push((*handle, new_min));
+                    false
+                }
+                None => true,
+            }
+        });
+        VIRTUAL_LOWER_PENDING.store(!list.is_empty(), std::sync::atomic::Ordering::Release);
+        ready
+    };
+    if lowered.is_empty() {
+        return Vec::new();
+    }
+    with_registry(|r| {
+        let mut slots = Vec::new();
+        for (handle, new_min) in lowered {
+            if let Some(e) = r.entries.get_mut(&handle) {
+                e.first = new_min;
+            }
+            if let Some(list) = r.by_address.get(&handle) {
+                slots.extend(list.iter().map(|(s, _)| *s));
+            }
+        }
+        slots
+    })
+}
+
 pub(crate) fn take() -> Option<Drained> {
+    let mut virtual_remakes = take_virtual_lod_remakes();
     let _zone = larp_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
     {
@@ -6733,7 +7012,7 @@ pub(crate) fn take() -> Option<Drained> {
             break id;
         }
     };
-    let (pending, mirrors, unbind, remakes) = loop {
+    let (pending, mirrors, unbind, mut remakes) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| {
                 p.late.left_by.load(std::sync::atomic::Ordering::Acquire) != drain_id
@@ -6767,13 +7046,18 @@ pub(crate) fn take() -> Option<Drained> {
                 let (kept, ready): (Vec<Pending>, Vec<Pending>) =
                     std::mem::take(&mut q.uploads).into_iter().partition(is_left);
                 q.uploads = kept;
-                if ready.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
+                if ready.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() && virtual_remakes.is_empty() {
                     return Some(None);
                 }
                 // Retain pending mirrors while deferred uploads remain queued for the allocator.
                 (ready, Vec::new())
             } else {
-                if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
+                if q.uploads.is_empty()
+                    && q.mirrors.is_empty()
+                    && q.unbind.is_empty()
+                    && q.remakes.is_empty()
+                    && virtual_remakes.is_empty()
+                {
                     return Some(None);
                 }
                 (std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors))
@@ -6786,6 +7070,9 @@ pub(crate) fn take() -> Option<Drained> {
             None => continue,
         }
     };
+    if !virtual_remakes.is_empty() {
+        remakes.append(&mut virtual_remakes);
+    }
     add(DRAINS, 1);
     let mut uploads = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostics")]
@@ -8973,5 +9260,73 @@ mod arena_tests {
         );
         assert_eq!(out, None);
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn virtual_lod_policy_monotonic_clamp_and_deferred_unmap_ordering() {
+        use crate::texevents::{VirtualLodPolicy, from_level};
+        // Initial resident mip 3.
+        let mut p = VirtualLodPolicy::new(3);
+        assert_eq!(p.min_lod, 3);
+
+        // Mip-in (3 -> 1): min_lod MUST stay 3 until mapped+uploaded submission retires.
+        p.prepare_mip_in(1);
+        assert_eq!(p.min_lod, 3);
+        assert_eq!(p.poll_lower(100), None);
+        let (arm_unmap, need_poll) = p.on_shows_sent(10);
+        assert_eq!(arm_unmap, None);
+        assert!(need_poll);
+        assert_eq!(p.poll_lower(8), None);
+        assert_eq!(p.min_lod, 3);
+        assert_eq!(p.poll_lower(9), Some(1));
+        assert_eq!(p.min_lod, 1);
+
+        // Mip-out (1 -> 4): min_lod MUST jump to 4 immediately BEFORE unmap is armed.
+        p.mip_out(4, 4);
+        assert_eq!(p.min_lod, 4);
+        let (arm_unmap, need_poll) = p.on_shows_sent(12);
+        assert_eq!(arm_unmap, Some(4));
+        assert!(!need_poll);
+
+        // Rapid mip-in (4 -> 1) canceled by mip-out (1 -> 5): stale completion never lowers below 5.
+        p.prepare_mip_in(1);
+        assert_eq!(p.min_lod, 4);
+        p.mip_out(5, 5);
+        assert_eq!(p.min_lod, 5);
+        let (_, need_poll) = p.on_shows_sent(14);
+        assert!(!need_poll);
+        assert_eq!(p.poll_lower(99), None);
+        assert_eq!(p.min_lod, 5);
+
+        // Rapid mip-out (5 -> 6) then mip-in (6 -> 2): waits for new upload before lowering to 2.
+        p.mip_out(6, 6);
+        assert_eq!(p.min_lod, 6);
+        p.prepare_mip_in(2);
+        assert_eq!(p.min_lod, 6);
+        let (arm_unmap, need_poll) = p.on_shows_sent(20);
+        assert_eq!(arm_unmap, Some(6));
+        assert!(need_poll);
+        assert_eq!(p.poll_lower(18), None);
+        assert_eq!(p.poll_lower(19), Some(2));
+        assert_eq!(p.min_lod, 2);
+
+        // Verify effective ResourceMinLODClamp / MostDetailedMip floor with `from_level`.
+        // View dimension 4 = Texture2D (`MostDetailedMip` = word 4, `MipLevels` = word 5, `ResourceMinLODClamp` = word 7).
+        let mut srv = [0u32; 10];
+        srv[1] = 4;
+        srv[4] = 0;
+        srv[5] = 10;
+        srv[7] = 0.0f32.to_bits();
+        let mut coarse = srv;
+        assert!(from_level(&mut coarse, 0, 4, 10));
+        let eff_coarse = coarse[4] as f32 + f32::from_bits(coarse[7]);
+        let mut fine = srv;
+        assert!(from_level(&mut fine, 0, 1, 10));
+        let eff_fine = fine[4] as f32 + f32::from_bits(fine[7]);
+        assert_eq!(eff_coarse, 4.0);
+        assert_eq!(eff_fine, 1.0);
+        assert!(eff_coarse > eff_fine);
+        assert_eq!(coarse[5], 6);
+        assert_eq!(fine[5], 9);
     }
 }
