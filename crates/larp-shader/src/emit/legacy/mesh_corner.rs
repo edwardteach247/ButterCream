@@ -29,7 +29,7 @@ use crate::gfx10::{Fields, Operand};
 use crate::io::{Input, Target};
 use crate::native::{HwStage, MeshIo, NativeProgram, StageIo, Usage};
 use crate::{ShaderError, io, ir, resource, structure};
-use crate::ir::{Exit, Reg, Value};
+use crate::ir::{Reg, Value};
 
 /// Whether Cycle 3 `MeshCorner` optimizations (`mesh_plan` early-out + `v_count` culling and
 /// proven static identity-index fast path) are enabled (`LARP_CORNER_OPT=0` disables; ON by default).
@@ -187,11 +187,33 @@ pub enum CornerOutputFilter {
     /// Keep all declared `OSG1` outputs (full G-buffer or conservative fallback).
     #[default]
     All,
-    /// Keep only non-generic system-value outputs (`pixel == None` or PS reads no generics).
+    /// Keep only non-generic system-value outputs (`pixel == None` or PS omits all generics).
     PositionOnly,
     /// Keep non-generic system-value outputs plus only generic `OSG1` elements whose
     /// 0-based `OSG1` indices appear in this strictly sorted, deduplicated list.
     KeepOutputs(Vec<u8>),
+    /// Keep `osg_keep` generic elements in `OSG1` for strict D3D12 `VS.OSG1 ⊇ PS.ISG1`
+    /// linkage, while dropping Pass-B computation and live `storeOutput` exports for
+    /// `skip_exports` (generic elements declared in `PS.ISG1` with `ReadWriteMask == 0`).
+    /// The culled off-screen vertex block still writes constant zeros to keep `OSG1` valid.
+    SkipExports {
+        osg_keep: Vec<u8>,
+        skip_exports: Vec<u8>,
+    },
+}
+
+/// Stage 0 diagnostic classification explaining why [`corner_filter_for_ps_diag`]
+/// returned [`CornerOutputFilter::All`] (or `None` when pruning succeeded).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CornerFilterReject {
+    /// Not rejected: a pruning filter was produced.
+    None,
+    /// Rejected because `ps_dxil` failed DXBC parse or `PSV0[28] != 0`.
+    Psv,
+    /// Rejected because `OSG1`/`ISG1` failed to parse, had >255 outputs, or mismatched.
+    SigMismatch,
+    /// Parsed cleanly, but all generic `OSG1` outputs are read by the pixel shader (or none exist).
+    AllKept,
 }
 
 impl CornerOutputFilter {
@@ -211,6 +233,18 @@ impl CornerOutputFilter {
                 out.push(2);
                 out.push(u8::try_from(indices.len()).unwrap_or(u8::MAX));
                 out.extend_from_slice(indices);
+                out
+            }
+            Self::SkipExports {
+                osg_keep,
+                skip_exports,
+            } => {
+                let mut out = Vec::with_capacity(3 + osg_keep.len() + skip_exports.len());
+                out.push(3);
+                out.push(u8::try_from(osg_keep.len()).unwrap_or(u8::MAX));
+                out.extend_from_slice(osg_keep);
+                out.push(u8::try_from(skip_exports.len()).unwrap_or(u8::MAX));
+                out.extend_from_slice(skip_exports);
                 out
             }
         }
@@ -295,67 +329,121 @@ fn finalize_corner_output_keep(
     }
 }
 
+/// Parses per-element `ISG1` `ReadWriteMask` bytes (offset `+25`, matching `container.rs:94`).
+fn isg_read_masks(part: &[u8]) -> Option<Vec<u8>> {
+    let count = crate::dxbc::u32_at(part, 0).ok()? as usize;
+    let base = crate::dxbc::u32_at(part, 4).ok()? as usize;
+    let mut masks = Vec::with_capacity(count);
+    for i in 0..count {
+        masks.push(*part.get(base.checked_add(32usize.checked_mul(i)?)?.checked_add(25)?)?);
+    }
+    Some(masks)
+}
+
 /// Computes the exact safe [`CornerOutputFilter`] for a `(ms_container, ps_dxil)` pair,
 /// returning `(filter, generic_outputs_pruned)`.
 ///
 /// - When `ps_dxil` is `None` (depth-only shadow / z-prepass), returns `PositionOnly`
 ///   if the mesh shader declares any generic outputs.
-/// - When `ps_dxil` is `Some(dxil)`, parses the pixel `ISG1` and keeps only matching
-///   generic `OSG1` outputs (plus all system values and any `half_outputs`/`hpairs`/
-///   unnamed-row safety closures). Returns `All` on any parse error or unmatched input.
+/// - When `ps_dxil` is `Some(dxil)`, parses the pixel `ISG1` (plus `ReadWriteMask` and
+///   `PSV0` interpolation modes):
+///   - generic `OSG1` outputs omitted from `PS.ISG1` are dropped from `OSG1` and Pass B;
+///   - generic `OSG1` outputs present in `PS.ISG1` with `ReadWriteMask == 0` (and not
+///     sample-rate `interp 6|7`) are kept in `OSG1` for D3D12 `VS.OSG1 ⊇ PS.ISG1` linkage
+///     while their Pass-B computation and live `storeOutput` exports are dropped (`SkipExports`).
+///   - Returns `All` on any parse error or unmatched input.
 pub fn corner_filter_for_ps(
     ms_container: &[u8],
     ps_dxil: Option<&[u8]>,
 ) -> (CornerOutputFilter, usize) {
+    let (filter, pruned, _) = corner_filter_for_ps_diag(ms_container, ps_dxil);
+    (filter, pruned)
+}
+
+/// Same as [`corner_filter_for_ps`], plus a [`CornerFilterReject`] reason for Stage 0 telemetry.
+pub fn corner_filter_for_ps_diag(
+    ms_container: &[u8],
+    ps_dxil: Option<&[u8]>,
+) -> (CornerOutputFilter, usize, CornerFilterReject) {
     let Ok(c) = Container::parse(ms_container) else {
-        return (CornerOutputFilter::All, 0);
+        return (CornerOutputFilter::All, 0, CornerFilterReject::SigMismatch);
     };
     let Ok(native) = super::super::translated_program(&c) else {
-        return (CornerOutputFilter::All, 0);
+        return (CornerOutputFilter::All, 0, CornerFilterReject::SigMismatch);
     };
     let StageIo::Ms(ms) = &native.io else {
-        return (CornerOutputFilter::All, 0);
+        return (CornerOutputFilter::All, 0, CornerFilterReject::SigMismatch);
     };
     let Some(osg_part) = c.part(FourCC::OSG1) else {
-        return (CornerOutputFilter::All, 0);
+        return (CornerOutputFilter::All, 0, CornerFilterReject::SigMismatch);
     };
     let Ok(outputs) = super::super::signature(osg_part.data) else {
-        return (CornerOutputFilter::All, 0);
+        return (CornerOutputFilter::All, 0, CornerFilterReject::SigMismatch);
     };
     if outputs.len() > usize::from(u8::MAX) {
-        return (CornerOutputFilter::All, 0);
+        return (CornerOutputFilter::All, 0, CornerFilterReject::SigMismatch);
     }
     let total_generic = outputs.iter().filter(|e| is_generic_sig(e)).count();
     if total_generic == 0 {
-        return (CornerOutputFilter::All, 0);
+        return (CornerOutputFilter::All, 0, CornerFilterReject::AllKept);
     }
     let Some(ps_bytes) = ps_dxil else {
-        return (CornerOutputFilter::PositionOnly, total_generic);
+        return (
+            CornerOutputFilter::PositionOnly,
+            total_generic,
+            CornerFilterReject::None,
+        );
     };
     let Ok(ps_c) = Container::parse(ps_bytes) else {
-        return (CornerOutputFilter::All, 0);
+        return (CornerOutputFilter::All, 0, CornerFilterReject::Psv);
     };
-    if ps_c.part(FourCC::PSV0).and_then(|p| p.data.get(28)) != Some(&0) {
-        return (CornerOutputFilter::All, 0);
+    let Some(psv_part) = ps_c.part(FourCC::PSV0) else {
+        return (CornerOutputFilter::All, 0, CornerFilterReject::Psv);
+    };
+    if psv_part.data.get(28) != Some(&0) {
+        return (CornerOutputFilter::All, 0, CornerFilterReject::Psv);
     }
-    let inputs = match ps_c.part(FourCC::ISG1) {
+    let interps = super::super::psv_interps(psv_part.data, true);
+    let (inputs, read_masks) = match ps_c.part(FourCC::ISG1) {
         Some(part) => match super::super::signature(part.data) {
-            Ok(ins) => ins,
-            Err(_) => return (CornerOutputFilter::All, 0),
+            Ok(ins) => (ins, isg_read_masks(part.data)),
+            Err(_) => return (CornerOutputFilter::All, 0, CornerFilterReject::SigMismatch),
         },
-        None => Vec::new(),
+        None => (Vec::new(), Some(Vec::new())),
     };
-    let mut keep: Vec<bool> = outputs.iter().map(|o| !is_generic_sig(o)).collect();
-    for input in inputs
-        .iter()
-        .filter(|e| is_generic_sig(e) && !is_bary_synth_input(&e.name))
-    {
+    let mut osg_keep: Vec<bool> = outputs.iter().map(|o| !is_generic_sig(o)).collect();
+    let mut export_keep: Vec<bool> = osg_keep.clone();
+    for (idx, input) in inputs.iter().enumerate() {
+        if !is_generic_sig(input) {
+            continue;
+        }
+        if is_bary_synth_input(&input.name) {
+            // If `BaryMode::Exact` declares `LARPV1_<NAME>` / `LARPV2_<NAME>`, force-keep
+            // the base MS output element even if vertex-0 `NAME` had `ReadWriteMask == 0`.
+            if input.name.get(..7).is_some_and(|p| {
+                p.eq_ignore_ascii_case("LARPV1_") || p.eq_ignore_ascii_case("LARPV2_")
+            }) && let Some(base) = input.name.get(7..)
+            {
+                let mut found = false;
+                for (id, o) in outputs.iter().enumerate() {
+                    if o.index == input.index && o.name.eq_ignore_ascii_case(base) {
+                        osg_keep[id] = true;
+                        export_keep[id] = true;
+                        found = true;
+                    }
+                }
+                if !found {
+                    return (CornerOutputFilter::All, 0, CornerFilterReject::SigMismatch);
+                }
+            }
+            continue;
+        }
         let mut producers = outputs
             .iter()
             .enumerate()
             .filter(|(_, o)| sig_matches(o, input));
         let Some((id, output)) = producers.next() else {
-            return (CornerOutputFilter::All, 0);
+            return (CornerOutputFilter::All, 0, CornerFilterReject::SigMismatch);
         };
         if producers.next().is_some()
             || output.comp != input.comp
@@ -363,27 +451,70 @@ pub fn corner_filter_for_ps(
             || output.col != input.col
             || output.cols != input.cols
         {
-            return (CornerOutputFilter::All, 0);
+            return (CornerOutputFilter::All, 0, CornerFilterReject::SigMismatch);
         }
-        keep[id] = true;
+        osg_keep[id] = true;
+        // Skip live Pass-B export only when `ISG1` explicitly marks `ReadWriteMask == 0`
+        // AND `PSV0` confirms the input is NOT sample-rate (`interp 6|7`).
+        let is_unread = read_masks
+            .as_ref()
+            .and_then(|m| m.get(idx))
+            .is_some_and(|&rw| rw == 0)
+            && interps.as_ref().is_some_and(|modes| {
+                let key = match input.row {
+                    Some(r) => (true, r, input.col, 0),
+                    None => (false, 0, 0, input.kind),
+                };
+                matches!(modes.get(&key), Some(&m) if !matches!(m, 6 | 7))
+            });
+        if !is_unread {
+            export_keep[id] = true;
+        }
     }
     let is_position_only = outputs
         .iter()
         .enumerate()
-        .all(|(i, o)| !is_generic_sig(o) || !keep[i]);
-    finalize_corner_output_keep(&native, ms, &outputs, is_position_only, &mut keep);
-    let kept_indices: Vec<u8> = outputs
+        .all(|(i, o)| !is_generic_sig(o) || !osg_keep[i]);
+    finalize_corner_output_keep(&native, ms, &outputs, is_position_only, &mut osg_keep);
+    finalize_corner_output_keep(&native, ms, &outputs, is_position_only, &mut export_keep);
+    let osg_kept_indices: Vec<u8> = outputs
         .iter()
         .enumerate()
-        .filter_map(|(i, o)| (is_generic_sig(o) && keep[i]).then_some(i as u8))
+        .filter_map(|(i, o)| (is_generic_sig(o) && osg_keep[i]).then_some(i as u8))
         .collect();
-    if kept_indices.len() == total_generic {
-        (CornerOutputFilter::All, 0)
-    } else if kept_indices.is_empty() {
-        (CornerOutputFilter::PositionOnly, total_generic)
+    let skip_exports: Vec<u8> = outputs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, o)| {
+            (is_generic_sig(o) && osg_keep[i] && !export_keep[i]).then_some(i as u8)
+        })
+        .collect();
+    let export_kept_count = osg_kept_indices.len() - skip_exports.len();
+    if osg_kept_indices.len() == total_generic && skip_exports.is_empty() {
+        (CornerOutputFilter::All, 0, CornerFilterReject::AllKept)
+    } else if osg_kept_indices.is_empty() {
+        (
+            CornerOutputFilter::PositionOnly,
+            total_generic,
+            CornerFilterReject::None,
+        )
+    } else if skip_exports.is_empty() {
+        let pruned = total_generic - osg_kept_indices.len();
+        (
+            CornerOutputFilter::KeepOutputs(osg_kept_indices),
+            pruned,
+            CornerFilterReject::None,
+        )
     } else {
-        let pruned = total_generic - kept_indices.len();
-        (CornerOutputFilter::KeepOutputs(kept_indices), pruned)
+        let pruned = total_generic - export_kept_count;
+        (
+            CornerOutputFilter::SkipExports {
+                osg_keep: osg_kept_indices,
+                skip_exports,
+            },
+            pruned,
+            CornerFilterReject::None,
+        )
     }
 }
 
@@ -401,10 +532,11 @@ pub(crate) fn filter_corner_outputs_and_io(
     if filter.is_all() || outputs.len() > usize::from(u8::MAX) {
         return None;
     }
-    let (is_position_only, mut keep) = match filter {
+    let (is_position_only, mut osg_keep, mut export_keep) = match filter {
         CornerOutputFilter::All => return None,
         CornerOutputFilter::PositionOnly => {
-            (true, outputs.iter().map(|o| !is_generic_sig(o)).collect::<Vec<_>>())
+            let k: Vec<bool> = outputs.iter().map(|o| !is_generic_sig(o)).collect();
+            (true, k.clone(), k)
         }
         CornerOutputFilter::KeepOutputs(indices) => {
             let mut k: Vec<bool> = outputs.iter().map(|o| !is_generic_sig(o)).collect();
@@ -414,18 +546,36 @@ pub(crate) fn filter_corner_outputs_and_io(
                 }
                 k[usize::from(idx)] = true;
             }
-            (false, k)
+            (false, k.clone(), k)
+        }
+        CornerOutputFilter::SkipExports {
+            osg_keep: osg_indices,
+            skip_exports,
+        } => {
+            let mut ok: Vec<bool> = outputs.iter().map(|o| !is_generic_sig(o)).collect();
+            for &idx in osg_indices {
+                if usize::from(idx) >= outputs.len() {
+                    return None;
+                }
+                ok[usize::from(idx)] = true;
+            }
+            let mut ek = ok.clone();
+            for &idx in skip_exports {
+                if usize::from(idx) >= outputs.len() {
+                    return None;
+                }
+                ek[usize::from(idx)] = false;
+            }
+            (false, ok, ek)
         }
     };
-    finalize_corner_output_keep(native, ms, outputs, is_position_only, &mut keep);
+    finalize_corner_output_keep(native, ms, outputs, is_position_only, &mut osg_keep);
+    finalize_corner_output_keep(native, ms, outputs, is_position_only, &mut export_keep);
     let filtered_outputs: Vec<SigElement> = outputs
         .iter()
         .enumerate()
-        .filter_map(|(i, o)| keep[i].then(|| o.clone()))
+        .filter_map(|(i, o)| osg_keep[i].then(|| o.clone()))
         .collect();
-    if filtered_outputs.len() == outputs.len() {
-        return None;
-    }
     if !filtered_outputs
         .iter()
         .any(|e| e.kind == 3 && e.comp == 9 && e.cols == 4)
@@ -449,13 +599,17 @@ pub(crate) fn filter_corner_outputs_and_io(
         _ => None,
     };
     let mut kept_row_ch = [0u8; 256];
-    for o in &filtered_outputs {
+    for (i, o) in outputs.iter().enumerate() {
+        if !export_keep[i] {
+            continue;
+        }
         if let Some(r) = o.row.and_then(|r| usize::try_from(r).ok()).filter(|&r| r < 256) {
             let mask = (1u8.checked_shl(u32::from(o.cols)).unwrap_or(0)).wrapping_sub(1);
             kept_row_ch[r] |= mask.checked_shl(u32::from(o.col)).unwrap_or(0);
         }
     }
     let mut filtered_io = io_data.clone();
+    let mut io_changed = false;
     for exp in &mut filtered_io.exports {
         if exp.compressed {
             continue;
@@ -469,14 +623,19 @@ pub(crate) fn filter_corner_outputs_and_io(
                 .map(|r| kept_row_ch[usize::from(r)])
                 .unwrap_or(0);
             for ch in 0..4u8 {
-                if (mask & (1u8 << ch)) == 0 {
+                if (mask & (1u8 << ch)) == 0 && exp.values[usize::from(ch)].is_some() {
                     exp.values[usize::from(ch)] = None;
+                    io_changed = true;
                 }
             }
             if exp.values.iter().all(Option::is_none) {
                 exp.target = Target::Null;
+                io_changed = true;
             }
         }
+    }
+    if filtered_outputs.len() == outputs.len() && !io_changed {
+        return None;
     }
     Some((filtered_outputs, filtered_io))
 }
@@ -2071,6 +2230,7 @@ mod tests {
     use super::*;
     use super::super::{SFI0_FORBIDDEN_LEGACY, emit_culled_outputs, read_sfi0};
     use super::super::super::validator::Validator;
+    use crate::ir::Exit;
     use crate::native::NativeProgram;
 
     fn dummy_mesh_io(lds_bytes: u32, max_vertices: u32, max_primitives: u32, threads: u32, topology: u8) -> MeshIo {
@@ -3541,13 +3701,334 @@ mod tests {
                 cm_pos.vertex.dxil.len(),
                 cm_all.vertex.dxil.len()
             );
+            // Verify `SkipExports`: keeps ALL `OSG1` elements (for D3D12 `VS.OSG1 ⊇ PS.ISG1`
+            // linkage), drops Pass-B live exports for `TEXCOORD1` (index 2), and validates DXIL.
+            let mut cm_skip = translate_corner_mesh_built_filtered(
+                &e2e_c,
+                &e2e_native,
+                &e2e_p,
+                &e2e_st,
+                &e2e_io,
+                &e2e_res,
+                &CornerOutputFilter::SkipExports {
+                    osg_keep: vec![1, 2],
+                    skip_exports: vec![2],
+                },
+            )
+            .expect("SkipExports CornerVs");
+            assert_eq!(
+                osg_names(&cm_skip.vertex.dxil),
+                vec![
+                    ("SV_Position".into(), 0),
+                    ("TEXCOORD".into(), 0),
+                    ("TEXCOORD".into(), 1),
+                ],
+                "SkipExports must preserve OSG1 for strict D3D12 linkage"
+            );
+            assert_ne!(
+                CornerOutputFilter::SkipExports {
+                    osg_keep: vec![1, 2],
+                    skip_exports: vec![2],
+                }
+                .cache_tag(),
+                CornerOutputFilter::KeepOutputs(vec![1]).cache_tag()
+            );
+            let (_, skip_io) = filter_corner_outputs_and_io(
+                &native,
+                &ms,
+                &osg,
+                &io_data,
+                &CornerOutputFilter::SkipExports {
+                    osg_keep: vec![2, 3, 4],
+                    skip_exports: vec![3],
+                },
+            )
+            .expect("SkipExports filter_corner_outputs_and_io");
+            assert_eq!(
+                skip_io.exports[1].target,
+                Target::Param {
+                    usage: Usage::Generic,
+                    row: 2,
+                }
+            );
+            assert_eq!(skip_io.exports[2].values[0], None);
+            assert_eq!(skip_io.exports[2].values[1], None);
+            assert!(skip_io.exports[2].values[2].is_some());
+            assert!(skip_io.exports[2].values[3].is_some());
             if let Some(vp) = Validator::default_path() {
                 let mut v = Validator::load(Some(&vp)).unwrap();
                 v.validate(&mut cm_all.vertex.dxil).expect("validate All");
                 v.validate(&mut cm_pos.vertex.dxil).expect("validate PositionOnly");
                 v.validate(&mut cm_tc1.vertex.dxil).expect("validate KeepOutputs([2])");
+                v.validate(&mut cm_skip.vertex.dxil).expect("validate SkipExports");
             }
         });
+    }
+
+    fn build_ps_dxil_with_rw_and_interp(inputs: &[(SigElement, u8, u8)]) -> Vec<u8> {
+        let elems: Vec<SigElement> = inputs
+            .iter()
+            .map(|(e, rw, interp)| {
+                let mut c = e.clone();
+                c.usage = *rw >> c.col;
+                c.interp = *interp;
+                c
+            })
+            .collect();
+        let psv = super::super::super::container::psv(&super::super::super::container::Psv {
+            stage: 0,
+            flag: false,
+            inputs: &elems,
+            outputs: &[],
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+            view_id: None,
+            sm_minor: 6,
+        });
+        let isg = super::super::super::container::signature(&elems, true);
+        build_dxbc_parts(&[(FourCC::PSV0, psv), (FourCC::ISG1, isg)])
+    }
+
+    #[test]
+    #[ignore = "offline real-corpus MS->PS SkipExports / KeepOutputs audit with real translated PS DXIL"]
+    fn legacy_corner_real_ms_ps_pairs_audit() {
+        let base = std::env::var("LARP_CACHE_DIR").unwrap_or_else(|_| {
+            r"C:\projects\GTAVI CL\GTAVI XboxCL\ButterCreme-Launcher\cache\pipelines".into()
+        });
+        let sidx = std::fs::read(format!("{base}\\created-shaders.idx")).expect("read shaders.idx");
+        let sbin = std::fs::read(format!("{base}\\created-shaders.bin")).expect("read shaders.bin");
+        let pidx = std::fs::read(format!("{base}\\created-pipelines.idx")).expect("read pipelines.idx");
+        let pbin = std::fs::read(format!("{base}\\created-pipelines.bin")).expect("read pipelines.bin");
+        let used_txt = std::fs::read_to_string(format!("{base}\\used-pipelines.txt")).unwrap_or_default();
+        let used: HashSet<&str> = used_txt.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+
+        let n_s = (sidx.len() - 88 - 16) / 56;
+        let mut by_h: HashMap<u64, (usize, usize)> = HashMap::with_capacity(n_s);
+        for i in 0..n_s {
+            let ro = 88 + i * 56;
+            let h = u64::from_be_bytes(sidx[ro + 8..ro + 16].try_into().unwrap());
+            let off = u64::from_le_bytes(sidx[ro + 40..ro + 48].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(sidx[ro + 48..ro + 52].try_into().unwrap()) as usize;
+            by_h.insert(h, (off, len));
+        }
+
+        let n_p = (pidx.len() - 96 - 16) / 56;
+        let mut pairs: BTreeSet<(u64, u64)> = BTreeSet::new();
+        for i in 0..n_p {
+            let ro = 96 + i * 56;
+            let key_hex: String = pidx[ro..ro + 16].iter().map(|b| format!("{b:02x}")).collect();
+            if !used.is_empty() && !used.contains(key_hex.as_str()) {
+                continue;
+            }
+            let off = u64::from_le_bytes(pidx[ro + 40..ro + 48].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(pidx[ro + 48..ro + 52].try_into().unwrap()) as usize;
+            let body = &pbin[off..off + len];
+            let cnt = usize::from(body[0]);
+            let (mut ms_h, mut ps_h) = (None, None);
+            for k in 0..cnt {
+                let st = body[1 + k * 9];
+                let h = u64::from_le_bytes(body[2 + k * 9..10 + k * 9].try_into().unwrap());
+                if st == 7 {
+                    ms_h = Some(h);
+                } else if st == 1 {
+                    ps_h = Some(h);
+                }
+            }
+            if let (Some(m), Some(p)) = (ms_h, ps_h) {
+                pairs.insert((m, p));
+            }
+        }
+
+        let max_pairs: usize = std::env::var("LARP_MAX_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(usize::MAX);
+        let mut ps_dxil_cache: HashMap<u64, Option<Vec<u8>>> = HashMap::new();
+        let mut ms_all_cache: HashMap<u64, Option<Vec<u8>>> = HashMap::new();
+        let mut val = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok());
+        let (mut tested, mut ps_err, mut eligible) = (0usize, 0usize, 0usize);
+        let (mut hit_skip, mut hit_keep, mut hit_pos) = (0usize, 0usize, 0usize);
+        let (mut rej_psv, mut rej_sig, mut rej_all) = (0usize, 0usize, 0usize);
+        let (mut pruned_params, mut dxil_fail, mut link_fail, mut pos_panic, mut trans_err) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
+        let (mut all_bytes, mut pruned_bytes, mut validated) = (0u64, 0u64, 0usize);
+        let mut sample_rate_verified = false;
+        let mut larpv1_verified = false;
+
+        super::super::with_config(legacy_cfg(), || {
+            for &(ms_h, ps_h) in pairs.iter().take(max_pairs) {
+                let &(mo, ml) = by_h.get(&ms_h).unwrap();
+                let ms_raw = &sbin[mo..mo + ml];
+                if !is_corner_eligible_container(ms_raw) {
+                    continue;
+                }
+                eligible += 1;
+                let ps_dxil = ps_dxil_cache.entry(ps_h).or_insert_with(|| {
+                    let &(po, pl) = by_h.get(&ps_h)?;
+                    let ps_raw = &sbin[po..po + pl];
+                    super::super::super::translate(ps_raw).ok().map(|h| h.dxil)
+                });
+                let Some(ps_bytes) = ps_dxil.as_deref() else {
+                    ps_err += 1;
+                    continue;
+                };
+                tested += 1;
+                let (filter, pruned, rej) = corner_filter_for_ps_diag(ms_raw, Some(ps_bytes));
+                match (&filter, rej) {
+                    (CornerOutputFilter::All, CornerFilterReject::Psv) => {
+                        rej_psv += 1;
+                        continue;
+                    }
+                    (CornerOutputFilter::All, CornerFilterReject::SigMismatch) => {
+                        rej_sig += 1;
+                        continue;
+                    }
+                    (CornerOutputFilter::All, _) => {
+                        rej_all += 1;
+                        continue;
+                    }
+                    (CornerOutputFilter::PositionOnly, _) => hit_pos += 1,
+                    (CornerOutputFilter::KeepOutputs(_), _) => hit_keep += 1,
+                    (CornerOutputFilter::SkipExports { .. }, _) => hit_skip += 1,
+                }
+                pruned_params += pruned;
+
+                // Test synthetic sample-rate (interp=6) and LARPV1_ safety guards on first hit.
+                if !sample_rate_verified
+                    && let Ok(mc) = Container::parse(ms_raw)
+                    && let Some(osg_p) = mc.part(FourCC::OSG1)
+                    && let Ok(outs) = super::super::super::signature(osg_p.data)
+                {
+                    let gens: Vec<_> = outs.iter().filter(|e| is_generic_sig(e)).cloned().collect();
+                    if gens.len() >= 2 {
+                        let sr_ps = build_ps_dxil_with_rw_and_interp(&[
+                            (gens[0].clone(), 0, 6), // sample-rate with rw==0 MUST stay live!
+                            (gens[1].clone(), 0, 2), // linear with rw==0 CAN skip export!
+                        ]);
+                        let (sf, _) = corner_filter_for_ps(ms_raw, Some(&sr_ps));
+                        assert!(
+                            matches!(&sf, CornerOutputFilter::SkipExports { skip_exports, .. } if skip_exports.len() == 1),
+                            "interp=6 rw=0 must NOT be skipped, got {sf:?}"
+                        );
+                        let mut v1 = gens[0].clone();
+                        v1.name = format!("LARPV1_{}", v1.name);
+                        let larpv_ps = build_ps_dxil_with_rw_and_interp(&[
+                            (gens[0].clone(), 0, 2),
+                            (v1, (1u8 << gens[0].cols) - 1, 1),
+                            (gens[1].clone(), 0, 2),
+                        ]);
+                        let (lf, _) = corner_filter_for_ps(ms_raw, Some(&larpv_ps));
+                        assert!(
+                            matches!(&lf, CornerOutputFilter::SkipExports { skip_exports, .. } if skip_exports.len() == 1),
+                            "LARPV1_ partner must keep base output live, got {lf:?}"
+                        );
+                        sample_rate_verified = true;
+                        larpv1_verified = true;
+                    }
+                }
+
+                // Validate DXIL & strict `CornerVs.OSG1 ⊇ PS.ISG1` linkage on unlocked pairs.
+                if validated < 64 {
+                    let all_res = ms_all_cache.entry(ms_h).or_insert_with(|| {
+                        translate_corner_mesh_filtered(ms_raw, &CornerOutputFilter::All)
+                            .ok()
+                            .map(|c| c.vertex.dxil)
+                    });
+                    let sub_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        translate_corner_mesh_filtered(ms_raw, &filter)
+                    }));
+                    match sub_res {
+                        Ok(Ok(mut cm_sub)) => {
+                            validated += 1;
+                            pruned_bytes += cm_sub.vertex.dxil.len() as u64;
+                            if let Some(ab) = all_res {
+                                all_bytes += ab.len() as u64;
+                            }
+                            if let Some(v) = val.as_mut()
+                                && let Err(e) = v.validate(&mut cm_sub.vertex.dxil)
+                            {
+                                dxil_fail += 1;
+                                if dxil_fail <= 5 {
+                                    eprintln!("DXIL FAIL pair {ms_h:016x}_{ps_h:016x}: {e}");
+                                }
+                            }
+                            // Strict D3D12 subset check: every generic in PS.ISG1 must exist in VS.OSG1.
+                            if let (Ok(vc), Ok(pc)) = (
+                                Container::parse(&cm_sub.vertex.dxil),
+                                Container::parse(ps_bytes),
+                            ) && let (Some(vo), Some(pi)) =
+                                (vc.part(FourCC::OSG1), pc.part(FourCC::ISG1))
+                                && let (Ok(v_outs), Ok(p_ins)) = (
+                                    super::super::super::signature(vo.data),
+                                    super::super::super::signature(pi.data),
+                                )
+                            {
+                                for inp in p_ins.iter().filter(|e| is_generic_sig(e) && !is_bary_synth_input(&e.name)) {
+                                    if !v_outs.iter().any(|o| {
+                                        sig_matches(o, inp)
+                                            && o.comp == inp.comp
+                                            && o.row == inp.row
+                                            && o.col == inp.col
+                                            && o.cols == inp.cols
+                                    }) {
+                                        link_fail += 1;
+                                        eprintln!("LINK FAIL pair {ms_h:016x}_{ps_h:016x}: missing {inp:?}");
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            trans_err += 1;
+                            if trans_err <= 5 {
+                                eprintln!("TRANS ERR pair {ms_h:016x}_{ps_h:016x}: {e}");
+                            }
+                        }
+                        Err(_) => {
+                            pos_panic += 1;
+                            eprintln!("PANIC pair {ms_h:016x}_{ps_h:016x}");
+                        }
+                    }
+                }
+            }
+        });
+        let pct = if all_bytes > 0 {
+            100.0 * (all_bytes as f64 - pruned_bytes as f64) / all_bytes as f64
+        } else {
+            0.0
+        };
+        eprintln!(
+            "REAL MS->PS AUDIT: pairs={} eligible={} tested={} ps_err={} hit_skip={} hit_keep={} hit_pos={} rej_psv={} rej_sig={} rej_all={} pruned_params={} validated={} trans_err={} pos_panic={} dxil_fail={} link_fail={} all_bytes={} pruned_bytes={} byte_reduction={:.1}% sr_ok={} larpv1_ok={}",
+            pairs.len(),
+            eligible,
+            tested,
+            ps_err,
+            hit_skip,
+            hit_keep,
+            hit_pos,
+            rej_psv,
+            rej_sig,
+            rej_all,
+            pruned_params,
+            validated,
+            trans_err,
+            pos_panic,
+            dxil_fail,
+            link_fail,
+            all_bytes,
+            pruned_bytes,
+            pct,
+            sample_rate_verified,
+            larpv1_verified
+        );
+        assert_eq!(pos_panic, 0);
+        assert_eq!(dxil_fail, 0);
+        assert_eq!(link_fail, 0);
+        assert!(sample_rate_verified);
+        assert!(larpv1_verified);
     }
 
     #[test]
