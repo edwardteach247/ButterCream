@@ -8099,7 +8099,16 @@ fn buffer_uav(
     };
     let flags = shadow.host_shape().1;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-        once!("unordered buffer view: shaders cannot write its host copy, left null");
+        static SAID_NOT_WRITABLE: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !SAID_NOT_WRITABLE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                address = format_args!("{address:#x}"),
+                len,
+                is_l0 = shadow.is_l0(),
+                "unordered buffer view: shaders cannot write its host copy, left null (said once)"
+            );
+        }
         null_buffer(w::NOT_WRITABLE);
         *failure = Some(BufferFailure::Refused);
         if let Some(slot) = out_shadow {

@@ -55,6 +55,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::core::Interface;
 
 use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
@@ -475,6 +476,8 @@ static L0_META: L0Meta = L0Meta {
 };
 static L0_SLOTS: [[AtomicU64; 3]; L0_SLOTS_CAP] =
     [const { [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)] }; L0_SLOTS_CAP];
+static L0_RAW_PTRS: [AtomicUsize; L0_SLOTS_CAP] =
+    [const { AtomicUsize::new(0) }; L0_SLOTS_CAP];
 static L0_SHADOWS: RwLock<Vec<(usize, usize, u64, Option<Arc<Shadow>>)>> = RwLock::new(Vec::new());
 static L0_TRIED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static L0_LAST_CARDS_OWN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
@@ -710,6 +713,46 @@ pub(crate) fn overlaps_l0_subrange(addr: u64, len: u64) -> bool {
     overlaps_l0_subrange_raw(from, to)
 }
 
+/// Lock-free check whether raw `ID3D12Resource*` belongs to an active read-only
+/// `L0` (`allow_uav = false`, `OpenExistingHeapFromAddress*`) buffer so
+/// `barriers.rs` never emits `ACCESS_UNORDERED_ACCESS` / `COPY_DEST` on it.
+#[inline]
+pub(crate) fn is_l0_buffer_raw(raw: usize) -> bool {
+    if raw == 0 || L0_META.len.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    for _ in 0..4 {
+        let s0 = L0_META.seq.load(Ordering::Acquire);
+        if (s0 & 1) != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let len = L0_META.len.load(Ordering::Relaxed);
+        if len == 0 {
+            return false;
+        }
+        if len <= L0_SLOTS_CAP {
+            let mut found = false;
+            for slot in &L0_RAW_PTRS[..len] {
+                if slot.load(Ordering::Relaxed) == raw {
+                    found = true;
+                    break;
+                }
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            if L0_META.seq.load(Ordering::Relaxed) == s0 {
+                return found;
+            }
+            continue;
+        }
+        break;
+    }
+    let guard = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .any(|(_, _, _, s)| s.as_ref().is_some_and(|sh| sh.buffer.as_raw() as usize == raw))
+}
+
 /// True iff `[addr, addr + len)` lies wholly inside one active routed `L0` sub-range.
 #[inline(always)]
 pub(crate) fn is_l0_subrange(addr: usize, len: usize) -> bool {
@@ -821,10 +864,16 @@ fn publish_l0_table(mut entries: Vec<(usize, usize, u64, Option<Arc<Shadow>>)>) 
     L0_META.min.store(env_min, Ordering::Relaxed);
     L0_META.max.store(env_max, Ordering::Relaxed);
     if entries.len() <= L0_SLOTS_CAP {
-        for (slot, &(a, b, gpu, _)) in L0_SLOTS.iter().zip(entries.iter()) {
+        for ((slot, raw_slot), &(a, b, gpu, ref sh)) in
+            L0_SLOTS.iter().zip(L0_RAW_PTRS.iter()).zip(entries.iter())
+        {
             slot[0].store(a as u64, Ordering::Relaxed);
             slot[1].store(b as u64, Ordering::Relaxed);
             slot[2].store(gpu, Ordering::Relaxed);
+            raw_slot.store(
+                sh.as_ref().map_or(0, |s| s.buffer.as_raw() as usize),
+                Ordering::Relaxed,
+            );
         }
         L0_META.len.store(entries.len(), Ordering::Relaxed);
     } else {

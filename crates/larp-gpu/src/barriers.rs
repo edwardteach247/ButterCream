@@ -7502,6 +7502,23 @@ fn record_plain_pod_or_com(
     buffers: &[Buffer],
     textures: &[Texture],
 ) {
+    let filtered_bufs: Option<Vec<Buffer>> = if !buffers.is_empty()
+        && buffers.iter().any(|b| crate::heapfeed::is_l0_buffer_raw(b.resource as usize))
+    {
+        Some(
+            buffers
+                .iter()
+                .copied()
+                .filter(|b| !crate::heapfeed::is_l0_buffer_raw(b.resource as usize))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let buffers = filtered_bufs.as_deref().unwrap_or(buffers);
+    if globals.is_empty() && buffers.is_empty() && textures.is_empty() {
+        return;
+    }
     if crate::host::frame_compiler::enabled() {
         let pod_only = pod_skip_worker_com(list.id());
         if pod_only {
@@ -7768,6 +7785,26 @@ fn record_plain(
     buffers: &[Buffer],
     textures: &[Texture],
 ) {
+    // Zero-copy L0 (`OpenExistingHeapFromAddress*`, `allow_uav = false`) buffers are
+    // strictly CPU-written read-only Frame Heaps 1–3; never emit GPU `UNORDERED_ACCESS`
+    // or `COPY_DEST` Enhanced Barriers on them (which causes `E_INVALIDARG` on `Close()`).
+    let filtered_bufs: Option<Vec<Buffer>> = if !buffers.is_empty()
+        && buffers.iter().any(|b| crate::heapfeed::is_l0_buffer_raw(b.resource as usize))
+    {
+        Some(
+            buffers
+                .iter()
+                .copied()
+                .filter(|b| !crate::heapfeed::is_l0_buffer_raw(b.resource as usize))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let buffers = filtered_bufs.as_deref().unwrap_or(buffers);
+    if globals.is_empty() && buffers.is_empty() && textures.is_empty() {
+        return;
+    }
     if textures.iter().any(|t| {
         !pair_legal(t.sync[0], t.access[0], t.layout[0])
             || !pair_legal(t.sync[1], t.access[1], t.layout[1])

@@ -4260,6 +4260,13 @@ impl Shadow {
         shadow
     }
 
+    /// Whether this `Shadow` wraps a zero-copy `L0` (`OpenExistingHeapFromAddress*`)
+    /// CPU-written read-only heap (`allow_uav = false`).
+    #[inline(always)]
+    pub(crate) fn is_l0(&self) -> bool {
+        self.l0_heap.is_some()
+    }
+
     /// Whether the copy's bytes can be had in a buffer on another element
     /// grid ([`Shadow::on_element`]): the fed heap.
     pub(crate) fn has_grids(&self) -> bool {
@@ -15368,7 +15375,8 @@ pub(crate) const fn validate_open_existing_heap_args(base: usize, size: usize) -
 /// by D3D12 (logging the exact `HRESULT`).
 pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -> Option<ExistingL0Heap> {
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+        D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
         D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device3, ID3D12Device13, ID3D12Heap,
     };
@@ -15469,7 +15477,7 @@ pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -
     if allow_uav {
         flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     }
-    let desc = D3D12_RESOURCE_DESC {
+    let desc1 = D3D12_RESOURCE_DESC1 {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size as u64,
         Height: 1,
@@ -15481,23 +15489,51 @@ pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -
         ..Default::default()
     };
     let mut buffer: Option<ID3D12Resource> = None;
+    // Prefer Enhanced-Barrier-native `CreatePlacedResource2` (matches `host.rs` buffers);
+    // fall back to `CreatePlacedResource` only if `CreatePlacedResource2` rejects.
     // SAFETY: placed resource inside verified `OpenExistingHeapFromAddress*` heap of >= `size` bytes.
-    if let Err(err) = unsafe {
-        device3.CreatePlacedResource(
+    let created = unsafe {
+        device10.CreatePlacedResource2(
             &heap,
             0,
-            &desc,
-            D3D12_RESOURCE_STATE_COMMON,
+            &desc1,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+            None,
             None,
             &mut buffer,
         )
-    } {
+    }
+    .or_else(|_| {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
+            ..Default::default()
+        };
+        // SAFETY: same verified heap & size.
+        unsafe {
+            device3.CreatePlacedResource(
+                &heap,
+                0,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        }
+    });
+    if let Err(err) = created {
         crate::heapfeed::record_l0_open_error();
         tracing::warn!(
             base = format_args!("{base:#x}"),
             size = format_args!("{size:#x}"),
             hr = format_args!("{:#010x}", err.code().0 as u32),
-            "heapfeed L0: CreatePlacedResource failed; keeping ReBAR copy"
+            "heapfeed L0: CreatePlacedResource2/CreatePlacedResource failed; keeping ReBAR copy"
         );
         return None;
     }
