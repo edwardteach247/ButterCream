@@ -2774,27 +2774,26 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
         add(WRITES_NO_PIECE, 1);
         return;
     };
-    let (pid, pgen) = {
+    let (pid, pgen, pkind, pbind) = {
         let Some(p) = s.pieces.get_mut(&a) else { return };
         if !p.written {
             p.written = true;
             PIECES_GEN.fetch_add(1, Ordering::Release);
         }
-        (p.id, p.pager_block_gen)
+        (p.id, p.pager_block_gen, p.kind, p.bind)
     };
     s.unregister_master(pgen, a, pid);
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
-        add(WRITES + p.kind as usize, 1);
+        add(WRITES + pkind as usize, 1);
         add(WRITE_BYTES, len);
-        let bind = p.bind;
         drop(g);
         let mut binds = WRITE_BINDS.lock().unwrap_or_else(|e| e.into_inner());
-        *binds.entry(bind).or_default() += 1;
+        *binds.entry(pbind).or_default() += 1;
     }
     #[cfg(not(feature = "diagnostics"))]
-    let _ = len;
+    let _ = (len, pkind, pbind);
 }
 
 /// A write the layer would make itself at a piece's address.
