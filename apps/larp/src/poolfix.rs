@@ -622,8 +622,9 @@ fn install_worker_pools(blake3_hex: &str, base: usize) {
 // ---------------------------------------------------------------------------
 
 const RECORDER_CAP_LIFT_ENV: &str = "LARP_RECORDER_CAP_LIFT";
+const RECORDER_CAP_LIFT_ALIAS_ENV: &str = "LARP_RECORDER_LIFT";
 const RECORDER_SAFE_CAP: usize = 10;
-const RECORDER_MIN_CPUS_FOR_LIFT: usize = 16;
+const RECORDER_MIN_CPUS_FOR_LIFT: usize = 24;
 const CTX_MASK16_STATIC_ARRAYS: usize = 8;
 const CTX_MASK16_STATIC_ARRAY_XREFS: usize = 2 + 2 + 92 + 81 + 80 + 78 + 5 + 5;
 const CTX_MASK16_INIT_RVA: usize = 0x247_116E;
@@ -704,6 +705,7 @@ const CTX_PTR_TABLE_SITES: [SigSite; 4] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LiftMode {
     Off,
+    Auto,
     On,
     Force,
 }
@@ -722,15 +724,17 @@ enum LiftDecision {
 
 fn parse_recorder_cap_lift_mode(raw: Option<&str>) -> LiftMode {
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => LiftMode::Off,
         Some("force") => LiftMode::Force,
         Some("1" | "on" | "true" | "yes") => LiftMode::On,
-        _ => LiftMode::Off,
+        None | Some("" | "auto") => LiftMode::Auto,
+        _ => LiftMode::Auto,
     }
 }
 
 /// Target lifted recorder ceiling for high-core hosts once all packed 12-slot
-/// BSS arrays are relocated (`14..=15` on `>=16` logical CPUs; `14` on `force`
-/// with `<16` CPUs).
+/// BSS arrays are relocated (`14` on `12C/24T`, `15` on `>=16C/32T`, keeping
+/// `8` recorders on `8C/16T`; `14` on `=1`/`=force` below 24 LPs).
 fn lifted_recorder_target(usable_cpus: usize, force: bool) -> usize {
     if usable_cpus >= 32 {
         15
@@ -901,7 +905,7 @@ fn evaluate_recorder_cap_lift_with(
     if mode == LiftMode::Off {
         return LiftDecision::Disabled;
     }
-    let forced = mode == LiftMode::Force;
+    let forced = matches!(mode, LiftMode::On | LiftMode::Force);
     if !forced && usable_cpus < RECORDER_MIN_CPUS_FOR_LIFT {
         return LiftDecision::BelowCpuThreshold { usable_cpus };
     }
@@ -943,7 +947,11 @@ pub fn pre_subrender_recorder_lift(blake3_hex: &str, base: usize) -> Option<usiz
     if RECORDER_LIFT_DONE.swap(true, Ordering::AcqRel) {
         return lifted_recorder_cap();
     }
-    let mode = parse_recorder_cap_lift_mode(std::env::var(RECORDER_CAP_LIFT_ENV).ok().as_deref());
+    let raw_mode = std::env::var(RECORDER_CAP_LIFT_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var(RECORDER_CAP_LIFT_ALIAS_ENV).ok());
+    let mode = parse_recorder_cap_lift_mode(raw_mode.as_deref());
     if mode == LiftMode::Off {
         return None;
     }
@@ -977,7 +985,7 @@ pub fn pre_subrender_recorder_lift(blake3_hex: &str, base: usize) -> Option<usiz
             tracing::info!(
                 usable_cpus,
                 min_cpus = RECORDER_MIN_CPUS_FOR_LIFT,
-                "poolfix: {RECORDER_CAP_LIFT_ENV}=1 kept at {RECORDER_SAFE_CAP} recorders (< 16 usable CPUs; use =force for smoke tests)"
+                "poolfix: {RECORDER_CAP_LIFT_ENV}=auto kept at {RECORDER_SAFE_CAP} recorders (< {RECORDER_MIN_CPUS_FOR_LIFT} usable CPUs; set =1 to force)"
             );
             None
         }
@@ -1021,6 +1029,7 @@ pub fn pre_subrender_recorder_lift(blake3_hex: &str, base: usize) -> Option<usiz
         }
         LiftDecision::Lifted { target_cap, forced, array_count, total_xrefs } => {
             LIFTED_RECORDER_CAP.store(target_cap, Ordering::Release);
+            larp_hle::cpus::set_max_recording_threads(target_cap);
             tracing::info!(
                 usable_cpus = usable,
                 target_cap,
@@ -1165,15 +1174,19 @@ mod tests {
 
     #[test]
     fn recorder_cap_lift_relocates_8_arrays_checks_folds_and_patches_mask() {
-        assert_eq!(parse_recorder_cap_lift_mode(None), LiftMode::Off);
+        assert_eq!(parse_recorder_cap_lift_mode(None), LiftMode::Auto);
+        assert_eq!(parse_recorder_cap_lift_mode(Some("")), LiftMode::Auto);
+        assert_eq!(parse_recorder_cap_lift_mode(Some("auto")), LiftMode::Auto);
         assert_eq!(parse_recorder_cap_lift_mode(Some("0")), LiftMode::Off);
         assert_eq!(parse_recorder_cap_lift_mode(Some("off")), LiftMode::Off);
         assert_eq!(parse_recorder_cap_lift_mode(Some("1")), LiftMode::On);
         assert_eq!(parse_recorder_cap_lift_mode(Some("on")), LiftMode::On);
         assert_eq!(parse_recorder_cap_lift_mode(Some("FORCE")), LiftMode::Force);
+        assert_eq!(RECORDER_MIN_CPUS_FOR_LIFT, 24);
         assert_eq!(lifted_recorder_target(8, false), 10);
-        assert_eq!(lifted_recorder_target(8, true), 14);
-        assert_eq!(lifted_recorder_target(16, false), 14);
+        assert_eq!(lifted_recorder_target(16, false), 10);
+        assert_eq!(lifted_recorder_target(16, true), 14);
+        assert_eq!(lifted_recorder_target(24, false), 14);
         assert_eq!(lifted_recorder_target(32, false), 15);
 
         // Verify all 8 Moved descriptors: non-overlapping, 12->16 slot room, exact 345 xrefs.
@@ -1254,8 +1267,36 @@ mod tests {
             LiftDecision::Disabled
         );
         assert_eq!(
-            evaluate_recorder_cap_lift_with(LiftMode::On, 12, good_read, || Ok(()), || Ok(()), || Ok(())),
-            LiftDecision::BelowCpuThreshold { usable_cpus: 12 }
+            evaluate_recorder_cap_lift_with(LiftMode::Auto, 16, good_read, || Ok(()), || Ok(()), || Ok(())),
+            LiftDecision::BelowCpuThreshold { usable_cpus: 16 }
+        );
+        assert_eq!(
+            evaluate_recorder_cap_lift_with(LiftMode::Auto, 24, good_read, || Ok(()), || Ok(()), || Ok(())),
+            LiftDecision::Lifted {
+                target_cap: 14,
+                forced: false,
+                array_count: 8,
+                total_xrefs: 345,
+            }
+        );
+        assert_eq!(
+            evaluate_recorder_cap_lift_with(LiftMode::Auto, 32, good_read, || Ok(()), || Ok(()), || Ok(())),
+            LiftDecision::Lifted {
+                target_cap: 15,
+                forced: false,
+                array_count: 8,
+                total_xrefs: 345,
+            }
+        );
+        // `=1` (`LiftMode::On`) force-enables lift even below 24 LPs.
+        assert_eq!(
+            evaluate_recorder_cap_lift_with(LiftMode::On, 16, good_read, || Ok(()), || Ok(()), || Ok(())),
+            LiftDecision::Lifted {
+                target_cap: 14,
+                forced: true,
+                array_count: 8,
+                total_xrefs: 345,
+            }
         );
         // Ordering invariant: if relocation fails, `patch_mask` must NOT run!
         let mut patched = false;

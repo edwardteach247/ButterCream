@@ -2503,7 +2503,7 @@ fn unified_subsystem_drainer_cap(usable_logical: usize, fast_cores: usize) -> us
         cap.saturating_sub(frame).max(1)
     } else {
         let frame = (cap / 4).clamp(4, 6);
-        (cap / 4).clamp(4, 8).min(cap.saturating_sub(frame).max(1))
+        (cap * 3 / 8).clamp(4, 10).min(cap.saturating_sub(frame).max(1))
     };
     (bg_workers / 2).max(1)
 }
@@ -9059,9 +9059,9 @@ mod reading_and_filled_tests {
     fn unified_tex_drainer_slices_fairly_and_strands_zero_items() {
         use std::sync::atomic::AtomicUsize;
 
-        assert_eq!(unified_subsystem_drainer_cap(16, 8), 2);
-        assert_eq!(unified_subsystem_drainer_cap(24, 12), 3);
-        assert_eq!(unified_subsystem_drainer_cap(32, 16), 4);
+        assert_eq!(unified_subsystem_drainer_cap(16, 8), 3);
+        assert_eq!(unified_subsystem_drainer_cap(24, 12), 4);
+        assert_eq!(unified_subsystem_drainer_cap(32, 16), 5);
         assert_eq!(unified_subsystem_drainer_cap(4, 4), 1);
         assert_eq!(default_texture_threads(4), 2);
         assert_eq!(default_texture_threads(6), 2);

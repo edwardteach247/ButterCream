@@ -54,16 +54,11 @@ pub(crate) fn linked_recheck_enabled() -> bool {
     *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_SYSDEP_LINKED_RECHECK").ok().as_deref()))
 }
 
-/// Opt-in flag (`LARP_UNIFIED_WORK_POOL=0|1` or `LARP_CHASE_LEV_POOL=0|1`,
-/// default `0` for clean Tier 1 A/B) gating the unified topology-pinned
-/// Chase-Lev work-stealing runtime and shared timer wheel.
+/// Default-ON unified topology-pinned Chase-Lev work-stealing runtime and
+/// shared timer wheel (`FN2-CPU.1` / `V7-E6a`). Set `LARP_UNIFIED_WORK_POOL=0`
+/// (or `LARP_CHASE_LEV_POOL=0`) as a kill-switch to restore legacy per-subsystem pools.
 pub(crate) fn parse_chase_lev_pool(raw: Option<&str>) -> bool {
-    raw.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        )
-    })
+    parse_default_on(raw)
 }
 
 pub(crate) fn parse_unified_work_pool(unified: Option<&str>, chase_lev: Option<&str>) -> bool {
@@ -73,7 +68,13 @@ pub(crate) fn parse_unified_work_pool(unified: Option<&str>, chase_lev: Option<&
             return parse_chase_lev_pool(Some(trimmed));
         }
     }
-    parse_chase_lev_pool(chase_lev)
+    if let Some(raw) = chase_lev {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return parse_chase_lev_pool(Some(trimmed));
+        }
+    }
+    true
 }
 
 pub(crate) fn chase_lev_pool_enabled() -> bool {
@@ -98,8 +99,10 @@ pub(crate) fn unified_worker_cap(usable_logical: usize, fast_cores: usize) -> us
 /// Splits the unified pool budget into `(frame_workers, bg_workers)`:
 /// - **Tier 1 (Frame):** `4..=6` `ABOVE_NORMAL` workers on CCD0/P-cores (servicing
 ///   `encode`/`p78`/`rt-record`).
-/// - **Tier 2 (Background):** `4..=8` `BELOW_NORMAL` workers on CCD1/E-cores (or full
-///   domain on homogeneous single-CCD 8C like 7700X).
+/// - **Tier 2 (Background):** `4..=10` `BELOW_NORMAL` workers on CCD1/E-cores (or full
+///   domain on homogeneous single-CCD 8C like 7700X). Uses `cap * 3 / 8` so 8C/16T
+///   gets `6` BG workers (up from `4`, curing `V7-E6a` BG starvation across `detile` +
+///   `textures` + `BCPack` + `xasync` + `cache_gc`) without oversubscribing.
 /// On tiny CPUs (`< 8` logical), scales proportionally while keeping `frame + bg <= cap`.
 pub(crate) fn unified_tier_split(cap: usize) -> (usize, usize) {
     let cap = cap.max(2);
@@ -109,7 +112,7 @@ pub(crate) fn unified_tier_split(cap: usize) -> (usize, usize) {
         return (frame, bg);
     }
     let frame = (cap / 4).clamp(4, 6);
-    let bg = (cap / 4).clamp(4, 8).min(cap.saturating_sub(frame).max(1));
+    let bg = (cap * 3 / 8).clamp(4, 10).min(cap.saturating_sub(frame).max(1));
     (frame, bg)
 }
 
@@ -975,29 +978,37 @@ mod tests {
             THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
         };
 
-        assert!(!parse_chase_lev_pool(None));
+        assert!(parse_chase_lev_pool(None));
         assert!(!parse_chase_lev_pool(Some("0")));
         assert!(!parse_chase_lev_pool(Some("off")));
+        assert!(!parse_chase_lev_pool(Some("false")));
+        assert!(!parse_chase_lev_pool(Some("no")));
         assert!(parse_chase_lev_pool(Some("1")));
         assert!(parse_chase_lev_pool(Some("on")));
         assert!(parse_chase_lev_pool(Some("TRUE")));
         assert!(parse_unified_work_pool(Some("1"), Some("0")));
         assert!(!parse_unified_work_pool(Some("0"), Some("1")));
         assert!(parse_unified_work_pool(None, Some("1")));
+        assert!(!parse_unified_work_pool(None, Some("0")));
         assert!(parse_unified_work_pool(Some(""), Some("1")));
-        assert!(!parse_unified_work_pool(None, None));
+        assert!(!parse_unified_work_pool(Some(""), Some("0")));
+        assert!(parse_unified_work_pool(None, None));
 
-        // Tier 1 (4..=6) and Tier 2 (4..=8) worker splits on >= 8 logical CPUs.
-        assert_eq!(unified_tier_split(16), (4, 4));
-        assert_eq!(unified_tier_split(24), (6, 6));
-        assert_eq!(unified_tier_split(32), (6, 8));
-        assert_eq!(unified_tier_split(36), (6, 8));
+        // Tier 1 (4..=6) and Tier 2 (4..=10) worker splits on >= 8 logical CPUs.
+        // 8C/16T gets (4, 6) so BG doesn't starve at 4 while staying <= 10/16 LPs.
+        assert_eq!(unified_tier_split(8), (4, 4));
+        assert_eq!(unified_tier_split(12), (4, 4));
+        assert_eq!(unified_tier_split(16), (4, 6));
+        assert_eq!(unified_tier_split(24), (6, 9));
+        assert_eq!(unified_tier_split(32), (6, 10));
+        assert_eq!(unified_tier_split(36), (6, 10));
         assert_eq!(unified_tier_split(2), (1, 1));
         assert_eq!(unified_subsystem_drainer_cap(1), 1);
         assert_eq!(unified_subsystem_drainer_cap(2), 1);
         assert_eq!(unified_subsystem_drainer_cap(4), 2);
         assert_eq!(unified_subsystem_drainer_cap(6), 3);
-        assert_eq!(unified_subsystem_drainer_cap(8), 4);
+        assert_eq!(unified_subsystem_drainer_cap(9), 4);
+        assert_eq!(unified_subsystem_drainer_cap(10), 5);
 
         // Thread priority separation: Frame ABOVE_NORMAL > NORMAL > Background BELOW_NORMAL.
         let fg_prio = tier_thread_priority(false);

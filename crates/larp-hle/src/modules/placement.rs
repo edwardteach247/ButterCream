@@ -1361,11 +1361,14 @@ fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mu
         .insert(thread as usize, rva);
 }
 
-const SMALL_PROCESSOR_LIMIT: u32 = 12;
+#[cfg(test)]
 const PRIORITY_TIME_CRITICAL: i32 = 15;
+const PRIORITY_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+const PRIORITY_MODE_BACKGROUND_END: i32 = 0x0002_0000;
 
-/// `Some(false)` for explicit off, `Some(true)` for explicit on, `None` for auto
-/// (`usable <= 12 || hybrid`, strictly NO-OP on homogeneous `>12T` CPUs — `47-clancy-larp 31e1334`).
+/// `Some(false)` for explicit off (`LARP_TITLE_PRIORITY_CAP=0`), `Some(true)`
+/// for explicit on, `None` for default ON across all CPUs including homogeneous
+/// `>12T` (`W18C-2` `09-darner 0feb1b3e`).
 fn parse_title_priority_cap(raw: Option<&str>) -> Option<bool> {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no") => Some(false),
@@ -1374,13 +1377,19 @@ fn parse_title_priority_cap(raw: Option<&str>) -> Option<bool> {
     }
 }
 
-fn should_cap_title_priority(explicit: Option<bool>, usable_cpus: u32, is_hybrid: bool) -> bool {
-    explicit.unwrap_or(usable_cpus <= SMALL_PROCESSOR_LIMIT || is_hybrid)
+fn should_cap_title_priority(explicit: Option<bool>, _usable_cpus: u32, _is_hybrid: bool) -> bool {
+    explicit.unwrap_or(true)
 }
 
+/// Exact `09-darner 0feb1b3e` rule: caps `ABOVE_NORMAL (1)` and `HIGHEST (2)`
+/// to `NORMAL (0)` while preserving `<= 0`, `TIME_CRITICAL (15)` audio, and
+/// `THREAD_MODE_BACKGROUND_BEGIN/END` (`0x10000`/`0x20000`) untouched.
 fn cap_title_priority(priority: i32) -> i32 {
-    if priority > PRIORITY_ABOVE_NORMAL && priority < PRIORITY_TIME_CRITICAL {
-        PRIORITY_ABOVE_NORMAL
+    if priority == PRIORITY_MODE_BACKGROUND_BEGIN || priority == PRIORITY_MODE_BACKGROUND_END {
+        return priority;
+    }
+    if priority <= PRIORITY_HIGHEST {
+        priority.min(0)
     } else {
         priority
     }
@@ -1435,13 +1444,13 @@ fn title_priority_cap_active() -> bool {
             tracing::info!(
                 usable,
                 hybrid,
-                "thread priority: capping title priorities above ABOVE_NORMAL (TIME_CRITICAL audio mixer untouched; LARP_TITLE_PRIORITY_CAP=0 disables)"
+                "thread priority: capping title ABOVE_NORMAL/HIGHEST (1..=2) to NORMAL (0); TIME_CRITICAL (15) & background mode (0x10000/0x20000) untouched (LARP_TITLE_PRIORITY_CAP=0 disables)"
             );
         } else {
             tracing::info!(
                 usable,
                 hybrid,
-                "thread priority: homogeneous >12T pass-through (LARP_TITLE_PRIORITY_CAP=1 forces cap)"
+                "thread priority: cap disabled via LARP_TITLE_PRIORITY_CAP=0 (pass-through)"
             );
         }
         active
@@ -2138,29 +2147,32 @@ mod tests {
     }
 
     #[test]
-    fn title_priority_cap_is_strict_noop_on_homogeneous_above_12t() {
+    fn title_priority_cap_caps_above_normal_and_preserves_audio_and_bg_modes() {
         use super::{
-            PRIORITY_ABOVE_NORMAL, PRIORITY_HIGHEST, PRIORITY_TIME_CRITICAL, cap_title_priority,
+            PRIORITY_ABOVE_NORMAL, PRIORITY_HIGHEST, PRIORITY_MODE_BACKGROUND_BEGIN,
+            PRIORITY_MODE_BACKGROUND_END, PRIORITY_TIME_CRITICAL, cap_title_priority,
             parse_title_priority_cap, should_cap_title_priority,
         };
-        // Homogeneous >12T (e.g. 16T 7700X/9800X3D, 32T 9950X3D): auto OFF (strictly pass-through!).
-        assert!(!should_cap_title_priority(None, 16, false));
-        assert!(!should_cap_title_priority(None, 32, false));
-        // Small <=12T homogeneous (6C/12T, 8C/8T): auto ON.
-        assert!(should_cap_title_priority(None, 12, false));
-        assert!(should_cap_title_priority(None, 8, false));
-        // Hybrid P+E (e.g. 20T i7-14700K / 24T i9): auto ON.
-        assert!(should_cap_title_priority(None, 20, true));
-        assert!(should_cap_title_priority(None, 24, true));
-        // Explicit env overrides win.
+        // W18C-2 (09-darner 0feb1b3e): default ON across all CPUs including homogeneous >12T.
+        for (cpus, hybrid) in [(8, false), (12, false), (16, false), (32, false), (20, true), (24, true)] {
+            assert!(should_cap_title_priority(None, cpus, hybrid), "cpus={cpus} hybrid={hybrid}");
+        }
+        // Explicit env overrides win (`LARP_TITLE_PRIORITY_CAP=0` disables).
         assert!(should_cap_title_priority(parse_title_priority_cap(Some("1")), 32, false));
+        assert!(!should_cap_title_priority(parse_title_priority_cap(Some("0")), 32, false));
         assert!(!should_cap_title_priority(parse_title_priority_cap(Some("0")), 12, true));
         assert_eq!(parse_title_priority_cap(Some("auto")), None);
-        // Cap clamps HIGHEST (+2) -> ABOVE_NORMAL (+1), preserves TIME_CRITICAL (15) & <= ABOVE_NORMAL.
-        assert_eq!(cap_title_priority(PRIORITY_HIGHEST), PRIORITY_ABOVE_NORMAL);
-        assert_eq!(cap_title_priority(PRIORITY_ABOVE_NORMAL), PRIORITY_ABOVE_NORMAL);
+
+        // Rule: `if given <= 2 { given.min(0) } else { given }`.
+        assert_eq!(cap_title_priority(-15), -15);
+        assert_eq!(cap_title_priority(-2), -2);
+        assert_eq!(cap_title_priority(-1), -1);
         assert_eq!(cap_title_priority(0), 0);
+        assert_eq!(cap_title_priority(PRIORITY_ABOVE_NORMAL), 0);
+        assert_eq!(cap_title_priority(PRIORITY_HIGHEST), 0);
         assert_eq!(cap_title_priority(PRIORITY_TIME_CRITICAL), PRIORITY_TIME_CRITICAL);
+        assert_eq!(cap_title_priority(PRIORITY_MODE_BACKGROUND_BEGIN), PRIORITY_MODE_BACKGROUND_BEGIN);
+        assert_eq!(cap_title_priority(PRIORITY_MODE_BACKGROUND_END), PRIORITY_MODE_BACKGROUND_END);
     }
 
     #[test]

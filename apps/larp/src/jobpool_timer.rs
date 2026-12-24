@@ -136,8 +136,21 @@ impl TimerWheel {
         TimerHandle { cancelled }
     }
 
+    fn deadline_after(now: Instant, delay: Duration) -> Instant {
+        now.checked_add(delay).unwrap_or_else(|| {
+            let mut step = delay / 2;
+            let mut clamped = now;
+            while !step.is_zero() {
+                if let Some(next) = clamped.checked_add(step) {
+                    clamped = next;
+                }
+                step /= 2;
+            }
+            clamped
+        })
+    }
+
     /// Schedules a one-shot callback firing once after `delay` unless cancelled.
-    #[allow(dead_code)]
     pub fn schedule_once(
         &self,
         name: &'static str,
@@ -147,7 +160,7 @@ impl TimerWheel {
         let cancelled = Arc::new(AtomicBool::new(false));
         let task = TimerTask {
             name,
-            next_due: Instant::now() + delay,
+            next_due: Self::deadline_after(Instant::now(), delay),
             seq: self.shared.next_seq.fetch_add(1, AtomOrd::Relaxed),
             cancelled: Arc::clone(&cancelled),
             kind: TaskKind::Once(Some(Box::new(cb))),
