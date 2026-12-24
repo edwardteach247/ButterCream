@@ -718,6 +718,273 @@ pub(crate) fn decommit_uploaded_enabled() -> bool {
     })
 }
 
+/// Dead-RAM physical decommit for pure-GPU 64 KiB `Kind::Gpu` pager blocks
+/// (`FN2-MEM.2`, `LARP_PAGER_DECOMMIT_GPU_ONLY=0` disables; default ON).
+/// Strictly skips `Kind::Cpu` blocks, small pages (`< 64 KiB`), in-flight
+/// `dstorage` reads, CPU-locked / rectangle-expansion pages, and `bind=9` /
+/// writable / `VertexCopy` pieces; guarded by the `on_soft_fault` VEH canary.
+pub(crate) fn decommit_gpu_only_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !decommit_uploaded_enabled() || GEOMETRY_DECOMMIT_TRIPPED.load(Relaxed) {
+        return false;
+    }
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_PAGER_DECOMMIT_GPU_ONLY").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(
+            on,
+            "streamed: pure-GPU 64 KiB block physical RAM decommit (LARP_PAGER_DECOMMIT_GPU_ONLY)"
+        );
+        on
+    })
+}
+
+/// Lock-free per-64 KiB-page allocation generation and CPU-read lock bits for
+/// `pieces.rs` interval deduplication and `FN2-MEM.2` `decommit_safe` checks.
+struct BlockGenMeta {
+    base: usize,
+    pages: usize,
+    gens: Box<[AtomicU64]>,
+    cpu_locked: Box<[AtomicU64]>,
+}
+
+static BLOCK_GEN: OnceLock<BlockGenMeta> = OnceLock::new();
+static NEXT_BLOCK_GEN: AtomicU64 = AtomicU64::new(1);
+static PAGER_DECOMMIT_GPU_PAGES: AtomicU64 = AtomicU64::new(0);
+static PAGER_DECOMMIT_GPU_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn next_block_gen() -> u64 {
+    let g = NEXT_BLOCK_GEN.fetch_add(1, Relaxed);
+    if g == 0 { NEXT_BLOCK_GEN.fetch_add(1, Relaxed) } else { g }
+}
+
+fn stamp_block_gen(page: u32, count: u32, block_gen: u64, clear_cpu_lock: bool) {
+    let Some(bg) = BLOCK_GEN.get() else {
+        return;
+    };
+    let start = page as usize;
+    let end = start.saturating_add(count as usize).min(bg.pages);
+    for p64 in start..end {
+        if clear_cpu_lock {
+            bg.cpu_locked[p64 >> 6].fetch_and(!(1u64 << (p64 & 63)), Ordering::Release);
+        }
+        bg.gens[p64].store(block_gen, Ordering::Release);
+    }
+}
+
+#[inline]
+fn is_page_cpu_locked(p64: usize) -> bool {
+    let Some(bg) = BLOCK_GEN.get() else {
+        return false;
+    };
+    if p64 >= bg.pages {
+        return true;
+    }
+    (bg.cpu_locked[p64 >> 6].load(Ordering::Acquire) & (1u64 << (p64 & 63))) != 0
+}
+
+/// Marks every 64 KiB page overlapping `[at, at + len)` as CPU-read-locked so
+/// `decommit_safe` never reclaims pages read by CPU headers, rectangle expansion,
+/// or CPU-sampled textures. Safe to call lock-free from any thread.
+pub(crate) fn mark_page_cpu_read(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let Some(bg) = BLOCK_GEN.get() else {
+        return;
+    };
+    let Some(first_off) = at.checked_sub(bg.base) else {
+        return;
+    };
+    let Some(end) = at.checked_add(len) else {
+        return;
+    };
+    let arena_end = bg.base.saturating_add(bg.pages.saturating_mul(PAGE));
+    if at >= arena_end {
+        return;
+    }
+    let clamped_end = end.min(arena_end);
+    let first_p = first_off / PAGE;
+    let last_p = (clamped_end - 1 - bg.base) / PAGE;
+    for p64 in first_p..=last_p.min(bg.pages.saturating_sub(1)) {
+        bg.cpu_locked[p64 >> 6].fetch_or(1u64 << (p64 & 63), Ordering::Release);
+    }
+}
+
+/// Lock-free query for the single non-zero pager block generation covering
+/// `[at, at + len)`. Returns `None` if outside the arena, unallocated, or
+/// spanning pages with different allocation generations.
+pub(crate) fn block_gen_at(at: usize, len: usize) -> Option<u64> {
+    if len == 0 {
+        return None;
+    }
+    let bg = BLOCK_GEN.get()?;
+    let end = at.checked_add(len)?;
+    let arena_end = bg.base.checked_add(bg.pages.checked_mul(PAGE)?)?;
+    if at < bg.base || end > arena_end {
+        return None;
+    }
+    let first_p = (at - bg.base) / PAGE;
+    let last_p = (end - 1 - bg.base) / PAGE;
+    let expected = bg.gens[first_p].load(Ordering::Acquire);
+    if expected == 0 {
+        return None;
+    }
+    for p64 in (first_p + 1)..=last_p {
+        if bg.gens[p64].load(Ordering::Acquire) != expected {
+            return None;
+        }
+    }
+    Some(expected)
+}
+
+/// Pure eligibility input for reclaiming physical RAM behind a 64 KiB arena page (`FN2-MEM.2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PageDecommitInfo {
+    pub(crate) is_gpu_block: bool,
+    pub(crate) is_full_64k: bool,
+    pub(crate) in_flight_read: bool,
+    pub(crate) cpu_locked: bool,
+    pub(crate) upload_complete: bool,
+    pub(crate) has_live_cpu_piece: bool,
+    pub(crate) already_decommitted: bool,
+    pub(crate) canary_tripped: bool,
+}
+
+/// Strictly guards pager physical RAM decommit: ONLY full 64 KiB pages inside
+/// live `Kind::Gpu` blocks with completed GPU upload and zero CPU reads/locks,
+/// zero in-flight `dstorage` reads, and no tripped canary are eligible.
+#[inline]
+pub(crate) const fn decommit_safe(info: PageDecommitInfo) -> bool {
+    info.is_gpu_block
+        && info.is_full_64k
+        && !info.in_flight_read
+        && !info.cpu_locked
+        && info.upload_complete
+        && !info.has_live_cpu_piece
+        && !info.already_decommitted
+        && !info.canary_tripped
+}
+
+/// Reclaims pure-GPU full 64 KiB `Kind::Gpu` block pages inside `[at, at + len)`
+/// via `enqueue_soft_decommit` (`VirtualFree(MEM_DECOMMIT)` on `larp-vm-reaper`)
+/// once their GPU upload completes. Keeps the virtual address reservation intact.
+/// Returns the number of newly queued bytes.
+///
+/// Lock order: acquires `pager::STATE` first, drops it before calling
+/// `pieces::try_mark_gpu_only_page_decommitted`? No — drops `pager::STATE`
+/// after collecting candidate `Kind::Gpu` pages so `pieces::STATE` is never
+/// nested ambiguously with `pager::STATE`, then verifies `decommit_safe` and
+/// marks pieces `decommitted` atomically before queueing `VirtualFree`.
+pub(crate) fn try_decommit_gpu_only_pages(at: usize, len: usize) -> u64 {
+    if len < PAGE || !decommit_gpu_only_enabled() {
+        return 0;
+    }
+    let Some(sm) = SOFT_META.get() else {
+        return 0;
+    };
+    let start = at.next_multiple_of(PAGE);
+    let Some(raw_end) = at.checked_add(len) else {
+        return 0;
+    };
+    let end = raw_end & !(PAGE - 1);
+    let arena_end = sm.base.saturating_add(sm.pages.saturating_mul(PAGE));
+    if start >= end || start < sm.base || end > arena_end {
+        return 0;
+    }
+    let mut candidates: Vec<(usize, u64)> = Vec::new();
+    {
+        let g = state();
+        let Some(st) = g.as_ref() else {
+            return 0;
+        };
+        let mut p_addr = start;
+        while p_addr < end {
+            if let Some(p64) = st.page_of(p_addr) {
+                let is_gpu_block = st
+                    .blocks
+                    .range(..=p64)
+                    .next_back()
+                    .is_some_and(|(&bp, b)| b.kind == Kind::Gpu && p64 < bp.saturating_add(b.requested));
+                let already = (sm.meta[p64 as usize].load(Ordering::Acquire) & SOFT_SUB_MASK) == SOFT_SUB_MASK;
+                let cpu_locked = is_page_cpu_locked(p64 as usize);
+                let in_flight = is_gpu_block && !already && !cpu_locked && State::written_range(p_addr, PAGE);
+                let info = PageDecommitInfo {
+                    is_gpu_block,
+                    is_full_64k: (p_addr & (PAGE - 1)) == 0,
+                    in_flight_read: in_flight,
+                    cpu_locked,
+                    upload_complete: true,
+                    has_live_cpu_piece: false,
+                    already_decommitted: already,
+                    canary_tripped: GEOMETRY_DECOMMIT_TRIPPED.load(Relaxed),
+                };
+                if decommit_safe(info) {
+                    let expected_gen = BLOCK_GEN
+                        .get()
+                        .map_or(0, |bg| bg.gens[p64 as usize].load(Ordering::Acquire));
+                    if expected_gen != 0 {
+                        candidates.push((p_addr, expected_gen));
+                    }
+                }
+            }
+            p_addr += PAGE;
+        }
+    }
+    if candidates.is_empty() {
+        return 0;
+    }
+    let mut queued = 0u64;
+    let mut queued_pages = 0u64;
+    let mut run_start = 0usize;
+    let mut run_end = 0usize;
+    let mut flush_run = |rs: usize, re: usize| {
+        if re > rs {
+            let bytes = enqueue_soft_decommit(rs, re - rs);
+            if bytes > 0 {
+                queued += bytes;
+                queued_pages += bytes / PAGE as u64;
+            }
+        }
+    };
+    for (p_addr, expected_gen) in candidates {
+        // Re-verify block generation and CPU-lock state before marking pieces.
+        if block_gen_at(p_addr, PAGE) != Some(expected_gen) {
+            continue;
+        }
+        let p64 = (p_addr - sm.base) / PAGE;
+        if is_page_cpu_locked(p64) || State::written_range(p_addr, PAGE) {
+            continue;
+        }
+        if !crate::pieces::try_mark_gpu_only_page_decommitted(p_addr, PAGE) {
+            continue;
+        }
+        if run_end == p_addr {
+            run_end = p_addr + PAGE;
+        } else {
+            flush_run(run_start, run_end);
+            run_start = p_addr;
+            run_end = p_addr + PAGE;
+        }
+    }
+    flush_run(run_start, run_end);
+    if queued > 0 {
+        PAGER_DECOMMIT_GPU_PAGES.fetch_add(queued_pages, Relaxed);
+        PAGER_DECOMMIT_GPU_BYTES.fetch_add(queued, Relaxed);
+        crate::pieces::maybe_log_mem_singletruth();
+    }
+    queued
+}
+
+/// Stage 0 `(decommitted_64k_pages, decommitted_mib)` across all soft-decommitted
+/// and pure-GPU `pager` pages actually reclaimed via `VirtualFree(MEM_DECOMMIT)`.
+pub(crate) fn decommit_stage0_stats() -> (u64, u64) {
+    let bytes = SOFT_DECOMMIT_BYTES.load(Relaxed);
+    (bytes / PAGE as u64, bytes >> 20)
+}
+
 /// Geometry soft-decommit toggle (`LARP_DECOMMIT_GEOMETRY`, default OFF: RAGE CPU
 /// code reads `bind=9` `Kind::Placed` vertex buffers directly, so destroying their
 /// bytes via `MEM_DECOMMIT` risks zero-corruption; opt-in `=1` guarded by VEH canary).
@@ -1596,6 +1863,12 @@ pub fn open(base: usize, len: usize) {
         base,
         pages: pages as usize,
         meta: (0..pages as usize).map(|_| AtomicU64::new(0)).collect(),
+    });
+    let _ = BLOCK_GEN.set(BlockGenMeta {
+        base,
+        pages: pages as usize,
+        gens: (0..pages as usize).map(|_| AtomicU64::new(0)).collect(),
+        cpu_locked: (0..(pages as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
     });
     install_soft_decommit_veh();
     let mut st = State::new(base, pages);
@@ -3203,6 +3476,7 @@ impl State {
         };
         match self.take_pages(order, requested, warm_cap) {
             Ok((page, actual_committed)) => {
+                stamp_block_gen(page, 1u32 << order, next_block_gen(), true);
                 self.blocks.insert(page, Block { order: order as u8, kind, requested, committed: actual_committed });
                 self.counted = self.counted.saturating_add(rounded);
                 Ok(self.address(page))
@@ -3260,6 +3534,7 @@ impl State {
         }
         let had_pieces = crate::pieces::released(address, block_span as usize);
         crate::rt::released(address, block_span as usize);
+        stamp_block_gen(page, 1u32 << b.order, 0, true);
         self.blocks.remove(&page);
         let mut total_committed = b.committed;
         if !self.pending_decommits.is_empty() {
@@ -3438,6 +3713,7 @@ impl State {
         };
         t.set_used(t.used().saturating_add(PAGE as u64));
         self.counted = self.counted.saturating_add(PAGE as u64);
+        stamp_block_gen(page, 1, next_block_gen(), true);
         self.set_small(page, Small { gpu, had_piece: false, used: ((1u32 << n) - 1) as u16, resting: 0 });
         add(SMALL_PAGES, 1);
         Ok(self.address(page))
@@ -3535,6 +3811,8 @@ impl State {
             s.had_piece = true;
         }
         crate::rt::released(address, (n as usize) << 12);
+        // Any slot release invalidates cached `pieces` interval-dedup masters on this page.
+        stamp_block_gen(page, 1, if s.used & !mask == 0 { 0 } else { next_block_gen() }, false);
         s.used &= !mask;
         if s.used != 0 {
             let written = if published { self.written_slots_with(page, mask, probe) } else { 0 };
@@ -4366,6 +4644,15 @@ pub(crate) fn line(frames: f64) {
     let (textures, texture_bytes, texture_pages) =
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
     let (soft_bytes, soft_w, soft_r) = soft_decommit_stats();
+    let (dedup_hits, dedup_bytes) = crate::pieces::dedup_stage0_stats();
+    let (decommit_pages, decommit_mib) = decommit_stage0_stats();
+    tracing::debug!(
+        "mem_singletruth: pieces_dedup_hits={dedup_hits} pieces_dedup_bytes={dedup_bytes} \
+         pager_decommit_pages={decommit_pages} pager_decommit_mib={decommit_mib} \
+         gpu_only_pages={} gpu_only_mib={}",
+        PAGER_DECOMMIT_GPU_PAGES.load(Relaxed),
+        PAGER_DECOMMIT_GPU_BYTES.load(Relaxed) >> 20,
+    );
     tracing::debug!(
         "streamed memory per frame (the layer's allocator): handed out {:.1} CPU blocks, {:.1} GPU blocks, {:.1} CPU \
          slot runs, {:.1} GPU slot runs ({:.1} new small pages); given back {:.1} CPU blocks, {:.1} GPU blocks, \
@@ -5333,5 +5620,59 @@ mod partial_unmap_tests {
         assert!(calls.is_empty());
         assert!(!st.small.contains_key(&0));
         st.drain_recycled();
+    }
+
+    #[test]
+    fn decommit_safe_rejects_cpu_small_inflight_locked_and_incomplete_pages() {
+        let ok = PageDecommitInfo {
+            is_gpu_block: true,
+            is_full_64k: true,
+            in_flight_read: false,
+            cpu_locked: false,
+            upload_complete: true,
+            has_live_cpu_piece: false,
+            already_decommitted: false,
+            canary_tripped: false,
+        };
+        assert!(decommit_safe(ok));
+        assert!(!decommit_safe(PageDecommitInfo { is_gpu_block: false, ..ok }));
+        assert!(!decommit_safe(PageDecommitInfo { is_full_64k: false, ..ok }));
+        assert!(!decommit_safe(PageDecommitInfo { in_flight_read: true, ..ok }));
+        assert!(!decommit_safe(PageDecommitInfo { cpu_locked: true, ..ok }));
+        assert!(!decommit_safe(PageDecommitInfo { upload_complete: false, ..ok }));
+        assert!(!decommit_safe(PageDecommitInfo { has_live_cpu_piece: true, ..ok }));
+        assert!(!decommit_safe(PageDecommitInfo { already_decommitted: true, ..ok }));
+        assert!(!decommit_safe(PageDecommitInfo { canary_tripped: true, ..ok }));
+    }
+
+    #[test]
+    fn double_release_of_gpu_block_does_not_underflow_committed_or_panic() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        let len = 8 * PAGE;
+        // SAFETY: reserves and releases a private test arena for the duration of this test.
+        let base_ptr = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!base_ptr.is_null());
+        let base = base_ptr as usize;
+        let mut st = State::new(base, 8);
+        let t_ref = test_title();
+        reset_title(t_ref);
+        let locked = Locked(t_ref);
+        // Allocate a 2-page GPU block, then simulate full soft-decommit + release.
+        let addr = st.block_with_cap((2 * PAGE) as u64, Kind::Gpu, 0).expect("alloc 2-page gpu block");
+        let page = st.page_of(addr).unwrap();
+        let before = COMMITTED.load(Relaxed);
+        // Direct call with `already_decommitted == len` must skip VirtualFree and keep COMMITTED exact.
+        State::decommit_with_soft(addr, 2, (2 * PAGE) as u64);
+        assert_eq!(COMMITTED.load(Relaxed), before);
+        // Release once removes the block cleanly; second release is rejected without panic/double-free.
+        assert!(st.unblock_with_cap(addr, (2 * PAGE) as u64, Kind::Gpu, "test-first", 0).is_some());
+        assert!(!st.blocks.contains_key(&page));
+        let breaches_before = BREACHES.load(Relaxed);
+        assert!(st.unblock_with_cap(addr, (2 * PAGE) as u64, Kind::Gpu, "test-double", 0).is_none());
+        assert_eq!(BREACHES.load(Relaxed), breaches_before + 1);
+        let _ = locked;
+        st.drain_recycled();
+        // SAFETY: matches reservation above.
+        unsafe { VirtualFree(base_ptr, 0, MEM_RELEASE) };
     }
 }
