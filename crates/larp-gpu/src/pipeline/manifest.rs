@@ -1020,6 +1020,18 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PAGER_DECOMMIT_GPU_ONLY",
     "LARP_PIECES_INTERVAL_DEDUP",
     "LARP_DECOMMIT_GEOMETRY",
+    // FullNativeV2 Phase 1–3 runtime-only & verifier flags (zero shader-cache impact).
+    "LARP_VIRTUAL_MIPS",
+    "LARP_RG_TRANSIENT_ALIAS",
+    "LARP_BINK_TIER2",
+    "LARP_VERIFY_FLUSH",
+    "LARP_RT_SOA_VERIFY",
+    "LARP_WATCH_VERIFY",
+    "LARP_WATCH_RETIRE",
+    "LARP_READBACK_AUDIT",
+    "LARP_EXPLICIT_READBACK_RINGS",
+    "LARP_STREAM_PREWARM",
+    "LARP_ASK_WHY",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
