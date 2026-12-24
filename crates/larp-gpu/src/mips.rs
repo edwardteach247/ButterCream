@@ -1394,6 +1394,8 @@ fn override_restore_many(contents: &[Content]) -> usize {
                 notify_pooled_release(&stored.hosted);
                 let _ = m.store.remove_kept(stored.since, stored.protected_seg);
                 m.store.kept_bytes = m.store.kept_bytes.saturating_sub(stored.bytes);
+                KEPT_BYTES.store(m.store.kept_bytes, Relaxed);
+                KEPT_COUNT.store(m.store.kept_len() as u64, Relaxed);
                 m.store.evicted.push(stored);
             }
         }
@@ -3813,6 +3815,7 @@ impl Store {
             let out = (s.hosted.clone(), s.hashes.clone());
             self.remove_kept(since, prot);
             self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+            KEPT_BYTES.store(self.kept_bytes, Relaxed);
             KEPT_COUNT.store(self.kept_len() as u64, Relaxed);
             if keptagain::on() {
                 self.again.found((name.path, name.index, name.first), keptagain::now_ms());
@@ -3848,6 +3851,7 @@ impl Store {
             let bytes = s.bytes;
             self.remove_kept(since, prot);
             self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+            KEPT_BYTES.store(self.kept_bytes, Relaxed);
             KEPT_COUNT.store(self.kept_len() as u64, Relaxed);
             add(SUPERSEDED, 1);
         }
@@ -3902,6 +3906,7 @@ impl Store {
             self.kept_probation.insert(tick, name);
         }
         self.kept_bytes += bytes;
+        KEPT_BYTES.store(self.kept_bytes, Relaxed);
         KEPT_COUNT.store(self.kept_len() as u64, Relaxed);
         add(KEPT_ENTERED, 1);
         self.trim();
@@ -4194,6 +4199,7 @@ impl Store {
         notify_pooled_release(&s.hosted);
         let bytes = s.bytes;
         self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+        KEPT_BYTES.store(self.kept_bytes, Relaxed);
         if record_again {
             self.again.dropped((name.path, name.index, name.first), now);
         }
@@ -4660,14 +4666,16 @@ mod kept_cap_tests {
         assert_eq!(store.kept_bytes, 0);
     }
 }
-/// The bytes of the kept textures (`crate::hostmem`'s line), under the
-/// handles' lock.
+/// The bytes of the kept textures (`crate::hostmem`'s line).
+/// Lock-free atomic shadow so `cardmem::log_driver_reserve` (called inside
+/// `VirtualTex::new` -> `heaps::take` -> `cardmem::may_grow` while `MIPS` is
+/// already held by `mips::hand_out`) never self-deadlocks on the `MIPS` mutex.
 pub(crate) fn kept_bytes() -> u64 {
-    with_mips(|m| m.store.kept_bytes)
+    KEPT_BYTES.load(Relaxed)
 }
 
-/// Lock-free shadow of `Store::kept.len()` so `submission()` skips acquiring
-/// the global `MIPS` mutex when no textures are kept.
+/// Lock-free shadows of `Store::kept_bytes` and `Store::kept.len()`.
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
 static KEPT_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
