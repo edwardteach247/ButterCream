@@ -1197,10 +1197,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     there.extend(v_there);
     back.extend(v_back);
     list.mark_gpu_work();
-    crate::host::frame_compiler::mark_pod_fallback_reason(
-        list.id(),
-        crate::host::frame_compiler::PodFallbackReason::CopyClear,
-    );
+    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::CopyClear);
     crate::barriers::record_textures7(&list.list7, &there);
     crate::barriers::record_state_transitions7(
         &list.list7,

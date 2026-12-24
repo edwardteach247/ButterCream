@@ -960,6 +960,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LNX_TEX_BLOCK_MB",
     // V7 Stroke 4 (Wave V7-E1..E6) zero-cache runtime-only env vars.
     "LARP_POD_FRAME_COMPILER",
+    "LARP_POD_SKIP_WORKER_COM",
     "LARP_LOCKFREE_QUEUE_RINGS",
     "LARP_RG_CROSS_LIST",
     "LARP_RG_ASYNC_OVERLAP",

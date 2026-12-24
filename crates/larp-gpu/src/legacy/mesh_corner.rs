@@ -156,10 +156,7 @@ pub(crate) fn dispatch_corner_mesh(list: &HostList, vertices_per_group: u32, gro
     if vertices_per_group == 0 || group_count_x == 0 {
         return;
     }
-    crate::host::frame_compiler::mark_pod_fallback_reason(
-        list.id(),
-        crate::host::frame_compiler::PodFallbackReason::Other,
-    );
+    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
     // SAFETY: live open graphics command list with Corner VS PSO and TRIANGLELIST topology bound.
     unsafe {
         list.list.DrawInstanced(vertices_per_group, group_count_x, 0, 0);

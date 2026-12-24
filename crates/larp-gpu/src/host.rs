@@ -35174,10 +35174,7 @@ impl HostList {
         };
         if !frame_compiler::pod_record_host_barriers(self.id(), q, globals, buffers, textures) {
             self.has_unrecorded_barriers.store(true, Ordering::Relaxed);
-            frame_compiler::mark_pod_fallback_reason(
-                self.id(),
-                frame_compiler::PodFallbackReason::TexBarrier,
-            );
+            self.materialize_pod_prefix(frame_compiler::PodFallbackReason::TexBarrier);
         }
     }
 
@@ -35189,7 +35186,6 @@ impl HostList {
     /// Transitions a `PodOnly` list into fallback mode and replays its recorded
     /// POD prefix onto `self.list7` ONCE before executing an unsupported native
     /// COM op (`cmd_sink::materialize_prefix_for_fallback`).
-    #[inline]
     #[inline(always)]
     fn pod_queue_id(&self) -> u32 {
         if self.alloc_kind() == crate::allocators::COMPUTE {

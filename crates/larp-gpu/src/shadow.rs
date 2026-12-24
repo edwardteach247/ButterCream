@@ -3782,10 +3782,7 @@ impl Shadow {
     /// on this very list may have written a source. CPU bytes go through
     /// list-private scratch, never through a mapping of the destination.
     fn gather_into(self: &Arc<Self>, list: &HostList) {
-        crate::host::frame_compiler::mark_pod_fallback_reason(
-            list.id(),
-            crate::host::frame_compiler::PodFallbackReason::CopyClear,
-        );
+        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::CopyClear);
         list.hold_copy(self);
         for source in &self.gather {
             list.hold_copy(source);

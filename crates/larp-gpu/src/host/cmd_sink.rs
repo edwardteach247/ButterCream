@@ -121,6 +121,10 @@ pub(crate) fn materialize_prefix_for_fallback(
     if !frame_compiler::enabled() {
         return false;
     }
+    if !skip_worker_com_enabled() {
+        frame_compiler::mark_pod_fallback_reason(list_id, reason);
+        return false;
+    }
     let alloc_kind = if queue_id == crate::queues::COMPUTE as u32 {
         crate::allocators::COMPUTE
     } else {
