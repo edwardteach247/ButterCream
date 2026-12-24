@@ -20111,7 +20111,8 @@ impl State {
                         hv_range.and_then(|(start, end)| {
                             (address >= start
                                 && address.saturating_add(u64::from(size)) <= end
-                                && (address - start).is_multiple_of(16))
+                                && (address - start).is_multiple_of(16)
+                                && !crate::heapfeed::overlaps_l0_subrange(address, u64::from(size)))
                             .then(|| Entry {
                                 word: larp_shader::emit::CONSTANTS_IN_HEAP | (((address - start) / 16) as u32),
                                 owed: false,
@@ -20595,7 +20596,8 @@ impl State {
                             hv_range.and_then(|(start, end)| {
                                 (address >= start
                                     && address.saturating_add(u64::from(size)) <= end
-                                    && (address - start).is_multiple_of(16))
+                                    && (address - start).is_multiple_of(16)
+                                    && !crate::heapfeed::overlaps_l0_subrange(address, u64::from(size)))
                                 .then(|| {
                                     const { assert!((larp_shader::emit::CONSTANTS_IN_HEAP as i32) < 0); }
                                     let word = larp_shader::emit::CONSTANTS_IN_HEAP | (((address - start) / 16) as u32);

@@ -7723,16 +7723,43 @@ fn buffer_srv(
 ) -> Option<(Kept, u32)> {
     let (read, bytes) = srv_shader_range(address, &desc)?;
     let owner = view_owner(address, len, read, bytes, false);
+    let mut l0_rebased = false;
     let shadow = match preselected {
         Some(wanted) => wanted.map(crate::shadow::Found::Shared),
-        None => find_backing(address, len, owner),
+        None => {
+            if owner == TakenRange::Ordinary
+                && bytes > 0
+                && let Some(l0) = crate::heapfeed::l0_shadow_holding(read, bytes)
+            {
+                l0_rebased = true;
+                Some(crate::shadow::Found::Shared(l0))
+            } else {
+                if owner == TakenRange::Ordinary
+                    && bytes > 0
+                    && crate::heapfeed::overlaps_l0_subrange(read, bytes)
+                {
+                    static SAID_WIDE_L0: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !SAID_WIDE_L0.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::warn!(
+                            address = format_args!("{address:#x}"),
+                            len,
+                            read = format_args!("{read:#x}"),
+                            bytes,
+                            "buffer_srv: wide/spanning SRV overlaps L0 sub-range without fitting in one L0 VAD (said once)"
+                        );
+                    }
+                }
+                find_backing(address, len, owner)
+            }
+        }
     };
     let Some(shadow) = shadow else {
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
-    let view_addr = if owner != TakenRange::Ordinary {
-        // The first element is already included in `read` (rebased onto owner/gather copy).
+    let view_addr = if owner != TakenRange::Ordinary || l0_rebased {
+        // The first element is already included in `read` (rebased onto owner/gather/L0 copy).
         desc.Anonymous.Buffer.FirstElement = 0;
         read
     } else {

@@ -797,6 +797,68 @@ pub(crate) fn l0_direct_place(addr: usize, len: usize) -> Option<(u64, u64)> {
         .map(|&(a, b, gpu, _)| ((b - addr) as u64, gpu.wrapping_add((addr - a) as u64)))
 }
 
+/// Clamps `[heap_start, heap_end)` to the maximal non-`L0` gap containing
+/// `[addr, addr + len)` so `shadow::find_bounded` / `draw::Memo` never caches a
+/// `FED.buffer` `Bounded` span across an active `L0` zero-copy sub-range.
+#[inline]
+pub(crate) fn fed_non_l0_gap(addr: u64, len: u64, heap_start: u64, heap_end: u64) -> (u64, u64) {
+    if !l0_subranges_active() {
+        return (heap_start, heap_end);
+    }
+    let from = addr as usize;
+    let to = from.saturating_add(len.max(1) as usize);
+    let hs = heap_start as usize;
+    let he = heap_end as usize;
+    let s1 = L0_META.seq.load(Ordering::Acquire);
+    if (s1 & 1) == 0 {
+        let count = L0_META.len.load(Ordering::Relaxed);
+        if count <= L0_SLOTS_CAP {
+            let mut lo = hs;
+            let mut hi = he;
+            let mut overlaps = false;
+            for slot in &L0_SLOTS[..count] {
+                let a = slot[0].load(Ordering::Relaxed) as usize;
+                let b = slot[1].load(Ordering::Relaxed) as usize;
+                if b <= from {
+                    lo = lo.max(b);
+                } else if a >= to {
+                    hi = hi.min(a);
+                    break;
+                } else {
+                    overlaps = true;
+                    break;
+                }
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            if L0_META.seq.load(Ordering::Relaxed) == s1 {
+                return if overlaps || lo > from || hi < to {
+                    (addr, addr.saturating_add(len.max(1)))
+                } else {
+                    (lo as u64, hi as u64)
+                };
+            }
+        }
+    }
+    let guard = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+    let mut lo = hs;
+    let mut hi = he;
+    for &(a, b, _, _) in guard.iter() {
+        if b <= from {
+            lo = lo.max(b);
+        } else if a >= to {
+            hi = hi.min(a);
+            break;
+        } else {
+            return (addr, addr.saturating_add(len.max(1)));
+        }
+    }
+    if lo > from || hi < to {
+        (addr, addr.saturating_add(len.max(1)))
+    } else {
+        (lo as u64, hi as u64)
+    }
+}
+
 /// Returns the `Arc<Shadow>` backing `[addr, addr + len)` when wholly held by an
 /// active routed `L0` sub-range (`shadow::found` / `find_bounded` / `existing_*`).
 #[inline]
@@ -885,6 +947,9 @@ fn publish_l0_table(mut entries: Vec<(usize, usize, u64, Option<Arc<Shadow>>)>) 
     let old = std::mem::replace(&mut *guard, entries);
     drop(guard);
     drop(old);
+    if !changed_ranges.is_empty() {
+        crate::shadow::invalidate_l0_caches();
+    }
     changed_ranges
 }
 

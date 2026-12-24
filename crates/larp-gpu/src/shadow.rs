@@ -11259,6 +11259,15 @@ pub(crate) fn existing_single_copy(address: u64, len: u64) -> Option<Arc<Shadow>
     Some(Arc::clone(shadow))
 }
 
+/// Invalidates per-thread `draw::Memo`, `KEPT`, and `BARRIER_COPY_CACHE`
+/// entries whenever `heapfeed` publishes or evicts an `L0` zero-copy sub-range
+/// so no thread retains a stale whole-heap `FED.buffer` `Bounded` span.
+pub(crate) fn invalidate_l0_caches() {
+    CACHE_EPOCHS.fed_opened.fetch_add(1, Ordering::Release);
+    CACHE_EPOCHS.opened_removed.fetch_add(1, Ordering::Release);
+    CACHE_EPOCHS.opened.fetch_add(1, Ordering::Release);
+}
+
 /// Like [`find`], returning the non-overlapping validity span `[from, until)`
 /// and buffer `end` when backed by a registered buffer entry so `draw::Memo`
 /// can hit across differing offsets inside the same buffer.
@@ -11296,13 +11305,14 @@ pub(crate) fn find_bounded(address: u64, len: u64) -> Option<Bounded> {
     if let Some(fed) = crate::heapfeed::copy_holding(address, len.max(1)) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
-        let (from, fed_end) = crate::heapfeed::range().unwrap_or_else(|| {
+        let (heap_from, fed_end) = crate::heapfeed::range().unwrap_or_else(|| {
             let (s, l) = fed.span();
             (s, s.saturating_add(l))
         });
+        let (from, until) = crate::heapfeed::fed_non_l0_gap(address, len.max(1), heap_from, fed_end);
         return Some(Bounded {
             from,
-            until: fed_end,
+            until,
             end: fed_end,
             opened: CACHE_EPOCHS.opened.load(Ordering::Acquire),
             object: None,
