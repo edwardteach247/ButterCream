@@ -138,7 +138,7 @@ fn hidden_for_vendor(key: &str, vendor_id: u32) -> bool {
         "reflex" | "dlss_mfg_unlock" | "mfg_unlocker" | "*heap" | "nvapi_cvv"
     );
     let amd_only = matches!(key, "anti_lag2" | "fsr4_int8" | "ray_reconstruction" | "wronggpu_sr");
-    (nvidia_only && vendor_id != NVIDIA) || (amd_only && vendor_id != AMD && vendor_id == NVIDIA)
+    (nvidia_only && vendor_id != NVIDIA) || (amd_only && vendor_id != AMD)
 }
 
 fn graphics_section(key: &str) -> usize {
@@ -930,7 +930,10 @@ fn view(s: &State) -> View {
                                 Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
                                 _ => Control::Choice,
                             };
-                            let pending = opt.staged || (opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_)));
+                            let pending = opt.staged
+                                || (opt.wanted != opt.running
+                                    && (matches!(opt.when(s.live), When::Start(_))
+                                        || opt.def.target == larp_game::settings::Target::FrameGenerator));
                             pending_any |= pending;
                             let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
                             let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
@@ -1122,7 +1125,9 @@ fn view(s: &State) -> View {
                 _ => {
                     let when = opt.when(s.live);
                     let soon = matches!(when, When::Now | When::Reset);
-                    let running = if opt.wanted != opt.running && !soon {
+                    let running = if opt.wanted != opt.running
+                        && (!soon || opt.def.target == larp_game::settings::Target::FrameGenerator)
+                    {
                         larp_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)])
                     } else {
                         super::ours_status(opt.def.target)
@@ -2393,8 +2398,10 @@ mod tests {
         assert!(hidden_for_vendor("reflex", larp_gpu::vendor::AMD));
         assert!(!hidden_for_vendor("reflex", larp_gpu::vendor::NVIDIA));
         assert!(hidden_for_vendor("anti_lag2", larp_gpu::vendor::NVIDIA));
+        assert!(hidden_for_vendor("anti_lag2", larp_gpu::vendor::INTEL));
         assert!(!hidden_for_vendor("anti_lag2", larp_gpu::vendor::AMD));
         assert!(!hidden_for_vendor("reflex", 0));
+        assert!(!hidden_for_vendor("anti_lag2", 0));
     }
 
     #[test]

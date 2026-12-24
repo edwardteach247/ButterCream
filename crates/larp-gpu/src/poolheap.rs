@@ -320,6 +320,7 @@ struct Replaced {
     /// for such slots, and when the next is due (`crate::host::now_ms`).
     slots: usize,
     looks: u64,
+    fast_looks: u64,
     due: u64,
 }
 
@@ -337,6 +338,11 @@ struct Ended {
 /// the last is 45 seconds after the first.
 const LOOKS: u64 = 10;
 const LOOK_AGAIN_MS: u64 = 1000;
+/// Fast retry cadence when VRAM usage is at or above `cardmem::Figures::target`.
+const LOOK_PRESSURE_MS: u64 = 200;
+/// Caps fast-cadence polls (~5 s) before reverting to normal backoff so
+/// `heap_of` retention stays bounded without burning `LOOKS` prematurely.
+const MAX_FAST_LOOKS: u64 = 25;
 
 #[derive(Default)]
 struct State {
@@ -408,6 +414,7 @@ impl State {
                 live_tokens: l.live_tokens,
                 slots: 0,
                 looks: 0,
+                fast_looks: 0,
                 due: 0,
             });
         }
@@ -434,11 +441,28 @@ impl State {
         slots: impl Fn(&Replaced) -> Option<usize>,
         left: impl Fn(&Replaced) -> usize,
     ) -> Vec<Ended> {
+        let over_target = crate::cardmem::cached_figures()
+            .is_some_and(|f| f.budget != 0 && f.used >= f.target());
+        self.looked_with_pressure(now, over_target, slots, left)
+    }
+
+    fn looked_with_pressure(
+        &mut self,
+        now: u64,
+        over_target: bool,
+        slots: impl Fn(&Replaced) -> Option<usize>,
+        left: impl Fn(&Replaced) -> usize,
+    ) -> Vec<Ended> {
         for r in &mut self.replaced {
             if let Some(slots) = slots(r) {
                 r.slots += slots;
-                r.looks += 1;
-                r.due = now + LOOK_AGAIN_MS * r.looks;
+                if over_target && r.fast_looks < MAX_FAST_LOOKS {
+                    r.fast_looks += 1;
+                    r.due = now + LOOK_PRESSURE_MS;
+                } else {
+                    r.looks += 1;
+                    r.due = now + LOOK_AGAIN_MS * r.looks;
+                }
             }
         }
         let mut ended = self.ended(&left);
@@ -1306,77 +1330,99 @@ pub(crate) fn twin_with_token(
     if !texture_eligible(desc, host_is_intel()) {
         return None;
     }
-    let mut demote = Vec::new();
     let mut retired: Vec<Layout> = Vec::new();
-    let found = {
-        let mut g = state();
-        let s = g.as_mut()?;
-        let object = s.members.get(&address)?.object;
-        let layout_idx = ensure_layout(s, address, object, range, placement, &mut demote, &mut retired)?;
-        let layout_id = s.layouts[layout_idx].id;
-        let layout_range = s.layouts[layout_idx].range;
-        let twin_count = s.layouts[layout_idx].twin_places.len();
-        let (offset, size, laid_ok) = match s.layouts[layout_idx].twin_places.get(&address) {
-            Some(&(offset, size, ref laid)) => (offset, size, same(laid, desc)),
-            None => (0, 0, false),
-        };
-        let member_ok = s
-            .members
-            .get(&address)
-            .is_some_and(|m| m.layout.is_none_or(|id| id == layout_id));
-        if !laid_ok || !member_ok {
-            None
-        } else {
-            let twin_slot = s.layouts[layout_idx].twin_heap.as_mut()?;
-            if twin_slot.is_pending() && crate::host::host().is_none() {
-                None
-            } else {
-                let pending_bytes = twin_slot.pending_bytes();
-                let (heap, created) = twin_slot.get_or_create(|tdesc| {
-                    let host = crate::host::host()?;
-                    create_twin_heap(
-                        host,
-                        tdesc,
-                        "poolheap::CreateHeap(twin)",
-                        || {
-                            format!(
-                                "the alias pool {:#x}+{:#x}, depth twins",
-                                layout_range.0,
-                                layout_range.1 - layout_range.0
-                            )
-                        },
-                        "alias pool: no heap for depth twins: each twin gets memory of its own",
-                    )
-                })?;
-                if created {
-                    let created_heaps = TWIN_CREATED_COUNT.fetch_add(1, Relaxed) + 1;
-                    let total_created = TWIN_CREATED_BYTES.fetch_add(pending_bytes, Relaxed) + pending_bytes;
-                    if LAST_LAYOUT_ID.load(Relaxed) == layout_id {
-                        LAST[4].store(pending_bytes, Relaxed);
-                    }
-                    tracing::info!(
-                        range = ?layout_range,
-                        members = twin_count,
-                        heap_mb = pending_bytes >> 20,
-                        created_heaps,
-                        total_created_mb = total_created >> 20,
-                        "alias pool: materialized lazy depth-twin heap on first twin request"
-                    );
-                }
-                let heap = heap.clone();
-                let token = PlacementToken::of(&s.layouts[layout_idx].live_tokens);
-                if let Some(member) = s.members.get_mut(&address) {
-                    member.layout = Some(layout_id);
-                    Some((heap, offset, size, token))
-                } else {
-                    drop(token);
-                    None
+    let mut found = None;
+    for _ in 0..4 {
+        let step = {
+            let mut g = state();
+            let Some(s) = g.as_mut() else {
+                break;
+            };
+            let Some(object) = s.members.get(&address).map(|m| m.object) else {
+                break;
+            };
+            match ensure_layout(s, address, object, range, placement, &mut retired) {
+                Ensure::Demote(heaps) => EnsureStep::Demote(heaps),
+                Ensure::Miss => EnsureStep::Done(None),
+                Ensure::Ready(layout_idx) => {
+                    let layout_id = s.layouts[layout_idx].id;
+                    let layout_range = s.layouts[layout_idx].range;
+                    let twin_count = s.layouts[layout_idx].twin_places.len();
+                    let (offset, size, laid_ok) = match s.layouts[layout_idx].twin_places.get(&address) {
+                        Some(&(offset, size, ref laid)) => (offset, size, same(laid, desc)),
+                        None => (0, 0, false),
+                    };
+                    let member_ok = s
+                        .members
+                        .get(&address)
+                        .is_some_and(|m| m.layout.is_none_or(|id| id == layout_id));
+                    let picked = if !laid_ok || !member_ok {
+                        None
+                    } else if let Some(twin_slot) = s.layouts[layout_idx].twin_heap.as_mut() {
+                        if twin_slot.is_pending() && crate::host::host().is_none() {
+                            None
+                        } else {
+                            let pending_bytes = twin_slot.pending_bytes();
+                            let got = twin_slot
+                                .get_or_create(|tdesc| {
+                                    let host = crate::host::host()?;
+                                    create_twin_heap(
+                                        host,
+                                        tdesc,
+                                        "poolheap::CreateHeap(twin)",
+                                        || {
+                                            format!(
+                                                "the alias pool {:#x}+{:#x}, depth twins",
+                                                layout_range.0,
+                                                layout_range.1 - layout_range.0
+                                            )
+                                        },
+                                        "alias pool: no heap for depth twins: each twin gets memory of its own",
+                                    )
+                                })
+                                .map(|(heap, created)| (heap.clone(), created));
+                            got.and_then(|(heap, created)| {
+                                if created {
+                                    let created_heaps = TWIN_CREATED_COUNT.fetch_add(1, Relaxed) + 1;
+                                    let total_created = TWIN_CREATED_BYTES.fetch_add(pending_bytes, Relaxed) + pending_bytes;
+                                    if LAST_LAYOUT_ID.load(Relaxed) == layout_id {
+                                        LAST[4].store(pending_bytes, Relaxed);
+                                    }
+                                    tracing::info!(
+                                        range = ?layout_range,
+                                        members = twin_count,
+                                        heap_mb = pending_bytes >> 20,
+                                        created_heaps,
+                                        total_created_mb = total_created >> 20,
+                                        "alias pool: materialized lazy depth-twin heap on first twin request"
+                                    );
+                                }
+                                let token = PlacementToken::of(&s.layouts[layout_idx].live_tokens);
+                                if let Some(member) = s.members.get_mut(&address) {
+                                    member.layout = Some(layout_id);
+                                    Some((heap, offset, size, token))
+                                } else {
+                                    drop(token);
+                                    None
+                                }
+                            })
+                        }
+                    } else {
+                        None
+                    };
+                    EnsureStep::Done(picked)
                 }
             }
+        };
+        match step {
+            EnsureStep::Demote(heaps) => demote_heaps(&heaps),
+            EnsureStep::Done(picked) => {
+                found = picked;
+                break;
+            }
         }
-    };
+    }
     drop(retired);
-    demote_heaps(&demote);
     match found {
         Some((heap, offset, size, token)) => {
             record_last_placed(&heap, offset, size);
@@ -1722,55 +1768,72 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
+enum Ensure {
+    Ready(usize),
+    Demote(Vec<ID3D12Heap>),
+    Miss,
+}
+
+enum EnsureStep<T> {
+    Demote(Vec<ID3D12Heap>),
+    Done(Option<T>),
+}
+
 fn ensure_layout(
     s: &mut State,
     address: usize,
     object: usize,
     range: (usize, usize),
     placement: u64,
-    demote: &mut Vec<ID3D12Heap>,
     retired: &mut Vec<Layout>,
-) -> Option<usize> {
-    let member = s.members.get(&address)?;
+) -> Ensure {
+    let Some(member) = s.members.get(&address) else {
+        return Ensure::Miss;
+    };
     if member.object != object
         || !member.fits(placement, range.1)
         || crate::regions::pool_at(address) != Some((placement, range))
     {
-        return None;
+        return Ensure::Miss;
     }
     if let Some(idx) = s.layouts.iter().position(|l| l.range == range && l.placement == placement) {
-        return Some(idx);
+        return Ensure::Ready(idx);
     }
     let (now, live) = crate::regions::pool_snapshot();
     if now != placement || !live.contains(&range) {
-        return None;
+        return Ensure::Miss;
     }
-    demote.extend(s.replace(placement, &live));
+    let demote = s.replace(placement, &live);
     s.publish();
+    if !demote.is_empty() {
+        // Release `STATE` and demote superseded heaps to `Priority::Minimum`
+        // BEFORE `lay_out` calls `CreateHeap` for the replacement placement.
+        return Ensure::Demote(demote);
+    }
     if s.refused.contains(&(range.0, range.1, placement)) {
-        return None;
+        return Ensure::Miss;
     }
     let result = lay_out(&s.members, range, placement);
     if crate::regions::pool_at(address) != Some((placement, range)) {
         if let Ok(layout) = result {
             retired.push(layout);
         }
-        return None;
+        return Ensure::Miss;
     }
     match result {
         Ok(layout) => {
             let idx = s.layouts.len();
             s.publish_layout(layout);
-            Some(idx)
+            Ensure::Ready(idx)
         }
         Err(Why::Busy) => {
             COUNT[BUSY].fetch_add(1, Relaxed);
-            None
+            Ensure::Miss
         }
         Err(Why::NoHeap) => {
             COUNT[NO_HEAP].fetch_add(1, Relaxed);
             s.refused.push((range.0, range.1, placement));
-            None
+            Ensure::Miss
         }
     }
 }
@@ -1784,42 +1847,63 @@ fn place_with_token(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D1
     {
         return None;
     }
-    let mut demote = Vec::new();
     let mut retired: Vec<Layout> = Vec::new();
-    let found = {
-        let mut g = state();
-        let s = g.as_mut()?;
-        let object = s.members.get(&address)?.object;
-        let layout_idx = ensure_layout(s, address, object, range, placement, &mut demote, &mut retired)?;
-        let layout = &s.layouts[layout_idx];
-        let layout_id = layout.id;
-        match layout.places.get(&address) {
-            None => {
-                COUNT[LATE].fetch_add(1, Relaxed);
-                None
-            }
-            Some(place) if !same(&place.desc, desc) => {
-                COUNT[UNLIKE].fetch_add(1, Relaxed);
-                None
-            }
-            Some(place) => {
-                let heap = layout.heaps[place.heap].clone();
-                let offset = place.offset;
-                let size = place.size;
-                let token = PlacementToken::of(&layout.live_tokens);
-                let member = s.members.get_mut(&address)?;
-                if member.layout.is_some_and(|id| id != layout_id) {
-                    drop(token);
-                    None
-                } else {
-                    member.layout = Some(layout_id);
-                    Some((heap, offset, size, token))
+    let mut found = None;
+    for _ in 0..4 {
+        let step = {
+            let mut g = state();
+            let Some(s) = g.as_mut() else {
+                break;
+            };
+            let Some(object) = s.members.get(&address).map(|m| m.object) else {
+                break;
+            };
+            match ensure_layout(s, address, object, range, placement, &mut retired) {
+                Ensure::Demote(heaps) => EnsureStep::Demote(heaps),
+                Ensure::Miss => EnsureStep::Done(None),
+                Ensure::Ready(layout_idx) => {
+                    let layout = &s.layouts[layout_idx];
+                    let layout_id = layout.id;
+                    let picked = match layout.places.get(&address) {
+                        None => {
+                            COUNT[LATE].fetch_add(1, Relaxed);
+                            None
+                        }
+                        Some(place) if !same(&place.desc, desc) => {
+                            COUNT[UNLIKE].fetch_add(1, Relaxed);
+                            None
+                        }
+                        Some(place) => {
+                            let heap = layout.heaps[place.heap].clone();
+                            let offset = place.offset;
+                            let size = place.size;
+                            let token = PlacementToken::of(&layout.live_tokens);
+                            let member = s.members.get_mut(&address);
+                            match member {
+                                Some(member) if member.layout.is_none_or(|id| id == layout_id) => {
+                                    member.layout = Some(layout_id);
+                                    Some((heap, offset, size, token))
+                                }
+                                _ => {
+                                    drop(token);
+                                    None
+                                }
+                            }
+                        }
+                    };
+                    EnsureStep::Done(picked)
                 }
             }
+        };
+        match step {
+            EnsureStep::Demote(heaps) => demote_heaps(&heaps),
+            EnsureStep::Done(picked) => {
+                found = picked;
+                break;
+            }
         }
-    };
+    }
     drop(retired);
-    demote_heaps(&demote);
     match found {
         Some((heap, offset, size, token)) => {
             record_last_placed(&heap, offset, size);
@@ -2031,8 +2115,13 @@ fn packed_apart_fits(extra: u64, figures: Option<crate::cardmem::Figures>) -> bo
 }
 
 /// Checks `R11G11B10_FLOAT` isolation headroom. When `pack_best` (`LARP_ALIAS_PACK_BEST`)
-/// is active on `<10 GiB` cards (`47-clancy f669d65`), reserves `apart_slack(f)` (`3 GiB`)
-/// for the world before allowing unshared members to expand the alias pool.
+/// is active, reserves `512 MiB` safety headroom on cards with `>= 9.5 GiB` budget
+/// (avoiding the `1.5..3.0 GiB` slack cliff that silently drops `R11G11B10_FLOAT`
+/// isolation on `12 GB` GPUs during `When::Reset`, causing neon/rainbow GI & specular
+/// tints) while keeping `apart_slack(f)` (`3 GiB`) on genuinely tight `< 9.5 GiB` cards.
+const PACKED_APART_SAFETY_SLACK: u64 = 512 << 20;
+const PACKED_APART_LOW_UNDER: u64 = 9_728 << 20; // 9.5 GiB
+
 fn packed_apart_fits_for(
     extra: u64,
     figures: Option<crate::cardmem::Figures>,
@@ -2041,10 +2130,12 @@ fn packed_apart_fits_for(
     figures
         .map(|f| {
             let cap = if f.system != 0 { f.system } else { f.budget };
-            let slack = if pack_best {
-                crate::cardmem::apart_slack(f)
-            } else {
+            let slack = if !pack_best {
                 0
+            } else if cap >= PACKED_APART_LOW_UNDER {
+                PACKED_APART_SAFETY_SLACK
+            } else {
+                crate::cardmem::apart_slack(f)
             };
             cap.saturating_sub(f.used).saturating_sub(slack)
         })
@@ -4617,6 +4708,45 @@ mod tests {
     }
 
     #[test]
+    fn packed_apart_fits_for_isolates_12gb_reset_without_starving_8gb() {
+        use super::packed_apart_fits_for;
+        use crate::cardmem::Figures;
+
+        const MIB: u64 = 1 << 20;
+        // 12 GB RTX 3080 Ti during When::Reset: budget dipped to 10,182 MiB (< 10 GiB),
+        // used 8,584 MiB, 191 MiB extra -> 1,598 MiB real headroom keeps full isolation ON.
+        assert!(packed_apart_fits_for(
+            191 * MIB,
+            Some(Figures {
+                budget: 10_182 * MIB,
+                system: 10_182 * MIB,
+                used: 8_584 * MIB,
+            }),
+            true,
+        ));
+        // 12 GB card with only 400 MiB left above 512 MiB safety margin still keeps headroom.
+        assert!(!packed_apart_fits_for(
+            289 * MIB,
+            Some(Figures {
+                budget: 10_400 * MIB,
+                system: 10_400 * MIB,
+                used: 9_700 * MIB,
+            }),
+            true,
+        ));
+        // Genuine 8 GB card keeps the conservative slack and falls back to half-size only.
+        assert!(!packed_apart_fits_for(
+            191 * MIB,
+            Some(Figures {
+                budget: 7_200 * MIB,
+                system: 7_200 * MIB,
+                used: 5_500 * MIB,
+            }),
+            true,
+        ));
+    }
+
+    #[test]
     fn half_packed_targets_overlap_nothing_and_the_rest_stays() {
         use super::{apart_intervals, is_half_packed_target};
         use windows::Win32::Graphics::Direct3D12::{
@@ -4803,5 +4933,44 @@ mod tests {
         );
         assert!(ended.get());
         assert_eq!(out.unwrap(), vec![26]);
+    }
+
+    #[test]
+    fn replaced_retry_backoff_accelerates_under_vram_pressure_without_exhausting_looks() {
+        use super::{LOOK_AGAIN_MS, LOOK_PRESSURE_MS, LOOKS, MAX_FAST_LOOKS, Layout, State};
+        const TEST_POOL: (usize, usize) = (0x1000, 0x2000);
+        let mk = |placement| Layout {
+            id: placement,
+            range: TEST_POOL,
+            placement,
+            heaps: Vec::new(),
+            places: HashMap::new(),
+            twin_heap: None,
+            twin_places: HashMap::new(),
+            live_tokens: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        };
+        let mut s = State { layouts: vec![mk(1)], ..Default::default() };
+        s.replace(2, &[TEST_POOL]);
+        // Under VRAM pressure, retry at `LOOK_PRESSURE_MS` up to `MAX_FAST_LOOKS` without burning `LOOKS`.
+        assert!(s.looked_with_pressure(1000, true, |_| Some(0), |_| 1).is_empty());
+        assert_eq!(s.replaced[0].due, 1000 + LOOK_PRESSURE_MS);
+        assert_eq!(s.replaced[0].fast_looks, 1);
+        assert_eq!(s.replaced[0].looks, 0);
+        // Once fast polls hit the cap, normal backoff resumes until `LOOKS`.
+        for i in 1..MAX_FAST_LOOKS {
+            let now = 1000 + i * LOOK_PRESSURE_MS;
+            assert!(s.looked_with_pressure(now, true, |_| Some(0), |_| 1).is_empty());
+        }
+        assert_eq!(s.replaced[0].fast_looks, MAX_FAST_LOOKS);
+        assert_eq!(s.replaced[0].looks, 0);
+        assert!(s.looked_with_pressure(9000, true, |_| Some(0), |_| 1).is_empty());
+        assert_eq!(s.replaced[0].looks, 1);
+        assert_eq!(s.replaced[0].due, 9000 + LOOK_AGAIN_MS);
+        for _ in 2..LOOKS {
+            assert!(s.looked_with_pressure(9000, false, |_| Some(0), |_| 1).is_empty());
+        }
+        let ended = s.looked_with_pressure(9000, false, |_| Some(0), |_| 1);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].layout.looks, LOOKS);
     }
 }

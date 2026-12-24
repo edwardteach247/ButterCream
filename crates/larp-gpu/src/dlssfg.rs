@@ -381,6 +381,17 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
+/// Returns `true` when switching to `which` (or away from the active backend)
+/// requires restarting the game because the Streamline (Skodar) or Intel XeSS-FG
+/// proxy swap chain is frozen at host startup.
+pub fn generator_restart_required(which: Option<u32>) -> bool {
+    let requested = which.filter(|n| (1..=6).contains(n)).unwrap_or(0);
+    if SKODAR_AT_START.get().is_some_and(|&active| active != (requested == 5)) {
+        return true;
+    }
+    crate::host::host_if_initialized().is_some() && (crate::xefg::presents() != (requested == 6))
+}
+
 /// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Skodar, 6 XeSS;
 /// `None`: the default, DLSS where it can generate, else FSR), from any thread
 /// at any time; taken at the title's next present. Skodar and XeSS only
@@ -389,6 +400,10 @@ pub fn ask_generator(which: Option<u32>) {
     let requested = which.filter(|n| (1..=6).contains(n)).unwrap_or(0);
     if SKODAR_AT_START.get().is_some_and(|&active| active != (requested == 5)) {
         tracing::info!("frame generation: switching to or from Skodar takes effect at the next start");
+        return;
+    }
+    if crate::host::host_if_initialized().is_some() && (crate::xefg::presents() != (requested == 6)) {
+        tracing::info!("frame generation: switching to or from XeSS takes effect at the next start");
         return;
     }
     ASKED_GENERATOR.store(requested, Relaxed);

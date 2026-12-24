@@ -3829,7 +3829,20 @@ fn host_texture(
                 }
             }
         }
+        // Keep mutable RT/DS/UAV title targets (`d.flags & 0x7 != 0`) off D3D12MA
+        // `place_texture2`: reused non-zeroed sub-allocations are marked `aliased_pool = false`
+        // and lack birth discard/clear, leaving stale HDR/GI/reflection data after `When::Reset`.
+        // Pure sampled/streaming textures (`(d.flags & 0x7) == 0`) remain placed in D3D12MA;
+        // mutable targets fall through to `placedrt` (which explicitly clears to 0) or OS-zeroed
+        // `CreateCommittedResource3`.
+        let plain_mutable = (plain.Flags
+            & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+            != D3D12_RESOURCE_FLAG_NONE;
         if in_pool.is_none()
+            && (d.flags & 0x7) == 0
+            && !plain_mutable
             && let Some(t) = crate::texheap::place_texture2(
                 host,
                 device,

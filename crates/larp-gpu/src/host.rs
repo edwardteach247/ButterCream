@@ -6338,6 +6338,17 @@ pub(crate) fn zero_pieces(len: u64, tail: u64) -> impl Iterator<Item = (u64, u64
     })
 }
 
+/// Splits a buffer clear of `len` bytes from offset `0` into `(dest_offset, bytes)`
+/// pieces of at most `chunk` bytes each (e.g. `ownedslab::LARGEST = 1 MiB` for
+/// clearing up to 32 MiB recycled `heaps::buffer_enhanced` buffers).
+pub(crate) fn zero_chunks(len: u64, chunk: u64) -> impl Iterator<Item = (u64, u64)> {
+    let step = chunk.max(1);
+    (0..len.div_ceil(step)).map(move |i| {
+        let done = i * step;
+        (done, (len - done).min(step))
+    })
+}
+
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time. Returns the card's busy share by this count, in percent.
 /// A profile capture running takes the second's figures, with the
@@ -22859,8 +22870,8 @@ impl Host {
         // GPU completion via `COPY_RETIREMENTS` (async) or `retire` (sync).
         unsafe {
             for (dst, len) in &zeros {
-                if *len > 0 {
-                    list.CopyBufferRegion(dst, 0, source, 0, *len);
+                for (at, chunk) in zero_chunks(*len, crate::ownedslab::LARGEST) {
+                    list.CopyBufferRegion(dst, at, source, 0, chunk);
                 }
             }
             if copy_enhanced_barrier_enabled(self.is_amd())
@@ -44370,6 +44381,9 @@ impl Host {
         }
         if placement.is_none()
             && Self::placed_shadows_enabled()
+            && size > 0
+            && crate::ownedslab::zero_flush_wired()
+            && crate::ownedslab::zero_source().is_some()
             && let Some(buffer) = crate::heaps::buffer_enhanced(
                 &self.device,
                 crate::heaps::Kind::CardPinned,
@@ -44378,6 +44392,10 @@ impl Host {
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             )
         {
+            // Recycled `heaps::Kind::CardPinned` slices are unzeroed (`heaps.rs:2063`);
+            // queue a GPU zero-fill ahead of any overlapping work so callers never
+            // observe stale bytes from a prior buffer lifetime (P0-B).
+            crate::ownedslab::queue_zero_external(&buffer, size);
             crate::made::at("card buffer (placed)", size);
             MADE[4].fetch_add(1, Ordering::Relaxed);
             MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -47183,6 +47201,17 @@ mod blackwell_and_waterfall_tests {
         assert_eq!(
             zero_pieces(100, 2 * ZEROS_LEN + 7).collect::<Vec<_>>(),
             [(100, ZEROS_LEN), (100 + ZEROS_LEN, ZEROS_LEN), (100 + 2 * ZEROS_LEN, 7)]
+        );
+    }
+
+    #[test]
+    fn zero_chunks_splits_large_buffers_into_source_sized_copies() {
+        let src = crate::ownedslab::LARGEST;
+        assert_eq!(zero_chunks(0, src).collect::<Vec<_>>(), Vec::<(u64, u64)>::new());
+        assert_eq!(zero_chunks(src, src).collect::<Vec<_>>(), [(0, src)]);
+        assert_eq!(
+            zero_chunks(2 * src + 65536, src).collect::<Vec<_>>(),
+            [(0, src), (src, src), (2 * src, 65536)]
         );
     }
 
