@@ -91,8 +91,13 @@ struct Memory {
     idle_candidates: BinaryHeap<std::cmp::Reverse<(u64, usize)>>,
     /// Frame in which `idle_candidates` was built.
     idle_candidates_frame: u64,
+    /// Staged ReBAR directory fills `(page, offset)` awaiting descriptor sync
+    /// across all live view heaps before 2-pass single-`SeqCst` publication (`103-pinacolada fc9fc42`).
+    pending_pages: Vec<(u32, u32)>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
     handed: u64,
+    /// `handed` when every live registered heap was last synced (`#4942`).
+    synced_handed: u64,
     /// Per host view heap (by address): the first slot of its run, the
     /// hand-out whose view each slot shows (0: the null view), and
     /// `handed` when the run was last brought up to date.
@@ -204,6 +209,9 @@ const IDLE_FRAMES: u64 = 8;
 /// number (diagnostics).
 static GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static NO_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIR_PUBLISHED_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIR_PUBLISH_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIR_SYNCED_HEAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Copies let go because only this table still held them
 /// ([`Memory::orphans`]), since the start, and their bytes.
@@ -364,7 +372,9 @@ impl Memory {
             free: Vec::new(),
             idle_candidates: BinaryHeap::with_capacity(COPIES as usize),
             idle_candidates_frame: u64::MAX,
+            pending_pages: Vec::new(),
             handed: 0,
+            synced_handed: 0,
             heaps: HashMap::new(),
             frame: u64::MAX,
             fault_pages: Vec::with_capacity(MEMORY_FAULTS as usize - 1),
@@ -505,26 +515,46 @@ impl Memory {
         self.copy_numbers[page as usize]
     }
 
-    /// Fills directory entry `page`: the offset first, then the number, so
-    /// that a shader that sees the number sees the offset too (the fence
-    /// keeps the order for a directory in the card's memory, whose mapping
-    /// combines writes).
+    /// Records directory entry `page`: on the ReBAR directory path, stages
+    /// `(page, offset)` in `pending_pages` so GPU copy numbers are published
+    /// only after every live view heap holds its updated raw UAV slot (`#4942`).
     fn fill(&mut self, page: u64, n: CopyNumber, offset: u32) {
         let page = page as usize;
-        let at = page * 2;
         self.copy_numbers[page] = n;
-        let Some((_, mapping, _)) = &self.directory else {
+        if self.directory.is_none() {
             self.staged_offsets[page] = offset;
             self.occupied.insert(page as u32);
             self.directory_changed(page as u32);
             return;
+        }
+        self.pending_pages.push((page as u32, offset));
+    }
+
+    /// Publishes staged ReBAR directory entries in two passes around a single
+    /// `SeqCst` fence: all offsets first, then one fence ordering descriptor
+    /// writes + offsets before publishing copy numbers on WC mappings.
+    fn publish_pages(&mut self) {
+        let Some((_, mapping, _)) = &self.directory else {
+            self.pending_pages.clear();
+            return;
         };
-        // SAFETY: inside the directory's mapping.
-        unsafe {
-            let entry = mapping.add(at);
-            entry.add(1).write_volatile(offset);
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.write_volatile(u32::from(n));
+        let mapping = *mapping;
+        let published = publish_directory_entries(
+            &self.copy_numbers,
+            &mut self.pending_pages,
+            |at, offset| {
+                // SAFETY: inside the directory's mapping.
+                unsafe { mapping.add(at + 1).write_volatile(offset) };
+            },
+            || std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst),
+            |at, copy_num| {
+                // SAFETY: inside the directory's mapping.
+                unsafe { mapping.add(at).write_volatile(u32::from(copy_num)) };
+            },
+        );
+        if published > 0 {
+            DIR_PUBLISHED_PAGES.fetch_add(published, std::sync::atomic::Ordering::Relaxed);
+            DIR_PUBLISH_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -609,9 +639,7 @@ impl Memory {
             }
         }
         self.by_shadow.remove(&c.key());
-        self.free
-            .push(CopyNumber::try_from(n).expect("copy index is bounded by COPIES"));
-        GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        finalize_take_back(&mut self.handed, &mut self.free, n);
         Some(c)
     }
 
@@ -633,10 +661,8 @@ impl Memory {
             .collect();
         let gone: Vec<Arc<Shadow>> = numbers.into_iter().filter_map(|n| self.take_back(n)).map(|c| c.shadow).collect();
         if !gone.is_empty() {
-            // No number was handed out, but the view heaps' slots of these
-            // show the null view from their next look on (`ready`): a slot
-            // keeps the buffer it views.
-            self.handed += 1;
+            // `take_back` already bumped `self.handed` so live view heaps
+            // replace evicted slots with the null view before next use.
             ORPHANS[0].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
             ORPHANS[1].fetch_add(gone.iter().map(|s| s.span().1).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
         }
@@ -864,13 +890,17 @@ pub(crate) fn report(frames: f64) {
     }
     let (copies, recent, cap, given_back, no_number) = numbered();
     let w: [u64; 5] = std::array::from_fn(|i| WHOLE[i].swap(0, Relaxed));
+    let dir_pages = DIR_PUBLISHED_PAGES.swap(0, Relaxed);
+    let dir_batches = DIR_PUBLISH_BATCHES.swap(0, Relaxed);
+    let dir_heaps = DIR_SYNCED_HEAPS.swap(0, Relaxed);
     let per = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / frames / (1 << 20) as f64;
     tracing::debug!(
         "  title memory by address: numbered copies {copies} of {cap}, {recent} of them named in the last \
          {IDLE_FRAMES} frames; per frame {:.1} numbers given back, {:.1} pages left without a copy for want of a \
          number, {:.1} lists looked over the numbered copies and brought {:.0} copies up to date ({:.1} MB), left \
-         out {:.0} named by none in the last {IDLE_FRAMES} frames ({:.1} MB)",
+         out {:.0} named by none in the last {IDLE_FRAMES} frames ({:.1} MB); \
+         dir_published_pages={dir_pages}, dir_publish_batches={dir_batches}, dir_synced_heaps={dir_heaps}",
         per(given_back),
         per(no_number),
         per(w[W_LISTS]),
@@ -930,7 +960,8 @@ pub(crate) fn ready(
         }
     }
     let key = Arc::as_ptr(&heap.directory_life) as usize;
-    if !m.heaps.contains_key(&key) {
+    let new_heap = !m.heaps.contains_key(&key);
+    if new_heap {
         let (base, staged) = if m.directory.is_none() {
             let directory = StagedDirectory::new(host()?, heap)?;
             directory.reseed(&m.occupied, &m.copy_numbers, &m.staged_offsets);
@@ -960,52 +991,71 @@ pub(crate) fn ready(
             },
         );
     }
-    let (handed, copies) = (m.handed, &m.copies);
-    let run = m.heaps.get_mut(&key)?;
-    if let Some(stage) = &mut run.staged {
-        stage.reap_idle_views(heap, frame);
-    }
-    if run.handed != handed {
-        if let Some(stage) = run.staged.as_mut()
-            && Arc::strong_count(&stage.directory) != 1
-            && run.shown.iter().copied().enumerate().any(|(n, old)| {
-                old != 0 && copies.get(n).and_then(Option::as_ref).is_none_or(|copy| copy.id != old)
-            })
-        {
-            stage.replace(heap, &m.occupied, &m.copy_numbers, &m.staged_offsets)?;
-            run.base = stage.directory.base;
-            run.shown.clear();
-        }
-        // Slots of numbers handed out (or given back) since: the copy that
-        // has the number now, or the null view.
-        run.shown.resize(copies.len(), 0);
-        for (n, c) in copies.iter().enumerate() {
-            let id = c.as_ref().map_or(0, |c| c.id);
-            if run.shown[n] == id {
-                continue;
-            }
-            match c {
-                Some(c) => {
-                    let (_, len) = c.span();
-                    let at = c.section.map_or(c.shadow.base(), |s| s.0);
-                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+    if m.directory.is_some() {
+        // ReBAR path: update raw UAV slots on every live view heap BEFORE publishing
+        // staged directory copy numbers via 2-pass single-`SeqCst` `publish_pages()`.
+        if needs_heap_sync(new_heap, !m.pending_pages.is_empty(), m.synced_handed, m.handed) {
+            let (handed, copies, heaps) = (m.handed, &m.copies, &mut m.heaps);
+            let mut synced_current = false;
+            let mut synced_heaps = 0u64;
+            crate::descriptor::host::for_each_view_heap(|target| {
+                let tkey = Arc::as_ptr(&target.directory_life) as usize;
+                if let Some(run) = heaps.get_mut(&tkey)
+                    && run.handed != handed
+                {
+                    sync_heap_run(run, target, copies, handed);
+                    synced_heaps += 1;
+                    if tkey == key {
+                        synced_current = true;
+                    }
                 }
-                None => heap.null_raw_uav_at(run.base + 1 + n as u32),
+            });
+            if !synced_current
+                && let Some(run) = heaps.get_mut(&key)
+                && run.handed != handed
+            {
+                sync_heap_run(run, heap, copies, handed);
+                synced_heaps += 1;
             }
-            run.shown[n] = id;
+            if synced_heaps > 0 {
+                DIR_SYNCED_HEAPS.fetch_add(synced_heaps, std::sync::atomic::Ordering::Relaxed);
+            }
+            m.synced_handed = handed;
+            m.publish_pages();
         }
-        if let Some(stage) = run.staged.as_mut() {
-            stage.directory.hold_copies(
-                copies.iter().enumerate().filter_map(|(n, copy)| copy.as_ref().map(|copy| (n as u32, copy.shadow.clone()))),
-            );
+    } else {
+        // Staged non-ReBAR directory path (`StagedDirectory`): keep per-heap versioned uploads.
+        let (handed, copies) = (m.handed, &m.copies);
+        let run = m.heaps.get_mut(&key)?;
+        if let Some(stage) = &mut run.staged {
+            stage.reap_idle_views(heap, frame);
+        }
+        if run.handed != handed {
+            if let Some(stage) = run.staged.as_mut()
+                && Arc::strong_count(&stage.directory) != 1
+                && run.shown.iter().copied().enumerate().any(|(n, old)| {
+                    old != 0 && copies.get(n).and_then(Option::as_ref).is_none_or(|copy| copy.id != old)
+                })
+            {
+                stage.replace(heap, &m.occupied, &m.copy_numbers, &m.staged_offsets)?;
+                run.base = stage.directory.base;
+                run.shown.clear();
+            }
+            sync_heap_run(run, heap, copies, handed);
+            if let Some(stage) = run.staged.as_mut() {
+                stage.directory.hold_copies(
+                    copies.iter().enumerate().filter_map(|(n, copy)| copy.as_ref().map(|copy| (n as u32, copy.shadow.clone()))),
+                );
+                stage.directory.changed(&mut stage.dirty, &m.copy_numbers, &m.staged_offsets);
+            }
+        } else if let Some(stage) = run.staged.as_mut()
+            && !stage.dirty.is_empty()
+        {
             stage.directory.changed(&mut stage.dirty, &m.copy_numbers, &m.staged_offsets);
         }
-        run.handed = handed;
-    } else if let Some(stage) = run.staged.as_mut()
-        && !stage.dirty.is_empty()
-    {
-        stage.directory.changed(&mut stage.dirty, &m.copy_numbers, &m.staged_offsets);
+        m.synced_handed = handed;
     }
+    let run = m.heaps.get(&key)?;
     let base = run.base;
     let directory = if let Some(stage) = &run.staged {
         list.use_staged_directory(&stage.directory);
@@ -1259,6 +1309,169 @@ mod tests {
         assert_eq!(s3.first_mapped, Some(0x1234_0000));
         assert_eq!(s3.first_new_failed, Some((0x9dbe00000, "not the title's memory")));
     }
+
+    #[test]
+    fn take_back_bumps_handed_monotonically_and_triggers_heap_sync() {
+        let mut handed = 10u64;
+        let synced_handed = handed;
+        let mut free = Vec::new();
+        assert!(!needs_heap_sync(false, false, synced_handed, handed));
+
+        finalize_take_back(&mut handed, &mut free, 7);
+        assert_eq!(handed, 11);
+        assert_eq!(free, [7]);
+        assert!(needs_heap_sync(false, false, synced_handed, handed));
+
+        finalize_take_back(&mut handed, &mut free, 3);
+        assert_eq!(handed, 12);
+        assert_eq!(free, [7, 3]);
+        assert!(needs_heap_sync(false, false, 11, handed));
+        assert!(!needs_heap_sync(false, false, 12, handed));
+        assert!(needs_heap_sync(true, false, 12, handed));
+        assert!(needs_heap_sync(false, true, 12, handed));
+    }
+
+    #[test]
+    fn publish_pages_writes_all_offsets_before_single_fence_then_numbers() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Op {
+            Offset(usize, u32),
+            Fence,
+            Number(usize, CopyNumber),
+        }
+
+        let mut copy_numbers = vec![0u16; 16];
+        copy_numbers[5] = 2;
+        copy_numbers[6] = 2;
+        copy_numbers[7] = 0; // emptied before publish -> skipped
+        copy_numbers[9] = 4; // filled, emptied, refilled before publish -> latest offset wins before fence
+
+        let mut pending = vec![(5, 0x10000), (6, 0x20000), (7, 0x30000), (9, 0x40000), (9, 0x50000)];
+        let ops = std::cell::RefCell::new(Vec::new());
+        let published = publish_directory_entries(
+            &copy_numbers,
+            &mut pending,
+            |at, off| ops.borrow_mut().push(Op::Offset(at, off)),
+            || ops.borrow_mut().push(Op::Fence),
+            |at, n| ops.borrow_mut().push(Op::Number(at, n)),
+        );
+        assert_eq!(published, 4);
+        assert!(pending.is_empty());
+        assert_eq!(
+            *ops.borrow(),
+            [
+                Op::Offset(10, 0x10000),
+                Op::Offset(12, 0x20000),
+                Op::Offset(18, 0x40000),
+                Op::Offset(18, 0x50000),
+                Op::Fence,
+                Op::Number(10, 2),
+                Op::Number(12, 2),
+                Op::Number(18, 4),
+                Op::Number(18, 4),
+            ]
+        );
+
+        // Empty batch emits neither writes nor a fence.
+        ops.borrow_mut().clear();
+        assert_eq!(
+            publish_directory_entries(
+                &copy_numbers,
+                &mut pending,
+                |at, off| ops.borrow_mut().push(Op::Offset(at, off)),
+                || ops.borrow_mut().push(Op::Fence),
+                |at, n| ops.borrow_mut().push(Op::Number(at, n)),
+            ),
+            0
+        );
+        assert!(ops.borrow().is_empty());
+
+        // Emptied-only batch drains pending without emitting a fence.
+        pending.push((7, 0x30000));
+        assert_eq!(
+            publish_directory_entries(
+                &copy_numbers,
+                &mut pending,
+                |at, off| ops.borrow_mut().push(Op::Offset(at, off)),
+                || ops.borrow_mut().push(Op::Fence),
+                |at, n| ops.borrow_mut().push(Op::Number(at, n)),
+            ),
+            0
+        );
+        assert!(pending.is_empty());
+        assert!(ops.borrow().is_empty());
+    }
+}
+
+fn finalize_take_back(handed: &mut u64, free: &mut Vec<CopyNumber>, n: usize) {
+    // Bump `handed` on eviction so every live heap nulls the freed UAV slot on sync.
+    *handed += 1;
+    free.push(CopyNumber::try_from(n).expect("copy index is bounded by COPIES"));
+    GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+fn needs_heap_sync(new_heap: bool, has_pending: bool, synced_handed: u64, handed: u64) -> bool {
+    new_heap || has_pending || synced_handed != handed
+}
+
+fn sync_heap_run(run: &mut HeapRun, heap: &HostHeap, copies: &[Option<Numbered>], handed: u64) {
+    // Slots of numbers handed out (or given back) since: the copy that
+    // has the number now, or the null view.
+    run.shown.resize(copies.len(), 0);
+    for (n, c) in copies.iter().enumerate() {
+        let id = c.as_ref().map_or(0, |c| c.id);
+        if run.shown[n] == id {
+            continue;
+        }
+        match c {
+            Some(c) => {
+                let (_, len) = c.span();
+                let at = c.section.map_or(c.shadow.base(), |s| s.0);
+                heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+            }
+            None => heap.null_raw_uav_at(run.base + 1 + n as u32),
+        }
+        run.shown[n] = id;
+    }
+    run.handed = handed;
+}
+
+/// 2-pass single-fence publisher for staged ReBAR directory entries:
+/// Pass 1 writes all live offsets, executes one fence (ordering prior descriptor
+/// writes and all offsets on write-combined mappings), then Pass 2 publishes copy numbers.
+fn publish_directory_entries(
+    copy_numbers: &[CopyNumber],
+    pending: &mut Vec<(u32, u32)>,
+    mut write_offset: impl FnMut(usize, u32),
+    mut fence: impl FnMut(),
+    mut write_number: impl FnMut(usize, CopyNumber),
+) -> u64 {
+    if pending.is_empty() {
+        return 0;
+    }
+    let mut live = 0u64;
+    for &(page, offset) in pending.iter() {
+        let idx = page as usize;
+        if copy_numbers[idx] == 0 {
+            continue;
+        }
+        write_offset(idx * 2, offset);
+        live += 1;
+    }
+    if live > 0 {
+        fence();
+        for (page, _) in pending.drain(..) {
+            let idx = page as usize;
+            let n = copy_numbers[idx];
+            if n != 0 {
+                write_number(idx * 2, n);
+            }
+        }
+    } else {
+        pending.clear();
+    }
+    live
 }
 
 /// A directory offset that fits the entry's 32 bits, or `None` past 4 GiB (`#4974`).
