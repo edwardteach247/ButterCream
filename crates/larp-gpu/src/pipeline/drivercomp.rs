@@ -22,13 +22,13 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetProcessAffinityMask,
-    GetThreadDescription, GetThreadPriority, OpenThread, SetThreadAffinityMask,
-    SetThreadInformation, SetThreadPriority, THREAD_POWER_THROTTLING_CURRENT_VERSION,
-    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
-    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_NORMAL,
-    THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
-    THREAD_SET_LIMITED_INFORMATION, ThreadPowerThrottling,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
+    GetProcessAffinityMask, GetThreadDescription, GetThreadPriority, OpenThread,
+    SetThreadAffinityMask, SetThreadInformation, SetThreadPriority,
+    THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE,
+    THREAD_PRIORITY_NORMAL, THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
+    THREAD_SET_INFORMATION, THREAD_SET_LIMITED_INFORMATION, ThreadPowerThrottling,
 };
 
 const NVIDIA_COMPILER_MODULES: &[&str] = &["nvgpucomp64.dll", "nvwgf2umx.dll"];
@@ -210,6 +210,12 @@ pub(crate) fn start() {
     let _ = std::thread::Builder::new()
         .name("larp-drivercomp".into())
         .spawn(move || {
+            // Keep periodic Toolhelp32 driver-thread scans strictly below
+            // gameplay, render, and present threads.
+            // SAFETY: current-thread pseudo-handle.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
             let mut seen: HashSet<u32> = HashSet::new();
             let intervals_s = [0u64, 3, 10, 20, 30, 60];
             let mut step = 0usize;

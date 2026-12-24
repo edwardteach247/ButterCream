@@ -39017,18 +39017,77 @@ impl Drop for Presenter {
 /// `placedrt::second`), 10 Hz frame-origin maintenance (`old_pool_tick`,
 /// `pressure_tick`), and window caption updates (`SetWindowTextW`) so
 /// `Meter::frame` and `frame::wait` NEVER stall frame threads!
+struct Report5s {
+    intervals: Vec<u32>,
+    samples: Vec<(u64, u32, u64)>,
+    frames_5s: f64,
+    fps: f64,
+    ms: f64,
+    cpu: f64,
+    gpu: f64,
+    copy_ms: f64,
+    copy_mb: f64,
+    back_ms: f64,
+    back_mb: f64,
+    draws: f64,
+    dropped: f64,
+    indirect: f64,
+    left_out: f64,
+    debug_on: bool,
+}
+
 struct HousekeepingState {
     run_second: bool,
     run_frame_ticks: bool,
+    debug_second_frames: Option<f64>,
     caption: Option<(usize, Vec<u16>)>,
+    reports_5s: std::collections::VecDeque<Report5s>,
+    spare_intervals: Vec<u32>,
+    spare_samples: Vec<(u64, u32, u64)>,
+}
+
+impl HousekeepingState {
+    const fn new() -> Self {
+        Self {
+            run_second: false,
+            run_frame_ticks: false,
+            debug_second_frames: None,
+            caption: None,
+            reports_5s: std::collections::VecDeque::new(),
+            spare_intervals: Vec::new(),
+            spare_samples: Vec::new(),
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        self.run_second
+            || self.run_frame_ticks
+            || self.debug_second_frames.is_some()
+            || self.caption.is_some()
+            || !self.reports_5s.is_empty()
+    }
+
+    fn take_spare_buffers(&mut self) -> (Vec<u32>, Vec<(u64, u32, u64)>) {
+        (
+            std::mem::take(&mut self.spare_intervals),
+            std::mem::take(&mut self.spare_samples),
+        )
+    }
+
+    fn return_spare_buffers(&mut self, mut intervals: Vec<u32>, mut samples: Vec<(u64, u32, u64)>) {
+        intervals.clear();
+        samples.clear();
+        if self.spare_intervals.capacity() < intervals.capacity() {
+            self.spare_intervals = intervals;
+        }
+        if self.spare_samples.capacity() < samples.capacity() {
+            self.spare_samples = samples;
+        }
+    }
 }
 
 static HOUSEKEEPING_STATE: (Mutex<HousekeepingState>, std::sync::Condvar) = (
-    Mutex::new(HousekeepingState {
-        run_second: false,
-        run_frame_ticks: false,
-        caption: None,
-    }),
+    Mutex::new(HousekeepingState::new()),
     std::sync::Condvar::new(),
 );
 
@@ -39060,15 +39119,17 @@ fn ensure_housekeeping_worker() {
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
                 loop {
-                    let (do_second, do_frame_ticks, next_caption) = {
+                    let (do_second, do_frame_ticks, debug_frames, next_caption, report_5s) = {
                         let mut s = HOUSEKEEPING_STATE.0.lock().unwrap_or_else(|e| e.into_inner());
-                        while !s.run_second && !s.run_frame_ticks && s.caption.is_none() {
+                        while !s.has_work() {
                             s = HOUSEKEEPING_STATE.1.wait(s).unwrap_or_else(|e| e.into_inner());
                         }
                         let sec = std::mem::take(&mut s.run_second);
                         let ft = std::mem::take(&mut s.run_frame_ticks);
+                        let dbg_f = s.debug_second_frames.take();
                         let cap = s.caption.take();
-                        (sec, ft, cap)
+                        let rep = s.reports_5s.pop_front();
+                        (sec, ft, dbg_f, cap, rep)
                     };
                     if do_frame_ticks {
                         crate::poolheap::old_pool_tick();
@@ -39083,6 +39144,18 @@ fn ensure_housekeeping_worker() {
                         crate::pipeline::pressure_pass();
                         crate::rt::second();
                         crate::placedrt::second();
+                        bgthreads::second();
+                    }
+                    if let Some(frames) = debug_frames {
+                        run_second_debug(frames);
+                    }
+                    if let Some(rep) = report_5s {
+                        let (intervals, samples) = run_report_5s(rep);
+                        HOUSEKEEPING_STATE
+                            .0
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .return_spare_buffers(intervals, samples);
                     }
                     if let Some((hwnd, text)) = next_caption {
                         // SAFETY: window handle and NUL-terminated UTF-16 caption text.
@@ -39095,17 +39168,317 @@ fn ensure_housekeeping_worker() {
     });
 }
 
-fn wake_housekeeping(run_second: bool, caption: Option<(usize, Vec<u16>)>) {
+fn wake_housekeeping(
+    run_second: bool,
+    debug_second_frames: Option<f64>,
+    caption: Option<(usize, Vec<u16>)>,
+    report_5s: Option<Report5s>,
+) {
     ensure_housekeeping_worker();
     let mut s = HOUSEKEEPING_STATE.0.lock().unwrap_or_else(|e| e.into_inner());
     if run_second {
         s.run_second = true;
     }
+    if let Some(frames) = debug_second_frames {
+        s.debug_second_frames = Some(frames);
+    }
     if let Some(cap) = caption {
         s.caption = Some(cap);
     }
+    if let Some(rep) = report_5s {
+        s.reports_5s.push_back(rep);
+    }
     drop(s);
     HOUSEKEEPING_STATE.1.notify_one();
+}
+
+fn take_housekeeping_spare_buffers() -> (Vec<u32>, Vec<(u64, u32, u64)>) {
+    HOUSEKEEPING_STATE
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_spare_buffers()
+}
+
+fn log_intervals(intervals: &mut Vec<u32>, samples: &[(u64, u32, u64)]) {
+    crate::hitch::report_intervals(samples);
+    if intervals.len() >= 2 {
+        let mut steps: Vec<u32> = intervals.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
+        intervals.sort_unstable();
+        steps.sort_unstable();
+        let at = |sorted: &[u32], share: f64| {
+            f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
+        };
+        tracing::info!(
+            "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
+             {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+            intervals.len(),
+            at(intervals, 0.0),
+            at(intervals, 0.5),
+            at(intervals, 0.95),
+            at(intervals, 0.99),
+            at(intervals, 1.0),
+            at(&steps, 0.5),
+            at(&steps, 0.95),
+            at(&steps, 1.0),
+        );
+    }
+}
+
+fn run_second_debug(frames: f64) {
+    crate::hostmem::second();
+    crate::heapfeed::line(frames);
+    copy_line(frames);
+    presents_ahead_line();
+    crate::shadow::back_line(frames);
+    {
+        let tk_in = crate::resource::TWINS_KEPT[0].swap(0, Ordering::Relaxed);
+        let tk_out = crate::resource::TWINS_KEPT[1].swap(0, Ordering::Relaxed);
+        if tk_in + tk_out > 0 {
+            tracing::debug!(
+                "depth twins kept (LARP_TWIN_KEEP): {:.1} twin_in skipped/frame, {:.1} twin_out skipped/frame",
+                tk_in as f64 / frames,
+                tk_out as f64 / frames,
+            );
+        }
+    }
+    if let Some(summary) = crate::list::indirect_drops::take_summary() {
+        tracing::debug!(target: crate::list::indirect_drops::LOG_TARGET, "{summary}");
+    }
+    {
+        let [passes, pieces, compares] =
+            [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if passes + compares > 0.0 {
+            tracing::debug!(
+                "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
+                 ranges were sent up, {compares:.0} compare passes"
+            );
+        }
+    }
+    {
+        #[cfg(feature = "diagnostics")]
+        crate::texture::unfed_line(frames);
+        let [changes, waiting, under_way] = [0, 1, 2].map(|i| {
+            crate::watch::REMAPS[i].swap(0, Ordering::Relaxed) as f64 / [1.0, 1e3, 1e3][i] / frames
+        });
+        if changes > 0.0 {
+            let [maps, mapped, unmaps, unmapped, cuts, again, faults, late, section, place, singly, joined] =
+                crate::watch::VIEW_CALLS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+            tracing::debug!(
+                "changes of title memory's mapping per frame: {changes:.0}, {waiting:.1} ms of them waiting for reads in place, \
+                 {under_way:.1} ms under way (each holds the bytes it changes); views mapped {maps:.1} showing {mapped:.1} \
+                 pages, taken away {unmaps:.1} showing {unmapped:.1} pages, of them {cuts:.1} for a part only ({again:.1} \
+                 pages mapped again) and {joined:.1} to be mapped again as part of a longer view; views that \
+                 ended short of the pages asked for: {section:.1} at a page of another section, {place:.1} at a page not at the next place of the section, {singly:.1} pages \
+                 mapped one by one over placeholders that would not join; title threads' faults in such a gap: \
+                 {faults:.2} waited out, {late:.2} that found the address mapped again; views alive now {}",
+                crate::watch::VIEWS_ALIVE.load(Ordering::Relaxed)
+            );
+        }
+        // The layer's allocator makes no such changes: its own line.
+        crate::pager::line(frames);
+        crate::mips::line(frames);
+        crate::slotfree::line(frames);
+        crate::texevents::view_age_line();
+        #[cfg(feature = "diagnostics")]
+        crate::shows::line();
+        #[cfg(feature = "diagnostics")]
+        crate::tableslots::line(frames);
+    }
+}
+
+fn run_report_5s(mut r: Report5s) -> (Vec<u32>, Vec<(u64, u32, u64)>) {
+    let frames_5s = r.frames_5s;
+    log_intervals(&mut r.intervals, &r.samples);
+    if let Some(line) = crate::sendjoin::line(frames_5s) {
+        tracing::info!("{line}");
+    }
+    if crate::draw::is_null_exec() {
+        let n_lists = NULL_EXEC_LISTS.swap(0, Ordering::Relaxed) as f64 / frames_5s;
+        let n_calls = NULL_EXEC_CALLS.swap(0, Ordering::Relaxed) as f64 / frames_5s;
+        if n_lists >= 80.0 {
+            // ~4.5 us/list WDDM UMD ExecuteCommandLists CPU overhead estimate on real GPU
+            let est_ms = n_lists * 0.0045;
+            tracing::warn!(
+                lists_per_frame = format_args!("{n_lists:.1}"),
+                exec_calls_per_frame = format_args!("{n_calls:.1}"),
+                est_real_gpu_umd_ms = format_args!("{est_ms:.2}"),
+                "NullExec v2 UMD-cost warning: high command-list count per frame is hidden in NullExec but adds real-GPU ExecuteCommandLists CPU tax"
+            );
+        }
+    }
+    if r.debug_on {
+        // Passes over the heap's buffer views for shaders that pick them by index.
+        let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames_5s;
+        let picked_ms =
+            crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames_5s;
+        let [picked_views, picked_copies] =
+            [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
+        // Copies between depth textures and their colour twins, each way.
+        let [twin_to_depth, twin_to_colour] =
+            [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
+        // Depth planes drawn from their twins.
+        let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames_5s;
+        // Copies in the card's memory (`crate::shadow::cards`).
+        let card = crate::shadow::card_stats();
+        #[cfg(feature = "diagnostics")]
+        let slow = crate::watch::slow_asks();
+        crate::reflex::line();
+        #[cfg(feature = "diagnostics")]
+        crate::descriptor::makings_line();
+        #[cfg(feature = "diagnostics")]
+        tracing::debug!(
+            "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
+            slow[0] as f64 / frames_5s,
+            slow[1] as f64 / 1e3 / frames_5s,
+            slow[2] as f64 / 1e3
+        );
+        {
+            use crate::shadow::SMALL;
+            let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
+            let merge: [f64; 4] =
+                std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
+            tracing::debug!(
+                "small title buffers' copies (under the least size of a copy in the card's memory) alive: {} in the \
+                 PC's memory; per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
+                 settles asked by the merge of title bytes under flights' writes, per frame, by why: not \
+                 write-watched {:.2}, the journal could not say {:.2}, no snapshot {:.2}, too many changed runs for \
+                 copies in the card's memory {:.2}",
+                SMALL[0].load(Ordering::Relaxed),
+                taken[0],
+                taken[1],
+                merge[0],
+                merge[1],
+                merge[2],
+                merge[3],
+            );
+        }
+        {
+            let per_frame = |i: usize| card[i] as f64 / frames_5s;
+            tracing::debug!(
+                "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
+                 {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
+                 ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
+                card[7],
+                card[8] >> 20,
+                card[9] >> 20,
+                per_frame(0) / 1e6,
+                per_frame(1),
+                per_frame(2),
+                per_frame(3),
+                per_frame(4) / 1e6,
+                per_frame(5),
+                per_frame(6) / 1e3
+            );
+        }
+        crate::made::log(frames_5s);
+        crate::allocators::log(frames_5s);
+        {
+            let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
+            let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
+            // The sweep is a diagnostics build's (`crate::draw`'s pass).
+            #[cfg(feature = "diagnostics")]
+            let sweep = {
+                let found = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_SWEEP_FOUND[i].load(Ordering::Relaxed));
+                format!(
+                    "{:.0} as the sweep's share; slots the sweep found changed that none of those had named, so far: {} \
+                     whose view had ended, {} whose memory has no copy any more, {} with a copy where there was none, {} \
+                     with another copy, {} reading another range of the same copy",
+                    why[4], found[0], found[1], found[2], found[3], found[4],
+                )
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            let sweep = "no sweep in this build";
+            tracing::debug!(
+                "buffer views picked by index, looked at per frame by what named them: {:.0} written, {:.0} whose \
+                 view a release ended, {:.0} whose memory's host copies changed, {:.0} in a pass over all of them, \
+                 {sweep}; view slots the title freed per frame: {:.0}, {:.0} of them holding a buffer view (named as \
+                 written)",
+                why[0],
+                why[1],
+                why[2],
+                why[3],
+                freed[0],
+                freed[1],
+            );
+        }
+        tracing::debug!(
+            "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
+             buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
+             placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
+            placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
+            objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
+            refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
+        );
+        tracing::debug!(
+            "depth textures with unordered access, so far: {du0} made, bound as depth {du1} times, cleared as depth \
+             {du2} times, unordered views refused {du3} times; depth twins: {} alive, {} depth textures left without \
+             one; per frame: twin copies {twin_to_depth:.1} into depth textures and {twin_to_colour:.1} into twins, \
+             depth planes drawn from their twins {planes:.1} (overflow heaps {}, views {}); depth planes not given back to a twin, so far: {}",
+            crate::resource::TWINS[0].load(Ordering::Relaxed),
+            crate::resource::TWINS[1].load(Ordering::Relaxed),
+            PLANE_OVERFLOW[0].load(Ordering::Relaxed),
+            PLANE_OVERFLOW[1].load(Ordering::Relaxed),
+            crate::resource::PLANES[1].load(Ordering::Relaxed),
+            du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
+            du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
+            du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
+            du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
+        );
+    }
+    let left_out_suffix = if r.left_out >= 0.5 {
+        format!(", {:.0} intentionally left out", r.left_out)
+    } else if r.left_out > 0.0 {
+        format!(", {:.1} intentionally left out", r.left_out)
+    } else {
+        String::new()
+    };
+    tracing::info!(
+        "{:.1} fps, {:.1} ms/frame ({:.1} ms preparing: copies {:.1} ms {:.1} MB; {:.1} ms \
+         on the GPU; {:.1} ms copying back {:.1} MB), {:.0} draws/frame; dropped per frame: \
+         {:.0} without a host pipeline ({making} being made), {:.0} indirect executions{left_out_suffix}",
+        r.fps,
+        r.ms,
+        r.cpu,
+        r.copy_ms,
+        r.copy_mb,
+        r.gpu,
+        r.back_ms,
+        r.back_mb,
+        r.draws,
+        r.dropped,
+        r.indirect,
+        making = crate::pipeline::making(),
+    );
+    crate::list::staged_texture_copy_line();
+    crate::cardzones::report();
+    crate::shadow::memory_line();
+    crate::barriers::loom_second(frames_5s);
+    crate::vrs::cache_report(frames_5s);
+    if larp_core::logging::lite_diag()
+        && let Some(h) = host()
+    {
+        h.log_lite_summary();
+    }
+    if let Some(report) = ON_EVERY_REPORT.get() {
+        report();
+    }
+    #[cfg(feature = "diagnostics")]
+    if r.debug_on {
+        let drops = crate::pipeline::take_drops();
+        crate::copystat::log(frames_5s);
+        let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for report in reports {
+            report();
+        }
+        for (why, n) in drops.iter().take(40) {
+            tracing::debug!(
+                "draws dropped without a host pipeline: {:.1} a frame, {why}",
+                *n as f64 / frames_5s
+            );
+        }
+    }
+    (r.intervals, r.samples)
 }
 
 /// Offloads periodic `poolheap::old_pool_tick()` and `cardmem::pressure_tick()`
@@ -39264,43 +39637,8 @@ impl Meter {
     }
 
     /// The line of the times between the title's presents since the last
-    /// such line, each taken where the present call returned: how even
-    /// the frames reach the screen, which the frame line's average does
-    /// not say. The title moves its world by the time its frame before took,
-    /// so what shows as uneven motion is the change from
-    /// one time to the next.
-    fn intervals_line(&mut self) {
-        let mut samples = std::mem::take(&mut self.samples);
-        crate::hitch::report_intervals(&samples);
-        samples.clear();
-        self.samples = samples;
-        let mut times = std::mem::take(&mut self.intervals);
-        if times.len() >= 2 {
-            let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
-            times.sort_unstable();
-            steps.sort_unstable();
-            let at = |sorted: &[u32], share: f64| {
-                f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
-            };
-            tracing::info!(
-                "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
-                times.len(),
-                at(&times, 0.0),
-                at(&times, 0.5),
-                at(&times, 0.95),
-                at(&times, 0.99),
-                at(&times, 1.0),
-                at(&steps, 0.5),
-                at(&steps, 0.95),
-                at(&steps, 1.0),
-            );
-        }
-        times.clear();
-        self.intervals = times;
-    }
-
-    /// Counts a presented frame.
+    /// such line, each taken where the present call returned, is formatted
+    /// off the present thread on `larp-housekeeping` (`log_intervals`).
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
@@ -39353,7 +39691,8 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
-        bgthreads::second();
+        // `bgthreads::second()` runs exclusively on `larp-housekeeping` (never on
+        // the present thread) and is gated behind `LARP_BG_THREAD_STATS=1` or debug logs.
         // W4A: 1 Hz Streamline / FG notice watcher & Independent Flip telemetry.
         {
             let banner = crate::slfg::notice::tick(slfg_notice_why());
@@ -39480,251 +39819,40 @@ impl Meter {
             crate::nullviews::line(frames);
         }
         crate::overlay::perf::second(card_clock_line(frames, ms, [cpu, gpu]), copy_mb, cpu);
-        // Offload 1-second periodic maintenance off the presenting thread (`larp-housekeeping`).
-        let mut housekeeping_woken = false;
-        if debug_on {
-            crate::hostmem::second();
-            crate::heapfeed::line(frames);
-            copy_line(frames);
-            presents_ahead_line();
-            crate::shadow::back_line(frames);
-            {
-                let tk_in = crate::resource::TWINS_KEPT[0].swap(0, Ordering::Relaxed);
-                let tk_out = crate::resource::TWINS_KEPT[1].swap(0, Ordering::Relaxed);
-                if tk_in + tk_out > 0 {
-                    tracing::debug!(
-                        "depth twins kept (LARP_TWIN_KEEP): {:.1} twin_in skipped/frame, {:.1} twin_out skipped/frame",
-                        tk_in as f64 / frames,
-                        tk_out as f64 / frames,
-                    );
-                }
-            }
-            if let Some(summary) = crate::list::indirect_drops::take_summary() {
-                tracing::debug!(target: crate::list::indirect_drops::LOG_TARGET, "{summary}");
-            }
-            {
-                let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                if passes + compares > 0.0 {
-                    tracing::debug!(
-                        "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                         ranges were sent up, {compares:.0} compare passes"
-                    );
-                }
-            }
-            {
-                #[cfg(feature = "diagnostics")]
-                crate::texture::unfed_line(frames);
-                let [changes, waiting, under_way] = [0, 1, 2].map(|i| {
-                    crate::watch::REMAPS[i].swap(0, Ordering::Relaxed) as f64 / [1.0, 1e3, 1e3][i] / frames
-                });
-                if changes > 0.0 {
-                    let [maps, mapped, unmaps, unmapped, cuts, again, faults, late, section, place, singly, joined] =
-                        crate::watch::VIEW_CALLS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
-                    tracing::debug!(
-                        "changes of title memory's mapping per frame: {changes:.0}, {waiting:.1} ms of them waiting for reads in place, \
-                         {under_way:.1} ms under way (each holds the bytes it changes); views mapped {maps:.1} showing {mapped:.1} \
-                         pages, taken away {unmaps:.1} showing {unmapped:.1} pages, of them {cuts:.1} for a part only ({again:.1} \
-                         pages mapped again) and {joined:.1} to be mapped again as part of a longer view; views that \
-                         ended short of the pages asked for: {section:.1} at a page of another section, {place:.1} at a page not at the next place of the section, {singly:.1} pages \
-                         mapped one by one over placeholders that would not join; title threads' faults in such a gap: \
-                         {faults:.2} waited out, {late:.2} that found the address mapped again; views alive now {}",
-                        crate::watch::VIEWS_ALIVE.load(Ordering::Relaxed)
-                    );
-                }
-                // The layer's allocator makes no such changes: its own line.
-                crate::pager::line(frames);
-                crate::mips::line(frames);
-                crate::slotfree::line(frames);
-                crate::texevents::view_age_line();
-                #[cfg(feature = "diagnostics")]
-                crate::shows::line();
-                #[cfg(feature = "diagnostics")]
-                crate::tableslots::line(frames);
-            }
-        }
-        if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
+        // Offload all 1 s debug / DXGI queries, 5 s / 30 s / 60 s stats aggregation,
+        // `bgthreads`, and window caption updates off the present thread (`larp-housekeeping`).
+        let debug_second_frames = debug_on.then_some(frames);
+        let report_5s = if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             let frames_5s = std::mem::take(&mut self.logged_frames).max(1) as f64;
-            self.intervals_line();
-            if let Some(line) = crate::sendjoin::line(frames_5s) {
-                tracing::info!("{line}");
-            }
-            if crate::draw::is_null_exec() {
-                let n_lists = NULL_EXEC_LISTS.swap(0, Ordering::Relaxed) as f64 / frames_5s;
-                let n_calls = NULL_EXEC_CALLS.swap(0, Ordering::Relaxed) as f64 / frames_5s;
-                if n_lists >= 80.0 {
-                    // ~4.5 us/list WDDM UMD ExecuteCommandLists CPU overhead estimate on real GPU
-                    let est_ms = n_lists * 0.0045;
-                    tracing::warn!(
-                        lists_per_frame = format_args!("{n_lists:.1}"),
-                        exec_calls_per_frame = format_args!("{n_calls:.1}"),
-                        est_real_gpu_umd_ms = format_args!("{est_ms:.2}"),
-                        "NullExec v2 UMD-cost warning: high command-list count per frame is hidden in NullExec but adds real-GPU ExecuteCommandLists CPU tax"
-                    );
-                }
-            }
-            if debug_on {
-                // Passes over the heap's buffer views for shaders that pick them by index.
-                let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames_5s;
-                let picked_ms =
-                    crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames_5s;
-                let [picked_views, picked_copies] =
-                    [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
-                // Copies between depth textures and their colour twins, each way.
-                let [twin_to_depth, twin_to_colour] =
-                    [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
-                // Depth planes drawn from their twins.
-                let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames_5s;
-                // Copies in the card's memory (`crate::shadow::cards`).
-                let card = crate::shadow::card_stats();
-                #[cfg(feature = "diagnostics")]
-                let slow = crate::watch::slow_asks();
-                crate::reflex::line();
-                #[cfg(feature = "diagnostics")]
-                crate::descriptor::makings_line();
-                #[cfg(feature = "diagnostics")]
-                tracing::debug!(
-                    "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
-                    slow[0] as f64 / frames_5s,
-                    slow[1] as f64 / 1e3 / frames_5s,
-                    slow[2] as f64 / 1e3
-                );
-                {
-                    use crate::shadow::SMALL;
-                    let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
-                    let merge: [f64; 4] =
-                        std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
-                    tracing::debug!(
-                        "small title buffers' copies (under the least size of a copy in the card's memory) alive: {} in the \
-                         PC's memory; per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
-                         settles asked by the merge of title bytes under flights' writes, per frame, by why: not \
-                         write-watched {:.2}, the journal could not say {:.2}, no snapshot {:.2}, too many changed runs for \
-                         copies in the card's memory {:.2}",
-                        SMALL[0].load(Ordering::Relaxed),
-                        taken[0],
-                        taken[1],
-                        merge[0],
-                        merge[1],
-                        merge[2],
-                        merge[3],
-                    );
-                }
-                {
-                    let per_frame = |i: usize| card[i] as f64 / frames_5s;
-                    tracing::debug!(
-                        "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
-                         {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                         ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
-                        card[7],
-                        card[8] >> 20,
-                        card[9] >> 20,
-                        per_frame(0) / 1e6,
-                        per_frame(1),
-                        per_frame(2),
-                        per_frame(3),
-                        per_frame(4) / 1e6,
-                        per_frame(5),
-                        per_frame(6) / 1e3
-                    );
-                }
-                crate::made::log(frames_5s);
-                crate::allocators::log(frames_5s);
-                {
-                    let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
-                    let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
-                    // The sweep is a diagnostics build's (`crate::draw`'s pass).
-                    #[cfg(feature = "diagnostics")]
-                    let sweep = {
-                        let found = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_SWEEP_FOUND[i].load(Ordering::Relaxed));
-                        format!(
-                            "{:.0} as the sweep's share; slots the sweep found changed that none of those had named, so far: {} \
-                             whose view had ended, {} whose memory has no copy any more, {} with a copy where there was none, {} \
-                             with another copy, {} reading another range of the same copy",
-                            why[4], found[0], found[1], found[2], found[3], found[4],
-                        )
-                    };
-                    #[cfg(not(feature = "diagnostics"))]
-                    let sweep = "no sweep in this build";
-                    tracing::debug!(
-                        "buffer views picked by index, looked at per frame by what named them: {:.0} written, {:.0} whose \
-                         view a release ended, {:.0} whose memory's host copies changed, {:.0} in a pass over all of them, \
-                         {sweep}; view slots the title freed per frame: {:.0}, {:.0} of them holding a buffer view (named as \
-                         written)",
-                        why[0],
-                        why[1],
-                        why[2],
-                        why[3],
-                        freed[0],
-                        freed[1],
-                    );
-                }
-                tracing::debug!(
-                    "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
-                     buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
-                     placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
-                    placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
-                    objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
-                    refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
-                );
-                tracing::debug!(
-                    "depth textures with unordered access, so far: {du0} made, bound as depth {du1} times, cleared as depth \
-                     {du2} times, unordered views refused {du3} times; depth twins: {} alive, {} depth textures left without \
-                     one; per frame: twin copies {twin_to_depth:.1} into depth textures and {twin_to_colour:.1} into twins, \
-                     depth planes drawn from their twins {planes:.1} (overflow heaps {}, views {}); depth planes not given back to a twin, so far: {}",
-                    crate::resource::TWINS[0].load(Ordering::Relaxed),
-                    crate::resource::TWINS[1].load(Ordering::Relaxed),
-                    PLANE_OVERFLOW[0].load(Ordering::Relaxed),
-                    PLANE_OVERFLOW[1].load(Ordering::Relaxed),
-                    crate::resource::PLANES[1].load(Ordering::Relaxed),
-                    du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
-                    du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
-                    du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
-                    du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
-                );
-            }
-            let left_out_suffix = if left_out >= 0.5 {
-                format!(", {left_out:.0} intentionally left out")
-            } else if left_out > 0.0 {
-                format!(", {left_out:.1} intentionally left out")
-            } else {
-                String::new()
-            };
-            tracing::info!(
-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
-                 on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions{left_out_suffix}",
-                making = crate::pipeline::making(),
-            );
-            crate::list::staged_texture_copy_line();
-            crate::cardzones::report();
-            crate::shadow::memory_line();
-            crate::barriers::loom_second(frames_5s);
-            crate::vrs::cache_report(frames_5s);
-            if larp_core::logging::lite_diag()
-                && let Some(h) = host()
-            {
-                h.log_lite_summary();
-            }
-            if let Some(report) = ON_EVERY_REPORT.get() {
-                report();
-            }
+            let (spare_intervals, spare_samples) = take_housekeeping_spare_buffers();
+            let intervals = std::mem::replace(&mut self.intervals, spare_intervals);
+            let samples = std::mem::replace(&mut self.samples, spare_samples);
             #[cfg(feature = "diagnostics")]
             if debug_on {
-                let drops = crate::pipeline::take_drops();
-                crate::copystat::log(frames_5s);
-                let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                for report in reports {
-                    report();
-                }
                 self.plots.taken(&TAKEN_BY_LINES);
-                for (why, n) in drops.iter().take(40) {
-                    tracing::debug!(
-                        "draws dropped without a host pipeline: {:.1} a frame, {why}",
-                        *n as f64 / frames_5s
-                    );
-                }
             }
-        }
+            Some(Report5s {
+                intervals,
+                samples,
+                frames_5s,
+                fps,
+                ms,
+                cpu,
+                gpu,
+                copy_ms,
+                copy_mb,
+                back_ms,
+                back_mb,
+                draws,
+                dropped,
+                indirect,
+                left_out,
+                debug_on,
+            })
+        } else {
+            None
+        };
         if self.caption.is_none() {
             // The window's own text, read without a message.
             let mut buffer = vec![0u16; 512];
@@ -39733,16 +39861,13 @@ impl Meter {
             buffer.truncate(n.max(0) as usize);
             self.caption = Some(buffer);
         }
-        if let Some(caption) = &self.caption {
+        let caption = self.caption.as_ref().map(|caption| {
             let text = format!(" | ButterCream (larp fork) {fps:.0} fps {ms:.1} ms (prep {cpu:.1} ms) {draws:.0} draws");
             let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
             text.push(0);
-            wake_housekeeping(true, Some((hwnd.0 as usize, text)));
-            housekeeping_woken = true;
-        }
-        if !housekeeping_woken {
-            wake_housekeeping(true, None);
-        }
+            (hwnd.0 as usize, text)
+        });
+        wake_housekeeping(true, debug_second_frames, caption, report_5s);
     }
 }
 
@@ -48405,8 +48530,14 @@ mod retirement_stamp_tests {
 /// Logs how many cores D3D12's `"D3D Background Thread*"` threads consumed
 /// over the last 30 s when `>= 0.10` cores, and once when quiet again
 /// (`W14E-3`, adapted from `62-linkoarts` `377a731f6` + `8e9293d15`, GPL-3.0-or-later).
+///
+/// Runs strictly on `larp-housekeeping` (never on `Meter::frame()` / present
+/// thread) and is gated behind `LARP_BG_THREAD_STATS=1` or debug logging so
+/// default gameplay executes zero `CreateToolhelp32Snapshot` syscalls.
 mod bgthreads {
-    use std::sync::Mutex;
+    use std::ffi::OsStr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     const NAME_PREFIX: &str = "D3D Background Thread";
@@ -48420,43 +48551,101 @@ mod bgthreads {
     }
 
     static STATE: Mutex<Option<State>> = Mutex::new(None);
+    /// Stage 0 counter: total `CreateToolhelp32Snapshot` invocations inside `bgthreads::read()`.
+    static SNAPSHOT_CALLS: AtomicU64 = AtomicU64::new(0);
 
-    pub(super) fn second() {
-        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
+    fn parse_override(raw: Option<&OsStr>) -> Option<bool> {
+        let s = raw?.to_string_lossy();
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" => None,
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            other => {
+                tracing::warn!(
+                    value = other,
+                    "LARP_BG_THREAD_STATS: expected 0/1/on/off; defaulting to debug logging only"
+                );
+                None
+            }
+        }
+    }
+
+    fn resolve_enabled(over: Option<bool>, debug_on: bool) -> bool {
+        over.unwrap_or(debug_on)
+    }
+
+    fn env_override() -> Option<bool> {
+        static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+        *OVERRIDE.get_or_init(|| parse_override(std::env::var_os("LARP_BG_THREAD_STATS").as_deref()))
+    }
+
+    pub(super) fn enabled() -> bool {
+        resolve_enabled(env_override(), tracing::enabled!(tracing::Level::DEBUG))
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn snapshot_calls() -> u64 {
+        SNAPSHOT_CALLS.load(Ordering::Relaxed)
+    }
+
+    fn tick_with(
+        enabled: bool,
+        state: &mut Option<State>,
+        now: Instant,
+        mut read_fn: impl FnMut() -> Vec<(u32, u64)>,
+    ) -> Option<(usize, f64, u64, bool)> {
+        if !enabled {
+            return None;
+        }
         let Some(last) = state.as_mut() else {
-            *state = Some(State { at: now, seen: read(), said_any: false });
-            return;
+            *state = Some(State { at: now, seen: read_fn(), said_any: false });
+            return None;
         };
         let span = now.duration_since(last.at);
         if span < EVERY {
-            return;
+            return None;
         }
-        let seen = read();
+        let seen = read_fn();
         let (threads, busy) = busy_since(&last.seen, &seen);
         let cores = busy as f64 / (span.as_nanos() as f64 / 100.0);
-        if cores >= QUIET_CORES {
+        let report = if cores >= QUIET_CORES {
+            last.said_any = true;
+            Some((threads, cores, span.as_secs(), true))
+        } else if last.said_any {
+            last.said_any = false;
+            Some((threads, cores, span.as_secs(), false))
+        } else {
+            None
+        };
+        last.at = now;
+        last.seen = seen;
+        report
+    }
+
+    pub(super) fn second() {
+        if !enabled() {
+            return;
+        }
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((threads, cores, seconds, busy)) = tick_with(true, &mut state, Instant::now(), read) else {
+            return;
+        };
+        if busy {
             let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
             tracing::info!(
                 threads,
                 cores = format_args!("{cores:.2}"),
                 of_pc = format_args!("{:.0}%", 100.0 * cores / logical as f64),
-                seconds = span.as_secs(),
-                "D3D Background Thread: background shader recompilation took {cores:.2} cores ({:.0}% of the PC) over the last {} s",
+                seconds,
+                "D3D Background Thread: background shader recompilation took {cores:.2} cores ({:.0}% of the PC) over the last {seconds} s",
                 100.0 * cores / logical as f64,
-                span.as_secs()
             );
-            last.said_any = true;
-        } else if last.said_any {
+        } else {
             tracing::info!(
-                seconds = span.as_secs(),
-                "D3D Background Thread: quiet again (under 0.10 core over the last {} s)",
-                span.as_secs()
+                seconds,
+                "D3D Background Thread: quiet again (under 0.10 core over the last {seconds} s)",
             );
-            last.said_any = false;
         }
-        last.at = now;
-        last.seen = seen;
     }
 
     fn is_d3d_bg_thread_name(name: &str) -> bool {
@@ -48483,6 +48672,7 @@ mod bgthreads {
             GetCurrentProcessId, GetThreadDescription, GetThreadTimes, OpenThread,
             THREAD_QUERY_LIMITED_INFORMATION,
         };
+        SNAPSHOT_CALLS.fetch_add(1, Ordering::Relaxed);
         let ft = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
         let mut found = Vec::new();
         // SAFETY: plain read-only queries of this process's own threads; every handle is closed.
@@ -48544,8 +48734,135 @@ mod bgthreads {
             assert!(is_d3d_bg_thread_name("D3D Background Thread 4"));
             assert!(!is_d3d_bg_thread_name("larp-d3d-bg-idle"));
             assert_eq!(busy_since(&[(1, 100), (2, 50)], &[(1, 250), (3, 40)]), (2, 190));
+            let before = snapshot_calls();
             let _ = read();
+            assert!(snapshot_calls() > before);
         }
+
+        #[test]
+        fn disabled_by_default_and_honors_explicit_env_overrides() {
+            assert!(!resolve_enabled(parse_override(None), false));
+            assert!(resolve_enabled(parse_override(None), true));
+            for on in ["1", "on", "TRUE", " yes "] {
+                assert!(resolve_enabled(parse_override(Some(OsStr::new(on))), false), "{on}");
+            }
+            for off in ["0", "off", "FALSE", " no "] {
+                assert!(!resolve_enabled(parse_override(Some(OsStr::new(off))), true), "{off}");
+            }
+            assert!(!resolve_enabled(parse_override(Some(OsStr::new(""))), false));
+            assert!(resolve_enabled(parse_override(Some(OsStr::new(""))), true));
+            assert!(!resolve_enabled(parse_override(Some(OsStr::new("bogus"))), false));
+        }
+
+        #[test]
+        fn tick_when_disabled_runs_zero_snapshots_and_enabled_samples_every_30s() {
+            let mut state = None;
+            let mut reads = 0usize;
+            let t0 = Instant::now();
+            assert_eq!(
+                tick_with(false, &mut state, t0, || {
+                    reads += 1;
+                    vec![(1, 0)]
+                }),
+                None
+            );
+            assert_eq!(reads, 0);
+            assert!(state.is_none());
+
+            // Baseline read on enable.
+            assert_eq!(
+                tick_with(true, &mut state, t0, || {
+                    reads += 1;
+                    vec![(1, 0)]
+                }),
+                None
+            );
+            assert_eq!(reads, 1);
+
+            // Skipped before 30 s elapsed.
+            assert_eq!(
+                tick_with(true, &mut state, t0 + Duration::from_secs(29), || {
+                    reads += 1;
+                    vec![(1, 50_000_000)]
+                }),
+                None
+            );
+            assert_eq!(reads, 1);
+
+            // Reports busy at 30 s (0.50 core = 15 s of 100 ns ticks over 30 s).
+            let busy = tick_with(true, &mut state, t0 + Duration::from_secs(30), || {
+                reads += 1;
+                vec![(1, 150_000_000)]
+            })
+            .expect("busy report");
+            assert_eq!(reads, 2);
+            assert_eq!((busy.0, busy.2, busy.3), (1, 30, true));
+            assert!((busy.1 - 0.50).abs() < 0.01);
+
+            // Reports quiet transition once after returning below 0.10 core.
+            let quiet = tick_with(true, &mut state, t0 + Duration::from_secs(60), || {
+                reads += 1;
+                vec![(1, 150_000_000)]
+            })
+            .expect("quiet report");
+            assert_eq!(reads, 3);
+            assert_eq!((quiet.0, quiet.2, quiet.3), (1, 30, false));
+
+            // Stays silent while remaining quiet.
+            assert_eq!(
+                tick_with(true, &mut state, t0 + Duration::from_secs(90), || {
+                    reads += 1;
+                    vec![(1, 150_000_000)]
+                }),
+                None
+            );
+            assert_eq!(reads, 4);
+        }
+    }
+}
+
+#[cfg(test)]
+mod housekeeping_state_tests {
+    use super::{HousekeepingState, Report5s};
+
+    #[test]
+    fn reuses_spare_buffers_and_preserves_report_fifo_order() {
+        let mut s = HousekeepingState::new();
+        assert!(!s.has_work());
+        let mut iv = Vec::with_capacity(64);
+        iv.extend([100, 200, 300]);
+        let mut sm = Vec::with_capacity(64);
+        sm.push((1, 100, 500));
+        s.return_spare_buffers(iv, sm);
+
+        let (iv2, sm2) = s.take_spare_buffers();
+        assert!(iv2.is_empty() && iv2.capacity() >= 64);
+        assert!(sm2.is_empty() && sm2.capacity() >= 64);
+
+        let mk = |fps: f64| Report5s {
+            intervals: Vec::new(),
+            samples: Vec::new(),
+            frames_5s: 60.0,
+            fps,
+            ms: 16.6,
+            cpu: 1.0,
+            gpu: 1.0,
+            copy_ms: 0.0,
+            copy_mb: 0.0,
+            back_ms: 0.0,
+            back_mb: 0.0,
+            draws: 100.0,
+            dropped: 0.0,
+            indirect: 0.0,
+            left_out: 0.0,
+            debug_on: false,
+        };
+        s.reports_5s.push_back(mk(60.0));
+        s.reports_5s.push_back(mk(120.0));
+        assert!(s.has_work());
+        assert_eq!(s.reports_5s.pop_front().unwrap().fps, 60.0);
+        assert_eq!(s.reports_5s.pop_front().unwrap().fps, 120.0);
+        assert!(!s.has_work());
     }
 }
 

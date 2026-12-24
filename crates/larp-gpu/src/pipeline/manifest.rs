@@ -717,6 +717,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HEAP_PASS_PAR",
     "LARP_HEAP_PASS_PREWARM",
     "LARP_D3D_BG_IDLE",
+    "LARP_BG_THREAD_STATS",
     "LARP_SLOW_CALL_MS",
     "LARP_MID_HITCH_MS",
     "LARP_SYNC_LOG",
@@ -2237,6 +2238,7 @@ mod tests {
 
     #[test]
     fn switching_the_mesh_link_rejects_a_stale_warm_manifest() {
+        assert!(!affects_blobs(OsStr::new("LARP_BG_THREAD_STATS")));
         assert!(!RUNTIME_ONLY.contains(&"LARP_MESH_LINK"));
         assert!(affects_blobs(OsStr::new("LARP_MESH_LINK")));
         let identity = |value: Option<&str>| {
