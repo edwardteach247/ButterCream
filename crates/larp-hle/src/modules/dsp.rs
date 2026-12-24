@@ -15,10 +15,12 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -38,6 +40,8 @@ const NOT_FOR_CONVOLUTION: u32 = 4;
 const STEREO_IR: u32 = 8;
 const STEREO_OPTIONS: u32 = DEINTERLEAVED | STEREO_IR;
 
+/// Maximum convolution channels per stream (`1..=8`, mono/stereo/surround).
+const MAX_CHANNELS: usize = 8;
 const BLOCK_512: usize = 512;
 const BLOCK_SIZE: usize = 1024;
 #[cfg(test)]
@@ -47,63 +51,132 @@ const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 #[cfg(test)]
 const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
 
-/// Upper bound on cached IR spectra so synthetic per-call responses cannot grow
-/// memory without bound (the title uses ~50 distinct responses in a session).
+/// Stage 0 telemetry counters for `FN2-AUD.1` & `FN2-AUD.2`.
+static DSP_BLOCKS_PROCESSED: AtomicU64 = AtomicU64::new(0);
+static DSP_SILENT_IR_BYPASSED: AtomicU64 = AtomicU64::new(0);
+static DSP_SILENT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(dsp_blocks_processed, dsp_silent_ir_bypassed, dsp_silent_fallbacks)`.
+#[allow(dead_code)]
+pub(crate) fn stats() -> (u64, u64, u64) {
+    (
+        DSP_BLOCKS_PROCESSED.load(Ordering::Relaxed),
+        DSP_SILENT_IR_BYPASSED.load(Ordering::Relaxed),
+        DSP_SILENT_FALLBACKS.load(Ordering::Relaxed),
+    )
+}
+
+/// Upper bound on cached IR spectra per shard set so synthetic per-call
+/// responses cannot grow memory without bound (the title uses ~50 distinct IRs).
 const IR_CACHE_LIMIT: usize = 256;
+const IR_SHARDS: usize = 16;
 
-type IrCacheKey = (usize, [u8; 32]);
+type IrPtrKey = (usize, usize, usize, u64);
+type IrContentKey = (usize, [u8; 32]);
 
-static IR_CACHE: Mutex<Option<HashMap<IrCacheKey, Arc<convolve::IrSpectrum>>>> = Mutex::new(None);
+#[derive(Default)]
+struct IrShard {
+    by_ptr: HashMap<IrPtrKey, Arc<convolve::IrSpectrum>>,
+    by_hash: HashMap<IrContentKey, Arc<convolve::IrSpectrum>>,
+}
+
+static IR_SHARDS_CACHE: LazyLock<[RwLock<IrShard>; IR_SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| RwLock::new(IrShard::default())));
+
+/// Constant-time structural fingerprint over an impulse response slice (length,
+/// head 8, tail 8, and 32 evenly spaced samples) so repeat activations at the
+/// same pointer/length skip full `blake3` hashing and global mutex locking.
+fn quick_ir_fingerprint(raw: &[f32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (raw.len() as u64);
+    let mix = |h: &mut u64, v: u32| {
+        *h ^= u64::from(v);
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    let len = raw.len();
+    if len <= 64 {
+        for &x in raw {
+            mix(&mut h, x.to_bits());
+        }
+        return h;
+    }
+    for &x in &raw[..8] {
+        mix(&mut h, x.to_bits());
+    }
+    for i in 0..32usize {
+        let idx = (i * (len - 1)) / 31;
+        mix(&mut h, raw[idx].to_bits());
+    }
+    for &x in &raw[len - 8..] {
+        mix(&mut h, x.to_bits());
+    }
+    h
+}
 
 fn parse_cached_ir(raw: &[f32], block: usize) -> Option<Arc<convolve::IrSpectrum>> {
+    let fp = quick_ir_fingerprint(raw);
+    let shard_idx = (fp as usize) & (IR_SHARDS - 1);
+    let ptr_key: IrPtrKey = (raw.as_ptr() as usize, raw.len(), block, fp);
+    // Fast path: shared read-lock lookup by `(ir_ptr, ir_len, block, quick_fp)` (no blake3!).
+    {
+        let shard = IR_SHARDS_CACHE[shard_idx].read().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = shard.by_ptr.get(&ptr_key) {
+            return Some(Arc::clone(hit));
+        }
+    }
+    // Slow path (first activation or changed IR content): dedupe by content blake3.
     // SAFETY: `raw` is a valid aligned slice of `f32`s; viewing its bytes is sound for hashing.
     let bytes = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), std::mem::size_of_val(raw)) };
-    let key = (block, *blake3::hash(bytes).as_bytes());
-    if let Some(hit) = IR_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|map| map.get(&key).cloned())
-    {
-        return Some(hit);
+    let hash_key: IrContentKey = (block, *blake3::hash(bytes).as_bytes());
+    let hash_shard_idx = (hash_key.1[0] as usize) & (IR_SHARDS - 1);
+    let existing = {
+        let shard = IR_SHARDS_CACHE[hash_shard_idx].read().unwrap_or_else(|e| e.into_inner());
+        shard.by_hash.get(&hash_key).cloned()
+    };
+    let spec = if let Some(hit) = existing {
+        hit
+    } else {
+        let parsed = convolve::IrSpectrum::parse(raw, block)?;
+        let mut shard = IR_SHARDS_CACHE[hash_shard_idx].write().unwrap_or_else(|e| e.into_inner());
+        if let Some(race_hit) = shard.by_hash.get(&hash_key) {
+            Arc::clone(race_hit)
+        } else {
+            if shard.by_hash.len() < IR_CACHE_LIMIT / IR_SHARDS + 16 {
+                shard.by_hash.insert(hash_key, Arc::clone(&parsed));
+            }
+            parsed
+        }
+    };
+    let mut ptr_shard = IR_SHARDS_CACHE[shard_idx].write().unwrap_or_else(|e| e.into_inner());
+    if ptr_shard.by_ptr.len() < IR_CACHE_LIMIT / IR_SHARDS + 16 {
+        ptr_shard.by_ptr.insert(ptr_key, Arc::clone(&spec));
     }
-    let parsed = convolve::IrSpectrum::parse(raw, block)?;
-    let mut guard = IR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    if let Some(existing) = map.get(&key) {
-        return Some(Arc::clone(existing));
-    }
-    if map.len() < IR_CACHE_LIMIT {
-        map.insert(key, Arc::clone(&parsed));
-    }
-    Some(parsed)
+    Some(spec)
 }
 
 struct ConvolutionState {
     block: usize,
     channels: usize,
     deinterleaved: bool,
-    left: convolve::Convolver,
-    right: Option<convolve::Convolver>,
+    all_silent_ir: bool,
+    convolvers: Vec<convolve::Convolver>,
     /// Zero-alloc per-stream scratch buffers preventing `in_ptr == out_ptr` aliasing UB.
-    in_l: Vec<f32>,
-    in_r: Vec<f32>,
-    out_l: Vec<f32>,
-    out_r: Vec<f32>,
+    in_buf: Vec<f32>,
+    out_buf: Vec<f32>,
     #[cfg(test)]
     num_partitions: usize,
 }
 
 impl ConvolutionState {
-    /// Parses a partitioned frequency-domain IR for mono or stereo (dual-mono or
-    /// shared mono-IR) 512- or 1024-sample AVX2 convolution (`convolve::Convolver`).
+    /// Parses a partitioned frequency-domain IR for mono, stereo (dual-mono or
+    /// shared mono-IR), or multi-channel (`<= 8` ch) 512- or 1024-sample AVX2
+    /// convolution (`convolve::Convolver`).
     fn from_desc(desc: &StreamDesc) -> Option<Self> {
         let (kind, options, frames, channels, ir_floats, ir) =
             (desc.kind, desc.options, desc.frames, desc.channels, desc.ir_floats, desc.ir);
         let block = frames as usize;
         let channels = channels as usize;
         if kind != CONVOLUTION
-            || !matches!(channels, 1 | 2)
+            || !(1..=MAX_CHANNELS).contains(&channels)
             || !matches!(block, BLOCK_512 | BLOCK_SIZE)
             || options & NOT_FOR_CONVOLUTION != 0
             || ir.is_null()
@@ -126,7 +199,7 @@ impl ConvolutionState {
         if per_chan_floats == 0 {
             return None;
         }
-        let stereo_ir = channels == 2 && (options & STEREO_IR != 0);
+        let stereo_ir = channels >= 2 && (options & STEREO_IR != 0);
         // SAFETY: `ir` is non-null; GDKX `StereoImpulseResponse` provides two
         // back-to-back `ir_floats` channels (`raw[0..ir_floats]` = L, `raw[ir_floats..2*ir_floats]` = R).
         let (left_spec, right_spec) = if stereo_ir {
@@ -138,23 +211,31 @@ impl ConvolutionState {
         } else {
             let raw = unsafe { std::slice::from_raw_parts(ir, per_chan_floats) };
             let l = parse_cached_ir(raw, block)?;
-            let r = (channels == 2).then(|| Arc::clone(&l));
-            (l, r)
+            (l, None)
         };
         #[cfg(test)]
         let num_partitions = left_spec.valid_blocks;
-        let left = convolve::Convolver::from_spectrum(left_spec);
-        let right = right_spec.map(convolve::Convolver::from_spectrum);
+        let mut convolvers = Vec::with_capacity(channels);
+        for ch in 0..channels {
+            let spec = if let Some(ref r) = right_spec
+                && ch % 2 == 1
+            {
+                Arc::clone(r)
+            } else {
+                Arc::clone(&left_spec)
+            };
+            convolvers.push(convolve::Convolver::from_spectrum(spec));
+        }
+        let all_silent_ir = convolvers.iter().all(convolve::Convolver::is_silent);
+        let total = channels * block;
         Some(Self {
             block,
             channels,
-            deinterleaved: channels == 2 && (options & DEINTERLEAVED != 0),
-            left,
-            right,
-            in_l: vec![0.0; block],
-            in_r: if channels == 2 { vec![0.0; block] } else { Vec::new() },
-            out_l: vec![0.0; block],
-            out_r: if channels == 2 { vec![0.0; block] } else { Vec::new() },
+            deinterleaved: channels >= 2 && (options & DEINTERLEAVED != 0),
+            all_silent_ir,
+            convolvers,
+            in_buf: vec![0.0; total],
+            out_buf: vec![0.0; total],
             #[cfg(test)]
             num_partitions,
         })
@@ -170,22 +251,28 @@ impl ConvolutionState {
         }
     }
 
-    /// Processes `self.in_l` (and `self.in_r` for stereo) into `self.out_l`/`self.out_r`.
+    /// Processes `self.in_buf` into `self.out_buf` across all channels.
     fn process_buffers(&mut self, gains: [f32; 2]) {
-        // Hardware-equivalent gain = 2.0 (matches IFFT_SCALE = 2.0 / FFT_SIZE).
-        self.left.process(&self.in_l, &mut self.out_l, 2.0);
-        Self::apply_gain_ramp(&mut self.out_l, gains, self.block);
-        if let Some(right) = self.right.as_mut() {
-            right.process(&self.in_r, &mut self.out_r, 2.0);
-            Self::apply_gain_ramp(&mut self.out_r, gains, self.block);
+        let block = self.block;
+        for (ch, conv) in self.convolvers.iter_mut().enumerate() {
+            let start = ch * block;
+            let end = start + block;
+            if conv.is_silent() {
+                self.out_buf[start..end].fill(0.0);
+                continue;
+            }
+            // Hardware-equivalent gain = 2.0 (matches IFFT_SCALE = 2.0 / FFT_SIZE).
+            conv.process(&self.in_buf[start..end], &mut self.out_buf[start..end], 2.0);
+            Self::apply_gain_ramp(&mut self.out_buf[start..end], gains, block);
         }
     }
 
     #[cfg(test)]
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        self.in_l.copy_from_slice(&input[..self.block]);
+        let block = self.block;
+        self.in_buf[..block].copy_from_slice(&input[..block]);
         self.process_buffers(gains);
-        output[..self.block].copy_from_slice(&self.out_l);
+        output[..block].copy_from_slice(&self.out_buf[..block]);
     }
 
     /// Safe raw-pointer command execution supporting in-place aliasing (`in_ptr == out_ptr`).
@@ -194,17 +281,30 @@ impl ConvolutionState {
     /// `in_ptr` and `out_ptr` must each be readable/writable for `block * channels` floats.
     unsafe fn process_raw(&mut self, in_ptr: *const f32, out_ptr: *mut f32, gains: [f32; 2]) {
         let block = self.block;
+        let channels = self.channels;
+        let total = block * channels;
+        if self.all_silent_ir {
+            // SAFETY: caller guarantees `out_ptr` holds `total` floats; zero-energy IR bypasses FFT/IFFT.
+            unsafe { std::ptr::write_bytes(out_ptr, 0, total) };
+            let bypassed = DSP_SILENT_IR_BYPASSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if bypassed == 1 {
+                tracing::info!(
+                    dsp_silent_ir_bypassed = bypassed,
+                    "audio DSP: silent-IR fast-bypass active"
+                );
+            }
+            return;
+        }
         // 1. Copy input into our disjoint scratch buffers BEFORE touching `out_ptr`.
         unsafe {
-            if self.channels == 1 {
-                std::ptr::copy_nonoverlapping(in_ptr, self.in_l.as_mut_ptr(), block);
-            } else if self.deinterleaved {
-                std::ptr::copy_nonoverlapping(in_ptr, self.in_l.as_mut_ptr(), block);
-                std::ptr::copy_nonoverlapping(in_ptr.add(block), self.in_r.as_mut_ptr(), block);
+            if channels == 1 || self.deinterleaved {
+                std::ptr::copy_nonoverlapping(in_ptr, self.in_buf.as_mut_ptr(), total);
             } else {
                 for i in 0..block {
-                    self.in_l[i] = in_ptr.add(2 * i).read();
-                    self.in_r[i] = in_ptr.add(2 * i + 1).read();
+                    let frame_base = i * channels;
+                    for ch in 0..channels {
+                        self.in_buf[ch * block + i] = in_ptr.add(frame_base + ch).read();
+                    }
                 }
             }
         }
@@ -212,17 +312,25 @@ impl ConvolutionState {
         self.process_buffers(gains);
         // 3. Write output back to `out_ptr`.
         unsafe {
-            if self.channels == 1 {
-                std::ptr::copy_nonoverlapping(self.out_l.as_ptr(), out_ptr, block);
-            } else if self.deinterleaved {
-                std::ptr::copy_nonoverlapping(self.out_l.as_ptr(), out_ptr, block);
-                std::ptr::copy_nonoverlapping(self.out_r.as_ptr(), out_ptr.add(block), block);
+            if channels == 1 || self.deinterleaved {
+                std::ptr::copy_nonoverlapping(self.out_buf.as_ptr(), out_ptr, total);
             } else {
                 for i in 0..block {
-                    out_ptr.add(2 * i).write(self.out_l[i]);
-                    out_ptr.add(2 * i + 1).write(self.out_r[i]);
+                    let frame_base = i * channels;
+                    for ch in 0..channels {
+                        out_ptr.add(frame_base + ch).write(self.out_buf[ch * block + i]);
+                    }
                 }
             }
+        }
+        let n = DSP_BLOCKS_PROCESSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 {
+            tracing::info!(
+                dsp_blocks_processed = n,
+                blocks = block,
+                channels,
+                "audio DSP: async coprocessor active (LARP_AUDIO_ASYNC_COPROC=0 disables)"
+            );
         }
     }
 }
@@ -335,6 +443,7 @@ impl StreamInner {
                 let samples = (self.frames * self.channels) as usize;
                 // SAFETY: the title's output buffer holds one block of the stream (`samples` f32s).
                 unsafe { std::ptr::write_bytes(out_ptr, 0, samples) };
+                DSP_SILENT_FALLBACKS.fetch_add(1, Ordering::Relaxed);
             }
         }
         self.status.result.store(S_OK, Ordering::Relaxed);
@@ -366,17 +475,165 @@ impl StreamInner {
     }
 }
 
-struct DspPool {
-    ready: Mutex<VecDeque<Arc<StreamInner>>>,
+const DSP_RING_CAP: usize = 512;
+
+struct RingSlot<T> {
+    seq: AtomicUsize,
+    val: UnsafeCell<MaybeUninit<T>>,
+}
+
+// SAFETY: synchronized via per-slot `seq` Release/Acquire protocol.
+unsafe impl<T: Send> Sync for RingSlot<T> {}
+
+/// Bounded lock-free Vyukov MPMC ring with Dekker-guarded condvar sleep when idle.
+struct DspReadyQueue<T> {
+    slots: Box<[RingSlot<T>]>,
+    enqueue_pos: AtomicUsize,
+    dequeue_pos: AtomicUsize,
+    overflow: Mutex<VecDeque<T>>,
+    overflow_len: AtomicUsize,
+    parked: AtomicUsize,
+    wait_mu: Mutex<()>,
     wake: Condvar,
+}
+
+impl<T> Drop for DspReadyQueue<T> {
+    fn drop(&mut self) {
+        while self.try_pop().is_some() {}
+    }
+}
+
+impl<T> DspReadyQueue<T> {
+    fn new() -> Self {
+        let slots = (0..DSP_RING_CAP)
+            .map(|i| RingSlot {
+                seq: AtomicUsize::new(i),
+                val: UnsafeCell::new(MaybeUninit::uninit()),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            slots,
+            enqueue_pos: AtomicUsize::new(0),
+            dequeue_pos: AtomicUsize::new(0),
+            overflow: Mutex::new(VecDeque::new()),
+            overflow_len: AtomicUsize::new(0),
+            parked: AtomicUsize::new(0),
+            wait_mu: Mutex::new(()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn try_push(&self, item: T) -> Result<(), T> {
+        const MASK: usize = DSP_RING_CAP - 1;
+        let mut pos = self.enqueue_pos.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[pos & MASK];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos) as isize;
+            if diff == 0 {
+                match self.enqueue_pos.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: this thread exclusively claimed `slot` for `pos`.
+                        unsafe { (*slot.val.get()).write(item) };
+                        slot.seq.store(pos.wrapping_add(1), Ordering::Release);
+                        return Ok(());
+                    }
+                    Err(actual) => pos = actual,
+                }
+            } else if diff < 0 {
+                return Err(item);
+            } else {
+                pos = self.enqueue_pos.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn try_pop(&self) -> Option<T> {
+        const MASK: usize = DSP_RING_CAP - 1;
+        let mut pos = self.dequeue_pos.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[pos & MASK];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos.wrapping_add(1)) as isize;
+            if diff == 0 {
+                match self.dequeue_pos.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: producer published `item` with Release on `slot.seq`.
+                        let item = unsafe { (*slot.val.get()).assume_init_read() };
+                        slot.seq.store(pos.wrapping_add(DSP_RING_CAP), Ordering::Release);
+                        return Some(item);
+                    }
+                    Err(actual) => pos = actual,
+                }
+            } else if diff < 0 {
+                if self.overflow_len.load(Ordering::Acquire) == 0 {
+                    return None;
+                }
+                let mut ov = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+                let item = ov.pop_front();
+                if item.is_some() {
+                    self.overflow_len.fetch_sub(1, Ordering::Release);
+                }
+                return item;
+            } else {
+                pos = self.dequeue_pos.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn push(&self, item: T) {
+        if let Err(item) = self.try_push(item) {
+            let mut ov = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+            ov.push_back(item);
+            self.overflow_len.fetch_add(1, Ordering::Release);
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.parked.load(Ordering::Acquire) > 0 {
+            let _g = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.wake.notify_one();
+        }
+    }
+
+    fn pop(&self) -> T {
+        loop {
+            for _ in 0..8 {
+                if let Some(item) = self.try_pop() {
+                    return item;
+                }
+                std::hint::spin_loop();
+            }
+            let guard = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.parked.fetch_add(1, Ordering::SeqCst);
+            if let Some(item) = self.try_pop() {
+                self.parked.fetch_sub(1, Ordering::Relaxed);
+                return item;
+            }
+            let _guard = self.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+            self.parked.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+struct DspPool {
+    ready: DspReadyQueue<Arc<StreamInner>>,
 }
 
 fn dsp_pool() -> &'static DspPool {
     static POOL: OnceLock<Arc<DspPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         let pool = Arc::new(DspPool {
-            ready: Mutex::new(VecDeque::new()),
-            wake: Condvar::new(),
+            ready: DspReadyQueue::new(),
         });
         for i in 0..2usize {
             let p = Arc::clone(&pool);
@@ -387,24 +644,18 @@ fn dsp_pool() -> &'static DspPool {
                     // `convolve::FtzDazGuard`) so decaying reverb tails skip both cold `ldmxcsr`
                     // writes per block and FFT/IFFT/gain-ramp stages avoid subnormal assists.
                     super::placement::console_float_mode();
+                    super::placement::audio_coproc_thread("dsp");
                     super::audio::hold_audio_thread_stack("DSP worker");
                     #[cfg(windows)]
                     {
                         use windows_sys::Win32::System::Threading::{
-                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
                         };
-                        super::placement::bulk_thread("dsp");
-                        // SAFETY: calling thread's own pseudo handle (Tier 3 background audio DSP).
-                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                        // SAFETY: calling thread's own pseudo handle (dedicated audio coprocessor).
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
                     }
                     loop {
-                        let stream = {
-                            let mut q = p.ready.lock().unwrap_or_else(|e| e.into_inner());
-                            while q.is_empty() {
-                                q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
-                            }
-                            q.pop_front().unwrap()
-                        };
+                        let stream = p.ready.pop();
                         stream.drain_worker();
                     }
                 });
@@ -413,9 +664,25 @@ fn dsp_pool() -> &'static DspPool {
     })
 }
 
+fn parse_dsp_async(coproc: Option<&str>, legacy: Option<&str>) -> bool {
+    if let Some(v) = coproc {
+        return !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no");
+    }
+    legacy.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 fn dsp_async_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_DSP_ASYNC").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| {
+        let on = parse_dsp_async(
+            std::env::var("LARP_AUDIO_ASYNC_COPROC").ok().as_deref(),
+            std::env::var("LARP_DSP_ASYNC").ok().as_deref(),
+        );
+        if !on {
+            tracing::info!("audio DSP: async coprocessor disabled (LARP_AUDIO_ASYNC_COPROC=0); synchronous submit");
+        }
+        on
+    })
 }
 
 /// Opaque title-owned stream handle shell. Its small shell stays allocated
@@ -457,7 +724,7 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
         || !(0x1_0000..=0x1F40_0000).contains(&base_length)
         || ir_seconds > 0x80
         || max_streams > 0x100
-        || max_channels > 2
+        || max_channels > MAX_CHANNELS as u32
     {
         return E_INVALIDARG;
     }
@@ -516,13 +783,13 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
 fn valid(desc: &StreamDesc) -> bool {
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
     let shape = if kind == CONVOLUTION {
-        (1..=2).contains(&channels)
+        (1..=MAX_CHANNELS as u32).contains(&channels)
             && matches!(frames, 0x200 | 0x400)
             && options & NOT_FOR_CONVOLUTION == 0
     } else {
-        channels == 1 && matches!(frames, 0x200 | 0x400 | 0x800)
+        (1..=MAX_CHANNELS as u32).contains(&channels) && matches!(frames, 0x200 | 0x400 | 0x800)
     };
-    shape && (options & STEREO_OPTIONS == 0 || channels == 2)
+    shape && (options & STEREO_OPTIONS == 0 || channels >= 2)
 }
 
 fn convolution_enabled() -> bool {
@@ -680,10 +947,7 @@ pub extern "system" fn XDspSubmitCommand(
         }
         drop(q);
         if wake_pool {
-            let pool = dsp_pool();
-            let mut ready = pool.ready.lock().unwrap_or_else(|e| e.into_inner());
-            ready.push_back(Arc::clone(inner));
-            pool.wake.notify_one();
+            dsp_pool().ready.push(Arc::clone(inner));
         }
         next
     } else {
@@ -704,6 +968,7 @@ pub extern "system" fn XDspSubmitCommand(
                 let samples = (inner.frames * inner.channels) as usize;
                 // SAFETY: the title's output buffer holds one block of the stream (`samples` f32s).
                 unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+                DSP_SILENT_FALLBACKS.fetch_add(1, Ordering::Relaxed);
             }
         }
         inner.status.result.store(S_OK, Ordering::Relaxed);
@@ -1056,13 +1321,13 @@ mod tests {
         let desc = make_desc(CONVOLUTION, BLOCK_512 as u32, 1, &ir);
         let a = ConvolutionState::from_desc(&desc).expect("first parse");
         let b = ConvolutionState::from_desc(&desc).expect("cached parse");
-        assert_eq!(a.left.spectrum_ptr(), b.left.spectrum_ptr());
+        assert_eq!(a.convolvers[0].spectrum_ptr(), b.convolvers[0].spectrum_ptr());
 
         let mut modified = ir.clone();
         modified[2] += 0.25;
         let desc_mod = make_desc(CONVOLUTION, BLOCK_512 as u32, 1, &modified);
         let c = ConvolutionState::from_desc(&desc_mod).expect("distinct parse");
-        assert_ne!(a.left.spectrum_ptr(), c.left.spectrum_ptr());
+        assert_ne!(a.convolvers[0].spectrum_ptr(), c.convolvers[0].spectrum_ptr());
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1148,6 +1413,98 @@ mod tests {
         assert_eq!(results.iter().filter(|&&hr| hr == S_OK).count(), 1);
         assert_eq!(results.iter().filter(|&&hr| hr == E_INVALIDARG).count(), 1);
         assert!(size_of::<Stream>() <= 48, "shell grew: {}", size_of::<Stream>());
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn multichannel_convolution_and_silent_ir_bypass_and_ring_order() {
+        // 1. Kill-switch parsing.
+        assert!(parse_dsp_async(None, None));
+        assert!(!parse_dsp_async(Some("0"), None));
+        assert!(!parse_dsp_async(None, Some("0")));
+        assert!(parse_dsp_async(Some("1"), Some("0")));
+
+        // 2. Lock-free ready ring FIFO ordering across wraparound.
+        let q = DspReadyQueue::new();
+        for i in 0..1024usize {
+            q.push(i);
+            assert_eq!(q.pop(), i);
+        }
+
+        // 3. 6-channel interleaved & deinterleaved 1024-sample convolution + silent IR bypass.
+        let mut base = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), base.len() as u32, 1, 4, 8, &mut dsp),
+            S_OK
+        );
+        let ir = convolve::layout_for(&[0.5, -0.25], BLOCK_SIZE);
+        for deint in [false, true] {
+            let desc = StreamDesc {
+                kind: CONVOLUTION,
+                options: if deint { DEINTERLEAVED } else { 0 },
+                frames: BLOCK_SIZE as u32,
+                channels: 6,
+                ir_floats: ir.len() as u32,
+                ir: ir.as_ptr(),
+            };
+            let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+            assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+            let mut buf = vec![0.0f32; BLOCK_SIZE * 6];
+            for ch in 0..6usize {
+                let amp = (ch + 1) as f32 * 0.25;
+                if deint {
+                    buf[ch * BLOCK_SIZE] = amp;
+                } else {
+                    buf[ch] = amp;
+                }
+            }
+            let cmd = Command {
+                gains: [1.0, 1.0],
+                input: buf.as_ptr(),
+                output: buf.as_mut_ptr(),
+                reserved: 0,
+            };
+            let mut ticket = 0;
+            assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+            while unsafe { &*status }.completed.load(Ordering::Acquire) < ticket {
+                std::thread::yield_now();
+            }
+            for ch in 0..6usize {
+                let amp = (ch + 1) as f32 * 0.25;
+                let (s0, s1) = if deint {
+                    (buf[ch * BLOCK_SIZE], buf[ch * BLOCK_SIZE + 1])
+                } else {
+                    (buf[ch], buf[6 + ch])
+                };
+                assert!((s0 - amp).abs() < 2e-3, "deint={deint} ch={ch} s0={s0}");
+                assert!((s1 - amp * (-0.5)).abs() < 2e-3, "deint={deint} ch={ch} s1={s1}");
+            }
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
+
+        // Silent IR fast-bypass increments bypassed counter and emits zeros.
+        let silent_ir = vec![0.0f32; 2 * BLOCK_512];
+        let silent_desc = make_desc(CONVOLUTION, BLOCK_512 as u32, 2, &silent_ir);
+        let (mut status_s, mut stream_s) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &silent_desc, &mut status_s, &mut stream_s), S_OK);
+        let bypassed_before = DSP_SILENT_IR_BYPASSED.load(Ordering::Relaxed);
+        let input_s = vec![1.0f32; BLOCK_512 * 2];
+        let mut out_s = vec![7.0f32; BLOCK_512 * 2];
+        let cmd_s = Command {
+            gains: [1.0, 1.0],
+            input: input_s.as_ptr(),
+            output: out_s.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut t = 0;
+        assert_eq!(XDspSubmitCommand(stream_s, &cmd_s, &mut t), S_OK);
+        while unsafe { &*status_s }.completed.load(Ordering::Acquire) < t {
+            std::thread::yield_now();
+        }
+        assert!(out_s.iter().all(|&x| x == 0.0));
+        assert!(DSP_SILENT_IR_BYPASSED.load(Ordering::Relaxed) > bypassed_before);
+        assert_eq!(XDspDeactivate(stream_s), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }

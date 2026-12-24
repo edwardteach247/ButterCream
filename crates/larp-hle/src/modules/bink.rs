@@ -27,7 +27,7 @@
 //! the `VICTORY_` switches renamed `LARP_` for this tree.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
@@ -147,8 +147,42 @@ static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 /// Open movies seen so far, and their skip/prime state.
 static MOVIES: std::sync::RwLock<Option<HashMap<usize, SkipState>>> = std::sync::RwLock::new(None);
 
+/// Original `BinkStartAsyncThread` address (0 until bound) for Tier-2 placement.
+static START_ASYNC_THREAD_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+/// Scoped `BinkStartAsyncThread` wrapper: places Bink2 decode threads created
+/// during this call onto Tier-2 CCD1/E-cores (`placement::BinkSpawnScope`) so
+/// in-world TV/billboard/phone videos never preempt RAGE render recorders.
+extern "system" fn start_async_thread(thread_num: i32, thread_param: *const c_void) -> i32 {
+    let orig = START_ASYNC_THREAD_ORIG.load(Ordering::Acquire);
+    if orig == 0 {
+        return 0;
+    }
+    let _scope = super::placement::BinkSpawnScope::enter();
+    // SAFETY: `orig` is the bound `BinkStartAsyncThread(int, const void*) -> int` export.
+    let f: extern "system" fn(i32, *const c_void) -> i32 = unsafe { std::mem::transmute(orig) };
+    f(thread_num, thread_param)
+}
+
+fn is_bink_dll(dll: &str) -> bool {
+    dll.get(..4).is_some_and(|start| start.eq_ignore_ascii_case("bink"))
+}
+
+fn wrap_start_async_thread(dll: &str, name: &str, address: usize) -> usize {
+    if !is_bink_dll(dll) || address == 0 || name != "BinkStartAsyncThread" {
+        return address;
+    }
+    let first = START_ASYNC_THREAD_ORIG.compare_exchange(0, address, Ordering::AcqRel, Ordering::Acquire);
+    if first.is_err_and(|bound| bound != address) {
+        tracing::warn!(dll, name, "a second Bink DLL: async thread placement skipped");
+        return address;
+    }
+    tracing::info!(dll, "bink: wrapped BinkStartAsyncThread for Tier-2 decode thread placement");
+    start_async_thread as *const () as usize
+}
+
 /// The address an import of `dll!name` found at `address` is bound to:
-/// a wrapper when movies are skipped and it is a wrapped Bink export.
+/// a wrapper when movies are skipped or when placing Bink2 async threads.
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     static FROM_ENV: OnceLock<Mode> = OnceLock::new();
     let mode = *FROM_ENV.get_or_init(|| {
@@ -161,6 +195,9 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
         }
         mode
     });
+    if name == "BinkStartAsyncThread" {
+        return wrap_start_async_thread(dll, name, address);
+    }
     wrap_with(mode, dll, name, address)
 }
 
@@ -399,6 +436,49 @@ impl ImportResolver for SkipMovies<'_> {
     }
 }
 
+/// Scoped Bink2 `ImportResolver` wrapper (`W18E-1`, concept from `76-kestrel-next`
+/// `5f33271`): wraps `BinkStartAsyncThread` for Tier-2 CCD1/E-core decode thread
+/// isolation plus optional `LARP_SKIP_BINK`/`LARP_SKIP_INTRO` skipping, keeping
+/// all other DLL imports completely untouched.
+#[allow(dead_code)]
+pub struct VideoImports<'a> {
+    inner: &'a dyn ImportResolver,
+    active: bool,
+}
+
+#[allow(dead_code)]
+impl<'a> VideoImports<'a> {
+    pub fn new(inner: &'a dyn ImportResolver, active: bool) -> Self {
+        Self { inner, active }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+impl ImportResolver for VideoImports<'_> {
+    fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        let found = self.inner.resolve(dll, symbol);
+        if !self.active || !is_bink_dll(dll) {
+            return found;
+        }
+        match (found, symbol) {
+            (
+                Resolution::Found {
+                    address,
+                    provenance: Provenance::Title,
+                },
+                ImportSymbol::Name { name, .. },
+            ) => Resolution::Found {
+                address: wrap(dll, name, address),
+                provenance: Provenance::Title,
+            },
+            (other, _) => other,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,5 +647,45 @@ mod tests {
         assert_eq!(wait(late_ptr, 0, 0, 0), 7);
         close(logo_ptr, 0, 0, 0);
         close(late_ptr, 0, 0, 0);
+    }
+
+    #[test]
+    fn video_imports_wraps_bink_start_async_thread_and_scopes_to_bink_dlls() {
+        struct FakeResolver;
+        impl ImportResolver for FakeResolver {
+            fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+                let addr = match (dll, symbol) {
+                    ("Bink2Scarlett.dll", ImportSymbol::Name { name, .. })
+                        if name == "BinkStartAsyncThread" => 0x5555_0000,
+                    ("other.dll", ImportSymbol::Name { name, .. })
+                        if name == "BinkStartAsyncThread" => 0x6666_0000,
+                    _ => 0x7777_0000,
+                };
+                Resolution::Found { address: addr, provenance: Provenance::Title }
+            }
+        }
+        let fake = FakeResolver;
+        let sym = ImportSymbol::Name { name: "BinkStartAsyncThread".into(), hint: 0 };
+
+        let inactive = VideoImports::new(&fake, false);
+        assert!(!inactive.is_active());
+        assert!(matches!(
+            inactive.resolve("Bink2Scarlett.dll", &sym),
+            Resolution::Found { address: 0x5555_0000, .. }
+        ));
+
+        let active = VideoImports::new(&fake, true);
+        assert!(active.is_active());
+        // Non-Bink DLLs stay completely untouched.
+        assert!(matches!(
+            active.resolve("other.dll", &sym),
+            Resolution::Found { address: 0x6666_0000, .. }
+        ));
+        // Bink DLL gets wrapped onto `start_async_thread`.
+        assert!(matches!(
+            active.resolve("Bink2Scarlett.dll", &sym),
+            Resolution::Found { address, provenance: Provenance::Title }
+                if address == start_async_thread as *const () as usize
+        ));
     }
 }

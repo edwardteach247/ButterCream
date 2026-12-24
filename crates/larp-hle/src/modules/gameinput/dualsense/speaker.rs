@@ -134,6 +134,8 @@ static TV_GROUP: AtomicI32 = AtomicI32::new(-1);
 static CASE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Linear gain applied to `Pad` speaker samples (`LARP_DS_SPEAKER_GAIN_DB`, default `0.0` dB).
 static SPEAKER_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
+/// 1 while the TV/main output send in [`selector_6`] should also run (fail closed = 1).
+static TV_SEND_ON: AtomicU32 = AtomicU32::new(1);
 /// Whether police radio routing is enabled and currently active (`RADIO_ROUTED` read by stub).
 static RADIO_ENABLED: AtomicBool = AtomicBool::new(false);
 static RADIO_ROUTED: AtomicU32 = AtomicU32::new(0);
@@ -142,6 +144,151 @@ static RADIO_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static RADIO_SEEN: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 /// The group's samples from the mixer to the player.
 static RING: Mutex<VecDeque<f32>> = Mutex::new(VecDeque::new());
+
+/// Speaker output routing mode (`LARP_DS_SPEAKER_ROUTE`, `W19A-4` / `W19Q-1C`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpeakerRoute {
+    ControllerOnly,
+    Both,
+    MainOnly,
+}
+
+pub(super) fn parse_speaker_route(speaker_enabled: bool, raw: Option<&str>) -> SpeakerRoute {
+    if !speaker_enabled {
+        return SpeakerRoute::MainOnly;
+    }
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("controller" | "controller_only" | "pad" | "pad_only") => SpeakerRoute::ControllerOnly,
+        Some("main" | "main_only" | "tv" | "off" | "0") => SpeakerRoute::MainOnly,
+        _ => SpeakerRoute::Both,
+    }
+}
+
+fn speaker_route() -> SpeakerRoute {
+    parse_speaker_route(
+        enabled(),
+        std::env::var("LARP_DS_SPEAKER_ROUTE").ok().as_deref(),
+    )
+}
+
+/// Parses DualSense 3.5 mm headphone jack presence from a raw HID input report:
+/// USB report `0x01` stores `status[0]` at byte 54; Bluetooth report `0x31` stores it
+/// at byte 55. Bit `0x01` indicates 3.5 mm headphones plugged in.
+#[allow(dead_code)]
+pub(super) fn parse_ds5_jack_plugged(report: &[u8], bluetooth: bool) -> Option<bool> {
+    let idx = if bluetooth { 55 } else { 54 };
+    report.get(idx).map(|&b| b & 0x01 != 0)
+}
+
+/// Hardware-ID-bound speaker owner state (`W19A-4`, concept from `01-vodka d958b287`).
+/// Fails closed to main WASAPI output when the device is unknown, when multiple wired
+/// DualSense pads make audio binding ambiguous, or when 3.5 mm headphones are plugged in.
+struct Owner {
+    device_id: Option<String>,
+    usb_pad_count: usize,
+    headphones_plugged: Option<bool>,
+    path_confirmed: bool,
+    requested: bool,
+}
+
+impl Owner {
+    const fn none() -> Self {
+        Self {
+            device_id: None,
+            usb_pad_count: 0,
+            headphones_plugged: None,
+            path_confirmed: false,
+            requested: false,
+        }
+    }
+
+    fn effective_routing(&self, route: SpeakerRoute) -> (bool, bool) {
+        let single_bound = self.device_id.is_some() && self.usb_pad_count == 1;
+        let hp_muted = self.headphones_plugged == Some(true);
+        if route == SpeakerRoute::MainOnly || !single_bound || hp_muted {
+            return (false, true);
+        }
+        let speaker_on = self.requested;
+        let skip_main = route == SpeakerRoute::ControllerOnly
+            && speaker_on
+            && self.path_confirmed
+            && self.headphones_plugged == Some(false);
+        (speaker_on, !skip_main)
+    }
+}
+
+static OWNER: Mutex<Owner> = Mutex::new(Owner::none());
+
+#[allow(dead_code)]
+pub(super) fn bind_owner(device_id: Option<String>, usb_pad_count: usize) {
+    let mut owner = lock(&OWNER);
+    if owner.device_id != device_id || owner.usb_pad_count != usb_pad_count {
+        *owner = Owner {
+            device_id,
+            usb_pad_count,
+            headphones_plugged: None,
+            path_confirmed: false,
+            requested: owner.requested,
+        };
+        let (speaker_on, tv_on) = owner.effective_routing(speaker_route());
+        TV_SEND_ON.store(u32::from(tv_on), Ordering::Release);
+        ROUTED.store(u32::from(speaker_on), Ordering::Release);
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn set_headphones(device_id: &str, plugged: bool) {
+    let mut owner = lock(&OWNER);
+    if owner.device_id.as_deref() == Some(device_id) && owner.headphones_plugged != Some(plugged) {
+        owner.headphones_plugged = Some(plugged);
+        let (speaker_on, tv_on) = owner.effective_routing(speaker_route());
+        TV_SEND_ON.store(u32::from(tv_on), Ordering::Release);
+        ROUTED.store(u32::from(speaker_on), Ordering::Release);
+        tracing::info!(
+            plugged,
+            speaker_on,
+            tv_on,
+            "DualSense: speaker: 3.5mm headphone jack state changed"
+        );
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn set_path_confirmed(device_id: &str, confirmed: bool) {
+    let mut owner = lock(&OWNER);
+    if owner.device_id.as_deref() == Some(device_id) && owner.path_confirmed != confirmed {
+        owner.path_confirmed = confirmed;
+        let (speaker_on, tv_on) = owner.effective_routing(speaker_route());
+        TV_SEND_ON.store(u32::from(tv_on), Ordering::Release);
+        ROUTED.store(u32::from(speaker_on), Ordering::Release);
+    }
+}
+
+fn count_wired_dualsense_pads() -> (usize, Option<String>) {
+    let mut ids = Vec::new();
+    for p in super::super::hidwatch::paths(std::time::Duration::from_secs(1)).iter() {
+        let lower = String::from_utf16_lossy(p).to_ascii_lowercase();
+        if !lower.contains("{00001124-")
+            && super::super::playstation::in_path(&lower)
+                == Some(super::super::playstation::Sony::DualSense)
+        {
+            let parts: Vec<&str> = lower.split('#').collect();
+            let base = parts.get(1).copied().unwrap_or(&lower).split("&mi_").next().unwrap_or(&lower);
+            let inst = parts
+                .get(2)
+                .copied()
+                .map(|s| s.rsplit_once('&').map_or(s, |(stem, _)| stem))
+                .unwrap_or("");
+            let id = if inst.is_empty() { base.to_owned() } else { format!("{base}#{inst}") };
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    let count = ids.len();
+    let single = if count == 1 { ids.pop() } else { None };
+    (count, single)
+}
 
 fn off_word(raw: &str) -> bool {
     matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
@@ -422,6 +569,8 @@ extern "system" fn selector_6() {
         "mov ecx, dword ptr [rip + {tv}]",
         "cmp ecx, -1",
         "je 3f",
+        "cmp dword ptr [rip + {tv_on}], 0",
+        "je 3f",
         "vmovaps xmm1, xmm6",
         "lea r8, [rsp + 0x70]",
         "mov r9, rdi",
@@ -433,6 +582,7 @@ extern "system" fn selector_6() {
         id = sym GROUP_ID,
         send = sym SEND_AT,
         tv = sym TV_GROUP,
+        tv_on = sym TV_SEND_ON,
         pan_send = sym PAN_SEND_AT,
         case = sym CASE_AT,
     )
@@ -493,18 +643,47 @@ extern "system" fn radio_update(emitter: usize, a: usize, b: usize, c: usize) ->
 }
 
 /// Whether selector 6 goes to `Pad` now, and the report's audio fields: set
-/// by the player while it plays the pad's USB audio (the speaker's
-/// channel), cleared when it stops.
+/// by the player while it plays the pad's USB audio (the speaker's channel),
+/// cleared when it stops, failing closed to main output on unknown devices,
+/// ambiguous 2+ wired pads, `LARP_DS_SPEAKER_ROUTE=main_only`, or plugged-in
+/// 3.5 mm headphones.
 pub(super) fn route(on: bool) {
-    let on = on && INSTALLED.load(Ordering::Acquire) && GROUP_ID.load(Ordering::Acquire) >= 0;
-    if ROUTED.swap(u32::from(on), Ordering::AcqRel) != u32::from(on) {
-        let radio = u32::from(on && RADIO_ENABLED.load(Ordering::Acquire));
+    let route_mode = speaker_route();
+    let (usb_count, single_id) = if on { count_wired_dualsense_pads() } else { (0, None) };
+    let (effective_on, tv_on) = {
+        let mut owner = lock(&OWNER);
+        owner.requested = on && INSTALLED.load(Ordering::Acquire) && GROUP_ID.load(Ordering::Acquire) >= 0;
+        if on {
+            if usb_count > 1 {
+                tracing::warn!(
+                    usb_count,
+                    "DualSense: speaker: multiple wired pads detected; failing closed to main output"
+                );
+            }
+            if owner.device_id != single_id || owner.usb_pad_count != usb_count {
+                owner.device_id = single_id;
+                owner.usb_pad_count = usb_count;
+                owner.headphones_plugged = None;
+                owner.path_confirmed = false;
+            }
+        } else {
+            *owner = Owner::none();
+        }
+        owner.effective_routing(route_mode)
+    };
+    TV_SEND_ON.store(u32::from(tv_on), Ordering::Release);
+    if ROUTED.swap(u32::from(effective_on), Ordering::AcqRel) != u32::from(effective_on) {
+        let radio = u32::from(effective_on && RADIO_ENABLED.load(Ordering::Acquire));
         if RADIO_ROUTED.swap(radio, Ordering::AcqRel) != radio {
             RADIO_GEN.fetch_add(1, Ordering::Relaxed);
         }
-        if on {
+        if effective_on {
             EVER.store(true, Ordering::Relaxed);
-            tracing::info!("DualSense: speaker: selector 6 (phone, calls, radio) on the pad's speaker and the television, as on the PS5");
+            tracing::info!(
+                ?route_mode,
+                tv_on,
+                "DualSense: speaker: selector 6 bound to single wired pad"
+            );
         } else {
             lock(&RING).clear();
         }
@@ -738,5 +917,48 @@ mod tests {
         assert!(radio_needs_restart(&mut seen, 0x1000, 1));
         assert!(!radio_needs_restart(&mut seen, 0x1000, 1));
         assert!(radio_needs_restart(&mut seen, 0x1000, 2));
+    }
+
+    #[test]
+    fn speaker_route_hardware_owner_and_headphone_jack_fail_closed() {
+        assert_eq!(parse_speaker_route(false, Some("both")), SpeakerRoute::MainOnly);
+        assert_eq!(parse_speaker_route(true, None), SpeakerRoute::Both);
+        assert_eq!(parse_speaker_route(true, Some("controller_only")), SpeakerRoute::ControllerOnly);
+        assert_eq!(parse_speaker_route(true, Some("main_only")), SpeakerRoute::MainOnly);
+
+        // DualSense 3.5 mm jack status byte: USB offset 54, BT offset 55, bit 0x01.
+        let mut usb = [0u8; 64];
+        assert_eq!(parse_ds5_jack_plugged(&usb, false), Some(false));
+        usb[54] = 0x01;
+        assert_eq!(parse_ds5_jack_plugged(&usb, false), Some(true));
+        let mut bt = [0u8; 64];
+        bt[55] = 0x03;
+        assert_eq!(parse_ds5_jack_plugged(&bt, true), Some(true));
+        assert_eq!(parse_ds5_jack_plugged(&[0u8; 10], false), None);
+
+        // Owner fail-closed matrix.
+        let mut owner = Owner::none();
+        owner.requested = true;
+        // Unknown device -> fail closed (speaker off, TV on).
+        assert_eq!(owner.effective_routing(SpeakerRoute::ControllerOnly), (false, true));
+        // Ambiguous 2 wired pads -> fail closed.
+        owner.device_id = Some("vid_054c&pid_0ce6#pad1".into());
+        owner.usb_pad_count = 2;
+        assert_eq!(owner.effective_routing(SpeakerRoute::Both), (false, true));
+        // Single bound pad, jack unknown -> Both plays both, ControllerOnly keeps TV on (fail closed).
+        owner.usb_pad_count = 1;
+        owner.path_confirmed = true;
+        assert_eq!(owner.effective_routing(SpeakerRoute::Both), (true, true));
+        assert_eq!(owner.effective_routing(SpeakerRoute::ControllerOnly), (true, true));
+        // Single bound pad, jack unplugged, path confirmed -> ControllerOnly mutes TV.
+        owner.headphones_plugged = Some(false);
+        assert_eq!(owner.effective_routing(SpeakerRoute::ControllerOnly), (true, false));
+        // 3.5 mm headphones plugged in -> auto-mute controller speaker & keep TV on.
+        owner.headphones_plugged = Some(true);
+        assert_eq!(owner.effective_routing(SpeakerRoute::Both), (false, true));
+        assert_eq!(owner.effective_routing(SpeakerRoute::ControllerOnly), (false, true));
+        // MainOnly always disables controller speaker.
+        owner.headphones_plugged = Some(false);
+        assert_eq!(owner.effective_routing(SpeakerRoute::MainOnly), (false, true));
     }
 }

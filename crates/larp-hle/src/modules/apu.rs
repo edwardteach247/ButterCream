@@ -11,8 +11,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
+use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -265,26 +267,182 @@ pub struct Connection {
     inner: Arc<ConnectionInner>,
 }
 
-struct ApuPool {
-    ready: Mutex<VecDeque<(Arc<ConnectionInner>, usize)>>,
+const APU_RING_CAP: usize = 512;
+
+struct RingSlot<T> {
+    seq: AtomicUsize,
+    val: UnsafeCell<MaybeUninit<T>>,
+}
+
+// SAFETY: synchronized via per-slot `seq` Release/Acquire protocol.
+unsafe impl<T: Send> Sync for RingSlot<T> {}
+
+/// Bounded lock-free Vyukov MPMC ring with Dekker-guarded condvar sleep when idle.
+struct ApuReadyQueue<T> {
+    slots: Box<[RingSlot<T>]>,
+    enqueue_pos: AtomicUsize,
+    dequeue_pos: AtomicUsize,
+    overflow: Mutex<VecDeque<T>>,
+    overflow_len: AtomicUsize,
+    parked: AtomicUsize,
+    wait_mu: Mutex<()>,
     wake: Condvar,
 }
 
-/// Sets priority for the calling APU decode thread (Wave B.1 / Wall V2-6):
-/// defaults to Tier 3 `THREAD_PRIORITY_BELOW_NORMAL` + E-core/bulk placement
-/// so APU decode (15–31% CPU in downtown chaos) NEVER preempts Tier 1
-/// `ABOVE_NORMAL` render/recording/submit threads. Opt in to MMCSS `"Pro Audio"`
-/// explicitly with `LARP_APU_MMCSS=1`.
+impl<T> Drop for ApuReadyQueue<T> {
+    fn drop(&mut self) {
+        while self.try_pop().is_some() {}
+    }
+}
+
+impl<T> ApuReadyQueue<T> {
+    fn new() -> Self {
+        let slots = (0..APU_RING_CAP)
+            .map(|i| RingSlot {
+                seq: AtomicUsize::new(i),
+                val: UnsafeCell::new(MaybeUninit::uninit()),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            slots,
+            enqueue_pos: AtomicUsize::new(0),
+            dequeue_pos: AtomicUsize::new(0),
+            overflow: Mutex::new(VecDeque::new()),
+            overflow_len: AtomicUsize::new(0),
+            parked: AtomicUsize::new(0),
+            wait_mu: Mutex::new(()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn try_push(&self, item: T) -> Result<(), T> {
+        const MASK: usize = APU_RING_CAP - 1;
+        let mut pos = self.enqueue_pos.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[pos & MASK];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos) as isize;
+            if diff == 0 {
+                match self.enqueue_pos.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: this thread exclusively claimed `slot` for `pos`.
+                        unsafe { (*slot.val.get()).write(item) };
+                        slot.seq.store(pos.wrapping_add(1), Ordering::Release);
+                        return Ok(());
+                    }
+                    Err(actual) => pos = actual,
+                }
+            } else if diff < 0 {
+                return Err(item);
+            } else {
+                pos = self.enqueue_pos.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn try_pop(&self) -> Option<T> {
+        const MASK: usize = APU_RING_CAP - 1;
+        let mut pos = self.dequeue_pos.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[pos & MASK];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos.wrapping_add(1)) as isize;
+            if diff == 0 {
+                match self.dequeue_pos.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: producer published `item` with Release on `slot.seq`.
+                        let item = unsafe { (*slot.val.get()).assume_init_read() };
+                        slot.seq.store(pos.wrapping_add(APU_RING_CAP), Ordering::Release);
+                        return Some(item);
+                    }
+                    Err(actual) => pos = actual,
+                }
+            } else if diff < 0 {
+                if self.overflow_len.load(Ordering::Acquire) == 0 {
+                    return None;
+                }
+                let mut ov = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+                let item = ov.pop_front();
+                if item.is_some() {
+                    self.overflow_len.fetch_sub(1, Ordering::Release);
+                }
+                return item;
+            } else {
+                pos = self.dequeue_pos.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn push(&self, item: T) {
+        if let Err(item) = self.try_push(item) {
+            let mut ov = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+            ov.push_back(item);
+            self.overflow_len.fetch_add(1, Ordering::Release);
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.parked.load(Ordering::Acquire) > 0 {
+            let _g = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.wake.notify_one();
+        }
+    }
+
+    fn pop(&self) -> T {
+        loop {
+            for _ in 0..8 {
+                if let Some(item) = self.try_pop() {
+                    return item;
+                }
+                std::hint::spin_loop();
+            }
+            let guard = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.parked.fetch_add(1, Ordering::SeqCst);
+            if let Some(item) = self.try_pop() {
+                self.parked.fetch_sub(1, Ordering::Relaxed);
+                return item;
+            }
+            let _guard = self.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+            self.parked.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Stage 0 counter for `PROCESS` commands dispatched through the async APU ring.
+static APU_ASYNC_BLOCKS: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)]
+pub(crate) fn apu_async_blocks() -> u64 {
+    APU_ASYNC_BLOCKS.load(Ordering::Relaxed)
+}
+
+struct ApuPool {
+    ready: ApuReadyQueue<(Arc<ConnectionInner>, usize)>,
+}
+
+/// Sets priority and affinity for the calling APU coprocessor thread:
+/// pinned via `LARP_AUDIO_CORES=fast|primary|all` (`W19Q-2F`) at
+/// `THREAD_PRIORITY_ABOVE_NORMAL` so Opus/SRC completes well inside the
+/// `5.3 ms` block deadline. Opt in to MMCSS `"Pro Audio"` with `LARP_APU_MMCSS=1`.
 fn register_pro_audio_mmcss() {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
         };
-        super::placement::bulk_thread("apu");
+        super::placement::audio_coproc_thread("apu");
         // SAFETY: calling thread's own pseudo handle.
         unsafe {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         }
         static ON: OnceLock<bool> = OnceLock::new();
         let on = *ON.get_or_init(|| {
@@ -347,8 +505,7 @@ fn apu_pool() -> &'static ApuPool {
     static POOL: OnceLock<Arc<ApuPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         let pool = Arc::new(ApuPool {
-            ready: Mutex::new(VecDeque::new()),
-            wake: Condvar::new(),
+            ready: ApuReadyQueue::new(),
         });
         for i in 0..2usize {
             let p = Arc::clone(&pool);
@@ -359,13 +516,7 @@ fn apu_pool() -> &'static ApuPool {
                     enable_audio_ftz_daz();
                     super::audio::hold_audio_thread_stack("APU worker");
                     loop {
-                        let (conn, stream_idx) = {
-                            let mut q = p.ready.lock().unwrap_or_else(|e| e.into_inner());
-                            while q.is_empty() {
-                                q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
-                            }
-                            q.pop_front().unwrap()
-                        };
+                        let (conn, stream_idx) = p.ready.pop();
                         conn.drain_stream(stream_idx);
                     }
                 });
@@ -374,9 +525,25 @@ fn apu_pool() -> &'static ApuPool {
     })
 }
 
+fn parse_apu_async(coproc: Option<&str>, legacy: Option<&str>) -> bool {
+    if let Some(v) = coproc {
+        return !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no");
+    }
+    legacy.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 fn apu_async_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_APU_ASYNC").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| {
+        let on = parse_apu_async(
+            std::env::var("LARP_AUDIO_ASYNC_COPROC").ok().as_deref(),
+            std::env::var("LARP_APU_ASYNC").ok().as_deref(),
+        );
+        if !on {
+            tracing::info!("audio decoder: async coprocessor disabled (LARP_AUDIO_ASYNC_COPROC=0); synchronous submit");
+        }
+        on
+    })
 }
 
 impl ConnectionInner {
@@ -686,7 +853,17 @@ pub extern "system" fn XApuEnqueueCommand(
         unsafe { total.write(cmds_total) };
     }
     let job = ApuJob { seq, id, cmd };
+    let is_process = matches!(job.cmd, ApuCmd::Process(_));
     if apu_async_enabled() {
+        if is_process {
+            let n = APU_ASYNC_BLOCKS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 {
+                tracing::info!(
+                    apu_async_blocks = n,
+                    "audio coprocessor: async ring active (LARP_AUDIO_ASYNC_COPROC=0 disables)"
+                );
+            }
+        }
         let mut slot = inner.streams[stream].lock().unwrap_or_else(|e| e.into_inner());
         slot.pending.push_back(job);
         let wake = !slot.running;
@@ -695,10 +872,7 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         drop(slot);
         if wake {
-            let pool = apu_pool();
-            let mut ready = pool.ready.lock().unwrap_or_else(|e| e.into_inner());
-            ready.push_back((Arc::clone(inner), stream));
-            pool.wake.notify_one();
+            apu_pool().ready.push((Arc::clone(inner), stream));
         }
     } else {
         let mut slot = inner.streams[stream].lock().unwrap_or_else(|e| e.into_inner());
@@ -2334,6 +2508,90 @@ mod tests {
             { r.frames }
         );
         assert_eq!(r.state & MORE_OUTPUT_AVAILABLE, 0);
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn async_coproc_ring_ordering_and_kill_switch() {
+        assert!(parse_apu_async(None, None));
+        assert!(!parse_apu_async(Some("0"), None));
+        assert!(!parse_apu_async(None, Some("0")));
+        assert!(parse_apu_async(Some("1"), Some("0")));
+
+        // Verify Vyukov lock-free ring FIFO ordering across wraparound and concurrent producers.
+        let ring = Arc::new(ApuReadyQueue::new());
+        for i in 0..1024usize {
+            ring.push(i);
+            assert_eq!(ring.pop(), i);
+        }
+        let total = 2000usize;
+        let producers = 4usize;
+        let per = total / producers;
+        let r_cons = Arc::clone(&ring);
+        let cons = std::thread::spawn(move || {
+            let mut out = Vec::with_capacity(total);
+            for _ in 0..total {
+                out.push(r_cons.pop());
+            }
+            out
+        });
+        std::thread::scope(|s| {
+            for p in 0..producers {
+                let r_prod = Arc::clone(&ring);
+                s.spawn(move || {
+                    for k in 0..per {
+                        r_prod.push(p * per + k);
+                    }
+                });
+            }
+        });
+        let mut got = cons.join().unwrap();
+        got.sort_unstable();
+        assert_eq!(got, (0..total).collect::<Vec<_>>());
+
+        // End-to-end async multi-stream signal/event ordering on `XApuEnqueueCommand`.
+        let before = apu_async_blocks();
+        let (handle, mem) = connect(CONVERT_PCM, 256, RESULT_EVENT);
+        let act0 = activate(0, 1, 1.0);
+        let act1 = activate(1, 1, 1.0);
+        assert_eq!(XApuEnqueueCommand(handle, &act0.id, std::ptr::null_mut()), S_OK);
+        assert_eq!(XApuEnqueueCommand(handle, &act1.id, std::ptr::null_mut()), S_OK);
+        let e_act0 = dequeue_wait(handle).error;
+        let e_act1 = dequeue_wait(handle).error;
+        assert_eq!(e_act0, S_OK);
+        assert_eq!(e_act1, S_OK);
+        let pcm = [0.5f32; 256];
+        let pcm_bytes = unsafe { std::slice::from_raw_parts(pcm.as_ptr().cast::<u8>(), 256 * 4) };
+        unsafe { std::ptr::copy_nonoverlapping(pcm_bytes.as_ptr(), mem, pcm_bytes.len()) };
+        for seq in 0..2u32 {
+            let p = Process {
+                id: CommandId {
+                    kind: PROCESS,
+                    stream: seq,
+                    sequence: 100 + seq,
+                    options: SIGNAL | FLUSH,
+                    context: u64::from(seq),
+                },
+                pitch_ramp: 0.0,
+                target_pitch: 1.0,
+                first_frame: 0,
+                frame_count: 256,
+                input_length: (256 * 4) as u32,
+                input: mem,
+                output_length: (256 * 4) as u32,
+                output: unsafe { mem.add(0x1000 + seq as usize * 0x1000) },
+            };
+            assert_eq!(XApuEnqueueCommand(handle, &p.id, std::ptr::null_mut()), S_OK);
+        }
+        let r0 = dequeue_wait(handle);
+        let r1 = dequeue_wait(handle);
+        let s0 = unsafe { std::ptr::addr_of!(r0.id.sequence).read_unaligned() };
+        let s1 = unsafe { std::ptr::addr_of!(r1.id.sequence).read_unaligned() };
+        let (e0, e1) = (r0.error, r1.error);
+        assert_eq!((s0, s1), (100, 101));
+        assert_eq!(e0, S_OK);
+        assert_eq!(e1, S_OK);
+        assert!(apu_async_blocks() >= before + 2);
         assert_eq!(XApuDisconnect(handle), S_OK);
     }
 }

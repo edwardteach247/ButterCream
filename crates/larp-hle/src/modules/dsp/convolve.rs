@@ -1992,6 +1992,10 @@ fn gather_tile_32(src: &[f32], re: &mut [f32], im: &mut [f32]) {
     }
 }
 
+/// Threshold below which every partition spectrum bin is treated as zero-energy
+/// silence (`WL2-L1 #3`, clean-room silent-IR fast bypass).
+pub(super) const SILENT_IR_BYPASS_EPS: f32 = 1e-12;
+
 /// Immutable partitioned frequency-domain impulse response shared across channels
 /// and cached across repeated stream activations.
 pub(super) struct IrSpectrum {
@@ -1999,6 +2003,9 @@ pub(super) struct IrSpectrum {
     stride: usize,
     tile_stride: usize,
     pub(super) parts: usize,
+    /// True when every finite bin across all valid partitions satisfies `max_abs <= 1e-12`,
+    /// letting `Convolver` skip FFT/MAC/IFFT entirely and emit zeros.
+    pub(super) silent: bool,
     #[cfg(test)]
     pub(super) valid_blocks: usize,
     /// RAII working-set pins (`LARP_AUDIO_LOCK=1|report`, `W12E-5e`); declared BEFORE
@@ -2048,6 +2055,7 @@ impl IrSpectrum {
         let tile_stride = tile_parts * TILE_PART_FLOATS;
         let mut h_tiled = AlignedF32Buf::zeroed(tiles * tile_stride);
         let mut nonzero = vec![false; parts];
+        let mut max_abs = 0.0f32;
         for k in 0..blocks {
             let win = &ir[k * fft_size..(k + 1) * fft_size];
             let base = k * stride;
@@ -2064,10 +2072,12 @@ impl IrSpectrum {
                 let off = lane & 7;
                 h_tiled[dst + off] = fr;
                 h_tiled[dst + 8 + off] = fi;
-                any |= fr != 0.0 || fi != 0.0;
+                max_abs = max_abs.max(fr.abs()).max(fi.abs());
+                any |= fr.abs() > SILENT_IR_BYPASS_EPS || fi.abs() > SILENT_IR_BYPASS_EPS;
             }
             nonzero[k] = any;
         }
+        let silent = max_abs <= SILENT_IR_BYPASS_EPS;
         let mut pins = Vec::new();
         for (ptr, bytes) in [
             (h_re.as_ptr().cast::<u8>(), std::mem::size_of_val(h_re.as_slice())),
@@ -2083,6 +2093,7 @@ impl IrSpectrum {
             stride,
             tile_stride,
             parts,
+            silent,
             #[cfg(test)]
             valid_blocks,
             _pins: pins,
@@ -2195,6 +2206,11 @@ impl Convolver {
         self.dense_synced = true;
     }
 
+    /// Returns true if the parsed IR spectrum has zero usable energy (`max_abs <= 1e-12`).
+    pub(super) fn is_silent(&self) -> bool {
+        self.ir.silent
+    }
+
     #[cfg(test)]
     pub(super) fn spectrum_ptr(&self) -> *const IrSpectrum {
         Arc::as_ptr(&self.ir)
@@ -2217,6 +2233,11 @@ impl Convolver {
 
     fn process_with(&mut self, input: &[f32], output: &mut [f32], gain: f32, kernels: FloatKernels) {
         let b = self.ir.block;
+        let out_n = output.len().min(b);
+        if self.ir.silent {
+            zero_f32(&mut output[..out_n]);
+            return;
+        }
         let stride = self.ir.stride;
         let n = 2 * b;
         let half_b = b / 2;
@@ -2338,7 +2359,6 @@ impl Convolver {
             }
         }
 
-        let out_n = output.len().min(b);
         if self.active_inputs == 0 {
             zero_f32(&mut output[..out_n]);
             return;
@@ -2760,5 +2780,33 @@ mod tests {
             assert_eq!(read_mxcsr(), mid);
         }
         assert_eq!(read_mxcsr(), orig);
+    }
+
+    #[test]
+    fn silent_ir_fast_bypass_skips_fft_and_outputs_zeros() {
+        for block in [512usize, 1024] {
+            let fft_size = 2 * block;
+            let mut near_zero = vec![0.0f32; fft_size];
+            near_zero[2] = SILENT_IR_BYPASS_EPS;
+            near_zero[5] = -SILENT_IR_BYPASS_EPS * 0.5;
+            let spec = IrSpectrum::parse(&near_zero, block).expect("parse near-zero IR");
+            assert!(spec.silent, "block {block}: expected silent=true");
+            let mut conv = Convolver::from_spectrum(spec);
+            assert!(conv.is_silent());
+            let input = vec![1.0f32; block];
+            let mut out = vec![42.0f32; block];
+            conv.process(&input, &mut out, 2.0);
+            assert!(out.iter().all(|&s| s == 0.0));
+            assert_eq!(conv.active_inputs, 0, "silent IR must bypass FFT input push");
+
+            // Slightly above threshold must NOT bypass.
+            let mut active = vec![0.0f32; fft_size];
+            active[2] = SILENT_IR_BYPASS_EPS * 10.0;
+            let spec_active = IrSpectrum::parse(&active, block).expect("parse active IR");
+            assert!(!spec_active.silent);
+            let mut conv_active = Convolver::from_spectrum(spec_active);
+            conv_active.process(&input, &mut out, 2.0);
+            assert!(conv_active.active_inputs > 0);
+        }
     }
 }

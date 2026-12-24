@@ -705,6 +705,16 @@ mod player {
         fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
         pid: 14,
     };
+    /// `PKEY_Device_InstanceId` (matches Windows PnP USB hardware device ID).
+    const INSTANCE_ID: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x78c34fc8_104a_4aca_9ea4_524d52996e57),
+        pid: 256,
+    };
+    /// `PKEY_Device_ContainerId` (links HID & USB audio child functions of the same physical pad).
+    const CONTAINER_ID: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x8c7ed206_3f8a_4827_b3ab_ae9e1faefc6c),
+        pid: 2,
+    };
     /// Buffer asked of WASAPI and how full we keep it (100 ns units / frames).
     const BUFFER_HNS: i64 = 400_000;
     const TARGET_FRAMES: u32 = RATE / 1000 * 25;
@@ -721,22 +731,35 @@ mod player {
             return;
         }
         let mut announced = false;
+        let mut ambiguous_announced = false;
         let mut since = Instant::now();
         while !super::STOPPING.load(Ordering::Acquire) {
             let seen = super::super::hidwatch::changes();
-            let usb_dualsense = super::super::hidwatch::paths(Duration::from_secs(1))
-                .iter()
-                .any(|p| {
-                    let lower = String::from_utf16_lossy(p).to_ascii_lowercase();
-                    !lower.contains("{00001124-")
-                        && super::super::playstation::in_path(&lower)
-                            == Some(super::super::playstation::Sony::DualSense)
-                });
-            if usb_dualsense {
+            let usb_ids = connected_usb_dualsense_ids(
+                super::super::hidwatch::paths(Duration::from_secs(1)).iter().map(|p| String::from_utf16_lossy(p)),
+            );
+            if usb_ids.len() > 1 {
+                if !ambiguous_announced {
+                    tracing::warn!(
+                        count = usb_ids.len(),
+                        "haptics: ambiguous multiple wired DualSense pads connected; failing closed to main WASAPI output"
+                    );
+                    ambiguous_announced = true;
+                }
+            } else if usb_ids.len() == 1 {
+                ambiguous_announced = false;
+                let bound_hw_id = &usb_ids[0];
                 // SAFETY: COM calls with parameters built here.
-                match unsafe { find() } {
-                    Ok(Some((device, name))) => {
+                match unsafe { find(bound_hw_id) } {
+                    Ok(Some((device, name, endpoint_id))) => {
                         announced = false;
+                        tracing::info!(
+                            name,
+                            endpoint_id,
+                            hw_id = bound_hw_id,
+                            route = ?speaker_route_from_env(),
+                            "haptics: bound DualSense USB audio endpoint by hardware device ID"
+                        );
                         // SAFETY: as above.
                         if let Err(e) = unsafe { play(&device, &name) } {
                             tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
@@ -745,13 +768,16 @@ mod player {
                     }
                     Ok(None) if !announced => {
                         tracing::warn!(
-                            "haptics: no 4-channel DualSense audio endpoint (connect it by USB); waiting for HID changes"
+                            hw_id = bound_hw_id,
+                            "haptics: no hardware-ID-verified 4-channel DualSense audio endpoint; failing closed to main WASAPI output"
                         );
                         announced = true;
                     }
                     Ok(None) => {}
                     Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
                 }
+            } else {
+                ambiguous_announced = false;
             }
             if let Some(ring) = lock().as_mut() {
                 ring.clear();
@@ -765,14 +791,157 @@ mod player {
         }
     }
 
+    /// Speaker output routing mode (`LARP_DS_SPEAKER_ROUTE`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum SpeakerRoute {
+        ControllerOnly,
+        Both,
+        MainOnly,
+    }
+
+    pub(super) fn parse_speaker_route(raw: Option<&str>) -> SpeakerRoute {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("controller" | "controller_only" | "pad" | "pad_only") => SpeakerRoute::ControllerOnly,
+            Some("main" | "main_only" | "tv" | "off" | "0") => SpeakerRoute::MainOnly,
+            _ => SpeakerRoute::Both,
+        }
+    }
+
+    fn speaker_route_from_env() -> SpeakerRoute {
+        parse_speaker_route(std::env::var("LARP_DS_SPEAKER_ROUTE").ok().as_deref())
+    }
+
+    /// Extracts a normalized physical USB DualSense hardware identity from a HID
+    /// device interface path (stripping per-interface MI/collection suffixes so
+    /// multiple interfaces of the same physical pad collapse to 1 unique ID).
+    pub(super) fn usb_dualsense_hw_id(path: &str) -> Option<String> {
+        let lower = path.to_ascii_lowercase();
+        if lower.contains("{00001124-")
+            || super::super::playstation::in_path(&lower)
+                != Some(super::super::playstation::Sony::DualSense)
+        {
+            return None;
+        }
+        // Typical Windows HID path: `\\?\hid#vid_054c&pid_0ce6&mi_03#8&abc123&0&0000#{...}`.
+        let parts: Vec<&str> = lower.split('#').collect();
+        let vid_pid = parts.get(1).copied().unwrap_or(&lower);
+        let base_vid_pid = vid_pid
+            .split("&mi_")
+            .next()
+            .unwrap_or(vid_pid);
+        let instance = parts
+            .get(2)
+            .copied()
+            .map(|inst| inst.rsplit_once('&').map_or(inst, |(stem, _)| stem))
+            .unwrap_or("");
+        if instance.is_empty() {
+            Some(base_vid_pid.to_owned())
+        } else {
+            Some(format!("{base_vid_pid}#{instance}"))
+        }
+    }
+
+    /// Collects deduplicated physical USB DualSense hardware IDs across all HID paths.
+    pub(super) fn connected_usb_dualsense_ids<I, S>(paths: I) -> Vec<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut ids = Vec::new();
+        for p in paths {
+            if let Some(id) = usb_dualsense_hw_id(p.as_ref())
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// Metadata extracted for strict hardware-ID audio endpoint binding (`W19A-4`).
+    #[derive(Clone, Debug)]
+    pub(super) struct EndpointCandidate {
+        pub(super) name: String,
+        pub(super) endpoint_id: String,
+        pub(super) instance_id: String,
+    }
+
+    /// Returns true if an audio endpoint's PnP `instance_id` or `endpoint_id`
+    /// identifies a genuine Sony USB DualSense / DualSense Edge audio function.
+    pub(super) fn is_verified_dualsense_hw_id(instance_id: &str, endpoint_id: &str, expected_hw_id: &str) -> bool {
+        if endpoint_id.is_empty() || expected_hw_id.is_empty() {
+            return false;
+        }
+        let inst = instance_id.to_ascii_lowercase();
+        let expected_vid_pid = expected_hw_id
+            .split('#')
+            .next()
+            .unwrap_or(expected_hw_id)
+            .to_ascii_lowercase();
+        if inst.is_empty() {
+            return false;
+        }
+        inst.contains("vid_054c")
+            && (inst.contains("pid_0ce6") || inst.contains("pid_0df2"))
+            && inst.contains(&expected_vid_pid)
+    }
+
     /// Whether an endpoint name is the controller's.
     pub(super) fn is_dualsense(name: &str) -> bool {
         name.contains("DualSense") || name.contains("Wireless Controller")
     }
 
+    /// Strict hardware-ID-bound endpoint selection (`W19A-4` fail-closed):
+    /// accepts a candidate ONLY when `usb_pad_count == 1`, its PnP hardware ID
+    /// matches the live wired DualSense (`VID_054C` `PID_0CE6`/`0DF2`), it has a
+    /// non-empty unique `endpoint_id`, and probing returns exactly 4 channels.
+    pub(super) fn select_bound_endpoint<D, E, I, F>(
+        usb_pad_count: usize,
+        expected_hw_id: &str,
+        candidates: I,
+        mut probe_channels: F,
+    ) -> Option<(D, EndpointCandidate)>
+    where
+        I: IntoIterator<Item = (D, EndpointCandidate)>,
+        F: FnMut(&D, &EndpointCandidate) -> Result<u16, E>,
+        E: std::fmt::Display,
+    {
+        if usb_pad_count != 1 || expected_hw_id.is_empty() {
+            return None;
+        }
+        let mut matched: Option<(D, EndpointCandidate)> = None;
+        for (device, info) in candidates {
+            if !is_dualsense(&info.name)
+                || !is_verified_dualsense_hw_id(&info.instance_id, &info.endpoint_id, expected_hw_id)
+            {
+                continue;
+            }
+            match probe_channels(&device, &info) {
+                Ok(4) => {
+                    if matched.is_some() {
+                        tracing::warn!(
+                            hw_id = expected_hw_id,
+                            "haptics: multiple 4-channel endpoints matched one DualSense hardware ID; failing closed"
+                        );
+                        return None;
+                    }
+                    matched = Some((device, info));
+                }
+                Ok(channels) => {
+                    tracing::debug!(name = info.name, channels, "haptics: skipping non-4-channel controller endpoint");
+                }
+                Err(error) => {
+                    tracing::debug!(name = info.name, %error, "haptics: skipping unavailable controller endpoint");
+                }
+            }
+        }
+        matched
+    }
+
     /// Picks the first matching DualSense candidate whose probed channel count
     /// is 4, skipping non-DualSense endpoints and any candidate whose probe
     /// fails (e.g. a stale or asleep Bluetooth "Wireless Controller" endpoint).
+    #[cfg(test)]
     pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
     where
         I: IntoIterator<Item = (D, String)>,
@@ -796,36 +965,57 @@ mod player {
         None
     }
 
-    /// The controller's endpoint: a render endpoint by its name, with 4 channels.
-    unsafe fn find() -> windows::core::Result<Option<(IMMDevice, String)>> {
-        // SAFETY: COM calls with parameters built here; the property and the
-        // mix format are read, then freed.
+    /// The controller's endpoint: bound strictly by hardware device ID to one
+    /// live wired DualSense with 4 channels (fail closed on unknown/ambiguous).
+    unsafe fn find(expected_hw_id: &str) -> windows::core::Result<Option<(IMMDevice, String, String)>> {
+        // SAFETY: COM calls with parameters built here; properties and mix
+        // format are read, then freed.
         unsafe {
             let devices: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let list = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
             let count = list.GetCount()?;
             let mut candidates = Vec::with_capacity(count as usize);
-            for i in 0..count {
-                let Ok(device) = list.Item(i) else {
-                    continue;
-                };
-                let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
-                    continue;
-                };
-                let Ok(mut value) = store.GetValue(&FRIENDLY_NAME) else {
-                    continue;
+            let read_str_prop = |store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore, key: &PROPERTYKEY| -> String {
+                let Ok(mut value) = store.GetValue(key) else {
+                    return String::new();
                 };
                 let inner = &value.Anonymous.Anonymous;
-                let name = if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
+                let s = if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
                     inner.Anonymous.pwszVal.to_string().unwrap_or_default()
                 } else {
                     String::new()
                 };
                 let _ = PropVariantClear(&mut value);
-                candidates.push((device, name));
+                s
+            };
+            for i in 0..count {
+                let Ok(device) = list.Item(i) else {
+                    continue;
+                };
+                let Ok(id_pwstr) = device.GetId() else {
+                    continue;
+                };
+                let endpoint_id = id_pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(id_pwstr.as_ptr() as *const _));
+                let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
+                    continue;
+                };
+                let name = read_str_prop(&store, &FRIENDLY_NAME);
+                let mut instance_id = read_str_prop(&store, &INSTANCE_ID);
+                if instance_id.is_empty() {
+                    instance_id = read_str_prop(&store, &CONTAINER_ID);
+                }
+                candidates.push((
+                    device,
+                    EndpointCandidate {
+                        name,
+                        endpoint_id,
+                        instance_id,
+                    },
+                ));
             }
-            Ok(select_endpoint(candidates, |device, _| {
+            Ok(select_bound_endpoint(1, expected_hw_id, candidates, |device, _| {
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
                 let format = client.GetMixFormat()?;
                 if format.is_null() {
@@ -834,7 +1024,8 @@ mod player {
                 let channels = (*format).nChannels;
                 CoTaskMemFree(Some(format as *const _));
                 Ok::<u16, windows::core::Error>(channels)
-            }))
+            })
+            .map(|(device, info)| (device, info.name, info.endpoint_id)))
         }
     }
 
@@ -1174,5 +1365,65 @@ mod tests {
         ));
         assert!(player::is_dualsense("Speakers (Wireless Controller)"));
         assert!(!player::is_dualsense("Speakers (Realtek(R) Audio)"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hardware_id_binding_fails_closed_on_unknown_or_ambiguous_dualsense() {
+        use player::{
+            EndpointCandidate, SpeakerRoute, connected_usb_dualsense_ids, parse_speaker_route,
+            select_bound_endpoint,
+        };
+        assert_eq!(parse_speaker_route(None), SpeakerRoute::Both);
+        assert_eq!(parse_speaker_route(Some("controller_only")), SpeakerRoute::ControllerOnly);
+        assert_eq!(parse_speaker_route(Some("main_only")), SpeakerRoute::MainOnly);
+
+        let pad1_if0 = r"\\?\hid#vid_054c&pid_0ce6&mi_03#8&1111aaaa&0&0000#{4d1e55b2}";
+        let pad1_if1 = r"\\?\hid#vid_054c&pid_0ce6&mi_03#8&1111aaaa&0&0001#{4d1e55b2}";
+        let pad2 = r"\\?\hid#vid_054c&pid_0df2&mi_03#8&2222bbbb&0&0000#{4d1e55b2}";
+        let bt_pad = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#9&abc";
+
+        // Same physical USB pad across multiple HID interfaces deduplicates to 1.
+        let one = connected_usb_dualsense_ids([pad1_if0, pad1_if1, bt_pad]);
+        assert_eq!(one.len(), 1);
+        // Two wired DualSense pads produce 2 distinct hardware IDs -> ambiguous.
+        let two = connected_usb_dualsense_ids([pad1_if0, pad2]);
+        assert_eq!(two.len(), 2);
+
+        let good_cand = (
+            1u32,
+            EndpointCandidate {
+                name: "Speakers (DualSense Wireless Controller)".into(),
+                endpoint_id: "{0.0.0.00000000}.{pad-1}".into(),
+                instance_id: r"USB\VID_054C&PID_0CE6&MI_00\7&1111AAAA&0&0000".into(),
+            },
+        );
+        let unknown_cand = (
+            2u32,
+            EndpointCandidate {
+                name: "Speakers (DualSense Wireless Controller)".into(),
+                endpoint_id: "{0.0.0.00000000}.{spoof}".into(),
+                instance_id: r"BTHENUM\VID_9999&PID_0001\0".into(),
+            },
+        );
+        // Valid single pad binds cleanly.
+        assert_eq!(
+            select_bound_endpoint(1, &one[0], [unknown_cand.clone(), good_cand.clone()], |_, _| Ok::<u16, &str>(4))
+                .map(|(d, _)| d),
+            Some(1)
+        );
+        // Unknown device fails closed.
+        assert!(
+            select_bound_endpoint(1, &one[0], [unknown_cand], |_, _| Ok::<u16, &str>(4)).is_none()
+        );
+        // Two wired pads (ambiguous) fail closed to main WASAPI output.
+        assert!(
+            select_bound_endpoint(2, &one[0], [good_cand.clone()], |_, _| Ok::<u16, &str>(4)).is_none()
+        );
+        // Two 4-ch endpoints matching one ID fail closed.
+        let dup_cand = (3u32, good_cand.1.clone());
+        assert!(
+            select_bound_endpoint(1, &one[0], [good_cand, dup_cand], |_, _| Ok::<u16, &str>(4)).is_none()
+        );
     }
 }
