@@ -867,6 +867,19 @@ impl Module {
         }
     }
 
+    /// Exact IEEE-754 binary32 product bits when one factor is `±0.0f` (`zero_bits`)
+    /// and the other factor has known bits `other_bits`.
+    pub(crate) fn fold_f32_mul_zero(zero_bits: u32, other_bits: u32) -> u32 {
+        let mag = other_bits & 0x7FFF_FFFF;
+        if mag < 0x7F80_0000 {
+            (zero_bits ^ other_bits) & 0x8000_0000
+        } else if mag == 0x7F80_0000 {
+            0x7FC0_0000
+        } else {
+            other_bits | 0x0040_0000
+        }
+    }
+
     /// Emits the signed-zero select guard around `raw = a + b` (or `a - b`) when
     /// one operand is `±0.0h` (`zero_bits`) and `other` is the other operand.
     pub(crate) fn emit_half_zero_sum_guard(
@@ -1875,7 +1888,7 @@ impl Module {
     /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
     /// non-finite-producing op (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or
     /// a non-finite constant), traced up to `depth` hops through selects, phis,
-    /// bitcasts, negations, and `fabs`.
+    /// bitcasts, negations, constant scales, and `fabs`.
     pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
         match v {
             V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
@@ -1900,6 +1913,21 @@ impl Module {
                         } else {
                             false
                         }
+                    }
+                    // Scaling an infinite reciprocal still leaves a non-finite value.
+                    // Keep the legacy `0*inf=0` zero guard when a later mask multiplies
+                    // it by zero (`WL2-D1 #4715`).
+                    Op::Bin(Bin::Mul, a, b)
+                        if depth > 0
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && (matches!(a, V::Const(_)) || matches!(b, V::Const(_))) =>
+                    {
+                        let prop = self.may_be_non_finite(*a, depth - 1)
+                            || self.may_be_non_finite(*b, depth - 1);
+                        if prop {
+                            opt::record_f32_zero_mul_propagated(1);
+                        }
+                        prop
                     }
                     Op::Bin(Bin::Sub, a, b)
                         if depth > 0

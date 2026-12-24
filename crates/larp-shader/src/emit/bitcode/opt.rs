@@ -218,12 +218,40 @@ pub(crate) fn hoist_loops_enabled() -> bool {
     hoist_loops_for(asked, crate::emit::by_hash::current_hash())
 }
 
-/// `V7-D2`: `LARP_RETIRE_PROFILE_PINS=1` (or `LARP_PROFILES_AUTO_BUDGET=1`, default OFF
-/// for safe A/B testing with `visual-guard` + `CardTimes`) retires the 36 redundant
-/// `by_hash/profiles.rs` pins already covered by `OptProfile::Auto`'s generalized
-/// register-pressure budgeting (`23 AggressiveSinkRematWide + 10 WideLoads + 3 BalancedRematWide`).
-/// `LARP_PROFILES_AUTO_BUDGET=1` additionally preserves the 5 replacement-overlapping
-/// hashes in that set (`2561af95`, `48e74d16`, `940c2635`, `d9fcb8a4`, `df11dcd0`).
+/// `FN2-SHD.1`: ALL **97/97** unique `by_hash/profiles.rs` hashes (strictly sorted).
+/// Retired by default onto `OptProfile::Auto`'s continuous per-loop / per-function
+/// VGPR pressure budgeter (`active_profile_pins() == 0` under default config).
+/// `LARP_RETIRE_PROFILE_PINS=0` restores all 97 pins for `shader_ab ~b` validation.
+const ALL_PROFILE_PINS: &[u64] = &[
+    0x02ff12078399abd9, 0x093c64546c55554e, 0x0a2ea81ca59d6510, 0x0a5ecfee6b79e13b,
+    0x117143a278e9a631, 0x19acd330dacc8f32, 0x1af4a50c7fb40c97, 0x1c8165626a581de4,
+    0x1cd9bc634417a981, 0x20b78ee12ecdb57d, 0x21e71a8255a23fba, 0x231d2daa66789312,
+    0x2561af9577c47289, 0x2932083e85355dab, 0x2dc364df5d3278b8, 0x3084ebdc38f9b9ec,
+    0x31d703207b51549a, 0x321d411b20a35ef9, 0x3488a0567a9d10df, 0x348e1e8c414c7eca,
+    0x34b1a6c42a5041a5, 0x3711fdad456538a1, 0x398971d1222d8f95, 0x407e2119439e40e1,
+    0x42b6510162772158, 0x481d8caa494c661c, 0x488b12f581b37bfc, 0x48e74d16cbfa45e3,
+    0x4cde906781d9b043, 0x4e1ca5001eccbd27, 0x4ee6e34d8e008c63, 0x51143b3b48a006c2,
+    0x56a84ca73fca9a9c, 0x5929399907657ce3, 0x5a51983c7d66607b, 0x5a85914b4dbf77fa,
+    0x5b6eed17c131f881, 0x5cf00dc39042edaf, 0x5e3dd99e0f067aee, 0x6318f669e4f17d65,
+    0x660814153af43185, 0x6695d7f5e3f6d351, 0x6a17862db2c70793, 0x6bb493a39685ddcc,
+    0x776d835da5ffa646, 0x7842e2ce8ccd9280, 0x78a7a69c077ecfdc, 0x7a071f906f98311b,
+    0x818a9a0ec6a53abb, 0x87df99711607dd60, 0x8bbcbda6008eaa37, 0x8c8f0165ddd5199d,
+    0x8cb27ccf2d50c606, 0x8fc72d8fa74c12f0, 0x90fe2f65e9e589b5, 0x915ed81ea580a276,
+    0x919bafe017d59512, 0x919d6cf07d39b9f8, 0x922e1d0ee1e19a85, 0x940c2635dc1312f4,
+    0x94d281151ca58b4f, 0x982f3cccd5c04294, 0x9938c251a313fe28, 0x9a6eb0b35e956927,
+    0x9be0368502fe75a0, 0x9c15f00bc28065f6, 0xa0f0a3c97bd2074d, 0xa3d1a26ad0c8c2cd,
+    0xa53a7977fe762268, 0xa76402b7158613cf, 0xa944b2f732760372, 0xab5455fc6abb804f,
+    0xafa8b72f7a6e0236, 0xb36c288fccc767b0, 0xb6df66af105d8b2d, 0xb8ca32a6899b87fb,
+    0xbad01f53f53248e5, 0xbba90b2f0ff2eada, 0xbc6ca78d5425c179, 0xbe6ce5d849d51127,
+    0xc1d64482b14e4034, 0xc7feccae4e01e454, 0xc9da71da40af2e28, 0xcd5aaf9ca7c2d8ee,
+    0xcf7a9d328289d2a8, 0xd6dba265fd10bc2b, 0xd9978c76c746d809, 0xd9fcb8a4425fc59b,
+    0xdf11dcd012cd7382, 0xdf4b2c7798c14c90, 0xe5a6ec7657990b89, 0xea2eadde55090b27,
+    0xed734c953c0eac78, 0xef5409053e14aa82, 0xf133e35efed2a48a, 0xf8f50ab85e7b10bb,
+    0xff2afa5e9a460ff0,
+];
+
+/// `V7-D2` historical 36-pin subset of `ALL_PROFILE_PINS` retained for
+/// `LARP_RETIRE_PROFILE_PINS=0 LARP_PROFILES_AUTO_BUDGET=1` differential testing.
 const RETIRED_PIN_CANDIDATES: &[u64] = &[
     0x02ff12078399abd9, 0x0a2ea81ca59d6510, 0x19acd330dacc8f32, 0x2561af9577c47289,
     0x2932083e85355dab, 0x3488a0567a9d10df, 0x34b1a6c42a5041a5, 0x407e2119439e40e1,
@@ -237,13 +265,23 @@ const RETIRED_PIN_CANDIDATES: &[u64] = &[
 ];
 
 /// Hashes in `RETIRED_PIN_CANDIDATES` that also have entries in `shaders/replace/`.
-/// Kept pinned under `LARP_PROFILES_AUTO_BUDGET=1` until replacement retirement completes.
+/// Kept pinned under `LARP_RETIRE_PROFILE_PINS=0 LARP_PROFILES_AUTO_BUDGET=1`.
 const REPLACE_OVERLAP_PINS: &[u64] = &[
     0x2561af9577c47289, 0x48e74d16cbfa45e3, 0x940c2635dc1312f4, 0xd9fcb8a4425fc59b,
     0xdf11dcd012cd7382,
 ];
 
 static RETIRED_PINS_HIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PROFILE_PINS_RETIRED_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static VGPR_BUDGET_TUNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static F32_ZERO_MUL_PROPAGATED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static MESH_FOLD_CDEP_APPLIED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static DXIL_DEAD_RESOURCES_PRUNED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FN2_SHD1_STAGE0_LOGGED: std::sync::Once = std::sync::Once::new();
 static PROFILES_AUTO_BUDGET_APPLIED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static PROFILES_AUTO_BUDGET_APPLIED_LOGGED: std::sync::Once = std::sync::Once::new();
@@ -259,6 +297,37 @@ static WAVEC_LDS_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 static CBUFFER_ROWS_FUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LOOP_GUARD_BREAKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WAVEC_IR_STAGE0_LOGGED: std::sync::Once = std::sync::Once::new();
+
+pub(super) fn record_f32_zero_mul_propagated(n: u64) {
+    F32_ZERO_MUL_PROPAGATED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn record_mesh_fold_cdep_applied(n: u64) {
+    MESH_FOLD_CDEP_APPLIED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Always-on Stage 0 counters for `FN2-SHD.1`:
+/// `(profile_pins_retired_hits, vgpr_budget_tuned, f32_zero_mul_propagated, mesh_fold_cdep_applied, dxil_dead_resources_pruned)`.
+pub fn fn2_shd1_stage0_stats() -> (u64, u64, u64, u64, u64) {
+    (
+        PROFILE_PINS_RETIRED_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        VGPR_BUDGET_TUNED.load(std::sync::atomic::Ordering::Relaxed),
+        F32_ZERO_MUL_PROPAGATED.load(std::sync::atomic::Ordering::Relaxed),
+        MESH_FOLD_CDEP_APPLIED.load(std::sync::atomic::Ordering::Relaxed),
+        DXIL_DEAD_RESOURCES_PRUNED.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Number of `by_hash/profiles.rs` pins still active under current switches
+/// (`0` under default config; `97` under `LARP_RETIRE_PROFILE_PINS=0`).
+pub fn active_profile_pins() -> usize {
+    let retire_all = retire_profile_pins_enabled();
+    let auto_budget = profiles_auto_budget_enabled();
+    ALL_PROFILE_PINS
+        .iter()
+        .filter(|&&h| !should_retire_profile_pin(h, retire_all, auto_budget))
+        .count()
+}
 
 pub(super) fn record_wavec_barriers_removed(n: u64) {
     WAVEC_BARRIERS_REMOVED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -303,42 +372,82 @@ pub fn b2_blackwell_stage0_stats() -> (u64, u64) {
     )
 }
 
-pub(crate) fn retire_profile_pins_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| env_switch_opt_in("LARP_RETIRE_PROFILE_PINS"));
-    if on {
-        RETIRED_PINS_LOGGED.call_once(|| {
-            larp_core::out::stderr(format_args!(
-                "larp-shader: LARP_RETIRE_PROFILE_PINS=1 active (retiring {}/97 redundant OptProfile pins to Auto)\n",
-                RETIRED_PIN_CANDIDATES.len()
-            ));
-        });
-    }
-    on
+fn is_explicit_off(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
 }
 
-/// `V7-D2c`: `LARP_PROFILES_AUTO_BUDGET=1` (default OFF) routes non-replacement-overlapping
-/// audited `OptProfile` pins through `OptProfile::Auto`'s continuous per-loop VGPR budget.
-pub(crate) fn profiles_auto_budget_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| env_switch_opt_in("LARP_PROFILES_AUTO_BUDGET"));
-    if on {
+fn is_explicit_on(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+/// Resolves `(retire_all_97, auto_budget_subset)` with both default ON.
+/// Setting either `LARP_RETIRE_PROFILE_PINS=0` or `LARP_PROFILES_AUTO_BUDGET=0`
+/// alone restores all 97/97 pins for `shader_ab ~b` head-to-head comparison.
+fn resolve_retire_switches(retire_raw: Option<&str>, auto_raw: Option<&str>) -> (bool, bool) {
+    if is_explicit_off(retire_raw) {
+        (false, is_explicit_on(auto_raw))
+    } else if is_explicit_on(retire_raw) {
+        (true, !is_explicit_off(auto_raw))
+    } else if is_explicit_off(auto_raw) {
+        (false, false)
+    } else {
+        (true, true)
+    }
+}
+
+fn retire_switch_pair() -> (bool, bool) {
+    static PAIR: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let pair = *PAIR.get_or_init(|| {
+        let retire_raw = std::env::var("LARP_RETIRE_PROFILE_PINS").ok();
+        let auto_raw = std::env::var("LARP_PROFILES_AUTO_BUDGET").ok();
+        resolve_retire_switches(retire_raw.as_deref(), auto_raw.as_deref())
+    });
+    if pair.0 {
         RETIRED_PINS_LOGGED.call_once(|| {
             larp_core::out::stderr(format_args!(
-                "larp-shader: LARP_PROFILES_AUTO_BUDGET=1 active (routing {}/97 redundant OptProfile pins to Auto; keeping {} shaders/replace overlaps pinned)\n",
+                "larp-shader: LARP_RETIRE_PROFILE_PINS active (default ON: retiring {}/97 OptProfile pins to continuous Auto VGPR budgeter; set =0 for shader_ab ~b)\n",
+                ALL_PROFILE_PINS.len()
+            ));
+        });
+    } else if pair.1 {
+        RETIRED_PINS_LOGGED.call_once(|| {
+            larp_core::out::stderr(format_args!(
+                "larp-shader: LARP_PROFILES_AUTO_BUDGET=1 subset active (routing {}/97 OptProfile pins to Auto; keeping {} shaders/replace overlaps pinned)\n",
                 RETIRED_PIN_CANDIDATES.len() - REPLACE_OVERLAP_PINS.len(),
                 REPLACE_OVERLAP_PINS.len()
             ));
         });
     }
-    on
+    pair
+}
+
+pub(crate) fn retire_profile_pins_enabled() -> bool {
+    retire_switch_pair().0
+}
+
+/// `FN2-SHD.1`: `LARP_PROFILES_AUTO_BUDGET` (default ON; `=0` kill-switch for `shader_ab ~b`)
+/// routes `by_hash/profiles.rs` pins onto `OptProfile::Auto`'s continuous VGPR budgeter.
+pub(crate) fn profiles_auto_budget_enabled() -> bool {
+    retire_switch_pair().1
 }
 
 fn should_retire_profile_pin(hash: u64, retire_all: bool, auto_budget: bool) -> bool {
-    if RETIRED_PIN_CANDIDATES.binary_search(&hash).is_err() {
-        return false;
+    if retire_all {
+        return ALL_PROFILE_PINS.binary_search(&hash).is_ok();
     }
-    retire_all || (auto_budget && REPLACE_OVERLAP_PINS.binary_search(&hash).is_err())
+    auto_budget
+        && RETIRED_PIN_CANDIDATES.binary_search(&hash).is_ok()
+        && REPLACE_OVERLAP_PINS.binary_search(&hash).is_err()
 }
 
 /// Continuous per-loop VGPR pressure budget (`V7-D2c`) shared by `pressure_sink`,
@@ -1088,31 +1197,53 @@ impl DefUse {
     }
 }
 
-/// Unified lazy CFG, dominator, natural-loop, def-use, and live-VGPR cache
-/// shared across `opt.rs` passes (`V7-D2`).
+/// Unified lazy Structured-CFG SSA analysis cache shared across `opt.rs`
+/// passes (`FN2-SHD.1` / `V7-D2`): dominators, post-dominators, natural loops,
+/// lane divergence, integer upper bounds, def-use, live-VGPR pressure, and the
+/// continuous per-loop / per-function VGPR pressure budget.
 ///
-/// - Call [`CfgAnalysis::invalidate_cfg`] ONLY when a pass mutates CFG edges
-///   or blocks (clears `reached`, `succs`, `tree`, `natural_loops`, `def_use`,
-///   and `peak_live_vgpr`).
-/// - Call [`CfgAnalysis::invalidate_values`] when a pass mutates instructions
+/// - Call [`AnalysisCache::invalidate_cfg`] ONLY when a pass mutates CFG edges
+///   or blocks (clears every cached analysis).
+/// - Call [`AnalysisCache::invalidate_values`] when a pass mutates instructions
 ///   or values without changing CFG edges (keeps `reached`, `succs`, `tree`,
-///   and `natural_loops` intact; clears only `def_use` and `peak_live_vgpr`).
+///   `post_doms`, and `natural_loops` intact; clears `divergence`,
+///   `u32_upper_bounds`, `def_use`, `peak_live_vgpr`, and `function_budget`).
 #[derive(Default)]
-pub(super) struct CfgAnalysis {
+pub(super) struct AnalysisCache {
     reached: Option<Vec<bool>>,
     succs: Option<Vec<CachedSuccs>>,
     tree: Option<Tree>,
+    post_doms: Option<Vec<usize>>,
     natural_loops: Option<Vec<u32>>,
+    divergence: Option<Vec<bool>>,
+    u32_upper_bounds: Option<FxHashMap<u32, u32>>,
     def_use: Option<DefUse>,
     /// Cached `(peak_scalars, max_loop_backedge_scalars, peak_predicates)`.
     peak_live_vgpr: Option<(usize, usize, usize)>,
+    /// Cached `(restrained, FunctionVgprBudget)`.
+    function_budget: Option<(bool, FunctionVgprBudget)>,
     pub(super) cfg_rebuilds: u64,
     pub(super) cfg_hits: u64,
     pub(super) value_rebuilds: u64,
     pub(super) value_hits: u64,
 }
 
-impl CfgAnalysis {
+/// Alias preserving internal call sites inside `opt.rs`.
+pub(super) type CfgAnalysis = AnalysisCache;
+
+/// Continuous per-function / per-loop VGPR pressure summary derived from
+/// [`AnalysisCache`] (`FN2-SHD.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FunctionVgprBudget {
+    pub peak_vgprs: usize,
+    pub max_loop_backedge_vgprs: usize,
+    pub peak_predicates: usize,
+    pub loop_insts: usize,
+    pub divergent_blocks: usize,
+    pub budget: LoopVgprBudget,
+}
+
+impl AnalysisCache {
     #[inline]
     fn record_cfg_hit(&mut self) {
         self.cfg_hits += 1;
@@ -1142,16 +1273,23 @@ impl CfgAnalysis {
         self.reached = None;
         self.succs = None;
         self.tree = None;
+        self.post_doms = None;
         self.natural_loops = None;
+        self.divergence = None;
+        self.u32_upper_bounds = None;
         self.def_use = None;
         self.peak_live_vgpr = None;
+        self.function_budget = None;
     }
 
-    /// Invalidates only value-dependent caches (`def_use`, `peak_live_vgpr`),
-    /// preserving `reached`, `succs`, `tree` (`rpo`/`preds`/`idom`), and `natural_loops`.
+    /// Invalidates only value-dependent caches, preserving `reached`, `succs`,
+    /// `tree` (`rpo`/`preds`/`idom`), `post_doms`, and `natural_loops`.
     pub(super) fn invalidate_values(&mut self) {
+        self.divergence = None;
+        self.u32_upper_bounds = None;
         self.def_use = None;
         self.peak_live_vgpr = None;
+        self.function_budget = None;
     }
 
     pub(super) fn ensure_reached(&mut self, m: &Module) -> &[bool] {
@@ -1295,6 +1433,131 @@ impl CfgAnalysis {
         self.peak_live_vgpr = Some(metrics);
         self.record_val_rebuild();
         metrics
+    }
+
+    pub(super) fn ensure_post_doms(&mut self, m: &Module) -> &[usize] {
+        if self.post_doms.is_some() {
+            self.record_cfg_hit();
+        } else {
+            if self.tree.is_none() {
+                self.tree = Some(m.dominator_tree());
+                self.record_cfg_rebuild();
+            } else {
+                self.record_cfg_hit();
+            }
+            let pd = pressure::post_dominators(m, self.tree.as_ref().unwrap());
+            self.post_doms = Some(pd);
+            self.record_cfg_rebuild();
+        }
+        self.post_doms.as_deref().unwrap()
+    }
+
+    pub(super) fn ensure_divergence(&mut self, m: &Module) -> &[bool] {
+        if self.divergence.is_some() {
+            self.record_val_hit();
+        } else {
+            let seeds = m.mesh_thread_seeds();
+            let split = if seeds.is_empty() || m.blocks.is_empty() {
+                vec![false; m.blocks.len()]
+            } else {
+                if self.tree.is_none() {
+                    self.tree = Some(m.dominator_tree());
+                    self.record_cfg_rebuild();
+                } else {
+                    self.record_cfg_hit();
+                }
+                if self.post_doms.is_none() {
+                    let pd = pressure::post_dominators(m, self.tree.as_ref().unwrap());
+                    self.post_doms = Some(pd);
+                    self.record_cfg_rebuild();
+                } else {
+                    self.record_cfg_hit();
+                }
+                let reached: Vec<bool> = self
+                    .tree
+                    .as_ref()
+                    .unwrap()
+                    .idom
+                    .iter()
+                    .map(|&d| d != usize::MAX)
+                    .collect();
+                m.control_dep_with_ipdom(&seeds, &reached, self.post_doms.as_deref().unwrap())
+                    .split_blocks
+            };
+            self.divergence = Some(split);
+            self.record_val_rebuild();
+        }
+        self.divergence.as_deref().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn ensure_u32_upper_bound(&mut self, m: &Module, v: V) -> u32 {
+        match v {
+            V::Inst(id) => {
+                if self.u32_upper_bounds.is_none() {
+                    self.u32_upper_bounds = Some(FxHashMap::default());
+                }
+                if let Some(&cached) = self.u32_upper_bounds.as_ref().unwrap().get(&id) {
+                    self.record_val_hit();
+                    return cached;
+                }
+                let ub = m.u32_upper_bound(v, 4);
+                self.u32_upper_bounds.as_mut().unwrap().insert(id, ub);
+                self.record_val_rebuild();
+                ub
+            }
+            _ => m.u32_upper_bound(v, 4),
+        }
+    }
+
+    /// Computes and caches the continuous per-function / per-loop VGPR budget
+    /// consolidating `peak_live_vgpr`, `natural_loops`, and `divergence`.
+    pub(super) fn ensure_function_vgpr_budget(
+        &mut self,
+        m: &Module,
+        restrained: bool,
+    ) -> FunctionVgprBudget {
+        if let Some((cached_r, fb)) = self.function_budget
+            && cached_r == restrained
+        {
+            self.record_val_hit();
+            return fb;
+        }
+        let (peak_vgprs, max_loop_backedge_vgprs, peak_predicates) =
+            self.ensure_peak_live_vgpr(m);
+        let loop_insts = if m.blocks.is_empty() {
+            0
+        } else {
+            let depths = self.ensure_natural_loops(m);
+            depths
+                .iter()
+                .enumerate()
+                .filter(|&(_, &d)| d > 0)
+                .map(|(b, _)| m.blocks[b].body.len())
+                .sum()
+        };
+        let divergent_blocks = if m.blocks.is_empty() {
+            0
+        } else {
+            self.ensure_divergence(m).iter().filter(|&&d| d).count()
+        };
+        let budget = loop_vgpr_pressure_budget(
+            loop_insts,
+            peak_vgprs,
+            max_loop_backedge_vgprs,
+            restrained,
+        );
+        VGPR_BUDGET_TUNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let fb = FunctionVgprBudget {
+            peak_vgprs,
+            max_loop_backedge_vgprs,
+            peak_predicates,
+            loop_insts,
+            divergent_blocks,
+            budget,
+        };
+        self.function_budget = Some((restrained, fb));
+        fb
     }
 
     #[cfg(test)]
@@ -2111,6 +2374,61 @@ impl Module {
         true
     }
 
+    /// Propagates exact IEEE-754 `f32` `±0.0 * k` and provably-finite non-negative
+    /// `±0.0 * x` folds while preserving `0 * inf = NaN` and keeping any multiply
+    /// against `may_be_non_finite` (including constant-scaled reciprocals,
+    /// `WL2-D1 #4715`) untouched.
+    fn fold_f32_zero_muls(&mut self) -> bool {
+        let const_f32_bits = |m: &Self, v: V| -> Option<u32> {
+            let V::Const(c) = v else { return None };
+            match m.consts[c as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            }
+        };
+        let mut folds: Vec<(u32, u32)> = Vec::new();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let inst = &self.insts[id as usize];
+                if !matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
+                    continue;
+                }
+                let Op::Bin(Bin::Mul, a, b) = inst.op else {
+                    continue;
+                };
+                let (zero_bits, other) =
+                    if let Some(ka) = const_f32_bits(self, a).filter(|k| (k & 0x7FFF_FFFF) == 0) {
+                        (ka, b)
+                    } else if let Some(kb) =
+                        const_f32_bits(self, b).filter(|k| (k & 0x7FFF_FFFF) == 0)
+                    {
+                        (kb, a)
+                    } else {
+                        continue;
+                    };
+                if let Some(ob) = const_f32_bits(self, other) {
+                    folds.push((id, Self::fold_f32_mul_zero(zero_bits, ob)));
+                } else if !self.may_be_non_finite(other, 4)
+                    && self.is_provably_finite_f32(other)
+                    && self.is_strict_nonneg_f32(other)
+                {
+                    folds.push((id, zero_bits));
+                }
+            }
+        }
+        if folds.is_empty() {
+            return false;
+        }
+        let mut repl = vec![None; self.insts.len()];
+        let count = folds.len() as u64;
+        for (id, bits) in folds {
+            repl[id as usize] = Some(self.f32(bits));
+        }
+        self.rewrite_values(&repl);
+        record_f32_zero_mul_propagated(count);
+        true
+    }
+
     /// Reads a `half` packed into a dword from where it was computed, preserving guarded NaN
     /// payloads (`02-larpcity` `0a7a86bd`, W11D-7f).
     ///
@@ -2247,7 +2565,8 @@ impl Module {
             let h = crate::emit::by_hash::current_hash();
             if should_retire_profile_pin(h, retire_all, auto_budget) {
                 RETIRED_PINS_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if !retire_all && auto_budget {
+                PROFILE_PINS_RETIRED_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if auto_budget {
                     PROFILES_AUTO_BUDGET_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     auto_budget_applied_here = true;
                 }
@@ -2352,6 +2671,7 @@ impl Module {
                     }
                     if passes & crate::emit::FAST_FP == 0 {
                         changed |= p.run(self, "guard_folded_half_zeros", Self::guard_folded_half_zeros);
+                        changed |= p.run(self, "fold_f32_zero_muls", Self::fold_f32_zero_muls);
                     }
                     changed |= p.run(self, "unpack_halves", |m| {
                         m.unpack_halves(cfg.cse == CseScope::AllBlockLocal)
@@ -2841,12 +3161,12 @@ impl Module {
                     used_sink_remat = true;
                     p.run(self, "drop_dead", |m| m.drop_dead_cached(&mut cfg_cache));
                 }
-                // V5-C1 / V7-D2c: continuous DXIL peak-live-scalar pressure-guided sinking
-                // & rematerialization driven by live cached `CfgAnalysis` pressure.
-                // Skips `sink.rs`/`remat.rs` (and their redundant `ScalarPressure::analyze`
-                // + `dominator_tree()` rebuilds) whenever `cur_peak < sink_remat_threshold`.
-                let (mut cur_peak, mut cur_backedge, _) = cfg_cache.ensure_peak_live_vgpr(self);
-                let mut budget = loop_vgpr_pressure_budget(0, cur_peak, cur_backedge, false);
+                // V5-C1 / V7-D2c / FN2-SHD.1: continuous DXIL peak-live-scalar pressure-guided
+                // sinking & rematerialization driven by live cached `AnalysisCache` budget
+                // (consolidating `peak_live_vgpr`, `natural_loops`, and `divergence`).
+                let mut fb = cfg_cache.ensure_function_vgpr_budget(self, false);
+                let mut cur_peak = fb.peak_vgprs;
+                let mut budget = fb.budget;
                 let mut pressure_changed = false;
                 if cur_peak >= budget.sink_remat_threshold {
                     let sunk = p.run(self, "pressure_sink", |m| {
@@ -2856,8 +3176,9 @@ impl Module {
                     if sunk {
                         pressure_changed = true;
                         cfg_cache.invalidate_values();
-                        (cur_peak, cur_backedge, _) = cfg_cache.ensure_peak_live_vgpr(self);
-                        budget = loop_vgpr_pressure_budget(0, cur_peak, cur_backedge, false);
+                        fb = cfg_cache.ensure_function_vgpr_budget(self, false);
+                        cur_peak = fb.peak_vgprs;
+                        budget = fb.budget;
                     }
                 }
                 if cur_peak >= budget.sink_remat_threshold {
@@ -2968,6 +3289,15 @@ impl Module {
                     PROFILES_AUTO_BUDGET_APPLIED.load(std::sync::atomic::Ordering::Relaxed),
                     CFG_ANALYSIS_REUSED.load(std::sync::atomic::Ordering::Relaxed),
                     CFG_ANALYSIS_REBUILT.load(std::sync::atomic::Ordering::Relaxed),
+                ));
+            });
+        }
+        let (pin_hits, vgpr_tuned, f32_zmul, cdep_hits, dead_res) = fn2_shd1_stage0_stats();
+        if pin_hits != 0 || vgpr_tuned != 0 || f32_zmul != 0 || cdep_hits != 0 || dead_res != 0 {
+            FN2_SHD1_STAGE0_LOGGED.call_once(|| {
+                larp_core::out::stderr(format_args!(
+                    "larp-shader: stage0 fn2_shd1 profile_pins_retired_hits={pin_hits} vgpr_budget_tuned={vgpr_tuned} f32_zero_mul_propagated={f32_zmul} mesh_fold_cdep_applied={cdep_hits} dxil_dead_resources_pruned={dead_res} active_profile_pins={}\n",
+                    active_profile_pins()
                 ));
             });
         }
@@ -16457,6 +16787,8 @@ impl Module {
         let reached = self.reached();
         let mut can_prune_class = [true; 4];
         let mut live_ranges: [Vec<(u32, u32, u32)>; 4] = Default::default();
+        let mut live_range_ids: [HashSet<u32>; 4] = Default::default();
+        let mut create_handle_sites: Vec<(u32, usize, u32)> = Vec::new();
         let mut doubles = false;
         let mut int64 = false;
         let mut native_16bit = false;
@@ -16578,7 +16910,24 @@ impl Module {
                         let full = self.funcs[*f as usize].name.as_str();
                         let name = full.strip_prefix("dx.op.").unwrap_or(full);
                         if name == "createHandle" {
-                            can_prune_class = [false; 4];
+                            let class = args.get(1).and_then(|&v| self.int_k(v)).map(|(_, k)| k);
+                            let range_id =
+                                args.get(2).and_then(|&v| self.int_k(v)).map(|(_, r)| r);
+                            if let Some(cls) = class
+                                && (0..4).contains(&cls)
+                            {
+                                if let Some(rid) = range_id {
+                                    live_range_ids[cls as usize].insert(rid as u32);
+                                    create_handle_sites.push((i, cls as usize, rid as u32));
+                                } else {
+                                    // Non-constant `range_id` within a known resource class:
+                                    // fail closed for this class only.
+                                    can_prune_class[cls as usize] = false;
+                                }
+                            } else {
+                                // Non-constant or out-of-range resource class: fail closed.
+                                can_prune_class = [false; 4];
+                            }
                         } else if name == "createHandleFromBinding" {
                             let bind = args.get(1).and_then(|&v| match v {
                                 V::Const(ci) => match &self.consts[ci as usize].1 {
@@ -16682,6 +17031,7 @@ impl Module {
         // 3. Prune dead `dx.resources` bindings (renumbering surviving `range_id` 0..N per class)
         //    and collect surviving resource properties (`has_live_uav`, `has_raw`, `has_rtas`).
         let mut pruned_bindings: Vec<(u8, u32, u32)> = Vec::new();
+        let mut range_id_remap: [FxHashMap<u32, u32>; 4] = Default::default();
         let mut has_live_uav = false;
         let mut has_live_raw_or_struct = false;
         let mut has_live_rtas = false;
@@ -16730,6 +17080,7 @@ impl Module {
                                 continue;
                             }
                         };
+                        let entry_id = md_u32(self, ops.first().copied().flatten());
                         let space = md_u32(self, ops.get(3).copied().flatten());
                         let lower = md_u32(self, ops.get(4).copied().flatten());
                         let size = md_u32(self, ops.get(5).copied().flatten());
@@ -16741,15 +17092,21 @@ impl Module {
                                 } else {
                                     lo.saturating_add(sz.saturating_sub(1))
                                 };
-                                live_ranges[class].iter().any(|&(l_sp, l_lo, l_hi)| {
+                                let by_bind = live_ranges[class].iter().any(|&(l_sp, l_lo, l_hi)| {
                                     l_sp == sp && l_lo <= b_hi && l_hi >= lo
-                                })
+                                });
+                                let by_handle = entry_id
+                                    .is_some_and(|rid| live_range_ids[class].contains(&rid));
+                                by_bind || by_handle
                             }
                             _ => true,
                         };
                         if is_live {
                             let new_id = kept.len() as u32;
-                            if md_u32(self, ops.first().copied().flatten()) != Some(new_id) {
+                            if let Some(old_id) = entry_id {
+                                range_id_remap[class].insert(old_id, new_id);
+                            }
+                            if entry_id != Some(new_id) {
                                 renumber_ops.push((entry_md, new_id));
                             }
                             kept.push(Some(entry_md));
@@ -16804,6 +17161,28 @@ impl Module {
                     }
                 }
             }
+        }
+
+        // Patch `dx.op.createHandle` `args[2]` (`range_id`) to match renumbered `dx.resources`.
+        if !create_handle_sites.is_empty() && range_id_remap.iter().any(|m| !m.is_empty()) {
+            for (inst_id, class, old_rid) in create_handle_sites {
+                if let Some(&new_rid) = range_id_remap[class].get(&old_rid)
+                    && new_rid != old_rid
+                {
+                    let new_v = self.i32(new_rid);
+                    if let Op::Call(_, args) = &mut self.insts[inst_id as usize].op
+                        && args.len() >= 3
+                    {
+                        args[2] = new_v;
+                    }
+                }
+            }
+        }
+        if !pruned_bindings.is_empty() {
+            DXIL_DEAD_RESOURCES_PRUNED.fetch_add(
+                pruned_bindings.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
 
         // 4. Derive exact post-optimization `ShaderFlags`.
@@ -27848,6 +28227,289 @@ mod pr3145_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fn2_shd1_f32_zero_mul_propagates_scaled_rcp_and_folds_finite_exact() {
+        let before = fn2_shd1_stage0_stats().2;
+        assert_eq!(Module::fold_f32_mul_zero(0x0000_0000, 0x4000_0000), 0x0000_0000);
+        assert_eq!(Module::fold_f32_mul_zero(0x8000_0000, 0x4000_0000), 0x8000_0000);
+        assert_eq!(Module::fold_f32_mul_zero(0x0000_0000, 0xC000_0000), 0x8000_0000);
+        assert_eq!(Module::fold_f32_mul_zero(0x8000_0000, 0xC000_0000), 0x0000_0000);
+        assert_eq!(Module::fold_f32_mul_zero(0x0000_0000, 0x7F80_0000), 0x7FC0_0000);
+        assert_eq!(Module::fold_f32_mul_zero(0x0000_0000, 0xFF80_0000), 0x7FC0_0000);
+        assert_eq!(Module::fold_f32_mul_zero(0x0000_0000, 0x7F80_0001), 0x7FC0_0001);
+
+        for reversed in [false, true] {
+            let mut m = Module::default();
+            let b = m.new_block();
+            let f32t = m.float();
+            let ptr = m.global("x", f32t, 3);
+            let input = m.load(b, ptr);
+            let mask = m.load(b, ptr);
+            let zero = m.f32(0);
+            let neg_zero = m.f32(0x8000_0000);
+            let one = m.f32(1.0f32.to_bits());
+            let scale = m.f32(0.25f32.to_bits());
+            let inf = m.f32(0x7F80_0000);
+            let ordinary = m.bin(b, Bin::Mul, scale, scale);
+            let inv = m.bin(b, Bin::SDiv, one, input);
+
+            // Dynamic mul stays unpropagated; only constant scales propagate (#4715).
+            let dyn_mul = if reversed {
+                m.bin(b, Bin::Mul, inv, mask)
+            } else {
+                m.bin(b, Bin::Mul, mask, inv)
+            };
+            assert!(!m.may_be_non_finite(dyn_mul, 3));
+
+            let mut chain = inv;
+            for depth in 1..=4 {
+                chain = if reversed {
+                    m.bin(b, Bin::Mul, chain, scale)
+                } else {
+                    m.bin(b, Bin::Mul, scale, chain)
+                };
+                assert!(!m.may_be_non_finite(chain, depth - 1));
+                assert!(m.may_be_non_finite(chain, depth));
+            }
+            assert!(!m.may_be_non_finite(ordinary, 3));
+
+            // `fold_f32_zero_muls`:
+            // - `0.0 * inf` -> `qNaN`
+            // - `-0.0 * saturate(input)` -> `-0.0` (provably finite non-negative)
+            // - `0.0 * (scale * inv)` -> KEPT (never collapses `0 * inf` to `0`!)
+            let scaled = m.bin(b, Bin::Mul, scale, inv);
+            let mul_inf = m.bin(b, Bin::Mul, zero, inf);
+            let i32t = m.int(32);
+            let sat_ty = m.func_ty(f32t, vec![i32t, f32t]);
+            let sat_fn = m.function("dx.op.saturate.f32", sat_ty, Some(Attr::ReadNone), false);
+            let k7 = m.i32(7);
+            let sat_x = m.call(b, sat_fn, vec![k7, input]);
+            let mul_sat = m.bin(b, Bin::Mul, neg_zero, sat_x);
+            let mul_rcp = m.bin(b, Bin::Mul, zero, scaled);
+            let s1 = m.store(b, ptr, mul_inf);
+            let s2 = m.store(b, ptr, mul_sat);
+            let s3 = m.store(b, ptr, mul_rcp);
+            m.terminate(b, Term::Ret);
+            let _ = (s1, s2, s3);
+
+            assert!(m.fold_f32_zero_muls());
+            let stores: Vec<V> = m.blocks[b]
+                .body
+                .iter()
+                .filter_map(|&id| match m.insts[id as usize].op {
+                    Op::Store(_, v) => Some(v),
+                    _ => None,
+                })
+                .collect();
+            let const_bits = |m: &Module, v: V| -> Option<u32> {
+                match v {
+                    V::Const(ci) => match m.consts[ci as usize].1 {
+                        Const::Float(bits) => Some(bits),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            assert_eq!(const_bits(&m, stores[0]), Some(0x7FC0_0000), "0.0 * inf must fold to qNaN");
+            assert_eq!(
+                const_bits(&m, stores[1]),
+                Some(0x8000_0000),
+                "-0.0 * saturate(x) must fold to exact -0.0"
+            );
+            assert_eq!(stores[2], mul_rcp, "0.0 * scaled_rcp must stay untouched (#4715)");
+        }
+        assert!(fn2_shd1_stage0_stats().2 > before);
+    }
+
+    #[test]
+    fn fn2_shd1_retires_all_97_pins_default_on_with_kill_switch_and_analysis_cache() {
+        // 1. ALL_PROFILE_PINS matches all 97 unique hashes in `by_hash/profiles.rs`.
+        assert_eq!(ALL_PROFILE_PINS.len(), 97);
+        for w in ALL_PROFILE_PINS.windows(2) {
+            assert!(w[0] < w[1], "ALL_PROFILE_PINS must be strictly sorted");
+        }
+        for &h in ALL_PROFILE_PINS {
+            assert_ne!(
+                crate::emit::by_hash::opt_profile_of(h),
+                crate::emit::by_hash::OptProfile::Auto,
+                "expected {h:#018x} in by_hash::PROFILE_GROUPS"
+            );
+        }
+
+        // 2. Default switches retire 97/97; kill-switches restore 97/97 cleanly.
+        assert_eq!(resolve_retire_switches(None, None), (true, true));
+        assert_eq!(resolve_retire_switches(Some("0"), None), (false, false));
+        assert_eq!(resolve_retire_switches(None, Some("0")), (false, false));
+        assert_eq!(resolve_retire_switches(Some("0"), Some("1")), (false, true));
+        assert_eq!(resolve_retire_switches(Some("1"), Some("0")), (true, false));
+        let retired_default = ALL_PROFILE_PINS
+            .iter()
+            .filter(|&&h| should_retire_profile_pin(h, true, true))
+            .count();
+        assert_eq!(retired_default, 97);
+        let retired_killed = ALL_PROFILE_PINS
+            .iter()
+            .filter(|&&h| should_retire_profile_pin(h, false, false))
+            .count();
+        assert_eq!(retired_killed, 0);
+        assert_eq!(active_profile_pins(), 0);
+
+        // 3. AnalysisCache consolidates post_doms, divergence, u32_upper_bound, and function_budget.
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t]);
+        let tid_fn = m.function("dx.op.flattenedThreadIdInGroup.i32", fty, Some(Attr::ReadNone), false);
+        let entry = m.new_block();
+        let header = m.new_block();
+        let side = m.new_block();
+        let join = m.new_block();
+        let exit = m.new_block();
+        let k96 = m.i32(96);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k15 = m.i32(15);
+        let k32 = m.i32(32);
+        let tid = m.call(entry, tid_fn, vec![k96]);
+        let masked = m.bin(entry, Bin::And, tid, k15);
+        m.terminate(entry, Term::Br(header));
+        let iv = m.phi(header, i32t);
+        let cond = m.cmp(header, pred::IULT, tid, k15);
+        m.terminate(header, Term::CondBr(cond, side, join));
+        let _s = m.bin(side, Bin::Add, iv, k1);
+        m.terminate(side, Term::Br(join));
+        let next = m.bin(join, Bin::Add, iv, k1);
+        let more = m.cmp(join, pred::IULT, next, k32);
+        m.terminate(join, Term::CondBr(more, header, exit));
+        m.set_phi(iv, vec![(k0, entry), (next, join)]);
+        m.terminate(exit, Term::Ret);
+
+        let before_tuned = fn2_shd1_stage0_stats().1;
+        let mut cache = AnalysisCache::default();
+        let pd = cache.ensure_post_doms(&m).to_vec();
+        assert_eq!(pd[entry], header);
+        assert_eq!(pd[header], join);
+        let div = cache.ensure_divergence(&m).to_vec();
+        assert!(div[side], "divergent arm must be marked");
+        assert!(!div[exit]);
+        assert_eq!(cache.ensure_u32_upper_bound(&m, masked), 15);
+        assert_eq!(cache.ensure_u32_upper_bound(&m, masked), 15);
+        let fb = cache.ensure_function_vgpr_budget(&m, false);
+        assert!(fb.loop_insts > 0 && fb.divergent_blocks > 0);
+        let cfg_r = cache.cfg_rebuilds;
+        let val_r = cache.value_rebuilds;
+        assert_eq!(cache.ensure_function_vgpr_budget(&m, false), fb);
+        assert_eq!(cache.cfg_rebuilds, cfg_r);
+        assert_eq!(cache.value_rebuilds, val_r);
+        cache.invalidate_values();
+        let _ = cache.ensure_post_doms(&m);
+        assert_eq!(cache.cfg_rebuilds, cfg_r, "invalidate_values preserves post_doms");
+        let _ = cache.ensure_function_vgpr_budget(&m, false);
+        assert!(cache.value_rebuilds > val_r);
+        assert!(fn2_shd1_stage0_stats().1 > before_tuned);
+    }
+
+    #[test]
+    fn rust_dxil_finalize_create_handle_prunes_dead_and_renumbers_args() {
+        let make_res = |m: &mut Module, id: u32, space: u32, lo: u32, sz: u32, shape: u32| {
+            let i32t = m.int(32);
+            let empty = m.md_str("");
+            let v_id = m.i32(id);
+            let m_id = m.md_value(v_id);
+            let p_i32 = m.ptr(i32t);
+            let v_u = m.undef(p_i32);
+            let m_u = m.md_value(v_u);
+            let v_sp = m.i32(space);
+            let m_sp = m.md_value(v_sp);
+            let v_lo = m.i32(lo);
+            let m_lo = m.md_value(v_lo);
+            let v_sz = m.i32(sz);
+            let m_sz = m.md_value(v_sz);
+            let v_sh = m.i32(shape);
+            let m_sh = m.md_value(v_sh);
+            let v_z = m.i32(0);
+            let m_z = m.md_value(v_z);
+            m.md_node(vec![
+                Some(m_id),
+                Some(m_u),
+                Some(empty),
+                Some(m_sp),
+                Some(m_lo),
+                Some(m_sz),
+                Some(m_sh),
+                Some(m_z),
+                None,
+            ])
+        };
+        let build = |dyn_class: bool, dyn_range: bool, dyn_index: bool| {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let i8t = m.int(8);
+            let i1t = m.int(1);
+            let i8_ptr = m.ptr(i8t);
+            let h_ty = m.named_struct("dx.types.Handle", vec![i8_ptr]);
+            let ch_ty = m.func_ty(h_ty, vec![i32t, i8t, i32t, i32t, i1t]);
+            let ch_fn = m.function("dx.op.createHandle", ch_ty, Some(Attr::ReadNone), false);
+            let void_ty = m.void();
+            let sink_ty = m.func_ty(void_ty, vec![h_ty]);
+            let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+            let g_i8 = m.global("dyn_cls", i8t, 3);
+            let g_i32 = m.global("dyn_idx", i32t, 3);
+            let b = m.new_block();
+            let op57 = m.i32(57);
+            let cls = if dyn_class { m.load(b, g_i8) } else { m.i8(0) };
+            let rid = if dyn_range { m.load(b, g_i32) } else { m.i32(1) };
+            let idx = if dyn_index { m.load(b, g_i32) } else { m.i32(0) };
+            let f = m.bool(false);
+            let h = m.call(b, ch_fn, vec![op57, cls, rid, idx, f]);
+            m.call(b, sink, vec![h]);
+            m.terminate(b, Term::Ret);
+            let dead_srv = make_res(&mut m, 0, 0, 9, 1, 11);
+            let live_srv = make_res(&mut m, 1, 0, 0, 4, 11);
+            let dead_cbv = make_res(&mut m, 0, 0, 2, 1, 16);
+            let srv_list = m.md_node(vec![Some(dead_srv), Some(live_srv)]);
+            let cbv_list = m.md_node(vec![Some(dead_cbv)]);
+            let res_root = m.md_node(vec![Some(srv_list), None, Some(cbv_list), None]);
+            m.named_md("dx.resources", vec![res_root]);
+            (m, h, res_root)
+        };
+
+        let before = fn2_shd1_stage0_stats().4;
+        // 1. Constant class + constant range_id + constant index: prune dead SRV & CBV, patch args[2] 1->0.
+        let (mut m, h, root) = build(false, false, false);
+        let rep = m.rust_dxil_finalize(0, false, true, false, false);
+        assert!(rep.pruned_bindings.contains(&(4, 0, 9)));
+        assert!(rep.pruned_bindings.contains(&(2, 0, 2)));
+        assert_eq!(rep.pruned_bindings.len(), 2);
+        let V::Inst(hid) = h else { panic!() };
+        let Op::Call(_, args) = &m.insts[hid as usize].op else { panic!() };
+        assert_eq!(m.int_k(args[2]), Some((32, 0)), "createHandle range_id must patch 1 -> 0");
+        let MdDef::Node(cls) = &m.mds[root.0 as usize] else { panic!() };
+        let MdDef::Node(srvs) = &m.mds[cls[0].unwrap().0 as usize] else { panic!() };
+        assert_eq!(srvs.len(), 1);
+        assert!(cls[2].is_none());
+        assert!(fn2_shd1_stage0_stats().4 >= before + 2);
+
+        // 2. Constant range_id + dynamic array index: sibling dead SRV still pruned & patched 1->0.
+        let (mut m_dyn_idx, h_dyn_idx, _) = build(false, false, true);
+        let rep_di = m_dyn_idx.rust_dxil_finalize(0, false, true, false, false);
+        assert!(rep_di.pruned_bindings.contains(&(4, 0, 9)));
+        assert!(rep_di.pruned_bindings.contains(&(2, 0, 2)));
+        let V::Inst(hdi) = h_dyn_idx else { panic!() };
+        let Op::Call(_, args_di) = &m_dyn_idx.insts[hdi as usize].op else { panic!() };
+        assert_eq!(m_dyn_idx.int_k(args_di[2]), Some((32, 0)));
+
+        // 3. Dynamic range_id in class 0 (SRV): fail closed ONLY for SRV; dead CBV still pruned.
+        let (mut m_dyn_rid, _, _) = build(false, true, false);
+        let rep_dr = m_dyn_rid.rust_dxil_finalize(0, false, true, false, false);
+        assert!(!rep_dr.pruned_bindings.iter().any(|&(k, _, _)| k == 4));
+        assert!(rep_dr.pruned_bindings.contains(&(2, 0, 2)));
+
+        // 4. Dynamic resource class: fail closed for all 4 classes.
+        let (mut m_dyn_cls, _, _) = build(true, false, false);
+        let rep_dc = m_dyn_cls.rust_dxil_finalize(0, false, true, false, false);
+        assert!(rep_dc.pruned_bindings.is_empty());
     }
 }
 
