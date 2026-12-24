@@ -1195,12 +1195,23 @@ impl Hosted {
         self.unlanded.store(value, std::sync::atomic::Ordering::Release);
     }
 
+    /// Submission number that carried this texture's first copy (`0` until sent).
+    #[inline]
+    pub(crate) fn sent_submission(&self) -> u64 {
+        self.sent.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Its drain is recorded: its copy went ahead of submission `number`'s
     /// lists (the first such number is kept).
     pub(crate) fn set_sent(&self, number: u64) {
-        let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
+        let _ = self.sent.compare_exchange(
+            0,
+            number,
+            std::sync::atomic::Ordering::Release,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.set_unlanded(false);
-        self.ready.store(true, Relaxed);
+        self.ready.store(true, std::sync::atomic::Ordering::Release);
         self.clear_early_counted();
     }
 
@@ -1209,7 +1220,7 @@ impl Hosted {
     /// before it has finished, and any async `COPY_STREAM` upload (`upload_fence`)
     /// has completed on the GPU.
     fn copied_before_any_reader(&self) -> bool {
-        let sent = self.sent.load(Relaxed);
+        let sent = self.sent.load(std::sync::atomic::Ordering::Acquire);
         if sent == 0 || crate::host::finished() + 1 < sent {
             return false;
         }
@@ -5057,7 +5068,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
     let replaced = with_registry(|r| {
-        let waits = hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
+        let waits = hosted.sent_submission() == 0 && r.entries.contains_key(&handle);
         hosted.enter();
         let entry = Entry {
             key,

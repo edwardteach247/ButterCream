@@ -2333,6 +2333,7 @@ struct PreparedMipsBatch {
     cmd: MipsCmd,
     needs_compute_wait: bool,
     seen_hosted: Vec<std::sync::Arc<crate::texevents::Hosted>>,
+    compact_copied: Vec<std::sync::Arc<crate::texevents::Hosted>>,
     shows: Vec<(u64, std::sync::Arc<crate::texevents::Hosted>)>,
     ops: Vec<crate::mips::Op>,
     upload_buffers: Vec<std::sync::Arc<PooledUpload>>,
@@ -23625,6 +23626,7 @@ impl Host {
                     cmd: MipsCmd::Copy((lease, copy_list)),
                     needs_compute_wait: false,
                     seen_hosted,
+                    compact_copied: Vec::new(),
                     shows,
                     ops,
                     upload_buffers: buffers,
@@ -23683,6 +23685,7 @@ impl Host {
         }
         let gpu_scratch_ref = gpu_scratch.as_ref().map(|(b, _)| b);
         let gpu_scratch_size = gpu_scratch.as_ref().map_or(0, |&(_, sz)| sz);
+        let mut compact_copied: Vec<std::sync::Arc<Hosted>> = Vec::new();
         // SAFETY: open DIRECT list owned exclusively by `larp-mips-encode`; all referenced
         // textures and upload buffers stay alive until spliced and retired on `larp-submit`.
         let recorded = unsafe {
@@ -23699,7 +23702,8 @@ impl Host {
                                   wave: &mut Vec<(usize, Option<usize>, usize)>,
                                   role: &mut [u8],
                                   waves: &mut u32,
-                                  barrier_calls: &mut u32| {
+                                  barrier_calls: &mut u32,
+                                  compact_copied: &mut Vec<std::sync::Arc<Hosted>>| {
                     if !barriers.is_empty() {
                         let tr: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> =
                             barriers.iter().map(|&(i, f, t)| (&seen[i].texture, f, t)).collect();
@@ -23767,12 +23771,14 @@ impl Host {
                                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                                 }
                             }
-                            Op::Copy { subresources, .. } => {
+                            Op::Copy { subresources, compact, .. } => {
                                 let src = src_opt.unwrap();
                                 let src_desc = seen[src].hosted.desc();
                                 let dst_desc = seen[dst].hosted.desc();
                                 let src_raw = seen[src].texture.as_raw() as usize;
                                 let dst_raw = seen[dst].texture.as_raw() as usize;
+                                let mut copied_any = false;
+                                let mut failed_any = false;
                                 for &(source, destination) in subresources {
                                     if let Err(why) = validate_texture_to_texture_copy(
                                         src_desc,
@@ -23783,6 +23789,7 @@ impl Host {
                                         destination,
                                     ) {
                                         warn_skipped_upload_cmd("mips_async_texcopy", why);
+                                        failed_any = true;
                                         continue;
                                     }
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -23796,6 +23803,10 @@ impl Host {
                                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
                                     };
                                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                    copied_any = true;
+                                }
+                                if *compact && copied_any && !failed_any {
+                                    compact_copied.push(seen[dst].hosted.clone());
                                 }
                             }
                             Op::Shows { .. } => {}
@@ -23823,7 +23834,7 @@ impl Host {
                                 role.resize(seen.len(), 0);
                             }
                             if role[dst] == 1 {
-                                flush_wave(list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                                flush_wave(list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut compact_copied);
                             }
                             move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             role[dst] = 2;
@@ -23843,7 +23854,7 @@ impl Host {
                                 role.resize(seen.len(), 0);
                             }
                             if role[dst] == 1 {
-                                flush_wave(list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                                flush_wave(list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut compact_copied);
                             }
                             move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             role[dst] = 2;
@@ -23866,7 +23877,7 @@ impl Host {
                                 role.resize(seen.len(), 0);
                             }
                             if role[src] == 2 || role[dst] == 1 {
-                                flush_wave(list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                                flush_wave(list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut compact_copied);
                             }
                             move_to(&mut seen, src, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                             move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
@@ -23884,7 +23895,7 @@ impl Host {
                     }
                 }
                 if !wave.is_empty() {
-                    flush_wave(list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                    flush_wave(list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut compact_copied);
                 }
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
@@ -23909,6 +23920,7 @@ impl Host {
             cmd: MipsCmd::Direct((lease, cmd)),
             needs_compute_wait,
             seen_hosted,
+            compact_copied,
             shows,
             ops,
             upload_buffers: buffers,
@@ -23985,15 +23997,25 @@ impl Host {
         let t_exec = hitch_on.then(std::time::Instant::now);
         let deferred_upload_val = deferred_copy_cmd.as_ref().map(|_| self.alloc_upload_fence());
         if let Some(upload_val) = deferred_upload_val {
+            // Only first-fill textures actually uploaded by this `COPY` command list
+            // (`sent_submission() == 0`) wait on `upload_val`; already-sent kept or
+            // Phase 2 compacted `Op::Shows` entries must NOT inherit an unrelated fence.
             for h in &batch.seen_hosted {
-                h.set_stream_fence(upload_val);
+                if h.sent_submission() == 0 {
+                    h.set_stream_fence(upload_val);
+                }
             }
             for (_, hosted) in &batch.shows {
-                hosted.set_stream_fence(upload_val);
+                if hosted.sent_submission() == 0 {
+                    hosted.set_stream_fence(upload_val);
+                }
             }
         }
         for h in &batch.seen_hosted {
             h.drained();
+        }
+        for hosted in &batch.compact_copied {
+            hosted.set_sent(number);
         }
         let shows_len = batch.shows.len();
         let mut loaded_show_handles: Vec<u64> = Vec::new();
@@ -24043,12 +24065,16 @@ impl Host {
                 upload_val,
                 copy_cmd,
                 bytes,
-                Box::new((unique_bufs, batch.seen_hosted, batch.shows, batch.ops)),
+                Box::new((unique_bufs, batch.seen_hosted, batch.compact_copied, batch.shows, batch.ops)),
             );
         } else {
             retire_unique_pooled_uploads(batch.upload_buffers);
-            if !batch.seen_hosted.is_empty() || !batch.shows.is_empty() || !batch.ops.is_empty() {
-                reap_now(0, (batch.seen_hosted, batch.shows, batch.ops));
+            if !batch.seen_hosted.is_empty()
+                || !batch.compact_copied.is_empty()
+                || !batch.shows.is_empty()
+                || !batch.ops.is_empty()
+            {
+                reap_now(0, (batch.seen_hosted, batch.compact_copied, batch.shows, batch.ops));
             }
         }
         Self::finish_mips_slots(all_slots);
@@ -24380,10 +24406,14 @@ impl Host {
                 let inline_upload_val = copy_cmd.as_ref().map(|_| self.alloc_upload_fence());
                 if let Some(upload_val) = inline_upload_val {
                     for s in &seen {
-                        s.hosted.set_stream_fence(upload_val);
+                        if s.hosted.sent_submission() == 0 {
+                            s.hosted.set_stream_fence(upload_val);
+                        }
                     }
                     for (_, hosted) in &shows {
-                        hosted.set_stream_fence(upload_val);
+                        if hosted.sent_submission() == 0 {
+                            hosted.set_stream_fence(upload_val);
+                        }
                     }
                 }
                 for s in &seen {
@@ -24503,6 +24533,7 @@ impl Host {
         let gpu_scratch_ref = gpu_scratch.as_ref().map(|(b, _)| b);
         let gpu_scratch_size = gpu_scratch.as_ref().map_or(0, |&(_, sz)| sz);
         let mut inline_skipped = 0u32;
+        let mut compact_copied: Vec<std::sync::Arc<Hosted>> = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -24527,7 +24558,8 @@ impl Host {
                                   role: &mut [u8],
                                   waves: &mut u32,
                                   barrier_calls: &mut u32,
-                                  skipped: &mut u32| {
+                                  skipped: &mut u32,
+                                  compact_copied: &mut Vec<std::sync::Arc<Hosted>>| {
                     if !barriers.is_empty() {
                         let tr: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> =
                             barriers.iter().map(|&(i, f, t)| (&seen[i].texture, f, t)).collect();
@@ -24598,12 +24630,14 @@ impl Host {
                                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                                 }
                             }
-                            Op::Copy { subresources, .. } => {
+                            Op::Copy { subresources, compact, .. } => {
                                 let src = src_opt.unwrap();
                                 let src_desc = seen[src].hosted.desc();
                                 let dst_desc = seen[dst].hosted.desc();
                                 let src_raw = seen[src].texture.as_raw() as usize;
                                 let dst_raw = seen[dst].texture.as_raw() as usize;
+                                let mut copied_any = false;
+                                let mut failed_any = false;
                                 for &(source, destination) in subresources {
                                     if let Err(why) = validate_texture_to_texture_copy(
                                         src_desc,
@@ -24615,6 +24649,7 @@ impl Host {
                                     ) {
                                         *skipped = skipped.saturating_add(1);
                                         warn_skipped_upload_cmd("mips_inline_texcopy", why);
+                                        failed_any = true;
                                         continue;
                                     }
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -24628,6 +24663,10 @@ impl Host {
                                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
                                     };
                                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                    copied_any = true;
+                                }
+                                if *compact && copied_any && !failed_any {
+                                    compact_copied.push(seen[dst].hosted.clone());
                                 }
                             }
                             Op::Shows { .. } => {}
@@ -24655,7 +24694,7 @@ impl Host {
                                 role.resize(seen.len(), 0);
                             }
                             if role[dst] == 1 {
-                                flush_wave(&list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut inline_skipped);
+                                flush_wave(&list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut inline_skipped, &mut compact_copied);
                             }
                             move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             role[dst] = 2;
@@ -24675,7 +24714,7 @@ impl Host {
                                 role.resize(seen.len(), 0);
                             }
                             if role[dst] == 1 {
-                                flush_wave(&list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut inline_skipped);
+                                flush_wave(&list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut inline_skipped, &mut compact_copied);
                             }
                             move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             role[dst] = 2;
@@ -24699,7 +24738,7 @@ impl Host {
                                 role.resize(seen.len(), 0);
                             }
                             if role[src] == 2 || role[dst] == 1 {
-                                flush_wave(&list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut inline_skipped);
+                                flush_wave(&list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut inline_skipped, &mut compact_copied);
                             }
                             move_to(&mut seen, src, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                             move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
@@ -24717,7 +24756,7 @@ impl Host {
                     }
                 }
                 if !wave.is_empty() {
-                    flush_wave(&list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut inline_skipped);
+                    flush_wave(&list, &seen, &ops, gpu_scratch_ref, gpu_scratch_size, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls, &mut inline_skipped, &mut compact_copied);
                 }
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
@@ -24764,6 +24803,9 @@ impl Host {
         let t_record = hitch_on.then(std::time::Instant::now);
         for s in &seen {
             s.hosted.drained();
+        }
+        for hosted in &compact_copied {
+            hosted.set_sent(number);
         }
         let shows_len = shows.len();
         let mut loaded_show_handles: Vec<u64> = Vec::new();
@@ -24816,8 +24858,12 @@ impl Host {
         // Release on the critical submit thread.
         let seen_hosted: Vec<_> = seen.iter().map(|s| s.hosted.clone()).collect();
         drop(seen);
-        if !seen_hosted.is_empty() || !shows.is_empty() || !ops.is_empty() {
-            reap_now(0, (seen_hosted, shows, ops));
+        if !seen_hosted.is_empty()
+            || !compact_copied.is_empty()
+            || !shows.is_empty()
+            || !ops.is_empty()
+        {
+            reap_now(0, (seen_hosted, compact_copied, shows, ops));
         }
         Self::finish_mips_slots(all_slots);
         if let (Some(t0), Some(t1), Some(t2), Some(t_op), Some(t_enc), Some(t3), Some(t4)) =

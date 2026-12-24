@@ -2436,9 +2436,15 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         )
     });
     let compacted = crate::mips::compacted();
-    let compact_str = if compacted[0] > 0 || compacted[2] > 0 || compacted[3] > 0 {
+    let compact_tp = crate::mips::compact_two_phase_stats();
+    let compact_str = if compacted[0] > 0 || compacted[2] > 0 || compacted[3] > 0 || compact_tp[0] > 0 {
+        let tp_str = if compact_tp[0] > 0 {
+            format!(" (2p={}/{}/{})", compact_tp[0], compact_tp[1], compact_tp[2])
+        } else {
+            String::new()
+        };
         format!(
-            "; compacted: {} textures ({} MB), {} kept dropped, {} refused",
+            "; compacted: {} textures ({} MB){tp_str}, {} kept dropped, {} refused",
             compacted[0],
             mb(compacted[1]),
             compacted[2],

@@ -1287,6 +1287,7 @@ fn override_repaint_impl(paints: &[(Content, crate::texture_override::Paint)], o
                     from: hosted.clone(),
                     into: copy.clone(),
                     subresources: (0..mips).map(|m| (m, m)).collect(),
+                    compact: false,
                 });
                 Some(copy)
             } else {
@@ -1361,6 +1362,7 @@ fn override_restore_many(contents: &[Content]) -> usize {
                         from: orig,
                         into: hosted,
                         subresources: (0..mips).map(|mip| (mip, mip)).collect(),
+                        compact: false,
                     });
                     restored += 1;
                 } else {
@@ -1700,7 +1702,10 @@ pub(crate) enum Op {
     GpuDetile { into: Arc<Hosted>, batch: crate::gpu_detile::Batch },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
-    Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
+    /// When `compact` is `true` (Phase 1 two-phase compaction copy), `Host`
+    /// stamps `into.set_sent(number)` once every subresource copy is recorded
+    /// so Phase 2 can publish `into` only after `finished() >= sent`.
+    Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)>, compact: bool },
     /// `hosted` is the handle's texture from now on: the copies before
     /// this go ahead of the submission whose drain has it, and the slots
     /// showing the handle are made again after them.
@@ -1992,7 +1997,7 @@ pub(crate) fn take_paced() -> Vec<Op> {
     };
     let cut = choose_paced_cut(
         queued.len(),
-        |i| matches!(queued[i], Op::Shows { .. }),
+        |i| matches!(queued[i], Op::Shows { .. } | Op::Copy { compact: true, .. }),
         last_urgent_end,
         sent,
         sub_budget,
@@ -3331,7 +3336,7 @@ fn complete(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &
                     if hosted.made().is_none() {
                         prewarm_hosted = Some(hosted.clone());
                     }
-                    ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
+                    ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources, compact: false });
                 }
             }
             None => {
@@ -4513,6 +4518,9 @@ pub(crate) struct SubmissionTimings {
 /// check has already run, and uses non-blocking `try_lock` so the critical
 /// submit thread never stalls behind background `dstorage` workers.
 pub(crate) fn submission() -> Option<SubmissionTimings> {
+    if COMPACT_IN_FLIGHT.load(Ordering::Acquire) != 0 {
+        let _ = drain_completed_compact_swaps();
+    }
     let frame = crate::frame::current();
     static LAST_VRAM_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let trim_park = LAST_VRAM_TRIM_FRAME.load(Relaxed) != frame;
@@ -4892,6 +4900,55 @@ struct PlacedMove {
     size: u64,
 }
 
+/// Phase 1->2 in-flight compaction swap waiting for its GPU `Op::Copy`
+/// submission (`placed.new.sent_submission()`) to finish (`finished >= sent`)
+/// before swapping `r.shown`, `m.store.by_name`, and `texevents::Registry`.
+struct PendingCompactSwap {
+    placed: PlacedMove,
+    staged_frame: u64,
+}
+
+static PENDING_COMPACT_SWAPS: Mutex<Vec<PendingCompactSwap>> = Mutex::new(Vec::new());
+/// Lock-free count of entries in `PENDING_COMPACT_SWAPS` for O(1) fast paths.
+static COMPACT_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Stage 0 two-phase compaction telemetry: `[staged, published, stale_or_expired]`.
+static COMPACT_TWO_PHASE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Frames before an unsent Phase 1 compaction copy (e.g., skipped on validation
+/// or device loss) expires safely without leaking `p.new`.
+const COMPACT_STALE_FRAMES: u64 = 120;
+
+#[inline]
+pub(super) fn in_flight_compact_keys() -> crate::host::FastSet<usize> {
+    if COMPACT_IN_FLIGHT.load(Ordering::Acquire) == 0 {
+        return crate::host::FastSet::default();
+    }
+    let guard = PENDING_COMPACT_SWAPS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.iter().map(|s| Arc::as_ptr(&s.placed.old) as usize).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactSwapDisposition {
+    Ready,
+    Expired,
+    Pending,
+}
+
+#[inline]
+fn classify_pending_compact_swap(
+    sent: u64,
+    finished: u64,
+    staged_frame: u64,
+    current_frame: u64,
+) -> CompactSwapDisposition {
+    if sent != 0 && finished >= sent {
+        CompactSwapDisposition::Ready
+    } else if sent == 0 && current_frame.saturating_sub(staged_frame) >= COMPACT_STALE_FRAMES {
+        CompactSwapDisposition::Expired
+    } else {
+        CompactSwapDisposition::Pending
+    }
+}
+
 /// CPU cap for scanning `m.slots` inside `choose()` while holding `MIPS`.
 const CHOOSE_TIME_NORMAL: std::time::Duration = std::time::Duration::from_micros(500);
 const CHOOSE_TIME_OVER: std::time::Duration = std::time::Duration::from_millis(1);
@@ -4924,9 +4981,15 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
     let figures = snap.map(|f| (f.used, f.target()));
     let budget = snap.map_or(0, |f| f.budget);
     let ultra_low_vram = crate::texheap::is_ultra_low_vram_budget(budget);
-    // Always drain any completed background worker batch inline in `mips_send`
-    // before considering a new compaction pass (`W17C-3`, `01-vodka` `mips/maintenance.rs`).
-    let (ready_stale, ready_moved) = maintenance::drain_ready();
+    // Phase 2: promote any compaction copies whose GPU submission has completed
+    // (`finished() >= copy_sub`) before staging new Phase 1 copies or starting a pass.
+    let published_two_phase = drain_completed_compact_swaps();
+    let (ready_stale, ready_staged) = if COMPACT_IN_FLIGHT.load(Ordering::Acquire) == 0 {
+        maintenance::drain_ready()
+    } else {
+        (Vec::new(), 0)
+    };
+    let in_flight_now = COMPACT_IN_FLIGHT.load(Ordering::Acquire) != 0;
     let frame = crate::frame::current();
     let mode = compact_mode();
     let card_over = if mode == 2 {
@@ -4953,9 +5016,9 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
         crate::texheap::set_compact_refusal_streak(0);
         clear_compact_refusals();
     }
-    if !maintenance::has_ready() {
+    if !maintenance::has_ready() && !in_flight_now {
         let (p_moved, p_bytes, p_refused) = take_pending_compact_outcome();
-        let moved_total = p_moved.max(ready_moved as u64);
+        let moved_total = p_moved.max(published_two_phase as u64);
         if moved_total > 0 || p_refused > 0 {
             if backoff_on {
                 let prev_streak = gate.refusal_streak();
@@ -4975,12 +5038,17 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
                 gate.scanned(frame, crate::host::started(), moved_total as usize);
             }
         }
-    } else if ready_moved > 0 {
-        gate.scanned(frame, crate::host::started(), ready_moved);
+    } else if published_two_phase > 0 {
+        gate.scanned(frame, crate::host::started(), published_two_phase);
     }
     drop(ready_stale);
     if crate::texheap::take_pooled_freed() {
         gate.notify_freed();
+    }
+    // Keep at most one compaction copy slice in flight on the GPU at a time so
+    // transient VRAM overhead stays bounded and refusal backoff never fires early.
+    if in_flight_now || ready_staged > 0 {
+        return;
     }
     if !gate.ready(frame, crate::host::finished(), card_over) {
         if backoff_on && gate.refusal_streak() > 0 && frame < gate.retry_at() {
@@ -5047,12 +5115,13 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
     let t_choose_start = timings.as_ref().map(|_| std::time::Instant::now());
 
     // Step 1 (`choose`, locked): drop sparse kept textures and choose movable groups, skipping refusals.
+    let in_flight = in_flight_compact_keys();
     let (candidates, evicted, evicted_resources) = {
         let Ok(mut guard) = MIPS.try_lock() else { return };
         let Some(m) = guard.as_mut() else { return };
         let refusals = COMPACT_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
         let mut cursor = CHOOSE_CURSOR.load(Relaxed);
-        let candidates = choose(m, &sparse, frame, refusals.as_ref(), most_textures, choose_cap, &mut cursor);
+        let candidates = choose(m, &sparse, frame, refusals.as_ref(), &in_flight, most_textures, choose_cap, &mut cursor);
         CHOOSE_CURSOR.store(cursor, Relaxed);
         (
             candidates,
@@ -5099,26 +5168,30 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
         return;
     }
 
-    // Step 3 (`publish_ready`, re-locked non-blocking): recheck each handle & drop stale placements outside lock.
+    // Step 3 (`stage_compact_copies`, re-locked non-blocking): stage Phase 1 GPU copies
+    // while keeping `p.old` live; Phase 2 (`drain_completed_compact_swaps`) publishes
+    // `p.new` once `finished() >= copy_sub` so no transient slot ever sees an uncopied texture.
     let t_pub_start = timings.as_ref().map(|_| std::time::Instant::now());
-    let (stale, moved) = publish_ready(placed);
-    let (p_moved, p_bytes, p_refused) = take_pending_compact_outcome();
-    if backoff_on {
-        let prev_streak = gate.refusal_streak();
-        gate.scanned_with_refusals(
-            frame,
-            flight,
-            p_moved.max(moved as u64) as usize,
-            p_bytes,
-            p_refused,
-            true,
-        );
-        crate::texheap::set_compact_refusal_streak(gate.refusal_streak());
-        if prev_streak > 0 && gate.refusal_streak() == 0 {
-            clear_compact_refusals();
+    let (stale, staged) = stage_compact_copies(placed);
+    if staged == 0 {
+        let (p_moved, p_bytes, p_refused) = take_pending_compact_outcome();
+        if backoff_on {
+            let prev_streak = gate.refusal_streak();
+            gate.scanned_with_refusals(
+                frame,
+                flight,
+                p_moved as usize,
+                p_bytes,
+                p_refused,
+                true,
+            );
+            crate::texheap::set_compact_refusal_streak(gate.refusal_streak());
+            if prev_streak > 0 && gate.refusal_streak() == 0 {
+                clear_compact_refusals();
+            }
+        } else {
+            gate.scanned(frame, flight, p_moved as usize);
         }
-    } else {
-        gate.scanned(frame, flight, moved);
     }
     drop(stale);
     if let (Some(tm), Some(a)) = (timings.as_deref_mut(), t_pub_start) {
@@ -5131,6 +5204,7 @@ fn choose(
     sparse: &[u64],
     frame: u64,
     refusals: Option<&Refusals>,
+    in_flight: &crate::host::FastSet<usize>,
     max_candidates: usize,
     time_cap: std::time::Duration,
     cursor: &mut usize,
@@ -5164,7 +5238,9 @@ fn choose(
         let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
         let Some(at) = rank(hosted.heap()) else { continue };
         let key = Arc::as_ptr(hosted);
-        if refusals.is_some_and(|rf| rf.is_cooled(key as usize, frame)) {
+        if in_flight.contains(&(key as usize))
+            || refusals.is_some_and(|rf| rf.is_cooled(key as usize, frame))
+        {
             blocked.insert(key);
             continue;
         }
@@ -5280,57 +5356,164 @@ fn place_moves_with_free(
     placed
 }
 
-fn publish_ready(placed: Vec<PlacedMove>) -> (Vec<Arc<Hosted>>, usize) {
-    let mut stale = Vec::new();
-    let Ok(mut guard) = MIPS.try_lock() else {
-        return (placed.into_iter().map(|p| p.new).collect(), 0);
-    };
-    let Some(m) = guard.as_mut() else {
-        return (placed.into_iter().map(|p| p.new).collect(), 0);
-    };
-    let (mut moved, mut bytes) = (0u64, 0u64);
-    let mut moved_keys = Vec::new();
-    for p in placed {
-        let still_ok = p.handles.iter().all(|&handle| {
-            record_in(&mut m.slots, handle).ok().is_some_and(|r| {
-                r.changes.is_empty()
-                    && r.shown_name == p.name
-                    && r.shown.as_ref().is_some_and(|(_, _, h)| Arc::ptr_eq(h, &p.old))
-                    && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent)
-            })
-        }) && match p.name {
-            Some(name) => m
-                .store
-                .by_name
-                .get(&name)
-                .is_some_and(|s| Arc::ptr_eq(&s.hosted, &p.old) && s.users as usize == p.handles.len()),
-            None => p.handles.len() == 1,
-        };
-        if !still_ok {
-            stale.push(p.new);
-            continue;
-        }
-        let mut ops = vec![Op::Copy {
-            from: p.old.clone(),
-            into: p.new.clone(),
-            subresources: (0..p.subresources).map(|i| (i, i)).collect(),
-        }];
-        for &handle in &p.handles {
-            let Ok(r) = record_in(&mut m.slots, handle) else { continue };
-            let Some((first, shape, _)) = r.shown.clone() else { continue };
-            exchange(handle, r, first, shape.clone(), p.new.clone(), std::mem::take(&mut ops));
-            r.shown = Some((first, shape, p.new.clone()));
-        }
-        if let Some(s) = p.name.and_then(|name| m.store.by_name.get_mut(&name))
-            && Arc::ptr_eq(&s.hosted, &p.old)
-        {
-            s.hosted = p.new;
-        }
-        moved_keys.push(Arc::as_ptr(&p.old) as usize);
-        moved += 1;
-        bytes = bytes.saturating_add(p.size);
+fn placed_move_still_ok(m: &mut Mips, p: &PlacedMove) -> bool {
+    p.handles.iter().all(|&handle| {
+        record_in(&mut m.slots, handle).ok().is_some_and(|r| {
+            r.changes.is_empty()
+                && r.shown_name == p.name
+                && r.shown.as_ref().is_some_and(|(_, _, h)| Arc::ptr_eq(h, &p.old))
+                && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent)
+        })
+    }) && match p.name {
+        Some(name) => m
+            .store
+            .by_name
+            .get(&name)
+            .is_some_and(|s| Arc::ptr_eq(&s.hosted, &p.old) && s.users as usize == p.handles.len()),
+        None => p.handles.len() == 1,
     }
-    drop(guard);
+}
+
+/// Phase 1 of two-phase compaction publish: verifies each placement under
+/// `MIPS.try_lock()`, leaves `r.shown` / `m.store.by_name` / `texevents::Registry`
+/// pointing at `p.old`, and enqueues ONLY `Op::Copy { compact: true }`.
+/// Phase 2 ([`drain_completed_compact_swaps`]) swaps the registry once
+/// `finished() >= copy_sub`, preventing 1-frame black dropouts on fresh/staged
+/// descriptor slots (`SHOWED_NOTHING` hitting `Hold::Keep`).
+fn stage_compact_copies(placed: Vec<PlacedMove>) -> (Vec<Arc<Hosted>>, usize) {
+    if placed.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut in_flight = in_flight_compact_keys();
+    let mut stale = Vec::new();
+    let mut copy_ops = Vec::new();
+    let mut to_stage = Vec::new();
+    let frame = crate::frame::current();
+    {
+        let Ok(mut guard) = MIPS.try_lock() else {
+            return (placed.into_iter().map(|p| p.new).collect(), 0);
+        };
+        let Some(m) = guard.as_mut() else {
+            return (placed.into_iter().map(|p| p.new).collect(), 0);
+        };
+        for p in placed {
+            let old_key = Arc::as_ptr(&p.old) as usize;
+            if in_flight.contains(&old_key) || !placed_move_still_ok(m, &p) {
+                stale.push(p.new);
+                continue;
+            }
+            in_flight.insert(old_key);
+            copy_ops.push(Op::Copy {
+                from: p.old.clone(),
+                into: p.new.clone(),
+                subresources: (0..p.subresources).map(|i| (i, i)).collect(),
+                compact: true,
+            });
+            to_stage.push(PendingCompactSwap { placed: p, staged_frame: frame });
+        }
+    }
+    let staged = to_stage.len();
+    if !stale.is_empty() {
+        COMPACT_TWO_PHASE[2].fetch_add(stale.len() as u64, Relaxed);
+    }
+    if staged > 0 {
+        {
+            let mut pending = PENDING_COMPACT_SWAPS.lock().unwrap_or_else(|e| e.into_inner());
+            pending.extend(to_stage);
+            COMPACT_IN_FLIGHT.store(pending.len(), Ordering::Release);
+        }
+        COMPACT_TWO_PHASE[0].fetch_add(staged as u64, Relaxed);
+        queue(copy_ops);
+    }
+    (stale, staged)
+}
+
+/// Phase 2 of two-phase compaction publish: drains entries whose Phase 1 GPU
+/// copy submission has completed (`sent != 0 && finished() >= sent`), re-verifies
+/// `placed_move_still_ok`, and swaps `r.shown`, `m.store.by_name`, and
+/// `texevents::Registry` via `exchange(..., Vec::new())`.
+/// Because `p.new.copied_before_any_reader()` is already `true`, every staged
+/// and persistent slot flips immediately without `Hold::Keep` black dropouts.
+fn drain_completed_compact_swaps() -> usize {
+    if COMPACT_IN_FLIGHT.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let finished = crate::host::finished();
+    let frame = crate::frame::current();
+    let (ready_to_swap, expired) = {
+        let Ok(mut pending) = PENDING_COMPACT_SWAPS.try_lock() else {
+            return 0;
+        };
+        if pending.is_empty() {
+            COMPACT_IN_FLIGHT.store(0, Ordering::Release);
+            return 0;
+        }
+        let mut ready = Vec::new();
+        let mut expired = Vec::new();
+        let mut keep = Vec::with_capacity(pending.len());
+        for entry in pending.drain(..) {
+            match classify_pending_compact_swap(
+                entry.placed.new.sent_submission(),
+                finished,
+                entry.staged_frame,
+                frame,
+            ) {
+                CompactSwapDisposition::Ready => ready.push(entry),
+                CompactSwapDisposition::Expired => expired.push(entry),
+                CompactSwapDisposition::Pending => keep.push(entry),
+            }
+        }
+        *pending = keep;
+        COMPACT_IN_FLIGHT.store(pending.len(), Ordering::Release);
+        (ready, expired)
+    };
+    if !expired.is_empty() {
+        COMPACT_TWO_PHASE[2].fetch_add(expired.len() as u64, Relaxed);
+        crate::host::reap_now(0, expired);
+    }
+    if ready_to_swap.is_empty() {
+        return 0;
+    }
+    let mut stale: Vec<Arc<Hosted>> = Vec::new();
+    let mut retire_old: Vec<Arc<Hosted>> = Vec::new();
+    let mut moved_keys: Vec<usize> = Vec::new();
+    let (mut moved, mut bytes) = (0u64, 0u64);
+    {
+        let Ok(mut guard) = MIPS.try_lock() else {
+            // Do not discard completed GPU copies on transient `MIPS` lock contention;
+            // re-queue for immediate promotion on the next submission.
+            let mut pending = PENDING_COMPACT_SWAPS.lock().unwrap_or_else(|e| e.into_inner());
+            pending.extend(ready_to_swap);
+            COMPACT_IN_FLIGHT.store(pending.len(), Ordering::Release);
+            return 0;
+        };
+        let Some(m) = guard.as_mut() else {
+            drop(guard);
+            crate::host::reap_now(0, ready_to_swap);
+            return 0;
+        };
+        for PendingCompactSwap { placed: p, .. } in ready_to_swap {
+            if !placed_move_still_ok(m, &p) {
+                stale.push(p.new);
+                continue;
+            }
+            for &handle in &p.handles {
+                let Ok(r) = record_in(&mut m.slots, handle) else { continue };
+                let Some((first, shape, _)) = r.shown.clone() else { continue };
+                exchange(handle, r, first, shape.clone(), p.new.clone(), Vec::new());
+                r.shown = Some((first, shape, p.new.clone()));
+            }
+            if let Some(s) = p.name.and_then(|name| m.store.by_name.get_mut(&name))
+                && Arc::ptr_eq(&s.hosted, &p.old)
+            {
+                s.hosted = p.new;
+            }
+            moved_keys.push(Arc::as_ptr(&p.old) as usize);
+            retire_old.push(p.old);
+            moved += 1;
+            bytes = bytes.saturating_add(p.size);
+        }
+    }
     if !moved_keys.is_empty()
         && let Ok(mut rf_guard) = COMPACT_REFUSALS.try_lock()
         && let Some(rf) = rf_guard.as_mut()
@@ -5339,18 +5522,30 @@ fn publish_ready(placed: Vec<PlacedMove>) -> (Vec<Arc<Hosted>>, usize) {
             rf.remove(key);
         }
     }
-    COMPACTED[0].fetch_add(moved, Relaxed);
-    COMPACTED[1].fetch_add(bytes, Relaxed);
     if moved > 0 {
+        COMPACTED[0].fetch_add(moved, Relaxed);
+        COMPACTED[1].fetch_add(bytes, Relaxed);
+        COMPACT_TWO_PHASE[1].fetch_add(moved, Relaxed);
         PENDING_PASS_MOVED.fetch_add(moved, Relaxed);
         PENDING_PASS_MOVED_BYTES.fetch_add(bytes, Relaxed);
     }
-    (stale, moved as usize)
+    if !stale.is_empty() {
+        COMPACT_TWO_PHASE[2].fetch_add(stale.len() as u64, Relaxed);
+    }
+    if !stale.is_empty() || !retire_old.is_empty() {
+        crate::host::reap_now(0, (stale, retire_old));
+    }
+    moved as usize
 }
 
 /// Since start: `[textures_moved, bytes_moved, kept_dropped_from_sparse, moves_refused]`.
 pub(crate) fn compacted() -> [u64; 4] {
     std::array::from_fn(|i| COMPACTED[i].load(Relaxed))
+}
+
+/// Since start: two-phase compaction counters `[staged, published, stale_or_expired]`.
+pub(crate) fn compact_two_phase_stats() -> [u64; 3] {
+    std::array::from_fn(|i| COMPACT_TWO_PHASE[i].load(Relaxed))
 }
 
 #[cfg(test)]
@@ -5432,6 +5627,35 @@ mod compaction_and_burst_tests {
         // All expired well past TTL at frame 1000.
         rf.record_kind_with_backoff(999, 1000, RefusalKind::NoFit, true);
         assert_eq!(rf.entries.len(), 1);
+    }
+
+    #[test]
+    fn two_phase_compact_swap_waits_for_gpu_copy_completion_and_expires_unsent() {
+        use super::{COMPACT_STALE_FRAMES, CompactSwapDisposition, classify_pending_compact_swap};
+
+        // Unsent copy stays pending until `COMPACT_STALE_FRAMES` elapse.
+        assert_eq!(classify_pending_compact_swap(0, 500, 100, 100), CompactSwapDisposition::Pending);
+        assert_eq!(
+            classify_pending_compact_swap(0, 500, 100, 100 + COMPACT_STALE_FRAMES - 1),
+            CompactSwapDisposition::Pending
+        );
+        assert_eq!(
+            classify_pending_compact_swap(0, 500, 100, 100 + COMPACT_STALE_FRAMES),
+            CompactSwapDisposition::Expired
+        );
+
+        // Sent copy MUST NOT publish while `finished < sent` (even at `finished + 1 == sent`!).
+        assert_eq!(classify_pending_compact_swap(500, 498, 100, 101), CompactSwapDisposition::Pending);
+        assert_eq!(classify_pending_compact_swap(500, 499, 100, 101), CompactSwapDisposition::Pending);
+
+        // Once GPU finishes the copy submission (`finished >= sent`), Phase 2 promotes immediately.
+        assert_eq!(classify_pending_compact_swap(500, 500, 100, 102), CompactSwapDisposition::Ready);
+        assert_eq!(classify_pending_compact_swap(500, 505, 100, 105), CompactSwapDisposition::Ready);
+        // Even past `COMPACT_STALE_FRAMES`, a sent copy whose GPU submission is still finishing stays Pending (never drops).
+        assert_eq!(
+            classify_pending_compact_swap(500, 499, 100, 100 + COMPACT_STALE_FRAMES + 10),
+            CompactSwapDisposition::Pending
+        );
     }
 
     #[test]
