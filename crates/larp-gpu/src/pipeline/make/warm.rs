@@ -876,23 +876,36 @@ pub(super) fn deferred_builds() -> &'static Mutex<DeferredBuilds> {
 static OVER: AtomicBool = AtomicBool::new(false);
 static HANDED_START: AtomicU64 = AtomicU64::new(0);
 
+pub(super) fn defers_for(
+    mode: WarmMode,
+    is_compute: bool,
+    keep_resident: bool,
+    in_used_exact: bool,
+) -> bool {
+    match mode {
+        WarmMode::All => false,
+        WarmMode::Off => true,
+        WarmMode::Used | WarmMode::UsedOnly => !(is_compute || keep_resident || in_used_exact),
+    }
+}
+
 /// Returns `true` when `p` should be deferred from startup warmup under
 /// `LARP_WARM=used|used_only`. Always `false` under the default `WarmMode::All`.
 pub(super) fn defers(p: &Arc<Pending>) -> bool {
     let mode = mode();
-    if mode == WarmMode::All {
-        return false;
-    }
-    if mode == WarmMode::Off {
-        return true;
-    }
-    if p.computes() || p.keep_resident.load(Relaxed) || super::used_at_start().contains(p.key()) {
-        if !p.computes() && !p.deferred.load(Relaxed) {
+    let is_compute = p.computes();
+    let keep_resident = p.keep_resident.load(Relaxed);
+    let in_used_exact = (mode == WarmMode::Used || mode == WarmMode::UsedOnly)
+        && !is_compute
+        && !keep_resident
+        && super::used_at_start().contains(p.key());
+    if !defers_for(mode, is_compute, keep_resident, in_used_exact) {
+        if mode != WarmMode::All && !is_compute && !p.deferred.load(Relaxed) {
             note_drawn(p);
         }
         return false;
     }
-    if !p.deferred.swap(true, Relaxed) && mode == WarmMode::Used {
+    if mode != WarmMode::Off && !p.deferred.swap(true, Relaxed) && mode == WarmMode::Used {
         LATER.lock().unwrap_or_else(|e| e.into_inner()).new.push(p.clone());
     }
     true
@@ -1228,5 +1241,20 @@ mod tests {
             3, 16, true, true, false, true, false, true, 9, Some((10 << 30, 8 << 30)), Some(4 << 30), Some(7162 << 20), Some(32), false, false,
         );
         assert!(d_legacy_uncached.retire);
+    }
+
+    #[test]
+    fn defers_for_used_only_defers_non_drawn_siblings_and_keeps_used_exact() {
+        // Non-drawn sibling (not compute, not keep_resident, not in used_exact).
+        assert!(defers_for(WarmMode::UsedOnly, false, false, false));
+        assert!(defers_for(WarmMode::Used, false, false, false));
+        // `used_exact` entries stay blocking HOLD whether matched via keep_resident or key set.
+        assert!(!defers_for(WarmMode::UsedOnly, false, true, false));
+        assert!(!defers_for(WarmMode::UsedOnly, false, false, true));
+        // Compute is routed separately by `opening::should_defer_compute_to_bg`.
+        assert!(!defers_for(WarmMode::UsedOnly, true, false, false));
+        // WarmMode::All never defers; WarmMode::Off always defers.
+        assert!(!defers_for(WarmMode::All, false, false, false));
+        assert!(defers_for(WarmMode::Off, false, true, true));
     }
 }

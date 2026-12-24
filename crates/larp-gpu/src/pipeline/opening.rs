@@ -15,6 +15,37 @@ const DIRECTORY: &str = "opening-compute-v1";
 const SLOW_FILE: &str = "slow-compute-keys.txt";
 const LAZY_COMPUTE_MAX_VRAM_BYTES: u64 = 4_608 << 20;
 
+fn parse_bg_compute(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Cycle 9 Lane 2 (`LARP_WARM_BG_COMPUTE`, default ON; `=0` restores
+/// synchronous blocking preload of all compute PSOs inside `HOLD` on
+/// `>= 16 GiB RAM` / `> 4.5 GiB VRAM` PCs).
+pub(super) fn bg_compute_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_bg_compute(std::env::var("LARP_WARM_BG_COMPUTE").ok().as_deref()))
+}
+
+/// Pure predicate deciding whether a compute PSO should skip synchronous
+/// blocking `HOLD` and warm asynchronously immediately at `finish_warm_hold()`.
+/// Preserves the low-RAM/low-VRAM `LARP_LAZY_COMPUTE` policy (`lazy_policy=true`)
+/// untouched, keeps uncached and opening/slow compute PSOs blocking `HOLD`, and
+/// respects `LARP_WARM_BG_COMPUTE=0`.
+pub(super) fn should_defer_compute_to_bg(
+    bg_enabled: bool,
+    lazy_policy: bool,
+    has_blob: bool,
+    is_keep_eager: bool,
+    is_offline: bool,
+    holding: bool,
+) -> bool {
+    bg_enabled && !lazy_policy && !is_offline && holding && has_blob && !is_keep_eager
+}
+
 /// Default `LARP_LAZY_COMPUTE` policy: lazy compute preload (returns `true`)
 /// whenever total physical RAM is < 16 GiB OR VRAM budget/dedicated memory is
 /// <= 4.5 GiB (`4,608 MiB`); eager compute preload otherwise.
@@ -88,6 +119,22 @@ fn read(dir: &Path) -> HashSet<String> {
     keys
 }
 
+fn read_slow(dir: &Path) -> HashSet<String> {
+    let Ok(slow) = fs::read_to_string(dir.join(SLOW_FILE)) else {
+        return HashSet::new();
+    };
+    slow.lines()
+        .filter(|k| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn read_keep_eager(dir: &Path) -> HashSet<String> {
+    let mut keys = read(&dir.join(DIRECTORY));
+    keys.extend(read_slow(dir));
+    keys
+}
+
 pub(super) fn previous() -> Option<&'static HashSet<String>> {
     if !enabled() {
         return None;
@@ -97,13 +144,7 @@ pub(super) fn previous() -> Option<&'static HashSet<String>> {
     let keys = KEYS.get_or_init(|| {
         let mut keys = read(&dir.join(DIRECTORY));
         if !keys.is_empty() {
-            if let Ok(slow) = fs::read_to_string(dir.join(SLOW_FILE)) {
-                keys.extend(
-                    slow.lines()
-                        .filter(|k| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit()))
-                        .map(str::to_owned),
-                );
-            }
+            keys.extend(read_slow(dir));
             tracing::info!(
                 opening_compute = keys.len(),
                 "startup: lazy compute preload active (preloading observed opening + slow compute PSOs; LARP_LAZY_COMPUTE=0 to preload all)"
@@ -112,6 +153,26 @@ pub(super) fn previous() -> Option<&'static HashSet<String>> {
         keys
     });
     (!keys.is_empty()).then_some(keys)
+}
+
+/// Returns the set of compute keys that must stay blocking inside `HOLD` on
+/// eager-compute hosts (`>= 16 GiB RAM` and `> 4.5 GiB VRAM`) when
+/// `LARP_WARM_BG_COMPUTE` is active (`Some(empty)` when enabled but no opening
+/// or slow compute keys have been recorded yet; `None` when lazy mode or `=0`).
+pub(super) fn bg_keep_eager() -> Option<&'static HashSet<String>> {
+    if enabled() || !bg_compute_enabled() {
+        return None;
+    }
+    static KEYS: OnceLock<HashSet<String>> = OnceLock::new();
+    let dir = super::blobs::dir()?;
+    Some(KEYS.get_or_init(|| {
+        let keys = read_keep_eager(dir);
+        tracing::info!(
+            keep_eager_compute = keys.len(),
+            "startup: post-HOLD background compute warming active (keeping opening + slow compute PSOs in HOLD; LARP_WARM_BG_COMPUTE=0 disables)"
+        );
+        keys
+    }))
 }
 
 fn write(dir: &Path, mut keys: Vec<String>) -> io::Result<()> {
@@ -126,11 +187,12 @@ fn write(dir: &Path, mut keys: Vec<String>) -> io::Result<()> {
 }
 
 pub(super) fn record(keys: Vec<String>) {
-    if !enabled() {
+    if !enabled() && !bg_compute_enabled() {
         return;
     }
     let Some(dir) = super::blobs::dir() else { return };
-    if keys.is_empty() || previous().is_some_and(|known| keys.iter().all(|key| known.contains(key))) {
+    let known = previous().or_else(|| bg_keep_eager().filter(|s| !s.is_empty()));
+    if keys.is_empty() || known.is_some_and(|known| keys.iter().all(|key| known.contains(key))) {
         return;
     }
     let compute = keys.len();
@@ -143,7 +205,9 @@ pub(super) fn record(keys: Vec<String>) {
 static FRESH_SLOW: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub(super) fn note_slow(key: &str) {
-    if previous().is_some_and(|known| !known.contains(key)) {
+    if previous().is_some_and(|known| !known.contains(key))
+        || bg_keep_eager().is_some_and(|known| !known.contains(key))
+    {
         FRESH_SLOW.lock().unwrap_or_else(|e| e.into_inner()).push(key.to_owned());
     }
 }
@@ -211,5 +275,44 @@ mod tests {
         assert!(parse_lazy_compute(Some("true"), Some(64 << 30), Some(24 << 30)));
         assert!(!parse_lazy_compute(Some("0"), Some(8 << 30), Some(3 << 30)));
         assert!(!parse_lazy_compute(Some("off"), Some(24 << 30), Some(3 << 30)));
+    }
+
+    #[test]
+    fn bg_compute_policy_defers_only_cached_non_opening_compute_outside_lazy_mode() {
+        assert!(parse_bg_compute(None));
+        assert!(parse_bg_compute(Some("1")));
+        assert!(parse_bg_compute(Some("true")));
+        assert!(!parse_bg_compute(Some("0")));
+        assert!(!parse_bg_compute(Some("off")));
+        assert!(!parse_bg_compute(Some("false")));
+        assert!(!parse_bg_compute(Some("NO")));
+
+        // Eligible cached non-opening compute during HOLD on eager (>4.5 GiB) host.
+        assert!(should_defer_compute_to_bg(true, false, true, false, false, true));
+        // Kill-switch =0.
+        assert!(!should_defer_compute_to_bg(false, false, true, false, false, true));
+        // Low-VRAM/RAM lazy policy keeps existing opening::previous() path untouched.
+        assert!(!should_defer_compute_to_bg(true, true, true, false, false, true));
+        // Uncached compute stays in HOLD.
+        assert!(!should_defer_compute_to_bg(true, false, false, false, false, true));
+        // Opening + slow compute keys stay blocking HOLD.
+        assert!(!should_defer_compute_to_bg(true, false, true, true, false, true));
+        // Offline precompile and post-HOLD skip deferral.
+        assert!(!should_defer_compute_to_bg(true, false, true, false, true, true));
+        assert!(!should_defer_compute_to_bg(true, false, true, false, false, false));
+    }
+
+    #[test]
+    fn read_keep_eager_reads_slow_keys_even_without_opening_dir() {
+        let dir = std::env::temp_dir().join(format!("larp-opening-eager-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let slow = "c".repeat(32);
+        let open = "d".repeat(32);
+        fs::write(dir.join(SLOW_FILE), format!("{slow}\nnot-a-key\n")).unwrap();
+        assert_eq!(read_keep_eager(&dir), HashSet::from([slow.clone()]));
+        write(&dir.join(DIRECTORY), vec![open.clone()]).unwrap();
+        assert_eq!(read_keep_eager(&dir), HashSet::from([slow, open]));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

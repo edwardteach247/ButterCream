@@ -708,6 +708,31 @@ fn keep_used_cap() -> usize {
     })
 }
 
+fn parse_toggle_default_on(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Cycle 9 Lane 2 (`LARP_WARM_DEFER_SIBLINGS`, default ON; `=0` restores
+/// promoting unused shader-set siblings into synchronous `HOLD` under
+/// `LARP_WARM=used_only`).
+fn warm_defer_siblings_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_toggle_default_on(std::env::var("LARP_WARM_DEFER_SIBLINGS").ok().as_deref()))
+}
+
+fn should_promote_siblings_in_hold(
+    fast_play: bool,
+    keep_siblings: bool,
+    has_used_exact: bool,
+    used_only: bool,
+    defer_siblings: bool,
+) -> bool {
+    !fast_play && keep_siblings && has_used_exact && !(used_only && defer_siblings)
+}
+
 /// Whether to also prewarm graphics state siblings sharing the exact same
 /// shader set as keys in `used-pipelines.txt` (`LARP_KEEP_USED_SIBLINGS`, default ON).
 fn keep_used_siblings() -> bool {
@@ -1127,6 +1152,7 @@ impl Pending {
             let is_quad = self.base.is_some();
             let mesh_emul = crate::legacy::compat().mesh_emul;
             let replay_opt = warm_replay_opt_enabled();
+            let hold_translate_t0 = HOLD.load(Ordering::Relaxed).then(Instant::now);
             for s in &self.shaders {
                 if should_skip_pretranslate_stage(s.stage, mesh_emul, replay_opt) {
                     continue;
@@ -1136,6 +1162,9 @@ impl Pending {
                 } else {
                     let _ = s.translated();
                 }
+            }
+            if let Some(t0) = hold_translate_t0 {
+                HOLD_TRANSLATE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
             let _admit = super::drivercomp::admit(self.demand());
             let _in_flight = InFlight::begin(&self.key, &self.shaders, cached_on_disk);
@@ -3801,15 +3830,29 @@ fn queue(p: &Arc<Pending>, from_title: bool) -> bool {
     if p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
         return false;
     }
-    if p.computes()
-        && !OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
-        && let Some(opening) = super::opening::previous()
-        && !opening.contains(p.key())
-    {
-        // Warm non-opening compute PSOs onto disk at boot (skipped if already on
-        // disk, released immediately after saving blob) so first dispatch loads
-        // from blob in ~1 ms instead of stalling on a multi-second cold compile.
-        p.lazy.store(true, Ordering::Relaxed);
+    if p.computes() && !OFFLINE_PRECOMPILE.load(Ordering::Relaxed) {
+        if let Some(opening) = super::opening::previous()
+            && !opening.contains(p.key())
+        {
+            // Warm non-opening compute PSOs onto disk at boot (skipped if already on
+            // disk, released immediately after saving blob) so first dispatch loads
+            // from blob in ~1 ms instead of stalling on a multi-second cold compile.
+            p.lazy.store(true, Ordering::Relaxed);
+        } else if !super::opening::enabled()
+            && HOLD.load(Ordering::Acquire)
+            && let Some(keep_eager) = super::opening::bg_keep_eager()
+            && super::opening::should_defer_compute_to_bg(
+                true,
+                false,
+                has_blob(p),
+                keep_eager.contains(p.key()),
+                false,
+                true,
+            )
+            && defer_compute_to_bg(p)
+        {
+            return false;
+        }
     }
     if warm::defers(p) {
         return false;
@@ -3927,16 +3970,123 @@ fn preload_cache_end() {
     }
 }
 
+static HOLD_BEGAN: OnceLock<Instant> = OnceLock::new();
+static HOLD_TRANSLATE_NS: AtomicU64 = AtomicU64::new(0);
+static SIBLINGS_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static BG_COMPUTE_QUEUED: AtomicU64 = AtomicU64::new(0);
+
+struct BgComputeState {
+    started: bool,
+    pending: Vec<Arc<Pending>>,
+}
+
+impl BgComputeState {
+    const fn new() -> Self {
+        Self { started: false, pending: Vec::new() }
+    }
+
+    fn defer_if_not_started(&mut self, p: &Arc<Pending>) -> bool {
+        if self.started {
+            return false;
+        }
+        if !p.deferred.swap(true, Ordering::Relaxed) {
+            self.pending.push(Arc::clone(p));
+            BG_COMPUTE_QUEUED.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+
+    fn take_and_start(&mut self) -> Vec<Arc<Pending>> {
+        self.started = true;
+        std::mem::take(&mut self.pending)
+    }
+}
+
+static BG_COMPUTE: Mutex<BgComputeState> = Mutex::new(BgComputeState::new());
+
+fn defer_compute_to_bg(p: &Arc<Pending>) -> bool {
+    BG_COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).defer_if_not_started(p)
+}
+
+fn start_bg_compute_warm() {
+    if !super::opening::bg_compute_enabled()
+        || super::opening::enabled()
+        || warm::mode() == warm::WarmMode::Off
+        || OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("larp-bg-compute-warm".into()).spawn(|| {
+        let wait_start = Instant::now();
+        while !LISTED_QUEUED.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let pending = BG_COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).take_and_start();
+        if pending.is_empty()
+            || PRELOAD_CARD.is_stopped()
+            || crate::commit_pressure::play_warm_stopped()
+        {
+            return;
+        }
+        let mut batch: Vec<Arc<Pending>> = Vec::with_capacity(pending.len());
+        for p in pending {
+            p.deferred.store(false, Ordering::Relaxed);
+            if p.made.get().is_some()
+                || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+                || p.warmed.load(Ordering::Relaxed)
+                || p.shaders.is_empty()
+                || is_bad_key(p.key())
+                || crashed::is_listed(p.key())
+                || super::skipped_shader(&p.shaders).is_some()
+            {
+                continue;
+            }
+            batch.push(p);
+        }
+        if batch.is_empty() {
+            return;
+        }
+        let began = Instant::now();
+        let (blob_ms, push_ms) = start_priority_batch(&batch, QUEUED);
+        tracing::info!(
+            queued = batch.len(),
+            blob_ms,
+            push_ms,
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: post-HOLD background cached compute warming queued (LARP_WARM_BG_COMPUTE=0 disables)"
+        );
+    });
+}
+
 fn finish_warm_hold() {
-    let _ = HOLD_ENDED.set(Instant::now());
+    let ended = *HOLD_ENDED.get_or_init(Instant::now);
     preload_cache_end();
     HOLD.store(false, Ordering::Release);
     wake_workers_after_hold();
     if !WARM_HOLD_ENDED_FIRED.swap(true, Ordering::AcqRel) {
+        let hold_ms = HOLD_BEGAN.get().map_or(0, |t| ended.saturating_duration_since(*t).as_millis() as u64);
+        let (shards_premapped, load_slot_calls, load_slot_ms) = super::blobs::premap_and_load_slot_stats();
+        tracing::info!(
+            hold_ms,
+            made = FINISHED.load(Ordering::Relaxed),
+            loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+            skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+            siblings_deferred = SIBLINGS_DEFERRED.load(Ordering::Relaxed),
+            bg_compute_queued = BG_COMPUTE_QUEUED.load(Ordering::Relaxed),
+            shards_premapped,
+            load_slot_calls,
+            load_slot_ms,
+            translate_ms = HOLD_TRANSLATE_NS.load(Ordering::Relaxed) / 1_000_000,
+            defer_siblings = warm_defer_siblings_enabled(),
+            bg_compute = super::opening::bg_compute_enabled(),
+            "pipelines: warm HOLD Stage 0 breakdown"
+        );
         if let Some(cb) = WARM_HOLD_ENDED_CB.get() {
             cb();
         }
         super::drivercomp::start();
+        start_bg_compute_warm();
         start_post_warm_prebind();
         // Warm-map NVIDIA DXCache asynchronously right after warm hold so the
         // first uncached in-world PSO never triggers a lazy 4-12 s driver map freeze.
@@ -4150,6 +4300,7 @@ fn start_post_warm_prebind() {
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
     let fp = fast_play();
+    let _ = HOLD_BEGAN.set(Instant::now());
     HOLD.store(waits() && warm::mode() != warm::WarmMode::Off, Ordering::Relaxed);
     super::blobs::prewarm_disk_index();
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
@@ -4191,11 +4342,19 @@ fn listed() {
             .filter_map(|k| super::manifest::parse_key16(k))
             .collect();
         let cap = keep_used_cap();
-        let promote_siblings = !fp.enabled && keep_used_siblings() && !used_exact.is_empty();
         let used_only = warm::mode() == warm::WarmMode::UsedOnly;
+        let select_siblings = !fp.enabled && keep_used_siblings() && !used_exact.is_empty();
+        let defer_siblings = used_only && warm_defer_siblings_enabled();
+        let promote_siblings = should_promote_siblings_in_hold(
+            fp.enabled,
+            keep_used_siblings(),
+            !used_exact.is_empty(),
+            used_only,
+            defer_siblings,
+        );
         let filter_t0 = Instant::now();
         let mut used_shader_sets: crate::host::FastSet<[u8; 16]> = crate::host::FastSet::default();
-        if promote_siblings || used_only {
+        if select_siblings || used_only {
             for e in &pipe_idx.entries {
                 if e.is_compute() {
                     continue;
@@ -4217,7 +4376,7 @@ fn listed() {
                     || used_raw.contains(&e.pipeline_key)
                     || (with_variant_raw.contains(&e.pipeline_key)
                         && used_raw.contains(&quad_key_bytes(e.pipeline_key)))
-                    || (promote_siblings && e.has_state() && used_shader_sets.contains(&e.shader_set_sig))
+                    || (select_siblings && e.has_state() && used_shader_sets.contains(&e.shader_set_sig))
                 {
                     out.push(i);
                 }
@@ -4250,13 +4409,18 @@ fn listed() {
         let resolve_ms = resolve_t0.elapsed().as_millis() as u64;
         let pending_t0 = Instant::now();
         let mut sibling_candidates: Vec<([u8; 16], Arc<Pending>)> = Vec::new();
+        let mut bg_compute_candidates: Vec<Arc<Pending>> = Vec::new();
         let mut base_batch: Vec<Arc<Pending>> = Vec::new();
         let mut queued_batch: Vec<Arc<Pending>> = Vec::new();
         let mut kept_resident_total = used_exact.len();
         let mut siblings_promoted = 0usize;
+        let mut siblings_deferred = 0usize;
         let record_families = family_index::enabled();
         let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
         let opening = (!offline).then(super::opening::previous).flatten();
+        let bg_keep = (!offline && !super::opening::enabled())
+            .then(super::opening::bg_keep_eager)
+            .flatten();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         let prepare_for_batch = |p: &Arc<Pending>, base: &mut Vec<Arc<Pending>>, bulk: &mut Vec<Arc<Pending>>| -> bool {
             if p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
@@ -4295,8 +4459,7 @@ fn listed() {
             if record_families && is_graphics && p.graphics.is_some() {
                 family_index::record(&p);
             }
-            if promote_siblings
-                && is_graphics
+            if is_graphics
                 && !used_raw.contains(&entry.pipeline_key)
                 && p.graphics.is_some()
                 && !p.keep_resident.load(Ordering::Relaxed)
@@ -4307,20 +4470,34 @@ fn listed() {
                 // siblings already load asynchronously via the urgent-blob lane
                 // without blocking draws, so skipping ~4,500 unused mesh variants
                 // saves hundreds of MiB of RAM + driver PSO VRAM and ~8s of boot.
-                sibling_candidates.push((sig, Arc::clone(&p)));
+                if promote_siblings {
+                    sibling_candidates.push((sig, Arc::clone(&p)));
+                } else if defer_siblings && used_shader_sets.contains(&sig) {
+                    siblings_deferred += 1;
+                }
             }
-            if prepare_for_batch(&p, &mut base_batch, &mut queued_batch) {
+            if !is_graphics
+                && bg_keep.is_some_and(|keep_eager| !keep_eager.contains(p.key()))
+                && !p.warmed.load(Ordering::Relaxed)
+                && !p.shaders.is_empty()
+                && super::skipped_shader(&p.shaders).is_none()
+            {
+                bg_compute_candidates.push(Arc::clone(&p));
+            } else if prepare_for_batch(&p, &mut base_batch, &mut queued_batch) {
                 queued += 1;
             }
             if p.graphics.is_some() && with_variant_raw.contains(&entry.pipeline_key) {
                 let q = shared(Pending::quad_of(&p));
-                if promote_siblings
-                    && is_graphics
+                if is_graphics
                     && !used_raw.contains(&quad_key_bytes(entry.pipeline_key))
                     && !q.keep_resident.load(Ordering::Relaxed)
                     && !q.is_async_geometry()
                 {
-                    sibling_candidates.push((sig, Arc::clone(&q)));
+                    if promote_siblings {
+                        sibling_candidates.push((sig, Arc::clone(&q)));
+                    } else if defer_siblings && used_shader_sets.contains(&sig) {
+                        siblings_deferred += 1;
+                    }
                 }
                 if prepare_for_batch(&q, &mut base_batch, &mut queued_batch) {
                     variants += 1;
@@ -4328,6 +4505,20 @@ fn listed() {
             }
         }
         let pending_ms = pending_t0.elapsed().as_millis() as u64;
+        let mut bg_compute_deferred = 0usize;
+        if !bg_compute_candidates.is_empty() {
+            let cached_flags = has_blob_batch(&bg_compute_candidates, None);
+            for (p, is_cached) in bg_compute_candidates.into_iter().zip(cached_flags) {
+                if super::opening::should_defer_compute_to_bg(true, false, is_cached, false, false, true)
+                    && defer_compute_to_bg(&p)
+                {
+                    bg_compute_deferred += 1;
+                } else if prepare_for_batch(&p, &mut base_batch, &mut queued_batch) {
+                    queued += 1;
+                }
+            }
+        }
+        SIBLINGS_DEFERRED.fetch_add(siblings_deferred as u64, Ordering::Relaxed);
         let sib_t0 = Instant::now();
         if promote_siblings && !used_shader_sets.is_empty() {
             for (sig, p) in sibling_candidates {
@@ -4345,6 +4536,23 @@ fn listed() {
             }
         }
         let siblings_ms = sib_t0.elapsed().as_millis() as u64;
+        if warm_replay_opt_enabled() && has_cache {
+            let mut extra_premap: HashSet<String> = HashSet::with_capacity(
+                base_batch.len() + queued_batch.len() + bg_compute_deferred,
+            );
+            for p in base_batch.iter().chain(queued_batch.iter()) {
+                extra_premap.insert(p.key().to_owned());
+            }
+            if bg_compute_deferred > 0 {
+                let state = BG_COMPUTE.lock().unwrap_or_else(|e| e.into_inner());
+                for p in &state.pending {
+                    extra_premap.insert(p.key().to_owned());
+                }
+            }
+            if !extra_premap.is_empty() {
+                super::blobs::spawn_premap_manifest_shards(extra_premap);
+            }
+        }
         let queue_t0 = Instant::now();
         let (mut blob_ms, mut push_ms) = (0u64, 0u64);
         if !base_batch.is_empty() {
@@ -4381,6 +4589,8 @@ fn listed() {
             quad_mask_variants = variants,
             kept_resident_keys = used_exact.len(),
             siblings_promoted,
+            siblings_deferred,
+            bg_compute_queued = bg_compute_deferred,
             unique_graphics_states = unique_states,
             graphics_state_intern_calls = intern_calls,
             without_a_stored_shader = without_shader,
@@ -6532,6 +6742,34 @@ fn start_queued_batch<'a>(tasks: impl IntoIterator<Item = &'a Arc<Pending>>) {
     let _ = start_priority_batch(&batch, QUEUED);
 }
 
+fn has_blob_batch(tasks: &[Arc<Pending>], min_priority: Option<u8>) -> Vec<bool> {
+    if tasks.is_empty() || super::blobs::dir().is_none() {
+        return vec![false; tasks.len()];
+    }
+    let check = |p: &Pending| {
+        min_priority.is_none_or(|prio| p.queue_state.load(Ordering::Relaxed) < prio) && has_blob(p)
+    };
+    if tasks.len() < 256 {
+        return tasks.iter().map(|p| check(p)).collect();
+    }
+    // Warm `LibShardVault` / `disk_index` once before spawning short chunks.
+    let _ = check(&tasks[0]);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+    let chunk_size = tasks.len().div_ceil(threads);
+    let parts: Vec<Vec<bool>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = tasks
+            .chunks(chunk_size)
+            .map(|chunk| scope.spawn(move || chunk.iter().map(|p| check(p)).collect::<Vec<bool>>()))
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    let mut out = Vec::with_capacity(tasks.len());
+    for part in parts {
+        out.extend(part);
+    }
+    out
+}
+
 /// Queues a batch of `priority` pipelines (`QUEUED` or `BASE`) under a single
 /// `QUEUE` lock + `AVAILABLE.notify_all()`. Precomputes `has_blob()` outside
 /// `QUEUE.lock()` (in parallel for large batches) so `entry_scope()` hashing
@@ -6549,39 +6787,7 @@ fn start_priority_batch(tasks: &[Arc<Pending>], priority: u8) -> (u64, u64) {
         return (0, 0);
     }
     let blob_t0 = Instant::now();
-    let has_dir = super::blobs::dir().is_some();
-    let blob_flags: Vec<bool> = if !has_dir {
-        vec![false; tasks.len()]
-    } else if tasks.len() < 256 {
-        tasks
-            .iter()
-            .map(|p| p.queue_state.load(Ordering::Relaxed) < priority && has_blob(p))
-            .collect()
-    } else {
-        // Warm `LibShardVault` / `disk_index` once before spawning short chunks.
-        let _ = has_blob(&tasks[0]);
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
-        let chunk_size = tasks.len().div_ceil(threads);
-        let parts: Vec<Vec<bool>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = tasks
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(|p| p.queue_state.load(Ordering::Relaxed) < priority && has_blob(p))
-                            .collect::<Vec<bool>>()
-                    })
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        });
-        let mut out = Vec::with_capacity(tasks.len());
-        for part in parts {
-            out.extend(part);
-        }
-        out
-    };
+    let blob_flags = has_blob_batch(tasks, Some(priority));
     let blob_ms = blob_t0.elapsed().as_millis() as u64;
     let push_t0 = Instant::now();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -10129,5 +10335,46 @@ mod tests {
             classify_warm_unseen_gfx(false, false, false, 500, true, false, true, true, true),
             WarmUnseenAction::BoundedDepthNoWrite
         );
+    }
+
+    #[test]
+    fn warm_defer_siblings_policy_and_toggle() {
+        assert!(parse_toggle_default_on(None));
+        assert!(parse_toggle_default_on(Some("1")));
+        assert!(parse_toggle_default_on(Some("true")));
+        assert!(!parse_toggle_default_on(Some("0")));
+        assert!(!parse_toggle_default_on(Some("off")));
+        assert!(!parse_toggle_default_on(Some("false")));
+        assert!(!parse_toggle_default_on(Some("NO")));
+
+        // Under LARP_WARM=used_only with defer_siblings=true, siblings are NOT promoted.
+        assert!(!should_promote_siblings_in_hold(false, true, true, true, true));
+        // Kill-switch LARP_WARM_DEFER_SIBLINGS=0 restores promotion.
+        assert!(should_promote_siblings_in_hold(false, true, true, true, false));
+        // LARP_WARM=all preserves promotion.
+        assert!(should_promote_siblings_in_hold(false, true, true, false, true));
+        // Fast-play, keep_siblings=false, or empty used_exact never promote.
+        assert!(!should_promote_siblings_in_hold(true, true, true, false, false));
+        assert!(!should_promote_siblings_in_hold(false, false, true, false, false));
+        assert!(!should_promote_siblings_in_hold(false, true, false, false, false));
+    }
+
+    #[test]
+    fn bg_compute_state_dedups_and_stops_deferring_after_start() {
+        let cs = test_shader("compute", "aaaa1111bbbb2222");
+        let p1 = Arc::new(Pending::new(vec![cs.clone()], None));
+        let p2 = Arc::new(Pending::new(vec![test_shader("compute", "cccc3333dddd4444")], None));
+        let _ = cs;
+
+        let mut state = BgComputeState::new();
+        assert!(state.defer_if_not_started(&p1));
+        // Second defer of the same Pending returns true without duplicating it.
+        assert!(state.defer_if_not_started(&p1));
+        let taken = state.take_and_start();
+        assert_eq!(taken.len(), 1);
+        assert!(Arc::ptr_eq(&taken[0], &p1));
+        // After start, new compute PSOs are NOT deferred so they can never strand.
+        assert!(!state.defer_if_not_started(&p2));
+        assert!(!p2.deferred.load(Ordering::Relaxed));
     }
 }

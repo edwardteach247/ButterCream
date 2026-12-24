@@ -1044,6 +1044,7 @@ impl LibShardVault {
         let host = crate::host::host()?;
         use windows::core::Interface;
         let device1 = host.device.cast::<ID3D12Device1>().ok()?;
+        let open_t0 = Instant::now();
         let mapping = match PackMapping::open(&slot.path, slot.len) {
             Ok(m) => m,
             Err(err) => {
@@ -1055,7 +1056,10 @@ impl LibShardVault {
         };
         let slice = mapping.as_slice();
         // SAFETY: `lib` drops strictly before `_mapping` inside `SealedLibShard`.
-        match unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(slice) } {
+        let result = unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(slice) };
+        LOAD_SLOT_CALLS.fetch_add(1, Relaxed);
+        LOAD_SLOT_NS.fetch_add(open_t0.elapsed().as_nanos() as u64, Relaxed);
+        match result {
             Ok(lib) => {
                 let arc = Arc::new(SealedLibShard { lib, _mapping: mapping });
                 slot.last_used_frame.store(frame, Relaxed);
@@ -2229,9 +2233,62 @@ fn premap_indices_parallel(
     loaded.load(Relaxed)
 }
 
+static SHARDS_PREMAPPED: AtomicU64 = AtomicU64::new(0);
+static LOAD_SLOT_CALLS: AtomicU64 = AtomicU64::new(0);
+static LOAD_SLOT_NS: AtomicU64 = AtomicU64::new(0);
+static PREMAP_LOCK: Mutex<()> = Mutex::new(());
+
+/// Minimum free physical RAM left unallocated while speculatively pre-mapping
+/// sealed `ID3D12PipelineLibrary1` shards (`2 GiB` floor protects 16-24 GB PCs).
+const PREMAP_MIN_FREE_RAM_BYTES: u64 = 2 << 30;
+const PREMAP_UNKNOWN_RAM_BUDGET_BYTES: u64 = 512 << 20;
+
+fn premap_byte_budget(available_ram_bytes: Option<u64>) -> u64 {
+    match available_ram_bytes {
+        Some(avail) => avail.saturating_sub(PREMAP_MIN_FREE_RAM_BYTES) / 2,
+        None => PREMAP_UNKNOWN_RAM_BUDGET_BYTES,
+    }
+}
+
+/// Filters sorted/deduped shard indices to unloaded, non-failed shards whose
+/// cumulative mapped size fits within `byte_budget`.
+fn filter_premap_shards(
+    shard_indices: &[usize],
+    slot_info: impl Fn(usize) -> Option<(u64, bool, bool)>,
+    byte_budget: u64,
+) -> Vec<usize> {
+    if byte_budget == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(shard_indices.len());
+    let mut used = 0u64;
+    for &idx in shard_indices {
+        let Some((len, failed, loaded)) = slot_info(idx) else { continue };
+        if failed || loaded {
+            continue;
+        }
+        if len > 0 && used.saturating_add(len) > byte_budget {
+            continue;
+        }
+        used = used.saturating_add(len);
+        out.push(idx);
+    }
+    out
+}
+
+/// Returns `(shards_premapped, load_slot_calls, load_slot_ms)` for Stage 0 `HOLD` logging.
+pub(super) fn premap_and_load_slot_stats() -> (u64, u64, u64) {
+    (
+        SHARDS_PREMAPPED.load(Relaxed),
+        LOAD_SLOT_CALLS.load(Relaxed),
+        LOAD_SLOT_NS.load(Relaxed) / 1_000_000,
+    )
+}
+
 /// Parallel pre-opens and maps manifest-active `ID3D12PipelineLibrary1` shards
 /// (`shard_indices_for_keys`). Skips cleanly under RenderDoc or when disabled,
-/// and never latches `lib_vault` before the host device is published.
+/// respects a free-RAM budget cap so 16-24 GB systems never OOM, and never
+/// latches `lib_vault` before the host device is published.
 pub(super) fn premap_manifest_shards(active_pipe_keys: &std::collections::HashSet<String>) -> usize {
     if !super::make::warm_replay_opt_enabled()
         || renderdoc_loaded()
@@ -2241,6 +2298,7 @@ pub(super) fn premap_manifest_shards(active_pipe_keys: &std::collections::HashSe
     {
         return 0;
     }
+    let _serial = PREMAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(s) = store() else { return 0 };
     let Some(vault) = s.lib_vault() else { return 0 };
     let manifest_keys = super::manifest::blob_keys_for(active_pipe_keys);
@@ -2248,11 +2306,39 @@ pub(super) fn premap_manifest_shards(active_pipe_keys: &std::collections::HashSe
     if shard_indices.is_empty() {
         return 0;
     }
+    let budget = premap_byte_budget(crate::host::available_physical_ram());
+    let filtered = {
+        let sealed = vault.sealed.read().unwrap_or_else(|e| e.into_inner());
+        filter_premap_shards(
+            &shard_indices,
+            |idx| {
+                sealed.get(idx).map(|slot| {
+                    (
+                        slot.len as u64,
+                        slot.failed.load(Acquire),
+                        slot.loaded.read().unwrap_or_else(|e| e.into_inner()).is_some(),
+                    )
+                })
+            },
+            budget,
+        )
+    };
+    if filtered.is_empty() {
+        tracing::debug!(
+            shards = shard_indices.len(),
+            budget_mb = budget >> 20,
+            "pipeline library: skipped pre-mapping manifest shards (already loaded or tight free RAM)"
+        );
+        return 0;
+    }
     let began = Instant::now();
-    let loaded = vault.premap_shards(&shard_indices);
+    let loaded = vault.premap_shards(&filtered);
+    SHARDS_PREMAPPED.fetch_add(loaded as u64, Relaxed);
     tracing::debug!(
-        shards = shard_indices.len(),
+        requested_shards = shard_indices.len(),
+        selected_shards = filtered.len(),
         loaded,
+        budget_mb = budget >> 20,
         ms = began.elapsed().as_millis() as u64,
         "pipeline library: parallel pre-mapped manifest-active shards"
     );
@@ -6523,5 +6609,28 @@ mod w11_blobs_tests {
         assert_eq!(active.load(Relaxed), 0);
         assert!(peak.load(Relaxed) > 1);
         assert!(peak.load(Relaxed) <= 4);
+    }
+
+    #[test]
+    fn premap_byte_budget_and_filter_respect_ram_cap_failed_and_loaded() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(premap_byte_budget(None), 512 * MIB);
+        assert_eq!(premap_byte_budget(Some(1 * GIB)), 0);
+        assert_eq!(premap_byte_budget(Some(2 * GIB)), 0);
+        assert_eq!(premap_byte_budget(Some(4 * GIB)), 1 * GIB);
+        assert_eq!(premap_byte_budget(Some(10 * GIB)), 4 * GIB);
+
+        // (len_bytes, failed, already_loaded)
+        let slots = [
+            (200 * MIB, false, true),  // idx 0: already loaded -> skip
+            (200 * MIB, true, false),  // idx 1: failed -> skip
+            (300 * MIB, false, false), // idx 2: fits (300 / 500)
+            (250 * MIB, false, false), // idx 3: exceeds (550 > 500) -> skip
+            (200 * MIB, false, false), // idx 4: fits (500 / 500)
+        ];
+        let picked = filter_premap_shards(&[0, 1, 2, 3, 4], |i| slots.get(i).copied(), 500 * MIB);
+        assert_eq!(picked, vec![2, 4]);
+        assert!(filter_premap_shards(&[2, 4], |i| slots.get(i).copied(), 0).is_empty());
     }
 }
