@@ -141,6 +141,23 @@ fn trim_cooldown_enabled() -> bool {
     })
 }
 
+/// Burn-in kill-switch for demand-driven `ultra_low_vram` refill during post-trim
+/// cooldown (`LARP_TEXHEAP_ULTRA_REFILL`, default ON; `0|off|false|no` restores
+/// strict cooldown blocking until expiry or a spare hit).
+fn parse_ultra_refill_enabled(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn ultra_refill_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_ultra_refill_enabled(std::env::var("LARP_TEXHEAP_ULTRA_REFILL").ok().as_deref())
+    })
+}
+
 /// Burn-in kill-switch for the `>= 1` `small` spare heap floor on `low_vram` /
 /// `ultra_low_vram` GPUs (`LARP_TEXHEAP_SMALL_FLOOR`, default ON;
 /// `0|off|false|no` restores legacy `0` small spares under over-target / trim).
@@ -306,6 +323,7 @@ const TRIM_COOLDOWN_BASE_MS: u64 = 5_000;
 const TRIM_COOLDOWN_MAX_MS: u64 = 30_000;
 const TRIM_STREAK_DEBOUNCE_MS: u64 = 250;
 const TRIM_RESET_HEADROOM_BYTES: u64 = 256 << 20;
+const ULTRA_REFILL_MIN_DELAY_MS: u64 = 500;
 const TRIM_TS_MASK: u64 = (1u64 << 48) - 1;
 
 #[inline]
@@ -400,8 +418,45 @@ fn trim_streak() -> u32 {
 }
 
 #[inline]
+fn trim_cooldown_state() -> TrimCooldownState {
+    unpack_trim_cooldown(TRIM_COOLDOWN.load(Ordering::Acquire))
+}
+
+#[inline]
 fn trim_cooldown_active(now_ms: u64) -> bool {
-    unpack_trim_cooldown(TRIM_COOLDOWN.load(Ordering::Acquire)).is_cooling_down(now_ms)
+    trim_cooldown_state().is_cooling_down(now_ms)
+}
+
+#[inline]
+fn ultra_demand_refill_delay_elapsed(cooldown: TrimCooldownState, now_ms: u64) -> bool {
+    let ts = now_ms & TRIM_TS_MASK;
+    cooldown.is_cooling_down(now_ms)
+        && ts.saturating_sub(cooldown.last_trim_ms) >= ULTRA_REFILL_MIN_DELAY_MS
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn ultra_demand_refill_ready(
+    enabled: bool,
+    ultra_low_vram: bool,
+    demand_refill: bool,
+    planned: usize,
+    cap: usize,
+    effective: usize,
+    trim_excess: u64,
+    commit_critical: bool,
+    cooldown: TrimCooldownState,
+    now_ms: u64,
+) -> bool {
+    enabled
+        && ultra_low_vram
+        && demand_refill
+        && planned == 0
+        && cap > 0
+        && effective > 0
+        && trim_excess == 0
+        && !commit_critical
+        && ultra_demand_refill_delay_elapsed(cooldown, now_ms)
 }
 
 fn arm_trim_cooldown(now_ms: u64) {
@@ -792,6 +847,7 @@ struct SpareBucket {
     spec: SpareSpec,
     heaps: Vec<ID3D12Heap>,
     in_flight: usize,
+    demand_refill: bool,
 }
 
 struct SpareState {
@@ -824,6 +880,7 @@ static SPARE_MAY_GROW_DENIED: AtomicU64 = AtomicU64::new(0);
 static SPARE_CREATE_FAIL: AtomicU64 = AtomicU64::new(0);
 static SPARE_TRIM_DROPS: AtomicU64 = AtomicU64::new(0);
 static SPARE_COOLDOWN_SKIPS: AtomicU64 = AtomicU64::new(0);
+static SPARE_ULTRA_DEMAND_REFILLS: AtomicU64 = AtomicU64::new(0);
 static SPARE_FLOOR_KEPT: AtomicU64 = AtomicU64::new(0);
 static COMPACT_BACKOFF_SKIPS: AtomicU64 = AtomicU64::new(0);
 static COMPACT_REFUSAL_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -832,6 +889,9 @@ static TRIM_EXCESS: AtomicU64 = AtomicU64::new(0);
 /// True while at least one known bucket is below its spare target (fast-path
 /// gate for `notify_headroom` so steady-state frames take zero locks).
 static SPARE_NEEDED: AtomicBool = AtomicBool::new(false);
+/// True while an empty `ultra_low_vram` bucket recorded a live `take_spare` miss
+/// during post-trim cooldown and awaits a single demand-driven off-thread refill.
+static ULTRA_REFILL_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Extra headroom below `cardmem::Figures::target()` required before the
 /// background prewarmer mints *additional* spare heaps. Non-RT/DS keeps `0`
@@ -1320,6 +1380,7 @@ fn log_spare_stats(reason: &'static str) {
         reason,
         prewarm_rtds = prewarm_rtds_enabled(),
         trim_cooldown = trim_cooldown_enabled(),
+        ultra_refill = ultra_refill_enabled(),
         refuse_backoff = refuse_backoff_enabled(),
         small_floor = small_spare_floor_now(),
         spare_floor_kept = SPARE_FLOOR_KEPT.load(Ordering::Relaxed),
@@ -1347,6 +1408,7 @@ fn log_spare_stats(reason: &'static str) {
         create_fail = SPARE_CREATE_FAIL.load(Ordering::Relaxed),
         trim_drops = SPARE_TRIM_DROPS.load(Ordering::Relaxed),
         cooldown_skips = SPARE_COOLDOWN_SKIPS.load(Ordering::Relaxed),
+        ultra_demand_refills = SPARE_ULTRA_DEMAND_REFILLS.load(Ordering::Relaxed),
         trim_streak = trim_streak(),
         idle_mb = SPARE_BYTES.load(Ordering::Relaxed) >> 20,
         "texheap_spare_stats"
@@ -1409,9 +1471,19 @@ pub(crate) fn notify_headroom() {
     if !SPARE_NEEDED.load(Ordering::Relaxed) {
         return;
     }
-    if trim_cooldown_enabled() && trim_cooldown_active(now_ms) {
-        SPARE_COOLDOWN_SKIPS.fetch_add(1, Ordering::Relaxed);
-        return;
+    let cooldown_on = trim_cooldown_enabled();
+    let cooldown = if cooldown_on { trim_cooldown_state() } else { TrimCooldownState::default() };
+    if cooldown_on && cooldown.is_cooling_down(now_ms) {
+        let allow_ultra_refill = ultra_refill_enabled()
+            && cached_ultra_low_vram()
+            && ULTRA_REFILL_PENDING.load(Ordering::Acquire)
+            && TRIM_EXCESS.load(Ordering::Acquire) == 0
+            && crate::commit_pressure::current() < crate::commit_pressure::CommitPressure::Critical
+            && ultra_demand_refill_delay_elapsed(cooldown, now_ms);
+        if !allow_ultra_refill {
+            SPARE_COOLDOWN_SKIPS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     }
     if let Some(pool) = SPARE_POOL.get() {
         if let Ok(st) = pool.state.try_lock()
@@ -1438,7 +1510,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                     let pool = worker_pool;
                     loop {
                         let mut effective = effective_spare_target();
-                        let (spec, target) = {
+                        let (spec, target, is_demand_refill) = {
                             let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 // First drop any heaps returned by D3D12MA outside all locks.
@@ -1501,6 +1573,10 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                         });
                                     }
                                     if !to_drop.is_empty() {
+                                        for b in &mut st.buckets {
+                                            b.demand_refill = false;
+                                        }
+                                        ULTRA_REFILL_PENDING.store(false, Ordering::Release);
                                         SPARE_TRIM_DROPS.fetch_add(to_drop.len() as u64, Ordering::Relaxed);
                                         arm_trim_cooldown(crate::host::now_ms());
                                         drop(st);
@@ -1585,6 +1661,22 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     .sum();
                                 let in_flight_bytes: u64 =
                                     st.buckets.iter().map(|b| (b.in_flight as u64).saturating_mul(b.spec.size)).sum();
+                                let any_demand_pending = st.buckets.iter().any(|b| b.demand_refill);
+                                ULTRA_REFILL_PENDING.store(any_demand_pending, Ordering::Release);
+                                let now_ms = crate::host::now_ms();
+                                let cooldown_on = trim_cooldown_enabled();
+                                let cooldown = if cooldown_on {
+                                    trim_cooldown_state()
+                                } else {
+                                    TrimCooldownState::default()
+                                };
+                                let cooling_down = cooldown_on && cooldown.is_cooling_down(now_ms);
+                                let ultra_on = ultra_refill_enabled();
+                                let ultra_low = cached_ultra_low_vram();
+                                let trim_excess_now = TRIM_EXCESS.load(Ordering::Acquire);
+                                let commit_critical =
+                                    crate::commit_pressure::current() >= crate::commit_pressure::CommitPressure::Critical;
+                                let mut any_needed = false;
                                 let needed = st
                                     .buckets
                                     .iter()
@@ -1592,7 +1684,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     .filter_map(|(i, b)| {
                                         let t = bucket_target(b.spec, effective, has_rtds);
                                         let planned = b.heaps.len() + b.in_flight;
-                                        bucket_needs_warm_for(
+                                        if !bucket_needs_warm_for(
                                             b.spec,
                                             planned,
                                             t,
@@ -1600,8 +1692,26 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                             effective,
                                             regular_block,
                                             prewarm_rtds,
-                                        )
-                                        .then_some((
+                                        ) {
+                                            return None;
+                                        }
+                                        any_needed = true;
+                                        let demand_ok = ultra_demand_refill_ready(
+                                            ultra_on,
+                                            ultra_low,
+                                            b.demand_refill,
+                                            planned,
+                                            t,
+                                            effective,
+                                            trim_excess_now,
+                                            commit_critical,
+                                            cooldown,
+                                            now_ms,
+                                        );
+                                        if cooling_down && !demand_ok {
+                                            return None;
+                                        }
+                                        Some((
                                             warm_priority_key_for(
                                                 planned,
                                                 is_rtds(b.spec),
@@ -1614,50 +1724,60 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                             i,
                                             b.spec,
                                             t,
+                                            demand_ok,
                                         ))
                                     })
                                     .min_by_key(|&(key, ..)| key)
-                                    .map(|(_, planned, rtds, i, spec, t)| (planned, rtds, i, spec, t));
-                                SPARE_NEEDED.store(needed.is_some(), Ordering::Relaxed);
-                                if let Some((planned, rtds, idx, spec, target)) = needed {
-                                    let now_ms = crate::host::now_ms();
-                                    if trim_cooldown_enabled() && trim_cooldown_active(now_ms) {
-                                        SPARE_COOLDOWN_SKIPS.fetch_add(1, Ordering::Relaxed);
-                                    } else {
-                                        let extra_hysteresis = trim_cooldown_enabled()
-                                            && needs_refill_hysteresis(
-                                                trim_streak(),
-                                                cached_low_vram() || cached_ultra_low_vram(),
-                                            );
-                                        let req_bytes = in_flight_bytes
-                                            .saturating_add(spec.size)
-                                            .saturating_add(prewarm_headroom_for(
-                                                planned,
-                                                spec.size,
-                                                regular_block,
-                                                rtds,
-                                                extra_hysteresis,
-                                            ));
-                                        // Reserve slot, drop `pool.state`, and check `cardmem::may_grow`
-                                        // strictly off-lock to prevent AB-BA deadlock with
-                                        // `D3D12MA::BlockVector::m_Mutex` (`take_spare` -> `pool.state`
-                                        // vs `may_grow` -> `look_full` -> `GetEmptyBlockBytes`).
-                                        st.buckets[idx].in_flight += 1;
-                                        st.warming_workers += 1;
-                                        drop(st);
-                                        if crate::cardmem::may_grow(req_bytes) {
-                                            break (spec, target);
-                                        }
-                                        SPARE_MAY_GROW_DENIED.fetch_add(1, Ordering::Relaxed);
-                                        st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-                                        st.warming_workers = st.warming_workers.saturating_sub(1);
-                                        if let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec) {
-                                            b.in_flight = b.in_flight.saturating_sub(1);
-                                        }
-                                        if !st.garbage.is_empty() || TRIM_EXCESS.load(Ordering::Acquire) > 0 {
-                                            continue;
-                                        }
+                                    .map(|(_, planned, rtds, i, spec, t, demand_ok)| {
+                                        (planned, rtds, i, spec, t, demand_ok)
+                                    });
+                                SPARE_NEEDED.store(any_needed, Ordering::Relaxed);
+                                if let Some((planned, rtds, idx, spec, target, demand_ok)) = needed {
+                                    let extra_hysteresis = cooldown_on
+                                        && needs_refill_hysteresis(
+                                            cooldown.streak,
+                                            cached_low_vram() || ultra_low,
+                                        );
+                                    let req_bytes = in_flight_bytes
+                                        .saturating_add(spec.size)
+                                        .saturating_add(prewarm_headroom_for(
+                                            planned,
+                                            spec.size,
+                                            regular_block,
+                                            rtds,
+                                            extra_hysteresis,
+                                        ));
+                                    // Reserve slot, drop `pool.state`, and check `cardmem::may_grow`
+                                    // strictly off-lock to prevent AB-BA deadlock with
+                                    // `D3D12MA::BlockVector::m_Mutex` (`take_spare` -> `pool.state`
+                                    // vs `may_grow` -> `look_full` -> `GetEmptyBlockBytes`).
+                                    st.buckets[idx].in_flight += 1;
+                                    if demand_ok {
+                                        st.buckets[idx].demand_refill = false;
+                                        ULTRA_REFILL_PENDING.store(
+                                            st.buckets.iter().any(|b| b.demand_refill),
+                                            Ordering::Release,
+                                        );
                                     }
+                                    st.warming_workers += 1;
+                                    drop(st);
+                                    if crate::cardmem::may_grow(req_bytes) {
+                                        if demand_ok {
+                                            SPARE_ULTRA_DEMAND_REFILLS.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        break (spec, target, demand_ok);
+                                    }
+                                    SPARE_MAY_GROW_DENIED.fetch_add(1, Ordering::Relaxed);
+                                    st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.warming_workers = st.warming_workers.saturating_sub(1);
+                                    if let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec) {
+                                        b.in_flight = b.in_flight.saturating_sub(1);
+                                    }
+                                    if !st.garbage.is_empty() || TRIM_EXCESS.load(Ordering::Acquire) > 0 {
+                                        continue;
+                                    }
+                                } else if any_needed && cooling_down {
+                                    SPARE_COOLDOWN_SKIPS.fetch_add(1, Ordering::Relaxed);
                                 }
                                 st = pool.wake.wait(st).unwrap_or_else(|e| e.into_inner());
                                 drop(st);
@@ -1738,7 +1858,15 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                         .iter()
                                         .find(|b| b.spec == spec)
                                         .is_some_and(|b| b.heaps.len() < small_floor);
-                                if (!under_pressure || keep_for_small_floor)
+                                let keep_for_demand_refill = is_demand_refill
+                                    && TRIM_EXCESS.load(Ordering::Acquire) == 0
+                                    && post_cap > 0
+                                    && st
+                                        .buckets
+                                        .iter()
+                                        .find(|b| b.spec == spec)
+                                        .is_some_and(|b| b.heaps.is_empty());
+                                if (!under_pressure || keep_for_small_floor || keep_for_demand_refill)
                                     && let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec)
                                     && bucket_can_store_for(
                                         spec,
@@ -1820,7 +1948,7 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
         let cap = bucket_target(spec, effective, has_rtds);
         let bucket_idx = st.buckets.iter().position(|b| b.spec == spec).or_else(|| {
             if is_small && small_floor > 0 && st.buckets.len() < 8 {
-                st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0 });
+                st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0, demand_refill: false });
                 Some(st.buckets.len() - 1)
             } else {
                 None
@@ -1884,12 +2012,13 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
                 if st.buckets.len() >= 8 {
                     return std::ptr::null_mut();
                 }
-                st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0 });
+                st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0, demand_refill: false });
                 st.buckets.len() - 1
             }
         };
         let popped = st.buckets[idx].heaps.pop();
         if popped.is_some() {
+            st.buckets[idx].demand_refill = false;
             reset_trim_cooldown_on_hit();
             let _ = SPARE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 Some(cur.saturating_sub(spec.size))
@@ -1918,6 +2047,18 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
             regular_block,
             prewarm_rtds,
         );
+        if popped.is_none()
+            && need_more
+            && ultra_refill_enabled()
+            && cached_ultra_low_vram()
+            && cap > 0
+            && effective > 0
+            && planned_here == 0
+            && TRIM_EXCESS.load(Ordering::Acquire) == 0
+        {
+            st.buckets[idx].demand_refill = true;
+            ULTRA_REFILL_PENDING.store(true, Ordering::Release);
+        }
         if need_more {
             SPARE_NEEDED.store(true, Ordering::Relaxed);
         }
@@ -1970,11 +2111,13 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
                     create_fail = SPARE_CREATE_FAIL.load(Ordering::Relaxed),
                     trim_drops = SPARE_TRIM_DROPS.load(Ordering::Relaxed),
                     cooldown_skips = SPARE_COOLDOWN_SKIPS.load(Ordering::Relaxed),
+                    ultra_demand_refills = SPARE_ULTRA_DEMAND_REFILLS.load(Ordering::Relaxed),
                     low_vram = cached_low_vram(),
                     ultra_low_vram = cached_ultra_low_vram(),
                     small_floor = small_spare_floor_now(),
                     spare_floor_kept = SPARE_FLOOR_KEPT.load(Ordering::Relaxed),
                     prewarm_rtds,
+                    ultra_refill = ultra_refill_enabled(),
                     may_grow = LAST_MAY_GROW.load(Ordering::Relaxed),
                     "texheap_spare_miss: synchronous CreateHeap fallback"
                 );
@@ -2655,6 +2798,7 @@ fn preseed_boot_spares(block: u64) {
             target: "larp_gpu::texheap",
             prewarm_rtds,
             trim_cooldown = trim_cooldown_enabled(),
+            ultra_refill = ultra_refill_enabled(),
             refuse_backoff = refuse_backoff_enabled(),
             small_floor,
             low_vram,
@@ -2676,7 +2820,7 @@ fn preseed_boot_spares(block: u64) {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
         for spec in specs {
             if !st.buckets.iter().any(|b| b.spec == spec) && st.buckets.len() < 8 {
-                st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0 });
+                st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0, demand_refill: false });
             }
         }
         SPARE_NEEDED.store(true, Ordering::Relaxed);
@@ -3172,6 +3316,10 @@ pub(crate) fn drain_spares_now(keep: usize) -> u64 {
             }
         }
         if dropped_bytes > 0 {
+            for b in &mut st.buckets {
+                b.demand_refill = false;
+            }
+            ULTRA_REFILL_PENDING.store(false, Ordering::Release);
             SPARE_TRIM_DROPS.fetch_add(to_drop.len() as u64, Ordering::Relaxed);
             arm_trim_cooldown(crate::host::now_ms());
             let _ = SPARE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
@@ -4326,6 +4474,40 @@ mod tests {
         assert_eq!(prewarm_headroom_for(0, b8, b32, false, true), 2 * b32);
         assert_eq!(prewarm_headroom_for(0, b32, b32, true, false), 0);
         assert_eq!(prewarm_headroom_for(0, b32, b32, true, true), 2 * b32);
+    }
+
+    #[test]
+    fn ultra_demand_refill_breaks_empty_pool_cooldown_deadlock_safely() {
+        use super::{
+            TrimCooldownState, ULTRA_REFILL_MIN_DELAY_MS, parse_ultra_refill_enabled,
+            ultra_demand_refill_ready,
+        };
+
+        assert!(parse_ultra_refill_enabled(None));
+        assert!(parse_ultra_refill_enabled(Some("1")));
+        assert!(parse_ultra_refill_enabled(Some("on")));
+        assert!(!parse_ultra_refill_enabled(Some("0")));
+        assert!(!parse_ultra_refill_enabled(Some("off")));
+        assert!(!parse_ultra_refill_enabled(Some("FALSE")));
+        assert!(!parse_ultra_refill_enabled(Some("no")));
+
+        let mut cd = TrimCooldownState::default();
+        cd.arm(1_000);
+        // Too soon after trim (< 500 ms): must stay blocked to avoid trim/warm thrash.
+        assert!(!ultra_demand_refill_ready(true, true, true, 0, 1, 2, 0, false, cd, 1_000 + ULTRA_REFILL_MIN_DELAY_MS - 1));
+        // At >= 500 ms during active cooldown with live miss demand and clean pressure: allow ONE refill.
+        assert!(ultra_demand_refill_ready(true, true, true, 0, 1, 2, 0, false, cd, 1_000 + ULTRA_REFILL_MIN_DELAY_MS));
+        // Kill-switch, non-ultra GPU, no demand miss, already planned, cap=0, effective=0,
+        // pending trim excess, critical commit pressure, or expired cooldown all return false.
+        assert!(!ultra_demand_refill_ready(false, true, true, 0, 1, 2, 0, false, cd, 1_500));
+        assert!(!ultra_demand_refill_ready(true, false, true, 0, 1, 2, 0, false, cd, 1_500));
+        assert!(!ultra_demand_refill_ready(true, true, false, 0, 1, 2, 0, false, cd, 1_500));
+        assert!(!ultra_demand_refill_ready(true, true, true, 1, 1, 2, 0, false, cd, 1_500));
+        assert!(!ultra_demand_refill_ready(true, true, true, 0, 0, 2, 0, false, cd, 1_500));
+        assert!(!ultra_demand_refill_ready(true, true, true, 0, 1, 0, 0, false, cd, 1_500));
+        assert!(!ultra_demand_refill_ready(true, true, true, 0, 1, 2, 1, false, cd, 1_500));
+        assert!(!ultra_demand_refill_ready(true, true, true, 0, 1, 2, 0, true, cd, 1_500));
+        assert!(!ultra_demand_refill_ready(true, true, true, 0, 1, 2, 0, false, cd, 6_000));
     }
 
     #[test]
