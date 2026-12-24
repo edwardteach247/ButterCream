@@ -470,6 +470,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print the single-source `SETTINGS_SCHEMA` JSON without initializing D3D12 or loading the title.
+    DumpSettingsSchema,
     /// Verify or write the 2-pass deterministic shader output-digest manifest.
     ShaderManifest(translate::shader_manifest::ManifestArgs),
     /// Run every shader found (containers, SGD5 files) through the
@@ -695,6 +697,37 @@ fn is_shader_abi_argv(args: &[String]) -> bool {
     }
 }
 
+fn is_dump_settings_schema_argv(args: &[String]) -> bool {
+    match args.get(1).map(String::as_str) {
+        Some("dump-settings-schema" | "--dump-settings-schema") => true,
+        Some("--lang") => matches!(
+            args.get(3).map(String::as_str),
+            Some("dump-settings-schema" | "--dump-settings-schema")
+        ),
+        _ => false,
+    }
+}
+
+fn rewrite_cli_args(raw_args: &[String]) -> Vec<String> {
+    if raw_args.get(1).is_some_and(|a| a == "--play" || a == "-p") {
+        let mut rewritten = vec![raw_args[0].clone(), "play".to_owned()];
+        rewritten.extend(raw_args.iter().skip(2).cloned());
+        rewritten
+    } else if raw_args.get(1).is_some_and(|a| a == "--dump-settings-schema") {
+        let mut rewritten = vec![raw_args[0].clone(), "dump-settings-schema".to_owned()];
+        rewritten.extend(raw_args.iter().skip(2).cloned());
+        rewritten
+    } else if raw_args.get(1).is_some_and(|a| a == "--lang")
+        && raw_args.get(3).is_some_and(|a| a == "--dump-settings-schema")
+    {
+        let mut rewritten = raw_args.to_vec();
+        rewritten[3] = "dump-settings-schema".to_owned();
+        rewritten
+    } else {
+        raw_args.to_vec()
+    }
+}
+
 #[cfg(windows)]
 fn restrict_dll_search() {
     use windows_sys::Win32::System::LibraryLoader::{
@@ -721,7 +754,7 @@ fn main() -> Result<()> {
     unsafe { larp_core::sense::trim_env() };
     // Support `--play` / `-p` convenience flag before clap subcommand parsing.
     let raw_args: Vec<String> = std::env::args().collect();
-    let fast_cli = is_shader_abi_argv(&raw_args);
+    let fast_cli = is_shader_abi_argv(&raw_args) || is_dump_settings_schema_argv(&raw_args);
     if !fast_cli {
         agility::choose();
         #[cfg(windows)]
@@ -739,13 +772,7 @@ fn main() -> Result<()> {
         larp_tracy::wait_for_profiler();
         tracing::info!(build_id = env!("BC_BUILD_ID"), "ButterCream starting");
     }
-    let cli = if raw_args.get(1).is_some_and(|a| a == "--play" || a == "-p") {
-        let mut rewritten = vec![raw_args[0].clone(), "play".to_owned()];
-        rewritten.extend(raw_args.iter().skip(2).cloned());
-        Cli::parse_from(rewritten)
-    } else {
-        Cli::parse()
-    };
+    let cli = Cli::parse_from(rewrite_cli_args(&raw_args));
     if !fast_cli {
         larp_core::i18n::initialize(cli.lang.as_deref());
     }
@@ -778,6 +805,10 @@ fn main() -> Result<()> {
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
         Command::ShaderAbi { json } => shader::print_abi(json),
+        Command::DumpSettingsSchema => {
+            println!("{}", larp_game::settings::dump_settings_schema_json());
+            Ok(())
+        }
         Command::ShaderManifest(args) => translate::shader_manifest::run_args(args),
         Command::Translate {
             paths,
@@ -1187,5 +1218,38 @@ mod precompile_cli_tests {
         assert!(matches!(run.command, Command::Run { verify_flush: true, .. }));
         let default_play = Cli::try_parse_from(["larp", "play"]).unwrap();
         assert!(matches!(default_play.command, Command::Play { verify_flush: false, .. }));
+    }
+
+    #[test]
+    fn dump_settings_schema_cli_parses_flag_and_subcommand() {
+        let sub = Cli::try_parse_from(["larp", "dump-settings-schema"]).unwrap();
+        assert!(matches!(sub.command, Command::DumpSettingsSchema));
+
+        let flag_args = vec!["larp".to_owned(), "--dump-settings-schema".to_owned()];
+        assert!(super::is_dump_settings_schema_argv(&flag_args));
+        let flag = Cli::try_parse_from(super::rewrite_cli_args(&flag_args)).unwrap();
+        assert!(matches!(flag.command, Command::DumpSettingsSchema));
+
+        let lang_flag = vec![
+            "larp".to_owned(),
+            "--lang".to_owned(),
+            "en".to_owned(),
+            "--dump-settings-schema".to_owned(),
+        ];
+        assert!(super::is_dump_settings_schema_argv(&lang_flag));
+        let lang_parsed = Cli::try_parse_from(super::rewrite_cli_args(&lang_flag)).unwrap();
+        assert!(matches!(lang_parsed.command, Command::DumpSettingsSchema));
+
+        let sub_args = vec!["larp".to_owned(), "dump-settings-schema".to_owned()];
+        assert!(super::is_dump_settings_schema_argv(&sub_args));
+        assert!(!super::is_dump_settings_schema_argv(&[
+            "larp".to_owned(),
+            "inspect".to_owned(),
+            "dump-settings-schema".to_owned(),
+        ]));
+
+        let json = larp_game::settings::dump_settings_schema_json();
+        assert!(json.starts_with("{\n  \"schema_version\": 1,"));
+        assert!(json.contains("\"key\": \"raw_reflections\""));
     }
 }

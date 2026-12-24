@@ -1224,120 +1224,6 @@ mod nv_shader_heap_tests {
     }
 }
 
-const MENU_VARS: [(&str, &'static str, fn(&str) -> Option<&'static str>); 24] = [
-    ("prompts", "LARP_PROMPTS", |v| match v {
-        "xbox" => Some("xbox"),
-        "playstation" => Some("playstation"),
-        "nintendo" => Some("nintendo"),
-        "keys" => Some("keys"),
-        _ => None,
-    }),
-    ("ds_triggers", "LARP_DS_TRIGGERS", |v| (v == "1").then_some("1")),
-    ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-    ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),
-    ("panel_style", "LARP_PANEL_STYLE", |v| match v {
-        "sleek" => Some("sleek"),
-        "classic" => Some("classic"),
-        _ => None,
-    }),
-    ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
-        "top-left" => Some("top-left"),
-        "top-right" => Some("top-right"),
-        "bottom-left" => Some("bottom-left"),
-        "bottom-right" => Some("bottom-right"),
-        _ => None,
-    }),
-    ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
-        "75" => Some("75"),
-        "100" => Some("100"),
-        "125" => Some("125"),
-        "150" => Some("150"),
-        _ => None,
-    }),
-    ("panel_opacity", "LARP_PANEL_OPACITY", |v| match v {
-        "0" => Some("0"),
-        "25" => Some("25"),
-        "50" => Some("50"),
-        "75" => Some("75"),
-        "90" => Some("90"),
-        _ => None,
-    }),
-    ("panel_color", "LARP_PANEL_COLOR", |v| match v {
-        "buttercream" => Some("buttercream"),
-        "black" => Some("black"),
-        "plum" => Some("plum"),
-        "graphite" => Some("graphite"),
-        "navy" => Some("navy"),
-        "petrol" => Some("petrol"),
-        "forest" => Some("forest"),
-        "wine" => Some("wine"),
-        "violet" => Some("violet"),
-        "brown" => Some("brown"),
-        "midnight" => Some("midnight"),
-        _ => None,
-    }),
-    ("overlay_theme", "LARP_OVERLAY_THEME", |v| match v {
-        "buttercream" => Some("buttercream"),
-        "velvet" => Some("velvet"),
-        "midnight" => Some("midnight"),
-        "obsidian" => Some("obsidian"),
-        "frosting" => Some("frosting"),
-        _ => None,
-    }),
-    ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
-    ("panel_advanced_info", "LARP_PANEL_ADVANCED_INFO", |v| (v == "1").then_some("1")),
-    ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
-    ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
-    ("display_mode", "LARP_DISPLAY_MODE", |v| match v {
-        "windowed" => Some("windowed"),
-        "borderless" => Some("borderless"),
-        _ => None,
-    }),
-    ("legacy_bary_mode", "LARP_LEGACY_BARY", |v| match v {
-        "exact" => Some("exact"),
-        _ => None,
-    }),
-    ("legacy_skip_shadow_mesh", "LARP_SKIP_SHADOW_MESH", |v| match v {
-        "far" => Some("far"),
-        "mid" => Some("mid"),
-        _ => None,
-    }),
-    ("legacy_skip_grass", "LARP_LEGACY_SKIP_GRASS", |v| (v == "1").then_some("1")),
-    ("legacy_nan_scrub", "LARP_NAN_SCRUB", |v| (v == "1").then_some("1")),
-    ("native_input", "LARP_NATIVE_INPUT", |v| match v {
-        "0" => Some("0"),
-        "1" => Some("1"),
-        _ => None,
-    }),
-    ("upscaler_sharpener", "LARP_SHARPEN_MODE", |v| match v {
-        "rcas" => Some("rcas"),
-        "cas" => Some("cas"),
-        "nis" => Some("nis"),
-        _ => None,
-    }),
-    ("texture_sharpness", "LARP_TEXTURE_SHARPNESS", |v| match v {
-        "sharp" => Some("sharp"),
-        "soft" => Some("soft"),
-        "off" => Some("off"),
-        _ => None,
-    }),
-    ("color_filter", "LARP_COLOR_FILTER", |v| match v {
-        "0" => Some("0"),
-        "10" => Some("10"),
-        "20" => Some("20"),
-        "30" => Some("30"),
-        "40" => Some("40"),
-        "50" => Some("50"),
-        "60" => Some("60"),
-        "70" => Some("70"),
-        "80" => Some("80"),
-        "90" => Some("90"),
-        "100" => Some("100"),
-        _ => None,
-    }),
-    ("phone_touch", "LARP_PHONE_TOUCH", |v| (v == "1").then_some("1")),
-];
-
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
@@ -1385,15 +1271,18 @@ pub fn menu_choices(
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    for (key, var, to) in MENU_VARS {
-        if std::env::var_os(var).is_some() {
+    for entry in larp_game::settings::restart_forwarded_env_vars() {
+        if std::env::var_os(entry.env).is_some() {
             continue;
         }
-        if let Some(to) = value(key).as_deref().and_then(to) {
+        if let Some(to) = value(entry.key)
+            .as_deref()
+            .and_then(|v| larp_game::settings::map_menu_ini_value(entry.key, v))
+        {
             // SAFETY: at the start, before any thread of ours reads the environment.
-            unsafe { std::env::set_var(var, to) };
-            larp_hle::settings::set_by_menu(var);
-            println!("settings       menu: {var}={to}");
+            unsafe { std::env::set_var(entry.env, to) };
+            larp_hle::settings::set_by_menu(entry.env);
+            println!("settings       menu: {}={to}", entry.env);
         }
     }
     let budget = |key: &str| value(key).and_then(|v| v.parse::<u64>().ok()).filter(|&mb| mb > 0);
@@ -1650,7 +1539,8 @@ fn prefetch_and_lock_guest_text(base: usize) {
 
 #[cfg(test)]
 mod guest_text_lock_tests {
-    use super::{MENU_VARS, should_lock_guest_text, should_round_own_sizes_on_grid};
+    use super::{should_lock_guest_text, should_round_own_sizes_on_grid};
+    use larp_game::settings::{map_menu_ini_value, restart_forwarded_env_vars};
 
     #[test]
     fn guest_text_lock_is_opt_in_only() {
@@ -1697,49 +1587,53 @@ mod guest_text_lock_tests {
     }
 
     #[test]
-    fn menu_vars_forward_all_five_missing_keys() {
+    fn menu_vars_forward_all_six_previously_drifted_keys_from_schema() {
+        let vars = restart_forwarded_env_vars();
         let lookup = |key: &str| {
-            MENU_VARS
-                .iter()
-                .find(|(k, _, _)| *k == key)
-                .map(|(_, var, map)| (*var, *map))
-                .expect("menu var registered")
+            vars.iter()
+                .find(|entry| entry.key == key)
+                .map(|entry| entry.env)
+                .unwrap_or_else(|| panic!("menu var `{key}` not forwarded from SETTINGS_SCHEMA"))
         };
 
         let mut seen = std::collections::HashSet::new();
-        for (k, _, _) in MENU_VARS {
-            assert!(seen.insert(k), "duplicate menu key: {k}");
+        for entry in &vars {
+            assert!(seen.insert(entry.key), "duplicate menu key: {}", entry.key);
+            assert!(!entry.env.is_empty(), "empty env for {}", entry.key);
         }
 
-        let (var, map) = lookup("upscaler_sharpener");
-        assert_eq!(var, "LARP_SHARPEN_MODE");
-        assert_eq!(map("rcas"), Some("rcas"));
-        assert_eq!(map("cas"), Some("cas"));
-        assert_eq!(map("nis"), Some("nis"));
-        assert_eq!(map("fsr"), None);
+        assert_eq!(lookup("mfg_unlocker"), "LARP_MFG_UNLOCKER");
+        assert_eq!(map_menu_ini_value("mfg_unlocker", "1"), Some("1"));
+        assert_eq!(map_menu_ini_value("mfg_unlocker", "0"), None);
 
-        let (var, map) = lookup("texture_sharpness");
-        assert_eq!(var, "LARP_TEXTURE_SHARPNESS");
-        assert_eq!(map("sharp"), Some("sharp"));
-        assert_eq!(map("soft"), Some("soft"));
-        assert_eq!(map("off"), Some("off"));
-        assert_eq!(map("ultra"), None);
+        assert_eq!(lookup("upscaler_sharpener"), "LARP_SHARPEN_MODE");
+        assert_eq!(map_menu_ini_value("upscaler_sharpener", "rcas"), Some("rcas"));
+        assert_eq!(map_menu_ini_value("upscaler_sharpener", "cas"), Some("cas"));
+        assert_eq!(map_menu_ini_value("upscaler_sharpener", "nis"), Some("nis"));
+        assert_eq!(map_menu_ini_value("upscaler_sharpener", "fsr"), None);
 
-        let (var, map) = lookup("color_filter");
-        assert_eq!(var, "LARP_COLOR_FILTER");
+        assert_eq!(lookup("raw_reflections"), "LARP_RR_RAW");
+        assert_eq!(map_menu_ini_value("raw_reflections", "0"), Some("0"));
+        assert_eq!(map_menu_ini_value("raw_reflections", "1"), None);
+
+        assert_eq!(lookup("texture_sharpness"), "LARP_TEXTURE_SHARPNESS");
+        assert_eq!(map_menu_ini_value("texture_sharpness", "sharp"), Some("sharp"));
+        assert_eq!(map_menu_ini_value("texture_sharpness", "soft"), Some("soft"));
+        assert_eq!(map_menu_ini_value("texture_sharpness", "off"), Some("off"));
+        assert_eq!(map_menu_ini_value("texture_sharpness", "ultra"), None);
+
+        assert_eq!(lookup("color_filter"), "LARP_COLOR_FILTER");
         for pct in ["0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100"] {
-            assert_eq!(map(pct), Some(pct));
+            assert_eq!(map_menu_ini_value("color_filter", pct), Some(pct));
         }
-        assert_eq!(map("15"), None);
+        assert_eq!(map_menu_ini_value("color_filter", "15"), None);
 
-        let (var, map) = lookup("phone_touch");
-        assert_eq!(var, "LARP_PHONE_TOUCH");
-        assert_eq!(map("1"), Some("1"));
-        assert_eq!(map("0"), None);
+        assert_eq!(lookup("phone_touch"), "LARP_PHONE_TOUCH");
+        assert_eq!(map_menu_ini_value("phone_touch", "1"), Some("1"));
+        assert_eq!(map_menu_ini_value("phone_touch", "0"), None);
 
-        let (var, map) = lookup("panel_advanced_info");
-        assert_eq!(var, "LARP_PANEL_ADVANCED_INFO");
-        assert_eq!(map("1"), Some("1"));
-        assert_eq!(map("0"), None);
+        assert_eq!(lookup("panel_advanced_info"), "LARP_PANEL_ADVANCED_INFO");
+        assert_eq!(map_menu_ini_value("panel_advanced_info", "1"), Some("1"));
+        assert_eq!(map_menu_ini_value("panel_advanced_info", "0"), None);
     }
 }
