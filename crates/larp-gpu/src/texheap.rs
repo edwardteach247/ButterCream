@@ -251,10 +251,26 @@ fn current_oom_urgent_count() -> u64 {
     s.urgent_runs.saturating_sub(s.over_budget_urgent)
 }
 
+#[inline]
+const fn should_log_spare_floor_kept_info(kept: u64) -> bool {
+    kept == 1 || kept.is_multiple_of(1024)
+}
+
 fn record_spare_floor_kept(source: &'static str, small_floor: usize) {
     let kept = SPARE_FLOOR_KEPT.fetch_add(1, Ordering::Relaxed) + 1;
-    if kept == 1 || kept.is_multiple_of(32) {
+    if should_log_spare_floor_kept_info(kept) {
         tracing::info!(
+            target: "larp_gpu::texheap",
+            source,
+            small_floor,
+            spare_floor_kept = kept,
+            small_mb = small_block_size() >> 20,
+            low_vram = cached_low_vram(),
+            ultra_low_vram = cached_ultra_low_vram(),
+            "texheap_small_floor_kept"
+        );
+    } else {
+        tracing::debug!(
             target: "larp_gpu::texheap",
             source,
             small_floor,
@@ -1340,9 +1356,13 @@ fn log_spare_stats(reason: &'static str) {
 /// Signals the background prewarmer thread to gradually trim idle spare heaps
 /// when VRAM exceeds `cardmem::Figures::target()` by `excess` bytes. Never
 /// blocks the caller and drops `ID3D12Heap` COM handles off-thread so the
-/// render/submit thread never stalls.
+/// render/submit thread never stalls. Short-circuits without arming cooldown
+/// or waking the worker when only protected `small_floor` spares remain.
 pub(crate) fn request_trim(excess: u64) {
     if excess == 0 || SPARE_BYTES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if reclaimable_spare_bytes_try() == Some(0) {
         return;
     }
     arm_trim_cooldown(crate::host::now_ms());
@@ -3175,7 +3195,51 @@ pub(crate) fn trim_empty_for_commit_pressure() {
     }
 }
 
-/// Total bytes currently sitting idle in `SPARE_POOL`.
+/// Bytes droppable from one spare bucket without violating `small_floor`.
+#[inline]
+pub(crate) const fn reclaimable_bytes_for_bucket(
+    size: u64,
+    count: usize,
+    is_small: bool,
+    small_floor: usize,
+) -> u64 {
+    let floor = if is_small { small_floor } else { 0 };
+    let droppable = count.saturating_sub(floor);
+    size.saturating_mul(droppable as u64)
+}
+
+/// Computes droppable idle spare bytes across `SPARE_POOL` without violating
+/// the per-small-bucket `small_floor`. Uses `try_lock` so it is deadlock-free;
+/// returns `None` only when `pool.state` is momentarily contended.
+pub(crate) fn reclaimable_spare_bytes_try() -> Option<u64> {
+    let total = SPARE_BYTES.load(Ordering::Relaxed);
+    if total == 0 {
+        return Some(0);
+    }
+    let small_floor = small_spare_floor_now();
+    if small_floor == 0 {
+        return Some(total);
+    }
+    let pool = SPARE_POOL.get()?;
+    let st = pool.state.try_lock().ok()?;
+    let regular_block = block_size();
+    Some(
+        st.buckets
+            .iter()
+            .map(|b| {
+                reclaimable_bytes_for_bucket(
+                    b.spec.size,
+                    b.heaps.len(),
+                    is_small_bucket(b.spec, regular_block),
+                    small_floor,
+                )
+            })
+            .sum(),
+    )
+}
+
+/// Total bytes currently sitting idle in `SPARE_POOL` (including any protected
+/// `small_floor` spare; use `reclaimable_spare_bytes_try` for trim/backoff decisions).
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn empty_spare_bytes() -> u64 {
@@ -4595,5 +4659,34 @@ mod tests {
         assert_eq!(pick_trim_victim_index(&[(1, false, true)], 0), Some(0));
         // `[small(2)]`: drops down to 1 under floor=1.
         assert_eq!(pick_trim_victim_index(&[(2, false, true)], 1), Some(0));
+    }
+
+    #[test]
+    fn reclaimable_bytes_and_floor_log_throttle_invariants() {
+        use super::{reclaimable_bytes_for_bucket, should_log_spare_floor_kept_info};
+
+        const MIB: u64 = 1024 * 1024;
+        // Single kept 4 MiB small spare under floor=1 contributes 0 reclaimable bytes.
+        assert_eq!(reclaimable_bytes_for_bucket(4 * MIB, 1, true, 1), 0);
+        // Second 4 MiB small spare is reclaimable; last one remains protected.
+        assert_eq!(reclaimable_bytes_for_bucket(4 * MIB, 2, true, 1), 4 * MIB);
+        // Non-small 8 MiB regular spare is always reclaimable even when floor=1.
+        assert_eq!(reclaimable_bytes_for_bucket(8 * MIB, 1, false, 1), 8 * MIB);
+        // True OOM (floor=0) makes the single 4 MiB small spare reclaimable.
+        assert_eq!(reclaimable_bytes_for_bucket(4 * MIB, 1, true, 0), 4 * MIB);
+        // Empty bucket stays 0.
+        assert_eq!(reclaimable_bytes_for_bucket(4 * MIB, 0, true, 1), 0);
+        assert_eq!(reclaimable_bytes_for_bucket(8 * MIB, 0, false, 1), 0);
+
+        // Log throttle: INFO only on #1 and every multiple of 1024 (3 lines at 2880 vs 91 at % 32).
+        assert!(should_log_spare_floor_kept_info(1));
+        assert!(!should_log_spare_floor_kept_info(2));
+        assert!(!should_log_spare_floor_kept_info(32));
+        assert!(!should_log_spare_floor_kept_info(512));
+        assert!(should_log_spare_floor_kept_info(1024));
+        assert!(should_log_spare_floor_kept_info(2048));
+        assert!(!should_log_spare_floor_kept_info(2880));
+        let info_count = (1..=2880).filter(|&k| should_log_spare_floor_kept_info(k)).count();
+        assert_eq!(info_count, 3);
     }
 }
