@@ -478,6 +478,7 @@ static L0_SLOTS: [[AtomicU64; 3]; L0_SLOTS_CAP] =
 static L0_SHADOWS: RwLock<Vec<(usize, usize, u64, Option<Arc<Shadow>>)>> = RwLock::new(Vec::new());
 static L0_TRIED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static L0_LAST_CARDS_OWN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static L0_LAST_FH_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 static HEAPFEED_DIRECT_BYTES: AtomicU64 = AtomicU64::new(0);
 static HEAPFEED_L0_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -862,29 +863,18 @@ pub(crate) fn try_open_l0_constant_subrange(base: usize, size: usize) -> Option<
     crate::shadow::open_existing_heap_l0(base, size, false)
 }
 
-/// Reconciles active `L0` zero-copy sub-ranges against the latest `cards_own`
-/// (Frame Heaps 4 & 5) list: evicts any `L0` sub-range that now overlaps a
-/// page-expanded `cards_own` range BEFORE `reclaim_cards_own_host_ram()` runs,
-/// and opens newly discovered committed 64 KiB-aligned dynamic sub-ranges.
-fn reconcile_l0_subranges(cards_own: &[(usize, usize)]) {
-    if !direct_graphics_heap_enabled()
-        || !l0_direct_enabled()
-        || check_on()
-        || !draw_l0_routed()
-        || cards_own.is_empty()
-    {
-        return;
-    }
-    let Some((heap_start, heap_end)) = range() else {
-        return;
-    };
-    let (hs, he) = (heap_start as usize, heap_end as usize);
+/// Evicts any active `L0` sub-range overlapping page-expanded `cards_own`
+/// (Frame Heaps 4 & 5) strictly BEFORE `reclaim_cards_own_host_ram()` runs.
+/// Never opens `"the gpupool region"` or unnamed GPU-written sub-ranges.
+fn evict_l0_overlapping_cards_own(cards_own: &[(usize, usize)]) {
     {
         let mut last = L0_LAST_CARDS_OWN.lock().unwrap_or_else(|e| e.into_inner());
-        if *last == cards_own {
-            return;
+        if *last != cards_own {
+            *last = cards_own.to_vec();
         }
-        *last = cards_own.to_vec();
+    }
+    if cards_own.is_empty() || L0_META.len.load(Ordering::Acquire) == 0 {
+        return;
     }
     let page_own: Vec<(usize, usize)> = cards_own
         .iter()
@@ -893,30 +883,101 @@ fn reconcile_l0_subranges(cards_own: &[(usize, usize)]) {
         .collect();
     let mut entries = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner()).clone();
     let prev_len = entries.len();
+    entries.retain(|&(a, b, _, _)| !page_own.iter().any(|&(oa, ob)| oa < b && ob > a));
+    if entries.len() != prev_len {
+        let deltas = publish_l0_table(entries);
+        for (a, b) in deltas {
+            crate::descriptor::stage::changed(a as u64, b as u64);
+        }
+    }
+}
+
+/// Returns `true` iff `name` identifies a verified CPU-written `WriteBack`
+/// dynamic Frame Heap 1–3 buffer slot (strictly excluding `frame heap 4/5`
+/// `cards_own` and `"the gpupool region"` GPU-written UAV/scratch memory).
+#[inline]
+fn is_l0_cpu_frame_heap_name(name: &str) -> bool {
+    name.starts_with("frame heap 1,")
+        || name.starts_with("frame heap 2,")
+        || name.starts_with("frame heap 3,")
+}
+
+/// Reconciles active `L0` zero-copy sub-ranges strictly for verified CPU-written
+/// Frame Heaps 1–3 (`"frame heap 1..3, buffer 0..2"`), leaving `"the gpupool region"`
+/// (which carries GPU UAV writes & `ACCESS_UNORDERED_ACCESS`) and `cards_own`
+/// (Frame Heaps 4 & 5) strictly off `L0`.
+fn reconcile_l0_frame_heaps(named: &[Region]) {
+    if !direct_graphics_heap_enabled()
+        || !l0_direct_enabled()
+        || check_on()
+        || !draw_l0_routed()
+        || named.is_empty()
+    {
+        return;
+    }
+    let Some((heap_start, heap_end)) = range() else {
+        return;
+    };
+    let (hs, he) = (heap_start as usize, heap_end as usize);
+    let mut fh_spans: Vec<(usize, usize)> = named
+        .iter()
+        .filter(|r| is_l0_cpu_frame_heap_name(r.name) && r.from < r.to)
+        .filter_map(|r| {
+            let a = r.from.max(hs);
+            let b = r.to.min(he);
+            (a < b).then_some((a, b))
+        })
+        .collect();
+    if fh_spans.is_empty() {
+        return;
+    }
+    fh_spans = coalesce_adjacent_spans(fh_spans);
+    let cards_own = L0_LAST_CARDS_OWN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    {
+        let mut last_fh = L0_LAST_FH_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        if *last_fh == fh_spans {
+            return;
+        }
+        *last_fh = fh_spans.clone();
+    }
+    let fh_mib: usize = fh_spans.iter().map(|&(a, b)| b.saturating_sub(a)).sum::<usize>() / (1 << 20);
+    let page_own: Vec<(usize, usize)> = cards_own
+        .iter()
+        .filter(|&&(a, b)| a < b)
+        .map(|&(a, b)| (a & !0xFFFF, b.saturating_add(0xFFFF) & !0xFFFF))
+        .collect();
+    let mut entries = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let prev_len = entries.len();
     entries.retain(|&(a, b, _, _)| {
-        a >= hs && b <= he && !page_own.iter().any(|&(oa, ob)| oa < b && ob > a)
+        a >= hs
+            && b <= he
+            && fh_spans.iter().any(|&(fa, fb)| fa <= a && b <= fb)
+            && !page_own.iter().any(|&(oa, ob)| oa < b && ob > a)
     });
     let mut changed = entries.len() != prev_len;
-    let candidates =
-        crate::regions::graphics_heap_l0_candidates_in_bounds(Some((hs, he)), cards_own, is_direct());
-    for c in candidates {
-        let (base, size) = (c.base, c.size);
-        let end = base.saturating_add(size);
-        if entries.iter().any(|&(a, b, _, _)| a < end && b > base) {
-            continue;
-        }
-        {
-            let mut tried = L0_TRIED.lock().unwrap_or_else(|e| e.into_inner());
-            if tried.contains(&(base, size)) {
+    let runs_u64: Vec<(u64, u64)> = fh_spans.iter().map(|&(a, b)| (a as u64, b as u64)).collect();
+    let planned = crate::regions::plan_l0_subranges_from_runs(&runs_u64, &cards_own, is_direct());
+    const MIN_VAD_BYTES: usize = 256 << 10;
+    for sub in planned {
+        let sub_end = sub.base.saturating_add(sub.size);
+        for (base, end) in crate::regions::committed_rw_vad_runs_64k(sub.base, sub_end, MIN_VAD_BYTES) {
+            let size = end.saturating_sub(base);
+            if size < MIN_VAD_BYTES || entries.iter().any(|&(a, b, _, _)| a < end && b > base) {
                 continue;
             }
-            tried.push((base, size));
-        }
-        if let Some(existing) = try_open_l0_constant_subrange(base, size) {
-            let gpu = existing.gpu;
-            let shadow = Arc::new(crate::shadow::Shadow::from_existing_l0(existing));
-            entries.push((base, end, gpu, Some(shadow)));
-            changed = true;
+            {
+                let mut tried = L0_TRIED.lock().unwrap_or_else(|e| e.into_inner());
+                if tried.contains(&(base, size)) {
+                    continue;
+                }
+                tried.push((base, size));
+            }
+            if let Some(existing) = try_open_l0_constant_subrange(base, size) {
+                let gpu = existing.gpu;
+                let shadow = Arc::new(crate::shadow::Shadow::from_existing_l0(existing));
+                entries.push((base, end, gpu, Some(shadow)));
+                changed = true;
+            }
         }
     }
     if changed {
@@ -929,10 +990,11 @@ fn reconcile_l0_subranges(cards_own: &[(usize, usize)]) {
         let l0_errors = HEAPFEED_L0_OPEN_ERRORS.load(Ordering::Relaxed);
         tracing::info!(
             vads_opened,
+            fh123_mib = fh_mib,
             l0_mib = l0_covered_bytes / (1 << 20),
             heap_mib = he.saturating_sub(hs) / (1 << 20),
             heapfeed_l0_open_errors = l0_errors,
-            "heapfeed L0: active zero-copy WRITE_BACK VAD summary"
+            "heapfeed L0: active zero-copy WRITE_BACK Frame Heaps 1-3 VAD summary"
         );
         maybe_log_split_heap_stage0();
     }
@@ -4015,7 +4077,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     }
     let reclaim_snapshot = joined.clone();
     feed().cards_own = joined;
-    reconcile_l0_subranges(&reclaim_snapshot);
+    evict_l0_overlapping_cards_own(&reclaim_snapshot);
     reclaim_cards_own_host_ram(&reclaim_snapshot);
 }
 
@@ -4023,6 +4085,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
 /// and pools, as the hooks know them): the check reports the bytes that
 /// differ by them. The hooks tell it at each frame flip.
 pub fn regions(named: &[Region]) {
+    reconcile_l0_frame_heaps(named);
     #[cfg(feature = "diagnostics")]
     if check_on() {
         let mut feed = feed();
@@ -4030,8 +4093,6 @@ pub fn regions(named: &[Region]) {
             feed.regions = named.to_vec();
         }
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = named;
 }
 
 /// The title's frame heaps flipped (after the flip's own [`written`]
