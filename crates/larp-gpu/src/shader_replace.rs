@@ -1039,16 +1039,21 @@ pub(crate) fn set_triangle_positions(supported: bool) {
     );
 }
 
-/// Whether any active replacement reads the layer's triangle-positions pool
+/// Whether any active replacement (or native `sites::TABLE` `PoolQuery` shader when
+/// `LARP_SHADER_REPLACE=0` on a pre-SM-6.10 RT host) reads the layer's triangle-positions pool
 /// (`u<SLOT_POOL> space1`). While none does, `crate::rt` skips writing copies.
 pub(crate) fn positions_read() -> bool {
     *POSITIONS_READ.get_or_init(|| {
-        let read = FOLDER
-            .get()
-            .and_then(|f| f.as_ref().ok())
-            .is_none_or(|files| {
-                files.iter().any(|(&(hash, _), f)| select_variant(hash, f).is_some_and(reads_positions))
-            });
+        let read = if switched_off() {
+            crate::rt::expected_on() && !triangle_positions_supported()
+        } else {
+            FOLDER
+                .get()
+                .and_then(|f| f.as_ref().ok())
+                .is_none_or(|files| {
+                    files.iter().any(|(&(hash, _), f)| select_variant(hash, f).is_some_and(reads_positions))
+                })
+        };
         tracing::info!(read, "shader replacements: the triangles' positions read from the layer's copies");
         read
     })

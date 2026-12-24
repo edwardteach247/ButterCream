@@ -737,6 +737,9 @@ fn host_profile_hash(omit_rv_switches: bool) -> [u8; 32] {
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&[u8::from(larp_shader::emit::host_amd())]);
     hash.update(&[u8::from(larp_shader::emit::host_rdna2())]);
+    if larp_shader::emit::sites::host_no_rt() {
+        hash.update(b"sites_host_no_rt");
+    }
     if larp_shader::emit::host_amd() || larp_shader::emit::amd::on() {
         hash.update(b"amd_policy=");
         hash.update(&[larp_shader::emit::amd::host() as u8]);

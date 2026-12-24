@@ -7160,6 +7160,19 @@ fn create() -> windows::core::Result<Host> {
         crate::posfetch::after_device(&device);
         // DXR 1.2 Hardware Opacity Micromap (OMM) capability probe (`W8C-1`).
         crate::rt::omm::note_device(&device, Some(crate::hostcaps::of(&device).rt_tier));
+        // When hardware RT is disabled/off by default (AMD RX 6000 RDNA 2 default-off,
+        // explicit `LARP_HW_RT=0`, or pre-DXR 1.1 `no_rt_miss`), arm `sites::set_host_no_rt(true)`
+        // before shader translation so `sites/table` emits clean synthetic-miss DXIL instead of
+        // DXR 1.1 `RayQuery` instructions (prevents `amdxc64.dll` 0xc0000005 faults on `HEAP_VIEW`
+        // shadow shaders and eliminates dropped RT dispatches on RDNA 2).
+        if !crate::rt::expected_on() {
+            larp_shader::emit::sites::set_host_no_rt(true);
+            tracing::info!(
+                rdna2 = larp_shader::emit::host_rdna2(),
+                no_rt_miss = crate::legacy::compat().no_rt_miss,
+                "sites::host_no_rt enabled (hardware RT expected off; synthetic-miss lowering active)"
+            );
+        }
         // Before Streamline, built-in passes, or title pipelines create static samplers.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
