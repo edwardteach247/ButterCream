@@ -7395,14 +7395,18 @@ unsafe fn read_unbuffered_aligned_raw(
         let can_ioring = use_ioring && entry.is_unbuffered_probed() && want > IORING_REG_BOUNCE_MAX;
         let can_unbuf_slab =
             use_ioring && entry.is_unbuffered_probed() && ioring::unbuf_slab_on() && sector <= 4096;
-        let read_res = if can_unbuf_slab {
-            let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.add(done), want) };
-            ioring::read_unbuf_slab(ub, &entry.file, chunk, at, sector)
-        } else if can_ioring {
+        let read_res = if can_ioring {
             // SAFETY: `ioring::read_with_fallback` only writes into the disjoint chunk
-            // `[done..done + want]` (outside this file's ownership, typed `&mut [u8]`).
+            // `[done..done + want]` (outside this file's ownership, typed `&mut [u8]`)
+            // using zero-copy `IORING_REF_RAW` direct DMA into the sector-aligned buffer
+            // (full QD=64, zero bounce memcpy for >512 KiB streaming chunks).
             let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.add(done), want) };
             ioring::read_with_fallback(ub, &entry.file, chunk, at)
+        } else if can_unbuf_slab {
+            // <= 512 KiB unbuffered reads route through the 4 KiB-aligned registered
+            // slab ring instead of falling back to synchronous ReadFile.
+            let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.add(done), want) };
+            ioring::read_unbuf_slab(ub, &entry.file, chunk, at, sector)
         } else {
             // SAFETY: `ptr + done` is valid for writes of `want` bytes within `buf_len`.
             unsafe { read_overlapped_chunk_raw(ub.as_raw_handle(), ptr.add(done), want, at) }

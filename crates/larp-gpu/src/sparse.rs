@@ -1194,7 +1194,7 @@ pub(crate) fn virtual_tex_desc(desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DES
 }
 
 /// One texture-tile range mapping (or unmapping when `heap` is `None`).
-struct TexOp {
+pub(crate) struct TexOp {
     resource: ID3D12Resource,
     subresource: u32,
     x: u32,
@@ -1398,11 +1398,16 @@ impl VirtualTex {
             return None;
         }
         let vdesc = virtual_tex_desc(desc);
+        let initial_state = if crate::resource::copy_queue_eligible(&vdesc) {
+            D3D12_RESOURCE_STATE_COMMON
+        } else {
+            D3D12_RESOURCE_STATE_COPY_DEST
+        };
         let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: valid reserved 2D/Array texture desc in `COPY_DEST`.
+        // SAFETY: valid reserved 2D/Array texture desc in `COMMON` (when copy-queue eligible) or `COPY_DEST`.
         let hr = unsafe {
             host.device
-                .CreateReservedResource(&vdesc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)
+                .CreateReservedResource(&vdesc, initial_state, None, &mut made)
         };
         let Some(resource) = hr.as_ref().ok().and(made) else {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -1775,23 +1780,34 @@ pub(crate) fn send_texture_maps_now(host: &crate::host::Host) {
         TEX_PENDING.store(!to_map.is_empty(), Ordering::Release);
     }
     if !maps.is_empty() {
-        host.tiles_send(false, |queue| update_tex_ops(queue, &mut maps));
+        host.send_virtual_tex_maps(maps);
         MAPS[Class::StreamedMips as usize].fetch_add(mapped_tiles, Ordering::Relaxed);
     }
 }
 
 /// Unmaps retired fine-mip tiles and dead virtual textures once
 /// `host::finished() >= unmap_after_finished`, returning `heaps::Tiles` via `retire_release`.
+/// Rate-limited to at most once per frame (<= 16 textures/subresources under healthy VRAM)
+/// matching buffer `sparse::send` so `HighwayGlide` streaming never stalls `larp-submit`
+/// with per-submission WDDM `UpdateTileMappings(NULL)` + cross-queue `Wait()` storms.
 pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
     if !TEX_UNMAP_PENDING.load(Ordering::Acquire) {
         return;
     }
+    static LAST_TEX_UNMAP_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let cur_frame = crate::frame::current();
+    let tight_vram = crate::cardmem::figures().is_some_and(|f| f.budget.saturating_sub(f.used) < (1u64 << 30));
+    if !tight_vram && cur_frame == LAST_TEX_UNMAP_FRAME.load(Ordering::Relaxed) {
+        return;
+    }
+    let max_unmaps = if tight_vram { usize::MAX } else { 16 };
     let finished = crate::host::finished();
     let mut unmaps = Vec::new();
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     let mut unmapped_tiles = 0u64;
     let mut freed_bytes = 0u64;
+    let mut ops_budget_used = 0usize;
     {
         let mut r = tex_registry();
         let TexRegistry { entries, dead, .. } = &mut *r;
@@ -1801,7 +1817,12 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
             for (&k, sub) in &entry.standard {
                 if let Some(after) = sub.unmap_after_finished {
                     if finished >= after {
-                        ready_keys.push(k);
+                        if ops_budget_used < max_unmaps {
+                            ready_keys.push(k);
+                            ops_budget_used += 1;
+                        } else {
+                            still_pending = true;
+                        }
                     } else {
                         still_pending = true;
                     }
@@ -1828,8 +1849,11 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
                 }
             }
         }
-        for id in std::mem::take(dead) {
+        while ops_budget_used < max_unmaps
+            && let Some(id) = dead.pop()
+        {
             let Some(entry) = entries.remove(&id) else { continue };
+            ops_budget_used += 1;
             for (s, runs) in entry.packed {
                 let sub = entry.plan.subresource(entry.plan.num_standard_mips, s);
                 for run in runs {
@@ -1873,7 +1897,15 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
         HELD[Class::StreamedMips as usize].fetch_sub(freed_bytes, Ordering::Relaxed);
     }
     if !unmaps.is_empty() {
+        LAST_TEX_UNMAP_FRAME.store(cur_frame, Ordering::Relaxed);
+        // Order dead-texture unmaps behind any queued async COPY uploads (`stream_copy_queue`)
+        // before unmapping on GRAPHICS, then signal `tiles_fence` so future async `VirtualTexMaps`
+        // never reuse recycled tile memory before unmaps land (`id=1047`).
+        if !ended.is_empty() {
+            host.behind_upload_all(crate::queues::GRAPHICS);
+        }
         host.tiles_send(true, |queue| update_tex_ops(queue, &mut unmaps));
+        host.geometry_tiles_sent();
         UNMAPS[Class::StreamedMips as usize].fetch_add(unmapped_tiles, Ordering::Relaxed);
     }
     if !back.is_empty() || !ended.is_empty() {
@@ -1882,7 +1914,7 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
 }
 
 /// Issues coalesced `ID3D12CommandQueue::UpdateTileMappings` for virtual texture ops.
-fn update_tex_ops(queue: &ID3D12CommandQueue, ops: &mut [TexOp]) {
+pub(crate) fn update_tex_ops(queue: &ID3D12CommandQueue, ops: &mut [TexOp]) {
     let key = |o: &TexOp| {
         (
             o.resource.as_raw() as usize,

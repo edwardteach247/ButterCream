@@ -1320,6 +1320,15 @@ enum CopyJob {
         wait_host_rt: [u64; 2],
         signal_val: u64,
     },
+    /// `FN2-MEM.1`: async `UpdateTileMappings` for newly mapped virtual streamed
+    /// mip tiles executed on `stream_copy_queue` strictly ahead of FIFO-queued
+    /// `TextureCopyList` uploads so `Host::submit` (`TextureSend`) never stalls
+    /// `GRAPHICS` during high-speed `HighwayGlide` mip streaming.
+    VirtualTexMaps {
+        ops: Vec<crate::sparse::TexOp>,
+        wait_tiles_fence: u64,
+        signal_upload_val: u64,
+    },
     /// Wave D.1: pre-recorded `COPY` command list carrying pure first-fill
     /// `CopyTextureRegion` uploads (`COMMON` implicit promote/decay, 0 barriers),
     /// executed on hardware `COPY` DMA and signalled via `upload_fence`.
@@ -2243,6 +2252,36 @@ fn copy_submit_worker(is_stream_worker: bool) {
                     payload,
                 });
                 COPY_RETIREMENTS_COUNT.store(retire.len(), Ordering::Release);
+            }
+            CopyJob::VirtualTexMaps {
+                mut ops,
+                wait_tiles_fence,
+                signal_upload_val,
+            } => {
+                if wait_tiles_fence > host.stream_tiles_waited.load(Ordering::Relaxed) {
+                    host.stream_tiles_waited.store(wait_tiles_fence, Ordering::Relaxed);
+                    // SAFETY: explicit Wait on our tiles_fence signalled on GRAPHICS behind unmaps.
+                    if let Err(e) = unsafe { queue_wait(&host.stream_copy_queue, &host.tiles_fence, wait_tiles_fence) } {
+                        fail(format_args!("the stream copy queue could not wait for virtual mip unmaps ({e})"));
+                    }
+                }
+                crate::sparse::update_tex_ops(&host.stream_copy_queue, &mut ops);
+                // SAFETY: our streaming copy queue and upload fence.
+                if let Err(e) = unsafe { queue_signal(&host.stream_copy_queue, &host.upload_fence, signal_upload_val) } {
+                    fail(format_args!("async virtual mip tile map fence signal failed ({e})"));
+                }
+                host.upload_sent.store(signal_upload_val, Ordering::Release);
+                COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+                host.upload_submitted.store(signal_upload_val, Ordering::SeqCst);
+                notify_copy_submitted();
+                let mut retire = UPLOAD_RETIREMENTS.lock().unwrap_or_else(|e| e.into_inner());
+                retire.push_back(CopyRetire {
+                    fence_val: signal_upload_val,
+                    leases: Vec::new(),
+                    bytes: 0,
+                    payload: Box::new(ops),
+                });
+                UPLOAD_RETIREMENTS_COUNT.store(retire.len(), Ordering::Release);
             }
             CopyJob::TextureCopyList {
                 list,
@@ -22290,8 +22329,8 @@ impl Host {
     }
 
     /// Orders host queue `queue` behind ALL queued `COPY_STREAM` texture uploads
-    /// (used only in synchronous debug mode `!late`).
-    fn behind_upload_all(&self, queue: usize) {
+    /// (used in synchronous debug mode `!late` and before dead virtual-texture unmaps).
+    pub(crate) fn behind_upload_all(&self, queue: usize) {
         let target = if async_copy_submit_on() {
             self.upload_queued.load(Ordering::Acquire)
         } else {
@@ -22959,7 +22998,11 @@ impl Host {
         }
         let needs_compute_wait = ops.iter().any(|op| match op {
             Op::Copy { .. } => true,
-            Op::Upload { into, .. } | Op::GpuDetile { into, .. } => into.ready(),
+            // Virtual mip-in uploads target strictly newly mapped fine mips (< min_lod)
+            // that no in-flight shader can read until `Op::Shows` lowers `min_lod` after
+            // the upload fence lands; keep them on hardware `COPY` DMA with zero compute wait!
+            Op::Upload { into, .. } => into.ready() && !into.is_virtual(),
+            Op::GpuDetile { into, .. } => into.ready(),
             Op::Shows { .. } => false,
         });
         let mut seen: Vec<Seen> = Vec::new();
@@ -23407,6 +23450,9 @@ impl Host {
                             self.require_upload_fence_local(sf);
                         }
                     }
+                    if batch.seen_hosted.iter().any(|h| h.is_virtual()) {
+                        self.require_upload_fence_local(self.upload_queued.load(Ordering::Acquire));
+                    }
                     if batch.needs_compute_wait {
                         self.graphics_send_scoped(crate::queues::SEND_MIP_HANDLES, pre.is_some());
                     } else if pre.is_none() {
@@ -23683,7 +23729,11 @@ impl Host {
         }
         let needs_compute_wait = ops.iter().any(|op| match op {
             Op::Copy { .. } => true,
-            Op::Upload { into, .. } | Op::GpuDetile { into, .. } => into.ready(),
+            // Virtual mip-in uploads target strictly newly mapped fine mips (< min_lod)
+            // that no in-flight shader can read until `Op::Shows` lowers `min_lod` after
+            // the upload fence lands; keep them on hardware `COPY` DMA with zero compute wait!
+            Op::Upload { into, .. } => into.ready() && !into.is_virtual(),
+            Op::GpuDetile { into, .. } => into.ready(),
             Op::Shows { .. } => false,
         });
         let has_gpu_detile = ops.iter().any(|op| matches!(op, Op::GpuDetile { .. }));
@@ -27299,6 +27349,26 @@ impl Host {
             Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
         }
         0
+    }
+
+    /// Sends new virtual streamed-mip tile mappings (`FN2-MEM.1`) asynchronously on
+    /// `stream_copy_queue` via `larp-copy-submit` strictly ahead of queued `TextureCopyList`
+    /// uploads, eliminating synchronous `GRAPHICS` `UpdateTileMappings` stalls on `Host::submit`.
+    pub(crate) fn send_virtual_tex_maps(&self, mut ops: Vec<crate::sparse::TexOp>) {
+        if ops.is_empty() {
+            return;
+        }
+        if async_copy_submit_on() {
+            let signal_upload_val = self.alloc_upload_fence();
+            let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
+            enqueue_copy_job(CopyJob::VirtualTexMaps {
+                ops,
+                wait_tiles_fence,
+                signal_upload_val,
+            });
+            return;
+        }
+        self.tiles_send(false, |q| crate::sparse::update_tex_ops(q, &mut ops));
     }
 
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the

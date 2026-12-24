@@ -912,8 +912,10 @@ impl Hosted {
     }
 
     /// For a persistent `CreateReservedResource` virtual streamed mip handle (`FN2-MEM.1`).
-    /// Sets `copy_eligible = false` so uploads always record on `DIRECT`/`GRAPHICS` strictly
-    /// ordered behind `sparse::send_texture_maps_now`.
+    /// Uses hardware `COPY` DMA queue (`COMMON` implicit promote/decay, 0 barriers) whenever
+    /// `copy_queue_eligible(&desc)` holds so tile maps (`CopyJob::VirtualTexMaps`) and
+    /// `CopyTextureRegion` uploads run asynchronously in FIFO order on `stream_copy_queue`
+    /// with zero `GRAPHICS` queue stalls.
     pub(crate) fn for_virtual_handle(
         full_shape: &Shape,
         virtual_tex: Arc<crate::sparse::VirtualTex>,
@@ -922,6 +924,12 @@ impl Hosted {
         let made = OnceLock::new();
         let _ = made.set(Some((virtual_tex.resource().clone(), 0)));
         let desc = *virtual_tex.desc();
+        let copy_eligible = crate::resource::copy_queue_eligible(&desc);
+        let (rest, first_state) = if copy_eligible {
+            (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON)
+        } else {
+            (SHADER_READ, D3D12_RESOURCE_STATE_COPY_DEST)
+        };
         Arc::new(Hosted {
             desc,
             title: full_shape.desc,
@@ -936,10 +944,10 @@ impl Hosted {
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
-            rest: SHADER_READ,
+            rest,
             loaded: false,
-            copy_eligible: false,
-            first_state: std::sync::atomic::AtomicU32::new(D3D12_RESOURCE_STATE_COPY_DEST.0 as u32),
+            copy_eligible,
+            first_state: std::sync::atomic::AtomicU32::new(first_state.0 as u32),
             urgent: AtomicBool::new(false),
             heap: AtomicU64::new(0),
             early_counted: AtomicU64::new(0),
