@@ -109,6 +109,10 @@ pub struct BenchShare {
 /// `camManager::PreUpdate`.
 pub const HOST_CAP_HIGHWAY_GLIDE: u32 = 1 << 1;
 
+/// Capability bit in `BenchCamGlide::host_active` advertising host support for
+/// [`CamGlideMode::Pan`] on `camManager::PreUpdate`.
+pub const HOST_CAP_PAN: u32 = 1 << 2;
+
 /// Camera glide mode driven every frame by the host's pre-camera-update hook.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +126,8 @@ pub enum CamGlideMode {
     HighwayGlide = 5,
     /// Zero-sway, constant-altitude high-speed highway glide.
     HighwayGlideFlat = 6,
+    /// Smooth sinusoidal yaw sweep around `heading_deg` (`delta[0]` = amplitude degrees).
+    Pan = 7,
 }
 
 impl CamGlideMode {
@@ -133,6 +139,7 @@ impl CamGlideMode {
             4 => Self::Pan360,
             5 => Self::HighwayGlide,
             6 => Self::HighwayGlideFlat,
+            7 => Self::Pan,
             _ => Self::Off,
         }
     }

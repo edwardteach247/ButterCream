@@ -389,6 +389,17 @@ impl Director {
                 let c = if self.chaos.active { self.chaos.center } else { self.target_pos };
                 (CamGlideMode::Orbit, [c.x, c.y, c.z], [0.0; 3], r)
             }
+            CamMode::Pan(deg) => {
+                if (host_caps & ipc::HOST_CAP_PAN) == 0 {
+                    return;
+                }
+                (
+                    CamGlideMode::Pan,
+                    [self.target_pos.x, self.target_pos.y, self.target_pos.z],
+                    [deg, 0.0, 0.0],
+                    0.0,
+                )
+            }
             CamMode::Pan360 => (
                 CamGlideMode::Pan360,
                 [self.target_pos.x, self.target_pos.y, self.target_pos.z],
@@ -1575,6 +1586,20 @@ impl Director {
                         }
                         active_chaos_center = center;
                     }
+                    CamMode::Pan(deg) => {
+                        if !host_gliding {
+                            if let Some(cam) = self.cam {
+                                let yaw = deg_to_rad_wrapped(
+                                    scene.heading_deg + deg * libm::sinf(frac * core::f32::consts::TAU),
+                                );
+                                let _ = cam.set_rotation(Rotation {
+                                    pitch: deg_to_rad_wrapped(scene.cam_pitch_deg),
+                                    roll: 0.0,
+                                    yaw,
+                                });
+                            }
+                        }
+                    }
                     _ => {
                         if !host_gliding {
                             if let Some(cam) = self.cam {
@@ -1601,6 +1626,7 @@ impl Director {
                         CamMode::HighwayGlide(_) => "hwyglide",
                         CamMode::HighwayGlideFlat(_) => "hwyglideflat",
                         CamMode::Orbit(_) => "orbit",
+                        CamMode::Pan(_) => "pan",
                         _ => "pan360",
                     };
                     if self.hwy.active {

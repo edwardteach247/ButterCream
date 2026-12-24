@@ -162,6 +162,11 @@ fn eval_cam_glide(snap: &CamGlideSnap, now_us: u64, ground_z: f32) -> (Option<[f
             let rot = look_rotation([cx, cy, cz], [sx, sy, sz + 1.5]);
             (Some([cx as f32, cy as f32, cz as f32]), [rot[0] as f32, 0.0, rot[2] as f32])
         }
+        CamGlideMode::Pan => {
+            let yaw = deg_to_rad_wrapped(snap.heading_deg as f64 + dx * (frac * std::f64::consts::TAU).sin());
+            let pitch = deg_to_rad_wrapped(snap.pitch_deg as f64);
+            (None, [pitch as f32, 0.0, yaw as f32])
+        }
         CamGlideMode::Pan360 => {
             let yaw = deg_to_rad_wrapped(snap.heading_deg as f64 + frac * 360.0);
             let pitch = deg_to_rad_wrapped(snap.pitch_deg as f64);
@@ -330,7 +335,7 @@ fn install_cam_glide_hook(base: usize) {
             // SAFETY: `BenchShare` is mapped in `Mode::Bench` before `install_cam_glide_hook`.
             let share = unsafe { &*(larp_hle::bench_ipc::ADDRESS as *const BenchShare) };
             share.cam_glide.host_active.store(
-                1 | larp_hle::bench_ipc::HOST_CAP_HIGHWAY_GLIDE,
+                1 | larp_hle::bench_ipc::HOST_CAP_HIGHWAY_GLIDE | larp_hle::bench_ipc::HOST_CAP_PAN,
                 Ordering::Release,
             );
             tracing::info!(
@@ -691,5 +696,27 @@ mod tests {
         assert!((pf50.unwrap()[2] - 26.0).abs() < 1e-3);
         assert!((rf50[0] - (-10.0f32).to_radians()).abs() < 1e-4);
         assert!((rf50[2] - (-std::f32::consts::FRAC_PI_2)).abs() < 1e-4);
+
+        // Pan: smooth sinusoidal yaw sweep around heading_deg (+/- delta[0] degrees).
+        snap.mode = CamGlideMode::Pan;
+        snap.heading_deg = 274.0;
+        snap.pitch_deg = 10.0;
+        snap.delta = [5.0, 0.0, 0.0];
+        let (pn0, rn0) = eval_cam_glide(&snap, 1_000_000, 10.0);
+        let (pn25, rn25) = eval_cam_glide(&snap, 3_500_000, 10.0);
+        let (pn50, rn50) = eval_cam_glide(&snap, 6_000_000, 10.0);
+        let (pn75, rn75) = eval_cam_glide(&snap, 8_500_000, 10.0);
+        let (pn100, rn100) = eval_cam_glide(&snap, 11_000_000, 10.0);
+        assert_eq!(pn0, None);
+        assert_eq!(pn25, None);
+        assert_eq!(pn50, None);
+        assert_eq!(pn75, None);
+        assert_eq!(pn100, None);
+        assert!((rn0[0] - 10.0f32.to_radians()).abs() < 1e-4);
+        assert!((rn0[2] - (-86.0f32).to_radians()).abs() < 1e-4);
+        assert!((rn25[2] - (-81.0f32).to_radians()).abs() < 1e-4);
+        assert!((rn50[2] - (-86.0f32).to_radians()).abs() < 1e-4);
+        assert!((rn75[2] - (-91.0f32).to_radians()).abs() < 1e-4);
+        assert!((rn100[2] - (-86.0f32).to_radians()).abs() < 1e-4);
     }
 }
