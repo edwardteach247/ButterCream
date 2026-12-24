@@ -198,7 +198,7 @@ impl Module {
         true
     }
 
-    fn build_def_block(&self) -> Vec<usize> {
+    pub(super) fn build_def_block(&self) -> Vec<usize> {
         let mut def_block = vec![usize::MAX; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
             for &id in blk.phis.iter().chain(&blk.body) {

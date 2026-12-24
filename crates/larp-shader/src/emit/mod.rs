@@ -1465,10 +1465,25 @@ pub(crate) fn mesh_guard_merge() -> bool {
 
 static HOST_BLACKWELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_HOST_BLACKWELL: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Records whether the host GPU is NVIDIA Blackwell (`sm_120`, `57-larp-more-better`, W9D+-5).
 /// An unknown adapter must not opt into architecture-specific scheduling.
 pub fn set_host_blackwell(available: bool) {
     HOST_BLACKWELL.store(available, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is NVIDIA Blackwell (`sm_120`), honoring thread-local test overrides.
+pub(crate) fn host_blackwell() -> bool {
+    #[cfg(test)]
+    if let Some(bw) = TEST_HOST_BLACKWELL.get() {
+        return bw;
+    }
+    HOST_BLACKWELL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) fn w4_cliff_requested() -> bool {
