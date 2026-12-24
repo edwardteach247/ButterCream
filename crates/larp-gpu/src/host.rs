@@ -3874,8 +3874,11 @@ fn over_budget_reclaim(now: u64) {
     let over = f.used.saturating_sub(f.budget).max(f.used.saturating_sub(f.target()));
     let (heaps_n, heaps_b) = crate::heaps::trim_empty_over_budget();
     let rt_b = crate::rt::trim_for_vram_pressure(over.max(64 << 20));
-    let spares_b = crate::texheap::empty_spare_bytes();
-    crate::texheap::request_trim(over);
+    let spares_opt = crate::texheap::reclaimable_spare_bytes_try();
+    let spares_b = spares_opt.unwrap_or(0);
+    if spares_opt != Some(0) {
+        crate::texheap::request_trim(over);
+    }
     let nothing_reclaimable = heaps_b == 0 && rt_b == 0 && spares_b == 0;
     let prev_streak = ZERO_RECLAIM_STREAK.load(Ordering::Relaxed);
     let (next_streak, log_info) = over_budget_reclaim_step_streak(prev_streak, nothing_reclaimable);
@@ -49080,5 +49083,42 @@ mod hold_copy_miss_and_gen_index_tests {
         let (reset, log_reset) = over_budget_reclaim_step_streak(s5, false);
         assert_eq!((reset, log_reset), (0, true));
         assert_eq!(over_budget_reclaim_interval_ms(reset), 3_000);
+    }
+
+    #[test]
+    fn over_budget_reclaim_backs_off_with_only_kept_small_floor_spare() {
+        use crate::host::{over_budget_reclaim_interval_ms, over_budget_reclaim_step_streak};
+        use crate::texheap::reclaimable_bytes_for_bucket;
+
+        const MIB: u64 = 1024 * 1024;
+        // Simulate 3 GB ultra_low_vram holding only the single protected 4 MiB small spare (floor=1).
+        let spares_reclaimable_floor = reclaimable_bytes_for_bucket(4 * MIB, 1, true, 1);
+        assert_eq!(spares_reclaimable_floor, 0);
+        let mut streak = 0u32;
+        let mut intervals = Vec::new();
+        let mut info_flags = Vec::new();
+        for _ in 0..4 {
+            let nothing_reclaimable = spares_reclaimable_floor == 0;
+            let (next, log_info) = over_budget_reclaim_step_streak(streak, nothing_reclaimable);
+            streak = next;
+            intervals.push(over_budget_reclaim_interval_ms(streak));
+            info_flags.push(log_info);
+        }
+        assert_eq!(streak, 4);
+        assert_eq!(intervals, vec![6_000, 12_000, 30_000, 30_000]);
+        assert_eq!(info_flags, vec![true, true, true, false]);
+
+        // An extra small spare (2x 4 MiB) or a regular spare (1x 8 MiB) resets backoff immediately.
+        let spares_two_small = reclaimable_bytes_for_bucket(4 * MIB, 2, true, 1);
+        assert_eq!(spares_two_small, 4 * MIB);
+        assert_eq!(over_budget_reclaim_step_streak(streak, spares_two_small == 0), (0, true));
+        let spares_one_reg = reclaimable_bytes_for_bucket(8 * MIB, 1, false, 1);
+        assert_eq!(spares_one_reg, 8 * MIB);
+        assert_eq!(over_budget_reclaim_step_streak(streak, spares_one_reg == 0), (0, true));
+
+        // True OOM (floor=0) makes the single 4 MiB small spare reclaimable.
+        let spares_oom = reclaimable_bytes_for_bucket(4 * MIB, 1, true, 0);
+        assert_eq!(spares_oom, 4 * MIB);
+        assert_eq!(over_budget_reclaim_step_streak(streak, spares_oom == 0), (0, true));
     }
 }
