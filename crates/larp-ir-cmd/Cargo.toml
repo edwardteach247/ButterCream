@@ -1,0 +1,13 @@
+[package]
+name = "larp-ir-cmd"
+description = "Zero-lock, zero-COM POD graphics/compute command IR and .bcpod single-frame trace codec."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

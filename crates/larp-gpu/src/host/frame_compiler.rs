@@ -26,8 +26,11 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RTV_DIMENSION_TEXTURE2D, D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
     D3D12_RTV_DIMENSION_TEXTURE2DMS, D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY,
     D3D12_RTV_DIMENSION_TEXTURE3D, D3D12_TEXTURE_BARRIER, D3D12_TEXTURE_BARRIER_FLAGS,
-    ID3D12CommandSignature, ID3D12DescriptorHeap, ID3D12PipelineState, ID3D12Resource,
-    ID3D12RootSignature,
+    D3D12_UAV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_TEXTURE1D, D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+    D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_UAV_DIMENSION_TEXTURE2DMS, D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY,
+    D3D12_UAV_DIMENSION_TEXTURE3D, D3D12_UNORDERED_ACCESS_VIEW_DESC, ID3D12CommandSignature,
+    ID3D12DescriptorHeap, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
 };
 use windows::core::Interface;
 
@@ -37,27 +40,30 @@ use super::frame_arena::{
     FrameCompiler, FrameCompilerConfig, MarkerOp, OPCODE_FLAG_HAS_PAYLOAD, OpcodeKind, Pod,
     PodStream, PodStreamWriter, SYNC_EXEC_SPLIT, SyncBoundaryOp,
 };
-use super::pod_replay::{self, DsvSnapshot, PodReplayResources, RtvSnapshot};
+use super::pod_replay::{self, DsvSnapshot, PodReplayResources, RtvSnapshot, UavSnapshot};
+pub(crate) use larp_ir_cmd::{
+    BcpodTrace, IrCmd, IrStream, PodPassKind, PodPassSummary,
+};
 
 // ---------------------------------------------------------------------------
-// Feature gate (`LARP_POD_FRAME_COMPILER=0|1`, default `0`)
+// Feature gate (`LARP_POD_FRAME_COMPILER=0|1`, default ON; `=0` kill-switch)
 // ---------------------------------------------------------------------------
 
 static POD_FRAME_COMPILER_CACHE: AtomicU8 = AtomicU8::new(0);
 
 fn parse_enabled_flag(raw: Option<&str>) -> bool {
-    matches!(
+    !matches!(
         raw.map(str::trim),
         Some(v)
-            if v == "1"
-                || v.eq_ignore_ascii_case("true")
-                || v.eq_ignore_ascii_case("on")
-                || v.eq_ignore_ascii_case("yes")
+            if v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no")
     )
 }
 
-/// Feature gate `LARP_POD_FRAME_COMPILER=0|1` (default `0` for clean Tier 1 A/B,
-/// D3D12 Debug Layer, and `visual-guard` verification).
+/// Feature gate `LARP_POD_FRAME_COMPILER=0|1` (default ON for Stage 0 / zero-fallback
+/// POD execution; pass `=0` as burn-in kill-switch for paired `A-B-A-B` testing).
 #[inline(always)]
 pub(crate) fn enabled() -> bool {
     match POD_FRAME_COMPILER_CACHE.load(Ordering::Relaxed) {
@@ -414,6 +420,60 @@ pub(crate) fn dsv_snapshot_key(
     ViewSnapshotKey { raw_res, has_desc: true, desc_words: w }
 }
 
+pub(crate) fn uav_snapshot_key(
+    res: &ID3D12Resource,
+    desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+) -> ViewSnapshotKey {
+    let raw_res = res.as_raw() as usize;
+    let Some(d) = desc else {
+        return ViewSnapshotKey { raw_res, has_desc: false, desc_words: [0; 6] };
+    };
+    let mut w = [d.Format.0 as u32, d.ViewDimension.0 as u32, 0, 0, 0, 0];
+    // SAFETY: read strictly the active union variant identified by `ViewDimension`.
+    unsafe {
+        match d.ViewDimension {
+            D3D12_UAV_DIMENSION_BUFFER => {
+                w[2] = d.Anonymous.Buffer.FirstElement as u32;
+                w[3] = (d.Anonymous.Buffer.FirstElement >> 32) as u32;
+                w[4] = d.Anonymous.Buffer.NumElements;
+                w[5] = d.Anonymous.Buffer.StructureByteStride;
+            }
+            D3D12_UAV_DIMENSION_TEXTURE1D => {
+                w[2] = d.Anonymous.Texture1D.MipSlice;
+            }
+            D3D12_UAV_DIMENSION_TEXTURE1DARRAY => {
+                w[2] = d.Anonymous.Texture1DArray.MipSlice;
+                w[3] = d.Anonymous.Texture1DArray.FirstArraySlice;
+                w[4] = d.Anonymous.Texture1DArray.ArraySize;
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2D => {
+                w[2] = d.Anonymous.Texture2D.MipSlice;
+                w[3] = d.Anonymous.Texture2D.PlaneSlice;
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
+                w[2] = d.Anonymous.Texture2DArray.MipSlice;
+                w[3] = d.Anonymous.Texture2DArray.FirstArraySlice;
+                w[4] = d.Anonymous.Texture2DArray.ArraySize;
+                w[5] = d.Anonymous.Texture2DArray.PlaneSlice;
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2DMS => {
+                w[2] = d.Anonymous.Texture2DMS.UnusedField_NothingToDefine;
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY => {
+                w[2] = d.Anonymous.Texture2DMSArray.FirstArraySlice;
+                w[3] = d.Anonymous.Texture2DMSArray.ArraySize;
+            }
+            D3D12_UAV_DIMENSION_TEXTURE3D => {
+                w[2] = d.Anonymous.Texture3D.MipSlice;
+                w[3] = d.Anonymous.Texture3D.FirstWSlice;
+                w[4] = d.Anonymous.Texture3D.WSize;
+            }
+            _ => {}
+        }
+    }
+    ViewSnapshotKey { raw_res, has_desc: true, desc_words: w }
+}
+
 /// Per-`HostList` cross-thread POD recording capture keyed by `HostList::id()`.
 ///
 /// Replaces the broken thread-local `TLS_LIST_STREAMS` (which dropped every
@@ -430,6 +490,7 @@ pub(crate) struct PodListCapture {
     cmd_sig_map: FastMap<usize, u64>,
     rtv_map: FastMap<ViewSnapshotKey, u64>,
     dsv_map: FastMap<ViewSnapshotKey, u64>,
+    uav_map: FastMap<ViewSnapshotKey, u64>,
     pub(crate) fallback: bool,
     pub(crate) sealed: bool,
 }
@@ -446,6 +507,7 @@ impl PodListCapture {
             cmd_sig_map: FastMap::default(),
             rtv_map: FastMap::default(),
             dsv_map: FastMap::default(),
+            uav_map: FastMap::default(),
             fallback: false,
             sealed: false,
         }
@@ -462,6 +524,7 @@ impl PodListCapture {
             cmd_sig_map: FastMap::default(),
             rtv_map: FastMap::default(),
             dsv_map: FastMap::default(),
+            uav_map: FastMap::default(),
             fallback: true,
             sealed: false,
         }
@@ -566,6 +629,22 @@ impl PodListCapture {
     }
 
     #[inline]
+    fn intern_uav(
+        &mut self,
+        res: &ID3D12Resource,
+        desc: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    ) -> u64 {
+        let key = uav_snapshot_key(res, desc.as_ref());
+        if let Some(&idx) = self.uav_map.get(&key) {
+            return idx;
+        }
+        let idx = self.res.uav_snapshots.len() as u64;
+        self.res.uav_snapshots.push(UavSnapshot { resource: res.clone(), desc });
+        self.uav_map.insert(key, idx);
+        idx
+    }
+
+    #[inline]
     fn mark_fallback(&mut self, reason: PodFallbackReason) {
         if !self.fallback {
             self.fallback = true;
@@ -578,6 +657,7 @@ impl PodListCapture {
             self.cmd_sig_map.clear();
             self.rtv_map.clear();
             self.dsv_map.clear();
+            self.uav_map.clear();
             STATS_POD_FALLBACK_LISTS.fetch_add(1, Ordering::Relaxed);
             bump_fallback_reason(reason);
         }
@@ -1282,6 +1362,127 @@ pub(crate) fn pod_record_clear_dsv(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn pod_record_clear_uav_uint(
+    list_id: u64,
+    queue_id: u32,
+    gpu_handle: u64,
+    res: &ID3D12Resource,
+    desc: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    values: [u32; 4],
+    rects: Option<&[ClearRectPod]>,
+) {
+    pod_record_clear_uav_raw(
+        list_id,
+        queue_id,
+        COPY_KIND_CLEAR_UAV_UINT,
+        gpu_handle,
+        res,
+        desc,
+        values,
+        rects,
+    );
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pod_record_clear_uav_float(
+    list_id: u64,
+    queue_id: u32,
+    gpu_handle: u64,
+    res: &ID3D12Resource,
+    desc: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    values: [f32; 4],
+    rects: Option<&[ClearRectPod]>,
+) {
+    pod_record_clear_uav_raw(
+        list_id,
+        queue_id,
+        COPY_KIND_CLEAR_UAV_FLOAT,
+        gpu_handle,
+        res,
+        desc,
+        values.map(f32::to_bits),
+        rects,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pod_record_clear_uav_raw(
+    list_id: u64,
+    queue_id: u32,
+    kind: u32,
+    gpu_handle: u64,
+    res: &ID3D12Resource,
+    desc: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    words: [u32; 4],
+    rects: Option<&[ClearRectPod]>,
+) {
+    if !enabled() {
+        return;
+    }
+    let rect_slice = rects.unwrap_or(&[]);
+    with_active_capture(list_id, queue_id, |entry| {
+        let res_idx = entry.intern_resource(res);
+        let uav_idx = entry.intern_uav(res, desc);
+        let mut payload = Vec::<u32>::with_capacity(8 + rect_slice.len() * 4);
+        payload.push(gpu_handle as u32);
+        payload.push((gpu_handle >> 32) as u32);
+        payload.push(rect_slice.len() as u32);
+        payload.push(0);
+        payload.extend_from_slice(&words);
+        for r in rect_slice {
+            payload.push(r.left as u32);
+            payload.push(r.top as u32);
+            payload.push(r.right as u32);
+            payload.push(r.bottom as u32);
+        }
+        let stream = entry.ensure_stream(queue_id, list_id);
+        PodStreamWriter::new(stream).write_copy(
+            CopyOp {
+                src_addr: res_idx,
+                dst_addr: uav_idx,
+                len_bytes: 1,
+                kind,
+                flags: 0,
+            },
+            OPCODE_FLAG_HAS_PAYLOAD,
+            pod_slice_bytes(&payload),
+        );
+    });
+}
+
+#[inline(always)]
+pub(crate) fn pod_record_resolve(
+    list_id: u64,
+    queue_id: u32,
+    dst: &ID3D12Resource,
+    src: &ID3D12Resource,
+    pod: ResolvePod,
+) {
+    if !enabled() {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let dst_idx = entry.intern_resource(dst);
+        let src_idx = entry.intern_resource(src);
+        let stream = entry.ensure_stream(queue_id, list_id);
+        PodStreamWriter::new(stream).write_copy(
+            CopyOp {
+                src_addr: src_idx,
+                dst_addr: dst_idx,
+                len_bytes: 1,
+                kind: COPY_KIND_RESOLVE,
+                flags: 0,
+            },
+            OPCODE_FLAG_HAS_PAYLOAD,
+            pod_slice_bytes(std::slice::from_ref(&pod)),
+        );
+    });
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pod_record_execute_indirect(
     list_id: u64,
     queue_id: u32,
@@ -1543,6 +1744,12 @@ pub(crate) fn maybe_log_stats() {
         };
         tracing::info!(
             target: "larp_gpu::frame_compiler",
+            logical = s.logical_lists,
+            physical = s.physical_lists,
+            coalesced = s.coalesced_lists,
+            pod_recorded = s.pod_recorded_lists,
+            pod_fallback = s.pod_fallback_lists,
+            pod_phys_submitted = s.pod_physical_lists_submitted,
             logical_per_f = format_args!("{:.1}", d_logical as f64 / frames),
             physical_per_f = format_args!("{:.1}", d_physical as f64 / frames),
             coalesced_per_f = format_args!("{:.1}", d_coalesced as f64 / frames),
@@ -1560,18 +1767,7 @@ pub(crate) fn maybe_log_stats() {
             pool_dropped = pool.dropped_over_cap,
             pool_idle = pool.idle_total,
             pool_in_flight = pool.in_flight,
-            pod_recorded_lists = s.pod_recorded_lists,
-            pod_fallback_lists = s.pod_fallback_lists,
-            pod_physical_lists_submitted = s.pod_physical_lists_submitted,
             pod_state_elided = s.pod_state_elided,
-            fb_rtv_dsv = s.fb_rtv_dsv,
-            fb_tex_barrier = s.fb_tex_barrier,
-            fb_mesh_pso = s.fb_mesh_pso,
-            fb_dispatch_mesh = s.fb_dispatch_mesh,
-            fb_copy_clear = s.fb_copy_clear,
-            fb_indirect = s.fb_indirect,
-            fb_state = s.fb_state,
-            fb_other = s.fb_other,
             rej_away = STATS_POD_REJ[0].load(Ordering::Relaxed),
             rej_at_close = STATS_POD_REJ[1].load(Ordering::Relaxed),
             rej_budget = STATS_POD_REJ[2].load(Ordering::Relaxed),
@@ -1589,7 +1785,21 @@ pub(crate) fn maybe_log_stats() {
             err_replay_d3d = STATS_POD_ERR[1].load(Ordering::Relaxed),
             err_no_shrink = STATS_POD_ERR[2].load(Ordering::Relaxed),
             err_empty = STATS_POD_ERR[3].load(Ordering::Relaxed),
-            "frame_compiler: logical_lists/f physical_lists/f coalesced/f execute_calls/f state_elided/f pod_opcodes/f"
+            "frame_compiler: logical={} physical={} coalesced={} pod_recorded={} pod_fallback={} pod_phys_submitted={} fb=[rtv={} tex={} mesh={} dmesh={} copy={} ind={} state={} other={}]",
+            s.logical_lists,
+            s.physical_lists,
+            s.coalesced_lists,
+            s.pod_recorded_lists,
+            s.pod_fallback_lists,
+            s.pod_physical_lists_submitted,
+            s.fb_rtv_dsv,
+            s.fb_tex_barrier,
+            s.fb_mesh_pso,
+            s.fb_dispatch_mesh,
+            s.fb_copy_clear,
+            s.fb_indirect,
+            s.fb_state,
+            s.fb_other,
         );
     }
 }
@@ -1626,6 +1836,20 @@ pub(crate) const COPY_KIND_CLEAR_RTV: u32 = 3;
 pub(crate) const COPY_KIND_CLEAR_DSV: u32 = 4;
 pub(crate) const COPY_KIND_EXECUTE_INDIRECT: u32 = 5;
 pub(crate) const COPY_KIND_DISCARD_RESOURCE: u32 = 6;
+pub(crate) const COPY_KIND_CLEAR_UAV_UINT: u32 = 7;
+pub(crate) const COPY_KIND_CLEAR_UAV_FLOAT: u32 = 8;
+pub(crate) const COPY_KIND_RESOLVE: u32 = 9;
+
+/// POD payload describing a `ResolveSubresource` / `ResolveSubresourceRegion` call.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ResolvePod {
+    pub(crate) dst_sub: u32,
+    pub(crate) src_sub: u32,
+    pub(crate) format: u32,
+    pub(crate) has_rect: u32,
+    pub(crate) rect: ClearRectPod,
+}
 
 pub(crate) const MAX_RENDER_TARGETS: usize = 8;
 pub(crate) const MAX_VERTEX_SLOTS: usize = 16;
@@ -1747,6 +1971,7 @@ unsafe impl Pod for ScissorPod {}
 unsafe impl Pod for ClearRectPod {}
 unsafe impl Pod for CopyTextureRegionPod {}
 unsafe impl Pod for ExecuteIndirectPod {}
+unsafe impl Pod for ResolvePod {}
 
 // ---------------------------------------------------------------------------
 // Live Physical D3D12 Pipeline State Tracker (Cross-List Elision)
@@ -2666,6 +2891,7 @@ pub(crate) trait HandleRemapper {
     fn map_resource(&self, stream_idx: usize, key: u64) -> u64;
     fn map_rtv(&self, _stream_idx: usize, key: u64) -> u64 { key }
     fn map_dsv(&self, _stream_idx: usize, key: u64) -> u64 { key }
+    fn map_uav(&self, _stream_idx: usize, key: u64) -> u64 { key }
     fn map_cmd_sig(&self, _stream_idx: usize, key: u64) -> u64 { key }
 }
 
@@ -2961,6 +3187,16 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                                     c.dst_addr = remapper.map_resource(s_idx, c.dst_addr);
                                     sink.copy_with_payload(c, op.header.flags, op.payload_bytes());
                                 }
+                                COPY_KIND_CLEAR_UAV_UINT | COPY_KIND_CLEAR_UAV_FLOAT => {
+                                    c.dst_addr = remapper.map_uav(s_idx, c.dst_addr);
+                                    c.src_addr = remapper.map_resource(s_idx, c.src_addr);
+                                    sink.copy_with_payload(c, op.header.flags, op.payload_bytes());
+                                }
+                                COPY_KIND_RESOLVE => {
+                                    c.dst_addr = remapper.map_resource(s_idx, c.dst_addr);
+                                    c.src_addr = remapper.map_resource(s_idx, c.src_addr);
+                                    sink.copy_with_payload(c, op.header.flags, op.payload_bytes());
+                                }
                                 _ => sink.copy_with_payload(c, op.header.flags, op.payload_bytes()),
                             }
                         }
@@ -3120,6 +3356,551 @@ pub(crate) fn compile_submission_pod_stream(
     );
 }
 
+// ---------------------------------------------------------------------------
+// `.bcpod` Single-Frame Capture (`LARP_DUMP_BCPOD=<path>`) & Lane 3 Hook Surface
+// ---------------------------------------------------------------------------
+
+static BCPOD_DUMP_DONE: AtomicU8 = AtomicU8::new(0);
+
+/// Converts one runtime [`PodStream`] into a zero-COM portable [`IrStream`] for
+/// `.bcpod` serialization and offline `larp-rendergraph` replay.
+pub(crate) fn pod_stream_to_ir_stream(stream: &PodStream) -> IrStream {
+    let mut out = IrStream::new(stream.worker_id, stream.queue_id, stream.stream_seq);
+    let mut u64_buf: Vec<u64> = Vec::new();
+    let mut u32_buf: Vec<u32> = Vec::new();
+    let mut vb_buf: Vec<VertexBufferViewPod> = Vec::new();
+    let mut ib_buf: Vec<IndexBufferViewPod> = Vec::new();
+    let mut vp_buf: Vec<ViewportPod> = Vec::new();
+    let mut sc_buf: Vec<ScissorPod> = Vec::new();
+    for op in stream.iter() {
+        match op.kind {
+            OpcodeKind::Nop => out.push(&IrCmd::Nop),
+            OpcodeKind::BindTable => {
+                let Some(bt) = op.as_bind_table() else { continue };
+                match bt.heap_kind {
+                    STATE_PSO => out.push(&IrCmd::SetPso { handle: bt.gpu_handle, flags: 0 }),
+                    STATE_GFX_ROOT => out.push(&IrCmd::SetRootSig { compute: false, handle: bt.gpu_handle }),
+                    STATE_CMP_ROOT => out.push(&IrCmd::SetRootSig { compute: true, handle: bt.gpu_handle }),
+                    STATE_DESC_HEAPS => {
+                        u64_buf.clear();
+                        if op.copy_payload_pod(&mut u64_buf) && u64_buf.len() == 2 {
+                            out.push(&IrCmd::SetDescriptorHeaps { view_heap: u64_buf[0], sampler_heap: u64_buf[1] });
+                        }
+                    }
+                    STATE_TOPOLOGY => out.push(&IrCmd::SetTopology(bt.gpu_handle as u32)),
+                    STATE_RTS_DSV => {
+                        u64_buf.clear();
+                        if op.copy_payload_pod(&mut u64_buf) && u64_buf.len() >= 2 {
+                            let n = (u64_buf[0] as usize).min(u64_buf.len() - 2).min(MAX_RENDER_TARGETS);
+                            out.push(&IrCmd::SetRtvDsv { rtvs: u64_buf[2..2 + n].to_vec(), dsv: u64_buf[1] });
+                        }
+                    }
+                    STATE_VERTEX_BUFFERS => {
+                        vb_buf.clear();
+                        if op.copy_payload_pod(&mut vb_buf) {
+                            let views = vb_buf.iter().map(|v| larp_ir_cmd::VertexBufferViewIr {
+                                gpu_va: v.gpu_va,
+                                size_bytes: v.size_bytes,
+                                stride_bytes: v.stride_bytes,
+                            }).collect();
+                            out.push(&IrCmd::SetVertexBuffers { start_slot: bt.root_param, views });
+                        }
+                    }
+                    STATE_INDEX_BUFFER => {
+                        ib_buf.clear();
+                        if op.copy_payload_pod(&mut ib_buf) && let Some(&ib) = ib_buf.first() {
+                            out.push(&IrCmd::SetIndexBuffer(larp_ir_cmd::IndexBufferViewIr {
+                                gpu_va: ib.gpu_va,
+                                size_bytes: ib.size_bytes,
+                                format: ib.format,
+                            }));
+                        }
+                    }
+                    STATE_VIEWPORTS => {
+                        vp_buf.clear();
+                        if op.copy_payload_pod(&mut vp_buf) {
+                            let vps = vp_buf.iter().map(|v| larp_ir_cmd::ViewportIr {
+                                top_left_x: v.top_left_x,
+                                top_left_y: v.top_left_y,
+                                width: v.width,
+                                height: v.height,
+                                min_depth: v.min_depth,
+                                max_depth: v.max_depth,
+                            }).collect();
+                            out.push(&IrCmd::SetViewports(vps));
+                        }
+                    }
+                    STATE_SCISSORS => {
+                        sc_buf.clear();
+                        if op.copy_payload_pod(&mut sc_buf) {
+                            let scs = sc_buf.iter().map(|r| larp_ir_cmd::RectIr {
+                                left: r.left,
+                                top: r.top,
+                                right: r.right,
+                                bottom: r.bottom,
+                            }).collect();
+                            out.push(&IrCmd::SetScissors(scs));
+                        }
+                    }
+                    STATE_BLEND_FACTOR => {
+                        u32_buf.clear();
+                        if op.copy_payload_pod(&mut u32_buf) && u32_buf.len() == 5 {
+                            let f = (u32_buf[0] != 0).then(|| [
+                                f32::from_bits(u32_buf[1]),
+                                f32::from_bits(u32_buf[2]),
+                                f32::from_bits(u32_buf[3]),
+                                f32::from_bits(u32_buf[4]),
+                            ]);
+                            out.push(&IrCmd::SetBlendFactor(f));
+                        }
+                    }
+                    STATE_STENCIL_REF => out.push(&IrCmd::SetStencilRef(bt.gpu_handle as u32)),
+                    STATE_DEPTH_BOUNDS => {
+                        u32_buf.clear();
+                        if op.copy_payload_pod(&mut u32_buf) && u32_buf.len() == 2 {
+                            out.push(&IrCmd::SetDepthBounds {
+                                min: f32::from_bits(u32_buf[0]),
+                                max: f32::from_bits(u32_buf[1]),
+                            });
+                        }
+                    }
+                    STATE_DEPTH_BIAS => {
+                        u32_buf.clear();
+                        if op.copy_payload_pod(&mut u32_buf) && u32_buf.len() == 3 {
+                            out.push(&IrCmd::SetDepthBias([
+                                f32::from_bits(u32_buf[0]),
+                                f32::from_bits(u32_buf[1]),
+                                f32::from_bits(u32_buf[2]),
+                            ]));
+                        }
+                    }
+                    STATE_SHADING_RATE => {
+                        u32_buf.clear();
+                        if op.copy_payload_pod(&mut u32_buf) && u32_buf.len() == 4 {
+                            let combiners = (u32_buf[0] != 0).then_some([u32_buf[2] as i32, u32_buf[3] as i32]);
+                            out.push(&IrCmd::SetShadingRate { base_rate: u32_buf[1] as i32, combiners });
+                        }
+                    }
+                    BIND_GFX_TABLE => out.push(&IrCmd::BindRootTable { compute: false, root_param: bt.root_param, gpu_handle: bt.gpu_handle }),
+                    BIND_CMP_TABLE => out.push(&IrCmd::BindRootTable { compute: true, root_param: bt.root_param, gpu_handle: bt.gpu_handle }),
+                    BIND_GFX_CBV => out.push(&IrCmd::BindRootCbv { compute: false, root_param: bt.root_param, gpu_va: bt.gpu_handle }),
+                    BIND_CMP_CBV => out.push(&IrCmd::BindRootCbv { compute: true, root_param: bt.root_param, gpu_va: bt.gpu_handle }),
+                    BIND_GFX_SRV => out.push(&IrCmd::BindRootSrv { compute: false, root_param: bt.root_param, gpu_va: bt.gpu_handle }),
+                    BIND_CMP_SRV => out.push(&IrCmd::BindRootSrv { compute: true, root_param: bt.root_param, gpu_va: bt.gpu_handle }),
+                    BIND_GFX_UAV => out.push(&IrCmd::BindRootUav { compute: false, root_param: bt.root_param, gpu_va: bt.gpu_handle }),
+                    BIND_CMP_UAV => out.push(&IrCmd::BindRootUav { compute: true, root_param: bt.root_param, gpu_va: bt.gpu_handle }),
+                    _ => {}
+                }
+            }
+            OpcodeKind::RootConst => {
+                if let Some(rc) = op.as_root_const() {
+                    u32_buf.clear();
+                    if op.copy_payload_pod(&mut u32_buf) {
+                        out.push(&IrCmd::SetRootConstants {
+                            compute: rc.stage_mask == ROOT_STAGE_CMP,
+                            root_param: rc.root_param,
+                            dest_offset: rc.dest_offset,
+                            words: u32_buf.clone(),
+                        });
+                    }
+                }
+            }
+            OpcodeKind::Draw => {
+                if let Some(d) = op.as_draw() {
+                    let args = larp_ir_cmd::DrawArgsIr {
+                        pso_id: d.pso_id,
+                        count: d.vertex_or_index_count,
+                        instance_count: d.instance_count,
+                        first: d.first_vertex_or_index,
+                        base_vertex: d.base_vertex,
+                        first_instance: d.first_instance,
+                        pass_id: d.pass_id,
+                        flags: d.flags,
+                    };
+                    if (d.flags & 1) != 0 {
+                        out.push(&IrCmd::DrawIndexedInstanced(args));
+                    } else {
+                        out.push(&IrCmd::DrawInstanced(args));
+                    }
+                }
+            }
+            OpcodeKind::Dispatch => {
+                if let Some(d) = op.as_dispatch() {
+                    let args = larp_ir_cmd::DispatchArgsIr {
+                        pso_id: d.pso_id,
+                        groups_x: d.groups_x,
+                        groups_y: d.groups_y,
+                        groups_z: d.groups_z,
+                        pass_id: d.pass_id,
+                        flags: d.flags,
+                    };
+                    if (d.flags & DISPATCH_FLAG_MESH) != 0 {
+                        out.push(&IrCmd::DispatchMesh(args));
+                    } else {
+                        out.push(&IrCmd::Dispatch(args));
+                    }
+                }
+            }
+            OpcodeKind::Copy => {
+                if let Some(c) = op.as_copy() {
+                    let raw = op.payload_bytes();
+                    match c.kind {
+                        COPY_KIND_BUFFER_REGION => {
+                            let (dst_offset, src_offset) = if raw.len() >= 16 {
+                                (
+                                    u64::from_ne_bytes(raw[0..8].try_into().unwrap()),
+                                    u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
+                                )
+                            } else {
+                                (0, 0)
+                            };
+                            out.push(&IrCmd::CopyBufferRegion {
+                                dst_handle: c.dst_addr,
+                                dst_offset,
+                                src_handle: c.src_addr,
+                                src_offset,
+                                len_bytes: c.len_bytes,
+                            });
+                        }
+                        COPY_KIND_RESOURCE => out.push(&IrCmd::CopyResource { dst_handle: c.dst_addr, src_handle: c.src_addr }),
+                        COPY_KIND_TEXTURE_REGION if raw.len() >= std::mem::size_of::<CopyTextureRegionPod>() => {
+                            let mut p = CopyTextureRegionPod::default();
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(raw.as_ptr(), std::ptr::from_mut(&mut p).cast::<u8>(), std::mem::size_of::<CopyTextureRegionPod>());
+                            }
+                            out.push(&IrCmd::CopyTextureRegion(Box::new(larp_ir_cmd::CopyTextureRegionIr {
+                                dst_handle: c.dst_addr,
+                                src_handle: c.src_addr,
+                                dst_x: p.dst_x,
+                                dst_y: p.dst_y,
+                                dst_z: p.dst_z,
+                                dst_kind: p.dst_kind,
+                                src_kind: p.src_kind,
+                                has_box: p.has_box,
+                                dst_footprint: p.dst_footprint_bytes,
+                                src_footprint: p.src_footprint_bytes,
+                                source_box: p.source_box,
+                            })));
+                        }
+                        COPY_KIND_CLEAR_RTV if raw.len() >= 16 => {
+                            let color = [
+                                f32::from_ne_bytes(raw[0..4].try_into().unwrap()),
+                                f32::from_ne_bytes(raw[4..8].try_into().unwrap()),
+                                f32::from_ne_bytes(raw[8..12].try_into().unwrap()),
+                                f32::from_ne_bytes(raw[12..16].try_into().unwrap()),
+                            ];
+                            let n = (c.src_addr as usize).min(raw.len().saturating_sub(16) / 16);
+                            let rects = (0..n).map(|i| {
+                                let o = 16 + i * 16;
+                                larp_ir_cmd::RectIr {
+                                    left: i32::from_ne_bytes(raw[o..o + 4].try_into().unwrap()),
+                                    top: i32::from_ne_bytes(raw[o + 4..o + 8].try_into().unwrap()),
+                                    right: i32::from_ne_bytes(raw[o + 8..o + 12].try_into().unwrap()),
+                                    bottom: i32::from_ne_bytes(raw[o + 12..o + 16].try_into().unwrap()),
+                                }
+                            }).collect();
+                            out.push(&IrCmd::ClearRtv { rtv_handle: c.dst_addr, color, rects });
+                        }
+                        COPY_KIND_CLEAR_DSV if raw.len() >= 16 => {
+                            let clear_flags = u32::from_ne_bytes(raw[0..4].try_into().unwrap());
+                            let depth = f32::from_ne_bytes(raw[4..8].try_into().unwrap());
+                            let stencil = u32::from_ne_bytes(raw[8..12].try_into().unwrap()) as u8;
+                            let n = (c.src_addr as usize).min(raw.len().saturating_sub(16) / 16);
+                            let rects = (0..n).map(|i| {
+                                let o = 16 + i * 16;
+                                larp_ir_cmd::RectIr {
+                                    left: i32::from_ne_bytes(raw[o..o + 4].try_into().unwrap()),
+                                    top: i32::from_ne_bytes(raw[o + 4..o + 8].try_into().unwrap()),
+                                    right: i32::from_ne_bytes(raw[o + 8..o + 12].try_into().unwrap()),
+                                    bottom: i32::from_ne_bytes(raw[o + 12..o + 16].try_into().unwrap()),
+                                }
+                            }).collect();
+                            out.push(&IrCmd::ClearDsv { dsv_handle: c.dst_addr, clear_flags, depth, stencil, rects });
+                        }
+                        COPY_KIND_CLEAR_UAV_UINT | COPY_KIND_CLEAR_UAV_FLOAT if raw.len() >= 32 => {
+                            let gpu_handle = u64::from_ne_bytes(raw[0..8].try_into().unwrap());
+                            let n = (u32::from_ne_bytes(raw[8..12].try_into().unwrap()) as usize)
+                                .min(raw.len().saturating_sub(32) / 16);
+                            let w0 = u32::from_ne_bytes(raw[16..20].try_into().unwrap());
+                            let w1 = u32::from_ne_bytes(raw[20..24].try_into().unwrap());
+                            let w2 = u32::from_ne_bytes(raw[24..28].try_into().unwrap());
+                            let w3 = u32::from_ne_bytes(raw[28..32].try_into().unwrap());
+                            let rects = (0..n).map(|i| {
+                                let o = 32 + i * 16;
+                                larp_ir_cmd::RectIr {
+                                    left: i32::from_ne_bytes(raw[o..o + 4].try_into().unwrap()),
+                                    top: i32::from_ne_bytes(raw[o + 4..o + 8].try_into().unwrap()),
+                                    right: i32::from_ne_bytes(raw[o + 8..o + 12].try_into().unwrap()),
+                                    bottom: i32::from_ne_bytes(raw[o + 12..o + 16].try_into().unwrap()),
+                                }
+                            }).collect();
+                            if c.kind == COPY_KIND_CLEAR_UAV_UINT {
+                                out.push(&IrCmd::ClearUavUint { uav_cpu_handle: c.dst_addr, gpu_handle, resource_handle: c.src_addr, values: [w0, w1, w2, w3], rects });
+                            } else {
+                                out.push(&IrCmd::ClearUavFloat { uav_cpu_handle: c.dst_addr, gpu_handle, resource_handle: c.src_addr, values: [w0, w1, w2, w3].map(f32::from_bits), rects });
+                            }
+                        }
+                        COPY_KIND_EXECUTE_INDIRECT if raw.len() >= std::mem::size_of::<ExecuteIndirectPod>() => {
+                            let mut ei = ExecuteIndirectPod::default();
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(raw.as_ptr(), std::ptr::from_mut(&mut ei).cast::<u8>(), std::mem::size_of::<ExecuteIndirectPod>());
+                            }
+                            out.push(&IrCmd::ExecuteIndirect(larp_ir_cmd::ExecuteIndirectIr {
+                                sig_handle: ei.sig_idx,
+                                arg_handle: c.dst_addr,
+                                arg_offset: ei.arg_offset,
+                                count_handle: c.src_addr,
+                                count_offset: ei.count_offset,
+                                max_count: c.len_bytes as u32,
+                            }));
+                        }
+                        COPY_KIND_DISCARD_RESOURCE => {
+                            let region = if raw.len() >= 16 && u32::from_ne_bytes(raw[0..4].try_into().unwrap()) != 0 {
+                                Some((
+                                    u32::from_ne_bytes(raw[4..8].try_into().unwrap()),
+                                    u32::from_ne_bytes(raw[8..12].try_into().unwrap()),
+                                ))
+                            } else {
+                                None
+                            };
+                            out.push(&IrCmd::DiscardResource { resource_handle: c.dst_addr, region });
+                        }
+                        COPY_KIND_RESOLVE if raw.len() >= std::mem::size_of::<ResolvePod>() => {
+                            let mut rp = ResolvePod::default();
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(raw.as_ptr(), std::ptr::from_mut(&mut rp).cast::<u8>(), std::mem::size_of::<ResolvePod>());
+                            }
+                            out.push(&IrCmd::Resolve(larp_ir_cmd::ResolveIr {
+                                dst_handle: c.dst_addr,
+                                src_handle: c.src_addr,
+                                dst_sub: rp.dst_sub,
+                                src_sub: rp.src_sub,
+                                format: rp.format,
+                                has_rect: rp.has_rect,
+                                rect: larp_ir_cmd::RectIr {
+                                    left: rp.rect.left,
+                                    top: rp.rect.top,
+                                    right: rp.rect.right,
+                                    bottom: rp.rect.bottom,
+                                },
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            OpcodeKind::Barrier => {
+                if let Some(b) = op.as_barrier() {
+                    let raw = op.payload_bytes();
+                    match b.sync_scope {
+                        pod_replay::BARRIER_SCOPE_GLOBAL if b.elem_size as usize == std::mem::size_of::<D3D12_GLOBAL_BARRIER>() => {
+                            let n = raw.len() / b.elem_size as usize;
+                            let mut items = Vec::with_capacity(n);
+                            for i in 0..n {
+                                let mut gb = D3D12_GLOBAL_BARRIER::default();
+                                unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr().add(i * b.elem_size as usize), std::ptr::from_mut(&mut gb).cast::<u8>(), b.elem_size as usize); }
+                                items.push(larp_ir_cmd::GlobalBarrierIr {
+                                    sync_before: gb.SyncBefore.0 as u32,
+                                    sync_after: gb.SyncAfter.0 as u32,
+                                    access_before: gb.AccessBefore.0 as u32,
+                                    access_after: gb.AccessAfter.0 as u32,
+                                });
+                            }
+                            out.push(&IrCmd::EnhancedGlobalBarrier(items));
+                        }
+                        pod_replay::BARRIER_SCOPE_BUFFER if b.elem_size as usize == std::mem::size_of::<D3D12_BUFFER_BARRIER>() => {
+                            let n = raw.len() / b.elem_size as usize;
+                            let mut items = Vec::with_capacity(n);
+                            for i in 0..n {
+                                let mut bb = D3D12_BUFFER_BARRIER::default();
+                                unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr().add(i * b.elem_size as usize), std::ptr::from_mut(&mut bb).cast::<u8>(), b.elem_size as usize); }
+                                let handle = bb.pResource.as_ref().map_or(0, |r| r.as_raw() as u64);
+                                items.push(larp_ir_cmd::BufferBarrierIr {
+                                    sync_before: bb.SyncBefore.0 as u32,
+                                    sync_after: bb.SyncAfter.0 as u32,
+                                    access_before: bb.AccessBefore.0 as u32,
+                                    access_after: bb.AccessAfter.0 as u32,
+                                    resource_handle: handle,
+                                    offset: bb.Offset,
+                                    size: bb.Size,
+                                });
+                            }
+                            out.push(&IrCmd::EnhancedBufferBarrier(items));
+                        }
+                        pod_replay::BARRIER_SCOPE_TEXTURE if b.elem_size as usize == std::mem::size_of::<D3D12_TEXTURE_BARRIER>() => {
+                            let n = raw.len() / b.elem_size as usize;
+                            let mut items = Vec::with_capacity(n);
+                            for i in 0..n {
+                                let mut tb = D3D12_TEXTURE_BARRIER::default();
+                                unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr().add(i * b.elem_size as usize), std::ptr::from_mut(&mut tb).cast::<u8>(), b.elem_size as usize); }
+                                let handle = tb.pResource.as_ref().map_or(0, |r| r.as_raw() as u64);
+                                items.push(larp_ir_cmd::TextureBarrierIr {
+                                    sync_before: tb.SyncBefore.0 as u32,
+                                    sync_after: tb.SyncAfter.0 as u32,
+                                    access_before: tb.AccessBefore.0 as u32,
+                                    access_after: tb.AccessAfter.0 as u32,
+                                    layout_before: tb.LayoutBefore.0 as u32,
+                                    layout_after: tb.LayoutAfter.0 as u32,
+                                    resource_handle: handle,
+                                    subresources: [
+                                        tb.Subresources.IndexOrFirstMipLevel,
+                                        tb.Subresources.NumMipLevels,
+                                        tb.Subresources.FirstArraySlice,
+                                        tb.Subresources.NumArraySlices,
+                                        tb.Subresources.FirstPlane,
+                                        tb.Subresources.NumPlanes,
+                                    ],
+                                    flags: tb.Flags.0 as u32,
+                                });
+                            }
+                            out.push(&IrCmd::EnhancedTextureBarrier(items));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            OpcodeKind::Marker => {
+                if let Some(m) = op.as_marker() {
+                    out.push(&IrCmd::Marker {
+                        tag_id: m.tag_id,
+                        color_argb: m.color_argb,
+                        name: op.payload_str().unwrap_or("").to_owned(),
+                    });
+                }
+            }
+            OpcodeKind::SyncBoundary => {
+                if let Some(s) = op.as_sync_boundary()
+                    && let Some(kind) = larp_ir_cmd::SyncKind::from_u8(s.kind as u8)
+                {
+                    out.push(&IrCmd::SyncBoundary { fence_value: s.fence_value, queue_id: s.queue_id, kind });
+                }
+            }
+            OpcodeKind::RtBuild => {
+                if let Some(rb) = op.as_rt_build() {
+                    out.push(&IrCmd::RtBuild(larp_ir_cmd::RtBuildIr {
+                        dest_gpu_va: rb.dest_gpu_va,
+                        scratch_gpu_va: rb.scratch_gpu_va,
+                        input_gpu_va: rb.input_gpu_va,
+                        prim_or_inst_count: rb.prim_or_inst_count,
+                        build_kind: rb.build_kind,
+                    }));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Opt-in one-shot `.bcpod` single-frame capture triggered by `LARP_DUMP_BCPOD=<path>`.
+pub(crate) fn maybe_dump_bcpod(streams: &[PodStream], frame_index: u64) {
+    if BCPOD_DUMP_DONE.load(Ordering::Relaxed) != 0 || streams.is_empty() {
+        return;
+    }
+    let Ok(raw_path) = std::env::var("LARP_DUMP_BCPOD") else {
+        BCPOD_DUMP_DONE.store(2, Ordering::Relaxed);
+        return;
+    };
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        BCPOD_DUMP_DONE.store(2, Ordering::Relaxed);
+        return;
+    }
+    if BCPOD_DUMP_DONE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let trace = BcpodTrace {
+        frame_index,
+        flags: 0,
+        streams: streams.iter().map(pod_stream_to_ir_stream).collect(),
+    };
+    let path = std::path::Path::new(trimmed);
+    match trace.write_file_atomic(path) {
+        Ok(bytes) => {
+            tracing::info!(
+                target: "larp_gpu::frame_compiler",
+                path = %path.display(),
+                frame = frame_index,
+                streams = trace.streams.len(),
+                ops = trace.total_ops(),
+                bytes,
+                "bcpod: wrote single-frame POD capture"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: "larp_gpu::frame_compiler",
+                path = %path.display(),
+                error = %e,
+                "bcpod: failed to write single-frame POD capture"
+            );
+        }
+    }
+}
+
+/// Read-only pass/batch hook surface consumed by Lane 3's Pass-Level RenderGraph
+/// (`barriers/graph.rs`) on merge.
+#[allow(dead_code)]
+pub(crate) fn summarize_compiled_batches(
+    compiled: &CompiledFrame,
+    streams: &[PodStream],
+) -> Vec<PodPassSummary> {
+    let mut summaries = Vec::with_capacity(compiled.batches().len());
+    for batch in compiled.batches() {
+        let mut s = PodPassSummary {
+            batch_index: batch.batch_index,
+            queue_id: batch.queue_id,
+            op_count: batch.op_count,
+            draw_count: batch.draw_count,
+            dispatch_count: batch.dispatch_count,
+            copy_count: batch.copy_count,
+            barrier_count: batch.barrier_count,
+            rt_build_count: batch.rt_build_count,
+            wait_fence: batch.wait_fence,
+            signal_fence: batch.signal_fence,
+            ends_with_present: batch.ends_with_present,
+            weight: batch.weight,
+            ..Default::default()
+        };
+        let mut saw_non_compute = false;
+        for &span in compiled.batch_spans(batch) {
+            let Some(stream) = streams.get(span.stream_idx as usize) else {
+                continue;
+            };
+            let ir = pod_stream_to_ir_stream(stream);
+            if let Ok(part) = larp_ir_cmd::summarize_ir_stream(batch.batch_index, &ir) {
+                s.mesh_dispatch_count += part.mesh_dispatch_count;
+                s.has_global_barrier |= part.has_global_barrier;
+                s.has_discard |= part.has_discard;
+                if !part.is_compute_only && (part.draw_count > 0 || part.mesh_dispatch_count > 0 || part.copy_count > 0) {
+                    saw_non_compute = true;
+                }
+                s.texture_accesses.extend(part.texture_accesses);
+                s.buffer_accesses.extend(part.buffer_accesses);
+            }
+        }
+        s.is_compute_only = s.dispatch_count > 0
+            && s.draw_count == 0
+            && s.mesh_dispatch_count == 0
+            && s.copy_count == 0
+            && !s.has_global_barrier
+            && !s.has_discard
+            && !saw_non_compute;
+        s.kind = if s.ends_with_present {
+            PodPassKind::PresentPass
+        } else if s.draw_count > 0 || s.mesh_dispatch_count > 0 {
+            PodPassKind::RenderPass
+        } else if s.dispatch_count > 0 {
+            PodPassKind::ComputePass
+        } else if s.copy_count > 0 {
+            PodPassKind::CopyPass
+        } else {
+            PodPassKind::BarrierPass
+        };
+        summaries.push(s);
+    }
+    summaries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3198,18 +3979,94 @@ mod tests {
     }
 
     #[test]
-    fn env_flag_defaults_off_and_parses_strictly() {
-        assert!(!parse_enabled_flag(None));
-        assert!(!parse_enabled_flag(Some("0")));
-        assert!(!parse_enabled_flag(Some("false")));
-        assert!(!parse_enabled_flag(Some("off")));
+    fn env_flag_defaults_on_and_respects_kill_switch() {
+        assert!(parse_enabled_flag(None));
         assert!(parse_enabled_flag(Some("1")));
         assert!(parse_enabled_flag(Some(" TRUE ")));
         assert!(parse_enabled_flag(Some("on")));
+        assert!(!parse_enabled_flag(Some("0")));
+        assert!(!parse_enabled_flag(Some("false")));
+        assert!(!parse_enabled_flag(Some("off")));
+        assert!(!parse_enabled_flag(Some("NO")));
         assert_eq!(
             enabled(),
             parse_enabled_flag(std::env::var("LARP_POD_FRAME_COMPILER").ok().as_deref())
         );
+    }
+
+    #[test]
+    fn bcpod_conversion_and_batch_summary_cover_clear_uav_and_resolve() {
+        let mut s = PodStream::new(4096, 2, 0, 7);
+        {
+            let mut w = PodStreamWriter::new(&mut s);
+            let mut payload = vec![0u32; 8];
+            payload[0] = 0x1234_5678;
+            payload[4] = 0xDEAD_BEEF;
+            w.write_copy(
+                CopyOp {
+                    src_addr: 1,
+                    dst_addr: 2,
+                    len_bytes: 1,
+                    kind: COPY_KIND_CLEAR_UAV_UINT,
+                    flags: 0,
+                },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(&payload),
+            );
+            let mut fpayload = vec![0u32; 8];
+            fpayload[0] = 0xABCD_0000;
+            fpayload[4] = 1.5f32.to_bits();
+            w.write_copy(
+                CopyOp {
+                    src_addr: 3,
+                    dst_addr: 4,
+                    len_bytes: 1,
+                    kind: COPY_KIND_CLEAR_UAV_FLOAT,
+                    flags: 0,
+                },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(&fpayload),
+            );
+            let rp = ResolvePod {
+                dst_sub: 0,
+                src_sub: 1,
+                format: 28,
+                has_rect: 1,
+                rect: ClearRectPod { left: 0, top: 0, right: 64, bottom: 64 },
+            };
+            w.write_copy(
+                CopyOp {
+                    src_addr: 5,
+                    dst_addr: 6,
+                    len_bytes: 1,
+                    kind: COPY_KIND_RESOLVE,
+                    flags: 0,
+                },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(std::slice::from_ref(&rp)),
+            );
+            w.write_dispatch(
+                DispatchOp { pso_id: 0, groups_x: 2, groups_y: 1, groups_z: 1, pass_id: 0, flags: DISPATCH_FLAG_MESH },
+                0,
+                &[],
+            );
+        }
+        let ir = pod_stream_to_ir_stream(&s);
+        let decoded = ir.decode_all().unwrap();
+        assert_eq!(decoded.len(), 4);
+        assert!(matches!(decoded[0], IrCmd::ClearUavUint { uav_cpu_handle: 2, resource_handle: 1, .. }));
+        assert!(matches!(decoded[1], IrCmd::ClearUavFloat { uav_cpu_handle: 4, resource_handle: 3, .. }));
+        assert!(matches!(decoded[2], IrCmd::Resolve(_)));
+        assert!(matches!(decoded[3], IrCmd::DispatchMesh(_)));
+
+        let mut compiled = CompiledFrame::default();
+        FrameCompiler::with_config(pod_replay::coalesce_run_config(1))
+            .compile_into(std::slice::from_ref(&s), &mut compiled);
+        let summaries = summarize_compiled_batches(&compiled, std::slice::from_ref(&s));
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].kind, PodPassKind::RenderPass);
+        assert_eq!(summaries[0].mesh_dispatch_count, 1);
+        assert_eq!(summaries[0].copy_count, 3);
     }
 
     #[test]

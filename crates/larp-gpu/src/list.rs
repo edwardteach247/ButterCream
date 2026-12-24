@@ -5039,7 +5039,16 @@ fn stage_cross_format_texture_copy(
             });
 
             list.mark_gpu_work();
-            if !crate::barriers::loom_flush_with_textures(list, &copy_bracket.0) {
+            let pod_on = crate::host::frame_compiler::enabled();
+            let pod_q = if list.alloc_kind() == crate::allocators::COMPUTE {
+                crate::queues::COMPUTE as u32
+            } else {
+                crate::queues::GRAPHICS as u32
+            };
+            let loom_clear = !crate::barriers::graph::loom_has_pending_or_owed_or_rt(&list.loom);
+            let flushed_by_loom = crate::barriers::loom_flush_with_textures(list, &copy_bracket.0);
+            let pod_copy_ok = pod_on && loom_clear && !flushed_by_loom;
+            if !flushed_by_loom {
                 crate::barriers::loom_work(list);
                 crate::barriers::record_textures7(&list.list7, &copy_bracket.0);
             }
@@ -5079,10 +5088,102 @@ fn stage_cross_format_texture_copy(
                     },
                 };
                 let src_box_ptr = plan.src_box.as_ref().map(|b| b as *const D3D12_BOX);
-                crate::host::frame_compiler::mark_pod_fallback_reason(
-                    list.id(),
-                    crate::host::frame_compiler::PodFallbackReason::CopyClear,
-                );
+                if pod_copy_ok {
+                    let pre_ok = copy_bracket.0.is_empty()
+                        || pod_record_barriers_from_tex_slice(list.id(), pod_q, &copy_bracket.0);
+                    if pre_ok {
+                        crate::host::frame_compiler::pod_record_enhanced_barriers(
+                            list.id(),
+                            pod_q,
+                            &[],
+                            &[(
+                                through.clone(),
+                                crate::barriers::SYNC_ALL,
+                                crate::barriers::SYNC_COPY,
+                                crate::barriers::ACCESS_COMMON,
+                                crate::barriers::ACCESS_COPY_DEST,
+                                0,
+                                u64::MAX,
+                            )],
+                        );
+                        let mut stage_dst_fp = [0u8; 32];
+                        let mut src_sub_fp = [0u8; 32];
+                        std::ptr::copy_nonoverlapping(
+                            std::ptr::from_ref(&plan.src_footprint).cast::<u8>(),
+                            stage_dst_fp.as_mut_ptr(),
+                            32,
+                        );
+                        src_sub_fp[0..8].copy_from_slice(&u64::from(src.subresource).to_ne_bytes());
+                        crate::host::frame_compiler::pod_record_copy_texture_region(
+                            list.id(),
+                            pod_q,
+                            &through,
+                            src.host,
+                            crate::host::frame_compiler::CopyTextureRegionPod {
+                                dst_x: 0,
+                                dst_y: 0,
+                                dst_z: 0,
+                                dst_kind: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT.0 as u32,
+                                src_kind: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX.0 as u32,
+                                has_box: u32::from(plan.src_box.is_some()),
+                                dst_footprint_bytes: stage_dst_fp,
+                                src_footprint_bytes: src_sub_fp,
+                                source_box: plan.src_box.map_or([0; 6], |b| {
+                                    [b.left, b.top, b.front, b.right, b.bottom, b.back]
+                                }),
+                            },
+                        );
+                        crate::host::frame_compiler::pod_record_enhanced_barriers(
+                            list.id(),
+                            pod_q,
+                            &[],
+                            &[(
+                                through.clone(),
+                                crate::barriers::SYNC_COPY,
+                                crate::barriers::SYNC_COPY,
+                                crate::barriers::ACCESS_COPY_DEST,
+                                crate::barriers::ACCESS_COPY_SOURCE,
+                                0,
+                                u64::MAX,
+                            )],
+                        );
+                        let mut dst_sub_fp = [0u8; 32];
+                        let mut stage_src_fp = [0u8; 32];
+                        dst_sub_fp[0..8].copy_from_slice(&u64::from(dst.subresource).to_ne_bytes());
+                        std::ptr::copy_nonoverlapping(
+                            std::ptr::from_ref(&plan.dst_footprint).cast::<u8>(),
+                            stage_src_fp.as_mut_ptr(),
+                            32,
+                        );
+                        crate::host::frame_compiler::pod_record_copy_texture_region(
+                            list.id(),
+                            pod_q,
+                            dst.host,
+                            &through,
+                            crate::host::frame_compiler::CopyTextureRegionPod {
+                                dst_x: dst_origin[0],
+                                dst_y: dst_origin[1],
+                                dst_z: dst_origin[2],
+                                dst_kind: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX.0 as u32,
+                                src_kind: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT.0 as u32,
+                                has_box: 0,
+                                dst_footprint_bytes: dst_sub_fp,
+                                src_footprint_bytes: stage_src_fp,
+                                source_box: [0; 6],
+                            },
+                        );
+                    } else {
+                        crate::host::frame_compiler::mark_pod_fallback_reason(
+                            list.id(),
+                            crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                        );
+                    }
+                } else if pod_on {
+                    crate::host::frame_compiler::mark_pod_fallback_reason(
+                        list.id(),
+                        crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                    );
+                }
                 crate::barriers::transition_buffer_enhanced7(
                     &list.list7,
                     &through,
@@ -5113,7 +5214,20 @@ fn stage_cross_format_texture_copy(
             if !copy_bracket.1.is_empty() {
                 list.keep(src.host);
                 if !crate::barriers::loom_push_textures(list, &copy_bracket.1) {
+                    if pod_copy_ok
+                        && !pod_record_barriers_from_tex_slice(list.id(), pod_q, &copy_bracket.1)
+                    {
+                        crate::host::frame_compiler::mark_pod_fallback_reason(
+                            list.id(),
+                            crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                        );
+                    }
                     crate::barriers::record_textures7(&list.list7, &copy_bracket.1);
+                } else if pod_on {
+                    crate::host::frame_compiler::mark_pod_fallback_reason(
+                        list.id(),
+                        crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                    );
                 }
             }
             list.keep(&through);
@@ -5174,12 +5288,9 @@ pub(crate) fn copy_texture_region_on(
     const FOOTPRINT: u32 = 1;
     let source_box_ptr = source_box.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     let Some(to) = crate::resource::host_resource(dst.resource) else {
-        if pod_on {
-            crate::host::frame_compiler::mark_pod_fallback_reason(
-                list.id(),
-                crate::host::frame_compiler::PodFallbackReason::CopyClear,
-            );
-        }
+        // Texture-to-buffer readback records its exact POD copy inside `copy_into_block`
+        // (or fails closed when `read_back` hits a wait barrier / loom defer).
+        let _ = pod_on;
         // Texture-to-buffer readback writes a private staging readback buffer (copied to
         // title memory on `larp-relay` after the list runs), never an indirect-arg buffer.
         // Texture to buffer: a read back. The list copies the texels
@@ -5311,12 +5422,6 @@ pub(crate) fn copy_texture_region_on(
                         source_box,
                         block,
                     ) {
-                        if pod_on {
-                            crate::host::frame_compiler::mark_pod_fallback_reason(
-                                list.id(),
-                                crate::host::frame_compiler::PodFallbackReason::CopyClear,
-                            );
-                        }
                         return;
                     }
                 }
@@ -5777,10 +5882,53 @@ pub(crate) fn copy_into_block(
     }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
-    crate::host::frame_compiler::mark_pod_fallback_reason(
-        list.id(),
-        crate::host::frame_compiler::PodFallbackReason::CopyClear,
-    );
+    let pod_on = crate::host::frame_compiler::enabled();
+    let pod_q = if list.alloc_kind() == crate::allocators::COMPUTE {
+        crate::queues::COMPUTE as u32
+    } else {
+        crate::queues::GRAPHICS as u32
+    };
+    let pod_rb_ok = pod_on
+        && !crate::barriers::graph::loom_has_pending_or_owed_or_rt(&list.loom)
+        && match &bracket {
+            Some([there, _]) => pod_record_barriers_from_tex_slice(list.id(), pod_q, std::slice::from_ref(there)),
+            None if title => false,
+            None => true,
+        };
+    if pod_rb_ok {
+        let mut dst_fp = [0u8; 32];
+        let mut src_fp = [0u8; 32];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                std::ptr::from_ref(&footprint).cast::<u8>(),
+                dst_fp.as_mut_ptr(),
+                32,
+            );
+        }
+        src_fp[0..8].copy_from_slice(&u64::from(subresource).to_ne_bytes());
+        crate::host::frame_compiler::pod_record_copy_texture_region(
+            list.id(),
+            pod_q,
+            buffer,
+            texture,
+            crate::host::frame_compiler::CopyTextureRegionPod {
+                dst_x: 0,
+                dst_y: 0,
+                dst_z: 0,
+                dst_kind: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT.0 as u32,
+                src_kind: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX.0 as u32,
+                has_box: 0,
+                dst_footprint_bytes: dst_fp,
+                src_footprint_bytes: src_fp,
+                source_box: [0; 6],
+            },
+        );
+    } else if pod_on {
+        crate::host::frame_compiler::mark_pod_fallback_reason(
+            list.id(),
+            crate::host::frame_compiler::PodFallbackReason::CopyClear,
+        );
+    }
     unsafe {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(buffer),
@@ -5799,7 +5947,18 @@ pub(crate) fn copy_into_block(
             list.keep(texture);
             let slice = std::slice::from_ref(back);
             if !crate::barriers::loom_push_textures(list, slice) {
+                if pod_rb_ok && !pod_record_barriers_from_tex_slice(list.id(), pod_q, slice) {
+                    crate::host::frame_compiler::mark_pod_fallback_reason(
+                        list.id(),
+                        crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                    );
+                }
                 crate::barriers::record_textures7(&list.list7, slice);
+            } else if pod_on {
+                crate::host::frame_compiler::mark_pod_fallback_reason(
+                    list.id(),
+                    crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                );
             }
         }
         None if title => crate::barriers::wait(list, crate::barriers::Wait::TextureCopyAfter),
@@ -5915,10 +6074,9 @@ pub(crate) fn resolve_on(
     src_sub: u32,
     format: u32,
 ) {
-    crate::host::frame_compiler::mark_pod_fallback_reason(
-        list.id(),
-        crate::host::frame_compiler::PodFallbackReason::CopyClear,
-    );
+    let pod_on = crate::host::frame_compiler::enabled();
+    let pod_resolve_ok = pod_on
+        && !crate::barriers::graph::loom_has_pending_or_owed_or_rt(&list.loom);
     crate::barriers::loom_work(list);
     if let (Some(to), Some(from)) = (
         crate::resource::host_copy(dst),
@@ -5960,6 +6118,43 @@ pub(crate) fn resolve_on(
         } else {
             DXGI_FORMAT(format as i32)
         };
+        if pod_resolve_ok {
+            let pod_q = if list.alloc_kind() == crate::allocators::COMPUTE {
+                crate::queues::COMPUTE as u32
+            } else {
+                crate::queues::GRAPHICS as u32
+            };
+            let (has_rect, rect) = match &dispatch {
+                ResolveDispatch::Full => (0, crate::host::frame_compiler::ClearRectPod::default()),
+                ResolveDispatch::Region(r) => (
+                    1,
+                    crate::host::frame_compiler::ClearRectPod {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                    },
+                ),
+            };
+            crate::host::frame_compiler::pod_record_resolve(
+                list.id(),
+                pod_q,
+                to,
+                from,
+                crate::host::frame_compiler::ResolvePod {
+                    dst_sub,
+                    src_sub,
+                    format: format.0 as u32,
+                    has_rect,
+                    rect,
+                },
+            );
+        } else if pod_on {
+            crate::host::frame_compiler::mark_pod_fallback_reason(
+                list.id(),
+                crate::host::frame_compiler::PodFallbackReason::CopyClear,
+            );
+        }
         // SAFETY: the open list holds both textures. `resolve_dispatch` checked
         // the subresources and bounded any region by both selected mips.
         unsafe {
