@@ -3894,7 +3894,9 @@ const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     0x27ed_a70a_9b51_b1b7, // DDGI probe octahedral filter
     0x2809_db6c_31de_483d, // wave-coalesced atomic compute
     0x488b_12f5_81b3_7bfc, // disocclusion depth dilation
+    0x4e0a_71f8_c27a_9b74, // CS_WavePerSplineConstraint_32 (groupshared H2 hair fix, pinned variant)
     0x5772_4872_8544_d74b, // volumetric fog upsample A (volumetric_fog_upsample.hlsli, W9B-4)
+    0x5da8_3868_971a_cee9, // CS_WavePerSplineConstraint_32 (groupshared H2 hair fix)
     0x6697_dff1_5287_e544, // volumetric froxel march A (volumetric_froxel_march.hlsli, W9B-5; W10B-1: skipped by default; LARP_SKIP_FROXEL_16=0 to A/B)
     0x7188_3e40_620a_567a, // RT reflections temporal reprojection (W9B-4)
     // 0x8dd8_d739_047f_e557 retired: corrupted RT shader bins (water glints & dim reflections); native Rule::ConsoleBranches is clean
