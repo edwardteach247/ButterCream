@@ -183,10 +183,10 @@ pub(super) fn rg_cross_list_on() -> bool {
     on
 }
 
-/// Whether `LARP_RG_ASYNC_OVERLAP` is enabled (strictly default OFF; `1`/`on`/`true`/`yes`
-/// enables dependency-driven async-compute overlap window classification & pass clustering
-/// in `RenderGraphDag`, solving the legacy per-dispatch fence ping-pong with single-fence
-/// contiguous windows).
+/// Whether `LARP_RG_ASYNC_OVERLAP` is enabled (default ON with `=0`/`off`/`false`/`no`
+/// burn-in kill-switch; enables dependency-driven async-compute overlap window
+/// classification & pass clustering in `RenderGraphDag`, solving legacy per-dispatch
+/// fence ping-pong with single-fence contiguous windows).
 #[inline(always)]
 pub(crate) fn rg_async_overlap_on() -> bool {
     static STATE: AtomicU8 = AtomicU8::new(0);
@@ -199,12 +199,10 @@ pub(crate) fn rg_async_overlap_on() -> bool {
     fn init() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let on = std::env::var("LARP_RG_ASYNC_OVERLAP").is_ok_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-            });
+            let on = parse_env_default_on(std::env::var("LARP_RG_ASYNC_OVERLAP").ok().as_deref());
             tracing::info!(
                 on,
-                "barriers: RenderGraph async-compute overlap classifier (LARP_RG_ASYNC_OVERLAP, V6-E2)"
+                "barriers: RenderGraph async-compute overlap classifier (LARP_RG_ASYNC_OVERLAP, FN2-GFX.2)"
             );
             on
         })
@@ -247,7 +245,11 @@ pub(super) const C_RG_ASYNC_FB_RT_OR_JOB: usize = 27;
 pub(super) const C_RG_ASYNC_FB_EMPTY_DAG: usize = 28;
 pub(super) const C_RG_ASYNC_FB_NO_COMPUTE_PASSES: usize = 29;
 pub(super) const C_RG_OVERWRITE_DRAWS: usize = 30;
-const COUNTERS: usize = 31;
+pub(super) const C_RG_PASS_GRAPH_PASSES: usize = 31;
+pub(super) const C_RG_OVERWRITE_CANDIDATES: usize = 32;
+pub(super) const C_RG_OVERWRITE_HITS: usize = 33;
+pub(super) const C_RG_ALIAS_CLEARS_ELIDED: usize = 34;
+const COUNTERS: usize = 35;
 
 static C: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -341,6 +343,23 @@ pub(super) fn report(frames: f64) {
             "barriers: LARP_RG_ASYNC_OVERLAP per frame over the last 30 s"
         );
     }
+    tracing::info!(
+        passes = format_args!("{:.1}", vals[C_RG_PASS_GRAPH_PASSES]),
+        sync_splits = format_args!("{:.1}", vals[C_RG_SPLITS_HOISTED]),
+        subchsw_saved = format_args!("{:.1}", vals[C_RG_SUBCHSW_SAVED]),
+        async_windows = format_args!("{:.1}", vals[C_RG_ASYNC_WINDOWS]),
+        async_routed = format_args!("{:.1}", vals[C_RG_ASYNC_ROUTED]),
+        overwrite_elided = format_args!("{:.1}", vals[C_RG_ALIAS_CLEARS_ELIDED]),
+        overwrite_hits = format_args!("{:.1}", vals[C_RG_OVERWRITE_HITS]),
+        overwrite_candidates = format_args!("{:.1}", vals[C_RG_OVERWRITE_CANDIDATES]),
+        "rendergraph: passes={:.1} sync_splits={:.1} subchsw_saved={:.1} async_windows={:.1} async_routed={:.1} overwrite_elided={:.1}",
+        vals[C_RG_PASS_GRAPH_PASSES],
+        vals[C_RG_SPLITS_HOISTED],
+        vals[C_RG_SUBCHSW_SAVED],
+        vals[C_RG_ASYNC_WINDOWS],
+        vals[C_RG_ASYNC_ROUTED],
+        vals[C_RG_ALIAS_CLEARS_ELIDED],
+    );
     tracing::info!(
         globals_merged = format_args!("{:.1}", vals[C_GLOBALS_MERGED]),
         buffers_merged = format_args!("{:.1}", vals[C_BUFFERS_MERGED]),
@@ -2307,7 +2326,7 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
             && unsafe { list7.GetType() }
                 == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
         let frame = crate::frame::current();
-        let (hoisted, blocked, cross_narrowed) = {
+        let (hoisted, blocked, cross_narrowed, planned_passes) = {
             let cross_on = rg_cross_list_on();
             let epoch = CROSS_LIST_EPOCH.load(Acquire);
             let mut guard = CROSS_LIST_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2336,11 +2355,23 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
             } else {
                 (0, 0)
             };
-            (h, b, narrow_sum)
+            // FN2-GFX.2: actively evaluate pass clustering & async-compute window plan on
+            // the live multi-batch DAG instead of discarding planner output.
+            let mut pp = 0u64;
+            if rg_async_overlap_on() && rs.merged_len >= 2 && !rs.dag.passes.is_empty() {
+                if let Some(plan) = evaluate_async_compute_window(&rs.dag, 2) {
+                    pp = plan.verdicts.len() as u64;
+                    if !plan.windows.is_empty() {
+                        count(C_RG_ASYNC_PLANNED_WINDOWS, plan.windows.len() as u64);
+                    }
+                }
+            }
+            (h, b, narrow_sum, pp)
         };
         for m in &rs.merged[..rs.merged_len] {
             super::record(list7, &m.globals, &m.buffers, &m.textures);
         }
+        count(C_RG_PASS_GRAPH_PASSES, planned_passes);
         count(C_RG_SPLITS_HOISTED, hoisted);
         count(C_SPLITS_KEPT, hoisted);
         count(C_RG_SPLITS_BLOCKED, blocked);
@@ -3300,6 +3331,7 @@ pub(crate) fn record_full_overwrite_clear_on(
     full_channels_or_planes: bool,
     no_partial_load: bool,
 ) -> usize {
+    count(C_RG_OVERWRITE_CANDIDATES, 1);
     if !list.has_pending_discards() {
         return 0;
     }
@@ -3317,7 +3349,12 @@ pub(crate) fn record_full_overwrite_clear_on(
         return 0;
     };
     let clear_span = super::discard_zero::pooled_span_from_raw(resource as *mut core::ffi::c_void);
-    list.with_pending_discards(|pending| apply_proof_in(pending, proof, clear_span))
+    let applied = list.with_pending_discards(|pending| apply_proof_in(pending, proof, clear_span));
+    if applied > 0 {
+        count(C_RG_OVERWRITE_HITS, applied as u64);
+        count(C_RG_ALIAS_CLEARS_ELIDED, applied as u64);
+    }
+    applied
 }
 
 /// Parameters describing a fullscreen opaque draw candidate for
@@ -3367,6 +3404,8 @@ pub(crate) fn apply_full_overwrite_draw_in(
     let applied = apply_proof_in(pending, proof, clear_span);
     if applied > 0 {
         count(C_RG_OVERWRITE_DRAWS, applied as u64);
+        count(C_RG_OVERWRITE_HITS, applied as u64);
+        count(C_RG_ALIAS_CLEARS_ELIDED, applied as u64);
     }
     applied
 }
@@ -3390,6 +3429,7 @@ pub(crate) fn record_full_overwrite_draw_on(
     is_fullscreen: bool,
     no_partial_load: bool,
 ) -> usize {
+    count(C_RG_OVERWRITE_CANDIDATES, 1);
     if !list.has_pending_discards() {
         return 0;
     }
@@ -3855,14 +3895,94 @@ pub(crate) fn build_dag_from_pod_streams(
     dag
 }
 
+/// Combined RenderGraph pass-level schedule returned by [`plan_pass_graph`] for
+/// consumption by `host::frame_compiler` and `host::pod_replay` (`FN2-GFX.2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PassGraphPlan {
+    pub(crate) pass_count: usize,
+    pub(crate) async_plan: AsyncOverlapPlan,
+    pub(crate) cluster_plan: PassClusterPlan,
+    pub(crate) sync_splits_hoisted: usize,
+    pub(crate) async_windows: usize,
+    pub(crate) async_routed: usize,
+    pub(crate) subchsw_saved: usize,
+    pub(crate) overwrite_elided: usize,
+}
+
+/// Evaluates a full-frame POD pass list (`PodStreamPassSpec` slice) through
+/// `RenderGraphDag`, computing async `COMPUTE` windows, dependency-safe pass
+/// clustering (`subchsw_saved`), and eligible `SYNC_SPLIT` hoists while updating
+/// Stage 0 `rendergraph:` telemetry.
+///
+/// Honors both `LARP_BARRIER_GRAPH=0` and `LARP_RG_ASYNC_OVERLAP=0` kill-switches.
+pub(crate) fn plan_pass_graph(
+    specs: &[PodStreamPassSpec],
+    span_of: &dyn Fn(*mut core::ffi::c_void) -> Span,
+    min_independent_passes: usize,
+) -> PassGraphPlan {
+    let empty_async = AsyncOverlapPlan {
+        verdicts: Vec::new(),
+        windows: Vec::new(),
+        async_pass_count: 0,
+        subchsw_saved: 0,
+    };
+    let empty_cluster = PassClusterPlan {
+        clusters: Vec::new(),
+        subchsw_before: 0,
+        subchsw_after: 0,
+        subchsw_saved: 0,
+    };
+    if !on() || specs.is_empty() {
+        return PassGraphPlan {
+            pass_count: specs.len(),
+            async_plan: empty_async,
+            cluster_plan: empty_cluster,
+            sync_splits_hoisted: 0,
+            async_windows: 0,
+            async_routed: 0,
+            subchsw_saved: 0,
+            overwrite_elided: 0,
+        };
+    }
+    let dag = build_dag_from_pod_streams(specs, span_of);
+    let cluster_plan = cluster_passes(&dag);
+    let async_plan = evaluate_async_compute_window(&dag, min_independent_passes)
+        .unwrap_or(empty_async);
+    let sync_splits_hoisted = if render_graph_split_on() {
+        dag.plan_split_hoists_min_gap(2).iter().filter(|p| p.hoisted).count()
+    } else {
+        0
+    };
+    let async_windows = async_plan.windows.len();
+    let async_routed = async_plan.async_pass_count;
+    let subchsw_saved = cluster_plan.subchsw_saved;
+    let overwrite_elided = dag.overwrites.len();
+    count(C_RG_PASS_GRAPH_PASSES, dag.passes.len() as u64);
+    if async_windows > 0 {
+        count(C_RG_ASYNC_PLANNED_WINDOWS, async_windows as u64);
+    }
+    if sync_splits_hoisted > 0 {
+        count(C_RG_SPLITS_HOISTED, sync_splits_hoisted as u64);
+    }
+    PassGraphPlan {
+        pass_count: dag.passes.len(),
+        async_plan,
+        cluster_plan,
+        sync_splits_hoisted,
+        async_windows,
+        async_routed,
+        subchsw_saved,
+        overwrite_elided,
+    }
+}
+
 /// Evaluates POD stream segments for legal async-compute window extraction (`V7-E2`).
 pub(crate) fn plan_pod_async_compute_split(
     specs: &[PodStreamPassSpec],
     span_of: &dyn Fn(*mut core::ffi::c_void) -> Span,
     min_independent_passes: usize,
 ) -> AsyncOverlapPlan {
-    let dag = build_dag_from_pod_streams(specs, span_of);
-    classify_async_compute_batches(&dag, min_independent_passes)
+    plan_pass_graph(specs, span_of, min_independent_passes).async_plan
 }
 
 /// Builds a submission-level [`RenderGraphDag`] from lock-free per-run snapshots
@@ -4421,7 +4541,7 @@ pub(crate) fn evaluate_async_compute_window(
     dag: &RenderGraphDag,
     min_independent_passes: usize,
 ) -> Option<AsyncOverlapPlan> {
-    if !rg_async_overlap_on() || dag.passes.is_empty() {
+    if !on() || !rg_async_overlap_on() || dag.passes.is_empty() {
         return None;
     }
     let mut plan = classify_async_compute_batches(dag, min_independent_passes);
@@ -6400,8 +6520,10 @@ mod tests {
         use super::super::discard_zero::{committed_span, pooled_exact_span};
 
         if std::env::var_os("LARP_RG_ASYNC_OVERLAP").is_none() {
-            assert!(!rg_async_overlap_on());
+            assert!(rg_async_overlap_on());
         }
+        assert!(!parse_env_default_on(Some("0")));
+        assert!(parse_env_default_on(None));
 
         let dep_gfx = ResourceDep::texture(0x100, WHOLE, committed_span(0x100, 1, 1, WHOLE));
         let dep_shared_ro = ResourceDep::texture(0x200, WHOLE, committed_span(0x200, 1, 1, WHOLE));
@@ -6926,5 +7048,14 @@ mod tests {
         let mut global = specs.to_vec();
         global[1].has_global_barrier = true;
         assert!(plan_pod_async_compute_split(&global, &span_of, 2).windows.is_empty());
+
+        // `plan_pass_graph` returns full PassGraphPlan with pass_count, async_windows,
+        // async_routed, cluster_plan, and sync_splits_hoisted populated.
+        let before_passes = C[C_RG_PASS_GRAPH_PASSES].load(Relaxed);
+        let pg = plan_pass_graph(&specs, &span_of, 2);
+        assert_eq!(pg.pass_count, 3);
+        assert_eq!(pg.async_windows, 1);
+        assert_eq!(pg.async_routed, 2);
+        assert!(C[C_RG_PASS_GRAPH_PASSES].load(Relaxed) >= before_passes + 3);
     }
 }

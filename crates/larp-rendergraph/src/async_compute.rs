@@ -1,0 +1,184 @@
+//! Async `COMPUTE` window planner with fence-overhead cost-model gate.
+//!
+//! Identifies contiguous compute subgraphs that have zero RAW/WAR/WAW or layout
+//! conflicts against concurrent graphics work, emits explicit `SignalFence` /
+//! `WaitFence` edges for `D3D12_COMMAND_LIST_TYPE_COMPUTE`, and leaves tiny
+//! `<min_dispatches` or fence-dominated windows on `DIRECT` to avoid `ngfx` bubbles.
+
+use crate::cluster::passes_have_dependency;
+use crate::types::{AsyncComputeWindow, FenceOp, PassKind, PassNode, ScheduledPass};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AsyncCostModel {
+    /// Minimum total compute dispatches in a window before offloading off `DIRECT`.
+    pub min_dispatches: u32,
+    /// Minimum estimated GPU duration (microseconds) to amortize fork/join fence cost.
+    pub min_window_gpu_us: u32,
+    /// Estimated round-trip cross-queue fork+join fence overhead (microseconds).
+    pub fence_overhead_us: u32,
+}
+
+impl Default for AsyncCostModel {
+    fn default() -> Self {
+        Self {
+            min_dispatches: 3,
+            min_window_gpu_us: 120,
+            fence_overhead_us: 45,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AsyncPlanStats {
+    pub windows: Vec<AsyncComputeWindow>,
+    pub async_compute_passes: usize,
+    pub blocked_cost_model: usize,
+}
+
+/// Identifies legal async-compute windows in `scheduled`, updates queue/fence edges
+/// in place, and returns all planned windows and cost-model rejections.
+pub fn plan_async_compute_windows(
+    passes: &[PassNode],
+    order: &[usize],
+    scheduled: &mut [ScheduledPass],
+    cost: AsyncCostModel,
+) -> AsyncPlanStats {
+    let n = scheduled.len();
+    let mut stats = AsyncPlanStats::default();
+    if n < 2 {
+        return stats;
+    }
+
+    let mut next_fence_id = 1u32;
+    let mut i = 0usize;
+    while i < n {
+        let p_i = &passes[order[i]];
+        if p_i.kind != PassKind::Compute || !p_i.allow_async || p_i.has_global_barrier {
+            i += 1;
+            continue;
+        }
+        // Gather maximal contiguous run of async-eligible compute passes.
+        let start = i;
+        while i < n {
+            let p = &passes[order[i]];
+            if p.kind == PassKind::Compute && p.allow_async && !p.has_global_barrier {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let end = i - 1;
+
+        // Check for an adjacent independent graphics region after (or before) this
+        // compute run to overlap against.
+        let overlap_range = find_independent_graphics_overlap(passes, order, start, end);
+        let Some((ov_start, ov_end)) = overlap_range else {
+            continue;
+        };
+
+        let dispatch_count: u32 = (start..=end)
+            .map(|s| passes[order[s]].dispatch_count)
+            .sum();
+        let estimated_gpu_us: u32 = (start..=end)
+            .map(|s| passes[order[s]].estimated_gpu_us)
+            .sum();
+        let gfx_overlap_us: u32 = (ov_start..=ov_end)
+            .map(|s| passes[order[s]].estimated_gpu_us)
+            .sum();
+        let expected_overlap_us = estimated_gpu_us.min(gfx_overlap_us);
+
+        // Cost-model gate: keep tiny or fence-dominated compute windows on `DIRECT`.
+        if dispatch_count < cost.min_dispatches
+            || estimated_gpu_us < cost.min_window_gpu_us
+            || expected_overlap_us <= cost.fence_overhead_us
+        {
+            stats.blocked_cost_model += end - start + 1;
+            continue;
+        }
+
+        let window_id = stats.windows.len() as u32;
+        let fork_fence_id = next_fence_id;
+        let join_fence_id = next_fence_id + 1;
+        next_fence_id += 2;
+
+        // Fork edge: producer right before `start` signals; compute window waits.
+        if start > 0 {
+            scheduled[start - 1].post_fences.push(FenceOp {
+                fence_id: fork_fence_id,
+                signal_queue: scheduled[start - 1].queue,
+                wait_queue: PassKind::Compute,
+                is_signal: true,
+            });
+            scheduled[start].pre_fences.push(FenceOp {
+                fence_id: fork_fence_id,
+                signal_queue: scheduled[start - 1].queue,
+                wait_queue: PassKind::Compute,
+                is_signal: false,
+            });
+        }
+
+        for slot in &mut scheduled[start..=end] {
+            slot.queue = PassKind::Compute;
+            slot.async_window = Some(window_id);
+        }
+
+        // Join edge: last compute pass signals; first pass AFTER the overlapped graphics
+        // range waits so compute genuinely overlaps graphics on the async queue!
+        scheduled[end].post_fences.push(FenceOp {
+            fence_id: join_fence_id,
+            signal_queue: PassKind::Compute,
+            wait_queue: PassKind::Graphics,
+            is_signal: true,
+        });
+        let join_wait_slot = (ov_end + 1).min(n - 1);
+        if join_wait_slot > end {
+            scheduled[join_wait_slot].pre_fences.push(FenceOp {
+                fence_id: join_fence_id,
+                signal_queue: PassKind::Compute,
+                wait_queue: PassKind::Graphics,
+                is_signal: false,
+            });
+        }
+
+        stats.async_compute_passes += end - start + 1;
+        stats.windows.push(AsyncComputeWindow {
+            window_id,
+            fork_fence_id,
+            join_fence_id,
+            first_slot: start,
+            last_slot: end,
+            overlap_start: ov_start,
+            overlap_end: ov_end,
+            dispatch_count,
+            estimated_gpu_us,
+        });
+    }
+
+    stats
+}
+
+fn find_independent_graphics_overlap(
+    passes: &[PassNode],
+    order: &[usize],
+    start: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    let n = order.len();
+    // Prefer overlapping forward with subsequent independent Graphics passes.
+    let mut ov_end = None;
+    for g in (end + 1)..n {
+        let gp = &passes[order[g]];
+        if gp.kind != PassKind::Graphics || gp.has_global_barrier {
+            break;
+        }
+        let conflicts = (start..=end).any(|c| passes_have_dependency(&passes[order[c]], gp));
+        if conflicts {
+            break;
+        }
+        ov_end = Some(g);
+    }
+    if let Some(last) = ov_end {
+        return Some((end + 1, last));
+    }
+    None
+}

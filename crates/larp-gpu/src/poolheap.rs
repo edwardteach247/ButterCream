@@ -90,6 +90,138 @@ fn poolheap_not_zeroed_flag() -> D3D12_HEAP_FLAGS {
     })
 }
 
+/// Universal RenderGraph transient alias toggle (`LARP_RG_TRANSIENT_ALIAS`, default ON;
+/// `=0`/`off`/`false`/`no` disables). Lets `>=13 GiB` VRAM GPUs benefit from alias-pool
+/// RT/UAV sharing while preserving `CREATE_NOT_ZEROED`, `audit/a2` boot slabs, and
+/// `W18A-6` DLSS-RR `R8G8B8A8` G-buffer exclusion. Respects explicit `LARP_ALIAS_SHARE`
+/// overrides when the user sets one.
+fn parse_rg_transient_alias(rg_env: Option<&str>, alias_share_env: Option<&str>) -> bool {
+    let rg_off = rg_env.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    });
+    if rg_off {
+        return false;
+    }
+    if let Some(raw) = alias_share_env {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+pub(crate) fn rg_transient_alias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let rg = std::env::var("LARP_RG_TRANSIENT_ALIAS").ok();
+        let share = std::env::var("LARP_ALIAS_SHARE").ok();
+        let on = parse_rg_transient_alias(rg.as_deref(), share.as_deref());
+        tracing::info!(
+            on,
+            "alias pool: universal RenderGraph transient alias packing (LARP_RG_TRANSIENT_ALIAS, FN2-MEM.5)"
+        );
+        on
+    })
+}
+
+/// Stage 0 counter: total alias VRAM bytes saved on the most recent poolheap layout.
+static ALIAS_SAVED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns MiB saved by alias-pool / RenderGraph transient-alias packing on the last layout.
+#[inline]
+pub(crate) fn poolheap_alias_saved_mib() -> u64 {
+    ALIAS_SAVED_BYTES.load(Relaxed) >> 20
+}
+
+/// Preserves `W18A-6`: excludes `R8G8B8A8` G-buffer RT/UAV textures from aliasing
+/// whenever DLSS Ray Reconstruction is active.
+#[inline]
+pub(crate) fn is_dlss_rr_gbuffer_excluded(desc: &D3D12_RESOURCE_DESC, rr_active: bool) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    };
+    rr_active
+        && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && matches!(
+            desc.Format,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        )
+}
+
+/// Pure RenderGraph lifetime interval input for [`pack_rg_transient_intervals`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RgTransientInterval {
+    pub(crate) id: u64,
+    pub(crate) size: u64,
+    pub(crate) alignment: u64,
+    pub(crate) first_pass: usize,
+    pub(crate) last_pass: usize,
+    pub(crate) can_alias: bool,
+    pub(crate) is_buffer: bool,
+    pub(crate) dxgi_format: u32,
+}
+
+/// Output of [`pack_rg_transient_intervals`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RgTransientAliasPlan {
+    pub(crate) offsets: Vec<u64>,
+    pub(crate) unaliased_bytes: u64,
+    pub(crate) packed_bytes: u64,
+    pub(crate) saved_bytes: u64,
+}
+
+/// Largest-first greedy interval colorer for pass-disjoint RenderGraph transient resources
+/// honoring alignment rounding, `can_alias` flags, and `W18A-6` DLSS-RR `R8G8B8A8` exclusion.
+#[allow(dead_code)]
+pub(crate) fn pack_rg_transient_intervals(
+    items: &[RgTransientInterval],
+    rr_active: bool,
+) -> RgTransientAliasPlan {
+    let n = items.len();
+    let mut offsets = vec![0u64; n];
+    let mut unaliased_bytes = 0u64;
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(items[i].size), items[i].id));
+    let mut placed: Vec<(u64, u64, usize, usize, bool)> = Vec::with_capacity(n);
+    let mut ends: Vec<u64> = vec![0];
+    for &i in &order {
+        let it = items[i];
+        let align = it.alignment.max(PAGE as u64);
+        let size = it.size.next_multiple_of(PAGE as u64);
+        unaliased_bytes = unaliased_bytes.saturating_add(size);
+        let rr_excl = rr_active && !it.is_buffer && matches!(it.dxgi_format, 27 | 28 | 29);
+        let eligible = it.can_alias && !rr_excl && size > 0;
+        let at = ends
+            .iter()
+            .map(|&e| e.next_multiple_of(align))
+            .find(|&cand| {
+                let cand_end = cand.saturating_add(size);
+                placed.iter().all(|&(p0, p1, f0, l0, p_elig)| {
+                    if p1 <= cand || p0 >= cand_end {
+                        return true;
+                    }
+                    eligible && p_elig && (it.last_pass < f0 || l0 < it.first_pass)
+                })
+            })
+            .unwrap_or_else(|| placed.iter().map(|p| p.1).max().unwrap_or(0).next_multiple_of(align));
+        offsets[i] = at;
+        let end = at.saturating_add(size);
+        placed.push((at, end, it.first_pass, it.last_pass, eligible));
+        if let Err(pos) = ends.binary_search(&end) {
+            ends.insert(pos, end);
+        }
+    }
+    let packed_bytes = placed.iter().map(|p| p.1).max().unwrap_or(0);
+    RgTransientAliasPlan {
+        offsets,
+        unaliased_bytes,
+        packed_bytes,
+        saved_bytes: unaliased_bytes.saturating_sub(packed_bytes),
+    }
+}
+
 /// Whether `poolheap` heaps are created with `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`.
 #[inline]
 pub(crate) fn not_zeroed_enabled() -> bool {
@@ -902,7 +1034,7 @@ fn is_uav_only_texture(desc: &D3D12_RESOURCE_DESC, is_intel: bool) -> bool {
 }
 
 fn texture_eligible(desc: &D3D12_RESOURCE_DESC, is_intel: bool) -> bool {
-    if crate::cardmem::share_textures() {
+    if crate::cardmem::share_textures() || rg_transient_alias_on() {
         return true;
     }
     crate::cardmem::share_uav_textures() && is_uav_only_texture(desc, is_intel)
@@ -1443,6 +1575,7 @@ fn place_with_token(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D1
     if !crate::cardmem::share_pool()
         && !crate::cardmem::may_share_by_need()
         && !crate::cardmem::may_share_by_commit()
+        && !rg_transient_alias_on()
     {
         return None;
     }
@@ -2034,7 +2167,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     let own_total: u64 = ones.iter().map(|o| o.size).sum();
     let budget = crate::cardmem::figures().map(|f| f.budget);
-    if !crate::cardmem::share_pool_of(own_total, budget) {
+    if !crate::cardmem::share_pool_of(own_total, budget) && !rg_transient_alias_on() {
         tracing::debug!(
             own_mb = own_total >> 20,
             budget_mb = budget.map_or(0, |b| b >> 20),
@@ -2085,6 +2218,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let limit_overlap = alias_overlap_limit();
     let keep_packed_apart = packed_apart_on();
     let raw_isolating = crate::rrraw::state::isolating();
+    let rr_active = crate::dlss::rr_active();
     let raw_formats = RAW_REFLECTIONS.map(|f| f.0);
     let heaps_n = if one_heap { 1 } else { 3 };
     let pack_with = |isolate_packed: bool, isolate_raw: bool| -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>) {
@@ -2093,6 +2227,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let isolated = |desc: &D3D12_RESOURCE_DESC| {
             (isolate_packed && is_packed_float(desc))
                 || (isolate_raw && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && raw_formats.contains(&desc.Format.0))
+                || is_dlss_rr_gbuffer_excluded(desc, rr_active)
         };
         if limit_overlap {
             // Overlap-limited packer: checks exact host byte overlap <= allowed_overlap(),
@@ -2519,12 +2654,27 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
+    let saved_bytes = own
+        .saturating_sub(held)
+        .saturating_add(twin_own.saturating_sub(twin_held));
+    ALIAS_SAVED_BYTES.store(saved_bytes, Relaxed);
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
     LAST[3].store(twin_own, Relaxed);
     LAST[4].store(twin_held, Relaxed);
+    tracing::info!(
+        members = ones.len(),
+        own_mb = own >> 20,
+        held_mb = held >> 20,
+        poolheap_alias_saved_mib = saved_bytes >> 20,
+        rg_transient_alias = rg_transient_alias_on(),
+        rr_gbuffer_excluded = rr_active,
+        heaps = heaps.len(),
+        "alias pool: layout complete (poolheap_alias_saved_mib={})",
+        saved_bytes >> 20,
+    );
     tracing::debug!(
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
          own each, {} MB in {} heap(s); depth twins: {} members, {} MB with memory of its own each, {} MB in {} heap(s); \
@@ -2940,12 +3090,14 @@ fn page_entries_alias(va_a: usize, s_a: usize, e_a: usize, va_b: usize, s_b: usi
 pub(crate) fn report_lite() {
     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
     tracing::info!(
-        "lite-diag poolheap (on: {}): layouts {}, last {} members ({} MB own -> {} MB heap), placed tex/buf/twin {}/{}/{}, fallback late/unlike/refused {}/{}/{}, evicted {} ({} MB), unevicted {}",
+        "lite-diag poolheap (on: {}, rg_alias: {}): layouts {}, last {} members ({} MB own -> {} MB heap), poolheap_alias_saved_mib={}, placed tex/buf/twin {}/{}/{}, fallback late/unlike/refused {}/{}/{}, evicted {} ({} MB), unevicted {}",
         u8::from(crate::cardmem::share_pool()),
+        u8::from(rg_transient_alias_on()),
         c[LAID_OUT],
         LAST[0].load(Relaxed),
         LAST[1].load(Relaxed) >> 20,
         LAST[2].load(Relaxed) >> 20,
+        poolheap_alias_saved_mib(),
         c[PLACED_TEXTURES],
         c[PLACED_BUFFERS],
         c[PLACED_TWINS],
@@ -4144,6 +4296,60 @@ mod tests {
         assert!(should_release_boot_slabs(BOOT_SLAB_RELEASE_WORLD_FRAMES, false, 3));
         assert!(!should_release_boot_slabs(BOOT_SLAB_RELEASE_WORLD_FRAMES, true, 3));
         assert!(!should_release_boot_slabs(BOOT_SLAB_RELEASE_WORLD_FRAMES, false, 0));
+    }
+
+    #[test]
+    fn rg_transient_alias_packs_disjoint_and_excludes_dlss_rr_rgba8() {
+        use super::{
+            ALIAS_SAVED_BYTES, RgTransientInterval, is_dlss_rr_gbuffer_excluded,
+            pack_rg_transient_intervals, parse_rg_transient_alias, poolheap_alias_saved_mib,
+        };
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+
+        assert!(parse_rg_transient_alias(None, None));
+        assert!(parse_rg_transient_alias(Some("1"), None));
+        assert!(!parse_rg_transient_alias(Some("0"), None));
+        assert!(!parse_rg_transient_alias(None, Some("0")));
+
+        let rgba8 = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ..Default::default()
+        };
+        let r11 = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            ..Default::default()
+        };
+        assert!(is_dlss_rr_gbuffer_excluded(&rgba8, true));
+        assert!(!is_dlss_rr_gbuffer_excluded(&rgba8, false));
+        assert!(!is_dlss_rr_gbuffer_excluded(&r11, true));
+
+        let mib = |n: u64| n << 20;
+        let items = [
+            RgTransientInterval { id: 1, size: mib(8), alignment: 64 << 10, first_pass: 0, last_pass: 1, can_alias: true, is_buffer: false, dxgi_format: 28 },
+            RgTransientInterval { id: 2, size: mib(8), alignment: 64 << 10, first_pass: 2, last_pass: 3, can_alias: true, is_buffer: false, dxgi_format: 26 },
+            RgTransientInterval { id: 3, size: mib(8), alignment: 64 << 10, first_pass: 4, last_pass: 5, can_alias: true, is_buffer: false, dxgi_format: 26 },
+        ];
+        let no_rr = pack_rg_transient_intervals(&items, false);
+        assert_eq!(no_rr.unaliased_bytes, mib(24));
+        assert_eq!(no_rr.packed_bytes, mib(8));
+        assert_eq!(no_rr.saved_bytes, mib(16));
+
+        // With DLSS-RR active, id=1 (RGBA8) stays disjoint from id=2 and id=3 while 2 & 3 still alias!
+        let with_rr = pack_rg_transient_intervals(&items, true);
+        assert_eq!(with_rr.packed_bytes, mib(16));
+        assert_eq!(with_rr.saved_bytes, mib(8));
+        assert_eq!(with_rr.offsets[1], with_rr.offsets[2]);
+        assert_ne!(with_rr.offsets[0], with_rr.offsets[1]);
+
+        ALIAS_SAVED_BYTES.store(mib(64), std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(poolheap_alias_saved_mib(), 64);
     }
 
     #[test]
