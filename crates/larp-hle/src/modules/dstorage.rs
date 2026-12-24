@@ -6989,19 +6989,22 @@ fn unpack(
     // enter the 2-stage Async Compute pipeline (`LARP_GPU_DECOMP=1`); small CPU-destined `.rpf`
     // metadata/script reads stay directly on zero-bounce SIMD `zlib-rs` into destination.
     if larp_gpu::gpu_decomp::enabled() {
-        if tables.is_some()
-            && bc != 0
-            && let Ok(Some(written)) = larp_gpu::gpu_decomp::try_decode_xbox_bcpack(bc, source, out)
-        {
-            return Ok(written);
+        if tables.is_some() && bc != 0 {
+            // `mips::Hold` carries no `texture::Layout` and `mips::landed()` expects tiled
+            // bytes after all requests finish, so keep linear GPU BCPack here (direct tiled
+            // callers fuse `gpu_detile::export_addrlib_map` via `try_decode_xbox_bcpack_with_layout`).
+            // Do not also call `observe_dstorage_request` on fallback (avoids double-counting).
+            if let Ok(Some(written)) = larp_gpu::gpu_decomp::try_decode_xbox_bcpack(bc, source, out) {
+                return Ok(written);
+            }
+        } else {
+            let hint = if request.options & ZLIB != 0 {
+                larp_gpu::gpu_decomp::DstorageHint::Zlib
+            } else {
+                larp_gpu::gpu_decomp::DstorageHint::Raw
+            };
+            let _ = larp_gpu::gpu_decomp::observe_dstorage_request(hint, source.len(), out.len());
         }
-        let hint = match (tables.is_some(), request.options & ZLIB != 0) {
-            (true, true) => larp_gpu::gpu_decomp::DstorageHint::ZlibThenBcPack,
-            (true, false) => larp_gpu::gpu_decomp::DstorageHint::BcPack,
-            (false, true) => larp_gpu::gpu_decomp::DstorageHint::Zlib,
-            (false, false) => larp_gpu::gpu_decomp::DstorageHint::Raw,
-        };
-        let _ = larp_gpu::gpu_decomp::observe_dstorage_request(hint, source.len(), out.len());
     }
     hitch_phase(larp_gpu::hitch::DstoragePhase::Decode, || match tables {
         Some(tables) => stats::timed(Phase::Unpack, || unpack_bcpack(bc, source, out, tables, records))
