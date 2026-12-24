@@ -23,6 +23,17 @@
 //!   before `approve_ui_plane` permits host back-buffer / UI-plane activation.
 
 use larp_game::hooks::Letterbox;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// Retail `1.0.2.1` cutscene letterbox blend float (`0.0` none .. `1.0` full,
+/// `09-darner 3f015d91`, `.data` segment).
+pub const LETTERBOX_BLEND_RVA: usize = 0x98c_16cc;
+/// Upper sanity bound (256 MiB) for an approved dedicated 2-plane UI pool budget.
+const MAX_UI_PLANE_BUDGET_BYTES: u32 = 256 << 20;
+
+static LETTERBOX_BASE: AtomicUsize = AtomicUsize::new(0);
+static APPROVED_UW_MAP_SIZE: AtomicU64 = AtomicU64::new(0);
+static APPROVED_UW_MAP_BUDGET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Aspect ratio threshold above 16:9 (~1.7955) to distinguish true ultrawide
 /// outputs from 16:9 (1.7778) and 16:10 (1.6000) modes.
@@ -79,6 +90,63 @@ pub fn uw_map_plane_size(
         (3440, 1440) => Some((5160, 2160)),
         _ => None,
     }
+}
+
+/// Computes the 64 KiB-tiled back-buffer + UI-plane pool budget (rounded up to
+/// `2 MiB`), matching `hooks::ui_pool_bytes_for_layout` (`LARP_UW_MAP=plane`).
+pub fn ui_plane_pool_budget(output: (u32, u32), ui_plane: (u32, u32)) -> u32 {
+    if output.0 == 0 || output.1 == 0 || ui_plane.0 == 0 || ui_plane.1 == 0 {
+        return 0;
+    }
+    let surface_64k = |(w, h): (u32, u32)| -> u64 {
+        u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 65_536
+    };
+    let total = surface_64k(ui_plane) * 2 + surface_64k(output) * 2;
+    total.next_multiple_of(2 << 20) as u32
+}
+
+/// Returns the approved `(ui_plane_size, budget_bytes)` once
+/// `check_uw_map_plane_preflight` finishes signature & budget handoff.
+#[allow(dead_code)]
+pub fn approved_uw_map_budget() -> Option<((u32, u32), u32)> {
+    let packed = APPROVED_UW_MAP_SIZE.load(Ordering::Acquire);
+    let budget = APPROVED_UW_MAP_BUDGET.load(Ordering::Acquire);
+    (packed != 0 && budget != 0).then_some(((packed as u32, (packed >> 32) as u32), budget))
+}
+
+/// Registers the retail `LETTERBOX_BLEND` (`0x98c_16cc`) base address after
+/// verifying the retail build hash and `.data` range (`09-darner 3f015d91`).
+pub fn register_letterbox_base(blake3_hex: &str, base: usize, image_size: usize) -> bool {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    if blake3_hex != RETAIL_BUILD {
+        return false;
+    }
+    let Some(end) = LETTERBOX_BLEND_RVA.checked_add(std::mem::size_of::<f32>()) else {
+        return false;
+    };
+    if base == 0 || end > image_size {
+        return false;
+    }
+    LETTERBOX_BASE.store(base, Ordering::Release);
+    true
+}
+
+fn sanitize_blend(v: f32) -> f32 {
+    if v.is_finite() && (0.0..=1.0).contains(&v) { v } else { 0.0 }
+}
+
+/// Reads the retail `LETTERBOX_BLEND` (`0x98c_16cc`) cutscene bar progress
+/// (`0.0` none .. `1.0` full) for `larp_gpu::planes::set_letterbox_probe`.
+#[allow(dead_code)]
+pub fn cutscene_bars() -> f32 {
+    let base = LETTERBOX_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return 0.0;
+    }
+    // SAFETY: `LETTERBOX_BASE` is stored only for byte-verified retail 1.0.2.1
+    // after checking `LETTERBOX_BLEND_RVA + 4 <= image_size`.
+    let v = unsafe { ((base + LETTERBOX_BLEND_RVA) as *const f32).read_unaligned() };
+    sanitize_blend(v)
 }
 
 /// Fail-closed gate from `01-vodka` `4906a19a`: a dedicated ultrawide UI plane
@@ -145,14 +213,28 @@ fn check_uw_map_plane_preflight(base: usize, image_size: usize, res: Option<(u32
     });
     match sig_ok {
         Ok(()) => {
-            // Host `hooks.rs::backbuffer_budget` / `settings.rs::ui_layout` wiring owns
-            // the back-buffer budget handoff, so leave executable map bytes untouched here.
-            let _ = approve_ui_plane(Some(ui_plane), false, series_x, true);
-            tracing::info!(
-                output = %format!("{}x{}", output.0, output.1),
-                ui_plane = %format!("{}x{}", ui_plane.0, ui_plane.1),
-                "letterbox: LARP_UW_MAP=plane signatures verified (awaiting host ui_plane back-buffer budget hook)"
-            );
+            let budget_bytes = ui_plane_pool_budget(output, ui_plane);
+            let budget_ready = budget_bytes > 0 && budget_bytes <= MAX_UI_PLANE_BUDGET_BYTES;
+            if let Some(approved) = approve_ui_plane(Some(ui_plane), budget_ready, series_x, true) {
+                APPROVED_UW_MAP_SIZE.store(
+                    u64::from(approved.0) | (u64::from(approved.1) << 32),
+                    Ordering::Release,
+                );
+                APPROVED_UW_MAP_BUDGET.store(budget_bytes, Ordering::Release);
+                tracing::info!(
+                    output = %format!("{}x{}", output.0, output.1),
+                    ui_plane = %format!("{}x{}", approved.0, approved.1),
+                    budget_mb = budget_bytes >> 20,
+                    "letterbox: LARP_UW_MAP=plane approved with {} MiB UI plane back-buffer budget",
+                    budget_bytes >> 20
+                );
+            } else {
+                tracing::warn!(
+                    output = %format!("{}x{}", output.0, output.1),
+                    budget_mb = budget_bytes >> 20,
+                    "letterbox: LARP_UW_MAP=plane budget check failed; keeping legacy ultrawide map path"
+                );
+            }
         }
         Err(why) => {
             tracing::warn!("letterbox: {why}; keeping legacy ultrawide map path");
@@ -253,6 +335,12 @@ pub fn install(blake3_hex: &str, base: usize, image_size: usize) {
         .get()
         .copied()
         .or_else(larp_hle::settings::requested_resolution);
+    if register_letterbox_base(blake3_hex, base, image_size) {
+        tracing::info!(
+            rva = format_args!("{LETTERBOX_BLEND_RVA:#x}"),
+            "letterbox: registered retail LETTERBOX_BLEND probe for 21:9/32:9 cutscene bars"
+        );
+    }
     check_uw_map_plane_preflight(base, image_size, res);
     if !should_apply(mode, res) {
         if mode == Mode::Off {
@@ -456,5 +544,23 @@ mod tests {
         });
         assert!(bad.is_err());
         assert!(verify_pause_map_signatures(max_end - 1, |_, _| Some(vec![])).is_err());
+    }
+
+    #[test]
+    fn uw_map_plane_budget_and_letterbox_blend_registration() {
+        // 2560x1080 -> 5120x2160 = ((40*17)*2 + (20*9)*2) * 64 KiB = 107.5 -> 108 MiB.
+        assert_eq!(ui_plane_pool_budget((2560, 1080), (5120, 2160)), 108 << 20);
+        // 3440x1440 -> 5160x2160 = ((41*17)*2 + (27*12)*2) * 64 KiB = 127.625 -> 128 MiB.
+        assert_eq!(ui_plane_pool_budget((3440, 1440), (5160, 2160)), 128 << 20);
+        assert_eq!(ui_plane_pool_budget((0, 1440), (5160, 2160)), 0);
+
+        const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        assert!(!register_letterbox_base("wrong", 0x1000, LETTERBOX_BLEND_RVA + 16));
+        assert!(!register_letterbox_base(RETAIL, 0x1000, LETTERBOX_BLEND_RVA + 2));
+        assert!(!register_letterbox_base(RETAIL, 0, LETTERBOX_BLEND_RVA + 16));
+        assert_eq!(sanitize_blend(f32::NAN), 0.0);
+        assert_eq!(sanitize_blend(-0.1), 0.0);
+        assert_eq!(sanitize_blend(1.1), 0.0);
+        assert_eq!(sanitize_blend(0.75), 0.75);
     }
 }

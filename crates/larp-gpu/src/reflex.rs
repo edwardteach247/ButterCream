@@ -1238,7 +1238,11 @@ pub fn tick_begin() {
     let Some(token) = Token::tick(&SUBMITTING) else {
         crate::host::wait_waitable_frame_start();
         if !crate::slfg::live() && !crate::xefg::presents() {
-            crate::framecap::pace(false, true);
+            if crate::frame::cadence_engine::is_two_stage_active() {
+                crate::frame::cadence_engine::note_double_sleep_prevented();
+            } else {
+                crate::framecap::pace(false, true);
+            }
         }
         return;
     };
@@ -1271,7 +1275,11 @@ pub fn tick_begin() {
     } else {
         crate::host::wait_waitable_frame_start();
         if !crate::slfg::live() && !crate::xefg::presents() {
-            crate::framecap::pace(false, true);
+            if crate::frame::cadence_engine::is_two_stage_active() {
+                crate::frame::cadence_engine::note_double_sleep_prevented();
+            } else {
+                crate::framecap::pace(false, true);
+            }
         }
     }
     mark(frame, Kind::SimulationStart);
@@ -1726,6 +1734,7 @@ pub(crate) fn line() {
     );
     pace::line();
     present_pacer::line();
+    crate::frame::cadence_engine::line();
 }
 
 #[cfg(test)]
