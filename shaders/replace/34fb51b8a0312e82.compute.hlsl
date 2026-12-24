@@ -246,6 +246,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     // 5. Temporal reprojection and diffuse GI accumulation.
     float4 reprojW = 0.0f;
+    float4 probeReprojW = 0.0f;
+    bool   probeAny = false;
     float3 diffOut = curDiff;
     float  blendFactor = 0.0f;
     float  specHistFactor = 1.0f;
@@ -271,7 +273,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
         Texture2D<float4> prevNormTex  = ResourceDescriptorHeap[min(tab1_384.z, NULL_VIEW_SLOT)];
         Texture2D<float4> prevMetaTex  = ResourceDescriptorHeap[min(tab1_128.x, NULL_VIEW_SLOT)];
 
-        float4 gPrevDepth = abs(prevDepthTex.GatherRed(s0, gatherUV));
+        float4 rawPrevDepth = prevDepthTex.GatherRed(s0, gatherUV);
+        float4 gPrevDepth = abs(rawPrevDepth);
         float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
         float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
         uint4  gPrevMeta  = asuint(prevMetaTex.GatherRed(s0, gatherUV));
@@ -351,6 +354,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
         {
             float invWSum = 1.0f / wSum;
             reprojW *= invWSum;
+
+            // Preserve signed previous depth for reflection probe history only (matching
+            // emit/lower/reflection_color.rs): outLinearDepth writes -linearZ for probe pixels
+            // (giFlags bit 2) and +linearZ for ray-routed pixels. Diffuse GI and all other
+            // temporal paths keep abs(rawPrevDepth) and reprojW unchanged.
+            bool4 isProbeTap = (rawPrevDepth < 0.0f);
+            float4 probeW = select(isProbeTap, reprojW, 0.0f);
+            float probeWSum = probeW.x + probeW.y + probeW.z + probeW.w;
+            probeAny = (probeWSum > 0.0f);
+            float probeDiv = select(probeAny, probeWSum, 1.0f);
+            probeReprojW = select(all(isProbeTap), reprojW, probeW / probeDiv);
 
             float histSum = dot(reprojW, tapHist);
 
@@ -505,13 +519,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float3 curSpec = curSpecTex.Load(int3(pix, 0)).xyz * expCur.x;
         float3 tmSpec  = tonemap_fwd(curSpec, tonemapScale);
 
-        if (blendFactor > 0.0f)
+        if (blendFactor > 0.0f && probeAny)
         {
             Texture2D<float4> prevSpecTex = ResourceDescriptorHeap[min(tab1_128.y, NULL_VIEW_SLOT)];
             float4 gSpecR = prevSpecTex.GatherRed(s1, gatherUV);
             float4 gSpecG = prevSpecTex.GatherGreen(s1, gatherUV);
             float4 gSpecB = prevSpecTex.GatherBlue(s1, gatherUV);
-            float3 prevSpec = weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB) * prevExp;
+            float3 prevSpec = weighted_gather_rgb(probeReprojW, gSpecR, gSpecG, gSpecB) * prevExp;
             float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
             tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
         }
