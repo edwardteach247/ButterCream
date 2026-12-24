@@ -2490,22 +2490,19 @@ fn ultra(def: &Setting) -> Option<f64> {
     ultra_for(def, GFX_ULTRA.load(Ordering::Relaxed), rt_mode_now())
 }
 
-/// Applies the ray-tracing mode override and sun-shadow minimum floor for an
-/// explicit effective `rt_mode` (`0` off, `1` reduced, `2` full).
-fn floor_for(key: &str, written: Option<f64>, title: f64, rt_mode: u8) -> Option<f64> {
-    const RT_SUN_SHADOWS_MIN: f64 = 1.0;
+/// Applies the ray-tracing mode override for an explicit effective `rt_mode`
+/// (`0` off, `1` reduced, `2` full). `rt_directional_shadows` respects `low`
+/// (`0.0`) when `rt_mode == 2` so stock Series X shadows remain selectable.
+fn floor_for(key: &str, written: Option<f64>, _title: f64, rt_mode: u8) -> Option<f64> {
     match rt_mode {
         0 if key.starts_with("rt_") => return Some(0.0),
         1 if key.starts_with("rt_") && key.ends_with("_shadows") => return Some(0.0),
         _ => {}
     }
-    if rt_mode != 0 && key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
-        return Some(RT_SUN_SHADOWS_MIN);
-    }
     written
 }
 
-/// Applies the ray-tracing mode override and sun-shadow minimum floor.
+/// Applies the ray-tracing mode override.
 fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
     floor_for(key, written, title, rt_mode_now())
 }
@@ -2515,18 +2512,22 @@ mod floor_tests {
     use super::*;
 
     #[test]
-    fn rt_sun_shadows_never_below_medium_when_full() {
-        assert_eq!(floor_for("rt_directional_shadows", None, 0.0, 2), Some(1.0));
+    fn rt_sun_shadows_allows_low_when_full_and_clamps_off_or_reduced() {
+        assert_eq!(floor_for("rt_directional_shadows", None, 0.0, 2), None);
         assert_eq!(floor_for("rt_directional_shadows", None, 1.0, 2), None);
         assert_eq!(floor_for("rt_directional_shadows", None, 2.0, 2), None);
-        assert_eq!(floor_for("rt_directional_shadows", Some(0.0), 3.0, 2), Some(1.0));
+        assert_eq!(floor_for("rt_directional_shadows", Some(0.0), 3.0, 2), Some(0.0));
+        assert_eq!(floor_for("rt_directional_shadows", Some(1.0), 0.0, 2), Some(1.0));
+        assert_eq!(floor_for("rt_directional_shadows", Some(2.0), 0.0, 2), Some(2.0));
         assert_eq!(floor_for("rt_directional_shadows", Some(3.0), 0.0, 2), Some(3.0));
         assert_eq!(floor_for("rt_local_shadows", None, 0.0, 2), None);
         assert_eq!(floor_for("rt_dynamic_shadows", None, 1.0, 2), None);
         assert_eq!(floor_for("rt_dynamic_shadows", Some(1.0), 0.0, 2), Some(1.0));
         assert_eq!(floor_for("rt_dynamic_shadows", Some(0.0), 1.0, 2), Some(0.0));
         assert_eq!(floor_for("rt_directional_shadows", None, 2.0, 1), Some(0.0));
+        assert_eq!(floor_for("rt_directional_shadows", Some(3.0), 2.0, 1), Some(0.0));
         assert_eq!(floor_for("rt_local_shadows", None, 2.0, 1), Some(0.0));
+        assert_eq!(floor_for("rt_directional_shadows", None, 2.0, 0), Some(0.0));
         assert_eq!(floor_for("rt_directional_shadows", Some(3.0), 2.0, 0), Some(0.0));
     }
 
@@ -2546,9 +2547,12 @@ mod floor_tests {
         assert_eq!(floor_for("rt_lod_light_shadows", None, 1.0, off_mode), Some(0.0));
         assert_eq!(floor_for("rt_dynamic_shadows", Some(1.0), 1.0, off_mode), Some(0.0));
 
-        // HW RT ON preserves 5.0.0 behavior identically.
+        // HW RT ON leaves stock Low (0.0) untouched while passing explicit overrides through.
         let on_mode = effective_rt_mode(2, false);
-        assert_eq!(floor_for("rt_directional_shadows", None, 0.0, on_mode), Some(1.0));
+        assert_eq!(floor_for("rt_directional_shadows", None, 0.0, on_mode), None);
+        assert_eq!(floor_for("rt_directional_shadows", Some(0.0), 2.0, on_mode), Some(0.0));
+        assert_eq!(floor_for("rt_directional_shadows", Some(1.0), 0.0, on_mode), Some(1.0));
+        assert_eq!(floor_for("rt_directional_shadows", Some(3.0), 0.0, on_mode), Some(3.0));
 
         // Raster backups are demoted only when full RT shadows are active (`rt_mode == 2`).
         let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key);
@@ -2620,6 +2624,7 @@ mod floor_tests {
         assert_eq!(max_setting_choice("upscaler_scale"), None);
         assert_eq!(max_setting_choice("directional_shadow_quality"), Some("low"));
         assert_eq!(max_setting_choice("local_shadow_quality"), Some("low"));
+        assert_eq!(max_setting_choice("rt_directional_shadows"), Some("ultra"));
         assert_eq!(max_setting_choice("shadow_alpha_shadow_quality"), Some("high"));
         assert_eq!(max_setting_choice("directional_screen_space_shadow_quality"), Some("1"));
         assert_eq!(max_setting_choice("world_height_shadow_quality"), Some("1"));
@@ -2631,6 +2636,8 @@ mod floor_tests {
     fn ultra_mode_keeps_bvh_ultra_and_caps_terrain_vt_and_alpha_shadows_high() {
         let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("missing {key}"));
         assert_eq!(ultra_for(find("bvh_quality"), true, 2), Some(3.0));
+        assert_eq!(ultra_for(find("rt_directional_shadows"), true, 2), Some(3.0));
+        assert_eq!(floor_for("rt_directional_shadows", ultra_for(find("rt_directional_shadows"), true, 1), 0.0, 1), Some(0.0));
         assert_eq!(ultra_for(find("terrain_virtual_texture_quality"), true, 2), Some(2.0));
         assert_eq!(ultra_for(find("shadow_alpha_shadow_quality"), true, 2), Some(2.0));
         assert_eq!(ultra_for(find("ambient_lighting_quality"), true, 2), Some(3.0));

@@ -346,7 +346,7 @@
     "setting.reflex.label": "NVIDIA Reflex",
     "setting.resolution.about": "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
     "setting.resolution.label": "Resolution",
-    "setting.rt_directional_shadows.about": "Ray-traced shadows of the sun.",
+    "setting.rt_directional_shadows.about": "Ray-traced shadows of the sun (Low matches stock Series X for max FPS; Medium+ sharpens shadow edges).",
     "setting.rt_directional_shadows.label": "Ray-traced sun shadows",
     "setting.rt_dynamic_shadows.about": "Ray-traced shadows of moving objects.",
     "setting.rt_dynamic_shadows.label": "Ray-traced moving shadows",
