@@ -128,6 +128,7 @@ pub fn register_letterbox_base(blake3_hex: &str, base: usize, image_size: usize)
         return false;
     }
     LETTERBOX_BASE.store(base, Ordering::Release);
+    larp_hle::planes::set_letterbox_probe(cutscene_bars);
     true
 }
 

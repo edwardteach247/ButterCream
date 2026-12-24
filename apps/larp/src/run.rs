@@ -457,6 +457,26 @@ pub fn run(
     diagnostics();
     larp_core::phase::init();
     larp_core::flight::init();
+    // FN2-ARC.1: verify built-in retail 1.0.2.1 TitleDb symbol prologues against
+    // untouched title bytes before any hook patches `.text`, emitting Stage 0 telemetry.
+    {
+        let db = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1();
+        let img_size = image.info().size_of_image as usize;
+        if hash.eq_ignore_ascii_case(db.build().blake3_hex) {
+            for entry in db.entries() {
+                let len = entry.mask_byte_len();
+                if len == 0 || (entry.rva as usize).saturating_add(len) > img_size {
+                    continue;
+                }
+                // SAFETY: `entry.rva + len <= img_size` inside mapped readable title image.
+                if let Err(err) = unsafe { db.verify_prologue(image.base(), entry) } {
+                    tracing::warn!(symbol = entry.name, rva = format_args!("{:#x}", entry.rva), %err, "titledb: prologue mismatch");
+                }
+            }
+            db.stats().log_snapshot("startup");
+            larp_loader::log_relay_stats("startup");
+        }
+    }
     // Cutscene letterbox bar removal (`title+0x1914942`, auto on ultrawide >16:9 or `LARP_NO_LETTERBOX=1`).
     crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
     // Check untouched MADE bytes before subrender::recording_threads patches rank bounds,

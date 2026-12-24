@@ -4242,6 +4242,7 @@ pub fn hdr_calibration_delay(blake3_hex: &str, base: usize) {
             }
             // Latch ready on timeout so later frames never re-enter hold checks.
             HDR_CALIB_READY.store(true, Ordering::Release);
+            larp_hle::hdr::mark_stage2_calibration_ready();
             tracing::warn!("hook: renderer init stage 2 did not finish in 20s; applying held HDR settings");
         }
         if since.is_some() && !APPLIED_TOLD.swap(true, Ordering::Relaxed) {
@@ -4259,6 +4260,7 @@ pub fn hdr_calibration_delay(blake3_hex: &str, base: usize) {
             unsafe { std::mem::transmute(INIT_AT.load(Ordering::Acquire)) };
         let ans = orig(stage);
         if stage == LISTENERS_STAGE && !HDR_CALIB_READY.swap(true, Ordering::AcqRel) {
+            larp_hle::hdr::mark_stage2_calibration_ready();
             tracing::info!(
                 held = HDR_CALIB_HELD_SINCE.get().is_some(),
                 "hook: renderer init stage 2 registered HDR settings listeners"

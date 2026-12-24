@@ -506,6 +506,7 @@ dependencies = [
  "cc",
  "larp-core",
  "larp-formats",
+ "larp-ir-cmd",
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
@@ -547,6 +548,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-ir-cmd"
+version = "0.1.0"
+
+[[package]]
 name = "larp-loader"
 version = "0.1.0"
 dependencies = [
@@ -555,6 +560,7 @@ dependencies = [
  "iced-x86",
  "larp-core",
  "larp-pe",
+ "larp-titledb",
  "larp-tracy",
  "memchr",
  "thiserror 2.0.21",
@@ -611,6 +617,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-rendergraph"
+version = "0.1.0"
+
+[[package]]
 name = "larp-shader"
 version = "0.1.0"
 dependencies = [
@@ -631,6 +641,14 @@ dependencies = [
 name = "larp-simd"
 version = "0.1.0"
 dependencies = [
+ "tracing",
+]
+
+[[package]]
+name = "larp-titledb"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
  "tracing",
 ]
 

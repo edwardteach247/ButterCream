@@ -131,6 +131,7 @@ pub use larp_gpu::ask_heat_haze;
 pub use larp_gpu::legacy;
 pub use larp_gpu::bug_bundle;
 pub use larp_gpu::hdr;
+pub use larp_gpu::planes;
 pub use larp_gpu::pipeline::{
     WarmDriverBlobsMode, parse_warm_driver_blobs_mode, precompile, set_nv_shader_heap_mb,
     warm_driver_blobs_mark, warm_driver_blobs_mode,

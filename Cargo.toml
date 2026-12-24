@@ -27,6 +27,9 @@ larp-deflate = { path = "crates/larp-deflate" }
 larp-opus = { path = "crates/larp-opus" }
 larp-recomp = { path = "crates/larp-recomp" }
 larp-bolt = { path = "crates/larp-bolt" }
+larp-titledb = { path = "crates/larp-titledb" }
+larp-ir-cmd = { path = "crates/larp-ir-cmd" }
+larp-rendergraph = { path = "crates/larp-rendergraph" }
 viper-link = { path = "crates/viper-link" }
 
 # External crates

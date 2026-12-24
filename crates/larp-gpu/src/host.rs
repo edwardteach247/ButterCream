@@ -38887,6 +38887,8 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                             let (result, held) = if crate::draw::is_null_exec() {
                                 (windows::core::HRESULT(0), 1)
                             } else {
+                                // FN2-DSP.1 Mode C: pre-Present gate right before acquiring graphics queue & Present().
+                                crate::frame::cadence_engine::pre_present_gate();
                                 let _screen = crate::dlssfg::screen();
                                 let _qlock = lock_graphics_queue();
                                 leave_dxgi_fullscreen(&job.swap_chain);
@@ -38964,8 +38966,9 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
 fn enqueue_present_flip(job: PresentFlipJob) {
     let lane = present_flip_lane();
     ensure_present_flip_worker(lane);
+    let max_q = crate::frame::cadence_engine::effective_flip_queue_depth().min(PRESENT_FLIP_MAX_QUEUE);
     let mut s = lane.state.lock().unwrap_or_else(|e| e.into_inner());
-    while s.jobs.len() >= PRESENT_FLIP_MAX_QUEUE {
+    while s.jobs.len() >= max_q {
         s = lane.present_done.wait(s).unwrap_or_else(|e| e.into_inner());
     }
     PRESENT_FLIP_INFLIGHT.store(true, Ordering::Release);
@@ -40197,7 +40200,7 @@ impl Host {
         let sl_hudless = if streamline || xefg_live || crate::screenshot::hudless_checkpoint() {
             hudless_guard.disarm();
             pre_hudless_fetched = true;
-            crate::hudless::presented(&shown.texture)
+            crate::hudless::presented_plane0(&shown.texture, !over.is_empty())
         } else {
             None
         };
@@ -41063,6 +41066,8 @@ impl Host {
                 presentq::before_present(self);
                 if streamline || xefg_live {
                     crate::framecap::pace(true, true);
+                } else {
+                    crate::frame::cadence_engine::pre_present_gate();
                 }
                 if xefg_live {
                     crate::xefg::before_present();
@@ -41352,7 +41357,10 @@ impl Host {
                         // wait on it; when enabled (144 Hz VRR / capped), use `SetMaximumFrameLatency(1)`
                         // (or `2` when `LARP_FRAME_AHEAD=2`), never `3`.
                         let waitable_tearing = crate::reflex::present_pacer::allow_waitable_on_tearing();
-                        if waitable_swapchain_enabled() && (!uncapped_tearing || waitable_tearing) {
+                        if waitable_swapchain_enabled()
+                            && (!uncapped_tearing || waitable_tearing)
+                            && !crate::antilag::suppresses_waitable_object()
+                        {
                             native_desc.Flags = swap_chain_flags(policy.tearing, true).0 as u32;
                             is_waitable = true;
                         }

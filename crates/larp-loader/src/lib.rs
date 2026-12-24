@@ -51,7 +51,7 @@ mod hooks;
 mod parachute_guard;
 mod script_guard;
 mod script_report;
-mod prepare;
+pub mod prepare;
 pub mod ps5_rumble;
 mod relay;
 pub mod rt_bvh_heap;
