@@ -141,6 +141,151 @@ fn trim_cooldown_enabled() -> bool {
     })
 }
 
+/// Burn-in kill-switch for the `>= 1` `small` spare heap floor on `low_vram` /
+/// `ultra_low_vram` GPUs (`LARP_TEXHEAP_SMALL_FLOOR`, default ON;
+/// `0|off|false|no` restores legacy `0` small spares under over-target / trim).
+fn parse_small_floor_enabled(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+pub(crate) fn small_floor_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_small_floor_enabled(std::env::var("LARP_TEXHEAP_SMALL_FLOOR").ok().as_deref())
+    })
+}
+
+/// Burn-in kill-switch for exponential compaction refusal/no-progress backoff
+/// (`LARP_TEXHEAP_REFUSE_BACKOFF`, default ON; `0|off|false|no` restores legacy
+/// flat `NoFit=16f` / `Rejected=8f` per-texture cooldowns with no pass backoff).
+fn parse_refuse_backoff_enabled(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+pub(crate) fn refuse_backoff_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_refuse_backoff_enabled(std::env::var("LARP_TEXHEAP_REFUSE_BACKOFF").ok().as_deref())
+    })
+}
+
+/// Returns the protected `small` spare heap floor (`1` on `low_vram` / `ultra_low_vram`
+/// unless true OOM, `CommitPressure::Critical`, device lost, UMA low host RAM,
+/// `LARP_TEXHEAP_SPARES=0`, or `LARP_TEXHEAP_SMALL_FLOOR=0`).
+/// Keeps `1 x 4 MiB` (`ultra_low_vram`) or `1 x 8 MiB` (`low_vram`) resident to
+/// eliminate synchronous 55–82 ms `CreateHeap` stalls during texture streaming.
+#[inline]
+const fn small_spare_floor(
+    low_vram: bool,
+    ultra_low_vram: bool,
+    commit_critical: bool,
+    is_oom_or_lost: bool,
+    floor_enabled: bool,
+    spare_enabled: bool,
+    uma_low_ram: bool,
+) -> usize {
+    if (low_vram || ultra_low_vram)
+        && !commit_critical
+        && !is_oom_or_lost
+        && floor_enabled
+        && spare_enabled
+        && !uma_low_ram
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Lock-free `small` spare floor query (safe under `D3D12MA::BlockVector::m_Mutex`).
+#[inline]
+fn small_spare_floor_now() -> usize {
+    let avail_ram = crate::host::available_physical_ram();
+    let is_uma = crate::host::host().and_then(|h| h.uma_classification()).unwrap_or(false);
+    let uma_low_ram = is_uma && avail_ram.is_some_and(|a| a < (512u64 << 20));
+    let commit_critical =
+        crate::commit_pressure::current() >= crate::commit_pressure::CommitPressure::Critical;
+    small_spare_floor(
+        cached_low_vram(),
+        cached_ultra_low_vram(),
+        commit_critical,
+        crate::heaps::device_lost(),
+        small_floor_enabled(),
+        spare_pool_enabled(),
+        uma_low_ram,
+    )
+}
+
+#[inline]
+const fn can_drop_from_bucket(is_small: bool, heaps_in_bucket: usize, small_floor: usize) -> bool {
+    !is_small || heaps_in_bucket > small_floor
+}
+
+#[inline]
+const fn trim_victim_key(heaps_in_bucket: usize, rtds: bool, is_small: bool) -> (usize, bool, bool) {
+    (heaps_in_bucket, rtds, !is_small)
+}
+
+#[cfg(test)]
+fn pick_trim_victim_index(buckets: &[(usize, bool, bool)], small_floor: usize) -> Option<usize> {
+    buckets
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(heaps, _, is_small))| heaps > 0 && can_drop_from_bucket(is_small, heaps, small_floor))
+        .max_by_key(|&(_, &(heaps, rtds, is_small))| trim_victim_key(heaps, rtds, is_small))
+        .map(|(i, _)| i)
+}
+
+static LAST_OOM_DRAIN_SEEN: AtomicU64 = AtomicU64::new(0);
+static LAST_OOM_COMPACT_SEEN: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn current_oom_urgent_count() -> u64 {
+    let s = crate::cardmem::trim::stats();
+    s.urgent_runs.saturating_sub(s.over_budget_urgent)
+}
+
+fn record_spare_floor_kept(source: &'static str, small_floor: usize) {
+    let kept = SPARE_FLOOR_KEPT.fetch_add(1, Ordering::Relaxed) + 1;
+    if kept == 1 || kept.is_multiple_of(32) {
+        tracing::info!(
+            target: "larp_gpu::texheap",
+            source,
+            small_floor,
+            spare_floor_kept = kept,
+            small_mb = small_block_size() >> 20,
+            low_vram = cached_low_vram(),
+            ultra_low_vram = cached_ultra_low_vram(),
+            "texheap_small_floor_kept"
+        );
+    }
+}
+
+pub(crate) fn set_compact_refusal_streak(streak: u32) {
+    COMPACT_REFUSAL_STREAK.store(streak, Ordering::Relaxed);
+}
+
+pub(crate) fn record_compact_backoff_skip(streak: u32, wait_frames: u64) {
+    COMPACT_REFUSAL_STREAK.store(streak, Ordering::Relaxed);
+    let skips = COMPACT_BACKOFF_SKIPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if skips == 1 || skips.is_multiple_of(64) {
+        tracing::info!(
+            target: "larp_gpu::texheap",
+            compact_backoff_skips = skips,
+            compact_refusal_streak = streak,
+            wait_frames,
+            refuse_backoff = refuse_backoff_enabled(),
+            "texheap_compact_refusal_backoff"
+        );
+    }
+}
+
 const TRIM_COOLDOWN_BASE_MS: u64 = 5_000;
 const TRIM_COOLDOWN_MAX_MS: u64 = 30_000;
 const TRIM_STREAK_DEBOUNCE_MS: u64 = 250;
@@ -663,6 +808,9 @@ static SPARE_MAY_GROW_DENIED: AtomicU64 = AtomicU64::new(0);
 static SPARE_CREATE_FAIL: AtomicU64 = AtomicU64::new(0);
 static SPARE_TRIM_DROPS: AtomicU64 = AtomicU64::new(0);
 static SPARE_COOLDOWN_SKIPS: AtomicU64 = AtomicU64::new(0);
+static SPARE_FLOOR_KEPT: AtomicU64 = AtomicU64::new(0);
+static COMPACT_BACKOFF_SKIPS: AtomicU64 = AtomicU64::new(0);
+static COMPACT_REFUSAL_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Excess VRAM bytes to trim off idle spare heaps (0 = no trim requested).
 static TRIM_EXCESS: AtomicU64 = AtomicU64::new(0);
 /// True while at least one known bucket is below its spare target (fast-path
@@ -1070,14 +1218,32 @@ fn bucket_can_store(
 }
 
 #[inline]
-fn adaptive_cap_bytes_for_tier(
+fn small_bucket_target_with_floor(
+    effective_base: usize,
+    low_vram: bool,
+    ultra_low_vram: bool,
+    prewarm_rtds: bool,
+    small_floor: usize,
+) -> usize {
+    small_bucket_target_for_tier(effective_base, low_vram, ultra_low_vram, prewarm_rtds).max(small_floor)
+}
+
+#[inline]
+fn adaptive_cap_bytes_with_floor(
     effective: usize,
     regular_block: u64,
     low_vram: bool,
     ultra_low_vram: bool,
     prewarm_rtds: bool,
+    small_floor: usize,
 ) -> u64 {
-    let small_bytes = (small_bucket_target_for_tier(effective, low_vram, ultra_low_vram, prewarm_rtds) as u64)
+    let small_bytes = (small_bucket_target_with_floor(
+        effective,
+        low_vram,
+        ultra_low_vram,
+        prewarm_rtds,
+        small_floor,
+    ) as u64)
         .saturating_mul(small_block_size_for(regular_block));
     let large_bytes = if prewarm_rtds && large_bucket_target_for_tier(effective, low_vram, ultra_low_vram, true) > 0 {
         2u64.saturating_mul(large_block_size_for_tier(regular_block, ultra_low_vram))
@@ -1088,6 +1254,17 @@ fn adaptive_cap_bytes_for_tier(
         .saturating_mul(regular_block)
         .saturating_add(small_bytes)
         .saturating_add(large_bytes)
+}
+
+#[inline]
+fn adaptive_cap_bytes_for_tier(
+    effective: usize,
+    regular_block: u64,
+    low_vram: bool,
+    ultra_low_vram: bool,
+    prewarm_rtds: bool,
+) -> u64 {
+    adaptive_cap_bytes_with_floor(effective, regular_block, low_vram, ultra_low_vram, prewarm_rtds, 0)
 }
 
 #[cfg(test)]
@@ -1104,15 +1281,21 @@ fn adaptive_cap_bytes(effective: usize, regular_block: u64) -> u64 {
 
 #[inline]
 fn bucket_target(spec: SpareSpec, effective_base: usize, has_rtds: bool) -> usize {
-    bucket_target_for_vram(
+    let regular_block = block_size();
+    let base = bucket_target_for_vram(
         spec,
         effective_base,
         has_rtds,
-        block_size(),
+        regular_block,
         cached_low_vram(),
         cached_ultra_low_vram(),
         prewarm_rtds_enabled(),
-    )
+    );
+    if is_small_bucket(spec, regular_block) {
+        base.max(small_spare_floor_now())
+    } else {
+        base
+    }
 }
 
 fn log_spare_stats(reason: &'static str) {
@@ -1121,6 +1304,11 @@ fn log_spare_stats(reason: &'static str) {
         reason,
         prewarm_rtds = prewarm_rtds_enabled(),
         trim_cooldown = trim_cooldown_enabled(),
+        refuse_backoff = refuse_backoff_enabled(),
+        small_floor = small_spare_floor_now(),
+        spare_floor_kept = SPARE_FLOOR_KEPT.load(Ordering::Relaxed),
+        compact_backoff_skips = COMPACT_BACKOFF_SKIPS.load(Ordering::Relaxed),
+        compact_refusal_streak = COMPACT_REFUSAL_STREAK.load(Ordering::Relaxed),
         low_vram = cached_low_vram(),
         ultra_low_vram = cached_ultra_low_vram(),
         hits_total = SPARE_HITS.load(Ordering::Relaxed),
@@ -1174,12 +1362,13 @@ pub(crate) fn maybe_trim_to_adaptive() {
         return;
     }
     let effective = effective_spare_target();
-    let cap_bytes = adaptive_cap_bytes_for_tier(
+    let cap_bytes = adaptive_cap_bytes_with_floor(
         effective,
         block_size(),
         cached_low_vram(),
         cached_ultra_low_vram(),
         prewarm_rtds_enabled(),
+        small_spare_floor_now(),
     );
     if bytes > cap_bytes
         && let Some(pool) = SPARE_POOL.get()
@@ -1243,25 +1432,48 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 }
                                 let excess = TRIM_EXCESS.swap(0, Ordering::AcqRel);
                                 if excess > 0 {
+                                    let regular_block = block_size();
+                                    let small_floor = small_spare_floor_now();
                                     let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
-                                    let drop_n = heaps_to_trim(total_heaps, excess, block_size());
+                                    let drop_n = heaps_to_trim(total_heaps, excess, regular_block);
                                     let mut to_drop = Vec::with_capacity(drop_n);
                                     let mut dropped_bytes = 0u64;
+                                    let mut floor_saved = false;
                                     for _ in 0..drop_n {
-                                        // Drop from the fullest bucket first, breaking 1-vs-1 ties in favor of
-                                        // dropping RT/DS so any single surviving emergency spare is non-RT/DS.
+                                        // Drop from the fullest bucket first, breaking ties in favor of
+                                        // dropping RT/DS and regular/large heaps before the single `small`
+                                        // spare floor (`4 MiB` on `ultra_low_vram`, `8 MiB` on `low_vram`).
                                         if let Some(b) = st
                                             .buckets
                                             .iter_mut()
-                                            .filter(|b| !b.heaps.is_empty())
-                                            .max_by_key(|b| (b.heaps.len(), is_rtds(b.spec)))
+                                            .filter(|b| {
+                                                !b.heaps.is_empty()
+                                                    && can_drop_from_bucket(
+                                                        is_small_bucket(b.spec, regular_block),
+                                                        b.heaps.len(),
+                                                        small_floor,
+                                                    )
+                                            })
+                                            .max_by_key(|b| {
+                                                trim_victim_key(
+                                                    b.heaps.len(),
+                                                    is_rtds(b.spec),
+                                                    is_small_bucket(b.spec, regular_block),
+                                                )
+                                            })
                                             && let Some(h) = b.heaps.pop()
                                         {
                                             dropped_bytes += b.spec.size;
                                             to_drop.push(h);
                                         } else {
+                                            if small_floor > 0 && total_heaps > to_drop.len() {
+                                                floor_saved = true;
+                                            }
                                             break;
                                         }
+                                    }
+                                    if floor_saved {
+                                        record_spare_floor_kept("trim_excess", small_floor);
                                     }
                                     if dropped_bytes > 0 {
                                         let _ = SPARE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
@@ -1497,13 +1709,21 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     .sum();
                                 let cooling_down =
                                     trim_cooldown_enabled() && trim_cooldown_active(crate::host::now_ms());
-                                if TRIM_EXCESS.load(Ordering::Acquire) == 0
-                                    && !cooling_down
+                                let small_floor = small_spare_floor_now();
+                                let under_pressure = TRIM_EXCESS.load(Ordering::Acquire) != 0 || cooling_down;
+                                let keep_for_small_floor = is_small_bucket(spec, regular_block)
+                                    && small_floor > 0
+                                    && st
+                                        .buckets
+                                        .iter()
+                                        .find(|b| b.spec == spec)
+                                        .is_some_and(|b| b.heaps.len() < small_floor);
+                                if (!under_pressure || keep_for_small_floor)
                                     && let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec)
                                     && bucket_can_store_for(
                                         spec,
                                         b.heaps.len(),
-                                        post_cap,
+                                        post_cap.max(if keep_for_small_floor { small_floor } else { 0 }),
                                         group_heaps,
                                         post_effective,
                                         regular_block,
@@ -1514,6 +1734,9 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     SPARE_BYTES.fetch_add(spec.size, Ordering::Relaxed);
                                     SPARE_WARMED_BY_KIND[spare_kind(spec, regular_block) as usize]
                                         .fetch_add(1, Ordering::Relaxed);
+                                    if under_pressure && keep_for_small_floor {
+                                        record_spare_floor_kept("warm_post", small_floor);
+                                    }
                                 } else {
                                     SPARE_DROPPED_POST.fetch_add(1, Ordering::Relaxed);
                                     drop_outside = Some(h);
@@ -1565,6 +1788,8 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
         let regular_block = block_size();
         let prewarm_rtds = prewarm_rtds_enabled();
+        let small_floor = small_spare_floor_now();
+        let is_small = is_small_bucket(spec, regular_block);
         let group_heaps: usize = st
             .buckets
             .iter()
@@ -1573,21 +1798,35 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
             .sum();
         let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
         let cap = bucket_target(spec, effective, has_rtds);
-        if under_target
-            && let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec)
+        let bucket_idx = st.buckets.iter().position(|b| b.spec == spec).or_else(|| {
+            if is_small && small_floor > 0 && st.buckets.len() < 8 {
+                st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0 });
+                Some(st.buckets.len() - 1)
+            } else {
+                None
+            }
+        });
+        let keep_for_small_floor = is_small
+            && small_floor > 0
+            && bucket_idx.is_some_and(|i| st.buckets[i].heaps.len() < small_floor);
+        if (under_target || keep_for_small_floor)
+            && let Some(i) = bucket_idx
             && bucket_can_store_for(
                 spec,
-                b.heaps.len(),
-                cap,
+                st.buckets[i].heaps.len(),
+                cap.max(if keep_for_small_floor { small_floor } else { 0 }),
                 group_heaps,
                 effective,
                 regular_block,
                 prewarm_rtds,
             )
         {
-            b.heaps.push(heap);
+            st.buckets[i].heaps.push(heap);
             SPARE_BYTES.fetch_add(spec.size, Ordering::Relaxed);
             SPARE_RECYCLED.fetch_add(1, Ordering::Relaxed);
+            if !under_target && keep_for_small_floor {
+                record_spare_floor_kept("return_heap", small_floor);
+            }
             false
         } else {
             st.garbage.push(heap);
@@ -1713,6 +1952,8 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
                     cooldown_skips = SPARE_COOLDOWN_SKIPS.load(Ordering::Relaxed),
                     low_vram = cached_low_vram(),
                     ultra_low_vram = cached_ultra_low_vram(),
+                    small_floor = small_spare_floor_now(),
+                    spare_floor_kept = SPARE_FLOOR_KEPT.load(Ordering::Relaxed),
                     prewarm_rtds,
                     may_grow = LAST_MAY_GROW.load(Ordering::Relaxed),
                     "texheap_spare_miss: synchronous CreateHeap fallback"
@@ -2336,7 +2577,14 @@ fn preseed_boot_spares(block: u64) {
     let ultra_low_blocks = ultra_low_blocks_active();
     let small = small_block_size_for(block);
     let large = large_block_size_for_tier(block, ultra_low_blocks);
-    let small_cap = small_bucket_target_for_tier(effective, low_vram, ultra_low_vram, prewarm_rtds);
+    let small_floor = small_spare_floor_now();
+    let small_cap = small_bucket_target_with_floor(
+        effective,
+        low_vram,
+        ultra_low_vram,
+        prewarm_rtds,
+        small_floor,
+    );
     let large_cap = large_bucket_target_for_tier(effective, low_vram, ultra_low_vram, prewarm_rtds);
     let rtds_spec = SpareSpec {
         size: block,
@@ -2375,12 +2623,20 @@ fn preseed_boot_spares(block: u64) {
     BOOT_LOGGED.call_once(|| {
         let reg_rtds_cap =
             bucket_target_for_vram(rtds_spec, effective, true, block, low_vram, ultra_low_vram, prewarm_rtds);
-        let cap_mb =
-            adaptive_cap_bytes_for_tier(effective, block, low_vram, ultra_low_vram, prewarm_rtds) >> 20;
+        let cap_mb = adaptive_cap_bytes_with_floor(
+            effective,
+            block,
+            low_vram,
+            ultra_low_vram,
+            prewarm_rtds,
+            small_floor,
+        ) >> 20;
         tracing::info!(
             target: "larp_gpu::texheap",
             prewarm_rtds,
             trim_cooldown = trim_cooldown_enabled(),
+            refuse_backoff = refuse_backoff_enabled(),
+            small_floor,
             low_vram,
             ultra_low_vram,
             ultra_low_blocks,
@@ -2839,31 +3095,59 @@ pub(crate) fn block_usage() -> Option<[u64; 4]> {
 
 /// Synchronously drains idle pre-warmed spare texture heaps (down to `keep`
 /// heaps) and pending garbage off-lock for emergency `E_OUTOFMEMORY` reclaim.
-/// Uses `try_lock` so it is always deadlock-free; returns bytes released.
+/// During routine `OverBudget` ticks (not true `trim_urgent()` OOM and not
+/// `CommitPressure::Critical`), retains the single `small` spare floor (`4 MiB`
+/// on `ultra_low_vram`, `8 MiB` on `low_vram`) to avoid repeated 55–82 ms
+/// synchronous `CreateHeap` stalls. Uses `try_lock` so it is always deadlock-free.
 pub(crate) fn drain_spares_now(keep: usize) -> u64 {
     let Some(pool) = SPARE_POOL.get() else {
         return 0;
     };
-    let (to_drop, garbage, dropped_bytes) = {
+    let oom_now = current_oom_urgent_count();
+    let (to_drop, garbage, dropped_bytes, floor_saved, small_floor) = {
         let Ok(mut st) = pool.state.try_lock() else {
             return 0;
         };
+        let is_oom = oom_now > LAST_OOM_DRAIN_SEEN.fetch_max(oom_now, Ordering::AcqRel);
+        let small_floor = if keep > 0 || is_oom {
+            0
+        } else {
+            small_spare_floor_now()
+        };
+        let regular_block = block_size();
         let garbage = std::mem::take(&mut st.garbage);
         let mut total: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
         let mut to_drop = Vec::new();
         let mut dropped_bytes = 0u64;
+        let mut floor_saved = false;
         while total > keep {
             if let Some(b) = st
                 .buckets
                 .iter_mut()
-                .filter(|b| !b.heaps.is_empty())
-                .max_by_key(|b| (b.heaps.len(), is_rtds(b.spec)))
+                .filter(|b| {
+                    !b.heaps.is_empty()
+                        && can_drop_from_bucket(
+                            is_small_bucket(b.spec, regular_block),
+                            b.heaps.len(),
+                            small_floor,
+                        )
+                })
+                .max_by_key(|b| {
+                    trim_victim_key(
+                        b.heaps.len(),
+                        is_rtds(b.spec),
+                        is_small_bucket(b.spec, regular_block),
+                    )
+                })
                 && let Some(h) = b.heaps.pop()
             {
                 dropped_bytes = dropped_bytes.saturating_add(b.spec.size);
                 to_drop.push(h);
                 total -= 1;
             } else {
+                if small_floor > 0 && total > keep {
+                    floor_saved = true;
+                }
                 break;
             }
         }
@@ -2874,8 +3158,11 @@ pub(crate) fn drain_spares_now(keep: usize) -> u64 {
                 Some(cur.saturating_sub(dropped_bytes))
             });
         }
-        (to_drop, garbage, dropped_bytes)
+        (to_drop, garbage, dropped_bytes, floor_saved, small_floor)
     };
+    if floor_saved {
+        record_spare_floor_kept("drain_spares_now", small_floor);
+    }
     drop(garbage);
     drop(to_drop);
     dropped_bytes
@@ -2917,9 +3204,11 @@ pub(crate) const fn compact_limits(card_over: bool) -> (u64, usize, u32) {
     }
 }
 
-/// Lock-free wake flag for `CompactionGate` when a pooled texture is freed
-/// under `MIPS` (`51-larp-battlemage e6533d5`).
+/// Lock-free wake flags for `CompactionGate` when a pooled texture is freed
+/// under `MIPS` (`51-larp-battlemage e6533d5`) or on urgent OOM wake.
 static POOLED_FREED: AtomicBool = AtomicBool::new(false);
+static POOLED_FREED_BYTES: AtomicU64 = AtomicU64::new(0);
+static COMPACT_OOM_RESET: AtomicBool = AtomicBool::new(false);
 
 #[allow(dead_code)]
 #[inline]
@@ -2927,19 +3216,76 @@ pub(crate) fn notify_pooled_release() {
     POOLED_FREED.store(true, Ordering::Relaxed);
 }
 
+/// Records pooled bytes released/evicted so compaction refusal backoff resets
+/// only after meaningful VRAM (`>= block_size()`) opens up, not on tiny 4 KiB churn.
+#[inline]
+pub(crate) fn notify_pooled_release_bytes(bytes: u64) {
+    POOLED_FREED.store(true, Ordering::Relaxed);
+    if bytes > 0 {
+        POOLED_FREED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Consumes accumulated freed bytes once they reach `threshold` (returning `true`
+/// and resetting the accumulator).
+#[inline]
+pub(crate) fn take_significant_pooled_freed(threshold: u64) -> bool {
+    if threshold == 0 {
+        return false;
+    }
+    let cur = POOLED_FREED_BYTES.load(Ordering::Relaxed);
+    if cur < threshold {
+        return false;
+    }
+    POOLED_FREED_BYTES.swap(0, Ordering::AcqRel) >= threshold
+}
+
 /// Wakes the compaction scheduler on the next `check_compaction` pass (e.g.
-/// from `cardmem::trim` when pressure spikes). Reuses `POOLED_FREED` so the
-/// hot path pays zero extra atomic reads.
+/// from `cardmem::trim` when pressure escalates or on OOM) and requests an
+/// immediate refusal-backoff reset.
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn wake_compaction() {
+    COMPACT_OOM_RESET.store(true, Ordering::Release);
     notify_pooled_release();
+}
+
+/// Returns `true` when an urgent wake or real `E_OUTOFMEMORY` `trim_urgent()`
+/// occurred since the last compaction check.
+#[inline]
+pub(crate) fn take_compact_oom_reset() -> bool {
+    let wake = COMPACT_OOM_RESET.swap(false, Ordering::AcqRel);
+    let oom_now = current_oom_urgent_count();
+    let oom = oom_now > LAST_OOM_COMPACT_SEEN.fetch_max(oom_now, Ordering::AcqRel);
+    wake || oom
 }
 
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn take_pooled_freed() -> bool {
     POOLED_FREED.swap(false, Ordering::Relaxed)
+}
+
+/// Exponential refusal/no-progress cooldown backoff (`32 -> 64 -> 128 -> 256 -> 512` frames).
+pub(crate) const REFUSAL_BACKOFF_BASE: u64 = 32;
+pub(crate) const REFUSAL_BACKOFF_MAX: u64 = 512;
+/// Minimum bytes relocated in a pass with refusals to count as real reclamation progress.
+pub(crate) const COMPACT_PROGRESS_RESET_BYTES: u64 = 1 << 20;
+
+#[inline]
+pub(crate) const fn refusal_backoff_frames(streak: u32) -> u64 {
+    if streak == 0 {
+        0
+    } else {
+        let raw_shift = streak - 1;
+        let shift = if raw_shift > 4 { 4 } else { raw_shift };
+        let frames = REFUSAL_BACKOFF_BASE.saturating_mul(1u64 << shift);
+        if frames > REFUSAL_BACKOFF_MAX {
+            REFUSAL_BACKOFF_MAX
+        } else {
+            frames
+        }
+    }
 }
 
 /// Minimum frame cooldown between compaction scans even when `moved > 0`,
@@ -2951,8 +3297,9 @@ pub(crate) const MIN_SCAN_GAP_OVER_ULTRA_LOW: u64 = 8;
 pub(crate) const MIN_SCAN_GAP_OVER: u64 = 32;
 pub(crate) const MIN_SCAN_GAP_NORMAL: u64 = 96;
 
-/// Flight-gated compaction scheduler with minimum frame cooldown and
-/// 1..=64-frame exponential backoff on empty scans (`51-larp-battlemage e6533d5`).
+/// Flight-gated compaction scheduler with minimum frame cooldown,
+/// 1..=64-frame exponential backoff on empty scans (`51-larp-battlemage e6533d5`),
+/// and 32..=512-frame exponential backoff on futile refusal passes.
 /// Exposed for `mips.rs` to wire.
 #[allow(dead_code)]
 #[derive(Default)]
@@ -2964,6 +3311,9 @@ pub(crate) struct CompactionGate {
     ultra_low_vram: bool,
     skip_frames: u64,
     retry_at: u64,
+    refusal_streak: u32,
+    last_blocks: u64,
+    has_blocks: bool,
 }
 
 #[allow(dead_code)]
@@ -2971,6 +3321,16 @@ impl CompactionGate {
     #[inline]
     pub(crate) fn set_ultra_low_vram(&mut self, ultra_low_vram: bool) {
         self.ultra_low_vram = ultra_low_vram;
+    }
+
+    #[inline]
+    pub(crate) fn refusal_streak(&self) -> u32 {
+        self.refusal_streak
+    }
+
+    #[inline]
+    pub(crate) fn retry_at(&self) -> u64 {
+        self.retry_at
     }
 
     #[inline]
@@ -2982,7 +3342,20 @@ impl CompactionGate {
         }
     }
 
+    /// Returns `true` when pooled block count strictly dropped (a heap was freed).
+    pub(crate) fn note_block_count(&mut self, blocks: u64) -> bool {
+        let freed = self.has_blocks && blocks < self.last_blocks;
+        self.last_blocks = blocks;
+        self.has_blocks = true;
+        freed
+    }
+
     pub(crate) fn notify_freed(&mut self) {
+        // Tiny single-texture releases must not defeat active futile-refusal backoff;
+        // use `notify_significant_free()` / `notify_heap_freed()` / `notify_oom()`.
+        if self.refusal_streak > 0 {
+            return;
+        }
         self.skip_frames = 0;
         if self.has_scanned && self.retry_at != 0 {
             let floor = self
@@ -2992,10 +3365,31 @@ impl CompactionGate {
         }
     }
 
+    pub(crate) fn notify_significant_free(&mut self) {
+        self.refusal_streak = 0;
+        self.skip_frames = 0;
+        if self.has_scanned && self.retry_at != 0 {
+            let floor = self
+                .last_scan_frame
+                .saturating_add(Self::min_gap(self.was_over, self.ultra_low_vram));
+            self.retry_at = floor;
+        }
+    }
+
+    pub(crate) fn notify_heap_freed(&mut self) {
+        self.notify_significant_free();
+    }
+
+    pub(crate) fn notify_oom(&mut self) {
+        self.refusal_streak = 0;
+        self.skip_frames = 0;
+        self.retry_at = 0;
+    }
+
     pub(crate) fn ready(&mut self, frame: u64, finished: u64, card_over: bool) -> bool {
         let rising_over = card_over && !self.was_over;
         self.was_over = card_over;
-        if rising_over {
+        if rising_over && self.refusal_streak == 0 {
             self.skip_frames = 0;
             self.retry_at = 0;
         }
@@ -3003,11 +3397,42 @@ impl CompactionGate {
     }
 
     pub(crate) fn scanned(&mut self, frame: u64, flight: u64, moved: usize) {
+        self.scanned_with_refusals(frame, flight, moved, 0, 0, false);
+    }
+
+    pub(crate) fn scanned_with_refusals(
+        &mut self,
+        frame: u64,
+        flight: u64,
+        moved: usize,
+        moved_bytes: u64,
+        refused: u32,
+        backoff_enabled: bool,
+    ) {
         self.last_scan_frame = frame;
         self.has_scanned = true;
         let min_gap = Self::min_gap(self.was_over, self.ultra_low_vram);
+        let progress = moved > 0 && (refused == 0 || moved_bytes >= COMPACT_PROGRESS_RESET_BYTES);
+        if backoff_enabled && refused > 0 {
+            if progress {
+                self.last_compact_flight = flight;
+                self.refusal_streak = 0;
+                self.skip_frames = 0;
+                self.retry_at = frame.saturating_add(min_gap);
+            } else {
+                if moved > 0 {
+                    self.last_compact_flight = flight;
+                }
+                self.refusal_streak = self.refusal_streak.saturating_add(1).min(32);
+                let backoff = refusal_backoff_frames(self.refusal_streak);
+                self.skip_frames = 0;
+                self.retry_at = frame.saturating_add(backoff.max(min_gap));
+            }
+            return;
+        }
         if moved > 0 {
             self.last_compact_flight = flight;
+            self.refusal_streak = 0;
             self.skip_frames = 0;
             self.retry_at = frame.saturating_add(min_gap);
         } else {
@@ -4007,5 +4432,168 @@ mod tests {
         gate.scanned(10, 2, 1);
         assert!(!gate.ready(17, 2, true));
         assert!(gate.ready(18, 2, true));
+    }
+
+    #[test]
+    fn refusal_backoff_escalates_and_resets_on_progress_free_heap_or_oom() {
+        use super::{
+            COMPACT_PROGRESS_RESET_BYTES, CompactionGate, MIN_SCAN_GAP_OVER_ULTRA_LOW,
+            REFUSAL_BACKOFF_BASE, REFUSAL_BACKOFF_MAX, notify_pooled_release_bytes,
+            parse_refuse_backoff_enabled, refusal_backoff_frames, take_significant_pooled_freed,
+        };
+
+        assert!(parse_refuse_backoff_enabled(None));
+        assert!(parse_refuse_backoff_enabled(Some("1")));
+        assert!(parse_refuse_backoff_enabled(Some("on")));
+        assert!(!parse_refuse_backoff_enabled(Some("0")));
+        assert!(!parse_refuse_backoff_enabled(Some("off")));
+        assert!(!parse_refuse_backoff_enabled(Some("FALSE")));
+        assert!(!parse_refuse_backoff_enabled(Some("no")));
+
+        assert_eq!(refusal_backoff_frames(0), 0);
+        assert_eq!(refusal_backoff_frames(1), REFUSAL_BACKOFF_BASE);
+        assert_eq!(refusal_backoff_frames(2), 64);
+        assert_eq!(refusal_backoff_frames(3), 128);
+        assert_eq!(refusal_backoff_frames(4), 256);
+        assert_eq!(refusal_backoff_frames(5), REFUSAL_BACKOFF_MAX);
+        assert_eq!(refusal_backoff_frames(9), REFUSAL_BACKOFF_MAX);
+
+        let mut gate = CompactionGate::default();
+        gate.set_ultra_low_vram(true);
+        let mut frame = 100u64;
+        for (i, expected_wait) in [32u64, 64, 128, 256, 512, 512].into_iter().enumerate() {
+            assert!(gate.ready(frame, 10, true));
+            gate.scanned_with_refusals(frame, 10, 0, 0, 8, true);
+            assert_eq!(gate.refusal_streak(), (i + 1) as u32);
+            // Tiny single-texture release must not cancel refusal backoff.
+            gate.notify_freed();
+            assert!(!gate.ready(frame + expected_wait - 1, 10, true));
+            // Oscillating card_over (false -> true) must not bypass active refusal backoff.
+            assert!(!gate.ready(frame + expected_wait - 1, 10, false));
+            assert!(!gate.ready(frame + expected_wait - 1, 10, true));
+            frame += expected_wait;
+        }
+        // Low-yield pass (1 tiny 64 KiB move + 8 refusals) keeps escalating.
+        assert!(gate.ready(frame, 10, true));
+        gate.scanned_with_refusals(frame, 11, 1, 64 << 10, 8, true);
+        assert_eq!(gate.refusal_streak(), 7);
+        assert!(!gate.ready(frame + REFUSAL_BACKOFF_MAX - 1, 11, true));
+        frame += REFUSAL_BACKOFF_MAX;
+
+        // Reclaiming >= 1 MiB resets refusal streak immediately.
+        assert!(gate.ready(frame, 11, true));
+        gate.scanned_with_refusals(frame, 12, 4, COMPACT_PROGRESS_RESET_BYTES, 8, true);
+        assert_eq!(gate.refusal_streak(), 0);
+        assert!(gate.ready(frame + MIN_SCAN_GAP_OVER_ULTRA_LOW, 12, true));
+
+        // Clean move (refused == 0) resets refusal streak immediately.
+        gate.scanned_with_refusals(frame, 12, 0, 0, 8, true);
+        assert_eq!(gate.refusal_streak(), 1);
+        gate.scanned_with_refusals(frame + 32, 13, 1, 4096, 0, true);
+        assert_eq!(gate.refusal_streak(), 0);
+
+        // Significant free (evicted >= block) resets refusal streak and enforces min_gap floor.
+        let f2 = frame + 100;
+        gate.scanned_with_refusals(f2, 13, 0, 0, 8, true);
+        gate.scanned_with_refusals(f2 + 32, 13, 0, 0, 8, true);
+        assert_eq!(gate.refusal_streak(), 2);
+        gate.notify_significant_free();
+        assert_eq!(gate.refusal_streak(), 0);
+        assert!(gate.ready(f2 + 32 + MIN_SCAN_GAP_OVER_ULTRA_LOW, 13, true));
+
+        // Freeing a heap (block count strictly dropped) resets refusal streak.
+        assert!(!gate.note_block_count(10));
+        assert!(!gate.note_block_count(10));
+        assert!(gate.note_block_count(9));
+        gate.scanned_with_refusals(f2 + 200, 13, 0, 0, 8, true);
+        assert_eq!(gate.refusal_streak(), 1);
+        gate.notify_heap_freed();
+        assert_eq!(gate.refusal_streak(), 0);
+
+        // OOM resets refusal streak and retry_at to 0 immediately.
+        gate.scanned_with_refusals(f2 + 300, 13, 0, 0, 8, true);
+        assert_eq!(gate.refusal_streak(), 1);
+        gate.notify_oom();
+        assert_eq!(gate.refusal_streak(), 0);
+        assert!(gate.ready(f2 + 301, 13, true));
+
+        // Kill-switch off (`backoff_enabled = false`) keeps legacy empty-scan backoff (no refusal streak).
+        let mut off_gate = CompactionGate::default();
+        off_gate.set_ultra_low_vram(true);
+        off_gate.scanned_with_refusals(10, 1, 0, 0, 8, false);
+        assert_eq!(off_gate.refusal_streak(), 0);
+        assert!(off_gate.ready(10 + MIN_SCAN_GAP_OVER_ULTRA_LOW, 1, true));
+
+        // POOLED_FREED_BYTES threshold ignores tiny churn and triggers once >= threshold.
+        super::POOLED_FREED_BYTES.store(0, std::sync::atomic::Ordering::Release);
+        notify_pooled_release_bytes(64 << 10);
+        assert!(!take_significant_pooled_freed(8 << 20));
+        notify_pooled_release_bytes(8 << 20);
+        assert!(take_significant_pooled_freed(8 << 20));
+        assert!(!take_significant_pooled_freed(8 << 20));
+    }
+
+    #[test]
+    fn small_spare_floor_protects_low_vram_and_drops_on_oom() {
+        use super::{
+            adaptive_cap_bytes_with_floor, can_drop_from_bucket, parse_small_floor_enabled,
+            pick_trim_victim_index, small_bucket_target_with_floor, small_spare_floor,
+        };
+
+        const MIB: u64 = 1024 * 1024;
+        assert!(parse_small_floor_enabled(None));
+        assert!(parse_small_floor_enabled(Some("1")));
+        assert!(parse_small_floor_enabled(Some("on")));
+        assert!(!parse_small_floor_enabled(Some("0")));
+        assert!(!parse_small_floor_enabled(Some("off")));
+        assert!(!parse_small_floor_enabled(Some("FALSE")));
+        assert!(!parse_small_floor_enabled(Some("no")));
+
+        // ultra_low_vram (3 GB) and low_vram (8 GB) keep 1 small spare under normal / over-target pressure.
+        assert_eq!(small_spare_floor(false, true, false, false, true, true, false), 1);
+        assert_eq!(small_spare_floor(true, false, false, false, true, true, false), 1);
+        assert_eq!(small_spare_floor(true, true, false, false, true, true, false), 1);
+        // 12 GB+ stays unchanged (0 floor).
+        assert_eq!(small_spare_floor(false, false, false, false, true, true, false), 0);
+        // Drops to 0 on CommitPressure::Critical, OOM/device_lost, kill-switch off, spares=0, or UMA low RAM.
+        assert_eq!(small_spare_floor(true, true, true, false, true, true, false), 0);
+        assert_eq!(small_spare_floor(true, true, false, true, true, true, false), 0);
+        assert_eq!(small_spare_floor(true, true, false, false, false, true, false), 0);
+        assert_eq!(small_spare_floor(true, true, false, false, true, false, false), 0);
+        assert_eq!(small_spare_floor(true, true, false, false, true, true, true), 0);
+
+        // On ultra_low_vram (8/4 MiB blocks), effective=0/1 retains exactly 1x 4 MiB small spare.
+        assert_eq!(small_bucket_target_with_floor(0, true, true, true, 1), 1);
+        assert_eq!(small_bucket_target_with_floor(1, true, true, true, 1), 1);
+        assert_eq!(small_bucket_target_with_floor(2, true, true, true, 1), 1);
+        assert_eq!(adaptive_cap_bytes_with_floor(0, 8 * MIB, true, true, true, 1), 4 * MIB);
+        assert_eq!(adaptive_cap_bytes_with_floor(1, 8 * MIB, true, true, true, 1), 12 * MIB);
+        // On low_vram 8 GB (32/8 MiB blocks), effective=0..=3 retains 1x 8 MiB small spare.
+        assert_eq!(small_bucket_target_with_floor(0, true, false, true, 1), 1);
+        assert_eq!(small_bucket_target_with_floor(3, true, false, true, 1), 1);
+        assert_eq!(small_bucket_target_with_floor(6, true, false, true, 1), 2);
+        assert_eq!(adaptive_cap_bytes_with_floor(0, 32 * MIB, true, false, true, 1), 8 * MIB);
+        // True OOM (floor=0) returns 0 MiB.
+        assert_eq!(adaptive_cap_bytes_with_floor(0, 8 * MIB, true, true, true, 0), 0);
+        assert_eq!(adaptive_cap_bytes_with_floor(0, 32 * MIB, true, false, true, 0), 0);
+
+        // Trim victim selection drops RT/DS and regular before small, and protects last small spare when floor=1.
+        assert!(can_drop_from_bucket(false, 1, 1));
+        assert!(!can_drop_from_bucket(true, 1, 1));
+        assert!(can_drop_from_bucket(true, 2, 1));
+        assert!(can_drop_from_bucket(true, 1, 0));
+
+        // `[reg_non_rtds(1), small(1)]`: picks reg (0) over small (1).
+        assert_eq!(pick_trim_victim_index(&[(1, false, false), (1, false, true)], 1), Some(0));
+        // `[rtds(1), reg_non_rtds(1), small(1)]`: picks rtds (0) first.
+        assert_eq!(
+            pick_trim_victim_index(&[(1, true, false), (1, false, false), (1, false, true)], 1),
+            Some(0)
+        );
+        // `[small(1)]`: protected under normal/over-budget (floor=1), dropped on OOM (floor=0).
+        assert_eq!(pick_trim_victim_index(&[(1, false, true)], 1), None);
+        assert_eq!(pick_trim_victim_index(&[(1, false, true)], 0), Some(0));
+        // `[small(2)]`: drops down to 1 under floor=1.
+        assert_eq!(pick_trim_victim_index(&[(2, false, true)], 1), Some(0));
     }
 }
