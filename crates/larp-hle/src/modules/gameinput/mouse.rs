@@ -593,6 +593,9 @@ static SMOOTH_STEERING_MS_BITS: AtomicU32 = AtomicU32::new(0);
 /// `#5553` Soft trigger multiplier (`soft_trigger_scale`, default 0.45).
 const DEFAULT_SOFT_TRIGGER_SCALE: f32 = 0.45;
 static SOFT_TRIGGER_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
+/// `walk_scale` / `LARP_WALK_SCALE`: left-stick length while `walk` is held.
+const DEFAULT_WALK_SCALE: f32 = 0.4;
+static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 /// `#6034` Bike/boat wheel phone-back gate (`wheel_phone_back`, default ON).
 static WHEEL_PHONE_BACK: AtomicBool = AtomicBool::new(true);
 /// Non-map menu mouse released capture (`menumouse`).
@@ -1152,6 +1155,13 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "L",
     },
     ControlMeta {
+        key: "walk",
+        aliases: &["walk_key"],
+        label: "Walk (hold)",
+        about: "Hold to walk slowly: the left stick is shortened to walk_scale (LARP_WALK_SCALE, 0.4). Unbound unless set here or by LARP_WALK_KEY.",
+        default_text: "none",
+    },
+    ControlMeta {
         key: "soft_trigger",
         aliases: &["softtrigger"],
         label: "Soft trigger modifier",
@@ -1362,6 +1372,9 @@ struct Bindings {
     right_stick_down: Vec<u8>,
     right_stick_left: Vec<u8>,
     right_stick_right: Vec<u8>,
+    /// Held: walk slowly (left stick shortened to `walk_scale`). Unbound unless
+    /// `walk` in `controls.ini` or `LARP_WALK_KEY` names keys.
+    walk_vks: Vec<u8>,
     /// Keys that scale active LT/RT to partial trigger deflection (`#5553`, e.g. vault cracking).
     soft_trigger_vks: Vec<u8>,
     /// Independent analog LT/RT ramp keys (`01-vodka`, defaults `U` / `O`).
@@ -1396,6 +1409,7 @@ impl Bindings {
             || self.right_stick_down.contains(&vk)
             || self.right_stick_left.contains(&vk)
             || self.right_stick_right.contains(&vk)
+            || self.walk_vks.contains(&vk)
             || self.soft_trigger_vks.contains(&vk)
             || self.analog_lt_vk == vk
             || self.analog_rt_vk == vk
@@ -1702,6 +1716,7 @@ struct LiveStore {
     scope_zoom: bool,
     keyboard_layout: KeyboardLayout,
     smooth_steering_ms: Option<f32>,
+    walk_scale: f32,
     soft_trigger_scale: f32,
     wheel_phone_back: bool,
     vehicle_auto_center: AutoCenterMode,
@@ -1729,6 +1744,47 @@ fn default_controls_save_path() -> PathBuf {
         }
     }
     PathBuf::from("controls.ini")
+}
+
+fn parse_walk_scale(raw: &str) -> Option<f32> {
+    let text = raw.trim();
+    let (num, pct) = match text.strip_suffix('%') {
+        Some(n) => (n.trim_end(), true),
+        None => (text, false),
+    };
+    let parsed = num.parse::<f32>().ok().filter(|v| v.is_finite())?;
+    let val = if pct { parsed / 100.0 } else { parsed };
+    Some(val.clamp(0.1, 0.95))
+}
+
+fn walk_keys_with_env(custom: &HashMap<String, String>, env_key: Option<&str>) -> Vec<u8> {
+    let raw = custom
+        .get("walk")
+        .or_else(|| custom.get("walk_key"))
+        .map(String::as_str)
+        .or(env_key)
+        .unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("unbound")
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        if let Some(vk) = parse_vk(part.trim())
+            && !out.contains(&vk)
+        {
+            out.push(vk);
+        }
+    }
+    out
+}
+
+fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
+    let env = std::env::var("LARP_WALK_KEY").ok();
+    walk_keys_with_env(custom, env.as_deref())
 }
 
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
@@ -1906,6 +1962,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         right_stick_down: key_for(&["right_stick_down", "rightstickdown"], b'K'),
         right_stick_left: key_for(&["right_stick_left", "rightstickleft"], b'J'),
         right_stick_right: key_for(&["right_stick_right", "rightstickright"], b'L'),
+        walk_vks: walk_keys(custom),
         soft_trigger_vks: {
             let mut v = Vec::new();
             for name in ["soft_trigger", "softtrigger"] {
@@ -2038,6 +2095,7 @@ fn sync_atomics(s: &LiveStore) {
     SCOPE_WHEEL_ZOOM.store(s.scope_zoom, Ordering::Relaxed);
     KEYBOARD_LAYOUT.store(s.keyboard_layout as u8, Ordering::Relaxed);
     set_smooth_steering_ms(s.smooth_steering_ms);
+    WALK_SCALE_BITS.store(s.walk_scale.to_bits(), Ordering::Relaxed);
     SOFT_TRIGGER_SCALE_BITS.store(s.soft_trigger_scale.to_bits(), Ordering::Relaxed);
     WHEEL_PHONE_BACK.store(s.wheel_phone_back, Ordering::Relaxed);
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
@@ -2082,6 +2140,10 @@ fn store() -> &'static Mutex<LiveStore> {
         let mut smooth_steering_ms = std::env::var("LARP_SMOOTH_STEERING")
             .ok()
             .and_then(|v| parse_smooth_steering_ms(&v));
+        let mut walk_scale = std::env::var("LARP_WALK_SCALE")
+            .ok()
+            .and_then(|v| parse_walk_scale(&v))
+            .unwrap_or(DEFAULT_WALK_SCALE);
         let mut soft_trigger_scale = DEFAULT_SOFT_TRIGGER_SCALE;
         let mut wheel_phone_back = true;
         let mut auto_center = std::env::var("LARP_VEHICLE_AUTO_CENTER")
@@ -2171,6 +2233,9 @@ fn store() -> &'static Mutex<LiveStore> {
         {
             smooth_steering_ms = parse_smooth_steering_ms(v);
         }
+        if let Some(v) = custom.get("walk_scale").and_then(|s| parse_walk_scale(s)) {
+            walk_scale = v;
+        }
         if let Some(v) = custom.get("soft_trigger_scale").and_then(|s| s.parse::<f32>().ok())
             && v.is_finite()
         {
@@ -2200,6 +2265,8 @@ fn store() -> &'static Mutex<LiveStore> {
             invert_y,
             wheel_invert = wheel_inv,
             binds = bindings.buttons.len(),
+            walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
+            walk_scale,
             "mouse & keyboard config ready"
         );
 
@@ -2217,6 +2284,7 @@ fn store() -> &'static Mutex<LiveStore> {
             scope_zoom,
             keyboard_layout,
             smooth_steering_ms,
+            walk_scale,
             soft_trigger_scale,
             wheel_phone_back,
             vehicle_auto_center: auto_center,
@@ -2442,6 +2510,14 @@ pub(crate) fn set_smooth_steering_setting(ms: Option<f32>) -> Result<PathBuf, St
     })
 }
 
+pub(crate) fn walk_scale() -> f32 {
+    let _ = load_config();
+    match WALK_SCALE_BITS.load(Ordering::Relaxed) {
+        0 => DEFAULT_WALK_SCALE,
+        bits => f32::from_bits(bits).clamp(0.1, 0.95),
+    }
+}
+
 pub(crate) fn soft_trigger_scale() -> f32 {
     let _ = load_config();
     match SOFT_TRIGGER_SCALE_BITS.load(Ordering::Relaxed) {
@@ -2602,6 +2678,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.scope_zoom = true;
         s.keyboard_layout = KeyboardLayout::Auto;
         s.smooth_steering_ms = None;
+        s.walk_scale = DEFAULT_WALK_SCALE;
         s.soft_trigger_scale = DEFAULT_SOFT_TRIGGER_SCALE;
         s.wheel_phone_back = true;
         s.vehicle_auto_center = AutoCenterMode::On;
@@ -2628,6 +2705,7 @@ pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
         s.scope_zoom = true;
         s.keyboard_layout = KeyboardLayout::Auto;
         s.smooth_steering_ms = None;
+        s.walk_scale = DEFAULT_WALK_SCALE;
         s.soft_trigger_scale = DEFAULT_SOFT_TRIGGER_SCALE;
         s.wheel_phone_back = true;
         s.vehicle_auto_center = AutoCenterMode::On;
@@ -2674,7 +2752,9 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     };
     let one = |vk: u8| if vk != 0 { vec![vk] } else { Vec::new() };
     let mouse_claimed = |vk: u8| {
-        cfg.buttons.iter().any(|&(k, _)| k == vk) || cfg.focus_vks.contains(&vk)
+        cfg.buttons.iter().any(|&(k, _)| k == vk)
+            || cfg.focus_vks.contains(&vk)
+            || cfg.walk_vks.contains(&vk)
     };
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
         if mouse_claimed(vk) {
@@ -3785,6 +3865,21 @@ fn step_smooth_steering(state: &mut SteerState, target: f32, now_us: u64, ramp_m
     }
 }
 
+/// Shortens the left stick to `scale` (preserving direction) while walking
+/// (`02-larpcity`, `01-vodka`, `12-funk-larp`, GPL-3.0-or-later).
+fn apply_walk_stick(held: bool, scale: f32, left_x: &mut f32, left_y: &mut f32) {
+    if !held {
+        return;
+    }
+    let len = left_x.hypot(*left_y);
+    if len <= 0.001 {
+        return;
+    }
+    let s = scale.clamp(0.1, 0.95);
+    *left_x = *left_x / len * s;
+    *left_y = *left_y / len * s;
+}
+
 /// `#5553`: Scales active LT/RT while `soft_trigger` is held (e.g. vault cracking).
 fn apply_soft_trigger(held: bool, scale: f32, left_trigger: &mut f32, right_trigger: &mut f32) {
     if !held {
@@ -4629,6 +4724,7 @@ fn eval_buttons_latched(
             || cfg.right_stick_down.contains(&vk)
             || cfg.right_stick_left.contains(&vk)
             || cfg.right_stick_right.contains(&vk)
+            || cfg.walk_vks.contains(&vk)
             || cfg.soft_trigger_vks.contains(&vk)
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
@@ -4911,6 +5007,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let mut left_y = on(cfg.move_up) - on(cfg.move_down);
     let mut left_x = on(cfg.move_right) - on(cfg.move_left);
+    if !driving
+        && !flying
+        && !ui_or_wheel
+        && !minigame_active
+        && !rs_mouse_held
+        && any_bound_vk_held(keys, mb, &cfg.walk_vks)
+    {
+        apply_walk_stick(true, walk_scale(), &mut left_x, &mut left_y);
+    }
     if driving {
         apply_driving_overrides(
             &cfg,
@@ -5227,6 +5332,7 @@ mod tests {
             right_stick_down: vec![b'K'],
             right_stick_left: vec![b'J'],
             right_stick_right: vec![b'L'],
+            walk_vks: Vec::new(),
             soft_trigger_vks: Vec::new(),
             analog_lt_vk: b'U',
             analog_rt_vk: b'O',
@@ -5487,6 +5593,35 @@ mod tests {
         let (mut lt, mut rt) = (1.0, 0.8);
         apply_soft_trigger(true, 0.45, &mut lt, &mut rt);
         assert!((lt - 0.45).abs() < 1e-5 && (rt - 0.36).abs() < 1e-5);
+
+        // Walk key & scale parsing + left-stick shortening (`02-larpcity`, `01-vodka`, `12-funk-larp`).
+        assert!(CONTROLS.iter().any(|m| m.key == "walk" && m.default_text == "none"));
+        assert!(walk_keys_with_env(&parse_ini_text("sprint = SHIFT\n"), None).is_empty());
+        assert_eq!(walk_keys_with_env(&HashMap::new(), Some("G, Mouse4")), vec![b'G', 0x05]);
+        assert_eq!(walk_keys_with_env(&parse_ini_text("walk = G, G, Mouse4\n"), None), vec![b'G', 0x05]);
+        assert_eq!(walk_keys_with_env(&parse_ini_text("walk_key = V\n"), None), vec![b'V']);
+        assert!(walk_keys_with_env(&parse_ini_text("walk = none\n"), Some("G")).is_empty());
+        assert_eq!(parse_walk_scale("0.4"), Some(0.4));
+        assert_eq!(parse_walk_scale("40%"), Some(0.4));
+        assert_eq!(parse_walk_scale("0.01"), Some(0.1));
+        assert_eq!(parse_walk_scale("1.5"), Some(0.95));
+        assert_eq!(parse_walk_scale("NaN"), None);
+        assert_eq!(parse_walk_scale("abc"), None);
+        let mut walk_cfg = default_bindings();
+        walk_cfg.walk_vks = vec![b'G', 0x05];
+        assert!(walk_cfg.uses_vk(b'G') && walk_cfg.uses_vk(0x05));
+        let (mut wx, mut wy) = (0.0, 1.0);
+        apply_walk_stick(true, 0.4, &mut wx, &mut wy);
+        assert!((wx).abs() < 1e-5 && (wy - 0.4).abs() < 1e-5);
+        let (mut dx, mut dy) = (1.0, 1.0);
+        apply_walk_stick(true, 0.4, &mut dx, &mut dy);
+        assert!((dx.hypot(dy) - 0.4).abs() < 1e-5 && (dx - dy).abs() < 1e-5);
+        let (mut ix, mut iy) = (0.0, 0.0);
+        apply_walk_stick(true, 0.4, &mut ix, &mut iy);
+        assert_eq!((ix, iy), (0.0, 0.0));
+        let (mut ox, mut oy) = (1.0, 1.0);
+        apply_walk_stick(false, 0.4, &mut ox, &mut oy);
+        assert_eq!((ox, oy), (1.0, 1.0));
 
         // `#6034` WheelPhone routes Ctrl bound to B on bikes when phone is open.
         let mut cfg = default_bindings();
@@ -5939,6 +6074,7 @@ mod tests {
                 scope_zoom: true,
                 keyboard_layout: KeyboardLayout::Auto,
                 smooth_steering_ms: None,
+                walk_scale: DEFAULT_WALK_SCALE,
                 soft_trigger_scale: DEFAULT_SOFT_TRIGGER_SCALE,
                 wheel_phone_back: true,
                 vehicle_auto_center: AutoCenterMode::On,

@@ -915,6 +915,9 @@ fn main() -> Result<()> {
             title_args,
         } => {
             if execute {
+                // Reserve 32-bit placeholder window + low-4G VA cushion BEFORE play_log/driver DLLs/mods load.
+                larp_hle::modules::xmem::reserve_low_window();
+                larp_hle::modules::xmem::low_room::hold();
                 // SAFETY: single-threaded startup before spawning worker threads; auto-skips if stdout is redirected.
                 if let Some(log_path) = unsafe { play_log::start() } {
                     println!("play log       {}", log_path.display());
@@ -933,9 +936,6 @@ fn main() -> Result<()> {
             if execute {
                 // Opt-in `LARP_RAM=count|trim` syscall hooks (default `off` = no-op).
                 ramhooks::install();
-                // Reserve 32-bit placeholder window + low-4G VA cushion BEFORE driver DLLs/mods load.
-                larp_hle::modules::xmem::reserve_low_window();
-                larp_hle::modules::xmem::low_room::hold();
                 texture_api::install();
                 // Before anything that can pull a mod in (see `host_name::apply`).
                 let host = host_name::apply();

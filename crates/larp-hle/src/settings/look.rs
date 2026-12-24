@@ -477,6 +477,10 @@ fn set_to(s: &mut State, item: Item, to: usize) {
     }
 }
 
+fn reset_upscaler_mode_target(native_ok: bool) -> &'static str {
+    if native_ok { "native" } else { "quality" }
+}
+
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
     let tabs = tabs(s);
@@ -509,17 +513,13 @@ pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
                 {
                     let def = s.opts[o].def;
                     // Preserve the player's FPS cap on Reset All (Darner 964a891a);
-                    // reset upscaler to off and upscaler_mode to native on Series X
-                    // (or quality on Series S, where native is hidden to avoid +0x2219650).
+                    // reset upscaler to off and upscaler_mode to native when supported
+                    // (or quality when Native / DLAA is unavailable, avoiding +0x2219650).
                     let pick_opt = match def.key {
                         "frame_rate" => None,
                         "upscaler" => Some(def.choices.iter().position(|c| c.text == "off")),
                         "upscaler_mode" => {
-                            let target = if larp_gpu::console::current() == larp_gpu::console::Console::SeriesS {
-                                "quality"
-                            } else {
-                                "native"
-                            };
+                            let target = reset_upscaler_mode_target(larp_gpu::dlss::native_available());
                             Some(def.choices.iter().position(|c| c.text == target))
                         }
                         _ => Some(None),
@@ -2714,5 +2714,11 @@ mod tests {
         ] {
             assert!(keys.contains(&required), "missing F10 LAYOUT entry: {required}");
         }
+    }
+
+    #[test]
+    fn reset_upscaler_mode_target_matches_native_availability() {
+        assert_eq!(reset_upscaler_mode_target(true), "native");
+        assert_eq!(reset_upscaler_mode_target(false), "quality");
     }
 }

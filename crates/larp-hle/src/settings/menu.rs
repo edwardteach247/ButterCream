@@ -217,12 +217,20 @@ pub(super) fn pick(index: usize) -> Pick {
     index.checked_sub(1)
 }
 
-/// Choice indices hidden on the current console (e.g. `native` / DLAA on Series S,
-/// which triggers the title's `+0x2219650` assertion).
+fn upscaler_scale_hidden(target: Target, value: Option<f64>, native_ok: bool) -> bool {
+    matches!(target, Target::UpscalerScale)
+        && value.is_some_and(|v| v >= 0.98)
+        && !native_ok
+}
+
+/// Choice indices hidden when Native / DLAA is unavailable for the current
+/// console, upscaler backend, and settled output resolution.
 pub(super) fn hidden(def: &larp_game::settings::Setting, index: usize) -> bool {
-    matches!(def.target, Target::UpscalerScale)
-        && pick(index).is_some_and(|i| def.choices[i].value >= 0.98)
-        && larp_gpu::console::current() == crate::console::Console::SeriesS
+    upscaler_scale_hidden(
+        def.target,
+        pick(index).map(|i| def.choices[i].value),
+        larp_gpu::dlss::native_available(),
+    )
 }
 
 pub(super) fn step_choice(def: &larp_game::settings::Setting, cur: usize, back: bool) -> usize {
@@ -715,5 +723,14 @@ mod tests {
             pressed
         };
         assert_eq!(filtered, 0);
+    }
+
+    #[test]
+    fn upscaler_native_visibility_follows_native_available() {
+        assert!(!upscaler_scale_hidden(Target::UpscalerScale, Some(1.0), true));
+        assert!(upscaler_scale_hidden(Target::UpscalerScale, Some(1.0), false));
+        assert!(!upscaler_scale_hidden(Target::UpscalerScale, Some(0.67), false));
+        assert!(!upscaler_scale_hidden(Target::UpscalerScale, None, false));
+        assert!(!upscaler_scale_hidden(Target::Upscaler, Some(1.0), false));
     }
 }

@@ -314,6 +314,29 @@ const MEM_RESET_UNDO_FLAG: u32 = 0x100_0000;
 /// windows-sys' memory module).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
+/// Count of standalone 2 MiB commits refused for small textures (`< 64 KiB`).
+static SMALL_TEX_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns how many standalone 2 MiB small-texture commits were refused so
+/// RAGE falls back to its GPU heap instead of leaking 2 MiB VA per texture.
+#[allow(dead_code)]
+pub(crate) fn small_tex_refused_count() -> u64 {
+    SMALL_TEX_REFUSED.load(Ordering::Relaxed)
+}
+
+/// Refuses a standalone 2 MiB page commit for textures smaller than 64 KiB
+/// (`flags == 0x283, protect == 0x2004`; `07-oceandrive b2366c6`, GPL-3.0-or-later).
+/// Returning null makes the title allocate from its GPU heap and record
+/// ownership so release frees it instead of leaking 2 MiB of VA per texture.
+#[inline]
+fn small_texture_commit(size: usize, kind: u32, flags: u64, protect: u32) -> bool {
+    size < (64 << 10)
+        && (kind & PAGES_64K) == PAGES_2M
+        && (kind & MEM_COMMIT) != 0
+        && flags == 0x283
+        && protect == 0x2004
+}
+
 /// Policy for `LARP_XMEM_LARGE_PAGES=auto|1|0` (default `auto`, strictly fail-closed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LargePagesMode {
@@ -1415,6 +1438,17 @@ fn virtual_alloc_aligned(
     mut alignment: usize,
     commit_span: impl FnMut(&Range<usize>, u32, u32) -> Result<(), u32>,
 ) -> *mut c_void {
+    if base.is_null() && small_texture_commit(size, kind, flags, protect) {
+        let n = SMALL_TEX_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                small_tex_refused = n,
+                size,
+                "xmem: refused standalone 2 MiB commit for small texture; title falls back to GPU heap"
+            );
+        }
+        return std::ptr::null_mut();
+    }
     let (asked_kind, asked_protect) = (kind, protect);
     let (lowest, highest) = address_range(flags);
     if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
@@ -5066,6 +5100,7 @@ pub fn reserve_low_window() {
     }
     let candidates = [wanted, 192 * MIB, 128 * MIB, 64 * MIB];
     let mut prev = usize::MAX;
+    let mut last_error = 0u32;
     for sz in candidates {
         let size = sz.min(wanted) & !0xffff;
         if size == 0 || size >= prev {
@@ -5101,8 +5136,15 @@ pub fn reserve_low_window() {
             );
             return;
         }
+        // SAFETY: captures error of the failing `VirtualAlloc2` before next call.
+        last_error = unsafe { GetLastError() };
     }
-    tracing::warn!(wanted_mb = wanted / MIB, "memory: 32-bit placeholder window under 4 GiB not reserved");
+    tracing::warn!(
+        wanted_mb = wanted / MIB,
+        error = last_error,
+        "memory: 32-bit placeholder window under 4 GiB not reserved"
+    );
+    low_room::log_va_layout("low_window", last_error);
 }
 
 fn take_low_window(size: usize, align: usize) -> *mut c_void {
@@ -5139,9 +5181,9 @@ pub mod low_room {
     use std::sync::Mutex;
 
     use windows_sys::Win32::System::Memory::{
-        MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_FREE, MEM_RELEASE, MEM_RESERVE,
-        MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS,
-        VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery,
+        MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE, MEM_RELEASE,
+        MEM_RESERVE, MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements,
+        PAGE_NOACCESS, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -5174,6 +5216,106 @@ pub mod low_room {
             at += info.RegionSize;
         }
         best
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct LowVaRegion {
+        pub(super) base: usize,
+        pub(super) size: usize,
+        pub(super) state: u32,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct LowVaSummary {
+        pub(super) free_bytes: usize,
+        pub(super) reserved_bytes: usize,
+        pub(super) committed_bytes: usize,
+        pub(super) top_free: Vec<(usize, usize)>,
+        pub(super) top_used: Vec<(usize, usize, u32)>,
+    }
+
+    pub(super) fn summarize_low_va_regions(regions: &[LowVaRegion], limit: usize) -> LowVaSummary {
+        let mut free_bytes = 0usize;
+        let mut reserved_bytes = 0usize;
+        let mut committed_bytes = 0usize;
+        let mut free_runs = Vec::new();
+        let mut used_runs = Vec::new();
+        for &r in regions {
+            match r.state {
+                MEM_FREE => {
+                    free_bytes = free_bytes.saturating_add(r.size);
+                    free_runs.push((r.base, r.size));
+                }
+                MEM_RESERVE => {
+                    reserved_bytes = reserved_bytes.saturating_add(r.size);
+                    used_runs.push((r.base, r.size, r.state));
+                }
+                MEM_COMMIT => {
+                    committed_bytes = committed_bytes.saturating_add(r.size);
+                    used_runs.push((r.base, r.size, r.state));
+                }
+                _ => {}
+            }
+        }
+        free_runs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        used_runs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        free_runs.truncate(limit);
+        used_runs.truncate(limit);
+        LowVaSummary {
+            free_bytes,
+            reserved_bytes,
+            committed_bytes,
+            top_free: free_runs,
+            top_used: used_runs,
+        }
+    }
+
+    /// Dumps `< 4 GiB` virtual address space layout via `VirtualQuery` to aid
+    /// diagnosis when reserving the 32-bit placeholder window fails.
+    pub(crate) fn log_va_layout(caller: &str, error: u32) {
+        let mut regions = Vec::new();
+        let mut at = 0x1_0000usize;
+        while at < LOW_END {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: querying our own process address space into `info`.
+            let n = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            if n == 0 || info.RegionSize == 0 {
+                break;
+            }
+            let size = info.RegionSize.min(LOW_END + 1 - at);
+            regions.push(LowVaRegion {
+                base: at,
+                size,
+                state: info.State,
+            });
+            at = at.saturating_add(info.RegionSize);
+        }
+        let s = summarize_low_va_regions(&regions, 5);
+        let fmt_free = s
+            .top_free
+            .iter()
+            .map(|(b, sz)| format!("{b:#x}:{}MiB", sz / MIB))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let fmt_used = s
+            .top_used
+            .iter()
+            .map(|(b, sz, st)| {
+                let kind = if *st == MEM_COMMIT { "commit" } else { "reserve" };
+                format!("{b:#x}:{}MiB({kind})", sz / MIB)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::warn!(
+            caller,
+            error,
+            free_mb = s.free_bytes / MIB,
+            reserved_mb = s.reserved_bytes / MIB,
+            committed_mb = s.committed_bytes / MIB,
+            top_free = %fmt_free,
+            top_used = %fmt_used,
+            "memory: <4 GiB VA layout snapshot"
+        );
     }
 
     /// Reserves the largest free VA run under 4 GiB, up to `LARP_LOW_ROOM_MB`,
@@ -6039,5 +6181,61 @@ mod working_set_tests {
         assert!(!query_open_existing_heap_ready((page as usize) + 4096, 65536));
         // SAFETY: matches allocation above.
         unsafe { VirtualFree(page, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn only_small_texture_own_2m_commit_is_refused() {
+        let commit = MEM_RESERVE | MEM_COMMIT;
+        for (size, kind, flags, protect, refused) in [
+            (4096, PAGES_2M | commit, 0x283, 0x2004, true),
+            (16384, PAGES_2M | commit, 0x283, 0x2004, true),
+            ((64 << 10) - 1, PAGES_2M | commit, 0x283, 0x2004, true),
+            (64 << 10, PAGES_2M | commit, 0x283, 0x2004, false),
+            (4096, PAGES_64K | commit, 0x283, 0x2004, false),
+            (4096, commit, 0x283, 0x2004, false),
+            (4096, PAGES_2M | commit, 0x283, 0x2404, false),
+            (4096, PAGES_2M | commit, 0x183, 0x2004, false),
+        ] {
+            assert_eq!(
+                small_texture_commit(size, kind, flags, protect),
+                refused,
+                "{size:#x} {kind:#x} {flags:#x} {protect:#x}"
+            );
+        }
+        let before = small_tex_refused_count();
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 4096, PAGES_2M | commit, 0x283, 0x2004);
+        assert!(at.is_null());
+        assert!(small_tex_refused_count() > before);
+        let at = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            64 << 10,
+            PAGES_2M | commit,
+            0x283,
+            0x2004,
+        );
+        assert!(!at.is_null());
+        // SAFETY: freeing the allocation created directly above.
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn low_va_summary_tracks_totals_and_top_runs() {
+        use windows_sys::Win32::System::Memory::MEM_FREE;
+        let regions = [
+            low_room::LowVaRegion { base: 0x0010_0000, size: 64 * MIB, state: MEM_FREE },
+            low_room::LowVaRegion { base: 0x0410_0000, size: 16 * MIB, state: MEM_COMMIT },
+            low_room::LowVaRegion { base: 0x0510_0000, size: 192 * MIB, state: MEM_FREE },
+            low_room::LowVaRegion { base: 0x1110_0000, size: 128 * MIB, state: MEM_RESERVE },
+            low_room::LowVaRegion { base: 0x1910_0000, size: 32 * MIB, state: MEM_FREE },
+        ];
+        let s = low_room::summarize_low_va_regions(&regions, 2);
+        assert_eq!(s.free_bytes, (64 + 192 + 32) * MIB);
+        assert_eq!(s.reserved_bytes, 128 * MIB);
+        assert_eq!(s.committed_bytes, 16 * MIB);
+        assert_eq!(s.top_free, vec![(0x0510_0000, 192 * MIB), (0x0010_0000, 64 * MIB)]);
+        assert_eq!(
+            s.top_used,
+            vec![(0x1110_0000, 128 * MIB, MEM_RESERVE), (0x0410_0000, 16 * MIB, MEM_COMMIT)]
+        );
     }
 }
