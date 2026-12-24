@@ -25279,7 +25279,7 @@ impl State {
         } else {
             u64::from(exec_stride)
         };
-        let mdei_base_eligible = max == 1
+        let mdei_pre_vendor_ok = max == 1
             && count.is_none()
             && parts.is_none()
             && !ran_compute
@@ -25290,8 +25290,25 @@ impl State {
             && !diag_capture
             && at.is_multiple_of(4)
             && at.saturating_add(mdei_range_len) <= u64::from(u32::MAX)
-            && crate::indirect::mdei_enabled()
-            && (is_compute || p.mesh || !fsr_reactive_active())
+            && crate::indirect::mdei_enabled();
+        let is_native_mesh = !is_compute && p.mesh && !corner_mdei;
+        let is_amd = mdei_pre_vendor_ok
+            && is_native_mesh
+            && crate::host::host().is_some_and(|h| h.is_amd());
+        let amd_mesh_mdei = is_amd && crate::indirect::amd_mesh_mdei_enabled();
+        let fsr_mesh_ok = mdei_fsr_and_mesh_allowed(
+            is_compute,
+            corner_mdei,
+            is_native_mesh,
+            mdei_pre_vendor_ok && !is_compute && !corner_mdei && !is_native_mesh && fsr_reactive_active(),
+            is_amd,
+            amd_mesh_mdei,
+        );
+        if mdei_pre_vendor_ok && is_native_mesh && is_amd && !amd_mesh_mdei {
+            crate::indirect::note_amd_mesh_mdei_gated();
+        }
+        let mdei_base_eligible = mdei_pre_vendor_ok
+            && fsr_mesh_ok
             && (!is_compute
                 || (crate::indirect::mdei_compute_enabled()
                     && !pure_rt_water_guard
@@ -27690,6 +27707,7 @@ impl State {
             pass_hoist,
             mode,
             compute,
+            kind,
             writes_uav,
             self.pass_has_drawn,
             self.mdei_run.window_visibility_barrier,
@@ -27772,7 +27790,9 @@ impl State {
                 unsafe { self.rebind_prepass_baseline(list, b) };
                 self.host_pipeline = b.pso_raw;
                 self.host_roots[0] = b.root_raw;
-                self.v2_bind.set_topology(b.host_topology as i32);
+                if matches!(b.kind, 0 | 1) {
+                    self.v2_bind.set_topology(b.host_topology as i32);
+                }
             }
         }
 
@@ -28620,6 +28640,7 @@ impl State {
             let will_defer_prepass = allow_defer_prepass
                 && mode == PassHoistMode::PrePass
                 && !self.pass_has_drawn
+                && matches!(kind, 0 | 1)
                 && (corner_vpg == 0 || crate::indirect::corner_prepass_enabled());
             let batch_non_empty = self.pass_gather_batch.as_deref().is_some_and(|b| !b.is_empty());
             let batch_epoch = self
@@ -29081,7 +29102,8 @@ impl State {
         for (dst, src) in scissors.iter_mut().zip(&self.scissors) {
             *dst = *src;
         }
-        let vbv_mask = MDEI_VBV_TRACKED_MASK;
+        let uses_ia = matches!(kind, 0 | 1);
+        let vbv_mask = if uses_ia { MDEI_VBV_TRACKED_MASK } else { 0 };
         let vbvs = self.mdei_run.last_bound_vbvs;
         let ibv = (kind == 1).then_some(self.mdei_run.last_bound_ibv);
         let host_topology = if corner_vpg != 0 {
@@ -29142,7 +29164,7 @@ impl State {
             {
                 list.list.SetPipelineState(pso);
             }
-            if plan.bind_topology {
+            if plan.bind_topology && matches!(entry.kind, 0 | 1) {
                 list.list
                     .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(entry.host_topology as i32));
             }
@@ -29215,14 +29237,17 @@ impl State {
                     }
                 }
             }
-            let mut mask = plan.vbv_bind_mask;
-            while mask != 0 {
-                let slot = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                list.list
-                    .IASetVertexBuffers(slot as u32, Some(&[entry.vbvs[slot]]));
+            if matches!(entry.kind, 0 | 1) {
+                let mut mask = plan.vbv_bind_mask;
+                while mask != 0 {
+                    let slot = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    list.list
+                        .IASetVertexBuffers(slot as u32, Some(&[entry.vbvs[slot]]));
+                }
             }
             if plan.bind_ibv
+                && entry.kind == 1
                 && let Some(ibv) = entry.ibv
                 && ibv.BufferLocation != 0
             {
@@ -30449,7 +30474,10 @@ fn plan_prepass_rebind_with_vrs<'a>(
         false
     };
 
-    let bind_topology = if first || entry.host_topology != applied.host_topology {
+    let uses_ia = matches!(entry.kind, 0 | 1);
+    let bind_topology = if !uses_ia {
+        false
+    } else if first || entry.host_topology != applied.host_topology {
         applied.host_topology = entry.host_topology;
         true
     } else {
@@ -30576,23 +30604,26 @@ fn plan_prepass_rebind_with_vrs<'a>(
     }
 
     let mut vbv_bind_mask = 0u32;
-    let mut mask = entry.vbv_mask;
-    while mask != 0 {
-        let slot = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        if slot < MDEI_VBV_SLOTS_TRACKED && entry.vbvs[slot].BufferLocation != 0 {
-            let v = entry.vbvs[slot];
-            let key = (v.BufferLocation, v.SizeInBytes, v.StrideInBytes);
-            if !first && applied.vbvs[slot] == Some(key) {
-                state_skips += 1;
-            } else {
-                vbv_bind_mask |= 1u32 << slot;
-                applied.vbvs[slot] = Some(key);
+    if uses_ia {
+        let mut mask = entry.vbv_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if slot < MDEI_VBV_SLOTS_TRACKED && entry.vbvs[slot].BufferLocation != 0 {
+                let v = entry.vbvs[slot];
+                let key = (v.BufferLocation, v.SizeInBytes, v.StrideInBytes);
+                if !first && applied.vbvs[slot] == Some(key) {
+                    state_skips += 1;
+                } else {
+                    vbv_bind_mask |= 1u32 << slot;
+                    applied.vbvs[slot] = Some(key);
+                }
             }
         }
     }
 
-    let bind_ibv = if let Some(ibv) = entry.ibv
+    let bind_ibv = if entry.kind == 1
+        && let Some(ibv) = entry.ibv
         && ibv.BufferLocation != 0
     {
         let key = (ibv.BufferLocation, ibv.SizeInBytes, ibv.Format.0 as u32);
@@ -30759,6 +30790,24 @@ const fn corner_prepass_allowed(
         && !window_visibility_barrier
 }
 
+#[inline(always)]
+const fn mdei_fsr_and_mesh_allowed(
+    is_compute: bool,
+    corner_mdei: bool,
+    is_native_mesh: bool,
+    fsr_reactive: bool,
+    is_amd: bool,
+    amd_mesh_mdei: bool,
+) -> bool {
+    if is_compute || corner_mdei {
+        return true;
+    }
+    if is_native_mesh {
+        return !is_amd || amd_mesh_mdei;
+    }
+    !fsr_reactive
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 const fn mdei_defer_prepass_ok(
@@ -30767,6 +30816,7 @@ const fn mdei_defer_prepass_ok(
     pass_hoist: bool,
     mode: PassHoistMode,
     compute: bool,
+    kind: u32,
     writes_uav: bool,
     pass_has_drawn: bool,
     window_visibility_barrier: bool,
@@ -30778,6 +30828,7 @@ const fn mdei_defer_prepass_ok(
     pass_hoist
         && matches!(mode, PassHoistMode::PrePass)
         && !compute
+        && matches!(kind, 0 | 1)
         && !writes_uav
         && !pass_has_drawn
         && !window_visibility_barrier
@@ -37702,17 +37753,21 @@ mod r2_integration_tests {
         assert!(!corner_prepass_allowed(true, PassHoistMode::PrePass, 7, 7, false, false, true));
 
         // 2. `mdei_defer_prepass_ok` allows solo (`n == 1`) and MDEI (`n >= 2`) CornerVs when ON,
-        //    and cleanly falls back when `LARP_CORNER_PREPASS=0` or `pass_has_drawn == true`.
-        assert!(mdei_defer_prepass_ok(384, true, true, PassHoistMode::PrePass, false, false, false, false, 1, 1, true, true));
-        assert!(mdei_defer_prepass_ok(384, true, true, PassHoistMode::PrePass, false, false, false, false, 4, 1, true, true));
-        assert!(!mdei_defer_prepass_ok(384, false, true, PassHoistMode::PrePass, false, false, false, false, 1, 1, true, true));
-        assert!(!mdei_defer_prepass_ok(384, false, true, PassHoistMode::PrePass, false, false, false, false, 4, 2, true, true));
-        assert!(!mdei_defer_prepass_ok(384, true, true, PassHoistMode::PrePass, false, false, true, false, 1, 1, true, true));
-        assert!(!mdei_defer_prepass_ok(384, true, true, PassHoistMode::PrePass, false, false, false, false, 1, 1, false, true));
-        assert!(!mdei_defer_prepass_ok(384, true, true, PassHoistMode::PrePass, false, false, false, false, 1, 1, true, false));
-        // Regular draws keep `min_run` independent of `corner_prepass_on`.
-        assert!(mdei_defer_prepass_ok(0, false, true, PassHoistMode::PrePass, false, false, false, false, 2, 2, true, true));
-        assert!(!mdei_defer_prepass_ok(0, false, true, PassHoistMode::PrePass, false, false, false, false, 1, 2, true, true));
+        //    restricts deferral to `DRAW | INDEXED` (`0 | 1`), and cleanly falls back when
+        //    `LARP_CORNER_PREPASS=0` or `pass_has_drawn == true`.
+        assert!(mdei_defer_prepass_ok(384, true, true, PassHoistMode::PrePass, false, 0, false, false, false, 1, 1, true, true));
+        assert!(mdei_defer_prepass_ok(384, true, true, PassHoistMode::PrePass, false, 0, false, false, false, 4, 1, true, true));
+        assert!(!mdei_defer_prepass_ok(384, false, true, PassHoistMode::PrePass, false, 0, false, false, false, 1, 1, true, true));
+        assert!(!mdei_defer_prepass_ok(384, false, true, PassHoistMode::PrePass, false, 0, false, false, false, 4, 2, true, true));
+        assert!(!mdei_defer_prepass_ok(384, true, true, PassHoistMode::PrePass, false, 0, false, true, false, 1, 1, true, true));
+        assert!(!mdei_defer_prepass_ok(384, true, true, PassHoistMode::PrePass, false, 0, false, false, false, 1, 1, false, true));
+        assert!(!mdei_defer_prepass_ok(384, true, true, PassHoistMode::PrePass, false, 0, false, false, false, 1, 1, true, false));
+        // Regular draws keep `min_run` independent of `corner_prepass_on`, and reject non-IA kinds (`MESH = 10`, `DISPATCH = 2`).
+        assert!(mdei_defer_prepass_ok(0, false, true, PassHoistMode::PrePass, false, 0, false, false, false, 2, 2, true, true));
+        assert!(mdei_defer_prepass_ok(0, false, true, PassHoistMode::PrePass, false, 1, false, false, false, 2, 2, true, true));
+        assert!(!mdei_defer_prepass_ok(0, false, true, PassHoistMode::PrePass, false, 1, false, false, false, 1, 2, true, true));
+        assert!(!mdei_defer_prepass_ok(0, false, true, PassHoistMode::PrePass, false, 10, false, false, false, 4, 2, true, true));
+        assert!(!mdei_defer_prepass_ok(0, false, true, PassHoistMode::PrePass, false, 2, false, false, false, 4, 2, true, true));
 
         // 3. Interleaved regular -> CornerVs solo -> CornerVs MDEI -> regular inside `prepass_queue`
         //    preserves exact draw order, retains PSO switches without flushing, and preserves TRIANGLELIST.
@@ -38076,6 +38131,72 @@ mod r2_integration_tests {
         // 9. Fresh `PrepassAppliedState::default()` (kill-switch OFF) binds 100% every time.
         let p_kill = plan_prepass_rebind_with_vrs(&mut PrepassAppliedState::default(), &e1, 0x5555);
         assert_eq!(p_kill, p0);
+    }
+
+    #[test]
+    fn prepass_snapshot_and_rebind_skip_ia_state_for_non_draw_kinds() {
+        let mut s = State::default();
+        s.mdei_run.pso_raw = 0xA000;
+        s.mdei_run.root_raw = 0x2000;
+        s.host_topology = 4;
+        s.mdei_run.last_bound_vbvs[0] = D3D12_VERTEX_BUFFER_VIEW {
+            BufferLocation: 0x1000,
+            SizeInBytes: 64,
+            StrideInBytes: 16,
+        };
+        s.mdei_run.last_bound_ibv = D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: 0x3000,
+            SizeInBytes: 256,
+            Format: DXGI_FORMAT(57),
+        };
+
+        let draw = s.snapshot_prepass_entry(0xC001, 0x9000, 0, 2, 0, false, false, 0).unwrap();
+        assert_eq!(draw.vbv_mask, MDEI_VBV_TRACKED_MASK);
+        assert!(draw.ibv.is_none());
+
+        let indexed = s.snapshot_prepass_entry(0xC001, 0x9000, 0, 2, 1, false, false, 0).unwrap();
+        assert_eq!(indexed.vbv_mask, MDEI_VBV_TRACKED_MASK);
+        assert!(indexed.ibv.is_some());
+
+        let mesh = s.snapshot_prepass_entry(0xC001, 0x9000, 0, 2, 10, false, false, 0).unwrap();
+        assert_eq!(mesh.vbv_mask, 0);
+        assert!(mesh.ibv.is_none());
+
+        // Even if a caller populates IA fields on a `MESH (10)` entry, rebind planning skips all IA binds.
+        let mut mesh_dirty = mesh;
+        mesh_dirty.vbv_mask = MDEI_VBV_TRACKED_MASK;
+        mesh_dirty.ibv = Some(s.mdei_run.last_bound_ibv);
+        let mut applied = PrepassAppliedState::default();
+        let plan_mesh = plan_prepass_rebind_with_vrs(&mut applied, &mesh_dirty, 0);
+        assert!(!plan_mesh.bind_topology);
+        assert_eq!(plan_mesh.vbv_bind_mask, 0);
+        assert!(!plan_mesh.bind_ibv);
+        assert_eq!(applied.host_topology, 0);
+        assert_eq!(applied.vbvs[0], None);
+        assert_eq!(applied.ibv, None);
+    }
+
+    #[test]
+    fn mdei_fsr_and_mesh_allowed_matrix() {
+        // Compute and CornerVs are always allowed even under FSR or on AMD.
+        for (fsr, is_amd, opt_in) in [(false, false, false), (true, false, false), (true, true, false), (true, true, true)] {
+            assert!(mdei_fsr_and_mesh_allowed(true, false, false, fsr, is_amd, opt_in));
+            assert!(mdei_fsr_and_mesh_allowed(false, true, false, fsr, is_amd, opt_in));
+            assert!(mdei_fsr_and_mesh_allowed(false, true, true, fsr, is_amd, opt_in));
+        }
+        // Native mesh on non-AMD (NVIDIA) is allowed regardless of FSR reactive mask.
+        assert!(mdei_fsr_and_mesh_allowed(false, false, true, false, false, false));
+        assert!(mdei_fsr_and_mesh_allowed(false, false, true, true, false, false));
+        // Native mesh on AMD defaults OFF unless `LARP_AMD_MESH_MDEI=1` opts in.
+        assert!(!mdei_fsr_and_mesh_allowed(false, false, true, false, true, false));
+        assert!(!mdei_fsr_and_mesh_allowed(false, false, true, true, true, false));
+        assert!(mdei_fsr_and_mesh_allowed(false, false, true, false, true, true));
+        assert!(mdei_fsr_and_mesh_allowed(false, false, true, true, true, true));
+        // Regular DRAW/INDEXED indirect keeps `!fsr_reactive` guard on both vendors.
+        assert!(mdei_fsr_and_mesh_allowed(false, false, false, false, false, false));
+        assert!(!mdei_fsr_and_mesh_allowed(false, false, false, true, false, false));
+        assert!(mdei_fsr_and_mesh_allowed(false, false, false, false, true, true));
+        assert!(!mdei_fsr_and_mesh_allowed(false, false, false, true, true, true));
     }
 
     #[test]
