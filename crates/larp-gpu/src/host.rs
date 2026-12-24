@@ -33866,6 +33866,9 @@ impl HostList {
     }
 
     /// Tracks a title barrier call while the list can still be folded.
+    /// POD barrier capture runs at actual D3D12 emission (`barriers::record_in_place`
+    /// / `barriers::record_for_list`) so Loom-deferred and coalesced barriers are
+    /// recorded in exact execution order without premature duplicates or fallbacks.
     pub(crate) fn note_barriers(
         &self,
         globals: &[crate::barriers::Global],
@@ -33873,32 +33876,43 @@ impl HostList {
         textures: &[crate::barriers::Texture],
     ) {
         self.bump_indirect_epoch();
-        let captured_in_pod = if frame_compiler::enabled()
-            && (!globals.is_empty() || !buffers.is_empty() || !textures.is_empty())
-        {
-            self.capture_note_barriers_in_pod(globals, buffers, textures)
-        } else {
-            false
-        };
         if self.gpu_work.load(Ordering::Relaxed) < GPU_COMMANDS {
             self.barrier_batches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(globals, buffers, textures);
             self.has_barriers.store(true, Ordering::Relaxed);
-            if !captured_in_pod {
-                self.has_unrecorded_barriers.store(true, Ordering::Relaxed);
-            }
             self.mark_cold(COLD_BARRIERS);
             self.gpu_work.store(GPU_BARRIERS, Ordering::Relaxed);
-        } else if !captured_in_pod {
-            self.has_unrecorded_barriers.store(true, Ordering::Relaxed);
         }
     }
 
-    #[cold]
+    /// Mirrors an already-sanitized Enhanced Barrier batch directly into this
+    /// list's POD stream at exact D3D12 emission time (including Loom flushes,
+    /// `buffer_copy_before/after`, and `barriers::wait`). Fails closed on any
+    /// null resource or invalid texture barrier.
+    pub(crate) fn record_pod_emitted_barriers(
+        &self,
+        globals: &[crate::barriers::Global],
+        buffers: &[crate::barriers::Buffer],
+        textures: &[crate::barriers::Texture],
+    ) {
+        if !frame_compiler::enabled()
+            || (globals.is_empty() && buffers.is_empty() && textures.is_empty())
+        {
+            return;
+        }
+        if !self.capture_emitted_barriers_in_pod(globals, buffers, textures) {
+            self.has_unrecorded_barriers.store(true, Ordering::Relaxed);
+            frame_compiler::mark_pod_fallback_reason(
+                self.id(),
+                frame_compiler::PodFallbackReason::TexBarrier,
+            );
+        }
+    }
+
     #[inline(never)]
-    fn capture_note_barriers_in_pod(
+    fn capture_emitted_barriers_in_pod(
         &self,
         globals: &[crate::barriers::Global],
         buffers: &[crate::barriers::Buffer],
@@ -33915,21 +33929,9 @@ impl HostList {
         } else {
             crate::queues::GRAPHICS as u32
         };
-        let mut clean_globals = globals.to_vec();
-        let mut clean_buffers = buffers.to_vec();
-        let mut clean_textures = textures.to_vec();
-        crate::barriers::sanitize_for_pod(
-            is_compute,
-            &mut clean_globals,
-            &mut clean_buffers,
-            &mut clean_textures,
-        );
-        if clean_globals.is_empty() && clean_buffers.is_empty() && clean_textures.is_empty() {
-            return true;
-        }
         let sync_all = crate::barriers::SYNC_ALL;
-        let mut pod_globals = Vec::with_capacity(clean_globals.len());
-        for g in &clean_globals {
+        let mut pod_globals = Vec::with_capacity(globals.len());
+        for g in globals {
             let sb = if (g.sync[0] & sync_all) != 0 { sync_all } else { g.sync[0] };
             let sa = if (g.sync[1] & sync_all) != 0 { sync_all } else { g.sync[1] };
             pod_globals.push(D3D12_GLOBAL_BARRIER {
@@ -33939,8 +33941,8 @@ impl HostList {
                 AccessAfter: D3D12_BARRIER_ACCESS(g.access[1] as i32),
             });
         }
-        let mut pod_buffers = Vec::with_capacity(clean_buffers.len());
-        for b in &clean_buffers {
+        let mut pod_buffers = Vec::with_capacity(buffers.len());
+        for b in buffers {
             let (sync, access, raw, off, size) = b.pod_fields();
             if raw.is_null() {
                 return false;
@@ -33953,8 +33955,8 @@ impl HostList {
             let sa = if (sync[1] & sync_all) != 0 { sync_all } else { sync[1] };
             pod_buffers.push((res.clone(), sb, sa, access[0], access[1], off, size));
         }
-        let mut pod_textures = Vec::with_capacity(clean_textures.len());
-        for t in &clean_textures {
+        let mut pod_textures = Vec::with_capacity(textures.len());
+        for t in textures {
             let (sync, access, layout, raw, sub, flags) = t.pod_fields();
             if raw.is_null() {
                 return false;

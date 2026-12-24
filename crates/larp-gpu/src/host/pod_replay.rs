@@ -3217,15 +3217,7 @@ mod tests {
             FirstPlane: 0,
             NumPlanes: 1,
         });
-        let bad_mip0 = pack(D3D12_BARRIER_SUBRESOURCE_RANGE {
-            IndexOrFirstMipLevel: 0,
-            NumMipLevels: 0,
-            FirstArraySlice: 0,
-            NumArraySlices: 0,
-            FirstPlane: 0,
-            NumPlanes: 0,
-        });
-        let bad_mip3 = pack(D3D12_BARRIER_SUBRESOURCE_RANGE {
+        let single_sub = pack(D3D12_BARRIER_SUBRESOURCE_RANGE {
             IndexOrFirstMipLevel: 3,
             NumMipLevels: 0,
             FirstArraySlice: 0,
@@ -3233,14 +3225,31 @@ mod tests {
             FirstPlane: 0,
             NumPlanes: 0,
         });
+        let bad_zero_mip_nonzero_tail = pack(D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: 3,
+            NumMipLevels: 0,
+            FirstArraySlice: 1,
+            NumArraySlices: 1,
+            FirstPlane: 0,
+            NumPlanes: 1,
+        });
+        let bad_zero_slices = pack(D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: 0,
+            NumMipLevels: 1,
+            FirstArraySlice: 0,
+            NumArraySlices: 0,
+            FirstPlane: 0,
+            NumPlanes: 1,
+        });
 
         assert!(validate_pod_texture_barriers(&all_subs, 1, elem));
         assert!(validate_pod_texture_barriers(&explicit_mip, 1, elem));
-        assert!(!validate_pod_texture_barriers(&bad_mip0, 1, elem));
-        assert!(!validate_pod_texture_barriers(&bad_mip3, 1, elem));
-        // Mixed batch containing one invalid zero-mip barrier must fail closed.
+        assert!(validate_pod_texture_barriers(&single_sub, 1, elem));
+        assert!(!validate_pod_texture_barriers(&bad_zero_mip_nonzero_tail, 1, elem));
+        assert!(!validate_pod_texture_barriers(&bad_zero_slices, 1, elem));
+        // Mixed batch containing one malformed barrier must fail closed.
         let mut mixed = all_subs.clone();
-        mixed.extend_from_slice(&bad_mip3);
+        mixed.extend_from_slice(&bad_zero_mip_nonzero_tail);
         assert!(!validate_pod_texture_barriers(&mixed, 2, elem));
         assert!(!validate_pod_texture_barriers(&all_subs, 2, elem));
         assert!(!validate_pod_texture_barriers(&all_subs, 1, elem - 1));

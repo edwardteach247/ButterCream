@@ -1519,17 +1519,24 @@ pub(crate) fn pod_record_execute_indirect(
 }
 
 /// Validated `D3D12_BARRIER_SUBRESOURCE_RANGE` check for POD capture/replay:
-/// rejects `NumMipLevels == 0` whenever `IndexOrFirstMipLevel != u32::MAX`
-/// so zero unexpanded/invalid subresource ranges reach `D3d12ReplaySink`.
+/// matches D3D12 Enhanced Barriers spec (`barriers::for_subresources`):
+/// - When `NumMipLevels == 0`: `IndexOrFirstMipLevel` is either `u32::MAX` (all subresources)
+///   or a single flat subresource index, and `FirstArraySlice`/`NumArraySlices`/`FirstPlane`/`NumPlanes`
+///   must all be `0`.
+/// - When `NumMipLevels > 0`: `NumArraySlices > 0 && NumPlanes > 0`.
 #[inline(always)]
 pub(crate) const fn is_valid_pod_tex_sub(sub: [u32; 6]) -> bool {
-    !(sub[1] == 0 && sub[0] != u32::MAX)
+    if sub[1] == 0 {
+        (sub[2] | sub[3] | sub[4] | sub[5]) == 0
+    } else {
+        sub[3] > 0 && sub[5] > 0
+    }
 }
 
 /// Captures Enhanced Texture Barriers while pinning every referenced `ID3D12Resource`
 /// in `PodReplayResources::resources`, normalizing `SYNC_ALL` (never ORed with other
-/// bits) and failing closed on the NVIDIA `SYNC_COPY + ACCESS_COMMON` quirk or
-/// `NumMipLevels == 0` with `IndexOrFirstMipLevel != u32::MAX`.
+/// bits) and failing closed on the NVIDIA `SYNC_COPY + ACCESS_COMMON` after-side quirk
+/// or malformed `D3D12_BARRIER_SUBRESOURCE_RANGE`.
 #[inline(always)]
 pub(crate) fn pod_record_texture_barriers(
     list_id: u64,
@@ -1548,7 +1555,7 @@ pub(crate) fn pod_record_texture_barriers(
             return false;
         }
         let sa = if (b.sync_after & sync_all) != 0 { sync_all } else { b.sync_after };
-        if (sa & sync_copy) != 0 && (b.acc_after == acc_common || b.acc_before == acc_common) {
+        if (sa & sync_copy) != 0 && b.acc_after == acc_common {
             mark_pod_fallback_slow(list_id, PodFallbackReason::TexBarrier);
             return false;
         }
@@ -4527,12 +4534,14 @@ mod tests {
     }
 
     #[test]
-    fn pod_tex_subresource_rejects_zero_mips_unless_all_subresources() {
+    fn pod_tex_subresource_validates_d3d12_enhanced_barrier_rules() {
         assert!(is_valid_pod_tex_sub([u32::MAX, 0, 0, 0, 0, 0]));
+        assert!(is_valid_pod_tex_sub([0, 0, 0, 0, 0, 0]));
+        assert!(is_valid_pod_tex_sub([3, 0, 0, 0, 0, 0]));
         assert!(is_valid_pod_tex_sub([0, 1, 0, 1, 0, 1]));
         assert!(is_valid_pod_tex_sub([2, 3, 1, 4, 0, 1]));
-        assert!(!is_valid_pod_tex_sub([0, 0, 0, 0, 0, 0]));
-        assert!(!is_valid_pod_tex_sub([3, 0, 0, 0, 0, 0]));
         assert!(!is_valid_pod_tex_sub([1, 0, 2, 1, 0, 1]));
+        assert!(!is_valid_pod_tex_sub([0, 1, 0, 0, 0, 1]));
+        assert!(!is_valid_pod_tex_sub([0, 1, 0, 1, 0, 0]));
     }
 }

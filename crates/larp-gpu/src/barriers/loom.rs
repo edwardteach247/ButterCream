@@ -736,7 +736,7 @@ impl Pending {
         let mut empty_g = Vec::new();
         let mut empty_b = Vec::new();
         super::record_in_place(
-            &list.list7,
+            list,
             is_compute,
             &mut empty_g,
             &mut empty_b,
@@ -798,7 +798,7 @@ impl Pending {
             let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
             let mut empty_g = Vec::new();
             super::record_in_place(
-                &list.list7,
+                list,
                 is_compute,
                 &mut empty_g,
                 &mut scratch.bufs,
@@ -878,7 +878,7 @@ impl Pending {
         let mut empty_g = Vec::new();
         let mut empty_b = Vec::new();
         super::record_in_place(
-            &list.list7,
+            list,
             is_compute,
             &mut empty_g,
             &mut empty_b,
@@ -928,7 +928,7 @@ impl Pending {
             let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
             let mut empty_g = Vec::new();
             super::record_in_place(
-                &list.list7,
+                list,
                 is_compute,
                 &mut empty_g,
                 &mut scratch.bufs,
@@ -1179,7 +1179,7 @@ impl Pending {
         }
         if !self.is_empty() {
             super::record_in_place(
-                &list.list7,
+                list,
                 is_compute,
                 &mut self.globals,
                 &mut self.buffers,
