@@ -104,6 +104,8 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// Per-table node limit (`MAX_NODES` ordinarily; up to `MAX_RT_NODES` for `structure_rt_sites`).
+    node_limit: usize,
     /// An atom's number xor this is its variable, and a smaller variable is nearer the root:
     /// 0 for the earliest atom at the root, [`NEWEST_FIRST`] for the latest.
     flip: u32,
@@ -149,6 +151,8 @@ impl Hasher for Fx {
 
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
+const MAX_RT_NODES: usize = 1 << 25;
+const RT_NODES_PER_BLOCK_PAIR: usize = 8;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -268,6 +272,7 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            node_limit: MAX_NODES,
             flip: 0,
         }
     }
@@ -328,6 +333,7 @@ impl Bools {
             born: self.born.clone(),
             ids: self.ids.clone(),
             overflow: self.overflow,
+            node_limit: self.node_limit,
             flip: self.flip,
         }
     }
@@ -424,7 +430,7 @@ impl Bools {
             }
             cur = self.next[cur as usize];
         }
-        if self.nodes.len() >= MAX_NODES {
+        if self.nodes.len() >= self.node_limit {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
             return Bool::FALSE;
@@ -1035,10 +1041,10 @@ impl Bools {
         if base == Bool::FALSE || base == Bool::TRUE || self.is_single_node(base) {
             return base;
         }
-        const COFACTOR_HEADROOM: usize = MAX_NODES * 3 / 4;
+        let cofactor_headroom = self.node_limit * 3 / 4;
         const PROJECT_BUDGET: usize = 8192;
         const COFACTOR_BUDGET: usize = 8192;
-        if self.overflow || self.nodes.len() >= COFACTOR_HEADROOM {
+        if self.overflow || self.nodes.len() >= cofactor_headroom {
             return base;
         }
         // By existential projection, for any `g` with `support(g) <= support(base)`:
@@ -1050,7 +1056,7 @@ impl Bools {
             &keep,
             &mut Map::default(),
             &mut proj_budget,
-            COFACTOR_HEADROOM,
+            cofactor_headroom,
         ) else {
             return base;
         };
@@ -1066,7 +1072,7 @@ impl Bools {
             c_proj,
             &mut Map::default(),
             &mut cof_budget,
-            COFACTOR_HEADROOM,
+            cofactor_headroom,
         ) else {
             return base;
         };
@@ -1287,13 +1293,39 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
     }
 }
 
+/// Structures the original walks for the RT site proof, with capacity sized for the
+/// combined lane-liveness checks across all the walks. Lowering retains the ordinary budget.
+pub(crate) fn structure_rt_sites(program: &Program) -> Result<Structured, ShaderError> {
+    let _zone = larp_tracy::zone!("shader: structurise RT sites");
+    let blocks = program.blocks.len();
+    let limit = blocks
+        .saturating_mul(blocks)
+        .saturating_mul(RT_NODES_PER_BLOCK_PAIR)
+        .clamp(MAX_NODES, MAX_RT_NODES);
+    let empty = HashSet::new();
+    match structure_in_limit(program, &empty, NEWEST_FIRST, limit) {
+        Err(e) if e == TOO_LARGE => structure_in_limit(program, &empty, 0, limit),
+        r => r,
+    }
+}
+
 /// [`structure_wide`] with its table in the order `flip` ([`Bools::flip`]).
 fn structure_in(
     program: &Program,
     wide: &HashSet<usize>,
     flip: u32,
 ) -> Result<Structured, ShaderError> {
+    structure_in_limit(program, wide, flip, MAX_NODES)
+}
+
+fn structure_in_limit(
+    program: &Program,
+    wide: &HashSet<usize>,
+    flip: u32,
+    node_limit: usize,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
+    l.b.node_limit = node_limit;
     l.b.flip = flip;
     l.wide = wide.clone();
     for &b in wide {

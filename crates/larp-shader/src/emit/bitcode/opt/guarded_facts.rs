@@ -197,9 +197,87 @@ fn implied_false(m: &Module, v: V, d: &Facts, depth: u8) -> bool {
     }
 }
 
-fn implied_cond(m: &Module, c: V, d: &Facts) -> Option<bool> {
+fn word_test(m: &Module, c: V) -> Option<(V, u32, u32, bool)> {
+    use super::pred;
+    let &Op::Cmp(p, a, b) = m.op_of(c)? else {
+        return None;
+    };
+    if !matches!(p, pred::EQ | pred::NE) {
+        return None;
+    }
+    let split = |x, y| match (m.int_k(x), m.int_k(y)) {
+        (Some((32, k)), None) => Some((y, k as u32)),
+        (None, Some((32, k))) => Some((x, k as u32)),
+        _ => None,
+    };
+    let (v, mut bits) = split(a, b)?;
+    let &Op::Bin(Bin::And, x, y) = m.op_of(v)? else {
+        return None;
+    };
+    let (mut word, mut mask) = split(x, y)?;
+    if mask == 0 || bits & !mask != 0 {
+        return None;
+    }
+    if let Some(&Op::Bin(Bin::LShr, w, k)) = m.op_of(word)
+        && let Some((32, s @ 1..=31)) = m.int_k(k)
+        && mask <= u32::MAX >> s
+    {
+        word = w;
+        mask <<= s;
+        bits <<= s;
+    }
+    matches!(word, V::Inst(_)).then_some((word, mask, bits, p == pred::EQ))
+}
+
+// A failed multi-bit equality does not say which bit was wrong.
+// A single contradictory bit disproves an equality. Proving one requires
+// every tested bit to be known, on the exact same SSA word.
+fn known_word(m: &Module, c: V, d: &Facts) -> Option<bool> {
+    let (word, mask, bits, eq) = word_test(m, c)?;
+    let mut known = 0;
+    for (holds, set) in [(true, d.t), (false, d.f)] {
+        for &id in set.as_slice() {
+            let Some((w, k, mut val, is_eq)) = word_test(m, V::Inst(id)) else {
+                continue;
+            };
+            if w != word {
+                continue;
+            }
+            if holds != is_eq {
+                if !k.is_power_of_two() {
+                    continue;
+                }
+                val ^= k;
+            }
+            if (bits ^ val) & mask & k != 0 {
+                return Some(!eq);
+            }
+            known |= k;
+        }
+    }
+    (known & mask == mask).then_some(eq)
+}
+
+fn implied_cond(m: &Module, c: V, d: &Facts, plan: super::hot4k::Plan) -> Option<bool> {
     if !d.known() {
         return None;
+    }
+    if plan == super::hot4k::Plan::Word
+        && let Some(known) = known_word(m, c, d)
+    {
+        return Some(known);
+    }
+    if plan == super::hot4k::Plan::Exec
+        && matches!(c, V::Inst(_))
+        && m.int_bits(m.type_of(c)) == Some(1)
+    {
+        for (holds, set) in [(true, d.t), (false, d.f)] {
+            for &id in set.as_slice() {
+                if let Some(v) = m.guard_implies(V::Inst(id), holds, c, 4) {
+                    return Some(v);
+                }
+            }
+        }
     }
     if implied_true(&m.insts, c, &d.t, 8) {
         Some(true)
@@ -304,7 +382,9 @@ fn is_poison_free_cone(m: &Module, effects: &[Effect], v: V, depth: u8) -> bool 
 
 impl Module {
     /// Monotone guarded-demand simplification over `select` chains and `and` guards.
-    pub(super) fn simplify_guarded_uses(&mut self) -> bool {
+    /// `hot4k::Plan::Word` / `Plan::Exec` unlock exact Blackwell `sm_120` bit/guard
+    /// implications; `Plan::Stock` preserves the exact baseline behavior.
+    pub(super) fn simplify_guarded_uses(&mut self, plan: super::hot4k::Plan) -> bool {
         if self.blocks.is_empty() || self.insts.is_empty() {
             return false;
         }
@@ -367,7 +447,7 @@ impl Module {
             }
             match &self.insts[i as usize].op {
                 &Op::Select(c, t, f) => {
-                    if let Some(want) = implied_cond(self, c, &d) {
+                    if let Some(want) = implied_cond(self, c, &d, plan) {
                         push(&mut demand, &mut in_work, &mut work, c, Facts::NONE);
                         push(&mut demand, &mut in_work, &mut work, if want { t } else { f }, d);
                     } else {
@@ -408,11 +488,11 @@ impl Module {
             }
             while let V::Inst(s) = v
                 && let Op::Select(c, t, f) = m.insts[s as usize].op
-                && let Some(want) = implied_cond(m, c, d)
+                && let Some(want) = implied_cond(m, c, d, plan)
             {
                 v = if want { t } else { f };
             }
-            match implied_cond(m, v, d) {
+            match implied_cond(m, v, d, plan) {
                 Some(true) => true_k,
                 Some(false) => false_k,
                 None => v,
@@ -478,7 +558,7 @@ impl Module {
                 }
                 match self.insts[i as usize].op {
                     Op::Select(c, t, f) => {
-                        if implied_cond(self, c, &d).is_some() {
+                        if implied_cond(self, c, &d, plan).is_some() {
                             // Every live consumer unwraps `i` directly.
                             continue;
                         }
@@ -512,5 +592,131 @@ impl Module {
             }
         }
         changed
+    }
+
+    /// Peels select arms implied by the enclosing branch/select guard
+    /// (`hot4k::Plan::Branch`, ported from `57-larp-more-better` `v0.8.1`).
+    pub(super) fn branch_guards(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            for &i in &self.blocks[b].phis {
+                let Op::Phi(ref inc) = self.insts[i as usize].op else {
+                    continue;
+                };
+                let mut edits = Vec::new();
+                for (k, &(v, pred)) in inc.iter().enumerate() {
+                    if let Some(Term::CondBr(guard, yes, no)) = self.blocks[pred].term
+                        && yes != no
+                        && (b == yes || b == no)
+                        && let Some(&Op::Select(c, t, f)) = self.op_of(v)
+                        && matches!(c, V::Inst(_))
+                        && matches!(guard, V::Inst(_))
+                        && let Some(take) = self.guard_implies(guard, b == yes, c, 6)
+                    {
+                        edits.push((k, if take { t } else { f }));
+                    }
+                }
+                if let Op::Phi(ref mut inc) = self.insts[i as usize].op {
+                    for (k, v) in edits {
+                        inc[k].0 = v;
+                        changed = true;
+                    }
+                }
+            }
+            for &i in &self.blocks[b].body {
+                let Op::Select(c, t, f) = self.insts[i as usize].op else {
+                    continue;
+                };
+                let peel = |v, holds| {
+                    if let Some(&Op::Select(inner, x, y)) = self.op_of(v)
+                        && matches!(c, V::Inst(_))
+                        && matches!(inner, V::Inst(_))
+                        && let Some(take) = self.guard_implies(c, holds, inner, 6)
+                    {
+                        if take { x } else { y }
+                    } else {
+                        v
+                    }
+                };
+                let (nt, nf) = (peel(t, true), peel(f, false));
+                if (nt, nf) != (t, f) {
+                    self.insts[i as usize].op = Op::Select(c, nt, nf);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod hot4k_plan_tests {
+    use super::super::hot4k::Plan;
+    use super::super::pred;
+    use super::*;
+
+    fn bit_test(m: &mut Module, word: V, mask: u32, val: u32, p: u8) -> V {
+        let k = m.i32(mask);
+        let v = m.bin(0, Bin::And, k, word);
+        let rhs = m.i32(val);
+        m.cmp(0, p, rhs, v)
+    }
+
+    #[test]
+    fn word_plan_combines_distinct_bits_only_on_same_word() {
+        let mut m = Module::default();
+        m.new_block();
+        let ty = m.int(32);
+        let x = m.phi(0, ty);
+        let y = m.phi(0, ty);
+        let b1 = bit_test(&mut m, x, 4, 4, pred::EQ);
+        let b2 = bit_test(&mut m, x, 8, 8, pred::EQ);
+        let both = bit_test(&mut m, x, 12, 12, pred::EQ);
+        let other = bit_test(&mut m, y, 12, 12, pred::EQ);
+        let d = arm_true(&m.insts, arm_true(&m.insts, Facts::NONE, b1), b2);
+        assert_eq!(implied_cond(&m, both, &d, Plan::Word), Some(true));
+        assert_eq!(implied_cond(&m, other, &d, Plan::Word), None);
+        assert_eq!(implied_cond(&m, both, &d, Plan::Stock), None);
+    }
+
+    #[test]
+    fn exec_plan_uses_guard_implies_only_under_exec() {
+        let mut m = Module::default();
+        m.new_block();
+        let i1 = m.int(1);
+        let a = m.phi(0, i1);
+        let b = m.phi(0, i1);
+        let f = m.bool(false);
+        let guard = m.select(0, a, b, f);
+        let on = arm_true(&m.insts, Facts::NONE, guard);
+        let off = arm_false(&m.insts, Facts::NONE, guard);
+        for v in [a, b] {
+            assert_eq!(implied_cond(&m, v, &on, Plan::Exec), Some(true));
+            assert_eq!(implied_cond(&m, v, &off, Plan::Exec), None);
+            assert_eq!(implied_cond(&m, v, &on, Plan::Stock), None);
+        }
+    }
+
+    #[test]
+    fn branch_guards_peels_select_on_incoming_edge() {
+        let mut m = Module::default();
+        let [entry, yes, no] = [m.new_block(), m.new_block(), m.new_block()];
+        let i1 = m.int(1);
+        let i32_t = m.int(32);
+        let a = m.phi(entry, i1);
+        let b = m.phi(entry, i1);
+        let x = m.phi(entry, i32_t);
+        let y = m.phi(entry, i32_t);
+        let f = m.bool(false);
+        let guard = m.select(entry, a, b, f);
+        let sel = m.select(entry, a, x, y);
+        m.terminate(entry, Term::CondBr(guard, yes, no));
+        let p = m.phi(yes, i32_t);
+        m.set_phi(p, vec![(sel, entry)]);
+        m.terminate(yes, Term::Ret);
+        m.terminate(no, Term::Ret);
+        assert!(m.branch_guards());
+        assert!(matches!(m.op_of(p), Some(Op::Phi(inc)) if inc[0].0 == x));
+        assert!(!m.branch_guards());
     }
 }

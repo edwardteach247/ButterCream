@@ -168,7 +168,11 @@ fn legacy_product_for(
     };
     if let Some(asked) = single_asked {
         let z = m.cmp(block, pred::OEQ, asked, zero);
-        return m.select(block, z, zero, product);
+        let sel = m.select(block, z, zero, product);
+        if super::flm3_enabled() {
+            m.mark_legacy_mul_guard(sel);
+        }
+        return sel;
     }
     // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
     // check only the non-constant factor when one factor is a finite non-zero normal constant;
@@ -185,13 +189,21 @@ fn legacy_product_for(
         };
         if let Some(asked) = asked {
             let z = m.cmp(block, pred::OEQ, asked, zero);
-            return m.select(block, z, zero, product);
+            let sel = m.select(block, z, zero, product);
+            if super::flm3_enabled() {
+                m.mark_legacy_mul_guard(sel);
+            }
+            return sel;
         }
     }
     let a_zero = m.cmp(block, pred::OEQ, a, zero);
     let b_zero = m.cmp(block, pred::OEQ, b, zero);
     let either_zero = m.bin(block, Bin::Or, a_zero, b_zero);
-    m.select(block, either_zero, zero, product)
+    let sel = m.select(block, either_zero, zero, product);
+    if super::flm3_enabled() {
+        m.mark_legacy_mul_guard(sel);
+    }
+    sel
 }
 
 #[cfg(test)]
@@ -3196,6 +3208,8 @@ pub(super) struct Lower<'a> {
     shared_rq: Option<V>,
     /// True once `CS_TraceShadowRays_Checkerboard`'s depth-border LDS words have been initialized.
     checkerboard_border_done: bool,
+    /// First synthetic ray-query site ordinal when lowering a substituted program (`sites::first_synthetic`).
+    rt_site: Option<u32>,
     /// The [`super::shader::USER_ZERO`] dword once loaded, and whether it is
     /// being loaded ([`Self::user_at`]).
     user_zero: Option<V>,
@@ -8895,6 +8909,12 @@ pub(super) fn with_sound_legacy_muls<R>(on: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether per-shader `SOUND_LEGACY_MULS` protection is active on the current thread.
+#[inline]
+pub(super) fn sound_legacy_muls_active() -> bool {
+    SOUND_LEGACY_MULS.get()
+}
+
 /// Bit 3 (`legacy_mul -> FMul`) scoped strictly to `Cs` and `Ps`: `Ms`/`Vs` keep
 /// exact `0 * NaN/Inf = 0` for ped skinning / morph-target meshlets.
 #[inline]
@@ -10527,6 +10547,7 @@ impl<'a> Lower<'a> {
             ray_queries: HashMap::new(),
             shared_rq: None,
             checkerboard_border_done: false,
+            rt_site: super::sites::first_synthetic(p),
             user_zero: None,
             user_zero_loading: false,
             user_rows: HashMap::new(),
@@ -19112,6 +19133,16 @@ impl<'a> Lower<'a> {
                 record_sampler_as_data_resolved(inst.machine.offset);
                 return Ok(());
             }
+            // The view of a ray-query site from the view heap (`sites::Site::heap_view`): the
+            // query takes the structure at the heap slot itself, and the dwords, which only
+            // make the addresses of the loads the query's fields replace, have no host value.
+            if self.rt_site.is_some_and(|n| super::sites::heap_view_load(n, inst.machine.offset)) {
+                for w in &inst.writes {
+                    self.vals.insert(w.1, Val::Missing(OTHER));
+                    self.stale.insert(w.1);
+                }
+                return Ok(());
+            }
             // A buffer view the code only takes the address of, to walk
             // the memory behind it (a ray-tracing structure): the address
             // from the host, the other dwords have no value.
@@ -22029,7 +22060,11 @@ impl<'a> Lower<'a> {
                     }
                     _ => {
                         let m = self.legacy_mul(inst, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
+                        let add = self.s.m.bin(c, Bin::Add, m, acc);
+                        if super::flm3_enabled() {
+                            self.s.m.mark_fmad_candidate(add);
+                        }
+                        add
                     }
                 };
                 float(self, r)
@@ -22045,6 +22080,9 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::Mul, a, bb)
                 };
                 let r = self.s.m.bin(c, Bin::Add, m, cc);
+                if legacy && super::flm3_enabled() {
+                    self.s.m.mark_fmad_candidate(r);
+                }
                 float(self, r)
             }
             "v_med3_f32"
@@ -22518,6 +22556,34 @@ impl<'a> Lower<'a> {
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
                 int(self, r)
+            }
+            "v_readfirstlane_b32"
+                if self
+                    .rt_site
+                    .is_some_and(|n| super::sites::own_lane_read(n, inst.machine.offset)) =>
+            {
+                // A ray-query site's body's read of a value the lanes the console ran the body
+                // with together may not share (`sites::Entry::own_lanes`): the lane's own.
+                // Where it is a scalar load's offset (a descriptor's pick), only if resource
+                // tracking loads that entry per lane (`resource::Waterfall::loads`).
+                let p = self.x.p;
+                let loads = &self.x.res.waterfall.loads;
+                let shared = inst.writes.iter().any(|&(_, v)| {
+                    p.blocks.iter().enumerate().any(|(b, block)| {
+                        block.insts.iter().enumerate().any(|(i, x)| {
+                            matches!(x.fields, Fields::Smem { .. })
+                                && x.reads.iter().any(|r| r.1 == v)
+                                && !loads.contains(&(b, i))
+                        })
+                    })
+                });
+                if shared {
+                    return Err(
+                        "a lane's own descriptor pick whose load resource tracking does not take per lane",
+                    );
+                }
+                let a = s(self, 0)?;
+                int(self, a)
             }
             "v_readfirstlane_b32"
                 if inst.writes.first().is_some_and(|w| {
