@@ -403,7 +403,7 @@ pub(crate) fn is_direct() -> bool {
 
 /// `LARP_DIRECT_GRAPHICS_HEAP` (`FN2-MEM.3`, default ON; `0`/`off`/`false`/`no` disables):
 /// enables split ReBAR `GPU_UPLOAD` direct write-through, `cards_own` host RAM reclaim,
-/// and `ID3D12Device3::OpenExistingHeapFromAddress` (`L0`) constant sub-ranges.
+/// and `ID3D12Device13::OpenExistingHeapFromAddress1` (`L0`) constant sub-ranges.
 pub(crate) fn direct_graphics_heap_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -418,14 +418,78 @@ pub(crate) fn direct_graphics_heap_enabled() -> bool {
     })
 }
 
+fn parse_l0_direct(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// `LARP_HEAPFEED_L0_DIRECT` (`FN2-MEM.3`, default ON when `LARP_DIRECT_GRAPHICS_HEAP != 0`;
+/// `0`/`off`/`false`/`no` disables): sub-kill-switch for Stage 2 `A-B-A-B` comparing
+/// `L0` zero-copy (`OpenExistingHeapFromAddress1`) vs ReBAR `safecopy`.
+pub(crate) fn l0_direct_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = direct_graphics_heap_enabled()
+            && parse_l0_direct(std::env::var("LARP_HEAPFEED_L0_DIRECT").ok().as_deref());
+        tracing::info!(
+            on,
+            "heapfeed: L0 zero-copy dynamic constant sub-ranges (LARP_HEAPFEED_L0_DIRECT)"
+        );
+        on
+    })
+}
+
+/// Set `true` once `draw.rs`'s 6 heap-view / `direct_place` / `BYTES_IN_HEAP` sites
+/// route active `L0` sub-ranges away from `FED.buffer`. Until set, `l0_subranges_active()`
+/// stays `false` so standalone builds never serve stale reads from `FED.buffer`.
+static DRAW_L0_ROUTED: AtomicBool = AtomicBool::new(false);
+
+/// Enables `L0` sub-range routing once `draw.rs` routes `InHeap` / `BYTES_IN_HEAP` /
+/// `direct_place` away from `FED.buffer`.
+pub(crate) fn set_draw_l0_routed(active: bool) {
+    DRAW_L0_ROUTED.store(active, Ordering::Release);
+}
+
+#[inline(always)]
+pub(crate) fn draw_l0_routed() -> bool {
+    DRAW_L0_ROUTED.load(Ordering::Acquire)
+}
+
+/// Lock-free inline table of active `L0` zero-copy sub-ranges (`[start, end, gpu_base]`).
+const L0_SLOTS_CAP: usize = 16;
+
+#[repr(align(64))]
+struct L0Meta {
+    seq: AtomicU64,
+    len: AtomicUsize,
+    min: AtomicUsize,
+    max: AtomicUsize,
+}
+
+static L0_META: L0Meta = L0Meta {
+    seq: AtomicU64::new(0),
+    len: AtomicUsize::new(0),
+    min: AtomicUsize::new(usize::MAX),
+    max: AtomicUsize::new(0),
+};
+static L0_SLOTS: [[AtomicU64; 3]; L0_SLOTS_CAP] =
+    [const { [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)] }; L0_SLOTS_CAP];
+static L0_SHADOWS: RwLock<Vec<(usize, usize, u64, Option<Arc<Shadow>>)>> = RwLock::new(Vec::new());
+static L0_TRIED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static L0_LAST_CARDS_OWN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
 static HEAPFEED_DIRECT_BYTES: AtomicU64 = AtomicU64::new(0);
 static HEAPFEED_L0_BYTES: AtomicU64 = AtomicU64::new(0);
+static HEAPFEED_L0_ZERO_COPY_BYTES: AtomicU64 = AtomicU64::new(0);
+static HEAPFEED_L0_OPEN_ERRORS: AtomicU64 = AtomicU64::new(0);
 static CARDS_OWN_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
 static CARDS_OWN_DISCARDED_BYTES: AtomicU64 = AtomicU64::new(0);
 static LAST_SPLIT_HEAP_LOG_STEP: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static LOCAL_DIRECT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LOCAL_L0_ZERO_COPY_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[inline(always)]
@@ -445,12 +509,35 @@ fn record_direct_bytes(bytes: u64) {
     });
 }
 
-/// Records zero-copy `ID3D12Device3::OpenExistingHeapFromAddress` (`L0`) bytes mapped.
+#[inline(always)]
+fn record_l0_zero_copy_bytes(bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    LOCAL_L0_ZERO_COPY_BYTES.with(|c| {
+        let sum = c.get().saturating_add(bytes);
+        if sum >= (1 << 20) {
+            c.set(0);
+            HEAPFEED_L0_ZERO_COPY_BYTES.fetch_add(sum, Ordering::Relaxed);
+            maybe_log_split_heap_stage0();
+        } else {
+            c.set(sum);
+        }
+    });
+}
+
+/// Records zero-copy `OpenExistingHeapFromAddress*` (`L0`) bytes mapped.
 pub(crate) fn record_l0_bytes(bytes: u64) {
     if bytes != 0 {
         HEAPFEED_L0_BYTES.fetch_add(bytes, Ordering::Relaxed);
         maybe_log_split_heap_stage0();
     }
+}
+
+/// Records a failed `OpenExistingHeapFromAddress*` or placement attempt.
+pub(crate) fn record_l0_open_error() {
+    HEAPFEED_L0_OPEN_ERRORS.fetch_add(1, Ordering::Relaxed);
+    maybe_log_split_heap_stage0();
 }
 
 /// Stage 0 `(heapfeed_direct_bytes, heapfeed_l0_bytes, heapfeed_cards_own_reclaimed_mib)` (`FN2-MEM.3`).
@@ -465,33 +552,316 @@ pub(crate) fn split_heap_stage0_stats() -> (u64, u64, u64) {
     )
 }
 
+fn l0_region_count() -> usize {
+    L0_META.len.load(Ordering::Acquire)
+}
+
 fn maybe_log_split_heap_stage0() {
-    let (direct_bytes, l0_bytes, reclaimed_mib) = split_heap_stage0_stats();
-    let step = (direct_bytes >> 34)
+    let (rebar_bytes, l0_bytes, reclaimed_mib) = split_heap_stage0_stats();
+    let l0_zc_bytes = HEAPFEED_L0_ZERO_COPY_BYTES.load(Ordering::Relaxed);
+    let l0_regions = l0_region_count();
+    let l0_errors = HEAPFEED_L0_OPEN_ERRORS.load(Ordering::Relaxed);
+    let step = (rebar_bytes >> 34)
+        .saturating_add(l0_zc_bytes >> 28)
         .saturating_add(l0_bytes >> 20)
         .saturating_add(reclaimed_mib >> 4)
-        .max(u64::from(direct_bytes >= (1 << 20) || reclaimed_mib > 0));
+        .saturating_add(l0_errors)
+        .max(u64::from(rebar_bytes >= (1 << 20) || l0_zc_bytes >= (1 << 20) || reclaimed_mib > 0));
     let prev = LAST_SPLIT_HEAP_LOG_STEP.load(Ordering::Relaxed);
     if step > prev && LAST_SPLIT_HEAP_LOG_STEP.compare_exchange(prev, step, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
         tracing::info!(
-            "mem_singletruth_heap: heapfeed_direct_bytes={direct_bytes} heapfeed_l0_bytes={l0_bytes} \
+            "mem_singletruth_heap: heapfeed_l0_zero_copy_bytes={l0_zc_bytes} \
+             heapfeed_rebar_copy_bytes={rebar_bytes} heapfeed_l0_bytes={l0_bytes} \
+             heapfeed_l0_regions={l0_regions} heapfeed_l0_open_errors={l0_errors} \
              heapfeed_cards_own_reclaimed_mib={reclaimed_mib}"
         );
     }
 }
 
-/// Attempts zero-copy `L0` (`OpenExistingHeapFromAddress`) mapping for a strictly
-/// CPU-read + 1x-GPU-read constant sub-range on non-ReBAR GPUs (`FN2-MEM.3`).
-/// Never maps `cards_own` (Frame Heaps 4 & 5), ReBAR heaps, or multi-read data.
-#[allow(dead_code)]
+/// True iff `L0` zero-copy sub-range routing is live (both kill-switches ON,
+/// `!check_on()`, `draw.rs` routing enabled, and at least one active `L0` region).
+#[inline(always)]
+pub(crate) fn l0_subranges_active() -> bool {
+    L0_META.len.load(Ordering::Acquire) != 0
+        && DRAW_L0_ROUTED.load(Ordering::Acquire)
+        && !check_on()
+        && direct_graphics_heap_enabled()
+        && l0_direct_enabled()
+}
+
+#[inline(always)]
+fn outside_l0_envelope(from: usize, to: usize) -> bool {
+    let s1 = L0_META.seq.load(Ordering::Acquire);
+    if s1 & 1 != 0 {
+        return false;
+    }
+    let min = L0_META.min.load(Ordering::Relaxed);
+    let max = L0_META.max.load(Ordering::Relaxed);
+    let outside = to <= min || from >= max;
+    std::sync::atomic::fence(Ordering::Acquire);
+    outside && L0_META.seq.load(Ordering::Relaxed) == s1
+}
+
+#[inline]
+fn try_read_l0_inline() -> Option<(usize, [(usize, usize, u64); L0_SLOTS_CAP])> {
+    let s1 = L0_META.seq.load(Ordering::Acquire);
+    if s1 & 1 != 0 {
+        return None;
+    }
+    let len = L0_META.len.load(Ordering::Relaxed);
+    if len > L0_SLOTS_CAP {
+        return None;
+    }
+    let mut buf = [(0usize, 0usize, 0u64); L0_SLOTS_CAP];
+    for (dst, slot) in buf.iter_mut().take(len).zip(L0_SLOTS.iter()) {
+        *dst = (
+            slot[0].load(Ordering::Relaxed) as usize,
+            slot[1].load(Ordering::Relaxed) as usize,
+            slot[2].load(Ordering::Relaxed),
+        );
+    }
+    std::sync::atomic::fence(Ordering::Acquire);
+    if L0_META.seq.load(Ordering::Relaxed) != s1 {
+        return None;
+    }
+    Some((len, buf))
+}
+
+fn overlaps_l0_subrange_raw(from: usize, to: usize) -> bool {
+    if from >= to || L0_META.len.load(Ordering::Acquire) == 0 || outside_l0_envelope(from, to) {
+        return false;
+    }
+    if let Some((len, buf)) = try_read_l0_inline() {
+        return buf[..len].iter().any(|&(a, b, _)| a < to && b > from);
+    }
+    L0_SHADOWS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(a, b, _, _)| a < to && b > from)
+}
+
+/// True iff `[addr, addr + len)` overlaps any active routed `L0` sub-range.
+#[inline(always)]
+pub(crate) fn overlaps_l0_subrange(addr: u64, len: u64) -> bool {
+    if len == 0 || !l0_subranges_active() {
+        return false;
+    }
+    let from = addr as usize;
+    let to = from.saturating_add(len as usize);
+    overlaps_l0_subrange_raw(from, to)
+}
+
+/// True iff `[addr, addr + len)` lies wholly inside one active routed `L0` sub-range.
+#[inline(always)]
+pub(crate) fn is_l0_subrange(addr: usize, len: usize) -> bool {
+    if len == 0 || !l0_subranges_active() {
+        return false;
+    }
+    let to = addr.saturating_add(len);
+    if outside_l0_envelope(addr, to) {
+        return false;
+    }
+    if let Some((n, buf)) = try_read_l0_inline() {
+        return buf[..n].iter().any(|&(a, b, _)| a <= addr && to <= b);
+    }
+    L0_SHADOWS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(a, b, _, _)| a <= addr && to <= b)
+}
+
+/// Returns `(remaining_width, gpu_address_at_addr)` when `[addr, addr + len)` lies
+/// wholly inside an active routed `L0` sub-range (`draw.rs:13864` `direct_place`).
+#[inline]
+pub(crate) fn l0_direct_place(addr: usize, len: usize) -> Option<(u64, u64)> {
+    if len == 0 || !l0_subranges_active() {
+        return None;
+    }
+    let to = addr.saturating_add(len);
+    if outside_l0_envelope(addr, to) {
+        return None;
+    }
+    if let Some((n, buf)) = try_read_l0_inline() {
+        return buf[..n]
+            .iter()
+            .find(|&&(a, b, _)| a <= addr && to <= b)
+            .map(|&(a, b, gpu)| ((b - addr) as u64, gpu.wrapping_add((addr - a) as u64)));
+    }
+    L0_SHADOWS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|&&(a, b, _, _)| a <= addr && to <= b)
+        .map(|&(a, b, gpu, _)| ((b - addr) as u64, gpu.wrapping_add((addr - a) as u64)))
+}
+
+/// Returns the `Arc<Shadow>` backing `[addr, addr + len)` when wholly held by an
+/// active routed `L0` sub-range (`shadow::found` / `find_bounded` / `existing_*`).
+#[inline]
+pub(crate) fn l0_shadow_holding(addr: u64, len: u64) -> Option<Arc<Shadow>> {
+    if len == 0 || !l0_subranges_active() {
+        return None;
+    }
+    let from = addr as usize;
+    let to = from.saturating_add(len as usize);
+    if outside_l0_envelope(from, to) {
+        return None;
+    }
+    L0_SHADOWS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|&&(a, b, _, _)| a <= from && to <= b)
+        .and_then(|(_, _, _, s)| s.clone())
+}
+
+fn l0_outside_spans(from: usize, to: usize) -> Vec<(usize, usize)> {
+    let mut skip: Vec<(usize, usize)> = if let Some((n, buf)) = try_read_l0_inline() {
+        buf[..n]
+            .iter()
+            .filter(|&&(a, b, _)| a < to && b > from)
+            .map(|&(a, b, _)| (a, b))
+            .collect()
+    } else {
+        L0_SHADOWS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|&&(a, b, _, _)| a < to && b > from)
+            .map(|&(a, b, _, _)| (a, b))
+            .collect()
+    };
+    if skip.is_empty() {
+        return vec![(from, to)];
+    }
+    skip.sort_unstable();
+    outside(from, to, &skip)
+}
+
+fn publish_l0_table(mut entries: Vec<(usize, usize, u64, Option<Arc<Shadow>>)>) -> Vec<(usize, usize)> {
+    entries.sort_unstable_by_key(|&(a, b, _, _)| (a, b));
+    let mut changed_ranges = Vec::new();
+    let mut guard = L0_SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+    for &(a, b, _, _) in guard.iter() {
+        if !entries.iter().any(|&(na, nb, _, _)| na == a && nb == b) {
+            changed_ranges.push((a, b));
+        }
+    }
+    for &(na, nb, _, _) in &entries {
+        if !guard.iter().any(|&(a, b, _, _)| a == na && b == nb) {
+            changed_ranges.push((na, nb));
+        }
+    }
+    let env_min = entries.first().map_or(usize::MAX, |r| r.0);
+    let env_max = entries.iter().map(|r| r.1).max().unwrap_or(0);
+    let seq = L0_META.seq.load(Ordering::Relaxed);
+    L0_META.seq.store(seq.wrapping_add(1), Ordering::Release);
+    std::sync::atomic::fence(Ordering::Release);
+    L0_META.min.store(env_min, Ordering::Relaxed);
+    L0_META.max.store(env_max, Ordering::Relaxed);
+    if entries.len() <= L0_SLOTS_CAP {
+        for (slot, &(a, b, gpu, _)) in L0_SLOTS.iter().zip(entries.iter()) {
+            slot[0].store(a as u64, Ordering::Relaxed);
+            slot[1].store(b as u64, Ordering::Relaxed);
+            slot[2].store(gpu, Ordering::Relaxed);
+        }
+        L0_META.len.store(entries.len(), Ordering::Relaxed);
+    } else {
+        L0_META.len.store(L0_SLOTS_CAP + 1, Ordering::Relaxed);
+    }
+    L0_META.seq.store(seq.wrapping_add(2), Ordering::Release);
+    let old = std::mem::replace(&mut *guard, entries);
+    drop(guard);
+    drop(old);
+    changed_ranges
+}
+
+/// Attempts zero-copy `L0` (`OpenExistingHeapFromAddress1`, whole-alloc fallback
+/// `OpenExistingHeapFromAddress`) mapping for a strictly CPU-read + 1x-GPU-read
+/// constant sub-range (`FN2-MEM.3`). Never maps `cards_own` (Frame Heaps 4 & 5)
+/// or multi-read static geometry/textures/RT BLAS.
 pub(crate) fn try_open_l0_constant_subrange(base: usize, size: usize) -> Option<crate::shadow::ExistingL0Heap> {
     if !direct_graphics_heap_enabled()
-        || is_direct()
+        || !l0_direct_enabled()
+        || check_on()
         || overlaps_card_owned(base as u64, size as u64)
     {
         return None;
     }
+    let classified = crate::regions::classify_graphics_heap_subrange(
+        base,
+        size,
+        false,
+        true,
+        false,
+        is_direct(),
+    );
+    if classified.tier != crate::regions::GraphicsHeapTier::L0CpuReadOnce {
+        return None;
+    }
     crate::shadow::open_existing_heap_l0(base, size, false)
+}
+
+/// Reconciles active `L0` zero-copy sub-ranges against the latest `cards_own`
+/// (Frame Heaps 4 & 5) list: evicts any `L0` sub-range that now overlaps a
+/// page-expanded `cards_own` range BEFORE `reclaim_cards_own_host_ram()` runs,
+/// and opens newly discovered committed 64 KiB-aligned dynamic sub-ranges.
+fn reconcile_l0_subranges(cards_own: &[(usize, usize)]) {
+    if !direct_graphics_heap_enabled()
+        || !l0_direct_enabled()
+        || check_on()
+        || !draw_l0_routed()
+        || cards_own.is_empty()
+        || range().is_none()
+    {
+        return;
+    }
+    {
+        let mut last = L0_LAST_CARDS_OWN.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == cards_own {
+            return;
+        }
+        *last = cards_own.to_vec();
+    }
+    let page_own: Vec<(usize, usize)> = cards_own
+        .iter()
+        .filter(|&&(a, b)| a < b)
+        .map(|&(a, b)| (a & !0xFFFF, b.saturating_add(0xFFFF) & !0xFFFF))
+        .collect();
+    let mut entries = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let prev_len = entries.len();
+    entries.retain(|&(a, b, _, _)| !page_own.iter().any(|&(oa, ob)| oa < b && ob > a));
+    let mut changed = entries.len() != prev_len;
+    let candidates = crate::regions::graphics_heap_l0_candidates(cards_own, is_direct());
+    for c in candidates {
+        let (base, size) = (c.base, c.size);
+        let end = base.saturating_add(size);
+        if entries.iter().any(|&(a, b, _, _)| a <= base && end <= b) {
+            continue;
+        }
+        {
+            let mut tried = L0_TRIED.lock().unwrap_or_else(|e| e.into_inner());
+            if tried.contains(&(base, size)) {
+                continue;
+            }
+            tried.push((base, size));
+        }
+        if let Some(existing) = try_open_l0_constant_subrange(base, size) {
+            let gpu = existing.gpu;
+            let shadow = Arc::new(crate::shadow::Shadow::from_existing_l0(existing));
+            entries.push((base, end, gpu, Some(shadow)));
+            changed = true;
+        }
+    }
+    if changed {
+        let deltas = publish_l0_table(entries);
+        for (a, b) in deltas {
+            crate::descriptor::stage::changed(a as u64, b as u64);
+        }
+        maybe_log_split_heap_stage0();
+    }
 }
 
 /// Coalesces overlapping or adjacent `[from, to)` spans into minimal contiguous WC bursts.
@@ -651,6 +1021,9 @@ fn reclaim_cards_own_host_ram(joined: &[(usize, usize)]) {
         let Some((s64, e64)) = interior_cards_own_64k(a, b, hs, he) else {
             continue;
         };
+        if overlaps_l0_subrange_raw(s64, e64) {
+            continue;
+        }
         let mut cur = s64;
         while cur < e64 {
             let chunk_end = cur.saturating_add(CARDS_OWN_MAX_SLOT_BYTES).min(e64);
@@ -2667,14 +3040,29 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             return false;
         }
         // Copy initial contents in 64 KiB page-safe chunks directly into the
-        // GPU_UPLOAD ReBAR buffer without allocating any staging upload buffer.
+        // GPU_UPLOAD ReBAR buffer without allocating any staging upload buffer,
+        // skipping any active zero-copy L0 sub-ranges (`FN2-MEM.3`).
         const CHUNK: usize = 64 << 10;
-        let mut at = start;
-        while at < end {
-            let step = (end - at).min(CHUNK);
-            let dst = (direct + (at - start)) as *mut u8;
-            take(at, dst, step);
-            at += step;
+        let spans = if l0_subranges_active() && !outside_l0_envelope(start, end) {
+            let kept = l0_outside_spans(start, end);
+            let kept_bytes: usize = kept.iter().map(|&(a, b)| b - a).sum();
+            let skipped = (end - start).saturating_sub(kept_bytes);
+            if skipped != 0 {
+                std::sync::atomic::fence(Ordering::Release);
+                record_l0_zero_copy_bytes(skipped as u64);
+            }
+            kept
+        } else {
+            vec![(start, end)]
+        };
+        for (sa, sb) in spans {
+            let mut at = sa;
+            while at < sb {
+                let step = (sb - at).min(CHUNK);
+                let dst = (direct + (at - start)) as *mut u8;
+                take(at, dst, step);
+                at += step;
+            }
         }
         #[cfg(target_arch = "x86_64")]
         // SAFETY: flush WC store buffers after the initial fill.
@@ -3006,6 +3394,35 @@ fn writeback_needs_stripe_lock_slow(from: usize, to: usize, known_in_fh: bool) -
     )
 }
 
+#[cold]
+#[inline(never)]
+fn dispatch_direct_write_with_l0(
+    start: usize,
+    direct: usize,
+    from: usize,
+    to: usize,
+    event: Event,
+    use_locks: bool,
+) {
+    let spans = l0_outside_spans(from, to);
+    let mut copied = 0usize;
+    for &(a, b) in &spans {
+        copied += b - a;
+        if outside_cards_own_envelope(a, b) {
+            direct_write_whole(start, direct, a, b, event, use_locks);
+        } else {
+            direct_write_checked(start, direct, a, b, event, use_locks);
+        }
+    }
+    let skipped = (to - from).saturating_sub(copied);
+    if skipped != 0 {
+        std::sync::atomic::fence(Ordering::Release);
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, skipped as u64);
+        record_l0_zero_copy_bytes(skipped as u64);
+    }
+}
+
 #[inline(always)]
 fn dispatch_direct_write(
     start: usize,
@@ -3027,6 +3444,10 @@ fn dispatch_direct_write(
     } else {
         needs_stripe_lock_with(event, to - from, true)
     };
+    if l0_subranges_active() && !outside_l0_envelope(from, to) {
+        dispatch_direct_write_with_l0(start, direct, from, to, event, use_locks);
+        return;
+    }
     if outside_cards_own_envelope(from, to) {
         direct_write_whole(start, direct, from, to, event, use_locks);
     } else {
@@ -3329,30 +3750,25 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
         let mut any_queued = false;
         if from < to {
             let mut kept = 0;
-            if !feed.cards_own.iter().any(|&(a, b)| a < to && b > from) {
-                match feed.reserve_copy(start, from, to, staging_epoch, &mut made) {
-                    Ok(def) => {
-                        if let Some(d) = def {
-                            single_deferred = Some(d);
-                            deferred_count = 1;
-                        }
-                        kept = to - from;
-                        any_queued = true;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, kept as u64);
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(from, to, event, model, start);
-                        }
-                    }
-                    Err(want) => {
-                        wanted = Some((want, from));
-                    }
-                }
+            let l0_active = l0_subranges_active() && !outside_l0_envelope(from, to);
+            let mut l0_skipped = 0usize;
+            let non_l0_spans = if l0_active {
+                let s = l0_outside_spans(from, to);
+                let kept_l0: usize = s.iter().map(|&(a, b)| b - a).sum();
+                l0_skipped = (to - from).saturating_sub(kept_l0);
+                s
             } else {
-                let pieces = outside(from, to, &feed.cards_own);
-                for (a, b) in pieces {
-                    match feed.reserve_copy(start, a, b, staging_epoch, &mut made) {
+                vec![(from, to)]
+            };
+            if l0_skipped != 0 {
+                std::sync::atomic::fence(Ordering::Release);
+                count(2 * event as usize, 1);
+                count(2 * event as usize + 1, l0_skipped as u64);
+                record_l0_zero_copy_bytes(l0_skipped as u64);
+            }
+            for (sf, st) in non_l0_spans {
+                if !feed.cards_own.iter().any(|&(a, b)| a < st && b > sf) {
+                    match feed.reserve_copy(start, sf, st, staging_epoch, &mut made) {
                         Ok(def) => {
                             if let Some(d) = def {
                                 if single_deferred.is_none() {
@@ -3362,25 +3778,56 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
                                 }
                                 deferred_count += 1;
                             }
-                            kept += b - a;
+                            kept += st - sf;
                             any_queued = true;
                             count(2 * event as usize, 1);
-                            count(2 * event as usize + 1, (b - a) as u64);
-                            // With the check: the differing runs this covers are stated.
+                            count(2 * event as usize + 1, (st - sf) as u64);
                             #[cfg(feature = "diagnostics")]
                             if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                                follow.stated(a, b, event, model, start);
+                                follow.stated(sf, st, event, model, start);
                             }
                         }
                         Err(want) => {
-                            wanted = Some((want, a));
+                            wanted = Some((want, sf));
                             break;
                         }
                     }
+                } else {
+                    let pieces = outside(sf, st, &feed.cards_own);
+                    for (a, b) in pieces {
+                        match feed.reserve_copy(start, a, b, staging_epoch, &mut made) {
+                            Ok(def) => {
+                                if let Some(d) = def {
+                                    if single_deferred.is_none() {
+                                        single_deferred = Some(d);
+                                    } else {
+                                        extra_deferred.push(d);
+                                    }
+                                    deferred_count += 1;
+                                }
+                                kept += b - a;
+                                any_queued = true;
+                                count(2 * event as usize, 1);
+                                count(2 * event as usize + 1, (b - a) as u64);
+                                // With the check: the differing runs this covers are stated.
+                                #[cfg(feature = "diagnostics")]
+                                if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                    follow.stated(a, b, event, model, start);
+                                }
+                            }
+                            Err(want) => {
+                                wanted = Some((want, a));
+                                break;
+                            }
+                        }
+                    }
+                    if wanted.is_some() {
+                        break;
+                    }
                 }
             }
-            // The card's own bytes passed over in this section.
-            let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
+            // The card's own bytes passed over in this section (excluding zero-copy L0).
+            let passed = wanted.as_ref().map_or(to, |w| w.1).saturating_sub(from).saturating_sub(l0_skipped);
             if kept < passed {
                 if !refused {
                     count(REFUSED, 1);
@@ -3494,6 +3941,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     }
     let reclaim_snapshot = joined.clone();
     feed().cards_own = joined;
+    reconcile_l0_subranges(&reclaim_snapshot);
     reclaim_cards_own_host_ram(&reclaim_snapshot);
 }
 
@@ -4458,9 +4906,14 @@ pub(crate) fn line(frames: f64) {
             );
         }
     }
-    let (direct_bytes, l0_bytes, reclaimed_mib) = split_heap_stage0_stats();
+    let (rebar_bytes, l0_bytes, reclaimed_mib) = split_heap_stage0_stats();
+    let l0_zc_bytes = HEAPFEED_L0_ZERO_COPY_BYTES.load(Ordering::Relaxed);
+    let l0_regions = l0_region_count();
+    let l0_errors = HEAPFEED_L0_OPEN_ERRORS.load(Ordering::Relaxed);
     tracing::debug!(
-        "mem_singletruth_heap: heapfeed_direct_bytes={direct_bytes} heapfeed_l0_bytes={l0_bytes} \
+        "mem_singletruth_heap: heapfeed_l0_zero_copy_bytes={l0_zc_bytes} \
+         heapfeed_rebar_copy_bytes={rebar_bytes} heapfeed_l0_bytes={l0_bytes} \
+         heapfeed_l0_regions={l0_regions} heapfeed_l0_open_errors={l0_errors} \
          heapfeed_cards_own_reclaimed_mib={reclaimed_mib} (decommitted_mib={}, discarded_mib={})",
         CARDS_OWN_RECLAIMED_BYTES.load(Ordering::Relaxed) >> 20,
         CARDS_OWN_DISCARDED_BYTES.load(Ordering::Relaxed) >> 20,
@@ -5707,5 +6160,64 @@ mod tests {
         assert_eq!((q[0].offset, q[0].at, q[0].len), (0, 100, 96));
         assert_eq!((q[1].offset, q[1].at, q[1].len), (128, 228, 16));
         assert_eq!((q[2].arena, q[2].len), (Some(2), 16));
+    }
+
+    #[test]
+    fn l0_subrange_routing_killswitch_and_zero_copy_skip() {
+        assert!(parse_l0_direct(None));
+        assert!(parse_l0_direct(Some("1")));
+        assert!(parse_l0_direct(Some("true")));
+        assert!(!parse_l0_direct(Some("0")));
+        assert!(!parse_l0_direct(Some("off")));
+        assert!(!parse_l0_direct(Some("false")));
+        assert!(!parse_l0_direct(Some("no")));
+
+        // Verify `L0Meta` stays cacheline-aligned and disjoint from `META` and `QUEUED`.
+        assert_eq!(std::mem::align_of::<L0Meta>(), 64);
+        assert_ne!(std::ptr::addr_of!(L0_META) as usize >> 6, std::ptr::addr_of!(META) as usize >> 6);
+
+        let src = vec![0xABu8; 0x3_0000];
+        let base = src.as_ptr() as usize;
+        let l0_start = (base + 0x1_0000) & !0xFFFF;
+        let l0_end = l0_start + 0x1_0000;
+        let mut direct = vec![0x55u8; 0x3_0000];
+        let direct_ptr = direct.as_mut_ptr() as usize;
+
+        // Publish an L0 sub-range covering `[l0_start, l0_end)`.
+        publish_l0_table(vec![(l0_start, l0_end, 0xCAFE_0000, None)]);
+        assert!(overlaps_l0_subrange_raw(l0_start + 16, l0_start + 64));
+
+        // Standalone safety gate: with `DRAW_L0_ROUTED == false`, routing stays inactive.
+        set_draw_l0_routed(false);
+        assert!(!l0_subranges_active());
+        assert!(!is_l0_subrange(l0_start, 0x1000));
+        assert!(!overlaps_l0_subrange(l0_start as u64, 0x1000));
+        assert_eq!(l0_direct_place(l0_start, 0x1000), None);
+
+        // Once `draw.rs` activates routing, queries and partial-overlap zero-copy skip engage.
+        set_draw_l0_routed(true);
+        assert!(l0_subranges_active());
+        assert!(is_l0_subrange(l0_start + 0x100, 0x2000));
+        assert!(!is_l0_subrange(l0_start - 0x100, 0x2000));
+        assert!(overlaps_l0_subrange((l0_start - 0x100) as u64, 0x2000));
+        assert_eq!(
+            l0_direct_place(l0_start + 0x1000, 0x100),
+            Some((0xF000, 0xCAFE_1000))
+        );
+        assert_eq!(l0_direct_place(l0_start - 0x100, 0x200), None);
+
+        // Partial overlap copies ONLY bytes outside `[l0_start, l0_end)` and leaves L0 bytes untouched.
+        let before_zc = LOCAL_L0_ZERO_COPY_BYTES.with(|c| c.get());
+        dispatch_direct_write_with_l0(base, direct_ptr, base, base + src.len(), Event::WriteBack, false);
+        let after_zc = LOCAL_L0_ZERO_COPY_BYTES.with(|c| c.get());
+        assert_eq!(after_zc - before_zc, (l0_end - l0_start) as u64);
+        assert!(direct[..(l0_start - base)].iter().all(|&b| b == 0xAB));
+        assert!(direct[(l0_start - base)..(l0_end - base)].iter().all(|&b| b == 0x55));
+        assert!(direct[(l0_end - base)..].iter().all(|&b| b == 0xAB));
+
+        // Clean up global test state.
+        set_draw_l0_routed(false);
+        publish_l0_table(Vec::new());
+        LOCAL_L0_ZERO_COPY_BYTES.with(|c| c.set(0));
     }
 }

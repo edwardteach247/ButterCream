@@ -292,6 +292,10 @@ pub(crate) struct Shadow {
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
+    /// Of a zero-copy `L0` sub-range (`OpenExistingHeapFromAddress1` /
+    /// `OpenExistingHeapFromAddress`, `FN2-MEM.3`): keeps the underlying
+    /// `ID3D12Heap` alive strictly longer than `self.buffer` (CL0 drops first).
+    l0_heap: Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
 
     // --- Mirror-refresh & tracking mutexes (isolated from cold RO & atomics) ---
     _cl_mutexes: Align64,
@@ -3967,6 +3971,7 @@ impl Shadow {
             _owned_slab: None,
             card: None,
             lines: None,
+            l0_heap: None,
             _cl_mutexes: Align64,
             copied: Mutex::new(vec![0; pages as usize]),
             sent: Mutex::new(SentPages::Empty),
@@ -4237,6 +4242,25 @@ impl Shadow {
         shadow.lines = Some(Lines { heap, origin: PAD, bytes: size + PAD, made: Mutex::new(Vec::new()) });
         shadow.recompute_hot_flags(true, true, false, false, false, false);
         Some(shadow)
+    }
+
+    /// Wraps a zero-copy `L0` (`OpenExistingHeapFromAddress*`) placed buffer
+    /// as a non-watched fed [`Shadow`] (`writes_stay() == true`, `tracks_inflight() == false`).
+    /// `buffer` sits in CL0 so D3D12 always releases it strictly before `l0_heap` (CL6+).
+    pub(crate) fn from_existing_l0(existing: ExistingL0Heap) -> Shadow {
+        let mut shadow = Shadow::new(
+            existing.buffer,
+            std::ptr::null_mut(),
+            existing.gpu,
+            existing.base as u64,
+            0,
+        );
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        shadow.len = existing.size;
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.l0_heap = Some(existing.heap);
+        shadow.recompute_hot_flags(true, true, false, false, false, false);
+        shadow
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -11133,7 +11157,11 @@ pub(crate) fn existing_copies_with(
     let Some(end) = address.checked_add(len) else {
         return ExistingCopies::Fallback;
     };
-    // Lock-free zero-clone fast paths first (fed graphics heap, streamed pieces, TLS caches).
+    // Lock-free zero-clone fast paths first (`L0` zero-copy sub-ranges, fed graphics heap, streamed pieces, TLS caches).
+    if let Some(l0) = crate::heapfeed::l0_shadow_holding(address, len) {
+        on_copy(&l0);
+        return ExistingCopies::Scoped(1);
+    }
     if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
         on_copy(fed);
         return ExistingCopies::Scoped(1);
@@ -11190,8 +11218,11 @@ pub(crate) fn existing_single_copy(address: u64, len: u64) -> Option<Arc<Shadow>
         return None;
     }
     let end = address.checked_add(len)?;
-    // Lock-free fast paths first (fed graphics heap and streamed pieces) so
+    // Lock-free fast paths first (`L0` zero-copy sub-ranges, fed graphics heap and streamed pieces) so
     // hot BarrierX buffer lookups avoid taking `KEPT` or `BUFFERS` locks.
+    if let Some(l0) = crate::heapfeed::l0_shadow_holding(address, len) {
+        return Some(l0);
+    }
     if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
         return Some(Arc::clone(fed));
     }
@@ -11240,6 +11271,22 @@ pub(crate) fn find_bounded(address: u64, len: u64) -> Option<Bounded> {
             opened: CACHE_EPOCHS.opened.load(Ordering::Acquire),
             object: None,
             copy,
+        });
+    }
+    if let Some(l0) = crate::heapfeed::l0_shadow_holding(address, len.max(1)) {
+        #[cfg(feature = "diagnostics")]
+        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        let (from, l0_end) = {
+            let (s, l) = l0.span();
+            (s, s.saturating_add(l))
+        };
+        return Some(Bounded {
+            from,
+            until: l0_end,
+            end: l0_end,
+            opened: CACHE_EPOCHS.opened.load(Ordering::Acquire),
+            object: None,
+            copy: l0,
         });
     }
     if let Some(fed) = crate::heapfeed::copy_holding(address, len.max(1)) {
@@ -11317,6 +11364,12 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
         return crate::pieces::answer(address)
             .filter(|copy| copy.left(address) >= end - address)
             .map(Found::Shared);
+    }
+    // Zero-copy `L0` sub-range (checked before `FED` so routed dynamic constants bind directly).
+    if let Some(l0) = crate::heapfeed::l0_shadow_holding(address, len.max(1)) {
+        #[cfg(feature = "diagnostics")]
+        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        return Some(Found::Shared(l0));
     }
     // Fed graphics heap: zero TLS, zero lock, zero Arc refcount churn.
     if let Some(fed) = crate::heapfeed::copy_holding(address, len.max(1)) {
@@ -15280,14 +15333,16 @@ mod shadow_dir_tests {
     }
 }
 
-/// Zero-copy `L0` (`WRITE_BACK`) buffer backed by `ID3D12Device3::OpenExistingHeapFromAddress`
+/// Zero-copy `L0` (`WRITE_BACK`) buffer backed by `ID3D12Device13::OpenExistingHeapFromAddress1`
+/// (with `ID3D12Device3::OpenExistingHeapFromAddress` whole-allocation fallback)
 /// (`FN2-MEM.3`; approach adapted from `OtherRepos/lowtide-vi/src/graphics/src/host/memory.cpp:83-106`,
 /// `GPL-3.0-or-later`).
 ///
-/// **Safety invariant:** NEVER uses `OpenExistingHeapFromFileMapping` (leaks Windows commit
-/// after process exit on NVIDIA & Intel!). `buffer` is declared before `heap` so D3D12 drops
-/// the placed resource strictly before releasing the underlying heap.
-#[allow(dead_code)]
+/// **Safety invariants:**
+/// - NEVER uses `OpenExistingHeapFromFileMapping` (leaks Windows commit after process exit).
+/// - NEVER performs tile mappings into an opened heap (removes the device!).
+/// - `buffer` is declared before `heap` so D3D12 drops the placed resource strictly
+///   before releasing the underlying heap.
 pub(crate) struct ExistingL0Heap {
     pub(crate) buffer: ID3D12Resource,
     pub(crate) heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
@@ -15296,7 +15351,7 @@ pub(crate) struct ExistingL0Heap {
     pub(crate) size: u64,
 }
 
-/// Verifies `ID3D12Device3::OpenExistingHeapFromAddress` 64 KiB alignment and overflow invariants.
+/// Verifies `OpenExistingHeapFromAddress*` 64 KiB alignment and overflow invariants.
 #[inline]
 pub(crate) const fn validate_open_existing_heap_args(base: usize, size: usize) -> bool {
     base != 0
@@ -15306,33 +15361,91 @@ pub(crate) const fn validate_open_existing_heap_args(base: usize, size: usize) -
         && base.checked_add(size).is_some()
 }
 
-/// Opens an existing committed host RAM region `[base, base + size)` strictly for
-/// CPU-read + 1x-GPU-read constant sub-ranges via `ID3D12Device3::OpenExistingHeapFromAddress`
+/// Opens an existing committed host RAM sub-range `[base, base + size)` strictly for
+/// CPU-read + 1x-GPU-read constant sub-ranges via `ID3D12Device13::OpenExistingHeapFromAddress1`
+/// (falling back to `ID3D12Device3::OpenExistingHeapFromAddress` for whole allocations)
 /// with `D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER`.
 ///
-/// Returns `None` cleanly when disabled (`LARP_DIRECT_GRAPHICS_HEAP=0`), unaligned,
-/// `ID3D12Device3` is unavailable, or D3D12 rejects the address.
-#[allow(dead_code)]
+/// Returns `None` cleanly when disabled (`LARP_DIRECT_GRAPHICS_HEAP=0` or
+/// `LARP_HEAPFEED_L0_DIRECT=0`), unaligned, uncommitted, unavailable, or rejected
+/// by D3D12 (logging the exact `HRESULT`).
 pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -> Option<ExistingL0Heap> {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device3, ID3D12Heap,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device3, ID3D12Device13, ID3D12Heap,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     use windows::core::Interface;
 
-    if !crate::heapfeed::direct_graphics_heap_enabled() || !validate_open_existing_heap_args(base, size) {
+    if !crate::heapfeed::direct_graphics_heap_enabled()
+        || !crate::heapfeed::l0_direct_enabled()
+        || !validate_open_existing_heap_args(base, size)
+    {
         return None;
     }
     let h = host()?;
-    let device3: ID3D12Device3 = h.device10()?.cast().ok()?;
-    // SAFETY: `base` is non-null 64 KiB-aligned; uses OpenExistingHeapFromAddress
-    // (NEVER OpenExistingHeapFromFileMapping, which leaks commit after exit).
-    let heap: ID3D12Heap = unsafe { device3.OpenExistingHeapFromAddress(base as *const core::ffi::c_void) }.ok()?;
+    if !crate::regions::query_open_existing_heap_ready(base, size) {
+        crate::heapfeed::record_l0_open_error();
+        tracing::warn!(
+            base = format_args!("{base:#x}"),
+            size = format_args!("{size:#x}"),
+            "heapfeed L0: skipped uncommitted/non-RW/guard sub-range before OpenExistingHeapFromAddress1"
+        );
+        return None;
+    }
+    let device10 = h.device10()?;
+    let device3: ID3D12Device3 = device10.cast().ok()?;
+    let heap: ID3D12Heap = if let Ok(device13) = device10.cast::<ID3D12Device13>() {
+        // SAFETY: `base` and `size` are non-null 64 KiB-aligned committed RW pages;
+        // NEVER uses OpenExistingHeapFromFileMapping (leaks Windows commit after exit).
+        match unsafe { device13.OpenExistingHeapFromAddress1(base as *const core::ffi::c_void, size) } {
+            Ok(heap) => heap,
+            Err(err1) => {
+                // Whole-allocation fallback on older drivers/edge cases.
+                // SAFETY: same verified committed RW base.
+                match unsafe { device3.OpenExistingHeapFromAddress(base as *const core::ffi::c_void) } {
+                    Ok(heap) => heap,
+                    Err(err3) => {
+                        crate::heapfeed::record_l0_open_error();
+                        tracing::warn!(
+                            base = format_args!("{base:#x}"),
+                            size = format_args!("{size:#x}"),
+                            hr_addr1 = format_args!("{:#010x}", err1.code().0 as u32),
+                            hr_addr = format_args!("{:#010x}", err3.code().0 as u32),
+                            "heapfeed L0: OpenExistingHeapFromAddress1 and fallback OpenExistingHeapFromAddress failed; keeping ReBAR copy"
+                        );
+                        return None;
+                    }
+                }
+            }
+        }
+    } else {
+        // SAFETY: `base` is non-null 64 KiB-aligned committed RW allocation.
+        match unsafe { device3.OpenExistingHeapFromAddress(base as *const core::ffi::c_void) } {
+            Ok(heap) => heap,
+            Err(err3) => {
+                crate::heapfeed::record_l0_open_error();
+                tracing::warn!(
+                    base = format_args!("{base:#x}"),
+                    size = format_args!("{size:#x}"),
+                    hr_addr = format_args!("{:#010x}", err3.code().0 as u32),
+                    "heapfeed L0: OpenExistingHeapFromAddress failed (ID3D12Device13 unavailable); keeping ReBAR copy"
+                );
+                return None;
+            }
+        }
+    };
     // SAFETY: live ID3D12Heap returned above.
     let heap_size = unsafe { heap.GetDesc() }.SizeInBytes;
     if heap_size < size as u64 {
+        crate::heapfeed::record_l0_open_error();
+        tracing::warn!(
+            base = format_args!("{base:#x}"),
+            size = format_args!("{size:#x}"),
+            heap_size = format_args!("{heap_size:#x}"),
+            "heapfeed L0: opened heap smaller than requested sub-range; keeping ReBAR copy"
+        );
         return None;
     }
     let mut flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
@@ -15351,8 +15464,8 @@ pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -
         ..Default::default()
     };
     let mut buffer: Option<ID3D12Resource> = None;
-    // SAFETY: placed resource inside verified `OpenExistingHeapFromAddress` heap of >= `size` bytes.
-    unsafe {
+    // SAFETY: placed resource inside verified `OpenExistingHeapFromAddress*` heap of >= `size` bytes.
+    if let Err(err) = unsafe {
         device3.CreatePlacedResource(
             &heap,
             0,
@@ -15361,11 +15474,25 @@ pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -
             None,
             &mut buffer,
         )
+    } {
+        crate::heapfeed::record_l0_open_error();
+        tracing::warn!(
+            base = format_args!("{base:#x}"),
+            size = format_args!("{size:#x}"),
+            hr = format_args!("{:#010x}", err.code().0 as u32),
+            "heapfeed L0: CreatePlacedResource failed; keeping ReBAR copy"
+        );
+        return None;
     }
-    .ok()?;
     let buffer = buffer?;
     // SAFETY: live placed buffer resource.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     crate::heapfeed::record_l0_bytes(size as u64);
+    tracing::info!(
+        base = format_args!("{base:#x}"),
+        size = format_args!("{size:#x}"),
+        gpu = format_args!("{gpu:#x}"),
+        "heapfeed L0: opened zero-copy WRITE_BACK heap via OpenExistingHeapFromAddress*"
+    );
     Some(ExistingL0Heap { buffer, heap, gpu, base, size: size as u64 })
 }
