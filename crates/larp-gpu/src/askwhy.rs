@@ -146,6 +146,69 @@ impl Ask {
 #[cfg(feature = "diagnostics")]
 pub(crate) use on::*;
 
+static WATCH_MISMATCH_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMORY_FAULT_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+static WATCH_MISMATCH_TEST_PAGES: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> =
+    std::sync::Mutex::new(None);
+
+/// Records an unannounced dirty page caught by `LARP_WATCH_VERIFY=1`.
+pub(crate) fn note_watch_mismatch(addr: usize, len: usize) {
+    let page = addr & !0xFFFF;
+    let total = WATCH_MISMATCH_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    #[cfg(feature = "diagnostics")]
+    let _ = total;
+    #[cfg(test)]
+    {
+        let mut guard = WATCH_MISMATCH_TEST_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        *guard.get_or_insert_with(Default::default).entry(page).or_insert(0) += 1;
+    }
+    #[cfg(feature = "diagnostics")]
+    on::record_watch_mismatch(page, len);
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = len;
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::warn!(
+                address = format_args!("{page:#x}"),
+                total,
+                "fn2_mem4 watch verify: unannounced dirty page outside engine contract"
+            );
+        }
+    }
+}
+
+/// Records a nonzero `MEMORY_FAULTS` page drained in `crate::memory`.
+pub(crate) fn note_memory_fault(addr: u64) {
+    MEMORY_FAULT_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    on::record_memory_fault(addr & !0xFFFF);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = addr;
+}
+
+/// Snapshot of `(watch_mismatches, memory_faults)` seen by `askwhy`.
+#[cfg(test)]
+pub(crate) fn fn2_mem4_totals() -> (u64, u64) {
+    (
+        WATCH_MISMATCH_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
+        MEMORY_FAULT_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn watch_mismatch_hits_for_page(addr: usize) -> u64 {
+    let page = addr & !0xFFFF;
+    WATCH_MISMATCH_TEST_PAGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&page).copied())
+        .unwrap_or(0)
+}
+
 #[cfg(feature = "diagnostics")]
 mod on {
     use std::cell::RefCell;
@@ -711,10 +774,78 @@ mod on {
         bytes as f64 / 1e6 / frames
     }
 
+    const FN2_OFFENDER_CAP: usize = 128;
+
+    #[derive(Default)]
+    struct Fn2Offenders {
+        watch_mismatches: HashMap<usize, u64>,
+        memory_faults: HashMap<u64, u64>,
+    }
+
+    static FN2_OFFENDERS: Mutex<Option<Fn2Offenders>> = Mutex::new(None);
+
+    pub(super) fn record_watch_mismatch(page: usize, len: usize) {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::warn!(
+                address = format_args!("{page:#x}"),
+                len,
+                region = crate::regions::describe(crate::regions::base_of(page)),
+                "fn2_mem4 watch verify: unannounced dirty page outside engine contract"
+            );
+        }
+        if !on() {
+            return;
+        }
+        let mut guard = FN2_OFFENDERS.lock().unwrap_or_else(|e| e.into_inner());
+        let off = guard.get_or_insert_with(Fn2Offenders::default);
+        if off.watch_mismatches.len() < FN2_OFFENDER_CAP || off.watch_mismatches.contains_key(&page) {
+            *off.watch_mismatches.entry(page).or_insert(0) += 1;
+        }
+    }
+
+    pub(super) fn record_memory_fault(page: u64) {
+        if !on() {
+            return;
+        }
+        let mut guard = FN2_OFFENDERS.lock().unwrap_or_else(|e| e.into_inner());
+        let off = guard.get_or_insert_with(Fn2Offenders::default);
+        if off.memory_faults.len() < FN2_OFFENDER_CAP || off.memory_faults.contains_key(&page) {
+            *off.memory_faults.entry(page).or_insert(0) += 1;
+        }
+    }
+
     /// The frame lines (from `crate::copystat`, after the final ranges').
     pub(crate) fn report(frames: f64) {
         if !on() {
             return;
+        }
+        let (fn2_watch, fn2_faults) = {
+            let mut guard = FN2_OFFENDERS.lock().unwrap_or_else(|e| e.into_inner());
+            let off = guard.get_or_insert_with(Fn2Offenders::default);
+            (std::mem::take(&mut off.watch_mismatches), std::mem::take(&mut off.memory_faults))
+        };
+        if !fn2_watch.is_empty() {
+            let mut top: Vec<(usize, u64)> = fn2_watch.into_iter().collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let summary: Vec<String> = top
+                .iter()
+                .take(10)
+                .map(|&(p, n)| format!("{p:#x} x{n} ({})", crate::regions::describe(crate::regions::base_of(p))))
+                .collect();
+            tracing::debug!("  ask-why fn2_mem4 watch unannounced dirty pages: {}", summary.join(", "));
+        }
+        if !fn2_faults.is_empty() {
+            let mut top: Vec<(u64, u64)> = fn2_faults.into_iter().collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let summary: Vec<String> = top
+                .iter()
+                .take(10)
+                .map(|&(p, n)| {
+                    format!("{p:#x} x{n} ({})", crate::regions::describe(crate::regions::base_of(p as usize)))
+                })
+                .collect();
+            tracing::debug!("  ask-why fn2_mem4 MEMORY_FAULTS top pages: {}", summary.join(", "));
         }
         let taken = {
             let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
