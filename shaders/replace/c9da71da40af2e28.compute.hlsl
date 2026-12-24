@@ -6,13 +6,13 @@
 //   (0x04a8, 0x0544, 0x07c8, 0x1404, 0x183c, 0x186c, 0x18dc, 0x1930, 0x194c, 0x1984,
 //   0x1a4c, 0x1bc0, 0x1c10, 0x1d04..0x1f6c, 0x20e4).
 // - Zero `groupshared`, zero `GroupMemoryBarrierWithGroupSync()`, zero `[WaveSize(64)]`,
-//   zero `WaveReadLaneAt` — runs identically on Wave32 (Maxwell/Pascal/Ampere/Blackwell/RDNA W32)
+//   zero `WaveReadLaneFirst` inside loops — runs identically on Wave32 (Maxwell/Pascal/Ampere/Blackwell/RDNA W32)
 //   and Wave64 (AMD RDNA):
 //   - 0x1858: `InterlockedAdd` (no return value) via `WaveActiveCountBits(true)` + `WaveIsFirstLane()`.
 //   - 0x18f4: `InterlockedMax` (signed, `v36` proven non-negative mip index) via `WaveActiveMax(int(v36))`
 //     + `WaveIsFirstLane()` inside `if (v47 != 0u)`.
-//   - 0x1994: coalesced waterfall `InterlockedAdd` by `v36` using `WaveReadLaneFirst`,
-//     `WavePrefixCountBits(true)`, `WaveActiveCountBits(true)`, and `WaveIsFirstLane()`.
+//   - 0x1994: coalesced bounded waterfall `InterlockedAdd` by `v36` using `WaveActiveBallot(!done).xy`,
+//     `firstbitlow`, uniform-index `WaveReadLaneAt`, and `countbits` (no `while (!done)` self-loop).
 // - Matches `t252`/`t253` + `BYTES_IN_HEAP_SAFE_REPLACEMENTS` ABI (`bc_table_abi.hlsli`),
 //   reading CBVs/SRVs/UAVs directly without relying on translator `t128..t131` promotions.
 // - Binds canonical static sampler `s3, space2` (`global_samplers_mask = 0x8`,
@@ -800,25 +800,48 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
 
             uint uav140_base;
             RWByteAddressBuffer uav_140 = bc_open_raw_uav(t1, 0x140u, uav140_base);
+            // Bounded SM 6.0 ballot waterfall (<= 64 iters on Wave64, <= 32 on Wave32).
+            // Avoids `while (!done)` + `WaveReadLaneFirst`, which DXC 1.9 lowers to a bare
+            // self-loop with hoisted wave ops that hangs AMD RDNA2 Wave64 (0x887A0006).
+            const uint lane = WaveGetLaneIndex();
+            const uint lo_mask = (lane < 32u) ? ((1u << (lane & 31u)) - 1u) : 0xffffffffu;
+            const uint hi_mask = (lane >= 32u) ? ((1u << (lane & 31u)) - 1u) : 0u;
             bool done = false;
             [loop]
-            while (!done)
+            for (uint iter = 0u; iter < 64u; ++iter)
             {
-                const uint lead_key = WaveReadLaneFirst(v36_m);
-                if (v36_m == lead_key)
+                const uint2 active_mask = WaveActiveBallot(!done).xy;
+                uint lead_lane;
+                if (active_mask.x != 0u)
                 {
-                    const uint lane_off = WavePrefixCountBits(true);
-                    const uint group_cnt = WaveActiveCountBits(true);
-                    uint old_cnt = 0u;
-                    if (WaveIsFirstLane())
-                    {
+                    lead_lane = firstbitlow(active_mask.x);
+                }
+                else if (active_mask.y != 0u)
+                {
+                    lead_lane = 32u + firstbitlow(active_mask.y);
+                }
+                else
+                {
+                    break;
+                }
+                const uint lead_key = WaveReadLaneAt(v36_m, lead_lane);
+                const bool match = !done && (v36_m == lead_key);
+                const uint2 m_bits = WaveActiveBallot(match).xy;
+                const uint group_cnt = countbits(m_bits.x) + countbits(m_bits.y);
+                uint old_cnt = 0u;
+                if (lane == lead_lane)
+                {
 #ifdef LARP_COMMITTED_GUARD
-                        intel_table_atomic_add(bc_view_slot(t1, 0x140u), bc_off(uav140_base, lead_key << 2u), group_cnt, old_cnt);
+                    intel_table_atomic_add(bc_view_slot(t1, 0x140u), bc_off(uav140_base, lead_key << 2u), group_cnt, old_cnt);
 #else
-                        uav_140.InterlockedAdd(bc_off(uav140_base, lead_key << 2u), group_cnt, old_cnt);
+                    uav_140.InterlockedAdd(bc_off(uav140_base, lead_key << 2u), group_cnt, old_cnt);
 #endif
-                    }
-                    v37_slot = WaveReadLaneFirst(old_cnt) + lane_off;
+                }
+                const uint base_cnt = WaveReadLaneAt(old_cnt, lead_lane);
+                if (match)
+                {
+                    const uint lane_off = countbits(m_bits.x & lo_mask) + countbits(m_bits.y & hi_mask);
+                    v37_slot = base_cnt + lane_off;
                     done = true;
                 }
             }
