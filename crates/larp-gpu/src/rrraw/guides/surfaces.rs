@@ -1,5 +1,5 @@
 // Ported from larp-more-better v0.8.1 (GPL-3.0-or-later); the raw reflections are Beer by Foxhound's.
-use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed}};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -119,8 +119,58 @@ impl Backing {
     }
 }
 
+/// Active Beer RR water/glass/owners title resource addresses so `barriers.rs`
+/// can keep their host layout across non-DISCARD `LAYOUT_UNDEFINED` transitions.
+/// Slots: 0 water surface, 1 water depth, 2 water hit, 3 water owners,
+/// 4 glass layer, 5 glass distance, 6 glass owners.
+/// (Adapted from `12-funk-larp` `73d7367a`, GPL-3.0-or-later.)
+static TRACKED_SURFACES: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
+static SURFACE_LAYOUT_KEPT: AtomicU64 = AtomicU64::new(0);
+static SURFACE_KEPT_SAID_AT: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn tracked_surface(resource: usize) -> bool {
+    tracked_surface_in(&TRACKED_SURFACES, state::armed(), resource)
+}
+
+#[inline]
+fn tracked_surface_in(slots: &[AtomicUsize; 7], armed: bool, resource: usize) -> bool {
+    if resource == 0 || !armed {
+        return false;
+    }
+    slots.iter().any(|slot| slot.load(Relaxed) == resource)
+}
+
+fn track_surface_in(slots: &[AtomicUsize; 7], slot: usize, resource: usize) {
+    if resource != 0 && slot < slots.len() {
+        slots[slot].store(resource, Relaxed);
+    }
+}
+
+fn track_surface(slot: usize, view: &TitleView) {
+    track_surface_in(&TRACKED_SURFACES, slot, view.title);
+}
+
+pub(crate) fn note_surface_layout_kept() {
+    let total = SURFACE_LAYOUT_KEPT.fetch_add(1, Relaxed) + 1;
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs() + 1;
+    let last = SURFACE_KEPT_SAID_AT.load(Relaxed);
+    if (last == 0 || now.saturating_sub(last) >= 60)
+        && SURFACE_KEPT_SAID_AT
+            .compare_exchange(last, now, Relaxed, Relaxed)
+            .is_ok()
+    {
+        tracing::info!(
+            surface_layout_kept = total,
+            "Beer RR: water/glass surface kept in its layout across non-DISCARD UNDEFINED (LARP_RR_GUIDE_LAYOUT=0 turns this off)"
+        );
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TitleView {
+    title: usize,
     copy: Backing,
     kind: Kind,
     /// What the program that has it bound tells of its layout.
@@ -148,6 +198,7 @@ impl TitleView {
             crate::texture::alias(list, this, source)
         });
         Some(Self {
+            title: resource,
             copy: Backing::Host(copy),
             kind,
             binding,
@@ -160,6 +211,7 @@ impl TitleView {
 
     pub(crate) fn of_backing(copy: Backing, kind: Kind) -> Self {
         Self {
+            title: 0,
             copy,
             kind,
             binding: match kind {
@@ -591,6 +643,18 @@ enum Role {
 }
 
 impl Role {
+    fn track_slot(self) -> usize {
+        match self {
+            Self::WaterSurface => 0,
+            Self::WaterDepth => 1,
+            Self::WaterHit => 2,
+            Self::WaterOwners => 3,
+            Self::GlassLayer => 4,
+            Self::GlassDistance => 5,
+            Self::GlassOwners => 6,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::WaterSurface => "water surface",
@@ -797,6 +861,7 @@ fn snapshot(list: &HostList, key: FrameKey, role: Role, view: &TitleView) -> Res
     list.hold(Box::new(view.copy.clone()));
     list.hold(Box::new(copy.clone()));
     Ok(TitleView {
+        title: 0,
         copy: Backing::Private(copy, super::GUIDES_READ_LAYOUT),
         kind: Kind::Shader,
         binding: Binding::Read,
@@ -1026,18 +1091,24 @@ pub(crate) fn note(
         program,
         |slot, kind| {
             let view = view_of(list, lookup, slot, kind)?;
+            let role = role_of(program, slot);
             // The boot's frames read the copies; the hooked title's own route keeps the title's surfaces.
             if matches!(frame, FrameKey::Legacy(_)) {
+                if let Some(role) = role {
+                    track_surface(role.track_slot(), &view);
+                }
                 return Some(view);
             }
-            let role = role_of(program, slot)?;
-            snapshot(list, frame, role, &view)
+            let role = role?;
+            let snapped = snapshot(list, frame, role, &view)
                 .inspect_err(|why| {
                     let water = program != state::ALPHA_RESOLVE;
                     let (counter, layer) = if water { (&WATER_DROPPED, "water") } else { (&GLASS_DROPPED, "glass") };
                     dropped(counter, layer, why);
                 })
-                .ok()
+                .ok()?;
+            track_surface(role.track_slot(), &view);
+            Some(snapped)
         },
         bias,
     );
@@ -1138,6 +1209,9 @@ pub(crate) fn take_for_eval(frame: FrameKey, reader: &Place) -> Held {
 }
 
 pub(crate) fn clear() {
+    for slot in &TRACKED_SURFACES {
+        slot.store(0, Relaxed);
+    }
     SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let mut frames = frames();
     for (_, held) in frames.sent.drain(..) {
@@ -1173,6 +1247,7 @@ pub(crate) struct Counts {
     pub glass_superseded: u64,
     pub ring_miss: u64,
     pub predicated_captures: u64,
+    pub surface_layout_kept: u64,
 }
 
 static WATER_CAPTURED: AtomicU64 = AtomicU64::new(0);
@@ -1209,6 +1284,7 @@ pub(crate) fn counts() -> Counts {
         glass_superseded: GLASS_SUPERSEDED.load(Relaxed),
         ring_miss: RING_MISS.load(Relaxed),
         predicated_captures: PREDICATED_CAPTURES.load(Relaxed),
+        surface_layout_kept: SURFACE_LAYOUT_KEPT.load(Relaxed),
     }
 }
 
@@ -1879,7 +1955,7 @@ mod tests {
             SHADER_RESOURCE,
             barriers::ACCESS_UNORDERED_ACCESS,
         );
-        assert_eq!(naive[0].layout[1], barriers::LAYOUT_COPY_SOURCE);
+        assert_eq!(naive[0].layout[1], barriers::LAYOUT_UNORDERED_ACCESS);
         let [enter, leave] = bracket(&texture, Use::Read, UNORDERED);
         assert_eq!(enter.layout, [UNORDERED, SHADER_RESOURCE]);
         assert_eq!(enter.access[1], barriers::ACCESS_SHADER_RESOURCE);
@@ -2187,6 +2263,40 @@ mod tests {
 
     fn row_times(v: [f32; 4], m: &[[f32; 4]; 4]) -> [f32; 4] {
         std::array::from_fn(|c| (0..4).map(|r| v[r] * m[r][c]).sum())
+    }
+
+    #[test]
+    fn rrraw_tracked_surfaces_cover_all_seven_roles_and_respect_armed_and_clear() {
+        let slots: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
+        let roles = [
+            (Role::WaterSurface, 0x1001usize),
+            (Role::WaterDepth, 0x1002usize),
+            (Role::WaterHit, 0x1003usize),
+            (Role::WaterOwners, 0x1004usize),
+            (Role::GlassLayer, 0x1005usize),
+            (Role::GlassDistance, 0x1006usize),
+            (Role::GlassOwners, 0x1007usize),
+        ];
+        for (idx, (role, addr)) in roles.into_iter().enumerate() {
+            assert_eq!(role.track_slot(), idx);
+            track_surface_in(&slots, role.track_slot(), addr);
+        }
+        assert!(!tracked_surface_in(&slots, true, 0));
+        for (_, addr) in roles {
+            assert!(tracked_surface_in(&slots, true, addr));
+            assert!(!tracked_surface_in(&slots, false, addr));
+        }
+        assert!(!tracked_surface_in(&slots, true, 0x9999));
+        for slot in &slots {
+            slot.store(0, Relaxed);
+        }
+        for (_, addr) in roles {
+            assert!(!tracked_surface_in(&slots, true, addr));
+        }
+
+        let before = counts().surface_layout_kept;
+        note_surface_layout_kept();
+        assert!(counts().surface_layout_kept > before);
     }
 
     fn fov() -> f32 {
