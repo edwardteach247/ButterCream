@@ -984,6 +984,21 @@ pub(crate) const fn encode_hit_record_bake_flags(base_flags: u32, flags: HitReco
 /// or `vertex_va` without altering `AlphaSource` literals in other modules.
 static HIT_RECORD_BY_GEOM: Mutex<Option<HashMap<(u64, u32), HitRecordFlags>>> = Mutex::new(None);
 static HIT_RECORD_BY_VERTEX: Mutex<Option<HashMap<u64, HitRecordFlags>>> = Mutex::new(None);
+/// Lock-free entry count backing `HIT_RECORD_BY_GEOM` + `HIT_RECORD_BY_VERTEX` so
+/// Tier-0-only DXR 1.1 hosts (Ampere) skip mutex locking when no parity flags exist.
+static HIT_RECORD_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Build-time `grcRtHitRecord` / geometry opacity metadata extracted without touching `draw.rs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GeomOpacityMeta {
+    pub(crate) guest_geom_flags: u32,
+    pub(crate) is_opaque: bool,
+    pub(crate) no_duplicate_anyhit: bool,
+    pub(crate) is_dynamic_or_updatable: bool,
+    /// Tri-state leaf scan result from `rt::promote_opaque_from_leaves`:
+    /// `Some(true)` = 100% opaque leaves, `Some(false)` = saw non-opaque leaf, `None` = unscanned.
+    pub(crate) leaves_all_opaque: Option<bool>,
+}
 
 /// Derives conservative `grcRtHitRecord` parity flags from live build/geometry metadata
 /// (`V7-A5`). Never invents opaque flags: any dynamic/updatable BLAS (`ALLOW_UPDATE` /
@@ -1004,10 +1019,45 @@ pub(crate) const fn derive_hit_record_flags(
     HitRecordFlags { flags0, flags1 }
 }
 
+/// Derives table-stored `grcRtHitRecord` parity flags from [`GeomOpacityMeta`] without
+/// blocking Ada+ 4-state hardware OMM baking on static cutout foliage.
+#[inline]
+pub(crate) const fn derive_hit_record_flags_for_geom(
+    existing: HitRecordFlags,
+    meta: GeomOpacityMeta,
+) -> HitRecordFlags {
+    if meta.is_opaque {
+        return existing;
+    }
+    derive_hit_record_flags(existing, meta.is_dynamic_or_updatable, false)
+}
+
+/// Derives Tier-0 `FLAG_OPAQUE` promotion parity flags from [`GeomOpacityMeta`].
+/// Keeps non-opaque `NO_DUPLICATE_ANYHIT_INVOCATION` (double-sided/alpha-test cutout
+/// contract) and non-opaque leaf geometries strictly non-opaque at `0 B` VRAM.
+#[inline]
+pub(crate) const fn derive_tier0_flags_for_geom(
+    hit_flags: HitRecordFlags,
+    meta: GeomOpacityMeta,
+) -> HitRecordFlags {
+    if meta.is_opaque {
+        return hit_flags;
+    }
+    let keep_non_opaque = meta.no_duplicate_anyhit || matches!(meta.leaves_all_opaque, Some(false));
+    derive_hit_record_flags(hit_flags, meta.is_dynamic_or_updatable, keep_non_opaque)
+}
+
+/// Records one synced hit record without taking any mutex when flags are unchanged.
+#[inline]
+pub(crate) fn note_hit_record_synced() {
+    BAKE_COUNTS.tier0_hit_records_synced.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Applies `hit_record_flags_for` parity guard registration for `(dest, geometry)`
 /// from an [`AlphaSource`] (syncing both geom and vertex tables when non-default)
 /// and returns the resolved [`HitRecordFlags`] (`V7-A5`, `PEG-5`).
 pub(crate) fn sync_hit_record_flags(dest: u64, geometry: u32, vertex_va: u64, flags: HitRecordFlags) -> HitRecordFlags {
+    BAKE_COUNTS.tier0_hit_records_synced.fetch_add(1, Ordering::Relaxed);
     if flags.flags0 != 0 || flags.flags1 != 0 {
         register_hit_record_flags_for_geom(dest, geometry, flags);
         register_hit_record_flags_for_vertex(vertex_va, flags);
@@ -1032,7 +1082,10 @@ pub(crate) fn try_tier0_promote_from_indices(
 /// Records `grcRtHitRecord` parity flags for `(dest, geometry)`.
 pub(crate) fn register_hit_record_flags_for_geom(dest: u64, geometry: u32, flags: HitRecordFlags) {
     let mut guard = HIT_RECORD_BY_GEOM.lock().unwrap_or_else(|e| e.into_inner());
-    guard.get_or_insert_with(HashMap::new).insert((dest, geometry), flags);
+    let prev = guard.get_or_insert_with(HashMap::new).insert((dest, geometry), flags);
+    if prev.is_none() {
+        HIT_RECORD_ENTRIES.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// Records `grcRtHitRecord` parity flags for vertex buffer VA `vertex_va`.
@@ -1041,12 +1094,18 @@ pub(crate) fn register_hit_record_flags_for_vertex(vertex_va: u64, flags: HitRec
         return;
     }
     let mut guard = HIT_RECORD_BY_VERTEX.lock().unwrap_or_else(|e| e.into_inner());
-    guard.get_or_insert_with(HashMap::new).insert(vertex_va, flags);
+    let prev = guard.get_or_insert_with(HashMap::new).insert(vertex_va, flags);
+    if prev.is_none() {
+        HIT_RECORD_ENTRIES.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// Resolves registered `grcRtHitRecord` parity flags for `(dest, geometry)` or `vertex_va`
 /// (OR-combining conservatively if both exist so any active guard wins).
 pub(crate) fn hit_record_flags_for(dest: u64, geometry: u32, vertex_va: u64) -> HitRecordFlags {
+    if HIT_RECORD_ENTRIES.load(Ordering::Acquire) == 0 {
+        return HitRecordFlags::default();
+    }
     let g_flags = {
         let guard = HIT_RECORD_BY_GEOM.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().and_then(|m| m.get(&(dest, geometry)).copied())
@@ -1071,7 +1130,12 @@ pub(crate) fn hit_record_flags_for(dest: u64, geometry: u32, vertex_va: u64) -> 
 fn clear_hit_record_flags_for_blas(dest: u64) {
     let mut guard = HIT_RECORD_BY_GEOM.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(m) = guard.as_mut() {
+        let before = m.len();
         m.retain(|&(d, _), _| d != dest);
+        let removed = before.saturating_sub(m.len()) as u64;
+        if removed != 0 {
+            HIT_RECORD_ENTRIES.fetch_sub(removed, Ordering::Release);
+        }
     }
 }
 
@@ -1763,6 +1827,7 @@ struct BakeCounts {
     tier0_opaque_promoted: AtomicU64,
     tier0_kept_non_opaque: AtomicU64,
     tier0_guard_blocked: AtomicU64,
+    tier0_hit_records_synced: AtomicU64,
     tier0_leaf_scanned: AtomicU64,
     tier0_leaf_bit_hist: [AtomicU64; 8],
     tier0_leaf_zero_geoms: AtomicU64,
@@ -1781,6 +1846,7 @@ static BAKE_COUNTS: BakeCounts = BakeCounts {
     tier0_opaque_promoted: AtomicU64::new(0),
     tier0_kept_non_opaque: AtomicU64::new(0),
     tier0_guard_blocked: AtomicU64::new(0),
+    tier0_hit_records_synced: AtomicU64::new(0),
     tier0_leaf_scanned: AtomicU64::new(0),
     tier0_leaf_bit_hist: [const { AtomicU64::new(0) }; 8],
     tier0_leaf_zero_geoms: AtomicU64::new(0),
@@ -1852,6 +1918,23 @@ pub(crate) fn tier0_counts() -> (u64, u64, u64, u64) {
         BAKE_COUNTS.tier0_opaque_promoted.load(Ordering::Relaxed),
         BAKE_COUNTS.tier0_kept_non_opaque.load(Ordering::Relaxed),
         BAKE_COUNTS.tier0_guard_blocked.load(Ordering::Relaxed),
+    )
+}
+
+/// Snapshot of live Tier-0 `grcRtHitRecord` sync counter (`FN2-GFX.5`).
+#[inline]
+pub(crate) fn tier0_hit_records_synced() -> u64 {
+    BAKE_COUNTS.tier0_hit_records_synced.load(Ordering::Relaxed)
+}
+
+/// Always-on Stage 0 Tier-0 counter tuple:
+/// `(tier0_promoted, tier0_hit_records_synced, tier0_non_opaque_kept)`.
+#[inline]
+pub(crate) fn tier0_stage0_counts() -> (u64, u64, u64) {
+    (
+        BAKE_COUNTS.tier0_opaque_promoted.load(Ordering::Relaxed),
+        BAKE_COUNTS.tier0_hit_records_synced.load(Ordering::Relaxed),
+        BAKE_COUNTS.tier0_kept_non_opaque.load(Ordering::Relaxed),
     )
 }
 
@@ -4345,9 +4428,10 @@ pub(crate) fn bake_pending(device: &ID3D12Device, dest: u64, geometries: &[BakeG
 pub(crate) fn summary() -> String {
     let (total, ia, mesh, bindless) = vertex_source_counts();
     let (tier0_checked, tier0_promoted, tier0_kept_non_opaque, tier0_guard_blocked) = tier0_counts();
+    let tier0_hit_records_synced = tier0_hit_records_synced();
     let ld = tier0_leaf_diag();
     format!(
-        "omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
+        "omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_hit_records_synced={tier0_hit_records_synced} tier0_non_opaque_kept={tier0_kept_non_opaque} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
         linked(),
         BAKE_COUNTS.dispatched.load(Ordering::Relaxed),
         BAKE_COUNTS.skipped_cached.load(Ordering::Relaxed),
@@ -5461,5 +5545,102 @@ mod tests {
         assert!(s.contains("tier0_leaf_scanned="));
         assert!(s.contains("tier0_leaf_bits="));
         assert!(s.contains("tier0_leaf_geoms="));
+        assert!(s.contains("tier0_hit_records_synced="));
+        assert!(s.contains("tier0_non_opaque_kept="));
+    }
+
+    #[test]
+    fn fn2_gfx5_hit_record_extraction_opaque_vs_alpha_test_vs_double_sided() {
+        let base = HitRecordFlags::default();
+
+        // Already-opaque geometry keeps existing flags untouched.
+        let op_meta = GeomOpacityMeta {
+            guest_geom_flags: 0x1,
+            is_opaque: true,
+            no_duplicate_anyhit: false,
+            is_dynamic_or_updatable: false,
+            leaves_all_opaque: None,
+        };
+        assert_eq!(derive_hit_record_flags_for_geom(base, op_meta), base);
+        assert_eq!(derive_tier0_flags_for_geom(base, op_meta), base);
+
+        // Non-opaque static geometry with 100%-opaque leaves stays Allow for Tier-0 promotion.
+        let leaf_op = GeomOpacityMeta {
+            guest_geom_flags: 0x0,
+            is_opaque: false,
+            no_duplicate_anyhit: false,
+            is_dynamic_or_updatable: false,
+            leaves_all_opaque: Some(true),
+        };
+        let t_leaf = derive_hit_record_flags_for_geom(base, leaf_op);
+        let t0_leaf = derive_tier0_flags_for_geom(t_leaf, leaf_op);
+        assert_eq!(classify_hit_record(t0_leaf), OmmHitRecordPolicy::Allow);
+        let mut d_ok = D3D12_RAYTRACING_GEOMETRY_DESC::default();
+        let all_op = tier0::stats_from_special_indices(&[special::FULLY_OPAQUE], t0_leaf);
+        assert_eq!(
+            tier0::apply_promotion(&mut d_ok, all_op, t0_leaf, true),
+            (tier0::Tier0Outcome::PromoteFlagOpaque, 0)
+        );
+        assert_ne!(d_ok.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0, 0);
+
+        // Double-sided / alpha-test (`NO_DUPLICATE_ANYHIT_INVOCATION`, bit 1):
+        // table flags remain Allow (so Ada+ 4-state OMM still bakes cutout foliage),
+        // while Tier-0 flags block FLAG_OPAQUE promotion!
+        let ds_meta = GeomOpacityMeta {
+            guest_geom_flags: 0x2,
+            is_opaque: false,
+            no_duplicate_anyhit: true,
+            is_dynamic_or_updatable: false,
+            leaves_all_opaque: Some(true),
+        };
+        let ds_table = derive_hit_record_flags_for_geom(base, ds_meta);
+        assert_eq!(classify_hit_record(ds_table), OmmHitRecordPolicy::Allow);
+        let ds_tier0 = derive_tier0_flags_for_geom(ds_table, ds_meta);
+        assert_eq!(classify_hit_record(ds_tier0), OmmHitRecordPolicy::ForceUnknownTransparent);
+        let mut d_ds = D3D12_RAYTRACING_GEOMETRY_DESC::default();
+        let ds_stats = tier0::stats_from_special_indices(&[special::FULLY_OPAQUE], ds_tier0);
+        assert_eq!(
+            tier0::apply_promotion(&mut d_ds, ds_stats, ds_tier0, true),
+            (tier0::Tier0Outcome::SkipClass3Transparent, 0)
+        );
+        assert_eq!(d_ds.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0, 0);
+
+        // Alpha-test non-opaque leaves block Tier-0 without poisoning Ada+ OMM table flags.
+        let alpha_meta = GeomOpacityMeta {
+            guest_geom_flags: 0x0,
+            is_opaque: false,
+            no_duplicate_anyhit: false,
+            is_dynamic_or_updatable: false,
+            leaves_all_opaque: Some(false),
+        };
+        let alpha_table = derive_hit_record_flags_for_geom(base, alpha_meta);
+        assert_eq!(classify_hit_record(alpha_table), OmmHitRecordPolicy::Allow);
+        let alpha_tier0 = derive_tier0_flags_for_geom(alpha_table, alpha_meta);
+        assert_eq!(classify_hit_record(alpha_tier0), OmmHitRecordPolicy::ForceUnknownTransparent);
+
+        // Projected shadow card is preserved even under dynamic + double-sided metadata.
+        let sc = HitRecordFlags::new(0x00200, 0x20);
+        let sc_dyn = GeomOpacityMeta {
+            guest_geom_flags: 0x2,
+            is_opaque: false,
+            no_duplicate_anyhit: true,
+            is_dynamic_or_updatable: true,
+            leaves_all_opaque: Some(false),
+        };
+        let sc_out = derive_tier0_flags_for_geom(derive_hit_record_flags_for_geom(sc, sc_dyn), sc_dyn);
+        assert_eq!(sc_out, sc);
+        assert_eq!(classify_hit_record(sc_out), OmmHitRecordPolicy::ProjectedShadowCard);
+
+        // `sync_hit_record_flags` + `note_hit_record_synced` advance Stage 0 counters and lock-free clear.
+        let (p0, s0, k0) = tier0_stage0_counts();
+        let dest = 0xDEAD_BEEF_1234_0000u64;
+        let synced = sync_hit_record_flags(dest, 0, 0, HitRecordFlags::new(HIT_RECORD_CLASS_TRANSPARENT, 0));
+        assert_eq!(classify_hit_record(synced), OmmHitRecordPolicy::ForceUnknownTransparent);
+        note_hit_record_synced();
+        clear_hit_record_flags_for_blas(dest);
+        let (p1, s1, k1) = tier0_stage0_counts();
+        assert!(p1 >= p0);
+        assert!(s1 >= s0 + 2);
+        assert!(k1 >= k0);
     }
 }
