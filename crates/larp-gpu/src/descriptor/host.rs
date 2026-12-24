@@ -3234,7 +3234,13 @@ impl HostHeap {
         let end = self.heap_view.0[1].load(Acquire);
         if end != 0 {
             let start = self.heap_view.0[0].load(Relaxed);
-            return (address >= start && address + u64::from(size) <= end).then(|| address - start);
+            if address >= start && address + u64::from(size) <= end {
+                if crate::heapfeed::overlaps_l0_subrange(address, u64::from(size)) {
+                    return None;
+                }
+                return Some(address - start);
+            }
+            return None;
         }
         self.heap_view_init(address, size)
     }
@@ -3257,7 +3263,10 @@ impl HostHeap {
         use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end).then(|| address - start)
+            (address >= start
+                && address + u64::from(size) <= end
+                && !crate::heapfeed::overlaps_l0_subrange(address, u64::from(size)))
+            .then(|| address - start)
         };
         // (Tried and not made.)
         if range[0].load(Relaxed) == u64::MAX {
@@ -7806,6 +7815,7 @@ pub(super) fn fed_bytes_with_stride_inner(
         && base.saturating_add(width.max(1)) <= end
         && read >= start
         && read.saturating_add(bytes) <= end
+        && !crate::heapfeed::overlaps_l0_subrange(read, bytes)
     {
         Ok((read, len, if stride > 0 { stride } else { 1 }))
     } else {

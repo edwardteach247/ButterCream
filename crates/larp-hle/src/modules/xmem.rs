@@ -715,92 +715,10 @@ fn query_region(at: usize) -> Option<MEMORY_BASIC_INFORMATION> {
     known.then_some(info)
 }
 
-/// Physical memory placement tier for split graphics-heap sub-ranges (`FN2-MEM.3`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GraphicsHeapTier {
-    /// Pure GPU-owned or multi-read data (Frame Heaps 4 & 5, static geometry,
-    /// textures, RT BLAS): MUST reside in `DEFAULT` L1 VRAM (never `L0`!).
-    L1GpuOnly,
-    /// Write-only CPU->GPU fed sub-ranges on ReBAR GPUs (Transient Pool / Frame Heaps 0–3):
-    /// direct `D3D12_HEAP_TYPE_GPU_UPLOAD` write-through.
-    ReBarWriteOnly,
-    /// CPU-read + 1x-GPU-read constant sub-ranges (e.g. non-ReBAR material constants):
-    /// eligible for zero-copy `ID3D12Device3::OpenExistingHeapFromAddress` (`WRITE_BACK` `L0`).
-    /// NEVER use `OpenExistingHeapFromFileMapping` (leaks Windows commit after exit).
-    L0CpuReadOnce,
-    /// Unaligned or fallback sub-range served by staging copy queue.
-    HostFallback,
-}
-
-/// Classification result for a graphics-heap sub-range (`FN2-MEM.3`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExistingHeapSubrange {
-    pub base: usize,
-    pub size: usize,
-    pub tier: GraphicsHeapTier,
-    pub open_existing_aligned: bool,
-}
-
-/// `ID3D12Device3::OpenExistingHeapFromAddress` requires non-null 64 KiB-aligned
-/// base and size with no address overflow (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
-#[inline]
-pub fn is_open_existing_heap_aligned(base: usize, size: usize) -> bool {
-    base != 0
-        && size != 0
-        && (base & 0xFFFF) == 0
-        && (size & 0xFFFF) == 0
-        && base.checked_add(size).is_some()
-}
-
-/// Classifies a graphics-heap sub-range onto its optimal PC memory tier (`FN2-MEM.3`),
-/// enforcing hard physics guardrails:
-/// - `gpu_only` or `multi_gpu_read` (geometry/textures/RT BLAS) NEVER enter `L0`.
-/// - Write-only ranges prefer ReBAR `GPU_UPLOAD` when available.
-/// - CPU-read + 1x-GPU-read ranges enter `L0` `OpenExistingHeapFromAddress` only when 64 KiB aligned.
-pub fn classify_graphics_heap_subrange(
-    base: usize,
-    size: usize,
-    gpu_only: bool,
-    cpu_reads: bool,
-    multi_gpu_read: bool,
-    rebar_available: bool,
-) -> ExistingHeapSubrange {
-    let aligned = is_open_existing_heap_aligned(base, size);
-    let tier = if gpu_only || multi_gpu_read {
-        GraphicsHeapTier::L1GpuOnly
-    } else if !cpu_reads && rebar_available {
-        GraphicsHeapTier::ReBarWriteOnly
-    } else if cpu_reads && aligned {
-        GraphicsHeapTier::L0CpuReadOnce
-    } else {
-        GraphicsHeapTier::HostFallback
-    };
-    ExistingHeapSubrange { base, size, tier, open_existing_aligned: aligned }
-}
-
-/// Verifies that `[base, base + size)` is 64 KiB aligned and currently backed
-/// wholly by committed writable host pages suitable for `ID3D12Device3::OpenExistingHeapFromAddress`.
-pub fn query_open_existing_heap_ready(base: usize, size: usize) -> bool {
-    if !is_open_existing_heap_aligned(base, size) {
-        return false;
-    }
-    let end = base + size;
-    let mut cur = base;
-    while cur < end {
-        let Some(mbi) = query_region(cur) else {
-            return false;
-        };
-        if mbi.State != MEM_COMMIT || (mbi.Protect & 0xFF) != PAGE_READWRITE {
-            return false;
-        }
-        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
-        if region_end <= cur {
-            return false;
-        }
-        cur = region_end.min(end);
-    }
-    true
-}
+pub use larp_gpu::regions::{
+    ExistingHeapSubrange, GraphicsHeapTier, classify_graphics_heap_subrange,
+    is_open_existing_heap_aligned, query_open_existing_heap_ready,
+};
 
 /// Policy for `LARP_XMEM_AWE=auto|1|0` 2 MiB AWE (`AllocateUserPhysicalPages` /
 /// `MapUserPhysicalPagesScatter` / `FreeUserPhysicalPages`) arena.

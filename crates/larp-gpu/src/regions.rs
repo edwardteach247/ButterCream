@@ -2222,6 +2222,256 @@ pub(crate) fn in_graphics_heap(at: usize, end: usize) -> bool {
     reached >= end
 }
 
+/// Physical memory placement tier for split graphics-heap sub-ranges (`FN2-MEM.3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsHeapTier {
+    /// Pure GPU-owned or multi-read data (Frame Heaps 4 & 5, static geometry,
+    /// textures, RT BLAS): MUST reside in `DEFAULT` L1 VRAM (never `L0`!).
+    L1GpuOnly,
+    /// Write-only CPU->GPU fed sub-ranges on ReBAR GPUs (write-only pools):
+    /// direct `D3D12_HEAP_TYPE_GPU_UPLOAD` write-through.
+    ReBarWriteOnly,
+    /// CPU-read + 1x-GPU-read constant sub-ranges (dynamic constants / material /
+    /// record pools): eligible for zero-copy `ID3D12Device13::OpenExistingHeapFromAddress1`
+    /// (whole-alloc fallback `ID3D12Device3::OpenExistingHeapFromAddress`) on `WRITE_BACK` `L0`.
+    /// NEVER use `OpenExistingHeapFromFileMapping` (leaks Windows commit after exit).
+    L0CpuReadOnce,
+    /// Unaligned or fallback sub-range served by staging copy queue.
+    HostFallback,
+}
+
+/// Classification result for a graphics-heap sub-range (`FN2-MEM.3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExistingHeapSubrange {
+    pub base: usize,
+    pub size: usize,
+    pub tier: GraphicsHeapTier,
+    pub open_existing_aligned: bool,
+}
+
+/// `OpenExistingHeapFromAddress*` requires non-null 64 KiB-aligned base and size
+/// with no address overflow (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
+#[inline]
+pub fn is_open_existing_heap_aligned(base: usize, size: usize) -> bool {
+    base != 0
+        && size != 0
+        && (base & 0xFFFF) == 0
+        && (size & 0xFFFF) == 0
+        && base.checked_add(size).is_some()
+}
+
+/// Classifies a graphics-heap sub-range onto its optimal PC memory tier (`FN2-MEM.3`),
+/// enforcing hard physics guardrails:
+/// - `gpu_only` or `multi_gpu_read` (Frame Heaps 4/5, geometry/textures/RT BLAS) NEVER enter `L0`.
+/// - Write-only ranges prefer ReBAR `GPU_UPLOAD` when available.
+/// - CPU-read + 1x-GPU-read ranges enter `L0` `OpenExistingHeapFromAddress*` only when 64 KiB aligned.
+pub fn classify_graphics_heap_subrange(
+    base: usize,
+    size: usize,
+    gpu_only: bool,
+    cpu_reads: bool,
+    multi_gpu_read: bool,
+    rebar_available: bool,
+) -> ExistingHeapSubrange {
+    let aligned = is_open_existing_heap_aligned(base, size);
+    let tier = if gpu_only || multi_gpu_read {
+        GraphicsHeapTier::L1GpuOnly
+    } else if !cpu_reads && rebar_available {
+        GraphicsHeapTier::ReBarWriteOnly
+    } else if cpu_reads && aligned {
+        GraphicsHeapTier::L0CpuReadOnce
+    } else {
+        GraphicsHeapTier::HostFallback
+    };
+    ExistingHeapSubrange { base, size, tier, open_existing_aligned: aligned }
+}
+
+/// Verifies that `[base, base + size)` is 64 KiB aligned and currently backed
+/// wholly by committed writable non-guard host pages suitable for
+/// `ID3D12Device13::OpenExistingHeapFromAddress1` / `ID3D12Device3::OpenExistingHeapFromAddress`.
+pub fn query_open_existing_heap_ready(base: usize, size: usize) -> bool {
+    if !is_open_existing_heap_aligned(base, size) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, VirtualQuery,
+        };
+        let end = base + size;
+        let mut cur = base;
+        while cur < end {
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries our own address space into `mbi`.
+            let known = unsafe {
+                VirtualQuery(cur as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>())
+            } != 0;
+            if !known
+                || mbi.State != MEM_COMMIT
+                || (mbi.Protect & 0xFF) != PAGE_READWRITE
+                || (mbi.Protect & PAGE_GUARD) != 0
+            {
+                return false;
+            }
+            let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+            if region_end <= cur {
+                return false;
+            }
+            cur = region_end.min(end);
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Scans `[start, end)` via `VirtualQuery` and returns maximal contiguous
+/// 64 KiB-aligned `MEM_COMMIT` `PAGE_READWRITE` (non-`PAGE_GUARD`) sub-ranges.
+pub(crate) fn committed_rw_runs_64k(start: usize, end: usize) -> Vec<(usize, usize)> {
+    const PAGE: usize = 0x10000;
+    let mut out = Vec::new();
+    let lo = start.checked_next_multiple_of(PAGE);
+    let hi = end & !(PAGE - 1);
+    let (Some(lo), hi) = (lo, hi) else {
+        return out;
+    };
+    if lo >= hi {
+        return out;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, VirtualQuery,
+        };
+        let mut cur = lo;
+        let mut run_start: Option<usize> = None;
+        while cur < hi {
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries our own address space into `mbi`.
+            let known = unsafe {
+                VirtualQuery(cur as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>())
+            } != 0;
+            if !known {
+                if let Some(rs) = run_start.take() {
+                    let re = cur & !(PAGE - 1);
+                    if re > rs {
+                        out.push((rs, re));
+                    }
+                }
+                break;
+            }
+            let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+            if region_end <= cur {
+                break;
+            }
+            let next = region_end.min(hi);
+            let ok = mbi.State == MEM_COMMIT
+                && (mbi.Protect & 0xFF) == PAGE_READWRITE
+                && (mbi.Protect & PAGE_GUARD) == 0;
+            if ok {
+                if run_start.is_none() {
+                    let aligned_start = cur.checked_next_multiple_of(PAGE);
+                    if let Some(s64) = aligned_start
+                        && s64 < next
+                    {
+                        run_start = Some(s64);
+                    }
+                }
+            } else if let Some(rs) = run_start.take() {
+                let re = cur & !(PAGE - 1);
+                if re > rs {
+                    out.push((rs, re));
+                }
+            }
+            cur = next;
+        }
+        if let Some(rs) = run_start {
+            let re = hi & !(PAGE - 1);
+            if re > rs {
+                out.push((rs, re));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (lo, hi);
+    out
+}
+
+/// Computes strictly 64 KiB-disjoint `L0CpuReadOnce` candidate sub-ranges across
+/// `runs` after expanding `cards_own` (Frame Heaps 4 & 5) outward to 64 KiB page
+/// boundaries so `cards_own` NEVER shares a page with an opened `L0` heap.
+pub(crate) fn plan_l0_subranges_from_runs(
+    runs: &[(u64, u64)],
+    cards_own: &[(usize, usize)],
+    rebar_available: bool,
+) -> Vec<ExistingHeapSubrange> {
+    const PAGE: usize = 0x10000;
+    let mut exclude: Vec<(usize, usize)> = cards_own
+        .iter()
+        .filter(|&&(a, b)| a < b)
+        .map(|&(a, b)| (a & !(PAGE - 1), b.saturating_add(PAGE - 1) & !(PAGE - 1)))
+        .collect();
+    exclude.sort_unstable();
+    let mut out = Vec::new();
+    for &(rs, re) in runs {
+        let lo = rs as usize;
+        let hi = re as usize;
+        let mut at = lo;
+        for &(ea, eb) in &exclude {
+            if ea >= hi {
+                break;
+            }
+            if eb <= at {
+                continue;
+            }
+            if ea > at {
+                let Some(s64) = at.checked_next_multiple_of(PAGE) else { break };
+                let e64 = ea & !(PAGE - 1);
+                if s64 < e64 {
+                    let c = classify_graphics_heap_subrange(s64, e64 - s64, false, true, false, rebar_available);
+                    if c.tier == GraphicsHeapTier::L0CpuReadOnce {
+                        out.push(c);
+                    }
+                }
+            }
+            at = at.max(eb);
+        }
+        if at < hi
+            && let Some(s64) = at.checked_next_multiple_of(PAGE)
+        {
+            let e64 = hi & !(PAGE - 1);
+            if s64 < e64 {
+                let c = classify_graphics_heap_subrange(s64, e64 - s64, false, true, false, rebar_available);
+                if c.tier == GraphicsHeapTier::L0CpuReadOnce {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns committed, 64 KiB-aligned `L0CpuReadOnce` sub-ranges inside
+/// `graphics_heap()` (strictly excluding page-expanded `cards_own` Frame Heaps 4 & 5).
+pub(crate) fn graphics_heap_l0_candidates(
+    cards_own: &[(usize, usize)],
+    rebar_available: bool,
+) -> Vec<ExistingHeapSubrange> {
+    let runs = graphics_heap();
+    let mut out = Vec::new();
+    for sub in plan_l0_subranges_from_runs(&runs, cards_own, rebar_available) {
+        for (a, b) in committed_rw_runs_64k(sub.base, sub.base + sub.size) {
+            let c = classify_graphics_heap_subrange(a, b - a, false, true, false, rebar_available);
+            if c.tier == GraphicsHeapTier::L0CpuReadOnce {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
 /// Whether `[at, at + len)` is a non-empty, pure GPU-owned graphics-heap
 /// sub-range (outside WC/coherent CPU-mapped heaps) eligible for L1-only placement.
 pub(crate) fn is_pure_gpu_graphics_subrange(at: usize, len: usize) -> bool {
@@ -3130,5 +3380,60 @@ mod tests {
         assert!(taken_pages_empty(coh_base, coh_base + COH_COUNT * 0x2_0000));
         assert_parity(wc_base, 0x1_0000);
         assert_parity(coh_base, 0x4000);
+    }
+
+    #[test]
+    fn split_graphics_heap_l0_plan_excludes_cards_own_and_multi_read() {
+        // Hard physics guardrails: Frame Heaps 4/5 (gpu_only) and multi_gpu_read NEVER enter L0.
+        assert_eq!(
+            classify_graphics_heap_subrange(0x10000, 0x20000, true, false, false, true).tier,
+            GraphicsHeapTier::L1GpuOnly
+        );
+        assert_eq!(
+            classify_graphics_heap_subrange(0x10000, 0x20000, false, true, true, true).tier,
+            GraphicsHeapTier::L1GpuOnly
+        );
+        assert_eq!(
+            classify_graphics_heap_subrange(0x10000, 0x20000, false, false, false, true).tier,
+            GraphicsHeapTier::ReBarWriteOnly
+        );
+        assert_eq!(
+            classify_graphics_heap_subrange(0x10000, 0x20000, false, true, false, true).tier,
+            GraphicsHeapTier::L0CpuReadOnce
+        );
+        assert_eq!(
+            classify_graphics_heap_subrange(0x11000, 0x10000, false, true, false, true).tier,
+            GraphicsHeapTier::HostFallback
+        );
+
+        // `cards_own` expanded outward to 64 KiB page boundaries so NO L0 heap shares a page.
+        let runs = [(0x1000_0000u64, 0x1010_0000u64)];
+        let cards = [(0x1003_2000usize, 0x1005_E000usize)];
+        let planned = plan_l0_subranges_from_runs(&runs, &cards, true);
+        assert_eq!(planned.len(), 2);
+        assert_eq!((planned[0].base, planned[0].size), (0x1000_0000, 0x3_0000));
+        assert_eq!((planned[1].base, planned[1].size), (0x1006_0000, 0xA_0000));
+        for p in &planned {
+            assert_eq!(p.tier, GraphicsHeapTier::L0CpuReadOnce);
+            assert!(p.open_existing_aligned);
+            let pend = p.base + p.size;
+            assert!(pend <= 0x1003_0000 || p.base >= 0x1006_0000);
+        }
+
+        // Live VirtualAlloc check: contiguous RW 64 KiB sub-ranges succeed; unaligned rejected.
+        // SAFETY: allocates and immediately releases a 128 KiB private test buffer.
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            };
+            let p = VirtualAlloc(std::ptr::null(), 0x20000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!p.is_null());
+            let base = p as usize;
+            assert!(query_open_existing_heap_ready(base, 0x20000));
+            assert!(!query_open_existing_heap_ready(base + 0x1000, 0x10000));
+            assert_eq!(committed_rw_runs_64k(base, base + 0x20000), vec![(base, base + 0x20000)]);
+            VirtualFree(p, 0, MEM_RELEASE);
+        }
     }
 }
