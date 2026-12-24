@@ -14,4 +14,5 @@
     0xff8f_e948_b132_510f, // firevbuffer:CS_EntityFireReduceClassification_Scalarized
     0xe5ac_0f57_2b96_838e, // firevbuffer:CS_EntityFireReduceClassification_Vectorized
     0xe99d_19aa_c5b0_bcb4, // smh_modify:CS_CalculateFireVolumes (two walks)
+    0x369c_be90_6ea7_2764, // CS_Visibility (W18D-3, Mangrove 557362c2e2, credit Marsietiss: 64-round loop cap vs 4096 TDR)
 ]
