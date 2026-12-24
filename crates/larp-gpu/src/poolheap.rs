@@ -473,10 +473,28 @@ unsafe impl Send for SendHeap {}
 
 static BOOT_SLABS: Mutex<Vec<SendHeap>> = Mutex::new(Vec::new());
 static BOOT_SLABS_RELEASED: AtomicBool = AtomicBool::new(false);
+/// World frames after which unused boot-preallocated slabs are released by the
+/// prealloc watcher (also released idempotently at frame 600 by `host.rs`).
+const BOOT_SLAB_RELEASE_WORLD_FRAMES: u64 = 120;
+
+fn effective_prewarm_slab_count(env: Option<&str>, low_vram: bool, mid_or_low_vram: bool) -> usize {
+    match env.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) => n.min(12),
+        None if low_vram => 2,
+        None if mid_or_low_vram => 4,
+        None => 5,
+    }
+}
+
+fn should_release_boot_slabs(world_frames: u64, already_released: bool, unused_len: usize) -> bool {
+    !already_released && unused_len > 0 && world_frames >= BOOT_SLAB_RELEASE_WORLD_FRAMES
+}
 
 /// Spawns a low-priority background thread at D3D12 device init to pre-allocate
 /// `128 MiB` `CREATE_NOT_ZEROED` Tier-2 `ID3D12Heap` slabs asynchronously while the
 /// title loads, so the first alias-pool layout pops ready heaps in `< 10 us` (`V3-1.1.3`).
+/// Right-sized defaults (`2` low / `4` 12 GB / `5` >12 GB = `256–640 MiB`, vs `3/8/10`)
+/// avoid holding `1.0–1.25 GiB` of idle VRAM; `LARP_POOLHEAP_PREALLOC` overrides.
 pub(crate) fn prewarm_slabs(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
     if cfg!(test) {
         return;
@@ -488,19 +506,18 @@ pub(crate) fn prewarm_slabs(device: &windows::Win32::Graphics::Direct3D12::ID3D1
     if crate::hostcaps::of(device).heap_tier < D3D12_RESOURCE_HEAP_TIER_2.0 {
         return;
     }
-    let count: usize = match std::env::var("LARP_POOLHEAP_PREALLOC").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
-        Some(n) => n.min(12),
-        None => {
-            if crate::cardmem::low_vram() {
-                3
-            } else if crate::cardmem::mid_or_low_vram() {
-                8
-            } else {
-                10
-            }
-        }
-    };
+    let raw_override = std::env::var("LARP_POOLHEAP_PREALLOC").ok();
+    let count = effective_prewarm_slab_count(
+        raw_override.as_deref(),
+        crate::cardmem::low_vram(),
+        crate::cardmem::mid_or_low_vram(),
+    );
     if count == 0 {
+        tracing::info!(
+            target_slabs = 0,
+            target_mb = 0,
+            "alias pool: boot slab pre-allocation disabled (LARP_POOLHEAP_PREALLOC=0)"
+        );
         return;
     }
     struct SendDev(windows::Win32::Graphics::Direct3D12::ID3D12Device);
@@ -508,6 +525,10 @@ pub(crate) fn prewarm_slabs(device: &windows::Win32::Graphics::Direct3D12::ID3D1
     unsafe impl Send for SendDev {}
     let dev = SendDev(device.clone());
     let nz = poolheap_not_zeroed_flag();
+    let override_active = raw_override
+        .as_deref()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .is_some();
     let _ = std::thread::Builder::new().name("larp-poolheap-prealloc".into()).spawn(move || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: sb,
@@ -538,8 +559,30 @@ pub(crate) fn prewarm_slabs(device: &windows::Win32::Graphics::Direct3D12::ID3D1
             tracing::info!(
                 slabs = made,
                 slab_mb = sb >> 20,
-                "alias pool: pre-allocated boot ID3D12Heap slabs asynchronously (V3-1.1.3)"
+                prealloc_mb = (made as u64 * sb) >> 20,
+                override_active,
+                "alias pool: pre-allocated boot ID3D12Heap slabs asynchronously (V3-1.1.3; LARP_POOLHEAP_PREALLOC overrides)"
             );
+            // Release any leftover unused boot slabs once gameplay settles (~120 world frames),
+            // exiting immediately once all slabs are consumed or `host.rs` releases them.
+            loop {
+                if BOOT_SLABS_RELEASED.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let unused_len = BOOT_SLABS.lock().unwrap_or_else(|e| e.into_inner()).len();
+                if unused_len == 0 {
+                    break;
+                }
+                if should_release_boot_slabs(
+                    crate::hitch::world_frames_drawn(),
+                    false,
+                    unused_len,
+                ) {
+                    release_unused_boot_slabs();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
         }
     });
 }
@@ -558,11 +601,19 @@ pub(crate) fn release_unused_boot_slabs() {
         let mut g = BOOT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *g)
     };
-    if !unused.is_empty() {
+    let released_slabs = unused.len();
+    let released_mb = (released_slabs as u64 * slab_bytes()) >> 20;
+    if released_slabs > 0 {
         tracing::info!(
-            released_slabs = unused.len(),
-            released_mb = (unused.len() as u64 * slab_bytes()) >> 20,
+            released_slabs,
+            released_mb,
             "alias pool: released unused boot pre-allocated slabs"
+        );
+    } else {
+        tracing::debug!(
+            released_slabs = 0,
+            released_mb = 0,
+            "alias pool: all boot pre-allocated slabs were consumed"
         );
     }
 }
@@ -4072,6 +4123,27 @@ mod tests {
         assert_eq!(effective_slab_bytes(Some("512"), Some("256")), 256 << 20);
         assert_eq!(effective_slab_bytes(Some("64"), Some("512")), 64 << 20);
         assert_eq!(effective_slab_bytes(Some("256"), Some("0")), 256 << 20);
+    }
+
+    #[test]
+    fn prewarm_slab_counts_right_sized_and_release_after_boot_settles() {
+        use super::{
+            BOOT_SLAB_RELEASE_WORLD_FRAMES, effective_prewarm_slab_count,
+            should_release_boot_slabs,
+        };
+        assert_eq!(effective_prewarm_slab_count(None, true, true), 2);
+        assert_eq!(effective_prewarm_slab_count(None, false, true), 4);
+        assert_eq!(effective_prewarm_slab_count(None, false, false), 5);
+        assert_eq!(effective_prewarm_slab_count(Some("0"), false, false), 0);
+        assert_eq!(effective_prewarm_slab_count(Some(" 8 "), true, true), 8);
+        assert_eq!(effective_prewarm_slab_count(Some("99"), false, false), 12);
+        assert_eq!(effective_prewarm_slab_count(Some("bad"), false, false), 5);
+
+        assert!(!should_release_boot_slabs(0, false, 3));
+        assert!(!should_release_boot_slabs(BOOT_SLAB_RELEASE_WORLD_FRAMES - 1, false, 3));
+        assert!(should_release_boot_slabs(BOOT_SLAB_RELEASE_WORLD_FRAMES, false, 3));
+        assert!(!should_release_boot_slabs(BOOT_SLAB_RELEASE_WORLD_FRAMES, true, 3));
+        assert!(!should_release_boot_slabs(BOOT_SLAB_RELEASE_WORLD_FRAMES, false, 0));
     }
 
     #[test]

@@ -49,6 +49,13 @@ const MIN_PRESSURE_GAIN_BYTES: u64 = 8 << 20;
 const MAX_PRESSURE_BACKOFF_SECS: u64 = 600;
 /// Idle poll period once initial warmup views are handled (seconds).
 const IDLE_POLL_SECS: u64 = 300;
+/// Discovery retry interval while the one-shot post-warmup trim has not yet
+/// observed a mapped driver-cache view (seconds; bounded to `LOOKS`).
+const ONCE_EMPTY_RETRY_SECS: u64 = 10;
+/// Poll interval while deferring the one-shot trim behind active pipeline compilation.
+const BUSY_DEFER_POLL_SECS: u64 = 5;
+/// Maximum consecutive busy-deferral polls per look (12 × 5 s = 60 s bound).
+const MAX_BUSY_DEFERS_PER_LOOK: u32 = 12;
 /// Gentle inter-chunk pause (`PIECE` = 4 MiB) during post-warmup early trim so
 /// multi-GiB `VirtualUnlock` loops release `WorkingSetMutex` between chunks
 /// instead of running back-to-back (`Duration::ZERO`) during world entry.
@@ -76,12 +83,26 @@ const DEFAULT_LOW_MB: u64 = 2048;
 const PRESSURE_RETRIM_SECS: u64 = 30;
 /// On `>= 64 GB` RAM workstations (`>= 48 GiB` usable), keep NVIDIA `*.nvph` shader
 /// cache views warm in physical RAM while `>= 4 GiB` physical RAM remains
-/// available (`LARP_DRIVER_CACHE_KEEP_WARM=0` disables). On 32 GB hosts, letting
-/// `drivercache` perform its single gentle 4 MiB-chunk trim moves ~5.0 GB of boot-
-/// scanned `*.nvph` pages to Standby once (preventing `LARP_MEM` Red-band stalls),
-/// after which `done` suppresses further VAS scans unless free RAM drops < 2 GiB.
+/// available after the **one-shot post-warmup trim** has completed (or always when
+/// explicitly opted in via `LARP_DRIVER_CACHE_KEEP_WARM=1`). By default even on
+/// `32–64 GB` hosts, `drivercache` performs ONE bounded `4 MiB`-chunked trim once
+/// warmup compilation settles (reclaiming 3–5 GB of dead boot-scanned `*.nvph`
+/// views), then parks permanently unless low-RAM pressure hits (`W15A-0`).
 const KEEP_WARM_MIN_TOTAL: u64 = 48 << 30;
 const KEEP_WARM_MIN_AVAIL: u64 = 4 << 30;
+
+fn keep_warm_env() -> Option<&'static str> {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| std::env::var("LARP_DRIVER_CACHE_KEEP_WARM").ok())
+        .as_deref()
+}
+
+fn explicit_keep_warm(env: Option<&str>) -> bool {
+    matches!(
+        env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
 
 fn keep_warm_for(total: Option<u64>, available: u64, env: Option<&str>) -> bool {
     match env.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -92,10 +113,32 @@ fn keep_warm_for(total: Option<u64>, available: u64, env: Option<&str>) -> bool 
     total.is_some_and(|t| t >= KEEP_WARM_MIN_TOTAL) && available >= KEEP_WARM_MIN_AVAIL
 }
 
-fn should_keep_warm(available: u64) -> bool {
-    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let env = ENV.get_or_init(|| std::env::var("LARP_DRIVER_CACHE_KEEP_WARM").ok());
-    keep_warm_for(crate::host::total_physical_ram(), available, env.as_deref())
+/// Whether the current tick should be skipped due to keep-warm policy.
+/// Never suppresses the default one-shot post-warmup trim on `32–64 GB` PCs
+/// unless the user explicitly passed `LARP_DRIVER_CACHE_KEEP_WARM=1`.
+fn should_skip_for_keep_warm(
+    is_early: bool,
+    is_retrim: bool,
+    one_shot_done: bool,
+    total: Option<u64>,
+    available: u64,
+    env: Option<&str>,
+) -> bool {
+    if is_retrim {
+        return false;
+    }
+    if !one_shot_done {
+        return explicit_keep_warm(env) && available >= KEEP_WARM_MIN_AVAIL;
+    }
+    !is_early && keep_warm_for(total, available, env)
+}
+
+fn should_defer_one_shot_for_busy(is_retrim: bool, short_mem: bool, one_shot_done: bool) -> bool {
+    !is_retrim && !short_mem && !one_shot_done
+}
+
+fn pipeline_busy() -> bool {
+    crate::pipeline::make::making_now() > 0
 }
 
 /// Available physical RAM ceiling above which `long_wait()` skips re-trimming
@@ -261,6 +304,8 @@ fn is_driver_cache(path: &str) -> bool {
 fn in_driver_cache(path: &str, relocated: Option<&str>) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains("\\nvidia\\dxcache\\")
+        || lower.contains("\\nvidia\\nv_cache\\")
+        || lower.contains("\\nv_cache\\")
         || relocated.is_some_and(|dir| lower.starts_with(dir) && lower.ends_with(".nvph"))
 }
 
@@ -346,6 +391,7 @@ static PRESSURE_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static WARM_MAPPED: AtomicBool = AtomicBool::new(false);
 static COLD_COMPILED: AtomicBool = AtomicBool::new(false);
 static LAST_MAPPED_MB: AtomicU64 = AtomicU64::new(0);
+static ONE_SHOT_TRIMMED_MB: AtomicU64 = AtomicU64::new(0);
 static TRIMMED_VIEWS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Checks for a rising edge into low physical RAM (`available < low_mb`) with
@@ -801,11 +847,12 @@ fn run(every: u64) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
     let mut done = Vec::new();
+    let mut one_shot_done = false;
     let low_mb = low_mb();
     let retrim_on = retrim_enabled();
     let mut looks = 0u32;
     let base_period = Duration::from_secs(every);
-    let mut period = base_period;
+    let mut period = Duration::from_secs(ONCE_EMPTY_RETRY_SECS.min(every));
     let mut zero_gain_streak = 0u32;
     let mut next_pressure_at: Option<Instant> = None;
     let mut last_empty_made: Option<u64> = None;
@@ -829,9 +876,10 @@ fn run(every: u64) {
         let is_pressure_wake = PRESSURE_WAKE_PENDING.swap(false, Ordering::AcqRel);
         // Win #007: check available RAM / keep-warm BEFORE walking the entire
         // process VAS with `VirtualQuery` + `K32GetMappedFileNameW` (saves ~641 ms
-        // of NT kernel CPU per 10s on >= 32 GB hosts!). Allow the one-time early
-        // post-warmup trim to move boot-scanned `.nvph` pages to Standby BEFORE
-        // world entry so gameplay does not later hit a mid-tour working-set cliff.
+        // of NT kernel CPU per 10s on >= 32 GB hosts!). Always allow the one-shot
+        // post-warmup trim even on 32-64 GB PCs (unless explicitly disabled via
+        // `LARP_DRIVER_CACHE_TRIM=0` or `LARP_DRIVER_CACHE_KEEP_WARM=1`) so dead
+        // boot-scanned `*.nvph` views leave the working set once, then park.
         let available = crate::host::available_physical_ram().unwrap_or(u64::MAX);
         let _ = pressure_rose_transition(&PRESSURE_LATCH, available, low_mb);
         let short_mem = short_of_memory(available, low_mb);
@@ -845,27 +893,51 @@ fn run(every: u64) {
                 "driver shader cache: skipping long_wait re-trim with healthy free RAM or active cooldown"
             );
         }
-        // Keep the one-time pre-world `is_early` post-warmup trim to move ~4.15 GB of
-        // boot-scanned NVIDIA `.nvph` pages to Standby BEFORE world entry (verified in
-        // Wave E.2: skipping `is_early` inflated Peak WS 11.28 -> 15.44 GB), while
-        // `should_keep_warm` keeps `.nvph` warm during all subsequent gameplay ticks.
-        if !is_early && !is_retrim && should_keep_warm(available) {
+        if should_skip_for_keep_warm(
+            is_early,
+            is_retrim,
+            one_shot_done,
+            crate::host::total_physical_ram(),
+            available,
+            keep_warm_env(),
+        ) {
             static LOGGED_KEEP_WARM: AtomicBool = AtomicBool::new(false);
             if !LOGGED_KEEP_WARM.swap(true, Ordering::Relaxed) {
                 tracing::info!(
                     avail_mb = available >> 20,
-                    "driver shader cache: keeping *.nvph warm in RAM (>= 48 GiB host with >= 4 GiB free; LARP_DRIVER_CACHE_KEEP_WARM=0 restores trim)"
+                    one_shot_done,
+                    "driver shader cache: keeping *.nvph warm in RAM (LARP_DRIVER_CACHE_KEEP_WARM=0 restores trim)"
                 );
             }
-            if looks >= LOOKS {
+            if one_shot_done || looks >= LOOKS {
                 period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
             }
             continue;
         }
-        // Once the initial `*.nvph` view has already been found and trimmed at boot,
-        // or when no cold pipelines have compiled (`blobs::MADE == 0` / unchanged since
-        // the last empty scan), skip VAS walks unless RAM is under `low_mb` pressure or
-        // `long_wait()` requested a retrim (`V4-A12`).
+        let defer_for_busy = should_defer_one_shot_for_busy(is_retrim, short_mem, one_shot_done);
+        if defer_for_busy {
+            let mut busy_defers = 0u32;
+            while pipeline_busy() && busy_defers < MAX_BUSY_DEFERS_PER_LOOK {
+                busy_defers += 1;
+                std::thread::sleep(Duration::from_secs(BUSY_DEFER_POLL_SECS));
+            }
+            if pipeline_busy() {
+                tracing::debug!(
+                    looks,
+                    busy_defers,
+                    "driver shader cache: one-shot post-warmup trim deferred while pipelines are compiling"
+                );
+                period = if looks >= LOOKS {
+                    base_period.max(Duration::from_secs(IDLE_POLL_SECS))
+                } else {
+                    Duration::from_secs(BUSY_DEFER_POLL_SECS)
+                };
+                continue;
+            }
+        }
+        // Once the one-shot post-warmup trim has completed, or when no cold pipelines
+        // compiled past the bounded discovery window, skip VAS walks unless RAM is
+        // under `low_mb` pressure or `long_wait()` requested a retrim (`V4-A12`, `W15A-0`).
         let blobs_made = crate::pipeline::blobs::MADE.load(Ordering::Relaxed);
         if is_pressure_wake && !short_mem {
             tracing::debug!(
@@ -874,16 +946,19 @@ fn run(every: u64) {
                 "driver shader cache: pressure wake cleared before trim"
             );
         }
+        let retry_one_shot = !one_shot_done && looks <= LOOKS;
+        let effective_is_early = is_early || retry_one_shot;
+        let effective_last_empty = if retry_one_shot { None } else { last_empty_made };
         if should_skip_scan(
-            is_early,
+            effective_is_early,
             is_retrim,
             short_mem,
-            !done.is_empty(),
+            one_shot_done || !done.is_empty(),
             WARM_MAPPED.load(Ordering::Relaxed),
             blobs_made,
-            last_empty_made,
+            effective_last_empty,
         ) {
-            if !done.is_empty() || last_empty_made == Some(blobs_made) {
+            if one_shot_done || !done.is_empty() || last_empty_made == Some(blobs_made) {
                 period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
             }
             continue;
@@ -892,7 +967,7 @@ fn run(every: u64) {
         let raw_found = if is_retrim {
             find_full()
         } else if let Some(cached) = cached_find()
-            && (!is_early || !cached.is_empty())
+            && (!effective_is_early || !cached.is_empty())
         {
             cached
         } else {
@@ -905,12 +980,11 @@ fn run(every: u64) {
         }
         if found.is_empty() {
             last_empty_made = Some(blobs_made);
-            // Once post-warmup (or a follow-up look) finds no large (>= 32 MiB)
-            // driver cache mapped, back off immediately to 300s until `blobs::MADE`
-            // advances or memory pressure triggers a scan.
             if retrim_on && short_mem {
                 period = pressure_retrim_period(base_period, true, true, zero_gain_streak);
-            } else if is_early || looks >= 2 {
+            } else if !one_shot_done && looks < LOOKS {
+                period = Duration::from_secs(ONCE_EMPTY_RETRY_SECS.min(every));
+            } else {
                 period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
             }
             continue;
@@ -935,7 +1009,7 @@ fn run(every: u64) {
                     })
                     .unwrap_or_else(|| pressure_retrim_period(base_period, true, true, zero_gain_streak));
                 period = target.min(Duration::from_secs(MAX_PRESSURE_BACKOFF_SECS));
-            } else if looks >= LOOKS {
+            } else if one_shot_done || looks >= LOOKS {
                 let target = next_pressure_at
                     .map(|at| at.saturating_duration_since(now).max(base_period))
                     .unwrap_or_else(|| base_period.max(Duration::from_secs(IDLE_POLL_SECS)));
@@ -949,8 +1023,25 @@ fn run(every: u64) {
         let fast_boot_trim = is_early || (!again && !in_world);
         let pause = trim_pause(fast_boot_trim);
         let pause_every = trim_pause_every(fast_boot_trim, in_world);
+        let mut completed_views = Vec::with_capacity(views.len());
+        let mut bytes_unlocked = 0u64;
+        let mut interrupted = false;
+        let mut any_unmapped = false;
         for &(base, len) in &views {
-            take_out_paced(base, len, pause, pause_every);
+            let outcome = if again {
+                take_out_budgeted(base, 0, len, pause, pause_every, None, || false)
+            } else {
+                take_out_budgeted(base, 0, len, pause, pause_every, None, pipeline_busy)
+            };
+            bytes_unlocked = bytes_unlocked.saturating_add(outcome.bytes_unlocked);
+            if outcome.completed {
+                completed_views.push((base, len));
+            } else if outcome.unmapped {
+                any_unmapped = true;
+            } else {
+                interrupted = true;
+                break;
+            }
         }
         let unlock_ms = t_unlock.elapsed().as_millis();
         let after = working_set();
@@ -958,10 +1049,10 @@ fn run(every: u64) {
         let freed = before.saturating_sub(after);
         let mb = |b: u64| b >> 20;
         if again {
-            // Record newly observed view bases even on `long_wait` / low-RAM retrims
-            // so a late-mapped view is not trimmed again as "fresh" on the next
-            // periodic tick (`V5-A4`).
-            record_trimmed_views(&views, &mut done);
+            record_trimmed_views(&completed_views, &mut done);
+            if !completed_views.is_empty() {
+                one_shot_done = true;
+            }
             if freed < MIN_PRESSURE_GAIN_BYTES {
                 zero_gain_streak = zero_gain_streak.saturating_add(1);
                 let cooldown = pressure_retrim_period(base_period, short_mem, retrim_on, zero_gain_streak);
@@ -993,11 +1084,13 @@ fn run(every: u64) {
                     unlock_ms,
                     pause_every,
                     pressure_wake = is_pressure_wake,
+                    unlocked_mb = mb(bytes_unlocked),
+                    freed_mb = mb(freed),
                     avail_after_mb = mb(avail_after),
                     "driver shader cache: the PC has {} MB available ({reason}): {} views of {} MB taken out of the working set again; the working set {} -> {} MB",
                     mb(available),
-                    views.len(),
-                    mb(views.iter().map(|v| v.1 as u64).sum()),
+                    completed_views.len(),
+                    mb(completed_views.iter().map(|v| v.1 as u64).sum()),
                     mb(before),
                     mb(after),
                 );
@@ -1005,28 +1098,49 @@ fn run(every: u64) {
         } else {
             zero_gain_streak = 0;
             next_pressure_at = None;
-            record_trimmed_views(&views, &mut done);
-            // Once the driver cache view is trimmed, immediately back off to
-            // `IDLE_POLL_SECS` (300s) unless physical RAM is already tight with
-            // `LARP_DRIVER_CACHE_RETRIM` active (`30 s` re-trim cadence).
-            period = if retrim_on && short_of_memory(avail_after, low_mb) {
+            record_trimmed_views(&completed_views, &mut done);
+            let finish_one_shot = !interrupted && (!completed_views.is_empty() || !any_unmapped);
+            if finish_one_shot {
+                one_shot_done = true;
+            }
+            let total_unlocked_mb = if bytes_unlocked > 0 {
+                ONE_SHOT_TRIMMED_MB.fetch_add(mb(bytes_unlocked), Ordering::Relaxed)
+                    + mb(bytes_unlocked)
+            } else {
+                ONE_SHOT_TRIMMED_MB.load(Ordering::Relaxed)
+            };
+            // Park permanently at `IDLE_POLL_SECS` (300 s) once the one-shot pass
+            // completes unless physical RAM is already tight with opt-in
+            // `LARP_DRIVER_CACHE_RETRIM=1` (`W15A-0`).
+            period = if interrupted && looks < LOOKS {
+                Duration::from_secs(BUSY_DEFER_POLL_SECS)
+            } else if retrim_on && short_of_memory(avail_after, low_mb) {
                 pressure_retrim_period(base_period, true, true, 0)
             } else {
                 base_period.max(Duration::from_secs(IDLE_POLL_SECS))
             };
             tracing::info!(
+                one_shot = finish_one_shot,
                 early = is_early,
+                interrupted,
                 find_ms,
                 unlock_ms,
                 pause_every,
+                views = completed_views.len(),
+                views_mb = mb(completed_views.iter().map(|v| v.1 as u64).sum()),
+                unlocked_mb = mb(bytes_unlocked),
+                total_unlocked_mb,
+                freed_mb = mb(freed),
+                ws_before_mb = mb(before),
+                ws_after_mb = mb(after),
                 avail_before_mb = mb(available),
                 avail_after_mb = mb(avail_after),
-                "driver shader cache: {} views of {} MB taken out of the working set once{}; the working set {} -> {} MB",
-                views.len(),
-                mb(views.iter().map(|v| v.1 as u64).sum()),
+                "driver shader cache: {} views of {} MB taken out of the working set once{} (unlocked {} MB, WS freed {} MB); parking unless low-RAM pressure (LARP_DRIVER_CACHE_TRIM=0 disables)",
+                completed_views.len(),
+                mb(completed_views.iter().map(|v| v.1 as u64).sum()),
                 if is_early { " (post-warmup)" } else if looks > LOOKS { " (mapped late)" } else { "" },
-                mb(before),
-                mb(after),
+                mb(bytes_unlocked),
+                mb(freed),
             );
         }
     }
@@ -1129,16 +1243,26 @@ pub(crate) fn trim_now(budget: Duration, include_done: bool) -> u64 {
     let before = working_set();
     while cursor.idx < cursor.views.len() && Instant::now() < deadline {
         let (base, len) = cursor.views[cursor.idx];
-        let next_off = take_out_budgeted(base, cursor.offset, len, Duration::from_millis(2), 1, Some(deadline));
-        if next_off >= len {
-            let mut trimmed = TRIMMED_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-            if !trimmed.contains(&base) {
-                trimmed.push(base);
+        let outcome = take_out_budgeted(
+            base,
+            cursor.offset,
+            len,
+            Duration::from_millis(2),
+            1,
+            Some(deadline),
+            || false,
+        );
+        if outcome.next_offset >= len {
+            if !outcome.unmapped {
+                let mut trimmed = TRIMMED_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+                if !trimmed.contains(&base) {
+                    trimmed.push(base);
+                }
             }
             cursor.idx += 1;
             cursor.offset = 0;
         } else {
-            cursor.offset = next_off;
+            cursor.offset = outcome.next_offset;
             break;
         }
     }
@@ -1529,10 +1653,18 @@ fn still_view_range(base: usize, at: usize, len: usize) -> bool {
     still_view(base, at) && still_view(base, at.saturating_add(len.saturating_sub(1)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TakeOutOutcome {
+    next_offset: usize,
+    bytes_unlocked: u64,
+    completed: bool,
+    unmapped: bool,
+}
+
 /// Takes `[base + offset, base + len)` out of the working set, [`PIECE`] bytes
 /// at a time, sleeping `pause` every `pause_every` chunks (yielding in between),
-/// stopping early if the view was unmapped or `deadline` is reached. Returns the
-/// updated offset (`>= len` when complete).
+/// stopping early if `stop()` becomes true, the view was unmapped, or `deadline`
+/// is reached.
 fn take_out_budgeted(
     base: usize,
     mut offset: usize,
@@ -1540,26 +1672,47 @@ fn take_out_budgeted(
     pause: Duration,
     pause_every: usize,
     deadline: Option<Instant>,
-) -> usize {
+    stop: impl Fn() -> bool,
+) -> TakeOutOutcome {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
     let stride = pause_every.max(1);
     let mut chunks = 0usize;
+    let mut bytes_unlocked = 0u64;
     while offset < len {
+        if stop() {
+            return TakeOutOutcome {
+                next_offset: offset,
+                bytes_unlocked,
+                completed: false,
+                unmapped: false,
+            };
+        }
         let n = PIECE.min(len - offset);
         let at = base.saturating_add(offset);
         if !still_view_range(base, at, n) {
-            return len;
+            return TakeOutOutcome {
+                next_offset: len,
+                bytes_unlocked,
+                completed: false,
+                unmapped: true,
+            };
         }
         // SAFETY: a view of the process's own, verified just above; on memory
         // that is not locked the call fails with ERROR_NOT_LOCKED and has taken
         // the pages out of the working set.
         unsafe { VirtualUnlock(at as *const _, n) };
         offset += n;
+        bytes_unlocked = bytes_unlocked.saturating_add(n as u64);
         chunks += 1;
         if let Some(dl) = deadline
             && Instant::now() >= dl
         {
-            break;
+            return TakeOutOutcome {
+                next_offset: offset,
+                bytes_unlocked,
+                completed: offset >= len,
+                unmapped: false,
+            };
         }
         if pause.is_zero() || !chunks.is_multiple_of(stride) {
             std::thread::yield_now();
@@ -1567,13 +1720,12 @@ fn take_out_budgeted(
             std::thread::sleep(pause);
         }
     }
-    offset
-}
-
-/// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
-/// time, sleeping `pause` every `pause_every` chunks (yielding in between).
-fn take_out_paced(base: usize, len: usize, pause: Duration, pause_every: usize) {
-    let _ = take_out_budgeted(base, 0, len, pause, pause_every, None);
+    TakeOutOutcome {
+        next_offset: offset,
+        bytes_unlocked,
+        completed: true,
+        unmapped: false,
+    }
 }
 
 /// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
@@ -1581,7 +1733,7 @@ fn take_out_paced(base: usize, len: usize, pause: Duration, pause_every: usize) 
 /// replaced meanwhile.
 #[cfg(test)]
 fn take_out(base: usize, len: usize, pause: Duration) {
-    take_out_paced(base, len, pause, 1);
+    let _ = take_out_budgeted(base, 0, len, pause, 1, None, || false);
 }
 
 /// The process's working set in bytes.
@@ -1961,10 +2113,43 @@ mod tests {
             r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DXCache\a.nvph",
             dir
         ));
+        assert!(in_driver_cache(
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\NV_Cache\a.bin",
+            None
+        ));
+        assert!(in_driver_cache(
+            r"\Device\HarddiskVolume3\ProgramData\NV_Cache\a.toc",
+            None
+        ));
         assert!(!in_driver_cache(r"\Device\HarddiskVolume7\Shaders\DXCache\other.bin", dir));
         assert!(!in_driver_cache(r"\Device\HarddiskVolume7\Shaders\DXCache2\a.nvph", dir));
         assert!(!in_driver_cache(r"\Device\HarddiskVolume7\Shaders\other.bin", dir));
         assert!(!in_driver_cache(r"\Device\HarddiskVolume7\Shaders\DXCache\a.nvph", None));
+    }
+
+    #[test]
+    fn one_shot_post_warmup_trim_runs_on_64gb_and_parks_afterwards() {
+        let g32 = Some(32u64 << 30);
+        let g64 = Some(64u64 << 30);
+        let avail_high = 40u64 << 30;
+        let avail_low = 2u64 << 30;
+        // One-shot post-warmup trim runs even on 32–64 GB PCs with plenty of free RAM.
+        assert!(!should_skip_for_keep_warm(false, false, false, g64, avail_high, None));
+        assert!(!should_skip_for_keep_warm(true, false, false, g64, avail_high, None));
+        assert!(!should_skip_for_keep_warm(false, false, false, g32, avail_high, None));
+        // Only explicit `LARP_DRIVER_CACHE_KEEP_WARM=1` suppresses the one-shot pass (when free >= 4 GiB).
+        assert!(should_skip_for_keep_warm(false, false, false, g64, avail_high, Some("1")));
+        assert!(!should_skip_for_keep_warm(false, false, false, g64, avail_low, Some("1")));
+        // Once the one-shot pass completes, 64 GB hosts keep remaining/new views warm (no periodic retrim).
+        assert!(should_skip_for_keep_warm(false, false, true, g64, avail_high, None));
+        assert!(!should_skip_for_keep_warm(false, false, true, g64, avail_low, None));
+        assert!(!should_skip_for_keep_warm(false, false, true, g32, avail_high, None));
+        assert!(!should_skip_for_keep_warm(false, true, true, g64, avail_high, None));
+        // Busy deferral applies only to the one-shot post-warmup pass (never emergency low-RAM retrim).
+        assert!(should_defer_one_shot_for_busy(false, false, false));
+        assert!(!should_defer_one_shot_for_busy(false, false, true));
+        assert!(!should_defer_one_shot_for_busy(true, false, false));
+        assert!(!should_defer_one_shot_for_busy(false, true, false));
     }
 
     #[test]
