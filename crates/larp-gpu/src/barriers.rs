@@ -1761,7 +1761,7 @@ pub(crate) const LAYOUT_COMMON: u32 = 0;
 pub(crate) const LAYOUT_GENERIC_READ: u32 = 1;
 pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
-const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
+pub(crate) const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
 pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
@@ -5794,6 +5794,8 @@ impl Read {
                     if discard_active {
                         self.aliased_clear_poison.push(act == discard_zero::Act::Poison);
                     }
+                } else if discard_zero::dag_overwrite_elide_enabled() {
+                    graph::note_dag_clear_skipped();
                 }
             }
         } else if r.layout[0] == LAYOUT_UNDEFINED && r.layout[1] != LAYOUT_UNDEFINED {
@@ -9168,6 +9170,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         let empty = (read.kept.len() | read.buffers.len() | read.textures.len()) == 0;
         #[cfg(feature = "diagnostics")]
         stats::elisions(read.covered_reads, read.split_begins, empty);
+        if !read.textures.is_empty()
+            && (list.has_pending_discards() || discard_zero::dag_overwrite_elide_enabled())
+        {
+            observe_pending_discards_cold(list, read);
+        }
         if !empty {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
@@ -9206,9 +9213,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
-        }
-        if !read.textures.is_empty() && list.has_pending_discards() {
-            observe_pending_discards_cold(list, read);
         }
         if has_side_effects {
             apply_side_effects_after(list, read, is_compute, do_clears, invalidates_twin);

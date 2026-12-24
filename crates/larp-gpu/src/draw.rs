@@ -18019,6 +18019,9 @@ impl State {
             if p.any_stores {
                 list.note_prior_gpu_write();
             }
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+                self.taint_bound_targets_for_discard(list, false);
+            }
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
             crate::barriers::loom_work(list);
             self.sent.sync_cbvs(list, false);
@@ -24248,23 +24251,24 @@ impl State {
                 list.note_prior_gpu_write();
                 self.clear_rect_indirect_cache();
             }
-            // Evaluate full-RT overwrite proof BEFORE `list.note_draw_work` (which
-            // taints all remaining unproven pending discards on `list`).
-            if hud.is_none()
-                && frontend.is_none()
-                && movie.is_none()
-                && crate::barriers::discard_zero::dag_overwrite_elide_enabled()
-                && list.has_pending_discards()
-                && let Some(p) = prepared
-            {
-                let is_fullscreen = is_fullscreen_draw(
-                    count,
-                    instances,
-                    self.topology == RECTANGLES,
-                    rect_mode,
-                    vertices,
-                );
-                self.try_record_full_overwrite_draw(list, p, is_fullscreen);
+            // Evaluate full-RT overwrite proof BEFORE tainting bound targets (`FN2-MEM.5`).
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+                let mut proven_rt0 = false;
+                if hud.is_none()
+                    && frontend.is_none()
+                    && movie.is_none()
+                    && let Some(p) = prepared
+                {
+                    let is_fullscreen = is_fullscreen_draw(
+                        count,
+                        instances,
+                        self.topology == RECTANGLES,
+                        rect_mode,
+                        vertices,
+                    );
+                    proven_rt0 = self.try_record_full_overwrite_draw(list, p, is_fullscreen);
+                }
+                self.taint_bound_targets_for_discard(list, proven_rt0);
             }
             list.note_draw_work(writes_uav);
             crate::query::before_draw(list);
@@ -24316,6 +24320,32 @@ impl State {
         }
     }
 
+    /// Records resource-targeted fail-closed discard taints for every currently bound
+    /// RTV (optionally skipping RT0 when just proven by a fullscreen opaque draw) and
+    /// DSV, leaving unrelated pending `RENDER_TARGET`/`DEPTH_STENCIL_WRITE` discards
+    /// untouched (`FN2-MEM.5` cross-list overwrite elision).
+    #[cold]
+    #[inline(never)]
+    fn taint_bound_targets_for_discard(&self, list: &HostList, skip_rt0: bool) {
+        let start = usize::from(skip_rt0);
+        for record in self.target_views.iter().skip(start) {
+            if let Some(tex) = crate::resource::host_resource(record.resource) {
+                crate::barriers::graph::taint_pending_discards_for_resource_on(
+                    list,
+                    tex.as_raw() as usize,
+                );
+            }
+        }
+        if let Some(record) = self.depth_view
+            && let Some(tex) = crate::resource::host_resource(record.resource)
+        {
+            crate::barriers::graph::taint_pending_discards_for_resource_on(
+                list,
+                tex.as_raw() as usize,
+            );
+        }
+    }
+
     /// V7-E2 / FN2-MEM.5 (`LARP_DAG_OVERWRITE_ELIDE=1`, strictly default OFF & fail-closed):
     /// invokes `barriers::graph::record_full_overwrite_draw_on` only when a single
     /// non-MSAA RT with full viewport/scissor receives a fullscreen opaque unmasked draw
@@ -24328,7 +24358,7 @@ impl State {
         list: &HostList,
         p: &HostPipeline,
         is_fullscreen: bool,
-    ) {
+    ) -> bool {
         if !full_overwrite_draw_eligible(
             is_fullscreen,
             p.samples,
@@ -24342,16 +24372,16 @@ impl State {
             self.viewports.len(),
             self.scissors.len(),
         ) {
-            return;
+            return false;
         }
         let record = self.target_views[0];
         let Some(texture) = crate::resource::host_resource(record.resource) else {
-            return;
+            return false;
         };
         // SAFETY: live host texture.
         let tex_desc = unsafe { texture.GetDesc() };
         if tex_desc.MipLevels != 1 || tex_desc.DepthOrArraySize != 1 || tex_desc.SampleDesc.Count != 1 {
-            return;
+            return false;
         }
         let vp = self.viewports[0];
         let sc = self.scissors[0];
@@ -24376,9 +24406,9 @@ impl State {
             },
         };
         if !full_vp_sc || !full_rtv_desc {
-            return;
+            return false;
         }
-        let _ = crate::barriers::graph::record_full_overwrite_draw_on(
+        crate::barriers::graph::record_full_overwrite_draw_on(
             list,
             texture.as_raw() as usize,
             tex_desc.Format.0 as u32,
@@ -24392,7 +24422,7 @@ impl State {
             p.no_shader_discard,
             is_fullscreen,
             true,
-        );
+        ) > 0
     }
 
     /// A title draw on `list`, recorded on the host if `ran`: the title's
@@ -24844,21 +24874,20 @@ impl State {
                 list.note_prior_gpu_write();
                 self.clear_rect_indirect_cache();
             }
-            // Evaluate full-RT overwrite proof BEFORE `list.note_draw_work` (which
-            // taints all remaining unproven pending discards on `list`).
-            if hud.is_none()
-                && movie.is_none()
-                && crate::barriers::discard_zero::dag_overwrite_elide_enabled()
-                && list.has_pending_discards()
-            {
-                let is_fullscreen = is_fullscreen_draw(
-                    indices,
-                    instances,
-                    self.topology == RECTANGLES,
-                    p.rects,
-                    indices,
-                );
-                self.try_record_full_overwrite_draw(list, p, is_fullscreen);
+            // Evaluate full-RT overwrite proof BEFORE tainting bound targets (`FN2-MEM.5`).
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+                let mut proven_rt0 = false;
+                if hud.is_none() && movie.is_none() {
+                    let is_fullscreen = is_fullscreen_draw(
+                        indices,
+                        instances,
+                        self.topology == RECTANGLES,
+                        p.rects,
+                        indices,
+                    );
+                    proven_rt0 = self.try_record_full_overwrite_draw(list, p, is_fullscreen);
+                }
+                self.taint_bound_targets_for_discard(list, proven_rt0);
             }
             list.note_draw_work(writes_uav);
             self.sent.sync_cbvs(list, false);
@@ -26314,6 +26343,9 @@ impl State {
             }
             self.before_fsr_reactive_target(list, p);
             self.sent.sync_cbvs(list, kind == DISPATCH);
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+                self.taint_bound_targets_for_discard(list, false);
+            }
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
             if pass_hoist_should_latch_drawn(mdei_pass_hoist_mode(), p.any_stores || p.any_uav_writes) {
                 self.pass_has_drawn = true;
@@ -27852,6 +27884,9 @@ impl State {
                 list.note_prior_gpu_write();
                 self.clear_rect_indirect_cache();
             }
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+                self.taint_bound_targets_for_discard(list, false);
+            }
             list.note_draw_work(writes_uav);
             crate::query::before_draw(list);
             crate::host::frame_compiler::pod_record_draw(
@@ -28366,6 +28401,9 @@ impl State {
             list.note_compute_work();
         } else {
             crate::barriers::loom_work(list);
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+                self.taint_bound_targets_for_discard(list, false);
+            }
             list.note_draw_work(if precise_gfx_uav_stage() { writes_uav } else { true });
         }
 

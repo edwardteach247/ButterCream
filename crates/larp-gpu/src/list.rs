@@ -6288,13 +6288,12 @@ pub(crate) fn clear_rtv_on(
         if !pod_skip_worker_com(list.id()) {
             list.list.ClearRenderTargetView(rtv, &canonical, clear_rects);
         }
-        if list.has_pending_discards() {
+        if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
             use windows::Win32::Graphics::Direct3D12::{
                 D3D12_RTV_DIMENSION_TEXTURE2D, D3D12_RTV_DIMENSION_TEXTURE2DMS,
             };
             use windows::core::Interface;
             let res = texture.as_raw() as usize;
-            let clear_is_zero = canonical.iter().all(|&c| c == 0.0);
             let full_rtv_desc = match desc.as_ref() {
                 None => true,
                 Some(d) => match d.ViewDimension {
@@ -6307,7 +6306,9 @@ pub(crate) fn clear_rtv_on(
                 },
             };
             let mut proven = 0usize;
-            if clear_is_zero && full_rtv_desc {
+            // Any full-RT `ClearRenderTargetView` overwrites 100% of every channel
+            // regardless of the title's clear color (alpha=1.0, sky/ambient values, etc.).
+            if full_rtv_desc {
                 let tex_desc = texture.GetDesc();
                 let rects_cover_full = match clear_rects {
                     None => true,
@@ -6473,7 +6474,7 @@ pub(crate) fn clear_dsv_on(
             list.list
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, clear_rects);
         }
-        if list.has_pending_discards() {
+        if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
             use windows::Win32::Graphics::Direct3D12::{
                 D3D12_DSV_DIMENSION_TEXTURE2D, D3D12_DSV_DIMENSION_TEXTURE2DMS,
                 D3D12_DSV_FLAG_NONE,
@@ -6490,7 +6491,9 @@ pub(crate) fn clear_dsv_on(
                 Some(_) => false,
             };
             let mut proven = 0usize;
-            if full_dsv_desc && depth == 0.0 && stencil == 0 {
+            // Any full-plane `ClearDepthStencilView` overwrites 100% of depth/stencil
+            // pixels regardless of clear depth (e.g. 1.0 or reverse-Z 0.0).
+            if full_dsv_desc {
                 let tex_desc = texture.GetDesc();
                 let fmt = tex_desc.Format.0 as u32;
                 let full_planes = !crate::barriers::discard_zero::is_depth_stencil_with_stencil(fmt)

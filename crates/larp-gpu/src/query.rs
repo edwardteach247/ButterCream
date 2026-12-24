@@ -288,6 +288,7 @@ impl Queries {
     /// Ends the open segment, if any: its count goes to every open query.
     fn end_segment(&mut self, list: &crate::host::HostList) {
         let Some(slot) = self.segment.take() else { return };
+        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         let chunk = &self.chunks[(slot / CHUNK) as usize];
         // SAFETY: an open list; our heap, the slot begun on it.
         unsafe {
@@ -327,6 +328,7 @@ impl Queries {
         let chunk = &self.chunks[(slot / CHUNK) as usize];
         // SAFETY: an open list and our heap; no other host occlusion query
         // is active on it.
+        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         list.mark_gpu_work();
         unsafe {
             list.list
@@ -587,6 +589,9 @@ pub(crate) fn close(list: &crate::host::HostList) {
         list.defer_write(o.answers.answer(o.index) as *mut u8, crate::queue::Written::Own(OLD), 8);
     }
     let used = q.used;
+    if used > 0 {
+        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
+    }
     for (i, chunk) in q.chunks.iter().enumerate() {
         let from = i as u32 * CHUNK;
         if from >= used {

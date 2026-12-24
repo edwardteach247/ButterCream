@@ -420,15 +420,28 @@ pub(crate) fn direct_graphics_heap_enabled() -> bool {
 }
 
 fn parse_l0_direct(val: Option<&str>) -> bool {
-    !val.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
     })
 }
 
-/// `LARP_HEAPFEED_L0_DIRECT` (`FN2-MEM.3`, default ON when `LARP_DIRECT_GRAPHICS_HEAP != 0`;
-/// `0`/`off`/`false`/`no` disables): sub-kill-switch for Stage 2 `A-B-A-B` comparing
-/// `L0` zero-copy (`OpenExistingHeapFromAddress1`) vs ReBAR `safecopy`.
+/// `LARP_HEAPFEED_L0_DIRECT` (`FN2-MEM.3`, **default OFF** — Bucket 4 architectural
+/// opt-in `1`/`on`/`true`/`yes`): GTA VI RAGE binds the entire 182 MiB graphics heap
+/// (`0x3ff00000 + 190,840,832 B`) as a single `ByteAddressBuffer` SRV and indexes
+/// Frame Heaps 2–3 by raw byte offset inside shaders. Skipping `FED.buffer` copies
+/// for per-VAD `L0` sub-ranges leaves zero-filled holes inside that whole-heap SRV
+/// (verified by `visual-guard` `vg-20261224-214647-31` & `vg-20261224-221209-31`),
+/// while D3D12 forbids `ALLOW_UNORDERED_ACCESS` on `CPU_PAGE_PROPERTY_WRITE_BACK` L0
+/// heaps needed by Frame Heap 1 / `gpupool` / `cards_own`. Keep `LARP_DIRECT_GRAPHICS_HEAP=1`
+/// (`GPU_UPLOAD` ReBAR direct write-through + `cards_own` `MEM_DECOMMIT`) default ON.
+#[cfg(test)]
+static TEST_FORCE_L0_DIRECT: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn l0_direct_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_FORCE_L0_DIRECT.load(Ordering::Acquire) {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = direct_graphics_heap_enabled()
@@ -6494,9 +6507,11 @@ mod tests {
     #[test]
     fn l0_subrange_routing_killswitch_and_zero_copy_skip() {
         let _guard = L0_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(parse_l0_direct(None));
+        assert!(!parse_l0_direct(None));
         assert!(parse_l0_direct(Some("1")));
+        assert!(parse_l0_direct(Some("on")));
         assert!(parse_l0_direct(Some("true")));
+        assert!(parse_l0_direct(Some("yes")));
         assert!(!parse_l0_direct(Some("0")));
         assert!(!parse_l0_direct(Some("off")));
         assert!(!parse_l0_direct(Some("false")));
@@ -6517,14 +6532,21 @@ mod tests {
         publish_l0_table(vec![(l0_start, l0_end, 0xCAFE_0000, None)]);
         assert!(overlaps_l0_subrange_raw(l0_start + 16, l0_start + 64));
 
-        // Standalone safety gate: with `DRAW_L0_ROUTED == false`, routing stays inactive.
+        // Standalone safety gate: with default `LARP_HEAPFEED_L0_DIRECT=0` (Bucket 4),
+        // routing stays inactive even when `DRAW_L0_ROUTED == true`.
+        TEST_FORCE_L0_DIRECT.store(false, Ordering::Release);
+        set_draw_l0_routed(true);
+        assert!(!l0_subranges_active());
+
+        // With opt-in `LARP_HEAPFEED_L0_DIRECT=1` and `DRAW_L0_ROUTED == false`, still inactive.
+        TEST_FORCE_L0_DIRECT.store(true, Ordering::Release);
         set_draw_l0_routed(false);
         assert!(!l0_subranges_active());
         assert!(!is_l0_subrange(l0_start, 0x1000));
         assert!(!overlaps_l0_subrange(l0_start as u64, 0x1000));
         assert_eq!(l0_direct_place(l0_start, 0x1000), None);
 
-        // Once `draw.rs` activates routing, queries and partial-overlap zero-copy skip engage.
+        // Once opt-in L0 + `draw.rs` routing are both active, queries and zero-copy skip engage.
         set_draw_l0_routed(true);
         assert!(l0_subranges_active());
         assert!(is_l0_subrange(l0_start + 0x100, 0x2000));
@@ -6547,6 +6569,7 @@ mod tests {
 
         // Clean up global test state.
         set_draw_l0_routed(false);
+        TEST_FORCE_L0_DIRECT.store(false, Ordering::Release);
         publish_l0_table(Vec::new());
         LOCAL_L0_ZERO_COPY_BYTES.with(|c| c.set(0));
     }
@@ -6554,6 +6577,7 @@ mod tests {
     #[test]
     fn l0_slots_sorted_binary_search_across_more_than_8_regions() {
         let _guard = L0_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        TEST_FORCE_L0_DIRECT.store(true, Ordering::Release);
         // Publish 32 unsorted disjoint sub-ranges (> 8 and > old 16 cap), plus an overlapping
         // duplicate that `publish_l0_table` must drop to preserve sorted disjointness.
         let mut entries = Vec::with_capacity(33);
@@ -6604,6 +6628,7 @@ mod tests {
 
         // Clean up global test state.
         set_draw_l0_routed(false);
+        TEST_FORCE_L0_DIRECT.store(false, Ordering::Release);
         publish_l0_table(Vec::new());
         assert_eq!(l0_region_count(), 0);
     }

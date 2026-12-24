@@ -13648,9 +13648,9 @@ struct Deferred {
     /// Fills of table constant views done at the list's close instead of
     /// as steps (`crate::fillclose`).
     at_close: crate::fillclose::AtClose,
-    /// Per-list pending aliased discard acquisitions awaiting an intra-list
-    /// `FullOverwriteProof` clear before any draw, dispatch, read, copy, or close (`V6-E2`).
-    pending_discards: Vec<crate::barriers::graph::PendingDiscard>,
+    /// Per-list recorded discard-overwrite events replayed in exact GPU order on
+    /// `Host::submit` (enabling cross-list barrier->clear/draw proofs for `FN2-MEM.5`).
+    pending_discards: Vec<crate::barriers::graph::DiscardEvent>,
     /// Work owed once the submission's fence value is known ([`HostList::after_signal`]).
     after_signal: Vec<AfterSignal>,
     /// Diagnostics: the constants the list reads in the heap view, and
@@ -14010,9 +14010,7 @@ impl Deferred {
         open_uses.reuse();
         at_close.reuse();
         if flags.has_pending_discards && !pending_discards.is_empty() {
-            for item in pending_discards.drain(..) {
-                crate::barriers::discard_zero::note_dag_rt_overwrite(item.class, false);
-            }
+            pending_discards.clear();
             pending_discards.reuse();
         }
         after_signal.clear();
@@ -29746,6 +29744,12 @@ impl Host {
         // ([`Host::graphics_send`], [`Host::graphics_lists`]). Compute
         // lists go behind the graphics queue's work they need, and no more
         // ([`Host::compute_lists`]).
+        // FN2-MEM.5 Pt 2 (`LARP_DAG_OVERWRITE_ELIDE=1`): replay per-list discard
+        // acquisitions/clears/draws/barriers in exact GPU submission order across
+        // command-list boundaries before queue execution. Zero cost when OFF.
+        if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+            crate::barriers::graph::replay_submit_discard_events_for_lists(runs);
+        }
         // V7-E2 (`LARP_RG_ASYNC_OVERLAP=1`, default OFF): hoisted async-compute
         // window planning executed strictly BEFORE queue selection, `title_ordered`,
         // `compute_lists`/`graphics_lists`, and `send_groups`.
@@ -32179,7 +32183,6 @@ impl HostList {
     }
 
     fn prepare_close(&self) {
-        self.taint_pending_discards_if_any();
         if self.mesh_bound.load(Ordering::Relaxed) {
             self.leave_mesh_pipeline();
         }
@@ -32459,7 +32462,6 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
-        self.taint_pending_discards_if_any();
         if spare {
             debug_assert!(self.released());
             debug_assert!(!self.dirty.load(Ordering::Relaxed));
@@ -33187,7 +33189,8 @@ impl HostList {
     /// Notes that this list recorded a ray-tracing structure/positions write so
     /// cross-queue submissions carrying RT reads or writes are ordered against it.
     pub(crate) fn note_rt_write(&self) {
-        self.taint_pending_discards_if_any();
+        self.materialize_pod_prefix(frame_compiler::PodFallbackReason::Other);
+        self.taint_non_rt_pending_discards_if_active();
         self.rt_write.store(true, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Relaxed);
         self.loom.mark_rt_producers_dirty();
@@ -34959,26 +34962,47 @@ impl HostList {
         (self.cold_dirty.load(Ordering::Relaxed) & COLD_PENDING_DISCARDS) != 0
     }
 
-    pub(crate) fn with_pending_discards<R>(
-        &self,
-        f: impl FnOnce(&mut Vec<crate::barriers::graph::PendingDiscard>) -> R,
-    ) -> R {
+    pub(crate) fn push_discard_event(&self, ev: crate::barriers::graph::DiscardEvent) {
+        use crate::barriers::graph::DiscardEvent;
         let mut deferred = self.deferred();
-        let out = f(&mut deferred.pending_discards);
-        if deferred.pending_discards.is_empty() {
-            if self.has_pending_discards() {
-                self.cold_dirty.fetch_and(!COLD_PENDING_DISCARDS, Ordering::Relaxed);
-            }
-        } else {
-            self.mark_cold(COLD_PENDING_DISCARDS);
+        let events = &mut deferred.pending_discards;
+        let redundant = match (events.last(), ev) {
+            (Some(DiscardEvent::TaintAll), DiscardEvent::TaintAll | DiscardEvent::TaintNonRt) => true,
+            (Some(DiscardEvent::TaintNonRt), DiscardEvent::TaintNonRt) => true,
+            (
+                Some(DiscardEvent::TaintResource { resource: prev, .. }),
+                DiscardEvent::TaintResource { resource: cur, .. },
+            ) if *prev == cur => true,
+            _ => false,
+        };
+        if !redundant {
+            events.push(ev);
         }
-        out
+        self.mark_cold(COLD_PENDING_DISCARDS);
+    }
+
+    pub(crate) fn take_discard_events(&self, out: &mut Vec<crate::barriers::graph::DiscardEvent>) {
+        let mut deferred = self.deferred();
+        if !deferred.pending_discards.is_empty() {
+            out.append(&mut deferred.pending_discards);
+        }
+        if self.has_pending_discards() {
+            self.cold_dirty.fetch_and(!COLD_PENDING_DISCARDS, Ordering::Relaxed);
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn taint_pending_discards_if_any(&self) {
+        if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+            crate::barriers::graph::taint_pending_discards_on(self);
+        }
     }
 
     #[inline(always)]
-    pub(crate) fn taint_pending_discards_if_any(&self) {
-        if self.has_pending_discards() {
-            crate::barriers::graph::taint_pending_discards_on(self);
+    pub(crate) fn taint_non_rt_pending_discards_if_active(&self) {
+        if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+            crate::barriers::graph::taint_non_rt_pending_discards_on(self);
         }
     }
 
@@ -34990,7 +35014,7 @@ impl HostList {
 
     #[inline(always)]
     pub(crate) fn mark_gpu_work(&self) {
-        self.taint_pending_discards_if_any();
+        self.taint_non_rt_pending_discards_if_active();
         self.clear_last_global_barrier();
         self.note_gpu_commands(|| false);
     }
@@ -34999,7 +35023,7 @@ impl HostList {
     /// once instead of 3x per dispatch.
     #[inline(always)]
     pub(crate) fn note_compute_work(&self) {
-        self.taint_pending_discards_if_any();
+        self.taint_non_rt_pending_discards_if_active();
         self.clear_last_global_barrier();
         if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
@@ -35017,7 +35041,7 @@ impl HostList {
     /// once instead of 3x per draw / indirect draw.
     #[inline(always)]
     pub(crate) fn note_draw_work(&self, writes_uav: bool) {
-        self.taint_pending_discards_if_any();
+        self.taint_non_rt_pending_discards_if_active();
         self.clear_last_global_barrier();
         if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
@@ -35760,9 +35784,32 @@ impl HostList {
         // SAFETY: an open list; source, destination, and zero buffers are live and bounds-checked.
         unsafe {
             crate::barriers::card_copy_before(self, Some(&shadow.buffer), &buffer, was_readable);
-            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+            let skip_com = cmd_sink::pod_only_active(self.id());
+            frame_compiler::pod_record_copy_buffer_region(
+                self.id(),
+                self.pod_queue_id(),
+                &buffer,
+                at,
+                &shadow.buffer,
+                offset,
+                len,
+            );
+            if !skip_com {
+                self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+            }
             if let Some(ref zb) = zero_buffer {
-                self.list.CopyBufferRegion(&buffer, at + len, zb, 0, zeros);
+                frame_compiler::pod_record_copy_buffer_region(
+                    self.id(),
+                    self.pod_queue_id(),
+                    &buffer,
+                    at + len,
+                    zb,
+                    0,
+                    zeros,
+                );
+                if !skip_com {
+                    self.list.CopyBufferRegion(&buffer, at + len, zb, 0, zeros);
+                }
             }
             crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
             self.has_card_constants.store(true, Ordering::Relaxed);
@@ -35832,7 +35879,18 @@ impl HostList {
         self.mark_gpu_work();
         unsafe {
             crate::barriers::card_copy_before(self, Some(&shadow.buffer), &buffer, was_readable);
-            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+            frame_compiler::pod_record_copy_buffer_region(
+                self.id(),
+                self.pod_queue_id(),
+                &buffer,
+                at,
+                &shadow.buffer,
+                offset,
+                len,
+            );
+            if !cmd_sink::pod_only_active(self.id()) {
+                self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+            }
             crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
             self.has_card_constants.store(true, Ordering::Relaxed);
             {
@@ -35899,7 +35957,18 @@ impl HostList {
         // SAFETY: open list; live source and destination buffers with valid ranges.
         unsafe {
             crate::barriers::card_copy_before(self, None, &buffer, was_readable);
-            self.list.CopyBufferRegion(&buffer, at, source, offset, len);
+            frame_compiler::pod_record_copy_buffer_region(
+                self.id(),
+                self.pod_queue_id(),
+                &buffer,
+                at,
+                source,
+                offset,
+                len,
+            );
+            if !cmd_sink::pod_only_active(self.id()) {
+                self.list.CopyBufferRegion(&buffer, at, source, offset, len);
+            }
             crate::barriers::card_copy_after(self, None, &buffer);
             self.has_card_constants.store(true, Ordering::Relaxed);
             self.mark_cold(COLD_CARD_CONSTANTS);
@@ -35927,7 +35996,18 @@ impl HostList {
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
             crate::barriers::card_copy_before(self, None, buffer, true);
-            self.list.CopyBufferRegion(buffer, at + byte, &*upload, from, bytes.len() as u64);
+            frame_compiler::pod_record_copy_buffer_region(
+                self.id(),
+                self.pod_queue_id(),
+                buffer,
+                at + byte,
+                &*upload,
+                from,
+                bytes.len() as u64,
+            );
+            if !cmd_sink::pod_only_active(self.id()) {
+                self.list.CopyBufferRegion(buffer, at + byte, &*upload, from, bytes.len() as u64);
+            }
             crate::barriers::card_copy_after(self, None, buffer);
         }
         true

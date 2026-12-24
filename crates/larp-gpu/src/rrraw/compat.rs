@@ -30,6 +30,7 @@ pub(crate) fn record_textures(list: &HostList, tex: &[barriers::Texture]) {
     if tex.is_empty() {
         return;
     }
+    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
     if !barriers::loom_flush_with_textures(list, tex) {
         barriers::record_textures7(&list.list7, tex);
     }
