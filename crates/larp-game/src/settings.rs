@@ -1096,7 +1096,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "graphics",
         page: Page::Picture,
         label: "Graphics",
-        about: "Ultra holds every quality setting of the title that has an ultra level at ultra, and its ray-traced switches on, whatever the Untested page says. Costs frame rate.",
+        about: "Ultra holds every quality setting of the title that has an ultra level (plus terrain virtual textures and alpha shadows at high) at its top tier and its ray-traced switches on, whatever the Untested page says. Keeps upscaling and densities flexible (use LARP_MAX_SETTINGS=1 for full PCMR Max).",
         target: Target::Graphics,
         choices: &[c("default", 0.0), c("ultra", 1.0)],
         when: When::Reset,
