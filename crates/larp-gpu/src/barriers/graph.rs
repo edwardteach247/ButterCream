@@ -258,7 +258,13 @@ pub(super) const C_RG_ALIAS_CLEARS_ELIDED: usize = 34;
 pub(super) const C_RG_ASYNC_PARTIAL_WINDOWS: usize = 35;
 pub(super) const C_RG_RG_VERIFIED_WINDOWS: usize = 36;
 pub(super) const C_RG_ALIAS_VRAM_SAVED_BYTES: usize = 37;
-const COUNTERS: usize = 38;
+pub(super) const C_RG_DISCARD_ACQS: usize = 38;
+pub(super) const C_RG_DISCARD_SKIP_TAINTED: usize = 39;
+pub(super) const C_RG_DISCARD_TAINT_ACQ: usize = 40;
+pub(super) const C_RG_DISCARD_TAINT_BAR: usize = 41;
+pub(super) const C_RG_DISCARD_TAINT_ALL: usize = 42;
+pub(super) const C_RG_DISCARD_TAINT_RES: usize = 43;
+const COUNTERS: usize = 44;
 
 static C: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -365,6 +371,12 @@ pub(super) fn report(frames: f64) {
         overwrite_draws = format_args!("{:.1}", vals[C_RG_OVERWRITE_DRAWS]),
         overwrite_hits = format_args!("{:.1}", vals[C_RG_OVERWRITE_HITS]),
         overwrite_candidates = format_args!("{:.1}", vals[C_RG_OVERWRITE_CANDIDATES]),
+        discard_acqs = format_args!("{:.1}", vals[C_RG_DISCARD_ACQS]),
+        discard_skip_tainted = format_args!("{:.1}", vals[C_RG_DISCARD_SKIP_TAINTED]),
+        discard_taint_acq = format_args!("{:.1}", vals[C_RG_DISCARD_TAINT_ACQ]),
+        discard_taint_bar = format_args!("{:.1}", vals[C_RG_DISCARD_TAINT_BAR]),
+        discard_taint_all = format_args!("{:.1}", vals[C_RG_DISCARD_TAINT_ALL]),
+        discard_taint_res = format_args!("{:.1}", vals[C_RG_DISCARD_TAINT_RES]),
         "rendergraph: passes={:.1} sync_splits={:.1} subchsw_saved={:.1} async_windows={:.1} partial_windows={:.1} async_routed={:.1} rg_verified={:.1} overwrite_elided={:.1}",
         vals[C_RG_PASS_GRAPH_PASSES],
         vals[C_RG_SPLITS_HOISTED],
@@ -514,6 +526,16 @@ const MULTI_ACCESS_LAYOUT_MASK: u32 = (1 << LAYOUT_COMMON)
 #[inline(always)]
 fn is_multi_access_layout(layout: u32) -> bool {
     (layout == LAYOUT_UNDEFINED) | ((layout < 32) && ((MULTI_ACCESS_LAYOUT_MASK >> layout) & 1) != 0)
+}
+
+#[inline(always)]
+pub(crate) fn is_readonly_tex_barrier_access(a: u32) -> bool {
+    is_tex_readonly_access(a)
+}
+
+#[inline(always)]
+pub(crate) fn is_readonly_buf_barrier_access(a: u32) -> bool {
+    is_buffer_readonly_access(a)
 }
 
 #[inline(always)]
@@ -3069,6 +3091,7 @@ fn note_acquisition_in(pending: &mut Vec<PendingDiscard>, item: PendingDiscard) 
     if pending.len() >= MAX_PENDING_DISCARDS {
         // Overflow: flush oldest fail-closed (escaping acquisition taints class).
         let evicted = pending.remove(0);
+        count(C_RG_DISCARD_TAINT_ACQ, 1);
         super::discard_zero::note_dag_rt_overwrite(evicted.class, false);
     }
     // Replacing an unresolved discard on the same overlapping dep taints the prior one.
@@ -3076,6 +3099,7 @@ fn note_acquisition_in(pending: &mut Vec<PendingDiscard>, item: PendingDiscard) 
     while i < pending.len() {
         if pending[i].dep.conflicts_with(item.dep) {
             let old = pending.swap_remove(i);
+            count(C_RG_DISCARD_TAINT_ACQ, 1);
             super::discard_zero::note_dag_rt_overwrite(old.class, false);
         } else {
             i += 1;
@@ -3155,6 +3179,7 @@ fn observe_barriers_in(
         });
         if invalidated {
             let old = pending.swap_remove(i);
+            count(C_RG_DISCARD_TAINT_BAR, 1);
             let mut dag = RenderGraphDag::default();
             let a = dag.add_pass(
                 PassKind::BarrierPass,
@@ -3176,6 +3201,10 @@ fn observe_barriers_in(
 }
 
 fn taint_all_in(pending: &mut Vec<PendingDiscard>) {
+    let n = pending.len() as u64;
+    if n > 0 {
+        count(C_RG_DISCARD_TAINT_ALL, n);
+    }
     for item in pending.drain(..) {
         super::discard_zero::note_dag_rt_overwrite(item.class, false);
     }
@@ -3189,6 +3218,7 @@ fn taint_resource_in(pending: &mut Vec<PendingDiscard>, resource: usize, res_spa
             || (res_span.is_some() && super::discard_zero::meet(p.dep.span, res_span));
         if matches {
             let old = pending.swap_remove(i);
+            count(C_RG_DISCARD_TAINT_RES, 1);
             super::discard_zero::note_dag_rt_overwrite(old.class, false);
         } else {
             i += 1;
@@ -3266,6 +3296,7 @@ pub(super) fn make_pending_discard(
     }
     let class = super::discard_zero::class_of(host_tex, layout_after);
     if super::discard_zero::is_dag_tainted(&class) {
+        count(C_RG_DISCARD_SKIP_TAINTED, 1);
         return None;
     }
     let (_, format, _, samples, _, _) = host_tex.desc_meta();
@@ -3291,6 +3322,7 @@ pub(super) fn note_discard_acquisitions_on(
     if acqs.is_empty() || !super::discard_zero::dag_overwrite_elide_enabled() {
         return;
     }
+    count(C_RG_DISCARD_ACQS, acqs.len() as u64);
     list.with_pending_discards(|pending| {
         for &acq in acqs {
             note_acquisition_in(pending, acq);
@@ -3884,12 +3916,21 @@ pub(crate) struct PodStreamTextureAccess {
 pub(crate) struct PodStreamPassSpec {
     pub(crate) has_draw: bool,
     pub(crate) has_dispatch: bool,
+    pub(crate) dispatch_count: u32,
     pub(crate) has_copy: bool,
     pub(crate) has_discard: bool,
     pub(crate) has_global_barrier: bool,
     pub(crate) is_compute_only: bool,
     pub(crate) textures: Vec<PodStreamTextureAccess>,
     pub(crate) buffers: Vec<RunBufferAccessSnap>,
+}
+
+/// Total compute dispatches contained within `w` across `specs`.
+#[inline]
+pub(crate) fn pod_async_window_dispatches(specs: &[PodStreamPassSpec], w: AsyncWindow) -> u32 {
+    specs
+        .get(w.first_pass..=w.last_pass)
+        .map_or(0, |slice| slice.iter().map(|s| s.dispatch_count).sum())
 }
 
 /// Builds a [`RenderGraphDag`] directly over captured POD stream segments (`V7-E2`),
@@ -4255,6 +4296,13 @@ pub(crate) struct AsyncSubmitDecision {
 #[inline]
 pub(crate) fn record_async_saved_wait() {
     count(C_RG_ASYNC_SAVED_WAITS, 1);
+}
+
+/// Records compute-typed physical command lists genuinely dispatched onto
+/// `queues::COMPUTE` by `pod_replay` async-compute splitting (`FN2-GFX.2`).
+#[inline]
+pub(crate) fn record_async_routed(lists: u64) {
+    count(C_RG_ASYNC_ROUTED, lists);
 }
 
 #[cold]
@@ -7432,6 +7480,51 @@ mod tests {
         let good = FullOverwriteDrawArgs { blend_enabled: false, ..bad };
         assert_eq!(apply_full_overwrite_draw_in(&mut tracker.pending, good, span), 1);
         assert!(C[C_RG_OVERWRITE_DRAWS].load(Relaxed) >= before + 1);
+    }
+
+    #[test]
+    fn pod_async_multi_dispatch_single_stream_and_record_routed() {
+        let s_gfx = Some((1, 0x0, 0x1000));
+        let s_cmp = Some((2, 0x2000, 0x3000));
+        let span_of = |raw: *mut core::ffi::c_void| match raw as usize {
+            0x100 => s_gfx,
+            0x200 => s_cmp,
+            _ => None,
+        };
+        let specs = [
+            PodStreamPassSpec {
+                has_draw: true,
+                textures: vec![PodStreamTextureAccess {
+                    raw: 0x100 as *mut _,
+                    sub: WHOLE,
+                    readonly: false,
+                    discard: false,
+                }],
+                ..Default::default()
+            },
+            PodStreamPassSpec {
+                has_dispatch: true,
+                dispatch_count: 2,
+                is_compute_only: true,
+                buffers: vec![RunBufferAccessSnap {
+                    raw: 0x200 as *mut _,
+                    offset: 0,
+                    size: 256,
+                    readonly: false,
+                }],
+                ..Default::default()
+            },
+        ];
+        // Isolated single-pass compute stream blocked at min_run=2, allowed at min_run=1
+        // when `pod_async_window_dispatches >= 2` (amortizes fork/join fence).
+        assert!(plan_pod_async_compute_split(&specs, &span_of, 2).windows.is_empty());
+        let plan = plan_pod_async_compute_split(&specs, &span_of, 1);
+        assert_eq!(plan.windows.len(), 1);
+        assert_eq!(pod_async_window_dispatches(&specs, plan.windows[0]), 2);
+
+        let before = C[C_RG_ASYNC_ROUTED].load(Relaxed);
+        record_async_routed(1);
+        assert_eq!(C[C_RG_ASYNC_ROUTED].load(Relaxed), before + 1);
     }
 
     #[test]
