@@ -56,6 +56,8 @@ use std::hash::{Hash, Hasher};
 
 mod bounded_loops;
 mod cbv_remat;
+mod flm3;
+mod flm_bounds;
 mod float_fast;
 pub(crate) mod foliage_mesh;
 mod fpclass;
@@ -77,6 +79,7 @@ mod widen;
 
 pub(crate) use values::place_values;
 pub(crate) use widen::widen_32_groups;
+pub use flm3::flm3_stage0_stats;
 pub use scene::scene_opt_enabled;
 
 /// [`crate::emit::widened_group`].
@@ -2416,6 +2419,27 @@ impl Module {
                 }
                 if !changed {
                     break;
+                }
+            }
+        }
+        // Strictly sound 0-ULP FLM3 legacy-mul guard removal and post-guard FMad fusion
+        // (`57-larp-more-better` `v0.8.1`, GPL-3.0-or-later; `LARP_FLM3`, default ON).
+        if crate::emit::flm3_enabled()
+            && passes & (FOLD | FACTS) == (FOLD | FACTS)
+            && !self.blocks.is_empty()
+        {
+            let zero_sign = crate::emit::lower::sound_legacy_muls_active();
+            let (guards_changed, simplified_muls) =
+                p.run(self, "simplify_legacy_mul_guards", |m| {
+                    m.simplify_legacy_mul_guards(zero_sign)
+                });
+            let fused = p.run(self, "fuse_fmad_candidates", |m| {
+                m.fuse_fmad_candidates(&simplified_muls)
+            });
+            if guards_changed || fused {
+                cfg_cache.invalidate_values();
+                if passes & (FOLD | REUSE) != 0 {
+                    p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
                 }
             }
         }
@@ -22823,7 +22847,7 @@ mod pr3145_tests {
 
     /// Runs `m` on `inputs`: the stores it makes, in order (and how it
     /// ended). Reads a value before its definition ran: a panic.
-    fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
+    pub(super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
         let mut vals: Vec<Option<u64>> = vec![None; m.insts.len()];
         let mut memory = [0u64; 16];
         let mut trace = Vec::new();
@@ -22983,6 +23007,22 @@ mod pr3145_tests {
                             ),
                             "dx.op.bufferLoad.i32" => memory[(a[0] ^ a[1]) as usize % 16],
                             "dx.op.waveReadLaneFirst.i32" => a[0] ^ a[1],
+                            "dx.op.loadInput.f32" | "dx.op.sampleLevel.f32" => {
+                                u64::from(inputs[a[1] as usize % inputs.len()])
+                            }
+                            "dx.op.unary.f32" | "dx.op.binary.f32" | "dx.op.tertiary.f32" => {
+                                let f: Vec<f32> = a[1..].iter().map(|&x| float(x)).collect();
+                                let out = match (a[0], f.as_slice()) {
+                                    (6, [x]) => x.abs(),
+                                    (7, [x]) if x.is_nan() => 0.0,
+                                    (7, [x]) => x.clamp(0.0, 1.0),
+                                    (35, [x, y]) => x.max(*y),
+                                    (36, [x, y]) => x.min(*y),
+                                    (46, [x, y, z]) => x.mul_add(*y, *z),
+                                    _ => panic!("a float operation the interpreter does not run"),
+                                };
+                                u64::from(out.to_bits())
+                            }
                             _ => {
                                 memory[a[0] as usize % 16] = a[1];
                                 trace.push((name.to_owned(), a));
@@ -22990,6 +23030,7 @@ mod pr3145_tests {
                             }
                         }
                     }
+                    Op::Extract(agg, 0) => eval(&vals, *agg),
                     _ => panic!("an instruction the generator does not make"),
                 };
                 vals[i as usize] = Some(r);

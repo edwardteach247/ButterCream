@@ -388,6 +388,14 @@ pub(crate) struct Module {
     /// Synthetic `LOOP_LIMIT` compare instruction ids eligible for
     /// `Module::strip_bounded_loop_guards` (`57-larp-more-better` W9D+-2).
     loop_limit_guards: Vec<u32>,
+    /// `Select` instruction ids emitted by `Lower::legacy_mul` eligible for
+    /// strictly sound post-FACTS elimination in `Module::simplify_legacy_mul_guards`
+    /// (`57-larp-more-better` `v0.8.1`, GPL-3.0-or-later).
+    legacy_mul_guards: Vec<u32>,
+    /// `Bin::Add` instruction ids emitted by `v_mad_legacy_f32` / `v_mac_legacy_f32`
+    /// eligible for strictly sound post-guard `FMad` fusion in `Module::fuse_fmad_candidates`
+    /// (`57-larp-more-better` `v0.8.1`, GPL-3.0-or-later).
+    fmad_candidates: Vec<u32>,
     /// Set only for an all-lane, exact count mesh plan with real count operands.
     pub(crate) exact_mesh_counts: bool,
     /// Allows bounded byte-loop elimination in exact mesh shaders (`LARP_W4_BYTE_LOOP`).
@@ -497,6 +505,24 @@ impl Module {
         if let V::Inst(i) = v {
             self.loop_limit_guards.push(i);
         }
+    }
+
+    pub(crate) fn mark_legacy_mul_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.legacy_mul_guards.push(i);
+        }
+    }
+
+    pub(crate) fn mark_fmad_candidate(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.fmad_candidates.push(i);
+        }
+    }
+
+    pub(crate) fn forget_hints(&mut self, rewritten: impl Fn(u32) -> bool) {
+        self.legacy_mul_guards.retain(|&id| !rewritten(id));
+        self.fmad_candidates.retain(|&id| !rewritten(id));
+        self.loop_limit_guards.retain(|&id| !rewritten(id));
     }
 
     pub(crate) fn set_pixel(&mut self, pixel: bool) {

@@ -158,7 +158,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use amd::separate_texture_size_handles;
-pub use bitcode::opt::{opt_stage0_stats, scene_opt_enabled};
+pub use bitcode::opt::{flm3_stage0_stats, opt_stage0_stats, scene_opt_enabled};
 pub use bvh_lift::{LiftStatsSnapshot as BvhLiftStats, lift_stats as bvh_lift_stats};
 pub use by_hash::{
     glass_rays, glass_rays_refused, reflection_program, reflection_quality,
@@ -1316,6 +1316,33 @@ thread_local! {
     static E3_NATIVE_F16_EXT_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static F16_SSA_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static W6_F16_INTRINSIC_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static FLM3_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Pure policy helper for [`flm3_enabled`]: default ON, disabled only by `0`/`off`/`false`/`no`.
+pub(crate) fn parse_flm3(value: Option<&str>) -> bool {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        None => true,
+    }
+}
+
+/// Whether strictly sound 0-ULP `FLM3` legacy-mul guard removal and post-guard `FMad`
+/// fusion are enabled (`LARP_FLM3`, default ON; `=0`/`off`/`false`/`no` burn-in kill-switch).
+/// Ported from `57-larp-more-better` `v0.8.1` (`GPL-3.0-or-later`).
+pub fn flm3_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FLM3_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_flm3(std::env::var("LARP_FLM3").ok().as_deref()))
+}
+
+#[cfg(test)]
+pub(crate) fn with_flm3<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&FLM3_OVR, on, f)
 }
 
 /// Whether provably bounded single-latch natural loop guard elimination is enabled

@@ -71,6 +71,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_F16_SSA",
     "LARP_FACTOR_TABLE_ADDR",
     "LARP_FAST_MED3",
+    "LARP_FLM3",
     "LARP_FMA_SPLIT",
     "LARP_FMF_ARCP",
     "LARP_GI_ULTRA_PROBES_16X16",

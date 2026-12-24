@@ -168,7 +168,11 @@ fn legacy_product_for(
     };
     if let Some(asked) = single_asked {
         let z = m.cmp(block, pred::OEQ, asked, zero);
-        return m.select(block, z, zero, product);
+        let sel = m.select(block, z, zero, product);
+        if super::flm3_enabled() {
+            m.mark_legacy_mul_guard(sel);
+        }
+        return sel;
     }
     // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
     // check only the non-constant factor when one factor is a finite non-zero normal constant;
@@ -185,13 +189,21 @@ fn legacy_product_for(
         };
         if let Some(asked) = asked {
             let z = m.cmp(block, pred::OEQ, asked, zero);
-            return m.select(block, z, zero, product);
+            let sel = m.select(block, z, zero, product);
+            if super::flm3_enabled() {
+                m.mark_legacy_mul_guard(sel);
+            }
+            return sel;
         }
     }
     let a_zero = m.cmp(block, pred::OEQ, a, zero);
     let b_zero = m.cmp(block, pred::OEQ, b, zero);
     let either_zero = m.bin(block, Bin::Or, a_zero, b_zero);
-    m.select(block, either_zero, zero, product)
+    let sel = m.select(block, either_zero, zero, product);
+    if super::flm3_enabled() {
+        m.mark_legacy_mul_guard(sel);
+    }
+    sel
 }
 
 #[cfg(test)]
@@ -8893,6 +8905,12 @@ pub(super) fn with_sound_legacy_muls<R>(on: bool, f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(SOUND_LEGACY_MULS.replace(on));
     f()
+}
+
+/// Whether per-shader `SOUND_LEGACY_MULS` protection is active on the current thread.
+#[inline]
+pub(super) fn sound_legacy_muls_active() -> bool {
+    SOUND_LEGACY_MULS.get()
 }
 
 /// Bit 3 (`legacy_mul -> FMul`) scoped strictly to `Cs` and `Ps`: `Ms`/`Vs` keep
@@ -22029,7 +22047,11 @@ impl<'a> Lower<'a> {
                     }
                     _ => {
                         let m = self.legacy_mul(inst, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
+                        let add = self.s.m.bin(c, Bin::Add, m, acc);
+                        if super::flm3_enabled() {
+                            self.s.m.mark_fmad_candidate(add);
+                        }
+                        add
                     }
                 };
                 float(self, r)
@@ -22045,6 +22067,9 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::Mul, a, bb)
                 };
                 let r = self.s.m.bin(c, Bin::Add, m, cc);
+                if legacy && super::flm3_enabled() {
+                    self.s.m.mark_fmad_candidate(r);
+                }
                 float(self, r)
             }
             "v_med3_f32"

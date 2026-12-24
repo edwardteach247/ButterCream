@@ -80,6 +80,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/bounded_loops.rs"),
         include_str!("emit/bitcode/opt/cbv_remat.rs"),
         include_str!("emit/bitcode/opt/float_fast.rs"),
+        include_str!("emit/bitcode/opt/flm3.rs"),
+        include_str!("emit/bitcode/opt/flm_bounds.rs"),
         include_str!("emit/bitcode/opt/foliage_mesh.rs"),
         include_str!("emit/bitcode/opt/fpclass.rs"),
         include_str!("emit/bitcode/opt/gfx_flow.rs"),
