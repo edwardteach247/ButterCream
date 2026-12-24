@@ -1655,15 +1655,23 @@ fn menu_input(
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    let key_f10 = keys.iter().any(|k| k.virtual_key == 0x79);
+    let mut toggle_guide = false;
+    let mut toggle_lb_rb_view = false;
+    let mut raw_pad_buttons = 0u32;
     for pad in pads.iter().flatten() {
+        raw_pad_buttons |= pad.buttons;
         // Controller toggle for the F10 settings menu:
         // Xbox Guide / PS / Switch Home (`ae21fca`), and (when `LARP_OVERLAY_PAD_CHORD`
         // is enabled, default ON) LB+RB+View. `View+Menu` (Start+Select) is reserved
         // for the VIper mod menu when loaded with `pad_menu_chord = "View+Menu"`.
         const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
+        let guide_hit = (pad.buttons & GUIDE) != 0;
         let pad_chord = overlay_pad_chord_enabled()
             && (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW;
-        if (pad.buttons & GUIDE) != 0 || pad_chord {
+        if guide_hit || pad_chord {
+            toggle_guide |= guide_hit;
+            toggle_lb_rb_view |= pad_chord;
             held |= menu::TOGGLE;
         }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
@@ -1691,7 +1699,25 @@ fn menu_input(
     let anything = !keys.is_empty() || pad_buttons;
     let was_open = menu::is_open();
     let taken = menu::input_with_keys(held, anything, raw_vks);
-    let closing = was_open && !menu::is_open();
+    let now_open = menu::is_open();
+    if !was_open && now_open {
+        let source = match (key_f10, toggle_guide, toggle_lb_rb_view) {
+            (true, false, false) => "key_f10",
+            (false, true, false) => "guide_bit",
+            (false, false, true) => "lb_rb_view",
+            (false, false, false) => "other",
+            _ => "multi",
+        };
+        tracing::info!(
+            source,
+            key_f10,
+            guide_bit = toggle_guide,
+            lb_rb_view = toggle_lb_rb_view,
+            raw_buttons = format_args!("{raw_pad_buttons:#06x}"),
+            "settings: F10 menu opened"
+        );
+    }
+    let closing = was_open && !now_open;
     if closing {
         let mut held_at_close = lock(&HELD_AT_CLOSE);
         held_at_close.0 = pads.map(|p| p.map_or(0, |p| p.buttons));
@@ -2714,6 +2740,66 @@ mod viper_chord {
         start_select: bool,
         pad_menu_hold_ms: Option<u64>,
         menu_key: Option<MenuKey>,
+        legacy_pad_host: bool,
+    }
+
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        if needle.is_empty() || haystack.len() < needle.len() {
+            return false;
+        }
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// Detects enabled VIper mod DLLs built without `VIPER_HOME_DIR` (pre-0.3.x VIper SDK)
+    /// that can register a `pad_menu` host (`pad_host` / `pad menu:`) and sort before or at
+    /// `viper_trainer.dll`. Those mods ignore `viper\viper.toml`, fall back to
+    /// `View + DPadDown` (600 ms) and often `menu = F10`, and hijack the bus chord host away
+    /// from `viper_trainer.dll` — so `Start+Select` must tap `[keys] menu` even on XInput.
+    fn detect_legacy_pad_host_mods(mods_dir: &std::path::Path) -> Vec<String> {
+        const MAX_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+        let Ok(read_dir) = std::fs::read_dir(mods_dir) else {
+            return Vec::new();
+        };
+        let mut dlls: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if !lower.ends_with(".dll") {
+                continue;
+            }
+            dlls.push((lower, path));
+        }
+        dlls.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut legacy = Vec::new();
+        for (lower, path) in dlls {
+            if lower.as_str() > "viper_trainer.dll" {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() > MAX_SCAN_BYTES {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let has_home_dir = contains_bytes(&bytes, b"VIPER_HOME_DIR");
+            let has_pad_host =
+                contains_bytes(&bytes, b"pad_host") || contains_bytes(&bytes, b"pad menu:");
+            if !has_home_dir && has_pad_host {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    legacy.push(name.to_owned());
+                }
+            }
+        }
+        legacy
     }
 
     fn key_vk(name: &str) -> Option<u16> {
@@ -2860,7 +2946,12 @@ mod viper_chord {
             }
         }
         let _ = menu_seen;
-        Cfg { start_select: pad_menu && start_select, pad_menu_hold_ms, menu_key }
+        Cfg {
+            start_select: pad_menu && start_select,
+            pad_menu_hold_ms,
+            menu_key,
+            legacy_pad_host: false,
+        }
     }
 
     fn viper_toml_candidates(
@@ -2887,14 +2978,26 @@ mod viper_chord {
         let candidates = viper_toml_candidates(home.as_deref(), exe.as_deref());
         for path in &candidates {
             if let Ok(text) = std::fs::read_to_string(path) {
-                let cfg = parse_viper_toml(&text);
+                let mut cfg = parse_viper_toml(&text);
+                let legacy_hosts = path
+                    .parent()
+                    .map(|dir| detect_legacy_pad_host_mods(&dir.join("mods")))
+                    .unwrap_or_default();
+                cfg.legacy_pad_host = !legacy_hosts.is_empty();
                 tracing::info!(
                     path = %path.display(),
                     start_select = cfg.start_select,
                     pad_menu_hold_ms = ?cfg.pad_menu_hold_ms,
                     menu_vk = ?cfg.menu_key.map(|k| k.vk),
+                    legacy_pad_host = cfg.legacy_pad_host,
                     "input: loaded VIper Start+Select chord config"
                 );
+                if cfg.legacy_pad_host {
+                    tracing::warn!(
+                        mods = %legacy_hosts.join(", "),
+                        "input: legacy VIper mod(s) without VIPER_HOME_DIR detected; Start+Select will tap [keys] menu even on XInput because they ignore viper.toml and hijack pad_menu"
+                    );
+                }
                 if cfg.start_select {
                     if cfg.pad_menu_hold_ms.unwrap_or(600) > 0 {
                         tracing::warn!(
@@ -2921,12 +3024,12 @@ mod viper_chord {
             searched = %searched.join("; "),
             "input: VIper is loaded but no viper.toml was found; Start+Select chord bridge disabled"
         );
-        Cfg { start_select: false, pad_menu_hold_ms: None, menu_key: None }
+        Cfg { start_select: false, pad_menu_hold_ms: None, menu_key: None, legacy_pad_host: false }
     }
 
     fn cfg() -> Cfg {
         if !larp_loader::viper_loaded() {
-            return Cfg { start_select: false, pad_menu_hold_ms: None, menu_key: None };
+            return Cfg { start_select: false, pad_menu_hold_ms: None, menu_key: None, legacy_pad_host: false };
         }
         static CFG: OnceLock<Cfg> = OnceLock::new();
         *CFG.get_or_init(load_cfg)
@@ -3041,7 +3144,8 @@ mod viper_chord {
             }
             return;
         }
-        if xinput_has_start_select() {
+        let on_xinput = xinput_has_start_select();
+        if on_xinput && !c.legacy_pad_host {
             if !LOGGED_XINPUT.swap(true, Ordering::Relaxed) {
                 tracing::info!(
                     pad_menu_hold_ms = ?c.pad_menu_hold_ms,
@@ -3065,7 +3169,9 @@ mod viper_chord {
         tracing::info!(
             vk = key.vk,
             hold_ms = KEYUP_HOLD.as_millis() as u64,
-            "input: VIper Start+Select tapping menu key for non-XInput pad"
+            on_xinput,
+            legacy_pad_host = c.legacy_pad_host,
+            "input: VIper Start+Select tapping menu key"
         );
         send_key(key, false);
     }
@@ -3128,6 +3234,24 @@ menu = "F4, M"
 
             let empty = viper_toml_candidates(Some(std::ffi::OsStr::new("")), Some(exe));
             assert_eq!(empty[0], std::path::PathBuf::from(r"C:\BC\viper\viper.toml"));
+        }
+
+        #[test]
+        fn detects_legacy_viper_pad_host_mods_only() {
+            let dir = std::env::temp_dir().join(format!(
+                "bc-viper-legacy-test-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("viper_mission_selector.dll"), b"MZ..pad_host..pad menu:").unwrap();
+            std::fs::write(dir.join("viper_hotload.dll"), b"MZ..VIPER_HOME_DIR..pad_host").unwrap();
+            std::fs::write(dir.join("viper_helper.dll"), b"MZ..no_menu_here").unwrap();
+            std::fs::write(dir.join("viper_old.dll.disabled"), b"MZ..pad_host").unwrap();
+            std::fs::write(dir.join("viper_trainer.dll"), b"MZ..VIPER_HOME_DIR..pad_host").unwrap();
+            let got = detect_legacy_pad_host_mods(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(got, vec!["viper_mission_selector.dll".to_owned()]);
         }
     }
 }
