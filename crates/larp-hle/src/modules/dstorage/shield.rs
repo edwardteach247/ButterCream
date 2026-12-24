@@ -17,16 +17,22 @@ use windows_sys::Win32::System::Threading::{
 
 const LIMIT: Duration = Duration::from_millis(60);
 const WINDOW: Duration = Duration::from_millis(100);
+/// Minimum request size eligible for non-aged priority shielding (matches
+/// `UNBUFFERED_MIN_BYTES = 64 KiB`) so tiny fast-churn reads do not storm
+/// `SetThreadPriority` + `BUDGET.lock()`.
+pub(super) const MIN_BYTES: u32 = 64 << 10;
 
 static RAISES: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static CONTENDED_DROPS: AtomicU64 = AtomicU64::new(0);
+static SMALL_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn stats() -> [u64; 3] {
+pub(super) fn stats() -> [u64; 4] {
     [
         RAISES.load(Relaxed),
         FALLBACKS.load(Relaxed),
         CONTENDED_DROPS.load(Relaxed),
+        SMALL_SKIPPED.load(Relaxed),
     ]
 }
 
@@ -37,8 +43,16 @@ pub(super) fn eligible_flags(
     class: usize,
     aged: bool,
     is_buffer: bool,
+    req_bytes: u32,
 ) -> bool {
-    !burst && reader < 2 && (class >= 2 || aged || is_buffer)
+    if burst || reader >= 2 || !(class >= 2 || aged || is_buffer) {
+        return false;
+    }
+    if !aged && req_bytes < MIN_BYTES {
+        SMALL_SKIPPED.fetch_add(1, Relaxed);
+        return false;
+    }
+    true
 }
 
 pub(super) fn eligible(burst: bool, reader: usize, job: &Job) -> bool {
@@ -48,6 +62,7 @@ pub(super) fn eligible(burst: bool, reader: usize, job: &Job) -> bool {
         job.class,
         job.aged,
         matches!(job.into, Some(Destination::Buffer(_))),
+        job.request.destination_size.max(job.request.source_size),
     )
 }
 
@@ -94,12 +109,35 @@ enum Active {
 thread_local! {
     // Nested archive, recovery and store reads all use this worker's guard.
     static ACTIVE: Cell<Option<Active>> = const { Cell::new(None) };
+    #[cfg(test)]
+    static FILE_READ_CALLS: Cell<u64> = const { Cell::new(0) };
 }
 
-// Time just the synchronous `seek_read`, including short and failed reads.
-// Memory copies, unpacking and any preemption outside it still count.
+#[cfg(test)]
+pub(super) fn file_read_calls() -> u64 {
+    FILE_READ_CALLS.get()
+}
+
+#[cfg(test)]
+pub(super) fn active_file_duration() -> Option<Duration> {
+    match ACTIVE.get() {
+        Some(Active::High { file, .. }) => Some(file),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn raise_with_for_test(available: bool) -> Guard {
+    raise_with(available)
+}
+
+// Time just the synchronous `seek_read` / overlapped `ReadFile` wait,
+// including short and failed reads. Memory copies, unpacking and any
+// preemption outside it still count.
 #[inline]
 pub(super) fn file_read<T>(read: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    FILE_READ_CALLS.set(FILE_READ_CALLS.get().saturating_add(1));
     let Some(Active::High { start, file }) = ACTIVE.get() else {
         return read();
     };
