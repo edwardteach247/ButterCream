@@ -36,6 +36,7 @@ include!(concat!(env!("OUT_DIR"), "/scoped_digests.rs"));
 /// hash only switches that are set and non-empty in the environment, so adding a
 /// new default-OFF switch here never invalidates existing caches.
 pub const SWITCHES: &[&str] = &[
+    "LARP_ALLOW_DXC_FALLBACK",
     "LARP_AMD_CBV_RAW_LOAD",
     "LARP_AMD_NATIVE_FLOAT",
     "LARP_AUTO_BVH_LIFT",
@@ -56,6 +57,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_DIRECT_BUFFERS",
     "LARP_DIRECT_BUFFERS_SRV",
     "LARP_DIRECT_CBV",
+    "LARP_DIRECT_SM66_BINDLESS",
     "LARP_DXC_OPT",
     "LARP_DXC_POST_REMAT",
     "LARP_DXIL_REVERT",
@@ -190,6 +192,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_WAVE_FAST_SKIP",
     "LARP_WAVE_FOLDED",
     "LARP_WAVE_LOCAL_LDS_FENCE",
+    "LARP_WAVE_SCANS",
     "LARP_WIDEN_32_GROUPS",
     "LARP_WIND_STRICT_FP",
     "RAVANA_LDS_WAVE_FENCE",

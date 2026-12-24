@@ -2603,7 +2603,7 @@ mod w12d3_by_hash_tests {
 
     #[test]
     fn fire_lists_loop_limits_and_latches_kept_expose_exact_lookups_and_keys() {
-        assert_eq!(FIRE_LISTS.len(), 7);
+        assert_eq!(FIRE_LISTS.len(), 8);
         for &h in FIRE_LISTS {
             assert_eq!(fire_list_limit_of(h), Some(FIRE_LIST_ROUNDS), "{h:016x}");
             assert_eq!(own_loop_limit(h), Some(FIRE_LIST_ROUNDS), "{h:016x}");
