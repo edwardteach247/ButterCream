@@ -4643,7 +4643,7 @@ const fn sparse_milli_for(ultra_low_vram: bool) -> u64 {
 #[inline]
 fn notify_pooled_release(hosted: &Hosted) {
     if hosted.heap() != 0 {
-        crate::texheap::notify_pooled_release();
+        crate::texheap::notify_pooled_release_bytes(hosted.bytes().unwrap_or(0));
     }
 }
 
@@ -4764,15 +4764,36 @@ pub(crate) fn leave_longest() -> std::time::Duration {
 /// Cooldown in frames before retrying a texture whose relocation was refused (`26-mandy 0c7d2adbb`).
 const REFUSED_WAIT_FRAMES: u64 = 16;
 
-/// Tracks textures refused during relocation so repeated compaction passes skip them for 16 frames.
+/// Maximum frames a single refused texture can be cooled down under exponential backoff.
+const REFUSAL_MAX_FRAMES: u64 = 512;
+/// How long an expired texture's refusal streak is remembered before pruning.
+const REFUSAL_STREAK_TTL_FRAMES: u64 = 512;
+
+#[inline]
+const fn escalated_refusal_wait(base_wait: u64, streak: u8) -> u64 {
+    if base_wait == 0 {
+        return 0;
+    }
+    let raw_shift = streak.saturating_sub(1);
+    let shift = if raw_shift > 5 { 5 } else { raw_shift };
+    let scaled = base_wait.saturating_mul(1u64 << shift);
+    if scaled > REFUSAL_MAX_FRAMES {
+        REFUSAL_MAX_FRAMES
+    } else {
+        scaled
+    }
+}
+
+/// Tracks textures refused during relocation with optional per-texture exponential
+/// cooldown escalation (`LARP_TEXHEAP_REFUSE_BACKOFF`, default ON; `0` keeps flat `16f`/`8f`).
 #[derive(Default)]
 struct Refusals {
-    until: crate::host::FastMap<usize, u64>,
+    entries: crate::host::FastMap<usize, (u64, u8)>,
 }
 
 impl Refusals {
     fn is_cooled(&self, key: usize, frame: u64) -> bool {
-        self.until.get(&key).is_some_and(|&until| frame < until)
+        self.entries.get(&key).is_some_and(|&(until, _)| frame < until)
     }
 
     fn record(&mut self, key: usize, frame: u64) {
@@ -4780,18 +4801,79 @@ impl Refusals {
     }
 
     fn record_kind(&mut self, key: usize, frame: u64, kind: maintenance::RefusalKind) {
-        let wait = kind.retry_after();
-        if wait == 0 {
+        self.record_kind_with_backoff(
+            key,
+            frame,
+            kind,
+            crate::texheap::refuse_backoff_enabled(),
+        );
+    }
+
+    fn record_kind_with_backoff(
+        &mut self,
+        key: usize,
+        frame: u64,
+        kind: maintenance::RefusalKind,
+        escalate: bool,
+    ) {
+        let base_wait = kind.retry_after();
+        if base_wait == 0 {
             return;
         }
-        self.until.insert(key, frame.saturating_add(wait));
-        if self.until.len() > 256 {
-            self.until.retain(|_, &mut until| frame < until);
+        let streak = if escalate {
+            let prev = self.entries.get(&key).map_or(0, |&(_, s)| s);
+            prev.saturating_add(1).min(6)
+        } else {
+            1
+        };
+        let wait = if escalate {
+            escalated_refusal_wait(base_wait, streak)
+        } else {
+            base_wait
+        };
+        self.entries.insert(key, (frame.saturating_add(wait), streak));
+        if self.entries.len() > 256 {
+            self.entries
+                .retain(|_, &mut (until, _)| frame < until.saturating_add(REFUSAL_STREAK_TTL_FRAMES));
+            if self.entries.len() > 512 {
+                self.entries.retain(|_, &mut (until, _)| frame < until);
+            }
         }
+    }
+
+    fn remove(&mut self, key: usize) {
+        self.entries.remove(&key);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
     }
 }
 
 static COMPACT_REFUSALS: Mutex<Option<Refusals>> = Mutex::new(None);
+static PENDING_CLEAR_REFUSALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PENDING_PASS_MOVED: AtomicU64 = AtomicU64::new(0);
+static PENDING_PASS_MOVED_BYTES: AtomicU64 = AtomicU64::new(0);
+static PENDING_PASS_REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn clear_compact_refusals() {
+    if let Ok(mut guard) = COMPACT_REFUSALS.try_lock() {
+        PENDING_CLEAR_REFUSALS.store(false, Relaxed);
+        if let Some(rf) = guard.as_mut() {
+            rf.clear();
+        }
+    } else {
+        PENDING_CLEAR_REFUSALS.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[inline]
+fn take_pending_compact_outcome() -> (u64, u64, u32) {
+    let moved = PENDING_PASS_MOVED.swap(0, std::sync::atomic::Ordering::AcqRel);
+    let bytes = PENDING_PASS_MOVED_BYTES.swap(0, std::sync::atomic::Ordering::AcqRel);
+    let refused = PENDING_PASS_REFUSED.swap(0, std::sync::atomic::Ordering::AcqRel);
+    (moved, bytes, refused)
+}
 
 struct CompactCandidate {
     rank: usize,
@@ -4861,7 +4943,39 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
         return;
     };
     gate.set_ultra_low_vram(ultra_low_vram);
-    if ready_moved > 0 {
+    let backoff_on = crate::texheap::refuse_backoff_enabled();
+    if crate::texheap::take_compact_oom_reset() {
+        gate.notify_oom();
+        crate::texheap::set_compact_refusal_streak(0);
+        clear_compact_refusals();
+    } else if crate::texheap::take_significant_pooled_freed(crate::texheap::block_size()) {
+        gate.notify_significant_free();
+        crate::texheap::set_compact_refusal_streak(0);
+        clear_compact_refusals();
+    }
+    if !maintenance::has_ready() {
+        let (p_moved, p_bytes, p_refused) = take_pending_compact_outcome();
+        let moved_total = p_moved.max(ready_moved as u64);
+        if moved_total > 0 || p_refused > 0 {
+            if backoff_on {
+                let prev_streak = gate.refusal_streak();
+                gate.scanned_with_refusals(
+                    frame,
+                    crate::host::started(),
+                    moved_total as usize,
+                    p_bytes,
+                    p_refused,
+                    true,
+                );
+                crate::texheap::set_compact_refusal_streak(gate.refusal_streak());
+                if prev_streak > 0 && gate.refusal_streak() == 0 {
+                    clear_compact_refusals();
+                }
+            } else if moved_total > 0 {
+                gate.scanned(frame, crate::host::started(), moved_total as usize);
+            }
+        }
+    } else if ready_moved > 0 {
         gate.scanned(frame, crate::host::started(), ready_moved);
     }
     drop(ready_stale);
@@ -4869,11 +4983,22 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
         gate.notify_freed();
     }
     if !gate.ready(frame, crate::host::finished(), card_over) {
+        if backoff_on && gate.refusal_streak() > 0 && frame < gate.retry_at() {
+            crate::texheap::record_compact_backoff_skip(
+                gate.refusal_streak(),
+                gate.retry_at().saturating_sub(frame),
+            );
+        }
         return;
     }
     let pass_started = std::time::Instant::now();
     let t0 = timings.as_ref().map(|_| pass_started);
-    let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
+    let Some([blocks, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
+    if gate.note_block_count(blocks) {
+        gate.notify_heap_freed();
+        crate::texheap::set_compact_refusal_streak(0);
+        clear_compact_refusals();
+    }
     let t_usage = timings.as_ref().map(|_| std::time::Instant::now());
     if let (Some(tm), Some(a), Some(b)) = (timings.as_deref_mut(), t0, t_usage) {
         tm.compact_usage_us = b.duration_since(a).as_micros() as u64;
@@ -4964,14 +5089,37 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
         tm.compact_place_us = place_elapsed.as_micros() as u64;
     }
     if placed.is_empty() {
-        gate.scanned(frame, flight, 0);
+        let (p_moved, p_bytes, p_refused) = take_pending_compact_outcome();
+        if backoff_on && p_refused > 0 {
+            gate.scanned_with_refusals(frame, flight, p_moved as usize, p_bytes, p_refused, true);
+            crate::texheap::set_compact_refusal_streak(gate.refusal_streak());
+        } else {
+            gate.scanned(frame, flight, p_moved as usize);
+        }
         return;
     }
 
     // Step 3 (`publish_ready`, re-locked non-blocking): recheck each handle & drop stale placements outside lock.
     let t_pub_start = timings.as_ref().map(|_| std::time::Instant::now());
     let (stale, moved) = publish_ready(placed);
-    gate.scanned(frame, flight, moved);
+    let (p_moved, p_bytes, p_refused) = take_pending_compact_outcome();
+    if backoff_on {
+        let prev_streak = gate.refusal_streak();
+        gate.scanned_with_refusals(
+            frame,
+            flight,
+            p_moved.max(moved as u64) as usize,
+            p_bytes,
+            p_refused,
+            true,
+        );
+        crate::texheap::set_compact_refusal_streak(gate.refusal_streak());
+        if prev_streak > 0 && gate.refusal_streak() == 0 {
+            clear_compact_refusals();
+        }
+    } else {
+        gate.scanned(frame, flight, moved);
+    }
     drop(stale);
     if let (Some(tm), Some(a)) = (timings.as_deref_mut(), t_pub_start) {
         tm.compact_publish_us = a.elapsed().as_micros() as u64;
@@ -5116,9 +5264,15 @@ fn place_moves_with_free(
             size,
         });
     }
-    if !newly_refused.is_empty() {
+    if refused > 0 {
+        PENDING_PASS_REFUSED.fetch_add(refused, Relaxed);
+    }
+    if !newly_refused.is_empty() || PENDING_CLEAR_REFUSALS.load(std::sync::atomic::Ordering::Acquire) {
         let mut guard = COMPACT_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
         let rf = guard.get_or_insert_with(Refusals::default);
+        if PENDING_CLEAR_REFUSALS.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            rf.clear();
+        }
         for (key, kind) in newly_refused {
             rf.record_kind(key, frame, kind);
         }
@@ -5135,6 +5289,7 @@ fn publish_ready(placed: Vec<PlacedMove>) -> (Vec<Arc<Hosted>>, usize) {
         return (placed.into_iter().map(|p| p.new).collect(), 0);
     };
     let (mut moved, mut bytes) = (0u64, 0u64);
+    let mut moved_keys = Vec::new();
     for p in placed {
         let still_ok = p.handles.iter().all(|&handle| {
             record_in(&mut m.slots, handle).ok().is_some_and(|r| {
@@ -5171,11 +5326,25 @@ fn publish_ready(placed: Vec<PlacedMove>) -> (Vec<Arc<Hosted>>, usize) {
         {
             s.hosted = p.new;
         }
+        moved_keys.push(Arc::as_ptr(&p.old) as usize);
         moved += 1;
         bytes = bytes.saturating_add(p.size);
     }
+    drop(guard);
+    if !moved_keys.is_empty()
+        && let Ok(mut rf_guard) = COMPACT_REFUSALS.try_lock()
+        && let Some(rf) = rf_guard.as_mut()
+    {
+        for key in moved_keys {
+            rf.remove(key);
+        }
+    }
     COMPACTED[0].fetch_add(moved, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
+    if moved > 0 {
+        PENDING_PASS_MOVED.fetch_add(moved, Relaxed);
+        PENDING_PASS_MOVED_BYTES.fetch_add(bytes, Relaxed);
+    }
     (stale, moved as usize)
 }
 
@@ -5207,6 +5376,62 @@ mod compaction_and_burst_tests {
         assert_eq!(compaction_pressure(Some((target - COMPACT_NEAR + 1, target)), false), Some(false));
         assert_eq!(compaction_pressure(Some((target + 1, target)), false), Some(true));
         assert_eq!(compaction_pressure(Some((0, 1 << 20)), false), None);
+    }
+
+    #[test]
+    fn per_texture_refusals_escalate_exponentially_and_reset_cleanly() {
+        use super::{Refusals, maintenance::RefusalKind};
+
+        let mut rf = Refusals::default();
+        let mut f = 10u64;
+        // NoFit escalates: 16 -> 32 -> 64 -> 128 -> 256 -> 512 -> 512.
+        for wait in [16u64, 32, 64, 128, 256, 512, 512] {
+            rf.record_kind_with_backoff(1, f, RefusalKind::NoFit, true);
+            assert!(rf.is_cooled(1, f + wait - 1));
+            assert!(!rf.is_cooled(1, f + wait));
+            f += wait;
+        }
+        // Rejected escalates: 8 -> 16 -> 32 -> 64 -> 128 -> 256 -> 256.
+        let mut g = 10u64;
+        for wait in [8u64, 16, 32, 64, 128, 256, 256] {
+            rf.record_kind_with_backoff(2, g, RefusalKind::Rejected, true);
+            assert!(rf.is_cooled(2, g + wait - 1));
+            assert!(!rf.is_cooled(2, g + wait));
+            g += wait;
+        }
+        // Driver stays 0.
+        rf.record_kind_with_backoff(3, 10, RefusalKind::Driver, true);
+        assert!(!rf.is_cooled(3, 10));
+
+        // Kill-switch off keeps flat 16 / 8 cooldowns.
+        let mut flat = Refusals::default();
+        for _ in 0..3 {
+            flat.record_kind_with_backoff(1, 100, RefusalKind::NoFit, false);
+            assert!(flat.is_cooled(1, 115));
+            assert!(!flat.is_cooled(1, 116));
+            flat.record_kind_with_backoff(2, 100, RefusalKind::Rejected, false);
+            assert!(flat.is_cooled(2, 107));
+            assert!(!flat.is_cooled(2, 108));
+        }
+
+        // Remove clears a relocated texture's streak (prevents ABA reuse poisoning).
+        rf.remove(1);
+        rf.record_kind_with_backoff(1, 2000, RefusalKind::NoFit, true);
+        assert!(rf.is_cooled(1, 2015));
+        assert!(!rf.is_cooled(1, 2016));
+
+        // Clear resets all entries immediately (OOM / heap freed / significant free).
+        rf.clear();
+        assert!(!rf.is_cooled(1, 2000));
+        assert!(!rf.is_cooled(2, g));
+
+        // Pruning past 256 entries preserves active streaks and drops expired TTL entries.
+        for k in 100..400usize {
+            rf.record_kind_with_backoff(k, 100, RefusalKind::NoFit, true);
+        }
+        // All expired well past TTL at frame 1000.
+        rf.record_kind_with_backoff(999, 1000, RefusalKind::NoFit, true);
+        assert_eq!(rf.entries.len(), 1);
     }
 
     #[test]
