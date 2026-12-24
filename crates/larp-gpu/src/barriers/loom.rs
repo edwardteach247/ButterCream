@@ -2705,6 +2705,11 @@ fn split_gfx_only_textures(
 /// Periodic 30 s Loom telemetry summary (called from `Meter`).
 pub(crate) fn second(frames: f64) {
     super::discard_zero::poll(frames);
+    {
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let ms = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+        crate::grc_flush::maybe_log_stats_5s(ms);
+    }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     static FRAMES: Mutex<f64> = Mutex::new(0.0);
     if !on() {

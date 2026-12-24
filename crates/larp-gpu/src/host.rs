@@ -36456,6 +36456,9 @@ impl HostList {
     /// this submission of the list, landed once it has run (`read_backs`).
     pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
         if !backs.is_empty() {
+            if backs.iter().any(|b| b.is_promoted()) {
+                self.has_raw_backs.store(true, Ordering::Relaxed);
+            }
             self.deferred().readback_backs.extend(backs);
             self.has_readback_objs.store(true, Ordering::Relaxed);
         }
