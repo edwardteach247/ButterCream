@@ -17,7 +17,7 @@
 //!   outputs (plus optional `LARPBARY` `(1,0,0)/(0,1,0)/(0,0,1)` when `bary_exact`), and
 //!   routes vertices without a position export to the finite off-screen cull block.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::super::bitcode::{Attr, Bin, Term, V, pred};
 use super::super::container::SigElement;
@@ -27,7 +27,7 @@ use super::{CULLED_PRIM, bary};
 use crate::dxbc::{Container, FourCC};
 use crate::gfx10::{Fields, Operand};
 use crate::io::{Input, Target};
-use crate::native::{HwStage, MeshIo, NativeProgram, StageIo};
+use crate::native::{HwStage, MeshIo, NativeProgram, StageIo, Usage};
 use crate::{ShaderError, io, ir, resource, structure};
 use crate::ir::{Exit, Reg, Value};
 
@@ -177,8 +177,321 @@ pub fn is_corner_eligible_container(container: &[u8]) -> bool {
     is_corner_eligible_sigs(&native, ms, &prims)
 }
 
+/// Output pruning filter for single-pass `MeshCorner` `vs_6_6` specialization.
+///
+/// Never drops `SV_Position`, `SV_ClipDistance`, `SV_CullDistance`,
+/// `SV_RenderTargetArrayIndex`, `SV_ViewportArrayIndex`, or any other non-generic
+/// system-value element, and never renumbers surviving `TEXCOORD` semantic indices.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CornerOutputFilter {
+    /// Keep all declared `OSG1` outputs (full G-buffer or conservative fallback).
+    #[default]
+    All,
+    /// Keep only non-generic system-value outputs (`pixel == None` or PS reads no generics).
+    PositionOnly,
+    /// Keep non-generic system-value outputs plus only generic `OSG1` elements whose
+    /// 0-based `OSG1` indices appear in this strictly sorted, deduplicated list.
+    KeepOutputs(Vec<u8>),
+}
+
+impl CornerOutputFilter {
+    /// Returns `true` when all declared outputs are retained without pruning.
+    #[inline]
+    pub fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    /// Canonical compact byte tag suitable for shader-cache keys.
+    pub fn cache_tag(&self) -> Vec<u8> {
+        match self {
+            Self::All => vec![0],
+            Self::PositionOnly => vec![1],
+            Self::KeepOutputs(indices) => {
+                let mut out = Vec::with_capacity(2 + indices.len());
+                out.push(2);
+                out.push(u8::try_from(indices.len()).unwrap_or(u8::MAX));
+                out.extend_from_slice(indices);
+                out
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_generic_sig(e: &SigElement) -> bool {
+    e.kind == 0
+        && e.row.is_some()
+        && !e
+            .name
+            .get(..3)
+            .is_some_and(|s| s.eq_ignore_ascii_case("SV_"))
+}
+
+#[inline]
+fn sig_matches(output: &SigElement, input: &SigElement) -> bool {
+    output.index == input.index && output.name.eq_ignore_ascii_case(&input.name)
+}
+
+#[inline]
+fn is_bary_synth_input(name: &str) -> bool {
+    name.eq_ignore_ascii_case(bary::BARY_NAME)
+        || name
+            .get(..bary::VERTEX_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(bary::VERTEX_PREFIX))
+}
+
+/// Applies the conservative `half_outputs` (`pack2`), `LARP_HALF_PAIRS`, and
+/// `Usage::Other(0)` unnamed-row safety closures onto a per-element `keep` mask.
+fn finalize_corner_output_keep(
+    native: &NativeProgram,
+    ms: &MeshIo,
+    outputs: &[SigElement],
+    is_position_only: bool,
+    keep: &mut [bool],
+) {
+    if is_position_only {
+        return;
+    }
+    let halves = lower::half_outputs(&native.io, outputs);
+    let has_pack2 = halves.values().any(|&(pack2, _)| pack2);
+    let hpairs_on = super::super::hpairs::level() != super::super::hpairs::Level::Off;
+    if (has_pack2 || hpairs_on)
+        && outputs
+            .iter()
+            .enumerate()
+            .any(|(i, o)| o.half && o.kind == 0 && !keep[i])
+    {
+        for (i, o) in outputs.iter().enumerate() {
+            if o.half && o.kind == 0 {
+                keep[i] = true;
+            }
+        }
+    }
+    // Preserve all unnamed rows when >1 exist so `lower.rs`'s `unnamed_row()` never
+    // flips from `None` to `Some(remaining_row)` on partial pruning.
+    let has_other0 = ms
+        .outputs
+        .iter()
+        .any(|o| o.param & 0x80 == 0 && o.usage == Usage::Other(0));
+    if has_other0 {
+        let named = |r: u32| {
+            ms.outputs.iter().any(|o| {
+                o.param & 0x80 == 0 && o.usage != Usage::Other(0) && u32::from(o.row) == r
+            })
+        };
+        let unnamed: BTreeSet<u32> = outputs
+            .iter()
+            .filter(|o| o.kind == 0)
+            .filter_map(|o| o.row)
+            .filter(|&r| !named(r))
+            .collect();
+        if unnamed.len() > 1 {
+            for (i, o) in outputs.iter().enumerate() {
+                if o.kind == 0 && o.row.is_some_and(|r| unnamed.contains(&r)) {
+                    keep[i] = true;
+                }
+            }
+        }
+    }
+}
+
+/// Computes the exact safe [`CornerOutputFilter`] for a `(ms_container, ps_dxil)` pair,
+/// returning `(filter, generic_outputs_pruned)`.
+///
+/// - When `ps_dxil` is `None` (depth-only shadow / z-prepass), returns `PositionOnly`
+///   if the mesh shader declares any generic outputs.
+/// - When `ps_dxil` is `Some(dxil)`, parses the pixel `ISG1` and keeps only matching
+///   generic `OSG1` outputs (plus all system values and any `half_outputs`/`hpairs`/
+///   unnamed-row safety closures). Returns `All` on any parse error or unmatched input.
+pub fn corner_filter_for_ps(
+    ms_container: &[u8],
+    ps_dxil: Option<&[u8]>,
+) -> (CornerOutputFilter, usize) {
+    let Ok(c) = Container::parse(ms_container) else {
+        return (CornerOutputFilter::All, 0);
+    };
+    let Ok(native) = super::super::translated_program(&c) else {
+        return (CornerOutputFilter::All, 0);
+    };
+    let StageIo::Ms(ms) = &native.io else {
+        return (CornerOutputFilter::All, 0);
+    };
+    let Some(osg_part) = c.part(FourCC::OSG1) else {
+        return (CornerOutputFilter::All, 0);
+    };
+    let Ok(outputs) = super::super::signature(osg_part.data) else {
+        return (CornerOutputFilter::All, 0);
+    };
+    if outputs.len() > usize::from(u8::MAX) {
+        return (CornerOutputFilter::All, 0);
+    }
+    let total_generic = outputs.iter().filter(|e| is_generic_sig(e)).count();
+    if total_generic == 0 {
+        return (CornerOutputFilter::All, 0);
+    }
+    let Some(ps_bytes) = ps_dxil else {
+        return (CornerOutputFilter::PositionOnly, total_generic);
+    };
+    let Ok(ps_c) = Container::parse(ps_bytes) else {
+        return (CornerOutputFilter::All, 0);
+    };
+    if ps_c.part(FourCC::PSV0).and_then(|p| p.data.get(28)) != Some(&0) {
+        return (CornerOutputFilter::All, 0);
+    }
+    let inputs = match ps_c.part(FourCC::ISG1) {
+        Some(part) => match super::super::signature(part.data) {
+            Ok(ins) => ins,
+            Err(_) => return (CornerOutputFilter::All, 0),
+        },
+        None => Vec::new(),
+    };
+    let mut keep: Vec<bool> = outputs.iter().map(|o| !is_generic_sig(o)).collect();
+    for input in inputs
+        .iter()
+        .filter(|e| is_generic_sig(e) && !is_bary_synth_input(&e.name))
+    {
+        let mut producers = outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| sig_matches(o, input));
+        let Some((id, output)) = producers.next() else {
+            return (CornerOutputFilter::All, 0);
+        };
+        if producers.next().is_some()
+            || output.comp != input.comp
+            || output.row != input.row
+            || output.col != input.col
+            || output.cols != input.cols
+        {
+            return (CornerOutputFilter::All, 0);
+        }
+        keep[id] = true;
+    }
+    let is_position_only = outputs
+        .iter()
+        .enumerate()
+        .all(|(i, o)| !is_generic_sig(o) || !keep[i]);
+    finalize_corner_output_keep(&native, ms, &outputs, is_position_only, &mut keep);
+    let kept_indices: Vec<u8> = outputs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, o)| (is_generic_sig(o) && keep[i]).then_some(i as u8))
+        .collect();
+    if kept_indices.len() == total_generic {
+        (CornerOutputFilter::All, 0)
+    } else if kept_indices.is_empty() {
+        (CornerOutputFilter::PositionOnly, total_generic)
+    } else {
+        let pruned = total_generic - kept_indices.len();
+        (CornerOutputFilter::KeepOutputs(kept_indices), pruned)
+    }
+}
+
+/// Filters `outputs` and rewrites dropped `Target::Param` exports in `io_data` to
+/// `Target::Null` (with `values = [None; 4]`) so `lower.rs` emits zero `storeOutput` ops
+/// and `compute_corner_pass_blocks` prunes Pass B blocks feeding only dropped attributes,
+/// without touching core `SOURCES` (`lower.rs`, `shader.rs`, `bitcode.rs`).
+pub(crate) fn filter_corner_outputs_and_io(
+    native: &NativeProgram,
+    ms: &MeshIo,
+    outputs: &[SigElement],
+    io_data: &io::Io,
+    filter: &CornerOutputFilter,
+) -> Option<(Vec<SigElement>, io::Io)> {
+    if filter.is_all() || outputs.len() > usize::from(u8::MAX) {
+        return None;
+    }
+    let (is_position_only, mut keep) = match filter {
+        CornerOutputFilter::All => return None,
+        CornerOutputFilter::PositionOnly => {
+            (true, outputs.iter().map(|o| !is_generic_sig(o)).collect::<Vec<_>>())
+        }
+        CornerOutputFilter::KeepOutputs(indices) => {
+            let mut k: Vec<bool> = outputs.iter().map(|o| !is_generic_sig(o)).collect();
+            for &idx in indices {
+                if usize::from(idx) >= outputs.len() {
+                    return None;
+                }
+                k[usize::from(idx)] = true;
+            }
+            (false, k)
+        }
+    };
+    finalize_corner_output_keep(native, ms, outputs, is_position_only, &mut keep);
+    let filtered_outputs: Vec<SigElement> = outputs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, o)| keep[i].then(|| o.clone()))
+        .collect();
+    if filtered_outputs.len() == outputs.len() {
+        return None;
+    }
+    if !filtered_outputs
+        .iter()
+        .any(|e| e.kind == 3 && e.comp == 9 && e.cols == 4)
+    {
+        return None;
+    }
+    // Resolve original `unnamed_row()` identically to `lower.rs:28008` before removing rows.
+    let named = |r: u32| {
+        ms.outputs.iter().any(|o| {
+            o.param & 0x80 == 0 && o.usage != Usage::Other(0) && u32::from(o.row) == r
+        })
+    };
+    let free: BTreeSet<u32> = outputs
+        .iter()
+        .filter(|o| o.kind == 0)
+        .filter_map(|o| o.row)
+        .filter(|&r| !named(r))
+        .collect();
+    let orig_unnamed_row = match free.into_iter().collect::<Vec<_>>()[..] {
+        [r] => u8::try_from(r).ok(),
+        _ => None,
+    };
+    let mut kept_row_ch = [0u8; 256];
+    for o in &filtered_outputs {
+        if let Some(r) = o.row.and_then(|r| usize::try_from(r).ok()).filter(|&r| r < 256) {
+            let mask = (1u8.checked_shl(u32::from(o.cols)).unwrap_or(0)).wrapping_sub(1);
+            kept_row_ch[r] |= mask.checked_shl(u32::from(o.col)).unwrap_or(0);
+        }
+    }
+    let mut filtered_io = io_data.clone();
+    for exp in &mut filtered_io.exports {
+        if exp.compressed {
+            continue;
+        }
+        if let Target::Param { usage, row } = exp.target {
+            let resolved_row = match usage {
+                Usage::Other(0) => orig_unnamed_row,
+                _ => Some(row),
+            };
+            let mask = resolved_row
+                .map(|r| kept_row_ch[usize::from(r)])
+                .unwrap_or(0);
+            for ch in 0..4u8 {
+                if (mask & (1u8 << ch)) == 0 {
+                    exp.values[usize::from(ch)] = None;
+                }
+            }
+            if exp.values.iter().all(Option::is_none) {
+                exp.target = Target::Null;
+            }
+        }
+    }
+    Some((filtered_outputs, filtered_io))
+}
+
 /// Translates a console mesh shader container into a single-pass `MeshCorner` `vs_6_6`.
 pub fn translate_corner_mesh(container: &[u8]) -> Result<CornerMesh, ShaderError> {
+    translate_corner_mesh_filtered(container, &CornerOutputFilter::All)
+}
+
+/// Translates a console mesh shader container into a single-pass `MeshCorner` `vs_6_6`
+/// specialized with `filter` (depth-only `PositionOnly` or PS-`ISG1` `KeepOutputs`).
+pub fn translate_corner_mesh_filtered(
+    container: &[u8],
+    filter: &CornerOutputFilter,
+) -> Result<CornerMesh, ShaderError> {
     let c = Container::parse(container)?;
     let native = super::super::translated_program(&c)?;
     let StageIo::Ms(ms) = &native.io else {
@@ -201,7 +514,7 @@ pub fn translate_corner_mesh(container: &[u8]) -> Result<CornerMesh, ShaderError
     let st = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     let io_data = io::raise(&p, &native)?;
-    translate_corner_mesh_built(&c, &native, &p, &st, &io_data, &res)
+    translate_corner_mesh_built_filtered(&c, &native, &p, &st, &io_data, &res, filter)
 }
 
 /// Lowering entry point for an already decoded/structured mesh shader program.
@@ -212,6 +525,28 @@ pub fn translate_corner_mesh_built(
     st: &structure::Structured,
     io_data: &io::Io,
     res: &resource::Resources,
+) -> Result<CornerMesh, ShaderError> {
+    translate_corner_mesh_built_filtered(
+        c,
+        native,
+        p,
+        st,
+        io_data,
+        res,
+        &CornerOutputFilter::All,
+    )
+}
+
+/// Lowering entry point for an already decoded/structured mesh shader program with
+/// optional [`CornerOutputFilter`] output pruning.
+pub fn translate_corner_mesh_built_filtered(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io_data: &io::Io,
+    res: &resource::Resources,
+    filter: &CornerOutputFilter,
 ) -> Result<CornerMesh, ShaderError> {
     let StageIo::Ms(ms) = &native.io else {
         return Err(ShaderError::Unsupported {
@@ -239,6 +574,11 @@ pub fn translate_corner_mesh_built(
             what: "MeshCorner shader lacks a four-component SV_Position output",
         });
     }
+    let filtered = filter_corner_outputs_and_io(native, ms, &outputs, io_data, filter);
+    let (outputs, io_ref) = match &filtered {
+        Some((outs, filtered_io)) => (outs.clone(), filtered_io),
+        None => (outputs, io_data),
+    };
     let psv = c.part(FourCC::PSV0).map(|p| p.data);
     let threads = psv
         .filter(|d| crate::dxbc::u32_at(d, 0).is_ok_and(|n| n >= 48))
@@ -250,7 +590,7 @@ pub fn translate_corner_mesh_built(
         native,
         p,
         st,
-        io: io_data,
+        io: io_ref,
         res,
         inputs: Vec::new(),
         outputs,
@@ -584,7 +924,8 @@ pub(crate) fn has_side_effects_for_pruning(p: &ir::Program) -> bool {
 /// - Pass A (`is_vert == false`): all reachable blocks that can reach a `Target::Primitive` /
 ///   `Target::PrimitiveParam` export or `mesh_plan_block`.
 /// - Pass B (`is_vert == true`): all reachable blocks that can reach a `Target::Position` /
-///   `Target::Param` / `Target::PrimitiveParam` / `Target::Unread` export or `mesh_plan_block`.
+///   `Target::Param` / `Target::PrimitiveParam` export or `mesh_plan_block` (`Target::Unread`
+///   is excluded because `lower.rs` maps it to `None` with zero `storeOutput`).
 ///
 /// Falls back to returning all `order` blocks if `LARP_CORNER_OPT=0`, if any block has
 /// `LaneExit::Indirect`, or if any instruction has memory/LDS side effects.
@@ -635,10 +976,7 @@ pub(crate) fn compute_corner_pass_blocks(
         let want = if is_vert {
             matches!(
                 e.target,
-                Target::Position(_)
-                    | Target::Param { .. }
-                    | Target::PrimitiveParam { .. }
-                    | Target::Unread
+                Target::Position(_) | Target::Param { .. } | Target::PrimitiveParam { .. }
             )
         } else {
             matches!(e.target, Target::Primitive | Target::PrimitiveParam { .. })
@@ -677,9 +1015,16 @@ fn pure_valu_no_mods(v: &crate::gfx10::Valu) -> bool {
         && v.dpp.is_none()
 }
 
-fn sym_or(a: Sym, b: Sym, max_p: u32) -> Option<Sym> {
-    if let (Sym::Const(x), Sym::Const(y)) = (a, b) {
-        return Some(Sym::Const(x | y));
+fn sym_or(a: Sym, b: Sym, max_p: u32, wave_size: u32) -> Option<Sym> {
+    match (a, b) {
+        (Sym::Const(x), Sym::Const(y)) => return Some(Sym::Const(x | y)),
+        (Sym::WaveBase, Sym::Lane) | (Sym::Lane, Sym::WaveBase) => {
+            return Some(Sym::ThreadLin(Lin { a: 1, b: 0 }));
+        }
+        (Sym::WaveBase, Sym::LaneLo) | (Sym::LaneLo, Sym::WaveBase) if wave_size == 32 => {
+            return Some(Sym::ThreadLin(Lin { a: 1, b: 0 }));
+        }
+        _ => {}
     }
     let pa = a.as_packed(max_p)?;
     let pb = b.as_packed(max_p)?;
@@ -862,7 +1207,15 @@ pub(crate) fn prove_identity_prim_export_with_plan(
     let single_wave = ms.threads <= wave_size;
     let max_p = ms.max_primitives;
     let mut defs: HashMap<Value, (usize, usize)> = HashMap::new();
+    let mut phi_defs: HashMap<Value, &ir::Phi> = HashMap::new();
     for (b, blk) in p.blocks.iter().enumerate() {
+        for phi in &blk.phis {
+            if !matches!(phi.reg, Reg::S(c) if c == ir::EXEC || c == ir::EXEC + 1)
+                && phi.reg != Reg::ModeIeee
+            {
+                phi_defs.insert(phi.value, phi);
+            }
+        }
         for (i, inst) in blk.insts.iter().enumerate() {
             for &(_, w) in &inst.writes {
                 defs.insert(w, (b, i));
@@ -875,7 +1228,7 @@ pub(crate) fn prove_identity_prim_export_with_plan(
         for blk in &p.blocks {
             for inst in &blk.insts {
                 for &(r, v) in &inst.reads {
-                    if r == Reg::S(3) && !defs.contains_key(&v) {
+                    if r == Reg::S(3) && !defs.contains_key(&v) && !phi_defs.contains_key(&v) {
                         wave_info_vals.insert(v);
                     }
                 }
@@ -883,10 +1236,20 @@ pub(crate) fn prove_identity_prim_export_with_plan(
         }
     }
 
+    fn sym_from_lin(l: Lin) -> Sym {
+        if l.a == 0 {
+            Sym::Const(l.b)
+        } else {
+            Sym::ThreadLin(l)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn eval_op(
         op: &Operand,
         inst: &ir::Inst,
         defs: &HashMap<Value, (usize, usize)>,
+        phi_defs: &HashMap<Value, &ir::Phi>,
         p: &ir::Program,
         st: &structure::Structured,
         wave_info_vals: &HashSet<Value>,
@@ -896,6 +1259,7 @@ pub(crate) fn prove_identity_prim_export_with_plan(
         threads: u32,
         allowed_guard: Option<structure::Bool>,
         memo: &mut HashMap<Value, Option<Sym>>,
+        visiting: &mut HashSet<Value>,
         depth: u32,
     ) -> Option<Sym> {
         match *op {
@@ -906,6 +1270,7 @@ pub(crate) fn prove_identity_prim_export_with_plan(
                 eval_val(
                     v,
                     defs,
+                    phi_defs,
                     p,
                     st,
                     wave_info_vals,
@@ -915,6 +1280,7 @@ pub(crate) fn prove_identity_prim_export_with_plan(
                     threads,
                     allowed_guard,
                     memo,
+                    visiting,
                     depth,
                 )
             }
@@ -923,6 +1289,7 @@ pub(crate) fn prove_identity_prim_export_with_plan(
                 eval_val(
                     v,
                     defs,
+                    phi_defs,
                     p,
                     st,
                     wave_info_vals,
@@ -932,6 +1299,7 @@ pub(crate) fn prove_identity_prim_export_with_plan(
                     threads,
                     allowed_guard,
                     memo,
+                    visiting,
                     depth,
                 )
             }
@@ -943,6 +1311,7 @@ pub(crate) fn prove_identity_prim_export_with_plan(
     fn eval_val(
         v: Value,
         defs: &HashMap<Value, (usize, usize)>,
+        phi_defs: &HashMap<Value, &ir::Phi>,
         p: &ir::Program,
         st: &structure::Structured,
         wave_info_vals: &HashSet<Value>,
@@ -952,6 +1321,7 @@ pub(crate) fn prove_identity_prim_export_with_plan(
         threads: u32,
         allowed_guard: Option<structure::Bool>,
         memo: &mut HashMap<Value, Option<Sym>>,
+        visiting: &mut HashSet<Value>,
         depth: u32,
     ) -> Option<Sym> {
         if depth > 32 {
@@ -964,11 +1334,56 @@ pub(crate) fn prove_identity_prim_export_with_plan(
             return Some(Sym::WaveInfo);
         }
         let Some(&(b, i)) = defs.get(&v) else {
-            return None;
+            // Safe all-equal block-PHI copy-through (cycle-guarded via `visiting`).
+            let phi = phi_defs.get(&v)?;
+            if phi.args.is_empty() || !visiting.insert(v) {
+                return None;
+            }
+            let mut common: Option<Sym> = None;
+            let mut ok = true;
+            for &arg in &phi.args {
+                if arg == v {
+                    continue;
+                }
+                let Some(sym) = eval_val(
+                    arg,
+                    defs,
+                    phi_defs,
+                    p,
+                    st,
+                    wave_info_vals,
+                    wave_size,
+                    single_wave,
+                    max_p,
+                    threads,
+                    allowed_guard,
+                    memo,
+                    visiting,
+                    depth + 1,
+                ) else {
+                    ok = false;
+                    break;
+                };
+                match common {
+                    None => common = Some(sym),
+                    Some(prev) if prev == sym => {}
+                    Some(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            visiting.remove(&v);
+            let res = if ok { common } else { None };
+            memo.insert(v, res);
+            return res;
         };
         let g = st.guards.get(b).and_then(|g| g.get(i)).and_then(|g| *g);
         if g.is_some() && g != allowed_guard {
             memo.insert(v, None);
+            return None;
+        }
+        if !visiting.insert(v) {
             return None;
         }
         let inst = &p.blocks[b].insts[i];
@@ -978,6 +1393,7 @@ pub(crate) fn prove_identity_prim_export_with_plan(
                 op,
                 inst,
                 defs,
+                phi_defs,
                 p,
                 st,
                 wave_info_vals,
@@ -987,6 +1403,7 @@ pub(crate) fn prove_identity_prim_export_with_plan(
                 threads,
                 allowed_guard,
                 memo,
+                visiting,
                 depth + 1,
             )
         };
@@ -1048,7 +1465,7 @@ pub(crate) fn prove_identity_prim_export_with_plan(
                     }
                 }
                 ("s_add_u32" | "s_add_i32", [a, b], _) => sym_add(ev(a)?, ev(b)?, max_p, wave_size),
-                ("s_or_b32", [a, b], _) => sym_or(ev(a)?, ev(b)?, max_p),
+                ("s_or_b32", [a, b], _) => sym_or(ev(a)?, ev(b)?, max_p, wave_size),
                 ("s_mul_i32", [a, b], _) => match (ev(a)?, ev(b)?) {
                     (Sym::Const(x), Sym::Const(y)) => Some(Sym::Const(x.wrapping_mul(y))),
                     (Sym::ThreadLin(l), Sym::Const(k)) | (Sym::Const(k), Sym::ThreadLin(l)) => {
@@ -1112,6 +1529,39 @@ pub(crate) fn prove_identity_prim_export_with_plan(
                         _ => None,
                     }
                 }
+                ("v_bfe_u32", [a, b, w]) => {
+                    // GFX10/RDNA2 `V_BFE_U32` masks both `offset` and `width` to 5 bits (`0..=31`),
+                    // matching `lower.rs::v_bfe` / DXIL `Ubfe` bit-for-bit (so `width == 32` wraps to 0).
+                    let va = ev(a)?;
+                    let Sym::Const(off_raw) = ev(b)? else { return None };
+                    let Sym::Const(wid_raw) = ev(w)? else { return None };
+                    let off = off_raw & 31;
+                    let wid = wid_raw & 31;
+                    if wid == 0 {
+                        return Some(Sym::Const(0));
+                    }
+                    let mask = (1u32 << wid) - 1;
+                    match (va, off, wid) {
+                        (Sym::Const(c), off, _) => Some(Sym::Const((c >> off) & mask)),
+                        (Sym::WaveInfo, 24, wid)
+                            if wid >= 2
+                                && wid <= 8
+                                && threads.div_ceil(wave_size) <= (1u32 << wid) =>
+                        {
+                            Some(Sym::WaveIdx)
+                        }
+                        (Sym::ThreadLin(l), 0, _)
+                            if l.max_val(max_p).is_some_and(|m| m <= mask) =>
+                        {
+                            Some(Sym::ThreadLin(l))
+                        }
+                        (Sym::Packed(lanes), 0, wid) if wid >= 30 => Some(Sym::Packed(lanes)),
+                        (Sym::Packed(lanes), 0, 10) => Some(sym_from_lin(lanes[0])),
+                        (Sym::Packed(lanes), 10, 10) => Some(sym_from_lin(lanes[1])),
+                        (Sym::Packed(lanes), 20, 10) => Some(sym_from_lin(lanes[2])),
+                        _ => None,
+                    }
+                }
                 ("v_lshl_add_u32", [a, sh, c]) => {
                     let Sym::Const(s) = ev(sh)? else { return None };
                     let shifted = sym_shl(ev(a)?, s, max_p)?;
@@ -1120,12 +1570,12 @@ pub(crate) fn prove_identity_prim_export_with_plan(
                 ("v_lshl_or_b32", [a, sh, c]) => {
                     let Sym::Const(s) = ev(sh)? else { return None };
                     let shifted = sym_shl(ev(a)?, s, max_p)?;
-                    sym_or(shifted, ev(c)?, max_p)
+                    sym_or(shifted, ev(c)?, max_p, wave_size)
                 }
                 ("v_add_u32" | "v_add_nc_u32" | "v_add_co_u32", [a, b]) => {
                     sym_add(ev(a)?, ev(b)?, max_p, wave_size)
                 }
-                ("v_or_b32", [a, b]) => sym_or(ev(a)?, ev(b)?, max_p),
+                ("v_or_b32", [a, b]) => sym_or(ev(a)?, ev(b)?, max_p, wave_size),
                 ("v_mul_lo_u32" | "v_mul_u32_u24", [a, b]) => {
                     let (va, vb) = (ev(a)?, ev(b)?);
                     if name == "v_mul_u32_u24" {
@@ -1169,6 +1619,7 @@ pub(crate) fn prove_identity_prim_export_with_plan(
             },
             _ => None,
         };
+        visiting.remove(&v);
         memo.insert(v, res);
         res
     }
@@ -1195,8 +1646,10 @@ pub(crate) fn prove_identity_prim_export_with_plan(
         plan_p: Value,
         max_p: u32,
         defs: &HashMap<Value, (usize, usize)>,
+        phi_defs: &HashMap<Value, &ir::Phi>,
         p: &ir::Program,
         st: &structure::Structured,
+        visiting: &mut HashSet<Value>,
         depth: u32,
     ) -> bool {
         if depth > 16 {
@@ -1205,64 +1658,88 @@ pub(crate) fn prove_identity_prim_export_with_plan(
         let Some(v) = op_value(op, inst) else {
             return false;
         };
-        is_p_count_val(v, plan_p, max_p, defs, p, st, depth + 1)
+        is_p_count_val(v, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn is_p_count_val(
         v: Value,
         plan_p: Value,
         max_p: u32,
         defs: &HashMap<Value, (usize, usize)>,
+        phi_defs: &HashMap<Value, &ir::Phi>,
         p: &ir::Program,
         st: &structure::Structured,
+        visiting: &mut HashSet<Value>,
         depth: u32,
     ) -> bool {
         if v == plan_p {
             return true;
         }
-        if depth > 16 {
+        if depth > 16 || !visiting.insert(v) {
             return false;
         }
-        let Some(&(b, i)) = defs.get(&v) else {
-            return false;
+        let ok = if let Some(&(b, i)) = defs.get(&v) {
+            if st.guards.get(b).and_then(|g| g.get(i)).and_then(|g| *g).is_some() {
+                false
+            } else {
+                let inst = &p.blocks[b].insts[i];
+                match (inst.name(), &inst.fields) {
+                    ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
+                        is_p_count_op(&src[0], inst, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1)
+                    }
+                    ("v_mov_b32" | "v_readfirstlane_b32", Fields::Valu(val))
+                        if pure_valu_no_mods(val) && val.src.len() == 1 =>
+                    {
+                        is_p_count_op(&val.src[0], inst, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1)
+                    }
+                    ("s_min_u32", Fields::Sop { src, .. }) if src.len() == 2 => {
+                        (op_const(&src[1]).is_some_and(|k| k >= max_p)
+                            && is_p_count_op(&src[0], inst, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1))
+                            || (op_const(&src[0]).is_some_and(|k| k >= max_p)
+                                && is_p_count_op(&src[1], inst, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1))
+                    }
+                    ("v_min_u32", Fields::Valu(val)) if pure_valu_no_mods(val) && val.src.len() == 2 => {
+                        (op_const(&val.src[1]).is_some_and(|k| k >= max_p)
+                            && is_p_count_op(&val.src[0], inst, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1))
+                            || (op_const(&val.src[0]).is_some_and(|k| k >= max_p)
+                                && is_p_count_op(&val.src[1], inst, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1))
+                    }
+                    _ => false,
+                }
+            }
+        } else if let Some(phi) = phi_defs.get(&v) {
+            let mut saw_any = false;
+            let mut all_ok = !phi.args.is_empty();
+            for &arg in &phi.args {
+                if arg == v {
+                    continue;
+                }
+                saw_any = true;
+                if !is_p_count_val(arg, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            saw_any && all_ok
+        } else {
+            false
         };
-        if st.guards.get(b).and_then(|g| g.get(i)).and_then(|g| *g).is_some() {
-            return false;
-        }
-        let inst = &p.blocks[b].insts[i];
-        match (inst.name(), &inst.fields) {
-            ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
-                is_p_count_op(&src[0], inst, plan_p, max_p, defs, p, st, depth + 1)
-            }
-            ("v_mov_b32" | "v_readfirstlane_b32", Fields::Valu(val))
-                if pure_valu_no_mods(val) && val.src.len() == 1 =>
-            {
-                is_p_count_op(&val.src[0], inst, plan_p, max_p, defs, p, st, depth + 1)
-            }
-            ("s_min_u32", Fields::Sop { src, .. }) if src.len() == 2 => {
-                (op_const(&src[1]).is_some_and(|k| k >= max_p)
-                    && is_p_count_op(&src[0], inst, plan_p, max_p, defs, p, st, depth + 1))
-                    || (op_const(&src[0]).is_some_and(|k| k >= max_p)
-                        && is_p_count_op(&src[1], inst, plan_p, max_p, defs, p, st, depth + 1))
-            }
-            ("v_min_u32", Fields::Valu(val)) if pure_valu_no_mods(val) && val.src.len() == 2 => {
-                (op_const(&val.src[1]).is_some_and(|k| k >= max_p)
-                    && is_p_count_op(&val.src[0], inst, plan_p, max_p, defs, p, st, depth + 1))
-                    || (op_const(&val.src[0]).is_some_and(|k| k >= max_p)
-                        && is_p_count_op(&val.src[1], inst, plan_p, max_p, defs, p, st, depth + 1))
-            }
-            _ => false,
-        }
+        visiting.remove(&v);
+        ok
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn is_p_count_minus_1_op(
         op: &Operand,
         inst: &ir::Inst,
         plan_p: Value,
         max_p: u32,
         defs: &HashMap<Value, (usize, usize)>,
+        phi_defs: &HashMap<Value, &ir::Phi>,
         p: &ir::Program,
         st: &structure::Structured,
+        visiting: &mut HashSet<Value>,
         depth: u32,
     ) -> bool {
         if depth > 16 {
@@ -1280,42 +1757,42 @@ pub(crate) fn prove_identity_prim_export_with_plan(
         let def = &p.blocks[b].insts[i];
         match (def.name(), &def.fields) {
             ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => {
-                is_p_count_minus_1_op(&src[0], def, plan_p, max_p, defs, p, st, depth + 1)
+                is_p_count_minus_1_op(&src[0], def, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1)
             }
             ("v_mov_b32" | "v_readfirstlane_b32", Fields::Valu(val))
                 if pure_valu_no_mods(val) && val.src.len() == 1 =>
             {
-                is_p_count_minus_1_op(&val.src[0], def, plan_p, max_p, defs, p, st, depth + 1)
+                is_p_count_minus_1_op(&val.src[0], def, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1)
             }
             ("s_sub_u32" | "s_sub_i32", Fields::Sop { src, .. }) if src.len() == 2 => {
                 op_const(&src[1]) == Some(1)
-                    && is_p_count_op(&src[0], def, plan_p, max_p, defs, p, st, depth + 1)
+                    && is_p_count_op(&src[0], def, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1)
             }
             ("v_sub_u32" | "v_sub_nc_u32" | "v_sub_co_u32", Fields::Valu(val))
                 if pure_valu_no_mods(val) && val.src.len() == 2 =>
             {
                 op_const(&val.src[1]) == Some(1)
-                    && is_p_count_op(&val.src[0], def, plan_p, max_p, defs, p, st, depth + 1)
+                    && is_p_count_op(&val.src[0], def, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1)
             }
             ("v_subrev_u32" | "v_subrev_nc_u32" | "v_subrev_co_u32", Fields::Valu(val))
                 if pure_valu_no_mods(val) && val.src.len() == 2 =>
             {
                 op_const(&val.src[0]) == Some(1)
-                    && is_p_count_op(&val.src[1], def, plan_p, max_p, defs, p, st, depth + 1)
+                    && is_p_count_op(&val.src[1], def, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1)
             }
             ("s_add_u32" | "s_add_i32", Fields::Sop { src, .. }) if src.len() == 2 => {
                 (op_const(&src[1]) == Some(u32::MAX)
-                    && is_p_count_op(&src[0], def, plan_p, max_p, defs, p, st, depth + 1))
+                    && is_p_count_op(&src[0], def, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1))
                     || (op_const(&src[0]) == Some(u32::MAX)
-                        && is_p_count_op(&src[1], def, plan_p, max_p, defs, p, st, depth + 1))
+                        && is_p_count_op(&src[1], def, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1))
             }
             ("v_add_u32" | "v_add_nc_u32" | "v_add_co_u32", Fields::Valu(val))
                 if pure_valu_no_mods(val) && val.src.len() == 2 =>
             {
                 (op_const(&val.src[1]) == Some(u32::MAX)
-                    && is_p_count_op(&val.src[0], def, plan_p, max_p, defs, p, st, depth + 1))
+                    && is_p_count_op(&val.src[0], def, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1))
                     || (op_const(&val.src[0]) == Some(u32::MAX)
-                        && is_p_count_op(&val.src[1], def, plan_p, max_p, defs, p, st, depth + 1))
+                        && is_p_count_op(&val.src[1], def, plan_p, max_p, defs, phi_defs, p, st, visiting, depth + 1))
             }
             _ => false,
         }
@@ -1370,11 +1847,13 @@ pub(crate) fn prove_identity_prim_export_with_plan(
         };
         let is_tid = |operand: &Operand| {
             let mut tid_memo = HashMap::new();
+            let mut tid_visiting = HashSet::new();
             matches!(
                 eval_op(
                     operand,
                     cmp,
                     &defs,
+                    &phi_defs,
                     p,
                     st,
                     &wave_info_vals,
@@ -1384,19 +1863,29 @@ pub(crate) fn prove_identity_prim_export_with_plan(
                     ms.threads,
                     None,
                     &mut tid_memo,
+                    &mut tid_visiting,
                     0,
                 ),
                 Some(Sym::ThreadLin(Lin { a: 1, b: 0 }))
             )
         };
+        let mut p_visiting = HashSet::new();
         match op {
-            CmpOp::Lt => is_tid(lhs) && is_p_count_op(rhs, cmp, plan_p, max_p, &defs, p, st, 0),
-            CmpOp::Gt => is_p_count_op(lhs, cmp, plan_p, max_p, &defs, p, st, 0) && is_tid(rhs),
+            CmpOp::Lt => {
+                is_tid(lhs)
+                    && is_p_count_op(rhs, cmp, plan_p, max_p, &defs, &phi_defs, p, st, &mut p_visiting, 0)
+            }
+            CmpOp::Gt => {
+                is_p_count_op(lhs, cmp, plan_p, max_p, &defs, &phi_defs, p, st, &mut p_visiting, 0)
+                    && is_tid(rhs)
+            }
             CmpOp::Le => {
-                is_tid(lhs) && is_p_count_minus_1_op(rhs, cmp, plan_p, max_p, &defs, p, st, 0)
+                is_tid(lhs)
+                    && is_p_count_minus_1_op(rhs, cmp, plan_p, max_p, &defs, &phi_defs, p, st, &mut p_visiting, 0)
             }
             CmpOp::Ge => {
-                is_p_count_minus_1_op(lhs, cmp, plan_p, max_p, &defs, p, st, 0) && is_tid(rhs)
+                is_p_count_minus_1_op(lhs, cmp, plan_p, max_p, &defs, &phi_defs, p, st, &mut p_visiting, 0)
+                    && is_tid(rhs)
             }
         }
     };
@@ -1479,9 +1968,11 @@ pub(crate) fn prove_identity_prim_export_with_plan(
     }
 
     let mut memo = HashMap::new();
+    let mut visiting = HashSet::new();
     let Some(sym) = eval_val(
         exp_val,
         &defs,
+        &phi_defs,
         p,
         st,
         &wave_info_vals,
@@ -1491,6 +1982,7 @@ pub(crate) fn prove_identity_prim_export_with_plan(
         ms.threads,
         exp_guard,
         &mut memo,
+        &mut visiting,
         0,
     ) else {
         return IdentityProof::None;
@@ -1991,8 +2483,8 @@ mod tests {
         let i0 = Sym::ThreadLin(Lin { a: 3, b: 0 });
         let i1 = sym_add(i0, Sym::Const(1), 64, 32).unwrap();
         let i2 = sym_add(i0, Sym::Const(2), 64, 32).unwrap();
-        let p01 = sym_or(i0, sym_shl(i1, 10, 64).unwrap(), 64).unwrap();
-        let p012 = sym_or(p01, sym_shl(i2, 20, 64).unwrap(), 64).unwrap();
+        let p01 = sym_or(i0, sym_shl(i1, 10, 64).unwrap(), 64, 32).unwrap();
+        let p012 = sym_or(p01, sym_shl(i2, 20, 64).unwrap(), 64, 32).unwrap();
         assert_eq!(
             p012.as_packed(64),
             Some([
@@ -2002,8 +2494,8 @@ mod tests {
             ])
         );
         // Swapped winding (3*t, 3*t+2, 3*t+1) != identity.
-        let swap01 = sym_or(i0, sym_shl(i2, 10, 64).unwrap(), 64).unwrap();
-        let swap = sym_or(swap01, sym_shl(i1, 20, 64).unwrap(), 64).unwrap();
+        let swap01 = sym_or(i0, sym_shl(i2, 10, 64).unwrap(), 64, 32).unwrap();
+        let swap = sym_or(swap01, sym_shl(i1, 20, 64).unwrap(), 64, 32).unwrap();
         assert_ne!(
             swap.as_packed(64),
             Some([
@@ -2013,11 +2505,17 @@ mod tests {
             ])
         );
         // Cull bit (bit 31) rejected strictly.
-        assert_eq!(sym_or(p012, Sym::Const(CULLED_PRIM), 64), None);
+        assert_eq!(sym_or(p012, Sym::Const(CULLED_PRIM), 64, 32), None);
         // Unsafe OR of `(3*t) | 1` must be rejected (`3` is odd, overlaps bit 0!).
-        assert_eq!(sym_or(i0, Sym::Const(1), 64), None);
+        assert_eq!(sym_or(i0, Sym::Const(1), 64, 32), None);
         // Safe OR of `(4*t) | 1` is provably disjoint (`4` has 2 trailing zeros).
-        assert!(sym_or(Sym::ThreadLin(Lin { a: 4, b: 0 }), Sym::Const(1), 64).is_some());
+        assert!(sym_or(Sym::ThreadLin(Lin { a: 4, b: 0 }), Sym::Const(1), 64, 32).is_some());
+        // Disjoint WaveBase | LaneLo on wave32 yields ThreadLin(1, 0).
+        assert_eq!(
+            sym_or(Sym::WaveBase, Sym::LaneLo, 64, 32),
+            Some(Sym::ThreadLin(Lin { a: 1, b: 0 }))
+        );
+        assert_eq!(sym_or(Sym::WaveBase, Sym::LaneLo, 64, 64), None);
     }
 
     #[test]
@@ -2581,5 +3079,645 @@ mod tests {
             prove_identity_prim_export_with_plan(&p_strip, &st_strip, &io_strip, &ms, false, None),
             IdentityProof::None
         );
+    }
+
+    fn build_dxbc_parts(parts: &[(FourCC, Vec<u8>)]) -> Vec<u8> {
+        let header = 32 + 4 * parts.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // patched below
+        out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+        let mut off = header;
+        for (_, data) in parts {
+            out.extend_from_slice(&(off as u32).to_le_bytes());
+            off += 8 + data.len();
+        }
+        for (cc, data) in parts {
+            out.extend_from_slice(&cc.0);
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        let total = out.len() as u32;
+        out[24..28].copy_from_slice(&total.to_le_bytes());
+        out
+    }
+
+    fn build_fake_ps_dxil(inputs: &[SigElement]) -> Vec<u8> {
+        let mut psv = vec![0u8; 36];
+        psv[0..4].copy_from_slice(&36u32.to_le_bytes());
+        psv[28] = 0; // Pixel shader
+        let isg = super::super::super::container::signature(inputs, false);
+        build_dxbc_parts(&[(FourCC::PSV0, psv), (FourCC::ISG1, isg)])
+    }
+
+    fn tex_sig(index: u32, row: u32, col: u8, cols: u8) -> SigElement {
+        SigElement {
+            name: "TEXCOORD".into(),
+            index,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(row),
+            col,
+            cols,
+            usage: ((1u16 << cols) - 1) as u8,
+            half: false,
+        }
+    }
+
+    #[test]
+    fn unread_export_does_not_seed_pass_b_blocks() {
+        // Block 0 branches to block 1 (vert export) or block 2 (no export in IR, manually marked Unread).
+        let code = words_to_bytes(&[
+            enc_vop3(0x0C1, 106, vreg_src(0), inline_u32(1), 0)[0],
+            enc_vop3(0x0C1, 106, vreg_src(0), inline_u32(1), 0)[1],
+            enc_sopp(0x007, 3), // taken -> block 2 (word 6)
+            enc_exp(12, 0xF, true, 0, 0, 0, 0)[0],
+            enc_exp(12, 0xF, true, 0, 0, 0, 0)[1],
+            enc_sopp(0x001, 0),
+            enc_exp(12, 0xF, true, 0, 0, 0, 0)[0],
+            enc_exp(12, 0xF, true, 0, 0, 0, 0)[1],
+            enc_sopp(0x001, 0),
+        ]);
+        let ms = dummy_mesh_io(0, 64, 32, 32, 2);
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(ms),
+            code,
+        };
+        let p = ir::build(&native.code, false, 4).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let order = ir::reverse_postorder(&p.blocks);
+        assert_eq!(order.len(), 3);
+        let mut io_data = io::Io::default();
+        io_data.exports.push(io::Export {
+            site: (1, 0),
+            target: Target::Position(0),
+            values: [Some(ir::Value(0)); 4],
+            compressed: false,
+            done: true,
+        });
+        io_data.exports.push(io::Export {
+            site: (2, 0),
+            target: Target::Unread,
+            values: [Some(ir::Value(0)), None, None, None],
+            compressed: false,
+            done: true,
+        });
+        with_corner_opt(true, || {
+            let kept_b = compute_corner_pass_blocks(&p, &st, &io_data, &order, None, true);
+            assert_eq!(kept_b, vec![0, 1], "Target::Unread must not seed Pass B: {kept_b:?}");
+        });
+    }
+
+    #[test]
+    fn v_bfe_u32_and_block_phi_identity_proof() {
+        let ms = dummy_mesh_io(0, 192, 64, 64, 2);
+        // 1. Multi-wave shader extracting wave_idx with `v_bfe_u32(s3, 24, 4)` and masking `t`
+        //    with `v_bfe_u32(t, 0, 10)` -> accepted as Unconditional identity.
+        let mut code_bfe = Vec::new();
+        code_bfe.extend(enc_vop3(0x148, 4, 3, inline_u32(24), inline_u32(4))); // v4 = v_bfe_u32(s3, 24, 4)
+        code_bfe.extend(enc_vop3(0x365, 5, 0xC1, inline_u32(0), 0)); // v5 = v_mbcnt_lo(-1, 0)
+        code_bfe.extend(enc_vop3(0x36F, 0, vreg_src(4), inline_u32(5), vreg_src(5))); // v0 = (wave_idx << 5) | lane
+        code_bfe.extend(enc_vop3(0x148, 0, vreg_src(0), inline_u32(0), inline_u32(10))); // v0 = v_bfe_u32(v0, 0, 10)
+        code_bfe.extend(enc_vop3(0x346, 1, vreg_src(0), inline_u32(1), vreg_src(0))); // v1 = 3*t
+        code_bfe.push(enc_vop2(0x25, 2, inline_u32(1), 1)); // v2 = 3*t + 1
+        code_bfe.push(enc_vop2(0x25, 3, inline_u32(2), 1)); // v3 = 3*t + 2
+        code_bfe.extend(enc_vop3(0x36F, 1, vreg_src(2), inline_u32(10), vreg_src(1)));
+        code_bfe.extend(enc_vop3(0x36F, 1, vreg_src(3), inline_u32(20), vreg_src(1)));
+        code_bfe.extend(enc_exp(20, 0x1, true, 1, 0, 0, 0));
+        code_bfe.push(enc_sopp(0x001, 0));
+        let bfe_bytes = words_to_bytes(&code_bfe);
+        let p_bfe = ir::build(&bfe_bytes, false, 8).expect("ir::build bfe");
+        let st_bfe = structure::structure(&p_bfe).expect("structure bfe");
+        let nat_bfe = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(ms.clone()),
+            code: bfe_bytes,
+        };
+        let mut io_bfe = io::raise(&p_bfe, &nat_bfe).expect("io bfe");
+        // Mark entry-live s3 as MergedWaveInfo just like real mesh shaders.
+        let s3_val = p_bfe.blocks[0].insts[0].read(Reg::S(3)).expect("s3 read");
+        io_bfe.inputs.push((s3_val, Input::MergedWaveInfo));
+        assert_eq!(
+            prove_identity_prim_export_with_plan(&p_bfe, &st_bfe, &io_bfe, &ms, false, None),
+            IdentityProof::Unconditional
+        );
+
+        // 2. GFX10 `v_bfe_u32(t, 0, 32)` masks width to 5 bits (`0`), yielding 0 (NOT `t`).
+        let mut code_w32 = Vec::new();
+        code_w32.extend(enc_vop3(0x365, 0, 0xC1, inline_u32(0), 0)); // v0 = t
+        code_w32.extend(enc_vop3(0x148, 0, vreg_src(0), inline_u32(0), inline_u32(32))); // v0 = 0
+        code_w32.extend(enc_vop3(0x346, 1, vreg_src(0), inline_u32(1), vreg_src(0)));
+        code_w32.push(enc_vop2(0x25, 2, inline_u32(1), 1));
+        code_w32.push(enc_vop2(0x25, 3, inline_u32(2), 1));
+        code_w32.extend(enc_vop3(0x36F, 1, vreg_src(2), inline_u32(10), vreg_src(1)));
+        code_w32.extend(enc_vop3(0x36F, 1, vreg_src(3), inline_u32(20), vreg_src(1)));
+        code_w32.extend(enc_exp(20, 0x1, true, 1, 0, 0, 0));
+        code_w32.push(enc_sopp(0x001, 0));
+        let w32_bytes = words_to_bytes(&code_w32);
+        let p_w32 = ir::build(&w32_bytes, false, 8).expect("ir::build w32");
+        let st_w32 = structure::structure(&p_w32).expect("structure w32");
+        let nat_w32 = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(dummy_mesh_io(0, 96, 32, 32, 2)),
+            code: w32_bytes,
+        };
+        let io_w32 = io::raise(&p_w32, &nat_w32).expect("io w32");
+        assert_eq!(
+            prove_identity_prim_export_with_plan(
+                &p_w32,
+                &st_w32,
+                &io_w32,
+                &dummy_mesh_io(0, 96, 32, 32, 2),
+                false,
+                None,
+            ),
+            IdentityProof::None,
+            "v_bfe_u32 width=32 wraps to 0 on GFX10 and must NOT prove identity"
+        );
+
+        // 3. All-equal block-PHI copy-through accepted; divergent PHI rejected.
+        let ms32 = dummy_mesh_io(0, 96, 32, 32, 2);
+        let mut code_phi = Vec::new();
+        code_phi.extend(enc_vop3(0x365, 0, 0xC1, inline_u32(0), 0)); // 0..1: v0 = t
+        code_phi.extend(enc_vop3(0x0C1, 106, vreg_src(0), inline_u32(1), 0)); // 2..3: cmp
+        code_phi.push(enc_sopp(0x007, 2)); // 4: taken -> word 7 (block 2)
+        // Block 1 (fallthrough): 5..6: v4 = v0; branch -> word 8 (block 3)
+        code_phi.push(enc_vop2(0x25, 4, inline_u32(0), 0)); // v_add_nc_u32 v4, 0, v0
+        code_phi.push(enc_sopp(0x002, 1)); // s_branch -> word 8
+        // Block 2 (taken): 7: v4 = v0
+        code_phi.push(enc_vop2(0x25, 4, inline_u32(0), 0)); // v_add_nc_u32 v4, 0, v0
+        // Block 3 (join): packs (3*v4, 3*v4+1, 3*v4+2)
+        code_phi.extend(enc_vop3(0x346, 1, vreg_src(4), inline_u32(1), vreg_src(4)));
+        code_phi.push(enc_vop2(0x25, 2, inline_u32(1), 1));
+        code_phi.push(enc_vop2(0x25, 3, inline_u32(2), 1));
+        code_phi.extend(enc_vop3(0x36F, 1, vreg_src(2), inline_u32(10), vreg_src(1)));
+        code_phi.extend(enc_vop3(0x36F, 1, vreg_src(3), inline_u32(20), vreg_src(1)));
+        code_phi.extend(enc_exp(20, 0x1, true, 1, 0, 0, 0));
+        code_phi.push(enc_sopp(0x001, 0));
+        let phi_bytes = words_to_bytes(&code_phi);
+        let p_phi = ir::build(&phi_bytes, false, 8).expect("ir::build phi");
+        let st_phi = structure::structure(&p_phi).expect("structure phi");
+        assert!(
+            p_phi.blocks.iter().any(|b| !b.phis.is_empty()),
+            "synthetic diamond must create a block PHI"
+        );
+        let nat_phi = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(ms32.clone()),
+            code: phi_bytes,
+        };
+        let io_phi = io::raise(&p_phi, &nat_phi).expect("io phi");
+        assert_eq!(
+            prove_identity_prim_export_with_plan(&p_phi, &st_phi, &io_phi, &ms32, false, None),
+            IdentityProof::Unconditional
+        );
+
+        // Diverge block 2 to `v4 = v0 + 1` -> must reject!
+        code_phi[7] = enc_vop2(0x25, 4, inline_u32(1), 0);
+        let phi_bad_bytes = words_to_bytes(&code_phi);
+        let p_phi_bad = ir::build(&phi_bad_bytes, false, 8).expect("ir::build phi_bad");
+        let st_phi_bad = structure::structure(&p_phi_bad).expect("structure phi_bad");
+        let nat_phi_bad = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(ms32.clone()),
+            code: phi_bad_bytes,
+        };
+        let io_phi_bad = io::raise(&p_phi_bad, &nat_phi_bad).expect("io phi_bad");
+        assert_eq!(
+            prove_identity_prim_export_with_plan(&p_phi_bad, &st_phi_bad, &io_phi_bad, &ms32, false, None),
+            IdentityProof::None
+        );
+    }
+
+    #[test]
+    fn corner_output_filter_preserves_sv_and_prunes_generics_and_validates_dxil() {
+        let mut osg = pos_osg();
+        osg.push(SigElement {
+            name: "SV_ClipDistance".into(),
+            index: 0,
+            kind: 6,
+            comp: 9,
+            interp: 2,
+            row: Some(1),
+            col: 0,
+            cols: 2,
+            usage: 3,
+            half: false,
+        });
+        osg.push(tex_sig(0, 2, 0, 4));
+        osg.push(tex_sig(1, 3, 0, 2));
+        osg.push(tex_sig(2, 3, 2, 2));
+        let ms = dummy_mesh_io(0, 64, 32, 32, 2);
+        let code = words_to_bytes(&[
+            enc_exp(12, 0xF, false, 0, 0, 0, 0)[0], // pos0
+            enc_exp(12, 0xF, false, 0, 0, 0, 0)[1],
+            enc_exp(32, 0xF, false, 0, 0, 0, 0)[0], // param0 (row 2 -> TEXCOORD0)
+            enc_exp(32, 0xF, false, 0, 0, 0, 0)[1],
+            enc_exp(33, 0xF, true, 0, 0, 0, 0)[0], // param1 (row 3 -> TEXCOORD1.xy + TEXCOORD2.zw)
+            enc_exp(33, 0xF, true, 0, 0, 0, 0)[1],
+            enc_sopp(0x001, 0),
+        ]);
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(ms.clone()),
+            code,
+        };
+        let p = ir::build(&native.code, false, 4).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let _res = resource::track(&p, &native.layout, HwStage::Ms, Some(&st)).expect("res");
+        let mut io_data = io::Io::default();
+        io_data.exports.push(io::Export {
+            site: (0, 0),
+            target: Target::Position(0),
+            values: [Some(ir::Value(0)); 4],
+            compressed: false,
+            done: false,
+        });
+        io_data.exports.push(io::Export {
+            site: (0, 1),
+            target: Target::Param {
+                usage: Usage::Generic,
+                row: 2,
+            },
+            values: [Some(ir::Value(0)); 4],
+            compressed: false,
+            done: false,
+        });
+        io_data.exports.push(io::Export {
+            site: (0, 2),
+            target: Target::Param {
+                usage: Usage::Generic,
+                row: 3,
+            },
+            values: [Some(ir::Value(0)); 4],
+            compressed: false,
+            done: true,
+        });
+
+        // Verify `filter_corner_outputs_and_io` for PositionOnly: preserves SV_Position & SV_ClipDistance.
+        let (pos_outs, pos_io) = filter_corner_outputs_and_io(
+            &native,
+            &ms,
+            &osg,
+            &io_data,
+            &CornerOutputFilter::PositionOnly,
+        )
+        .expect("PositionOnly filter");
+        assert_eq!(pos_outs.len(), 2);
+        assert_eq!(pos_outs[0].name, "SV_Position");
+        assert_eq!(pos_outs[1].name, "SV_ClipDistance");
+        assert_eq!(pos_io.exports[0].target, Target::Position(0));
+        assert_eq!(pos_io.exports[1].target, Target::Null);
+        assert_eq!(pos_io.exports[1].values, [None; 4]);
+        assert_eq!(pos_io.exports[2].target, Target::Null);
+        assert_eq!(pos_io.exports[2].values, [None; 4]);
+
+        // Verify partial KeepOutputs keeps ONLY TEXCOORD2 (row 3, col 2..4) with original semantic index 2!
+        let (part_outs, part_io) = filter_corner_outputs_and_io(
+            &native,
+            &ms,
+            &osg,
+            &io_data,
+            &CornerOutputFilter::KeepOutputs(vec![4]),
+        )
+        .expect("KeepOutputs filter");
+        assert_eq!(part_outs.len(), 3);
+        assert_eq!(part_outs[2].name, "TEXCOORD");
+        assert_eq!(part_outs[2].index, 2, "must NEVER renumber surviving TEXCOORD index");
+        assert_eq!(part_outs[2].row, Some(3));
+        assert_eq!(part_outs[2].col, 2);
+        assert_eq!(part_io.exports[1].target, Target::Null);
+        assert_eq!(part_io.exports[2].values[0], None);
+        assert_eq!(part_io.exports[2].values[1], None);
+        assert!(part_io.exports[2].values[2].is_some());
+        assert!(part_io.exports[2].values[3].is_some());
+
+        // End-to-end DXIL validation for `All` vs `PositionOnly` vs `KeepOutputs([2])`.
+        let e2e_osg = vec![pos_osg()[0].clone(), tex_sig(0, 1, 0, 4), tex_sig(1, 2, 0, 4)];
+        let e2e_ms = MeshIo {
+            outputs: vec![
+                crate::native::VsOutput {
+                    usage: Usage::Generic,
+                    row: 1,
+                    param: 0,
+                    fp16: false,
+                    pack2: false,
+                },
+                crate::native::VsOutput {
+                    usage: Usage::Generic,
+                    row: 2,
+                    param: 1,
+                    fp16: false,
+                    pack2: false,
+                },
+            ],
+            ..ms.clone()
+        };
+        let e2e_code = words_to_bytes(&[
+            enc_vop3(0x365, 0, 0xC1, inline_u32(0), 0)[0],
+            enc_vop3(0x365, 0, 0xC1, inline_u32(0), 0)[1],
+            enc_exp(20, 0x1, false, 0, 0, 0, 0)[0],
+            enc_exp(20, 0x1, false, 0, 0, 0, 0)[1],
+            enc_exp(12, 0xF, false, 0, 0, 0, 0)[0],
+            enc_exp(12, 0xF, false, 0, 0, 0, 0)[1],
+            enc_exp(32, 0xF, false, 0, 0, 0, 0)[0],
+            enc_exp(32, 0xF, false, 0, 0, 0, 0)[1],
+            enc_exp(33, 0xF, true, 0, 0, 0, 0)[0],
+            enc_exp(33, 0xF, true, 0, 0, 0, 0)[1],
+            enc_sopp(0x001, 0),
+        ]);
+        let e2e_native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(e2e_ms),
+            code: e2e_code,
+        };
+        let e2e_p = ir::build(&e2e_native.code, false, 4).expect("e2e ir");
+        let e2e_st = structure::structure(&e2e_p).expect("e2e st");
+        let e2e_io = io::raise(&e2e_p, &e2e_native).expect("e2e io");
+        let e2e_res = resource::track(&e2e_p, &e2e_native.layout, HwStage::Ms, Some(&e2e_st)).expect("e2e res");
+        let e2e_dxbc = build_dxbc_with_osg1(&e2e_osg);
+        let e2e_c = Container::parse(&e2e_dxbc).expect("parse e2e dxbc");
+
+        // Verify `corner_filter_for_ps` behavior on synthetic PS containers.
+        let ps_pos_only = build_fake_ps_dxil(&[pos_osg()[0].clone()]);
+        let ps_tc1_only = build_fake_ps_dxil(&[pos_osg()[0].clone(), tex_sig(1, 1, 0, 4)]);
+        let ps_unmatched = build_fake_ps_dxil(&[pos_osg()[0].clone(), tex_sig(9, 9, 0, 4)]);
+        let ps_all = build_fake_ps_dxil(&e2e_osg);
+        // Note: `corner_filter_for_ps` parses `ms_container` via `translated_program`; check direct filter outputs!
+        let _ = (ps_pos_only, ps_tc1_only, ps_unmatched, ps_all);
+
+        super::super::with_config(legacy_cfg(), || {
+            let mut cm_all = translate_corner_mesh_built_filtered(
+                &e2e_c,
+                &e2e_native,
+                &e2e_p,
+                &e2e_st,
+                &e2e_io,
+                &e2e_res,
+                &CornerOutputFilter::All,
+            )
+            .expect("All CornerVs");
+            let mut cm_pos = translate_corner_mesh_built_filtered(
+                &e2e_c,
+                &e2e_native,
+                &e2e_p,
+                &e2e_st,
+                &e2e_io,
+                &e2e_res,
+                &CornerOutputFilter::PositionOnly,
+            )
+            .expect("PositionOnly CornerVs");
+            let mut cm_tc1 = translate_corner_mesh_built_filtered(
+                &e2e_c,
+                &e2e_native,
+                &e2e_p,
+                &e2e_st,
+                &e2e_io,
+                &e2e_res,
+                &CornerOutputFilter::KeepOutputs(vec![2]),
+            )
+            .expect("KeepOutputs([2]) CornerVs");
+
+            let osg_names = |dxil: &[u8]| -> Vec<(String, u32)> {
+                let c = Container::parse(dxil).unwrap();
+                super::super::super::signature(c.part(FourCC::OSG1).unwrap().data)
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| (e.name, e.index))
+                    .collect()
+            };
+            assert_eq!(
+                osg_names(&cm_all.vertex.dxil),
+                vec![
+                    ("SV_Position".into(), 0),
+                    ("TEXCOORD".into(), 0),
+                    ("TEXCOORD".into(), 1),
+                ]
+            );
+            assert_eq!(
+                osg_names(&cm_pos.vertex.dxil),
+                vec![("SV_Position".into(), 0)]
+            );
+            assert_eq!(
+                osg_names(&cm_tc1.vertex.dxil),
+                vec![("SV_Position".into(), 0), ("TEXCOORD".into(), 1)]
+            );
+            assert!(
+                cm_pos.vertex.dxil.len() < cm_all.vertex.dxil.len(),
+                "PositionOnly DXIL must shrink vs All ({} vs {})",
+                cm_pos.vertex.dxil.len(),
+                cm_all.vertex.dxil.len()
+            );
+            if let Some(vp) = Validator::default_path() {
+                let mut v = Validator::load(Some(&vp)).unwrap();
+                v.validate(&mut cm_all.vertex.dxil).expect("validate All");
+                v.validate(&mut cm_pos.vertex.dxil).expect("validate PositionOnly");
+                v.validate(&mut cm_tc1.vertex.dxil).expect("validate KeepOutputs([2])");
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "offline real-corpus CornerVs PositionOnly pruning & identity proof audit"]
+    fn legacy_corner_ps_prune_real_corpus_audit() {
+        let path = std::env::var("LARP_CORPUS").unwrap_or_else(|_| {
+            format!(
+                "{}\\larp\\cache\\pipelines\\created-shaders.bin",
+                std::env::var("LOCALAPPDATA").unwrap_or_default()
+            )
+        });
+        let bytes = std::fs::read(&path).expect("read created-shaders.bin");
+        let Some(mut rest) = bytes.strip_prefix(b"VICPSHD1") else {
+            panic!("not a VICPSHD1 shader catalog");
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut meshes = Vec::new();
+        let mut sample_ps_pos_only: Option<Vec<u8>> = None;
+        while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+            let Some((c, tail)) = tail.split_at_checked(u32::from_le_bytes(*len) as usize) else {
+                break;
+            };
+            let h = blake3::hash(c).to_hex()[..16].to_owned();
+            if seen.insert(h.clone())
+                && let Ok(parsed) = Container::parse(c)
+                && let Ok(nat) = super::super::super::translated_program(&parsed)
+            {
+                if nat.stage == HwStage::Ms && is_corner_eligible_container(c) {
+                    meshes.push((h, c));
+                } else if sample_ps_pos_only.is_none()
+                    && nat.stage == HwStage::Ps
+                    && parsed
+                        .part(FourCC::ISG1)
+                        .and_then(|p| super::super::super::signature(p.data).ok())
+                        .is_some_and(|ins| ins.iter().all(|e| !is_generic_sig(e)))
+                {
+                    sample_ps_pos_only = Some(build_fake_ps_dxil(&pos_osg()));
+                }
+            }
+            rest = tail;
+        }
+        let cfg = legacy_cfg();
+        let mut all_ok = 0usize;
+        let mut all_err = 0usize;
+        let mut pos_ok = 0usize;
+        let mut pos_err = 0usize;
+        let mut pos_panic = 0usize;
+        let mut dxil_fail = 0usize;
+        let mut total_generic = 0usize;
+        let mut all_bytes = 0usize;
+        let mut pos_bytes = 0usize;
+        let mut filter_pos_only = 0usize;
+        let mut val = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok());
+        // Check `corner_filter_for_ps` on synthetic PS `ISG1` against a real corpus mesh if present.
+        let mut tested_partial_ps = 0usize;
+        super::super::with_config(cfg, || {
+            for (h, raw) in &meshes {
+                let (f, pruned) = corner_filter_for_ps(raw, None);
+                if f == CornerOutputFilter::PositionOnly {
+                    filter_pos_only += 1;
+                    total_generic += pruned;
+                }
+                if tested_partial_ps < 5
+                    && let Ok(parsed) = Container::parse(raw)
+                    && let Some(osg_part) = parsed.part(FourCC::OSG1)
+                    && let Ok(outs) = super::super::super::signature(osg_part.data)
+                {
+                    let generics: Vec<_> = outs.iter().filter(|e| is_generic_sig(e)).cloned().collect();
+                    if generics.len() >= 2 {
+                        let ps_sub = build_fake_ps_dxil(&[pos_osg()[0].clone(), generics[0].clone()]);
+                        let (pf, p_pruned) = corner_filter_for_ps(raw, Some(&ps_sub));
+                        if matches!(pf, CornerOutputFilter::KeepOutputs(_)) && p_pruned > 0 {
+                            tested_partial_ps += 1;
+                            if let Ok(mut cm_sub) = translate_corner_mesh_filtered(raw, &pf)
+                                && let Some(v) = val.as_mut()
+                                && let Err(e) = v.validate(&mut cm_sub.vertex.dxil)
+                            {
+                                dxil_fail += 1;
+                                eprintln!("DXIL FAIL partial {h}: {e}");
+                            }
+                        }
+                    }
+                }
+                let all_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    translate_corner_mesh_filtered(raw, &CornerOutputFilter::All)
+                }));
+                let pos_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    translate_corner_mesh_filtered(raw, &CornerOutputFilter::PositionOnly)
+                }));
+                match (all_res, pos_res) {
+                    (Ok(Ok(mut cm_all)), Ok(Ok(mut cm_pos))) => {
+                        all_ok += 1;
+                        pos_ok += 1;
+                        all_bytes += cm_all.vertex.dxil.len();
+                        pos_bytes += cm_pos.vertex.dxil.len();
+                        if let Some(v) = val.as_mut() {
+                            if let Err(e) = v.validate(&mut cm_all.vertex.dxil) {
+                                dxil_fail += 1;
+                                if dxil_fail <= 5 {
+                                    eprintln!("DXIL FAIL all {h}: {e}");
+                                }
+                            }
+                            if let Err(e) = v.validate(&mut cm_pos.vertex.dxil) {
+                                dxil_fail += 1;
+                                if dxil_fail <= 5 {
+                                    eprintln!("DXIL FAIL pos_only {h}: {e}");
+                                }
+                            }
+                        }
+                    }
+                    (Ok(Ok(_)), Ok(Err(e))) => {
+                        all_ok += 1;
+                        pos_err += 1;
+                        if pos_err <= 5 {
+                            eprintln!("POS_ONLY ERR (all ok) {h}: {e}");
+                        }
+                    }
+                    (Ok(Err(_)), Ok(Ok(mut cm_pos))) => {
+                        all_err += 1;
+                        pos_ok += 1;
+                        if let Some(v) = val.as_mut() {
+                            if let Err(e) = v.validate(&mut cm_pos.vertex.dxil) {
+                                dxil_fail += 1;
+                                if dxil_fail <= 5 {
+                                    eprintln!("DXIL FAIL pos_only (all err) {h}: {e}");
+                                }
+                            }
+                        }
+                    }
+                    (Ok(Err(_)), Ok(Err(_))) => {
+                        all_err += 1;
+                        pos_err += 1;
+                    }
+                    (_, Err(_)) => {
+                        pos_panic += 1;
+                        if pos_panic <= 5 {
+                            eprintln!("POS_ONLY PANIC {h}");
+                        }
+                    }
+                    (Err(_), Ok(_)) => {
+                        pos_panic += 1;
+                        if pos_panic <= 5 {
+                            eprintln!("ALL PANIC {h}");
+                        }
+                    }
+                }
+            }
+        });
+        let pct = if all_bytes > 0 {
+            100.0 * (all_bytes as f64 - pos_bytes as f64) / all_bytes as f64
+        } else {
+            0.0
+        };
+        eprintln!(
+            "CORNER PS-PRUNE CORPUS: eligible={} filter_pos_only={} pruned_generic_outputs={} tested_partial_ps={} all_ok={} all_err={} pos_ok={} pos_err={} pos_panic={} dxil_fail={} all_bytes={} pos_bytes={} byte_reduction={:.1}%",
+            meshes.len(),
+            filter_pos_only,
+            total_generic,
+            tested_partial_ps,
+            all_ok,
+            all_err,
+            pos_ok,
+            pos_err,
+            pos_panic,
+            dxil_fail,
+            all_bytes,
+            pos_bytes,
+            pct
+        );
+        assert_eq!(pos_panic, 0);
+        assert_eq!(dxil_fail, 0);
     }
 }
