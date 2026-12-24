@@ -4253,6 +4253,7 @@ fn work(
                                     fallback_file: sync_file,
                                     offset: req.offset,
                                     zero_copy: out.len() > IORING_REG_BOUNCE_MAX,
+                                    unbuf_sector: None,
                                     out,
                                     done: 0,
                                     err: None,
@@ -4283,8 +4284,14 @@ fn work(
                                     ioring_file,
                                     fallback_file: sync_file,
                                     offset: range.offset,
-                                    // `zero_copy: true` bypasses `ioring`'s unaligned `reg_bounce`.
+                                    // `FN2-IO.2`: route unbuffered handles through the 4 KiB-aligned registered slab ring
+                                    // (avoiding per-SQE MDL lock/unlock and OS page-cache copies) when enabled.
                                     zero_copy: use_ub || out.len() > IORING_REG_BOUNCE_MAX,
+                                    unbuf_sector: if use_ub && ioring::unbuf_slab_on() {
+                                        entry.state.active_unbuffered(*req_len).map(|(_, s)| s)
+                                    } else {
+                                        None
+                                    },
                                     out,
                                     done: 0,
                                     err: None,
@@ -4316,6 +4323,11 @@ fn work(
                                     fallback_file: sync_file,
                                     offset: req.offset,
                                     zero_copy: true,
+                                    unbuf_sector: if use_ub && ioring::unbuf_slab_on() {
+                                        entry.state.active_unbuffered(out.len()).map(|(_, s)| s)
+                                    } else {
+                                        None
+                                    },
                                     out,
                                     done: 0,
                                     err: None,
@@ -4338,6 +4350,7 @@ fn work(
                                     fallback_file: sync,
                                     offset: loc.offset(),
                                     zero_copy: false,
+                                    unbuf_sector: None,
                                     out: head_out,
                                     done: 0,
                                     err: None,
@@ -4348,6 +4361,7 @@ fn work(
                                     fallback_file: sync,
                                     offset: loc.offset() + loc.head_len() as u64,
                                     zero_copy: true,
+                                    unbuf_sector: None,
                                     out: body_out,
                                     done: 0,
                                     err: None,
@@ -4363,6 +4377,7 @@ fn work(
                                     fallback_file: sync,
                                     offset: loc.offset(),
                                     zero_copy: out.len() > IORING_REG_BOUNCE_MAX,
+                                    unbuf_sector: None,
                                     out,
                                     done: 0,
                                     err: None,
@@ -6234,6 +6249,9 @@ fn unpack(
     out: &mut [u8],
     records: Option<&mut Vec<u8>>,
 ) -> Result<usize, HRESULT> {
+    // FN2-IO.1 route split: only GPU-bound BCPack texture payloads (`tables.is_some() && bc != 0`)
+    // enter the 2-stage Async Compute pipeline (`LARP_GPU_DECOMP=1`); small CPU-destined `.rpf`
+    // metadata/script reads stay directly on zero-bounce SIMD `zlib-rs` into destination.
     if larp_gpu::gpu_decomp::enabled() {
         if tables.is_some()
             && bc != 0
@@ -7375,7 +7393,12 @@ unsafe fn read_unbuffered_aligned_raw(
         };
         let want = (buf_len - done).min(chunk_cap);
         let can_ioring = use_ioring && entry.is_unbuffered_probed() && want > IORING_REG_BOUNCE_MAX;
-        let read_res = if can_ioring {
+        let can_unbuf_slab =
+            use_ioring && entry.is_unbuffered_probed() && ioring::unbuf_slab_on() && sector <= 4096;
+        let read_res = if can_unbuf_slab {
+            let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.add(done), want) };
+            ioring::read_unbuf_slab(ub, &entry.file, chunk, at, sector)
+        } else if can_ioring {
             // SAFETY: `ioring::read_with_fallback` only writes into the disjoint chunk
             // `[done..done + want]` (outside this file's ownership, typed `&mut [u8]`).
             let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.add(done), want) };
@@ -7388,7 +7411,7 @@ unsafe fn read_unbuffered_aligned_raw(
             Ok(0) => return Some(Err(END_OF_FILE)),
             Ok(n) if n > want => return Some(Err(E_FAIL)),
             Ok(n) => {
-                if !can_ioring {
+                if !can_ioring && !can_unbuf_slab {
                     entry.mark_unbuffered_ok();
                 }
                 done += n;

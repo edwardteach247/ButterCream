@@ -116,6 +116,269 @@ static IDLE_ARENA_BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVE_PINNED_BYTES: AtomicU64 = AtomicU64::new(0);
 static BUDGET_RELEASED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+// Clean-room bounded in-flight staging backpressure guard (`WL2-C3` / `FN2-IO.2`).
+// Tracks unique submitted upload buffers (`bp_id`) so multiple cuts inside one
+// 16 MiB arena count as 1 buffer / 16 MiB, and always runs non-blocking
+// `reap_completed` before waiting (outside any user lock) to prevent 16 GB host
+// RAM commit spikes during high-speed `HighwayGlide` bursts.
+const DEFAULT_BP_MAX_BUFFERS_LOW_RAM: usize = 64;
+const DEFAULT_BP_MAX_BYTES_LOW_RAM: u64 = 128 << 20;
+const BP_WAIT_MAX_MS: u64 = 250;
+
+static NEXT_BP_ID: AtomicU64 = AtomicU64::new(1);
+static STAGING_REAPED: AtomicU64 = AtomicU64::new(0);
+static STAGING_BACKPRESSURE_WAITS: AtomicU64 = AtomicU64::new(0);
+static BP_LAST_LOG: AtomicU64 = AtomicU64::new(0);
+static BACKPRESSURE: std::sync::Mutex<BackpressureQueue> =
+    std::sync::Mutex::new(BackpressureQueue::new());
+
+/// Limits enforced by the clean-room staging backpressure guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BackpressureLimits {
+    pub(crate) enabled: bool,
+    pub(crate) max_buffers: usize,
+    pub(crate) max_bytes: u64,
+}
+
+impl BackpressureLimits {
+    const DISABLED: Self = Self {
+        enabled: false,
+        max_buffers: usize::MAX,
+        max_bytes: u64::MAX,
+    };
+}
+
+/// Snapshot of Stage 0 staging backpressure telemetry counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackpressureStats {
+    pub staging_reaped: u64,
+    pub staging_backpressure_waits: u64,
+    pub inflight_buffers: usize,
+    pub inflight_bytes: u64,
+}
+
+/// Computes RAM-tier-scaled backpressure caps (`<= 16 GiB` defaults to `64` buffers / `128 MiB`,
+/// scaling smoothly for `>= 32 GiB` hosts; honors `LARP_STAGING_BACKPRESSURE=0` and `LARP_STAGING_MAX_MB`).
+fn ram_tier_limits(
+    total_ram_bytes: Option<u64>,
+    max_mb_override: Option<u64>,
+    enabled: bool,
+) -> BackpressureLimits {
+    if !enabled {
+        return BackpressureLimits::DISABLED;
+    }
+    const GIB: u64 = 1 << 30;
+    let (mut max_buffers, mut max_bytes) = match total_ram_bytes {
+        Some(r) if r >= 32 * GIB => (192usize, 512u64 << 20),
+        Some(r) if r >= 25 * GIB => (128, 384 << 20),
+        Some(r) if r >= 17 * GIB => (96, 256 << 20),
+        // `<= 16 GiB` or unknown host RAM: conservative low-RAM protection tier.
+        _ => (DEFAULT_BP_MAX_BUFFERS_LOW_RAM, DEFAULT_BP_MAX_BYTES_LOW_RAM),
+    };
+    if let Some(mb) = max_mb_override {
+        let clamped_mb = mb.clamp(16, 4096);
+        max_bytes = clamped_mb << 20;
+        // Scale buffer count proportionally (128 MiB -> 64 buffers).
+        max_buffers = ((clamped_mb / 2) as usize).clamp(16, 512);
+    }
+    BackpressureLimits { enabled: true, max_buffers, max_bytes }
+}
+
+fn parse_bp_enabled(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn parse_bp_max_mb(raw: Option<&str>) -> Option<u64> {
+    let text = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    match text.parse::<u64>() {
+        Ok(mb) => Some(mb),
+        Err(_) => {
+            tracing::warn!(value = text, "LARP_STAGING_MAX_MB: expected integer MiB; using RAM-tier default");
+            None
+        }
+    }
+}
+
+fn current_bp_limits() -> BackpressureLimits {
+    static LIMITS: OnceLock<BackpressureLimits> = OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let enabled = parse_bp_enabled(std::env::var("LARP_STAGING_BACKPRESSURE").ok().as_deref());
+        let max_mb = parse_bp_max_mb(std::env::var("LARP_STAGING_MAX_MB").ok().as_deref());
+        let total_ram = crate::host::total_physical_ram();
+        let limits = ram_tier_limits(total_ram, max_mb, enabled);
+        tracing::info!(
+            enabled = limits.enabled,
+            max_buffers = limits.max_buffers,
+            max_bytes_mib = if limits.enabled { limits.max_bytes >> 20 } else { 0 },
+            total_ram_gib = total_ram.map_or(0, |b| b >> 30),
+            "staging: clean-room backpressure limits (LARP_STAGING_BACKPRESSURE=0 disables, LARP_STAGING_MAX_MB overrides)"
+        );
+        limits
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InFlightStaging {
+    id: u64,
+    bytes: u64,
+    submission: u64,
+}
+
+/// Clean-room bounded queue tracking unique GPU-submitted staging buffers by fence value.
+struct BackpressureQueue {
+    entries: std::collections::VecDeque<InFlightStaging>,
+    inflight_bytes: u64,
+}
+
+impl BackpressureQueue {
+    const fn new() -> Self {
+        Self { entries: std::collections::VecDeque::new(), inflight_bytes: 0 }
+    }
+
+    /// Non-blocking reap of all staging entries whose `submission <= finished`.
+    fn reap_completed(&mut self, finished: u64) -> usize {
+        let mut reaped = 0usize;
+        while let Some(front) = self.entries.front() {
+            if front.submission > finished {
+                break;
+            }
+            let done = self.entries.pop_front().unwrap();
+            self.inflight_bytes = self.inflight_bytes.saturating_sub(done.bytes);
+            reaped += 1;
+        }
+        if reaped > 0 {
+            STAGING_REAPED.fetch_add(reaped as u64, Relaxed);
+        }
+        reaped
+    }
+
+    /// Tracks or advances the GPU completion fence for unique buffer `id`.
+    /// Entries remain ordered ascending by `submission` for `O(1)` head reaping.
+    fn note_submitted(&mut self, id: u64, bytes: u64, submission: u64) {
+        if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
+            let mut item = self.entries[pos];
+            if submission <= item.submission {
+                return;
+            }
+            self.entries.remove(pos);
+            self.inflight_bytes = self.inflight_bytes.saturating_sub(item.bytes);
+            item.bytes = bytes;
+            item.submission = submission;
+            self.insert_sorted(item);
+            return;
+        }
+        self.insert_sorted(InFlightStaging { id, bytes, submission });
+    }
+
+    fn insert_sorted(&mut self, item: InFlightStaging) {
+        let idx = self
+            .entries
+            .iter()
+            .position(|e| e.submission > item.submission)
+            .unwrap_or(self.entries.len());
+        self.entries.insert(idx, item);
+        self.inflight_bytes = self.inflight_bytes.saturating_add(item.bytes);
+    }
+
+    fn remove_id(&mut self, id: u64) {
+        if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
+            let gone = self.entries.remove(pos).unwrap();
+            self.inflight_bytes = self.inflight_bytes.saturating_sub(gone.bytes);
+        }
+    }
+
+    /// Checks cap after always performing a non-blocking `reap_completed`.
+    /// Returns `Ok(())` when allocation fits (or queue is empty so huge single
+    /// uploads never livelock), else `Err(oldest_submission)` to wait on.
+    fn try_reserve(&mut self, bytes: u64, finished: u64, limits: BackpressureLimits) -> Result<(), u64> {
+        self.reap_completed(finished);
+        if !limits.enabled || self.entries.is_empty() {
+            return Ok(());
+        }
+        let next_bufs = self.entries.len() + 1;
+        let next_bytes = self.inflight_bytes.saturating_add(bytes);
+        if next_bufs <= limits.max_buffers && next_bytes <= limits.max_bytes {
+            return Ok(());
+        }
+        Err(self.entries.front().map_or(finished, |e| e.submission))
+    }
+}
+
+/// Non-blocking reap helper for external callers / telemetry checks.
+pub(crate) fn reap_completed(finished: u64) -> usize {
+    BACKPRESSURE.lock().unwrap_or_else(|e| e.into_inner()).reap_completed(finished)
+}
+
+/// Snapshot of clean-room staging backpressure counters.
+pub fn backpressure_stats() -> BackpressureStats {
+    let q = BACKPRESSURE.lock().unwrap_or_else(|e| e.into_inner());
+    BackpressureStats {
+        staging_reaped: STAGING_REAPED.load(Relaxed),
+        staging_backpressure_waits: STAGING_BACKPRESSURE_WAITS.load(Relaxed),
+        inflight_buffers: q.entries.len(),
+        inflight_bytes: q.inflight_bytes,
+    }
+}
+
+/// Enforces the clean-room staging cap OUTSIDE any user lock (`Want::make`).
+/// Always attempts non-blocking `reap_completed` before yielding/waiting up to
+/// [`BP_WAIT_MAX_MS`] so TDRs or unsent producers can never deadlock.
+fn wait_for_backpressure_slot(bytes: u64) {
+    let limits = current_bp_limits();
+    if !limits.enabled {
+        return;
+    }
+    let finished = crate::host::finished();
+    let target = {
+        let mut q = BACKPRESSURE.lock().unwrap_or_else(|e| e.into_inner());
+        match q.try_reserve(bytes, finished, limits) {
+            Ok(()) => {
+                let reaped = STAGING_REAPED.load(Relaxed);
+                let last = BP_LAST_LOG.load(Relaxed);
+                if reaped > 0 && (last == 0 || reaped.saturating_sub(last) >= 64) {
+                    if BP_LAST_LOG.compare_exchange(last, reaped, Relaxed, Relaxed).is_ok() {
+                        tracing::info!(
+                            staging_reaped = reaped,
+                            staging_backpressure_waits = STAGING_BACKPRESSURE_WAITS.load(Relaxed),
+                            inflight_buffers = q.entries.len(),
+                            inflight_bytes_mib = q.inflight_bytes >> 20,
+                            max_buffers = limits.max_buffers,
+                            max_bytes_mib = limits.max_bytes >> 20,
+                            "staging: backpressure reap progress"
+                        );
+                    }
+                }
+                return;
+            }
+            Err(oldest) => oldest,
+        }
+    };
+    STAGING_BACKPRESSURE_WAITS.fetch_add(1, Relaxed);
+    let start = std::time::Instant::now();
+    loop {
+        std::thread::yield_now();
+        let now_fin = crate::host::finished();
+        let mut q = BACKPRESSURE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.try_reserve(bytes, now_fin, limits).is_ok() {
+            return;
+        }
+        if start.elapsed().as_millis() as u64 >= BP_WAIT_MAX_MS {
+            tracing::warn!(
+                target,
+                finished = now_fin,
+                inflight_buffers = q.entries.len(),
+                inflight_bytes_mib = q.inflight_bytes >> 20,
+                staging_reaped = STAGING_REAPED.load(Relaxed),
+                staging_backpressure_waits = STAGING_BACKPRESSURE_WAITS.load(Relaxed),
+                "staging: backpressure grace window elapsed; failing open to avoid stall"
+            );
+            return;
+        }
+        drop(q);
+        std::thread::sleep(std::time::Duration::from_micros(250));
+    }
+}
+
 /// Returns `(total_live_bytes, idle_reusable_arena_bytes)` across all active
 /// [`Staging`] and [`PinnedStaging`] instances (lock-free relaxed snapshot).
 #[inline]
@@ -311,6 +574,8 @@ struct Arena<B = ID3D12Resource> {
     /// Bytes cut since it was last (re)started.
     used: u64,
     usage: Usage,
+    /// Unique identifier for clean-room staging backpressure deduplication.
+    bp_id: u64,
 }
 
 #[derive(Default)]
@@ -471,7 +736,13 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let arena = Some(Arena {
+            buffer: made.buffer,
+            data: made.data,
+            used: 0,
+            usage: Usage::default(),
+            bp_id: NEXT_BP_ID.fetch_add(1, Relaxed),
+        });
         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
             self.arenas.push(arena);
@@ -611,7 +882,13 @@ impl Staging {
                     *made = Some(m);
                     return Err(want(false));
                 }
-                let arena = Some(Arena { buffer: m.buffer, data: m.data, used: 0, usage: Usage::default() });
+                let arena = Some(Arena {
+                    buffer: m.buffer,
+                    data: m.data,
+                    used: 0,
+                    usage: Usage::default(),
+                    bp_id: NEXT_BP_ID.fetch_add(1, Relaxed),
+                });
                 let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
                 if i == self.arenas.len() {
                     self.arenas.push(arena);
@@ -659,9 +936,16 @@ impl Staging {
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
         if let Some(i) = arena {
-            let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            usage.waiting = usage.waiting.saturating_sub(1);
-            usage.sent_in = usage.sent_in.max(number);
+            let a = self.arenas[i].as_mut().unwrap();
+            a.usage.waiting = a.usage.waiting.saturating_sub(1);
+            a.usage.sent_in = a.usage.sent_in.max(number);
+            let bp_id = a.bp_id;
+            let sent_in = a.usage.sent_in;
+            if bp_id != 0 {
+                let mut q = BACKPRESSURE.lock().unwrap_or_else(|e| e.into_inner());
+                q.reap_completed(crate::host::finished());
+                q.note_submitted(bp_id, ARENA, sent_in);
+            }
         }
     }
 
@@ -783,7 +1067,11 @@ fn trim_idle_arenas_with_policy_counted<B>(
         }
         let expired = now.saturating_sub(idle_since) >= policy.keep_ms;
         if expired || remaining_idle > max_idle {
-            released.push(arenas[i].take().unwrap().buffer);
+            let evicted = arenas[i].take().unwrap();
+            if evicted.bp_id != 0 {
+                BACKPRESSURE.lock().unwrap_or_else(|e| e.into_inner()).remove_id(evicted.bp_id);
+            }
+            released.push(evicted.buffer);
             remaining_idle -= 1;
             live_total -= 1;
         } else {
@@ -816,6 +1104,8 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
+        // Clean-room bounded backpressure check executed OUTSIDE any user lock.
+        wait_for_backpressure_slot(bytes);
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         debug_assert!(
             data.is_null() || (data as usize).is_multiple_of(CUT_ALIGN_WIDE as usize),
@@ -824,6 +1114,11 @@ impl Want {
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
+        } else {
+            // Track dedicated `own` buffers until the next GPU submission completes.
+            let id = NEXT_BP_ID.fetch_add(1, Relaxed);
+            let target = crate::host::finished().saturating_add(1);
+            BACKPRESSURE.lock().unwrap_or_else(|e| e.into_inner()).note_submitted(id, bytes, target);
         }
         (self.made)(!self.own, bytes);
         Some(Made { buffer, data, own: self.own, len: bytes })
@@ -1134,6 +1429,7 @@ mod tests {
                 data: std::ptr::null_mut(),
                 used,
                 usage: Usage { waiting: 0, sent_in, idle_since: None },
+                bp_id: 0,
             })
         };
 
@@ -1242,6 +1538,7 @@ mod tests {
                 data: std::ptr::null_mut(),
                 used: ARENA,
                 usage: Usage { waiting: 0, sent_in, idle_since: None },
+                bp_id: 0,
             })
         };
         let ample = TrimPolicy { keep_ms: 60_000, allow_watermark: true, min_idle: 0 };
@@ -1278,6 +1575,7 @@ mod tests {
                 data: std::ptr::null_mut(),
                 used: ARENA,
                 usage: Usage { waiting: 0, sent_in, idle_since: Some(idle_since) },
+                bp_id: 0,
             })
         };
         let ample = TrimPolicy { keep_ms: 300_000, allow_watermark: true, min_idle: 0 };
@@ -1410,5 +1708,94 @@ mod tests {
         }
         ring.reclaim(1);
         assert_eq!((ring.used, ring.read, ring.write), (0, 0, 0));
+    }
+
+    #[test]
+    fn backpressure_ram_tier_scaling_and_overrides() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        // <= 16 GiB (and unknown RAM) default strictly to 64 buffers / 128 MiB.
+        assert_eq!(
+            ram_tier_limits(Some(16 * GIB), None, true),
+            BackpressureLimits { enabled: true, max_buffers: 64, max_bytes: 128 * MIB }
+        );
+        assert_eq!(
+            ram_tier_limits(Some(12 * GIB), None, true),
+            BackpressureLimits { enabled: true, max_buffers: 64, max_bytes: 128 * MIB }
+        );
+        assert_eq!(
+            ram_tier_limits(None, None, true),
+            BackpressureLimits { enabled: true, max_buffers: 64, max_bytes: 128 * MIB }
+        );
+        // >= 32 GiB scales cleanly upward.
+        assert_eq!(
+            ram_tier_limits(Some(32 * GIB), None, true),
+            BackpressureLimits { enabled: true, max_buffers: 192, max_bytes: 512 * MIB }
+        );
+        assert_eq!(
+            ram_tier_limits(Some(64 * GIB), None, true),
+            BackpressureLimits { enabled: true, max_buffers: 192, max_bytes: 512 * MIB }
+        );
+        assert_eq!(
+            ram_tier_limits(Some(24 * GIB), None, true),
+            BackpressureLimits { enabled: true, max_buffers: 96, max_bytes: 256 * MIB }
+        );
+        // Explicit env overrides (`LARP_STAGING_MAX_MB`, `LARP_STAGING_BACKPRESSURE=0`).
+        assert_eq!(
+            ram_tier_limits(Some(32 * GIB), Some(256), true),
+            BackpressureLimits { enabled: true, max_buffers: 128, max_bytes: 256 * MIB }
+        );
+        assert_eq!(
+            ram_tier_limits(Some(16 * GIB), Some(1), true),
+            BackpressureLimits { enabled: true, max_buffers: 16, max_bytes: 16 * MIB }
+        );
+        assert_eq!(ram_tier_limits(Some(16 * GIB), Some(128), false), BackpressureLimits::DISABLED);
+        assert!(parse_bp_enabled(None));
+        assert!(parse_bp_enabled(Some("1")));
+        assert!(!parse_bp_enabled(Some("0")));
+        assert!(!parse_bp_enabled(Some("off")));
+        assert_eq!(parse_bp_max_mb(Some(" 192 ")), Some(192));
+        assert_eq!(parse_bp_max_mb(Some("bogus")), None);
+    }
+
+    #[test]
+    fn backpressure_reaps_nonblocking_dedups_arenas_and_caps_inflight() {
+        const MIB: u64 = 1 << 20;
+        let limits = BackpressureLimits { enabled: true, max_buffers: 4, max_bytes: 32 * MIB };
+        let mut q = BackpressureQueue::new();
+
+        // Single huge upload when queue is empty never livelocks.
+        assert_eq!(q.try_reserve(64 * MIB, 0, limits), Ok(()));
+
+        // Multiple cuts into the SAME arena id deduplicate to 1 buffer / 16 MiB.
+        q.note_submitted(100, 16 * MIB, 5);
+        q.note_submitted(100, 16 * MIB, 7);
+        assert_eq!(q.entries.len(), 1);
+        assert_eq!(q.inflight_bytes, 16 * MIB);
+
+        // Second 16 MiB arena hits exact 32 MiB cap.
+        q.note_submitted(101, 16 * MIB, 9);
+        assert_eq!(q.entries.len(), 2);
+        assert_eq!(q.inflight_bytes, 32 * MIB);
+        // Third arena must wait on oldest unfinished submission (7), NOT 9.
+        assert_eq!(q.try_reserve(16 * MIB, 6, limits), Err(7));
+
+        // Non-blocking reap when finished advances to 7 clears arena 100 and unblocks!
+        assert_eq!(q.reap_completed(7), 1);
+        assert_eq!(q.entries.len(), 1);
+        assert_eq!(q.inflight_bytes, 16 * MIB);
+        assert_eq!(q.try_reserve(16 * MIB, 7, limits), Ok(()));
+
+        // Reaping 9 drains the rest cleanly.
+        assert_eq!(q.reap_completed(9), 1);
+        assert_eq!(q.entries.len(), 0);
+        assert_eq!(q.inflight_bytes, 0);
+
+        // Buffer-count cap (even for tiny buffers) triggers backpressure cleanly.
+        let count_limits = BackpressureLimits { enabled: true, max_buffers: 2, max_bytes: 128 * MIB };
+        q.note_submitted(200, 1 * MIB, 10);
+        q.note_submitted(201, 1 * MIB, 11);
+        assert_eq!(q.try_reserve(1 * MIB, 9, count_limits), Err(10));
+        assert_eq!(q.try_reserve(1 * MIB, 10, count_limits), Ok(()));
     }
 }

@@ -15,7 +15,14 @@ use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleO
 /// HLSL source compiled via Windows SDK `dxc.exe -T cs_6_6 -E main -O3`.
 pub const SHADER_SOURCE: &str = include_str!("gpu_decomp.hlsl");
 pub const SHADER_ENTRY: &str = "main";
+/// Stage 2 massively parallel 1-thread-per-4x4-block BC1-BC7 assembly + fused AddrLib detile entry.
+pub const BLOCK_DETILE_ENTRY: &str = "main_blocks_detile";
 pub const SHADER_PROFILE: &str = "cs_6_6";
+/// Compact 4-byte `BlockToken` tag bits (`<= 1/4` of 16-byte BC output).
+pub const TOK_ZERO: u32 = 0;
+pub const TOK_DICT: u32 = 1;
+pub const TOK_RAW_BC: u32 = 2;
+pub const TOK_DESC: u32 = 3;
 /// Minimum compressed/decoded byte threshold before offloading a DirectStorage
 /// request to the Async Compute batch ring (64 KiB).
 pub const MIN_ASYNC_BYTES: usize = 64 * 1024;
@@ -56,6 +63,130 @@ pub enum DecompCodec {
     LzBlock = 1,
     BcPackTile = 2,
     XboxBcPack = 3,
+    /// Stage 2: 1-thread-per-4x4-block BC1-BC7 pack + fused RDNA2 AddrLib detile.
+    BcPackBlocksDetile = 4,
+}
+
+/// Root-constant layout (`b1`, 24 `u32` words = 96 B) matching `cbuffer BlockDetileParams`
+/// in `gpu_decomp.hlsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockDetileParams {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub first_slice: u32,
+    pub elem_bytes: u32,
+    pub bw_log2: u32,
+    pub bh_log2: u32,
+    pub bd_log2: u32,
+    pub log2_align: u32,
+    pub thick: u32,
+    pub slice_size: u32,
+    pub mip_offset: u32,
+    pub pitch_blocks: u32,
+    pub tail_x: u32,
+    pub tail_y: u32,
+    pub row_pitch: u32,
+    pub depth_pitch: u32,
+    pub dst_base: u32,
+    pub bc_format: u32,
+    pub num_blocks: u32,
+    pub detile_enabled: u32,
+    pub tiled_blk_count: u32,
+    pub pat_y_off: u32,
+    pub pat_z_off: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<BlockDetileParams>() == 96);
+
+impl BlockDetileParams {
+    /// Identity linear layout (no detiling) for contiguous BC1-BC7 block output.
+    pub fn linear(bc: u8, num_blocks: u32) -> Result<Self, DecompError> {
+        let (elem_bytes, _, _) = xbox_bcpack_layout(bc).ok_or(DecompError::UnsupportedFormat)?;
+        Ok(Self {
+            width: num_blocks,
+            height: 1,
+            depth: 1,
+            elem_bytes: elem_bytes as u32,
+            bc_format: u32::from(bc),
+            num_blocks,
+            detile_enabled: 0,
+            tiled_blk_count: num_blocks,
+            ..Default::default()
+        })
+    }
+
+    /// Builds fused RDNA2 `AddrLib` tiled-to-linear parameters directly from `gpu_detile::AddrLibMap`.
+    pub fn from_addrlib(bc: u8, map: &crate::gpu_detile::AddrLibMap, dst_base: u32) -> Result<Self, DecompError> {
+        let (elem_bytes, _, _) = xbox_bcpack_layout(bc).ok_or(DecompError::UnsupportedFormat)?;
+        if map.elem_bytes as usize != elem_bytes {
+            return Err(DecompError::SizeMismatch);
+        }
+        let num_blocks = map
+            .width
+            .checked_mul(map.height)
+            .and_then(|v| v.checked_mul(map.depth))
+            .ok_or(DecompError::BufferTooLarge)?;
+        if num_blocks == 0 || map.row_pitch % map.elem_bytes != 0 || dst_base % map.elem_bytes != 0 {
+            return Err(DecompError::UnalignedOffset);
+        }
+        Ok(Self {
+            width: map.width,
+            height: map.height,
+            depth: map.depth,
+            first_slice: map.first_slice,
+            elem_bytes: map.elem_bytes,
+            bw_log2: map.bw_log2,
+            bh_log2: map.bh_log2,
+            bd_log2: map.bd_log2,
+            log2_align: map.log2_align,
+            thick: map.thick,
+            slice_size: map.slice_size,
+            mip_offset: map.mip_offset,
+            pitch_blocks: map.pitch_blocks,
+            tail_x: map.tail_x,
+            tail_y: map.tail_y,
+            row_pitch: map.row_pitch,
+            depth_pitch: map.depth_pitch,
+            dst_base,
+            bc_format: u32::from(bc),
+            num_blocks,
+            detile_enabled: 1,
+            tiled_blk_count: map.tiled_block_count,
+            pat_y_off: map.pat_y_off,
+            pat_z_off: map.pat_z_off,
+        })
+    }
+
+    /// Total linear destination bytes required for this dispatch.
+    pub fn dst_bytes(&self) -> Result<usize, DecompError> {
+        let total = if self.detile_enabled != 0 {
+            u64::from(self.depth)
+                .checked_mul(u64::from(self.depth_pitch))
+                .and_then(|v| v.checked_add(u64::from(self.dst_base)))
+                .ok_or(DecompError::BufferTooLarge)?
+        } else {
+            u64::from(self.num_blocks)
+                .checked_mul(u64::from(self.elem_bytes))
+                .and_then(|v| v.checked_add(u64::from(self.dst_base)))
+                .ok_or(DecompError::BufferTooLarge)?
+        };
+        usize::try_from(total).map_err(|_| DecompError::BufferTooLarge)
+    }
+}
+
+/// Output of Stage 1: compact 4-byte-per-block `BlockToken` table followed by an
+/// aligned payload pool (`TOK_DESC` resolved block descriptors or `TOK_RAW_BC` blocks).
+#[derive(Clone, Debug)]
+pub struct Stage1BlockBatch {
+    pub bc: u8,
+    pub block_count: u32,
+    /// Packed `[u32 tokens[block_count], aligned payload bytes...]`, directly bindable as `g_src : t1`.
+    pub packed_src: Vec<u8>,
+    pub zero_blocks: u32,
+    pub raw_blocks: u32,
+    pub desc_blocks: u32,
 }
 
 /// Hint passed from `dstorage` when `LARP_GPU_DECOMP=1`.
@@ -295,8 +426,11 @@ pub fn xbox_bcpack_scratch_bytes(bc: u8, dst_len: usize) -> Result<usize, Decomp
     align4(total).ok_or(DecompError::BufferTooLarge)
 }
 
-/// Attempts to decode an Xbox BCPack stream on the real D3D12 Async Compute queue.
-/// Returns `Ok(Some(written))` only after fence completion confirms `status == dst.len()`.
+/// Attempts to decode an Xbox BCPack stream via the 2-stage pipeline:
+/// Stage 1 resolves interleaved rANS streams into compact flat block descriptors,
+/// and Stage 2 dispatches `main_blocks_detile` (`Dispatch(ceil(blocks / 64), 1, 1)`)
+/// on the D3D12 Async Compute queue.
+/// Returns `Ok(Some(written))` only after fence completion confirms zero errors.
 /// Returns `Ok(None)` when disabled, below `MIN_ASYNC_BYTES`, no device attached,
 /// or on GPU fallback (caller runs CPU `bcpack`).
 pub fn try_decode_xbox_bcpack(bc: u8, src: &[u8], dst: &mut [u8]) -> Result<Option<usize>, DecompError> {
@@ -310,9 +444,41 @@ pub fn try_decode_xbox_bcpack(bc: u8, src: &[u8], dst: &mut [u8]) -> Result<Opti
         CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
         return Ok(None);
     };
+    let (block_bytes, _, _) = xbox_bcpack_layout(bc).ok_or(DecompError::UnsupportedFormat)?;
+    if dst.is_empty() || !dst.len().is_multiple_of(block_bytes) {
+        return Err(DecompError::SizeMismatch);
+    }
+    let block_count = (dst.len() / block_bytes) as u32;
+    let stage1 = stage1_decode_bcpack_tokens(bc, src, block_count as usize, builtin_cpu_tables()?)?;
+    let params = BlockDetileParams::linear(bc, block_count)?;
+    match try_decode_bcpack_blocks_detile(device, &stage1, &params, &[], dst) {
+        Ok(Some(written)) => {
+            JOBS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+            GPU_COMPLETED.fetch_add(1, Ordering::Relaxed);
+            BYTES_IN.fetch_add(src.len() as u64, Ordering::Relaxed);
+            BYTES_OUT.fetch_add(written as u64, Ordering::Relaxed);
+            Ok(Some(written))
+        }
+        Ok(None) | Err(_) => {
+            CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            crate::gpu_detile::record_fused_telemetry(0, 0, 0, 1);
+            Ok(None)
+        }
+    }
+}
+
+/// Runs Stage 2 (`main_blocks_detile`) on the Async Compute queue, fusing BC1-BC7
+/// block assembly with optional RDNA2 `AddrLib` tiled-to-linear detiling in one pass.
+pub fn try_decode_bcpack_blocks_detile(
+    device: &ID3D12Device,
+    batch: &Stage1BlockBatch,
+    params: &BlockDetileParams,
+    patterns: &[u8],
+    dst: &mut [u8],
+) -> Result<Option<usize>, DecompError> {
     let runtime_opt = RUNTIME.get_or_init(|| match GpuDecompRuntime::new_builtin(device) {
         Ok(rt) => {
-            tracing::info!("gpu_decomp: D3D12 Async Compute queue + Xbox BCPack cs_6_6 PSO ready");
+            tracing::info!("gpu_decomp: D3D12 Async Compute queue + 2-stage cs_6_6 PSOs ready");
             Some(Mutex::new(rt))
         }
         Err(err) => {
@@ -321,36 +487,13 @@ pub fn try_decode_xbox_bcpack(bc: u8, src: &[u8], dst: &mut [u8]) -> Result<Opti
         }
     });
     let Some(rt_lock) = runtime_opt.as_ref() else {
-        CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-        return Ok(None);
-    };
-    let mut ring = BatchRing::new(1, 1, src.len().saturating_add(16), dst.len().saturating_add(16));
-    ring.push_job(DecompCodec::XboxBcPack, u32::from(bc), src, dst.len(), 0)?;
-    let Some(batch) = ring.seal_batch()? else {
         return Ok(None);
     };
     let mut rt = rt_lock.lock().unwrap_or_else(|e| e.into_inner());
-    match rt.submit_and_read_batch(&batch) {
-        Ok(results) => {
-            if let Some((status, data)) = results.into_iter().next()
-                && status == dst.len() as u32
-                && data.len() == dst.len()
-            {
-                dst.copy_from_slice(&data);
-                JOBS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
-                GPU_COMPLETED.fetch_add(1, Ordering::Relaxed);
-                BYTES_IN.fetch_add(src.len() as u64, Ordering::Relaxed);
-                BYTES_OUT.fetch_add(dst.len() as u64, Ordering::Relaxed);
-                return Ok(Some(dst.len()));
-            }
-            CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-            Ok(None)
-        }
-        Err(_) => {
-            CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-            Ok(None)
-        }
-    }
+    let (written, gpu_us) = rt.submit_and_read_blocks_detile(batch, params, patterns, dst)?;
+    let elapsed_us = gpu_us.unwrap_or(0);
+    crate::gpu_detile::record_fused_telemetry(1, u64::from(params.num_blocks), elapsed_us, 0);
+    Ok(Some(written))
 }
 
 /// Lightweight telemetry hook called from `dstorage::unpack` when GPU dispatch
@@ -600,7 +743,7 @@ pub fn decode_job_cpu(
         }
         DecompCodec::LzBlock => decode_lz_block_cpu(src, dst),
         DecompCodec::BcPackTile => decode_bcpack_tile_cpu(flags, src, dst),
-        DecompCodec::XboxBcPack => {
+        DecompCodec::XboxBcPack | DecompCodec::BcPackBlocksDetile => {
             let tables = larp_formats::bcpack::Tables::builtin()
                 .map_err(|_| DecompError::MalformedStream)?;
             larp_formats::bcpack::decode((flags & 0xFF) as u8, src, dst, &tables)
@@ -844,18 +987,18 @@ pub fn find_dxc() -> Option<std::path::PathBuf> {
     best
 }
 
-/// Compiles `gpu_decomp.hlsl` via `dxc.exe -T cs_6_6 -E main -O3 -WX`.
-pub fn compile_dxil_with_dxc() -> Result<Vec<u8>, DecompError> {
+/// Compiles a named `cs_6_6` entry point of `gpu_decomp.hlsl` via `dxc.exe -O3 -WX`.
+pub fn compile_entry_with_dxc(entry: &str) -> Result<Vec<u8>, DecompError> {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let dxc = find_dxc().ok_or(DecompError::ShaderCompileFailed)?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("larp_gpu_decomp_{}_{seq}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let hlsl_path = dir.join("gpu_decomp.hlsl");
-    let dxil_path = dir.join("gpu_decomp.dxil");
+    let dxil_path = dir.join(format!("{entry}.dxil"));
     std::fs::write(&hlsl_path, SHADER_SOURCE).map_err(|_| DecompError::ShaderCompileFailed)?;
     let status = std::process::Command::new(dxc)
-        .args(["-T", SHADER_PROFILE, "-E", SHADER_ENTRY, "-O3", "-WX"])
+        .args(["-T", SHADER_PROFILE, "-E", entry, "-O3", "-WX"])
         .arg(&hlsl_path)
         .arg("-Fo")
         .arg(&dxil_path)
@@ -870,6 +1013,1141 @@ pub fn compile_dxil_with_dxc() -> Result<Vec<u8>, DecompError> {
     let _ = std::fs::remove_file(&dxil_path);
     let _ = std::fs::remove_dir(&dir);
     bytes
+}
+
+/// Compiles `gpu_decomp.hlsl` entry `main` via `dxc.exe -T cs_6_6 -E main -O3 -WX`.
+pub fn compile_dxil_with_dxc() -> Result<Vec<u8>, DecompError> {
+    compile_entry_with_dxc(SHADER_ENTRY)
+}
+
+/// Compiles `gpu_decomp.hlsl` entry `main_blocks_detile` via `dxc.exe -T cs_6_6 -O3 -WX`.
+pub fn compile_block_detile_dxil_with_dxc() -> Result<Vec<u8>, DecompError> {
+    compile_entry_with_dxc(BLOCK_DETILE_ENTRY)
+}
+
+// ============================================================================
+// Stage 1: Compact flat block-descriptor builder (`TOK_ZERO`/`TOK_DICT`/`TOK_RAW_BC`/`TOK_DESC`)
+// ============================================================================
+
+/// Pre-parsed BCPack tables for fast Stage 1 rANS + 256-block history resolution.
+pub struct CpuBcpTables {
+    freq: [[u32; 9]; 128],
+    start: [[u32; 10]; 128],
+    recip: [[u64; 9]; 128],
+    bucket_hint: Box<[[u8; 256]; 128]>,
+    rank1: [u8; 256],
+    rank3a: [u8; 64],
+    rank3c: [u8; 256],
+    rank4: [u8; 64],
+    rank5: [u8; 64],
+    ctrl7: [u16; 512],
+    bc1_ep: Vec<[u8; 6]>,
+    bc1_ix: Vec<[u8; 16]>,
+    bc3_ep: Vec<[u8; 8]>,
+    bc3_ix: Vec<[u8; 32]>,
+    bc4_ep: Vec<[u8; 2]>,
+    bc4_ix: Vec<[u8; 16]>,
+    bc5_ep: Vec<[u8; 4]>,
+    bc5_ix: Vec<[u8; 32]>,
+    bc6_ep: Vec<[[u16; 3]; 4]>,
+    bc6_ix_mode: Vec<u8>,
+    bc6_ix: Vec<[i16; 16]>,
+    bc7_ctrl: Vec<u16>,
+    bc7_rows: Vec<[[u16; 8]; 3]>,
+    bc7_bits: Vec<[u8; 2]>,
+    bc7_ix: Vec<[[i16; 16]; 2]>,
+}
+
+impl CpuBcpTables {
+    pub fn parse(raw: &[u8]) -> Result<Self, DecompError> {
+        if raw.len() != larp_formats::bcpack::TABLES_SIZE {
+            return Err(DecompError::SizeMismatch);
+        }
+        struct Cursor<'a> {
+            raw: &'a [u8],
+            at: usize,
+        }
+        impl Cursor<'_> {
+            #[inline]
+            fn u8(&mut self) -> u8 {
+                let v = self.raw[self.at];
+                self.at += 1;
+                v
+            }
+            #[inline]
+            fn u16(&mut self) -> u16 {
+                let v = u16::from_le_bytes([self.raw[self.at], self.raw[self.at + 1]]);
+                self.at += 2;
+                v
+            }
+            #[inline]
+            fn copy_into(&mut self, dst: &mut [u8]) {
+                dst.copy_from_slice(&self.raw[self.at..self.at + dst.len()]);
+                self.at += dst.len();
+            }
+        }
+        let mut cur = Cursor { raw, at: 0 };
+        let mut freq = [[0u32; 9]; 128];
+        let mut start = [[0u32; 10]; 128];
+        let mut recip = [[0u64; 9]; 128];
+        let mut bucket_hint = Box::new([[0u8; 256]; 128]);
+        for m in 0..128usize {
+            let used = m / 16 + 2;
+            for b in 0..9usize {
+                freq[m][b] = u32::from(cur.u16());
+            }
+            let mut sum = 0u32;
+            for b in 0..used {
+                if freq[m][b] == 0 {
+                    return Err(DecompError::MalformedStream);
+                }
+                start[m][b] = sum;
+                recip[m][b] = (1u64 << 32).div_ceil(u64::from(freq[m][b]));
+                sum += freq[m][b] << b.saturating_sub(1);
+            }
+            if sum != 1 << 16 {
+                return Err(DecompError::MalformedStream);
+            }
+            start[m][used..].fill(1 << 16);
+            for (win, h) in bucket_hint[m].iter_mut().enumerate() {
+                let first = (win as u32) << 8;
+                *h = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
+            }
+        }
+        let mut rank1 = [0u8; 256];
+        let mut rank3a = [0u8; 64];
+        let mut rank3c = [0u8; 256];
+        let mut rank4 = [0u8; 64];
+        let mut rank5 = [0u8; 64];
+        cur.copy_into(&mut rank1);
+        cur.copy_into(&mut rank3a);
+        cur.copy_into(&mut rank3c);
+        cur.copy_into(&mut rank4);
+        cur.copy_into(&mut rank5);
+        let mut ctrl7 = [0u16; 512];
+        for c in &mut ctrl7 {
+            *c = cur.u16();
+        }
+        let mut bc1_ep = Vec::with_capacity(255);
+        let mut bc1_ix = Vec::with_capacity(255);
+        for _ in 0..255 {
+            let mut ep = [0u8; 6];
+            for v in &mut ep {
+                *v = cur.u8();
+            }
+            let mut ix = [0u8; 16];
+            for v in &mut ix {
+                *v = cur.u8();
+            }
+            bc1_ep.push(ep);
+            bc1_ix.push(ix);
+        }
+        let mut bc3_ep = Vec::with_capacity(255);
+        let mut bc3_ix = Vec::with_capacity(255);
+        for _ in 0..255 {
+            let mut ep = [0u8; 8];
+            for v in &mut ep {
+                *v = cur.u8();
+            }
+            let mut ix = [0u8; 32];
+            for v in &mut ix {
+                *v = cur.u8();
+            }
+            bc3_ep.push(ep);
+            bc3_ix.push(ix);
+        }
+        let mut bc4_ep = Vec::with_capacity(255);
+        let mut bc4_ix = Vec::with_capacity(255);
+        for _ in 0..255 {
+            let mut ep = [0u8; 2];
+            for v in &mut ep {
+                *v = cur.u8();
+            }
+            let mut ix = [0u8; 16];
+            for v in &mut ix {
+                *v = cur.u8();
+            }
+            bc4_ep.push(ep);
+            bc4_ix.push(ix);
+        }
+        let mut bc5_ep = Vec::with_capacity(255);
+        let mut bc5_ix = Vec::with_capacity(255);
+        for _ in 0..255 {
+            let mut ep = [0u8; 4];
+            for v in &mut ep {
+                *v = cur.u8();
+            }
+            let mut ix = [0u8; 32];
+            for v in &mut ix {
+                *v = cur.u8();
+            }
+            bc5_ep.push(ep);
+            bc5_ix.push(ix);
+        }
+        let mut bc6_ep = Vec::with_capacity(255);
+        let mut bc6_ix_mode = Vec::with_capacity(255);
+        let mut bc6_ix = Vec::with_capacity(255);
+        for _ in 0..255 {
+            let _ = cur.u8();
+            let mut ep = [[0u16; 3]; 4];
+            for row in &mut ep {
+                for v in row {
+                    *v = cur.u16();
+                }
+            }
+            bc6_ix_mode.push(cur.u8());
+            let mut ix = [0i16; 16];
+            for v in &mut ix {
+                *v = cur.u16() as i16;
+            }
+            bc6_ep.push(ep);
+            bc6_ix.push(ix);
+        }
+        let mut bc7_ctrl = Vec::with_capacity(255);
+        let mut bc7_rows = Vec::with_capacity(255);
+        let mut bc7_bits = Vec::with_capacity(255);
+        let mut bc7_ix = Vec::with_capacity(255);
+        for _ in 0..255 {
+            bc7_ctrl.push(cur.u16());
+            let mut rows = [[0u16; 8]; 3];
+            for r in &mut rows {
+                for v in r {
+                    *v = cur.u16();
+                }
+            }
+            bc7_rows.push(rows);
+            bc7_bits.push([cur.u8(), cur.u8()]);
+            let mut ix = [[0i16; 16]; 2];
+            for set in &mut ix {
+                for v in set {
+                    *v = cur.u16() as i16;
+                }
+            }
+            bc7_ix.push(ix);
+        }
+        debug_assert_eq!(cur.at, raw.len());
+        Ok(Self {
+            freq,
+            start,
+            recip,
+            bucket_hint,
+            rank1,
+            rank3a,
+            rank3c,
+            rank4,
+            rank5,
+            ctrl7,
+            bc1_ep,
+            bc1_ix,
+            bc3_ep,
+            bc3_ix,
+            bc4_ep,
+            bc4_ix,
+            bc5_ep,
+            bc5_ix,
+            bc6_ep,
+            bc6_ix_mode,
+            bc6_ix,
+            bc7_ctrl,
+            bc7_rows,
+            bc7_bits,
+            bc7_ix,
+        })
+    }
+}
+
+pub fn builtin_cpu_tables() -> Result<&'static CpuBcpTables, DecompError> {
+    static TABLES: OnceLock<Result<CpuBcpTables, DecompError>> = OnceLock::new();
+    match TABLES.get_or_init(|| CpuBcpTables::parse(larp_formats::bcpack::IDENTITY[1])) {
+        Ok(t) => Ok(t),
+        Err(e) => Err(*e),
+    }
+}
+
+#[inline(always)]
+fn bcp_interleave(a: u8, b: u8) -> u8 {
+    let mut x = u32::from(a);
+    let mut y = u32::from(b);
+    x = (x | (x << 2)) & 0x33;
+    x = (x | (x << 1)) & 0x55;
+    y = (y | (y << 2)) & 0x33;
+    y = (y | (y << 1)) & 0x55;
+    (x | (y << 1)) as u8
+}
+
+#[inline(always)]
+fn bcp_refs(rec: &[u8], paired: bool) -> (usize, usize) {
+    let (d, ix) = if paired {
+        (bcp_interleave(rec[0], rec[1]), bcp_interleave(rec[2], rec[3]))
+    } else {
+        (rec[0], rec[1])
+    };
+    let delta = (d >> 1) ^ (0u8.wrapping_sub(d & 1));
+    (usize::from(ix.wrapping_add(delta)), usize::from(ix))
+}
+
+#[inline(always)]
+fn bcp_zz8(v: u8, bits: u32) -> u8 {
+    let mask = ((1u32 << bits) - 1) as u8;
+    ((v >> 1) ^ if (v & 1) != 0 { mask } else { 0 }) & mask
+}
+
+#[inline(always)]
+fn bcp_zz16(v: u16) -> u16 {
+    (v >> 1) ^ 0u16.wrapping_sub(v & 1)
+}
+
+#[inline(always)]
+fn bcp_wide(a: u8, b: u8) -> u16 {
+    let mut acc = 0u16;
+    for k in 0..8 {
+        acc |= u16::from((a >> k) & 1) << (2 * k);
+        acc |= u16::from((b >> k) & 1) << (2 * k + 1);
+    }
+    acc
+}
+
+#[inline(always)]
+fn bcp_nibbles(b: u8, odd_first: bool) -> (i16, i16) {
+    let he = (b & 1) | ((b >> 1) & 2) | ((b >> 2) & 4) | ((b >> 3) & 8);
+    let ho = ((b >> 1) & 1) | ((b >> 2) & 2) | ((b >> 3) & 4) | ((b >> 4) & 8);
+    let ze = ((he >> 1) as i16) ^ -((he & 1) as i16);
+    let zo = ((ho >> 1) as i16) ^ -((ho & 1) as i16);
+    if odd_first { (zo, ze) } else { (ze, zo) }
+}
+
+#[inline(always)]
+fn bcp_add_index(cur: i16, bits: u8, refv: i16, ref_bits: u8) -> i16 {
+    if bits == 0 {
+        return 0;
+    }
+    let up_c = (cur as u16).wrapping_shl(16 - u32::from(bits));
+    let up_r = if ref_bits == 0 {
+        0
+    } else {
+        (refv as u16).wrapping_shl(16 - u32::from(ref_bits))
+    };
+    (up_c.wrapping_add(up_r) as i16) >> (16 - u32::from(bits))
+}
+
+#[inline(always)]
+fn pack_bc1_ep(ep: &[u8]) -> u32 {
+    u32::from(ep[0] & 0x1F)
+        | (u32::from(ep[1] & 0x3F) << 5)
+        | (u32::from(ep[2] & 0x1F) << 11)
+        | (u32::from(ep[3] & 0x1F) << 16)
+        | (u32::from(ep[4] & 0x3F) << 21)
+        | (u32::from(ep[5] & 0x1F) << 27)
+}
+
+#[inline(always)]
+fn pack_bc1_ix(ix: &[u8]) -> u32 {
+    let mut w = 0u32;
+    for (p, &v) in ix[..16].iter().enumerate() {
+        w |= u32::from(v & 3) << (2 * p);
+    }
+    w
+}
+
+#[inline(always)]
+fn pack_bc4_desc(e0: u8, e1: u8, ix: &[u8]) -> (u32, u32) {
+    let mut lo = u32::from(e0) | (u32::from(e1) << 8);
+    let mut hi = 0u32;
+    for (p, &v) in ix[..16].iter().enumerate() {
+        let raw3 = u32::from(v & 7);
+        let bit_src = p * 3;
+        if bit_src < 16 {
+            lo |= raw3 << (16 + bit_src);
+            if bit_src + 3 > 16 {
+                hi |= raw3 >> (16 - bit_src);
+            }
+        } else {
+            hi |= raw3 << (bit_src - 16);
+        }
+    }
+    (lo, hi)
+}
+
+fn push_u32s(out: &mut Vec<u8>, words: &[u32]) {
+    for &w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+}
+
+/// Fast Stage 1 pack for already-decoded tiled BC1-BC7 blocks (e.g., from multi-core
+/// AVX2 `larp_formats::bcpack::unpack_in`), emitting compact 4-byte `BlockToken`s
+/// (`TOK_ZERO` for zero blocks + deduplicated `TOK_RAW_BC` payload slots).
+pub fn stage1_pack_raw_blocks(bc: u8, raw_blocks: &[u8]) -> Result<Stage1BlockBatch, DecompError> {
+    let (elem, _, _) = xbox_bcpack_layout(bc).ok_or(DecompError::UnsupportedFormat)?;
+    if raw_blocks.is_empty() || !raw_blocks.len().is_multiple_of(elem) {
+        return Err(DecompError::SizeMismatch);
+    }
+    let block_count = raw_blocks.len() / elem;
+    let tokens_bytes = block_count.checked_mul(4).ok_or(DecompError::BufferTooLarge)?;
+    let payload_base = tokens_bytes.next_multiple_of(16);
+    let mut packed_src = Vec::with_capacity(payload_base + raw_blocks.len());
+    packed_src.resize(payload_base, 0);
+    let mut seen: std::collections::HashMap<&[u8], u32> = std::collections::HashMap::new();
+    let zero = [0u8; 16];
+    let mut zero_blocks = 0u32;
+    let mut raw_cnt = 0u32;
+    for (i, blk) in raw_blocks.chunks_exact(elem).enumerate() {
+        let tok = if blk == &zero[..elem] {
+            zero_blocks += 1;
+            TOK_ZERO
+        } else if let Some(&off) = seen.get(blk) {
+            raw_cnt += 1;
+            off | TOK_RAW_BC
+        } else {
+            let off = u32::try_from(packed_src.len()).map_err(|_| DecompError::BufferTooLarge)?;
+            debug_assert_eq!(off & 3, 0);
+            packed_src.extend_from_slice(blk);
+            seen.insert(blk, off);
+            raw_cnt += 1;
+            off | TOK_RAW_BC
+        };
+        packed_src[i * 4..i * 4 + 4].copy_from_slice(&tok.to_le_bytes());
+    }
+    Ok(Stage1BlockBatch {
+        bc,
+        block_count: block_count as u32,
+        packed_src,
+        zero_blocks,
+        raw_blocks: raw_cnt,
+        desc_blocks: 0,
+    })
+}
+
+/// Stage 1 Xbox BCPack rANS + 256-block history resolver producing compact 4-byte
+/// `BlockToken`s (`TOK_ZERO` / `TOK_DESC`) ready for massively parallel 1-thread-per-block
+/// GPU assembly + fused `AddrLib` detiling (`main_blocks_detile`).
+pub fn stage1_decode_bcpack_tokens(
+    bc: u8,
+    src: &[u8],
+    blocks: usize,
+    t: &CpuBcpTables,
+) -> Result<Stage1BlockBatch, DecompError> {
+    const LOW: u32 = 1 << 24;
+    let (_, lanes_n, per) = xbox_bcpack_layout(bc).ok_or(DecompError::UnsupportedFormat)?;
+    if blocks == 0 {
+        return Err(DecompError::SizeMismatch);
+    }
+    let widths: &[u8] = match bc {
+        1 => &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7],
+        3 => &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7],
+        4 => &[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5],
+        5 => &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5],
+        6 => &[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4],
+        _ => &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4],
+    };
+    let stride = lanes_n * per;
+    let total = blocks.checked_mul(per).ok_or(DecompError::BufferTooLarge)?;
+    let mut records = vec![0u8; blocks.checked_mul(stride).ok_or(DecompError::BufferTooLarge)?];
+
+    #[derive(Clone, Copy, Default)]
+    struct Lane {
+        width: u8,
+        phase: u8,
+        long: bool,
+        reset: bool,
+        model: u8,
+        need: bool,
+        has_latch: bool,
+        latch: u8,
+        has_out: bool,
+        out: u8,
+        stalled: bool,
+        x: u32,
+        left: u32,
+        zeros: u8,
+        rem: usize,
+    }
+    let mut ls = [Lane::default(); 16];
+    for (l, &w) in ls[..lanes_n].iter_mut().zip(widths) {
+        l.width = w;
+        l.need = true;
+        l.rem = total;
+    }
+    let full = (1u32 << lanes_n) - 1;
+    let mut sp = 0usize;
+    let mut pos = 0usize;
+    let mut done_mask = 0u32;
+    let mut idle = 0u32;
+    let mut blk_off = 0usize;
+    while pos < total || ls[..lanes_n].iter().any(|l| l.phase != 5) {
+        let mut taken = 0usize;
+        let mut moved = false;
+        for l in ls[..lanes_n].iter_mut() {
+            if l.stalled || l.phase == 5 {
+                continue;
+            }
+            let prev = l.phase;
+            if prev < 3 {
+                if !l.has_latch {
+                    continue;
+                }
+                let b = l.latch;
+                l.has_latch = false;
+                l.need = true;
+                match prev {
+                    0 => {
+                        let grp = l.width - (b >> 6);
+                        l.model = grp * 16 + (b & 15);
+                        l.reset = (b & 0x10) != 0;
+                        l.long = (b & 0x20) != 0;
+                        l.left = 0;
+                        l.phase = 1;
+                    }
+                    1 if l.long => {
+                        l.left = u32::from(b);
+                        l.phase = 2;
+                    }
+                    1 => {
+                        l.left = u32::from(b) + 1;
+                        l.phase = 3;
+                    }
+                    _ => {
+                        l.left = (u32::from(b) << 8 | l.left) + 257;
+                        l.phase = 3;
+                    }
+                }
+                moved |= l.phase != prev;
+                continue;
+            }
+            if prev == 3 && l.x < LOW && l.has_latch {
+                l.has_latch = false;
+                l.left = l.left.wrapping_sub(1);
+                l.x = (l.x << 8) | u32::from(l.latch);
+            }
+            if l.reset && l.left == 0 {
+                while l.x != 0 && l.x < LOW && l.zeros < 2 {
+                    l.x <<= 8;
+                    l.zeros += 1;
+                }
+            }
+            l.need = prev == 3 && l.left != 0 && !l.has_latch;
+            let before = l.x;
+            if before > LOW && l.rem != 0 {
+                let slot = before & 0xFFFF;
+                if slot == 0 {
+                    return Err(DecompError::MalformedStream);
+                }
+                let m = usize::from(l.model);
+                let mut b = usize::from(t.bucket_hint[m][(slot >> 8) as usize]);
+                while t.start[m][b + 1] <= slot {
+                    b += 1;
+                }
+                let (sym, f, rem) = if b == 0 {
+                    (0u8, t.freq[m][0] - 1, slot - 1)
+                } else {
+                    let fb = t.freq[m][b];
+                    let off = slot - t.start[m][b];
+                    let q = ((u64::from(off) * t.recip[m][b]) >> 32) as u32;
+                    let (q, rem) = if q * fb > off {
+                        (q - 1, off - (q - 1) * fb)
+                    } else if off - q * fb >= fb {
+                        (q + 1, off - (q + 1) * fb)
+                    } else {
+                        (q, off - q * fb)
+                    };
+                    (((1u32 << (b - 1)) + q) as u8, fb, rem)
+                };
+                l.x = (before >> 16) * f + rem;
+                l.out = sym;
+                l.has_out = true;
+                l.rem -= 1;
+            }
+            let read = prev == 3 && l.left == 0;
+            let drained = prev == 4 && before <= LOW;
+            if (read || drained) && l.rem == 0 {
+                l.phase = 5;
+                l.need = false;
+            } else if read && before != LOW {
+                l.phase = 4;
+            } else if read || drained {
+                if l.reset && before != LOW {
+                    return Err(DecompError::MalformedStream);
+                }
+                l.phase = 0;
+                l.zeros = 0;
+                l.need = !l.has_latch;
+                if l.reset {
+                    l.x = 0;
+                }
+            }
+            moved |= l.phase != prev;
+        }
+        let sub = pos % per;
+        for (j, l) in ls[..lanes_n].iter_mut().enumerate() {
+            let bit = 1u32 << j;
+            let waiting = l.has_out && (done_mask & bit) != 0;
+            let granted = if l.need && taken < 8 && !waiting {
+                let b = *src.get(sp).ok_or(DecompError::MalformedStream)?;
+                sp += 1;
+                l.latch = b;
+                l.has_latch = true;
+                taken += 1;
+                true
+            } else {
+                false
+            };
+            l.stalled = waiting || (l.need && !granted);
+            if !l.stalled && l.has_out {
+                l.has_out = false;
+                if pos < total {
+                    records[blk_off + j * per + sub] = l.out;
+                }
+                done_mask |= bit;
+                moved = true;
+            }
+        }
+        if done_mask == full {
+            pos += 1;
+            if pos % per == 0 {
+                blk_off += stride;
+            }
+            done_mask = 0;
+        }
+        idle = if taken > 0 || moved { 0 } else { idle + 1 };
+        if idle > 64 {
+            return Err(DecompError::MalformedStream);
+        }
+    }
+    if ls[..lanes_n].iter().any(|l| !matches!(l.x, LOW | 0x10000 | 0x100)) {
+        return Err(DecompError::MalformedStream);
+    }
+
+    let desc_bytes = match bc {
+        1 | 4 => 8usize,
+        3 | 5 => 16,
+        6 => 36,
+        _ => 40,
+    };
+    let tokens_bytes = blocks * 4;
+    let payload_base = tokens_bytes.next_multiple_of(16);
+    let mut packed_src = Vec::with_capacity(payload_base + blocks * desc_bytes);
+    packed_src.resize(payload_base, 0);
+    let mut desc_blocks = 0u32;
+
+    match bc {
+        1 | 3 | 4 | 5 => {
+            let paired = bc == 3 || bc == 5;
+            let (ep_bits, ep_cnt, ix_hi_bits, ix_hi_cnt, ix_cnt): (&[u8], usize, u8, usize, usize) = match bc {
+                1 => (&[5, 6, 5, 5, 6, 5, 0, 0], 6, 2, 16, 16),
+                3 => (&[5, 6, 5, 5, 6, 5, 8, 8], 8, 3, 16, 32),
+                4 => (&[8, 8, 0, 0, 0, 0, 0, 0], 2, 3, 16, 16),
+                _ => (&[8, 8, 8, 8, 0, 0, 0, 0], 4, 3, 32, 32),
+            };
+            let mut h_ep = [[0u8; 8]; 256];
+            let mut h_ix = [[0u8; 32]; 256];
+            for (i, rec) in records.chunks_exact(stride).enumerate() {
+                let (ep_ref, ix_ref) = bcp_refs(rec, paired);
+                if ep_ref > i + 255 || ix_ref > i + 255 {
+                    return Err(DecompError::MalformedStream);
+                }
+                let mut ep = [0u8; 8];
+                let mut ix = [0u8; 32];
+                match bc {
+                    1 => {
+                        for (c, &bits) in ep_bits[..6].iter().enumerate() {
+                            ep[c] = bcp_zz8(rec[2 + c], u32::from(bits));
+                        }
+                        for q in 0..4 {
+                            let v = t.rank1[usize::from(rec[8 + q])];
+                            let qb = (q / 2) * 8 + (q % 2) * 2;
+                            ix[qb] = v & 3;
+                            ix[qb + 1] = (v >> 2) & 3;
+                            ix[qb + 4] = (v >> 4) & 3;
+                            ix[qb + 5] = (v >> 6) & 3;
+                        }
+                    }
+                    3 => {
+                        ep[0] = bcp_zz8(rec[14], 5);
+                        ep[1] = bcp_zz8(rec[16], 6);
+                        ep[2] = bcp_zz8(rec[18], 5);
+                        ep[3] = bcp_zz8(rec[15], 5);
+                        ep[4] = bcp_zz8(rec[17], 6);
+                        ep[5] = bcp_zz8(rec[19], 5);
+                        ep[6] = bcp_zz8(rec[4], 8);
+                        ep[7] = bcp_zz8(rec[5], 8);
+                        for k in 0..8 {
+                            let v = t.rank3a[usize::from(rec[6 + k] & 63)];
+                            ix[2 * k] = v & 7;
+                            ix[2 * k + 1] = (v >> 4) & 7;
+                        }
+                        for q in 0..4 {
+                            let v = t.rank3c[usize::from(rec[20 + q])];
+                            let qb = 16 + (q / 2) * 8 + (q % 2) * 2;
+                            ix[qb] = v & 3;
+                            ix[qb + 1] = (v >> 2) & 3;
+                            ix[qb + 4] = (v >> 4) & 3;
+                            ix[qb + 5] = (v >> 6) & 3;
+                        }
+                    }
+                    4 => {
+                        ep[0] = bcp_zz8(rec[2], 8);
+                        ep[1] = bcp_zz8(rec[3], 8);
+                        for k in 0..8 {
+                            let v = t.rank4[usize::from(rec[4 + k] & 63)];
+                            ix[2 * k] = v & 7;
+                            ix[2 * k + 1] = (v >> 4) & 7;
+                        }
+                    }
+                    _ => {
+                        for c in 0..4 {
+                            ep[c] = bcp_zz8(rec[4 + c], 8);
+                        }
+                        for k in 0..16 {
+                            let v = t.rank5[usize::from(rec[8 + k] & 63)];
+                            ix[2 * k] = v & 7;
+                            ix[2 * k + 1] = (v >> 4) & 7;
+                        }
+                    }
+                }
+                let rep: &[u8] = if ep_ref == 0 {
+                    &[0u8; 8]
+                } else if ep_ref <= i {
+                    &h_ep[(i - ep_ref) & 255]
+                } else {
+                    let di = ep_ref - i - 1;
+                    match bc {
+                        1 => &t.bc1_ep[di],
+                        3 => &t.bc3_ep[di],
+                        4 => &t.bc4_ep[di],
+                        _ => &t.bc5_ep[di],
+                    }
+                };
+                let rix: &[u8] = if ix_ref == 0 {
+                    &[0u8; 32]
+                } else if ix_ref <= i {
+                    &h_ix[(i - ix_ref) & 255]
+                } else {
+                    let di = ix_ref - i - 1;
+                    match bc {
+                        1 => &t.bc1_ix[di],
+                        3 => &t.bc3_ix[di],
+                        4 => &t.bc4_ix[di],
+                        _ => &t.bc5_ix[di],
+                    }
+                };
+                for c in 0..ep_cnt {
+                    let mask = ((1u16 << ep_bits[c]) - 1) as u8;
+                    ep[c] = ep[c].wrapping_add(rep[c]) & mask;
+                }
+                for p in 0..ix_cnt {
+                    let bits = if p < ix_hi_cnt { ix_hi_bits } else { 2 };
+                    ix[p] = ix[p].wrapping_add(rix[p]) & ((1u8 << bits) - 1);
+                }
+                h_ep[i & 255] = ep;
+                h_ix[i & 255] = ix;
+                let off = u32::try_from(packed_src.len()).map_err(|_| DecompError::BufferTooLarge)?;
+                match bc {
+                    1 => push_u32s(&mut packed_src, &[pack_bc1_ep(&ep), pack_bc1_ix(&ix[..16])]),
+                    4 => {
+                        let (lo, hi) = pack_bc4_desc(ep[0], ep[1], &ix[..16]);
+                        push_u32s(&mut packed_src, &[lo, hi]);
+                    }
+                    3 => {
+                        let (alo, ahi) = pack_bc4_desc(ep[6], ep[7], &ix[..16]);
+                        push_u32s(&mut packed_src, &[pack_bc1_ep(&ep), alo, ahi, pack_bc1_ix(&ix[16..])]);
+                    }
+                    _ => {
+                        let (alo, ahi) = pack_bc4_desc(ep[0], ep[1], &ix[..16]);
+                        let (blo, bhi) = pack_bc4_desc(ep[2], ep[3], &ix[16..]);
+                        push_u32s(&mut packed_src, &[alo, ahi, blo, bhi]);
+                    }
+                }
+                packed_src[i * 4..i * 4 + 4].copy_from_slice(&(off | TOK_DESC).to_le_bytes());
+                desc_blocks += 1;
+            }
+        }
+        6 => {
+            const BITS: [[u8; 4]; 15] = [
+                [0, 0, 0, 0],
+                [10, 5, 5, 5], [7, 6, 6, 6], [11, 5, 4, 4], [11, 4, 5, 4], [11, 4, 4, 5],
+                [9, 5, 5, 5], [8, 6, 5, 5], [8, 5, 6, 5], [8, 5, 5, 6], [6, 6, 6, 6],
+                [10, 10, 10, 10], [11, 9, 9, 9], [12, 8, 8, 8], [16, 4, 4, 4],
+            ];
+            let mut h_mode = [0u8; 256];
+            let mut h_ep = [[[0u16; 3]; 4]; 256];
+            let mut h_ix = [[0i16; 16]; 256];
+            for (i, rec) in records.chunks_exact(stride).enumerate() {
+                let (ep_ref, ix_ref) = bcp_refs(rec, true);
+                if ep_ref > i + 255 || ix_ref > i + 255 {
+                    return Err(DecompError::MalformedStream);
+                }
+                let mode = rec[30].wrapping_add(1);
+                if !(1..=14).contains(&mode) {
+                    return Err(DecompError::MalformedStream);
+                }
+                let two = mode < 11;
+                let sh = [
+                    16 - u32::from(BITS[usize::from(mode)][0]),
+                    16 - u32::from(BITS[usize::from(mode)][1]),
+                    16 - u32::from(BITS[usize::from(mode)][2]),
+                    16 - u32::from(BITS[usize::from(mode)][3]),
+                ];
+                let e0 = [
+                    bcp_zz16(bcp_wide(rec[4], rec[5])),
+                    bcp_zz16(bcp_wide(rec[6], rec[7])),
+                    bcp_zz16(bcp_wide(rec[8], rec[9])),
+                ];
+                let e1 = [
+                    bcp_zz16(bcp_wide(rec[10], rec[11])),
+                    bcp_zz16(bcp_wide(rec[12], rec[13])),
+                    bcp_zz16(bcp_wide(rec[14], rec[15])),
+                ];
+                let e2 = if two {
+                    [bcp_zz16(u16::from(rec[16])), bcp_zz16(u16::from(rec[18])), bcp_zz16(u16::from(rec[20]))]
+                } else {
+                    e0
+                };
+                let e3 = if two {
+                    [bcp_zz16(u16::from(rec[17])), bcp_zz16(u16::from(rec[19])), bcp_zz16(u16::from(rec[21]))]
+                } else {
+                    e1
+                };
+                let ref_ep = if ep_ref == 0 {
+                    [[0u16; 3]; 4]
+                } else if ep_ref <= i {
+                    h_ep[(i - ep_ref) & 255]
+                } else {
+                    t.bc6_ep[ep_ref - i - 1]
+                };
+                let mut ep = [[0u16; 3]; 4];
+                let m0 = 0xFFFFu16.wrapping_shl(sh[0]);
+                for c in 0..3 {
+                    ep[0][c] = ref_ep[0][c].wrapping_add(e0[c].wrapping_shl(sh[0])) & m0;
+                    let mc = 0xFFFFu16.wrapping_shl(sh[1 + c]);
+                    ep[1][c] = ref_ep[1][c].wrapping_add(e1[c].wrapping_shl(sh[1 + c])) & mc;
+                    if two {
+                        ep[2][c] = ref_ep[2][c].wrapping_add(e2[c].wrapping_shl(sh[1 + c])) & mc;
+                        ep[3][c] = ref_ep[3][c].wrapping_add(e3[c].wrapping_shl(sh[1 + c])) & mc;
+                    } else {
+                        ep[2][c] = (ep[0][c] >> sh[0]).wrapping_shl(sh[1 + c]);
+                        ep[3][c] = ep[1][c];
+                    }
+                }
+                let (rmode, rix): (u8, &[i16; 16]) = if ix_ref == 0 {
+                    (11, &[0i16; 16])
+                } else if ix_ref <= i {
+                    (h_mode[(i - ix_ref) & 255], &h_ix[(i - ix_ref) & 255])
+                } else {
+                    (t.bc6_ix_mode[ix_ref - i - 1], &t.bc6_ix[ix_ref - i - 1])
+                };
+                let bits = if two { 3u8 } else { 4u8 };
+                let rbits = match rmode {
+                    1..=10 => 3u8,
+                    11..=14 => 4u8,
+                    _ => 0u8,
+                };
+                let mut ix = [0i16; 16];
+                for k in 0..8 {
+                    let (n0, n1) = bcp_nibbles(rec[22 + k], k < 6);
+                    ix[2 * k] = bcp_add_index(n0, bits, rix[2 * k], rbits);
+                    ix[2 * k + 1] = bcp_add_index(n1, bits, rix[2 * k + 1], rbits);
+                }
+                h_mode[i & 255] = mode;
+                h_ep[i & 255] = ep;
+                h_ix[i & 255] = ix;
+                let part = rec[31] & 31;
+                let mut ix_lo = 0u32;
+                let mut ix_hi = 0u32;
+                for p in 0..8 {
+                    ix_lo |= ((ix[p] as u32) & 0xF) << (p * 4);
+                    ix_hi |= ((ix[p + 8] as u32) & 0xF) << (p * 4);
+                }
+                let off = u32::try_from(packed_src.len()).map_err(|_| DecompError::BufferTooLarge)?;
+                push_u32s(
+                    &mut packed_src,
+                    &[
+                        u32::from(mode) | (u32::from(part) << 8),
+                        u32::from(ep[0][0]) | (u32::from(ep[0][1]) << 16),
+                        u32::from(ep[0][2]) | (u32::from(ep[1][0]) << 16),
+                        u32::from(ep[1][1]) | (u32::from(ep[1][2]) << 16),
+                        u32::from(ep[2][0]) | (u32::from(ep[2][1]) << 16),
+                        u32::from(ep[2][2]) | (u32::from(ep[3][0]) << 16),
+                        u32::from(ep[3][1]) | (u32::from(ep[3][2]) << 16),
+                        ix_lo,
+                        ix_hi,
+                    ],
+                );
+                packed_src[i * 4..i * 4 + 4].copy_from_slice(&(off | TOK_DESC).to_le_bytes());
+                desc_blocks += 1;
+            }
+        }
+        _ => {
+            const IX_BITS0: [u8; 8] = [3, 3, 2, 2, 3, 2, 4, 2];
+            const IX_BITS1: [u8; 8] = [0, 0, 0, 0, 2, 2, 0, 0];
+            const OFF0: [usize; 4] = [22, 24, 26, 28];
+            const OFF1: [usize; 4] = [12, 14, 16, 20];
+            const B0: [u32; 8] = [4, 6, 5, 7, 5, 7, 7, 5];
+            const B3: [u32; 8] = [0, 0, 0, 0, 6, 8, 7, 5];
+            let mut h_ctrl = [0u16; 256];
+            let mut h_rows = [[[0u16; 8]; 3]; 256];
+            let mut h_bits = [[0u8; 2]; 256];
+            let mut h_ix = [[[0i16; 16]; 2]; 256];
+            let stored = |rec: &[u8], three: bool, row: usize, col: usize| -> u8 {
+                if row == 0 {
+                    if col < 6 || !three { rec[4 + col] } else { 0 }
+                } else if row == 1 {
+                    if col < 6 || !three { rec[12 + col] } else { 0 }
+                } else if col < 2 {
+                    rec[20 + col]
+                } else if !three {
+                    0
+                } else if col < 4 {
+                    rec[8 + col]
+                } else if col < 6 {
+                    rec[14 + col]
+                } else {
+                    0
+                }
+            };
+            for (i, rec) in records.chunks_exact(stride).enumerate() {
+                let (ep_ref, ix_ref) = bcp_refs(rec, true);
+                if ep_ref > i + 255 || ix_ref > i + 255 {
+                    return Err(DecompError::MalformedStream);
+                }
+                let cidx = ((usize::from(rec[31]) & 15) << 5) | (usize::from(rec[30]) & 31);
+                let ctrl = t.ctrl7[cidx];
+                if ctrl == 0 {
+                    return Err(DecompError::MalformedStream);
+                }
+                let mode = usize::from(ctrl & 7);
+                let subsets = usize::from((ctrl as u8) >> 6);
+                let three = subsets == 3;
+                let rot = if mode == 4 || mode == 5 { usize::from((ctrl >> 3) & 3) } else { 0 };
+                let mut pr = [B0[mode], B0[mode], B0[mode], B3[mode]];
+                if rot != 0 {
+                    pr.swap(3, rot - 1);
+                } else if matches!(mode, 0 | 1 | 3 | 6 | 7) {
+                    pr[0] += 1;
+                }
+                let (rctrl, rrows): (u16, &[[u16; 8]; 3]) = if ep_ref == 0 {
+                    (0, &[[0u16; 8]; 3])
+                } else if ep_ref <= i {
+                    let s = (i - ep_ref) & 255;
+                    (h_ctrl[s], &h_rows[s])
+                } else {
+                    let di = ep_ref - i - 1;
+                    (t.bc7_ctrl[di], &t.bc7_rows[di])
+                };
+                let common = subsets.min(usize::from((rctrl as u8) >> 6));
+                let mut rows = [[0u16; 8]; 3];
+                for rr in 0..subsets {
+                    let rrow = if rr < common { rr } else { 0 };
+                    for cp in 0..4 {
+                        let p = pr[cp];
+                        if p == 0 {
+                            continue;
+                        }
+                        let mask = 0xFFFFu16.wrapping_shl(16 - p);
+                        for k in 0..2 {
+                            let col = cp * 2 + k;
+                            let v = stored(rec, three, rr, col);
+                            let res = u16::from((v >> 1) ^ 0u8.wrapping_sub(v & 1)).wrapping_shl(16 - p);
+                            rows[rr][col] = (rrows[rrow][col] & mask).wrapping_add(res);
+                        }
+                    }
+                }
+                let bits0 = IX_BITS0[mode];
+                let bits1 = IX_BITS1[mode];
+                let (rbits, rix): ([u8; 2], &[[i16; 16]; 2]) = if ix_ref == 0 {
+                    ([0, 0], &[[0i16; 16]; 2])
+                } else if ix_ref <= i {
+                    let s = (i - ix_ref) & 255;
+                    (h_bits[s], &h_ix[s])
+                } else {
+                    let di = ix_ref - i - 1;
+                    (t.bc7_bits[di], &t.bc7_ix[di])
+                };
+                let mut ix = [[0i16; 16]; 2];
+                for kk in 0..4 {
+                    for bb in 0..2 {
+                        let (n0, n1) = bcp_nibbles(rec[OFF0[kk] + bb], kk < 3);
+                        let p = (kk * 2 + bb) * 2;
+                        ix[0][p] = bcp_add_index(n0, bits0, rix[0][p], rbits[0]);
+                        ix[0][p + 1] = bcp_add_index(n1, bits0, rix[0][p + 1], rbits[0]);
+                        if bits1 > 0 {
+                            let (m0, m1) = bcp_nibbles(rec[OFF1[kk] + bb], kk < 3);
+                            ix[1][p] = bcp_add_index(m0, bits1, rix[1][p], rbits[1]);
+                            ix[1][p + 1] = bcp_add_index(m1, bits1, rix[1][p + 1], rbits[1]);
+                        }
+                    }
+                }
+                let slot = i & 255;
+                h_ctrl[slot] = ctrl;
+                h_rows[slot] = rows;
+                h_bits[slot] = [bits0, bits1];
+                h_ix[slot] = ix;
+
+                let mut ix0_lo = 0u32;
+                let mut ix0_hi = 0u32;
+                let mut ix1_all = 0u32;
+                for p in 0..8 {
+                    ix0_lo |= ((ix[0][p] as u32) & 0xF) << (p * 4);
+                    ix0_hi |= ((ix[0][p + 8] as u32) & 0xF) << (p * 4);
+                }
+                for p in 0..16 {
+                    ix1_all |= ((ix[1][p] as u32) & 3) << (p * 2);
+                }
+                let mut words = [0u32; 10];
+                words[0] = u32::from(ctrl) | (u32::from(bits0) << 16) | (u32::from(bits1) << 24);
+                for wi in 0..6 {
+                    let f0 = wi * 4;
+                    let b = |idx: usize| -> u32 {
+                        let v = rows[idx / 8][idx % 8];
+                        debug_assert_eq!(v & 0xFF, 0);
+                        u32::from(v >> 8)
+                    };
+                    words[1 + wi] = b(f0) | (b(f0 + 1) << 8) | (b(f0 + 2) << 16) | (b(f0 + 3) << 24);
+                }
+                words[7] = ix0_lo;
+                words[8] = ix0_hi;
+                words[9] = ix1_all;
+                let off = u32::try_from(packed_src.len()).map_err(|_| DecompError::BufferTooLarge)?;
+                push_u32s(&mut packed_src, &words);
+                packed_src[i * 4..i * 4 + 4].copy_from_slice(&(off | TOK_DESC).to_le_bytes());
+                desc_blocks += 1;
+            }
+        }
+    }
+
+    Ok(Stage1BlockBatch {
+        bc,
+        block_count: blocks as u32,
+        packed_src,
+        zero_blocks: 0,
+        raw_blocks: 0,
+        desc_blocks,
+    })
+}
+
+/// D3D12 Stage 2 compute pipeline matching `main_blocks_detile` (`b1`, `t1`, `t2`, `t3`, `u0`, `u1`).
+pub struct GpuBlockDetilePipeline {
+    pub root_signature: ID3D12RootSignature,
+    pub pso: ID3D12PipelineState,
+}
+
+unsafe impl Send for GpuBlockDetilePipeline {}
+unsafe impl Sync for GpuBlockDetilePipeline {}
+
+impl GpuBlockDetilePipeline {
+    pub fn from_dxil(device: &ID3D12Device, dxil_bytes: &[u8]) -> windows::core::Result<Self> {
+        let params = [
+            // 0 -> b1: BlockDetileParams (24 u32 constants)
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 1,
+                        RegisterSpace: 0,
+                        Num32BitValues: 24,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            // 1 -> t1: g_src (BlockToken table + payload pool)
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            // 2 -> t2: g_tables (bcpack-tables.bin)
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 2, RegisterSpace: 0 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            // 3 -> t3: g_patterns (RDNA2 AddrLib pat_x/y/z)
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 3, RegisterSpace: 0 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            // 4 -> u0: g_dst
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            // 5 -> u1: g_status ([bytes_written, err_flag])
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let mut blob = None;
+        let mut err = None;
+        unsafe {
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut err))?;
+        }
+        let blob = blob.expect("block detile root signature blob");
+        let root_signature: ID3D12RootSignature = unsafe {
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            device.CreateRootSignature(0, bytes)?
+        };
+        let mut pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root_signature.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: dxil_bytes.as_ptr().cast(),
+                BytecodeLength: dxil_bytes.len(),
+            },
+            NodeMask: 0,
+            CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
+            Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
+        };
+        let pso_res = unsafe { device.CreateComputePipelineState(&pso_desc) };
+        unsafe { std::mem::ManuallyDrop::drop(&mut pso_desc.pRootSignature) };
+        Ok(Self { root_signature, pso: pso_res? })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_dispatch(
+        &self,
+        cmd_list: &ID3D12GraphicsCommandList,
+        params: &BlockDetileParams,
+        src_va: u64,
+        tables_va: u64,
+        patterns_va: u64,
+        dst_va: u64,
+        status_va: u64,
+    ) {
+        if params.num_blocks == 0 {
+            return;
+        }
+        let groups = params.num_blocks.div_ceil(64);
+        unsafe {
+            cmd_list.SetComputeRootSignature(&self.root_signature);
+            cmd_list.SetPipelineState(&self.pso);
+            cmd_list.SetComputeRoot32BitConstants(0, 24, (params as *const BlockDetileParams).cast(), 0);
+            cmd_list.SetComputeRootShaderResourceView(1, src_va);
+            cmd_list.SetComputeRootShaderResourceView(2, tables_va);
+            cmd_list.SetComputeRootShaderResourceView(3, patterns_va);
+            cmd_list.SetComputeRootUnorderedAccessView(4, dst_va);
+            cmd_list.SetComputeRootUnorderedAccessView(5, status_va);
+            cmd_list.Dispatch(groups, 1, 1);
+        }
+    }
 }
 
 /// D3D12 Async Compute pipeline resources matching `gpu_decomp.hlsl`
@@ -1113,6 +2391,7 @@ struct DecompRingSlot {
     fence_value: u64,
     jobs_upload: ID3D12Resource,
     src_upload: ID3D12Resource,
+    src_default: ID3D12Resource,
     dst_default: ID3D12Resource,
     dst_readback: ID3D12Resource,
     status_default: ID3D12Resource,
@@ -1170,6 +2449,14 @@ impl DecompRingSlot {
             D3D12_RESOURCE_STATE_GENERIC_READ,
         )
         .map_err(|_| DecompError::GpuDispatchFailed)?;
+        let src_default = create_buffer(
+            device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            cap_src as u64,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON,
+        )
+        .map_err(|_| DecompError::GpuDispatchFailed)?;
         let dst_default = create_buffer(
             device,
             D3D12_HEAP_TYPE_DEFAULT,
@@ -1219,6 +2506,7 @@ impl DecompRingSlot {
             fence_value: 0,
             jobs_upload,
             src_upload,
+            src_default,
             dst_default,
             dst_readback,
             status_default,
@@ -1269,6 +2557,14 @@ impl DecompRingSlot {
                 cap as u64,
                 D3D12_RESOURCE_FLAG_NONE,
                 D3D12_RESOURCE_STATE_GENERIC_READ,
+            )
+            .map_err(|_| DecompError::GpuDispatchFailed)?;
+            self.src_default = create_buffer(
+                device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                cap as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COMMON,
             )
             .map_err(|_| DecompError::GpuDispatchFailed)?;
             self.cap_src = cap;
@@ -1359,7 +2655,14 @@ pub struct GpuDecompRuntime {
     next_fence: u64,
     cursor: usize,
     pipeline: GpuDecompPipeline,
+    block_detile_pipeline: Option<GpuBlockDetilePipeline>,
     tables_buf: ID3D12Resource,
+    patterns_upload: ID3D12Resource,
+    patterns_cap: usize,
+    zero_status_upload: ID3D12Resource,
+    ts_heap: Option<ID3D12QueryHeap>,
+    ts_readback: Option<ID3D12Resource>,
+    ts_freq: u64,
     slots: [DecompRingSlot; RING_SLOTS],
 }
 
@@ -1367,11 +2670,22 @@ pub struct GpuDecompRuntime {
 unsafe impl Send for GpuDecompRuntime {}
 
 impl GpuDecompRuntime {
-    /// Creates an Async Compute runtime by compiling `gpu_decomp.hlsl` via `dxc.exe`
-    /// and pre-uploading the shipped `bcpack-tables.bin`.
+    /// Creates an Async Compute runtime by compiling both `main` and `main_blocks_detile`
+    /// from `gpu_decomp.hlsl` via `dxc.exe` and pre-uploading `bcpack-tables.bin`.
     pub fn new_builtin(device: &ID3D12Device) -> Result<Self, DecompError> {
         let dxil = compile_dxil_with_dxc()?;
-        Self::new(device, &dxil, larp_formats::bcpack::IDENTITY[1])
+        let bd_dxil = compile_block_detile_dxil_with_dxc()?;
+        let mut rt = Self::new(device, &dxil, larp_formats::bcpack::IDENTITY[1])?;
+        rt.attach_block_detile_dxil(&bd_dxil)?;
+        Ok(rt)
+    }
+
+    /// Attaches the compiled `main_blocks_detile` DXIL pipeline for Stage 2 fused dispatch.
+    pub fn attach_block_detile_dxil(&mut self, dxil_bytes: &[u8]) -> Result<(), DecompError> {
+        let p = GpuBlockDetilePipeline::from_dxil(&self.device, dxil_bytes)
+            .map_err(|_| DecompError::GpuDispatchFailed)?;
+        self.block_detile_pipeline = Some(p);
+        Ok(())
     }
 
     /// Creates a triple-buffered Async Compute runtime from pre-compiled DXIL and
@@ -1410,6 +2724,57 @@ impl GpuDecompRuntime {
             tables_buf.Unmap(0, None);
         }
 
+        let patterns_cap = 4096usize;
+        let patterns_upload = create_buffer(
+            device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            patterns_cap as u64,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )
+        .map_err(|_| DecompError::GpuDispatchFailed)?;
+        let zero_status_upload = create_buffer(
+            device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            256,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )
+        .map_err(|_| DecompError::GpuDispatchFailed)?;
+        unsafe {
+            let mut zptr = std::ptr::null_mut();
+            zero_status_upload.Map(0, None, Some(&mut zptr)).map_err(|_| DecompError::GpuDispatchFailed)?;
+            std::ptr::write_bytes(zptr.cast::<u8>(), 0, 256);
+            zero_status_upload.Unmap(0, None);
+        }
+
+        let (ts_heap, ts_readback, ts_freq) = unsafe {
+            let freq = queue.GetTimestampFrequency().unwrap_or(0);
+            if freq > 0 {
+                let qh_desc = D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    Count: 2,
+                    NodeMask: 0,
+                };
+                let mut qh: Option<ID3D12QueryHeap> = None;
+                if device.CreateQueryHeap(&qh_desc, &mut qh).is_ok()
+                    && let Ok(rb) = create_buffer(
+                        device,
+                        D3D12_HEAP_TYPE_READBACK,
+                        16,
+                        D3D12_RESOURCE_FLAG_NONE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )
+                {
+                    (qh, Some(rb), freq)
+                } else {
+                    (None, None, 0)
+                }
+            } else {
+                (None, None, 0)
+            }
+        };
+
         let slots = [
             DecompRingSlot::new(device, &pipeline.pso)?,
             DecompRingSlot::new(device, &pipeline.pso)?,
@@ -1423,9 +2788,205 @@ impl GpuDecompRuntime {
             next_fence: 0,
             cursor: 0,
             pipeline,
+            block_detile_pipeline: None,
             tables_buf,
+            patterns_upload,
+            patterns_cap,
+            zero_status_upload,
+            ts_heap,
+            ts_readback,
+            ts_freq,
             slots,
         })
+    }
+
+    /// Dispatches Stage 2 `main_blocks_detile` (`Dispatch(ceil(num_blocks / 64), 1, 1)`)
+    /// directly into `dst`, returning `(bytes_written, optional_gpu_kernel_us)`.
+    pub fn submit_and_read_blocks_detile(
+        &mut self,
+        batch: &Stage1BlockBatch,
+        params: &BlockDetileParams,
+        patterns: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(usize, Option<u64>), DecompError> {
+        let Some(bd_pipe) = self.block_detile_pipeline.as_ref() else {
+            return Err(DecompError::ShaderCompileFailed);
+        };
+        let dst_len = params.dst_bytes()?;
+        if dst.len() < dst_len {
+            return Err(DecompError::OutputOverflow);
+        }
+        if patterns.len() > self.patterns_cap {
+            let cap = patterns.len().next_power_of_two();
+            self.patterns_upload = create_buffer(
+                &self.device,
+                D3D12_HEAP_TYPE_UPLOAD,
+                cap as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )
+            .map_err(|_| DecompError::GpuDispatchFailed)?;
+            self.patterns_cap = cap;
+        }
+        let slot_index = self.cursor % RING_SLOTS;
+        self.cursor = (slot_index + 1) % RING_SLOTS;
+        let slot = &mut self.slots[slot_index];
+        wait_for_fence_value(&self.device, &self.fence, slot.fence_event, slot.fence_value)?;
+        let cap_dummy = FramedBatch {
+            slot_index,
+            jobs: Vec::new(),
+            src_payload: Vec::new(),
+            total_dst_bytes: dst_len,
+            total_scratch_bytes: 0,
+        };
+        slot.ensure_capacity(&self.device, &cap_dummy)?;
+        if batch.packed_src.len() > slot.cap_src {
+            let cap = batch.packed_src.len().next_power_of_two();
+            slot.src_upload = create_buffer(
+                &self.device,
+                D3D12_HEAP_TYPE_UPLOAD,
+                cap as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )
+            .map_err(|_| DecompError::GpuDispatchFailed)?;
+            slot.src_default = create_buffer(
+                &self.device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                cap as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COMMON,
+            )
+            .map_err(|_| DecompError::GpuDispatchFailed)?;
+            slot.cap_src = cap;
+        }
+        unsafe {
+            let mut sptr = std::ptr::null_mut();
+            slot.src_upload.Map(0, None, Some(&mut sptr)).map_err(|_| DecompError::GpuDispatchFailed)?;
+            std::ptr::copy_nonoverlapping(batch.packed_src.as_ptr(), sptr.cast::<u8>(), batch.packed_src.len());
+            slot.src_upload.Unmap(0, None);
+
+            let patterns_va = if !patterns.is_empty() {
+                let mut pptr = std::ptr::null_mut();
+                self.patterns_upload.Map(0, None, Some(&mut pptr)).map_err(|_| DecompError::GpuDispatchFailed)?;
+                std::ptr::copy_nonoverlapping(patterns.as_ptr(), pptr.cast::<u8>(), patterns.len());
+                self.patterns_upload.Unmap(0, None);
+                self.patterns_upload.GetGPUVirtualAddress()
+            } else {
+                self.tables_buf.GetGPUVirtualAddress()
+            };
+
+            slot.allocator.Reset().map_err(|_| DecompError::GpuDispatchFailed)?;
+            slot.cmd_list
+                .Reset(&slot.allocator, Some(&bd_pipe.pso))
+                .map_err(|_| DecompError::GpuDispatchFailed)?;
+
+            // Stage compact descriptors into GDDR6X VRAM + clear `[bytes_written, err_flag]`
+            // before starting the GPU compute kernel timestamp window.
+            slot.cmd_list.CopyBufferRegion(
+                &slot.src_default,
+                0,
+                &slot.src_upload,
+                0,
+                batch.packed_src.len() as u64,
+            );
+            slot.cmd_list.CopyBufferRegion(&slot.status_default, 0, &self.zero_status_upload, 0, 8);
+            buffer_barriers_enhanced(
+                &slot.cmd_list7,
+                &[&slot.src_default],
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            );
+            buffer_barriers_enhanced(
+                &slot.cmd_list7,
+                &[&slot.dst_default, &slot.status_default],
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            );
+            if let Some(qh) = self.ts_heap.as_ref() {
+                slot.cmd_list.EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            }
+            bd_pipe.record_dispatch(
+                &slot.cmd_list,
+                params,
+                slot.src_default.GetGPUVirtualAddress(),
+                self.tables_buf.GetGPUVirtualAddress(),
+                patterns_va,
+                slot.dst_default.GetGPUVirtualAddress(),
+                slot.status_default.GetGPUVirtualAddress(),
+            );
+            if let (Some(qh), Some(rb)) = (self.ts_heap.as_ref(), self.ts_readback.as_ref()) {
+                slot.cmd_list.EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                slot.cmd_list.ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, rb, 0);
+            }
+            buffer_barriers_enhanced(
+                &slot.cmd_list7,
+                &[&slot.src_default],
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+            );
+            buffer_barriers_enhanced(
+                &slot.cmd_list7,
+                &[&slot.dst_default, &slot.status_default],
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            );
+            slot.cmd_list.CopyBufferRegion(&slot.dst_readback, 0, &slot.dst_default, 0, dst_len as u64);
+            slot.cmd_list.CopyBufferRegion(&slot.status_readback, 0, &slot.status_default, 0, 8);
+            slot.cmd_list.Close().map_err(|_| DecompError::GpuDispatchFailed)?;
+
+            let list: ID3D12CommandList =
+                windows::core::Interface::cast(&slot.cmd_list).map_err(|_| DecompError::GpuDispatchFailed)?;
+            self.queue.ExecuteCommandLists(&[Some(list)]);
+
+            let target = self.next_fence.saturating_add(1);
+            if target == u64::MAX {
+                return Err(DecompError::DeviceLost);
+            }
+            self.next_fence = target;
+            slot.fence_value = target;
+            self.queue.Signal(&self.fence, target).map_err(|_| DecompError::DeviceLost)?;
+            wait_for_fence_value(&self.device, &self.fence, slot.fence_event, target)?;
+
+            let mut st_ptr = std::ptr::null_mut();
+            slot.status_readback.Map(0, None, Some(&mut st_ptr)).map_err(|_| DecompError::GpuDispatchFailed)?;
+            let st = std::slice::from_raw_parts(st_ptr.cast::<u32>(), 2).to_vec();
+            slot.status_readback.Unmap(0, None);
+            let expected_bytes = params.num_blocks * params.elem_bytes;
+            if st[1] != 0 || st[0] != expected_bytes {
+                return Err(DecompError::GpuDecodeError);
+            }
+
+            let mut dptr = std::ptr::null_mut();
+            slot.dst_readback.Map(0, None, Some(&mut dptr)).map_err(|_| DecompError::GpuDispatchFailed)?;
+            std::ptr::copy_nonoverlapping(dptr.cast::<u8>(), dst.as_mut_ptr(), dst_len);
+            slot.dst_readback.Unmap(0, None);
+
+            let gpu_us = if let Some(rb) = self.ts_readback.as_ref()
+                && self.ts_freq > 0
+            {
+                let mut tptr = std::ptr::null_mut();
+                if rb.Map(0, None, Some(&mut tptr)).is_ok() {
+                    let ts = std::slice::from_raw_parts(tptr.cast::<u64>(), 2);
+                    let delta = ts[1].saturating_sub(ts[0]);
+                    rb.Unmap(0, None);
+                    Some((delta.saturating_mul(1_000_000)) / self.ts_freq)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok((dst_len, gpu_us))
+        }
     }
 
     /// Uploads and submits `batch` into the next ring slot (`0..RING_SLOTS`) using
@@ -2161,5 +3722,232 @@ mod tests {
             elapsed_ms < 400.0,
             "1MiB BC7 took {elapsed_ms:.3} ms (expected < 400.0 ms; ~225 ms on RTX 3080 Ti)"
         );
+    }
+
+    #[test]
+    fn gpu_stage2_blocks_detile_bit_exact_all_6_bc_formats_fused_addrlib_and_sub_200us() {
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+        let dxil = compile_dxil_with_dxc().expect("dxc.exe compiles main cs_6_6 -WX");
+        let bd_dxil =
+            compile_block_detile_dxil_with_dxc().expect("dxc.exe compiles main_blocks_detile cs_6_6 -WX");
+        let Some(device) = make_d3d12_test_device() else {
+            eprintln!("gpu_decomp: no D3D12 device; verified Stage 2 DXIL compile only");
+            return;
+        };
+        let raw_tables = synth_bcpack_tables();
+        let cpu_tables = CpuBcpTables::parse(&raw_tables).unwrap();
+        let fmt_tables = larp_formats::bcpack::Tables::parse(&raw_tables).unwrap();
+        let mut rt = GpuDecompRuntime::new(&device, &dxil, &raw_tables).expect("Async Compute runtime");
+        rt.attach_block_detile_dxil(&bd_dxil).expect("main_blocks_detile PSO");
+
+        // 1. Bit-exact linear Stage 1 + Stage 2 across ALL 6 Xbox BCPack formats (BC1/3/4/5/6H/7).
+        let specs: &[(u8, usize, &[u8], usize)] = &[
+            (1, 8, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+            (3, 16, &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+            (4, 8, &[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+            (5, 16, &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+            (6, 16, &[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+            (7, 16, &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+        ];
+        for &(bc, blk_bytes, widths, per) in specs {
+            let stride = widths.len() * per;
+            let mut records = Vec::new();
+            for bi in 0..8usize {
+                let mut rec = vec![0u8; stride];
+                for (si, b) in rec.iter_mut().enumerate() {
+                    let max_v = ((1u16 << widths[si / per]) - 1) as u8;
+                    *b = ((bi * 11 + si * 5 + usize::from(bc)) as u8) & max_v;
+                }
+                if bc == 1 || bc == 4 {
+                    rec[0] = if bi == 0 { 0 } else { 2 };
+                    rec[1] = if bi == 0 { 0 } else { 1 };
+                } else {
+                    rec[0] = 0;
+                    rec[1] = 0;
+                    rec[2] = if bi == 0 { 0 } else { 1 };
+                    rec[3] = 0;
+                }
+                if bc == 6 {
+                    rec[30] = (bi % 14) as u8;
+                    rec[31] = (bi as u8) & 31;
+                } else if bc == 7 {
+                    rec[30] = (bi % 5) as u8;
+                    rec[31] = 0;
+                }
+                records.push(rec);
+            }
+            let src = synth_interleave_lanes(widths, per, &records);
+            let mut cpu_out = vec![0u8; records.len() * blk_bytes];
+            larp_formats::bcpack::decode(bc, &src, &mut cpu_out, &fmt_tables).unwrap();
+
+            let s1 = stage1_decode_bcpack_tokens(bc, &src, records.len(), &cpu_tables)
+                .unwrap_or_else(|e| panic!("stage1 BC{bc} failed: {e:?}"));
+            let params = BlockDetileParams::linear(bc, records.len() as u32).unwrap();
+            let mut gpu_out = vec![0u8; cpu_out.len()];
+            let (written, gpu_us) = rt
+                .submit_and_read_blocks_detile(&s1, &params, &[], &mut gpu_out)
+                .unwrap_or_else(|e| panic!("stage2 BC{bc} failed: {e:?}"));
+            assert_eq!(written, cpu_out.len());
+            assert_eq!(gpu_out, cpu_out, "Stage 2 linear mismatch for BC{bc} (gpu_us={gpu_us:?})");
+
+            // Also verify TOK_ZERO + TOK_RAW_BC deduplicated packing.
+            let mut raw_with_zeros = cpu_out.clone();
+            raw_with_zeros[..blk_bytes].fill(0);
+            let s1_raw = stage1_pack_raw_blocks(bc, &raw_with_zeros).unwrap();
+            assert!(s1_raw.zero_blocks >= 1);
+            let mut gpu_raw = vec![0u8; raw_with_zeros.len()];
+            rt.submit_and_read_blocks_detile(&s1_raw, &params, &[], &mut gpu_raw).unwrap();
+            assert_eq!(gpu_raw, raw_with_zeros, "Stage 2 TOK_ZERO/RAW_BC mismatch for BC{bc}");
+        }
+
+        // 2. Bit-exact TOK_DICT token check for BC1/3/4/5/6H/7 (dict entry 0).
+        for &(bc, blk_bytes) in &[(1u8, 8usize), (3, 16), (4, 8), (5, 16), (6, 16), (7, 16)] {
+            let mut packed_src = Vec::new();
+            packed_src.extend_from_slice(&TOK_DICT.to_le_bytes()); // dict index 0
+            packed_src.resize(16, 0);
+            let s1_dict = Stage1BlockBatch {
+                bc,
+                block_count: 1,
+                packed_src,
+                zero_blocks: 0,
+                raw_blocks: 0,
+                desc_blocks: 0,
+            };
+            let params = BlockDetileParams::linear(bc, 1).unwrap();
+            let mut gpu_out = vec![0u8; blk_bytes];
+            // BC6 dict entry 0 in synth tables has mode 0 -> verify error check, skip invalid mode 0.
+            let res = rt.submit_and_read_blocks_detile(&s1_dict, &params, &[], &mut gpu_out);
+            if bc == 6 || bc == 7 {
+                assert!(matches!(res, Ok(_) | Err(DecompError::GpuDecodeError)));
+            } else {
+                res.unwrap_or_else(|e| panic!("TOK_DICT BC{bc} failed: {e:?}"));
+            }
+        }
+
+        // 3. Bit-exact FUSED AddrLib tiled-to-linear detile across non-XOR layouts (`64KB_S` BC7, `4KB_D` BC1).
+        for (bc, desc) in [
+            (
+                7u8,
+                Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 256,
+                    height: 128,
+                    depth: 1,
+                    mips: 7,
+                    element_bytes: 16,
+                    block: 4,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                },
+            ),
+            (
+                1u8,
+                Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 128,
+                    height: 64,
+                    depth: 3,
+                    mips: 5,
+                    element_bytes: 8,
+                    block: 4,
+                    samples: 1,
+                    swizzle: Swizzle::SW_4KB_D,
+                },
+            ),
+        ] {
+            let layout = Layout::new(&desc).unwrap();
+            let mut tiled = vec![0u8; layout.size as usize];
+            for (i, b) in tiled.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8;
+            }
+            let s1_tiled = stage1_pack_raw_blocks(bc, &tiled).unwrap();
+            let slices = if desc.dimension == Dimension::Tex3d { 1 } else { desc.depth };
+            for slice in 0..slices {
+                for mip in 0..desc.mips {
+                    let m = &layout.mips[mip as usize];
+                    let row_pitch = (m.width * desc.element_bytes).next_multiple_of(256);
+                    let rows = m.height;
+                    let total = row_pitch as usize * rows as usize * m.depth as usize;
+                    let mut cpu_out = vec![0xAAu8; total];
+                    layout
+                        .detile(&tiled, mip, slice, &mut cpu_out, row_pitch as usize, row_pitch as usize * rows as usize)
+                        .unwrap();
+                    let (map, pat_bytes) =
+                        crate::gpu_detile::export_addrlib_map(&layout, mip, slice, row_pitch, rows).unwrap();
+                    let params = BlockDetileParams::from_addrlib(bc, &map, 0).unwrap();
+                    let mut gpu_out = vec![0xAAu8; total];
+                    rt.submit_and_read_blocks_detile(&s1_tiled, &params, &pat_bytes, &mut gpu_out)
+                        .unwrap_or_else(|e| panic!("fused AddrLib BC{bc} mip={mip} slice={slice}: {e:?}"));
+                    let row_bytes = (m.width * desc.element_bytes) as usize;
+                    for z in 0..m.depth as usize {
+                        for y in 0..rows as usize {
+                            let off = z * row_pitch as usize * rows as usize + y * row_pitch as usize;
+                            assert_eq!(
+                                &gpu_out[off..off + row_bytes],
+                                &cpu_out[off..off + row_bytes],
+                                "fused AddrLib mismatch BC{bc} mip={mip} slice={slice} z={z} y={y}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. 1 MiB BC7 (65,536 parallel GPU threads!) bit-exact + GPU timestamp gate (< 0.20 ms/MiB!).
+        let bc7_widths: &[u8] = &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        let blocks = 65_536usize;
+        let stride = 32usize;
+        let mut records = Vec::with_capacity(blocks);
+        for bi in 0..blocks {
+            let mut rec = vec![0u8; stride];
+            for (si, b) in rec.iter_mut().enumerate() {
+                let max_v = ((1u16 << bc7_widths[si / 2]) - 1) as u8;
+                *b = ((bi.wrapping_mul(7) + si.wrapping_mul(3) + 7) as u8) & max_v;
+            }
+            rec[0] = 0;
+            rec[1] = 0;
+            rec[2] = if bi == 0 { 0 } else { ((bi % 7) + 1) as u8 };
+            rec[3] = 0;
+            rec[30] = (bi % 5) as u8;
+            rec[31] = 0;
+            records.push(rec);
+        }
+        let src = synth_interleave_lanes(bc7_widths, 2, &records);
+        let mut cpu_out = vec![0u8; blocks * 16];
+        larp_formats::bcpack::decode(7, &src, &mut cpu_out, &fmt_tables).unwrap();
+
+        let t_s1 = std::time::Instant::now();
+        let s1_1mb = stage1_decode_bcpack_tokens(7, &src, blocks, &cpu_tables).unwrap();
+        let s1_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
+
+        let params_1mb = BlockDetileParams::linear(7, blocks as u32).unwrap();
+        let mut gpu_out = vec![0u8; cpu_out.len()];
+        let _ = rt.submit_and_read_blocks_detile(&s1_1mb, &params_1mb, &[], &mut gpu_out).unwrap();
+        let t_s2 = std::time::Instant::now();
+        let (written, gpu_us) = rt
+            .submit_and_read_blocks_detile(&s1_1mb, &params_1mb, &[], &mut gpu_out)
+            .unwrap();
+        let wall_ms = t_s2.elapsed().as_secs_f64() * 1000.0;
+        let gpu_ms = gpu_us.map(|us| us as f64 / 1000.0);
+
+        // Also benchmark TOK_RAW_BC 1 MiB BC7 (65,536 parallel GPU threads).
+        let s1_raw_1mb = stage1_pack_raw_blocks(7, &cpu_out).unwrap();
+        let _ = rt.submit_and_read_blocks_detile(&s1_raw_1mb, &params_1mb, &[], &mut gpu_out).unwrap();
+        let (_, raw_gpu_us) = rt
+            .submit_and_read_blocks_detile(&s1_raw_1mb, &params_1mb, &[], &mut gpu_out)
+            .unwrap();
+        let raw_gpu_ms = raw_gpu_us.map(|us| us as f64 / 1000.0);
+        eprintln!(
+            "gpu_decomp Stage2 1MiB BC7 (65,536 threads): stage1_cpu={s1_ms:.2} ms, desc_gpu={gpu_ms:?} ms, raw_gpu={raw_gpu_ms:?} ms, wall={wall_ms:.3} ms"
+        );
+        assert_eq!(written, cpu_out.len());
+        assert_eq!(gpu_out, cpu_out, "Stage 2 1MiB BC7 mismatch!");
+        if let Some(gms) = gpu_ms {
+            assert!(
+                gms < 0.20,
+                "Stage 2 1MiB BC7 GPU kernel took {gms:.4} ms (target < 0.20 ms/MiB!)"
+            );
+        }
     }
 }

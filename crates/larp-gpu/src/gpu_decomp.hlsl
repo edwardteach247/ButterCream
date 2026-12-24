@@ -1,12 +1,14 @@
 // Batched D3D12 Async Compute decompression shader (SM 6.6, cs_6_6).
 //
-// Dispatched with 1 threadgroup (64 lanes) per independent compressed block job.
-// Supports four deterministic codecs mirrored bit-for-bit in `gpu_decomp.rs`
-// (and `CODEC_XBOX_BCPACK` mirrored bit-for-bit against `larp_formats::bcpack`):
-//   0 = CODEC_RAW_COPY     (parallel 64-lane word copy + tail bytes)
-//   1 = CODEC_LZ_BLOCK     (LZ4-style block stream: token, varlen ext, u16 offset)
-//   2 = CODEC_BCPACK_TILE  (tiled BC1/4 8B or BC2/3/5/6H/7 16B block unpack)
-//   3 = CODEC_XBOX_BCPACK  (full Xbox BCPack 12/16-lane rANS + BC1/3/4/5/6H/7 decode)
+// Dispatched with 1 threadgroup (64 lanes) per independent compressed block job (`main`),
+// or 1 thread per 4x4 BC1-BC7 block (`main_blocks_detile`, `Dispatch(ceil(num_blocks / 64), 1, 1)`).
+// Supports five deterministic codecs mirrored bit-for-bit in `gpu_decomp.rs`
+// (and `CODEC_XBOX_BCPACK` / `CODEC_BCPACK_BLOCKS_DETILE` mirrored bit-for-bit against `larp_formats::bcpack`):
+//   0 = CODEC_RAW_COPY             (parallel 64-lane word copy + tail bytes)
+//   1 = CODEC_LZ_BLOCK             (LZ4-style block stream: token, varlen ext, u16 offset)
+//   2 = CODEC_BCPACK_TILE          (tiled BC1/4 8B or BC2/3/5/6H/7 16B block unpack)
+//   3 = CODEC_XBOX_BCPACK          (legacy single-group Xbox BCPack 12/16-lane rANS + decode)
+//   4 = CODEC_BCPACK_BLOCKS_DETILE (Stage 2: 1-thread/block BC1-BC7 pack + fused AddrLib detile)
 //
 // Malformed inputs or length mismatches record `STATUS_ERROR` (0xFFFFFFFF) in
 // `Status[job_idx]` without out-of-bounds UAV writes.
@@ -27,9 +29,37 @@ cbuffer Params : register(b0) {
     uint g_mode_flags;
 };
 
+cbuffer BlockDetileParams : register(b1) {
+    uint bd_width;
+    uint bd_height;
+    uint bd_depth;
+    uint bd_first_slice;
+    uint bd_elem_bytes;
+    uint bd_bw_log2;
+    uint bd_bh_log2;
+    uint bd_bd_log2;
+    uint bd_log2_align;
+    uint bd_thick;
+    uint bd_slice_size;
+    uint bd_mip_offset;
+    uint bd_pitch_blocks;
+    uint bd_tail_x;
+    uint bd_tail_y;
+    uint bd_row_pitch;
+    uint bd_depth_pitch;
+    uint bd_dst_base;
+    uint bd_bc_format;
+    uint bd_num_blocks;
+    uint bd_detile_enabled;
+    uint bd_tiled_blk_count;
+    uint bd_pat_y_off;
+    uint bd_pat_z_off;
+};
+
 StructuredBuffer<DecompJob> g_jobs : register(t0);
 ByteAddressBuffer g_src : register(t1);
 ByteAddressBuffer g_tables : register(t2);
+ByteAddressBuffer g_patterns : register(t3);
 RWByteAddressBuffer g_dst : register(u0);
 RWStructuredBuffer<uint> g_status : register(u1);
 RWByteAddressBuffer g_scratch : register(u2);
@@ -38,6 +68,11 @@ static const uint CODEC_RAW_COPY = 0u;
 static const uint CODEC_LZ_BLOCK = 1u;
 static const uint CODEC_BCPACK_TILE = 2u;
 static const uint CODEC_XBOX_BCPACK = 3u;
+static const uint CODEC_BCPACK_BLOCKS_DETILE = 4u;
+static const uint TOK_ZERO = 0u;
+static const uint TOK_DICT = 1u;
+static const uint TOK_RAW_BC = 2u;
+static const uint TOK_DESC = 3u;
 static const uint STATUS_ERROR = 0xFFFFFFFFu;
 static const uint BCPACK_FLAG_16B = 1u;
 
@@ -1845,5 +1880,357 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
     if (gtid.x == 0u) {
         g_status[job_idx] = written;
+    }
+}
+
+// ============================================================================
+// Stage 2 (`FN2-IO.1`): Massively parallel 1-thread-per-4x4-block BC1-BC7
+// assembly + fused RDNA2 AddrLib tiled-to-linear subresource detile (`cs_6_6`).
+// ZERO barriers, ZERO atomics on success, ZERO intermediate VRAM scratch bounce.
+// ============================================================================
+
+uint4 bcp_pack_bc6_from_words(uint mode, uint part, uint ep[4][3], uint ix_lo, uint ix_hi) {
+    bool two = mode < 11u;
+    uint shift[4];
+    for (uint sk = 0u; sk < 4u; ++sk) shift[sk] = 16u - bc6_bits_of(mode, sk);
+    uint bits = two ? 3u : 4u;
+    uint anchor = two ? ANCHOR2[part] : 0u;
+    uint4 w = uint4(0u, 0u, 0u, 0u);
+    uint at = 0u;
+    bc6_write_header(w, at, mode, part, ep, shift);
+    for (uint p = 0u; p < 16u; ++p) {
+        uint raw_ix = (p < 8u) ? ((ix_lo >> (p * 4u)) & 0xFu) : ((ix_hi >> ((p - 8u) * 4u)) & 0xFu);
+        bool is_short = (p == 0u || p == anchor);
+        uint v = (raw_ix + (1u << (bits - 1u))) & 0xFFFFu;
+        bits_put(w, at, v, bits - (is_short ? 1u : 0u));
+    }
+    return w;
+}
+
+uint4 bcp_pack_bc7_from_rows(uint ctrl, uint bits0, uint bits1, uint rbytes[6], uint ix0_lo, uint ix0_hi, uint ix1_all) {
+    uint mode = ctrl & 7u;
+    uint subsets = (ctrl & 0xFFu) >> 6;
+    uint prec[4];
+    bc7_precision(ctrl, prec);
+
+    uint part = (ctrl >> 8) & ((mode == 0u) ? 15u : 63u);
+    uint rot = (mode == 4u || mode == 5u) ? ((ctrl >> 3) & 3u) : 0u;
+    uint4 w = uint4(0u, 0u, 0u, 0u);
+    uint at = 0u;
+    bits_put(w, at, 1u << mode, mode + 1u);
+    if (mode == 0u) bits_put(w, at, part, 4u);
+    else if (mode == 1u || mode == 2u || mode == 3u || mode == 7u) bits_put(w, at, part, 6u);
+    else if (mode == 4u) { bits_put(w, at, rot, 2u); bits_put(w, at, (ctrl >> 5) & 1u, 1u); }
+    else if (mode == 5u) bits_put(w, at, rot, 2u);
+
+    uint ends = 2u * subsets;
+    uint order[4] = { 0u, 1u, 2u, 3u };
+    if (rot != 0u) {
+        uint tmp = order[3];
+        order[3] = order[rot - 1u];
+        order[rot - 1u] = tmp;
+    }
+    for (uint oi = 0u; oi < 4u; ++oi) {
+        uint ch = order[oi];
+        uint pr = prec[ch];
+        if (pr == 0u) continue;
+        uint drop = (ch == 0u && bc7_pbits(mode)) ? 1u : 0u;
+        for (uint e = 0u; e < ends; ++e) {
+            uint flat = (e >> 1) * 8u + 2u * ch + (e & 1u);
+            uint rw = rbytes[flat >> 2];
+            uint u8v = (rw >> ((flat & 3u) * 8u)) & 0xFFu;
+            uint f = u8v >> (8u - pr);
+            bits_put(w, at, f >> drop, pr - drop);
+        }
+    }
+    if (mode == 1u) {
+        for (uint row = 0u; row < subsets; ++row) {
+            uint flat = row * 8u;
+            uint rw = rbytes[flat >> 2];
+            uint u8v = (rw >> ((flat & 3u) * 8u)) & 0xFFu;
+            bits_put(w, at, (u8v >> (8u - prec[0])) & 1u, 1u);
+        }
+    } else if (bc7_pbits(mode)) {
+        for (uint e = 0u; e < ends; ++e) {
+            uint flat = (e >> 1) * 8u + (e & 1u);
+            uint rw = rbytes[flat >> 2];
+            uint u8v = (rw >> ((flat & 3u) * 8u)) & 0xFFu;
+            bits_put(w, at, (u8v >> (8u - prec[0])) & 1u, 1u);
+        }
+    }
+    uint a1 = (subsets == 2u) ? ANCHOR2[part] : ((subsets == 3u) ? ANCHOR3A[part] : 0u);
+    uint a2 = (subsets == 3u) ? ANCHOR3B[part] : 0u;
+    for (uint pass_i = 0u; pass_i < 2u; ++pass_i) {
+        uint set = (mode == 4u) ? (1u - pass_i) : pass_i;
+        if (pass_i == 1u && mode != 4u && mode != 5u) break;
+        uint sb = (set == 0u) ? bits0 : bits1;
+        for (uint p = 0u; p < 16u; ++p) {
+            bool is_anchor = (p == 0u || (subsets >= 2u && p == a1) || (subsets == 3u && p == a2));
+            uint val = 0u;
+            if (set == 0u) {
+                val = (p < 8u) ? ((ix0_lo >> (p * 4u)) & 0xFu) : ((ix0_hi >> ((p - 8u) * 4u)) & 0xFu);
+            } else {
+                val = (ix1_all >> (p * 2u)) & 3u;
+            }
+            bits_put(w, at, val, sb - (is_anchor ? 1u : 0u));
+        }
+    }
+    return w;
+}
+
+uint2 bcp_pack_bc1_packed(uint ep_word, uint ix_2b) {
+    uint c0 = ((ep_word & 0x1Fu) << 11) | (((ep_word >> 5) & 0x3Fu) << 5) | ((ep_word >> 11) & 0x1Fu);
+    uint c1 = (((ep_word >> 16) & 0x1Fu) << 11) | (((ep_word >> 21) & 0x3Fu) << 5) | ((ep_word >> 27) & 0x1Fu);
+    uint bits = 0u;
+    [unroll]
+    for (uint p = 0u; p < 16u; ++p) {
+        bits |= BC1_CODE_LUT[(ix_2b >> (2u * p)) & 3u] << (2u * p);
+    }
+    return uint2(c0 | (c1 << 16), bits);
+}
+
+uint2 bcp_pack_bc4_packed(uint e01_ixlo, uint ixhi) {
+    uint e0 = e01_ixlo & 0xFFu;
+    uint e1 = (e01_ixlo >> 8) & 0xFFu;
+    uint lo = (e0 ^ 0x80u) | ((e1 ^ 0x80u) << 8);
+    uint hi = 0u;
+    [unroll]
+    for (uint p = 0u; p < 16u; ++p) {
+        uint bit_src = p * 3u;
+        uint raw3 = 0u;
+        if (bit_src < 16u) {
+            raw3 = (e01_ixlo >> (16u + bit_src)) & 7u;
+            if (bit_src + 3u > 16u) {
+                raw3 |= (ixhi << (16u - bit_src)) & 7u;
+            }
+        } else {
+            raw3 = (ixhi >> (bit_src - 16u)) & 7u;
+        }
+        uint code = BC4_CODE_LUT[raw3];
+        uint bit_pos = 16u + 3u * p;
+        if (bit_pos < 32u) {
+            lo |= code << bit_pos;
+            if (bit_pos + 3u > 32u) {
+                hi |= code >> (32u - bit_pos);
+            }
+        } else {
+            hi |= code << (bit_pos - 32u);
+        }
+    }
+    return uint2(lo, hi);
+}
+
+uint4 bcp_assemble_dict(uint bc, uint di, out bool ok) {
+    ok = (di < BCP_DICTIONARY);
+    if (!ok) {
+        return uint4(0u, 0u, 0u, 0u);
+    }
+    if (bc == 1u) {
+        uint base = TBL_DICT_BC1_OFF + di * 22u;
+        uint ep[8] = {
+            tbl_u8(base + 0u), tbl_u8(base + 1u), tbl_u8(base + 2u),
+            tbl_u8(base + 3u), tbl_u8(base + 4u), tbl_u8(base + 5u), 0u, 0u
+        };
+        uint ix[16];
+        for (uint p = 0u; p < 16u; ++p) ix[p] = tbl_u8(base + 6u + p);
+        return uint4(bcp_pack_bc1(ep, ix), 0u, 0u);
+    }
+    if (bc == 4u) {
+        uint base = TBL_DICT_BC4_OFF + di * 18u;
+        uint ix[16];
+        for (uint p = 0u; p < 16u; ++p) ix[p] = tbl_u8(base + 2u + p);
+        return uint4(bcp_pack_bc4(tbl_u8(base + 0u), tbl_u8(base + 1u), ix), 0u, 0u);
+    }
+    if (bc == 3u) {
+        uint base = TBL_DICT_BC3_OFF + di * 40u;
+        uint ep[8];
+        for (uint c = 0u; c < 8u; ++c) ep[c] = tbl_u8(base + c);
+        uint ixA[16];
+        uint ixB[16];
+        for (uint p = 0u; p < 16u; ++p) {
+            ixA[p] = tbl_u8(base + 8u + p);
+            ixB[p] = tbl_u8(base + 24u + p);
+        }
+        return uint4(bcp_pack_bc4(ep[6], ep[7], ixA), bcp_pack_bc1(ep, ixB));
+    }
+    if (bc == 5u) {
+        uint base = TBL_DICT_BC5_OFF + di * 36u;
+        uint ixA[16];
+        uint ixB[16];
+        for (uint p = 0u; p < 16u; ++p) {
+            ixA[p] = tbl_u8(base + 4u + p);
+            ixB[p] = tbl_u8(base + 20u + p);
+        }
+        return uint4(bcp_pack_bc4(tbl_u8(base + 0u), tbl_u8(base + 1u), ixA),
+                     bcp_pack_bc4(tbl_u8(base + 2u), tbl_u8(base + 3u), ixB));
+    }
+    if (bc == 6u) {
+        uint base = TBL_DICT_BC6_OFF + di * 58u;
+        uint mode = tbl_u8(base + 25u);
+        if (mode < 1u || mode > 14u) { ok = false; return uint4(0u, 0u, 0u, 0u); }
+        uint ep[4][3];
+        for (uint ek = 0u; ek < 4u; ++ek) {
+            for (uint c = 0u; c < 3u; ++c) {
+                ep[ek][c] = tbl_u16(base + 1u + (ek * 3u + c) * 2u);
+            }
+        }
+        uint ix_lo = 0u;
+        uint ix_hi = 0u;
+        uint mask = (mode < 11u) ? 7u : 15u;
+        for (uint p = 0u; p < 16u; ++p) {
+            uint v = (uint)tbl_i16(base + 26u + p * 2u) & mask;
+            if (p < 8u) ix_lo |= v << (p * 4u);
+            else ix_hi |= v << ((p - 8u) * 4u);
+        }
+        return bcp_pack_bc6_from_words(mode, 0u, ep, ix_lo, ix_hi);
+    }
+    uint base = TBL_DICT_BC7_OFF + di * 116u;
+    uint ctrl = tbl_u16(base);
+    if (ctrl == 0u) { ok = false; return uint4(0u, 0u, 0u, 0u); }
+    uint bits0 = tbl_u8(base + 50u);
+    uint bits1 = tbl_u8(base + 51u);
+    uint rbytes[6];
+    for (uint i = 0u; i < 6u; ++i) {
+        uint b0 = (tbl_u16(base + 2u + i * 8u) >> 8) & 0xFFu;
+        uint b1 = (tbl_u16(base + 4u + i * 8u) >> 8) & 0xFFu;
+        uint b2 = (tbl_u16(base + 6u + i * 8u) >> 8) & 0xFFu;
+        uint b3 = (tbl_u16(base + 8u + i * 8u) >> 8) & 0xFFu;
+        rbytes[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    uint ix0_lo = 0u;
+    uint ix0_hi = 0u;
+    uint ix1_all = 0u;
+    uint m0 = (bits0 == 0u) ? 0u : ((1u << bits0) - 1u);
+    uint m1 = (bits1 == 0u) ? 0u : ((1u << bits1) - 1u);
+    for (uint p = 0u; p < 16u; ++p) {
+        uint v0 = (uint)tbl_i16(base + 52u + p * 2u) & m0;
+        uint v1 = (uint)tbl_i16(base + 84u + p * 2u) & m1;
+        if (p < 8u) ix0_lo |= v0 << (p * 4u);
+        else ix0_hi |= v0 << ((p - 8u) * 4u);
+        ix1_all |= (v1 & 3u) << (p * 2u);
+    }
+    return bcp_pack_bc7_from_rows(ctrl, bits0, bits1, rbytes, ix0_lo, ix0_hi, ix1_all);
+}
+
+[numthreads(64, 1, 1)]
+void main_blocks_detile(uint3 dtid : SV_DispatchThreadID) {
+    uint tid = dtid.x;
+    if (tid >= bd_num_blocks) {
+        return;
+    }
+
+    uint tiled_blk = tid;
+    uint dst_off = bd_dst_base + tid * bd_elem_bytes;
+
+    if (bd_detile_enabled != 0u) {
+        uint xy = bd_width * bd_height;
+        uint z = tid / xy;
+        uint rem = tid - z * xy;
+        uint y = rem / bd_width;
+        uint x = rem - y * bd_width;
+
+        uint z_idx = bd_first_slice + z;
+        uint slice = bd_thick != 0u ? (z_idx >> bd_bd_log2) : z_idx;
+        uint inner = bd_thick != 0u ? (z_idx & ((1u << bd_bd_log2) - 1u)) : 0u;
+
+        uint x_t = x + bd_tail_x;
+        uint y_t = y + bd_tail_y;
+
+        uint pat_x = g_patterns.Load((x_t & ((1u << bd_bw_log2) - 1u)) << 2);
+        uint pat_y = g_patterns.Load(bd_pat_y_off + ((y_t & ((1u << bd_bh_log2) - 1u)) << 2));
+        uint pat_z = g_patterns.Load(bd_pat_z_off + (inner << 2));
+
+        uint row_blocks = (y_t >> bd_bh_log2) * bd_pitch_blocks;
+        uint row_off = (row_blocks << bd_log2_align) + (pat_y | pat_z);
+        uint col_off = ((x_t >> bd_bw_log2) << bd_log2_align) + pat_x;
+        uint src_byte_off = slice * bd_slice_size + bd_mip_offset + row_off + col_off;
+        uint elem_shift = (bd_elem_bytes == 16u) ? 4u : 3u;
+        tiled_blk = src_byte_off >> elem_shift;
+        dst_off = bd_dst_base + z * bd_depth_pitch + y * bd_row_pitch + x * bd_elem_bytes;
+    }
+
+    if (tiled_blk >= bd_tiled_blk_count) {
+        InterlockedOr(g_status[1], 1u);
+        return;
+    }
+
+    uint tok = g_src.Load(tiled_blk << 2);
+    uint kind = tok & 3u;
+    uint payload_off = tok & ~3u;
+    uint4 out_blk = uint4(0u, 0u, 0u, 0u);
+    bool ok = true;
+
+    if (kind == TOK_ZERO) {
+        out_blk = uint4(0u, 0u, 0u, 0u);
+    } else if (kind == TOK_DICT) {
+        out_blk = bcp_assemble_dict(bd_bc_format, (tok >> 2) & 0xFFu, ok);
+    } else if (kind == TOK_RAW_BC) {
+        if (bd_elem_bytes == 16u) {
+            out_blk = g_src.Load4(payload_off);
+        } else {
+            out_blk.xy = g_src.Load2(payload_off);
+        }
+    } else {
+        // TOK_DESC: full resolved BC1-BC7 block descriptor assembly on GPU.
+        if (bd_bc_format == 1u) {
+            uint2 d = g_src.Load2(payload_off);
+            out_blk.xy = bcp_pack_bc1_packed(d.x, d.y);
+        } else if (bd_bc_format == 4u) {
+            uint2 d = g_src.Load2(payload_off);
+            out_blk.xy = bcp_pack_bc4_packed(d.x, d.y);
+        } else if (bd_bc_format == 3u) {
+            uint4 d = g_src.Load4(payload_off);
+            out_blk = uint4(bcp_pack_bc4_packed(d.y, d.z), bcp_pack_bc1_packed(d.x, d.w));
+        } else if (bd_bc_format == 5u) {
+            uint4 d = g_src.Load4(payload_off);
+            out_blk = uint4(bcp_pack_bc4_packed(d.x, d.y), bcp_pack_bc4_packed(d.z, d.w));
+        } else if (bd_bc_format == 6u) {
+            uint hdr = g_src.Load(payload_off);
+            uint mode = hdr & 0xFFu;
+            uint part = (hdr >> 8) & 31u;
+            if (mode < 1u || mode > 14u) {
+                ok = false;
+            } else {
+                uint4 e0 = g_src.Load4(payload_off + 4u);
+                uint2 e1 = g_src.Load2(payload_off + 20u);
+                uint2 ix = g_src.Load2(payload_off + 28u);
+                uint ep[4][3] = {
+                    { e0.x & 0xFFFFu, e0.x >> 16, e0.y & 0xFFFFu },
+                    { e0.y >> 16, e0.z & 0xFFFFu, e0.z >> 16 },
+                    { e0.w & 0xFFFFu, e0.w >> 16, e1.x & 0xFFFFu },
+                    { e1.x >> 16, e1.y & 0xFFFFu, e1.y >> 16 }
+                };
+                out_blk = bcp_pack_bc6_from_words(mode, part, ep, ix.x, ix.y);
+            }
+        } else if (bd_bc_format == 7u) {
+            uint4 d0 = g_src.Load4(payload_off);
+            uint4 d1 = g_src.Load4(payload_off + 16u);
+            uint2 d2 = g_src.Load2(payload_off + 32u);
+            uint ctrl = d0.x & 0xFFFFu;
+            if (ctrl == 0u) {
+                ok = false;
+            } else {
+                uint bits0 = (d0.x >> 16) & 0xFFu;
+                uint bits1 = (d0.x >> 24) & 0xFFu;
+                uint rbytes[6] = { d0.y, d0.z, d0.w, d1.x, d1.y, d1.z };
+                out_blk = bcp_pack_bc7_from_rows(ctrl, bits0, bits1, rbytes, d1.w, d2.x, d2.y);
+            }
+        } else {
+            ok = false;
+        }
+    }
+
+    if (!ok) {
+        InterlockedOr(g_status[1], 1u);
+        return;
+    }
+
+    if (bd_elem_bytes == 16u) {
+        g_dst.Store4(dst_off, out_blk);
+    } else {
+        g_dst.Store2(dst_off, out_blk.xy);
+    }
+    if (tid == 0u) {
+        g_status[0] = bd_num_blocks * bd_elem_bytes;
     }
 }
