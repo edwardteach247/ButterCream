@@ -80,6 +80,11 @@ static CORNER_PRUNED_CACHE: OnceLock<
 static CORNER_DEPTH_ONLY_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CORNER_PS_PRUNE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CORNER_PARAMS_PRUNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORNER_REJ_PACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORNER_REJ_PS_MISSING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORNER_REJ_PSV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORNER_REJ_SIG_MISMATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORNER_REJ_ALL_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Kill-switch for depth-only / PS-unread `OSG1` pruning on `CornerVs`
 /// (`LARP_CORNER_PS_PRUNE=0` disables; ON by default).
@@ -97,21 +102,39 @@ fn corner_ps_prune_enabled() -> bool {
     })
 }
 
+fn log_corner_prune_stats() {
+    use std::sync::atomic::Ordering::Relaxed;
+    tracing::info!(
+        corner_depth_only_hits = CORNER_DEPTH_ONLY_HITS.load(Relaxed),
+        corner_ps_prune_hits = CORNER_PS_PRUNE_HITS.load(Relaxed),
+        corner_params_pruned = CORNER_PARAMS_PRUNED.load(Relaxed),
+        rej_packs = CORNER_REJ_PACKS.load(Relaxed),
+        rej_ps_missing = CORNER_REJ_PS_MISSING.load(Relaxed),
+        rej_psv = CORNER_REJ_PSV.load(Relaxed),
+        rej_sig_mismatch = CORNER_REJ_SIG_MISMATCH.load(Relaxed),
+        rej_all_kept = CORNER_REJ_ALL_KEPT.load(Relaxed),
+        "legacy corner PS-prune: active stats"
+    );
+}
+
 fn note_corner_prune_hit(depth_only: bool, pruned: usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    let total_params = CORNER_PARAMS_PRUNED.fetch_add(pruned as u64, Relaxed) + pruned as u64;
+    CORNER_PARAMS_PRUNED.fetch_add(pruned as u64, Relaxed);
     let n = if depth_only {
         CORNER_DEPTH_ONLY_HITS.fetch_add(1, Relaxed) + 1
     } else {
         CORNER_PS_PRUNE_HITS.fetch_add(1, Relaxed) + 1
     };
     if n == 1 || n == 32 || n == 256 || n.is_multiple_of(512) {
-        tracing::info!(
-            corner_depth_only_hits = CORNER_DEPTH_ONLY_HITS.load(Relaxed),
-            corner_ps_prune_hits = CORNER_PS_PRUNE_HITS.load(Relaxed),
-            corner_params_pruned = total_params,
-            "legacy corner PS-prune: active stats"
-        );
+        log_corner_prune_stats();
+    }
+}
+
+fn note_corner_prune_reject(counter: &std::sync::atomic::AtomicU64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = counter.fetch_add(1, Relaxed) + 1;
+    if n == 1 || n == 32 || n == 256 || n.is_multiple_of(512) {
+        log_corner_prune_stats();
     }
 }
 
@@ -123,6 +146,19 @@ pub(super) fn corner_prune_counts() -> (u64, u64, u64) {
         CORNER_DEPTH_ONLY_HITS.load(Relaxed),
         CORNER_PS_PRUNE_HITS.load(Relaxed),
         CORNER_PARAMS_PRUNED.load(Relaxed),
+    )
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) fn corner_prune_reject_counts() -> (u64, u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        CORNER_REJ_PACKS.load(Relaxed),
+        CORNER_REJ_PS_MISSING.load(Relaxed),
+        CORNER_REJ_PSV.load(Relaxed),
+        CORNER_REJ_SIG_MISMATCH.load(Relaxed),
+        CORNER_REJ_ALL_KEPT.load(Relaxed),
     )
 }
 
@@ -147,11 +183,13 @@ fn resolve_corner_pruned<'a>(
     cached_only: bool,
     ps_lookup: impl FnOnce(&'a Shader, bool, bool, bool, bool) -> Option<&'a Translated>,
 ) -> Option<(&'a Translated, u32)> {
+    use larp_shader::emit::legacy::mesh_corner::{CornerFilterReject, corner_filter_for_ps_diag};
     if !corner_ps_prune_enabled() || quad_stage_present {
         return ms_full_corner(ms, cached_only);
     }
     let ms_container = ms.container.get(crate::memman::Kind::Container);
     if ms_container.is_empty() {
+        note_corner_prune_reject(&CORNER_REJ_SIG_MISMATCH);
         return ms_full_corner(ms, cached_only);
     }
     let ps_dxil = match pixel {
@@ -164,22 +202,32 @@ fn resolve_corner_pruned<'a>(
                     ms.packs_outputs()
                 };
                 if packs {
+                    note_corner_prune_reject(&CORNER_REJ_PACKS);
                     return ms_full_corner(ms, cached_only);
                 }
             }
             let Some(ps_t) = ps_lookup(ps, false, quad, fallback, lean.of(1)) else {
+                note_corner_prune_reject(&CORNER_REJ_PS_MISSING);
                 return ms_full_corner(ms, cached_only);
             };
             let code = ps_t.dxil();
             if code.is_empty() {
+                note_corner_prune_reject(&CORNER_REJ_PS_MISSING);
                 return ms_full_corner(ms, cached_only);
             }
             Some(code)
         }
     };
-    let (filter, pruned_count) =
-        larp_shader::emit::legacy::corner_filter_for_ps(&ms_container, ps_dxil.as_deref());
+    let (filter, pruned_count, reject) =
+        corner_filter_for_ps_diag(&ms_container, ps_dxil.as_deref());
     if filter.is_all() {
+        match reject {
+            CornerFilterReject::Psv => note_corner_prune_reject(&CORNER_REJ_PSV),
+            CornerFilterReject::SigMismatch => note_corner_prune_reject(&CORNER_REJ_SIG_MISMATCH),
+            CornerFilterReject::AllKept | CornerFilterReject::None => {
+                note_corner_prune_reject(&CORNER_REJ_ALL_KEPT);
+            }
+        }
         return ms_full_corner(ms, cached_only);
     }
     let depth_only = matches!(filter, larp_shader::emit::legacy::CornerOutputFilter::PositionOnly);
