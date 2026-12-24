@@ -74,8 +74,9 @@ fn disjoint_writes_in_one_piece_land_without_widening() {
     // Declare two disjoint bytes in the same 64 KiB piece.
     shadow.gpu_writes(&writer, (start + 64) as u64, 1);
     shadow.gpu_writes(&writer, (start + 4096) as u64, 1);
+    let mut host_publish = None;
     let before = host
-        .card_before(&[&writer], true, crate::queues::GRAPHICS, None)
+        .card_before(&[&writer], true, crate::queues::GRAPHICS, None, &mut host_publish)
         .expect("card comparison");
     // SAFETY: the clear completed; every write and copy is within the mapped upload.
     unsafe {
