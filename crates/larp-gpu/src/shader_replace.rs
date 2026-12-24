@@ -3912,6 +3912,7 @@ const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     0xe71c_92f2_a86c_8760, // volumetric froxel march B (volumetric_froxel_march.hlsli, W9B-5)
     0xe9f0_44cc_2135_ac16, // volumetric fog upsample B (volumetric_fog_upsample.hlsli, W9B-4)
     0xeae3_498e_6553_afa8, // CS_CalcRasterClassificationListCounts
+    0xf8f5_0ab8_5e7b_10bb, // CS_DrawBatch (wave-agnostic, 2 barriers, 18 skips restored)
     0xfd46_5200_3220_8bed, // auto-exposure histogram
 ];
 
