@@ -59,9 +59,89 @@ pub fn ready() -> bool {
     DRAINED.load(Ordering::Acquire) && GRACE.is_some() && !START.is_completed()
 }
 
-/// Schedules the single `THREAD_PRIORITY_IDLE` + `BACKGROUND_BEGIN/END` cache
-/// GC worker once startup has drained. Coordinator passes `manifest::decode`,
-/// atomic publish, `pipeline::blobs::gc_idle`, and removal callback.
+struct BgPriorityGuard {
+    #[cfg(windows)]
+    prev_priority: i32,
+}
+
+impl BgPriorityGuard {
+    fn enter() -> Option<Self> {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, SetThreadPriority,
+                THREAD_MODE_BACKGROUND_BEGIN, THREAD_PRIORITY, THREAD_PRIORITY_IDLE,
+            };
+            let thread = GetCurrentThread();
+            let prev_priority = GetThreadPriority(thread);
+            if SetThreadPriority(thread, THREAD_PRIORITY_IDLE).is_err()
+                || SetThreadPriority(thread, THREAD_MODE_BACKGROUND_BEGIN).is_err()
+            {
+                if prev_priority != i32::MAX {
+                    let _ = SetThreadPriority(thread, THREAD_PRIORITY(prev_priority));
+                }
+                return None;
+            }
+            Some(Self { prev_priority })
+        }
+        #[cfg(not(windows))]
+        {
+            Some(Self {})
+        }
+    }
+}
+
+impl Drop for BgPriorityGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END, THREAD_PRIORITY,
+            };
+            let thread = GetCurrentThread();
+            let _ = SetThreadPriority(thread, THREAD_MODE_BACKGROUND_END);
+            if self.prev_priority != i32::MAX {
+                let _ = SetThreadPriority(thread, THREAD_PRIORITY(self.prev_priority));
+            }
+        }
+    }
+}
+
+fn run_collection(
+    path: &Path,
+    grace: Duration,
+    decode: Decode,
+    publish: Publish,
+    idle: fn() -> bool,
+    removed: fn(&Key),
+) {
+    let Some(_guard) = BgPriorityGuard::enter() else {
+        tracing::info!("cache gc: skipped, background priority unavailable");
+        return;
+    };
+    let mut stats = Stats::default();
+    let result = collect(path, grace, decode, publish, idle, removed, &mut stats);
+    if let Err(reason) = result {
+        tracing::info!(
+            "cache gc: stopped, {reason} ({} blobs and {} shaders reclaimed)",
+            stats.blobs,
+            stats.shaders
+        );
+    } else {
+        tracing::info!(
+            "cache gc: reclaimed {} MB across {} stale pipeline blobs and {} stale shaders",
+            stats.bytes / 1_000_000,
+            stats.blobs,
+            stats.shaders
+        );
+    }
+}
+
+/// Schedules cache GC once startup has drained. When the unified work pool is
+/// installed (`FN2-CPU.1`), polls `idle()` on the shared `TimerWheel` and runs
+/// `collect` once on the unified Background tier (`0` dedicated `"cache gc"` OS
+/// threads), restoring the worker's priority and I/O mode via [`BgPriorityGuard`].
+/// Falls back to a standalone `THREAD_PRIORITY_IDLE` worker when unified pool is off.
 pub fn schedule(
     current: &Path,
     decode: Decode,
@@ -72,47 +152,55 @@ pub fn schedule(
     let Some(grace) = *GRACE else { return };
     START.call_once(|| {
         let path = current.to_owned();
+        if crate::gpu_decomp::global_pool::is_installed() {
+            let mut ticks = 0u32;
+            let scheduled = crate::gpu_decomp::global_pool::schedule_periodic(
+                "cache-gc-wait",
+                Duration::from_millis(500),
+                move || {
+                    if idle() {
+                        let job_path = path.clone();
+                        if !crate::gpu_decomp::global_pool::submit_bg(move || {
+                            run_collection(&job_path, grace, decode, publish, idle, removed);
+                        }) {
+                            tracing::info!("cache gc: skipped, unified BG pool unavailable");
+                        }
+                        return false;
+                    }
+                    ticks += 1;
+                    if ticks >= 60 {
+                        tracing::info!(
+                            "cache gc: stopped, pipeline queue or cache writes did not settle (0 blobs and 0 shaders reclaimed)"
+                        );
+                        return false;
+                    }
+                    true
+                },
+            );
+            if scheduled {
+                crate::gpu_decomp::global_pool::note_threads_avoided(1);
+                tracing::info!("cache gc: routed onto shared TimerWheel + UnifiedWorkPool background tier (0 dedicated cache gc threads)");
+                return;
+            }
+        }
+        let path = current.to_owned();
         let worker = std::thread::Builder::new()
             .name("cache gc".into())
             .spawn(move || {
-                use windows::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
-                    THREAD_MODE_BACKGROUND_END, THREAD_PRIORITY_IDLE,
-                };
-                // SAFETY: only this maintenance thread changes its CPU and I/O priority.
-                let thread = unsafe { GetCurrentThread() };
-                if unsafe { SetThreadPriority(thread, THREAD_PRIORITY_IDLE) }.is_err()
-                    || unsafe { SetThreadPriority(thread, THREAD_MODE_BACKGROUND_BEGIN) }.is_err()
-                {
+                let Some(_guard) = BgPriorityGuard::enter() else {
                     tracing::info!("cache gc: skipped, background priority unavailable");
                     return;
-                }
-                let mut stats = Stats::default();
+                };
                 // A save can jump ahead of queued blob writes. Let them drain.
-                let result = if (0..60).any(|_| {
+                if (0..60).any(|_| {
                     std::thread::sleep(Duration::from_millis(500));
                     idle()
                 }) {
-                    collect(&path, grace, decode, publish, idle, removed, &mut stats)
-                } else {
-                    Err("pipeline queue or cache writes did not settle")
-                };
-                // SAFETY: balance BACKGROUND_BEGIN on this same thread.
-                unsafe {
-                    let _ = SetThreadPriority(thread, THREAD_MODE_BACKGROUND_END);
-                }
-                if let Err(reason) = result {
-                    tracing::info!(
-                        "cache gc: stopped, {reason} ({} blobs and {} shaders reclaimed)",
-                        stats.blobs,
-                        stats.shaders
-                    );
+                    drop(_guard);
+                    run_collection(&path, grace, decode, publish, idle, removed);
                 } else {
                     tracing::info!(
-                        "cache gc: reclaimed {} MB across {} stale pipeline blobs and {} stale shaders",
-                        stats.bytes / 1_000_000,
-                        stats.blobs,
-                        stats.shaders
+                        "cache gc: stopped, pipeline queue or cache writes did not settle (0 blobs and 0 shaders reclaimed)"
                     );
                 }
             });

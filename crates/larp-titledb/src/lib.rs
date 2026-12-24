@@ -113,6 +113,12 @@ pub enum SymbolId {
     GbufRingFill,
     GbufReleaseParts,
     SettingsApply,
+    TableFillGfx,
+    TableFillCompute,
+    GrcFlushDrawState,
+    GrcFlushDrawBindings,
+    GrcFlushComputeWide,
+    GrcFlushComputeNarrow,
 }
 
 /// Declarative symbol descriptor stored in a [`TitleDb`].
@@ -288,6 +294,61 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
             0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53
         ],
         subsystem: Subsystem::Settings,
+    },
+    // FN2-GFX.3: RAGE descriptor table fills (verified against `larp-game/src/hooks.rs:1848-1855`).
+    SymbolEntry {
+        id: SymbolId::TableFillGfx,
+        name: "table_fill_gfx",
+        rva: 0x04D9_EFD0,
+        prologue_mask: exact_bytes![0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::TableFillCompute,
+        name: "table_fill_compute",
+        rva: 0x04EE_C8E0,
+        prologue_mask: exact_bytes![0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+        subsystem: Subsystem::Graphics,
+    },
+    // FN2-GFX.3: 4 `grcContext::Flush` entry points (RVAs & prologues verified against
+    // `crates/larp-recomp/src/render.rs:34-36,57,99-112`; `GrcFlushDrawState` prologue
+    // mask remains empty and fails closed until captured live).
+    SymbolEntry {
+        id: SymbolId::GrcFlushDrawState,
+        name: "grc_flush_draw_state",
+        rva: 0x0003_2520,
+        prologue_mask: &[],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::GrcFlushDrawBindings,
+        name: "grc_flush_draw_bindings",
+        rva: 0x0003_2130,
+        prologue_mask: exact_bytes![
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+            0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0xA9, 0x28, 0x23, 0x01, 0x00, 0x48
+        ],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::GrcFlushComputeWide,
+        name: "grc_flush_compute_wide",
+        rva: 0x0248_C2A0,
+        prologue_mask: exact_bytes![
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+            0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0xB9, 0xC8, 0x27, 0x01, 0x00, 0x48
+        ],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::GrcFlushComputeNarrow,
+        name: "grc_flush_compute_narrow",
+        rva: 0x0248_C6B0,
+        prologue_mask: exact_bytes![
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+            0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0xB9, 0x48, 0x23, 0x01, 0x00, 0x48
+        ],
+        subsystem: Subsystem::Graphics,
     },
 ];
 
@@ -905,5 +966,63 @@ mod tests {
         assert_eq!(snap.calls_probe, 1);
         assert_eq!(snap.verify_calls, 2);
         assert_eq!(snap.verify_mismatches, 1);
+    }
+
+    #[test]
+    fn fn2_gfx3_table_fill_and_grc_flush_symbols_and_prologues() {
+        let db = TitleDb::retail_1_0_2_1();
+
+        let tf_gfx = db.get(SymbolId::TableFillGfx).unwrap();
+        let tf_cmp = db.get(SymbolId::TableFillCompute).unwrap();
+        let draw_state = db.get(SymbolId::GrcFlushDrawState).unwrap();
+        let draw_bind = db.get(SymbolId::GrcFlushDrawBindings).unwrap();
+        let cmp_wide = db.get(SymbolId::GrcFlushComputeWide).unwrap();
+        let cmp_narrow = db.get(SymbolId::GrcFlushComputeNarrow).unwrap();
+
+        assert_eq!(tf_gfx.rva, 0x04D9_EFD0);
+        assert_eq!(tf_cmp.rva, 0x04EE_C8E0);
+        assert_eq!(draw_state.rva, 0x0003_2520);
+        assert_eq!(draw_bind.rva, 0x0003_2130);
+        assert_eq!(cmp_wide.rva, 0x0248_C2A0);
+        assert_eq!(cmp_narrow.rva, 0x0248_C6B0);
+
+        for entry in [tf_gfx, tf_cmp, draw_state, draw_bind, cmp_wide, cmp_narrow] {
+            assert_eq!(entry.subsystem, Subsystem::Graphics);
+            assert_eq!(db.find_by_rva(entry.rva).unwrap().id, entry.id);
+        }
+
+        // `GrcFlushDrawState` has no captured prologue bytes yet -> must fail closed.
+        assert!(!draw_state.has_verified_prologue());
+        assert!(matches!(
+            db.verify_prologue_slice(&[0x41; 24], draw_state, None),
+            Err(TitleDbError::EmptyPrologue("grc_flush_draw_state"))
+        ));
+
+        // Captured prologues verify exact bytes and reject mutations.
+        let tf_bytes = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+        assert_eq!(db.verify_prologue_slice(&tf_bytes, tf_gfx, None).unwrap().bytes_checked, 8);
+        assert_eq!(db.verify_prologue_slice(&tf_bytes, tf_cmp, None).unwrap().bytes_checked, 8);
+
+        let bind_bytes = [
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+            0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0xA9, 0x28, 0x23, 0x01, 0x00, 0x48,
+        ];
+        assert_eq!(db.verify_prologue_slice(&bind_bytes, draw_bind, None).unwrap().bytes_checked, 24);
+        assert!(matches!(
+            db.verify_prologue_slice(&bind_bytes, cmp_wide, None),
+            Err(TitleDbError::PrologueMismatch { name: "grc_flush_compute_wide", offset: 18, .. })
+        ));
+
+        let wide_bytes = [
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+            0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0xB9, 0xC8, 0x27, 0x01, 0x00, 0x48,
+        ];
+        assert_eq!(db.verify_prologue_slice(&wide_bytes, cmp_wide, None).unwrap().bytes_checked, 24);
+
+        let narrow_bytes = [
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+            0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0xB9, 0x48, 0x23, 0x01, 0x00, 0x48,
+        ];
+        assert_eq!(db.verify_prologue_slice(&narrow_bytes, cmp_narrow, None).unwrap().bytes_checked, 24);
     }
 }

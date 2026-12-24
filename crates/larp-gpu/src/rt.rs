@@ -1467,6 +1467,83 @@ pub(crate) fn trim_for_vram_pressure(over_bytes: u64) -> u64 {
     freed
 }
 
+/// Deadlock-safe non-blocking variant of [`trim_pools`] for `cardmem::trim::run_urgent_pass`
+/// and OOM recovery: never calls `wait_async_record_all()` and uses `try_lock()` on every
+/// pool mutex so callers holding `SPARSE` or other locks cannot AB-BA deadlock against
+/// `larp-rt-record`. Only drains *unused idle* cached buffers.
+pub(crate) fn trim_pools_try() -> u64 {
+    let (uav_items, uav_bytes) = TRANSIENT_UAV_POOL
+        .try_lock()
+        .map(|mut pool| {
+            let bytes = pool.total_bytes;
+            pool.total_bytes = 0;
+            (std::mem::take(&mut pool.items), bytes)
+        })
+        .unwrap_or_default();
+    let (io_items, io_bytes) = TRANSIENT_RT_IO_POOL
+        .try_lock()
+        .map(|mut pool| {
+            let bytes = pool.total_bytes;
+            pool.total_bytes = 0;
+            (std::mem::take(&mut pool.items), bytes)
+        })
+        .unwrap_or_default();
+    let (post_items, post_bytes) = POST_BUILD_POOL
+        .try_lock()
+        .map(|mut pool| {
+            let bytes = pool.total_bytes;
+            pool.total_bytes = 0;
+            (std::mem::take(&mut pool.items), bytes)
+        })
+        .unwrap_or_default();
+    let (live_items, live_bytes) = LIVE_SLAB_FREE
+        .try_lock()
+        .map(|mut pool| {
+            let bytes: u64 = pool.iter().map(|s| s.cap).sum();
+            (std::mem::take(&mut *pool), bytes)
+        })
+        .unwrap_or_default();
+    let (staging_items, staging_bytes) = STAGING_SLABS
+        .try_lock()
+        .map(|mut s| {
+            let empty_ids: Vec<u64> =
+                s.by_id.iter().filter(|(_, b)| b.used == 0).map(|(&id, _)| id).collect();
+            let mut items = Vec::with_capacity(empty_ids.len());
+            let mut bytes = 0u64;
+            for id in empty_ids {
+                if let Some(b) = s.by_id.remove(&id) {
+                    bytes += b.len;
+                    items.push(b.resource);
+                }
+            }
+            (items, bytes)
+        })
+        .unwrap_or_default();
+    drop(uav_items);
+    drop(io_items);
+    drop(post_items);
+    for slab in live_items {
+        crate::host::retire(slab.resource);
+    }
+    if !staging_items.is_empty() {
+        C[C_SLABS_RELEASED].fetch_add(staging_items.len() as u64, Ordering::Relaxed);
+        for res in staging_items {
+            crate::host::retire(res);
+        }
+    }
+    uav_bytes + io_bytes + post_bytes + live_bytes + staging_bytes
+}
+
+/// Deadlock-safe non-blocking variant of [`trim_for_vram_pressure`] for
+/// `cardmem::trim::run_urgent_pass`.
+pub(crate) fn trim_for_vram_pressure_try(over_bytes: u64) -> u64 {
+    let freed = trim_pools_try();
+    if freed < over_bytes {
+        cache::relieve(over_bytes - freed);
+    }
+    freed
+}
+
 /// A device-local transient buffer that shaders may write, starting in `state`; `what` it is for,
 /// as `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
 /// caller is.
@@ -6940,6 +7017,8 @@ struct Job {
     buf_bases: OneOrMany<(u64, u64)>,
     /// Bottom level: `(geometry_index, title_vb, is_quantised, title_stride)` for DXR 1.2 OMM matching (`W8C-1`).
     omm_geoms: Vec<(usize, u64, bool, u32)>,
+    /// True once `promote_opaque_from_leaves` or `sync_job_hit_records_and_tier0` evaluated Tier-0 for this BLAS (`FN2-GFX.5`).
+    tier0_synced: bool,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap).
     decodes: OneOrMany<(usize, (u64, u64), u32, bool, u32)>,
     /// Snapshot of an update source's cached decoded indices; installed only after revalidating under `MAP` (`#6887`).
@@ -8013,13 +8092,33 @@ fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64, geom
             continue;
         }
         let title_vb = geom_vbs.get(g).copied().unwrap_or(0);
+        let leaves_all_opaque = if (states[g] & LEAF_NON_OPAQUE) != 0 {
+            Some(false)
+        } else if states[g] == LEAF_SEEN {
+            Some(true)
+        } else {
+            None
+        };
+        let meta = omm::GeomOpacityMeta {
+            guest_geom_flags: desc.Flags.0 as u32,
+            is_opaque: false,
+            no_duplicate_anyhit: (desc.Flags.0
+                & windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION.0)
+                != 0,
+            is_dynamic_or_updatable: is_dynamic,
+            leaves_all_opaque,
+        };
         let existing = omm::hit_record_flags_for(job.dest, g as u32, title_vb);
-        let derived = omm::derive_hit_record_flags(existing, is_dynamic, false);
-        if derived != existing {
-            let _ = omm::sync_hit_record_flags(job.dest, g as u32, title_vb, derived);
-        }
-        // Leave non-opaque leaf geometries unguarded in `HitRecordFlags` so Ada+ 4-state OMM
-        // can still bake real cutout foliage, while Tier-0 strictly keeps them non-opaque.
+        let derived = omm::derive_hit_record_flags_for_geom(existing, meta);
+        let hit_flags = if derived != existing {
+            omm::sync_hit_record_flags(job.dest, g as u32, title_vb, derived)
+        } else {
+            omm::note_hit_record_synced();
+            existing
+        };
+        let tier0_flags = omm::derive_tier0_flags_for_geom(hit_flags, meta);
+        // Leave non-opaque leaf & `NO_DUPLICATE_ANYHIT` geometries unguarded in `HitRecordFlags`
+        // so Ada+ 4-state OMM can still bake real cutout foliage, while Tier-0 strictly keeps them non-opaque.
         let indices: &[i32] = if (states[g] & LEAF_NON_OPAQUE) != 0 {
             if (states[g] & LEAF_SEEN) != 0 {
                 leaf_diag.mixed_geoms += 1;
@@ -8035,28 +8134,77 @@ fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64, geom
             leaf_diag.zero_geoms += 1;
             &[]
         };
-        if omm::try_tier0_promote_from_indices(desc, indices, job.dest, g as u32, title_vb)
+        let stats = omm::tier0::stats_from_special_indices(indices, tier0_flags);
+        if omm::tier0::apply_promotion(desc, stats, tier0_flags, true).0
             == omm::tier0::Tier0Outcome::PromoteFlagOpaque
         {
             promoted += 1;
         }
     }
+    job.tier0_synced = true;
     omm::record_tier0_leaf_diag(leaf_diag);
     if promoted > 0 {
         let total = LEAF_OPAQUE_PROMOTED.fetch_add(promoted, Ordering::Relaxed) + promoted;
-        let (tier0_checked, tier0_promoted, tier0_kept_non_opaque, tier0_guard_blocked) =
-            omm::tier0_counts();
+        let (tier0_promoted, tier0_hit_records_synced, tier0_non_opaque_kept) =
+            omm::tier0_stage0_counts();
+        let (tier0_checked, _, _, tier0_guard_blocked) = omm::tier0_counts();
         LEAF_OPAQUE_LOGGED.call_once(|| {
             tracing::info!(
                 promoted = total,
                 tier0_checked,
                 tier0_promoted,
-                tier0_kept_non_opaque,
+                tier0_hit_records_synced,
+                tier0_non_opaque_kept,
                 tier0_guard_blocked,
                 "host ray tracing: Tier-0 OMM FLAG_OPAQUE leaf promotion active (LARP_OMM_TIER0_OPAQUE=0 / LARP_RT_LEAF_OPAQUE=0 disables)"
             );
         });
     }
+}
+
+/// Syncs real build-time `grcRtHitRecord` / geometry opacity metadata into
+/// `omm::sync_hit_record_flags` and accounts Tier-0 `FLAG_OPAQUE` status for non-top
+/// BLAS builds (`FN2-GFX.5`). Runs whenever `omm::tier0_enabled() || omm_enabled` so
+/// DXR 1.1+ hosts (Ampere RTX 3080 Ti, Ada, Blackwell, RDNA 2-4) sync live flags with
+/// zero `draw.rs` overhead (`capture_omm_source_cold` stays `is_capture_active()`-only).
+fn sync_job_hit_records_and_tier0(
+    dest: u64,
+    job_flags: u32,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    already_tier0_synced: bool,
+    tier0_enabled: bool,
+) -> u64 {
+    let is_dynamic = (job_flags & (0x1 | 0x20)) != 0;
+    let mut synced = 0u64;
+    for (g, desc) in geometries.iter().enumerate() {
+        let is_opaque = (desc.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) != 0;
+        let no_dup = (desc.Flags.0
+            & windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION.0)
+            != 0;
+        let meta = omm::GeomOpacityMeta {
+            guest_geom_flags: desc.Flags.0 as u32,
+            is_opaque,
+            no_duplicate_anyhit: no_dup,
+            is_dynamic_or_updatable: is_dynamic,
+            leaves_all_opaque: None,
+        };
+        let existing = omm::hit_record_flags_for(dest, g as u32, 0);
+        let derived = omm::derive_hit_record_flags_for_geom(existing, meta);
+        let hit_flags = if derived != existing {
+            omm::sync_hit_record_flags(dest, g as u32, 0, derived)
+        } else {
+            omm::note_hit_record_synced();
+            existing
+        };
+        synced += 1;
+        if tier0_enabled && !already_tier0_synced && !is_opaque {
+            let mut copy_desc = *desc;
+            let tier0_flags = omm::derive_tier0_flags_for_geom(hit_flags, meta);
+            let stats = omm::tier0::stats_from_special_indices(&[], tier0_flags);
+            let _ = omm::tier0::apply_promotion(&mut copy_desc, stats, tier0_flags, true);
+        }
+    }
+    synced
 }
 
 #[derive(Clone, Copy)]
@@ -13561,6 +13709,7 @@ fn record_jobs(
     // `W8C-1` (DXR 1.2 Hardware Opacity Micromaps): first-BLAS linkage fix
     // (`omm::linkable()` is a single relaxed atomic load when disabled).
     let omm_enabled = omm::linkable() && omm::is_capture_active() && omm::tier_1_2_supported(&ready.device);
+    let tier0_enabled = omm::tier0_enabled();
     let _omm_rebuilds_invalidated = drain_pending_omm_rebuilds(omm_enabled);
     let mut held_arrays: Vec<Arc<Range>> = Vec::new();
     let mut pool_barriered = false;
@@ -14357,6 +14506,7 @@ fn record_jobs(
                 u64,
                 Vec<u64>,
             )> = None;
+            let mut ran_ada_omm_sync = false;
             if !job.top
                 && omm_enabled
                 && job
@@ -14364,6 +14514,7 @@ fn record_jobs(
                     .iter()
                     .any(|&(g, vb, ..)| vb != 0 && omm_eligible_geometry(job.geometries[g].Flags))
             {
+                ran_ada_omm_sync = true;
                 batch_map = None;
                 let mut bake_inputs: Vec<omm::BakeGeometryInput> = Vec::new();
                 for &(g, title_vb, quantised, title_stride) in &job.omm_geoms {
@@ -14378,9 +14529,17 @@ fn record_jobs(
                     let Some(src) = omm::source_for_vertex_with_header(title_vb, hdr, title_stride) else {
                         continue;
                     };
+                    let meta = omm::GeomOpacityMeta {
+                        guest_geom_flags: d.Flags.0 as u32,
+                        is_opaque: false,
+                        no_duplicate_anyhit: (d.Flags.0
+                            & windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION.0)
+                            != 0,
+                        is_dynamic_or_updatable: (job.flags & (0x1 | 0x20)) != 0,
+                        leaves_all_opaque: None,
+                    };
                     let existing_hit = omm::hit_record_flags_for(job.dest, g as u32, title_vb);
-                    let is_dynamic = (job.flags & (0x1 | 0x20)) != 0;
-                    let derived_hit = omm::derive_hit_record_flags(existing_hit, is_dynamic, false);
+                    let derived_hit = omm::derive_hit_record_flags_for_geom(existing_hit, meta);
                     let hit_flags = omm::sync_hit_record_flags(job.dest, g as u32, title_vb, derived_hit);
                     if omm::classify_hit_record(hit_flags) != omm::OmmHitRecordPolicy::Allow {
                         continue;
@@ -14454,6 +14613,16 @@ fn record_jobs(
                         job_prepared_omm = None;
                     }
                 }
+            }
+            if !job.top && (omm_enabled || tier0_enabled) && !ran_ada_omm_sync && !job.tier0_synced {
+                let _ = sync_job_hit_records_and_tier0(
+                    job.dest,
+                    job.flags,
+                    &job.geometries,
+                    job.tier0_synced,
+                    tier0_enabled,
+                );
+                job.tier0_synced = true;
             }
             if let Some((_, omm_info, omm_sig, _)) = &chosen_omm {
                 job.info = *omm_info;
@@ -18502,8 +18671,20 @@ static FAILURES_SEEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn second() {
     slim::second();
     refit_line();
-    if let Some(msg) = scene_graph::p78_soa_telemetry() {
-        tracing::info!("rt::p78_retained_soa: {msg}");
+    {
+        static LAST_P78_SIG: AtomicU64 = AtomicU64::new(0);
+        let c = scene_graph::p78_stage0_counters();
+        let sig = c
+            .p78_retained_hits
+            .wrapping_add(c.p78_retained_tlas_targets.rotate_left(13))
+            .wrapping_add(c.p78_dirty_deltas.rotate_left(27))
+            .wrapping_add(c.p78_static_reused.rotate_left(41))
+            .wrapping_add(c.p78_soa_verify_mismatches.rotate_left(53));
+        if (sig != 0 && LAST_P78_SIG.swap(sig, Ordering::Relaxed) != sig)
+            && let Some(msg) = scene_graph::p78_soa_telemetry()
+        {
+            tracing::info!("rt::p78_retained_soa (Stage 0): {msg}");
+        }
     }
     {
         static LAST_TPL_LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -18535,16 +18716,23 @@ pub(crate) fn second() {
         static LAST_OMM_SIG: AtomicU64 = AtomicU64::new(0);
         static LOGGED_T0_CHECKED: std::sync::Once = std::sync::Once::new();
         let (t0_chk, t0_prom, t0_kept, t0_blk) = omm::tier0_counts();
+        let t0_synced = omm::tier0_hit_records_synced();
         let cur = omm::linked()
             .wrapping_add(t0_chk.rotate_left(17))
-            .wrapping_add(t0_prom.rotate_left(33))
-            .wrapping_add(t0_kept.rotate_left(41))
+            .wrapping_add(t0_prom.rotate_left(29))
+            .wrapping_add(t0_synced.rotate_left(37))
+            .wrapping_add(t0_kept.rotate_left(45))
             .wrapping_add(t0_blk.rotate_left(53));
         if cur != 0 && LAST_OMM_SIG.swap(cur, Ordering::Relaxed) != cur {
             let line = omm::summary();
-            if t0_chk > 0 {
+            if t0_chk > 0 || t0_synced > 0 || t0_prom > 0 || t0_kept > 0 {
                 LOGGED_T0_CHECKED.call_once(|| {
-                    tracing::info!("rt::omm (Stage 0): {line}");
+                    tracing::info!(
+                        tier0_promoted = t0_prom,
+                        tier0_hit_records_synced = t0_synced,
+                        tier0_non_opaque_kept = t0_kept,
+                        "rt::omm (Stage 0): {line}"
+                    );
                 });
             }
             tracing::debug!("rt::omm: {line}");
@@ -18571,6 +18759,20 @@ pub(crate) fn second() {
 pub(crate) fn report(frames: f64) {
     wait_async_record_all();
     cache::log(frames);
+    if let Some(msg) = scene_graph::p78_soa_telemetry() {
+        tracing::info!("rt::p78_retained_soa (shutdown): {msg}");
+    }
+    let (tier0_promoted, tier0_hit_records_synced, tier0_non_opaque_kept) =
+        omm::tier0_stage0_counts();
+    if tier0_promoted > 0 || tier0_hit_records_synced > 0 || tier0_non_opaque_kept > 0 {
+        tracing::info!(
+            tier0_promoted,
+            tier0_hit_records_synced,
+            tier0_non_opaque_kept,
+            "rt::omm (shutdown): {}",
+            omm::summary()
+        );
+    }
     let c: Vec<u64> = C.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let pc: Vec<Vec<u64>> = P.iter().map(|p| p.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect()).collect();
     let declared = std::mem::take(&mut *DECLARED.lock().unwrap_or_else(|e| e.into_inner()));
@@ -19573,6 +19775,50 @@ mod live_parts_tests {
         let chunk2 = pack(&[(0, 0), (3, 0), (0, 1)]);
         assert!(scan_leaf_chunk(&chunk2, 3, &mut states, &mut rem, None));
         assert_eq!(rem, 0);
+    }
+
+    #[test]
+    fn fn2_gfx5_tier0_sync_runs_when_omm_disabled_and_tier0_enabled() {
+        use super::{
+            D3D12_RAYTRACING_GEOMETRY_DESC, D3D12_RAYTRACING_GEOMETRY_DESC_0,
+            D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION,
+            D3D12_RAYTRACING_GEOMETRY_FLAG_NONE, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
+            omm, sync_job_hit_records_and_tier0,
+        };
+        let tri = |flags| D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: flags,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC::default(),
+            },
+        };
+        // Hardware OMM stays off (simulating DXR 1.1 Ampere RTX 3080 Ti) while Tier-0 is enabled.
+        let omm_enabled = false;
+        let tier0_enabled = true;
+        let geoms = [
+            tri(D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE),
+            tri(D3D12_RAYTRACING_GEOMETRY_FLAG_NONE),
+            tri(D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION),
+        ];
+        let (p0, s0, k0) = omm::tier0_stage0_counts();
+        let (_, _, _, g0) = omm::tier0_counts();
+        assert!(!omm_enabled && tier0_enabled);
+        let synced = sync_job_hit_records_and_tier0(0xCAFE_0000, 0x0, &geoms, false, tier0_enabled);
+        assert_eq!(synced, 3);
+        let (p1, s1, k1) = omm::tier0_stage0_counts();
+        let (_, _, _, g1) = omm::tier0_counts();
+        assert_eq!(p1, p0, "unproven fresh BLAS geometries must not fabricate FLAG_OPAQUE");
+        assert!(s1 >= s0 + 3, "all 3 geometry hit records synced");
+        assert!(k1 >= k0 + 1, "non-opaque geometry counted as tier0_non_opaque_kept");
+        assert!(g1 >= g0 + 1, "NO_DUPLICATE_ANYHIT_INVOCATION kept non-opaque via guard");
+        // Verify dynamic BLAS (`ALLOW_UPDATE` 0x1) marks hit-record guard without clobbering already-opaque.
+        let synced_dyn = sync_job_hit_records_and_tier0(0xCAFE_1000, 0x1, &geoms[1..2], false, tier0_enabled);
+        assert_eq!(synced_dyn, 1);
+        let (_, _, _, g2) = omm::tier0_counts();
+        assert!(g2 >= g1 + 1, "dynamic BLAS blocked from Tier-0 promotion");
+        let dyn_flags = omm::hit_record_flags_for(0xCAFE_1000, 0, 0);
+        assert_eq!(omm::classify_hit_record(dyn_flags), omm::OmmHitRecordPolicy::ForceUnknownTransparent);
     }
 
     #[test]

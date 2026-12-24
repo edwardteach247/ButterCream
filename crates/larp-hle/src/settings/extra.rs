@@ -466,7 +466,6 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         s.heat_haze_wanted = Some(kept);
         s.file.set("heat_haze", ini_val, larp_game::settings::Page::Picture);
         s.sync.record("heat_haze", ini_val);
-        larp_gpu::ask_heat_haze(kept);
         let saved = if !s.writable {
             format!("not written to {}: it did not read at the start", s.path.display())
         } else {

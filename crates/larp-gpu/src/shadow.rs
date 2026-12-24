@@ -1370,14 +1370,291 @@ impl Flights {
 /// this moment, and a store there, even of the value just read, could undo
 /// that write. Each caller sets the reference itself. (The merge of a
 /// waited-for submission stores the merged stretch back into the copy.)
-fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut Vec<(usize, usize)>) {
+/// Always-on Stage 0 `FN2-MEM.6` counters (`shadow_merge_piece_*`,
+/// `shadow_store_runs_*`, `shadow_declared_writes_total`,
+/// `shadow_readback_ring_bytes`, `shadow_gpu_internal_taken_skips`).
+static SHADOW_MERGE_PIECE_BYTES: AtomicU64 = AtomicU64::new(0);
+static SHADOW_MERGE_PIECE_CALLS: AtomicU64 = AtomicU64::new(0);
+static SHADOW_STORE_RUNS_BYTES: AtomicU64 = AtomicU64::new(0);
+static SHADOW_STORE_RUNS_CALLS: AtomicU64 = AtomicU64::new(0);
+static SHADOW_DECLARED_WRITES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SHADOW_READBACK_RING_BYTES: AtomicU64 = AtomicU64::new(0);
+static SHADOW_GPU_INTERNAL_TAKEN_SKIPS: AtomicU64 = AtomicU64::new(0);
+static MEM6_SHUTDOWN_ONCE: std::sync::Once = std::sync::Once::new();
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Mem6Counters {
+    pub(crate) merge_piece_bytes: u64,
+    pub(crate) merge_piece_calls: u64,
+    pub(crate) store_runs_bytes: u64,
+    pub(crate) store_runs_calls: u64,
+    pub(crate) declared_writes_total: u64,
+    pub(crate) readback_ring_bytes: u64,
+    pub(crate) gpu_internal_taken_skips: u64,
+}
+
+#[inline]
+pub(crate) fn note_declared_writes(count: u64) {
+    if count > 0 {
+        SHADOW_DECLARED_WRITES_TOTAL.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_readback_ring_bytes(bytes: u64) {
+    if bytes > 0 {
+        SHADOW_READBACK_RING_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_gpu_internal_taken_skip() {
+    SHADOW_GPU_INTERNAL_TAKEN_SKIPS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn mem6_counters() -> Mem6Counters {
+    Mem6Counters {
+        merge_piece_bytes: SHADOW_MERGE_PIECE_BYTES.load(Ordering::Relaxed),
+        merge_piece_calls: SHADOW_MERGE_PIECE_CALLS.load(Ordering::Relaxed),
+        store_runs_bytes: SHADOW_STORE_RUNS_BYTES.load(Ordering::Relaxed),
+        store_runs_calls: SHADOW_STORE_RUNS_CALLS.load(Ordering::Relaxed),
+        declared_writes_total: SHADOW_DECLARED_WRITES_TOTAL.load(Ordering::Relaxed),
+        readback_ring_bytes: SHADOW_READBACK_RING_BYTES.load(Ordering::Relaxed),
+        gpu_internal_taken_skips: SHADOW_GPU_INTERNAL_TAKEN_SKIPS.load(Ordering::Relaxed),
+    }
+}
+
+/// Fast `AtomicU8`-cached gate for `LARP_READBACK_AUDIT=1`
+/// (`0=uninit, 1=off, 2=on`; default OFF).
+static READBACK_AUDIT_CACHE: AtomicU8 = AtomicU8::new(0);
+
+fn parse_readback_audit(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn init_readback_audit_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = parse_readback_audit(std::env::var("LARP_READBACK_AUDIT").ok().as_deref());
+        if on {
+            tracing::info!("FN2-MEM.6: LARP_READBACK_AUDIT=1 enabled (top non-taken diff offenders)");
+        }
+        on
+    });
+    READBACK_AUDIT_CACHE.store(if on { 2 } else { 1 }, Ordering::Release);
+    on
+}
+
+#[inline(always)]
+pub(crate) fn readback_audit_enabled() -> bool {
+    match READBACK_AUDIT_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_readback_audit_enabled(),
+    }
+}
+
+const READBACK_AUDIT_CAP: usize = 256;
+const READBACK_AUDIT_TOP: usize = 12;
+
+#[derive(Clone, Copy, Default)]
+struct AuditOffender {
+    guest_addr: u64,
+    byte_len: u64,
+    declared_writes: u64,
+    merged_bytes: u64,
+    is_window: bool,
+    is_card: bool,
+}
+
+static READBACK_AUDIT: Mutex<BTreeMap<u64, AuditOffender>> = Mutex::new(BTreeMap::new());
+
+fn audit_record(
+    guest_addr: u64,
+    byte_len: u64,
+    declared_delta: u64,
+    merged_delta: u64,
+    is_window: bool,
+    is_card: bool,
+) {
+    let mut map = READBACK_AUDIT.lock().unwrap_or_else(|e| e.into_inner());
+    if !map.contains_key(&guest_addr) && map.len() >= READBACK_AUDIT_CAP {
+        if let Some((&victim, _)) = map
+            .iter()
+            .min_by_key(|(_, e)| (e.merged_bytes, e.declared_writes, e.byte_len))
+        {
+            if merged_delta == 0 {
+                return;
+            }
+            map.remove(&victim);
+        }
+    }
+    let entry = map.entry(guest_addr).or_insert(AuditOffender {
+        guest_addr,
+        byte_len,
+        declared_writes: 0,
+        merged_bytes: 0,
+        is_window,
+        is_card,
+    });
+    entry.byte_len = entry.byte_len.max(byte_len);
+    entry.declared_writes = entry.declared_writes.saturating_add(declared_delta);
+    entry.merged_bytes = entry.merged_bytes.saturating_add(merged_delta);
+    entry.is_window |= is_window;
+    entry.is_card |= is_card;
+}
+
+/// Records a non-taken `Shadow` entering `host::declared_writes` when
+/// `LARP_READBACK_AUDIT=1` is enabled.
+#[inline]
+pub(crate) fn audit_declared_write(shadow: &Shadow, range_len: usize) {
+    if !readback_audit_enabled() || shadow.is_owned_flag() {
+        return;
+    }
+    audit_record(
+        shadow.start,
+        shadow.len.max(range_len as u64),
+        1,
+        0,
+        shadow.is_window_flag(),
+        shadow.card.is_some(),
+    );
+}
+
+#[inline]
+fn audit_merge_piece(shadow: &Shadow, merged_bytes: usize) {
+    if merged_bytes == 0 || !readback_audit_enabled() || shadow.is_owned_flag() {
+        return;
+    }
+    audit_record(
+        shadow.start,
+        shadow.len,
+        0,
+        merged_bytes as u64,
+        shadow.is_window_flag(),
+        shadow.card.is_some(),
+    );
+}
+
+fn format_readback_audit_summary(map: &BTreeMap<u64, AuditOffender>) -> String {
+    let mut rows: Vec<AuditOffender> = map.values().copied().collect();
+    rows.sort_by(|a, b| {
+        b.merged_bytes
+            .cmp(&a.merged_bytes)
+            .then_with(|| b.declared_writes.cmp(&a.declared_writes))
+            .then_with(|| b.byte_len.cmp(&a.byte_len))
+    });
+    rows.truncate(READBACK_AUDIT_TOP);
+    let mut out = String::new();
+    for (i, r) in rows.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        use std::fmt::Write;
+        let _ = write!(
+            out,
+            "{:#x}(len={}B,w={},diff={}B,{}{})",
+            r.guest_addr,
+            r.byte_len,
+            r.declared_writes,
+            r.merged_bytes,
+            if r.is_window { "win" } else { "buf" },
+            if r.is_card { "+card" } else { "" },
+        );
+    }
+    out
+}
+
+/// Detects whether the title CPU concurrently mutated any byte inside the
+/// declared GPU-write range where the GPU did NOT change the byte
+/// (`now == was && title != was`), disqualifying blind `ReadbackRing` landing.
+#[inline]
+fn has_concurrent_cpu_write(now: &[u8], was: &[u8], title: &[u8]) -> bool {
+    now.iter()
+        .zip(was)
+        .zip(title)
+        .any(|((&n, &w), &t)| n == w && t != w)
+}
+
+#[inline]
+fn mem6_candidate_conflict_check(shadow: &Shadow, now: &[u8], was: &[u8], title: &[u8]) {
+    if !shadow.is_owned_flag()
+        && !shadow.is_window_flag()
+        && shadow.len <= crate::copyback::readbacks::PROMOTE_MAX_BYTES as u64
+        && crate::copyback::readbacks::explicit_rings_enabled()
+        && has_concurrent_cpu_write(now, was, title)
+    {
+        crate::copyback::readbacks::mark_cpu_conflict(shadow.id);
+    }
+}
+
+extern "C" fn log_mem6_shutdown() {
+    let _ = std::panic::catch_unwind(|| {
+        let c = mem6_counters();
+        let ring = crate::copyback::readbacks::ring_totals();
+        let (pr_calls, pr_bufs) = crate::copyback::post_read_barrier_totals();
+        tracing::info!(
+            shadow_merge_piece_bytes = c.merge_piece_bytes,
+            shadow_merge_piece_calls = c.merge_piece_calls,
+            shadow_store_runs_bytes = c.store_runs_bytes,
+            shadow_store_runs_calls = c.store_runs_calls,
+            shadow_declared_writes_total = c.declared_writes_total,
+            shadow_readback_ring_bytes = c.readback_ring_bytes,
+            shadow_gpu_internal_taken_skips = c.gpu_internal_taken_skips,
+            ring_reused = ring.reused,
+            ring_wraps = ring.wraps,
+            ring_retired = ring.retired,
+            ring_overflows = ring.overflows,
+            ring_promoted_buffers = ring.promoted_buffers,
+            ring_promoted_bytes = ring.promoted_bytes,
+            ring_demoted_conflicts = ring.demoted_conflicts,
+            post_read_barriers = pr_calls,
+            post_read_sources = pr_bufs,
+            "FN2-MEM.6 shutdown summary"
+        );
+        if readback_audit_enabled()
+            && let Ok(map) = READBACK_AUDIT.try_lock()
+            && !map.is_empty()
+        {
+            tracing::info!(
+                offenders = %format_readback_audit_summary(&map),
+                "FN2-MEM.6 LARP_READBACK_AUDIT shutdown top offenders"
+            );
+        }
+    });
+}
+
+fn ensure_mem6_shutdown_log() {
+    MEM6_SHUTDOWN_ONCE.call_once(|| {
+        unsafe extern "C" {
+            fn atexit(func: extern "C" fn()) -> std::ffi::c_int;
+        }
+        // SAFETY: `log_mem6_shutdown` is a plain `extern "C"` fn with panic guard.
+        unsafe {
+            let _ = atexit(log_mem6_shutdown);
+        }
+    });
+}
+
+fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut Vec<(usize, usize)>) -> usize {
+    SHADOW_MERGE_PIECE_CALLS.fetch_add(1, Ordering::Relaxed);
+    let mut merged = 0usize;
     for (a, n) in changed_runs(now, was) {
         let (card, title) = (&now[a..a + n], &mut title[a..a + n]);
         if title != card {
             title.copy_from_slice(card);
             runs.push((at + a, n));
+            merged += n;
         }
     }
+    if merged > 0 {
+        SHADOW_MERGE_PIECE_BYTES.fetch_add(merged as u64, Ordering::Relaxed);
+    }
+    merged
 }
 
 /// Stores the runs of a merge ([`merge_piece`]) into title memory: `runs`
@@ -1417,6 +1694,10 @@ fn store_runs(
             }
         }
     });
+    SHADOW_STORE_RUNS_CALLS.fetch_add(1, Ordering::Relaxed);
+    if stored > 0 {
+        SHADOW_STORE_RUNS_BYTES.fetch_add(stored as u64, Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     for (count, v) in STORED.iter().zip([1, runs.len(), last + n - first, stored]) {
         count.fetch_add(v as u64, Ordering::Relaxed);
@@ -2511,6 +2792,63 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// where the card does the search ([`CARD_LEAST`]); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
+    ensure_mem6_shutdown_log();
+    {
+        static LAST_MEM6: Mutex<Mem6Counters> = Mutex::new(Mem6Counters {
+            merge_piece_bytes: 0,
+            merge_piece_calls: 0,
+            store_runs_bytes: 0,
+            store_runs_calls: 0,
+            declared_writes_total: 0,
+            readback_ring_bytes: 0,
+            gpu_internal_taken_skips: 0,
+        });
+        let now = mem6_counters();
+        let prev = {
+            let mut last = LAST_MEM6.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = *last;
+            *last = now;
+            prev
+        };
+        if now != prev {
+            let ring = crate::copyback::readbacks::ring_totals();
+            let (pr_calls, pr_bufs) = crate::copyback::post_read_barrier_totals();
+            tracing::info!(
+                frames = format_args!("{frames:.1}"),
+                d_merge_piece_bytes = now.merge_piece_bytes.saturating_sub(prev.merge_piece_bytes),
+                d_merge_piece_calls = now.merge_piece_calls.saturating_sub(prev.merge_piece_calls),
+                d_declared_writes = now.declared_writes_total.saturating_sub(prev.declared_writes_total),
+                d_readback_ring_bytes = now.readback_ring_bytes.saturating_sub(prev.readback_ring_bytes),
+                d_taken_skips = now.gpu_internal_taken_skips.saturating_sub(prev.gpu_internal_taken_skips),
+                shadow_merge_piece_bytes = now.merge_piece_bytes,
+                shadow_merge_piece_calls = now.merge_piece_calls,
+                shadow_store_runs_bytes = now.store_runs_bytes,
+                shadow_store_runs_calls = now.store_runs_calls,
+                shadow_declared_writes_total = now.declared_writes_total,
+                shadow_readback_ring_bytes = now.readback_ring_bytes,
+                shadow_gpu_internal_taken_skips = now.gpu_internal_taken_skips,
+                ring_reused = ring.reused,
+                ring_wraps = ring.wraps,
+                ring_retired = ring.retired,
+                ring_overflows = ring.overflows,
+                ring_promoted_buffers = ring.promoted_buffers,
+                ring_promoted_bytes = ring.promoted_bytes,
+                ring_demoted_conflicts = ring.demoted_conflicts,
+                post_read_barriers = pr_calls,
+                post_read_sources = pr_bufs,
+                "FN2-MEM.6 readback/diff counters"
+            );
+            if readback_audit_enabled() {
+                let map = READBACK_AUDIT.lock().unwrap_or_else(|e| e.into_inner());
+                if !map.is_empty() {
+                    tracing::info!(
+                        offenders = %format_readback_audit_summary(&map),
+                        "FN2-MEM.6 LARP_READBACK_AUDIT top offenders"
+                    );
+                }
+            }
+        }
+    }
     #[cfg(feature = "diagnostics")]
     cold_skip_log(frames);
     #[cfg(feature = "diagnostics")]
@@ -2561,7 +2899,7 @@ fn back_piece(
     title: &mut Vec<u8>,
     runs: &mut Vec<(usize, usize)>,
     read: impl FnOnce(usize, &mut [u8]) -> bool,
-) -> Option<usize> {
+) -> Option<(usize, usize, bool)> {
     // From the first byte that differs to the last: title memory is read
     // there only (a shader that sets a few words of a piece cost a read, a
     // walk and a write of all 64 KiB of it).
@@ -2576,13 +2914,14 @@ fn back_piece(
     if !read(first, title) {
         return None;
     }
+    let conflict = has_concurrent_cpu_write(host, old, title);
     // Title memory with the GPU's bytes put in; the copy takes the title's
     // bytes in turn (a title write after the read marks its page written,
     // and the copy's next refresh takes it).
     runs.clear();
-    merge_piece(host, old, title, 0, runs);
+    let merged = merge_piece(host, old, title, 0, runs);
     host.copy_from_slice(title);
-    (!runs.is_empty()).then_some(first)
+    (!runs.is_empty()).then_some((first, merged, conflict))
 }
 
 /// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
@@ -3657,8 +3996,8 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
-    /// The copy's own number (diagnostics).
-    #[cfg(feature = "diagnostics")]
+    /// The copy's own monotonic number.
+    #[inline(always)]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -4515,9 +4854,23 @@ impl Shadow {
             list.hold_copy_range(self, address, explicit_len, true);
             if self.readback.is_some() {
                 list.note_readback(self, address as usize, len as usize);
+            } else {
+                note_gpu_internal_taken_skip();
             }
             #[cfg(feature = "diagnostics")]
             crate::regions::unbacked(address as usize, len as usize);
+            return;
+        }
+        // Promote recurring non-window feedback buffers onto explicit
+        // fence-tagged `READBACK` rings (retiring `merge_piece`/`store_runs`).
+        if explicit_len > 0
+            && !self.is_window_flag()
+            && self.card.is_none()
+            && self.base == 0
+            && crate::copyback::readbacks::try_promote_ring_write(self, len as usize)
+        {
+            list.hold_copy_range(self, address, explicit_len, true);
+            list.note_readback(self, address as usize, len as usize);
             return;
         }
         list.defer_gpu_write(self, address as usize, len as usize);
@@ -4548,9 +4901,21 @@ impl Shadow {
             list.note_held_range(self, address, len, true);
             if self.readback.is_some() {
                 list.note_readback(self, address as usize, len as usize);
+            } else {
+                note_gpu_internal_taken_skip();
             }
             #[cfg(feature = "diagnostics")]
             crate::regions::unbacked(address as usize, len as usize);
+            return;
+        }
+        if len > 0
+            && !self.is_window_flag()
+            && self.card.is_none()
+            && self.base == 0
+            && crate::copyback::readbacks::try_promote_ring_write(self, len as usize)
+        {
+            list.note_held_range(self, address, len, true);
+            list.note_readback(self, address as usize, len as usize);
             return;
         }
         list.defer_gpu_write(self, address as usize, len as usize);
@@ -4731,9 +5096,17 @@ impl Shadow {
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
-                let Some(first) = back_piece(host, old, &mut title, &mut runs, read) else {
+                let Some((first, merged, conflict)) = back_piece(host, old, &mut title, &mut runs, read) else {
                     continue;
                 };
+                if conflict
+                    && !self.is_window_flag()
+                    && self.len <= crate::copyback::readbacks::PROMOTE_MAX_BYTES as u64
+                    && crate::copyback::readbacks::explicit_rings_enabled()
+                {
+                    crate::copyback::readbacks::mark_cpu_conflict(self.id);
+                }
+                audit_merge_piece(self, merged);
                 // Only the runs the GPU changed ([`merge_piece`]). The last
                 // landing of the range: a run not stored stays in the copy alone.
                 written += store_runs(start + at + first, &title, &runs, &mut Vec::new());
@@ -4829,8 +5202,10 @@ impl Shadow {
             race(5, || format!("copy {id}: merge of {:#x}+{n:#x} left, title memory not there", start + at));
             return 0;
         }
+        mem6_candidate_conflict_check(self, now, held, title);
         let mut runs = Vec::new();
-        merge_piece(now, held, title, 0, &mut runs);
+        let merged = merge_piece(now, held, title, 0, &mut runs);
+        audit_merge_piece(self, merged);
         let mut failed = Vec::new();
         let stored = store_runs(start + at, title, &runs, &mut failed);
         take_stored(held, now, 0, &failed);
@@ -5754,8 +6129,10 @@ impl Shadow {
             // As in `copy_back_with`: the card's byte where it is not what
             // it was before the submission, else the title's as read; the
             // CPU's side takes that, and only the card's runs are stored.
+            mem6_candidate_conflict_check(self, gpu, old, title);
             let mut runs = Vec::new();
-            merge_piece(gpu, old, title, 0, &mut runs);
+            let merged = merge_piece(gpu, old, title, 0, &mut runs);
+            audit_merge_piece(self, merged);
             old.copy_from_slice(title);
             // The last landing: a run not stored stays in the copy alone.
             written = store_runs(start + at, title, &runs, &mut Vec::new());
@@ -5823,11 +6200,14 @@ impl Shadow {
         let title = &mut title[..n];
         let mapped = crate::host::read_into((start + at) as *const u8, title);
         let mut runs = Vec::new();
+        let mut merged = 0usize;
         let parts = outside(at, at + n, skip);
         for &(a, b) in &parts {
             let (a, b) = (a - at, b - at);
-            merge_piece(&gpu[a..b], &held[a..b], &mut title[a..b], a, &mut runs);
+            mem6_candidate_conflict_check(self, &gpu[a..b], &held[a..b], &title[a..b]);
+            merged += merge_piece(&gpu[a..b], &held[a..b], &mut title[a..b], a, &mut runs);
         }
+        audit_merge_piece(self, merged);
         if !mapped {
             // Title memory that is not mapped: the CPU's side keeps what
             // the card wrote, as before; `title` is scratch then.
@@ -13067,6 +13447,116 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod mem6_tests {
+    use super::*;
+
+    static MEM6_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn merge_piece_and_back_piece_account_bytes_and_detect_conflicts() {
+        let _guard = MEM6_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = mem6_counters();
+        let now = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let was = [1u8, 2, 0, 0, 5, 6, 7, 8];
+        let mut title = [1u8, 2, 9, 9, 5, 6, 7, 8];
+        let mut runs = Vec::new();
+        let merged = merge_piece(&now, &was, &mut title, 0, &mut runs);
+        assert_eq!(merged, 2);
+        assert_eq!(runs, vec![(2, 2)]);
+        assert_eq!(title, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let after = mem6_counters();
+        assert_eq!(after.merge_piece_calls, before.merge_piece_calls + 1);
+        assert_eq!(after.merge_piece_bytes, before.merge_piece_bytes + 2);
+
+        // Zero-diff promotion path: when GPU bytes equal snapshot, merged bytes stay 0.
+        let mut title_same = now;
+        let mut no_runs = Vec::new();
+        let before_same = mem6_counters();
+        let merged_same = merge_piece(&now, &now, &mut title_same, 0, &mut no_runs);
+        assert_eq!(merged_same, 0);
+        assert!(no_runs.is_empty());
+        assert_eq!(
+            mem6_counters().merge_piece_bytes,
+            before_same.merge_piece_bytes
+        );
+
+        // Concurrent CPU write inside declared range (byte 0: host==old==1, title==99).
+        let mut host_buf = now;
+        let mut scratch = Vec::new();
+        let mut bp_runs = Vec::new();
+        let res_same = back_piece(&mut host_buf, &was, &mut scratch, &mut bp_runs, |_, dst| {
+            dst.copy_from_slice(&[3, 4]);
+            true
+        });
+        assert_eq!(res_same, None);
+        let mut host_buf2 = now;
+        let res_diff = back_piece(&mut host_buf2, &was, &mut scratch, &mut bp_runs, |_, dst| {
+            dst.copy_from_slice(&[9, 9]);
+            true
+        });
+        assert_eq!(res_diff, Some((2, 2, false)));
+        assert!(!has_concurrent_cpu_write(&now, &was, &now));
+        let mut cpu_mutated = was;
+        cpu_mutated[0] = 0xAA;
+        assert!(has_concurrent_cpu_write(&now, &was, &cpu_mutated));
+    }
+
+    #[test]
+    fn readback_ring_counter_and_taken_skip_accounting() {
+        let _guard = MEM6_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = mem6_counters();
+        note_declared_writes(3);
+        note_readback_ring_bytes(4096);
+        note_gpu_internal_taken_skip();
+        let after = mem6_counters();
+        assert_eq!(after.declared_writes_total, before.declared_writes_total + 3);
+        assert_eq!(after.readback_ring_bytes, before.readback_ring_bytes + 4096);
+        assert_eq!(
+            after.gpu_internal_taken_skips,
+            before.gpu_internal_taken_skips + 1
+        );
+        assert_eq!(after.merge_piece_bytes, before.merge_piece_bytes);
+    }
+
+    #[test]
+    fn readback_audit_formats_top_offenders_and_parses_env() {
+        assert!(!parse_readback_audit(None));
+        assert!(!parse_readback_audit(Some("0")));
+        assert!(parse_readback_audit(Some("1")));
+        assert!(parse_readback_audit(Some("true")));
+        let mut map = BTreeMap::new();
+        map.insert(
+            0x1000,
+            AuditOffender {
+                guest_addr: 0x1000,
+                byte_len: 4096,
+                declared_writes: 10,
+                merged_bytes: 128,
+                is_window: false,
+                is_card: false,
+            },
+        );
+        map.insert(
+            0x2000,
+            AuditOffender {
+                guest_addr: 0x2000,
+                byte_len: 65536,
+                declared_writes: 4,
+                merged_bytes: 2048,
+                is_window: true,
+                is_card: true,
+            },
+        );
+        let summary = format_readback_audit_summary(&map);
+        let pos_2000 = summary.find("0x2000").expect("top offender first");
+        let pos_1000 = summary.find("0x1000").expect("second offender");
+        assert!(pos_2000 < pos_1000);
+        assert!(summary.contains("win+card"));
+        assert!(summary.contains("buf"));
+    }
 }
 
 #[cfg(test)]

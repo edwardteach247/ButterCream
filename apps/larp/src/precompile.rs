@@ -399,10 +399,11 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         .filter(|o| !o.is_empty())
         .collect();
     println!(
-        "precompile     dispatching {} recipes across {} worker process(es) x {} thread(s)",
+        "precompile     dispatching {} recipes across {} worker process(es) x {} thread(s) (keep_disk_cache={})",
         todo_indices.len(),
         packed.len(),
-        worker_threads
+        worker_threads,
+        opts.keep_disk_cache
     );
     let _ = std::io::stdout().flush();
 
@@ -667,6 +668,29 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     let made = made_count.into_inner();
     let driver_loaded = driver_loaded_count.into_inner();
     let faulty = faulty_count.into_inner();
+    // Re-open the active `used` / `dispatched` / `quad` set LAST after a full
+    // catalog compile so trailing ~86k permutations do not leave the playing set
+    // evicted from NVIDIA's LRU driver cache (`ReVIctory ca7681d`).
+    if !opts.used_only && opts.limit.is_none() && opts.keep_disk_cache && !todo_indices.is_empty() {
+        let rw_threads = worker_threads.clamp(2, 8);
+        match larp_hle::precompile::rewarm_used(rw_threads) {
+            Ok(rw) if !rw.skipped_non_nvidia && rw.selected > 0 => {
+                println!(
+                    "precompile     rewarmed early set last: {} loaded, {} compiled, {} missing of {} in {:.1}s",
+                    rw.loaded,
+                    rw.compiled,
+                    rw.missing,
+                    rw.selected,
+                    rw.elapsed_ms as f64 / 1000.0
+                );
+                let _ = std::io::stdout().flush();
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "precompile: post-full early-set tail rewarm failed (non-fatal)");
+            }
+        }
+    }
     if opts.limit.is_none() {
         write_stamp(&stamp, &stamp_inputs, opts.used_only, total, plan.listed);
     }

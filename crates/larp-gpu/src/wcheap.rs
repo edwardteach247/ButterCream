@@ -673,6 +673,9 @@ pub fn locked(lock: Lock) {
     // A readback object: a read lock finds the newest copy landed, counted
     // by what that is (`crate::copyback::readbacks`).
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
+        if lock.mode != 1 {
+            crate::watch::contract_lock_open(lock.ptr, lock.ptr.saturating_add(lock.size));
+        }
         crate::copyback::readbacks::locked(&rb, lock.mode == 1);
         return;
     }
@@ -710,6 +713,7 @@ pub fn locked(lock: Lock) {
         return;
     }
     crate::finals::end(lock.ptr, end, Ended::LockOpened);
+    crate::watch::contract_lock_open(lock.ptr, end);
     #[cfg(feature = "diagnostics")]
     {
         counts::add(counts::LOCKS, 1);
@@ -837,31 +841,46 @@ pub(crate) fn unmap_written_stats() -> [u64; 3] {
     ]
 }
 
+thread_local! {
+    static PENDING_WRITTEN_SUBRANGE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
 /// Extended unlock entry point accepting an explicit written `(begin, end)`
 /// byte range from `rage_tex_lock+0x20/+0x28` (`W11C-10d`), preserving
 /// [`unlocking`] for existing front-end callers.
 #[allow(dead_code)]
 pub fn unlocking_with_written(lock: Lock, written: Option<(usize, usize)>) {
+    let mut subrange = None;
     if let (Some((begin, end)), Some(resource)) = (written, lock.resource)
         && let Some((sub_begin, sub_end)) =
             validate_written_subrange(lock.ptr, resource.memory, resource.len, begin, end)
     {
         let _ = note_unmap_written(resource.memory, resource.len, sub_begin, sub_end);
+        subrange = Some((
+            resource.memory.saturating_add(sub_begin),
+            resource.memory.saturating_add(sub_end),
+        ));
     }
+    PENDING_WRITTEN_SUBRANGE.with(|c| c.set(subrange));
     unlocking(lock);
+    PENDING_WRITTEN_SUBRANGE.with(|c| c.set(None));
 }
 
 /// `tex_unlock(lock)` is about to run: the end of a write window. The
 /// locked part of the buffer becomes final with a new generation if
 /// nothing says otherwise ([`NotFinal`]).
 pub fn unlocking(lock: Lock) {
+    let explicit_written = PENDING_WRITTEN_SUBRANGE.with(Cell::take);
     if lock.ptr == 0 || lock.size == 0 {
         return;
     }
+    let lock_end = lock.ptr.saturating_add(lock.size);
+    let (dirty_start, dirty_end) = explicit_written.unwrap_or((lock.ptr, lock_end));
     // A readback object: read-only unlocks (`mode == 1`) never write CPU bytes,
     // so skip the full-buffer `title_hash()` scan on read-only `tex_unlock`.
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
         if lock.mode != 1 {
+            crate::watch::contract_lock_close(lock.ptr, lock_end, dirty_start, dirty_end);
             crate::copyback::readbacks::closing(&rb);
         }
         return;
@@ -887,6 +906,7 @@ pub fn unlocking(lock: Lock) {
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
+    crate::watch::contract_lock_close(lock.ptr, lock_end, dirty_start, dirty_end);
     let seen = {
         let mut open = open();
         match open.get_mut(&lock.ptr) {
@@ -1003,6 +1023,15 @@ pub fn created(resource: Resource, initial_data: bool) {
     }
     // A taken buffer and a buffer object have no final range: nothing
     // refreshes their copies.
+    if !uploaded && !resource.texture() {
+        crate::watch::contract_register(resource.memory, end, initial_data);
+    }
+    if !resource.texture()
+        && resource.len >= (64 << 10)
+        && (taken || resource.bind & 0x80 != 0 || resource.bind & 0x108 != 0)
+    {
+        crate::memory::register_slab(resource.memory as u64, resource.len as u64);
+    }
     if taken || uploaded {
         crate::finals::end(resource.memory, end, Ended::Allocated);
         return;
@@ -1028,6 +1057,8 @@ pub fn released(memory: usize, cpu_kind: u8) {
         return;
     }
     let _ = UNMAP_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&memory);
+    crate::watch::contract_unregister_at(memory, false);
+    crate::memory::unregister_slab(memory as u64);
     // A buffer object of `crate::bufobj` (either heap, in the class or
     // not): its entry goes, however it was registered.
     if let Some(object) = crate::bufobj::released(memory) {

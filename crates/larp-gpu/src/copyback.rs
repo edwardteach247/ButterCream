@@ -287,6 +287,15 @@ fn record_copy_barriers(
 static POST_READ_BARRIERS: AtomicU64 = AtomicU64::new(0);
 static POST_READ_RESOURCES: AtomicU64 = AtomicU64::new(0);
 
+/// Returns `(batches, deduplicated_sources)` emitted by `record_post_read_barriers`
+/// (`FN2-P0.4` Enhanced Barrier preserved behind explicit `ReadbackRing` copies).
+pub(crate) fn post_read_barrier_totals() -> (u64, u64) {
+    (
+        POST_READ_BARRIERS.load(Relaxed),
+        POST_READ_RESOURCES.load(Relaxed),
+    )
+}
+
 /// Layout-compatible mirror of `D3D12_BUFFER_BARRIER` (matches `barriers::Buffer`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -213,6 +213,162 @@ static DIR_PUBLISHED_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 static DIR_PUBLISH_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DIR_SYNCED_HEAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Always-on Stage 0 counters for `FN2-MEM.4`.
+static MEMORY_FAULTS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMORY_PREREG_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMORY_PREREG_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMORY_LAST_LOG_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMORY_FIRST_PREREG_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MEMORY_FIRST_FAULT_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const PREREG_QUEUE_CAP: usize = 512;
+const PREREG_MAX_COPIES: usize = 768; // reserve >=255 of COPIES=1023 for dynamic discoveries
+const PREREG_MAX_RETRIES: u8 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreregSlab {
+    start: u64,
+    len: u64,
+    retries_left: u8,
+}
+
+static PREREG_SLABS: Mutex<Vec<PreregSlab>> = Mutex::new(Vec::new());
+static PREREG_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PREREG_FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn register_stage0_exit_log() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        unsafe extern "C" {
+            fn atexit(func: extern "C" fn()) -> std::ffi::c_int;
+        }
+        extern "C" fn log_at_exit() {
+            log_stage0();
+        }
+        // SAFETY: registers an idempotent atomic-only exit log callback.
+        unsafe {
+            let _ = atexit(log_at_exit);
+        }
+    });
+}
+
+fn log_stage0() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mf = MEMORY_FAULTS_SEEN.load(Relaxed);
+    let ph = MEMORY_PREREG_HITS.load(Relaxed);
+    let pb = MEMORY_PREREG_BYTES.load(Relaxed);
+    tracing::info!("fn2_mem4_memory: memory_faults={mf} memory_prereg_hits={ph} memory_prereg_bytes={pb}");
+}
+
+fn maybe_log_stage0(frame: u64, force_first: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if force_first {
+        log_stage0();
+        MEMORY_LAST_LOG_FRAME.store(frame, Relaxed);
+        return;
+    }
+    let last = MEMORY_LAST_LOG_FRAME.load(Relaxed);
+    if frame >= last.saturating_add(300)
+        && MEMORY_LAST_LOG_FRAME
+            .compare_exchange(last, frame, Relaxed, Relaxed)
+            .is_ok()
+    {
+        log_stage0();
+    }
+}
+
+/// Registers a 40-bit GPU-visible / RT scene slab to be pre-mapped eagerly
+/// inside [`ready`] before the first dispatch traverses it.
+pub(crate) fn register_slab(start: u64, len: u64) {
+    if start == 0 || len < PAGE {
+        return;
+    }
+    register_stage0_exit_log();
+    {
+        let mut q = PREREG_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        prereg_insert(&mut q, start, len);
+    }
+    PREREG_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+    PREREG_FRESH.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Removes a released slab from the deferred pre-registration queue.
+pub(crate) fn unregister_slab(start: u64) {
+    if start == 0 || !PREREG_DIRTY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut q = PREREG_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    q.retain(|s| s.start != start);
+    if q.is_empty() {
+        PREREG_DIRTY.store(false, std::sync::atomic::Ordering::Release);
+        PREREG_FRESH.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn prereg_insert(queue: &mut Vec<PreregSlab>, start: u64, len: u64) {
+    if let Some(existing) = queue.iter_mut().find(|s| s.start == start) {
+        existing.len = existing.len.max(len);
+        existing.retries_left = PREREG_MAX_RETRIES;
+        return;
+    }
+    if queue.len() >= PREREG_QUEUE_CAP {
+        queue.remove(0);
+    }
+    queue.push(PreregSlab {
+        start,
+        len,
+        retries_left: PREREG_MAX_RETRIES,
+    });
+}
+
+/// Runs pre-registration over `slabs` using `is_mapped` and `try_map`, keeping
+/// headroom below `PREREG_MAX_COPIES` so dynamic discoveries never starve `COPIES`.
+fn drain_prereg_slabs(
+    slabs: Vec<PreregSlab>,
+    mut live_copies: usize,
+    mut is_mapped: impl FnMut(u64) -> bool,
+    mut try_map: impl FnMut(u64) -> (Result<(), &'static str>, bool),
+) -> (Vec<PreregSlab>, u64, u64) {
+    let mut retry = Vec::new();
+    let mut hits = 0u64;
+    let mut hit_bytes = 0u64;
+    for mut slab in slabs {
+        if slab.start / PAGE >= u64::from(MEMORY_PAGES) - 1 || is_mapped(slab.start) {
+            continue;
+        }
+        if live_copies >= PREREG_MAX_COPIES {
+            continue;
+        }
+        match try_map(slab.start) {
+            (Ok(()), allocated) => {
+                hits += 1;
+                hit_bytes = hit_bytes.saturating_add(slab.len);
+                if allocated {
+                    live_copies += 1;
+                }
+            }
+            (Err("no copy holds the page"), _) => {
+                if slab.retries_left > 1 {
+                    slab.retries_left -= 1;
+                    retry.push(slab);
+                }
+            }
+            (Err(_), _) => {}
+        }
+    }
+    (retry, hits, hit_bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn stage0_counters() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        MEMORY_FAULTS_SEEN.load(Relaxed),
+        MEMORY_PREREG_HITS.load(Relaxed),
+        MEMORY_PREREG_BYTES.load(Relaxed),
+    )
+}
+
 /// Copies let go because only this table still held them
 /// ([`Memory::orphans`]), since the start, and their bytes.
 static ORPHANS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -299,6 +455,7 @@ pub(crate) struct Ready {
 
 impl Memory {
     fn new() -> Option<Memory> {
+        register_stage0_exit_log();
         let host = host()?;
         let make = |dwords: u64, what: &str| {
             let (buffer, data) = host.shared_buffer(crate::hostmem::Pool::Bind, dwords * 4)?;
@@ -669,6 +826,55 @@ impl Memory {
         gone
     }
 
+    /// Eagerly pre-maps registered 40-bit GPU-visible / RT scene slabs before
+    /// the first dispatch that traverses them, preventing frame-1 zero reads.
+    fn premap_pending_slabs(&mut self) {
+        if !PREREG_DIRTY.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let drained = {
+            let mut q = PREREG_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            let out = std::mem::take(&mut *q);
+            PREREG_DIRTY.store(false, std::sync::atomic::Ordering::Release);
+            PREREG_FRESH.store(false, std::sync::atomic::Ordering::Release);
+            out
+        };
+        if drained.is_empty() {
+            return;
+        }
+        let live_copies = self.copies.iter().filter(|c| c.is_some()).count();
+        let this = std::cell::RefCell::new(self);
+        let (retry, hits, hit_bytes) = drain_prereg_slabs(
+            drained,
+            live_copies,
+            |start| this.borrow().copy_number(start / PAGE) != 0,
+            |start| {
+                let mut m = this.borrow_mut();
+                let handed_before = m.handed;
+                let res = m.map(start);
+                (res, m.handed != handed_before)
+            },
+        );
+        let this = this.into_inner();
+        if !retry.is_empty() {
+            let mut q = PREREG_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            for s in retry {
+                if !q.iter().any(|existing| existing.start == s.start) && q.len() < PREREG_QUEUE_CAP {
+                    q.push(s);
+                }
+            }
+            if !q.is_empty() {
+                PREREG_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        if hits > 0 {
+            MEMORY_PREREG_HITS.fetch_add(hits, std::sync::atomic::Ordering::Relaxed);
+            MEMORY_PREREG_BYTES.fetch_add(hit_bytes, std::sync::atomic::Ordering::Relaxed);
+            let first = !MEMORY_FIRST_PREREG_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed);
+            maybe_log_stage0(this.now, first);
+        }
+    }
+
     /// The pages shaders found empty since the last frame: each gets its
     /// copy now.
     fn take_faults(&mut self) {
@@ -681,6 +887,8 @@ impl Memory {
             let page = unsafe { at.read_volatile() };
             record_fault_page(&mut self.fault_pages, page);
             if page != 0 {
+                MEMORY_FAULTS_SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::askwhy::note_memory_fault(u64::from(page) * PAGE);
                 // SAFETY: as above.
                 unsafe { at.write_volatile(0) };
             }
@@ -692,6 +900,8 @@ impl Memory {
             summarize_fault_map(&mut summary, page, mapped, &mut self.refused_logged);
         }
         if summary.mapped > 0 {
+            let first = !MEMORY_FIRST_FAULT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed);
+            maybe_log_stage0(self.now, first);
             // Each is an access that read 0 or was dropped before its copy existed.
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
@@ -893,6 +1103,8 @@ pub(crate) fn report(frames: f64) {
     let dir_pages = DIR_PUBLISHED_PAGES.swap(0, Relaxed);
     let dir_batches = DIR_PUBLISH_BATCHES.swap(0, Relaxed);
     let dir_heaps = DIR_SYNCED_HEAPS.swap(0, Relaxed);
+    let mf = MEMORY_FAULTS_SEEN.load(Relaxed);
+    let ph = MEMORY_PREREG_HITS.load(Relaxed);
     let per = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / frames / (1 << 20) as f64;
     tracing::debug!(
@@ -900,7 +1112,8 @@ pub(crate) fn report(frames: f64) {
          {IDLE_FRAMES} frames; per frame {:.1} numbers given back, {:.1} pages left without a copy for want of a \
          number, {:.1} lists looked over the numbered copies and brought {:.0} copies up to date ({:.1} MB), left \
          out {:.0} named by none in the last {IDLE_FRAMES} frames ({:.1} MB); \
-         dir_published_pages={dir_pages}, dir_publish_batches={dir_batches}, dir_synced_heaps={dir_heaps}",
+         dir_published_pages={dir_pages}, dir_publish_batches={dir_batches}, dir_synced_heaps={dir_heaps}, \
+         memory_faults={mf}, memory_prereg_hits={ph}",
         per(given_back),
         per(no_number),
         per(w[W_LISTS]),
@@ -938,9 +1151,13 @@ pub(crate) fn ready(
         m.refused.clear();
         m.heaps.retain(|_, run| run.life.strong_count() != 0);
         m.take_faults();
+        m.premap_pending_slabs();
         if orphans_let_go() {
             let_go.0.extend(m.orphans());
         }
+        maybe_log_stage0(frame, false);
+    } else if PREREG_FRESH.load(std::sync::atomic::Ordering::Acquire) {
+        m.premap_pending_slabs();
     }
     for &address in addresses {
         m.name(address);
@@ -1400,6 +1617,97 @@ mod tests {
         );
         assert!(pending.is_empty());
         assert!(ops.borrow().is_empty());
+    }
+
+    #[test]
+    fn prereg_slab_queue_dedups_retries_respects_budget_and_prevents_faults() {
+        let mut q = Vec::new();
+        let a = 0x10_0000u64;
+        let b = 0x20_0000u64;
+        let c = 0x30_0000u64;
+        prereg_insert(&mut q, a, PAGE);
+        prereg_insert(&mut q, a, 2 * PAGE); // dedup + widen
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].len, 2 * PAGE);
+        prereg_insert(&mut q, b, 4 * PAGE);
+        prereg_insert(&mut q, c, PAGE);
+
+        let mapped = std::cell::RefCell::new(std::collections::HashSet::new());
+        let (retry, hits, bytes) = drain_prereg_slabs(
+            q,
+            0,
+            |addr| mapped.borrow().contains(&addr),
+            |addr| {
+                if addr == a {
+                    mapped.borrow_mut().insert(addr);
+                    (Ok(()), true)
+                } else if addr == b {
+                    (Err("no copy holds the page"), false)
+                } else {
+                    (Err("not the title's memory"), false)
+                }
+            },
+        );
+        assert_eq!(hits, 1);
+        assert_eq!(bytes, 2 * PAGE);
+        assert!(mapped.borrow().contains(&a));
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].start, b);
+        assert_eq!(retry[0].retries_left, PREREG_MAX_RETRIES - 1);
+
+        // Once b's Shadow exists, retry succeeds and prevents frame-1 fault.
+        let (retry2, hits2, bytes2) = drain_prereg_slabs(
+            retry,
+            1,
+            |addr| mapped.borrow().contains(&addr),
+            |addr| {
+                mapped.borrow_mut().insert(addr);
+                (Ok(()), true)
+            },
+        );
+        assert!(retry2.is_empty());
+        assert_eq!(hits2, 1);
+        assert_eq!(bytes2, 4 * PAGE);
+        assert!(mapped.borrow().contains(&b));
+
+        // Budget ceiling preserves >=255 slots for dynamic discoveries.
+        let (retry3, hits3, _) = drain_prereg_slabs(
+            vec![PreregSlab {
+                start: 0x40_0000,
+                len: PAGE,
+                retries_left: PREREG_MAX_RETRIES,
+            }],
+            PREREG_MAX_COPIES,
+            |_| false,
+            |_| (Ok(()), true),
+        );
+        assert!(retry3.is_empty());
+        assert_eq!(hits3, 0);
+
+        // Public register/unregister roundtrip.
+        let d = 0x99_0000_0000u64;
+        register_slab(d, 0x4000); // below PAGE -> ignored
+        assert!(!PREREG_SLABS.lock().unwrap().iter().any(|s| s.start == d));
+        register_slab(d, PAGE);
+        assert!(PREREG_SLABS.lock().unwrap().iter().any(|s| s.start == d));
+        unregister_slab(d);
+        assert!(!PREREG_SLABS.lock().unwrap().iter().any(|s| s.start == d));
+    }
+
+    #[test]
+    fn memory_fault_and_prereg_stage0_counters_record_values() {
+        let (mf0, ph0, pb0) = stage0_counters();
+        let amf0 = crate::askwhy::fn2_mem4_totals().1;
+        MEMORY_FAULTS_SEEN.fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+        crate::askwhy::note_memory_fault(0x1234_0000);
+        MEMORY_PREREG_HITS.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        MEMORY_PREREG_BYTES.fetch_add(2 * PAGE, std::sync::atomic::Ordering::Relaxed);
+        let (mf1, ph1, pb1) = stage0_counters();
+        let amf1 = crate::askwhy::fn2_mem4_totals().1;
+        assert!(mf1 >= mf0 + 3);
+        assert!(ph1 >= ph0 + 2);
+        assert!(pb1 >= pb0 + 2 * PAGE);
+        assert!(amf1 >= amf0 + 1);
     }
 }
 

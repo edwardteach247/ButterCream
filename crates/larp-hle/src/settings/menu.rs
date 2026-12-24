@@ -458,8 +458,13 @@ pub(super) fn apply_staged(s: &mut State) -> usize {
         s.sync.record(def.key, text);
         match when {
             When::Now | When::Reset if !def.target.in_block() && def.target != Target::DrawScale => {
-                s.opts[i].running = to;
-                super::ours(def.target, to.map(|idx| def.choices[idx].value));
+                let value = to.map(|idx| def.choices[idx].value);
+                let fg_restart = def.target == Target::FrameGenerator
+                    && larp_gpu::dlssfg::generator_restart_required(value.map(|v| v as u32));
+                if !fg_restart {
+                    s.opts[i].running = to;
+                }
+                super::ours(def.target, value);
                 if def.target == Target::Upscaler {
                     upscaler_changed = true;
                 }
@@ -581,9 +586,16 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
     let when = match when_now {
         w @ (When::Now | When::Reset) if !def.target.in_block() && def.target != Target::DrawScale => {
-            opt.running = to;
-            super::ours(def.target, to.map(|i| def.choices[i].value));
-            if w == When::Now {
+            let value = to.map(|i| def.choices[i].value);
+            let fg_restart = def.target == Target::FrameGenerator
+                && larp_gpu::dlssfg::generator_restart_required(value.map(|v| v as u32));
+            if !fg_restart {
+                opt.running = to;
+            }
+            super::ours(def.target, value);
+            if fg_restart {
+                "at the next start (switching to or from Skodar / XeSS frame generation requires restarting the game)"
+            } else if w == When::Now {
                 "at once, by the layer"
             } else {
                 "at the title's frame reset, which the layer asks for"
@@ -610,6 +622,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     );
     if def.target == Target::Upscaler
         && s.live
+        && !matches!(when_now, When::Start(_))
         && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
         && taa.wanted.is_none()
         && taa.running.is_none()

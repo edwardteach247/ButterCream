@@ -355,12 +355,69 @@ fn cancel_pending_for_queue(queue: &Arc<Queue>, pending: Vec<Task>) {
     }
 }
 
-/// Idle-expiring worker pool (`02-larpcity #478` `e3821740d`): caps speculative
-/// growth at [`MAX_WORKERS`], allows overflow when `available == 0` so blocking
-/// callbacks never deadlock, retires idle workers after [`IDLE_TIMEOUT`] leaving
-/// at least one alive, and replaces an unwinding worker when work waits.
-const MAX_WORKERS: usize = 32;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Lean bounded overflow worker pool (`FN2-CPU.1`): normal gameplay routes up to
+/// [`MAX_XASYNC_BG_INFLIGHT`] concurrent callbacks onto the unified Tier-2 BG
+/// pool (`0` dedicated `xasync: worker` OS threads), overflowing here only when
+/// saturated or before pool installation. Down from `32` to `4` max workers, and
+/// retires idle workers all the way down to `0` after [`IDLE_TIMEOUT`].
+const MAX_WORKERS: usize = 4;
+const MAX_XASYNC_BG_INFLIGHT: usize = 2;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+static XASYNC_POOL_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static XASYNC_BG_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+static XASYNC_BG_DISPATCHED: AtomicU64 = AtomicU64::new(0);
+static XASYNC_SHARED_TIMER_SCHEDULED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(active_overflow_workers, max_overflow_workers, unified_bg_dispatched)`.
+pub fn pool_stats() -> (usize, usize, u64) {
+    (
+        XASYNC_POOL_ACTIVE.load(Ordering::Relaxed),
+        MAX_WORKERS,
+        XASYNC_BG_DISPATCHED.load(Ordering::Relaxed),
+    )
+}
+
+/// Number of delayed `XTaskQueue` callbacks routed onto the shared timer wheel.
+pub fn shared_timer_scheduled() -> u64 {
+    XASYNC_SHARED_TIMER_SCHEDULED.load(Ordering::Relaxed)
+}
+
+pub type DelayHook = fn(&'static str, Duration, Box<dyn FnOnce() + Send + 'static>);
+static SHARED_TIMER_HOOK: OnceLock<DelayHook> = OnceLock::new();
+
+/// Routes delayed `XTaskQueue` callbacks onto the process-wide shared
+/// `jobpool_timer::TimerWheel` (`1` timer OS thread total instead of spawning
+/// `larp-xtaskqueue-timer`).
+pub fn install_timer_hook(hook: DelayHook) {
+    let _ = SHARED_TIMER_HOOK.set(hook);
+}
+
+struct BgInflightGuard;
+impl Drop for BgInflightGuard {
+    fn drop(&mut self) {
+        XASYNC_BG_INFLIGHT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn try_claim_bg_slot() -> bool {
+    if !larp_gpu::gpu_decomp::global_pool::is_installed() {
+        return false;
+    }
+    let mut cur = XASYNC_BG_INFLIGHT.load(Ordering::Relaxed);
+    while cur < MAX_XASYNC_BG_INFLIGHT {
+        match XASYNC_BG_INFLIGHT.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
 
 struct PoolState {
     queue: VecDeque<Task>,
@@ -403,6 +460,7 @@ impl Pool {
             Ok(()) => {
                 state.workers += 1;
                 state.available += 1;
+                XASYNC_POOL_ACTIVE.store(state.workers, Ordering::Release);
             }
             Err(err) => {
                 static WARN: std::sync::Once = std::sync::Once::new();
@@ -415,6 +473,7 @@ impl Pool {
 
     fn worker_unwound(state: &mut PoolState, spawn: impl FnOnce() -> std::io::Result<()>) {
         state.workers = state.workers.saturating_sub(1);
+        XASYNC_POOL_ACTIVE.store(state.workers, Ordering::Release);
         if state.available == 0 && !state.queue.is_empty() {
             Self::start_worker(state, spawn);
         }
@@ -436,6 +495,21 @@ impl Pool {
     }
 
     fn submit(&'static self, task: Task) -> Result<(), Task> {
+        if try_claim_bg_slot() {
+            // `try_claim_bg_slot` verified `global_pool::is_installed()`, which is backed
+            // by a monotonic `OnceLock` so `submit_bg` cannot fail after returning true.
+            let submitted = larp_gpu::gpu_decomp::global_pool::submit_bg(move || {
+                let _guard = BgInflightGuard;
+                task.run(false);
+            });
+            debug_assert!(submitted);
+            if submitted {
+                XASYNC_BG_DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            } else {
+                XASYNC_BG_INFLIGHT.fetch_sub(1, Ordering::Release);
+            }
+            return Ok(());
+        }
         self.submit_with(task, || self.spawn())
     }
 
@@ -457,9 +531,10 @@ impl Pool {
                     .wait_timeout(state, IDLE_TIMEOUT)
                     .unwrap_or_else(|e| e.into_inner());
                 state = guard;
-                if timeout.timed_out() && state.workers > 1 && state.queue.is_empty() {
+                if timeout.timed_out() && state.workers > 0 && state.queue.is_empty() {
                     state.workers -= 1;
                     state.available = state.available.saturating_sub(1);
+                    XASYNC_POOL_ACTIVE.store(state.workers, Ordering::Release);
                     return;
                 }
             }
@@ -603,6 +678,27 @@ impl TimerWheel {
 
     fn schedule(self: &Arc<Self>, queue: Arc<Queue>, port: u32, id: u64, delay_ms: u32) {
         if queue.terminated.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(hook) = SHARED_TIMER_HOOK.get() {
+            if queue.terminated.load(Ordering::SeqCst) {
+                return;
+            }
+            let weak = Arc::downgrade(&queue);
+            XASYNC_SHARED_TIMER_SCHEDULED.fetch_add(1, Ordering::Relaxed);
+            hook(
+                "xasync-delayed",
+                Duration::from_millis(delay_ms.into()),
+                Box::new(move || {
+                    let Some(queue) = weak.upgrade() else {
+                        return;
+                    };
+                    if queue.terminated.load(Ordering::Acquire) {
+                        return;
+                    }
+                    TimerWheel::deliver_due(TimerEntry { id, port, queue });
+                }),
+            );
             return;
         }
         let owner = Arc::as_ptr(&queue) as usize;
@@ -1202,6 +1298,19 @@ struct CallState {
     retiring: bool,
 }
 
+#[derive(Default)]
+struct DrainState {
+    in_flight: u32,
+    deferred_cleanup: Option<usize>,
+    cleanup_started: bool,
+    cleanup_finished: bool,
+}
+
+thread_local! {
+    static ACTIVE_PROVIDER_CALLS: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// One call in flight, until its result is taken or it fails.
 struct Call {
     provider: Provider,
@@ -1215,9 +1324,83 @@ struct Call {
     host_completion: Mutex<Option<(Arc<Queue>, Option<CompletionRoutine>)>>,
     state: Mutex<CallState>,
     finished: Condvar,
+    /// In-flight non-`OP_CLEANUP` provider invocation count (`W18A-7 #8`).
+    provider_in_flight: std::sync::atomic::AtomicU32,
+    drain: Mutex<DrainState>,
+    provider_idle: Condvar,
+}
+
+struct ProviderInFlightGuard<'a>(&'a Call);
+
+impl Drop for ProviderInFlightGuard<'_> {
+    fn drop(&mut self) {
+        let self_addr = self.0 as *const Call as usize;
+        let still_reentrant = ACTIVE_PROVIDER_CALLS.with(|s| {
+            let mut v = s.borrow_mut();
+            if let Some(pos) = v.iter().rposition(|&a| a == self_addr) {
+                v.remove(pos);
+            }
+            v.contains(&self_addr)
+        });
+        let run_cleanup = {
+            let mut d = lock(&self.0.drain);
+            d.in_flight = d.in_flight.saturating_sub(1);
+            self.0
+                .provider_in_flight
+                .store(d.in_flight, Ordering::Release);
+            if d.in_flight == 0 {
+                self.0.provider_idle.notify_all();
+                if !still_reentrant && !d.cleanup_started {
+                    d.deferred_cleanup.take().map(|addr| {
+                        d.cleanup_started = true;
+                        addr
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(block_addr) = run_cleanup {
+            self.0.run_cleanup_unchecked(block_addr as *mut AsyncBlock);
+        }
+    }
 }
 
 impl Call {
+    fn new(
+        provider: Provider,
+        context: usize,
+        identity: usize,
+        block: usize,
+        host_completion: Option<(Arc<Queue>, Option<CompletionRoutine>)>,
+    ) -> Arc<Call> {
+        Arc::new(Call {
+            provider,
+            context,
+            identity,
+            block,
+            host_completion: Mutex::new(host_completion),
+            state: Mutex::default(),
+            finished: Condvar::new(),
+            provider_in_flight: std::sync::atomic::AtomicU32::new(0),
+            drain: Mutex::default(),
+            provider_idle: Condvar::new(),
+        })
+    }
+
+    fn enter_provider(&self) -> ProviderInFlightGuard<'_> {
+        let mut d = lock(&self.drain);
+        d.in_flight = d.in_flight.checked_add(1).expect("provider_in_flight overflow");
+        self.provider_in_flight
+            .store(d.in_flight, Ordering::Release);
+        drop(d);
+        let self_addr = self as *const Call as usize;
+        ACTIVE_PROVIDER_CALLS.with(|s| s.borrow_mut().push(self_addr));
+        ProviderInFlightGuard(self)
+    }
+
     fn provider(
         &self,
         op: u32,
@@ -1225,6 +1408,8 @@ impl Call {
         size: usize,
         buffer: *mut c_void,
     ) -> HRESULT {
+        debug_assert_ne!(op, OP_CLEANUP, "use Call::cleanup for OP_CLEANUP");
+        let _guard = self.enter_provider();
         let data = ProviderData {
             block,
             buffer_size: size,
@@ -1232,6 +1417,60 @@ impl Call {
             context: self.context as *mut c_void,
         };
         (self.provider)(op, &data)
+    }
+
+    fn run_cleanup_unchecked(&self, block: *mut AsyncBlock) {
+        struct Done<'a>(&'a Call);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                let mut d = lock(&self.0.drain);
+                d.cleanup_finished = true;
+                self.0.provider_idle.notify_all();
+            }
+        }
+        let _done = Done(self);
+        let data = ProviderData {
+            block,
+            buffer_size: 0,
+            buffer: std::ptr::null_mut(),
+            context: self.context as *mut c_void,
+        };
+        (self.provider)(OP_CLEANUP, &data);
+    }
+
+    /// Drains all concurrent in-flight non-`OP_CLEANUP` provider invocations
+    /// before invoking `OP_CLEANUP` exactly once (`W18A-7 #8`). If called
+    /// reentrantly on a thread currently inside `self.provider`, defers cleanup
+    /// until the last in-flight guard exits so completion never self-deadlocks.
+    fn cleanup(&self, block: *mut AsyncBlock) {
+        let self_addr = self as *const Call as usize;
+        let on_current_thread = ACTIVE_PROVIDER_CALLS.with(|s| s.borrow().contains(&self_addr));
+        let should_run = {
+            let mut d = lock(&self.drain);
+            if d.cleanup_finished {
+                return;
+            }
+            if on_current_thread {
+                if !d.cleanup_started && d.deferred_cleanup.is_none() {
+                    d.deferred_cleanup = Some(block as usize);
+                }
+                return;
+            }
+            while d.in_flight > 0 || (d.cleanup_started && !d.cleanup_finished) {
+                d = self
+                    .provider_idle
+                    .wait(d)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            if d.cleanup_finished {
+                return;
+            }
+            d.cleanup_started = true;
+            true
+        };
+        if should_run {
+            self.run_cleanup_unchecked(block);
+        }
     }
 }
 
@@ -1273,20 +1512,15 @@ fn retiring(calls: &HashMap<usize, Arc<Call>>, block: *mut AsyncBlock) -> bool {
         .is_some_and(|c| lock(&c.state).retiring)
 }
 
-fn release_call(block: *mut AsyncBlock, target: &Arc<Call>) {
-    let removed = {
-        let mut calls = lock(&CALLS);
-        if calls
-            .get(&(block as usize))
-            .is_some_and(|current| Arc::ptr_eq(current, target))
-        {
-            calls.remove(&(block as usize))
-        } else {
-            None
-        }
-    };
-    if let Some(call) = removed {
-        call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+fn take_call_if_eq(block: *mut AsyncBlock, target: &Arc<Call>) -> Option<Arc<Call>> {
+    let mut calls = lock(&CALLS);
+    if calls
+        .get(&(block as usize))
+        .is_some_and(|current| Arc::ptr_eq(current, target))
+    {
+        calls.remove(&(block as usize))
+    } else {
+        None
     }
 }
 
@@ -1303,15 +1537,13 @@ pub fn XAsyncBegin(
     if block.is_null() {
         return E_INVALIDARG;
     }
-    let call = Arc::new(Call {
+    let call = Call::new(
         provider,
-        context: context as usize,
-        identity: identity as usize,
-        block: block as usize,
-        host_completion: Mutex::new(None),
-        state: Mutex::default(),
-        finished: Condvar::new(),
-    });
+        context as usize,
+        identity as usize,
+        block as usize,
+        None,
+    );
     let file = |calls: &mut HashMap<usize, Arc<Call>>| {
         let (status, size) = words(block);
         status.store(E_PENDING as u32 as usize, Ordering::Release);
@@ -1339,7 +1571,7 @@ pub fn XAsyncBegin(
         }
     };
     if let Some(prev) = left_behind {
-        prev.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+        prev.cleanup(block);
         let mut calls = lock(&CALLS);
         file(&mut calls);
     }
@@ -1377,15 +1609,7 @@ pub(super) fn pending_status(
     if q.terminated.load(Ordering::Acquire) {
         return Err(E_ABORT);
     }
-    let call = Arc::new(Call {
-        provider: noop,
-        context: 0,
-        identity: identity as usize,
-        block: block as usize,
-        host_completion: Mutex::new(Some((q, routine))),
-        state: Mutex::default(),
-        finished: Condvar::new(),
-    });
+    let call = Call::new(noop, 0, identity as usize, block as usize, Some((q, routine)));
     let (status, size) = words(block);
     size.store(0, Ordering::Release);
     status.store(E_PENDING as u32 as usize, Ordering::Release);
@@ -1512,15 +1736,19 @@ fn publish_call(
         },
     };
     let (status, size) = words(block);
-    let release_now = result < 0 || required_size == 0;
-    if release_now {
-        release_call(block, &call);
-    }
+    let removed = if result < 0 || required_size == 0 {
+        take_call_if_eq(block, &call)
+    } else {
+        None
+    };
     size.store(required_size, Ordering::Release);
     status.store(result as u32 as usize, Ordering::Release);
     state.done = Some(result);
     call.finished.notify_all();
     drop(state);
+    if let Some(removed) = removed {
+        removed.cleanup(block);
+    }
     Some(Completion {
         address: block as usize,
         queue: completion_queue,
@@ -1627,7 +1855,7 @@ pub fn XAsyncGetResult(
         // SAFETY: checked non-null.
         unsafe { used.write(size) };
     }
-    call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+    call.cleanup(block);
     hr
 }
 
@@ -2471,5 +2699,149 @@ mod tests {
         assert_eq!(XTaskQueueGetPort(owned, COMPLETION + 1, &mut bad_out), E_INVALIDARG);
         assert_eq!(bad_out, sentinel);
         XTaskQueueCloseHandle(owned);
+    }
+
+    #[test]
+    fn op_cleanup_waits_for_concurrent_in_flight_provider_call() {
+        use std::sync::mpsc;
+
+        struct Gate {
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+            cleanup_ran: AtomicBool,
+            in_flight_during_cleanup: AtomicBool,
+            provider_inside: AtomicBool,
+        }
+
+        extern "system" fn gate_provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: test keeps `Gate` alive across the entire call.
+            let gate = unsafe { &*(*data).context.cast::<Gate>() };
+            match op {
+                OP_DO_WORK => {
+                    gate.provider_inside.store(true, Ordering::Release);
+                    if let Some(tx) = lock(&gate.entered_tx).take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = lock(&gate.release_rx).take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    gate.provider_inside.store(false, Ordering::Release);
+                    S_OK
+                }
+                OP_CLEANUP => {
+                    if gate.provider_inside.load(Ordering::Acquire) {
+                        gate.in_flight_during_cleanup.store(true, Ordering::Release);
+                    }
+                    gate.cleanup_ran.store(true, Ordering::Release);
+                    S_OK
+                }
+                _ => S_OK,
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::new(Gate {
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            cleanup_ran: AtomicBool::new(false),
+            in_flight_during_cleanup: AtomicBool::new(false),
+            provider_inside: AtomicBool::new(false),
+        });
+        let call = Call::new(
+            gate_provider,
+            Arc::as_ptr(&gate) as usize,
+            0,
+            0,
+            None,
+        );
+        let worker_call = Arc::clone(&call);
+        let worker = std::thread::spawn(move || {
+            assert_eq!(
+                worker_call.provider(OP_DO_WORK, std::ptr::null_mut(), 0, std::ptr::null_mut()),
+                S_OK
+            );
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("provider entered");
+        assert_eq!(call.provider_in_flight.load(Ordering::Acquire), 1);
+
+        let (cleanup_done_tx, cleanup_done_rx) = mpsc::channel();
+        let cleaner_call = Arc::clone(&call);
+        let cleaner = std::thread::spawn(move || {
+            cleaner_call.cleanup(std::ptr::null_mut());
+            let _ = cleanup_done_tx.send(());
+        });
+
+        // While provider is held in flight, OP_CLEANUP must NOT run yet.
+        assert!(cleanup_done_rx.recv_timeout(Duration::from_millis(80)).is_err());
+        assert!(!gate.cleanup_ran.load(Ordering::Acquire));
+
+        release_tx.send(()).expect("release provider");
+        worker.join().expect("join worker");
+        cleanup_done_rx.recv_timeout(Duration::from_secs(5)).expect("cleanup finished");
+        cleaner.join().expect("join cleaner");
+        assert!(gate.cleanup_ran.load(Ordering::Acquire));
+        assert!(!gate.in_flight_during_cleanup.load(Ordering::Acquire));
+        assert_eq!(call.provider_in_flight.load(Ordering::Acquire), 0);
+
+        // Calling cleanup a second time is strictly a no-op (no double-free).
+        gate.cleanup_ran.store(false, Ordering::Release);
+        call.cleanup(std::ptr::null_mut());
+        assert!(!gate.cleanup_ran.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn op_cleanup_defers_reentrant_completion_without_deadlock() {
+        static CLEANUP_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static SAW_INSIDE_BEGIN: AtomicBool = AtomicBool::new(false);
+        static INSIDE_BEGIN: AtomicBool = AtomicBool::new(false);
+
+        extern "system" fn reentrant_provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: runtime provides valid block pointer.
+            let data = unsafe { &*data };
+            match op {
+                OP_BEGIN => {
+                    INSIDE_BEGIN.store(true, Ordering::Release);
+                    XAsyncComplete(data.block, S_OK, 0);
+                    // Cleanup must be deferred until OP_BEGIN returns.
+                    assert_eq!(CLEANUP_COUNT.load(Ordering::Acquire), 0);
+                    INSIDE_BEGIN.store(false, Ordering::Release);
+                    S_OK
+                }
+                OP_CLEANUP => {
+                    if INSIDE_BEGIN.load(Ordering::Acquire) {
+                        SAW_INSIDE_BEGIN.store(true, Ordering::Release);
+                    }
+                    CLEANUP_COUNT.fetch_add(1, Ordering::AcqRel);
+                    S_OK
+                }
+                _ => S_OK,
+            }
+        }
+
+        CLEANUP_COUNT.store(0, Ordering::Release);
+        SAW_INSIDE_BEGIN.store(false, Ordering::Release);
+        INSIDE_BEGIN.store(false, Ordering::Release);
+        let q = manual_queue();
+        let mut block = AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(
+            XAsyncBegin(
+                &mut block,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                Some(reentrant_provider)
+            ),
+            S_OK
+        );
+        assert_eq!(CLEANUP_COUNT.load(Ordering::Acquire), 1);
+        assert!(!SAW_INSIDE_BEGIN.load(Ordering::Acquire));
+        assert_eq!(XAsyncGetStatus(&mut block, false), S_OK);
+        XTaskQueueCloseHandle(q);
     }
 }

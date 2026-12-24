@@ -2455,6 +2455,9 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         let orig: extern "system" fn(usize) -> u64 =
             unsafe { std::mem::transmute(base + R_MAIN_START) };
         let r = orig(bucket);
+        if upstream_on || verify_on {
+            record_upstream_bucket_exit(base, bidx, total, pre_d918, pre_647e, pre_644c, verify_on);
+        }
         if prof {
             let dt = crate::subrender_order::tsc_delta_us(
                 crate::subrender_order::rdtsc_now().wrapping_sub(t0),
@@ -3359,8 +3362,9 @@ fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
     // written byte range into the RT instance-ring unlock struct at `+0x758DB`.
     let _ = unsafe { larp_recomp::rt_ring::install(blake3_hex, base) };
     let want_prof = cfg!(feature = "tracy") || crate::subrender_lpt::p78_profile_enabled();
-    let want_upstream = upstream_soa_enabled() || p78_retained_soa_enabled() || soa_verify_enabled();
-    if !want_prof && !want_upstream {
+    // Gate interior `build_b` profiling trampolines strictly on profiling/verify so
+    // default-ON `LARP_P78_RETAINED_SOA` never installs 9 profiling hooks in Release.
+    if !want_prof && !soa_verify_enabled() {
         return;
     }
     if recomp_active {

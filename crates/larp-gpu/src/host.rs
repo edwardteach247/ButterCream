@@ -3916,12 +3916,13 @@ fn over_budget_reclaim(now: u64) {
     let over = f.used.saturating_sub(f.budget).max(f.used.saturating_sub(f.target()));
     let (heaps_n, heaps_b) = crate::heaps::trim_empty_over_budget();
     let rt_b = crate::rt::trim_for_vram_pressure(over.max(64 << 20));
+    let recycled_pool_b = crate::poolheap::trim_recycled_slabs_older_than(2_000);
     let spares_opt = crate::texheap::reclaimable_spare_bytes_try();
     let spares_b = spares_opt.unwrap_or(0);
     if spares_opt != Some(0) {
         crate::texheap::request_trim(over);
     }
-    let nothing_reclaimable = heaps_b == 0 && rt_b == 0 && spares_b == 0;
+    let nothing_reclaimable = heaps_b == 0 && rt_b == 0 && recycled_pool_b == 0 && spares_b == 0;
     let prev_streak = ZERO_RECLAIM_STREAK.load(Ordering::Relaxed);
     let (next_streak, log_info) = over_budget_reclaim_step_streak(prev_streak, nothing_reclaimable);
     ZERO_RECLAIM_STREAK.store(next_streak, Ordering::Relaxed);
@@ -6335,6 +6336,17 @@ pub(crate) fn zero_pieces(len: u64, tail: u64) -> impl Iterator<Item = (u64, u64
     (0..tail.div_ceil(ZEROS_LEN)).map(move |i| {
         let done = i * ZEROS_LEN;
         (len + done, (tail - done).min(ZEROS_LEN))
+    })
+}
+
+/// Splits a buffer clear of `len` bytes from offset `0` into `(dest_offset, bytes)`
+/// pieces of at most `chunk` bytes each (e.g. `ownedslab::LARGEST = 1 MiB` for
+/// clearing up to 32 MiB recycled `heaps::buffer_enhanced` buffers).
+pub(crate) fn zero_chunks(len: u64, chunk: u64) -> impl Iterator<Item = (u64, u64)> {
+    let step = chunk.max(1);
+    (0..len.div_ceil(step)).map(move |i| {
+        let done = i * step;
+        (done, (len - done).min(step))
     })
 }
 
@@ -18714,6 +18726,43 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+static HAS_PENDING_PLACED_REFRESHES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PENDING_PLACED_REFRESHES: Mutex<crate::descriptor::host::Refreshes> = Mutex::new(Vec::new());
+
+/// Synchronously reclaims superseded alias-pool layouts right when the title
+/// releases its old reservation (`poolheap::given_back`), parking retired slabs
+/// for zero-overlap reuse before `poolheap::lay_out()` allocates new heaps.
+pub(crate) fn reclaim_replaced_pools_now() {
+    static RECLAIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(host) = host_if_initialized() else {
+        return;
+    };
+    if RECLAIMING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            RECLAIMING.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Guard;
+    let mut fresh = Vec::new();
+    let mut submitted_guard = Some(host.lock_submitted());
+    host.let_replaced_pools_go(&mut submitted_guard, now_ms(), &mut fresh);
+    drop(submitted_guard);
+    if !fresh.is_empty() {
+        PENDING_PLACED_REFRESHES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(fresh);
+        HAS_PENDING_PLACED_REFRESHES.store(true, Ordering::Release);
+    }
+    settle_now(WHY_POOL);
+    bury_inner(finished(), false, false);
+}
+
 /// Ensures submission `sub` (which recorded a readback object copy) has landed
 /// on `larp-relay` (`FINISHED >= sub`) before the title reads its locked memory
 /// (`17E-2` on-demand safety fence for `copyback::readbacks::locked`).
@@ -20014,6 +20063,8 @@ fn late_line(frames: f64) {
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     let mut index: FastMap<usize, usize> = FastMap::default();
+    let mut declared_total = 0u64;
+    let audit_on = crate::shadow::readback_audit_enabled();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
         let range = (address, address + len);
         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -20021,11 +20072,19 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             let ranges = &mut back[pos].1;
             if !ranges.contains(&range) {
                 ranges.push(range);
+                declared_total += 1;
+                if audit_on {
+                    crate::shadow::audit_declared_write(shadow, len);
+                }
             }
         } else {
             let pos = back.len();
             index.insert(key, pos);
             back.push((shadow.clone(), vec![range]));
+            declared_total += 1;
+            if audit_on {
+                crate::shadow::audit_declared_write(shadow, len);
+            }
         }
     };
     for list in runs {
@@ -20051,6 +20110,9 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
                 add(shadow, *address, *len);
             }
         }
+    }
+    if declared_total > 0 {
+        crate::shadow::note_declared_writes(declared_total);
     }
     back
 }
@@ -23002,8 +23064,8 @@ impl Host {
         // GPU completion via `COPY_RETIREMENTS` (async) or `retire` (sync).
         unsafe {
             for (dst, len) in &zeros {
-                if *len > 0 {
-                    list.CopyBufferRegion(dst, 0, source, 0, *len);
+                for (at, chunk) in zero_chunks(*len, crate::ownedslab::LARGEST) {
+                    list.CopyBufferRegion(dst, at, source, 0, chunk);
                 }
             }
             if copy_enhanced_barrier_enabled(self.is_amd())
@@ -29655,6 +29717,14 @@ impl Host {
         } = &mut submit_scratch.0;
         // Both slot remakes settle before taking a making stripe (`W9A-6` / `#6873`).
         // The submission lock excludes new GPU readers until this batch is sent.
+        if HAS_PENDING_PLACED_REFRESHES.swap(false, Ordering::AcqRel) {
+            fresh.extend(
+                PENDING_PLACED_REFRESHES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drain(..),
+            );
+        }
         self.let_replaced_pools_go(&mut submitted_guard, COARSE_MS.load(Ordering::Relaxed), fresh);
         if !runs.is_empty() {
             crate::descriptor::host::handoff(
@@ -44803,6 +44873,9 @@ impl Host {
         }
         if placement.is_none()
             && Self::placed_shadows_enabled()
+            && size > 0
+            && crate::ownedslab::zero_flush_wired()
+            && crate::ownedslab::zero_source().is_some()
             && let Some(buffer) = crate::heaps::buffer_enhanced(
                 &self.device,
                 crate::heaps::Kind::CardPinned,
@@ -44811,6 +44884,10 @@ impl Host {
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             )
         {
+            // Recycled `heaps::Kind::CardPinned` slices are unzeroed (`heaps.rs:2063`);
+            // queue a GPU zero-fill ahead of any overlapping work so callers never
+            // observe stale bytes from a prior buffer lifetime (P0-B).
+            crate::ownedslab::queue_zero_external(&buffer, size);
             crate::made::at("card buffer (placed)", size);
             MADE[4].fetch_add(1, Ordering::Relaxed);
             MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -47676,6 +47753,17 @@ mod blackwell_and_waterfall_tests {
         assert_eq!(
             zero_pieces(100, 2 * ZEROS_LEN + 7).collect::<Vec<_>>(),
             [(100, ZEROS_LEN), (100 + ZEROS_LEN, ZEROS_LEN), (100 + 2 * ZEROS_LEN, 7)]
+        );
+    }
+
+    #[test]
+    fn zero_chunks_splits_large_buffers_into_source_sized_copies() {
+        let src = crate::ownedslab::LARGEST;
+        assert_eq!(zero_chunks(0, src).collect::<Vec<_>>(), Vec::<(u64, u64)>::new());
+        assert_eq!(zero_chunks(src, src).collect::<Vec<_>>(), [(0, src)]);
+        assert_eq!(
+            zero_chunks(2 * src + 65536, src).collect::<Vec<_>>(),
+            [(0, src), (src, src), (2 * src, 65536)]
         );
     }
 

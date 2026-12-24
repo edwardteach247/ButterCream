@@ -982,6 +982,13 @@ fn ours_status(target: Target) -> String {
         Target::FullSizeReflections => full_size_reflections_status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
+        Target::RayTracing => {
+            if RT_MODE.load(Ordering::Relaxed) != 2 {
+                "takes effect at the next start".to_owned()
+            } else {
+                String::new()
+            }
+        }
         Target::Language
         | Target::FirstPerson
         | Target::Fov(_)
@@ -991,7 +998,6 @@ fn ours_status(target: Target) -> String {
         | Target::FrameCap
         | Target::FramePacing
         | Target::Monitor
-        | Target::RayTracing
         | Target::DistantRtShadows
         | Target::ReflectionResolution
         | Target::Fsr4Int8
@@ -1942,15 +1948,11 @@ pub unsafe fn applying(block: *mut u8) {
                 }
             }
             Some(v) => {
-                // SAFETY: the caller supplies the complete writable settings block.
-                unsafe { apply_motion_blur_floor(block) };
                 if first {
                     o.title = Some(was);
                 }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
-                // SAFETY: the caller supplies the complete writable settings block.
-                unsafe { apply_motion_blur_floor(block) };
                 if first {
                     ours.push(format!(
                         "{} {} (the title's {})",
@@ -2155,6 +2157,15 @@ pub unsafe fn asking(manager: usize, world_lod: *const f32) {
     let mut sync_interval_queued = false;
     let mut hdr_peak_queued = false;
     let mut hdr_calib_queued = false;
+    let mut motion_blur_changed = false;
+    let mut motion_blur_turned_on = false;
+    let mut motion_blur_param_queued = false;
+    let prev_motion_blur_off = s
+        .opts
+        .iter()
+        .find(|o| o.def.key == "motion_blur")
+        .and_then(|o| o.running.map(|i| o.def.choices[i].value).or(o.title))
+        .is_some_and(|v| v <= 0.0);
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
@@ -2162,6 +2173,13 @@ pub unsafe fn asking(manager: usize, world_lod: *const f32) {
         o.running = pick;
         frame_rate_queued |= o.def.key == "frame_rate";
         sync_interval_queued |= o.def.key == "sync_interval";
+        if o.def.key == "motion_blur" {
+            motion_blur_changed = true;
+            let next_val = pick.map(|i| o.def.choices[i].value).or(o.title);
+            motion_blur_turned_on = prev_motion_blur_off && next_val.is_some_and(|v| v > 0.0);
+        } else if matches!(o.def.key, "motion_blur_limit" | "motion_blur_scale") {
+            motion_blur_param_queued = true;
+        }
         if o.def.key == "hdr_peak_brightness" {
             hdr_peak_queued = true;
             hdr_calib_queued = true;
@@ -2248,13 +2266,19 @@ pub unsafe fn asking(manager: usize, world_lod: *const f32) {
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
+    let gfx_ultra = GFX_ULTRA.load(Ordering::Relaxed);
     if rt_changed || gfx_changed {
         for o in &s.opts {
             if !o.def.target.in_block() || matches!(o.def.when, When::Start(_)) {
                 continue;
             }
-            let affected = (rt_changed && o.def.key.starts_with("rt_"))
-                || (gfx_changed && o.def.page == Page::Untested);
+            let affected = setting_affected_by_mode_change(
+                o.def.key,
+                o.def.page,
+                rt_changed,
+                gfx_changed,
+                gfx_ultra,
+            );
             if affected && let Some(title) = o.title {
                 let v = floor(o.def.key, ultra(o.def).or_else(|| o.written()), title).unwrap_or(title);
                 // SAFETY: our copy, BLOCK_SIZE bytes.
@@ -2291,9 +2315,26 @@ pub unsafe fn asking(manager: usize, world_lod: *const f32) {
             }
         }
     }
-    if !given.is_empty() {
+    let motion_blur_desired_off = s
+        .opts
+        .iter()
+        .find(|o| o.def.key == "motion_blur")
+        .and_then(|o| o.running.map(|i| o.def.choices[i].value).or(o.title))
+        .is_some_and(|v| v <= 0.0);
+    if motion_blur_turned_on && !motion_blur_zero_allowed() {
+        for key in ["motion_blur_limit", "motion_blur_scale"] {
+            if let Some(o) = s.opts.iter().find(|o| o.def.key == key)
+                && let Some(v) = o.written().or(o.title)
+            {
+                // SAFETY: our copy, BLOCK_SIZE bytes.
+                unsafe { put(block, o.def.target, v) };
+                given.push(format!("{}={}", o.def.key, o.number(v)));
+            }
+        }
+    }
+    if !given.is_empty() || motion_blur_changed || motion_blur_param_queued {
         // SAFETY: our copy, BLOCK_SIZE bytes.
-        unsafe { apply_motion_blur_floor(block) };
+        unsafe { apply_motion_blur_floor_with(block, motion_blur_desired_off, motion_blur_zero_allowed()) };
     }
     if queued {
         QUEUED.store(false, Ordering::Release);
@@ -2388,12 +2429,30 @@ unsafe fn sync_interval_for_frame_rate(
     SyncIntervalChange::Unchanged
 }
 
+fn setting_affected_by_mode_change(
+    key: &str,
+    page: Page,
+    rt_changed: bool,
+    gfx_changed: bool,
+    gfx_ultra: bool,
+) -> bool {
+    (rt_changed && key.starts_with("rt_"))
+        || (rt_changed && gfx_ultra && larp_game::settings::rt_shadow_raster_backup(key).is_some())
+        || (gfx_changed && page == Page::Untested)
+}
+
+fn motion_blur_zero_allowed() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var_os("LARP_MOTION_BLUR_ZERO").is_some_and(|v| v == "1"))
+}
+
 /// Zero-motion-blur workaround: the title's own motion-blur pass breaks when
 /// turned completely off (`motion_blur = 0` / `limit = 0` / `scale = 0`), so
 /// keep its working path at the minimum blur unless `LARP_MOTION_BLUR_ZERO=1`.
-unsafe fn apply_motion_blur_floor(block: *mut u8) {
-    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LARP_MOTION_BLUR_ZERO").is_some_and(|v| v == "1")) {
+/// When `force_floor` is true (user has `motion_blur = off`), keeps the safe
+/// minimum even if `limit` or `scale` was adjusted independently.
+unsafe fn apply_motion_blur_floor_with(block: *mut u8, force_floor: bool, zero_allowed: bool) {
+    if zero_allowed {
         return;
     }
     static TARGETS: std::sync::OnceLock<Option<[Target; 3]>> = std::sync::OnceLock::new();
@@ -2410,7 +2469,7 @@ unsafe fn apply_motion_blur_floor(block: *mut u8) {
     // SAFETY: these settings name fields in the caller's settings block.
     let values = unsafe { (get(block, on), get(block, limit), get(block, scale)) };
     if let (Some(o), Some(l), Some(s)) = values
-        && !(o > 0.0 && l > 0.0 && s > 0.0)
+        && (force_floor || !(o > 0.0 && l > 0.0 && s > 0.0))
     {
         // SAFETY: the fields read above are writable for this call.
         unsafe {
@@ -2419,6 +2478,11 @@ unsafe fn apply_motion_blur_floor(block: *mut u8) {
             put(block, scale, 0.1);
         }
     }
+}
+
+unsafe fn apply_motion_blur_floor(block: *mut u8) {
+    // SAFETY: caller supplies a writable `BLOCK_SIZE` settings block.
+    unsafe { apply_motion_blur_floor_with(block, false, motion_blur_zero_allowed()) };
 }
 
 /// Parses a frame-rate cap value from `LARP_FRAME_RATE` (`1..=1000`, or
@@ -3006,5 +3070,74 @@ mod floor_tests {
             super::resolve_settings_path(base, Some(&format!("  {iso}  "))),
             PathBuf::from(iso)
         );
+    }
+
+    #[test]
+    fn rt_change_refreshes_ultra_raster_shadow_backups() {
+        assert!(super::setting_affected_by_mode_change(
+            "rt_directional_shadows",
+            Page::Untested,
+            true,
+            false,
+            false
+        ));
+        assert!(super::setting_affected_by_mode_change(
+            "directional_shadow_quality",
+            Page::Untested,
+            true,
+            false,
+            true
+        ));
+        assert!(super::setting_affected_by_mode_change(
+            "local_shadow_quality",
+            Page::Untested,
+            true,
+            false,
+            true
+        ));
+        assert!(!super::setting_affected_by_mode_change(
+            "directional_shadow_quality",
+            Page::Untested,
+            true,
+            false,
+            false
+        ));
+        assert!(super::setting_affected_by_mode_change(
+            "ambient_lighting_quality",
+            Page::Untested,
+            false,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn motion_blur_floor_forces_safe_minimum_when_off_without_breaking_zero_opt_in() {
+        let target = |key| SETTINGS.iter().find(|d| d.key == key).unwrap().target;
+        let (on, limit, scale) = (
+            target("motion_blur"),
+            target("motion_blur_limit"),
+            target("motion_blur_scale"),
+        );
+        let mut block = vec![0u8; BLOCK_SIZE];
+        let ptr = block.as_mut_ptr();
+        unsafe {
+            put(ptr, on, 1.0);
+            put(ptr, limit, 16.0);
+            put(ptr, scale, 0.75);
+            // Force floor while motion_blur = off even when limit/scale are non-zero.
+            super::apply_motion_blur_floor_with(ptr, true, false);
+            assert_eq!(get(ptr, on), Some(1.0));
+            assert_eq!(get(ptr, limit), Some(1.0));
+            assert_eq!(get(ptr, scale), Some(0.1_f32 as f64));
+            // Respect LARP_MOTION_BLUR_ZERO=1 opt-in.
+            put(ptr, on, 0.0);
+            put(ptr, limit, 0.0);
+            put(ptr, scale, 0.0);
+            super::apply_motion_blur_floor_with(ptr, true, true);
+            assert_eq!(get(ptr, on), Some(0.0));
+            assert_eq!(get(ptr, limit), Some(0.0));
+            assert_eq!(get(ptr, scale), Some(0.0));
+        }
     }
 }

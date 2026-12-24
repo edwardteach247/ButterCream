@@ -38,7 +38,7 @@ const PC_HEAP_LARGE: u64 = 64 << 20;
 const PC_HEAP_SMALL: u64 = 32 << 20;
 const SMALL_RAM_CEILING: u64 = 16 << 30;
 /// The largest copy placed: one heap holds 16 of them at least.
-const LARGEST: u64 = 1 << 20;
+pub(crate) const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive (discrete: 64 MiB; tight/UMA: 16 MiB).
@@ -364,7 +364,9 @@ fn place_in(
         }
     }
     // Slow path: call `CreateHeap` OUTSIDE the pool lock!
-    let new_heap = make_sized_with(heap_sz, label, false)?;
+    // Zero-initialized by D3D12 because `Shadow::owned_copy` callers may read
+    // bump-placed buffers without an initial CPU upload (prevents stale VRAM).
+    let new_heap = make_sized_with(heap_sz, label, true)?;
     let mut slabs = pool.lock().unwrap_or_else(|e| e.into_inner());
     let counts = slabs.counts;
     // Re-check in case a peer already installed a fresh slab while we were in CreateHeap.
@@ -820,11 +822,23 @@ pub(crate) fn mark_zero_flush_wired() {
     ZERO_FLUSH_WIRED.store(true, Release);
 }
 
+#[inline]
+pub(crate) fn zero_flush_wired() -> bool {
+    ZERO_FLUSH_WIRED.load(Acquire)
+}
+
 #[allow(dead_code)]
 pub(crate) fn zero_source() -> Option<&'static ID3D12Resource> {
     ZERO_SOURCE
         .get_or_init(|| crate::host::host()?.uav_buffer(crate::hostmem::Pool::Copies, LARGEST))
         .as_ref()
+}
+
+/// Queues a GPU zero-fill on `copy_queue` for a recycled buffer placed outside
+/// `ownedslab` (e.g. `Host::owned_title_buffer` via `heaps::buffer_enhanced`),
+/// so callers never observe stale VRAM bytes from a prior resource lifetime.
+pub(crate) fn queue_zero_external(dst: &ID3D12Resource, size: u64) {
+    queue_zero(&PENDING_ZEROS, &ZEROS_WAITING, true, dst, size);
 }
 
 thread_local! {

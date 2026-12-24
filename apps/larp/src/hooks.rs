@@ -2469,6 +2469,221 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
 /// The two fill functions as they were (graphics, async compute).
 static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
+/// FN2-GFX.3 relay mode resolved from `LARP_VERIFY_FLUSH` (`--verify-flush`)
+/// and `LARP_NATIVE_GRC_FLUSH` (default `Off` = bypass-free).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushRelayMode {
+    Off,
+    Verify,
+    Native,
+}
+
+fn flush_relay_mode_from(verify_env: Option<&str>, native_env: Option<&str>) -> FlushRelayMode {
+    let truthy = |raw: Option<&str>| {
+        raw.is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    };
+    if truthy(verify_env) {
+        FlushRelayMode::Verify
+    } else if truthy(native_env) {
+        FlushRelayMode::Native
+    } else {
+        FlushRelayMode::Off
+    }
+}
+
+fn flush_relay_mode() -> FlushRelayMode {
+    static MODE: std::sync::OnceLock<FlushRelayMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        flush_relay_mode_from(
+            std::env::var("LARP_VERIFY_FLUSH").ok().as_deref(),
+            std::env::var("LARP_NATIVE_GRC_FLUSH").ok().as_deref(),
+        )
+    })
+}
+
+static ORIG_FLUSH_DRAW_BINDINGS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_FLUSH_COMPUTE_WIDE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_FLUSH_COMPUTE_NARROW: AtomicUsize = AtomicUsize::new(0);
+static GRC_FLUSH_VERIFIED: AtomicU64 = AtomicU64::new(0);
+static GRC_FLUSH_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+static TABLE_FILL_VERIFIED: AtomicU64 = AtomicU64::new(0);
+static TABLE_FILL_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+static FLUSH_RELAY_HANDLES: std::sync::OnceLock<Vec<larp_loader::AtomicRelayHook>> =
+    std::sync::OnceLock::new();
+
+#[inline]
+fn maybe_log_grc_flush_verify(total: u64) {
+    if total != 0 && (total & 0xFFFF) == 0 {
+        tracing::info!(
+            target: "larp::grc_flush",
+            grc_flush_verified = GRC_FLUSH_VERIFIED.load(Ordering::Relaxed),
+            grc_flush_mismatches = GRC_FLUSH_MISMATCHES.load(Ordering::Relaxed),
+            table_fill_verified = TABLE_FILL_VERIFIED.load(Ordering::Relaxed),
+            table_fill_mismatches = TABLE_FILL_MISMATCHES.load(Ordering::Relaxed),
+            "grc_flush verify progress"
+        );
+    }
+}
+
+/// Read-only graphics `table_fill` verifier comparing every non-pending,
+/// non-null 32-byte descriptor against `table + pos * 32` after the original runs.
+unsafe fn verify_table_fill_gfx_readonly(block: u64, layout: u64, table: u64) {
+    if block == 0 || layout == 0 || table == 0 {
+        return;
+    }
+    const DESC_BYTES: usize = 32;
+    let l = layout as *const u8;
+    let b = block as *const u8;
+    let dst = table as *const u8;
+    unsafe {
+        let n_srv = usize::from(*l.add(0x0B));
+        let n_uav = usize::from(*l.add(0x0D));
+        let n_cbv = usize::from(*l.add(0x0F));
+        let mut entry = l.add(0x18).cast::<u32>();
+        let groups: [(usize, usize, usize, usize); 3] = [
+            (n_srv, 0x12740, 0xC580, 0x18),
+            (n_uav, 0x0EDC0, 0, 0x18),
+            (n_cbv, 0x0D240, 0xB6C0, 0x38),
+        ];
+        for (count, slots_sub, pending_sub, view_desc_off) in groups {
+            for _ in 0..count {
+                let word = entry.read_unaligned();
+                entry = entry.add(1);
+                let slot = (word & 0x7FF) as usize;
+                if pending_sub != 0
+                    && b.sub(pending_sub).cast::<u16>().add(slot).read_unaligned() != 0
+                {
+                    continue;
+                }
+                let obj = b.sub(slots_sub).cast::<*const u8>().add(slot).read_unaligned();
+                if obj.is_null() {
+                    continue;
+                }
+                let desc = obj.add(view_desc_off).cast::<*const u8>().read_unaligned();
+                if desc.is_null() {
+                    continue;
+                }
+                let pos = ((word >> 16) & 0x3FF) as usize;
+                let ours = std::slice::from_raw_parts(desc, DESC_BYTES);
+                let theirs = std::slice::from_raw_parts(dst.add(pos * DESC_BYTES), DESC_BYTES);
+                if ours == theirs {
+                    TABLE_FILL_VERIFIED.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    TABLE_FILL_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+                    larp_loader::record_verify_mismatch();
+                }
+            }
+        }
+    }
+}
+
+extern "system" fn verify_draw_bindings_thunk(ctx: u64, dirty: u64) -> u64 {
+    let orig: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(ORIG_FLUSH_DRAW_BINDINGS.load(Ordering::Acquire)) };
+    if ctx == 0 {
+        return orig(ctx, dirty);
+    }
+    let c = ctx as *const u8;
+    let pipe = unsafe { c.add(0x12328).cast::<*const u8>().read_unaligned() };
+    let mut expected = [0u64; 4];
+    let mut active = [false; 4];
+    if !pipe.is_null() {
+        unsafe {
+            for i in 0..4usize {
+                let root = *pipe.add(0x50 + i);
+                let given = c.add(0x32160 + i * 8).cast::<u64>().read_unaligned();
+                if root != 0xFF && given != 0 && ((dirty >> i) & 0x1011) != 0 {
+                    expected[i] = given;
+                    active[i] = true;
+                }
+            }
+        }
+    }
+    let ret = orig(ctx, dirty);
+    let mut ok = true;
+    unsafe {
+        for i in 0..4usize {
+            if active[i] {
+                let actual = c.add(0x32180 + i * 8).cast::<u64>().read_unaligned();
+                if actual != expected[i] {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    let total = if ok {
+        GRC_FLUSH_VERIFIED.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        GRC_FLUSH_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+        larp_loader::record_verify_mismatch();
+        GRC_FLUSH_VERIFIED.load(Ordering::Relaxed)
+    };
+    maybe_log_grc_flush_verify(total);
+    ret
+}
+
+extern "system" fn verify_compute_wide_thunk(ctx: u64) -> u64 {
+    let orig: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute(ORIG_FLUSH_COMPUTE_WIDE.load(Ordering::Acquire)) };
+    let ret = orig(ctx);
+    if ctx != 0 {
+        let rem = unsafe { (ctx as *const u8).add(0x12528).cast::<u64>().read_unaligned() };
+        let total = if rem == 0 {
+            GRC_FLUSH_VERIFIED.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            GRC_FLUSH_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+            larp_loader::record_verify_mismatch();
+            GRC_FLUSH_VERIFIED.load(Ordering::Relaxed)
+        };
+        maybe_log_grc_flush_verify(total);
+    }
+    ret
+}
+
+extern "system" fn verify_compute_narrow_thunk(ctx: u64) -> u64 {
+    let orig: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute(ORIG_FLUSH_COMPUTE_NARROW.load(Ordering::Acquire)) };
+    let ret = orig(ctx);
+    if ctx != 0 {
+        let rem = unsafe { (ctx as *const u8).add(0x20).cast::<u64>().read_unaligned() };
+        let total = if rem == 0 {
+            GRC_FLUSH_VERIFIED.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            GRC_FLUSH_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+            larp_loader::record_verify_mismatch();
+            GRC_FLUSH_VERIFIED.load(Ordering::Relaxed)
+        };
+        maybe_log_grc_flush_verify(total);
+    }
+    ret
+}
+
+fn pe_size_of_image(base: usize) -> Option<usize> {
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `base` is the mapped title PE image header.
+    unsafe {
+        let dos = base as *const u8;
+        if dos.cast::<u16>().read_unaligned() != 0x5A4D {
+            return None;
+        }
+        let e_lfanew = dos.add(0x3C).cast::<u32>().read_unaligned() as usize;
+        if e_lfanew == 0 || e_lfanew > 0x1000 {
+            return None;
+        }
+        let nt = dos.add(e_lfanew);
+        if nt.cast::<u32>().read_unaligned() != 0x0000_4550 {
+            return None;
+        }
+        let size = nt.add(0x50).cast::<u32>().read_unaligned() as usize;
+        (size > 0x1000).then_some(size)
+    }
+}
+
 /// Pre-detour trampolines `[gfx, compute]` saved by [`descriptor_tables`] for
 /// `larp-recomp`'s direct tablefill bridge (0 if not installed).
 pub fn orig_table_fills() -> [usize; 2] {
@@ -2490,6 +2705,10 @@ fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
         unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Relaxed)) };
     let result = original(block, layout, table);
     larp_hle::tablefill::filled(table, layout);
+    if N == 0 && flush_relay_mode() == FlushRelayMode::Verify {
+        // SAFETY: `table_fill_gfx` just filled `table` from `block` + `layout`.
+        unsafe { verify_table_fill_gfx_readonly(block, layout, table) };
+    }
     result
 }
 
@@ -2499,6 +2718,93 @@ extern "system" fn table_filled_gfx(block: u64, layout: u64, table: u64) -> u64 
 
 extern "system" fn table_filled_compute(block: u64, layout: u64, table: u64) -> u64 {
     table_filled::<1>(block, layout, table)
+}
+
+/// Installs `larp-titledb` `.pdata`-safe [`larp_loader::AtomicRelayHook`] relays
+/// for `table_fill` and the 4 `grcContext::Flush` entry points using zero raw
+/// hex RVAs. No-op (bypass-free) when neither `--verify-flush` nor
+/// `LARP_NATIVE_GRC_FLUSH=1` is active.
+pub fn install_grc_flush_relays(blake3_hex: &str, base: usize, image_size: usize) -> usize {
+    let mode = flush_relay_mode();
+    if mode == FlushRelayMode::Off {
+        return 0;
+    }
+    use larp_loader::larp_titledb::{HookMode, SymbolId, TitleDb};
+    let db = TitleDb::retail_1_0_2_1();
+    if !db.build().matches_hex(blake3_hex) {
+        return 0;
+    }
+    let Ok(zone) = larp_loader::RelayZone::create_near(base, image_size, 0x1_0000, 0x4000) else {
+        tracing::warn!("grc_flush: failed to reserve RelayZone near title image");
+        return 0;
+    };
+    let mut installed = Vec::new();
+    let specs: [(SymbolId, usize, &AtomicUsize); 4] = [
+        (SymbolId::GrcFlushDrawState, 0, &ORIG_FLUSH_DRAW_BINDINGS),
+        (
+            SymbolId::GrcFlushDrawBindings,
+            verify_draw_bindings_thunk as *const () as usize,
+            &ORIG_FLUSH_DRAW_BINDINGS,
+        ),
+        (
+            SymbolId::GrcFlushComputeWide,
+            verify_compute_wide_thunk as *const () as usize,
+            &ORIG_FLUSH_COMPUTE_WIDE,
+        ),
+        (
+            SymbolId::GrcFlushComputeNarrow,
+            verify_compute_narrow_thunk as *const () as usize,
+            &ORIG_FLUSH_COMPUTE_NARROW,
+        ),
+    ];
+    let hook_mode = match mode {
+        FlushRelayMode::Verify => HookMode::VerifyShadow,
+        FlushRelayMode::Native => HookMode::Off, // passes through until FN2-1/2 CmdSink bridge registers
+        FlushRelayMode::Off => HookMode::Off,
+    };
+    for (id, verify_fn, orig_slot) in specs {
+        let Some(entry) = db.get(id) else {
+            continue;
+        };
+        if !entry.has_verified_prologue() {
+            tracing::debug!(
+                symbol = entry.name,
+                "grc_flush: prologue mask empty in TitleDb; failing closed"
+            );
+            continue;
+        }
+        // SAFETY: mapped title image; no title thread runs yet.
+        if let Err(err) = unsafe { db.verify_prologue(base, entry) } {
+            tracing::warn!(symbol = entry.name, %err, "grc_flush: prologue mismatch, skipped");
+            continue;
+        }
+        if verify_fn == 0 {
+            continue;
+        }
+        let target = base + entry.rva as usize;
+        // SAFETY: prologue verified against retail 1.0.2.1 TitleDb before patching.
+        match unsafe { zone.install_with_verify(target, 0, 0, verify_fn, hook_mode) } {
+            Ok(relay) => {
+                if mode == FlushRelayMode::Verify {
+                    orig_slot.store(relay.original(), Ordering::Release);
+                }
+                tracing::info!(
+                    target: "larp::grc_flush",
+                    symbol = entry.name,
+                    ?mode,
+                    "grc_flush: AtomicRelayHook installed"
+                );
+                installed.push(relay);
+            }
+            Err(err) => {
+                tracing::warn!(symbol = entry.name, %err, "grc_flush: AtomicRelayHook failed");
+            }
+        }
+    }
+    let _ = zone.seal();
+    let count = installed.len();
+    let _ = FLUSH_RELAY_HANDLES.set(installed);
+    count
 }
 
 /// Detours the two functions that fill a transient descriptor table in the
@@ -2520,11 +2826,60 @@ pub fn descriptor_tables(blake3_hex: &str, base: usize) {
         tables.layout_at,
         tables.table_at,
     );
+    let mode = flush_relay_mode();
     let fills = [
-        ("descriptor_table_fill", table_filled_gfx as *const () as usize),
-        ("cctx_descriptor_table_fill_impl", table_filled_compute as *const () as usize),
+        (
+            larp_loader::larp_titledb::SymbolId::TableFillGfx,
+            "descriptor_table_fill",
+            table_filled_gfx as *const () as usize,
+        ),
+        (
+            larp_loader::larp_titledb::SymbolId::TableFillCompute,
+            "cctx_descriptor_table_fill_impl",
+            table_filled_compute as *const () as usize,
+        ),
     ];
-    for (((name, hook), f), original) in fills.into_iter().zip(&tables.fills).zip(&TABLE_FILLS) {
+    if mode != FlushRelayMode::Off
+        && let Some(img_size) = pe_size_of_image(base)
+        && let Ok(zone) = larp_loader::RelayZone::create_near(base, img_size, 0x8000, 0x2000)
+    {
+        let db = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1();
+        let mut relays = Vec::new();
+        for ((sym, name, hook), original) in fills.into_iter().zip(&TABLE_FILLS) {
+            let Some(entry) = db.get(sym) else { continue };
+            if let Err(e) = unsafe { db.verify_prologue(base, entry) } {
+                tracing::error!("hook: {name} prologue failed ({e}); {WITHOUT}");
+                continue;
+            }
+            // SAFETY: TitleDb prologue verified on untouched retail image before title threads start.
+            match unsafe {
+                zone.install_with_verify(
+                    base + entry.rva as usize,
+                    0,
+                    hook,
+                    hook,
+                    larp_loader::larp_titledb::HookMode::VerifyShadow,
+                )
+            } {
+                Ok(relay) => {
+                    original.store(relay.original(), Ordering::Release);
+                    tracing::info!(
+                        target: "larp::grc_flush",
+                        symbol = entry.name,
+                        ?mode,
+                        "grc_flush: table_fill AtomicRelayHook installed"
+                    );
+                    relays.push(relay);
+                }
+                Err(e) => tracing::error!("hook: {name} relay not placed: {e}; {WITHOUT}"),
+            }
+        }
+        let _ = zone.seal();
+        let _ = install_grc_flush_relays(blake3_hex, base, img_size);
+        std::mem::forget(relays);
+        return;
+    }
+    for (((_, name, hook), f), original) in fills.into_iter().zip(&tables.fills).zip(&TABLE_FILLS) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
@@ -5745,6 +6100,30 @@ mod fence_wait_tests {
             assert!(side >= asked && side < asked + OWN_SIZE_GRID && side <= output);
             assert_eq!(side % OWN_SIZE_GRID, 0);
             assert_eq!(own_side_on_grid(output, output), output);
+        }
+    }
+
+    #[test]
+    fn grc_flush_relay_mode_and_titledb_resolution() {
+        use super::{FlushRelayMode, flush_relay_mode_from};
+        use larp_loader::larp_titledb::{SymbolId, TitleDb};
+
+        assert_eq!(flush_relay_mode_from(None, None), FlushRelayMode::Off);
+        assert_eq!(flush_relay_mode_from(Some("0"), Some("0")), FlushRelayMode::Off);
+        assert_eq!(flush_relay_mode_from(Some("1"), None), FlushRelayMode::Verify);
+        assert_eq!(flush_relay_mode_from(Some("1"), Some("1")), FlushRelayMode::Verify);
+        assert_eq!(flush_relay_mode_from(None, Some("1")), FlushRelayMode::Native);
+
+        let db = TitleDb::retail_1_0_2_1();
+        for id in [
+            SymbolId::TableFillGfx,
+            SymbolId::TableFillCompute,
+            SymbolId::GrcFlushDrawState,
+            SymbolId::GrcFlushDrawBindings,
+            SymbolId::GrcFlushComputeWide,
+            SymbolId::GrcFlushComputeNarrow,
+        ] {
+            assert!(db.get(id).is_some(), "missing TitleDb symbol {id:?}");
         }
     }
 }

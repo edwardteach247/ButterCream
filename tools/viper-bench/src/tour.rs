@@ -15,6 +15,8 @@ pub enum CoordKind {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum CamMode {
+    /// Smooth, frame-locked gentle yaw sweep around `heading_deg` (`heading_deg + deg * sin(frac * TAU)`).
+    Pan(f32),
     Pan360,
     Static,
     Scout,
@@ -160,6 +162,11 @@ fn parse_cam_mode(s: &str) -> CamMode {
     if let Some(rest) = t.strip_prefix("orbit:").or_else(|| t.strip_prefix("ORBIT:")) {
         if let Some(r) = parse_f32(rest) {
             return CamMode::Orbit(r.clamp(8.0, 80.0));
+        }
+    }
+    if let Some(rest) = t.strip_prefix("pan:").or_else(|| t.strip_prefix("PAN:")) {
+        if let Some(deg) = parse_f32(rest) {
+            return CamMode::Pan(deg.clamp(0.5, 180.0));
         }
     }
     match t {

@@ -3166,11 +3166,11 @@ impl HostPipeline {
         } else {
             None
         };
-        let (root, root_blob, stage_bindings, sampler_places) = if fixed_list.is_none()
-            && let Some(global) =
+        let (lazy_root, root_blob, stage_bindings, sampler_places) = if fixed_list.is_none()
+            && let Some((root, root_blob, stage_bindings, sampler_places)) =
                 try_global_root_signature(host, compute.is_some(), mesh.is_some() && !legacy_mesh, &stages, fallback, lean, &translation)
         {
-            global
+            (LazyRoot::Ready(root), root_blob, stage_bindings, sampler_places)
         } else {
             // Bespoke per-pipeline fallback (rare: custom space0 static samplers,
             // layer_constants, root_cbvs, or non-standard root slots).
@@ -3511,36 +3511,78 @@ impl HostPipeline {
                 }
                 return refuse("root signature exceeds 64 DWORDs", shaders);
             }
-            let (root, root_blob) = match root_signature(&host.device, &desc_key, &params, &samplers, rs_flags) {
-                Ok(root) => root,
-                Err(e) if fixed_list.is_some() => {
-                    tracing::warn!(error = %e, ?shaders, "host root signature: refused with fixed-list root SRV, retrying tabled");
-                    return Self::build(shaders, g, quad, dynamic, fallback, lean, false);
-                }
-                Err(e) if can_lean && !super::make::out_of_memory(&e) => {
-                    tracing::debug!(
-                        error = %e,
-                        ?shaders,
-                        quad,
-                        "host root signature: promoted direct views exceeded 64-dword budget, retrying lean"
-                    );
-                    return Self::build(shaders, g, quad, dynamic, fallback, LeanStages::All, allow_fixed);
-                }
-                Err(e) if can_fallback && !super::make::out_of_memory(&e) => {
-                    tracing::warn!(
-                        error = %e,
-                        ?shaders,
-                        "host root signature: refused with a shader replacement, retrying with the translation"
-                    );
-                    return Self::build(shaders, g, quad, dynamic, true, LeanStages::None, allow_fixed);
-                }
-                Err(e) => {
-                    super::make::note_graphics_error(&e);
-                    tracing::warn!(error = %e, ?shaders, "host root signature: refused");
-                    return None;
-                }
-            };
-            (root, root_blob, stage_bindings, sampler_places)
+            if compute.is_none() && super::blobs::is_warming() {
+                let root_blob = match serialize_root_signature_cached(&desc_key, &params, &samplers, rs_flags) {
+                    Ok(blob) => blob,
+                    Err(e) if fixed_list.is_some() => {
+                        tracing::warn!(error = %e, ?shaders, "host root signature: refused with fixed-list root SRV, retrying tabled");
+                        return Self::build(shaders, g, quad, dynamic, fallback, lean, false);
+                    }
+                    Err(e) if can_lean && !super::make::out_of_memory(&e) => {
+                        tracing::debug!(
+                            error = %e,
+                            ?shaders,
+                            quad,
+                            "host root signature: promoted direct views exceeded 64-dword budget, retrying lean"
+                        );
+                        return Self::build(shaders, g, quad, dynamic, fallback, LeanStages::All, allow_fixed);
+                    }
+                    Err(e) if can_fallback && !super::make::out_of_memory(&e) => {
+                        tracing::warn!(
+                            error = %e,
+                            ?shaders,
+                            "host root signature: refused with a shader replacement, retrying with the translation"
+                        );
+                        return Self::build(shaders, g, quad, dynamic, true, LeanStages::None, allow_fixed);
+                    }
+                    Err(e) => {
+                        super::make::note_graphics_error(&e);
+                        tracing::warn!(error = %e, ?shaders, "host root signature: not serialized");
+                        return None;
+                    }
+                };
+                (
+                    LazyRoot::Deferred {
+                        desc_key,
+                        bytes: root_blob.clone(),
+                        slot: OnceLock::new(),
+                    },
+                    root_blob,
+                    stage_bindings,
+                    sampler_places,
+                )
+            } else {
+                let (root, root_blob) = match root_signature(&host.device, &desc_key, &params, &samplers, rs_flags) {
+                    Ok(root) => root,
+                    Err(e) if fixed_list.is_some() => {
+                        tracing::warn!(error = %e, ?shaders, "host root signature: refused with fixed-list root SRV, retrying tabled");
+                        return Self::build(shaders, g, quad, dynamic, fallback, lean, false);
+                    }
+                    Err(e) if can_lean && !super::make::out_of_memory(&e) => {
+                        tracing::debug!(
+                            error = %e,
+                            ?shaders,
+                            quad,
+                            "host root signature: promoted direct views exceeded 64-dword budget, retrying lean"
+                        );
+                        return Self::build(shaders, g, quad, dynamic, fallback, LeanStages::All, allow_fixed);
+                    }
+                    Err(e) if can_fallback && !super::make::out_of_memory(&e) => {
+                        tracing::warn!(
+                            error = %e,
+                            ?shaders,
+                            "host root signature: refused with a shader replacement, retrying with the translation"
+                        );
+                        return Self::build(shaders, g, quad, dynamic, true, LeanStages::None, allow_fixed);
+                    }
+                    Err(e) => {
+                        super::make::note_graphics_error(&e);
+                        tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                        return None;
+                    }
+                };
+                (LazyRoot::Ready(root), root_blob, stage_bindings, sampler_places)
+            }
         };
         let build_stages = |stage_bindings: Vec<StageBindingTuple>| -> Vec<Stage> {
             stages
@@ -3653,6 +3695,14 @@ impl HostPipeline {
                 })
         };
         if compute.is_some() {
+            let root = match lazy_root.resolve(&host.device) {
+                Ok(root) => root,
+                Err(e) => {
+                    super::make::note_graphics_error(&e);
+                    tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                    return None;
+                }
+            };
             let cs_stage = &stages[0];
             let cs_lean = lean.of(0);
             let cs_tr = translation(cs_stage.0, cs_stage.2, fallback, cs_lean, cs_stage.3)?;
@@ -3886,6 +3936,14 @@ impl HostPipeline {
         if let Some(first) = mesh {
             let ms = translation(stages[0].0, stages[0].2, fallback, lean.of(0), stages[0].3)?;
             if legacy_mesh {
+                let root = match lazy_root.resolve(&host.device) {
+                    Ok(root) => root,
+                    Err(e) => {
+                        super::make::note_graphics_error(&e);
+                        tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                        return None;
+                    }
+                };
                 let pixel_bytes = code_bytes(&code(1));
                 let build_expanded = |expanded: crate::legacy::mesh_expand::ExpandedMeshArtifact| -> Result<_, String> {
                         use larp_shader::emit::legacy::{
@@ -4961,6 +5019,10 @@ impl HostPipeline {
                         name_stages("mesh triangles", &[0, 1], state)
                     }
                 });
+                if super::blobs::warming_pass_over(&name, "mesh") {
+                    return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+                }
+                let root = lazy_root.resolve(&host.device)?;
                 if !warming || !super::blobs::has_blob_on_disk(&name) {
                     super::blobs::label(format!("{shaders:?}"));
                 }
@@ -5016,6 +5078,14 @@ impl HostPipeline {
                     super::make::note_graphics_error(&e);
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
+                    return None;
+                }
+            };
+            let root = match lazy_root.resolve(&host.device) {
+                Ok(root) => root,
+                Err(e) => {
+                    super::make::note_graphics_error(&e);
+                    tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                     return None;
                 }
             };
@@ -5138,8 +5208,6 @@ impl HostPipeline {
             }
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-            // SAFETY: a borrowed pointer the description never releases.
-            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
             GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
@@ -5196,6 +5264,44 @@ impl HostPipeline {
                 None => name_stages(if corona { "graphics corona" } else { "graphics" }, &[0, 1], state),
             })
         };
+        let first_name = name(rect_gs.as_ref());
+        if super::blobs::warming_pass_over(&first_name, "graphics") {
+            return None;
+        }
+        let root = match lazy_root.resolve(&host.device) {
+            Ok(root) => root,
+            Err(e) if fixed_list.is_some() => {
+                tracing::warn!(error = %e, ?shaders, "host root signature: refused with fixed-list root SRV, retrying tabled");
+                return Self::build(shaders, Some(g), quad, dynamic, fallback, lean, false);
+            }
+            Err(e) if !super::make::out_of_memory(&e) && stages.iter().enumerate().any(|(i, &(s, _, q, u))| {
+                !lean.of(i)
+                    && translation(s, q, fallback, false, u).is_some_and(|t| !t.host.direct_constants.is_empty())
+            }) => {
+                tracing::debug!(
+                    error = %e,
+                    ?shaders,
+                    quad,
+                    "host root signature: promoted direct views exceeded 64-dword budget, retrying lean"
+                );
+                return Self::build(shaders, Some(g), quad, dynamic, fallback, LeanStages::All, allow_fixed);
+            }
+            Err(e) if can_fallback && !super::make::out_of_memory(&e) => {
+                tracing::warn!(
+                    error = %e,
+                    ?shaders,
+                    "host root signature: refused with a shader replacement, retrying with the translation"
+                );
+                return Self::build(shaders, Some(g), quad, dynamic, true, LeanStages::None, allow_fixed);
+            }
+            Err(e) => {
+                super::make::note_graphics_error(&e);
+                tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                return None;
+            }
+        };
+        // SAFETY: `root` stays alive for the whole `make` call and is stored in `HostPipeline`.
+        desc.pRootSignature = unsafe { std::mem::transmute_copy(&root) };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             shadow_pipeline(name, depth_bias.is_some(), || {
                 if depth_bounds {
@@ -5220,7 +5326,6 @@ impl HostPipeline {
                 )
             })
         };
-        let first_name = name(rect_gs.as_ref());
         if !warming || !super::blobs::has_blob_on_disk(&first_name) {
             super::blobs::label(format!("{shaders:?}"));
         }
@@ -5736,6 +5841,121 @@ unsafe impl Send for CachedRootSignature {}
 // SAFETY: as above.
 unsafe impl Sync for CachedRootSignature {}
 
+enum LazyRoot {
+    Ready(ID3D12RootSignature),
+    Deferred {
+        desc_key: RootSigKey,
+        bytes: Arc<[u8]>,
+        slot: OnceLock<ID3D12RootSignature>,
+    },
+}
+
+impl LazyRoot {
+    fn resolve(&self, device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+        match self {
+            Self::Ready(root) => Ok(root.clone()),
+            Self::Deferred { desc_key, bytes, slot } => {
+                if let Some(root) = slot.get() {
+                    return Ok(root.clone());
+                }
+                let created = create_root_signature_cached(device, desc_key, bytes)?;
+                Ok(slot.get_or_init(|| created).clone())
+            }
+        }
+    }
+}
+
+fn root_desc_cache() -> &'static std::sync::RwLock<crate::host::FastMap<RootSigKey, CachedRootSignature>> {
+    static DESC_CACHE: OnceLock<std::sync::RwLock<crate::host::FastMap<RootSigKey, CachedRootSignature>>> =
+        OnceLock::new();
+    DESC_CACHE.get_or_init(|| std::sync::RwLock::new(crate::host::FastMap::default()))
+}
+
+fn root_desc_bytes_cache() -> &'static std::sync::RwLock<crate::host::FastMap<RootSigKey, Arc<[u8]>>> {
+    static DESC_BYTES_CACHE: OnceLock<std::sync::RwLock<crate::host::FastMap<RootSigKey, Arc<[u8]>>>> =
+        OnceLock::new();
+    DESC_BYTES_CACHE.get_or_init(|| std::sync::RwLock::new(crate::host::FastMap::default()))
+}
+
+fn serialize_root_signature_cached(
+    desc_key: &RootSigKey,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> windows::core::Result<Arc<[u8]>> {
+    if let Some(hit) = root_desc_cache().read().unwrap_or_else(|e| e.into_inner()).get(desc_key) {
+        return Ok(hit.1.clone());
+    }
+    if let Some(hit) = root_desc_bytes_cache().read().unwrap_or_else(|e| e.into_inner()).get(desc_key) {
+        return Ok(hit.clone());
+    }
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: samplers.len() as u32,
+                pStaticSamplers: samplers.as_ptr(),
+                Flags: flags,
+            },
+        },
+    };
+    // SAFETY: the description points at live arrays; the blob is read in
+    // full before it is released.
+    let shared: Arc<[u8]> = unsafe {
+        let mut blob: Option<ID3DBlob> = None;
+        let mut error: Option<ID3DBlob> = None;
+        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
+            if let Some(error) = error {
+                let text = std::slice::from_raw_parts(
+                    error.GetBufferPointer().cast::<u8>(),
+                    error.GetBufferSize(),
+                );
+                tracing::warn!("host root signature: not serialized: {}", String::from_utf8_lossy(text));
+            }
+            return Err(e);
+        }
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        Arc::from(std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()))
+    };
+    root_desc_bytes_cache()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(desc_key.clone())
+        .or_insert_with(|| shared.clone());
+    Ok(shared)
+}
+
+fn create_root_signature_cached(
+    device: &ID3D12Device,
+    desc_key: &RootSigKey,
+    shared: &Arc<[u8]>,
+) -> windows::core::Result<ID3D12RootSignature> {
+    if let Some(hit) = root_desc_cache().read().unwrap_or_else(|e| e.into_inner()).get(desc_key) {
+        return Ok(hit.0.clone());
+    }
+    static BYTES_CACHE: OnceLock<std::sync::Mutex<crate::host::FastMap<Vec<u8>, CachedRootSignature>>> =
+        OnceLock::new();
+    let bytes_cache = BYTES_CACHE.get_or_init(|| std::sync::Mutex::new(crate::host::FastMap::default()));
+    let bytes = shared.to_vec();
+    let (sig, cached_bytes) = if let Some(hit) = bytes_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&bytes) {
+        (hit.0.clone(), hit.1.clone())
+    } else {
+        // Replay/append root signatures in deterministic creation order across runs (`roots.rs`).
+        let created: ID3D12RootSignature = super::roots::get(device, &bytes)?;
+        let mut guard = bytes_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(bytes).or_insert_with(|| CachedRootSignature(created, shared.clone()));
+        (entry.0.clone(), entry.1.clone())
+    };
+    root_desc_cache()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(desc_key.clone())
+        .or_insert_with(|| CachedRootSignature(sig.clone(), cached_bytes));
+    Ok(sig)
+}
+
 fn root_signature(
     device: &ID3D12Device,
     desc_key: &RootSigKey,
@@ -5758,62 +5978,11 @@ fn root_signature_inner(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     flags: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
-    static DESC_CACHE: OnceLock<std::sync::RwLock<crate::host::FastMap<RootSigKey, CachedRootSignature>>> =
-        OnceLock::new();
-    static BYTES_CACHE: OnceLock<std::sync::Mutex<crate::host::FastMap<Vec<u8>, CachedRootSignature>>> =
-        OnceLock::new();
-    let desc_cache = DESC_CACHE.get_or_init(|| std::sync::RwLock::new(crate::host::FastMap::default()));
-    if let Some(hit) = desc_cache.read().unwrap_or_else(|e| e.into_inner()).get(desc_key) {
+    if let Some(hit) = root_desc_cache().read().unwrap_or_else(|e| e.into_inner()).get(desc_key) {
         return Ok((hit.0.clone(), hit.1.clone()));
     }
-    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
-        Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
-        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
-            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
-                NumParameters: params.len() as u32,
-                pParameters: params.as_ptr(),
-                NumStaticSamplers: samplers.len() as u32,
-                pStaticSamplers: samplers.as_ptr(),
-                Flags: flags,
-            },
-        },
-    };
-    // SAFETY: the description points at live arrays; the blob is read in
-    // full before it is released.
-    let bytes = unsafe {
-        let mut blob: Option<ID3DBlob> = None;
-        let mut error: Option<ID3DBlob> = None;
-        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
-            if let Some(error) = error {
-                let text = std::slice::from_raw_parts(
-                    error.GetBufferPointer().cast::<u8>(),
-                    error.GetBufferSize(),
-                );
-                tracing::warn!("host root signature: not serialized: {}", String::from_utf8_lossy(text));
-            }
-            return Err(e);
-        }
-        let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
-    };
-    let bytes_cache = BYTES_CACHE.get_or_init(|| std::sync::Mutex::new(crate::host::FastMap::default()));
-    let (sig, shared) = if let Some(hit) = bytes_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&bytes) {
-        (hit.0.clone(), hit.1.clone())
-    } else {
-        // Replay/append root signatures in deterministic creation order across runs (`roots.rs`).
-        let created: ID3D12RootSignature = super::roots::get(device, &bytes)?;
-        let mut guard = bytes_cache.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(bytes.clone()).or_insert_with(|| {
-            let shared: Arc<[u8]> = Arc::from(bytes);
-            CachedRootSignature(created, shared)
-        });
-        (entry.0.clone(), entry.1.clone())
-    };
-    desc_cache
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(desc_key.clone())
-        .or_insert_with(|| CachedRootSignature(sig.clone(), shared.clone()));
+    let shared = serialize_root_signature_cached(desc_key, params, samplers, flags)?;
+    let sig = create_root_signature_cached(device, desc_key, &shared)?;
     Ok((sig, shared))
 }
 

@@ -332,6 +332,7 @@ impl Object {
             return;
         }
         self.invalidate_cached_shadow();
+        crate::watch::contract_unregister(self.start, self.start.saturating_add(self.len), true);
         add(LEFT + why as usize - 1, 1);
         crate::descriptor::stage::changed(self.start as u64, (self.start + self.len) as u64);
         #[cfg(feature = "diagnostics")]
@@ -580,6 +581,14 @@ pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
         ANY.store(true, std::sync::atomic::Ordering::Release);
         stale
     };
+    crate::watch::contract_register(object.start, object.start.saturating_add(object.len), true);
+    if object.len >= (256 << 10) {
+        crate::memory::register_slab(object.start as u64, object.len as u64);
+    }
+    for gone in &stale {
+        crate::watch::contract_unregister(gone.start, gone.start.saturating_add(gone.len), false);
+        crate::memory::unregister_slab(gone.start as u64);
+    }
     add(CREATED + object.heap as usize, 1);
     add(CREATED_BYTES + object.heap as usize, object.len as u64);
     add(if object.by_api { BY_API } else { AT_RETURN }, 1);
@@ -605,6 +614,10 @@ pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
         return Vec::new();
     }
     let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| reg.remove(s)).collect();
+    for gone in &stale {
+        crate::watch::contract_unregister(gone.start, gone.start.saturating_add(gone.len), false);
+        crate::memory::unregister_slab(gone.start as u64);
+    }
     add(STALE, stale.len() as u64);
     stale
 }
@@ -635,6 +648,10 @@ pub(crate) fn created_borrowed(object: &Arc<Object>) -> bool {
         reg.insert(object.clone());
         ANY.store(true, std::sync::atomic::Ordering::Release);
     }
+    crate::watch::contract_register(object.start, object.start.saturating_add(object.len), true);
+    if object.len >= (256 << 10) {
+        crate::memory::register_slab(object.start as u64, object.len as u64);
+    }
     add(BORROWED_IN + object.heap as usize, 1);
     add(BORROWED_IN_BYTES + object.heap as usize, object.len as u64);
     #[cfg(feature = "diagnostics")]
@@ -661,6 +678,8 @@ pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
     }
     let gone = reg.remove(start)?;
     drop(reg);
+    crate::watch::contract_unregister(gone.start, gone.start.saturating_add(gone.len), false);
+    crate::memory::unregister_slab(gone.start as u64);
     add(RELEASED, 1);
     Some(gone)
 }
@@ -678,6 +697,8 @@ pub(crate) fn released_borrowed(start: usize) -> Option<Arc<Object>> {
     }
     let gone = reg.remove(start)?;
     drop(reg);
+    crate::watch::contract_unregister(gone.start, gone.start.saturating_add(gone.len), false);
+    crate::memory::unregister_slab(gone.start as u64);
     add(BORROWED_RELEASED, 1);
     Some(gone)
 }
@@ -833,6 +854,7 @@ pub(crate) fn any_open_lock() -> bool {
 /// A write lock (any mode but read) was opened on `object` (`tex_lock`
 /// returned true).
 pub(crate) fn lock_opened(object: &Object) {
+    crate::watch::contract_lock_open(object.start, object.start.saturating_add(object.len));
     object.open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     OPEN_NOW.fetch_add(1, std::sync::atomic::Ordering::Release);
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -885,6 +907,8 @@ pub(crate) fn lock_closing(object: &Object) -> bool {
         );
     }
     object.events.fetch_add(1, Relaxed);
+    let end = object.start.saturating_add(object.len);
+    crate::watch::contract_lock_close(object.start, end, object.start, end);
     if !seen {
         add(CLOSES_UNSEEN, 1);
     }
@@ -1493,5 +1517,27 @@ mod tests {
 
         drop(guards);
         assert!(at(start).is_none());
+    }
+
+    #[test]
+    fn object_lifecycle_drives_watch_contract_and_leave_unregisters() {
+        let start = 0x7000_5000_0000usize;
+        let len = 256 << 10;
+        let end = start + len;
+        let obj = Object::new(start, len, 0, 0, Heap::Coherent, false, false);
+        assert!(created(&obj).is_empty());
+        assert!(crate::watch::contract_is_covered_for_test(start, end));
+
+        lock_opened(&obj);
+        let _ = lock_closing(&obj);
+        assert!(crate::watch::contract_is_covered_for_test(start, end));
+
+        obj.leave(Leave::CopyDest);
+        assert!(!crate::watch::contract_is_covered_for_test(start, end));
+
+        let gone = released(start);
+        assert!(gone.is_some());
+        crate::watch::contract_unregister(start, end, false);
+        crate::memory::unregister_slab(start as u64);
     }
 }

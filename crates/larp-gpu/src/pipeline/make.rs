@@ -4432,6 +4432,9 @@ fn listed() {
             return;
         }
         preload_cache_begin();
+        if let Some(dir) = super::blobs::dir() {
+            super::created::seed_missing_lists(dir);
+        }
         super::manifest::load();
         measured::load();
         let idx_t0 = Instant::now();

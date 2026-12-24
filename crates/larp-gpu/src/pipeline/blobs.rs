@@ -450,13 +450,26 @@ const LIB_EPOCH_TRAILER: usize = 16; // blake3_16
 /// Minimum successful pipeline-library hits in a session before epoch GC advances
 /// the session counter or prunes stale shards (protects short aborts and crashes).
 const LIB_GC_MIN_SESSION_HITS: u64 = 500;
-/// Sealed shards untouched for >= 2 consecutive clean sessions (neither current
-/// nor previous session) are pruned on clean shutdown.
-const LIB_GC_STALE_SESSIONS: u64 = 2;
-/// Soft sealed-shard disk budget (`1024 MiB`): when sealed shards exceed this
-/// after age pruning, oldest 0-hit unprotected shards are LRU-evicted down to budget,
-/// followed by bounded Pass 3 sparse-shard compaction (`< 25%` live density).
-const LIB_GC_BUDGET_BYTES: u64 = 1024 << 20;
+/// Sealed shards untouched for >= 12 consecutive clean sessions are eligible
+/// for age pruning on clean shutdown (raised 2 -> 12 so infrequent areas and
+/// alternate presets stay warm).
+const LIB_GC_STALE_SESSIONS: u64 = 12;
+/// Default soft sealed-shard disk budget (`8 GiB`, matching `cacheprune.rs`
+/// `DEFAULT_PIPELINE_MAX_GB`, overridable via `LARP_PIPELINE_CACHE_MAX_GB`).
+/// Raising from `1 GiB` prevents self-deleting a full ~94k catalog (~5.3 GiB).
+const LIB_GC_BUDGET_BYTES: u64 = 8 << 30;
+const LIB_GC_MIN_BUDGET_BYTES: u64 = 1 << 30;
+const LIB_GC_MAX_BUDGET_BYTES: u64 = 64 << 30;
+
+fn parse_lib_gc_budget_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&gb| gb > 0)
+        .map_or(LIB_GC_BUDGET_BYTES, |gb| (gb << 30).clamp(LIB_GC_MIN_BUDGET_BYTES, LIB_GC_MAX_BUDGET_BYTES))
+}
+
+fn lib_gc_budget_bytes() -> u64 {
+    parse_lib_gc_budget_bytes(std::env::var("LARP_PIPELINE_CACHE_MAX_GB").ok().as_deref())
+}
 /// Pass 3 sparse-shard compaction cap: maximum total live PSO hits evicted across
 /// sparse (`< 25%` live density) shards in a single session so bloated historical
 /// shards self-compact without ever causing a next-boot compile storm.
@@ -602,9 +615,22 @@ fn plan_shard_gc(
     stale_sessions: u64,
     budget_bytes: u64,
 ) -> ShardGcPlan {
+    let none = crate::host::FastSet::default();
+    plan_shard_gc_with_pinned(prev, shards, &none, stale_sessions, budget_bytes)
+}
+
+fn plan_shard_gc_with_pinned(
+    prev: &ShardEpochLedger,
+    shards: &[ShardGcInfo],
+    pinned_ids: &crate::host::FastSet<u64>,
+    stale_sessions: u64,
+    budget_bytes: u64,
+) -> ShardGcPlan {
     let next_session = prev.session_seq.saturating_add(1);
-    let is_protected = |last_hit: u64| -> bool {
-        last_hit == next_session || (next_session >= 2 && last_hit == next_session - 1)
+    let is_protected = |id: u64, last_hit: u64| -> bool {
+        pinned_ids.contains(&id)
+            || last_hit == next_session
+            || (next_session >= 2 && last_hit == next_session - 1)
     };
 
     let mut prune_ids = Vec::new();
@@ -619,7 +645,7 @@ fn plan_shard_gc(
         } else {
             prev.last_hit.get(&info.id).copied().unwrap_or(0)
         };
-        if !is_protected(last_hit) && next_session.saturating_sub(last_hit) >= stale_sessions {
+        if !is_protected(info.id, last_hit) && next_session.saturating_sub(last_hit) >= stale_sessions {
             prune_ids.push(info.id);
             pruned_by_age += 1;
         } else {
@@ -632,7 +658,7 @@ fn plan_shard_gc(
         let mut evictable: Vec<usize> = kept
             .iter()
             .enumerate()
-            .filter_map(|(idx, &(_, last_hit))| (!is_protected(last_hit)).then_some(idx))
+            .filter_map(|(idx, &(info, last_hit))| (!is_protected(info.id, last_hit)).then_some(idx))
             .collect();
         evictable.sort_unstable_by_key(|&idx| {
             let (info, last_hit) = kept[idx];
@@ -663,7 +689,8 @@ fn plan_shard_gc(
             .iter()
             .enumerate()
             .filter_map(|(idx, &(info, _))| {
-                (info.key_count > 0
+                (!pinned_ids.contains(&info.id)
+                    && info.key_count > 0
                     && info.hits_this_session > 0
                     && info.hits_this_session <= LIB_GC_MAX_SPARSE_EVICT_KEYS
                     && u64::from(info.hits_this_session).saturating_mul(4) < u64::from(info.key_count))
@@ -1234,9 +1261,11 @@ impl LibShardVault {
 
     /// Active-epoch shard auto-GC (`V5-A3`): after a clean gameplay session with
     /// `lib_hits >= LIB_GC_MIN_SESSION_HITS`, updates `lib/shard-epochs.bin` and
-    /// safely removes sealed shards untouched for `>= 2` clean sessions or oldest
-    /// unprotected `0`-hit shards exceeding `1024 MiB`. Never runs under RenderDoc,
-    /// offline `precompile`, or `LARP_CACHE_PRUNE=0`.
+    /// safely removes unpinned sealed shards untouched for `>= 12` clean sessions
+    /// or oldest unprotected `0`-hit shards exceeding `LARP_PIPELINE_CACHE_MAX_GB`
+    /// (default `8 GiB`). Shards referenced by the active warm manifest or
+    /// `precompile-markers.bin` are pinned so a full ~94k warmup never deletes itself.
+    /// Never runs under RenderDoc, offline `precompile`, or `LARP_CACHE_PRUNE=0`.
     fn prune_stale_shards(&self) {
         if OFFLINE.load(Relaxed) || renderdoc_loaded() || !cache_prune_enabled() {
             return;
@@ -1253,12 +1282,38 @@ impl LibShardVault {
             .shard_indices_for_keys(&manifest_blob_keys)
             .into_iter()
             .collect();
-        self.prune_stale_shards_with(&manifest_shards, LIB_GC_STALE_SESSIONS, LIB_GC_BUDGET_BYTES);
+        let mut pinned_blob_keys = super::manifest::all_blob_keys();
+        if let Some(scope) = self.dir.parent() {
+            pinned_blob_keys.extend(super::precompile::made_blob_keys(scope));
+        }
+        pinned_blob_keys.extend(manifest_blob_keys);
+        let pinned_shards: crate::host::FastSet<usize> = self
+            .shard_indices_for_keys(&pinned_blob_keys)
+            .into_iter()
+            .collect();
+        self.prune_stale_shards_with_pinned(
+            &manifest_shards,
+            &pinned_shards,
+            LIB_GC_STALE_SESSIONS,
+            lib_gc_budget_bytes(),
+        );
     }
 
+    #[cfg(test)]
     fn prune_stale_shards_with(
         &self,
         manifest_shards: &crate::host::FastSet<usize>,
+        stale_sessions: u64,
+        budget_bytes: u64,
+    ) -> (usize, u64) {
+        let none = crate::host::FastSet::default();
+        self.prune_stale_shards_with_pinned(manifest_shards, &none, stale_sessions, budget_bytes)
+    }
+
+    fn prune_stale_shards_with_pinned(
+        &self,
+        manifest_shards: &crate::host::FastSet<usize>,
+        pinned_shards: &crate::host::FastSet<usize>,
         stale_sessions: u64,
         budget_bytes: u64,
     ) -> (usize, u64) {
@@ -1270,10 +1325,14 @@ impl LibShardVault {
             return (0, 0);
         }
         let mut infos = Vec::with_capacity(slots.len());
+        let mut pinned_ids = crate::host::FastSet::default();
         let mut id_to_slot: HashMap<u64, Arc<ShardSlot>> = HashMap::with_capacity(slots.len());
         for (idx, slot) in slots.iter().enumerate() {
             if slot.failed.load(Acquire) {
                 continue;
+            }
+            if pinned_shards.contains(&idx) {
+                pinned_ids.insert(slot.id);
             }
             infos.push(ShardGcInfo {
                 id: slot.id,
@@ -1290,7 +1349,7 @@ impl LibShardVault {
 
         let ledger_path = self.dir.join(LIB_EPOCH_FILE);
         let prev = ShardEpochLedger::read(&ledger_path);
-        let plan = plan_shard_gc(&prev, &infos, stale_sessions, budget_bytes);
+        let plan = plan_shard_gc_with_pinned(&prev, &infos, &pinned_ids, stale_sessions, budget_bytes);
 
         let mut removed = 0usize;
         let mut removed_bytes = 0u64;
@@ -3571,6 +3630,33 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
+/// Count of graphics/mesh root-signature creations skipped during warm passes
+/// because a cached PSO blob was already present (`38-neon-tequila 24042d6`).
+pub(super) static WARMING_ROOT_SIG_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` when a speculative non-compute warm pass can skip creating
+/// the D3D12 root signature (and PSO) because `name` already exists in
+/// `LibShardVault` or `PackVault`/disk (`38-neon-tequila 24042d6`).
+/// Marks `WARMING` as passed without double-incrementing `PASSED_OVER`
+/// (`make.rs` increments `PASSED_OVER` when `unless_on_disk` returns `passed=true`).
+pub(super) fn warming_pass_over(name: &str, kind: &str) -> bool {
+    if !WARMING.get().0 || kind == "compute" {
+        return false;
+    }
+    let Some(s) = store() else {
+        return false;
+    };
+    let in_lib = parse_blob_key(name)
+        .and_then(|k| s.lib_vault.get().and_then(|v| v.as_ref()).map(|v| v.contains(&k)))
+        .unwrap_or(false);
+    if in_lib || s.on_disk(name) {
+        WARMING.set((true, true));
+        WARMING_ROOT_SIG_SKIPPED.fetch_add(1, Relaxed);
+        return true;
+    }
+    false
+}
+
 /// Whether the current thread is warming graphics/mesh pipelines only for
 /// their disk blob (`unless_on_disk(true, ...)`).
 pub(crate) fn is_warming() -> bool {
@@ -5055,10 +5141,12 @@ fn say(at: &str) {
                 v.lib_sealed.load(Relaxed),
             )
         });
+    let warming_root_sig_skipped = WARMING_ROOT_SIG_SKIPPED.load(Relaxed);
     tracing::debug!(
         at,
         loaded_with_blob = loaded,
         made_without = made,
+        warming_root_sig_skipped,
         lib_hits,
         lib_misses,
         lib_stored,
@@ -6426,7 +6514,9 @@ mod w11_blobs_tests {
             ShardGcInfo { id: 4, len: 200 * MIB, key_count: 100, hits_this_session: 0, in_active_manifest: false },
             ShardGcInfo { id: 5, len: 150 * MIB, key_count: 100, hits_this_session: 0, in_active_manifest: true },
         ];
-        let p1 = plan_shard_gc(&ShardEpochLedger::default(), &s1_shards, LIB_GC_STALE_SESSIONS, LIB_GC_BUDGET_BYTES);
+        const TEST_STALE_SESSIONS: u64 = 2;
+        const TEST_BUDGET_BYTES: u64 = 1024 * MIB;
+        let p1 = plan_shard_gc(&ShardEpochLedger::default(), &s1_shards, TEST_STALE_SESSIONS, TEST_BUDGET_BYTES);
         assert_eq!(p1.next_ledger.session_seq, 1);
         assert_eq!(p1.pruned_by_age, 0, "first session must not age-prune untouched shards");
         assert_eq!(p1.pruned_by_budget, 1);
@@ -6451,7 +6541,7 @@ mod w11_blobs_tests {
             ShardGcInfo { id: 4, len: 200 * MIB, key_count: 100, hits_this_session: 0, in_active_manifest: false },
             ShardGcInfo { id: 5, len: 150 * MIB, key_count: 100, hits_this_session: 0, in_active_manifest: true },
         ];
-        let p2 = plan_shard_gc(&p1.next_ledger, &s2_shards, LIB_GC_STALE_SESSIONS, LIB_GC_BUDGET_BYTES);
+        let p2 = plan_shard_gc(&p1.next_ledger, &s2_shards, TEST_STALE_SESSIONS, TEST_BUDGET_BYTES);
         assert_eq!(p2.next_ledger.session_seq, 2);
         assert_eq!(p2.pruned_by_age, 2);
         assert_eq!(p2.prune_ids, vec![4, 5]);
@@ -6463,7 +6553,7 @@ mod w11_blobs_tests {
             ShardGcInfo { id: 1, len: 700 * MIB, key_count: 100, hits_this_session: 0, in_active_manifest: true },
             ShardGcInfo { id: 3, len: 700 * MIB, key_count: 100, hits_this_session: 100, in_active_manifest: true },
         ];
-        let p_huge = plan_shard_gc(&p1.next_ledger, &huge_s2, LIB_GC_STALE_SESSIONS, LIB_GC_BUDGET_BYTES);
+        let p_huge = plan_shard_gc(&p1.next_ledger, &huge_s2, TEST_STALE_SESSIONS, TEST_BUDGET_BYTES);
         assert!(p_huge.prune_ids.is_empty(), "dense current and previous session shards are never evicted");
 
         // Pass 3 sparse-shard compaction: when total kept bytes still exceed budget, evict
@@ -6475,7 +6565,7 @@ mod w11_blobs_tests {
             ShardGcInfo { id: 13, len: 300 * MIB, key_count: 1200, hits_this_session: 260, in_active_manifest: true },
             ShardGcInfo { id: 14, len: 250 * MIB, key_count: 400, hits_this_session: 20, in_active_manifest: true },
         ];
-        let p_sparse = plan_shard_gc(&p2.next_ledger, &sparse_s3, LIB_GC_STALE_SESSIONS, LIB_GC_BUDGET_BYTES);
+        let p_sparse = plan_shard_gc(&p2.next_ledger, &sparse_s3, TEST_STALE_SESSIONS, TEST_BUDGET_BYTES);
         assert_eq!(p_sparse.pruned_by_age, 0);
         assert_eq!(p_sparse.pruned_by_budget, 0);
         assert_eq!(p_sparse.pruned_by_sparse, 3, "evicts 11 (1%), 14 (5%), 12 (20%) to drop below 1024 MiB");
@@ -6497,8 +6587,8 @@ mod w11_blobs_tests {
         vault.sealed.read().unwrap()[0].hits_this_session.store(1, Relaxed);
         let (removed, bytes) = vault.prune_stale_shards_with(
             &crate::host::FastSet::default(),
-            LIB_GC_STALE_SESSIONS,
-            LIB_GC_BUDGET_BYTES,
+            TEST_STALE_SESSIONS,
+            TEST_BUDGET_BYTES,
         );
         assert_eq!(removed, 1);
         assert_eq!(bytes, b"dead-shard-bytes".len() as u64);
@@ -6518,6 +6608,37 @@ mod w11_blobs_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&disk_dir);
+    }
+
+    #[test]
+    fn lib_shard_pinned_full_catalog_survives_age_budget_and_sparse_gc() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(LIB_GC_STALE_SESSIONS, 12);
+        assert_eq!(LIB_GC_BUDGET_BYTES, 8 * GIB);
+        assert_eq!(parse_lib_gc_budget_bytes(None), 8 * GIB);
+        assert_eq!(parse_lib_gc_budget_bytes(Some("0")), 8 * GIB);
+        assert_eq!(parse_lib_gc_budget_bytes(Some("invalid")), 8 * GIB);
+        assert_eq!(parse_lib_gc_budget_bytes(Some("12")), 12 * GIB);
+        assert_eq!(parse_lib_gc_budget_bytes(Some("128")), 64 * GIB);
+
+        // Full ~94k catalog (~5.3 GiB across shards untouched for 20 sessions)
+        // must survive age pruning, budget eviction, and sparse compaction when pinned,
+        // while unpinned dead old-build shards are still reclaimed.
+        let prev = ShardEpochLedger {
+            session_seq: 20,
+            last_hit: BTreeMap::from([(1, 1), (2, 1), (3, 1)]),
+        };
+        let shards = [
+            ShardGcInfo { id: 1, len: 3 * GIB, key_count: 400, hits_this_session: 0, in_active_manifest: true },
+            ShardGcInfo { id: 2, len: 3 * GIB, key_count: 400, hits_this_session: 10, in_active_manifest: true },
+            ShardGcInfo { id: 3, len: 500 * MIB, key_count: 400, hits_this_session: 0, in_active_manifest: false },
+        ];
+        let pinned = crate::host::FastSet::from_iter([1u64, 2u64]);
+        let plan = plan_shard_gc_with_pinned(&prev, &shards, &pinned, LIB_GC_STALE_SESSIONS, 4 * GIB);
+        assert_eq!(plan.prune_ids, vec![3]);
+        assert!(plan.next_ledger.last_hit.contains_key(&1));
+        assert!(plan.next_ledger.last_hit.contains_key(&2));
     }
 
     #[test]

@@ -85,10 +85,219 @@ pub(crate) fn ahead_unblock_enabled() -> bool {
     }
 }
 
+/// Fast `AtomicU8`-cached gate for `LARP_EXPLICIT_READBACK_RINGS`
+/// (`0=uninit, 1=off, 2=on`; default ON, `0`/`false`/`off`/`no` disables).
+/// Burn-in kill-switch for `FN2-MEM.6` promotion of recurring non-`owned`
+/// GPU->CPU feedback buffers onto explicit fence-tagged `D3D12_HEAP_TYPE_READBACK`
+/// rings (when OFF, those buffers fall back to legacy `defer_gpu_write` CPU
+/// snapshot diffing).
+static EXPLICIT_RINGS_CACHE: AtomicU8 = AtomicU8::new(0);
+
+fn parse_explicit_rings(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn init_explicit_rings_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = parse_explicit_rings(std::env::var("LARP_EXPLICIT_READBACK_RINGS").ok().as_deref());
+        tracing::info!(
+            on,
+            "copyback: explicit fence-tagged READBACK ring promotion (LARP_EXPLICIT_READBACK_RINGS)"
+        );
+        on
+    });
+    EXPLICIT_RINGS_CACHE.store(if on { 2 } else { 1 }, Ordering::Release);
+    on
+}
+
+#[inline(always)]
+pub(crate) fn explicit_rings_enabled() -> bool {
+    match EXPLICIT_RINGS_CACHE.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_explicit_rings_enabled(),
+    }
+}
+
+/// Default slot count per explicit fence-tagged `D3D12_HEAP_TYPE_READBACK` ring.
+pub(crate) const RING_SLOTS: usize = 4;
+/// Maximum byte span eligible for dynamic `ReadbackRing` promotion of a
+/// dedicated non-window `Shadow` (covers exposure/luminance/query/water/VFX
+/// feedback buffers while keeping huge shared GPU heaps out of blind landings).
+pub(crate) const PROMOTE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Minimum recurring `gpu_writes` count with zero observed concurrent CPU
+/// mutation inside the declared write range before promoting to a `ReadbackRing`.
+pub(crate) const PROMOTE_AFTER_WRITES: u64 = 2;
+/// Sentinel slot index returned when every ring slot is still in flight and an
+/// overflow scratch readback buffer was allocated without clobbering live slots.
+const OVERFLOW_SLOT: usize = usize::MAX;
+
+/// A single fence-tagged slot inside a [`ReadbackRing`].
+#[derive(Clone)]
+pub(crate) struct RingSlot<R> {
+    pub(crate) resource: R,
+    /// Submission/fence tag that last scheduled a GPU write into this slot.
+    pub(crate) fence: u64,
+    /// Byte offset inside the slot's backing allocation (`0` for dedicated buffers).
+    #[allow(dead_code)]
+    pub(crate) offset: u64,
+    /// Capacity in bytes.
+    pub(crate) capacity: u64,
+    /// True while a GPU copy targeting this slot has not yet retired.
+    pub(crate) in_flight: bool,
+}
+
+/// Summary snapshot of a single [`ReadbackRing`].
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RingStats {
+    pub(crate) slots: usize,
+    pub(crate) in_flight: usize,
+    pub(crate) wraps: u64,
+    pub(crate) retired: u64,
+    pub(crate) allocated: u64,
+    pub(crate) overflows: u64,
+}
+
+/// Aggregate always-on `FN2-MEM.6` ring statistics across all readback rings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RingTotals {
+    pub(crate) reused: u64,
+    pub(crate) wraps: u64,
+    pub(crate) retired: u64,
+    pub(crate) overflows: u64,
+    pub(crate) promoted_buffers: u64,
+    pub(crate) promoted_bytes: u64,
+    pub(crate) demoted_conflicts: u64,
+}
+
+/// Explicit fence-tagged `D3D12_HEAP_TYPE_READBACK` ring managing up to `max_slots`
+/// reusable readback slots with deterministic wrap, retire, and overflow tracking.
+pub(crate) struct ReadbackRing<R> {
+    slots: Vec<RingSlot<R>>,
+    cursor: usize,
+    max_slots: usize,
+    wraps: u64,
+    retired: u64,
+    allocated: u64,
+    overflows: u64,
+}
+
+impl<R: Clone> ReadbackRing<R> {
+    pub(crate) fn new(max_slots: usize) -> Self {
+        Self {
+            slots: Vec::new(),
+            cursor: 0,
+            max_slots: max_slots.max(1),
+            wraps: 0,
+            retired: 0,
+            allocated: 0,
+            overflows: 0,
+        }
+    }
+
+    /// Marks every in-flight slot whose `fence <= completed_fence` as retired/reusable.
+    pub(crate) fn retire(&mut self, completed_fence: u64) -> usize {
+        let mut newly_retired = 0usize;
+        for slot in &mut self.slots {
+            if slot.in_flight && slot.fence <= completed_fence {
+                slot.in_flight = false;
+                newly_retired += 1;
+            }
+        }
+        self.retired += newly_retired as u64;
+        newly_retired
+    }
+
+    /// Acquires a free ring slot tagged with `tag` after retiring slots whose
+    /// `fence <= completed_fence`. Returns `(slot_idx, resource, freshly_allocated, wrapped)`.
+    /// When every slot up to `max_slots` is still in flight, allocates an overflow
+    /// scratch resource tagged with [`OVERFLOW_SLOT`] instead of overwriting live data.
+    pub(crate) fn acquire(
+        &mut self,
+        tag: u64,
+        completed_fence: u64,
+        capacity: u64,
+        alloc: impl FnOnce() -> Option<R>,
+    ) -> Option<(usize, R, bool, bool)> {
+        self.retire(completed_fence);
+        let len = self.slots.len();
+        if len > 0 {
+            let prev_cursor = self.cursor % len;
+            for step in 0..len {
+                let idx = (prev_cursor + step) % len;
+                if !self.slots[idx].in_flight && self.slots[idx].capacity >= capacity {
+                    let wrapped = idx < prev_cursor || (prev_cursor == 0 && step == 0 && self.allocated > 0);
+                    let slot = &mut self.slots[idx];
+                    slot.fence = tag;
+                    slot.in_flight = true;
+                    let resource = slot.resource.clone();
+                    self.cursor = (idx + 1) % len;
+                    if wrapped {
+                        self.wraps += 1;
+                    }
+                    return Some((idx, resource, false, wrapped));
+                }
+            }
+        }
+        if len < self.max_slots {
+            let resource = alloc()?;
+            let idx = len;
+            self.slots.push(RingSlot {
+                resource: resource.clone(),
+                fence: tag,
+                offset: 0,
+                capacity,
+                in_flight: true,
+            });
+            self.cursor = (idx + 1) % self.max_slots;
+            self.allocated += 1;
+            return Some((idx, resource, true, false));
+        }
+        let resource = alloc()?;
+        self.overflows += 1;
+        Some((OVERFLOW_SLOT, resource, true, false))
+    }
+
+    /// Immediately retires `slot_idx` once `land()` unmaps or `not_recorded()` cancels `tag`.
+    pub(crate) fn mark_landed(&mut self, slot_idx: usize, tag: u64) -> bool {
+        if slot_idx < self.slots.len() {
+            let slot = &mut self.slots[slot_idx];
+            if slot.in_flight && slot.fence == tag {
+                slot.in_flight = false;
+                self.retired += 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> RingStats {
+        RingStats {
+            slots: self.slots.len(),
+            in_flight: self.slots.iter().filter(|s| s.in_flight).count(),
+            wraps: self.wraps,
+            retired: self.retired,
+            allocated: self.allocated,
+            overflows: self.overflows,
+        }
+    }
+}
+
 /// A readback object.
 pub(crate) struct Readback {
     pub(crate) start: usize,
     pub(crate) len: usize,
+    /// True for a recurring non-`owned` feedback `Shadow` dynamically promoted
+    /// onto an explicit [`ReadbackRing`] (skips `OBJECTS` registration and
+    /// `fast_hash256` CPU baseline hashing since `closing()` never runs on it).
+    promoted: bool,
     /// In the coherent heap (else the write-combined heap).
     #[cfg(feature = "diagnostics")]
     coherent: bool,
@@ -98,8 +307,8 @@ pub(crate) struct Readback {
     has_copy: AtomicBool,
     /// Its copy on the card, once made (used by [`closing`] and the check's compares).
     copy: Mutex<Weak<Shadow>>,
-    /// Read-back buffers with the submission that last used each.
-    buffers: Mutex<Vec<(ID3D12Resource, u64)>>,
+    /// Explicit fence-tagged `D3D12_HEAP_TYPE_READBACK` ring slots.
+    buffers: Mutex<ReadbackRing<ID3D12Resource>>,
     /// The submission numbers of the copies currently in the air, oldest first.
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last landed copy was sent in, plus one (0: none).
@@ -173,24 +382,50 @@ impl Readback {
         self.copy.lock().unwrap_or_else(|e| e.into_inner()).upgrade()
     }
 
-    /// A read-back buffer of its size that no submission in the air uses,
-    /// noted as used by `number`.
-    fn buffer(&self, host: &Host, number: u64) -> Option<ID3D12Resource> {
-        const MOST: usize = 4;
+    /// Acquires a fence-tagged read-back ring slot of its size that no
+    /// submission in the air uses, tagged with `number`.
+    fn buffer(&self, host: &Host, number: u64) -> Option<(usize, ID3D12Resource)> {
         let finished = crate::host::finished();
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(b) = buffers.iter_mut().find(|(_, used)| *used <= finished) {
-            b.1 = number;
-            return Some(b.0.clone());
+        let len = self.len as u64;
+        let start = self.start;
+        let mut ring = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        let (slot_idx, buffer, allocated, wrapped) = ring.acquire(number, finished, len, || {
+            let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, len)?;
+            crate::host::name(&buffer, || {
+                format!("readback ring {start:#x}+{len:#x}, copied back")
+            });
+            Some(buffer)
+        })?;
+        drop(ring);
+        if allocated {
+            add(BUFFERS, 1);
+            add(BUFFER_BYTES, len);
+            if slot_idx == OVERFLOW_SLOT {
+                add(RING_OVERFLOWS, 1);
+            }
+        } else {
+            add(RING_REUSED, 1);
+            if wrapped {
+                add(RING_WRAPS, 1);
+            }
         }
-        let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, self.len as u64)?;
-        crate::host::name(&buffer, || format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
-        add(BUFFERS, 1);
-        add(BUFFER_BYTES, self.len as u64);
-        if buffers.len() < MOST {
-            buffers.push((buffer.clone(), number));
+        Some((slot_idx, buffer))
+    }
+
+    /// Immediately retires `slot_idx` once its landing write finishes or a
+    /// copy fails to record.
+    fn release_slot(&self, slot_idx: usize, number: u64) {
+        if slot_idx == OVERFLOW_SLOT {
+            return;
         }
-        Some(buffer)
+        if self
+            .buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_landed(slot_idx, number)
+        {
+            add(RING_RETIRED, 1);
+        }
     }
 
     /// Marks the start of a landing write to title memory (even -> odd `seq`).
@@ -386,7 +621,14 @@ const UPLOAD_RETRIED: usize = 42;
 const UPLOAD_EXHAUSTED: usize = 43;
 const UPLOAD_UNSETTLED: usize = 44;
 const UPLOAD_RESENT: usize = 45;
-const N: usize = 46;
+const RING_REUSED: usize = 46;
+const RING_WRAPS: usize = 47;
+const RING_RETIRED: usize = 48;
+const RING_OVERFLOWS: usize = 49;
+const PROMOTED_BUFFERS: usize = 50;
+const PROMOTED_BYTES: usize = 51;
+const DEMOTED_CONFLICTS: usize = 52;
+const N: usize = 53;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -394,25 +636,44 @@ fn add(i: usize, n: u64) {
     EVER[i].fetch_add(n, Relaxed);
 }
 
-/// With the check: compares asked for and not yet sent.
-#[cfg(feature = "diagnostics")]
-static VERIFY_WAITING: AtomicBool = AtomicBool::new(false);
+/// Snapshot of always-on `ReadbackRing` lifecycle counters.
+pub(crate) fn ring_totals() -> RingTotals {
+    RingTotals {
+        reused: EVER[RING_REUSED].load(Relaxed),
+        wraps: EVER[RING_WRAPS].load(Relaxed),
+        retired: EVER[RING_RETIRED].load(Relaxed),
+        overflows: EVER[RING_OVERFLOWS].load(Relaxed),
+        promoted_buffers: EVER[PROMOTED_BUFFERS].load(Relaxed),
+        promoted_bytes: EVER[PROMOTED_BYTES].load(Relaxed),
+        demoted_conflicts: EVER[DEMOTED_CONFLICTS].load(Relaxed),
+    }
+}
 
-// ----- Naming -----
+/// Per-`Shadow::id()` tracking entry for recurring non-`owned` feedback buffers
+/// promoted dynamically onto explicit fence-tagged [`ReadbackRing`] slots.
+struct PromotedEntry {
+    start: usize,
+    len: usize,
+    weak: Weak<Shadow>,
+    writes: u64,
+    conflicted: bool,
+    rb: Option<Arc<Readback>>,
+}
 
-/// The title's creation of `[start, start + len)`, a readback object, was
-/// taken as the GPU's (`crate::wcheap::registering`). Another one still
-/// standing over its bytes (its release not seen) is let go (counted).
-pub(crate) fn created(start: usize, len: usize, coherent: bool) {
+static PROMOTED: RwLock<BTreeMap<u64, PromotedEntry>> = RwLock::new(BTreeMap::new());
+static ANY_PROMOTED: AtomicBool = AtomicBool::new(false);
+
+fn new_readback(start: usize, len: usize, coherent: bool, promoted: bool) -> Arc<Readback> {
     let rb = Arc::new(Readback {
         start,
         len,
+        promoted,
         #[cfg(feature = "diagnostics")]
         coherent,
         alive: Mutex::new(true),
         has_copy: AtomicBool::new(false),
         copy: Mutex::new(Weak::new()),
-        buffers: Mutex::default(),
+        buffers: Mutex::new(ReadbackRing::new(RING_SLOTS)),
         in_air: Mutex::default(),
         landed_sent: AtomicU64::new(0),
         sent: AtomicU64::new(0),
@@ -435,10 +696,144 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         #[cfg(feature = "diagnostics")]
         said: AtomicBool::new(false),
     });
-    // What the layer leaves there to begin with is what the creation left:
-    // a lock closed before the card copy is made (the title's forced reads)
-    // is then judged against it, not taken for a CPU write.
-    *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
+    if !promoted {
+        // What the layer leaves there to begin with is what the creation left:
+        // a lock closed before the card copy is made (the title's forced reads)
+        // is then judged against it, not taken for a CPU write.
+        *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
+    }
+    let _ = coherent;
+    rb
+}
+
+/// Pure decision helper for whether a non-`owned` candidate `Shadow` should be
+/// promoted onto an explicit [`ReadbackRing`] after observing `writes` calls.
+#[inline]
+fn should_promote_candidate(
+    explicit_enabled: bool,
+    shadow_len: usize,
+    write_len: usize,
+    writes: u64,
+    conflicted: bool,
+) -> bool {
+    explicit_enabled
+        && !conflicted
+        && shadow_len > 0
+        && shadow_len <= PROMOTE_MAX_BYTES
+        && write_len > 0
+        && writes >= PROMOTE_AFTER_WRITES
+}
+
+/// Tracks a recurring non-`owned`, non-window `Shadow` write and promotes it
+/// onto an explicit fence-tagged [`ReadbackRing`] once it reaches
+/// [`PROMOTE_AFTER_WRITES`] with zero observed concurrent CPU writes inside
+/// its declared range. Returns `true` when the caller should route this write
+/// through `list.note_readback` instead of `list.defer_gpu_write`.
+pub(crate) fn try_promote_ring_write(shadow: &Arc<Shadow>, write_len: usize) -> bool {
+    if !explicit_rings_enabled() {
+        return false;
+    }
+    let (start_u64, len_u64) = shadow.span();
+    let (start, len) = (start_u64 as usize, len_u64 as usize);
+    if len == 0 || len > PROMOTE_MAX_BYTES || write_len == 0 {
+        return false;
+    }
+    let id = shadow.id();
+    // Fast shared-lock check for already-promoted or already-conflicted shadows.
+    if ANY_PROMOTED.load(Relaxed) {
+        let map = PROMOTED.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(&id) {
+            if entry.conflicted {
+                return false;
+            }
+            if entry.rb.is_some() {
+                return true;
+            }
+        }
+    }
+    let mut map = PROMOTED.write().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 64 {
+        map.retain(|_, entry| entry.weak.upgrade().is_some());
+    }
+    let entry = map.entry(id).or_insert_with(|| PromotedEntry {
+        start,
+        len,
+        weak: Arc::downgrade(shadow),
+        writes: 0,
+        conflicted: false,
+        rb: None,
+    });
+    if entry.conflicted || entry.start != start || entry.len != len {
+        return false;
+    }
+    if entry.rb.is_some() {
+        return true;
+    }
+    entry.writes = entry.writes.saturating_add(1);
+    if !should_promote_candidate(true, len, write_len, entry.writes, entry.conflicted) {
+        return false;
+    }
+    let coherent = crate::regions::in_coherent(start, len);
+    let rb = new_readback(start, len, coherent, true);
+    rb.copy_made(shadow);
+    entry.rb = Some(rb);
+    ANY_PROMOTED.store(true, Ordering::Release);
+    add(PROMOTED_BUFFERS, 1);
+    add(PROMOTED_BYTES, len as u64);
+    tracing::debug!(
+        shadow_id = id,
+        start = format_args!("{start:#x}"),
+        len,
+        writes = entry.writes,
+        "copyback: promoted recurring feedback buffer to explicit ReadbackRing"
+    );
+    true
+}
+
+/// Returns the dynamically promoted [`Readback`] for `shadow_id`, if any.
+pub(crate) fn promoted_for_shadow(shadow_id: u64) -> Option<Arc<Readback>> {
+    if !ANY_PROMOTED.load(Relaxed) {
+        return None;
+    }
+    PROMOTED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&shadow_id)
+        .and_then(|entry| (!entry.conflicted).then_some(entry.rb.as_ref()).flatten().cloned())
+}
+
+/// Marks `shadow_id` as having concurrent CPU+GPU mutation inside a declared
+/// GPU-write range so it is never blindly landed via [`ReadbackRing`] (and any
+/// active promotion is immediately demoted back to safe CPU snapshot diffing).
+pub(crate) fn mark_cpu_conflict(shadow_id: u64) {
+    let mut map = PROMOTED.write().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(shadow_id).or_insert_with(|| PromotedEntry {
+        start: 0,
+        len: 0,
+        weak: Weak::new(),
+        writes: 0,
+        conflicted: true,
+        rb: None,
+    });
+    if !entry.conflicted {
+        entry.conflicted = true;
+        if entry.rb.take().is_some() {
+            add(DEMOTED_CONFLICTS, 1);
+        }
+    }
+}
+
+/// With the check: compares asked for and not yet sent.
+#[cfg(feature = "diagnostics")]
+static VERIFY_WAITING: AtomicBool = AtomicBool::new(false);
+
+// ----- Naming -----
+
+/// The title's creation of `[start, start + len)`, a readback object, was
+/// taken as the GPU's (`crate::wcheap::registering`). Another one still
+/// standing over its bytes (its release not seen) is let go (counted).
+pub(crate) fn created(start: usize, len: usize, coherent: bool) {
+    let rb = new_readback(start, len, coherent, false);
     let end = start + len;
     let mut map = objects_mut();
     let over: Vec<usize> = map.range(..end).rev().take_while(|(s, r)| *s + r.len > start).map(|(s, _)| *s).collect();
@@ -513,12 +908,14 @@ impl Writes {
     }
 }
 
-/// One object's ranges to copy behind a submission, sharing a read-back buffer.
+/// One object's ranges to copy behind a submission, sharing a read-back ring slot.
 pub(super) struct Copy {
     rb: Arc<Readback>,
     /// Holds the card buffer until the copy has run.
     shadow: Arc<Shadow>,
     buffer: ID3D12Resource,
+    /// Slot index inside `rb.buffers` ([`OVERFLOW_SLOT`] for overflow scratch).
+    slot_idx: usize,
     /// Sorted, joined ranges copied, as offsets in the object.
     ranges: Vec<(usize, usize)>,
     /// Submission number that recorded this copy (`17E-2` on-demand settle).
@@ -548,13 +945,20 @@ pub(crate) struct Back {
 /// the compares asked for at reads of objects this submission does not
 /// write.
 pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> {
-    if !ANY.load(Relaxed) {
+    if !ANY.load(Relaxed) && !ANY_PROMOTED.load(Relaxed) {
         return Vec::new();
     }
     let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
     for run in runs {
         run.visit_readback_writes(|w| {
-            let Some(rb) = w.shadow.readback().cloned() else { return };
+            let Some(rb) = w
+                .shadow
+                .readback()
+                .cloned()
+                .or_else(|| promoted_for_shadow(w.shadow.id()))
+            else {
+                return;
+            };
             let mut clipped = Vec::new();
             for &(from, to) in &w.ranges {
                 let f = from.saturating_sub(rb.start);
@@ -580,7 +984,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
         if !*rb.lock_alive() {
             continue;
         }
-        let Some(buffer) = rb.buffer(host, number) else {
+        let Some((slot_idx, buffer)) = rb.buffer(host, number) else {
             add(NO_BUFFER, 1);
             continue;
         };
@@ -588,6 +992,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             rb,
             shadow,
             buffer,
+            slot_idx,
             ranges: joined(ranges),
             number,
             #[cfg(feature = "diagnostics")]
@@ -604,12 +1009,12 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
                 add(VERIFY_SKIPPED, 1);
                 continue;
             };
-            let Some(buffer) = rb.buffer(host, number) else {
+            let Some((slot_idx, buffer)) = rb.buffer(host, number) else {
                 add(VERIFY_SKIPPED, 1);
                 continue;
             };
             let len = rb.len;
-            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], number, verify: Some(v) });
+            out.push(Copy { rb, shadow, buffer, slot_idx, ranges: vec![(0, len)], number, verify: Some(v) });
         }
     }
     out
@@ -652,6 +1057,9 @@ pub(super) fn record_raw(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
 
 /// The list holding `copies` could not be recorded.
 pub(super) fn not_recorded(copies: &[Copy]) {
+    for c in copies {
+        c.rb.release_slot(c.slot_idx, c.number);
+    }
     add(NO_LIST, copies.len() as u64);
 }
 
@@ -671,8 +1079,10 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
             #[cfg(feature = "diagnostics")]
             add(VERIFY_COPIES, 1);
         } else {
+            let bytes = c.bytes();
             add(COPIES, 1);
-            add(COPY_BYTES, c.bytes());
+            add(COPY_BYTES, bytes);
+            crate::shadow::note_readback_ring_bytes(bytes);
             c.rb.sent.fetch_add(1, Relaxed);
             c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(c.number);
         }
@@ -930,6 +1340,18 @@ fn deliver<T>(
     Delivery::Complete
 }
 
+struct ReleaseSlot<'a> {
+    rb: &'a Readback,
+    slot_idx: usize,
+    number: u64,
+}
+
+impl Drop for ReleaseSlot<'_> {
+    fn drop(&mut self) {
+        self.rb.release_slot(self.slot_idx, self.number);
+    }
+}
+
 /// The copies of a submission that has run: each range written at the
 /// title's address as the layer's own write.
 pub(crate) fn land(backs: Vec<Back>) {
@@ -938,6 +1360,11 @@ pub(crate) fn land(backs: Vec<Back>) {
     for back in backs {
         let c = &back.copy;
         let rb = &c.rb;
+        let _release_slot = ReleaseSlot {
+            rb,
+            slot_idx: c.slot_idx,
+            number: c.number,
+        };
         #[cfg(feature = "diagnostics")]
         if let Some(v) = c.verify {
             verify(c, v);
@@ -976,6 +1403,11 @@ pub(crate) fn land(backs: Vec<Back>) {
                 })
             },
             |_| {
+                // Promoted non-`owned` ReadbackRing entries never run `closing()`,
+                // so skip `fast_hash256` baseline hashing completely.
+                if rb.promoted {
+                    return None;
+                }
                 // When a single range covered the whole readback and `write_mapped` succeeded,
                 // hash the already-mapped GPU buffer directly before `Unmap`.
                 if c.ranges.len() == 1 && c.ranges[0] == (0, rb.len) {
@@ -987,7 +1419,7 @@ pub(crate) fn land(backs: Vec<Back>) {
                     None
                 }
             },
-            || title_hash(rb),
+            || if rb.promoted { None } else { title_hash(rb) },
         ) {
             Delivery::Unmapped => {
                 add(NOT_MAPPED, 1);
@@ -1409,5 +1841,81 @@ mod fast_hash_tests {
         let null = core::ptr::null_mut();
         let got = super::dedup_ptrs([null, a, b, a, null, c, b, c]);
         assert_eq!(got, vec![a, b, c]);
+    }
+
+    #[test]
+    fn readback_ring_wraps_retires_and_handles_overflow() {
+        use super::{OVERFLOW_SLOT, ReadbackRing};
+        let mut next_id = 1u32;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            Some(id)
+        };
+        let mut ring: ReadbackRing<u32> = ReadbackRing::new(3);
+        // Fill 3 slots with fence tags 10, 11, 12 while completed fence is 0.
+        let (s0, r0, a0, _) = ring.acquire(10, 0, 256, &mut alloc).unwrap();
+        let (s1, r1, a1, _) = ring.acquire(11, 0, 256, &mut alloc).unwrap();
+        let (s2, r2, a2, _) = ring.acquire(12, 0, 256, &mut alloc).unwrap();
+        assert_eq!((s0, s1, s2), (0, 1, 2));
+        assert_eq!((r0, r1, r2), (1, 2, 3));
+        assert!(a0 && a1 && a2);
+        assert_eq!(ring.stats().in_flight, 3);
+
+        // Ring full at fence 12 with completed=9 -> overflow scratch without clobbering live slots.
+        let (ov, rov, aov, _) = ring.acquire(13, 9, 256, &mut alloc).unwrap();
+        assert_eq!(ov, OVERFLOW_SLOT);
+        assert_eq!(rov, 4);
+        assert!(aov);
+        assert_eq!(ring.stats().overflows, 1);
+        assert_eq!(ring.stats().in_flight, 3);
+
+        // Retire fence <= 10 -> slot 0 wraps and is reused cleanly with zero new allocation.
+        let (s0b, r0b, a0b, wrapped) = ring.acquire(14, 10, 256, &mut alloc).unwrap();
+        assert_eq!(s0b, 0);
+        assert_eq!(r0b, 1);
+        assert!(!a0b);
+        assert!(wrapped);
+        assert_eq!(ring.stats().retired, 1);
+        assert_eq!(ring.stats().wraps, 1);
+        assert_eq!(ring.stats().in_flight, 3);
+
+        // Immediate landing retirement frees slot 1 before global fence advances past 11.
+        assert!(ring.mark_landed(s1, 11));
+        assert!(!ring.mark_landed(s1, 999));
+        let (s1b, r1b, a1b, _) = ring.acquire(15, 10, 256, &mut alloc).unwrap();
+        assert_eq!(s1b, 1);
+        assert_eq!(r1b, 2);
+        assert!(!a1b);
+        assert_eq!(ring.stats().retired, 2);
+        assert_eq!(ring.stats().slots, 3);
+    }
+
+    #[test]
+    fn explicit_rings_kill_switch_and_promotion_predicate() {
+        use super::{PROMOTE_AFTER_WRITES, PROMOTE_MAX_BYTES, parse_explicit_rings, should_promote_candidate};
+        // Kill-switch default ON; falsy values fall back to legacy diffing.
+        assert!(parse_explicit_rings(None));
+        assert!(parse_explicit_rings(Some("1")));
+        assert!(parse_explicit_rings(Some("true")));
+        assert!(!parse_explicit_rings(Some("0")));
+        assert!(!parse_explicit_rings(Some("false")));
+        assert!(!parse_explicit_rings(Some(" OFF ")));
+        assert!(!parse_explicit_rings(Some("no")));
+
+        // Observation pass (write 1) stays on legacy CPU diffing; write 2 promotes.
+        assert!(!should_promote_candidate(true, 4096, 64, 1, false));
+        assert!(should_promote_candidate(true, 4096, 64, PROMOTE_AFTER_WRITES, false));
+        // Kill-switch off, conflict observed, empty range, or oversized shared heap never promote.
+        assert!(!should_promote_candidate(false, 4096, 64, PROMOTE_AFTER_WRITES, false));
+        assert!(!should_promote_candidate(true, 4096, 64, PROMOTE_AFTER_WRITES, true));
+        assert!(!should_promote_candidate(true, 4096, 0, PROMOTE_AFTER_WRITES, false));
+        assert!(!should_promote_candidate(
+            true,
+            PROMOTE_MAX_BYTES + 1,
+            64,
+            PROMOTE_AFTER_WRITES,
+            false
+        ));
     }
 }
