@@ -3662,9 +3662,8 @@ fn legacy_buffer_needs_uav(kind: u32, before: u32, after: u32) -> bool {
 /// capturing into a POD-only `CmdSink` stream so worker threads skip live
 /// `ID3D12GraphicsCommandList` COM recording.
 #[inline(always)]
-fn pod_skip_worker_com(_list_id: u64) -> bool {
-    // FN2-W1-INTEGRATE: crate::host::cmd_sink::pod_only_active(_list_id)
-    false
+fn pod_skip_worker_com(list_id: u64) -> bool {
+    crate::host::cmd_sink::pod_only_active(list_id)
 }
 
 #[inline(always)]
@@ -4072,10 +4071,8 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
                                     u64::MAX,
                                 ));
                             } else {
-                                // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
                                 pod_ok = false;
-                                crate::host::frame_compiler::mark_pod_fallback_reason(
-                                    list.id(),
+                                list.materialize_pod_prefix(
                                     crate::host::frame_compiler::PodFallbackReason::TexBarrier,
                                 );
                             }
@@ -4431,10 +4428,7 @@ pub(crate) fn copy_resource_on(list: &crate::host::HostList, dst: This, src: Thi
                     from,
                 );
             } else {
-                // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
-                // (or call frame_compiler::pod_record_fsr_reactive_copy(...) when W1 exposes it)
-                crate::host::frame_compiler::mark_pod_fallback_reason(
-                    list.id(),
+                list.materialize_pod_prefix(
                     crate::host::frame_compiler::PodFallbackReason::CopyClear,
                 );
             }
@@ -5472,9 +5466,7 @@ pub(crate) fn copy_texture_region_on(
         let _ = &mut from_raw;
     }
     if pod_on && !pod_tex_copy_ok {
-        // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
-        crate::host::frame_compiler::mark_pod_fallback_reason(
-            list.id(),
+        list.materialize_pod_prefix(
             crate::host::frame_compiler::PodFallbackReason::CopyClear,
         );
     }
@@ -6627,7 +6619,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
     exit_split_mode_this(this);
     if let Some(host) = ensure_host(this) {
-        crate::host::frame_compiler::mark_pod_fallback(host.id());
+        host.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         crate::query::begin(host, heap, kind, index);
     }
 }
@@ -6636,7 +6628,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     exit_split_mode_this(this);
     if let Some(host) = ensure_host(this) {
-        crate::host::frame_compiler::mark_pod_fallback(host.id());
+        host.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         crate::query::end(host, heap, kind, index);
     }
 }
@@ -6676,7 +6668,7 @@ extern "system" fn resolve_queries(
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     exit_split_mode_this(this);
     if let Some(host) = ensure_host(this) {
-        crate::host::frame_compiler::mark_pod_fallback(host.id());
+        host.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
     }
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
@@ -9072,5 +9064,14 @@ mod spec_guard_tests {
         let boxed = Box::new(crate::draw::State::default());
         let cell = super::StateCell::new(boxed, false);
         assert!(cell.is_sane());
+    }
+
+    #[test]
+    fn pod_skip_worker_com_delegates_to_cmd_sink() {
+        let id = 0x1157_0051u64;
+        assert_eq!(
+            super::pod_skip_worker_com(id),
+            crate::host::cmd_sink::pod_only_active(id)
+        );
     }
 }

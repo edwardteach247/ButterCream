@@ -6556,17 +6556,6 @@ fn exact_clamp_sync_enabled() -> bool {
 /// before a compute helper (`expand_rect_draw`, `bound_split`, `record_check`)
 /// reads indirect arguments. Replaces unconditional global `Read::widen()`.
 pub(crate) fn clamp_before(list: &HostList, src: &ID3D12Resource, count: Option<&ID3D12Resource>) {
-    // Wait: helper compute passes invoked immediately after `clamp_before`
-    // (`indirect.rs:1429,1991,2057`, `draw.rs:23818` — `record_clamp_at_with_verts`,
-    // `bound_split`, `expand_rect_draw`, `record_check`, `workgraph_cull_mesh_bridge`)
-    // still emit their compute dispatches directly to `list.list` without
-    // `pod_record_*` opcodes. Keep the owning list fail-closed out of POD replay
-    // until those callers (outside `barriers.rs`) emit POD clamp ops, while the
-    // `clamp_before` barrier itself still records cleanly via `record_for_list`.
-    crate::host::frame_compiler::mark_pod_fallback_reason(
-        list.id(),
-        crate::host::frame_compiler::PodFallbackReason::Indirect,
-    );
     if !scoped_indirect_widen_enabled() {
         loom::dispatch(list);
         return;
@@ -6655,19 +6644,7 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
         offset: 0,
         size: u64::MAX,
     };
-    let group = D3D12_BARRIER_GROUP {
-        Type: D3D12_BARRIER_TYPE_BUFFER,
-        NumBarriers: 1,
-        Anonymous: D3D12_BARRIER_GROUP_0 {
-            pBufferBarriers: (&barrier as *const Buffer).cast(),
-        },
-    };
-    // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
-    // `barrier` outlives the call, and `dst` is borrowed from the caller.
-    unsafe { list.list7.Barrier(&[group]) };
-    if crate::host::frame_compiler::enabled() {
-        list.record_pod_emitted_barriers(&[], &[barrier], &[]);
-    }
+    record_plain_pod_or_com(list, &[], &[barrier], &[]);
 }
 
 /// Valid `Sync` / `Access` masks for a resource-scoped `D3D12_BUFFER_BARRIER`
@@ -7509,6 +7486,44 @@ pub(crate) fn sanitize_for_pod(
     }
 }
 
+#[inline(always)]
+fn pod_skip_worker_com(list_id: u64) -> bool {
+    crate::host::cmd_sink::pod_only_active(list_id)
+}
+
+/// Records an already-sanitized Enhanced Barrier batch into POD when
+/// `pod_only_active(list.id())` and `!list.has_unrecorded_barriers()`, skipping
+/// native `list7.Barrier()`. If POD recording fails or prior barriers were
+/// unrecorded, materializes the recorded POD prefix onto `list.list7` before
+/// emitting the native barrier.
+fn record_plain_pod_or_com(
+    list: &HostList,
+    globals: &[Global],
+    buffers: &[Buffer],
+    textures: &[Texture],
+) {
+    if crate::host::frame_compiler::enabled() {
+        let pod_only = pod_skip_worker_com(list.id());
+        if pod_only {
+            if !list.has_unrecorded_barriers()
+                && crate::host::frame_compiler::pod_record_host_barriers(
+                    list.id(),
+                    pod_queue_id(list),
+                    globals,
+                    buffers,
+                    textures,
+                )
+            {
+                return;
+            }
+            list.materialize_pod_prefix(
+                crate::host::frame_compiler::PodFallbackReason::TexBarrier,
+            );
+        }
+    }
+    record_plain_checked(&list.list7, globals, buffers, textures);
+}
+
 /// Emits sanitized Enhanced Barriers onto `list` AND mirrors the exact emitted
 /// barriers into `list`'s POD stream when `frame_compiler::enabled()`.
 pub(super) fn record_for_list(
@@ -7532,10 +7547,7 @@ pub(super) fn record_for_list(
     if globals.is_empty() && buffers.is_empty() && textures.is_empty() {
         return;
     }
-    record_plain_checked(&list.list7, globals, buffers, textures);
-    if crate::host::frame_compiler::enabled() {
-        list.record_pod_emitted_barriers(globals, buffers, textures);
-    }
+    record_plain_pod_or_com(list, globals, buffers, textures);
 }
 
 /// Hot-path variant of [`record`] for `title_groups` and `loom`: avoids virtual COM
@@ -7553,10 +7565,7 @@ fn record_in_place(
     if globals.is_empty() && buffers.is_empty() && textures.is_empty() {
         return;
     }
-    record_plain_checked(&list.list7, globals, buffers, textures);
-    if crate::host::frame_compiler::enabled() {
-        list.record_pod_emitted_barriers(globals, buffers, textures);
-    }
+    record_plain_pod_or_com(list, globals, buffers, textures);
 }
 
 const COMPUTE_VALID_SYNC: u32 = D3D12_BARRIER_SYNC_ALL.0 as u32
@@ -8440,11 +8449,10 @@ fn apply_side_effects_after(
         }
     }
     if !read.birth_discards.is_empty() {
-        let pod_on = crate::host::frame_compiler::enabled() && !list.has_unrecorded_barriers();
+        let pod_only = pod_skip_worker_com(list.id());
+        let pod_on = pod_only && !list.has_unrecorded_barriers();
         let q = pod_queue_id(list);
         for &at in &read.birth_discards {
-            // SAFETY: open direct list; texture just transitioned to a discard-legal layout (`id=1422`).
-            unsafe { list.list.DiscardResource(&read.copies[at].texture, None) };
             if pod_on {
                 crate::host::frame_compiler::pod_record_discard_resource(
                     list.id(),
@@ -8452,6 +8460,14 @@ fn apply_side_effects_after(
                     &read.copies[at].texture,
                     None,
                 );
+            } else {
+                if pod_only {
+                    list.materialize_pod_prefix(
+                        crate::host::frame_compiler::PodFallbackReason::TexBarrier,
+                    );
+                }
+                // SAFETY: open direct list; texture just transitioned to a discard-legal layout (`id=1422`).
+                unsafe { list.list.DiscardResource(&read.copies[at].texture, None) };
             }
         }
     }
@@ -8638,20 +8654,17 @@ const SE_TWINS: u8 = 1 << 0;
 const SE_TWIN_ALIASES: u8 = 1 << 1;
 const SE_TWIN_UAVS: u8 = 1 << 2;
 
-/// Pure classifier returning ONLY side-effect sub-kinds that still lack POD
-/// opcodes inside `host.rs` (`twin_out`/`twin_in`, `twin_aliases`, `twin_uavs`).
-/// `do_clears`, `do_copies`, and `birth_discards` are recorded cleanly into POD
-/// via `pod_record_clear_rtv`, `pod_record_copy_texture_region`, and
-/// `pod_record_discard_resource` (and `record_for_list` for inter-run barriers).
+/// `HostList::twin_out`/`twin_in`, `twin_aliases`, and `twin_uavs` handle POD
+/// capture (or internal prefix materialization on rare native-only sub-cases)
+/// inside `host.rs`, so `barriers.rs` no longer pre-emptively poisons lists with
+/// `PodFallbackReason::TexBarrier`.
 #[inline]
 const fn side_effect_pod_fallback_mask(
-    has_twins: bool,
-    has_twin_aliases: bool,
-    has_twin_uavs: bool,
+    _has_twins: bool,
+    _has_twin_aliases: bool,
+    _has_twin_uavs: bool,
 ) -> u8 {
-    (if has_twins { SE_TWINS } else { 0 })
-        | (if has_twin_aliases { SE_TWIN_ALIASES } else { 0 })
-        | (if has_twin_uavs { SE_TWIN_UAVS } else { 0 })
+    0
 }
 
 #[inline(always)]
@@ -8688,8 +8701,7 @@ fn mark_side_effect_pod_cold(list: &HostList, unrecorded_mask: u8) {
             "barriers: side-effect POD fallback sub-kind observed (missing host.rs twin POD opcode)"
         );
     }
-    crate::host::frame_compiler::mark_pod_fallback_reason(
-        list.id(),
+    list.materialize_pod_prefix(
         crate::host::frame_compiler::PodFallbackReason::TexBarrier,
     );
 }
@@ -9098,7 +9110,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         let side_effect_fb_mask =
             side_effect_pod_fallback_mask(has_twins, has_twin_aliases, has_twin_uavs);
         let has_side_effects = read.has_cold
-            && (do_zeros | !read.birth_discards.is_empty() | (side_effect_fb_mask != 0));
+            && (do_zeros
+                | !read.birth_discards.is_empty()
+                | has_twins
+                | has_twin_aliases
+                | has_twin_uavs);
         let pure_global = ((read.buffers.len() | read.textures.len()) == 0) & (!has_side_effects);
         if has_side_effects {
             hit_cold = true;
@@ -10119,7 +10135,7 @@ fn copy_zeros(
     let info = host_tex.copy_zero_info(&host.device);
     let texture = &host_tex.texture;
     let (mip_range, slice_range) = clear_ranges(info.mips, info.slices, sub);
-    let pod_on = crate::host::frame_compiler::enabled() && !list.has_unrecorded_barriers();
+    let pod_only = pod_skip_worker_com(list.id());
     let q = pod_queue_id(list);
     for slice in slice_range {
         let slice_base = slice * info.mips;
@@ -10148,9 +10164,7 @@ fn copy_zeros(
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed },
                 };
-                // SAFETY: open direct list, live texture held by list, permanent zero buffer.
-                unsafe { list.list7.CopyTextureRegion(&to, 0, y, z, &from, None) };
-                if pod_on {
+                if pod_only && !list.has_unrecorded_barriers() {
                     const _: () = assert!(
                         std::mem::size_of::<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>() == 32
                     );
@@ -10182,6 +10196,14 @@ fn copy_zeros(
                             source_box: [0; 6],
                         },
                     );
+                } else {
+                    if pod_only {
+                        list.materialize_pod_prefix(
+                            crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                        );
+                    }
+                    // SAFETY: open direct list, live texture held by list, permanent zero buffer.
+                    unsafe { list.list7.CopyTextureRegion(&to, 0, y, z, &from, None) };
                 }
             }
         }
@@ -10539,7 +10561,7 @@ fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, su
     } else {
         host_tex.clear_color().unwrap_or([0.0f32; 4])
     };
-    let pod_on = crate::host::frame_compiler::enabled() && !list.has_unrecorded_barriers();
+    let pod_only = pod_skip_worker_com(list.id());
     let q = pod_queue_id(list);
     // Fast path (`V3-4.3`): full-slice clears (99.9%+ of aliased RT / promoted-UAV discards)
     // reuse persistent pre-baked CPU RTV handles on `HostTexture` with ZERO `CreateRenderTargetView`
@@ -10548,9 +10570,8 @@ fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, su
         if let Some(prebaked) = host_tex.aliased_rtvs().get_or_init(|| bake_aliased_rtvs(host, host_tex)).as_ref() {
             if prebaked.multisampled {
                 if let Some(handle) = prebaked.handle(0) {
-                    // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list; handle is pre-baked.
-                    unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
-                    if pod_on
+                    if pod_only
+                        && !list.has_unrecorded_barriers()
                         && let Some(rtv_desc) =
                             aliased_rtv_desc(dim, format, samples, 0, 0, total_slices, total_slices)
                     {
@@ -10562,14 +10583,21 @@ fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, su
                             zero,
                             None,
                         );
+                    } else {
+                        if pod_only {
+                            list.materialize_pod_prefix(
+                                crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                            );
+                        }
+                        // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list; handle is pre-baked.
+                        unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
                     }
                 }
             } else {
                 for mip in mips {
                     if let Some(handle) = prebaked.handle(mip) {
-                        // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list; handle is pre-baked.
-                        unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
-                        if pod_on
+                        if pod_only
+                            && !list.has_unrecorded_barriers()
                             && let Some(rtv_desc) = aliased_rtv_desc(
                                 dim,
                                 format,
@@ -10588,6 +10616,14 @@ fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, su
                                 zero,
                                 None,
                             );
+                        } else {
+                            if pod_only {
+                                list.materialize_pod_prefix(
+                                    crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                                );
+                            }
+                            // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list; handle is pre-baked.
+                            unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
                         }
                     }
                 }
@@ -10602,10 +10638,7 @@ fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, su
         else {
             return;
         };
-        let handle = host.rtv(0, Some(texture), Some(&rtv_desc));
-        // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list.
-        unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
-        if pod_on {
+        if pod_only && !list.has_unrecorded_barriers() {
             crate::host::frame_compiler::pod_record_clear_rtv(
                 list.id(),
                 q,
@@ -10614,6 +10647,15 @@ fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, su
                 zero,
                 None,
             );
+        } else {
+            if pod_only {
+                list.materialize_pod_prefix(
+                    crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                );
+            }
+            let handle = host.rtv(0, Some(texture), Some(&rtv_desc));
+            // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list.
+            unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
         }
     } else {
         let cap = (mips.end - mips.start).max(1);
@@ -10623,21 +10665,25 @@ fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, su
             else {
                 return;
             };
-            if let Some(handle) = aliased_rtv_handle(host, cap, slot as u32) {
+            if pod_only && !list.has_unrecorded_barriers() {
+                crate::host::frame_compiler::pod_record_clear_rtv(
+                    list.id(),
+                    q,
+                    texture,
+                    Some(rtv_desc),
+                    zero,
+                    None,
+                );
+            } else if let Some(handle) = aliased_rtv_handle(host, cap, slot as u32) {
+                if pod_only {
+                    list.materialize_pod_prefix(
+                        crate::host::frame_compiler::PodFallbackReason::CopyClear,
+                    );
+                }
                 // SAFETY: dedicated slot in thread-local RTV heap; texture in LAYOUT_RENDER_TARGET.
                 unsafe {
                     host.device.CreateRenderTargetView(texture, Some(&rtv_desc), handle);
                     list.list.ClearRenderTargetView(handle, &zero, None);
-                }
-                if pod_on {
-                    crate::host::frame_compiler::pod_record_clear_rtv(
-                        list.id(),
-                        q,
-                        texture,
-                        Some(rtv_desc),
-                        zero,
-                        None,
-                    );
                 }
             }
         }
@@ -15309,18 +15355,17 @@ mod device_copy_source_tests {
     }
 
     #[test]
-    fn side_effect_pod_fallback_mask_keeps_only_unrecorded_twin_subkinds() {
-        use super::{SE_TWIN_ALIASES, SE_TWIN_UAVS, SE_TWINS, side_effect_pod_fallback_mask};
+    fn side_effect_pod_fallback_mask_zero_now_that_twins_are_pod_native() {
+        use super::side_effect_pod_fallback_mask;
 
-        // Pure clears / copies / birth_discards are recorded into POD and never poison the list.
+        // `host.rs` handles twin_out/twin_in/twin_aliases/twin_uavs directly in POD
+        // (or materializes on rare sub-cases), so `barriers.rs` never pre-emptively
+        // poisons the owning list with `PodFallbackReason::TexBarrier`.
         assert_eq!(side_effect_pod_fallback_mask(false, false, false), 0);
-        assert_eq!(side_effect_pod_fallback_mask(true, false, false), SE_TWINS);
-        assert_eq!(side_effect_pod_fallback_mask(false, true, false), SE_TWIN_ALIASES);
-        assert_eq!(side_effect_pod_fallback_mask(false, false, true), SE_TWIN_UAVS);
-        assert_eq!(
-            side_effect_pod_fallback_mask(true, true, true),
-            SE_TWINS | SE_TWIN_ALIASES | SE_TWIN_UAVS
-        );
+        assert_eq!(side_effect_pod_fallback_mask(true, false, false), 0);
+        assert_eq!(side_effect_pod_fallback_mask(false, true, false), 0);
+        assert_eq!(side_effect_pod_fallback_mask(false, false, true), 0);
+        assert_eq!(side_effect_pod_fallback_mask(true, true, true), 0);
     }
 
     #[test]
@@ -15392,5 +15437,14 @@ mod device_copy_source_tests {
             1,
         )
         .is_none());
+    }
+
+    #[test]
+    fn pod_skip_worker_com_delegates_to_cmd_sink() {
+        let id = 0xBA22_0051u64;
+        assert_eq!(
+            super::pod_skip_worker_com(id),
+            crate::host::cmd_sink::pod_only_active(id)
+        );
     }
 }
