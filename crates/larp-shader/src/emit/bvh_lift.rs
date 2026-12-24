@@ -258,6 +258,9 @@ fn meaning_key(m: Meaning) -> u8 {
         Meaning::HitKind => 5,
         Meaning::BaryI => 6,
         Meaning::BaryJ => 7,
+        Meaning::Facing => 8,
+        Meaning::Offset => 9,
+        Meaning::Stack => 10,
     }
 }
 
@@ -269,6 +272,10 @@ fn field_key(f: Field) -> u8 {
         Field::InstanceIndex => 3,
         Field::Geometry => 4,
         Field::Primitive => 5,
+        Field::TriangleOrder => 6,
+        Field::Scale => 7,
+        Field::ObjectToWorld(k) => 0x40 | k,
+        Field::TriangleVertex(k) => 0x80 | k,
     }
 }
 
@@ -461,7 +468,7 @@ pub(crate) fn discover_lifted_sites(
         let is_dynamic_ssa = matches!(cand.ssa.flags, SsaU32::Reg(_))
             || matches!(cand.ssa.mask, SsaU32::Reg(_))
             || matches!(cand.ssa.tmin, Tmin::Reg { .. });
-        let paired = cand.site.pair.is_some();
+        let paired = !cand.site.group.is_empty();
         STAT_LIFTED.fetch_add(1, Ordering::Relaxed);
         if p.wave64 {
             STAT_WAVE64_LIFTED.fetch_add(1, Ordering::Relaxed);
@@ -1043,7 +1050,7 @@ fn discover_view(
     if !feeds {
         return None;
     }
-    Some((view_off, words))
+    Some((view_off, words.into_iter().collect()))
 }
 
 /// Immediate byte offset of a `global_load_*` or `s_load_*` instruction.
@@ -1290,7 +1297,7 @@ fn discover_roots(
     region: &Region,
     view_words: &HashSet<Value>,
 ) -> Option<Vec<usize>> {
-    let mut from = view_words.clone();
+    let mut from: crate::det::HashSet<Value> = view_words.iter().copied().collect();
     while cfg
         .rpo
         .iter()
@@ -3207,8 +3214,8 @@ fn resolve_paired_sites(
                 }
             }
         }
-        found[a].site.pair = Some(b);
-        found[b].site.pair = Some(a);
+        found[a].site.group = intern_usizes(vec![b]);
+        found[b].site.group = intern_usizes(vec![a]);
         found[a].loads_vec = combined.clone();
         found[a].site.loads = intern_fields(combined);
         found[b].loads_vec.clear();
@@ -3257,6 +3264,7 @@ fn lift_one_test(
         commit: b.commit,
         candidates: intern_meanings(b.candidates),
         loads: intern_fields(b.loads),
+        scalars: &[],
     });
     let flags_u32 = match flags_ssa {
         SsaU32::Const(f) => f,
@@ -3280,16 +3288,17 @@ fn lift_one_test(
         bottom: region
             .bottom
             .map(|(bb, bi)| p.blocks[bb].insts[bi].machine.offset),
-        ray,
+        ray: ray.map(u16::from),
         view: view_off,
         roots: intern_usizes(roots),
         flags: flags_u32,
+        lane_flags: None,
         mask: mask_u32,
         tmin,
         outputs: intern_meanings(outputs),
         loads: intern_fields(loads.clone()),
         body: body_site,
-        pair: None,
+        group: &[],
     };
     let mut covered = vec![region.test];
     if let Some(b) = region.bottom {
@@ -4316,8 +4325,8 @@ mod tests {
         let plifted = discover_lifted_sites(&pp, &pst, &pres);
         assert_eq!(plifted.len(), 2, "expected 2 paired sites");
         assert!(plifted[0].paired && plifted[1].paired);
-        assert_eq!(plifted[0].site.pair, Some(1));
-        assert_eq!(plifted[1].site.pair, Some(0));
+        assert_eq!(plifted[0].site.group, &[1]);
+        assert_eq!(plifted[1].site.group, &[0]);
         assert!(!plifted[0].site.loads.is_empty());
         assert!(plifted[1].site.loads.is_empty());
         assert!(lift_stats().pair_lifted >= before_p.pair_lifted + 2);

@@ -1178,6 +1178,17 @@ fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dx
     true
 }
 
+fn uses_heap_structures(hash: &str, replaced: bool, root_srvs: &[u8]) -> bool {
+    if replaced {
+        return crate::shader_replace::heap_structures(hash);
+    }
+    root_srvs
+        .iter()
+        .copied()
+        .any(larp_shader::emit::sites::is_rtas_slot)
+        && u64::from_str_radix(hash, 16).is_ok_and(larp_shader::emit::sites::heap_views)
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -2704,7 +2715,8 @@ impl HostPipeline {
                             walks_listed: !translated.replaced
                                 && !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                                 && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                            heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
+                            heap_structures: !stage_fallback
+                                && uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
                             quad,
                             lean: stage_lean,
                             fallback: stage_fallback,
@@ -3246,7 +3258,11 @@ impl HostPipeline {
                                     && u64::from_str_radix(&shader.hash, 16)
                                         .is_ok_and(larp_shader::emit::sites::listed),
                                 heap_structures: !stage_fallback
-                                    && crate::shader_replace::heap_structures(&shader.hash),
+                                    && uses_heap_structures(
+                                        &shader.hash,
+                                        translated.replaced,
+                                        &translated.host.root_srvs,
+                                    ),
                                 quad: stage_quad,
                                 lean: stage_lean,
                                 fallback: stage_fallback,
