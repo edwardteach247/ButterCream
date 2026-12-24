@@ -286,6 +286,15 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+/// Rounds `ullTotalPhys` to the nearest GiB so nominal 16/24/32/48 GB hosts
+/// whose firmware/OS reserves a few hundred MiB (e.g. `24514 MiB` on a 24 GB
+/// laptop -> `24`, `32640 MiB` on a 32 GB desktop -> `32`) land in their real
+/// RAM tier instead of truncating down by 1 GiB.
+#[inline]
+fn round_ram_gib(total_phys_bytes: u64) -> Option<u64> {
+    (total_phys_bytes > 0).then(|| total_phys_bytes.saturating_add(512 << 20) >> 30)
+}
+
 fn total_ram_gib() -> Option<u64> {
     #[cfg(windows)]
     {
@@ -293,8 +302,8 @@ fn total_ram_gib() -> Option<u64> {
         let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         // SAFETY: `dwLength` is initialized to the struct size.
-        if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
-            return Some(mem.ullTotalPhys >> 30);
+        if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+            return round_ram_gib(mem.ullTotalPhys);
         }
     }
     None
@@ -3081,15 +3090,96 @@ fn parse_ioring_v3_override(v3_env: Option<&str>, base_enabled: bool) -> bool {
     }
 }
 
+/// Fail-closed gate ensuring `use_ioring` is true only when BOTH requested by
+/// config AND backed by native Win11 kernel IoRing v3 (no UM emulation).
+/// Without this probe, Win10 hosts kept `use_ioring=true`, which routed
+/// `>64 KiB` unbuffered reads, fallback reads, and `read_batch` ops through
+/// `ioring`'s serialized synchronous `entry.file.seek_read()` fallback instead
+/// of parallel `OVERLAPPED` / `NO_BUFFERING` Win32 `ReadFile`, and left
+/// `large_zlib_direct_win32_hits=0`.
+#[inline]
+fn effective_ioring_v3(asked: bool, native_available: bool) -> bool {
+    asked && native_available
+}
+
+fn native_ioring_v3_available() -> bool {
+    static AVAIL: OnceLock<bool> = OnceLock::new();
+    *AVAIL.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            const IORING_VERSION_3: u32 = 300;
+            const IORING_FEATURE_UM_EMULATION: u32 = 0x0000_0001;
+            const KERNELBASE: &[u16] = &[
+                b'k' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'e' as u16, b'l' as u16,
+                b'b' as u16, b'a' as u16, b's' as u16, b'e' as u16, b'.' as u16, b'd' as u16,
+                b'l' as u16, b'l' as u16, 0,
+            ];
+            #[repr(C)]
+            #[derive(Default)]
+            struct ProbeIoRingCaps {
+                max_version: u32,
+                max_sq_size: u32,
+                max_cq_size: u32,
+                feature_flags: u32,
+            }
+            type QueryCapsFn = unsafe extern "system" fn(*mut ProbeIoRingCaps) -> i32;
+            unsafe extern "system" {
+                fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+                fn LoadLibraryW(name: *const u16) -> *mut c_void;
+                fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *const c_void;
+            }
+            // SAFETY: NUL-terminated UTF-16 system DLL name and documented IoRing exports.
+            unsafe {
+                let lib = {
+                    let h = GetModuleHandleW(KERNELBASE.as_ptr());
+                    if h.is_null() { LoadLibraryW(KERNELBASE.as_ptr()) } else { h }
+                };
+                if lib.is_null() {
+                    return false;
+                }
+                let query_caps = GetProcAddress(lib, c"QueryIoRingCapabilities".as_ptr());
+                let create = GetProcAddress(lib, c"CreateIoRing".as_ptr());
+                let build_read = GetProcAddress(lib, c"BuildIoRingReadFile".as_ptr());
+                let submit = GetProcAddress(lib, c"SubmitIoRing".as_ptr());
+                let pop = GetProcAddress(lib, c"PopIoRingCompletion".as_ptr());
+                let close = GetProcAddress(lib, c"CloseIoRing".as_ptr());
+                if [query_caps, create, build_read, submit, pop, close]
+                    .iter()
+                    .any(|p| p.is_null())
+                {
+                    return false;
+                }
+                let query_caps: QueryCapsFn = std::mem::transmute(query_caps);
+                let mut caps = ProbeIoRingCaps::default();
+                let hr = query_caps(&mut caps);
+                hr >= 0
+                    && caps.max_version >= IORING_VERSION_3
+                    && (caps.feature_flags & IORING_FEATURE_UM_EMULATION) == 0
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
 fn ioring_v3_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_ioring_v3_override(
+        let asked = parse_ioring_v3_override(
             std::env::var("LARP_IORING_V3").ok().as_deref(),
             ioring::enabled(),
         );
-        if std::env::var_os("LARP_IORING_V3").is_some() {
-            tracing::info!(on, "dstorage: LARP_IORING_V3 override active (fail-closed to ReadFile)");
+        let native = if asked { native_ioring_v3_available() } else { false };
+        let on = effective_ioring_v3(asked, native);
+        if std::env::var_os("LARP_IORING_V3").is_some() || (asked && !native) {
+            tracing::info!(
+                on,
+                asked,
+                native_available = native,
+                "dstorage: IoRing v3 gate resolved (fail-closed to Win32 OVERLAPPED/NO_BUFFERING when unavailable)"
+            );
         }
         on
     })
@@ -7959,6 +8049,26 @@ mod queue_tests {
         assert_eq!(staging_floor(Some(8)), 32 << 20);
         assert_eq!(staging_floor(Some(15)), 64 << 20);
         assert_eq!(staging_floor(Some(32)), 128 << 20);
+        assert_eq!(round_ram_gib(0), None);
+        assert_eq!(round_ram_gib(8 << 30), Some(8));
+        assert_eq!(round_ram_gib(16_200 << 20), Some(16));
+        assert_eq!(round_ram_gib(24_514 << 20), Some(24)); // Laptop-970M (23.94 GiB usable)
+        assert_eq!(round_ram_gib((23 << 30) + (400 << 20)), Some(23));
+        assert_eq!(round_ram_gib(32_640 << 20), Some(32)); // pc-gtx1080 (31.88 GiB usable)
+        assert_eq!(round_ram_gib(48_900 << 20), Some(48));
+        // Rounded 24 GB host unlocks full calm >=24 GiB tiers across scratch, pool, and zlib cache.
+        let r24 = round_ram_gib(24_514 << 20);
+        assert_eq!(scratch_retain_cap_for_host(r24, Some(87), true, true, true, false), 16 << 20);
+        assert_eq!(shared_pool_budget_for_host(r24, Some(87), true, false), 64 << 20);
+        assert_eq!(shared_pool_max_16m_slots_for_host(r24, Some(87), true, true, true, false), usize::MAX);
+        assert_eq!(zlib_cache_max_entry_for_host(r24, false, true), 32 << 20);
+        assert_eq!(default_zlib_cache_mb_scaled(r24, Some(87), true), 512);
+        // Rounded 16 GB host stays conservative.
+        let r16 = round_ram_gib(16_200 << 20);
+        assert_eq!(scratch_retain_cap_for_host(r16, Some(12), true, true, true, false), 8 << 20);
+        assert_eq!(shared_pool_budget_for_host(r16, Some(12), true, false), 32 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(r16, false, true), 4 << 20);
+        assert_eq!(default_zlib_cache_mb_scaled(r16, Some(12), true), 96);
     }
 
     fn queue_for_test() -> *mut Instance<Queue> {
@@ -9042,6 +9152,10 @@ mod queue_tests {
         assert!(parse_ioring_v3_override(None, true));
         assert!(!parse_ioring_v3_override(None, false));
         assert!(parse_ioring_v3_override(Some(" "), true));
+        assert!(effective_ioring_v3(true, true));
+        assert!(!effective_ioring_v3(true, false));
+        assert!(!effective_ioring_v3(false, true));
+        assert!(!effective_ioring_v3(false, false));
 
         // Probe native kernel IoRing v3 safely; regardless of OS support, reading
         // a temp file via `ioring::read_with_fallback` must return exact bytes.

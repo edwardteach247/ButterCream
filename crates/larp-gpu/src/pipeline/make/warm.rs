@@ -255,7 +255,10 @@ const BOOST_MIN_AVAIL_COMMIT: u64 = 6 << 30;
 const BOOST_MIN_AVAIL_PHYS: u64 = 4 << 30;
 const BOOST_COMPACT_MIN_AVAIL_COMMIT: u64 = 4 << 30;
 const BOOST_COMPACT_MIN_AVAIL_PHYS: u64 = 2 << 30;
-const BOOST_COMPACT_MIN_TOTAL_RAM_GIB: u64 = 16;
+/// `14` matches `dstorage.rs` for nominal 16 GB RAM hosts after BIOS/iGPU
+/// reservation because `make.rs` passes truncated `ullTotalPhys >> 30`
+/// (`15` on standard 16 GB laptops, `14` with larger carve-out; `12` stays excluded).
+const BOOST_COMPACT_MIN_TOTAL_RAM_GIB: u64 = 14;
 const BOOST_MIN_AVAIL_VRAM: u64 = 1536 << 20;
 const BOOST_MIN_AVAIL_VRAM_FLOOR: u64 = 384 << 20;
 const BOOST_ULTRA_LOW_VRAM_BUDGET: u64 = 4608 << 20;
@@ -1181,7 +1184,15 @@ mod tests {
         assert_eq!(d_970m.target, 8);
         assert!(d_970m.start && !d_970m.retire);
 
-        // Same headroom without >= 16 GiB system RAM or on > 4.5 GiB card keeps strict 6 GiB / 4 GiB floor.
+        // Nominal 16 GB host reporting truncated 15/14 GiB qualifies for compact floor.
+        for ram_gib in [14, 15] {
+            let d_16g = eval_boost_with_policy(
+                3, 8, true, false, false, true, false, true, 0, tight_laptop_ram, ok_970m_vram, budget_970m, Some(ram_gib), true, true,
+            );
+            assert_eq!(d_16g.target, 8, "ram_gib={ram_gib} should unlock compact laptop boost");
+            assert!(d_16g.start && !d_16g.retire);
+        }
+        // Same headroom without >= 14 GiB usable system RAM or on > 4.5 GiB card keeps strict 6 GiB / 4 GiB floor.
         let d_low_sys = eval_boost_with_policy(
             3, 8, true, true, false, true, false, true, 0, tight_laptop_ram, ok_970m_vram, budget_970m, Some(12), true, true,
         );
