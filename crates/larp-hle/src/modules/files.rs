@@ -617,6 +617,7 @@ fn decode_narrow_candidate(path: *const c_char) -> Option<SmallWidePath> {
 
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
 /// drive, as a wide host path (stack-buffered for standard paths).
+#[cfg(test)]
 fn narrow(path: *const c_char) -> Option<SmallWidePath> {
     let wide = decode_narrow_candidate(path)?;
     let host = translate_small(wide.as_slice());
