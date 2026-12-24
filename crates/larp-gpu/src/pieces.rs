@@ -289,6 +289,9 @@ struct Piece {
     alias_refs: u32,
     /// Pager block generation when registered as a dedup master (0 = ineligible).
     pager_block_gen: u64,
+    /// Thread currently performing the initial `go_up()` for a pre-registered
+    /// pending-upload master (prevents self-deadlock on re-entrant `make`).
+    uploader: Option<std::thread::ThreadId>,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
@@ -337,16 +340,43 @@ fn interval_dedup_enabled() -> bool {
     })
 }
 
-/// Only non-empty read-only `Kind::Placed` buffers (never `VertexCopy`, never
-/// `Other`, never CBV `0x04`, never UAV `0x80`) may share/be a dedup master.
+/// Only non-empty read-only `Kind::Placed` / `Kind::Other` buffers (never
+/// `VertexCopy`, never CBV `0x04`, never UAV `0x80`) may share/be a dedup master.
 #[inline]
 const fn is_interval_dedup_eligible(kind: Kind, bind: u16, len: usize) -> bool {
-    matches!(kind, Kind::Placed) && len > 0 && (bind & (0x04 | 0x80)) == 0
+    matches!(kind, Kind::Placed | Kind::Other) && len > 0 && (bind & (0x04 | 0x80)) == 0
+}
+
+/// Only pure-GPU placed vertex/index buffers (`bind == 1` VB without SRV bit-8,
+/// `bind == 2` IB, or `bind == 3` VB|IB) may enter default-ON pure-GPU physical
+/// RAM decommit. `bind & 8` (`bind=9` CPU-read VBs), CBV (`0x04`), UAV (`0x80`),
+/// and plain `bind == 0` buffers stay excluded unless explicitly opted in.
+#[inline]
+const fn is_gpu_only_decommit_bind(bind: u16) -> bool {
+    matches!(bind, 1 | 2 | 3)
 }
 
 static DEDUP_HITS: AtomicU64 = AtomicU64::new(0);
 static DEDUP_BYTES: AtomicU64 = AtomicU64::new(0);
+static DEDUP_MISS_NO_GEN: AtomicU64 = AtomicU64::new(0);
+static DEDUP_MISS_KIND: AtomicU64 = AtomicU64::new(0);
+static DEDUP_MISS_BIND: AtomicU64 = AtomicU64::new(0);
+static DEDUP_MISS_PARTIAL: AtomicU64 = AtomicU64::new(0);
+static DEDUP_MISS_REVERSE: AtomicU64 = AtomicU64::new(0);
+static DEDUP_MISS_NOT_UPLOADED: AtomicU64 = AtomicU64::new(0);
+static FIRST_DEDUP_HIT_LOGGED: AtomicBool = AtomicBool::new(false);
 static LAST_SINGLETRUTH_LOG_STEP: AtomicU64 = AtomicU64::new(0);
+static LAST_SINGLETRUTH_MISS_LOG: AtomicU64 = AtomicU64::new(0);
+static MASTER_READY_LOCK: Mutex<u64> = Mutex::new(0);
+static MASTER_READY_CV: Condvar = Condvar::new();
+
+#[inline]
+fn notify_master_ready() {
+    let mut g = MASTER_READY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *g = g.wrapping_add(1);
+    drop(g);
+    MASTER_READY_CV.notify_all();
+}
 
 thread_local! {
     /// Exact `(returned_address, object)` of the latest `pieces::make` on this
@@ -360,29 +390,71 @@ pub(crate) fn dedup_stage0_stats() -> (u64, u64) {
     (DEDUP_HITS.load(Relaxed), DEDUP_BYTES.load(Relaxed))
 }
 
+/// Stage 0 `(no_gen, kind, bind, partial, reverse, not_uploaded)` dedup miss totals (`FN2-MEM.2`).
+pub(crate) fn dedup_miss_stage0_stats() -> (u64, u64, u64, u64, u64, u64) {
+    (
+        DEDUP_MISS_NO_GEN.load(Relaxed),
+        DEDUP_MISS_KIND.load(Relaxed),
+        DEDUP_MISS_BIND.load(Relaxed),
+        DEDUP_MISS_PARTIAL.load(Relaxed),
+        DEDUP_MISS_REVERSE.load(Relaxed),
+        DEDUP_MISS_NOT_UPLOADED.load(Relaxed),
+    )
+}
+
+#[inline]
+fn record_dedup_miss(counter: &AtomicU64) {
+    counter.fetch_add(1, Relaxed);
+    let (m0, m1, m2, m3, m4, m5) = dedup_miss_stage0_stats();
+    let total = m0 + m1 + m2 + m3 + m4 + m5;
+    if matches!(total, 64 | 1024 | 16384) || (total > 0 && total.is_multiple_of(65536)) {
+        let prev = LAST_SINGLETRUTH_MISS_LOG.load(Relaxed);
+        if total > prev
+            && LAST_SINGLETRUTH_MISS_LOG
+                .compare_exchange(prev, total, Relaxed, Relaxed)
+                .is_ok()
+        {
+            emit_mem_singletruth();
+        }
+    }
+}
+
+fn emit_mem_singletruth() {
+    let hits = DEDUP_HITS.load(Relaxed);
+    let dedup_bytes = DEDUP_BYTES.load(Relaxed);
+    let (m_no_gen, m_kind, m_bind, m_partial, m_reverse, m_not_uploaded) = dedup_miss_stage0_stats();
+    let (decommit_pages, decommit_mib) = crate::pager::decommit_stage0_stats();
+    let (gpu_only_pages, gpu_only_mib) = crate::pager::gpu_only_decommit_stage0_stats();
+    tracing::info!(
+        "mem_singletruth: pieces_dedup_hits={hits} pieces_dedup_bytes={dedup_bytes} \
+         dedup_miss_no_gen={m_no_gen} dedup_miss_kind={m_kind} dedup_miss_bind={m_bind} \
+         dedup_miss_partial={m_partial} dedup_miss_reverse={m_reverse} dedup_miss_not_uploaded={m_not_uploaded} \
+         pager_decommit_pages={decommit_pages} pager_decommit_mib={decommit_mib} \
+         gpu_only_pages={gpu_only_pages} gpu_only_mib={gpu_only_mib}"
+    );
+}
+
 /// Emits a throttled `info!` Stage 0 milestone log for `FN2-MEM.2` counters.
 pub(crate) fn maybe_log_mem_singletruth() {
     let hits = DEDUP_HITS.load(Relaxed);
     let dedup_bytes = DEDUP_BYTES.load(Relaxed);
-    let (decommit_pages, decommit_mib) = crate::pager::decommit_stage0_stats();
+    let (_, decommit_mib) = crate::pager::decommit_stage0_stats();
     let (gpu_only_pages, gpu_only_mib) = crate::pager::gpu_only_decommit_stage0_stats();
     let step = (dedup_bytes >> 26)
         .saturating_add(decommit_mib >> 8)
         .saturating_add(gpu_only_mib >> 4)
         .max(u64::from(decommit_mib > 0 || gpu_only_pages > 0));
     let prev = LAST_SINGLETRUTH_LOG_STEP.load(Relaxed);
-    let hit_milestone = matches!(hits, 1 | 16 | 256 | 4096) && prev == 0;
-    if hit_milestone || step > prev {
-        if hit_milestone
+    let first_hit = hits >= 1 && !FIRST_DEDUP_HIT_LOGGED.swap(true, Relaxed);
+    let hit_milestone = matches!(hits, 16 | 256 | 4096);
+    if first_hit || hit_milestone || step > prev {
+        if first_hit
+            || hit_milestone
             || LAST_SINGLETRUTH_LOG_STEP
                 .compare_exchange(prev, step, Relaxed, Relaxed)
                 .is_ok()
         {
-            tracing::info!(
-                "mem_singletruth: pieces_dedup_hits={hits} pieces_dedup_bytes={dedup_bytes} \
-                 pager_decommit_pages={decommit_pages} pager_decommit_mib={decommit_mib} \
-                 gpu_only_pages={gpu_only_pages} gpu_only_mib={gpu_only_mib}"
-            );
+            emit_mem_singletruth();
         }
     }
 }
@@ -960,6 +1032,21 @@ fn slot_address(slot: u32) -> u64 {
     RANGE[0].load(Relaxed) + u64::from(slot) * LARGE
 }
 
+/// Reason a same-generation interval-dedup lookup missed an overlapping master.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DedupMiss {
+    Partial,
+    Reverse,
+}
+
+/// Outcome of probing `masters_by_gen` for an exact or subrange match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AliasAttempt {
+    Hit(u64),
+    Pending { master_address: u64, master_id: u64, uploader: Option<std::thread::ThreadId> },
+    Miss(Option<DedupMiss>),
+}
+
 impl State {
     /// The piece holding `address`.
     fn at(&self, address: u64) -> Option<(&u64, &Piece)> {
@@ -1015,7 +1102,7 @@ impl State {
         if p.id != id || p.written || !p.owner_alive || p.pager_block_gen != pager_block_gen {
             return;
         }
-        if !is_interval_dedup_eligible(p.kind, p.bind, p.used) || !p.ready.load(Ordering::Acquire) {
+        if !is_interval_dedup_eligible(p.kind, p.bind, p.used) {
             return;
         }
         let list = self.masters_by_gen.entry(pager_block_gen).or_default();
@@ -1046,8 +1133,91 @@ impl State {
         });
     }
 
-    /// Finds a live immutable master piece in `pager_block_gen` wholly covering
-    /// `[system, system + len)` and aliases `object` to `(master_addr + delta)`.
+    /// Probes `masters_by_gen` for a live immutable master piece covering
+    /// `[system, system + len)`. Aliases immediately when `ready == true`,
+    /// reports `Pending` when a matching pre-registered master is still uploading,
+    /// and classifies reverse-order / partial overlaps when missed.
+    fn try_alias_attempt(
+        &mut self,
+        object: usize,
+        pager_block_gen: u64,
+        system: usize,
+        len: usize,
+    ) -> AliasAttempt {
+        if pager_block_gen == 0 || len == 0 {
+            return AliasAttempt::Miss(None);
+        }
+        let Some(end) = system.checked_add(len) else {
+            return AliasAttempt::Miss(None);
+        };
+        let mut ready_candidate: Option<MasterPieceEntry> = None;
+        let mut pending: Option<(u64, u64, Option<std::thread::ThreadId>)> = None;
+        let mut saw_reverse = false;
+        let mut saw_partial = false;
+        if let Some(list) = self.masters_by_gen.get(&pager_block_gen) {
+            for &e in list {
+                if !(e.system_start < end && system < e.system_end) {
+                    continue;
+                }
+                let Some(p) = self.pieces.get(&e.address) else {
+                    continue;
+                };
+                if p.id != e.id
+                    || p.pager_block_gen != pager_block_gen
+                    || p.written
+                    || p.alias_refs >= u32::MAX
+                    || !is_interval_dedup_eligible(p.kind, p.bind, p.used)
+                {
+                    continue;
+                }
+                if e.system_start <= system && end <= e.system_end {
+                    if p.ready.load(Ordering::Acquire) {
+                        ready_candidate = Some(e);
+                        break;
+                    }
+                    pending.get_or_insert((e.address, e.id, p.uploader));
+                } else if system <= e.system_start && e.system_end <= end {
+                    saw_reverse = true;
+                } else {
+                    saw_partial = true;
+                }
+            }
+        }
+        if let Some(candidate) = ready_candidate {
+            let delta = (system - candidate.system_start) as u64;
+            let Some(view_address) = candidate.address.checked_add(delta) else {
+                return AliasAttempt::Miss(None);
+            };
+            let Some(p) = self.pieces.get_mut(&candidate.address) else {
+                return AliasAttempt::Miss(None);
+            };
+            p.alias_refs += 1;
+            let view = AliasView {
+                master_address: candidate.address,
+                master_id: candidate.id,
+                view_address,
+                system,
+                used: len,
+            };
+            self.by_alias_object.insert(object, view);
+            self.aliases_by_master.entry(candidate.address).or_default().push(object);
+            return AliasAttempt::Hit(view_address);
+        }
+        if let Some((master_address, master_id, uploader)) = pending {
+            return AliasAttempt::Pending { master_address, master_id, uploader };
+        }
+        if saw_reverse {
+            return AliasAttempt::Miss(Some(DedupMiss::Reverse));
+        }
+        if saw_partial {
+            return AliasAttempt::Miss(Some(DedupMiss::Partial));
+        }
+        AliasAttempt::Miss(None)
+    }
+
+    /// Finds a live ready immutable master piece in `pager_block_gen` wholly
+    /// covering `[system, system + len)` and aliases `object` to `(master_addr + delta)`.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn try_alias_from_master(
         &mut self,
         object: usize,
@@ -1055,39 +1225,10 @@ impl State {
         system: usize,
         len: usize,
     ) -> Option<u64> {
-        if pager_block_gen == 0 || len == 0 {
-            return None;
+        match self.try_alias_attempt(object, pager_block_gen, system, len) {
+            AliasAttempt::Hit(addr) => Some(addr),
+            AliasAttempt::Pending { .. } | AliasAttempt::Miss(_) => None,
         }
-        let end = system.checked_add(len)?;
-        let candidate = {
-            let list = self.masters_by_gen.get(&pager_block_gen)?;
-            list.iter().copied().find(|e| {
-                e.system_start <= system
-                    && end <= e.system_end
-                    && self.pieces.get(&e.address).is_some_and(|p| {
-                        p.id == e.id
-                            && p.pager_block_gen == pager_block_gen
-                            && !p.written
-                            && p.ready.load(Ordering::Acquire)
-                            && p.alias_refs < u32::MAX
-                            && is_interval_dedup_eligible(p.kind, p.bind, p.used)
-                    })
-            })
-        }?;
-        let delta = (system - candidate.system_start) as u64;
-        let view_address = candidate.address.checked_add(delta)?;
-        let p = self.pieces.get_mut(&candidate.address)?;
-        p.alias_refs += 1;
-        let view = AliasView {
-            master_address: candidate.address,
-            master_id: candidate.id,
-            view_address,
-            system,
-            used: len,
-        };
-        self.by_alias_object.insert(object, view);
-        self.aliases_by_master.entry(candidate.address).or_default().push(object);
-        Some(view_address)
     }
 
     /// Detaches an owning or aliased buffer object; releases the underlying master
@@ -1585,13 +1726,26 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
-    let dedup_eligible = interval_dedup_enabled() && is_interval_dedup_eligible(kind, bind, len);
+    let dedup_on = interval_dedup_enabled();
     // Query pager generation strictly BEFORE acquiring `STATE.write()` (zero lock inversion).
-    let pager_block_gen = if dedup_eligible {
-        crate::pager::block_gen_at(system, len).unwrap_or(0)
-    } else {
+    let pager_block_gen = if !dedup_on {
         0
+    } else if !matches!(kind, Kind::Placed | Kind::Other) {
+        record_dedup_miss(&DEDUP_MISS_KIND);
+        0
+    } else if len == 0 || (bind & (0x04 | 0x80)) != 0 {
+        record_dedup_miss(&DEDUP_MISS_BIND);
+        0
+    } else {
+        match crate::pager::block_gen_at(system, len) {
+            Some(g) if g != 0 => g,
+            _ => {
+                record_dedup_miss(&DEDUP_MISS_NO_GEN);
+                0
+            }
+        }
     };
+    let this_tid = std::thread::current().id();
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let settled_drop;
     let mut remade_rel = None;
@@ -1603,26 +1757,53 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             remade_rel = s.detach_object(object);
             add(REMADE, 1);
         }
-        // `FN2-MEM.2` Part A: alias read-only placed buffer directly onto a live master
-        // piece in the same pager block generation (0 upload bytes, 0 extra VRAM).
-        if pager_block_gen != 0
-            && let Some(alias_addr) = s.try_alias_from_master(object, pager_block_gen, system, len)
-        {
-            drop(g);
-            if let Some(r) = remade_rel {
-                finish_released(&[r]);
+        // `FN2-MEM.2` Part A: alias read-only placed/`Other` buffer directly onto a
+        // live master piece in the same pager block generation (0 upload bytes, 0 extra VRAM).
+        // If a pre-registered master is still uploading on another thread, wait briefly
+        // outside `STATE` before retrying once so same-frame bursts share one VRAM handle.
+        if pager_block_gen != 0 {
+            let mut attempt = s.try_alias_attempt(object, pager_block_gen, system, len);
+            if let AliasAttempt::Pending { master_address, master_id, uploader } = attempt {
+                if uploader != Some(this_tid) {
+                    drop(g);
+                    wait_for_pending_master(master_address, master_id);
+                    g = state_write();
+                    let s = g.get_or_insert_with(State::default);
+                    attempt = s.try_alias_attempt(object, pager_block_gen, system, len);
+                    if matches!(attempt, AliasAttempt::Pending { .. }) {
+                        record_dedup_miss(&DEDUP_MISS_NOT_UPLOADED);
+                    }
+                } else {
+                    record_dedup_miss(&DEDUP_MISS_NOT_UPLOADED);
+                }
             }
-            if !settled_drop.is_empty() {
-                crate::host::reap_now(0, settled_drop);
+            match attempt {
+                AliasAttempt::Hit(alias_addr) => {
+                    drop(g);
+                    if let Some(r) = remade_rel {
+                        finish_released(&[r]);
+                    }
+                    if !settled_drop.is_empty() {
+                        crate::host::reap_now(0, settled_drop);
+                    }
+                    DEDUP_HITS.fetch_add(1, Relaxed);
+                    DEDUP_BYTES.fetch_add(len as u64, Relaxed);
+                    LAST_MADE_OBJECT.with(|c| c.set((alias_addr, object)));
+                    maybe_log_mem_singletruth();
+                    #[cfg(feature = "diagnostics")]
+                    add(MADE_US, began.elapsed().as_micros() as u64);
+                    return Some(alias_addr);
+                }
+                AliasAttempt::Miss(Some(DedupMiss::Reverse)) => {
+                    record_dedup_miss(&DEDUP_MISS_REVERSE);
+                }
+                AliasAttempt::Miss(Some(DedupMiss::Partial)) => {
+                    record_dedup_miss(&DEDUP_MISS_PARTIAL);
+                }
+                AliasAttempt::Pending { .. } | AliasAttempt::Miss(None) => {}
             }
-            DEDUP_HITS.fetch_add(1, Relaxed);
-            DEDUP_BYTES.fetch_add(len as u64, Relaxed);
-            LAST_MADE_OBJECT.with(|c| c.set((alias_addr, object)));
-            maybe_log_mem_singletruth();
-            #[cfg(feature = "diagnostics")]
-            add(MADE_US, began.elapsed().as_micros() as u64);
-            return Some(alias_addr);
         }
+        let s = g.get_or_insert_with(State::default);
         let Some(res) = s.reserve_room(plen) else {
             add(REFUSED, 1);
             drop(g);
@@ -1677,6 +1858,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                         owner_alive: true,
                         alias_refs: 0,
                         pager_block_gen,
+                        uploader: (pager_block_gen != 0).then_some(this_tid),
                         span,
                         #[cfg(feature = "diagnostics")]
                         bound: false,
@@ -1684,6 +1866,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 );
                 s.index_system(address, system, len);
                 s.by_object.insert(object, address);
+                if pager_block_gen != 0 {
+                    s.register_master(address, id, pager_block_gen, system, len);
+                }
                 PIECES_GEN.fetch_add(1, Ordering::Release);
                 Ok((address, id))
             }
@@ -1834,6 +2019,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     owner_alive: true,
                     alias_refs: 0,
                     pager_block_gen,
+                    uploader: (pager_block_gen != 0).then_some(this_tid),
                     span,
                     #[cfg(feature = "diagnostics")]
                     bound: false,
@@ -1841,6 +2027,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             );
             s.index_system(address, system, len);
             s.by_object.insert(object, address);
+            if pager_block_gen != 0 {
+                s.register_master(address, id, pager_block_gen, system, len);
+            }
             PIECES_GEN.fetch_add(1, Ordering::Release);
             (address, id)
         }
@@ -1908,6 +2097,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     owner_alive: true,
                     alias_refs: 0,
                     pager_block_gen,
+                    uploader: (pager_block_gen != 0).then_some(this_tid),
                     span: Some(span),
                     #[cfg(feature = "diagnostics")]
                     bound: false,
@@ -1915,6 +2105,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             );
             s.index_system(address, system, len);
             s.by_object.insert(object, address);
+            if pager_block_gen != 0 {
+                s.register_master(address, id, pager_block_gen, system, len);
+            }
             PIECES_GEN.fetch_add(1, Ordering::Release);
             (address, id)
         }
@@ -1927,16 +2120,15 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         crate::host::reap_now(0, settled_drop);
     }
     let uploaded = go_up(address, id, system, len, None, false);
-    let Some(address) = initial_address(&STATE, address, id, uploaded) else {
+    let initial = initial_address(&STATE, address, id, uploaded);
+    if pager_block_gen != 0 {
+        notify_master_ready();
+    }
+    let Some(address) = initial else {
         #[cfg(feature = "diagnostics")]
         add(MADE_US, began.elapsed().as_micros() as u64);
         return None;
     };
-    if pager_block_gen != 0
-        && let Some(s) = state_write().as_mut()
-    {
-        s.register_master(address, id, pager_block_gen, system, len);
-    }
     LAST_MADE_OBJECT.with(|c| c.set((address, object)));
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
@@ -1952,7 +2144,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         let p_start = system.next_multiple_of(4096);
         let p_end = (system + len) & !4095;
         if p_end > p_start {
-            let can_decommit = {
+            let flipped = {
                 let mut g = state_write();
                 if let Some(s) = g.as_mut() {
                     let sole_owner = s
@@ -1965,34 +2157,45 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                         };
                     if sole_owner {
                         if let Some(p) = s.pieces.get_mut(&address) {
+                            let was_decommitted = p.decommitted;
                             p.decommitted = true;
+                            if !was_decommitted {
+                                PIECES_GEN.fetch_add(1, Ordering::Release);
+                            }
+                            Some(!was_decommitted)
+                        } else {
+                            None
                         }
-                        PIECES_GEN.fetch_add(1, Ordering::Release);
-                        true
                     } else {
-                        false
+                        None
                     }
                 } else {
-                    false
+                    None
                 }
             };
-            if can_decommit {
-                crate::pager::enqueue_soft_decommit(p_start, p_end - p_start);
+            if let Some(flipped_from_false) = flipped {
+                let queued = crate::pager::enqueue_soft_decommit(p_start, p_end - p_start);
+                if queued == 0 && flipped_from_false {
+                    unmark_gpu_only_pieces(&[(address, id)]);
+                }
             }
         }
     }
     // `FN2-MEM.2` Part B (default ON; `LARP_PAGER_DECOMMIT_GPU_ONLY=0` disables):
-    // attempt safe full-64 KiB pure-GPU block reclaim after upload finishes.
+    // attempt safe full-64 KiB pure-GPU block reclaim (`bind=1` pure VB without
+    // bit-8, `bind=2` IB, `bind=3` VB|IB) after upload finishes.
     if uploaded
         && kind == Kind::Placed
         && len >= crate::pager::PAGE
-        && (bind & (2 | 4 | 8 | 0x80)) == 0
+        && is_gpu_only_decommit_bind(bind)
         && crate::pager::decommit_gpu_only_enabled()
     {
-        let p_start = system.next_multiple_of(crate::pager::PAGE);
-        let p_end = system.saturating_add(len) & !(crate::pager::PAGE - 1);
-        if p_end > p_start {
-            crate::pager::try_decommit_gpu_only_pages(p_start, p_end - p_start);
+        let p_start = system & !(crate::pager::PAGE - 1);
+        if let Some(raw_end) = system.checked_add(len) {
+            let p_end = raw_end.next_multiple_of(crate::pager::PAGE);
+            if p_end > p_start {
+                crate::pager::try_decommit_gpu_only_pages(p_start, p_end - p_start);
+            }
         }
     }
     add(MADE_BYTES, len as u64);
@@ -2001,36 +2204,67 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     Some(address)
 }
 
+/// Waits outside `STATE` for a pre-registered pending-upload master to finish
+/// `go_up()` (setting `ready = true`) or be removed on upload failure.
+fn wait_for_pending_master(master_address: u64, master_id: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        let seq = *MASTER_READY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let done = {
+            let g = state_read();
+            match g.as_ref().and_then(|s| s.current(master_address, master_id)) {
+                None => true,
+                Some(p) => p.written || p.ready.load(Ordering::Acquire),
+            }
+        };
+        if done {
+            return;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let guard = MASTER_READY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == seq {
+            let _ = MASTER_READY_CV.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 /// Checks whether `[page_addr, page_addr + page_len)` is 100% covered by live,
-/// already-uploaded, non-`written`, non-CPU-read (`(bind & (2 | 4 | 8 | 0x80)) == 0`)
+/// already-uploaded, non-`written`, pure-GPU (`is_gpu_only_decommit_bind`)
 /// `Kind::Placed` pieces, atomically marking them `decommitted = true` so CPU
 /// readers treat the page as GPU-only before `pager` enqueues `MEM_DECOMMIT`.
-pub(crate) fn try_mark_gpu_only_page_decommitted(page_addr: usize, page_len: usize) -> bool {
-    let Some(page_end) = page_addr.checked_add(page_len) else {
-        return false;
-    };
+/// Returns `Some(newly_marked)` (pairs `(address, id)` transitioned `false -> true`)
+/// so the caller reverts them via [`unmark_gpu_only_pieces`] if enqueueing returns `0`.
+pub(crate) fn try_mark_gpu_only_page_decommitted(page_addr: usize, page_len: usize) -> Option<Vec<(u64, u64)>> {
+    mark_gpu_only_page_in(&STATE, page_addr, page_len)
+}
+
+fn mark_gpu_only_page_in(
+    table: &RwLock<Option<State>>,
+    page_addr: usize,
+    page_len: usize,
+) -> Option<Vec<(u64, u64)>> {
+    let page_end = page_addr.checked_add(page_len)?;
     if page_len == 0 {
-        return false;
+        return None;
     }
-    let mut g = state_write();
-    let Some(s) = g.as_mut() else {
-        return false;
-    };
+    let mut g = table.write().unwrap_or_else(|e| e.into_inner());
+    let s = g.as_mut()?;
     let meeting = s.meeting(page_addr, page_end);
     if meeting.is_empty() {
-        return false;
+        return None;
     }
     let mut spans: Vec<(usize, usize)> = Vec::with_capacity(meeting.len());
     for &addr in &meeting {
-        let Some(p) = s.pieces.get(&addr) else {
-            return false;
-        };
+        let p = s.pieces.get(&addr)?;
         if p.kind != Kind::Placed
-            || (p.bind & (2 | 4 | 8 | 0x80)) != 0
+            || !is_gpu_only_decommit_bind(p.bind)
             || p.written
             || !p.ready.load(Ordering::Acquire)
         {
-            return false;
+            return None;
         }
         let end = p.system.saturating_add(p.used);
         spans.push((p.system.max(page_addr), end.min(page_end)));
@@ -2039,7 +2273,7 @@ pub(crate) fn try_mark_gpu_only_page_decommitted(page_addr: usize, page_len: usi
     let mut covered = page_addr;
     for (a, b) in spans {
         if a > covered {
-            return false;
+            return None;
         }
         covered = covered.max(b);
         if covered >= page_end {
@@ -2047,21 +2281,70 @@ pub(crate) fn try_mark_gpu_only_page_decommitted(page_addr: usize, page_len: usi
         }
     }
     if covered < page_end {
-        return false;
+        return None;
     }
-    let mut changed = false;
+    let mut newly_marked = Vec::new();
     for addr in meeting {
         if let Some(p) = s.pieces.get_mut(&addr)
             && !p.decommitted
         {
             p.decommitted = true;
+            newly_marked.push((addr, p.id));
+        }
+    }
+    if !newly_marked.is_empty() {
+        PIECES_GEN.fetch_add(1, Ordering::Release);
+    }
+    Some(newly_marked)
+}
+
+/// Reverts `decommitted = false` for `(address, id)` pieces whose decommit
+/// enqueue failed/returned `0` (race-safe: matches exact piece generation `id`).
+pub(crate) fn unmark_gpu_only_pieces(targets: &[(u64, u64)]) {
+    unmark_gpu_only_pieces_in(&STATE, targets);
+}
+
+fn unmark_gpu_only_pieces_in(table: &RwLock<Option<State>>, targets: &[(u64, u64)]) {
+    if targets.is_empty() {
+        return;
+    }
+    let mut g = table.write().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = g.as_mut() else {
+        return;
+    };
+    let mut changed = false;
+    for &(addr, id) in targets {
+        if let Some(p) = s.pieces.get_mut(&addr)
+            && p.id == id
+            && p.decommitted
+        {
+            p.decommitted = false;
             changed = true;
         }
     }
     if changed {
         PIECES_GEN.fetch_add(1, Ordering::Release);
     }
-    true
+}
+
+/// Race-free mark-then-enqueue helper: verifies pure-GPU coverage and flips
+/// `decommitted = true` before invoking `enqueue`, reverting every newly flipped
+/// piece if `enqueue` returns `0`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn apply_gpu_only_decommit_with(
+    table: &RwLock<Option<State>>,
+    page_addr: usize,
+    page_len: usize,
+    enqueue: impl FnOnce(usize, usize) -> u64,
+) -> u64 {
+    let Some(newly_marked) = mark_gpu_only_page_in(table, page_addr, page_len) else {
+        return 0;
+    };
+    let queued = enqueue(page_addr, page_len);
+    if queued == 0 && !newly_marked.is_empty() {
+        unmark_gpu_only_pieces_in(table, &newly_marked);
+    }
+    queued
 }
 
 /// Diagnostic lookup for `pager.rs` VEH read-fault canary: finds any live piece
@@ -3508,6 +3791,7 @@ mod tests {
                 owner_alive: true,
                 alias_refs: 0,
                 pager_block_gen: 0,
+                uploader: None,
                 span: None,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -3594,6 +3878,7 @@ mod tests {
                 owner_alive: true,
                 alias_refs: 0,
                 pager_block_gen,
+                uploader: None,
                 span: None,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -3634,7 +3919,9 @@ mod tests {
         assert!(!is_interval_dedup_eligible(Kind::Placed, 0x4, 256)); // CBV
         assert!(!is_interval_dedup_eligible(Kind::Placed, 0x80, 256)); // UAV
         assert!(!is_interval_dedup_eligible(Kind::VertexCopy, 0x1, 256)); // mutable filled()
-        assert!(!is_interval_dedup_eligible(Kind::Other, 0x1, 256));
+        assert!(is_interval_dedup_eligible(Kind::Other, 0x1, 256)); // immutable Other
+        assert!(!is_interval_dedup_eligible(Kind::Other, 0x4, 256)); // CBV
+        assert!(!is_interval_dedup_eligible(Kind::Other, 0x80, 256)); // UAV
         assert!(!is_interval_dedup_eligible(Kind::Placed, 0x1, 0));
 
         // Alias view must never be returned by `alias_source` (`State::alias`).
@@ -3672,5 +3959,85 @@ mod tests {
         assert!(s.by_alias_object.is_empty());
         assert!(s.aliases_by_master.is_empty());
         assert!(s.masters_by_gen.is_empty());
+    }
+
+    #[test]
+    fn interval_dedup_other_subrange_pending_master_and_miss_classification() {
+        let mut s = State::default();
+        let base = 0x40_0000usize;
+        insert_placed_master(&mut s, 0x4000, 30, 0xD001, base, 0x4000, 0x1 | 0x8, Kind::Other, 12);
+        // Subrange match against immutable `Kind::Other` master succeeds.
+        assert_eq!(s.try_alias_attempt(0xD002, 12, base + 0x200, 0x1000), AliasAttempt::Hit(0x4200));
+        // Reverse-order superrange (new buffer contains master) classifies as `Reverse`.
+        assert_eq!(
+            s.try_alias_attempt(0xD003, 12, base - 0x200, 0x5000),
+            AliasAttempt::Miss(Some(DedupMiss::Reverse))
+        );
+        // Partial overlap classifies as `Partial`.
+        assert_eq!(
+            s.try_alias_attempt(0xD004, 12, base + 0x3000, 0x2000),
+            AliasAttempt::Miss(Some(DedupMiss::Partial))
+        );
+        // Pre-registered pending-upload master (`ready == false`) matches as `Pending`
+        // for both exact and subrange lookups, then aliases once `ready` flips `true`.
+        let pbase = 0x50_0000usize;
+        insert_placed_master(&mut s, 0x8000, 31, 0xD010, pbase, 0x2000, 0x2, Kind::Placed, 13);
+        s.pieces.get(&0x8000).unwrap().ready.store(false, Ordering::Release);
+        assert!(matches!(
+            s.try_alias_attempt(0xD011, 13, pbase + 0x100, 0x400),
+            AliasAttempt::Pending { master_address: 0x8000, master_id: 31, .. }
+        ));
+        assert_eq!(s.pieces.get(&0x8000).unwrap().alias_refs, 0);
+        // `alias_source` remains strictly owner-only (never returns alias views).
+        assert!(s.alias(0xD002).is_none());
+        assert_eq!(s.alias(0xD001).map(|(a, _)| a), Some(0x4000));
+        // Once upload finishes, the pending master aliases directly.
+        s.pieces.get(&0x8000).unwrap().ready.store(true, Ordering::Release);
+        assert_eq!(s.try_alias_attempt(0xD011, 13, pbase + 0x100, 0x400), AliasAttempt::Hit(0x8100));
+        assert_eq!(s.pieces.get(&0x8000).unwrap().alias_refs, 1);
+    }
+
+    #[test]
+    fn gpu_only_decommit_bind_policy_and_rollback_on_zero_enqueue() {
+        assert!(is_gpu_only_decommit_bind(1)); // pure VB without bit-8
+        assert!(is_gpu_only_decommit_bind(2)); // pure IB
+        assert!(is_gpu_only_decommit_bind(3)); // VB | IB without bit-8
+        assert!(!is_gpu_only_decommit_bind(0)); // unknown plain buffer
+        assert!(!is_gpu_only_decommit_bind(4)); // CBV
+        assert!(!is_gpu_only_decommit_bind(8)); // SRV
+        assert!(!is_gpu_only_decommit_bind(9)); // VB | SRV (CPU-read!)
+        assert!(!is_gpu_only_decommit_bind(10)); // IB | SRV
+        assert!(!is_gpu_only_decommit_bind(0x80)); // UAV
+
+        let page = 0x80_0000usize;
+        let len = crate::pager::PAGE;
+
+        // `bind=9` (VB|SRV) must stay excluded by default.
+        let mut s9 = State::default();
+        insert_placed_master(&mut s9, 0x10000, 40, 0xE001, page, len, 9, Kind::Placed, 20);
+        let t9 = RwLock::new(Some(s9));
+        let mut called = false;
+        assert_eq!(
+            apply_gpu_only_decommit_with(&t9, page, len, |_, _| {
+                called = true;
+                len as u64
+            }),
+            0
+        );
+        assert!(!called);
+        assert!(!t9.read().unwrap().as_ref().unwrap().pieces.get(&0x10000).unwrap().decommitted);
+
+        // `bind=2` (IB) is eligible; if `enqueue_soft_decommit` returns 0, `decommitted` MUST stay false!
+        let mut s2 = State::default();
+        insert_placed_master(&mut s2, 0x20000, 41, 0xE002, page, len, 2, Kind::Placed, 21);
+        let t2 = RwLock::new(Some(s2));
+        assert_eq!(apply_gpu_only_decommit_with(&t2, page, len, |_, _| 0), 0);
+        assert!(
+            !t2.read().unwrap().as_ref().unwrap().pieces.get(&0x20000).unwrap().decommitted,
+            "p.decommitted must not stay true when enqueue returns 0"
+        );
+        // When `enqueue` returns > 0, `decommitted` flips true.
+        assert_eq!(apply_gpu_only_decommit_with(&t2, page, len, |_, n| n as u64), len as u64);
+        assert!(t2.read().unwrap().as_ref().unwrap().pieces.get(&0x20000).unwrap().decommitted);
     }
 }

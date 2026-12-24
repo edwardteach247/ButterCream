@@ -867,26 +867,35 @@ pub(crate) fn decommit_uploaded_enabled() -> bool {
     })
 }
 
+fn gpu_only_decommit_enabled_for(raw: Option<&str>, uploaded_on: bool, canary_tripped: bool) -> bool {
+    if !uploaded_on || canary_tripped {
+        return false;
+    }
+    !raw.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
 /// Dead-RAM physical decommit for pure-GPU 64 KiB `Kind::Gpu` pager blocks
 /// (`FN2-MEM.2`, `LARP_PAGER_DECOMMIT_GPU_ONLY=0` disables; default ON).
 /// Strictly skips `Kind::Cpu` blocks, small pages (`< 64 KiB`), in-flight
 /// `dstorage` reads, CPU-locked / rectangle-expansion pages, and `bind=9` /
 /// writable / `VertexCopy` pieces; guarded by the `on_soft_fault` VEH canary.
 pub(crate) fn decommit_gpu_only_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !decommit_uploaded_enabled() || GEOMETRY_DECOMMIT_TRIPPED.load(Relaxed) {
-        return false;
-    }
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_PAGER_DECOMMIT_GPU_ONLY").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
+    static ENV_ON: OnceLock<bool> = OnceLock::new();
+    let env_on = *ENV_ON.get_or_init(|| {
+        let on = gpu_only_decommit_enabled_for(
+            std::env::var("LARP_PAGER_DECOMMIT_GPU_ONLY").ok().as_deref(),
+            true,
+            false,
+        );
         tracing::info!(
             on,
             "streamed: pure-GPU 64 KiB block physical RAM decommit (LARP_PAGER_DECOMMIT_GPU_ONLY)"
         );
         on
-    })
+    });
+    env_on && decommit_uploaded_enabled() && !GEOMETRY_DECOMMIT_TRIPPED.load(Relaxed)
 }
 
 /// Lock-free per-64 KiB-page allocation generation and CPU-read lock bits for
@@ -1089,14 +1098,19 @@ pub(crate) fn try_decommit_gpu_only_pages(at: usize, len: usize) -> u64 {
     let mut queued_pages = 0u64;
     let mut run_start = 0usize;
     let mut run_end = 0usize;
-    let mut flush_run = |rs: usize, re: usize| {
+    let mut run_marked: Vec<(u64, u64)> = Vec::new();
+    let mut flush_run = |rs: usize, re: usize, marked: &mut Vec<(u64, u64)>| {
         if re > rs {
-            let bytes = enqueue_soft_decommit(rs, re - rs);
+            let bytes = enqueue_soft_decommit_inner(rs, re - rs, true);
             if bytes > 0 {
                 queued += bytes;
                 queued_pages += bytes / PAGE as u64;
+            } else if !marked.is_empty() {
+                // Never leave `p.decommitted = true` when enqueueing returned 0.
+                crate::pieces::unmark_gpu_only_pieces(marked);
             }
         }
+        marked.clear();
     };
     for (p_addr, expected_gen) in candidates {
         // Re-verify block generation and CPU-lock state before marking pieces.
@@ -1107,18 +1121,19 @@ pub(crate) fn try_decommit_gpu_only_pages(at: usize, len: usize) -> u64 {
         if is_page_cpu_locked(p64) || State::written_range(p_addr, PAGE) {
             continue;
         }
-        if !crate::pieces::try_mark_gpu_only_page_decommitted(p_addr, PAGE) {
+        let Some(newly_marked) = crate::pieces::try_mark_gpu_only_page_decommitted(p_addr, PAGE) else {
             continue;
-        }
+        };
         if run_end == p_addr {
             run_end = p_addr + PAGE;
         } else {
-            flush_run(run_start, run_end);
+            flush_run(run_start, run_end, &mut run_marked);
             run_start = p_addr;
             run_end = p_addr + PAGE;
         }
+        run_marked.extend(newly_marked);
     }
-    flush_run(run_start, run_end);
+    flush_run(run_start, run_end, &mut run_marked);
     if queued > 0 {
         PAGER_DECOMMIT_GPU_PAGES.fetch_add(queued_pages, Relaxed);
         PAGER_DECOMMIT_GPU_BYTES.fetch_add(queued, Relaxed);
@@ -1469,10 +1484,23 @@ fn soft_decommit_cooldown_ms(
     }
 }
 
+/// Effective soft-decommit cooldown: verified pure-GPU geometry pages bypass
+/// the calm-host `128 MiB` deferral cap (`0 ms`, coalesced asynchronously on
+/// `larp-vm-reaper` at `THREAD_PRIORITY_BELOW_NORMAL`), while uploaded textures
+/// retain `base_cooldown_ms`.
+#[inline]
+const fn effective_soft_cooldown_ms(base_cooldown_ms: u64, bypass_calm_cap: bool) -> u64 {
+    if bypass_calm_cap { 0 } else { base_cooldown_ms }
+}
+
 /// Enqueues strictly interior 4 KiB pages of `[at, at + len)` for off-thread
 /// `VirtualFree(MEM_DECOMMIT)` on `larp-vm-reaper`, stamping each 64 KiB page's
 /// `SOFT_QUEUED_BIT` and ownership generation so freeing/reallocation never races.
 pub(crate) fn enqueue_soft_decommit(at: usize, len: usize) -> u64 {
+    enqueue_soft_decommit_inner(at, len, false)
+}
+
+fn enqueue_soft_decommit_inner(at: usize, len: usize, bypass_calm_cap: bool) -> u64 {
     if len < 4096 || !decommit_uploaded_enabled() {
         return 0;
     }
@@ -1516,7 +1544,7 @@ pub(crate) fn enqueue_soft_decommit(at: usize, len: usize) -> u64 {
         cur = page_end;
     }
     if !jobs.is_empty() {
-        let cooldown_ms = cached_soft_cooldown_ms();
+        let cooldown_ms = effective_soft_cooldown_ms(cached_soft_cooldown_ms(), bypass_calm_cap);
         let r = vm_reaper();
         let mut q = r.queues.lock().unwrap_or_else(|e| e.into_inner());
         let should_wake = if cooldown_ms == 0 {
@@ -4803,9 +4831,13 @@ pub(crate) fn line(frames: f64) {
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
     let (soft_bytes, soft_w, soft_r) = soft_decommit_stats();
     let (dedup_hits, dedup_bytes) = crate::pieces::dedup_stage0_stats();
+    let (m_no_gen, m_kind, m_bind, m_partial, m_reverse, m_not_uploaded) =
+        crate::pieces::dedup_miss_stage0_stats();
     let (decommit_pages, decommit_mib) = decommit_stage0_stats();
     tracing::debug!(
         "mem_singletruth: pieces_dedup_hits={dedup_hits} pieces_dedup_bytes={dedup_bytes} \
+         dedup_miss_no_gen={m_no_gen} dedup_miss_kind={m_kind} dedup_miss_bind={m_bind} \
+         dedup_miss_partial={m_partial} dedup_miss_reverse={m_reverse} dedup_miss_not_uploaded={m_not_uploaded} \
          pager_decommit_pages={decommit_pages} pager_decommit_mib={decommit_mib} \
          gpu_only_pages={} gpu_only_mib={}",
         PAGER_DECOMMIT_GPU_PAGES.load(Relaxed),
@@ -5880,6 +5912,23 @@ mod partial_unmap_tests {
         assert!(!decommit_safe(PageDecommitInfo { has_live_cpu_piece: true, ..ok }));
         assert!(!decommit_safe(PageDecommitInfo { already_decommitted: true, ..ok }));
         assert!(!decommit_safe(PageDecommitInfo { canary_tripped: true, ..ok }));
+    }
+
+    #[test]
+    fn gpu_only_decommit_kill_switch_and_calm_cap_bypass() {
+        assert!(gpu_only_decommit_enabled_for(None, true, false));
+        assert!(gpu_only_decommit_enabled_for(Some("1"), true, false));
+        assert!(gpu_only_decommit_enabled_for(Some("true"), true, false));
+        assert!(!gpu_only_decommit_enabled_for(Some("0"), true, false));
+        assert!(!gpu_only_decommit_enabled_for(Some("off"), true, false));
+        assert!(!gpu_only_decommit_enabled_for(Some("FALSE"), true, false));
+        assert!(!gpu_only_decommit_enabled_for(Some(" no "), true, false));
+        assert!(!gpu_only_decommit_enabled_for(Some("1"), false, false));
+        assert!(!gpu_only_decommit_enabled_for(Some("1"), true, true));
+
+        assert_eq!(effective_soft_cooldown_ms(SOFT_CALM_COOLDOWN_MS, false), SOFT_CALM_COOLDOWN_MS);
+        assert_eq!(effective_soft_cooldown_ms(SOFT_CALM_COOLDOWN_MS, true), 0);
+        assert_eq!(effective_soft_cooldown_ms(0, true), 0);
     }
 
     #[test]

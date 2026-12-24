@@ -493,16 +493,6 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
         crate::finals::make(Class::Streamed, start, end, title, "a placement");
     }
     give_up(&given);
-    if crate::pager::decommit_gpu_only_enabled() {
-        for &(title, size) in chunks.iter() {
-            if size >= crate::pager::PAGE {
-                let queued = crate::pager::try_decommit_gpu_only_pages(title, size);
-                if queued > 0 {
-                    GIVEN_UP_BYTES.fetch_add(queued, Relaxed);
-                }
-            }
-        }
-    }
 }
 
 /// The content of `pages` (title memory, committed; sorted, apart) goes back
