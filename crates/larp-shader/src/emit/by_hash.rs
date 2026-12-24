@@ -2782,6 +2782,24 @@ mod w12d3_by_hash_tests {
     }
 }
 
+/// Shaders where trimming unused `@lds` suffix has no measured benefit or costs
+/// bytes on Blackwell (`57-larp-more-better` `v0.8.1`, `GPL-3.0-or-later`).
+pub(super) fn keep_lds_size() -> bool {
+    matches!(
+        current_hash(),
+        0x21f7_ad78_6362_0328
+            | 0x6b63_8f32_efd6_f858
+            | 0x7c9a_6a83_826c_dfac
+            | 0xda96_a811_7d87_567a
+            | 0x2561_af95_77c4_7289
+            | 0x22f4_9712_93b8_fdcc
+            | 0x3d82_8e61_f0b6_bddd
+            | 0x3e55_d5ea_47db_cfb1
+            | 0x6608_1415_3af4_3185
+            | 0xa929_1095_52ce_1e84
+    )
+}
+
 #[cfg(test)]
 mod wide_tiles_audit {
     use super::*;

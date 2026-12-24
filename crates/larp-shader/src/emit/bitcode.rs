@@ -119,6 +119,13 @@ enum TypeDef {
     Func(Ty, Vec<Ty>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LdsState {
+    Absent,
+    Valid { global: V, dwords: u32 },
+    Unsupported,
+}
+
 /// A value: a global variable, a function, a module constant, or an
 /// instruction result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -143,7 +150,7 @@ struct Global {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Const {
+pub(super) enum Const {
     Int(i64),
     Half(u16),
     Float(u32),
@@ -601,7 +608,7 @@ impl Module {
         self.types[t.0 as usize] == TypeDef::Void
     }
 
-    fn constant(&mut self, ty: Ty, c: Const) -> V {
+    pub(super) fn constant(&mut self, ty: Ty, c: Const) -> V {
         let key = (ty, c);
         if let Some(&i) = self.const_ids.get(&key) {
             return V::Const(i);
@@ -652,6 +659,83 @@ impl Module {
             })
             .collect();
         self.constant(ty, Const::Aggregate(ids))
+    }
+
+    /// Function name lookup (empty string for erased/out-of-range IDs).
+    pub(super) fn func_name(&self, f: u32) -> &str {
+        self.funcs.get(f as usize).map_or("", |fd| fd.name.as_str())
+    }
+
+    /// Removes body instructions matching `pred` from `block`.
+    pub(crate) fn remove_body_insts(&mut self, block: usize, pred: impl Fn(u32) -> bool) {
+        self.blocks[block].body.retain(|&id| !pred(id));
+    }
+
+    /// Replaces every use of `old` across all instructions, phis, and terminators.
+    pub(crate) fn replace_uses(&mut self, old: V, new: V) {
+        if old == new {
+            return;
+        }
+        for inst in &mut self.insts {
+            map_operands(&mut inst.op, |v| {
+                if *v == old {
+                    *v = new;
+                }
+            });
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(cond, _, _)) = &mut blk.term
+                && *cond == old
+            {
+                *cond = new;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn group_shared_bytes(&self) -> u32 {
+        self.globals
+            .iter()
+            .filter(|g| g.space == 3)
+            .map(|g| {
+                let TypeDef::Array(n, elem) = self.types[g.ty.0 as usize] else {
+                    unreachable!("group shared memory is emitted as a dword array");
+                };
+                assert_eq!(self.types[elem.0 as usize], TypeDef::Int(32));
+                n * 4
+            })
+            .sum()
+    }
+
+    /// Validates that the module contains at most one uninitialized `[N x i32]`
+    /// addrspace(3) `@lds` global (`57-larp-more-better` `v0.8.1`, `GPL-3.0-or-later`).
+    pub(crate) fn resolve_lds_state(&self) -> LdsState {
+        let mut found: Option<(u32, u32)> = None;
+        for (idx, g) in self.globals.iter().enumerate() {
+            if g.space != 3 {
+                continue;
+            }
+            if found.is_some() || g.init.is_some() || g.name != "lds" {
+                return LdsState::Unsupported;
+            }
+            let TypeDef::Array(len, elem_ty) = self.types[g.ty.0 as usize] else {
+                return LdsState::Unsupported;
+            };
+            if len == 0 || self.types[elem_ty.0 as usize] != TypeDef::Int(32) {
+                return LdsState::Unsupported;
+            }
+            if self.types[g.ptr.0 as usize] != TypeDef::Ptr(g.ty, 3) {
+                return LdsState::Unsupported;
+            }
+            found = Some((idx as u32, len));
+        }
+        match found {
+            None => LdsState::Absent,
+            Some((idx, dwords)) => LdsState::Valid {
+                global: V::Global(idx),
+                dwords,
+            },
+        }
     }
 
     /// The value of an integer constant; `None` for anything else.
