@@ -4644,7 +4644,41 @@ pub(crate) fn end() {
     if let Some(pack) = store().and_then(|s| s.pack.as_ref()) {
         pack.flush_index();
     }
+    log_translator_stage0_totals();
     say("the end");
+}
+
+fn log_translator_stage0_totals() {
+    let (flm3_guards, flm3_fmads) = larp_shader::emit::flm3_stage0_stats();
+    let (hot4k, sm120_picks, certain_loads, use_recompute) =
+        larp_shader::emit::b2_blackwell_stage0_stats();
+    let (wavec_barriers, wavec_lds, cbuffer_rows_fused, loop_guard_breaks) =
+        larp_shader::emit::wavec_ir_stage0_stats();
+    if flm3_guards > 0
+        || flm3_fmads > 0
+        || hot4k > 0
+        || sm120_picks > 0
+        || certain_loads > 0
+        || use_recompute > 0
+        || wavec_barriers > 0
+        || wavec_lds > 0
+        || cbuffer_rows_fused > 0
+        || loop_guard_breaks > 0
+    {
+        tracing::info!(
+            flm3_guards,
+            flm3_fmads,
+            hot4k,
+            sm120_picks,
+            certain_loads,
+            use_recompute,
+            wavec_barriers,
+            wavec_lds,
+            cbuffer_rows_fused,
+            loop_guard_breaks,
+            "shader translator: Audit Wave B session totals (FLM3/Blackwell-4K/WaveC-IR)"
+        );
+    }
 }
 
 pub(super) fn finish_offline_writes() -> Result<(), &'static str> {
@@ -4707,6 +4741,7 @@ pub(super) fn finish_offline_writes() -> Result<(), &'static str> {
                 "shader translator: Wave D session totals (V7-D1/V7-D2/W15D-4)"
             );
         }
+        log_translator_stage0_totals();
     }
     if COUNTS.queue.load(Relaxed) != 0
         || WRITER_SKIPPED.load(Relaxed) != 0

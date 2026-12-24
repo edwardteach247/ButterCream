@@ -7916,6 +7916,7 @@ fn note_rt_clear_l2_flush(emitted: bool) {
     }
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn rt_clear_l2_flush_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (

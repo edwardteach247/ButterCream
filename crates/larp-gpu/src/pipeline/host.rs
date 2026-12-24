@@ -2782,7 +2782,8 @@ impl HostPipeline {
             let cs_lean = lean.of(0);
             let cs_tr = translation(cs_stage.0, cs_stage.2, fallback, cs_lean, cs_stage.3)?;
             let cs_fallback = fallback && !cs_stage.2 && !cs_lean && !cs_stage.3 && cs_stage.0.translated().is_some_and(|t| t.replaced);
-            let cs_heap_structures = !cs_fallback && crate::shader_replace::heap_structures(&cs_stage.0.hash);
+            let cs_heap_structures = !cs_fallback
+                && uses_heap_structures(&cs_stage.0.hash, cs_tr.replaced, &cs_tr.host.root_srvs);
             let omm_flag_raw = crate::rt::omm::pipeline_flag();
             let wants_omm = omm_flag_raw != 0 && (cs_tr.plan().structures || cs_heap_structures);
             let make_compute = |flags: D3D12_PIPELINE_STATE_FLAGS, tag: &str| {
