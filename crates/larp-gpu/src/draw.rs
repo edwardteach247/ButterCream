@@ -10456,7 +10456,6 @@ impl Sent {
             // SAFETY: caller guarantees an open list with `param` in the bound root signature.
             unsafe {
                 if compute {
-                    list.list.SetComputeRootShaderResourceView(param, value);
                     crate::host::frame_compiler::pod_record_bind_table(
                         list.id(),
                         pod_queue_id(list),
@@ -10464,8 +10463,10 @@ impl Sent {
                         param as u16,
                         value,
                     );
+                    if !pod_skip_worker_com(list.id()) {
+                        list.list.SetComputeRootShaderResourceView(param, value);
+                    }
                 } else {
-                    list.list.SetGraphicsRootShaderResourceView(param, value);
                     crate::host::frame_compiler::pod_record_bind_table(
                         list.id(),
                         pod_queue_id(list),
@@ -10473,6 +10474,9 @@ impl Sent {
                         param as u16,
                         value,
                     );
+                    if !pod_skip_worker_com(list.id()) {
+                        list.list.SetGraphicsRootShaderResourceView(param, value);
+                    }
                 }
             }
         }
@@ -10489,7 +10493,6 @@ impl Sent {
             unsafe {
                 let h = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
                 if compute {
-                    list.list.SetComputeRootDescriptorTable(param, h);
                     crate::host::frame_compiler::pod_record_bind_table(
                         list.id(),
                         pod_queue_id(list),
@@ -10497,8 +10500,10 @@ impl Sent {
                         param as u16,
                         value,
                     );
+                    if !pod_skip_worker_com(list.id()) {
+                        list.list.SetComputeRootDescriptorTable(param, h);
+                    }
                 } else {
-                    list.list.SetGraphicsRootDescriptorTable(param, h);
                     crate::host::frame_compiler::pod_record_bind_table(
                         list.id(),
                         pod_queue_id(list),
@@ -10506,6 +10511,9 @@ impl Sent {
                         param as u16,
                         value,
                     );
+                    if !pod_skip_worker_com(list.id()) {
+                        list.list.SetGraphicsRootDescriptorTable(param, h);
+                    }
                 }
             }
         }
@@ -10534,20 +10542,6 @@ impl Sent {
             return;
         }
         let l = &list.list;
-        // SAFETY: the caller's.
-        unsafe {
-            match (kind, compute) {
-                (Arg::Srv, false) => l.SetGraphicsRootShaderResourceView(param, value),
-                (Arg::Srv, true) => l.SetComputeRootShaderResourceView(param, value),
-                (Arg::Cbv, false) => l.SetGraphicsRootConstantBufferView(param, value),
-                (Arg::Cbv, true) => l.SetComputeRootConstantBufferView(param, value),
-                (Arg::Uav, false) => l.SetGraphicsRootUnorderedAccessView(param, value),
-                (Arg::Uav, true) => l.SetComputeRootUnorderedAccessView(param, value),
-                (Arg::Table, false) => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
-                (Arg::Table, true) => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
-                (Arg::Constants, _) => unreachable!("constants are set whole (Sent::constants)"),
-            }
-        }
         if crate::host::frame_compiler::enabled() {
             let hk = match (kind, compute) {
                 (Arg::Table, false) => crate::host::frame_compiler::BIND_GFX_TABLE,
@@ -10567,6 +10561,22 @@ impl Sent {
                 param as u16,
                 value,
             );
+        }
+        // SAFETY: the caller's.
+        if !pod_skip_worker_com(list.id()) {
+            unsafe {
+                match (kind, compute) {
+                    (Arg::Srv, false) => l.SetGraphicsRootShaderResourceView(param, value),
+                    (Arg::Srv, true) => l.SetComputeRootShaderResourceView(param, value),
+                    (Arg::Cbv, false) => l.SetGraphicsRootConstantBufferView(param, value),
+                    (Arg::Cbv, true) => l.SetComputeRootConstantBufferView(param, value),
+                    (Arg::Uav, false) => l.SetGraphicsRootUnorderedAccessView(param, value),
+                    (Arg::Uav, true) => l.SetComputeRootUnorderedAccessView(param, value),
+                    (Arg::Table, false) => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
+                    (Arg::Table, true) => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
+                    (Arg::Constants, _) => unreachable!("constants are set whole (Sent::constants)"),
+                }
+            }
         }
     }
 
@@ -10686,15 +10696,6 @@ impl Sent {
                         return;
                     };
                     tablefill_add(N::RootConstants, 1);
-                    let (l, count) = (&list.list, (end - start) as u32);
-                    // SAFETY: the caller's; D3D12 preserves untouched words outside [start, end).
-                    unsafe {
-                        if compute {
-                            l.SetComputeRoot32BitConstants(param, count, values.as_ptr().add(start).cast(), start as u32);
-                        } else {
-                            l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().add(start).cast(), start as u32);
-                        }
-                    }
                     crate::host::frame_compiler::pod_record_root_constants(
                         list.id(),
                         pod_queue_id(list),
@@ -10703,6 +10704,17 @@ impl Sent {
                         start as u16,
                         &values[start..end],
                     );
+                    let (l, count) = (&list.list, (end - start) as u32);
+                    // SAFETY: the caller's; D3D12 preserves untouched words outside [start, end).
+                    if !pod_skip_worker_com(list.id()) {
+                        unsafe {
+                            if compute {
+                                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().add(start).cast(), start as u32);
+                            } else {
+                                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().add(start).cast(), start as u32);
+                            }
+                        }
+                    }
                     return;
                 }
             }
@@ -10834,15 +10846,6 @@ impl Sent {
             extra[idx].0 = k;
         }
         tablefill_add(N::RootConstants, 1);
-        let (l, count) = (&list.list, (end - start) as u32);
-        // SAFETY: the caller's; D3D12 preserves untouched words outside [start, end).
-        unsafe {
-            if compute {
-                l.SetComputeRoot32BitConstants(param, count, values[start..].as_ptr().cast(), start as u32);
-            } else {
-                l.SetGraphicsRoot32BitConstants(param, count, values[start..].as_ptr().cast(), start as u32);
-            }
-        }
         crate::host::frame_compiler::pod_record_root_constants(
             list.id(),
             pod_queue_id(list),
@@ -10851,6 +10854,17 @@ impl Sent {
             start as u16,
             &values[start..end],
         );
+        let (l, count) = (&list.list, (end - start) as u32);
+        // SAFETY: the caller's; D3D12 preserves untouched words outside [start, end).
+        if !pod_skip_worker_com(list.id()) {
+            unsafe {
+                if compute {
+                    l.SetComputeRoot32BitConstants(param, count, values[start..].as_ptr().cast(), start as u32);
+                } else {
+                    l.SetGraphicsRoot32BitConstants(param, count, values[start..].as_ptr().cast(), start as u32);
+                }
+            }
+        }
     }
 }
 
@@ -12025,11 +12039,17 @@ impl State {
     #[inline]
     fn ensure_corner_triangle_topology(&mut self, list: &HostList) {
         if self.apply_corner_triangle_topology() {
+            let topo = windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            crate::host::frame_compiler::pod_record_topology(
+                list.id(),
+                pod_queue_id(list),
+                topo.0 as u32,
+            );
             // SAFETY: live open graphics command list with Corner VS PSO bound.
-            unsafe {
-                list.list.IASetPrimitiveTopology(
-                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-                );
+            if !pod_skip_worker_com(list.id()) {
+                unsafe {
+                    list.list.IASetPrimitiveTopology(topo);
+                }
             }
         }
     }
@@ -12662,22 +12682,29 @@ impl State {
             }
         }
         // SAFETY: an open list; the views were just made.
-        if pod_on {
+        let pod_rt_ok = if pod_on {
             crate::host::frame_compiler::pod_record_render_targets(
                 list.id(),
                 pod_queue_id(list),
                 &pod_rtvs,
                 pod_dsv,
-            );
-        }
-        unsafe {
-            list.list.OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                false,
-                dsv.as_ref().map(std::ptr::from_ref),
             )
+        } else {
+            false
         };
+        if pod_on && !pod_rt_ok {
+            // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
+        }
+        if !pod_on || !pod_rt_ok || !pod_skip_worker_com(list.id()) {
+            unsafe {
+                list.list.OMSetRenderTargets(
+                    rtvs.len() as u32,
+                    (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                    false,
+                    dsv.as_ref().map(std::ptr::from_ref),
+                )
+            };
+        }
         self.scratch.rtvs = rtvs;
     }
 
@@ -12946,12 +12973,14 @@ impl State {
                 t => t,
             };
             if self.v2_bind.check_and_update_topology(host as i32) {
-                // SAFETY: an open list.
-                unsafe {
-                    list.list
-                        .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-                };
                 crate::host::frame_compiler::pod_record_topology(list.id(), pod_queue_id(list), host);
+                // SAFETY: an open list.
+                if !pod_skip_worker_com(list.id()) {
+                    unsafe {
+                        list.list
+                            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
+                    };
+                }
             }
             self.host_topology = host;
             self.ff_host_set |= FF_TOPOLOGY;
@@ -12965,7 +12994,9 @@ impl State {
                     list.id(),
                     pod_queue_id(list),
                 );
-                unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+                if !pod_skip_worker_com(list.id()) {
+                    unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+                }
             }
             self.ff_host_set |= FF_TARGETS;
         }
@@ -13093,6 +13124,7 @@ impl State {
     /// the next draw or dispatch sets the heaps, root signatures and
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
+        // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
         crate::host::frame_compiler::mark_pod_fallback_reason(
             list.id(),
             crate::host::frame_compiler::PodFallbackReason::Other,
@@ -13119,6 +13151,7 @@ impl State {
         let Some(target) = crate::resource::host_resource(record.resource) else { return };
         if let Some(kept_heaps) = crate::postfx::record(list, target, record.desc()) {
             if kept_heaps {
+                // FN2-W1-INTEGRATE: call frame_compiler::pod_record_postfx_hook(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
                 crate::host::frame_compiler::mark_pod_fallback_reason(
                     list.id(),
                     crate::host::frame_compiler::PodFallbackReason::Other,
@@ -13536,22 +13569,29 @@ impl State {
                             .get_or_insert_with(HostIaMirror::new_boxed)
                             .need_vb(list.id(), slice)
                     {
-                        l.IASetVertexBuffers(0, Some(slice));
+                        let vb_pod_ok = slice.len() <= 32;
                         if crate::host::frame_compiler::enabled() {
-                            let mut pod = [crate::host::frame_compiler::VertexBufferViewPod::default(); 32];
-                            for (dst, src) in pod[..slice.len()].iter_mut().zip(slice) {
-                                *dst = crate::host::frame_compiler::VertexBufferViewPod {
-                                    gpu_va: src.BufferLocation,
-                                    size_bytes: src.SizeInBytes,
-                                    stride_bytes: src.StrideInBytes,
-                                };
+                            if vb_pod_ok {
+                                let mut pod = [crate::host::frame_compiler::VertexBufferViewPod::default(); 32];
+                                for (dst, src) in pod[..slice.len()].iter_mut().zip(slice) {
+                                    *dst = crate::host::frame_compiler::VertexBufferViewPod {
+                                        gpu_va: src.BufferLocation,
+                                        size_bytes: src.SizeInBytes,
+                                        stride_bytes: src.StrideInBytes,
+                                    };
+                                }
+                                crate::host::frame_compiler::pod_record_vertex_buffers(
+                                    list.id(),
+                                    pod_queue_id(list),
+                                    0,
+                                    &pod[..slice.len()],
+                                );
+                            } else {
+                                // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
                             }
-                            crate::host::frame_compiler::pod_record_vertex_buffers(
-                                list.id(),
-                                pod_queue_id(list),
-                                0,
-                                &pod[..slice.len()],
-                            );
+                        }
+                        if !vb_pod_ok || !pod_skip_worker_com(list.id()) {
+                            l.IASetVertexBuffers(0, Some(slice));
                         }
                     }
                     let track = count.min(MDEI_VBV_SLOTS_TRACKED);
@@ -13599,7 +13639,6 @@ impl State {
                     .get_or_insert_with(HostIaMirror::new_boxed)
                     .need_ib(list.id(), &view)
             {
-                unsafe { l.IASetIndexBuffer(Some(&view)) };
                 crate::host::frame_compiler::pod_record_index_buffer(
                     list.id(),
                     pod_queue_id(list),
@@ -13609,6 +13648,9 @@ impl State {
                         format: view.Format.0 as u32,
                     },
                 );
+                if !pod_skip_worker_com(list.id()) {
+                    unsafe { l.IASetIndexBuffer(Some(&view)) };
+                }
             }
             self.mdei_run.last_bound_ibv = view;
             if cfg!(feature = "diagnostics") || shadow.has_uploaded() {
@@ -14361,15 +14403,17 @@ impl State {
         }
         let l = &list.list;
         if self.host_roots[bind_idx] != root {
+            crate::host::frame_compiler::pod_record_root_sig(list.id(), pod_queue_id(list), compute, &p.root);
             // SAFETY: an open list and a live root signature.
-            unsafe {
-                if compute {
-                    l.SetComputeRootSignature(&p.root);
-                } else {
-                    l.SetGraphicsRootSignature(&p.root);
+            if !pod_skip_worker_com(list.id()) {
+                unsafe {
+                    if compute {
+                        l.SetComputeRootSignature(&p.root);
+                    } else {
+                        l.SetGraphicsRootSignature(&p.root);
+                    }
                 }
             }
-            crate::host::frame_compiler::pod_record_root_sig(list.id(), pod_queue_id(list), compute, &p.root);
             self.host_roots[bind_idx] = root;
             self.sent.begin(compute);
         }
@@ -14388,9 +14432,11 @@ impl State {
             {
                 blend_factor(list, Some(&factor));
             }
-            // SAFETY: an open list and a live pipeline (`W16A-10 #1` serializes first bind per PSO).
-            p.first_bind.run(pso_raw, || unsafe { l.SetPipelineState(active_pso) });
             crate::host::frame_compiler::pod_record_pso(list.id(), pod_queue_id(list), active_pso);
+            // SAFETY: an open list and a live pipeline (`W16A-10 #1` serializes first bind per PSO).
+            if !pod_skip_worker_com(list.id()) {
+                p.first_bind.run(pso_raw, || unsafe { l.SetPipelineState(active_pso) });
+            }
             if let Some(v) = variant {
                 list.keep(&v.pso);
             } else if !std::ptr::eq(active_pso, &p.pso) {
@@ -14909,14 +14955,16 @@ impl State {
                 for heap in heaps.iter().flatten() {
                     list.keep(heap);
                 }
-                // SAFETY: an open list and all requested shader-visible heaps.
-                unsafe { list.list.SetDescriptorHeaps(heaps) };
                 crate::host::frame_compiler::pod_record_descriptor_heaps(
                     list.id(),
                     pod_queue_id(list),
                     heaps.first().and_then(Option::as_ref),
                     heaps.get(1).and_then(Option::as_ref),
                 );
+                // SAFETY: an open list and all requested shader-visible heaps.
+                if !pod_skip_worker_com(list.id()) {
+                    unsafe { list.list.SetDescriptorHeaps(heaps) };
+                }
                 list.set_bound_view_heap(view_heap);
             },
         );
@@ -14960,13 +15008,15 @@ impl State {
     #[inline(never)]
     fn bind_depth_bias(&mut self, list: &HostList, bias: [f32; 3]) {
         if let Some(list9) = list.list9.as_ref() {
-            // SAFETY: an open list and a dynamic-depth-bias pipeline (`D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`).
-            unsafe { list9.RSSetDepthBias(bias[0], bias[1], bias[2]) };
             crate::host::frame_compiler::pod_record_depth_bias(
                 list.id(),
                 pod_queue_id(list),
                 bias,
             );
+            // SAFETY: an open list and a dynamic-depth-bias pipeline (`D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`).
+            if !pod_skip_worker_com(list.id()) {
+                unsafe { list9.RSSetDepthBias(bias[0], bias[1], bias[2]) };
+            }
             self.host_depth_bias = Some(bias);
         }
     }
@@ -15396,18 +15446,20 @@ impl State {
                                     )],
                                 );
                             }
-                            unsafe {
-                                list.list7.Barrier(&[to_group]);
-                                crate::barriers::note_cbv_write_barrier();
-                                list.list.ClearUnorderedAccessViewUint(
-                                    host_heap.gpu_handle(index),
-                                    cpu,
-                                    &shadow.buffer,
-                                    &[bits; 4],
-                                    &[],
-                                );
-                                list.list7.Barrier(&[from_group]);
-                                crate::barriers::note_cbv_write_barrier();
+                            if !pod_skip_worker_com(list.id()) {
+                                unsafe {
+                                    list.list7.Barrier(&[to_group]);
+                                    crate::barriers::note_cbv_write_barrier();
+                                    list.list.ClearUnorderedAccessViewUint(
+                                        host_heap.gpu_handle(index),
+                                        cpu,
+                                        &shadow.buffer,
+                                        &[bits; 4],
+                                        &[],
+                                    );
+                                    list.list7.Barrier(&[from_group]);
+                                    crate::barriers::note_cbv_write_barrier();
+                                }
                             }
                             cleared_buffers += 1;
                             continue;
@@ -15537,6 +15589,7 @@ impl State {
                 // SAFETY: open list; `host_heap` is currently bound on `list`, `index` is reserved
                 // for this list's lifetime, `cpu` holds the identical non-shader-visible view, and
                 // `texture` is kept alive by `list`.
+                let mut pod_uav_ok = !pod_on;
                 if pod_on {
                     let sub_arr = [u32::MAX, 0, 0, 0, 0, 0];
                     let to_ok = crate::host::frame_compiler::pod_record_texture_barriers(
@@ -15564,7 +15617,7 @@ impl State {
                             [bits; 4],
                             None,
                         );
-                        let _ = crate::host::frame_compiler::pod_record_texture_barriers(
+                        pod_uav_ok = crate::host::frame_compiler::pod_record_texture_barriers(
                             list.id(),
                             pod_q,
                             &[crate::host::frame_compiler::PodTextureBarrierInput {
@@ -15580,17 +15633,22 @@ impl State {
                             }],
                         );
                     }
+                    if !pod_uav_ok {
+                        // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
+                    }
                 }
-                unsafe {
-                    list.list7.Barrier(&[to_group]);
-                    list.list.ClearUnorderedAccessViewUint(
-                        host_heap.gpu_handle(index),
-                        cpu,
-                        &texture,
-                        &[bits; 4],
-                        &[],
-                    );
-                    list.list7.Barrier(&[from_group]);
+                if !pod_uav_ok || !pod_skip_worker_com(list.id()) {
+                    unsafe {
+                        list.list7.Barrier(&[to_group]);
+                        list.list.ClearUnorderedAccessViewUint(
+                            host_heap.gpu_handle(index),
+                            cpu,
+                            &texture,
+                            &[bits; 4],
+                            &[],
+                        );
+                        list.list7.Barrier(&[from_group]);
+                    }
                 }
             } else {
                 // SAFETY: open list; `host_heap` is currently bound on `list`, `index` is reserved
@@ -15607,14 +15665,16 @@ impl State {
                         None,
                     );
                 }
-                unsafe {
-                    list.list.ClearUnorderedAccessViewUint(
-                        host_heap.gpu_handle(index),
-                        cpu,
-                        &texture,
-                        &[bits; 4],
-                        &[],
-                    );
+                if !pod_skip_worker_com(list.id()) {
+                    unsafe {
+                        list.list.ClearUnorderedAccessViewUint(
+                            host_heap.gpu_handle(index),
+                            cpu,
+                            &texture,
+                            &[bits; 4],
+                            &[],
+                        );
+                    }
                 }
             }
             views += 1;
@@ -16448,6 +16508,7 @@ impl State {
                 && !p.post_temporal_barrier
                 && !crate::gametaa::follows(p);
             if crate::host::frame_compiler::enabled() && !pod_safe {
+                // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
                 crate::host::frame_compiler::mark_pod_fallback(list.id());
             }
             self.sent.sync_cbvs(list, true);
@@ -16456,6 +16517,7 @@ impl State {
             } else {
                 crate::indirect::PART
             };
+            let skip_com = pod_safe && pod_skip_worker_com(list.id());
             match base_slot {
                 Some((param, dword))
                     if dx > max_x
@@ -16471,8 +16533,6 @@ impl State {
                         for (_, nz) in parts(dz) {
                             for (_, ny) in parts(dy) {
                                 for (base, nx) in parts(dx) {
-                                    list.list.SetComputeRoot32BitConstant(param, base, dword);
-                                    list.list.Dispatch(nx, ny, nz);
                                     if pod_safe {
                                         crate::host::frame_compiler::pod_record_root_constants(
                                             list.id(),
@@ -16495,10 +16555,13 @@ impl State {
                                             },
                                         );
                                     }
+                                    if !skip_com {
+                                        list.list.SetComputeRoot32BitConstant(param, base, dword);
+                                        list.list.Dispatch(nx, ny, nz);
+                                    }
                                 }
                             }
                         }
-                        list.list.SetComputeRoot32BitConstant(param, 0, dword);
                         if pod_safe {
                             crate::host::frame_compiler::pod_record_root_constants(
                                 list.id(),
@@ -16509,12 +16572,14 @@ impl State {
                                 &[0],
                             );
                         }
+                        if !skip_com {
+                            list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                        }
                     }
                     self.sent.forget(true, param);
                 }
                 // SAFETY: an open list with everything set.
                 _ => {
-                    unsafe { list.list.Dispatch(dx, dy, dz) };
                     if pod_safe {
                         crate::host::frame_compiler::pod_record_dispatch(
                             list.id(),
@@ -16529,9 +16594,13 @@ impl State {
                             },
                         );
                     }
+                    if !skip_com {
+                        unsafe { list.list.Dispatch(dx, dy, dz) };
+                    }
                 }
             }
-        } else if crate::host::frame_compiler::enabled() {
+        } else if ser_dispatched && crate::host::frame_compiler::enabled() {
+            // FN2-W1-INTEGRATE: call frame_compiler::pod_record_ser_dispatch(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
             crate::host::frame_compiler::mark_pod_fallback(list.id());
         }
         if rt_order.after {
@@ -16635,16 +16704,28 @@ impl State {
             return refuse(Refusal::Table);
         }
         if !mode.checks() {
-            crate::host::frame_compiler::mark_pod_fallback_reason(
-                list.id(),
-                crate::host::frame_compiler::PodFallbackReason::Other,
-            );
             if let Some(k) = &konst {
                 self.native_konst_record(list, p, param, k);
             }
-            unsafe {
-                list.list.SetPipelineState(&pso);
-                list.list.Dispatch(x, y, 1);
+            let q = pod_queue_id(list);
+            crate::host::frame_compiler::pod_record_pso(list.id(), q, &pso);
+            crate::host::frame_compiler::pod_record_dispatch(
+                list.id(),
+                q,
+                crate::host::frame_arena::DispatchOp {
+                    pso_id: 0,
+                    groups_x: x,
+                    groups_y: y,
+                    groups_z: 1,
+                    pass_id: 0,
+                    flags: 0,
+                },
+            );
+            if !pod_skip_worker_com(list.id()) {
+                unsafe {
+                    list.list.SetPipelineState(&pso);
+                    list.list.Dispatch(x, y, 1);
+                }
             }
             self.host_pipeline = pso.as_raw() as usize;
             list.keep(&pso);
@@ -16668,22 +16749,47 @@ impl State {
                 let Some(slot) = self.single(heap_key, host) else { return refuse(Refusal::Scratch) };
                 host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
                 let number = native::check_number(i);
-                crate::host::frame_compiler::mark_pod_fallback_reason(
-                    list.id(),
-                    crate::host::frame_compiler::PodFallbackReason::Other,
-                );
-                unsafe {
-                    list.list.SetComputeRoot32BitConstant(param, slot, 5);
-                    list.list.SetComputeRoot32BitConstant(param, x | y << 16, 6);
-                    list.list.SetComputeRoot32BitConstant(param, number, 7);
-                    list.list.SetPipelineState(&pso);
-                    list.list.Dispatch(x, y, 1);
-                    emit_compute_uav_barrier7(&list.list7);
-                    list.list.SetPipelineState(&p.pso);
-                    list.list.Dispatch(x, y, 1);
-                    emit_compute_uav_barrier7(&list.list7);
-                    list.list.SetPipelineState(&compare);
-                    list.list.Dispatch(x, y, 1);
+                let q = pod_queue_id(list);
+                let disp = crate::host::frame_arena::DispatchOp {
+                    pso_id: 0,
+                    groups_x: x,
+                    groups_y: y,
+                    groups_z: 1,
+                    pass_id: 0,
+                    flags: 0,
+                };
+                let skip_com = pod_skip_worker_com(list.id());
+                crate::host::frame_compiler::pod_record_root_constants(list.id(), q, true, param as u16, 5, &[slot]);
+                crate::host::frame_compiler::pod_record_root_constants(list.id(), q, true, param as u16, 6, &[x | y << 16]);
+                crate::host::frame_compiler::pod_record_root_constants(list.id(), q, true, param as u16, 7, &[number]);
+                crate::host::frame_compiler::pod_record_pso(list.id(), q, &pso);
+                crate::host::frame_compiler::pod_record_dispatch(list.id(), q, disp);
+                if !skip_com {
+                    unsafe {
+                        list.list.SetComputeRoot32BitConstant(param, slot, 5);
+                        list.list.SetComputeRoot32BitConstant(param, x | y << 16, 6);
+                        list.list.SetComputeRoot32BitConstant(param, number, 7);
+                        list.list.SetPipelineState(&pso);
+                        list.list.Dispatch(x, y, 1);
+                    }
+                }
+                record_compute_uav_barrier7(list);
+                crate::host::frame_compiler::pod_record_pso(list.id(), q, &p.pso);
+                crate::host::frame_compiler::pod_record_dispatch(list.id(), q, disp);
+                if !skip_com {
+                    unsafe {
+                        list.list.SetPipelineState(&p.pso);
+                        list.list.Dispatch(x, y, 1);
+                    }
+                }
+                record_compute_uav_barrier7(list);
+                crate::host::frame_compiler::pod_record_pso(list.id(), q, &compare);
+                crate::host::frame_compiler::pod_record_dispatch(list.id(), q, disp);
+                if !skip_com {
+                    unsafe {
+                        list.list.SetPipelineState(&compare);
+                        list.list.Dispatch(x, y, 1);
+                    }
                 }
                 self.host_pipeline = compare.as_raw() as usize;
                 self.sent.forget(true, param);
@@ -16703,17 +16809,35 @@ impl State {
                 if let Some(k) = &konst {
                     self.native_konst_record(list, p, param, k);
                 }
-                crate::host::frame_compiler::mark_pod_fallback_reason(
-                    list.id(),
-                    crate::host::frame_compiler::PodFallbackReason::Other,
-                );
-                unsafe {
-                    list.list.SetComputeRoot32BitConstant(param, slot | number << 21, dword);
-                    list.list.SetPipelineState(&p.pso);
-                    list.list.Dispatch(x, y, 1);
-                    emit_compute_uav_barrier7(&list.list7);
-                    list.list.SetPipelineState(&pso);
-                    list.list.Dispatch(x, y, 1);
+                let q = pod_queue_id(list);
+                let disp = crate::host::frame_arena::DispatchOp {
+                    pso_id: 0,
+                    groups_x: x,
+                    groups_y: y,
+                    groups_z: 1,
+                    pass_id: 0,
+                    flags: 0,
+                };
+                let word = slot | number << 21;
+                let skip_com = pod_skip_worker_com(list.id());
+                crate::host::frame_compiler::pod_record_root_constants(list.id(), q, true, param as u16, dword as u16, &[word]);
+                crate::host::frame_compiler::pod_record_pso(list.id(), q, &p.pso);
+                crate::host::frame_compiler::pod_record_dispatch(list.id(), q, disp);
+                if !skip_com {
+                    unsafe {
+                        list.list.SetComputeRoot32BitConstant(param, word, dword);
+                        list.list.SetPipelineState(&p.pso);
+                        list.list.Dispatch(x, y, 1);
+                    }
+                }
+                record_compute_uav_barrier7(list);
+                crate::host::frame_compiler::pod_record_pso(list.id(), q, &pso);
+                crate::host::frame_compiler::pod_record_dispatch(list.id(), q, disp);
+                if !skip_com {
+                    unsafe {
+                        list.list.SetPipelineState(&pso);
+                        list.list.Dispatch(x, y, 1);
+                    }
                 }
                 self.host_pipeline = pso.as_raw() as usize;
                 self.sent.forget(true, param);
@@ -16844,19 +16968,54 @@ impl State {
     }
 
     fn native_konst_record(&mut self, list: &HostList, p: &HostPipeline, param: u32, k: &crate::native::Konst) {
-        crate::host::frame_compiler::mark_pod_fallback_reason(
+        let q = pod_queue_id(list);
+        let skip_com = pod_skip_worker_com(list.id());
+        crate::host::frame_compiler::pod_record_root_constants(list.id(), q, true, param as u16, k.dword as u16, &[k.uav]);
+        crate::host::frame_compiler::pod_record_pso(list.id(), q, &k.prepass);
+        crate::host::frame_compiler::pod_record_dispatch(
             list.id(),
-            crate::host::frame_compiler::PodFallbackReason::Other,
+            q,
+            crate::host::frame_arena::DispatchOp {
+                pso_id: 0,
+                groups_x: 1,
+                groups_y: 1,
+                groups_z: 1,
+                pass_id: 0,
+                flags: 0,
+            },
         );
-        unsafe {
-            list.list.SetComputeRoot32BitConstant(param, k.uav, k.dword);
-            list.list.SetPipelineState(&k.prepass);
-            list.list.Dispatch(1, 1, 1);
+        if !skip_com {
+            unsafe {
+                list.list.SetComputeRoot32BitConstant(param, k.uav, k.dword);
+                list.list.SetPipelineState(&k.prepass);
+                list.list.Dispatch(1, 1, 1);
+            }
         }
-        crate::barriers::written_for_constants(list, &k.buffer);
-        unsafe {
-            list.list.SetComputeRoot32BitConstant(param, k.cbv, k.dword);
-            list.list.SetPipelineState(&p.pso);
+        const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
+        crate::host::frame_compiler::pod_record_enhanced_barriers(
+            list.id(),
+            q,
+            &[],
+            &[(
+                k.buffer.clone(),
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+                ACCESS_CONSTANT_BUFFER,
+                0,
+                u64::MAX,
+            )],
+        );
+        if !skip_com {
+            crate::barriers::written_for_constants(list, &k.buffer);
+        }
+        crate::host::frame_compiler::pod_record_root_constants(list.id(), q, true, param as u16, k.dword as u16, &[k.cbv]);
+        crate::host::frame_compiler::pod_record_pso(list.id(), q, &p.pso);
+        if !skip_com {
+            unsafe {
+                list.list.SetComputeRoot32BitConstant(param, k.cbv, k.dword);
+                list.list.SetPipelineState(&p.pso);
+            }
         }
         self.host_pipeline = p.pso.as_raw() as usize;
         self.sent.forget(true, param);
@@ -17742,7 +17901,6 @@ impl State {
             let (mx, my, mz) = if infinite_gpu_sim() == InfiniteGpuSim::Tiny { (1, 1, 1) } else { (x, y, z) };
             match p.mesh_exec {
                 crate::legacy::MeshExec::Native => {
-                    unsafe { list.list7.DispatchMesh(mx, my, mz) };
                     crate::host::frame_compiler::pod_record_dispatch_mesh(
                         list.id(),
                         pod_queue_id(list),
@@ -17750,8 +17908,12 @@ impl State {
                         my,
                         mz,
                     );
+                    if !pod_skip_worker_com(list.id()) {
+                        unsafe { list.list7.DispatchMesh(mx, my, mz) };
+                    }
                 }
                 crate::legacy::MeshExec::CornerVs { vertices_per_group } => {
+                    // FN2-W1-INTEGRATE: call frame_compiler::pod_record_corner_mesh(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
                     crate::host::frame_compiler::mark_pod_fallback_reason(
                         list.id(),
                         crate::host::frame_compiler::PodFallbackReason::DispatchMesh,
@@ -17762,6 +17924,7 @@ impl State {
                     }
                 }
                 crate::legacy::MeshExec::ExpandedCs(ref pipe) => {
+                    // FN2-W1-INTEGRATE: call frame_compiler::pod_record_expanded_mesh(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
                     crate::host::frame_compiler::mark_pod_fallback_reason(
                         list.id(),
                         crate::host::frame_compiler::PodFallbackReason::DispatchMesh,
@@ -23963,10 +24126,6 @@ impl State {
             }
             list.note_draw_work(writes_uav);
             crate::query::before_draw(list);
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
             crate::host::frame_compiler::pod_record_draw(
                 list.id(),
                 pod_queue_id(list),
@@ -23981,6 +24140,12 @@ impl State {
                     flags: 0,
                 },
             );
+            if !pod_skip_worker_com(list.id()) {
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
             if hud.is_none()
                 && frontend.is_none()
                 && movie.is_none()
@@ -24022,12 +24187,11 @@ impl State {
         }
     }
 
-    /// V7-E2 (`LARP_DAG_OVERWRITE_ELIDE=1`, strictly default OFF & fail-closed):
+    /// V7-E2 / FN2-MEM.5 (`LARP_DAG_OVERWRITE_ELIDE=1`, strictly default OFF & fail-closed):
     /// invokes `barriers::graph::record_full_overwrite_draw_on` only when a single
-    /// non-MSAA RT with full viewport/scissor receives a fullscreen draw. Proof
-    /// fields not yet stored on `HostPipeline` (`color_write_mask == 0xF`,
-    /// `no_depth_stencil_reject`, `no_shader_discard`, non-alpha blend) remain
-    /// conservatively unproven so discarded RTs are never falsely elided.
+    /// non-MSAA RT with full viewport/scissor receives a fullscreen opaque unmasked draw
+    /// backed by immutable `HostPipeline` proof fields (`rt0_color_write_mask == 0xF`,
+    /// `!rt0_blend_enabled`, `!logic_op_enabled`, `no_depth_stencil_reject`, `no_shader_discard`).
     #[cold]
     #[inline(never)]
     fn try_record_full_overwrite_draw(
@@ -24038,7 +24202,14 @@ impl State {
     ) {
         if !is_fullscreen
             || p.samples != 1
-            || p.alpha_blend
+            || !full_overwrite_pso_eligible(
+                p.alpha_blend,
+                p.rt0_blend_enabled,
+                p.logic_op_enabled,
+                p.rt0_color_write_mask,
+                p.no_depth_stencil_reject,
+                p.no_shader_discard,
+            )
             || self.depth != 0
             || self.target_views.len() != 1
             || self.viewports.len() != 1
@@ -24088,10 +24259,10 @@ impl State {
             (tex_desc.Width as u32, tex_desc.Height),
             tex_desc.SampleDesc.Count,
             full_vp_sc,
-            p.alpha_blend,
-            0,     // color_write_mask unproven on HostPipeline (fail-closed)
-            false, // no_depth_stencil_reject unproven on HostPipeline (fail-closed)
-            false, // no_shader_discard unproven on HostPipeline (fail-closed)
+            p.alpha_blend || p.rt0_blend_enabled || p.logic_op_enabled,
+            p.rt0_color_write_mask,
+            p.no_depth_stencil_reject,
+            p.no_shader_discard,
             is_fullscreen,
             true,
         );
@@ -24275,7 +24446,9 @@ impl State {
                 Some(&pod_sides),
             );
         }
-        unsafe { list.list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], Some(&sides)) };
+        if !pod_skip_worker_com(list.id()) {
+            unsafe { list.list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], Some(&sides)) };
+        }
         let shown = D3D12_VIEWPORT { TopLeftX: left, Width: inner, ..*viewport };
         viewports(list, &[shown]);
         static FIRST: std::sync::Once = std::sync::Once::new();
@@ -24437,7 +24610,9 @@ impl State {
                     stride_bytes: view.StrideInBytes,
                 }],
             );
-            unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            if !pod_skip_worker_com(list.id()) {
+                unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            }
         }
         true
     }
@@ -24545,19 +24720,6 @@ impl State {
             list.note_draw_work(writes_uav);
             self.sent.sync_cbvs(list, false);
             crate::query::before_draw(list);
-            unsafe {
-                if expand_rects {
-                    list.list.DrawInstanced(
-                        crate::indirect::expand_rect_vertices(indices),
-                        instances,
-                        crate::indirect::expand_rect_vertices(first),
-                        first_instance,
-                    )
-                } else {
-                    list.list
-                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-                }
-            };
             if expand_rects {
                 crate::host::frame_compiler::pod_record_draw(
                     list.id(),
@@ -24588,6 +24750,21 @@ impl State {
                         flags: 1,
                     },
                 );
+            }
+            if !pod_skip_worker_com(list.id()) {
+                unsafe {
+                    if expand_rects {
+                        list.list.DrawInstanced(
+                            crate::indirect::expand_rect_vertices(indices),
+                            instances,
+                            crate::indirect::expand_rect_vertices(first),
+                            first_instance,
+                        )
+                    } else {
+                        list.list
+                            .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                    }
+                };
             }
             if hud.is_none()
                 && movie.is_none()
@@ -26057,6 +26234,7 @@ impl State {
                         ID3D12CommandSignature::from_raw_borrowed(&signature_raw),
                     ) {
                         (Some(bounded), Some(signature)) => {
+                            // FN2-W1-INTEGRATE: call frame_compiler::pod_record_rt_pso1_execute_indirect(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
                             crate::host::frame_compiler::mark_pod_fallback_reason(
                                 list.id(),
                                 crate::host::frame_compiler::PodFallbackReason::Indirect,
@@ -26077,10 +26255,6 @@ impl State {
                 self.bump_draw_state();
             } else {
                 if kind != DISPATCH && matches!(p.mesh_exec, crate::legacy::MeshExec::CornerVs { .. }) {
-                    crate::host::frame_compiler::mark_pod_fallback_reason(
-                        list.id(),
-                        crate::host::frame_compiler::PodFallbackReason::Indirect,
-                    );
                     self.ensure_corner_triangle_topology(list);
                 }
                 // Optional raw-reflections indirect count gate (`crate::rrraw::indirect::gate`).
@@ -26112,6 +26286,7 @@ impl State {
                     None
                 };
                 if matches!(raw_gate, Some(Ok(_))) {
+                    // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
                     crate::host::frame_compiler::mark_pod_fallback_reason(
                         list.id(),
                         crate::host::frame_compiler::PodFallbackReason::Indirect,
@@ -26139,17 +26314,8 @@ impl State {
                                 }
                                 _ => (counter_res, counter_raw.map_or(0, |(_, off)| off)),
                             };
-                            list.list.ExecuteIndirect(
-                                signature,
-                                max,
-                                bounded,
-                                at,
-                                exec_cnt,
-                                exec_cnt_off,
-                            );
-                            if raw_gate.is_none()
-                                && !(kind != DISPATCH && matches!(p.mesh_exec, crate::legacy::MeshExec::CornerVs { .. }))
-                            {
+                            let pod_ei_ok = raw_gate.is_none();
+                            if pod_ei_ok {
                                 crate::host::frame_compiler::pod_record_execute_indirect(
                                     list.id(),
                                     pod_queue_id(list),
@@ -26158,6 +26324,16 @@ impl State {
                                     bounded,
                                     at,
                                     exec_cnt.map(|b| (b, exec_cnt_off)),
+                                );
+                            }
+                            if !pod_ei_ok || !pod_skip_worker_com(list.id()) {
+                                list.list.ExecuteIndirect(
+                                    signature,
+                                    max,
+                                    bounded,
+                                    at,
+                                    exec_cnt,
+                                    exec_cnt_off,
                                 );
                             }
                             true
@@ -26608,15 +26784,13 @@ impl State {
     ) -> bool {
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
-        let is_plain_nat = matches!(nat, crate::native::Indirect::No);
-        let is_run_nat = matches!(nat, crate::native::Indirect::Run { .. });
         let mut exec = || -> bool {
+            let skip_com = pod_skip_worker_com(list.id());
             if kind != DISPATCH {
                 crate::query::before_draw(list);
             }
             if infinite_gpu_sim() == InfiniteGpuSim::Tiny {
                 if kind == DISPATCH {
-                    unsafe { list.list.Dispatch(1, 1, 1) };
                     crate::host::frame_compiler::pod_record_dispatch(
                         list.id(),
                         pod_queue_id(list),
@@ -26629,10 +26803,12 @@ impl State {
                             flags: 0,
                         },
                     );
+                    if !skip_com {
+                        unsafe { list.list.Dispatch(1, 1, 1) };
+                    }
                     return true;
                 }
                 if matches!(kind, MESH | MESH_X) {
-                    unsafe { list.list7.DispatchMesh(1, 1, 1) };
                     crate::host::frame_compiler::pod_record_dispatch_mesh(
                         list.id(),
                         pod_queue_id(list),
@@ -26640,12 +26816,11 @@ impl State {
                         1,
                         1,
                     );
+                    if !skip_com {
+                        unsafe { list.list7.DispatchMesh(1, 1, 1) };
+                    }
                     return true;
                 }
-                crate::host::frame_compiler::mark_pod_fallback_reason(
-                    list.id(),
-                    crate::host::frame_compiler::PodFallbackReason::Indirect,
-                );
             }
             unsafe {
                 let Some(bounded) = ID3D12Resource::from_raw_borrowed(&bounded_raw) else {
@@ -26657,9 +26832,7 @@ impl State {
                     };
                     for part in 0..n_parts {
                         let base = part * crate::indirect::PART;
-                        list.list.SetComputeRoot32BitConstant(param, base, dword);
                         let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                        list.list.ExecuteIndirect(part_sig, 1, bounded, at, None, 0);
                         crate::host::frame_compiler::pod_record_root_constants(
                             list.id(),
                             pod_queue_id(list),
@@ -26677,8 +26850,11 @@ impl State {
                             at,
                             None,
                         );
+                        if !skip_com {
+                            list.list.SetComputeRoot32BitConstant(param, base, dword);
+                            list.list.ExecuteIndirect(part_sig, 1, bounded, at, None, 0);
+                        }
                     }
-                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
                     crate::host::frame_compiler::pod_record_root_constants(
                         list.id(),
                         pod_queue_id(list),
@@ -26687,6 +26863,9 @@ impl State {
                         dword as u16,
                         &[0],
                     );
+                    if !skip_com {
+                        list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                    }
                     self.sent.forget(true, param);
                 } else {
                     let Some(signature) = ID3D12CommandSignature::from_raw_borrowed(&signature_raw) else {
@@ -26695,28 +26874,24 @@ impl State {
                     let counter_res = counter_raw
                         .as_ref()
                         .and_then(|(raw, _)| ID3D12Resource::from_raw_borrowed(raw));
-                    list.list.ExecuteIndirect(
+                    let cnt_off = counter_raw.map_or(0, |(_, off)| off);
+                    crate::host::frame_compiler::pod_record_execute_indirect(
+                        list.id(),
+                        pod_queue_id(list),
                         signature,
                         max,
                         bounded,
                         at,
-                        counter_res,
-                        counter_raw.map_or(0, |(_, off)| off),
+                        counter_res.map(|b| (b, cnt_off)),
                     );
-                    if is_plain_nat || is_run_nat {
-                        crate::host::frame_compiler::pod_record_execute_indirect(
-                            list.id(),
-                            pod_queue_id(list),
+                    if !skip_com {
+                        list.list.ExecuteIndirect(
                             signature,
                             max,
                             bounded,
                             at,
-                            counter_res.map(|b| (b, counter_raw.map_or(0, |(_, off)| off))),
-                        );
-                    } else {
-                        crate::host::frame_compiler::mark_pod_fallback_reason(
-                            list.id(),
-                            crate::host::frame_compiler::PodFallbackReason::Indirect,
+                            counter_res,
+                            cnt_off,
                         );
                     }
                 }
@@ -26726,8 +26901,10 @@ impl State {
         match nat {
             crate::native::Indirect::No => exec(),
             crate::native::Indirect::Run { i, pso } => {
-                unsafe { list.list.SetPipelineState(&pso) };
                 crate::host::frame_compiler::pod_record_pso(list.id(), pod_queue_id(list), &pso);
+                if !pod_skip_worker_com(list.id()) {
+                    unsafe { list.list.SetPipelineState(&pso) };
+                }
                 if !exec() {
                     return false;
                 }
@@ -26737,17 +26914,25 @@ impl State {
                 true
             }
             crate::native::Indirect::Check { i, pso, param, dword, word, number, scratch } => {
-                crate::host::frame_compiler::mark_pod_fallback_reason(
-                    list.id(),
-                    crate::host::frame_compiler::PodFallbackReason::Indirect,
-                );
                 if !exec() {
                     return false;
                 }
-                unsafe {
-                    emit_compute_uav_barrier7(&list.list7);
-                    list.list.SetComputeRoot32BitConstant(param, word, dword);
-                    list.list.SetPipelineState(&pso);
+                record_compute_uav_barrier7(list);
+                let q = pod_queue_id(list);
+                crate::host::frame_compiler::pod_record_root_constants(
+                    list.id(),
+                    q,
+                    true,
+                    param as u16,
+                    dword as u16,
+                    &[word],
+                );
+                crate::host::frame_compiler::pod_record_pso(list.id(), q, &pso);
+                if !pod_skip_worker_com(list.id()) {
+                    unsafe {
+                        list.list.SetComputeRoot32BitConstant(param, word, dword);
+                        list.list.SetPipelineState(&pso);
+                    }
                 }
                 if !exec() {
                     return false;
@@ -27535,25 +27720,6 @@ impl State {
             }
             list.note_draw_work(writes_uav);
             crate::query::before_draw(list);
-            // SAFETY: open list with draw state bound by `prepare_with_pipeline`.
-            unsafe {
-                if exec_kind == 1 {
-                    list.list.DrawIndexedInstanced(
-                        direct_args[0],
-                        direct_args[1],
-                        direct_args[2],
-                        direct_args[3] as i32,
-                        direct_args[4],
-                    );
-                } else {
-                    list.list.DrawInstanced(
-                        direct_args[0],
-                        direct_args[1],
-                        direct_args[2],
-                        direct_args[3],
-                    );
-                }
-            }
             crate::host::frame_compiler::pod_record_draw(
                 list.id(),
                 pod_queue_id(list),
@@ -27568,6 +27734,27 @@ impl State {
                     flags: u32::from(exec_kind == 1),
                 },
             );
+            // SAFETY: open list with draw state bound by `prepare_with_pipeline`.
+            if !pod_skip_worker_com(list.id()) {
+                unsafe {
+                    if exec_kind == 1 {
+                        list.list.DrawIndexedInstanced(
+                            direct_args[0],
+                            direct_args[1],
+                            direct_args[2],
+                            direct_args[3] as i32,
+                            direct_args[4],
+                        );
+                    } else {
+                        list.list.DrawInstanced(
+                            direct_args[0],
+                            direct_args[1],
+                            direct_args[2],
+                            direct_args[3],
+                        );
+                    }
+                }
+            }
             self.note_drawn();
             return true;
         }
@@ -28023,6 +28210,7 @@ impl State {
         // staged pre-pass indirect runs under ONE single coalesced `gather_cs`
         // strictly BEFORE Draw #0 and latch `self.pass_has_drawn = true`.
         if self.mdei_run.prepass_pending {
+            // FN2-W1-INTEGRATE: call frame_compiler::pod_record_indirect_gather(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
             crate::host::frame_compiler::mark_pod_fallback_reason(
                 list.id(),
                 crate::host::frame_compiler::PodFallbackReason::Indirect,
@@ -28065,14 +28253,6 @@ impl State {
             let d0 = &self.mdei_run.draws[0];
             if direct {
                 let a = d0.direct_args;
-                // SAFETY: open list with Draw #0 bound verbatim.
-                unsafe {
-                    if kind == 1 {
-                        list.list.DrawIndexedInstanced(a[0], a[1], a[2], a[3] as i32, a[4]);
-                    } else {
-                        list.list.DrawInstanced(a[0], a[1], a[2], a[3]);
-                    }
-                }
                 crate::host::frame_compiler::pod_record_draw(
                     list.id(),
                     pod_queue_id(list),
@@ -28087,12 +28267,23 @@ impl State {
                         flags: u32::from(kind == 1),
                     },
                 );
+                // SAFETY: open list with Draw #0 bound verbatim.
+                if !pod_skip_worker_com(list.id()) {
+                    unsafe {
+                        if kind == 1 {
+                            list.list.DrawIndexedInstanced(a[0], a[1], a[2], a[3] as i32, a[4]);
+                        } else {
+                            list.list.DrawInstanced(a[0], a[1], a[2], a[3]);
+                        }
+                    }
+                }
             } else {
                 let d0_src_at = d0.src_at;
                 let src_raw = self.mdei_run.buf_raws[usize::from(d0.src_buf_idx)] as *mut std::ffi::c_void;
                 // SAFETY: open list, immortal plain signature, live source buffer held by `list.hold_copy` / `rect_indirect_cache`.
                 unsafe {
                     if corner_vpg != 0 {
+                        // FN2-W1-INTEGRATE: call frame_compiler::pod_record_corner_mesh_indirect(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
                         crate::host::frame_compiler::mark_pod_fallback_reason(
                             list.id(),
                             crate::host::frame_compiler::PodFallbackReason::Indirect,
@@ -28161,7 +28352,6 @@ impl State {
                             }
                         }
                     } else if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2 {
-                        list.list.Dispatch(1, 1, 1);
                         crate::host::frame_compiler::pod_record_dispatch(
                             list.id(),
                             pod_queue_id(list),
@@ -28174,8 +28364,10 @@ impl State {
                                 flags: 0,
                             },
                         );
+                        if !pod_skip_worker_com(list.id()) {
+                            list.list.Dispatch(1, 1, 1);
+                        }
                     } else if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10 {
-                        list.list7.DispatchMesh(1, 1, 1);
                         crate::host::frame_compiler::pod_record_dispatch_mesh(
                             list.id(),
                             pod_queue_id(list),
@@ -28183,13 +28375,15 @@ impl State {
                             1,
                             1,
                         );
+                        if !pod_skip_worker_com(list.id()) {
+                            list.list7.DispatchMesh(1, 1, 1);
+                        }
                     } else if let (Some(sig), Some(src_buf)) = (
                         ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw),
                         ID3D12Resource::from_raw_borrowed(&src_raw),
                     ) {
                         #[cfg(not(feature = "diagnostics"))]
                         list.note_program(|| format!("{} kind={kind} n=1", self.program_text("mdei_solo")));
-                        list.list.ExecuteIndirect(sig, 1, src_buf, d0_src_at, None, 0);
                         crate::host::frame_compiler::pod_record_execute_indirect(
                             list.id(),
                             pod_queue_id(list),
@@ -28199,11 +28393,9 @@ impl State {
                             d0_src_at,
                             None,
                         );
-                    } else {
-                        crate::host::frame_compiler::mark_pod_fallback_reason(
-                            list.id(),
-                            crate::host::frame_compiler::PodFallbackReason::Indirect,
-                        );
+                        if !pod_skip_worker_com(list.id()) {
+                            list.list.ExecuteIndirect(sig, 1, src_buf, d0_src_at, None, 0);
+                        }
                     }
                 }
             }
@@ -28213,6 +28405,7 @@ impl State {
 
         // Non-direct multi-draw MDEI runs compute gather inside `indirect.rs`; keep it fail-closed.
         if !direct {
+            // FN2-W1-INTEGRATE: call frame_compiler::pod_record_mdei_gather(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
             crate::host::frame_compiler::mark_pod_fallback_reason(
                 list.id(),
                 crate::host::frame_compiler::PodFallbackReason::Indirect,
@@ -28270,11 +28463,7 @@ impl State {
         unsafe {
             if direct {
                 let a0 = self.mdei_run.draws[0].direct_args;
-                if kind == 1 {
-                    list.list.DrawIndexedInstanced(a0[0], a0[1], a0[2], a0[3] as i32, a0[4]);
-                } else {
-                    list.list.DrawInstanced(a0[0], a0[1], a0[2], a0[3]);
-                }
+                let skip_com = pod_skip_worker_com(list.id());
                 crate::host::frame_compiler::pod_record_draw(
                     list.id(),
                     pod_queue_id(list),
@@ -28289,6 +28478,13 @@ impl State {
                         flags: u32::from(kind == 1),
                     },
                 );
+                if !skip_com {
+                    if kind == 1 {
+                        list.list.DrawIndexedInstanced(a0[0], a0[1], a0[2], a0[3] as i32, a0[4]);
+                    } else {
+                        list.list.DrawInstanced(a0[0], a0[1], a0[2], a0[3]);
+                    }
+                }
                 for idx in 1..n {
                     let d = &self.mdei_run.draws[idx];
                     for &(param, arg_kind, base_val) in &touched_descs[..touched_desc_n] {
@@ -28314,7 +28510,6 @@ impl State {
                             .iter()
                             .find(|&&(s, _)| s == slot)
                             .map_or(self.mdei_run.base_vbvs[usize::from(slot)], |&(_, v)| v);
-                        list.list.IASetVertexBuffers(u32::from(slot), Some(&[view]));
                         crate::host::frame_compiler::pod_record_vertex_buffers(
                             list.id(),
                             pod_queue_id(list),
@@ -28325,6 +28520,9 @@ impl State {
                                 stride_bytes: view.StrideInBytes,
                             }],
                         );
+                        if !skip_com {
+                            list.list.IASetVertexBuffers(u32::from(slot), Some(&[view]));
+                        }
                     }
                     if union_has_ibv {
                         let view = if d.ibv_idx != u16::MAX {
@@ -28332,7 +28530,6 @@ impl State {
                         } else {
                             self.mdei_run.base_ibv
                         };
-                        list.list.IASetIndexBuffer(Some(&view));
                         crate::host::frame_compiler::pod_record_index_buffer(
                             list.id(),
                             pod_queue_id(list),
@@ -28342,13 +28539,11 @@ impl State {
                                 format: view.Format.0 as u32,
                             },
                         );
+                        if !skip_com {
+                            list.list.IASetIndexBuffer(Some(&view));
+                        }
                     }
                     let a = d.direct_args;
-                    if kind == 1 {
-                        list.list.DrawIndexedInstanced(a[0], a[1], a[2], a[3] as i32, a[4]);
-                    } else {
-                        list.list.DrawInstanced(a[0], a[1], a[2], a[3]);
-                    }
                     crate::host::frame_compiler::pod_record_draw(
                         list.id(),
                         pod_queue_id(list),
@@ -28363,6 +28558,13 @@ impl State {
                             flags: u32::from(kind == 1),
                         },
                     );
+                    if !skip_com {
+                        if kind == 1 {
+                            list.list.DrawIndexedInstanced(a[0], a[1], a[2], a[3] as i32, a[4]);
+                        } else {
+                            list.list.DrawInstanced(a[0], a[1], a[2], a[3]);
+                        }
+                    }
                 }
             } else if corner_vpg != 0
                 && let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw)
@@ -28875,6 +29077,7 @@ impl State {
                     job_count,
                 };
                 if !direct {
+                // FN2-W1-INTEGRATE: call frame_compiler::pod_record_mdei_gather_chained(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
                 crate::host::frame_compiler::mark_pod_fallback_reason(
                     list.id(),
                     crate::host::frame_compiler::PodFallbackReason::Indirect,
@@ -29047,6 +29250,7 @@ impl State {
             self.mdei_run.prepass_pending = false;
             // Restore title graphics PSO after the pass-boundary compute gather; invalidate
             // compute root signature/args so any later compute work rebinds cleanly.
+            // FN2-W1-INTEGRATE: call frame_compiler::pod_record_hoist_pass_gathers(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
             crate::host::frame_compiler::mark_pod_fallback_reason(
                 list.id(),
                 crate::host::frame_compiler::PodFallbackReason::Indirect,
@@ -29114,8 +29318,6 @@ impl State {
                         self.program_text("mdei")
                     )
                 });
-                list.list
-                    .ExecuteIndirect(mdei_sig, n as u32, exec_buf, exec_off, None, 0);
                 if direct {
                     crate::host::frame_compiler::pod_record_execute_indirect(
                         list.id(),
@@ -29126,6 +29328,10 @@ impl State {
                         exec_off,
                         None,
                     );
+                }
+                if !direct || !pod_skip_worker_com(list.id()) {
+                    list.list
+                        .ExecuteIndirect(mdei_sig, n as u32, exec_buf, exec_off, None, 0);
                 }
             }
         }
@@ -29605,6 +29811,7 @@ impl State {
             return false;
         }
         // Always emit pending barriers before the single coalesced pre-pass gather.
+        // FN2-W1-INTEGRATE: call frame_compiler::pod_record_hoist_pass_gathers(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
         crate::host::frame_compiler::mark_pod_fallback_reason(
             list.id(),
             crate::host::frame_compiler::PodFallbackReason::Indirect,
@@ -30524,6 +30731,59 @@ unsafe fn emit_compute_uav_barrier7(list7: &ID3D12GraphicsCommandList7) {
     // SAFETY: caller ensures `list7` is open and `global` lives across the call.
     unsafe { list7.Barrier(&[group]) };
     crate::barriers::note_cbv_write_barrier();
+}
+
+/// Records an Enhanced compute-to-compute UAV barrier into POD (when active)
+/// and onto `list.list7` unless `pod_skip_worker_com` suppresses dual COM recording.
+#[inline]
+fn record_compute_uav_barrier7(list: &HostList) {
+    let sync = crate::barriers::SYNC_COMPUTE_SHADING;
+    let acc_before = crate::barriers::ACCESS_UNORDERED_ACCESS;
+    let acc_after =
+        crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_SHADER_RESOURCE;
+    let global = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(sync as i32),
+        SyncAfter: D3D12_BARRIER_SYNC(sync as i32),
+        AccessBefore: D3D12_BARRIER_ACCESS(acc_before as i32),
+        AccessAfter: D3D12_BARRIER_ACCESS(acc_after as i32),
+    };
+    crate::host::frame_compiler::pod_record_enhanced_barriers(
+        list.id(),
+        pod_queue_id(list),
+        &[global],
+        &[],
+    );
+    if !pod_skip_worker_com(list.id()) {
+        // SAFETY: open list.
+        unsafe { emit_compute_uav_barrier7(&list.list7) };
+    }
+}
+
+/// Zero-dual-COM worker seam (`FN2-GFX.1`): returns `true` when `list_id` is
+/// capturing into a POD-only `CmdSink` stream so worker threads skip live
+/// `ID3D12GraphicsCommandList` COM recording.
+#[inline(always)]
+fn pod_skip_worker_com(_list_id: u64) -> bool {
+    // FN2-W1-INTEGRATE: crate::host::cmd_sink::pod_only_active(_list_id)
+    false
+}
+
+/// Pure `FN2-MEM.5` PSO gate for `State::try_record_full_overwrite_draw`.
+#[inline]
+fn full_overwrite_pso_eligible(
+    alpha_blend: bool,
+    rt0_blend_enabled: bool,
+    logic_op_enabled: bool,
+    rt0_color_write_mask: u8,
+    no_depth_stencil_reject: bool,
+    no_shader_discard: bool,
+) -> bool {
+    !alpha_blend
+        && !rt0_blend_enabled
+        && !logic_op_enabled
+        && rt0_color_write_mask == 0xF
+        && no_depth_stencil_reject
+        && no_shader_discard
 }
 
 /// Outcome of [`State::try_emit_mdei_batch`].
@@ -33075,12 +33335,12 @@ fn pod_queue_id(list: &HostList) -> u32 {
 
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-    // SAFETY: an open list.
-    unsafe { list.list.RSSetViewports(viewports) };
-    if crate::host::frame_compiler::enabled() && !viewports.is_empty() {
+    let pod_on = crate::host::frame_compiler::enabled();
+    let pod_ok = !viewports.is_empty() && viewports.len() <= 16;
+    if pod_on && pod_ok {
         let mut pod = [crate::host::frame_compiler::ViewportPod::default(); 16];
-        let n = viewports.len().min(pod.len());
-        for (dst, src) in pod[..n].iter_mut().zip(&viewports[..n]) {
+        let n = viewports.len();
+        for (dst, src) in pod[..n].iter_mut().zip(viewports) {
             *dst = crate::host::frame_compiler::ViewportPod {
                 top_left_x: src.TopLeftX,
                 top_left_y: src.TopLeftY,
@@ -33091,10 +33351,17 @@ pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
             };
         }
         crate::host::frame_compiler::pod_record_viewports(list.id(), pod_queue_id(list), &pod[..n]);
+    } else if pod_on && !viewports.is_empty() {
+        // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
+    }
+    // SAFETY: an open list.
+    if !pod_ok || !pod_skip_worker_com(list.id()) {
+        unsafe { list.list.RSSetViewports(viewports) };
     }
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+    let pod_on = crate::host::frame_compiler::enabled();
     if infinite_gpu_sim() == InfiniteGpuSim::Tiny && !rects.is_empty() {
         let mut clamped = [RECT::default(); 16];
         let n = rects.len().min(clamped.len());
@@ -33106,9 +33373,7 @@ pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
                 bottom: src.top + (src.bottom - src.top).clamp(0, 64),
             };
         }
-        // SAFETY: an open list with clamped test-only scissor rects.
-        unsafe { list.list.RSSetScissorRects(&clamped[..n]) };
-        if crate::host::frame_compiler::enabled() {
+        if pod_on {
             let mut pod = [crate::host::frame_compiler::ScissorPod::default(); 16];
             for (dst, src) in pod[..n].iter_mut().zip(&clamped[..n]) {
                 *dst = crate::host::frame_compiler::ScissorPod {
@@ -33120,14 +33385,17 @@ pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
             }
             crate::host::frame_compiler::pod_record_scissors(list.id(), pod_queue_id(list), &pod[..n]);
         }
+        // SAFETY: an open list with clamped test-only scissor rects.
+        if !pod_skip_worker_com(list.id()) {
+            unsafe { list.list.RSSetScissorRects(&clamped[..n]) };
+        }
         return;
     }
-    // SAFETY: an open list.
-    unsafe { list.list.RSSetScissorRects(rects) };
-    if crate::host::frame_compiler::enabled() && !rects.is_empty() {
+    let pod_ok = !rects.is_empty() && rects.len() <= 16;
+    if pod_on && pod_ok {
         let mut pod = [crate::host::frame_compiler::ScissorPod::default(); 16];
-        let n = rects.len().min(pod.len());
-        for (dst, src) in pod[..n].iter_mut().zip(&rects[..n]) {
+        let n = rects.len();
+        for (dst, src) in pod[..n].iter_mut().zip(rects) {
             *dst = crate::host::frame_compiler::ScissorPod {
                 left: src.left,
                 top: src.top,
@@ -33136,25 +33404,35 @@ pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
             };
         }
         crate::host::frame_compiler::pod_record_scissors(list.id(), pod_queue_id(list), &pod[..n]);
+    } else if pod_on && !rects.is_empty() {
+        // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
+    }
+    // SAFETY: an open list.
+    if !pod_ok || !pod_skip_worker_com(list.id()) {
+        unsafe { list.list.RSSetScissorRects(rects) };
     }
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
-    // SAFETY: an open list.
-    unsafe { list.list.OMSetBlendFactor(factor) };
     crate::host::frame_compiler::pod_record_blend_factor(
         list.id(),
         pod_queue_id(list),
         factor.copied(),
     );
+    // SAFETY: an open list.
+    if !pod_skip_worker_com(list.id()) {
+        unsafe { list.list.OMSetBlendFactor(factor) };
+    }
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
-    // SAFETY: an open list.
-    unsafe { list.list.OMSetStencilRef(reference) };
     crate::host::frame_compiler::pod_record_stencil_ref(list.id(), pod_queue_id(list), reference);
+    // SAFETY: an open list.
+    if !pod_skip_worker_com(list.id()) {
+        unsafe { list.list.OMSetStencilRef(reference) };
+    }
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
@@ -33163,9 +33441,11 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         format!("DEPTH BOUNDS {min}..{max}")
     });
     if crate::host::host().is_some_and(|h| h.depth_bounds()) {
-        // SAFETY: an open list on a device that supports depth bounds; `list7` inherits `List1`.
-        unsafe { list.list7.OMSetDepthBounds(min, max) };
         crate::host::frame_compiler::pod_record_depth_bounds(list.id(), pod_queue_id(list), min, max);
+        // SAFETY: an open list on a device that supports depth bounds; `list7` inherits `List1`.
+        if !pod_skip_worker_com(list.id()) {
+            unsafe { list.list7.OMSetDepthBounds(min, max) };
+        }
     }
 }
 
@@ -33205,6 +33485,17 @@ pub(crate) fn shading_rate(list: &HostList, base: u32, combiners: Option<[u32; 2
 #[cfg(test)]
 mod retained_capacity_tests {
     use super::*;
+
+    #[test]
+    fn full_overwrite_pso_eligibility_checks_all_proof_flags() {
+        assert!(full_overwrite_pso_eligible(false, false, false, 0xF, true, true));
+        assert!(!full_overwrite_pso_eligible(true, false, false, 0xF, true, true));
+        assert!(!full_overwrite_pso_eligible(false, true, false, 0xF, true, true));
+        assert!(!full_overwrite_pso_eligible(false, false, true, 0xF, true, true));
+        assert!(!full_overwrite_pso_eligible(false, false, false, 0x7, true, true));
+        assert!(!full_overwrite_pso_eligible(false, false, false, 0xF, false, true));
+        assert!(!full_overwrite_pso_eligible(false, false, false, 0xF, true, false));
+    }
 
     #[test]
     fn retained_bytes_counts_state_and_nested_container_capacities() {
@@ -34537,6 +34828,7 @@ impl State {
         {
             // Disarm: `rr::hit::snapshot` owns invalidation on any failure path from here.
             rr_guard.0 = None;
+            // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
             crate::host::frame_compiler::mark_pod_fallback_reason(
                 list.id(),
                 crate::host::frame_compiler::PodFallbackReason::Other,
@@ -34658,6 +34950,7 @@ impl State {
         });
         let ran = gloss::record(list, size, depth, stencil, target, run_clamp);
         if ran {
+            // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
             crate::host::frame_compiler::mark_pod_fallback_reason(
                 list.id(),
                 crate::host::frame_compiler::PodFallbackReason::Other,
@@ -34711,6 +35004,7 @@ impl State {
         };
         let ran = crate::ambient::zero_distances(list, handle, [d.Width as u32, d.Height], share);
         if ran {
+            // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
             crate::host::frame_compiler::mark_pod_fallback_reason(
                 list.id(),
                 crate::host::frame_compiler::PodFallbackReason::Other,
@@ -34985,6 +35279,7 @@ impl State {
         };
         let ran = crate::ambient::after_light_records(list, &view, filled);
         if ran {
+            // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
             crate::host::frame_compiler::mark_pod_fallback_reason(
                 list.id(),
                 crate::host::frame_compiler::PodFallbackReason::Other,
@@ -35272,6 +35567,7 @@ impl State {
                 && of.Format.0 == 26
                 && crate::ambient::without_depth(list, image, [of.Width as u32, of.Height]);
             if ran {
+                // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
                 crate::host::frame_compiler::mark_pod_fallback_reason(
                     list.id(),
                     crate::host::frame_compiler::PodFallbackReason::Other,
@@ -35337,6 +35633,7 @@ impl State {
             stencil_at,
         });
         if ran {
+            // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
             crate::host::frame_compiler::mark_pod_fallback_reason(
                 list.id(),
                 crate::host::frame_compiler::PodFallbackReason::Other,
