@@ -504,12 +504,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
+        // The levels down, 0 to 3 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
+            "3" if s.target == Target::TextureDetail => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::TextureCache => match text.trim() {
@@ -2977,6 +2978,20 @@ mod floor_tests {
         assert_eq!(contents, "second");
         assert!(error.is_err());
         assert_eq!(entries, 3);
+    }
+
+    #[test]
+    fn sub_720p_16x9_resolutions_parse_from_settings_choices() {
+        let res = SETTINGS.iter().find(|s| s.key == "resolution").expect("resolution");
+        for (text, w, h) in [
+            ("1024x576", 1024, 576),
+            ("960x540", 960, 540),
+        ] {
+            let idx = super::parse(res, text)
+                .flatten()
+                .unwrap_or_else(|| panic!("{text} failed to parse"));
+            assert_eq!(size_of(res.choices[idx].value), (w, h));
+        }
     }
 
     #[test]

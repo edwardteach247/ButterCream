@@ -20,7 +20,7 @@ use super::*;
 
 const CLIFF_THRESHOLD: usize = 120 * HALF_REG;
 
-fn is_immutable_host_cbv_handle(m: &Module, mut v: V) -> bool {
+pub(super) fn is_immutable_host_cbv_handle(m: &Module, mut v: V) -> bool {
     let mut hops = 0usize;
     while let V::Inst(id) = v {
         if hops >= 4 {

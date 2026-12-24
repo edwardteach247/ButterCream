@@ -811,6 +811,13 @@ fn empty_block_ceiling(
     if f.budget != 0 && f.used > f.target() {
         return 0;
     }
+    if crate::texheap::is_ultra_low_vram_budget(f.budget) {
+        let target = f.target();
+        if target == 0 || (u128::from(f.used) * 100) >= (u128::from(target) * 75) {
+            return 0;
+        }
+        return block;
+    }
     let least = block.saturating_mul(2);
     let cap = if f.budget != 0 && f.budget <= (12u64 << 30) {
         (256u64 << 20).max(least)
@@ -857,7 +864,9 @@ fn finish_look_refresh(refresh: LookRefresh) {
                 }
             } else {
                 crate::texheap::maybe_trim_to_adaptive();
-                if f.used.saturating_add(crate::texheap::block_size()) <= f.target() {
+                let block = crate::texheap::block_size();
+                let margin = crate::texheap::refill_headroom_margin(block);
+                if f.used.saturating_add(block).saturating_add(margin) <= f.target() {
                     crate::texheap::notify_headroom();
                 }
             }
@@ -913,9 +922,12 @@ pub fn ask_texture_drop(levels: u32) {
     }
 }
 
-/// The most levels [`ask_texture_drop`] takes: the bands are four, and the
-/// coarsest stays.
-const MOST_TEXTURE_DROP: u32 = 2;
+/// The most levels [`ask_texture_drop`] takes: the bands are four (`0..=3`),
+/// and `band.saturating_sub(3)` keeps the coarsest band `0` (opt-in `3` is for
+/// 3–4 GB VRAM survival presets; default stays `0` / `"full"`).
+const MOST_TEXTURE_DROP: u32 = 3;
+/// Cap for automatic `LARP_THIN_FAR` pressure thinning (preserves finer near bands).
+const MOST_AUTO_TEXTURE_DROP: u32 = 2;
 
 /// The levels below the title's choice; read at every band the title
 /// chooses.
@@ -1425,7 +1437,7 @@ fn adaptive_drop(level: u32, band: u32) -> u32 {
             2 => 1,
             _ => 0,
         },
-        _ => if band <= 2 { MOST_TEXTURE_DROP } else { 1 },
+        _ => if band <= 2 { MOST_AUTO_TEXTURE_DROP } else { 1 },
     }
 }
 
@@ -2424,9 +2436,15 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         )
     });
     let compacted = crate::mips::compacted();
-    let compact_str = if compacted[0] > 0 || compacted[2] > 0 || compacted[3] > 0 {
+    let compact_tp = crate::mips::compact_two_phase_stats();
+    let compact_str = if compacted[0] > 0 || compacted[2] > 0 || compacted[3] > 0 || compact_tp[0] > 0 {
+        let tp_str = if compact_tp[0] > 0 {
+            format!(" (2p={}/{}/{})", compact_tp[0], compact_tp[1], compact_tp[2])
+        } else {
+            String::new()
+        };
         format!(
-            "; compacted: {} textures ({} MB), {} kept dropped, {} refused",
+            "; compacted: {} textures ({} MB){tp_str}, {} kept dropped, {} refused",
             compacted[0],
             mb(compacted[1]),
             compacted[2],
@@ -3140,6 +3158,34 @@ mod tests {
         // Tight or Critical OS commit trims ceiling to 0 immediately.
         assert_eq!(empty_block_ceiling(Some(f16), 0, BLK, CommitPressure::Tight), 0);
         assert_eq!(empty_block_ceiling(Some(f16), 0, BLK, CommitPressure::Critical), 0);
+    }
+
+    #[test]
+    fn empty_block_ceiling_ultra_low_vram_caps_at_one_block_and_drops_at_75pct() {
+        use super::{Figures, empty_block_ceiling};
+        use crate::commit_pressure::CommitPressure;
+        const MB: u64 = 1 << 20;
+        const BLK: u64 = 32 * MB;
+
+        // GTX 970M (2,564 MiB budget, target = 2,308 MiB, 75% of target = 1,731 MiB).
+        let budget = 2_564 * MB;
+        let target = Figures { budget, system: budget, used: 0 }.target();
+        assert_eq!(target, 2_308 * MB);
+        let under_75 = Figures { budget, system: budget, used: 1_730 * MB };
+        let at_75 = Figures { budget, system: budget, used: 1_731 * MB };
+        let low = Figures { budget, system: budget, used: 512 * MB };
+        assert_eq!(empty_block_ceiling(Some(low), 0, BLK, CommitPressure::Normal), BLK);
+        assert_eq!(empty_block_ceiling(Some(under_75), 0, BLK, CommitPressure::Normal), BLK);
+        assert_eq!(empty_block_ceiling(Some(at_75), 0, BLK, CommitPressure::Normal), 0);
+        assert_eq!(empty_block_ceiling(Some(low), 0, BLK, CommitPressure::Tight), 0);
+
+        // Exact 4,608 MiB boundary uses ultra-low tier; 4,609 MiB uses standard <=12 GiB tier.
+        let b_edge = 4_608 * MB;
+        let f_edge = Figures { budget: b_edge, system: b_edge, used: 512 * MB };
+        assert_eq!(empty_block_ceiling(Some(f_edge), 0, BLK, CommitPressure::Normal), BLK);
+        let b_above = 4_609 * MB;
+        let f_above = Figures { budget: b_above, system: b_above, used: 512 * MB };
+        assert_eq!(empty_block_ceiling(Some(f_above), 0, BLK, CommitPressure::Normal), 256 * MB);
     }
 
     #[test]

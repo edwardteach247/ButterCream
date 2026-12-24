@@ -1408,12 +1408,23 @@ impl Hosted {
         self.unlanded.store(value, std::sync::atomic::Ordering::Release);
     }
 
+    /// Submission number that carried this texture's first copy (`0` until sent).
+    #[inline]
+    pub(crate) fn sent_submission(&self) -> u64 {
+        self.sent.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Its drain is recorded: its copy went ahead of submission `number`'s
     /// lists (the first such number is kept).
     pub(crate) fn set_sent(&self, number: u64) {
-        let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
+        let _ = self.sent.compare_exchange(
+            0,
+            number,
+            std::sync::atomic::Ordering::Release,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.set_unlanded(false);
-        self.ready.store(true, Relaxed);
+        self.ready.store(true, std::sync::atomic::Ordering::Release);
         self.clear_early_counted();
     }
 
@@ -1422,7 +1433,7 @@ impl Hosted {
     /// before it has finished, and any async `COPY_STREAM` upload (`upload_fence`)
     /// has completed on the GPU.
     fn copied_before_any_reader(&self) -> bool {
-        let sent = self.sent.load(Relaxed);
+        let sent = self.sent.load(std::sync::atomic::Ordering::Acquire);
         if sent == 0 || crate::host::finished() + 1 < sent {
             return false;
         }
@@ -2634,6 +2645,19 @@ fn tex_pool_notify(pool: &'static TexPoolState, all: bool) {
     }
 }
 
+/// Default parallel texture detile/precreate worker count (`LARP_TEXTURE_THREADS`):
+/// - `<= 8T` (incl. 4C/8T Laptop-970M): `2` at normal priority (avoids `BELOW_NORMAL`
+///   priority-inversion `create_tex` lock stalls measured on 4C/8T Maxwell).
+/// - `9..=12T`: `3`, `>= 16T`: `4`.
+fn default_texture_threads(logical: usize) -> usize {
+    (logical / 4).clamp(2, 4)
+}
+
+#[inline]
+fn lower_texture_worker_priority(_logical: usize, _count: usize) -> bool {
+    false
+}
+
 fn tex_pool() -> Option<&'static TexPoolState> {
     static POOL: OnceLock<Option<&'static TexPoolState>> = OnceLock::new();
     *POOL.get_or_init(|| {
@@ -2642,7 +2666,8 @@ fn tex_pool() -> Option<&'static TexPoolState> {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 8))
-            .unwrap_or_else(|| (logical / 4).clamp(2, 4));
+            .unwrap_or_else(|| default_texture_threads(logical));
+        let lower_prio = lower_texture_worker_priority(logical, count);
         let unified = crate::encode::global_pool::is_installed();
         let max_drainers = if unified {
             unified_subsystem_drainer_cap(logical, crate::cpus::this_pc().fast_cores)
@@ -2670,6 +2695,16 @@ fn tex_pool() -> Option<&'static TexPoolState> {
         for i in 0..count {
             let work = move || {
                 crate::host::bulk_thread("textures");
+                #[cfg(windows)]
+                if lower_prio {
+                    // SAFETY: plain priority adjustment on our own worker thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                }
                 loop {
                     let task = {
                         let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -2691,7 +2726,11 @@ fn tex_pool() -> Option<&'static TexPoolState> {
             tracing::warn!("texture events: no texture worker threads, the drains read the textures' bytes");
             None
         } else {
-            tracing::info!(workers = spawned, "texture events: parallel detile workers started (LARP_TEXTURE_THREADS)");
+            tracing::info!(
+                workers = spawned,
+                below_normal = lower_prio,
+                "texture events: parallel detile workers started (LARP_TEXTURE_THREADS)"
+            );
             Some(pool)
         }
     })
@@ -5268,7 +5307,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
                 return effective_first != prev_first;
             }
         }
-        let waits = !hosted.is_virtual() && hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
+        let waits = !hosted.is_virtual() && hosted.sent_submission() == 0 && r.entries.contains_key(&handle);
         hosted.enter();
         let entry = Entry {
             key,
@@ -9024,6 +9063,16 @@ mod reading_and_filled_tests {
         assert_eq!(unified_subsystem_drainer_cap(24, 12), 3);
         assert_eq!(unified_subsystem_drainer_cap(32, 16), 4);
         assert_eq!(unified_subsystem_drainer_cap(4, 4), 1);
+        assert_eq!(default_texture_threads(4), 2);
+        assert_eq!(default_texture_threads(6), 2);
+        assert_eq!(default_texture_threads(8), 2);
+        assert_eq!(default_texture_threads(12), 3);
+        assert_eq!(default_texture_threads(16), 4);
+        assert_eq!(default_texture_threads(24), 4);
+        assert!(!lower_texture_worker_priority(4, 2));
+        assert!(!lower_texture_worker_priority(8, 3));
+        assert!(!lower_texture_worker_priority(12, 3));
+        assert!(!lower_texture_worker_priority(16, 4));
 
         const PRODUCERS: usize = 4;
         const PER_PRODUCER: usize = 250;

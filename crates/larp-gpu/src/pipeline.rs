@@ -313,6 +313,13 @@ pub(crate) fn evict_disk_backed() {
                 }
             }
         }
+        if let Some(Some((t, _))) = shader.legacy_corner.get() {
+            let n = t.dxil.evict_disk_backed();
+            if n > 0 {
+                freed_dxil += n;
+                n_dxil += 1;
+            }
+        }
     }
     if freed_containers + freed_dxil > 0 {
         tracing::info!(
@@ -324,6 +331,7 @@ pub(crate) fn evict_disk_backed() {
             "shaders: evicted disk-backed warmup payloads from RAM (LARP_KEEP_SHADER_RAM=1 to retain)"
         );
     }
+    crate::shader_cache::log_legacy_cache_stats();
     // Release warmup-linked mesh+pixel DXIL bytecodes held in `MESH_LINK_CACHE`.
     host::clear_mesh_link_cache();
     // V3-4.5: Unmap sealed `ID3D12PipelineLibrary1` shards post-warmup (`-532 MB` RAM/WS;
@@ -879,11 +887,19 @@ impl Shader {
                 {
                     return None;
                 }
-                let zone = larp_tracy::zone!("shader translation (legacy corner)", "{}", self.hash);
-                let res = larp_shader::emit::legacy::translate_corner_mesh(&container);
-                drop(zone);
+                let res = crate::shader_cache::legacy_corner_cached(
+                    &container,
+                    crate::legacy::compat().bary_mode,
+                    |bytes| {
+                        let zone = larp_tracy::zone!("shader translation (legacy corner)", "{}", self.hash);
+                        let corner = larp_shader::emit::legacy::translate_corner_mesh(bytes)
+                            .map_err(|e| e.to_string())?;
+                        drop(zone);
+                        Ok((corner.vertex, corner.vertices_per_group))
+                    },
+                );
                 match res {
-                    Ok(corner) => {
+                    Ok((vertex, vertices_per_group, cache_path)) => {
                         let used = parse_native_programs(&container)
                             .ok()
                             .and_then(|progs| {
@@ -894,7 +910,7 @@ impl Shader {
                             })
                             .unwrap_or_default();
                         let mut t = Translated {
-                            host: corner.vertex,
+                            host: vertex,
                             dxil: crate::memman::Spillable::empty(),
                             used,
                             stores: false,
@@ -907,8 +923,8 @@ impl Shader {
                             store_provenance: None,
                             plan: OnceLock::new(),
                         };
-                        t.seal_dxil(None);
-                        Some((t, corner.vertices_per_group))
+                        t.seal_dxil(cache_path);
+                        Some((t, vertices_per_group))
                     }
                     Err(why) => {
                         tracing::debug!(

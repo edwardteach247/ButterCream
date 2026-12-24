@@ -64,36 +64,130 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Heap sizes by kind, and the largest buffer cut from one (larger ones are
 /// committed, as before). All device-local (`Card*`), `ReadBack`, and `Shared`
-/// pools use 32 MiB heaps (or 16 MiB on `<10 GiB` cards when opt-in A/B
-/// `LARP_HEAP_SMALL_16MB=1` is set) so freeing bursts returns full heaps promptly
-/// instead of leaving 128 MiB heaps pinned by a single 64 KiB buffer; `Upload`
-/// uses 64 MiB heaps (two max-size 32 MiB upload buffers) to trim idle PC RAM
-/// slack while keeping zero upload-ring churn.
+/// pools use 32 MiB heaps by default so freeing bursts return full heaps
+/// promptly instead of leaving 128 MiB heaps pinned by a single 64 KiB buffer.
+/// On `ultra_low_vram` GPUs (`0 < budget <= 4,608 MiB`), card pools auto-select
+/// 8 MiB heaps (exact multiple of 4 MiB geometry chunks) unless overridden via
+/// `LARP_HEAP_SMALL_16MB=0` (32 MiB) or `LARP_HEAP_SMALL_16MB=1` (16 MiB, also
+/// opt-in on `> 4,608 MiB` GPUs). `Upload` uses 64 MiB heaps (two max-size
+/// 32 MiB upload buffers) to trim idle PC RAM slack with zero upload-ring churn.
 const HEAP_UPLOAD: u64 = 64 << 20;
 const HEAP_SMALL: u64 = 32 << 20;
 const HEAP_SMALL_LOW_VRAM: u64 = 16 << 20;
-/// `W14C-8` (`84-victory-ma b3816bd`): fixed 4 MiB RT tile heap size when
-/// opt-in `LARP_RT_TILES_4MB=1` is active (default OFF for A/B).
+const HEAP_SMALL_ULTRA_LOW_VRAM: u64 = 8 << 20;
+/// `W14C-8` (`84-victory-ma b3816bd`): fixed 4 MiB RT tile heap size.
+/// Auto-enabled on `ultra_low_vram` (`0 < budget <= 4,608 MiB`) unless
+/// `LARP_RT_TILES_4MB=0`; opt-in (`LARP_RT_TILES_4MB=1`) on larger GPUs.
 const FIXED_TILE_HEAP: u64 = 4 << 20;
 const MOST: u64 = 32 << 20;
 
-/// Opt-in A/B env flag (`LARP_RT_TILES_4MB=1`, default OFF) for 4 MiB fixed
-/// RT tile heaps (`W14C-8`, `84-victory-ma b3816bd`).
-pub(crate) fn rt_tiles_4mb_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_RT_TILES_4MB")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-        if on {
-            tracing::info!("heaps: 4 MiB fixed RT tile heaps enabled (LARP_RT_TILES_4MB=1)");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeapTierConfig {
+    ultra_low_vram: bool,
+    budget_mb: u64,
+    card_heap_bytes: u64,
+    rt_tiles_4mb: bool,
+}
+
+fn parse_env_tristate(val: Option<&str>) -> Option<bool> {
+    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// Pure resolver for card pool heap size (`Card`, `CardGeometry`,
+/// `CardTransient`, `CardPinned`, `CardUpload`).
+#[inline]
+const fn card_heap_bytes_for(ultra_low_vram: bool, env_override: Option<bool>) -> u64 {
+    match env_override {
+        Some(false) => HEAP_SMALL,
+        Some(true) => HEAP_SMALL_LOW_VRAM,
+        None if ultra_low_vram => HEAP_SMALL_ULTRA_LOW_VRAM,
+        None => HEAP_SMALL,
+    }
+}
+
+/// Pure resolver for `4 MiB` fixed RT tile heaps (`CardTilesFixed`).
+#[inline]
+const fn rt_tile_heap_4mb_for(ultra_low_vram: bool, env_override: Option<bool>) -> bool {
+    match env_override {
+        Some(v) => v,
+        None => ultra_low_vram,
+    }
+}
+
+fn card_heap_env_override() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| parse_env_tristate(std::env::var("LARP_HEAP_SMALL_16MB").ok().as_deref()))
+}
+
+fn rt_tiles_4mb_env_override() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| parse_env_tristate(std::env::var("LARP_RT_TILES_4MB").ok().as_deref()))
+}
+
+fn resolve_heap_tier(
+    figures: Option<crate::cardmem::Figures>,
+    card_env: Option<bool>,
+    rt_env: Option<bool>,
+) -> HeapTierConfig {
+    let budget = figures.map_or(0, |f| f.budget);
+    let ultra_low_vram = crate::texheap::is_ultra_low_vram_budget(budget);
+    HeapTierConfig {
+        ultra_low_vram,
+        budget_mb: budget >> 20,
+        card_heap_bytes: card_heap_bytes_for(ultra_low_vram, card_env),
+        rt_tiles_4mb: rt_tile_heap_4mb_for(ultra_low_vram, rt_env),
+    }
+}
+
+fn heap_tier() -> HeapTierConfig {
+    static CONFIG: OnceLock<HeapTierConfig> = OnceLock::new();
+    if let Some(&cfg) = CONFIG.get() {
+        return cfg;
+    }
+    let cached = crate::cardmem::cached_figures();
+    let host_ready = crate::host::host_if_initialized().is_some();
+    if cached.is_none() && !host_ready {
+        // Avoid spinning up D3D12 (or latching a pre-host fallback) in unit
+        // tests or early calls before `Host` finishes initializing.
+        return resolve_heap_tier(None, card_heap_env_override(), rt_tiles_4mb_env_override());
+    }
+    let figures = cached.or_else(crate::cardmem::figures);
+    *CONFIG.get_or_init(|| {
+        let cfg = resolve_heap_tier(figures, card_heap_env_override(), rt_tiles_4mb_env_override());
+        if cfg.ultra_low_vram || cfg.card_heap_bytes != HEAP_SMALL || cfg.rt_tiles_4mb {
+            let rt_tile_heap_mb = if cfg.rt_tiles_4mb {
+                FIXED_TILE_HEAP >> 20
+            } else {
+                cfg.card_heap_bytes >> 20
+            };
+            tracing::info!(
+                ultra_low_vram = cfg.ultra_low_vram,
+                budget_mb = cfg.budget_mb,
+                card_heap_mb = cfg.card_heap_bytes >> 20,
+                rt_tile_heap_mb,
+                "heaps: ultra_low_vram={} card_heap_mb={} rt_tile_heap_mb={}",
+                cfg.ultra_low_vram,
+                cfg.card_heap_bytes >> 20,
+                rt_tile_heap_mb
+            );
         }
-        on
+        cfg
     })
 }
 
+/// True when `4 MiB` fixed RT tile heaps (`W14C-8`, `84-victory-ma b3816bd`)
+/// are active (auto-enabled on `ultra_low_vram` unless `LARP_RT_TILES_4MB=0`;
+/// opt-in `=1` on `> 4,608 MiB` GPUs).
+pub(crate) fn rt_tiles_4mb_enabled() -> bool {
+    heap_tier().rt_tiles_4mb
+}
+
 /// Returns the heap `Kind` used for RT sparse/fixed tiles (`CardTilesFixed` when
-/// `LARP_RT_TILES_4MB=1`, else `Card`).
+/// `rt_tiles_4mb_enabled()` is true, else `Card`).
 #[inline]
 pub(crate) fn rt_tile_kind() -> Kind {
     if rt_tiles_4mb_enabled() {
@@ -103,29 +197,23 @@ pub(crate) fn rt_tile_kind() -> Kind {
     }
 }
 
-/// Opt-in A/B env flag (`LARP_HEAP_SMALL_16MB=1`, default OFF) for profiling
-/// 16 MiB small-card heaps on `<10 GiB` GPUs (`82-cal b1bbfdc`, vodka#3748).
-fn small_card_heap_16mb_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_HEAP_SMALL_16MB")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-        if on {
-            tracing::info!("heaps: 16 MiB small-card heaps enabled (LARP_HEAP_SMALL_16MB=1)");
-        }
-        on
-    })
-}
-
 #[inline]
-const fn heap_size_for(kind: usize, low_vram_16mb: bool) -> u64 {
+const fn heap_size_for_card_bytes(kind: usize, card_heap_bytes: u64) -> u64 {
     match kind {
         1 => HEAP_UPLOAD,
         8 => FIXED_TILE_HEAP,
-        _ if low_vram_16mb => HEAP_SMALL_LOW_VRAM,
+        0 | 4 | 5 | 6 | 7 => card_heap_bytes,
         _ => HEAP_SMALL,
     }
+}
+
+#[cfg(test)]
+#[inline]
+const fn heap_size_for(kind: usize, low_vram_16mb: bool) -> u64 {
+    heap_size_for_card_bytes(
+        kind,
+        card_heap_bytes_for(false, if low_vram_16mb { Some(true) } else { None }),
+    )
 }
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
@@ -247,13 +335,13 @@ fn note_upload_offer_deferred(empty_count: usize, cap: usize) -> u64 {
 const KINDS: usize = 10;
 
 #[inline]
-fn heap_size(kind: Kind) -> u64 {
+pub(crate) fn heap_size(kind: Kind) -> u64 {
     heap_size_idx(kind as usize)
 }
 
 #[inline]
 fn heap_size_idx(kind: usize) -> u64 {
-    heap_size_for(kind, is_card_idx(kind) && small_card_heap_16mb_on() && crate::cardmem::low_vram())
+    heap_size_for_card_bytes(kind, heap_tier().card_heap_bytes)
 }
 
 /// Largest single tile allocation (`bytes`) accepted by [`tiles`] for `kind`.
@@ -2306,6 +2394,94 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ultra_low_vram_auto_sizes_card_heaps_and_rt_tile_heaps_with_overrides() {
+        use crate::cardmem::Figures;
+        const MIB: u64 = 1 << 20;
+        let fig = |mb: u64| Figures { budget: mb * MIB, system: mb * MIB, used: 0 };
+
+        // Pure tristate parser.
+        assert_eq!(parse_env_tristate(None), None);
+        assert_eq!(parse_env_tristate(Some("")), None);
+        assert_eq!(parse_env_tristate(Some("maybe")), None);
+        for on in ["1", " on ", "TRUE", "Yes"] {
+            assert_eq!(parse_env_tristate(Some(on)), Some(true), "{on}");
+        }
+        for off in ["0", " off ", "FALSE", "No"] {
+            assert_eq!(parse_env_tristate(Some(off)), Some(false), "{off}");
+        }
+
+        // Pure card_heap_bytes_for / rt_tile_heap_4mb_for matrix.
+        assert_eq!(card_heap_bytes_for(true, None), 8 << 20);
+        assert_eq!(card_heap_bytes_for(true, Some(false)), 32 << 20);
+        assert_eq!(card_heap_bytes_for(true, Some(true)), 16 << 20);
+        assert_eq!(card_heap_bytes_for(false, None), 32 << 20);
+        assert_eq!(card_heap_bytes_for(false, Some(false)), 32 << 20);
+        assert_eq!(card_heap_bytes_for(false, Some(true)), 16 << 20);
+
+        assert!(rt_tile_heap_4mb_for(true, None));
+        assert!(!rt_tile_heap_4mb_for(true, Some(false)));
+        assert!(rt_tile_heap_4mb_for(true, Some(true)));
+        assert!(!rt_tile_heap_4mb_for(false, None));
+        assert!(!rt_tile_heap_4mb_for(false, Some(false)));
+        assert!(rt_tile_heap_4mb_for(false, Some(true)));
+
+        // Laptop-970M (3 GB, 2,488 MiB budget) and exact 4,608 MiB boundary.
+        for mb in [2_488, 4_608] {
+            let auto = resolve_heap_tier(Some(fig(mb)), None, None);
+            assert!(auto.ultra_low_vram, "{mb} MiB");
+            assert_eq!(auto.budget_mb, mb);
+            assert_eq!(auto.card_heap_bytes, 8 << 20);
+            assert_eq!(auto.card_heap_bytes % (4 << 20), 0);
+            assert_eq!(MOST.min(auto.card_heap_bytes), 8 << 20);
+            assert!(auto.rt_tiles_4mb);
+
+            // Kill-switch =0 restores 32 MiB card heaps and disables 4 MiB RT tile heaps.
+            let off = resolve_heap_tier(Some(fig(mb)), Some(false), Some(false));
+            assert!(off.ultra_low_vram);
+            assert_eq!(off.card_heap_bytes, 32 << 20);
+            assert!(!off.rt_tiles_4mb);
+
+            // Explicit =1 on ultra_low_vram selects 16 MiB card heaps (A/B vs 8 & 32).
+            let mid = resolve_heap_tier(Some(fig(mb)), Some(true), Some(true));
+            assert!(mid.ultra_low_vram);
+            assert_eq!(mid.card_heap_bytes, 16 << 20);
+            assert_eq!(mid.card_heap_bytes % (4 << 20), 0);
+            assert!(mid.rt_tiles_4mb);
+        }
+
+        // Just above threshold (4,609 MiB), low_vram 8 GB (7,162 MiB), high VRAM 12 GB (11,264 MiB),
+        // and unknown budget (0) stay 100% unchanged unless explicitly overridden.
+        for mb in [0, 4_609, 7_162, 11_264] {
+            let auto = resolve_heap_tier(Some(fig(mb)), None, None);
+            assert!(!auto.ultra_low_vram, "{mb} MiB");
+            assert_eq!(auto.card_heap_bytes, 32 << 20);
+            assert!(!auto.rt_tiles_4mb);
+
+            let opt_in = resolve_heap_tier(Some(fig(mb)), Some(true), Some(true));
+            assert!(!opt_in.ultra_low_vram, "{mb} MiB");
+            assert_eq!(opt_in.card_heap_bytes, 16 << 20);
+            assert_eq!(opt_in.card_heap_bytes % (4 << 20), 0);
+            assert!(opt_in.rt_tiles_4mb);
+        }
+        assert_eq!(resolve_heap_tier(None, None, None).card_heap_bytes, 32 << 20);
+        assert!(!resolve_heap_tier(None, None, None).rt_tiles_4mb);
+
+        // Verify per-kind sizing: only Card* shrink; Upload stays 64 MiB, ReadBack/Shared stay 32 MiB,
+        // CardTilesFixed stays 4 MiB, and every card pool remains a multiple of 4 MiB.
+        for card_bytes in [8 << 20, 16 << 20, 32 << 20] {
+            assert_eq!(card_bytes % (4 << 20), 0);
+            for k in [Kind::Card, Kind::CardGeometry, Kind::CardTransient, Kind::CardPinned, Kind::CardUpload] {
+                assert_eq!(heap_size_for_card_bytes(k as usize, card_bytes), card_bytes);
+                assert_eq!(heap_size_for_card_bytes(k as usize, card_bytes) % (4 << 20), 0);
+            }
+            assert_eq!(heap_size_for_card_bytes(Kind::Upload as usize, card_bytes), 64 << 20);
+            assert_eq!(heap_size_for_card_bytes(Kind::ReadBack as usize, card_bytes), 32 << 20);
+            assert_eq!(heap_size_for_card_bytes(Kind::Shared as usize, card_bytes), 32 << 20);
+            assert_eq!(heap_size_for_card_bytes(Kind::CardTilesFixed as usize, card_bytes), 4 << 20);
+        }
+    }
 
     #[test]
     fn card_pools_are_segregated_and_fit_most() {

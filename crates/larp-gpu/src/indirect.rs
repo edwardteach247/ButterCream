@@ -60,7 +60,10 @@ cbuffer Record : register(b0) {
     // DispatchMesh (x > 0, 0, 0) -> (x, 1, 1) (`WL-A7`, `66-native-runtime-amd`
     // `e84e67cc`). Bit 8: Tier-A Corner Mesh 3-dword `[gx, gy, gz]` -> 4-dword
     // `D3D12_DRAW_ARGUMENTS` `[verts_per_group, gx, 0, 0]` (`NM-2c`; uses bit 8
-    // because bits 6 and 7 are already assigned).
+    // because bits 6 and 7 are already assigned). Bit 10: budget-free Tier-A
+    // Corner Mesh fast rewrite (paired with bit 8, skips `budget` atomics and
+    // group sync while keeping `count_buf`, `MAX_MESH_1D`, 1D normalization, and
+    // a per-record `verts_per_group * gx <= BUDGET` TDR guard).
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -155,6 +158,37 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     dst_args[dst_at + off] = src_args[src_at + off];
                 }
             }
+        }
+        return;
+    }
+    // Bit 8 + Bit 10 (uniform across the dispatch): Tier-A Corner Mesh fast
+    // rewrite without cross-dispatch budget atomics or group sync. Still
+    // validates `count_buf`, `MAX_MESH_1D`, 1D normalization (`64u`/`128u`), and
+    // per-record `verts_per_group * gx <= BUDGET` so garbage records cannot TDR.
+    if ((has_count & 1280u) == 1280u) {
+        if ((has_count & 1u) != 0) {
+            eff_count = min(eff_count, count_buf[count_offset / 4u]);
+        }
+        if (id.x < eff_count) {
+            uint stride_words = stride / 4u;
+            uint src_at = (args_offset / 4u) + id.x * stride_words;
+            uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+            if (g.x > MAX_MESH_1D || verts_per_group == 0u || g.x > (BUDGET / max(verts_per_group, 1u))) {
+                g = uint3(0u, 0u, 0u);
+            } else if ((has_count & 64u) != 0 && g.x != 0u) {
+                g = uint3(g.x, 1u, 1u);
+            } else if ((has_count & 128u) != 0 && g.x != 0u && g.y == 0u && g.z == 0u) {
+                g = uint3(g.x, 1u, 1u);
+            } else if (g.y == 0u || g.z == 0u) {
+                g = uint3(0u, 0u, 0u);
+            }
+            uint draw_at = id.x * 4u;
+            uint gx = g.x;
+            uint vpg = (gx == 0u) ? 0u : verts_per_group;
+            dst_args[draw_at] = vpg;
+            dst_args[draw_at + 1u] = gx;
+            dst_args[draw_at + 2u] = 0u;
+            dst_args[draw_at + 3u] = 0u;
         }
         return;
     }
@@ -554,17 +588,21 @@ fn parse_bool_default_on(value: Option<&str>) -> bool {
     })
 }
 
+fn max_mesh_1d_define() -> std::ffi::CString {
+    std::ffi::CString::new(format!(
+        "{}u",
+        crate::hostcaps::max_1d_dispatch_mesh_size().max(PART)
+    ))
+    .unwrap_or_else(|_| std::ffi::CString::new("65535u").unwrap())
+}
+
 fn compile_source(
     source: &str,
     fits: bool,
     diag_stats: bool,
     single_record: bool,
 ) -> Result<ID3DBlob, (windows::core::Error, Option<String>)> {
-    let max_mesh_str = std::ffi::CString::new(format!(
-        "{}u",
-        crate::hostcaps::max_1d_dispatch_mesh_size().max(PART)
-    ))
-    .unwrap_or_else(|_| std::ffi::CString::new("65535u").unwrap());
+    let max_mesh_str = max_mesh_1d_define();
     let defines = [
         D3D_SHADER_MACRO {
             Name: s!("FITS"),
@@ -1000,6 +1038,341 @@ pub(crate) const CORNER_MESH_EXPAND: u32 = 256;
 /// `D3D12_DISPATCH_ARGUMENTS` `[gx, 1, 1, 0]` at +0 and `D3D12_DRAW_ARGUMENTS`
 /// `[verts_per_group, gx, 0, 0]` at +16, clamping `gx <= max_groups`.
 pub(crate) const EXPANDED_MESH_INDIRECT: u32 = 512;
+/// Fast Tier-A Corner Mesh rewrite without cross-dispatch `budget` atomics or
+/// group sync (`LARP_CORNER_INDIRECT_OPT`, default ON; paired with
+/// [`CORNER_MESH_EXPAND`]).
+pub(crate) const CORNER_MESH_NO_BUDGET: u32 = 1024;
+
+static CORNER_TOPO_ELIDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORNER_INDIRECT_CACHE_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CORNER_INDIRECT_NO_BUDGET: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CORNER_MDEI_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORNER_MDEI_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORNER_PREPASS_BATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CORNER_PREPASS_SOLO_DRAWS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CORNER_PREPASS_MDEI_DRAWS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CORNER_PREPASS_STATE_SKIPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CORNER_PREPASS_ROOT_ARG_SKIPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Stage 0 rejection counters explaining why a `corner_mdei` draw did not enter `PrePass`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum CornerPrepassReject {
+    Drawn = 0,
+    Epoch = 1,
+    KillOrUav = 2,
+    StateExtra = 3,
+    StateWords = 4,
+    StateVpSc = 5,
+    StateVrsDirty = 6,
+    StateQueue = 7,
+    StateOther = 8,
+    Stage = 9,
+}
+
+const CORNER_PREPASS_REJECT_COUNT: usize = 10;
+static CORNER_PREPASS_REJECTS: [std::sync::atomic::AtomicU64; CORNER_PREPASS_REJECT_COUNT] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Burn-in kill-switch for hoisting `CornerVs` indirect arg-expansion (both solo
+/// `n == 1` and multi-draw `n >= 2`) into `PrePass` / `PassGatherBatch`
+/// (`LARP_CORNER_PREPASS=0|off|false|no` disables; default ON when
+/// [`corner_mdei_enabled`] and [`mdei_pass_hoist_enabled`]).
+#[inline(always)]
+pub(crate) fn corner_prepass_enabled() -> bool {
+    if !corner_mdei_enabled() || !mdei_pass_hoist_enabled() {
+        return false;
+    }
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on =
+                parse_bool_default_on(std::env::var("LARP_CORNER_PREPASS").ok().as_deref());
+            tracing::info!(
+                on,
+                "indirect: hoist CornerVs arg-expand into PrePass (LARP_CORNER_PREPASS, Cycle 6C)"
+            );
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+/// Burn-in kill-switch for diff-skipping redundant D3D12 state and root-arg
+/// rebinds between consecutive entries in `flush_prepass_queue_inner`
+/// (`LARP_PREPASS_DIFF_REBIND=0|off|false|no` restores unconditional rebinds; default ON).
+#[inline(always)]
+pub(crate) fn prepass_diff_rebind_enabled() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = parse_bool_default_on(
+                std::env::var("LARP_PREPASS_DIFF_REBIND").ok().as_deref(),
+            );
+            tracing::info!(
+                on,
+                "indirect: diff-skip redundant PrePass state/root rebinds (LARP_PREPASS_DIFF_REBIND, Cycle 8)"
+            );
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+/// Default ON (`LARP_CORNER_MDEI=0|off|false|no` restores per-draw `CornerVs`
+/// indirect expansion). Requires [`corner_indirect_opt_enabled`] and [`mdei_enabled`].
+#[inline(always)]
+pub(crate) fn corner_mdei_enabled() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on =
+                parse_bool_default_on(std::env::var("LARP_CORNER_MDEI").ok().as_deref());
+            tracing::info!(
+                on,
+                "indirect: batched CornerVs arg-expand MDEI (LARP_CORNER_MDEI)"
+            );
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+/// Default ON (`LARP_CORNER_INDIRECT_OPT=0|off|false|no` disables both the
+/// same-list MRU cache and budget-free `CORNER_MESH_NO_BUDGET` clamp fast path).
+#[inline(always)]
+pub(crate) fn corner_indirect_opt_enabled() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = parse_bool_default_on(
+                std::env::var("LARP_CORNER_INDIRECT_OPT").ok().as_deref(),
+            );
+            tracing::info!(
+                on,
+                "indirect: corner mesh MRU cache & budget-free rewrite (LARP_CORNER_INDIRECT_OPT)"
+            );
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+/// Stage 0 counter: redundant `IASetPrimitiveTopology(TRIANGLELIST)` elided on `CornerVs`.
+#[inline]
+pub(crate) fn note_corner_topo_elided() {
+    let n = CORNER_TOPO_ELIDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(500_000) {
+        report_corner_indirect_stats();
+    }
+}
+
+/// Stage 0 counter: indirect `CornerVs` same-list MRU cache hits.
+#[inline]
+pub(crate) fn note_corner_indirect_cache_hit() {
+    let n = CORNER_INDIRECT_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(500_000) {
+        report_corner_indirect_stats();
+    }
+}
+
+/// Stage 0 counter: indirect `CornerVs` expansions routed via budget-free `CORNER_MESH_NO_BUDGET`.
+#[inline]
+pub(crate) fn note_corner_indirect_no_budget() {
+    let n = CORNER_INDIRECT_NO_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(500_000) {
+        report_corner_indirect_stats();
+    }
+}
+
+/// Stage 0 counter: batched `CornerVs` MDEI gather dispatches and draws compacted.
+#[inline]
+pub(crate) fn note_corner_mdei_batch(draws: u64) {
+    let b = CORNER_MDEI_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    CORNER_MDEI_DRAWS.fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+    if b == 1 || b.is_multiple_of(50_000) {
+        report_corner_indirect_stats();
+    }
+}
+
+/// Snapshot of `(corner_topo_elided, corner_indirect_cache_hits, corner_indirect_no_budget)`.
+pub(crate) fn corner_indirect_stats() -> (u64, u64, u64) {
+    (
+        CORNER_TOPO_ELIDED.load(std::sync::atomic::Ordering::Relaxed),
+        CORNER_INDIRECT_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        CORNER_INDIRECT_NO_BUDGET.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Snapshot of `(corner_mdei_batches, corner_mdei_draws)`.
+pub(crate) fn corner_mdei_stats() -> (u64, u64) {
+    (
+        CORNER_MDEI_BATCHES.load(std::sync::atomic::Ordering::Relaxed),
+        CORNER_MDEI_DRAWS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Stage 0 counter: `PrePass` hoisted gather batches containing `CornerVs` draws,
+/// plus total solo (`n == 1`) and multi-draw MDEI (`n >= 2`) `CornerVs` draws hoisted.
+#[inline]
+pub(crate) fn note_corner_prepass_batch(solo_draws: u64, mdei_draws: u64) {
+    if solo_draws == 0 && mdei_draws == 0 {
+        return;
+    }
+    let b = CORNER_PREPASS_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if solo_draws > 0 {
+        CORNER_PREPASS_SOLO_DRAWS.fetch_add(solo_draws, std::sync::atomic::Ordering::Relaxed);
+    }
+    if mdei_draws > 0 {
+        CORNER_PREPASS_MDEI_DRAWS.fetch_add(mdei_draws, std::sync::atomic::Ordering::Relaxed);
+    }
+    if b == 1 || b.is_multiple_of(50_000) {
+        report_corner_indirect_stats();
+    }
+}
+
+/// Snapshot of `(corner_prepass_batches, corner_prepass_solo_draws, corner_prepass_mdei_draws)`.
+pub(crate) fn corner_prepass_stats() -> (u64, u64, u64) {
+    (
+        CORNER_PREPASS_BATCHES.load(std::sync::atomic::Ordering::Relaxed),
+        CORNER_PREPASS_SOLO_DRAWS.load(std::sync::atomic::Ordering::Relaxed),
+        CORNER_PREPASS_MDEI_DRAWS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Stage 0 counter: D3D12 state and graphics root-arg rebinds skipped by
+/// `LARP_PREPASS_DIFF_REBIND` inside `flush_prepass_queue_inner`.
+#[inline]
+pub(crate) fn note_corner_prepass_rebind_skips(state_skips: u64, root_arg_skips: u64) {
+    if state_skips > 0 {
+        CORNER_PREPASS_STATE_SKIPS.fetch_add(state_skips, std::sync::atomic::Ordering::Relaxed);
+    }
+    if root_arg_skips > 0 {
+        CORNER_PREPASS_ROOT_ARG_SKIPS
+            .fetch_add(root_arg_skips, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Snapshot of `(corner_prepass_state_skips, corner_prepass_root_arg_skips)`.
+pub(crate) fn corner_prepass_rebind_skip_stats() -> (u64, u64) {
+    (
+        CORNER_PREPASS_STATE_SKIPS.load(std::sync::atomic::Ordering::Relaxed),
+        CORNER_PREPASS_ROOT_ARG_SKIPS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Stage 0 counter: records why a `corner_mdei` draw did not enter `PrePass`.
+#[inline]
+pub(crate) fn note_corner_prepass_reject(reason: CornerPrepassReject) {
+    let n = CORNER_PREPASS_REJECTS[reason as usize]
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    if n == 1 || n.is_multiple_of(500_000) {
+        report_corner_indirect_stats();
+    }
+}
+
+/// Snapshot of rejection counts indexed by [`CornerPrepassReject`] `as usize`.
+pub(crate) fn corner_prepass_reject_stats() -> [u64; CORNER_PREPASS_REJECT_COUNT] {
+    std::array::from_fn(|i| CORNER_PREPASS_REJECTS[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn report_corner_indirect_stats() {
+    let (corner_topo_elided, corner_indirect_cache_hits, corner_indirect_no_budget) =
+        corner_indirect_stats();
+    let (corner_mdei_batches, corner_mdei_draws) = corner_mdei_stats();
+    let (corner_prepass_batches, corner_prepass_solo_draws, corner_prepass_mdei_draws) =
+        corner_prepass_stats();
+    let (corner_prepass_state_skips, corner_prepass_root_arg_skips) =
+        corner_prepass_rebind_skip_stats();
+    let rej = corner_prepass_reject_stats();
+    tracing::info!(
+        corner_topo_elided,
+        corner_indirect_cache_hits,
+        corner_indirect_no_budget,
+        corner_mdei_batches,
+        corner_mdei_draws,
+        corner_prepass_batches,
+        corner_prepass_solo_draws,
+        corner_prepass_mdei_draws,
+        corner_prepass_state_skips,
+        corner_prepass_root_arg_skips,
+        corner_prepass_rej_drawn = rej[CornerPrepassReject::Drawn as usize],
+        corner_prepass_rej_epoch = rej[CornerPrepassReject::Epoch as usize],
+        corner_prepass_rej_kill = rej[CornerPrepassReject::KillOrUav as usize],
+        corner_prepass_rej_state_extra = rej[CornerPrepassReject::StateExtra as usize],
+        corner_prepass_rej_state_words = rej[CornerPrepassReject::StateWords as usize],
+        corner_prepass_rej_state_vp_sc = rej[CornerPrepassReject::StateVpSc as usize],
+        corner_prepass_rej_state_vrs_dirty = rej[CornerPrepassReject::StateVrsDirty as usize],
+        corner_prepass_rej_state_queue = rej[CornerPrepassReject::StateQueue as usize],
+        corner_prepass_rej_state_other = rej[CornerPrepassReject::StateOther as usize],
+        corner_prepass_rej_stage = rej[CornerPrepassReject::Stage as usize],
+        "corner mesh indirect opt counters (LARP_CORNER_INDIRECT_OPT / LARP_CORNER_MDEI / LARP_CORNER_PREPASS)"
+    );
+}
+
+#[inline]
+const fn corner_mesh_expand_how(no_budget: bool) -> u32 {
+    if no_budget {
+        CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET | ONE_DIM_MESH
+    } else {
+        CORNER_MESH_EXPAND | ONE_DIM_MESH
+    }
+}
 
 /// Packs `(verts_per_group, max_groups)` into `verts_per_group` root constant for
 /// [`EXPANDED_MESH_INDIRECT`]: low 12 bits hold `verts_per_group` (`<= 3,069`),
@@ -1157,9 +1530,25 @@ pub(crate) fn rewrite_corner_mesh_record(
     [verts_per_group, gx, 0, 0]
 }
 
+/// Pure reference model of `CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET` matching
+/// `SOURCE`'s `has_count & 1280u == 1280u` branch word-for-word.
+#[cfg(test)]
+pub(crate) fn rewrite_corner_mesh_no_budget_record(
+    src: [u32; 3],
+    verts_per_group: u32,
+    max_mesh_1d: u32,
+    one_dim_x: bool,
+) -> [u32; 4] {
+    const BUDGET: u32 = 1u32 << 29;
+    let over_record_cap =
+        verts_per_group == 0 || src[0] > (BUDGET / verts_per_group.max(1));
+    rewrite_corner_mesh_record(src, verts_per_group, max_mesh_1d, over_record_cap, one_dim_x)
+}
+
 /// Records, in `list`, a `cs_5_1` clamp+rewrite pass converting `records` 3-dword mesh
-/// records `[gx, gy, gz]` (respecting `count_buf` and the per-list budget) into 4-dword
-/// `D3D12_DRAW_ARGUMENTS` `[verts_per_group, clamped_gx, 0, 0]` (`NM-2c`).
+/// records `[gx, gy, gz]` (respecting `count_buf`, `MAX_MESH_1D`, and per-record or
+/// per-list budget limits) into 4-dword `D3D12_DRAW_ARGUMENTS`
+/// `[verts_per_group, clamped_gx, 0, 0]` (`NM-2c`).
 pub(crate) fn expand_corner_mesh_draw(
     list: &HostList,
     src: (&ID3D12Resource, u64),
@@ -1173,9 +1562,23 @@ pub(crate) fn expand_corner_mesh_draw(
     if records == 0 || verts_per_group == 0 {
         return None;
     }
-    let (c, budget) = (clamp()?, list.budget()?);
+    let no_budget = !cfg!(feature = "diagnostics") && corner_indirect_opt_enabled();
+    let how = corner_mesh_expand_how(no_budget);
+    let c = clamp()?;
     let dst_bytes = u64::from(records).checked_mul(16)?;
     let (dst, at) = list.indirect_slot(dst_bytes)?;
+    let budget = if no_budget {
+        debug_assert!(!clamp_uses_budget(how));
+        note_corner_indirect_no_budget();
+        // Neither `SOURCE` (`has_count & 1280u == 1280u`) nor the caller reads or
+        // writes `budget` (`u1`) on this path. Bind the live 4B-aligned scratch UAV
+        // address instead of calling `list.budget()` to avoid `WriteBufferImmediate`,
+        // legacy transitions, and list-close GPU->CPU budget readback copies.
+        // SAFETY: `dst` is a live device-local scratch UAV buffer returned by `indirect_slot`.
+        unsafe { dst.GetGPUVirtualAddress() }.checked_add(at)?
+    } else {
+        list.budget()?
+    };
     clamp_into_at_with_verts(
         list,
         c,
@@ -1184,7 +1587,7 @@ pub(crate) fn expand_corner_mesh_draw(
         src,
         count,
         spec,
-        CORNER_MESH_EXPAND | ONE_DIM_MESH,
+        how,
         verts_per_group,
     )
     .then_some((dst, at))
@@ -1221,13 +1624,15 @@ pub(crate) fn corner_mesh_draw_signature() -> Option<&'static ID3D12CommandSigna
 }
 
 /// Whether clamp mode `how` reads or writes the per-`HostList` `budget` UAV (`u1`).
-/// Zero-GS `TOPO(19)` rect expansion (`RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED`)
-/// returns before touching `budget` in both `SOURCE` and Work Graphs
-/// `IndirectClampSplitNode`, so skipping `HostList::budget()` eliminates lazy
+/// Zero-GS `TOPO(19)` rect expansion (`RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED`) and
+/// budget-free Tier-A Corner Mesh expansion (`CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET`)
+/// return before touching `budget`, so skipping `HostList::budget()` eliminates lazy
 /// `WriteBufferImmediate` + legacy `ResourceBarrier` + list-close readback copies.
 #[inline]
 pub(crate) const fn clamp_uses_budget(how: u32) -> bool {
     (how & (RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED)) == 0
+        && (how & (CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET))
+            != (CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET)
 }
 
 /// Scales a console `TOPO(19)` (`RECTANGLES`) vertex/index count or start offset
@@ -1917,6 +2322,64 @@ pub(crate) fn mdei_compute_enabled() -> bool {
     init()
 }
 
+#[inline]
+fn parse_bool_default_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+/// Whether native `DISPATCH_MESH` MDEI is opted in on AMD GPUs (`LARP_AMD_MESH_MDEI`,
+/// default OFF; `1|on|true|yes` enables for live testing on RDNA).
+#[inline(always)]
+pub(crate) fn amd_mesh_mdei_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = parse_bool_default_off(std::env::var("LARP_AMD_MESH_MDEI").ok().as_deref());
+            tracing::info!(
+                on,
+                "indirect: native mesh MDEI on AMD (LARP_AMD_MESH_MDEI, Cycle 12 default OFF)"
+            );
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    init()
+}
+
+/// Stage 0 counter for native mesh MDEI candidates gated off on AMD when
+/// `LARP_AMD_MESH_MDEI` is unset/false.
+static AMD_MESH_MDEI_GATED_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Records one native mesh MDEI batch gated off on AMD, logging once on hit #1.
+#[inline(always)]
+pub(crate) fn note_amd_mesh_mdei_gated() {
+    let prev = AMD_MESH_MDEI_GATED_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if prev == 0 {
+        amd_mesh_mdei_gated_log_once();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn amd_mesh_mdei_gated_log_once() {
+    tracing::info!(
+        amd_mesh_mdei_gated = 1u64,
+        "indirect: amd_mesh_mdei_gated skipped native mesh MDEI batch on AMD (set LARP_AMD_MESH_MDEI=1 to opt in)"
+    );
+}
+
 /// `V3-4.2`: In-line mid-list `gather_cs` mode (`LARP_MDEI_INLINE`):
 /// - `0` / `off` (DEFAULT): Pure prelude-hoisted MDEI + range-exact `written_ranges`
 ///   + `IBV`/`VBV`/`CBV`/`UAV`/`SRV`/`CONSTANT` signatures. Profile-first 4-Bucket
@@ -2212,61 +2675,72 @@ struct MdeiRings {
 unsafe impl Send for MdeiRings {}
 unsafe impl Sync for MdeiRings {}
 
+/// Effective MDEI ring capacity (power-of-two multiple of `4 MiB`):
+/// caps to `card_heap_bytes` so `heaps::buffer(Kind::Card, ...)` never silently
+/// returns `None` on `ultra_low_vram` (`8 MiB` heaps) or `LARP_HEAP_SMALL_16MB=1`
+/// (`16 MiB` heaps), while saving `24 MiB` of VRAM on `<= 4 GB` cards.
+#[inline]
+const fn mdei_ring_bytes_for(card_heap_bytes: u64) -> u64 {
+    const MIN_RING: u64 = 4 << 20;
+    if card_heap_bytes >= MDEI_RING_BYTES {
+        MDEI_RING_BYTES
+    } else if card_heap_bytes >= MIN_RING {
+        card_heap_bytes
+    } else {
+        MIN_RING
+    }
+}
+
 fn mdei_rings() -> Option<&'static MdeiRings> {
     static RINGS: std::sync::OnceLock<Option<MdeiRings>> = std::sync::OnceLock::new();
     RINGS
         .get_or_init(|| {
-            let device = &host()?.device;
+            let h = host()?;
+            let device = &h.device;
+            let ring_bytes = mdei_ring_bytes_for(crate::heaps::heap_size(crate::heaps::Kind::Card));
             let dst_buf = crate::heaps::buffer(
                 device,
                 crate::heaps::Kind::Card,
                 crate::hostmem::Pool::Bind,
-                MDEI_RING_BYTES,
+                ring_bytes,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            )?;
-            crate::host::name(&dst_buf, || format!("mdei dst ring {MDEI_RING_BYTES:#x}"));
+            )
+            .or_else(|| h.uav_buffer(crate::hostmem::Pool::Bind, ring_bytes))?;
+            crate::host::name(&dst_buf, || format!("mdei dst ring {ring_bytes:#x}"));
             // Wave D.3: promote `MdeiRings::upload_buf` to ReBAR `GPU_UPLOAD` VRAM
             // (`host.card_mapped_buffer`, `COMMON` state with implicit promote/decay
             // to `INDIRECT_ARGUMENT`/`NON_PIXEL_SHADER_RESOURCE`) so Direct MDEI
             // `ExecuteIndirect(N)` and prelude gathers read local VRAM instead of PCIe.
             let (upload_buf, mapped_ptr) = if let Some((buf, ptr)) =
-                host()?.card_mapped_buffer(crate::hostmem::Pool::Bind, MDEI_RING_BYTES)
+                h.card_mapped_buffer(crate::hostmem::Pool::Bind, ring_bytes)
             {
-                crate::host::name(&buf, || format!("mdei gpu-upload ring {MDEI_RING_BYTES:#x}"));
+                crate::host::name(&buf, || format!("mdei gpu-upload ring {ring_bytes:#x}"));
                 (buf, ptr.cast::<u32>())
             } else {
-                let upload_buf = crate::heaps::buffer(
-                    device,
-                    crate::heaps::Kind::Upload,
-                    crate::hostmem::Pool::Bind,
-                    MDEI_RING_BYTES,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    D3D12_RESOURCE_FLAG_NONE,
-                )?;
-                crate::host::name(&upload_buf, || format!("mdei upload ring {MDEI_RING_BYTES:#x}"));
-                let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
-                // SAFETY: upload heap buffer supports persistent write-only CPU mapping.
-                unsafe {
-                    upload_buf
-                        .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut mapped))
-                        .ok()?;
-                }
-                if mapped.is_null() {
+                let (upload_buf, ptr) =
+                    h.upload_buffer(crate::hostmem::Pool::Bind, ring_bytes)?;
+                if ptr.is_null() {
                     return None;
                 }
-                (upload_buf, mapped.cast::<u32>())
+                crate::host::name(&upload_buf, || format!("mdei upload ring {ring_bytes:#x}"));
+                (upload_buf, ptr.cast::<u32>())
             };
             // SAFETY: live D3D12 buffer.
             let upload_gpu = unsafe { upload_buf.GetGPUVirtualAddress() };
+            tracing::info!(
+                ring_mb = ring_bytes >> 20,
+                card_heap_mb = crate::heaps::heap_size(crate::heaps::Kind::Card) >> 20,
+                "mdei: allocated command rings"
+            );
             Some(MdeiRings {
                 dst_buf,
-                dst_cap: MDEI_RING_BYTES,
+                dst_cap: ring_bytes,
                 dst_ring: GuardedRing::new(),
                 upload_buf,
                 upload_ptr: mapped_ptr,
                 upload_gpu,
-                upload_cap: MDEI_RING_BYTES,
+                upload_cap: ring_bytes,
                 upload_ring: GuardedRing::new(),
             })
         })
@@ -2497,6 +2971,181 @@ struct MdeiGather {
 unsafe impl Send for MdeiGather {}
 unsafe impl Sync for MdeiGather {}
 
+/// SM 5.1 HLSL compute shader combining `MDEI_GATHER_SOURCE` prefix packing with
+/// `CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET` (`SOURCE`'s `has_count & 1280u == 1280u`
+/// branch) so `N` consecutive `CornerVs` indirect draws execute in ONE compute dispatch,
+/// ONE `COMPUTE -> EXECUTE_INDIRECT` barrier, and ONE `ExecuteIndirect(N)`.
+const CORNER_MDEI_GATHER_SOURCE: &str = r#"
+cbuffer Header : register(b0) {
+    uint job_count;
+    uint jobs_offset_dw;
+    uint verts_per_group;
+    uint how_flags;
+};
+StructuredBuffer<uint> src_args : register(t0);
+StructuredBuffer<uint> upload_buf : register(t1);
+RWStructuredBuffer<uint> dst_cmds : register(u0);
+static const uint BUDGET = 1u << 29;
+
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint idx = id.x;
+    if (idx >= job_count) {
+        return;
+    }
+    uint j = jobs_offset_dw + idx * 5u;
+    uint dst_dw = upload_buf[j];
+    uint src_dw = upload_buf[j + 1u];
+    uint pre_dw = upload_buf[j + 2u];
+    uint pre_len = upload_buf[j + 3u];
+    uint i = 0u;
+    [loop]
+    for (; i + 3u < pre_len; i += 4u) {
+        uint v0 = upload_buf[pre_dw + i];
+        uint v1 = upload_buf[pre_dw + i + 1u];
+        uint v2 = upload_buf[pre_dw + i + 2u];
+        uint v3 = upload_buf[pre_dw + i + 3u];
+        dst_cmds[dst_dw + i] = v0;
+        dst_cmds[dst_dw + i + 1u] = v1;
+        dst_cmds[dst_dw + i + 2u] = v2;
+        dst_cmds[dst_dw + i + 3u] = v3;
+    }
+    [loop]
+    for (; i < pre_len; i += 1u) {
+        dst_cmds[dst_dw + i] = upload_buf[pre_dw + i];
+    }
+    uint3 g = uint3(src_args[src_dw], src_args[src_dw + 1u], src_args[src_dw + 2u]);
+    if (g.x > MAX_MESH_1D || verts_per_group == 0u || g.x > (BUDGET / max(verts_per_group, 1u))) {
+        g = uint3(0u, 0u, 0u);
+    } else if ((how_flags & 64u) != 0u && g.x != 0u) {
+        g = uint3(g.x, 1u, 1u);
+    } else if ((how_flags & 128u) != 0u && g.x != 0u && g.y == 0u && g.z == 0u) {
+        g = uint3(g.x, 1u, 1u);
+    } else if (g.y == 0u || g.z == 0u) {
+        g = uint3(0u, 0u, 0u);
+    }
+    uint gx = g.x;
+    uint vpg = (gx == 0u) ? 0u : verts_per_group;
+    uint draw_at = dst_dw + pre_len;
+    dst_cmds[draw_at] = vpg;
+    dst_cmds[draw_at + 1u] = gx;
+    dst_cmds[draw_at + 2u] = 0u;
+    dst_cmds[draw_at + 3u] = 0u;
+}
+"#;
+
+/// Encodes `b0` constants for `CORNER_MDEI_GATHER_SOURCE`, matching
+/// `corner_mesh_expand_how(true)` (`ONE_DIM_MESH` = `64u`).
+#[inline]
+const fn corner_mdei_header(job_count: u32, jobs_offset_dw: u32, verts_per_group: u32) -> [u32; 4] {
+    [job_count, jobs_offset_dw, verts_per_group, ONE_DIM_MESH]
+}
+
+fn compile_corner_mdei_gather() -> Result<ID3DBlob, (windows::core::Error, Option<String>)> {
+    let max_mesh_str = max_mesh_1d_define();
+    let defines = [
+        D3D_SHADER_MACRO {
+            Name: s!("MAX_MESH_1D"),
+            Definition: PCSTR(max_mesh_str.as_ptr().cast()),
+        },
+        D3D_SHADER_MACRO {
+            Name: PCSTR::null(),
+            Definition: PCSTR::null(),
+        },
+    ];
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: static HLSL source string and stack-live macro array; blobs read before dropping.
+    let hr = unsafe {
+        D3DCompile(
+            CORNER_MDEI_GATHER_SOURCE.as_ptr().cast(),
+            CORNER_MDEI_GATHER_SOURCE.len(),
+            s!("corner_mdei_gather"),
+            Some(defines.as_ptr()),
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(e) = hr {
+        let msg = errors.map(|b| unsafe {
+            String::from_utf8_lossy(std::slice::from_raw_parts(
+                b.GetBufferPointer().cast::<u8>(),
+                b.GetBufferSize(),
+            ))
+            .into_owned()
+        });
+        return Err((e, msg));
+    }
+    code.ok_or_else(|| (windows::core::Error::empty(), None))
+}
+
+fn build_mdei_gather_pipeline(
+    code: ID3DBlob,
+    label: &str,
+) -> Option<MdeiGather> {
+    let device = &host()?.device;
+    let root = match crate::host::root_signature_from_params(
+        device,
+        &[
+            crate::host::root_param_constants(0, 4),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ],
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, label, "mdei: gather root signature failed");
+            return None;
+        }
+    };
+    let pso: ID3D12PipelineState = match unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.GetBufferPointer(),
+                BytecodeLength: code.GetBufferSize(),
+            },
+            ..Default::default()
+        })
+    } {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(error = %e, label, "mdei: gather PSO creation failed");
+            return None;
+        }
+    };
+    Some(MdeiGather { root, pso })
+}
+
+fn corner_mdei_gather() -> Option<&'static MdeiGather> {
+    static GATHER: std::sync::OnceLock<Option<MdeiGather>> = std::sync::OnceLock::new();
+    GATHER
+        .get_or_init(|| {
+            let code = match compile_corner_mdei_gather() {
+                Ok(c) => c,
+                Err((e, msg)) => {
+                    tracing::warn!(error = %e, msg = ?msg, "mdei: corner gather compute shader did not compile");
+                    return None;
+                }
+            };
+            build_mdei_gather_pipeline(code, "corner_mdei_gather")
+        })
+        .as_ref()
+}
+
+/// Fast readiness probe so `draw.rs` never defers `CornerVs` expansion when
+/// `CORNER_MDEI_GATHER_SOURCE` failed to compile or create its PSO.
+#[inline(always)]
+pub(crate) fn corner_mdei_gather_ready() -> bool {
+    corner_mdei_gather().is_some()
+}
+
 fn compile_mdei_gather() -> Result<ID3DBlob, (windows::core::Error, Option<String>)> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -2533,7 +3182,6 @@ fn mdei_gather() -> Option<&'static MdeiGather> {
     static GATHER: std::sync::OnceLock<Option<MdeiGather>> = std::sync::OnceLock::new();
     GATHER
         .get_or_init(|| {
-            let device = &host()?.device;
             let code = match compile_mdei_gather() {
                 Ok(c) => c,
                 Err((e, msg)) => {
@@ -2541,38 +3189,7 @@ fn mdei_gather() -> Option<&'static MdeiGather> {
                     return None;
                 }
             };
-            let root = match crate::host::root_signature_from_params(
-                device,
-                &[
-                    crate::host::root_param_constants(0, 4),
-                    crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
-                    crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
-                    crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
-                ],
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(error = %e, "mdei: gather root signature failed");
-                    return None;
-                }
-            };
-            let pso: ID3D12PipelineState = match unsafe {
-                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: code.GetBufferPointer(),
-                        BytecodeLength: code.GetBufferSize(),
-                    },
-                    ..Default::default()
-                })
-            } {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(error = %e, "mdei: gather PSO creation failed");
-                    return None;
-                }
-            };
-            Some(MdeiGather { root, pso })
+            build_mdei_gather_pipeline(code, "mdei_gather")
         })
         .as_ref()
 }
@@ -2975,6 +3592,176 @@ unsafe fn emit_borrowed_buffer_barriers(
     }
 }
 
+/// Exact Enhanced Barrier transition for destination MDEI scratch buffers
+/// before `gather_cs` / `MdeiGatherNode` writes (`EXECUTE_INDIRECT INDIRECT_ARGUMENT`
+/// -> `COMPUTE_SHADING UNORDERED_ACCESS` WAR), matching `record_mdei_gather_inline`
+/// and `PassGatherBatch::build_plan`.
+#[inline]
+const fn mdei_dst_war_barrier_state() -> (
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_SYNC,
+    D3D12_BARRIER_ACCESS,
+    D3D12_BARRIER_ACCESS,
+) {
+    (
+        D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    )
+}
+
+/// Filters `dst_raws` to non-zero buffers not already present in `src_raws`,
+/// preventing duplicate same-resource entries inside a single Enhanced Barrier group.
+#[inline]
+fn filter_disjoint_war_dst_raws(
+    src_raws: &[usize],
+    dst_raws: &[usize],
+    stack: &mut [usize; MDEI_INLINE_BARRIER_CAP],
+    overflow: &mut Vec<usize>,
+) -> usize {
+    let mut n = 0usize;
+    for &raw in dst_raws {
+        if raw == 0 || src_raws.contains(&raw) {
+            continue;
+        }
+        if overflow.is_empty() {
+            if stack[..n].contains(&raw) {
+                continue;
+            }
+            if n < MDEI_INLINE_BARRIER_CAP {
+                stack[n] = raw;
+                n += 1;
+            } else {
+                overflow.reserve(MDEI_INLINE_BARRIER_CAP * 2);
+                overflow.extend_from_slice(&stack[..n]);
+                overflow.push(raw);
+            }
+        } else if !overflow.contains(&raw) {
+            overflow.push(raw);
+        }
+    }
+    if overflow.is_empty() { n } else { overflow.len() }
+}
+
+/// Emits ONE coalesced Enhanced Barrier group containing all `src_raws`
+/// (`sync_before/access_before -> COMPUTE_SHADING SHADER_RESOURCE`) and all
+/// disjoint `dst_raws` (`EXECUTE_INDIRECT INDIRECT_ARGUMENT -> COMPUTE_SHADING
+/// UNORDERED_ACCESS` WAR).
+///
+/// # Safety
+/// `list7` must be open for recording and every entry in `src_raws`/`dst_raws`
+/// must be a live, non-null `ID3D12Resource` pointer for the duration of the call.
+unsafe fn emit_mdei_gather_pre_barriers(
+    list7: &ID3D12GraphicsCommandList7,
+    src_raws: &[usize],
+    dst_raws: &[usize],
+    src_sync_before: D3D12_BARRIER_SYNC,
+    src_access_before: D3D12_BARRIER_ACCESS,
+) {
+    use windows::core::Interface;
+
+    let mut war_stack = [0usize; MDEI_INLINE_BARRIER_CAP];
+    let mut war_overflow = Vec::new();
+    let war_n = filter_disjoint_war_dst_raws(src_raws, dst_raws, &mut war_stack, &mut war_overflow);
+    debug_assert_eq!(
+        war_n,
+        dst_raws.len(),
+        "mdei gather src_buf and dst_buf must be disjoint"
+    );
+    let war_dst_raws = if war_overflow.is_empty() {
+        &war_stack[..war_n]
+    } else {
+        &war_overflow
+    };
+    let total = src_raws.len() + war_dst_raws.len();
+    if total == 0 {
+        return;
+    }
+    let (dst_sync_before, dst_sync_after, dst_access_before, dst_access_after) =
+        mdei_dst_war_barrier_state();
+    let make = |raw: usize,
+                sync_before: D3D12_BARRIER_SYNC,
+                sync_after: D3D12_BARRIER_SYNC,
+                access_before: D3D12_BARRIER_ACCESS,
+                access_after: D3D12_BARRIER_ACCESS| {
+        // SAFETY: caller guarantees `raw` is a live `ID3D12Resource`; never dropped via `ManuallyDrop`.
+        let borrowed = unsafe { ID3D12Resource::from_raw(raw as *mut std::ffi::c_void) };
+        D3D12_BUFFER_BARRIER {
+            SyncBefore: sync_before,
+            SyncAfter: sync_after,
+            AccessBefore: access_before,
+            AccessAfter: access_after,
+            pResource: std::mem::ManuallyDrop::new(Some(borrowed)),
+            Offset: 0,
+            Size: u64::MAX,
+        }
+    };
+    if total <= MDEI_INLINE_BARRIER_CAP * 2 {
+        let mut buf = [const { std::mem::MaybeUninit::<D3D12_BUFFER_BARRIER>::uninit() };
+            MDEI_INLINE_BARRIER_CAP * 2];
+        let mut i = 0usize;
+        for &raw in src_raws {
+            buf[i].write(make(
+                raw,
+                src_sync_before,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                src_access_before,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            ));
+            i += 1;
+        }
+        for &raw in war_dst_raws {
+            buf[i].write(make(
+                raw,
+                dst_sync_before,
+                dst_sync_after,
+                dst_access_before,
+                dst_access_after,
+            ));
+            i += 1;
+        }
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: i as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: buf.as_ptr().cast::<D3D12_BUFFER_BARRIER>(),
+            },
+        };
+        // SAFETY: `buf[..i]` is initialized with live borrowed resources.
+        unsafe { list7.Barrier(&[group]) };
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        for &raw in src_raws {
+            buf.push(make(
+                raw,
+                src_sync_before,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                src_access_before,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            ));
+        }
+        for &raw in war_dst_raws {
+            buf.push(make(
+                raw,
+                dst_sync_before,
+                dst_sync_after,
+                dst_access_before,
+                dst_access_after,
+            ));
+        }
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: buf.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: buf.as_ptr(),
+            },
+        };
+        // SAFETY: `buf` contains live borrowed resources wrapped in `ManuallyDrop`.
+        unsafe { list7.Barrier(&[group]) };
+    }
+}
+
 /// Records multiple hoisted MDEI gather groups (each from a contiguous read-only
 /// `HostList` in `Host::submit`'s prelude, writing disjoint `MdeiRings::dst_buf`
 /// slices) in ONE fused pass: ONE deduplicated pre-barrier across all unique
@@ -3038,7 +3825,8 @@ pub(crate) fn record_mdei_gather_groups(
 }
 
 /// Records all MDEI gather dispatches in `batches` onto `list` / `list7` with
-/// ONE batched `clamp_before` barrier across all unique `src_buf`s, ONE Work Graph
+/// ONE batched pre-barrier (`src_buf`s `writer -> COMPUTE SRV` + `dst_buf`s
+/// `EXECUTE_INDIRECT INDIRECT_ARGUMENT -> COMPUTE UAV` WAR), ONE Work Graph
 /// (`MdeiGatherNode`) or CS RS+PSO bind, and ONE batched `clamp_after`
 /// (`UAV -> INDIRECT_ARGUMENT`) barrier across all unique `dst_buf`s.
 pub(crate) fn record_mdei_gather_batches(
@@ -3059,7 +3847,8 @@ pub(crate) fn record_mdei_gather_batches(
         return;
     }
 
-    // 1. Batched pre-barrier on all unique source indirect-argument buffers.
+    // 1. Batched pre-barrier across all unique source indirect-argument buffers
+    //    and destination scratch buffers (WAR: `INDIRECT_ARGUMENT -> UAV`).
     let mut src_stack = [0usize; MDEI_INLINE_BARRIER_CAP];
     let mut src_overflow = Vec::new();
     let src_n = collect_unique_buffer_raws(
@@ -3068,6 +3857,14 @@ pub(crate) fn record_mdei_gather_batches(
         &mut src_overflow,
     );
     let src_raws = if src_overflow.is_empty() { &src_stack[..src_n] } else { &src_overflow };
+    let mut dst_stack = [0usize; MDEI_INLINE_BARRIER_CAP];
+    let mut dst_overflow = Vec::new();
+    let dst_n = collect_unique_buffer_raws(
+        batches.iter().filter(|b| b.job_count > 0).map(|b| b.dst_buf.as_raw() as usize),
+        &mut dst_stack,
+        &mut dst_overflow,
+    );
+    let dst_raws = if dst_overflow.is_empty() { &dst_stack[..dst_n] } else { &dst_overflow };
     let sync_before = if is_compute_queue {
         D3D12_BARRIER_SYNC_COMPUTE_SHADING
             | D3D12_BARRIER_SYNC_COPY
@@ -3078,16 +3875,9 @@ pub(crate) fn record_mdei_gather_batches(
             | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
     };
     let access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST;
-    // SAFETY: open command list; every `src_buf` stays alive inside `batches`.
+    // SAFETY: open command list; every `src_buf` and `dst_buf` stays alive inside `batches`.
     unsafe {
-        emit_borrowed_buffer_barriers(
-            list7,
-            src_raws,
-            sync_before,
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            access_before,
-            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-        );
+        emit_mdei_gather_pre_barriers(list7, src_raws, dst_raws, sync_before, access_before);
     }
 
     // 2. Dispatch all batches via D3D12 Work Graphs 1.0 (`MdeiGatherNode`) when
@@ -3130,15 +3920,7 @@ pub(crate) fn record_mdei_gather_batches(
     }
 
     // 3. Batched post-barrier (`COMPUTE_SHADING UAV -> EXECUTE_INDIRECT INDIRECT_ARGUMENT`)
-    //    across all unique destination scratch buffers.
-    let mut dst_stack = [0usize; MDEI_INLINE_BARRIER_CAP];
-    let mut dst_overflow = Vec::new();
-    let dst_n = collect_unique_buffer_raws(
-        batches.iter().filter(|b| b.job_count > 0).map(|b| b.dst_buf.as_raw() as usize),
-        &mut dst_stack,
-        &mut dst_overflow,
-    );
-    let dst_raws = if dst_overflow.is_empty() { &dst_stack[..dst_n] } else { &dst_overflow };
+    //    across all unique destination scratch buffers (reusing `dst_raws` collected above).
     // SAFETY: open command list; every `dst_buf` stays alive inside `batches`.
     unsafe {
         emit_borrowed_buffer_barriers(
@@ -3313,6 +4095,10 @@ pub(crate) fn record_mdei_gather_with_chained_clamp(
     true
 }
 
+/// Maximum distinct source indirect argument buffers supported in one stack-only
+/// in-line mid-list MDEI gather dispatch (`record_mdei_gather_inline` / `record_corner_mdei_gather_inline`).
+pub(crate) const MDEI_MAX_INLINE_SRCS: usize = 16;
+
 /// `V3-4.2`: Records an **in-line mid-list** `gather_cs` compaction directly on
 /// `list` / `list7` right before `ExecuteIndirect(N)` (unlocking `skip_prior_write`
 /// draws produced earlier on the same `HostList`!).
@@ -3333,22 +4119,77 @@ pub(crate) fn record_mdei_gather_inline(
     upload_gpu: u64,
     jobs_per_src: &[(usize, u32, u32)],
 ) -> bool {
-    use windows::core::Interface;
-
-    if jobs_per_src.is_empty() {
-        return false;
-    }
     let Some(g) = mdei_gather() else {
         return false;
     };
+    record_mdei_gather_inline_inner(
+        list,
+        list7,
+        is_compute_queue,
+        g,
+        src_raws,
+        dst_buf,
+        upload_gpu,
+        jobs_per_src,
+        None,
+    )
+}
+
+/// Records one batched **in-line** `CORNER_MDEI_GATHER_SOURCE` compaction directly on
+/// `list` / `list7`, emitting `[verts_per_group, clamped_gx, 0, 0]` for all `N`
+/// batched `CornerVs` draws with ONE pre-barrier group, ONE RS/PSO bind, ONE compute
+/// dispatch per unique source buffer, and ONE `COMPUTE -> EXECUTE_INDIRECT` post-barrier.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_corner_mdei_gather_inline(
+    list: &ID3D12GraphicsCommandList,
+    list7: &ID3D12GraphicsCommandList7,
+    is_compute_queue: bool,
+    src_raws: &[usize],
+    dst_buf: &ID3D12Resource,
+    upload_gpu: u64,
+    jobs_per_src: &[(usize, u32, u32)],
+    verts_per_group: u32,
+) -> bool {
+    if verts_per_group == 0 {
+        return false;
+    }
+    let Some(g) = corner_mdei_gather() else {
+        return false;
+    };
+    record_mdei_gather_inline_inner(
+        list,
+        list7,
+        is_compute_queue,
+        g,
+        src_raws,
+        dst_buf,
+        upload_gpu,
+        jobs_per_src,
+        Some(verts_per_group),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_mdei_gather_inline_inner(
+    list: &ID3D12GraphicsCommandList,
+    list7: &ID3D12GraphicsCommandList7,
+    is_compute_queue: bool,
+    g: &MdeiGather,
+    src_raws: &[usize],
+    dst_buf: &ID3D12Resource,
+    upload_gpu: u64,
+    jobs_per_src: &[(usize, u32, u32)],
+    corner_verts_per_group: Option<u32>,
+) -> bool {
+    use windows::core::Interface;
+
+    if jobs_per_src.is_empty() || jobs_per_src.len() > MDEI_MAX_INLINE_SRCS {
+        return false;
+    }
 
     // 1. Batched pre-barrier: unique `src_buf`s (producer -> COMPUTE SRV) +
     //    `dst_buf` WAR (`EXECUTE_INDIRECT INDIRECT_ARGUMENT -> COMPUTE UAV`).
     //    Zero heap allocations and zero COM AddRef/Release atomics for <= 16 sources.
-    const MAX_INLINE_SRCS: usize = 16;
-    if jobs_per_src.len() > MAX_INLINE_SRCS {
-        return false;
-    }
     let sync_before = if is_compute_queue {
         D3D12_BARRIER_SYNC_COMPUTE_SHADING
             | D3D12_BARRIER_SYNC_COPY
@@ -3359,9 +4200,9 @@ pub(crate) fn record_mdei_gather_inline(
             | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
     };
     let access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST;
-    let mut pre_barriers = [const { std::mem::MaybeUninit::<D3D12_BUFFER_BARRIER>::uninit() }; MAX_INLINE_SRCS + 1];
+    let mut pre_barriers = [const { std::mem::MaybeUninit::<D3D12_BUFFER_BARRIER>::uninit() }; MDEI_MAX_INLINE_SRCS + 1];
     let mut pre_n = 0usize;
-    let mut src_gpus = [(0u64, 0u32, 0u32); MAX_INLINE_SRCS];
+    let mut src_gpus = [(0u64, 0u32, 0u32); MDEI_MAX_INLINE_SRCS];
     let mut src_n = 0usize;
     for &(src_idx, jobs_off_dw, job_count) in jobs_per_src {
         if job_count == 0 {
@@ -3413,7 +4254,7 @@ pub(crate) fn record_mdei_gather_inline(
     // SAFETY: open list; `pre_barriers[..pre_n]` initialized with live borrowed COM pointers.
     unsafe { list7.Barrier(&[pre_group]) };
 
-    // 2. Bind `gather_cs` once and dispatch per unique source buffer.
+    // 2. Bind gather CS once and dispatch per unique source buffer.
     // SAFETY: open list; `g.root`/`g.pso`/`dst_buf` are immortal; `upload_gpu` is fence-guarded.
     unsafe {
         let dst_gpu = dst_buf.GetGPUVirtualAddress();
@@ -3422,7 +4263,10 @@ pub(crate) fn record_mdei_gather_inline(
         list.SetComputeRootShaderResourceView(2, upload_gpu);
         list.SetComputeRootUnorderedAccessView(3, dst_gpu);
         for &(src_gpu, jobs_off_dw, job_count) in &src_gpus[..src_n] {
-            let header = [job_count, jobs_off_dw, 0u32, 0u32];
+            let header = match corner_verts_per_group {
+                Some(vpg) => corner_mdei_header(job_count, jobs_off_dw, vpg),
+                None => [job_count, jobs_off_dw, 0u32, 0u32],
+            };
             list.SetComputeRoot32BitConstants(0, 4, header.as_ptr().cast(), 0);
             list.SetComputeRootShaderResourceView(1, src_gpu);
             list.Dispatch(job_count.div_ceil(64), 1, 1);
@@ -3650,6 +4494,9 @@ pub(crate) struct PassGatherRunDesc<'a> {
     pub src_offsets: &'a [u64],
     /// Contiguous CPU-packed prefix words (`src_offsets.len() * prefix_dw` dwords).
     pub prefix_words: &'a [u32],
+    /// Non-zero for Tier-A `CornerVs` arg-expansion (`corner_mdei_gather()` using
+    /// [`corner_mdei_header`]); `0` selects regular `mdei_gather()`.
+    pub corner_vpg: u32,
 }
 
 /// Role of one buffer barrier in a [`PassGatherPlan`].
@@ -3676,7 +4523,8 @@ pub(crate) struct PassGatherBarrierSpec {
     pub access_after: D3D12_BARRIER_ACCESS,
 }
 
-/// One coalesced `gather_cs` compute dispatch covering all pass draws sharing `(src_buf_raw, dst_buf_raw)`.
+/// One coalesced `gather_cs` / `corner_mdei_gather` compute dispatch covering all
+/// pass draws sharing `(src_buf_raw, dst_buf_raw, corner_vpg)`.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PassGatherDispatchSpec {
@@ -3685,6 +4533,8 @@ pub(crate) struct PassGatherDispatchSpec {
     pub jobs_offset_dw: u32,
     pub job_count: u32,
     pub groups_x: u32,
+    /// `0` = regular `mdei_gather()`, `> 0` = `corner_mdei_gather()` with `corner_mdei_header`.
+    pub corner_vpg: u32,
 }
 
 /// Deterministic compiled execution plan for one render-pass-boundary hoisted MDEI gather.
@@ -3709,12 +4559,18 @@ struct PassGatherDstRange {
     end: u64,
 }
 
-/// Reusable render-pass-boundary MDEI gather batcher (`V5-D3`).
+#[derive(Clone, Copy)]
+struct PassGatherJob {
+    raw: MdeiRawJob,
+    corner_vpg: u32,
+}
+
+/// Reusable render-pass-boundary MDEI gather batcher (`V5-D3` / Cycle 6C `CornerVs`).
 ///
-/// Collects deferred `gather_cs` argument-copy requests across all eligible indirect
-/// draw runs of a render pass (including prior-write-resolved slots whose source writes
-/// occurred earlier on the same `HostList` before `pass_boundary_epoch`, eliminating
-/// `skip_prior_write` drops without mid-pass Gfx<->Compute WFI switches).
+/// Collects deferred `gather_cs` and `corner_mdei_gather` argument-copy requests across
+/// all eligible indirect draw runs of a render pass (including prior-write-resolved slots
+/// whose source writes occurred earlier on the same `HostList` before `pass_boundary_epoch`,
+/// eliminating `skip_prior_write` and mid-pass `CornerVs` Gfx<->Compute WFI switches).
 #[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct PassGatherBatch {
@@ -3723,7 +4579,8 @@ pub(crate) struct PassGatherBatch {
     dst_bufs: Vec<usize>,
     dst_ranges: Vec<PassGatherDstRange>,
     prefix_words: Vec<u32>,
-    jobs: Vec<MdeiRawJob>,
+    jobs: Vec<PassGatherJob>,
+    has_corner_jobs: bool,
     run_count: usize,
     prior_write_jobs: u32,
 }
@@ -3747,6 +4604,7 @@ impl PassGatherBatch {
         self.dst_ranges.clear();
         self.prefix_words.clear();
         self.jobs.clear();
+        self.has_corner_jobs = false;
         self.run_count = 0;
         self.prior_write_jobs = 0;
     }
@@ -3792,7 +4650,11 @@ impl PassGatherBatch {
         if desc.src_buf_raw == desc.dst_buf_raw {
             return Err(PassGatherReject::AliasHazard);
         }
-        if !(3..=5).contains(&desc.args_len) {
+        if desc.corner_vpg != 0 {
+            if desc.args_len != 4 {
+                return Err(PassGatherReject::InvalidLayout);
+            }
+        } else if !(3..=5).contains(&desc.args_len) {
             return Err(PassGatherReject::InvalidLayout);
         }
         let min_stride = desc
@@ -3830,7 +4692,12 @@ impl PassGatherBatch {
         if dst_end > u64::from(u32::MAX) {
             return Err(PassGatherReject::OffsetOverflow);
         }
-        let arg_bytes = u64::from(desc.args_len) * 4;
+        // `CORNER_MDEI_GATHER_SOURCE` reads 3 dwords (12 B) from `src_args` and writes 4 dwords (16 B) to `dst_cmds`.
+        let arg_bytes = if desc.corner_vpg != 0 {
+            12
+        } else {
+            u64::from(desc.args_len) * 4
+        };
         for &src_off in desc.src_offsets {
             if !src_off.is_multiple_of(4) {
                 return Err(PassGatherReject::InvalidLayout);
@@ -3908,15 +4775,21 @@ impl PassGatherBatch {
         self.jobs.reserve(count);
         for (draw_i, &src_off) in desc.src_offsets.iter().enumerate() {
             let draw_u32 = draw_i as u32;
-            self.jobs.push(MdeiRawJob {
-                src_buf_idx: src_idx,
-                dst_buf_idx: dst_idx,
-                dst_dw: dst_base_dw + draw_u32 * desc.stride_dw,
-                src_dw: (src_off / 4) as u32,
-                prefix_dw: base_prefix_dw + draw_u32 * desc.prefix_dw,
-                prefix_len: desc.prefix_dw,
-                args_len: desc.args_len,
+            self.jobs.push(PassGatherJob {
+                raw: MdeiRawJob {
+                    src_buf_idx: src_idx,
+                    dst_buf_idx: dst_idx,
+                    dst_dw: dst_base_dw + draw_u32 * desc.stride_dw,
+                    src_dw: (src_off / 4) as u32,
+                    prefix_dw: base_prefix_dw + draw_u32 * desc.prefix_dw,
+                    prefix_len: desc.prefix_dw,
+                    args_len: desc.args_len,
+                },
+                corner_vpg: desc.corner_vpg,
             });
+        }
+        if desc.corner_vpg != 0 {
+            self.has_corner_jobs = true;
         }
         if desc.src_write_epoch > 0 {
             self.prior_write_jobs = self.prior_write_jobs.saturating_add(count_u32);
@@ -4026,11 +4899,19 @@ impl PassGatherBatch {
             });
         }
 
-        // Group jobs by `(src_buf_idx, dst_buf_idx)` so all draws in the render pass
-        // sharing the same `(src_buf, dst_buf)` execute in ONE single `Dispatch`.
-        let mut sorted: Vec<MdeiRawJob> = self.jobs.clone();
-        if self.src_bufs.len() > 1 || self.dst_bufs.len() > 1 {
-            sorted.sort_unstable_by_key(|j| (j.src_buf_idx, j.dst_buf_idx));
+        // Group jobs with all regular (`corner_vpg == 0`) first and all `CornerVs`
+        // (`corner_vpg != 0`) second, then by `(src_buf_idx, dst_buf_idx, corner_vpg)`,
+        // so each gather PSO binds at most once and consecutive dispatches reuse t0/u0.
+        let mut sorted: Vec<PassGatherJob> = self.jobs.clone();
+        if self.src_bufs.len() > 1 || self.dst_bufs.len() > 1 || self.has_corner_jobs {
+            sorted.sort_unstable_by_key(|j| {
+                (
+                    j.corner_vpg != 0,
+                    j.raw.src_buf_idx,
+                    j.raw.dst_buf_idx,
+                    j.corner_vpg,
+                )
+            });
         }
 
         let mut upload_words = Vec::with_capacity(self.prefix_words.len() + sorted.len() * 5);
@@ -4038,11 +4919,21 @@ impl PassGatherBatch {
         let mut dispatches = Vec::with_capacity(self.src_bufs.len().max(1));
         let mut idx = 0usize;
         while idx < sorted.len() {
-            let pair = (sorted[idx].src_buf_idx, sorted[idx].dst_buf_idx);
+            let key = (
+                sorted[idx].raw.src_buf_idx,
+                sorted[idx].raw.dst_buf_idx,
+                sorted[idx].corner_vpg,
+            );
             let jobs_offset_dw = upload_words.len() as u32;
             let mut job_count = 0u32;
-            while idx < sorted.len() && (sorted[idx].src_buf_idx, sorted[idx].dst_buf_idx) == pair {
-                let j = sorted[idx];
+            while idx < sorted.len()
+                && (
+                    sorted[idx].raw.src_buf_idx,
+                    sorted[idx].raw.dst_buf_idx,
+                    sorted[idx].corner_vpg,
+                ) == key
+            {
+                let j = sorted[idx].raw;
                 upload_words.extend_from_slice(&[
                     j.dst_dw,
                     j.src_dw,
@@ -4054,11 +4945,12 @@ impl PassGatherBatch {
                 idx += 1;
             }
             dispatches.push(PassGatherDispatchSpec {
-                src_buf_raw: self.src_bufs[usize::from(pair.0)],
-                dst_buf_raw: self.dst_bufs[usize::from(pair.1)],
+                src_buf_raw: self.src_bufs[usize::from(key.0)],
+                dst_buf_raw: self.dst_bufs[usize::from(key.1)],
                 jobs_offset_dw,
                 job_count,
                 groups_x: job_count.div_ceil(64),
+                corner_vpg: key.2,
             });
         }
 
@@ -4133,7 +5025,8 @@ unsafe fn emit_pass_gather_barriers(
 
 /// Records a compiled [`PassGatherPlan`] immediately BEFORE a render pass begins:
 /// 1. ONE pre-barrier group (`plan.pre_barriers`),
-/// 2. ONE `gather_cs` RS+PSO bind + coalesced `Dispatch` per unique `(src_buf, dst_buf)`,
+/// 2. `mdei_gather` RS+PSO bind once for all `corner_vpg == 0` dispatches, then
+///    `corner_mdei_gather` RS+PSO bind once for all `corner_vpg != 0` dispatches,
 /// 3. ONE post-barrier group (`plan.post_barriers`: `COMPUTE UAV -> EXECUTE_INDIRECT`).
 ///
 /// Caller is responsible for ensuring all raw `ID3D12Resource` pointers in `plan` stay
@@ -4150,15 +5043,31 @@ pub(crate) fn record_pass_gather_plan(
     if plan.dispatches.is_empty() || plan.total_jobs == 0 {
         return false;
     }
-    let Some(g) = mdei_gather() else {
-        return false;
+    let need_regular = plan.dispatches.iter().any(|d| d.corner_vpg == 0);
+    let need_corner = plan.dispatches.iter().any(|d| d.corner_vpg != 0);
+    let regular_g = if need_regular {
+        let Some(g) = mdei_gather() else {
+            return false;
+        };
+        Some(g)
+    } else {
+        None
+    };
+    let corner_g = if need_corner {
+        let Some(g) = corner_mdei_gather() else {
+            return false;
+        };
+        Some(g)
+    } else {
+        None
     };
     let Some((_upload_buf, upload_gpu)) = mdei_alloc_upload(&plan.upload_words) else {
         return false;
     };
     // Resolve all GPU virtual addresses up front before emitting any barriers or dispatches
     // so failure cannot leave an unmatched pre-barrier on the list.
-    let mut resolved: Vec<(u64, u64, u32, u32, u32)> = Vec::with_capacity(plan.dispatches.len());
+    let mut resolved: Vec<(u64, u64, u32, u32, u32, u32)> =
+        Vec::with_capacity(plan.dispatches.len());
     for d in &plan.dispatches {
         let src_ptr = d.src_buf_raw as *mut std::ffi::c_void;
         let dst_ptr = d.dst_buf_raw as *mut std::ffi::c_void;
@@ -4169,27 +5078,52 @@ pub(crate) fn record_pass_gather_plan(
         ) else {
             return false;
         };
-        let (src_gpu, dst_gpu) = unsafe { (src_res.GetGPUVirtualAddress(), dst_res.GetGPUVirtualAddress()) };
+        let (src_gpu, dst_gpu) =
+            unsafe { (src_res.GetGPUVirtualAddress(), dst_res.GetGPUVirtualAddress()) };
         if src_gpu == 0 || dst_gpu == 0 {
             return false;
         }
-        resolved.push((src_gpu, dst_gpu, d.jobs_offset_dw, d.job_count, d.groups_x));
+        resolved.push((
+            src_gpu,
+            dst_gpu,
+            d.jobs_offset_dw,
+            d.job_count,
+            d.groups_x,
+            d.corner_vpg,
+        ));
     }
 
     // 1. ONE deduplicated pre-barrier group (sources -> COMPUTE SRV, dsts -> COMPUTE UAV WAR).
     // SAFETY: open command list; every buffer pointer in `plan` is live and validated above.
     unsafe { emit_pass_gather_barriers(list7, &plan.pre_barriers) };
 
-    // 2. ONE compute RS+PSO bind + coalesced `gather_cs` dispatch(es).
-    // SAFETY: open command list; `g.root`/`g.pso` are immortal; `upload_gpu` is fence-guarded.
+    // 2. Bind each gather PSO at most once (resetting root SRV/UAV caches on root sig switch).
+    // SAFETY: open command list; `regular_g`/`corner_g` are immortal; `upload_gpu` is fence-guarded.
     unsafe {
-        list.SetComputeRootSignature(&g.root);
-        list.SetPipelineState(&g.pso);
-        list.SetComputeRootShaderResourceView(2, upload_gpu);
+        let mut bound_corner: Option<bool> = None;
         let mut last_src_gpu = u64::MAX;
         let mut last_dst_gpu = u64::MAX;
-        for &(src_gpu, dst_gpu, jobs_off_dw, job_count, groups_x) in &resolved {
-            let header = [job_count, jobs_off_dw, 0u32, 0u32];
+        for &(src_gpu, dst_gpu, jobs_off_dw, job_count, groups_x, corner_vpg) in &resolved {
+            let is_corner = corner_vpg != 0;
+            if bound_corner != Some(is_corner) {
+                let g = if is_corner {
+                    corner_g.expect("validated corner_g")
+                } else {
+                    regular_g.expect("validated regular_g")
+                };
+                list.SetComputeRootSignature(&g.root);
+                list.SetPipelineState(&g.pso);
+                list.SetComputeRootShaderResourceView(2, upload_gpu);
+                // Switching root signatures invalidates all compute root args.
+                last_src_gpu = u64::MAX;
+                last_dst_gpu = u64::MAX;
+                bound_corner = Some(is_corner);
+            }
+            let header = if is_corner {
+                corner_mdei_header(job_count, jobs_off_dw, corner_vpg)
+            } else {
+                [job_count, jobs_off_dw, 0u32, 0u32]
+            };
             list.SetComputeRoot32BitConstants(0, 4, header.as_ptr().cast(), 0);
             if src_gpu != last_src_gpu {
                 list.SetComputeRootShaderResourceView(1, src_gpu);
@@ -4882,10 +5816,21 @@ mod tests {
 
     #[test]
     fn indirect_clamp_source_compiles_with_rect_expand() {
-        for (fits, diag) in [(true, false), (true, true), (false, false), (false, true)] {
-            match compile_source(SOURCE, fits, diag, false) {
+        for (fits, diag, single) in [
+            (true, false, false),
+            (true, true, false),
+            (false, false, false),
+            (false, true, false),
+            (true, false, true),
+            (true, true, true),
+            (false, false, true),
+            (false, true, true),
+        ] {
+            match compile_source(SOURCE, fits, diag, single) {
                 Ok(code) => assert!(unsafe { code.GetBufferSize() } > 0),
-                Err((e, msg)) => panic!("indirect SOURCE failed (fits={fits}, diag={diag}): {e} {msg:?}"),
+                Err((e, msg)) => panic!(
+                    "indirect SOURCE failed (fits={fits}, diag={diag}, single={single}): {e} {msg:?}"
+                ),
             }
         }
     }
@@ -5132,12 +6077,80 @@ mod tests {
     fn clamp_uses_budget_skips_budget_for_rect_expand_modes() {
         assert!(clamp_uses_budget(0));
         assert!(clamp_uses_budget(IN_PARTS));
+        assert!(clamp_uses_budget(CORNER_MESH_EXPAND));
+        assert!(clamp_uses_budget(CORNER_MESH_EXPAND | ONE_DIM_MESH));
+        assert!(clamp_uses_budget(CORNER_MESH_NO_BUDGET));
         assert!(!clamp_uses_budget(RECT_EXPAND_DRAW));
         assert!(!clamp_uses_budget(RECT_EXPAND_INDEXED));
+        assert!(!clamp_uses_budget(CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET));
+        assert!(!clamp_uses_budget(corner_mesh_expand_how(true)));
+        assert!(clamp_uses_budget(corner_mesh_expand_how(false)));
         // Rect-expand fast path in HLSL must return before touching `budget`.
         let fast_start = SOURCE.find("if ((has_count & 48u) != 0)").expect("rect-expand block");
         let fast_end = SOURCE[fast_start..].find("return;").expect("rect-expand early return");
         assert!(!SOURCE[fast_start..fast_start + fast_end].contains("budget"));
+        // Corner-mesh budget-free fast path must return before touching `budget`
+        // while keeping `count_buf`, `MAX_MESH_1D`, 1D normalization, and per-record cap.
+        assert_eq!(
+            CORNER_MESH_NO_BUDGET
+                & (CORNER_MESH_EXPAND
+                    | EXPANDED_MESH_INDIRECT
+                    | ONE_DIM_MESH
+                    | MESH_1D_ZERO_YZ
+                    | IN_PARTS
+                    | RECT_EXPAND_DRAW
+                    | RECT_EXPAND_INDEXED
+                    | 8
+                    | 1),
+            0
+        );
+        assert!(!workgraph_clamp_eligible(corner_mesh_expand_how(true)));
+        let c_start = SOURCE
+            .find("if ((has_count & 1280u) == 1280u)")
+            .expect("corner-mesh no-budget block");
+        let c_end = SOURCE[c_start..]
+            .find("return;")
+            .expect("corner-mesh no-budget early return");
+        let c_block = &SOURCE[c_start..c_start + c_end];
+        assert!(!c_block.contains("budget"));
+        assert!(c_block.contains("MAX_MESH_1D"));
+        assert!(c_block.contains("count_buf"));
+        assert!(c_block.contains("has_count & 64u"));
+        assert!(c_block.contains("has_count & 128u"));
+        assert!(c_block.contains("BUDGET / max(verts_per_group, 1u)"));
+        assert_eq!(
+            rewrite_corner_mesh_no_budget_record([32, 1, 1], 384, 65_535, true),
+            [384, 32, 0, 0]
+        );
+        assert_eq!(
+            rewrite_corner_mesh_no_budget_record([32, 0, 0], 384, 65_535, true),
+            [384, 32, 0, 0]
+        );
+        assert_eq!(
+            rewrite_corner_mesh_no_budget_record([65_535, 1, 1], 384, 65_535, true),
+            [384, 65_535, 0, 0]
+        );
+        assert_eq!(
+            rewrite_corner_mesh_no_budget_record([65_536, 1, 1], 384, 65_535, true),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(
+            rewrite_corner_mesh_no_budget_record([2_000_000, 1, 1], 384, 16_777_215, true),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(
+            rewrite_corner_mesh_no_budget_record([32, 0, 1], 384, 65_535, false),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(
+            rewrite_corner_mesh_no_budget_record([32, 1, 1], 0, 65_535, true),
+            [0, 0, 0, 0]
+        );
+        assert!(parse_bool_default_on(None));
+        assert!(parse_bool_default_on(Some("1")));
+        assert!(!parse_bool_default_on(Some("0")));
+        assert!(!parse_bool_default_on(Some("off")));
+        let _ = corner_indirect_stats();
     }
 
     #[test]
@@ -5235,6 +6248,7 @@ mod tests {
                 src_write_epoch: 0,
                 src_offsets: &o1,
                 prefix_words: &p1,
+                corner_vpg: 0,
             }),
             Ok(4)
         );
@@ -5253,6 +6267,7 @@ mod tests {
                 src_write_epoch: 10,
                 src_offsets: &o2,
                 prefix_words: &p2,
+                corner_vpg: 0,
             }),
             Ok(65)
         );
@@ -5269,6 +6284,7 @@ mod tests {
         assert_eq!(plan.dispatches[0].dst_buf_raw, 0x9000);
         assert_eq!(plan.dispatches[0].job_count, 69);
         assert_eq!(plan.dispatches[0].groups_x, 2, "ceil(69 / 64) == 2 threadgroups");
+        assert_eq!(plan.dispatches[0].corner_vpg, 0);
 
         // Verify barrier ordering & exact D3D12 sync/access masks:
         // Pre-barrier group: [src 0x1000 writer -> COMPUTE SRV, dst 0x9000 EXECUTE_INDIRECT -> COMPUTE UAV WAR].
@@ -5328,6 +6344,7 @@ mod tests {
             src_write_epoch: 5,
             src_offsets: &o,
             prefix_words: &p,
+            corner_vpg: 0,
         };
         let disjoint_writes = [
             ScopedBufferWrite { buf_raw: 0x3000, start: 0, end: 4096, write_epoch: 12 },
@@ -5379,6 +6396,7 @@ mod tests {
             src_write_epoch: 20,
             src_offsets: &[0],
             prefix_words: &pre,
+            corner_vpg: 0,
         };
 
         // Mid-pass write (`src_write_epoch > pass_boundary_epoch`) MUST be rejected!
@@ -5582,5 +6600,361 @@ mod tests {
         // Out-of-range dword rejected.
         let oob = [UserData { index: 0, slot: 0, root: RootType::Constants, dword: 4 }];
         assert_eq!(plan_rt_build_const_layout(&oob, 0, 4, 8), None);
+    }
+
+    #[test]
+    fn corner_mdei_gather_source_compiles_and_matches_no_budget_semantics() {
+        let blob = compile_corner_mdei_gather().expect("corner_mdei_gather cs_5_1 compile");
+        assert!(unsafe { blob.GetBufferSize() } > 0);
+        assert!(CORNER_MDEI_GATHER_SOURCE.contains("MAX_MESH_1D"));
+        assert!(CORNER_MDEI_GATHER_SOURCE.contains("static const uint BUDGET = 1u << 29;"));
+        assert!(CORNER_MDEI_GATHER_SOURCE.contains("BUDGET / max(verts_per_group, 1u)"));
+        assert!(CORNER_MDEI_GATHER_SOURCE.contains("(how_flags & 64u) != 0u"));
+        assert!(CORNER_MDEI_GATHER_SOURCE.contains("(how_flags & 128u) != 0u"));
+        assert!(CORNER_MDEI_GATHER_SOURCE.contains("uint vpg = (gx == 0u) ? 0u : verts_per_group;"));
+        assert!(CORNER_MDEI_GATHER_SOURCE.contains("dst_cmds[draw_at] = vpg;"));
+        assert!(CORNER_MDEI_GATHER_SOURCE.contains("dst_cmds[draw_at + 1u] = gx;"));
+        assert!(CORNER_MDEI_GATHER_SOURCE.contains("dst_cmds[draw_at + 2u] = 0u;"));
+        assert!(CORNER_MDEI_GATHER_SOURCE.contains("dst_cmds[draw_at + 3u] = 0u;"));
+        assert!(!CORNER_MDEI_GATHER_SOURCE.contains("budget["));
+
+        assert_eq!(corner_mdei_header(46, 12, 384), [46, 12, 384, ONE_DIM_MESH]);
+
+        // Cross-check D3D12_DRAW_ARGUMENTS layout & clamping against `CORNER_MESH_EXPAND | CORNER_MESH_NO_BUDGET`.
+        const BUDGET: u32 = 1u32 << 29;
+        let max_mesh = 65_535u32;
+        let vpg = 384u32;
+        let cap = BUDGET / vpg; // 1_398_101 (> max_mesh)
+        assert_eq!(rewrite_corner_mesh_no_budget_record([0, 1, 1], vpg, max_mesh, true), [0, 0, 0, 0]);
+        assert_eq!(rewrite_corner_mesh_no_budget_record([0, 0, 0], vpg, max_mesh, true), [0, 0, 0, 0]);
+        assert_eq!(rewrite_corner_mesh_no_budget_record([1, 1, 1], vpg, max_mesh, true), [vpg, 1, 0, 0]);
+        assert_eq!(rewrite_corner_mesh_no_budget_record([32, 0, 0], vpg, max_mesh, true), [vpg, 32, 0, 0]);
+        assert_eq!(rewrite_corner_mesh_no_budget_record([32, 5, 7], vpg, max_mesh, true), [vpg, 32, 0, 0]);
+        assert_eq!(rewrite_corner_mesh_no_budget_record([max_mesh, 1, 1], vpg, max_mesh, true), [vpg, max_mesh, 0, 0]);
+        assert_eq!(rewrite_corner_mesh_no_budget_record([max_mesh + 1, 1, 1], vpg, max_mesh, true), [0, 0, 0, 0]);
+        assert_eq!(rewrite_corner_mesh_no_budget_record([32, 1, 1], 0, max_mesh, true), [0, 0, 0, 0]);
+        // High verts_per_group where 1<<29 cap is tighter than MAX_MESH_1D.
+        let big_vpg = 16_384u32;
+        let tight_cap = BUDGET / big_vpg; // 32_768
+        assert!(tight_cap < cap && tight_cap < max_mesh);
+        assert_eq!(rewrite_corner_mesh_no_budget_record([tight_cap, 1, 1], big_vpg, max_mesh, true), [big_vpg, tight_cap, 0, 0]);
+        assert_eq!(rewrite_corner_mesh_no_budget_record([tight_cap + 1, 1, 1], big_vpg, max_mesh, true), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn corner_mdei_kill_switch_and_counters() {
+        // LARP_CORNER_MDEI uses parse_bool_default_on: default ON, 0|off|false|no disable.
+        for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes"), Some("TRUE")] {
+            assert!(parse_bool_default_on(on), "expected ON for {on:?}");
+        }
+        for off in [Some("0"), Some("off"), Some("false"), Some("no"), Some(" OFF "), Some("False")] {
+            assert!(!parse_bool_default_on(off), "expected OFF for {off:?}");
+        }
+        let (b0, d0) = corner_mdei_stats();
+        note_corner_mdei_batch(46);
+        note_corner_mdei_batch(20);
+        let (b1, d1) = corner_mdei_stats();
+        assert_eq!(b1 - b0, 2);
+        assert_eq!(d1 - d0, 66);
+
+        let (pb0, ps0, pm0) = corner_prepass_stats();
+        note_corner_prepass_batch(0, 0);
+        assert_eq!(corner_prepass_stats(), (pb0, ps0, pm0));
+        note_corner_prepass_batch(3, 12);
+        note_corner_prepass_batch(1, 0);
+        let (pb1, ps1, pm1) = corner_prepass_stats();
+        assert_eq!(pb1 - pb0, 2);
+        assert_eq!(ps1 - ps0, 4);
+        assert_eq!(pm1 - pm0, 12);
+
+        let (sk0, rk0) = corner_prepass_rebind_skip_stats();
+        note_corner_prepass_rebind_skips(0, 0);
+        assert_eq!(corner_prepass_rebind_skip_stats(), (sk0, rk0));
+        note_corner_prepass_rebind_skips(11, 7);
+        note_corner_prepass_rebind_skips(3, 0);
+        let (sk1, rk1) = corner_prepass_rebind_skip_stats();
+        assert_eq!(sk1 - sk0, 14);
+        assert_eq!(rk1 - rk0, 7);
+
+        let r0 = corner_prepass_reject_stats();
+        let all = [
+            CornerPrepassReject::Drawn,
+            CornerPrepassReject::Epoch,
+            CornerPrepassReject::KillOrUav,
+            CornerPrepassReject::StateExtra,
+            CornerPrepassReject::StateWords,
+            CornerPrepassReject::StateVpSc,
+            CornerPrepassReject::StateVrsDirty,
+            CornerPrepassReject::StateQueue,
+            CornerPrepassReject::StateOther,
+            CornerPrepassReject::Stage,
+        ];
+        for (idx, reason) in all.iter().copied().enumerate() {
+            for _ in 0..=idx {
+                note_corner_prepass_reject(reason);
+            }
+        }
+        let r1 = corner_prepass_reject_stats();
+        for (idx, reason) in all.iter().copied().enumerate() {
+            assert_eq!(r1[reason as usize] - r0[reason as usize], (idx + 1) as u64, "mismatch for {reason:?}");
+        }
+    }
+
+    #[test]
+    fn pass_gather_batch_groups_mixed_regular_and_corner_vpg_with_single_barriers() {
+        let mut batch = PassGatherBatch::new();
+        batch.begin_pass(5);
+
+        // Interleave CornerVs vpg=384 solo, regular, CornerVs vpg=192 MDEI, CornerVs vpg=384 MDEI
+        // sharing (src=0x1000, dst=0x9000), plus a second CornerVs source 0x2000.
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc {
+                src_buf_raw: 0x1000,
+                dst_buf_raw: 0x9000,
+                dst_off: 0,
+                stride_dw: 4,
+                prefix_dw: 0,
+                args_len: 4,
+                src_write_epoch: 4,
+                src_offsets: &[12],
+                prefix_words: &[],
+                corner_vpg: 384,
+            }),
+            Ok(1)
+        );
+        let reg_pre = [10u32, 11, 20, 21];
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc {
+                src_buf_raw: 0x1000,
+                dst_buf_raw: 0x9000,
+                dst_off: 256,
+                stride_dw: 6,
+                prefix_dw: 2,
+                args_len: 4,
+                src_write_epoch: 0,
+                src_offsets: &[64, 80],
+                prefix_words: &reg_pre,
+                corner_vpg: 0,
+            }),
+            Ok(2)
+        );
+        let c192_pre = [30u32, 31, 40, 41];
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc {
+                src_buf_raw: 0x1000,
+                dst_buf_raw: 0x9000,
+                dst_off: 512,
+                stride_dw: 6,
+                prefix_dw: 2,
+                args_len: 4,
+                src_write_epoch: 5,
+                src_offsets: &[128, 140],
+                prefix_words: &c192_pre,
+                corner_vpg: 192,
+            }),
+            Ok(2)
+        );
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc {
+                src_buf_raw: 0x1000,
+                dst_buf_raw: 0x9000,
+                dst_off: 768,
+                stride_dw: 4,
+                prefix_dw: 0,
+                args_len: 4,
+                src_write_epoch: 5,
+                src_offsets: &[160, 172],
+                prefix_words: &[],
+                corner_vpg: 384,
+            }),
+            Ok(2)
+        );
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc {
+                src_buf_raw: 0x2000,
+                dst_buf_raw: 0x9000,
+                dst_off: 1024,
+                stride_dw: 4,
+                prefix_dw: 0,
+                args_len: 4,
+                src_write_epoch: 0,
+                src_offsets: &[0],
+                prefix_words: &[],
+                corner_vpg: 384,
+            }),
+            Ok(1)
+        );
+
+        let plan = batch.build_plan(false).expect("mixed plan");
+        assert_eq!(plan.total_jobs, 8);
+        assert_eq!(plan.prior_write_jobs, 5);
+        // ONE shared pre-barrier group (2 unique srcs + 1 unique dst) & ONE post-barrier group (1 unique dst).
+        assert_eq!(plan.pre_barriers.len(), 3);
+        assert_eq!(
+            plan.pre_barriers.iter().filter(|b| b.role == PassGatherBarrierRole::SrcReadReady).count(),
+            2
+        );
+        assert_eq!(
+            plan.pre_barriers.iter().filter(|b| b.role == PassGatherBarrierRole::DstWriteWar).count(),
+            1
+        );
+        assert_eq!(plan.post_barriers.len(), 1);
+        assert_eq!(plan.post_barriers[0].role, PassGatherBarrierRole::DstIndirectReady);
+
+        // Regular (`corner_vpg == 0`) first, then `CornerVs` grouped by `(src_buf_raw, dst_buf_raw, corner_vpg)`.
+        assert_eq!(plan.dispatches.len(), 4);
+        assert_eq!(
+            (plan.dispatches[0].src_buf_raw, plan.dispatches[0].dst_buf_raw, plan.dispatches[0].corner_vpg, plan.dispatches[0].job_count),
+            (0x1000, 0x9000, 0, 2)
+        );
+        assert_eq!(
+            (plan.dispatches[1].src_buf_raw, plan.dispatches[1].dst_buf_raw, plan.dispatches[1].corner_vpg, plan.dispatches[1].job_count),
+            (0x1000, 0x9000, 192, 2)
+        );
+        assert_eq!(
+            (plan.dispatches[2].src_buf_raw, plan.dispatches[2].dst_buf_raw, plan.dispatches[2].corner_vpg, plan.dispatches[2].job_count),
+            (0x1000, 0x9000, 384, 3)
+        );
+        assert_eq!(
+            (plan.dispatches[3].src_buf_raw, plan.dispatches[3].dst_buf_raw, plan.dispatches[3].corner_vpg, plan.dispatches[3].job_count),
+            (0x2000, 0x9000, 384, 1)
+        );
+        // Header encoding matches `corner_mdei_header` for every corner dispatch.
+        for d in &plan.dispatches[1..] {
+            assert_eq!(
+                corner_mdei_header(d.job_count, d.jobs_offset_dw, d.corner_vpg),
+                [d.job_count, d.jobs_offset_dw, d.corner_vpg, ONE_DIM_MESH]
+            );
+        }
+        // Solo CornerVs vpg=384 job 0 from src=0x1000 packs `[dst_dw=0, src_dw=3, pre_dw=0, pre_len=0, args_len=4]`.
+        // The later two vpg=384 jobs were pushed after 8 prefix dwords (reg_pre + c192_pre); `pre_len=0` skips reading `pre_dw`.
+        let j_384 = plan.dispatches[2].jobs_offset_dw as usize;
+        assert_eq!(&plan.upload_words[j_384..j_384 + 5], &[0, 3, 0, 0, 4]);
+        assert_eq!(&plan.upload_words[j_384 + 5..j_384 + 10], &[192, 40, 8, 0, 4]);
+        assert_eq!(&plan.upload_words[j_384 + 10..j_384 + 15], &[196, 43, 8, 0, 4]);
+
+        // CornerVs validates 12-byte (3-dword) source reads and 16-byte (4-dword) dest writes.
+        // At `u32::MAX - 15` (0xFFFF_FFF0): +12 = 0xFFFF_FFFC fits (CornerVs Ok), while +16 overflows (regular Err).
+        let mut corner_edge = PassGatherBatch::new();
+        corner_edge.begin_pass(1);
+        let ok_corner = PassGatherRunDesc {
+            src_buf_raw: 0x3000,
+            dst_buf_raw: 0x9000,
+            dst_off: 0,
+            stride_dw: 4,
+            prefix_dw: 0,
+            args_len: 4,
+            src_write_epoch: 0,
+            src_offsets: &[u64::from(u32::MAX) - 15],
+            prefix_words: &[],
+            corner_vpg: 256,
+        };
+        assert_eq!(corner_edge.push_run(ok_corner), Ok(1));
+        assert_eq!(
+            corner_edge.push_run(PassGatherRunDesc {
+                dst_off: 256,
+                corner_vpg: 0,
+                ..ok_corner
+            }),
+            Err(PassGatherReject::OffsetOverflow)
+        );
+        assert_eq!(
+            corner_edge.push_run(PassGatherRunDesc {
+                dst_off: 256,
+                src_offsets: &[u64::from(u32::MAX) - 11],
+                ..ok_corner
+            }),
+            Err(PassGatherReject::OffsetOverflow)
+        );
+        assert_eq!(
+            corner_edge.push_run(PassGatherRunDesc { dst_off: 256, args_len: 3, ..ok_corner }),
+            Err(PassGatherReject::InvalidLayout)
+        );
+        assert_eq!(
+            corner_edge.push_run(PassGatherRunDesc { dst_off: 256, args_len: 5, ..ok_corner }),
+            Err(PassGatherReject::InvalidLayout)
+        );
+        assert_eq!(
+            corner_edge.push_run(PassGatherRunDesc { dst_off: 256, stride_dw: 3, ..ok_corner }),
+            Err(PassGatherReject::InvalidLayout)
+        );
+        assert_eq!(corner_edge.job_count(), 1);
+    }
+
+    #[test]
+    fn mdei_ring_bytes_fits_ultra_low_and_small_card_heaps() {
+        assert_eq!(mdei_ring_bytes_for(8 << 20), 8 << 20);
+        assert_eq!(mdei_ring_bytes_for(16 << 20), 16 << 20);
+        assert_eq!(mdei_ring_bytes_for(32 << 20), 32 << 20);
+        assert_eq!(mdei_ring_bytes_for(64 << 20), 32 << 20);
+        assert_eq!(mdei_ring_bytes_for(2 << 20), 4 << 20);
+    }
+
+    #[test]
+    fn parse_bool_default_off_handles_amd_mesh_mdei_values() {
+        for off in [None, Some(""), Some("0"), Some("false"), Some("no"), Some("off"), Some(" OFF ")] {
+            assert!(!parse_bool_default_off(off), "expected false for {off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some("true"), Some("yes"), Some(" TRUE "), Some("On")] {
+            assert!(parse_bool_default_off(on), "expected true for {on:?}");
+        }
+    }
+
+    #[test]
+    fn mdei_gather_war_pre_barrier_matches_pass_gather_and_dedups_disjoint_dsts() {
+        let (sync_before, sync_after, access_before, access_after) = mdei_dst_war_barrier_state();
+        assert_eq!(sync_before, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT);
+        assert_eq!(sync_after, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_eq!(access_before, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
+        assert_eq!(access_after, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+
+        // Must match `PassGatherBatch::build_plan`'s `DstWriteWar` barrier verbatim.
+        let mut batch = PassGatherBatch::new();
+        batch.begin_pass(1);
+        assert_eq!(
+            batch.push_run(PassGatherRunDesc {
+                src_buf_raw: 0x1000,
+                dst_buf_raw: 0x9000,
+                dst_off: 0,
+                stride_dw: 4,
+                prefix_dw: 0,
+                args_len: 4,
+                src_write_epoch: 0,
+                src_offsets: &[0],
+                prefix_words: &[],
+                corner_vpg: 0,
+            }),
+            Ok(1)
+        );
+        let plan = batch.build_plan(false).unwrap();
+        let war = plan
+            .pre_barriers
+            .iter()
+            .find(|b| b.role == PassGatherBarrierRole::DstWriteWar)
+            .unwrap();
+        assert_eq!(
+            (war.sync_before, war.sync_after, war.access_before, war.access_after),
+            (sync_before, sync_after, access_before, access_after)
+        );
+
+        // Filters zeroes, src/dst overlaps, and duplicates while spilling > MDEI_INLINE_BARRIER_CAP.
+        let mut stack = [0usize; MDEI_INLINE_BARRIER_CAP];
+        let mut overflow = Vec::new();
+        let n = filter_disjoint_war_dst_raws(
+            &[0x1000, 0x2000],
+            &[0, 0x1000, 0x9000, 0x9000, 0x2000, 0xA000],
+            &mut stack,
+            &mut overflow,
+        );
+        assert!(overflow.is_empty());
+        assert_eq!(&stack[..n], &[0x9000, 0xA000]);
+
+        let many: Vec<usize> = (1..=(MDEI_INLINE_BARRIER_CAP + 4)).map(|i| 0x5000 + i).collect();
+        let mut stack2 = [0usize; MDEI_INLINE_BARRIER_CAP];
+        let mut overflow2 = Vec::new();
+        let n2 = filter_disjoint_war_dst_raws(&[0x5002], &many, &mut stack2, &mut overflow2);
+        assert_eq!(n2, MDEI_INLINE_BARRIER_CAP + 3);
+        assert_eq!(overflow2.len(), n2);
+        assert!(!overflow2.contains(&0x5002));
     }
 }

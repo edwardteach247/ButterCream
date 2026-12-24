@@ -12,8 +12,10 @@
 //!   engaged) -> trims spare texture heaps, idle heaps, and kept mip textures on
 //!   a 250 ms cadence.
 //! - `OverBudget` / `CommitPressure::Critical` / urgent OOM reclaim: synchronously
-//!   drains empty spare texture heaps, empty buffer heaps, RT pools, kept mips
-//!   (`try_lock`), idle upload pools, and owned slabs.
+//!   drains empty spare texture heaps, empty D3D12MA blocks, parked recycled
+//!   textures, empty buffer heaps, RT transient pools (plus inactive cached
+//!   BLAS entries when over budget), kept mips (`try_lock`), idle upload pools,
+//!   and owned slabs.
 
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,8 +31,28 @@ const WARM_MARGIN: u64 = 128 << 20;
 const WARM_INTERVAL: Duration = Duration::from_millis(1_000);
 const HIGH_INTERVAL: Duration = Duration::from_millis(250);
 /// `12-funk-larp` Critical/OverBudget drain bump: halve urgent cooldown (`100 -> 50 ms`)
-/// so sustained oversubscription sheds caches promptly.
+/// while bytes are actively reclaimed, then apply exponential backoff
+/// (`500 ms -> 2 s -> 5 s -> 10 s`) across consecutive zero-reclaim passes so
+/// sustained over-budget residency on 3-4 GB GPUs avoids 2 Hz hot-path lock walks
+/// and compaction wakes when nothing is reclaimable.
 const OVER_BUDGET_INTERVAL: Duration = Duration::from_millis(50);
+const OVER_BUDGET_BACKOFF: [Duration; 5] = [
+    OVER_BUDGET_INTERVAL,
+    Duration::from_millis(500),
+    Duration::from_millis(2_000),
+    Duration::from_millis(5_000),
+    Duration::from_millis(10_000),
+];
+
+#[inline]
+const fn over_budget_interval(zero_reclaim_streak: u8) -> Duration {
+    let idx = zero_reclaim_streak as usize;
+    if idx < OVER_BUDGET_BACKOFF.len() {
+        OVER_BUDGET_BACKOFF[idx]
+    } else {
+        OVER_BUDGET_BACKOFF[OVER_BUDGET_BACKOFF.len() - 1]
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Band {
@@ -159,9 +181,17 @@ pub(crate) fn classify(snap: super::Snapshot, commit: CommitPressure) -> Band {
     classify_split(snap, commit).overall()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GateDecision {
+    run: bool,
+    allow_wake_compaction: bool,
+    backoff_skipped: bool,
+}
+
 struct Gate {
     last_band: Band,
     last_run: Option<Instant>,
+    zero_reclaim_streak: u8,
 }
 
 impl Gate {
@@ -169,31 +199,114 @@ impl Gate {
         Self {
             last_band: Band::Calm,
             last_run: None,
+            zero_reclaim_streak: 0,
         }
     }
 
-    fn should_run(&mut self, band: Band, now: Instant, woken: bool) -> bool {
-        let Some(interval) = band.interval() else {
-            self.last_band = Band::Calm;
-            return false;
+    fn reset_calm(&mut self) {
+        self.last_band = Band::Calm;
+        self.zero_reclaim_streak = 0;
+    }
+
+    fn should_run(&mut self, band: Band, now: Instant, woken: bool) -> GateDecision {
+        let Some(base_interval) = band.interval() else {
+            self.reset_calm();
+            return GateDecision {
+                run: false,
+                allow_wake_compaction: false,
+                backoff_skipped: false,
+            };
         };
         let escalated = band > self.last_band;
+        if band != Band::OverBudget {
+            self.zero_reclaim_streak = 0;
+        }
+        let interval = if band == Band::OverBudget {
+            over_budget_interval(self.zero_reclaim_streak)
+        } else {
+            base_interval
+        };
         let elapsed_ok = self.last_run.is_none_or(|t| now.saturating_duration_since(t) >= interval);
         if woken || escalated || elapsed_ok {
+            let allow_wake_compaction = woken || escalated || self.zero_reclaim_streak == 0;
             self.last_band = band;
             self.last_run = Some(now);
-            true
+            if escalated || woken || band != Band::OverBudget {
+                self.zero_reclaim_streak = 0;
+            }
+            GateDecision {
+                run: true,
+                allow_wake_compaction,
+                backoff_skipped: false,
+            }
         } else {
-            false
+            GateDecision {
+                run: false,
+                allow_wake_compaction: false,
+                backoff_skipped: band == Band::OverBudget && self.zero_reclaim_streak > 0,
+            }
+        }
+    }
+
+    fn note_result(&mut self, band: Band, reclaimed: u64) {
+        if band == Band::OverBudget && reclaimed == 0 {
+            self.zero_reclaim_streak = self.zero_reclaim_streak.saturating_add(1);
+        } else {
+            self.zero_reclaim_streak = 0;
         }
     }
 }
 
-static GATE: Mutex<Gate> = Mutex::new(Gate::new());
+struct GateState {
+    non_calm: AtomicBool,
+    gate: Mutex<Gate>,
+}
+
+impl GateState {
+    const fn new() -> Self {
+        Self {
+            non_calm: AtomicBool::new(false),
+            gate: Mutex::new(Gate::new()),
+        }
+    }
+}
+
+struct Counters {
+    ticks: AtomicU64,
+    urgent_runs: AtomicU64,
+    over_budget_urgent: AtomicU64,
+    reclaimed_bytes: AtomicU64,
+    backoff_skips: AtomicU64,
+    compaction_wakes_skipped: AtomicU64,
+}
+
+impl Counters {
+    const fn new() -> Self {
+        Self {
+            ticks: AtomicU64::new(0),
+            urgent_runs: AtomicU64::new(0),
+            over_budget_urgent: AtomicU64::new(0),
+            reclaimed_bytes: AtomicU64::new(0),
+            backoff_skips: AtomicU64::new(0),
+            compaction_wakes_skipped: AtomicU64::new(0),
+        }
+    }
+
+    fn stats(&self) -> TrimStats {
+        TrimStats {
+            ticks: self.ticks.load(Ordering::Relaxed),
+            urgent_runs: self.urgent_runs.load(Ordering::Relaxed),
+            over_budget_urgent: self.over_budget_urgent.load(Ordering::Relaxed),
+            reclaimed_bytes: self.reclaimed_bytes.load(Ordering::Relaxed),
+            backoff_skips: self.backoff_skips.load(Ordering::Relaxed),
+            compaction_wakes_skipped: self.compaction_wakes_skipped.load(Ordering::Relaxed),
+        }
+    }
+}
+
+static GATE: GateState = GateState::new();
 static WAKE: AtomicBool = AtomicBool::new(false);
-static TICKS: AtomicU64 = AtomicU64::new(0);
-static URGENT_RUNS: AtomicU64 = AtomicU64::new(0);
-static RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
+static COUNTERS: Counters = Counters::new();
 
 /// Requests that the next trim check bypass rate limiting immediately.
 pub(crate) fn wake() {
@@ -204,14 +317,70 @@ pub(crate) fn wake() {
 pub(crate) struct TrimStats {
     pub(crate) ticks: u64,
     pub(crate) urgent_runs: u64,
+    pub(crate) over_budget_urgent: u64,
     pub(crate) reclaimed_bytes: u64,
+    pub(crate) backoff_skips: u64,
+    pub(crate) compaction_wakes_skipped: u64,
 }
 
 pub(crate) fn stats() -> TrimStats {
-    TrimStats {
-        ticks: TICKS.load(Ordering::Relaxed),
-        urgent_runs: URGENT_RUNS.load(Ordering::Relaxed),
-        reclaimed_bytes: RECLAIMED_BYTES.load(Ordering::Relaxed),
+    COUNTERS.stats()
+}
+
+fn tick_step(
+    enabled: bool,
+    snap: super::Snapshot,
+    commit: CommitPressure,
+    gate: &GateState,
+    wake: &AtomicBool,
+    now: Instant,
+    counters: &Counters,
+    execute: impl FnOnce(TrimActions, u64, bool) -> u64,
+) {
+    if !enabled {
+        return;
+    }
+    let bands = classify_split(snap, commit);
+    if bands.is_calm() {
+        if gate.non_calm.load(Ordering::Relaxed)
+            && let Ok(mut g) = gate.gate.try_lock()
+        {
+            g.reset_calm();
+            gate.non_calm.store(false, Ordering::Release);
+        }
+        return;
+    }
+    let woken = wake.swap(false, Ordering::AcqRel);
+    let decision = {
+        let Ok(mut g) = gate.gate.try_lock() else { return };
+        let d = g.should_run(bands.overall(), now, woken);
+        if d.run {
+            gate.non_calm.store(true, Ordering::Release);
+        }
+        d
+    };
+    if !decision.run {
+        if decision.backoff_skipped {
+            counters.backoff_skips.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    counters.ticks.fetch_add(1, Ordering::Relaxed);
+    let actions = plan_actions(bands);
+    if actions.vram_urgent {
+        counters.urgent_runs.fetch_add(1, Ordering::Relaxed);
+        counters.over_budget_urgent.fetch_add(1, Ordering::Relaxed);
+        if !decision.allow_wake_compaction {
+            counters.compaction_wakes_skipped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let over_bytes = snap.local.used.saturating_sub(snap.local.budget);
+    let reclaimed = execute(actions, over_bytes, decision.allow_wake_compaction);
+    if reclaimed > 0 {
+        counters.reclaimed_bytes.fetch_add(reclaimed, Ordering::Relaxed);
+    }
+    if let Ok(mut g) = gate.gate.try_lock() {
+        g.note_result(bands.overall(), reclaimed);
     }
 }
 
@@ -222,84 +391,100 @@ pub(crate) fn tick(snap: super::Snapshot) {
         return;
     }
     let commit = crate::commit_pressure::current();
-    let bands = classify_split(snap, commit);
-    if bands.is_calm() {
-        return;
-    }
-    let woken = WAKE.swap(false, Ordering::AcqRel);
-    let run = {
-        let Ok(mut gate) = GATE.try_lock() else { return };
-        gate.should_run(bands.overall(), Instant::now(), woken)
-    };
-    if !run {
-        return;
-    }
-    TICKS.fetch_add(1, Ordering::Relaxed);
-    let actions = plan_actions(bands);
-    let mut reclaimed = 0u64;
+    tick_step(
+        true,
+        snap,
+        commit,
+        &GATE,
+        &WAKE,
+        Instant::now(),
+        &COUNTERS,
+        |actions, over_bytes, allow_wake_compaction| {
+            let mut reclaimed = 0u64;
 
-    // Pure-VRAM (`DEFAULT`-heap) pools: only driven by `bands.vram` on discrete GPUs.
-    if actions.vram_urgent {
-        reclaimed = reclaimed.saturating_add(crate::texheap::drain_spares_now(0));
-        reclaimed = reclaimed.saturating_add(crate::texheap::drain_empty_blocks_now(0));
-        reclaimed = reclaimed.saturating_add(crate::heaps::drain_empty_heaps_now(actions.pc_critical));
-        reclaimed = reclaimed.saturating_add(crate::rt::trim_pools());
-        if !actions.pc_critical {
-            // `12-funk-larp`: Critical/Over VRAM drain bump trims kept mips and idle
-            // upload/slab pools even before OS commit itself hits Critical.
-            crate::mips::trim_kept_try(CommitPressure::Critical);
-            crate::host::trim_upload_pool_idle();
-            crate::ownedslab::sweep();
-        }
-    } else if actions.vram_high {
-        if crate::texheap::keep_empty_on() {
-            crate::texheap::keep_empty(0);
-        }
-        let excess = snap
-            .local
-            .used
-            .saturating_sub(snap.local.target())
-            .max(crate::texheap::block_size());
-        crate::texheap::request_trim(excess);
-        crate::mips::trim_kept_try(CommitPressure::Tight);
-        crate::heaps::trim_idle(crate::host::now_ms());
-    } else if actions.vram_warm {
-        crate::texheap::maybe_trim_to_adaptive();
-        crate::heaps::trim_idle(crate::host::now_ms());
-    }
+            // Pure-VRAM (`DEFAULT`-heap) pools: only driven by `bands.vram` on discrete GPUs.
+            if actions.vram_urgent {
+                // Defer the shared tail when `pc_critical` also runs so it executes once.
+                reclaimed = reclaimed.saturating_add(run_urgent_pass(
+                    actions.pc_critical,
+                    over_bytes,
+                    !actions.pc_critical,
+                    allow_wake_compaction,
+                ));
+            } else if actions.vram_high {
+                if crate::texheap::keep_empty_on() {
+                    crate::texheap::keep_empty(0);
+                }
+                let excess = snap
+                    .local
+                    .used
+                    .saturating_sub(snap.local.target())
+                    .max(crate::texheap::block_size());
+                crate::texheap::request_trim(excess);
+                crate::mips::trim_kept_try(CommitPressure::Tight);
+                crate::heaps::trim_idle(crate::host::now_ms());
+            } else if actions.vram_warm {
+                crate::texheap::maybe_trim_to_adaptive();
+                crate::heaps::trim_idle(crate::host::now_ms());
+            }
 
-    // Host-RAM / commit-backed pools: driven by `bands.commit`.
-    if actions.pc_critical {
-        if !actions.vram_urgent {
-            reclaimed = reclaimed.saturating_add(crate::heaps::trim_empty_critical_pc().1);
-        }
-        crate::mips::trim_kept_try(CommitPressure::Critical);
-        crate::host::trim_upload_pool_idle();
-        crate::ownedslab::sweep();
-    } else if actions.pc_warm {
-        if !actions.vram_high {
-            crate::mips::trim_kept_try(CommitPressure::Tight);
-        }
-        if !actions.vram_warm && !actions.vram_high && !actions.vram_urgent {
-            crate::heaps::trim_idle(crate::host::now_ms());
-        }
-        crate::host::trim_upload_pool_idle();
-    }
+            // Host-RAM / commit-backed pools: driven by `bands.commit`.
+            if actions.pc_critical {
+                if !actions.vram_urgent {
+                    reclaimed = reclaimed.saturating_add(crate::heaps::trim_empty_critical_pc().1);
+                }
+                crate::mips::trim_kept_try(CommitPressure::Critical);
+                crate::host::trim_upload_pool_idle();
+                crate::ownedslab::sweep();
+            } else if actions.pc_warm {
+                if !actions.vram_high {
+                    crate::mips::trim_kept_try(CommitPressure::Tight);
+                }
+                if !actions.vram_warm && !actions.vram_high && !actions.vram_urgent {
+                    crate::heaps::trim_idle(crate::host::now_ms());
+                }
+                crate::host::trim_upload_pool_idle();
+            }
 
-    if reclaimed > 0 {
-        RECLAIMED_BYTES.fetch_add(reclaimed, Ordering::Relaxed);
-    }
+            reclaimed
+        },
+    );
 }
 
-fn run_urgent_pass() -> u64 {
+/// Shared deadlock-safe urgent reclaim pass. Note that `mips::trim_kept_try`,
+/// `host::trim_upload_pool_idle`, `ownedslab::sweep`, and `rt::cache::relieve`
+/// do not return freed byte counts, so the returned sum is a lower bound.
+fn run_urgent_pass(
+    include_pc: bool,
+    rt_over_bytes: u64,
+    run_shared_tail: bool,
+    allow_wake_compaction: bool,
+) -> u64 {
     let mut reclaimed = 0u64;
     reclaimed = reclaimed.saturating_add(crate::texheap::drain_spares_now(0));
     reclaimed = reclaimed.saturating_add(crate::texheap::drain_empty_blocks_now(0));
-    reclaimed = reclaimed.saturating_add(crate::heaps::drain_empty_heaps_now(true));
-    reclaimed = reclaimed.saturating_add(crate::rt::trim_pools());
-    crate::mips::trim_kept_try(CommitPressure::Critical);
-    crate::host::trim_upload_pool_idle();
-    crate::ownedslab::sweep();
+    if allow_wake_compaction {
+        crate::texheap::wake_compaction();
+    }
+    let (parked_bytes, parked_evicted) = crate::texheap::make::evict_for_budget(u64::MAX);
+    if !parked_evicted.is_empty() {
+        crate::host::retire_release(0, parked_evicted);
+    }
+    reclaimed = reclaimed.saturating_add(parked_bytes);
+    reclaimed = reclaimed.saturating_add(crate::heaps::drain_empty_heaps_now(include_pc));
+    let rt_reclaimed = if rt_over_bytes > 0 {
+        crate::rt::trim_for_vram_pressure(rt_over_bytes)
+    } else {
+        crate::rt::trim_pools()
+    };
+    reclaimed = reclaimed.saturating_add(rt_reclaimed);
+    if run_shared_tail {
+        // `12-funk-larp`: Critical/Over VRAM drain bump trims kept mips and idle
+        // upload/slab pools even before OS commit itself hits Critical.
+        crate::mips::trim_kept_try(CommitPressure::Critical);
+        crate::host::trim_upload_pool_idle();
+        crate::ownedslab::sweep();
+    }
     reclaimed
 }
 
@@ -307,23 +492,33 @@ fn run_urgent_pass() -> u64 {
 /// ([`super::commit::reclaim_emergency`]). Always deadlock-safe (every callee
 /// uses `try_lock` or leaf locks and drops COM handles outside locks).
 pub(crate) fn trim_urgent() -> u64 {
-    URGENT_RUNS.fetch_add(1, Ordering::Relaxed);
+    COUNTERS.urgent_runs.fetch_add(1, Ordering::Relaxed);
     WAKE.store(false, Ordering::Release);
-    let reclaimed = run_urgent_pass();
-    RECLAIMED_BYTES.fetch_add(reclaimed, Ordering::Relaxed);
+    let reclaimed = run_urgent_pass(true, u64::MAX, true, true);
+    if reclaimed > 0 {
+        COUNTERS.reclaimed_bytes.fetch_add(reclaimed, Ordering::Relaxed);
+    }
     reclaimed
+}
+
+fn format_summary_line(on: bool, s: TrimStats) -> String {
+    let oom_urgent = s.urgent_runs.saturating_sub(s.over_budget_urgent);
+    format!(
+        "; vram trim (LARP_VRAM_TRIM={}): {} ticks, {} urgent ({} over-budget, {} oom; {} MB reclaimed; {} backoff skips, {} compaction wakes skipped)",
+        if on { "on" } else { "off" },
+        s.ticks,
+        s.urgent_runs,
+        s.over_budget_urgent,
+        oom_urgent,
+        s.reclaimed_bytes >> 20,
+        s.backoff_skips,
+        s.compaction_wakes_skipped,
+    )
 }
 
 /// Compact summary appended to `cardmem::line()`.
 pub(crate) fn summary_line() -> String {
-    let s = stats();
-    format!(
-        "; vram trim (LARP_VRAM_TRIM={}): {} ticks, {} urgent ({} MB reclaimed)",
-        if enabled() { "on" } else { "off" },
-        s.ticks,
-        s.urgent_runs,
-        s.reclaimed_bytes >> 20,
-    )
+    format_summary_line(enabled(), stats())
 }
 
 #[cfg(test)]
@@ -452,18 +647,346 @@ mod tests {
         let mut gate = Gate::new();
         let t0 = Instant::now();
 
-        assert!(!gate.should_run(Band::Calm, t0, false));
-        assert!(gate.should_run(Band::Warm, t0, false));
+        assert!(!gate.should_run(Band::Calm, t0, false).run);
+        assert!(gate.should_run(Band::Warm, t0, false).run);
         // Within 1 s Warm cooldown -> skipped.
-        assert!(!gate.should_run(Band::Warm, t0 + Duration::from_millis(500), false));
+        assert!(!gate.should_run(Band::Warm, t0 + Duration::from_millis(500), false).run);
         // Escalation to High fires immediately.
-        assert!(gate.should_run(Band::High, t0 + Duration::from_millis(500), false));
+        assert!(gate.should_run(Band::High, t0 + Duration::from_millis(500), false).run);
         // Within 250 ms High cooldown -> skipped unless woken.
-        assert!(!gate.should_run(Band::High, t0 + Duration::from_millis(600), false));
-        assert!(gate.should_run(Band::High, t0 + Duration::from_millis(600), true));
+        assert!(!gate.should_run(Band::High, t0 + Duration::from_millis(600), false).run);
+        assert!(gate.should_run(Band::High, t0 + Duration::from_millis(600), true).run);
         // After 250 ms High cooldown -> fires again.
-        assert!(gate.should_run(Band::High, t0 + Duration::from_millis(850), false));
-        // Escalation to OverBudget fires immediately.
-        assert!(gate.should_run(Band::OverBudget, t0 + Duration::from_millis(860), false));
+        assert!(gate.should_run(Band::High, t0 + Duration::from_millis(850), false).run);
+        // Escalation to OverBudget fires immediately and permits compaction wake.
+        let esc = gate.should_run(Band::OverBudget, t0 + Duration::from_millis(860), false);
+        assert!(esc.run);
+        assert!(esc.allow_wake_compaction);
+    }
+
+    #[test]
+    fn over_budget_backoff_schedule_resets_and_skips_compaction_wakes() {
+        let mut gate = Gate::new();
+        let mut t = Instant::now();
+
+        // Initial escalation -> active 50 ms schedule with compaction wake allowed.
+        let d0 = gate.should_run(Band::OverBudget, t, false);
+        assert_eq!(d0, GateDecision { run: true, allow_wake_compaction: true, backoff_skipped: false });
+        gate.note_result(Band::OverBudget, 0);
+        assert_eq!(gate.zero_reclaim_streak, 1);
+
+        // Exact exponential progression on consecutive zero-reclaim passes:
+        // streak 1 -> 500 ms, streak 2 -> 2_000 ms, streak 3 -> 5_000 ms, streak >= 4 -> 10_000 ms.
+        for (expected_streak, expected_wait_ms) in [(1u8, 500u64), (2, 2_000), (3, 5_000), (4, 10_000), (5, 10_000)] {
+            assert_eq!(gate.zero_reclaim_streak, expected_streak);
+            let early = gate.should_run(Band::OverBudget, t + Duration::from_millis(expected_wait_ms - 1), false);
+            assert_eq!(early, GateDecision { run: false, allow_wake_compaction: false, backoff_skipped: true });
+            t += Duration::from_millis(expected_wait_ms);
+            let run = gate.should_run(Band::OverBudget, t, false);
+            assert_eq!(run, GateDecision { run: true, allow_wake_compaction: false, backoff_skipped: false });
+            gate.note_result(Band::OverBudget, 0);
+        }
+
+        // Reclaiming > 0 bytes resets immediately to streak 0 (50 ms + wake compaction allowed).
+        gate.note_result(Band::OverBudget, MB);
+        assert_eq!(gate.zero_reclaim_streak, 0);
+        assert!(!gate.should_run(Band::OverBudget, t + Duration::from_millis(49), false).run);
+        let after_reclaim = gate.should_run(Band::OverBudget, t + Duration::from_millis(50), false);
+        assert_eq!(
+            after_reclaim,
+            GateDecision { run: true, allow_wake_compaction: true, backoff_skipped: false }
+        );
+
+        // Build streak back up, then verify explicit wake resets instantly.
+        gate.note_result(Band::OverBudget, 0);
+        gate.note_result(Band::OverBudget, 0);
+        gate.note_result(Band::OverBudget, 0);
+        assert_eq!(gate.zero_reclaim_streak, 3);
+        t += Duration::from_millis(60);
+        let woken = gate.should_run(Band::OverBudget, t, true);
+        assert_eq!(woken, GateDecision { run: true, allow_wake_compaction: true, backoff_skipped: false });
+        assert_eq!(gate.zero_reclaim_streak, 0);
+
+        // Build streak back up, then verify Calm -> OverBudget resets instantly.
+        gate.note_result(Band::OverBudget, 0);
+        gate.note_result(Band::OverBudget, 0);
+        assert_eq!(gate.zero_reclaim_streak, 2);
+        assert!(!gate.should_run(Band::Calm, t + Duration::from_millis(10), false).run);
+        assert_eq!(gate.zero_reclaim_streak, 0);
+        let re_enter = gate.should_run(Band::OverBudget, t + Duration::from_millis(20), false);
+        assert_eq!(re_enter, GateDecision { run: true, allow_wake_compaction: true, backoff_skipped: false });
+
+        // Verify High drop also clears streak immediately.
+        gate.note_result(Band::OverBudget, 0);
+        gate.note_result(Band::OverBudget, 0);
+        assert_eq!(gate.zero_reclaim_streak, 2);
+        let _ = gate.should_run(Band::High, t + Duration::from_millis(30), false);
+        assert_eq!(gate.zero_reclaim_streak, 0);
+    }
+
+    #[test]
+    fn tick_step_counts_over_budget_urgent_respects_backoff_wake_and_kill_switch() {
+        let gate = GateState::new();
+        let wake = AtomicBool::new(true);
+        let counters = Counters::new();
+        let t0 = Instant::now();
+        let over = snap(4 * GB, 4 * GB + 1048 * MB, false);
+        let calm = snap(4 * GB, 2 * GB, false);
+
+        // Kill-switch (`LARP_VRAM_TRIM=0`) returns early without mutating wake or counters.
+        let mut called = 0u32;
+        tick_step(false, over, CommitPressure::Normal, &gate, &wake, t0, &counters, |_, _, _| {
+            called += 1;
+            0
+        });
+        assert_eq!(called, 0);
+        assert!(wake.load(Ordering::Relaxed));
+        assert_eq!(
+            counters.stats(),
+            TrimStats {
+                ticks: 0,
+                urgent_runs: 0,
+                over_budget_urgent: 0,
+                reclaimed_bytes: 0,
+                backoff_skips: 0,
+                compaction_wakes_skipped: 0,
+            }
+        );
+
+        // Calm band stays zero-work.
+        tick_step(true, calm, CommitPressure::Normal, &gate, &wake, t0, &counters, |_, _, _| {
+            called += 1;
+            0
+        });
+        assert_eq!(called, 0);
+        assert!(wake.load(Ordering::Relaxed));
+
+        // First OverBudget tick increments both urgent counters, allows compaction wake, and passes overshoot bytes.
+        wake.store(false, Ordering::Relaxed);
+        let mut seen = None;
+        tick_step(true, over, CommitPressure::Normal, &gate, &wake, t0, &counters, |a, ob, allow_wake| {
+            seen = Some((a, ob, allow_wake));
+            64 * MB
+        });
+        assert_eq!(
+            seen,
+            Some((
+                TrimActions {
+                    vram_warm: false,
+                    vram_high: false,
+                    vram_urgent: true,
+                    pc_warm: false,
+                    pc_critical: false,
+                },
+                1048 * MB,
+                true,
+            ))
+        );
+        assert_eq!(
+            counters.stats(),
+            TrimStats {
+                ticks: 1,
+                urgent_runs: 1,
+                over_budget_urgent: 1,
+                reclaimed_bytes: 64 * MB,
+                backoff_skips: 0,
+                compaction_wakes_skipped: 0,
+            }
+        );
+
+        // Within 50 ms OverBudget cooldown without wake -> skipped (not a backoff skip because streak == 0).
+        tick_step(
+            true,
+            over,
+            CommitPressure::Normal,
+            &gate,
+            &wake,
+            t0 + Duration::from_millis(25),
+            &counters,
+            |_, _, _| {
+                called += 1;
+                MB
+            },
+        );
+        assert_eq!(called, 0);
+        assert_eq!(counters.stats().urgent_runs, 1);
+        assert_eq!(counters.stats().backoff_skips, 0);
+
+        // Explicit wake bypasses the 50 ms cooldown and clears `wake`.
+        // Returning 0 reclaimed bytes engages streak 1 (500 ms backoff).
+        wake.store(true, Ordering::Relaxed);
+        let mut woke_allow = None;
+        tick_step(
+            true,
+            over,
+            CommitPressure::Normal,
+            &gate,
+            &wake,
+            t0 + Duration::from_millis(30),
+            &counters,
+            |_, _, allow_wake| {
+                woke_allow = Some(allow_wake);
+                0
+            },
+        );
+        assert!(!wake.load(Ordering::Relaxed));
+        assert_eq!(woke_allow, Some(true));
+        assert_eq!(counters.stats().ticks, 2);
+        assert_eq!(counters.stats().urgent_runs, 2);
+        assert_eq!(counters.stats().over_budget_urgent, 2);
+        assert_eq!(counters.stats().compaction_wakes_skipped, 0);
+
+        // After a 0-reclaim OverBudget pass, +50 ms (t0+80ms) is throttled and counted as a backoff skip.
+        tick_step(
+            true,
+            over,
+            CommitPressure::Normal,
+            &gate,
+            &wake,
+            t0 + Duration::from_millis(80),
+            &counters,
+            |_, _, _| {
+                called += 1;
+                0
+            },
+        );
+        assert_eq!(called, 0);
+        assert_eq!(counters.stats().ticks, 2);
+        assert_eq!(counters.stats().backoff_skips, 1);
+
+        // After the full 500 ms backoff (t0+530ms), fires with compaction wake skipped.
+        // Returning 0 again advances to streak 2 (2_000 ms backoff).
+        let mut backoff_allow = None;
+        tick_step(
+            true,
+            over,
+            CommitPressure::Normal,
+            &gate,
+            &wake,
+            t0 + Duration::from_millis(530),
+            &counters,
+            |_, _, allow_wake| {
+                backoff_allow = Some(allow_wake);
+                0
+            },
+        );
+        assert_eq!(backoff_allow, Some(false));
+        assert_eq!(counters.stats().ticks, 3);
+        assert_eq!(counters.stats().compaction_wakes_skipped, 1);
+
+        // At +500 ms (t0+1030ms), still throttled under streak 2 (2_000 ms backoff).
+        tick_step(
+            true,
+            over,
+            CommitPressure::Normal,
+            &gate,
+            &wake,
+            t0 + Duration::from_millis(1_030),
+            &counters,
+            |_, _, _| {
+                called += 1;
+                0
+            },
+        );
+        assert_eq!(called, 0);
+        assert_eq!(counters.stats().backoff_skips, 2);
+
+        // Dropping to Calm via tick_step resets GateState so re-entering OverBudget fires immediately.
+        tick_step(
+            true,
+            calm,
+            CommitPressure::Normal,
+            &gate,
+            &wake,
+            t0 + Duration::from_millis(1_040),
+            &counters,
+            |_, _, _| {
+                called += 1;
+                0
+            },
+        );
+        assert_eq!(called, 0);
+        let mut reenter_allow = None;
+        tick_step(
+            true,
+            over,
+            CommitPressure::Normal,
+            &gate,
+            &wake,
+            t0 + Duration::from_millis(1_050),
+            &counters,
+            |_, _, allow_wake| {
+                reenter_allow = Some(allow_wake);
+                MB
+            },
+        );
+        assert_eq!(reenter_allow, Some(true));
+        assert_eq!(counters.stats().ticks, 4);
+        assert_eq!(counters.stats().urgent_runs, 4);
+        assert_eq!(counters.stats().over_budget_urgent, 4);
+        assert_eq!(counters.stats().compaction_wakes_skipped, 1);
+
+        // Discrete GPU with green VRAM + Critical OS commit ticks after 50 ms (reclaimed > 0 reset backoff)
+        // and does not count as a compaction wake skip because `vram_urgent` is false.
+        let mut pc_seen = None;
+        tick_step(
+            true,
+            calm,
+            CommitPressure::Critical,
+            &gate,
+            &wake,
+            t0 + Duration::from_millis(1_100),
+            &counters,
+            |a, ob, allow_wake| {
+                pc_seen = Some((a, ob, allow_wake));
+                0
+            },
+        );
+        assert_eq!(
+            pc_seen,
+            Some((
+                TrimActions {
+                    vram_warm: false,
+                    vram_high: false,
+                    vram_urgent: false,
+                    pc_warm: true,
+                    pc_critical: true,
+                },
+                0,
+                true,
+            ))
+        );
+        assert_eq!(
+            counters.stats(),
+            TrimStats {
+                ticks: 5,
+                urgent_runs: 4,
+                over_budget_urgent: 4,
+                reclaimed_bytes: 65 * MB,
+                backoff_skips: 2,
+                compaction_wakes_skipped: 1,
+            }
+        );
+
+        // Simulate 2 explicit OOM `trim_urgent()` calls and verify summary formatting.
+        counters.urgent_runs.fetch_add(2, Ordering::Relaxed);
+        assert_eq!(
+            format_summary_line(true, counters.stats()),
+            "; vram trim (LARP_VRAM_TRIM=on): 5 ticks, 6 urgent (4 over-budget, 2 oom; 65 MB reclaimed; 2 backoff skips, 1 compaction wakes skipped)"
+        );
+        assert_eq!(
+            format_summary_line(
+                false,
+                TrimStats {
+                    ticks: 0,
+                    urgent_runs: 0,
+                    over_budget_urgent: 0,
+                    reclaimed_bytes: 0,
+                    backoff_skips: 0,
+                    compaction_wakes_skipped: 0,
+                }
+            ),
+            "; vram trim (LARP_VRAM_TRIM=off): 0 ticks, 0 urgent (0 over-budget, 0 oom; 0 MB reclaimed; 0 backoff skips, 0 compaction wakes skipped)"
+        );
     }
 }

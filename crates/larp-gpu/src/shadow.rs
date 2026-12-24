@@ -381,6 +381,124 @@ pub(crate) static SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// takes for copies in the card's memory.
 pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Stage 0 counters for `LARP_SHADOW_HOST_SETTLE` (Cycle 12 Lane 1):
+/// - `HOST_MERGE_SETTLES`: Bug A — `!carded()` `merge_under_writes` forced `WHY_STALE`
+///   settle instead of writing title bytes directly into live GPU-in-use `self.data`.
+/// - `HOST_RELAY_GUARDS`: Bug B — `relay_worker` / `relay_hand_back_guarded` deferred
+///   or waited on overlapping unfinished GPU writers before reading `!carded()` `self.data`.
+pub(crate) static HOST_MERGE_SETTLES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HOST_RELAY_GUARDS: AtomicU64 = AtomicU64::new(0);
+
+/// Fast `AtomicU8`-cached kill-switch for `LARP_SHADOW_HOST_SETTLE`
+/// (`0=uninit, 1=off, 2=on`). Default ON; `0`/`off`/`false`/`no` restores the
+/// legacy unsafe `!carded()` direct write/read paths for bisecting.
+static HOST_SETTLE_CACHE: AtomicU8 = AtomicU8::new(0);
+
+fn parse_host_settle(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn init_host_settle_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = parse_host_settle(std::env::var("LARP_SHADOW_HOST_SETTLE").ok().as_deref());
+        tracing::info!(
+            on,
+            "shadow: host-RAM (!carded) settle + relay overlap guard (LARP_SHADOW_HOST_SETTLE)"
+        );
+        on
+    });
+    HOST_SETTLE_CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[inline(always)]
+pub(crate) fn host_settle_enabled() -> bool {
+    match HOST_SETTLE_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_host_settle_enabled(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostMergeAction {
+    NoChange,
+    Settle,
+    DirectWrite,
+}
+
+#[inline]
+fn host_merge_action(title: &[u8], held: &[u8], host_settle: bool) -> HostMergeAction {
+    if title == held {
+        HostMergeAction::NoChange
+    } else if host_settle {
+        HostMergeAction::Settle
+    } else {
+        HostMergeAction::DirectWrite
+    }
+}
+
+/// Applies a `!carded()` page merge check under in-flight GPU writes.
+/// Returns `true` when the caller must force a `WHY_STALE` settle instead of
+/// writing `title` into live GPU-in-use `data`.
+///
+/// # Safety
+/// When `host_settle` is `false` (legacy `LARP_SHADOW_HOST_SETTLE=0`), `data`
+/// must be valid for writes of `title.len()` bytes.
+unsafe fn apply_host_merge_page(
+    title: &[u8],
+    held: &mut [u8],
+    data: *mut u8,
+    host_settle: bool,
+) -> (bool, u64, u64) {
+    match host_merge_action(title, held, host_settle) {
+        HostMergeAction::NoChange => (false, 0, 0),
+        HostMergeAction::Settle => (true, 0, 0),
+        HostMergeAction::DirectWrite => {
+            let mut runs = 0u64;
+            let mut bytes = 0u64;
+            for (r, m) in changed_runs(title, held) {
+                // SAFETY: caller upholds `data` validity for legacy path.
+                unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), data.add(r), m) };
+                held[r..r + m].copy_from_slice(&title[r..r + m]);
+                runs += 1;
+                bytes += m as u64;
+            }
+            (false, runs, bytes)
+        }
+    }
+}
+
+/// Checks whether any `!carded()` writeback read range in `reads`
+/// (`(shadow_ptr, start, end)`) overlaps any active unfinished GPU writer range
+/// in `writers` (`(shadow_ptr, start, end, queue, fence)`). Returns the max
+/// blocking fence per host queue (`[GRAPHICS, COMPUTE]`) when any overlaps.
+#[inline]
+pub(crate) fn overlapping_host_writer_fences(
+    reads: &[(usize, usize, usize)],
+    writers: &[(usize, usize, usize, usize, u64)],
+) -> Option<[Option<u64>; 2]> {
+    let mut wait: [Option<u64>; 2] = [None, None];
+    let mut any = false;
+    for &(rs, ra, rb) in reads {
+        if ra >= rb {
+            continue;
+        }
+        for &(ws, wa, wb, queue, fence) in writers {
+            if rs == ws && ra < wb && wa < rb && queue < 2 {
+                any = true;
+                wait[queue] = Some(wait[queue].map_or(fence, |prev| prev.max(fence)));
+            }
+        }
+    }
+    any.then_some(wait)
+}
+
 /// The host copies of big title buffers are in the card's own memory
 /// (since one run showed it holds: the BVH skinning list went from 50.5 to
 /// 4.5 ms on the card).
@@ -418,10 +536,54 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// smaller buffers are then found by the card's hashes too, and with that
 /// the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
-/// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice).
+/// The most bytes of copies in the card's memory (`Card::before` holds
+/// 128-bit piece hashes — ~32 KiB per 128 MiB, NOT a full VRAM twin — while
+/// `Card::staging` lives in host RAM).
 const CARD_MOST: u64 = 1024 << 20;
 const CARD_MOST_LOW_VRAM: u64 = 384 << 20;
+const CARD_MOST_ULTRA_LOW_VRAM: u64 = 64 << 20;
+
+/// Resolves the card-side copy byte cap (`LARP_SHADOW_CARD_MOST_MB`, `0` disables
+/// card-side copies). On `<= 4.5 GiB` GPUs (`ultra_low_vram`), defaults to
+/// `64 MiB` so hot `>= 1 MiB` writable buffers keep card-local VRAM bandwidth
+/// and hash-compare readback while staying bounded (`Card::before` hashes add
+/// only ~16 KiB per 64 MiB). `LARP_SHADOW_CARD_MOST_MB=0` still disables card
+/// copies completely (relying on `LARP_SHADOW_HOST_SETTLE` for coherency).
+fn card_most_bytes_for(low_vram: bool, ultra_low_vram: bool, env_mb: Option<&str>) -> u64 {
+    if let Some(mb) = env_mb.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return mb.min(4096) << 20;
+    }
+    if ultra_low_vram {
+        CARD_MOST_ULTRA_LOW_VRAM
+    } else if low_vram {
+        CARD_MOST_LOW_VRAM
+    } else {
+        CARD_MOST
+    }
+}
+
+fn card_most_bytes() -> u64 {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let env_raw = ENV.get_or_init(|| std::env::var("LARP_SHADOW_CARD_MOST_MB").ok());
+    let figs = crate::cardmem::cached_figures().or_else(crate::cardmem::figures);
+    let ultra_low = figs.is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
+    let low = crate::cardmem::low_vram();
+    let most = card_most_bytes_for(low, ultra_low, env_raw.as_deref());
+    if !LOGGED.load(Ordering::Relaxed)
+        && (figs.is_some() || env_raw.is_some())
+        && !LOGGED.swap(true, Ordering::Relaxed)
+    {
+        tracing::info!(
+            card_most_mb = most >> 20,
+            low_vram = low,
+            ultra_low_vram = ultra_low,
+            env_override = env_raw.as_deref().unwrap_or(""),
+            "shadow: card-side copy cap (LARP_SHADOW_CARD_MOST_MB)"
+        );
+    }
+    most
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -470,8 +632,8 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
     let least = CARD_LEAST;
-    let most = if crate::cardmem::low_vram() { CARD_MOST_LOW_VRAM } else { CARD_MOST };
-    if size < least || size >= 1 << 30 {
+    let most = card_most_bytes();
+    if most == 0 || size < least || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
@@ -523,32 +685,61 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 1536 << 20;
+const WINDOW_MAPPED_MOST_ULTRA_LOW_VRAM: u64 = 0;
 const WINDOW_MAPPED_MOST_LOW_VRAM: u64 = 768 << 20;
 const WINDOW_MAPPED_MOST_HIGH_VRAM: u64 = 4096 << 20;
 const WINDOW_MAPPED_MOST_ULTRA_VRAM: u64 = 6144 << 20;
 
 /// Effective ReBAR `GPU_UPLOAD` budget for loose windows (`LARP_WINDOWS_BAR_MB`
-/// overrides; otherwise `768 MiB` on `<=8 GiB`, `1536 MiB` on `10-14 GiB`,
-/// `4096 MiB` on `16-19 GiB`, and `6144 MiB` on `>=20 GiB` cards).
-fn window_mapped_limit() -> u64 {
-    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    if let Some(bytes) = *OVERRIDE.get_or_init(|| {
-        std::env::var("LARP_WINDOWS_BAR_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(|mb| mb << 20)
-    }) {
+/// overrides; otherwise `0` on `<=4.5 GiB` ultra-low VRAM, `768 MiB` on `<=8 GiB`,
+/// `1536 MiB` on `10-14 GiB`, `4096 MiB` on `16-19 GiB`, and `6144 MiB` on `>=20 GiB` cards).
+fn window_mapped_limit_for(
+    low_vram: bool,
+    ultra_low_vram: bool,
+    mid_or_low_vram: bool,
+    adapter_memory: u64,
+    override_bytes: Option<u64>,
+) -> u64 {
+    if let Some(bytes) = override_bytes {
         return bytes;
     }
-    if crate::cardmem::low_vram() {
+    if ultra_low_vram {
+        WINDOW_MAPPED_MOST_ULTRA_LOW_VRAM
+    } else if low_vram {
         WINDOW_MAPPED_MOST_LOW_VRAM
-    } else if host().is_some_and(|h| h.adapter_memory() >= (20u64 << 30)) {
+    } else if adapter_memory >= (20u64 << 30) {
         WINDOW_MAPPED_MOST_ULTRA_VRAM
-    } else if !crate::cardmem::mid_or_low_vram() {
+    } else if !mid_or_low_vram {
         WINDOW_MAPPED_MOST_HIGH_VRAM
     } else {
         WINDOW_MAPPED_MOST
     }
+}
+
+#[inline]
+fn is_ultra_low_vram_gpu() -> bool {
+    crate::cardmem::cached_figures()
+        .or_else(crate::cardmem::figures)
+        .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget))
+}
+
+fn window_mapped_limit() -> u64 {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let override_bytes = *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_WINDOWS_BAR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
+    });
+    let ultra_low = is_ultra_low_vram_gpu();
+    let adapter_memory = host().map_or(0, |h| h.adapter_memory());
+    window_mapped_limit_for(
+        crate::cardmem::low_vram(),
+        ultra_low,
+        crate::cardmem::mid_or_low_vram(),
+        adapter_memory,
+        override_bytes,
+    )
 }
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
@@ -612,8 +803,12 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
     let most = window_mapped_limit();
+    if most == 0 {
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let room = crate::cardmem::may_place(size);
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
@@ -4151,17 +4346,22 @@ impl Shadow {
     /// zero-initialized buffer so an unfilled placed copy is never published.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>, zeroed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
+        let size = len.next_multiple_of(1 << 16);
         let wb_l0_target = !zeroed && len > 0 && len <= 512 << 10 && crate::host::wb_uploads();
-        let direct_sub = if !zeroed && !wb_l0_target && len > 0 && len <= slab::MAX_LEN && slab::enabled() {
+        let direct_sub = if !zeroed
+            && !wb_l0_target
+            && len > 0
+            && len <= slab::MAX_LEN
+            && slab::enabled()
+        {
             slab::alloc_direct(len)
         } else {
             None
         };
         let (mut shadow, tracked_size, made_zeroed) = if wb_l0_target
             && let Some(h) = host()
-            && let Some((buffer, direct)) = h.uav_buffer_wb_l0(crate::hostmem::Pool::Copies, len.next_multiple_of(1 << 16))
+            && let Some((buffer, direct)) = h.uav_buffer_wb_l0(crate::hostmem::Pool::Copies, size)
         {
-            let size = len.next_multiple_of(1 << 16);
             crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded (UMA WB L0)"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -4805,14 +5005,26 @@ impl Shadow {
                     // bytes at the copy's offsets (`writing`), and these
                     // are in a declared range.
                     let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
-                    for (r, m) in changed_runs(title, held) {
-                        // SAFETY: inside the copy's mapping. The card may be
-                        // writing the copy beside these bytes; they are
-                        // written here and nothing around them.
-                        unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
-                        held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                    // SAFETY: `self.data.add(at)` is inside the copy's mapping
+                    // for `n` bytes; legacy `LARP_SHADOW_HOST_SETTLE=0` path
+                    // only writes changed runs when `host_settle` is false.
+                    let (must_settle, runs, bytes) =
+                        unsafe { apply_host_merge_page(title, held, self.data.add(at), host_settle_enabled()) };
+                    if must_settle {
+                        let hits = HOST_MERGE_SETTLES.fetch_add(1, Ordering::Relaxed) + 1;
+                        if hits == 1 {
+                            tracing::info!(
+                                id = self.id,
+                                addr = lo,
+                                bytes = n,
+                                "shadow: !carded copy modified under in-flight GPU writes; forcing WHY_STALE settle (LARP_SHADOW_HOST_SETTLE)"
+                            );
+                        }
+                        return true;
+                    }
+                    if runs > 0 {
+                        MERGED[1].fetch_add(runs, Ordering::Relaxed);
+                        MERGED[2].fetch_add(bytes, Ordering::Relaxed);
                     }
                 }
                 drop(before);
@@ -5043,10 +5255,12 @@ impl Shadow {
         let mut bytes = 0;
         for (i, &(a, b)) in runs.iter().enumerate() {
             if let Some(&(na, nb)) = runs.get(i + 1) {
-                crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
-            }
-            if let Some(&(na, nb)) = runs.get(i + 2) {
-                crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
+                let nlen = nb.saturating_sub(na);
+                if nlen >= 16384 {
+                    crate::safecopy::prefetch_read_nta(na as *const u8, nlen);
+                } else {
+                    crate::safecopy::prefetch_read_t0(na as *const u8, nlen);
+                }
             }
             bytes += self.copy(a, b);
         }
@@ -5256,10 +5470,12 @@ impl Shadow {
         let mut bytes = 0;
         for (i, &(a, b)) in runs.iter().enumerate() {
             if let Some(&(na, nb)) = runs.get(i + 1) {
-                crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
-            }
-            if let Some(&(na, nb)) = runs.get(i + 2) {
-                crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
+                let nlen = nb.saturating_sub(na);
+                if nlen >= 16384 {
+                    crate::safecopy::prefetch_read_nta(na as *const u8, nlen);
+                } else {
+                    crate::safecopy::prefetch_read_t0(na as *const u8, nlen);
+                }
             }
             bytes += self.copy(a, b);
         }
@@ -5277,7 +5493,6 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        crate::safecopy::prefetch_read_nta(from as *const u8, to - from);
         // One read of the region map both decides and drives the copy: a
         // buffer taken or let go after it is seen at the next copy, never
         // half in this one (`taken_in` is empty, without allocating, when
@@ -5296,10 +5511,12 @@ impl Shadow {
             let spans = outside(from, to, taken);
             for (i, &(lo, hi)) in spans.iter().enumerate() {
                 if let Some(&(nlo, nhi)) = spans.get(i + 1) {
-                    crate::safecopy::prefetch_read_nta(nlo as *const u8, nhi.saturating_sub(nlo));
-                }
-                if let Some(&(nlo, nhi)) = spans.get(i + 2) {
-                    crate::safecopy::prefetch_read_nta(nlo as *const u8, nhi.saturating_sub(nlo));
+                    let nlen = nhi.saturating_sub(nlo);
+                    if nlen >= 16384 {
+                        crate::safecopy::prefetch_read_nta(nlo as *const u8, nlen);
+                    } else {
+                        crate::safecopy::prefetch_read_t0(nlo as *const u8, nlen);
+                    }
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::regions::read(lo, hi);
@@ -5363,10 +5580,12 @@ impl Shadow {
             };
             for (i, &(a, b)) in plain.iter().enumerate() {
                 if let Some(&(na, nb)) = plain.get(i + 1) {
-                    crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
-                }
-                if let Some(&(na, nb)) = plain.get(i + 2) {
-                    crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
+                    let nlen = nb.saturating_sub(na);
+                    if nlen >= 16384 {
+                        crate::safecopy::prefetch_read_nta(na as *const u8, nlen);
+                    } else {
+                        crate::safecopy::prefetch_read_t0(na as *const u8, nlen);
+                    }
                 }
                 crate::regions::why(a, b, crate::regions::Why::BySize);
                 copied += self.copy(a, b);
@@ -9599,14 +9818,6 @@ unsafe fn copy_to_wc(src: *const u8, dst: *mut u8, len: usize) {
 }
 
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
-    let may_watch_skip = shadow.has_direct()
-        && matches!(why, Upload::Written)
-        && (shadow.len as usize) >= DIRECT_WATCH_MIN_LEN
-        && shadow.readback.is_none()
-        && unpack_watch_since(shadow.watch_since.load(Ordering::Relaxed)).is_some_and(|(s, _)| s != 0);
-    if shadow.len > 0 && shadow.readback.is_none() && !may_watch_skip {
-        crate::safecopy::prefetch_read_nta(shadow.start as *const u8, shadow.len as usize);
-    }
     let by_pages = matches!(why, Upload::Written)
         && shadow.uploaded.is_some()
         && !shadow.has_direct()
@@ -12699,10 +12910,11 @@ pub(crate) fn place_can_move(copy: &Arc<Shadow>, bytes: u64) -> bool {
     let Some(host) = host() else { return false };
     if copy.is_window_flag() {
         let most = window_mapped_limit();
-        MAPPED[0].load(Ordering::Relaxed) + bytes <= most
+        most > 0 && MAPPED[0].load(Ordering::Relaxed) + bytes <= most
     } else {
-        let most = if crate::cardmem::low_vram() { CARD_MOST_LOW_VRAM } else { CARD_MOST };
-        (CARD_LEAST..1 << 30).contains(&bytes)
+        let most = card_most_bytes();
+        most > 0
+            && (CARD_LEAST..1 << 30).contains(&bytes)
             && host.card_ready()
             && CARD_BYTES[0].load(Ordering::Relaxed) + bytes <= most
     }
@@ -14950,6 +15162,121 @@ mod shadow_dir_tests {
         assert!(validate_open_existing_heap_args(0x10000, 65536));
         // Without a live D3D12 device in unit tests, fallback returns None cleanly.
         assert!(open_existing_heap_l0(0x10000, 65536, false).is_none());
+    }
+
+    #[test]
+    fn card_most_bytes_selects_ultra_low_low_high_and_env_override() {
+        use super::{CARD_MOST, CARD_MOST_LOW_VRAM, CARD_MOST_ULTRA_LOW_VRAM, card_most_bytes_for};
+        assert_eq!(CARD_MOST_ULTRA_LOW_VRAM, 64 << 20);
+        assert_eq!(card_most_bytes_for(false, false, None), CARD_MOST);
+        assert_eq!(card_most_bytes_for(true, false, None), CARD_MOST_LOW_VRAM);
+        assert_eq!(card_most_bytes_for(true, true, None), 64 << 20);
+        assert_eq!(card_most_bytes_for(false, true, None), 64 << 20);
+        assert_eq!(card_most_bytes_for(true, true, Some("0")), 0);
+        assert_eq!(card_most_bytes_for(true, true, Some(" 256 ")), 256 << 20);
+        assert_eq!(card_most_bytes_for(false, false, Some("9999")), 4096 << 20);
+        assert_eq!(card_most_bytes_for(true, false, Some("bad")), CARD_MOST_LOW_VRAM);
+    }
+
+    #[test]
+    fn host_settle_parses_default_on_and_kill_switch_values() {
+        use super::parse_host_settle;
+        assert!(parse_host_settle(None));
+        assert!(parse_host_settle(Some("")));
+        assert!(parse_host_settle(Some("1")));
+        assert!(parse_host_settle(Some("true")));
+        assert!(!parse_host_settle(Some("0")));
+        assert!(!parse_host_settle(Some(" off ")));
+        assert!(!parse_host_settle(Some("FALSE")));
+        assert!(!parse_host_settle(Some("no")));
+    }
+
+    #[test]
+    fn host_merge_under_writes_settles_on_diff_without_mutating_live_data() {
+        use super::apply_host_merge_page;
+        // Identical page (e.g. re-dirtied by `store_runs`): no settle, no write.
+        let title_same = [1u8, 2, 3, 4];
+        let mut held_same = [1u8, 2, 3, 4];
+        let mut data_same = [9u8, 9, 9, 9];
+        let (settle, runs, bytes) =
+            unsafe { apply_host_merge_page(&title_same, &mut held_same, data_same.as_mut_ptr(), true) };
+        assert!(!settle);
+        assert_eq!((runs, bytes), (0, 0));
+        assert_eq!(data_same, [9, 9, 9, 9]);
+        assert_eq!(held_same, [1, 2, 3, 4]);
+
+        // Changed page with `host_settle=true`: forces settle, leaves `data` and `held` untouched.
+        let title_diff = [1u8, 7, 3, 8];
+        let mut held = [1u8, 2, 3, 4];
+        let mut data = [5u8, 5, 5, 5];
+        let (settle, runs, bytes) =
+            unsafe { apply_host_merge_page(&title_diff, &mut held, data.as_mut_ptr(), true) };
+        assert!(settle);
+        assert_eq!((runs, bytes), (0, 0));
+        assert_eq!(data, [5, 5, 5, 5]);
+        assert_eq!(held, [1, 2, 3, 4]);
+
+        // Legacy `LARP_SHADOW_HOST_SETTLE=0`: writes changed runs straight into `data` and `held`.
+        let (settle, runs, bytes) =
+            unsafe { apply_host_merge_page(&title_diff, &mut held, data.as_mut_ptr(), false) };
+        assert!(!settle);
+        assert_eq!((runs, bytes), (2, 2));
+        assert_eq!(data, [5, 7, 5, 8]);
+        assert_eq!(held, [1, 7, 3, 8]);
+    }
+
+    #[test]
+    fn overlapping_host_writer_fences_detects_overlap_and_tracks_max_per_queue() {
+        use super::overlapping_host_writer_fences;
+        let reads = [(0x100usize, 16usize, 64usize)];
+        // Different shadow or disjoint ranges: safe (None).
+        let safe = [
+            (0x200, 0, 128, 0, 10),
+            (0x100, 0, 16, 0, 11),
+            (0x100, 64, 96, 1, 12),
+        ];
+        assert_eq!(overlapping_host_writer_fences(&reads, &safe), None);
+
+        // Overlapping writers across both queues: returns max fence per queue.
+        let writers = [
+            (0x100, 32, 80, 0, 15),
+            (0x100, 10, 20, 0, 21),
+            (0x100, 63, 70, 1, 7),
+            (0x200, 16, 64, 1, 99),
+        ];
+        assert_eq!(overlapping_host_writer_fences(&reads, &writers), Some([Some(21), Some(7)]));
+    }
+
+    #[test]
+    fn window_mapped_limit_selects_zero_on_ultra_low_and_preserves_tiers() {
+        use super::{
+            WINDOW_MAPPED_MOST, WINDOW_MAPPED_MOST_HIGH_VRAM, WINDOW_MAPPED_MOST_LOW_VRAM,
+            WINDOW_MAPPED_MOST_ULTRA_LOW_VRAM, WINDOW_MAPPED_MOST_ULTRA_VRAM,
+            window_mapped_limit_for,
+        };
+        assert_eq!(WINDOW_MAPPED_MOST_ULTRA_LOW_VRAM, 0);
+        assert_eq!(window_mapped_limit_for(true, true, true, 3 << 30, None), 0);
+        assert_eq!(window_mapped_limit_for(false, true, false, 4 << 30, None), 0);
+        assert_eq!(
+            window_mapped_limit_for(true, true, true, 3 << 30, Some(256 << 20)),
+            256 << 20
+        );
+        assert_eq!(
+            window_mapped_limit_for(true, false, true, 8 << 30, None),
+            WINDOW_MAPPED_MOST_LOW_VRAM
+        );
+        assert_eq!(
+            window_mapped_limit_for(false, false, true, 12 << 30, None),
+            WINDOW_MAPPED_MOST
+        );
+        assert_eq!(
+            window_mapped_limit_for(false, false, false, 16 << 30, None),
+            WINDOW_MAPPED_MOST_HIGH_VRAM
+        );
+        assert_eq!(
+            window_mapped_limit_for(false, false, false, 24 << 30, None),
+            WINDOW_MAPPED_MOST_ULTRA_VRAM
+        );
     }
 }
 

@@ -112,6 +112,8 @@ fn run_worker_pass(req: Request) {
     let Some(host) = crate::host::host() else {
         return;
     };
+    // Snapshot in-flight compaction sources outside `MIPS` to prevent lock nesting.
+    let in_flight = in_flight_compact_keys();
     // Only the background worker blocks on `MIPS`; submission uses `try_lock`.
     let (candidates, evicted, evicted_resources) = {
         let mut guard = MIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -125,6 +127,7 @@ fn run_worker_pass(req: Request) {
             &req.sparse,
             req.frame,
             refusals.as_ref(),
+            &in_flight,
             req.most_textures,
             req.choose_cap,
             &mut cursor,
@@ -159,8 +162,9 @@ fn run_worker_pass(req: Request) {
     }
 }
 
-/// Non-blocking publish of any completed background compaction batch.
-/// Returns `(stale_allocations, moved_count)`.
+/// Non-blocking stage of any completed background compaction batch into
+/// Phase 1 GPU copies ([`stage_compact_copies`]).
+/// Returns `(stale_allocations, staged_count)`.
 pub(super) fn drain_ready() -> (Vec<Arc<Hosted>>, usize) {
     let placed = {
         let Ok(mut batch) = READY.try_lock() else {
@@ -171,7 +175,7 @@ pub(super) fn drain_ready() -> (Vec<Arc<Hosted>>, usize) {
         }
         std::mem::take(&mut *batch)
     };
-    publish_ready(placed)
+    stage_compact_copies(placed)
 }
 
 /// Returns `true` if a ready batch is currently waiting to be published.

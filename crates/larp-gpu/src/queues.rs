@@ -206,6 +206,26 @@ mod tests {
         assert_eq!(resolve_compute_queue(Some("direct"), false, true, false), (false, false));
         assert_eq!(resolve_compute_queue(None, true, true, false), (false, false));
     }
+
+    #[test]
+    fn nvidia_legacy_auto_enables_one_queue_with_explicit_overrides() {
+        // NVIDIA Maxwell/Pascal (`mesh_emul = true`) auto-enables single queue when unset/auto.
+        assert_eq!(resolve_one_queue(None, true, true), (true, true));
+        assert_eq!(resolve_one_queue(Some("auto"), true, true), (true, true));
+        assert_eq!(resolve_one_queue(Some("  "), true, true), (true, true));
+        // Modern NVIDIA RTX (`mesh_emul = false`) and non-NVIDIA (AMD/Intel) stay dual-queue.
+        assert_eq!(resolve_one_queue(None, true, false), (false, false));
+        assert_eq!(resolve_one_queue(None, false, true), (false, false));
+        assert_eq!(resolve_one_queue(None, false, false), (false, false));
+        // Explicit env overrides always win.
+        assert_eq!(resolve_one_queue(Some("0"), true, true), (false, false));
+        assert_eq!(resolve_one_queue(Some("off"), true, true), (false, false));
+        assert_eq!(resolve_one_queue(Some("false"), true, true), (false, false));
+        assert_eq!(resolve_one_queue(Some("no"), true, true), (false, false));
+        assert_eq!(resolve_one_queue(Some("1"), true, false), (true, false));
+        assert_eq!(resolve_one_queue(Some("on"), false, false), (true, false));
+        assert_eq!(resolve_one_queue(Some("true"), false, true), (true, false));
+    }
 }
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
@@ -214,15 +234,44 @@ pub(crate) fn for_kind(kind: u32) -> usize {
     if kind == 2 && !one() { COMPUTE } else { GRAPHICS }
 }
 
+fn resolve_one_queue(raw: Option<&str>, is_nvidia: bool, mesh_emul: bool) -> (bool, bool) {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => (true, false),
+        Some("0" | "off" | "false" | "no") => (false, false),
+        None | Some("" | "auto") => {
+            if is_nvidia && mesh_emul {
+                (true, true)
+            } else {
+                (false, false)
+            }
+        }
+        Some(_) => (false, false),
+    }
+}
+
 /// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
-/// the graphics host queue too, in the order they are submitted, to tell
-/// whether a fault needs the two queues.
+/// the graphics host queue too, in the order they are submitted.
+///
+/// Auto-enabled on NVIDIA Maxwell/Pascal legacy GPUs (`vendor == NVIDIA && mesh_emul`),
+/// which lack concurrent hardware async compute and suffer `~21 ms/f` (Maxwell) or
+/// `>100 ms` spike (Pascal) cross-queue fence stalls; set `LARP_ONE_QUEUE=0` to opt out.
 fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_ONE_QUEUE").is_some_and(|v| v == "1");
+        let raw = std::env::var("LARP_ONE_QUEUE").ok();
+        let is_nvidia = crate::vendor::vendor() == crate::vendor::NVIDIA;
+        let mesh_emul = crate::legacy::compat().mesh_emul;
+        let (on, auto) = resolve_one_queue(raw.as_deref(), is_nvidia, mesh_emul);
         if on {
-            tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
+            if auto {
+                tracing::info!(
+                    "host queues: one (auto for NVIDIA legacy Maxwell/Pascal; LARP_ONE_QUEUE=0 disables); the title's compute queues' submissions run on the graphics host queue"
+                );
+            } else {
+                tracing::info!(
+                    "host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue"
+                );
+            }
         }
         on
     })

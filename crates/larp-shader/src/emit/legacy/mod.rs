@@ -28,7 +28,8 @@ pub use bary::{
     synthesize_triangle_inputs_gs, vertex_copy_name,
 };
 pub use mesh_corner::{
-    CornerMesh, is_corner_eligible, is_corner_eligible_container, translate_corner_mesh,
+    CornerMesh, CornerOutputFilter, corner_filter_for_ps, is_corner_eligible,
+    is_corner_eligible_container, translate_corner_mesh, translate_corner_mesh_filtered,
 };
 pub use mesh_expand::{
     ExpandedMesh, ExpandedMeshLayout, LEGACY_MESH_SPACE, SLOT_MESH_META, SLOT_MESH_RECORDS,

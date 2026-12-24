@@ -216,6 +216,20 @@ fn initial_active_workers(max_workers: usize, headroom: Option<(u64, u64)>, offl
     by_phys.min(by_commit).clamp(2, max_w)
 }
 
+fn initial_active_workers_for(
+    max_workers: usize,
+    headroom: Option<(u64, u64)>,
+    offline: bool,
+    legacy_compact: bool,
+) -> usize {
+    let base = initial_active_workers(max_workers, headroom, offline);
+    if legacy_compact && !offline {
+        base.min(LEGACY_COLD_CAP)
+    } else {
+        base
+    }
+}
+
 /// The system's commit left (`ullAvailPageFile` plus remaining page-file growth
 /// capped by each drive's own free space).
 pub(super) fn commit_left() -> Option<u64> {
@@ -694,6 +708,31 @@ fn keep_used_cap() -> usize {
     })
 }
 
+fn parse_toggle_default_on(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Cycle 9 Lane 2 (`LARP_WARM_DEFER_SIBLINGS`, default ON; `=0` restores
+/// promoting unused shader-set siblings into synchronous `HOLD` under
+/// `LARP_WARM=used_only`).
+fn warm_defer_siblings_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_toggle_default_on(std::env::var("LARP_WARM_DEFER_SIBLINGS").ok().as_deref()))
+}
+
+fn should_promote_siblings_in_hold(
+    fast_play: bool,
+    keep_siblings: bool,
+    has_used_exact: bool,
+    used_only: bool,
+    defer_siblings: bool,
+) -> bool {
+    !fast_play && keep_siblings && has_used_exact && !(used_only && defer_siblings)
+}
+
 /// Whether to also prewarm graphics state siblings sharing the exact same
 /// shader set as keys in `used-pipelines.txt` (`LARP_KEEP_USED_SIBLINGS`, default ON).
 fn keep_used_siblings() -> bool {
@@ -1111,16 +1150,26 @@ impl Pending {
             // Pre-translate shaders BEFORE entering `drivercomp::admit` so no thread
             // holds a driver compilation slot while waiting on another thread's translation.
             let is_quad = self.base.is_some();
+            let mesh_emul = crate::legacy::compat().mesh_emul;
+            let replay_opt = warm_replay_opt_enabled();
+            let hold_translate_t0 = HOLD.load(Ordering::Relaxed).then(Instant::now);
             for s in &self.shaders {
+                if should_skip_pretranslate_stage(s.stage, mesh_emul, replay_opt) {
+                    continue;
+                }
                 if is_quad && s.stage == "pixel" {
                     let _ = s.quad_translated();
                 } else {
                     let _ = s.translated();
                 }
             }
+            if let Some(t0) = hold_translate_t0 {
+                HOLD_TRANSLATE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             let _admit = super::drivercomp::admit(self.demand());
             let _in_flight = InFlight::begin(&self.key, &self.shaders, cached_on_disk);
-            crashed::guard_making(&self.key, &self.shaders, || match &self.base {
+            let hold_host_t0 = HOLD.load(Ordering::Relaxed).then(Instant::now);
+            let made = crashed::guard_making(&self.key, &self.shaders, || match &self.base {
                 None => {
                     let graphics = self
                         .graphics
@@ -1137,7 +1186,11 @@ impl Pending {
                     }
                     made
                 }
-            })
+            });
+            if let Some(t0) = hold_host_t0 {
+                HOLD_HOST_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            made
         };
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
@@ -3802,15 +3855,29 @@ fn queue(p: &Arc<Pending>, from_title: bool) -> bool {
     if p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
         return false;
     }
-    if p.computes()
-        && !OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
-        && let Some(opening) = super::opening::previous()
-        && !opening.contains(p.key())
-    {
-        // Warm non-opening compute PSOs onto disk at boot (skipped if already on
-        // disk, released immediately after saving blob) so first dispatch loads
-        // from blob in ~1 ms instead of stalling on a multi-second cold compile.
-        p.lazy.store(true, Ordering::Relaxed);
+    if p.computes() && !OFFLINE_PRECOMPILE.load(Ordering::Relaxed) {
+        if let Some(opening) = super::opening::previous()
+            && !opening.contains(p.key())
+        {
+            // Warm non-opening compute PSOs onto disk at boot (skipped if already on
+            // disk, released immediately after saving blob) so first dispatch loads
+            // from blob in ~1 ms instead of stalling on a multi-second cold compile.
+            p.lazy.store(true, Ordering::Relaxed);
+        } else if !super::opening::enabled()
+            && HOLD.load(Ordering::Acquire)
+            && let Some(keep_eager) = super::opening::bg_keep_eager()
+            && super::opening::should_defer_compute_to_bg(
+                true,
+                false,
+                has_blob(p) || BG_COMPUTE_VAULT_FALLBACK.load(Ordering::Acquire),
+                keep_eager.contains(p.key()),
+                false,
+                true,
+            )
+            && defer_compute_to_bg(p)
+        {
+            return false;
+        }
     }
     if warm::defers(p) {
         return false;
@@ -3928,16 +3995,218 @@ fn preload_cache_end() {
     }
 }
 
+static HOLD_BEGAN: OnceLock<Instant> = OnceLock::new();
+static HOLD_TRANSLATE_NS: AtomicU64 = AtomicU64::new(0);
+static HOLD_HOST_NS: AtomicU64 = AtomicU64::new(0);
+static SIBLINGS_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static BG_COMPUTE_QUEUED: AtomicU64 = AtomicU64::new(0);
+static BG_COMPUTE_VAULT_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+fn select_bg_compute_defers(
+    bg_enabled: bool,
+    lazy_policy: bool,
+    offline: bool,
+    holding: bool,
+    exact_flags: &[bool],
+    vault_pipeline_count: usize,
+) -> (Vec<bool>, bool) {
+    let exact_hits = exact_flags.iter().filter(|&&b| b).count();
+    let use_vault_fallback =
+        bg_enabled && !lazy_policy && !offline && holding && exact_hits == 0 && vault_pipeline_count > 0;
+    let defer = exact_flags
+        .iter()
+        .map(|&exact_hit| {
+            let is_cached =
+                super::opening::bg_compute_candidate_is_warm(exact_hit, exact_hits, vault_pipeline_count);
+            super::opening::should_defer_compute_to_bg(
+                bg_enabled,
+                lazy_policy,
+                is_cached,
+                false,
+                offline,
+                holding,
+            )
+        })
+        .collect();
+    (defer, use_vault_fallback)
+}
+
+struct BgComputeState {
+    started: bool,
+    queuing: bool,
+    pending: Vec<Arc<Pending>>,
+}
+
+impl BgComputeState {
+    const fn new() -> Self {
+        Self { started: false, queuing: false, pending: Vec::new() }
+    }
+
+    fn defer_if_not_started(&mut self, p: &Arc<Pending>) -> bool {
+        if self.started {
+            return false;
+        }
+        if !p.deferred.swap(true, Ordering::Relaxed) {
+            self.pending.push(Arc::clone(p));
+            BG_COMPUTE_QUEUED.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+
+    fn take_and_start(&mut self) -> Vec<Arc<Pending>> {
+        self.started = true;
+        std::mem::take(&mut self.pending)
+    }
+
+    fn begin_handoff(&mut self) -> Vec<Arc<Pending>> {
+        self.started = true;
+        self.queuing = true;
+        std::mem::take(&mut self.pending)
+    }
+
+    fn finish_handoff(&mut self) {
+        self.queuing = false;
+    }
+
+    fn has_unstarted_or_queuing(&self) -> bool {
+        (!self.started && !self.pending.is_empty()) || self.queuing
+    }
+}
+
+static BG_COMPUTE: Mutex<BgComputeState> = Mutex::new(BgComputeState::new());
+
+fn bg_compute_pending_handoff() -> bool {
+    BG_COMPUTE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .has_unstarted_or_queuing()
+}
+
+fn should_evict_disk_backed_on_drain(
+    offline: bool,
+    listed_queued: bool,
+    waiting: u64,
+    bg_compute_pending: bool,
+) -> bool {
+    !offline && listed_queued && waiting == 0 && !bg_compute_pending
+}
+
+fn defer_compute_to_bg(p: &Arc<Pending>) -> bool {
+    BG_COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).defer_if_not_started(p)
+}
+
+fn start_bg_compute_warm() {
+    if !super::opening::bg_compute_enabled()
+        || super::opening::enabled()
+        || warm::mode() == warm::WarmMode::Off
+        || OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("larp-bg-compute-warm".into()).spawn(|| {
+        struct HandoffGuard;
+        impl Drop for HandoffGuard {
+            fn drop(&mut self) {
+                BG_COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).finish_handoff();
+            }
+        }
+        let wait_start = Instant::now();
+        while !LISTED_QUEUED.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let pending = BG_COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).begin_handoff();
+        let handoff = HandoffGuard;
+        if pending.is_empty()
+            || PRELOAD_CARD.is_stopped()
+            || crate::commit_pressure::play_warm_stopped()
+        {
+            drop(handoff);
+            maybe_evict_disk_backed();
+            return;
+        }
+        let mut batch: Vec<Arc<Pending>> = Vec::with_capacity(pending.len());
+        for p in pending {
+            p.deferred.store(false, Ordering::Relaxed);
+            if p.made.get().is_some()
+                || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+                || p.warmed.load(Ordering::Relaxed)
+                || p.shaders.is_empty()
+                || is_bad_key(p.key())
+                || crashed::is_listed(p.key())
+                || super::skipped_shader(&p.shaders).is_some()
+            {
+                continue;
+            }
+            batch.push(p);
+        }
+        if batch.is_empty() {
+            drop(handoff);
+            maybe_evict_disk_backed();
+            return;
+        }
+        let began = Instant::now();
+        let (added, blob_ms, push_ms) = start_priority_batch_counted(&batch, QUEUED);
+        drop(handoff);
+        if added == 0 {
+            maybe_evict_disk_backed();
+        }
+        tracing::info!(
+            queued = added,
+            candidates = batch.len(),
+            skipped_already_queued = batch.len().saturating_sub(added as usize),
+            waiting = WAITING.load(Ordering::Relaxed),
+            blob_ms,
+            push_ms,
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: post-HOLD background cached compute warming queued (LARP_WARM_BG_COMPUTE=0 disables)"
+        );
+    });
+}
+
 fn finish_warm_hold() {
-    let _ = HOLD_ENDED.set(Instant::now());
+    let ended = *HOLD_ENDED.get_or_init(Instant::now);
     preload_cache_end();
     HOLD.store(false, Ordering::Release);
     wake_workers_after_hold();
     if !WARM_HOLD_ENDED_FIRED.swap(true, Ordering::AcqRel) {
+        let hold_ms = HOLD_BEGAN.get().map_or(0, |t| ended.saturating_duration_since(*t).as_millis() as u64);
+        let (shards_premapped, load_slot_calls, load_slot_ms) = super::blobs::premap_and_load_slot_stats();
+        let (load_compute_ms, load_compute_n, load_gfx_ms, load_gfx_n, create_pipe_ms, create_pipe_n) =
+            super::blobs::hold_pipe_timing_stats();
+        let (corner_ms, rs_ms) = super::host::hold_host_timing_stats();
+        tracing::info!(
+            hold_ms,
+            made = FINISHED.load(Ordering::Relaxed),
+            loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+            skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+            siblings_deferred = SIBLINGS_DEFERRED.load(Ordering::Relaxed),
+            bg_compute_queued = BG_COMPUTE_QUEUED.load(Ordering::Relaxed),
+            bg_compute_vault_fallback = BG_COMPUTE_VAULT_FALLBACK.load(Ordering::Relaxed),
+            shards_premapped,
+            load_slot_calls,
+            load_slot_ms,
+            translate_ms = HOLD_TRANSLATE_NS.load(Ordering::Relaxed) / 1_000_000,
+            host_ms = HOLD_HOST_NS.load(Ordering::Relaxed) / 1_000_000,
+            load_compute_ms,
+            load_compute_n,
+            load_gfx_ms,
+            load_gfx_n,
+            create_pipe_ms,
+            create_pipe_n,
+            corner_ms,
+            rs_ms,
+            worker_wait_ms = WORKER_NS[0].load(Ordering::Relaxed) / 1_000_000,
+            worker_busy_ms = WORKER_NS[1].load(Ordering::Relaxed) / 1_000_000,
+            defer_siblings = warm_defer_siblings_enabled(),
+            bg_compute = super::opening::bg_compute_enabled(),
+            "pipelines: warm HOLD Stage 0 breakdown"
+        );
         if let Some(cb) = WARM_HOLD_ENDED_CB.get() {
             cb();
         }
         super::drivercomp::start();
+        start_bg_compute_warm();
         start_post_warm_prebind();
         // Warm-map NVIDIA DXCache asynchronously right after warm hold so the
         // first uncached in-world PSO never triggers a lazy 4-12 s driver map freeze.
@@ -4151,6 +4420,7 @@ fn start_post_warm_prebind() {
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
     let fp = fast_play();
+    let _ = HOLD_BEGAN.set(Instant::now());
     HOLD.store(waits() && warm::mode() != warm::WarmMode::Off, Ordering::Relaxed);
     super::blobs::prewarm_disk_index();
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
@@ -4176,16 +4446,35 @@ fn listed() {
             .filter_map(|k| super::manifest::parse_key16(k))
             .collect();
         let used_exact = used_at_start();
+        let has_cache = !used_exact.is_empty()
+            || !with_variant.is_empty()
+            || super::blobs::cache_present();
+        WARMING_FROM_CACHE.store(has_cache, Ordering::Release);
+        MANIFEST_CHECKED.store(true, Ordering::Release);
+        if warm_replay_opt_enabled() && has_cache {
+            let mut active = used_exact.clone();
+            active.extend(super::created::dispatched());
+            active.extend(with_variant.iter().cloned());
+            super::blobs::spawn_premap_manifest_shards(active);
+        }
         let used_raw: crate::host::FastSet<[u8; 16]> = used_exact
             .iter()
             .filter_map(|k| super::manifest::parse_key16(k))
             .collect();
         let cap = keep_used_cap();
-        let promote_siblings = !fp.enabled && keep_used_siblings() && !used_exact.is_empty();
         let used_only = warm::mode() == warm::WarmMode::UsedOnly;
+        let select_siblings = !fp.enabled && keep_used_siblings() && !used_exact.is_empty();
+        let defer_siblings = used_only && warm_defer_siblings_enabled();
+        let promote_siblings = should_promote_siblings_in_hold(
+            fp.enabled,
+            keep_used_siblings(),
+            !used_exact.is_empty(),
+            used_only,
+            defer_siblings,
+        );
         let filter_t0 = Instant::now();
         let mut used_shader_sets: crate::host::FastSet<[u8; 16]> = crate::host::FastSet::default();
-        if promote_siblings || used_only {
+        if select_siblings || used_only {
             for e in &pipe_idx.entries {
                 if e.is_compute() {
                     continue;
@@ -4207,7 +4496,7 @@ fn listed() {
                     || used_raw.contains(&e.pipeline_key)
                     || (with_variant_raw.contains(&e.pipeline_key)
                         && used_raw.contains(&quad_key_bytes(e.pipeline_key)))
-                    || (promote_siblings && e.has_state() && used_shader_sets.contains(&e.shader_set_sig))
+                    || (select_siblings && e.has_state() && used_shader_sets.contains(&e.shader_set_sig))
                 {
                     out.push(i);
                 }
@@ -4240,13 +4529,18 @@ fn listed() {
         let resolve_ms = resolve_t0.elapsed().as_millis() as u64;
         let pending_t0 = Instant::now();
         let mut sibling_candidates: Vec<([u8; 16], Arc<Pending>)> = Vec::new();
+        let mut bg_compute_candidates: Vec<Arc<Pending>> = Vec::new();
         let mut base_batch: Vec<Arc<Pending>> = Vec::new();
         let mut queued_batch: Vec<Arc<Pending>> = Vec::new();
         let mut kept_resident_total = used_exact.len();
         let mut siblings_promoted = 0usize;
+        let mut siblings_deferred = 0usize;
         let record_families = family_index::enabled();
         let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
         let opening = (!offline).then(super::opening::previous).flatten();
+        let bg_keep = (!offline && !super::opening::enabled())
+            .then(super::opening::bg_keep_eager)
+            .flatten();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         let prepare_for_batch = |p: &Arc<Pending>, base: &mut Vec<Arc<Pending>>, bulk: &mut Vec<Arc<Pending>>| -> bool {
             if p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
@@ -4285,8 +4579,7 @@ fn listed() {
             if record_families && is_graphics && p.graphics.is_some() {
                 family_index::record(&p);
             }
-            if promote_siblings
-                && is_graphics
+            if is_graphics
                 && !used_raw.contains(&entry.pipeline_key)
                 && p.graphics.is_some()
                 && !p.keep_resident.load(Ordering::Relaxed)
@@ -4297,20 +4590,34 @@ fn listed() {
                 // siblings already load asynchronously via the urgent-blob lane
                 // without blocking draws, so skipping ~4,500 unused mesh variants
                 // saves hundreds of MiB of RAM + driver PSO VRAM and ~8s of boot.
-                sibling_candidates.push((sig, Arc::clone(&p)));
+                if promote_siblings {
+                    sibling_candidates.push((sig, Arc::clone(&p)));
+                } else if defer_siblings && used_shader_sets.contains(&sig) {
+                    siblings_deferred += 1;
+                }
             }
-            if prepare_for_batch(&p, &mut base_batch, &mut queued_batch) {
+            if !is_graphics
+                && bg_keep.is_some_and(|keep_eager| !keep_eager.contains(p.key()))
+                && !p.warmed.load(Ordering::Relaxed)
+                && !p.shaders.is_empty()
+                && super::skipped_shader(&p.shaders).is_none()
+            {
+                bg_compute_candidates.push(Arc::clone(&p));
+            } else if prepare_for_batch(&p, &mut base_batch, &mut queued_batch) {
                 queued += 1;
             }
             if p.graphics.is_some() && with_variant_raw.contains(&entry.pipeline_key) {
                 let q = shared(Pending::quad_of(&p));
-                if promote_siblings
-                    && is_graphics
+                if is_graphics
                     && !used_raw.contains(&quad_key_bytes(entry.pipeline_key))
                     && !q.keep_resident.load(Ordering::Relaxed)
                     && !q.is_async_geometry()
                 {
-                    sibling_candidates.push((sig, Arc::clone(&q)));
+                    if promote_siblings {
+                        sibling_candidates.push((sig, Arc::clone(&q)));
+                    } else if defer_siblings && used_shader_sets.contains(&sig) {
+                        siblings_deferred += 1;
+                    }
                 }
                 if prepare_for_batch(&q, &mut base_batch, &mut queued_batch) {
                     variants += 1;
@@ -4318,6 +4625,33 @@ fn listed() {
             }
         }
         let pending_ms = pending_t0.elapsed().as_millis() as u64;
+        let mut bg_compute_deferred = 0usize;
+        let mut bg_compute_vault_fallback = false;
+        let mut bg_vault_pipes = 0usize;
+        if !bg_compute_candidates.is_empty() {
+            let cached_flags = has_blob_batch(&bg_compute_candidates, None);
+            let exact_hits = cached_flags.iter().filter(|&&b| b).count();
+            bg_vault_pipes = if exact_hits == 0 {
+                super::blobs::warm_vault_pipeline_count()
+            } else {
+                0
+            };
+            let bg_on = super::opening::bg_compute_enabled();
+            let lazy_on = super::opening::enabled();
+            let holding = HOLD.load(Ordering::Relaxed);
+            let (defer_flags, use_fallback) =
+                select_bg_compute_defers(bg_on, lazy_on, offline, holding, &cached_flags, bg_vault_pipes);
+            bg_compute_vault_fallback = use_fallback;
+            BG_COMPUTE_VAULT_FALLBACK.store(use_fallback, Ordering::Release);
+            for (p, should_defer) in bg_compute_candidates.into_iter().zip(defer_flags) {
+                if should_defer && defer_compute_to_bg(&p) {
+                    bg_compute_deferred += 1;
+                } else if prepare_for_batch(&p, &mut base_batch, &mut queued_batch) {
+                    queued += 1;
+                }
+            }
+        }
+        SIBLINGS_DEFERRED.fetch_add(siblings_deferred as u64, Ordering::Relaxed);
         let sib_t0 = Instant::now();
         if promote_siblings && !used_shader_sets.is_empty() {
             for (sig, p) in sibling_candidates {
@@ -4335,6 +4669,23 @@ fn listed() {
             }
         }
         let siblings_ms = sib_t0.elapsed().as_millis() as u64;
+        if warm_replay_opt_enabled() && has_cache {
+            let mut extra_premap: HashSet<String> = HashSet::with_capacity(
+                base_batch.len() + queued_batch.len() + bg_compute_deferred,
+            );
+            for p in base_batch.iter().chain(queued_batch.iter()) {
+                extra_premap.insert(p.key().to_owned());
+            }
+            if bg_compute_deferred > 0 {
+                let state = BG_COMPUTE.lock().unwrap_or_else(|e| e.into_inner());
+                for p in &state.pending {
+                    extra_premap.insert(p.key().to_owned());
+                }
+            }
+            if !extra_premap.is_empty() {
+                super::blobs::spawn_premap_manifest_shards(extra_premap);
+            }
+        }
         let queue_t0 = Instant::now();
         let (mut blob_ms, mut push_ms) = (0u64, 0u64);
         if !base_batch.is_empty() {
@@ -4371,6 +4722,10 @@ fn listed() {
             quad_mask_variants = variants,
             kept_resident_keys = used_exact.len(),
             siblings_promoted,
+            siblings_deferred,
+            bg_compute_queued = bg_compute_deferred,
+            bg_compute_vault_fallback,
+            bg_vault_pipes,
             unique_graphics_states = unique_states,
             graphics_state_intern_calls = intern_calls,
             without_a_stored_shader = without_shader,
@@ -4406,6 +4761,15 @@ pub(super) fn precompile(used_only: bool) -> Result<u64, &'static str> {
     super::manifest::load();
     let used = super::created::used();
     let variants = super::created::quads();
+    let has_cache = !used.is_empty() || !variants.is_empty() || super::blobs::cache_present();
+    WARMING_FROM_CACHE.store(has_cache, Ordering::Release);
+    MANIFEST_CHECKED.store(true, Ordering::Release);
+    if warm_replay_opt_enabled() && has_cache {
+        let mut active = used.clone();
+        active.extend(super::created::dispatched());
+        active.extend(variants.iter().cloned());
+        super::blobs::spawn_premap_manifest_shards(active);
+    }
     let catalog = super::created::container_catalog();
     let shd_idx = super::created::open_shader_index(&catalog);
     let mut stored = super::created::ListedShaders::indexed(catalog.bytes(), &shd_idx);
@@ -4526,6 +4890,52 @@ fn slash_dynamic_worker_limit() {
     *guard = Some(Instant::now());
 }
 
+fn aimd_cold_cap(max_workers: usize, offline: bool, legacy_compact: bool) -> usize {
+    let max_w = max_workers.max(2);
+    if legacy_compact && !offline {
+        max_w.min(LEGACY_COLD_CAP)
+    } else {
+        max_w
+    }
+}
+
+/// Computes the next `DYNAMIC_WORKER_LIMIT` from live memory headroom and
+/// warm-boost policy. When `warm_replay_opt` is disabled (or `LARP_LEGACY_WARM_BOOST=0`),
+/// `legacy_compact` GPUs lock the non-boosted/cold AIMD ceiling to [`LEGACY_COLD_CAP`] (`3`).
+/// When `warm_replay_opt` is enabled, uncached `create(None)` compiles are gated separately
+/// in `blobs.rs`, so cached replay scales up to `max_workers` whenever warming from cache
+/// or `loaded_blobs > 0` across both `HOLD` and `AT_PHASES`.
+#[allow(clippy::too_many_arguments)]
+fn dynamic_worker_limit_step(
+    cur: usize,
+    max_workers: usize,
+    commit: u64,
+    phys: u64,
+    offline: bool,
+    legacy_compact: bool,
+    legacy_warm_boost: bool,
+    loaded_blobs: u64,
+    warm_replay_opt: bool,
+    warming_from_manifest: bool,
+    boost: impl FnOnce(usize, usize) -> usize,
+) -> usize {
+    let max_w = max_workers.max(2);
+    let cap_all_legacy = legacy_compact && (!warm_replay_opt || !legacy_warm_boost);
+    let aimd_max = aimd_cold_cap(max_w, offline, cap_all_legacy);
+    let aimd = aimd_next_worker_limit(cur, aimd_max, commit, phys, offline);
+    let cold_stall = legacy_compact
+        && (!legacy_warm_boost
+            || (loaded_blobs == 0 && !(warm_replay_opt && warming_from_manifest)));
+    if offline || cold_stall {
+        return if legacy_compact { aimd.min(LEGACY_COLD_CAP) } else { aimd };
+    }
+    boost(aimd, max_w)
+}
+
+/// Set after `manifest::load()` reports whether an active warm cache or manifest exists.
+static MANIFEST_CHECKED: AtomicBool = AtomicBool::new(false);
+static WARMING_FROM_CACHE: AtomicBool = AtomicBool::new(false);
+
 /// Refreshes [`DYNAMIC_WORKER_LIMIT`] at most once every 250 ms from live OS
 /// memory headroom and returns the current allowed active worker count.
 fn tune_dynamic_worker_limit(total_workers: usize) -> usize {
@@ -4540,23 +4950,48 @@ fn tune_dynamic_worker_limit(total_workers: usize) -> usize {
         return cur;
     }
     let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
+    let legacy_compact = legacy_compact_compile_cap();
+    let legacy_warm_boost = legacy_warm_boost_enabled();
+    let warm_replay_opt = warm_replay_opt_enabled();
+    let warming_from_manifest =
+        !MANIFEST_CHECKED.load(Ordering::Acquire) || WARMING_FROM_CACHE.load(Ordering::Acquire);
+    let in_warm_window =
+        HOLD.load(Ordering::Relaxed) || (warm_replay_opt && AT_PHASES.load(Ordering::Relaxed));
+    let total_ram_gib = crate::host::total_physical_ram().map(|b| b >> 30);
     let next = match memory_headroom() {
         Some((commit, phys)) => {
-            let aimd = aimd_next_worker_limit(cur, max_w, commit, phys, offline);
-            let next = if offline {
-                aimd
-            } else {
-                warm::boost_target(
-                    aimd,
-                    max_w,
-                    HOLD.load(Ordering::Relaxed),
-                    explicit_workers_set(),
-                    !amd_host() && !crate::vendor::is_intel_native(),
-                    super::blobs::MADE.load(Ordering::Relaxed),
-                    Some((commit, phys)),
-                    crate::cardmem::room().1,
-                )
-            };
+            let vram_budget = crate::cardmem::cached_figures()
+                .map(|f| f.budget)
+                .filter(|&b| b > 0)
+                .or_else(|| crate::host::host().map(|h| h.adapter_memory()).filter(|&b| b > 0));
+            let next = dynamic_worker_limit_step(
+                cur,
+                max_w,
+                commit,
+                phys,
+                offline,
+                legacy_compact,
+                legacy_warm_boost,
+                super::blobs::LOADED.load(Ordering::Relaxed),
+                warm_replay_opt,
+                warming_from_manifest,
+                |aimd, max_w| {
+                    warm::boost_target(
+                        aimd,
+                        max_w,
+                        in_warm_window,
+                        explicit_workers_set(),
+                        !amd_host() && !crate::vendor::is_intel_native(),
+                        super::blobs::MADE.load(Ordering::Relaxed),
+                        Some((commit, phys)),
+                        crate::cardmem::room().1,
+                        vram_budget,
+                        total_ram_gib,
+                        legacy_compact && warm_replay_opt,
+                        warm_replay_opt,
+                    )
+                },
+            );
             if next != cur {
                 DYNAMIC_WORKER_LIMIT.store(next, Ordering::Release);
                 tracing::debug!(
@@ -4566,6 +5001,11 @@ fn tune_dynamic_worker_limit(total_workers: usize) -> usize {
                     avail_phys_mb = phys >> 20,
                     avail_commit_mb = commit >> 20,
                     offline,
+                    legacy_compact,
+                    legacy_warm_boost,
+                    warm_replay_opt,
+                    warming_from_manifest,
+                    in_warm_window,
                     "pipeline workers: dynamically scaled active concurrency from live RAM/commit headroom"
                 );
             }
@@ -4789,6 +5229,79 @@ static HOLD_ENDED: OnceLock<Instant> = OnceLock::new();
 fn start_screen_line(since_ready: Duration, said: u64) -> Option<u64> {
     let minutes = since_ready.as_secs() / 60;
     (minutes > said).then_some(minutes)
+}
+
+fn start_screen_line_if_drained(since_ready: Duration, said: u64, waiting: u64) -> Option<u64> {
+    (waiting == 0).then(|| start_screen_line(since_ready, said)).flatten()
+}
+
+const POST_HOLD_STALL_FIRST: Duration = Duration::from_secs(30);
+const POST_HOLD_STALL_REPEAT: Duration = Duration::from_secs(60);
+
+fn post_hold_stall_due(
+    hold: bool,
+    listed_queued: bool,
+    waiting: u64,
+    stalled_for: Duration,
+    next_log_at: Duration,
+) -> bool {
+    !hold && listed_queued && waiting > 0 && stalled_for >= next_log_at
+}
+
+fn log_post_hold_stall(waiting: u64, finished_now: u64, stalled_for: Duration) {
+    let (queue_locked, bg_workers, compiling_n, queued_len, base_len, requested_len) =
+        match QUEUE.try_lock() {
+            Ok(q) => (
+                false,
+                q.bg_workers.len(),
+                q.compiling.len(),
+                q.queued.len(),
+                q.base.len(),
+                q.requested.len(),
+            ),
+            Err(_) => (true, 0, 0, 0, 0, 0),
+        };
+    let (active_jobs_locked, active_jobs) = match ACTIVE_JOBS.try_lock() {
+        Ok(jobs) => {
+            let mut list = Vec::new();
+            for (slot, job) in jobs.iter().enumerate() {
+                if let Some(p) = job {
+                    let tid = p.maker_tid.load(Ordering::Relaxed);
+                    list.push(format!("s{slot}:{}@t{tid}", p.key()));
+                    if list.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+            (false, list)
+        }
+        Err(_) => (true, Vec::new()),
+    };
+    let bg_compute_pending = BG_COMPUTE
+        .try_lock()
+        .map(|s| s.has_unstarted_or_queuing())
+        .unwrap_or(false);
+    tracing::warn!(
+        waiting,
+        finished = finished_now,
+        stalled_s = stalled_for.as_secs(),
+        busy = BUSY.load(Ordering::Relaxed),
+        here_now = HERE_NOW.load(Ordering::Relaxed),
+        in_play_workers = IN_PLAY_WORKERS.load(Ordering::Relaxed),
+        dynamic_limit = DYNAMIC_WORKER_LIMIT.load(Ordering::Relaxed),
+        guard_caught = GUARD_CAUGHT.load(Ordering::Relaxed),
+        commit_pressure = ?crate::commit_pressure::current(),
+        bg_compute_pending,
+        queue_locked,
+        bg_workers,
+        compiling_n,
+        queued_len,
+        base_len,
+        requested_len,
+        active_jobs_locked,
+        active_jobs = ?active_jobs,
+        "pipelines: post-HOLD queue stalled (no completion progress)"
+    );
 }
 
 /// Returns whether post-warmup DXIL/container shedding is enabled
@@ -5336,6 +5849,7 @@ fn progress() {
         let mut shown: Option<(ProgressStage, u64, u64, bool, bool, u64, u64, u64, u64, Option<String>)> = None;
         let mut eta_tracker = BannerEta::new();
         let mut last = (0u64, Instant::now());
+        let mut post_hold_stall_next = POST_HOLD_STALL_FIRST;
         let mut commit_checked_at: Option<Instant> = None;
         let mut was_commit_paused = false;
         let mut last_pause_evict: Option<Instant> = None;
@@ -5343,7 +5857,8 @@ fn progress() {
         let mut wake_seq = 0u64;
         loop {
             if let Some(ready) = HOLD_ENDED.get().filter(|_| !PHASES_DONE.load(Ordering::Relaxed))
-                && let Some(minutes) = start_screen_line(ready.elapsed(), start_screen_said)
+                && let Some(minutes) =
+                    start_screen_line_if_drained(ready.elapsed(), start_screen_said, WAITING.load(Ordering::Relaxed))
             {
                 start_screen_said = minutes;
                 tracing::info!(
@@ -5382,6 +5897,7 @@ fn progress() {
             let finished_now = FINISHED.load(Ordering::Relaxed);
             if finished_now != last.0 || waiting == 0 {
                 last = (finished_now, Instant::now());
+                post_hold_stall_next = POST_HOLD_STALL_FIRST;
                 STUCK.store(false, Ordering::Relaxed);
             } else if HOLD.load(Ordering::Relaxed)
                 && LISTED_QUEUED.load(Ordering::Relaxed)
@@ -5399,6 +5915,15 @@ fn progress() {
                     title_threads_making = HERE_NOW.load(Ordering::Relaxed),
                     "pipelines: stuck during prewarm, releasing title input without them"
                 );
+            } else if post_hold_stall_due(
+                HOLD.load(Ordering::Relaxed),
+                LISTED_QUEUED.load(Ordering::Relaxed),
+                waiting,
+                last.1.elapsed(),
+                post_hold_stall_next,
+            ) {
+                log_post_hold_stall(waiting, finished_now, last.1.elapsed());
+                post_hold_stall_next += POST_HOLD_STALL_REPEAT;
             }
             let made = finished_now.saturating_sub(batch_from);
             let of = made + waiting;
@@ -6037,9 +6562,15 @@ impl Queue {
         }
     }
 
-    fn done(&mut self, worker: usize) {
+    /// Releases `worker`'s `compiling` and `bg_workers` slots. Returns `true`
+    /// iff a background slot was freed while background work (`base`/`queued`/
+    /// `measured`) is still waiting, so callers wake `AVAILABLE` and never
+    /// strand sleeping in-play workers (`bg_workers=0, queued_len>0`).
+    fn done(&mut self, worker: usize) -> bool {
         self.compiling.retain(|&(w, _)| w != worker);
-        self.bg_workers.remove(&worker);
+        let freed_bg = self.bg_workers.remove(&worker);
+        freed_bg
+            && (!self.base.is_empty() || !self.queued.is_empty() || !self.measured.is_empty())
     }
 
     /// Queues a pipeline, or promotes a queued one to a higher priority lane.
@@ -6437,56 +6968,54 @@ fn start_queued_batch<'a>(tasks: impl IntoIterator<Item = &'a Arc<Pending>>) {
     let _ = start_priority_batch(&batch, QUEUED);
 }
 
+fn has_blob_batch(tasks: &[Arc<Pending>], min_priority: Option<u8>) -> Vec<bool> {
+    if tasks.is_empty() || super::blobs::dir().is_none() {
+        return vec![false; tasks.len()];
+    }
+    let check = |p: &Pending| {
+        min_priority.is_none_or(|prio| p.queue_state.load(Ordering::Relaxed) < prio) && has_blob(p)
+    };
+    if tasks.len() < 256 {
+        return tasks.iter().map(|p| check(p)).collect();
+    }
+    // Warm `LibShardVault` / `disk_index` once before spawning short chunks.
+    let _ = check(&tasks[0]);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+    let chunk_size = tasks.len().div_ceil(threads);
+    let parts: Vec<Vec<bool>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = tasks
+            .chunks(chunk_size)
+            .map(|chunk| scope.spawn(move || chunk.iter().map(|p| check(p)).collect::<Vec<bool>>()))
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    let mut out = Vec::with_capacity(tasks.len());
+    for part in parts {
+        out.extend(part);
+    }
+    out
+}
+
 /// Queues a batch of `priority` pipelines (`QUEUED` or `BASE`) under a single
 /// `QUEUE` lock + `AVAILABLE.notify_all()`. Precomputes `has_blob()` outside
 /// `QUEUE.lock()` (in parallel for large batches) so `entry_scope()` hashing
-/// and disk-index initialization never stall workers. Returns `(blob_ms, push_ms)`.
-fn start_priority_batch(tasks: &[Arc<Pending>], priority: u8) -> (u64, u64) {
+/// and disk-index initialization never stall workers. Returns `(added, blob_ms, push_ms)`.
+fn start_priority_batch_counted(tasks: &[Arc<Pending>], priority: u8) -> (u64, u64, u64) {
     if tasks.is_empty() {
-        return (0, 0);
+        return (0, 0, 0);
     }
     if !workers() {
+        let mut built = 0u64;
         for p in tasks {
             if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
                 p.make();
+                built += 1;
             }
         }
-        return (0, 0);
+        return (built, 0, 0);
     }
     let blob_t0 = Instant::now();
-    let has_dir = super::blobs::dir().is_some();
-    let blob_flags: Vec<bool> = if !has_dir {
-        vec![false; tasks.len()]
-    } else if tasks.len() < 256 {
-        tasks
-            .iter()
-            .map(|p| p.queue_state.load(Ordering::Relaxed) < priority && has_blob(p))
-            .collect()
-    } else {
-        // Warm `LibShardVault` / `disk_index` once before spawning short chunks.
-        let _ = has_blob(&tasks[0]);
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
-        let chunk_size = tasks.len().div_ceil(threads);
-        let parts: Vec<Vec<bool>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = tasks
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(|p| p.queue_state.load(Ordering::Relaxed) < priority && has_blob(p))
-                            .collect::<Vec<bool>>()
-                    })
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        });
-        let mut out = Vec::with_capacity(tasks.len());
-        for part in parts {
-            out.extend(part);
-        }
-        out
-    };
+    let blob_flags = has_blob_batch(tasks, Some(priority));
     let blob_ms = blob_t0.elapsed().as_millis() as u64;
     let push_t0 = Instant::now();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -6513,7 +7042,12 @@ fn start_priority_batch(tasks: &[Arc<Pending>], priority: u8) -> (u64, u64) {
         AVAILABLE.notify_all();
     }
     drop(queue);
-    (blob_ms, push_t0.elapsed().as_millis() as u64)
+    (added, blob_ms, push_t0.elapsed().as_millis() as u64)
+}
+
+fn start_priority_batch(tasks: &[Arc<Pending>], priority: u8) -> (u64, u64) {
+    let (_, blob_ms, push_ms) = start_priority_batch_counted(tasks, priority);
+    (blob_ms, push_ms)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6526,14 +7060,21 @@ enum NextLane {
 fn next_with_hydration(
     worker: usize,
     priority_only: bool,
+    park_non_burst: bool,
     mut hydration: Option<&mut hydrate::Pass>,
-) -> (Arc<Pending>, NextLane) {
+) -> Option<(Arc<Pending>, NextLane)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let burst = full_compile_burst();
+        if park_non_burst && !burst {
+            if queue.done(worker) {
+                AVAILABLE.notify_all();
+            }
+            return None;
+        }
         let allow_bg = !priority_only || burst;
         if let Some((p, requested)) = queue.pop(worker, allow_bg) {
-            return (p, if requested { NextLane::Requested } else { NextLane::Queued });
+            return Some((p, if requested { NextLane::Requested } else { NextLane::Queued }));
         }
         if !priority_only
             && let Some(pass) = hydration.as_deref_mut()
@@ -6551,7 +7092,7 @@ fn next_with_hydration(
                     && hydrate::idle()
                     && let Some(p) = pass.claim(&mut queue)
                 {
-                    return (p, NextLane::Hydrate);
+                    return Some((p, NextLane::Hydrate));
                 }
             } else if pass.delay().is_zero() {
                 pass.postpone();
@@ -6649,7 +7190,31 @@ fn is_windows_amd_rdna4() -> bool {
 /// honors `LARP_THREADS_AUTO=0` and trims compact homogeneous `<=16T` CPUs to
 /// `(logical / 2).clamp(2, 8)`), capped by RAM and native AMD stability limits
 /// (`WIN_AMD_RDNA4_BUSY_CAP` on native Windows RDNA 4, `6` on other AMD).
-fn legacy_compact_compile_cap() -> bool {
+pub(super) const LEGACY_COLD_CAP: usize = 3;
+const LEGACY_WARM_MAX_WORKERS: usize = 16;
+
+/// Cycle 5 Lane A2 (`LARP_WARM_REPLAY_OPT`, default ON; `0` restores legacy
+/// whole-pool `LEGACY_COLD_CAP` throttling, `ms_6_6` pre-translation, and serial
+/// shard loading).
+pub(super) fn warm_replay_opt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_WARM_REPLAY_OPT").is_none_or(|v| v != "0"))
+}
+
+/// True when pre-translation of `"mesh"` stages should be skipped because
+/// `mesh_emul` lowers Tier-A `CornerVs` directly from console bytecode and
+/// never uses native `ms_6_6` DXIL.
+#[inline]
+fn should_skip_pretranslate_stage(stage: &str, mesh_emul: bool, warm_replay_opt: bool) -> bool {
+    warm_replay_opt && mesh_emul && stage == "mesh"
+}
+
+fn legacy_warm_boost_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LEGACY_WARM_BOOST").is_none_or(|v| v != "0"))
+}
+
+pub(super) fn legacy_compact_compile_cap() -> bool {
     crate::legacy::compat().mesh_emul
         && (nv_shader_heap_mb().is_some_and(|mb| mb <= NV_SHADER_HEAP_COMPACT_MAX_MB)
             || crate::vendor::own_mb() <= 8_704)
@@ -6664,7 +7229,7 @@ fn default_worker_count_for(
     legacy_compact: bool,
 ) -> usize {
     let base = default_worker_count(pool_threads, logical, ram_cap, windows_amd_rdna4, vendor);
-    if legacy_compact { base.min(3) } else { base }
+    if legacy_compact { base.min(LEGACY_COLD_CAP) } else { base }
 }
 
 fn default_worker_count(
@@ -6736,7 +7301,8 @@ fn worker_count() -> usize {
 ///   logical CPUs while [`DYNAMIC_WORKER_LIMIT`] continuously tunes active threads
 ///   every 250 ms from live free RAM + commit headroom.
 /// - Native Windows AMD keeps conservative driver compiler caps (`amdxc64` stability).
-fn startup_worker_count(
+#[allow(clippy::too_many_arguments)]
+fn startup_worker_count_for(
     logical: usize,
     ram_mib: Option<u64>,
     in_play: usize,
@@ -6744,6 +7310,8 @@ fn startup_worker_count(
     is_win_rdna4: bool,
     vendor: Option<u32>,
     offline: bool,
+    legacy_compact: bool,
+    legacy_warm_boost: bool,
 ) -> usize {
     if explicit_workers {
         return in_play.clamp(1, 64);
@@ -6754,11 +7322,37 @@ fn startup_worker_count(
     if vendor == Some(0x1002) {
         return (logical / 2).clamp(2, 6).max(in_play);
     }
-    if !explicit_workers && legacy_compact_compile_cap() {
-        return in_play.clamp(1, 4);
+    if legacy_compact {
+        if offline || !legacy_warm_boost {
+            return in_play.clamp(1, 4);
+        }
+        let ram_ceiling = ram_burst_ceiling(ram_mib, offline);
+        return logical.min(ram_ceiling).clamp(2, LEGACY_WARM_MAX_WORKERS).max(in_play);
     }
     let ram_ceiling = ram_burst_ceiling(ram_mib, offline);
     logical.min(ram_ceiling).clamp(2, 64).max(in_play)
+}
+
+fn startup_worker_count(
+    logical: usize,
+    ram_mib: Option<u64>,
+    in_play: usize,
+    explicit_workers: bool,
+    is_win_rdna4: bool,
+    vendor: Option<u32>,
+    offline: bool,
+) -> usize {
+    startup_worker_count_for(
+        logical,
+        ram_mib,
+        in_play,
+        explicit_workers,
+        is_win_rdna4,
+        vendor,
+        offline,
+        legacy_compact_compile_cap(),
+        legacy_warm_boost_enabled(),
+    )
 }
 
 /// The pipeline workers' stack size (`8 MiB` default on native Windows per
@@ -6946,12 +7540,20 @@ fn workers() -> bool {
             );
         }
         IN_PLAY_WORKERS.store(in_play, Ordering::Relaxed);
+        let legacy_compact = legacy_compact_compile_cap();
+        let legacy_warm_boost = legacy_warm_boost_enabled();
+        let warm_replay_opt = warm_replay_opt_enabled();
         let initial_active = if explicit_workers || cautious {
             startup
         } else if offline && vendor != Some(0x1002) {
             warm::precompile_worker_cap(startup, ram_mib, memory_headroom(), true)
         } else {
-            initial_active_workers(startup, memory_headroom(), offline)
+            initial_active_workers_for(
+                startup,
+                memory_headroom(),
+                offline,
+                legacy_compact && (!warm_replay_opt || !legacy_warm_boost),
+            )
         };
         DYNAMIC_WORKER_LIMIT.store(initial_active, Ordering::Release);
         let driver_cap = is_windows_amd_non_rdna4()
@@ -6967,6 +7569,9 @@ fn workers() -> bool {
             logical,
             ram_gib = ram_mib.map(|m| m >> 10),
             offline,
+            legacy_compact,
+            legacy_warm_boost,
+            warm_replay_opt,
             urgent_lanes,
             urgent_req_lanes,
             "host pipeline workers: adaptive RAM+core pool sized (dynamic AIMD boot/headless/menu burst, LOWEST play + P-core ABOVE_NORMAL urgent lanes)"
@@ -7040,6 +7645,7 @@ fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_c
             use windows::Win32::System::Threading::*;
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         }
+        let park_non_burst = !fp.enabled && pool_idx >= in_play;
         let mut boot_prio = true;
         let mut parked = false;
         let mut offloaded = false;
@@ -7047,9 +7653,11 @@ fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_c
         let mut hydration: Option<Option<hydrate::Pass>> = None;
         loop {
             let burst = full_compile_burst();
-            if !fp.enabled && pool_idx >= in_play && !burst {
+            if park_non_burst && !burst {
                 if !parked {
-                    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
+                    if QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot) {
+                        AVAILABLE.notify_all();
+                    }
                     parked = true;
                 }
                 std::thread::sleep(Duration::from_millis(200));
@@ -7076,11 +7684,14 @@ fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_c
                 hydration = Some(hydrate::Pass::new());
             }
             let asked = Instant::now();
-            let (p, lane) = next_with_hydration(
+            let Some((p, lane)) = next_with_hydration(
                 slot,
                 priority_only,
+                park_non_burst,
                 hydration.as_mut().and_then(Option::as_mut),
-            );
+            ) else {
+                continue;
+            };
             if lane == NextLane::Hydrate {
                 if let Some(Some(pass)) = hydration.as_mut() {
                     hydrate::run_hydrate(pass, &p);
@@ -7123,6 +7734,14 @@ fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_c
                 .then(super::drivercomp::boost_guard);
                 let _compile = Compile::begin(slot, &p);
                 let _ = run_make(&p, &BUSY);
+            }
+            // Release `compiling` and `bg_workers` before looping back to
+            // `compile_memory_wait` so a sleeping worker (`pool_idx >= 2`) never
+            // holds a `CommitPressure::Critical` background slot and starves `0..2`.
+            // Wake `AVAILABLE` if a freed background slot leaves queued work waiting,
+            // preventing permanent post-HOLD stalls (`bg_workers=0, queued_len>0`).
+            if QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot) {
+                AVAILABLE.notify_all();
             }
             // Unconditionally restore base priority in case `wait_for` boosted
             // this thread from `LOWEST` to `ABOVE_NORMAL` mid-compile.
@@ -7230,6 +7849,23 @@ static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
 
+fn maybe_evict_disk_backed() {
+    if !should_evict_disk_backed_on_drain(
+        OFFLINE_PRECOMPILE.load(Ordering::Relaxed),
+        LISTED_QUEUED.load(Ordering::Relaxed),
+        WAITING.load(Ordering::Relaxed),
+        bg_compute_pending_handoff(),
+    ) {
+        return;
+    }
+    // Evict disk-backed warmup payloads ONCE off-thread (never on a live title
+    // recording thread inside `make_here`, never before post-HOLD `bg_compute`
+    // finishes draining, and never re-scanning 19k+ shaders on late batches).
+    static EVICTED_ONCE: std::sync::Once = std::sync::Once::new();
+    EVICTED_ONCE.call_once(spawn_evict_disk_backed);
+    crate::drivercache::trigger_early_trim();
+}
+
 /// The workers ran out of work: the "host pipelines: all made" line, after
 /// a batch of 10 or more.
 fn say_drained() {
@@ -7270,18 +7906,8 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
-        if !OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
-            && LISTED_QUEUED.load(Ordering::Relaxed)
-            && WAITING.load(Ordering::Relaxed) == 0
-        {
-            // Evict disk-backed warmup payloads ONCE off-thread (never on a
-            // live title recording thread inside `make_here` and never re-scanning
-            // 19k+ shaders on late mid-gameplay batches to free 0 MB).
-            static EVICTED_ONCE: std::sync::Once = std::sync::Once::new();
-            EVICTED_ONCE.call_once(spawn_evict_disk_backed);
-            crate::drivercache::trigger_early_trim();
-        }
     }
+    maybe_evict_disk_backed();
 }
 
 const COMMIT_PAUSED_EVICT_RETRY: Duration = Duration::from_secs(30);
@@ -9003,6 +9629,107 @@ mod tests {
     }
 
     #[test]
+    fn legacy_compact_warm_boost_scales_cached_loads_and_caps_cold_compiles() {
+        const GIB_IN_MIB: u64 = 1024;
+        const MIB: u64 = 1 << 20;
+        let ok_ram = (16_384 * MIB, 12_288 * MIB);
+
+        // GTX 1080 (8C/16T, 32 GB RAM): in_play=3, warm startup spawns 16, cold/disabled stays <= 3.
+        assert_eq!(
+            startup_worker_count_for(16, Some(32 * GIB_IN_MIB), 3, false, false, Some(0x10DE), false, true, true),
+            16
+        );
+        assert_eq!(
+            startup_worker_count_for(16, Some(32 * GIB_IN_MIB), 3, false, false, Some(0x10DE), false, true, false),
+            3
+        );
+        assert_eq!(
+            startup_worker_count_for(16, Some(32 * GIB_IN_MIB), 3, false, false, Some(0x10DE), true, true, true),
+            3
+        );
+        // GTX 970M (4C/8T, 24 GB RAM): in_play=3, warm startup spawns 8, cold/disabled stays <= 3.
+        assert_eq!(
+            startup_worker_count_for(8, Some(24 * GIB_IN_MIB), 3, false, false, Some(0x10DE), false, true, true),
+            8
+        );
+        assert_eq!(
+            startup_worker_count_for(8, Some(24 * GIB_IN_MIB), 3, false, false, Some(0x10DE), false, true, false),
+            3
+        );
+
+        // Initial active workers start capped at LEGACY_COLD_CAP (3) when warm_replay_opt is off,
+        // and use full RAM-safe concurrency (16/8) when warm_replay_opt separates uncached compiles.
+        assert_eq!(initial_active_workers_for(16, Some(ok_ram), false, true), 3);
+        assert_eq!(initial_active_workers_for(8, Some(ok_ram), false, true), 3);
+        assert_eq!(initial_active_workers_for(16, Some(ok_ram), false, false), 16);
+        assert_eq!(initial_active_workers_for(8, Some(ok_ram), false, false), 8);
+
+        // Legacy kill-switch (warm_replay_opt=false): cold start (loaded_blobs == 0) keeps worker limit at 3.
+        assert_eq!(
+            dynamic_worker_limit_step(3, 16, ok_ram.0, ok_ram.1, false, true, true, 0, false, false, |aimd, max_w| {
+                warm::eval_boost(aimd, max_w, true, false, false, true, false, true, 0, Some(ok_ram), Some(4096 * MIB), Some(7162 * MIB)).target
+            }),
+            3
+        );
+        // Warm hydrated startup (loaded_blobs > 0, uncached_made <= 8) boosts straight to 16 (1080) and 8 (970M).
+        let warm_1080 = dynamic_worker_limit_step(3, 16, ok_ram.0, ok_ram.1, false, true, true, 1, false, false, |aimd, max_w| {
+            let d = warm::eval_boost(aimd, max_w, true, false, false, true, false, true, 8, Some(ok_ram), Some(4096 * MIB), Some(7162 * MIB));
+            assert!(d.start && !d.retire);
+            d.target
+        });
+        assert_eq!(warm_1080, 16);
+        let warm_970m = dynamic_worker_limit_step(3, 8, ok_ram.0, ok_ram.1, false, true, true, 4, false, false, |aimd, max_w| {
+            let d = warm::eval_boost(aimd, max_w, true, true, false, true, false, true, 0, Some(ok_ram), Some(900 * MIB), Some(2564 * MIB));
+            assert!(!d.retire);
+            d.target
+        });
+        assert_eq!(warm_970m, 8);
+        // Legacy kill-switch cold compile transition (uncached_made > 8) retires boost and drops to 3.
+        let retired_1080 = dynamic_worker_limit_step(16, 16, ok_ram.0, ok_ram.1, false, true, true, 4, false, false, |aimd, max_w| {
+            let d = warm::eval_boost(aimd, max_w, true, true, false, true, false, true, 9, Some(ok_ram), Some(4096 * MIB), Some(7162 * MIB));
+            assert!(d.retire);
+            d.target
+        });
+        assert_eq!(retired_1080, 3);
+        // Cycle 5 Lane A2 (warm_replay_opt=true): manifest warm does NOT stall on loaded_blobs == 0
+        // and does NOT retire when uncached_made > 8 (blobs.rs enforces <= 3 uncached compiles).
+        let replay_1080 = dynamic_worker_limit_step(16, 16, ok_ram.0, ok_ram.1, false, true, true, 0, true, true, |aimd, max_w| {
+            let d = warm::eval_boost_with_policy(
+                aimd, max_w, true, true, false, true, false, true, 42, Some(ok_ram), Some(4096 * MIB), Some(7162 * MIB), Some(32), true, true,
+            );
+            assert!(!d.retire);
+            d.target
+        });
+        assert_eq!(replay_1080, 16);
+        let replay_970m = dynamic_worker_limit_step(8, 8, 4096 * MIB, 2048 * MIB, false, true, true, 0, true, true, |aimd, max_w| {
+            let d = warm::eval_boost_with_policy(
+                aimd, max_w, true, false, false, true, false, true, 12, Some((4096 * MIB, 2048 * MIB)), Some(900 * MIB), Some(2564 * MIB), Some(24), true, true,
+            );
+            assert!(!d.retire);
+            d.target
+        });
+        assert_eq!(replay_970m, 8);
+        // Genuinely empty cold cache (loaded_blobs == 0, warming_from_manifest == false) stays <= 3.
+        let empty_cold = dynamic_worker_limit_step(16, 16, ok_ram.0, ok_ram.1, false, true, true, 0, true, false, |_, max_w| max_w);
+        assert_eq!(empty_cold, 3);
+        // Kill-switch LARP_LEGACY_WARM_BOOST=0 never boosts past 3.
+        assert_eq!(
+            dynamic_worker_limit_step(3, 16, ok_ram.0, ok_ram.1, false, true, false, 100, true, true, |_, max_w| max_w),
+            3
+        );
+    }
+
+    #[test]
+    fn mesh_emul_skips_native_ms_6_6_pretranslate_only() {
+        assert!(should_skip_pretranslate_stage("mesh", true, true));
+        assert!(!should_skip_pretranslate_stage("pixel", true, true));
+        assert!(!should_skip_pretranslate_stage("vertex", true, true));
+        assert!(!should_skip_pretranslate_stage("compute", true, true));
+        assert!(!should_skip_pretranslate_stage("mesh", false, true));
+        assert!(!should_skip_pretranslate_stage("mesh", true, false));
+    }
+
+    #[test]
     fn w9c7_pso_wait_bounds_quad_prewarm_and_opt_in_mesh_warm() {
         // CLANCY_MESH_WARM MUST default to OFF (opt-in only)!
         assert!(!parse_mesh_warm(None));
@@ -9929,6 +10656,144 @@ mod tests {
     }
 
     #[test]
+    fn warm_defer_siblings_policy_and_toggle() {
+        assert!(parse_toggle_default_on(None));
+        assert!(parse_toggle_default_on(Some("1")));
+        assert!(parse_toggle_default_on(Some("true")));
+        assert!(!parse_toggle_default_on(Some("0")));
+        assert!(!parse_toggle_default_on(Some("off")));
+        assert!(!parse_toggle_default_on(Some("false")));
+        assert!(!parse_toggle_default_on(Some("NO")));
+
+        // Under LARP_WARM=used_only with defer_siblings=true, siblings are NOT promoted.
+        assert!(!should_promote_siblings_in_hold(false, true, true, true, true));
+        // Kill-switch LARP_WARM_DEFER_SIBLINGS=0 restores promotion.
+        assert!(should_promote_siblings_in_hold(false, true, true, true, false));
+        // LARP_WARM=all preserves promotion.
+        assert!(should_promote_siblings_in_hold(false, true, true, false, true));
+        // Fast-play, keep_siblings=false, or empty used_exact never promote.
+        assert!(!should_promote_siblings_in_hold(true, true, true, false, false));
+        assert!(!should_promote_siblings_in_hold(false, false, true, false, false));
+        assert!(!should_promote_siblings_in_hold(false, true, false, false, false));
+    }
+
+    #[test]
+    fn bg_compute_state_dedups_and_stops_deferring_after_start() {
+        let cs = test_shader("compute", "aaaa1111bbbb2222");
+        let p1 = Arc::new(Pending::new(vec![cs.clone()], None));
+        let p2 = Arc::new(Pending::new(vec![test_shader("compute", "cccc3333dddd4444")], None));
+        let _ = cs;
+
+        let mut state = BgComputeState::new();
+        assert!(state.defer_if_not_started(&p1));
+        // Second defer of the same Pending returns true without duplicating it.
+        assert!(state.defer_if_not_started(&p1));
+        let taken = state.take_and_start();
+        assert_eq!(taken.len(), 1);
+        assert!(Arc::ptr_eq(&taken[0], &p1));
+        // After start, new compute PSOs are NOT deferred so they can never strand.
+        assert!(!state.defer_if_not_started(&p2));
+        assert!(!p2.deferred.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn bg_compute_defers_nonzero_on_eager_host_with_empty_manifest_and_warm_vault() {
+        let p1 = Arc::new(Pending::new(vec![test_shader("compute", "1111aaaa2222bbbb")], None));
+        let p2 = Arc::new(Pending::new(vec![test_shader("compute", "3333cccc4444dddd")], None));
+
+        // >4.5 GiB non-lazy host, empty manifest (exact_flags all false), warm vault (30,301 PSOs).
+        let (flags, used_fallback) =
+            select_bg_compute_defers(true, false, false, true, &[false, false], 30_301);
+        assert!(used_fallback);
+        assert_eq!(flags, vec![true, true]);
+
+        let mut state = BgComputeState::new();
+        let mut queued = 0usize;
+        for (p, should_defer) in [&p1, &p2].into_iter().zip(flags) {
+            if should_defer && state.defer_if_not_started(p) {
+                queued += 1;
+            }
+        }
+        assert!(queued > 0, "expected bg_compute_queued > 0 on >4.5 GiB non-lazy host");
+        assert_eq!(queued, 2);
+
+        // Kill-switch =0, lazy_policy=true, offline, !holding, or empty cold vault -> 0 deferred.
+        assert_eq!(select_bg_compute_defers(false, false, false, true, &[false], 30_301), (vec![false], false));
+        assert_eq!(select_bg_compute_defers(true, true, false, true, &[false], 30_301), (vec![false], false));
+        assert_eq!(select_bg_compute_defers(true, false, true, true, &[false], 30_301), (vec![false], false));
+        assert_eq!(select_bg_compute_defers(true, false, false, false, &[false], 30_301), (vec![false], false));
+        assert_eq!(select_bg_compute_defers(true, false, false, true, &[false], 0), (vec![false], false));
+
+        // Populated manifest: defer strictly matching entries without enabling vault fallback.
+        assert_eq!(
+            select_bg_compute_defers(true, false, false, true, &[true, false], 30_301),
+            (vec![true, false], false)
+        );
+    }
+
+    #[test]
+    fn bg_compute_eviction_waits_for_handoff_and_drain() {
+        let cs = test_shader("compute", "5555eeee6666ffff");
+        let p = Arc::new(Pending::new(vec![cs], None));
+        let mut state = BgComputeState::new();
+        // Disabled/empty state evicts immediately on drain.
+        assert!(!state.has_unstarted_or_queuing());
+        assert!(should_evict_disk_backed_on_drain(false, true, 0, state.has_unstarted_or_queuing()));
+        // Deferred items waiting for post-HOLD start must defer eviction.
+        assert!(state.defer_if_not_started(&p));
+        assert!(state.has_unstarted_or_queuing());
+        assert!(!should_evict_disk_backed_on_drain(false, true, 0, state.has_unstarted_or_queuing()));
+        // Handoff window (`begin_handoff` before `WAITING` rises) still defers eviction.
+        let taken = state.begin_handoff();
+        assert_eq!(taken.len(), 1);
+        assert!(state.has_unstarted_or_queuing());
+        assert!(!should_evict_disk_backed_on_drain(false, true, 0, state.has_unstarted_or_queuing()));
+        // After handoff completes, eviction still waits while `waiting > 0` and fires once `0`.
+        state.finish_handoff();
+        assert!(!state.has_unstarted_or_queuing());
+        assert!(!should_evict_disk_backed_on_drain(false, true, 1760, state.has_unstarted_or_queuing()));
+        assert!(!should_evict_disk_backed_on_drain(true, true, 0, false));
+        assert!(!should_evict_disk_backed_on_drain(false, false, 0, false));
+        assert!(should_evict_disk_backed_on_drain(false, true, 0, false));
+    }
+
+    #[test]
+    fn worker_done_releases_bg_slot_before_critical_memory_wait() {
+        let mut q = Queue::new();
+        let p1 = Arc::new(Pending::new(vec![test_shader("compute", "7777aaaa8888bbbb")], None));
+        let p2 = Arc::new(Pending::new(vec![test_shader("compute", "9999cccc0000dddd")], None));
+        assert_eq!(q.push(&p1, QUEUED), Some(true));
+        assert_eq!(q.push(&p2, QUEUED), Some(true));
+
+        let (popped, req) = q.pop_with_policy(2, true, true).expect("worker 2 pops p1");
+        assert!(!req);
+        assert!(Arc::ptr_eq(&popped, &p1));
+        assert_eq!(q.bg_workers.len(), 1);
+        // If worker 2 entered `compile_memory_wait` while still in `bg_workers`,
+        // `Critical` commit pressure (`cap = 1`) would starve workers 0 and 1.
+        assert!(!bg_admitted(crate::commit_pressure::CommitPressure::Critical, q.bg_workers.len(), 3));
+        q.done(2);
+        assert_eq!(q.bg_workers.len(), 0);
+        assert!(bg_admitted(crate::commit_pressure::CommitPressure::Critical, q.bg_workers.len(), 3));
+        let (popped2, req2) = q.pop_with_policy(0, true, true).expect("worker 0 pops p2");
+        assert!(!req2);
+        assert!(Arc::ptr_eq(&popped2, &p2));
+    }
+
+    #[test]
+    fn post_hold_stall_schedule_and_start_screen_guard() {
+        assert_eq!(start_screen_line_if_drained(Duration::from_secs(120), 0, 1760), None);
+        assert_eq!(start_screen_line_if_drained(Duration::from_secs(120), 0, 0), Some(2));
+        assert!(!post_hold_stall_due(true, true, 1760, Duration::from_secs(60), POST_HOLD_STALL_FIRST));
+        assert!(!post_hold_stall_due(false, false, 1760, Duration::from_secs(60), POST_HOLD_STALL_FIRST));
+        assert!(!post_hold_stall_due(false, true, 0, Duration::from_secs(60), POST_HOLD_STALL_FIRST));
+        assert!(!post_hold_stall_due(false, true, 1760, Duration::from_secs(29), POST_HOLD_STALL_FIRST));
+        assert!(post_hold_stall_due(false, true, 1760, Duration::from_secs(30), POST_HOLD_STALL_FIRST));
+        assert!(!post_hold_stall_due(false, true, 1760, Duration::from_secs(89), POST_HOLD_STALL_FIRST + POST_HOLD_STALL_REPEAT));
+        assert!(post_hold_stall_due(false, true, 1760, Duration::from_secs(90), POST_HOLD_STALL_FIRST + POST_HOLD_STALL_REPEAT));
+    }
+
+    #[test]
     fn late_compile_log_predicate_and_labels() {
         assert!(!should_log_late_compile(false, Duration::from_secs(1), false));
         assert!(!should_log_late_compile(false, Duration::from_secs(1), true));
@@ -9946,5 +10811,48 @@ mod tests {
         assert_eq!(late_compile_stage(&[cs.clone()]), "compute");
         assert_eq!(late_compile_stage(&[vs.clone(), ps.clone()]), "vs+ps");
         assert_eq!(late_compile_hashes(&[vs.clone(), ps.clone()]), format!("{},{}", vs.hash, ps.hash));
+    }
+
+    #[test]
+    fn queue_done_signals_wakeup_only_when_bg_slot_freed_with_waiting_work() {
+        let mut q = Queue::new();
+        let cs1 = test_shader("compute", "aaaa1111bbbb2222");
+        let cs2 = test_shader("compute", "cccc3333dddd4444");
+        let cs3 = test_shader("compute", "eeee5555ffff6666");
+        let p1 = Arc::new(Pending::new(vec![cs1], None));
+        let p2 = Arc::new(Pending::new(vec![cs2], None));
+        let p3 = Arc::new(Pending::new(vec![cs3], None));
+        assert_eq!(q.push(&p1, QUEUED), Some(true));
+        assert_eq!(q.push(&p2, QUEUED), Some(true));
+        assert_eq!(q.push(&p3, REQUESTED), Some(true));
+
+        // Worker 0 takes REQUESTED (not a bg slot): done() must not spuriously signal.
+        let (r0, is_req) = q.pop_with_policy(0, true, true).expect("worker 0 pops REQUESTED");
+        assert!(is_req);
+        assert!(Arc::ptr_eq(&r0, &p3));
+        assert!(!q.done(0));
+
+        // Worker 5 takes a QUEUED bg item while p2 remains queued: done(5) MUST signal
+        // so sleeping in-play workers wake up if worker 5 parks post-HOLD.
+        let (b1, is_req1) = q.pop_with_policy(5, true, true).expect("worker 5 pops p1");
+        assert!(!is_req1);
+        assert!(Arc::ptr_eq(&b1, &p1));
+        assert!(q.done(5));
+
+        // Worker 0 pops the last queued item p2: queue is now empty, so done(0) returns false.
+        let (b2, is_req2) = q.pop_with_policy(0, true, true).expect("worker 0 pops p2");
+        assert!(!is_req2);
+        assert!(Arc::ptr_eq(&b2, &p2));
+        assert!(!q.done(0));
+    }
+
+    #[test]
+    fn next_with_hydration_parks_non_burst_worker_immediately_outside_burst() {
+        // When `HOLD`/`AT_PHASES`/`OFFLINE_PRECOMPILE` are all false, a startup-only
+        // worker (`park_non_burst=true`) must immediately return `None` from
+        // `next_with_hydration` instead of staying on `AVAILABLE` and stealing
+        // post-HOLD `bg_workers` slots from `0..in_play`.
+        assert!(!full_compile_burst());
+        assert!(next_with_hydration(999, false, true, None).is_none());
     }
 }

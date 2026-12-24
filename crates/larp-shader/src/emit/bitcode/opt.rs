@@ -56,27 +56,35 @@ use std::hash::{Hash, Hasher};
 
 mod bounded_loops;
 mod cbv_remat;
+mod flm3;
+mod flm_bounds;
 mod float_fast;
 pub(crate) mod foliage_mesh;
 mod fpclass;
+mod fuse_cbuffer_rows;
 mod gfx_flow;
 mod guarded;
 mod guarded_facts;
 mod half_lanes;
 mod lanes;
+mod loop_guard_break;
 mod mesh_fold_v2;
 pub(super) mod pressure;
 mod revert;
 pub(crate) mod scene;
 mod signs;
+pub(in crate::emit) mod sm120_picks;
 mod table_addr;
 mod trial;
 mod two_wave;
+pub(in crate::emit) mod use_recompute;
 mod values;
+mod wavec_barriers;
 mod widen;
 
 pub(crate) use values::place_values;
 pub(crate) use widen::widen_32_groups;
+pub use flm3::flm3_stage0_stats;
 pub use scene::scene_opt_enabled;
 
 /// [`crate::emit::widened_group`].
@@ -241,13 +249,57 @@ static PROFILES_AUTO_BUDGET_APPLIED: std::sync::atomic::AtomicU64 =
 static PROFILES_AUTO_BUDGET_APPLIED_LOGGED: std::sync::Once = std::sync::Once::new();
 static CFG_ANALYSIS_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CFG_ANALYSIS_REBUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SM120_PICKS_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static USE_RECOMPUTE_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RETIRED_PINS_LOGGED: std::sync::Once = std::sync::Once::new();
+
+static WAVEC_BARRIERS_REMOVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WAVEC_LDS_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CBUFFER_ROWS_FUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOOP_GUARD_BREAKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVEC_IR_STAGE0_LOGGED: std::sync::Once = std::sync::Once::new();
+
+pub(super) fn record_wavec_barriers_removed(n: u64) {
+    WAVEC_BARRIERS_REMOVED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn record_wavec_lds_trimmed(n: u64) {
+    WAVEC_LDS_TRIMMED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn record_cbuffer_rows_fused(n: u64) {
+    CBUFFER_ROWS_FUSED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn record_loop_guard_breaks(n: u64) {
+    LOOP_GUARD_BREAKS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns `(wavec_barriers_removed, wavec_lds_trimmed, cbuffer_rows_fused, loop_guard_breaks)`.
+pub fn wavec_ir_stage0_stats() -> (u64, u64, u64, u64) {
+    (
+        WAVEC_BARRIERS_REMOVED.load(std::sync::atomic::Ordering::Relaxed),
+        WAVEC_LDS_TRIMMED.load(std::sync::atomic::Ordering::Relaxed),
+        CBUFFER_ROWS_FUSED.load(std::sync::atomic::Ordering::Relaxed),
+        LOOP_GUARD_BREAKS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
 
 pub fn opt_stage0_stats() -> (u64, u64, u64) {
     (
         PROFILES_AUTO_BUDGET_APPLIED.load(std::sync::atomic::Ordering::Relaxed),
         CFG_ANALYSIS_REUSED.load(std::sync::atomic::Ordering::Relaxed),
         CFG_ANALYSIS_REBUILT.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Stage 0 counters for Wave B2 Blackwell `sm_120` passes:
+/// `(sm120_picks_applied, use_recompute_applied)`.
+pub fn b2_blackwell_stage0_stats() -> (u64, u64) {
+    (
+        SM120_PICKS_APPLIED.load(std::sync::atomic::Ordering::Relaxed),
+        USE_RECOMPUTE_APPLIED.load(std::sync::atomic::Ordering::Relaxed),
     )
 }
 
@@ -506,6 +558,7 @@ pub(crate) struct OptSummary {
     #[allow(dead_code)]
     pub peak_predicates: usize,
     pub has_rt_proceed: bool,
+    pub had_fold_and_dead: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2172,6 +2225,10 @@ impl Module {
         least_share: usize,
     ) -> (OptSummary, bool) {
         let mut p = super::pass::Pipeline::start(super::pass::Instrument::from_env(), self);
+        let current_hash = crate::emit::by_hash::current_hash();
+        let pick = sm120_picks::Pick::of(current_hash);
+        let mut sm120_pick_hit = false;
+        let mut recompute_hit = false;
         self.allow_byte_loop = self.exact_mesh_counts
             && !self.lane_pairs
             && crate::emit::w4_byte_loop_for_current();
@@ -2250,6 +2307,9 @@ impl Module {
                     changed |= p.run(self, "factor_select_i1", Self::factor_select_i1);
                 }
                 changed |= p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
+                if passes & WIDE != 0 && crate::emit::fuse_cbuffer_rows_enabled() {
+                    changed |= p.run(self, "fuse_cbuffer_rows", |m| m.fuse_cbuffer_rows(true));
+                }
                 let rev_mask = revert::revert_mask();
                 if passes & FOLD != 0 && rev_mask != 0 {
                     // After merge: shared subexpressions are deduplicated so exact
@@ -2315,6 +2375,11 @@ impl Module {
                     changed |= p.run(self, "coalesce_raw_loads", Self::coalesce_raw_loads);
                 }
                 if passes & LICM != 0 && cfg.licm != LicmMode::None {
+                    let tune_licm = crate::emit::by_hash::tune_table::current_tune()
+                        .and_then(|tv| tv.licm_mode);
+                    if !pick.hoists(tune_licm) && tune_licm.is_none() {
+                        sm120_pick_hit = true;
+                    }
                     let old_blocks = self.blocks.len();
                     let hoisted = p.run(self, "licm", |m| m.hoist_loop_invariant(cfg.licm, &mut hoisted_per_loop));
                     if self.blocks.len() != old_blocks {
@@ -2359,6 +2424,9 @@ impl Module {
             let mut wide_changed = false;
             if cfg.wide_shifted_loads {
                 wide_changed |= p.run(self, "reassociate_aligned_add_or", Self::reassociate_aligned_add_or);
+            }
+            if crate::emit::fuse_cbuffer_rows_enabled() {
+                wide_changed |= p.run(self, "fuse_cbuffer_rows", |m| m.fuse_cbuffer_rows(true));
             }
             wide_changed |= p.run(self, "coalesce_raw_loads", Self::coalesce_raw_loads);
             if wide_changed {
@@ -2416,6 +2484,34 @@ impl Module {
                 }
                 if !changed {
                     break;
+                }
+            }
+        }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD)
+            && crate::emit::loop_guard_break_enabled()
+            && !self.blocks.is_empty()
+            && p.run(self, "break_loop_guard_aborts", Self::break_loop_guard_aborts)
+        {
+            cfg_cache.invalidate_cfg();
+        }
+        // Strictly sound 0-ULP FLM3 legacy-mul guard removal and post-guard FMad fusion
+        // (`57-larp-more-better` `v0.8.1`, GPL-3.0-or-later; `LARP_FLM3`, default ON).
+        if crate::emit::flm3_enabled()
+            && passes & (FOLD | FACTS) == (FOLD | FACTS)
+            && !self.blocks.is_empty()
+        {
+            let zero_sign = crate::emit::lower::sound_legacy_muls_active();
+            let (guards_changed, simplified_muls) =
+                p.run(self, "simplify_legacy_mul_guards", |m| {
+                    m.simplify_legacy_mul_guards(zero_sign)
+                });
+            let fused = p.run(self, "fuse_fmad_candidates", |m| {
+                m.fuse_fmad_candidates(&simplified_muls)
+            });
+            if guards_changed || fused {
+                cfg_cache.invalidate_values();
+                if passes & (FOLD | REUSE) != 0 {
+                    p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
                 }
             }
         }
@@ -2540,6 +2636,49 @@ impl Module {
                     d2_changed |= p.run(self, "deschoist_merge_srv_loads", |m| m.deschoist_merge_srv_loads(ctx));
                 }
             }
+            if crate::emit::wavec_barriers_enabled()
+                && passes & BARRIER != 0
+                && ctx.is_compute
+                && ctx.host_wave == 32
+                && !self.lane_pairs
+                && p.run(self, "pass_wavec_barriers", |m| m.pass_wavec_barriers(ctx))
+            {
+                d2_changed = true;
+                cfg_cache.invalidate_cfg();
+                if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                    for _ in 0..3 {
+                        let mut c =
+                            p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
+                        let mut c_cfg = false;
+                        if passes & FOLD != 0 {
+                            let pruned = p.run(self, "prune", Self::prune);
+                            c_cfg |= pruned;
+                            c |= pruned;
+                            if passes & DEAD != 0 {
+                                p.run(self, "drop_dead_insts", |m| {
+                                    m.drop_dead_insts_cached(&mut cfg_cache)
+                                });
+                            }
+                            let simplified = p.run(self, "simplify_cfg", |m| m.simplify_cfg(None));
+                            c_cfg |= simplified;
+                            c |= simplified;
+                        }
+                        if c_cfg {
+                            cfg_cache.invalidate_cfg();
+                        } else if c {
+                            cfg_cache.invalidate_values();
+                        }
+                        if !c {
+                            break;
+                        }
+                    }
+                }
+                if p.run(self, "pass_wavec_barriers_post", |m| {
+                    m.pass_wavec_barriers_post(ctx)
+                }) {
+                    cfg_cache.invalidate_cfg();
+                }
+            }
             if passes & BARRIER != 0 {
                 d2_changed |= p.run(self, "pass_barrier", |m| m.pass_barrier(ctx));
             }
@@ -2652,8 +2791,15 @@ impl Module {
             {
                 cfg_cache.invalidate_cfg();
             }
+            let tune_sink_lca = crate::emit::by_hash::tune_table::current_tune()
+                .and_then(|tv| tv.sink_lca);
+            let sink_lca_on = crate::emit::sink_lca_enabled();
+            let sink_allowed = sink_lca_on && pick.sinks_to_lca(tune_sink_lca, sink_lca_on);
+            if sink_lca_on && !sink_allowed {
+                sm120_pick_hit = true;
+            }
             if !self.blocks.is_empty()
-                && crate::emit::sink_lca_enabled()
+                && sink_allowed
                 && !cliff
                 && p.run(self, "sink_to_lca", |m| m.sink_to_lca_cached(&mut cfg_cache))
             {
@@ -2664,6 +2810,16 @@ impl Module {
                 && !cliff
                 && p.run(self, "pass_w32_cbv_remat", Self::pass_w32_cbv_remat)
             {
+                cfg_cache.invalidate_values();
+            }
+            if (self.pixel || ctx.pixel_stage)
+                && passes & (DEAD | REUSE) == (DEAD | REUSE)
+                && let Some(recompute) = use_recompute::recompute_config(current_hash)
+                && p.run(self, "split_recomputable", |m| {
+                    m.split_recomputable(recompute)
+                })
+            {
+                recompute_hit = true;
                 cfg_cache.invalidate_values();
             }
             if passes & JUMPS != 0 && !self.blocks.is_empty() && p.run(self, "forward", Self::forward) {
@@ -2775,6 +2931,15 @@ impl Module {
             // declaration is invalid even when instruction DCE is disabled.
             p.run(self, "drop_unused_functions", Self::drop_unused_functions);
         }
+        if crate::emit::wavec_barriers_enabled()
+            && passes & BARRIER != 0
+            && ctx.is_compute
+            && ctx.host_wave == 32
+            && !self.lane_pairs
+            && !self.blocks.is_empty()
+        {
+            p.run(self, "trim_wave32_lds", |m| m.trim_wave32_lds(ctx));
+        }
         // W16B-3 (`01-vodka` `643a8c3`, adapted from #1566 by @rison1337):
         // after every pass that moves or merges a value, so that the gradients
         // stay at the join they are made in.
@@ -2784,6 +2949,14 @@ impl Module {
         // Last: side-entered loop tail duplication (`17-revive` / `Edynu`, 1/8 budget rollback).
         if passes & TAILS != 0 && !self.blocks.is_empty() {
             p.run(self, "tails", Self::tails);
+        }
+        if sm120_pick_hit {
+            SM120_PICKS_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            p.run(self, "sm120_picks_applied", |_| true);
+        }
+        if recompute_hit {
+            USE_RECOMPUTE_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            p.run(self, "use_recompute_applied", |_| true);
         }
         self.cliff_cap = None;
         self.allow_byte_loop = false;
@@ -2798,12 +2971,21 @@ impl Module {
                 ));
             });
         }
+        let (wb_rem, wb_lds, cbv_fused, lg_brk) = wavec_ir_stage0_stats();
+        if wb_rem != 0 || wb_lds != 0 || cbv_fused != 0 || lg_brk != 0 {
+            WAVEC_IR_STAGE0_LOGGED.call_once(|| {
+                larp_core::out::stderr(format_args!(
+                    "larp-shader: stage0 wavec_barriers_removed={wb_rem} wavec_lds_trimmed={wb_lds} cbuffer_rows_fused={cbv_fused} loop_guard_breaks={lg_brk}\n"
+                ));
+            });
+        }
         (
             OptSummary {
                 used_sink_remat,
                 est_vgprs: pressure.est_vgprs,
                 peak_predicates: pressure.peak_predicates,
                 has_rt_proceed: pressure.has_rt_proceed,
+                had_fold_and_dead: passes & (FOLD | DEAD) == (FOLD | DEAD),
             },
             placed,
         )
@@ -13733,14 +13915,17 @@ impl Module {
     ) -> bool {
         const MAX_HOIST_PER_LOOP: usize = 96;
         const MAX_HIGH_PRESSURE_HOIST: usize = 12;
+        let tune_licm = crate::emit::by_hash::tune_table::current_tune().and_then(|tv| tv.licm_mode);
         if mode == LicmMode::None
             || self.blocks.len() < 2
             || !hoist_loops_enabled()
-            || matches!(
-                crate::emit::by_hash::tune_table::current_tune().and_then(|tv| tv.licm_mode),
-                Some(crate::emit::by_hash::tune_table::LicmMode::Off)
-            )
+            || !sm120_picks::Pick::of(crate::emit::by_hash::current_hash()).hoists(tune_licm)
         {
+            if tune_licm.is_none()
+                && !sm120_picks::Pick::of(crate::emit::by_hash::current_hash()).hoists(None)
+            {
+                SM120_PICKS_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return false;
         }
         let high_pressure = mode == LicmMode::CappedHeader12;
@@ -22823,7 +23008,7 @@ mod pr3145_tests {
 
     /// Runs `m` on `inputs`: the stores it makes, in order (and how it
     /// ended). Reads a value before its definition ran: a panic.
-    fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
+    pub(super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
         let mut vals: Vec<Option<u64>> = vec![None; m.insts.len()];
         let mut memory = [0u64; 16];
         let mut trace = Vec::new();
@@ -22983,6 +23168,22 @@ mod pr3145_tests {
                             ),
                             "dx.op.bufferLoad.i32" => memory[(a[0] ^ a[1]) as usize % 16],
                             "dx.op.waveReadLaneFirst.i32" => a[0] ^ a[1],
+                            "dx.op.loadInput.f32" | "dx.op.sampleLevel.f32" => {
+                                u64::from(inputs[a[1] as usize % inputs.len()])
+                            }
+                            "dx.op.unary.f32" | "dx.op.binary.f32" | "dx.op.tertiary.f32" => {
+                                let f: Vec<f32> = a[1..].iter().map(|&x| float(x)).collect();
+                                let out = match (a[0], f.as_slice()) {
+                                    (6, [x]) => x.abs(),
+                                    (7, [x]) if x.is_nan() => 0.0,
+                                    (7, [x]) => x.clamp(0.0, 1.0),
+                                    (35, [x, y]) => x.max(*y),
+                                    (36, [x, y]) => x.min(*y),
+                                    (46, [x, y, z]) => x.mul_add(*y, *z),
+                                    _ => panic!("a float operation the interpreter does not run"),
+                                };
+                                u64::from(out.to_bits())
+                            }
                             _ => {
                                 memory[a[0] as usize % 16] = a[1];
                                 trace.push((name.to_owned(), a));
@@ -22990,6 +23191,7 @@ mod pr3145_tests {
                             }
                         }
                     }
+                    Op::Extract(agg, 0) => eval(&vals, *agg),
                     _ => panic!("an instruction the generator does not make"),
                 };
                 vals[i as usize] = Some(r);
@@ -27932,5 +28134,111 @@ mod road_tests {
                 assert_eq!((count(&s.m, SAMPLE), count(&s.m, GRAD)), reads, "{passes} {hash:016x}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod b2_blackwell_pipeline_tests {
+    use super::*;
+    use crate::emit::by_hash;
+    use crate::emit::lower::{TEST_HOST_NVIDIA, TEST_HOST_WAVE32};
+    use crate::emit::shader::Shader;
+    use crate::emit::TEST_HOST_BLACKWELL;
+
+    struct HostGuard {
+        bw: Option<bool>,
+        nv: Option<bool>,
+        w32: Option<bool>,
+        picks: Option<bool>,
+        rec: Option<use_recompute::RecomputeSwitch>,
+    }
+
+    impl HostGuard {
+        fn set(bw: bool, picks: bool, rec: use_recompute::RecomputeSwitch) -> Self {
+            Self {
+                bw: TEST_HOST_BLACKWELL.replace(Some(bw)),
+                nv: TEST_HOST_NVIDIA.replace(Some(true)),
+                w32: TEST_HOST_WAVE32.replace(Some(true)),
+                picks: sm120_picks::TEST_SM120_PICKS.replace(Some(picks)),
+                rec: use_recompute::TEST_USE_RECOMPUTE.replace(Some(rec)),
+            }
+        }
+    }
+
+    impl Drop for HostGuard {
+        fn drop(&mut self) {
+            TEST_HOST_BLACKWELL.set(self.bw);
+            TEST_HOST_NVIDIA.set(self.nv);
+            TEST_HOST_WAVE32.set(self.w32);
+            sm120_picks::TEST_SM120_PICKS.set(self.picks);
+            use_recompute::TEST_USE_RECOMPUTE.set(self.rec);
+        }
+    }
+
+    #[test]
+    fn blackwell_sm120_picks_suppresses_hoist_and_increments_counter() {
+        const UNHOIST_HASH: u64 = 0xc418_3d3c_bee2_8e8e; // Pick::UnsunkUnhoisted
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let header = s.m.new_block();
+        let exit = s.m.new_block();
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let ten = s.m.i32(10);
+        s.m.terminate(entry, Term::Br(header));
+        let i = s.m.phi(header, s.t.i32);
+        let next = s.m.bin(header, Bin::Add, i, one);
+        let cond = s.m.cmp(header, pred::IULT, next, ten);
+        s.m.set_phi(i, vec![(zero, entry), (next, header)]);
+        s.m.terminate(header, Term::CondBr(cond, header, exit));
+        s.m.terminate(exit, Term::Ret);
+
+        let _g = HostGuard::set(true, true, use_recompute::RecomputeSwitch::Measured);
+        let _h = by_hash::enter_hash(UNHOIST_HASH);
+        assert_eq!(sm120_picks::Pick::of(UNHOIST_HASH), sm120_picks::Pick::UnsunkUnhoisted);
+        let (p0, _) = b2_blackwell_stage0_stats();
+        let mut hoisted = FxHashMap::default();
+        assert!(!s.m.hoist_loop_invariant(LicmMode::Full, &mut hoisted));
+        let (p1, _) = b2_blackwell_stage0_stats();
+        assert!(p1 > p0, "expected sm120_picks_applied > 0");
+        assert!(s.m.verify().is_ok());
+    }
+
+    #[test]
+    fn blackwell_use_recompute_runs_in_pipeline_and_increments_counter() {
+        let mut s = Shader::new(true);
+        s.m.set_pixel(true);
+        let entry = s.entry;
+        let far = s.m.new_block();
+        let zero = s.m.i32(0);
+        let mask = s.m.i32(0xff);
+        let tid = s.op(entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        let masked = s.m.bin(entry, Bin::And, tid, mask);
+        s.m.terminate(entry, Term::Br(far));
+        let mixed = s.m.bin(far, Bin::Xor, masked, tid);
+        let col = s.m.i8(0);
+        s.op(far, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, col, mixed]);
+        s.m.terminate(far, Term::Ret);
+
+        let cfg = use_recompute::RecomputeConfig {
+            loads: true,
+            max_nodes: 16,
+            max_sites: 8,
+            min_cross: 1,
+            hot: 0,
+        };
+        let _g = HostGuard::set(true, true, use_recompute::RecomputeSwitch::Everywhere(cfg));
+        let _h = by_hash::enter_hash(0x002e_93a6_cc2a_a355);
+        let ctx = OptContext {
+            host_wave: 32,
+            pixel_stage: true,
+            ..OptContext::default()
+        };
+        let (_, r0) = b2_blackwell_stage0_stats();
+        s.m.optimise_with(DEAD | REUSE, &ctx);
+        let (_, r1) = b2_blackwell_stage0_stats();
+        assert!(r1 > r0, "expected use_recompute_applied > 0");
+        assert!(s.m.verify().is_ok());
+        assert!(!s.m.write().is_empty());
     }
 }

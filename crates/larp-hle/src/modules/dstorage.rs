@@ -286,6 +286,15 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+/// Rounds `ullTotalPhys` to the nearest GiB so nominal 16/24/32/48 GB hosts
+/// whose firmware/OS reserves a few hundred MiB (e.g. `24514 MiB` on a 24 GB
+/// laptop -> `24`, `32640 MiB` on a 32 GB desktop -> `32`) land in their real
+/// RAM tier instead of truncating down by 1 GiB.
+#[inline]
+fn round_ram_gib(total_phys_bytes: u64) -> Option<u64> {
+    (total_phys_bytes > 0).then(|| total_phys_bytes.saturating_add(512 << 20) >> 30)
+}
+
 fn total_ram_gib() -> Option<u64> {
     #[cfg(windows)]
     {
@@ -293,8 +302,8 @@ fn total_ram_gib() -> Option<u64> {
         let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         // SAFETY: `dwLength` is initialized to the struct size.
-        if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
-            return Some(mem.ullTotalPhys >> 30);
+        if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+            return round_ram_gib(mem.ullTotalPhys);
         }
     }
     None
@@ -396,6 +405,7 @@ const BATCH_SCRATCH_MAX_BYTES_TIGHT: usize = 8 << 20;
 const SHARED_POOL_MIN_CLASS: usize = 256 << 10;
 const SHARED_POOL_CLASS_COUNT: usize = 7;
 const SHARED_POOL_LARGE_FIRST_CLASS: usize = 5; // 8 MiB (index 5), 16 MiB (index 6)
+const SHARED_POOL_CLASS_16M: usize = 6;
 const SHARED_POOL_CLASSES: [usize; SHARED_POOL_CLASS_COUNT] = [
     256 << 10,
     512 << 10,
@@ -425,7 +435,20 @@ static PAR_BCPACK_POOL_JOBS: AtomicU64 = AtomicU64::new(0);
 static PAR_BCPACK_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_REQS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_DIRECT_HITS: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_DIRECT_WIN32_HITS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_BATCH_DIRECT_HITS: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_NON_DIRECT_REQS: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_DIRECT_DECODE_MAX_US: AtomicU64 = AtomicU64::new(0);
+static FAST_BULK_STEALS: AtomicU64 = AtomicU64::new(0);
+static BULK_PREWORLD_NORMAL_HOLDS: AtomicU64 = AtomicU64::new(0);
+static BULK_PRIO_BOOSTS: AtomicU64 = AtomicU64::new(0);
+static BULK_PRIO_RT_ZLIB_BOOSTS: AtomicU64 = AtomicU64::new(0);
+static BULK_PRIO_BACKLOG_BOOSTS: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_SOLO_RESCUE_HITS: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_ND_SMALL_SRC: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_ND_CACHE_SKIP: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_ND_NO_UNBUF: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_ND_OTHER: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_READ_US_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_DECODE_US_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_MAX_US: AtomicU64 = AtomicU64::new(0);
@@ -442,10 +465,13 @@ static UNINIT_ALIGNED_ALLOCS: AtomicU64 = AtomicU64::new(0);
 static UNINIT_ALIGNED_BYTES: AtomicU64 = AtomicU64::new(0);
 static ZLIB_RS_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static SOLO_PRECHECK_SPLITS: AtomicU64 = AtomicU64::new(0);
+static CLASS3_FIFO_PICKS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_HITS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_INSERTS: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_LARGE_REPEAT_SEEN: AtomicU64 = AtomicU64::new(0);
 static ZLIB_CACHE_IO_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static ZLIB_CACHE_NON_IORING_IO_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static NON_IORING_SMALL_SYNC_READS: AtomicU64 = AtomicU64::new(0);
 static STAGE0_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
 /// `LARP_DSTORAGE_UNINIT_SCRATCH` (default ON; `=0|off|false|no` burn-in kill-switch):
@@ -492,12 +518,16 @@ fn par_large_enabled() -> bool {
             pressure_low,
         );
         let pool_budget = shared_pool_budget_for_host(ram, headroom, scale_on, pressure_low);
+        let uninit_on = uninit_scratch_enabled();
+        let max_16m_slots =
+            shared_pool_max_16m_slots_for_host(ram, headroom, scale_on, on, uninit_on, pressure_low);
         LARGE_UNBUF_CAP.store(init_cap, Ordering::Relaxed);
-        shared_aligned_pool().configure(pool_budget, init_cap);
+        shared_aligned_pool().configure_with_16m_cap(pool_budget, init_cap, max_16m_slots);
         tracing::info!(
             on,
             unbuf_retain_cap_mib = init_cap >> 20,
             shared_pool_budget_mib = pool_budget >> 20,
+            shared_pool_max_16m_slots = max_16m_slots,
             zlib_batch_cap_mib = WORK_BATCH_MAX_ZLIB_DST_BYTES >> 20,
             bcpack_unified_cap_mib = WORK_BATCH_MAX_BCPACK_DST_UNIFIED >> 20,
             "dstorage: large-chunk zero-copy/batch-split & parallel BCPack fan-out (LARP_DSTORAGE_PAR_LARGE=0: legacy)"
@@ -569,6 +599,39 @@ fn shared_pool_budget_for_host(
     }
 }
 
+/// Maximum `16 MiB` slots retained in `SharedAlignedPool`:
+/// - Calm `>= 24 GiB` RAM (ample): bounded only by `large_budget` (`usize::MAX`).
+/// - Calm `14..=23 GiB` RAM (16 GiB class and 24 GB machines reporting `23 GiB`) with
+///   `par_large` + `uninit_scratch` ON and healthy commit headroom (`>= 4 GiB` or `None`
+///   at init): `1` bounded process-wide `16 MiB` slot so `12.75 MiB` (`0xcc0000`) zlib
+///   chunks avoid `VirtualAlloc`/`VirtualFree` churn without per-worker `BatchScratch` blowup.
+/// - Tight headroom (`< 4 GiB`), pressure, `< 14 GiB` RAM, unknown RAM, or
+///   `LARP_DSTORAGE_PAR_LARGE=0`: `0`.
+fn shared_pool_max_16m_slots_for_host(
+    ram_gib: Option<u64>,
+    headroom_gib: Option<u64>,
+    scale_on: bool,
+    par_large: bool,
+    uninit_scratch: bool,
+    pressure_low: bool,
+) -> usize {
+    if !par_large {
+        return 0;
+    }
+    if !scale_on {
+        return usize::MAX;
+    }
+    let tight_headroom = headroom_gib.is_some_and(|h| h < 4);
+    if pressure_low || tight_headroom {
+        return 0;
+    }
+    match ram_gib {
+        Some(24..) => usize::MAX,
+        Some(14..=23) if uninit_scratch => 1,
+        _ => 0,
+    }
+}
+
 #[inline]
 fn bucket_aligned_len(len: usize, retain_cap: usize) -> usize {
     if len == 0 || len > retain_cap {
@@ -598,17 +661,27 @@ fn update_large_unbuf_cap_with_pressure(
     scale_on: bool,
     pressure_low: bool,
 ) {
+    let par_large = par_large_enabled();
+    let uninit_scratch = uninit_scratch_enabled();
     let cap = scratch_retain_cap_for_host(
         ram_gib,
         headroom_gib,
         scale_on,
-        par_large_enabled(),
-        uninit_scratch_enabled(),
+        par_large,
+        uninit_scratch,
         pressure_low,
     );
     let pool_budget = shared_pool_budget_for_host(ram_gib, headroom_gib, scale_on, pressure_low);
+    let max_16m_slots = shared_pool_max_16m_slots_for_host(
+        ram_gib,
+        headroom_gib,
+        scale_on,
+        par_large,
+        uninit_scratch,
+        pressure_low,
+    );
     LARGE_UNBUF_CAP.store(cap, Ordering::Relaxed);
-    shared_aligned_pool().configure(pool_budget, cap);
+    shared_aligned_pool().configure_with_16m_cap(pool_budget, cap, max_16m_slots);
 }
 
 fn update_large_unbuf_cap(ram_gib: Option<u64>, headroom_gib: Option<u64>, scale_on: bool) {
@@ -648,11 +721,29 @@ fn maybe_log_stage0_stats() {
     let os_aligned_allocs_large = OS_ALIGNED_ALLOCS_LARGE.load(Ordering::Relaxed);
     let zlib_rs_fallbacks = ZLIB_RS_FALLBACKS.load(Ordering::Relaxed);
     let solo_precheck_splits = SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed);
+    let class3_fifo_picks = CLASS3_FIFO_PICKS.load(Ordering::Relaxed);
     let large_zlib_batch_direct_hits = LARGE_ZLIB_BATCH_DIRECT_HITS.load(Ordering::Relaxed);
+    let large_zlib_direct_win32_hits = LARGE_ZLIB_DIRECT_WIN32_HITS.load(Ordering::Relaxed);
+    let fast_bulk_steals = FAST_BULK_STEALS.load(Ordering::Relaxed);
+    let bulk_preworld_normal_holds = BULK_PREWORLD_NORMAL_HOLDS.load(Ordering::Relaxed);
+    let bulk_prio_boosts = BULK_PRIO_BOOSTS.load(Ordering::Relaxed);
+    let bulk_prio_rt_zlib_boosts = BULK_PRIO_RT_ZLIB_BOOSTS.load(Ordering::Relaxed);
+    let bulk_prio_backlog_boosts = BULK_PRIO_BACKLOG_BOOSTS.load(Ordering::Relaxed);
+    let large_zlib_solo_rescue_hits = LARGE_ZLIB_SOLO_RESCUE_HITS.load(Ordering::Relaxed);
+    let large_zlib_nd_small_src = LARGE_ZLIB_ND_SMALL_SRC.load(Ordering::Relaxed);
+    let large_zlib_nd_cache_skip = LARGE_ZLIB_ND_CACHE_SKIP.load(Ordering::Relaxed);
+    let large_zlib_nd_no_unbuf = LARGE_ZLIB_ND_NO_UNBUF.load(Ordering::Relaxed);
+    let large_zlib_nd_other = LARGE_ZLIB_ND_OTHER.load(Ordering::Relaxed);
     let zlib_cache_large_hits = ZLIB_CACHE_LARGE_HITS.load(Ordering::Relaxed);
     let zlib_cache_large_inserts = ZLIB_CACHE_LARGE_INSERTS.load(Ordering::Relaxed);
     let zlib_cache_large_repeat_seen = ZLIB_CACHE_LARGE_REPEAT_SEEN.load(Ordering::Relaxed);
     let zlib_cache_io_skipped = ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed);
+    let zlib_cache_non_ioring_io_skipped =
+        ZLIB_CACHE_NON_IORING_IO_SKIPPED.load(Ordering::Relaxed);
+    let non_ioring_small_sync_reads = NON_IORING_SMALL_SYNC_READS.load(Ordering::Relaxed);
+    let large_zlib_non_direct_reqs = LARGE_ZLIB_NON_DIRECT_REQS.load(Ordering::Relaxed);
+    let [shield_raises, shield_fallbacks, shield_contended_drops, shield_small_skipped] =
+        shield::stats();
     if large_reqs == 0
         && pool_batches == 0
         && unified_batches == 0
@@ -664,22 +755,46 @@ fn maybe_log_stage0_stats() {
         && os_aligned_allocs_large == 0
         && zlib_rs_fallbacks == 0
         && solo_precheck_splits == 0
+        && class3_fifo_picks == 0
         && large_zlib_batch_direct_hits == 0
+        && large_zlib_direct_win32_hits == 0
+        && large_zlib_non_direct_reqs == 0
+        && large_zlib_solo_rescue_hits == 0
+        && fast_bulk_steals == 0
+        && bulk_preworld_normal_holds == 0
+        && bulk_prio_boosts == 0
         && zlib_cache_large_hits == 0
         && zlib_cache_large_inserts == 0
         && zlib_cache_large_repeat_seen == 0
         && zlib_cache_io_skipped == 0
+        && zlib_cache_non_ioring_io_skipped == 0
+        && non_ioring_small_sync_reads == 0
+        && shield_small_skipped == 0
     {
         return;
     }
-    let [shield_raises, shield_fallbacks, shield_contended_drops] = shield::stats();
     tracing::info!(
         par_large = par_large_enabled(),
         uninit_scratch = uninit_scratch_enabled(),
         unbuf_cap_mib = current_unbuf_retain_cap() >> 20,
         large_zlib_reqs = large_reqs,
         large_zlib_direct_hits = LARGE_ZLIB_DIRECT_HITS.load(Ordering::Relaxed),
+        large_zlib_direct_win32_hits,
         large_zlib_batch_direct_hits,
+        large_zlib_solo_rescue_hits,
+        large_zlib_non_direct_reqs,
+        large_zlib_nd_small_src,
+        large_zlib_nd_cache_skip,
+        large_zlib_nd_no_unbuf,
+        large_zlib_nd_other,
+        large_zlib_direct_decode_max_ms =
+            LARGE_ZLIB_DIRECT_DECODE_MAX_US.load(Ordering::Relaxed) / 1000,
+        fast_bulk_steals,
+        bulk_preworld_normal_holds,
+        bulk_prio = bulk_prio_enabled(),
+        bulk_prio_boosts,
+        bulk_prio_rt_zlib_boosts,
+        bulk_prio_backlog_boosts,
         large_zlib_read_ms_total = LARGE_ZLIB_READ_US_TOTAL.load(Ordering::Relaxed) / 1000,
         large_zlib_decode_ms_total = LARGE_ZLIB_DECODE_US_TOTAL.load(Ordering::Relaxed) / 1000,
         large_zlib_max_ms = LARGE_ZLIB_MAX_US.load(Ordering::Relaxed) / 1000,
@@ -688,6 +803,8 @@ fn maybe_log_stage0_stats() {
         zlib_cache_large_inserts,
         zlib_cache_large_repeat_seen,
         zlib_cache_io_skipped,
+        zlib_cache_non_ioring_io_skipped,
+        non_ioring_small_sync_reads,
         large_scratch_hits = LARGE_SCRATCH_HITS.load(Ordering::Relaxed),
         large_scratch_allocs = LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed),
         large_scratch_over_cap_allocs = LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed),
@@ -704,10 +821,13 @@ fn maybe_log_stage0_stats() {
         bcpack_pool_batches = pool_batches,
         bcpack_pool_jobs = PAR_BCPACK_POOL_JOBS.load(Ordering::Relaxed),
         bcpack_par_fallbacks = PAR_BCPACK_FALLBACKS.load(Ordering::Relaxed),
+        barrier_prio = barrier_prio_enabled(),
+        class3_fifo_picks,
         barrier_overrides = notice::barrier_override_count(),
         shield_raises,
         shield_fallbacks,
         shield_contended_drops,
+        shield_small_skipped,
         "dstorage: par_large stage0 counters"
     );
 }
@@ -1020,6 +1140,7 @@ struct SharedAlignedPoolState {
     total_bytes: usize,
     budget: usize,
     retain_cap: usize,
+    max_16m_slots: usize,
     last_activity: Option<std::time::Instant>,
 }
 
@@ -1030,7 +1151,21 @@ impl SharedAlignedPoolState {
             total_bytes: 0,
             budget,
             retain_cap,
+            max_16m_slots: if retain_cap >= LARGE_UNBUFFERED_SCRATCH_CAP {
+                usize::MAX
+            } else {
+                0
+            },
             last_activity: None,
+        }
+    }
+
+    #[inline]
+    fn effective_retain_cap(&self) -> usize {
+        if self.max_16m_slots > 0 {
+            self.retain_cap.max(LARGE_UNBUFFERED_SCRATCH_CAP)
+        } else {
+            self.retain_cap
         }
     }
 
@@ -1068,10 +1203,15 @@ impl SharedAlignedPoolState {
 
     fn evict_for_insert(&mut self, class: usize, cap: usize, evicted: &mut Vec<AlignedBuf>) -> bool {
         let budget = self.budget;
-        if budget == 0 || cap > self.retain_cap || cap > budget {
+        if budget == 0 || cap > self.effective_retain_cap() || cap > budget {
             return false;
         }
         if class >= SHARED_POOL_LARGE_FIRST_CLASS {
+            if class == SHARED_POOL_CLASS_16M
+                && self.buckets[SHARED_POOL_CLASS_16M].len() >= self.max_16m_slots
+            {
+                return false;
+            }
             let large_cap = Self::large_budget(budget);
             if cap > large_cap {
                 return false;
@@ -1163,15 +1303,36 @@ struct SharedAlignedPool {
     avail_mask: AtomicU8,
     total_bytes: AtomicUsize,
     budget: AtomicUsize,
+    max_16m_slots: AtomicUsize,
 }
 
 impl SharedAlignedPool {
     const fn new(budget: usize, retain_cap: usize) -> Self {
+        let max_16m = if retain_cap >= LARGE_UNBUFFERED_SCRATCH_CAP {
+            usize::MAX
+        } else {
+            0
+        };
         Self {
             state: Mutex::new(SharedAlignedPoolState::new(budget, retain_cap)),
             avail_mask: AtomicU8::new(0),
             total_bytes: AtomicUsize::new(0),
             budget: AtomicUsize::new(budget),
+            max_16m_slots: AtomicUsize::new(max_16m),
+        }
+    }
+
+    #[inline]
+    fn allows_16m_slot(&self) -> bool {
+        self.budget.load(Ordering::Relaxed) > 0 && self.max_16m_slots.load(Ordering::Relaxed) > 0
+    }
+
+    #[inline]
+    fn effective_max_cap(&self, retain_cap: usize) -> usize {
+        if self.allows_16m_slot() {
+            retain_cap.max(LARGE_UNBUFFERED_SCRATCH_CAP)
+        } else {
+            retain_cap
         }
     }
 
@@ -1232,7 +1393,7 @@ impl SharedAlignedPool {
     }
 
     fn give(&self, buf: AlignedBuf) -> bool {
-        self.give_with_max_cap(buf, current_unbuf_retain_cap())
+        self.give_with_max_cap(buf, self.effective_max_cap(current_unbuf_retain_cap()))
     }
 
     fn give_with_max_cap(&self, buf: AlignedBuf, max_cap: usize) -> bool {
@@ -1247,7 +1408,11 @@ impl SharedAlignedPool {
         let mut evicted = Vec::new();
         let accepted = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.budget == 0 || cap > state.retain_cap || cap > max_cap || cap > state.budget {
+            if state.budget == 0
+                || cap > state.effective_retain_cap()
+                || cap > max_cap
+                || cap > state.budget
+            {
                 false
             } else if state.evict_for_insert(class, cap, &mut evicted) {
                 state.buckets[class].push(buf);
@@ -1272,23 +1437,46 @@ impl SharedAlignedPool {
     }
 
     fn configure(&self, budget: usize, retain_cap: usize) -> usize {
+        let max_16m_slots = if retain_cap >= LARGE_UNBUFFERED_SCRATCH_CAP {
+            usize::MAX
+        } else {
+            0
+        };
+        self.configure_with_16m_cap(budget, retain_cap, max_16m_slots)
+    }
+
+    fn configure_with_16m_cap(
+        &self,
+        budget: usize,
+        retain_cap: usize,
+        max_16m_slots: usize,
+    ) -> usize {
         self.budget.store(budget, Ordering::Release);
+        self.max_16m_slots.store(max_16m_slots, Ordering::Release);
         let mut evicted = Vec::new();
         let freed = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.budget = budget;
             state.retain_cap = retain_cap;
+            state.max_16m_slots = max_16m_slots;
             let mut bytes = 0usize;
             if budget == 0 {
                 bytes = state.drain_all(&mut evicted);
             } else {
-                // Drop any buffer exceeding the new retain_cap first.
+                let effective_cap = state.effective_retain_cap();
+                // Drop any buffer exceeding the new effective retain cap first.
                 for (c, bucket) in state.buckets.iter_mut().enumerate() {
-                    if SHARED_POOL_CLASSES[c] > retain_cap {
+                    if SHARED_POOL_CLASSES[c] > effective_cap {
                         for buf in bucket.drain(..) {
                             bytes = bytes.saturating_add(buf.cap());
                             evicted.push(buf);
                         }
+                    }
+                }
+                while state.buckets[SHARED_POOL_CLASS_16M].len() > max_16m_slots {
+                    if let Some(buf) = state.buckets[SHARED_POOL_CLASS_16M].pop() {
+                        bytes = bytes.saturating_add(buf.cap());
+                        evicted.push(buf);
                     }
                 }
                 state.total_bytes = state.total_bytes.saturating_sub(bytes);
@@ -1436,15 +1624,16 @@ fn with_unbuf_aligned<R>(len: usize, align: usize, f: impl FnOnce(&mut AlignedBu
         return Some(f(&mut empty));
     }
     let retain_cap = current_unbuf_retain_cap();
-    if len > retain_cap {
+    let pool_cap = shared_aligned_pool().effective_max_cap(retain_cap);
+    if len > pool_cap {
         if len > UNBUFFERED_SCRATCH_CAP {
             LARGE_SCRATCH_OVER_CAP_ALLOCS.fetch_add(1, Ordering::Relaxed);
         }
         let mut fresh = AlignedBuf::new(len, align)?;
         return Some(f(&mut fresh));
     }
-    let want = bucket_aligned_len(len, retain_cap);
-    let buf = if let Some(pooled) = shared_aligned_pool().take(want, align, retain_cap) {
+    let want = bucket_aligned_len(len, pool_cap);
+    let buf = if let Some(pooled) = shared_aligned_pool().take(want, align, pool_cap) {
         if len > UNBUFFERED_SCRATCH_CAP {
             LARGE_SCRATCH_HITS.fetch_add(1, Ordering::Relaxed);
         }
@@ -1518,32 +1707,37 @@ unsafe fn read_overlapped_chunk_raw(
         hEvent: event,
     };
     let mut read_bytes = 0u32;
-    // SAFETY: `handle` is live (`FILE_FLAG_OVERLAPPED`), `out_ptr` stays valid for writes of
-    // `to_read <= out_len` bytes until `GetOverlappedResult(..., TRUE)` completes, and `ov`
-    // lives on this stack frame.
-    let ok = unsafe { ReadFile(handle, out_ptr.cast(), to_read, &mut read_bytes, &mut ov) };
-    if ok != 0 {
-        return Ok(read_bytes as usize);
-    }
-    // SAFETY: reading thread-local Win32 error immediately after `ReadFile`.
-    let err = unsafe { GetLastError() };
-    if err == ERROR_IO_PENDING {
-        // SAFETY: `ov` points to our valid stack `OVERLAPPED` and `handle` stays open.
-        let done = unsafe { GetOverlappedResult(handle, &ov, &mut read_bytes, 1) };
-        if done != 0 {
+    // Wrap the overlapped `ReadFile` + `GetOverlappedResult` wait in
+    // `shield::file_read` so disk wait is excluded from the primary reader's
+    // rolling CPU budget (matching `seek_read` on buffered handles).
+    shield::file_read(|| {
+        // SAFETY: `handle` is live (`FILE_FLAG_OVERLAPPED`), `out_ptr` stays valid for writes of
+        // `to_read <= out_len` bytes until `GetOverlappedResult(..., TRUE)` completes, and `ov`
+        // lives on this stack frame.
+        let ok = unsafe { ReadFile(handle, out_ptr.cast(), to_read, &mut read_bytes, &mut ov) };
+        if ok != 0 {
             return Ok(read_bytes as usize);
         }
-        // SAFETY: reading thread-local Win32 error immediately after `GetOverlappedResult`.
-        let ov_err = unsafe { GetLastError() };
-        if ov_err == ERROR_HANDLE_EOF {
+        // SAFETY: reading thread-local Win32 error immediately after `ReadFile`.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_IO_PENDING {
+            // SAFETY: `ov` points to our valid stack `OVERLAPPED` and `handle` stays open.
+            let done = unsafe { GetOverlappedResult(handle, &ov, &mut read_bytes, 1) };
+            if done != 0 {
+                return Ok(read_bytes as usize);
+            }
+            // SAFETY: reading thread-local Win32 error immediately after `GetOverlappedResult`.
+            let ov_err = unsafe { GetLastError() };
+            if ov_err == ERROR_HANDLE_EOF {
+                return Ok(0);
+            }
+            return Err(std::io::Error::from_raw_os_error(ov_err as i32));
+        }
+        if err == ERROR_HANDLE_EOF {
             return Ok(0);
         }
-        return Err(std::io::Error::from_raw_os_error(ov_err as i32));
-    }
-    if err == ERROR_HANDLE_EOF {
-        return Ok(0);
-    }
-    Err(std::io::Error::from_raw_os_error(err as i32))
+        Err(std::io::Error::from_raw_os_error(err as i32))
+    })
 }
 
 /// Reads up to 64 MiB from a `FILE_FLAG_OVERLAPPED` handle at `offset` using a
@@ -2649,11 +2843,13 @@ pub fn cap_workers_for_discrete_vram(n: usize, vram_mib: u64, is_uma: bool) -> u
     larp_gpu::storage_threads_for_vram(n, vram_mib, is_uma)
 }
 
-/// Host RAM threshold (GiB) at or above which DirectStorage keeps its full
-/// CPU-scaled worker count even on `<= 8.5 GiB` discrete GPUs: DStorage
+/// Host RAM threshold (GiB, `ullTotalPhys >> 30`) at or above which DirectStorage
+/// keeps its full CPU-scaled worker count even on `<= 8.5 GiB` discrete GPUs:
+/// `14 GiB` covers nominal `>= 16 GiB` RAM hosts after BIOS/hardware reservation
+/// (`15 GiB` on 16 GB PCs, `23 GiB` on 24 GB laptops like GTX 970M). DStorage
 /// staging, scratch, and decode buffers live in host RAM, while GPU VRAM is
 /// bounded independently by `pager` / `cardmem` / `texheap`.
-const AMPLE_RAM_WORKERS_GIB: u64 = 24;
+const AMPLE_RAM_WORKERS_GIB: u64 = 14;
 
 fn default_worker_count(base: usize, vram_mib: u64, is_uma: bool, ram_gib: Option<u64>) -> usize {
     if ram_gib.is_some_and(|gb| gb >= AMPLE_RAM_WORKERS_GIB) {
@@ -2945,15 +3141,96 @@ fn parse_ioring_v3_override(v3_env: Option<&str>, base_enabled: bool) -> bool {
     }
 }
 
+/// Fail-closed gate ensuring `use_ioring` is true only when BOTH requested by
+/// config AND backed by native Win11 kernel IoRing v3 (no UM emulation).
+/// Without this probe, Win10 hosts kept `use_ioring=true`, which routed
+/// `>64 KiB` unbuffered reads, fallback reads, and `read_batch` ops through
+/// `ioring`'s serialized synchronous `entry.file.seek_read()` fallback instead
+/// of parallel `OVERLAPPED` / `NO_BUFFERING` Win32 `ReadFile`, and left
+/// `large_zlib_direct_win32_hits=0`.
+#[inline]
+fn effective_ioring_v3(asked: bool, native_available: bool) -> bool {
+    asked && native_available
+}
+
+fn native_ioring_v3_available() -> bool {
+    static AVAIL: OnceLock<bool> = OnceLock::new();
+    *AVAIL.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            const IORING_VERSION_3: u32 = 300;
+            const IORING_FEATURE_UM_EMULATION: u32 = 0x0000_0001;
+            const KERNELBASE: &[u16] = &[
+                b'k' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'e' as u16, b'l' as u16,
+                b'b' as u16, b'a' as u16, b's' as u16, b'e' as u16, b'.' as u16, b'd' as u16,
+                b'l' as u16, b'l' as u16, 0,
+            ];
+            #[repr(C)]
+            #[derive(Default)]
+            struct ProbeIoRingCaps {
+                max_version: u32,
+                max_sq_size: u32,
+                max_cq_size: u32,
+                feature_flags: u32,
+            }
+            type QueryCapsFn = unsafe extern "system" fn(*mut ProbeIoRingCaps) -> i32;
+            unsafe extern "system" {
+                fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+                fn LoadLibraryW(name: *const u16) -> *mut c_void;
+                fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *const c_void;
+            }
+            // SAFETY: NUL-terminated UTF-16 system DLL name and documented IoRing exports.
+            unsafe {
+                let lib = {
+                    let h = GetModuleHandleW(KERNELBASE.as_ptr());
+                    if h.is_null() { LoadLibraryW(KERNELBASE.as_ptr()) } else { h }
+                };
+                if lib.is_null() {
+                    return false;
+                }
+                let query_caps = GetProcAddress(lib, c"QueryIoRingCapabilities".as_ptr());
+                let create = GetProcAddress(lib, c"CreateIoRing".as_ptr());
+                let build_read = GetProcAddress(lib, c"BuildIoRingReadFile".as_ptr());
+                let submit = GetProcAddress(lib, c"SubmitIoRing".as_ptr());
+                let pop = GetProcAddress(lib, c"PopIoRingCompletion".as_ptr());
+                let close = GetProcAddress(lib, c"CloseIoRing".as_ptr());
+                if [query_caps, create, build_read, submit, pop, close]
+                    .iter()
+                    .any(|p| p.is_null())
+                {
+                    return false;
+                }
+                let query_caps: QueryCapsFn = std::mem::transmute(query_caps);
+                let mut caps = ProbeIoRingCaps::default();
+                let hr = query_caps(&mut caps);
+                hr >= 0
+                    && caps.max_version >= IORING_VERSION_3
+                    && (caps.feature_flags & IORING_FEATURE_UM_EMULATION) == 0
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
 fn ioring_v3_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_ioring_v3_override(
+        let asked = parse_ioring_v3_override(
             std::env::var("LARP_IORING_V3").ok().as_deref(),
             ioring::enabled(),
         );
-        if std::env::var_os("LARP_IORING_V3").is_some() {
-            tracing::info!(on, "dstorage: LARP_IORING_V3 override active (fail-closed to ReadFile)");
+        let native = if asked { native_ioring_v3_available() } else { false };
+        let on = effective_ioring_v3(asked, native);
+        if std::env::var_os("LARP_IORING_V3").is_some() || (asked && !native) {
+            tracing::info!(
+                on,
+                asked,
+                native_available = native,
+                "dstorage: IoRing v3 gate resolved (fail-closed to Win32 OVERLAPPED/NO_BUFFERING when unavailable)"
+            );
         }
         on
     })
@@ -3179,12 +3456,172 @@ fn burst_boost_mode() -> u8 {
 }
 
 #[inline(always)]
-fn burst_boost_enabled() -> bool {
-    match burst_boost_mode() {
+fn burst_boost_enabled_for(
+    mode: u8,
+    holding_input: bool,
+    frame: u64,
+    world_drawn: Option<std::time::Duration>,
+    pending: usize,
+) -> bool {
+    match mode {
         0 => false,
         2 => true,
-        _ => larp_gpu::pipeline::holding_input() || larp_gpu::frame::current() < 180,
+        _ => {
+            holding_input
+                || frame < 180
+                || world_drawn.is_none()
+                || (world_drawn.is_some_and(|d| d < WORLD_LOAD_SETTLE)
+                    && pending >= BURST_BOOST_PENDING_LOAD)
+        }
     }
+}
+
+/// Pending queue depth threshold at which bulk workers on `<= 12` logical-CPU
+/// hosts temporarily boost back to `THREAD_PRIORITY_NORMAL` during gameplay.
+const BULK_PRIO_BACKLOG_PENDING: usize = 32;
+/// Logical-CPU ceiling for backlog-triggered bulk priority boosting (leaves
+/// 16T+ `infgpu` CPU ceilings untouched during steady-state play).
+const BULK_PRIO_BACKLOG_MAX_CPUS: usize = 12;
+
+/// `LARP_DSTORAGE_BULK_PRIO` (default ON; `=0|off|false|no` burn-in kill-switch):
+/// temporarily lifts `dstorage-bulk-*` workers from `BELOW_NORMAL` to `NORMAL`
+/// while inflating a large Realtime (`class=3`) `ZLIB` chunk (`>= 4 MiB` dst) or
+/// while draining a deep backlog (`pending >= 32`) on `<= 12` logical-CPU hosts.
+fn bulk_prio_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = default_on_flag(std::env::var("LARP_DSTORAGE_BULK_PRIO").ok().as_deref());
+        tracing::info!(
+            on,
+            backlog_pending = BULK_PRIO_BACKLOG_PENDING,
+            backlog_max_cpus = BULK_PRIO_BACKLOG_MAX_CPUS,
+            "dstorage: dynamic bulk worker NORMAL boost for large class=3 zlib & <=12T backlogs (LARP_DSTORAGE_BULK_PRIO=0: legacy BELOW_NORMAL)"
+        );
+        on
+    })
+}
+
+#[inline]
+fn is_large_zlib_dst(opts: u64, dst_len: usize) -> bool {
+    (opts & (ZLIB | BCPACK) == ZLIB) && dst_len >= LARGE_ZLIB_DST_BYTES
+}
+
+#[inline]
+fn batch_has_large_realtime_zlib(batch: &[Job]) -> bool {
+    batch
+        .iter()
+        .any(|job| job.class == 3 && is_large_zlib_dst(job.request.options, job.request.destination_size as usize))
+}
+
+#[inline(always)]
+fn bulk_want_below_normal(
+    mode: u8,
+    holding_input: bool,
+    frame: u64,
+    world_drawn: Option<std::time::Duration>,
+    pending: usize,
+) -> bool {
+    !holding_input && !burst_boost_enabled_for(mode, holding_input, frame, world_drawn, pending)
+}
+
+#[inline(always)]
+fn bulk_want_below_normal_for_batch(
+    mode: u8,
+    holding_input: bool,
+    frame: u64,
+    world_drawn: Option<std::time::Duration>,
+    pending: usize,
+    bulk_prio_on: bool,
+    has_large_rt_zlib: bool,
+    usable_cpus: usize,
+) -> (bool, bool, bool) {
+    if !bulk_want_below_normal(mode, holding_input, frame, world_drawn, pending) {
+        return (false, false, false);
+    }
+    if !bulk_prio_on || mode == 0 {
+        return (true, false, false);
+    }
+    let backlog_boost = usable_cpus <= BULK_PRIO_BACKLOG_MAX_CPUS && pending >= BULK_PRIO_BACKLOG_PENDING;
+    if has_large_rt_zlib || backlog_boost {
+        (false, has_large_rt_zlib, backlog_boost)
+    } else {
+        (true, false, false)
+    }
+}
+
+#[inline]
+fn should_rescue_lone_aligned_slot(
+    par_large: bool,
+    planned_ops: usize,
+    opts: u64,
+    dst_len: usize,
+) -> bool {
+    par_large && planned_ops == 1 && is_large_zlib_dst(opts, dst_len)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonDirectReason {
+    SmallSrc,
+    CacheSkip,
+    NoUnbuf,
+    Other,
+}
+
+#[inline]
+fn classify_large_zlib_non_direct(
+    cache_skipped: bool,
+    opts: u64,
+    src_len: usize,
+    has_unbuf_probed: bool,
+) -> NonDirectReason {
+    if cache_skipped {
+        NonDirectReason::CacheSkip
+    } else if opts & (MEMORY_SOURCE | PAGE_DESTINATION) != 0 {
+        NonDirectReason::Other
+    } else if src_len < LARGE_ZLIB_DIRECT_MIN_SRC {
+        NonDirectReason::SmallSrc
+    } else if !has_unbuf_probed {
+        NonDirectReason::NoUnbuf
+    } else {
+        NonDirectReason::Other
+    }
+}
+
+#[inline]
+fn fast_worker_can_steal_bulk(
+    fast_only: bool,
+    world_drawn: Option<std::time::Duration>,
+) -> bool {
+    fast_only && world_drawn.is_none()
+}
+
+#[inline]
+fn par_large_direct_eligible(
+    par_large: bool,
+    batch_len: usize,
+    opts: u64,
+    req_len: usize,
+    dst_len: usize,
+    has_ptrs: bool,
+) -> bool {
+    par_large
+        && batch_len == 1
+        && (opts & (ZLIB | BCPACK) == ZLIB)
+        && (opts & (PAGE_DESTINATION | MEMORY_SOURCE) == 0)
+        && has_ptrs
+        && req_len >= LARGE_ZLIB_DIRECT_MIN_SRC
+        && dst_len >= LARGE_ZLIB_DST_BYTES
+}
+
+#[inline(always)]
+fn burst_boost_enabled(pending: usize) -> bool {
+    burst_boost_enabled_for(
+        burst_boost_mode(),
+        larp_gpu::pipeline::holding_input(),
+        larp_gpu::frame::current(),
+        larp_gpu::hdr::world_drawn_for(),
+        pending,
+    )
 }
 
 /// Best-effort `PrefetchVirtualMemory` read-ahead of the next queued file read.
@@ -3201,6 +3638,8 @@ fn prefetch_enabled() -> bool {
 }
 
 const BURST_BOOST_PENDING: usize = 4;
+const BURST_BOOST_PENDING_LOAD: usize = 8;
+const WORLD_LOAD_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
 const BACKLOG_UNPIN_PENDING: usize = 32;
 const BACKLOG_UNPIN_PENDING_SMALL: usize = 16;
 const BACKLOG_REPIN_PENDING: usize = 4;
@@ -3320,11 +3759,12 @@ impl BatchScratch {
             }
             None => {
                 let retain_cap = current_unbuf_retain_cap();
+                let pool_cap = shared_aligned_pool().effective_max_cap(retain_cap);
                 // Coarse power-of-2 bucketing across [256 KiB .. 4 MiB] and >4 MiB up to
-                // `retain_cap` so sequential reads hit warm local or shared-pool slots.
-                let want = bucket_aligned_len(len, retain_cap);
-                if len <= retain_cap
-                    && let Some(pooled) = shared_aligned_pool().take(want, align, retain_cap)
+                // `pool_cap` so sequential reads hit warm local or shared-pool slots.
+                let want = bucket_aligned_len(len, pool_cap);
+                if len <= pool_cap
+                    && let Some(pooled) = shared_aligned_pool().take(want, align, pool_cap)
                 {
                     if len > UNBUFFERED_SCRATCH_CAP {
                         LARGE_SCRATCH_HITS.fetch_add(1, Ordering::Relaxed);
@@ -3332,7 +3772,7 @@ impl BatchScratch {
                     pooled
                 } else {
                     if len > UNBUFFERED_SCRATCH_CAP {
-                        if len > retain_cap {
+                        if len > pool_cap {
                             LARGE_SCRATCH_OVER_CAP_ALLOCS.fetch_add(1, Ordering::Relaxed);
                         } else {
                             LARGE_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
@@ -3351,7 +3791,13 @@ impl BatchScratch {
         self.in_use_bytes = self.in_use_bytes.saturating_sub(used_len);
         let retain_cap = current_unbuf_retain_cap();
         let cap = buf.cap();
-        if cap == 0 || cap > retain_cap {
+        if cap == 0 {
+            return;
+        }
+        if cap > retain_cap {
+            if cap == LARGE_UNBUFFERED_SCRATCH_CAP && shared_aligned_pool().allows_16m_slot() {
+                shared_aligned_pool().give(buf);
+            }
             return;
         }
         let is_large = cap > UNBUFFERED_SCRATCH_CAP;
@@ -3498,6 +3944,14 @@ impl BatchScratch {
         self.tracker.reset();
         scratch::record_released_idle(freed);
         freed
+    }
+}
+
+#[inline]
+fn record_zlib_cache_hit_io_skip(non_ioring: bool) {
+    ZLIB_CACHE_IO_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    if non_ioring {
+        ZLIB_CACHE_NON_IORING_IO_SKIPPED.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -3793,6 +4247,8 @@ fn execute_batch_slot(
     batch_op_results: &[Result<usize, HRESULT>],
     next: Option<&Request>,
     mip_normal: bool,
+    cache_io_skipped: bool,
+    non_ioring: bool,
 ) -> (Result<Served, HRESULT>, SlotGiveBack, u64) {
     let mut give_back = SlotGiveBack::None;
     let job_started = std::time::Instant::now();
@@ -3894,11 +4350,13 @@ fn execute_batch_slot(
         }
         Some(BatchSlot::Archive { buf, len, op: op_i }) => {
             let res = match batch_op_results[op_i] {
-                Ok(_) => execute_with_preread(
+                Ok(_) => execute_with_preread_inner(
                     &job.request,
                     job.into.as_ref(),
                     next,
                     Some(&buf[..len]),
+                    cache_io_skipped,
+                    non_ioring,
                 ),
                 Err(hr) => Err(fail(&job.request, hr, "reading the source")),
             };
@@ -3910,14 +4368,28 @@ fn execute_batch_slot(
                 Ok(_) => {
                     let end = range.head_skip + req_len;
                     let view = &buf.as_slice(end)[range.head_skip..end];
-                    execute_with_preread(&job.request, job.into.as_ref(), next, Some(view))
+                    execute_with_preread_inner(
+                        &job.request,
+                        job.into.as_ref(),
+                        next,
+                        Some(view),
+                        cache_io_skipped,
+                        non_ioring,
+                    )
                 }
                 Err(hr) => Err(fail(&job.request, hr, "reading the source")),
             };
             give_back = SlotGiveBack::Aligned(buf, range.len);
             res
         }
-        None => execute_with_preread(&job.request, job.into.as_ref(), next, None),
+        None => execute_with_preread_inner(
+            &job.request,
+            job.into.as_ref(),
+            next,
+            None,
+            cache_io_skipped,
+            non_ioring,
+        ),
     });
     READ_FOREGROUND.set(false);
     let elapsed_us = job_started.elapsed().as_micros() as u64;
@@ -3942,12 +4414,13 @@ fn work(
     }
     let shield_on = shield_enabled() && !shield_burst && shield_reader < 2;
     let mut is_below_normal = false;
-    let mut burst_boosted = false;
     let mut backlog_unpinned = false;
     let do_prefetch = prefetch_enabled();
     let use_ioring = ioring_v3_enabled();
     let mip_normal = mip_normal_priority_enabled();
     let par_large = par_large_enabled();
+    let bulk_prio = bulk_prio_enabled();
+    let usable_cpus = larp_gpu::cpus::usable();
     let unified_on = larp_gpu::gpu_decomp::global_pool::is_installed();
     let max_batch = if fast_only { WORK_BATCH_FAST } else { WORK_BATCH_BULK };
     let mut batch: Vec<Job> = Vec::with_capacity(max_batch);
@@ -3983,11 +4456,18 @@ fn work(
                 pending_starved = true;
             }
             batch.clear();
-            lanes.start_batch_with_limits(
+            // Keep full request batching active even when `!use_ioring` (Win10):
+            // small reads coalesce into one `scheduler.lock()` + `was_batched=true`
+            // (restoring `BcpackPool` batching & preventing shield churn), while
+            // `coalesce_large=false` splits large ZLIB solo so Win32 direct
+            // `AlignedBuf` streaming stays active.
+            lanes.start_batch_with_policy_ex(
                 fast_only,
-                if use_ioring { max_batch } else { 1 },
+                max_batch,
                 par_large,
                 unified_on,
+                fast_worker_can_steal_bulk(fast_only, larp_gpu::hdr::world_drawn_for()),
+                use_ioring,
                 &mut batch,
             );
             if batch.is_empty() && (pending_starved || pending_finished || !wakes.is_empty()) {
@@ -4003,7 +4483,6 @@ fn work(
             }
             while batch.is_empty() {
                 if drop_in_play {
-                    burst_boosted = false;
                     backlog_unpinned = false;
                 }
                 let holds_reuse = reuse::holding();
@@ -4060,11 +4539,13 @@ fn work(
                         };
                     }
                 }
-                lanes.start_batch_with_limits(
+                lanes.start_batch_with_policy_ex(
                     fast_only,
-                    if use_ioring { max_batch } else { 1 },
+                    max_batch,
                     par_large,
                     unified_on,
+                    fast_worker_can_steal_bulk(fast_only, larp_gpu::hdr::world_drawn_for()),
+                    use_ioring,
                     &mut batch,
                 );
             }
@@ -4080,20 +4561,12 @@ fn work(
             let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
             LAST_PENDING_READS.store(pending, Ordering::Relaxed);
             if drop_in_play {
-                if burst_boost_enabled() {
-                    if pending >= BURST_BOOST_PENDING {
-                        burst_boosted = true;
-                    } else if pending == 0 {
-                        burst_boosted = false;
-                    }
-                } else {
-                    burst_boosted = false;
-                }
                 backlog_unpinned = next_backlog_unpinned(backlog_unpinned, pending, unpin_pending);
             }
             idle_since = None;
-            next
+            (next, pending)
         };
+        let (next, pending) = next;
         wake_status_addrs(&mut wakes);
         if pending_starved {
             scheduler.work.notify_all();
@@ -4102,8 +4575,35 @@ fn work(
             scheduler.notify_finished();
         }
         if drop_in_play {
-            crate::modules::placement::bulk_thread_dynamic("dstorage", !backlog_unpinned);
-            let want_below = !larp_gpu::pipeline::holding_input() && !burst_boosted;
+            let holding_input = larp_gpu::pipeline::holding_input();
+            let world_drawn = larp_gpu::hdr::world_drawn_for();
+            // Never pin bulk workers onto slow/E-cores while loading the world (`world_drawn.is_none()`).
+            crate::modules::placement::bulk_thread_dynamic(
+                "dstorage",
+                world_drawn.is_some() && !backlog_unpinned,
+            );
+            let (want_below, rt_zlib_boost, backlog_boost) = bulk_want_below_normal_for_batch(
+                burst_boost_mode(),
+                holding_input,
+                larp_gpu::frame::current(),
+                world_drawn,
+                pending,
+                bulk_prio,
+                batch_has_large_realtime_zlib(&batch),
+                usable_cpus,
+            );
+            if rt_zlib_boost || backlog_boost {
+                BULK_PRIO_BOOSTS.fetch_add(1, Ordering::Relaxed);
+                if rt_zlib_boost {
+                    BULK_PRIO_RT_ZLIB_BOOSTS.fetch_add(1, Ordering::Relaxed);
+                }
+                if backlog_boost {
+                    BULK_PRIO_BACKLOG_BOOSTS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if world_drawn.is_none() && !holding_input && pending < BURST_BOOST_PENDING && !want_below {
+                BULK_PREWORLD_NORMAL_HOLDS.fetch_add(1, Ordering::Relaxed);
+            }
             if want_below != is_below_normal {
                 is_below_normal = want_below;
                 // SAFETY: plain priority adjustment on our own worker thread.
@@ -4127,8 +4627,11 @@ fn work(
         // BCPack store cache-hit reads concurrently in ONE batched `SubmitIoRing` (`V3-2.9`)!
         let mut batch_slots: Vec<Option<BatchSlot>> = Vec::new();
         let mut batch_op_results: Vec<Result<usize, HRESULT>> = Vec::new();
+        let mut batch_cache_skipped: Vec<bool> = Vec::new();
+        let mut rescued_direct: Option<(usize, u64)> = None;
         if batch.len() > 1 && use_ioring {
             batch_slots.resize_with(batch.len(), || None);
+            batch_cache_skipped.resize(batch.len(), false);
             let store_handles = store::batch_read_handles();
             let store_direct_ok = store::direct() && !store::check();
             let mut planned_ops = 0usize;
@@ -4190,6 +4693,7 @@ fn work(
                 // so hot repeated chunks serve from RAM with zero disk I/O even when
                 // `LARP_DSTORAGE_STORE_ZLIB=1`.
                 if should_skip_zlib_cache_io(zlib_ram_cache(), req, file_id(req)) {
+                    batch_cache_skipped[idx] = true;
                     continue;
                 }
                 if bc != 0 || ((opts & ZLIB != 0) && store_zlib_enabled()) {
@@ -4411,15 +4915,30 @@ fn work(
                     }
                 }));
             } else {
-                // Only 0 or 1 batchable read; return scratch and run normal single-request path.
-                for slot in &mut batch_slots {
+                // Only 0 or 1 batchable read; rescue a lone large ZLIB `ArchiveAligned`
+                // slot under `par_large` instead of discarding it to buffered staging
+                // (common when sibling small reads hit `zlib_ram_cache`).
+                let mut rescued_slot = None;
+                for (idx, slot) in batch_slots.iter_mut().enumerate() {
                     match slot.take() {
+                        Some(BatchSlot::ArchiveAligned { buf, range, req_len, op }) => {
+                            let req = &batch[idx].request;
+                            if rescued_slot.is_none()
+                                && should_rescue_lone_aligned_slot(
+                                    par_large,
+                                    planned_ops,
+                                    req.options,
+                                    req.destination_size as usize,
+                                )
+                            {
+                                rescued_slot = Some((idx, buf, range, req_len, op));
+                            } else {
+                                scratch.give_aligned(buf, range.len);
+                            }
+                        }
                         Some(BatchSlot::Archive { buf, len, .. })
                         | Some(BatchSlot::StoreRecord { buf, len, .. }) => {
                             scratch.give_retained(buf, len);
-                        }
-                        Some(BatchSlot::ArchiveAligned { buf, range, .. }) => {
-                            scratch.give_aligned(buf, range.len);
                         }
                         Some(BatchSlot::StoreDirect { head, head_len, .. }) => {
                             scratch.give_retained(head, head_len);
@@ -4427,65 +4946,119 @@ fn work(
                         Some(BatchSlot::PlainDirect(_)) | None => {}
                     }
                 }
+                if let Some((idx, mut buf, range, req_len, _op)) = rescued_slot {
+                    let job = &batch[idx];
+                    let req = &job.request;
+                    let foreground = read_is_foreground(mip_normal, job.class, job.into.as_ref());
+                    // SAFETY: `job` holds a `QueuedRequest` ref on `File` (`plan_archive_slot` verified non-null file source).
+                    let entry = &unsafe { &*req.source.cast::<Instance<File>>() }.state;
+                    if let Some((ub, sector)) = entry.active_unbuffered_for(req_len, foreground) {
+                        let read_started = std::time::Instant::now();
+                        let outcome = hitch_phase(larp_gpu::hitch::DstoragePhase::Read, || {
+                            stats::timed(Phase::Read, || {
+                                read_unbuffered_aligned_buf(
+                                    entry,
+                                    ub,
+                                    sector,
+                                    range.offset,
+                                    &mut buf,
+                                    range.len,
+                                    range.head_skip + req_len,
+                                    use_ioring,
+                                )
+                            })
+                        });
+                        let read_us = read_started.elapsed().as_micros() as u64;
+                        if matches!(outcome, Some(Ok(()))) {
+                            batch_op_results.push(Ok(range.head_skip + req_len));
+                            batch_slots[idx] = Some(BatchSlot::ArchiveAligned {
+                                buf,
+                                range,
+                                req_len,
+                                op: 0,
+                            });
+                            rescued_direct = Some((idx, read_us));
+                            LARGE_ZLIB_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+                            LARGE_ZLIB_SOLO_RESCUE_HITS.fetch_add(1, Ordering::Relaxed);
+                            if !use_ioring {
+                                LARGE_ZLIB_DIRECT_WIN32_HITS.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            scratch.give_aligned(buf, range.len);
+                        }
+                    } else {
+                        scratch.give_aligned(buf, range.len);
+                    }
+                }
             }
         }
 
         // Single-job zero-copy `AlignedBuf` path for large `ZLIB` chunks (`>= 1 MiB` src,
         // `>= 4 MiB` dst, e.g. `0xcc0000`) when `LARP_DSTORAGE_PAR_LARGE` is enabled:
-        // reads straight from `FILE_FLAG_NO_BUFFERING` into one warm thread-local/batch
-        // `AlignedBuf` and feeds `libdeflate` directly, skipping `reuse::Slot` allocation
-        // and the redundant `4..12 MiB` `memcpy` from `UNBUF_SCRATCH`.
+        // reads straight from `FILE_FLAG_NO_BUFFERING` (Win11 IoRing OR Win10/Win32
+        // `FILE_FLAG_OVERLAPPED` `ReadFile`) into one warm thread-local/batch `AlignedBuf`
+        // and feeds `libdeflate` directly, skipping `reuse::Slot` allocation and the
+        // redundant `4..12 MiB` `memcpy` from `UNBUF_SCRATCH`.
         let mut single_read_us = 0u64;
         let mut single_direct_hit = false;
-        if par_large && batch.len() == 1 && use_ioring {
+        let mut single_cache_skip = false;
+        if par_large && batch.len() == 1 {
             let job = &batch[0];
             let req = &job.request;
-            let opts = req.options;
             let req_len = req.source_size as usize;
-            if (opts & (ZLIB | BCPACK) == ZLIB)
-                && (opts & (PAGE_DESTINATION | MEMORY_SOURCE) == 0)
-                && !req.source.is_null()
-                && !req.destination.is_null()
-                && req_len >= LARGE_ZLIB_DIRECT_MIN_SRC
-                && (req.destination_size as usize) >= LARGE_ZLIB_DST_BYTES
-                && !should_skip_zlib_cache_io(zlib_ram_cache(), req, file_id(req))
-                && batch_needs_archive_read(req, job.into.as_ref())
-            {
-                let foreground = read_is_foreground(mip_normal, job.class, job.into.as_ref());
-                // SAFETY: `job` holds a `QueuedRequest` ref on `File`.
-                let entry = &unsafe { &*req.source.cast::<Instance<File>>() }.state;
-                if let Some((ub, sector)) = entry.active_unbuffered_for(req_len, foreground)
-                    && let Some(range) = align_unbuffered_range(req.offset, req_len, sector)
-                    && let Some(mut buf) = scratch.take_aligned(range.len, sector)
-                {
-                    let read_started = std::time::Instant::now();
-                    let outcome = hitch_phase(larp_gpu::hitch::DstoragePhase::Read, || {
-                        stats::timed(Phase::Read, || {
-                            read_unbuffered_aligned_buf(
-                                entry,
-                                ub,
-                                sector,
-                                range.offset,
-                                &mut buf,
-                                range.len,
-                                range.head_skip + req_len,
-                                use_ioring,
-                            )
-                        })
-                    });
-                    single_read_us = read_started.elapsed().as_micros() as u64;
-                    if matches!(outcome, Some(Ok(()))) {
-                        batch_op_results.push(Ok(range.head_skip + req_len));
-                        batch_slots.push(Some(BatchSlot::ArchiveAligned {
-                            buf,
-                            range,
-                            req_len,
-                            op: 0,
-                        }));
-                        single_direct_hit = true;
-                        LARGE_ZLIB_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        scratch.give_aligned(buf, range.len);
+            if par_large_direct_eligible(
+                par_large,
+                batch.len(),
+                req.options,
+                req_len,
+                req.destination_size as usize,
+                !req.source.is_null() && !req.destination.is_null(),
+            ) {
+                if should_skip_zlib_cache_io(zlib_ram_cache(), req, file_id(req)) {
+                    single_cache_skip = true;
+                    if !use_ioring {
+                        ZLIB_CACHE_NON_IORING_IO_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if batch_needs_archive_read(req, job.into.as_ref()) {
+                    let foreground = read_is_foreground(mip_normal, job.class, job.into.as_ref());
+                    // SAFETY: `job` holds a `QueuedRequest` ref on `File`.
+                    let entry = &unsafe { &*req.source.cast::<Instance<File>>() }.state;
+                    if let Some((ub, sector)) = entry.active_unbuffered_for(req_len, foreground)
+                        && let Some(range) = align_unbuffered_range(req.offset, req_len, sector)
+                        && let Some(mut buf) = scratch.take_aligned(range.len, sector)
+                    {
+                        let read_started = std::time::Instant::now();
+                        let outcome = hitch_phase(larp_gpu::hitch::DstoragePhase::Read, || {
+                            stats::timed(Phase::Read, || {
+                                read_unbuffered_aligned_buf(
+                                    entry,
+                                    ub,
+                                    sector,
+                                    range.offset,
+                                    &mut buf,
+                                    range.len,
+                                    range.head_skip + req_len,
+                                    use_ioring,
+                                )
+                            })
+                        });
+                        single_read_us = read_started.elapsed().as_micros() as u64;
+                        if matches!(outcome, Some(Ok(()))) {
+                            batch_op_results.push(Ok(range.head_skip + req_len));
+                            batch_slots.push(Some(BatchSlot::ArchiveAligned {
+                                buf,
+                                range,
+                                req_len,
+                                op: 0,
+                            }));
+                            single_direct_hit = true;
+                            LARGE_ZLIB_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+                            if !use_ioring {
+                                LARGE_ZLIB_DIRECT_WIN32_HITS.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            scratch.give_aligned(buf, range.len);
+                        }
                     }
                 }
             }
@@ -4505,20 +5078,44 @@ fn work(
                                     give_back: SlotGiveBack,
                                     decode_us: u64,
                                     read_us: u64,
-                                    direct_aligned: bool| {
+                                    direct_aligned: bool,
+                                    cache_skipped: bool| {
             let elapsed_us = decode_us.saturating_add(read_us);
             DSTORAGE_WAIT_US_TOTAL.fetch_add(elapsed_us, Ordering::Relaxed);
             DSTORAGE_WAIT_US_MAX.fetch_max(elapsed_us, Ordering::Relaxed);
             if larp_gpu::hitch::enabled() {
                 larp_gpu::hitch::record_dstorage_wait(elapsed_us, u64::from(job.request.destination_size));
             }
-            let is_large_zlib = (job.request.options & (ZLIB | BCPACK) == ZLIB)
-                && (job.request.destination_size as usize) >= LARGE_ZLIB_DST_BYTES;
+            let is_large_zlib = is_large_zlib_dst(job.request.options, job.request.destination_size as usize);
             if is_large_zlib {
                 LARGE_ZLIB_REQS.fetch_add(1, Ordering::Relaxed);
                 LARGE_ZLIB_READ_US_TOTAL.fetch_add(read_us, Ordering::Relaxed);
                 LARGE_ZLIB_DECODE_US_TOTAL.fetch_add(decode_us, Ordering::Relaxed);
                 LARGE_ZLIB_MAX_US.fetch_max(elapsed_us, Ordering::Relaxed);
+                if !direct_aligned {
+                    LARGE_ZLIB_NON_DIRECT_REQS.fetch_add(1, Ordering::Relaxed);
+                    let has_unbuf_probed = (job.request.options & (MEMORY_SOURCE | PAGE_DESTINATION) == 0)
+                        && !job.request.source.is_null()
+                        && {
+                            // SAFETY: file-backed request holds a `QueuedRequest` ref until below.
+                            let entry = &unsafe { &*job.request.source.cast::<Instance<File>>() }.state;
+                            entry.active_unbuffered(job.request.source_size as usize).is_some()
+                                && entry.is_unbuffered_probed()
+                        };
+                    match classify_large_zlib_non_direct(
+                        cache_skipped,
+                        job.request.options,
+                        job.request.source_size as usize,
+                        has_unbuf_probed,
+                    ) {
+                        NonDirectReason::SmallSrc => LARGE_ZLIB_ND_SMALL_SRC.fetch_add(1, Ordering::Relaxed),
+                        NonDirectReason::CacheSkip => LARGE_ZLIB_ND_CACHE_SKIP.fetch_add(1, Ordering::Relaxed),
+                        NonDirectReason::NoUnbuf => LARGE_ZLIB_ND_NO_UNBUF.fetch_add(1, Ordering::Relaxed),
+                        NonDirectReason::Other => LARGE_ZLIB_ND_OTHER.fetch_add(1, Ordering::Relaxed),
+                    };
+                } else if read_us > 0 {
+                    LARGE_ZLIB_DIRECT_DECODE_MAX_US.fetch_max(decode_us, Ordering::Relaxed);
+                }
                 if elapsed_us >= 20_000
                     && LARGE_ZLIB_SLOW_LOGS.fetch_add(1, Ordering::Relaxed)
                         < LARGE_ZLIB_SLOW_DIAG_LIMIT
@@ -4606,17 +5203,18 @@ fn work(
             parallel_eligible,
         );
         if mode != BcpackBatchMode::Serial {
-            let mut parallel_items: Vec<(Job, Option<BatchSlot>, Arc<Vec<Result<usize, HRESULT>>>)> =
+            let mut parallel_items: Vec<(Job, Option<BatchSlot>, Arc<Vec<Result<usize, HRESULT>>>, bool)> =
                 Vec::with_capacity(parallel_eligible);
-            let mut serial_items: Vec<(Job, Option<BatchSlot>)> =
+            let mut serial_items: Vec<(usize, Job, Option<BatchSlot>, bool)> =
                 Vec::with_capacity(batch.len() - parallel_eligible);
             let op_results = Arc::new(batch_op_results.clone());
             for (idx, job) in batch.drain(..).enumerate() {
                 let slot = batch_slots.get_mut(idx).and_then(Option::take);
+                let skipped = batch_cache_skipped.get(idx).copied().unwrap_or(false);
                 if is_parallel_bcpack_job(&job, slot.as_ref()) {
-                    parallel_items.push((job, slot, Arc::clone(&op_results)));
+                    parallel_items.push((job, slot, Arc::clone(&op_results), skipped));
                 } else {
-                    serial_items.push((job, slot));
+                    serial_items.push((idx, job, slot, skipped));
                 }
             }
             let done_parallel = match mode {
@@ -4631,9 +5229,16 @@ fn work(
                         parallel_items,
                         max_helpers,
                         |f| larp_gpu::gpu_decomp::global_pool::submit_bg(f),
-                        move |(job, slot, ops)| {
-                            let (result, give_back, elapsed_us) =
-                                execute_batch_slot(&job, slot, &ops, None, mip_normal);
+                        move |(job, slot, ops, skipped)| {
+                            let (result, give_back, elapsed_us) = execute_batch_slot(
+                                &job,
+                                slot,
+                                &ops,
+                                None,
+                                mip_normal,
+                                skipped,
+                                !use_ioring,
+                            );
                             (job, result, give_back, elapsed_us)
                         },
                     )
@@ -4641,25 +5246,43 @@ fn work(
                 BcpackBatchMode::BcpackPool => run_parallel_bcpack_batch_with_pool(
                     pool_for_batch.expect("BcpackPool mode requires pool"),
                     parallel_items,
-                    move |(job, slot, ops)| {
-                        let (result, give_back, elapsed_us) =
-                            execute_batch_slot(&job, slot, &ops, None, mip_normal);
+                    move |(job, slot, ops, skipped)| {
+                        let (result, give_back, elapsed_us) = execute_batch_slot(
+                            &job,
+                            slot,
+                            &ops,
+                            None,
+                            mip_normal,
+                            skipped,
+                            !use_ioring,
+                        );
                         (job, result, give_back, elapsed_us)
                     },
                 ),
                 BcpackBatchMode::Serial => unreachable!(),
             };
-            for (job, slot) in serial_items {
+            for (idx, job, slot, skipped) in serial_items {
                 stats::started(job.queued);
                 let direct_aligned = matches!(slot.as_ref(), Some(BatchSlot::ArchiveAligned { .. }));
-                let (result, give_back, elapsed_us) =
-                    execute_batch_slot(&job, slot, &batch_op_results, next.as_ref(), mip_normal);
-                record_completed(job, result, give_back, elapsed_us, 0, direct_aligned);
+                let read_us = match rescued_direct {
+                    Some((ri, us)) if ri == idx => us,
+                    _ => 0,
+                };
+                let (result, give_back, elapsed_us) = execute_batch_slot(
+                    &job,
+                    slot,
+                    &batch_op_results,
+                    next.as_ref(),
+                    mip_normal,
+                    skipped,
+                    !use_ioring,
+                );
+                record_completed(job, result, give_back, elapsed_us, read_us, direct_aligned, skipped);
             }
             for finished in done_parallel.into_iter().flatten() {
                 let (job, result, give_back, elapsed_us) = finished;
                 stats::started(job.queued);
-                record_completed(job, result, give_back, elapsed_us, 0, false);
+                record_completed(job, result, give_back, elapsed_us, 0, false, false);
             }
         } else {
             if parallel_eligible >= 2 && par_large {
@@ -4668,19 +5291,43 @@ fn work(
             for (idx, job) in batch.drain(..).enumerate() {
                 stats::started(job.queued);
                 let slot = batch_slots.get_mut(idx).and_then(Option::take);
+                let mut cache_skipped = single_cache_skip
+                    || batch_cache_skipped.get(idx).copied().unwrap_or(false);
                 let direct_aligned =
                     single_direct_hit || matches!(slot.as_ref(), Some(BatchSlot::ArchiveAligned { .. }));
-                // Keep priority shield strictly scoped to a single eligible
-                // job on a primary reader (`!burst && reader < 2`). Always drop
-                // before any contended lock, detile push, or diagnostics mutex.
-                let protection = (shield_on
+                // Keep priority shield strictly scoped to a single eligible,
+                // non-tiny, uncached job on a primary reader (`!burst && reader < 2`).
+                // Always drop before any contended lock, detile push, or diagnostics mutex.
+                let shield_candidate = shield_on
                     && !was_batched
-                    && shield::eligible(shield_burst, shield_reader, &job))
-                    .then(shield::raise);
-                let (result, give_back, elapsed_us) =
-                    execute_batch_slot(&job, slot, &batch_op_results, next.as_ref(), mip_normal);
+                    && !cache_skipped
+                    && !(fast_only && is_bulk_request(&job.request))
+                    && shield::eligible(shield_burst, shield_reader, &job);
+                if shield_candidate
+                    && slot.is_none()
+                    && should_skip_zlib_cache_io(zlib_ram_cache(), &job.request, file_id(&job.request))
+                {
+                    cache_skipped = true;
+                    if !use_ioring {
+                        ZLIB_CACHE_NON_IORING_IO_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let protection = (shield_candidate && !cache_skipped).then(shield::raise);
+                let (result, give_back, elapsed_us) = execute_batch_slot(
+                    &job,
+                    slot,
+                    &batch_op_results,
+                    next.as_ref(),
+                    mip_normal,
+                    cache_skipped,
+                    !use_ioring,
+                );
                 drop(protection);
-                record_completed(job, result, give_back, elapsed_us, single_read_us, direct_aligned);
+                let read_us = match rescued_direct {
+                    Some((ri, us)) if ri == idx => us,
+                    _ => single_read_us,
+                };
+                record_completed(job, result, give_back, elapsed_us, read_us, direct_aligned, cache_skipped);
             }
         }
         maybe_log_stage0_stats();
@@ -4848,6 +5495,7 @@ impl Lanes {
         let staged = self.staged;
         let staging = self.staging;
         let oldest = self.oldest;
+        let barrier_prio = self.barrier_prio;
         let mut best: Option<((u64, usize, u64, u64), u64, usize)> = None;
         for (&id, lane) in &self.lanes {
             let scan = lane.reads.len().min(FAST_LANE_SCAN_WINDOW);
@@ -4872,7 +5520,14 @@ impl Lanes {
                     *saw_blocked = true;
                     continue;
                 }
-                let within = if oldest { seq } else { lane.clock };
+                // Order realtime (class 3) queues FIFO by submission sequence when `barrier_prio`
+                // is active so the title's 16-slot streaming ring drains in retirement order
+                // (`01-vodka e06be485`; `LARP_DSTORAGE_BARRIER_PRIO=0` reverts).
+                let within = if oldest || (barrier_prio && lane.class == 3) {
+                    0
+                } else {
+                    lane.clock
+                };
                 let rank = (clock[lane.class], lane_tie_order(lane.class, urgent_roads_first()), within, seq);
                 if best.is_none_or(|(b, _, _)| rank < b) {
                     best = Some((rank, id, pos));
@@ -4916,10 +5571,15 @@ impl Lanes {
     /// winning read temporarily exceeds remaining staging space.
     #[cfg(test)]
     fn start(&mut self, fast_only: bool) -> Option<Job> {
-        self.start_inner(fast_only, false)
+        self.start_inner(fast_only, false, false)
     }
 
-    fn start_inner(&mut self, fast_only: bool, stop_before_large_zlib: bool) -> Option<Job> {
+    fn start_inner(
+        &mut self,
+        fast_only: bool,
+        stop_before_large_zlib: bool,
+        allow_fast_steal_bulk: bool,
+    ) -> Option<Job> {
         if let Some(blocked) = self.blocked {
             let still_front = self
                 .lanes
@@ -4938,24 +5598,34 @@ impl Lanes {
         let mut inc_bypass = false;
         let mut barrier_override = None;
         let mut reset_barrier_overrides = false;
+        let mut from_express = false;
+        let mut from_fast_steal = false;
         let (id, pos, arrival_floor) = if let Some((id, pos)) = self.pick_express(fast_only, &mut saw_blocked) {
+            from_express = true;
             (id, pos, None)
-        } else if fast_only {
-            if let Some((id, pos)) = self.pick_fast_non_bulk(bulk_limit, &mut saw_blocked) {
-                (id, pos, None)
-            } else {
-                if saw_blocked {
-                    self.starved = true;
-                }
-                return None;
+        } else if fast_only && let Some((id, pos)) = self.pick_fast_non_bulk(bulk_limit, &mut saw_blocked) {
+            (id, pos, None)
+        } else if fast_only && !allow_fast_steal_bulk {
+            if saw_blocked {
+                self.starved = true;
             }
+            return None;
         } else {
+            from_fast_steal = fast_only;
             let clock = self.clock;
             let staged = self.staged;
             let oldest = self.oldest;
+            let barrier_prio = self.barrier_prio;
             let urgent = urgent_roads_first();
             let key = |l: &Lane, seq: u64| {
-                let within = if oldest { seq } else { l.clock };
+                // Order realtime (class 3) queues FIFO by submission sequence when `barrier_prio`
+                // is active so the title's 16-slot streaming ring drains in retirement order
+                // (`01-vodka e06be485`; `LARP_DSTORAGE_BARRIER_PRIO=0` reverts).
+                let within = if oldest || (barrier_prio && l.class == 3) {
+                    0
+                } else {
+                    l.clock
+                };
                 // On virtual-clock ties (boot/idle wake), higher priority class wins
                 // (Realtime=3 > High=2 > Normal=1 > Low=0; `LARP_DSTORAGE_URGENT_ROADS=0` reverts).
                 (clock[l.class], lane_tie_order(l.class, urgent), within, seq)
@@ -5055,7 +5725,11 @@ impl Lanes {
                 .lanes
                 .get(&id)
                 .and_then(|l| l.reads.get(pos))
-                .is_some_and(|(_, req, _, _)| is_large_solo_zlib(req))
+                .is_some_and(|(_, req, _, _)| {
+                    is_large_solo_zlib(req)
+                        || ((req.options & (ZLIB | BCPACK) == ZLIB)
+                            && (req.destination_size as usize) >= LARGE_ZLIB_DST_BYTES)
+                })
         {
             SOLO_PRECHECK_SPLITS.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -5074,11 +5748,17 @@ impl Lanes {
         }
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
+        if !from_express && self.barrier_prio && class == 3 && barrier_override.is_none() {
+            CLASS3_FIFO_PICKS.fetch_add(1, Ordering::Relaxed);
+        }
         let (seq, request, queued, into) = if pos == 0 {
             lane.reads.pop_front()?
         } else {
             lane.reads.remove(pos)?
         };
+        if from_fast_steal {
+            FAST_BULK_STEALS.fetch_add(1, Ordering::Relaxed);
+        }
         if pos == 0 && self.blocked.is_some_and(|b| b.seq == seq) {
             self.blocked = None;
         }
@@ -5111,12 +5791,46 @@ impl Lanes {
         self.start_batch_with_limits(fast_only, max_batch, par_large_enabled(), false, out);
     }
 
+    #[cfg(test)]
     fn start_batch_with_limits(
         &mut self,
         fast_only: bool,
         max_batch: usize,
         par_large: bool,
         unified_installed: bool,
+        out: &mut Vec<Job>,
+    ) {
+        self.start_batch_with_policy(fast_only, max_batch, par_large, unified_installed, false, out);
+    }
+
+    fn start_batch_with_policy(
+        &mut self,
+        fast_only: bool,
+        max_batch: usize,
+        par_large: bool,
+        unified_installed: bool,
+        allow_fast_steal_bulk: bool,
+        out: &mut Vec<Job>,
+    ) {
+        self.start_batch_with_policy_ex(
+            fast_only,
+            max_batch,
+            par_large,
+            unified_installed,
+            allow_fast_steal_bulk,
+            true,
+            out,
+        );
+    }
+
+    fn start_batch_with_policy_ex(
+        &mut self,
+        fast_only: bool,
+        max_batch: usize,
+        par_large: bool,
+        unified_installed: bool,
+        allow_fast_steal_bulk: bool,
+        coalesce_large: bool,
         out: &mut Vec<Job>,
     ) {
         let (max_src, max_bcpack_dst, max_zlib_dst) = start_batch_limits(par_large, unified_installed);
@@ -5126,11 +5840,15 @@ impl Lanes {
         let mut has_heavy_job = false;
         for _ in 0..max_batch.max(1) {
             // Under `par_large`, coalesce small plain/ZLIB reads with one large ZLIB
-            // read in a single concurrent `SubmitIoRing` (`ArchiveAligned`), and only
-            // split BEFORE popping a large solo ZLIB job when `out` already holds a
-            // heavy job (large ZLIB, >= 4 MiB ZLIB dst, or any BCPack job).
-            let stop_before_large_zlib = par_large && has_heavy_job;
-            let Some(job) = self.start_inner(fast_only, stop_before_large_zlib) else {
+            // read ONLY when IoRing (`coalesce_large=true`) can submit them in a
+            // single `ArchiveAligned` `SubmitIoRing`. On Win10 (`coalesce_large=false`),
+            // split BEFORE popping a large ZLIB job whenever `out` is non-empty so
+            // large chunks still hit the solo Win32 direct `AlignedBuf` path.
+            let stop_before_large_zlib =
+                par_large && (has_heavy_job || (!coalesce_large && !out.is_empty()));
+            let Some(job) =
+                self.start_inner(fast_only, stop_before_large_zlib, allow_fast_steal_bulk)
+            else {
                 break;
             };
             let solo_zlib = par_large && is_large_solo_zlib(&job.request);
@@ -5879,6 +6597,17 @@ fn execute_with_preread(
     next: Option<&Request>,
     preread: Option<&[u8]>,
 ) -> Result<Served, HRESULT> {
+    execute_with_preread_inner(request, into, next, preread, false, false)
+}
+
+fn execute_with_preread_inner(
+    request: &Request,
+    into: Option<&Destination>,
+    next: Option<&Request>,
+    preread: Option<&[u8]>,
+    cache_io_skipped: bool,
+    non_ioring: bool,
+) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -5990,6 +6719,13 @@ fn execute_with_preread(
     if let Some(key) = zlib_only_key {
         match zlib_ram_cache().lookup_or_admit(&key, size) {
             ZlibLookup::Hit(cached) => {
+                if !cache_io_skipped
+                    && preread.is_none()
+                    && (options & MEMORY_SOURCE == 0)
+                    && matches!(key, ZlibKey::File(_))
+                {
+                    record_zlib_cache_hit_io_skip(non_ioring);
+                }
                 let n = cached.len().min(size);
                 hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
                     stats::timed(Phase::Write, || {
@@ -6374,13 +7110,17 @@ fn below_normal() {
 /// second-chance eviction, 4 MiB max entry, RAM-scaled budget, and BLAKE3
 /// `MEMORY_SOURCE` support.
 const ZLIB_CACHE_SHARDS: usize = 16;
+const ZLIB_CACHE_MID_SHARDS: usize = 4;
 const ZLIB_CACHE_MAX_ENTRY: usize = 4 << 20;
+const ZLIB_CACHE_MAX_ENTRY_MID: usize = 20 << 20;
 const ZLIB_CACHE_MAX_ENTRY_LARGE: usize = 32 << 20;
 const ZLIB_CACHE_MAX_ENTRIES_PER_SHARD: usize = 4096;
 
 /// `LARP_DSTORAGE_LARGE_ZLIB_CACHE` (default ON; `=0|off|false|no` burn-in kill-switch):
-/// allows `ZlibRamCache` entries up to `32 MiB` (still clamped to `shard_budget` and
-/// gated by 2-hit admission) on calm `>= 24 GiB` hosts.
+/// allows `ZlibRamCache` entries up to `32 MiB` on calm `>= 24 GiB` hosts and up to
+/// `20 MiB` (inside the existing `96 MiB` total budget via 4 active shards = `24 MiB/shard`)
+/// on calm `14..=23 GiB` (16 GiB-class) hosts, still gated by 2-hit admission and cleared
+/// immediately under low-RAM / commit pressure.
 fn large_zlib_cache_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -6394,7 +7134,7 @@ fn large_zlib_cache_enabled() -> bool {
                 current_pressure_low(),
                 on,
             ) >> 20,
-            "dstorage: RAM-scaled large zlib cache entries on >=24 GiB calm hosts (LARP_DSTORAGE_LARGE_ZLIB_CACHE=0: 4 MiB cap)"
+            "dstorage: RAM-scaled large zlib cache entries on >=14 GiB calm hosts (LARP_DSTORAGE_LARGE_ZLIB_CACHE=0: 4 MiB cap)"
         );
         on
     })
@@ -6406,10 +7146,30 @@ fn zlib_cache_max_entry_for_host(
     under_pressure: bool,
     enabled: bool,
 ) -> usize {
-    if enabled && matches!(ram_gib, Some(24..)) && !under_pressure {
-        ZLIB_CACHE_MAX_ENTRY_LARGE
+    if !enabled || under_pressure {
+        return ZLIB_CACHE_MAX_ENTRY;
+    }
+    match ram_gib {
+        Some(24..) => ZLIB_CACHE_MAX_ENTRY_LARGE,
+        Some(14..=23) => ZLIB_CACHE_MAX_ENTRY_MID,
+        _ => ZLIB_CACHE_MAX_ENTRY,
+    }
+}
+
+#[inline]
+fn zlib_cache_active_shards_for(
+    total_bytes: usize,
+    ram_gib: Option<u64>,
+    large_entry_enabled: bool,
+) -> usize {
+    if large_entry_enabled
+        && matches!(ram_gib, Some(14..=23))
+        && total_bytes > 0
+        && total_bytes / ZLIB_CACHE_SHARDS < ZLIB_CACHE_MAX_ENTRY_MID
+    {
+        ZLIB_CACHE_MID_SHARDS
     } else {
-        ZLIB_CACHE_MAX_ENTRY
+        ZLIB_CACHE_SHARDS
     }
 }
 const ZLIB_ADMIT_SETS: usize = 128;
@@ -6708,6 +7468,7 @@ struct ZlibShard {
 }
 
 struct ZlibRamCache {
+    active_shards: usize,
     shard_budget: usize,
     ram_gib: Option<u64>,
     large_entry_enabled: bool,
@@ -6723,8 +7484,10 @@ impl ZlibRamCache {
     }
 
     fn new_for_host(total_bytes: usize, ram_gib: Option<u64>, large_entry_enabled: bool) -> Self {
-        let shard_budget = total_bytes / ZLIB_CACHE_SHARDS;
+        let active_shards = zlib_cache_active_shards_for(total_bytes, ram_gib, large_entry_enabled);
+        let shard_budget = total_bytes / active_shards;
         Self {
+            active_shards,
             shard_budget,
             ram_gib,
             large_entry_enabled,
@@ -6758,8 +7521,8 @@ impl ZlibRamCache {
     }
 
     #[inline]
-    fn shard_of(key: &ZlibKey) -> usize {
-        (key.shard_seed() as usize) & (ZLIB_CACHE_SHARDS - 1)
+    fn shard_of(&self, key: &ZlibKey) -> usize {
+        (key.shard_seed() as usize) & (self.active_shards - 1)
     }
 
     #[inline]
@@ -6774,7 +7537,7 @@ impl ZlibRamCache {
         if self.shard_budget == 0 || zlib_under_pressure() {
             return false;
         }
-        self.shards[Self::shard_of(key)]
+        self.shards[self.shard_of(key)]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .map
@@ -6785,7 +7548,7 @@ impl ZlibRamCache {
         if self.shard_budget == 0 || low_ram {
             return ZlibLookup::Skip;
         }
-        let mut shard = self.shards[Self::shard_of(key)]
+        let mut shard = self.shards[self.shard_of(key)]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some((hit, referenced)) = shard.map.get_mut(key) {
@@ -6821,7 +7584,7 @@ impl ZlibRamCache {
         }
         let mut evicted: Vec<Arc<[u8]>> = Vec::new();
         {
-            let mut shard = self.shards[Self::shard_of(&key)]
+            let mut shard = self.shards[self.shard_of(&key)]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if shard.map.contains_key(&key) {
@@ -6986,6 +7749,7 @@ fn zlib_ram_cache() -> &'static ZlibRamCache {
             headroom_gib = ?headroom,
             commit_scale = scale_on,
             large_entry = large_on,
+            active_shards = zlib_cache_active_shards_for(mb << 20, ram, large_on),
             max_entry_mib = zlib_cache_max_entry_for_host(ram, current_pressure_low(), large_on) >> 20,
             "dstorage: in-memory second-chance CLOCK zlib chunk cache (LARP_INFLATE_CACHE_MB / LARP_DSTORAGE_ZLIB_CACHE_MB=0 disables; LARP_DSTORAGE_COMMIT_SCALE=0 disables scaling; LARP_DSTORAGE_LARGE_ZLIB_CACHE=0 caps entries at 4 MiB)"
         );
@@ -7136,11 +7900,14 @@ fn inflate_owned(source: &[u8], size: usize) -> Result<Vec<u8>, HRESULT> {
         let decoded = LIBDEFLATE.with_borrow_mut(|slot| {
             let d = slot.as_mut()?;
             let out = &mut bytes.spare_capacity_mut()[..size];
-            if valid_hdr && source.len() >= 6 {
-                match d.deflate_raw_uninit(&source[2..source.len() - 4], out) {
+            if valid_hdr {
+                // Pass `&source[2..]` directly so libdeflate stops at the RFC 1951
+                // EOB marker in a single pass even when a chunk omits its 4-byte
+                // Adler-32 trailer or carries trailing zero padding.
+                match d.deflate_raw_uninit(&source[2..], out) {
                     Ok(written) => return Some(written),
                     Err(larp_deflate::Error(3)) => return None,
-                    Err(_) => {}
+                    Err(_) => return None,
                 }
             }
             d.zlib_uninit(source, out).ok()
@@ -7193,31 +7960,26 @@ fn inflate_into_mode(source: &[u8], out: &mut [u8], libdeflate: bool) -> Result<
     if libdeflate && !out.is_empty() {
         let fast = LIBDEFLATE.with_borrow_mut(|slot| {
             let d = slot.as_mut()?;
-            if valid_hdr && source.len() >= 6 {
-                match d.deflate_raw(&source[2..source.len() - 4], out) {
-                    Ok(written) => return Some(written),
-                    Err(larp_deflate::Error(3)) => return None,
-                    Err(_) => {}
-                }
-            } else {
-                match d.deflate_raw(raw_src, out) {
-                    Ok(written) => return Some(written),
-                    Err(larp_deflate::Error(3)) => return None,
-                    Err(_) => {}
-                }
-            }
-            match d.zlib(source, out) {
+            // Try `&source[2..]` directly when `valid_hdr` is set so RFC 1950 zlib
+            // streams (standard, zero-padded, or missing their 4-byte Adler-32
+            // trailer) decode in ONE pass instead of failing truncated and retrying
+            // three times over multi-MiB chunks.
+            match d.deflate_raw(raw_src, out) {
                 Ok(written) => return Some(written),
                 Err(larp_deflate::Error(3)) => return None,
                 Err(_) => {}
             }
             if valid_hdr {
-                if let Ok(written) = d.deflate_raw(raw_src, out) {
-                    return Some(written);
-                }
+                // `libdeflate::zlib` parses the exact same 2-byte header and
+                // `&source[2..]` stream before checking Adler-32, so only retry
+                // from offset 0 (false-positive RFC 1950 header on a raw stream).
                 return d.deflate_raw(source, out).ok();
             }
-            None
+            match d.zlib(source, out) {
+                Ok(written) => Some(written),
+                Err(larp_deflate::Error(3)) => None,
+                Err(_) => None,
+            }
         });
         if let Some(written) = fast {
             return Ok(written);
@@ -7534,6 +8296,37 @@ fn read_from_unbuffered(
     res
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BufferedReadPath {
+    IoRing,
+    Win32Overlapped,
+    Win32SyncShared,
+    Win32SyncReaderPool,
+}
+
+#[inline]
+fn buffered_read_path(
+    use_ioring: bool,
+    overlapped_on: bool,
+    has_ov: bool,
+    len: usize,
+) -> BufferedReadPath {
+    if use_ioring {
+        BufferedReadPath::IoRing
+    } else if len < UNBUFFERED_MIN_BYTES {
+        // On Win10 (`!use_ioring`), route `<64 KiB` OS-cached reads through the
+        // shared synchronous `entry.file` handle (`FILE_FLAG_SEQUENTIAL_SCAN`),
+        // matching Cycle 5b/7 (`40-50` slow calls, `~1.15 s`) instead of
+        // `entry.overlapped` (`FILE_FLAG_OVERLAPPED`, no `SEQUENTIAL_SCAN`),
+        // which triggered `602-780` synchronized `24-39 ms` stalls (`18.8-24.3 s`).
+        BufferedReadPath::Win32SyncShared
+    } else if overlapped_on && has_ov {
+        BufferedReadPath::Win32Overlapped
+    } else {
+        BufferedReadPath::Win32SyncReaderPool
+    }
+}
+
 fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) -> Result<(), HRESULT> {
     if out.is_empty() {
         return Ok(());
@@ -7553,11 +8346,19 @@ fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) 
             );
         }
     }
-    let ov_handle = entry.overlapped_for(foreground);
-    let use_overlapped = !use_ioring && overlapped_io_enabled() && ov_handle.is_some();
-    let owned = (!use_overlapped && (!use_ioring || ov_handle.is_none()))
-        .then(|| entry.reader_for(foreground))
+    let small_non_ioring = !use_ioring && out.len() < UNBUFFERED_MIN_BYTES;
+    let ov_handle = (!small_non_ioring)
+        .then(|| entry.overlapped_for(foreground))
         .flatten();
+    let path = buffered_read_path(use_ioring, overlapped_io_enabled(), ov_handle.is_some(), out.len());
+    if path == BufferedReadPath::Win32SyncShared {
+        NON_IORING_SMALL_SYNC_READS.fetch_add(1, Ordering::Relaxed);
+    }
+    let owned = match path {
+        BufferedReadPath::IoRing => ov_handle.is_none().then(|| entry.reader_for(foreground)).flatten(),
+        BufferedReadPath::Win32SyncReaderPool => entry.reader_for(foreground),
+        BufferedReadPath::Win32Overlapped | BufferedReadPath::Win32SyncShared => None,
+    };
     let sync_file = owned.as_ref().map_or(&entry.file, |(f, _)| f);
     let ioring_file = ov_handle.unwrap_or(sync_file);
     let mut done = 0;
@@ -7572,12 +8373,17 @@ fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) 
             Err(hr) => break Err(hr),
         };
         let want = (out.len() - done).min(chunk_cap);
-        let read_res = if use_ioring {
-            ioring::read_with_fallback(ioring_file, sync_file, &mut out[done..done + want], at)
-        } else if let Some(ov) = ov_handle.filter(|_| use_overlapped) {
-            read_overlapped_chunk(ov.as_raw_handle(), &mut out[done..done + want], at)
-        } else {
-            shield::file_read(|| sync_file.seek_read(&mut out[done..done + want], at))
+        let read_res = match path {
+            BufferedReadPath::IoRing => {
+                ioring::read_with_fallback(ioring_file, sync_file, &mut out[done..done + want], at)
+            }
+            BufferedReadPath::Win32Overlapped => {
+                let ov = ov_handle.expect("Win32Overlapped requires ov_handle");
+                read_overlapped_chunk(ov.as_raw_handle(), &mut out[done..done + want], at)
+            }
+            BufferedReadPath::Win32SyncShared | BufferedReadPath::Win32SyncReaderPool => {
+                shield::file_read(|| sync_file.seek_read(&mut out[done..done + want], at))
+            }
         };
         match read_res {
             Ok(0) => break Err(END_OF_FILE),
@@ -7721,6 +8527,29 @@ mod queue_tests {
         assert_eq!(staging_floor(Some(8)), 32 << 20);
         assert_eq!(staging_floor(Some(15)), 64 << 20);
         assert_eq!(staging_floor(Some(32)), 128 << 20);
+        assert_eq!(round_ram_gib(0), None);
+        assert_eq!(round_ram_gib(8 << 30), Some(8));
+        assert_eq!(round_ram_gib(16_200 << 20), Some(16));
+        assert_eq!(round_ram_gib(24_514 << 20), Some(24)); // Laptop-970M (23.94 GiB usable)
+        assert_eq!(round_ram_gib((23 << 30) + (400 << 20)), Some(23));
+        assert_eq!(round_ram_gib(32_640 << 20), Some(32)); // pc-gtx1080 (31.88 GiB usable)
+        assert_eq!(round_ram_gib(48_900 << 20), Some(48));
+        // Rounded 24 GB host unlocks full calm >=24 GiB tiers across scratch, pool, and zlib cache.
+        let r24 = round_ram_gib(24_514 << 20);
+        assert_eq!(scratch_retain_cap_for_host(r24, Some(87), true, true, true, false), 16 << 20);
+        assert_eq!(shared_pool_budget_for_host(r24, Some(87), true, false), 64 << 20);
+        assert_eq!(shared_pool_max_16m_slots_for_host(r24, Some(87), true, true, true, false), usize::MAX);
+        assert_eq!(zlib_cache_max_entry_for_host(r24, false, true), 32 << 20);
+        assert_eq!(default_zlib_cache_mb_scaled(r24, Some(87), true), 512);
+        // Rounded 16 GB host keeps 96 MiB total budget while unlocking calm 20 MiB entries
+        // (via 4 active shards = 24 MiB/shard) and still falling back to 4 MiB under pressure/kill-switch.
+        let r16 = round_ram_gib(16_200 << 20);
+        assert_eq!(scratch_retain_cap_for_host(r16, Some(12), true, true, true, false), 8 << 20);
+        assert_eq!(shared_pool_budget_for_host(r16, Some(12), true, false), 32 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(r16, false, true), 20 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(r16, true, true), 4 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(r16, false, false), 4 << 20);
+        assert_eq!(default_zlib_cache_mb_scaled(r16, Some(12), true), 96);
     }
 
     fn queue_for_test() -> *mut Instance<Queue> {
@@ -7859,15 +8688,32 @@ mod queue_tests {
     fn zlib_cache_max_entry_scales_on_calm_24gib_plus_and_tracks_large_counters() {
         assert_eq!(zlib_cache_max_entry_for_host(Some(32), false, true), 32 << 20);
         assert_eq!(zlib_cache_max_entry_for_host(Some(24), false, true), 32 << 20);
-        assert_eq!(zlib_cache_max_entry_for_host(Some(23), false, true), 4 << 20);
-        assert_eq!(zlib_cache_max_entry_for_host(Some(16), false, true), 4 << 20);
-        assert_eq!(zlib_cache_max_entry_for_host(Some(15), false, true), 4 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(23), false, true), 20 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(16), false, true), 20 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(14), false, true), 20 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(13), false, true), 4 << 20);
         assert_eq!(zlib_cache_max_entry_for_host(None, false, true), 4 << 20);
         assert_eq!(zlib_cache_max_entry_for_host(Some(32), true, true), 4 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(16), true, true), 4 << 20);
         assert_eq!(zlib_cache_max_entry_for_host(Some(32), false, false), 4 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(16), false, false), 4 << 20);
 
         const CHUNK: usize = 0xcc_0000; // 12.75 MiB
-        let small_host = ZlibRamCache::new_for_host(192 << 20, Some(16), true);
+        // Calm 16 GiB-class host (`96 MiB` total budget -> 4 active shards = 24 MiB/shard):
+        // accepts 12.75 MiB & 17.62 MiB repeats without raising total RAM cap; rejects >20 MiB
+        // and rejects under pressure or when `LARP_DSTORAGE_LARGE_ZLIB_CACHE=0`.
+        let mid_host = ZlibRamCache::new_for_host(96 << 20, Some(16), true);
+        assert_eq!(mid_host.active_shards, ZLIB_CACHE_MID_SHARDS);
+        assert_eq!(mid_host.shard_budget, 24 << 20);
+        assert!(mid_host.accepts_at(CHUNK, false));
+        assert!(mid_host.accepts_at(18 << 20, false));
+        assert!(!mid_host.accepts_at(21 << 20, false));
+        assert!(!mid_host.accepts_at(CHUNK, true));
+        let mid_off = ZlibRamCache::new_for_host(96 << 20, Some(16), false);
+        assert_eq!(mid_off.active_shards, ZLIB_CACHE_SHARDS);
+        assert!(!mid_off.accepts_at(CHUNK, false));
+        let small_host = ZlibRamCache::new_for_host(96 << 20, Some(12), true);
+        assert_eq!(small_host.active_shards, ZLIB_CACHE_SHARDS);
         assert!(!small_host.accepts_at(CHUNK, false));
         let disabled = ZlibRamCache::new_for_host(512 << 20, Some(32), false);
         assert!(!disabled.accepts_at(CHUNK, false));
@@ -8486,15 +9332,22 @@ mod queue_tests {
 
     #[test]
     fn ram_aware_worker_count_split_lane_detile_and_backlog_hysteresis() {
-        // Ample host RAM (>= 24 GiB) keeps full CPU-scaled workers even on 8 GB discrete GPUs.
+        // Nominal >= 16 GiB host RAM (`>= 14 GiB` usable after reservation, incl. 15 GiB
+        // 16 GB PCs and 23 GiB 24 GB laptops) keeps full CPU-scaled workers even on
+        // <= 8.5 GiB discrete GPUs.
         assert_eq!(default_worker_count(8, 7899, false, Some(31)), 8);
         assert_eq!(default_worker_count(8, 8192, false, Some(24)), 8);
-        // Tight/unknown host RAM preserves the 4-worker V4-B1 OOM guard on <= 8.5 GiB discrete GPUs.
-        assert_eq!(default_worker_count(8, 7899, false, Some(16)), 4);
+        assert_eq!(default_worker_count(6, 8192, false, Some(31)), 6);
+        assert_eq!(default_worker_count(6, 8192, false, Some(15)), 6);
+        assert_eq!(default_worker_count(4, 3072, false, Some(23)), 4);
+        assert_eq!(default_worker_count(8, 7899, false, Some(14)), 8);
+        // Tight (< 14 GiB usable) or unknown host RAM preserves the 4-worker V4-B1 guard.
+        assert_eq!(default_worker_count(8, 7899, false, Some(13)), 4);
+        assert_eq!(default_worker_count(8, 7899, false, Some(8)), 4);
         assert_eq!(default_worker_count(8, 7899, false, None), 4);
-        // UMA APUs and > 8.5 GiB discrete GPUs stay uncapped even at 16 GiB RAM.
-        assert_eq!(default_worker_count(8, 7899, true, Some(16)), 8);
-        assert_eq!(default_worker_count(8, 12_288, false, Some(16)), 8);
+        // UMA APUs and > 8.5 GiB discrete GPUs keep existing uncapped behavior.
+        assert_eq!(default_worker_count(8, 7899, true, Some(12)), 8);
+        assert_eq!(default_worker_count(8, 12_288, false, Some(12)), 8);
 
         // Split-lane fast worker counts & detile scaling.
         assert_eq!(split_lane_fast_workers(8), 2);
@@ -8797,6 +9650,10 @@ mod queue_tests {
         assert!(parse_ioring_v3_override(None, true));
         assert!(!parse_ioring_v3_override(None, false));
         assert!(parse_ioring_v3_override(Some(" "), true));
+        assert!(effective_ioring_v3(true, true));
+        assert!(!effective_ioring_v3(true, false));
+        assert!(!effective_ioring_v3(false, true));
+        assert!(!effective_ioring_v3(false, false));
 
         // Probe native kernel IoRing v3 safely; regardless of OS support, reading
         // a temp file via `ioring::read_with_fallback` must return exact bytes.
@@ -8983,6 +9840,176 @@ mod queue_tests {
     }
 
     #[test]
+    fn burst_boost_stays_active_during_world_load_and_early_bursts() {
+        use std::time::Duration;
+        // Mode 0 disables unconditionally; mode 2 forces always-on.
+        assert!(!burst_boost_enabled_for(0, true, 0, None, 64));
+        assert!(burst_boost_enabled_for(2, false, 10_000, Some(Duration::from_secs(60)), 0));
+        // Default mode 1: stays active past frame 180 while `!world_entered`.
+        assert!(burst_boost_enabled_for(1, false, 500, None, 0));
+        assert!(burst_boost_enabled_for(1, false, 10, Some(Duration::from_secs(30)), 0));
+        assert!(burst_boost_enabled_for(1, true, 500, Some(Duration::from_secs(30)), 0));
+        // First 5 s after entering world: boosts only on active bursts (`pending >= 8`).
+        assert!(!burst_boost_enabled_for(1, false, 500, Some(Duration::from_secs(2)), 7));
+        assert!(burst_boost_enabled_for(1, false, 500, Some(Duration::from_secs(2)), 8));
+        // Settled gameplay (`>= 5 s`): drops back to BELOW_NORMAL even with queued reads.
+        assert!(!burst_boost_enabled_for(1, false, 500, Some(WORLD_LOAD_SETTLE), 32));
+    }
+
+    #[test]
+    fn preworld_bulk_priority_and_fast_steal_and_win32_par_large_eligibility() {
+        use std::time::Duration;
+        // Pre-world load (`world_drawn == None`) stays NORMAL even when `pending == 0..3`
+        // (fixes the stale `pending >= BURST_BOOST_PENDING` drop during 29 s WorldLoad).
+        for pending in [0, 1, 3, 4, 16] {
+            assert!(!bulk_want_below_normal(1, false, 500, None, pending));
+        }
+        // Explicit `LARP_DSTORAGE_BOOST=0` override still drops to BELOW_NORMAL when !holding_input.
+        assert!(bulk_want_below_normal(0, false, 500, None, 16));
+        assert!(!bulk_want_below_normal(0, true, 500, None, 0));
+        // Mode 2 forces NORMAL even in settled gameplay.
+        assert!(!bulk_want_below_normal(2, false, 500, Some(Duration::from_secs(60)), 0));
+        // Early world settle (< 5 s): NORMAL only when pending >= 8.
+        assert!(bulk_want_below_normal(1, false, 500, Some(Duration::from_secs(2)), 7));
+        assert!(!bulk_want_below_normal(1, false, 500, Some(Duration::from_secs(2)), 8));
+        // Settled gameplay (>= 5 s): drops cleanly to BELOW_NORMAL so 1% lows never regress.
+        assert!(bulk_want_below_normal(1, false, 500, Some(WORLD_LOAD_SETTLE), 64));
+
+        // Dynamic `LARP_DSTORAGE_BULK_PRIO` gameplay boost:
+        // - boosts on large class=3 zlib regardless of core count or queue depth
+        // - boosts on deep backlog (`>= 32`) ONLY on `<= 12` logical-CPU hosts
+        // - stays BELOW_NORMAL on 16T+ light/non-RT streaming so `infgpu` CPU ceiling is untouched
+        // - kill-switch (`bulk_prio_on = false`) and `LARP_DSTORAGE_BOOST=0` disable unconditionally.
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 0, true, true, 16),
+            (false, true, false)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 12),
+            (false, false, true)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 31, true, false, 12),
+            (true, false, false)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 16),
+            (true, false, false)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, false, true, 12),
+            (true, false, false)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(0, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, true, 12),
+            (true, false, false)
+        );
+
+        // Lone large-ZLIB aligned slot rescue (`batch.len() > 1 && planned_ops == 1`) & non-direct reason classification.
+        assert!(should_rescue_lone_aligned_slot(true, 1, ZLIB, 4 << 20));
+        assert!(!should_rescue_lone_aligned_slot(false, 1, ZLIB, 4 << 20));
+        assert!(!should_rescue_lone_aligned_slot(true, 2, ZLIB, 4 << 20));
+        assert!(!should_rescue_lone_aligned_slot(true, 1, ZLIB | BCPACK, 4 << 20));
+        assert!(!should_rescue_lone_aligned_slot(true, 1, ZLIB, (4 << 20) - 1));
+        assert_eq!(classify_large_zlib_non_direct(true, ZLIB, 2 << 20, true), NonDirectReason::CacheSkip);
+        assert_eq!(classify_large_zlib_non_direct(false, ZLIB | MEMORY_SOURCE, 2 << 20, false), NonDirectReason::Other);
+        assert_eq!(classify_large_zlib_non_direct(false, ZLIB, (1 << 20) - 1, true), NonDirectReason::SmallSrc);
+        assert_eq!(classify_large_zlib_non_direct(false, ZLIB, 2 << 20, false), NonDirectReason::NoUnbuf);
+        assert_eq!(classify_large_zlib_non_direct(false, ZLIB, 2 << 20, true), NonDirectReason::Other);
+
+        // Fast-lane workers may steal bulk work ONLY during pre-world load (`world_drawn == None`).
+        assert!(fast_worker_can_steal_bulk(true, None));
+        assert!(!fast_worker_can_steal_bulk(true, Some(Duration::from_secs(1))));
+        assert!(!fast_worker_can_steal_bulk(false, None));
+
+        // `par_large_direct_eligible` works independently of `use_ioring` (Win10 ReadFile path).
+        assert!(par_large_direct_eligible(true, 1, ZLIB, 1 << 20, 4 << 20, true));
+        assert!(par_large_direct_eligible(true, 1, ZLIB, 6 << 20, 18 << 20, true));
+        assert!(!par_large_direct_eligible(false, 1, ZLIB, 6 << 20, 18 << 20, true));
+        assert!(!par_large_direct_eligible(true, 2, ZLIB, 6 << 20, 18 << 20, true));
+        assert!(!par_large_direct_eligible(true, 1, ZLIB | BCPACK, 6 << 20, 18 << 20, true));
+        assert!(!par_large_direct_eligible(true, 1, ZLIB | MEMORY_SOURCE, 6 << 20, 18 << 20, true));
+        assert!(!par_large_direct_eligible(true, 1, ZLIB | PAGE_DESTINATION, 6 << 20, 18 << 20, true));
+        assert!(!par_large_direct_eligible(true, 1, ZLIB, (1 << 20) - 1, 18 << 20, true));
+        assert!(!par_large_direct_eligible(true, 1, ZLIB, 6 << 20, (4 << 20) - 1, true));
+        assert!(!par_large_direct_eligible(true, 1, ZLIB, 6 << 20, 18 << 20, false));
+
+        // Scheduler: fast_only worker steals bulk ONLY when allow_fast_steal=true and no fast/express
+        // read is ready; Express/non-bulk always wins over stolen bulk; increments FAST_BULK_STEALS.
+        let mut lanes = test_lanes(128 << 20);
+        let lane = lanes.lanes.get_mut(&0).unwrap();
+        let bulk_a = mem_req(0x100_0000, 18 << 20, 0x8000_0000, 6 << 20, MEMORY_SOURCE | ZLIB, 1);
+        let bulk_b = mem_req(0x300_0000, 18 << 20, 0x8100_0000, 6 << 20, MEMORY_SOURCE | ZLIB, 2);
+        let express = mem_req(0x500_0000, 32 << 10, 0x8200_0000, 16 << 10, MEMORY_SOURCE | ZLIB, 3);
+        for r in [bulk_a, bulk_b, express] {
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
+        }
+        lanes.submit(0);
+
+        // Gameplay mode (`allow_fast_steal = false`): picks express, then refuses both bulk chunks.
+        let mut out = Vec::new();
+        lanes.start_batch_with_policy(true, 1, true, false, false, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].request.tag, 3, "express read must run first on fast lane");
+        lanes.finish(&out.pop().unwrap(), Ok(()));
+
+        lanes.start_batch_with_policy(true, 1, true, false, false, &mut out);
+        assert!(out.is_empty(), "fast lane must stay isolated from bulk once in gameplay");
+
+        // Pre-world load (`allow_fast_steal = true`): steals bulk chunks one per batch.
+        let steals_before = FAST_BULK_STEALS.load(Ordering::Relaxed);
+        lanes.start_batch_with_policy(true, WORK_BATCH_FAST, true, false, true, &mut out);
+        assert_eq!(out.len(), 1, "stolen 18 MiB zlib chunk must still split 1 per batch");
+        assert_eq!(out[0].request.tag, 1);
+        assert!(FAST_BULK_STEALS.load(Ordering::Relaxed) >= steals_before + 1);
+        let job1 = out.pop().unwrap();
+
+        // While bulk_a runs, a second worker steals bulk_b concurrently.
+        lanes.start_batch_with_policy(true, WORK_BATCH_FAST, true, false, true, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].request.tag, 2);
+        lanes.finish(&out.pop().unwrap(), Ok(()));
+        lanes.finish(&job1, Ok(()));
+
+        // Express still preempts stolen bulk when both are queued with allow_fast_steal=true.
+        let lane = lanes.lanes.get_mut(&0).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(bulk_a), None));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(express), None));
+        lanes.submit(0);
+        lanes.start_batch_with_policy(true, 1, true, false, true, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].request.tag, 3, "express must beat bulk even when stealing enabled");
+        lanes.finish(&out.pop().unwrap(), Ok(()));
+        lanes.start_batch_with_policy(true, 1, true, false, true, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].request.tag, 1);
+        lanes.finish(&out.pop().unwrap(), Ok(()));
+
+        // Heavy collision split also catches `< 1 MiB src` huge-dst (`>= 4 MiB`) ZLIB chunks.
+        let mut heavy = test_lanes(128 << 20);
+        let lane = heavy.lanes.get_mut(&0).unwrap();
+        let bcp = mem_req(0x100_0000, 512 << 10, 0x8000_0000, 256 << 10, MEMORY_SOURCE | (7 << 1), 41);
+        let big_dst_zlib = mem_req(0x200_0000, 18 << 20, 0x8100_0000, 600 << 10, MEMORY_SOURCE | ZLIB, 51);
+        for r in [bcp, big_dst_zlib] {
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
+        }
+        heavy.submit(0);
+        let before_splits = SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed);
+        let mut h1 = Vec::new();
+        heavy.start_batch_with_policy(false, WORK_BATCH_BULK, true, false, false, &mut h1);
+        assert_eq!(h1.len(), 1);
+        assert_eq!(h1[0].request.tag, 41);
+        assert!(SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed) >= before_splits + 1);
+        let mut h2 = Vec::new();
+        heavy.start_batch_with_policy(false, WORK_BATCH_BULK, true, false, false, &mut h2);
+        assert_eq!(h2.len(), 1);
+        assert_eq!(h2[0].request.tag, 51);
+        for job in h1.into_iter().chain(h2) {
+            heavy.finish(&job, Ok(()));
+        }
+    }
+
+    #[test]
     fn par_large_batch_mode_and_ram_scaled_scratch_caps_lock_invariants() {
         // Kill-switch (`=0`/`off`) falls back cleanly on both batch mode and scratch caps.
         assert!(default_on_flag(None));
@@ -9026,6 +10053,7 @@ mod queue_tests {
         let _cap_guard = LARGE_UNBUF_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_cap = LARGE_UNBUF_CAP.swap(LARGE_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
         let prev_pool = shared_aligned_pool().config();
+        let prev_max_16m = shared_aligned_pool().max_16m_slots.load(Ordering::Acquire);
         shared_aligned_pool().drain();
         shared_aligned_pool().configure(SHARED_POOL_MAX_BYTES_AMPLE, LARGE_UNBUFFERED_SCRATCH_CAP);
         let mut bs = BatchScratch::new();
@@ -9059,9 +10087,11 @@ mod queue_tests {
         assert!(bs.release_idle() > 0);
         assert!(!bs.holding());
 
-        // Calm 16 GiB cap (8 MiB): retains up to 1 <= 8 MiB AlignedBuf with 12 MiB total cap,
-        // drops > 8 MiB immediately, and releases immediately on `release_idle()`.
+        // Calm 16 GiB cap (8 MiB, without shared 16 MiB slot): retains up to 1 <= 8 MiB
+        // AlignedBuf with 12 MiB total cap, drops > 8 MiB immediately, and releases
+        // immediately on `release_idle()`.
         LARGE_UNBUF_CAP.store(MID_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        shared_aligned_pool().configure(SHARED_POOL_MAX_BYTES_MID, MID_UNBUFFERED_SCRATCH_CAP);
         let m1 = bs.take_aligned(7 << 20, 4096).unwrap();
         let m2 = bs.take_aligned(8 << 20, 4096).unwrap();
         let m3 = bs.take_aligned(9 << 20, 4096).unwrap();
@@ -9083,6 +10113,7 @@ mod queue_tests {
 
         // Tight cap (4 MiB) drops >4 MiB buffers immediately (pressure/tight-headroom safety).
         LARGE_UNBUF_CAP.store(UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        shared_aligned_pool().configure(SHARED_POOL_MAX_BYTES_TIGHT, UNBUFFERED_SCRATCH_CAP);
         let big = bs.take_aligned(6 << 20, 4096).unwrap();
         assert_eq!(big.cap(), 6 << 20, "over-cap 6 MiB read stays unbucketed under 4 MiB cap");
         bs.give_aligned(big, 6 << 20);
@@ -9092,6 +10123,7 @@ mod queue_tests {
         // `give_aligned` evicts excess plain buffers (keeping `total_capacity() <= total_cap`),
         // and `trim_at` retains `aligned_bufs` before `bufs`.
         LARGE_UNBUF_CAP.store(MID_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        shared_aligned_pool().configure(SHARED_POOL_MAX_BYTES_MID, MID_UNBUFFERED_SCRATCH_CAP);
         let mut bs_evict = BatchScratch::new();
         for sz in [4 << 20, 4 << 20, 2 << 20] {
             let mut v = Vec::with_capacity(sz);
@@ -9156,7 +10188,7 @@ mod queue_tests {
 
         LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
         shared_aligned_pool().drain();
-        shared_aligned_pool().configure(prev_pool.0, prev_pool.1);
+        shared_aligned_pool().configure_with_16m_cap(prev_pool.0, prev_pool.1, prev_max_16m);
     }
 
     static LARGE_UNBUF_CAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -9697,9 +10729,106 @@ mod queue_tests {
     }
 
     #[test]
+    fn class3_fifo_under_fair_mode_and_kill_switch_restores_lane_clock() {
+        let push_plain = |lanes: &mut Lanes, id: u64, dst: usize, src: usize, len: u32, tag: u64| {
+            let r = mem_req(dst, len, src, len, MEMORY_SOURCE, tag);
+            lanes
+                .lanes
+                .get_mut(&id)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Read(QueuedRequest::new(r), None));
+        };
+
+        // 1. Ordinary path (`start(false)`): with `oldest = false` (`fair`) and `barrier_prio = true`,
+        //    class-3 lane 1 keeps winning by `seq` even after accruing `lane.clock`.
+        let mut fifo = test_lanes(64 << 20);
+        fifo.barrier_prio = true;
+        fifo.lanes.insert(1, Lane::new(2, 16));
+        fifo.lanes.insert(2, Lane::new(2, 16));
+        push_plain(&mut fifo, 1, 0x100_0000, 0x800_0000, 512 << 10, 1);
+        push_plain(&mut fifo, 1, 0x110_0000, 0x810_0000, 512 << 10, 2);
+        fifo.submit(1);
+        let before_picks = CLASS3_FIFO_PICKS.load(Ordering::Relaxed);
+        let first = fifo.start(false).expect("first class-3 read");
+        assert_eq!((first.lane, first.request.tag), (1, 1));
+        fifo.finish(&first, Ok(()));
+        push_plain(&mut fifo, 2, 0x200_0000, 0x900_0000, 512 << 10, 3);
+        fifo.submit(2);
+        let second = fifo.start(false).expect("second class-3 read stays FIFO on lane 1");
+        assert_eq!((second.lane, second.request.tag), (1, 2));
+        fifo.finish(&second, Ok(()));
+        assert!(CLASS3_FIFO_PICKS.load(Ordering::Relaxed) >= before_picks + 2);
+
+        // 2. `pick_fast_non_bulk` path (`start(true)`): 300 KiB plain reads are neither Express
+        //    (`> 256 KiB`) nor bulk (`< 512 KiB`), so `within` controls cross-lane tie-breaking.
+        let mut fast = test_lanes(64 << 20);
+        fast.barrier_prio = true;
+        fast.lanes.insert(1, Lane::new(2, 16));
+        fast.lanes.insert(2, Lane::new(2, 16));
+        push_plain(&mut fast, 1, 0x100_0000, 0x800_0000, 300 << 10, 10);
+        push_plain(&mut fast, 1, 0x110_0000, 0x810_0000, 300 << 10, 11);
+        fast.submit(1);
+        let fast_before = CLASS3_FIFO_PICKS.load(Ordering::Relaxed);
+        let f1 = fast.start(true).expect("first fast non-bulk class-3 read");
+        assert_eq!((f1.lane, f1.request.tag), (1, 10));
+        fast.finish(&f1, Ok(()));
+        push_plain(&mut fast, 2, 0x200_0000, 0x900_0000, 300 << 10, 12);
+        fast.submit(2);
+        let f2 = fast.start(true).expect("second fast non-bulk class-3 read stays FIFO");
+        assert_eq!((f2.lane, f2.request.tag), (1, 11));
+        fast.finish(&f2, Ok(()));
+        assert!(CLASS3_FIFO_PICKS.load(Ordering::Relaxed) >= fast_before + 2);
+
+        // 3. Non-class-3 (`priority = 1`, class 2) keeps byte-fair `lane.clock` order under `fair`.
+        let mut high = test_lanes(64 << 20);
+        high.barrier_prio = true;
+        high.lanes.insert(1, Lane::new(1, 16));
+        high.lanes.insert(2, Lane::new(1, 16));
+        push_plain(&mut high, 1, 0x100_0000, 0x800_0000, 512 << 10, 20);
+        push_plain(&mut high, 1, 0x110_0000, 0x810_0000, 512 << 10, 21);
+        high.submit(1);
+        let h1 = high.start(false).expect("first class-2 read");
+        assert_eq!((h1.lane, h1.request.tag), (1, 20));
+        high.finish(&h1, Ok(()));
+        push_plain(&mut high, 2, 0x200_0000, 0x900_0000, 512 << 10, 22);
+        high.submit(2);
+        // Raise lane 1's clock past lane 2's arrival floor so byte-fair picks lane 2.
+        high.lanes.get_mut(&1).unwrap().clock += 1024;
+        let h2 = high.start(false).expect("class-2 stays byte-fair");
+        assert_eq!((h2.lane, h2.request.tag), (2, 22));
+        high.finish(&h2, Ok(()));
+
+        // 4. Kill-switch (`barrier_prio = false`, `LARP_DSTORAGE_BARRIER_PRIO=0`) restores
+        //    byte-fair `lane.clock` ordering for class 3 on both `start(false)` and `start(true)`
+        //    and does not increment `CLASS3_FIFO_PICKS`.
+        for (fast_only, size) in [(false, 512 << 10), (true, 300 << 10)] {
+            let mut wrr = test_lanes(64 << 20);
+            wrr.barrier_prio = false;
+            wrr.lanes.insert(1, Lane::new(2, 16));
+            wrr.lanes.insert(2, Lane::new(2, 16));
+            push_plain(&mut wrr, 1, 0x100_0000, 0x800_0000, size, 30);
+            push_plain(&mut wrr, 1, 0x110_0000, 0x810_0000, size, 31);
+            wrr.submit(1);
+            let off_before = CLASS3_FIFO_PICKS.load(Ordering::Relaxed);
+            let w1 = wrr.start(fast_only).expect("first wrr read");
+            assert_eq!((w1.lane, w1.request.tag), (1, 30));
+            wrr.finish(&w1, Ok(()));
+            push_plain(&mut wrr, 2, 0x200_0000, 0x900_0000, size, 32);
+            wrr.submit(2);
+            wrr.lanes.get_mut(&1).unwrap().clock += 1024;
+            let w2 = wrr.start(fast_only).expect("second wrr read picks lower lane clock");
+            assert_eq!((w2.lane, w2.request.tag), (2, 32));
+            wrr.finish(&w2, Ok(()));
+            assert_eq!(CLASS3_FIFO_PICKS.load(Ordering::Relaxed), off_before);
+        }
+    }
+
+    #[test]
     fn shield_eligibility_matches_primary_reader_and_job_policy() {
-        let req = mem_req(0x10_0000, 4096, 0x80_0000, 4096, MEMORY_SOURCE, 1);
-        let mk = |class, aged, into| Job {
+        let small_req = mem_req(0x10_0000, 12 << 10, 0x80_0000, 12 << 10, MEMORY_SOURCE, 1);
+        let large_req = mem_req(0x10_0000, 64 << 10, 0x80_0000, 64 << 10, MEMORY_SOURCE, 2);
+        let mk = |req: Request, class, aged, into| Job {
             lane: 0,
             seq: 0,
             class,
@@ -9709,15 +10838,203 @@ mod queue_tests {
             queued: Stamp::now(),
             aged,
         };
-        let low_title = mk(1, false, Some(Destination::Title));
-        assert!(!shield::eligible(false, 0, &low_title));
-        assert!(!shield::eligible(false, 2, &mk(3, true, Some(Destination::Title))));
-        assert!(!shield::eligible(true, 0, &mk(3, true, Some(Destination::Title))));
-        assert!(shield::eligible(false, 0, &mk(2, false, Some(Destination::Title))));
-        assert!(shield::eligible(false, 1, &mk(1, true, Some(Destination::Title))));
-        assert!(shield::eligible_flags(false, 1, 0, false, true));
-        assert!(!shield::eligible_flags(true, 0, 0, false, true));
-        assert!(!shield::eligible_flags(false, 2, 0, false, true));
+        let small_skipped_before = shield::stats()[3];
+        // Tiny non-aged reads (<64 KiB) are suppressed to prevent `SetThreadPriority` storms.
+        assert!(!shield::eligible(false, 0, &mk(small_req, 2, false, Some(Destination::Title))));
+        assert!(!shield::eligible(false, 1, &mk(small_req, 3, false, Some(Destination::Title))));
+        assert!(!shield::eligible_flags(false, 1, 0, false, true, 12 << 10));
+        assert!(shield::stats()[3] >= small_skipped_before + 3);
+        // Aged reads bypass the size floor so starved requests stay protected.
+        assert!(shield::eligible(false, 1, &mk(small_req, 1, true, Some(Destination::Title))));
+        // Genuine >=64 KiB heavy/urgent/buffer reads remain shielded on primary readers only.
+        assert!(!shield::eligible(false, 0, &mk(large_req, 1, false, Some(Destination::Title))));
+        assert!(!shield::eligible(false, 2, &mk(large_req, 3, true, Some(Destination::Title))));
+        assert!(!shield::eligible(true, 0, &mk(large_req, 3, true, Some(Destination::Title))));
+        assert!(shield::eligible(false, 0, &mk(large_req, 2, false, Some(Destination::Title))));
+        assert!(shield::eligible(false, 1, &mk(large_req, 1, true, Some(Destination::Title))));
+        assert!(shield::eligible_flags(false, 1, 0, false, true, 64 << 10));
+        assert!(!shield::eligible_flags(true, 0, 0, false, true, 64 << 10));
+        assert!(!shield::eligible_flags(false, 2, 0, false, true, 64 << 10));
+    }
+
+    #[test]
+    fn read_overlapped_chunk_accounts_wait_under_shield_file_read() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+        let path = std::env::temp_dir().join(format!(
+            "larp-dstorage-ov-shield-{}.bin",
+            std::process::id()
+        ));
+        let payload = vec![0x3Cu8; 16 << 10];
+        std::fs::write(&path, &payload).unwrap();
+        let sync = std::fs::File::open(&path).unwrap();
+        let ov = reopen_read_handle(&sync, FILE_FLAG_OVERLAPPED).expect("OVERLAPPED handle");
+        let _ = std::fs::remove_file(&path);
+        std::thread::spawn(move || {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_NORMAL,
+            };
+            assert!(set_worker_priority(THREAD_PRIORITY_NORMAL, false));
+            let calls_before = shield::file_read_calls();
+            let guard = shield::raise_with_for_test(true);
+            let mut got = vec![0u8; payload.len()];
+            let n = read_overlapped_chunk(ov.as_raw_handle(), &mut got, 0).expect("ov read");
+            assert_eq!(n, payload.len());
+            assert_eq!(got, payload);
+            assert!(shield::file_read_calls() > calls_before);
+            assert!(shield::active_file_duration().is_some());
+            drop(guard);
+            // SAFETY: pseudo-handle denotes the isolated test thread.
+            assert_eq!(unsafe { GetThreadPriority(GetCurrentThread()) }, THREAD_PRIORITY_NORMAL);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn non_ioring_batch_coalesces_small_and_splits_large_zlib_for_direct_win32() {
+        let mut lanes = test_lanes(128 << 20);
+        let lane = lanes.lanes.get_mut(&0).unwrap();
+        let small1 = mem_req(0x100_0000, 12 << 10, 0x8000_0000, 6 << 10, MEMORY_SOURCE | ZLIB, 1);
+        let small2 = mem_req(0x200_0000, 12 << 10, 0x8100_0000, 6 << 10, MEMORY_SOURCE | ZLIB, 2);
+        let large = mem_req(0x300_0000, 12 << 20, 0x8200_0000, 4 << 20, MEMORY_SOURCE | ZLIB, 3);
+        for r in [small1, small2, large] {
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
+        }
+        lanes.submit(0);
+
+        let mut b1 = Vec::new();
+        lanes.start_batch_with_policy_ex(false, WORK_BATCH_BULK, true, false, false, false, &mut b1);
+        assert_eq!(b1.len(), 2, "Win10 non-IoRing must coalesce small reads into was_batched=true");
+        assert!(b1.iter().all(|j| j.request.tag <= 2));
+        let mut b2 = Vec::new();
+        lanes.start_batch_with_policy_ex(false, WORK_BATCH_BULK, true, false, false, false, &mut b2);
+        assert_eq!(b2.len(), 1, "Win10 non-IoRing must keep large ZLIB solo for direct Win32");
+        assert_eq!(b2[0].request.tag, 3);
+
+        // Win11 IoRing (`coalesce_large=true`) still coalesces [small, large] in one batch.
+        let mut io_lanes = test_lanes(128 << 20);
+        let lane = io_lanes.lanes.get_mut(&0).unwrap();
+        for r in [small1, large] {
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
+        }
+        io_lanes.submit(0);
+        let mut b_io = Vec::new();
+        io_lanes.start_batch_with_policy_ex(false, WORK_BATCH_BULK, true, false, false, true, &mut b_io);
+        assert_eq!(b_io.len(), 2);
+    }
+
+    #[test]
+    fn non_ioring_zlib_cache_hit_skips_io_and_counts_once() {
+        let skipped0 = ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed);
+        let non_io0 = ZLIB_CACHE_NON_IORING_IO_SKIPPED.load(Ordering::Relaxed);
+        record_zlib_cache_hit_io_skip(false);
+        assert_eq!(ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed), skipped0 + 1);
+        assert_eq!(ZLIB_CACHE_NON_IORING_IO_SKIPPED.load(Ordering::Relaxed), non_io0);
+        record_zlib_cache_hit_io_skip(true);
+        assert_eq!(ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed), skipped0 + 2);
+        assert_eq!(ZLIB_CACHE_NON_IORING_IO_SKIPPED.load(Ordering::Relaxed), non_io0 + 1);
+
+        // Verify `execute_with_preread_inner` serves a file-backed plain-ZLIB hit
+        // from `zlib_ram_cache()` without issuing disk I/O and respects `cache_io_skipped`.
+        let path = std::env::temp_dir().join(format!(
+            "larp-dstorage-non-io-skip-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let raw_file = std::fs::File::open(&path).unwrap();
+        let fid = store::FileId::of(path.to_str().unwrap(), &raw_file).expect("FileId");
+        let _ = std::fs::remove_file(&path);
+        let cache = zlib_ram_cache();
+        if cache.shard_budget > 0 && !zlib_under_pressure() {
+            let file_inst = Instance::create(
+                Object::new("dstorage file", &FILE_VTABLE),
+                File::new("test.rpf".to_owned(), raw_file, Some(true), Some(fid)),
+            );
+            let payload = vec![0xA5u8; 16 << 10];
+            let mut dst = vec![0u8; payload.len()];
+            let req = Request {
+                options: ZLIB,
+                destination: dst.as_mut_ptr().cast(),
+                _page_offset: 0,
+                destination_size: dst.len() as u32,
+                source: file_inst.cast(),
+                offset: 0x2000,
+                source_size: 4096,
+                intermediate_size: 0,
+                tag: 99,
+                name: std::ptr::null(),
+            };
+            let key = ZlibKey::File(store::Key::of(file_id(&req).expect("file_id"), &req));
+            cache.insert_at(key, Arc::from(payload.as_slice()), false);
+            let before_s = ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed);
+            let before_n = ZLIB_CACHE_NON_IORING_IO_SKIPPED.load(Ordering::Relaxed);
+            // Unskipped call increments both `ZLIB_CACHE_IO_SKIPPED` and non-IoRing counter once.
+            let res = execute_with_preread_inner(
+                &req,
+                Some(&Destination::Title),
+                None,
+                None,
+                false,
+                true,
+            );
+            assert!(matches!(res, Ok(Served::Stored)));
+            assert_eq!(dst, payload);
+            assert!(ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed) >= before_s + 1);
+            assert!(ZLIB_CACHE_NON_IORING_IO_SKIPPED.load(Ordering::Relaxed) >= before_n + 1);
+            // Already-skipped call (`cache_io_skipped=true`) must NOT double-count.
+            let mid_s = ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed);
+            let mid_n = ZLIB_CACHE_NON_IORING_IO_SKIPPED.load(Ordering::Relaxed);
+            let res2 = execute_with_preread_inner(
+                &req,
+                Some(&Destination::Title),
+                None,
+                None,
+                true,
+                true,
+            );
+            assert!(matches!(res2, Ok(Served::Stored)));
+            assert_eq!(ZLIB_CACHE_IO_SKIPPED.load(Ordering::Relaxed), mid_s);
+            assert_eq!(ZLIB_CACHE_NON_IORING_IO_SKIPPED.load(Ordering::Relaxed), mid_n);
+            release::<File>(file_inst.cast());
+        }
+    }
+
+    #[test]
+    fn large_zlib_missing_trailer_decodes_single_pass_without_fallback() {
+        // Build a valid >=4 MiB RFC 1950 zlib stream using non-compressed RFC 1951
+        // stored blocks (no external compressor dependency), then strip its 4-byte
+        // Adler-32 trailer and verify single-pass libdeflate decode without falling
+        // back to zlib-rs.
+        let total_len = (4 << 20) + 1234;
+        let expected: Vec<u8> =
+            (0..total_len).map(|i: usize| (i.wrapping_mul(31) ^ (i >> 7)) as u8).collect();
+        let mut zlib = Vec::with_capacity(total_len + 1024);
+        zlib.extend_from_slice(&[0x78, 0x01]);
+        let mut pos = 0usize;
+        while pos < expected.len() {
+            let chunk = (expected.len() - pos).min(0xFFFF);
+            let is_last = pos + chunk == expected.len();
+            zlib.push(u8::from(is_last));
+            let len = chunk as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(&expected[pos..pos + chunk]);
+            pos += chunk;
+        }
+        let no_trailer = zlib.as_slice(); // trailer intentionally omitted
+
+        let fallbacks_before = ZLIB_RS_FALLBACKS.load(Ordering::Relaxed);
+        let mut out = vec![0u8; total_len];
+        let n = inflate_into_mode(no_trailer, &mut out, true).expect("large zlib no trailer");
+        assert_eq!(n, total_len);
+        assert_eq!(out, expected);
+        assert_eq!(
+            ZLIB_RS_FALLBACKS.load(Ordering::Relaxed),
+            fallbacks_before,
+            "single-pass libdeflate must decode >=4 MiB trailerless zlib with 0 zlib-rs fallbacks"
+        );
+        let owned = inflate_owned(no_trailer, total_len).expect("inflate_owned large no trailer");
+        assert_eq!(owned, expected);
     }
 
     #[test]
@@ -9868,5 +11185,126 @@ mod queue_tests {
         LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
         shared_aligned_pool().drain();
         shared_aligned_pool().configure(prev_pool.0, prev_pool.1);
+    }
+
+    #[test]
+    fn calm_mid_ram_hosts_allow_single_bounded_16m_shared_slot() {
+        // Policy gating across RAM, headroom, pressure, par_large, and uninit_scratch.
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(31), Some(20), true, true, true, false), usize::MAX);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(24), Some(4), true, true, true, false), usize::MAX);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(23), Some(12), true, true, true, false), 1);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(15), Some(4), true, true, true, false), 1);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(14), None, true, true, true, false), 1);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(15), Some(3), true, true, true, false), 0);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(15), Some(12), true, true, true, true), 0);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(15), Some(12), true, true, false, false), 0);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(15), Some(12), true, false, true, false), 0);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(13), Some(12), true, true, true, false), 0);
+        assert_eq!(shared_pool_max_16m_slots_for_host(None, Some(12), true, true, true, false), 0);
+        assert_eq!(shared_pool_max_16m_slots_for_host(Some(15), Some(12), false, true, true, false), usize::MAX);
+
+        // Isolated pool enforces strictly 1 x 16 MiB slot while keeping 8 MiB headroom.
+        let pool = SharedAlignedPool::new(SHARED_POOL_MAX_BYTES_MID, MID_UNBUFFERED_SCRATCH_CAP);
+        pool.configure_with_16m_cap(SHARED_POOL_MAX_BYTES_MID, MID_UNBUFFERED_SCRATCH_CAP, 1);
+        let first_16m = AlignedBuf::new_with_mode(16 << 20, 4096, true).unwrap();
+        let second_16m = AlignedBuf::new_with_mode(16 << 20, 4096, true).unwrap();
+        let one_8m = AlignedBuf::new_with_mode(8 << 20, 4096, true).unwrap();
+        assert!(pool.give_with_max_cap(first_16m, LARGE_UNBUFFERED_SCRATCH_CAP));
+        assert!(!pool.give_with_max_cap(second_16m, LARGE_UNBUFFERED_SCRATCH_CAP));
+        assert!(pool.give_with_max_cap(one_8m, LARGE_UNBUFFERED_SCRATCH_CAP));
+        assert_eq!(pool.total_bytes(), 24 << 20);
+        assert_eq!(pool.configure_with_16m_cap(0, UNBUFFERED_SCRATCH_CAP, 0), 24 << 20);
+        assert_eq!(pool.total_bytes(), 0);
+
+        // Global reuse for 12.75 MiB (`0xcc0000`) chunks on calm mid-RAM config:
+        // `BatchScratch` never retains 16 MiB locally, instead sharing the 1 global slot.
+        let _cap_guard = LARGE_UNBUF_CAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cap = LARGE_UNBUF_CAP.swap(MID_UNBUFFERED_SCRATCH_CAP, Ordering::Relaxed);
+        let prev_pool = shared_aligned_pool().config();
+        let prev_max_16m = shared_aligned_pool().max_16m_slots.load(Ordering::Acquire);
+        shared_aligned_pool().drain();
+        shared_aligned_pool().configure_with_16m_cap(
+            SHARED_POOL_MAX_BYTES_MID,
+            MID_UNBUFFERED_SCRATCH_CAP,
+            1,
+        );
+        let large0 = OS_ALIGNED_ALLOCS_LARGE.load(Ordering::Relaxed);
+        let p1 = with_unbuf_aligned(0xcc0000, 4096, |buf| {
+            assert_eq!(buf.cap(), 16 << 20);
+            buf.as_ptr() as usize
+        })
+        .unwrap();
+        let mut bs = BatchScratch::new();
+        let reused = bs.take_aligned(0xcc0000, 4096).unwrap();
+        assert_eq!(reused.cap(), 16 << 20);
+        assert_eq!(reused.as_ptr() as usize, p1);
+        assert_eq!(OS_ALIGNED_ALLOCS_LARGE.load(Ordering::Relaxed) - large0, 1);
+        bs.give_aligned(reused, 0xcc0000);
+        assert!(!bs.holding(), "mid-RAM BatchScratch must hand 16 MiB back to the shared slot");
+        assert_eq!(shared_aligned_pool().total_bytes(), 16 << 20);
+
+        LARGE_UNBUF_CAP.store(prev_cap, Ordering::Relaxed);
+        shared_aligned_pool().drain();
+        shared_aligned_pool().configure_with_16m_cap(prev_pool.0, prev_pool.1, prev_max_16m);
+    }
+
+    #[test]
+    fn win10_small_buffered_reads_use_sync_shared_handle_and_keep_large_direct() {
+        // Pure selector covers Win11 IoRing, Win10 <64 KiB sync shared handle,
+        // and Win10 >=64 KiB overlapped/reader-pool fallback.
+        assert_eq!(buffered_read_path(true, true, true, 0x3000), BufferedReadPath::IoRing);
+        assert_eq!(buffered_read_path(true, false, false, 0x20000), BufferedReadPath::IoRing);
+        assert_eq!(
+            buffered_read_path(false, true, true, 0x3000),
+            BufferedReadPath::Win32SyncShared
+        );
+        assert_eq!(
+            buffered_read_path(false, true, true, UNBUFFERED_MIN_BYTES - 1),
+            BufferedReadPath::Win32SyncShared
+        );
+        assert_eq!(
+            buffered_read_path(false, true, true, UNBUFFERED_MIN_BYTES),
+            BufferedReadPath::Win32Overlapped
+        );
+        assert_eq!(
+            buffered_read_path(false, false, true, UNBUFFERED_MIN_BYTES),
+            BufferedReadPath::Win32SyncReaderPool
+        );
+        assert_eq!(
+            buffered_read_path(false, true, false, UNBUFFERED_MIN_BYTES),
+            BufferedReadPath::Win32SyncReaderPool
+        );
+
+        // End-to-end Win10 (`!use_ioring`) <64 KiB read hits `Win32SyncShared`,
+        // returns exact bytes, and bumps `NON_IORING_SMALL_SYNC_READS` once;
+        // >=64 KiB unbuffered reads bypass it, and large ZLIB stays direct-eligible.
+        let path = std::env::temp_dir().join(format!(
+            "larp-dstorage-win10-small-sync-{}.bin",
+            std::process::id()
+        ));
+        let payload: Vec<u8> = (0..(128 << 10)).map(|i| (i * 31 + 7) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let entry = File::new_with_mode(
+            path.to_string_lossy().into_owned(),
+            file,
+            Some(false),
+            None,
+            UnbufferedMode::Auto,
+        );
+        let before = NON_IORING_SMALL_SYNC_READS.load(Ordering::Relaxed);
+        let mut small = vec![0u8; 0x3000];
+        assert_eq!(read_entry_into(&entry, 0x1234, &mut small, false), Ok(()));
+        assert_eq!(small, payload[0x1234..0x1234 + 0x3000]);
+        assert_eq!(NON_IORING_SMALL_SYNC_READS.load(Ordering::Relaxed), before + 1);
+
+        let mut large = vec![0u8; UNBUFFERED_MIN_BYTES];
+        assert_eq!(read_entry_into(&entry, 0, &mut large, false), Ok(()));
+        assert_eq!(large, payload[..UNBUFFERED_MIN_BYTES]);
+        assert_eq!(NON_IORING_SMALL_SYNC_READS.load(Ordering::Relaxed), before + 1);
+
+        assert!(par_large_direct_eligible(true, 1, ZLIB, 1 << 20, 4 << 20, true));
+        drop(entry);
+        let _ = std::fs::remove_file(&path);
     }
 }

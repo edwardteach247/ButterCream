@@ -67,7 +67,7 @@ pub enum Target {
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
     /// The levels below the title's choice every streamed texture is asked
-    /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
+    /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 3.
     TextureDetail,
     /// Cap on kept mip-stream textures (`larp_gpu::mips::set_kept_mips_cap`):
     /// `None` = auto (`target/24` clamped 128..1024 MiB), `-1.0` = no cap, else MiB.
@@ -573,6 +573,8 @@ pub const SETTINGS: &[Setting] = &[
             c("1664x936", size(1664, 936)),
             c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
+            c("1024x576", size(1024, 576)),
+            c("960x540", size(960, 540)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
@@ -1018,9 +1020,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
-        about: "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel, F9).",
+        about: "Streamed textures one to three levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. Level 3 is for 3-4 GB VRAM survival presets. For a card whose memory fills (the VRAM row of the panel, F9).",
         target: Target::TextureDetail,
-        choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
+        choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0), c("3 levels down", 3.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
     },
@@ -1608,6 +1610,24 @@ mod level_tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), res.choices.len(), "duplicate resolution preset");
+    }
+
+    #[test]
+    fn sub_720p_16x9_presets_parse_and_route_through_native_mode_patch() {
+        let res = SETTINGS.iter().find(|s| s.key == "resolution").expect("resolution");
+        for (text, w, h) in [
+            ("1024x576", 1024, 576),
+            ("960x540", 960, 540),
+        ] {
+            let c = res.choices.iter().find(|c| c.text == text).unwrap_or_else(|| panic!("missing {text}"));
+            assert_eq!(super::size_of(c.value), (w, h));
+            assert!(!super::title_lists(w, h), "{text} must route through ultrawide_output");
+            assert_eq!(w * 9, h * 16, "{text} must be exact 16:9");
+        }
+        assert!(
+            !res.choices.iter().any(|c| c.text == "800x450"),
+            "800x450 trips a title breakpoint and must remain removed"
+        );
     }
 
     #[test]

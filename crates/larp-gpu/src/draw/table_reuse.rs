@@ -374,25 +374,60 @@ impl KeptLists {
 
     /// Reads the raw 32-byte guest descriptors for `entries` via `read_record`
     /// and hashes `(layout, count, entries, reads_mask, raw records)`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn prepare(
         &mut self,
         entries: &[u32],
         layout: u64,
         count: u32,
         reads_mask: [u64; 2],
+        read_record: impl FnMut(u32) -> [u64; 4],
+    ) -> u64 {
+        self.prepare_with_prefetch(entries, layout, count, reads_mask, false, |_| {}, read_record)
+    }
+
+    /// Like [`Self::prepare`], optionally issuing `prefetch_record(k)` four
+    /// entries ahead so transient table descriptor loads overlap with hashing.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_with_prefetch(
+        &mut self,
+        entries: &[u32],
+        layout: u64,
+        count: u32,
+        reads_mask: [u64; 2],
+        prefetch: bool,
+        mut prefetch_record: impl FnMut(u32),
         mut read_record: impl FnMut(u32) -> [u64; 4],
     ) -> u64 {
         record_looked();
         self.looked.clear();
         self.looked.reserve(entries.len());
         let mut h = Hasher::new(layout, count, entries.len(), reads_mask);
-        for &e in entries {
+        let n = entries.len();
+        for i in 0..n {
+            if prefetch && i + 4 < n {
+                prefetch_record(entries[i + 4] & crate::tablefill::INDEX);
+            }
+            let e = entries[i];
             let k = e & crate::tablefill::INDEX;
             let rec = read_record(k);
             h.entry(e & SHAPE, &rec);
             self.looked.push(RawRecord(rec));
         }
         h.finish()
+    }
+
+    #[inline(always)]
+    pub(super) fn looked_len(&self) -> usize {
+        self.looked.len()
+    }
+
+    /// Mutable access to the raw descriptor snapshot populated by the last
+    /// `prepare*` call so `stand_build_fresh` can swap it into `built.records`
+    /// without re-reading `req.table` on a cache miss.
+    #[inline(always)]
+    pub(super) fn looked_mut(&mut self) -> &mut Vec<RawRecord> {
+        &mut self.looked
     }
 
     /// Looks up a previously built transient table matching the last `prepare`
@@ -458,16 +493,28 @@ impl KeptLists {
     }
 
     /// Inserts a clean, non-owed, non-bytes, non-packed, non-list-owned
-    /// transient table into the intra-list cache.
+    /// transient table into the intra-list cache using `self.looked`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn insert(&mut self, ins: KeptInsert<'_>) -> bool {
+        self.insert_inner(ins, None)
+    }
+
+    /// Like [`Self::insert`], copying raw descriptor records from `records`
+    /// (used when `stand_build_fresh` swapped `self.looked` into `built.records`).
+    pub(super) fn insert_with_records(&mut self, ins: KeptInsert<'_>, records: &[RawRecord]) -> bool {
+        self.insert_inner(ins, Some(records))
+    }
+
+    fn insert_inner(&mut self, ins: KeptInsert<'_>, records_override: Option<&[RawRecord]>) -> bool {
         let n = ins.entries.len();
         let wl = ins.words.len();
         let wb = wl.div_ceil(8);
         let ab = wl.div_ceil(16);
         let eb = n.div_ceil(8);
+        let recs_len = records_override.map_or(self.looked.len(), <[RawRecord]>::len);
         if ins.count > MAX_REUSE_COUNT
             || ins.chunk == 0
-            || self.looked.len() != n
+            || recs_len != n
             || ins.at_slots.len() < wl
             || self.lists.len() >= LISTS_MOST
             || self.entries.len() + eb > ENTRIES_BLOCKS_MOST
@@ -503,7 +550,7 @@ impl KeptLists {
         push_words_blocks(&mut self.words, ins.words);
         push_at_blocks(&mut self.at, &ins.at_slots[..wl]);
         push_words_blocks(&mut self.entries, ins.entries);
-        self.records.extend_from_slice(&self.looked);
+        self.records.extend_from_slice(records_override.unwrap_or(&self.looked));
         record_stored();
         true
     }
@@ -939,5 +986,92 @@ mod tests {
         assert!(STORED.load(Ordering::Relaxed) >= s1 + 3);
         assert!(ALIGNED_RECORD_COPIES.load(Ordering::Relaxed) >= a1 + 3);
         assert!(UNALIGNED_RECORD_COPIES.load(Ordering::Relaxed) >= u1 + 1);
+    }
+
+    #[test]
+    fn prepare_with_prefetch_and_looked_swap_matches_raw_records() {
+        let mut cache = KeptLists::default();
+        let g = Ground {
+            part: 1,
+            list_id: 7,
+            live_serial: 3,
+            heap_key: 11,
+            moved: [1, 2, 3],
+            buffers: 4,
+            textures: 5,
+            objects: 6,
+            shift_epoch: 0,
+            pack_t252: false,
+        };
+        cache.set_ground(g);
+        let entries: Vec<u32> = (0..10u32).rev().collect();
+        let raw: Vec<[u64; 4]> = (0..10u64)
+            .map(|k| [k * 10 + 1, k * 10 + 2, k * 10 + 3, k * 10 + 4])
+            .collect();
+        let reads = [0b10101u64, 0];
+        let mut prefetched = Vec::new();
+        let key = cache.prepare_with_prefetch(
+            &entries,
+            0x9001,
+            10,
+            reads,
+            true,
+            |k| prefetched.push(k),
+            |k| raw[k as usize],
+        );
+        // Should prefetch entries[4..10] in exact order.
+        let expected_prefetch: Vec<u32> = entries[4..].iter().map(|&e| e & crate::tablefill::INDEX).collect();
+        assert_eq!(prefetched, expected_prefetch);
+        assert_eq!(cache.looked_len(), entries.len());
+        assert!(cache.find(key, 0x9001, 10, reads, &entries, 0).is_none());
+
+        // Swap `looked` into caller-owned `built_records` and confirm identical bytes.
+        let mut built_records = Vec::new();
+        std::mem::swap(&mut built_records, cache.looked_mut());
+        assert_eq!(built_records.len(), entries.len());
+        for (i, &e) in entries.iter().enumerate() {
+            let k = (e & crate::tablefill::INDEX) as usize;
+            assert_eq!(built_records[i].0, raw[k]);
+        }
+
+        // Inserting with `built_records` preserves caller bytes and serves subsequent hits.
+        let words = [0xAAu32; 10];
+        let at = [1u16; 10];
+        assert!(cache.insert_with_records(
+            KeptInsert {
+                key,
+                layout: 0x9001,
+                layout_hdr: 0,
+                count: 10,
+                reads_mask: reads,
+                entries: &entries,
+                words: &words,
+                at_slots: &at,
+                chunk: 2,
+                offset: 64,
+                ring_quad_abs: 0,
+                lasts_mask: 0,
+                stage_domains: 0,
+                has_dynamic_slots: false,
+                has_fed_heap_ref: false,
+            },
+            &built_records,
+        ));
+        assert_eq!(built_records.len(), entries.len());
+        let key_hit = cache.prepare_with_prefetch(
+            &entries,
+            0x9001,
+            10,
+            reads,
+            false,
+            |_| panic!("prefetch must be skipped when disabled"),
+            |k| raw[k as usize],
+        );
+        assert_eq!(key_hit, key);
+        let kept = cache
+            .find(key_hit, 0x9001, 10, reads, &entries, 0)
+            .expect("inserted records must match");
+        let (_, _, _, cached_recs) = cache.slices(kept);
+        assert!(cached_recs == built_records.as_slice());
     }
 }

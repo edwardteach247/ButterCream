@@ -1378,15 +1378,15 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
             return material_binding_fallback_cold(material, ctx, descriptor);
         }
         let stripe = &SETTERS.stripes[setter_stripe(material)].0;
-        // Start fetching `material`, `descriptor`, and `stripe` only after
-        // the fast-out checks pass so disabled/null binds skip wasted TLB walks.
+        // Prefetch `descriptor` ahead of `stripe.load(Acquire)`, `*(mat)`, and
+        // global loads in the fused callee. Zero-gap prefetches of `material`
+        // and `stripe` were removed because they are demand-loaded immediately
+        // on the next instructions without latency-hiding distance.
         #[cfg(target_arch = "x86_64")]
         // SAFETY: x86-64 guarantees SSE (`_mm_prefetch` is a non-faulting hint).
         unsafe {
             use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            _mm_prefetch(material as *const i8, _MM_HINT_T0);
             _mm_prefetch(descriptor as *const i8, _MM_HINT_T0);
-            _mm_prefetch((stripe as *const AtomicU64).cast::<i8>(), _MM_HINT_T0);
         }
         // `Acquire` emits a plain `mov` on x86-64 while preventing LLVM from hoisting
         // `*(mat)` / `*(mat + 0x30)` ahead of the `before` epoch snapshot.

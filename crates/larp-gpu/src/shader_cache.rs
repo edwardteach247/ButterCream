@@ -122,6 +122,10 @@ static CERT: OnceLock<Option<Armed>> = OnceLock::new();
 static CERT_REKEYS: AtomicU64 = AtomicU64::new(0);
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+static LEGACY_CORNER_HITS: AtomicU64 = AtomicU64::new(0);
+static LEGACY_CORNER_MISSES: AtomicU64 = AtomicU64::new(0);
+static LEGACY_EXPANDED_HITS: AtomicU64 = AtomicU64::new(0);
+static LEGACY_EXPANDED_MISSES: AtomicU64 = AtomicU64::new(0);
 static DISK_PAUSED: AtomicBool = AtomicBool::new(false);
 static DISK_CHECK_COUNT: AtomicU64 = AtomicU64::new(0);
 static ANY_REPLACING: AtomicBool = AtomicBool::new(false);
@@ -568,6 +572,11 @@ pub(crate) fn dir() -> Option<PathBuf> {
     CACHE_DIR.get().cloned()
 }
 
+/// Active content-addressed shader cache handle, if opened.
+pub(crate) fn disk_cache() -> Option<&'static Cache> {
+    CACHE.get()
+}
+
 /// Drains pending asynchronous shader-cache writes (bounded 2 s wait) for
 /// process shutdown (`W11C-8b`).
 pub(crate) fn flush() {
@@ -579,6 +588,65 @@ pub(crate) fn flush() {
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
+/// Legacy `MeshCorner` disk-cache `(hits, misses)` since start.
+pub(crate) fn legacy_corner_counts() -> (u64, u64) {
+    (
+        LEGACY_CORNER_HITS.load(Ordering::Relaxed),
+        LEGACY_CORNER_MISSES.load(Ordering::Relaxed),
+    )
+}
+
+/// Legacy Tier-B `ExpandedMeshArtifact` disk-cache `(hits, misses)` since start.
+pub(crate) fn legacy_expanded_counts() -> (u64, u64) {
+    (
+        LEGACY_EXPANDED_HITS.load(Ordering::Relaxed),
+        LEGACY_EXPANDED_MISSES.load(Ordering::Relaxed),
+    )
+}
+
+/// Logs legacy mesh disk-cache totals when any legacy mesh lookup occurred.
+pub(crate) fn log_legacy_cache_stats() {
+    let (ch, cm) = legacy_corner_counts();
+    let (eh, em) = legacy_expanded_counts();
+    if ch + cm + eh + em > 0 {
+        tracing::info!(
+            corner_hits = ch,
+            corner_misses = cm,
+            expanded_hits = eh,
+            expanded_misses = em,
+            "shader cache: legacy mesh disk-cache stats"
+        );
+    }
+}
+
+fn note_legacy_corner_hit() {
+    let n = LEGACY_CORNER_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 {
+        tracing::info!("shader cache: first legacy MeshCorner disk-cache hit");
+    }
+}
+
+fn note_legacy_corner_miss() {
+    let n = LEGACY_CORNER_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 {
+        tracing::info!("shader cache: first legacy MeshCorner disk-cache miss");
+    }
+}
+
+fn note_legacy_expanded_hit() {
+    let n = LEGACY_EXPANDED_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 {
+        tracing::info!("shader cache: first legacy ExpandedMesh disk-cache hit");
+    }
+}
+
+fn note_legacy_expanded_miss() {
+    let n = LEGACY_EXPANDED_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 {
+        tracing::info!("shader cache: first legacy ExpandedMesh disk-cache miss");
+    }
 }
 
 /// What identifies this translator: the BLAKE3 of its sources
@@ -669,6 +737,9 @@ fn host_profile_hash(omit_rv_switches: bool) -> [u8; 32] {
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&[u8::from(larp_shader::emit::host_amd())]);
     hash.update(&[u8::from(larp_shader::emit::host_rdna2())]);
+    if larp_shader::emit::sites::host_no_rt() {
+        hash.update(b"sites_host_no_rt");
+    }
     if larp_shader::emit::host_amd() || larp_shader::emit::amd::on() {
         hash.update(b"amd_policy=");
         hash.update(&[larp_shader::emit::amd::host() as u8]);
@@ -1401,6 +1472,340 @@ fn cached_with_cert(
     }
 }
 
+const LEGACY_CORNER_ID: &str = "legacy-corner-v1";
+const LEGACY_CORNER_VERSION: u32 = 2;
+const LEGACY_CORNER_FILTERED_ID: &str = "legacy-corner-ps-v1";
+const LEGACY_CORNER_MAGIC: &[u8; 4] = b"MCN1";
+const LEGACY_EXPANDED_ID: &str = "legacy-expanded-v1";
+const LEGACY_EXPANDED_VERSION: u32 = 1;
+const LEGACY_EXPANDED_MAGIC: &[u8; 4] = b"LEX1";
+
+fn legacy_mesh_flags(bary_mode: crate::legacy::LegacyBaryMode, nan_scrub: bool) -> [u8; 2] {
+    let bary = match bary_mode {
+        crate::legacy::LegacyBaryMode::Fast => 0u8,
+        crate::legacy::LegacyBaryMode::Exact => 1u8,
+    };
+    [bary, u8::from(nan_scrub)]
+}
+
+fn legacy_corner_key(
+    build: &[u8; 32],
+    bary_mode: crate::legacy::LegacyBaryMode,
+    nan_scrub: bool,
+    container: &[u8],
+) -> CacheKey {
+    let flags = legacy_mesh_flags(bary_mode, nan_scrub);
+    CacheKey::from_parts(
+        LEGACY_CORNER_ID,
+        LEGACY_CORNER_VERSION,
+        &[&build[..], &flags[..], container],
+    )
+}
+
+/// Separate cache key for output-pruned `MeshCorner` variants (`PositionOnly` / `KeepOutputs`),
+/// ensuring full G-buffer and depth-only variants never collide on disk.
+/// Returns the standard [`legacy_corner_key`] when `filter_tag == [0]` (`CornerOutputFilter::All`).
+fn legacy_corner_filtered_key(
+    build: &[u8; 32],
+    bary_mode: crate::legacy::LegacyBaryMode,
+    nan_scrub: bool,
+    filter_tag: &[u8],
+    container: &[u8],
+) -> CacheKey {
+    if filter_tag == [0] {
+        return legacy_corner_key(build, bary_mode, nan_scrub, container);
+    }
+    let flags = legacy_mesh_flags(bary_mode, nan_scrub);
+    CacheKey::from_parts(
+        LEGACY_CORNER_FILTERED_ID,
+        LEGACY_CORNER_VERSION,
+        &[&build[..], &flags[..], filter_tag, container],
+    )
+}
+
+/// Encodes a `MeshCorner` vertex shader using the standard `VSH1` layout
+/// (keeping DXIL at [`DXIL_OFFSET`] for `reload_dxil_at` / `LARP_SHED_DXIL`)
+/// followed by an 8-byte `MCN1` + `vertices_per_group` trailer.
+fn encode_legacy_corner(vertex: &HostShader, vertices_per_group: u32) -> Vec<u8> {
+    let mut out = encode(vertex);
+    out.extend_from_slice(LEGACY_CORNER_MAGIC);
+    out.extend_from_slice(&vertices_per_group.to_le_bytes());
+    out
+}
+
+fn decode_legacy_corner(bytes: &[u8]) -> Option<(HostShader, u32)> {
+    let tail_start = bytes.len().checked_sub(8)?;
+    if &bytes[tail_start..tail_start + 4] != LEGACY_CORNER_MAGIC {
+        return None;
+    }
+    let vertices_per_group = u32::from_le_bytes(bytes[tail_start + 4..].try_into().ok()?);
+    if vertices_per_group == 0 || !vertices_per_group.is_multiple_of(3) {
+        return None;
+    }
+    let vertex = decode(&bytes[..tail_start])?;
+    Some((vertex, vertices_per_group))
+}
+
+fn legacy_corner_filtered_cached_in(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    bary_mode: crate::legacy::LegacyBaryMode,
+    nan_scrub: bool,
+    filter_tag: &[u8],
+    translate: impl FnOnce(&[u8]) -> Result<(HostShader, u32), String>,
+) -> Result<(HostShader, u32, Option<PathBuf>), String> {
+    let key = legacy_corner_filtered_key(build, bary_mode, nan_scrub, filter_tag, container);
+    let path = cache.path_for(&key);
+    if !disk_space_allows_write() {
+        if let Some((vertex, vertices_per_group)) =
+            cache.read_verified(&path).and_then(|b| decode_legacy_corner(&b))
+        {
+            note_legacy_corner_hit();
+            return Ok((vertex, vertices_per_group, verified_disk_path(path)));
+        }
+        let (vertex, vertices_per_group) = translate(container)?;
+        note_legacy_corner_miss();
+        return Ok((vertex, vertices_per_group, None));
+    }
+    let ((vertex, vertices_per_group), hit) = cache
+        .get_or_insert_with(&key, decode_legacy_corner, || {
+            clear_unusable_disk_entry(&path);
+            let (vertex, vertices_per_group) = translate(container).map_err(anyhow::Error::msg)?;
+            let encoded = encode_legacy_corner(&vertex, vertices_per_group);
+            Ok(((vertex, vertices_per_group), encoded))
+        })
+        .map_err(|e| e.to_string())?;
+    if hit {
+        note_legacy_corner_hit();
+        Ok((vertex, vertices_per_group, verified_disk_path(path)))
+    } else {
+        note_legacy_corner_miss();
+        Ok((vertex, vertices_per_group, None))
+    }
+}
+
+#[cfg(test)]
+fn legacy_corner_cached_in(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    bary_mode: crate::legacy::LegacyBaryMode,
+    nan_scrub: bool,
+    translate: impl FnOnce(&[u8]) -> Result<(HostShader, u32), String>,
+) -> Result<(HostShader, u32, Option<PathBuf>), String> {
+    legacy_corner_filtered_cached_in(cache, build, container, bary_mode, nan_scrub, &[0], translate)
+}
+
+/// Disk-cached `MeshCorner` `vs_6_6` translation (`VSH1` + `MCN1` trailer),
+/// keyed by [`build`] (which includes `LARP_CORNER_OPT` via `SWITCHES`),
+/// `bary_mode`, `nan_scrub`, and console mesh container bytes.
+pub(crate) fn legacy_corner_cached(
+    container: &[u8],
+    bary_mode: crate::legacy::LegacyBaryMode,
+    translate: impl FnOnce(&[u8]) -> Result<(HostShader, u32), String>,
+) -> Result<(HostShader, u32, Option<PathBuf>), String> {
+    legacy_corner_filtered_cached(container, bary_mode, &[0], translate)
+}
+
+/// Disk-cached output-pruned `MeshCorner` `vs_6_6` translation keyed separately by
+/// `filter_tag` (`CornerOutputFilter::cache_tag`).
+pub(crate) fn legacy_corner_filtered_cached(
+    container: &[u8],
+    bary_mode: crate::legacy::LegacyBaryMode,
+    filter_tag: &[u8],
+    translate: impl FnOnce(&[u8]) -> Result<(HostShader, u32), String>,
+) -> Result<(HostShader, u32, Option<PathBuf>), String> {
+    let Some(cache) = CACHE.get() else {
+        let (vertex, vertices_per_group) = translate(container)?;
+        return Ok((vertex, vertices_per_group, None));
+    };
+    let nan_scrub = crate::legacy::compat().nan_scrub;
+    legacy_corner_filtered_cached_in(
+        cache,
+        build(),
+        container,
+        bary_mode,
+        nan_scrub,
+        filter_tag,
+        translate,
+    )
+}
+
+/// Read-only disk lookup for an output-pruned `MeshCorner` variant (used during
+/// `cached_only` hydration so warm replay never triggers translation).
+pub(crate) fn legacy_corner_filtered_read_only(
+    container: &[u8],
+    bary_mode: crate::legacy::LegacyBaryMode,
+    filter_tag: &[u8],
+) -> Option<(HostShader, u32, Option<PathBuf>)> {
+    let cache = CACHE.get()?;
+    let nan_scrub = crate::legacy::compat().nan_scrub;
+    let key = legacy_corner_filtered_key(build(), bary_mode, nan_scrub, filter_tag, container);
+    let path = cache.path_for(&key);
+    let (vertex, vertices_per_group) = cache.read_verified(&path).and_then(|b| decode_legacy_corner(&b))?;
+    note_legacy_corner_hit();
+    Some((vertex, vertices_per_group, verified_disk_path(path)))
+}
+
+/// Fixed-size key shared by the in-RAM `ExpandedMeshArtifact` cache and its
+/// on-disk `shader_cache` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ExpandedMeshCacheKey {
+    pub(crate) build: [u8; 32],
+    pub(crate) flags: [u8; 2],
+    pub(crate) container_hash: [u8; 32],
+    pub(crate) has_ps: bool,
+    pub(crate) ps_hash: [u8; 32],
+}
+
+impl ExpandedMeshCacheKey {
+    pub(crate) fn new(
+        build: [u8; 32],
+        bary_mode: crate::legacy::LegacyBaryMode,
+        nan_scrub: bool,
+        container: &[u8],
+        ps_dxil: Option<&[u8]>,
+    ) -> Self {
+        let (has_ps, ps_hash) = match ps_dxil {
+            Some(bytes) => (true, *blake3::hash(bytes).as_bytes()),
+            None => (false, [0u8; 32]),
+        };
+        Self {
+            build,
+            flags: legacy_mesh_flags(bary_mode, nan_scrub),
+            container_hash: *blake3::hash(container).as_bytes(),
+            has_ps,
+            ps_hash,
+        }
+    }
+
+    pub(crate) fn to_cache_key(&self) -> CacheKey {
+        let has_ps = [u8::from(self.has_ps)];
+        CacheKey::from_parts(
+            LEGACY_EXPANDED_ID,
+            LEGACY_EXPANDED_VERSION,
+            &[
+                &self.build[..],
+                &self.flags[..],
+                &self.container_hash[..],
+                &has_ps[..],
+                &self.ps_hash[..],
+            ],
+        )
+    }
+}
+
+fn encode_legacy_expanded(a: &crate::legacy::mesh_expand::ExpandedMeshArtifact) -> Vec<u8> {
+    let mut out = LEGACY_EXPANDED_MAGIC.to_vec();
+    let word = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+    let list = |out: &mut Vec<u8>, b: &[u8]| {
+        word(out, b.len() as u32);
+        out.extend_from_slice(b);
+    };
+    list(&mut out, &a.cs_dxil);
+    list(&mut out, &a.vs_dxil);
+    word(&mut out, a.cs_bindings.user_data_dwords);
+    word(&mut out, u32::from(a.cs_bindings.user_data_reg));
+    list(&mut out, &a.cs_bindings.root_cbvs);
+    list(&mut out, &a.cs_bindings.root_srvs);
+    list(&mut out, &a.cs_bindings.root_uavs);
+    word(&mut out, a.cs_bindings.static_samplers.len() as u32);
+    for t in &a.cs_bindings.static_samplers {
+        write_static_sampler(&mut out, t);
+    }
+    word(&mut out, a.cs_bindings.global_samplers_mask);
+    word(&mut out, a.max_vertices);
+    word(&mut out, a.max_primitives);
+    word(&mut out, a.threads_per_group);
+    word(&mut out, a.record_bytes_per_group);
+    out
+}
+
+fn decode_legacy_expanded(
+    bytes: &[u8],
+) -> Option<crate::legacy::mesh_expand::ExpandedMeshArtifact> {
+    let mut r = ByteReader(bytes);
+    if r.take(4)? != LEGACY_EXPANDED_MAGIC {
+        return None;
+    }
+    let cs_dxil = r.list()?;
+    let vs_dxil = r.list()?;
+    let user_data_dwords = r.word()?;
+    let user_data_reg = u8::try_from(r.word()?).ok()?;
+    let root_cbvs = r.list()?;
+    let root_srvs = r.list()?;
+    let root_uavs = r.list()?;
+    let sampler_count = r.word()? as usize;
+    if sampler_count > 256 {
+        return None;
+    }
+    let mut static_samplers = Vec::with_capacity(sampler_count);
+    for _ in 0..sampler_count {
+        static_samplers.push(read_static_sampler(&mut r)?);
+    }
+    let global_samplers_mask = r.word()?;
+    let max_vertices = r.word()?;
+    let max_primitives = r.word()?;
+    let threads_per_group = r.word()?;
+    let record_bytes_per_group = r.word()?;
+    if threads_per_group == 0 || !r.0.is_empty() {
+        return None;
+    }
+    Some(crate::legacy::mesh_expand::ExpandedMeshArtifact {
+        cs_dxil,
+        vs_dxil,
+        ps_dxil: None,
+        cs_bindings: crate::legacy::mesh_expand::ExpandedCsBindings {
+            user_data_dwords,
+            user_data_reg,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            static_samplers,
+            global_samplers_mask,
+        },
+        max_vertices,
+        max_primitives,
+        threads_per_group,
+        record_bytes_per_group,
+    })
+}
+
+pub(crate) fn legacy_expanded_disk_cached_in(
+    cache: &Cache,
+    key: &ExpandedMeshCacheKey,
+    translate: impl FnOnce() -> Result<crate::legacy::mesh_expand::ExpandedMeshArtifact, String>,
+) -> Result<crate::legacy::mesh_expand::ExpandedMeshArtifact, String> {
+    let cache_key = key.to_cache_key();
+    let path = cache.path_for(&cache_key);
+    if !disk_space_allows_write() {
+        if let Some(artifact) =
+            cache.read_verified(&path).and_then(|b| decode_legacy_expanded(&b))
+        {
+            note_legacy_expanded_hit();
+            return Ok(artifact);
+        }
+        let artifact = translate()?;
+        note_legacy_expanded_miss();
+        return Ok(artifact);
+    }
+    let (artifact, hit) = cache
+        .get_or_insert_with(&cache_key, decode_legacy_expanded, || {
+            clear_unusable_disk_entry(&path);
+            let artifact = translate().map_err(anyhow::Error::msg)?;
+            let encoded = encode_legacy_expanded(&artifact);
+            Ok((artifact, encoded))
+        })
+        .map_err(|e| e.to_string())?;
+    if hit {
+        note_legacy_expanded_hit();
+    } else {
+        note_legacy_expanded_miss();
+    }
+    Ok(artifact)
+}
+
 const MAGIC: &[u8; 4] = b"VSH1";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
@@ -1437,6 +1842,54 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
+fn write_static_sampler(out: &mut Vec<u8>, t: &StaticSampler) {
+    let [u, v, w] = t.address;
+    let words = [
+        t.filter,
+        u,
+        v,
+        w,
+        t.mip_lod_bias.to_bits(),
+        t.max_anisotropy,
+        t.comparison,
+        t.border,
+        t.min_lod.to_bits(),
+        t.max_lod.to_bits(),
+    ];
+    for v in words {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+struct ByteReader<'a>(&'a [u8]);
+impl<'a> ByteReader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(head)
+    }
+    fn word(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn list(&mut self) -> Option<Vec<u8>> {
+        let n = self.word()? as usize;
+        Some(self.take(n)?.to_vec())
+    }
+}
+
+fn read_static_sampler(r: &mut ByteReader<'_>) -> Option<StaticSampler> {
+    Some(StaticSampler {
+        filter: r.word()?,
+        address: [r.word()?, r.word()?, r.word()?],
+        mip_lod_bias: f32::from_bits(r.word()?),
+        max_anisotropy: r.word()?,
+        comparison: r.word()?,
+        border: r.word()?,
+        min_lod: f32::from_bits(r.word()?),
+        max_lod: f32::from_bits(r.word()?),
+    })
+}
+
 /// Little-endian words and length-prefixed lists.
 fn encode(s: &HostShader) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
@@ -1459,22 +1912,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
     }
     word(&mut out, s.static_samplers.len() as u32);
     for t in &s.static_samplers {
-        let [u, v, w] = t.address;
-        let words = [
-            t.filter,
-            u,
-            v,
-            w,
-            t.mip_lod_bias.to_bits(),
-            t.max_anisotropy,
-            t.comparison,
-            t.border,
-            t.min_lod.to_bits(),
-            t.max_lod.to_bits(),
-        ];
-        for v in words {
-            word(&mut out, v);
-        }
+        write_static_sampler(&mut out, t);
     }
     for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
         word(&mut out, slots.len() as u32);
@@ -1550,22 +1988,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 }
 
 fn decode_with_stores(bytes: &[u8]) -> Option<(HostShader, Option<StoreProvenance>)> {
-    struct Reader<'a>(&'a [u8]);
-    impl<'a> Reader<'a> {
-        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = self.0.split_at_checked(n)?;
-            self.0 = rest;
-            Some(head)
-        }
-        fn word(&mut self) -> Option<u32> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-        }
-        fn list(&mut self) -> Option<Vec<u8>> {
-            let n = self.word()? as usize;
-            Some(self.take(n)?.to_vec())
-        }
-    }
-    let mut r = Reader(bytes);
+    let mut r = ByteReader(bytes);
     if r.take(4)? != MAGIC {
         return None;
     }
@@ -1589,16 +2012,7 @@ fn decode_with_stores(bytes: &[u8]) -> Option<(HostShader, Option<StoreProvenanc
     let n = r.word()? as usize;
     let mut static_samplers = Vec::with_capacity(n.min(256));
     for _ in 0..n {
-        static_samplers.push(StaticSampler {
-            filter: r.word()?,
-            address: [r.word()?, r.word()?, r.word()?],
-            mip_lod_bias: f32::from_bits(r.word()?),
-            max_anisotropy: r.word()?,
-            comparison: r.word()?,
-            border: r.word()?,
-            min_lod: f32::from_bits(r.word()?),
-            max_lod: f32::from_bits(r.word()?),
-        });
+        static_samplers.push(read_static_sampler(&mut r)?);
     }
     let root_cbvs = r.list()?;
     let root_srvs = r.list()?;
@@ -2023,6 +2437,280 @@ ffffffffffffffff 1
     ] {
         assert_eq!(EpochManifest::parse(&damaged), EpochManifest::default(), "must reject:\n{damaged}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_corner_disk_cache_roundtrip_and_key_separation() {
+    use crate::legacy::LegacyBaryMode;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-legacy-corner-cache-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).unwrap();
+    let build = [0xA1u8; 32];
+    let container = b"dummy-mesh-container-corner-cache";
+    let dxil: Vec<u8> = (0u8..=255).cycle().take(192).collect();
+    let vertex = HostShader {
+        stage: HwStage::Vs,
+        dxil: dxil.clone(),
+        user_data: Vec::new(),
+        user_data_reg: 0,
+        packed_t252: false,
+        samplers: Vec::new(),
+        static_samplers: vec![StaticSampler {
+            filter: 0x15,
+            address: [1, 2, 3],
+            mip_lod_bias: 0.25,
+            max_anisotropy: 4,
+            comparison: 0,
+            border: 1,
+            min_lod: 0.0,
+            max_lod: 13.0,
+        }],
+        global_samplers_mask: 0x3,
+        root_cbvs: vec![0, 2],
+        root_srvs: vec![1],
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        direct_constants: Vec::new(),
+    };
+
+    let before = legacy_corner_counts();
+    let (v1, vpg1, p1) = legacy_corner_cached_in(
+        &cache,
+        &build,
+        container,
+        LegacyBaryMode::Fast,
+        false,
+        |_| Ok((vertex.clone(), 96)),
+    )
+    .unwrap();
+    assert_eq!(v1, vertex);
+    assert_eq!(vpg1, 96);
+    assert!(p1.is_none(), "fresh async write must not return disk path before flush");
+    assert_eq!(legacy_corner_counts(), (before.0, before.1 + 1));
+
+    cache.wait_for_writes_for_test();
+    let expected_path = cache.path_for(&legacy_corner_key(&build, LegacyBaryMode::Fast, false, container));
+    assert!(expected_path.is_file());
+    assert_eq!(
+        reload_dxil_at(&expected_path).as_deref(),
+        Some(dxil.as_slice()),
+        "MCN1 trailer must preserve DXIL_OFFSET for direct shed-DXIL reload"
+    );
+
+    let (v2, vpg2, p2) = legacy_corner_cached_in(
+        &cache,
+        &build,
+        container,
+        LegacyBaryMode::Fast,
+        false,
+        |_| panic!("warm MeshCorner lookup must hit disk cache"),
+    )
+    .unwrap();
+    assert_eq!(v2, vertex);
+    assert_eq!(vpg2, 96);
+    assert_eq!(p2.as_deref(), Some(expected_path.as_path()));
+    assert_eq!(legacy_corner_counts(), (before.0 + 1, before.1 + 1));
+
+    // bary_mode and nan_scrub must produce distinct keys.
+    assert_ne!(
+        legacy_corner_key(&build, LegacyBaryMode::Fast, false, container),
+        legacy_corner_key(&build, LegacyBaryMode::Exact, false, container),
+    );
+    assert_ne!(
+        legacy_corner_key(&build, LegacyBaryMode::Fast, false, container),
+        legacy_corner_key(&build, LegacyBaryMode::Fast, true, container),
+    );
+    let mut exact_called = false;
+    let (_, vpg_exact, _) = legacy_corner_cached_in(
+        &cache,
+        &build,
+        container,
+        LegacyBaryMode::Exact,
+        false,
+        |_| {
+            exact_called = true;
+            Ok((vertex.clone(), 48))
+        },
+    )
+    .unwrap();
+    assert!(exact_called, "Exact bary_mode must miss Fast entry");
+    assert_eq!(vpg_exact, 48);
+
+    // Output-filter tags (`All`, `PositionOnly`, `KeepOutputs`) must stay cleanly separated.
+    assert_eq!(
+        legacy_corner_filtered_key(&build, LegacyBaryMode::Fast, false, &[0], container),
+        legacy_corner_key(&build, LegacyBaryMode::Fast, false, container),
+        "All filter tag [0] must match base legacy_corner_key"
+    );
+    assert_ne!(
+        legacy_corner_filtered_key(&build, LegacyBaryMode::Fast, false, &[0], container),
+        legacy_corner_filtered_key(&build, LegacyBaryMode::Fast, false, &[1], container),
+    );
+    assert_ne!(
+        legacy_corner_filtered_key(&build, LegacyBaryMode::Fast, false, &[1], container),
+        legacy_corner_filtered_key(&build, LegacyBaryMode::Fast, false, &[2, 1, 1], container),
+    );
+    let mut pos_only_called = false;
+    let (_, vpg_pos, _) = legacy_corner_filtered_cached_in(
+        &cache,
+        &build,
+        container,
+        LegacyBaryMode::Fast,
+        false,
+        &[1],
+        |_| {
+            pos_only_called = true;
+            Ok((vertex.clone(), 24))
+        },
+    )
+    .unwrap();
+    assert!(pos_only_called, "PositionOnly filter must miss All entry");
+    assert_eq!(vpg_pos, 24);
+    cache.wait_for_writes_for_test();
+    let (_, vpg_pos_hit, _) = legacy_corner_filtered_cached_in(
+        &cache,
+        &build,
+        container,
+        LegacyBaryMode::Fast,
+        false,
+        &[1],
+        |_| panic!("warm PositionOnly lookup must hit disk cache"),
+    )
+    .unwrap();
+    assert_eq!(vpg_pos_hit, 24);
+
+    // LARP_CORNER_OPT is covered by `build()` via `larp_shader::SWITCHES`.
+    assert!(
+        larp_shader::SWITCHES.contains(&"LARP_CORNER_OPT"),
+        "LARP_CORNER_OPT must stay registered in larp_shader::SWITCHES"
+    );
+    let switch_digest = |val: Option<&str>| {
+        let mut h = blake3::Hasher::new();
+        hash_active_switches_from(&mut h, larp_shader::SWITCHES, false, |name| {
+            (name == "LARP_CORNER_OPT").then_some(val?).map(std::ffi::OsString::from)
+        });
+        *h.finalize().as_bytes()
+    };
+    let sw_unset = switch_digest(None);
+    assert_eq!(sw_unset, switch_digest(Some("")));
+    assert_ne!(sw_unset, switch_digest(Some("0")));
+    assert_ne!(switch_digest(Some("0")), switch_digest(Some("1")));
+
+    // Invalid trailer or vertices_per_group must be rejected cleanly.
+    let mut bad_vpg = encode_legacy_corner(&vertex, 96);
+    let len = bad_vpg.len();
+    bad_vpg[len - 4..].copy_from_slice(&5u32.to_le_bytes());
+    assert!(decode_legacy_corner(&bad_vpg).is_none());
+    let mut bad_magic = encode_legacy_corner(&vertex, 96);
+    bad_magic[len - 8] ^= 0xFF;
+    assert!(decode_legacy_corner(&bad_magic).is_none());
+
+    cache.wait_for_writes_for_test();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_expanded_disk_cache_roundtrip_and_key_separation() {
+    use crate::legacy::LegacyBaryMode;
+    use crate::legacy::mesh_expand::{ExpandedCsBindings, ExpandedMeshArtifact};
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-legacy-expanded-cache-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).unwrap();
+    let build = [0xB2u8; 32];
+    let container = b"dummy-mesh-container-expanded-cache";
+    let ps_a = b"pixel-dxil-a";
+    let ps_b = b"pixel-dxil-b";
+    let k_none = ExpandedMeshCacheKey::new(build, LegacyBaryMode::Fast, false, container, None);
+    let k_a = ExpandedMeshCacheKey::new(build, LegacyBaryMode::Fast, false, container, Some(ps_a));
+    let k_b = ExpandedMeshCacheKey::new(build, LegacyBaryMode::Fast, false, container, Some(ps_b));
+    let k_exact = ExpandedMeshCacheKey::new(build, LegacyBaryMode::Exact, false, container, Some(ps_a));
+    let k_empty = ExpandedMeshCacheKey::new(build, LegacyBaryMode::Fast, false, container, Some(&[]));
+    assert_ne!(k_none, k_a);
+    assert_ne!(k_none, k_empty);
+    assert_ne!(k_a, k_b);
+    assert_ne!(k_a, k_exact);
+    assert_ne!(k_a.to_cache_key(), k_b.to_cache_key());
+    assert_ne!(k_a.to_cache_key(), k_exact.to_cache_key());
+
+    let sample = ExpandedMeshArtifact {
+        cs_dxil: vec![1, 2, 3, 4, 5, 6],
+        vs_dxil: vec![7, 8, 9, 10],
+        ps_dxil: None,
+        cs_bindings: ExpandedCsBindings {
+            user_data_dwords: 12,
+            user_data_reg: 3,
+            root_cbvs: vec![0, 1],
+            root_srvs: vec![2],
+            root_uavs: vec![4],
+            static_samplers: vec![StaticSampler {
+                filter: 0x15,
+                address: [1, 1, 1],
+                mip_lod_bias: -0.5,
+                max_anisotropy: 8,
+                comparison: 0,
+                border: 0,
+                min_lod: 0.0,
+                max_lod: 10.0,
+            }],
+            global_samplers_mask: 0x5,
+        },
+        max_vertices: 128,
+        max_primitives: 64,
+        threads_per_group: 128,
+        record_bytes_per_group: 4096,
+    };
+
+    let before = legacy_expanded_counts();
+    let cold = legacy_expanded_disk_cached_in(&cache, &k_a, || Ok(sample.clone())).unwrap();
+    assert_eq!(cold.cs_dxil, sample.cs_dxil);
+    assert_eq!(cold.vs_dxil, sample.vs_dxil);
+    assert!(cold.ps_dxil.is_none());
+    assert_eq!(legacy_expanded_counts(), (before.0, before.1 + 1));
+
+    cache.wait_for_writes_for_test();
+    let warm = legacy_expanded_disk_cached_in(&cache, &k_a, || {
+        panic!("warm ExpandedMesh lookup must hit disk cache")
+    })
+    .unwrap();
+    assert_eq!(warm.cs_dxil, sample.cs_dxil);
+    assert_eq!(warm.vs_dxil, sample.vs_dxil);
+    assert!(warm.ps_dxil.is_none());
+    assert_eq!(warm.cs_bindings.user_data_dwords, 12);
+    assert_eq!(warm.cs_bindings.user_data_reg, 3);
+    assert_eq!(warm.cs_bindings.root_cbvs, vec![0, 1]);
+    assert_eq!(warm.cs_bindings.root_srvs, vec![2]);
+    assert_eq!(warm.cs_bindings.root_uavs, vec![4]);
+    assert_eq!(warm.cs_bindings.static_samplers.len(), 1);
+    assert_eq!(warm.cs_bindings.global_samplers_mask, 0x5);
+    assert_eq!(warm.max_vertices, 128);
+    assert_eq!(warm.max_primitives, 64);
+    assert_eq!(warm.threads_per_group, 128);
+    assert_eq!(warm.record_bytes_per_group, 4096);
+    assert_eq!(legacy_expanded_counts(), (before.0 + 1, before.1 + 1));
+
+    let mut bad = encode_legacy_expanded(&sample);
+    bad[0] ^= 0xFF;
+    assert!(decode_legacy_expanded(&bad).is_none());
+    let mut trunc = encode_legacy_expanded(&sample);
+    trunc.pop();
+    assert!(decode_legacy_expanded(&trunc).is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(test)]

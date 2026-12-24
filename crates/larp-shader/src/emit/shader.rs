@@ -576,6 +576,12 @@ pub(crate) struct Shader {
     pub entry: usize,
     /// Minimum DXIL shader model minor version required by emitted ops (`6`..=`10`, `V3-5.3`).
     pub min_sm_minor: u32,
+    /// True when building a single-pass `MeshCorner` `vs_6_6` lowered from `HwStage::Ms`:
+    /// retains [`super::bitcode::opt::JUMPS`] without altering native non-compute shaders.
+    pub(crate) corner_mesh: bool,
+    /// Post-DCE wave/quad op usage recorded in [`Self::prepare_with`] (captured before
+    /// `skip_gates` may inject host-only `dx.op.waveAnyTrue` on `corner_mesh` shaders).
+    pub(crate) post_dce_wave_ops: bool,
     /// Constant-index uniform heap handles hoisted into `entry` and reused across blocks.
     const_handles: std::collections::HashMap<(V, bool, (u32, u32)), V>,
 }
@@ -681,6 +687,8 @@ impl Shader {
             main,
             entry,
             min_sm_minor: 6,
+            corner_mesh: false,
+            post_dce_wave_ops: false,
             const_handles: std::collections::HashMap::new(),
         }
     }
@@ -1026,6 +1034,13 @@ impl Shader {
         let h = self.annotate(block, h, 16, 0);
         self.flags |= flags::RAW_BUFFERS | flags::RAYTRACING_TIER_1_1;
         self.root_srvs.push((slot, h));
+        h
+    }
+
+    /// The acceleration structure in a directly indexed descriptor heap slot.
+    pub fn rtas_heap_handle(&mut self, block: usize, index: V) -> V {
+        let h = self.heap_handle(block, index, false, false, (16, 0));
+        self.flags |= flags::RAW_BUFFERS | flags::RAYTRACING_TIER_1_1;
         h
     }
 
@@ -1460,6 +1475,9 @@ impl Shader {
             stores
         });
         let (ud_size, opt_summary) = self.prepare();
+        if self.corner_mesh && self.post_dce_wave_ops {
+            return Err("wave ops in MeshCorner shader");
+        }
         if self.pixel || self.mesh.is_some() {
             super::mesh_link::apply(&mut self)?;
         }
@@ -1476,6 +1494,26 @@ impl Shader {
             && self.mesh.is_none()
             && super::lower::host_amd()
             && super::bitcode::opt::place_values()
+    }
+
+    /// Whether any wave/quad op survived optimization/DCE in [`Self::prepare_with`]
+    /// (excluding host-only `dx.op.waveAnyTrue` added later by `skip_gates` on `corner_mesh`).
+    pub(crate) fn used_wave_ops(&self) -> bool {
+        self.post_dce_wave_ops
+    }
+
+    fn prepare_passes(&self, is_compute: bool) -> u32 {
+        let mut passes = super::shader_opt()
+            & (super::bitcode::opt::MODULE | super::bitcode::opt::GUARDED_FACTS);
+        // `JUMPS` (`17-revive` / `Edynu`) runs on compute shaders (and `CornerVs` lowered
+        // from MS) by default unless `JUMPS_ALL` is set.
+        if !is_compute
+            && !self.corner_mesh
+            && super::shader_opt() & super::bitcode::opt::JUMPS_ALL == 0
+        {
+            passes &= !super::bitcode::opt::JUMPS;
+        }
+        passes
     }
 
     fn prepare(&mut self) -> (u32, super::bitcode::opt::OptSummary) {
@@ -1510,13 +1548,8 @@ impl Shader {
         let force_nonuniform = self.force_nonuniform || super::lower::heap_nonuniform_here();
         self.m.set_keep_first_lane(amd_heap_forms && self.pixel);
         self.m.set_keep_non_uniform(amd_heap_forms || force_nonuniform);
-        let mut passes = super::shader_opt()
-            & (super::bitcode::opt::MODULE | super::bitcode::opt::GUARDED_FACTS);
         let is_compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
-        // `JUMPS` (`17-revive` / `Edynu`) runs on compute shaders by default unless `JUMPS_ALL` is set.
-        if !is_compute && super::shader_opt() & super::bitcode::opt::JUMPS_ALL == 0 {
-            passes &= !super::bitcode::opt::JUMPS;
-        }
+        let mut passes = self.prepare_passes(is_compute);
         let assumed = super::lower::user_data_assumed();
         if !assumed.is_empty() {
             super::lower::note_assumed_reads(self.m.assume_user_dwords(&assumed));
@@ -1617,7 +1650,13 @@ impl Shader {
                 self.m.optimise_cleanup(cleanup);
                 self.m.verify_after("early_mesh_counts");
             }
+            let mut pre_skip_wave_ops = None;
             if !self.pixel && super::skip_gates_enabled() {
+                // Capture surviving console wave ops before `skip_gates` may inject host-only
+                // `dx.op.waveAnyTrue` on `corner_mesh` so Lane 2 never false-rejects gated VS.
+                if self.corner_mesh {
+                    pre_skip_wave_ops = Some(self.m.usage().wave_ops);
+                }
                 self.m.skip_gates();
                 self.m.verify_after("skip_gates");
             } else if self.pixel && super::bitcode::opt::ps_uniform_skip_enabled() {
@@ -1642,6 +1681,7 @@ impl Shader {
                 super::lower::note_flag_gates(self.m.flag_gates());
             }
             let used = self.m.usage();
+            self.post_dce_wave_ops = pre_skip_wave_ops.unwrap_or(used.wave_ops);
             let recover = recover_early_depth && self.can_recover_early_depth(&used);
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -1666,8 +1706,12 @@ impl Shader {
             if recover {
                 self.flags |= flags::EARLY_DEPTH;
             }
-        } else if self.m.usage().native_16bit {
-            self.flags |= flags::NATIVE_16BIT;
+        } else {
+            let used = self.m.usage();
+            self.post_dce_wave_ops = used.wave_ops;
+            if used.native_16bit {
+                self.flags |= flags::NATIVE_16BIT;
+            }
         }
         (ud_size, opt_summary)
     }
@@ -2062,6 +2106,9 @@ impl Shader {
                 .is_ok()
         {
             self.m.skip_empty_edges();
+        }
+        if !opt_summary.had_fold_and_dead && super::loop_guard_break_enabled() {
+            self.m.break_loop_guard_aborts();
         }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
@@ -3567,6 +3614,196 @@ mod wave64_min_lanes_gate {
         if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
             v.validate(&mut dxil)
                 .expect("RustFinalize Wave64 shader with t0,space4 failed dxil.dll validation");
+        }
+    }
+
+    fn build_corner_test_vs(corner_mesh: bool) -> (Shader, V) {
+        let mut s = Shader::new(false);
+        s.corner_mesh = corner_mesh;
+        s.inputs = vec![SigElement {
+            name: "SV_VertexID".into(),
+            index: 0,
+            kind: 1,
+            comp: 5,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        }];
+        s.outputs = vec![SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        }];
+        let e = s.entry;
+        let (zero, col0, undef) = (s.m.i32(0), s.m.i8(0), s.m.undef(s.t.i32));
+        let vid = s.op(e, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &[zero, zero, col0, undef]);
+        (s, vid)
+    }
+
+    fn store_pos_x_and_ret(s: &mut Shader, block: usize, x_i32: V) {
+        let xf = s.m.cast(block, super::super::bitcode::Cast::UiToFp, x_i32, s.t.f32);
+        let (zero, fzero, fone) = (s.m.i32(0), s.m.f32(0), s.m.f32(1.0_f32.to_bits()));
+        for (col, val) in [xf, fzero, fzero, fone].into_iter().enumerate() {
+            let col_v = s.m.i8(col as u8);
+            s.op(block, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, col_v, val]);
+        }
+        s.m.terminate(block, Term::Ret);
+    }
+
+    #[test]
+    fn corner_mesh_retains_jumps_without_affecting_native_vs() {
+        use super::super::bitcode::{opt, pred};
+        let build_with_empty_fwd = |corner_mesh: bool| {
+            let (mut s, vid) = build_corner_test_vs(corner_mesh);
+            let e = s.entry;
+            let (zero, one, two) = (s.m.i32(0), s.m.i32(1), s.m.i32(2));
+            let cond = s.m.cmp(e, pred::IUGT, vid, one);
+            let fwd = s.m.new_block();
+            let alt = s.m.new_block();
+            let join = s.m.new_block();
+            s.m.terminate(e, Term::CondBr(cond, fwd, alt));
+            // Empty jump-only forwarding block on a multi-pred join (`join`).
+            s.m.terminate(fwd, Term::Br(join));
+            // Store inside `alt` prevents diamond-to-select folding, isolating `forward()`.
+            let alt_val = s.m.bin(alt, Bin::Add, vid, two);
+            let alt_f = s.m.cast(alt, super::super::bitcode::Cast::UiToFp, alt_val, s.t.f32);
+            let col1 = s.m.i8(1);
+            s.op(alt, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, col1, alt_f]);
+            s.m.terminate(alt, Term::Br(join));
+            let phi = s.m.phi(join, s.t.i32);
+            s.m.set_phi(phi, vec![(vid, fwd), (alt_val, alt)]);
+            let xf = s.m.cast(join, super::super::bitcode::Cast::UiToFp, phi, s.t.f32);
+            let (fzero, fone) = (s.m.f32(0), s.m.f32(1.0_f32.to_bits()));
+            for (col, val) in [(0u8, xf), (2u8, fzero), (3u8, fone)] {
+                let col_v = s.m.i8(col);
+                s.op(join, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, col_v, val]);
+            }
+            s.m.terminate(join, Term::Ret);
+            s
+        };
+
+        let native_vs = build_with_empty_fwd(false);
+        assert_eq!(
+            native_vs.prepare_passes(false) & opt::JUMPS,
+            0,
+            "corner_mesh=false non-compute VS must still omit JUMPS"
+        );
+        let corner_vs = build_with_empty_fwd(true);
+        assert_ne!(
+            corner_vs.prepare_passes(false) & opt::JUMPS,
+            0,
+            "corner_mesh=true VS must retain JUMPS"
+        );
+
+        let mut native_dxil = native_vs.finish();
+        let mut corner_dxil = corner_vs.finish();
+        if let (Some(native_ir), Some(corner_ir)) = (
+            dxc_opt::disassemble_dxil(&native_dxil),
+            dxc_opt::disassemble_dxil(&corner_dxil),
+        ) {
+            let count_labels = |ir: &str| {
+                let Some(start) = ir.find("define void @main()") else {
+                    return 0usize;
+                };
+                ir[start..].lines().filter(|l| l.starts_with("; <label>:")).count()
+            };
+            assert!(
+                count_labels(&corner_ir) < count_labels(&native_ir),
+                "JUMPS must collapse empty forwarding block on corner_mesh:\nnative:\n{native_ir}\ncorner:\n{corner_ir}"
+            );
+            assert!(
+                corner_ir.contains("phi i32"),
+                "PHI node must survive forwarding on corner_mesh:\n{corner_ir}"
+            );
+        }
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut native_dxil).expect("native VS failed dxil.dll validation");
+            v.validate(&mut corner_dxil).expect("corner_mesh VS failed dxil.dll validation");
+        }
+    }
+
+    #[test]
+    fn post_dce_wave_ops_tracks_surviving_ops_only() {
+        use super::super::bitcode::pred;
+        // 1. Dead wave op eliminated by DCE -> `used_wave_ops() == false`, `finish_stage` succeeds.
+        let (mut dead, vid) = build_corner_test_vs(true);
+        let e = dead.entry;
+        dead.flags |= flags::WAVE_OPS;
+        let _dead_wave = dead.op(e, "waveReadLaneFirst.i32", Attr::ReadNone, dead.t.i32, 118, &[vid]);
+        store_pos_x_and_ret(&mut dead, e, vid);
+        let (ud, sum) = dead.prepare();
+        assert!(!dead.used_wave_ops(), "dead wave op must not mark post_dce_wave_ops");
+        assert!(!dead.post_dce_wave_ops);
+        assert_eq!(dead.flags & flags::WAVE_OPS, 0, "dead WAVE_OPS flag must be cleared");
+        let mut dead_dxil = dead.serialize(ud, sum);
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut dead_dxil).expect("corner VS with eliminated wave op failed validation");
+        }
+
+        // 2. Live wave op surviving DCE -> `used_wave_ops() == true`, `finish_stage` rejects.
+        let (mut live, vid) = build_corner_test_vs(true);
+        let e = live.entry;
+        live.flags |= flags::WAVE_OPS;
+        let w = live.op(e, "waveReadLaneFirst.i32", Attr::ReadNone, live.t.i32, 118, &[vid]);
+        store_pos_x_and_ret(&mut live, e, w);
+        let _ = live.prepare();
+        assert!(live.used_wave_ops(), "live wave op must mark post_dce_wave_ops");
+        assert!(live.post_dce_wave_ops);
+        assert_ne!(live.flags & flags::WAVE_OPS, 0);
+
+        let (mut live_stage, vid) = build_corner_test_vs(true);
+        let e = live_stage.entry;
+        live_stage.flags |= flags::WAVE_OPS;
+        let w = live_stage.op(e, "waveReadLaneFirst.i32", Attr::ReadNone, live_stage.t.i32, 118, &[vid]);
+        store_pos_x_and_ret(&mut live_stage, e, w);
+        assert_eq!(
+            live_stage.finish_stage(),
+            Err("wave ops in MeshCorner shader"),
+            "finish_stage must reject surviving post-DCE wave ops in corner_mesh"
+        );
+
+        // 3. Heavy select cone gated by `skip_gates` (`dx.op.waveAnyTrue`) on a console-wave-free
+        //    `corner_mesh` VS must NOT trigger `post_dce_wave_ops`, while still declaring WAVE_OPS.
+        let (mut gated, vid) = build_corner_test_vs(true);
+        let e = gated.entry;
+        let i32t = gated.t.i32;
+        let res_i32 = gated.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let (one, four, mask1, undef) = (gated.m.i32(1), gated.m.i32(4), gated.m.i8(1), gated.m.undef(i32t));
+        let cond = gated.m.cmp(e, pred::IUGT, vid, one);
+        let mut acc = gated.m.i32(0);
+        // Distinct SRV handles prevent `LOADS`/`WIDE` from coalescing the cone below `LEAST_WEIGHT` (24).
+        for k in 0..7u8 {
+            let h_srv = gated.root_srv_handle(k);
+            let k256 = gated.m.i32(u32::from(k) * 256);
+            let off = gated.m.bin(e, Bin::Add, vid, k256);
+            let ld = gated.op(e, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[h_srv, off, undef, mask1, four]);
+            let x = gated.m.extract(e, ld, 0);
+            acc = gated.m.bin(e, Bin::Add, acc, x);
+        }
+        let sel = gated.m.select(e, cond, acc, vid);
+        store_pos_x_and_ret(&mut gated, e, sel);
+        let (ud, sum) = gated.prepare();
+        assert!(!gated.used_wave_ops(), "skip_gates waveAnyTrue must not false-reject corner_mesh");
+        if super::super::skip_gates_enabled() {
+            assert_ne!(
+                gated.flags & flags::WAVE_OPS,
+                0,
+                "DXIL flags must still declare WAVE_OPS when skip_gates emits waveAnyTrue"
+            );
+        }
+        let mut gated_dxil = gated.serialize(ud, sum);
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut gated_dxil).expect("skip_gates corner VS failed validation");
         }
     }
 }

@@ -285,7 +285,7 @@ fn hw_rt_expected_off_for(disabled: bool, no_rt_miss: bool, asked: Option<bool>,
 }
 
 pub(crate) fn hw_rt_expected_off() -> bool {
-    let rdna2 = host_if_ready().is_some_and(|h| h.is_amd_rdna2());
+    let rdna2 = host_if_ready().is_some_and(|h| h.is_amd_rdna2()) || larp_shader::emit::host_rdna2();
     hw_rt_expected_off_for(
         DISABLED.load(Ordering::Acquire),
         crate::legacy::compat().no_rt_miss,
