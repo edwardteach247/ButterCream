@@ -426,7 +426,10 @@ static PAR_BCPACK_POOL_JOBS: AtomicU64 = AtomicU64::new(0);
 static PAR_BCPACK_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_REQS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_DIRECT_HITS: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_DIRECT_WIN32_HITS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_BATCH_DIRECT_HITS: AtomicU64 = AtomicU64::new(0);
+static FAST_BULK_STEALS: AtomicU64 = AtomicU64::new(0);
+static BULK_PREWORLD_NORMAL_HOLDS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_READ_US_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_DECODE_US_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_MAX_US: AtomicU64 = AtomicU64::new(0);
@@ -699,6 +702,9 @@ fn maybe_log_stage0_stats() {
     let solo_precheck_splits = SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed);
     let class3_fifo_picks = CLASS3_FIFO_PICKS.load(Ordering::Relaxed);
     let large_zlib_batch_direct_hits = LARGE_ZLIB_BATCH_DIRECT_HITS.load(Ordering::Relaxed);
+    let large_zlib_direct_win32_hits = LARGE_ZLIB_DIRECT_WIN32_HITS.load(Ordering::Relaxed);
+    let fast_bulk_steals = FAST_BULK_STEALS.load(Ordering::Relaxed);
+    let bulk_preworld_normal_holds = BULK_PREWORLD_NORMAL_HOLDS.load(Ordering::Relaxed);
     let zlib_cache_large_hits = ZLIB_CACHE_LARGE_HITS.load(Ordering::Relaxed);
     let zlib_cache_large_inserts = ZLIB_CACHE_LARGE_INSERTS.load(Ordering::Relaxed);
     let zlib_cache_large_repeat_seen = ZLIB_CACHE_LARGE_REPEAT_SEEN.load(Ordering::Relaxed);
@@ -716,6 +722,9 @@ fn maybe_log_stage0_stats() {
         && solo_precheck_splits == 0
         && class3_fifo_picks == 0
         && large_zlib_batch_direct_hits == 0
+        && large_zlib_direct_win32_hits == 0
+        && fast_bulk_steals == 0
+        && bulk_preworld_normal_holds == 0
         && zlib_cache_large_hits == 0
         && zlib_cache_large_inserts == 0
         && zlib_cache_large_repeat_seen == 0
@@ -730,7 +739,10 @@ fn maybe_log_stage0_stats() {
         unbuf_cap_mib = current_unbuf_retain_cap() >> 20,
         large_zlib_reqs = large_reqs,
         large_zlib_direct_hits = LARGE_ZLIB_DIRECT_HITS.load(Ordering::Relaxed),
+        large_zlib_direct_win32_hits,
         large_zlib_batch_direct_hits,
+        fast_bulk_steals,
+        bulk_preworld_normal_holds,
         large_zlib_read_ms_total = LARGE_ZLIB_READ_US_TOTAL.load(Ordering::Relaxed) / 1000,
         large_zlib_decode_ms_total = LARGE_ZLIB_DECODE_US_TOTAL.load(Ordering::Relaxed) / 1000,
         large_zlib_max_ms = LARGE_ZLIB_MAX_US.load(Ordering::Relaxed) / 1000,
@@ -3324,6 +3336,43 @@ fn burst_boost_enabled_for(
 }
 
 #[inline(always)]
+fn bulk_want_below_normal(
+    mode: u8,
+    holding_input: bool,
+    frame: u64,
+    world_drawn: Option<std::time::Duration>,
+    pending: usize,
+) -> bool {
+    !holding_input && !burst_boost_enabled_for(mode, holding_input, frame, world_drawn, pending)
+}
+
+#[inline]
+fn fast_worker_can_steal_bulk(
+    fast_only: bool,
+    world_drawn: Option<std::time::Duration>,
+) -> bool {
+    fast_only && world_drawn.is_none()
+}
+
+#[inline]
+fn par_large_direct_eligible(
+    par_large: bool,
+    batch_len: usize,
+    opts: u64,
+    req_len: usize,
+    dst_len: usize,
+    has_ptrs: bool,
+) -> bool {
+    par_large
+        && batch_len == 1
+        && (opts & (ZLIB | BCPACK) == ZLIB)
+        && (opts & (PAGE_DESTINATION | MEMORY_SOURCE) == 0)
+        && has_ptrs
+        && req_len >= LARGE_ZLIB_DIRECT_MIN_SRC
+        && dst_len >= LARGE_ZLIB_DST_BYTES
+}
+
+#[inline(always)]
 fn burst_boost_enabled(pending: usize) -> bool {
     burst_boost_enabled_for(
         burst_boost_mode(),
@@ -4098,7 +4147,6 @@ fn work(
     }
     let shield_on = shield_enabled() && !shield_burst && shield_reader < 2;
     let mut is_below_normal = false;
-    let mut burst_boosted = false;
     let mut backlog_unpinned = false;
     let do_prefetch = prefetch_enabled();
     let use_ioring = ioring_v3_enabled();
@@ -4139,11 +4187,12 @@ fn work(
                 pending_starved = true;
             }
             batch.clear();
-            lanes.start_batch_with_limits(
+            lanes.start_batch_with_policy(
                 fast_only,
                 if use_ioring { max_batch } else { 1 },
                 par_large,
                 unified_on,
+                fast_worker_can_steal_bulk(fast_only, larp_gpu::hdr::world_drawn_for()),
                 &mut batch,
             );
             if batch.is_empty() && (pending_starved || pending_finished || !wakes.is_empty()) {
@@ -4159,7 +4208,6 @@ fn work(
             }
             while batch.is_empty() {
                 if drop_in_play {
-                    burst_boosted = false;
                     backlog_unpinned = false;
                 }
                 let holds_reuse = reuse::holding();
@@ -4216,11 +4264,12 @@ fn work(
                         };
                     }
                 }
-                lanes.start_batch_with_limits(
+                lanes.start_batch_with_policy(
                     fast_only,
                     if use_ioring { max_batch } else { 1 },
                     par_large,
                     unified_on,
+                    fast_worker_can_steal_bulk(fast_only, larp_gpu::hdr::world_drawn_for()),
                     &mut batch,
                 );
             }
@@ -4236,20 +4285,12 @@ fn work(
             let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
             LAST_PENDING_READS.store(pending, Ordering::Relaxed);
             if drop_in_play {
-                if burst_boost_enabled(pending) {
-                    if pending >= BURST_BOOST_PENDING {
-                        burst_boosted = true;
-                    } else if pending == 0 {
-                        burst_boosted = false;
-                    }
-                } else {
-                    burst_boosted = false;
-                }
                 backlog_unpinned = next_backlog_unpinned(backlog_unpinned, pending, unpin_pending);
             }
             idle_since = None;
-            next
+            (next, pending)
         };
+        let (next, pending) = next;
         wake_status_addrs(&mut wakes);
         if pending_starved {
             scheduler.work.notify_all();
@@ -4258,8 +4299,23 @@ fn work(
             scheduler.notify_finished();
         }
         if drop_in_play {
-            crate::modules::placement::bulk_thread_dynamic("dstorage", !backlog_unpinned);
-            let want_below = !larp_gpu::pipeline::holding_input() && !burst_boosted;
+            let holding_input = larp_gpu::pipeline::holding_input();
+            let world_drawn = larp_gpu::hdr::world_drawn_for();
+            // Never pin bulk workers onto slow/E-cores while loading the world (`world_drawn.is_none()`).
+            crate::modules::placement::bulk_thread_dynamic(
+                "dstorage",
+                world_drawn.is_some() && !backlog_unpinned,
+            );
+            let want_below = bulk_want_below_normal(
+                burst_boost_mode(),
+                holding_input,
+                larp_gpu::frame::current(),
+                world_drawn,
+                pending,
+            );
+            if world_drawn.is_none() && !holding_input && pending < BURST_BOOST_PENDING && !want_below {
+                BULK_PREWORLD_NORMAL_HOLDS.fetch_add(1, Ordering::Relaxed);
+            }
             if want_below != is_below_normal {
                 is_below_normal = want_below;
                 // SAFETY: plain priority adjustment on our own worker thread.
@@ -4573,23 +4629,24 @@ fn work(
 
         // Single-job zero-copy `AlignedBuf` path for large `ZLIB` chunks (`>= 1 MiB` src,
         // `>= 4 MiB` dst, e.g. `0xcc0000`) when `LARP_DSTORAGE_PAR_LARGE` is enabled:
-        // reads straight from `FILE_FLAG_NO_BUFFERING` into one warm thread-local/batch
-        // `AlignedBuf` and feeds `libdeflate` directly, skipping `reuse::Slot` allocation
-        // and the redundant `4..12 MiB` `memcpy` from `UNBUF_SCRATCH`.
+        // reads straight from `FILE_FLAG_NO_BUFFERING` (Win11 IoRing OR Win10/Win32
+        // `FILE_FLAG_OVERLAPPED` `ReadFile`) into one warm thread-local/batch `AlignedBuf`
+        // and feeds `libdeflate` directly, skipping `reuse::Slot` allocation and the
+        // redundant `4..12 MiB` `memcpy` from `UNBUF_SCRATCH`.
         let mut single_read_us = 0u64;
         let mut single_direct_hit = false;
-        if par_large && batch.len() == 1 && use_ioring {
+        if par_large && batch.len() == 1 {
             let job = &batch[0];
             let req = &job.request;
-            let opts = req.options;
             let req_len = req.source_size as usize;
-            if (opts & (ZLIB | BCPACK) == ZLIB)
-                && (opts & (PAGE_DESTINATION | MEMORY_SOURCE) == 0)
-                && !req.source.is_null()
-                && !req.destination.is_null()
-                && req_len >= LARGE_ZLIB_DIRECT_MIN_SRC
-                && (req.destination_size as usize) >= LARGE_ZLIB_DST_BYTES
-                && !should_skip_zlib_cache_io(zlib_ram_cache(), req, file_id(req))
+            if par_large_direct_eligible(
+                par_large,
+                batch.len(),
+                req.options,
+                req_len,
+                req.destination_size as usize,
+                !req.source.is_null() && !req.destination.is_null(),
+            ) && !should_skip_zlib_cache_io(zlib_ram_cache(), req, file_id(req))
                 && batch_needs_archive_read(req, job.into.as_ref())
             {
                 let foreground = read_is_foreground(mip_normal, job.class, job.into.as_ref());
@@ -4625,6 +4682,9 @@ fn work(
                         }));
                         single_direct_hit = true;
                         LARGE_ZLIB_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+                        if !use_ioring {
+                            LARGE_ZLIB_DIRECT_WIN32_HITS.fetch_add(1, Ordering::Relaxed);
+                        }
                     } else {
                         scratch.give_aligned(buf, range.len);
                     }
@@ -4816,6 +4876,7 @@ fn work(
                 // before any contended lock, detile push, or diagnostics mutex.
                 let protection = (shield_on
                     && !was_batched
+                    && !(fast_only && is_bulk_request(&job.request))
                     && shield::eligible(shield_burst, shield_reader, &job))
                     .then(shield::raise);
                 let (result, give_back, elapsed_us) =
@@ -5065,10 +5126,15 @@ impl Lanes {
     /// winning read temporarily exceeds remaining staging space.
     #[cfg(test)]
     fn start(&mut self, fast_only: bool) -> Option<Job> {
-        self.start_inner(fast_only, false)
+        self.start_inner(fast_only, false, false)
     }
 
-    fn start_inner(&mut self, fast_only: bool, stop_before_large_zlib: bool) -> Option<Job> {
+    fn start_inner(
+        &mut self,
+        fast_only: bool,
+        stop_before_large_zlib: bool,
+        allow_fast_steal_bulk: bool,
+    ) -> Option<Job> {
         if let Some(blocked) = self.blocked {
             let still_front = self
                 .lanes
@@ -5088,19 +5154,19 @@ impl Lanes {
         let mut barrier_override = None;
         let mut reset_barrier_overrides = false;
         let mut from_express = false;
+        let mut from_fast_steal = false;
         let (id, pos, arrival_floor) = if let Some((id, pos)) = self.pick_express(fast_only, &mut saw_blocked) {
             from_express = true;
             (id, pos, None)
-        } else if fast_only {
-            if let Some((id, pos)) = self.pick_fast_non_bulk(bulk_limit, &mut saw_blocked) {
-                (id, pos, None)
-            } else {
-                if saw_blocked {
-                    self.starved = true;
-                }
-                return None;
+        } else if fast_only && let Some((id, pos)) = self.pick_fast_non_bulk(bulk_limit, &mut saw_blocked) {
+            (id, pos, None)
+        } else if fast_only && !allow_fast_steal_bulk {
+            if saw_blocked {
+                self.starved = true;
             }
+            return None;
         } else {
+            from_fast_steal = fast_only;
             let clock = self.clock;
             let staged = self.staged;
             let oldest = self.oldest;
@@ -5214,7 +5280,11 @@ impl Lanes {
                 .lanes
                 .get(&id)
                 .and_then(|l| l.reads.get(pos))
-                .is_some_and(|(_, req, _, _)| is_large_solo_zlib(req))
+                .is_some_and(|(_, req, _, _)| {
+                    is_large_solo_zlib(req)
+                        || ((req.options & (ZLIB | BCPACK) == ZLIB)
+                            && (req.destination_size as usize) >= LARGE_ZLIB_DST_BYTES)
+                })
         {
             SOLO_PRECHECK_SPLITS.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -5241,6 +5311,9 @@ impl Lanes {
         } else {
             lane.reads.remove(pos)?
         };
+        if from_fast_steal {
+            FAST_BULK_STEALS.fetch_add(1, Ordering::Relaxed);
+        }
         if pos == 0 && self.blocked.is_some_and(|b| b.seq == seq) {
             self.blocked = None;
         }
@@ -5273,12 +5346,25 @@ impl Lanes {
         self.start_batch_with_limits(fast_only, max_batch, par_large_enabled(), false, out);
     }
 
+    #[cfg(test)]
     fn start_batch_with_limits(
         &mut self,
         fast_only: bool,
         max_batch: usize,
         par_large: bool,
         unified_installed: bool,
+        out: &mut Vec<Job>,
+    ) {
+        self.start_batch_with_policy(fast_only, max_batch, par_large, unified_installed, false, out);
+    }
+
+    fn start_batch_with_policy(
+        &mut self,
+        fast_only: bool,
+        max_batch: usize,
+        par_large: bool,
+        unified_installed: bool,
+        allow_fast_steal_bulk: bool,
         out: &mut Vec<Job>,
     ) {
         let (max_src, max_bcpack_dst, max_zlib_dst) = start_batch_limits(par_large, unified_installed);
@@ -5292,7 +5378,9 @@ impl Lanes {
             // split BEFORE popping a large solo ZLIB job when `out` already holds a
             // heavy job (large ZLIB, >= 4 MiB ZLIB dst, or any BCPack job).
             let stop_before_large_zlib = par_large && has_heavy_job;
-            let Some(job) = self.start_inner(fast_only, stop_before_large_zlib) else {
+            let Some(job) =
+                self.start_inner(fast_only, stop_before_large_zlib, allow_fast_steal_bulk)
+            else {
                 break;
             };
             let solo_zlib = par_large && is_large_solo_zlib(&job.request);
@@ -9154,6 +9242,117 @@ mod queue_tests {
         assert!(burst_boost_enabled_for(1, false, 500, Some(Duration::from_secs(2)), 8));
         // Settled gameplay (`>= 5 s`): drops back to BELOW_NORMAL even with queued reads.
         assert!(!burst_boost_enabled_for(1, false, 500, Some(WORLD_LOAD_SETTLE), 32));
+    }
+
+    #[test]
+    fn preworld_bulk_priority_and_fast_steal_and_win32_par_large_eligibility() {
+        use std::time::Duration;
+        // Pre-world load (`world_drawn == None`) stays NORMAL even when `pending == 0..3`
+        // (fixes the stale `pending >= BURST_BOOST_PENDING` drop during 29 s WorldLoad).
+        for pending in [0, 1, 3, 4, 16] {
+            assert!(!bulk_want_below_normal(1, false, 500, None, pending));
+        }
+        // Explicit `LARP_DSTORAGE_BOOST=0` override still drops to BELOW_NORMAL when !holding_input.
+        assert!(bulk_want_below_normal(0, false, 500, None, 16));
+        assert!(!bulk_want_below_normal(0, true, 500, None, 0));
+        // Mode 2 forces NORMAL even in settled gameplay.
+        assert!(!bulk_want_below_normal(2, false, 500, Some(Duration::from_secs(60)), 0));
+        // Early world settle (< 5 s): NORMAL only when pending >= 8.
+        assert!(bulk_want_below_normal(1, false, 500, Some(Duration::from_secs(2)), 7));
+        assert!(!bulk_want_below_normal(1, false, 500, Some(Duration::from_secs(2)), 8));
+        // Settled gameplay (>= 5 s): drops cleanly to BELOW_NORMAL so 1% lows never regress.
+        assert!(bulk_want_below_normal(1, false, 500, Some(WORLD_LOAD_SETTLE), 64));
+
+        // Fast-lane workers may steal bulk work ONLY during pre-world load (`world_drawn == None`).
+        assert!(fast_worker_can_steal_bulk(true, None));
+        assert!(!fast_worker_can_steal_bulk(true, Some(Duration::from_secs(1))));
+        assert!(!fast_worker_can_steal_bulk(false, None));
+
+        // `par_large_direct_eligible` works independently of `use_ioring` (Win10 ReadFile path).
+        assert!(par_large_direct_eligible(true, 1, ZLIB, 1 << 20, 4 << 20, true));
+        assert!(par_large_direct_eligible(true, 1, ZLIB, 6 << 20, 18 << 20, true));
+        assert!(!par_large_direct_eligible(false, 1, ZLIB, 6 << 20, 18 << 20, true));
+        assert!(!par_large_direct_eligible(true, 2, ZLIB, 6 << 20, 18 << 20, true));
+        assert!(!par_large_direct_eligible(true, 1, ZLIB | BCPACK, 6 << 20, 18 << 20, true));
+        assert!(!par_large_direct_eligible(true, 1, ZLIB | MEMORY_SOURCE, 6 << 20, 18 << 20, true));
+        assert!(!par_large_direct_eligible(true, 1, ZLIB | PAGE_DESTINATION, 6 << 20, 18 << 20, true));
+        assert!(!par_large_direct_eligible(true, 1, ZLIB, (1 << 20) - 1, 18 << 20, true));
+        assert!(!par_large_direct_eligible(true, 1, ZLIB, 6 << 20, (4 << 20) - 1, true));
+        assert!(!par_large_direct_eligible(true, 1, ZLIB, 6 << 20, 18 << 20, false));
+
+        // Scheduler: fast_only worker steals bulk ONLY when allow_fast_steal=true and no fast/express
+        // read is ready; Express/non-bulk always wins over stolen bulk; increments FAST_BULK_STEALS.
+        let mut lanes = test_lanes(128 << 20);
+        let lane = lanes.lanes.get_mut(&0).unwrap();
+        let bulk_a = mem_req(0x100_0000, 18 << 20, 0x8000_0000, 6 << 20, MEMORY_SOURCE | ZLIB, 1);
+        let bulk_b = mem_req(0x300_0000, 18 << 20, 0x8100_0000, 6 << 20, MEMORY_SOURCE | ZLIB, 2);
+        let express = mem_req(0x500_0000, 32 << 10, 0x8200_0000, 16 << 10, MEMORY_SOURCE | ZLIB, 3);
+        for r in [bulk_a, bulk_b, express] {
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
+        }
+        lanes.submit(0);
+
+        // Gameplay mode (`allow_fast_steal = false`): picks express, then refuses both bulk chunks.
+        let mut out = Vec::new();
+        lanes.start_batch_with_policy(true, 1, true, false, false, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].request.tag, 3, "express read must run first on fast lane");
+        lanes.finish(&out.pop().unwrap(), Ok(()));
+
+        lanes.start_batch_with_policy(true, 1, true, false, false, &mut out);
+        assert!(out.is_empty(), "fast lane must stay isolated from bulk once in gameplay");
+
+        // Pre-world load (`allow_fast_steal = true`): steals bulk chunks one per batch.
+        let steals_before = FAST_BULK_STEALS.load(Ordering::Relaxed);
+        lanes.start_batch_with_policy(true, WORK_BATCH_FAST, true, false, true, &mut out);
+        assert_eq!(out.len(), 1, "stolen 18 MiB zlib chunk must still split 1 per batch");
+        assert_eq!(out[0].request.tag, 1);
+        assert!(FAST_BULK_STEALS.load(Ordering::Relaxed) >= steals_before + 1);
+        let job1 = out.pop().unwrap();
+
+        // While bulk_a runs, a second worker steals bulk_b concurrently.
+        lanes.start_batch_with_policy(true, WORK_BATCH_FAST, true, false, true, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].request.tag, 2);
+        lanes.finish(&out.pop().unwrap(), Ok(()));
+        lanes.finish(&job1, Ok(()));
+
+        // Express still preempts stolen bulk when both are queued with allow_fast_steal=true.
+        let lane = lanes.lanes.get_mut(&0).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(bulk_a), None));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(express), None));
+        lanes.submit(0);
+        lanes.start_batch_with_policy(true, 1, true, false, true, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].request.tag, 3, "express must beat bulk even when stealing enabled");
+        lanes.finish(&out.pop().unwrap(), Ok(()));
+        lanes.start_batch_with_policy(true, 1, true, false, true, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].request.tag, 1);
+        lanes.finish(&out.pop().unwrap(), Ok(()));
+
+        // Heavy collision split also catches `< 1 MiB src` huge-dst (`>= 4 MiB`) ZLIB chunks.
+        let mut heavy = test_lanes(128 << 20);
+        let lane = heavy.lanes.get_mut(&0).unwrap();
+        let bcp = mem_req(0x100_0000, 512 << 10, 0x8000_0000, 256 << 10, MEMORY_SOURCE | (7 << 1), 41);
+        let big_dst_zlib = mem_req(0x200_0000, 18 << 20, 0x8100_0000, 600 << 10, MEMORY_SOURCE | ZLIB, 51);
+        for r in [bcp, big_dst_zlib] {
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
+        }
+        heavy.submit(0);
+        let before_splits = SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed);
+        let mut h1 = Vec::new();
+        heavy.start_batch_with_policy(false, WORK_BATCH_BULK, true, false, false, &mut h1);
+        assert_eq!(h1.len(), 1);
+        assert_eq!(h1[0].request.tag, 41);
+        assert!(SOLO_PRECHECK_SPLITS.load(Ordering::Relaxed) >= before_splits + 1);
+        let mut h2 = Vec::new();
+        heavy.start_batch_with_policy(false, WORK_BATCH_BULK, true, false, false, &mut h2);
+        assert_eq!(h2.len(), 1);
+        assert_eq!(h2[0].request.tag, 51);
+        for job in h1.into_iter().chain(h2) {
+            heavy.finish(&job, Ok(()));
+        }
     }
 
     #[test]
