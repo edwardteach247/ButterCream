@@ -22,7 +22,11 @@ const IDENTITY_FILE_SUFFIX: &str = ".bin";
 const IDENTITY_FILE_HEX_BYTES: usize = 8;
 /// Maximum number of per-identity warm manifests retained on disk
 /// (including the active run's manifest; `02-larpcity a54a203a3`, `#257`).
-const MAX_MANIFESTS: usize = 16;
+/// Raised 16 -> 64 so bisect/flag sweeps never evict the clean baseline or full catalog.
+const MAX_MANIFESTS: usize = 64;
+/// Byte threshold identifying a full-catalog manifest (`> 20,000` entries),
+/// protected from eviction when pruning smaller `used_only`/bisect manifests.
+const FULL_MANIFEST_MIN_BYTES: u64 = (HEADER + 20_000 * RECORD) as u64;
 const MAGIC: &[u8; 8] = b"BCMAN002";
 const SHARD_MAGIC: &[u8; 8] = b"BCMSH001";
 const SHARD_PREFIX: &str = "warm-manifest.shard-";
@@ -165,26 +169,29 @@ fn load_from_dir(dir: &Path, identity: &[u8; IDENTITY]) -> DiskManifest {
     }
 }
 
-/// Removes the oldest per-identity manifests past `max_kept` (including `own`).
+/// Removes the oldest per-identity manifests past `max_kept` (including `own`),
+/// evicting small (`used_only`/bisect) manifests before full-catalog manifests.
 fn prune_manifests(dir: &Path, own: &Path, max_kept: usize) {
     let keep_others = max_kept.saturating_sub(1);
     let own_name = own.file_name();
     let Ok(read) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut others: Vec<(std::time::SystemTime, OsString, PathBuf)> = read
+    let mut others: Vec<(bool, std::time::SystemTime, OsString, PathBuf)> = read
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let meta = other_identity_manifest_meta(&entry, own_name)?;
+            let is_full = meta.len() >= FULL_MANIFEST_MIN_BYTES;
             let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            Some((modified, entry.file_name(), entry.path()))
+            Some((is_full, modified, entry.file_name(), entry.path()))
         })
         .collect();
     if others.len() <= keep_others {
         return;
     }
-    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    for (_, _, path) in others.into_iter().skip(keep_others) {
+    // Keep full-catalog manifests ahead of smaller manifests; newest first within each tier.
+    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)));
+    for (_, _, _, path) in others.into_iter().skip(keep_others) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -1207,6 +1214,20 @@ pub(super) fn blob_keys_for(pipeline_keys: &std::collections::HashSet<String>) -
             out.push(blob_name);
         }
     }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Returns sorted, deduplicated 16-byte on-disk blob keys recorded anywhere in
+/// the loaded active build's warm manifest so `LibShardVault` GC never deletes
+/// full-catalog shards belonging to the current build.
+pub(super) fn all_blob_keys() -> Vec<[u8; 16]> {
+    let Some(loaded) = MANIFEST.get() else {
+        return Vec::new();
+    };
+    let state = state_read(loaded);
+    let mut out: Vec<[u8; 16]> = state.entries.values().map(|&(_, blob_name)| blob_name).collect();
     out.sort_unstable();
     out.dedup();
     out
@@ -2250,6 +2271,46 @@ mod tests {
         assert_eq!(decode_shard(&raw, &id), Some(recs));
         assert_eq!(decode_shard(&raw, &[0x99u8; IDENTITY]), None);
         assert_eq!(decode_shard(&raw[..raw.len() - 1], &id), None);
+    }
+
+    #[test]
+    fn prune_manifests_keeps_full_catalog_ahead_of_small_manifests() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-manifest-prune-full-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let full_id = [0x11u8; IDENTITY];
+        let full_entries: Vec<_> = (0..20_001u32)
+            .map(|i| {
+                let mut k = [0u8; 16];
+                k[..4].copy_from_slice(&i.to_le_bytes());
+                (k, [0x22; 16], [0x33; 16])
+            })
+            .collect();
+        let full_path = identity_path(&dir, &full_id);
+        save_to_path(&full_path, &full_id, full_entries, MAX_MANIFESTS).unwrap();
+
+        // Write 3 newer small manifests and prune down to max_kept = 3 (own + 2 others).
+        // The older full-catalog manifest must survive ahead of the older small manifest.
+        let small1 = identity_path(&dir, &[0x21; IDENTITY]);
+        let small2 = identity_path(&dir, &[0x22; IDENTITY]);
+        let own = identity_path(&dir, &[0x23; IDENTITY]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        save_to_path(&small1, &[0x21; IDENTITY], vec![([1; 16], [2; 16], [3; 16])], 64).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        save_to_path(&small2, &[0x22; IDENTITY], vec![([1; 16], [2; 16], [3; 16])], 64).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        save_to_path(&own, &[0x23; IDENTITY], vec![([1; 16], [2; 16], [3; 16])], 3).unwrap();
+
+        assert!(full_path.exists(), "full-catalog manifest must survive small-manifest churn");
+        assert!(small2.exists(), "newest small manifest kept");
+        assert!(own.exists(), "own manifest kept");
+        assert!(!small1.exists(), "oldest small manifest pruned first");
+        assert_eq!(MAX_MANIFESTS, 64);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

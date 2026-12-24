@@ -1428,6 +1428,50 @@ fn resolve_shader_idx_parallel_with_rules(
     ResolvedShaders { map: resolved, rules_hits, rules_misses }
 }
 
+/// Built-in pure-hash pipeline seeds (`116-ryuki 57ab857`, zero game assets):
+/// materialized on brand-new installs where `used-pipelines.txt`,
+/// `quad-pipelines.txt`, or `dispatched-pipelines.txt` do not yet exist.
+const SEED_USED: &str = include_str!("../../seed/used-pipelines.txt");
+const SEED_QUADS: &str = include_str!("../../seed/quad-pipelines.txt");
+const SEED_DISPATCHED: &str = include_str!("../../seed/dispatched-pipelines.txt");
+
+/// Populates any missing `used-pipelines.txt`, `quad-pipelines.txt`, or
+/// `dispatched-pipelines.txt` in `dir` from the embedded pure-hash seed lists.
+/// Existing files (even empty or user-curated) are never overwritten.
+pub(crate) fn seed_missing_lists(dir: &Path) -> usize {
+    let mut seeded = 0usize;
+    for (name, body) in [
+        (USED_FILE, SEED_USED),
+        (QUADS_FILE, SEED_QUADS),
+        (DISPATCHED_FILE, SEED_DISPATCHED),
+    ] {
+        let path = dir.join(name);
+        if path.exists() {
+            continue;
+        }
+        let _ = std::fs::create_dir_all(dir);
+        let tmp = path.with_file_name(format!("{name}.{}.seed.tmp", std::process::id()));
+        if std::fs::write(&tmp, body.as_bytes())
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .is_ok()
+        {
+            seeded += 1;
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    if seeded > 0 {
+        tracing::info!(
+            seeded,
+            used = SEED_USED.lines().count(),
+            quad = SEED_QUADS.lines().count(),
+            dispatched = SEED_DISPATCHED.lines().count(),
+            "pipelines: seeded missing warm lists from built-in pure-hash seeds"
+        );
+    }
+    seeded
+}
+
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
@@ -2206,5 +2250,28 @@ mod tests {
         assert_eq!(dispatched_index(bom_start.as_bytes()).len(), 2);
         let bom_mid = format!("{a}\n\u{feff}{b}\n");
         assert_eq!(dispatched_index(bom_mid.as_bytes()).len(), 1);
+    }
+
+    #[test]
+    fn seed_missing_lists_writes_pure_hex_without_overwriting_existing() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-created-seed-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = "0123456789abcdef0123456789abcdef\n";
+        std::fs::write(dir.join(USED_FILE), existing).unwrap();
+
+        assert_eq!(seed_missing_lists(&dir), 2);
+        assert_eq!(std::fs::read_to_string(dir.join(USED_FILE)).unwrap(), existing);
+        let quads = read_lines(&dir, QUADS_FILE);
+        let dispatched = dispatched_in(&dir);
+        assert!(!quads.is_empty() && quads.iter().all(|k| is_valid_dispatched_key(k)));
+        assert!(!dispatched.is_empty() && dispatched.iter().all(|k| is_valid_dispatched_key(k)));
+        assert_eq!(seed_missing_lists(&dir), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

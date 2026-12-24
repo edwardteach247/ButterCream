@@ -132,6 +132,9 @@ pub struct Plan {
 /// re-hashing.
 pub fn plan(essential: bool, limit: Option<usize>) -> Result<Plan, String> {
     crate::host::host().ok_or("no D3D12 host device")?;
+    if essential && let Some(dir) = super::blobs::dir() {
+        created::seed_missing_lists(dir);
+    }
     let catalog = created::container_catalog();
     let shd_idx = created::open_shader_index(&catalog);
     let mut stored = ListedShaders::indexed(catalog.bytes(), &shd_idx);
@@ -657,6 +660,122 @@ fn merge_marker_shards(scope: &Path) -> Result<(MarkerStore, Merged), String> {
     merged.entries = store.entries.len();
     merged.data_bytes = store.data_bytes;
     Ok((store, merged))
+}
+
+/// Extracts all 16-byte on-disk blob keys recorded as `Marker::Made(names)` in
+/// `scope/precompile-markers.bin` so `LibShardVault` GC pins full offline precompiles
+/// even when the active `warm-manifest-v2-<id>.bin` only holds drawn pipelines.
+pub(super) fn made_blob_keys(scope: &Path) -> Vec<[u8; 16]> {
+    let Ok(store) = MarkerStore::load_file(&scope.join(MARKER_FILE)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for marker in store.entries.values() {
+        if let Marker::Made(names) = marker {
+            for name in names {
+                if let Some(key) = super::manifest::parse_key16(name) {
+                    out.push(key);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Outcome of the post-full-precompile `used`/`dispatched`/`quad` tail re-warm
+/// (`ReVIctory ca7681d` / PR `#250`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RewarmSummary {
+    pub selected: usize,
+    pub loaded: usize,
+    pub compiled: usize,
+    pub missing: usize,
+    pub elapsed_ms: u64,
+    pub skipped_non_nvidia: bool,
+}
+
+const REWARM_TAIL_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Re-opens `used` / `dispatched` / `quad` PSOs last after a full offline catalog
+/// precompile so NVIDIA's LRU driver cache (`D3DSCache`) holds the active playing
+/// set rather than the ~86k trailing unused permutations (`ReVIctory ca7681d`).
+pub fn rewarm_used(threads: usize) -> Result<RewarmSummary, String> {
+    let host = crate::host::host().ok_or("no D3D12 host device")?;
+    if host.adapter_vendor() != Some(0x10DE) {
+        return Ok(RewarmSummary { skipped_non_nvidia: true, ..Default::default() });
+    }
+    let started = std::time::Instant::now();
+    let plan = plan(true, None)?;
+    if plan.records.is_empty() {
+        return Ok(RewarmSummary::default());
+    }
+    let quads = created::quads();
+    let pipe_cat = created::pipeline_catalog();
+    let pipe_idx = created::open_pipeline_index(&pipe_cat);
+    let graphics_list: Vec<Option<Arc<GraphicsState>>> = plan
+        .records
+        .iter()
+        .map(|rec| {
+            pipe_idx
+                .entries
+                .get(rec.ordinal as usize)
+                .and_then(|e| created::prepare_at(pipe_cat.bytes(), e))
+                .and_then(|p| p.graphics())
+        })
+        .collect();
+    drop(pipe_idx);
+    drop(pipe_cat);
+    let next = AtomicUsize::new(0);
+    let loaded = AtomicUsize::new(0);
+    let compiled = AtomicUsize::new(0);
+    let missing = AtomicUsize::new(0);
+    let deadline = started + REWARM_TAIL_BUDGET;
+    let total = plan.records.len();
+    std::thread::scope(|s| {
+        for _ in 0..threads.clamp(1, total.max(1)) {
+            s.spawn(|| {
+                loop {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let (Some(rec), Some(shaders), Some(gfx)) = (
+                        plan.records.get(idx),
+                        plan.resolved.get(idx),
+                        graphics_list.get(idx),
+                    ) else {
+                        break;
+                    };
+                    let mut ok = false;
+                    let mut from_cache = false;
+                    if HostPipeline::new(shaders, gfx.as_deref(), false).is_some() {
+                        ok = true;
+                        from_cache = super::blobs::last_loaded();
+                    }
+                    if ok && quads.contains(&rec.key) && gfx.is_some() {
+                        let _ = HostPipeline::new(shaders, gfx.as_deref(), true);
+                    }
+                    if !ok {
+                        missing.fetch_add(1, Ordering::Relaxed);
+                    } else if from_cache {
+                        loaded.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        compiled.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    Ok(RewarmSummary {
+        selected: total,
+        loaded: loaded.into_inner(),
+        compiled: compiled.into_inner(),
+        missing: missing.into_inner(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        skipped_non_nvidia: false,
+    })
 }
 
 /// Exclusive ownership of a blob scope for offline precompile coordination.
@@ -1333,5 +1452,21 @@ mod tests {
         assert!(!should_exit_on_device_removed(false, false));
         assert!(!should_exit_on_device_removed(true, true));
         assert!(!should_exit_on_device_removed(true, false));
+    }
+
+    #[test]
+    fn made_blob_keys_extracts_sorted_unique_valid_keys() {
+        let scope = base("made-blob-keys");
+        std::fs::create_dir_all(&scope).unwrap();
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut bytes = MARKER_MAGIC.to_vec();
+        append_marker_record(&mut bytes, &[1; 32], &Marker::Made(vec![b.to_owned(), a.to_owned(), "bad".to_owned()]));
+        append_marker_record(&mut bytes, &[2; 32], &Marker::Made(vec![a.to_owned()]));
+        append_marker_record(&mut bytes, &[3; 32], &Marker::None);
+        std::fs::write(scope.join(MARKER_FILE), &bytes).unwrap();
+        let keys = made_blob_keys(&scope);
+        assert_eq!(keys, vec![[0xAA; 16], [0xBB; 16]]);
+        let _ = std::fs::remove_dir_all(&scope);
     }
 }
