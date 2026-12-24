@@ -5484,7 +5484,6 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        crate::safecopy::prefetch_read_nta(from as *const u8, to - from);
         // One read of the region map both decides and drives the copy: a
         // buffer taken or let go after it is seen at the next copy, never
         // half in this one (`taken_in` is empty, without allocating, when
@@ -5503,10 +5502,12 @@ impl Shadow {
             let spans = outside(from, to, taken);
             for (i, &(lo, hi)) in spans.iter().enumerate() {
                 if let Some(&(nlo, nhi)) = spans.get(i + 1) {
-                    crate::safecopy::prefetch_read_nta(nlo as *const u8, nhi.saturating_sub(nlo));
-                }
-                if let Some(&(nlo, nhi)) = spans.get(i + 2) {
-                    crate::safecopy::prefetch_read_nta(nlo as *const u8, nhi.saturating_sub(nlo));
+                    let nlen = nhi.saturating_sub(nlo);
+                    if nlen >= 16384 {
+                        crate::safecopy::prefetch_read_nta(nlo as *const u8, nlen);
+                    } else {
+                        crate::safecopy::prefetch_read_t0(nlo as *const u8, nlen);
+                    }
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::regions::read(lo, hi);
@@ -9806,14 +9807,6 @@ unsafe fn copy_to_wc(src: *const u8, dst: *mut u8, len: usize) {
 }
 
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
-    let may_watch_skip = shadow.has_direct()
-        && matches!(why, Upload::Written)
-        && (shadow.len as usize) >= DIRECT_WATCH_MIN_LEN
-        && shadow.readback.is_none()
-        && unpack_watch_since(shadow.watch_since.load(Ordering::Relaxed)).is_some_and(|(s, _)| s != 0);
-    if shadow.len > 0 && shadow.readback.is_none() && !may_watch_skip {
-        crate::safecopy::prefetch_read_nta(shadow.start as *const u8, shadow.len as usize);
-    }
     let by_pages = matches!(why, Upload::Written)
         && shadow.uploaded.is_some()
         && !shadow.has_direct()

@@ -4363,6 +4363,30 @@ pub(crate) fn finish_take_ctx_ref_defer(
     ctx: &StageLookupCtx,
     hint: &QuickHint,
 ) -> (Got, Option<DeferredTlsPut>) {
+    let mut cold = std::mem::MaybeUninit::<Got>::uninit();
+    let (staged, deferred) = finish_take_staged_or_cold(r, live, ctx, hint, &mut cold);
+    match staged {
+        Some(taken) => (Got::Staged(taken), deferred),
+        // SAFETY: `finish_take_staged_or_cold` initializes `cold` whenever it returns `None`.
+        None => (unsafe { cold.assume_init() }, None),
+    }
+}
+
+/// Hot-split variant of [`finish_take_ctx_ref_defer`] that avoids constructing
+/// or copying the 160 B / align-32 [`Got`] enum on the dominant `Staged` path
+/// (and avoids returning a 160 B `sret` across [`finish_take_ctx_slow`]).
+///
+/// Returns `(Some(taken), deferred)` without writing `cold_out` when staged;
+/// returns `(None, None)` only after initializing `cold_out` with a non-`Staged`
+/// [`Got`] variant.
+#[inline(always)]
+pub(crate) fn finish_take_staged_or_cold(
+    r: &Record,
+    live: &Live,
+    ctx: &StageLookupCtx,
+    hint: &QuickHint,
+    cold_out: &mut std::mem::MaybeUninit<Got>,
+) -> (Option<Taken>, Option<DeferredTlsPut>) {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     if let QuickHint::Kept(kept) = *hint {
         // Hoist `Shadow` / `HostTexture` / `Kept::texture` prefetch ahead of
@@ -4378,7 +4402,7 @@ pub(crate) fn finish_take_ctx_ref_defer(
         }
         let domain = if r.generation >> KIND_SHIFT == 0 { DOMAIN_TABLE } else { DOMAIN_PLACED };
         return (
-            Got::Staged(Taken {
+            Some(Taken {
                 shows: Shows::Kept(kept),
                 found: Found::Table,
                 made: false,
@@ -4424,7 +4448,7 @@ pub(crate) fn finish_take_ctx_ref_defer(
                     None
                 };
                 return (
-                    Got::Staged(Taken {
+                    Some(Taken {
                         shows: Shows::Kept(kept),
                         found: Found::Table,
                         made: false,
@@ -4435,12 +4459,43 @@ pub(crate) fn finish_take_ctx_ref_defer(
             }
         }
     }
-    (finish_take_ctx_slow(r, live, ctx), None)
+    let mut taken_out = std::mem::MaybeUninit::<Taken>::uninit();
+    if finish_take_ctx_slow(r, live, ctx, &mut taken_out, cold_out) {
+        // SAFETY: `finish_take_ctx_slow` initializes `taken_out` whenever it returns `true`.
+        (Some(unsafe { taken_out.assume_init() }), None)
+    } else {
+        (None, None)
+    }
+}
+
+/// Slow path for [`finish_take_staged_or_cold`]: returns `true` after writing
+/// `taken_out` for `Got::Staged`, or `false` after writing `cold_out` for any
+/// non-`Staged` [`Got`] variant (avoiding a 160 B `sret` return buffer).
+#[cold]
+#[inline(never)]
+fn finish_take_ctx_slow(
+    r: &Record,
+    live: &Live,
+    ctx: &StageLookupCtx,
+    taken_out: &mut std::mem::MaybeUninit<Taken>,
+    cold_out: &mut std::mem::MaybeUninit<Got>,
+) -> bool {
+    let got = finish_take_ctx_slow_inner(r, live, ctx);
+    match got {
+        Got::Staged(taken) => {
+            taken_out.write(taken);
+            true
+        }
+        other => {
+            cold_out.write(other);
+            false
+        }
+    }
 }
 
 #[cold]
 #[inline(never)]
-fn finish_take_ctx_slow(r: &Record, live: &Live, ctx: &StageLookupCtx) -> Got {
+fn finish_take_ctx_slow_inner(r: &Record, live: &Live, ctx: &StageLookupCtx) -> Got {
     match r.generation >> KIND_SHIFT {
         0 => {
             if ctx.placed_active {
@@ -7193,5 +7248,143 @@ mod ranged_tests {
             flags: 0,
         });
         assert!(cache.get(moved, 0, w_placed).is_none(), "stale MOVED_PLACED must block TLS write");
+    }
+
+    #[test]
+    fn finish_take_staged_or_cold_splits_hot_and_cold_paths() {
+        use super::{
+            DOMAIN_PLACED, DOMAIN_TABLE, Entry, Got, KIND_SHIFT, Kept, KeptFast, Live,
+            MOVED_PLACED, MOVED_TABLE, PLACED, QuickHint, Record, Staged, StageLookupCtx,
+            StageTlsCache, TEXTURE, View, finish_take_ctx_ref_defer, finish_take_staged_or_cold,
+        };
+        use crate::descriptor::host::NullShape;
+        use std::mem::{ManuallyDrop, MaybeUninit};
+        use std::num::NonZeroU64;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire};
+
+        let make_kept = |key: u64, index: u32| {
+            ManuallyDrop::new(Kept {
+                key,
+                index,
+                flags: 0,
+                fast: KeptFast::None,
+                stamp: 0,
+                is_texture: false,
+                has_texture: false,
+                _pad0: [0; 6],
+                texture: None,
+                view: View::Constant(0x2000, 32),
+                staged: Staged {
+                    slot: 2,
+                    index,
+                    null_shape: NullShape::Cbv,
+                    resource: None,
+                    #[cfg(feature = "diagnostics")]
+                    why: 0,
+                },
+                range: None,
+                used: AtomicU64::new(0),
+                met: AtomicBool::new(false),
+            })
+        };
+
+        let mut cache = StageTlsCache::new_boxed();
+        let moved = [MOVED_TABLE.load(Acquire), MOVED_PLACED.load(Acquire), super::MOVED_SHARED.load(Acquire)];
+        cache.sync_epoch(moved, 0);
+        let ctx = StageLookupCtx {
+            moved,
+            frame_now: NonZeroU64::new(7).unwrap(),
+            tls: std::ptr::from_mut(&mut *cache),
+            heap_base: 0,
+            heap_slots: 0,
+            placed_active: false,
+        };
+        let live = Live(1);
+
+        // Hot `TableEntry` arm writes zero bytes into `cold_out` and returns `(Some(taken), Some(deferred))`.
+        let w_table = (4u64 << 32) | 17;
+        let k_table = make_kept(w_table, 333);
+        let e_key_t = (u64::from(4u32 | TEXTURE) << 32) | 333;
+        let entry_t: &'static Entry = Box::leak(Box::new(Entry {
+            key: AtomicU64::new(e_key_t),
+            view: std::sync::atomic::AtomicPtr::new(std::ptr::from_ref(&*k_table).cast_mut()),
+            used: AtomicU64::new(0),
+            _pad: 0,
+        }));
+        let r_table = Record { i: 17, generation: 4, carried: [0; 5] };
+        let mut cold_t = MaybeUninit::<Got>::new(Got::Other(View::Constant(0xDEAD, 0xBEEF)));
+        let (staged_t, def_t) = finish_take_staged_or_cold(
+            &r_table,
+            &live,
+            &ctx,
+            &QuickHint::TableEntry {
+                entry: entry_t,
+                kept: std::ptr::from_ref(&*k_table),
+                key: e_key_t,
+                words: w_table,
+            },
+            &mut cold_t,
+        );
+        let taken_t = staged_t.expect("expected Staged hit for TableEntry");
+        assert_eq!(taken_t.domain, DOMAIN_TABLE);
+        assert_eq!(taken_t.index(), 333);
+        assert_eq!(entry_t.used.load(Acquire), 7);
+        // `cold_out` must remain completely untouched on the hot Staged path.
+        assert!(matches!(unsafe { cold_t.assume_init() }, Got::Other(View::Constant(0xDEAD, 0xBEEF))));
+        let d_t = def_t.expect("expected DeferredTlsPut for TableEntry");
+        ctx.commit_deferred_tls(d_t);
+        assert_eq!(cache.get(moved, 0, w_table), Some((333, TEXTURE, std::ptr::from_ref(&*k_table))));
+
+        // Hot `PlacedEntry` arm also skips `cold_out` and populates TLS on deferred commit.
+        // Note: `PLACED_TABLE` entry generation (`9`) omits the `KIND_SHIFT` (`PLACED=2`) tag
+        // carried in `Record::generation` / `Kept::key`.
+        let placed_entry_gen = 9u32;
+        let placed_gen = (PLACED << KIND_SHIFT) | placed_entry_gen;
+        let w_placed = (u64::from(placed_gen) << 32) | 29;
+        let k_placed = make_kept(w_placed, 444);
+        let e_key_p = (u64::from(placed_entry_gen) << 32) | 444;
+        let entry_p: &'static Entry = Box::leak(Box::new(Entry {
+            key: AtomicU64::new(e_key_p),
+            view: std::sync::atomic::AtomicPtr::new(std::ptr::from_ref(&*k_placed).cast_mut()),
+            used: AtomicU64::new(0),
+            _pad: 0,
+        }));
+        let r_placed = Record { i: 29, generation: placed_gen, carried: [0; 5] };
+        let mut cold_p = MaybeUninit::<Got>::new(Got::Other(View::Constant(0xCAFE, 0xBABE)));
+        let (staged_p, def_p) = finish_take_staged_or_cold(
+            &r_placed,
+            &live,
+            &ctx,
+            &QuickHint::PlacedEntry {
+                entry: entry_p,
+                kept: std::ptr::from_ref(&*k_placed),
+                key: e_key_p,
+                generation: placed_entry_gen,
+                words: w_placed,
+            },
+            &mut cold_p,
+        );
+        let taken_p = staged_p.expect("expected Staged hit for PlacedEntry");
+        assert_eq!(taken_p.domain, DOMAIN_PLACED);
+        assert_eq!(taken_p.index(), 444);
+        assert_eq!(entry_p.used.load(Acquire), 7);
+        assert!(matches!(unsafe { cold_p.assume_init() }, Got::Other(View::Constant(0xCAFE, 0xBABE))));
+        let d_p = def_p.expect("expected DeferredTlsPut for PlacedEntry");
+        ctx.commit_deferred_tls(d_p);
+        assert_eq!(cache.get(moved, 0, w_placed), Some((444, 0, std::ptr::from_ref(&*k_placed))));
+
+        // Cold non-`Staged` arm (kind `1` is neither `0`, `PLACED=2`, nor `MIP=3`) initializes
+        // `cold_out` to `Got::Gone`, matching `finish_take_ctx_ref_defer`.
+        let r_gone = Record { i: 99, generation: 1 << KIND_SHIFT, carried: [0; 5] };
+        let mut cold_g = MaybeUninit::<Got>::uninit();
+        let (staged_g, def_g) =
+            finish_take_staged_or_cold(&r_gone, &live, &ctx, &QuickHint::None, &mut cold_g);
+        assert!(staged_g.is_none());
+        assert!(def_g.is_none());
+        assert!(matches!(unsafe { cold_g.assume_init() }, Got::Gone));
+
+        let (ref_got, ref_def) = finish_take_ctx_ref_defer(&r_gone, &live, &ctx, &QuickHint::None);
+        assert!(ref_def.is_none());
+        assert!(matches!(ref_got, Got::Gone));
     }
 }
