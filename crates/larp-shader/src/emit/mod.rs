@@ -145,6 +145,7 @@ mod sampler;
 mod shader;
 mod store_provenance;
 pub use store_provenance::{StoreKind, StoreProvenance};
+pub(crate) mod target_ir;
 mod threading;
 pub(crate) mod tile_balance;
 mod unseen_old;
@@ -313,11 +314,33 @@ pub fn host_intel_windows() -> bool {
     host_vendor() == INTEL && !on_wine()
 }
 
-/// `LARP_SHADER_NONUNIFORM_HELPER` (`09-darner` `f5456b63`, `#1118`): whether a pixel
-/// program's heap handle whose descriptor address comes from a first-lane/lane read that
-/// helper lanes take their own value of (`lower::Lower::helper_reads_own`) is emitted with
-/// `NonUniformResourceIndex`. Defaults to ON on AMD GPUs (fixing RX 9070 XT `35dff737` TDR)
-/// and OFF on NVIDIA/Intel (0 NVIDIA DXIL change); `1`/`0` overrides explicitly.
+pub use lower::{
+    amd_nonuniform_vgpr_marked, sm66_direct_heap_ops, step_bias_applied, wave_scans_lowered,
+};
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_WAVE_SCANS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_DIRECT_SM66_BINDLESS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Parses an explicit boolean environment switch (`1`/`on`/`true`/`yes` or
+/// `0`/`off`/`false`/`no`), returning `None` when unset or unrecognized.
+pub(super) fn switch_word(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// `LARP_SHADER_NONUNIFORM_HELPER` (`09-darner` `f5456b63`, `#1118`, `WL2-D2`
+/// `113-build-z3r0 abd1fd2`/`6731d44`, GPL-3.0-or-later): whether a pixel program's
+/// heap handle whose descriptor address comes from a first-lane/lane read that helper
+/// lanes take their own value of (`lower::Lower::helper_reads_own`) is emitted with
+/// `NonUniformResourceIndex`. Extended VGPR/load/phi/`wavePrefixOp` provenance is
+/// strictly gated on `host_amd()` ([`nonuniform_helper_extended_on`], `0` NVIDIA DXIL
+/// digest change). Defaults to ON on AMD GPUs and OFF on NVIDIA/Intel; `1`/`0` overrides.
 pub fn nonuniform_helper_on() -> bool {
     #[cfg(test)]
     if let Some(on) = lower::TEST_NONUNIFORM_HELPER.get() {
@@ -332,6 +355,46 @@ pub fn nonuniform_helper_on() -> bool {
             .map(|v| v != "0")
     });
     explicit.unwrap_or_else(host_amd)
+}
+
+/// Strictly `host_amd()`-gated extended VGPR/load/phi/`wavePrefixOp` helper-lane
+/// provenance (`WL2-D2`, `113-build-z3r0 abd1fd2`/`6731d44`, GPL-3.0-or-later).
+/// Always `false` when `!host_amd()` so NVIDIA/Intel shader digests cannot change.
+pub(crate) fn nonuniform_helper_extended_on() -> bool {
+    host_amd() && nonuniform_helper_on()
+}
+
+/// `LARP_WAVE_SCANS` (`WL2-D3`, adapted from `103-pinacolada 22f8937` / `mandy d18ad6757`,
+/// GPL-3.0-or-later): replace post-divergent-loop LDS `scan_blocks` reductions/scans
+/// with `group_sync` + native Wave32 intrinsic prefix scans (`wavePrefixOp`/`waveActiveOp`)
+/// when `subgroup_size == 32`. Defaults to ON on NVIDIA Wave32 (`host_nvidia() && host_uses_wave32()`);
+/// `1`/`0` overrides explicitly for `shader_ab ~b` evaluation.
+pub fn wave_scans() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WAVE_SCANS.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *ASKED.get_or_init(|| {
+        switch_word(std::env::var("LARP_WAVE_SCANS").ok().as_deref())
+    });
+    explicit.unwrap_or_else(|| host_nvidia() && host_uses_wave32())
+}
+
+/// `LARP_DIRECT_SM66_BINDLESS` (`FN2-SHD.4`): emit direct SM 6.6
+/// `ResourceDescriptorHeap[idx]` / `SamplerDescriptorHeap[idx]` (`dx.op.createHandleFromHeap`)
+/// and cross-vendor promoted root CBVs through the pure [`target_ir::TargetEmitter`] seam,
+/// bypassing `SLOT_TABLES` (`t252`) and `IndirectionTable` indirection loads.
+/// Default OFF until paired with `FN2-GFX.3`'s live 1:1 root-signature flip.
+pub fn direct_sm66_bindless() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DIRECT_SM66_BINDLESS.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| switch_word(std::env::var("LARP_DIRECT_SM66_BINDLESS").ok().as_deref()))
+        .unwrap_or(false)
 }
 
 /// `LARP_EARLY_DEPTH_RECOVER` (`12-funk-larp 0ea0850e`, W9D-9): strict DXIL
