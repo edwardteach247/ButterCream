@@ -6562,9 +6562,15 @@ impl Queue {
         }
     }
 
-    fn done(&mut self, worker: usize) {
+    /// Releases `worker`'s `compiling` and `bg_workers` slots. Returns `true`
+    /// iff a background slot was freed while background work (`base`/`queued`/
+    /// `measured`) is still waiting, so callers wake `AVAILABLE` and never
+    /// strand sleeping in-play workers (`bg_workers=0, queued_len>0`).
+    fn done(&mut self, worker: usize) -> bool {
         self.compiling.retain(|&(w, _)| w != worker);
-        self.bg_workers.remove(&worker);
+        let freed_bg = self.bg_workers.remove(&worker);
+        freed_bg
+            && (!self.base.is_empty() || !self.queued.is_empty() || !self.measured.is_empty())
     }
 
     /// Queues a pipeline, or promotes a queued one to a higher priority lane.
@@ -7054,14 +7060,21 @@ enum NextLane {
 fn next_with_hydration(
     worker: usize,
     priority_only: bool,
+    park_non_burst: bool,
     mut hydration: Option<&mut hydrate::Pass>,
-) -> (Arc<Pending>, NextLane) {
+) -> Option<(Arc<Pending>, NextLane)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let burst = full_compile_burst();
+        if park_non_burst && !burst {
+            if queue.done(worker) {
+                AVAILABLE.notify_all();
+            }
+            return None;
+        }
         let allow_bg = !priority_only || burst;
         if let Some((p, requested)) = queue.pop(worker, allow_bg) {
-            return (p, if requested { NextLane::Requested } else { NextLane::Queued });
+            return Some((p, if requested { NextLane::Requested } else { NextLane::Queued }));
         }
         if !priority_only
             && let Some(pass) = hydration.as_deref_mut()
@@ -7079,7 +7092,7 @@ fn next_with_hydration(
                     && hydrate::idle()
                     && let Some(p) = pass.claim(&mut queue)
                 {
-                    return (p, NextLane::Hydrate);
+                    return Some((p, NextLane::Hydrate));
                 }
             } else if pass.delay().is_zero() {
                 pass.postpone();
@@ -7632,6 +7645,7 @@ fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_c
             use windows::Win32::System::Threading::*;
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         }
+        let park_non_burst = !fp.enabled && pool_idx >= in_play;
         let mut boot_prio = true;
         let mut parked = false;
         let mut offloaded = false;
@@ -7639,9 +7653,11 @@ fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_c
         let mut hydration: Option<Option<hydrate::Pass>> = None;
         loop {
             let burst = full_compile_burst();
-            if !fp.enabled && pool_idx >= in_play && !burst {
+            if park_non_burst && !burst {
                 if !parked {
-                    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
+                    if QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot) {
+                        AVAILABLE.notify_all();
+                    }
                     parked = true;
                 }
                 std::thread::sleep(Duration::from_millis(200));
@@ -7668,11 +7684,14 @@ fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_c
                 hydration = Some(hydrate::Pass::new());
             }
             let asked = Instant::now();
-            let (p, lane) = next_with_hydration(
+            let Some((p, lane)) = next_with_hydration(
                 slot,
                 priority_only,
+                park_non_burst,
                 hydration.as_mut().and_then(Option::as_mut),
-            );
+            ) else {
+                continue;
+            };
             if lane == NextLane::Hydrate {
                 if let Some(Some(pass)) = hydration.as_mut() {
                     hydrate::run_hydrate(pass, &p);
@@ -7719,7 +7738,11 @@ fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_c
             // Release `compiling` and `bg_workers` before looping back to
             // `compile_memory_wait` so a sleeping worker (`pool_idx >= 2`) never
             // holds a `CommitPressure::Critical` background slot and starves `0..2`.
-            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
+            // Wake `AVAILABLE` if a freed background slot leaves queued work waiting,
+            // preventing permanent post-HOLD stalls (`bg_workers=0, queued_len>0`).
+            if QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot) {
+                AVAILABLE.notify_all();
+            }
             // Unconditionally restore base priority in case `wait_for` boosted
             // this thread from `LOWEST` to `ABOVE_NORMAL` mid-compile.
             // SAFETY: a plain call on our own thread.
@@ -10788,5 +10811,48 @@ mod tests {
         assert_eq!(late_compile_stage(&[cs.clone()]), "compute");
         assert_eq!(late_compile_stage(&[vs.clone(), ps.clone()]), "vs+ps");
         assert_eq!(late_compile_hashes(&[vs.clone(), ps.clone()]), format!("{},{}", vs.hash, ps.hash));
+    }
+
+    #[test]
+    fn queue_done_signals_wakeup_only_when_bg_slot_freed_with_waiting_work() {
+        let mut q = Queue::new();
+        let cs1 = test_shader("compute", "aaaa1111bbbb2222");
+        let cs2 = test_shader("compute", "cccc3333dddd4444");
+        let cs3 = test_shader("compute", "eeee5555ffff6666");
+        let p1 = Arc::new(Pending::new(vec![cs1], None));
+        let p2 = Arc::new(Pending::new(vec![cs2], None));
+        let p3 = Arc::new(Pending::new(vec![cs3], None));
+        assert_eq!(q.push(&p1, QUEUED), Some(true));
+        assert_eq!(q.push(&p2, QUEUED), Some(true));
+        assert_eq!(q.push(&p3, REQUESTED), Some(true));
+
+        // Worker 0 takes REQUESTED (not a bg slot): done() must not spuriously signal.
+        let (r0, is_req) = q.pop_with_policy(0, true, true).expect("worker 0 pops REQUESTED");
+        assert!(is_req);
+        assert!(Arc::ptr_eq(&r0, &p3));
+        assert!(!q.done(0));
+
+        // Worker 5 takes a QUEUED bg item while p2 remains queued: done(5) MUST signal
+        // so sleeping in-play workers wake up if worker 5 parks post-HOLD.
+        let (b1, is_req1) = q.pop_with_policy(5, true, true).expect("worker 5 pops p1");
+        assert!(!is_req1);
+        assert!(Arc::ptr_eq(&b1, &p1));
+        assert!(q.done(5));
+
+        // Worker 0 pops the last queued item p2: queue is now empty, so done(0) returns false.
+        let (b2, is_req2) = q.pop_with_policy(0, true, true).expect("worker 0 pops p2");
+        assert!(!is_req2);
+        assert!(Arc::ptr_eq(&b2, &p2));
+        assert!(!q.done(0));
+    }
+
+    #[test]
+    fn next_with_hydration_parks_non_burst_worker_immediately_outside_burst() {
+        // When `HOLD`/`AT_PHASES`/`OFFLINE_PRECOMPILE` are all false, a startup-only
+        // worker (`park_non_burst=true`) must immediately return `None` from
+        // `next_with_hydration` instead of staying on `AVAILABLE` and stealing
+        // post-HOLD `bg_workers` slots from `0..in_play`.
+        assert!(!full_compile_burst());
+        assert!(next_with_hydration(999, false, true, None).is_none());
     }
 }
