@@ -927,6 +927,8 @@ fn replacements() {
     const NOISE_SHUFFLE_IND: &[&str] = &["LARP_NOISE_SHUFFLE=1", "LARP_INDIRECTION_TABLE=1"];
     const TILE_64_DEF: &[&str] = &["LARP_TILE_64=1"];
     const TILE_64_IND: &[&str] = &["LARP_TILE_64=1", "LARP_INDIRECTION_TABLE=1"];
+    const WAVE64_DEF: &[&str] = &["LARP_WAVE64=1"];
+    const WAVE64_IND: &[&str] = &["LARP_WAVE64=1", "LARP_INDIRECTION_TABLE=1"];
 
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -1200,6 +1202,21 @@ fn replacements() {
                     profile,
                     CompilerTier::Default,
                     TILE_64_IND,
+                );
+            }
+        }
+        // Native [WaveSize(64)] barrier-free variants (e.g. 2561af9577c47289) emitted into `tile64/`.
+        if profile == "cs_6_6" && source.contains("LARP_WAVE64") {
+            queue_file(path, from, out.join("tile64"), &file_name, profile, CompilerTier::Default, WAVE64_DEF);
+            if uses_indirection {
+                queue_file(
+                    path,
+                    from,
+                    out.join("tile64").join("indirection"),
+                    &file_name,
+                    profile,
+                    CompilerTier::Default,
+                    WAVE64_IND,
                 );
             }
         }
