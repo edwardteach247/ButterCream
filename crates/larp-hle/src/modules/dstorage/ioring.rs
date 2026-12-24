@@ -33,15 +33,21 @@ const NTSTATUS_EOF: i32 = 0xC000_0011_u32 as i32;
 /// `S_FALSE` (`1`) — returned by `PopIoRingCompletion` when the CQ is empty.
 const S_FALSE: i32 = 1;
 
-/// Wave B.4 (Wall V2-17): True multi-op batched QD=128 ring (`128` SQ/CQ
-/// entries, up to `64` concurrent SQEs across up to 16–32 distinct file reads
-/// per `SubmitIoRing` syscall) + 4 MiB per-worker kernel-registered staging
-/// ring (`BuildIoRingRegisterBuffers`) avoiding per-SQE MDL lock/unlock.
+/// Wave B.4 / `FN2-IO.2`: True multi-op batched QD=128 ring (`128` SQ/CQ entries,
+/// up to `64` concurrent SQEs per `SubmitIoRing` syscall) + 4 MiB per-worker
+/// **`4 KiB`-sector-aligned** kernel-registered slab ring (`8 × 512 KiB` slabs via
+/// `BuildIoRingRegisterBuffers`) supporting unbuffered sub-sector head/tail slicing
+/// without per-SQE MDL lock/unlock or OS page-cache copies.
 const PIPELINE_CHUNK: usize = 512 * 1024;
 const MAX_BATCH_SQES: usize = 64;
 const RING_ENTRIES: u32 = 128;
-const REG_BOUNCE_BYTES: usize = 4 * 1024 * 1024;
+const UNBUF_SLAB_ALIGN: usize = 4096;
+const UNBUF_SLAB_COUNT: usize = 8;
+const REG_BOUNCE_BYTES: usize = UNBUF_SLAB_COUNT * PIPELINE_CHUNK;
 const CLOSED_RING_LEN: usize = 64;
+
+const _: () = assert!(REG_BOUNCE_BYTES == 4 * 1024 * 1024);
+const _: () = assert!(PIPELINE_CHUNK.is_multiple_of(UNBUF_SLAB_ALIGN));
 
 type HIoRing = *mut c_void;
 
@@ -129,6 +135,159 @@ static REG_READS_OK: AtomicU64 = AtomicU64::new(0);
 static REG_BUF_READS_OK: AtomicU64 = AtomicU64::new(0);
 static BYTES_OK: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static IORING_REGISTERED_BYTES: AtomicU64 = AtomicU64::new(0);
+static IORING_UNBUF_READS: AtomicU64 = AtomicU64::new(0);
+static IORING_FALLBACK_READS: AtomicU64 = AtomicU64::new(0);
+static IORING_LAST_LOG: AtomicU64 = AtomicU64::new(0);
+
+/// Stage 0 snapshot of `IoRing v3` registered unbuffered slab telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct IoRingStats {
+    pub(super) ioring_registered_bytes: u64,
+    pub(super) ioring_unbuf_reads: u64,
+    pub(super) ioring_fallback_reads: u64,
+    pub(super) reads_ok: u64,
+    pub(super) batch_submits_ok: u64,
+}
+
+#[inline]
+pub(super) fn stats() -> IoRingStats {
+    IoRingStats {
+        ioring_registered_bytes: IORING_REGISTERED_BYTES.load(Ordering::Relaxed),
+        ioring_unbuf_reads: IORING_UNBUF_READS.load(Ordering::Relaxed),
+        ioring_fallback_reads: IORING_FALLBACK_READS.load(Ordering::Relaxed),
+        reads_ok: READS_OK.load(Ordering::Relaxed),
+        batch_submits_ok: BATCH_SUBMITS_OK.load(Ordering::Relaxed),
+    }
+}
+
+fn note_fallback_read() {
+    FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    IORING_FALLBACK_READS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn maybe_log_stage0() {
+    let unbuf = IORING_UNBUF_READS.load(Ordering::Relaxed);
+    let last = IORING_LAST_LOG.load(Ordering::Relaxed);
+    if (unbuf == 1 || unbuf.saturating_sub(last) >= 512)
+        && IORING_LAST_LOG
+            .compare_exchange(last, unbuf, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::info!(
+            ioring_registered_bytes = IORING_REGISTERED_BYTES.load(Ordering::Relaxed),
+            ioring_unbuf_reads = unbuf,
+            ioring_fallback_reads = IORING_FALLBACK_READS.load(Ordering::Relaxed),
+            "dstorage_io: IoRing v3 registered unbuffered slab progress"
+        );
+    }
+}
+
+/// Kill-switch for the `4 KiB`-aligned registered unbuffered slab ring
+/// (`LARP_DSTORAGE_UNBUF_SLAB=0` disables; default ON).
+pub(super) fn unbuf_slab_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_DSTORAGE_UNBUF_SLAB").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        );
+        tracing::info!(
+            on,
+            slab_align = UNBUF_SLAB_ALIGN,
+            slab_bytes = REG_BOUNCE_BYTES,
+            "dstorage_io: IoRing v3 unbuffered registered slab ring (LARP_DSTORAGE_UNBUF_SLAB=0 disables)"
+        );
+        on
+    })
+}
+
+/// Sector-aligned range for `FILE_FLAG_NO_BUFFERING` reads inside a `4 KiB`-aligned slab,
+/// with sub-sector `head_skip` and caller copy length `copy_len`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct UnbufSlice {
+    pub(super) aligned_offset: u64,
+    pub(super) aligned_len: usize,
+    pub(super) head_skip: usize,
+    pub(super) copy_len: usize,
+}
+
+/// Plans one sector-aligned chunk starting at logical `offset` for up to `max_slab_bytes`
+/// bytes inside a `4 KiB`-aligned registered slab. Rejects non-power-of-two sectors or
+/// sectors exceeding [`UNBUF_SLAB_ALIGN`].
+pub(super) fn plan_unbuf_sector_slice(
+    offset: u64,
+    remaining: usize,
+    sector: usize,
+    max_slab_bytes: usize,
+) -> Option<UnbufSlice> {
+    if remaining == 0
+        || sector < 512
+        || sector > UNBUF_SLAB_ALIGN
+        || !sector.is_power_of_two()
+        || max_slab_bytes < sector
+    {
+        return None;
+    }
+    let mask = (sector as u64) - 1;
+    let aligned_offset = offset & !mask;
+    let head_skip = (offset - aligned_offset) as usize;
+    let usable_slab = max_slab_bytes & !(sector - 1);
+    let max_payload = usable_slab.checked_sub(head_skip)?;
+    if max_payload == 0 {
+        return None;
+    }
+    let copy_len = remaining.min(max_payload);
+    let span = head_skip.checked_add(copy_len)?;
+    let aligned_len = span.checked_next_multiple_of(sector)?;
+    if aligned_len > usable_slab {
+        return None;
+    }
+    aligned_offset.checked_add(aligned_len as u64)?;
+    Some(UnbufSlice { aligned_offset, aligned_len, head_skip, copy_len })
+}
+
+/// Immovable `4 KiB`-aligned `4 MiB` slab buffer registered with `BuildIoRingRegisterBuffers`.
+struct RegisteredSlabRing {
+    ptr: std::ptr::NonNull<u8>,
+    layout: std::alloc::Layout,
+    registered: bool,
+}
+
+// SAFETY: Exclusively owned by a single worker `ThreadRing`; pointer stays immovable until `Drop`.
+unsafe impl Send for RegisteredSlabRing {}
+
+impl RegisteredSlabRing {
+    fn alloc_zeroed() -> Option<Self> {
+        let layout = std::alloc::Layout::from_size_align(REG_BOUNCE_BYTES, UNBUF_SLAB_ALIGN).ok()?;
+        // SAFETY: `REG_BOUNCE_BYTES > 0` and `UNBUF_SLAB_ALIGN` is a valid power of two.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = std::ptr::NonNull::new(raw)?;
+        debug_assert_eq!((ptr.as_ptr() as usize) & (UNBUF_SLAB_ALIGN - 1), 0);
+        Some(Self { ptr, layout, registered: false })
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: allocated with `alloc_zeroed` of `REG_BOUNCE_BYTES` and never aliased mutably while read.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), REG_BOUNCE_BYTES) }
+    }
+
+    #[inline]
+    fn as_mut_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+}
+
+impl Drop for RegisteredSlabRing {
+    fn drop(&mut self) {
+        if self.registered {
+            IORING_REGISTERED_BYTES.fetch_sub(REG_BOUNCE_BYTES as u64, Ordering::Relaxed);
+        }
+        // SAFETY: allocated with the exact same `self.layout`.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
 struct ClosedSlot {
     /// Stores `seq + 1` once `handle` is published for epoch `seq` (`0` while
     /// empty or mid-write). Verified before and after reading `handle` so
@@ -355,9 +514,9 @@ struct ThreadRing {
     registered_files: Vec<*mut c_void>,
     reg_epoch: u64,
     reg_disabled: bool,
-    /// Pre-registered kernel bounce buffer (`BufferIndex = 0`, 2 MiB) avoiding
-    /// per-SQE kernel MDL lock/unlock on reads `<= REG_BOUNCE_BYTES`.
-    reg_bounce: Option<Box<[u8]>>,
+    /// Pre-registered `4 KiB`-sector-aligned kernel slab ring (`BufferIndex = 0`, 4 MiB = 8 × 512 KiB)
+    /// avoiding per-SQE kernel MDL lock/unlock for both unbuffered and small buffered reads.
+    reg_bounce: Option<RegisteredSlabRing>,
 }
 
 impl ThreadRing {
@@ -368,13 +527,15 @@ impl ThreadRing {
         let Some(reg_bufs) = self.api.build_register_buffers else {
             return;
         };
-        let mut buf = vec![0u8; REG_BOUNCE_BYTES].into_boxed_slice();
+        let Some(mut slab) = RegisteredSlabRing::alloc_zeroed() else {
+            return;
+        };
         let info = IoRingBufferInfo {
-            address: buf.as_mut_ptr().cast::<c_void>(),
+            address: slab.as_mut_ptr().cast::<c_void>(),
             length: REG_BOUNCE_BYTES as u32,
             _pad: 0,
         };
-        // SAFETY: `buf` stays allocated and immovable (boxed slice) for the entire ring lifetime.
+        // SAFETY: `slab` stays allocated and immovable (4 KiB aligned) for the entire ring lifetime.
         let hr = unsafe { reg_bufs(self.handle, 1, &info, 0xFFFF_0003) };
         if hr < 0 {
             return;
@@ -394,7 +555,9 @@ impl ThreadRing {
                 continue;
             }
             if phr >= 0 && cqe.result_code == S_OK {
-                self.reg_bounce = Some(buf);
+                slab.registered = true;
+                IORING_REGISTERED_BYTES.fetch_add(REG_BOUNCE_BYTES as u64, Ordering::Relaxed);
+                self.reg_bounce = Some(slab);
             }
             return;
         }
@@ -597,6 +760,185 @@ pub(super) fn read_with_fallback(
     read_with_reg(ioring_file, fallback_file, out, offset, register_handles_on())
 }
 
+/// Reads `out` starting at logical `offset` from a `FILE_FLAG_NO_BUFFERING` handle through
+/// the worker's `4 KiB`-aligned registered slab ring with sub-sector head/tail slicing,
+/// bypassing OS page-cache copies. Falls back transparently to buffered `fallback_file.seek_read`.
+pub(super) fn read_unbuf_slab(
+    unbuf_file: &File,
+    fallback_file: &File,
+    out: &mut [u8],
+    offset: u64,
+    sector: usize,
+) -> io::Result<usize> {
+    if out.is_empty() {
+        return Ok(0);
+    }
+    if !unbuf_slab_on() || sector < 512 || sector > UNBUF_SLAB_ALIGN || !sector.is_power_of_two() {
+        note_fallback_read();
+        return fallback_file.seek_read(out, offset);
+    }
+    let use_reg = register_handles_on();
+    let Some(res) = with_ring(|ring| read_unbuf_slab_on_ring(ring, unbuf_file, out, offset, sector, use_reg))
+    else {
+        note_fallback_read();
+        return fallback_file.seek_read(out, offset);
+    };
+    match res {
+        Ok((n, used_reg)) => {
+            READS_OK.fetch_add(1, Ordering::Relaxed);
+            IORING_UNBUF_READS.fetch_add(1, Ordering::Relaxed);
+            REG_BUF_READS_OK.fetch_add(1, Ordering::Relaxed);
+            if used_reg {
+                REG_READS_OK.fetch_add(1, Ordering::Relaxed);
+            }
+            BYTES_OK.fetch_add(n as u64, Ordering::Relaxed);
+            maybe_log_stage0();
+            Ok(n)
+        }
+        Err(_) => {
+            note_fallback_read();
+            fallback_file.seek_read(out, offset)
+        }
+    }
+}
+
+fn read_unbuf_slab_on_ring(
+    ring: &mut ThreadRing,
+    unbuf_file: &File,
+    out: &mut [u8],
+    offset: u64,
+    sector: usize,
+    use_reg: bool,
+) -> io::Result<(usize, bool)> {
+    if ring.reg_bounce.is_none() {
+        return Err(io::Error::from_raw_os_error(50)); // ERROR_NOT_SUPPORTED -> fallback
+    }
+    let raw_handle = unbuf_file.as_raw_handle().cast::<c_void>();
+    let (file_ref, used_reg) = ring.handle_ref(raw_handle, use_reg);
+
+    let mut done = 0usize;
+    while done < out.len() {
+        let mut slices = [UnbufSlice { aligned_offset: 0, aligned_len: 0, head_skip: 0, copy_len: 0 }; UNBUF_SLAB_COUNT];
+        let mut out_offs = [0usize; UNBUF_SLAB_COUNT];
+        let mut count = 0usize;
+        let mut cursor = done;
+        while cursor < out.len() && count < UNBUF_SLAB_COUNT {
+            let Some(sl) = plan_unbuf_sector_slice(offset + cursor as u64, out.len() - cursor, sector, PIPELINE_CHUNK)
+            else {
+                if count == 0 {
+                    return Err(io::Error::from_raw_os_error(87));
+                }
+                break;
+            };
+            let slab_off = count * PIPELINE_CHUNK;
+            let buf_ref = IoRingBufferRef {
+                kind: IORING_REF_REGISTERED,
+                _pad: 0,
+                address: (slab_off << 32) as *mut c_void,
+            };
+            let hr = unsafe {
+                (ring.api.build_read)(
+                    ring.handle,
+                    file_ref,
+                    buf_ref,
+                    sl.aligned_len as u32,
+                    sl.aligned_offset,
+                    count + 1,
+                    IOSQE_FLAGS_NONE,
+                )
+            };
+            if hr < 0 {
+                if count == 0 {
+                    if used_reg {
+                        ring.clear_registered();
+                    }
+                    return Err(io::Error::from_raw_os_error(hr));
+                }
+                break;
+            }
+            slices[count] = sl;
+            out_offs[count] = cursor;
+            cursor += sl.copy_len;
+            count += 1;
+        }
+
+        let mut submitted = 0u32;
+        let hr = unsafe { (ring.api.submit)(ring.handle, count as u32, INFINITE, &mut submitted) };
+        if hr < 0 {
+            if used_reg {
+                ring.clear_registered();
+            }
+            return Err(io::Error::from_raw_os_error(hr));
+        }
+
+        let mut got = [0usize; UNBUF_SLAB_COUNT];
+        let mut first_err: Option<i32> = None;
+        let mut popped = 0usize;
+        while popped < count {
+            let mut cqe = IoRingCqe::default();
+            let phr = unsafe { (ring.api.pop)(ring.handle, &mut cqe) };
+            if phr == S_FALSE {
+                let mut dummy = 0u32;
+                let whr = unsafe {
+                    (ring.api.submit)(ring.handle, (count - popped) as u32, INFINITE, &mut dummy)
+                };
+                if whr < 0 {
+                    if used_reg {
+                        ring.clear_registered();
+                    }
+                    return Err(io::Error::from_raw_os_error(whr));
+                }
+                continue;
+            }
+            if phr < 0 {
+                if used_reg {
+                    ring.clear_registered();
+                }
+                return Err(io::Error::from_raw_os_error(phr));
+            }
+            popped += 1;
+            let idx = cqe.user_data.saturating_sub(1);
+            if idx < count {
+                if cqe.result_code == S_OK {
+                    got[idx] = cqe.information;
+                } else if cqe.result_code == HRESULT_EOF || cqe.result_code == NTSTATUS_EOF {
+                    got[idx] = 0;
+                } else if first_err.is_none() {
+                    first_err = Some(cqe.result_code);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            if used_reg {
+                ring.clear_registered();
+            }
+            return Err(io::Error::from_raw_os_error(err));
+        }
+
+        let slab_bytes = ring.reg_bounce.as_ref().unwrap().as_slice();
+        let mut eof = false;
+        for i in 0..count {
+            let sl = slices[i];
+            let slab_off = i * PIPELINE_CHUNK;
+            let avail = got[i].saturating_sub(sl.head_skip).min(sl.copy_len);
+            if avail > 0 {
+                let src_start = slab_off + sl.head_skip;
+                out[out_offs[i]..out_offs[i] + avail]
+                    .copy_from_slice(&slab_bytes[src_start..src_start + avail]);
+            }
+            done += avail;
+            if avail < sl.copy_len {
+                eof = true;
+                break;
+            }
+        }
+        if eof {
+            break;
+        }
+    }
+    Ok((done, used_reg))
+}
+
 fn read_with_reg(
     ioring_file: &File,
     fallback_file: &File,
@@ -608,7 +950,7 @@ fn read_with_reg(
         return Ok(0);
     }
     let Some(res) = with_ring(|ring| read_on_ring(ring, ioring_file, out, offset, use_reg)) else {
-        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        note_fallback_read();
         return fallback_file.seek_read(out, offset);
     };
     match res {
@@ -621,7 +963,7 @@ fn read_with_reg(
             Ok(n)
         }
         Err(_) => {
-            FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            note_fallback_read();
             fallback_file.seek_read(out, offset)
         }
     }
@@ -754,8 +1096,9 @@ fn read_on_ring(
             let (chunk_off, expected) = batch_chunks[i];
             let n = got[i];
             if use_reg_buf && n > 0 {
-                if let Some(bounce) = ring.reg_bounce.as_deref() {
-                    out[chunk_off..chunk_off + n].copy_from_slice(&bounce[chunk_off..chunk_off + n]);
+                if let Some(bounce) = ring.reg_bounce.as_ref() {
+                    let bslice = bounce.as_slice();
+                    out[chunk_off..chunk_off + n].copy_from_slice(&bslice[chunk_off..chunk_off + n]);
                 }
             }
             done += n;
@@ -783,6 +1126,9 @@ pub(super) struct BatchReadOp<'a> {
     /// When `true`, bypass `reg_bounce` and DMA straight into `out` via `IORING_REF_RAW`
     /// (`V3-2.9` zero-copy transient mip buffers & large reads).
     pub(super) zero_copy: bool,
+    /// When `Some(sector)`, route through the `4 KiB`-aligned registered slab ring
+    /// with sub-sector head/tail slicing for `FILE_FLAG_NO_BUFFERING` handles.
+    pub(super) unbuf_sector: Option<usize>,
     pub(super) done: usize,
     pub(super) err: Option<io::Error>,
 }
@@ -816,7 +1162,7 @@ pub(super) fn read_batch(ops: &mut [BatchReadOp<'_>]) {
     let use_reg = register_handles_on();
     if with_ring(|ring| read_batch_on_ring(ring, ops, use_reg)).is_none() {
         for op in ops.iter_mut() {
-            FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            note_fallback_read();
             fallback_read_op(op);
         }
     }
@@ -842,6 +1188,12 @@ struct BatchSqe {
     chunk_len: usize,
     /// `Some(offset)` inside `ring.reg_bounce` when `IORING_REF_REGISTERED` was used.
     bounce_off: Option<usize>,
+    /// Sub-sector head skip when `unbuf_sector` slab slicing was used.
+    head_skip: usize,
+    /// Logical caller byte count to copy from the slab after CQE returns.
+    copy_len: usize,
+    /// Whether this SQE used an unbuffered registered slab slice.
+    is_unbuf_slab: bool,
 }
 
 fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_reg: bool) {
@@ -879,10 +1231,12 @@ fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_re
         }
 
         let has_reg_bounce = ring.reg_bounce.is_some();
+        let slab_on = unbuf_slab_on();
         let mut reg_cursor = 0usize;
         let mut sqes = [BatchSqe::default(); MAX_BATCH_SQES];
         let mut sqe_count = 0usize;
         let mut used_reg_buf_round = false;
+        let mut used_unbuf_slab_round = false;
 
         // Pack up to MAX_BATCH_SQES (64) concurrent read SQEs across ALL pending ops!
         'pack: for (op_idx, op) in ops.iter_mut().enumerate() {
@@ -895,20 +1249,44 @@ fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_re
                 if sqe_count >= MAX_BATCH_SQES {
                     break 'pack;
                 }
-                let chunk_len = (op.out.len() - cursor).min(PIPELINE_CHUNK);
-                const REG_BOUNCE_SMALL_MAX: usize = 64 * 1024;
-                let bounce_off = if !op.zero_copy
-                    && has_reg_bounce
-                    && chunk_len <= REG_BOUNCE_SMALL_MAX
-                    && reg_cursor + chunk_len <= REG_BOUNCE_BYTES
-                {
-                    let off = reg_cursor;
-                    reg_cursor += chunk_len;
-                    used_reg_buf_round = true;
-                    Some(off)
+                let mut chunk_len = (op.out.len() - cursor).min(PIPELINE_CHUNK);
+                let mut file_off = op.offset + cursor as u64;
+                let mut head_skip = 0usize;
+                let mut copy_len = chunk_len;
+                let mut is_unbuf_slab = false;
+                let mut bounce_off = None;
+
+                if let Some(sector) = op.unbuf_sector {
+                    let slab_aligned = reg_cursor.next_multiple_of(UNBUF_SLAB_ALIGN);
+                    let slab_avail = REG_BOUNCE_BYTES.saturating_sub(slab_aligned).min(PIPELINE_CHUNK);
+                    if slab_on
+                        && has_reg_bounce
+                        && slab_avail >= sector
+                        && let Some(sl) =
+                            plan_unbuf_sector_slice(file_off, op.out.len() - cursor, sector, slab_avail)
+                    {
+                        bounce_off = Some(slab_aligned);
+                        reg_cursor = slab_aligned + sl.aligned_len.next_multiple_of(UNBUF_SLAB_ALIGN);
+                        file_off = sl.aligned_offset;
+                        chunk_len = sl.aligned_len;
+                        head_skip = sl.head_skip;
+                        copy_len = sl.copy_len;
+                        is_unbuf_slab = true;
+                        used_reg_buf_round = true;
+                        used_unbuf_slab_round = true;
+                    }
                 } else {
-                    None
-                };
+                    const REG_BOUNCE_SMALL_MAX: usize = 64 * 1024;
+                    if !op.zero_copy
+                        && has_reg_bounce
+                        && chunk_len <= REG_BOUNCE_SMALL_MAX
+                        && reg_cursor + chunk_len <= REG_BOUNCE_BYTES
+                    {
+                        bounce_off = Some(reg_cursor);
+                        reg_cursor += chunk_len;
+                        used_reg_buf_round = true;
+                    }
+                }
                 let buf_ref = match bounce_off {
                     Some(off) => IoRingBufferRef {
                         kind: IORING_REF_REGISTERED,
@@ -928,7 +1306,7 @@ fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_re
                         file_ref,
                         buf_ref,
                         chunk_len as u32,
-                        op.offset + cursor as u64,
+                        file_off,
                         sqe_count + 1,
                         IOSQE_FLAGS_NONE,
                     )
@@ -948,9 +1326,12 @@ fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_re
                     op_off: cursor,
                     chunk_len,
                     bounce_off,
+                    head_skip,
+                    copy_len,
+                    is_unbuf_slab,
                 };
                 sqe_count += 1;
-                cursor += chunk_len;
+                cursor += copy_len;
             }
         }
 
@@ -1020,17 +1401,31 @@ fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_re
             if code == S_OK {
                 if info > 0 {
                     if let Some(boff) = s.bounce_off {
-                        if let Some(bounce) = ring.reg_bounce.as_deref() {
-                            ops[s.op_idx].out[s.op_off..s.op_off + info]
-                                .copy_from_slice(&bounce[boff..boff + info]);
+                        if let Some(bounce) = ring.reg_bounce.as_ref() {
+                            let bslice = bounce.as_slice();
+                            let avail = info.saturating_sub(s.head_skip).min(s.copy_len);
+                            if avail > 0 {
+                                let src_start = boff + s.head_skip;
+                                ops[s.op_idx].out[s.op_off..s.op_off + avail]
+                                    .copy_from_slice(&bslice[src_start..src_start + avail]);
+                            }
+                            ops[s.op_idx].done = s.op_off + avail;
+                            bytes_round += avail as u64;
+                            if avail < s.copy_len {
+                                eof[s.op_idx] = true;
+                            }
+                        }
+                    } else {
+                        ops[s.op_idx].done = s.op_off + info;
+                        bytes_round += info as u64;
+                        if info < s.chunk_len {
+                            eof[s.op_idx] = true;
                         }
                     }
-                    ops[s.op_idx].done = s.op_off + info;
-                    bytes_round += info as u64;
-                }
-                if info < s.chunk_len {
+                } else {
                     eof[s.op_idx] = true;
                 }
+                let _ = s.is_unbuf_slab;
             } else if code == HRESULT_EOF || code == NTSTATUS_EOF {
                 eof[s.op_idx] = true;
             } else {
@@ -1047,13 +1442,17 @@ fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_re
         if used_reg_buf_round {
             REG_BUF_READS_OK.fetch_add(1, Ordering::Relaxed);
         }
+        if used_unbuf_slab_round {
+            IORING_UNBUF_READS.fetch_add(1, Ordering::Relaxed);
+            maybe_log_stage0();
+        }
     }
 
     let mut ok_ops = 0u64;
     let mut reg_ops = 0u64;
     for (i, op) in ops.iter_mut().enumerate() {
         if need_fallback[i] {
-            FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            note_fallback_read();
             fallback_read_op(op);
         } else if op.err.is_none() {
             ok_ops += 1;
@@ -1205,6 +1604,7 @@ mod tests {
                     fallback_file: if use_f1 { &f1 } else { &f2 },
                     offset: off as u64,
                     zero_copy: buf.len() > 64 * 1024,
+                    unbuf_sector: None,
                     out: buf.as_mut_slice(),
                     done: 0,
                     err: None,
@@ -1270,5 +1670,67 @@ mod tests {
             .generation
             .store(0, Ordering::Release);
         assert!(ring.needs_clear(since, ring.epoch(), &[unrelated]));
+    }
+
+    #[test]
+    fn unbuf_slab_sector_slicing_and_fallback_parity() {
+        // Exact sector-aligned read.
+        assert_eq!(
+            plan_unbuf_sector_slice(8192, 4096, 4096, PIPELINE_CHUNK),
+            Some(UnbufSlice { aligned_offset: 8192, aligned_len: 4096, head_skip: 0, copy_len: 4096 })
+        );
+        // Sub-sector head + tail slicing (offset 4096+333, len 5000, sector 4096).
+        assert_eq!(
+            plan_unbuf_sector_slice(4429, 5000, 4096, PIPELINE_CHUNK),
+            Some(UnbufSlice { aligned_offset: 4096, aligned_len: 8192, head_skip: 333, copy_len: 5000 })
+        );
+        // Sub-sector head + clamping across 512 KiB slab boundary.
+        let sl = plan_unbuf_sector_slice(512 + 123, 1024 * 1024, 512, PIPELINE_CHUNK).unwrap();
+        assert_eq!(sl.aligned_offset, 512);
+        assert_eq!(sl.head_skip, 123);
+        assert_eq!(sl.aligned_len, PIPELINE_CHUNK);
+        assert_eq!(sl.copy_len, PIPELINE_CHUNK - 123);
+        // Reject invalid / oversized sectors and empty reads.
+        assert_eq!(plan_unbuf_sector_slice(0, 0, 4096, PIPELINE_CHUNK), None);
+        assert_eq!(plan_unbuf_sector_slice(0, 4096, 8192, PIPELINE_CHUNK), None);
+        assert_eq!(plan_unbuf_sector_slice(0, 4096, 3000, PIPELINE_CHUNK), None);
+        assert_eq!(plan_unbuf_sector_slice(0, 4096, 256, PIPELINE_CHUNK), None);
+
+        // Live registered 4 KiB-aligned slab read + EOF tail + invalid-sector fallback check.
+        let p = std::env::temp_dir().join(format!("larp-ioring-slab-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..600_000u32).map(|x| (x.wrapping_mul(41) ^ (x >> 4)) as u8).collect();
+        std::fs::write(&p, &data).unwrap();
+        let f = File::open(&p).unwrap();
+
+        let before_unbuf = IORING_UNBUF_READS.load(Ordering::Relaxed);
+        let mut got = vec![0u8; 7000];
+        let n = read_unbuf_slab(&f, &f, &mut got, 1234, 4096).unwrap();
+        assert_eq!(n, 7000);
+        assert_eq!(got, data[1234..8234]);
+
+        // Multi-slab (> 512 KiB) sub-sector read.
+        let mut big = vec![0u8; 550_000];
+        let n = read_unbuf_slab(&f, &f, &mut big, 777, 4096).unwrap();
+        assert_eq!(n, 550_000);
+        assert_eq!(big, data[777..550_777]);
+
+        // EOF-straddling sub-sector read.
+        let mut eof_buf = vec![0xCCu8; 8192];
+        let eof_off = data.len() - 1500;
+        let n = read_unbuf_slab(&f, &f, &mut eof_buf, eof_off as u64, 4096).unwrap();
+        assert_eq!(n, 1500);
+        assert_eq!(&eof_buf[..1500], &data[eof_off..]);
+        assert!(IORING_UNBUF_READS.load(Ordering::Relaxed) >= before_unbuf + 3);
+        assert!(stats().ioring_registered_bytes >= REG_BOUNCE_BYTES as u64);
+
+        // Oversized sector (> 4096) fails closed cleanly to buffered fallback.
+        let before_fb = IORING_FALLBACK_READS.load(Ordering::Relaxed);
+        let mut fb = vec![0u8; 1024];
+        assert_eq!(read_unbuf_slab(&f, &f, &mut fb, 10, 8192).unwrap(), 1024);
+        assert_eq!(fb, data[10..1034]);
+        assert!(IORING_FALLBACK_READS.load(Ordering::Relaxed) >= before_fb + 1);
+
+        drop(f);
+        let _ = std::fs::remove_file(&p);
     }
 }

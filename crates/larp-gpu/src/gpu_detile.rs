@@ -9,6 +9,7 @@
 //! - `1` / `on` / `true`: GPU compute detile for eligible textures `>= 64 KiB`.
 //! - `<N>` (positive integer in KiB, e.g. `256`): GPU compute detile for `>= N KiB`.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -142,6 +143,175 @@ pub(crate) fn threshold_bytes() -> Option<u64> {
         }
         t
     })
+}
+
+static FUSED_BATCHES: AtomicU64 = AtomicU64::new(0);
+static FUSED_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static FUSED_TOTAL_US: AtomicU64 = AtomicU64::new(0);
+static FUSED_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static FUSED_LAST_LOG: AtomicU64 = AtomicU64::new(0);
+
+fn parse_fused_flag(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Burn-in switch for fused multi-subresource GPU detile dispatch (`LARP_GPU_FUSED_DETILE=0|1`,
+/// default ON whenever `gpu_detile` triggers on `>= 16 KiB` mips).
+#[inline]
+pub fn fused_detile_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_fused_flag(std::env::var("LARP_GPU_FUSED_DETILE").ok().as_deref());
+        tracing::info!(
+            on,
+            "gpu_detile: LARP_GPU_FUSED_DETILE (fused GPU detile default-ON when gpu_detile triggers; =0 fallback)"
+        );
+        on
+    })
+}
+
+/// Snapshot of Stage 0 fused GPU detile telemetry counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FusedStats {
+    pub fused_batches: u64,
+    pub fused_blocks: u64,
+    pub total_us: u64,
+    pub fallback: u64,
+}
+
+#[inline]
+pub fn fused_stats() -> FusedStats {
+    FusedStats {
+        fused_batches: FUSED_BATCHES.load(Relaxed),
+        fused_blocks: FUSED_BLOCKS.load(Relaxed),
+        total_us: FUSED_TOTAL_US.load(Relaxed),
+        fallback: FUSED_FALLBACKS.load(Relaxed),
+    }
+}
+
+pub(crate) fn record_fused_telemetry(batches: u64, blocks: u64, elapsed_us: u64, fallback: u64) {
+    let b = FUSED_BATCHES.fetch_add(batches, Relaxed) + batches;
+    let blks = FUSED_BLOCKS.fetch_add(blocks, Relaxed) + blocks;
+    let us = FUSED_TOTAL_US.fetch_add(elapsed_us, Relaxed) + elapsed_us;
+    let fb = FUSED_FALLBACKS.fetch_add(fallback, Relaxed) + fallback;
+    let last = FUSED_LAST_LOG.load(Relaxed);
+    if b == 1 || b.saturating_sub(last) >= 64 || fb > 0 && last == 0 {
+        if FUSED_LAST_LOG.compare_exchange(last, b, Relaxed, Relaxed).is_ok() {
+            let avg_us = if b > 0 { us / b } else { 0 };
+            tracing::info!("gpu_io: fused_batches={b} blocks={blks} avg_us={avg_us} fallback={fb}");
+        }
+    }
+}
+
+/// RDNA2 `AddrLib` non-XOR tiled-to-linear mapping exported for `gpu_decomp::main_blocks_detile`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddrLibMap {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub first_slice: u32,
+    pub elem_bytes: u32,
+    pub bw_log2: u32,
+    pub bh_log2: u32,
+    pub bd_log2: u32,
+    pub log2_align: u32,
+    pub thick: u32,
+    pub slice_size: u32,
+    pub mip_offset: u32,
+    pub pitch_blocks: u32,
+    pub tail_x: u32,
+    pub tail_y: u32,
+    pub row_pitch: u32,
+    pub depth_pitch: u32,
+    pub pat_y_off: u32,
+    pub pat_z_off: u32,
+    pub tiled_block_count: u32,
+}
+
+/// Exports the RDNA2 `AddrLib` subresource coordinate mapping and packed `[pat_x, pat_y, pat_z]`
+/// lookup table bytes for direct fusion into `gpu_decomp::main_blocks_detile`.
+pub fn export_addrlib_map(
+    layout: &Layout,
+    mip: u32,
+    slice: u32,
+    row_pitch: u32,
+    rows: u32,
+) -> Option<(AddrLibMap, Vec<u8>)> {
+    if !layout.addressable() || layout.desc.swizzle == Swizzle::LINEAR {
+        return None;
+    }
+    let m = layout.mips.get(mip as usize)?;
+    if m.width == 0 || m.height == 0 || m.depth == 0 {
+        return None;
+    }
+    let elem = layout.desc.element_bytes;
+    if !matches!(elem, 8 | 16) || row_pitch % elem != 0 {
+        return None;
+    }
+    let [bw, bh, bd] = layout.block;
+    if !bw.is_power_of_two() || !bh.is_power_of_two() || !bd.is_power_of_two() || !layout.alignment.is_power_of_two() {
+        return None;
+    }
+    let pats = layout.patterns();
+    if pats[0].len() != bw as usize || pats[1].len() != bh as usize || pats[2].len() != bd as usize {
+        return None;
+    }
+    let first_slice = if layout.desc.dimension == Dimension::Tex3d {
+        if slice != 0 {
+            return None;
+        }
+        0
+    } else {
+        if slice >= layout.slices {
+            return None;
+        }
+        slice
+    };
+    let (pat_y_off, pat_z_off, tiled_base) = pattern_header(layout);
+    let mut pat_bytes = vec![0u8; tiled_base as usize];
+    unsafe {
+        std::ptr::copy_nonoverlapping(pats[0].as_ptr().cast::<u8>(), pat_bytes.as_mut_ptr(), pats[0].len() * 4);
+        std::ptr::copy_nonoverlapping(
+            pats[1].as_ptr().cast::<u8>(),
+            pat_bytes.as_mut_ptr().add(pat_y_off as usize),
+            pats[1].len() * 4,
+        );
+        std::ptr::copy_nonoverlapping(
+            pats[2].as_ptr().cast::<u8>(),
+            pat_bytes.as_mut_ptr().add(pat_z_off as usize),
+            pats[2].len() * 4,
+        );
+    }
+    let (tail_x, tail_y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+    let depth_pitch = row_pitch.checked_mul(rows)?;
+    let slice_size = u32::try_from(layout.slice_size).ok()?;
+    let mip_offset = u32::try_from(m.offset).ok()?;
+    let tiled_block_count = u32::try_from(layout.size / u64::from(elem)).ok()?;
+    Some((
+        AddrLibMap {
+            width: m.width,
+            height: m.height,
+            depth: m.depth,
+            first_slice,
+            elem_bytes: elem,
+            bw_log2: bw.trailing_zeros(),
+            bh_log2: bh.trailing_zeros(),
+            bd_log2: bd.trailing_zeros(),
+            log2_align: layout.alignment.trailing_zeros(),
+            thick: u32::from(layout.thick),
+            slice_size,
+            mip_offset,
+            pitch_blocks: m.pitch / bw,
+            tail_x,
+            tail_y,
+            row_pitch,
+            depth_pitch,
+            pat_y_off,
+            pat_z_off,
+            tiled_block_count,
+        },
+        pat_bytes,
+    ))
 }
 
 struct Pipeline {
@@ -742,10 +912,15 @@ pub(crate) unsafe fn record_dispatches(
         let scratch_gpu = scratch.GetGPUVirtualAddress();
         // Track which compute PSO is bound (`0` = none, `1` = single-job, `2` = batched)
         // so consecutive batches share PSO + root signature state without redundant binds.
+        let use_fused = fused_detile_enabled();
+        let t_rec = std::time::Instant::now();
+        let mut fused_jobs = 0u64;
+        let mut fused_blocks = 0u64;
+        let mut fallback_jobs = 0u64;
         let mut bound_mode = 0u8;
         for (batch, &slice_base) in batches.iter().zip(&offsets) {
             let src_gpu = batch.src_buffer.resource().GetGPUVirtualAddress() + batch.src_offset;
-            if let Some((jobs_base, total_groups)) = batch.batch_table {
+            if use_fused && let Some((jobs_base, total_groups)) = batch.batch_table {
                 if bound_mode != 2 {
                     list.SetPipelineState(&pipe.batch_pso);
                     list.SetComputeRootSignature(&pipe.batch_root);
@@ -756,6 +931,10 @@ pub(crate) unsafe fn record_dispatches(
                 list.SetComputeRootShaderResourceView(1, src_gpu);
                 list.SetComputeRootUnorderedAccessView(2, scratch_gpu + slice_base);
                 list.Dispatch(total_groups, 1, 1);
+                fused_jobs += 1;
+                for job in &batch.jobs {
+                    fused_blocks += u64::from(job.params[0]) * u64::from(job.params[1]) * u64::from(job.params[2]);
+                }
             } else {
                 if bound_mode != 1 {
                     list.SetPipelineState(&pipe.pso);
@@ -767,8 +946,17 @@ pub(crate) unsafe fn record_dispatches(
                 for job in &batch.jobs {
                     list.SetComputeRoot32BitConstants(0, 21, job.params.as_ptr().cast(), 0);
                     list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
+                    fallback_jobs += 1;
                 }
             }
+        }
+        if fused_jobs > 0 || fallback_jobs > 0 {
+            record_fused_telemetry(
+                fused_jobs,
+                fused_blocks,
+                t_rec.elapsed().as_micros() as u64,
+                fallback_jobs,
+            );
         }
         crate::barriers::transition_buffer_enhanced(
             list,
