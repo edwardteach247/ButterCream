@@ -11,8 +11,9 @@
 //! [`frame_arena::FrameEpochArena`] [`PodStream`], recycled in `O(1)` when
 //! `Host::bury` observes GPU fence completion.
 
+use std::cell::RefCell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -493,6 +494,7 @@ pub(crate) struct PodListCapture {
     uav_map: FastMap<ViewSnapshotKey, u64>,
     pub(crate) fallback: bool,
     pub(crate) sealed: bool,
+    from_shard: bool,
 }
 
 impl PodListCapture {
@@ -510,6 +512,7 @@ impl PodListCapture {
             uav_map: FastMap::default(),
             fallback: false,
             sealed: false,
+            from_shard: false,
         }
     }
 
@@ -527,7 +530,46 @@ impl PodListCapture {
             uav_map: FastMap::default(),
             fallback: true,
             sealed: false,
+            from_shard: false,
         }
+    }
+
+    #[inline]
+    fn reset_for_reuse(&mut self, queue_id: u32, list_id: u64, fallback: bool) {
+        self.stream = if fallback {
+            None
+        } else {
+            Some(PodStream::new(LIST_POD_CHUNK_BYTES, 0, queue_id, list_id))
+        };
+        self.res = PodReplayResources::default();
+        self.pso_map.clear();
+        self.root_map.clear();
+        self.heap_map.clear();
+        self.resource_map.clear();
+        self.cmd_sig_map.clear();
+        self.rtv_map.clear();
+        self.dsv_map.clear();
+        self.uav_map.clear();
+        self.fallback = fallback;
+        self.sealed = false;
+        self.from_shard = false;
+    }
+
+    #[inline]
+    fn clear_for_spare(&mut self) {
+        self.stream = None;
+        self.res = PodReplayResources::default();
+        self.pso_map.clear();
+        self.root_map.clear();
+        self.heap_map.clear();
+        self.resource_map.clear();
+        self.cmd_sig_map.clear();
+        self.rtv_map.clear();
+        self.dsv_map.clear();
+        self.uav_map.clear();
+        self.fallback = false;
+        self.sealed = false;
+        self.from_shard = false;
     }
 
     #[inline]
@@ -664,30 +706,249 @@ impl PodListCapture {
     }
 }
 
-static POD_LIST_SHARDS: [Mutex<Option<FastMap<u64, PodListCapture>>>; POD_LIST_SHARD_COUNT] =
-    [const { Mutex::new(None) }; POD_LIST_SHARD_COUNT];
-
-#[inline(always)]
-fn pod_shard(list_id: u64) -> &'static Mutex<Option<FastMap<u64, PodListCapture>>> {
-    let idx = ((list_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize;
-    &POD_LIST_SHARDS[idx & (POD_LIST_SHARD_COUNT - 1)]
+enum ShardPodEntry {
+    Active(Box<PodListCapture>),
+    Sealed(PodStream, std::sync::Arc<PodReplayResources>),
+    Fallback,
 }
 
-#[inline]
+static POD_LIST_SHARDS: [Mutex<Option<FastMap<u64, ShardPodEntry>>>; POD_LIST_SHARD_COUNT] =
+    [const { Mutex::new(None) }; POD_LIST_SHARD_COUNT];
+static POD_SHARD_COUNTS: [AtomicUsize; POD_LIST_SHARD_COUNT] =
+    [const { AtomicUsize::new(0) }; POD_LIST_SHARD_COUNT];
+
+#[inline(always)]
+fn pod_shard_idx(list_id: u64) -> usize {
+    (((list_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize) & (POD_LIST_SHARD_COUNT - 1)
+}
+
+#[inline(always)]
+fn pod_shard(idx: usize) -> &'static Mutex<Option<FastMap<u64, ShardPodEntry>>> {
+    &POD_LIST_SHARDS[idx]
+}
+
+fn shard_insert(list_id: u64, entry: ShardPodEntry) {
+    let idx = pod_shard_idx(list_id);
+    let mut guard = pod_shard(idx).lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(FastMap::default);
+    map.insert(list_id, entry);
+    POD_SHARD_COUNTS[idx].store(map.len(), Ordering::Release);
+}
+
+fn shard_remove(list_id: u64) -> Option<ShardPodEntry> {
+    let idx = pod_shard_idx(list_id);
+    if POD_SHARD_COUNTS[idx].load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut guard = pod_shard(idx).lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.as_mut()?;
+    let removed = map.remove(&list_id);
+    if removed.is_some() {
+        POD_SHARD_COUNTS[idx].store(map.len(), Ordering::Release);
+    }
+    removed
+}
+
+struct TlsBarrierScratch {
+    globals: Vec<D3D12_GLOBAL_BARRIER>,
+    buffers: Vec<D3D12_BUFFER_BARRIER>,
+    textures: Vec<D3D12_TEXTURE_BARRIER>,
+}
+
+impl TlsBarrierScratch {
+    fn new() -> Self {
+        Self {
+            globals: Vec::new(),
+            buffers: Vec::new(),
+            textures: Vec::new(),
+        }
+    }
+}
+
+struct TlsPodCache {
+    slots: [Option<(u64, Box<PodListCapture>)>; 2],
+    next_evict: usize,
+    spare: Option<Box<PodListCapture>>,
+    barrier_scratch: TlsBarrierScratch,
+}
+
+impl TlsPodCache {
+    fn new() -> Self {
+        Self {
+            slots: [None, None],
+            next_evict: 0,
+            spare: None,
+            barrier_scratch: TlsBarrierScratch::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn find_slot(&self, list_id: u64) -> Option<usize> {
+        if let Some((id, _)) = self.slots[0].as_ref()
+            && *id == list_id
+        {
+            return Some(0);
+        }
+        if let Some((id, _)) = self.slots[1].as_ref()
+            && *id == list_id
+        {
+            return Some(1);
+        }
+        None
+    }
+
+    #[inline]
+    fn alloc_capture(&mut self, queue_id: u32, list_id: u64, fallback: bool) -> Box<PodListCapture> {
+        if let Some(mut spare) = self.spare.take() {
+            spare.reset_for_reuse(queue_id, list_id, fallback);
+            spare
+        } else if fallback {
+            Box::new(PodListCapture::new_fallback())
+        } else {
+            Box::new(PodListCapture::new(queue_id, list_id))
+        }
+    }
+
+    #[inline]
+    fn recycle_capture(&mut self, mut cap: Box<PodListCapture>) {
+        if self.spare.is_none() {
+            cap.clear_for_spare();
+            self.spare = Some(cap);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_slot(&mut self, list_id: u64, cap: Box<PodListCapture>) -> usize {
+        let idx = if self.slots[0].is_none() {
+            0
+        } else if self.slots[1].is_none() {
+            1
+        } else {
+            let evict = self.next_evict & 1;
+            self.next_evict ^= 1;
+            if let Some((old_id, old_cap)) = self.slots[evict].take() {
+                flush_evicted_capture(old_id, old_cap);
+            }
+            evict
+        };
+        self.slots[idx] = Some((list_id, cap));
+        idx
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn load_into_tls(&mut self, list_id: u64, queue_id: u32) -> usize {
+        if let Some(existing) = shard_remove(list_id) {
+            let cap = match existing {
+                ShardPodEntry::Active(mut cap) => {
+                    cap.from_shard = true;
+                    cap
+                }
+                ShardPodEntry::Sealed(stream, res) => {
+                    let idx = pod_shard_idx(list_id);
+                    let mut guard = pod_shard(idx).lock().unwrap_or_else(|e| e.into_inner());
+                    let map = guard.get_or_insert_with(FastMap::default);
+                    map.insert(list_id, ShardPodEntry::Sealed(stream, res));
+                    POD_SHARD_COUNTS[idx].store(map.len(), Ordering::Release);
+                    let mut cap = self.alloc_capture(queue_id, list_id, false);
+                    cap.sealed = true;
+                    cap.from_shard = true;
+                    cap
+                }
+                ShardPodEntry::Fallback => {
+                    let mut cap = self.alloc_capture(queue_id, list_id, true);
+                    cap.from_shard = true;
+                    cap
+                }
+            };
+            return self.insert_slot(list_id, cap);
+        }
+        let cap = self.alloc_capture(queue_id, list_id, false);
+        self.insert_slot(list_id, cap)
+    }
+}
+
+fn flush_evicted_capture(list_id: u64, cap: Box<PodListCapture>) {
+    if cap.sealed {
+        return;
+    }
+    if cap.fallback {
+        shard_insert(list_id, ShardPodEntry::Fallback);
+    } else {
+        shard_insert(list_id, ShardPodEntry::Active(cap));
+    }
+}
+
+impl Drop for TlsPodCache {
+    fn drop(&mut self) {
+        for slot in &mut self.slots {
+            if let Some((id, cap)) = slot.take() {
+                flush_evicted_capture(id, cap);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static TLS_POD_CACHE: RefCell<TlsPodCache> = RefCell::new(TlsPodCache::new());
+}
+
+/// Zero-mutex fast check for whether `list_id` is already marked fallback/sealed
+/// in the recording thread's TLS cache. Lets hot callers (e.g. Enhanced Barrier
+/// capture) skip all preparation work for already-fallen-back lists.
+#[inline(always)]
+pub(crate) fn is_list_fallback_fast(list_id: u64) -> bool {
+    TLS_POD_CACHE
+        .try_with(|cell| {
+            let cache = cell.borrow();
+            cache
+                .find_slot(list_id)
+                .and_then(|idx| cache.slots[idx].as_ref())
+                .is_some_and(|(_, cap)| cap.fallback || cap.sealed)
+        })
+        .unwrap_or(false)
+}
+
+#[inline(always)]
 fn with_active_capture(
     list_id: u64,
     queue_id: u32,
     f: impl FnOnce(&mut PodListCapture),
 ) {
-    let mut guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(FastMap::default);
-    let entry = map
-        .entry(list_id)
-        .or_insert_with(|| PodListCapture::new(queue_id, list_id));
-    if entry.fallback || entry.sealed {
-        return;
-    }
-    f(entry);
+    let _ = TLS_POD_CACHE.try_with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let idx = match cache.find_slot(list_id) {
+            Some(i) => i,
+            None => cache.load_into_tls(list_id, queue_id),
+        };
+        let entry = &mut cache.slots[idx].as_mut().unwrap().1;
+        if entry.fallback || entry.sealed {
+            return;
+        }
+        f(entry);
+    });
+}
+
+#[inline(always)]
+fn with_active_capture_and_scratch(
+    list_id: u64,
+    queue_id: u32,
+    f: impl FnOnce(&mut PodListCapture, &mut TlsBarrierScratch),
+) {
+    let _ = TLS_POD_CACHE.try_with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let idx = match cache.find_slot(list_id) {
+            Some(i) => i,
+            None => cache.load_into_tls(list_id, queue_id),
+        };
+        let TlsPodCache { slots, barrier_scratch, .. } = &mut *cache;
+        let entry = &mut slots[idx].as_mut().unwrap().1;
+        if entry.fallback || entry.sealed {
+            return;
+        }
+        f(entry, barrier_scratch);
+    });
 }
 
 /// Marks `list_id` fail-closed so `Host::submit` keeps its original native
@@ -709,15 +970,61 @@ pub(crate) fn mark_pod_fallback_reason(list_id: u64, reason: PodFallbackReason) 
 #[cold]
 #[inline(never)]
 fn mark_pod_fallback_slow(list_id: u64, reason: PodFallbackReason) {
-    let mut guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(FastMap::default);
-    if let Some(entry) = map.get_mut(&list_id) {
-        entry.mark_fallback(reason);
-    } else {
-        STATS_POD_FALLBACK_LISTS.fetch_add(1, Ordering::Relaxed);
-        bump_fallback_reason(reason);
-        map.insert(list_id, PodListCapture::new_fallback());
+    let handled_in_tls = TLS_POD_CACHE
+        .try_with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if let Some(idx) = cache.find_slot(list_id) {
+                let entry = &mut cache.slots[idx].as_mut().unwrap().1;
+                if entry.sealed {
+                    // Rare post-seal fallback: invalidate the published shard entry too.
+                    return false;
+                }
+                entry.mark_fallback(reason);
+                return true;
+            }
+            // Check shard only if non-empty; otherwise place fallback directly in TLS
+            // so all subsequent ops on this thread hit TLS with zero mutex locks.
+            let shard_idx = pod_shard_idx(list_id);
+            if POD_SHARD_COUNTS[shard_idx].load(Ordering::Acquire) == 0 {
+                STATS_POD_FALLBACK_LISTS.fetch_add(1, Ordering::Relaxed);
+                bump_fallback_reason(reason);
+                let cap = cache.alloc_capture(0, list_id, true);
+                cache.insert_slot(list_id, cap);
+                return true;
+            }
+            false
+        })
+        .unwrap_or(false);
+    if handled_in_tls {
+        return;
     }
+
+    let shard_idx = pod_shard_idx(list_id);
+    let mut guard = pod_shard(shard_idx).lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(FastMap::default);
+    match map.get_mut(&list_id) {
+        Some(ShardPodEntry::Active(entry)) => {
+            entry.mark_fallback(reason);
+        }
+        Some(ShardPodEntry::Fallback) => {}
+        Some(ShardPodEntry::Sealed(_, _)) => {
+            STATS_POD_FALLBACK_LISTS.fetch_add(1, Ordering::Relaxed);
+            bump_fallback_reason(reason);
+            map.insert(list_id, ShardPodEntry::Fallback);
+        }
+        None => {
+            STATS_POD_FALLBACK_LISTS.fetch_add(1, Ordering::Relaxed);
+            bump_fallback_reason(reason);
+            drop(guard);
+            let _ = TLS_POD_CACHE.try_with(|cell| {
+                let mut cache = cell.borrow_mut();
+                let cap = cache.alloc_capture(0, list_id, true);
+                cache.insert_slot(list_id, cap);
+            });
+            return;
+        }
+    }
+    POD_SHARD_COUNTS[shard_idx].store(map.len(), Ordering::Release);
 }
 
 /// Seals a finished list's POD capture on `Close()`/`detach` (idempotent).
@@ -732,20 +1039,74 @@ pub(crate) fn seal_list_stream(list_id: u64) {
 
 #[inline(never)]
 fn seal_list_stream_slow(list_id: u64) {
-    let mut guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
+    let taken_from_tls = TLS_POD_CACHE
+        .try_with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let slot_idx = cache.find_slot(list_id)?;
+            let (_, mut cap) = cache.slots[slot_idx].take()?;
+            if cap.sealed {
+                cache.recycle_capture(cap);
+                return Some(None);
+            }
+            if cap.fallback {
+                let from_shard = cap.from_shard;
+                cache.recycle_capture(cap);
+                if from_shard {
+                    let _ = shard_remove(list_id);
+                }
+                return Some(None);
+            }
+            let stream = cap.stream.take();
+            if let Some(s) = stream
+                && !s.is_empty()
+            {
+                let res = std::sync::Arc::new(std::mem::take(&mut cap.res));
+                cache.recycle_capture(cap);
+                STATS_POD_RECORDED_LISTS.fetch_add(1, Ordering::Relaxed);
+                return Some(Some((s, res)));
+            }
+            let from_shard = cap.from_shard;
+            cache.recycle_capture(cap);
+            if from_shard {
+                let _ = shard_remove(list_id);
+            }
+            Some(None)
+        })
+        .ok()
+        .flatten();
+
+    if let Some(sealed) = taken_from_tls {
+        if let Some((stream, res)) = sealed {
+            shard_insert(list_id, ShardPodEntry::Sealed(stream, res));
+        }
+        return;
+    }
+
+    let shard_idx = pod_shard_idx(list_id);
+    if POD_SHARD_COUNTS[shard_idx].load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = pod_shard(shard_idx).lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = guard.as_mut() else {
         return;
     };
-    let Some(entry) = map.get_mut(&list_id) else {
+    let should_promote = matches!(map.get(&list_id), Some(ShardPodEntry::Active(_)));
+    if !should_promote {
+        return;
+    }
+    let Some(ShardPodEntry::Active(mut cap)) = map.remove(&list_id) else {
         return;
     };
-    if !entry.fallback
-        && !entry.sealed
-        && entry.stream.as_ref().is_some_and(|s| !s.is_empty())
+    if !cap.fallback
+        && !cap.sealed
+        && let Some(stream) = cap.stream.take()
+        && !stream.is_empty()
     {
-        entry.sealed = true;
         STATS_POD_RECORDED_LISTS.fetch_add(1, Ordering::Relaxed);
+        let res = std::sync::Arc::new(std::mem::take(&mut cap.res));
+        map.insert(list_id, ShardPodEntry::Sealed(stream, res));
     }
+    POD_SHARD_COUNTS[shard_idx].store(map.len(), Ordering::Release);
 }
 
 /// Clears any unsubmitted or abandoned POD capture on `Reset()`/`Drop`/`release`.
@@ -759,9 +1120,77 @@ pub(crate) fn clear_list_stream(list_id: u64) {
 
 #[inline(never)]
 fn clear_list_stream_slow(list_id: u64) {
-    let mut guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = guard.as_mut() {
-        map.remove(&list_id);
+    let mut skip_shard = false;
+    let _ = TLS_POD_CACHE.try_with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(slot_idx) = cache.find_slot(list_id)
+            && let Some((_, cap)) = cache.slots[slot_idx].take()
+        {
+            skip_shard = !cap.from_shard && !cap.sealed;
+            cache.recycle_capture(cap);
+        }
+    });
+    if skip_shard {
+        return;
+    }
+    let _ = shard_remove(list_id);
+}
+
+fn take_list_stream_with_res_inner(
+    list_id: u64,
+) -> Option<(PodStream, std::sync::Arc<PodReplayResources>)> {
+    let from_tls = TLS_POD_CACHE
+        .try_with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let slot_idx = cache.find_slot(list_id)?;
+            let (_, mut cap) = cache.slots[slot_idx].take()?;
+            if cap.fallback {
+                let from_shard = cap.from_shard;
+                cache.recycle_capture(cap);
+                if from_shard {
+                    let _ = shard_remove(list_id);
+                }
+                return Some(None);
+            }
+            if cap.sealed {
+                // Sealed stub in TLS; real stream lives in shard.
+                cache.recycle_capture(cap);
+                return None;
+            }
+            let stream = cap.stream.take();
+            if let Some(s) = stream
+                && !s.is_empty()
+            {
+                let res = std::sync::Arc::new(std::mem::take(&mut cap.res));
+                cache.recycle_capture(cap);
+                STATS_POD_RECORDED_LISTS.fetch_add(1, Ordering::Relaxed);
+                return Some(Some((s, res)));
+            }
+            cache.recycle_capture(cap);
+            Some(None)
+        })
+        .ok()
+        .flatten();
+    if let Some(res) = from_tls {
+        return res;
+    }
+
+    match shard_remove(list_id)? {
+        ShardPodEntry::Sealed(stream, res) => Some((stream, res)),
+        ShardPodEntry::Active(mut cap) => {
+            if cap.fallback {
+                return None;
+            }
+            let stream = cap.stream.take()?;
+            if stream.is_empty() {
+                return None;
+            }
+            if !cap.sealed {
+                STATS_POD_RECORDED_LISTS.fetch_add(1, Ordering::Relaxed);
+            }
+            Some((stream, std::sync::Arc::new(std::mem::take(&mut cap.res))))
+        }
+        ShardPodEntry::Fallback => None,
     }
 }
 
@@ -774,19 +1203,7 @@ pub(crate) fn take_list_stream_with_res(
     if POD_FRAME_COMPILER_CACHE.load(Ordering::Relaxed) != 2 {
         return None;
     }
-    let mut guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
-    let entry = guard.as_mut()?.remove(&list_id)?;
-    if entry.fallback {
-        return None;
-    }
-    let stream = entry.stream?;
-    if stream.is_empty() {
-        return None;
-    }
-    if !entry.sealed {
-        STATS_POD_RECORDED_LISTS.fetch_add(1, Ordering::Relaxed);
-    }
-    Some((stream, std::sync::Arc::new(entry.res)))
+    take_list_stream_with_res_inner(list_id)
 }
 
 /// Checks whether `list_id` holds a non-fallback, non-empty captured POD stream.
@@ -795,11 +1212,33 @@ pub(crate) fn has_list_pod_stream(list_id: u64) -> bool {
     if POD_FRAME_COMPILER_CACHE.load(Ordering::Relaxed) != 2 {
         return false;
     }
-    let guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .as_ref()
-        .and_then(|m| m.get(&list_id))
-        .is_some_and(|e| !e.fallback && e.stream.as_ref().is_some_and(|s| !s.is_empty()))
+    let tls_state = TLS_POD_CACHE
+        .try_with(|cell| {
+            let cache = cell.borrow();
+            let slot_idx = cache.find_slot(list_id)?;
+            let (_, cap) = cache.slots[slot_idx].as_ref()?;
+            if cap.sealed {
+                return None;
+            }
+            Some(!cap.fallback && cap.stream.as_ref().is_some_and(|s| !s.is_empty()))
+        })
+        .ok()
+        .flatten();
+    if let Some(has) = tls_state {
+        return has;
+    }
+    let shard_idx = pod_shard_idx(list_id);
+    if POD_SHARD_COUNTS[shard_idx].load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let guard = pod_shard(shard_idx).lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref().and_then(|m| m.get(&list_id)) {
+        Some(ShardPodEntry::Sealed(_, _)) => true,
+        Some(ShardPodEntry::Active(e)) => {
+            !e.fallback && e.stream.as_ref().is_some_and(|s| !s.is_empty())
+        }
+        _ => false,
+    }
 }
 
 /// Convenience `HostList` accessors kept inside `frame_compiler` so `host.rs`
@@ -1560,8 +1999,9 @@ pub(crate) fn pod_record_texture_barriers(
             return false;
         }
     }
-    with_active_capture(list_id, queue_id, |entry| {
-        let mut packed = Vec::<D3D12_TEXTURE_BARRIER>::with_capacity(tex_barriers.len());
+    with_active_capture_and_scratch(list_id, queue_id, |entry, scratch| {
+        scratch.textures.clear();
+        scratch.textures.reserve(tex_barriers.len());
         for b in tex_barriers {
             let _ = entry.intern_resource(&b.resource);
             let sb = if (b.sync_before & sync_all) != 0 { sync_all } else { b.sync_before };
@@ -1570,7 +2010,7 @@ pub(crate) fn pod_record_texture_barriers(
             // `transmute_copy` borrows the raw COM pointer with zero `AddRef`
             // leak while `entry.res.resources` (interned above) holds the strong
             // COM ref pinned inside `Arc<PodReplayResources>` until `on_fence_land`.
-            packed.push(D3D12_TEXTURE_BARRIER {
+            scratch.textures.push(D3D12_TEXTURE_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
                 SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
                 AccessBefore: D3D12_BARRIER_ACCESS(b.acc_before as i32),
@@ -1592,17 +2032,182 @@ pub(crate) fn pod_record_texture_barriers(
         let stream = entry.ensure_stream(queue_id, list_id);
         let elem = std::mem::size_of::<D3D12_TEXTURE_BARRIER>();
         let raw = unsafe {
-            std::slice::from_raw_parts(packed.as_ptr().cast::<u8>(), packed.len() * elem)
+            std::slice::from_raw_parts(
+                scratch.textures.as_ptr().cast::<u8>(),
+                scratch.textures.len() * elem,
+            )
         };
         write_barrier_raw(
             &mut PodStreamWriter::new(stream),
-            packed.len() as u32,
+            scratch.textures.len() as u32,
             elem as u32,
             pod_replay::BARRIER_SCOPE_TEXTURE,
             raw,
         );
     });
     true
+}
+
+/// Zero-allocation direct capture of host-emitted Enhanced Barriers into `list_id`'s
+/// TLS POD capture using reusable scratch buffers and borrowed COM pointers (no heap
+/// `Vec` allocations and no transient COM `AddRef`/`Release` per barrier).
+#[inline(never)]
+pub(crate) fn pod_record_host_barriers(
+    list_id: u64,
+    queue_id: u32,
+    globals: &[crate::barriers::Global],
+    buffers: &[crate::barriers::Buffer],
+    textures: &[crate::barriers::Texture],
+) -> bool {
+    if !enabled() || (globals.is_empty() && buffers.is_empty() && textures.is_empty()) {
+        return true;
+    }
+    if is_list_fallback_fast(list_id) {
+        return true;
+    }
+    let sync_all = crate::barriers::SYNC_ALL;
+    let sync_copy = crate::barriers::SYNC_COPY;
+    let acc_common = crate::barriers::ACCESS_COMMON;
+
+    // Pre-validate buffers and textures with zero allocations so any fail-closed
+    // case exits cleanly without mutating the stream.
+    for b in buffers {
+        let (_, _, raw, _, _) = b.pod_fields();
+        if raw.is_null() {
+            return false;
+        }
+    }
+    for t in textures {
+        let (sync, access, _, raw, sub, _) = t.pod_fields();
+        if raw.is_null() || !is_valid_pod_tex_sub(sub) {
+            return false;
+        }
+        let sa = if (sync[1] & sync_all) != 0 { sync_all } else { sync[1] };
+        if (sa & sync_copy) != 0 && access[1] == acc_common {
+            return false;
+        }
+    }
+
+    let mut ok = true;
+    with_active_capture_and_scratch(list_id, queue_id, |entry, scratch| {
+        if !globals.is_empty() {
+            scratch.globals.clear();
+            scratch.globals.reserve(globals.len());
+            for g in globals {
+                let sb = if (g.sync[0] & sync_all) != 0 { sync_all } else { g.sync[0] };
+                let sa = if (g.sync[1] & sync_all) != 0 { sync_all } else { g.sync[1] };
+                scratch.globals.push(D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(g.access[0] as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(g.access[1] as i32),
+                });
+            }
+            let stream = entry.ensure_stream(queue_id, list_id);
+            let elem = std::mem::size_of::<D3D12_GLOBAL_BARRIER>();
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    scratch.globals.as_ptr().cast::<u8>(),
+                    scratch.globals.len() * elem,
+                )
+            };
+            write_barrier_raw(
+                &mut PodStreamWriter::new(stream),
+                scratch.globals.len() as u32,
+                elem as u32,
+                pod_replay::BARRIER_SCOPE_GLOBAL,
+                raw,
+            );
+        }
+        if !buffers.is_empty() {
+            scratch.buffers.clear();
+            scratch.buffers.reserve(buffers.len());
+            for b in buffers {
+                let (sync, access, raw, off, size) = b.pod_fields();
+                // SAFETY: barrier buffer resources are kept alive on `HostList` through submission.
+                let Some(res) = (unsafe { ID3D12Resource::from_raw_borrowed(&raw) }) else {
+                    ok = false;
+                    return;
+                };
+                let _ = entry.intern_resource(res);
+                let sb = if (sync[0] & sync_all) != 0 { sync_all } else { sync[0] };
+                let sa = if (sync[1] & sync_all) != 0 { sync_all } else { sync[1] };
+                scratch.buffers.push(D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(access[0] as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(access[1] as i32),
+                    pResource: unsafe { std::mem::transmute_copy(res) },
+                    Offset: off,
+                    Size: size,
+                });
+            }
+            let stream = entry.ensure_stream(queue_id, list_id);
+            let elem = std::mem::size_of::<D3D12_BUFFER_BARRIER>();
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    scratch.buffers.as_ptr().cast::<u8>(),
+                    scratch.buffers.len() * elem,
+                )
+            };
+            write_barrier_raw(
+                &mut PodStreamWriter::new(stream),
+                scratch.buffers.len() as u32,
+                elem as u32,
+                pod_replay::BARRIER_SCOPE_BUFFER,
+                raw,
+            );
+        }
+        if !textures.is_empty() {
+            scratch.textures.clear();
+            scratch.textures.reserve(textures.len());
+            for t in textures {
+                let (sync, access, layout, raw, sub, flags) = t.pod_fields();
+                // SAFETY: barrier texture resources are kept alive on `HostList` through submission.
+                let Some(res) = (unsafe { ID3D12Resource::from_raw_borrowed(&raw) }) else {
+                    ok = false;
+                    return;
+                };
+                let _ = entry.intern_resource(res);
+                let sb = if (sync[0] & sync_all) != 0 { sync_all } else { sync[0] };
+                let sa = if (sync[1] & sync_all) != 0 { sync_all } else { sync[1] };
+                scratch.textures.push(D3D12_TEXTURE_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(access[0] as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(access[1] as i32),
+                    LayoutBefore: D3D12_BARRIER_LAYOUT(layout[0] as i32),
+                    LayoutAfter: D3D12_BARRIER_LAYOUT(layout[1] as i32),
+                    pResource: unsafe { std::mem::transmute_copy(res) },
+                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                        IndexOrFirstMipLevel: sub[0],
+                        NumMipLevels: sub[1],
+                        FirstArraySlice: sub[2],
+                        NumArraySlices: sub[3],
+                        FirstPlane: sub[4],
+                        NumPlanes: sub[5],
+                    },
+                    Flags: D3D12_TEXTURE_BARRIER_FLAGS(flags as i32),
+                });
+            }
+            let stream = entry.ensure_stream(queue_id, list_id);
+            let elem = std::mem::size_of::<D3D12_TEXTURE_BARRIER>();
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    scratch.textures.as_ptr().cast::<u8>(),
+                    scratch.textures.len() * elem,
+                )
+            };
+            write_barrier_raw(
+                &mut PodStreamWriter::new(stream),
+                scratch.textures.len() as u32,
+                elem as u32,
+                pod_replay::BARRIER_SCOPE_TEXTURE,
+                raw,
+            );
+        }
+    });
+    ok
 }
 
 #[inline(always)]
@@ -1651,7 +2256,7 @@ pub(crate) fn pod_record_enhanced_barriers(
     if !enabled() || (globals.is_empty() && buffer_barriers.is_empty()) {
         return;
     }
-    with_active_capture(list_id, queue_id, |entry| {
+    with_active_capture_and_scratch(list_id, queue_id, |entry, scratch| {
         if !globals.is_empty() {
             let stream = entry.ensure_stream(queue_id, list_id);
             let elem = std::mem::size_of::<D3D12_GLOBAL_BARRIER>();
@@ -1667,7 +2272,8 @@ pub(crate) fn pod_record_enhanced_barriers(
             );
         }
         if !buffer_barriers.is_empty() {
-            let mut packed = Vec::<D3D12_BUFFER_BARRIER>::with_capacity(buffer_barriers.len());
+            scratch.buffers.clear();
+            scratch.buffers.reserve(buffer_barriers.len());
             for (res, sync_b, sync_a, acc_b, acc_a, offset, size) in buffer_barriers {
                 let _ = entry.intern_resource(res);
                 // SAFETY: `pResource` is `ManuallyDrop<Option<ID3D12Resource>>`;
@@ -1675,7 +2281,7 @@ pub(crate) fn pod_record_enhanced_barriers(
                 // leak while `entry.res.resources` (interned above) holds the
                 // strong COM ref pinned inside `Arc<PodReplayResources>` until
                 // `on_fence_land`.
-                packed.push(D3D12_BUFFER_BARRIER {
+                scratch.buffers.push(D3D12_BUFFER_BARRIER {
                     SyncBefore: D3D12_BARRIER_SYNC(*sync_b as i32),
                     SyncAfter: D3D12_BARRIER_SYNC(*sync_a as i32),
                     AccessBefore: D3D12_BARRIER_ACCESS(*acc_b as i32),
@@ -1688,11 +2294,14 @@ pub(crate) fn pod_record_enhanced_barriers(
             let stream = entry.ensure_stream(queue_id, list_id);
             let elem = std::mem::size_of::<D3D12_BUFFER_BARRIER>();
             let raw = unsafe {
-                std::slice::from_raw_parts(packed.as_ptr().cast::<u8>(), packed.len() * elem)
+                std::slice::from_raw_parts(
+                    scratch.buffers.as_ptr().cast::<u8>(),
+                    scratch.buffers.len() * elem,
+                )
             };
             write_barrier_raw(
                 &mut PodStreamWriter::new(stream),
-                packed.len() as u32,
+                scratch.buffers.len() as u32,
                 elem as u32,
                 pod_replay::BARRIER_SCOPE_BUFFER,
                 raw,
@@ -4367,12 +4976,7 @@ mod tests {
     fn take_list_stream_with_res_for_test(
         list_id: u64,
     ) -> Option<(PodStream, std::sync::Arc<PodReplayResources>)> {
-        let mut guard = pod_shard(list_id).lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.as_mut()?.remove(&list_id)?;
-        if entry.fallback {
-            return None;
-        }
-        Some((entry.stream?, std::sync::Arc::new(entry.res)))
+        take_list_stream_with_res_inner(list_id)
     }
 
     #[test]
