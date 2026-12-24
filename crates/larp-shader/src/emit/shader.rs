@@ -2063,6 +2063,9 @@ impl Shader {
         {
             self.m.skip_empty_edges();
         }
+        if !opt_summary.had_fold_and_dead && super::loop_guard_break_enabled() {
+            self.m.break_loop_guard_aborts();
+        }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         // On native Windows AMD D3D12 (`host_native_amd`), skip extra multi-latch

@@ -62,12 +62,14 @@ mod flm_bounds;
 mod float_fast;
 pub(crate) mod foliage_mesh;
 mod fpclass;
+mod fuse_cbuffer_rows;
 mod gfx_flow;
 mod guarded;
 mod guarded_facts;
 mod half_lanes;
 pub(in crate::emit) mod hot4k;
 mod lanes;
+mod loop_guard_break;
 mod mesh_fold_v2;
 pub(super) mod pressure;
 mod revert;
@@ -79,6 +81,7 @@ mod trial;
 mod two_wave;
 pub(in crate::emit) mod use_recompute;
 mod values;
+mod wavec_barriers;
 mod widen;
 
 pub(crate) use values::place_values;
@@ -253,6 +256,39 @@ static SM120_PICKS_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 static CERTAIN_LOADS_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static USE_RECOMPUTE_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RETIRED_PINS_LOGGED: std::sync::Once = std::sync::Once::new();
+
+static WAVEC_BARRIERS_REMOVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WAVEC_LDS_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CBUFFER_ROWS_FUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOOP_GUARD_BREAKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVEC_IR_STAGE0_LOGGED: std::sync::Once = std::sync::Once::new();
+
+pub(super) fn record_wavec_barriers_removed(n: u64) {
+    WAVEC_BARRIERS_REMOVED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn record_wavec_lds_trimmed(n: u64) {
+    WAVEC_LDS_TRIMMED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn record_cbuffer_rows_fused(n: u64) {
+    CBUFFER_ROWS_FUSED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn record_loop_guard_breaks(n: u64) {
+    LOOP_GUARD_BREAKS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns `(wavec_barriers_removed, wavec_lds_trimmed, cbuffer_rows_fused, loop_guard_breaks)`.
+pub fn wavec_ir_stage0_stats() -> (u64, u64, u64, u64) {
+    (
+        WAVEC_BARRIERS_REMOVED.load(std::sync::atomic::Ordering::Relaxed),
+        WAVEC_LDS_TRIMMED.load(std::sync::atomic::Ordering::Relaxed),
+        CBUFFER_ROWS_FUSED.load(std::sync::atomic::Ordering::Relaxed),
+        LOOP_GUARD_BREAKS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
 
 pub fn opt_stage0_stats() -> (u64, u64, u64) {
     (
@@ -528,6 +564,7 @@ pub(crate) struct OptSummary {
     #[allow(dead_code)]
     pub peak_predicates: usize,
     pub has_rt_proceed: bool,
+    pub had_fold_and_dead: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2279,6 +2316,9 @@ impl Module {
                     changed |= p.run(self, "factor_select_i1", Self::factor_select_i1);
                 }
                 changed |= p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
+                if passes & WIDE != 0 && crate::emit::fuse_cbuffer_rows_enabled() {
+                    changed |= p.run(self, "fuse_cbuffer_rows", |m| m.fuse_cbuffer_rows(true));
+                }
                 let rev_mask = revert::revert_mask();
                 if passes & FOLD != 0 && rev_mask != 0 {
                     // After merge: shared subexpressions are deduplicated so exact
@@ -2406,6 +2446,9 @@ impl Module {
             if cfg.wide_shifted_loads {
                 wide_changed |= p.run(self, "reassociate_aligned_add_or", Self::reassociate_aligned_add_or);
             }
+            if crate::emit::fuse_cbuffer_rows_enabled() {
+                wide_changed |= p.run(self, "fuse_cbuffer_rows", |m| m.fuse_cbuffer_rows(true));
+            }
             wide_changed |= p.run(self, "coalesce_raw_loads", Self::coalesce_raw_loads);
             if wide_changed {
                 cfg_cache.invalidate_values();
@@ -2464,6 +2507,13 @@ impl Module {
                     break;
                 }
             }
+        }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD)
+            && crate::emit::loop_guard_break_enabled()
+            && !self.blocks.is_empty()
+            && p.run(self, "break_loop_guard_aborts", Self::break_loop_guard_aborts)
+        {
+            cfg_cache.invalidate_cfg();
         }
         // Strictly sound 0-ULP FLM3 legacy-mul guard removal and post-guard FMad fusion
         // (`57-larp-more-better` `v0.8.1`, GPL-3.0-or-later; `LARP_FLM3`, default ON).
@@ -2605,6 +2655,49 @@ impl Module {
                     d2_changed |= p.run(self, "pass_deschoist", |m| m.pass_deschoist(ctx, pv2));
                 } else {
                     d2_changed |= p.run(self, "deschoist_merge_srv_loads", |m| m.deschoist_merge_srv_loads(ctx));
+                }
+            }
+            if crate::emit::wavec_barriers_enabled()
+                && passes & BARRIER != 0
+                && ctx.is_compute
+                && ctx.host_wave == 32
+                && !self.lane_pairs
+                && p.run(self, "pass_wavec_barriers", |m| m.pass_wavec_barriers(ctx))
+            {
+                d2_changed = true;
+                cfg_cache.invalidate_cfg();
+                if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                    for _ in 0..3 {
+                        let mut c =
+                            p.run(self, "merge", |m| m.merge_cached(passes, cfg, &mut cfg_cache));
+                        let mut c_cfg = false;
+                        if passes & FOLD != 0 {
+                            let pruned = p.run(self, "prune", Self::prune);
+                            c_cfg |= pruned;
+                            c |= pruned;
+                            if passes & DEAD != 0 {
+                                p.run(self, "drop_dead_insts", |m| {
+                                    m.drop_dead_insts_cached(&mut cfg_cache)
+                                });
+                            }
+                            let simplified = p.run(self, "simplify_cfg", |m| m.simplify_cfg(None));
+                            c_cfg |= simplified;
+                            c |= simplified;
+                        }
+                        if c_cfg {
+                            cfg_cache.invalidate_cfg();
+                        } else if c {
+                            cfg_cache.invalidate_values();
+                        }
+                        if !c {
+                            break;
+                        }
+                    }
+                }
+                if p.run(self, "pass_wavec_barriers_post", |m| {
+                    m.pass_wavec_barriers_post(ctx)
+                }) {
+                    cfg_cache.invalidate_cfg();
                 }
             }
             if passes & BARRIER != 0 {
@@ -2892,6 +2985,15 @@ impl Module {
             // declaration is invalid even when instruction DCE is disabled.
             p.run(self, "drop_unused_functions", Self::drop_unused_functions);
         }
+        if crate::emit::wavec_barriers_enabled()
+            && passes & BARRIER != 0
+            && ctx.is_compute
+            && ctx.host_wave == 32
+            && !self.lane_pairs
+            && !self.blocks.is_empty()
+        {
+            p.run(self, "trim_wave32_lds", |m| m.trim_wave32_lds(ctx));
+        }
         // W16B-3 (`01-vodka` `643a8c3`, adapted from #1566 by @rison1337):
         // after every pass that moves or merges a value, so that the gradients
         // stay at the join they are made in.
@@ -2931,12 +3033,21 @@ impl Module {
                 ));
             });
         }
+        let (wb_rem, wb_lds, cbv_fused, lg_brk) = wavec_ir_stage0_stats();
+        if wb_rem != 0 || wb_lds != 0 || cbv_fused != 0 || lg_brk != 0 {
+            WAVEC_IR_STAGE0_LOGGED.call_once(|| {
+                larp_core::out::stderr(format_args!(
+                    "larp-shader: stage0 wavec_barriers_removed={wb_rem} wavec_lds_trimmed={wb_lds} cbuffer_rows_fused={cbv_fused} loop_guard_breaks={lg_brk}\n"
+                ));
+            });
+        }
         (
             OptSummary {
                 used_sink_remat,
                 est_vgprs: pressure.est_vgprs,
                 peak_predicates: pressure.peak_predicates,
                 has_rt_proceed: pressure.has_rt_proceed,
+                had_fold_and_dead: passes & (FOLD | DEAD) == (FOLD | DEAD),
             },
             placed,
         )

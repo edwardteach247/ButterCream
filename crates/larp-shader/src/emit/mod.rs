@@ -687,6 +687,76 @@ pub(crate) fn shader_d2() -> bool {
         .unwrap_or_else(|| !amd::is_rdna2_or_3())
 }
 
+thread_local! {
+    static WAVEC_BARRIERS_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static FUSE_CBUFFER_ROWS_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static LOOP_GUARD_BREAK_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_WAVEC_BARRIERS` (`57-larp-more-better` `v0.8.1`, `GPL-3.0-or-later`):
+/// Wave32 compute barrier elimination, serial-LDS parallelization, and
+/// `trim_wave32_lds`. Default ON; `=0`/`off`/`false`/`no` disables.
+/// Always additionally gated on `ctx.is_compute && ctx.host_wave == 32 && !lane_pairs`.
+pub fn wavec_barriers_enabled() -> bool {
+    if let Some(v) = WAVEC_BARRIERS_OVR.with(|c| c.get()) {
+        return v;
+    }
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| parse_bool_env_opt("LARP_WAVEC_BARRIERS"))
+        .unwrap_or(true)
+}
+
+#[cfg(test)]
+pub(crate) fn with_wavec_barriers<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = WAVEC_BARRIERS_OVR.with(|c| c.replace(Some(on)));
+    let out = f();
+    WAVEC_BARRIERS_OVR.with(|c| c.set(prev));
+    out
+}
+
+/// `LARP_FUSE_CBUFFER_ROWS` (`57-larp-more-better` `v0.8.1`, `GPL-3.0-or-later`):
+/// 16-byte-aligned `dx.op.cbufferLoadLegacy.*` row-load CSE and dword-lane extract
+/// folding. Default ON; `=0`/`off`/`false`/`no` disables.
+pub fn fuse_cbuffer_rows_enabled() -> bool {
+    if let Some(v) = FUSE_CBUFFER_ROWS_OVR.with(|c| c.get()) {
+        return v;
+    }
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| parse_bool_env_opt("LARP_FUSE_CBUFFER_ROWS"))
+        .unwrap_or(true)
+}
+
+#[cfg(test)]
+pub(crate) fn with_fuse_cbuffer_rows<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = FUSE_CBUFFER_ROWS_OVR.with(|c| c.replace(Some(on)));
+    let out = f();
+    FUSE_CBUFFER_ROWS_OVR.with(|c| c.set(prev));
+    out
+}
+
+/// `LARP_LOOP_GUARD_BREAK` (`57-larp-more-better` `v0.8.1`, `GPL-3.0-or-later`):
+/// redirects `LOOP_LIMIT` guard aborts to the loop's post-loop merge before
+/// `single_latches()`. Default ON; `=0`/`off`/`false`/`no` disables.
+pub fn loop_guard_break_enabled() -> bool {
+    if let Some(v) = LOOP_GUARD_BREAK_OVR.with(|c| c.get()) {
+        return v;
+    }
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| parse_bool_env_opt("LARP_LOOP_GUARD_BREAK"))
+        .unwrap_or(true)
+}
+
+#[cfg(test)]
+pub(crate) fn with_loop_guard_break<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = LOOP_GUARD_BREAK_OVR.with(|c| c.replace(Some(on)));
+    let out = f();
+    LOOP_GUARD_BREAK_OVR.with(|c| c.set(prev));
+    out
+}
+
 /// `LARP_MESH_DECL_BOUNDS` (`Mangrove` DC-ARCH-1): statically lower declared
 /// mesh `PSV0` maxima (`max_vertices`, `max_primitives`) to proven `GS_ALLOC_REQ`
 /// `M0` upper bounds. Default ON; `0`/`off`/`false`/`no` disables.
