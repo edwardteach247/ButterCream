@@ -47,24 +47,33 @@ pub(crate) use larp_ir_cmd::{
 };
 
 // ---------------------------------------------------------------------------
-// Feature gate (`LARP_POD_FRAME_COMPILER=0|1`, default ON; `=0` kill-switch)
+// Feature gate (`LARP_POD_FRAME_COMPILER=0|1`, default OFF — Bucket 2 prereq)
 // ---------------------------------------------------------------------------
+//
+// Bucket 2 triage (`b668f097` Stage 1 `uProf` + `CardTimes`): TLS capture cache
+// cut POD recording CPU 5.4x (`1.45% -> 0.27%`), but while dual native COM
+// recording remains on workers (`CmdSink` pending) and `fb_tex`/`fb_ind` still
+// reject ~73% of gameplay lists (`logical 207 -> physical 190.5`), synchronous
+// submit-thread replay still costs `-4.05 FPS` on `infgpu` and `+1.41 ms`
+// `between lists` on `1440p`. Kept opt-in (`LARP_POD_FRAME_COMPILER=1`, 100%
+// TDR-free and `12/12` `visual-guard` PASS) until `CmdSink` removes dual-COM.
 
 static POD_FRAME_COMPILER_CACHE: AtomicU8 = AtomicU8::new(0);
 
 fn parse_enabled_flag(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw.map(str::trim),
         Some(v)
-            if v == "0"
-                || v.eq_ignore_ascii_case("false")
-                || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("no")
+            if v == "1"
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("yes")
     )
 }
 
-/// Feature gate `LARP_POD_FRAME_COMPILER=0|1` (default ON for Stage 0 / zero-fallback
-/// POD execution; pass `=0` as burn-in kill-switch for paired `A-B-A-B` testing).
+/// Feature gate `LARP_POD_FRAME_COMPILER=0|1` (default OFF — Bucket 2 prereq
+/// parked opt-in until `CmdSink` removes dual worker COM recording; pass `=1`
+/// to enable zero-mutex TLS POD capture + replay).
 #[inline(always)]
 pub(crate) fn enabled() -> bool {
     match POD_FRAME_COMPILER_CACHE.load(Ordering::Relaxed) {
@@ -4669,11 +4678,12 @@ mod tests {
     }
 
     #[test]
-    fn env_flag_defaults_on_and_respects_kill_switch() {
-        assert!(parse_enabled_flag(None));
+    fn env_flag_defaults_off_and_respects_opt_in() {
+        assert!(!parse_enabled_flag(None));
         assert!(parse_enabled_flag(Some("1")));
         assert!(parse_enabled_flag(Some(" TRUE ")));
         assert!(parse_enabled_flag(Some("on")));
+        assert!(parse_enabled_flag(Some("YES")));
         assert!(!parse_enabled_flag(Some("0")));
         assert!(!parse_enabled_flag(Some("false")));
         assert!(!parse_enabled_flag(Some("off")));
