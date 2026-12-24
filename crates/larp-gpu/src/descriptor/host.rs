@@ -3261,6 +3261,7 @@ impl HostHeap {
     #[inline(never)]
     fn heap_view_init(&self, address: u64, size: u32) -> Option<u64> {
         use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        crate::heapfeed::set_draw_l0_routed(true);
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
             (address >= start

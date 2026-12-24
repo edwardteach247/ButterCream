@@ -508,6 +508,7 @@ dependencies = [
  "larp-formats",
  "larp-ir-cmd",
  "larp-pipeline",
+ "larp-rendergraph",
  "larp-shader",
  "larp-tracy",
  "memchr",

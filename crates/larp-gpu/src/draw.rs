@@ -2382,7 +2382,9 @@ impl Memo {
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
         let _ = asker;
-        if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
+        if !crate::heapfeed::overlaps_l0_subrange(address, len)
+            && let Some(fed) = crate::heapfeed::copy_holding(address, len)
+        {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_FED, 1);
@@ -5565,7 +5567,9 @@ fn table_constants(
     // copies). The ask for its refresh moves no bytes: the submission reads
     // it as the list's read of that memory.
     #[cfg(not(feature = "diagnostics"))]
-    if let Some(shadow) = crate::heapfeed::copy_holding(address, u64::from(size)) {
+    if !crate::heapfeed::overlaps_l0_subrange(address, u64::from(size))
+        && let Some(shadow) = crate::heapfeed::copy_holding(address, u64::from(size))
+    {
         if let Some(units) = host.heap_view(address, size) {
             hold_fed_list(list, fed_held_list, shadow, address, u64::from(size), Who::TableCbv);
             return Some(Constants::InHeap(units));
@@ -5578,7 +5582,8 @@ fn table_constants(
         }
     }
     #[cfg(feature = "diagnostics")]
-    if crate::heapfeed::holds(address, u64::from(size))
+    if !crate::heapfeed::overlaps_l0_subrange(address, u64::from(size))
+        && crate::heapfeed::holds(address, u64::from(size))
         && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
         && shadow.fed()
     {
@@ -13903,8 +13908,12 @@ impl State {
         use larp_shader::emit::{DirectPlan, DirectSource, direct_plan};
         let (width, gpu, offset, source) = match at {
             Constants::InHeap(units) => {
-                let (w, g) = crate::heapfeed::card_buffer_meta()?;
-                (w, g, u64::from(units) * 16, DirectSource::Heap)
+                if let Some((w, g)) = crate::heapfeed::l0_direct_place(address as usize, size as usize) {
+                    (w, g, 0, DirectSource::Heap)
+                } else {
+                    let (w, g) = crate::heapfeed::card_buffer_meta()?;
+                    (w, g, u64::from(units) * 16, DirectSource::Heap)
+                }
             }
             Constants::Card(_, offset, g, w) => (w, g, offset, DirectSource::Card),
             Constants::Scratch(_, offset, g, w) => (w, g, offset, DirectSource::Cpu),
@@ -20995,6 +21004,7 @@ impl State {
         let fed_ok = if !built.has_fed_heap_ref || self.fed_held_list == list_id {
             true
         } else if let Some((start, _)) = host.heap_view_range()
+            && !crate::heapfeed::overlaps_l0_subrange(start, 16)
             && let Some(copy) = crate::heapfeed::copy_holding(start, 16)
         {
             hold_fed_list(list, &mut self.fed_held_list, copy, start, 16, Who::TableCbv);
@@ -30563,6 +30573,9 @@ fn bytes_word_hold_slow(
     len: u32,
     units: u32,
 ) -> Option<u32> {
+    if crate::heapfeed::overlaps_l0_subrange(at, u64::from(len)) {
+        return None;
+    }
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     hold_fed_list(list, fed_held_list, copy, at, u64::from(len), Who::TableSrv);
     Some(larp_shader::emit::BYTES_IN_HEAP | units)
@@ -30583,6 +30596,9 @@ fn bytes_word_from_range_ctx(
         return None;
     }
     let (at, len) = crate::descriptor::stage::carried_bytes_with_placed(r, placed_active)?;
+    if crate::heapfeed::overlaps_l0_subrange(at, u64::from(len)) {
+        return None;
+    }
     let srv = kind == ResourceType::Srv;
     let units = if let Some((start, end)) = hv_range {
         if at >= start && at + u64::from(len) <= end {
