@@ -6454,6 +6454,182 @@ pub(crate) fn private_resident() -> u64 {
 /// draws nothing at seconds per frame.
 static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
 
+/// Maximum number of in-flight command lists whose culprit pipelines are
+/// persisted before querying `GetDeviceRemovedReason()` (`01-vodka` `047b9202`,
+/// `GPL-3.0-or-later`).
+pub(super) const LISTS_NAMED: usize = 64;
+
+/// How device removal was detected (`check_removal`).
+#[derive(Debug)]
+pub(super) enum Removal {
+    /// A queue fence already read `u64::MAX` (proves removal even if
+    /// `GetDeviceRemovedReason()` hangs or returns `Ok(())`).
+    Fence,
+    /// `GetDeviceRemovedReason()` returned an explicit error.
+    Driver(windows::core::Error),
+}
+
+/// Checks fence completion first (`u64::MAX` proves removal without touching a
+/// potentially wedged `GetDeviceRemovedReason()` call); queries the driver only
+/// when fences still look normal (`01-vodka` `047b9202`, `GPL-3.0-or-later`).
+pub(super) fn check_removal(
+    completed: [u64; 2],
+    query: impl FnOnce() -> windows::core::Result<()>,
+) -> Option<Removal> {
+    if completed.contains(&u64::MAX) {
+        Some(Removal::Fence)
+    } else {
+        query().err().map(Removal::Driver)
+    }
+}
+
+/// Persists up to `LISTS_NAMED` culprit pipeline lists (capped at 12 KiB) via
+/// `save` BEFORE calling `query` (`GetDeviceRemovedReason()`), holding zero
+/// locks across either call (`01-vodka` `047b9202`, `GPL-3.0-or-later`).
+#[cold]
+pub(super) fn persist_culprits_before_removal_query(
+    label: &str,
+    removed: Removal,
+    pipelines: impl IntoIterator<Item = Option<Vec<String>>>,
+    save: impl FnOnce(&str),
+    query: impl FnOnce() -> windows::core::Result<()>,
+) -> windows::core::Error {
+    use std::fmt::Write;
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+    const LIMIT: usize = 12 << 10;
+    let mut report = label.to_owned();
+    let mut any = false;
+    for (i, names) in pipelines.into_iter().take(LISTS_NAMED).enumerate() {
+        any = true;
+        match names {
+            Some(list) => {
+                let _ = write!(report, "; list {i} pipelines {list:?}");
+            }
+            None => {
+                let _ = write!(report, "; list {i} pipelines (busy)");
+            }
+        }
+        if report.len() > LIMIT {
+            let mut end = LIMIT;
+            while !report.is_char_boundary(end) {
+                end -= 1;
+            }
+            report.truncate(end);
+            report.push_str(" (cut)");
+            break;
+        }
+    }
+    if any {
+        save(&report);
+    }
+    match removed {
+        Removal::Driver(reason) => reason,
+        Removal::Fence => query()
+            .err()
+            .unwrap_or_else(|| windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_REMOVED)),
+    }
+}
+
+/// Non-blocking snapshot of up to `LISTS_NAMED` in-flight culprit pipeline
+/// lists across `QUEUE_RINGS`, persisted via `save_failure_line` with zero
+/// locks held before querying `GetDeviceRemovedReason()`.
+#[cold]
+pub(super) fn persist_in_flight_culprits_before_query(
+    host: &Host,
+    label: &str,
+    removed: Removal,
+) -> windows::core::Error {
+    let mut pipelines: Vec<Option<Vec<String>>> = Vec::new();
+    for ring in &QUEUE_RINGS {
+        if pipelines.len() >= LISTS_NAMED {
+            break;
+        }
+        let remaining = LISTS_NAMED - pipelines.len();
+        if let Some(mut chunk) = ring.with_flights_diag(|flights| {
+            flights
+                .iter()
+                .flat_map(|f| {
+                    f.order
+                        .iter()
+                        .filter_map(|&i| f.lists.get(i).and_then(crate::list::Detached::as_host))
+                })
+                .take(remaining)
+                .map(HostList::try_pipeline_names)
+                .collect::<Vec<_>>()
+        }) {
+            pipelines.append(&mut chunk);
+        }
+    }
+    persist_culprits_before_removal_query(
+        label,
+        removed,
+        pipelines,
+        save_failure_line,
+        || removed_reason(&host.device),
+    )
+}
+
+#[cfg(test)]
+mod removal_order_tests {
+    use super::{LISTS_NAMED, Removal, check_removal, persist_culprits_before_removal_query};
+    use std::cell::RefCell;
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED};
+
+    #[test]
+    fn fence_max_defers_driver_query_and_normal_fences_still_probe() {
+        for completed in [[u64::MAX, 1], [1, u64::MAX], [u64::MAX; 2]] {
+            assert!(matches!(
+                check_removal(completed, || panic!("GetDeviceRemovedReason must not run before save")),
+                Some(Removal::Fence)
+            ));
+        }
+        assert!(check_removal([1, 2], || Ok(())).is_none());
+        let hung = windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_HUNG);
+        assert!(matches!(check_removal([1, 2], || Err(hung)), Some(Removal::Driver(_))));
+    }
+
+    #[test]
+    fn persists_culprit_pipelines_before_calling_removal_query() {
+        let events = RefCell::new(Vec::<String>::new());
+        let removed = check_removal([0, u64::MAX], || panic!("early query")).unwrap();
+        let pipelines = vec![
+            Some(vec!["pipe_a".to_owned(), "pipe_b".to_owned()]),
+            None,
+        ];
+        let err = persist_culprits_before_removal_query(
+            "card wait: fence (1000 ms)",
+            removed,
+            pipelines,
+            |saved| events.borrow_mut().push(format!("save:{saved}")),
+            || {
+                events.borrow_mut().push("query".to_owned());
+                Ok(())
+            },
+        );
+        assert_eq!(err.code(), DXGI_ERROR_DEVICE_REMOVED);
+        let log = events.into_inner();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].starts_with("save:card wait: fence (1000 ms); list 0 pipelines [\"pipe_a\", \"pipe_b\"]; list 1 pipelines (busy)"), "{log:?}");
+        assert_eq!(log[1], "query");
+    }
+
+    #[test]
+    fn caps_persisted_lists_at_lists_named() {
+        let mut saved = String::new();
+        let many = (0..(LISTS_NAMED + 10)).map(|i| Some(vec![format!("p{i}")]));
+        let err = persist_culprits_before_removal_query(
+            "relay",
+            Removal::Fence,
+            many,
+            |text| saved = text.to_owned(),
+            || Err(windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_HUNG)),
+        );
+        assert_eq!(err.code(), DXGI_ERROR_DEVICE_HUNG);
+        assert!(saved.contains(&format!("list {} pipelines", LISTS_NAMED - 1)));
+        assert!(!saved.contains(&format!("list {LISTS_NAMED} pipelines")));
+    }
+}
+
 /// Logs the initial host-failure claim immediately before deeper driver calls
 /// (`W17A-5`, `host_ending::claim` / `claim_with`).
 fn save_failure_line(what: &str) {
@@ -8612,6 +8788,14 @@ impl<T> FastMutex<T> {
     }
 
     #[inline(always)]
+    pub(crate) fn try_lock(&self) -> Option<FastMutexGuard<'_, T>> {
+        self.state
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+            .then_some(FastMutexGuard { lock: self })
+    }
+
+    #[inline(always)]
     pub(crate) fn lock(&self) -> FastMutexGuard<'_, T> {
         if self
             .state
@@ -8749,6 +8933,26 @@ pub(crate) fn intern_pipe_name(name: &str) -> u32 {
     table.names.push(owned.clone());
     table.by_str.insert(owned, id);
     id
+}
+
+/// Non-blocking lookup of interned pipeline names (`None` if `PIPE_NAME_TABLE` is contended).
+fn try_resolve_pipe_names(ids: &[u32]) -> Option<Vec<String>> {
+    if ids.is_empty() {
+        return Some(Vec::new());
+    }
+    let guard = PIPE_NAME_TABLE.try_read().ok()?;
+    let Some(table) = guard.as_ref() else {
+        return Some(Vec::new());
+    };
+    let mut set = std::collections::BTreeSet::new();
+    for &id in ids {
+        if let Some(idx) = id.checked_sub(1)
+            && let Some(s) = table.names.get(idx as usize)
+        {
+            set.insert(s.clone());
+        }
+    }
+    Some(set.into_iter().collect())
 }
 
 /// Cold-path lookup of interned pipeline names for slow-submission / DRED reports.
@@ -18809,7 +19013,7 @@ fn relay_worker() {
         sendprep::maybe_log_spsc_stats();
         // SAFETY: plain queries.
         let raw_completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-        if raw_completed.contains(&u64::MAX) && removed_reason(&host.device).is_err() {
+        if let Some(removed) = check_removal(raw_completed, || Ok(())) {
             let mut flights: Vec<*const Flight> = Vec::new();
             for ring in &QUEUE_RINGS {
                 ring.for_each_consumer(|f| flights.push(f as *const Flight));
@@ -18820,10 +19024,22 @@ fn relay_worker() {
                 .iter()
                 .flat_map(|f| f.order.iter().filter_map(|&i| f.lists.get(i).and_then(crate::list::Detached::as_host)))
                 .collect();
-            fail(format_args!(
-                "host GPU device removed while {} flights ({} lists) were in flight{}{}",
+            let label = format!(
+                "host GPU device removed while {} flights ({} lists) were in flight",
                 flight_refs.len(),
-                runs.len(),
+                runs.len()
+            );
+            let pipelines: Vec<Option<Vec<String>>> =
+                runs.iter().take(LISTS_NAMED).map(|r| r.try_pipeline_names()).collect();
+            let reason = persist_culprits_before_removal_query(
+                &label,
+                removed,
+                pipelines,
+                save_failure_line,
+                || removed_reason(&host.device),
+            );
+            fail(format_args!(
+                "{label} ({reason}){}{}",
                 host.removal_data(&runs),
                 last_notes(&runs)
             ));
@@ -34982,6 +35198,27 @@ impl HostList {
             drop(deferred);
             self.has_deferred_any.store(true, Ordering::Release);
         }
+    }
+
+    /// Non-blocking snapshot of pipeline names bound by this list (`None` if
+    /// `deferred` or `PIPE_NAME_TABLE` is contended; safe during device removal).
+    fn try_pipeline_names(&self) -> Option<Vec<String>> {
+        let mut ids = [0u32; PIPE_RING];
+        let mut count = 0usize;
+        if self.has_deferred_any.load(Ordering::Acquire) {
+            let deferred = self.deferred.try_lock()?;
+            count = deferred.pipe_ids.len().min(PIPE_RING);
+            ids[..count].copy_from_slice(&deferred.pipe_ids[..count]);
+        }
+        if count == 0
+            && let Some(cache) = self.record_cache.peek()
+        {
+            count = (cache.pipe_count.load(Ordering::Relaxed) as usize).min(PIPE_RING);
+            for (dst, src) in ids[..count].iter_mut().zip(&cache.pipe_ids[..count]) {
+                *dst = src.load(Ordering::Relaxed);
+            }
+        }
+        try_resolve_pipe_names(&ids[..count])
     }
 
     /// Cold-path sorted set of pipeline names bound by this list (for slow-submission / DRED reports).

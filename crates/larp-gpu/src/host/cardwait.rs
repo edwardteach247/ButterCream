@@ -182,16 +182,24 @@ pub(super) fn wait(event: HANDLE, what: &'static str) {
         super::maybe_feed_card_wait_watchdog(elapsed);
         let mut reached = [0u64; 2];
         if let Some(host) = super::host_if_initialized() {
-            // SAFETY: plain device-status query.
-            if let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() } {
+            // SAFETY: plain queries of our fences; check `u64::MAX` before
+            // `GetDeviceRemovedReason()` so culprit pipelines are persisted
+            // even if the driver query hangs (`01-vodka` `047b9202`, `GPL-3.0-or-later`).
+            reached = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+            if let Some(removed) =
+                super::check_removal(reached, || super::removed_reason(&host.device))
+            {
                 let ms = elapsed.as_millis() as u64;
+                let reason = super::persist_in_flight_culprits_before_query(
+                    host,
+                    &format!("card wait: {what} ({ms} ms)"),
+                    removed,
+                );
                 tracing::error!(what, ms, error = %reason, "card wait: host device removed while waiting");
                 super::fail(format_args!(
                     "card wait: host device removed ({reason}) while waiting on {what} ({ms} ms)"
                 ));
             }
-            // SAFETY: plain queries of our fences.
-            reached = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
         }
         let stands = stood.slice(took(), reached, bound_s);
         place.note(stood.still);

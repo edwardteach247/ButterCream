@@ -39,6 +39,54 @@ struct MeshCode {
     pixel: Option<Vec<u8>>,
 }
 
+/// The cable mesh program (`MSNC_VS_Cable`). The title asks for conservative
+/// rasterization in one of its pipelines (with pixel shader `d42a2d8a9d2c954a`),
+/// which hangs native Windows RDNA 3 drivers (`02-larpcity` `da72b5c54`,
+/// `GPL-3.0-or-later`; finding by DominickDuh, switch by hombagay, RDNA 3
+/// default + cache key by CJWLai-poem).
+const CABLE_MESH: &str = "38ad582f523fd7cf";
+
+/// Parses `LARP_MESH_CONSERVATIVE`: `1/on/true/yes` -> `Some(true)` (keep on
+/// every card), `0/off/false/no` -> `Some(false)` (off for every mesh pipeline),
+/// unset/empty -> `None` (default: off for `CABLE_MESH` on native Windows RDNA 3).
+fn parse_mesh_conservative(raw: Option<&str>) -> Option<bool> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        other => {
+            tracing::warn!(value = other, "ignoring unknown LARP_MESH_CONSERVATIVE value");
+            None
+        }
+    }
+}
+
+/// Whether a mesh pipeline of mesh program `mesh` is made without conservative
+/// rasterization (`02-larpcity` `da72b5c54`, `GPL-3.0-or-later`).
+fn conservative_left_out(asked: Option<bool>, rdna3: bool, mesh: &str) -> bool {
+    asked.map_or_else(|| rdna3 && mesh.eq_ignore_ascii_case(CABLE_MESH), |keep| !keep)
+}
+
+/// Adjusts a mesh pipeline's rasterizer state and cache-key state suffix when
+/// conservative rasterization is disabled so modified pipelines never share a
+/// disk cache entry with unmodified ones (`02-larpcity` `da72b5c54`, `GPL-3.0-or-later`).
+fn mesh_raster(
+    mut raster: D3D12_RASTERIZER_DESC,
+    mut state: String,
+    leave_out: bool,
+) -> (D3D12_RASTERIZER_DESC, String, bool) {
+    let changed =
+        leave_out && raster.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+    if changed {
+        raster.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        state.push_str(" conservative off");
+    }
+    (raster, state, changed)
+}
+
 /// How the consumer pixel stage participates in `mesh_link` (`W12D-2`).
 #[derive(Clone, Copy)]
 enum MeshPixelLink<'a> {
@@ -4342,13 +4390,36 @@ impl HostPipeline {
             } else {
                 None
             };
+            static MESH_CONSERVATIVE_ASKED: OnceLock<Option<bool>> = OnceLock::new();
+            let conservative_asked = *MESH_CONSERVATIVE_ASKED.get_or_init(|| {
+                parse_mesh_conservative(std::env::var("LARP_MESH_CONSERVATIVE").ok().as_deref())
+            });
+            let windows_rdna3 = !crate::host::on_wine()
+                && host.amd_generation() == Some(crate::amdgen::AmdGen::Rdna3);
+            let leave_out_conservative =
+                conservative_left_out(conservative_asked, windows_rdna3, &first.hash);
+            let (raster, conservative_suffix, conservative_changed) =
+                mesh_raster(raster, String::new(), leave_out_conservative);
+            if conservative_changed {
+                tracing::info!(
+                    ?shaders,
+                    "host mesh pipeline: made without conservative rasterization (LARP_MESH_CONSERVATIVE=1 keeps it)"
+                );
+            }
             let create = |pair: Option<&MeshCode>| {
                 let mesh_bytes = pair.map_or_else(|| code_bytes(&code(0)), |p| &p.mesh[..]);
                 let pixel_bytes = pair
                     .and_then(|p| p.pixel.as_deref())
                     .unwrap_or_else(|| code_bytes(&code(1)));
                 // "triangles": the stream names its topology (`mesh_pipeline`).
-                let name = g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
+                let name = g.with_described_raster(raster, quad, depth_bias.is_some(), |base| {
+                    let suffixed;
+                    let state = if conservative_changed {
+                        suffixed = format!("{base}{conservative_suffix}");
+                        suffixed.as_str()
+                    } else {
+                        base
+                    };
                     if pair.is_some() {
                         super::blobs::name_root_places(
                             "mesh triangles",
@@ -6236,6 +6307,74 @@ mod graphics_state_tests {
             empty.with_described_raster(empty.rasterizer, false, false, str::to_owned),
             legacy_describe(&empty, empty.rasterizer, false, false)
         );
+    }
+
+    #[test]
+    fn parse_mesh_conservative_handles_overrides_and_defaults() {
+        assert_eq!(parse_mesh_conservative(None), None);
+        assert_eq!(parse_mesh_conservative(Some("")), None);
+        assert_eq!(parse_mesh_conservative(Some("  ")), None);
+        assert_eq!(parse_mesh_conservative(Some("bogus")), None);
+        for on in ["1", "on", "ON", "true", "yes", " true "] {
+            assert_eq!(parse_mesh_conservative(Some(on)), Some(true), "{on}");
+        }
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert_eq!(parse_mesh_conservative(Some(off)), Some(false), "{off}");
+        }
+    }
+
+    #[test]
+    fn the_cables_lose_conservative_raster_on_rdna3_alone() {
+        const CABLE_UPPER: &str = "38AD582F523FD7CF";
+        const OTHER: &str = "8f690b0f5dbbce02";
+        assert!(conservative_left_out(None, true, CABLE_MESH));
+        assert!(conservative_left_out(None, true, CABLE_UPPER));
+        assert!(!conservative_left_out(None, false, CABLE_MESH));
+        assert!(!conservative_left_out(None, true, OTHER));
+        for rdna3 in [false, true] {
+            for mesh in [CABLE_MESH, OTHER] {
+                assert!(!conservative_left_out(Some(true), rdna3, mesh));
+                assert!(conservative_left_out(Some(false), rdna3, mesh));
+            }
+        }
+    }
+
+    #[test]
+    fn a_mesh_pipeline_without_conservative_raster_has_a_blob_of_its_own() {
+        let mut g = GraphicsState::default();
+        g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+        g.rasterizer.DepthBias = 7;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        let asked = g.with_described_raster(g.rasterizer, false, false, str::to_owned);
+        let blob_name = |state: &str| {
+            super::super::blobs::name_root_places(
+                "mesh triangles",
+                b"root",
+                b"",
+                &[b"ms", b"ps"],
+                state,
+            )
+        };
+
+        let (kept, state, changed) = mesh_raster(g.rasterizer, asked.clone(), false);
+        assert_eq!(kept.ConservativeRaster, D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON);
+        assert_eq!((state, changed), (asked.clone(), false));
+
+        let (off, state, changed) = mesh_raster(g.rasterizer, asked.clone(), true);
+        assert!(changed);
+        assert_eq!(off.ConservativeRaster, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF);
+        assert!(state.ends_with(" conservative off"), "{state}");
+        assert_ne!(blob_name(&state), blob_name(&asked));
+        let back = D3D12_RASTERIZER_DESC {
+            ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON,
+            ..off
+        };
+        assert_eq!(back, g.rasterizer);
+
+        g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        let plain = g.with_described_raster(g.rasterizer, false, false, str::to_owned);
+        let (same, state, changed) = mesh_raster(g.rasterizer, plain.clone(), true);
+        assert_eq!((same, state, changed), (g.rasterizer, plain, false));
     }
 
     #[test]

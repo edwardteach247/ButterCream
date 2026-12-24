@@ -282,6 +282,147 @@ fn record_copy_barriers(
     unsafe { list7.Barrier(&groups) };
 }
 
+/// Post-read `BufferCopyAfter` enhanced barriers emitted behind `readbacks::record_raw`
+/// (Stage 0 counter: batches and deduplicated source buffer barriers).
+static POST_READ_BARRIERS: AtomicU64 = AtomicU64::new(0);
+static POST_READ_RESOURCES: AtomicU64 = AtomicU64::new(0);
+
+/// Layout-compatible mirror of `D3D12_BUFFER_BARRIER` (matches `barriers::Buffer`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawBufferBarrier {
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    resource: *mut core::ffi::c_void,
+    offset: u64,
+    size: u64,
+}
+
+/// Builds a whole-buffer post-read `BufferCopyAfter` Enhanced Barrier mirroring
+/// `barriers::Wait::BufferCopyAfter` (`scoped_buffer_copy_sync_access`, stripping
+/// RTAS-illegal bits `SYNC_COPY_RTAS`, `ACCESS_RTAS_READ`, `ACCESS_RTAS_WRITE`).
+/// Native Windows Enhanced Barriers require `offset == 0` and `size == u64::MAX`.
+fn post_read_buffer_barrier(resource: *mut core::ffi::c_void, raytracing: bool) -> RawBufferBarrier {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS_CONSTANT_BUFFER, D3D12_BARRIER_ACCESS_INDEX_BUFFER,
+        D3D12_BARRIER_ACCESS_VERTEX_BUFFER,
+        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_BARRIER_SYNC_INDEX_INPUT, D3D12_BARRIER_SYNC_RAYTRACING,
+    };
+    let mut sync_after = crate::barriers::SYNC_ALL_SHADING
+        | crate::barriers::SYNC_COMPUTE_SHADING
+        | crate::barriers::SYNC_COPY
+        | D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32
+        | crate::barriers::SYNC_EXECUTE_INDIRECT
+        | crate::barriers::SYNC_CLEAR_UAV;
+    if raytracing {
+        sync_after |= D3D12_BARRIER_SYNC_RAYTRACING.0 as u32
+            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    }
+    let access_after = D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32
+        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32
+        | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32
+        | crate::barriers::ACCESS_UNORDERED_ACCESS
+        | crate::barriers::ACCESS_SHADER_RESOURCE
+        | crate::barriers::ACCESS_INDIRECT_ARGUMENT
+        | crate::barriers::ACCESS_COPY_DEST
+        | crate::barriers::ACCESS_COPY_SOURCE;
+    RawBufferBarrier {
+        sync_before: crate::barriers::SYNC_COPY,
+        sync_after,
+        access_before: crate::barriers::ACCESS_COPY_SOURCE,
+        access_after,
+        resource,
+        offset: 0,
+        size: u64::MAX,
+    }
+}
+
+/// Records post-read `BufferCopyAfter` Enhanced Barriers on deduplicated
+/// `c.shadow.buffer` source resources right after `readbacks::record_raw`, fused
+/// with `from` texture barriers in a single `ID3D12GraphicsCommandList7::Barrier`
+/// call (`01-vodka` `c73e2333`, `GPL-3.0-or-later`).
+fn record_post_read_barriers(
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    copies: &[readbacks::Copy],
+    from: &[crate::barriers::Texture],
+) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER,
+        D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_TEXTURE_BARRIER,
+        ID3D12GraphicsCommandList7,
+    };
+    use windows::core::Interface;
+
+    const _: () = assert!(
+        std::mem::size_of::<RawBufferBarrier>() == std::mem::size_of::<D3D12_BUFFER_BARRIER>()
+    );
+    const _: () = assert!(
+        std::mem::align_of::<RawBufferBarrier>() == std::mem::align_of::<D3D12_BUFFER_BARRIER>()
+    );
+    const _: () = assert!(
+        std::mem::size_of::<crate::barriers::Texture>() == std::mem::size_of::<D3D12_TEXTURE_BARRIER>()
+    );
+    const _: () = assert!(
+        std::mem::align_of::<crate::barriers::Texture>() == std::mem::align_of::<D3D12_TEXTURE_BARRIER>()
+    );
+
+    let sources = readbacks::dedup_source_ptrs(copies);
+    if sources.is_empty() {
+        crate::barriers::record_textures(list, from);
+        return;
+    }
+    let list7 = match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => list7,
+        Err(_) if from.is_empty() => {
+            crate::barriers::uav_enhanced(list, None, crate::barriers::SYNC_ALL_SHADING);
+            return;
+        }
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    };
+    let rt = crate::rt::active();
+    let buffers: Vec<RawBufferBarrier> = sources
+        .into_iter()
+        .map(|ptr| post_read_buffer_barrier(ptr, rt))
+        .collect();
+    // SAFETY: `barriers::Texture` is `#[repr(C)]` with size/align asserted against
+    // `D3D12_TEXTURE_BARRIER` above.
+    let textures: Vec<D3D12_TEXTURE_BARRIER> = from
+        .iter()
+        .map(|t| unsafe { std::mem::transmute_copy(t) })
+        .collect();
+    let mut groups = Vec::with_capacity(2);
+    groups.push(D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: buffers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pBufferBarriers: buffers.as_ptr().cast::<D3D12_BUFFER_BARRIER>(),
+        },
+    });
+    if !textures.is_empty() {
+        groups.push(D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: textures.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr() },
+        });
+    }
+    // SAFETY: `list7` is open; `copies` keeps every source `Arc<Shadow>` alive
+    // and local barrier arrays outlive the call.
+    unsafe { list7.Barrier(&groups) };
+    let n_bufs = buffers.len() as u64;
+    let calls = POST_READ_BARRIERS.fetch_add(1, Relaxed) + 1;
+    let total_res = POST_READ_RESOURCES.fetch_add(n_bufs, Relaxed) + n_bufs;
+    if calls == 1 {
+        tracing::info!(
+            sources = n_bufs,
+            total_res,
+            "copyback: post-read BufferCopyAfter enhanced barrier active (first emit)"
+        );
+    }
+}
+
 /// The list behind submission `number` of `runs` that copies each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
@@ -342,7 +483,7 @@ pub(crate) fn behind<'a>(
     record_copy_barriers(list, !buffer_copies.is_empty(), &to);
     buffers::record(list, &mut kept, number);
     readbacks::record_raw(list, &buffer_copies);
-    crate::barriers::record_textures(list, &from);
+    record_post_read_barriers(list, &buffer_copies, &from);
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
     textures_recorded(last, kept, frame);
@@ -468,4 +609,72 @@ pub(crate) fn report(frames: f64) {
         ever[WATER_READS + 1],
         ever[WATER_READS],
     );
+    tracing::debug!(
+        "  copyback post-read BufferCopyAfter enhanced barriers: calls {}, deduplicated source buffers {}",
+        POST_READ_BARRIERS.load(Relaxed),
+        POST_READ_RESOURCES.load(Relaxed),
+    );
+}
+
+#[cfg(test)]
+mod post_read_barrier_tests {
+    use super::{RawBufferBarrier, post_read_buffer_barrier};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_BARRIER_SYNC_RAYTRACING, D3D12_BUFFER_BARRIER,
+    };
+
+    #[test]
+    fn post_read_buffer_barrier_matches_buffer_copy_after_without_rtas_illegal_bits() {
+        assert_eq!(
+            std::mem::size_of::<RawBufferBarrier>(),
+            std::mem::size_of::<D3D12_BUFFER_BARRIER>()
+        );
+        assert_eq!(
+            std::mem::align_of::<RawBufferBarrier>(),
+            std::mem::align_of::<D3D12_BUFFER_BARRIER>()
+        );
+        let ptr = 0x4000usize as *mut core::ffi::c_void;
+        let off = post_read_buffer_barrier(ptr, false);
+        assert_eq!(off.sync_before, crate::barriers::SYNC_COPY);
+        assert_eq!(off.access_before, crate::barriers::ACCESS_COPY_SOURCE);
+        assert_eq!(off.resource, ptr);
+        assert_eq!(off.offset, 0);
+        assert_eq!(off.size, u64::MAX);
+        assert_eq!(off.sync_after & D3D12_BARRIER_SYNC_RAYTRACING.0 as u32, 0);
+        assert_eq!(
+            off.sync_after & D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32,
+            0
+        );
+        assert_eq!(
+            off.access_after & D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32,
+            0
+        );
+        assert_eq!(
+            off.access_after & D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32,
+            0
+        );
+
+        let on = post_read_buffer_barrier(ptr, true);
+        assert_ne!(on.sync_after & D3D12_BARRIER_SYNC_RAYTRACING.0 as u32, 0);
+        assert_ne!(
+            on.sync_after & D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32,
+            0
+        );
+        assert_eq!(
+            on.sync_after & D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32,
+            0
+        );
+        assert_eq!(
+            on.access_after & D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32,
+            0
+        );
+        assert_eq!(
+            on.access_after & D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32,
+            0
+        );
+    }
 }
