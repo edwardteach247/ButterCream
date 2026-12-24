@@ -401,6 +401,328 @@ pub(crate) fn is_direct() -> bool {
     META.direct_ptr.load(Ordering::Relaxed) != 0
 }
 
+/// `LARP_DIRECT_GRAPHICS_HEAP` (`FN2-MEM.3`, default ON; `0`/`off`/`false`/`no` disables):
+/// enables split ReBAR `GPU_UPLOAD` direct write-through, `cards_own` host RAM reclaim,
+/// and `ID3D12Device3::OpenExistingHeapFromAddress` (`L0`) constant sub-ranges.
+pub(crate) fn direct_graphics_heap_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_DIRECT_GRAPHICS_HEAP").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(
+            on,
+            "heapfeed: split direct ReBAR / L0 / L1 graphics heap (LARP_DIRECT_GRAPHICS_HEAP)"
+        );
+        on
+    })
+}
+
+static HEAPFEED_DIRECT_BYTES: AtomicU64 = AtomicU64::new(0);
+static HEAPFEED_L0_BYTES: AtomicU64 = AtomicU64::new(0);
+static CARDS_OWN_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
+static CARDS_OWN_DISCARDED_BYTES: AtomicU64 = AtomicU64::new(0);
+static LAST_SPLIT_HEAP_LOG_STEP: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static LOCAL_DIRECT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline(always)]
+fn record_direct_bytes(bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    LOCAL_DIRECT_BYTES.with(|c| {
+        let sum = c.get().saturating_add(bytes);
+        if sum >= (1 << 20) {
+            c.set(0);
+            HEAPFEED_DIRECT_BYTES.fetch_add(sum, Ordering::Relaxed);
+        } else {
+            c.set(sum);
+        }
+    });
+}
+
+/// Records zero-copy `ID3D12Device3::OpenExistingHeapFromAddress` (`L0`) bytes mapped.
+pub(crate) fn record_l0_bytes(bytes: u64) {
+    if bytes != 0 {
+        HEAPFEED_L0_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        maybe_log_split_heap_stage0();
+    }
+}
+
+/// Stage 0 `(heapfeed_direct_bytes, heapfeed_l0_bytes, heapfeed_cards_own_reclaimed_mib)` (`FN2-MEM.3`).
+pub(crate) fn split_heap_stage0_stats() -> (u64, u64, u64) {
+    let reclaimed = CARDS_OWN_RECLAIMED_BYTES
+        .load(Ordering::Relaxed)
+        .saturating_add(CARDS_OWN_DISCARDED_BYTES.load(Ordering::Relaxed));
+    (
+        HEAPFEED_DIRECT_BYTES.load(Ordering::Relaxed),
+        HEAPFEED_L0_BYTES.load(Ordering::Relaxed),
+        reclaimed >> 20,
+    )
+}
+
+fn maybe_log_split_heap_stage0() {
+    let (direct_bytes, l0_bytes, reclaimed_mib) = split_heap_stage0_stats();
+    let step = (direct_bytes >> 28).saturating_add(l0_bytes >> 20).saturating_add(reclaimed_mib >> 4);
+    let prev = LAST_SPLIT_HEAP_LOG_STEP.load(Ordering::Relaxed);
+    if step > prev && LAST_SPLIT_HEAP_LOG_STEP.compare_exchange(prev, step, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tracing::info!(
+            "mem_singletruth_heap: heapfeed_direct_bytes={direct_bytes} heapfeed_l0_bytes={l0_bytes} \
+             heapfeed_cards_own_reclaimed_mib={reclaimed_mib}"
+        );
+    }
+}
+
+/// Attempts zero-copy `L0` (`OpenExistingHeapFromAddress`) mapping for a strictly
+/// CPU-read + 1x-GPU-read constant sub-range on non-ReBAR GPUs (`FN2-MEM.3`).
+/// Never maps `cards_own` (Frame Heaps 4 & 5), ReBAR heaps, or multi-read data.
+#[allow(dead_code)]
+pub(crate) fn try_open_l0_constant_subrange(base: usize, size: usize) -> Option<crate::shadow::ExistingL0Heap> {
+    if !direct_graphics_heap_enabled()
+        || is_direct()
+        || overlaps_card_owned(base as u64, size as u64)
+    {
+        return None;
+    }
+    crate::shadow::open_existing_heap_l0(base, size, false)
+}
+
+/// Coalesces overlapping or adjacent `[from, to)` spans into minimal contiguous WC bursts.
+fn coalesce_adjacent_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    spans.retain(|&(a, b)| a < b);
+    if spans.len() < 2 {
+        return spans;
+    }
+    spans.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..spans.len() {
+        let (a, b) = spans[read];
+        if a <= spans[write].1 {
+            spans[write].1 = spans[write].1.max(b);
+        } else {
+            write += 1;
+            spans[write] = (a, b);
+        }
+    }
+    spans.truncate(write + 1);
+    spans
+}
+
+/// Coalesces adjacent contiguous same-arena `Queued` DMA copies in place (non-ReBAR fallback).
+fn coalesce_adjacent_queued(queued: &mut Vec<Queued>) {
+    if queued.len() < 2 {
+        return;
+    }
+    let mut write = 0usize;
+    for read in 1..queued.len() {
+        let can_merge = queued[write].arena.is_some()
+            && queued[write].arena == queued[read].arena
+            && queued[write].offset.checked_add(queued[write].len) == Some(queued[read].offset)
+            && queued[write].at.checked_add(queued[write].len) == Some(queued[read].at);
+        if can_merge {
+            queued[write].len += queued[read].len;
+        } else {
+            write += 1;
+            if write != read {
+                queued.swap(write, read);
+            }
+        }
+    }
+    queued.truncate(write + 1);
+}
+
+/// Lock-free `cards_own` host-RAM reclaim slots (`MEM_DECOMMIT` with auto-recommit VEH).
+const CARDS_OWN_RECLAIM_SLOTS: usize = 16;
+const CARDS_OWN_PAGE: usize = 64 << 10;
+const CARDS_OWN_MAX_PAGES_PER_SLOT: usize = 4096; // 256 MiB per slot
+const CARDS_OWN_PIN_WORDS: usize = CARDS_OWN_MAX_PAGES_PER_SLOT / 64;
+
+struct ReclaimedCardSlot {
+    start: AtomicUsize,
+    end: AtomicUsize,
+    pinned: [AtomicU64; CARDS_OWN_PIN_WORDS],
+}
+
+impl ReclaimedCardSlot {
+    const fn new() -> Self {
+        Self {
+            start: AtomicUsize::new(0),
+            end: AtomicUsize::new(0),
+            pinned: [const { AtomicU64::new(0) }; CARDS_OWN_PIN_WORDS],
+        }
+    }
+}
+
+static RECLAIMED_CARDS_OWN: [ReclaimedCardSlot; CARDS_OWN_RECLAIM_SLOTS] =
+    [const { ReclaimedCardSlot::new() }; CARDS_OWN_RECLAIM_SLOTS];
+static RECLAIMED_CARDS_OWN_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RECLAIMED_CARDS_OWN_LIST: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+fn install_cards_own_recommit_veh() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+            EXCEPTION_POINTERS,
+        };
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+
+        unsafe extern "system" fn on_cards_own_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+            // SAFETY: kernel-provided exception pointers.
+            let r = unsafe { &*(*info).ExceptionRecord };
+            if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let at = r.ExceptionInformation[1];
+            let count = RECLAIMED_CARDS_OWN_COUNT
+                .load(Ordering::Acquire)
+                .min(CARDS_OWN_RECLAIM_SLOTS);
+            for slot in RECLAIMED_CARDS_OWN.iter().take(count) {
+                let s = slot.start.load(Ordering::Acquire);
+                let e = slot.end.load(Ordering::Relaxed);
+                if s == 0 || at < s || at >= e {
+                    continue;
+                }
+                let page_idx = (at - s) / CARDS_OWN_PAGE;
+                if page_idx >= CARDS_OWN_MAX_PAGES_PER_SLOT {
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+                let page_addr = s + page_idx * CARDS_OWN_PAGE;
+                // SAFETY: `page_addr` is inside a live `MEM_DECOMMIT`ed `cards_own` reservation.
+                if unsafe { VirtualAlloc(page_addr as *const _, CARDS_OWN_PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+                let bit = 1u64 << (page_idx & 63);
+                if (slot.pinned[page_idx >> 6].fetch_or(bit, Ordering::Release) & bit) == 0 {
+                    CARDS_OWN_RECLAIMED_BYTES.fetch_sub(CARDS_OWN_PAGE as u64, Ordering::Relaxed);
+                }
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            EXCEPTION_CONTINUE_SEARCH
+        }
+
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: lock-free, allocation-free VEH scoped strictly to `RECLAIMED_CARDS_OWN`.
+        ONCE.call_once(|| unsafe {
+            AddVectoredExceptionHandler(1, Some(on_cards_own_fault));
+        });
+    }
+}
+
+/// Strictly interior 64 KiB-aligned sub-range of `[from, to)` clamped inside `[heap_start, heap_end)`.
+fn interior_cards_own_64k(from: usize, to: usize, heap_start: usize, heap_end: usize) -> Option<(usize, usize)> {
+    let lo = from.max(heap_start);
+    let hi = to.min(heap_end);
+    if lo >= hi {
+        return None;
+    }
+    let s64 = lo.checked_next_multiple_of(CARDS_OWN_PAGE)?;
+    let e64 = hi & !(CARDS_OWN_PAGE - 1);
+    (s64 < e64).then_some((s64, e64))
+}
+
+/// Reclaims host RAM backing strictly interior 64 KiB pages of GPU-only `cards_own`
+/// (Frame Heaps 4 & 5) once registered. Uses `VirtualFree(MEM_DECOMMIT)` guarded
+/// by `on_cards_own_fault` on `MEM_PRIVATE` regions, and falls back to
+/// `DiscardVirtualMemory` on `MEM_MAPPED` views. Runs at most once per range.
+fn reclaim_cards_own_host_ram(joined: &[(usize, usize)]) {
+    if !direct_graphics_heap_enabled() || check_on() || joined.is_empty() {
+        return;
+    }
+    let Some((heap_start, heap_end)) = range() else {
+        return;
+    };
+    let (hs, he) = (heap_start as usize, heap_end as usize);
+    // Fast lock-free skip when every eligible range is already registered.
+    let count = RECLAIMED_CARDS_OWN_COUNT
+        .load(Ordering::Acquire)
+        .min(CARDS_OWN_RECLAIM_SLOTS);
+    let mut any_new = false;
+    for &(a, b) in joined {
+        let Some((s64, e64)) = interior_cards_own_64k(a, b, hs, he) else {
+            continue;
+        };
+        let seen = RECLAIMED_CARDS_OWN.iter().take(count).any(|slot| {
+            let ss = slot.start.load(Ordering::Relaxed);
+            let se = slot.end.load(Ordering::Relaxed);
+            ss <= s64 && e64 <= se
+        });
+        if !seen {
+            any_new = true;
+            break;
+        }
+    }
+    if !any_new {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{
+            DiscardVirtualMemory, MEM_COMMIT, MEM_DECOMMIT, MEM_MAPPED, MEM_PRIVATE,
+            MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualFree, VirtualQuery,
+        };
+        let mut list = RECLAIMED_CARDS_OWN_LIST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reclaimed_any = false;
+        for &(a, b) in joined {
+            let Some((s64, e64)) = interior_cards_own_64k(a, b, hs, he) else {
+                continue;
+            };
+            if list.iter().any(|&(ls, le)| ls <= s64 && e64 <= le) {
+                continue;
+            }
+            let len = e64 - s64;
+            if len / CARDS_OWN_PAGE > CARDS_OWN_MAX_PAGES_PER_SLOT {
+                continue;
+            }
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries our own live graphics heap reservation.
+            let got = unsafe { VirtualQuery(s64 as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            if got == 0 || mbi.State != MEM_COMMIT || (mbi.Protect & 0xFF) != PAGE_READWRITE {
+                continue;
+            }
+            let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+            if region_end < e64 {
+                continue;
+            }
+            if mbi.Type == MEM_PRIVATE {
+                let idx = RECLAIMED_CARDS_OWN_COUNT.load(Ordering::Relaxed);
+                if idx >= CARDS_OWN_RECLAIM_SLOTS {
+                    continue;
+                }
+                install_cards_own_recommit_veh();
+                // Arm slot BEFORE `VirtualFree` so any concurrent fault auto-recommits.
+                RECLAIMED_CARDS_OWN[idx].end.store(e64, Ordering::Relaxed);
+                RECLAIMED_CARDS_OWN[idx].start.store(s64, Ordering::Release);
+                RECLAIMED_CARDS_OWN_COUNT.store(idx + 1, Ordering::Release);
+                // SAFETY: interior 64 KiB pages of `MEM_PRIVATE` `cards_own`; VEH armed above.
+                if unsafe { VirtualFree(s64 as *mut _, len, MEM_DECOMMIT) } != 0 {
+                    CARDS_OWN_RECLAIMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+                    list.push((s64, e64));
+                    reclaimed_any = true;
+                } else {
+                    RECLAIMED_CARDS_OWN[idx].start.store(0, Ordering::Release);
+                    RECLAIMED_CARDS_OWN[idx].end.store(0, Ordering::Relaxed);
+                }
+            } else if mbi.Type == MEM_MAPPED {
+                // SAFETY: section-backed view; `DiscardVirtualMemory` drops working-set pages cleanly.
+                if unsafe { DiscardVirtualMemory(s64 as *mut _, len) } == 0 {
+                    CARDS_OWN_DISCARDED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+                    list.push((s64, e64));
+                    reclaimed_any = true;
+                }
+            }
+        }
+        drop(list);
+        if reclaimed_any {
+            maybe_log_split_heap_stage0();
+        }
+    }
+}
+
 /// Copy-fence domain bitmask (`17E-1` split copy fences):
 /// - `COPY_MASK_FH`: verified 3-buffered Frame Heaps 1–3 (`WriteBack` / `Flip`).
 /// - `COPY_MASK_OTHER`: `TransientPool`, `Material`, `RecordPool`, `InstanceLists`,
@@ -2553,6 +2875,7 @@ fn direct_write_whole(start: usize, direct: usize, from: usize, to: usize, event
     }
     count(2 * event as usize, 1);
     count(2 * event as usize + 1, (to - from) as u64);
+    record_direct_bytes((to - from) as u64);
 }
 
 #[inline]
@@ -2569,7 +2892,7 @@ fn direct_write_against(
         direct_write_whole(start, direct, from, to, event, use_locks);
         return;
     }
-    let pieces = outside(from, to, own);
+    let pieces = coalesce_adjacent_spans(outside(from, to, own));
     let mut kept = 0usize;
     for (i, &(a, b)) in pieces.iter().enumerate() {
         if let Some(&(na, nb)) = pieces.get(i + 1) {
@@ -2584,6 +2907,9 @@ fn direct_write_against(
         kept += b - a;
         count(2 * event as usize, 1);
         count(2 * event as usize + 1, (b - a) as u64);
+    }
+    if kept != 0 {
+        record_direct_bytes(kept as u64);
     }
     if !use_locks && kept != 0 {
         #[cfg(target_arch = "x86_64")]
@@ -3143,7 +3469,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
         CARDS_OWN_META.seq.store(seq.wrapping_add(2), Ordering::Release);
         *guard = joined.clone();
     }
+    let reclaim_snapshot = joined.clone();
     feed().cards_own = joined;
+    reclaim_cards_own_host_ram(&reclaim_snapshot);
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -4107,6 +4435,14 @@ pub(crate) fn line(frames: f64) {
             );
         }
     }
+    let (direct_bytes, l0_bytes, reclaimed_mib) = split_heap_stage0_stats();
+    tracing::debug!(
+        "mem_singletruth_heap: heapfeed_direct_bytes={direct_bytes} heapfeed_l0_bytes={l0_bytes} \
+         heapfeed_cards_own_reclaimed_mib={reclaimed_mib} (decommitted_mib={}, discarded_mib={})",
+        CARDS_OWN_RECLAIMED_BYTES.load(Ordering::Relaxed) >> 20,
+        CARDS_OWN_DISCARDED_BYTES.load(Ordering::Relaxed) >> 20,
+    );
+    maybe_log_split_heap_stage0();
     lie_line(frames);
 }
 
@@ -4453,6 +4789,7 @@ pub(crate) fn take_for_send(
                 .collect()
         });
     }
+    coalesce_adjacent_queued(&mut queued);
     Some((queued, arenas, buffer, copy_gen))
 }
 
@@ -5308,5 +5645,44 @@ mod tests {
 
         let mut lanes = FEED_LANES.lock().unwrap_or_else(|e| e.into_inner());
         lanes.retain(|l| !Arc::ptr_eq(l, &lane));
+    }
+
+    #[test]
+    fn split_heap_cards_own_reclaim_math_and_span_coalescing() {
+        // Strictly interior 64 KiB pages only; partial edges are excluded.
+        assert_eq!(interior_cards_own_64k(0x10_1000, 0x11_F000, 0x10_0000, 0x20_0000), None);
+        assert_eq!(
+            interior_cards_own_64k(0x10_1000, 0x13_F000, 0x10_0000, 0x20_0000),
+            Some((0x11_0000, 0x13_0000))
+        );
+        // Clamped strictly inside `[heap_start, heap_end)`.
+        assert_eq!(
+            interior_cards_own_64k(0x0E_0000, 0x22_0000, 0x10_0000, 0x20_0000),
+            Some((0x10_0000, 0x20_0000))
+        );
+        assert_eq!(interior_cards_own_64k(0x12_0000, 0x12_0000, 0x10_0000, 0x20_0000), None);
+
+        // Adjacent and overlapping direct ReBAR spans coalesce into one burst.
+        let merged = coalesce_adjacent_spans(vec![
+            (0x4000, 0x5000),
+            (0x1000, 0x2000),
+            (0x2000, 0x3000),
+            (0x2800, 0x3800),
+            (0x6000, 0x6000),
+        ]);
+        assert_eq!(merged, vec![(0x1000, 0x3800), (0x4000, 0x5000)]);
+
+        // Adjacent same-arena Queued DMA copies coalesce in place; gaps/different arenas stay separate.
+        let mut q = vec![
+            Queued { own_buffer: None, offset: 0, arena: Some(1), at: 100, len: 64 },
+            Queued { own_buffer: None, offset: 64, arena: Some(1), at: 164, len: 32 },
+            Queued { own_buffer: None, offset: 128, arena: Some(1), at: 228, len: 16 }, // gap
+            Queued { own_buffer: None, offset: 144, arena: Some(2), at: 244, len: 16 }, // other arena
+        ];
+        coalesce_adjacent_queued(&mut q);
+        assert_eq!(q.len(), 3);
+        assert_eq!((q[0].offset, q[0].at, q[0].len), (0, 100, 96));
+        assert_eq!((q[1].offset, q[1].at, q[1].len), (128, 228, 16));
+        assert_eq!((q[2].arena, q[2].len), (Some(2), 16));
     }
 }

@@ -2222,6 +2222,32 @@ pub(crate) fn in_graphics_heap(at: usize, end: usize) -> bool {
     reached >= end
 }
 
+/// Whether `[at, at + len)` is a non-empty, pure GPU-owned graphics-heap
+/// sub-range (outside WC/coherent CPU-mapped heaps) eligible for L1-only placement.
+pub(crate) fn is_pure_gpu_graphics_subrange(at: usize, len: usize) -> bool {
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    len != 0
+        && in_graphics_heap(at, end)
+        && !in_wc_heap(at, len)
+        && !in_coherent(at, len)
+        && owned(at, len)
+}
+
+/// Whether `[base, base + size)` is 64 KiB aligned and lies wholly inside the
+/// title's graphics heap (prerequisite for `ID3D12Device3::OpenExistingHeapFromAddress`).
+pub(crate) fn graphics_heap_subrange_aligned(base: usize, size: usize) -> bool {
+    let Some(end) = base.checked_add(size) else {
+        return false;
+    };
+    base != 0
+        && size != 0
+        && (base & 0xFFFF) == 0
+        && (size & 0xFFFF) == 0
+        && in_graphics_heap(base, end)
+}
+
 /// The title's graphics heap as runs of addresses `[start, end)`, in
 /// order, reservations that touch joined: its transient pool and its frame
 /// heaps, with the pools and record regions beside them.

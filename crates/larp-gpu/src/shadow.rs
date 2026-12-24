@@ -4021,6 +4021,7 @@ impl Shadow {
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
         let (buffer, heap, fed_direct) = if !crate::heapfeed::check_on()
+            && crate::heapfeed::direct_graphics_heap_enabled()
             && let Some((b, h, d)) = host.uav_buffer_in_heap_direct_at(crate::hostmem::Pool::FedHeap, size, PAD)
         {
             (b, h, d)
@@ -14933,4 +14934,107 @@ mod shadow_dir_tests {
         assert_eq!(card_srv_padded_plan_with(256, 256, true), Some((256, 0, 256)));
         assert_eq!(card_srv_padded_plan_with(512, 512, true), Some((512, 0, 512)));
     }
+
+    #[test]
+    fn open_existing_heap_l0_validates_alignment_and_overflow() {
+        use crate::shadow::{open_existing_heap_l0, validate_open_existing_heap_args};
+        assert!(!validate_open_existing_heap_args(0, 65536));
+        assert!(!validate_open_existing_heap_args(0x10000, 0));
+        assert!(!validate_open_existing_heap_args(0x10100, 65536));
+        assert!(!validate_open_existing_heap_args(0x10000, 65535));
+        assert!(!validate_open_existing_heap_args(usize::MAX - 0xFFFF, 0x20000));
+        assert!(validate_open_existing_heap_args(0x10000, 65536));
+        // Without a live D3D12 device in unit tests, fallback returns None cleanly.
+        assert!(open_existing_heap_l0(0x10000, 65536, false).is_none());
+    }
+}
+
+/// Zero-copy `L0` (`WRITE_BACK`) buffer backed by `ID3D12Device3::OpenExistingHeapFromAddress`
+/// (`FN2-MEM.3`; approach adapted from `OtherRepos/lowtide-vi/src/graphics/src/host/memory.cpp:83-106`,
+/// `GPL-3.0-or-later`).
+///
+/// **Safety invariant:** NEVER uses `OpenExistingHeapFromFileMapping` (leaks Windows commit
+/// after process exit on NVIDIA & Intel!). `buffer` is declared before `heap` so D3D12 drops
+/// the placed resource strictly before releasing the underlying heap.
+#[allow(dead_code)]
+pub(crate) struct ExistingL0Heap {
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+    pub(crate) gpu: u64,
+    pub(crate) base: usize,
+    pub(crate) size: u64,
+}
+
+/// Verifies `ID3D12Device3::OpenExistingHeapFromAddress` 64 KiB alignment and overflow invariants.
+#[inline]
+pub(crate) const fn validate_open_existing_heap_args(base: usize, size: usize) -> bool {
+    base != 0
+        && size != 0
+        && (base & 0xFFFF) == 0
+        && (size & 0xFFFF) == 0
+        && base.checked_add(size).is_some()
+}
+
+/// Opens an existing committed host RAM region `[base, base + size)` strictly for
+/// CPU-read + 1x-GPU-read constant sub-ranges via `ID3D12Device3::OpenExistingHeapFromAddress`
+/// with `D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER`.
+///
+/// Returns `None` cleanly when disabled (`LARP_DIRECT_GRAPHICS_HEAP=0`), unaligned,
+/// `ID3D12Device3` is unavailable, or D3D12 rejects the address.
+#[allow(dead_code)]
+pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -> Option<ExistingL0Heap> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device3, ID3D12Heap,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::core::Interface;
+
+    if !crate::heapfeed::direct_graphics_heap_enabled() || !validate_open_existing_heap_args(base, size) {
+        return None;
+    }
+    let h = host()?;
+    let device3: ID3D12Device3 = h.device10()?.cast().ok()?;
+    // SAFETY: `base` is non-null 64 KiB-aligned; uses OpenExistingHeapFromAddress
+    // (NEVER OpenExistingHeapFromFileMapping, which leaks commit after exit).
+    let heap: ID3D12Heap = unsafe { device3.OpenExistingHeapFromAddress(base as *const core::ffi::c_void) }.ok()?;
+    // SAFETY: live ID3D12Heap returned above.
+    let heap_size = unsafe { heap.GetDesc() }.SizeInBytes;
+    if heap_size < size as u64 {
+        return None;
+    }
+    let mut flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+    if allow_uav {
+        flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: placed resource inside verified `OpenExistingHeapFromAddress` heap of >= `size` bytes.
+    unsafe {
+        device3.CreatePlacedResource(
+            &heap,
+            0,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut buffer,
+        )
+    }
+    .ok()?;
+    let buffer = buffer?;
+    // SAFETY: live placed buffer resource.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    crate::heapfeed::record_l0_bytes(size as u64);
+    Some(ExistingL0Heap { buffer, heap, gpu, base, size: size as u64 })
 }

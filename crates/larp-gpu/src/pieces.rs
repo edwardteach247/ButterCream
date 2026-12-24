@@ -282,12 +282,100 @@ struct Piece {
     /// Interior 4 KiB CPU backing pages were soft-decommitted after GPU upload
     /// (Wave 4D-1 / V3-4.5); CPU readers must treat this piece as GPU-only.
     decommitted: bool,
+    /// Owning buffer object (`by_object`) is still live; piece stays alive while
+    /// `owner_alive || alias_refs > 0` (`FN2-MEM.2` interval dedup).
+    owner_alive: bool,
+    /// Count of live read-only `AliasView`s sharing this master piece's VRAM.
+    alias_refs: u32,
+    /// Pager block generation when registered as a dedup master (0 = ineligible).
+    pager_block_gen: u64,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
     /// A bind was answered from it (diagnostics).
     #[cfg(feature = "diagnostics")]
     bound: bool,
+}
+
+/// Immutable interval-dedup master entry scoped to a single `pager` block generation.
+#[derive(Clone, Copy)]
+struct MasterPieceEntry {
+    address: u64,
+    id: u64,
+    system_start: usize,
+    system_end: usize,
+}
+
+/// Read-only aliased buffer object sharing a live `MasterPieceEntry`'s VRAM with
+/// 0 upload bytes and 0 extra allocation (`FN2-MEM.2`).
+#[derive(Clone, Copy)]
+struct AliasView {
+    master_address: u64,
+    master_id: u64,
+    view_address: u64,
+    #[allow(dead_code)]
+    system: usize,
+    #[allow(dead_code)]
+    used: usize,
+}
+
+/// `LARP_PIECES_INTERVAL_DEDUP` (default ON; `0`/`off`/`false`/`no` disables):
+/// aliases overlapping immutable read-only `Kind::Placed` buffer objects in the
+/// same `pager` block generation onto one master piece (`FN2-MEM.2`).
+#[inline]
+fn interval_dedup_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_PIECES_INTERVAL_DEDUP").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(
+            on,
+            "pieces: VRAM interval deduplication for read-only placed buffers (LARP_PIECES_INTERVAL_DEDUP)"
+        );
+        on
+    })
+}
+
+/// Only non-empty read-only `Kind::Placed` buffers (never `VertexCopy`, never
+/// `Other`, never CBV `0x04`, never UAV `0x80`) may share/be a dedup master.
+#[inline]
+const fn is_interval_dedup_eligible(kind: Kind, bind: u16, len: usize) -> bool {
+    matches!(kind, Kind::Placed) && len > 0 && (bind & (0x04 | 0x80)) == 0
+}
+
+static DEDUP_HITS: AtomicU64 = AtomicU64::new(0);
+static DEDUP_BYTES: AtomicU64 = AtomicU64::new(0);
+static LAST_SINGLETRUTH_LOG_STEP: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Exact `(returned_address, object)` of the latest `pieces::make` on this
+    /// thread so `unmade(address)` identifies the failing owner vs alias even when
+    /// `delta == 0`.
+    static LAST_MADE_OBJECT: std::cell::Cell<(u64, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Stage 0 `(pieces_dedup_hits, pieces_dedup_bytes)` cumulative totals (`FN2-MEM.2`).
+pub(crate) fn dedup_stage0_stats() -> (u64, u64) {
+    (DEDUP_HITS.load(Relaxed), DEDUP_BYTES.load(Relaxed))
+}
+
+/// Emits a throttled `info!` Stage 0 milestone log for `FN2-MEM.2` counters.
+pub(crate) fn maybe_log_mem_singletruth() {
+    let hits = DEDUP_HITS.load(Relaxed);
+    let dedup_bytes = DEDUP_BYTES.load(Relaxed);
+    let (decommit_pages, decommit_mib) = crate::pager::decommit_stage0_stats();
+    let step = (dedup_bytes >> 26).saturating_add(decommit_mib >> 6); // every 64 MiB saved
+    let prev = LAST_SINGLETRUTH_LOG_STEP.load(Relaxed);
+    let hit_milestone = matches!(hits, 1 | 16 | 256 | 4096) && prev == 0;
+    if hit_milestone || step > prev {
+        if hit_milestone || LAST_SINGLETRUTH_LOG_STEP.compare_exchange(prev, step, Relaxed, Relaxed).is_ok() {
+            tracing::info!(
+                "mem_singletruth: pieces_dedup_hits={hits} pieces_dedup_bytes={dedup_bytes} \
+                 pager_decommit_pages={decommit_pages} pager_decommit_mib={decommit_mib}"
+            );
+        }
+    }
 }
 
 impl Piece {
@@ -558,6 +646,12 @@ struct State {
     by_system: crate::host::FastMap<usize, Vec<SystemEntry>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
+    /// Per-`pager`-block interval index of immutable read-only `Kind::Placed` masters (`FN2-MEM.2`).
+    masters_by_gen: crate::host::FastMap<u64, Vec<MasterPieceEntry>>,
+    /// Aliased read-only buffer objects mapped onto an existing master piece (`FN2-MEM.2`).
+    by_alias_object: crate::host::FastMap<usize, AliasView>,
+    /// Reverse index from `master_address` -> aliased objects for O(aliases) pager eviction.
+    aliases_by_master: crate::host::FastMap<u64, Vec<usize>>,
     resting: VecDeque<(u64, Rest)>,
     next_id: u64,
     large_made: u64,
@@ -899,6 +993,157 @@ impl State {
         piece.ready.load(Ordering::Acquire).then_some((address, piece))
     }
 
+    fn register_master(&mut self, address: u64, id: u64, pager_block_gen: u64, system: usize, len: usize) {
+        if pager_block_gen == 0 || len == 0 {
+            return;
+        }
+        let Some(system_end) = system.checked_add(len) else {
+            return;
+        };
+        let Some(p) = self.pieces.get(&address) else {
+            return;
+        };
+        if p.id != id || p.written || !p.owner_alive || p.pager_block_gen != pager_block_gen {
+            return;
+        }
+        if !is_interval_dedup_eligible(p.kind, p.bind, p.used) || !p.ready.load(Ordering::Acquire) {
+            return;
+        }
+        let list = self.masters_by_gen.entry(pager_block_gen).or_default();
+        if !list.iter().any(|e| e.address == address && e.id == id) {
+            list.push(MasterPieceEntry { address, id, system_start: system, system_end });
+        }
+    }
+
+    fn unregister_master(&mut self, pager_block_gen: u64, address: u64, id: u64) {
+        if pager_block_gen == 0 {
+            return;
+        }
+        if let Some(list) = self.masters_by_gen.get_mut(&pager_block_gen) {
+            list.retain(|e| !(e.address == address && e.id == id));
+            if list.is_empty() {
+                self.masters_by_gen.remove(&pager_block_gen);
+            }
+        }
+    }
+
+    fn invalidate_masters_overlapping(&mut self, a: usize, b: usize) {
+        if a >= b || self.masters_by_gen.is_empty() {
+            return;
+        }
+        self.masters_by_gen.retain(|_, list| {
+            list.retain(|e| !(e.system_start < b && a < e.system_end));
+            !list.is_empty()
+        });
+    }
+
+    /// Finds a live immutable master piece in `pager_block_gen` wholly covering
+    /// `[system, system + len)` and aliases `object` to `(master_addr + delta)`.
+    fn try_alias_from_master(
+        &mut self,
+        object: usize,
+        pager_block_gen: u64,
+        system: usize,
+        len: usize,
+    ) -> Option<u64> {
+        if pager_block_gen == 0 || len == 0 {
+            return None;
+        }
+        let end = system.checked_add(len)?;
+        let candidate = {
+            let list = self.masters_by_gen.get(&pager_block_gen)?;
+            list.iter().copied().find(|e| {
+                e.system_start <= system
+                    && end <= e.system_end
+                    && self.pieces.get(&e.address).is_some_and(|p| {
+                        p.id == e.id
+                            && p.pager_block_gen == pager_block_gen
+                            && !p.written
+                            && p.ready.load(Ordering::Acquire)
+                            && p.alias_refs < u32::MAX
+                            && is_interval_dedup_eligible(p.kind, p.bind, p.used)
+                    })
+            })
+        }?;
+        let delta = (system - candidate.system_start) as u64;
+        let view_address = candidate.address.checked_add(delta)?;
+        let p = self.pieces.get_mut(&candidate.address)?;
+        p.alias_refs += 1;
+        let view = AliasView {
+            master_address: candidate.address,
+            master_id: candidate.id,
+            view_address,
+            system,
+            used: len,
+        };
+        self.by_alias_object.insert(object, view);
+        self.aliases_by_master.entry(candidate.address).or_default().push(object);
+        Some(view_address)
+    }
+
+    /// Detaches an owning or aliased buffer object; releases the underlying master
+    /// piece only when both `owner_alive == false` and `alias_refs == 0`.
+    fn detach_object(&mut self, object: usize) -> Option<(u64, u64, u64)> {
+        if let Some(view) = self.by_alias_object.remove(&object) {
+            if let Some(objs) = self.aliases_by_master.get_mut(&view.master_address) {
+                if let Some(pos) = objs.iter().position(|&o| o == object) {
+                    objs.swap_remove(pos);
+                }
+                if objs.is_empty() {
+                    self.aliases_by_master.remove(&view.master_address);
+                }
+            }
+            let release_master = if let Some(p) = self.pieces.get_mut(&view.master_address)
+                && p.id == view.master_id
+            {
+                p.alias_refs = p.alias_refs.saturating_sub(1);
+                !p.owner_alive && p.alias_refs == 0
+            } else {
+                false
+            };
+            return release_master.then(|| self.release(view.master_address)).flatten();
+        }
+        let address = self.by_object.remove(&object)?;
+        let (release_now, pgen, pid) = if let Some(p) = self.pieces.get_mut(&address) {
+            p.owner_alive = false;
+            (p.alias_refs == 0, p.pager_block_gen, p.id)
+        } else {
+            return None;
+        };
+        self.unregister_master(pgen, address, pid);
+        release_now.then(|| self.release(address)).flatten()
+    }
+
+    /// Releases a single alias or owner when `unmade(address)` has no thread-local
+    /// `object` match (never tears down a master that still has live aliases).
+    fn unmake_by_address(&mut self, address: u64) -> Option<(u64, u64, u64)> {
+        let master_addr = self.at(address).map(|(&a, _)| a)?;
+        let (alias_refs, owner_alive) = {
+            let p = self.pieces.get(&master_addr)?;
+            (p.alias_refs, p.owner_alive)
+        };
+        if alias_refs > 0 && (address != master_addr || !owner_alive) {
+            let victim = self.aliases_by_master.get(&master_addr).and_then(|objs| {
+                objs.iter()
+                    .copied()
+                    .find(|o| self.by_alias_object.get(o).is_some_and(|v| v.view_address == address))
+                    .or_else(|| objs.last().copied())
+            });
+            if let Some(obj) = victim {
+                return self.detach_object(obj);
+            }
+        }
+        if address == master_addr && alias_refs > 0 {
+            if let Some(obj) = self.pieces.get(&master_addr).map(|p| p.object) {
+                return self.detach_object(obj);
+            }
+        }
+        if alias_refs == 0 {
+            return self.release(master_addr);
+        }
+        None
+    }
+
     /// Whether any live piece's system range meets `[a, b)` (zero `Vec` allocation
     /// and zero `pieces` `BTreeMap` lookups).
     fn has_meeting(&self, a: usize, b: usize) -> bool {
@@ -1084,6 +1329,12 @@ impl State {
     /// and `COPY_QUEUE` stale-upload cancellation completely OUTSIDE `STATE`.
     fn release(&mut self, address: u64) -> Option<(u64, u64, u64)> {
         let p = self.pieces.remove(&address)?;
+        self.unregister_master(p.pager_block_gen, address, p.id);
+        if let Some(objs) = self.aliases_by_master.remove(&address) {
+            for obj in objs {
+                self.by_alias_object.remove(&obj);
+            }
+        }
         PIECES_GEN.fetch_add(1, Ordering::Release);
         self.unindex_system(address, p.system, p.used);
         if self.by_object.get(&p.object) == Some(&address) {
@@ -1309,9 +1560,10 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         let rel = {
             let mut g = state_write();
             g.as_mut().and_then(|s| {
-                let old = s.by_object.get(&object).copied()?;
-                let r = s.release(old);
-                add(REMADE, 1);
+                let r = s.detach_object(object);
+                if r.is_some() {
+                    add(REMADE, 1);
+                }
                 r
             })
         };
@@ -1324,6 +1576,13 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
+    let dedup_eligible = interval_dedup_enabled() && is_interval_dedup_eligible(kind, bind, len);
+    // Query pager generation strictly BEFORE acquiring `STATE.write()` (zero lock inversion).
+    let pager_block_gen = if dedup_eligible {
+        crate::pager::block_gen_at(system, len).unwrap_or(0)
+    } else {
+        0
+    };
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let settled_drop;
     let mut remade_rel = None;
@@ -1331,9 +1590,36 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         let mut g = state_write();
         let s = g.get_or_insert_with(State::default);
         settled_drop = s.settle();
+        if s.by_object.contains_key(&object) || s.by_alias_object.contains_key(&object) {
+            remade_rel = s.detach_object(object);
+            add(REMADE, 1);
+        }
+        // `FN2-MEM.2` Part A: alias read-only placed buffer directly onto a live master
+        // piece in the same pager block generation (0 upload bytes, 0 extra VRAM).
+        if pager_block_gen != 0
+            && let Some(alias_addr) = s.try_alias_from_master(object, pager_block_gen, system, len)
+        {
+            drop(g);
+            if let Some(r) = remade_rel {
+                finish_released(&[r]);
+            }
+            if !settled_drop.is_empty() {
+                crate::host::reap_now(0, settled_drop);
+            }
+            DEDUP_HITS.fetch_add(1, Relaxed);
+            DEDUP_BYTES.fetch_add(len as u64, Relaxed);
+            LAST_MADE_OBJECT.with(|c| c.set((alias_addr, object)));
+            maybe_log_mem_singletruth();
+            #[cfg(feature = "diagnostics")]
+            add(MADE_US, began.elapsed().as_micros() as u64);
+            return Some(alias_addr);
+        }
         let Some(res) = s.reserve_room(plen) else {
             add(REFUSED, 1);
             drop(g);
+            if let Some(r) = remade_rel {
+                finish_released(&[r]);
+            }
             if !settled_drop.is_empty() {
                 crate::host::reap_now(0, settled_drop);
             }
@@ -1342,10 +1628,6 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         match res {
             RoomReservation::Ready { slot, offset, span } => {
                 // Fast path (99.5%): chunks already mapped; install in the same lock.
-                if let Some(&old) = s.by_object.get(&object) {
-                    remade_rel = s.release(old);
-                    add(REMADE, 1);
-                }
                 #[cfg(feature = "diagnostics")]
                 {
                     let meeting = s.meeting(system, system + len.max(1));
@@ -1383,6 +1665,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                         kind,
                         written: false,
                         decommitted: false,
+                        owner_alive: true,
+                        alias_refs: 0,
+                        pager_block_gen,
                         span,
                         #[cfg(feature = "diagnostics")]
                         bound: false,
@@ -1537,6 +1822,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     kind,
                     written: false,
                     decommitted: false,
+                    owner_alive: true,
+                    alias_refs: 0,
+                    pager_block_gen,
                     span,
                     #[cfg(feature = "diagnostics")]
                     bound: false,
@@ -1608,6 +1896,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     kind,
                     written: false,
                     decommitted: false,
+                    owner_alive: true,
+                    alias_refs: 0,
+                    pager_block_gen,
                     span: Some(span),
                     #[cfg(feature = "diagnostics")]
                     bound: false,
@@ -1632,6 +1923,12 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         add(MADE_US, began.elapsed().as_micros() as u64);
         return None;
     };
+    if pager_block_gen != 0
+        && let Some(s) = state_write().as_mut()
+    {
+        s.register_master(address, id, pager_block_gen, system, len);
+    }
+    LAST_MADE_OBJECT.with(|c| c.set((address, object)));
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
@@ -1675,10 +1972,87 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             }
         }
     }
+    // `FN2-MEM.2` Part B (default ON; `LARP_PAGER_DECOMMIT_GPU_ONLY=0` disables):
+    // attempt safe full-64 KiB pure-GPU block reclaim after upload finishes.
+    if uploaded
+        && kind == Kind::Placed
+        && len >= crate::pager::PAGE
+        && (bind & (2 | 4 | 8 | 0x80)) == 0
+        && crate::pager::decommit_gpu_only_enabled()
+    {
+        let p_start = system.next_multiple_of(crate::pager::PAGE);
+        let p_end = system.saturating_add(len) & !(crate::pager::PAGE - 1);
+        if p_end > p_start {
+            crate::pager::try_decommit_gpu_only_pages(p_start, p_end - p_start);
+        }
+    }
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
     Some(address)
+}
+
+/// Checks whether `[page_addr, page_addr + page_len)` is 100% covered by live,
+/// already-uploaded, non-`written`, non-CPU-read (`(bind & (2 | 4 | 8 | 0x80)) == 0`)
+/// `Kind::Placed` pieces, atomically marking them `decommitted = true` so CPU
+/// readers treat the page as GPU-only before `pager` enqueues `MEM_DECOMMIT`.
+pub(crate) fn try_mark_gpu_only_page_decommitted(page_addr: usize, page_len: usize) -> bool {
+    let Some(page_end) = page_addr.checked_add(page_len) else {
+        return false;
+    };
+    if page_len == 0 {
+        return false;
+    }
+    let mut g = state_write();
+    let Some(s) = g.as_mut() else {
+        return false;
+    };
+    let meeting = s.meeting(page_addr, page_end);
+    if meeting.is_empty() {
+        return false;
+    }
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(meeting.len());
+    for &addr in &meeting {
+        let Some(p) = s.pieces.get(&addr) else {
+            return false;
+        };
+        if p.kind != Kind::Placed
+            || (p.bind & (2 | 4 | 8 | 0x80)) != 0
+            || p.written
+            || !p.ready.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let end = p.system.saturating_add(p.used);
+        spans.push((p.system.max(page_addr), end.min(page_end)));
+    }
+    spans.sort_unstable();
+    let mut covered = page_addr;
+    for (a, b) in spans {
+        if a > covered {
+            return false;
+        }
+        covered = covered.max(b);
+        if covered >= page_end {
+            break;
+        }
+    }
+    if covered < page_end {
+        return false;
+    }
+    let mut changed = false;
+    for addr in meeting {
+        if let Some(p) = s.pieces.get_mut(&addr)
+            && !p.decommitted
+        {
+            p.decommitted = true;
+            changed = true;
+        }
+    }
+    if changed {
+        PIECES_GEN.fetch_add(1, Ordering::Release);
+    }
+    true
 }
 
 /// Diagnostic lookup for `pager.rs` VEH read-fault canary: finds any live piece
@@ -1717,7 +2091,19 @@ fn initial_address(
 /// The piece made at `address` was not used after all (the title's
 /// creation failed after it): released at once.
 pub fn unmade(address: u64) {
-    let rel = state_write().as_mut().and_then(|s| s.release(address));
+    let last_obj = LAST_MADE_OBJECT.with(|c| {
+        let (a, obj) = c.get();
+        if a == address && obj != 0 {
+            c.set((0, 0));
+            Some(obj)
+        } else {
+            None
+        }
+    });
+    let rel = state_write().as_mut().and_then(|s| match last_obj {
+        Some(obj) => s.detach_object(obj),
+        None => s.unmake_by_address(address),
+    });
     if let Some(r) = rel {
         finish_released(&[r]);
     }
@@ -1734,17 +2120,15 @@ pub fn ended(object: usize, system: usize) {
     let rel = {
         let mut g = state_write();
         let Some(s) = g.as_mut() else { return };
-        match s.by_object.get(&object).copied() {
-            Some(address) => {
-                let r = s.release(address);
-                add(ENDED, 1);
-                r
-            }
-            None if crate::pager::in_arena(system, 1) => {
-                add(ENDED_NO_PIECE, 1);
-                None
-            }
-            None => None,
+        if s.by_object.contains_key(&object) || s.by_alias_object.contains_key(&object) {
+            let r = s.detach_object(object);
+            add(ENDED, 1);
+            r
+        } else if crate::pager::in_arena(system, 1) {
+            add(ENDED_NO_PIECE, 1);
+            None
+        } else {
+            None
         }
     };
     if let Some(r) = rel {
@@ -2029,14 +2413,10 @@ pub(crate) fn filled(system: usize, len: usize) {
         return;
     }
     let found: Vec<(u64, u64, usize, usize, u64)> = {
-        #[cfg(feature = "diagnostics")]
         let mut g = state_write();
-        #[cfg(not(feature = "diagnostics"))]
-        let g = state_read();
-        #[cfg(feature = "diagnostics")]
         let Some(s) = g.as_mut() else { return };
-        #[cfg(not(feature = "diagnostics"))]
-        let Some(s) = g.as_ref() else { return };
+        // Mutable vertex-copy fills must never remain eligible as immutable dedup masters.
+        s.invalidate_masters_overlapping(a, b);
         let meeting = s.meeting(a, b);
         meeting
             .into_iter()
@@ -2231,7 +2611,9 @@ pub(crate) fn readable_piece(at: u64, len: u64, reader: Reader) -> (u64, Option<
     if e.written != 0 {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    (e.system + (at - e.addr), Some(PieceRead { base: e.addr, id: e.id }))
+    let sys = e.system + (at - e.addr);
+    crate::pager::mark_page_cpu_read(sys as usize, len.max(1) as usize);
+    (sys, Some(PieceRead { base: e.addr, id: e.id }))
 }
 
 /// Where the layer reads `[at, at + len)` (an address it was given): a
@@ -2250,7 +2632,9 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     if e.written != 0 {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    e.system + (at - e.addr)
+    let sys = e.system + (at - e.addr);
+    crate::pager::mark_page_cpu_read(sys as usize, len.max(1) as usize);
+    sys
 }
 
 /// Fast bounds validation for RT quantised vertex headers (`rt.rs`) on
@@ -2267,6 +2651,8 @@ pub(crate) fn header_readable(at: u64, len: u64) -> Option<bool> {
         add(READS + Reader::Header as usize, 1);
         return Some((at - e.addr).saturating_add(len) <= e.used);
     }
+    let sys = e.system + (at - e.addr);
+    crate::pager::mark_page_cpu_read(sys as usize, len.max(1) as usize);
     None
 }
 
@@ -2388,11 +2774,15 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
         add(WRITES_NO_PIECE, 1);
         return;
     };
-    let Some(p) = s.pieces.get_mut(&a) else { return };
-    if !p.written {
-        p.written = true;
-        PIECES_GEN.fetch_add(1, Ordering::Release);
-    }
+    let (pid, pgen) = {
+        let Some(p) = s.pieces.get_mut(&a) else { return };
+        if !p.written {
+            p.written = true;
+            PIECES_GEN.fetch_add(1, Ordering::Release);
+        }
+        (p.id, p.pager_block_gen)
+    };
+    s.unregister_master(pgen, a, pid);
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
@@ -2890,6 +3280,13 @@ pub(crate) fn report(frames: f64) {
         per(ALIAS_NO_PIECE),
         per(ALIAS_PAST_END),
     );
+    tracing::debug!(
+        "mem_singletruth: pieces_dedup_hits={} pieces_dedup_bytes={} pager_decommit_pages={} pager_decommit_mib={}",
+        DEDUP_HITS.load(Relaxed),
+        DEDUP_BYTES.load(Relaxed),
+        crate::pager::decommit_stage0_stats().0,
+        crate::pager::decommit_stage0_stats().1,
+    );
     let over: Vec<u64> = OVER.iter().map(|n| n.load(Relaxed)).collect();
     if over.iter().any(|&n| n > 0) {
         tracing::debug!(
@@ -3100,6 +3497,9 @@ mod tests {
                 kind: Kind::Other,
                 written: false,
                 decommitted: false,
+                owner_alive: true,
+                alias_refs: 0,
+                pager_block_gen: 0,
                 span: None,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -3155,5 +3555,114 @@ mod tests {
         assert_eq!(s.by_object.get(&(UNIT as usize)), Some(&UNIT));
         assert_eq!(s.meeting(REACH, REACH + 32), [UNIT]);
         assert_eq!(s.resting.len(), 1);
+    }
+
+    fn insert_placed_master(
+        s: &mut State,
+        address: u64,
+        id: u64,
+        object: usize,
+        system: usize,
+        used: usize,
+        bind: u16,
+        kind: Kind,
+        pager_block_gen: u64,
+    ) {
+        s.pieces.insert(
+            address,
+            Piece {
+                id,
+                ready: AtomicBool::new(true),
+                slot: 0,
+                offset: address,
+                len: (used as u64).max(1).next_multiple_of(UNIT),
+                system,
+                used,
+                object,
+                bind,
+                kind,
+                written: false,
+                decommitted: false,
+                owner_alive: true,
+                alias_refs: 0,
+                pager_block_gen,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        s.index_system(address, system, used);
+        s.by_object.insert(object, address);
+        if is_interval_dedup_eligible(kind, bind, used) {
+            s.register_master(address, id, pager_block_gen, system, used);
+        }
+    }
+
+    #[test]
+    fn interval_dedup_exact_subrange_multiple_views_and_epoch_invalidation() {
+        let mut s = State::default();
+        let base = 0x10_0000usize;
+        insert_placed_master(&mut s, 0x1000, 1, 0xA001, base, 0x4000, 0x1 | 0x8, Kind::Placed, 7);
+
+        // Exact match aliases directly with 0 offset.
+        assert_eq!(s.try_alias_from_master(0xA002, 7, base, 0x4000), Some(0x1000));
+        // Strict sub-range aliases with exact relative offset.
+        assert_eq!(s.try_alias_from_master(0xA003, 7, base + 0x500, 0x1000), Some(0x1500));
+        // Multiple overlapping views share the same master piece.
+        assert_eq!(s.try_alias_from_master(0xA004, 7, base + 0x1000, 0x2000), Some(0x2000));
+        assert_eq!(s.pieces.get(&0x1000).unwrap().alias_refs, 3);
+        // Range extending past master does not alias.
+        assert_eq!(s.try_alias_from_master(0xA005, 7, base + 0x3000, 0x2000), None);
+        // Epoch bump invalidates stale spans cleanly.
+        assert_eq!(s.try_alias_from_master(0xA006, 8, base, 0x1000), None);
+        assert_eq!(s.pieces.get(&0x1000).unwrap().alias_refs, 3);
+    }
+
+    #[test]
+    fn interval_dedup_excludes_mutable_uav_cbv_and_vertex_copy() {
+        assert!(is_interval_dedup_eligible(Kind::Placed, 0x1, 256)); // VB
+        assert!(is_interval_dedup_eligible(Kind::Placed, 0x2, 256)); // IB
+        assert!(is_interval_dedup_eligible(Kind::Placed, 0x1 | 0x8, 256)); // VB | SRV
+        assert!(!is_interval_dedup_eligible(Kind::Placed, 0x4, 256)); // CBV
+        assert!(!is_interval_dedup_eligible(Kind::Placed, 0x80, 256)); // UAV
+        assert!(!is_interval_dedup_eligible(Kind::VertexCopy, 0x1, 256)); // mutable filled()
+        assert!(!is_interval_dedup_eligible(Kind::Other, 0x1, 256));
+        assert!(!is_interval_dedup_eligible(Kind::Placed, 0x1, 0));
+
+        // Alias view must never be returned by `alias_source` (`State::alias`).
+        let mut s = State::default();
+        insert_placed_master(&mut s, 0x2000, 10, 0xB001, 0x20_0000, 0x1000, 0x1, Kind::Placed, 9);
+        assert_eq!(s.try_alias_from_master(0xB002, 9, 0x20_0100, 0x400), Some(0x2100));
+        assert!(s.alias(0xB002).is_none());
+        // `filled()` invalidates overlapping master so mutable bytes never alias.
+        s.invalidate_masters_overlapping(0x20_0200, 0x20_0300);
+        assert_eq!(s.try_alias_from_master(0xB003, 9, 0x20_0000, 0x400), None);
+    }
+
+    #[test]
+    fn interval_dedup_refcount_release_ordering_and_unmade_safety() {
+        let mut s = State::default();
+        insert_placed_master(&mut s, 0x3000, 20, 0xC001, 0x30_0000, 0x2000, 0x1, Kind::Placed, 11);
+        assert_eq!(s.try_alias_from_master(0xC002, 11, 0x30_0000, 0x2000), Some(0x3000)); // delta == 0
+        assert_eq!(s.try_alias_from_master(0xC003, 11, 0x30_0400, 0x800), Some(0x3400));
+
+        // Ending the master owner while 2 aliases live keeps the piece resident.
+        assert!(s.detach_object(0xC001).is_none());
+        assert!(s.pieces.contains_key(&0x3000));
+        assert!(!s.pieces.get(&0x3000).unwrap().owner_alive);
+        assert_eq!(s.pieces.get(&0x3000).unwrap().alias_refs, 2);
+
+        // unmake_by_address on alias keeps remaining alias & master alive.
+        assert!(s.unmake_by_address(0x3400).is_none());
+        assert!(s.pieces.contains_key(&0x3000));
+        assert_eq!(s.pieces.get(&0x3000).unwrap().alias_refs, 1);
+
+        // Detaching the final alias releases the master piece cleanly.
+        let released = s.detach_object(0xC002);
+        assert_eq!(released.map(|(a, _, id)| (a, id)), Some((0x3000, 20)));
+        assert!(s.pieces.is_empty());
+        assert!(s.by_alias_object.is_empty());
+        assert!(s.aliases_by_master.is_empty());
+        assert!(s.masters_by_gen.is_empty());
     }
 }
