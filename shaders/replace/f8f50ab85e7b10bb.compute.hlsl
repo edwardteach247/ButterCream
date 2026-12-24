@@ -539,7 +539,7 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
     [branch]
     if (s14_blend > 0.0f)
     {
-        ByteAddressBuffer srv_5e0 = ResourceDescriptorHeap[min(srv5e0_slot, NULL_SLOT)];
+        ByteAddressBuffer srv_5e0 = ResourceDescriptorHeap[srv5e0_slot];
         const float inv255 = asfloat(0x3b808081u);
         float ov_r = out_r;
         float ov_g = out_g;
@@ -593,9 +593,9 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
     }
 
     // 0x3a18..0x3e04: Compute spawn sprite record (uav_140, stride 164) & sort entry (uav_180, stride 8).
-    ByteAddressBuffer srv_000 = ResourceDescriptorHeap[min(srv000_slot, NULL_SLOT)];
-    RWByteAddressBuffer uav_140 = ResourceDescriptorHeap[min(uav140_slot, NULL_SLOT)];
-    RWByteAddressBuffer uav_180 = ResourceDescriptorHeap[min(uav180_slot, NULL_SLOT)];
+    ByteAddressBuffer srv_000 = ResourceDescriptorHeap[srv000_slot];
+    RWByteAddressBuffer uav_140 = ResourceDescriptorHeap[uav140_slot];
+    RWByteAddressBuffer uav_180 = ResourceDescriptorHeap[uav180_slot];
     const uint3 v52_54 = srv_000.Load3(bc_off(srv000_base, v25 * 12u));
     const float z_bias = mad(asfloat(0x3c010204u), float((v11 >> 24u) & 0xffu), -1.0f);
     const float z_pos = z_bias + v17;
