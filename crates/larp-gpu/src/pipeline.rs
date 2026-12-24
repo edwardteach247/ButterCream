@@ -2508,8 +2508,8 @@ pub(crate) mod opening;
 pub mod precompile;
 pub(crate) mod roots;
 pub use make::{
-    making_on_this_thread, on_preload_exit, preload_done, set_distant_rt_shadows,
-    set_nv_shader_heap_mb,
+    making_on_this_thread, on_preload_exit, preload_done, prewarm_for_hashes,
+    set_distant_rt_shadows, set_nv_shader_heap_mb,
 };
 pub(crate) use make::set_driver_version;
 pub(crate) mod samplers;

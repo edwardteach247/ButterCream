@@ -707,6 +707,27 @@ pub(crate) struct PipelineIndex {
     pub(crate) from_cache: bool,
 }
 
+/// Builds a shader-short-hash (`u64`) to pipeline-key (`[u8; 16]`) reverse index
+/// from the mapped `created-pipelines.bin` catalog for stream-ahead PSO prewarming.
+pub(crate) fn build_shader_to_pipelines(
+    pipe_bytes: &[u8],
+    pipe_idx: &PipelineIndex,
+) -> crate::host::FastMap<u64, Vec<[u8; 16]>> {
+    let mut reverse: crate::host::FastMap<u64, Vec<[u8; 16]>> = crate::host::FastMap::default();
+    for entry in &pipe_idx.entries {
+        let Some(listed) = prepare_at(pipe_bytes, entry) else {
+            continue;
+        };
+        for &(_, shader_hash) in listed.shaders_slice() {
+            let bucket = reverse.entry(shader_hash).or_default();
+            if bucket.last() != Some(&entry.pipeline_key) && !bucket.contains(&entry.pipeline_key) {
+                bucket.push(entry.pipeline_key);
+            }
+        }
+    }
+    reverse
+}
+
 fn slice_hashes(bytes: &[u8], valid_len: usize) -> ([u8; 32], [u8; 32]) {
     let prefix = &bytes[..valid_len];
     let head = *blake3::hash(&prefix[..prefix.len().min(IDX_SAMPLE_BYTES)]).as_bytes();
@@ -2273,5 +2294,52 @@ mod tests {
         assert_eq!(seed_missing_lists(&dir), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_shader_to_pipelines_indexes_and_dedups_keys() {
+        let mut pipe_bytes = TAG.to_vec();
+        let mut make_rec = |shader_hashes: &[(u8, u64)]| -> (u64, u32) {
+            let mut body = vec![shader_hashes.len() as u8];
+            for &(stage, hash) in shader_hashes {
+                body.push(stage);
+                body.extend_from_slice(&hash.to_le_bytes());
+            }
+            body.push(0); // non-stream (no subobjects)
+            let offset = (pipe_bytes.len() + 4) as u64;
+            pipe_bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            pipe_bytes.extend_from_slice(&body);
+            (offset, body.len() as u32)
+        };
+        let (off_a, len_a) = make_rec(&[(0, 0xAAAA_BBBB_CCCC_DDDD), (1, 0x1111_2222_3333_4444)]);
+        let (off_b, len_b) = make_rec(&[(0, 0xAAAA_BBBB_CCCC_DDDD), (0, 0xAAAA_BBBB_CCCC_DDDD)]);
+        let key_a = [0xAAu8; 16];
+        let key_b = [0xBBu8; 16];
+        let idx = PipelineIndex {
+            entries: vec![
+                PipelineIdxEntry {
+                    pipeline_key: key_a,
+                    shader_set_sig: [1; 16],
+                    primary_hash: 0xAAAA_BBBB_CCCC_DDDD,
+                    offset: off_a,
+                    len: len_a,
+                    flags: 0,
+                },
+                PipelineIdxEntry {
+                    pipeline_key: key_b,
+                    shader_set_sig: [2; 16],
+                    primary_hash: 0xAAAA_BBBB_CCCC_DDDD,
+                    offset: off_b,
+                    len: len_b,
+                    flags: 0,
+                },
+            ],
+            whole: pipe_bytes.len() as u64,
+            from_cache: true,
+        };
+        let rev = build_shader_to_pipelines(&pipe_bytes, &idx);
+        assert_eq!(rev.get(&0xAAAA_BBBB_CCCC_DDDD).map(Vec::as_slice), Some(&[key_a, key_b][..]));
+        assert_eq!(rev.get(&0x1111_2222_3333_4444).map(Vec::as_slice), Some(&[key_a][..]));
+        assert!(!rev.contains_key(&0xDEAD_BEEF));
     }
 }

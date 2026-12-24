@@ -1716,6 +1716,165 @@ pub(crate) fn prewarm(q: &Arc<Pending>) -> bool {
     queue(q, false)
 }
 
+/// Maximum PSOs queued per shader hash and per streamed chunk call during
+/// `prewarm_for_hashes` so shared uber-shaders never flood compile workers.
+const MAX_STREAM_PREWARM_PER_HASH: usize = 32;
+const MAX_STREAM_PREWARM_PER_CALL: usize = 64;
+
+static STREAM_PREWARM_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static STREAM_PREWARM_HASHES: AtomicU64 = AtomicU64::new(0);
+static STREAM_PREWARM_QUEUED: AtomicU64 = AtomicU64::new(0);
+
+fn stream_prewarm_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_STREAM_PREWARM").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
+pub(super) fn stream_prewarm_stats() -> (u64, u64, u64) {
+    (
+        STREAM_PREWARM_CHUNKS.load(Ordering::Relaxed),
+        STREAM_PREWARM_HASHES.load(Ordering::Relaxed),
+        STREAM_PREWARM_QUEUED.load(Ordering::Relaxed),
+    )
+}
+
+struct ShaderReverseIndex {
+    map: crate::host::FastMap<u64, Vec<[u8; 16]>>,
+    queued_seen: crate::host::FastSet<[u8; 16]>,
+}
+
+impl ShaderReverseIndex {
+    fn from_map(map: crate::host::FastMap<u64, Vec<[u8; 16]>>) -> Self {
+        Self { map, queued_seen: crate::host::FastSet::default() }
+    }
+
+    fn insert_pipeline(&mut self, key: [u8; 16], shaders: &[Arc<Shader>]) {
+        for shader in shaders {
+            let Ok(hash) = u64::from_str_radix(&shader.hash, 16) else {
+                continue;
+            };
+            let bucket = self.map.entry(hash).or_default();
+            if bucket.last() != Some(&key) && !bucket.contains(&key) {
+                bucket.push(key);
+            }
+        }
+    }
+
+    fn collect_candidates(
+        &mut self,
+        hashes: &[u64],
+        max_per_hash: usize,
+        max_total: usize,
+        mut skip: impl FnMut(&[u8; 16]) -> bool,
+    ) -> Vec<[u8; 16]> {
+        let mut out = Vec::new();
+        for &hash in hashes {
+            if out.len() >= max_total {
+                break;
+            }
+            let Some(keys) = self.map.get(&hash) else {
+                continue;
+            };
+            let mut taken_for_hash = 0usize;
+            for &key in keys {
+                if taken_for_hash >= max_per_hash || out.len() >= max_total {
+                    break;
+                }
+                if self.queued_seen.contains(&key) {
+                    continue;
+                }
+                if skip(&key) {
+                    self.queued_seen.insert(key);
+                    continue;
+                }
+                self.queued_seen.insert(key);
+                out.push(key);
+                taken_for_hash += 1;
+            }
+        }
+        out
+    }
+}
+
+static STREAM_REVERSE_INDEX: OnceLock<std::sync::RwLock<ShaderReverseIndex>> = OnceLock::new();
+
+fn install_stream_reverse_index(map: crate::host::FastMap<u64, Vec<[u8; 16]>>) {
+    let _ = STREAM_REVERSE_INDEX.set(std::sync::RwLock::new(ShaderReverseIndex::from_map(map)));
+}
+
+fn record_stream_reverse_index(p: &Pending) {
+    if let Some(rev) = STREAM_REVERSE_INDEX.get()
+        && let Ok(mut guard) = rev.try_write()
+    {
+        guard.insert_pipeline(p.key_raw(), &p.shaders);
+    }
+}
+
+/// Predictive stream-ahead PSO prewarm (`FN2-GFX.4`, default ON;
+/// `LARP_STREAM_PREWARM=0` disables): looks up un-warmed PSOs referencing
+/// `hashes` in the `created.rs` + live `SHARED` shader-to-PSO reverse index,
+/// deduplicating against `manifest.rs` and already-made/queued PSOs, then
+/// queues survivors off-thread to compile workers at `QUEUED` priority.
+pub fn prewarm_for_hashes(hashes: &[u64]) -> usize {
+    if !stream_prewarm_enabled() || hashes.is_empty() {
+        return 0;
+    }
+    STREAM_PREWARM_CHUNKS.fetch_add(1, Ordering::Relaxed);
+    STREAM_PREWARM_HASHES.fetch_add(hashes.len() as u64, Ordering::Relaxed);
+    if HOLD.load(Ordering::Acquire) {
+        return 0;
+    }
+    let Some(rev) = STREAM_REVERSE_INDEX.get() else {
+        return 0;
+    };
+    let candidate_keys = {
+        let mut guard = rev.write().unwrap_or_else(|e| e.into_inner());
+        guard.collect_candidates(
+            hashes,
+            MAX_STREAM_PREWARM_PER_HASH,
+            MAX_STREAM_PREWARM_PER_CALL,
+            super::manifest::has_entry,
+        )
+    };
+    if candidate_keys.is_empty() {
+        return 0;
+    }
+    let to_queue: Vec<Arc<Pending>> = {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = shared.as_ref() else {
+            return 0;
+        };
+        candidate_keys
+            .into_iter()
+            .filter_map(|key| {
+                let p = map.get(&key)?;
+                if p.made.get().is_some()
+                    || p.warmed.load(Ordering::Relaxed)
+                    || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+                    || p.shaders.is_empty()
+                    || super::skipped_shader(&p.shaders).is_some()
+                {
+                    return None;
+                }
+                Some(Arc::clone(p))
+            })
+            .collect()
+    };
+    if to_queue.is_empty() {
+        return 0;
+    }
+    let (added, _, _) = start_priority_batch_counted(&to_queue, QUEUED);
+    if added > 0 {
+        STREAM_PREWARM_QUEUED.fetch_add(added, Ordering::Relaxed);
+    }
+    added as usize
+}
+
 /// Non-blocking peek for `pipeline::bind_and_peek`: returns `Some` only if
 /// already asked (so first-draw bookkeeping in `ready_slow` still runs) and
 /// already made, refreshing `last_used` for memory-pressure tracking.
@@ -3383,17 +3542,20 @@ static SHARED: Mutex<Option<crate::host::FastMap<[u8; 16], Arc<Pending>>>> = Mut
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
-    let p = {
+    let (p, inserted) = {
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        let p = shared
-            .get_or_insert_with(Default::default)
-            .entry(p.key.raw())
-            .or_insert_with(|| Arc::new(p));
+        let map = shared.get_or_insert_with(Default::default);
+        let key = p.key.raw();
+        let inserted = !map.contains_key(&key);
+        let p = map.entry(key).or_insert_with(|| Arc::new(p));
         if crate::perf_flags::memory_experiment() {
             p.cache_used_ms.store(crate::host::now_ms(), Ordering::Relaxed);
         }
-        p.clone()
+        (p.clone(), inserted)
     };
+    if inserted {
+        record_stream_reverse_index(&p);
+    }
     if pure_rt_water_enabled()
         && p.computes()
         && p.shaders
@@ -4442,6 +4604,12 @@ fn listed() {
         let shd_idx = super::created::open_shader_index(&catalog);
         let pipe_cat = super::created::pipeline_catalog();
         let pipe_idx = super::created::open_pipeline_index(&pipe_cat);
+        if stream_prewarm_enabled() {
+            install_stream_reverse_index(super::created::build_shader_to_pipelines(
+                pipe_cat.bytes(),
+                &pipe_idx,
+            ));
+        }
         let idx_ms = idx_t0.elapsed().as_millis() as u64;
         let with_variant = super::created::quads();
         let with_variant_raw: crate::host::FastSet<[u8; 16]> = with_variant
@@ -10857,5 +11025,29 @@ mod tests {
         // post-HOLD `bg_workers` slots from `0..in_play`.
         assert!(!full_compile_burst());
         assert!(next_with_hydration(999, false, true, None).is_none());
+    }
+
+    #[test]
+    fn stream_prewarm_reverse_index_dedups_and_caps() {
+        let k1 = [1u8; 16];
+        let k2 = [2u8; 16];
+        let k3 = [3u8; 16];
+        let k4 = [4u8; 16];
+        let mut rev = ShaderReverseIndex::from_map(crate::host::FastMap::default());
+        let s1 = test_shader("pixel", "0123456789abcdef");
+        let s2 = test_shader("vertex", "fedcba9876543210");
+        let h1 = u64::from_str_radix(&s1.hash, 16).unwrap();
+        let h2 = u64::from_str_radix(&s2.hash, 16).unwrap();
+        rev.insert_pipeline(k1, &[s1.clone()]);
+        rev.insert_pipeline(k2, &[s1.clone(), s2.clone()]);
+        rev.insert_pipeline(k3, &[s1]);
+        rev.insert_pipeline(k4, &[s2]);
+        // k2 is already warm in manifest; k3 exceeds per-hash cap of 1.
+        let picked = rev.collect_candidates(&[h1, h2], 1, 2, |k| *k == k2);
+        assert_eq!(picked, vec![k1, k4]);
+        // Repeat query for the same hashes yields empty (already seen/warm).
+        let repeat = rev.collect_candidates(&[h1, h2], 10, 10, |_| false);
+        assert_eq!(repeat, vec![k3]);
+        assert!(rev.collect_candidates(&[h1, h2], 10, 10, |_| false).is_empty());
     }
 }
