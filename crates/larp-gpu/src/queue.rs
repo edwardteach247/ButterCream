@@ -549,15 +549,72 @@ pub(crate) fn submit_lane_busy() -> bool {
     SUBMIT_LANE_INFLIGHT.load(Ordering::Relaxed) != 0
 }
 
+/// Logical-CPU floor (`>= 9`, i.e. 6C/12T+) for auto-enabling the decoupled
+/// `larp-submit` MMCSS thread. On `ultra_low_vram` (`<= 4.5 GiB`, e.g. GTX 970M
+/// 3 GB) or `<= 8`-thread CPUs (e.g. 4C/8T mobile/desktop), `larp-submit` lags
+/// behind the title thread while global upload queues (`OWNED_SENDS`/`heapfeed`)
+/// and live title RAM (`Step::Fill`/`Step::Refresh`/`open_uses`) advance ahead
+/// of queued submissions (causing 1-frame torn hair explosions) and MMCSS thread
+/// contention costs ~15–20% FPS. Explicit `LARP_ASYNC_SUBMIT=1|0` always wins.
+const ASYNC_SUBMIT_MIN_LOGICAL_CPUS: usize = 9;
+
+fn parse_async_submit_override(val: Option<&str>) -> Option<bool> {
+    let v = val?.trim();
+    if v.is_empty() {
+        return None;
+    }
+    match v.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+fn async_submit_enabled_for(
+    late: bool,
+    ultra_low_vram: bool,
+    logical_cpus: usize,
+    env_raw: Option<&str>,
+) -> bool {
+    if !late {
+        return false;
+    }
+    if let Some(explicit) = parse_async_submit_override(env_raw) {
+        return explicit;
+    }
+    !ultra_low_vram && logical_cpus >= ASYNC_SUBMIT_MIN_LOGICAL_CPUS
+}
+
 pub(crate) fn async_submit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::host::late()
-            && !std::env::var("LARP_ASYNC_SUBMIT")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let late = crate::host::late();
+        let env_raw = std::env::var("LARP_ASYNC_SUBMIT").ok();
+        let figs = crate::cardmem::cached_figures().or_else(crate::cardmem::figures);
+        let ultra_low_vram =
+            figs.is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
+        let logical_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(0);
+        let on = async_submit_enabled_for(
+            late,
+            ultra_low_vram,
+            logical_cpus,
+            env_raw.as_deref(),
+        );
         if on {
-            tracing::info!("queues: decoupled async submit thread (larp-submit) enabled (LARP_ASYNC_SUBMIT=0 disables)");
+            tracing::info!(
+                ultra_low_vram,
+                logical_cpus,
+                "queues: decoupled async submit thread (larp-submit) enabled (LARP_ASYNC_SUBMIT=0 disables)"
+            );
+        } else if late {
+            tracing::info!(
+                ultra_low_vram,
+                logical_cpus,
+                env_override = env_raw.as_deref().unwrap_or(""),
+                "queues: inline late submission on title thread (LARP_ASYNC_SUBMIT=0; auto-disabled on ultra_low_vram <=4.5 GiB or <=8 logical threads, set LARP_ASYNC_SUBMIT=1 to force)"
+            );
         }
         on
     })
@@ -3132,5 +3189,30 @@ mod coalesce_tests {
         assert!(parse_present_dep_wait(Some("1")));
         assert!(!parse_present_dep_wait(Some("0")));
         assert!(!parse_present_dep_wait(Some("false")));
+    }
+
+    #[test]
+    fn async_submit_auto_disables_on_ultra_low_vram_or_low_core_cpus_with_overrides() {
+        // Never enabled when `!late()`.
+        assert!(!async_submit_enabled_for(false, false, 16, None));
+        assert!(!async_submit_enabled_for(false, false, 16, Some("1")));
+
+        // Auto-disabled on ultra_low_vram (<=4.5 GiB, e.g. GTX 970M 3 GB) or <=8 logical threads.
+        assert!(!async_submit_enabled_for(true, true, 8, None));
+        assert!(!async_submit_enabled_for(true, true, 16, None));
+        assert!(!async_submit_enabled_for(true, false, 8, None));
+        assert!(!async_submit_enabled_for(true, false, 4, None));
+
+        // Auto-enabled on >=12-thread / >=8 GB desktop & gaming laptop rigs (6C/12T+).
+        assert!(async_submit_enabled_for(true, false, 12, None));
+        assert!(async_submit_enabled_for(true, false, 16, None));
+        assert!(async_submit_enabled_for(true, false, 16, Some("")));
+        assert!(async_submit_enabled_for(true, false, 16, Some("garbage")));
+
+        // Explicit LARP_ASYNC_SUBMIT=1|0 overrides auto policy in both directions.
+        assert!(async_submit_enabled_for(true, true, 8, Some("1")));
+        assert!(async_submit_enabled_for(true, true, 8, Some(" true ")));
+        assert!(!async_submit_enabled_for(true, false, 16, Some("0")));
+        assert!(!async_submit_enabled_for(true, false, 16, Some("OFF")));
     }
 }
