@@ -216,9 +216,6 @@ float distance_guide(Texture2D<float> rays, uint2 pixel) {
 }
 
 void scene(uint3 id) {
-    if ((flags & 1u) != 0u) {
-        hit_out[id.xy] = distance_guide(hit_in, id.xy);
-    }
     if ((flags & 2u) != 0u) {
         float bias;
         if ((flags & 256u) != 0u) {
@@ -235,7 +232,19 @@ void scene(uint3 id) {
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
-    if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
+#if OCT24
+    // Under OCT24, normal_texel.r holds gloss and .gba holds the 24-bit octahedral normal
+    // (`02-larpcity` `eb913cc48` #746, GPL-3.0-or-later).
+    bool unwritten = !any(normal_texel.gba) && !any(albedo.rgb) && !any(specular.rgb);
+#else
+    bool unwritten = !any(normal_texel.rgb) && !any(albedo.rgb) && !any(specular.rgb);
+#endif
+    if ((flags & 1u) != 0u) {
+        // Preserve the title's sparse ray repair and use a finite FP16 miss for sky
+        // (`01-vodka` `01a10509` #34, GPL-3.0-or-later).
+        hit_out[id.xy] = unwritten ? 65504.0 : min(distance_guide(hit_in, id.xy), 65504.0);
+    }
+    if (unwritten) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
@@ -1086,6 +1095,21 @@ mod tests {
         assert!(!include_str!("convert.rs").split("#[cfg(test)]").next().unwrap().contains(".ResourceBarrier("));
         assert!(code.contains("specular = x2 * (2.0 - specular);"));
         assert!(!code.contains("specular = x2 * (2.0 - x2);"));
+        let unwritten_at = code.find("!any(normal_texel.gba) && !any(albedo.rgb) && !any(specular.rgb)")
+            .expect("OCT24 sky check must inspect normal_texel.gba");
+        let hit_at = code.find("hit_out[id.xy] = unwritten ? 65504.0 : min(distance_guide(hit_in, id.xy), 65504.0);")
+            .expect("hit_out must clamp to 65504.0 for unwritten sky");
+        assert!(hit_at > unwritten_at, "hit_out write must run after computing unwritten");
+    }
+
+    #[test]
+    fn convert_hlsl_compiles_for_non_oct24_as_well() {
+        let mut kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
+        kinds.oct24 = false;
+        let source = format!("{}{SOURCE}", kinds.defines());
+        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("non-OCT24 RR convert HLSL must compile under FXC cs_5_1");
+        assert!(!code.is_empty());
     }
 
     #[test]

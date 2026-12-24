@@ -776,12 +776,37 @@ pub(crate) fn unprojection(m: &abi::Float4x4) -> abi::Float4x4 {
 }
 
 fn still_constants(f: &Frame) -> abi::Constants {
-    let (near, far) = (f.planes[0].min(f.planes[1]), f.planes[0].max(f.planes[1]));
-    let aspect = f.render[0].max(1) as f32 / f.render[1].max(1) as f32;
-    let to_clip = projection(near, far, f.fov, aspect, f.depth_inverted);
+    still_constants_of(
+        f.render,
+        f.vectors_size,
+        f.vectors_scale,
+        f.jitter,
+        f.reset,
+        f.planes,
+        f.fov,
+        f.depth_inverted,
+        f.vectors_jittered,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn still_constants_of(
+    render: [u32; 2],
+    vectors_size: [u32; 2],
+    vectors_scale: [f32; 2],
+    jitter: [f32; 2],
+    reset: bool,
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+    vectors_jittered: bool,
+) -> abi::Constants {
+    let (near, far) = (planes[0].min(planes[1]), planes[0].max(planes[1]));
+    let aspect = render[0].max(1) as f32 / render[1].max(1) as f32;
+    let to_clip = projection(near, far, fov, aspect, depth_inverted);
     let scale = |i: usize| {
-        let s = if f.vectors_scale[i] == 0.0 { f.vectors_size[i] as f32 } else { f.vectors_scale[i] };
-        s / f.vectors_size[i].max(1) as f32
+        let s = if vectors_scale[i] == 0.0 { vectors_size[i] as f32 } else { vectors_scale[i] };
+        s / vectors_size[i].max(1) as f32
     };
     let [cam_ov, dil_ov, jit_ov] = crate::dlssfg::ForStreamline::slfg_flag_overrides();
     abi::Constants {
@@ -791,7 +816,7 @@ fn still_constants(f: &Frame) -> abi::Constants {
         clip_to_lens_clip: IDENTITY,
         clip_to_prev_clip: IDENTITY,
         prev_clip_to_clip: IDENTITY,
-        jitter_offset: f.jitter,
+        jitter_offset: jitter,
         mvec_scale: [scale(0), scale(1)],
         camera_pinhole_offset: [0.0, 0.0],
         camera_pos: [0.0, 0.0, 0.0],
@@ -800,16 +825,18 @@ fn still_constants(f: &Frame) -> abi::Constants {
         camera_fwd: [0.0, 0.0, 1.0],
         camera_near: near,
         camera_far: far,
-        camera_fov: f.fov,
+        camera_fov: fov,
         camera_aspect_ratio: aspect,
-        motion_vectors_invalid_value: 0.0,
-        depth_inverted: abi::boolean(f.depth_inverted),
+        // Streamline treats pixels whose MV equals `motion_vectors_invalid_value`
+        // as invalid; 0.0 wrongly invalidates every static pixel (sky, still camera).
+        motion_vectors_invalid_value: abi::INVALID_FLOAT,
+        depth_inverted: abi::boolean(depth_inverted),
         camera_motion_included: abi::boolean(cam_ov.unwrap_or(true)),
         motion_vectors_3d: abi::FALSE,
-        reset: abi::boolean(f.reset),
+        reset: abi::boolean(reset),
         orthographic_projection: abi::FALSE,
         motion_vectors_dilated: abi::boolean(dil_ov.unwrap_or(false)),
-        motion_vectors_jittered: abi::boolean(jit_ov.unwrap_or(f.vectors_jittered)),
+        motion_vectors_jittered: abi::boolean(jit_ov.unwrap_or(vectors_jittered)),
         min_relative_linear_depth_object_separation: 40.0,
     }
 }
@@ -1124,6 +1151,14 @@ pub fn shown_each() -> u32 {
 pub(crate) fn generating() -> u32 {
     let given = given();
     if given.on { given.count.min(MOST.load(Relaxed)) } else { 0 }
+}
+
+#[cfg(test)]
+#[test]
+fn still_constants_use_invalid_float_for_motion_vectors_invalid_value() {
+    let c = still_constants_of([1920, 1080], [1920, 1080], [-1920.0, -1080.0], [0.0, 0.0], false, [0.1, 1000.0], 1.0, true, false);
+    assert_eq!(c.motion_vectors_invalid_value, abi::INVALID_FLOAT);
+    assert_ne!(c.motion_vectors_invalid_value, 0.0);
 }
 
 #[cfg(test)]

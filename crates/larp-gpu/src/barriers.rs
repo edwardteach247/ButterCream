@@ -5923,15 +5923,22 @@ impl Read {
     #[cold]
     #[inline(never)]
     fn maybe_keep_guide_layout(&self, r: &TextureRecord, at: usize) -> bool {
-        if let Some(slot) = crate::gbuffer::guide_slot(r.resource)
-            && crate::gbuffer::keeps_guide_layout(
-                r.layout,
-                r.flags,
-                self.copies[at].pooled(),
-                crate::resource::alias_of(r.resource as crate::object::This).is_some(),
-            )
-        {
-            crate::gbuffer::guide_layout_kept(slot);
+        let Some(slot) = crate::gbuffer::guide_slot(r.resource)
+            .or_else(|| crate::rrraw::guides::surfaces::tracked_surface(r.resource).then_some(3))
+        else {
+            return false;
+        };
+        if crate::gbuffer::keeps_guide_layout(
+            r.layout,
+            r.flags,
+            self.copies[at].pooled(),
+            crate::resource::alias_of(r.resource as crate::object::This).is_some(),
+        ) {
+            if slot < 3 {
+                crate::gbuffer::guide_layout_kept(slot);
+            } else {
+                crate::rrraw::guides::surfaces::note_surface_layout_kept();
+            }
             return true;
         }
         false

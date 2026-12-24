@@ -1072,6 +1072,13 @@ int3 unpack_n10(uint p) {
 
 static const int NORMAL_DOT_MIN = 235009;
 
+// Only hardware-RT pixels (bit 31 set) are sub-sampled and bit-29 culled by the ray budget
+// culler. Non-RT fallback/SSR pixels (bit 31 clear) and non-sparse tiers must never be zeroed.
+// (Adapted from `09-darner` `5dd36bb7`, GPL-3.0-or-later.)
+bool is_culled_rt(uint word, bool is_sparse) {
+    return is_sparse && word != 0xffffffffu && (word & 0xa0000000u) == 0xa0000000u;
+}
+
 #ifdef RR_BLEND_UNIT
 float blend_factor(float factor) {
     return factor * (1.0 - unit_factor_blend) + unit_factor_blend;
@@ -1111,6 +1118,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
     uint group_size = (BC_FINITE(spatial_taps) && spatial_taps >= 1.0)
         ? (1u + min(uint(round(min(spatial_taps, 24.0))), 24u))
         : 3u;
+    bool is_sparse = (flags & 12u) != 0u || inv_rate > 1.0;
 
     uint tid = gtid.y * 16u + gtid.x;
 #ifdef RR_COUNT_WORDS
@@ -1139,7 +1147,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
                 if (ox == 0u && oy == 0u) {
                     own_word = word;
                 }
-                if (word != 0xffffffffu && (word & 0x20000000u) == 0u) {
+                if (word != 0xffffffffu && !is_culled_rt(word, is_sparse)) {
                     float4 mat = material[uint2(coord)];
                     if (BC_FINITE(mat.a) && mat.a >= 0.0 && mat.a <= 1.0) {
                         bool own = ox == 0u && oy == 0u;
@@ -1175,7 +1183,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
     }
 #endif
 
-    bool filled = own_word != 0xffffffffu && (own_word & 0x20000000u) != 0u;
+    bool filled = is_culled_rt(own_word, is_sparse);
     bool valid_roughness = tile_yr[(gtid.y + 8u) * 32u + gtid.x + 8u].y >= 0.0;
     uint tag = (own_word >> 24u) & 3u;
     float rt_scale = (flags & 4u) != 0u
@@ -2005,7 +2013,8 @@ pub(super) mod tests {
             let words = read.u32_words();
             assert!(!words.contains(&SENTINEL));
             assert_eq!(red(words[1]), 2.0);
-            assert_eq!(red(words[2]), 0.0);
+            // `keep_mask = 0x444` is non-sparse (`opaque_code = 4`, `inv_rate = 1.0`), so bit-29 HW-RT is kept.
+            assert_eq!(red(words[2]), 2.0);
             assert_eq!(red(words[16]), 2.0);
             assert_eq!(words[17], u32::MAX);
         }
@@ -2269,6 +2278,42 @@ void main(uint3 id : SV_DispatchThreadID) {
         let [x, y] = decode(a.u32_words()[0]);
         assert!(x > 350 && y.abs() < 2);
         assert_eq!(decode(b.u32_words()[0]), [y, x]);
+    }
+
+    #[test]
+    fn rrraw_energy_culled_zeroing_requires_hw_rt_and_sparse_tier() {
+        let code: String = SOURCE
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect();
+        assert!(code.contains("(word & 0xa0000000u) == 0xa0000000u"));
+        assert!(code.contains("bool is_sparse = (flags & 12u) != 0u || inv_rate > 1.0;"));
+        assert!(!code.contains("(word & 0x20000000u) == 0u"));
+        assert!(!code.contains("(own_word & 0x20000000u) != 0u"));
+        let banned_fn = ["is", "finite("].concat();
+        assert!(!code.contains(&banned_fn));
+
+        let mut f = Fixture::new();
+        let pass = f.pass(ROOT, PACKING, SOURCE);
+        let rays = [0x80000000, 0xa0000000, 0x20000000, u32::MAX];
+        let sparse_tex = EnergyTextures::make(&mut f, &[0; 4], &rays, &[0.5; 4]);
+        let non_sparse_tex = EnergyTextures::make(&mut f, &[0; 4], &rays, &[0.5; 4]);
+        let params = |keep_mask: u16| Params {
+            scales: Constants::Cpu([1.0, 1.0]),
+            frame: Constants::Cpu([0.7, 0.2, 2.0]),
+            keep_mask,
+            force_unit_factor: 0.0,
+            tint: 1.0,
+        };
+        sparse_tex.dispatch_with(&mut f, &pass, params(0x441)); // opaque_code = 1 -> inv_rate = 4.0
+        let [sparse, _] = sparse_tex.read(&f);
+        non_sparse_tex.dispatch_with(&mut f, &pass, params(0x444)); // opaque_code = 4 -> inv_rate = 1.0
+        let [non_sparse, _] = non_sparse_tex.read(&f);
+        f.run();
+        let sparse_red: Vec<f32> = sparse.u32_words().into_iter().map(red).collect();
+        let non_sparse_red: Vec<f32> = non_sparse.u32_words().into_iter().map(red).collect();
+        assert_eq!(sparse_red, [4.0, 0.0, 1.0, 1.0]);
+        assert_eq!(non_sparse_red, [1.0, 1.0, 1.0, 1.0]);
     }
 
     #[test]
