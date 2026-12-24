@@ -1016,6 +1016,21 @@ impl LibShardVault {
         out
     }
 
+    /// Returns all non-failed sealed shard indices ordered largest-first so
+    /// parallel pre-mapping overlaps the heaviest `CreatePipelineLibrary` opens
+    /// first when the current build's warm manifest has no matching entries yet.
+    fn all_shard_indices(&self) -> Vec<usize> {
+        let sealed = self.sealed.read().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<(usize, usize)> = sealed
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| !slot.failed.load(Acquire))
+            .map(|(idx, slot)| (idx, slot.len))
+            .collect();
+        out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out.into_iter().map(|(idx, _)| idx).collect()
+    }
+
     fn mark_slot_failed(slot: &ShardSlot, remove_files: bool) {
         slot.failed.store(true, Release);
         if remove_files && (std::fs::remove_file(&slot.path).is_ok() || !slot.path.exists()) {
@@ -2236,7 +2251,72 @@ fn premap_indices_parallel(
 static SHARDS_PREMAPPED: AtomicU64 = AtomicU64::new(0);
 static LOAD_SLOT_CALLS: AtomicU64 = AtomicU64::new(0);
 static LOAD_SLOT_NS: AtomicU64 = AtomicU64::new(0);
+static HOLD_LOAD_COMPUTE_NS: AtomicU64 = AtomicU64::new(0);
+static HOLD_LOAD_COMPUTE_N: AtomicU64 = AtomicU64::new(0);
+static HOLD_LOAD_GFX_NS: AtomicU64 = AtomicU64::new(0);
+static HOLD_LOAD_GFX_N: AtomicU64 = AtomicU64::new(0);
+static HOLD_CREATE_PIPE_NS: AtomicU64 = AtomicU64::new(0);
+static HOLD_CREATE_PIPE_N: AtomicU64 = AtomicU64::new(0);
 static PREMAP_LOCK: Mutex<()> = Mutex::new(());
+
+#[inline]
+fn record_hold_load(kind_idx: usize, elapsed: Duration) {
+    if !super::make::holding_input() {
+        return;
+    }
+    let ns = elapsed.as_nanos() as u64;
+    if kind_idx == 0 {
+        HOLD_LOAD_COMPUTE_NS.fetch_add(ns, Relaxed);
+        HOLD_LOAD_COMPUTE_N.fetch_add(1, Relaxed);
+    } else {
+        HOLD_LOAD_GFX_NS.fetch_add(ns, Relaxed);
+        HOLD_LOAD_GFX_N.fetch_add(1, Relaxed);
+    }
+}
+
+#[inline]
+fn record_hold_create(elapsed: Duration) {
+    if !super::make::holding_input() {
+        return;
+    }
+    HOLD_CREATE_PIPE_NS.fetch_add(elapsed.as_nanos() as u64, Relaxed);
+    HOLD_CREATE_PIPE_N.fetch_add(1, Relaxed);
+}
+
+/// Returns `(load_compute_ms, load_compute_n, load_gfx_ms, load_gfx_n, create_pipe_ms, create_pipe_n)`
+/// accumulated while `HOLD` was active.
+pub(super) fn hold_pipe_timing_stats() -> (u64, u64, u64, u64, u64, u64) {
+    (
+        HOLD_LOAD_COMPUTE_NS.load(Relaxed) / 1_000_000,
+        HOLD_LOAD_COMPUTE_N.load(Relaxed),
+        HOLD_LOAD_GFX_NS.load(Relaxed) / 1_000_000,
+        HOLD_LOAD_GFX_N.load(Relaxed),
+        HOLD_CREATE_PIPE_NS.load(Relaxed) / 1_000_000,
+        HOLD_CREATE_PIPE_N.load(Relaxed),
+    )
+}
+
+/// Total indexed pipelines across `PackVault` and `LibShardVault` (0 when cold
+/// or before the device is published).
+pub(super) fn warm_vault_pipeline_count() -> usize {
+    let Some(s) = store() else { return 0 };
+    let pack = s.pack.as_ref().map_or(0, |p| p.len());
+    let lib = s.lib_vault().map_or(0, |v| v.indexed_key_count());
+    pack.saturating_add(lib)
+}
+
+/// Selects manifest-referenced sealed shards when present, falling back to all
+/// non-failed sealed shards when the current build's warm manifest is empty.
+fn select_premap_shard_indices(
+    manifest_indices: Vec<usize>,
+    all_indices: impl FnOnce() -> Vec<usize>,
+) -> Vec<usize> {
+    if !manifest_indices.is_empty() {
+        manifest_indices
+    } else {
+        all_indices()
+    }
+}
 
 /// Minimum free physical RAM left unallocated while speculatively pre-mapping
 /// sealed `ID3D12PipelineLibrary1` shards (`2 GiB` floor protects 16-24 GB PCs).
@@ -2302,7 +2382,9 @@ pub(super) fn premap_manifest_shards(active_pipe_keys: &std::collections::HashSe
     let Some(s) = store() else { return 0 };
     let Some(vault) = s.lib_vault() else { return 0 };
     let manifest_keys = super::manifest::blob_keys_for(active_pipe_keys);
-    let shard_indices = vault.shard_indices_for_keys(&manifest_keys);
+    let manifest_shards = vault.shard_indices_for_keys(&manifest_keys);
+    let used_fallback = manifest_shards.is_empty();
+    let shard_indices = select_premap_shard_indices(manifest_shards, || vault.all_shard_indices());
     if shard_indices.is_empty() {
         return 0;
     }
@@ -2327,6 +2409,7 @@ pub(super) fn premap_manifest_shards(active_pipe_keys: &std::collections::HashSe
         tracing::debug!(
             shards = shard_indices.len(),
             budget_mb = budget >> 20,
+            fallback = used_fallback,
             "pipeline library: skipped pre-mapping manifest shards (already loaded or tight free RAM)"
         );
         return 0;
@@ -2338,6 +2421,7 @@ pub(super) fn premap_manifest_shards(active_pipe_keys: &std::collections::HashSe
         requested_shards = shard_indices.len(),
         selected_shards = filtered.len(),
         loaded,
+        fallback = used_fallback,
         budget_mb = budget >> 20,
         ms = began.elapsed().as_millis() as u64,
         "pipeline library: parallel pre-mapped manifest-active shards"
@@ -4035,7 +4119,9 @@ pub(crate) fn pipeline_with_lib(
             vault.try_load(&key, name, &load_lib)
         };
         if let Some(pso) = loaded_pso {
-            COUNTS.with_blob[kind_idx].add(created.elapsed());
+            let elapsed = created.elapsed();
+            COUNTS.with_blob[kind_idx].add(elapsed);
+            record_hold_load(kind_idx, elapsed);
             LOADED.fetch_add(1, Relaxed);
             LAST_LOADED.set(true);
             return Ok(pso);
@@ -4154,7 +4240,9 @@ fn pipeline_in_mode<T>(
             };
             match made {
                 Ok(pso) => {
-                    COUNTS.with_blob[kind].add(created.elapsed());
+                    let elapsed = created.elapsed();
+                    COUNTS.with_blob[kind].add(elapsed);
+                    record_hold_load(kind, elapsed);
                     COUNTS.blob_bytes[kind].fetch_add(slice.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     LAST_LOADED.set(true);
@@ -4210,7 +4298,9 @@ fn pipeline_in_mode<T>(
         let _call = call("make", name);
         create(None)?
     };
-    COUNTS.without[kind].add(created.elapsed());
+    let elapsed = created.elapsed();
+    COUNTS.without[kind].add(elapsed);
+    record_hold_create(elapsed);
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
@@ -6632,5 +6722,57 @@ mod w11_blobs_tests {
         let picked = filter_premap_shards(&[0, 1, 2, 3, 4], |i| slots.get(i).copied(), 500 * MIB);
         assert_eq!(picked, vec![2, 4]);
         assert!(filter_premap_shards(&[2, 4], |i| slots.get(i).copied(), 0).is_empty());
+    }
+
+    #[test]
+    fn premap_fallback_selects_all_sealed_shards_largest_first_and_loads_nonzero() {
+        // Explicit manifest shards win when non-empty.
+        assert_eq!(
+            select_premap_shard_indices(vec![2, 5], || panic!("must not scan all")),
+            vec![2, 5]
+        );
+        // Empty manifest (new build/settings boot) falls back to all non-failed sealed shards.
+        let dir = std::env::temp_dir().join(format!("larp-premap-fallback-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (id, pad_len) in [(0u64, 64usize), (1u64, 256usize), (2u64, 128usize)] {
+            let key = [id as u8 + 1; 16];
+            std::fs::write(dir.join(format!("shard-{id:04}.lib")), vec![0xAB; pad_len]).unwrap();
+            std::fs::write(
+                dir.join(format!("shard-{id:04}.idx")),
+                LibShardVault::write_idx_bytes(&[key]),
+            )
+            .unwrap();
+        }
+        let vault = LibShardVault::open_indexed(dir.clone(), false);
+        assert_eq!(vault.indexed_key_count(), 3);
+        // Mark shard idx 2 (id 2, len 128) failed and confirm fallback skips it.
+        vault.sealed.read().unwrap()[2].failed.store(true, Release);
+        let picked = select_premap_shard_indices(Vec::new(), || vault.all_shard_indices());
+        assert_eq!(picked, vec![1, 0]);
+        let budget = premap_byte_budget(Some(10 << 30));
+        let filtered = {
+            let sealed = vault.sealed.read().unwrap();
+            filter_premap_shards(
+                &picked,
+                |idx| {
+                    sealed.get(idx).map(|slot| {
+                        (
+                            slot.len as u64,
+                            slot.failed.load(Acquire),
+                            slot.loaded.read().unwrap().is_some(),
+                        )
+                    })
+                },
+                budget,
+            )
+        };
+        assert_eq!(filtered, vec![1, 0]);
+        let premapped = premap_indices_parallel(&filtered, 4, |idx| {
+            vault.sealed.read().unwrap().get(idx).is_some()
+        });
+        assert!(premapped > 0, "expected shards_premapped > 0 on empty-manifest fallback");
+        assert_eq!(premapped, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

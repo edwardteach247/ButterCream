@@ -46,6 +46,20 @@ pub(super) fn should_defer_compute_to_bg(
     bg_enabled && !lazy_policy && !is_offline && holding && has_blob && !is_keep_eager
 }
 
+/// Resolves whether a non-opening compute PSO candidate counts as warm for
+/// post-`HOLD` background warming. Uses exact per-PSO manifest hits whenever the
+/// current build's warm manifest has matching compute entries, and falls back to
+/// `vault_pipeline_count > 0` when the manifest has zero matching compute entries
+/// (for example on a fresh build/settings boot over an already-warm sharded
+/// `LibShardVault` / `PackVault`).
+pub(super) fn bg_compute_candidate_is_warm(
+    exact_hit: bool,
+    exact_hits: usize,
+    vault_pipeline_count: usize,
+) -> bool {
+    exact_hit || (exact_hits == 0 && vault_pipeline_count > 0)
+}
+
 /// Default `LARP_LAZY_COMPUTE` policy: lazy compute preload (returns `true`)
 /// whenever total physical RAM is < 16 GiB OR VRAM budget/dedicated memory is
 /// <= 4.5 GiB (`4,608 MiB`); eager compute preload otherwise.
@@ -300,6 +314,36 @@ mod tests {
         // Offline precompile and post-HOLD skip deferral.
         assert!(!should_defer_compute_to_bg(true, false, true, false, true, true));
         assert!(!should_defer_compute_to_bg(true, false, true, false, false, false));
+    }
+
+    #[test]
+    fn bg_compute_candidate_is_warm_uses_vault_fallback_only_when_manifest_empty() {
+        // Fresh build/settings (empty manifest: exact_hits == 0) over a warm >4.5 GiB vault.
+        assert!(bg_compute_candidate_is_warm(false, 0, 30_301));
+        assert!(should_defer_compute_to_bg(
+            true,
+            false,
+            bg_compute_candidate_is_warm(false, 0, 30_301),
+            false,
+            false,
+            true,
+        ));
+        // Truly cold boot (empty manifest and empty vault): keep blocking HOLD.
+        assert!(!bg_compute_candidate_is_warm(false, 0, 0));
+        assert!(!should_defer_compute_to_bg(
+            true,
+            false,
+            bg_compute_candidate_is_warm(false, 0, 0),
+            false,
+            false,
+            true,
+        ));
+        // Populated manifest (exact_hits > 0): strictly trust per-PSO exact hits.
+        assert!(bg_compute_candidate_is_warm(true, 10, 30_301));
+        assert!(!bg_compute_candidate_is_warm(false, 10, 30_301));
+        // Kill-switch =0 and low-VRAM/RAM lazy policy still refuse deferral.
+        assert!(!should_defer_compute_to_bg(false, false, true, false, false, true));
+        assert!(!should_defer_compute_to_bg(true, true, true, false, false, true));
     }
 
     #[test]

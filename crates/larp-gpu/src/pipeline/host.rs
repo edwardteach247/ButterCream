@@ -173,6 +173,17 @@ fn ms_full_corner(ms: &Shader, cached_only: bool) -> Option<(&Translated, u32)> 
     }
 }
 
+static HOLD_CORNER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOLD_RS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns `(corner_ms, rs_ms)` accumulated while `HOLD` was active.
+pub(super) fn hold_host_timing_stats() -> (u64, u64) {
+    (
+        HOLD_CORNER_NS.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000,
+        HOLD_RS_NS.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000,
+    )
+}
+
 fn resolve_corner_pruned<'a>(
     ms: &'a Shader,
     pixel: Option<&'a Shader>,
@@ -2397,7 +2408,8 @@ impl HostPipeline {
         // `LARP_CORNER_PS_PRUNE!=0`) so root signatures, `Stage` binding plans, and
         // graphics PSOs share the lowered VS's exact `user_data` and root descriptors.
         let legacy_corner = if legacy_mesh {
-            mesh.and_then(|ms| {
+            let corner_t0 = super::make::holding_input().then(std::time::Instant::now);
+            let resolved = mesh.and_then(|ms| {
                 resolve_corner_pruned(
                     ms,
                     find("pixel").map(Arc::as_ref),
@@ -2410,7 +2422,11 @@ impl HostPipeline {
                         translation_inner(ps, use_legacy, ps_quad, ps_fallback, ps_lean, false)
                     },
                 )
-            })
+            });
+            if let Some(t0) = corner_t0 {
+                HOLD_CORNER_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            resolved
         } else {
             None
         };
@@ -5064,6 +5080,21 @@ unsafe impl Send for CachedRootSignature {}
 unsafe impl Sync for CachedRootSignature {}
 
 fn root_signature(
+    device: &ID3D12Device,
+    desc_key: &RootSigKey,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+    let t0 = super::make::holding_input().then(std::time::Instant::now);
+    let res = root_signature_inner(device, desc_key, params, samplers, flags);
+    if let Some(t0) = t0 {
+        HOLD_RS_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    res
+}
+
+fn root_signature_inner(
     device: &ID3D12Device,
     desc_key: &RootSigKey,
     params: &[D3D12_ROOT_PARAMETER1],
