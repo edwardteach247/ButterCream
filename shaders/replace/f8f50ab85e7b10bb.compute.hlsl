@@ -74,224 +74,19 @@ float prng_f32(uint stream_id, uint base_v35)
     return mul_legacy(asfloat(0x33800000u), float(prng_u24(stream_id, base_v35)));
 }
 
-float2 eval_base_f2(Texture2D<float4> tex_100, uint prop, float t)
+void bc_raw_srv_desc(uint table_base, uint byte_off, out uint slot, out uint base_off)
 {
-    float4 c = tex_100.Load(int3(int(prop & 15u), int(prop >> 4u), 0));
-    if (isnan(c.x))
-    {
-        float v_off = isnan(c.z) ? 0.0f : mul_legacy(asfloat(0x3a83126fu), c.z);
-        return tex_100.SampleLevel(s3, float2(t, v_off + c.w), 0.0f).xy;
-    }
-    return c.xy;
+    uint w = bc_table_word(table_base, byte_off);
+    bool hi = (w >> 31u) != 0u;
+    base_off = hi ? ((w << 4u) | ((w >> 26u) & 12u)) : WaveReadLaneFirst(t_shifts.Load(min(w, BC_SHIFT_MAX_SLOT) << 2u));
+    slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_SLOT);
 }
 
-float4 eval_base_f4(Texture2D<float4> tex_100, uint prop, float t)
+void bc_raw_uav_desc(uint table_base, uint byte_off, out uint slot, out uint base_off)
 {
-    float4 c = tex_100.Load(int3(int(prop & 15u), int(prop >> 4u), 0));
-    if (isnan(c.x))
-    {
-        float v_off = isnan(c.z) ? 0.0f : mul_legacy(asfloat(0x3a83126fu), c.z);
-        return tex_100.SampleLevel(s3, float2(t, v_off + c.w), 0.0f);
-    }
-    return c;
-}
-
-void apply_layer_f2(
-    ByteAddressBuffer srv_0c0,
-    uint srv0c0_base,
-    uint cb_base,
-    Texture2D<float4> tex_0e0,
-    uint layer,
-    uint prop,
-    uint3 w_particle,
-    float t,
-    float2 base_v,
-    inout float2 acc_add,
-    inout float2 acc_mul)
-{
-    const uint row_mask_base = cb_base + 0x4d8u;
-    const uint bit = 1u << (prop & 31u);
-    const uint l_shr2 = layer >> 2u;
-    const uint l_and3 = layer & 3u;
-    const uint off16 = (l_shr2 << 4u) | (l_and3 << 2u);
-
-    const uint m_en = srv_0c0.Load(bc_off(srv0c0_base, row_mask_base + 16u + off16));
-    if ((m_en & bit) == 0u)
-    {
-        return;
-    }
-
-    const float4 tx = tex_0e0.Load(int3(int(l_shr2 + ((prop << 2u) & 12u)), int(prop >> 2u), 0));
-    float row_v = tx.x;
-    if (l_and3 == 1u) row_v = tx.y;
-    if (l_and3 == 2u) row_v = tx.z;
-    if (l_and3 == 3u) row_v = tx.w;
-    if (row_v == 0.0f)
-    {
-        return;
-    }
-
-    const uint m_def = srv_0c0.Load(bc_off(srv0c0_base, row_mask_base + 64u + off16));
-    const uint m_mul = srv_0c0.Load(bc_off(srv0c0_base, row_mask_base + 112u + off16));
-    const uint3 w_src = ((m_def & bit) != 0u)
-        ? w_particle
-        : srv_0c0.Load3(bc_off(srv0c0_base, row_mask_base));
-
-    const uint idx = layer + 1u;
-    const uint word_idx = idx >> 2u;
-    uint w_word = w_src.x;
-    if (word_idx == 1u) w_word = w_src.y;
-    if (word_idx == 2u) w_word = w_src.z;
-    const float w = saturate(mul_legacy(asfloat(0x3b808081u), float((w_word >> ((idx << 3u) & 24u)) & 0xffu)));
-    const bool is_mul = ((m_mul & bit) != 0u);
-    const float w_mul = is_mul ? w : 0.0f;
-    const float w_add = is_mul ? 0.0f : w;
-
-    const float2 s_val = tex_0e0.SampleLevel(s3, float2(t, row_v), 0.0f).xy;
-    acc_add.x = mad(s_val.x - base_v.x, w_add, acc_add.x);
-    acc_add.y = mad(s_val.y - base_v.y, w_add, acc_add.y);
-    acc_mul.x = mul_legacy(mad(s_val.x - 1.0f, w_mul, 1.0f), acc_mul.x);
-    acc_mul.y = mul_legacy(mad(s_val.y - 1.0f, w_mul, 1.0f), acc_mul.y);
-}
-
-void apply_layer_f4(
-    ByteAddressBuffer srv_0c0,
-    uint srv0c0_base,
-    uint cb_base,
-    Texture2D<float4> tex_0e0,
-    uint layer,
-    uint prop,
-    uint3 w_particle,
-    float t,
-    float4 base_v,
-    inout float4 acc_add,
-    inout float4 acc_mul)
-{
-    const uint row_mask_base = cb_base + 0x4d8u;
-    const uint bit = 1u << (prop & 31u);
-    const uint l_shr2 = layer >> 2u;
-    const uint l_and3 = layer & 3u;
-    const uint off16 = (l_shr2 << 4u) | (l_and3 << 2u);
-
-    const uint m_en = srv_0c0.Load(bc_off(srv0c0_base, row_mask_base + 16u + off16));
-    if ((m_en & bit) == 0u)
-    {
-        return;
-    }
-
-    const float4 tx = tex_0e0.Load(int3(int(l_shr2 + ((prop << 2u) & 12u)), int(prop >> 2u), 0));
-    float row_v = tx.x;
-    if (l_and3 == 1u) row_v = tx.y;
-    if (l_and3 == 2u) row_v = tx.z;
-    if (l_and3 == 3u) row_v = tx.w;
-    if (row_v == 0.0f)
-    {
-        return;
-    }
-
-    const uint m_def = srv_0c0.Load(bc_off(srv0c0_base, row_mask_base + 64u + off16));
-    const uint m_mul = srv_0c0.Load(bc_off(srv0c0_base, row_mask_base + 112u + off16));
-    const uint3 w_src = ((m_def & bit) != 0u)
-        ? w_particle
-        : srv_0c0.Load3(bc_off(srv0c0_base, row_mask_base));
-
-    const uint idx = layer + 1u;
-    const uint word_idx = idx >> 2u;
-    uint w_word = w_src.x;
-    if (word_idx == 1u) w_word = w_src.y;
-    if (word_idx == 2u) w_word = w_src.z;
-    const float w = saturate(mul_legacy(asfloat(0x3b808081u), float((w_word >> ((idx << 3u) & 24u)) & 0xffu)));
-    const bool is_mul = ((m_mul & bit) != 0u);
-    const float w_mul = is_mul ? w : 0.0f;
-    const float w_add = is_mul ? 0.0f : w;
-
-    const float4 s_val = tex_0e0.SampleLevel(s3, float2(t, row_v), 0.0f);
-    acc_add.x = mad(s_val.x - base_v.x, w_add, acc_add.x);
-    acc_add.y = mad(s_val.y - base_v.y, w_add, acc_add.y);
-    acc_add.z = mad(s_val.z - base_v.z, w_add, acc_add.z);
-    acc_add.w = mad(s_val.w - base_v.w, w_add, acc_add.w);
-    acc_mul.x = mul_legacy(mad(s_val.x - 1.0f, w_mul, 1.0f), acc_mul.x);
-    acc_mul.y = mul_legacy(mad(s_val.y - 1.0f, w_mul, 1.0f), acc_mul.y);
-    acc_mul.z = mul_legacy(mad(s_val.z - 1.0f, w_mul, 1.0f), acc_mul.z);
-    acc_mul.w = mul_legacy(mad(s_val.w - 1.0f, w_mul, 1.0f), acc_mul.w);
-}
-
-void eval_kf_curve_f2(
-    ByteAddressBuffer srv_0c0,
-    uint srv0c0_base,
-    uint cb_base,
-    uint num_layers,
-    uint override_layer,
-    Texture2D<float4> tex_0e0,
-    Texture2D<float4> tex_100,
-    uint prop,
-    uint3 w_particle,
-    float t,
-    out float2 out_add,
-    out float2 out_mul)
-{
-    const float2 base_v = eval_base_f2(tex_100, prop, t);
-    float2 acc_add = base_v;
-    float2 acc_mul = float2(1.0f, 1.0f);
-    if (num_layers != 0u)
-    {
-        for (uint layer = 0u; layer < num_layers; ++layer)
-        {
-            if (layer != override_layer)
-            {
-                apply_layer_f2(
-                    srv_0c0, srv0c0_base, cb_base, tex_0e0,
-                    layer, prop, w_particle, t, base_v, acc_add, acc_mul);
-            }
-        }
-        if (override_layer < num_layers)
-        {
-            apply_layer_f2(
-                srv_0c0, srv0c0_base, cb_base, tex_0e0,
-                override_layer, prop, w_particle, t, base_v, acc_add, acc_mul);
-        }
-    }
-    out_add = acc_add;
-    out_mul = acc_mul;
-}
-
-void eval_kf_curve_f4(
-    ByteAddressBuffer srv_0c0,
-    uint srv0c0_base,
-    uint cb_base,
-    uint num_layers,
-    uint override_layer,
-    Texture2D<float4> tex_0e0,
-    Texture2D<float4> tex_100,
-    uint prop,
-    uint3 w_particle,
-    float t,
-    out float4 out_add,
-    out float4 out_mul)
-{
-    const float4 base_v = eval_base_f4(tex_100, prop, t);
-    float4 acc_add = base_v;
-    float4 acc_mul = float4(1.0f, 1.0f, 1.0f, 1.0f);
-    if (num_layers != 0u)
-    {
-        for (uint layer = 0u; layer < num_layers; ++layer)
-        {
-            if (layer != override_layer)
-            {
-                apply_layer_f4(
-                    srv_0c0, srv0c0_base, cb_base, tex_0e0,
-                    layer, prop, w_particle, t, base_v, acc_add, acc_mul);
-            }
-        }
-        if (override_layer < num_layers)
-        {
-            apply_layer_f4(
-                srv_0c0, srv0c0_base, cb_base, tex_0e0,
-                override_layer, prop, w_particle, t, base_v, acc_add, acc_mul);
-        }
-    }
-    out_add = acc_add;
-    out_mul = acc_mul;
+    uint w = bc_table_word(table_base, byte_off);
+    base_off = WaveReadLaneFirst(t_shifts.Load(min(w, BC_SHIFT_MAX_SLOT) << 2u));
+    slot = min(w, NULL_SLOT);
 }
 
 uint select_prop5(uint idx, uint p0, uint p1, uint p2, uint p3, uint p4)
@@ -357,6 +152,7 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
 
     uint total = 0u;
     uint prefix = 0u;
+    [loop]
     for (uint w = 0u; w < num_waves; ++w)
     {
         const uint c = g_wave_cnt[w];
@@ -424,31 +220,33 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
         s_288 = asfloat(srv_0c0.Load(bc_off(srv0c0_base, cb_base + 0x288u)));
     }
     const float s14_blend = asfloat(srv_080.Load(bc_off(srv080_base, 0u)));
+    uint srv5e0_slot = NULL_SLOT;
     uint srv5e0_base = 0u;
-    ByteAddressBuffer srv_5e0;
+    [branch]
     if (s14_blend > 0.0f)
     {
-        srv_5e0 = bc_open_raw_srv(t0, 0x5e0u, srv5e0_base);
+        bc_raw_srv_desc(t0, 0x5e0u, srv5e0_slot, srv5e0_base);
     }
 
     const uint s4_a0 = srv_0a0.Load(bc_off(srv0a0_base, s6 * 12u));
     const uint2 s4_5 = srv_040.Load2(bc_off(srv040_base, s6 * 8u));
     const bool spawn = (s4_5.x != 0u);
+    uint srv000_slot = NULL_SLOT;
     uint srv000_base = 0u;
-    ByteAddressBuffer srv_000;
+    uint uav140_slot = NULL_SLOT;
     uint uav140_base = 0u;
-    RWByteAddressBuffer uav_140;
+    uint uav180_slot = NULL_SLOT;
     uint uav180_base = 0u;
-    RWByteAddressBuffer uav_180;
     uint s3_31c = 0u;
     float2 s_308 = float2(0.0f, 0.0f);
     uint s7_sort = 0u;
     float3 cam_pos = float3(0.0f, 0.0f, 0.0f);
+    [branch]
     if (spawn)
     {
-        srv_000 = bc_open_raw_srv(t1, 0x000u, srv000_base);
-        uav_140 = bc_open_raw_uav(t1, 0x140u, uav140_base);
-        uav_180 = bc_open_raw_uav(t1, 0x180u, uav180_base);
+        bc_raw_srv_desc(t1, 0x000u, srv000_slot, srv000_base);
+        bc_raw_uav_desc(t1, 0x140u, uav140_slot, uav140_base);
+        bc_raw_uav_desc(t1, 0x180u, uav180_slot, uav180_base);
         s3_31c = srv_0c0.Load(bc_off(srv0c0_base, cb_base + 0x31cu));
         s_308 = asfloat(srv_0c0.Load2(bc_off(srv0c0_base, cb_base + 0x308u)));
         s7_sort = srv_0c0.Load(bc_off(srv0c0_base, cb_base + 0x184u));
@@ -484,24 +282,183 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
     const float v9_f = asfloat(v9_u);
     const float v26_t = saturate(mul_legacy(v7_f, rcp(v8_f)));
 
-    // 0x02bc..0x160c: Curves 0..3 (cb_1a0 + 0x24, +0x28, +0x2c, +0x30).
-    float2 c0_add, c0_mul;
-    eval_kf_curve_f2(srv_0c0, srv0c0_base, cb_base, num_layers, override_layer, tex_0e0, tex_100, cb_24.x, v2_4, v26_t, c0_add, c0_mul);
-    float2 c0 = float2(mul_legacy(c0_mul.x, c0_add.x), mul_legacy(c0_mul.y, c0_add.y));
+    // Pre-select Curve 4 multi-palette properties and blend factor before the shared curve loop.
+    const uint base_v35 = mad_u24(v10, 0x00c083c5u, 0x3c6ef35fu);
+    const bool has_pal2 = (n_pal > 1);
+    const bool has_alpha = ((s68 & 0x8000u) != 0u);
+    uint c4_prop0 = cb_30.z;
+    uint c4_prop1 = cb_30.z;
+    float c4_blend = 0.0f;
+    [branch]
+    if (has_pal2)
+    {
+        float r_sel = prng_f32(3u, base_v35);
+        uint idx0 = 0u;
+        const float cdf0 = asfloat(srv_0c0.Load(bc_off(srv0c0_base, cb_base + 0x2a0u)));
+        if (r_sel > cdf0)
+        {
+            [loop]
+            for (int k = 1; k < n_pal; ++k)
+            {
+                idx0 = uint(k - 1);
+                if (asfloat(srv_0c0.Load(bc_off(srv0c0_base, cb_base + 0x2a0u + uint(k) * 4u))) >= r_sel)
+                {
+                    break;
+                }
+                idx0 = uint(k);
+            }
+        }
+        const uint idx1 = uint(min(n_pal - 1, int(idx0 + 1u)));
+        c4_blend = r_sel;
+        if (asint(s68) < 0)
+        {
+            const float c_lo = asfloat(srv_0c0.Load(bc_off(srv0c0_base, cb_base + 672u + idx0 * 4u)));
+            const float c_hi = asfloat(srv_0c0.Load(bc_off(srv0c0_base, cb_base + 672u + idx1 * 4u)));
+            const float denom = max(asfloat(0x358637bdu), c_hi - c_lo);
+            c4_blend = round(saturate(mul_legacy(r_sel - c_lo, rcp(denom))));
+        }
+        c4_prop0 = select_prop5(idx0, cb_30.z, cb_30.w, cb_40.x, cb_40.y, cb_40.z);
+        c4_prop1 = select_prop5(idx1, cb_30.z, cb_30.w, cb_40.x, cb_40.y, cb_40.z);
+    }
 
-    float2 c1_add, c1_mul;
-    eval_kf_curve_f2(srv_0c0, srv0c0_base, cb_base, num_layers, override_layer, tex_0e0, tex_100, cb_24.y, v2_4, v26_t, c1_add, c1_mul);
-    float2 c1 = float2(mul_legacy(c1_mul.x, c1_add.x), mul_legacy(c1_mul.y, c1_add.y));
+    // 0x02bc..0x38e8: Shared curve evaluator loop (1 copy of layer eval instead of 20 inlined copies).
+    // Slots: 0=c0, 1=c1, 2=c2*0.5, 3=c3, 4=c5, 5=c4_0, 6=c4_1 (has_pal2), 7=c6 (has_alpha), 8=c7 (has_alpha).
+    float2 c0 = float2(0.0f, 0.0f);
+    float2 c1 = float2(0.0f, 0.0f);
+    float4 c2 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 c3 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 c4 = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float2 c5 = float2(0.0f, 0.0f);
+    float2 c6 = float2(0.0f, 0.0f);
+    float c7_x = 0.0f;
+    float c7_span = 0.0f;
 
-    float4 c2_add, c2_mul;
-    eval_kf_curve_f4(srv_0c0, srv0c0_base, cb_base, num_layers, override_layer, tex_0e0, tex_100, cb_24.z, v2_4, v26_t, c2_add, c2_mul);
+    const uint row_mask_base = cb_base + 0x4d8u;
+    const bool has_override = (override_layer < num_layers);
+    const uint curve_count = has_alpha ? 9u : (has_pal2 ? 7u : 6u);
+    [loop]
+    for (uint ci = 0u; ci < curve_count; ++ci)
+    {
+        if (ci == 6u && !has_pal2)
+        {
+            continue;
+        }
+        uint prop = cb_24.x;
+        if (ci == 1u) prop = cb_24.y;
+        else if (ci == 2u) prop = cb_24.z;
+        else if (ci == 3u) prop = cb_30.x;
+        else if (ci == 4u) prop = cb_30.y;
+        else if (ci == 5u) prop = c4_prop0;
+        else if (ci == 6u) prop = c4_prop1;
+        else if (ci == 7u) prop = cb_60.x;
+        else if (ci == 8u) prop = cb_60.y;
 
-    float4 c3_add, c3_mul;
-    eval_kf_curve_f4(srv_0c0, srv0c0_base, cb_base, num_layers, override_layer, tex_0e0, tex_100, cb_30.x, v2_4, v26_t, c3_add, c3_mul);
+        float4 base_v = tex_100.Load(int3(int(prop & 15u), int(prop >> 4u), 0));
+        [branch]
+        if (isnan(base_v.x))
+        {
+            float v_off = isnan(base_v.z) ? 0.0f : mul_legacy(asfloat(0x3a83126fu), base_v.z);
+            base_v = tex_100.SampleLevel(s3, float2(v26_t, v_off + base_v.w), 0.0f);
+        }
+
+        float4 acc_add = base_v;
+        float4 acc_mul = float4(1.0f, 1.0f, 1.0f, 1.0f);
+        const uint bit = 1u << (prop & 31u);
+        const uint prop_tx_x = (prop << 2u) & 12u;
+        const uint prop_tx_y = prop >> 2u;
+
+        [loop]
+        for (uint step = 0u; step < num_layers; ++step)
+        {
+            uint layer = step;
+            if (has_override)
+            {
+                if (step == (num_layers - 1u))
+                {
+                    layer = override_layer;
+                }
+                else if (step >= override_layer)
+                {
+                    layer = step + 1u;
+                }
+            }
+
+            const uint l_shr2 = layer >> 2u;
+            const uint l_and3 = layer & 3u;
+            const uint off16 = (l_shr2 << 4u) | (l_and3 << 2u);
+            const uint m_en = srv_0c0.Load(bc_off(srv0c0_base, row_mask_base + 16u + off16));
+            [branch]
+            if ((m_en & bit) != 0u)
+            {
+                const float4 tx = tex_0e0.Load(int3(int(l_shr2 + prop_tx_x), int(prop_tx_y), 0));
+                float row_v = tx.x;
+                if (l_and3 == 1u) row_v = tx.y;
+                if (l_and3 == 2u) row_v = tx.z;
+                if (l_and3 == 3u) row_v = tx.w;
+                [branch]
+                if (row_v != 0.0f)
+                {
+                    const uint m_def = srv_0c0.Load(bc_off(srv0c0_base, row_mask_base + 64u + off16));
+                    const uint m_mul = srv_0c0.Load(bc_off(srv0c0_base, row_mask_base + 112u + off16));
+                    const uint3 w_src = ((m_def & bit) != 0u)
+                        ? v2_4
+                        : srv_0c0.Load3(bc_off(srv0c0_base, row_mask_base));
+
+                    const uint idx = layer + 1u;
+                    const uint word_idx = idx >> 2u;
+                    uint w_word = w_src.x;
+                    if (word_idx == 1u) w_word = w_src.y;
+                    if (word_idx == 2u) w_word = w_src.z;
+                    const float w = saturate(mul_legacy(asfloat(0x3b808081u), float((w_word >> ((idx << 3u) & 24u)) & 0xffu)));
+                    const bool is_mul = ((m_mul & bit) != 0u);
+                    const float w_mul = is_mul ? w : 0.0f;
+                    const float w_add = is_mul ? 0.0f : w;
+
+                    const float4 s_val = tex_0e0.SampleLevel(s3, float2(v26_t, row_v), 0.0f);
+                    acc_add.x = mad(s_val.x - base_v.x, w_add, acc_add.x);
+                    acc_add.y = mad(s_val.y - base_v.y, w_add, acc_add.y);
+                    acc_add.z = mad(s_val.z - base_v.z, w_add, acc_add.z);
+                    acc_add.w = mad(s_val.w - base_v.w, w_add, acc_add.w);
+                    acc_mul.x = mul_legacy(mad(s_val.x - 1.0f, w_mul, 1.0f), acc_mul.x);
+                    acc_mul.y = mul_legacy(mad(s_val.y - 1.0f, w_mul, 1.0f), acc_mul.y);
+                    acc_mul.z = mul_legacy(mad(s_val.z - 1.0f, w_mul, 1.0f), acc_mul.z);
+                    acc_mul.w = mul_legacy(mad(s_val.w - 1.0f, w_mul, 1.0f), acc_mul.w);
+                }
+            }
+        }
+
+        if (ci == 6u)
+        {
+            c4 = float4(
+                mad(mad(acc_mul.x, acc_add.x, -c4.x), c4_blend, c4.x),
+                mad(mad(acc_mul.y, acc_add.y, -c4.y), c4_blend, c4.y),
+                mad(mad(acc_mul.z, acc_add.z, -c4.z), c4_blend, c4.z),
+                mad(mad(acc_mul.w, acc_add.w, -c4.w), c4_blend, c4.w));
+        }
+        else if (ci == 8u)
+        {
+            c7_x = mul_legacy(acc_mul.x, acc_add.x);
+            c7_span = mul_legacy(asfloat(0x33800000u), mad(acc_mul.y, acc_add.y, -c7_x));
+        }
+        else
+        {
+            const float4 cv = float4(
+                mul_legacy(acc_mul.x, acc_add.x),
+                mul_legacy(acc_mul.y, acc_add.y),
+                mul_legacy(acc_mul.z, acc_add.z),
+                mul_legacy(acc_mul.w, acc_add.w));
+            if (ci == 0u) c0 = cv.xy;
+            else if (ci == 1u) c1 = cv.xy;
+            else if (ci == 2u) c2 = cv * 0.5f;
+            else if (ci == 3u) c3 = cv;
+            else if (ci == 4u) c5 = max(0.0f, cv.xy);
+            else if (ci == 5u) c4 = cv;
+            else if (ci == 7u) c6 = cv.xy;
+        }
+    }
 
     // 0x1610..0x17b8: Size, quad extents (v31_34), and initial tint/color (v27_30).
     const float2 c1_diff = c1 - c0;
-    const uint base_v35 = mad_u24(v10, 0x00c083c5u, 0x3c6ef35fu);
     const uint2 r10 = prng_u24x2(10u, base_v35);
     const float r10_x = mul_legacy(asfloat(0x33800000u), float(r10.x));
     const float r10_y = (((s68 >> 7u) & 1u) == 1u)
@@ -510,21 +467,12 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
     const float size_x = mul_legacy(mul_legacy(s_264, s_26c.x), mad(r10_x, c1_diff.x, c0.x));
     const float size_y = mul_legacy(mul_legacy(s_264, s_26c.y), mad(r10_y, c1_diff.y, c0.y));
 
-    const float c2_x = mul_legacy(c2_add.x, c2_mul.x) * 0.5f;
-    const float c2_y = mul_legacy(c2_mul.y, c2_add.y) * 0.5f;
-    const float c2_z = mul_legacy(c2_add.z, c2_mul.z) * 0.5f;
-    const float c2_w = mul_legacy(c2_mul.w, c2_add.w) * 0.5f;
     float4 v31_34 = float4(
-        mul_legacy(c2_x, size_y),
-        mul_legacy(c2_y, size_y),
-        mul_legacy(c2_z, size_x),
-        mul_legacy(c2_w, size_x));
+        mul_legacy(c2.x, size_y),
+        mul_legacy(c2.y, size_y),
+        mul_legacy(c2.z, size_x),
+        mul_legacy(c2.w, size_x));
 
-    const float4 c3 = float4(
-        mul_legacy(c3_mul.x, c3_add.x),
-        mul_legacy(c3_mul.y, c3_add.y),
-        mul_legacy(c3_mul.z, c3_add.z),
-        mul_legacy(c3_mul.w, c3_add.w));
     float4 v27_30;
     if ((s68 & 4u) == 0u)
     {
@@ -544,69 +492,12 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
             mul_legacy(s_264, c3.w));
     }
 
-    // 0x17c0..0x28c4: Curve 4 (single or multi-palette CDF blend).
-    float4 c4;
-    if (n_pal <= 1)
-    {
-        float4 c4_add, c4_mul;
-        eval_kf_curve_f4(srv_0c0, srv0c0_base, cb_base, num_layers, override_layer, tex_0e0, tex_100, cb_30.z, v2_4, v26_t, c4_add, c4_mul);
-        c4 = float4(
-            mul_legacy(c4_mul.x, c4_add.x),
-            mul_legacy(c4_mul.y, c4_add.y),
-            mul_legacy(c4_mul.z, c4_add.z),
-            mul_legacy(c4_mul.w, c4_add.w));
-    }
-    else
-    {
-        float r_sel = prng_f32(3u, base_v35);
-        uint idx0 = 0u;
-        const float cdf0 = asfloat(srv_0c0.Load(bc_off(srv0c0_base, cb_base + 0x2a0u)));
-        if (r_sel > cdf0)
-        {
-            [loop]
-            for (int k = 1; k < n_pal; ++k)
-            {
-                idx0 = uint(k - 1);
-                if (asfloat(srv_0c0.Load(bc_off(srv0c0_base, cb_base + 0x2a0u + uint(k) * 4u))) >= r_sel)
-                {
-                    break;
-                }
-                idx0 = uint(k);
-            }
-        }
-        const uint idx1 = uint(min(n_pal - 1, int(idx0 + 1u)));
-        float blend = r_sel;
-        if (asint(s68) < 0)
-        {
-            const float c_lo = asfloat(srv_0c0.Load(bc_off(srv0c0_base, cb_base + 672u + idx0 * 4u)));
-            const float c_hi = asfloat(srv_0c0.Load(bc_off(srv0c0_base, cb_base + 672u + idx1 * 4u)));
-            const float denom = max(asfloat(0x358637bdu), c_hi - c_lo);
-            blend = round(saturate(mul_legacy(r_sel - c_lo, rcp(denom))));
-        }
-
-        const uint prop0 = select_prop5(idx0, cb_30.z, cb_30.w, cb_40.x, cb_40.y, cb_40.z);
-        const uint prop1 = select_prop5(idx1, cb_30.z, cb_30.w, cb_40.x, cb_40.y, cb_40.z);
-        float4 a0_add, a0_mul, a1_add, a1_mul;
-        eval_kf_curve_f4(srv_0c0, srv0c0_base, cb_base, num_layers, override_layer, tex_0e0, tex_100, prop0, v2_4, v26_t, a0_add, a0_mul);
-        eval_kf_curve_f4(srv_0c0, srv0c0_base, cb_base, num_layers, override_layer, tex_0e0, tex_100, prop1, v2_4, v26_t, a1_add, a1_mul);
-
-        const float4 c4_0 = float4(
-            mul_legacy(a0_mul.x, a0_add.x),
-            mul_legacy(a0_mul.y, a0_add.y),
-            mul_legacy(a0_mul.z, a0_add.z),
-            mul_legacy(a0_mul.w, a0_add.w));
-        c4 = float4(
-            mad(mad(a1_mul.x, a1_add.x, -c4_0.x), blend, c4_0.x),
-            mad(mad(a1_mul.y, a1_add.y, -c4_0.y), blend, c4_0.y),
-            mad(mad(a1_mul.z, a1_add.z, -c4_0.z), blend, c4_0.z),
-            mad(mad(a1_mul.w, a1_add.w, -c4_0.w), blend, c4_0.w));
-    }
-
     // 0x28c8..0x29f4: Color tint and optional random palette color multiply.
     float col_r = mul_legacy(s_28c.x, c4.x);
     float col_g = mul_legacy(s_28c.y, c4.y);
     float col_b = mul_legacy(s_28c.z, c4.z);
     float col_a = mul_legacy(s_28c.w, c4.w);
+    [branch]
     if (s_2b8 != 0u)
     {
         const uint m = 0x915f77f5u;
@@ -625,30 +516,17 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
     }
 
     // 0x29f8..0x2ef0: Curve 5 (cb_1a0 + 0x34).
-    float2 c5_add, c5_mul;
-    eval_kf_curve_f2(srv_0c0, srv0c0_base, cb_base, num_layers, override_layer, tex_0e0, tex_100, cb_30.y, v2_4, v26_t, c5_add, c5_mul);
-    const float c5_x = max(0.0f, mul_legacy(c5_mul.x, c5_add.x));
-    const float c5_y = max(0.0f, mul_legacy(c5_mul.y, c5_add.y));
-    const float v40_scale = mad(mul_legacy(asfloat(0x33800000u), c5_y - c5_x), float(prng_u24(4u, base_v35)), c5_x);
+    const float v40_scale = mad(mul_legacy(asfloat(0x33800000u), c5.y - c5.x), float(prng_u24(4u, base_v35)), c5.x);
 
     // 0x2ef4..0x38e8: Optional Curves 6 & 7 alpha fade ratio (s68 bit 15).
     float v41_alpha = 1.0f;
-    if ((s68 & 0x8000u) != 0u)
+    [branch]
+    if (has_alpha)
     {
-        float2 c6_add, c6_mul;
-        eval_kf_curve_f2(srv_0c0, srv0c0_base, cb_base, num_layers, override_layer, tex_0e0, tex_100, cb_60.x, v2_4, v26_t, c6_add, c6_mul);
-        const float c6_x = mul_legacy(c6_mul.x, c6_add.x);
-        const float c6_y = mul_legacy(c6_mul.y, c6_add.y);
-
-        float2 c7_add, c7_mul;
-        eval_kf_curve_f2(srv_0c0, srv0c0_base, cb_base, num_layers, override_layer, tex_0e0, tex_100, cb_60.y, v2_4, v26_t, c7_add, c7_mul);
-        const float c7_x = mul_legacy(c7_mul.x, c7_add.x);
-        const float c7_span = mul_legacy(asfloat(0x33800000u), mad(c7_mul.y, c7_add.y, -c7_x));
-        const float c6_span = mul_legacy(asfloat(0x33800000u), c6_y - c6_x);
-
+        const float c6_span = mul_legacy(asfloat(0x33800000u), c6.y - c6.x);
         const float r44 = float(prng_u24(44u, base_v35));
         const float r45 = float(prng_u24(45u, base_v35));
-        const float num = mad(c6_span, r44, (s_288 - v17) + c6_x);
+        const float num = mad(c6_span, r44, (s_288 - v17) + c6.x);
         const float den = mad(c7_span, r45, c7_x);
         v41_alpha = saturate(mul_legacy(abs(num), rcp(den)));
     }
@@ -658,8 +536,10 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
     float out_r = mul_legacy(col_r, col_r);
     float out_g = mul_legacy(col_g, col_g);
     float out_b = mul_legacy(col_b, col_b);
+    [branch]
     if (s14_blend > 0.0f)
     {
+        ByteAddressBuffer srv_5e0 = ResourceDescriptorHeap[min(srv5e0_slot, NULL_SLOT)];
         const float inv255 = asfloat(0x3b808081u);
         float ov_r = out_r;
         float ov_g = out_g;
@@ -713,6 +593,9 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
     }
 
     // 0x3a18..0x3e04: Compute spawn sprite record (uav_140, stride 164) & sort entry (uav_180, stride 8).
+    ByteAddressBuffer srv_000 = ResourceDescriptorHeap[min(srv000_slot, NULL_SLOT)];
+    RWByteAddressBuffer uav_140 = ResourceDescriptorHeap[min(uav140_slot, NULL_SLOT)];
+    RWByteAddressBuffer uav_180 = ResourceDescriptorHeap[min(uav180_slot, NULL_SLOT)];
     const uint3 v52_54 = srv_000.Load3(bc_off(srv000_base, v25 * 12u));
     const float z_bias = mad(asfloat(0x3c010204u), float((v11 >> 24u) & 0xffu), -1.0f);
     const float z_pos = z_bias + v17;
