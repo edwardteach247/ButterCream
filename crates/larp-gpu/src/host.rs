@@ -25493,6 +25493,7 @@ impl Host {
         flown: bool,
         queue: usize,
         mut tail: Option<&mut SubmissionTail<'_>>,
+        host_publish: &mut Option<HostPublishGuard>,
     ) -> Option<CardBefore> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
@@ -25770,6 +25771,17 @@ impl Host {
             (to_exec, order)
         } else {
             if !to_exec.is_empty() {
+                // Close Gap C: if eager `card_before` submits GPU `CopyBufferRegion`
+                // writes into `!carded()` shadows before `send_groups`, acquire
+                // `HostPublishGuard` ahead of `exec_leaving` so `relay_hand_back_guarded`
+                // cannot race an unpublished GPU writer.
+                if flown
+                    && crate::shadow::host_settle_enabled()
+                    && host_publish.is_none()
+                    && copies.iter().any(|c| !c.dst.carded())
+                {
+                    *host_publish = Some(HostPublishGuard::enter());
+                }
                 // SAFETY: closed command lists recorded above, executed in order in one WDDM batch.
                 crate::submitzones::host(|| {
                     self.exec_leaving(crate::queues::GRAPHICS, &to_exec, crate::sendjoin::Leaves::States);
@@ -30070,10 +30082,12 @@ impl Host {
         self.tiles_move(this_submission);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         crate::watchdog::mark(crate::watchdog::SUBMIT, crate::watchdog::SUBMIT_PREP);
-        let (card, card_pre_exec, mut card_order_guard) = match self.card_before(runs, flown, queue, tail.as_mut()) {
-            Some(cb) => (Some(cb.plan), cb.pre_exec, cb.order_guard),
-            None => (None, Vec::new(), None),
-        };
+        let mut host_publish: Option<HostPublishGuard> = None;
+        let (card, card_pre_exec, mut card_order_guard) =
+            match self.card_before(runs, flown, queue, tail.as_mut(), &mut host_publish) {
+                Some(cb) => (Some(cb.plan), cb.pre_exec, cb.order_guard),
+                None => (None, Vec::new(), None),
+            };
         static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let scoped_sends = scoped_sends_on();
         let cur_frame = crate::frame::current();
@@ -30386,7 +30400,6 @@ impl Host {
                 Vec::new()
             };
             let (mut pod_coalesced, mut pod_physical) = (0usize, 0usize);
-            let mut host_publish: Option<HostPublishGuard> = None;
             let signalled = crate::submitzones::host(|| {
                 // V7-E1: pre-`send_groups` POD replay & physical command-list
                 // substitution using exact `run_to_slot` mapping so folded,
@@ -30462,7 +30475,8 @@ impl Host {
                         let _ = self.order(queue, gfx_rt, crate::queues::WHY_SHARED);
                     }
                 }
-                if late
+                if host_publish.is_none()
+                    && late
                     && crate::shadow::host_settle_enabled()
                     && runs.iter().any(|l| {
                         l.has_gpu_write.load(Ordering::Relaxed)
