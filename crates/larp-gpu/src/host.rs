@@ -22270,6 +22270,12 @@ impl Host {
         self.upload_queued.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    /// Current highest queued `upload_fence` value (`stream_copy_queue`).
+    #[inline]
+    pub(crate) fn upload_queued(&self) -> u64 {
+        self.upload_queued.load(Ordering::Acquire)
+    }
+
     /// Promotes `target` into `Host::upload_required` so the next `behind_upload`
     /// orders `GRAPHICS`/`COMPUTE` behind `upload_fence >= target`.
     #[inline]

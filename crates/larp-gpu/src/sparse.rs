@@ -1235,7 +1235,9 @@ struct TexRegistry {
     next: u64,
     /// `(id, mip, slice)` where `mip == u32::MAX` denotes the pinned packed tail.
     to_map: BTreeSet<(u64, u32, u32)>,
-    dead: Vec<u64>,
+    /// `(id, retire_after_finished, retire_after_upload)` retired without
+    /// `UpdateTileMappings(NULL)` once both `GRAPHICS`/`COMPUTE` and `upload_fence` complete.
+    dead: Vec<(u64, u64, u64)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -1704,8 +1706,10 @@ impl Drop for VirtualTex {
                 BUFFERS[Class::StreamedMips as usize].fetch_sub(1, Ordering::Relaxed);
                 entries.remove(&self.id).map(|e| e.resource)
             } else {
+                let after_fin = crate::host::started().saturating_add(1);
+                let after_up = crate::host::host().map_or(0, |h| h.upload_queued());
                 entry.dead = true;
-                dead.push(self.id);
+                dead.push((self.id, after_fin, after_up));
                 TEX_UNMAP_PENDING.store(true, Ordering::Release);
                 None
             }
@@ -1785,131 +1789,129 @@ pub(crate) fn send_texture_maps_now(host: &crate::host::Host) {
     }
 }
 
-/// Unmaps retired fine-mip tiles and dead virtual textures once
-/// `host::finished() >= unmap_after_finished`, returning `heaps::Tiles` via `retire_release`.
-/// Rate-limited to at most once per frame (<= 16 textures/subresources under healthy VRAM)
-/// matching buffer `sparse::send` so `HighwayGlide` streaming never stalls `larp-submit`
-/// with per-submission WDDM `UpdateTileMappings(NULL)` + cross-queue `Wait()` storms.
+/// Reclaims retired dead virtual textures (zero `UpdateTileMappings(NULL)` once both
+/// `GRAPHICS`/`COMPUTE` and `upload_fence` complete — releasing the reserved `ID3D12Resource`
+/// frees its page table natively without stalling `GRAPHICS`!) and paces live `mip_out`
+/// tile unmaps to at most once every 30 frames under healthy VRAM (`< 1.5 GiB` tight VRAM
+/// drains immediately) so `HighwayGlide` incurs near-zero `GPUWait`.
 pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
     if !TEX_UNMAP_PENDING.load(Ordering::Acquire) {
         return;
     }
     static LAST_TEX_UNMAP_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const LIVE_UNMAP_CADENCE_FRAMES: u64 = 30;
     let cur_frame = crate::frame::current();
-    let tight_vram = crate::cardmem::figures().is_some_and(|f| f.budget.saturating_sub(f.used) < (1u64 << 30));
-    if !tight_vram && cur_frame == LAST_TEX_UNMAP_FRAME.load(Ordering::Relaxed) {
-        return;
-    }
-    let max_unmaps = if tight_vram { usize::MAX } else { 16 };
+    let tight_vram = crate::cardmem::figures().is_some_and(|f| f.budget.saturating_sub(f.used) < (1536u64 << 20));
+    let allow_live_unmap = tight_vram
+        || cur_frame.saturating_sub(LAST_TEX_UNMAP_FRAME.load(Ordering::Relaxed)) >= LIVE_UNMAP_CADENCE_FRAMES;
+    let max_live_unmaps = if tight_vram { usize::MAX } else { 64 };
     let finished = crate::host::finished();
     let mut unmaps = Vec::new();
-    let mut back: Vec<crate::heaps::Tiles> = Vec::new();
-    let mut ended: Vec<ID3D12Resource> = Vec::new();
+    let mut live_back: Vec<crate::heaps::Tiles> = Vec::new();
+    let mut dead_resources: Vec<ID3D12Resource> = Vec::new();
+    let mut dead_back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut unmapped_tiles = 0u64;
+    let mut dead_reclaimed_tiles = 0u64;
     let mut freed_bytes = 0u64;
     let mut ops_budget_used = 0usize;
     {
         let mut r = tex_registry();
         let TexRegistry { entries, dead, .. } = &mut *r;
         let mut still_pending = false;
-        for entry in entries.values_mut().filter(|e| !e.dead) {
-            let mut ready_keys = Vec::new();
-            for (&k, sub) in &entry.standard {
-                if let Some(after) = sub.unmap_after_finished {
-                    if finished >= after {
-                        if ops_budget_used < max_unmaps {
-                            ready_keys.push(k);
-                            ops_budget_used += 1;
-                        } else {
-                            still_pending = true;
-                        }
-                    } else {
-                        still_pending = true;
-                    }
-                }
+
+        // 1. Reclaim dead `VirtualTex` entries once BOTH `host::finished` and `upload_fence`
+        // have landed on the GPU. Zero `UpdateTileMappings`, zero `behind_upload_all`, zero `GPUWait`!
+        let mut keep_dead = Vec::new();
+        for (id, after_fin, after_up) in std::mem::take(dead) {
+            let ready = finished >= after_fin
+                && (after_up == 0 || crate::host::upload_fence_completed(after_up));
+            if !ready {
+                keep_dead.push((id, after_fin, after_up));
+                continue;
             }
-            for (mip, slice) in ready_keys {
-                if let Some(sub_state) = entry.standard.remove(&(mip, slice)) {
-                    let sub = entry.plan.subresource(mip, slice);
-                    let width = sub_state.width_in_tiles;
-                    for run in sub_state.runs {
-                        let coord = tile_start_coord(sub, width, run.offset_tiles);
-                        unmaps.push(TexOp {
-                            resource: entry.resource.clone(),
-                            subresource: sub,
-                            x: coord.X,
-                            y: coord.Y,
-                            tiles: run.tile_count,
-                            heap: None,
-                        });
-                        unmapped_tiles += u64::from(run.tile_count);
-                        freed_bytes += u64::from(run.tile_count) * TILE;
-                        back.push(run.tiles);
-                    }
-                }
-            }
-        }
-        while ops_budget_used < max_unmaps
-            && let Some(id) = dead.pop()
-        {
             let Some(entry) = entries.remove(&id) else { continue };
-            ops_budget_used += 1;
-            for (s, runs) in entry.packed {
-                let sub = entry.plan.subresource(entry.plan.num_standard_mips, s);
+            for (_, runs) in entry.packed {
                 for run in runs {
-                    unmaps.push(TexOp {
-                        resource: entry.resource.clone(),
-                        subresource: sub,
-                        x: run.offset_tiles,
-                        y: 0,
-                        tiles: run.tile_count,
-                        heap: None,
-                    });
-                    unmapped_tiles += u64::from(run.tile_count);
+                    dead_reclaimed_tiles += u64::from(run.tile_count);
                     freed_bytes += u64::from(run.tile_count) * TILE;
-                    back.push(run.tiles);
+                    dead_back.push(run.tiles);
                 }
             }
-            for ((mip, slice), sub_state) in entry.standard {
-                let sub = entry.plan.subresource(mip, slice);
-                let width = sub_state.width_in_tiles;
+            for (_, sub_state) in entry.standard {
                 for run in sub_state.runs {
-                    let coord = tile_start_coord(sub, width, run.offset_tiles);
-                    unmaps.push(TexOp {
-                        resource: entry.resource.clone(),
-                        subresource: sub,
-                        x: coord.X,
-                        y: coord.Y,
-                        tiles: run.tile_count,
-                        heap: None,
-                    });
-                    unmapped_tiles += u64::from(run.tile_count);
+                    dead_reclaimed_tiles += u64::from(run.tile_count);
                     freed_bytes += u64::from(run.tile_count) * TILE;
-                    back.push(run.tiles);
+                    dead_back.push(run.tiles);
                 }
             }
             BUFFERS[Class::StreamedMips as usize].fetch_sub(1, Ordering::Relaxed);
-            ended.push(entry.resource);
+            dead_resources.push(entry.resource);
+        }
+        *dead = keep_dead;
+
+        // 2. Pace live `mip_out` unmaps to once every 30 frames (or immediately under tight VRAM).
+        if allow_live_unmap {
+            for entry in entries.values_mut().filter(|e| !e.dead) {
+                let mut ready_keys = Vec::new();
+                for (&k, sub) in &entry.standard {
+                    if let Some(after) = sub.unmap_after_finished {
+                        if finished >= after {
+                            if ops_budget_used < max_live_unmaps {
+                                ready_keys.push(k);
+                                ops_budget_used += 1;
+                            } else {
+                                still_pending = true;
+                            }
+                        } else {
+                            still_pending = true;
+                        }
+                    }
+                }
+                for (mip, slice) in ready_keys {
+                    if let Some(sub_state) = entry.standard.remove(&(mip, slice)) {
+                        let sub = entry.plan.subresource(mip, slice);
+                        let width = sub_state.width_in_tiles;
+                        for run in sub_state.runs {
+                            let coord = tile_start_coord(sub, width, run.offset_tiles);
+                            unmaps.push(TexOp {
+                                resource: entry.resource.clone(),
+                                subresource: sub,
+                                x: coord.X,
+                                y: coord.Y,
+                                tiles: run.tile_count,
+                                heap: None,
+                            });
+                            unmapped_tiles += u64::from(run.tile_count);
+                            freed_bytes += u64::from(run.tile_count) * TILE;
+                            live_back.push(run.tiles);
+                        }
+                    }
+                }
+            }
+        } else {
+            still_pending = entries.values().any(|e| {
+                !e.dead && e.standard.values().any(|s| s.unmap_after_finished.is_some())
+            });
         }
         TEX_UNMAP_PENDING.store(still_pending || !dead.is_empty(), Ordering::Release);
     }
     if freed_bytes > 0 {
         HELD[Class::StreamedMips as usize].fetch_sub(freed_bytes, Ordering::Relaxed);
     }
+    // Destroy retired reserved resources BEFORE returning their `heaps::Tiles` to the pool.
+    drop(dead_resources);
+    drop(dead_back);
+    if dead_reclaimed_tiles > 0 {
+        UNMAPS[Class::StreamedMips as usize].fetch_add(dead_reclaimed_tiles, Ordering::Relaxed);
+    }
     if !unmaps.is_empty() {
         LAST_TEX_UNMAP_FRAME.store(cur_frame, Ordering::Relaxed);
-        // Order dead-texture unmaps behind any queued async COPY uploads (`stream_copy_queue`)
-        // before unmapping on GRAPHICS, then signal `tiles_fence` so future async `VirtualTexMaps`
-        // never reuse recycled tile memory before unmaps land (`id=1047`).
-        if !ended.is_empty() {
-            host.behind_upload_all(crate::queues::GRAPHICS);
-        }
         host.tiles_send(true, |queue| update_tex_ops(queue, &mut unmaps));
         host.geometry_tiles_sent();
         UNMAPS[Class::StreamedMips as usize].fetch_add(unmapped_tiles, Ordering::Relaxed);
     }
-    if !back.is_empty() || !ended.is_empty() {
-        crate::host::retire_release(0, (ended, back));
+    if !live_back.is_empty() {
+        crate::host::retire_release(0, live_back);
     }
 }
 
