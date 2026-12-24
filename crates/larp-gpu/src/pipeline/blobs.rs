@@ -4918,15 +4918,12 @@ pub(crate) fn end() {
 
 fn log_translator_stage0_totals() {
     let (flm3_guards, flm3_fmads) = larp_shader::emit::flm3_stage0_stats();
-    let (hot4k, sm120_picks, certain_loads, use_recompute) =
-        larp_shader::emit::b2_blackwell_stage0_stats();
+    let (sm120_picks, use_recompute) = larp_shader::emit::b2_blackwell_stage0_stats();
     let (wavec_barriers, wavec_lds, cbuffer_rows_fused, loop_guard_breaks) =
         larp_shader::emit::wavec_ir_stage0_stats();
     if flm3_guards > 0
         || flm3_fmads > 0
-        || hot4k > 0
         || sm120_picks > 0
-        || certain_loads > 0
         || use_recompute > 0
         || wavec_barriers > 0
         || wavec_lds > 0
@@ -4936,9 +4933,7 @@ fn log_translator_stage0_totals() {
         tracing::info!(
             flm3_guards,
             flm3_fmads,
-            hot4k,
             sm120_picks,
-            certain_loads,
             use_recompute,
             wavec_barriers,
             wavec_lds,

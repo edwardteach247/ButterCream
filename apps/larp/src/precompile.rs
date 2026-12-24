@@ -367,13 +367,12 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     );
     {
         let (flm3_guards, flm3_fmads) = larp_shader::emit::flm3_stage0_stats();
-        let (hot4k, sm120_picks, certain_loads, use_recompute) =
-            larp_shader::emit::b2_blackwell_stage0_stats();
+        let (sm120_picks, use_recompute) = larp_shader::emit::b2_blackwell_stage0_stats();
         let (wavec_barriers, wavec_lds, cbuffer_rows_fused, loop_guard_breaks) =
             larp_shader::emit::wavec_ir_stage0_stats();
         let bvh = larp_shader::emit::bvh_lift_stats();
         println!(
-            "precompile     stage0 wave_b: flm3_guards={flm3_guards} flm3_fmads={flm3_fmads} hot4k={hot4k} sm120_picks={sm120_picks} certain_loads={certain_loads} use_recompute={use_recompute} wavec_barriers={wavec_barriers} wavec_lds={wavec_lds} cbuffer_rows_fused={cbuffer_rows_fused} loop_guard_breaks={loop_guard_breaks} bvh_lifted={}",
+            "precompile     stage0 wave_b: flm3_guards={flm3_guards} flm3_fmads={flm3_fmads} sm120_picks={sm120_picks} use_recompute={use_recompute} wavec_barriers={wavec_barriers} wavec_lds={wavec_lds} cbuffer_rows_fused={cbuffer_rows_fused} loop_guard_breaks={loop_guard_breaks} bvh_lifted={}",
             bvh.lifted
         );
     }
