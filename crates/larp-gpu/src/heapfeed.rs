@@ -480,6 +480,8 @@ static L0_RAW_PTRS: [AtomicUsize; L0_SLOTS_CAP] =
     [const { AtomicUsize::new(0) }; L0_SLOTS_CAP];
 static L0_SHADOWS: RwLock<Vec<(usize, usize, u64, Option<Arc<Shadow>>)>> = RwLock::new(Vec::new());
 static L0_TRIED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static L0_UAV_EXCLUDED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static L0_LAST_NAMED_FH: Mutex<Vec<(&'static str, usize, usize)>> = Mutex::new(Vec::new());
 static L0_LAST_CARDS_OWN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static L0_LAST_FH_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
@@ -951,6 +953,59 @@ fn is_l0_cpu_frame_heap_name(name: &str) -> bool {
         || name.starts_with("frame heap 3,")
 }
 
+/// Evicts any active `L0` read-only sub-range overlapping `[addr, addr + len)`
+/// when the title creates a shader-writable UAV view inside it, permanently
+/// excludes the owning Frame Heap/VAD span from future `L0` mapping, syncs its
+/// current CPU bytes into `FED.buffer`, and invalidates staged views so the
+/// caller immediately retries against `FED.buffer` (`ALLOW_UNORDERED_ACCESS`).
+pub(crate) fn evict_l0_for_uav(addr: u64, len: u64) -> bool {
+    let from = addr as usize;
+    let to = from.saturating_add((len.max(1)) as usize);
+    let named_hit: Option<(&'static str, usize, usize)> = L0_LAST_NAMED_FH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .find(|&(_, a, b)| a < to && b > from);
+    let mut entries = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut evicted: Vec<(usize, usize)> = Vec::new();
+    let (ex_lo, ex_hi) = named_hit.map_or((from, to), |(_, a, b)| (a.min(from), b.max(to)));
+    entries.retain(|&(a, b, _, _)| {
+        if a < ex_hi && b > ex_lo {
+            evicted.push((a, b));
+            false
+        } else {
+            true
+        }
+    });
+    if evicted.is_empty() {
+        return false;
+    }
+    {
+        let mut excl = L0_UAV_EXCLUDED.lock().unwrap_or_else(|e| e.into_inner());
+        excl.push((ex_lo, ex_hi));
+        for &(a, b) in &evicted {
+            excl.push((a, b));
+        }
+        *excl = coalesce_adjacent_spans(std::mem::take(&mut *excl));
+    }
+    let deltas = publish_l0_table(entries);
+    for &(a, b) in &evicted {
+        written(a, b.saturating_sub(a), Event::WriteBack);
+    }
+    for (a, b) in deltas {
+        crate::descriptor::stage::changed(a as u64, b as u64);
+    }
+    tracing::warn!(
+        address = format_args!("{addr:#x}"),
+        len,
+        region = named_hit.map_or("<unnamed>", |(n, _, _)| n),
+        evicted_vads = evicted.len(),
+        "heapfeed L0: evicted read-only L0 sub-range after UAV request and synced to FED.buffer"
+    );
+    true
+}
+
 /// Reconciles active `L0` zero-copy sub-ranges strictly for verified CPU-written
 /// Frame Heaps 1–3 (`"frame heap 1..3, buffer 0..2"`), leaving `"the gpupool region"`
 /// (which carries GPU UAV writes & `ACCESS_UNORDERED_ACCESS`) and `cards_own`
@@ -968,20 +1023,40 @@ fn reconcile_l0_frame_heaps(named: &[Region]) {
         return;
     };
     let (hs, he) = (heap_start as usize, heap_end as usize);
-    let mut fh_spans: Vec<(usize, usize)> = named
+    let named_fh: Vec<(&'static str, usize, usize)> = named
         .iter()
         .filter(|r| is_l0_cpu_frame_heap_name(r.name) && r.from < r.to)
         .filter_map(|r| {
             let a = r.from.max(hs);
             let b = r.to.min(he);
-            (a < b).then_some((a, b))
+            (a < b).then_some((r.name, a, b))
         })
         .collect();
-    if fh_spans.is_empty() {
+    if named_fh.is_empty() {
         return;
     }
+    {
+        let mut last_named = L0_LAST_NAMED_FH.lock().unwrap_or_else(|e| e.into_inner());
+        if *last_named != named_fh {
+            static LOGGED_FH_MAP: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_FH_MAP.swap(true, Ordering::Relaxed) {
+                for &(name, a, b) in &named_fh {
+                    tracing::info!(
+                        region = name,
+                        from = format_args!("{a:#x}"),
+                        to = format_args!("{b:#x}"),
+                        mib = b.saturating_sub(a) / (1 << 20),
+                        "heapfeed L0: candidate Frame Heap 1-3 region"
+                    );
+                }
+            }
+            *last_named = named_fh.clone();
+        }
+    }
+    let mut fh_spans: Vec<(usize, usize)> = named_fh.iter().map(|&(_, a, b)| (a, b)).collect();
     fh_spans = coalesce_adjacent_spans(fh_spans);
     let cards_own = L0_LAST_CARDS_OWN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let uav_excl = L0_UAV_EXCLUDED.lock().unwrap_or_else(|e| e.into_inner()).clone();
     {
         let mut last_fh = L0_LAST_FH_RANGES.lock().unwrap_or_else(|e| e.into_inner());
         if *last_fh == fh_spans {
@@ -1002,6 +1077,7 @@ fn reconcile_l0_frame_heaps(named: &[Region]) {
             && b <= he
             && fh_spans.iter().any(|&(fa, fb)| fa <= a && b <= fb)
             && !page_own.iter().any(|&(oa, ob)| oa < b && ob > a)
+            && !uav_excl.iter().any(|&(ua, ub)| ua < b && ub > a)
     });
     let mut changed = entries.len() != prev_len;
     let runs_u64: Vec<(u64, u64)> = fh_spans.iter().map(|&(a, b)| (a as u64, b as u64)).collect();
@@ -1011,7 +1087,10 @@ fn reconcile_l0_frame_heaps(named: &[Region]) {
         let sub_end = sub.base.saturating_add(sub.size);
         for (base, end) in crate::regions::committed_rw_vad_runs_64k(sub.base, sub_end, MIN_VAD_BYTES) {
             let size = end.saturating_sub(base);
-            if size < MIN_VAD_BYTES || entries.iter().any(|&(a, b, _, _)| a < end && b > base) {
+            if size < MIN_VAD_BYTES
+                || entries.iter().any(|&(a, b, _, _)| a < end && b > base)
+                || uav_excl.iter().any(|&(ua, ub)| ua < end && ub > base)
+            {
                 continue;
             }
             {

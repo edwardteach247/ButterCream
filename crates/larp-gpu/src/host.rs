@@ -9943,6 +9943,9 @@ fn object_send_has_resource_aliasing(resources: &[(usize, Option<(usize, u64, u6
 
 #[inline]
 unsafe fn record_buffer_copy_waw7(list7: &ID3D12GraphicsCommandList7, resource: &ID3D12Resource) {
+    if crate::heapfeed::is_l0_buffer_raw(resource.as_raw() as usize) {
+        return;
+    }
     let barrier = D3D12_BUFFER_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_COPY,
         SyncAfter: D3D12_BARRIER_SYNC_COPY,
@@ -10036,6 +10039,9 @@ unsafe fn record_buffer_transition7(
     after: D3D12_RESOURCE_STATES,
     is_compute: bool,
 ) {
+    if crate::heapfeed::is_l0_buffer_raw(resource.as_raw() as usize) {
+        return;
+    }
     let (sync_before, access_before) = legacy_buffer_state_to_enhanced(before, is_compute);
     let (sync_after, access_after) = if after == D3D12_RESOURCE_STATE_COMMON {
         // Returning to COMMON flushes `sync_before` writes for any subsequent
@@ -10077,6 +10083,7 @@ unsafe fn record_buffer_transitions7(
     }
     let barriers: Vec<D3D12_BUFFER_BARRIER> = items
         .iter()
+        .filter(|&&(resource, _, _)| !crate::heapfeed::is_l0_buffer_raw(resource.as_raw() as usize))
         .map(|&(resource, before, after)| {
             let (sync_before, access_before) = legacy_buffer_state_to_enhanced(before, is_compute);
             let (sync_after, access_after) = if after == D3D12_RESOURCE_STATE_COMMON {
@@ -10096,6 +10103,9 @@ unsafe fn record_buffer_transitions7(
             }
         })
         .collect();
+    if barriers.is_empty() {
+        return;
+    }
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -10121,6 +10131,7 @@ unsafe fn record_buffer_uavs7(
     };
     let barriers: Vec<D3D12_BUFFER_BARRIER> = resources
         .iter()
+        .filter(|&&resource| !crate::heapfeed::is_l0_buffer_raw(resource.as_raw() as usize))
         .map(|&resource| D3D12_BUFFER_BARRIER {
             SyncBefore: sync,
             SyncAfter: sync,
@@ -10132,6 +10143,9 @@ unsafe fn record_buffer_uavs7(
             Size: u64::MAX,
         })
         .collect();
+    if barriers.is_empty() {
+        return;
+    }
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -45078,6 +45092,7 @@ pub(crate) unsafe fn scoped_uav_barriers<'a>(
         let sync = D3D12_BARRIER_SYNC(crate::barriers::queue_safe_sync(sync_raw, list_type) as i32);
         let barriers: Vec<D3D12_BUFFER_BARRIER> = deduped
             .into_iter()
+            .filter(|res| !crate::heapfeed::is_l0_buffer_raw(res.as_raw() as usize))
             .map(|res| D3D12_BUFFER_BARRIER {
                 SyncBefore: sync,
                 SyncAfter: sync,
@@ -45090,6 +45105,9 @@ pub(crate) unsafe fn scoped_uav_barriers<'a>(
                 Size: u64::MAX,
             })
             .collect();
+        if barriers.is_empty() {
+            return;
+        }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
             NumBarriers: barriers.len() as u32,

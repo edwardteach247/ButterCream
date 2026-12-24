@@ -8093,11 +8093,19 @@ fn buffer_uav(
         Some(wanted) => wanted.map(crate::shadow::Found::Shared),
         None => find_backing(address, len, owner),
     };
-    let Some(shadow) = shadow else {
+    let Some(mut shadow) = shadow else {
         null_buffer(w::NO_COPY);
         return None;
     };
-    let flags = shadow.host_shape().1;
+    let mut flags = shadow.host_shape().1;
+    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 && shadow.is_l0() {
+        if crate::heapfeed::evict_l0_for_uav(address, len)
+            && let Some(fallback) = find_backing(address, len, owner)
+        {
+            shadow = fallback;
+            flags = shadow.host_shape().1;
+        }
+    }
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         static SAID_NOT_WRITABLE: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);

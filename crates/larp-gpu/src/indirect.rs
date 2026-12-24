@@ -65,6 +65,9 @@ fn pod_push_borrowed_buffer_barrier(
     access_after: D3D12_BARRIER_ACCESS,
 ) -> bool {
     use windows::core::Interface;
+    if crate::heapfeed::is_l0_buffer_raw(raw) {
+        return true;
+    }
     let ptr = raw as *mut std::ffi::c_void;
     // SAFETY: caller guarantees `raw` is a live `ID3D12Resource` held by the list.
     let Some(res) = (unsafe { ID3D12Resource::from_raw_borrowed(&ptr) }) else {
@@ -3745,20 +3748,36 @@ unsafe fn emit_borrowed_buffer_barriers(
     };
     if raws.len() <= MDEI_INLINE_BARRIER_CAP {
         let mut buf = [const { std::mem::MaybeUninit::<D3D12_BUFFER_BARRIER>::uninit() }; MDEI_INLINE_BARRIER_CAP];
-        for (dst, &raw) in buf.iter_mut().zip(raws) {
-            dst.write(make(raw));
+        let mut n = 0usize;
+        for &raw in raws {
+            if crate::heapfeed::is_l0_buffer_raw(raw) {
+                continue;
+            }
+            buf[n].write(make(raw));
+            n += 1;
+        }
+        if n == 0 {
+            return;
         }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
-            NumBarriers: raws.len() as u32,
+            NumBarriers: n as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 {
                 pBufferBarriers: buf.as_ptr().cast::<D3D12_BUFFER_BARRIER>(),
             },
         };
-        // SAFETY: `buf[..raws.len()]` is initialized with live borrowed resources.
+        // SAFETY: `buf[..n]` is initialized with live borrowed resources.
         unsafe { list7.Barrier(&[group]) };
     } else {
-        let buf: Vec<D3D12_BUFFER_BARRIER> = raws.iter().copied().map(make).collect();
+        let buf: Vec<D3D12_BUFFER_BARRIER> = raws
+            .iter()
+            .copied()
+            .filter(|&raw| !crate::heapfeed::is_l0_buffer_raw(raw))
+            .map(make)
+            .collect();
+        if buf.is_empty() {
+            return;
+        }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
             NumBarriers: buf.len() as u32,
@@ -3881,6 +3900,9 @@ unsafe fn emit_mdei_gather_pre_barriers(
             MDEI_INLINE_BARRIER_CAP * 2];
         let mut i = 0usize;
         for &raw in src_raws {
+            if crate::heapfeed::is_l0_buffer_raw(raw) {
+                continue;
+            }
             buf[i].write(make(
                 raw,
                 src_sync_before,
@@ -3891,6 +3913,9 @@ unsafe fn emit_mdei_gather_pre_barriers(
             i += 1;
         }
         for &raw in war_dst_raws {
+            if crate::heapfeed::is_l0_buffer_raw(raw) {
+                continue;
+            }
             buf[i].write(make(
                 raw,
                 dst_sync_before,
@@ -3899,6 +3924,9 @@ unsafe fn emit_mdei_gather_pre_barriers(
                 dst_access_after,
             ));
             i += 1;
+        }
+        if i == 0 {
+            return;
         }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
@@ -3912,6 +3940,9 @@ unsafe fn emit_mdei_gather_pre_barriers(
     } else {
         let mut buf = Vec::with_capacity(total);
         for &raw in src_raws {
+            if crate::heapfeed::is_l0_buffer_raw(raw) {
+                continue;
+            }
             buf.push(make(
                 raw,
                 src_sync_before,
@@ -3921,6 +3952,9 @@ unsafe fn emit_mdei_gather_pre_barriers(
             ));
         }
         for &raw in war_dst_raws {
+            if crate::heapfeed::is_l0_buffer_raw(raw) {
+                continue;
+            }
             buf.push(make(
                 raw,
                 dst_sync_before,
@@ -3928,6 +3962,9 @@ unsafe fn emit_mdei_gather_pre_barriers(
                 dst_access_before,
                 dst_access_after,
             ));
+        }
+        if buf.is_empty() {
+            return;
         }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
@@ -4035,12 +4072,14 @@ unsafe fn emit_borrowed_buffer_barriers_pod(
                     access_after,
                 )
             }) {
-                crate::host::frame_compiler::pod_record_enhanced_barriers(
-                    hl.id(),
-                    pod_queue_id(hl),
-                    &[],
-                    &pod_bufs,
-                );
+                if !pod_bufs.is_empty() {
+                    crate::host::frame_compiler::pod_record_enhanced_barriers(
+                        hl.id(),
+                        pod_queue_id(hl),
+                        &[],
+                        &pod_bufs,
+                    );
+                }
                 return;
             }
         }
@@ -4103,12 +4142,14 @@ unsafe fn emit_mdei_gather_pre_barriers_pod(
                 )
             });
             if srcs_ok && dsts_ok {
-                crate::host::frame_compiler::pod_record_enhanced_barriers(
-                    hl.id(),
-                    pod_queue_id(hl),
-                    &[],
-                    &pod_bufs,
-                );
+                if !pod_bufs.is_empty() {
+                    crate::host::frame_compiler::pod_record_enhanced_barriers(
+                        hl.id(),
+                        pod_queue_id(hl),
+                        &[],
+                        &pod_bufs,
+                    );
+                }
                 return;
             }
         }
@@ -4601,6 +4642,9 @@ fn record_mdei_gather_inline_inner(
         let src_gpu = unsafe { src_res.GetGPUVirtualAddress() };
         src_gpus[src_n] = (src_gpu, jobs_off_dw, job_count);
         src_n += 1;
+        if crate::heapfeed::is_l0_buffer_raw(src_raws[src_idx]) {
+            continue;
+        }
         let borrowed_res = unsafe { ID3D12Resource::from_raw(raw) };
         pre_barriers[pre_n].write(D3D12_BUFFER_BARRIER {
             SyncBefore: sync_before,
@@ -5470,20 +5514,35 @@ unsafe fn emit_pass_gather_barriers(
     if specs.len() <= MDEI_INLINE_BARRIER_CAP {
         let mut buf =
             [const { std::mem::MaybeUninit::<D3D12_BUFFER_BARRIER>::uninit() }; MDEI_INLINE_BARRIER_CAP];
-        for (dst, s) in buf.iter_mut().zip(specs) {
-            dst.write(make(s));
+        let mut n = 0usize;
+        for s in specs {
+            if crate::heapfeed::is_l0_buffer_raw(s.buf_raw) {
+                continue;
+            }
+            buf[n].write(make(s));
+            n += 1;
+        }
+        if n == 0 {
+            return;
         }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
-            NumBarriers: specs.len() as u32,
+            NumBarriers: n as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 {
                 pBufferBarriers: buf.as_ptr().cast::<D3D12_BUFFER_BARRIER>(),
             },
         };
-        // SAFETY: `buf[..specs.len()]` is initialized with live borrowed resources.
+        // SAFETY: `buf[..n]` is initialized with live borrowed resources.
         unsafe { list7.Barrier(&[group]) };
     } else {
-        let buf: Vec<D3D12_BUFFER_BARRIER> = specs.iter().map(make).collect();
+        let buf: Vec<D3D12_BUFFER_BARRIER> = specs
+            .iter()
+            .filter(|s| !crate::heapfeed::is_l0_buffer_raw(s.buf_raw))
+            .map(make)
+            .collect();
+        if buf.is_empty() {
+            return;
+        }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
             NumBarriers: buf.len() as u32,
@@ -5529,12 +5588,14 @@ unsafe fn emit_pass_gather_barriers_pod(
                     s.access_after,
                 )
             }) {
-                crate::host::frame_compiler::pod_record_enhanced_barriers(
-                    hl.id(),
-                    pod_queue_id(hl),
-                    &[],
-                    &pod_bufs,
-                );
+                if !pod_bufs.is_empty() {
+                    crate::host::frame_compiler::pod_record_enhanced_barriers(
+                        hl.id(),
+                        pod_queue_id(hl),
+                        &[],
+                        &pod_bufs,
+                    );
+                }
                 return;
             }
         }

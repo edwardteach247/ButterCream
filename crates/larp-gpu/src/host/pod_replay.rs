@@ -1526,9 +1526,17 @@ impl ReplaySink for D3d12ReplaySink {
                         expected,
                     );
                     copied.set_len(count as usize);
+                    copied.retain(|b| {
+                        b.pResource.as_ref().is_none_or(|r| {
+                            !crate::heapfeed::is_l0_buffer_raw(r.as_raw() as usize)
+                        })
+                    });
+                    if copied.is_empty() {
+                        return;
+                    }
                     let group = D3D12_BARRIER_GROUP {
                         Type: D3D12_BARRIER_TYPE_BUFFER,
-                        NumBarriers: count,
+                        NumBarriers: copied.len() as u32,
                         Anonymous: D3D12_BARRIER_GROUP_0 {
                             pBufferBarriers: copied.as_ptr(),
                         },
