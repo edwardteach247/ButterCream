@@ -3762,6 +3762,30 @@ fn sweep() {
 /// - **Tier 2 (`> 100%` of budget on any GPU, or `>= 93%` on `<= 12 GiB` GPUs with 88%
 ///   hysteresis release, throttled every 3 s):** runs full reclaim (empty card heaps,
 ///   RT cache relief, and texture heap spare trim) *before* WDDM paging stalls frames.
+const OVER_BUDGET_RECLAIM_BACKOFF_MS: [u64; 4] = [3_000, 6_000, 12_000, 30_000];
+
+#[inline]
+fn over_budget_reclaim_interval_ms(zero_streak: u32) -> u64 {
+    let idx = zero_streak as usize;
+    if idx < OVER_BUDGET_RECLAIM_BACKOFF_MS.len() {
+        OVER_BUDGET_RECLAIM_BACKOFF_MS[idx]
+    } else {
+        OVER_BUDGET_RECLAIM_BACKOFF_MS[OVER_BUDGET_RECLAIM_BACKOFF_MS.len() - 1]
+    }
+}
+
+/// Advances the saturating zero-reclaim streak and returns `(new_streak, should_log_info)`.
+#[inline]
+fn over_budget_reclaim_step_streak(prev_streak: u32, nothing_reclaimable: bool) -> (u32, bool) {
+    if nothing_reclaimable {
+        let next = prev_streak.saturating_add(1);
+        let stepped = (next as usize) < OVER_BUDGET_RECLAIM_BACKOFF_MS.len();
+        (next, stepped)
+    } else {
+        (0, true)
+    }
+}
+
 fn over_budget_reclaim(now: u64) {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     let on = *ENABLED.get_or_init(|| {
@@ -3777,9 +3801,13 @@ fn over_budget_reclaim(now: u64) {
         return;
     }
     static PREEMPT_TRIM_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ZERO_RECLAIM_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let tier1_line = f.budget / 100 * 85;
     if f.used < tier1_line {
         PREEMPT_TRIM_ACTIVE.store(false, Ordering::Relaxed);
+        if ZERO_RECLAIM_STREAK.load(Ordering::Relaxed) != 0 {
+            ZERO_RECLAIM_STREAK.store(0, Ordering::Relaxed);
+        }
         return;
     }
     // Tier 1: lightweight idle RT transient pool trim at >= 85% of budget.
@@ -3825,6 +3853,9 @@ fn over_budget_reclaim(now: u64) {
         mid_12gb && (f.used >= tier2_line || PREEMPT_TRIM_ACTIVE.load(Ordering::Relaxed))
     };
     if f.used <= f.budget && !preempt_due {
+        if ZERO_RECLAIM_STREAK.load(Ordering::Relaxed) != 0 {
+            ZERO_RECLAIM_STREAK.store(0, Ordering::Relaxed);
+        }
         return;
     }
     if f.used >= tier2_line && mid_12gb {
@@ -3832,7 +3863,8 @@ fn over_budget_reclaim(now: u64) {
     }
     static LAST_RECLAIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let last = LAST_RECLAIM.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < 3_000
+    let interval_ms = over_budget_reclaim_interval_ms(ZERO_RECLAIM_STREAK.load(Ordering::Relaxed));
+    if now.saturating_sub(last) < interval_ms
         || LAST_RECLAIM
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -3842,17 +3874,37 @@ fn over_budget_reclaim(now: u64) {
     let over = f.used.saturating_sub(f.budget).max(f.used.saturating_sub(f.target()));
     let (heaps_n, heaps_b) = crate::heaps::trim_empty_over_budget();
     let rt_b = crate::rt::trim_for_vram_pressure(over.max(64 << 20));
+    let spares_b = crate::texheap::empty_spare_bytes();
     crate::texheap::request_trim(over);
-    tracing::info!(
-        used_mib = f.used >> 20,
-        budget_mib = f.budget >> 20,
-        over_mib = over >> 20,
-        preemptive = f.used <= f.budget,
-        heaps_n,
-        heaps_mib = heaps_b >> 20,
-        rt_pool_mib = rt_b >> 20,
-        "vram: over-budget reclaim triggered (LARP_OVERBUDGET_RECLAIM=0 disables)"
-    );
+    let nothing_reclaimable = heaps_b == 0 && rt_b == 0 && spares_b == 0;
+    let prev_streak = ZERO_RECLAIM_STREAK.load(Ordering::Relaxed);
+    let (next_streak, log_info) = over_budget_reclaim_step_streak(prev_streak, nothing_reclaimable);
+    ZERO_RECLAIM_STREAK.store(next_streak, Ordering::Relaxed);
+    let next_interval_ms = over_budget_reclaim_interval_ms(next_streak);
+    if log_info {
+        tracing::info!(
+            used_mib = f.used >> 20,
+            budget_mib = f.budget >> 20,
+            over_mib = over >> 20,
+            preemptive = f.used <= f.budget,
+            heaps_n,
+            heaps_mib = heaps_b >> 20,
+            rt_pool_mib = rt_b >> 20,
+            spares_mib = spares_b >> 20,
+            zero_streak = next_streak,
+            next_interval_ms,
+            "vram: over-budget reclaim triggered (LARP_OVERBUDGET_RECLAIM=0 disables)"
+        );
+    } else {
+        tracing::debug!(
+            used_mib = f.used >> 20,
+            budget_mib = f.budget >> 20,
+            over_mib = over >> 20,
+            zero_streak = next_streak,
+            next_interval_ms,
+            "vram: over-budget reclaim idle at max backoff"
+        );
+    }
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -49002,5 +49054,31 @@ mod hold_copy_miss_and_gen_index_tests {
         );
         assert_eq!(stats.first_holds + stats.conflict_evictions, stats.total_misses);
         assert!(stats.direct_holds <= stats.first_holds);
+    }
+
+    #[test]
+    fn over_budget_reclaim_backoff_progression_and_reset() {
+        use crate::host::{over_budget_reclaim_interval_ms, over_budget_reclaim_step_streak};
+        assert_eq!(over_budget_reclaim_interval_ms(0), 3_000);
+        assert_eq!(over_budget_reclaim_interval_ms(1), 6_000);
+        assert_eq!(over_budget_reclaim_interval_ms(2), 12_000);
+        assert_eq!(over_budget_reclaim_interval_ms(3), 30_000);
+        assert_eq!(over_budget_reclaim_interval_ms(4), 30_000);
+        assert_eq!(over_budget_reclaim_interval_ms(u32::MAX), 30_000);
+
+        let (s1, l1) = over_budget_reclaim_step_streak(0, true);
+        assert_eq!((s1, l1), (1, true));
+        let (s2, l2) = over_budget_reclaim_step_streak(s1, true);
+        assert_eq!((s2, l2), (2, true));
+        let (s3, l3) = over_budget_reclaim_step_streak(s2, true);
+        assert_eq!((s3, l3), (3, true));
+        let (s4, l4) = over_budget_reclaim_step_streak(s3, true);
+        assert_eq!((s4, l4), (4, false));
+        let (s5, l5) = over_budget_reclaim_step_streak(s4, true);
+        assert_eq!((s5, l5), (5, false));
+
+        let (reset, log_reset) = over_budget_reclaim_step_streak(s5, false);
+        assert_eq!((reset, log_reset), (0, true));
+        assert_eq!(over_budget_reclaim_interval_ms(reset), 3_000);
     }
 }
