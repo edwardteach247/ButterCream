@@ -4013,12 +4013,13 @@ fn select_bg_compute_defers(
 
 struct BgComputeState {
     started: bool,
+    queuing: bool,
     pending: Vec<Arc<Pending>>,
 }
 
 impl BgComputeState {
     const fn new() -> Self {
-        Self { started: false, pending: Vec::new() }
+        Self { started: false, queuing: false, pending: Vec::new() }
     }
 
     fn defer_if_not_started(&mut self, p: &Arc<Pending>) -> bool {
@@ -4036,9 +4037,39 @@ impl BgComputeState {
         self.started = true;
         std::mem::take(&mut self.pending)
     }
+
+    fn begin_handoff(&mut self) -> Vec<Arc<Pending>> {
+        self.started = true;
+        self.queuing = true;
+        std::mem::take(&mut self.pending)
+    }
+
+    fn finish_handoff(&mut self) {
+        self.queuing = false;
+    }
+
+    fn has_unstarted_or_queuing(&self) -> bool {
+        (!self.started && !self.pending.is_empty()) || self.queuing
+    }
 }
 
 static BG_COMPUTE: Mutex<BgComputeState> = Mutex::new(BgComputeState::new());
+
+fn bg_compute_pending_handoff() -> bool {
+    BG_COMPUTE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .has_unstarted_or_queuing()
+}
+
+fn should_evict_disk_backed_on_drain(
+    offline: bool,
+    listed_queued: bool,
+    waiting: u64,
+    bg_compute_pending: bool,
+) -> bool {
+    !offline && listed_queued && waiting == 0 && !bg_compute_pending
+}
 
 fn defer_compute_to_bg(p: &Arc<Pending>) -> bool {
     BG_COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).defer_if_not_started(p)
@@ -4053,15 +4084,24 @@ fn start_bg_compute_warm() {
         return;
     }
     let _ = std::thread::Builder::new().name("larp-bg-compute-warm".into()).spawn(|| {
+        struct HandoffGuard;
+        impl Drop for HandoffGuard {
+            fn drop(&mut self) {
+                BG_COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).finish_handoff();
+            }
+        }
         let wait_start = Instant::now();
         while !LISTED_QUEUED.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(25));
         }
-        let pending = BG_COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).take_and_start();
+        let pending = BG_COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).begin_handoff();
+        let handoff = HandoffGuard;
         if pending.is_empty()
             || PRELOAD_CARD.is_stopped()
             || crate::commit_pressure::play_warm_stopped()
         {
+            drop(handoff);
+            maybe_evict_disk_backed();
             return;
         }
         let mut batch: Vec<Arc<Pending>> = Vec::with_capacity(pending.len());
@@ -4080,12 +4120,21 @@ fn start_bg_compute_warm() {
             batch.push(p);
         }
         if batch.is_empty() {
+            drop(handoff);
+            maybe_evict_disk_backed();
             return;
         }
         let began = Instant::now();
-        let (blob_ms, push_ms) = start_priority_batch(&batch, QUEUED);
+        let (added, blob_ms, push_ms) = start_priority_batch_counted(&batch, QUEUED);
+        drop(handoff);
+        if added == 0 {
+            maybe_evict_disk_backed();
+        }
         tracing::info!(
-            queued = batch.len(),
+            queued = added,
+            candidates = batch.len(),
+            skipped_already_queued = batch.len().saturating_sub(added as usize),
+            waiting = WAITING.load(Ordering::Relaxed),
             blob_ms,
             push_ms,
             ms = began.elapsed().as_millis() as u64,
@@ -5162,6 +5211,79 @@ fn start_screen_line(since_ready: Duration, said: u64) -> Option<u64> {
     (minutes > said).then_some(minutes)
 }
 
+fn start_screen_line_if_drained(since_ready: Duration, said: u64, waiting: u64) -> Option<u64> {
+    (waiting == 0).then(|| start_screen_line(since_ready, said)).flatten()
+}
+
+const POST_HOLD_STALL_FIRST: Duration = Duration::from_secs(30);
+const POST_HOLD_STALL_REPEAT: Duration = Duration::from_secs(60);
+
+fn post_hold_stall_due(
+    hold: bool,
+    listed_queued: bool,
+    waiting: u64,
+    stalled_for: Duration,
+    next_log_at: Duration,
+) -> bool {
+    !hold && listed_queued && waiting > 0 && stalled_for >= next_log_at
+}
+
+fn log_post_hold_stall(waiting: u64, finished_now: u64, stalled_for: Duration) {
+    let (queue_locked, bg_workers, compiling_n, queued_len, base_len, requested_len) =
+        match QUEUE.try_lock() {
+            Ok(q) => (
+                false,
+                q.bg_workers.len(),
+                q.compiling.len(),
+                q.queued.len(),
+                q.base.len(),
+                q.requested.len(),
+            ),
+            Err(_) => (true, 0, 0, 0, 0, 0),
+        };
+    let (active_jobs_locked, active_jobs) = match ACTIVE_JOBS.try_lock() {
+        Ok(jobs) => {
+            let mut list = Vec::new();
+            for (slot, job) in jobs.iter().enumerate() {
+                if let Some(p) = job {
+                    let tid = p.maker_tid.load(Ordering::Relaxed);
+                    list.push(format!("s{slot}:{}@t{tid}", p.key()));
+                    if list.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+            (false, list)
+        }
+        Err(_) => (true, Vec::new()),
+    };
+    let bg_compute_pending = BG_COMPUTE
+        .try_lock()
+        .map(|s| s.has_unstarted_or_queuing())
+        .unwrap_or(false);
+    tracing::warn!(
+        waiting,
+        finished = finished_now,
+        stalled_s = stalled_for.as_secs(),
+        busy = BUSY.load(Ordering::Relaxed),
+        here_now = HERE_NOW.load(Ordering::Relaxed),
+        in_play_workers = IN_PLAY_WORKERS.load(Ordering::Relaxed),
+        dynamic_limit = DYNAMIC_WORKER_LIMIT.load(Ordering::Relaxed),
+        guard_caught = GUARD_CAUGHT.load(Ordering::Relaxed),
+        commit_pressure = ?crate::commit_pressure::current(),
+        bg_compute_pending,
+        queue_locked,
+        bg_workers,
+        compiling_n,
+        queued_len,
+        base_len,
+        requested_len,
+        active_jobs_locked,
+        active_jobs = ?active_jobs,
+        "pipelines: post-HOLD queue stalled (no completion progress)"
+    );
+}
+
 /// Returns whether post-warmup DXIL/container shedding is enabled
 /// (`LARP_SHED_DXIL`, default ON; `0|off|false|no` disables for A/B commit testing).
 fn shed_dxil_enabled() -> bool {
@@ -5707,6 +5829,7 @@ fn progress() {
         let mut shown: Option<(ProgressStage, u64, u64, bool, bool, u64, u64, u64, u64, Option<String>)> = None;
         let mut eta_tracker = BannerEta::new();
         let mut last = (0u64, Instant::now());
+        let mut post_hold_stall_next = POST_HOLD_STALL_FIRST;
         let mut commit_checked_at: Option<Instant> = None;
         let mut was_commit_paused = false;
         let mut last_pause_evict: Option<Instant> = None;
@@ -5714,7 +5837,8 @@ fn progress() {
         let mut wake_seq = 0u64;
         loop {
             if let Some(ready) = HOLD_ENDED.get().filter(|_| !PHASES_DONE.load(Ordering::Relaxed))
-                && let Some(minutes) = start_screen_line(ready.elapsed(), start_screen_said)
+                && let Some(minutes) =
+                    start_screen_line_if_drained(ready.elapsed(), start_screen_said, WAITING.load(Ordering::Relaxed))
             {
                 start_screen_said = minutes;
                 tracing::info!(
@@ -5753,6 +5877,7 @@ fn progress() {
             let finished_now = FINISHED.load(Ordering::Relaxed);
             if finished_now != last.0 || waiting == 0 {
                 last = (finished_now, Instant::now());
+                post_hold_stall_next = POST_HOLD_STALL_FIRST;
                 STUCK.store(false, Ordering::Relaxed);
             } else if HOLD.load(Ordering::Relaxed)
                 && LISTED_QUEUED.load(Ordering::Relaxed)
@@ -5770,6 +5895,15 @@ fn progress() {
                     title_threads_making = HERE_NOW.load(Ordering::Relaxed),
                     "pipelines: stuck during prewarm, releasing title input without them"
                 );
+            } else if post_hold_stall_due(
+                HOLD.load(Ordering::Relaxed),
+                LISTED_QUEUED.load(Ordering::Relaxed),
+                waiting,
+                last.1.elapsed(),
+                post_hold_stall_next,
+            ) {
+                log_post_hold_stall(waiting, finished_now, last.1.elapsed());
+                post_hold_stall_next += POST_HOLD_STALL_REPEAT;
             }
             let made = finished_now.saturating_sub(batch_from);
             let of = made + waiting;
@@ -6839,18 +6973,20 @@ fn has_blob_batch(tasks: &[Arc<Pending>], min_priority: Option<u8>) -> Vec<bool>
 /// Queues a batch of `priority` pipelines (`QUEUED` or `BASE`) under a single
 /// `QUEUE` lock + `AVAILABLE.notify_all()`. Precomputes `has_blob()` outside
 /// `QUEUE.lock()` (in parallel for large batches) so `entry_scope()` hashing
-/// and disk-index initialization never stall workers. Returns `(blob_ms, push_ms)`.
-fn start_priority_batch(tasks: &[Arc<Pending>], priority: u8) -> (u64, u64) {
+/// and disk-index initialization never stall workers. Returns `(added, blob_ms, push_ms)`.
+fn start_priority_batch_counted(tasks: &[Arc<Pending>], priority: u8) -> (u64, u64, u64) {
     if tasks.is_empty() {
-        return (0, 0);
+        return (0, 0, 0);
     }
     if !workers() {
+        let mut built = 0u64;
         for p in tasks {
             if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
                 p.make();
+                built += 1;
             }
         }
-        return (0, 0);
+        return (built, 0, 0);
     }
     let blob_t0 = Instant::now();
     let blob_flags = has_blob_batch(tasks, Some(priority));
@@ -6880,7 +7016,12 @@ fn start_priority_batch(tasks: &[Arc<Pending>], priority: u8) -> (u64, u64) {
         AVAILABLE.notify_all();
     }
     drop(queue);
-    (blob_ms, push_t0.elapsed().as_millis() as u64)
+    (added, blob_ms, push_t0.elapsed().as_millis() as u64)
+}
+
+fn start_priority_batch(tasks: &[Arc<Pending>], priority: u8) -> (u64, u64) {
+    let (_, blob_ms, push_ms) = start_priority_batch_counted(tasks, priority);
+    (blob_ms, push_ms)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7555,6 +7696,10 @@ fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_c
                 let _compile = Compile::begin(slot, &p);
                 let _ = run_make(&p, &BUSY);
             }
+            // Release `compiling` and `bg_workers` before looping back to
+            // `compile_memory_wait` so a sleeping worker (`pool_idx >= 2`) never
+            // holds a `CommitPressure::Critical` background slot and starves `0..2`.
+            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
             // Unconditionally restore base priority in case `wait_for` boosted
             // this thread from `LOWEST` to `ABOVE_NORMAL` mid-compile.
             // SAFETY: a plain call on our own thread.
@@ -7661,6 +7806,23 @@ static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
 
+fn maybe_evict_disk_backed() {
+    if !should_evict_disk_backed_on_drain(
+        OFFLINE_PRECOMPILE.load(Ordering::Relaxed),
+        LISTED_QUEUED.load(Ordering::Relaxed),
+        WAITING.load(Ordering::Relaxed),
+        bg_compute_pending_handoff(),
+    ) {
+        return;
+    }
+    // Evict disk-backed warmup payloads ONCE off-thread (never on a live title
+    // recording thread inside `make_here`, never before post-HOLD `bg_compute`
+    // finishes draining, and never re-scanning 19k+ shaders on late batches).
+    static EVICTED_ONCE: std::sync::Once = std::sync::Once::new();
+    EVICTED_ONCE.call_once(spawn_evict_disk_backed);
+    crate::drivercache::trigger_early_trim();
+}
+
 /// The workers ran out of work: the "host pipelines: all made" line, after
 /// a batch of 10 or more.
 fn say_drained() {
@@ -7701,18 +7863,8 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
-        if !OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
-            && LISTED_QUEUED.load(Ordering::Relaxed)
-            && WAITING.load(Ordering::Relaxed) == 0
-        {
-            // Evict disk-backed warmup payloads ONCE off-thread (never on a
-            // live title recording thread inside `make_here` and never re-scanning
-            // 19k+ shaders on late mid-gameplay batches to free 0 MB).
-            static EVICTED_ONCE: std::sync::Once = std::sync::Once::new();
-            EVICTED_ONCE.call_once(spawn_evict_disk_backed);
-            crate::drivercache::trigger_early_trim();
-        }
     }
+    maybe_evict_disk_backed();
 }
 
 const COMMIT_PAUSED_EVICT_RETRY: Duration = Duration::from_secs(30);
@@ -10477,5 +10629,67 @@ mod tests {
             select_bg_compute_defers(true, false, false, true, &[true, false], 30_301),
             (vec![true, false], false)
         );
+    }
+
+    #[test]
+    fn bg_compute_eviction_waits_for_handoff_and_drain() {
+        let cs = test_shader("compute", "5555eeee6666ffff");
+        let p = Arc::new(Pending::new(vec![cs], None));
+        let mut state = BgComputeState::new();
+        // Disabled/empty state evicts immediately on drain.
+        assert!(!state.has_unstarted_or_queuing());
+        assert!(should_evict_disk_backed_on_drain(false, true, 0, state.has_unstarted_or_queuing()));
+        // Deferred items waiting for post-HOLD start must defer eviction.
+        assert!(state.defer_if_not_started(&p));
+        assert!(state.has_unstarted_or_queuing());
+        assert!(!should_evict_disk_backed_on_drain(false, true, 0, state.has_unstarted_or_queuing()));
+        // Handoff window (`begin_handoff` before `WAITING` rises) still defers eviction.
+        let taken = state.begin_handoff();
+        assert_eq!(taken.len(), 1);
+        assert!(state.has_unstarted_or_queuing());
+        assert!(!should_evict_disk_backed_on_drain(false, true, 0, state.has_unstarted_or_queuing()));
+        // After handoff completes, eviction still waits while `waiting > 0` and fires once `0`.
+        state.finish_handoff();
+        assert!(!state.has_unstarted_or_queuing());
+        assert!(!should_evict_disk_backed_on_drain(false, true, 1760, state.has_unstarted_or_queuing()));
+        assert!(!should_evict_disk_backed_on_drain(true, true, 0, false));
+        assert!(!should_evict_disk_backed_on_drain(false, false, 0, false));
+        assert!(should_evict_disk_backed_on_drain(false, true, 0, false));
+    }
+
+    #[test]
+    fn worker_done_releases_bg_slot_before_critical_memory_wait() {
+        let mut q = Queue::new();
+        let p1 = Arc::new(Pending::new(vec![test_shader("compute", "7777aaaa8888bbbb")], None));
+        let p2 = Arc::new(Pending::new(vec![test_shader("compute", "9999cccc0000dddd")], None));
+        assert_eq!(q.push(&p1, QUEUED), Some(true));
+        assert_eq!(q.push(&p2, QUEUED), Some(true));
+
+        let (popped, req) = q.pop_with_policy(2, true, true).expect("worker 2 pops p1");
+        assert!(!req);
+        assert!(Arc::ptr_eq(&popped, &p1));
+        assert_eq!(q.bg_workers.len(), 1);
+        // If worker 2 entered `compile_memory_wait` while still in `bg_workers`,
+        // `Critical` commit pressure (`cap = 1`) would starve workers 0 and 1.
+        assert!(!bg_admitted(crate::commit_pressure::CommitPressure::Critical, q.bg_workers.len(), 3));
+        q.done(2);
+        assert_eq!(q.bg_workers.len(), 0);
+        assert!(bg_admitted(crate::commit_pressure::CommitPressure::Critical, q.bg_workers.len(), 3));
+        let (popped2, req2) = q.pop_with_policy(0, true, true).expect("worker 0 pops p2");
+        assert!(!req2);
+        assert!(Arc::ptr_eq(&popped2, &p2));
+    }
+
+    #[test]
+    fn post_hold_stall_schedule_and_start_screen_guard() {
+        assert_eq!(start_screen_line_if_drained(Duration::from_secs(120), 0, 1760), None);
+        assert_eq!(start_screen_line_if_drained(Duration::from_secs(120), 0, 0), Some(2));
+        assert!(!post_hold_stall_due(true, true, 1760, Duration::from_secs(60), POST_HOLD_STALL_FIRST));
+        assert!(!post_hold_stall_due(false, false, 1760, Duration::from_secs(60), POST_HOLD_STALL_FIRST));
+        assert!(!post_hold_stall_due(false, true, 0, Duration::from_secs(60), POST_HOLD_STALL_FIRST));
+        assert!(!post_hold_stall_due(false, true, 1760, Duration::from_secs(29), POST_HOLD_STALL_FIRST));
+        assert!(post_hold_stall_due(false, true, 1760, Duration::from_secs(30), POST_HOLD_STALL_FIRST));
+        assert!(!post_hold_stall_due(false, true, 1760, Duration::from_secs(89), POST_HOLD_STALL_FIRST + POST_HOLD_STALL_REPEAT));
+        assert!(post_hold_stall_due(false, true, 1760, Duration::from_secs(90), POST_HOLD_STALL_FIRST + POST_HOLD_STALL_REPEAT));
     }
 }
