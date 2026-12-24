@@ -1056,6 +1056,10 @@ static CORNER_PREPASS_SOLO_DRAWS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static CORNER_PREPASS_MDEI_DRAWS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static CORNER_PREPASS_STATE_SKIPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CORNER_PREPASS_ROOT_ARG_SKIPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 /// Stage 0 rejection counters explaining why a `corner_mdei` draw did not enter `PrePass`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -1110,6 +1114,36 @@ pub(crate) fn corner_prepass_enabled() -> bool {
             tracing::info!(
                 on,
                 "indirect: hoist CornerVs arg-expand into PrePass (LARP_CORNER_PREPASS, Cycle 6C)"
+            );
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+/// Burn-in kill-switch for diff-skipping redundant D3D12 state and root-arg
+/// rebinds between consecutive entries in `flush_prepass_queue_inner`
+/// (`LARP_PREPASS_DIFF_REBIND=0|off|false|no` restores unconditional rebinds; default ON).
+#[inline(always)]
+pub(crate) fn prepass_diff_rebind_enabled() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = parse_bool_default_on(
+                std::env::var("LARP_PREPASS_DIFF_REBIND").ok().as_deref(),
+            );
+            tracing::info!(
+                on,
+                "indirect: diff-skip redundant PrePass state/root rebinds (LARP_PREPASS_DIFF_REBIND, Cycle 8)"
             );
             on
         });
@@ -1258,6 +1292,27 @@ pub(crate) fn corner_prepass_stats() -> (u64, u64, u64) {
     )
 }
 
+/// Stage 0 counter: D3D12 state and graphics root-arg rebinds skipped by
+/// `LARP_PREPASS_DIFF_REBIND` inside `flush_prepass_queue_inner`.
+#[inline]
+pub(crate) fn note_corner_prepass_rebind_skips(state_skips: u64, root_arg_skips: u64) {
+    if state_skips > 0 {
+        CORNER_PREPASS_STATE_SKIPS.fetch_add(state_skips, std::sync::atomic::Ordering::Relaxed);
+    }
+    if root_arg_skips > 0 {
+        CORNER_PREPASS_ROOT_ARG_SKIPS
+            .fetch_add(root_arg_skips, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Snapshot of `(corner_prepass_state_skips, corner_prepass_root_arg_skips)`.
+pub(crate) fn corner_prepass_rebind_skip_stats() -> (u64, u64) {
+    (
+        CORNER_PREPASS_STATE_SKIPS.load(std::sync::atomic::Ordering::Relaxed),
+        CORNER_PREPASS_ROOT_ARG_SKIPS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// Stage 0 counter: records why a `corner_mdei` draw did not enter `PrePass`.
 #[inline]
 pub(crate) fn note_corner_prepass_reject(reason: CornerPrepassReject) {
@@ -1282,6 +1337,8 @@ pub(crate) fn report_corner_indirect_stats() {
     let (corner_mdei_batches, corner_mdei_draws) = corner_mdei_stats();
     let (corner_prepass_batches, corner_prepass_solo_draws, corner_prepass_mdei_draws) =
         corner_prepass_stats();
+    let (corner_prepass_state_skips, corner_prepass_root_arg_skips) =
+        corner_prepass_rebind_skip_stats();
     let rej = corner_prepass_reject_stats();
     tracing::info!(
         corner_topo_elided,
@@ -1292,6 +1349,8 @@ pub(crate) fn report_corner_indirect_stats() {
         corner_prepass_batches,
         corner_prepass_solo_draws,
         corner_prepass_mdei_draws,
+        corner_prepass_state_skips,
+        corner_prepass_root_arg_skips,
         corner_prepass_rej_drawn = rej[CornerPrepassReject::Drawn as usize],
         corner_prepass_rej_epoch = rej[CornerPrepassReject::Epoch as usize],
         corner_prepass_rej_kill = rej[CornerPrepassReject::KillOrUav as usize],
@@ -6226,6 +6285,15 @@ mod tests {
         assert_eq!(pb1 - pb0, 2);
         assert_eq!(ps1 - ps0, 4);
         assert_eq!(pm1 - pm0, 12);
+
+        let (sk0, rk0) = corner_prepass_rebind_skip_stats();
+        note_corner_prepass_rebind_skips(0, 0);
+        assert_eq!(corner_prepass_rebind_skip_stats(), (sk0, rk0));
+        note_corner_prepass_rebind_skips(11, 7);
+        note_corner_prepass_rebind_skips(3, 0);
+        let (sk1, rk1) = corner_prepass_rebind_skip_stats();
+        assert_eq!(sk1 - sk0, 14);
+        assert_eq!(rk1 - rk0, 7);
 
         let r0 = corner_prepass_reject_stats();
         let all = [

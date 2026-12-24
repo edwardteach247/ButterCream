@@ -28557,7 +28557,7 @@ impl State {
                 return MdeiEmitOutcome::Failed;
             }
             let prepass_entry = if will_defer_prepass {
-                let Some(entry) = self.snapshot_prepass_entry(
+                let Some(mut entry) = self.snapshot_prepass_entry(
                     mdei_sig_raw as usize,
                     dst_buf.as_raw() as usize,
                     dst_off,
@@ -28569,6 +28569,8 @@ impl State {
                 ) else {
                     return MdeiEmitOutcome::Failed;
                 };
+                entry.modifies_root_mask =
+                    self.mdei_run.union_desc_mask | self.mdei_run.union_const_mask;
                 Some(entry)
             } else {
                 None
@@ -29025,44 +29027,77 @@ impl State {
             root_args,
             modifies_vb,
             modifies_ib,
+            modifies_root_mask: 0,
         })
     }
 
     unsafe fn rebind_prepass_baseline(&self, list: &HostList, entry: &PrepassDrawEntry) {
+        let plan = plan_prepass_rebind(&mut PrepassAppliedState::default(), entry);
+        unsafe { self.rebind_prepass_baseline_with_plan(list, entry, &plan) };
+    }
+
+    unsafe fn rebind_prepass_baseline_with_plan(
+        &self,
+        list: &HostList,
+        entry: &PrepassDrawEntry,
+        plan: &PrepassRebindPlan,
+    ) {
         let root_ptr = entry.root_raw as *mut std::ffi::c_void;
         let pso_ptr = entry.pso_raw as *mut std::ffi::c_void;
         unsafe {
-            if let Some(root_sig) = ID3D12RootSignature::from_raw_borrowed(&root_ptr) {
+            if plan.bind_root
+                && let Some(root_sig) = ID3D12RootSignature::from_raw_borrowed(&root_ptr)
+            {
                 list.list.SetGraphicsRootSignature(root_sig);
             }
-            if let Some(pso) = ID3D12PipelineState::from_raw_borrowed(&pso_ptr) {
+            if plan.bind_pso
+                && let Some(pso) = ID3D12PipelineState::from_raw_borrowed(&pso_ptr)
+            {
                 list.list.SetPipelineState(pso);
             }
-            list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(entry.host_topology as i32));
-            if entry.viewport_len > 0 {
-                list.list.RSSetViewports(&entry.viewports[..usize::from(entry.viewport_len)]);
+            if plan.bind_topology {
+                list.list
+                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(entry.host_topology as i32));
             }
-            if entry.scissor_len > 0 {
-                list.list.RSSetScissorRects(&entry.scissors[..usize::from(entry.scissor_len)]);
+            if plan.bind_viewports {
+                list.list
+                    .RSSetViewports(&entry.viewports[..usize::from(entry.viewport_len)]);
             }
-            if let Some(blend) = entry.blend {
+            if plan.bind_scissors {
+                list.list
+                    .RSSetScissorRects(&entry.scissors[..usize::from(entry.scissor_len)]);
+            }
+            if plan.bind_blend
+                && let Some(blend) = entry.blend
+            {
                 list.list.OMSetBlendFactor(Some(&blend));
             }
-            if let Some(stencil) = entry.stencil {
+            if plan.bind_stencil
+                && let Some(stencil) = entry.stencil
+            {
                 list.list.OMSetStencilRef(stencil);
             }
-            if let Some([min, max]) = entry.depth_bounds
+            if plan.bind_depth_bounds
+                && let Some([min, max]) = entry.depth_bounds
                 && crate::host::host().is_some_and(|h| h.depth_bounds())
             {
                 list.list7.OMSetDepthBounds(min, max);
             }
-            if let Some((base, combiners)) = entry.shading_rate {
+            if plan.bind_shading_rate
+                && let Some((base, combiners)) = entry.shading_rate
+            {
                 crate::vrs::set_shading_rate(list, base, combiners);
             }
-            if let Some(ref vrs_res) = entry.vrs_bound {
+            if plan.bind_vrs_image
+                && let Some(ref vrs_res) = entry.vrs_bound
+            {
                 crate::vrs::rebind_shading_rate_image(list, vrs_res);
             }
             for arg in &entry.root_args {
+                let p = usize::from(arg.param);
+                if p < SENT_INLINE && (plan.root_arg_mask & (1u64 << p)) == 0 {
+                    continue;
+                }
                 let param = u32::from(arg.param);
                 if arg.kind == Arg::Srv as u8 {
                     list.list.SetGraphicsRootShaderResourceView(param, arg.val);
@@ -29071,7 +29106,8 @@ impl State {
                 } else if arg.kind == Arg::Uav as u8 {
                     list.list.SetGraphicsRootUnorderedAccessView(param, arg.val);
                 } else if arg.kind == Arg::Table as u8 {
-                    list.list.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: arg.val });
+                    list.list
+                        .SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: arg.val });
                 } else if arg.kind == Arg::Constants as u8 {
                     if let Some(ref spill) = arg.spill_words {
                         if !spill.is_empty() {
@@ -29092,15 +29128,15 @@ impl State {
                     }
                 }
             }
-            let mut mask = entry.vbv_mask;
+            let mut mask = plan.vbv_bind_mask;
             while mask != 0 {
                 let slot = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                if slot < MDEI_VBV_SLOTS_TRACKED && entry.vbvs[slot].BufferLocation != 0 {
-                    list.list.IASetVertexBuffers(slot as u32, Some(&[entry.vbvs[slot]]));
-                }
+                list.list
+                    .IASetVertexBuffers(slot as u32, Some(&[entry.vbvs[slot]]));
             }
-            if let Some(ibv) = entry.ibv
+            if plan.bind_ibv
+                && let Some(ibv) = entry.ibv
                 && ibv.BufferLocation != 0
             {
                 list.list.IASetIndexBuffer(Some(&ibv));
@@ -29165,6 +29201,8 @@ impl State {
         }
         list.note_compute_stage();
         list.mark_gpu_clamp_work();
+        let diff_rebind = crate::indirect::prepass_diff_rebind_enabled();
+        let mut applied = PrepassAppliedState::default();
         let mut last_pso = 0usize;
         let mut last_root = 0usize;
         let mut last_depth_bounds_set = false;
@@ -29172,26 +29210,39 @@ impl State {
         let mut last_vrs_raw = 0usize;
         let mut corner_solo_draws = 0u64;
         let mut corner_mdei_draws = 0u64;
+        let mut total_state_skips = 0u64;
+        let mut total_root_arg_skips = 0u64;
         for entry in &queue.entries {
             let sig_ptr = entry.mdei_sig_raw as *mut std::ffi::c_void;
             let dst_ptr = entry.dst_buf_raw as *mut std::ffi::c_void;
             let cur_vrs_raw = entry.vrs_bound.as_ref().map_or(0, |r| r.as_raw() as usize);
+            let plan = if diff_rebind {
+                plan_prepass_rebind_with_vrs(&mut applied, entry, cur_vrs_raw)
+            } else {
+                let mut p =
+                    plan_prepass_rebind_with_vrs(&mut PrepassAppliedState::default(), entry, cur_vrs_raw);
+                p.reset_depth_bounds = last_depth_bounds_set && entry.depth_bounds.is_none();
+                p.reset_shading_rate = last_shading_rate_set && entry.shading_rate.is_none();
+                p.reset_vrs_image = last_vrs_raw != 0 && cur_vrs_raw == 0;
+                p
+            };
+            total_state_skips += plan.state_skips;
+            total_root_arg_skips += plan.root_arg_skips;
             // SAFETY: `list` is open; `root`/`pso`/`mdei_sig` are immortal; `dst_buf` is
             // the fence-guarded MDEI ring slice populated by `hoist_pass_gathers` above.
             unsafe {
-                if last_depth_bounds_set
-                    && entry.depth_bounds.is_none()
+                if plan.reset_depth_bounds
                     && crate::host::host().is_some_and(|h| h.depth_bounds())
                 {
                     list.list7.OMSetDepthBounds(0.0, 1.0);
                 }
-                if last_shading_rate_set && entry.shading_rate.is_none() {
+                if plan.reset_shading_rate {
                     crate::vrs::set_shading_rate(list, 0, None);
                 }
-                if last_vrs_raw != 0 && cur_vrs_raw == 0 && crate::vrs::image_active() {
+                if plan.reset_vrs_image && crate::vrs::image_active() {
                     list.list7.RSSetShadingRateImage(None);
                 }
-                self.rebind_prepass_baseline(list, entry);
+                self.rebind_prepass_baseline_with_plan(list, entry, &plan);
                 crate::query::before_draw(list);
                 if let (Some(sig), Some(dst_buf)) = (
                     ID3D12CommandSignature::from_raw_borrowed(&sig_ptr),
@@ -29200,6 +29251,9 @@ impl State {
                     list.list
                         .ExecuteIndirect(sig, entry.n, dst_buf, entry.dst_off, None, 0);
                 }
+            }
+            if diff_rebind {
+                applied.invalidate_after_execute_indirect(entry);
             }
             last_depth_bounds_set = entry.depth_bounds.is_some();
             last_shading_rate_set = entry.shading_rate.is_some();
@@ -29238,6 +29292,12 @@ impl State {
         if last_vrs_raw != 0 && self.vrs_bound.is_none() && crate::vrs::image_active() {
             // SAFETY: open list with Tier 2 VRS image support active.
             unsafe { list.list7.RSSetShadingRateImage(None) };
+        }
+        if total_state_skips > 0 || total_root_arg_skips > 0 {
+            crate::indirect::note_corner_prepass_rebind_skips(
+                total_state_skips,
+                total_root_arg_skips,
+            );
         }
         if corner_solo_draws > 0 || corner_mdei_draws > 0 {
             crate::indirect::note_corner_prepass_batch(corner_solo_draws, corner_mdei_draws);
@@ -30108,10 +30168,379 @@ struct PrepassDrawEntry {
     vbv_mask: u32,
     ibv: Option<D3D12_INDEX_BUFFER_VIEW>,
     root_args: Vec<PrepassGfxRootArg>,
-    #[allow(dead_code)]
     modifies_vb: bool,
-    #[allow(dead_code)]
     modifies_ib: bool,
+    modifies_root_mask: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PrepassAppliedState<'a> {
+    initialized: bool,
+    root_raw: usize,
+    pso_raw: usize,
+    host_topology: u32,
+    viewports: Option<&'a [D3D12_VIEWPORT]>,
+    scissors: Option<&'a [RECT]>,
+    blend_bits: Option<[u32; 4]>,
+    stencil: Option<u32>,
+    depth_bounds_bits: Option<[u32; 2]>,
+    shading_rate: Option<(u32, Option<[u32; 2]>)>,
+    vrs_raw: usize,
+    vbvs: [Option<(u64, u32, u32)>; MDEI_VBV_SLOTS_TRACKED],
+    ibv: Option<(u64, u32, u32)>,
+    root_args: [Option<&'a PrepassGfxRootArg>; SENT_INLINE],
+}
+
+impl Default for PrepassAppliedState<'_> {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            root_raw: 0,
+            pso_raw: 0,
+            host_topology: 0,
+            viewports: None,
+            scissors: None,
+            blend_bits: None,
+            stencil: None,
+            depth_bounds_bits: None,
+            shading_rate: None,
+            vrs_raw: 0,
+            vbvs: [None; MDEI_VBV_SLOTS_TRACKED],
+            ibv: None,
+            root_args: [None; SENT_INLINE],
+        }
+    }
+}
+
+impl PrepassAppliedState<'_> {
+    /// Invalidates any IA or graphics root slots that `ExecuteIndirect` can overwrite.
+    #[inline]
+    fn invalidate_after_execute_indirect(&mut self, entry: &PrepassDrawEntry) {
+        if entry.modifies_vb {
+            self.vbvs = [None; MDEI_VBV_SLOTS_TRACKED];
+        }
+        if entry.modifies_ib {
+            self.ibv = None;
+        }
+        let mut mask = entry.modifies_root_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if slot < SENT_INLINE {
+                self.root_args[slot] = None;
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PrepassRebindPlan {
+    bind_root: bool,
+    bind_pso: bool,
+    bind_topology: bool,
+    bind_viewports: bool,
+    bind_scissors: bool,
+    bind_blend: bool,
+    bind_stencil: bool,
+    reset_depth_bounds: bool,
+    bind_depth_bounds: bool,
+    reset_shading_rate: bool,
+    bind_shading_rate: bool,
+    reset_vrs_image: bool,
+    bind_vrs_image: bool,
+    root_arg_mask: u64,
+    vbv_bind_mask: u32,
+    bind_ibv: bool,
+    state_skips: u64,
+    root_arg_skips: u64,
+}
+
+#[inline]
+fn prepass_viewport_bits(vp: &D3D12_VIEWPORT) -> [u32; 6] {
+    [
+        vp.TopLeftX.to_bits(),
+        vp.TopLeftY.to_bits(),
+        vp.Width.to_bits(),
+        vp.Height.to_bits(),
+        vp.MinDepth.to_bits(),
+        vp.MaxDepth.to_bits(),
+    ]
+}
+
+#[inline]
+fn prepass_viewports_eq_bits(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| prepass_viewport_bits(x) == prepass_viewport_bits(y))
+}
+
+#[inline]
+fn prepass_scissors_eq(a: &[RECT], b: &[RECT]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.left == y.left && x.top == y.top && x.right == y.right && x.bottom == y.bottom)
+}
+
+#[inline]
+fn prepass_blend_bits(b: [f32; 4]) -> [u32; 4] {
+    [b[0].to_bits(), b[1].to_bits(), b[2].to_bits(), b[3].to_bits()]
+}
+
+#[inline]
+fn prepass_depth_bounds_bits(db: [f32; 2]) -> [u32; 2] {
+    [db[0].to_bits(), db[1].to_bits()]
+}
+
+#[inline]
+fn prepass_root_arg_has_payload(arg: &PrepassGfxRootArg) -> bool {
+    if arg.kind == Arg::Constants as u8 {
+        match &arg.spill_words {
+            Some(s) => !s.is_empty(),
+            None => arg.const_len > 0,
+        }
+    } else {
+        true
+    }
+}
+
+#[inline]
+fn prepass_root_arg_eq(a: &PrepassGfxRootArg, b: &PrepassGfxRootArg) -> bool {
+    if a.param != b.param || a.kind != b.kind {
+        return false;
+    }
+    if a.kind == Arg::Constants as u8 {
+        match (&a.spill_words, &b.spill_words) {
+            (Some(sa), Some(sb)) => sa.as_ref() == sb.as_ref(),
+            (None, None) => {
+                a.const_len == b.const_len
+                    && a.const_words[..usize::from(a.const_len)]
+                        == b.const_words[..usize::from(b.const_len)]
+            }
+            _ => false,
+        }
+    } else {
+        a.val == b.val
+    }
+}
+
+#[inline]
+fn plan_prepass_rebind<'a>(
+    applied: &mut PrepassAppliedState<'a>,
+    entry: &'a PrepassDrawEntry,
+) -> PrepassRebindPlan {
+    let cur_vrs_raw = entry.vrs_bound.as_ref().map_or(0, |r| r.as_raw() as usize);
+    plan_prepass_rebind_with_vrs(applied, entry, cur_vrs_raw)
+}
+
+fn plan_prepass_rebind_with_vrs<'a>(
+    applied: &mut PrepassAppliedState<'a>,
+    entry: &'a PrepassDrawEntry,
+    cur_vrs_raw: usize,
+) -> PrepassRebindPlan {
+    let first = !applied.initialized;
+    let mut state_skips = 0u64;
+    let mut root_arg_skips = 0u64;
+
+    let root_changed = first || entry.root_raw != applied.root_raw;
+    let bind_root = if root_changed {
+        applied.root_raw = entry.root_raw;
+        // D3D12 invariant: `SetGraphicsRootSignature` invalidates every graphics root slot.
+        applied.root_args = [None; SENT_INLINE];
+        true
+    } else {
+        state_skips += 1;
+        false
+    };
+
+    let bind_pso = if first || entry.pso_raw != applied.pso_raw {
+        applied.pso_raw = entry.pso_raw;
+        true
+    } else {
+        state_skips += 1;
+        false
+    };
+
+    let bind_topology = if first || entry.host_topology != applied.host_topology {
+        applied.host_topology = entry.host_topology;
+        true
+    } else {
+        state_skips += 1;
+        false
+    };
+
+    let bind_viewports = if entry.viewport_len > 0 {
+        let vp = &entry.viewports[..usize::from(entry.viewport_len)];
+        if !first && applied.viewports.is_some_and(|prev| prepass_viewports_eq_bits(prev, vp)) {
+            state_skips += 1;
+            false
+        } else {
+            applied.viewports = Some(vp);
+            true
+        }
+    } else {
+        false
+    };
+
+    let bind_scissors = if entry.scissor_len > 0 {
+        let sc = &entry.scissors[..usize::from(entry.scissor_len)];
+        if !first && applied.scissors.is_some_and(|prev| prepass_scissors_eq(prev, sc)) {
+            state_skips += 1;
+            false
+        } else {
+            applied.scissors = Some(sc);
+            true
+        }
+    } else {
+        false
+    };
+
+    let bind_blend = if let Some(b) = entry.blend {
+        let bits = prepass_blend_bits(b);
+        if !first && applied.blend_bits == Some(bits) {
+            state_skips += 1;
+            false
+        } else {
+            applied.blend_bits = Some(bits);
+            true
+        }
+    } else {
+        false
+    };
+
+    let bind_stencil = if let Some(s) = entry.stencil {
+        if !first && applied.stencil == Some(s) {
+            state_skips += 1;
+            false
+        } else {
+            applied.stencil = Some(s);
+            true
+        }
+    } else {
+        false
+    };
+
+    let (reset_depth_bounds, bind_depth_bounds) = match entry.depth_bounds {
+        Some(db) => {
+            let bits = prepass_depth_bounds_bits(db);
+            if !first && applied.depth_bounds_bits == Some(bits) {
+                state_skips += 1;
+                (false, false)
+            } else {
+                applied.depth_bounds_bits = Some(bits);
+                (false, true)
+            }
+        }
+        None => {
+            let reset = !first && applied.depth_bounds_bits.is_some();
+            applied.depth_bounds_bits = None;
+            (reset, false)
+        }
+    };
+
+    let (reset_shading_rate, bind_shading_rate) = match entry.shading_rate {
+        Some(sr) => {
+            if !first && applied.shading_rate == Some(sr) {
+                state_skips += 1;
+                (false, false)
+            } else {
+                applied.shading_rate = Some(sr);
+                (false, true)
+            }
+        }
+        None => {
+            let reset = !first && applied.shading_rate.is_some();
+            applied.shading_rate = None;
+            (reset, false)
+        }
+    };
+
+    let (reset_vrs_image, bind_vrs_image) = if cur_vrs_raw != 0 {
+        if !first && applied.vrs_raw == cur_vrs_raw {
+            state_skips += 1;
+            (false, false)
+        } else {
+            applied.vrs_raw = cur_vrs_raw;
+            (false, true)
+        }
+    } else {
+        let reset = !first && applied.vrs_raw != 0;
+        applied.vrs_raw = 0;
+        (reset, false)
+    };
+
+    let mut root_arg_mask = 0u64;
+    for arg in &entry.root_args {
+        if !prepass_root_arg_has_payload(arg) {
+            continue;
+        }
+        let p = usize::from(arg.param);
+        if p >= SENT_INLINE {
+            continue;
+        }
+        if !root_changed && applied.root_args[p].is_some_and(|prev| prepass_root_arg_eq(prev, arg))
+        {
+            root_arg_skips += 1;
+        } else {
+            root_arg_mask |= 1u64 << p;
+            applied.root_args[p] = Some(arg);
+        }
+    }
+
+    let mut vbv_bind_mask = 0u32;
+    let mut mask = entry.vbv_mask;
+    while mask != 0 {
+        let slot = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if slot < MDEI_VBV_SLOTS_TRACKED && entry.vbvs[slot].BufferLocation != 0 {
+            let v = entry.vbvs[slot];
+            let key = (v.BufferLocation, v.SizeInBytes, v.StrideInBytes);
+            if !first && applied.vbvs[slot] == Some(key) {
+                state_skips += 1;
+            } else {
+                vbv_bind_mask |= 1u32 << slot;
+                applied.vbvs[slot] = Some(key);
+            }
+        }
+    }
+
+    let bind_ibv = if let Some(ibv) = entry.ibv
+        && ibv.BufferLocation != 0
+    {
+        let key = (ibv.BufferLocation, ibv.SizeInBytes, ibv.Format.0 as u32);
+        if !first && applied.ibv == Some(key) {
+            state_skips += 1;
+            false
+        } else {
+            applied.ibv = Some(key);
+            true
+        }
+    } else {
+        false
+    };
+
+    applied.initialized = true;
+    PrepassRebindPlan {
+        bind_root,
+        bind_pso,
+        bind_topology,
+        bind_viewports,
+        bind_scissors,
+        bind_blend,
+        bind_stencil,
+        reset_depth_bounds,
+        bind_depth_bounds,
+        reset_shading_rate,
+        bind_shading_rate,
+        reset_vrs_image,
+        bind_vrs_image,
+        root_arg_mask,
+        vbv_bind_mask,
+        bind_ibv,
+        state_skips,
+        root_arg_skips,
+    }
 }
 
 #[inline]
@@ -37279,6 +37708,287 @@ mod r2_integration_tests {
             &mut batch, 9, 9, 0x9000, 256, 4, 0, 4, &bufs, &[(0, 64)], &[], &mut offsets, false, 384,
         ));
         assert_eq!(batch.job_count(), 8);
+    }
+
+    #[test]
+    fn prepass_diff_rebind_tracks_d3d12_state_and_invariants() {
+        let make_vp = |x: f32, y: f32, w: f32, h: f32| D3D12_VIEWPORT {
+            TopLeftX: x,
+            TopLeftY: y,
+            Width: w,
+            Height: h,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let make_sc = |l: i32, t: i32, r: i32, b: i32| RECT { left: l, top: t, right: r, bottom: b };
+        let make_vbv = |loc: u64, size: u32, stride: u32| D3D12_VERTEX_BUFFER_VIEW {
+            BufferLocation: loc,
+            SizeInBytes: size,
+            StrideInBytes: stride,
+        };
+        let make_ibv = |loc: u64, size: u32, fmt: i32| D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: loc,
+            SizeInBytes: size,
+            Format: DXGI_FORMAT(fmt),
+        };
+        let make_srv = |param: u8, val: u64| PrepassGfxRootArg {
+            param,
+            kind: Arg::Srv as u8,
+            val,
+            const_words: [0; SENT_WORDS_INLINE],
+            const_len: 0,
+            spill_words: None,
+        };
+        let make_const = |param: u8, words: &[u32]| {
+            let mut const_words = [0u32; SENT_WORDS_INLINE];
+            const_words[..words.len()].copy_from_slice(words);
+            PrepassGfxRootArg {
+                param,
+                kind: Arg::Constants as u8,
+                val: 0,
+                const_words,
+                const_len: words.len() as u8,
+                spill_words: None,
+            }
+        };
+        let make_spill = |param: u8, words: &[u32]| PrepassGfxRootArg {
+            param,
+            kind: Arg::Constants as u8,
+            val: 0,
+            const_words: [0; SENT_WORDS_INLINE],
+            const_len: 0,
+            spill_words: Some(words.to_vec().into_boxed_slice()),
+        };
+        let make_entry = || {
+            let mut viewports = [D3D12_VIEWPORT::default(); PREPASS_MAX_VIEWPORTS];
+            viewports[0] = make_vp(0.0, 0.0, 1280.0, 720.0);
+            let mut scissors = [RECT::default(); PREPASS_MAX_SCISSORS];
+            scissors[0] = make_sc(0, 0, 1280, 720);
+            let mut vbvs = [D3D12_VERTEX_BUFFER_VIEW::default(); MDEI_VBV_SLOTS_TRACKED];
+            vbvs[0] = make_vbv(0x1000, 64, 16);
+            vbvs[2] = make_vbv(0x2000, 128, 32);
+            PrepassDrawEntry {
+                pso_raw: 0xA000,
+                root_raw: 0x1000,
+                mdei_sig_raw: 0xC000,
+                dst_buf_raw: 0x9000,
+                dst_off: 0,
+                n: 2,
+                kind: 1,
+                corner_vpg: 0,
+                host_topology: 4,
+                blend: Some([0.0, 1.0, 0.5, 1.0]),
+                stencil: Some(7),
+                depth_bounds: Some([0.0, 1.0]),
+                shading_rate: Some((1, Some([2, 2]))),
+                vrs_bound: None,
+                viewports,
+                viewport_len: 1,
+                scissors,
+                scissor_len: 1,
+                vbvs,
+                vbv_mask: MDEI_VBV_TRACKED_MASK,
+                ibv: Some(make_ibv(0x3000, 256, 57)),
+                root_args: vec![make_srv(0, 0xAAAA), make_const(2, &[1, 2, 3]), make_spill(5, &[9, 8, 7])],
+                modifies_vb: false,
+                modifies_ib: false,
+                modifies_root_mask: 0,
+            }
+        };
+
+        // 1. First entry binds 100% of fields and logs 0 skips.
+        let e0 = make_entry();
+        let mut applied = PrepassAppliedState::default();
+        let p0 = plan_prepass_rebind_with_vrs(&mut applied, &e0, 0x5555);
+        assert_eq!(
+            p0,
+            PrepassRebindPlan {
+                bind_root: true,
+                bind_pso: true,
+                bind_topology: true,
+                bind_viewports: true,
+                bind_scissors: true,
+                bind_blend: true,
+                bind_stencil: true,
+                reset_depth_bounds: false,
+                bind_depth_bounds: true,
+                reset_shading_rate: false,
+                bind_shading_rate: true,
+                reset_vrs_image: false,
+                bind_vrs_image: true,
+                root_arg_mask: (1 << 0) | (1 << 2) | (1 << 5),
+                vbv_bind_mask: (1 << 0) | (1 << 2),
+                bind_ibv: true,
+                state_skips: 0,
+                root_arg_skips: 0,
+            }
+        );
+
+        // 2. Identical consecutive entry skips every field and matching root arg.
+        let e1 = make_entry();
+        let p1 = plan_prepass_rebind_with_vrs(&mut applied, &e1, 0x5555);
+        assert_eq!(
+            p1,
+            PrepassRebindPlan {
+                bind_root: false,
+                bind_pso: false,
+                bind_topology: false,
+                bind_viewports: false,
+                bind_scissors: false,
+                bind_blend: false,
+                bind_stencil: false,
+                reset_depth_bounds: false,
+                bind_depth_bounds: false,
+                reset_shading_rate: false,
+                bind_shading_rate: false,
+                reset_vrs_image: false,
+                bind_vrs_image: false,
+                root_arg_mask: 0,
+                vbv_bind_mask: 0,
+                bind_ibv: false,
+                state_skips: 13,
+                root_arg_skips: 3,
+            }
+        );
+
+        // 3. `root_changed == true` forces ALL `root_args` to rebind even with identical values.
+        let mut e2 = make_entry();
+        e2.root_raw = 0x2000;
+        let p2 = plan_prepass_rebind_with_vrs(&mut applied, &e2, 0x5555);
+        assert!(p2.bind_root);
+        assert_eq!(p2.root_arg_mask, (1 << 0) | (1 << 2) | (1 << 5));
+        assert_eq!(p2.root_arg_skips, 0);
+        assert!(!p2.bind_pso);
+        assert!(!p2.bind_viewports);
+        assert_eq!(p2.vbv_bind_mask, 0);
+        assert!(!p2.bind_ibv);
+
+        // 4. `Some(A) -> None -> Some(A)` and `Some(A) -> None -> Some(B)`:
+        //    depth_bounds/shading_rate/vrs reset on `Some -> None` and rebind on next `Some(A)`;
+        //    blend/stencil are not reset on `Some -> None`, so `Some(A) -> None -> Some(A)` skips
+        //    and `Some(A) -> None -> Some(B)` rebinds.
+        let mut e_none = make_entry();
+        e_none.root_raw = 0x2000;
+        e_none.blend = None;
+        e_none.stencil = None;
+        e_none.depth_bounds = None;
+        e_none.shading_rate = None;
+        let p_none = plan_prepass_rebind_with_vrs(&mut applied, &e_none, 0);
+        assert!(p_none.reset_depth_bounds);
+        assert!(p_none.reset_shading_rate);
+        assert!(p_none.reset_vrs_image);
+        assert!(!p_none.bind_blend);
+        assert!(!p_none.bind_stencil);
+
+        let mut e_same = make_entry();
+        e_same.root_raw = 0x2000;
+        let p_same = plan_prepass_rebind_with_vrs(&mut applied, &e_same, 0x5555);
+        assert!(p_same.bind_depth_bounds);
+        assert!(p_same.bind_shading_rate);
+        assert!(p_same.bind_vrs_image);
+        assert!(!p_same.bind_blend);
+        assert!(!p_same.bind_stencil);
+
+        let mut e_none2 = make_entry();
+        e_none2.root_raw = 0x2000;
+        e_none2.blend = None;
+        e_none2.stencil = None;
+        e_none2.depth_bounds = None;
+        e_none2.shading_rate = None;
+        let _ = plan_prepass_rebind_with_vrs(&mut applied, &e_none2, 0);
+
+        let mut e_b = make_entry();
+        e_b.root_raw = 0x2000;
+        e_b.blend = Some([0.25, 1.0, 0.5, 1.0]);
+        e_b.stencil = Some(9);
+        e_b.depth_bounds = Some([0.1, 0.9]);
+        e_b.shading_rate = Some((2, None));
+        let p_b = plan_prepass_rebind_with_vrs(&mut applied, &e_b, 0x6666);
+        assert!(p_b.bind_blend);
+        assert!(p_b.bind_stencil);
+        assert!(p_b.bind_depth_bounds);
+        assert!(p_b.bind_shading_rate);
+        assert!(p_b.bind_vrs_image);
+
+        // 5. Float comparison uses `.to_bits()`: `-0.0` != `+0.0` and distinct NaN payloads differ.
+        let mut e_neg0 = make_entry();
+        e_neg0.root_raw = 0x2000;
+        e_neg0.blend = Some([-0.0, 1.0, 0.5, 1.0]);
+        e_neg0.depth_bounds = Some([-0.0, 1.0]);
+        e_neg0.viewports[0] = make_vp(-0.0, 0.0, 1280.0, 720.0);
+        let p_neg0 = plan_prepass_rebind_with_vrs(&mut applied, &e_neg0, 0x6666);
+        assert!(p_neg0.bind_blend);
+        assert!(p_neg0.bind_depth_bounds);
+        assert!(p_neg0.bind_viewports);
+
+        let mut e_nan1 = make_entry();
+        e_nan1.root_raw = 0x2000;
+        e_nan1.blend = Some([f32::from_bits(0x7fc0_0001), 1.0, 0.5, 1.0]);
+        let p_nan1 = plan_prepass_rebind_with_vrs(&mut applied, &e_nan1, 0x6666);
+        assert!(p_nan1.bind_blend);
+        let mut e_nan1_dup = make_entry();
+        e_nan1_dup.root_raw = 0x2000;
+        e_nan1_dup.blend = Some([f32::from_bits(0x7fc0_0001), 1.0, 0.5, 1.0]);
+        assert!(!plan_prepass_rebind_with_vrs(&mut applied, &e_nan1_dup, 0x6666).bind_blend);
+        let mut e_nan2 = make_entry();
+        e_nan2.root_raw = 0x2000;
+        e_nan2.blend = Some([f32::from_bits(0x7fc0_0002), 1.0, 0.5, 1.0]);
+        assert!(plan_prepass_rebind_with_vrs(&mut applied, &e_nan2, 0x6666).bind_blend);
+
+        // 6. `ExecuteIndirect` invalidation forces rebind of modified VBVs, IBV, and root params only.
+        let mut e_mod = make_entry();
+        e_mod.root_raw = 0x2000;
+        e_mod.modifies_vb = true;
+        e_mod.modifies_ib = true;
+        e_mod.modifies_root_mask = 1u64 << 2;
+        applied.invalidate_after_execute_indirect(&e_mod);
+        let mut e_after = make_entry();
+        e_after.root_raw = 0x2000;
+        let p_after = plan_prepass_rebind_with_vrs(&mut applied, &e_after, 0x6666);
+        assert!(!p_after.bind_root);
+        assert!(!p_after.bind_pso);
+        assert_eq!(p_after.root_arg_mask, 1u64 << 2);
+        assert_eq!(p_after.root_arg_skips, 2);
+        assert_eq!(p_after.vbv_bind_mask, (1 << 0) | (1 << 2));
+        assert!(p_after.bind_ibv);
+
+        // 7. Viewport length `2 -> 1 -> 2` rebinds, `viewport_len == 0` / `scissor_len == 0`
+        //    leaves applied state intact, and zero-BufferLocation VBVs leave slot intact.
+        let mut e_vp2 = make_entry();
+        e_vp2.root_raw = 0x2000;
+        e_vp2.viewport_len = 2;
+        e_vp2.viewports[1] = make_vp(10.0, 20.0, 640.0, 360.0);
+        assert!(plan_prepass_rebind_with_vrs(&mut applied, &e_vp2, 0x6666).bind_viewports);
+        let mut e_vp0 = make_entry();
+        e_vp0.root_raw = 0x2000;
+        e_vp0.viewport_len = 0;
+        e_vp0.scissor_len = 0;
+        e_vp0.vbvs[0].BufferLocation = 0;
+        let p_vp0 = plan_prepass_rebind_with_vrs(&mut applied, &e_vp0, 0x6666);
+        assert!(!p_vp0.bind_viewports);
+        assert!(!p_vp0.bind_scissors);
+        assert_eq!(p_vp0.vbv_bind_mask, 0);
+        let mut e_vp2_again = make_entry();
+        e_vp2_again.root_raw = 0x2000;
+        e_vp2_again.viewport_len = 2;
+        e_vp2_again.viewports[1] = make_vp(10.0, 20.0, 640.0, 360.0);
+        let p_vp2_again = plan_prepass_rebind_with_vrs(&mut applied, &e_vp2_again, 0x6666);
+        assert!(!p_vp2_again.bind_viewports);
+        assert!(!p_vp2_again.bind_scissors);
+        assert_eq!(p_vp2_again.vbv_bind_mask, 0);
+
+        // 8. Spill root constant mutation and empty constant arg handling.
+        let mut e_spill_diff = make_entry();
+        e_spill_diff.root_raw = 0x2000;
+        e_spill_diff.root_args[2] = make_spill(5, &[9, 8, 99]);
+        e_spill_diff.root_args.push(make_const(7, &[]));
+        let p_spill = plan_prepass_rebind_with_vrs(&mut applied, &e_spill_diff, 0x6666);
+        assert_eq!(p_spill.root_arg_mask, 1u64 << 5);
+        assert_eq!(p_spill.root_arg_skips, 2);
+
+        // 9. Fresh `PrepassAppliedState::default()` (kill-switch OFF) binds 100% every time.
+        let p_kill = plan_prepass_rebind_with_vrs(&mut PrepassAppliedState::default(), &e1, 0x5555);
+        assert_eq!(p_kill, p0);
     }
 
     #[test]
