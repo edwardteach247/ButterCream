@@ -22380,136 +22380,141 @@ impl State {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let &ListEntryCtx { list, stores, .. } = ctx;
-        let (got, deferred_tls) = stage::finish_take_ctx_ref_defer(r, &self.live, stage_ctx, kept_hint);
-        let cold_view = match got {
-            Got::Staged(taken) => {
-                #[cfg(not(feature = "diagnostics"))]
-                if read && matches!(kept_hint, stage::QuickHint::None) {
-                    taken.prefetch_target();
-                }
-                if let Some(t) = touched_counts.as_deref_mut() {
-                    *t = true;
-                }
-                #[cfg(feature = "diagnostics")]
-                let why = taken.why();
-                #[cfg(not(feature = "diagnostics"))]
-                let why = 0;
-                #[cfg(feature = "diagnostics")]
-                if read {
-                    crate::nullviews::note(crate::nullviews::buffer_why(why), 0, 0, taken.view());
-                }
-                let index = taken.index();
-                if why == 0
-                    && kind == ResourceType::Srv
-                    && !taken.is_texture()
-                    && crate::descriptor::indirection::gpu_desc_patcher_v2_bypass_enabled()
-                {
-                    try_bypass_populate_srv(ctx.heap_key, r, &taken, index);
-                }
-                count_view(match (taken.made, taken.found) {
-                    (true, _) => Sight::Made,
-                    (false, Found::Table) => Sight::Table,
-                    (false, Found::Carried) => Sight::Carried,
-                    (false, Found::Fallback) => Sight::Fallback,
-                });
-                let (n, was_named) = if known_seen.2 != 0 && index == known_seen.0 {
-                    let named = known_seen.2 == 2;
-                    count_view(if named { Sight::Repeat } else { Sight::First });
-                    (Some(known_seen.1), named)
-                } else if let Some(n) = stage_ctx.numbered(index) {
-                    let (named, ready) = self.seen.named_and_ready(n, kind);
-                    count_view(if named { Sight::Repeat } else { Sight::First });
-                    if named && let Some(lasts) = ready {
-                        if let Some(d) = deferred_tls {
-                            stage_ctx.commit_deferred_tls(d);
-                        }
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            drawstat::add(drawstat::LIST_STAGED, 1);
-                            drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
-                        }
-                        return Some(Entry {
-                            word: index,
-                            owed: false,
-                            lasts,
-                            own: Own::None,
-                            domain: taken.domain,
-                            list_dynamic: false,
-                        });
-                    }
-                    (Some(n), named)
-                } else {
-                    count_view(Sight::First);
-                    (None, false)
-                };
-                let res = if read {
-                    readable_staged(
-                        list,
-                        kind,
-                        &taken,
-                        stores,
-                        &mut self.cast_use_dirty,
-                        &mut self.cast_use,
-                        &mut self.fed_held_list,
-                        #[cfg(not(feature = "diagnostics"))]
-                        &mut self.readable_cache,
-                    )
-                } else {
-                    None
-                };
-                if read && kind == ResourceType::Uav && taken.has_texture() {
-                    self.seen.textures_now(list);
-                }
-                let steady_to_store = if why == 0 { res } else { None };
-                let ready = if let Some(n) = n {
-                    let texture = taken.is_texture();
-                    if !was_named {
-                        self.seen.mark_named_and_ready(n, texture, steady_to_store);
-                    } else if let Some(steady) = steady_to_store {
-                        self.seen.made_ready_fast(n, steady);
-                    }
-                    steady_to_store.and_then(|steady| {
-                        // Branchless 4-bit mask:
-                        //   bit 0: !texture && kind != Uav
-                        //   bit 1: !texture && kind == Uav
-                        //   bit 2:  texture && kind == Srv
-                        //   bit 3:  texture && kind != Srv
-                        let tex = u8::from(texture);
-                        let sub = (tex & u8::from(kind != ResourceType::Srv))
-                            | ((tex ^ 1) & u8::from(kind == ResourceType::Uav));
-                        let case_bit = 1u8 << ((tex << 1) | sub);
-                        let allow_mask = match steady {
-                            Steady::Any => 0b0111u8,
-                            Steady::Texture | Steady::ListTexture => 0b0100u8,
-                            Steady::Held { writes } => 0b0001u8 | (u8::from(writes) << 1),
-                            Steady::Object | Steady::Read => 0b0001u8,
-                        };
-                        ((allow_mask & case_bit) != 0).then(|| steady.lasts())
-                    })
-                } else {
-                    None
-                };
-                if let Some(d) = deferred_tls {
-                    stage_ctx.commit_deferred_tls(d);
-                }
-                #[cfg(feature = "diagnostics")]
-                {
-                    drawstat::add(drawstat::LIST_STAGED, 1);
-                    drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
-                }
-                let lasts = ready.unwrap_or(Lasts::Counts);
-                return Some(Entry {
-                    word: index,
-                    owed: ready.is_none(),
-                    lasts,
-                    own: Own::None,
-                    domain: taken.domain,
-                    list_dynamic: false,
-                });
+        let mut cold_got = std::mem::MaybeUninit::<Got>::uninit();
+        let (staged, deferred_tls) =
+            stage::finish_take_staged_or_cold(r, &self.live, stage_ctx, kept_hint, &mut cold_got);
+        if let Some(taken) = staged {
+            #[cfg(not(feature = "diagnostics"))]
+            if read && matches!(kept_hint, stage::QuickHint::None) {
+                taken.prefetch_target();
             }
+            if let Some(t) = touched_counts.as_deref_mut() {
+                *t = true;
+            }
+            #[cfg(feature = "diagnostics")]
+            let why = taken.why();
+            #[cfg(not(feature = "diagnostics"))]
+            let why = 0;
+            #[cfg(feature = "diagnostics")]
+            if read {
+                crate::nullviews::note(crate::nullviews::buffer_why(why), 0, 0, taken.view());
+            }
+            let index = taken.index();
+            if why == 0
+                && kind == ResourceType::Srv
+                && !taken.is_texture()
+                && crate::descriptor::indirection::gpu_desc_patcher_v2_bypass_enabled()
+            {
+                try_bypass_populate_srv(ctx.heap_key, r, &taken, index);
+            }
+            count_view(match (taken.made, taken.found) {
+                (true, _) => Sight::Made,
+                (false, Found::Table) => Sight::Table,
+                (false, Found::Carried) => Sight::Carried,
+                (false, Found::Fallback) => Sight::Fallback,
+            });
+            let (n, was_named) = if known_seen.2 != 0 && index == known_seen.0 {
+                let named = known_seen.2 == 2;
+                count_view(if named { Sight::Repeat } else { Sight::First });
+                (Some(known_seen.1), named)
+            } else if let Some(n) = stage_ctx.numbered(index) {
+                let (named, ready) = self.seen.named_and_ready(n, kind);
+                count_view(if named { Sight::Repeat } else { Sight::First });
+                if named && let Some(lasts) = ready {
+                    if let Some(d) = deferred_tls {
+                        stage_ctx.commit_deferred_tls(d);
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        drawstat::add(drawstat::LIST_STAGED, 1);
+                        drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
+                    }
+                    return Some(Entry {
+                        word: index,
+                        owed: false,
+                        lasts,
+                        own: Own::None,
+                        domain: taken.domain,
+                        list_dynamic: false,
+                    });
+                }
+                (Some(n), named)
+            } else {
+                count_view(Sight::First);
+                (None, false)
+            };
+            let res = if read {
+                readable_staged(
+                    list,
+                    kind,
+                    &taken,
+                    stores,
+                    &mut self.cast_use_dirty,
+                    &mut self.cast_use,
+                    &mut self.fed_held_list,
+                    #[cfg(not(feature = "diagnostics"))]
+                    &mut self.readable_cache,
+                )
+            } else {
+                None
+            };
+            if read && kind == ResourceType::Uav && taken.has_texture() {
+                self.seen.textures_now(list);
+            }
+            let steady_to_store = if why == 0 { res } else { None };
+            let ready = if let Some(n) = n {
+                let texture = taken.is_texture();
+                if !was_named {
+                    self.seen.mark_named_and_ready(n, texture, steady_to_store);
+                } else if let Some(steady) = steady_to_store {
+                    self.seen.made_ready_fast(n, steady);
+                }
+                steady_to_store.and_then(|steady| {
+                    // Branchless 4-bit mask:
+                    //   bit 0: !texture && kind != Uav
+                    //   bit 1: !texture && kind == Uav
+                    //   bit 2:  texture && kind == Srv
+                    //   bit 3:  texture && kind != Srv
+                    let tex = u8::from(texture);
+                    let sub = (tex & u8::from(kind != ResourceType::Srv))
+                        | ((tex ^ 1) & u8::from(kind == ResourceType::Uav));
+                    let case_bit = 1u8 << ((tex << 1) | sub);
+                    let allow_mask = match steady {
+                        Steady::Any => 0b0111u8,
+                        Steady::Texture | Steady::ListTexture => 0b0100u8,
+                        Steady::Held { writes } => 0b0001u8 | (u8::from(writes) << 1),
+                        Steady::Object | Steady::Read => 0b0001u8,
+                    };
+                    ((allow_mask & case_bit) != 0).then(|| steady.lasts())
+                })
+            } else {
+                None
+            };
+            if let Some(d) = deferred_tls {
+                stage_ctx.commit_deferred_tls(d);
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                drawstat::add(drawstat::LIST_STAGED, 1);
+                drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
+            }
+            let lasts = ready.unwrap_or(Lasts::Counts);
+            return Some(Entry {
+                word: index,
+                owed: ready.is_none(),
+                lasts,
+                own: Own::None,
+                domain: taken.domain,
+                list_dynamic: false,
+            });
+        }
+        // SAFETY: `finish_take_staged_or_cold` initializes `cold_got` with a
+        // non-`Staged` `Got` variant whenever it returns `None`.
+        let cold_view = match unsafe { cold_got.assume_init() } {
             Got::Direct(view) | Got::Other(view) => ColdEntryView::View(Some(view)),
             Got::Refused(view) => ColdEntryView::Refused(view),
             Got::Gone => ColdEntryView::View(None),
+            Got::Staged(_) => unreachable!("cold_got only holds non-Staged variants"),
         };
         let mut cold = ListEntryCold { kind, read, kept, touched_counts };
         self.list_entry_cold(ctx, &mut cold, cold_view)

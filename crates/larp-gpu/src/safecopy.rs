@@ -815,10 +815,15 @@ std::arch::global_asm!(
     "jae 11b",
     "add r8, 256",
     "jmp 12b",
-    // Out-of-line 1536B-ahead non-temporal streaming loop (`r8 >= 16384`, `src` 32B-aligned).
-    // Warms 16 lines `[512..1536)` (16 + 4 demand `[0..256)` = 20/22 MABs), contiguous
-    // with `401:`'s `[1536..1792)` window.
+    // Out-of-line 1280B-ahead non-temporal streaming loop (`r8 >= 16384`, `src` 32B-aligned).
+    // Warms 16 lines `[256..1280)` (16 + 4 demand `[0..256)` = 20/22 MABs), closing the
+    // former `[256..512)` unprefetched demand hole and staying contiguous with `401:`'s
+    // `[1280..1536)` window.
     "400:",
+    "prefetchnta [rdx + 256]",
+    "prefetchnta [rdx + 320]",
+    "prefetchnta [rdx + 384]",
+    "prefetchnta [rdx + 448]",
     "prefetchnta [rdx + 512]",
     "prefetchnta [rdx + 576]",
     "prefetchnta [rdx + 640]",
@@ -831,15 +836,11 @@ std::arch::global_asm!(
     "prefetchnta [rdx + 1088]",
     "prefetchnta [rdx + 1152]",
     "prefetchnta [rdx + 1216]",
-    "prefetchnta [rdx + 1280]",
-    "prefetchnta [rdx + 1344]",
-    "prefetchnta [rdx + 1408]",
-    "prefetchnta [rdx + 1472]",
-    "sub r8, 1792",
+    "sub r8, 1536",
     ".p2align 5",
     "401:",
-    "prefetchnta [rdx + 1536]",
-    "prefetchnta [rdx + 1600]",
+    "prefetchnta [rdx + 1280]",
+    "prefetchnta [rdx + 1344]",
     "vmovdqa ymm0, ymmword ptr [rdx]",
     "vmovdqa ymm1, ymmword ptr [rdx + 32]",
     "vmovdqa ymm2, ymmword ptr [rdx + 64]",
@@ -848,8 +849,8 @@ std::arch::global_asm!(
     "vmovdqa ymmword ptr [rcx + 32], ymm1",
     "vmovdqa ymmword ptr [rcx + 64], ymm2",
     "vmovdqa ymmword ptr [rcx + 96], ymm3",
-    "prefetchnta [rdx + 1664]",
-    "prefetchnta [rdx + 1728]",
+    "prefetchnta [rdx + 1408]",
+    "prefetchnta [rdx + 1472]",
     "vmovdqa ymm0, ymmword ptr [rdx + 128]",
     "vmovdqa ymm1, ymmword ptr [rdx + 160]",
     "vmovdqa ymm2, ymmword ptr [rdx + 192]",
@@ -862,7 +863,7 @@ std::arch::global_asm!(
     "add rcx, 256",
     "sub r8, 256",
     "jae 401b",
-    "add r8, 1536",
+    "add r8, 1280",
     "jmp 11b",
     // Out-of-line non-overlapping naturally aligned head for `(dst & 63) != 0`.
     "300:",
@@ -1034,6 +1035,10 @@ std::arch::global_asm!(
     "add r8, 272",
     "jmp 12b",
     "5164:",
+    "prefetchnta [rdx + 256]",
+    "prefetchnta [rdx + 320]",
+    "prefetchnta [rdx + 384]",
+    "prefetchnta [rdx + 448]",
     "prefetchnta [rdx + 512]",
     "prefetchnta [rdx + 576]",
     "prefetchnta [rdx + 640]",
@@ -1046,15 +1051,11 @@ std::arch::global_asm!(
     "prefetchnta [rdx + 1088]",
     "prefetchnta [rdx + 1152]",
     "prefetchnta [rdx + 1216]",
-    "prefetchnta [rdx + 1280]",
-    "prefetchnta [rdx + 1344]",
-    "prefetchnta [rdx + 1408]",
-    "prefetchnta [rdx + 1472]",
-    "sub r8, 1536",
+    "sub r8, 1280",
     ".p2align 5",
     "5165:",
-    "prefetchnta [rdx + 1536]",
-    "prefetchnta [rdx + 1600]",
+    "prefetchnta [rdx + 1280]",
+    "prefetchnta [rdx + 1344]",
     "vmovdqa ymm0, ymmword ptr [rdx]",
     "vmovdqa ymm1, ymmword ptr [rdx + 32]",
     "vmovdqa ymm2, ymmword ptr [rdx + 64]",
@@ -1067,8 +1068,8 @@ std::arch::global_asm!(
     "vperm2i128 ymm4, ymm2, ymm3, 0x21",
     "vmovdqa ymmword ptr [rcx + 64], ymm5",
     "vmovdqa ymmword ptr [rcx + 96], ymm4",
-    "prefetchnta [rdx + 1664]",
-    "prefetchnta [rdx + 1728]",
+    "prefetchnta [rdx + 1408]",
+    "prefetchnta [rdx + 1472]",
     "vmovdqa ymm0, ymmword ptr [rdx + 128]",
     "vmovdqa ymm1, ymmword ptr [rdx + 160]",
     "vmovdqa ymm2, ymmword ptr [rdx + 192]",
@@ -1085,7 +1086,7 @@ std::arch::global_asm!(
     "add rcx, 256",
     "sub r8, 256",
     "jae 5165b",
-    "add r8, 1536",
+    "add r8, 1280",
     "jmp 5162b",
 
     // Case A (`src & 31 = k in {4,8,12}`, `head = 32 - k`): preload `[rdx & !31]`,
@@ -1620,6 +1621,10 @@ std::arch::global_asm!(
     "add r8, 256",
     "jmp 12b",
     "740:",
+    "prefetchnta [rdx + 256]",
+    "prefetchnta [rdx + 320]",
+    "prefetchnta [rdx + 384]",
+    "prefetchnta [rdx + 448]",
     "prefetchnta [rdx + 512]",
     "prefetchnta [rdx + 576]",
     "prefetchnta [rdx + 640]",
@@ -1632,15 +1637,11 @@ std::arch::global_asm!(
     "prefetchnta [rdx + 1088]",
     "prefetchnta [rdx + 1152]",
     "prefetchnta [rdx + 1216]",
-    "prefetchnta [rdx + 1280]",
-    "prefetchnta [rdx + 1344]",
-    "prefetchnta [rdx + 1408]",
-    "prefetchnta [rdx + 1472]",
-    "sub r8, 1792",
+    "sub r8, 1536",
     ".p2align 5",
     "741:",
-    "prefetchnta [rdx + 1536]",
-    "prefetchnta [rdx + 1600]",
+    "prefetchnta [rdx + 1280]",
+    "prefetchnta [rdx + 1344]",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "vmovdqu ymm2, ymmword ptr [rdx + 64]",
@@ -1649,8 +1650,8 @@ std::arch::global_asm!(
     "vmovdqa ymmword ptr [rcx + 32], ymm1",
     "vmovdqa ymmword ptr [rcx + 64], ymm2",
     "vmovdqa ymmword ptr [rcx + 96], ymm3",
-    "prefetchnta [rdx + 1664]",
-    "prefetchnta [rdx + 1728]",
+    "prefetchnta [rdx + 1408]",
+    "prefetchnta [rdx + 1472]",
     "vmovdqu ymm0, ymmword ptr [rdx + 128]",
     "vmovdqu ymm1, ymmword ptr [rdx + 160]",
     "vmovdqu ymm2, ymmword ptr [rdx + 192]",
@@ -1663,7 +1664,7 @@ std::arch::global_asm!(
     "add rcx, 256",
     "sub r8, 256",
     "jae 741b",
-    "add r8, 1536",
+    "add r8, 1280",
     "jmp 711b",
     ".globl larp_read_in_place_avx2_wide_aligned_end",
     "larp_read_in_place_avx2_wide_aligned_end:",
@@ -2822,6 +2823,73 @@ mod tests {
                             len + 1
                         );
                     }
+                }
+            }
+            VirtualFree(region as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn wide_aligned_edge_and_streaming_lengths_match_bit_exact() {
+        install();
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let edge_sizes = [0usize, 1, 63, 64, 255, 256, 4096, 16383, 16384, 16385, 17920, 65536];
+        let src_offsets = [0usize, 1, 3, 4, 5, 8, 12, 16, 20, 24, 28, 32, 48, 63];
+        let dst_offsets = [0usize, 1, 16, 32, 63];
+        let src: Vec<u8> = (0..65_700).map(|i| ((i * 197 + 31) & 0xFF) as u8).collect();
+        let mut dst = vec![0xD2u8; 65_700];
+        let base = 64usize;
+        for &len in &edge_sizes {
+            for &dst_off in &dst_offsets {
+                let d0 = base + dst_off;
+                for &src_off in &src_offsets {
+                    dst[d0 - 1] = 0xE7;
+                    dst[d0 + len] = 0x7E;
+                    let rc = unsafe {
+                        larp_read_in_place_avx2_wide_aligned(
+                            dst.as_mut_ptr().add(d0),
+                            src.as_ptr().add(src_off),
+                            len,
+                        )
+                    };
+                    assert_eq!(rc, 0, "wide_aligned len={len} dst={dst_off} src={src_off}");
+                    assert_eq!(dst[d0 - 1], 0xE7);
+                    assert_eq!(dst[d0 + len], 0x7E);
+                    assert_eq!(&dst[d0..d0 + len], &src[src_off..src_off + len]);
+                }
+            }
+        }
+        // Exact committed-page tail boundary for `>= 16384` `prefetchnta` paths (`400:`, `5164:`, `740:`).
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        unsafe {
+            let committed_bytes = 65_536usize;
+            let region = VirtualAlloc(std::ptr::null(), committed_bytes + 4096, MEM_RESERVE, PAGE_NOACCESS) as *mut u8;
+            assert!(!region.is_null());
+            let pages = VirtualAlloc(region as *const _, committed_bytes, MEM_COMMIT, PAGE_READWRITE) as *mut u8;
+            assert_eq!(pages, region);
+            let slice = std::slice::from_raw_parts_mut(pages, committed_bytes);
+            for (i, b) in slice.iter_mut().enumerate() {
+                *b = ((i * 89 + 7) & 0xFF) as u8;
+            }
+            for &len in &[16384usize, 65536] {
+                let start = committed_bytes - len;
+                for &shift in &[0usize, 16, 1] {
+                    let s = start + shift;
+                    let l = len - shift;
+                    dst[base - 1] = 0xB4;
+                    dst[base + l] = 0x4B;
+                    assert_eq!(
+                        larp_read_in_place_avx2_wide_aligned(dst.as_mut_ptr().add(base), pages.add(s), l),
+                        0,
+                        "page-tail len={len} shift={shift}"
+                    );
+                    assert_eq!(dst[base - 1], 0xB4);
+                    assert_eq!(dst[base + l], 0x4B);
+                    assert_eq!(&dst[base..base + l], &slice[s..committed_bytes]);
                 }
             }
             VirtualFree(region as *mut _, 0, MEM_RELEASE);

@@ -36999,11 +36999,16 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
-                    crate::safecopy::prefetch_read_nta(src as *const u8, len);
+                    // Loop-ahead only for the NEXT step; `copy_mapped`/`safecopy`
+                    // already prefetches the current copy (avoiding zero-gap NTA/T0 collisions).
                     if let Some(&Step::Copy(_, nsrc, nlen, _) | &Step::Fill(_, nsrc, nlen, _)) =
                         deferred.copies.get(step_idx + 1)
                     {
-                        crate::safecopy::prefetch_read_nta(nsrc as *const u8, nlen);
+                        if nlen >= 16384 {
+                            crate::safecopy::prefetch_read_nta(nsrc as *const u8, nlen);
+                        } else {
+                            crate::safecopy::prefetch_read_t0(nsrc as *const u8, nlen);
+                        }
                     }
                     if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
                         Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
@@ -37042,11 +37047,16 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, in the list's prelude ([`fill_late`]).
-                    crate::safecopy::prefetch_read_nta(src as *const u8, len);
+                    // Loop-ahead only for the NEXT step; `copy_mapped`/`safecopy`
+                    // already prefetches the current copy (avoiding zero-gap NTA/T0 collisions).
                     if let Some(&Step::Copy(_, nsrc, nlen, _) | &Step::Fill(_, nsrc, nlen, _)) =
                         deferred.copies.get(step_idx + 1)
                     {
-                        crate::safecopy::prefetch_read_nta(nsrc as *const u8, nlen);
+                        if nlen >= 16384 {
+                            crate::safecopy::prefetch_read_nta(nsrc as *const u8, nlen);
+                        } else {
+                            crate::safecopy::prefetch_read_t0(nsrc as *const u8, nlen);
+                        }
                     }
                     if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
                         Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
