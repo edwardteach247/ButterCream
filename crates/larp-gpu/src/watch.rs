@@ -99,6 +99,505 @@ pub(crate) fn region_epoch(start: usize, end: usize) -> u64 {
 /// Monotonic asking counter; 0 means "never".
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
+/// Always-on Stage 0 counters for `FN2-MEM.4` (relaxed increments).
+static WATCH_SYSCALLS: AtomicU64 = AtomicU64::new(0);
+static VEH_WRITE_TRAPS: AtomicU64 = AtomicU64::new(0);
+static WATCH_CONTRACT_SKIPS: AtomicU64 = AtomicU64::new(0);
+static WATCH_VERIFY_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+static WATCH_LAST_LOG_FRAME: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WATCH_RETIRE_HERE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    pub(crate) static WATCH_VERIFY_HERE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Burn-in kill-switch for deterministic engine-contract ownership (`LARP_WATCH_RETIRE=0` disables; default ON).
+#[inline]
+pub(crate) fn watch_retire() -> bool {
+    #[cfg(test)]
+    if let Some(v) = WATCH_RETIRE_HERE.get() {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_WATCH_RETIRE")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// Debug verifier (`LARP_WATCH_VERIFY=1`) that runs `GetWriteWatch` alongside
+/// the engine-contract path and logs any unannounced dirty span into `askwhy`.
+#[inline]
+pub(crate) fn watch_verify() -> bool {
+    #[cfg(test)]
+    if let Some(v) = WATCH_VERIFY_HERE.get() {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_WATCH_VERIFY")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "on" | "true" | "yes")
+        )
+    })
+}
+
+fn register_stage0_exit_log() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        unsafe extern "C" {
+            fn atexit(func: extern "C" fn()) -> std::ffi::c_int;
+        }
+        extern "C" fn log_at_exit() {
+            log_stage0();
+        }
+        // SAFETY: registers an idempotent atomic-only exit log callback.
+        unsafe {
+            let _ = atexit(log_at_exit);
+        }
+    });
+}
+
+fn log_stage0() {
+    let ws = WATCH_SYSCALLS.load(Ordering::Relaxed);
+    let vt = VEH_WRITE_TRAPS.load(Ordering::Relaxed);
+    let cs = WATCH_CONTRACT_SKIPS.load(Ordering::Relaxed);
+    let vm = WATCH_VERIFY_MISMATCHES.load(Ordering::Relaxed);
+    let wr = watch_retire();
+    let wv = watch_verify();
+    tracing::info!(
+        "fn2_mem4_watch: watch_syscalls={ws} veh_write_traps={vt} watch_contract_skips={cs} watch_verify_mismatches={vm} watch_retire={wr} watch_verify={wv}"
+    );
+}
+
+#[inline]
+fn maybe_log_stage0() {
+    let frame = crate::frame::current();
+    let last = WATCH_LAST_LOG_FRAME.load(Ordering::Relaxed);
+    if frame >= last.saturating_add(300)
+        && WATCH_LAST_LOG_FRAME
+            .compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        log_stage0();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn stage0_counters() -> (u64, u64, u64, u64) {
+    (
+        WATCH_SYSCALLS.load(Ordering::Relaxed),
+        VEH_WRITE_TRAPS.load(Ordering::Relaxed),
+        WATCH_CONTRACT_SKIPS.load(Ordering::Relaxed),
+        WATCH_VERIFY_MISMATCHES.load(Ordering::Relaxed),
+    )
+}
+
+// ----- Engine-contract registry (FN2-MEM.4) -----
+//
+// Ranges governed deterministically by `wcheap` (`gbuf_create_resource`,
+// `gbuf_ring_lock_write`, `tex_lock`, `tex_unlock`, `gbuf_release_parts`) and
+// `bufobj` (`Object`/`Leave`). Lock discipline: `CONTRACTS` is strictly a leaf
+// lock; callers drop it before touching `JOURNALS`, `SUB_JOURNALS`, `WRITE_WATCH_LOCKS`,
+// or `askwhy`.
+
+const CONTRACT_SMALL_MAX: usize = 1 << 20;
+const CONTRACT_OPEN_RANGES_CAP: usize = 64;
+
+struct ContractEntry {
+    end: usize,
+    open_locks: u32,
+    open_ranges: Vec<(usize, usize)>,
+    open_overflow: bool,
+}
+
+struct ContractTable {
+    by_start: BTreeMap<usize, ContractEntry>,
+    large: BTreeSet<usize>,
+    /// Pages announced dirty by engine-contract events since the last
+    /// `LARP_WATCH_VERIFY=1` kernel check.
+    verify_announced: BTreeSet<usize>,
+}
+
+static CONTRACTS: RwLock<ContractTable> = RwLock::new(ContractTable {
+    by_start: BTreeMap::new(),
+    large: BTreeSet::new(),
+    verify_announced: BTreeSet::new(),
+});
+static CONTRACTS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn contract_overlapping_keys(table: &ContractTable, start: usize, end: usize) -> Vec<usize> {
+    let mut keys = Vec::new();
+    for &s in &table.large {
+        if s >= end {
+            break;
+        }
+        if let Some(e) = table.by_start.get(&s)
+            && e.end > start
+        {
+            keys.push(s);
+        }
+    }
+    let lo = start.saturating_sub(CONTRACT_SMALL_MAX);
+    for (&s, e) in table.by_start.range(lo..end) {
+        if e.end > start && e.end.saturating_sub(s) <= CONTRACT_SMALL_MAX {
+            keys.push(s);
+        }
+    }
+    keys
+}
+
+/// Returns `Some((has_open_lock, clamped_open_ranges))` iff `[start, end)` is
+/// wholly covered by registered engine-contract entries.
+fn contract_covers_and_open(
+    table: &ContractTable,
+    start: usize,
+    end: usize,
+) -> Option<(bool, Vec<(usize, usize)>)> {
+    if start >= end {
+        return Some((false, Vec::new()));
+    }
+    let mut spans: Vec<(usize, usize, bool)> = Vec::new();
+    let mut open_ranges = Vec::new();
+    let mut any_open = false;
+
+    let mut visit = |s: usize, e: &ContractEntry| {
+        if e.end <= start || s >= end {
+            return;
+        }
+        spans.push((s, e.end, e.open_locks > 0));
+        if e.open_locks > 0 {
+            any_open = true;
+            if e.open_overflow || e.open_ranges.is_empty() {
+                open_ranges.push((s.max(start), e.end.min(end)));
+            } else {
+                for &(oa, ob) in &e.open_ranges {
+                    if ob > start && oa < end {
+                        open_ranges.push((oa.max(start), ob.min(end)));
+                    }
+                }
+            }
+        }
+    };
+
+    for &s in &table.large {
+        if s >= end {
+            break;
+        }
+        if let Some(e) = table.by_start.get(&s) {
+            visit(s, e);
+        }
+    }
+    let lo = start.saturating_sub(CONTRACT_SMALL_MAX);
+    for (&s, e) in table.by_start.range(lo..end) {
+        if e.end.saturating_sub(s) <= CONTRACT_SMALL_MAX {
+            visit(s, e);
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    if spans.len() == 1 {
+        let (s, e, _) = spans[0];
+        return (s <= start && e >= end).then_some((any_open, open_ranges));
+    }
+    spans.sort_unstable_by_key(|&(s, e, _)| (s, e));
+    let mut covered_until = start;
+    for (s, e, _) in spans {
+        if s > covered_until {
+            return None;
+        }
+        covered_until = covered_until.max(e);
+    }
+    (covered_until >= end).then_some((any_open, open_ranges))
+}
+
+fn contract_covered(start: usize, end: usize) -> bool {
+    if start >= end || !CONTRACTS_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let table = CONTRACTS.read().unwrap_or_else(|e| e.into_inner());
+    contract_covers_and_open(&table, start, end).is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn contract_is_covered_for_test(start: usize, end: usize) -> bool {
+    contract_covered(start, end)
+}
+
+/// Registers `[start, end)` as deterministically governed by engine hooks.
+/// When `initial_data` is true, records the initial dirty pages into the
+/// journal BEFORE publishing the contract entry so readers never miss them.
+pub(crate) fn contract_register(start: usize, end: usize, initial_data: bool) {
+    if start == 0 || start >= end {
+        return;
+    }
+    register_stage0_exit_log();
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if initial_data {
+        let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+        journal_record_range(first, last, now);
+    }
+    let verify = initial_data && watch_verify();
+    let mut table = CONTRACTS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = table.by_start.remove(&start)
+        && old.end.saturating_sub(start) > CONTRACT_SMALL_MAX
+    {
+        table.large.remove(&start);
+    }
+    if end.saturating_sub(start) > CONTRACT_SMALL_MAX {
+        table.large.insert(start);
+    }
+    table.by_start.insert(
+        start,
+        ContractEntry {
+            end,
+            open_locks: 0,
+            open_ranges: Vec::new(),
+            open_overflow: false,
+        },
+    );
+    if verify {
+        table.verify_announced.extend(first..last);
+    }
+    CONTRACTS_ACTIVE.store(true, Ordering::Release);
+}
+
+/// Unregisters the contract entry at `start` (matching `end` so a stale release
+/// never drops a newer allocation at the same address).
+pub(crate) fn contract_unregister(start: usize, end: usize, mark_dirty: bool) {
+    if start == 0 || start >= end || !CONTRACTS_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if mark_dirty {
+        let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+        journal_record_range(start / PAGE, end.div_ceil(PAGE), now);
+    }
+    let mut table = CONTRACTS.write().unwrap_or_else(|e| e.into_inner());
+    if table.by_start.get(&start).is_some_and(|e| e.end == end) {
+        table.by_start.remove(&start);
+        table.large.remove(&start);
+        if table.by_start.is_empty() {
+            table.verify_announced.clear();
+            CONTRACTS_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Unregisters the contract entry starting at `start` (for `gbuf_release_parts`,
+/// which passes only the base pointer).
+pub(crate) fn contract_unregister_at(start: usize, mark_dirty: bool) {
+    if start == 0 || !CONTRACTS_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let end = {
+        let table = CONTRACTS.read().unwrap_or_else(|e| e.into_inner());
+        table.by_start.get(&start).map(|e| e.end)
+    };
+    let Some(end) = end else { return };
+    if mark_dirty {
+        let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+        journal_record_range(start / PAGE, end.div_ceil(PAGE), now);
+    }
+    let mut table = CONTRACTS.write().unwrap_or_else(|e| e.into_inner());
+    table.by_start.remove(&start);
+    table.large.remove(&start);
+    if table.by_start.is_empty() {
+        table.verify_announced.clear();
+        CONTRACTS_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// Announces that a CPU write lock opened over `[lock_start, lock_end)`.
+pub(crate) fn contract_lock_open(lock_start: usize, lock_end: usize) {
+    if lock_start == 0 || lock_start >= lock_end || !CONTRACTS_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let has_overlap = {
+        let table = CONTRACTS.read().unwrap_or_else(|e| e.into_inner());
+        !contract_overlapping_keys(&table, lock_start, lock_end).is_empty()
+    };
+    if !has_overlap {
+        return;
+    }
+    let (first, last) = (lock_start / PAGE, lock_end.div_ceil(PAGE));
+    let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+    journal_record_range(first, last, now);
+    let verify = watch_verify();
+    let mut table = CONTRACTS.write().unwrap_or_else(|e| e.into_inner());
+    let keys = contract_overlapping_keys(&table, lock_start, lock_end);
+    for s in keys {
+        if let Some(e) = table.by_start.get_mut(&s) {
+            e.open_locks = e.open_locks.saturating_add(1);
+            let clamped = (lock_start.max(s), lock_end.min(e.end));
+            if !e.open_overflow && e.open_ranges.len() < CONTRACT_OPEN_RANGES_CAP {
+                e.open_ranges.push(clamped);
+            } else {
+                e.open_overflow = true;
+            }
+        }
+    }
+    if verify {
+        table.verify_announced.extend(first..last);
+    }
+}
+
+/// Announces that a CPU write lock over `[lock_start, lock_end)` closed with
+/// written bytes `[dirty_start, dirty_end)`. Dirty pages are published to the
+/// journal BEFORE `open_locks` drops.
+pub(crate) fn contract_lock_close(
+    lock_start: usize,
+    lock_end: usize,
+    dirty_start: usize,
+    dirty_end: usize,
+) {
+    if lock_start == 0 || lock_start >= lock_end || !CONTRACTS_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let has_overlap = {
+        let table = CONTRACTS.read().unwrap_or_else(|e| e.into_inner());
+        !contract_overlapping_keys(&table, lock_start, lock_end).is_empty()
+    };
+    if !has_overlap {
+        return;
+    }
+    let dirty_pages = (dirty_start < dirty_end).then(|| (dirty_start / PAGE, dirty_end.div_ceil(PAGE)));
+    if let Some((first, last)) = dirty_pages {
+        let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+        journal_record_range(first, last, now);
+    }
+    let verify = watch_verify();
+    let mut table = CONTRACTS.write().unwrap_or_else(|e| e.into_inner());
+    let keys = contract_overlapping_keys(&table, lock_start, lock_end);
+    for s in keys {
+        if let Some(e) = table.by_start.get_mut(&s) {
+            e.open_locks = e.open_locks.saturating_sub(1);
+            let clamped = (lock_start.max(s), lock_end.min(e.end));
+            if let Some(idx) = e.open_ranges.iter().position(|&r| r == clamped) {
+                e.open_ranges.swap_remove(idx);
+            }
+            if e.open_locks == 0 {
+                e.open_ranges.clear();
+                e.open_overflow = false;
+            }
+        }
+    }
+    if verify
+        && let Some((first, last)) = dirty_pages
+    {
+        table.verify_announced.extend(first..last);
+    }
+}
+
+fn page_in_ranges(page: usize, ranges: &[(usize, usize)]) -> bool {
+    let p_start = page * PAGE;
+    let p_end = (page + 1) * PAGE;
+    ranges.iter().any(|&(a, b)| p_start < b && p_end > a)
+}
+
+fn contract_verify_kernel_pages(
+    first: usize,
+    last: usize,
+    open_ranges: &[(usize, usize)],
+    kpages: &[(usize, u16)],
+) {
+    let mut mismatches = Vec::new();
+    {
+        let mut table = CONTRACTS.write().unwrap_or_else(|e| e.into_inner());
+        for &(page, _) in kpages {
+            if !page_in_ranges(page, open_ranges) && !table.verify_announced.remove(&page) {
+                mismatches.push(page);
+            }
+        }
+        if !table.verify_announced.is_empty() {
+            let clear: Vec<usize> = table
+                .verify_announced
+                .range(first..last)
+                .copied()
+                .filter(|&p| !page_in_ranges(p, open_ranges))
+                .collect();
+            for p in clear {
+                table.verify_announced.remove(&p);
+            }
+        }
+    }
+    if !mismatches.is_empty() {
+        WATCH_VERIFY_MISMATCHES.fetch_add(mismatches.len() as u64, Ordering::Relaxed);
+        for p in mismatches {
+            crate::askwhy::note_watch_mismatch(p * PAGE, PAGE);
+        }
+    }
+}
+
+/// Serves `[start, end)` deterministically from the engine-contract registry
+/// when wholly covered and `watch_retire()` is ON. Under `LARP_WATCH_VERIFY=1`,
+/// also runs `GetWriteWatch` to expose any unannounced dirty page in `askwhy`.
+fn contract_try_query(
+    start: usize,
+    end: usize,
+    first: usize,
+    last: usize,
+    site: u8,
+    marks: Option<&mut Vec<(usize, u64)>>,
+) -> Option<(u64, Vec<(usize, u64)>, bool)> {
+    if !watch_retire() || !CONTRACTS_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let (has_open, open_ranges) = {
+        let table = CONTRACTS.read().unwrap_or_else(|e| e.into_inner());
+        contract_covers_and_open(&table, start, end)?
+    };
+    let mut marks = marks;
+    if watch_verify() {
+        let ww = lock_write_watch(first * PAGE, last * PAGE);
+        if let Some(kpages) = query_write_watch_locked(first, last, site) {
+            contract_verify_kernel_pages(first, last, &open_ranges, &kpages);
+            let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+            let out = if kpages.is_empty() && open_ranges.is_empty() {
+                journal_read_range_marked(first, last, marks.as_mut().map(|m| &mut **m))
+            } else {
+                for &(a, b) in &open_ranges {
+                    journal_record_range(a / PAGE, b.div_ceil(PAGE), now);
+                }
+                journal_record_and_read_marked(
+                    &kpages,
+                    now,
+                    first,
+                    last,
+                    true,
+                    marks.as_mut().map(|m| &mut **m),
+                )
+            };
+            drop(ww);
+            maybe_log_stage0();
+            return Some((now, out, false));
+        }
+        drop(ww);
+    }
+    if !open_ranges.is_empty() {
+        let open_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+        for &(a, b) in &open_ranges {
+            journal_record_range(a / PAGE, b.div_ceil(PAGE), open_now);
+        }
+    }
+    let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+    let out = journal_read_range_marked(first, last, marks);
+    WATCH_CONTRACT_SKIPS.fetch_add(1, Ordering::Relaxed);
+    maybe_log_stage0();
+    Some((now, out, !has_open))
+}
+
 /// Cache-line-aligned wrapper eliminating false sharing across striped lock/journal arrays (Wave C.3).
 #[repr(align(64))]
 struct CacheAligned<T>(T);
@@ -408,7 +907,7 @@ fn journal_record_range(first: usize, last: usize, now: u64) {
                 }
             }
         }
-        bump_region_epochs(lo * PAGE, hi * PAGE);
+        bump_region_epochs(lo.saturating_mul(PAGE), hi.saturating_mul(PAGE));
         if clear_sub && !prevs.is_empty() {
             let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
             for (page, before) in prevs {
@@ -587,9 +1086,10 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 }
 
 fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(usize, usize)> {
+    let retire_contracts = watch_retire() && !watch_verify() && CONTRACTS_ACTIVE.load(Ordering::Acquire);
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
-        .filter(|r| r.0 < r.1)
+        .filter(|r| r.0 < r.1 && !(retire_contracts && contract_covered(r.0, r.1)))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     // Known views would fail the asking of every run they are in: left to
@@ -790,6 +1290,7 @@ fn query_write_watch_locked(
         }
         let mut count = needed;
         let mut granularity = 0u32;
+        WATCH_SYSCALLS.fetch_add(1, Ordering::Relaxed);
         // SAFETY: `found` holds at least `count` entries.
         let failed = crate::vmcalls::timed(
             || unsafe {
@@ -840,6 +1341,7 @@ fn query_write_watch_locked(
         add(C::WatchUs, us);
         slow(us);
     }
+    maybe_log_stage0();
     Some(pages)
 }
 
@@ -940,6 +1442,9 @@ pub(crate) fn writes_fresh(start: usize, end: usize) -> Option<(u64, Vec<(usize,
         return Some((ASKED.load(Ordering::Acquire), Vec::new(), true));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if let Some(ans) = contract_try_query(start, end, first, last, 1, None) {
+        return Some(ans);
+    }
     let once_before = ONCE_STARTED.load(Ordering::Acquire);
     let in_flight_before = ONCE_IN_FLIGHT.load(Ordering::Acquire) != 0;
     if AHEAD_ACTIVE.load(Ordering::Acquire) && first < last {
@@ -990,6 +1495,17 @@ pub(crate) fn writes_marked(
         return Some((ASKED.load(Ordering::Acquire), Vec::new()));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let mut marks = marks;
+    if let Some((now, out, _)) = contract_try_query(
+        start,
+        end,
+        first,
+        last,
+        1,
+        marks.as_mut().map(|m| &mut **m),
+    ) {
+        return Some((now, out));
+    }
     let (bfirst, blast) = (first * PAGE / BLOCK, (last * PAGE).div_ceil(BLOCK));
     // Lock-free fast path for known clean published guarded view spans.
     if guarded && light_refresh() && PUBLISHED.all(bfirst, blast) {
@@ -1086,6 +1602,17 @@ pub(crate) fn writes_guarded_marked(
         return Some((ASKED.load(Ordering::Acquire), Vec::new()));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let mut marks = marks;
+    if let Some((now, out, _)) = contract_try_query(
+        start,
+        end,
+        first,
+        last,
+        1,
+        marks.as_mut().map(|m| &mut **m),
+    ) {
+        return Some((now, out));
+    }
     let (bfirst, blast) = (first * PAGE / BLOCK, (last * PAGE).div_ceil(BLOCK));
     if light_refresh() && PUBLISHED.all(bfirst, blast) {
         let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
@@ -3978,6 +4505,7 @@ fn install() {
         }
         let at = r.ExceptionInformation[1];
         let _noted = crate::stall::doing(crate::stall::Doing::Handler, at as u64);
+        VEH_WRITE_TRAPS.fetch_add(1, Ordering::Relaxed);
         let (handled, guard_fault, observed_fault) = try_open_guarded_inner(at);
         #[cfg(feature = "diagnostics")]
         {
@@ -4904,5 +5432,188 @@ mod watch_tests {
         drop(r);
         h.join().unwrap();
         assert!(done.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    struct ContractGuard {
+        start: usize,
+        end: usize,
+    }
+
+    impl Drop for ContractGuard {
+        fn drop(&mut self) {
+            contract_unregister(self.start, self.end, false);
+            journal_clear_range(self.start / PAGE, self.end.div_ceil(PAGE));
+        }
+    }
+
+    struct WriteWatchAlloc {
+        base: usize,
+        len: usize,
+    }
+
+    impl WriteWatchAlloc {
+        fn new(pages: usize) -> Self {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+            };
+            const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+            let len = pages * PAGE;
+            // SAFETY: allocates a private write-watched buffer owned by this test.
+            let ptr = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    len,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            };
+            assert!(!ptr.is_null(), "VirtualAlloc(MEM_WRITE_WATCH) failed");
+            Self { base: ptr as usize, len }
+        }
+    }
+
+    impl Drop for WriteWatchAlloc {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: releases the allocation from `WriteWatchAlloc::new`.
+            unsafe {
+                VirtualFree(self.base as *mut _, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    #[test]
+    fn engine_contract_skips_write_watch_syscalls_and_veh_traps() {
+        let _serial = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let alloc = WriteWatchAlloc::new(4);
+        let (start, end) = (alloc.base, alloc.base + alloc.len);
+        let _cg = ContractGuard { start, end };
+        WATCH_RETIRE_HERE.set(Some(true));
+        WATCH_VERIFY_HERE.set(Some(false));
+
+        contract_register(start, end, false);
+        let (ws0, vt0, cs0, vm0) = stage0_counters();
+        let (ask1, dirty1) = writes_marked(start, end, true, None).expect("contract query");
+        assert!(dirty1.is_empty());
+        let (ws1, vt1, cs1, vm1) = stage0_counters();
+        assert_eq!(ws1, ws0, "contract path must issue 0 GetWriteWatch syscalls");
+        assert_eq!(vt1, vt0, "contract path must trigger 0 VEH write traps");
+        assert_eq!(cs1, cs0 + 1, "watch_contract_skips must increment");
+        assert_eq!(vm1, vm0);
+
+        // Lock open/close on page 1 announces exact dirty span without syscalls.
+        let p1_start = start + PAGE;
+        let p1_end = p1_start + PAGE;
+        contract_lock_open(p1_start, p1_end);
+        // SAFETY: writable allocation owned by this test.
+        unsafe { (p1_start as *mut u8).write_volatile(0x5A) };
+        contract_lock_close(p1_start, p1_end, p1_start, p1_end);
+
+        let (ask2, dirty2) = writes_marked(start, end, true, None).expect("contract query after lock");
+        assert!(ask2 > ask1);
+        assert_eq!(dirty2.len(), 1);
+        assert_eq!(dirty2[0].0, p1_start / PAGE);
+        assert!(dirty2[0].1 > ask1);
+
+        // Open lock serves locked pages dirty immediately.
+        contract_lock_open(start, start + PAGE);
+        let (_ask3, dirty3, fresh3) = writes_fresh(start, end).expect("fresh under open lock");
+        assert!(!fresh3);
+        assert!(dirty3.iter().any(|&(p, _)| p == start / PAGE));
+        contract_lock_close(start, start + PAGE, start, start + PAGE);
+
+        // Guarded view query over contract range skips guard()/VEH too.
+        let (_ask4, _dirty4) = writes_guarded_marked(start, end, None).expect("guarded contract query");
+        let (ws2, vt2, cs2, _) = stage0_counters();
+        assert_eq!(ws2, ws0);
+        assert_eq!(vt2, vt0);
+        assert!(cs2 >= cs0 + 4);
+
+        // `LARP_WATCH_RETIRE=0` kill-switch falls back to GetWriteWatch.
+        WATCH_RETIRE_HERE.set(Some(false));
+        let _ = writes_marked(start, end, false, None).expect("kill-switch fallback");
+        let (ws3, _, cs3, _) = stage0_counters();
+        assert!(ws3 > ws2, "kill-switch must invoke GetWriteWatch");
+        assert_eq!(cs3, cs2);
+
+        WATCH_RETIRE_HERE.set(None);
+        WATCH_VERIFY_HERE.set(None);
+    }
+
+    #[test]
+    fn unknown_range_falls_back_to_getwritewatch() {
+        let _serial = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let alloc = WriteWatchAlloc::new(2);
+        let (start, end) = (alloc.base, alloc.base + alloc.len);
+        WATCH_RETIRE_HERE.set(Some(true));
+        WATCH_VERIFY_HERE.set(Some(false));
+
+        // Partial overlap must NOT claim contract coverage (fail-safe fallback).
+        contract_register(start, start + PAGE, false);
+        let _cg = ContractGuard { start, end: start + PAGE };
+        let (ws0, _, cs0, _) = stage0_counters();
+        // SAFETY: writable allocation owned by this test.
+        unsafe { ((start + PAGE) as *mut u8).write_volatile(0x33) };
+        let (_, dirty) = writes_marked(start, end, false, None).expect("partial fallback");
+        let (ws1, _, cs1, _) = stage0_counters();
+        assert!(ws1 > ws0, "unregistered/partial range must fall back to GetWriteWatch");
+        assert_eq!(cs1, cs0);
+        assert!(dirty.iter().any(|&(p, _)| p == (start + PAGE) / PAGE));
+
+        journal_clear_range(start / PAGE, end.div_ceil(PAGE));
+        WATCH_RETIRE_HERE.set(None);
+        WATCH_VERIFY_HERE.set(None);
+    }
+
+    #[test]
+    fn watch_verify_exposes_unannounced_dirty_page_in_askwhy() {
+        let _serial = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let alloc = WriteWatchAlloc::new(2);
+        let (start, end) = (alloc.base, alloc.base + alloc.len);
+        let _cg = ContractGuard { start, end };
+        WATCH_RETIRE_HERE.set(Some(true));
+        WATCH_VERIFY_HERE.set(Some(true));
+        contract_register(start, end, false);
+
+        // Announced write on page 0 -> 0 mismatches.
+        let (_, _, _, vm0) = stage0_counters();
+        let (aw0, _) = crate::askwhy::fn2_mem4_totals();
+        contract_lock_open(start, start + PAGE);
+        // SAFETY: writable allocation owned by this test.
+        unsafe { (start as *mut u8).write_volatile(0x11) };
+        contract_lock_close(start, start + PAGE, start, start + PAGE);
+        let _ = writes_marked(start, end, false, None).expect("verify announced");
+        let (_, _, _, vm1) = stage0_counters();
+        assert_eq!(vm1, vm0, "announced lock/close must not trigger mismatch");
+
+        // Unannounced write on page 1 -> caught and forwarded to `askwhy`.
+        let unannounced = start + PAGE;
+        // SAFETY: writable allocation owned by this test.
+        unsafe { (unannounced as *mut u8).write_volatile(0x77) };
+        let _ = writes_marked(start, end, false, None).expect("verify unannounced");
+        let (ws2, _, _, vm2) = stage0_counters();
+        let (aw1, _) = crate::askwhy::fn2_mem4_totals();
+        assert!(ws2 > 0, "LARP_WATCH_VERIFY=1 must run GetWriteWatch");
+        assert!(vm2 > vm1, "unannounced write must increment watch_verify_mismatches");
+        assert!(aw1 > aw0, "askwhy must record mismatch");
+        assert!(
+            crate::askwhy::watch_mismatch_hits_for_page(unannounced) > 0,
+            "askwhy must capture exact offending page"
+        );
+
+        WATCH_RETIRE_HERE.set(None);
+        WATCH_VERIFY_HERE.set(None);
+    }
+
+    #[test]
+    fn veh_write_traps_counter_increments_on_guarded_view_write() {
+        let _serial = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let view = MappedView::new(1);
+        let _ = guard_view(view.base, view.base + view.len);
+        let (_, vt0, _, _) = stage0_counters();
+        // SAFETY: writing to a guarded anonymous view fires `on_write` VEH and restores RW.
+        unsafe { (view.base as *mut u8).write_volatile(0x42) };
+        let (_, vt1, _, _) = stage0_counters();
+        assert!(vt1 > vt0, "on_write VEH must increment veh_write_traps");
     }
 }
