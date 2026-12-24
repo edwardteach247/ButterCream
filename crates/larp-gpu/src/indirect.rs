@@ -3469,6 +3469,62 @@ pub(crate) const PASS_GATHER_MAX_BUFS: usize = 64;
 const PASS_GATHER_MAX_UPLOAD_WORDS: usize =
     ((MDEI_RING_BYTES / (MDEI_QUADRANTS as u64 * 2)) / 4) as usize;
 
+/// Stage 0 counter: indirect runs hoisted before Draw #0 via resource-scoped hazard
+/// checking past disjoint mid-pass UAV writes (`LARP_MDEI_SCOPED_HAZARD=1`).
+static MDEI_RESOURCE_SCOPED_SAVED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Returns cumulative indirect runs rescued past disjoint mid-pass draws.
+#[inline]
+pub(crate) fn mdei_resource_scoped_saved() -> u64 {
+    MDEI_RESOURCE_SCOPED_SAVED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn parse_mdei_scoped_hazard(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// Kill-switch (`LARP_MDEI_SCOPED_HAZARD`, default ON; `=0` reverts to blanket
+/// `pass_has_drawn` rejection).
+#[inline(always)]
+pub(crate) fn mdei_scoped_hazard_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = parse_mdei_scoped_hazard(
+                std::env::var("LARP_MDEI_SCOPED_HAZARD").ok().as_deref(),
+            );
+            tracing::info!(
+                on,
+                "indirect: resource-scoped MDEI hazard hoisting (LARP_MDEI_SCOPED_HAZARD, FN2-GFX.2)"
+            );
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    init()
+}
+
+/// Byte-range UAV/buffer write emitted by an earlier draw inside the same render pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScopedBufferWrite {
+    pub buf_raw: usize,
+    pub start: u64,
+    pub end: u64,
+    pub write_epoch: u64,
+}
+
 /// Kill switch for render-pass-boundary hoisted MDEI gathers (`LARP_MDEI_PASS_HOIST`:
 /// `legacy` (default) / `prepass` (multi-PSO coalesced strictly before Draw #0) /
 /// `multirun` (deprecated A/B bisection; emits mid-pass gathers) / `0` (off)).
@@ -3867,6 +3923,55 @@ impl PassGatherBatch {
         }
         self.run_count += 1;
         Ok(count_u32)
+    }
+
+    /// Resource-scoped cross-draw pass-boundary hoisting (`FN2-GFX.2`).
+    ///
+    /// Unlike a blanket `pass_has_drawn` latch, allows an indirect batch to hoist
+    /// before Draw #0 even when earlier draws touched **disjoint** UAVs/buffers —
+    /// strictly rejecting (`MidPassWrite`) when:
+    /// - `scoped_hazard_on` is `false` (`LARP_MDEI_SCOPED_HAZARD=0`) and any prior
+    ///   draw wrote after `pass_boundary_epoch`, OR
+    /// - any earlier draw wrote an overlapping byte range of `desc.src_buf_raw` or
+    ///   `count_buf_raw` after `pass_boundary_epoch`.
+    pub(crate) fn hoist_prepass_over_dag(
+        &mut self,
+        desc: PassGatherRunDesc<'_>,
+        count_buf_raw: Option<usize>,
+        prior_draw_writes: &[ScopedBufferWrite],
+        scoped_hazard_on: bool,
+    ) -> Result<u32, PassGatherReject> {
+        let has_mid_pass_draw = prior_draw_writes
+            .iter()
+            .any(|w| w.write_epoch > self.pass_boundary_epoch);
+        if has_mid_pass_draw {
+            if !scoped_hazard_on {
+                return Err(PassGatherReject::MidPassWrite);
+            }
+            let arg_bytes = u64::from(desc.args_len).saturating_mul(4);
+            let src_conflicts = prior_draw_writes.iter().any(|w| {
+                if w.write_epoch <= self.pass_boundary_epoch || w.buf_raw != desc.src_buf_raw {
+                    return false;
+                }
+                desc.src_offsets.iter().any(|&off| {
+                    let end = off.saturating_add(arg_bytes);
+                    off < w.end && w.start < end
+                })
+            });
+            let count_conflicts = count_buf_raw.is_some_and(|cb| {
+                prior_draw_writes
+                    .iter()
+                    .any(|w| w.write_epoch > self.pass_boundary_epoch && w.buf_raw == cb)
+            });
+            if src_conflicts || count_conflicts {
+                return Err(PassGatherReject::MidPassWrite);
+            }
+        }
+        let pushed = self.push_run(desc)?;
+        if has_mid_pass_draw {
+            MDEI_RESOURCE_SCOPED_SAVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(pushed)
     }
 
     /// Compiles all queued pass draws into a single coalesced [`PassGatherPlan`]:
@@ -5205,6 +5310,58 @@ mod tests {
         assert_eq!(&plan.upload_words[j4..j4 + 5], &[64, 256, 8, 3, 5]);
         assert_eq!(&plan.upload_words[0..p1.len()], &p1);
         assert_eq!(&plan.upload_words[p1.len()..p1.len() + p2.len()], &p2[..]);
+    }
+
+    #[test]
+    fn hoist_prepass_over_dag_rescues_disjoint_uavs_and_blocks_overlapping_writes() {
+        let mut batch = PassGatherBatch::new();
+        batch.begin_pass(10);
+        let p = [1u32, 2];
+        let o = [64u64];
+        let desc = PassGatherRunDesc {
+            src_buf_raw: 0x2000,
+            dst_buf_raw: 0x9000,
+            dst_off: 0,
+            stride_dw: 8,
+            prefix_dw: 2,
+            args_len: 4,
+            src_write_epoch: 5,
+            src_offsets: &o,
+            prefix_words: &p,
+        };
+        let disjoint_writes = [
+            ScopedBufferWrite { buf_raw: 0x3000, start: 0, end: 4096, write_epoch: 12 },
+            ScopedBufferWrite { buf_raw: 0x2000, start: 1024, end: 2048, write_epoch: 13 },
+        ];
+        // Kill-switch OFF rejects on any mid-pass write.
+        assert_eq!(
+            batch.hoist_prepass_over_dag(desc, Some(0x4000), &disjoint_writes, false),
+            Err(PassGatherReject::MidPassWrite)
+        );
+        assert!(!parse_mdei_scoped_hazard(Some("0")));
+        assert!(parse_mdei_scoped_hazard(None));
+
+        // Scoped hazard ON rescues the run past disjoint UAV & disjoint byte range!
+        let before = mdei_resource_scoped_saved();
+        assert_eq!(
+            batch.hoist_prepass_over_dag(desc, Some(0x4000), &disjoint_writes, true),
+            Ok(1)
+        );
+        assert!(mdei_resource_scoped_saved() >= before + 1);
+
+        // Overlapping arg byte range on `src_buf_raw` MUST fail closed.
+        let overlap_src = [ScopedBufferWrite { buf_raw: 0x2000, start: 64, end: 80, write_epoch: 14 }];
+        assert_eq!(
+            batch.hoist_prepass_over_dag(desc, None, &overlap_src, true),
+            Err(PassGatherReject::MidPassWrite)
+        );
+
+        // Write to `count_buf_raw` MUST fail closed.
+        let overlap_count = [ScopedBufferWrite { buf_raw: 0x4000, start: 0, end: 4, write_epoch: 15 }];
+        assert_eq!(
+            batch.hoist_prepass_over_dag(desc, Some(0x4000), &overlap_count, true),
+            Err(PassGatherReject::MidPassWrite)
+        );
     }
 
     #[test]

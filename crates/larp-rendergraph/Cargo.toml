@@ -1,0 +1,13 @@
+[package]
+name = "larp-rendergraph"
+description = "Pure-Rust pass-level RenderGraph DAG compiler, Enhanced Barrier / SYNC_SPLIT solver, async compute planner, transient alias colorer, and NullGpu offline CI verifier."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
