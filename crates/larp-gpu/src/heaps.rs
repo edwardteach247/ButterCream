@@ -244,7 +244,7 @@ fn note_upload_offer_deferred(empty_count: usize, cap: usize) -> u64 {
     n
 }
 
-const KINDS: usize = 9;
+const KINDS: usize = 10;
 
 #[inline]
 fn heap_size(kind: Kind) -> u64 {
@@ -256,9 +256,15 @@ fn heap_size_idx(kind: usize) -> u64 {
     heap_size_for(kind, is_card_idx(kind) && small_card_heap_16mb_on() && crate::cardmem::low_vram())
 }
 
+/// Largest single tile allocation (`bytes`) accepted by [`tiles`] for `kind`.
+#[inline]
+pub(crate) fn max_tile_chunk_bytes(kind: Kind) -> u64 {
+    MOST.min(heap_size(kind))
+}
+
 #[inline]
 const fn is_card_idx(kind: usize) -> bool {
-    matches!(kind, 0 | 4 | 5 | 6 | 7 | 8)
+    matches!(kind, 0 | 4 | 5 | 6 | 7 | 8 | 9)
 }
 
 #[inline]
@@ -302,6 +308,9 @@ pub(crate) enum Kind {
     /// Fixed 4 MiB device-local RT tile heaps (`W14C-8`, `84-victory-ma b3816bd`,
     /// opt-in `LARP_RT_TILES_4MB=1`).
     CardTilesFixed = 8,
+    /// Device-local 64 KiB `ALLOW_ONLY_NON_RT_DS_TEXTURES` tile heaps for
+    /// persistent `CreateReservedResource` virtual streamed mip textures (`FN2-MEM.1`).
+    CardTexTiles = 9,
 }
 
 impl Kind {
@@ -436,12 +445,14 @@ static POOLS: [Mutex<Pool>; KINDS] = [
     Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
     Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
     Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
 ];
 
 /// Per-kind single-flight guard around `CreateHeap` so a thundering herd of
 /// recording threads hitting an empty pool never creates 16 concurrent heaps
 /// at once.
 static CREATING: [Mutex<()>; KINDS] = [
+    Mutex::new(()),
     Mutex::new(()),
     Mutex::new(()),
     Mutex::new(()),
@@ -483,10 +494,20 @@ fn pool(kind: usize) -> std::sync::MutexGuard<'static, Pool> {
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
 fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
+    let allow_flag = if kind == Kind::CardTexTiles {
+        D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES
+    } else {
+        D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS
+    };
     D3D12_HEAP_DESC {
         SizeInBytes: heap_size(kind),
         Properties: match kind {
-            Kind::Card | Kind::CardGeometry | Kind::CardTransient | Kind::CardPinned | Kind::CardTilesFixed => {
+            Kind::Card
+            | Kind::CardGeometry
+            | Kind::CardTransient
+            | Kind::CardPinned
+            | Kind::CardTilesFixed
+            | Kind::CardTexTiles => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
             Kind::CardUpload => crate::host::gpu_upload_heap_props(),
@@ -500,7 +521,7 @@ fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
             },
         },
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+        Flags: allow_flag | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
     }
 }
 
@@ -613,6 +634,7 @@ fn kind_from_index(i: usize) -> Option<Kind> {
         6 => Some(Kind::CardPinned),
         7 => Some(Kind::CardUpload),
         8 => Some(Kind::CardTilesFixed),
+        9 => Some(Kind::CardTexTiles),
         _ => None,
     }
 }
@@ -780,10 +802,10 @@ const fn spare_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -> us
         // CreateHeap stalls, tapering to 1 spare at >=88% / low-VRAM GPUs.
         4 => if card_pressure { 0 } else if tight_vram { 1 } else { 2 },
         0 | 5 => if card_pressure { 0 } else { 1 },
-        // `CardPinned` (lazy <8 MiB spare, retired after IDLE_MS) and ReBAR
-        // `CardUpload` keep 1 spare when VRAM headroom is ample (<88%), 0 when
-        // tight or under pressure.
-        6 | 7 => if card_pressure || tight_vram { 0 } else { 1 },
+        // `CardPinned` (lazy <8 MiB spare, retired after IDLE_MS), ReBAR
+        // `CardUpload`, and virtual mip texture tile pool `CardTexTiles` keep
+        // 1 spare when VRAM headroom is ample (<88%), 0 when tight or under pressure.
+        6 | 7 | 9 => if card_pressure || tight_vram { 0 } else { 1 },
         // Upload (64 MiB PC RAM) keeps 2 empty spares during active bursts
         // (128 MiB = 4 x 32 MiB upload rings, 0 MiB VRAM) so world-entry and
         // teleport bursts never hit a 51 ms synchronous `CreateHeap(64 MiB)`.
@@ -1728,7 +1750,12 @@ pub(crate) fn trim_empty_critical_pc() -> (usize, u64) {
 
 fn residency_priority(kind: Kind) -> crate::residency::Priority {
     match kind {
-        Kind::Card | Kind::CardGeometry | Kind::CardTransient | Kind::CardPinned | Kind::CardTilesFixed => {
+        Kind::Card
+        | Kind::CardGeometry
+        | Kind::CardTransient
+        | Kind::CardPinned
+        | Kind::CardTilesFixed
+        | Kind::CardTexTiles => {
             crate::residency::Priority::Critical
         }
         Kind::CardUpload => crate::residency::Priority::Elevated,
@@ -1748,6 +1775,7 @@ pub(crate) fn repromote_card_heaps(device: &ID3D12Device) {
         Kind::CardPinned,
         Kind::CardUpload,
         Kind::CardTilesFixed,
+        Kind::CardTexTiles,
     ];
     for kind in kinds {
         let prio = residency_priority(kind);
@@ -1960,6 +1988,7 @@ pub(crate) fn placed_buffer_initial_state(
         | Kind::CardTransient
         | Kind::CardPinned
         | Kind::CardTilesFixed
+        | Kind::CardTexTiles
         | Kind::CardUpload
         | Kind::Shared => D3D12_RESOURCE_STATE_COMMON,
     }
@@ -2296,11 +2325,17 @@ mod tests {
         assert_eq!(MOST.min(heap_size_for(Kind::Card as usize, true)), 16 << 20);
         assert!(kind_from_index(KINDS).is_none());
         // All card pools are 32 MiB (exact multiples of 4 MiB geometry chunks).
-        for k in [Kind::Card, Kind::CardGeometry, Kind::CardTransient, Kind::CardPinned, Kind::CardUpload] {
+        for k in [Kind::Card, Kind::CardGeometry, Kind::CardTransient, Kind::CardPinned, Kind::CardUpload, Kind::CardTexTiles] {
             assert!(k.is_card());
             assert_eq!(heap_size(k), 32 << 20);
             assert_eq!(heap_size(k) % (4 << 20), 0);
         }
+        assert_eq!(
+            heap_desc(Kind::CardTexTiles).Flags,
+            D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+        );
+        assert_eq!(heap_desc(Kind::Card).Flags, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED);
+        assert_eq!(max_tile_chunk_bytes(Kind::CardTexTiles), MOST);
         assert_eq!(heap_size(Kind::Upload), 64 << 20);
         assert!(warm_threshold(Kind::Upload) > MOST);
         assert_eq!(warm_threshold(Kind::CardGeometry), 24 << 20);
