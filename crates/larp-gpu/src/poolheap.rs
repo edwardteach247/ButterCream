@@ -657,6 +657,14 @@ unsafe impl Send for SendHeap {}
 
 static BOOT_SLABS: Mutex<Vec<SendHeap>> = Mutex::new(Vec::new());
 static BOOT_SLABS_RELEASED: AtomicBool = AtomicBool::new(false);
+/// Bounded cross-reset slab reuse pool (`(heap, stored_at_ms)`): holds retired
+/// `128 MiB` alias-pool slabs across a frame reset so `lay_out()` pops them in
+/// `<0.1 ms` with zero overlap spike instead of calling `CreateHeap` 14x while
+/// superseded heaps drain. Unused slabs expire after [`RECYCLED_SLAB_IDLE_MS`]
+/// and are drained immediately on OOM / urgent VRAM pressure.
+static RECYCLED_SLABS: Mutex<Vec<(SendHeap, u64)>> = Mutex::new(Vec::new());
+const MAX_RECYCLED_SLABS: usize = 20;
+const RECYCLED_SLAB_IDLE_MS: u64 = 5_000;
 /// World frames after which unused boot-preallocated slabs are released by the
 /// prealloc watcher (also released idempotently at frame 600 by `host.rs`).
 const BOOT_SLAB_RELEASE_WORLD_FRAMES: u64 = 120;
@@ -784,6 +792,163 @@ pub(crate) fn prewarm_slabs(device: &windows::Win32::Graphics::Direct3D12::ID3D1
 
 fn take_boot_slab() -> Option<ID3D12Heap> {
     BOOT_SLABS.lock().unwrap_or_else(|e| e.into_inner()).pop().map(|s| s.0)
+}
+
+fn heap_flags_match_ignoring_not_zeroed(actual: D3D12_HEAP_FLAGS, want: D3D12_HEAP_FLAGS) -> bool {
+    // D3D12 strips creation-time `CREATE_NOT_ZEROED` when queried via `GetDesc()`.
+    let mask = !D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0;
+    (actual.0 & mask) == (want.0 & mask)
+}
+
+fn take_recycled_slab(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    need_size: u64,
+    need_align: u64,
+    want_flags: D3D12_HEAP_FLAGS,
+) -> Option<(ID3D12Heap, u64)> {
+    let mut g = RECYCLED_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    // Best-fit smallest recycled slab satisfying size, alignment, and flags.
+    let (pos, actual_size) = g
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (s, _))| {
+            // SAFETY: live heap query on our owned recycled slab.
+            let d = unsafe { s.0.GetDesc() };
+            (d.SizeInBytes >= need_size
+                && d.Alignment >= need_align
+                && heap_flags_match_ignoring_not_zeroed(d.Flags, want_flags))
+                .then_some((i, d.SizeInBytes))
+        })
+        .min_by_key(|&(_, sz)| sz)?;
+    let (SendHeap(h), _) = g.swap_remove(pos);
+    drop(g);
+    crate::residency::set_heap(device, &h, crate::residency::Priority::Critical);
+    Some((h, actual_size))
+}
+
+fn recycled_slab_eligible(desc: &D3D12_HEAP_DESC, min_size: u64, want_flags: D3D12_HEAP_FLAGS) -> bool {
+    min_size > 0
+        && desc.SizeInBytes >= min_size
+        && desc.SizeInBytes <= DEFAULT_SLAB_BYTES * 2
+        && heap_flags_match_ignoring_not_zeroed(desc.Flags, want_flags)
+}
+
+/// Drops recycled alias-pool slabs older than `min_idle_ms` (`0` drops all).
+/// Returns total bytes dropped.
+pub(crate) fn trim_recycled_slabs_older_than(min_idle_ms: u64) -> u64 {
+    let now = crate::host::now_ms();
+    let dropped: Vec<SendHeap> = {
+        let mut g = RECYCLED_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_empty() {
+            return 0;
+        }
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < g.len() {
+            if min_idle_ms == 0 || now.saturating_sub(g[i].1) >= min_idle_ms {
+                out.push(g.swap_remove(i).0);
+            } else {
+                i += 1;
+            }
+        }
+        out
+    };
+    let bytes: u64 = dropped
+        .iter()
+        // SAFETY: plain desc query on live owned heaps before drop.
+        .map(|s| unsafe { s.0.GetDesc() }.SizeInBytes)
+        .sum();
+    if bytes > 0 {
+        tracing::info!(
+            slabs = dropped.len(),
+            mb = bytes >> 20,
+            min_idle_ms,
+            "alias pool: released idle recycled reset slabs"
+        );
+    }
+    bytes
+}
+
+/// Deadlock-safe urgent drain of all recycled alias-pool slabs (`try_lock` only).
+pub(crate) fn trim_recycled_slabs_try() -> u64 {
+    let dropped: Vec<(SendHeap, u64)> = {
+        let Ok(mut g) = RECYCLED_SLABS.try_lock() else {
+            return 0;
+        };
+        std::mem::take(&mut *g)
+    };
+    let bytes: u64 = dropped
+        .iter()
+        // SAFETY: plain desc query on live owned heaps before drop.
+        .map(|(s, _)| unsafe { s.0.GetDesc() }.SizeInBytes)
+        .sum();
+    if bytes > 0 {
+        tracing::info!(
+            slabs = dropped.len(),
+            mb = bytes >> 20,
+            "alias pool: urgent trim drained recycled reset slabs"
+        );
+    }
+    bytes
+}
+
+struct RecycledSlabs {
+    heaps: Vec<ID3D12Heap>,
+    want_size: u64,
+    want_flags: D3D12_HEAP_FLAGS,
+}
+// SAFETY: `ID3D12Heap` is free-threaded per D3D12 spec.
+unsafe impl Send for RecycledSlabs {}
+
+impl Drop for RecycledSlabs {
+    fn drop(&mut self) {
+        if self.heaps.is_empty() || self.want_size == 0 {
+            return;
+        }
+        let now = crate::host::now_ms();
+        let mut stored = 0usize;
+        let mut sample_miss: Option<(u64, u64, u32, u32)> = None;
+        let mut excess: Vec<ID3D12Heap> = Vec::new();
+        {
+            let mut g = RECYCLED_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            for h in self.heaps.drain(..) {
+                // SAFETY: plain desc query on live retired heap.
+                let desc = unsafe { h.GetDesc() };
+                if recycled_slab_eligible(&desc, PAGE as u64, self.want_flags)
+                    && g.len() < MAX_RECYCLED_SLABS
+                {
+                    g.push((SendHeap(h), now));
+                    stored += 1;
+                } else {
+                    if sample_miss.is_none() {
+                        sample_miss = Some((
+                            desc.SizeInBytes,
+                            desc.Alignment,
+                            desc.Flags.0 as u32,
+                            self.want_flags.0 as u32,
+                        ));
+                    }
+                    excess.push(h);
+                }
+            }
+        }
+        tracing::debug!(
+            stored,
+            excess = excess.len(),
+            sample_miss = ?sample_miss,
+            "alias pool: retired slab recycle outcome"
+        );
+        drop(excess);
+    }
+}
+
+/// Fast atomic check whether replaced layouts exist or `pool_gen` moved.
+pub(crate) fn has_replaced_or_stale() -> bool {
+    let placement = crate::regions::pool_placements();
+    let pool_gen = crate::regions::pool_generation();
+    OLDEST.load(Relaxed) < placement
+        || DUE.load(Relaxed) != u64::MAX
+        || LAST_POOL_GEN.load(Relaxed) != pool_gen
 }
 
 /// Drops any unused boot-preallocated alias-pool slabs once the world is active so
@@ -948,12 +1113,25 @@ pub(crate) fn given_back(ranges: &[(usize, usize)]) {
         }
         out
     };
-    if items.is_empty() {
-        return;
+    let n_items = items.len();
+    if !items.is_empty() {
+        OLD.lock().unwrap_or_else(|e| e.into_inner()).extend(items);
+        OLD_EMPTIED.store(false, Relaxed);
+        OLD_SINCE.store(crate::frame::current().max(1), Relaxed);
     }
-    OLD.lock().unwrap_or_else(|e| e.into_inner()).extend(items);
-    OLD_EMPTIED.store(false, Relaxed);
-    OLD_SINCE.store(crate::frame::current().max(1), Relaxed);
+    let stale = has_replaced_or_stale();
+    tracing::debug!(
+        n_items,
+        stale,
+        ranges = ranges.len(),
+        "alias pool: given_back triggering pre-layout reclaim"
+    );
+    // Reclaim the superseded placement right as the title releases it (~800 ms
+    // ahead of `lay_out()`), parking its slabs for in-place reuse so peak VRAM
+    // never spikes by double-allocating old + new alias pools simultaneously.
+    if stale {
+        crate::host::reclaim_replaced_pools_now();
+    }
 }
 
 /// Called from `hostmem::watch` when a pool-placed host resource is destroyed.
@@ -966,6 +1144,7 @@ pub(crate) fn destroyed(id: u64) {
 
 /// Called once per frame from `frame.rs` to reclaim orphaned old alias-pool copies.
 pub(crate) fn old_pool_tick() {
+    let _ = trim_recycled_slabs_older_than(RECYCLED_SLAB_IDLE_MS);
     let since = OLD_SINCE.load(Relaxed);
     if since == 0 {
         return;
@@ -1650,8 +1829,15 @@ impl Ended {
         let status = if self.left == 0 {
             // Retire past in-flight GPU submissions rather than dropping immediately on
             // placement swap (`GH #40`: protects against any pending list referencing
-            // the replaced reservation heaps).
-            crate::host::retire(heaps);
+            // the replaced reservation heaps). Park matching slabs for instant reuse on
+            // the next frame reset once retired.
+            let sb = slab_bytes();
+            let nz = poolheap_not_zeroed_flag();
+            if sb > 0 && crate::host::host().is_some_and(|h| crate::hostcaps::of(&h.device).heap_tier >= D3D12_RESOURCE_HEAP_TIER_2.0) {
+                crate::host::retire(RecycledSlabs { heaps, want_size: sb, want_flags: nz });
+            } else {
+                crate::host::retire(heaps);
+            }
             "freed once in-flight lists land"
         } else if can_evict_replaced(evict_on(), self.left, self.live_tokens) {
             // Live zombie COM refs still hold these heaps, but zero layer
@@ -2754,16 +2940,23 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let mut held = 0u64;
     let sb = slab_bytes();
     let mut boot_hits = 0usize;
+    let mut recycled_hits = 0usize;
     for (n, there) in placed.iter().enumerate() {
         let slabs = partition_into_slabs(there, |i| ones[i].alignment, sb);
         for (slab_size, alignment, members) in slabs {
             let heap_idx_out = heaps.len();
             let can_use_boot = one_heap && sb > 0 && slab_size <= sb && alignment <= BOOT_SLAB_ALIGN;
-            let (heap, actual_bytes) = if can_use_boot
+            let (heap, actual_bytes, already_counted) = if can_use_boot
                 && let Some(h) = take_boot_slab()
             {
                 boot_hits += 1;
-                (h, sb)
+                (h, sb, false)
+            } else if one_heap
+                && sb > 0
+                && let Some((h, actual_sz)) = take_recycled_slab(&host.device, slab_size.next_multiple_of(alignment), alignment, nz)
+            {
+                recycled_hits += 1;
+                (h, actual_sz, true)
             } else {
                 let desc = D3D12_HEAP_DESC {
                     SizeInBytes: slab_size.next_multiple_of(alignment),
@@ -2806,9 +2999,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                     r.commit();
                 }
                 crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
-                (heap, desc.SizeInBytes)
+                (heap, desc.SizeInBytes, false)
             };
-            crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+            if !already_counted {
+                crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+            }
             crate::host::name(&heap, || {
                 format!("the alias pool {:#x}+{:#x}, slab {heap_idx_out}", range.0, range.1 - range.0)
             });
@@ -2820,12 +3015,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             heaps.push(heap);
         }
     }
-    if boot_hits > 0 {
+    if boot_hits > 0 || recycled_hits > 0 {
         tracing::info!(
             boot_hits,
+            recycled_hits,
             total_slabs = heaps.len(),
             held_mb = held >> 20,
-            "alias pool: satisfied layout with boot pre-allocated 128 MiB slabs (V3-1.1.3)"
+            "alias pool: satisfied layout with pre-allocated/recycled 128 MiB slabs (V3-1.1.3)"
         );
     }
     // Pack single-plane colour twins of depth+UAV pool members into a separate
@@ -4817,6 +5013,30 @@ mod tests {
         assert_eq!(prewarm_count_for(Some("4"), true, true, true), 4);
         assert_eq!(prewarm_count_for(Some("20"), false, false, false), 12);
         assert_eq!(prewarm_count_for(Some("bad"), true, true, true), 0);
+    }
+
+    #[test]
+    fn recycled_slab_eligibility_checks_size_align_and_flags() {
+        use super::{BOOT_SLAB_ALIGN, DEFAULT_SLAB_BYTES, PAGE, recycled_slab_eligible};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, D3D12_HEAP_FLAG_NONE,
+        };
+        let good = D3D12_HEAP_DESC {
+            SizeInBytes: DEFAULT_SLAB_BYTES,
+            Alignment: BOOT_SLAB_ALIGN,
+            Flags: D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            ..Default::default()
+        };
+        assert!(recycled_slab_eligible(&good, PAGE as u64, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED));
+        let queried = D3D12_HEAP_DESC { Flags: D3D12_HEAP_FLAG_NONE, ..good };
+        assert!(recycled_slab_eligible(&queried, PAGE as u64, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED));
+        let partial = D3D12_HEAP_DESC { SizeInBytes: 97 << 20, Alignment: PAGE as u64, Flags: D3D12_HEAP_FLAG_NONE, ..good };
+        assert!(recycled_slab_eligible(&partial, PAGE as u64, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED));
+        assert!(!recycled_slab_eligible(&good, 0, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED));
+        assert!(!recycled_slab_eligible(&queried, PAGE as u64, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS));
+        let huge = D3D12_HEAP_DESC { SizeInBytes: DEFAULT_SLAB_BYTES * 3, ..good };
+        assert!(!recycled_slab_eligible(&huge, PAGE as u64, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED));
     }
 
     #[test]

@@ -1069,10 +1069,10 @@ pub const SETTINGS: &[Setting] = &[
         key: "ray_tracing",
         page: Page::Picture,
         label: "Ray tracing",
-        about: "The title's ray-traced shadows and lighting: full as the console preset has it; reduced turns its ray-traced shadows off; off turns every ray-traced switch off (faster, flatter lighting). Live toggles update rt_directional_shadows immediately; local, distant, and moving RT shadow switches apply on next start.",
+        about: "The title's ray-traced shadows and lighting: full as the console preset has it; reduced turns its ray-traced shadows off; off turns every ray-traced switch off (faster, flatter lighting). Takes effect at the next start.",
         target: Target::RayTracing,
         choices: &[c("off", 0.0), c("reduced", 1.0), c("full", 2.0)],
-        when: When::Now,
+        when: When::Start("local, distant, and dynamic RT shadow switches are sized once at startup"),
         env: Some("LARP_RAY_TRACING"),
     },
     Setting {

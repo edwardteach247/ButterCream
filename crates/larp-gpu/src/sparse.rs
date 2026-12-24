@@ -802,6 +802,11 @@ pub(crate) fn send(host: &crate::host::Host) {
     let stream_q = crate::host::stream_copy_queue_on();
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
+    // Use cached_figures() outside `SPARSE` lock: calling `cardmem::figures()`
+    // under `SPARSE` can run `trim::tick()` -> `rt::trim_pools()` ->
+    // `wait_async_record_all()`, deadlocking against `larp-rt-record` in `Sparse::span`.
+    let tight_vram = crate::cardmem::cached_figures()
+        .is_some_and(|f| f.budget.saturating_sub(f.used) < (1u64 << 30));
     {
         let mut r = registry();
         let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
@@ -838,7 +843,6 @@ pub(crate) fn send(host: &crate::host::Host) {
         // `UpdateTileMappings` stall burst.
         static LAST_UNMAP_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let cur_frame = crate::frame::current();
-        let tight_vram = crate::cardmem::figures().is_some_and(|f| f.budget.saturating_sub(f.used) < (1u64 << 30));
         let allow_unmaps = tight_vram || cur_frame != LAST_UNMAP_FRAME.load(Ordering::Relaxed);
         let max_idle_unmaps = if tight_vram { usize::MAX } else { 8 };
         if allow_unmaps && (!idle.is_empty() || !dead.is_empty()) {

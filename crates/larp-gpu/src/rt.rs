@@ -1467,6 +1467,83 @@ pub(crate) fn trim_for_vram_pressure(over_bytes: u64) -> u64 {
     freed
 }
 
+/// Deadlock-safe non-blocking variant of [`trim_pools`] for `cardmem::trim::run_urgent_pass`
+/// and OOM recovery: never calls `wait_async_record_all()` and uses `try_lock()` on every
+/// pool mutex so callers holding `SPARSE` or other locks cannot AB-BA deadlock against
+/// `larp-rt-record`. Only drains *unused idle* cached buffers.
+pub(crate) fn trim_pools_try() -> u64 {
+    let (uav_items, uav_bytes) = TRANSIENT_UAV_POOL
+        .try_lock()
+        .map(|mut pool| {
+            let bytes = pool.total_bytes;
+            pool.total_bytes = 0;
+            (std::mem::take(&mut pool.items), bytes)
+        })
+        .unwrap_or_default();
+    let (io_items, io_bytes) = TRANSIENT_RT_IO_POOL
+        .try_lock()
+        .map(|mut pool| {
+            let bytes = pool.total_bytes;
+            pool.total_bytes = 0;
+            (std::mem::take(&mut pool.items), bytes)
+        })
+        .unwrap_or_default();
+    let (post_items, post_bytes) = POST_BUILD_POOL
+        .try_lock()
+        .map(|mut pool| {
+            let bytes = pool.total_bytes;
+            pool.total_bytes = 0;
+            (std::mem::take(&mut pool.items), bytes)
+        })
+        .unwrap_or_default();
+    let (live_items, live_bytes) = LIVE_SLAB_FREE
+        .try_lock()
+        .map(|mut pool| {
+            let bytes: u64 = pool.iter().map(|s| s.cap).sum();
+            (std::mem::take(&mut *pool), bytes)
+        })
+        .unwrap_or_default();
+    let (staging_items, staging_bytes) = STAGING_SLABS
+        .try_lock()
+        .map(|mut s| {
+            let empty_ids: Vec<u64> =
+                s.by_id.iter().filter(|(_, b)| b.used == 0).map(|(&id, _)| id).collect();
+            let mut items = Vec::with_capacity(empty_ids.len());
+            let mut bytes = 0u64;
+            for id in empty_ids {
+                if let Some(b) = s.by_id.remove(&id) {
+                    bytes += b.len;
+                    items.push(b.resource);
+                }
+            }
+            (items, bytes)
+        })
+        .unwrap_or_default();
+    drop(uav_items);
+    drop(io_items);
+    drop(post_items);
+    for slab in live_items {
+        crate::host::retire(slab.resource);
+    }
+    if !staging_items.is_empty() {
+        C[C_SLABS_RELEASED].fetch_add(staging_items.len() as u64, Ordering::Relaxed);
+        for res in staging_items {
+            crate::host::retire(res);
+        }
+    }
+    uav_bytes + io_bytes + post_bytes + live_bytes + staging_bytes
+}
+
+/// Deadlock-safe non-blocking variant of [`trim_for_vram_pressure`] for
+/// `cardmem::trim::run_urgent_pass`.
+pub(crate) fn trim_for_vram_pressure_try(over_bytes: u64) -> u64 {
+    let freed = trim_pools_try();
+    if freed < over_bytes {
+        cache::relieve(over_bytes - freed);
+    }
+    freed
+}
+
 /// A device-local transient buffer that shaders may write, starting in `state`; `what` it is for,
 /// as `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
 /// caller is.

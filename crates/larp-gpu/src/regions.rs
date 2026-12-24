@@ -1876,7 +1876,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
         let cut: Vec<(usize, usize)> =
             meeting(&owned, base, end).filter(|r| r.2 == Owner::Pool).map(|r| (r.0, r.1)).collect();
         let did_cut = !cut.is_empty();
-        for (b, e) in cut {
+        for &(b, e) in &cut {
             tracing::debug!(
                 base = format_args!("{b:#x}"),
                 len = format_args!("{:#x}", e - b),
@@ -1897,6 +1897,10 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
         }
         ANY_OWNED.store(!owned.is_empty(), Release);
         OWNED_GEN.fetch_add(1, Release);
+        drop(owned);
+        if did_cut {
+            crate::poolheap::given_back(&cut);
+        }
     }
 }
 

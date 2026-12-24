@@ -984,7 +984,7 @@ fn ours_status(target: Target) -> String {
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::RayTracing => {
             if RT_MODE.load(Ordering::Relaxed) != 2 {
-                "rt_directional_shadows updates live; local, distant, and dynamic RT shadows apply on next start".to_owned()
+                "takes effect at the next start".to_owned()
             } else {
                 String::new()
             }

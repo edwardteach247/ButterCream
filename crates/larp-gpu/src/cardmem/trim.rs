@@ -463,6 +463,7 @@ fn run_urgent_pass(
     let mut reclaimed = 0u64;
     reclaimed = reclaimed.saturating_add(crate::texheap::drain_spares_now(0));
     reclaimed = reclaimed.saturating_add(crate::texheap::drain_empty_blocks_now(0));
+    reclaimed = reclaimed.saturating_add(crate::poolheap::trim_recycled_slabs_try());
     if allow_wake_compaction {
         crate::texheap::wake_compaction();
     }
@@ -473,9 +474,9 @@ fn run_urgent_pass(
     reclaimed = reclaimed.saturating_add(parked_bytes);
     reclaimed = reclaimed.saturating_add(crate::heaps::drain_empty_heaps_now(include_pc));
     let rt_reclaimed = if rt_over_bytes > 0 {
-        crate::rt::trim_for_vram_pressure(rt_over_bytes)
+        crate::rt::trim_for_vram_pressure_try(rt_over_bytes)
     } else {
-        crate::rt::trim_pools()
+        crate::rt::trim_pools_try()
     };
     reclaimed = reclaimed.saturating_add(rt_reclaimed);
     if run_shared_tail {

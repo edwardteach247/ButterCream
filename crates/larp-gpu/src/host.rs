@@ -3916,12 +3916,13 @@ fn over_budget_reclaim(now: u64) {
     let over = f.used.saturating_sub(f.budget).max(f.used.saturating_sub(f.target()));
     let (heaps_n, heaps_b) = crate::heaps::trim_empty_over_budget();
     let rt_b = crate::rt::trim_for_vram_pressure(over.max(64 << 20));
+    let recycled_pool_b = crate::poolheap::trim_recycled_slabs_older_than(2_000);
     let spares_opt = crate::texheap::reclaimable_spare_bytes_try();
     let spares_b = spares_opt.unwrap_or(0);
     if spares_opt != Some(0) {
         crate::texheap::request_trim(over);
     }
-    let nothing_reclaimable = heaps_b == 0 && rt_b == 0 && spares_b == 0;
+    let nothing_reclaimable = heaps_b == 0 && rt_b == 0 && recycled_pool_b == 0 && spares_b == 0;
     let prev_streak = ZERO_RECLAIM_STREAK.load(Ordering::Relaxed);
     let (next_streak, log_info) = over_budget_reclaim_step_streak(prev_streak, nothing_reclaimable);
     ZERO_RECLAIM_STREAK.store(next_streak, Ordering::Relaxed);
@@ -18582,6 +18583,43 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+static HAS_PENDING_PLACED_REFRESHES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PENDING_PLACED_REFRESHES: Mutex<crate::descriptor::host::Refreshes> = Mutex::new(Vec::new());
+
+/// Synchronously reclaims superseded alias-pool layouts right when the title
+/// releases its old reservation (`poolheap::given_back`), parking retired slabs
+/// for zero-overlap reuse before `poolheap::lay_out()` allocates new heaps.
+pub(crate) fn reclaim_replaced_pools_now() {
+    static RECLAIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(host) = host_if_initialized() else {
+        return;
+    };
+    if RECLAIMING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            RECLAIMING.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Guard;
+    let mut fresh = Vec::new();
+    let mut submitted_guard = Some(host.lock_submitted());
+    host.let_replaced_pools_go(&mut submitted_guard, now_ms(), &mut fresh);
+    drop(submitted_guard);
+    if !fresh.is_empty() {
+        PENDING_PLACED_REFRESHES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(fresh);
+        HAS_PENDING_PLACED_REFRESHES.store(true, Ordering::Release);
+    }
+    settle_now(WHY_POOL);
+    bury_inner(finished(), false, false);
+}
+
 /// Ensures submission `sub` (which recorded a readback object copy) has landed
 /// on `larp-relay` (`FINISHED >= sub`) before the title reads its locked memory
 /// (`17E-2` on-demand safety fence for `copyback::readbacks::locked`).
@@ -29523,6 +29561,14 @@ impl Host {
         } = &mut submit_scratch.0;
         // Both slot remakes settle before taking a making stripe (`W9A-6` / `#6873`).
         // The submission lock excludes new GPU readers until this batch is sent.
+        if HAS_PENDING_PLACED_REFRESHES.swap(false, Ordering::AcqRel) {
+            fresh.extend(
+                PENDING_PLACED_REFRESHES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drain(..),
+            );
+        }
         self.let_replaced_pools_go(&mut submitted_guard, COARSE_MS.load(Ordering::Relaxed), fresh);
         if !runs.is_empty() {
             crate::descriptor::host::handoff(
