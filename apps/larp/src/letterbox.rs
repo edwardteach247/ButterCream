@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// Retail `1.0.2.1` cutscene letterbox blend float (`0.0` none .. `1.0` full,
 /// `09-darner 3f015d91`, `.data` segment).
 pub const LETTERBOX_BLEND_RVA: usize = 0x98c_16cc;
+/// Retail `1.0.2.1` UI pool slack assert (`jbe +1` over `int3`, `<= 2 MiB`).
+const UI_POOL_CHECK_RVA: usize = 0x0247_AF2B;
 /// Upper sanity bound (256 MiB) for an approved dedicated 2-plane UI pool budget.
 const MAX_UI_PLANE_BUDGET_BYTES: u32 = 256 << 20;
 
@@ -187,7 +189,59 @@ where
     Ok(())
 }
 
-fn check_uw_map_plane_preflight(base: usize, image_size: usize, res: Option<(u32, u32)>) {
+/// Verifies and grows the title's `backbuffer_budget` (`mov eax/ecx, imm32`)
+/// slot so it holds at least `required_bytes` without ever shrinking an
+/// existing budget or overwriting a `call_stub`. Returns `(effective_bytes, patched)`.
+fn ensure_ui_pool_budget<FRead, FPatch>(
+    slot: (usize, u8, u32),
+    required_bytes: u32,
+    image_size: usize,
+    mut read_bytes: FRead,
+    mut apply_patch: FPatch,
+) -> Result<(u32, bool), String>
+where
+    FRead: FnMut(usize, usize) -> Option<Vec<u8>>,
+    FPatch: FnMut(usize, &[u8], &[u8]) -> Result<(), String>,
+{
+    let (rva, opcode, _stock) = slot;
+    if required_bytes == 0 || required_bytes > MAX_UI_PLANE_BUDGET_BYTES {
+        return Err(format!(
+            "uw_map: UI plane budget {required_bytes:#x} out of range (1..={MAX_UI_PLANE_BUDGET_BYTES:#x})"
+        ));
+    }
+    let Some(end) = rva.checked_add(5) else {
+        return Err(format!("uw_map: backbuffer_budget offset {rva:#x} overflows"));
+    };
+    if end > image_size {
+        return Err(format!(
+            "uw_map: backbuffer_budget at title+{rva:#x}..{end:#x} exceeds image size {image_size:#x}"
+        ));
+    }
+    let Some(old) = read_bytes(rva, 5) else {
+        return Err(format!("uw_map: could not read backbuffer_budget at title+{rva:#x}"));
+    };
+    if old.len() != 5 || old[0] != opcode {
+        return Err(format!(
+            "uw_map: backbuffer_budget opcode at title+{rva:#x} is {:#x}, expected {opcode:#x}",
+            old.first().copied().unwrap_or(0)
+        ));
+    }
+    let current = u32::from_le_bytes([old[1], old[2], old[3], old[4]]);
+    if current >= required_bytes {
+        return Ok((current, false));
+    }
+    let mut new = [opcode, 0, 0, 0, 0];
+    new[1..].copy_from_slice(&required_bytes.to_le_bytes());
+    apply_patch(rva, &old, &new)?;
+    Ok((required_bytes, true))
+}
+
+fn check_uw_map_plane_preflight(
+    blake3_hex: &str,
+    base: usize,
+    image_size: usize,
+    res: Option<(u32, u32)>,
+) {
     let raw = std::env::var("LARP_UW_MAP").ok();
     let mode = parse_uw_map_mode(raw.as_deref());
     if mode != UwMapMode::Plane {
@@ -207,6 +261,15 @@ fn check_uw_map_plane_preflight(base: usize, image_size: usize, res: Option<(u32
         );
         return;
     };
+    let Some(slot) = larp_game::hooks::hooks(blake3_hex)
+        .and_then(|h| h.capacities)
+        .map(|c| c.backbuffer_budget[1])
+    else {
+        tracing::warn!(
+            "letterbox: LARP_UW_MAP=plane has no backbuffer_budget entry for this build; keeping legacy ultrawide map path"
+        );
+        return;
+    };
     let sig_ok = verify_pause_map_signatures(image_size, |rva, len| {
         // SAFETY: `rva + len <= image_size` was checked above; image is mapped before title start.
         let slice = unsafe { core::slice::from_raw_parts((base + rva) as *const u8, len) };
@@ -215,19 +278,55 @@ fn check_uw_map_plane_preflight(base: usize, image_size: usize, res: Option<(u32
     match sig_ok {
         Ok(()) => {
             let budget_bytes = ui_plane_pool_budget(output, ui_plane);
-            let budget_ready = budget_bytes > 0 && budget_bytes <= MAX_UI_PLANE_BUDGET_BYTES;
+            let budget_res = ensure_ui_pool_budget(
+                slot,
+                budget_bytes,
+                image_size,
+                |rva, len| {
+                    // SAFETY: `rva + len <= image_size` verified inside `ensure_ui_pool_budget`.
+                    let slice = unsafe { core::slice::from_raw_parts((base + rva) as *const u8, len) };
+                    Some(slice.to_vec())
+                },
+                |rva, old, new| {
+                    // SAFETY: mapped image before title threads start; opcode & bounds verified above.
+                    unsafe { larp_loader::patch(base + rva, old, new) }.map_err(|e| e.to_string())
+                },
+            );
+            let (effective_bytes, patched, budget_ready) = match budget_res {
+                Ok((eff, patched)) => {
+                    if patched
+                        && UI_POOL_CHECK_RVA.checked_add(2).is_some_and(|end| end <= image_size)
+                    {
+                        // SAFETY: bounds checked above; relax <=2 MiB slack assert to match `hooks::ui_pool_for_resolution`.
+                        if let Err(e) = unsafe {
+                            larp_loader::patch(base + UI_POOL_CHECK_RVA, &[0x76, 0x01], &[0xeb, 0x01])
+                        } {
+                            tracing::warn!(
+                                "letterbox: UI pool slack check at title+{UI_POOL_CHECK_RVA:#x} not patched: {e}"
+                            );
+                        }
+                    }
+                    (eff, patched, eff >= budget_bytes && eff <= MAX_UI_PLANE_BUDGET_BYTES)
+                }
+                Err(why) => {
+                    tracing::warn!("letterbox: {why}; keeping legacy ultrawide map path");
+                    (0, false, false)
+                }
+            };
             if let Some(approved) = approve_ui_plane(Some(ui_plane), budget_ready, series_x, true) {
                 APPROVED_UW_MAP_SIZE.store(
                     u64::from(approved.0) | (u64::from(approved.1) << 32),
                     Ordering::Release,
                 );
-                APPROVED_UW_MAP_BUDGET.store(budget_bytes, Ordering::Release);
+                APPROVED_UW_MAP_BUDGET.store(effective_bytes, Ordering::Release);
                 tracing::info!(
                     output = %format!("{}x{}", output.0, output.1),
                     ui_plane = %format!("{}x{}", approved.0, approved.1),
-                    budget_mb = budget_bytes >> 20,
-                    "letterbox: LARP_UW_MAP=plane approved with {} MiB UI plane back-buffer budget",
-                    budget_bytes >> 20
+                    budget_mb = effective_bytes >> 20,
+                    slot_rva = %format_args!("{:#x}", slot.0),
+                    patched,
+                    "letterbox: Stage 0 LARP_UW_MAP=plane approved with {} MiB UI plane back-buffer budget (patched={patched})",
+                    effective_bytes >> 20
                 );
             } else {
                 tracing::warn!(
@@ -342,7 +441,7 @@ pub fn install(blake3_hex: &str, base: usize, image_size: usize) {
             "letterbox: registered retail LETTERBOX_BLEND probe for 21:9/32:9 cutscene bars"
         );
     }
-    check_uw_map_plane_preflight(base, image_size, res);
+    check_uw_map_plane_preflight(blake3_hex, base, image_size, res);
     if !should_apply(mode, res) {
         if mode == Mode::Off {
             tracing::info!("letterbox: removal disabled by env");
@@ -563,5 +662,82 @@ mod tests {
         assert_eq!(sanitize_blend(-0.1), 0.0);
         assert_eq!(sanitize_blend(1.1), 0.0);
         assert_eq!(sanitize_blend(0.75), 0.75);
+    }
+
+    #[test]
+    fn ensure_ui_pool_budget_grows_without_shrinking_and_fails_closed() {
+        const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        let slot = larp_game::hooks::hooks(RETAIL)
+            .and_then(|h| h.capacities)
+            .expect("retail capacities")
+            .backbuffer_budget[1];
+        assert_eq!(slot, (0x247_AD4A, 0xB9, 0x0400_0000));
+        assert_eq!(larp_game::settings::ui_plane(2560, 1080), (5120, 2160));
+        assert_eq!(larp_game::settings::ui_plane(3440, 1440), (5160, 2160));
+
+        let img_size = slot.0 + 16;
+        let encode = |op: u8, val: u32| {
+            let mut b = vec![op];
+            b.extend_from_slice(&val.to_le_bytes());
+            b
+        };
+
+        // Pre-patched by `ultrawide_output` (106 MiB) -> grown to 128 MiB for 3440x1440 plane.
+        let need_1440 = ui_plane_pool_budget((3440, 1440), larp_game::settings::ui_plane(3440, 1440));
+        let mut applied = Vec::new();
+        let res = ensure_ui_pool_budget(
+            slot,
+            need_1440,
+            img_size,
+            |rva, len| (rva == slot.0 && len == 5).then(|| encode(slot.1, 106 << 20)),
+            |rva, _old, new| {
+                applied.push((rva, new.to_vec()));
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok((128 << 20, true)));
+        assert_eq!(applied, vec![(slot.0, encode(slot.1, 128 << 20))]);
+
+        // Already larger budget (140 MiB) is preserved without shrinking.
+        applied.clear();
+        let res = ensure_ui_pool_budget(
+            slot,
+            108 << 20,
+            img_size,
+            |_, _| Some(encode(slot.1, 140 << 20)),
+            |rva, _old, new| {
+                applied.push((rva, new.to_vec()));
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok((140 << 20, false)));
+        assert!(applied.is_empty());
+
+        // Unexpected opcode (e.g. `call_stub` `0xE8`) fails closed.
+        assert!(ensure_ui_pool_budget(
+            slot,
+            128 << 20,
+            img_size,
+            |_, _| Some(encode(0xE8, 0x1234)),
+            |_, _, _| Ok(()),
+        )
+        .is_err());
+        // Out-of-bounds image size and oversized budget fail closed.
+        assert!(ensure_ui_pool_budget(
+            slot,
+            128 << 20,
+            slot.0 + 4,
+            |_, _| Some(encode(slot.1, 64 << 20)),
+            |_, _, _| Ok(()),
+        )
+        .is_err());
+        assert!(ensure_ui_pool_budget(
+            slot,
+            MAX_UI_PLANE_BUDGET_BYTES + 1,
+            img_size,
+            |_, _| Some(encode(slot.1, 64 << 20)),
+            |_, _, _| Ok(()),
+        )
+        .is_err());
     }
 }
