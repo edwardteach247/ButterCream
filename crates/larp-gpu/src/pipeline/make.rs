@@ -1168,7 +1168,8 @@ impl Pending {
             }
             let _admit = super::drivercomp::admit(self.demand());
             let _in_flight = InFlight::begin(&self.key, &self.shaders, cached_on_disk);
-            crashed::guard_making(&self.key, &self.shaders, || match &self.base {
+            let hold_host_t0 = HOLD.load(Ordering::Relaxed).then(Instant::now);
+            let made = crashed::guard_making(&self.key, &self.shaders, || match &self.base {
                 None => {
                     let graphics = self
                         .graphics
@@ -1185,7 +1186,11 @@ impl Pending {
                     }
                     made
                 }
-            })
+            });
+            if let Some(t0) = hold_host_t0 {
+                HOLD_HOST_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            made
         };
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
@@ -3844,7 +3849,7 @@ fn queue(p: &Arc<Pending>, from_title: bool) -> bool {
             && super::opening::should_defer_compute_to_bg(
                 true,
                 false,
-                has_blob(p),
+                has_blob(p) || BG_COMPUTE_VAULT_FALLBACK.load(Ordering::Acquire),
                 keep_eager.contains(p.key()),
                 false,
                 true,
@@ -3972,8 +3977,39 @@ fn preload_cache_end() {
 
 static HOLD_BEGAN: OnceLock<Instant> = OnceLock::new();
 static HOLD_TRANSLATE_NS: AtomicU64 = AtomicU64::new(0);
+static HOLD_HOST_NS: AtomicU64 = AtomicU64::new(0);
 static SIBLINGS_DEFERRED: AtomicU64 = AtomicU64::new(0);
 static BG_COMPUTE_QUEUED: AtomicU64 = AtomicU64::new(0);
+static BG_COMPUTE_VAULT_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+fn select_bg_compute_defers(
+    bg_enabled: bool,
+    lazy_policy: bool,
+    offline: bool,
+    holding: bool,
+    exact_flags: &[bool],
+    vault_pipeline_count: usize,
+) -> (Vec<bool>, bool) {
+    let exact_hits = exact_flags.iter().filter(|&&b| b).count();
+    let use_vault_fallback =
+        bg_enabled && !lazy_policy && !offline && holding && exact_hits == 0 && vault_pipeline_count > 0;
+    let defer = exact_flags
+        .iter()
+        .map(|&exact_hit| {
+            let is_cached =
+                super::opening::bg_compute_candidate_is_warm(exact_hit, exact_hits, vault_pipeline_count);
+            super::opening::should_defer_compute_to_bg(
+                bg_enabled,
+                lazy_policy,
+                is_cached,
+                false,
+                offline,
+                holding,
+            )
+        })
+        .collect();
+    (defer, use_vault_fallback)
+}
 
 struct BgComputeState {
     started: bool,
@@ -4066,6 +4102,9 @@ fn finish_warm_hold() {
     if !WARM_HOLD_ENDED_FIRED.swap(true, Ordering::AcqRel) {
         let hold_ms = HOLD_BEGAN.get().map_or(0, |t| ended.saturating_duration_since(*t).as_millis() as u64);
         let (shards_premapped, load_slot_calls, load_slot_ms) = super::blobs::premap_and_load_slot_stats();
+        let (load_compute_ms, load_compute_n, load_gfx_ms, load_gfx_n, create_pipe_ms, create_pipe_n) =
+            super::blobs::hold_pipe_timing_stats();
+        let (corner_ms, rs_ms) = super::host::hold_host_timing_stats();
         tracing::info!(
             hold_ms,
             made = FINISHED.load(Ordering::Relaxed),
@@ -4074,10 +4113,22 @@ fn finish_warm_hold() {
             created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
             siblings_deferred = SIBLINGS_DEFERRED.load(Ordering::Relaxed),
             bg_compute_queued = BG_COMPUTE_QUEUED.load(Ordering::Relaxed),
+            bg_compute_vault_fallback = BG_COMPUTE_VAULT_FALLBACK.load(Ordering::Relaxed),
             shards_premapped,
             load_slot_calls,
             load_slot_ms,
             translate_ms = HOLD_TRANSLATE_NS.load(Ordering::Relaxed) / 1_000_000,
+            host_ms = HOLD_HOST_NS.load(Ordering::Relaxed) / 1_000_000,
+            load_compute_ms,
+            load_compute_n,
+            load_gfx_ms,
+            load_gfx_n,
+            create_pipe_ms,
+            create_pipe_n,
+            corner_ms,
+            rs_ms,
+            worker_wait_ms = WORKER_NS[0].load(Ordering::Relaxed) / 1_000_000,
+            worker_busy_ms = WORKER_NS[1].load(Ordering::Relaxed) / 1_000_000,
             defer_siblings = warm_defer_siblings_enabled(),
             bg_compute = super::opening::bg_compute_enabled(),
             "pipelines: warm HOLD Stage 0 breakdown"
@@ -4506,12 +4557,25 @@ fn listed() {
         }
         let pending_ms = pending_t0.elapsed().as_millis() as u64;
         let mut bg_compute_deferred = 0usize;
+        let mut bg_compute_vault_fallback = false;
+        let mut bg_vault_pipes = 0usize;
         if !bg_compute_candidates.is_empty() {
             let cached_flags = has_blob_batch(&bg_compute_candidates, None);
-            for (p, is_cached) in bg_compute_candidates.into_iter().zip(cached_flags) {
-                if super::opening::should_defer_compute_to_bg(true, false, is_cached, false, false, true)
-                    && defer_compute_to_bg(&p)
-                {
+            let exact_hits = cached_flags.iter().filter(|&&b| b).count();
+            bg_vault_pipes = if exact_hits == 0 {
+                super::blobs::warm_vault_pipeline_count()
+            } else {
+                0
+            };
+            let bg_on = super::opening::bg_compute_enabled();
+            let lazy_on = super::opening::enabled();
+            let holding = HOLD.load(Ordering::Relaxed);
+            let (defer_flags, use_fallback) =
+                select_bg_compute_defers(bg_on, lazy_on, offline, holding, &cached_flags, bg_vault_pipes);
+            bg_compute_vault_fallback = use_fallback;
+            BG_COMPUTE_VAULT_FALLBACK.store(use_fallback, Ordering::Release);
+            for (p, should_defer) in bg_compute_candidates.into_iter().zip(defer_flags) {
+                if should_defer && defer_compute_to_bg(&p) {
                     bg_compute_deferred += 1;
                 } else if prepare_for_batch(&p, &mut base_batch, &mut queued_batch) {
                     queued += 1;
@@ -4591,6 +4655,8 @@ fn listed() {
             siblings_promoted,
             siblings_deferred,
             bg_compute_queued = bg_compute_deferred,
+            bg_compute_vault_fallback,
+            bg_vault_pipes,
             unique_graphics_states = unique_states,
             graphics_state_intern_calls = intern_calls,
             without_a_stored_shader = without_shader,
@@ -10376,5 +10442,40 @@ mod tests {
         // After start, new compute PSOs are NOT deferred so they can never strand.
         assert!(!state.defer_if_not_started(&p2));
         assert!(!p2.deferred.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn bg_compute_defers_nonzero_on_eager_host_with_empty_manifest_and_warm_vault() {
+        let p1 = Arc::new(Pending::new(vec![test_shader("compute", "1111aaaa2222bbbb")], None));
+        let p2 = Arc::new(Pending::new(vec![test_shader("compute", "3333cccc4444dddd")], None));
+
+        // >4.5 GiB non-lazy host, empty manifest (exact_flags all false), warm vault (30,301 PSOs).
+        let (flags, used_fallback) =
+            select_bg_compute_defers(true, false, false, true, &[false, false], 30_301);
+        assert!(used_fallback);
+        assert_eq!(flags, vec![true, true]);
+
+        let mut state = BgComputeState::new();
+        let mut queued = 0usize;
+        for (p, should_defer) in [&p1, &p2].into_iter().zip(flags) {
+            if should_defer && state.defer_if_not_started(p) {
+                queued += 1;
+            }
+        }
+        assert!(queued > 0, "expected bg_compute_queued > 0 on >4.5 GiB non-lazy host");
+        assert_eq!(queued, 2);
+
+        // Kill-switch =0, lazy_policy=true, offline, !holding, or empty cold vault -> 0 deferred.
+        assert_eq!(select_bg_compute_defers(false, false, false, true, &[false], 30_301), (vec![false], false));
+        assert_eq!(select_bg_compute_defers(true, true, false, true, &[false], 30_301), (vec![false], false));
+        assert_eq!(select_bg_compute_defers(true, false, true, true, &[false], 30_301), (vec![false], false));
+        assert_eq!(select_bg_compute_defers(true, false, false, false, &[false], 30_301), (vec![false], false));
+        assert_eq!(select_bg_compute_defers(true, false, false, true, &[false], 0), (vec![false], false));
+
+        // Populated manifest: defer strictly matching entries without enabling vault fallback.
+        assert_eq!(
+            select_bg_compute_defers(true, false, false, true, &[true, false], 30_301),
+            (vec![true, false], false)
+        );
     }
 }
