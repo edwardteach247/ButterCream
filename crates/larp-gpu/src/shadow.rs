@@ -5250,10 +5250,12 @@ impl Shadow {
         let mut bytes = 0;
         for (i, &(a, b)) in runs.iter().enumerate() {
             if let Some(&(na, nb)) = runs.get(i + 1) {
-                crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
-            }
-            if let Some(&(na, nb)) = runs.get(i + 2) {
-                crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
+                let nlen = nb.saturating_sub(na);
+                if nlen >= 16384 {
+                    crate::safecopy::prefetch_read_nta(na as *const u8, nlen);
+                } else {
+                    crate::safecopy::prefetch_read_t0(na as *const u8, nlen);
+                }
             }
             bytes += self.copy(a, b);
         }
@@ -5463,10 +5465,12 @@ impl Shadow {
         let mut bytes = 0;
         for (i, &(a, b)) in runs.iter().enumerate() {
             if let Some(&(na, nb)) = runs.get(i + 1) {
-                crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
-            }
-            if let Some(&(na, nb)) = runs.get(i + 2) {
-                crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
+                let nlen = nb.saturating_sub(na);
+                if nlen >= 16384 {
+                    crate::safecopy::prefetch_read_nta(na as *const u8, nlen);
+                } else {
+                    crate::safecopy::prefetch_read_t0(na as *const u8, nlen);
+                }
             }
             bytes += self.copy(a, b);
         }
@@ -5571,10 +5575,12 @@ impl Shadow {
             };
             for (i, &(a, b)) in plain.iter().enumerate() {
                 if let Some(&(na, nb)) = plain.get(i + 1) {
-                    crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
-                }
-                if let Some(&(na, nb)) = plain.get(i + 2) {
-                    crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
+                    let nlen = nb.saturating_sub(na);
+                    if nlen >= 16384 {
+                        crate::safecopy::prefetch_read_nta(na as *const u8, nlen);
+                    } else {
+                        crate::safecopy::prefetch_read_t0(na as *const u8, nlen);
+                    }
                 }
                 crate::regions::why(a, b, crate::regions::Why::BySize);
                 copied += self.copy(a, b);
