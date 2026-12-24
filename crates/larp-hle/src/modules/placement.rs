@@ -740,6 +740,266 @@ fn log_bulk_pin_once(pool: &'static str, before: usize, mask: usize) {
     }
 }
 
+/// What `LARP_AUDIO_CORES` asks for dedicated audio/DSP coprocessor threads (`W19Q-2F`):
+/// - `fast` (default): P-cores / preferred L3 CCD (avoids E-core latency & cross-CCD bounce).
+/// - `primary`: compact primary physical-core cluster within the fast domain (tightest cache locality).
+/// - `all`: unrestricted across the process affinity mask.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AudioCores {
+    Fast,
+    Primary,
+    All,
+}
+
+fn parse_audio_cores(raw: Option<&str>) -> AudioCores {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("primary") => AudioCores::Primary,
+        Some("all" | "any" | "free" | "0" | "off") => AudioCores::All,
+        _ => AudioCores::Fast,
+    }
+}
+
+fn audio_cores_mode() -> AudioCores {
+    static MODE: OnceLock<AudioCores> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let m = parse_audio_cores(std::env::var("LARP_AUDIO_CORES").ok().as_deref());
+        tracing::info!(
+            mode = ?m,
+            "audio cores: coprocessor affinity policy (LARP_AUDIO_CORES=fast|primary|all)"
+        );
+        m
+    })
+}
+
+/// Computes the affinity mask for audio/DSP coprocessor workers.
+/// Returns `None` when workers should remain unrestricted across all allowed CPUs.
+fn select_audio_cores_mask(
+    mode: AudioCores,
+    fast_mask: Option<usize>,
+    allowed_mask: usize,
+) -> Option<usize> {
+    if allowed_mask == 0 {
+        return None;
+    }
+    match mode {
+        AudioCores::All => None,
+        AudioCores::Fast => fast_mask
+            .map(|m| m & allowed_mask)
+            .filter(|&m| m != 0 && m != allowed_mask),
+        AudioCores::Primary => {
+            let domain = fast_mask
+                .map(|m| m & allowed_mask)
+                .filter(|&m| m != 0)
+                .unwrap_or(allowed_mask);
+            // Select up to 2 lowest logical CPUs (1 physical SMT core or 2 non-SMT cores)
+            // so 1-2 coprocessor threads stay L1/L2 warm without starving title workers.
+            let mut rem = domain;
+            let mut picked = 0usize;
+            for _ in 0..2 {
+                let lsb = rem & rem.wrapping_neg();
+                if lsb == 0 {
+                    break;
+                }
+                picked |= lsb;
+                rem &= !lsb;
+            }
+            (picked != 0 && picked != allowed_mask).then_some(picked)
+        }
+    }
+}
+
+static AUDIO_THREADS_PLACED: AtomicU64 = AtomicU64::new(0);
+static BINK_THREADS_PLACED: AtomicU64 = AtomicU64::new(0);
+
+/// Stage 0 counter of Bink2 decode threads placed onto Tier-2 cores.
+#[allow(dead_code)]
+pub(crate) fn bink_threads_placed() -> u64 {
+    BINK_THREADS_PLACED.load(Relaxed)
+}
+
+/// Stage 0 counter of audio/DSP coprocessor threads configured via `LARP_AUDIO_CORES`.
+#[allow(dead_code)]
+pub(crate) fn audio_threads_placed() -> u64 {
+    AUDIO_THREADS_PLACED.load(Relaxed)
+}
+
+fn process_allowed_mask() -> usize {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) != 0 {
+        allowed
+    } else {
+        0
+    }
+}
+
+/// Places the calling dedicated audio/DSP coprocessor thread according to
+/// `LARP_AUDIO_CORES=fast|primary|all` (`W19Q-2F`).
+pub(crate) fn audio_coproc_thread(pool: &'static str) {
+    let mode = audio_cores_mode();
+    let allowed = process_allowed_mask();
+    let mask = select_audio_cores_mask(mode, bound_to(), allowed);
+    let n = AUDIO_THREADS_PLACED.fetch_add(1, Relaxed) + 1;
+    if let Some(mask) = mask {
+        let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+        let before = set(current_thread(), mask);
+        static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if before != 0 && !said.contains(&pool) {
+            said.push(pool);
+            tracing::info!(
+                pool,
+                ?mode,
+                before = listed(before as u64),
+                now = listed(mask as u64),
+                audio_threads_placed = n,
+                "audio cores: pinned coprocessor worker (LARP_AUDIO_CORES=fast|primary|all)"
+            );
+        }
+    } else if n <= 4 {
+        tracing::debug!(
+            pool,
+            ?mode,
+            audio_threads_placed = n,
+            "audio cores: coprocessor worker running across all allowed CPUs"
+        );
+    }
+}
+
+const PRIORITY_BELOW_NORMAL: i32 = -1;
+const PRIORITY_NORMAL: i32 = 0;
+
+/// Whether `LARP_BINK_TIER2` isolates Bink2 decode threads on Tier-2 cores (default ON).
+fn bink_tier2_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_BINK_TIER2")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn parse_bink_priority(raw: Option<&str>) -> i32 {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("normal" | "0") => PRIORITY_NORMAL,
+        _ => PRIORITY_BELOW_NORMAL,
+    }
+}
+
+fn bink_priority() -> i32 {
+    static PRIO: OnceLock<i32> = OnceLock::new();
+    *PRIO.get_or_init(|| parse_bink_priority(std::env::var("LARP_BINK_PRIORITY").ok().as_deref()))
+}
+
+/// Computes `(affinity_mask, thread_priority)` for a Bink2 Tier-2 decode thread.
+fn bink_decode_thread_policy(
+    enabled: bool,
+    slow_mask: Option<usize>,
+    allowed_mask: usize,
+    priority: i32,
+) -> (Option<usize>, i32) {
+    if !enabled {
+        return (None, PRIORITY_NORMAL);
+    }
+    let mask = slow_mask
+        .map(|m| if allowed_mask != 0 { m & allowed_mask } else { m })
+        .filter(|&m| m != 0 && (allowed_mask == 0 || m != allowed_mask));
+    let clamped = if priority == PRIORITY_NORMAL { PRIORITY_NORMAL } else { PRIORITY_BELOW_NORMAL };
+    (mask, clamped)
+}
+
+thread_local! {
+    static BINK_SPAWN_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII scope marking threads spawned on the current thread inside
+/// `BinkStartAsyncThread` as Bink2 Tier-2 decode threads.
+pub(crate) struct BinkSpawnScope;
+
+impl BinkSpawnScope {
+    pub(crate) fn enter() -> Self {
+        BINK_SPAWN_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for BinkSpawnScope {
+    fn drop(&mut self) {
+        BINK_SPAWN_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+fn in_bink_spawn_scope() -> bool {
+    BINK_SPAWN_DEPTH.with(|d| d.get() > 0)
+}
+
+#[cfg(windows)]
+fn is_bink_module_address(addr: usize) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    let mut module = std::ptr::null_mut();
+    // SAFETY: `UNCHANGED_REFCOUNT` does not take ownership of `module`; `addr` is a code pointer.
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            addr as *const u16,
+            &mut module,
+        )
+    };
+    if ok == 0 || module.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 260];
+    // SAFETY: `module` is a loaded module handle valid during `CreateThread`.
+    let len = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len > buf.len() {
+        return false;
+    }
+    let path = String::from_utf16_lossy(&buf[..len]);
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+    file.len() >= 4 && file[..4].eq_ignore_ascii_case("bink")
+}
+
+#[cfg(not(windows))]
+fn is_bink_module_address(_addr: usize) -> bool {
+    false
+}
+
+/// Places a Bink2 async decode thread onto Tier-2 CCD1/E-cores at
+/// `BELOW_NORMAL` (or `NORMAL` with `LARP_BINK_PRIORITY=normal`) so in-world
+/// TV/billboard/phone videos never preempt RAGE Tier-1 render recorders.
+/// Returns `true` if Tier-2 placement policy was applied.
+pub(crate) fn place_bink_decode_thread(thread: *mut c_void, label: &'static str) -> bool {
+    if thread.is_null() || !bink_tier2_enabled() {
+        return false;
+    }
+    let allowed = process_allowed_mask();
+    let (mask, prio) = bink_decode_thread_policy(true, slow_cores(), allowed, bink_priority());
+    let set_aff = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let set_prio = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let aff_ok = mask.is_none_or(|m| set_aff(thread, m) != 0);
+    let prio_ok = set_prio(thread, prio) != 0;
+    let placed_count = BINK_THREADS_PLACED.fetch_add(1, Relaxed) + 1;
+    if placed_count <= 4 || placed_count.is_power_of_two() {
+        tracing::info!(
+            label,
+            bink_threads_placed = placed_count,
+            tier2_mask = mask.map(|m| listed(m as u64)).unwrap_or_else(|| "all".into()),
+            priority = prio,
+            aff_ok,
+            prio_ok,
+            "bink: placed decode thread on Tier-2 cores (LARP_BINK_TIER2=0 disables)"
+        );
+    }
+    aff_ok && prio_ok
+}
+
 /// Pins the calling bulk worker thread of `pool` to E-cores (`slow_cores()`)
 /// according to `LARP_BULK_CORES` (default `after_warm`). Zero cost once pinned
 /// or on non-hybrid CPUs.
@@ -1331,7 +1591,9 @@ pub extern "system" fn CreateThread(
             },
         )
     };
-    if bound_to().is_none() && !recordside::on() {
+    let is_bink_thread = bink_tier2_enabled()
+        && (in_bink_spawn_scope() || is_bink_module_address(original.0));
+    if bound_to().is_none() && !recordside::on() && !is_bink_thread {
         let thread = spawn_retried(flags);
         if thread.is_null() {
             free_wrapped(wrapped);
@@ -1346,17 +1608,22 @@ pub extern "system" fn CreateThread(
         return thread;
     }
     record_thread_entry(thread, original.0 as *const c_void, original.1 as *mut c_void);
-    let class = if recordside::on() {
-        let c = recordside::title_class(original.0, original.1);
-        recordside::register(thread, c);
-        Some(c)
+    if is_bink_thread {
+        let label = if in_bink_spawn_scope() { "bink-async" } else { "bink-dll" };
+        let _ = place_bink_decode_thread(thread, label);
     } else {
-        None
-    };
-    if let Some(mask) = class.and_then(recordside::live_mask) {
-        bind_mask(thread, Side::Title, mask);
-    } else {
-        bind(thread, Side::Title);
+        let class = if recordside::on() {
+            let c = recordside::title_class(original.0, original.1);
+            recordside::register(thread, c);
+            Some(c)
+        } else {
+            None
+        };
+        if let Some(mask) = class.and_then(recordside::live_mask) {
+            bind_mask(thread, Side::Title, mask);
+        } else {
+            bind(thread, Side::Title);
+        }
     }
     let mut resume_error = 0u32;
     if !resume_created_thread(
@@ -2064,5 +2331,48 @@ mod tests {
         assert!(fast_l3_coverage_ok(&[(16 << 20, 0x00ff)], 0x00ff));
         assert!(!fast_l3_coverage_ok(&[(0, 0x00ff)], 0x00ff));
         assert!(!fast_l3_coverage_ok(&[(16 << 20, 0x000f), (8 << 20, 0x00f0)], 0x00ff));
+    }
+
+    #[test]
+    fn audio_cores_and_bink_tier2_placement_policies() {
+        use super::{
+            AudioCores, PRIORITY_BELOW_NORMAL, PRIORITY_NORMAL, bink_decode_thread_policy,
+            parse_audio_cores, parse_bink_priority, select_audio_cores_mask,
+        };
+        assert_eq!(parse_audio_cores(None), AudioCores::Fast);
+        assert_eq!(parse_audio_cores(Some("fast")), AudioCores::Fast);
+        assert_eq!(parse_audio_cores(Some("PRIMARY")), AudioCores::Primary);
+        assert_eq!(parse_audio_cores(Some("all")), AudioCores::All);
+        assert_eq!(parse_audio_cores(Some("0")), AudioCores::All);
+
+        // Hybrid 8P (0x00FF) + 8E (0xFF00) host (allowed = 0xFFFF).
+        assert_eq!(select_audio_cores_mask(AudioCores::All, Some(0x00FF), 0xFFFF), None);
+        assert_eq!(select_audio_cores_mask(AudioCores::Fast, Some(0x00FF), 0xFFFF), Some(0x00FF));
+        assert_eq!(select_audio_cores_mask(AudioCores::Primary, Some(0x00FF), 0xFFFF), Some(0x0003));
+        // Uniform host (fast_mask = None).
+        assert_eq!(select_audio_cores_mask(AudioCores::Fast, None, 0xFFFF), None);
+        assert_eq!(select_audio_cores_mask(AudioCores::Primary, None, 0xFFFF), Some(0x0003));
+        // Narrow 2-CPU host: Primary matches allowed so returns None (no redundant pin).
+        assert_eq!(select_audio_cores_mask(AudioCores::Primary, None, 0x0003), None);
+
+        // Bink2 Tier-2 policy: routes onto slow_mask at BELOW_NORMAL by default, NORMAL on override.
+        assert_eq!(parse_bink_priority(None), PRIORITY_BELOW_NORMAL);
+        assert_eq!(parse_bink_priority(Some("normal")), PRIORITY_NORMAL);
+        assert_eq!(
+            bink_decode_thread_policy(true, Some(0xFF00), 0xFFFF, PRIORITY_BELOW_NORMAL),
+            (Some(0xFF00), PRIORITY_BELOW_NORMAL)
+        );
+        assert_eq!(
+            bink_decode_thread_policy(true, None, 0xFFFF, PRIORITY_NORMAL),
+            (None, PRIORITY_NORMAL)
+        );
+        assert_eq!(
+            bink_decode_thread_policy(false, Some(0xFF00), 0xFFFF, PRIORITY_BELOW_NORMAL),
+            (None, PRIORITY_NORMAL)
+        );
+        assert_eq!(
+            bink_decode_thread_policy(true, Some(0xFFFF), 0xFFFF, PRIORITY_BELOW_NORMAL),
+            (None, PRIORITY_BELOW_NORMAL)
+        );
     }
 }

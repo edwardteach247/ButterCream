@@ -2535,6 +2535,33 @@ fn write_notification_with(notification: u32, checked: bool) -> bool {
     true
 }
 
+/// Stage 0 audit counter for non-XMA SHAPE commands/units submitted via `AcpHal`.
+static SHAPE_UNHANDLED_UNITS: AtomicU64 = AtomicU64::new(0);
+static SHAPE_UNHANDLED_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// Total unhandled non-XMA SHAPE command/unit submissions seen this session.
+#[allow(dead_code)]
+pub(crate) fn shape_unhandled_units() -> u64 {
+    SHAPE_UNHANDLED_UNITS.load(Ordering::Relaxed)
+}
+
+fn record_unhandled_shape_unit(command: u32) {
+    let total = SHAPE_UNHANDLED_UNITS.fetch_add(1, Ordering::Relaxed) + 1;
+    let is_first = if command < 64 {
+        let bit = 1u64 << command;
+        SHAPE_UNHANDLED_SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0
+    } else {
+        total <= 16
+    };
+    if is_first {
+        tracing::info!(
+            command,
+            shape_unhandled_units = total,
+            "audio SHAPE: unhandled non-XMA unit/command observed"
+        );
+    }
+}
+
 /// Done at once: message registrations take effect, a flowgraph completes
 /// unprocessed, a command with an id is acknowledged, and its notification
 /// word is set.
@@ -2592,6 +2619,7 @@ extern "system" fn submit(
             }
         }
         LOAD_FLOWGRAPH => {
+            record_unhandled_shape_unit(command);
             let mut state = state(this);
             let flowgraph = word(1).unwrap_or(0);
             state.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
@@ -2604,7 +2632,9 @@ extern "system" fn submit(
             }
         }
         _ => {
-            let _ = xma_command(command, word);
+            if !xma_command(command, word) {
+                record_unhandled_shape_unit(command);
+            }
             if id != 0 {
                 let mut state = state(this);
                 let mut done = [0u8; 16];
@@ -3660,5 +3690,13 @@ mod abi {
     fn layouts_match_the_console() {
         assert_layout!(ShapeContexts, 96, { counts: 0, arrays: 24, apu: 72 });
         assert_layout!(Message, 28, { kind: 0, dropped: 4, usec: 8, data: 12 });
+    }
+
+    #[test]
+    fn unhandled_shape_unit_audit_counts_unknown_opcodes() {
+        let before = shape_unhandled_units();
+        record_unhandled_shape_unit(63);
+        record_unhandled_shape_unit(63);
+        assert_eq!(shape_unhandled_units(), before + 2);
     }
 }
