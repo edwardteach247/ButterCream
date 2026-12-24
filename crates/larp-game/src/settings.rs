@@ -401,7 +401,6 @@ const QUALITY_TO_HIGH: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 
 const DIRECTIONAL_SHADOW_QUALITY: &[Choice] = &[c("low", 1.0), c("medium", 0.0), c("high", 2.0), c("ultra", 3.0)];
 /// Normalized `[0.0..=1.0]` float quality scale (values above `1.0` are clamped by the title).
 const UNIT_FLOAT: &[Choice] = &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)];
-const QUALITY_MEDIUM_UP: &[Choice] = &[c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 /// Ray-tracing structure quality also offers level 4 (`ultra+`, `13-larp-rt` / `sov87/larp-rt-ultra`).
 const BVH_QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0), c("ultra+", 4.0)];
 
@@ -1067,8 +1066,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "reflection_resolution",
         page: Page::Picture,
-        label: "Reflection resolution",
-        about: "Ray-traced reflection resolution: half matches the console preset; full traces reflections at the full render size and disables the half-size spatial filter. Costs GPU time; takes effect at the next start.",
+        label: "Reflection resolution (all)",
+        about: "Always use full render resolution (full) instead of console half for all ray-traced reflections: eliminates glossy-floor/glass boiling and disables the half-size spatial filter. Supersedes car-paint-only full-size reflections. Takes effect at the next start.",
         target: Target::ReflectionResolution,
         choices: &[c("half", 0.0), c("full", 1.0)],
         when: When::Start("the title reads its reflection profiles before the game starts"),
@@ -1077,8 +1076,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "full_size_reflections",
         page: Page::Picture,
-        label: "Full-size reflections",
-        about: "At global illumination quality High: car paint reflections traced at full render size instead of half, without the title's upscale; glass and water stay half size. Costs some frame rate. Game build 1.0.2.1 only.",
+        label: "Car-paint full-res reflections",
+        about: "At global illumination quality High: car paint reflections traced at full render size instead of half, without the title's upscale; glass and water stay half size. Superseded when Reflection resolution (all) is set to full. Game build 1.0.2.1 only.",
         target: Target::FullSizeReflections,
         choices: SWITCH,
         when: When::Start("the reflection preset and its hooks are set once, before the title starts"),
@@ -1098,7 +1097,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "graphics",
         page: Page::Picture,
         label: "Graphics",
-        about: "Ultra holds every quality setting of the title that has an ultra level at ultra, and its ray-traced switches on, whatever the Untested page says. Costs frame rate.",
+        about: "Ultra holds every quality setting of the title that has an ultra level (plus terrain virtual textures and alpha shadows at high) at its top tier and its ray-traced switches on, whatever the Untested page says. Keeps upscaling and densities flexible (use LARP_MAX_SETTINGS=1 for full PCMR Max).",
         target: Target::Graphics,
         choices: &[c("default", 0.0), c("ultra", 1.0)],
         when: When::Reset,
@@ -1434,7 +1433,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun: Medium at least when RT is full (Low left blocky shadows).", 0x588, Kind::I32, QUALITY_MEDIUM_UP, When::Now),
+    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun (Low matches stock Series X for max FPS; Medium+ sharpens shadow edges).", 0x588, Kind::I32, QUALITY, When::Now),
     // Boot-time local RT shadow pool is 1 slot at Low vs 33 at Medium+ (`12-funk-larp f4785db`, W11A-21).
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title sizes the local RT shadow pool once at boot (1 slot at Low, 33 at Medium+)")),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Start(PASS_AT_START)),
@@ -1766,5 +1765,20 @@ mod level_tests {
                 assert!(pair[0].1 <= pair[1].0, "offset collision: {pair:?}");
             }
         }
+    }
+
+    #[test]
+    fn rt_directional_shadows_exposes_low_through_ultra() {
+        let rt_sun = SETTINGS
+            .iter()
+            .find(|s| s.key == "rt_directional_shadows")
+            .expect("rt_directional_shadows");
+        assert_eq!(rt_sun.target, field(0x588, Kind::I32));
+        assert_eq!(rt_sun.choices, QUALITY);
+        assert_eq!(
+            rt_sun.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            vec![("low", 0.0), ("medium", 1.0), ("high", 2.0), ("ultra", 3.0)]
+        );
+        assert_eq!(rt_sun.when, super::When::Now);
     }
 }

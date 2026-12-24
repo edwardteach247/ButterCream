@@ -104,6 +104,53 @@ pub(crate) fn poll_temps() {
     }
 }
 
+/// Structured snapshot of cached NVML GPU telemetry for the modernized F9 Full dashboard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GpuSnapshot {
+    pub(crate) busy_pct: Option<u32>,
+    pub(crate) temp_c: Option<u32>,
+    pub(crate) fan_pct: Option<u32>,
+    pub(crate) power_w: Option<u32>,
+    pub(crate) power_limit_pct: Option<u32>,
+    pub(crate) graphics_mhz: Option<u32>,
+    pub(crate) memory_mhz: Option<u32>,
+}
+
+/// Returns the latest fresh cached NVML telemetry snapshot (and keeps the 1 Hz sampler awake).
+pub(crate) fn snapshot() -> Option<GpuSnapshot> {
+    let now = Instant::now();
+    let reading = {
+        let mut s = shared();
+        s.asked = Some(now);
+        match s.card {
+            Card::Looking | Card::Absent => None,
+            Card::Read(last) => recent(last, now),
+        }
+    };
+    if let Some(thread) = THREAD.get_or_init(start) {
+        thread.unpark();
+    }
+    reading.map(|r| GpuSnapshot {
+        busy_pct: r.busy,
+        temp_c: r.temperature,
+        fan_pct: r.fan,
+        power_w: r.power_mw.map(|mw| mw.saturating_add(500) / 1000),
+        power_limit_pct: share(r.power_mw, r.limit_mw),
+        graphics_mhz: r.graphics_mhz,
+        memory_mhz: r.memory_mhz,
+    })
+}
+
+/// Returns the latest cached NVML GPU utilization percent without spawning or waking if already idle.
+pub(crate) fn cached_busy_pct() -> Option<u32> {
+    let now = Instant::now();
+    let s = shared();
+    match s.card {
+        Card::Read(last) => recent(last, now)?.busy,
+        Card::Looking | Card::Absent => None,
+    }
+}
+
 pub(crate) fn lines() -> Vec<(&'static str, String)> {
     let now = Instant::now();
     let reading = {

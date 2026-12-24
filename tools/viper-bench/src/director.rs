@@ -120,6 +120,13 @@ enum State {
 #[derive(Default)]
 struct ChaosRuntime {
     active: bool,
+    det_mode: bool,
+    tick_interval: u32,
+    setup_start_ms: u64,
+    models_finalized: bool,
+    steady_ticks: u32,
+    last_wave_tick: Option<u32>,
+    smoke_logged: bool,
     center: Vec3,
     requested_models: Vec<Model>,
     loaded_models: Vec<Model>,
@@ -432,9 +439,12 @@ impl Director {
         }
     }
 
-    fn prepare_chaos_models(&mut self, g: &Game<'_>) {
+    fn prepare_chaos_models(&mut self, g: &Game<'_>, scene: &SceneSpec, now: u64) {
         self.chaos = ChaosRuntime::default();
         self.chaos.active = true;
+        self.chaos.det_mode = scene.chaos_tick_interval.is_some();
+        self.chaos.tick_interval = scene.chaos_tick_interval.unwrap_or(0);
+        self.chaos.setup_start_ms = now;
 
         // Request curated street car models so they stream during Teleporting + StreamingBurst.
         for q in CHAOS_CAR_QUERIES {
@@ -483,7 +493,41 @@ impl Director {
         snap_to_street(g, raw, self.target_pos.z)
     }
 
-    fn refresh_loaded_car_models(&mut self, g: &Game<'_>) {
+    fn refresh_loaded_car_models(&mut self, g: &Game<'_>, scene_id: &str, now: u64) {
+        if self.chaos.det_mode {
+            if self.chaos.models_finalized {
+                return;
+            }
+            let ready_count = self
+                .chaos
+                .requested_models
+                .iter()
+                .filter(|&&m| g.is_model_loaded(m).unwrap_or(false))
+                .count();
+            let all_ready = !self.chaos.requested_models.is_empty()
+                && ready_count == self.chaos.requested_models.len();
+            let timed_out = now.saturating_sub(self.chaos.setup_start_ms) >= 5_000;
+            if !all_ready && !timed_out {
+                return;
+            }
+            self.chaos.loaded_models.clear();
+            for &m in &self.chaos.requested_models {
+                if g.is_model_loaded(m).unwrap_or(false) {
+                    self.chaos.loaded_models.push(m);
+                }
+            }
+            if !self.chaos.loaded_models.is_empty() || timed_out {
+                self.chaos.models_finalized = true;
+                viper::log!(
+                    "viper_bench: chaos_models scene={} det=true loaded={}/{} wait_ms={}",
+                    scene_id,
+                    self.chaos.loaded_models.len(),
+                    self.chaos.requested_models.len(),
+                    now.saturating_sub(self.chaos.setup_start_ms)
+                );
+            }
+            return;
+        }
         // Re-scan only while we have fewer than 4 ready models, avoiding per-tick pool scans.
         if self.chaos.loaded_models.len() >= 4 {
             return;
@@ -515,14 +559,14 @@ impl Director {
         }
     }
 
-    fn spawn_chaos_cars_step(&mut self, g: &Game<'_>, chaos_spec: ChaosSpec, anchor: Vec3, now: u64, max_this_tick: u32) {
+    fn spawn_chaos_cars_step(&mut self, g: &Game<'_>, scene_id: &str, chaos_spec: ChaosSpec, anchor: Vec3, now: u64, max_this_tick: u32) {
         if self.chaos.cars_spawned >= chaos_spec.car_count {
             return;
         }
-        if now.saturating_sub(self.chaos.last_spawn_ms) < 90 {
+        if !self.chaos.det_mode && now.saturating_sub(self.chaos.last_spawn_ms) < 90 {
             return;
         }
-        self.refresh_loaded_car_models(g);
+        self.refresh_loaded_car_models(g, scene_id, now);
         if self.chaos.loaded_models.is_empty() {
             return;
         }
@@ -566,13 +610,50 @@ impl Director {
         }
     }
 
-    fn trigger_chaos_wave_if_due(&mut self, g: &Game<'_>, chaos_spec: ChaosSpec, active_center: Vec3, now: u64) {
-        if !self.chaos.active || self.chaos.waves_fired >= chaos_spec.waves {
+    fn trigger_chaos_wave_if_due(&mut self, g: &Game<'_>, scene_id: &str, chaos_spec: ChaosSpec, active_center: Vec3, now: u64) {
+        if !self.chaos.active {
             return;
         }
-        let interval = u64::from(chaos_spec.interval_ms.max(400));
-        if self.chaos.waves_fired > 0 && now.saturating_sub(self.chaos.last_wave_ms) < interval {
-            return;
+        if self.chaos.det_mode {
+            self.chaos.steady_ticks = self.chaos.steady_ticks.saturating_add(1);
+            if self.chaos.waves_fired >= chaos_spec.waves {
+                if !self.chaos.smoke_logged {
+                    if let Some(last_t) = self.chaos.last_wave_tick {
+                        if self.chaos.steady_ticks.saturating_sub(last_t) >= (self.chaos.tick_interval / 2).max(15) {
+                            self.chaos.smoke_logged = true;
+                            viper::log!(
+                                "viper_bench: chaos_smoke scene={} wave={} tick={} det=true explosions={} fires={} cars={}",
+                                scene_id,
+                                self.chaos.waves_fired.saturating_sub(1),
+                                self.chaos.steady_ticks,
+                                self.chaos.explosions_fired,
+                                self.chaos.fires_started,
+                                self.chaos.spawned_handles.len()
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+            let due = if self.chaos.waves_fired == 0 {
+                self.chaos.steady_ticks == 1
+            } else {
+                self.chaos
+                    .last_wave_tick
+                    .is_some_and(|last_t| self.chaos.steady_ticks.saturating_sub(last_t) >= self.chaos.tick_interval)
+            };
+            if !due {
+                return;
+            }
+            self.chaos.last_wave_tick = Some(self.chaos.steady_ticks);
+        } else {
+            if self.chaos.waves_fired >= chaos_spec.waves {
+                return;
+            }
+            let interval = u64::from(chaos_spec.interval_ms.max(400));
+            if self.chaos.waves_fired > 0 && now.saturating_sub(self.chaos.last_wave_ms) < interval {
+                return;
+            }
         }
         self.chaos.last_wave_ms = now;
         let w = self.chaos.waves_fired;
@@ -634,6 +715,19 @@ impl Director {
                 self.chaos.fires_started += 1;
             }
         }
+
+        viper::log!(
+            "viper_bench: chaos_wave scene={} wave={} tick={} det={} kinds={},{} explosions={} fires={} cars={}",
+            scene_id,
+            w,
+            self.chaos.steady_ticks,
+            self.chaos.det_mode,
+            kind_a,
+            kind_b,
+            self.chaos.explosions_fired,
+            self.chaos.fires_started,
+            self.chaos.spawned_handles.len()
+        );
     }
 
     fn look_camera_pose(&self, g: &Game<'_>, scene: &SceneSpec) -> Option<(Vec3, Rotation)> {
@@ -755,6 +849,7 @@ impl Director {
         let _ = g.set_traffic_density(None);
         let _ = g.set_parked_vehicle_density(None);
         if let Ok(me) = g.player() {
+            let _ = me.entity().reset_alpha();
             let _ = me.set_invincible(false);
             let _ = me.set_proof(DamageType::EXPLOSION, false);
             let _ = me.set_proof(DamageType::FIRE, false);
@@ -850,6 +945,11 @@ impl Director {
                 let sc = self.scenes.len() as u32;
                 let idx = self.scene_idx as u32;
                 if let Ok(me) = g.player() {
+                    if scene.hide_player {
+                        let _ = me.entity().set_alpha(0);
+                    } else {
+                        let _ = me.entity().reset_alpha();
+                    }
                     let _ = me.set_invincible(true);
                     let _ = me.set_proof(DamageType::EXPLOSION, true);
                     let _ = me.set_proof(DamageType::FIRE, true);
@@ -870,7 +970,7 @@ impl Director {
                 }
 
                 if scene.chaos.is_some() {
-                    self.prepare_chaos_models(g);
+                    self.prepare_chaos_models(g, &scene, now);
                 }
 
                 let cur_pos = g.player().and_then(|p| p.position()).unwrap_or(self.spawn_origin.unwrap_or(Vec3::ZERO));
@@ -985,8 +1085,17 @@ impl Director {
                     }
                 }
 
-                let ground_hit = g
-                    .raycast(
+                let ground_hit = if scene.exact_z {
+                    g.raycast(
+                        self.target_pos + Vec3::new(0.0, 0.0, 1.0),
+                        self.target_pos - Vec3::new(0.0, 0.0, 2.5),
+                        Hits::MAP,
+                        None,
+                    )
+                    .ok()
+                    .flatten()
+                } else {
+                    g.raycast(
                         self.target_pos + Vec3::new(0.0, 0.0, 25.0),
                         self.target_pos - Vec3::new(0.0, 0.0, 25.0),
                         Hits::MAP,
@@ -1003,10 +1112,16 @@ impl Director {
                         )
                         .ok()
                         .flatten()
-                    });
+                    })
+                };
                 let ground_ok = ground_hit.is_some();
                 if (ground_ok && elapsed >= 2000 && away < 15.0) || elapsed >= 10_000 {
-                    if let Some(hit) = ground_hit {
+                    if scene.exact_z {
+                        if let Ok(me) = g.player() {
+                            let _ = me.teleport(self.target_pos);
+                            let _ = me.entity().set_velocity(Vec3::ZERO);
+                        }
+                    } else if let Some(hit) = ground_hit {
                         self.target_pos.z = hit.position.z;
                         if let Ok(me) = g.player() {
                             let _ = me.teleport(self.target_pos + Vec3::new(0.0, 0.0, 0.5));
@@ -1104,7 +1219,7 @@ impl Director {
                     } else {
                         cs
                     };
-                    self.spawn_chaos_cars_step(g, initial_cap, self.chaos.center, now, 1);
+                    self.spawn_chaos_cars_step(g, &scene.id, initial_cap, self.chaos.center, now, 1);
                 }
                 if now.saturating_sub(self.phase_start_ms) >= u64::from(scene.burst_s) * 1000 {
                     self.phase_start_ms = now;
@@ -1132,7 +1247,7 @@ impl Director {
                     } else {
                         cs
                     };
-                    self.spawn_chaos_cars_step(g, initial_cap, self.chaos.center, now, 1);
+                    self.spawn_chaos_cars_step(g, &scene.id, initial_cap, self.chaos.center, now, 1);
                 }
                 if now.saturating_sub(self.phase_start_ms) >= u64::from(scene.settle_s) * 1000 {
                     self.snapshot_telemetry(g, share, self.target_pos, scene.weather_hash);
@@ -1161,10 +1276,22 @@ impl Director {
                     } else {
                         cs
                     };
-                    self.spawn_chaos_cars_step(g, cap, self.chaos.center, now, 1);
-                    self.trigger_chaos_wave_if_due(g, cs, self.chaos.center, now);
+                    self.spawn_chaos_cars_step(g, &scene.id, cap, self.chaos.center, now, 1);
+                    self.trigger_chaos_wave_if_due(g, &scene.id, cs, self.chaos.center, now);
                 }
-                if now.saturating_sub(self.phase_start_ms) >= u64::from(scene.steady_s) * 1000 {
+                let elapsed_ms = now.saturating_sub(self.phase_start_ms);
+                let det_steady_done = self.chaos.det_mode
+                    && scene.pan_s == 0
+                    && scene.chaos.is_some_and(|cs| {
+                        self.chaos.waves_fired >= cs.waves
+                            && self.chaos.smoke_logged
+                            && self.chaos.last_wave_tick.is_some_and(|last_t| {
+                                self.chaos.steady_ticks.saturating_sub(last_t)
+                                    >= self.chaos.tick_interval.saturating_mul(3) / 2
+                            })
+                    })
+                    && elapsed_ms >= 3_000;
+                if det_steady_done || elapsed_ms >= u64::from(scene.steady_s) * 1000 {
                     if scene.pan_s == 0 || scene.cam_mode == CamMode::Static {
                         self.destroy_camera(g);
                         self.scene_idx += 1;
@@ -1356,7 +1483,7 @@ impl Director {
                                 self.chaos.center = active_chaos_center;
                             }
                             if self.chaos.glide_ambush_done {
-                                self.spawn_chaos_cars_step(g, cs, self.chaos.center, now, 1);
+                                self.spawn_chaos_cars_step(g, &scene.id, cs, self.chaos.center, now, 1);
                             }
                         }
                     }
@@ -1428,7 +1555,7 @@ impl Director {
                                 self.chaos.center = active_chaos_center;
                             }
                             if self.chaos.glide_ambush_done {
-                                self.spawn_chaos_cars_step(g, cs, self.chaos.center, now, 1);
+                                self.spawn_chaos_cars_step(g, &scene.id, cs, self.chaos.center, now, 1);
                             }
                         }
                     }
@@ -1464,7 +1591,7 @@ impl Director {
                 }
 
                 if let Some(cs) = scene.chaos {
-                    self.trigger_chaos_wave_if_due(g, cs, active_chaos_center, now);
+                    self.trigger_chaos_wave_if_due(g, &scene.id, cs, active_chaos_center, now);
                 }
 
                 if done_pan {

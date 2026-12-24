@@ -1212,6 +1212,7 @@ impl Pending {
         );
         let manifest_skip = decision == super::manifest::Warm::Skip;
         let skip = defer || manifest_skip;
+        let late_t0 = gameplay_live().then(Instant::now);
         let warmed = warm_or_make(
             skip,
             || {
@@ -1243,7 +1244,7 @@ impl Pending {
             },
             || {
                 forget_described();
-                let made = host();
+                let (made, _) = super::blobs::unless_on_disk(false, host);
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
                     super::manifest::note(&self.key, scope, name, super::samplers::take_run_own());
@@ -1262,6 +1263,23 @@ impl Pending {
             return;
         }
         let made = warmed.unwrap();
+        if let Some(t0) = late_t0 {
+            let elapsed = t0.elapsed();
+            let from_blob = super::blobs::last_loaded();
+            if should_log_late_compile(true, elapsed, from_blob) {
+                tracing::info!(
+                    pipeline = %self.key,
+                    stage = %late_compile_stage(&self.shaders),
+                    hashes = %late_compile_hashes(&self.shaders),
+                    elapsed_ms = format_args!("{:.2}", elapsed.as_secs_f64() * 1e3),
+                    source = late_compile_source(cached_on_disk, from_blob),
+                    on_demand = self.asked.load(Ordering::Relaxed) != u64::MAX,
+                    made_here = !on_worker(),
+                    ok = made.is_some(),
+                    "pipeline: late in-world compile"
+                );
+            }
+        }
         if made.is_none() && OUT_OF_MEMORY.take() && self.out_of_memory.load(Ordering::Relaxed) < MOST_RETRIES {
             let tries = self.out_of_memory.fetch_add(1, Ordering::Relaxed) + 1;
             let wait = retry_frames(tries);
@@ -2804,6 +2822,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         };
         let rts = p.graphics_state().map_or(0, |g| g.targets.NumRenderTargets);
         tracing::info!(
+            pipeline = %p.key(),
+            stage = %late_compile_stage(&p.shaders),
             ms = waited.as_millis() as u64,
             kind,
             rts,
@@ -9018,6 +9038,63 @@ pub fn preload_done(made: u64) -> ! {
     std::process::exit(0);
 }
 
+/// Minimum duration for logging an in-world cached blob load at `info!`.
+const LATE_COMPILE_BLOB_LOG_MIN: Duration = Duration::from_millis(5);
+
+#[inline]
+fn should_log_late_compile(in_world: bool, elapsed: Duration, from_blob: bool) -> bool {
+    in_world && (!from_blob || elapsed >= LATE_COMPILE_BLOB_LOG_MIN)
+}
+
+#[inline]
+fn late_compile_source(cached_on_disk: bool, from_blob: bool) -> &'static str {
+    if from_blob {
+        "blob_hit"
+    } else if cached_on_disk {
+        "blob_refused_driver_compile"
+    } else {
+        "blob_miss_driver_compile"
+    }
+}
+
+fn late_compile_stage(shaders: &[Arc<Shader>]) -> String {
+    match shaders {
+        [s] if s.stage == "compute" => "compute".to_owned(),
+        [s] if s.stage == "vertex" => "vertex".to_owned(),
+        [s] if s.stage == "pixel" => "pixel".to_owned(),
+        [s] if s.stage == "mesh" => "mesh".to_owned(),
+        [a, b] if a.stage == "vertex" && b.stage == "pixel" => "vs+ps".to_owned(),
+        [a, b] if a.stage == "mesh" && b.stage == "pixel" => "ms+ps".to_owned(),
+        _ => {
+            let mut out = String::new();
+            for (i, s) in shaders.iter().enumerate() {
+                if i != 0 {
+                    out.push('+');
+                }
+                out.push_str(match s.stage {
+                    "vertex" => "vs",
+                    "pixel" => "ps",
+                    "compute" => "cs",
+                    "mesh" => "ms",
+                    other => other,
+                });
+            }
+            out
+        }
+    }
+}
+
+fn late_compile_hashes(shaders: &[Arc<Shader>]) -> String {
+    let mut out = String::new();
+    for (i, s) in shaders.iter().enumerate() {
+        if i != 0 {
+            out.push(',');
+        }
+        out.push_str(&s.hash);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10691,5 +10768,25 @@ mod tests {
         assert!(post_hold_stall_due(false, true, 1760, Duration::from_secs(30), POST_HOLD_STALL_FIRST));
         assert!(!post_hold_stall_due(false, true, 1760, Duration::from_secs(89), POST_HOLD_STALL_FIRST + POST_HOLD_STALL_REPEAT));
         assert!(post_hold_stall_due(false, true, 1760, Duration::from_secs(90), POST_HOLD_STALL_FIRST + POST_HOLD_STALL_REPEAT));
+    }
+
+    #[test]
+    fn late_compile_log_predicate_and_labels() {
+        assert!(!should_log_late_compile(false, Duration::from_secs(1), false));
+        assert!(!should_log_late_compile(false, Duration::from_secs(1), true));
+        assert!(!should_log_late_compile(true, Duration::from_millis(4), true));
+        assert!(should_log_late_compile(true, Duration::from_millis(5), true));
+        assert!(should_log_late_compile(true, Duration::from_millis(1), false));
+        assert_eq!(late_compile_source(true, true), "blob_hit");
+        assert_eq!(late_compile_source(false, true), "blob_hit");
+        assert_eq!(late_compile_source(false, false), "blob_miss_driver_compile");
+        assert_eq!(late_compile_source(true, false), "blob_refused_driver_compile");
+
+        let cs = test_shader("compute", "34fb51b8a0312e82");
+        let vs = test_shader("vertex", "1111222233334444");
+        let ps = test_shader("pixel", "5555666677778888");
+        assert_eq!(late_compile_stage(&[cs.clone()]), "compute");
+        assert_eq!(late_compile_stage(&[vs.clone(), ps.clone()]), "vs+ps");
+        assert_eq!(late_compile_hashes(&[vs.clone(), ps.clone()]), format!("{},{}", vs.hash, ps.hash));
     }
 }

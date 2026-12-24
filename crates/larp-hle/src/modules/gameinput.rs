@@ -1415,7 +1415,7 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 /// - **F9 + Arrows**: snaps F9 overlay corner (tl/tr/bl/br).
 /// - **F9 + Plus / Minus**: scales F9 overlay up / down.
 /// - **F9 + R**: resets 1% / 0.1% low history.
-/// - **F2**: toggles Live Bottleneck Advisor.
+/// - **F2**: toggles Live Bottleneck Advisor (or opens `larp-native` key-rebind panel when active; **Shift + F2** toggles Advisor while `larp-native` is active).
 /// - **F12**: saves non-blocking SDR `.png` / HDR `.jxr` screenshot.
 /// - **Shift + F11** (or plain **F11** when no trainer menu is active): starts/stops a 10 s in-game profile capture.
 /// - **Shift + 2**: copies non-blocking screenshot (`CF_DIB`) to clipboard.
@@ -1457,10 +1457,11 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     static CHORD_EDGE: [AtomicBool; 7] = [const { AtomicBool::new(false) }; 7];
 
     let has = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+    let shift = has(SHIFT) || has(LSHIFT) || has(RSHIFT);
 
-    // F2 Live Bottleneck Advisor
-    let f2 = has(F2);
-    if F2_HELD.swap(f2, Ordering::Relaxed) != f2 && f2 {
+    // F2 Live Bottleneck Advisor (yield plain F2 to `larp-native`'s binding panel when active; Shift+F2 stays available)
+    let advisor_key = has(F2) && (shift || (!crate::native::enabled() && !crate::native::phone_only()));
+    if F2_HELD.swap(advisor_key, Ordering::Relaxed) != advisor_key && advisor_key {
         larp_gpu::overlay::perf::toggle_advisor();
     }
 
@@ -1479,7 +1480,6 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     }
 
     // Shift+2 clipboard screenshot (CF_DIB)
-    let shift = has(SHIFT) || has(LSHIFT) || has(RSHIFT);
     let clip = shift && has(KEY_2);
     if CLIP_HELD.swap(clip, Ordering::Relaxed) != clip && clip {
         larp_gpu::screenshot::ask_clipboard();
@@ -1546,8 +1546,10 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         }
     }
 
+    let panel_owns_f2 = crate::native::enabled() || crate::native::phone_only();
     keys.retain(|k| {
-        !matches!(k.virtual_key, F2 | F9 | F12)
+        !matches!(k.virtual_key, F9 | F12)
+            && !(k.virtual_key == F2 && (shift || !panel_owns_f2))
             && !(nr_loaded && k.virtual_key == F6)
             && !(clip && k.virtual_key == KEY_2)
             && !(spot && k.virtual_key == KEY_3)
@@ -1711,6 +1713,20 @@ fn menu_input(
     }
     if taken {
         return (true, pads, keys);
+    }
+    // Wire the Berry Espresso F2 native-controls binding panel (`larp-native`) when F10 is closed.
+    // Plain F2 toggles the panel; Shift+F2 stays reserved for the Live Bottleneck Advisor.
+    if !menu::is_open() && (crate::native::enabled() || crate::native::phone_only()) {
+        let shift = keys
+            .iter()
+            .any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1));
+        let mut panel_held = held & !menu::TOGGLE;
+        if !shift && keys.iter().any(|k| k.virtual_key == crate::native::menu_key()) {
+            panel_held |= menu::TOGGLE;
+        }
+        if crate::settings::panel::poll(panel_held, raw_vks) {
+            return (true, pads, keys);
+        }
     }
     if HELD_AT_CLOSE_ACTIVE.load(Ordering::Acquire) {
         let mut held_at_close = lock(&HELD_AT_CLOSE);
@@ -2696,6 +2712,7 @@ mod viper_chord {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Cfg {
         start_select: bool,
+        pad_menu_hold_ms: Option<u64>,
         menu_key: Option<MenuKey>,
     }
 
@@ -2798,6 +2815,7 @@ mod viper_chord {
         let mut section = String::new();
         let mut pad_menu = true;
         let mut start_select = false;
+        let mut pad_menu_hold_ms = None;
         let mut menu_seen = false;
         let mut menu_key = Some(MenuKey { vk: 0x73, ctrl: false, shift: false, alt: false }); // F4
         for raw in text.lines() {
@@ -2814,8 +2832,17 @@ mod viper_chord {
             let Some((k, v)) = line.split_once('=') else { continue };
             let key = k.trim().to_ascii_lowercase();
             let val = strip_toml_value(v);
-            if section == "viper" || section.is_empty() {
-                match key.as_str() {
+            let is_keys_menu = key == "keys.menu" || (section == "keys" && key == "menu");
+            if is_keys_menu {
+                menu_seen = true;
+                menu_key = parse_menu_key(&val);
+                continue;
+            }
+            let viper_key = key.strip_prefix("viper.").or_else(|| {
+                (section == "viper" || section.is_empty()).then_some(key.as_str())
+            });
+            if let Some(vk) = viper_key {
+                match vk {
                     "pad_menu" => {
                         pad_menu = matches!(
                             val.to_ascii_lowercase().as_str(),
@@ -2823,15 +2850,17 @@ mod viper_chord {
                         );
                     }
                     "pad_menu_chord" => start_select = chord_is_view_menu(&val),
+                    "pad_menu_hold_ms" => {
+                        if let Ok(ms) = val.parse::<u64>() {
+                            pad_menu_hold_ms = Some(ms);
+                        }
+                    }
                     _ => {}
                 }
-            } else if section == "keys" && key == "menu" {
-                menu_seen = true;
-                menu_key = parse_menu_key(&val);
             }
         }
         let _ = menu_seen;
-        Cfg { start_select: pad_menu && start_select, menu_key }
+        Cfg { start_select: pad_menu && start_select, pad_menu_hold_ms, menu_key }
     }
 
     fn viper_toml_candidates(
@@ -2855,24 +2884,49 @@ mod viper_chord {
     fn load_cfg() -> Cfg {
         let home = std::env::var_os("VIPER_HOME");
         let exe = std::env::current_exe().ok();
-        for path in viper_toml_candidates(home.as_deref(), exe.as_deref()) {
-            if let Ok(text) = std::fs::read_to_string(&path) {
+        let candidates = viper_toml_candidates(home.as_deref(), exe.as_deref());
+        for path in &candidates {
+            if let Ok(text) = std::fs::read_to_string(path) {
                 let cfg = parse_viper_toml(&text);
                 tracing::info!(
                     path = %path.display(),
                     start_select = cfg.start_select,
+                    pad_menu_hold_ms = ?cfg.pad_menu_hold_ms,
                     menu_vk = ?cfg.menu_key.map(|k| k.vk),
                     "input: loaded VIper Start+Select chord config"
                 );
+                if cfg.start_select {
+                    if cfg.pad_menu_hold_ms.unwrap_or(600) > 0 {
+                        tracing::warn!(
+                            pad_menu_hold_ms = cfg.pad_menu_hold_ms.unwrap_or(600),
+                            "input: VIper Start+Select requires holding on XInput pads (set pad_menu_hold_ms = 0 in viper.toml for instant tap)"
+                        );
+                    }
+                    if cfg.menu_key.is_some_and(|k| k.vk == 0x79) {
+                        tracing::warn!(
+                            "input: VIper [keys] menu is bound to F10, which conflicts with ButterCream settings"
+                        );
+                    }
+                    if cfg.menu_key.is_none() {
+                        tracing::warn!(
+                            "input: VIper [keys] menu is unbound; non-XInput pads (e.g. DualSense without SDL3/bus) cannot trigger the menu via Start+Select"
+                        );
+                    }
+                }
                 return cfg;
             }
         }
-        Cfg { start_select: false, menu_key: None }
+        let searched: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
+        tracing::warn!(
+            searched = %searched.join("; "),
+            "input: VIper is loaded but no viper.toml was found; Start+Select chord bridge disabled"
+        );
+        Cfg { start_select: false, pad_menu_hold_ms: None, menu_key: None }
     }
 
     fn cfg() -> Cfg {
         if !larp_loader::viper_loaded() {
-            return Cfg { start_select: false, menu_key: None };
+            return Cfg { start_select: false, pad_menu_hold_ms: None, menu_key: None };
         }
         static CFG: OnceLock<Cfg> = OnceLock::new();
         *CFG.get_or_init(load_cfg)
@@ -2883,7 +2937,9 @@ mod viper_chord {
     }
 
     #[cfg(windows)]
-    const KEYUP_HOLD: Duration = Duration::from_millis(50);
+    // 120 ms spans multiple frames even at 10-20 FPS or shader hitches so VIper's
+    // GetAsyncKeyState poll reliably observes the synthetic menu key tap on non-XInput pads.
+    const KEYUP_HOLD: Duration = Duration::from_millis(120);
 
     #[cfg(windows)]
     static PENDING_KEYUP: std::sync::Mutex<Option<(MenuKey, Instant)>> = std::sync::Mutex::new(None);
@@ -2907,14 +2963,23 @@ mod viper_chord {
     #[cfg(windows)]
     fn send_key(key: MenuKey, up: bool) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
+            MapVirtualKeyW, SendInput,
         };
         let flags = if up { KEYEVENTF_KEYUP } else { 0 };
-        let make = |vk: u16, f: u32| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: f, time: 0, dwExtraInfo: 0 },
-            },
+        let make = |vk: u16, f: u32| {
+            // SAFETY: pure Win32 VK->scan-code lookup with no aliasing.
+            let scan = if vk == 0 {
+                0
+            } else {
+                unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16 }
+            };
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: f, time: 0, dwExtraInfo: 0 },
+                },
+            }
         };
         let mut inputs = [make(0, 0); 4];
         let mut n = 0usize;
@@ -2930,8 +2995,17 @@ mod viper_chord {
             if key.ctrl { inputs[n] = make(0x11, flags); n += 1; }
         }
         // SAFETY: stack array of `n` valid `INPUT` keyboard events.
-        unsafe {
-            SendInput(n as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+        let sent = unsafe {
+            SendInput(n as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32)
+        };
+        if sent != n as u32 {
+            tracing::warn!(
+                vk = key.vk,
+                up,
+                sent,
+                expected = n,
+                "input: VIper Start+Select SendInput injected fewer events than expected"
+            );
         }
     }
 
@@ -2952,17 +3026,47 @@ mod viper_chord {
 
     #[cfg(windows)]
     pub(super) fn on_start_select(now: Instant) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static LOGGED_XINPUT: AtomicBool = AtomicBool::new(false);
+        static LOGGED_UNFOCUSED: AtomicBool = AtomicBool::new(false);
+        static LOGGED_NO_KEY: AtomicBool = AtomicBool::new(false);
+
         let c = cfg();
-        if !c.start_select || !super::host::focused() || xinput_has_start_select() {
+        if !c.start_select {
             return;
         }
-        let Some(key) = c.menu_key else { return };
+        if !super::host::focused() {
+            if !LOGGED_UNFOCUSED.swap(true, Ordering::Relaxed) {
+                tracing::info!("input: VIper Start+Select skipped while window is unfocused");
+            }
+            return;
+        }
+        if xinput_has_start_select() {
+            if !LOGGED_XINPUT.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    pad_menu_hold_ms = ?c.pad_menu_hold_ms,
+                    "input: VIper Start+Select seen on XInput; deferring directly to VIper pad_menu"
+                );
+            }
+            return;
+        }
+        let Some(key) = c.menu_key else {
+            if !LOGGED_NO_KEY.swap(true, Ordering::Relaxed) {
+                tracing::warn!("input: VIper Start+Select has no [keys] menu binding to tap");
+            }
+            return;
+        };
         let mut slot = PENDING_KEYUP.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
             return;
         }
         *slot = Some((key, now + KEYUP_HOLD));
         drop(slot);
+        tracing::info!(
+            vk = key.vk,
+            hold_ms = KEYUP_HOLD.as_millis() as u64,
+            "input: VIper Start+Select tapping menu key for non-XInput pad"
+        );
         send_key(key, false);
     }
 
@@ -3002,6 +3106,15 @@ menu = "F4, M"
             let unbound = parse_viper_toml("[viper]\npad_menu_chord = \"View+Menu\"\n[keys]\nmenu = \"none\"\n");
             assert!(unbound.start_select);
             assert_eq!(unbound.menu_key, None);
+
+            let dotted = parse_viper_toml(
+                "viper.pad_menu = true\nviper.pad_menu_chord = \"Create+Options\"\nviper.pad_menu_hold_ms = 0\nkeys.menu = \"F8\"\n",
+            );
+            assert!(dotted.start_select);
+            assert_eq!(dotted.pad_menu_hold_ms, Some(0));
+            assert_eq!(dotted.menu_key, Some(MenuKey { vk: 0x77, ctrl: false, shift: false, alt: false }));
+            assert_eq!(c.pad_menu_hold_ms, Some(0));
+            assert_eq!(off.pad_menu_hold_ms, None);
         }
 
         #[test]

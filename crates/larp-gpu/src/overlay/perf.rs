@@ -323,6 +323,117 @@ pub struct WorldTelemetry {
     pub minute: u32,
 }
 
+/// Actual rendered camera pose in world space (`Pos` + orientation + vertical FOV)
+/// for Full F9 debug/viewpoint alignment (`CamPos`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraPose {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub roll_deg: f32,
+    pub fov_deg: f32,
+}
+
+/// Converts a RAGE camera-to-world matrix (rows: `right`, `up`, `back`, `pos`) and vertical
+/// FOV (degrees) into a validated [`CameraPose`], rejecting non-finite or non-orthonormal data.
+pub fn camera_pose_from_matrix(matrix: [[f32; 4]; 4], fov_deg: f32) -> Option<CameraPose> {
+    let axis = |i: usize| [matrix[i][0], matrix[i][1], matrix[i][2]];
+    let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
+    if ![right, up, back, at].iter().flatten().all(|v| v.is_finite())
+        || !fov_deg.is_finite()
+        || !(1.0..=170.0).contains(&fov_deg)
+    {
+        return None;
+    }
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if (dot(right, right) - 1.0).abs() > 0.05
+        || (dot(up, up) - 1.0).abs() > 0.05
+        || (dot(back, back) - 1.0).abs() > 0.05
+    {
+        return None;
+    }
+    // Look direction is `-back` in right-handed Z-up RAGE camera matrices.
+    let (fx, fy, fz) = (-back[0], -back[1], -back[2]);
+    let horiz = (fx * fx + fy * fy).sqrt();
+    // Match `vehicle::world_telemetry` heading convention: 0° = +Y (North), CCW positive.
+    let yaw_deg = if horiz > 1e-4 {
+        (-fx).atan2(fy).to_degrees().rem_euclid(360.0)
+    } else {
+        0.0
+    };
+    let pitch_deg = fz.atan2(horiz).to_degrees();
+    // Roll angle of camera `right` relative to horizontal world right.
+    let world_up = [0.0f32, 0.0, 1.0];
+    let flat_rx = fy * world_up[2] - fz * world_up[1];
+    let flat_ry = fz * world_up[0] - fx * world_up[2];
+    let flat_rz = fx * world_up[1] - fy * world_up[0];
+    let flat_len = (flat_rx * flat_rx + flat_ry * flat_ry + flat_rz * flat_rz).sqrt();
+    let roll_deg = if flat_len > 1e-4 {
+        let fr = [flat_rx / flat_len, flat_ry / flat_len, flat_rz / flat_len];
+        let sin_r = dot(up, fr);
+        let cos_r = dot(right, fr);
+        sin_r.atan2(cos_r).to_degrees()
+    } else {
+        0.0
+    };
+    Some(CameraPose {
+        x: at[0],
+        y: at[1],
+        z: at[2],
+        yaw_deg,
+        pitch_deg,
+        roll_deg,
+        fov_deg,
+    })
+}
+
+static CAMERA_POSE_SAMPLE: std::sync::Mutex<Option<(Instant, CameraPose)>> =
+    std::sync::Mutex::new(None);
+static CAMERA_READER: OnceLock<fn() -> Option<CameraPose>> = OnceLock::new();
+
+/// Publishes the active camera pose from `dlssfg::camera_now()` (called only while Full F9 is open).
+pub(crate) fn record_camera_pose(matrix: [[f32; 4]; 4], fov_deg: f32) {
+    let Some(pose) = camera_pose_from_matrix(matrix, fov_deg) else {
+        return;
+    };
+    *CAMERA_POSE_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), pose));
+}
+
+/// Registers a fallback camera pose reader used when no upscaler/FG calls `dlssfg::camera_now()`.
+pub fn set_camera_reader(reader: fn() -> Option<CameraPose>) {
+    let _ = CAMERA_READER.set(reader);
+}
+
+/// Returns the latest camera pose (prefers fresh `dlssfg::camera_now()` sample, else fallback reader).
+pub(super) fn camera_pose() -> Option<CameraPose> {
+    if let Some((at, pose)) = *CAMERA_POSE_SAMPLE.lock().unwrap_or_else(|e| e.into_inner())
+        && at.elapsed() <= Duration::from_millis(500)
+    {
+        return Some(pose);
+    }
+    CAMERA_READER.get().and_then(|f| f())
+}
+
+/// System-wide physical memory usage `(used_gb, total_gb, pct)` via `GlobalMemoryStatusEx`.
+pub(super) fn system_ram() -> Option<(f64, f64, f32)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: properly sized `MEMORYSTATUSEX`.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 || status.ullTotalPhys == 0 {
+        return None;
+    }
+    let total = status.ullTotalPhys as f64;
+    let avail = status.ullAvailPhys.min(status.ullTotalPhys) as f64;
+    let used = total - avail;
+    let gb = f64::from(1u32 << 30);
+    Some((used / gb, total / gb, ((used / total) * 100.0).clamp(0.0, 100.0) as f32))
+}
+
 static WORLD_READER: OnceLock<fn() -> Option<WorldTelemetry>> = OnceLock::new();
 
 /// Registers the reader queried at 4 Hz only while the Full F9 panel is visible.
@@ -330,11 +441,13 @@ pub fn set_world_reader(reader: fn() -> Option<WorldTelemetry>) {
     let _ = WORLD_READER.set(reader);
 }
 
-/// Size of the F9 performance panel (`Off`, `Small` sleek/simple bar, `Medium` full panel).
+/// Size of the F9 performance panel (`Off`, `Small` painted compact card, `Full` painted dashboard,
+/// or `Medium` classic text-grid fallback / F2 Advisor-only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Size {
     Off,
     Small,
+    Full,
     Medium,
 }
 
@@ -495,13 +608,163 @@ fn mode() -> u32 {
     toggles() % 3
 }
 
-/// Active painted-bar size (`Small` only when Simple mode is active, sleek style is on, and F2 Advisor is off).
+/// Active painted-bar size (`Small` on sleek Simple without Advisor, `Full` on sleek Full).
 pub(crate) fn size() -> Size {
     match mode() {
         0 => Size::Off,
         1 if sleek_bar_enabled() && !ADVISOR.load(Ordering::Acquire) => Size::Small,
+        2 if sleek_bar_enabled() => Size::Full,
         _ => Size::Medium,
     }
+}
+
+/// Whether the painted F9 Full dashboard is currently active (gates 1 Hz thread sampler).
+pub(super) fn full_painted_visible() -> bool {
+    size() == Size::Full
+}
+
+#[inline]
+pub(super) fn reset_epoch() -> u32 {
+    RESET_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(super) fn advisor_enabled() -> bool {
+    ADVISOR.load(Ordering::Acquire)
+}
+
+/// Returns `(copied_mb, prep_ms)` from the latest 1 s host meter sample when available.
+pub(super) fn meter_extras() -> (Option<f32>, Option<f32>) {
+    let copied = f32::from_bits(COPIED.load(Ordering::Relaxed));
+    let prep = f32::from_bits(PREP_MS.load(Ordering::Relaxed));
+    (
+        (copied.is_finite() && copied >= 0.0).then_some(copied),
+        (prep.is_finite() && prep >= 0.0).then_some(prep),
+    )
+}
+
+/// 1 Hz throttled DXGI `QueryVideoMemoryInfo` cache shared by painted Full and classic panels.
+pub(super) fn cached_vram() -> Option<[[u64; 4]; 2]> {
+    use std::sync::Mutex;
+    static VRAM_CACHE: Mutex<(Option<Instant>, Option<[[u64; 4]; 2]>)> = Mutex::new((None, None));
+    let mut cache = VRAM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let t = Instant::now();
+    let due = cache
+        .0
+        .is_none_or(|prev| t.saturating_duration_since(prev) >= Duration::from_secs(1));
+    if due {
+        cache.1 = crate::host::host().and_then(|h| h.video_memory_groups());
+        cache.0 = Some(t);
+    }
+    cache.1
+}
+
+pub(super) fn effective_output_size() -> Option<(u32, u32)> {
+    let (gw, gh) = (GAME_W.load(Ordering::Relaxed), GAME_H.load(Ordering::Relaxed));
+    let (ow, oh) = if gw > 0 && gh > 0 {
+        (gw, gh)
+    } else {
+        (OUTPUT_W.load(Ordering::Relaxed), OUTPUT_H.load(Ordering::Relaxed))
+    };
+    (ow > 0 && oh > 0).then_some((ow, oh))
+}
+
+pub(super) fn latency_text(pal: &super::OverlayPalette) -> Option<(String, [u8; 3])> {
+    let (src, total_ms, queue_ms) = latency_snapshot()?;
+    let text = match src {
+        LatencySource::Reflex if queue_ms > 0.05 => format!("{total_ms:.1}ms (Q {queue_ms:.1})"),
+        LatencySource::Reflex => format!("{total_ms:.1}ms (RFX)"),
+        LatencySource::Streamline if queue_ms > 0.05 => format!("{total_ms:.1}ms (SL {queue_ms:.1})"),
+        LatencySource::Streamline => format!("{total_ms:.1}ms (SL)"),
+        LatencySource::PresentQueue => format!("{queue_ms:.1}ms (OS Q)"),
+        LatencySource::None => return None,
+    };
+    let col = if total_ms <= 20.0 {
+        pal.ok
+    } else if total_ms <= 45.0 {
+        pal.accent
+    } else {
+        pal.danger
+    };
+    Some((text, col))
+}
+
+pub(super) fn shown_text(pal: &super::OverlayPalette) -> Option<(String, [u8; 3])> {
+    let sl = FLIP_SL.load(Ordering::Relaxed);
+    let dxgi = FLIP_DXGI.load(Ordering::Relaxed);
+    let (text, col) = match sl {
+        1 => ("iFlip (SL)", pal.ok),
+        0 => ("composed (SL)", pal.warn),
+        _ => match dxgi {
+            2 => ("iFlip", pal.ok),
+            1 => ("overlay", pal.accent),
+            0 => ("composed", pal.warn),
+            3 => ("comp fail", pal.danger),
+            _ => return None,
+        },
+    };
+    Some((text.to_owned(), col))
+}
+
+pub(super) fn pad_text(pal: &super::OverlayPalette) -> Option<(String, [u8; 3])> {
+    let (text, tone) = pad_line(PAD_STATE.load(Ordering::Relaxed))?;
+    let col = match tone {
+        super::Tone::Rgb(c) => c,
+        super::Tone::Later => pal.warn,
+        super::Tone::Value => pal.accent,
+        _ => pal.fg,
+    };
+    Some((text, col))
+}
+
+pub(super) fn world_telemetry() -> Option<WorldTelemetry> {
+    WORLD_READER.get().and_then(|f| f())
+}
+
+/// Concise Bottleneck Advisor items `(label, value, color)` for the painted Full F9 card.
+pub(super) fn advisor_summary(
+    fps: f32,
+    _ms: f32,
+    busy: f32,
+    making: u64,
+    vram: Option<[[u64; 4]; 2]>,
+    pal: &super::OverlayPalette,
+) -> Vec<(&'static str, String, [u8; 3])> {
+    let mut out = Vec::new();
+    if let Some(left) = sampler::commit_left_gb_pub()
+        && left < 2.0
+    {
+        out.push(("LOW COMMIT", format!("{left:.1} GB free"), pal.danger));
+    }
+    if let Some(g) = vram {
+        if g[1][0] > 0 && (g[1][1] as f64) >= (g[1][0] as f64) * 0.90 {
+            out.push((
+                "SHARED VRAM",
+                format!("{:.1}/{:.1} GB", g[1][1] as f64 / f64::from(1u32 << 30), g[1][0] as f64 / f64::from(1u32 << 30)),
+                pal.danger,
+            ));
+        }
+        if g[0][1] > g[0][0] {
+            out.push(("OVER VRAM", "Lower tex detail".to_owned(), pal.danger));
+        }
+    }
+    if making > 0 {
+        out.push(("SHADERS", format!("{making} compiling"), pal.warn));
+    }
+    let cap = crate::framecap::cap_fps() as f32;
+    if cap > 0.0 && fps >= cap * 0.95 {
+        out.push(("LIMIT", format!("Frame cap ({cap:.0})"), pal.ok));
+    } else if !busy.is_nan() && busy > 90.0 {
+        out.push(("LIMIT", format!("GPU bound ({busy:.0}%)"), pal.danger));
+    } else if !busy.is_nan() && busy > 50.0 {
+        out.push(("LIMIT", format!("GPU busy ({busy:.0}%)"), pal.warn));
+    } else if !busy.is_nan() && busy > 0.0 {
+        out.push(("LIMIT", format!("CPU bound (GPU {busy:.0}%)"), pal.accent));
+    }
+    if out.is_empty() {
+        out.push(("STATUS", "Healthy / balanced".to_owned(), pal.ok));
+    }
+    out
 }
 
 /// Whether the corner overlay (F9 Simple/Full or F2 Advisor) is visible.
@@ -510,8 +773,8 @@ pub(crate) fn visible() -> bool {
     mode() != 0 || ADVISOR.load(Ordering::Acquire)
 }
 
-/// Whether the F9 Full panel is active (gates 1 Hz thread/NVML samplers).
-fn full_visible() -> bool {
+/// Whether the F9 Full panel is active (gates 1 Hz thread/NVML samplers and camera pose publish).
+pub(crate) fn full_visible() -> bool {
     mode() == 2
 }
 
@@ -540,9 +803,10 @@ pub fn toggle_advisor() {
 /// Resets the 1% / 0.1% low and worst frame-time history (`F9+R`).
 pub fn reset_lows() {
     RESET_EPOCH.fetch_add(1, Ordering::Release);
-    if size() == Size::Small {
+    let sz = size();
+    if matches!(sz, Size::Small | Size::Full) {
         super::painted::sized(Size::Off);
-        super::painted::sized(Size::Small);
+        super::painted::sized(sz);
     }
 }
 
@@ -736,7 +1000,7 @@ mod sampler {
         if !visible() {
             return;
         }
-        if super::size() == super::Size::Small {
+        if matches!(super::size(), super::Size::Small | super::Size::Full) {
             crate::gpustats::poll_temps();
             super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
             return;
@@ -824,6 +1088,20 @@ mod sampler {
     fn right(text: impl Into<String>, tone: Tone) -> Span {
         let text = text.into();
         span(COLUMNS.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
+    }
+
+    /// Branded F9 header row (`Band::BrandTitle`) with cupcake logo + `"ButterCream vX.Y.Z"`.
+    fn brand_header_row(compact: bool) -> Row {
+        let brand = "ButterCream";
+        let version = super::super::logo::version_label();
+        let text_col = 3u16;
+        Row {
+            band: Band::BrandTitle { compact },
+            spans: vec![
+                span(text_col, brand, Tone::Value),
+                span(text_col + brand.len() as u16 + 1, version, Tone::Heading),
+            ],
+        }
     }
 
     /// A row of a label at the left and its value at the right.
@@ -1003,6 +1281,51 @@ mod sampler {
         }
     }
 
+    /// Frame-time threshold colour for classic `Band::Bars`:
+    /// green (`>= 30 FPS`), yellow (`15..30 FPS`), red (`< 15 FPS`).
+    fn classic_frametime_tone(ms: f32) -> Tone {
+        if !ms.is_finite() || ms <= 0.0 {
+            return Tone::Now;
+        }
+        let fps = 1000.0 / ms;
+        if fps < 15.0 {
+            Tone::Rgb(super::super::danger_rgb())
+        } else if fps < 30.0 {
+            Tone::Rgb(super::super::warn_rgb())
+        } else {
+            Tone::Rgb(super::super::ok_rgb())
+        }
+    }
+
+    /// CPU/GPU load colour for classic `Band::Meter`:
+    /// green (`<= 50%`), yellow (`50..=90%`), red (`> 90%`).
+    fn classic_load_color(pct: f32) -> [u8; 3] {
+        if pct > 90.0 {
+            super::super::danger_rgb()
+        } else if pct > 50.0 {
+            super::super::warn_rgb()
+        } else {
+            super::super::ok_rgb()
+        }
+    }
+
+    fn classic_load_meter(pct: f32) -> Row {
+        let clamped = pct.clamp(0.0, 100.0);
+        let fill = (clamped / 100.0 * f32::from(u16::MAX)).round() as u16;
+        Row {
+            band: Band::Meter {
+                parts: vec![(fill, classic_load_color(clamped))],
+                mark: None,
+                thick: 4,
+            },
+            spans: Vec::new(),
+        }
+    }
+
+    pub(super) fn commit_left_gb_pub() -> Option<f64> {
+        commit_left_gb()
+    }
+
     fn commit_left_gb() -> Option<f64> {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
         let mut status = MEMORYSTATUSEX {
@@ -1098,17 +1421,7 @@ mod sampler {
             let [busy, copied, prep] = [&BUSY, &COPIED, &PREP_MS].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             // W8A-4 (#1060): Throttle `QueryVideoMemoryInfo` (`video_memory_groups`) to 1 Hz
             // so opening the F9 overlay never triggers DXGI kernel stalls (-13% p95/p99).
-            let vram = {
-                static VRAM_CACHE: Mutex<(Option<Instant>, Option<[[u64; 4]; 2]>)> = Mutex::new((None, None));
-                let mut cache = VRAM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-                let t = Instant::now();
-                let due = cache.0.is_none_or(|prev| t.saturating_duration_since(prev) >= Duration::from_secs(1));
-                if due {
-                    cache.1 = crate::host::host().and_then(|h| h.video_memory_groups());
-                    cache.0 = Some(t);
-                }
-                cache.1
-            };
+            let vram = super::cached_vram();
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
 
             // F2 Advisor-only mode when F9 overlay is Off.
@@ -1135,7 +1448,10 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
+            let mut rows = vec![
+                brand_header_row(panel_mode == 1),
+                Row { band: Band::Head, spans: head },
+            ];
 
             let lows = (self.minute.len() >= LOWS_LEAST)
                 .then(|| super::frame_lows(self.minute.iter().copied()))
@@ -1152,7 +1468,8 @@ mod sampler {
                     rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
                 }
                 if !busy.is_nan() {
-                    rows.push(line("GPU", format!("{busy:.0}%"), Tone::Value));
+                    rows.push(line("GPU", format!("{busy:.0}%"), Tone::Rgb(classic_load_color(busy))));
+                    rows.push(classic_load_meter(busy));
                 }
                 if let Some(g) = vram {
                     let over = if g[0][1] > g[0][0] { Tone::Fixed } else { Tone::Value };
@@ -1165,23 +1482,29 @@ mod sampler {
                 return Panel { columns: COLUMNS, rows };
             }
 
-            // Full mode (F9 press 2): full graph + memory pools + CPU threads + NVML + playtime.
-            let mut sorted: Vec<f32> = self.times.iter().copied().collect();
-            let median = if sorted.is_empty() {
-                0.0
+            // Full mode (classic fallback): frame-time graph (G/Y/R) + load bars + memory pools + CPU threads.
+            let peak_ft = self
+                .times
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .fold(0.0f32, f32::max);
+            let top = if peak_ft > 72.0 {
+                (peak_ft * 1.12).clamp(80.0, 160.0)
+            } else if peak_ft > 1000.0 / 30.0 {
+                (peak_ft * 1.25).clamp(50.0, 82.0)
             } else {
-                let mid = sorted.len() / 2;
-                *sorted.select_nth_unstable_by(mid, f32::total_cmp).1
+                45.0
             };
-            let top = longest.max(1000.0 / 30.0);
             let bars = self
                 .times
                 .iter()
                 .map(|&ms| {
-                    let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Value };
+                    let tone = classic_frametime_tone(ms);
                     ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
                 })
                 .collect();
+            let _ = longest;
             rows.push(Row {
                 band: Band::Bars(bars),
                 spans: Vec::new(),
@@ -1197,7 +1520,8 @@ mod sampler {
                 }
             }
             if !busy.is_nan() {
-                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/f"), Tone::Value));
+                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/f"), Tone::Rgb(classic_load_color(busy))));
+                rows.push(classic_load_meter(busy));
             }
             let gpu_lines = crate::gpustats::lines();
             if !gpu_lines.is_empty() {
@@ -1239,7 +1563,8 @@ mod sampler {
                 rows.push(shown);
             }
             if let Some(cpu) = super::super::threads::figures(full_visible) {
-                rows.push(line("CPU proc", format!("{:.0}%", cpu.process), Tone::Value));
+                rows.push(line("CPU proc", format!("{:.0}%", cpu.process), Tone::Rgb(classic_load_color(cpu.process))));
+                rows.push(classic_load_meter(cpu.process));
                 for t in cpu.top.iter().take(2) {
                     let short: String = t.name.chars().take(18).collect();
                     rows.push(line(&short, format!("{:.0}%", t.percent), Tone::Dim));
@@ -1249,6 +1574,40 @@ mod sampler {
                 {
                     rows.push(line("larp submit", format!("{:.0}%", sub.percent), Tone::Dim));
                 }
+            }
+            if let Some(g) = vram {
+                let pct = if g[0][0] > 0 {
+                    ((g[0][1] as f64 / g[0][0] as f64) * 100.0).clamp(0.0, 100.0) as f32
+                } else {
+                    0.0
+                };
+                rows.push(line("VRAM", format!("{pct:.0}%"), Tone::Rgb(classic_load_color(pct))));
+                rows.push(classic_load_meter(pct));
+                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
+                rows.push(line(
+                    "VRAM use",
+                    format!("{:.1}/{:.1}G (t {:.1})", gb(g[0][1]), gb(g[0][0]), gb(target)),
+                    Tone::Dim,
+                ));
+                if super::super::panels::shows(super::super::panels::Part::AdvancedInfo) {
+                    memory(&mut rows, g[0][0], g[0][1]);
+                }
+                if g[1][1] >= 1 << 29 {
+                    let over = if g[1][1] > g[1][0] { Tone::Fixed } else { Tone::Dim };
+                    rows.push(line(
+                        larp_core::i18n::text("perf.shared"),
+                        format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])),
+                        over,
+                    ));
+                }
+            }
+            let proc_ram_gb = gb(crate::host::private_resident());
+            if let Some((sys_used, sys_total, sys_pct)) = super::system_ram() {
+                rows.push(line("RAM", format!("{sys_pct:.0}%"), Tone::Rgb(classic_load_color(sys_pct))));
+                rows.push(classic_load_meter(sys_pct));
+                rows.push(line("RAM use", format!("{proc_ram_gb:.1}G ({sys_used:.1}/{sys_total:.0}G)"), Tone::Dim));
+            } else {
+                rows.push(line("RAM", format!("{proc_ram_gb:.1} GB"), Tone::Value));
             }
             let (gw, gh) = (GAME_W.load(Ordering::Relaxed), GAME_H.load(Ordering::Relaxed));
             let (ow, oh) = if gw > 0 && gh > 0 {
@@ -1307,20 +1666,6 @@ mod sampler {
                     None => rows.push(line("Anti-Lag 2", larp_core::i18n::text("menu.choice.off"), Tone::Dim)),
                 }
             }
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
-            if let Some(g) = vram {
-                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
-                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
-                rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
-                memory(&mut rows, g[0][0], g[0][1]);
-                if g[1][1] >= 1 << 29 {
-                    rows.push(line(
-                        larp_core::i18n::text("perf.shared"),
-                        format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])),
-                        over(g[1]),
-                    ));
-                }
-            }
             rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
             rows.push(integrity_row(
                 crate::draw::dropped_total() + crate::list::indirect_dropped_total(),
@@ -1345,6 +1690,14 @@ mod sampler {
                     Tone::Value,
                 ));
             }
+            if let Some(cp) = super::camera_pose() {
+                rows.push(line("CamPos", format!("{:.1},{:.1},{:.1}", cp.x, cp.y, cp.z), Tone::Value));
+                rows.push(line(
+                    "Cam h/p/fov",
+                    format!("{:.0}/{:.0}/{:.0} deg", cp.yaw_deg, cp.pitch_deg, cp.fov_deg),
+                    Tone::Dim,
+                ));
+            }
             if let Some(pt) = super::super::playtime::line() {
                 rows.push(line("Playtime", pt, Tone::Dim));
             }
@@ -1358,6 +1711,137 @@ mod sampler {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn camera_pose_extracts_position_yaw_pitch_and_rejects_bad_matrices() {
+            // Facing North (+Y), level horizon.
+            let north = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [124.5, -88.25, 16.0, 1.0],
+            ];
+            let p = super::super::camera_pose_from_matrix(north, 50.0).expect("valid north pose");
+            assert_eq!((p.x, p.y, p.z), (124.5, -88.25, 16.0));
+            assert!(p.yaw_deg.abs() < 1e-3, "north yaw should be 0, got {}", p.yaw_deg);
+            assert!(p.pitch_deg.abs() < 1e-3, "level pitch should be 0, got {}", p.pitch_deg);
+            assert!(p.roll_deg.abs() < 1e-3, "level roll should be 0, got {}", p.roll_deg);
+            assert_eq!(p.fov_deg, 50.0);
+
+            // Facing East (+X): back = (-1, 0, 0), right = (0, -1, 0), up = (0, 0, 1) -> yaw 270 deg.
+            let east = [
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [1.0, 2.0, 3.0, 1.0],
+            ];
+            let pe = super::super::camera_pose_from_matrix(east, 60.0).expect("valid east pose");
+            assert!((pe.yaw_deg - 270.0).abs() < 1e-3, "east yaw got {}", pe.yaw_deg);
+
+            // Non-unit / NaN / invalid FOV must fail closed.
+            let mut bad = north;
+            bad[0][0] = 5.0;
+            assert!(super::super::camera_pose_from_matrix(bad, 50.0).is_none());
+            assert!(super::super::camera_pose_from_matrix(north, 0.0).is_none());
+            assert!(super::super::camera_pose_from_matrix(north, f32::NAN).is_none());
+        }
+
+        #[test]
+        fn brand_header_row_shows_cupcake_band_brand_and_version_within_columns() {
+            for compact in [false, true] {
+                let row = brand_header_row(compact);
+                assert_eq!(row.band, Band::BrandTitle { compact });
+                assert_eq!(row.spans.len(), 2);
+                assert_eq!(row.spans[0].column, 3);
+                assert_eq!(row.spans[0].text, "ButterCream");
+                assert_eq!(row.spans[0].tone, Tone::Value);
+                assert!(row.spans[1].text.starts_with('v'));
+                assert!(
+                    row.spans[1].text.len() >= 2
+                        && row.spans[1].text.as_bytes()[1].is_ascii_digit(),
+                    "version must look like vX.Y.Z, got {}",
+                    row.spans[1].text
+                );
+                assert_eq!(row.spans[1].tone, Tone::Heading);
+                assert!(
+                    row.spans[1].column + row.spans[1].text.len() as u16 <= COLUMNS,
+                    "header must fit within COLUMNS ({COLUMNS})"
+                );
+            }
+        }
+
+        #[test]
+        #[ignore = "writes preview PPMs; run with LARP_BRAND_SHOT_DIR"]
+        fn brand_f9_panels_shot() {
+            let Some(dir) = std::env::var_os("LARP_BRAND_SHOT_DIR") else { return };
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            super::super::super::set_theme("buttercream");
+            let write_ppm = |name: &str, panel: &Panel, sc: f32| {
+                let pic = super::super::super::raster(panel, super::super::super::Look::corner(sc));
+                let mut ppm = format!("P6\n{} {}\n255\n", pic.width, pic.height).into_bytes();
+                for p in &pic.pixels {
+                    ppm.extend_from_slice(p);
+                }
+                std::fs::write(dir.join(name), ppm).unwrap();
+            };
+            let simple = Panel {
+                columns: COLUMNS,
+                rows: vec![
+                    brand_header_row(true),
+                    Row {
+                        band: Band::Head,
+                        spans: vec![
+                            span(0, "64", Tone::Heading),
+                            span(5, "(128)", Tone::Rgb(super::super::super::ok_rgb())),
+                            span(11, "fps", Tone::Dim),
+                            right("15.6 ms", Tone::Value),
+                        ],
+                    },
+                    line("1% low", rate_and_time(19.2), Tone::Value),
+                    line("0.1% low", rate_and_time(24.8), Tone::Value),
+                    line("GPU", "94%", Tone::Value),
+                    line("VRAM", "8.4 / 12.0 GB", Tone::Value),
+                    line("RAM", "14.2 GB", Tone::Value),
+                ],
+            };
+            write_ppm("f9-classic-simple-1x.ppm", &simple, 1.0);
+            write_ppm("f9-classic-simple-075x.ppm", &simple, 0.75);
+
+            let full = Panel {
+                columns: COLUMNS,
+                rows: vec![
+                    brand_header_row(false),
+                    Row {
+                        band: Band::Head,
+                        spans: vec![
+                            span(0, "64", Tone::Heading),
+                            span(5, "(128)", Tone::Rgb(super::super::super::ok_rgb())),
+                            span(11, "fps", Tone::Dim),
+                            right("15.6 ms", Tone::Value),
+                        ],
+                    },
+                    Row {
+                        band: Band::Bars(
+                            (0..COLUMNS as usize * 4)
+                                .map(|i| {
+                                    let h = 110u8.saturating_add(((i * 19) % 45) as u8);
+                                    let tone = if i == 42 || i == 90 { Tone::Fixed } else { Tone::Value };
+                                    (if i == 42 || i == 90 { 220 } else { h }, tone)
+                                })
+                                .collect(),
+                        ),
+                        spans: Vec::new(),
+                    },
+                    line("1% low", rate_and_time(19.2), Tone::Value),
+                    line("0.1% low", rate_and_time(24.8), Tone::Value),
+                    line("GPU", "94%  118 MB/f", Tone::Value),
+                    line("VRAM", "8.4 / 10.6 / 12.0 GB", Tone::Value),
+                ],
+            };
+            write_ppm("f9-full-1x.ppm", &full, 1.0);
+            write_ppm("f9-full-075x.ppm", &full, 0.75);
+        }
 
         #[test]
         fn integrity_row_formats_clean_and_warn_within_columns() {

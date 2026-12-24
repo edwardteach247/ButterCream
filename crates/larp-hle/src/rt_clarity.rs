@@ -158,6 +158,7 @@ static Q3_PROBES: AtomicU8 = AtomicU8::new(Q3Probes::Stock as u8);
 static FRAME_BASE: AtomicUsize = AtomicUsize::new(0);
 static FRAME_TABLE: AtomicPtr<RtClarity> = AtomicPtr::new(std::ptr::null_mut());
 static CHECKED_BITS: AtomicU8 = AtomicU8::new(0);
+static HOOKED: AtomicBool = AtomicBool::new(false);
 
 const BIT_Q3: u8 = 1 << 0;
 const BIT_Q2: u8 = 1 << 1;
@@ -388,11 +389,15 @@ pub unsafe fn hooked(base: usize, table: &'static RtClarity) {
         q3_upscale_forced: false,
         upscale_logged: None,
     });
+    HOOKED.store(true, Ordering::Release);
 }
 
 /// Before the title's `sr_init_reset`: the first time, the addresses are checked; then the Ultra
 /// row's guard, decoupled Q3 probes, and High+ are written before the title reads the table.
 pub fn before_sr_reset() {
+    if !HOOKED.load(Ordering::Acquire) {
+        return;
+    }
     if let Some(inst) = installed().as_mut() {
         // SAFETY: the image `inst` was installed for, on the title's reset.
         unsafe {
@@ -410,6 +415,9 @@ pub fn before_sr_reset() {
 /// they are values it writes), the live copies and full-res direct SR switch are updated, and the
 /// clarity mode is applied again.
 pub fn after_sr_reset() {
+    if !HOOKED.load(Ordering::Acquire) {
+        return;
+    }
     if let Some(inst) = installed().as_mut() {
         // SAFETY: as above.
         unsafe {

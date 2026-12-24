@@ -158,7 +158,10 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use amd::separate_texture_size_handles;
-pub use bitcode::opt::{opt_stage0_stats, scene_opt_enabled};
+pub use bitcode::opt::{
+    b2_blackwell_stage0_stats, flm3_stage0_stats, opt_stage0_stats, scene_opt_enabled,
+    wavec_ir_stage0_stats,
+};
 pub use bvh_lift::{LiftStatsSnapshot as BvhLiftStats, lift_stats as bvh_lift_stats};
 pub use by_hash::{
     glass_rays, glass_rays_refused, reflection_program, reflection_quality,
@@ -685,6 +688,76 @@ pub(crate) fn shader_d2() -> bool {
     OVERRIDE
         .get_or_init(|| parse_bool_env_opt("LARP_SHADER_D2"))
         .unwrap_or_else(|| !amd::is_rdna2_or_3())
+}
+
+thread_local! {
+    static WAVEC_BARRIERS_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static FUSE_CBUFFER_ROWS_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static LOOP_GUARD_BREAK_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_WAVEC_BARRIERS` (`57-larp-more-better` `v0.8.1`, `GPL-3.0-or-later`):
+/// Wave32 compute barrier elimination, serial-LDS parallelization, and
+/// `trim_wave32_lds`. Default ON; `=0`/`off`/`false`/`no` disables.
+/// Always additionally gated on `ctx.is_compute && ctx.host_wave == 32 && !lane_pairs`.
+pub fn wavec_barriers_enabled() -> bool {
+    if let Some(v) = WAVEC_BARRIERS_OVR.with(|c| c.get()) {
+        return v;
+    }
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| parse_bool_env_opt("LARP_WAVEC_BARRIERS"))
+        .unwrap_or(true)
+}
+
+#[cfg(test)]
+pub(crate) fn with_wavec_barriers<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = WAVEC_BARRIERS_OVR.with(|c| c.replace(Some(on)));
+    let out = f();
+    WAVEC_BARRIERS_OVR.with(|c| c.set(prev));
+    out
+}
+
+/// `LARP_FUSE_CBUFFER_ROWS` (`57-larp-more-better` `v0.8.1`, `GPL-3.0-or-later`):
+/// 16-byte-aligned `dx.op.cbufferLoadLegacy.*` row-load CSE and dword-lane extract
+/// folding. Default ON; `=0`/`off`/`false`/`no` disables.
+pub fn fuse_cbuffer_rows_enabled() -> bool {
+    if let Some(v) = FUSE_CBUFFER_ROWS_OVR.with(|c| c.get()) {
+        return v;
+    }
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| parse_bool_env_opt("LARP_FUSE_CBUFFER_ROWS"))
+        .unwrap_or(true)
+}
+
+#[cfg(test)]
+pub(crate) fn with_fuse_cbuffer_rows<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = FUSE_CBUFFER_ROWS_OVR.with(|c| c.replace(Some(on)));
+    let out = f();
+    FUSE_CBUFFER_ROWS_OVR.with(|c| c.set(prev));
+    out
+}
+
+/// `LARP_LOOP_GUARD_BREAK` (`57-larp-more-better` `v0.8.1`, `GPL-3.0-or-later`):
+/// redirects `LOOP_LIMIT` guard aborts to the loop's post-loop merge before
+/// `single_latches()`. Default ON; `=0`/`off`/`false`/`no` disables.
+pub fn loop_guard_break_enabled() -> bool {
+    if let Some(v) = LOOP_GUARD_BREAK_OVR.with(|c| c.get()) {
+        return v;
+    }
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| parse_bool_env_opt("LARP_LOOP_GUARD_BREAK"))
+        .unwrap_or(true)
+}
+
+#[cfg(test)]
+pub(crate) fn with_loop_guard_break<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = LOOP_GUARD_BREAK_OVR.with(|c| c.replace(Some(on)));
+    let out = f();
+    LOOP_GUARD_BREAK_OVR.with(|c| c.set(prev));
+    out
 }
 
 /// `LARP_MESH_DECL_BOUNDS` (`Mangrove` DC-ARCH-1): statically lower declared
@@ -1316,6 +1389,33 @@ thread_local! {
     static E3_NATIVE_F16_EXT_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static F16_SSA_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static W6_F16_INTRINSIC_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static FLM3_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Pure policy helper for [`flm3_enabled`]: default ON, disabled only by `0`/`off`/`false`/`no`.
+pub(crate) fn parse_flm3(value: Option<&str>) -> bool {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        None => true,
+    }
+}
+
+/// Whether strictly sound 0-ULP `FLM3` legacy-mul guard removal and post-guard `FMad`
+/// fusion are enabled (`LARP_FLM3`, default ON; `=0`/`off`/`false`/`no` burn-in kill-switch).
+/// Ported from `57-larp-more-better` `v0.8.1` (`GPL-3.0-or-later`).
+pub fn flm3_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FLM3_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_flm3(std::env::var("LARP_FLM3").ok().as_deref()))
+}
+
+#[cfg(test)]
+pub(crate) fn with_flm3<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&FLM3_OVR, on, f)
 }
 
 /// Whether provably bounded single-latch natural loop guard elimination is enabled
@@ -1465,10 +1565,25 @@ pub(crate) fn mesh_guard_merge() -> bool {
 
 static HOST_BLACKWELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_HOST_BLACKWELL: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Records whether the host GPU is NVIDIA Blackwell (`sm_120`, `57-larp-more-better`, W9D+-5).
 /// An unknown adapter must not opt into architecture-specific scheduling.
 pub fn set_host_blackwell(available: bool) {
     HOST_BLACKWELL.store(available, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is NVIDIA Blackwell (`sm_120`), honoring thread-local test overrides.
+pub(crate) fn host_blackwell() -> bool {
+    #[cfg(test)]
+    if let Some(bw) = TEST_HOST_BLACKWELL.get() {
+        return bw;
+    }
+    HOST_BLACKWELL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) fn w4_cliff_requested() -> bool {

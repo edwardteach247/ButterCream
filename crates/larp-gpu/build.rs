@@ -22,6 +22,7 @@ fn main() {
         .and_then(Path::parent)
         .expect("larp-gpu workspace root")
         .to_path_buf();
+    emit_bc_version(&root);
     emit_pipeline_fingerprint(&here, &root);
     natives(&root);
     fgcar_passes(&here);
@@ -977,4 +978,70 @@ fn emit_pipeline_fingerprint(here: &Path, root: &Path) {
     println!("cargo:rustc-env=LARP_PIPELINE_LOCK_DIGEST={lock_digest}");
     println!("cargo:rustc-env=LARP_PIPELINE_SOURCES={sources_hex}");
     println!("cargo:rustc-env=LARP_PIPELINE_SOURCE_FILES={file_list}");
+}
+
+/// Emits `BC_VERSION` for UI branding (e.g. F9 overlay header `"ButterCream v6.11.1"`).
+/// Reads `BC_VERSION` env var first (set by `finish-handoff.ps1` before tagging), else
+/// `git describe --tags --abbrev=0`, else `git tag --sort=-v:refname`, else `CARGO_PKG_VERSION`.
+/// Intentionally excluded from `LARP_PIPELINE_SOURCES` so version bumps never invalidate shaders.
+fn emit_bc_version(root: &Path) {
+    println!("cargo:rerun-if-env-changed=BC_VERSION");
+    let git_out = |args: &[&str]| -> Option<String> {
+        std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(git_dir_raw) = git_out(&["rev-parse", "--git-dir"]) {
+        let git_dir = PathBuf::from(&git_dir_raw);
+        let head = if git_dir.is_absolute() {
+            git_dir.join("HEAD")
+        } else {
+            root.join(&git_dir).join("HEAD")
+        };
+        if head.is_file() {
+            println!("cargo:rerun-if-changed={}", head.display());
+        }
+    }
+    if let Some(common_raw) = git_out(&["rev-parse", "--git-common-dir"]) {
+        let common = PathBuf::from(&common_raw);
+        let common = if common.is_absolute() {
+            common
+        } else {
+            root.join(common)
+        };
+        let tags_dir = common.join("refs").join("tags");
+        if tags_dir.is_dir() {
+            println!("cargo:rerun-if-changed={}", tags_dir.display());
+        }
+        let packed_refs = common.join("packed-refs");
+        if packed_refs.is_file() {
+            println!("cargo:rerun-if-changed={}", packed_refs.display());
+        }
+    }
+    let normalize = |raw: String| -> Option<String> {
+        let t = raw.trim();
+        let clean = match t.strip_prefix(['v', 'V']) {
+            Some(rest) if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) => rest,
+            _ => t,
+        };
+        (!clean.is_empty()).then(|| clean.to_owned())
+    };
+    let version = std::env::var("BC_VERSION")
+        .ok()
+        .and_then(normalize)
+        .or_else(|| git_out(&["describe", "--tags", "--abbrev=0"]).and_then(normalize))
+        .or_else(|| {
+            git_out(&["tag", "--sort=-v:refname"])
+                .and_then(|s| s.lines().next().map(str::to_owned))
+                .and_then(normalize)
+        })
+        .or_else(|| std::env::var("CARGO_PKG_VERSION").ok().and_then(normalize))
+        .unwrap_or_else(|| "0.0.0".to_owned());
+    println!("cargo:rustc-env=BC_VERSION={version}");
 }

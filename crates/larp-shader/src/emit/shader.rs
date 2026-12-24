@@ -1037,6 +1037,13 @@ impl Shader {
         h
     }
 
+    /// The acceleration structure in a directly indexed descriptor heap slot.
+    pub fn rtas_heap_handle(&mut self, block: usize, index: V) -> V {
+        let h = self.heap_handle(block, index, false, false, (16, 0));
+        self.flags |= flags::RAW_BUFFERS | flags::RAYTRACING_TIER_1_1;
+        h
+    }
+
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
     /// `u<slot>` in [`ROOT_CBV_SPACE`].
     pub fn root_uav_handle(&mut self, slot: u8) -> V {
@@ -2099,6 +2106,9 @@ impl Shader {
                 .is_ok()
         {
             self.m.skip_empty_edges();
+        }
+        if !opt_summary.had_fold_and_dead && super::loop_guard_break_enabled() {
+            self.m.break_loop_guard_aborts();
         }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.

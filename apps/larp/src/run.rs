@@ -352,9 +352,10 @@ pub fn run(
     crate::thread_policy::start();
     // The settings file and pad remapping config before the hooks that read them.
     let settings_file = larp_hle::runtime::title().settings_file();
-    larp_hle::bug_bundle::set_settings_file(settings_file.clone());
+    let effective_settings = larp_hle::settings::effective_settings_path(&settings_file);
+    larp_hle::bug_bundle::set_settings_file(effective_settings.clone());
     larp_hle::modules::gameinput::padcfg::load(&settings_file);
-    crate::ps5_pro::apply_if_requested(&settings_file);
+    crate::ps5_pro::apply_if_requested(&effective_settings);
     larp_hle::settings::load(settings_file);
     // Opt-in Reflex 2 Frame Warp (`LARP_FRAME_WARP=1`, default OFF).
     larp_hle::framewarp::init_from_env();
@@ -641,7 +642,7 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
-    // Syncable `jfmmm/jf-pc-native-controls` integration (opt-in `LARP_NATIVE_INPUT=1` or `LARP_PHONE_TOUCH=1`).
+    // Syncable `jfmmm/jf-pc-native-controls` integration (default ON; `LARP_NATIVE_INPUT=0` disables; `LARP_PHONE_TOUCH=1` enables phone-only).
     larp_native::install(&hash, image.base());
     // Shared script-event dispatcher, native pause-menu `<Settings> PC` entry (#2530),
     // and opt-in pause-menu Exit Game clean shutdown (`exit_game = on` or `LARP_EXIT_GAME=1`).
@@ -752,6 +753,13 @@ pub fn run(
     larp_hle::joinwake::at_exit();
     larp_hle::mips::viewkeep::log_summary();
     crate::subrender_order::at_exit();
+    let gc_skips = crate::titlefixes::gc_mark_null_skips();
+    if gc_skips != 0 {
+        tracing::warn!(
+            skips = gc_skips,
+            "null_guards: skipped null GC cell headers at title+0x6e03d8 (GH #71)"
+        );
+    }
     let _ = larp_hle::gpu_details::record_run_outcome(
         &dred_base,
         gpu_details_cfg,
@@ -1203,7 +1211,7 @@ pub fn menu_choices(
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
@@ -1282,6 +1290,11 @@ pub fn menu_choices(
         }),
         ("legacy_skip_grass", "LARP_LEGACY_SKIP_GRASS", |v| (v == "1").then_some("1")),
         ("legacy_nan_scrub", "LARP_NAN_SCRUB", |v| (v == "1").then_some("1")),
+        ("native_input", "LARP_NATIVE_INPUT", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
     ];
     for (key, var, to) in vars {
         if std::env::var_os(var).is_some() {
@@ -1437,15 +1450,24 @@ fn lock_hot_code_pages() {
 }
 
 /// Wave C.3 (Wall V2-3): Prefetches the guest `larp-image` `.text` section (`~95 MiB`)
-/// via `PrefetchVirtualMemory` so code pages fault in once sequentially at load time,
-/// and pins `.text` into the working set via `VirtualLock` when `>= 6 GiB` physical RAM
-/// is free (`LARP_LOCK_HOT_CODE=0` disables locking).
+/// via `PrefetchVirtualMemory` so code pages fault in once sequentially at load time
+/// (`-5.1 s` boot, zero working-set bloat). Working-set pinning (`SetProcessWorkingSetSize`
+/// + `VirtualLock`) is strictly opt-in via `LARP_LOCK_GUEST_TEXT=1` on ALL RAM sizes
+/// (auto-locking on `>= 48 GiB` hosts prevented Windows from balancing the working set
+/// and bloated Peak WS by `+3.8–5.0 GB`).
+#[cfg(any(windows, test))]
+fn should_lock_guest_text(env: Option<&str>) -> bool {
+    matches!(
+        env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
 #[cfg(windows)]
 fn prefetch_and_lock_guest_text(base: usize) {
     use windows_sys::Win32::System::Memory::{
         PrefetchVirtualMemory, VirtualLock, WIN32_MEMORY_RANGE_ENTRY,
     };
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
     };
@@ -1505,25 +1527,16 @@ fn prefetch_and_lock_guest_text(base: usize) {
     let n_entries = if hot_range.is_some() { 2 } else { 1 };
     let prefetched = unsafe { PrefetchVirtualMemory(proc, n_entries, entries.as_mut_ptr(), 0) != 0 };
 
-    // 2. Pin guest `.text` into working set ONLY on >= 48 GiB workstations with >= 24 GiB free
-    //    (or explicit `LARP_LOCK_GUEST_TEXT=1`): on 32 GiB hosts, calling `SetProcessWorkingSetSize`
-    //    + `VirtualLock(97.5 MiB)` prevents Windows from balancing the process working set, bloating
-    //    Peak WS by +4.5-5.0 GB (11.3 -> 16.4 GB) and triggering `memman` Red-band / `vm_map` stalls.
-    //    `PrefetchVirtualMemory` above remains always ON (-5.1s boot, zero WS penalty).
-    const MIN_TOTAL_FOR_GUEST_LOCK: u64 = 48 << 30;
-    const MIN_AVAIL_FOR_GUEST_LOCK: u64 = 24 << 30;
+    // 2. Pin guest `.text` into the working set ONLY when explicitly requested via
+    //    `LARP_LOCK_GUEST_TEXT=1` (default OFF on ALL RAM sizes, including >= 48 GiB).
+    //    Calling `SetProcessWorkingSetSize` + `VirtualLock(97.5 MiB)` prevents Windows
+    //    from balancing the process working set, bloating Peak WS by +3.8-5.0 GB even
+    //    on 64 GB hosts. `PrefetchVirtualMemory` above remains always ON.
     const MAX_GUEST_LOCK_BYTES: usize = 112 << 20;
-    let force_guest_lock = matches!(
-        std::env::var("LARP_LOCK_GUEST_TEXT").ok().as_deref().map(str::trim),
-        Some("1" | "on" | "ON" | "true" | "TRUE" | "yes" | "YES")
-    );
-    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let lock_requested =
+        should_lock_guest_text(std::env::var("LARP_LOCK_GUEST_TEXT").ok().as_deref());
     let mut locked_kib = 0usize;
-    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0
-        && (force_guest_lock
-            || (mem.ullTotalPhys >= MIN_TOTAL_FOR_GUEST_LOCK && mem.ullAvailPhys >= MIN_AVAIL_FOR_GUEST_LOCK))
-    {
+    if lock_requested {
         let lock_len = text_len.min(MAX_GUEST_LOCK_BYTES);
         unsafe {
             let (mut min_ws, mut max_ws) = (0usize, 0usize);
@@ -1541,6 +1554,42 @@ fn prefetch_and_lock_guest_text(base: usize) {
         text_kib = text_len >> 10,
         prefetched,
         locked_kib,
-        "guest .text residency: prefetched (LARP_LOCK_GUEST_TEXT=1 forces working-set pin on <48 GiB hosts)"
+        lock_requested,
+        "guest .text residency: prefetched (working-set pin opt-in via LARP_LOCK_GUEST_TEXT=1)"
     );
+}
+
+#[cfg(test)]
+mod guest_text_lock_tests {
+    use super::should_lock_guest_text;
+
+    #[test]
+    fn guest_text_lock_is_opt_in_only() {
+        for off in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some("off"),
+            Some("OFF"),
+            Some("false"),
+            Some("no"),
+            Some("auto"),
+            Some("2"),
+        ] {
+            assert!(!should_lock_guest_text(off), "expected false for {off:?}");
+        }
+        for on in [
+            Some("1"),
+            Some(" 1 "),
+            Some("on"),
+            Some("ON"),
+            Some("true"),
+            Some("True"),
+            Some("yes"),
+            Some("YES"),
+        ] {
+            assert!(should_lock_guest_text(on), "expected true for {on:?}");
+        }
+    }
 }

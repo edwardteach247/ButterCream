@@ -78,8 +78,11 @@ pub struct SceneSpec {
     pub cam_pitch_deg: f32,
     pub cam_mode: CamMode,
     pub chaos: Option<ChaosSpec>,
+    pub chaos_tick_interval: Option<u32>,
     pub ped: Option<PedSpec>,
     pub look: Option<LookSpec>,
+    pub exact_z: bool,
+    pub hide_player: bool,
 }
 
 fn parse_u32_hex_or_dec(s: &str) -> Option<u32> {
@@ -184,6 +187,14 @@ fn parse_chaos(s: &str) -> Option<ChaosSpec> {
     })
 }
 
+fn parse_chaos_tick(s: &str) -> Option<u32> {
+    let t = s.trim();
+    if t.len() < 11 || !t.as_bytes()[..11].eq_ignore_ascii_case(b"chaos_tick:") {
+        return None;
+    }
+    t[11..].trim().parse::<u32>().ok().map(|n| n.clamp(15, 600))
+}
+
 fn parse_u64_hex_or_dec(s: &str) -> Option<u64> {
     let t = s.trim();
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
@@ -257,7 +268,7 @@ fn parse_coord(s: &str) -> Option<(CoordKind, Vec3)> {
 }
 
 /// Parses ButterCream pipe-delimited `tour.txt` into a list of scenes:
-/// `id | x,y,z | heading_deg | HH:MM | weather_hex | rain | clear | traffic | parked | burst_s | settle_s | steady_s | pan_s | cam_fov | cam_dz | cam_mode [| chaos:cars,waves,interval_ms,radius_m] [| pitch:<deg>]`
+/// `id | x,y,z | heading_deg | HH:MM | weather_hex | rain | clear | traffic | parked | burst_s | settle_s | steady_s | pan_s | cam_fov | cam_dz | cam_mode [| chaos:cars,waves,interval_ms,radius_m] [| chaos_tick:<ticks>] [| pitch:<deg>]`
 pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
     let mut scenes = Vec::new();
     for raw_line in text.lines() {
@@ -285,14 +296,23 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
         let cam_dz = parse_f32(cols[14]).unwrap_or(2.5);
         let cam_mode = parse_cam_mode(cols[15]);
         let mut chaos = None;
+        let mut chaos_tick_interval = None;
         let mut cam_pitch_deg = 0.0;
         let mut ped = None;
         let mut look = None;
+        let mut exact_z = false;
+        let mut hide_player = false;
         if let Some(extras) = cols.get(16..) {
             for col in extras {
                 if chaos.is_none() {
                     if let Some(c) = parse_chaos(col) {
                         chaos = Some(c);
+                        continue;
+                    }
+                }
+                if chaos_tick_interval.is_none() {
+                    if let Some(t) = parse_chaos_tick(col) {
+                        chaos_tick_interval = Some(t);
                         continue;
                     }
                 }
@@ -307,6 +327,14 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
                         look = Some(l);
                         continue;
                     }
+                }
+                if col.eq_ignore_ascii_case("exact_z") || col.eq_ignore_ascii_case("interior") {
+                    exact_z = true;
+                    continue;
+                }
+                if col.eq_ignore_ascii_case("hide_player") {
+                    hide_player = true;
+                    continue;
                 }
                 if let Some(p) = parse_pitch(col) {
                     cam_pitch_deg = p;
@@ -334,8 +362,11 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
             cam_pitch_deg,
             cam_mode,
             chaos,
+            chaos_tick_interval,
             ped,
             look,
+            exact_z,
+            hide_player,
         });
     }
     scenes

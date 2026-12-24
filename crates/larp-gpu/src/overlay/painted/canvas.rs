@@ -87,6 +87,203 @@ impl Canvas {
         }
     }
 
+    /// Blends a square straight-alpha RGBA sprite (`size x size`) onto the premultiplied canvas.
+    pub fn blend_rgba_sprite(&mut self, x0: i32, y0: i32, size: u32, sprite: &[[u8; 4]]) {
+        if size == 0 || sprite.len() < (size * size) as usize {
+            return;
+        }
+        for sy in 0..size {
+            for sx in 0..size {
+                let [r, g, b, a] = sprite[(sy * size + sx) as usize];
+                if a > 0 {
+                    self.put(x0 + sx as i32, y0 + sy as i32, [r, g, b], f32::from(a) / 255.0);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased filled rounded rectangle using a signed-distance field.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        if w <= 0.0 || h <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        let r = radius.max(0.0).min(w * 0.5).min(h * 0.5);
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        let cx = x + hw;
+        let cy = y + hh;
+        let x0 = (x.floor() as i32 - 1).max(0);
+        let y0 = (y.floor() as i32 - 1).max(0);
+        let x1 = ((x + w).ceil() as i32 + 1).min(self.w as i32);
+        let y1 = ((y + h).ceil() as i32 + 1).min(self.h as i32);
+        for py in y0..y1 {
+            let dy = (py as f32 + 0.5 - cy).abs() - (hh - r);
+            for px in x0..x1 {
+                let dx = (px as f32 + 0.5 - cx).abs() - (hw - r);
+                let out = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+                let inside = dx.max(dy).min(0.0);
+                let d = out + inside - r;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.put(px, py, color, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased rounded rectangle hairline outline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_rounded_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        thickness: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        if w <= 0.0 || h <= 0.0 || thickness <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        let r = radius.max(0.0).min(w * 0.5).min(h * 0.5);
+        let half_t = thickness * 0.5;
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        let cx = x + hw;
+        let cy = y + hh;
+        let x0 = (x.floor() as i32 - 1).max(0);
+        let y0 = (y.floor() as i32 - 1).max(0);
+        let x1 = ((x + w).ceil() as i32 + 1).min(self.w as i32);
+        let y1 = ((y + h).ceil() as i32 + 1).min(self.h as i32);
+        for py in y0..y1 {
+            let dy = (py as f32 + 0.5 - cy).abs() - (hh - r);
+            for px in x0..x1 {
+                let dx = (px as f32 + 0.5 - cx).abs() - (hw - r);
+                let out = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+                let inside = dx.max(dy).min(0.0);
+                let d = (out + inside - r).abs() - half_t;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.put(px, py, color, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased filled circle (for compact legend dots & spike indicators).
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: [u8; 3], alpha: f32) {
+        if r <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        let x0 = ((cx - r).floor() as i32 - 1).max(0);
+        let y0 = ((cy - r).floor() as i32 - 1).max(0);
+        let x1 = ((cx + r).ceil() as i32 + 1).min(self.w as i32);
+        let y1 = ((cy + r).ceil() as i32 + 1).min(self.h as i32);
+        for py in y0..y1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let d = (dx * dx + dy * dy).sqrt() - r;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.put(px, py, color, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// Horizontal dashed guide line inside `[x0, x1)` at row `y`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_hline_dashed(
+        &mut self,
+        x0: i32,
+        x1: i32,
+        y: i32,
+        thick: i32,
+        dash: i32,
+        gap: i32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        if x1 <= x0 || thick <= 0 || alpha <= 0.0 {
+            return;
+        }
+        let period = (dash + gap).max(1);
+        let mut x = x0;
+        while x < x1 {
+            let end = (x + dash.max(1)).min(x1);
+            self.fill_rect(x, y, end - x, thick, color, alpha);
+            x += period;
+        }
+    }
+
+    /// Measures the drawn advance width of `text` without modifying pixels.
+    pub fn measure(&self, size: f32, weight: i32, text: &str) -> f32 {
+        let size = if weight >= 600 && size <= 18.0 * self.k {
+            size * FIGURES
+        } else {
+            size
+        };
+        GDI.with(|g| {
+            let mut g = g.borrow_mut();
+            let g = g.get_or_insert_with(Gdi::new);
+            g.choose(if weight >= 600 { Face::Names } else { self.face });
+            g.cached(size, weight, text).map_or(0.0, |found| found.0 as f32)
+        })
+    }
+
+    /// Draws `text` right-aligned so its right edge lands at `right_x`; returns its width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_right(
+        &mut self,
+        right_x: f32,
+        y: f32,
+        size: f32,
+        weight: i32,
+        color: [u8; 3],
+        alpha: f32,
+        text: &str,
+    ) -> f32 {
+        let w = self.measure(size, weight, text);
+        self.text(right_x - w, y, size, weight, color, alpha, Align::Left, text)
+    }
+
+    /// Blends the cached `src` canvas over `self` at `(0, 0)` (used for background tint composition).
+    pub fn composite_over(&mut self, src: &Canvas) {
+        let rows = self.h.min(src.h);
+        let cols = self.w.min(src.w);
+        for y in 0..rows {
+            let dst_off = (y * self.w * 4) as usize;
+            let src_off = (y * src.w * 4) as usize;
+            let len = (cols * 4) as usize;
+            for (d, s) in self.px[dst_off..dst_off + len]
+                .chunks_exact_mut(4)
+                .zip(src.px[src_off..src_off + len].chunks_exact(4))
+            {
+                let a = f32::from(s[3]) / 255.0;
+                if a > 0.0 {
+                    let keep = 1.0 - a;
+                    d[0] = (f32::from(s[0]) + f32::from(d[0]) * keep).round().min(255.0) as u8;
+                    d[1] = (f32::from(s[1]) + f32::from(d[1]) * keep).round().min(255.0) as u8;
+                    d[2] = (f32::from(s[2]) + f32::from(d[2]) * keep).round().min(255.0) as u8;
+                    d[3] = (f32::from(s[3]) + f32::from(d[3]) * keep).round().min(255.0) as u8;
+                }
+            }
+        }
+    }
+
     /// `text` in Segoe UI of `size` pixels and `weight` (400 normal, 600 semibold, 700 bold),
     /// its cell's top at `y`; returns its width.
     #[allow(clippy::too_many_arguments)]

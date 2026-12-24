@@ -623,26 +623,34 @@ fn max_setting_choice(key: &str) -> Option<&'static str> {
     Some(match key {
         "ray_tracing" | "texture_detail" | "reflection_resolution" => "full",
         "upscaler_mode" => "native",
-        "frame_rate" | "desired_fps" => "144",
+        "frame_rate" => "uncapped",
+        "desired_fps" => "144",
         "scaling_mode" => "1/1",
+        "texture_cache" => "no cap",
+        "draw_scale" | "crowd_density" | "traffic_density" => "150%",
         // Full RT shadows replace raster backups: `+0x4A0 = 1` (1280 smallest), `+0x4B8 = 0`.
         "directional_shadow_quality" | "local_shadow_quality" => {
             larp_game::settings::rt_shadow_raster_backup(key)?.0
         }
-        // `+0x59C` caps at `high` (2); raw `3` silently falls back to 1/2-res.
-        "shadow_alpha_shadow_quality" => "high",
-        "global_illumination_quality"
+        // `+0x59C` and `+0x5BC` cap at `high` (2); raw `3` degrades or is out of range.
+        "shadow_alpha_shadow_quality" | "terrain_virtual_texture_quality" => "high",
+        // BVH supports level 4 (`ultra+`) for PCMR Max.
+        "bvh_quality" => "ultra+",
+        "ambient_lighting_quality"
+        | "global_illumination_quality"
+        | "hair_display_quality"
         | "lighting_quality"
         | "mirror_quality"
         | "particle_quality"
+        | "particle_lighting_quality"
         | "reflection_quality"
         | "subsurface_scatter_quality"
         | "tessellation"
         | "texture_quality"
         | "volumetrics_quality"
+        | "volumetrics_raymarch_quality"
         | "water_quality"
         | "alpha_transmission"
-        | "bvh_quality"
         | "decal_quality"
         | "deepsurface_quality"
         | "fur_display_quality"
@@ -665,7 +673,12 @@ fn max_setting_choice(key: &str) -> Option<&'static str> {
         | "water_surface_wave_sim_quality"
         | "water_tessellation_quality"
         | "weapon_max_texture_quality"
-        | "timecycle_quality" => "ultra",
+        | "timecycle_quality"
+        | "ai_behavior_quality"
+        | "ai_components_quality"
+        | "ai_motion_quality"
+        | "ai_timeslicing_quality"
+        | "physics_quality" => "ultra",
         "graphics_quality_preset" => "3",
         "directional_screen_space_shadow_quality"
         | "world_height_shadow_quality" => "1",
@@ -686,6 +699,7 @@ fn max_setting_choice(key: &str) -> Option<&'static str> {
         "decoration_resolution_shift"
         | "lens_flares_screen_res_div_exponent"
         | "small_cull_threshold" => "0",
+        "vehicle_lod_bias" => "-1",
         "grass_lod"
         | "lod_scale"
         | "tex_lod_scale_global"
@@ -1008,9 +1022,34 @@ pub fn sync_raw_reflections(settings: &Path) -> bool {
     on
 }
 
-/// The menu's own file beside the settings file (`menu::menu_file`).
+static MENU_BASE_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Resolves the effective `settings.ini` path from `LARP_SETTINGS_PATH` (when set
+/// and valid) so managed launcher presets can isolate `settings.ini` per preset
+/// while keeping `menu_style.ini`, `native-input/`, and `padcfg` in the shared
+/// title directory.
+pub fn resolve_settings_path(default_path: &Path, env_override: Option<&str>) -> PathBuf {
+    let Some(raw) = env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+    else {
+        return default_path.to_path_buf();
+    };
+    PathBuf::from(raw)
+}
+
+pub fn effective_settings_path(default_path: &Path) -> PathBuf {
+    let raw = std::env::var("LARP_SETTINGS_PATH").ok();
+    resolve_settings_path(default_path, raw.as_deref())
+}
+
+/// The menu's own file beside the shared title settings directory (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
-    settings.with_file_name("menu_style.ini")
+    MENU_BASE_PATH
+        .get()
+        .map(PathBuf::as_path)
+        .unwrap_or(settings)
+        .with_file_name("menu_style.ini")
 }
 
 /// The menu's own file as key and value.
@@ -1147,7 +1186,16 @@ pub fn low_preset() -> bool {
     })
 }
 
-pub fn load(path: PathBuf) {
+pub fn load(default_path: PathBuf) {
+    let path = effective_settings_path(&default_path);
+    if path != default_path {
+        let _ = MENU_BASE_PATH.set(default_path.clone());
+        println!(
+            "settings       isolated settings file: {} (menu_style.ini shared in {})",
+            path.display(),
+            default_path.parent().unwrap_or(&default_path).display()
+        );
+    }
     sync_raw_reflections(&path);
     // False when the file is there but did not read: the menu then writes nothing over it.
     let mut writable = true;
@@ -1186,19 +1234,24 @@ pub fn load(path: PathBuf) {
         }
     };
     let file = file::File::parse(&text);
-    let sync_log = sync::SyncLog::new(&path, sync::enabled());
+    let sync_log = sync::SyncLog::new(&default_path, sync::enabled());
+    let mut from_direct_env = Vec::with_capacity(SETTINGS.len());
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
-        .map(|def| Opt {
-            def,
-            wanted: None,
-            running: None,
-            queued: None,
-            title: None,
-            env: env(def)
-                .or_else(|| max_setting_env(def))
-                .or_else(|| ultra_high_fps_test_env(def)),
-            staged: false,
+        .map(|def| {
+            let direct = env(def);
+            from_direct_env.push(direct.is_some());
+            Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: direct
+                    .or_else(|| max_setting_env(def))
+                    .or_else(|| ultra_high_fps_test_env(def)),
+                staged: false,
+            }
         })
         .collect();
     for line in file.strays() {
@@ -1250,11 +1303,14 @@ pub fn load(path: PathBuf) {
     }
     let heat_haze_running = heat_haze_env.unwrap_or_else(|| heat_haze_wanted.unwrap_or(true));
     larp_gpu::ask_heat_haze(heat_haze_running);
-    for o in &mut opts {
+    for (o, direct_env) in opts.iter_mut().zip(from_direct_env.into_iter()) {
         // When two-way Launcher <-> F10 sync is active (`LARP_LAUNCHER_SYNC=1`),
         // launcher-passed env vars seed the option cleanly without locking it read-only in F10.
-        if sync_log.active()
-            && !matches!(
+        // Derived preset env values (`max_setting_env` / `ultra_high_fps_test_env`) do NOT set
+        // the underlying process var (so e.g. `texture_cache` stays live-editable) and yield to
+        // explicit overrides written into `settings.ini` (e.g. a custom preset forked from max).
+        let is_locked_boot_env = direct_env
+            && matches!(
                 o.def.env,
                 Some(
                     "LARP_KEPT_MIPS_MB"
@@ -1264,19 +1320,23 @@ pub fn load(path: PathBuf) {
                         | "LARP_STRETCH"
                         | "LARP_HEAT_HAZE"
                 )
-            )
+            );
+        if sync_log.active()
+            && !is_locked_boot_env
             && let Some((ref text, val)) = o.env
         {
-            if let Some(pick) = parse(o.def, text).or_else(|| {
-                o.def
-                    .choices
-                    .iter()
-                    .position(|c| (c.value - val).abs() < 1e-4)
-                    .map(Some)
-            }) {
-                o.wanted = pick;
-                o.env = None;
+            if direct_env || o.wanted.is_none() {
+                if let Some(pick) = parse(o.def, text).or_else(|| {
+                    o.def
+                        .choices
+                        .iter()
+                        .position(|c| (c.value - val).abs() < 1e-4)
+                        .map(Some)
+                }) {
+                    o.wanted = pick;
+                }
             }
+            o.env = None;
         }
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
@@ -2399,7 +2459,10 @@ fn rt_mode_now() -> u8 {
 }
 
 /// `graphics = ultra` (`LARP_GRAPHICS=ultra`): holds every quality setting of the
-/// title that has an `ultra` level at `ultra`, and its `rt_*` switches `on`.
+/// title that has an `ultra` level at `ultra`, `shadow_alpha_shadow_quality` and
+/// `terrain_virtual_texture_quality` at their `high` max, and its `rt_*` switches `on`.
+/// Intentionally keeps `bvh_quality` at `ultra` (3), leaving `ultra+` (4), native 4K,
+/// 150% densities, and `no cap` texture cache for `LARP_MAX_SETTINGS=1` (PCMR Max).
 /// When full RT shadows are active (`rt_mode == 2`), redundant raster backup
 /// shadows drop to their minimum (`+0x4A0 = 1`, `+0x4B8 = 0`).
 fn ultra_for(def: &Setting, gfx_ultra: bool, rt_mode: u8) -> Option<f64> {
@@ -2411,10 +2474,16 @@ fn ultra_for(def: &Setting, gfx_ultra: bool, rt_mode: u8) -> Option<f64> {
     {
         return Some(val);
     }
+    if def.key == "bvh_quality" {
+        return def.choices.iter().find(|c| c.text == "ultra").map(|c| c.value);
+    }
     let top = def.choices.last()?;
     (top.text == "ultra"
         || (rt_mode != 0 && def.key.starts_with("rt_") && top.text == "on")
-        || def.key == "shadow_alpha_shadow_quality")
+        || matches!(
+            def.key,
+            "shadow_alpha_shadow_quality" | "terrain_virtual_texture_quality"
+        ))
         .then_some(top.value)
 }
 
@@ -2422,22 +2491,19 @@ fn ultra(def: &Setting) -> Option<f64> {
     ultra_for(def, GFX_ULTRA.load(Ordering::Relaxed), rt_mode_now())
 }
 
-/// Applies the ray-tracing mode override and sun-shadow minimum floor for an
-/// explicit effective `rt_mode` (`0` off, `1` reduced, `2` full).
-fn floor_for(key: &str, written: Option<f64>, title: f64, rt_mode: u8) -> Option<f64> {
-    const RT_SUN_SHADOWS_MIN: f64 = 1.0;
+/// Applies the ray-tracing mode override for an explicit effective `rt_mode`
+/// (`0` off, `1` reduced, `2` full). `rt_directional_shadows` respects `low`
+/// (`0.0`) when `rt_mode == 2` so stock Series X shadows remain selectable.
+fn floor_for(key: &str, written: Option<f64>, _title: f64, rt_mode: u8) -> Option<f64> {
     match rt_mode {
         0 if key.starts_with("rt_") => return Some(0.0),
         1 if key.starts_with("rt_") && key.ends_with("_shadows") => return Some(0.0),
         _ => {}
     }
-    if rt_mode != 0 && key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
-        return Some(RT_SUN_SHADOWS_MIN);
-    }
     written
 }
 
-/// Applies the ray-tracing mode override and sun-shadow minimum floor.
+/// Applies the ray-tracing mode override.
 fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
     floor_for(key, written, title, rt_mode_now())
 }
@@ -2447,18 +2513,22 @@ mod floor_tests {
     use super::*;
 
     #[test]
-    fn rt_sun_shadows_never_below_medium_when_full() {
-        assert_eq!(floor_for("rt_directional_shadows", None, 0.0, 2), Some(1.0));
+    fn rt_sun_shadows_allows_low_when_full_and_clamps_off_or_reduced() {
+        assert_eq!(floor_for("rt_directional_shadows", None, 0.0, 2), None);
         assert_eq!(floor_for("rt_directional_shadows", None, 1.0, 2), None);
         assert_eq!(floor_for("rt_directional_shadows", None, 2.0, 2), None);
-        assert_eq!(floor_for("rt_directional_shadows", Some(0.0), 3.0, 2), Some(1.0));
+        assert_eq!(floor_for("rt_directional_shadows", Some(0.0), 3.0, 2), Some(0.0));
+        assert_eq!(floor_for("rt_directional_shadows", Some(1.0), 0.0, 2), Some(1.0));
+        assert_eq!(floor_for("rt_directional_shadows", Some(2.0), 0.0, 2), Some(2.0));
         assert_eq!(floor_for("rt_directional_shadows", Some(3.0), 0.0, 2), Some(3.0));
         assert_eq!(floor_for("rt_local_shadows", None, 0.0, 2), None);
         assert_eq!(floor_for("rt_dynamic_shadows", None, 1.0, 2), None);
         assert_eq!(floor_for("rt_dynamic_shadows", Some(1.0), 0.0, 2), Some(1.0));
         assert_eq!(floor_for("rt_dynamic_shadows", Some(0.0), 1.0, 2), Some(0.0));
         assert_eq!(floor_for("rt_directional_shadows", None, 2.0, 1), Some(0.0));
+        assert_eq!(floor_for("rt_directional_shadows", Some(3.0), 2.0, 1), Some(0.0));
         assert_eq!(floor_for("rt_local_shadows", None, 2.0, 1), Some(0.0));
+        assert_eq!(floor_for("rt_directional_shadows", None, 2.0, 0), Some(0.0));
         assert_eq!(floor_for("rt_directional_shadows", Some(3.0), 2.0, 0), Some(0.0));
     }
 
@@ -2478,9 +2548,12 @@ mod floor_tests {
         assert_eq!(floor_for("rt_lod_light_shadows", None, 1.0, off_mode), Some(0.0));
         assert_eq!(floor_for("rt_dynamic_shadows", Some(1.0), 1.0, off_mode), Some(0.0));
 
-        // HW RT ON preserves 5.0.0 behavior identically.
+        // HW RT ON leaves stock Low (0.0) untouched while passing explicit overrides through.
         let on_mode = effective_rt_mode(2, false);
-        assert_eq!(floor_for("rt_directional_shadows", None, 0.0, on_mode), Some(1.0));
+        assert_eq!(floor_for("rt_directional_shadows", None, 0.0, on_mode), None);
+        assert_eq!(floor_for("rt_directional_shadows", Some(0.0), 2.0, on_mode), Some(0.0));
+        assert_eq!(floor_for("rt_directional_shadows", Some(1.0), 0.0, on_mode), Some(1.0));
+        assert_eq!(floor_for("rt_directional_shadows", Some(3.0), 0.0, on_mode), Some(3.0));
 
         // Raster backups are demoted only when full RT shadows are active (`rt_mode == 2`).
         let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key);
@@ -2527,18 +2600,56 @@ mod floor_tests {
             }
         }
         assert!(matched > 50, "expected max_setting_choice to cover settings table");
-        // Verify the 3 fixed keys from WP-BC3.
+        // Verify PCMR Max cranked choices & fixed keys.
         assert_eq!(max_setting_choice("upscaler_mode"), Some("native"));
-        assert_eq!(max_setting_choice("frame_rate"), Some("144"));
+        assert_eq!(max_setting_choice("frame_rate"), Some("uncapped"));
+        assert_eq!(max_setting_choice("desired_fps"), Some("144"));
         assert_eq!(max_setting_choice("scaling_mode"), Some("1/1"));
+        assert_eq!(max_setting_choice("texture_cache"), Some("no cap"));
+        assert_eq!(max_setting_choice("draw_scale"), Some("150%"));
+        assert_eq!(max_setting_choice("crowd_density"), Some("150%"));
+        assert_eq!(max_setting_choice("traffic_density"), Some("150%"));
+        assert_eq!(max_setting_choice("bvh_quality"), Some("ultra+"));
+        assert_eq!(max_setting_choice("ambient_lighting_quality"), Some("ultra"));
+        assert_eq!(max_setting_choice("particle_lighting_quality"), Some("ultra"));
+        assert_eq!(max_setting_choice("volumetrics_raymarch_quality"), Some("ultra"));
+        assert_eq!(max_setting_choice("hair_display_quality"), Some("ultra"));
+        assert_eq!(max_setting_choice("terrain_virtual_texture_quality"), Some("high"));
+        assert_eq!(max_setting_choice("ai_behavior_quality"), Some("ultra"));
+        assert_eq!(max_setting_choice("ai_components_quality"), Some("ultra"));
+        assert_eq!(max_setting_choice("ai_motion_quality"), Some("ultra"));
+        assert_eq!(max_setting_choice("ai_timeslicing_quality"), Some("ultra"));
+        assert_eq!(max_setting_choice("physics_quality"), Some("ultra"));
+        assert_eq!(max_setting_choice("vehicle_lod_bias"), Some("-1"));
+        assert_eq!(max_setting_choice("manual_mip_bias"), None);
         assert_eq!(max_setting_choice("upscaler_scale"), None);
         assert_eq!(max_setting_choice("directional_shadow_quality"), Some("low"));
         assert_eq!(max_setting_choice("local_shadow_quality"), Some("low"));
+        assert_eq!(max_setting_choice("rt_directional_shadows"), Some("ultra"));
         assert_eq!(max_setting_choice("shadow_alpha_shadow_quality"), Some("high"));
         assert_eq!(max_setting_choice("directional_screen_space_shadow_quality"), Some("1"));
         assert_eq!(max_setting_choice("world_height_shadow_quality"), Some("1"));
         // Verify default upscaler_mode remains performance (0.5) out of the box.
         assert_eq!(Target::UpscalerScale.layer_default(), Some("performance"));
+    }
+
+    #[test]
+    fn ultra_mode_keeps_bvh_ultra_and_caps_terrain_vt_and_alpha_shadows_high() {
+        let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("missing {key}"));
+        assert_eq!(ultra_for(find("bvh_quality"), true, 2), Some(3.0));
+        assert_eq!(ultra_for(find("rt_directional_shadows"), true, 2), Some(3.0));
+        assert_eq!(floor_for("rt_directional_shadows", ultra_for(find("rt_directional_shadows"), true, 1), 0.0, 1), Some(0.0));
+        assert_eq!(ultra_for(find("terrain_virtual_texture_quality"), true, 2), Some(2.0));
+        assert_eq!(ultra_for(find("shadow_alpha_shadow_quality"), true, 2), Some(2.0));
+        assert_eq!(ultra_for(find("ambient_lighting_quality"), true, 2), Some(3.0));
+        assert_eq!(ultra_for(find("particle_lighting_quality"), true, 2), Some(3.0));
+        assert_eq!(ultra_for(find("volumetrics_raymarch_quality"), true, 2), Some(3.0));
+        assert_eq!(ultra_for(find("hair_display_quality"), true, 2), Some(3.0));
+        assert_eq!(ultra_for(find("ai_behavior_quality"), true, 2), Some(3.0));
+        assert_eq!(ultra_for(find("physics_quality"), true, 2), Some(3.0));
+        assert_eq!(ultra_for(find("draw_scale"), true, 2), None);
+        assert_eq!(ultra_for(find("upscaler_mode"), true, 2), None);
+        assert_eq!(ultra_for(find("texture_cache"), true, 2), None);
     }
 
     #[test]
@@ -2881,5 +2992,19 @@ mod floor_tests {
                 .unwrap_or_else(|| panic!("{text} failed to parse"));
             assert_eq!(size_of(res.choices[idx].value), (w, h));
         }
+    }
+
+    #[test]
+    fn resolve_settings_path_isolates_override_and_rejects_invalid() {
+        let base = Path::new(r"C:\bc\data\7952987A\settings.ini");
+        assert_eq!(super::resolve_settings_path(base, None), base);
+        assert_eq!(super::resolve_settings_path(base, Some("")), base);
+        assert_eq!(super::resolve_settings_path(base, Some("   ")), base);
+        assert_eq!(super::resolve_settings_path(base, Some("bad\0path.ini")), base);
+        let iso = r"C:\bc\data\runtime\std-seriess\settings.ini";
+        assert_eq!(
+            super::resolve_settings_path(base, Some(&format!("  {iso}  "))),
+            PathBuf::from(iso)
+        );
     }
 }

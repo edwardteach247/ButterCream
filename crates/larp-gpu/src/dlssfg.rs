@@ -581,7 +581,11 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
 
 /// Reads the title's camera on the calling thread (`crate::gametaa`).
 pub(crate) fn camera_now() -> Option<Camera> {
-    CAMERA_SOURCE.get().and_then(|source| source())
+    let cam = CAMERA_SOURCE.get().and_then(|source| source())?;
+    if crate::overlay::perf::full_visible() {
+        crate::overlay::perf::record_camera_pose(cam.matrix, cam.fov_degrees);
+    }
+    Some(cam)
 }
 
 /// Asks each generator whether it is there, and keeps the answers for

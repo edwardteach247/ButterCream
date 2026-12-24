@@ -4,12 +4,12 @@
 use std::collections::HashMap;
 use super::*;
 
-struct BoundedLoop {
-    header: usize,
-    latches: Vec<usize>,
-    in_loop: Vec<bool>,
+pub(super) struct BoundedLoop {
+    pub(super) header: usize,
     #[allow(dead_code)]
-    size: usize,
+    pub(super) latches: Vec<usize>,
+    pub(super) in_loop: Vec<bool>,
+    pub(super) size: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -162,7 +162,7 @@ fn eval_f32_cmp_finite(p: u8, lhs: f32, rhs: f32) -> bool {
 impl Module {
     /// Returns true iff removing all dominator back edges `(u -> v)` (`dominates(idom, v, u)`)
     /// leaves an acyclic graph (Hecht–Ullman reducibility criterion).
-    fn is_reducible_cfg(&self, tree: &Tree) -> bool {
+    pub(super) fn is_reducible_cfg(&self, tree: &Tree) -> bool {
         let n = self.blocks.len();
         let mut color = vec![0u8; n]; // 0 = unvisited, 1 = on stack, 2 = done
         let mut stack: Vec<(usize, usize)> = Vec::new();
@@ -198,7 +198,7 @@ impl Module {
         true
     }
 
-    fn build_def_block(&self) -> Vec<usize> {
+    pub(super) fn build_def_block(&self) -> Vec<usize> {
         let mut def_block = vec![usize::MAX; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
             for &id in blk.phis.iter().chain(&blk.body) {
@@ -208,7 +208,7 @@ impl Module {
         def_block
     }
 
-    fn collect_natural_loops(&self, tree: &Tree) -> Vec<BoundedLoop> {
+    pub(super) fn collect_natural_loops(&self, tree: &Tree) -> Vec<BoundedLoop> {
         let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::default();
         for &b in &tree.order {
             for &s in successors(self.blocks[b].term).iter() {

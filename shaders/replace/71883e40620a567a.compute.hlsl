@@ -32,8 +32,8 @@ static const uint  SHIFT_MAX_SLOT = 2097151u;
 static const uint  RAW_MAX_OFFSET = 2147483584u;
 static const float INV_4095_X2    = 0.000488400517f; // 2.0 / 4095.0
 
-groupshared float3 s_ycocg[64];
-groupshared float2 s_pix[64];
+groupshared float3 s_ycocg[192];
+groupshared float2 s_pix[192];
 groupshared uint   s_tileNeedsWork;
 
 uint table_word(uint table_base, uint byte_off)
@@ -188,37 +188,54 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
 
     uint scale = WaveReadLaneFirst((uint)round(fullRes.x / traceRes.x));
     int2 baseTile = int2((uint2(pix) & ~7u) / scale) - 2;
+    bool wideCache = WaveReadLaneFirst(
+        (scale <= 1u)
+        || (fullRes.x != traceRes.x * (float)scale)
+        || (fullRes.y != traceRes.y * (float)scale)
+    );
+    uint ldsStrideShift = wideCache ? 4u : 3u;
+    int  ldsMaxCoord    = wideCache ? 11 : 7;
 
-    // 1. Preload 8x8 trace-resolution neighborhood into LDS (1 iteration per thread).
+    // 1. Preload trace-resolution neighborhood into LDS.
+    //    Exact half-res (scale == 2) fits in 8x8 (64 entries, 1 pass); full-res
+    //    (scale == 1) and non-exact ratios use 12x16 (192 entries, 3 passes, rows 0..11)
+    //    so cLds + [-2..2] in [0..11] never reads out of bounds (matches by_hash/code.rs).
     {
-        uint tx = gtid & 7u;
-        uint ty = gtid >> 3u;
-        int2 sp = clamp(baseTile + int2((int)tx, (int)ty), int2(0, 0), int2(traceRes - 1.0f));
-
         Texture2D<float4> t_hitInfo = ResourceDescriptorHeap[tex_slot(tabB, 192u)];
         Texture2D<float4> t_rawRefl = ResourceDescriptorHeap[tex_slot(tabB, 416u)];
         Texture2D<float4> t_depth   = ResourceDescriptorHeap[tex_slot(tabA, 3008u)];
-
-        uint hitWord = asuint(t_hitInfo.Load(int3(sp, 0)).x);
-        int2 fullSp  = sp * (int)scale;
-        float3 col   = float3(0.0f, 0.0f, 0.0f);
-
-        if (hitWord == 0xffffffffu)
+        uint loadCount = wideCache ? 192u : 64u;
+        [loop]
+        for (uint i = gtid; i < loadCount; i += 64u)
         {
-            if (t_depth.Load(int3(fullSp, 0)).x != 0.0f)
+            uint tx = wideCache ? (i >> 4u) : (i & 7u);
+            uint ty = wideCache ? (i & 15u) : (i >> 3u);
+            if (!wideCache || (ty < 12u))
             {
-                col = t_rawRefl.Load(int3(fullSp, 0)).xyz;
+                int2 sp = clamp(baseTile + int2((int)tx, (int)ty), int2(0, 0), int2(traceRes - 1.0f));
+
+                uint hitWord = asuint(t_hitInfo.Load(int3(sp, 0)).x);
+                int2 fullSp  = sp * (int)scale;
+                float3 col   = float3(0.0f, 0.0f, 0.0f);
+
+                if (hitWord == 0xffffffffu)
+                {
+                    if (t_depth.Load(int3(fullSp, 0)).x != 0.0f)
+                    {
+                        col = t_rawRefl.Load(int3(fullSp, 0)).xyz;
+                    }
+                }
+                else
+                {
+                    fullSp += int2((int)((hitWord >> 24u) & 1u), (int)((hitWord >> 25u) & 1u));
+                    col = t_rawRefl.Load(int3(fullSp, 0)).xyz;
+                }
+
+                uint ldsIdx = wideCache ? i : (tx * 8u + ty);
+                s_ycocg[ldsIdx] = rgb_to_ycocg_tm(col, exposure, tmScale);
+                s_pix[ldsIdx]   = float2(fullSp);
             }
         }
-        else
-        {
-            fullSp += int2((int)((hitWord >> 24u) & 1u), (int)((hitWord >> 25u) & 1u));
-            col = t_rawRefl.Load(int3(fullSp, 0)).xyz;
-        }
-
-        uint ldsIdx = tx * 8u + ty;
-        s_ycocg[ldsIdx] = rgb_to_ycocg_tm(col, exposure, tmScale);
-        s_pix[ldsIdx]   = float2(fullSp);
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -299,7 +316,8 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
         int2 cLds = tracePix - baseTile;
         if (isCenterSample)
         {
-            centerYcc = s_ycocg[(uint)cLds.x * 8u + (uint)cLds.y];
+            int2 cc = clamp(cLds, int2(0, 0), int2(ldsMaxCoord, ldsMaxCoord));
+            centerYcc = s_ycocg[((uint)cc.x << ldsStrideShift) + (uint)cc.y];
         }
 
         // 3. 5x5 spatial weighted mean & variance in YCoCg (float32, zero software f16!).
@@ -311,11 +329,15 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
         [loop]
         for (int dx = -2; dx <= 2; ++dx)
         {
-            uint colBase = (uint)(cLds.x + dx) * 8u;
+            int lx = cLds.x + dx;
+            if (lx < 0 || lx > ldsMaxCoord) continue;
+            uint colBase = (uint)lx << ldsStrideShift;
             [unroll]
             for (int dy = -2; dy <= 2; ++dy)
             {
-                uint idx = colBase + (uint)(cLds.y + dy);
+                int ly = cLds.y + dy;
+                if (ly < 0 || ly > ldsMaxCoord) continue;
+                uint idx = colBase + (uint)ly;
                 float3 tap = s_ycocg[idx];
                 if (any(tap != 0.0f))
                 {

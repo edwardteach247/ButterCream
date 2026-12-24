@@ -39,9 +39,9 @@ pub(crate) static BASE: AtomicUsize = AtomicUsize::new(0);
 const INPUT_UPDATE: usize = 0x223_2ff0;
 const INPUT_UPDATE_ENTRY: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x48];
 
-/// Places native input when `LARP_NATIVE_INPUT=1` and the title is the build it knows.
+/// Places native input when `LARP_NATIVE_INPUT` is enabled (default ON) and the title is the build it knows.
 pub fn install(hash: &str, base: usize) {
-    // The host's one decision: asked for (`LARP_NATIVE_INPUT=1`, mouse and keyboard
+    // The host's one decision: asked for (default ON unless `LARP_NATIVE_INPUT=0`, mouse and keyboard
     // on, not `LARP_CONTROLS=pad`). Anything below that fails leaves the host
     // untold ([`larp_hle::native::set_installed`]), so the regular path runs.
     if !larp_hle::native::requested() {

@@ -868,6 +868,25 @@ impl LoadedImage {
         let g = m.granularity;
         let n_chunks = m.image_alloc_size / g;
         let (mut rx, mut ro, mut rw, mut rwx, mut failed) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut stub_sealed = false;
+        if m.large_pages {
+            // Windows does not permit VirtualProtect on MEM_LARGE_PAGES allocations
+            // (always fails with ERROR_INVALID_ADDRESS / os error 487). Keep them RWX
+            // without emitting 6 spurious warnings on every launch.
+            rwx = n_chunks;
+            MANUAL_FINALIZED.store(true, Ordering::Release);
+            unsafe {
+                FlushInstructionCache(GetCurrentProcess(), base as *const c_void, m.total_alloc_size);
+            }
+            tracing::info!(
+                large_pages = true,
+                granularity_kb = g >> 10,
+                rwx,
+                stub_sealed,
+                "V3-2.4 finalized manual image page protections (2 MiB MEM_LARGE_PAGES remain RWX per Windows API)"
+            );
+            return;
+        }
         let mut i = 0usize;
         while i < n_chunks {
             let start_rva = (i * g) as u32;
@@ -907,7 +926,6 @@ impl LoadedImage {
             }
             i = run_end;
         }
-        let mut stub_sealed = false;
         if m.stub_slab_base != 0 && m.stub_slab_len > 0 {
             let mut old = 0u32;
             if unsafe {

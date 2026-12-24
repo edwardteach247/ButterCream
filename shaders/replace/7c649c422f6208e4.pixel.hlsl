@@ -528,11 +528,15 @@ float4 main(PSInput inp) : SV_Target0
     [branch]
     if (isSDR)
     {
-        return float4(saturate(mad(r180, noiseA, color)), saturate(outLuma));
+        // Single <=0.5 LSB TPDF dither in SDR (paired with b30b0ce52e51bc0c duplicate-dither
+        // bypass in by_hash/code.rs so both passes do not stack into visible wall flicker).
+        float3 ditherAmp = min(r180, 0.5f / 255.0f);
+        float triNoise = (1.0f - sqrt(max(0.0f, 1.0f - abs(noiseA)))) * sign(noiseA);
+        return float4(saturate(mad(ditherAmp, triNoise, color)), saturate(outLuma));
     }
     else
     {
-        float triNoise = (1.0f - sqrt(1.0f - abs(noiseA))) * sign(noiseA);
+        float triNoise = (1.0f - sqrt(max(0.0f, 1.0f - abs(noiseA)))) * sign(noiseA);
         return float4(mad(r180, triNoise, color), outLuma);
     }
 }

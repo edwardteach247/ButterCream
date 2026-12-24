@@ -112,6 +112,7 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_PANEL_COLOR"),
     },
     Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_SMALL_DETAIL") },
+    Start { key: "panel_advanced_info", store: Store::Menu, values: OFF_ON, first: Some("LARP_PANEL_ADVANCED_INFO") },
     Start {
         key: "overlay_theme",
         store: Store::Menu,
@@ -220,7 +221,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "native_input",
         store: Store::Menu,
-        values: OFF_ON,
+        values: ON_OFF,
         first: Some("LARP_NATIVE_INPUT"),
     },
     Start {
@@ -514,7 +515,12 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     }
     if matches!(
         o.key,
-        "panel_corner" | "panel_scale" | "panel_opacity" | "panel_color" | "panel_small_detail"
+        "panel_corner"
+            | "panel_scale"
+            | "panel_opacity"
+            | "panel_color"
+            | "panel_small_detail"
+            | "panel_advanced_info"
     ) {
         larp_gpu::overlay::panels::set(o.key, value);
         if o.key == "panel_corner" {

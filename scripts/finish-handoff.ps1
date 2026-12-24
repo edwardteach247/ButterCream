@@ -579,6 +579,11 @@ try {
 
     # [2/6] Release Build Gate (Tier 3 = PGO + ThinLTO-750 release; Tier 2 = Fat-LTO release; diag is local-only unless -IncludeDiag)
     if (-not $SkipBuild) {
+        $prevBcVersion = [Environment]::GetEnvironmentVariable("BC_VERSION", "Process")
+        if (-not [string]::IsNullOrWhiteSpace($Tag)) {
+            [Environment]::SetEnvironmentVariable("BC_VERSION", $Tag.Trim(), "Process")
+        }
+        try {
         if ($Tier -eq 3) {
             if ($IncludeDiag) {
                 Write-Host "[2/6] Running Tier 3 build: 2-stage LLVM PGO + ThinLTO-750 release + opt-in Fat-LTO diag..." -ForegroundColor Cyan
@@ -616,6 +621,9 @@ try {
             } finally {
                 [Environment]::SetEnvironmentVariable("CARGO_ENCODED_RUSTFLAGS", $prevRustflags, "Process")
             }
+        }
+        } finally {
+            [Environment]::SetEnvironmentVariable("BC_VERSION", $prevBcVersion, "Process")
         }
     }
 

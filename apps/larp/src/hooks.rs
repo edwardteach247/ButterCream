@@ -2871,6 +2871,27 @@ fn camera() -> Option<larp_hle::dlssfg::Camera> {
     }
 }
 
+/// Fallback camera pose reader for the Full F9 panel when no upscaler/FG calls
+/// `dlssfg::camera_now()` (reads the active render viewport index without TLS).
+fn camera_pose_fallback() -> Option<larp_hle::overlay::perf::CameraPose> {
+    let (v, base, _tls_index) = VIEWPORTS.get()?;
+    // SAFETY: read-only `.data` globals of the verified build; index bounded to `0..16`.
+    unsafe {
+        let mut index = ((base + v.index[1]) as *const i32).read_volatile();
+        if !(0..16).contains(&index) {
+            index = ((base + v.index[0]) as *const i32).read_volatile();
+        }
+        if !(0..16).contains(&index) {
+            return None;
+        }
+        let record = base + v.table + index as usize * v.record;
+        let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
+        let [_near, _far, fov_degrees, _aspect] =
+            ((record + v.perspective) as *const [f32; 4]).read_volatile();
+        larp_hle::overlay::perf::camera_pose_from_matrix(matrix, fov_degrees)
+    }
+}
+
 /// Gives frame generation the title's camera, if this build's viewport
 /// records are known; false if not. Call before the title runs.
 pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
@@ -2882,6 +2903,7 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     };
     let _ = VIEWPORTS.set((viewports, base, tls_index));
     larp_hle::dlssfg::set_camera_source(camera);
+    larp_hle::overlay::perf::set_camera_reader(camera_pose_fallback);
     true
 }
 
@@ -3514,6 +3536,7 @@ const REFLECTION_TILE_SLOTS: [(usize, usize); 2] = [
 ];
 type TileSlots = [AtomicUsize; REFLECTION_TILE_KINDS];
 static REFLECTION_SETUP: AtomicUsize = AtomicUsize::new(0);
+static REFLECTION_SETUP_DETOURED: AtomicBool = AtomicBool::new(false);
 static REFLECTION_TILES: std::sync::OnceLock<[(usize, usize); 2]> = std::sync::OnceLock::new();
 static OWN_TILES: [TileSlots; 2] =
     [const { [const { AtomicUsize::new(0) }; REFLECTION_TILE_KINDS] }; 2];
@@ -3556,7 +3579,9 @@ extern "system" fn reflection_setup(reset: *const c_void) {
     // nothing draws while the frame-reset setup callback runs.
     let at = |address: usize| unsafe { &*(address as *const TileSlots) };
     let lists = [0, 1].map(|i| (at(slots[i].0), at(slots[i].1), &OWN_TILES[i]));
+    larp_hle::rt_clarity::before_sr_reset();
     let shared = with_own_tiles(&lists, || original(reset));
+    larp_hle::rt_clarity::after_sr_reset();
     if shared != 0 {
         tracing::info!("reflections: {shared} shared tile list slots separated");
     }
@@ -3581,10 +3606,13 @@ pub fn reflection_tiles(blake3_hex: &str, base: usize) {
             &REFLECTION_SETUP,
         )
     } {
-        Ok(()) => tracing::info!(
-            site = format_args!("{REFLECTION_SETUP_RVA:#x}"),
-            "hook: reflections' setup detoured (tile-list separation after Ultra GI)"
-        ),
+        Ok(()) => {
+            REFLECTION_SETUP_DETOURED.store(true, Ordering::Release);
+            tracing::info!(
+                site = format_args!("{REFLECTION_SETUP_RVA:#x}"),
+                "hook: reflections' setup detoured (tile-list separation after Ultra GI)"
+            );
+        }
         Err(e) => tracing::warn!(
             "hook: the reflections' setup at title+{REFLECTION_SETUP_RVA:#x} not placed: {e}; {WITHOUT}"
         ),
@@ -5059,16 +5087,29 @@ pub fn rt_clarity(blake3_hex: &str, base: usize) {
         return;
     };
     let f = &table.sr_init_reset;
-    // SAFETY: table verified for this exact image hash; single-threaded before title entry.
-    match unsafe {
-        larp_loader::detour(
-            base + f.rva,
-            f.entry,
-            f.rip_relative,
-            sr_init_reset_hook as *const () as usize,
-            &SR_INIT_RESET,
-        )
-    } {
+    // Reuse `reflection_tiles`' existing detour at `REFLECTION_SETUP_RVA` (0x1eea9e0)
+    // so both tile-list separation and Ultra RT 2.0 / `rt_clarity` run cleanly.
+    let init_hook = if REFLECTION_SETUP_DETOURED.load(Ordering::Acquire)
+        && f.rva == REFLECTION_SETUP_RVA
+    {
+        tracing::debug!(
+            "rt tuning: reusing existing sr_init_reset detour at title+{:#x}",
+            f.rva
+        );
+        Ok(())
+    } else {
+        // SAFETY: table verified for this exact image hash; single-threaded before title entry.
+        unsafe {
+            larp_loader::detour(
+                base + f.rva,
+                f.entry,
+                f.rip_relative,
+                sr_init_reset_hook as *const () as usize,
+                &SR_INIT_RESET,
+            )
+        }
+    };
+    match init_hook {
         Ok(()) => {
             // SAFETY: `base` is the mapped image `table` describes.
             unsafe { larp_hle::rt_clarity::hooked(base, table) };

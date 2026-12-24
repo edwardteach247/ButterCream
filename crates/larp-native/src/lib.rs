@@ -4,12 +4,12 @@
 //! future BuildWatch syncs are a single `git diff` against `UPSTREAM_SYNC.md`.
 //!
 //! Modes:
-//! - `LARP_NATIVE_INPUT=1`: full native RAGE KBM action bindings, prompt rebinding,
+//! - `LARP_NATIVE_INPUT` (default ON; `0|off|false|no` disables): full native RAGE KBM action bindings, prompt rebinding,
 //!   minigames (gym, pool, mini golf, meditation, Wyatt rev, lockpick, fishing, shop cams),
 //!   GTA V PC mouse steering, weapon/item hotkeys, phone touchscreen, and Berry Espresso `F2` UI.
-//! - `LARP_PHONE_TOUCH=1`: standalone phone touchscreen only (keeps ButterCream's existing
-//!   KBM/pad input untouched; `F2` shows only phone touch dot settings).
-//! - Both off (default): zero hooks installed, zero runtime overhead.
+//! - `LARP_PHONE_TOUCH=1`: standalone phone touchscreen only (when native input is disabled;
+//!   keeps ButterCream's existing KBM/pad input untouched; `F2` shows only phone touch dot settings).
+//! - Both off: zero hooks installed, zero runtime overhead.
 
 #![cfg(windows)]
 
@@ -44,7 +44,8 @@ static OVERLAY_STARTED: AtomicBool = AtomicBool::new(false);
 /// Installs `larp-native` hooks for the mapped build `blake3_hex` at `base`.
 ///
 /// Safe to call unconditionally from `apps/larp/src/run.rs` before the title runs:
-/// returns immediately when neither `LARP_NATIVE_INPUT=1` nor `LARP_PHONE_TOUCH=1` is active.
+/// returns immediately when `LARP_NATIVE_INPUT` is disabled (`0|off|false|no`) and
+/// `LARP_PHONE_TOUCH=1` is not active.
 pub fn install(blake3_hex: &str, base: usize) {
     let want_native = larp_hle::native::requested();
     let want_phone = larp_hle::native::phone_touch_requested();
@@ -112,31 +113,38 @@ fn start_panel_pump() {
                 if open {
                     let drawn = last_drawn.load(Ordering::Relaxed);
                     // Only repaint when the panel marks itself dirty.
-                    if let Some(shown) = larp_hle::settings::panel::shown(drawn, 1920, 1080) {
-                        last_drawn.store(shown.number, Ordering::Release);
-                        let Some(pic) = shown.picture else {
-                            continue;
-                        };
-                        let (w, h) = (pic.width, pic.height);
-                        // Convert premultiplied BGRA -> straight RGBA for `larp_gpu::overlay`.
-                        let rgba: Vec<[u8; 4]> = pic
-                            .pixels
-                            .into_iter()
-                            .map(|[b, g, r, a]| {
-                                if a == 0 {
-                                    [0, 0, 0, 0]
-                                } else {
-                                    let unpre = |c: u8| ((u16::from(c) * 255) / u16::from(a)).min(255) as u8;
-                                    [unpre(r), unpre(g), unpre(b), a]
+                    match larp_hle::settings::panel::shown(drawn, 1920, 1080) {
+                        Some(shown) => {
+                            last_drawn.store(shown.number, Ordering::Release);
+                            let Some(pic) = shown.picture else {
+                                continue;
+                            };
+                            let (w, h) = (pic.width, pic.height);
+                            // Convert premultiplied BGRA -> straight RGBA for `larp_gpu::overlay`.
+                            let rgba: Vec<[u8; 4]> = pic
+                                .pixels
+                                .into_iter()
+                                .map(|[b, g, r, a]| {
+                                    if a == 0 {
+                                        [0, 0, 0, 0]
+                                    } else {
+                                        let unpre = |c: u8| ((u16::from(c) * 255) / u16::from(a)).min(255) as u8;
+                                        [unpre(r), unpre(g), unpre(b), a]
+                                    }
+                                })
+                                .collect();
+                            tracing::info!(number = shown.number, w, h, "larp-native: showing F2 panel overlay");
+                            larp_gpu::overlay::show_painted(Arc::new(move |ow, oh| {
+                                if w == 0 || h == 0 || w > ow || h > oh {
+                                    tracing::warn!(w, h, ow, oh, "larp-native: F2 panel skipped (exceeds output)");
+                                    return None;
                                 }
-                            })
-                            .collect();
-                        larp_gpu::overlay::show_painted(Arc::new(move |ow, oh| {
-                            if w == 0 || h == 0 || w > ow || h > oh {
-                                return None;
-                            }
-                            Some((w, h, rgba.clone()))
-                        }));
+                                Some((w, h, rgba.clone()))
+                            }));
+                        }
+                        None => {
+                            tracing::warn!(drawn, "larp-native: panel::shown returned None while open");
+                        }
                     }
                     was_showing = true;
                 } else if was_showing {

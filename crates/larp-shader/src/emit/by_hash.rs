@@ -1451,6 +1451,8 @@ const LAMP_PROFILES_TAG: u64 = 56;
 const LOCAL_VISIBILITY_TAG: u64 = 57;
 const DIFFUSE_GUARD_TAG: u64 = 58;
 const FAST_MATH_DENY_TAG: u64 = 59;
+const HOT4K_TAG: u64 = 0x0048_4f54_344b;
+const USE_RECOMPUTE_TAG: u64 = 0x5553_4552_4543_4f4d;
 
 /// CS_ProjDecalResolve_Vectorized and CS_ProjDecalResolve_Scalarized (64 x 1 x 1, one console
 /// wave an 8 x 8 pixel tile): with `LARP_DECAL_WHOLE=1` (`05-larp-dilih` `9db9033`), try
@@ -1923,6 +1925,33 @@ fn rules_for_with_phone(
         f.u64(PASCAL_NO_LIVE_QUADS_TAG);
         any = true;
     }
+    // Wave B2 Blackwell `sm_120` 4K tuning (`hot4k`, `sm120_picks`, `use_recompute`).
+    // Strictly inactive on non-Blackwell hosts (`HOST_BLACKWELL=false`) and non-listed hashes.
+    {
+        use super::bitcode::opt::{hot4k, sm120_picks, use_recompute};
+        if hot4k::any_for(h) {
+            f.u64(HOT4K_TAG);
+            any = true;
+        }
+        if let Some(tag) = sm120_picks::Pick::of(h).tag() {
+            f.u64(tag);
+            any = true;
+        }
+        let ps = program.as_ref().is_none_or(|p| {
+            p.stage == crate::HwStage::Ps || matches!(p.io, crate::native::StageIo::Ps { .. })
+        });
+        if ps
+            && let Some(cfg) = use_recompute::recompute_config(h)
+        {
+            f.u64(USE_RECOMPUTE_TAG);
+            f.bool(cfg.loads);
+            f.usize(cfg.max_nodes);
+            f.usize(cfg.max_sites);
+            f.usize(cfg.min_cross);
+            f.usize(cfg.hot);
+            any = true;
+        }
+    }
     any |= raw_sites::feed_rr_raw(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
@@ -1936,7 +1965,7 @@ fn scoped_gates(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 18] {
+) -> [(&'static str, bool); 23] {
     let all = program.is_none() || sited;
     let ms = program.as_ref().is_none_or(|p| {
         p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
@@ -1967,6 +1996,12 @@ fn scoped_gates(
     let legacy_bary_exact = legacy_bary && super::legacy::bary_exact();
     let legacy_no_16bit = super::legacy::no_native_16bit();
     let legacy_no_rt = super::legacy::no_rt_miss();
+    let b2_hot4k = super::bitcode::opt::hot4k::any_for(h);
+    let b2_certain = super::bitcode::opt::hot4k::uses_certain_loads(h);
+    let b2_picks =
+        super::bitcode::opt::sm120_picks::Pick::of(h) != super::bitcode::opt::sm120_picks::Pick::Stock;
+    let b2_recompute = ps && super::bitcode::opt::use_recompute::recompute_config(h).is_some();
+    let b2_recompute_measured = ps && super::bitcode::opt::use_recompute::uses_measured(h);
     [
         (
             "emit/hdr_join.rs",
@@ -1976,7 +2011,12 @@ fn scoped_gates(
         ("emit/join.rs", all || super::hdr_join::cache_tag(h) == Some(41)),
         ("emit/alike.rs", all || alike || wave32_cs64),
         ("emit/bitcode/mesh_fold.rs", all || ms),
+        ("emit/bitcode/opt/certain_loads.rs", b2_certain),
+        ("emit/bitcode/opt/hot4k.rs", b2_hot4k),
         ("emit/bitcode/opt/mesh_fold_v2.rs", all || ms),
+        ("emit/bitcode/opt/sm120_picks.rs", b2_picks),
+        ("emit/bitcode/opt/use_recompute.rs", b2_recompute),
+        ("emit/bitcode/opt/use_recompute/measured.rs", b2_recompute_measured),
         ("emit/bitcode/pairs.rs", needs_pairs),
         ("emit/exchanges.rs", all || wave32_cs64),
         ("emit/intersect.rs", all || features.bvh),
@@ -2019,7 +2059,7 @@ pub(crate) fn scoped_gates_for_test(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 18] {
+) -> [(&'static str, bool); 23] {
     scoped_gates(h, program, sited, alike)
 }
 
@@ -2782,6 +2822,24 @@ mod w12d3_by_hash_tests {
     }
 }
 
+/// Shaders where trimming unused `@lds` suffix has no measured benefit or costs
+/// bytes on Blackwell (`57-larp-more-better` `v0.8.1`, `GPL-3.0-or-later`).
+pub(super) fn keep_lds_size() -> bool {
+    matches!(
+        current_hash(),
+        0x21f7_ad78_6362_0328
+            | 0x6b63_8f32_efd6_f858
+            | 0x7c9a_6a83_826c_dfac
+            | 0xda96_a811_7d87_567a
+            | 0x2561_af95_77c4_7289
+            | 0x22f4_9712_93b8_fdcc
+            | 0x3d82_8e61_f0b6_bddd
+            | 0x3e55_d5ea_47db_cfb1
+            | 0x6608_1415_3af4_3185
+            | 0xa929_1095_52ce_1e84
+    )
+}
+
 #[cfg(test)]
 mod wide_tiles_audit {
     use super::*;
@@ -2948,5 +3006,111 @@ mod wide_tiles_audit {
             );
         }
         super::super::lower::TEST_HOST_AMD.set(prev_amd);
+    }
+
+    #[test]
+    fn b30b0ce52e51bc0c_dither_bypass_decodes_cleanly() {
+        let rules: Vec<&Code> = code_rules_for(448, 0x75cb_95ef_e872_bb60).collect();
+        assert_eq!(rules.len(), 1, "b30b0ce52e51bc0c rule must match uniquely");
+        let rule = rules[0];
+        assert!(rule.every_host, "b30b0ce52e51bc0c fix must apply on all GPU vendors");
+        assert_eq!((rule.from, rule.to), (0xd0, 0xd8));
+        let mut bytes = Vec::with_capacity(12);
+        for w in rule.words.iter().copied().chain([S_NOP, 0xBF81_0000]) {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let insns = crate::gfx10::decode(&bytes).expect("patch words must decode as GFX10");
+        assert_eq!(insns.len(), 3);
+        assert_eq!(insns[0].name(), Some("v_mov_b32"));
+        assert_eq!(insns[0].text(true), "v_mov_b32 v11, 0");
+        assert_eq!(insns[1].name(), Some("s_nop"));
+        assert_eq!(insns[2].name(), Some("s_endpgm"));
+    }
+
+    #[test]
+    fn b2_blackwell_passes_stay_isolated_from_non_blackwell_digests() {
+        use super::super::bitcode::opt::{hot4k, sm120_picks, use_recompute};
+        let prev_bw = super::super::TEST_HOST_BLACKWELL.replace(None);
+        let prev_nv = super::super::lower::TEST_HOST_NVIDIA.replace(Some(true));
+        let prev_w = super::super::lower::TEST_HOST_WAVE32.replace(Some(true));
+        let prev_h4k = hot4k::TEST_HOT4K.replace(Some(true));
+        let prev_picks = sm120_picks::TEST_SM120_PICKS.replace(Some(true));
+        let prev_rec = use_recompute::TEST_USE_RECOMPUTE.replace(Some(use_recompute::RecomputeSwitch::Measured));
+
+        let hot_h = 0x0016_7d58_cc5a_78d7u64; // Plan::Local(24)
+        let unsunk_h = 0x6d7f_e774_5ab9_c6d8u64; // Pick::Unsunk
+        let unhoist_h = 0xc418_3d3c_bee2_8e8eu64; // Pick::UnsunkUnhoisted
+        let rec_h = 0x002e_93a6_cc2a_a355u64; // Reach::TablesWide
+        let plain_h = 0x1234_5678_9abc_def0u64;
+        let b2_files = [
+            "emit/bitcode/opt/hot4k.rs",
+            "emit/bitcode/opt/sm120_picks.rs",
+            "emit/bitcode/opt/certain_loads.rs",
+            "emit/bitcode/opt/use_recompute.rs",
+            "emit/bitcode/opt/use_recompute/measured.rs",
+        ];
+
+        // Non-Blackwell host: ZERO digest change vs Blackwell kill-switch-off and ZERO open B2 gates.
+        // (`program = None` opens the 13 pre-existing `all` scoped sources, never any of the 5 B2 files.)
+        super::super::TEST_HOST_BLACKWELL.set(Some(false));
+        let mut non_bw_digests = Vec::new();
+        for h in [hot_h, unsunk_h, unhoist_h, rec_h, plain_h] {
+            let d = rules_for_with_phone(h, &[], Rules::default(), None, None, 0);
+            non_bw_digests.push((h, d));
+            assert_eq!(hot4k::plan(h), hot4k::Plan::Stock);
+            assert_eq!(sm120_picks::Pick::of(h), sm120_picks::Pick::Stock);
+            assert_eq!(use_recompute::recompute_config(h), None);
+            let gates = scoped_gates(h, None, false, false);
+            for f in b2_files {
+                assert!(!gates.iter().find(|(n, _)| *n == f).unwrap().1, "{f} open off Blackwell for {h:#x}");
+            }
+        }
+        let base_of = |h: u64| non_bw_digests.iter().find(|(k, _)| *k == h).unwrap().1;
+
+        // Blackwell host: listed hashes get distinct tags and open only their own gates.
+        super::super::TEST_HOST_BLACKWELL.set(Some(true));
+        let d_hot = rules_for_with_phone(hot_h, &[], Rules::default(), None, None, 0);
+        let d_unsunk = rules_for_with_phone(unsunk_h, &[], Rules::default(), None, None, 0);
+        let d_unhoist = rules_for_with_phone(unhoist_h, &[], Rules::default(), None, None, 0);
+        let d_rec = rules_for_with_phone(rec_h, &[], Rules::default(), None, None, 0);
+        let d_plain = rules_for_with_phone(plain_h, &[], Rules::default(), None, None, 0);
+        assert_eq!(d_plain, base_of(plain_h));
+        assert_ne!(d_hot, base_of(hot_h));
+        assert_ne!(d_unsunk, base_of(unsunk_h));
+        assert_ne!(d_unhoist, base_of(unhoist_h));
+        assert_ne!(d_rec, base_of(rec_h));
+        assert_ne!(d_unsunk, d_unhoist);
+        let g_hot = scoped_gates(hot_h, None, false, false);
+        assert!(g_hot.iter().find(|(n, _)| *n == "emit/bitcode/opt/hot4k.rs").unwrap().1);
+        assert!(g_hot.iter().find(|(n, _)| *n == "emit/bitcode/opt/certain_loads.rs").unwrap().1);
+        assert!(!g_hot.iter().find(|(n, _)| *n == "emit/bitcode/opt/sm120_picks.rs").unwrap().1);
+        assert!(!g_hot.iter().find(|(n, _)| *n == "emit/bitcode/opt/use_recompute.rs").unwrap().1);
+        let g_rec = scoped_gates(rec_h, None, false, false);
+        assert!(g_rec.iter().find(|(n, _)| *n == "emit/bitcode/opt/use_recompute.rs").unwrap().1);
+        assert!(g_rec.iter().find(|(n, _)| *n == "emit/bitcode/opt/use_recompute/measured.rs").unwrap().1);
+
+        // Kill-switches restore the exact non-Blackwell digest even on Blackwell.
+        hot4k::TEST_HOT4K.set(Some(false));
+        sm120_picks::TEST_SM120_PICKS.set(Some(false));
+        use_recompute::TEST_USE_RECOMPUTE.set(Some(use_recompute::RecomputeSwitch::Off));
+        for (h, base) in non_bw_digests {
+            assert_eq!(rules_for_with_phone(h, &[], Rules::default(), None, None, 0), base);
+        }
+
+        // Also check non-listed hashes stay NO_RULES with all B2 switches enabled on Blackwell.
+        hot4k::TEST_HOT4K.set(Some(true));
+        sm120_picks::TEST_SM120_PICKS.set(Some(true));
+        use_recompute::TEST_USE_RECOMPUTE.set(Some(use_recompute::RecomputeSwitch::Measured));
+        let g_plain = scoped_gates(plain_h, None, false, false);
+        for f in b2_files {
+            assert!(!g_plain.iter().find(|(n, _)| *n == f).unwrap().1);
+        }
+
+        super::super::TEST_HOST_BLACKWELL.set(prev_bw);
+        super::super::lower::TEST_HOST_NVIDIA.set(prev_nv);
+        super::super::lower::TEST_HOST_WAVE32.set(prev_w);
+        hot4k::TEST_HOT4K.set(prev_h4k);
+        sm120_picks::TEST_SM120_PICKS.set(prev_picks);
+        use_recompute::TEST_USE_RECOMPUTE.set(prev_rec);
     }
 }

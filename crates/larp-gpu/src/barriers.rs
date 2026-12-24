@@ -7878,9 +7878,59 @@ const FLUSH_FOR_RT_CLEAR: Global = Global {
     access: [ACCESS_COMMON, ACCESS_COMMON],
 };
 
+static RT_CLEAR_L2_FLUSH_EMITTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static RT_CLEAR_L2_FLUSH_SUBSUMED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static RT_CLEAR_L2_FLUSH_LAST_LOG_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cold]
+#[inline(never)]
+fn note_rt_clear_l2_flush(emitted: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (emitted_total, subsumed_total) = if emitted {
+        (
+            RT_CLEAR_L2_FLUSH_EMITTED.fetch_add(1, Relaxed) + 1,
+            RT_CLEAR_L2_FLUSH_SUBSUMED.load(Relaxed),
+        )
+    } else {
+        (
+            RT_CLEAR_L2_FLUSH_EMITTED.load(Relaxed),
+            RT_CLEAR_L2_FLUSH_SUBSUMED.fetch_add(1, Relaxed) + 1,
+        )
+    };
+    let now_ms = (crate::host::now_us() / 1_000).max(1);
+    let prev_ms = RT_CLEAR_L2_FLUSH_LAST_LOG_MS.load(Relaxed);
+    if (prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= 30_000)
+        && RT_CLEAR_L2_FLUSH_LAST_LOG_MS
+            .compare_exchange(prev_ms, now_ms, Relaxed, Relaxed)
+            .is_ok()
+    {
+        tracing::info!(
+            emitted = emitted_total,
+            subsumed = subsumed_total,
+            l2_flush_enabled = s3_l2_flush_enabled(),
+            "barriers: s3_rt_clear_l2_flush (FLUSH_FOR_RT_CLEAR)"
+        );
+    }
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn rt_clear_l2_flush_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        RT_CLEAR_L2_FLUSH_EMITTED.load(Relaxed),
+        RT_CLEAR_L2_FLUSH_SUBSUMED.load(Relaxed),
+    )
+}
+
 fn ensure_rt_clear_flush(kept: &mut Vec<Global>) {
     if !kept.iter().any(|&g| global_subsumed_by(FLUSH_FOR_RT_CLEAR, g)) {
         kept.push(FLUSH_FOR_RT_CLEAR);
+        note_rt_clear_l2_flush(true);
+    } else {
+        note_rt_clear_l2_flush(false);
     }
 }
 
@@ -7930,11 +7980,12 @@ fn is_blackwell_gpu(vendor: u32, device: u32) -> bool {
 
 /// Decides whether the Blackwell GB202 companion ROP L2 flush (`FLUSH_FOR_RT_CLEAR`)
 /// is active (`V4-B4`): default (`None` / `"auto"`) enables it only on NVIDIA
-/// Blackwell (`GB20x`), while explicit `1`/`on`/`true`/`yes`/`force` forces it on
-/// any GPU (e.g. spoofed-vendor Wine) and `0`/`off`/`false`/`no` disables it.
+/// Blackwell (`GB20x`), explicit `1`/`on`/`true`/`yes`/`force` forces it on any GPU
+/// (e.g. spoofed-vendor Wine), and `0`/`off`/`false`/`no`/`no_l2`/`no_l2_flush`
+/// disables it (`no_l2` / `no_l2_flush` keeps S3 ROP fast-clear ON for clean Blackwell A/B).
 fn s3_l2_flush_for_arch(raw: Option<&str>, is_blackwell: bool) -> bool {
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false" | "no") => false,
+        Some("0" | "off" | "false" | "no" | "no_l2" | "no_l2_flush") => false,
         Some("1" | "on" | "true" | "yes" | "force") => true,
         _ => is_blackwell,
     }
@@ -7942,13 +7993,19 @@ fn s3_l2_flush_for_arch(raw: Option<&str>, is_blackwell: bool) -> bool {
 
 /// Runtime toggle for S3 ROP fast-clear (`ALLOW_RENDER_TARGET` promotion and
 /// `KnownZero` birth elision, default ON on all GPUs; `0`/`off`/`false`/`no`
-/// disables). The companion Blackwell GB202 L2 flush (`FLUSH_FOR_RT_CLEAR`) is
-/// gated separately by [`s3_l2_flush_enabled`].
+/// disables; `no_l2`/`no_l2_flush` keeps fast-clear ON while disabling only the
+/// companion Blackwell GB202 L2 flush). The companion L2 flush (`FLUSH_FOR_RT_CLEAR`)
+/// is gated separately by [`s3_l2_flush_enabled`].
 pub(crate) fn s3_fast_clear_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let enabled = parse_s3_fast_clear(std::env::var("LARP_S3_FAST_CLEAR").ok().as_deref());
-        tracing::info!(enabled, "barriers: S3 ROP fast-clear + Blackwell L2 flush (LARP_S3_FAST_CLEAR)");
+        let raw = std::env::var("LARP_S3_FAST_CLEAR").ok();
+        let enabled = parse_s3_fast_clear(raw.as_deref());
+        tracing::info!(
+            enabled,
+            mode = raw.as_deref().unwrap_or("auto"),
+            "barriers: S3 ROP fast-clear + Blackwell L2 flush (LARP_S3_FAST_CLEAR)"
+        );
         enabled
     })
 }
@@ -7956,7 +8013,9 @@ pub(crate) fn s3_fast_clear_enabled() -> bool {
 /// Whether the Blackwell GB202 companion ROP L2 flush (`FLUSH_FOR_RT_CLEAR` and
 /// `prior_in_list_states` lookup) runs on `LAYOUT_UNDEFINED` discard clears (`V4-B4`).
 /// Defaults to `true` only on NVIDIA Blackwell (`GB20x`); explicit
-/// `LARP_S3_FAST_CLEAR=1` overrides on non-Blackwell GPUs.
+/// `LARP_S3_FAST_CLEAR=1` overrides on non-Blackwell GPUs, and
+/// `LARP_S3_FAST_CLEAR=no_l2` (alias `no_l2_flush`) disables only this flush
+/// while keeping S3 fast-clear enabled for Blackwell A/B testing.
 #[inline]
 fn s3_l2_flush_enabled() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -11337,7 +11396,8 @@ pub(crate) mod stats {
              with a stencil plane; must be 0); sync_wait 0x420 decoded: {:.1} skipped (RO_CACHE_ONLY), {:.1} narrowed; \
              buffer barriers: {:.1} RAR elided, {:.1} covered reads elided (post-FULL), {:.1} split begins kept, {:.1} WAR narrowed; \
              fast buf groups (total): {} calls, {} same_res/dedup skips; \
-             copy-zero unorderable skipped (total): {}",
+             copy-zero unorderable skipped (total): {}; \
+             s3 rt_clear L2 flush (total): {} emitted, {} subsumed",
             c[BRACKETS],
             c[TWINS_IN],
             c[TWINS_OUT],
@@ -11351,6 +11411,8 @@ pub(crate) mod stats {
             super::BUF_FAST_CALLS.load(Relaxed),
             super::BUF_FAST_SAME_RES_SKIPS.load(Relaxed),
             super::unorderable_skipped(),
+            super::rt_clear_l2_flush_counts().0,
+            super::rt_clear_l2_flush_counts().1,
         );
         {
             let moved = MOVED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -12932,6 +12994,10 @@ mod scoped_copy_tests {
         assert!(s3_l2_flush_for_arch(Some("force"), false));
         assert!(!s3_l2_flush_for_arch(Some("0"), true));
         assert!(!s3_l2_flush_for_arch(Some("off"), true));
+        assert!(!s3_l2_flush_for_arch(Some("no_l2"), true));
+        assert!(!s3_l2_flush_for_arch(Some("no_l2_flush"), true));
+        assert!(parse_s3_fast_clear(Some("no_l2")));
+        assert!(parse_s3_fast_clear(Some("no_l2_flush")));
         assert!(is_blackwell_gpu(crate::vendor::NVIDIA, 0x2B85));
         assert!(!is_blackwell_gpu(crate::vendor::NVIDIA, 0x2208)); // RTX 3080 Ti (Ampere)
         assert!(!is_blackwell_gpu(crate::vendor::NVIDIA, 0x2684)); // RTX 4090 (Ada)
@@ -12997,13 +13063,22 @@ mod scoped_copy_tests {
         assert_eq!(read5.textures[0].access[0], ACCESS_NO_ACCESS);
         assert_eq!(read5.kept, vec![FLUSH_FOR_RT_CLEAR]);
 
-        // `ensure_rt_clear_flush` skips pushing when a subsuming barrier (`SYNC_DRAW`) exists.
+        // `ensure_rt_clear_flush` skips pushing when a subsuming barrier (`SYNC_DRAW`) exists
+        // and updates the Stage 0 emitted/subsumed counters.
+        let (emitted_before, subsumed_before) = rt_clear_l2_flush_counts();
         let mut kept = vec![Global {
             sync: [SYNC_ALL, SYNC_DRAW],
             access: [ACCESS_COMMON, ACCESS_COMMON],
         }];
         ensure_rt_clear_flush(&mut kept);
         assert_eq!(kept.len(), 1);
+        let mut empty = Vec::new();
+        ensure_rt_clear_flush(&mut empty);
+        assert_eq!(empty, vec![FLUSH_FOR_RT_CLEAR]);
+        assert_eq!(
+            rt_clear_l2_flush_counts(),
+            (emitted_before + 1, subsumed_before + 1)
+        );
     }
 
     #[test]
