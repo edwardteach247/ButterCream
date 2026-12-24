@@ -64,6 +64,233 @@ struct MeshLinkKey {
 static MESH_LINK_CACHE: OnceLock<std::sync::Mutex<crate::host::FastMap<MeshLinkKey, Result<Arc<MeshCode>, String>>>> =
     OnceLock::new();
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CornerPrunedKey {
+    ms_hash: String,
+    filter_tag: Vec<u8>,
+}
+
+/// Process-lifetime pruned `MeshCorner` variants (`&'static (Translated, u32)` so
+/// `Stage::translated_ptr` and `blobs::name_cached_keyed` pointers stay valid forever;
+/// `clear_mesh_link_cache` evicts disk-backed DXIL bytes without freeing the slot).
+static CORNER_PRUNED_CACHE: OnceLock<
+    std::sync::Mutex<crate::host::FastMap<CornerPrunedKey, Option<&'static (Translated, u32)>>>,
+> = OnceLock::new();
+
+static CORNER_DEPTH_ONLY_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORNER_PS_PRUNE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORNER_PARAMS_PRUNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Kill-switch for depth-only / PS-unread `OSG1` pruning on `CornerVs`
+/// (`LARP_CORNER_PS_PRUNE=0` disables; ON by default).
+#[inline]
+fn corner_ps_prune_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_CORNER_PS_PRUNE")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+fn note_corner_prune_hit(depth_only: bool, pruned: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let total_params = CORNER_PARAMS_PRUNED.fetch_add(pruned as u64, Relaxed) + pruned as u64;
+    let n = if depth_only {
+        CORNER_DEPTH_ONLY_HITS.fetch_add(1, Relaxed) + 1
+    } else {
+        CORNER_PS_PRUNE_HITS.fetch_add(1, Relaxed) + 1
+    };
+    if n == 1 || n == 32 || n == 256 || n.is_multiple_of(512) {
+        tracing::info!(
+            corner_depth_only_hits = CORNER_DEPTH_ONLY_HITS.load(Relaxed),
+            corner_ps_prune_hits = CORNER_PS_PRUNE_HITS.load(Relaxed),
+            corner_params_pruned = total_params,
+            "legacy corner PS-prune: active stats"
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) fn corner_prune_counts() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        CORNER_DEPTH_ONLY_HITS.load(Relaxed),
+        CORNER_PS_PRUNE_HITS.load(Relaxed),
+        CORNER_PARAMS_PRUNED.load(Relaxed),
+    )
+}
+
+fn ms_full_corner(ms: &Shader, cached_only: bool) -> Option<(&Translated, u32)> {
+    if cached_only {
+        ms.legacy_corner
+            .get()
+            .and_then(Option::as_ref)
+            .map(|(t, v)| (t, *v))
+    } else {
+        ms.legacy_corner()
+    }
+}
+
+fn resolve_corner_pruned<'a>(
+    ms: &'a Shader,
+    pixel: Option<&'a Shader>,
+    quad: bool,
+    fallback: bool,
+    lean: LeanStages,
+    quad_stage_present: bool,
+    cached_only: bool,
+    ps_lookup: impl FnOnce(&'a Shader, bool, bool, bool, bool) -> Option<&'a Translated>,
+) -> Option<(&'a Translated, u32)> {
+    if !corner_ps_prune_enabled() || quad_stage_present {
+        return ms_full_corner(ms, cached_only);
+    }
+    let ms_container = ms.container.get(crate::memman::Kind::Container);
+    if ms_container.is_empty() {
+        return ms_full_corner(ms, cached_only);
+    }
+    let ps_dxil = match pixel {
+        None => None,
+        Some(ps) => {
+            if larp_shader::emit::hpairs::level() == larp_shader::emit::hpairs::Level::On {
+                let packs = if cached_only {
+                    ms.packs_outputs.get().copied().unwrap_or(true)
+                } else {
+                    ms.packs_outputs()
+                };
+                if packs {
+                    return ms_full_corner(ms, cached_only);
+                }
+            }
+            let Some(ps_t) = ps_lookup(ps, false, quad, fallback, lean.of(1)) else {
+                return ms_full_corner(ms, cached_only);
+            };
+            let code = ps_t.dxil();
+            if code.is_empty() {
+                return ms_full_corner(ms, cached_only);
+            }
+            Some(code)
+        }
+    };
+    let (filter, pruned_count) =
+        larp_shader::emit::legacy::corner_filter_for_ps(&ms_container, ps_dxil.as_deref());
+    if filter.is_all() {
+        return ms_full_corner(ms, cached_only);
+    }
+    let depth_only = matches!(filter, larp_shader::emit::legacy::CornerOutputFilter::PositionOnly);
+    let filter_tag = filter.cache_tag();
+    let key = CornerPrunedKey {
+        ms_hash: ms.hash.clone(),
+        filter_tag: filter_tag.clone(),
+    };
+    let cache = CORNER_PRUNED_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    if let Some(&cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return match cached {
+            Some(entry) => {
+                note_corner_prune_hit(depth_only, pruned_count);
+                Some((&entry.0, entry.1))
+            }
+            None => ms_full_corner(ms, cached_only),
+        };
+    }
+    if !larp_shader::emit::legacy::is_corner_eligible_container(&ms_container) {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, None);
+        return None;
+    }
+    let bary_mode = crate::legacy::compat().bary_mode;
+    let res = if cached_only {
+        match crate::shader_cache::legacy_corner_filtered_read_only(
+            &ms_container,
+            bary_mode,
+            &filter_tag,
+        ) {
+            Some(hit) => Ok(hit),
+            None => return ms_full_corner(ms, true),
+        }
+    } else {
+        crate::shader_cache::legacy_corner_filtered_cached(
+            &ms_container,
+            bary_mode,
+            &filter_tag,
+            |bytes| {
+                let _zone = larp_tracy::zone!(
+                    "shader translation (legacy corner pruned)",
+                    "{}",
+                    ms.hash
+                );
+                let corner = larp_shader::emit::legacy::translate_corner_mesh_filtered(
+                    bytes,
+                    &filter,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok((corner.vertex, corner.vertices_per_group))
+            },
+        )
+    };
+    match res {
+        Ok((vertex, vertices_per_group, cache_path)) => {
+            let used = ms
+                .legacy_corner
+                .get()
+                .and_then(Option::as_ref)
+                .map(|(t, _)| t.used.clone())
+                .or_else(|| {
+                    super::parse_native_programs(&ms_container)
+                        .ok()
+                        .and_then(|progs| {
+                            progs
+                                .into_iter()
+                                .find(|p| p.stage == larp_shader::HwStage::Ms)
+                                .map(|p| p.used)
+                        })
+                })
+                .unwrap_or_default();
+            let mut t = super::Translated {
+                host: vertex,
+                dxil: crate::memman::Spillable::empty(),
+                used,
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+                replaced: false,
+                link_mesh: false,
+                reload: None,
+                store_provenance: None,
+                plan: OnceLock::new(),
+            };
+            t.seal_dxil(cache_path);
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = *guard
+                .entry(key)
+                .or_insert_with(|| Some(Box::leak(Box::new((t, vertices_per_group)))));
+            drop(guard);
+            match slot {
+                Some(entry) => {
+                    note_corner_prune_hit(depth_only, pruned_count);
+                    Some((&entry.0, entry.1))
+                }
+                None => ms_full_corner(ms, cached_only),
+            }
+        }
+        Err(why) => {
+            tracing::debug!(
+                hash = %ms.hash,
+                depth_only,
+                reason = %why,
+                "legacy corner PS-prune lowering failed; falling back to full CornerVs"
+            );
+            cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, None);
+            ms_full_corner(ms, cached_only)
+        }
+    }
+}
+
 /// Releases cached linked mesh+pixel DXIL payloads after startup warmup so
 /// `evict_warm_payloads` does not leave linked bytecodes pinned in RAM.
 pub(super) fn clear_mesh_link_cache() {
@@ -71,6 +298,14 @@ pub(super) fn clear_mesh_link_cache() {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
         guard.shrink_to_fit();
+    }
+    if let Some(cache) = CORNER_PRUNED_CACHE.get() {
+        // Evict only disk-backed DXIL bytes; keep `&'static (Translated, u32)` slots
+        // alive forever so `Stage::translated_ptr` stays sound.
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in guard.values().flatten() {
+            entry.0.dxil.evict_disk_backed();
+        }
     }
     crate::legacy::clear_expanded_mesh_cache();
 }
@@ -2050,19 +2285,83 @@ impl HostPipeline {
         if legacy_mesh && !crate::legacy::compat().mesh_emul {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
+        fn translation_inner(
+            s: &Shader,
+            use_legacy_corner: bool,
+            quad: bool,
+            fallback: bool,
+            lean: bool,
+            unpacked: bool,
+        ) -> Option<&Translated> {
+            if use_legacy_corner
+                && s.stage == "mesh"
+                && let Some((ct, _)) = s.legacy_corner.get().and_then(Option::as_ref)
+            {
+                return Some(ct);
+            }
+            if super::blobs::is_cached_only() {
+                let slot = if unpacked {
+                    match (lean, quad) {
+                        (true, true) => &s.quad_lean_unpacked,
+                        (true, false) => &s.lists_unpacked,
+                        (false, true) => &s.quad_unpacked,
+                        (false, false) => &s.unpacked,
+                    }
+                } else if lean {
+                    if quad { &s.quad_lean } else { &s.lists }
+                } else if quad {
+                    &s.quad
+                } else if fallback && s.translated.get().and_then(Option::as_ref).is_some_and(|t| t.replaced) {
+                    &s.unreplaced
+                } else {
+                    &s.translated
+                };
+                return slot.get().and_then(Option::as_ref);
+            }
+            if unpacked {
+                if lean {
+                    if quad {
+                        s.quad_unpromoted_unpacked_translated()
+                    } else {
+                        s.lists_unpacked_translated()
+                    }
+                } else if quad {
+                    s.quad_unpacked_translated()
+                } else {
+                    s.unpacked_translated()
+                }
+            } else if lean {
+                if quad {
+                    s.quad_unpromoted_translated()
+                } else {
+                    s.lists_translated()
+                }
+            } else if quad {
+                s.quad_translated()
+            } else if fallback && s.translated().is_some_and(|t| t.replaced) {
+                s.unreplaced_translated()
+            } else {
+                s.translated()
+            }
+        }
         // On legacy GPUs lacking mesh shaders (`V7-L1`), lower Tier-A `MeshCorner` ONCE
-        // up front so root signatures (`GlobalVs` / bespoke), `Stage` binding plans, and
+        // up front (optionally pruned to `PositionOnly` or PS `ISG1` outputs when
+        // `LARP_CORNER_PS_PRUNE!=0`) so root signatures, `Stage` binding plans, and
         // graphics PSOs share the lowered VS's exact `user_data` and root descriptors.
         let legacy_corner = if legacy_mesh {
             mesh.and_then(|ms| {
-                if super::blobs::is_cached_only() {
-                    ms.legacy_corner
-                        .get()
-                        .and_then(Option::as_ref)
-                        .map(|(t, v)| (t, *v))
-                } else {
-                    ms.legacy_corner()
-                }
+                resolve_corner_pruned(
+                    ms,
+                    find("pixel").map(Arc::as_ref),
+                    quad,
+                    fallback,
+                    lean,
+                    quad_stage.is_some(),
+                    cached_only,
+                    |ps, use_legacy, ps_quad, ps_fallback, ps_lean| {
+                        translation_inner(ps, use_legacy, ps_quad, ps_fallback, ps_lean, false)
+                    },
+                )
             })
         } else {
             None
@@ -2124,77 +2423,30 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false, false)));
             stages
         };
-        fn translation_inner(
-            s: &Shader,
-            use_legacy_corner: bool,
-            quad: bool,
-            fallback: bool,
-            lean: bool,
-            unpacked: bool,
-        ) -> Option<&Translated> {
-            if use_legacy_corner
-                && s.stage == "mesh"
-                && let Some((ct, _)) = s.legacy_corner.get().and_then(Option::as_ref)
+        struct StageLookup<'c>(Option<&'c Translated>);
+        impl<'c> StageLookup<'c> {
+            #[inline]
+            fn get<'s>(
+                &self,
+                s: &'s Shader,
+                quad: bool,
+                fallback: bool,
+                lean: bool,
+                unpacked: bool,
+            ) -> Option<&'s Translated>
+            where
+                'c: 's,
             {
-                return Some(ct);
-            }
-            if super::blobs::is_cached_only() {
-                let slot = if unpacked {
-                    match (lean, quad) {
-                        (true, true) => &s.quad_lean_unpacked,
-                        (true, false) => &s.lists_unpacked,
-                        (false, true) => &s.quad_unpacked,
-                        (false, false) => &s.unpacked,
-                    }
-                } else if lean {
-                    if quad { &s.quad_lean } else { &s.lists }
-                } else if quad {
-                    &s.quad
-                } else if fallback && s.translated.get().and_then(Option::as_ref).is_some_and(|t| t.replaced) {
-                    &s.unreplaced
-                } else {
-                    &s.translated
-                };
-                return slot.get().and_then(Option::as_ref);
-            }
-            if unpacked {
-                if lean {
-                    if quad {
-                        s.quad_unpromoted_unpacked_translated()
-                    } else {
-                        s.lists_unpacked_translated()
-                    }
-                } else if quad {
-                    s.quad_unpacked_translated()
-                } else {
-                    s.unpacked_translated()
+                if let Some(ct) = self.0
+                    && s.stage == "mesh"
+                {
+                    return Some(ct);
                 }
-            } else if lean {
-                if quad {
-                    s.quad_unpromoted_translated()
-                } else {
-                    s.lists_translated()
-                }
-            } else if quad {
-                s.quad_translated()
-            } else if fallback && s.translated().is_some_and(|t| t.replaced) {
-                s.unreplaced_translated()
-            } else {
-                s.translated()
+                translation_inner(s, false, quad, fallback, lean, unpacked)
             }
         }
-        fn translation_native(s: &Shader, quad: bool, fallback: bool, lean: bool, unpacked: bool) -> Option<&Translated> {
-            translation_inner(s, false, quad, fallback, lean, unpacked)
-        }
-        fn translation_legacy(s: &Shader, quad: bool, fallback: bool, lean: bool, unpacked: bool) -> Option<&Translated> {
-            translation_inner(s, true, quad, fallback, lean, unpacked)
-        }
-        let translation: fn(&Shader, bool, bool, bool, bool) -> Option<&Translated> =
-            if legacy_corner.is_some() {
-                translation_legacy
-            } else {
-                translation_native
-            };
+        let lookup = StageLookup(legacy_corner.map(|(ct, _)| ct));
+        let translation = |s, quad, fallback, lean, unpacked| lookup.get(s, quad, fallback, lean, unpacked);
         let mut can_fallback = false;
         for (i, &(s, _, quad, unpacked)) in stages.iter().enumerate() {
             let selected = translation(s, quad, fallback, lean.of(i), unpacked)?;
