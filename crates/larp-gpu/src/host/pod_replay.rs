@@ -870,8 +870,11 @@ impl ReplaySink for D3d12ReplaySink {
 
     fn set_blend_factor(&mut self, factor: Option<[f32; 4]>) {
         let Some(list7) = self.list7() else { return };
-        // SAFETY: open list; plain POD blend factor.
-        unsafe { list7.OMSetBlendFactor(factor.as_ref()) };
+        // NVIDIA's D3D12 driver (`nvwgf2umx.dll`) dereferences the blend-factor pointer
+        // unconditionally (NULL -> 0xC0000005 read 0x0); always pass explicit `[1.0; 4]` for default.
+        let resolved = factor.unwrap_or([1.0; 4]);
+        // SAFETY: open list; non-null 4-float POD blend factor on stack.
+        unsafe { list7.OMSetBlendFactor(Some(&resolved)) };
     }
 
     fn set_stencil_ref(&mut self, reference: u32) {

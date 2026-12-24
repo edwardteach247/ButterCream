@@ -467,7 +467,7 @@ pub(crate) fn split_heap_stage0_stats() -> (u64, u64, u64) {
 
 fn maybe_log_split_heap_stage0() {
     let (direct_bytes, l0_bytes, reclaimed_mib) = split_heap_stage0_stats();
-    let step = (direct_bytes >> 28)
+    let step = (direct_bytes >> 34)
         .saturating_add(l0_bytes >> 20)
         .saturating_add(reclaimed_mib >> 4)
         .max(u64::from(direct_bytes >= (1 << 20) || reclaimed_mib > 0));

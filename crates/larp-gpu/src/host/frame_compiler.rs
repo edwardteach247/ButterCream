@@ -2962,8 +2962,8 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
             }
             if (*pending & PEND_BLEND) != 0 {
                 if let Some(Some(_)) = state.last_blend_factor {
-                    sink.set_blend_factor(None);
-                    state.last_blend_factor = Some(None);
+                    sink.set_blend_factor(Some([1.0; 4]));
+                    state.last_blend_factor = Some(Some([1.0f32.to_bits(); 4]));
                 }
             }
             if (*pending & PEND_STENCIL) != 0 && state.last_stencil_ref.is_some_and(|r| r != 0) {
@@ -2998,7 +2998,8 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                 // explicitly binds identical dynamic FF state, elision still wins (0 calls);
                 // if it draws without binding it, defaults flush right before the draw.
                 pending_defaults = 0;
-                if matches!(state.last_blend_factor, Some(Some(_))) {
+                let default_bf = [1.0f32.to_bits(); 4];
+                if matches!(state.last_blend_factor, Some(Some(bf)) if bf != default_bf) {
                     pending_defaults |= PEND_BLEND;
                 }
                 if state.last_stencil_ref.is_some_and(|r| r != 0) {
@@ -4725,7 +4726,7 @@ mod tests {
                 "vb:0:0x1000",
                 "ib:0x2000",
                 "draw:3",
-                "blend:false",
+                "blend:true",
                 "stencil:0",
                 "db:0.0:1.0",
                 "vrs:0:false",
