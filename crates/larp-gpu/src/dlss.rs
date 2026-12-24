@@ -1854,7 +1854,8 @@ fn jitter_32_override() -> Option<bool> {
 
 fn rr_jitter_floor_32() -> bool {
     static LOGGED_FLOOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let floor_32 = jitter_32_override().unwrap_or_else(|| crate::rr::asked() && crate::rr::ready());
+    let floor_32 = jitter_32_override()
+        .unwrap_or_else(|| rr_active() || (crate::rr::asked() && crate::rr::ready()));
     let floor = if floor_32 { RR_MIN_PHASES as u8 } else { MIN_JITTER_PHASES as u8 };
     if LOGGED_FLOOR.swap(floor, Relaxed) != floor {
         tracing::info!(
@@ -1871,10 +1872,15 @@ fn jitter_phases(render_w: u32, output_w: u32) -> Option<u32> {
     if drawn == 0 {
         return None;
     }
+    let floor = if rr_jitter_floor_32() {
+        RR_MIN_PHASES
+    } else {
+        MIN_JITTER_PHASES
+    };
     let count = NATIVE_JITTER_PHASES
         .checked_mul(wide)?
         .div_ceil(drawn)
-        .max(u64::from(MIN_JITTER_PHASES));
+        .max(u64::from(floor));
     u32::try_from(count)
         .ok()
         .filter(|c| (1..=MOST_JITTER_PHASES).contains(c))
