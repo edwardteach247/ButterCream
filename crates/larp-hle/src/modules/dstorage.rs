@@ -441,6 +441,14 @@ static LARGE_ZLIB_NON_DIRECT_REQS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_DIRECT_DECODE_MAX_US: AtomicU64 = AtomicU64::new(0);
 static FAST_BULK_STEALS: AtomicU64 = AtomicU64::new(0);
 static BULK_PREWORLD_NORMAL_HOLDS: AtomicU64 = AtomicU64::new(0);
+static BULK_PRIO_BOOSTS: AtomicU64 = AtomicU64::new(0);
+static BULK_PRIO_RT_ZLIB_BOOSTS: AtomicU64 = AtomicU64::new(0);
+static BULK_PRIO_BACKLOG_BOOSTS: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_SOLO_RESCUE_HITS: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_ND_SMALL_SRC: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_ND_CACHE_SKIP: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_ND_NO_UNBUF: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_ND_OTHER: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_READ_US_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_DECODE_US_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_MAX_US: AtomicU64 = AtomicU64::new(0);
@@ -718,6 +726,14 @@ fn maybe_log_stage0_stats() {
     let large_zlib_direct_win32_hits = LARGE_ZLIB_DIRECT_WIN32_HITS.load(Ordering::Relaxed);
     let fast_bulk_steals = FAST_BULK_STEALS.load(Ordering::Relaxed);
     let bulk_preworld_normal_holds = BULK_PREWORLD_NORMAL_HOLDS.load(Ordering::Relaxed);
+    let bulk_prio_boosts = BULK_PRIO_BOOSTS.load(Ordering::Relaxed);
+    let bulk_prio_rt_zlib_boosts = BULK_PRIO_RT_ZLIB_BOOSTS.load(Ordering::Relaxed);
+    let bulk_prio_backlog_boosts = BULK_PRIO_BACKLOG_BOOSTS.load(Ordering::Relaxed);
+    let large_zlib_solo_rescue_hits = LARGE_ZLIB_SOLO_RESCUE_HITS.load(Ordering::Relaxed);
+    let large_zlib_nd_small_src = LARGE_ZLIB_ND_SMALL_SRC.load(Ordering::Relaxed);
+    let large_zlib_nd_cache_skip = LARGE_ZLIB_ND_CACHE_SKIP.load(Ordering::Relaxed);
+    let large_zlib_nd_no_unbuf = LARGE_ZLIB_ND_NO_UNBUF.load(Ordering::Relaxed);
+    let large_zlib_nd_other = LARGE_ZLIB_ND_OTHER.load(Ordering::Relaxed);
     let zlib_cache_large_hits = ZLIB_CACHE_LARGE_HITS.load(Ordering::Relaxed);
     let zlib_cache_large_inserts = ZLIB_CACHE_LARGE_INSERTS.load(Ordering::Relaxed);
     let zlib_cache_large_repeat_seen = ZLIB_CACHE_LARGE_REPEAT_SEEN.load(Ordering::Relaxed);
@@ -743,8 +759,10 @@ fn maybe_log_stage0_stats() {
         && large_zlib_batch_direct_hits == 0
         && large_zlib_direct_win32_hits == 0
         && large_zlib_non_direct_reqs == 0
+        && large_zlib_solo_rescue_hits == 0
         && fast_bulk_steals == 0
         && bulk_preworld_normal_holds == 0
+        && bulk_prio_boosts == 0
         && zlib_cache_large_hits == 0
         && zlib_cache_large_inserts == 0
         && zlib_cache_large_repeat_seen == 0
@@ -763,11 +781,20 @@ fn maybe_log_stage0_stats() {
         large_zlib_direct_hits = LARGE_ZLIB_DIRECT_HITS.load(Ordering::Relaxed),
         large_zlib_direct_win32_hits,
         large_zlib_batch_direct_hits,
+        large_zlib_solo_rescue_hits,
         large_zlib_non_direct_reqs,
+        large_zlib_nd_small_src,
+        large_zlib_nd_cache_skip,
+        large_zlib_nd_no_unbuf,
+        large_zlib_nd_other,
         large_zlib_direct_decode_max_ms =
             LARGE_ZLIB_DIRECT_DECODE_MAX_US.load(Ordering::Relaxed) / 1000,
         fast_bulk_steals,
         bulk_preworld_normal_holds,
+        bulk_prio = bulk_prio_enabled(),
+        bulk_prio_boosts,
+        bulk_prio_rt_zlib_boosts,
+        bulk_prio_backlog_boosts,
         large_zlib_read_ms_total = LARGE_ZLIB_READ_US_TOTAL.load(Ordering::Relaxed) / 1000,
         large_zlib_decode_ms_total = LARGE_ZLIB_DECODE_US_TOTAL.load(Ordering::Relaxed) / 1000,
         large_zlib_max_ms = LARGE_ZLIB_MAX_US.load(Ordering::Relaxed) / 1000,
@@ -3449,6 +3476,43 @@ fn burst_boost_enabled_for(
     }
 }
 
+/// Pending queue depth threshold at which bulk workers on `<= 12` logical-CPU
+/// hosts temporarily boost back to `THREAD_PRIORITY_NORMAL` during gameplay.
+const BULK_PRIO_BACKLOG_PENDING: usize = 32;
+/// Logical-CPU ceiling for backlog-triggered bulk priority boosting (leaves
+/// 16T+ `infgpu` CPU ceilings untouched during steady-state play).
+const BULK_PRIO_BACKLOG_MAX_CPUS: usize = 12;
+
+/// `LARP_DSTORAGE_BULK_PRIO` (default ON; `=0|off|false|no` burn-in kill-switch):
+/// temporarily lifts `dstorage-bulk-*` workers from `BELOW_NORMAL` to `NORMAL`
+/// while inflating a large Realtime (`class=3`) `ZLIB` chunk (`>= 4 MiB` dst) or
+/// while draining a deep backlog (`pending >= 32`) on `<= 12` logical-CPU hosts.
+fn bulk_prio_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = default_on_flag(std::env::var("LARP_DSTORAGE_BULK_PRIO").ok().as_deref());
+        tracing::info!(
+            on,
+            backlog_pending = BULK_PRIO_BACKLOG_PENDING,
+            backlog_max_cpus = BULK_PRIO_BACKLOG_MAX_CPUS,
+            "dstorage: dynamic bulk worker NORMAL boost for large class=3 zlib & <=12T backlogs (LARP_DSTORAGE_BULK_PRIO=0: legacy BELOW_NORMAL)"
+        );
+        on
+    })
+}
+
+#[inline]
+fn is_large_zlib_dst(opts: u64, dst_len: usize) -> bool {
+    (opts & (ZLIB | BCPACK) == ZLIB) && dst_len >= LARGE_ZLIB_DST_BYTES
+}
+
+#[inline]
+fn batch_has_large_realtime_zlib(batch: &[Job]) -> bool {
+    batch
+        .iter()
+        .any(|job| job.class == 3 && is_large_zlib_dst(job.request.options, job.request.destination_size as usize))
+}
+
 #[inline(always)]
 fn bulk_want_below_normal(
     mode: u8,
@@ -3458,6 +3522,69 @@ fn bulk_want_below_normal(
     pending: usize,
 ) -> bool {
     !holding_input && !burst_boost_enabled_for(mode, holding_input, frame, world_drawn, pending)
+}
+
+#[inline(always)]
+fn bulk_want_below_normal_for_batch(
+    mode: u8,
+    holding_input: bool,
+    frame: u64,
+    world_drawn: Option<std::time::Duration>,
+    pending: usize,
+    bulk_prio_on: bool,
+    has_large_rt_zlib: bool,
+    usable_cpus: usize,
+) -> (bool, bool, bool) {
+    if !bulk_want_below_normal(mode, holding_input, frame, world_drawn, pending) {
+        return (false, false, false);
+    }
+    if !bulk_prio_on || mode == 0 {
+        return (true, false, false);
+    }
+    let backlog_boost = usable_cpus <= BULK_PRIO_BACKLOG_MAX_CPUS && pending >= BULK_PRIO_BACKLOG_PENDING;
+    if has_large_rt_zlib || backlog_boost {
+        (false, has_large_rt_zlib, backlog_boost)
+    } else {
+        (true, false, false)
+    }
+}
+
+#[inline]
+fn should_rescue_lone_aligned_slot(
+    par_large: bool,
+    planned_ops: usize,
+    opts: u64,
+    dst_len: usize,
+) -> bool {
+    par_large && planned_ops == 1 && is_large_zlib_dst(opts, dst_len)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonDirectReason {
+    SmallSrc,
+    CacheSkip,
+    NoUnbuf,
+    Other,
+}
+
+#[inline]
+fn classify_large_zlib_non_direct(
+    cache_skipped: bool,
+    opts: u64,
+    src_len: usize,
+    has_unbuf_probed: bool,
+) -> NonDirectReason {
+    if cache_skipped {
+        NonDirectReason::CacheSkip
+    } else if opts & (MEMORY_SOURCE | PAGE_DESTINATION) != 0 {
+        NonDirectReason::Other
+    } else if src_len < LARGE_ZLIB_DIRECT_MIN_SRC {
+        NonDirectReason::SmallSrc
+    } else if !has_unbuf_probed {
+        NonDirectReason::NoUnbuf
+    } else {
+        NonDirectReason::Other
+    }
 }
 
 #[inline]
@@ -4292,6 +4419,8 @@ fn work(
     let use_ioring = ioring_v3_enabled();
     let mip_normal = mip_normal_priority_enabled();
     let par_large = par_large_enabled();
+    let bulk_prio = bulk_prio_enabled();
+    let usable_cpus = larp_gpu::cpus::usable();
     let unified_on = larp_gpu::gpu_decomp::global_pool::is_installed();
     let max_batch = if fast_only { WORK_BATCH_FAST } else { WORK_BATCH_BULK };
     let mut batch: Vec<Job> = Vec::with_capacity(max_batch);
@@ -4453,13 +4582,25 @@ fn work(
                 "dstorage",
                 world_drawn.is_some() && !backlog_unpinned,
             );
-            let want_below = bulk_want_below_normal(
+            let (want_below, rt_zlib_boost, backlog_boost) = bulk_want_below_normal_for_batch(
                 burst_boost_mode(),
                 holding_input,
                 larp_gpu::frame::current(),
                 world_drawn,
                 pending,
+                bulk_prio,
+                batch_has_large_realtime_zlib(&batch),
+                usable_cpus,
             );
+            if rt_zlib_boost || backlog_boost {
+                BULK_PRIO_BOOSTS.fetch_add(1, Ordering::Relaxed);
+                if rt_zlib_boost {
+                    BULK_PRIO_RT_ZLIB_BOOSTS.fetch_add(1, Ordering::Relaxed);
+                }
+                if backlog_boost {
+                    BULK_PRIO_BACKLOG_BOOSTS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             if world_drawn.is_none() && !holding_input && pending < BURST_BOOST_PENDING && !want_below {
                 BULK_PREWORLD_NORMAL_HOLDS.fetch_add(1, Ordering::Relaxed);
             }
@@ -4487,6 +4628,7 @@ fn work(
         let mut batch_slots: Vec<Option<BatchSlot>> = Vec::new();
         let mut batch_op_results: Vec<Result<usize, HRESULT>> = Vec::new();
         let mut batch_cache_skipped: Vec<bool> = Vec::new();
+        let mut rescued_direct: Option<(usize, u64)> = None;
         if batch.len() > 1 && use_ioring {
             batch_slots.resize_with(batch.len(), || None);
             batch_cache_skipped.resize(batch.len(), false);
@@ -4758,20 +4900,79 @@ fn work(
                     }
                 }));
             } else {
-                // Only 0 or 1 batchable read; return scratch and run normal single-request path.
-                for slot in &mut batch_slots {
+                // Only 0 or 1 batchable read; rescue a lone large ZLIB `ArchiveAligned`
+                // slot under `par_large` instead of discarding it to buffered staging
+                // (common when sibling small reads hit `zlib_ram_cache`).
+                let mut rescued_slot = None;
+                for (idx, slot) in batch_slots.iter_mut().enumerate() {
                     match slot.take() {
+                        Some(BatchSlot::ArchiveAligned { buf, range, req_len, op }) => {
+                            let req = &batch[idx].request;
+                            if rescued_slot.is_none()
+                                && should_rescue_lone_aligned_slot(
+                                    par_large,
+                                    planned_ops,
+                                    req.options,
+                                    req.destination_size as usize,
+                                )
+                            {
+                                rescued_slot = Some((idx, buf, range, req_len, op));
+                            } else {
+                                scratch.give_aligned(buf, range.len);
+                            }
+                        }
                         Some(BatchSlot::Archive { buf, len, .. })
                         | Some(BatchSlot::StoreRecord { buf, len, .. }) => {
                             scratch.give_retained(buf, len);
-                        }
-                        Some(BatchSlot::ArchiveAligned { buf, range, .. }) => {
-                            scratch.give_aligned(buf, range.len);
                         }
                         Some(BatchSlot::StoreDirect { head, head_len, .. }) => {
                             scratch.give_retained(head, head_len);
                         }
                         Some(BatchSlot::PlainDirect(_)) | None => {}
+                    }
+                }
+                if let Some((idx, mut buf, range, req_len, _op)) = rescued_slot {
+                    let job = &batch[idx];
+                    let req = &job.request;
+                    let foreground = read_is_foreground(mip_normal, job.class, job.into.as_ref());
+                    // SAFETY: `job` holds a `QueuedRequest` ref on `File` (`plan_archive_slot` verified non-null file source).
+                    let entry = &unsafe { &*req.source.cast::<Instance<File>>() }.state;
+                    if let Some((ub, sector)) = entry.active_unbuffered_for(req_len, foreground) {
+                        let read_started = std::time::Instant::now();
+                        let outcome = hitch_phase(larp_gpu::hitch::DstoragePhase::Read, || {
+                            stats::timed(Phase::Read, || {
+                                read_unbuffered_aligned_buf(
+                                    entry,
+                                    ub,
+                                    sector,
+                                    range.offset,
+                                    &mut buf,
+                                    range.len,
+                                    range.head_skip + req_len,
+                                    use_ioring,
+                                )
+                            })
+                        });
+                        let read_us = read_started.elapsed().as_micros() as u64;
+                        if matches!(outcome, Some(Ok(()))) {
+                            batch_op_results.push(Ok(range.head_skip + req_len));
+                            batch_slots[idx] = Some(BatchSlot::ArchiveAligned {
+                                buf,
+                                range,
+                                req_len,
+                                op: 0,
+                            });
+                            rescued_direct = Some((idx, read_us));
+                            LARGE_ZLIB_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+                            LARGE_ZLIB_SOLO_RESCUE_HITS.fetch_add(1, Ordering::Relaxed);
+                            if !use_ioring {
+                                LARGE_ZLIB_DIRECT_WIN32_HITS.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            scratch.give_aligned(buf, range.len);
+                        }
+                    } else {
+                        scratch.give_aligned(buf, range.len);
                     }
                 }
             }
@@ -4862,15 +5063,15 @@ fn work(
                                     give_back: SlotGiveBack,
                                     decode_us: u64,
                                     read_us: u64,
-                                    direct_aligned: bool| {
+                                    direct_aligned: bool,
+                                    cache_skipped: bool| {
             let elapsed_us = decode_us.saturating_add(read_us);
             DSTORAGE_WAIT_US_TOTAL.fetch_add(elapsed_us, Ordering::Relaxed);
             DSTORAGE_WAIT_US_MAX.fetch_max(elapsed_us, Ordering::Relaxed);
             if larp_gpu::hitch::enabled() {
                 larp_gpu::hitch::record_dstorage_wait(elapsed_us, u64::from(job.request.destination_size));
             }
-            let is_large_zlib = (job.request.options & (ZLIB | BCPACK) == ZLIB)
-                && (job.request.destination_size as usize) >= LARGE_ZLIB_DST_BYTES;
+            let is_large_zlib = is_large_zlib_dst(job.request.options, job.request.destination_size as usize);
             if is_large_zlib {
                 LARGE_ZLIB_REQS.fetch_add(1, Ordering::Relaxed);
                 LARGE_ZLIB_READ_US_TOTAL.fetch_add(read_us, Ordering::Relaxed);
@@ -4878,6 +5079,25 @@ fn work(
                 LARGE_ZLIB_MAX_US.fetch_max(elapsed_us, Ordering::Relaxed);
                 if !direct_aligned {
                     LARGE_ZLIB_NON_DIRECT_REQS.fetch_add(1, Ordering::Relaxed);
+                    let has_unbuf_probed = (job.request.options & (MEMORY_SOURCE | PAGE_DESTINATION) == 0)
+                        && !job.request.source.is_null()
+                        && {
+                            // SAFETY: file-backed request holds a `QueuedRequest` ref until below.
+                            let entry = &unsafe { &*job.request.source.cast::<Instance<File>>() }.state;
+                            entry.active_unbuffered(job.request.source_size as usize).is_some()
+                                && entry.is_unbuffered_probed()
+                        };
+                    match classify_large_zlib_non_direct(
+                        cache_skipped,
+                        job.request.options,
+                        job.request.source_size as usize,
+                        has_unbuf_probed,
+                    ) {
+                        NonDirectReason::SmallSrc => LARGE_ZLIB_ND_SMALL_SRC.fetch_add(1, Ordering::Relaxed),
+                        NonDirectReason::CacheSkip => LARGE_ZLIB_ND_CACHE_SKIP.fetch_add(1, Ordering::Relaxed),
+                        NonDirectReason::NoUnbuf => LARGE_ZLIB_ND_NO_UNBUF.fetch_add(1, Ordering::Relaxed),
+                        NonDirectReason::Other => LARGE_ZLIB_ND_OTHER.fetch_add(1, Ordering::Relaxed),
+                    };
                 } else if read_us > 0 {
                     LARGE_ZLIB_DIRECT_DECODE_MAX_US.fetch_max(decode_us, Ordering::Relaxed);
                 }
@@ -4970,7 +5190,7 @@ fn work(
         if mode != BcpackBatchMode::Serial {
             let mut parallel_items: Vec<(Job, Option<BatchSlot>, Arc<Vec<Result<usize, HRESULT>>>, bool)> =
                 Vec::with_capacity(parallel_eligible);
-            let mut serial_items: Vec<(Job, Option<BatchSlot>, bool)> =
+            let mut serial_items: Vec<(usize, Job, Option<BatchSlot>, bool)> =
                 Vec::with_capacity(batch.len() - parallel_eligible);
             let op_results = Arc::new(batch_op_results.clone());
             for (idx, job) in batch.drain(..).enumerate() {
@@ -4979,7 +5199,7 @@ fn work(
                 if is_parallel_bcpack_job(&job, slot.as_ref()) {
                     parallel_items.push((job, slot, Arc::clone(&op_results), skipped));
                 } else {
-                    serial_items.push((job, slot, skipped));
+                    serial_items.push((idx, job, slot, skipped));
                 }
             }
             let done_parallel = match mode {
@@ -5026,9 +5246,13 @@ fn work(
                 ),
                 BcpackBatchMode::Serial => unreachable!(),
             };
-            for (job, slot, skipped) in serial_items {
+            for (idx, job, slot, skipped) in serial_items {
                 stats::started(job.queued);
                 let direct_aligned = matches!(slot.as_ref(), Some(BatchSlot::ArchiveAligned { .. }));
+                let read_us = match rescued_direct {
+                    Some((ri, us)) if ri == idx => us,
+                    _ => 0,
+                };
                 let (result, give_back, elapsed_us) = execute_batch_slot(
                     &job,
                     slot,
@@ -5038,12 +5262,12 @@ fn work(
                     skipped,
                     !use_ioring,
                 );
-                record_completed(job, result, give_back, elapsed_us, 0, direct_aligned);
+                record_completed(job, result, give_back, elapsed_us, read_us, direct_aligned, skipped);
             }
             for finished in done_parallel.into_iter().flatten() {
                 let (job, result, give_back, elapsed_us) = finished;
                 stats::started(job.queued);
-                record_completed(job, result, give_back, elapsed_us, 0, false);
+                record_completed(job, result, give_back, elapsed_us, 0, false, false);
             }
         } else {
             if parallel_eligible >= 2 && par_large {
@@ -5084,7 +5308,11 @@ fn work(
                     !use_ioring,
                 );
                 drop(protection);
-                record_completed(job, result, give_back, elapsed_us, single_read_us, direct_aligned);
+                let read_us = match rescued_direct {
+                    Some((ri, us)) if ri == idx => us,
+                    _ => single_read_us,
+                };
+                record_completed(job, result, give_back, elapsed_us, read_us, direct_aligned, cache_skipped);
             }
         }
         maybe_log_stage0_stats();
@@ -6864,13 +7092,17 @@ fn below_normal() {
 /// second-chance eviction, 4 MiB max entry, RAM-scaled budget, and BLAKE3
 /// `MEMORY_SOURCE` support.
 const ZLIB_CACHE_SHARDS: usize = 16;
+const ZLIB_CACHE_MID_SHARDS: usize = 4;
 const ZLIB_CACHE_MAX_ENTRY: usize = 4 << 20;
+const ZLIB_CACHE_MAX_ENTRY_MID: usize = 20 << 20;
 const ZLIB_CACHE_MAX_ENTRY_LARGE: usize = 32 << 20;
 const ZLIB_CACHE_MAX_ENTRIES_PER_SHARD: usize = 4096;
 
 /// `LARP_DSTORAGE_LARGE_ZLIB_CACHE` (default ON; `=0|off|false|no` burn-in kill-switch):
-/// allows `ZlibRamCache` entries up to `32 MiB` (still clamped to `shard_budget` and
-/// gated by 2-hit admission) on calm `>= 24 GiB` hosts.
+/// allows `ZlibRamCache` entries up to `32 MiB` on calm `>= 24 GiB` hosts and up to
+/// `20 MiB` (inside the existing `96 MiB` total budget via 4 active shards = `24 MiB/shard`)
+/// on calm `14..=23 GiB` (16 GiB-class) hosts, still gated by 2-hit admission and cleared
+/// immediately under low-RAM / commit pressure.
 fn large_zlib_cache_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -6884,7 +7116,7 @@ fn large_zlib_cache_enabled() -> bool {
                 current_pressure_low(),
                 on,
             ) >> 20,
-            "dstorage: RAM-scaled large zlib cache entries on >=24 GiB calm hosts (LARP_DSTORAGE_LARGE_ZLIB_CACHE=0: 4 MiB cap)"
+            "dstorage: RAM-scaled large zlib cache entries on >=14 GiB calm hosts (LARP_DSTORAGE_LARGE_ZLIB_CACHE=0: 4 MiB cap)"
         );
         on
     })
@@ -6896,10 +7128,30 @@ fn zlib_cache_max_entry_for_host(
     under_pressure: bool,
     enabled: bool,
 ) -> usize {
-    if enabled && matches!(ram_gib, Some(24..)) && !under_pressure {
-        ZLIB_CACHE_MAX_ENTRY_LARGE
+    if !enabled || under_pressure {
+        return ZLIB_CACHE_MAX_ENTRY;
+    }
+    match ram_gib {
+        Some(24..) => ZLIB_CACHE_MAX_ENTRY_LARGE,
+        Some(14..=23) => ZLIB_CACHE_MAX_ENTRY_MID,
+        _ => ZLIB_CACHE_MAX_ENTRY,
+    }
+}
+
+#[inline]
+fn zlib_cache_active_shards_for(
+    total_bytes: usize,
+    ram_gib: Option<u64>,
+    large_entry_enabled: bool,
+) -> usize {
+    if large_entry_enabled
+        && matches!(ram_gib, Some(14..=23))
+        && total_bytes > 0
+        && total_bytes / ZLIB_CACHE_SHARDS < ZLIB_CACHE_MAX_ENTRY_MID
+    {
+        ZLIB_CACHE_MID_SHARDS
     } else {
-        ZLIB_CACHE_MAX_ENTRY
+        ZLIB_CACHE_SHARDS
     }
 }
 const ZLIB_ADMIT_SETS: usize = 128;
@@ -7198,6 +7450,7 @@ struct ZlibShard {
 }
 
 struct ZlibRamCache {
+    active_shards: usize,
     shard_budget: usize,
     ram_gib: Option<u64>,
     large_entry_enabled: bool,
@@ -7213,8 +7466,10 @@ impl ZlibRamCache {
     }
 
     fn new_for_host(total_bytes: usize, ram_gib: Option<u64>, large_entry_enabled: bool) -> Self {
-        let shard_budget = total_bytes / ZLIB_CACHE_SHARDS;
+        let active_shards = zlib_cache_active_shards_for(total_bytes, ram_gib, large_entry_enabled);
+        let shard_budget = total_bytes / active_shards;
         Self {
+            active_shards,
             shard_budget,
             ram_gib,
             large_entry_enabled,
@@ -7248,8 +7503,8 @@ impl ZlibRamCache {
     }
 
     #[inline]
-    fn shard_of(key: &ZlibKey) -> usize {
-        (key.shard_seed() as usize) & (ZLIB_CACHE_SHARDS - 1)
+    fn shard_of(&self, key: &ZlibKey) -> usize {
+        (key.shard_seed() as usize) & (self.active_shards - 1)
     }
 
     #[inline]
@@ -7264,7 +7519,7 @@ impl ZlibRamCache {
         if self.shard_budget == 0 || zlib_under_pressure() {
             return false;
         }
-        self.shards[Self::shard_of(key)]
+        self.shards[self.shard_of(key)]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .map
@@ -7275,7 +7530,7 @@ impl ZlibRamCache {
         if self.shard_budget == 0 || low_ram {
             return ZlibLookup::Skip;
         }
-        let mut shard = self.shards[Self::shard_of(key)]
+        let mut shard = self.shards[self.shard_of(key)]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some((hit, referenced)) = shard.map.get_mut(key) {
@@ -7311,7 +7566,7 @@ impl ZlibRamCache {
         }
         let mut evicted: Vec<Arc<[u8]>> = Vec::new();
         {
-            let mut shard = self.shards[Self::shard_of(&key)]
+            let mut shard = self.shards[self.shard_of(&key)]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if shard.map.contains_key(&key) {
@@ -7476,6 +7731,7 @@ fn zlib_ram_cache() -> &'static ZlibRamCache {
             headroom_gib = ?headroom,
             commit_scale = scale_on,
             large_entry = large_on,
+            active_shards = zlib_cache_active_shards_for(mb << 20, ram, large_on),
             max_entry_mib = zlib_cache_max_entry_for_host(ram, current_pressure_low(), large_on) >> 20,
             "dstorage: in-memory second-chance CLOCK zlib chunk cache (LARP_INFLATE_CACHE_MB / LARP_DSTORAGE_ZLIB_CACHE_MB=0 disables; LARP_DSTORAGE_COMMIT_SCALE=0 disables scaling; LARP_DSTORAGE_LARGE_ZLIB_CACHE=0 caps entries at 4 MiB)"
         );
@@ -8258,11 +8514,14 @@ mod queue_tests {
         assert_eq!(shared_pool_max_16m_slots_for_host(r24, Some(87), true, true, true, false), usize::MAX);
         assert_eq!(zlib_cache_max_entry_for_host(r24, false, true), 32 << 20);
         assert_eq!(default_zlib_cache_mb_scaled(r24, Some(87), true), 512);
-        // Rounded 16 GB host stays conservative.
+        // Rounded 16 GB host keeps 96 MiB total budget while unlocking calm 20 MiB entries
+        // (via 4 active shards = 24 MiB/shard) and still falling back to 4 MiB under pressure/kill-switch.
         let r16 = round_ram_gib(16_200 << 20);
         assert_eq!(scratch_retain_cap_for_host(r16, Some(12), true, true, true, false), 8 << 20);
         assert_eq!(shared_pool_budget_for_host(r16, Some(12), true, false), 32 << 20);
-        assert_eq!(zlib_cache_max_entry_for_host(r16, false, true), 4 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(r16, false, true), 20 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(r16, true, true), 4 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(r16, false, false), 4 << 20);
         assert_eq!(default_zlib_cache_mb_scaled(r16, Some(12), true), 96);
     }
 
@@ -8402,15 +8661,32 @@ mod queue_tests {
     fn zlib_cache_max_entry_scales_on_calm_24gib_plus_and_tracks_large_counters() {
         assert_eq!(zlib_cache_max_entry_for_host(Some(32), false, true), 32 << 20);
         assert_eq!(zlib_cache_max_entry_for_host(Some(24), false, true), 32 << 20);
-        assert_eq!(zlib_cache_max_entry_for_host(Some(23), false, true), 4 << 20);
-        assert_eq!(zlib_cache_max_entry_for_host(Some(16), false, true), 4 << 20);
-        assert_eq!(zlib_cache_max_entry_for_host(Some(15), false, true), 4 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(23), false, true), 20 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(16), false, true), 20 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(14), false, true), 20 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(13), false, true), 4 << 20);
         assert_eq!(zlib_cache_max_entry_for_host(None, false, true), 4 << 20);
         assert_eq!(zlib_cache_max_entry_for_host(Some(32), true, true), 4 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(16), true, true), 4 << 20);
         assert_eq!(zlib_cache_max_entry_for_host(Some(32), false, false), 4 << 20);
+        assert_eq!(zlib_cache_max_entry_for_host(Some(16), false, false), 4 << 20);
 
         const CHUNK: usize = 0xcc_0000; // 12.75 MiB
-        let small_host = ZlibRamCache::new_for_host(192 << 20, Some(16), true);
+        // Calm 16 GiB-class host (`96 MiB` total budget -> 4 active shards = 24 MiB/shard):
+        // accepts 12.75 MiB & 17.62 MiB repeats without raising total RAM cap; rejects >20 MiB
+        // and rejects under pressure or when `LARP_DSTORAGE_LARGE_ZLIB_CACHE=0`.
+        let mid_host = ZlibRamCache::new_for_host(96 << 20, Some(16), true);
+        assert_eq!(mid_host.active_shards, ZLIB_CACHE_MID_SHARDS);
+        assert_eq!(mid_host.shard_budget, 24 << 20);
+        assert!(mid_host.accepts_at(CHUNK, false));
+        assert!(mid_host.accepts_at(18 << 20, false));
+        assert!(!mid_host.accepts_at(21 << 20, false));
+        assert!(!mid_host.accepts_at(CHUNK, true));
+        let mid_off = ZlibRamCache::new_for_host(96 << 20, Some(16), false);
+        assert_eq!(mid_off.active_shards, ZLIB_CACHE_SHARDS);
+        assert!(!mid_off.accepts_at(CHUNK, false));
+        let small_host = ZlibRamCache::new_for_host(96 << 20, Some(12), true);
+        assert_eq!(small_host.active_shards, ZLIB_CACHE_SHARDS);
         assert!(!small_host.accepts_at(CHUNK, false));
         let disabled = ZlibRamCache::new_for_host(512 << 20, Some(32), false);
         assert!(!disabled.accepts_at(CHUNK, false));
@@ -9571,6 +9847,48 @@ mod queue_tests {
         assert!(!bulk_want_below_normal(1, false, 500, Some(Duration::from_secs(2)), 8));
         // Settled gameplay (>= 5 s): drops cleanly to BELOW_NORMAL so 1% lows never regress.
         assert!(bulk_want_below_normal(1, false, 500, Some(WORLD_LOAD_SETTLE), 64));
+
+        // Dynamic `LARP_DSTORAGE_BULK_PRIO` gameplay boost:
+        // - boosts on large class=3 zlib regardless of core count or queue depth
+        // - boosts on deep backlog (`>= 32`) ONLY on `<= 12` logical-CPU hosts
+        // - stays BELOW_NORMAL on 16T+ light/non-RT streaming so `infgpu` CPU ceiling is untouched
+        // - kill-switch (`bulk_prio_on = false`) and `LARP_DSTORAGE_BOOST=0` disable unconditionally.
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 0, true, true, 16),
+            (false, true, false)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 12),
+            (false, false, true)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 31, true, false, 12),
+            (true, false, false)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 16),
+            (true, false, false)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, false, true, 12),
+            (true, false, false)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(0, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, true, 12),
+            (true, false, false)
+        );
+
+        // Lone large-ZLIB aligned slot rescue (`batch.len() > 1 && planned_ops == 1`) & non-direct reason classification.
+        assert!(should_rescue_lone_aligned_slot(true, 1, ZLIB, 4 << 20));
+        assert!(!should_rescue_lone_aligned_slot(false, 1, ZLIB, 4 << 20));
+        assert!(!should_rescue_lone_aligned_slot(true, 2, ZLIB, 4 << 20));
+        assert!(!should_rescue_lone_aligned_slot(true, 1, ZLIB | BCPACK, 4 << 20));
+        assert!(!should_rescue_lone_aligned_slot(true, 1, ZLIB, (4 << 20) - 1));
+        assert_eq!(classify_large_zlib_non_direct(true, ZLIB, 2 << 20, true), NonDirectReason::CacheSkip);
+        assert_eq!(classify_large_zlib_non_direct(false, ZLIB | MEMORY_SOURCE, 2 << 20, false), NonDirectReason::Other);
+        assert_eq!(classify_large_zlib_non_direct(false, ZLIB, (1 << 20) - 1, true), NonDirectReason::SmallSrc);
+        assert_eq!(classify_large_zlib_non_direct(false, ZLIB, 2 << 20, false), NonDirectReason::NoUnbuf);
+        assert_eq!(classify_large_zlib_non_direct(false, ZLIB, 2 << 20, true), NonDirectReason::Other);
 
         // Fast-lane workers may steal bulk work ONLY during pre-world load (`world_drawn == None`).
         assert!(fast_worker_can_steal_bulk(true, None));
