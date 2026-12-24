@@ -1615,7 +1615,7 @@ thread_local! {
 /// Re-entrant reader guard preventing detached [`TablePage`]s from being freed
 /// while a thread holds `&TablePage` / `&Entry` borrows.
 /// `slot == EPOCH_SLOT_UNCLAIMED` marks an overflow reader (`TABLE_EPOCH_OVERFLOW`).
-struct TableGuard {
+pub(crate) struct TableGuard {
     slot: u16,
 }
 
@@ -1679,7 +1679,7 @@ fn drop_table_overflow() {
 
 impl TableGuard {
     #[inline(always)]
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         let state = TABLE_EPOCH_FAST.with(std::cell::Cell::get);
         let idx = state.slot as usize;
         if idx < TABLE_EPOCH_SLOTS_LEN {
@@ -1688,6 +1688,8 @@ impl TableGuard {
                 let epoch = TABLE_GLOBAL_EPOCH.load(Acquire);
                 TABLE_EPOCH_SLOTS[idx].store(epoch, Relaxed);
                 std::sync::atomic::compiler_fence(SeqCst);
+            } else {
+                super::count_draw_cpu_opt(super::DrawCpuOpt::TableGuardReentrant);
             }
             TABLE_EPOCH_FAST.with(|cell| {
                 cell.set(FastEpochSlot { slot: state.slot, depth: depth + 1 });
@@ -1696,6 +1698,15 @@ impl TableGuard {
         } else {
             enter_table_slow()
         }
+    }
+
+    /// Enters a table-scoped hoisted guard across `stand_build_fresh` so inner
+    /// `list_entry` / `quick_lookup_ctx` misses reuse `depth > 0` without
+    /// repeating epoch loads, slot stores, or `SeqCst` compiler fences.
+    #[inline(always)]
+    pub(crate) fn enter_hoisted() -> Self {
+        super::count_draw_cpu_opt(super::DrawCpuOpt::TableGuardHoisted);
+        Self::enter()
     }
 }
 
@@ -6959,6 +6970,39 @@ mod ranged_tests {
 
         // Thread exit must run `EpochSlotCleanup::drop` and return slot to `EPOCH_SLOT_FREE`.
         assert_eq!(TABLE_EPOCH_SLOTS[slot].load(Acquire), EPOCH_SLOT_FREE);
+    }
+
+    #[test]
+    fn table_guard_hoisted_reentrant_counts_and_unpins_on_outer_drop() {
+        use super::{
+            EPOCH_SLOT_IDLE, TABLE_EPOCH_FAST, TABLE_EPOCH_SLOTS, TABLE_EPOCH_SLOTS_LEN, TableGuard,
+        };
+        use std::sync::atomic::Ordering::Acquire;
+
+        let _serial = TABLE_EPOCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let g_outer = TableGuard::enter_hoisted();
+        let idx = g_outer.slot as usize;
+        assert!(idx < TABLE_EPOCH_SLOTS_LEN);
+        assert_eq!(TABLE_EPOCH_FAST.with(std::cell::Cell::get).depth, 1);
+        let pinned_epoch = TABLE_EPOCH_SLOTS[idx].load(Acquire);
+        assert!(pinned_epoch >= 2);
+        {
+            let g_mid = TableGuard::enter();
+            assert_eq!(g_mid.slot, g_outer.slot);
+            assert_eq!(TABLE_EPOCH_FAST.with(std::cell::Cell::get).depth, 2);
+            {
+                let g_in = TableGuard::enter();
+                assert_eq!(g_in.slot, g_outer.slot);
+                assert_eq!(TABLE_EPOCH_FAST.with(std::cell::Cell::get).depth, 3);
+            }
+            assert_eq!(TABLE_EPOCH_FAST.with(std::cell::Cell::get).depth, 2);
+            assert_eq!(TABLE_EPOCH_SLOTS[idx].load(Acquire), pinned_epoch);
+        }
+        assert_eq!(TABLE_EPOCH_FAST.with(std::cell::Cell::get).depth, 1);
+        assert_eq!(TABLE_EPOCH_SLOTS[idx].load(Acquire), pinned_epoch);
+        drop(g_outer);
+        assert_eq!(TABLE_EPOCH_FAST.with(std::cell::Cell::get).depth, 0);
+        assert_eq!(TABLE_EPOCH_SLOTS[idx].load(Acquire), EPOCH_SLOT_IDLE);
     }
 
     #[test]

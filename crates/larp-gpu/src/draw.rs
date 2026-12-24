@@ -5222,17 +5222,26 @@ fn direct_buffer_plan(
     })
 }
 
+#[repr(C, align(64))]
 #[derive(Default)]
 struct DirectMemo {
-    list: (u64, u64),
-    generation: u64,
-    slots: Vec<DirectSlotSet>,
+    // Hot `get_handle` MRU state grouped into CL0 (64 bytes, no cross-line split).
     handle_list: (u64, u64),
     handle_heap: u64,
     handle_gen: u32,
+    _handle_pad: u32,
     handle_mru: DirectHandleSlot,
+    // Secondary / cold fields on CL1+.
     handle_slots: Vec<DirectHandleSlotSet>,
+    list: (u64, u64),
+    generation: u64,
+    slots: Vec<DirectSlotSet>,
 }
+
+const _: () = {
+    assert!(std::mem::align_of::<DirectMemo>() == 64);
+    assert!(std::mem::offset_of!(DirectMemo, handle_mru) == 32);
+};
 
 #[derive(Clone, Copy, Default)]
 struct DirectSlot {
@@ -13650,14 +13659,13 @@ impl State {
         self.direct_constants_cached(list, compute, d, cbv, &mut heap_bounds)
     }
 
-    fn direct_constants_cached(
-        &mut self,
-        list: &HostList,
+    #[inline(always)]
+    fn direct_slot_va(
+        &self,
         compute: bool,
         d: larp_shader::emit::DirectConstant,
-        cbv: bool,
         heap_bounds: &mut Option<(usize, u64, u64)>,
-    ) -> Option<u64> {
+    ) -> Option<(usize, u64)> {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(d.table_param))
         else {
             return None;
@@ -13679,7 +13687,18 @@ impl State {
         if at >= heap_span || u64::from(d.entry) * 32 >= heap_span - at {
             return None;
         }
-        let slot_va = table + u64::from(d.entry) * 32;
+        Some((heap_key, table + u64::from(d.entry) * 32))
+    }
+
+    fn direct_constants_cached(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        d: larp_shader::emit::DirectConstant,
+        cbv: bool,
+        heap_bounds: &mut Option<(usize, u64, u64)>,
+    ) -> Option<u64> {
+        let (heap_key, slot_va) = self.direct_slot_va(compute, d, heap_bounds)?;
         let end_flags = d.end | if cbv { DIRECT_CBV_KEY } else { 0 };
         self.direct.prefetch_handle_miss(slot_va, end_flags);
         let (rec_i, rec_gen) = crate::descriptor::view_head(slot_va)?;
@@ -14513,7 +14532,17 @@ impl State {
     ) -> bool {
         let _zc = larp_tracy::zone_fine!("bind: root_cbvs");
         let mut dc_heap_bounds: Option<(usize, u64, u64)> = None;
-        for &(slot, param) in root_cbvs {
+        let opt_on = crate::descriptor::draw_cpu_opt_enabled();
+        for (idx, &(slot, param)) in root_cbvs.iter().enumerate() {
+            if opt_on
+                && let Some(&(next_slot, _)) = root_cbvs.get(idx + 1)
+                && larp_shader::emit::is_direct_constant_slot(next_slot)
+                && let Some(&nd) = find_direct_constant(plan, next_slot)
+                && let Some((_, next_va)) = self.direct_slot_va(compute, nd, &mut dc_heap_bounds)
+            {
+                prefetch_t0(next_va as *const u8);
+                self.direct.prefetch_handle_miss(next_va, nd.end | DIRECT_CBV_KEY);
+            }
             if larp_shader::emit::is_direct_constant_slot(slot) {
                 let gpu = find_direct_constant(plan, slot)
                     .and_then(|&d| self.direct_constants_cached(list, compute, d, true, &mut dc_heap_bounds))
@@ -19752,6 +19781,7 @@ impl State {
             && all_in_heap
             && count > 0
             && count <= table_reuse::MAX_REUSE_COUNT;
+        let opt_on = crate::descriptor::draw_cpu_opt_enabled();
         let reuse_key = if reuse_eligible {
             let mut reads_mask = [0u64; 2];
             for &e in &built.entries {
@@ -19774,11 +19804,19 @@ impl State {
             };
             let cache = self.table_reuse.get_or_insert_with(Default::default);
             cache.set_ground(ground);
-            let key = cache.prepare(&built.entries, req.layout, count, reads_mask, |k| {
-                // SAFETY: `all_in_heap` guarantees `k < count <= req.in_heap` inside
-                // the thread-private transient table.
-                unsafe { ((req.table + u64::from(k) * 32) as *const [u64; 4]).read_unaligned() }
-            });
+            let key = cache.prepare_with_prefetch(
+                &built.entries,
+                req.layout,
+                count,
+                reads_mask,
+                opt_on,
+                |k| prefetch_t0((req.table + u64::from(k) * 32) as *const u8),
+                |k| {
+                    // SAFETY: `all_in_heap` guarantees `k < count <= req.in_heap` inside
+                    // the thread-private transient table.
+                    unsafe { ((req.table + u64::from(k) * 32) as *const [u64; 4]).read_unaligned() }
+                },
+            );
             let ring_quad_now = crate::descriptor::indirection::slot_table_ring_current_quad();
             if let Some(kept) = cache.find(key, req.layout, count, reads_mask, &built.entries, ring_quad_now) {
                 let (words_blocks, at_blocks, entries_blocks, records) = cache.slices(kept);
@@ -19863,8 +19901,23 @@ impl State {
             built.dirty_word_len = 0;
         }
         built.word_len = n_words;
-        built.records.clear();
-        built.records.reserve(built.entries.len());
+        let looked_reused = if reuse_key.is_some() && opt_on {
+            if let Some(cache) = self.table_reuse.as_deref_mut()
+                && cache.looked_len() == built.entries.len()
+            {
+                std::mem::swap(&mut built.records, cache.looked_mut());
+                crate::descriptor::count_draw_cpu_opt(crate::descriptor::DrawCpuOpt::LookedReused);
+                true
+            } else {
+                built.records.clear();
+                built.records.reserve(built.entries.len());
+                false
+            }
+        } else {
+            built.records.clear();
+            built.records.reserve(built.entries.len());
+            false
+        };
         let owing_words = n_words.div_ceil(64);
         if built.owing.len() == owing_words {
             if built.owed > 0 {
@@ -19923,8 +19976,14 @@ impl State {
         let mut prefetched_rec: RawRecord = RawRecord([0; 4]);
         #[cfg(not(feature = "diagnostics"))]
         let mut prefetched_tls: Option<(crate::descriptor::stage::Quick, *const crate::descriptor::stage::Kept)> = None;
+        // Hold one re-entrant `TableGuard` across the entry loop so inner
+        // `list_entry` / `quick_lookup_ctx` misses reuse `depth > 0` without
+        // repeating epoch loads, slot stores, or `SeqCst` compiler fences.
+        // Dropped strictly after the loop (before `self.put` / `cache.insert*`).
+        let _table_guard = (opt_on && n_entries > 0 && ctx.staged_here)
+            .then(crate::descriptor::stage::TableGuard::enter_hoisted);
         for i in 0..n_entries {
-            if i + 4 < n_entries {
+            if !looked_reused && i + 4 < n_entries {
                 // SAFETY: `i + 4 < n_entries == built.entries.len()`.
                 let next_k = unsafe { (*entries_ptr.add(i + 4)) & tablefill::INDEX };
                 prefetch_t0((req.table + u64::from(next_k) * 32) as *const u8);
@@ -19942,6 +20001,10 @@ impl State {
                 if prefetched_idx == i {
                     prefetched_idx = usize::MAX;
                     (prefetched_rec.0, prefetched_tls)
+                } else if looked_reused {
+                    // SAFETY: `i < n_entries == built.records.len()` and `built.records`
+                    // holds the exact snapshot read by `table_reuse::prepare_with_prefetch`.
+                    (unsafe { (*records_ptr.add(i)).0 }, None)
                 } else {
                     let rec = if !in_range {
                         NO_RECORD
@@ -19955,7 +20018,10 @@ impl State {
                 };
             #[cfg(feature = "diagnostics")]
             let (record, pre_tls): ([u64; 4], Option<(crate::descriptor::stage::Quick, *const crate::descriptor::stage::Kept)>) = (
-                if !in_range {
+                if looked_reused {
+                    // SAFETY: `i < n_entries == built.records.len()`.
+                    unsafe { (*records_ptr.add(i)).0 }
+                } else if !in_range {
                     NO_RECORD
                 } else if is_transient {
                     // SAFETY: an entry of the thread-private transient table in the view heap, 32 bytes.
@@ -19986,7 +20052,9 @@ impl State {
                 unsafe {
                     *words_ptr.add(k as usize) = ppacked;
                     *at_ptr.add(k as usize) = i as u16 + 1;
-                    std::ptr::addr_of_mut!((*records_ptr.add(i)).0).write(record);
+                    if !looked_reused {
+                        std::ptr::addr_of_mut!((*records_ptr.add(i)).0).write(record);
+                    }
                     *entries_ptr.add(i) = next_e;
                 }
                 continue;
@@ -20038,7 +20106,9 @@ impl State {
                     unsafe {
                         *words_ptr.add(k as usize) = word;
                         *at_ptr.add(k as usize) = i as u16 + 1;
-                        std::ptr::addr_of_mut!((*records_ptr.add(i)).0).write(record);
+                        if !looked_reused {
+                            std::ptr::addr_of_mut!((*records_ptr.add(i)).0).write(record);
+                        }
                         *entries_ptr.add(i) = walked_bytes(e);
                     }
                     continue;
@@ -20051,7 +20121,9 @@ impl State {
                 unsafe {
                     *owing_ptr.add(w) |= 1u64 << (k & 63);
                     *at_ptr.add(k as usize) = i as u16 + 1;
-                    std::ptr::addr_of_mut!((*records_ptr.add(i)).0).write(record);
+                    if !looked_reused {
+                        std::ptr::addr_of_mut!((*records_ptr.add(i)).0).write(record);
+                    }
                     *entries_ptr.add(i) = mark_unbuilt(e);
                 }
                 owed += 1;
@@ -20155,10 +20227,15 @@ impl State {
                                 // SAFETY: `i + 1 < n_entries == built.entries.len()`.
                                 let next_k = unsafe { (*entries_ptr.add(i + 1)) & tablefill::INDEX };
                                 if req.reads.has_fast(reads_single, reads_bits0, next_k) {
-                                    let next_ptr = (req.table + u64::from(next_k) * 32) as *const [u64; 4];
-                                    // SAFETY: thread-private immutable transient table; `all_in_heap`
-                                    // guarantees 32 readable bytes (already prefetched at `i + 4`).
-                                    let next_rec = unsafe { next_ptr.read_unaligned() };
+                                    // SAFETY: when `looked_reused`, `built.records[i + 1]` holds the exact
+                                    // `prepare_with_prefetch` snapshot sequentially in L1D; otherwise `all_in_heap`
+                                    // guarantees 32 readable bytes in the immutable transient table (prefetched at `i + 4`).
+                                    let next_rec = if looked_reused {
+                                        unsafe { (*records_ptr.add(i + 1)).0 }
+                                    } else {
+                                        let next_ptr = (req.table + u64::from(next_k) * 32) as *const [u64; 4];
+                                        unsafe { next_ptr.read_unaligned() }
+                                    };
                                     let (w0, w1, w3_lo) = (next_rec[0], next_rec[1], next_rec[3] as u32);
                                     let next_tls = if let Some((next_n, next_q, next_kept)) =
                                         stage_ctx.tls_peek_kept_for_raw(w0, w1, w3_lo)
@@ -20231,12 +20308,17 @@ impl State {
             unsafe {
                 *words_ptr.add(k as usize) = packed;
                 *at_ptr.add(k as usize) = i as u16 + 1;
-                std::ptr::addr_of_mut!((*records_ptr.add(i)).0).write(record);
+                if !looked_reused {
+                    std::ptr::addr_of_mut!((*records_ptr.add(i)).0).write(record);
+                }
                 *entries_ptr.add(i) = next_e;
             }
         }
-        // SAFETY: every index in `0..n_entries` was written above before completing the loop.
-        unsafe { built.records.set_len(n_entries) };
+        drop(_table_guard);
+        if !looked_reused {
+            // SAFETY: every index in `0..n_entries` was written above before completing the loop.
+            unsafe { built.records.set_len(n_entries) };
+        }
         built.owed = owed;
         built.stage_domains = stage_domains;
         built.has_packed_shift = has_packed_shift;
@@ -20271,7 +20353,7 @@ impl State {
             })
             && let Some(cache) = self.table_reuse.as_deref_mut()
         {
-            cache.insert(table_reuse::KeptInsert {
+            let ins = table_reuse::KeptInsert {
                 key,
                 layout: req.layout,
                 layout_hdr: built.layout_hdr,
@@ -20287,7 +20369,12 @@ impl State {
                 stage_domains: built.stage_domains,
                 has_dynamic_slots: built.has_dynamic_slots,
                 has_fed_heap_ref: built.has_fed_heap_ref,
-            });
+            };
+            if looked_reused {
+                cache.insert_with_records(ins, &built.records);
+            } else {
+                cache.insert(ins);
+            }
         }
         tablefill_add(
             if matches!(req.described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient },

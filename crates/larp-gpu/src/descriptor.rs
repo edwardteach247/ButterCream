@@ -421,6 +421,119 @@ fn shader_range_overlaps(start: u64, len: u64) -> bool {
     false
 }
 
+static DRAW_CPU_OPT_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static DRAW_CPU_OPT_LOGGED_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static DRAW_CPU_OPT_COUNTS: [std::sync::atomic::AtomicU64; 5] = [
+    const { std::sync::atomic::AtomicU64::new(0) };
+    5
+];
+const DRAW_CPU_OPT_FLUSH_BATCH: u32 = 4096;
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum DrawCpuOpt {
+    LookedReused = 0,
+    TableGuardHoisted = 1,
+    TableGuardReentrant = 2,
+    TlsHeapHit = 3,
+    BufShapeWay1 = 4,
+}
+
+thread_local! {
+    static DRAW_CPU_OPT_TLS: [std::cell::Cell<u32>; 5] = const { [const { std::cell::Cell::new(0) }; 5] };
+}
+
+fn draw_cpu_opt_setting(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Burn-in kill-switch for Cycle 11 CPU `draw.rs` + `descriptor` hotspot opts
+/// (default ON; `LARP_DRAW_CPU_OPT=0` restores prior behavior).
+#[inline(always)]
+pub(crate) fn draw_cpu_opt_enabled() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = DRAW_CPU_OPT_STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *INIT.get_or_init(|| {
+            let on = draw_cpu_opt_setting(std::env::var("LARP_DRAW_CPU_OPT").ok().as_deref());
+            tracing::info!(
+                on,
+                "draw/desc: Cycle 11 CPU hotspot opts (LARP_DRAW_CPU_OPT)"
+            );
+            on
+        });
+        DRAW_CPU_OPT_STATE.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    init()
+}
+
+#[cold]
+#[inline(never)]
+fn flush_draw_cpu_opt(idx: usize, bit: u8, n: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let total = DRAW_CPU_OPT_COUNTS[idx].fetch_add(u64::from(n), Relaxed) + u64::from(n);
+    let prev = DRAW_CPU_OPT_LOGGED_MASK.fetch_or(bit, Relaxed);
+    if (prev & bit) == 0 || total == 65_536 || (total & 0xFF_FFFF) == 0 {
+        tracing::info!(
+            looked_reused = DRAW_CPU_OPT_COUNTS[DrawCpuOpt::LookedReused as usize].load(Relaxed),
+            table_guard_hoisted = DRAW_CPU_OPT_COUNTS[DrawCpuOpt::TableGuardHoisted as usize].load(Relaxed),
+            table_guard_reentrant = DRAW_CPU_OPT_COUNTS[DrawCpuOpt::TableGuardReentrant as usize].load(Relaxed),
+            tls_heap_hits = DRAW_CPU_OPT_COUNTS[DrawCpuOpt::TlsHeapHit as usize].load(Relaxed),
+            buf_shape_way1_hits = DRAW_CPU_OPT_COUNTS[DrawCpuOpt::BufShapeWay1 as usize].load(Relaxed),
+            "draw/desc: c11 cpu opt active (LARP_DRAW_CPU_OPT)"
+        );
+    }
+}
+
+#[inline(always)]
+pub(crate) fn count_draw_cpu_opt(kind: DrawCpuOpt) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let idx = kind as usize;
+    let bit = 1u8 << idx;
+    if (DRAW_CPU_OPT_LOGGED_MASK.load(Relaxed) & bit) == 0 {
+        flush_draw_cpu_opt(idx, bit, 1);
+        return;
+    }
+    DRAW_CPU_OPT_TLS.with(|tls| {
+        let next = tls[idx].get().wrapping_add(1);
+        if next >= DRAW_CPU_OPT_FLUSH_BATCH {
+            tls[idx].set(0);
+            flush_draw_cpu_opt(idx, bit, next);
+        } else {
+            tls[idx].set(next);
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+struct ShaderSlotTlsHint {
+    snap_ptr: *const ShaderHeapSnap,
+    start: u64,
+    hspan: u64,
+    heap_ptr: usize,
+}
+
+impl ShaderSlotTlsHint {
+    const EMPTY: Self = Self {
+        snap_ptr: std::ptr::null(),
+        start: 0,
+        hspan: 0,
+        heap_ptr: 0,
+    };
+}
+
+thread_local! {
+    static SHADER_SLOT_HINT: std::cell::Cell<ShaderSlotTlsHint> =
+        const { std::cell::Cell::new(ShaderSlotTlsHint::EMPTY) };
+}
+
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 #[inline(always)]
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
@@ -432,11 +545,37 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     if handle.wrapping_sub(min) >= span {
         return None;
     }
-    // SAFETY: null, or a snapshot published for the run.
-    let snap = unsafe { SHADER_HEAPS_BOUNDS.read.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
+    let snap_ptr = SHADER_HEAPS_BOUNDS.read.load(std::sync::atomic::Ordering::Acquire);
+    if snap_ptr.is_null() {
+        return None;
+    }
+    let opt_on = draw_cpu_opt_enabled();
+    if opt_on {
+        let hint = SHADER_SLOT_HINT.with(std::cell::Cell::get);
+        if hint.snap_ptr == snap_ptr && handle.wrapping_sub(hint.start) < hint.hspan {
+            count_draw_cpu_opt(DrawCpuOpt::TlsHeapHit);
+            // SAFETY: `hint.snap_ptr == snap_ptr` matches the live `Acquire`-loaded
+            // `SHADER_HEAPS_BOUNDS.read` snapshot (never freed/reused for the run), and
+            // `hint.heap_ptr` came directly from that snapshot.
+            let heap = unsafe { &*(hint.heap_ptr as *const Heap) };
+            return Some((heap, heap.index(handle)?));
+        }
+    }
+    // SAFETY: null checked above, or a snapshot published for the run.
+    let snap = unsafe { &*snap_ptr };
     let n = snap.count.min(SHADER_HEAPS_INLINE);
     for &(start, hspan, at) in &snap.entries[..n] {
         if handle.wrapping_sub(start) < hspan {
+            if opt_on {
+                SHADER_SLOT_HINT.with(|c| {
+                    c.set(ShaderSlotTlsHint {
+                        snap_ptr,
+                        start,
+                        hspan,
+                        heap_ptr: at,
+                    });
+                });
+            }
             // SAFETY: a heap is in the snapshot until it is dropped, and the title
             // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
             let heap = unsafe { &*(at as *const Heap) };
@@ -444,18 +583,33 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
         }
     }
     if snap.count > SHADER_HEAPS_INLINE {
-        return shader_slot_overflow(snap, handle);
+        return shader_slot_overflow(snap, snap_ptr, handle, opt_on);
     }
     None
 }
 
 #[cold]
 #[inline(never)]
-fn shader_slot_overflow<'a>(snap: &ShaderHeapSnap, handle: u64) -> Option<(&'a Heap, u32)> {
-    let &(_, _, at) = snap
+fn shader_slot_overflow<'a>(
+    snap: &ShaderHeapSnap,
+    snap_ptr: *const ShaderHeapSnap,
+    handle: u64,
+    opt_on: bool,
+) -> Option<(&'a Heap, u32)> {
+    let &(start, hspan, at) = snap
         .overflow
         .iter()
         .find(|&&(start, hspan, _)| handle.wrapping_sub(start) < hspan)?;
+    if opt_on {
+        SHADER_SLOT_HINT.with(|c| {
+            c.set(ShaderSlotTlsHint {
+                snap_ptr,
+                start,
+                hspan,
+                heap_ptr: at,
+            });
+        });
+    }
     // SAFETY: a heap is in the snapshot until it is dropped, and the title
     // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
     let heap = unsafe { &*(at as *const Heap) };
@@ -2920,13 +3074,16 @@ fn hot_shapes_ptr() -> *mut HotShapeSlot {
     HOT_SHAPES.with(std::cell::UnsafeCell::get).cast::<HotShapeSlot>()
 }
 
-/// 128-entry direct-mapped (`8 KiB` = half of `HOT_SHAPES`) single-cache-line
-/// (64-byte) TLS front cache for standard D3D12 `DIMENSION_BUFFER` placed SRVs
+/// 128-set × 2-way associative (256 × 64B = `16 KiB`) single-cache-line
+/// (64-byte per way) TLS front cache for standard D3D12 `DIMENSION_BUFFER` placed SRVs
 /// (`r[0]==1, r[6]==1, r[7]==0x0001_0001, r[8]==0, r[9]==1, r[10]==0, r[11]==1, d[1]==1`).
 /// Cuts `create_placed_srv` hot lookup from 2 cache lines (128 B, 16 KiB TLS) +
-/// 12 chained `imul`s to 1 cache line (64 B, 8 KiB TLS) + 2 parallel `imul`s,
+/// 12 chained `imul`s to 1 cache line (64 B on way-0 hit) + 2 parallel `imul`s,
 /// while comparing all 18 variable words bit-for-bit with zero false positives.
-const HOT_BUF_SHAPES_LEN: usize = 128;
+/// Way 1 avoids conflict misses falling out to `resolve_placed_srv_shape_miss`
+/// when `LARP_DRAW_CPU_OPT` is enabled (default ON).
+const HOT_BUF_SHAPES_SETS: usize = 128;
+const HOT_BUF_SHAPES_WAYS: usize = 2;
 const STD_BUF_LANE3: u64 = 1u64 | (0x0001_0001u64 << 32);
 const STD_BUF_LANE4: u64 = 1u64 << 32;
 const STD_BUF_LANE5: u64 = 1u64 << 32;
@@ -2944,10 +3101,16 @@ struct BufHotShapeSlot {
     _pad: [u8; 12],
 }
 
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct BufHotShapeSet([BufHotShapeSlot; HOT_BUF_SHAPES_WAYS]);
+
 const _: () = {
     assert!(std::mem::size_of::<BufHotShapeSlot>() == 64);
     assert!(std::mem::align_of::<BufHotShapeSlot>() == 64);
-    assert!(std::mem::size_of::<[BufHotShapeSlot; HOT_BUF_SHAPES_LEN]>() == 8192);
+    assert!(std::mem::size_of::<BufHotShapeSet>() == 128);
+    assert!(std::mem::align_of::<BufHotShapeSet>() == 64);
+    assert!(std::mem::size_of::<[BufHotShapeSet; HOT_BUF_SHAPES_SETS]>() == 16384);
 };
 
 impl BufHotShapeSlot {
@@ -2963,6 +3126,10 @@ impl BufHotShapeSlot {
     };
 }
 
+impl BufHotShapeSet {
+    const EMPTY: Self = Self([BufHotShapeSlot::EMPTY; HOT_BUF_SHAPES_WAYS]);
+}
+
 static FAST_BUF_SHAPE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static FAST_BUF_SHAPE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FAST_BUF_SHAPE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2972,8 +3139,8 @@ static FAST_BUF_SHAPE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic:
 const FAST_BUF_SHAPE_FLUSH_BATCH: u32 = 4096;
 
 thread_local! {
-    static HOT_BUF_SHAPES: std::cell::UnsafeCell<[BufHotShapeSlot; HOT_BUF_SHAPES_LEN]> =
-        const { std::cell::UnsafeCell::new([BufHotShapeSlot::EMPTY; HOT_BUF_SHAPES_LEN]) };
+    static HOT_BUF_SHAPES: std::cell::UnsafeCell<[BufHotShapeSet; HOT_BUF_SHAPES_SETS]> =
+        const { std::cell::UnsafeCell::new([BufHotShapeSet::EMPTY; HOT_BUF_SHAPES_SETS]) };
     #[cfg(feature = "diagnostics")]
     static FAST_BUF_SHAPE_TLS_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     #[cfg(feature = "diagnostics")]
@@ -3075,8 +3242,8 @@ fn count_fast_buf_shape_nonstd() {
 }
 
 #[inline(always)]
-fn hot_buf_shapes_ptr() -> *mut BufHotShapeSlot {
-    HOT_BUF_SHAPES.with(std::cell::UnsafeCell::get).cast::<BufHotShapeSlot>()
+fn hot_buf_shapes_ptr() -> *mut BufHotShapeSet {
+    HOT_BUF_SHAPES.with(std::cell::UnsafeCell::get).cast::<BufHotShapeSet>()
 }
 
 #[inline(always)]
@@ -3110,7 +3277,7 @@ fn buf_hot_shape_index_packed(
     let a = width ^ alignment.rotate_left(17) ^ first_element.rotate_left(31);
     let b = num_elements_stride ^ rf_fmt.rotate_left(13);
     let x = (a ^ mp_df).wrapping_mul(M0) ^ (b ^ mp_df.rotate_left(23)).wrapping_mul(M1);
-    (((x ^ (x >> 32)) >> 25) as usize) & (HOT_BUF_SHAPES_LEN - 1)
+    (((x ^ (x >> 32)) >> 25) as usize) & (HOT_BUF_SHAPES_SETS - 1)
 }
 
 #[inline(always)]
@@ -3126,7 +3293,7 @@ fn buf_hot_shape_index(lanes: &[u64; 12]) -> usize {
 }
 
 #[inline(always)]
-fn prefetch_buf_hot_shape(slot: *const BufHotShapeSlot) {
+fn prefetch_buf_hot_shape(slot: *const BufHotShapeSet) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: `_mm_prefetch` is a non-faulting hint; `slot` points inside `HOT_BUF_SHAPES`.
     unsafe {
@@ -3197,12 +3364,57 @@ unsafe fn hot_buf_shape_lookup_slot(
 }
 
 #[inline(always)]
-fn hot_buf_shape_lookup(idx: usize, lanes: &[u64; 12]) -> Option<u32> {
-    // SAFETY: leaf TLS access, no re-entrancy; index masked to `0..HOT_BUF_SHAPES_LEN`.
-    let slot = unsafe { hot_buf_shapes_ptr().add(idx & (HOT_BUF_SHAPES_LEN - 1)) };
-    unsafe {
+unsafe fn hot_buf_shape_lookup_set(
+    set: *mut BufHotShapeSet,
+    alignment: u64,
+    width: u64,
+    first_element: u64,
+    num_elements_stride: u64,
+    rf_fmt: u64,
+    mp_df: u64,
+) -> Option<u32> {
+    // SAFETY: caller ensures `set` points to a valid thread-local `HOT_BUF_SHAPES` entry.
+    let set = unsafe { &mut *set };
+    if let Some(n) = unsafe {
         hot_buf_shape_lookup_slot(
-            slot,
+            &set.0[0],
+            alignment,
+            width,
+            first_element,
+            num_elements_stride,
+            rf_fmt,
+            mp_df,
+        )
+    } {
+        return Some(n);
+    }
+    if draw_cpu_opt_enabled()
+        && let Some(n) = unsafe {
+            hot_buf_shape_lookup_slot(
+                &set.0[1],
+                alignment,
+                width,
+                first_element,
+                num_elements_stride,
+                rf_fmt,
+                mp_df,
+            )
+        }
+    {
+        set.0.swap(0, 1);
+        count_draw_cpu_opt(DrawCpuOpt::BufShapeWay1);
+        return Some(n);
+    }
+    None
+}
+
+#[inline(always)]
+fn hot_buf_shape_lookup(idx: usize, lanes: &[u64; 12]) -> Option<u32> {
+    // SAFETY: leaf TLS access, no re-entrancy; index masked to `0..HOT_BUF_SHAPES_SETS`.
+    let set = unsafe { hot_buf_shapes_ptr().add(idx & (HOT_BUF_SHAPES_SETS - 1)) };
+    unsafe {
+        hot_buf_shape_lookup_set(
+            set,
             lanes[1],
             lanes[2],
             lanes[9],
@@ -3215,15 +3427,35 @@ fn hot_buf_shape_lookup(idx: usize, lanes: &[u64; 12]) -> Option<u32> {
 
 #[inline(always)]
 fn hot_buf_shape_put(idx: usize, lanes: &[u64; 12], number: u32) {
-    // SAFETY: leaf TLS access, no re-entrancy; index masked to `0..HOT_BUF_SHAPES_LEN`.
-    let slot = unsafe { &mut *hot_buf_shapes_ptr().add(idx & (HOT_BUF_SHAPES_LEN - 1)) };
-    slot.alignment = lanes[1];
-    slot.width = lanes[2];
-    slot.first_element = lanes[9];
-    slot.num_elements_stride = lanes[10];
-    slot.r_flags_format = pack_buf_rf_fmt(lanes);
-    slot.mapping_d_flags = pack_buf_mp_df(lanes);
-    slot.stored = number + 1;
+    let rf_fmt = pack_buf_rf_fmt(lanes);
+    let mp_df = pack_buf_mp_df(lanes);
+    let new_slot = BufHotShapeSlot {
+        alignment: lanes[1],
+        width: lanes[2],
+        first_element: lanes[9],
+        num_elements_stride: lanes[10],
+        r_flags_format: rf_fmt,
+        mapping_d_flags: mp_df,
+        stored: number + 1,
+        _pad: [0; 12],
+    };
+    // SAFETY: leaf TLS access, no re-entrancy; index masked to `0..HOT_BUF_SHAPES_SETS`.
+    let set = unsafe { &mut *hot_buf_shapes_ptr().add(idx & (HOT_BUF_SHAPES_SETS - 1)) };
+    if draw_cpu_opt_enabled()
+        && !(set.0[0].stored != 0
+            && buf_hot_shape_slot_eq_packed(
+                &set.0[0],
+                lanes[1],
+                lanes[2],
+                lanes[9],
+                lanes[10],
+                rf_fmt,
+                mp_df,
+            ))
+    {
+        set.0[1] = set.0[0];
+    }
+    set.0[0] = new_slot;
 }
 
 #[inline(always)]
@@ -5857,9 +6089,9 @@ pub(crate) extern "system" fn create_placed_srv(
             rf_fmt,
             mp_df,
         );
-        // SAFETY: `idx` is masked to `0..HOT_BUF_SHAPES_LEN`.
-        let shape_slot = unsafe { hot_buf_shapes_ptr().add(idx) };
-        prefetch_buf_hot_shape(shape_slot);
+        // SAFETY: `idx` is masked to `0..HOT_BUF_SHAPES_SETS`.
+        let shape_set = unsafe { hot_buf_shapes_ptr().add(idx) };
+        prefetch_buf_hot_shape(shape_set);
         // Resolve the shader-visible heap slot and `HostHeap` once while
         // `HOT_BUF_SHAPES[idx]` is in flight, and prefetch `host.made[index]`,
         // `is_buffer`, and `is_registry_tex` before the shape slot lookup.
@@ -5874,10 +6106,10 @@ pub(crate) extern "system" fn create_placed_srv(
         } else {
             std::ptr::null()
         };
-        // SAFETY: `shape_slot` points to a valid `HOT_BUF_SHAPES` entry.
+        // SAFETY: `shape_set` points to a valid `HOT_BUF_SHAPES` entry.
         let [i, generation] = if let Some(n) = unsafe {
-            hot_buf_shape_lookup_slot(
-                shape_slot,
+            hot_buf_shape_lookup_set(
+                shape_set,
                 align,
                 width,
                 first_element,
@@ -7023,7 +7255,7 @@ mod null_view_tests {
 
         // Empty slot misses, shape number 0 hits (`stored == 1`).
         let idx = buf_hot_shape_index(&lanes);
-        unsafe { *hot_buf_shapes_ptr().add(idx) = BufHotShapeSlot::EMPTY };
+        unsafe { *hot_buf_shapes_ptr().add(idx) = BufHotShapeSet::EMPTY };
         assert_eq!(hot_buf_shape_lookup(idx, &lanes), None);
         hot_buf_shape_put(idx, &lanes, 0);
         assert_eq!(hot_buf_shape_lookup(idx, &lanes), Some(0));
@@ -7060,7 +7292,7 @@ mod null_view_tests {
 
         // Packed slot lookup matches `hot_buf_shape_lookup` and `placed_buffer_shape_words`
         // rejects non-PLACED kinds cleanly.
-        let slot = unsafe { hot_buf_shapes_ptr().add(idx) };
+        let slot = unsafe { &(*hot_buf_shapes_ptr().add(idx)).0[0] };
         let rf_fmt = pack_buf_rf_fmt(&lanes);
         let mp_df = pack_buf_mp_df(&lanes);
         assert_eq!(
@@ -7073,6 +7305,140 @@ mod null_view_tests {
         );
         assert!(placed_buffer_shape_words(0, CONSTANT << KIND_SHIFT).is_none());
         assert!(placed_buffer_shape_words(0, 1).is_none());
+    }
+
+    #[test]
+    fn hot_buf_shapes_two_way_handles_collisions_mru_and_eviction() {
+        assert_eq!(std::mem::size_of::<[BufHotShapeSet; HOT_BUF_SHAPES_SETS]>(), 16_384);
+        assert_eq!(draw_cpu_opt_setting(None), true);
+        assert_eq!(draw_cpu_opt_setting(Some("0")), false);
+        assert_eq!(draw_cpu_opt_setting(Some("off")), false);
+        assert_eq!(draw_cpu_opt_setting(Some("1")), true);
+        let make = |width: u64| -> [u64; 12] {
+            [
+                1,
+                0,
+                width,
+                STD_BUF_LANE3,
+                STD_BUF_LANE4,
+                STD_BUF_LANE5,
+                1,
+                0x0001_0001,
+                0,
+                0,
+                16 | (4u64 << 32),
+                1,
+            ]
+        };
+        let target_idx = buf_hot_shape_index(&make(256));
+        let mut colliding = Vec::new();
+        for step in 1u64..100_000 {
+            let cand = make(256 + step * 16);
+            if buf_hot_shape_index(&cand) == target_idx {
+                colliding.push(cand);
+                if colliding.len() == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(colliding.len(), 3, "failed to find 3 colliding buffer shapes");
+        let (a, b, c) = (colliding[0], colliding[1], colliding[2]);
+        unsafe { *hot_buf_shapes_ptr().add(target_idx) = BufHotShapeSet::EMPTY };
+        let way1_before = DRAW_CPU_OPT_COUNTS[DrawCpuOpt::BufShapeWay1 as usize]
+            .load(std::sync::atomic::Ordering::Relaxed);
+        hot_buf_shape_put(target_idx, &a, 10);
+        hot_buf_shape_put(target_idx, &b, 20);
+        if draw_cpu_opt_enabled() {
+            // Both A (way 1) and B (way 0) hit without evicting each other.
+            assert_eq!(hot_buf_shape_lookup(target_idx, &b), Some(20));
+            assert_eq!(hot_buf_shape_lookup(target_idx, &a), Some(10));
+            // Same-shape update of A (now MRU way 0) must keep B in way 1.
+            hot_buf_shape_put(target_idx, &a, 11);
+            assert_eq!(hot_buf_shape_lookup(target_idx, &b), Some(20));
+            // B was just promoted to way 0; A is way 1. Inserting C keeps B and evicts A.
+            hot_buf_shape_put(target_idx, &c, 30);
+            assert_eq!(hot_buf_shape_lookup(target_idx, &c), Some(30));
+            assert_eq!(hot_buf_shape_lookup(target_idx, &b), Some(20));
+            assert_eq!(hot_buf_shape_lookup(target_idx, &a), None);
+            assert!(
+                DRAW_CPU_OPT_COUNTS[DrawCpuOpt::BufShapeWay1 as usize]
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    >= way1_before || DRAW_CPU_OPT_TLS.with(|t| t[DrawCpuOpt::BufShapeWay1 as usize].get() > 0)
+            );
+        } else {
+            assert_eq!(hot_buf_shape_lookup(target_idx, &b), Some(20));
+            assert_eq!(hot_buf_shape_lookup(target_idx, &a), None);
+        }
+    }
+
+    #[test]
+    fn shader_slot_tls_hint_hits_and_invalidates_on_new_snapshot() {
+        let make_heap = |start: u64, key: usize| -> Box<Heap> {
+            Box::new(Heap {
+                object: Object::new(&FUNCTIONS),
+                key,
+                desc: HeapDesc {
+                    kind: VIEWS_KIND,
+                    count: 16,
+                    flags: SHADER_VISIBLE,
+                    nodes: 0,
+                },
+                start,
+                memory: None,
+                host: std::sync::OnceLock::new(),
+                pending: std::sync::Mutex::new(PendingWrites::default()),
+            })
+        };
+        let start = 0x0000_7E00_0000_0000u64;
+        let end = start + 16 * 32;
+        let heap1 = make_heap(start, 0x7FFF_FFFF_FFFF_1001usize);
+        let heap2 = make_heap(start, 0x7FFF_FFFF_FFFF_1002usize);
+        let entry1 = (start, end, std::ptr::from_ref(&*heap1) as usize, heap1.key);
+        let entry2 = (start, end, std::ptr::from_ref(&*heap2) as usize, heap2.key);
+        struct Cleanup(usize, usize);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                shader_heaps_change(|v| v.retain(|x| x.3 != self.0 && x.3 != self.1));
+            }
+        }
+        let _cleanup = Cleanup(heap1.key, heap2.key);
+
+        shader_heaps_change(|v| v.push(entry1));
+        let (h1, idx1) = shader_slot(start + 64).expect("heap1 must resolve");
+        assert_eq!(h1.key, heap1.key);
+        assert_eq!(idx1, 2);
+        // Second lookup against the same snapshot hits TLS hint.
+        let before = DRAW_CPU_OPT_COUNTS[DrawCpuOpt::TlsHeapHit as usize]
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let before_tls = DRAW_CPU_OPT_TLS.with(|t| t[DrawCpuOpt::TlsHeapHit as usize].get());
+        for _ in 0..8 {
+            let (h, idx) = shader_slot(start + 96).expect("heap1 repeat must resolve");
+            assert_eq!(h.key, heap1.key);
+            assert_eq!(idx, 3);
+        }
+        if draw_cpu_opt_enabled() {
+            let after = DRAW_CPU_OPT_COUNTS[DrawCpuOpt::TlsHeapHit as usize]
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let after_tls = DRAW_CPU_OPT_TLS.with(|t| t[DrawCpuOpt::TlsHeapHit as usize].get());
+            assert!(
+                after > before || after_tls != before_tls,
+                "expected tls_heap_hits counter movement"
+            );
+        }
+
+        // Publishing a new snapshot replacing heap1 with heap2 at the exact same
+        // address range must immediately invalidate the TLS hint.
+        shader_heaps_change(|v| {
+            v.retain(|x| x.3 != heap1.key);
+            v.push(entry2);
+        });
+        let (h2, idx2) = shader_slot(start + 64).expect("heap2 must resolve after snapshot swap");
+        assert_eq!(h2.key, heap2.key);
+        assert_eq!(idx2, 2);
+
+        // Removing heap2 must miss cleanly instead of returning a stale TLS pointer.
+        shader_heaps_change(|v| v.retain(|x| x.3 != heap2.key));
+        assert!(shader_slot(start + 64).is_none());
     }
 
     #[test]
