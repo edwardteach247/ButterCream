@@ -693,27 +693,66 @@ thread_local! {
     static CELLS_READ: std::cell::Cell<(usize, usize, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
-/// The pixel shaders of the title's decoration bake (the title:
-/// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
-/// frame listings print it. They draw into a 256x256 corner of 2048x2048
-/// targets and name no texture in a table.
-pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
-    // PS_BakeDecorations_*
-    "c0a7fe77b1862e10",
+/// The pixel shaders of the title's decoration bake and one-time LUT/blend
+/// passes (`PS_BakeDecorations_*`, `PS_DecorationBlend_*`, env BRDF/area light/
+/// hair phase LUT integration), by the first 16 hex digits of their hash as the
+/// frame listings print it. Sorted ascending and deduplicated (54 entries;
+/// expanded from `12 -> 54` after `09-darner` `c979c189`, `GPL-3.0-or-later`).
+pub(crate) const BAKE_PIXEL_SHADERS: [&str; 54] = [
+    "0007edff6531e906",
+    "0ba011716ffeeff1",
     "0d1575a396dfe513",
-    "b7cfd8dda91ebb6b",
-    "280967ad158cee0b",
-    // PS_DecorationBlend_* (one-time character decoration passes, #335)
-    "fcee612943c008e0",
-    "d126bcae5d5d8d26",
-    // One-time env BRDF / area light / hair phase LUT integration (e4d137db, #335):
-    // dropped once, these targets stay zeroed (black skin, crushed interiors).
-    "a467d848ace5810d",
-    "8992ac65c3b6b5eb",
-    "f9b6e2728e0628b0",
+    "0edaccc882262826",
     "1b86ffadd1d70850",
-    "8919e24c5ce2816a",
+    "200e5eb0cebbf140",
+    "22d21ee7c2852275",
+    "24689a09d874e051",
+    "280967ad158cee0b",
     "2a0d503ba0532798",
+    "2f973dc467bf0cab",
+    "3964e455e27fddc9",
+    "3d06b40b32f88686",
+    "561eb40c32c83e89",
+    "59da4aa0a65c6016",
+    "5c472b7d17c39392",
+    "6af07ef558e10482",
+    "6f6a36032a2d216d",
+    "73b3a9e731ff74ec",
+    "7a82c2fbe6210cac",
+    "8074d76d7f0c03e9",
+    "819a731eb173f901",
+    "8864c47ffa13f837",
+    "8919e24c5ce2816a",
+    "897b94d801cf1470",
+    "8992ac65c3b6b5eb",
+    "89d63694dad16a7f",
+    "8cc145f51766de80",
+    "951789120fafbfc2",
+    "994eedc5d4fa1201",
+    "9b19067e90874b86",
+    "9b6da9769b446f0b",
+    "a30d910f4941e4b6",
+    "a467d848ace5810d",
+    "b7cfd8dda91ebb6b",
+    "b948b9d8a45811ee",
+    "bcc8d92a0bd59d1c",
+    "c0a7fe77b1862e10",
+    "cb4ff74d9289b601",
+    "d126bcae5d5d8d26",
+    "d6e34b82b70b7bb6",
+    "e0325f8621199653",
+    "e57d240d1baab608",
+    "e9c0e0dcbdf8a2c6",
+    "ebb46885f9c0677a",
+    "ed2c3ec8892c3a1f",
+    "eeca340eabccfa6c",
+    "f02418839edb2650",
+    "f2aacabaff629be6",
+    "f4b4190e3c1a1ee8",
+    "f657695476238bc5",
+    "f9b6e2728e0628b0",
+    "fa455c8a3c32577b",
+    "fcee612943c008e0",
 ];
 
 // A buffer range a shader names through an unordered access view is given
@@ -38941,6 +38980,31 @@ mod v2_bypass_tests {
         note_dropped();
         assert_eq!(take_dropped(), 1);
         assert_eq!(dropped_total(), drop_total_before + 1);
-        assert_eq!(left_out_total(), left_total_before + 2);
+        assert_eq!(left_total_before + 2, left_out_total());
+    }
+}
+
+#[cfg(test)]
+mod bake_pixel_shader_tests {
+    use super::BAKE_PIXEL_SHADERS;
+
+    #[test]
+    fn bake_pixel_shaders_has_54_sorted_unique_hex_hashes() {
+        assert_eq!(BAKE_PIXEL_SHADERS.len(), 54);
+        for hash in BAKE_PIXEL_SHADERS {
+            assert_eq!(hash.len(), 16, "unexpected hash length: {hash}");
+            assert!(
+                hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "expected lowercase hex: {hash}"
+            );
+        }
+        for pair in BAKE_PIXEL_SHADERS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "BAKE_PIXEL_SHADERS must be strictly sorted and deduplicated: {} vs {}",
+                pair[0],
+                pair[1]
+            );
+        }
     }
 }

@@ -615,6 +615,24 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
+/// Deduplicates non-null raw resource pointers while preserving insertion order.
+fn dedup_ptrs(ptrs: impl IntoIterator<Item = *mut core::ffi::c_void>) -> Vec<*mut core::ffi::c_void> {
+    let mut out = Vec::new();
+    for p in ptrs {
+        if !p.is_null() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Deduplicated raw `ID3D12Resource` pointers for the `c.shadow.buffer` sources
+/// read by `copies` (used to emit post-read `BufferCopyAfter` barriers).
+pub(super) fn dedup_source_ptrs(copies: &[Copy]) -> Vec<*mut core::ffi::c_void> {
+    use windows::core::Interface;
+    dedup_ptrs(copies.iter().map(|c| c.shadow.buffer.as_raw()))
+}
+
 /// Records `copies` on `list`, behind what the submission's shaders wrote.
 pub(super) fn record_raw(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
@@ -1381,5 +1399,15 @@ mod fast_hash_tests {
             let _guard = PopInAir(&queue);
         }
         assert!(queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dedup_ptrs_preserves_order_and_drops_nulls_and_duplicates() {
+        let a = 0x1000usize as *mut core::ffi::c_void;
+        let b = 0x2000usize as *mut core::ffi::c_void;
+        let c = 0x3000usize as *mut core::ffi::c_void;
+        let null = core::ptr::null_mut();
+        let got = super::dedup_ptrs([null, a, b, a, null, c, b, c]);
+        assert_eq!(got, vec![a, b, c]);
     }
 }
