@@ -6556,10 +6556,13 @@ fn exact_clamp_sync_enabled() -> bool {
 /// before a compute helper (`expand_rect_draw`, `bound_split`, `record_check`)
 /// reads indirect arguments. Replaces unconditional global `Read::widen()`.
 pub(crate) fn clamp_before(list: &HostList, src: &ID3D12Resource, count: Option<&ID3D12Resource>) {
-    // Helper compute passes (`record_clamp_at_with_verts`, `bound_split`, `expand_rect_draw`,
-    // `record_check`, `IndirectRaysConverter`, `workgraph_cull_mesh_bridge`) write directly
-    // to `list.list` before `ExecuteIndirect`; keep the owning list fail-closed out of POD
-    // replay so `ExecuteIndirect` never reads uninitialized clamp scratch memory.
+    // Wait: helper compute passes invoked immediately after `clamp_before`
+    // (`indirect.rs:1429,1991,2057`, `draw.rs:23818` — `record_clamp_at_with_verts`,
+    // `bound_split`, `expand_rect_draw`, `record_check`, `workgraph_cull_mesh_bridge`)
+    // still emit their compute dispatches directly to `list.list` without
+    // `pod_record_*` opcodes. Keep the owning list fail-closed out of POD replay
+    // until those callers (outside `barriers.rs`) emit POD clamp ops, while the
+    // `clamp_before` barrier itself still records cleanly via `record_for_list`.
     crate::host::frame_compiler::mark_pod_fallback_reason(
         list.id(),
         crate::host::frame_compiler::PodFallbackReason::Indirect,
@@ -8423,7 +8426,7 @@ fn apply_side_effects_after(
             discard_zero::note_batch(n, read.clear_runs.len());
             for (run_idx, run) in read.clear_runs.iter().enumerate() {
                 if run_idx > 0 {
-                    record_plain(&list.list7, &[BETWEEN_CLEARS], &[], &[]);
+                    record_for_list(list, &[BETWEEN_CLEARS], &[], &[]);
                 }
                 for idx in run.clone() {
                     let (_, at, sub) = read.aliased_clears[idx];
@@ -8437,9 +8440,19 @@ fn apply_side_effects_after(
         }
     }
     if !read.birth_discards.is_empty() {
+        let pod_on = crate::host::frame_compiler::enabled() && !list.has_unrecorded_barriers();
+        let q = pod_queue_id(list);
         for &at in &read.birth_discards {
             // SAFETY: open direct list; texture just transitioned to a discard-legal layout (`id=1422`).
             unsafe { list.list.DiscardResource(&read.copies[at].texture, None) };
+            if pod_on {
+                crate::host::frame_compiler::pod_record_discard_resource(
+                    list.id(),
+                    q,
+                    &read.copies[at].texture,
+                    None,
+                );
+            }
         }
     }
     if !read.copy_zero_there.is_empty()
@@ -8457,7 +8470,7 @@ fn apply_side_effects_after(
                     .and_then(|&p| read.aliased_copy_poison.get(p).copied())
                     .unwrap_or(false);
             let src = if poison { poison_texels().unwrap_or(zeros) } else { zeros };
-            copy_zeros(&list.list7, &read.copies[at], read.copy_zero_there[0].sub, src);
+            copy_zeros(list, &read.copies[at], read.copy_zero_there[0].sub, src);
             discard_zero::note_batch(1, 1);
         } else {
             read.clear_spans.clear();
@@ -8472,7 +8485,7 @@ fn apply_side_effects_after(
             discard_zero::note_batch(n, read.clear_runs.len());
             for (run_idx, run) in read.clear_runs.iter().enumerate() {
                 if run_idx > 0 {
-                    record_plain(&list.list7, &[BETWEEN_COPIES], &[], &[]);
+                    record_for_list(list, &[BETWEEN_COPIES], &[], &[]);
                 }
                 for idx in run.clone() {
                     let at = read.copy_zero_copies[idx];
@@ -8483,7 +8496,7 @@ fn apply_side_effects_after(
                             .and_then(|&p| read.aliased_copy_poison.get(p).copied())
                             .unwrap_or(false);
                     let src = if poison { poison_texels().unwrap_or(zeros) } else { zeros };
-                    copy_zeros(&list.list7, &read.copies[at], read.copy_zero_there[idx].sub, src);
+                    copy_zeros(list, &read.copies[at], read.copy_zero_there[idx].sub, src);
                 }
             }
         }
@@ -8621,10 +8634,60 @@ fn title_groups_rt_drain_cold(list: &HostList, read: &mut Read) {
     }
 }
 
+const SE_TWINS: u8 = 1 << 0;
+const SE_TWIN_ALIASES: u8 = 1 << 1;
+const SE_TWIN_UAVS: u8 = 1 << 2;
+
+/// Pure classifier returning ONLY side-effect sub-kinds that still lack POD
+/// opcodes inside `host.rs` (`twin_out`/`twin_in`, `twin_aliases`, `twin_uavs`).
+/// `do_clears`, `do_copies`, and `birth_discards` are recorded cleanly into POD
+/// via `pod_record_clear_rtv`, `pod_record_copy_texture_region`, and
+/// `pod_record_discard_resource` (and `record_for_list` for inter-run barriers).
+#[inline]
+const fn side_effect_pod_fallback_mask(
+    has_twins: bool,
+    has_twin_aliases: bool,
+    has_twin_uavs: bool,
+) -> u8 {
+    (if has_twins { SE_TWINS } else { 0 })
+        | (if has_twin_aliases { SE_TWIN_ALIASES } else { 0 })
+        | (if has_twin_uavs { SE_TWIN_UAVS } else { 0 })
+}
+
+#[inline(always)]
+fn pod_queue_id(list: &HostList) -> u32 {
+    if list.alloc_kind() == crate::allocators::COMPUTE {
+        crate::queues::COMPUTE as u32
+    } else {
+        crate::queues::GRAPHICS as u32
+    }
+}
+
+static SE_POD_LOGGED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static SE_POD_RECORDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SE_POD_FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[cold]
 #[inline(never)]
-fn mark_side_effect_pod_cold(list: &HostList) {
+fn mark_side_effect_pod_cold(list: &HostList, unrecorded_mask: u8) {
     list.mark_gpu_barrier_work();
+    if unrecorded_mask == 0 {
+        SE_POD_RECORDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    SE_POD_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let prev = SE_POD_LOGGED.fetch_or(unrecorded_mask, std::sync::atomic::Ordering::Relaxed);
+    let newly_seen = unrecorded_mask & !prev;
+    if newly_seen != 0 {
+        tracing::info!(
+            twins = (unrecorded_mask & SE_TWINS) != 0,
+            twin_aliases = (unrecorded_mask & SE_TWIN_ALIASES) != 0,
+            twin_uavs = (unrecorded_mask & SE_TWIN_UAVS) != 0,
+            pod_recorded = SE_POD_RECORDED.load(std::sync::atomic::Ordering::Relaxed),
+            pod_fallback = SE_POD_FALLBACK.load(std::sync::atomic::Ordering::Relaxed),
+            "barriers: side-effect POD fallback sub-kind observed (missing host.rs twin POD opcode)"
+        );
+    }
     crate::host::frame_compiler::mark_pod_fallback_reason(
         list.id(),
         crate::host::frame_compiler::PodFallbackReason::TexBarrier,
@@ -9029,13 +9092,19 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if read.has_cold {
             title_groups_cold_forget_cold(list, read);
         }
+        let has_twins = read.has_cold && !read.twins.is_empty();
+        let has_twin_aliases = read.has_cold && !read.twin_aliases.is_empty();
+        let has_twin_uavs = read.has_cold && !read.twin_uavs.is_empty();
+        let side_effect_fb_mask =
+            side_effect_pod_fallback_mask(has_twins, has_twin_aliases, has_twin_uavs);
         let has_side_effects = read.has_cold
-            && (do_zeros
-                | !read.birth_discards.is_empty()
-                | ((read.twins.len() | read.twin_aliases.len() | read.twin_uavs.len()) != 0));
+            && (do_zeros | !read.birth_discards.is_empty() | (side_effect_fb_mask != 0));
         let pure_global = ((read.buffers.len() | read.textures.len()) == 0) & (!has_side_effects);
         if has_side_effects {
             hit_cold = true;
+            if side_effect_fb_mask != 0 {
+                mark_side_effect_pod_cold(list, side_effect_fb_mask);
+            }
             apply_side_effects_before(list, read, is_compute);
         }
         if pure_global && (bflags & BF_DEDUP_GLOBAL) != 0 && !read.kept.is_empty() {
@@ -9051,8 +9120,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             crate::passes::by(stats::SITE_TITLE);
             if !has_side_effects {
                 list.note_barriers(&read.kept, &read.buffers, &read.textures);
-            } else {
-                mark_side_effect_pod_cold(list);
+            } else if side_effect_fb_mask == 0 {
+                mark_side_effect_pod_cold(list, 0);
             }
             if !loom::title_with_spans(
                 list,
@@ -10041,7 +10110,7 @@ fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>,
 }
 
 fn copy_zeros(
-    list: &ID3D12GraphicsCommandList7,
+    list: &HostList,
     host_tex: &crate::resource::HostTexture,
     sub: [u32; 6],
     zeros: &ID3D12Resource,
@@ -10050,6 +10119,8 @@ fn copy_zeros(
     let info = host_tex.copy_zero_info(&host.device);
     let texture = &host_tex.texture;
     let (mip_range, slice_range) = clear_ranges(info.mips, info.slices, sub);
+    let pod_on = crate::host::frame_compiler::enabled() && !list.has_unrecorded_barriers();
+    let q = pod_queue_id(list);
     for slice in slice_range {
         let slice_base = slice * info.mips;
         for mip in mip_range.clone() {
@@ -10067,19 +10138,51 @@ fn copy_zeros(
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
             };
             for [y, z, height, depth] in zero_boxes(footprint.Height, footprint.Depth, footprint.RowPitch) {
+                let placed = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Height: height, Depth: depth, ..footprint },
+                };
                 let from = D3D12_TEXTURE_COPY_LOCATION {
                     // SAFETY: as above.
                     pResource: unsafe { std::mem::transmute_copy(zeros) },
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: 0,
-                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Height: height, Depth: depth, ..footprint },
-                        },
-                    },
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed },
                 };
                 // SAFETY: open direct list, live texture held by list, permanent zero buffer.
-                unsafe { list.CopyTextureRegion(&to, 0, y, z, &from, None) };
+                unsafe { list.list7.CopyTextureRegion(&to, 0, y, z, &from, None) };
+                if pod_on {
+                    const _: () = assert!(
+                        std::mem::size_of::<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>() == 32
+                    );
+                    let mut dst_footprint_bytes = [0u8; 32];
+                    dst_footprint_bytes[0..8].copy_from_slice(&(u64::from(index)).to_ne_bytes());
+                    let mut src_footprint_bytes = [0u8; 32];
+                    // SAFETY: `placed` is a 32-byte POD struct matching `pod_replay::build_copy_location`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            std::ptr::from_ref(&placed).cast::<u8>(),
+                            src_footprint_bytes.as_mut_ptr(),
+                            32,
+                        );
+                    }
+                    crate::host::frame_compiler::pod_record_copy_texture_region(
+                        list.id(),
+                        q,
+                        texture,
+                        zeros,
+                        crate::host::frame_compiler::CopyTextureRegionPod {
+                            dst_x: 0,
+                            dst_y: y,
+                            dst_z: z,
+                            dst_kind: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX.0 as u32,
+                            src_kind: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT.0 as u32,
+                            has_box: 0,
+                            dst_footprint_bytes,
+                            src_footprint_bytes,
+                            source_box: [0; 6],
+                        },
+                    );
+                }
             }
         }
     }
@@ -10227,6 +10330,94 @@ fn alloc_persistent_rtvs(device: &ID3D12Device, count: u16) -> Option<(u16, u16,
     pool.lock().unwrap_or_else(|e| e.into_inner()).alloc_range(device, count)
 }
 
+fn aliased_rtv_desc(
+    dim: D3D12_RESOURCE_DIMENSION,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    samples: u32,
+    mip: u32,
+    first_slice: u32,
+    slice_count: u32,
+    total_slices: u32,
+) -> Option<D3D12_RENDER_TARGET_VIEW_DESC> {
+    match dim {
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D if samples > 1 => Some(if total_slices > 1 {
+            D3D12_RENDER_TARGET_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY,
+                Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                    Texture2DMSArray: D3D12_TEX2DMS_ARRAY_RTV {
+                        FirstArraySlice: first_slice,
+                        ArraySize: slice_count,
+                    },
+                },
+            }
+        } else {
+            D3D12_RENDER_TARGET_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMS,
+                Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                    Texture2DMS: D3D12_TEX2DMS_RTV::default(),
+                },
+            }
+        }),
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => Some(if total_slices > 1 {
+            D3D12_RENDER_TARGET_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                        MipSlice: mip,
+                        FirstArraySlice: first_slice,
+                        ArraySize: slice_count,
+                        PlaneSlice: 0,
+                    },
+                },
+            }
+        } else {
+            D3D12_RENDER_TARGET_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 },
+                },
+            }
+        }),
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => Some(D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE3D,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_RTV {
+                    MipSlice: mip,
+                    FirstWSlice: 0,
+                    WSize: u32::MAX,
+                },
+            },
+        }),
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => Some(if total_slices > 1 {
+            D3D12_RENDER_TARGET_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE1DARRAY,
+                Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                    Texture1DArray: D3D12_TEX1D_ARRAY_RTV {
+                        MipSlice: mip,
+                        FirstArraySlice: first_slice,
+                        ArraySize: slice_count,
+                    },
+                },
+            }
+        } else {
+            D3D12_RENDER_TARGET_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE1D,
+                Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                    Texture1D: D3D12_TEX1D_RTV { MipSlice: mip },
+                },
+            }
+        }),
+        _ => None,
+    }
+}
+
 fn bake_aliased_rtvs(host: &crate::host::Host, host_tex: &crate::resource::HostTexture) -> Option<PrebakedRtvs> {
     let (_, raw_fmt, raw_dim, samples, total_mips, total_slices) = host_tex.desc_meta();
     let format = clear_rt_format(raw_fmt)?;
@@ -10244,104 +10435,10 @@ fn bake_aliased_rtvs(host: &crate::host::Host, host_tex: &crate::resource::HostT
         multisampled,
     };
     let texture = &host_tex.texture;
-    match dim {
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D if multisampled => {
-            let rtv_desc = if total_slices > 1 {
-                D3D12_RENDER_TARGET_VIEW_DESC {
-                    Format: format,
-                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY,
-                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                        Texture2DMSArray: D3D12_TEX2DMS_ARRAY_RTV {
-                            FirstArraySlice: 0,
-                            ArraySize: total_slices,
-                        },
-                    },
-                }
-            } else {
-                D3D12_RENDER_TARGET_VIEW_DESC {
-                    Format: format,
-                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMS,
-                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                        Texture2DMS: D3D12_TEX2DMS_RTV::default(),
-                    },
-                }
-            };
-            // SAFETY: dedicated persistent slot on live device & texture.
-            unsafe { host.device.CreateRenderTargetView(texture, Some(&rtv_desc), prebaked.handle(0)?) };
-        }
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
-            for mip in 0..count {
-                let rtv_desc = if total_slices > 1 {
-                    D3D12_RENDER_TARGET_VIEW_DESC {
-                        Format: format,
-                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
-                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                            Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
-                                MipSlice: mip,
-                                FirstArraySlice: 0,
-                                ArraySize: total_slices,
-                                PlaneSlice: 0,
-                            },
-                        },
-                    }
-                } else {
-                    D3D12_RENDER_TARGET_VIEW_DESC {
-                        Format: format,
-                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
-                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                            Texture2D: D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 },
-                        },
-                    }
-                };
-                // SAFETY: dedicated persistent slot on live device & texture.
-                unsafe { host.device.CreateRenderTargetView(texture, Some(&rtv_desc), prebaked.handle(mip)?) };
-            }
-        }
-        D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
-            for mip in 0..count {
-                let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
-                    Format: format,
-                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE3D,
-                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                        Texture3D: D3D12_TEX3D_RTV {
-                            MipSlice: mip,
-                            FirstWSlice: 0,
-                            WSize: u32::MAX,
-                        },
-                    },
-                };
-                // SAFETY: dedicated persistent slot on live device & texture.
-                unsafe { host.device.CreateRenderTargetView(texture, Some(&rtv_desc), prebaked.handle(mip)?) };
-            }
-        }
-        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
-            for mip in 0..count {
-                let rtv_desc = if total_slices > 1 {
-                    D3D12_RENDER_TARGET_VIEW_DESC {
-                        Format: format,
-                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE1DARRAY,
-                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                            Texture1DArray: D3D12_TEX1D_ARRAY_RTV {
-                                MipSlice: mip,
-                                FirstArraySlice: 0,
-                                ArraySize: total_slices,
-                            },
-                        },
-                    }
-                } else {
-                    D3D12_RENDER_TARGET_VIEW_DESC {
-                        Format: format,
-                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE1D,
-                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                            Texture1D: D3D12_TEX1D_RTV { MipSlice: mip },
-                        },
-                    }
-                };
-                // SAFETY: dedicated persistent slot on live device & texture.
-                unsafe { host.device.CreateRenderTargetView(texture, Some(&rtv_desc), prebaked.handle(mip)?) };
-            }
-        }
-        _ => return None,
+    for mip in 0..count {
+        let rtv_desc = aliased_rtv_desc(dim, format, samples, mip, 0, total_slices, total_slices)?;
+        // SAFETY: dedicated persistent slot on live device & texture.
+        unsafe { host.device.CreateRenderTargetView(texture, Some(&rtv_desc), prebaked.handle(mip)?) };
     }
     Some(prebaked)
 }
@@ -10442,6 +10539,8 @@ fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, su
     } else {
         host_tex.clear_color().unwrap_or([0.0f32; 4])
     };
+    let pod_on = crate::host::frame_compiler::enabled() && !list.has_unrecorded_barriers();
+    let q = pod_queue_id(list);
     // Fast path (`V3-4.3`): full-slice clears (99.9%+ of aliased RT / promoted-UAV discards)
     // reuse persistent pre-baked CPU RTV handles on `HostTexture` with ZERO `CreateRenderTargetView`
     // COM calls per discard.
@@ -10451,12 +10550,45 @@ fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, su
                 if let Some(handle) = prebaked.handle(0) {
                     // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list; handle is pre-baked.
                     unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
+                    if pod_on
+                        && let Some(rtv_desc) =
+                            aliased_rtv_desc(dim, format, samples, 0, 0, total_slices, total_slices)
+                    {
+                        crate::host::frame_compiler::pod_record_clear_rtv(
+                            list.id(),
+                            q,
+                            &host_tex.texture,
+                            Some(rtv_desc),
+                            zero,
+                            None,
+                        );
+                    }
                 }
             } else {
                 for mip in mips {
                     if let Some(handle) = prebaked.handle(mip) {
                         // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list; handle is pre-baked.
                         unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
+                        if pod_on
+                            && let Some(rtv_desc) = aliased_rtv_desc(
+                                dim,
+                                format,
+                                samples,
+                                mip,
+                                0,
+                                total_slices,
+                                total_slices,
+                            )
+                        {
+                            crate::host::frame_compiler::pod_record_clear_rtv(
+                                list.id(),
+                                q,
+                                &host_tex.texture,
+                                Some(rtv_desc),
+                                zero,
+                                None,
+                            );
+                        }
                     }
                 }
             }
@@ -10464,124 +10596,51 @@ fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, su
         }
     }
     let texture = &host_tex.texture;
-    match dim {
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
-            if samples > 1 {
-                let rtv_desc = if total_slices > 1 {
-                    D3D12_RENDER_TARGET_VIEW_DESC {
-                        Format: format,
-                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY,
-                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                            Texture2DMSArray: D3D12_TEX2DMS_ARRAY_RTV {
-                                FirstArraySlice: first_slice,
-                                ArraySize: slice_count,
-                            },
-                        },
-                    }
-                } else {
-                    D3D12_RENDER_TARGET_VIEW_DESC {
-                        Format: format,
-                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMS,
-                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                            Texture2DMS: D3D12_TEX2DMS_RTV::default(),
-                        },
-                    }
-                };
-                let handle = host.rtv(0, Some(texture), Some(&rtv_desc));
-                // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list.
-                unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
-            } else {
-                let cap = (mips.end - mips.start).max(1);
-                for (slot, mip) in mips.enumerate() {
-                    let rtv_desc = if total_slices > 1 {
-                        D3D12_RENDER_TARGET_VIEW_DESC {
-                            Format: format,
-                            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
-                            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                                Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
-                                    MipSlice: mip,
-                                    FirstArraySlice: first_slice,
-                                    ArraySize: slice_count,
-                                    PlaneSlice: 0,
-                                },
-                            },
-                        }
-                    } else {
-                        D3D12_RENDER_TARGET_VIEW_DESC {
-                            Format: format,
-                            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
-                            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                                Texture2D: D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 },
-                            },
-                        }
-                    };
-                    if let Some(handle) = aliased_rtv_handle(host, cap, slot as u32) {
-                        // SAFETY: dedicated slot in thread-local RTV heap; texture in LAYOUT_RENDER_TARGET.
-                        unsafe {
-                            host.device.CreateRenderTargetView(texture, Some(&rtv_desc), handle);
-                            list.list.ClearRenderTargetView(handle, &zero, None);
-                        }
-                    }
+    if dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D && samples > 1 {
+        let Some(rtv_desc) =
+            aliased_rtv_desc(dim, format, samples, 0, first_slice, slice_count, total_slices)
+        else {
+            return;
+        };
+        let handle = host.rtv(0, Some(texture), Some(&rtv_desc));
+        // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list.
+        unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
+        if pod_on {
+            crate::host::frame_compiler::pod_record_clear_rtv(
+                list.id(),
+                q,
+                texture,
+                Some(rtv_desc),
+                zero,
+                None,
+            );
+        }
+    } else {
+        let cap = (mips.end - mips.start).max(1);
+        for (slot, mip) in mips.enumerate() {
+            let Some(rtv_desc) =
+                aliased_rtv_desc(dim, format, samples, mip, first_slice, slice_count, total_slices)
+            else {
+                return;
+            };
+            if let Some(handle) = aliased_rtv_handle(host, cap, slot as u32) {
+                // SAFETY: dedicated slot in thread-local RTV heap; texture in LAYOUT_RENDER_TARGET.
+                unsafe {
+                    host.device.CreateRenderTargetView(texture, Some(&rtv_desc), handle);
+                    list.list.ClearRenderTargetView(handle, &zero, None);
+                }
+                if pod_on {
+                    crate::host::frame_compiler::pod_record_clear_rtv(
+                        list.id(),
+                        q,
+                        texture,
+                        Some(rtv_desc),
+                        zero,
+                        None,
+                    );
                 }
             }
         }
-        D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
-            let cap = (mips.end - mips.start).max(1);
-            for (slot, mip) in mips.enumerate() {
-                let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
-                    Format: format,
-                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE3D,
-                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                        Texture3D: D3D12_TEX3D_RTV {
-                            MipSlice: mip,
-                            FirstWSlice: 0,
-                            WSize: u32::MAX,
-                        },
-                    },
-                };
-                if let Some(handle) = aliased_rtv_handle(host, cap, slot as u32) {
-                    // SAFETY: dedicated slot in thread-local RTV heap; texture in LAYOUT_RENDER_TARGET.
-                    unsafe {
-                        host.device.CreateRenderTargetView(texture, Some(&rtv_desc), handle);
-                        list.list.ClearRenderTargetView(handle, &zero, None);
-                    }
-                }
-            }
-        }
-        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
-            let cap = (mips.end - mips.start).max(1);
-            for (slot, mip) in mips.enumerate() {
-                let rtv_desc = if total_slices > 1 {
-                    D3D12_RENDER_TARGET_VIEW_DESC {
-                        Format: format,
-                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE1DARRAY,
-                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                            Texture1DArray: D3D12_TEX1D_ARRAY_RTV {
-                                MipSlice: mip,
-                                FirstArraySlice: first_slice,
-                                ArraySize: slice_count,
-                            },
-                        },
-                    }
-                } else {
-                    D3D12_RENDER_TARGET_VIEW_DESC {
-                        Format: format,
-                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE1D,
-                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                            Texture1D: D3D12_TEX1D_RTV { MipSlice: mip },
-                        },
-                    }
-                };
-                if let Some(handle) = aliased_rtv_handle(host, cap, slot as u32) {
-                    // SAFETY: dedicated slot in thread-local RTV heap; texture in LAYOUT_RENDER_TARGET.
-                    unsafe {
-                        host.device.CreateRenderTargetView(texture, Some(&rtv_desc), handle);
-                        list.list.ClearRenderTargetView(handle, &zero, None);
-                    }
-                }
-            }
-        }
-        _ => {}
     }
 }
 
@@ -15247,5 +15306,91 @@ mod device_copy_source_tests {
         // 0, 4, ..., 1020 => 256 cold, 768 fast.
         assert_eq!(TITLE_GROUPS_FAST.load(Relaxed), f0 + 768);
         assert_eq!(TITLE_GROUPS_COLD.load(Relaxed), c0 + 256);
+    }
+
+    #[test]
+    fn side_effect_pod_fallback_mask_keeps_only_unrecorded_twin_subkinds() {
+        use super::{SE_TWIN_ALIASES, SE_TWIN_UAVS, SE_TWINS, side_effect_pod_fallback_mask};
+
+        // Pure clears / copies / birth_discards are recorded into POD and never poison the list.
+        assert_eq!(side_effect_pod_fallback_mask(false, false, false), 0);
+        assert_eq!(side_effect_pod_fallback_mask(true, false, false), SE_TWINS);
+        assert_eq!(side_effect_pod_fallback_mask(false, true, false), SE_TWIN_ALIASES);
+        assert_eq!(side_effect_pod_fallback_mask(false, false, true), SE_TWIN_UAVS);
+        assert_eq!(
+            side_effect_pod_fallback_mask(true, true, true),
+            SE_TWINS | SE_TWIN_ALIASES | SE_TWIN_UAVS
+        );
+    }
+
+    #[test]
+    fn aliased_rtv_desc_covers_all_dimensions_consistently() {
+        use super::aliased_rtv_desc;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        let d2 = aliased_rtv_desc(
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            1,
+            2,
+            0,
+            1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(d2.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2D);
+        assert_eq!(unsafe { d2.Anonymous.Texture2D.MipSlice }, 2);
+
+        let d2ms = aliased_rtv_desc(
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            4,
+            0,
+            0,
+            2,
+            2,
+        )
+        .unwrap();
+        assert_eq!(d2ms.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY);
+        assert_eq!(unsafe { d2ms.Anonymous.Texture2DMSArray.ArraySize }, 2);
+
+        let d3 = aliased_rtv_desc(
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            1,
+            1,
+            0,
+            1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(d3.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE3D);
+        assert_eq!(unsafe { d3.Anonymous.Texture3D.MipSlice }, 1);
+
+        let d1a = aliased_rtv_desc(
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            1,
+            0,
+            1,
+            3,
+            4,
+        )
+        .unwrap();
+        assert_eq!(d1a.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE1DARRAY);
+        assert_eq!(unsafe { d1a.Anonymous.Texture1DArray.FirstArraySlice }, 1);
+        assert_eq!(unsafe { d1a.Anonymous.Texture1DArray.ArraySize }, 3);
+
+        assert!(aliased_rtv_desc(
+            D3D12_RESOURCE_DIMENSION_BUFFER,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            1,
+            0,
+            0,
+            1,
+            1,
+        )
+        .is_none());
     }
 }

@@ -14,6 +14,7 @@ zlib-rs.workspace = true
 tracing.workspace = true
 larp-core.workspace = true
 larp-ir-cmd = { path = "../larp-ir-cmd" }
+larp-rendergraph = { path = "../larp-rendergraph" }
 larp-tracy.workspace = true
 anyhow.workspace = true
 larp-formats.workspace = true

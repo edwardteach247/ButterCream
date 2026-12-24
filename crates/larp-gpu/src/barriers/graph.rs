@@ -62,6 +62,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RENDER_PASS_RENDER_TARGET_DESC, ID3D12GraphicsCommandList4, ID3D12GraphicsCommandList7,
 };
 use windows::core::Interface;
+use larp_rendergraph as rg;
 
 pub(crate) use super::discard_zero::Span;
 use super::discard_zero::meet;
@@ -184,9 +185,10 @@ pub(super) fn rg_cross_list_on() -> bool {
 }
 
 /// Whether `LARP_RG_ASYNC_OVERLAP` is enabled (default ON with `=0`/`off`/`false`/`no`
-/// burn-in kill-switch; enables dependency-driven async-compute overlap window
-/// classification & pass clustering in `RenderGraphDag`, solving legacy per-dispatch
-/// fence ping-pong with single-fence contiguous windows).
+/// burn-in kill-switch; also honors `LARP_ASYNC_COMPUTE=0` as a global kill-switch).
+/// Enables dependency-driven async-compute overlap window classification & pass
+/// clustering in `RenderGraphDag`, solving legacy per-dispatch fence ping-pong with
+/// single-fence contiguous windows.
 #[inline(always)]
 pub(crate) fn rg_async_overlap_on() -> bool {
     static STATE: AtomicU8 = AtomicU8::new(0);
@@ -199,10 +201,14 @@ pub(crate) fn rg_async_overlap_on() -> bool {
     fn init() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let on = parse_env_default_on(std::env::var("LARP_RG_ASYNC_OVERLAP").ok().as_deref());
+            let rg_on = parse_env_default_on(std::env::var("LARP_RG_ASYNC_OVERLAP").ok().as_deref());
+            let ac_on = parse_env_default_on(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref());
+            let on = rg_on && ac_on;
             tracing::info!(
                 on,
-                "barriers: RenderGraph async-compute overlap classifier (LARP_RG_ASYNC_OVERLAP, FN2-GFX.2)"
+                rg_on,
+                ac_on,
+                "barriers: RenderGraph async-compute overlap classifier (LARP_RG_ASYNC_OVERLAP / LARP_ASYNC_COMPUTE, FN2-GFX.2)"
             );
             on
         })
@@ -249,7 +255,10 @@ pub(super) const C_RG_PASS_GRAPH_PASSES: usize = 31;
 pub(super) const C_RG_OVERWRITE_CANDIDATES: usize = 32;
 pub(super) const C_RG_OVERWRITE_HITS: usize = 33;
 pub(super) const C_RG_ALIAS_CLEARS_ELIDED: usize = 34;
-const COUNTERS: usize = 35;
+pub(super) const C_RG_ASYNC_PARTIAL_WINDOWS: usize = 35;
+pub(super) const C_RG_RG_VERIFIED_WINDOWS: usize = 36;
+pub(super) const C_RG_ALIAS_VRAM_SAVED_BYTES: usize = 37;
+const COUNTERS: usize = 38;
 
 static C: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -348,16 +357,22 @@ pub(super) fn report(frames: f64) {
         sync_splits = format_args!("{:.1}", vals[C_RG_SPLITS_HOISTED]),
         subchsw_saved = format_args!("{:.1}", vals[C_RG_SUBCHSW_SAVED]),
         async_windows = format_args!("{:.1}", vals[C_RG_ASYNC_WINDOWS]),
+        partial_windows = format_args!("{:.1}", vals[C_RG_ASYNC_PARTIAL_WINDOWS]),
+        rg_verified_windows = format_args!("{:.1}", vals[C_RG_RG_VERIFIED_WINDOWS]),
         async_routed = format_args!("{:.1}", vals[C_RG_ASYNC_ROUTED]),
+        rg_alias_vram_saved_kb = format_args!("{:.1}", vals[C_RG_ALIAS_VRAM_SAVED_BYTES] / 1024.0),
         overwrite_elided = format_args!("{:.1}", vals[C_RG_ALIAS_CLEARS_ELIDED]),
+        overwrite_draws = format_args!("{:.1}", vals[C_RG_OVERWRITE_DRAWS]),
         overwrite_hits = format_args!("{:.1}", vals[C_RG_OVERWRITE_HITS]),
         overwrite_candidates = format_args!("{:.1}", vals[C_RG_OVERWRITE_CANDIDATES]),
-        "rendergraph: passes={:.1} sync_splits={:.1} subchsw_saved={:.1} async_windows={:.1} async_routed={:.1} overwrite_elided={:.1}",
+        "rendergraph: passes={:.1} sync_splits={:.1} subchsw_saved={:.1} async_windows={:.1} partial_windows={:.1} async_routed={:.1} rg_verified={:.1} overwrite_elided={:.1}",
         vals[C_RG_PASS_GRAPH_PASSES],
         vals[C_RG_SPLITS_HOISTED],
         vals[C_RG_SUBCHSW_SAVED],
         vals[C_RG_ASYNC_WINDOWS],
+        vals[C_RG_ASYNC_PARTIAL_WINDOWS],
         vals[C_RG_ASYNC_ROUTED],
+        vals[C_RG_RG_VERIFIED_WINDOWS],
         vals[C_RG_ALIAS_CLEARS_ELIDED],
     );
     tracing::info!(
@@ -2151,12 +2166,15 @@ fn apply_split_hoists_with(
         accs.clear();
         has_global.push(!batch.globals.is_empty());
         for b in &batch.buffers {
-            if let Some(span) = span_of(b.resource) {
-                accs.push(PassAccess {
-                    dep: ResourceDep::buffer(b.resource as usize, b.offset, b.size, Some(span)),
-                    kind: PassAccessKind::Write,
-                });
-            }
+            let span = span_of(b.resource);
+            accs.push(PassAccess {
+                dep: ResourceDep::buffer(b.resource as usize, b.offset, b.size, span),
+                kind: if is_buffer_readonly_access(b.access[1]) {
+                    PassAccessKind::Read
+                } else {
+                    PassAccessKind::Write
+                },
+            });
         }
         for t in &batch.textures {
             let span = span_of(t.resource);
@@ -2172,7 +2190,10 @@ fn apply_split_hoists_with(
                 kind,
             });
         }
-        dag.add_pass(PassKind::BarrierPass, accs);
+        dag.add_pass(
+            infer_pass_kind_from_slices(&batch.globals, &batch.buffers, &batch.textures),
+            accs,
+        );
     }
 
     let mut blocked = 0u64;
@@ -2221,7 +2242,12 @@ fn apply_split_hoists_with(
         return (0, blocked);
     }
 
-    let placements = dag.plan_split_hoists_min_gap(1);
+    // `rs.merged[0..n]` are back-to-back zero-draw barrier batches inside `record_batches`,
+    // so `block_intervening_gfx = false` avoids falsely blocking `rt_to_ps` hoists across
+    // sibling `RenderPass`-tagged barrier batches while `tex_conflicts_with_batch` still
+    // enforces every resource/alias/discard hazard. `rs.dag.passes` retains real inferred
+    // `PassKind`s for `evaluate_async_compute_window`.
+    let placements = dag.plan_split_hoists_with_opts(1, false);
     let mut hoisted = 0u64;
     for p in placements {
         let Some(end) = p.end else {
@@ -2353,6 +2379,7 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
             let (h, b) = if render_graph_split_on() && rs.merged_len >= 2 && !is_compute {
                 apply_split_hoists_with(rs, |raw| xstate.span_of(frame, raw))
             } else {
+                rs.dag.clear();
                 (0, 0)
             };
             // FN2-GFX.2: actively evaluate pass clustering & async-compute window plan on
@@ -3653,6 +3680,17 @@ impl RenderGraphDag {
     /// Variant of [`Self::plan_split_hoists`] parameterized by minimum pass delta
     /// (`2` = at least one intermediate pass; `1` = adjacent merged barrier batches).
     pub(crate) fn plan_split_hoists_min_gap(&self, min_gap: usize) -> Vec<SplitHoistPlacement> {
+        self.plan_split_hoists_with_opts(min_gap, true)
+    }
+
+    /// Variant of [`Self::plan_split_hoists_min_gap`] allowing zero-draw barrier-batch
+    /// coalescers (`apply_split_hoists_with`) to pass `block_intervening_gfx = false`
+    /// while pass-level DAGs keep strict intervening-draw blocking (`true`).
+    fn plan_split_hoists_with_opts(
+        &self,
+        min_gap: usize,
+        block_intervening_gfx: bool,
+    ) -> Vec<SplitHoistPlacement> {
         let gap = min_gap.max(1);
         let mut out = Vec::with_capacity(self.barriers.len());
         let mut intervening_spans = Vec::new();
@@ -3683,7 +3721,9 @@ impl RenderGraphDag {
             for mid in (pb.producer_pass + 1)..pb.consumer_pass {
                 let node = self.passes[mid];
                 has_discard |= node.has_discard;
-                if matches!(node.kind, PassKind::RenderPass | PassKind::RayTracePass) {
+                if block_intervening_gfx
+                    && matches!(node.kind, PassKind::RenderPass | PassKind::RayTracePass)
+                {
                     has_gfx = true;
                 }
                 for acc in self.pass_accesses(mid) {
@@ -3772,19 +3812,24 @@ pub(crate) const fn is_readonly_texture_layout(layout: u32) -> bool {
     )
 }
 
-/// Infers a conservative [`PassKind`] from a barrier batch's consumer sync bits.
-fn infer_batch_pass_kind(batch: &Batch) -> PassKind {
+/// Infers a conservative [`PassKind`] from raw barrier slices' consumer sync bits.
+fn infer_pass_kind_from_slices(globals: &[Global], buffers: &[Buffer], textures: &[Texture]) -> PassKind {
     let mut sync_after = 0u32;
-    for g in &batch.globals {
+    for g in globals {
         sync_after |= g.sync[1];
     }
-    for b in &batch.buffers {
+    for b in buffers {
         sync_after |= b.sync[1];
     }
-    for t in &batch.textures {
+    for t in textures {
         sync_after |= t.sync[1];
     }
     infer_pass_kind_from_sync(sync_after)
+}
+
+/// Infers a conservative [`PassKind`] from a barrier batch's consumer sync bits.
+fn infer_batch_pass_kind(batch: &Batch) -> PassKind {
+    infer_pass_kind_from_slices(&batch.globals, &batch.buffers, &batch.textures)
 }
 
 /// Runs `f` with a read-only backing-span lookup closure backed by
@@ -3907,14 +3952,17 @@ pub(crate) struct PassGraphPlan {
     pub(crate) async_routed: usize,
     pub(crate) subchsw_saved: usize,
     pub(crate) overwrite_elided: usize,
+    pub(crate) rg_verified_windows: usize,
+    pub(crate) rg_alias_vram_saved_bytes: u64,
 }
 
 /// Evaluates a full-frame POD pass list (`PodStreamPassSpec` slice) through
-/// `RenderGraphDag`, computing async `COMPUTE` windows, dependency-safe pass
-/// clustering (`subchsw_saved`), and eligible `SYNC_SPLIT` hoists while updating
-/// Stage 0 `rendergraph:` telemetry.
+/// `RenderGraphDag` AND `larp_rendergraph::FrameGraph::compile`, computing async
+/// `COMPUTE` windows, dependency-safe pass clustering (`subchsw_saved`), alias
+/// interval VRAM savings, and eligible `SYNC_SPLIT` hoists while updating Stage 0
+/// `rendergraph:` telemetry.
 ///
-/// Honors both `LARP_BARRIER_GRAPH=0` and `LARP_RG_ASYNC_OVERLAP=0` kill-switches.
+/// Honors `LARP_BARRIER_GRAPH=0`, `LARP_RG_ASYNC_OVERLAP=0`, and `LARP_ASYNC_COMPUTE=0`.
 pub(crate) fn plan_pass_graph(
     specs: &[PodStreamPassSpec],
     span_of: &dyn Fn(*mut core::ffi::c_void) -> Span,
@@ -3942,6 +3990,8 @@ pub(crate) fn plan_pass_graph(
             async_routed: 0,
             subchsw_saved: 0,
             overwrite_elided: 0,
+            rg_verified_windows: 0,
+            rg_alias_vram_saved_bytes: 0,
         };
     }
     let dag = build_dag_from_pod_streams(specs, span_of);
@@ -3953,6 +4003,34 @@ pub(crate) fn plan_pass_graph(
     } else {
         0
     };
+    let fg = lower_dag_to_frame_graph(&dag);
+    let make_rg_cfg = |enable_clustering: bool| rg::ScheduleConfig {
+        enable_sync_split: render_graph_split_on(),
+        enable_clustering,
+        enable_async_compute: rg_async_overlap_on(),
+        enable_aliasing: true,
+        dlss_rr_active: false,
+        unified_tier2_heap: true,
+        async_cost_model: rg::AsyncCostModel {
+            min_dispatches: min_independent_passes.max(1) as u32,
+            min_window_gpu_us: 0,
+            fence_overhead_us: 0,
+        },
+    };
+    let (mut rg_verified_windows, mut rg_alias_vram_saved_bytes) = fg
+        .compile(&make_rg_cfg(true))
+        .map_or((0, 0), |sched| {
+            (sched.metrics.async_windows, sched.metrics.alias_vram_saved_bytes)
+        });
+    // `larp_rendergraph::cluster::cluster_passes` prefers starting on `Graphics`,
+    // and `find_independent_graphics_overlap` scans forward only; retry unclustered
+    // order when clustering hid valid compute-before-graphics async windows.
+    if rg_verified_windows == 0 && !async_plan.windows.is_empty()
+        && let Ok(sched) = fg.compile(&make_rg_cfg(false))
+    {
+        rg_verified_windows = sched.metrics.async_windows;
+        rg_alias_vram_saved_bytes = rg_alias_vram_saved_bytes.max(sched.metrics.alias_vram_saved_bytes);
+    }
     let async_windows = async_plan.windows.len();
     let async_routed = async_plan.async_pass_count;
     let subchsw_saved = cluster_plan.subchsw_saved;
@@ -3960,6 +4038,12 @@ pub(crate) fn plan_pass_graph(
     count(C_RG_PASS_GRAPH_PASSES, dag.passes.len() as u64);
     if async_windows > 0 {
         count(C_RG_ASYNC_PLANNED_WINDOWS, async_windows as u64);
+    }
+    if rg_verified_windows > 0 {
+        count(C_RG_RG_VERIFIED_WINDOWS, rg_verified_windows as u64);
+    }
+    if rg_alias_vram_saved_bytes > 0 {
+        count(C_RG_ALIAS_VRAM_SAVED_BYTES, rg_alias_vram_saved_bytes);
     }
     if sync_splits_hoisted > 0 {
         count(C_RG_SPLITS_HOISTED, sync_splits_hoisted as u64);
@@ -3973,6 +4057,8 @@ pub(crate) fn plan_pass_graph(
         async_routed,
         subchsw_saved,
         overwrite_elided,
+        rg_verified_windows,
+        rg_alias_vram_saved_bytes,
     }
 }
 
@@ -4155,6 +4241,10 @@ pub(crate) struct AsyncSubmitRunMeta {
 pub(crate) struct AsyncSubmitDecision {
     pub(crate) plan: Option<AsyncOverlapPlan>,
     pub(crate) planned_windows: usize,
+    /// Proven-disjoint compute-only sub-windows inside a mixed `GRAPHICS` submission
+    /// (kept off `route_submission_to_compute` until per-window list splitting lands
+    /// in `host.rs`, so no `DIRECT` command list ever executes on a `COMPUTE` queue).
+    pub(crate) partial_windows: Vec<AsyncWindow>,
     pub(crate) routed_async: usize,
     pub(crate) saved_waits: usize,
     pub(crate) route_submission_to_compute: bool,
@@ -4286,7 +4376,7 @@ fn plan_submission_async_overlap_inner(
         return decision;
     }
 
-    let mut full_eligible = false;
+    let mut any_window_rejected = false;
     let mut routed_any = false;
     let mut covered_runs = vec![false; run_meta.len()];
     for w in &plan.windows {
@@ -4315,10 +4405,12 @@ fn plan_submission_async_overlap_inner(
             }
         }
         if has_direct {
+            any_window_rejected = true;
             push_fb(&mut decision, AsyncFallbackReason::DirectListType);
             continue;
         }
         if has_rt_or_job {
+            any_window_rejected = true;
             push_fb(&mut decision, AsyncFallbackReason::RtOrJob);
             continue;
         }
@@ -4326,26 +4418,34 @@ fn plan_submission_async_overlap_inner(
             // Already routed to `COMPUTE` by `queues::for_kind`; do not double-count `routed_async`.
             continue;
         }
-        let covers_whole_submit = if one_to_one {
-            plan.windows.len() == 1 && window_first_run == 0 && window_last_run + 1 == run_meta.len()
+        routed_any = true;
+        let window_covers_all = if one_to_one {
+            window_first_run == 0 && window_last_run + 1 == run_meta.len()
         } else {
-            plan.windows.len() == 1 && covered_runs.iter().all(|&c| c)
+            covered_runs.iter().all(|&c| c)
         };
-        if covers_whole_submit {
-            full_eligible = true;
-            routed_any = true;
-        } else {
-            // Partial window inside a `GRAPHICS` submission requires recording-time
-            // list splitting (`list.rs` / `draw.rs`) to avoid breaking intra-submit order.
-            push_fb(&mut decision, AsyncFallbackReason::DirectListType);
+        if !window_covers_all {
+            // Proven-disjoint partial compute sub-window inside a mixed `GRAPHICS`
+            // submission: record it cleanly for telemetry and future per-window list
+            // splitting, without setting `route_submission_to_compute` (which would
+            // illegally submit sibling `DIRECT` lists onto `COMPUTE` in `host.rs`).
+            decision.partial_windows.push(*w);
         }
     }
-    if full_eligible && routed_any {
+    let covers_whole_submit =
+        !any_window_rejected && !covered_runs.is_empty() && covered_runs.iter().all(|&c| c);
+    if covers_whole_submit && routed_any {
+        decision.partial_windows.clear();
         decision.route_submission_to_compute = true;
         decision.routed_async = 1;
         if record_counters {
             count(C_RG_ASYNC_ROUTED, 1);
         }
+    } else if !decision.partial_windows.is_empty() {
+        if record_counters {
+            count(C_RG_ASYNC_PARTIAL_WINDOWS, decision.partial_windows.len() as u64);
+        }
+        push_fb(&mut decision, AsyncFallbackReason::DirectListType);
     }
     decision.plan = Some(plan);
     decision
@@ -4468,21 +4568,270 @@ fn passes_conflict(dag: &RenderGraphDag, a: usize, b: usize) -> bool {
     false
 }
 
-fn count_engine_switches(seq: impl Iterator<Item = ClusterEngine>) -> usize {
-    let mut prev: Option<ClusterEngine> = None;
-    let mut switches = 0usize;
-    for eng in seq {
-        if eng == ClusterEngine::Barrier {
-            continue;
-        }
-        if let Some(p) = prev
-            && p != eng
-        {
-            switches += 1;
-        }
-        prev = Some(eng);
+/// Sentinel resource pointer representing guest/title virtual addresses (`host.rs`).
+pub(crate) const TITLE_VA_NS: usize = 1;
+
+/// True iff `dep` is a bounded non-zero guest VA range in `TITLE_VA_NS`.
+#[inline]
+fn is_bounded_title_va_dep(dep: ResourceDep) -> bool {
+    matches!(
+        dep,
+        ResourceDep {
+            resource: TITLE_VA_NS,
+            range: ResourceRange::BufferBytes { offset, size },
+            ..
+        } if offset != 0 && size > 0 && size != u64::MAX && offset.checked_add(size).is_some()
+    )
+}
+
+/// Translates real D3D12 `D3D12_BARRIER_SYNC` bits (`barriers.rs`) into
+/// `larp_rendergraph::types::sync` bit constants (whose upper bits differ from D3D12).
+#[inline]
+const fn d3d12_sync_to_rg_sync(s: u32) -> u32 {
+    let mut out = 0u32;
+    if (s & SYNC_ALL) != 0 {
+        out |= rg::sync::ALL;
     }
-    switches
+    if (s & SYNC_SPLIT) != 0 {
+        out |= rg::sync::SPLIT;
+    }
+    if (s & SYNC_DRAW) != 0 {
+        out |= rg::sync::DRAW;
+    }
+    if (s & SYNC_INDEX_INPUT) != 0 {
+        out |= rg::sync::INDEX_INPUT;
+    }
+    if (s & SYNC_VERTEX_SHADING) != 0 {
+        out |= rg::sync::VERTEX_SHADING;
+    }
+    if (s & SYNC_PIXEL_SHADING) != 0 {
+        out |= rg::sync::PIXEL_SHADING;
+    }
+    if (s & SYNC_DEPTH_STENCIL) != 0 {
+        out |= rg::sync::DEPTH_STENCIL;
+    }
+    if (s & SYNC_RENDER_TARGET) != 0 {
+        out |= rg::sync::RENDER_TARGET;
+    }
+    if (s & SYNC_COMPUTE_SHADING) != 0 {
+        out |= rg::sync::COMPUTE_SHADING;
+    }
+    if (s & SYNC_RAYTRACING) != 0 {
+        out |= rg::sync::RAYTRACING;
+    }
+    if (s & SYNC_COPY) != 0 {
+        out |= rg::sync::COPY;
+    }
+    if (s & SYNC_RESOLVE) != 0 {
+        out |= rg::sync::RESOLVE;
+    }
+    if (s & super::SYNC_EXECUTE_INDIRECT) != 0 {
+        out |= rg::sync::EXECUTE_INDIRECT;
+    }
+    if (s & SYNC_ALL_SHADING) != 0 {
+        out |= rg::sync::ALL_SHADING;
+    }
+    if (s & SYNC_NON_PIXEL_SHADING) != 0 {
+        out |= rg::sync::NON_PIXEL_SHADING;
+    }
+    if (s & SYNC_CLEAR_UAV) != 0 {
+        out |= rg::sync::CLEAR_UAV;
+    }
+    if (s & SYNC_BUILD_RTAS) != 0 {
+        out |= rg::sync::BUILD_RTAS;
+    }
+    if (s & SYNC_COPY_RTAS) != 0 {
+        out |= rg::sync::COPY_RTAS;
+    }
+    out
+}
+
+/// Lowers a live [`RenderGraphDag`] into a pure-Rust `larp_rendergraph::FrameGraph`
+/// so `cluster::cluster_passes`, `async_compute::plan_async_compute_windows`,
+/// `alias::pack_transient_aliases`, and `NullGpuBackend::verify` execute against real
+/// production pass graphs (`FN2-GFX.2`).
+fn lower_dag_to_frame_graph(dag: &RenderGraphDag) -> rg::FrameGraph {
+    let mut fg = rg::FrameGraph::new();
+    let mut res_ids: crate::host::FastMap<(usize, bool), rg::ResourceId> =
+        crate::host::FastMap::default();
+    let mut res_spans: Vec<(rg::ResourceId, usize, Span)> = Vec::new();
+    let mut first_is_write: crate::host::FastMap<rg::ResourceId, bool> =
+        crate::host::FastMap::default();
+
+    for (pass_idx, node) in dag.passes.iter().enumerate() {
+        let accs = dag.pass_accesses(pass_idx);
+        let rg_kind = match node.kind {
+            PassKind::ComputePass | PassKind::RtBuildPass => rg::PassKind::Compute,
+            PassKind::CopyPass => rg::PassKind::Copy,
+            PassKind::RenderPass | PassKind::RayTracePass | PassKind::BarrierPass => {
+                rg::PassKind::Graphics
+            }
+        };
+        let has_unknown_span = accs
+            .iter()
+            .any(|&a| a.dep.span.is_none() && !is_bounded_title_va_dep(a.dep));
+        let mut rg_pass = rg::PassNode::new(rg::PassId(pass_idx as u32), "", rg_kind);
+        rg_pass.has_global_barrier = node.kind == PassKind::BarrierPass || accs.is_empty();
+        rg_pass.allow_async = rg_kind == rg::PassKind::Compute && !node.has_discard && !has_unknown_span;
+        rg_pass.dispatch_count = u32::from(rg_kind == rg::PassKind::Compute);
+        rg_pass.estimated_gpu_us = 100;
+
+        for acc in accs {
+            let is_buf = matches!(acc.dep.range, ResourceRange::BufferBytes { .. });
+            let key = (acc.dep.resource, is_buf);
+            let res_id = if let Some(&id) = res_ids.get(&key) {
+                id
+            } else {
+                let (byte_size, is_pooled_exact) = match acc.dep.span {
+                    Some((space, start, end))
+                        if (space & super::discard_zero::COMMITTED_SPACE_BIT) == 0
+                            && start < end
+                            && end != u64::MAX =>
+                    {
+                        ((end - start).max(64 << 10), true)
+                    }
+                    _ => match acc.dep.range {
+                        ResourceRange::BufferBytes { size, .. } if size > 0 && size != u64::MAX => {
+                            (size.max(64 << 10), false)
+                        }
+                        _ => (64 << 10, false),
+                    },
+                };
+                let rk = if is_buf {
+                    rg::ResourceKind::Buffer
+                } else if rg_kind == rg::PassKind::Graphics && acc.kind != PassAccessKind::Read {
+                    rg::ResourceKind::TextureRtDs
+                } else {
+                    rg::ResourceKind::TextureNonRtDs
+                };
+                let id = if is_pooled_exact {
+                    fg.add_transient_resource("", rk, 28, byte_size, 64 << 10)
+                } else {
+                    fg.add_persistent_resource("", rk, 28, byte_size, rg::ResourceLayout::Common)
+                };
+                res_ids.insert(key, id);
+                res_spans.push((id, acc.dep.resource, acc.dep.span));
+                id
+            };
+
+            let is_write = !matches!(acc.kind, PassAccessKind::Read);
+            first_is_write.entry(res_id).or_insert(is_write);
+
+            let sync_rg = match rg_kind {
+                rg::PassKind::Compute => d3d12_sync_to_rg_sync(SYNC_COMPUTE_SHADING),
+                rg::PassKind::Copy => d3d12_sync_to_rg_sync(SYNC_COPY),
+                rg::PassKind::Graphics => d3d12_sync_to_rg_sync(
+                    if is_write { SYNC_RENDER_TARGET } else { SYNC_PIXEL_SHADING },
+                ),
+            };
+            let mut usage = if is_buf {
+                let (offset, size) = match acc.dep.range {
+                    ResourceRange::BufferBytes { offset, size } => (offset, size),
+                    ResourceRange::TextureSub(_) => (0, u64::MAX),
+                };
+                let access_rg = if is_write {
+                    rg::access::UNORDERED_ACCESS
+                } else {
+                    rg::access::SHADER_RESOURCE
+                };
+                rg::ResourceUsage::buffer(res_id, sync_rg, access_rg).with_byte_range(offset, size)
+            } else {
+                let (access_rg, layout_rg) = match (is_write, rg_kind) {
+                    (false, _) => (rg::access::SHADER_RESOURCE, rg::ResourceLayout::ShaderResource),
+                    (true, rg::PassKind::Copy) => (rg::access::COPY_DEST, rg::ResourceLayout::CopyDest),
+                    (true, rg::PassKind::Compute) => {
+                        (rg::access::UNORDERED_ACCESS, rg::ResourceLayout::UnorderedAccess)
+                    }
+                    (true, rg::PassKind::Graphics) => {
+                        (rg::access::RENDER_TARGET, rg::ResourceLayout::RenderTarget)
+                    }
+                };
+                let sub = match acc.dep.range {
+                    ResourceRange::TextureSub(s) if s[1] > 0 => rg::SubresourceRange {
+                        first_mip: s[0].min(u16::MAX as u32) as u16,
+                        mip_count: s[1].min(u16::MAX as u32) as u16,
+                        first_slice: s[2].min(u16::MAX as u32) as u16,
+                        slice_count: s[3].min(u16::MAX as u32) as u16,
+                    },
+                    _ => rg::SubresourceRange::ALL,
+                };
+                rg::ResourceUsage::texture(res_id, sync_rg, access_rg, layout_rg)
+                    .with_subresources(sub)
+            };
+            if acc.kind == PassAccessKind::DiscardWrite {
+                usage = usage.with_discard();
+            }
+            if is_write {
+                rg_pass.writes.push(usage);
+            } else {
+                rg_pass.reads.push(usage);
+            }
+        }
+        fg.add_pass(rg_pass);
+    }
+
+    // Mid-frame snapshots may read a pooled resource before writing it: keep those
+    // persistent so `NullGpuBackend` and `alias::pack_transient_aliases` stay sound.
+    for (&res_id, &written_first) in &first_is_write {
+        if !written_first
+            && let Some(desc) = fg.resources.get_mut(&res_id)
+            && desc.is_transient
+        {
+            desc.is_transient = false;
+            desc.can_alias = false;
+            desc.exclusion = rg::ExclusionReason::Persistent;
+            desc.initially_initialized = true;
+            desc.initial_layout = rg::ResourceLayout::ShaderResource;
+        }
+    }
+
+    // Propagate overlapping `poolheap` spans into shared non-zero `alias_space` IDs
+    // so `larp_rendergraph::cluster` / `async_compute` never miss physical aliasing.
+    let mut alias_group: crate::host::FastMap<rg::ResourceId, u64> =
+        crate::host::FastMap::default();
+    for i in 0..res_spans.len() {
+        for j in (i + 1)..res_spans.len() {
+            let (id_a, ptr_a, span_a) = res_spans[i];
+            let (id_b, ptr_b, span_b) = res_spans[j];
+            if ptr_a == ptr_b {
+                continue;
+            }
+            let conflicts = if ptr_a == TITLE_VA_NS && ptr_b == TITLE_VA_NS {
+                false
+            } else {
+                meet(span_a, span_b)
+            };
+            if conflicts {
+                let g = alias_group
+                    .get(&id_a)
+                    .copied()
+                    .or_else(|| alias_group.get(&id_b).copied())
+                    .unwrap_or_else(|| u64::from(id_a.0.min(id_b.0)) + 1);
+                alias_group.insert(id_a, g);
+                alias_group.insert(id_b, g);
+            }
+        }
+    }
+    if !alias_group.is_empty() {
+        for p in &mut fg.passes {
+            for u in p.reads.iter_mut().chain(p.writes.iter_mut()) {
+                if let Some(&g) = alias_group.get(&u.resource) {
+                    u.alias_space = g;
+                }
+            }
+        }
+    }
+
+    fg
+}
+
+fn count_engine_switches(seq: impl Iterator<Item = ClusterEngine>) -> usize {
+    rg::cluster::count_subchsw(seq.filter_map(|eng| match eng {
+        ClusterEngine::Graphics => Some(rg::PassKind::Graphics),
+        ClusterEngine::Compute => Some(rg::PassKind::Compute),
+        ClusterEngine::Copy => Some(rg::PassKind::Copy),
+        ClusterEngine::Barrier => None,
+    }))
 }
 
 /// Clusters compatible graphics and compute passes together whenever reordering does
@@ -4534,9 +4883,11 @@ pub(crate) fn cluster_passes(dag: &RenderGraphDag) -> PassClusterPlan {
     PassClusterPlan { clusters, subchsw_before, subchsw_after, subchsw_saved }
 }
 
-/// Live entry point (`LARP_RG_ASYNC_OVERLAP=1`) running both
-/// [`classify_async_compute_batches`] and [`cluster_passes`] on `dag`, emitting
-/// `rg_async_windows`, `rg_async_passes`, and `rg_subchsw_saved` telemetry.
+/// Live entry point (`LARP_RG_ASYNC_OVERLAP=1`) running
+/// [`classify_async_compute_batches`], [`cluster_passes`], AND `larp_rendergraph`'s
+/// pass-level async-window verifier + interval alias colorer on `dag`, emitting
+/// `rg_async_windows`, `rg_async_passes`, `rg_verified_windows`,
+/// `rg_alias_vram_saved_bytes`, and `rg_subchsw_saved` telemetry.
 pub(crate) fn evaluate_async_compute_window(
     dag: &RenderGraphDag,
     min_independent_passes: usize,
@@ -4547,16 +4898,115 @@ pub(crate) fn evaluate_async_compute_window(
     let mut plan = classify_async_compute_batches(dag, min_independent_passes);
     let clustered = cluster_passes(dag);
     plan.subchsw_saved = clustered.subchsw_saved;
+    if dag.passes.len() >= 2 && !plan.windows.is_empty() {
+        let fg = lower_dag_to_frame_graph(dag);
+        let rg_cluster = rg::cluster::cluster_passes(&fg.passes);
+        let mut scheduled: Vec<rg::ScheduledPass> = rg_cluster
+            .order
+            .iter()
+            .enumerate()
+            .map(|(slot, &idx)| {
+                let p = &fg.passes[idx];
+                rg::ScheduledPass {
+                    slot,
+                    pass_id: p.id,
+                    name: p.name.clone(),
+                    kind: p.kind,
+                    queue: if p.kind == rg::PassKind::Copy {
+                        rg::PassKind::Copy
+                    } else {
+                        rg::PassKind::Graphics
+                    },
+                    async_window: None,
+                    pre_barriers: Vec::new(),
+                    post_barriers: Vec::new(),
+                    pre_fences: Vec::new(),
+                    post_fences: Vec::new(),
+                    clears_required: Vec::new(),
+                    clears_elided: Vec::new(),
+                }
+            })
+            .collect();
+        let mut rg_async = rg::async_compute::plan_async_compute_windows(
+            &fg.passes,
+            &rg_cluster.order,
+            &mut scheduled,
+            rg::AsyncCostModel {
+                min_dispatches: min_independent_passes.max(1) as u32,
+                min_window_gpu_us: 0,
+                fence_overhead_us: 0,
+            },
+        );
+        let mut active_order: &[usize] = &rg_cluster.order;
+        let natural_order: Vec<usize>;
+        if rg_async.windows.is_empty() {
+            // `cluster_passes` prefers Graphics at slot 0; retry natural order so
+            // compute-before-graphics forward overlap windows remain visible.
+            natural_order = (0..fg.passes.len()).collect();
+            for (slot, &idx) in natural_order.iter().enumerate() {
+                let p = &fg.passes[idx];
+                scheduled[slot].slot = slot;
+                scheduled[slot].pass_id = p.id;
+                scheduled[slot].kind = p.kind;
+                scheduled[slot].queue = if p.kind == rg::PassKind::Copy {
+                    rg::PassKind::Copy
+                } else {
+                    rg::PassKind::Graphics
+                };
+                scheduled[slot].async_window = None;
+                scheduled[slot].pre_fences.clear();
+                scheduled[slot].post_fences.clear();
+            }
+            rg_async = rg::async_compute::plan_async_compute_windows(
+                &fg.passes,
+                &natural_order,
+                &mut scheduled,
+                rg::AsyncCostModel {
+                    min_dispatches: min_independent_passes.max(1) as u32,
+                    min_window_gpu_us: 0,
+                    fence_overhead_us: 0,
+                },
+            );
+            active_order = &natural_order;
+        }
+        let rg_alias = rg::alias::pack_transient_aliases(
+            &fg.resources,
+            &fg.passes,
+            active_order,
+            &rg_async.windows,
+            &mut scheduled,
+            false,
+            true,
+        );
+        if !rg_async.windows.is_empty() {
+            count(C_RG_RG_VERIFIED_WINDOWS, rg_async.windows.len() as u64);
+        }
+        if rg_alias.vram_saved_bytes > 0 {
+            count(C_RG_ALIAS_VRAM_SAVED_BYTES, rg_alias.vram_saved_bytes);
+        }
+    }
     Some(plan)
 }
 
 /// True iff compute access `c_acc` can safely run asynchronously alongside `g_acc`:
-/// - Any unknown backing span (`None`) fails closed.
+/// - Two bounded `TITLE_VA_NS` guest VA buffer accesses conflict iff their byte
+///   ranges overlap (pure RAR never conflicts); unbounded `TITLE_VA_NS` or
+///   `TITLE_VA_NS` vs any non-`TITLE_VA_NS` resource fails closed (`true`).
+/// - Any other unknown backing span (`None`) fails closed.
 /// - Overlapping `(resource, subresource/byte_range, poolheap_span)` where either
 ///   side writes or discards (RAW / WAW / WAR) conflicts.
 /// - Disjoint resources or pure Read-Read pairs do NOT conflict.
 #[inline]
 fn async_access_conflicts(c_acc: PassAccess, g_acc: PassAccess) -> bool {
+    if c_acc.dep.resource == TITLE_VA_NS && g_acc.dep.resource == TITLE_VA_NS {
+        if c_acc.kind == PassAccessKind::Read && g_acc.kind == PassAccessKind::Read {
+            return false;
+        }
+        if !is_bounded_title_va_dep(c_acc.dep) || !is_bounded_title_va_dep(g_acc.dep) {
+            return true;
+        }
+        return c_acc.dep.range.overlaps(g_acc.dep.range);
+    }
     if c_acc.dep.span.is_none() || g_acc.dep.span.is_none() {
         return true;
     }
@@ -4567,7 +5017,8 @@ fn async_access_conflicts(c_acc: PassAccess, g_acc: PassAccess) -> bool {
 }
 
 /// Classifies compute/RT-build passes in `dag` against all graphics/copy/raytrace
-/// passes in the frame window (`V7-E2`, gated by `LARP_RG_ASYNC_OVERLAP=1`).
+/// passes in the frame window (`V7-E2`, gated by `LARP_RG_ASYNC_OVERLAP=1` /
+/// `LARP_ASYNC_COMPUTE=1`).
 ///
 /// Groups contiguous independent compute/RT-build batches into single-fence
 /// [`AsyncWindow`]s containing at least `min_independent_passes` passes so fence
@@ -4601,9 +5052,12 @@ pub(crate) fn classify_async_compute_batches(
             verdicts[i] = AsyncPassVerdict::BlockedConflict;
             continue;
         }
-        // Fail closed on any access with unknown backing span or conflict with ANY
-        // graphics/copy/raytrace/barrier pass in this DAG window.
-        let conflicts = accs.iter().any(|&ca| ca.dep.span.is_none())
+        // Fail closed on any non-TITLE_VA_NS access with unknown backing span, any
+        // unbounded TITLE_VA_NS range, or any conflict with ANY Direct-queue pass.
+        let has_unknown_span = accs
+            .iter()
+            .any(|&ca| ca.dep.span.is_none() && !is_bounded_title_va_dep(ca.dep));
+        let conflicts = has_unknown_span
             || direct_passes.iter().any(|&di| {
                 dag.pass_accesses(di)
                     .iter()
@@ -7057,5 +7511,244 @@ mod tests {
         assert_eq!(pg.async_windows, 1);
         assert_eq!(pg.async_routed, 2);
         assert!(C[C_RG_PASS_GRAPH_PASSES].load(Relaxed) >= before_passes + 3);
+    }
+
+    #[test]
+    fn apply_split_hoists_infers_real_pass_kinds_and_classifies_async_windows() {
+        use super::super::discard_zero::committed_span;
+
+        let span_of = |res: *mut core::ffi::c_void| -> Span {
+            committed_span(res as usize as u64, 1, 1, WHOLE)
+        };
+        let mut s = RecordBatchesScratch {
+            merged: vec![OwnedBatch::default(), OwnedBatch::default(), OwnedBatch::default()],
+            merged_len: 3,
+            ..Default::default()
+        };
+        // Batch 0: Graphics render target write.
+        s.merged[0].textures.push(Texture {
+            sync: [SYNC_PIXEL_SHADING, SYNC_RENDER_TARGET],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+            layout: [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+            resource: 0x1000 as *mut _,
+            sub: WHOLE,
+            flags: 0,
+        });
+        // Batch 1 & 2: Two disjoint compute-only batches.
+        s.merged[1].buffers.push(Buffer {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            resource: 0x2000 as *mut _,
+            offset: 0,
+            size: 256,
+        });
+        s.merged[2].buffers.push(Buffer {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            resource: 0x3000 as *mut _,
+            offset: 0,
+            size: 256,
+        });
+        s.merged_len = 3;
+
+        let _ = apply_split_hoists_with(&mut s, span_of);
+        assert_eq!(s.dag.passes.len(), 3);
+        assert_eq!(s.dag.passes[0].kind, PassKind::RenderPass);
+        assert_eq!(s.dag.passes[1].kind, PassKind::ComputePass);
+        assert_eq!(s.dag.passes[2].kind, PassKind::ComputePass);
+        let plan = classify_async_compute_batches(&s.dag, 2);
+        assert_eq!(plan.windows.len(), 1);
+        assert_eq!((plan.windows[0].first_pass, plan.windows[0].last_pass), (1, 2));
+        assert_eq!(plan.async_pass_count, 2);
+    }
+
+    #[test]
+    fn partial_window_async_routing_records_disjoint_windows_without_routing_direct_lists() {
+        use super::super::discard_zero::committed_span;
+
+        let dep_g = ResourceDep::texture(0xB100, WHOLE, committed_span(0xB100, 1, 1, WHOLE));
+        let dep_a = ResourceDep::texture(0xB200, WHOLE, committed_span(0xB200, 1, 1, WHOLE));
+        let dep_b = ResourceDep::texture(0xB300, WHOLE, committed_span(0xB300, 1, 1, WHOLE));
+        let dep_c = ResourceDep::texture(0xB400, WHOLE, committed_span(0xB400, 1, 1, WHOLE));
+        let dep_d = ResourceDep::texture(0xB500, WHOLE, committed_span(0xB500, 1, 1, WHOLE));
+        let ctx = AsyncSubmitContext {
+            late: true,
+            own: false,
+            is_graphics: true,
+            one_queue: false,
+            compute_queue_enabled: true,
+            has_virtual_barriers: false,
+        };
+        let cmp = AsyncSubmitRunMeta {
+            is_compute_list: true,
+            has_rt_boundary: false,
+            has_queue_job: false,
+            has_backs: false,
+            has_discard: false,
+            has_gpu_commands: true,
+            is_barrier_only: false,
+        };
+        let gfx = AsyncSubmitRunMeta { is_compute_list: false, ..cmp };
+
+        // Mixed submit: disjoint compute sub-window [1..=2] recorded in `partial_windows`,
+        // `route_submission_to_compute` stays false so the `DIRECT` list never runs on `COMPUTE`.
+        let mut mixed = RenderGraphDag::default();
+        mixed.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_g, kind: PassAccessKind::Write }]);
+        mixed.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        mixed.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_b, kind: PassAccessKind::Write }]);
+        let before_pw = C[C_RG_ASYNC_PARTIAL_WINDOWS].load(Relaxed);
+        let d_mixed = plan_submission_async_overlap_with(ctx, &mixed, &[gfx, cmp, cmp], 2, true);
+        assert!(!d_mixed.route_submission_to_compute);
+        assert_eq!(d_mixed.partial_windows.len(), 1);
+        assert_eq!((d_mixed.partial_windows[0].first_pass, d_mixed.partial_windows[0].last_pass), (1, 2));
+        assert!(C[C_RG_ASYNC_PARTIAL_WINDOWS].load(Relaxed) >= before_pw + 1);
+
+        // RAW hazard on pass 1 keeps pass 1 synchronous while disjoint pass 2 stays eligible
+        // under `min_independent_passes = 1`; with `min_independent_passes = 2`, the whole
+        // compute sub-window is blocked and reports `Conflict`.
+        let mut hazard = RenderGraphDag::default();
+        hazard.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_g, kind: PassAccessKind::Write }]);
+        hazard.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_g, kind: PassAccessKind::Read }]);
+        hazard.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        let d_haz_1 = plan_submission_async_overlap_with(ctx, &hazard, &[gfx, cmp, cmp], 1, false);
+        assert!(!d_haz_1.route_submission_to_compute);
+        assert_eq!(d_haz_1.partial_windows.len(), 1);
+        assert_eq!((d_haz_1.partial_windows[0].first_pass, d_haz_1.partial_windows[0].last_pass), (2, 2));
+        let d_haz_2 = plan_submission_async_overlap_with(ctx, &hazard, &[gfx, cmp, cmp], 2, false);
+        assert!(d_haz_2.partial_windows.is_empty());
+        assert_eq!(d_haz_2.fallback_reasons, vec![AsyncFallbackReason::Conflict]);
+
+        // Multi-window pure-compute submission covering 100% of runs routes cleanly to `COMPUTE`.
+        let mut multi_cmp = RenderGraphDag::default();
+        multi_cmp.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_a, kind: PassAccessKind::Write }]);
+        multi_cmp.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_b, kind: PassAccessKind::Write }]);
+        multi_cmp.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_c, kind: PassAccessKind::Write }]);
+        multi_cmp.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_d, kind: PassAccessKind::Write }]);
+        let d_multi = plan_submission_async_overlap_with(ctx, &multi_cmp, &[cmp, cmp, cmp, cmp], 2, false);
+        assert!(d_multi.route_submission_to_compute);
+        assert_eq!(d_multi.routed_async, 1);
+    }
+
+    #[test]
+    fn title_va_ns_disjoint_ranges_do_not_conflict_but_cross_kind_fails_closed() {
+        use super::super::discard_zero::committed_span;
+
+        let va_a = ResourceDep::buffer(TITLE_VA_NS, 0x1000, 0x1000, None);
+        let va_b = ResourceDep::buffer(TITLE_VA_NS, 0x4000, 0x1000, None);
+        let va_overlap = ResourceDep::buffer(TITLE_VA_NS, 0x1800, 0x1000, None);
+        let va_unbounded = ResourceDep::buffer(TITLE_VA_NS, 0x4000, u64::MAX, None);
+        let real_tex = ResourceDep::texture(0xC100, WHOLE, committed_span(0xC100, 1, 1, WHOLE));
+
+        assert!(!async_access_conflicts(
+            PassAccess { dep: va_a, kind: PassAccessKind::Write },
+            PassAccess { dep: va_b, kind: PassAccessKind::Write },
+        ));
+        assert!(async_access_conflicts(
+            PassAccess { dep: va_a, kind: PassAccessKind::Write },
+            PassAccess { dep: va_overlap, kind: PassAccessKind::Read },
+        ));
+        assert!(async_access_conflicts(
+            PassAccess { dep: va_a, kind: PassAccessKind::Write },
+            PassAccess { dep: va_unbounded, kind: PassAccessKind::Write },
+        ));
+        assert!(async_access_conflicts(
+            PassAccess { dep: va_a, kind: PassAccessKind::Write },
+            PassAccess { dep: real_tex, kind: PassAccessKind::Write },
+        ));
+
+        let mut dag = RenderGraphDag::default();
+        dag.add_pass(PassKind::RenderPass, &[PassAccess { dep: va_a, kind: PassAccessKind::Write }]);
+        dag.add_pass(PassKind::ComputePass, &[PassAccess { dep: va_b, kind: PassAccessKind::Write }]);
+        let plan = classify_async_compute_batches(&dag, 1);
+        assert_eq!(plan.windows.len(), 1);
+        assert_eq!(plan.async_pass_count, 1);
+    }
+
+    #[test]
+    fn larp_rendergraph_bridge_compiles_and_verifies_via_null_gpu() {
+        use super::super::discard_zero::pooled_exact_span;
+
+        assert_eq!(d3d12_sync_to_rg_sync(SYNC_COPY), rg::sync::COPY);
+        assert_eq!(d3d12_sync_to_rg_sync(SYNC_RAYTRACING), rg::sync::RAYTRACING);
+        assert_eq!(d3d12_sync_to_rg_sync(SYNC_BUILD_RTAS), rg::sync::BUILD_RTAS);
+        assert_eq!(d3d12_sync_to_rg_sync(SYNC_CLEAR_UAV), rg::sync::CLEAR_UAV);
+
+        let dep_c0 = ResourceDep::texture(0xD100, WHOLE, pooled_exact_span(0xE000, 0x0, 0x4_0000));
+        let dep_c1 = ResourceDep::texture(0xD200, WHOLE, pooled_exact_span(0xE000, 0x8_0000, 0xC_0000));
+        let dep_g0 = ResourceDep::texture(0xD300, WHOLE, pooled_exact_span(0xE000, 0x10_0000, 0x14_0000));
+        let dep_g1 = ResourceDep::texture(0xD400, WHOLE, pooled_exact_span(0xE000, 0x18_0000, 0x1C_0000));
+
+        let mut dag = RenderGraphDag::default();
+        dag.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_c0, kind: PassAccessKind::Write }]);
+        dag.add_pass(PassKind::ComputePass, &[PassAccess { dep: dep_c1, kind: PassAccessKind::Write }]);
+        dag.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_g0, kind: PassAccessKind::Write }]);
+        dag.add_pass(PassKind::RenderPass, &[PassAccess { dep: dep_g1, kind: PassAccessKind::Write }]);
+
+        let fg = lower_dag_to_frame_graph(&dag);
+        // `enable_clustering: false` preserves natural compute-before-graphics order so
+        // `larp_rendergraph::async_compute`'s forward overlap scan sees window [0..=1].
+        let sched = fg
+            .compile(&rg::ScheduleConfig {
+                enable_sync_split: false,
+                enable_clustering: false,
+                enable_async_compute: true,
+                enable_aliasing: true,
+                dlss_rr_active: false,
+                unified_tier2_heap: true,
+                async_cost_model: rg::AsyncCostModel {
+                    min_dispatches: 2,
+                    min_window_gpu_us: 0,
+                    fence_overhead_us: 0,
+                },
+            })
+            .expect("lowered frame graph must compile cleanly");
+        let metrics = rg::NullGpuBackend::verify(&sched)
+            .expect("lowered frame graph must pass NullGpuBackend verification");
+        assert_eq!(metrics.passes, 4);
+        assert_eq!(metrics.async_windows, 1);
+        assert!(metrics.alias_unaliased_bytes > 0);
+    }
+
+    #[test]
+    fn overwrite_elide_draw_proof_with_full_mask_and_fail_closed_guards() {
+        use super::super::discard_zero::{Class, committed_span};
+
+        let mut tracker = DiscardOverwriteTracker::default();
+        let span = committed_span(0xF100, 1, 1, WHOLE);
+        let dep = ResourceDep::texture(0xF100, WHOLE, span);
+        let cls = Class {
+            format: 28,
+            extent: (1920, 1080, 1),
+            mips: 1,
+            layers: 1,
+            layout_after: LAYOUT_RENDER_TARGET,
+        };
+        let valid = FullOverwriteDrawArgs {
+            resource: 0xF100,
+            dxgi_fmt: 28,
+            sub: WHOLE,
+            extent: (1920, 1080),
+            samples: 1,
+            full_viewport_scissor: true,
+            blend_enabled: false,
+            color_write_mask: 0xF,
+            no_depth_stencil_reject: true,
+            no_shader_discard: true,
+            is_fullscreen: true,
+            no_partial_load: true,
+        };
+
+        tracker.note_acquisition(dep, cls, 1, true, true);
+        assert_eq!(apply_full_overwrite_draw_in(&mut tracker.pending, FullOverwriteDrawArgs { color_write_mask: 0x7, ..valid }, span), 0);
+        assert_eq!(apply_full_overwrite_draw_in(&mut tracker.pending, FullOverwriteDrawArgs { no_depth_stencil_reject: false, ..valid }, span), 0);
+        assert_eq!(apply_full_overwrite_draw_in(&mut tracker.pending, FullOverwriteDrawArgs { no_shader_discard: false, ..valid }, span), 0);
+        assert_eq!(apply_full_overwrite_draw_in(&mut tracker.pending, FullOverwriteDrawArgs { samples: 2, ..valid }, span), 0);
+        assert_eq!(apply_full_overwrite_draw_in(&mut tracker.pending, FullOverwriteDrawArgs { full_viewport_scissor: false, ..valid }, span), 0);
+
+        let before_elided = C[C_RG_ALIAS_CLEARS_ELIDED].load(Relaxed);
+        let before_draws = C[C_RG_OVERWRITE_DRAWS].load(Relaxed);
+        assert_eq!(apply_full_overwrite_draw_in(&mut tracker.pending, valid, span), 1);
+        assert!(C[C_RG_ALIAS_CLEARS_ELIDED].load(Relaxed) >= before_elided + 1);
+        assert!(C[C_RG_OVERWRITE_DRAWS].load(Relaxed) >= before_draws + 1);
     }
 }
