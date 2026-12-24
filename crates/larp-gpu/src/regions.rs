@@ -2287,7 +2287,8 @@ pub fn classify_graphics_heap_subrange(
 }
 
 /// Verifies that `[base, base + size)` is 64 KiB aligned and currently backed
-/// wholly by committed writable non-guard host pages suitable for
+/// wholly by committed writable non-guard `MEM_PRIVATE`/`MEM_MAPPED` pages
+/// within a SINGLE `AllocationBase` VAD suitable for
 /// `ID3D12Device13::OpenExistingHeapFromAddress1` / `ID3D12Device3::OpenExistingHeapFromAddress`.
 pub fn query_open_existing_heap_ready(base: usize, size: usize) -> bool {
     if !is_open_existing_heap_aligned(base, size) {
@@ -2296,21 +2297,29 @@ pub fn query_open_existing_heap_ready(base: usize, size: usize) -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, VirtualQuery,
+            MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
+            PAGE_READWRITE, VirtualQuery,
         };
         let end = base + size;
         let mut cur = base;
+        let mut alloc_base: Option<usize> = None;
         while cur < end {
             let mut mbi = MEMORY_BASIC_INFORMATION::default();
             // SAFETY: queries our own address space into `mbi`.
             let known = unsafe {
                 VirtualQuery(cur as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>())
             } != 0;
+            let is_private_or_mapped = mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED;
             if !known
+                || !is_private_or_mapped
                 || mbi.State != MEM_COMMIT
                 || (mbi.Protect & 0xFF) != PAGE_READWRITE
                 || (mbi.Protect & PAGE_GUARD) != 0
             {
+                return false;
+            }
+            let cur_alloc = mbi.AllocationBase as usize;
+            if *alloc_base.get_or_insert(cur_alloc) != cur_alloc {
                 return false;
             }
             let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
@@ -2324,6 +2333,125 @@ pub fn query_open_existing_heap_ready(base: usize, size: usize) -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// Minimum contiguous single-VAD size eligible for `OpenExistingHeapFromAddress*` L0 opening.
+pub(crate) const L0_MIN_VAD_BYTES: usize = 256 << 10;
+
+/// Pure snapshot of one `VirtualQuery` region entry for [`split_vad_runs_64k`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VmRegionInfo {
+    pub(crate) allocation_base: usize,
+    pub(crate) base: usize,
+    pub(crate) size: usize,
+    pub(crate) committed_rw_non_guard: bool,
+    pub(crate) is_private_or_mapped: bool,
+}
+
+/// Splits `[start, end)` into maximal contiguous 64 KiB-aligned single-VAD runs
+/// sharing the same `allocation_base`, committed `PAGE_READWRITE` non-guard,
+/// `MEM_PRIVATE` or `MEM_MAPPED`, clamping ends to `[start, end)` and dropping
+/// any VAD run smaller than `min_bytes`.
+pub(crate) fn split_vad_runs_64k(
+    start: usize,
+    end: usize,
+    regions: &[VmRegionInfo],
+    min_bytes: usize,
+) -> Vec<(usize, usize)> {
+    const PAGE: usize = 0x10000;
+    let mut out = Vec::new();
+    let (Some(lo), hi) = (start.checked_next_multiple_of(PAGE), end & !(PAGE - 1)) else {
+        return out;
+    };
+    if lo >= hi {
+        return out;
+    }
+    let flush = |cur: &mut Option<(usize, usize, usize)>, out: &mut Vec<(usize, usize)>| {
+        if let Some((_, rs, re)) = cur.take()
+            && let Some(s64) = rs.checked_next_multiple_of(PAGE)
+        {
+            let e64 = re & !(PAGE - 1);
+            if s64 < e64 && e64 - s64 >= min_bytes {
+                out.push((s64, e64));
+            }
+        }
+    };
+    let mut cur_run: Option<(usize, usize, usize)> = None;
+    for r in regions {
+        let seg_lo = r.base.max(lo);
+        let seg_hi = r.base.saturating_add(r.size).min(hi);
+        if seg_lo >= seg_hi {
+            continue;
+        }
+        if r.committed_rw_non_guard && r.is_private_or_mapped {
+            if let Some((ab, _, re)) = cur_run.as_mut()
+                && *ab == r.allocation_base
+                && *re == seg_lo
+            {
+                *re = seg_hi;
+                continue;
+            }
+            flush(&mut cur_run, &mut out);
+            cur_run = Some((r.allocation_base, seg_lo, seg_hi));
+        } else {
+            flush(&mut cur_run, &mut out);
+        }
+    }
+    flush(&mut cur_run, &mut out);
+    out
+}
+
+/// Walks `[start, end)` via `VirtualQuery` and returns maximal contiguous
+/// 64 KiB-aligned single-VAD (`AllocationBase`) committed RW non-guard
+/// `MEM_PRIVATE`/`MEM_MAPPED` runs of at least `min_bytes` bytes.
+pub(crate) fn committed_rw_vad_runs_64k(start: usize, end: usize, min_bytes: usize) -> Vec<(usize, usize)> {
+    const PAGE: usize = 0x10000;
+    let (Some(lo), hi) = (start.checked_next_multiple_of(PAGE), end & !(PAGE - 1)) else {
+        return Vec::new();
+    };
+    if lo >= hi {
+        return Vec::new();
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
+            PAGE_READWRITE, VirtualQuery,
+        };
+        let mut regions = Vec::new();
+        let mut cur = lo;
+        while cur < hi {
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries our own address space into `mbi`.
+            let known = unsafe {
+                VirtualQuery(cur as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>())
+            } != 0;
+            if !known {
+                break;
+            }
+            let region_base = mbi.BaseAddress as usize;
+            let region_end = region_base.saturating_add(mbi.RegionSize);
+            if region_end <= cur {
+                break;
+            }
+            regions.push(VmRegionInfo {
+                allocation_base: mbi.AllocationBase as usize,
+                base: cur,
+                size: region_end.min(hi) - cur,
+                committed_rw_non_guard: mbi.State == MEM_COMMIT
+                    && (mbi.Protect & 0xFF) == PAGE_READWRITE
+                    && (mbi.Protect & PAGE_GUARD) == 0,
+                is_private_or_mapped: mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED,
+            });
+            cur = region_end.min(hi);
+        }
+        split_vad_runs_64k(lo, hi, &regions, min_bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (lo, hi, min_bytes);
+        Vec::new()
     }
 }
 
@@ -2453,16 +2581,28 @@ pub(crate) fn plan_l0_subranges_from_runs(
     out
 }
 
-/// Returns committed, 64 KiB-aligned `L0CpuReadOnce` sub-ranges inside
-/// `graphics_heap()` (strictly excluding page-expanded `cards_own` Frame Heaps 4 & 5).
-pub(crate) fn graphics_heap_l0_candidates(
+/// Returns committed, 64 KiB-aligned single-VAD `L0CpuReadOnce` sub-ranges inside
+/// `graphics_heap()` (optionally clamped to `heap_bounds`, strictly excluding
+/// page-expanded `cards_own` Frame Heaps 4 & 5 and VAD runs `< L0_MIN_VAD_BYTES`).
+pub(crate) fn graphics_heap_l0_candidates_in_bounds(
+    heap_bounds: Option<(usize, usize)>,
     cards_own: &[(usize, usize)],
     rebar_available: bool,
 ) -> Vec<ExistingHeapSubrange> {
-    let runs = graphics_heap();
+    let mut runs = graphics_heap();
+    if let Some((bl, bh)) = heap_bounds {
+        runs = runs
+            .into_iter()
+            .filter_map(|(rs, re)| {
+                let lo = (rs as usize).max(bl);
+                let hi = (re as usize).min(bh);
+                (lo < hi).then_some((lo as u64, hi as u64))
+            })
+            .collect();
+    }
     let mut out = Vec::new();
     for sub in plan_l0_subranges_from_runs(&runs, cards_own, rebar_available) {
-        for (a, b) in committed_rw_runs_64k(sub.base, sub.base + sub.size) {
+        for (a, b) in committed_rw_vad_runs_64k(sub.base, sub.base + sub.size, L0_MIN_VAD_BYTES) {
             let c = classify_graphics_heap_subrange(a, b - a, false, true, false, rebar_available);
             if c.tier == GraphicsHeapTier::L0CpuReadOnce {
                 out.push(c);
@@ -2470,6 +2610,16 @@ pub(crate) fn graphics_heap_l0_candidates(
         }
     }
     out
+}
+
+/// Returns committed, 64 KiB-aligned single-VAD `L0CpuReadOnce` sub-ranges inside
+/// `graphics_heap()` (strictly excluding page-expanded `cards_own` Frame Heaps 4 & 5).
+#[allow(dead_code)]
+pub(crate) fn graphics_heap_l0_candidates(
+    cards_own: &[(usize, usize)],
+    rebar_available: bool,
+) -> Vec<ExistingHeapSubrange> {
+    graphics_heap_l0_candidates_in_bounds(None, cards_own, rebar_available)
 }
 
 /// Whether `[at, at + len)` is a non-empty, pure GPU-owned graphics-heap
@@ -3434,6 +3584,97 @@ mod tests {
             assert!(!query_open_existing_heap_ready(base + 0x1000, 0x10000));
             assert_eq!(committed_rw_runs_64k(base, base + 0x20000), vec![(base, base + 0x20000)]);
             VirtualFree(p, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn split_vad_runs_64k_splits_allocation_bases_clamps_and_skips_tiny() {
+        let regions = [
+            // Same AllocationBase across two contiguous segments -> merges into 0x1000_0000..0x1010_0000.
+            VmRegionInfo {
+                allocation_base: 0x1000_0000,
+                base: 0x0FFF_0000, // clamped to lo = 0x1000_0000
+                size: 0x0009_0000,
+                committed_rw_non_guard: true,
+                is_private_or_mapped: true,
+            },
+            VmRegionInfo {
+                allocation_base: 0x1000_0000,
+                base: 0x1008_0000,
+                size: 0x0008_0000,
+                committed_rw_non_guard: true,
+                is_private_or_mapped: true,
+            },
+            // Adjacent DIFFERENT AllocationBase (0x1010_0000) -> MUST split!
+            VmRegionInfo {
+                allocation_base: 0x1010_0000,
+                base: 0x1010_0000,
+                size: 0x0008_0000,
+                committed_rw_non_guard: true,
+                is_private_or_mapped: true,
+            },
+            // Tiny 128 KiB VAD (< 256 KiB L0_MIN_VAD_BYTES) -> MUST be skipped.
+            VmRegionInfo {
+                allocation_base: 0x1018_0000,
+                base: 0x1018_0000,
+                size: 0x0002_0000,
+                committed_rw_non_guard: true,
+                is_private_or_mapped: true,
+            },
+            // Non-private/mapped (e.g. MEM_IMAGE) -> breaks run.
+            VmRegionInfo {
+                allocation_base: 0x101A_0000,
+                base: 0x101A_0000,
+                size: 0x0010_0000,
+                committed_rw_non_guard: true,
+                is_private_or_mapped: false,
+            },
+            // Non-RW/guard region inside same AllocationBase -> breaks run.
+            VmRegionInfo {
+                allocation_base: 0x102A_0000,
+                base: 0x102A_0000,
+                size: 0x0004_0000,
+                committed_rw_non_guard: false,
+                is_private_or_mapped: true,
+            },
+            // Valid tail clamped to hi = 0x1034_0000.
+            VmRegionInfo {
+                allocation_base: 0x102A_0000,
+                base: 0x102E_0000,
+                size: 0x0010_0000,
+                committed_rw_non_guard: true,
+                is_private_or_mapped: true,
+            },
+        ];
+        let got = split_vad_runs_64k(0x1000_0000, 0x1034_0000, &regions, L0_MIN_VAD_BYTES);
+        assert_eq!(
+            got,
+            vec![
+                (0x1000_0000, 0x1010_0000),
+                (0x1010_0000, 0x1018_0000),
+                (0x102E_0000, 0x1034_0000),
+            ]
+        );
+        // Unaligned bounds clamp inward to 64 KiB pages.
+        let clamped = split_vad_runs_64k(0x1000_1000, 0x100F_F000, &regions, L0_MIN_VAD_BYTES);
+        assert_eq!(clamped, vec![(0x1001_0000, 0x100F_0000)]);
+
+        // Live Windows check: 256 KiB passes `L0_MIN_VAD_BYTES`, 128 KiB is skipped.
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            };
+            let small = VirtualAlloc(std::ptr::null(), 128 << 10, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            let big = VirtualAlloc(std::ptr::null(), 256 << 10, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!small.is_null() && !big.is_null());
+            assert!(committed_rw_vad_runs_64k(small as usize, small as usize + (128 << 10), L0_MIN_VAD_BYTES).is_empty());
+            assert_eq!(
+                committed_rw_vad_runs_64k(big as usize, big as usize + (256 << 10), L0_MIN_VAD_BYTES),
+                vec![(big as usize, big as usize + (256 << 10))]
+            );
+            VirtualFree(small, 0, MEM_RELEASE);
+            VirtualFree(big, 0, MEM_RELEASE);
         }
     }
 }

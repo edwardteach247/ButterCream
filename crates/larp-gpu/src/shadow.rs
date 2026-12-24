@@ -15390,7 +15390,7 @@ pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -
         tracing::warn!(
             base = format_args!("{base:#x}"),
             size = format_args!("{size:#x}"),
-            "heapfeed L0: skipped uncommitted/non-RW/guard sub-range before OpenExistingHeapFromAddress1"
+            "heapfeed L0: skipped uncommitted/non-RW/guard/multi-VAD sub-range before OpenExistingHeapFromAddress1"
         );
         return None;
     }
@@ -15439,11 +15439,31 @@ pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -
     // SAFETY: live ID3D12Heap returned above.
     let heap_size = unsafe { heap.GetDesc() }.SizeInBytes;
     if heap_size < size as u64 {
+        let vad_info = {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+                let mut mbi = MEMORY_BASIC_INFORMATION::default();
+                // SAFETY: queries our own address space into `mbi`.
+                if unsafe { VirtualQuery(base as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0 {
+                    (mbi.AllocationBase as usize, mbi.RegionSize, mbi.Type)
+                } else {
+                    (0, 0, 0)
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                (0usize, 0usize, 0u32)
+            }
+        };
         crate::heapfeed::record_l0_open_error();
         tracing::warn!(
             base = format_args!("{base:#x}"),
             size = format_args!("{size:#x}"),
             heap_size = format_args!("{heap_size:#x}"),
+            alloc_base = format_args!("{:#x}", vad_info.0),
+            region_size = format_args!("{:#x}", vad_info.1),
+            mem_type = format_args!("{:#x}", vad_info.2),
             "heapfeed L0: opened heap smaller than requested sub-range; keeping ReBAR copy"
         );
         return None;

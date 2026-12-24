@@ -1648,7 +1648,18 @@ fn virtual_alloc_aligned(
                 REPORTS_PLACEHOLDERS.store(true, Ordering::Release);
             }
             let res_va = if split_lock_enabled() {
-                Arc::new(Mutex::new(ReservationVa::seeded(start, size)))
+                let va = if flags & ADDRESS_32BIT != 0 {
+                    tracing::info!(
+                        base = format_args!("{start:#x}"),
+                        size_mb = size / MIB,
+                        view_most_mb = (SECTION_CHUNK_PAGES * PAGE) / MIB,
+                        "xmem: ADDRESS_32BIT placeholder reservation using coalesced views (leaf_only=false) for L0"
+                    );
+                    ReservationVa::seeded_low_window(start, size)
+                } else {
+                    ReservationVa::seeded(start, size)
+                };
+                Arc::new(Mutex::new(va))
             } else {
                 let va = Arc::clone(&FALLBACK_VA);
                 lock_va(&va).placeholders.one(start, size);
@@ -2110,6 +2121,11 @@ struct ReservationVa {
     /// True on native Windows (`V3-1.1.4`): map fixed 64 KiB leaf views only,
     /// never coalescing multi-page views or cutting neighbor views.
     leaf_only: bool,
+    /// Per-reservation `map_joined`/`joins` coalescing cap (`0` => `VIEW_MOST`).
+    /// `ADDRESS_32BIT` (`low_window`) graphics-heap reservations use
+    /// `SECTION_CHUNK_PAGES * PAGE` (16 MiB) so `OpenExistingHeapFromAddress1`
+    /// sees multi-MiB contiguous VADs (`FN2-MEM.3`).
+    view_most: usize,
     /// True when this reservation was created with `MEM_RESERVE | MEM_PHYSICAL`
     /// for `LARP_XMEM_AWE=1` (`MapUserPhysicalPages` / `MapUserPhysicalPagesScatter`).
     awe_window: bool,
@@ -2119,12 +2135,21 @@ struct ReservationVa {
 
 impl ReservationVa {
     fn seeded(base: usize, size: usize) -> Self {
+        Self::seeded_with_mode(base, size, leaf_placeholders_enabled(), VIEW_MOST)
+    }
+
+    fn seeded_low_window(base: usize, size: usize) -> Self {
+        Self::seeded_with_mode(base, size, false, SECTION_CHUNK_PAGES * PAGE)
+    }
+
+    fn seeded_with_mode(base: usize, size: usize, leaf_only: bool, view_most: usize) -> Self {
         let mut va = Self {
             views: BTreeMap::new(),
             pending_views: BTreeMap::new(),
             placeholders: Placeholders::default(),
             private_commits: BTreeMap::new(),
-            leaf_only: leaf_placeholders_enabled(),
+            leaf_only,
+            view_most,
             awe_window: false,
             awe_views: BTreeMap::new(),
         };
@@ -2139,8 +2164,18 @@ impl ReservationVa {
             placeholders: Placeholders::default(),
             private_commits: BTreeMap::new(),
             leaf_only: true,
+            view_most: VIEW_MOST,
             awe_window: true,
             awe_views: BTreeMap::new(),
+        }
+    }
+
+    #[inline]
+    fn view_most(&self) -> usize {
+        if self.view_most == 0 {
+            VIEW_MOST
+        } else {
+            self.view_most
         }
     }
 }
@@ -3698,9 +3733,10 @@ fn map_joined(va: &mut ReservationVa, mut base: usize, mut len: usize, mut slice
     let mut joined = 0;
     let mut lifted_left: Option<(usize, usize, Slice)> = None;
     let mut lifted_right: Option<(usize, usize, Slice)> = None;
+    let limit = va.view_most();
     if let Some((&at, (size, s))) = va.views.range(..base).next_back()
         && at + size == base
-        && size + len <= VIEW_MOST
+        && size + len <= limit
         && Arc::ptr_eq(&s.section, &slice.section)
         && s.index + size / PAGE == slice.index
         && let Some((size, s)) = lift(va, at)
@@ -3710,7 +3746,7 @@ fn map_joined(va: &mut ReservationVa, mut base: usize, mut len: usize, mut slice
         joined += 1;
     }
     if let Some((size, s)) = va.views.get(&(base + len))
-        && size + len <= VIEW_MOST
+        && size + len <= limit
         && Arc::ptr_eq(&s.section, &slice.section)
         && s.index == slice.index + len / PAGE
         && let Some((size, s)) = lift(va, base + len)
@@ -3884,15 +3920,16 @@ fn joins(va: &ReservationVa, from: usize, to: usize) -> (usize, usize) {
     if va.leaf_only {
         return (from, to);
     }
+    let limit = va.view_most();
     let mut reach = (from, to);
     if let Some((&at, &(size, _))) = va.views.range(..from).next_back()
         && at + size == from
-        && size < VIEW_MOST
+        && size < limit
     {
         reach.0 = at;
     }
     if let Some(&(size, _)) = va.views.get(&to)
-        && size < VIEW_MOST
+        && size < limit
     {
         reach.1 = to + size;
     }
@@ -5566,6 +5603,78 @@ mod working_set_tests {
             if let Some((rbase, _)) = rem {
                 assert_ne!(VirtualFree(rbase as *mut c_void, 0, MEM_RELEASE), 0);
             }
+        }
+    }
+
+    #[test]
+    fn address_32bit_placeholder_uses_coalesced_views_not_leaf() {
+        let _guard = XMEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let size = 4 * PAGE;
+        // 64-bit placeholder keeps leaf_only == leaf_placeholders_enabled() and 1 MiB VIEW_MOST.
+        let hi_ptr = XMemVirtualAlloc(std::ptr::null_mut(), size, PAGES_64K, GRAPHICS, PAGE_NOACCESS);
+        assert!(!hi_ptr.is_null());
+        let hi = hi_ptr as usize;
+        // 32-bit placeholder disables leaf_only and raises coalescing limit to 16 MiB.
+        let lo_ptr = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            size,
+            PAGES_64K,
+            GRAPHICS | ADDRESS_32BIT,
+            PAGE_NOACCESS,
+        );
+        assert!(!lo_ptr.is_null());
+        let lo = lo_ptr as usize;
+        assert!(lo + size - 1 <= LOW_END);
+
+        let (va_hi, va_lo) = {
+            let tbl = pages_table();
+            (tbl.reservation_for(hi), tbl.reservation_for(lo))
+        };
+        {
+            let g_hi = lock_va(&va_hi);
+            assert_eq!(g_hi.leaf_only, leaf_placeholders_enabled());
+            assert_eq!(g_hi.view_most(), VIEW_MOST);
+        }
+        {
+            let g_lo = lock_va(&va_lo);
+            assert!(!g_lo.leaf_only);
+            assert_eq!(g_lo.view_most(), SECTION_CHUNK_PAGES * PAGE);
+        }
+
+        // Map 4 contiguous physical pages one-by-one into the 32-bit reservation;
+        // `map_joined` must coalesce them into ONE 256 KiB `AllocationBase` VAD.
+        let mut count = 4usize;
+        let mut pages = [0usize; 4];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        assert_eq!(count, 4);
+        for (i, &page) in pages.iter().enumerate() {
+            let dst = (lo + i * PAGE) as *mut c_void;
+            assert_eq!(XMemMapPhysicalPages(dst, 1, &page), dst);
+        }
+        {
+            let g_lo = lock_va(&va_lo);
+            assert_eq!(g_lo.views.len(), 1, "expected 4 adjacent pages coalesced into 1 view");
+            assert_eq!(g_lo.views.get(&lo).map(|&(len, _)| len), Some(size));
+        }
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries our own live mapped view.
+        let queried = unsafe { VirtualQuery(lo as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        assert_ne!(queried, 0);
+        assert_eq!(mbi.AllocationBase as usize, lo);
+        assert_eq!(mbi.RegionSize, size);
+
+        // Clean up views, physical pages, and reservations.
+        assert_eq!(XMemMapPhysicalPages(lo_ptr, 4, std::ptr::null()), lo_ptr);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+        {
+            let mut tbl = pages_table();
+            tbl.reservations.remove(&hi);
+            tbl.reservations.remove(&lo);
+        }
+        // SAFETY: releasing the two test reservations allocated above.
+        unsafe {
+            assert_ne!(VirtualFree(hi_ptr, 0, MEM_RELEASE), 0);
+            assert_ne!(VirtualFree(lo_ptr, 0, MEM_RELEASE), 0);
         }
     }
 
