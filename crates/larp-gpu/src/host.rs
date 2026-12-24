@@ -1511,6 +1511,7 @@ fn enqueue_copy_job(job: CopyJob) {
         CopyJob::Batch { use_stream: true, .. }
             | CopyJob::StreamTiles { .. }
             | CopyJob::RtTiles { .. }
+            | CopyJob::VirtualTexMaps { .. }
             | CopyJob::TextureCopyList { .. }
     );
     if is_stream_job && stream_copy_queue_on() {
