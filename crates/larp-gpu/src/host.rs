@@ -30,6 +30,7 @@ use crate::pipeline::{WindowsIdentity, set_windows_identity};
 mod bubbles;
 #[cfg(not(feature = "diagnostics"))]
 mod cardwait;
+pub(crate) mod cmd_sink;
 pub(crate) mod fills_after;
 pub(crate) mod frame_arena;
 pub(crate) mod frame_compiler;
@@ -34846,6 +34847,25 @@ impl HostList {
         self.has_unrecorded_barriers.load(Ordering::Relaxed)
     }
 
+    /// Transitions a `PodOnly` list into fallback mode and replays its recorded
+    /// POD prefix onto `self.list7` ONCE before executing an unsupported native
+    /// COM op (`cmd_sink::materialize_prefix_for_fallback`).
+    #[inline]
+    pub(crate) fn materialize_pod_prefix(
+        &self,
+        reason: frame_compiler::PodFallbackReason,
+    ) -> bool {
+        if !frame_compiler::enabled() {
+            return false;
+        }
+        let q = if self.alloc_kind() == crate::allocators::COMPUTE {
+            crate::queues::COMPUTE as u32
+        } else {
+            crate::queues::GRAPHICS as u32
+        };
+        cmd_sink::materialize_prefix_for_fallback(self.id(), q, &self.list7, reason)
+    }
+
     /// Bumps the list's indirect-argument invalidation epoch when a GPU
     /// command (barrier, dispatch, copy, clear, or foreign pass) may alter
     /// indirect argument buffers. Command-list recording is single-threaded, so
@@ -45759,10 +45779,42 @@ impl Host {
             return plan_submission_async_overlap(ctx, &dag, &run_meta, 2);
         }
         // Snapshot per-list texture and buffer accesses without holding `HostList`
-        // locks across `CROSS_LIST_STATE` so lock order stays strictly acyclic.
+        // locks across `CROSS_LIST_STATE` or `shadow::existing_copies_with` so lock
+        // order stays strictly acyclic.
         const TITLE_VA_NS: *mut core::ffi::c_void = 1usize as *mut core::ffi::c_void;
+        /// Disjoint span-space tag (bit 62 set, bit 63 clear) distinguishing
+        /// non-`poolheap`, non-`heapfeed` shadow buffers from both `poolheap`
+        /// pointers (bits 62..63 clear) and `COMMITTED_SPACE_BIT` textures (bit 63 set).
+        const NON_POOLED_SHADOW_SPACE_BIT: u64 = 1u64 << 62;
+        let record_shadow_span =
+            |shadow: &crate::shadow::Shadow,
+             lo: u64,
+             sz: u64,
+             spans: &mut FastMap<usize, crate::barriers::discard_zero::Span>| {
+                let raw = shadow.buffer.as_raw();
+                let key = raw as usize;
+                if spans.contains_key(&key) {
+                    return;
+                }
+                if let Some((heap_raw, h_start, h_end)) = crate::poolheap::span_of(&shadow.buffer) {
+                    if let Some(sp) =
+                        crate::barriers::discard_zero::pooled_exact_span(heap_raw, h_start, h_end)
+                    {
+                        spans.insert(key, Some(sp));
+                    }
+                } else if sz > 0
+                    && shadow.buffer_gpu() != 0
+                    && crate::heapfeed::copy_holding(lo, sz).is_none()
+                {
+                    spans.insert(key, Some((raw as u64 | NON_POOLED_SHADOW_SPACE_BIT, 0, u64::MAX)));
+                }
+            };
         let mut snaps: Vec<RunSnapshot> = Vec::with_capacity(runs.len());
         let mut run_meta = run_meta;
+        let mut shadow_scratch: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
+        let mut va_lookups: Vec<(usize, usize, bool)> = Vec::new();
+        let mut shadow_spans: FastMap<usize, crate::barriers::discard_zero::Span> =
+            FastMap::default();
         for (idx, r) in runs.iter().enumerate() {
             let mut sync_after = 0u32;
             let mut has_discard = false;
@@ -45790,70 +45842,102 @@ impl Host {
             let has_buf_copies = r.has_copies.load(Ordering::Relaxed);
             let has_buf_card_reads = r.has_card_reads.load(Ordering::Relaxed);
             if has_buf_writes || has_buf_copies || has_buf_card_reads {
-                let d = r.deferred_ro();
-                if has_buf_writes {
-                    for &(addr, _, bytes) in d.writes.iter() {
-                        buffers.push(RunBufferAccessSnap {
-                            raw: TITLE_VA_NS,
-                            offset: addr as u64,
-                            size: bytes as u64,
-                            readonly: false,
-                        });
+                va_lookups.clear();
+                {
+                    let d = r.deferred_ro();
+                    if has_buf_writes {
+                        for &(addr, _, bytes) in d.writes.iter() {
+                            va_lookups.push((addr, bytes, false));
+                        }
                     }
-                }
-                if has_buf_copies {
-                    for step in &d.copies {
-                        match step {
-                            Step::Refresh(shadow, addr, len, _)
-                            | Step::Exact(shadow, addr, len, _) => {
-                                buffers.push(RunBufferAccessSnap {
-                                    raw: shadow.buffer.as_raw(),
-                                    offset: *addr as u64,
-                                    size: *len as u64,
-                                    readonly: true,
-                                });
+                    if has_buf_copies {
+                        for step in &d.copies {
+                            match step {
+                                Step::Refresh(shadow, addr, len, _)
+                                | Step::Exact(shadow, addr, len, _) => {
+                                    record_shadow_span(
+                                        shadow,
+                                        *addr as u64,
+                                        *len as u64,
+                                        &mut shadow_spans,
+                                    );
+                                    buffers.push(RunBufferAccessSnap {
+                                        raw: shadow.buffer.as_raw(),
+                                        offset: *addr as u64,
+                                        size: *len as u64,
+                                        readonly: true,
+                                    });
+                                }
+                                Step::GpuWrite(shadow, addr, len) => {
+                                    record_shadow_span(
+                                        shadow,
+                                        *addr as u64,
+                                        *len as u64,
+                                        &mut shadow_spans,
+                                    );
+                                    buffers.push(RunBufferAccessSnap {
+                                        raw: shadow.buffer.as_raw(),
+                                        offset: *addr as u64,
+                                        size: *len as u64,
+                                        readonly: false,
+                                    });
+                                }
+                                Step::Copy(dst, src, len, _) => {
+                                    va_lookups.push((*src, *len, true));
+                                    va_lookups.push((*dst, *len, false));
+                                }
+                                Step::Fill(_, src, len, _) | Step::HostRead(src, len, _) => {
+                                    va_lookups.push((*src, *len, true));
+                                }
+                                Step::Run(_) | Step::Host(_) => {}
                             }
-                            Step::GpuWrite(shadow, addr, len) => {
-                                buffers.push(RunBufferAccessSnap {
-                                    raw: shadow.buffer.as_raw(),
-                                    offset: *addr as u64,
-                                    size: *len as u64,
-                                    readonly: false,
-                                });
-                            }
-                            Step::Copy(dst, src, len, _) => {
-                                buffers.push(RunBufferAccessSnap {
-                                    raw: TITLE_VA_NS,
-                                    offset: *src as u64,
-                                    size: *len as u64,
-                                    readonly: true,
-                                });
-                                buffers.push(RunBufferAccessSnap {
-                                    raw: TITLE_VA_NS,
-                                    offset: *dst as u64,
-                                    size: *len as u64,
-                                    readonly: false,
-                                });
-                            }
-                            Step::Fill(_, src, len, _) | Step::HostRead(src, len, _) => {
-                                buffers.push(RunBufferAccessSnap {
-                                    raw: TITLE_VA_NS,
-                                    offset: *src as u64,
-                                    size: *len as u64,
-                                    readonly: true,
-                                });
-                            }
-                            Step::Run(_) | Step::Host(_) => {}
+                        }
+                    }
+                    if has_buf_card_reads {
+                        for &(shadow_ptr, from, end) in d.card_reads.iter() {
+                            buffers.push(RunBufferAccessSnap {
+                                raw: shadow_ptr as *mut core::ffi::c_void,
+                                offset: from as u64,
+                                size: end.saturating_sub(from) as u64,
+                                readonly: true,
+                            });
                         }
                     }
                 }
-                if has_buf_card_reads {
-                    for &(shadow_ptr, from, end) in d.card_reads.iter() {
+                for &(addr, len, readonly) in &va_lookups {
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut hit = false;
+                    let res = crate::shadow::existing_copies_with(
+                        addr as u64,
+                        len as u64,
+                        &mut shadow_scratch,
+                        |s| {
+                            let (s_start, s_len) = s.span();
+                            let lo = (addr as u64).max(s_start);
+                            let hi = (addr as u64)
+                                .saturating_add(len as u64)
+                                .min(s_start.saturating_add(s_len));
+                            let sz = hi.saturating_sub(lo);
+                            if sz > 0 {
+                                hit = true;
+                                record_shadow_span(s, lo, sz, &mut shadow_spans);
+                                buffers.push(RunBufferAccessSnap {
+                                    raw: s.buffer.as_raw(),
+                                    offset: lo,
+                                    size: sz,
+                                    readonly,
+                                });
+                            }
+                        },
+                    );
+                    if !matches!(res, crate::shadow::ExistingCopies::Scoped(_)) || !hit {
                         buffers.push(RunBufferAccessSnap {
-                            raw: shadow_ptr as *mut core::ffi::c_void,
-                            offset: from as u64,
-                            size: end.saturating_sub(from) as u64,
-                            readonly: true,
+                            raw: TITLE_VA_NS,
+                            offset: addr as u64,
+                            size: len as u64,
+                            readonly,
                         });
                     }
                 }
@@ -45868,8 +45952,18 @@ impl Host {
                 buffers,
             });
         }
-        let dag = with_cross_list_span_lookup(frame, |span_of| {
-            build_dag_from_run_snapshots(&snaps, span_of)
+        let dag = with_cross_list_span_lookup(frame, |base_span_of| {
+            if shadow_spans.is_empty() {
+                build_dag_from_run_snapshots(&snaps, base_span_of)
+            } else {
+                let span_of = |raw: *mut core::ffi::c_void| {
+                    if let Some(&sp) = shadow_spans.get(&(raw as usize)) {
+                        return sp;
+                    }
+                    base_span_of(raw)
+                };
+                build_dag_from_run_snapshots(&snaps, &span_of)
+            }
         });
         plan_submission_async_overlap(ctx, &dag, &run_meta, 2)
     }

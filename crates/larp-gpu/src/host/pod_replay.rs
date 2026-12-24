@@ -93,7 +93,7 @@ pub(crate) struct PodReplayResources {
 /// Allocates at most one non-shader-visible CPU RTV heap and one CPU DSV heap
 /// for all unique snapshotted views in `res` (never reusing per-thread scratch
 /// handles across replay!).
-fn materialize_descriptor_heaps(
+pub(crate) fn materialize_descriptor_heaps(
     device: &ID3D12Device,
     res: &mut PodReplayResources,
 ) -> windows::core::Result<()> {
@@ -553,12 +553,44 @@ fn log_replay_err_limited(e: &PodReplayError, span_len: usize, alloc_kind: usize
 ///
 /// Uses `Arc<PodReplayResources>` so COM objects stay alive until the GPU passes
 /// `submission` inside [`on_fence_land`].
+static HAS_MATERIALIZED_PINNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static MATERIALIZED_PINNED: Mutex<Option<FastMap<u64, Arc<PodReplayResources>>>> =
+    Mutex::new(None);
+
+/// Pins `PodReplayResources` (COM refs + materialized CPU RTV/DSV/UAV heaps) for
+/// a `PodOnly` list whose prefix was materialized onto its native D3D12 list on
+/// late fallback, kept alive until `clear_list_stream(list_id)` on Reset/Drop.
+#[inline]
+pub(crate) fn pin_materialized_resources(list_id: u64, res: Arc<PodReplayResources>) {
+    let mut guard = MATERIALIZED_PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(FastMap::default);
+    map.insert(list_id, res);
+    HAS_MATERIALIZED_PINNED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Releases any pinned resources associated with a materialized `list_id`.
+#[inline]
+pub(crate) fn release_materialized_resources(list_id: u64) {
+    if !HAS_MATERIALIZED_PINNED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut guard = MATERIALIZED_PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(&list_id);
+        if map.is_empty() {
+            HAS_MATERIALIZED_PINNED.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 pub(crate) struct D3d12ReplaySink {
     device: ID3D12Device,
     alloc_kind: usize,
     submission: u64,
     resources: Arc<PodReplayResources>,
     active: Option<PhysicalCmdBatch>,
+    borrowed_list: Option<ID3D12GraphicsCommandList7>,
     out_lists: Vec<ID3D12CommandList>,
     pending_retire: Vec<PhysicalCmdBatch>,
     split_plan: Option<PodSplitPlan>,
@@ -587,6 +619,7 @@ impl D3d12ReplaySink {
             submission,
             resources,
             active: None,
+            borrowed_list: None,
             out_lists: Vec::new(),
             pending_retire: Vec::new(),
             split_plan: None,
@@ -595,6 +628,45 @@ impl D3d12ReplaySink {
             recorded_ops: 0,
             failed: None,
         }
+    }
+
+    /// Creates a sink targeting an already-open borrowed worker command list
+    /// for single-shot late-fallback prefix materialization (`cmd_sink`).
+    /// Never closes, acquires, or retires the borrowed list into `PHYSICAL_POOL`.
+    pub(crate) fn new_borrowed(
+        device: ID3D12Device,
+        alloc_kind: usize,
+        list: ID3D12GraphicsCommandList7,
+        resources: Arc<PodReplayResources>,
+    ) -> Self {
+        Self {
+            device,
+            alloc_kind,
+            submission: 0,
+            resources,
+            active: None,
+            borrowed_list: Some(list),
+            out_lists: Vec::new(),
+            pending_retire: Vec::new(),
+            split_plan: None,
+            last_was_compute: alloc_kind == crate::allocators::COMPUTE,
+            last_op_tag: "none",
+            recorded_ops: 0,
+            failed: None,
+        }
+    }
+
+    pub(crate) fn finish_borrowed(mut self) -> Result<(), PodReplayError> {
+        if let Some((stage, err)) = self.failed.take() {
+            return Err(PodReplayError {
+                stage,
+                err,
+                last_op: self.last_op_tag,
+                ops: self.recorded_ops,
+            });
+        }
+        self.borrowed_list = None;
+        Ok(())
     }
 
     pub(crate) fn with_split_plan(mut self, plan: PodSplitPlan) -> Self {
@@ -668,13 +740,15 @@ impl D3d12ReplaySink {
         if self.failed.is_some() {
             return None;
         }
-        self.active.as_ref().map(|b| &b.list7)
+        self.borrowed_list
+            .as_ref()
+            .or_else(|| self.active.as_ref().map(|b| &b.list7))
     }
 }
 
 impl ReplaySink for D3d12ReplaySink {
     fn begin_batch(&mut self, _batch: &CompiledBatch) {
-        if self.failed.is_some() {
+        if self.failed.is_some() || self.borrowed_list.is_some() {
             return;
         }
         self.last_op_tag = "begin_batch";
@@ -1523,6 +1597,16 @@ impl ReplaySink for D3d12ReplaySink {
     }
 
     fn end_batch(&mut self, batch: &CompiledBatch) {
+        if self.borrowed_list.is_some() {
+            if let Some(plan) = self.split_plan.as_ref()
+                && let Some(begins) = plan.hoisted_begins.get(&(batch.batch_index as usize))
+                && !begins.is_empty()
+                && let Some(list7) = self.list7()
+            {
+                crate::barriers::record_textures7(list7, begins);
+            }
+            return;
+        }
         if self.failed.is_some() {
             if let Some(open) = self.active.take() {
                 recycle_unsubmitted_batch(open);
@@ -2267,6 +2351,27 @@ pub(crate) struct PodReplayResult {
     pub(crate) post_direct_lists: Vec<ID3D12CommandList>,
 }
 
+/// Validates an async-compute split window against `stream_count` so slicing
+/// `[..first_pass]`, `[first_pass..=last_pass]`, and `[last_pass + 1..]` can
+/// never panic or produce an empty compute window.
+#[inline(always)]
+fn validate_async_split_window(
+    win: crate::barriers::graph::AsyncWindow,
+    stream_count: usize,
+) -> Option<crate::barriers::graph::AsyncWindow> {
+    (win.pass_count > 0 && win.first_pass <= win.last_pass && win.last_pass < stream_count)
+        .then_some(win)
+}
+
+/// Shifts a previously captured `async_split_out.split_slot` when an earlier
+/// contiguous run (`[..abs_end)`) shrinks by `removed` lists.
+#[inline(always)]
+fn shift_async_split_slot(split_slot: &mut usize, abs_end: usize, removed: usize) {
+    if *split_slot >= abs_end {
+        *split_slot = split_slot.saturating_sub(removed);
+    }
+}
+
 /// Compiles and replays a contiguous slice of eligible `HostList` POD captures
 /// into minimal physical `ID3D12CommandList`s BEFORE `send_groups`, deduplicating
 /// COM refs across lists by raw pointer identity, materializing immutable CPU
@@ -2312,7 +2417,11 @@ pub(crate) fn replay_contiguous_pod_runs_inner(
         let frame = crate::frame::current();
         crate::barriers::graph::with_cross_list_span_lookup(frame, |span_of| {
             let plan = crate::barriers::graph::plan_pod_async_compute_split(&specs, span_of, 2);
-            plan.windows.iter().copied().max_by_key(|w| w.pass_count)
+            plan.windows
+                .iter()
+                .copied()
+                .filter_map(|w| validate_async_split_window(w, streams.len()))
+                .max_by_key(|w| w.pass_count)
         })
     } else {
         None
@@ -2643,8 +2752,7 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
         && alloc_kind == crate::allocators::DIRECT
         && rt_at.is_empty()
         && jobs.is_empty()
-        && ends.is_empty()
-        && planned.len() == 1;
+        && ends.is_empty();
     let mut total_coalesced = 0usize;
     let mut total_physical = 0usize;
     let mut async_split_out: Option<PodAsyncSplitExec> = None;
@@ -2679,7 +2787,7 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
             inputs,
             submission,
             config,
-            can_split_async,
+            can_split_async && async_split_out.is_none(),
         ) {
             Ok(result) if !result.async_compute_lists.is_empty() => {
                 let pre_len = result.lists.len();
@@ -2715,6 +2823,9 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
                     if *p >= abs_end {
                         *p -= removed;
                     }
+                }
+                if let Some(split) = async_split_out.as_mut() {
+                    shift_async_split_slot(&mut split.split_slot, abs_end, removed);
                 }
                 total_coalesced += removed;
                 total_physical += phys_len;
@@ -3256,5 +3367,43 @@ mod tests {
         assert!(!validate_pod_texture_barriers(&mixed, 2, elem));
         assert!(!validate_pod_texture_barriers(&all_subs, 2, elem));
         assert!(!validate_pod_texture_barriers(&all_subs, 1, elem - 1));
+    }
+
+    #[test]
+    fn multi_stream_async_split_window_bounds_and_shift() {
+        use crate::barriers::graph::AsyncWindow;
+        let valid = AsyncWindow {
+            first_pass: 1,
+            last_pass: 3,
+            pass_count: 3,
+            wait_before_fence: true,
+            signal_after_fence: true,
+        };
+        assert_eq!(validate_async_split_window(valid, 4), Some(valid));
+        assert_eq!(validate_async_split_window(valid, 3), None);
+        let empty = AsyncWindow {
+            first_pass: 2,
+            last_pass: 1,
+            pass_count: 2,
+            wait_before_fence: true,
+            signal_after_fence: true,
+        };
+        assert_eq!(validate_async_split_window(empty, 4), None);
+        let zero_count = AsyncWindow {
+            first_pass: 1,
+            last_pass: 2,
+            pass_count: 0,
+            wait_before_fence: true,
+            signal_after_fence: true,
+        };
+        assert_eq!(validate_async_split_window(zero_count, 4), None);
+
+        // When an earlier contiguous run `[0..4)` shrinks by 3, `split_slot` at 11 shifts to 8.
+        let mut split_slot = 11usize;
+        shift_async_split_slot(&mut split_slot, 4, 3);
+        assert_eq!(split_slot, 8);
+        // Shrinking a later run does not shift an earlier split slot.
+        shift_async_split_slot(&mut split_slot, 12, 2);
+        assert_eq!(split_slot, 8);
     }
 }

@@ -136,6 +136,7 @@ static STATS_FB_COPY_CLEAR: AtomicU64 = AtomicU64::new(0);
 static STATS_FB_INDIRECT: AtomicU64 = AtomicU64::new(0);
 static STATS_FB_STATE: AtomicU64 = AtomicU64::new(0);
 static STATS_FB_OTHER: AtomicU64 = AtomicU64::new(0);
+static STATS_POD_TEX_LEGALIZED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STATS_POD_REJ: [AtomicU64; 10] = [
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
@@ -503,6 +504,7 @@ pub(crate) struct PodListCapture {
     uav_map: FastMap<ViewSnapshotKey, u64>,
     pub(crate) fallback: bool,
     pub(crate) sealed: bool,
+    pub(crate) materialized: bool,
     from_shard: bool,
 }
 
@@ -521,6 +523,7 @@ impl PodListCapture {
             uav_map: FastMap::default(),
             fallback: false,
             sealed: false,
+            materialized: false,
             from_shard: false,
         }
     }
@@ -539,6 +542,7 @@ impl PodListCapture {
             uav_map: FastMap::default(),
             fallback: true,
             sealed: false,
+            materialized: false,
             from_shard: false,
         }
     }
@@ -561,6 +565,7 @@ impl PodListCapture {
         self.uav_map.clear();
         self.fallback = fallback;
         self.sealed = false;
+        self.materialized = false;
         self.from_shard = false;
     }
 
@@ -578,6 +583,7 @@ impl PodListCapture {
         self.uav_map.clear();
         self.fallback = false;
         self.sealed = false;
+        self.materialized = false;
         self.from_shard = false;
     }
 
@@ -1118,6 +1124,143 @@ fn seal_list_stream_slow(list_id: u64) {
     POD_SHARD_COUNTS[shard_idx].store(map.len(), Ordering::Release);
 }
 
+/// Result of atomically transitioning a `PodOnly` list into fallback for
+/// single-shot prefix materialization (`cmd_sink::materialize_prefix_for_fallback`).
+pub(crate) enum MaterializeTake {
+    Prefix { stream: Option<PodStream>, res: PodReplayResources },
+    AlreadyMaterialized,
+    AlreadySealed,
+}
+
+/// Atomically marks `list_id` fallen back + `materialized = true` and extracts
+/// its captured `(stream, res)` prefix ONCE so `cmd_sink` can replay prior
+/// `PodOnly` ops onto the native `ID3D12GraphicsCommandList7`.
+#[inline(never)]
+pub(crate) fn take_capture_for_materialization(
+    list_id: u64,
+    reason: PodFallbackReason,
+) -> MaterializeTake {
+    let from_tls = TLS_POD_CACHE
+        .try_with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if let Some(idx) = cache.find_slot(list_id) {
+                let entry = &mut cache.slots[idx].as_mut().unwrap().1;
+                if entry.sealed {
+                    return Some(MaterializeTake::AlreadySealed);
+                }
+                if entry.fallback || entry.materialized {
+                    return Some(MaterializeTake::AlreadyMaterialized);
+                }
+                let stream = entry.stream.take();
+                let res = std::mem::take(&mut entry.res);
+                entry.mark_fallback(reason);
+                entry.materialized = true;
+                return Some(MaterializeTake::Prefix { stream, res });
+            }
+            let shard_idx = pod_shard_idx(list_id);
+            if POD_SHARD_COUNTS[shard_idx].load(Ordering::Acquire) == 0 {
+                STATS_POD_FALLBACK_LISTS.fetch_add(1, Ordering::Relaxed);
+                bump_fallback_reason(reason);
+                let mut cap = cache.alloc_capture(0, list_id, true);
+                cap.materialized = true;
+                cache.insert_slot(list_id, cap);
+                return Some(MaterializeTake::Prefix {
+                    stream: None,
+                    res: PodReplayResources::default(),
+                });
+            }
+            None
+        })
+        .ok()
+        .flatten();
+    if let Some(res) = from_tls {
+        return res;
+    }
+
+    let shard_idx = pod_shard_idx(list_id);
+    let mut guard = pod_shard(shard_idx).lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(FastMap::default);
+    let taken = match map.get_mut(&list_id) {
+        Some(ShardPodEntry::Active(entry)) => {
+            if entry.sealed {
+                MaterializeTake::AlreadySealed
+            } else if entry.fallback || entry.materialized {
+                MaterializeTake::AlreadyMaterialized
+            } else {
+                let stream = entry.stream.take();
+                let res = std::mem::take(&mut entry.res);
+                entry.mark_fallback(reason);
+                entry.materialized = true;
+                map.insert(list_id, ShardPodEntry::Fallback);
+                MaterializeTake::Prefix { stream, res }
+            }
+        }
+        Some(ShardPodEntry::Fallback) => MaterializeTake::AlreadyMaterialized,
+        Some(ShardPodEntry::Sealed(_, _)) => {
+            STATS_POD_FALLBACK_LISTS.fetch_add(1, Ordering::Relaxed);
+            bump_fallback_reason(reason);
+            map.insert(list_id, ShardPodEntry::Fallback);
+            MaterializeTake::AlreadySealed
+        }
+        None => {
+            STATS_POD_FALLBACK_LISTS.fetch_add(1, Ordering::Relaxed);
+            bump_fallback_reason(reason);
+            drop(guard);
+            let _ = TLS_POD_CACHE.try_with(|cell| {
+                let mut cache = cell.borrow_mut();
+                let mut cap = cache.alloc_capture(0, list_id, true);
+                cap.materialized = true;
+                cache.insert_slot(list_id, cap);
+            });
+            return MaterializeTake::Prefix {
+                stream: None,
+                res: PodReplayResources::default(),
+            };
+        }
+    };
+    POD_SHARD_COUNTS[shard_idx].store(map.len(), Ordering::Release);
+    taken
+}
+
+#[cfg(test)]
+pub(crate) static TEST_POD_STATS_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn clear_list_stream_for_test(list_id: u64) {
+    clear_list_stream_slow(list_id);
+}
+
+#[cfg(test)]
+pub(crate) fn mark_pod_fallback_for_test(list_id: u64, reason: PodFallbackReason) {
+    mark_pod_fallback_slow(list_id, reason);
+}
+
+#[cfg(test)]
+pub(crate) fn take_list_stream_for_test(
+    list_id: u64,
+) -> Option<(PodStream, std::sync::Arc<PodReplayResources>)> {
+    take_list_stream_with_res_inner(list_id)
+}
+
+#[cfg(test)]
+pub(crate) fn record_test_prefix_ops(
+    list_id: u64,
+    queue_id: u32,
+    states: &[StateBindOp<'_>],
+    draws: &[DrawOp],
+) {
+    with_active_capture(list_id, queue_id, |entry| {
+        let stream = entry.ensure_stream(queue_id, list_id);
+        let mut w = PodStreamWriter::new(stream);
+        for &s in states {
+            write_state_bind(&mut w, s);
+        }
+        for &d in draws {
+            w.write_draw(d, 0, &[]);
+        }
+    });
+}
+
 /// Clears any unsubmitted or abandoned POD capture on `Reset()`/`Drop`/`release`.
 #[inline(always)]
 pub(crate) fn clear_list_stream(list_id: u64) {
@@ -1129,6 +1272,7 @@ pub(crate) fn clear_list_stream(list_id: u64) {
 
 #[inline(never)]
 fn clear_list_stream_slow(list_id: u64) {
+    super::pod_replay::release_materialized_resources(list_id);
     let mut skip_shard = false;
     let _ = TLS_POD_CACHE.try_with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -1981,10 +2125,56 @@ pub(crate) const fn is_valid_pod_tex_sub(sub: [u32; 6]) -> bool {
     }
 }
 
+/// Legalizes `(sync_after, acc_after, layout_after)` for POD texture barriers
+/// so the NVIDIA `SYNC_COPY + ACCESS_COMMON` after-side no-access quirk is
+/// eliminated without failing the list back to `PodFallbackReason::TexBarrier`.
+///
+/// Follows D3D12 Enhanced Barriers layout/access compatibility (`barriers::holds`):
+/// - `SYNC_COPY` + `ACCESS_COMMON` on `COMMON`/`DIRECT_COMMON`/`COMPUTE_COMMON` ->
+///   `(SYNC_COPY, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST)`.
+/// - On copy-source-only layouts -> `(SYNC_COPY, ACCESS_COPY_SOURCE)`.
+/// - On copy-dest-only layouts -> `(SYNC_COPY, ACCESS_COPY_DEST)`.
+/// - On other non-`UNDEFINED` layouts (or combined sync masks containing `SYNC_COPY`) ->
+///   `(SYNC_ALL, ACCESS_COMMON)` (100% D3D12-legal and avoids the NVIDIA quirk).
+/// - On `LAYOUT_UNDEFINED` -> `None` (fail closed; invalid pairing).
+#[inline(always)]
+pub(crate) fn legalize_pod_tex_after(
+    sync_after: u32,
+    acc_after: u32,
+    layout_after: u32,
+) -> Option<(u32, u32)> {
+    let sync_all = crate::barriers::SYNC_ALL;
+    let sync_copy = crate::barriers::SYNC_COPY;
+    let acc_common = crate::barriers::ACCESS_COMMON;
+    let sa = if (sync_after & sync_all) != 0 { sync_all } else { sync_after };
+    if (sa & sync_copy) == 0 || acc_after != acc_common || sa == sync_all {
+        return Some((sa, acc_after));
+    }
+    if layout_after == crate::barriers::LAYOUT_UNDEFINED {
+        return None;
+    }
+    let out = if sa == sync_copy {
+        let can_src = crate::barriers::holds(layout_after, crate::barriers::ACCESS_COPY_SOURCE);
+        let can_dst = crate::barriers::holds(layout_after, crate::barriers::ACCESS_COPY_DEST);
+        match (can_src, can_dst) {
+            (true, true) => {
+                (sync_copy, crate::barriers::ACCESS_COPY_SOURCE | crate::barriers::ACCESS_COPY_DEST)
+            }
+            (true, false) => (sync_copy, crate::barriers::ACCESS_COPY_SOURCE),
+            (false, true) => (sync_copy, crate::barriers::ACCESS_COPY_DEST),
+            (false, false) => (sync_all, acc_common),
+        }
+    } else {
+        (sync_all, acc_common)
+    };
+    STATS_POD_TEX_LEGALIZED.fetch_add(1, Ordering::Relaxed);
+    Some(out)
+}
+
 /// Captures Enhanced Texture Barriers while pinning every referenced `ID3D12Resource`
 /// in `PodReplayResources::resources`, normalizing `SYNC_ALL` (never ORed with other
-/// bits) and failing closed on the NVIDIA `SYNC_COPY + ACCESS_COMMON` after-side quirk
-/// or malformed `D3D12_BARRIER_SUBRESOURCE_RANGE`.
+/// bits) and legalizing the NVIDIA `SYNC_COPY + ACCESS_COMMON` after-side quirk
+/// so valid barriers never trigger `PodFallbackReason::TexBarrier`.
 #[inline(always)]
 pub(crate) fn pod_record_texture_barriers(
     list_id: u64,
@@ -1995,15 +2185,10 @@ pub(crate) fn pod_record_texture_barriers(
         return false;
     }
     let sync_all = crate::barriers::SYNC_ALL;
-    let sync_copy = crate::barriers::SYNC_COPY;
-    let acc_common = crate::barriers::ACCESS_COMMON;
     for b in tex_barriers {
-        if !is_valid_pod_tex_sub(b.sub) {
-            mark_pod_fallback_slow(list_id, PodFallbackReason::TexBarrier);
-            return false;
-        }
-        let sa = if (b.sync_after & sync_all) != 0 { sync_all } else { b.sync_after };
-        if (sa & sync_copy) != 0 && b.acc_after == acc_common {
+        if !is_valid_pod_tex_sub(b.sub)
+            || legalize_pod_tex_after(b.sync_after, b.acc_after, b.layout_after).is_none()
+        {
             mark_pod_fallback_slow(list_id, PodFallbackReason::TexBarrier);
             return false;
         }
@@ -2014,7 +2199,8 @@ pub(crate) fn pod_record_texture_barriers(
         for b in tex_barriers {
             let _ = entry.intern_resource(&b.resource);
             let sb = if (b.sync_before & sync_all) != 0 { sync_all } else { b.sync_before };
-            let sa = if (b.sync_after & sync_all) != 0 { sync_all } else { b.sync_after };
+            let (sa, aa) = legalize_pod_tex_after(b.sync_after, b.acc_after, b.layout_after)
+                .unwrap_or((sync_all, crate::barriers::ACCESS_COMMON));
             // SAFETY: `pResource` is `ManuallyDrop<Option<ID3D12Resource>>`;
             // `transmute_copy` borrows the raw COM pointer with zero `AddRef`
             // leak while `entry.res.resources` (interned above) holds the strong
@@ -2023,7 +2209,7 @@ pub(crate) fn pod_record_texture_barriers(
                 SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
                 SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
                 AccessBefore: D3D12_BARRIER_ACCESS(b.acc_before as i32),
-                AccessAfter: D3D12_BARRIER_ACCESS(b.acc_after as i32),
+                AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
                 LayoutBefore: D3D12_BARRIER_LAYOUT(b.layout_before as i32),
                 LayoutAfter: D3D12_BARRIER_LAYOUT(b.layout_after as i32),
                 pResource: unsafe { std::mem::transmute_copy(&b.resource) },
@@ -2075,8 +2261,6 @@ pub(crate) fn pod_record_host_barriers(
         return true;
     }
     let sync_all = crate::barriers::SYNC_ALL;
-    let sync_copy = crate::barriers::SYNC_COPY;
-    let acc_common = crate::barriers::ACCESS_COMMON;
 
     // Pre-validate buffers and textures with zero allocations so any fail-closed
     // case exits cleanly without mutating the stream.
@@ -2087,12 +2271,11 @@ pub(crate) fn pod_record_host_barriers(
         }
     }
     for t in textures {
-        let (sync, access, _, raw, sub, _) = t.pod_fields();
-        if raw.is_null() || !is_valid_pod_tex_sub(sub) {
-            return false;
-        }
-        let sa = if (sync[1] & sync_all) != 0 { sync_all } else { sync[1] };
-        if (sa & sync_copy) != 0 && access[1] == acc_common {
+        let (sync, access, layout, raw, sub, _) = t.pod_fields();
+        if raw.is_null()
+            || !is_valid_pod_tex_sub(sub)
+            || legalize_pod_tex_after(sync[1], access[1], layout[1]).is_none()
+        {
             return false;
         }
     }
@@ -2179,12 +2362,13 @@ pub(crate) fn pod_record_host_barriers(
                 };
                 let _ = entry.intern_resource(res);
                 let sb = if (sync[0] & sync_all) != 0 { sync_all } else { sync[0] };
-                let sa = if (sync[1] & sync_all) != 0 { sync_all } else { sync[1] };
+                let (sa, aa) = legalize_pod_tex_after(sync[1], access[1], layout[1])
+                    .unwrap_or((sync_all, crate::barriers::ACCESS_COMMON));
                 scratch.textures.push(D3D12_TEXTURE_BARRIER {
                     SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
                     SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
                     AccessBefore: D3D12_BARRIER_ACCESS(access[0] as i32),
-                    AccessAfter: D3D12_BARRIER_ACCESS(access[1] as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
                     LayoutBefore: D3D12_BARRIER_LAYOUT(layout[0] as i32),
                     LayoutAfter: D3D12_BARRIER_LAYOUT(layout[1] as i32),
                     pResource: unsafe { std::mem::transmute_copy(res) },
@@ -2353,6 +2537,8 @@ pub(crate) fn maybe_log_stats() {
     {
         let s = frame_compiler_stats();
         let pool = super::pod_replay::pool_stats();
+        let sink_stats = super::cmd_sink::stats();
+        let tex_legalized = STATS_POD_TEX_LEGALIZED.load(Ordering::Relaxed);
         let cur_frame = crate::frame::current();
         let prev_frame = LAST_LOG_FRAME.swap(cur_frame, Ordering::Relaxed);
         let frames = cur_frame.saturating_sub(prev_frame).max(1) as f64;
@@ -2410,6 +2596,13 @@ pub(crate) fn maybe_log_stats() {
             err_replay_d3d = STATS_POD_ERR[1].load(Ordering::Relaxed),
             err_no_shrink = STATS_POD_ERR[2].load(Ordering::Relaxed),
             err_empty = STATS_POD_ERR[3].load(Ordering::Relaxed),
+            tex_legalized,
+            sink_mat_attempts = sink_stats.mat_attempts,
+            sink_mat_replayed = sink_stats.mat_replayed,
+            sink_mat_ops = sink_stats.mat_ops,
+            sink_mat_double_skipped = sink_stats.mat_double_skipped,
+            sink_mat_empty = sink_stats.mat_empty,
+            sink_mat_errors = sink_stats.mat_errors,
             "frame_compiler: logical={} physical={} coalesced={} pod_recorded={} pod_fallback={} pod_phys_submitted={} fb=[rtv={} tex={} mesh={} dmesh={} copy={} ind={} state={} other={}]",
             s.logical_lists,
             s.physical_lists,
@@ -4916,6 +5109,7 @@ mod tests {
 
     #[test]
     fn cross_thread_list_capture_seals_transfers_and_fails_closed() {
+        let _stats_guard = TEST_POD_STATS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Exercise capture table directly (independent of global env flag).
         let id_ok = 0xDEAD_BEEF_0001u64;
         let id_fb = 0xDEAD_BEEF_0002u64;
@@ -4987,6 +5181,201 @@ mod tests {
         list_id: u64,
     ) -> Option<(PodStream, std::sync::Arc<PodReplayResources>)> {
         take_list_stream_with_res_inner(list_id)
+    }
+
+    #[test]
+    fn legalize_pod_tex_after_preserves_copy_common_safely() {
+        use crate::barriers::{
+            ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON,
+            LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE, LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET,
+            LAYOUT_UNDEFINED, SYNC_ALL, SYNC_COPY, SYNC_PIXEL_SHADING,
+        };
+        let before = STATS_POD_TEX_LEGALIZED.load(Ordering::Relaxed);
+        assert_eq!(
+            legalize_pod_tex_after(SYNC_COPY, ACCESS_COMMON, LAYOUT_COMMON),
+            Some((SYNC_COPY, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST))
+        );
+        assert_eq!(
+            legalize_pod_tex_after(SYNC_COPY, ACCESS_COMMON, LAYOUT_COPY_SOURCE),
+            Some((SYNC_COPY, ACCESS_COPY_SOURCE))
+        );
+        assert_eq!(
+            legalize_pod_tex_after(SYNC_COPY, ACCESS_COMMON, LAYOUT_GENERIC_READ),
+            Some((SYNC_COPY, ACCESS_COPY_SOURCE))
+        );
+        assert_eq!(
+            legalize_pod_tex_after(SYNC_COPY, ACCESS_COMMON, LAYOUT_COPY_DEST),
+            Some((SYNC_COPY, ACCESS_COPY_DEST))
+        );
+        assert_eq!(
+            legalize_pod_tex_after(SYNC_COPY, ACCESS_COMMON, LAYOUT_RENDER_TARGET),
+            Some((SYNC_ALL, ACCESS_COMMON))
+        );
+        assert_eq!(
+            legalize_pod_tex_after(SYNC_COPY | SYNC_PIXEL_SHADING, ACCESS_COMMON, LAYOUT_COMMON),
+            Some((SYNC_ALL, ACCESS_COMMON))
+        );
+        assert_eq!(
+            legalize_pod_tex_after(SYNC_COPY, ACCESS_COMMON, LAYOUT_UNDEFINED),
+            None
+        );
+        assert_eq!(
+            legalize_pod_tex_after(SYNC_ALL | SYNC_COPY, ACCESS_COMMON, LAYOUT_COMMON),
+            Some((SYNC_ALL, ACCESS_COMMON))
+        );
+        assert!(STATS_POD_TEX_LEGALIZED.load(Ordering::Relaxed) >= before + 6);
+    }
+
+    #[test]
+    fn all_copy_clear_indirect_mesh_pod_opcodes_roundtrip() {
+        #[derive(Default)]
+        struct OpLog {
+            events: Vec<String>,
+        }
+        impl ReplaySink for OpLog {
+            fn begin_batch(&mut self, _batch: &CompiledBatch) {}
+            fn set_pso(&mut self, _p: u64) {}
+            fn set_gfx_root_signature(&mut self, _r: u64) {}
+            fn set_cmp_root_signature(&mut self, _r: u64) {}
+            fn set_descriptor_heaps(&mut self, _v: u64, _s: u64) {}
+            fn set_topology(&mut self, t: u32) { self.events.push(format!("topo:{t}")); }
+            fn set_render_targets(&mut self, _rts: &[u64], _dsv: u64) {}
+            fn set_vertex_buffers(&mut self, _s: u16, _v: &[VertexBufferViewPod]) {}
+            fn set_index_buffer(&mut self, _v: IndexBufferViewPod) {}
+            fn set_viewports(&mut self, _v: &[ViewportPod]) {}
+            fn set_scissors(&mut self, _s: &[ScissorPod]) {}
+            fn set_depth_bounds(&mut self, min: f32, max: f32) {
+                self.events.push(format!("db:{min:.1}:{max:.1}"));
+            }
+            fn bind_table(&mut self, _op: BindTableOp) {}
+            fn set_root_const(&mut self, rp: u16, off: u16, words: &[u32]) {
+                self.events.push(format!("rc:{rp}:{off}:{}", words.len()));
+            }
+            fn set_root_const_staged(&mut self, rp: u16, off: u16, stage: u32, words: &[u32]) {
+                self.events.push(format!("rcs:{stage}:{rp}:{off}:{}", words.len()));
+            }
+            fn draw(&mut self, _op: DrawOp, _f: u8) {}
+            fn dispatch(&mut self, op: DispatchOp, _f: u8) {
+                let tag = if (op.flags & DISPATCH_FLAG_MESH) != 0 { "mesh" } else { "disp" };
+                self.events.push(format!("{tag}:{}:{}:{}", op.groups_x, op.groups_y, op.groups_z));
+            }
+            fn copy(&mut self, op: CopyOp, _f: u8) {
+                self.events.push(format!("copy:{}", op.kind));
+            }
+            fn copy_with_payload(&mut self, op: CopyOp, _f: u8, payload: &[u8]) {
+                self.events.push(format!("copy:{}:{}", op.kind, payload.len()));
+            }
+            fn barrier(&mut self, _c: u32, _e: u32, _s: u32, _r: &[u8]) {}
+            fn marker(&mut self, _op: MarkerOp, _n: &str) {}
+            fn end_batch(&mut self, _batch: &CompiledBatch) {}
+        }
+
+        let mut s = PodStream::new(4096, 0, 0, 77);
+        {
+            let mut w = PodStreamWriter::new(&mut s);
+            write_state_bind(&mut w, StateBindOp::Topology(4));
+            write_state_bind(&mut w, StateBindOp::DepthBounds { min: 0.1, max: 0.9 });
+            w.write_root_const(1, 0, ROOT_STAGE_GFX, 0, 0, &[1, 2, 3, 4]);
+            w.write_root_const(2, 4, ROOT_STAGE_CMP, 0, 0, &[9, 10]);
+            w.write_copy(
+                CopyOp { src_addr: 1, dst_addr: 2, len_bytes: 256, kind: COPY_KIND_BUFFER_REGION, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(&[16u64, 32u64]),
+            );
+            let tex = CopyTextureRegionPod::default();
+            w.write_copy(
+                CopyOp { src_addr: 1, dst_addr: 2, len_bytes: 1, kind: COPY_KIND_TEXTURE_REGION, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(std::slice::from_ref(&tex)),
+            );
+            w.write_copy(
+                CopyOp { src_addr: 1, dst_addr: 2, len_bytes: 1, kind: COPY_KIND_RESOURCE, flags: 0 },
+                0,
+                &[],
+            );
+            w.write_copy(
+                CopyOp { src_addr: 0, dst_addr: 0, len_bytes: 1, kind: COPY_KIND_CLEAR_RTV, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(&[0u32, 0, 0, 0x3F80_0000]),
+            );
+            w.write_copy(
+                CopyOp { src_addr: 0, dst_addr: 0, len_bytes: 1, kind: COPY_KIND_CLEAR_DSV, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(&[1u32, 0x3F80_0000, 0, 0]),
+            );
+            w.write_copy(
+                CopyOp { src_addr: 0, dst_addr: 0, len_bytes: 1, kind: COPY_KIND_CLEAR_UAV_UINT, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(&[0u32; 8]),
+            );
+            w.write_copy(
+                CopyOp { src_addr: 0, dst_addr: 0, len_bytes: 1, kind: COPY_KIND_CLEAR_UAV_FLOAT, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(&[0u32; 8]),
+            );
+            w.write_copy(
+                CopyOp { src_addr: 0, dst_addr: 1, len_bytes: 1, kind: COPY_KIND_DISCARD_RESOURCE, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(&[0u32; 4]),
+            );
+            let res_pod = ResolvePod::default();
+            w.write_copy(
+                CopyOp { src_addr: 0, dst_addr: 1, len_bytes: 1, kind: COPY_KIND_RESOLVE, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(std::slice::from_ref(&res_pod)),
+            );
+            w.write_dispatch(
+                DispatchOp { pso_id: 0, groups_x: 4, groups_y: 2, groups_z: 1, pass_id: 0, flags: DISPATCH_FLAG_MESH },
+                0,
+                &[],
+            );
+            let ei = ExecuteIndirectPod { sig_idx: 0, arg_offset: 64, count_offset: 8 };
+            w.write_copy(
+                CopyOp { src_addr: 3, dst_addr: 2, len_bytes: 16, kind: COPY_KIND_EXECUTE_INDIRECT, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(std::slice::from_ref(&ei)),
+            );
+            w.write_copy(
+                CopyOp { src_addr: POD_HANDLE_NONE, dst_addr: 2, len_bytes: 4, kind: COPY_KIND_EXECUTE_INDIRECT, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(std::slice::from_ref(&ei)),
+            );
+        }
+
+        let mut sink = OpLog::default();
+        compile_and_replay_streams_remapped(
+            &[s],
+            FrameCompilerConfig {
+                target_min_batches: 1,
+                target_max_batches: 1,
+                min_ops_for_split: u32::MAX,
+                min_weight_for_split: u64::MAX,
+                max_weight_per_batch: 0,
+            },
+            &IdentityRemapper,
+            &mut sink,
+        );
+        assert_eq!(
+            sink.events,
+            vec![
+                "topo:4".to_string(),
+                "db:0.1:0.9".to_string(),
+                "rcs:0:1:0:4".to_string(),
+                "rcs:1:2:4:2".to_string(),
+                "copy:0:16".to_string(),
+                format!("copy:2:{}", std::mem::size_of::<CopyTextureRegionPod>()),
+                "copy:1:0".to_string(),
+                "copy:3:16".to_string(),
+                "copy:4:16".to_string(),
+                "copy:7:32".to_string(),
+                "copy:8:32".to_string(),
+                "copy:6:16".to_string(),
+                format!("copy:9:{}", std::mem::size_of::<ResolvePod>()),
+                "mesh:4:2:1".to_string(),
+                format!("copy:5:{}", std::mem::size_of::<ExecuteIndirectPod>()),
+                format!("copy:5:{}", std::mem::size_of::<ExecuteIndirectPod>()),
+            ]
+        );
     }
 
     #[test]
