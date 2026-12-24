@@ -53,7 +53,7 @@ pub(crate) type Span = Option<(u64, u64, u64)>;
 
 /// Namespace bit separating dedicated committed `ID3D12Resource` pointers from
 /// shared `poolheap` `ID3D12Heap` pointers (user-mode Win64 pointers leave bit 63 clear).
-const COMMITTED_SPACE_BIT: u64 = 1u64 << 63;
+pub(super) const COMMITTED_SPACE_BIT: u64 = 1u64 << 63;
 
 /// Span for a dedicated committed texture (never aliased with another resource):
 /// distinct resources are always disjoint; contiguous single-slice or full-mip
@@ -691,8 +691,11 @@ fn init_config() -> &'static Config {
         };
         let classify = env_on("LARP_DISCARD_CLASSIFY") || poison != DiscardPoison::None;
         let whitelist = env_on("LARP_DISCARD_WHITELIST");
-        // V5-D3: opt-in ONLY (`LARP_DAG_OVERWRITE_ELIDE=1`), strictly default OFF so
-        // Ampere DCC/HiZ fast-clear stays intact by default.
+        // V5-D3 / FN2-MEM.5 Pt 2: env-controllable (`LARP_DAG_OVERWRITE_ELIDE=1`
+        // enables, `=0`/unset disables). Kept default OFF until W3 populates real
+        // `HostPipeline` proof fields (`color_write_mask == 0xF`,
+        // `no_depth_stencil_reject`, `no_shader_discard`) and coordinator verifies
+        // `visual-guard` on Ampere DCC/HiZ fast-clear targets.
         let dag_elide = env_on("LARP_DAG_OVERWRITE_ELIDE");
         let is_active = classify || whitelist || dag_elide;
         if is_active {
