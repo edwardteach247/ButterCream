@@ -381,6 +381,124 @@ pub(crate) static SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// takes for copies in the card's memory.
 pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Stage 0 counters for `LARP_SHADOW_HOST_SETTLE` (Cycle 12 Lane 1):
+/// - `HOST_MERGE_SETTLES`: Bug A — `!carded()` `merge_under_writes` forced `WHY_STALE`
+///   settle instead of writing title bytes directly into live GPU-in-use `self.data`.
+/// - `HOST_RELAY_GUARDS`: Bug B — `relay_worker` / `relay_hand_back_guarded` deferred
+///   or waited on overlapping unfinished GPU writers before reading `!carded()` `self.data`.
+pub(crate) static HOST_MERGE_SETTLES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HOST_RELAY_GUARDS: AtomicU64 = AtomicU64::new(0);
+
+/// Fast `AtomicU8`-cached kill-switch for `LARP_SHADOW_HOST_SETTLE`
+/// (`0=uninit, 1=off, 2=on`). Default ON; `0`/`off`/`false`/`no` restores the
+/// legacy unsafe `!carded()` direct write/read paths for bisecting.
+static HOST_SETTLE_CACHE: AtomicU8 = AtomicU8::new(0);
+
+fn parse_host_settle(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn init_host_settle_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = parse_host_settle(std::env::var("LARP_SHADOW_HOST_SETTLE").ok().as_deref());
+        tracing::info!(
+            on,
+            "shadow: host-RAM (!carded) settle + relay overlap guard (LARP_SHADOW_HOST_SETTLE)"
+        );
+        on
+    });
+    HOST_SETTLE_CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[inline(always)]
+pub(crate) fn host_settle_enabled() -> bool {
+    match HOST_SETTLE_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_host_settle_enabled(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostMergeAction {
+    NoChange,
+    Settle,
+    DirectWrite,
+}
+
+#[inline]
+fn host_merge_action(title: &[u8], held: &[u8], host_settle: bool) -> HostMergeAction {
+    if title == held {
+        HostMergeAction::NoChange
+    } else if host_settle {
+        HostMergeAction::Settle
+    } else {
+        HostMergeAction::DirectWrite
+    }
+}
+
+/// Applies a `!carded()` page merge check under in-flight GPU writes.
+/// Returns `true` when the caller must force a `WHY_STALE` settle instead of
+/// writing `title` into live GPU-in-use `data`.
+///
+/// # Safety
+/// When `host_settle` is `false` (legacy `LARP_SHADOW_HOST_SETTLE=0`), `data`
+/// must be valid for writes of `title.len()` bytes.
+unsafe fn apply_host_merge_page(
+    title: &[u8],
+    held: &mut [u8],
+    data: *mut u8,
+    host_settle: bool,
+) -> (bool, u64, u64) {
+    match host_merge_action(title, held, host_settle) {
+        HostMergeAction::NoChange => (false, 0, 0),
+        HostMergeAction::Settle => (true, 0, 0),
+        HostMergeAction::DirectWrite => {
+            let mut runs = 0u64;
+            let mut bytes = 0u64;
+            for (r, m) in changed_runs(title, held) {
+                // SAFETY: caller upholds `data` validity for legacy path.
+                unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), data.add(r), m) };
+                held[r..r + m].copy_from_slice(&title[r..r + m]);
+                runs += 1;
+                bytes += m as u64;
+            }
+            (false, runs, bytes)
+        }
+    }
+}
+
+/// Checks whether any `!carded()` writeback read range in `reads`
+/// (`(shadow_ptr, start, end)`) overlaps any active unfinished GPU writer range
+/// in `writers` (`(shadow_ptr, start, end, queue, fence)`). Returns the max
+/// blocking fence per host queue (`[GRAPHICS, COMPUTE]`) when any overlaps.
+#[inline]
+pub(crate) fn overlapping_host_writer_fences(
+    reads: &[(usize, usize, usize)],
+    writers: &[(usize, usize, usize, usize, u64)],
+) -> Option<[Option<u64>; 2]> {
+    let mut wait: [Option<u64>; 2] = [None, None];
+    let mut any = false;
+    for &(rs, ra, rb) in reads {
+        if ra >= rb {
+            continue;
+        }
+        for &(ws, wa, wb, queue, fence) in writers {
+            if rs == ws && ra < wb && wa < rb && queue < 2 {
+                any = true;
+                wait[queue] = Some(wait[queue].map_or(fence, |prev| prev.max(fence)));
+            }
+        }
+    }
+    any.then_some(wait)
+}
+
 /// The host copies of big title buffers are in the card's own memory
 /// (since one run showed it holds: the BVH skinning list went from 50.5 to
 /// 4.5 ms on the card).
@@ -418,16 +536,19 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// smaller buffers are then found by the card's hashes too, and with that
 /// the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
-/// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice).
+/// The most bytes of copies in the card's memory (`Card::before` holds
+/// 128-bit piece hashes — ~32 KiB per 128 MiB, NOT a full VRAM twin — while
+/// `Card::staging` lives in host RAM).
 const CARD_MOST: u64 = 1024 << 20;
 const CARD_MOST_LOW_VRAM: u64 = 384 << 20;
-const CARD_MOST_ULTRA_LOW_VRAM: u64 = 0;
+const CARD_MOST_ULTRA_LOW_VRAM: u64 = 64 << 20;
 
 /// Resolves the card-side copy byte cap (`LARP_SHADOW_CARD_MOST_MB`, `0` disables
-/// card-side copies). On `<= 4.5 GiB` GPUs (`ultra_low_vram`), defaults to `0`
-/// to keep title memory copies (and their before-twins) in host RAM, saving
-/// `~256-280 MiB` VRAM vs `128 MiB` (`384 MiB` on `low_vram`).
+/// card-side copies). On `<= 4.5 GiB` GPUs (`ultra_low_vram`), defaults to
+/// `64 MiB` so hot `>= 1 MiB` writable buffers keep card-local VRAM bandwidth
+/// and hash-compare readback while staying bounded (`Card::before` hashes add
+/// only ~16 KiB per 64 MiB). `LARP_SHADOW_CARD_MOST_MB=0` still disables card
+/// copies completely (relying on `LARP_SHADOW_HOST_SETTLE` for coherency).
 fn card_most_bytes_for(low_vram: bool, ultra_low_vram: bool, env_mb: Option<&str>) -> u64 {
     if let Some(mb) = env_mb.and_then(|v| v.trim().parse::<u64>().ok()) {
         return mb.min(4096) << 20;
@@ -4879,14 +5000,26 @@ impl Shadow {
                     // bytes at the copy's offsets (`writing`), and these
                     // are in a declared range.
                     let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
-                    for (r, m) in changed_runs(title, held) {
-                        // SAFETY: inside the copy's mapping. The card may be
-                        // writing the copy beside these bytes; they are
-                        // written here and nothing around them.
-                        unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
-                        held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                    // SAFETY: `self.data.add(at)` is inside the copy's mapping
+                    // for `n` bytes; legacy `LARP_SHADOW_HOST_SETTLE=0` path
+                    // only writes changed runs when `host_settle` is false.
+                    let (must_settle, runs, bytes) =
+                        unsafe { apply_host_merge_page(title, held, self.data.add(at), host_settle_enabled()) };
+                    if must_settle {
+                        let hits = HOST_MERGE_SETTLES.fetch_add(1, Ordering::Relaxed) + 1;
+                        if hits == 1 {
+                            tracing::info!(
+                                id = self.id,
+                                addr = lo,
+                                bytes = n,
+                                "shadow: !carded copy modified under in-flight GPU writes; forcing WHY_STALE settle (LARP_SHADOW_HOST_SETTLE)"
+                            );
+                        }
+                        return true;
+                    }
+                    if runs > 0 {
+                        MERGED[1].fetch_add(runs, Ordering::Relaxed);
+                        MERGED[2].fetch_add(bytes, Ordering::Relaxed);
                     }
                 }
                 drop(before);
@@ -15017,15 +15150,84 @@ mod shadow_dir_tests {
     #[test]
     fn card_most_bytes_selects_ultra_low_low_high_and_env_override() {
         use super::{CARD_MOST, CARD_MOST_LOW_VRAM, CARD_MOST_ULTRA_LOW_VRAM, card_most_bytes_for};
-        assert_eq!(CARD_MOST_ULTRA_LOW_VRAM, 0);
+        assert_eq!(CARD_MOST_ULTRA_LOW_VRAM, 64 << 20);
         assert_eq!(card_most_bytes_for(false, false, None), CARD_MOST);
         assert_eq!(card_most_bytes_for(true, false, None), CARD_MOST_LOW_VRAM);
-        assert_eq!(card_most_bytes_for(true, true, None), 0);
-        assert_eq!(card_most_bytes_for(false, true, None), 0);
+        assert_eq!(card_most_bytes_for(true, true, None), 64 << 20);
+        assert_eq!(card_most_bytes_for(false, true, None), 64 << 20);
         assert_eq!(card_most_bytes_for(true, true, Some("0")), 0);
         assert_eq!(card_most_bytes_for(true, true, Some(" 256 ")), 256 << 20);
         assert_eq!(card_most_bytes_for(false, false, Some("9999")), 4096 << 20);
         assert_eq!(card_most_bytes_for(true, false, Some("bad")), CARD_MOST_LOW_VRAM);
+    }
+
+    #[test]
+    fn host_settle_parses_default_on_and_kill_switch_values() {
+        use super::parse_host_settle;
+        assert!(parse_host_settle(None));
+        assert!(parse_host_settle(Some("")));
+        assert!(parse_host_settle(Some("1")));
+        assert!(parse_host_settle(Some("true")));
+        assert!(!parse_host_settle(Some("0")));
+        assert!(!parse_host_settle(Some(" off ")));
+        assert!(!parse_host_settle(Some("FALSE")));
+        assert!(!parse_host_settle(Some("no")));
+    }
+
+    #[test]
+    fn host_merge_under_writes_settles_on_diff_without_mutating_live_data() {
+        use super::apply_host_merge_page;
+        // Identical page (e.g. re-dirtied by `store_runs`): no settle, no write.
+        let title_same = [1u8, 2, 3, 4];
+        let mut held_same = [1u8, 2, 3, 4];
+        let mut data_same = [9u8, 9, 9, 9];
+        let (settle, runs, bytes) =
+            unsafe { apply_host_merge_page(&title_same, &mut held_same, data_same.as_mut_ptr(), true) };
+        assert!(!settle);
+        assert_eq!((runs, bytes), (0, 0));
+        assert_eq!(data_same, [9, 9, 9, 9]);
+        assert_eq!(held_same, [1, 2, 3, 4]);
+
+        // Changed page with `host_settle=true`: forces settle, leaves `data` and `held` untouched.
+        let title_diff = [1u8, 7, 3, 8];
+        let mut held = [1u8, 2, 3, 4];
+        let mut data = [5u8, 5, 5, 5];
+        let (settle, runs, bytes) =
+            unsafe { apply_host_merge_page(&title_diff, &mut held, data.as_mut_ptr(), true) };
+        assert!(settle);
+        assert_eq!((runs, bytes), (0, 0));
+        assert_eq!(data, [5, 5, 5, 5]);
+        assert_eq!(held, [1, 2, 3, 4]);
+
+        // Legacy `LARP_SHADOW_HOST_SETTLE=0`: writes changed runs straight into `data` and `held`.
+        let (settle, runs, bytes) =
+            unsafe { apply_host_merge_page(&title_diff, &mut held, data.as_mut_ptr(), false) };
+        assert!(!settle);
+        assert_eq!((runs, bytes), (2, 2));
+        assert_eq!(data, [5, 7, 5, 8]);
+        assert_eq!(held, [1, 7, 3, 8]);
+    }
+
+    #[test]
+    fn overlapping_host_writer_fences_detects_overlap_and_tracks_max_per_queue() {
+        use super::overlapping_host_writer_fences;
+        let reads = [(0x100usize, 16usize, 64usize)];
+        // Different shadow or disjoint ranges: safe (None).
+        let safe = [
+            (0x200, 0, 128, 0, 10),
+            (0x100, 0, 16, 0, 11),
+            (0x100, 64, 96, 1, 12),
+        ];
+        assert_eq!(overlapping_host_writer_fences(&reads, &safe), None);
+
+        // Overlapping writers across both queues: returns max fence per queue.
+        let writers = [
+            (0x100, 32, 80, 0, 15),
+            (0x100, 10, 20, 0, 21),
+            (0x100, 63, 70, 1, 7),
+            (0x200, 16, 64, 1, 99),
+        ];
+        assert_eq!(overlapping_host_writer_fences(&reads, &writers), Some([Some(21), Some(7)]));
     }
 
     #[test]
