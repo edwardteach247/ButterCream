@@ -749,6 +749,10 @@ fn snapshot(list: &HostList, key: FrameKey, role: Role, view: &TitleView) -> Res
         .then(|| barriers::around(source, [0; 6], layout, barriers::ACCESS_COPY_SOURCE));
     let target = copy.as_ref();
     let read = super::GUIDES_READ;
+    crate::host::frame_compiler::mark_pod_fallback_reason(
+        list.id(),
+        crate::host::frame_compiler::PodFallbackReason::Other,
+    );
     if let Some(heap) = &clear {
         // The clear runs also where the card skips the program and the copy behind it.
         super::super::indirect::unpredicated(list, || {

@@ -481,7 +481,7 @@ pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep
             list.loom.has_raytracing(),
             super::graph::on(),
         );
-        super::record_plain(&list.list7, &[g], &[], &[]);
+        super::record_for_list(list, &[g], &[], &[]);
         C[C_SETTLED].fetch_add(1, Relaxed);
     }
     prep
@@ -553,7 +553,7 @@ fn settle_slow(list: &HostList) -> bool {
     let Some(g) = take_held_slow(list, list.loom.has_raytracing()) else {
         return false;
     };
-    super::record_plain(&list.list7, &[g], &[], &[]);
+    super::record_for_list(list, &[g], &[], &[]);
     list.loom.mark_rt_producers_dirty();
     true
 }

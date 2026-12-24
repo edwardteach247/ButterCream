@@ -2951,11 +2951,68 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
     let mut vp_scratch: Vec<ViewportPod> = Vec::new();
     let mut sc_scratch: Vec<ScissorPod> = Vec::new();
 
+    const PEND_BLEND: u8 = 1 << 0;
+    const PEND_STENCIL: u8 = 1 << 1;
+    const PEND_DEPTH_BOUNDS: u8 = 1 << 2;
+    const PEND_SHADING_RATE: u8 = 1 << 3;
+    let flush_pending_defaults =
+        |pending: &mut u8, state: &mut PhysicalPipelineState, sink: &mut dyn ReplaySink| {
+            if *pending == 0 {
+                return;
+            }
+            if (*pending & PEND_BLEND) != 0 {
+                if let Some(Some(_)) = state.last_blend_factor {
+                    sink.set_blend_factor(None);
+                    state.last_blend_factor = Some(None);
+                }
+            }
+            if (*pending & PEND_STENCIL) != 0 && state.last_stencil_ref.is_some_and(|r| r != 0) {
+                sink.set_stencil_ref(0);
+                state.last_stencil_ref = Some(0);
+            }
+            let default_db = [0.0f32.to_bits(), 1.0f32.to_bits()];
+            if (*pending & PEND_DEPTH_BOUNDS) != 0
+                && state.last_depth_bounds.is_some_and(|db| db != default_db)
+            {
+                sink.set_depth_bounds(0.0, 1.0);
+                state.last_depth_bounds = Some(default_db);
+            }
+            if (*pending & PEND_SHADING_RATE) != 0
+                && state.last_shading_rate.is_some_and(|sr| sr != (0, None))
+            {
+                sink.set_shading_rate(0, None);
+                state.last_shading_rate = Some((0, None));
+            }
+            *pending = 0;
+        };
+
     for batch in out.batches() {
         state.reset();
         sink.begin_batch(batch);
+        let mut prev_stream: Option<usize> = None;
+        let mut pending_defaults: u8 = 0;
         for &span in out.batch_spans(batch) {
             let s_idx = span.stream_idx as usize;
+            if prev_stream.is_some_and(|p| p != s_idx) {
+                // Lazily arm D3D12 new-list default resets: if the next merged list
+                // explicitly binds identical dynamic FF state, elision still wins (0 calls);
+                // if it draws without binding it, defaults flush right before the draw.
+                pending_defaults = 0;
+                if matches!(state.last_blend_factor, Some(Some(_))) {
+                    pending_defaults |= PEND_BLEND;
+                }
+                if state.last_stencil_ref.is_some_and(|r| r != 0) {
+                    pending_defaults |= PEND_STENCIL;
+                }
+                let default_db = [0.0f32.to_bits(), 1.0f32.to_bits()];
+                if state.last_depth_bounds.is_some_and(|db| db != default_db) {
+                    pending_defaults |= PEND_DEPTH_BOUNDS;
+                }
+                if state.last_shading_rate.is_some_and(|sr| sr != (0, None)) {
+                    pending_defaults |= PEND_SHADING_RATE;
+                }
+            }
+            prev_stream = Some(s_idx);
             let stream = &streams[s_idx];
             let mut op_idx = span.op_start as usize;
             for op in stream.iter_span(span) {
@@ -2969,6 +3026,8 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                                 let mapped = remapper.map_pso(s_idx, bt.gpu_handle);
                                 if mapped != POD_HANDLE_NONE && state.should_bind_pso(mapped) {
                                     sink.set_pso(mapped);
+                                    // D3D12 spec: SetPipelineState resets dynamic depth bias to the PSO's bias.
+                                    state.last_depth_bias = None;
                                 }
                             }
                             STATE_GFX_ROOT => {
@@ -3063,6 +3122,7 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                                 if op.copy_payload_pod(&mut words_scratch)
                                     && words_scratch.len() == 5
                                 {
+                                    pending_defaults &= !PEND_BLEND;
                                     let factor = (words_scratch[0] != 0).then(|| {
                                         [
                                             f32::from_bits(words_scratch[1]),
@@ -3077,6 +3137,7 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                                 }
                             }
                             STATE_STENCIL_REF => {
+                                pending_defaults &= !PEND_STENCIL;
                                 let reference = bt.gpu_handle as u32;
                                 if state.should_bind_stencil_ref(reference) {
                                     sink.set_stencil_ref(reference);
@@ -3087,6 +3148,7 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                                 if op.copy_payload_pod(&mut words_scratch)
                                     && words_scratch.len() == 2
                                 {
+                                    pending_defaults &= !PEND_DEPTH_BOUNDS;
                                     let min = f32::from_bits(words_scratch[0]);
                                     let max = f32::from_bits(words_scratch[1]);
                                     if state.should_bind_depth_bounds(min, max) {
@@ -3114,6 +3176,7 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                                 if op.copy_payload_pod(&mut words_scratch)
                                     && words_scratch.len() == 4
                                 {
+                                    pending_defaults &= !PEND_SHADING_RATE;
                                     let base_rate = words_scratch[1] as i32;
                                     let combiners = (words_scratch[0] != 0)
                                         .then_some([words_scratch[2] as i32, words_scratch[3] as i32]);
@@ -3140,11 +3203,15 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                     }
                     OpcodeKind::Draw => {
                         if let Some(d) = op.as_draw() {
+                            flush_pending_defaults(&mut pending_defaults, &mut state, sink);
                             sink.draw(d, op.header.flags);
                         }
                     }
                     OpcodeKind::Dispatch => {
                         if let Some(d) = op.as_dispatch() {
+                            if (d.flags & DISPATCH_FLAG_MESH) != 0 {
+                                flush_pending_defaults(&mut pending_defaults, &mut state, sink);
+                            }
                             sink.dispatch(d, op.header.flags);
                         }
                     }
@@ -3167,6 +3234,7 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                                     sink.copy_with_payload(c, op.header.flags, op.payload_bytes());
                                 }
                                 COPY_KIND_EXECUTE_INDIRECT => {
+                                    flush_pending_defaults(&mut pending_defaults, &mut state, sink);
                                     c.dst_addr = remapper.map_resource(s_idx, c.dst_addr);
                                     if c.src_addr != POD_HANDLE_NONE {
                                         c.src_addr = remapper.map_resource(s_idx, c.src_addr);
@@ -3188,6 +3256,11 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                                             op.header.flags,
                                             pod_slice_bytes(std::slice::from_ref(&ei)),
                                         );
+                                        // D3D12 spec: ExecuteIndirect may overwrite IA vertex/index
+                                        // buffer bindings (e.g. MDEI signatures), so never elide
+                                        // subsequent VBV/IBV re-binds.
+                                        state.last_ib = None;
+                                        state.last_vbs = [None; MAX_VERTEX_SLOTS];
                                     }
                                 }
                                 COPY_KIND_DISCARD_RESOURCE => {
@@ -4543,5 +4616,121 @@ mod tests {
         assert!(!is_valid_pod_tex_sub([1, 0, 2, 1, 0, 1]));
         assert!(!is_valid_pod_tex_sub([0, 1, 0, 0, 0, 1]));
         assert!(!is_valid_pod_tex_sub([0, 1, 0, 1, 0, 0]));
+    }
+
+    #[test]
+    fn execute_indirect_invalidates_ia_elision_and_lazy_stream_defaults_flush_on_draw() {
+        #[derive(Default)]
+        struct GuardSink {
+            events: Vec<String>,
+        }
+        impl ReplaySink for GuardSink {
+            fn begin_batch(&mut self, _: &CompiledBatch) {}
+            fn set_pso(&mut self, _: u64) {}
+            fn set_gfx_root_signature(&mut self, _: u64) {}
+            fn set_cmp_root_signature(&mut self, _: u64) {}
+            fn set_descriptor_heaps(&mut self, _: u64, _: u64) {}
+            fn set_topology(&mut self, _: u32) {}
+            fn set_render_targets(&mut self, _: &[u64], _: u64) {}
+            fn set_vertex_buffers(&mut self, slot: u16, views: &[VertexBufferViewPod]) {
+                self.events.push(format!("vb:{slot}:{:#x}", views[0].gpu_va));
+            }
+            fn set_index_buffer(&mut self, view: IndexBufferViewPod) {
+                self.events.push(format!("ib:{:#x}", view.gpu_va));
+            }
+            fn set_viewports(&mut self, _: &[ViewportPod]) {}
+            fn set_scissors(&mut self, _: &[ScissorPod]) {}
+            fn set_blend_factor(&mut self, factor: Option<[f32; 4]>) {
+                self.events.push(format!("blend:{}", factor.is_some()));
+            }
+            fn set_stencil_ref(&mut self, r: u32) {
+                self.events.push(format!("stencil:{r}"));
+            }
+            fn set_depth_bounds(&mut self, min: f32, max: f32) {
+                self.events.push(format!("db:{min:.1}:{max:.1}"));
+            }
+            fn set_shading_rate(&mut self, base: i32, comb: Option<[i32; 2]>) {
+                self.events.push(format!("vrs:{base}:{}", comb.is_some()));
+            }
+            fn bind_table(&mut self, _: BindTableOp) {}
+            fn set_root_const(&mut self, _: u16, _: u16, _: &[u32]) {}
+            fn draw(&mut self, op: DrawOp, _: u8) {
+                self.events.push(format!("draw:{}", op.vertex_or_index_count));
+            }
+            fn dispatch(&mut self, _: DispatchOp, _: u8) {}
+            fn copy(&mut self, _: CopyOp, _: u8) {}
+            fn copy_with_payload(&mut self, op: CopyOp, _: u8, _: &[u8]) {
+                if op.kind == COPY_KIND_EXECUTE_INDIRECT {
+                    self.events.push("ei".to_string());
+                }
+            }
+            fn barrier(&mut self, _: u32, _: u32, _: u32, _: &[u8]) {}
+            fn marker(&mut self, _: MarkerOp, _: &str) {}
+            fn end_batch(&mut self, _: &CompiledBatch) {}
+        }
+
+        let vb = VertexBufferViewPod { gpu_va: 0x1000, size_bytes: 64, stride_bytes: 16 };
+        let ib = IndexBufferViewPod { gpu_va: 0x2000, size_bytes: 32, format: 57 };
+        let ei = ExecuteIndirectPod { sig_idx: 0, arg_offset: 0, count_offset: 0 };
+
+        let mut s0 = PodStream::new(4096, 0, 0, 1);
+        {
+            let mut w = PodStreamWriter::new(&mut s0);
+            write_state_bind(&mut w, StateBindOp::VertexBuffers { start_slot: 0, views: &[vb] });
+            write_state_bind(&mut w, StateBindOp::IndexBuffer(ib));
+            write_state_bind(&mut w, StateBindOp::BlendFactor(Some([0.5; 4])));
+            write_state_bind(&mut w, StateBindOp::StencilRef(9));
+            write_state_bind(&mut w, StateBindOp::DepthBounds { min: 0.2, max: 0.8 });
+            write_state_bind(&mut w, StateBindOp::ShadingRate { base_rate: 5, combiners: Some([1, 1]) });
+            w.write_copy(
+                CopyOp { src_addr: POD_HANDLE_NONE, dst_addr: 0, len_bytes: 2, kind: COPY_KIND_EXECUTE_INDIRECT, flags: 0 },
+                0,
+                pod_slice_bytes(std::slice::from_ref(&ei)),
+            );
+            // Re-binding the SAME VBV/IBV right after ExecuteIndirect MUST NOT elide!
+            write_state_bind(&mut w, StateBindOp::VertexBuffers { start_slot: 0, views: &[vb] });
+            write_state_bind(&mut w, StateBindOp::IndexBuffer(ib));
+            w.write_draw(DrawOp { pso_id: 0, vertex_or_index_count: 3, instance_count: 1, first_vertex_or_index: 0, base_vertex: 0, first_instance: 0, pass_id: 0, flags: 0 }, 0, &[]);
+        }
+        // Stream 1 relies on fresh D3D12 defaults (does NOT re-set blend/stencil/db/vrs).
+        let mut s1 = PodStream::new(4096, 0, 0, 2);
+        {
+            let mut w = PodStreamWriter::new(&mut s1);
+            w.write_draw(DrawOp { pso_id: 0, vertex_or_index_count: 6, instance_count: 1, first_vertex_or_index: 0, base_vertex: 0, first_instance: 0, pass_id: 0, flags: 0 }, 0, &[]);
+        }
+
+        let mut sink = GuardSink::default();
+        compile_and_replay_streams_remapped(
+            &[s0, s1],
+            FrameCompilerConfig {
+                target_min_batches: 1,
+                target_max_batches: 1,
+                min_ops_for_split: u32::MAX,
+                min_weight_for_split: u64::MAX,
+                max_weight_per_batch: 0,
+            },
+            &IdentityRemapper,
+            &mut sink,
+        );
+        assert_eq!(
+            sink.events,
+            vec![
+                "vb:0:0x1000",
+                "ib:0x2000",
+                "blend:true",
+                "stencil:9",
+                "db:0.2:0.8",
+                "vrs:5:true",
+                "ei",
+                "vb:0:0x1000",
+                "ib:0x2000",
+                "draw:3",
+                "blend:false",
+                "stencil:0",
+                "db:0.0:1.0",
+                "vrs:0:false",
+                "draw:6",
+            ]
+        );
     }
 }

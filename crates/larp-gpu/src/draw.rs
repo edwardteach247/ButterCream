@@ -12939,6 +12939,10 @@ impl State {
     /// the next draw or dispatch sets the heaps, root signatures and
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
+        crate::host::frame_compiler::mark_pod_fallback_reason(
+            list.id(),
+            crate::host::frame_compiler::PodFallbackReason::Other,
+        );
         self.flush_mdei(list);
         list.note_prior_indirect_hazard();
         list.set_bound_view_heap(0);
@@ -12961,6 +12965,10 @@ impl State {
         let Some(target) = crate::resource::host_resource(record.resource) else { return };
         if let Some(kept_heaps) = crate::postfx::record(list, target, record.desc()) {
             if kept_heaps {
+                crate::host::frame_compiler::mark_pod_fallback_reason(
+                    list.id(),
+                    crate::host::frame_compiler::PodFallbackReason::Other,
+                );
                 self.set_again_after_plane_pass();
             } else {
                 self.after_foreign(list);
@@ -25646,6 +25654,10 @@ impl State {
                     None
                 };
                 if matches!(raw_gate, Some(Ok(_))) {
+                    crate::host::frame_compiler::mark_pod_fallback_reason(
+                        list.id(),
+                        crate::host::frame_compiler::PodFallbackReason::Indirect,
+                    );
                     self.host_pipeline = 0;
                     self.host_roots[1] = 0;
                     if !self.bind(list, p, true) {
@@ -28135,7 +28147,13 @@ impl State {
                     jobs_offset_dw,
                     job_count,
                 };
-                if !crate::indirect::record_mdei_gather_with_chained_clamp(
+                if !direct {
+                crate::host::frame_compiler::mark_pod_fallback_reason(
+                    list.id(),
+                    crate::host::frame_compiler::PodFallbackReason::Indirect,
+                );
+            }
+            if !crate::indirect::record_mdei_gather_with_chained_clamp(
                     &list.list,
                     &list.list7,
                     list.list10.as_ref(),
@@ -28302,6 +28320,10 @@ impl State {
             self.mdei_run.prepass_pending = false;
             // Restore title graphics PSO after the pass-boundary compute gather; invalidate
             // compute root signature/args so any later compute work rebinds cleanly.
+            crate::host::frame_compiler::mark_pod_fallback_reason(
+                list.id(),
+                crate::host::frame_compiler::PodFallbackReason::Indirect,
+            );
             let pso = orig_pso.expect("resolved orig_pso for pass_hoist");
             // SAFETY: open list; `pso` is immortal; graphics root signature & args remain bound.
             unsafe {
@@ -28647,6 +28669,10 @@ impl State {
             return false;
         }
         // Always emit pending barriers before the single coalesced pre-pass gather.
+        crate::host::frame_compiler::mark_pod_fallback_reason(
+            list.id(),
+            crate::host::frame_compiler::PodFallbackReason::Indirect,
+        );
         crate::barriers::loom_work(list);
         list.note_draw_work(false);
         let gathered = match self.pass_gather_batch.as_deref_mut() {
@@ -32883,6 +32909,10 @@ impl State {
         {
             // Disarm: `rr::hit::snapshot` owns invalidation on any failure path from here.
             rr_guard.0 = None;
+            crate::host::frame_compiler::mark_pod_fallback_reason(
+                list.id(),
+                crate::host::frame_compiler::PodFallbackReason::Other,
+            );
             crate::rr::hit::snapshot(list, source, cbv_refl_size, frame);
         }
     }
@@ -32998,7 +33028,14 @@ impl State {
             tracing::info!(program = %stage.shader.hash, ?size, depth = layout.depth, stencil = ?stencil.map(|_| 464),
                 uav = ?offset, run_cache, run_clamp, "RT off gloss resolved views");
         });
-        gloss::record(list, size, depth, stencil, target, run_clamp).then_some(())
+        let ran = gloss::record(list, size, depth, stencil, target, run_clamp);
+        if ran {
+            crate::host::frame_compiler::mark_pod_fallback_reason(
+                list.id(),
+                crate::host::frame_compiler::PodFallbackReason::Other,
+            );
+        }
+        ran.then_some(())
     }
 
     fn sky_gather_zero(&mut self, list: &HostList, p: &HostPipeline) -> bool {
@@ -33044,7 +33081,14 @@ impl State {
         else {
             return false;
         };
-        crate::ambient::zero_distances(list, handle, [d.Width as u32, d.Height], share)
+        let ran = crate::ambient::zero_distances(list, handle, [d.Width as u32, d.Height], share);
+        if ran {
+            crate::host::frame_compiler::mark_pod_fallback_reason(
+                list.id(),
+                crate::host::frame_compiler::PodFallbackReason::Other,
+            );
+        }
+        ran
     }
 
     fn miss_layer(&self, p: &HostPipeline) -> u32 {
@@ -33311,7 +33355,14 @@ impl State {
             once!("light records: not raised, no view");
             return false;
         };
-        crate::ambient::after_light_records(list, &view, filled)
+        let ran = crate::ambient::after_light_records(list, &view, filled);
+        if ran {
+            crate::host::frame_compiler::mark_pod_fallback_reason(
+                list.id(),
+                crate::host::frame_compiler::PodFallbackReason::Other,
+            );
+        }
+        ran
     }
 
     fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
@@ -33588,10 +33639,17 @@ impl State {
             }),
         };
         let without_depth = |of: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE| {
-            role == Role::Miss
+            let ran = role == Role::Miss
                 && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                 && of.Format.0 == 26
-                && crate::ambient::without_depth(list, image, [of.Width as u32, of.Height])
+                && crate::ambient::without_depth(list, image, [of.Width as u32, of.Height]);
+            if ran {
+                crate::host::frame_compiler::mark_pod_fallback_reason(
+                    list.id(),
+                    crate::host::frame_compiler::PodFallbackReason::Other,
+                );
+            }
+            ran
         };
         let (Some((of, image, image_at)), Some((seen, depth, depth_at))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -33650,6 +33708,12 @@ impl State {
             depth_at,
             stencil_at,
         });
+        if ran {
+            crate::host::frame_compiler::mark_pod_fallback_reason(
+                list.id(),
+                crate::host::frame_compiler::PodFallbackReason::Other,
+            );
+        }
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
         }

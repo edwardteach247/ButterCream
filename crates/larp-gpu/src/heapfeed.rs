@@ -438,6 +438,7 @@ fn record_direct_bytes(bytes: u64) {
         if sum >= (1 << 20) {
             c.set(0);
             HEAPFEED_DIRECT_BYTES.fetch_add(sum, Ordering::Relaxed);
+            maybe_log_split_heap_stage0();
         } else {
             c.set(sum);
         }
@@ -466,7 +467,10 @@ pub(crate) fn split_heap_stage0_stats() -> (u64, u64, u64) {
 
 fn maybe_log_split_heap_stage0() {
     let (direct_bytes, l0_bytes, reclaimed_mib) = split_heap_stage0_stats();
-    let step = (direct_bytes >> 28).saturating_add(l0_bytes >> 20).saturating_add(reclaimed_mib >> 4);
+    let step = (direct_bytes >> 28)
+        .saturating_add(l0_bytes >> 20)
+        .saturating_add(reclaimed_mib >> 4)
+        .max(u64::from(direct_bytes >= (1 << 20) || reclaimed_mib > 0));
     let prev = LAST_SPLIT_HEAP_LOG_STEP.load(Ordering::Relaxed);
     if step > prev && LAST_SPLIT_HEAP_LOG_STEP.compare_exchange(prev, step, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
         tracing::info!(
@@ -535,9 +539,10 @@ fn coalesce_adjacent_queued(queued: &mut Vec<Queued>) {
 }
 
 /// Lock-free `cards_own` host-RAM reclaim slots (`MEM_DECOMMIT` with auto-recommit VEH).
-const CARDS_OWN_RECLAIM_SLOTS: usize = 16;
+const CARDS_OWN_RECLAIM_SLOTS: usize = 32;
 const CARDS_OWN_PAGE: usize = 64 << 10;
 const CARDS_OWN_MAX_PAGES_PER_SLOT: usize = 4096; // 256 MiB per slot
+const CARDS_OWN_MAX_SLOT_BYTES: usize = CARDS_OWN_MAX_PAGES_PER_SLOT * CARDS_OWN_PAGE;
 const CARDS_OWN_PIN_WORDS: usize = CARDS_OWN_MAX_PAGES_PER_SLOT / 64;
 
 struct ReclaimedCardSlot {
@@ -637,23 +642,28 @@ fn reclaim_cards_own_host_ram(joined: &[(usize, usize)]) {
         return;
     };
     let (hs, he) = (heap_start as usize, heap_end as usize);
-    // Fast lock-free skip when every eligible range is already registered.
+    // Fast lock-free skip when every eligible chunk is already registered.
     let count = RECLAIMED_CARDS_OWN_COUNT
         .load(Ordering::Acquire)
         .min(CARDS_OWN_RECLAIM_SLOTS);
     let mut any_new = false;
-    for &(a, b) in joined {
+    'outer: for &(a, b) in joined {
         let Some((s64, e64)) = interior_cards_own_64k(a, b, hs, he) else {
             continue;
         };
-        let seen = RECLAIMED_CARDS_OWN.iter().take(count).any(|slot| {
-            let ss = slot.start.load(Ordering::Relaxed);
-            let se = slot.end.load(Ordering::Relaxed);
-            ss <= s64 && e64 <= se
-        });
-        if !seen {
-            any_new = true;
-            break;
+        let mut cur = s64;
+        while cur < e64 {
+            let chunk_end = cur.saturating_add(CARDS_OWN_MAX_SLOT_BYTES).min(e64);
+            let seen = RECLAIMED_CARDS_OWN.iter().take(count).any(|slot| {
+                let ss = slot.start.load(Ordering::Relaxed);
+                let se = slot.end.load(Ordering::Relaxed);
+                ss <= cur && chunk_end <= se
+            });
+            if !seen {
+                any_new = true;
+                break 'outer;
+            }
+            cur = chunk_end;
         }
     }
     if !any_new {
@@ -671,49 +681,62 @@ fn reclaim_cards_own_host_ram(joined: &[(usize, usize)]) {
             let Some((s64, e64)) = interior_cards_own_64k(a, b, hs, he) else {
                 continue;
             };
-            if list.iter().any(|&(ls, le)| ls <= s64 && e64 <= le) {
-                continue;
-            }
-            let len = e64 - s64;
-            if len / CARDS_OWN_PAGE > CARDS_OWN_MAX_PAGES_PER_SLOT {
-                continue;
-            }
-            let mut mbi = MEMORY_BASIC_INFORMATION::default();
-            // SAFETY: queries our own live graphics heap reservation.
-            let got = unsafe { VirtualQuery(s64 as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
-            if got == 0 || mbi.State != MEM_COMMIT || (mbi.Protect & 0xFF) != PAGE_READWRITE {
-                continue;
-            }
-            let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
-            if region_end < e64 {
-                continue;
-            }
-            if mbi.Type == MEM_PRIVATE {
-                let idx = RECLAIMED_CARDS_OWN_COUNT.load(Ordering::Relaxed);
-                if idx >= CARDS_OWN_RECLAIM_SLOTS {
+            let mut cur = s64;
+            while cur < e64 {
+                let target_end = cur.saturating_add(CARDS_OWN_MAX_SLOT_BYTES).min(e64);
+                let mut mbi = MEMORY_BASIC_INFORMATION::default();
+                // SAFETY: queries our own live graphics heap reservation.
+                let got = unsafe { VirtualQuery(cur as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+                if got == 0 {
+                    break;
+                }
+                let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+                if region_end <= cur {
+                    break;
+                }
+                let next_cur = target_end.min(region_end);
+                if mbi.State != MEM_COMMIT || (mbi.Protect & 0xFF) != PAGE_READWRITE {
+                    cur = next_cur.next_multiple_of(CARDS_OWN_PAGE);
                     continue;
                 }
-                install_cards_own_recommit_veh();
-                // Arm slot BEFORE `VirtualFree` so any concurrent fault auto-recommits.
-                RECLAIMED_CARDS_OWN[idx].end.store(e64, Ordering::Relaxed);
-                RECLAIMED_CARDS_OWN[idx].start.store(s64, Ordering::Release);
-                RECLAIMED_CARDS_OWN_COUNT.store(idx + 1, Ordering::Release);
-                // SAFETY: interior 64 KiB pages of `MEM_PRIVATE` `cards_own`; VEH armed above.
-                if unsafe { VirtualFree(s64 as *mut _, len, MEM_DECOMMIT) } != 0 {
-                    CARDS_OWN_RECLAIMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
-                    list.push((s64, e64));
-                    reclaimed_any = true;
-                } else {
-                    RECLAIMED_CARDS_OWN[idx].start.store(0, Ordering::Release);
-                    RECLAIMED_CARDS_OWN[idx].end.store(0, Ordering::Relaxed);
+                let ce = next_cur & !(CARDS_OWN_PAGE - 1);
+                if ce <= cur {
+                    cur = next_cur.next_multiple_of(CARDS_OWN_PAGE);
+                    continue;
                 }
-            } else if mbi.Type == MEM_MAPPED {
-                // SAFETY: section-backed view; `DiscardVirtualMemory` drops working-set pages cleanly.
-                if unsafe { DiscardVirtualMemory(s64 as *mut _, len) } == 0 {
-                    CARDS_OWN_DISCARDED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
-                    list.push((s64, e64));
-                    reclaimed_any = true;
+                if list.iter().any(|&(ls, le)| ls <= cur && ce <= le) {
+                    cur = ce;
+                    continue;
                 }
+                let len = ce - cur;
+                if mbi.Type == MEM_PRIVATE {
+                    let idx = RECLAIMED_CARDS_OWN_COUNT.load(Ordering::Relaxed);
+                    if idx >= CARDS_OWN_RECLAIM_SLOTS {
+                        break;
+                    }
+                    install_cards_own_recommit_veh();
+                    // Arm slot BEFORE `VirtualFree` so any concurrent fault auto-recommits.
+                    RECLAIMED_CARDS_OWN[idx].end.store(ce, Ordering::Relaxed);
+                    RECLAIMED_CARDS_OWN[idx].start.store(cur, Ordering::Release);
+                    RECLAIMED_CARDS_OWN_COUNT.store(idx + 1, Ordering::Release);
+                    // SAFETY: interior 64 KiB pages of `MEM_PRIVATE` `cards_own`; VEH armed above.
+                    if unsafe { VirtualFree(cur as *mut _, len, MEM_DECOMMIT) } != 0 {
+                        CARDS_OWN_RECLAIMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+                        list.push((cur, ce));
+                        reclaimed_any = true;
+                    } else {
+                        RECLAIMED_CARDS_OWN[idx].start.store(0, Ordering::Release);
+                        RECLAIMED_CARDS_OWN[idx].end.store(0, Ordering::Relaxed);
+                    }
+                } else if mbi.Type == MEM_MAPPED {
+                    // SAFETY: section-backed view; `DiscardVirtualMemory` drops working-set pages cleanly.
+                    if unsafe { DiscardVirtualMemory(cur as *mut _, len) } == 0 {
+                        CARDS_OWN_DISCARDED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+                        list.push((cur, ce));
+                        reclaimed_any = true;
+                    }
+                }
+                cur = ce;
             }
         }
         drop(list);

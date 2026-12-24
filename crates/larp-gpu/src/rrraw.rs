@@ -530,6 +530,10 @@ fn snapshot_water_bias(list: &HostList, source: energy::BufferSlice<'_>) -> Opti
         D3D12_RESOURCE_STATE_COMMON,
     ).ok()?;
     crate::rrraw::compat::flush_barriers(list);
+    crate::host::frame_compiler::mark_pod_fallback_reason(
+        list.id(),
+        crate::host::frame_compiler::PodFallbackReason::Other,
+    );
     // The title's buffer may be one no shader writes: only COMMON access is legal for every kind.
     use crate::barriers::{ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, SYNC_ALL, SYNC_COPY};
     crate::rrraw::compat::record_whole_buffers(
@@ -610,6 +614,10 @@ fn copy_to_stable(
     let resource = &copy.texture;
     energy::check_texture(resource, extent, format)?;
     crate::rrraw::compat::flush_barriers(list);
+    crate::host::frame_compiler::mark_pod_fallback_reason(
+        list.id(),
+        crate::host::frame_compiler::PodFallbackReason::Other,
+    );
     let layout = list.layout_behind(copy, binding)
         .filter(|layout| *layout != crate::barriers::LAYOUT_UNDEFINED)
         .ok_or("raw reflection copy source layout is unknown")?;

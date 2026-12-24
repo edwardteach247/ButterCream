@@ -985,6 +985,14 @@ pub(crate) fn decommit_stage0_stats() -> (u64, u64) {
     (bytes / PAGE as u64, bytes >> 20)
 }
 
+/// Stage 0 `(gpu_only_64k_pages, gpu_only_mib)` queued by `try_decommit_gpu_only_pages`.
+pub(crate) fn gpu_only_decommit_stage0_stats() -> (u64, u64) {
+    (
+        PAGER_DECOMMIT_GPU_PAGES.load(Relaxed),
+        PAGER_DECOMMIT_GPU_BYTES.load(Relaxed) >> 20,
+    )
+}
+
 /// Geometry soft-decommit toggle (`LARP_DECOMMIT_GEOMETRY`, default OFF: RAGE CPU
 /// code reads `bind=9` `Kind::Placed` vertex buffers directly, so destroying their
 /// bytes via `MEM_DECOMMIT` risks zero-corruption; opt-in `=1` guarded by VEH canary).
@@ -1546,6 +1554,7 @@ fn record_soft_decommit_bytes(bytes: u64) {
                 geom_tripped = GEOMETRY_DECOMMIT_TRIPPED.load(Relaxed),
                 "pager: soft-decommit milestone"
             );
+            crate::pieces::maybe_log_mem_singletruth();
         }
     }
 }

@@ -6549,6 +6549,14 @@ fn exact_clamp_sync_enabled() -> bool {
 /// before a compute helper (`expand_rect_draw`, `bound_split`, `record_check`)
 /// reads indirect arguments. Replaces unconditional global `Read::widen()`.
 pub(crate) fn clamp_before(list: &HostList, src: &ID3D12Resource, count: Option<&ID3D12Resource>) {
+    // Helper compute passes (`record_clamp_at_with_verts`, `bound_split`, `expand_rect_draw`,
+    // `record_check`, `IndirectRaysConverter`, `workgraph_cull_mesh_bridge`) write directly
+    // to `list.list` before `ExecuteIndirect`; keep the owning list fail-closed out of POD
+    // replay so `ExecuteIndirect` never reads uninitialized clamp scratch memory.
+    crate::host::frame_compiler::mark_pod_fallback_reason(
+        list.id(),
+        crate::host::frame_compiler::PodFallbackReason::Indirect,
+    );
     if !scoped_indirect_widen_enabled() {
         loom::dispatch(list);
         return;
@@ -7493,7 +7501,7 @@ pub(crate) fn sanitize_for_pod(
 
 /// Emits sanitized Enhanced Barriers onto `list` AND mirrors the exact emitted
 /// barriers into `list`'s POD stream when `frame_compiler::enabled()`.
-fn record_for_list(
+pub(super) fn record_for_list(
     list: &HostList,
     globals: &[Global],
     buffers: &[Buffer],

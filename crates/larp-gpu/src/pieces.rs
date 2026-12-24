@@ -365,14 +365,23 @@ pub(crate) fn maybe_log_mem_singletruth() {
     let hits = DEDUP_HITS.load(Relaxed);
     let dedup_bytes = DEDUP_BYTES.load(Relaxed);
     let (decommit_pages, decommit_mib) = crate::pager::decommit_stage0_stats();
-    let step = (dedup_bytes >> 26).saturating_add(decommit_mib >> 6); // every 64 MiB saved
+    let (gpu_only_pages, gpu_only_mib) = crate::pager::gpu_only_decommit_stage0_stats();
+    let step = (dedup_bytes >> 26)
+        .saturating_add(decommit_mib >> 8)
+        .saturating_add(gpu_only_mib >> 4)
+        .max(u64::from(decommit_mib > 0 || gpu_only_pages > 0));
     let prev = LAST_SINGLETRUTH_LOG_STEP.load(Relaxed);
     let hit_milestone = matches!(hits, 1 | 16 | 256 | 4096) && prev == 0;
     if hit_milestone || step > prev {
-        if hit_milestone || LAST_SINGLETRUTH_LOG_STEP.compare_exchange(prev, step, Relaxed, Relaxed).is_ok() {
+        if hit_milestone
+            || LAST_SINGLETRUTH_LOG_STEP
+                .compare_exchange(prev, step, Relaxed, Relaxed)
+                .is_ok()
+        {
             tracing::info!(
                 "mem_singletruth: pieces_dedup_hits={hits} pieces_dedup_bytes={dedup_bytes} \
-                 pager_decommit_pages={decommit_pages} pager_decommit_mib={decommit_mib}"
+                 pager_decommit_pages={decommit_pages} pager_decommit_mib={decommit_mib} \
+                 gpu_only_pages={gpu_only_pages} gpu_only_mib={gpu_only_mib}"
             );
         }
     }

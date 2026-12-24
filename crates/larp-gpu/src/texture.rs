@@ -596,6 +596,10 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
                 );
             }
             list.mark_gpu_work();
+            crate::host::frame_compiler::mark_pod_fallback_reason(
+                list.id(),
+                crate::host::frame_compiler::PodFallbackReason::CopyClear,
+            );
             let (mut there, mut back) = crate::barriers::bracket_layer_copy(list, &from_copy, None);
             let (to_before, to_after) = alias_dest_barriers(list, &to_copy);
             there.extend(to_before);
@@ -679,6 +683,10 @@ pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::Textu
                 );
             }
             list.mark_gpu_work();
+            crate::host::frame_compiler::mark_pod_fallback_reason(
+                list.id(),
+                crate::host::frame_compiler::PodFallbackReason::CopyClear,
+            );
             let (there, mut back) = crate::barriers::bracket_layer_copy(list, &from_copy, None);
             let (to_before, to_after) = alias_dest_barriers(list, &to_copy);
             if crate::amdgen::remap_sync_active() {

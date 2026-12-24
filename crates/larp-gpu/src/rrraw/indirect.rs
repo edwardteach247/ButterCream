@@ -272,6 +272,10 @@ pub(crate) fn prepare(list: &HostList, asked: &Asked<'_>, predicated: bool) -> R
     let used = [SYNC_COPY | SYNC_EXECUTE_INDIRECT, ACCESS_COPY_SOURCE | ACCESS_INDIRECT_ARGUMENT];
 
     crate::rrraw::compat::flush_barriers(list);
+    crate::host::frame_compiler::mark_pod_fallback_reason(
+        list.id(),
+        crate::host::frame_compiler::PodFallbackReason::Other,
+    );
     list.mark_gpu_work();
     sources(
         [SYNC_EXECUTE_INDIRECT, SYNC_COMPUTE_SHADING], [ACCESS_INDIRECT_ARGUMENT, ACCESS_SHADER_RESOURCE],

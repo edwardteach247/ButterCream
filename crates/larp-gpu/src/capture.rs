@@ -1131,6 +1131,10 @@ pub(crate) fn draw_bytes(
             // them (cut above).
             crate::barriers::loom_work(list);
             list.mark_gpu_work();
+            crate::host::frame_compiler::mark_pod_fallback_reason(
+                list.id(),
+                crate::host::frame_compiler::PodFallbackReason::Other,
+            );
             unsafe { list.list.CopyBufferRegion(&bytes.buffer, slot * BYTES_SLOT, &buffer, offset, n) };
             Ok((slot, n, format!("{what}+{offset:#x}")))
         });
