@@ -79,7 +79,18 @@ pub fn install(blake3_hex: &str, base: usize) {
         tracing::info!("larp-native: standalone phone touchscreen mode initialized (F2 opens phone settings)");
     }
 
+    larp_hle::modules::gameinput::log_input_native_summary();
     start_panel_pump();
+}
+
+/// Emits the Stage 0 `input_native:` counter summary from `larp-hle`.
+pub fn log_input_summary() {
+    larp_hle::modules::gameinput::log_input_native_summary();
+}
+
+/// Current Stage 0 native input counter snapshot.
+pub fn input_native_snapshot() -> larp_hle::modules::gameinput::InputNativeSnapshot {
+    larp_hle::modules::gameinput::input_native_snapshot()
 }
 
 /// Forwards a window message to the `F2` Berry Espresso binding panel.
@@ -156,4 +167,19 @@ fn start_panel_pump() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_input_exposes_stage0_counter_snapshot() {
+        let snap = input_native_snapshot();
+        // `LARP_MOUSE_RAW_BATCH` defaults ON for 2-8 kHz mice unless explicitly disabled.
+        if std::env::var_os("LARP_MOUSE_RAW_BATCH").is_none() {
+            assert_eq!(snap.raw_batch_on, 1);
+        }
+        log_input_summary();
+    }
 }

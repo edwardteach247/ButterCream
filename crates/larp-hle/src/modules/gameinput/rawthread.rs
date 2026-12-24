@@ -295,14 +295,24 @@ impl RawBatch {
     }
 }
 
-/// Opt-in buffered raw mouse draining (`LARP_MOUSE_RAW_BATCH=1`, off by default).
+/// Buffered raw mouse draining (`LARP_MOUSE_RAW_BATCH`, default ON for 2-8 kHz mice;
+/// set `0|off|false|no` to disable).
 fn batch_wanted_of(given: Option<&str>) -> bool {
-    given.is_some_and(|v| v.trim() == "1")
+    !given.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
 }
 
 fn batch_wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| batch_wanted_of(std::env::var("LARP_MOUSE_RAW_BATCH").ok().as_deref()))
+}
+
+pub(super) fn raw_batch_enabled() -> bool {
+    batch_wanted()
 }
 
 /// Decode one record without treating a short header, keyboard, or HID packet as RAWMOUSE.
@@ -533,11 +543,16 @@ mod tests {
     }
 
     #[test]
-    fn raw_mouse_batch_is_opt_in_and_bounds_short_packets_and_count() {
-        assert!(!batch_wanted_of(None));
-        assert!(!batch_wanted_of(Some("0")));
-        assert!(!batch_wanted_of(Some("true")));
+    fn raw_mouse_batch_is_default_on_and_bounds_short_packets_and_count() {
+        assert!(batch_wanted_of(None));
+        assert!(batch_wanted_of(Some("")));
+        assert!(batch_wanted_of(Some("true")));
         assert!(batch_wanted_of(Some(" 1 ")));
+        assert!(!batch_wanted_of(Some("0")));
+        assert!(!batch_wanted_of(Some(" 0 ")));
+        assert!(!batch_wanted_of(Some("off")));
+        assert!(!batch_wanted_of(Some("FALSE")));
+        assert!(!batch_wanted_of(Some("no")));
 
         let mut short_header = [0u8; size_of::<RAWINPUTHEADER>() - 1];
         short_header.fill(0xff);

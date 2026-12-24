@@ -641,15 +641,34 @@ struct PromptMotion {
     counts: u32,
 }
 
+const CAMERA_MOTION_COUNTS: u32 = 4;
 const PROMPT_MOTION_COUNTS: u32 = 48;
 const PROMPT_MOTION_WINDOW: Duration = Duration::from_millis(250);
+static CAMERA_MOTION: Mutex<PromptMotion> = Mutex::new(PromptMotion {
+    since: None,
+    counts: 0,
+});
 static PROMPT_MOTION: Mutex<PromptMotion> = Mutex::new(PromptMotion {
     since: None,
     counts: 0,
 });
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MouseMotionClass {
+    None,
+    /// Sub-threshold tremor (`< 4` counts in 250 ms): ignored for vehicle
+    /// auto-center and camera/prompt device switching (`FN2-INP.1`).
+    MicroShake,
+    /// Deliberate slow mouse look (`>= 4` counts, `< 48` counts): updates
+    /// camera device and vehicle auto-center hold without stealing prompts.
+    CameraOnly,
+    /// Large sweep (`>= 48` counts): updates camera device, auto-center hold,
+    /// and button prompts.
+    CameraAndPrompt,
+}
+
 impl PromptMotion {
-    fn moved(&mut self, dx: i32, dy: i32, now: Instant) -> bool {
+    fn moved_with_threshold(&mut self, dx: i32, dy: i32, now: Instant, threshold: u32) -> bool {
         let step = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
         if step == 0 {
             return false;
@@ -663,12 +682,36 @@ impl PromptMotion {
                 self.counts = step;
             }
         }
-        if self.counts < PROMPT_MOTION_COUNTS {
+        if self.counts < threshold {
             return false;
         }
         self.since = None;
         self.counts = 0;
         true
+    }
+
+    #[cfg(test)]
+    fn moved(&mut self, dx: i32, dy: i32, now: Instant) -> bool {
+        self.moved_with_threshold(dx, dy, now, PROMPT_MOTION_COUNTS)
+    }
+}
+
+fn classify_mouse_motion(
+    camera: &mut PromptMotion,
+    prompt: &mut PromptMotion,
+    dx: i32,
+    dy: i32,
+    now: Instant,
+) -> MouseMotionClass {
+    if dx == 0 && dy == 0 {
+        return MouseMotionClass::None;
+    }
+    let cam = camera.moved_with_threshold(dx, dy, now, CAMERA_MOTION_COUNTS);
+    let prm = prompt.moved_with_threshold(dx, dy, now, PROMPT_MOTION_COUNTS);
+    match (cam, prm) {
+        (false, false) => MouseMotionClass::MicroShake,
+        (true, false) => MouseMotionClass::CameraOnly,
+        (_, true) => MouseMotionClass::CameraAndPrompt,
     }
 }
 
@@ -3002,15 +3045,29 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
 fn handle_relative_motion(dx: i32, dy: i32) {
     add_raw_motion(dx, dy);
     if dx != 0 || dy != 0 {
-        crate::vehicle::note_mouse_motion();
-        // Hysteresis (`39-larp-amd 3b762b7`): only deliberate mouse motion
-        // (>= 48 counts within 250 ms) takes prompts away from an active pad.
-        if PROMPT_MOTION
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .moved(dx, dy, Instant::now())
-        {
-            super::note_kb_mouse();
+        // Split camera-aim device from prompt-switch device (`FN2-INP.1`, `02-larpcity 27ca307b2`):
+        // 1-count micro-shakes never cancel controller vehicle auto-center or steal prompts,
+        // deliberate motion (>= 4 counts / 250 ms) flips camera control immediately, and only
+        // sweeps (>= 48 counts / 250 ms) switch button prompts to KB+M.
+        let now = Instant::now();
+        let class = {
+            let mut cam = CAMERA_MOTION.lock().unwrap_or_else(|e| e.into_inner());
+            let mut prm = PROMPT_MOTION.lock().unwrap_or_else(|e| e.into_inner());
+            classify_mouse_motion(&mut cam, &mut prm, dx, dy, now)
+        };
+        match class {
+            MouseMotionClass::None => {}
+            MouseMotionClass::MicroShake => {
+                super::note_vehicle_micro_shake_ignored();
+            }
+            MouseMotionClass::CameraOnly => {
+                super::note_camera_motion();
+                crate::vehicle::note_mouse_motion();
+            }
+            MouseMotionClass::CameraAndPrompt => {
+                super::note_kb_mouse();
+                crate::vehicle::note_mouse_motion();
+            }
         }
     }
     // Feed `larp-native` raw motion when active (for minigames, phone touch, steering, wheels).
@@ -5067,6 +5124,25 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     }
 
+    // Optional smooth keyboard vehicle throttle/brake ramp (`LARP_KB_THROTTLE_RAMP`, default off).
+    if let Some(ramp_ms) = crate::vehicle::kb_throttle_ramp_ms() {
+        static PEDALS: Mutex<(
+            crate::vehicle::ThrottleRampState,
+            crate::vehicle::ThrottleRampState,
+        )> = Mutex::new((
+            crate::vehicle::ThrottleRampState::default_const(),
+            crate::vehicle::ThrottleRampState::default_const(),
+        ));
+        let mut pedals = PEDALS.lock().unwrap_or_else(|e| e.into_inner());
+        if driving && !wheel_open && !map_open {
+            let t = super::now();
+            right_trigger = crate::vehicle::step_kb_throttle_ramp(&mut pedals.0, right_trigger, t, ramp_ms);
+            left_trigger = crate::vehicle::step_kb_throttle_ramp(&mut pedals.1, left_trigger, t, ramp_ms);
+        } else {
+            *pedals = Default::default();
+        }
+    }
+
     // `PEG-20`: Dedicated remappable `Seat::AircraftPilot` flight bindings.
     if flying {
         apply_flight_overrides(
@@ -5707,6 +5783,22 @@ mod tests {
         let mut m = PromptMotion { since: None, counts: 0 };
         assert_eq!((0..10).position(|i| m.moved(6, -2, at(20_000 + i))), Some(5));
         assert!(!m.moved(1, 1, at(20_010)));
+    }
+
+    #[test]
+    fn camera_vs_prompt_motion_ignores_1_count_micro_shake() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut cam = PromptMotion { since: None, counts: 0 };
+        let mut prm = PromptMotion { since: None, counts: 0 };
+        // Isolated 1-count tremors do NOT switch camera device or cancel auto-center.
+        assert_eq!(classify_mouse_motion(&mut cam, &mut prm, 1, 0, at(0)), MouseMotionClass::MicroShake);
+        assert_eq!(classify_mouse_motion(&mut cam, &mut prm, 0, -1, at(400)), MouseMotionClass::MicroShake);
+        assert_eq!(classify_mouse_motion(&mut cam, &mut prm, 0, 0, at(410)), MouseMotionClass::None);
+        // Deliberate slow look (4..47 counts) moves camera device without stealing prompts.
+        assert_eq!(classify_mouse_motion(&mut cam, &mut prm, 6, 0, at(1_000)), MouseMotionClass::CameraOnly);
+        // Large sweep (>= 48 counts) updates both camera and prompts.
+        assert_eq!(classify_mouse_motion(&mut cam, &mut prm, 50, 0, at(1_050)), MouseMotionClass::CameraAndPrompt);
     }
 
     #[test]
