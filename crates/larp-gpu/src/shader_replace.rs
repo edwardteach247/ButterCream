@@ -2723,7 +2723,12 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
         }
         4 => root(&host.root_srvs) && u8::try_from(register).is_ok_and(is_rtas_slot) == b.structure,
         7 => root(&host.root_uavs),
-        1 => b.space == SAMPLER_SPACE && (register as usize) < host.static_samplers.len(),
+        1 => {
+            (b.space == SAMPLER_SPACE && (register as usize) < host.static_samplers.len())
+                || (b.space == larp_shader::emit::GLOBAL_SAMPLER_SPACE
+                    && register < 32
+                    && (host.global_samplers_mask & (1u32 << register)) != 0)
+        }
         _ => false,
     }
 }
@@ -3902,6 +3907,7 @@ const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     // 0x8dd8_d739_047f_e557 retired: corrupted RT shader bins (water glints & dim reflections); native Rule::ConsoleBranches is clean
     0xa25e_d0e3_d4d5_21ba, // compute
     0xb8f3_f797_9d6b_bc50, // CS_WriteRasterClassificationResults (W9B-3)
+    0xc9da_71da_40af_2e28, // ptfx_CS_PreRenderSprite (wave-agnostic, 0 barriers, 16 skips restored)
     0xdf11_dcd0_12cd_7382, // TAA resolve (W9B-4)
     0xe71c_92f2_a86c_8760, // volumetric froxel march B (volumetric_froxel_march.hlsli, W9B-5)
     0xe9f0_44cc_2135_ac16, // volumetric fog upsample B (volumetric_fog_upsample.hlsli, W9B-4)
@@ -5507,5 +5513,43 @@ mod tests {
         assert_eq!(skip_raw_material_str("f0c91b4d2578f5bf", "compute"), expect_skip);
         assert!(!skip_raw_material_str("f0c91b4d2578f5bf", "pixel"));
         assert!(!skip_raw_material_str("0000000000000042", "compute"));
+    }
+
+    #[test]
+    fn declared_accepts_global_static_samplers_only_when_masked() {
+        let mut host = HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            user_data_reg: 0,
+            packed_t252: false,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            global_samplers_mask: 1u32 << 3,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            direct_constants: Vec::new(),
+        };
+        let b_s3 = Binding {
+            kind: 1,
+            space: larp_shader::emit::GLOBAL_SAMPLER_SPACE,
+            lower: 3,
+            upper: 3,
+            structure: false,
+        };
+        let b_s4 = Binding { lower: 4, upper: 4, ..b_s3 };
+        let b_s3_sp0 = Binding { space: SAMPLER_SPACE, ..b_s3 };
+        assert!(declared(&host, &b_s3, 3));
+        assert!(!declared(&host, &b_s4, 4));
+        assert!(!declared(&host, &b_s3_sp0, 3));
+        host.global_samplers_mask = 0;
+        assert!(!declared(&host, &b_s3, 3));
     }
 }
