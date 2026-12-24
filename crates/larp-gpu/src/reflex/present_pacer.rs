@@ -118,10 +118,14 @@ fn allow_waitable_on_tearing_for(env_on: bool, antilag_ready: bool) -> bool {
 }
 
 fn antilag_ready_live() -> bool {
-    matches!(
-        crate::antilag::panel_status(),
-        Some((crate::antilag::State::On | crate::antilag::State::Waiting, _))
-    )
+    crate::antilag::ready()
+}
+
+/// Effective flip queue depth target for Mode B (`UncappedRenderGate`).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn effective_queue_depth() -> usize {
+    crate::frame::cadence_engine::effective_flip_queue_depth()
 }
 
 /// Enables `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` (`SetMaximumFrameLatency(1)`)
@@ -134,7 +138,7 @@ pub(crate) fn allow_waitable_on_tearing() -> bool {
     if !env_on {
         return false;
     }
-    let antilag = antilag_ready_live();
+    let antilag = crate::antilag::suppresses_waitable_object() || antilag_ready_live();
     if antilag {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -502,9 +506,9 @@ impl PresentPacer {
 
         if decision.sleep_us > 0 {
             let _zone = larp_tracy::zone!("present_pacer: JIT GPU-tail sleep");
-            // V7-E5: replace coarse `std::thread::sleep` with high-resolution
-            // waitable timer (`CreateWaitableTimerExW`) + <=250 us spin tail.
-            const SPIN_LEAD_US: u64 = 250;
+            // V7-E5 / FN2-DSP.1: replace coarse `std::thread::sleep` with high-resolution
+            // waitable timer (`CreateWaitableTimerExW`) + <=200 us QPC spin tail.
+            const SPIN_LEAD_US: u64 = 200;
             let deadline = Instant::now() + Duration::from_micros(decision.sleep_us);
             if decision.sleep_us > SPIN_LEAD_US {
                 let coarse = Duration::from_micros(decision.sleep_us - SPIN_LEAD_US);
@@ -711,6 +715,10 @@ pub(crate) fn begin_render_gate(
     target_margin_us: u64,
 ) -> GateDecision {
     if !enabled() {
+        return GateDecision::default();
+    }
+    if !crate::frame::cadence_engine::allow_present_pacer_sleep() {
+        crate::frame::cadence_engine::note_double_sleep_prevented();
         return GateDecision::default();
     }
     PACER.begin_render_gate(

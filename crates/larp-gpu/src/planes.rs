@@ -65,6 +65,12 @@ float3 srgb_to_linear(float3 c) {
     float3 x = max(c, 0.0);
     return (x <= 0.04045) ? (x / 12.92) : pow((x + 0.055) / 1.055, 2.4);
 }
+// Bitwise IEEE-754 finite check (SM5/vkd3d safe, zero SM6 intrinsic).
+float3 bc_sanitize_finite3(float3 v) {
+    uint3 bits = asuint(v);
+    uint3 bad = ((bits & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
+    return float3(bad.x != 0u ? 0.0 : v.x, bad.y != 0u ? 0.0 : v.y, bad.z != 0u ? 0.0 : v.z);
+}
 float3 bt709_to_bt2020(float3 lin709) {
     return float3(
         0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
@@ -258,12 +264,12 @@ float4 composite(Corner c) : SV_Target {
     bool ui_linear_premul = (flags & 8u) != 0u;
     if (output_pq) {
         if (!ui_is_hdr) {
-            return float4(blend_sdr_ui_over_pq(ui, vid, exposure_mul, ui_linear_premul).rgb, 1.0);
+            return float4(blend_sdr_ui_over_pq(ui, float4(bc_sanitize_finite3(vid.rgb), vid.a), exposure_mul, ui_linear_premul).rgb, 1.0);
         }
-        float3 video_nits = pq_to_linear(vid.rgb) * exposure_mul;
-        float3 straight_pq = (ui.a > 1e-4) ? saturate(ui.rgb / ui.a) : float3(0.0, 0.0, 0.0);
+        float3 video_nits = pq_to_linear(bc_sanitize_finite3(vid.rgb)) * exposure_mul;
+        float3 straight_pq = (ui.a > 1e-4) ? saturate(bc_sanitize_finite3(ui.rgb) / ui.a) : float3(0.0, 0.0, 0.0);
         float3 ui_nits = pq_to_linear(straight_pq) * ui.a;
-        float3 out_nits = ui_nits + video_nits * (1.0 - ui.a);
+        float3 out_nits = bc_sanitize_finite3(ui_nits + video_nits * (1.0 - ui.a));
         return float4(linear_to_pq(out_nits), 1.0);
     }
     if (output_scrgb) {
@@ -866,6 +872,103 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+/// Kill-switch for native 2-plane UI + 3D HDR10/Ultrawide/FG compositor
+/// (`LARP_NATIVE_2PLANE=0` disables; default ON).
+fn parse_native_2plane(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+pub fn native_2plane_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_native_2plane(std::env::var("LARP_NATIVE_2PLANE").ok().as_deref());
+        if !on {
+            tracing::info!("planes: native 2-plane compositor disabled (LARP_NATIVE_2PLANE=0)");
+        }
+        on
+    })
+}
+
+/// Metadata describing one plane handed to `present` (`frame_end`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlaneMeta {
+    pub(crate) is_ui: bool,
+    pub(crate) is_hdr: bool,
+}
+
+/// Orders planes so the 3D world/video plane always renders first and UI planes
+/// composite over it, even when HDR `frame_end` delivers the interface plane first
+/// (`planes.rs:21`, `FN2-DSP.2`). Preserves relative order among multiple UI planes.
+pub(crate) fn order_plane_indices(planes: &[PlaneMeta], hdr_active: bool) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..planes.len()).collect();
+    if planes.len() >= 2 && (hdr_active || planes[0].is_ui) {
+        indices.sort_by_key(|&i| usize::from(planes[i].is_ui));
+    }
+    indices
+}
+
+/// Current cutscene letterbox blend probe (`0.0` none .. `1.0` full, `09-darner 3f015d91`).
+static LETTERBOX_PROBE: OnceLock<fn() -> f32> = OnceLock::new();
+
+/// Registers the retail `LETTERBOX_BLEND` (`0x98c_16cc`) probe for 21:9/32:9 side bars.
+#[allow(dead_code)]
+pub fn set_letterbox_probe(probe: fn() -> f32) {
+    let _ = LETTERBOX_PROBE.set(probe);
+}
+
+fn sanitize_letterbox_blend(v: f32) -> f32 {
+    if v.is_finite() && (0.0..=1.0).contains(&v) { v } else { 0.0 }
+}
+
+/// Current cutscene letterbox blend (`0.0..=1.0`), zero if unprobed or non-finite.
+pub(crate) fn letterbox_blend() -> f32 {
+    LETTERBOX_PROBE
+        .get()
+        .map_or(0.0, |probe| sanitize_letterbox_blend(probe()))
+}
+
+/// Whole-pixel strips left and right of a centered `width`-wide 16:9 UI plane.
+fn side_strips(vp: &D3D12_VIEWPORT, width: f32) -> Vec<RECT> {
+    let top = vp.TopLeftY.round() as i32;
+    let bottom = (vp.TopLeftY + vp.Height).round() as i32;
+    let full_left = vp.TopLeftX.round() as i32;
+    let full_right = (vp.TopLeftX + vp.Width).round() as i32;
+    let pad = (vp.Width - width) * 0.5;
+    if pad < 1.0 || bottom <= top {
+        return Vec::new();
+    }
+    let inner_left = (vp.TopLeftX + pad).round() as i32;
+    let inner_right = (vp.TopLeftX + vp.Width - pad).round() as i32;
+    let mut out = Vec::with_capacity(2);
+    if inner_left > full_left {
+        out.push(RECT { left: full_left, top, right: inner_left, bottom });
+    }
+    if full_right > inner_right {
+        out.push(RECT { left: inner_right, top, right: full_right, bottom });
+    }
+    out
+}
+
+/// Extends cutscene letterbox bars across 21:9/32:9 side strips (`r.height / 18 * blend`,
+/// matching RAGE's 80-of-1440 px 2:1 cutscene bars inside the 16:9 menu plane).
+fn letterbox_ends(strips: &[RECT], blend: f32) -> Vec<RECT> {
+    let b = sanitize_letterbox_blend(blend);
+    if b <= 0.0 {
+        return Vec::new();
+    }
+    strips
+        .iter()
+        .flat_map(|r| {
+            let deep = ((r.bottom - r.top) as f32 / 18.0 * b).round() as i32;
+            [RECT { bottom: r.top + deep, ..*r }, RECT { top: r.bottom - deep, ..*r }]
+        })
+        .filter(|r| r.bottom > r.top)
+        .collect()
+}
+
 /// Metadata for an overlay/UI plane drawn over the primary scene plane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct UiFlags {
@@ -923,7 +1026,11 @@ pub(crate) fn record_composite(
     {
         return false;
     }
-    record_draw(host, list, back, size, format, video, Some(ui), Paint::Composite, ui_flags)
+    let ok = record_draw(host, list, back, size, format, video, Some(ui), Paint::Composite, ui_flags);
+    if ok && native_2plane_enabled() && crate::hudless::two_plane_fg_or_warp_active() {
+        crate::hudless::note_two_plane_fg_frame();
+    }
+    ok
 }
 
 #[inline]
@@ -1191,6 +1298,15 @@ fn record_draw(
         });
         let (mut bar_u_scale, mut bar_v_scale) = (0.0f32, 0.0f32);
         if blend && fit_ui_aspect(size, video.0) {
+            let lb_blend = letterbox_blend();
+            if lb_blend > 0.0 && u64::from(size[0]) * 9 > u64::from(size[1]) * 16 {
+                // Tuck bars 2 px under the 16:9 plane edge to eliminate fractional-width seams (`09-darner 3f015d91`).
+                let inner_w = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+                let ends = letterbox_ends(&side_strips(&vp, (inner_w - 4.0).max(0.0)), lb_blend);
+                if !ends.is_empty() {
+                    list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], Some(&ends));
+                }
+            }
             if wide_bars_enabled() {
                 let src_desc = video.0.GetDesc();
                 (bar_u_scale, bar_v_scale) =
@@ -1370,5 +1486,46 @@ mod tests {
         // Lowered EV ignores the shoulder.
         assert_eq!(sdr_exposure_shoulder(0.8, 0.5, 1.0), 0.4);
         assert_eq!(SOURCE.matches("lin = lin * exposure_mul / (1.0 + k * lin);").count(), 2);
+    }
+
+    #[test]
+    fn planes_hdr_order_sorts_interface_first_back_to_video_first() {
+        let video = PlaneMeta { is_ui: false, is_hdr: true };
+        let ui = PlaneMeta { is_ui: true, is_hdr: false };
+        let ui2 = PlaneMeta { is_ui: true, is_hdr: true };
+        assert_eq!(order_plane_indices(&[video, ui], false), vec![0, 1]);
+        assert_eq!(order_plane_indices(&[ui, video], true), vec![1, 0]);
+        assert_eq!(order_plane_indices(&[ui, ui2, video], true), vec![2, 0, 1]);
+        assert_eq!(order_plane_indices(&[video], true), vec![0]);
+        assert!(parse_native_2plane(None));
+        assert!(parse_native_2plane(Some("1")));
+        assert!(!parse_native_2plane(Some("0")));
+        assert!(!parse_native_2plane(Some("off")));
+    }
+
+    #[test]
+    fn letterbox_ends_extend_cutscene_bars_on_21_9_and_32_9_and_zero_isfinite() {
+        let vp = D3D12_VIEWPORT { Width: 3440.0, Height: 1440.0, MaxDepth: 1.0, ..Default::default() };
+        let strips = side_strips(&vp, 2560.0);
+        let ends: Vec<_> = letterbox_ends(&strips, 1.0)
+            .iter()
+            .map(|r| (r.left, r.top, r.right, r.bottom))
+            .collect();
+        assert_eq!(
+            ends,
+            [(0, 0, 440, 80), (0, 1360, 440, 1440), (3000, 0, 3440, 80), (3000, 1360, 3440, 1440)]
+        );
+        let vp32 = D3D12_VIEWPORT { Width: 5120.0, Height: 1440.0, MaxDepth: 1.0, ..Default::default() };
+        let strips32 = side_strips(&vp32, 2560.0);
+        assert_eq!(letterbox_ends(&strips32, 1.0).len(), 4);
+        assert!(letterbox_ends(&strips, 0.0).is_empty());
+        assert!(letterbox_ends(&strips, f32::NAN).is_empty());
+        assert!(letterbox_ends(&[], 1.0).is_empty());
+        assert_eq!(sanitize_letterbox_blend(1.5), 0.0);
+        assert_eq!(sanitize_letterbox_blend(0.5), 0.5);
+        // Zero banned SM6 isfinite() in any HLSL string inside planes.rs!
+        assert!(!SOURCE.contains("isfinite"));
+        assert!(!OVERLAY_COMPOSITE_SOURCE.contains("isfinite"));
+        assert!(SOURCE.contains("bc_sanitize_finite3"));
     }
 }

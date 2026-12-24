@@ -59,6 +59,9 @@ static DISPLAY_QUERY_FAILED: AtomicBool = AtomicBool::new(false);
 /// initially applied and clears on the first present refresh so DWM latches
 /// PQ/scRGB metadata reliably after the first swap-chain flip.
 static STARTUP_REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+/// True once retail renderer init stage 2 (`0x1E7_77E0`) completes and HDR
+/// settings listeners are registered (`W18A-7 #7`, `L1-pengvin 2aba0df`).
+static STAGE2_CALIBRATION_READY: AtomicBool = AtomicBool::new(false);
 /// Latched `larp_shader::emit::hdr_join` settings (`W9D-15`, 0 SDR impact).
 static HDR_JOIN_LATCHED: OnceLock<(bool, bool, bool)> = OnceLock::new();
 /// Lock-free continuous world-draw tracker for startup HDR refresh (`01-vodka 1c0235c`).
@@ -110,6 +113,29 @@ pub(crate) fn note_world_draws(drawn: u64) -> bool {
 /// excluding menus and loading screens (`01-vodka 1c0235c`).
 pub fn world_drawn_for() -> Option<std::time::Duration> {
     WORLD_DRAWS.elapsed()
+}
+
+/// Marks renderer init stage 2 HDR calibration listeners ready (`W18A-7 #7`).
+/// Re-arms a one-shot swap-chain metadata refresh if HDR is already active so
+/// calibrated peak/paper-white metadata latches cleanly after the launch race.
+#[allow(dead_code)]
+pub fn mark_stage2_calibration_ready() {
+    if !STAGE2_CALIBRATION_READY.swap(true, Ordering::AcqRel) && hdr_active() {
+        STARTUP_REFRESH_PENDING.store(true, Ordering::Release);
+    }
+}
+
+/// True once renderer init stage 2 completed (`W18A-7 #7`).
+#[allow(dead_code)]
+pub fn stage2_calibration_ready() -> bool {
+    STAGE2_CALIBRATION_READY.load(Ordering::Acquire)
+}
+
+/// True when `frame_end` may hand the interface plane before the video plane
+/// (HDR output mode documented in `planes.rs:21`).
+#[allow(dead_code)]
+pub(crate) fn prefers_ui_plane_first_check() -> bool {
+    hdr_active()
 }
 
 /// Alias for [`hdr_active`] used by W3 startup HDR refresh callers (`01-vodka 1c0235c`).
@@ -942,5 +968,15 @@ mod tests {
         ] {
             assert!(status_text(HdrMode::Off, 0, Some(why), 203.0).contains(says), "{why:?}");
         }
+    }
+
+    #[test]
+    fn stage2_calibration_ready_transitions_once() {
+        STAGE2_CALIBRATION_READY.store(false, Ordering::Release);
+        assert!(!stage2_calibration_ready());
+        mark_stage2_calibration_ready();
+        assert!(stage2_calibration_ready());
+        mark_stage2_calibration_ready();
+        assert!(stage2_calibration_ready());
     }
 }

@@ -16,12 +16,15 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+pub(crate) mod cadence_engine;
 pub mod mip_limits;
 
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// The blocking flip event right before each present.
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -65,6 +68,18 @@ fn frame_wait_sleep_forced() -> bool {
 fn external_pacer_active() -> bool {
     if frame_wait_sleep_forced() || even_pacing() {
         return false;
+    }
+    let auth = cadence_engine::refresh_authority();
+    if matches!(
+        auth,
+        cadence_engine::CadenceAuthority::VendorLatencySdk
+            | cadence_engine::CadenceAuthority::FrameGenPaced
+            | cadence_engine::CadenceAuthority::TwoStageFlatLimiter
+    ) {
+        return true;
+    }
+    if cadence_engine::allows_render_gate_sleep(auth, crate::reflex::present_pacer::enabled()) {
+        return true;
     }
     if crate::framecap::is_pacing() {
         return true;
@@ -244,6 +259,7 @@ fn effective_interval(title_us: u32, cap_fps: u32) -> Duration {
 /// on Xbox Series S or `16_667` us on Series X).
 pub fn set_cap_fps(fps: u32) {
     CAP_FPS.store(fps, Ordering::Relaxed);
+    cadence_engine::clear_two_stage_gate();
     let interval = effective_interval(TITLE_US.load(Ordering::Relaxed), fps);
     let first = LAST
         .iter()
@@ -468,10 +484,15 @@ pub(crate) extern "system" fn wait(
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // Re-check `external_pacer` before snapshotting so a transition from an
     // external pacer back to `frame::wait()` rebases `CLOCK` atomically.
-    let probe_external = !even_pacing() && external_pacer_active();
+    let auth = cadence_engine::refresh_authority();
+    let two_stage_flip = kind == FLIP
+        && !even_pacing()
+        && !frame_wait_sleep_forced()
+        && cadence_engine::allows_two_stage_gate(auth);
+    let probe_external = !even_pacing() && !two_stage_flip && external_pacer_active();
     let (start, elapsed, interval, first, previous) = snapshot_clock(kind, probe_external);
     let even = origin && limit >= interval && even_pacing();
-    let external_pacer = !even && probe_external;
+    let external_pacer = !even && !two_stage_flip && probe_external;
     let Plan {
         tick,
         poll,
@@ -485,6 +506,9 @@ pub(crate) extern "system" fn wait(
         target: elapsed,
         planned: Duration::ZERO,
     });
+    if external_pacer && !poll && !planned.is_zero() {
+        cadence_engine::note_double_sleep_prevented();
+    }
     let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
     } else {
@@ -526,6 +550,21 @@ pub(crate) extern "system" fn wait(
             *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(chosen);
             res
         }
+    } else if two_stage_flip && !poll && hr == S_OK && !planned.is_zero() {
+        if let Some(release_at) =
+            cadence_engine::split_flip_deadline(Instant::now(), interval, start, target, planned)
+        {
+            if release_at > Instant::now() {
+                precise_sleep_until(release_at)
+            } else {
+                (Duration::ZERO, Duration::ZERO)
+            }
+        } else if let Some(deadline) = start.checked_add(target) {
+            precise_sleep_until(deadline)
+        } else {
+            hr = TIMEOUT;
+            (Duration::ZERO, Duration::ZERO)
+        }
     } else if planned.is_zero() {
         (Duration::ZERO, Duration::ZERO)
     } else if let Some(deadline) = start.checked_add(target) {
@@ -556,7 +595,9 @@ pub(crate) extern "system" fn wait(
         // V5-A6: Under uncapped tearing when GPU-bound (`frame_ahead == 0`) and
         // neither waitable swapchain nor Reflex sleep is pacing, ensure at most
         // one uncompleted present is queued ahead of frame origin.
-        crate::host::wait_frame_origin_fence_gate();
+        if cadence_engine::allow_present_pacer_sleep() {
+            crate::host::wait_frame_origin_fence_gate();
+        }
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // Wave B.2 (Wall V2-12): offload periodic `old_pool_tick`/`pressure_tick`

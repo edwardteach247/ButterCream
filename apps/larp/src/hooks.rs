@@ -670,21 +670,71 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
 /// `UI_POOL` offset/budget reference; avoids allocator OOM on Series S target layout).
 const UI_POOL_FLOOR_SERIES_S_LOW: u32 = 0x0520_0000;
 
+/// Retail `1.0.2.1` cutscene letterbox blend factor (`0.0..=1.0`, `09-darner 3f015d91`).
+#[allow(dead_code)]
+pub const LETTERBOX_BLEND_RVA: usize = crate::letterbox::LETTERBOX_BLEND_RVA;
+
 /// Effective UI memory pool size for `(w, h)`, enforcing `>= 82 MiB` when
 /// Series S or Low presets run on 4K output.
 pub(crate) fn effective_ui_pool_bytes(series_s: bool, low_preset: bool, (w, h): (u32, u32)) -> u32 {
+    effective_ui_pool_bytes_for_mode(series_s, low_preset, false, (w, h))
+}
+
+/// Effective UI memory pool size including the `FN2-DSP.2` / `W18A-7 #4`
+/// (`50-larp-nerr 0d72247`) override: allocates the full `128 MiB` 2-plane pool
+/// at Series X `(3840, 2160)` whenever 2-plane UI is active (HDR, `LARP_SM86_HUD=1`,
+/// FG, or `LARP_UW_MAP=plane`).
+pub(crate) fn effective_ui_pool_bytes_for_mode(
+    series_s: bool,
+    low_preset: bool,
+    two_plane_4k: bool,
+    (w, h): (u32, u32),
+) -> u32 {
     let base = ui_pool_bytes_for(w, h);
-    if (series_s || low_preset) && (w, h) == (3840, 2160) {
+    if !series_s && two_plane_4k && (w, h) == (3840, 2160) {
+        base.max(ui_pool_bytes_with_interface_plane(w, h))
+    } else if (series_s || low_preset) && (w, h) == (3840, 2160) {
         base.max(UI_POOL_FLOOR_SERIES_S_LOW)
     } else {
         base
     }
 }
 
+fn two_plane_ui_pool_needed((w, h): (u32, u32)) -> bool {
+    if !env_on_unless_zero("LARP_NATIVE_2PLANE") {
+        return false;
+    }
+    let hdr = std::env::var("LARP_HDR")
+        .or_else(|_| std::env::var("DARNER_HDR"))
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes" | "hdr10" | "pq" | "scrgb"
+            )
+        });
+    let sm86_hud = std::env::var("LARP_SM86_HUD")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
+    let fg = std::env::var("LARP_FRAME_GENERATOR").ok().is_some_and(|v| {
+        let t = v.trim().to_ascii_lowercase();
+        !t.is_empty() && !matches!(t.as_str(), "0" | "off" | "none" | "false")
+    }) || std::env::var("LARP_SLFG")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
+    let uw_plane = crate::letterbox::parse_uw_map_mode(std::env::var("LARP_UW_MAP").ok().as_deref())
+        == crate::letterbox::UwMapMode::Plane
+        && crate::letterbox::uw_map_plane_size((w, h), true, true, false, crate::letterbox::UwMapMode::Plane)
+            .is_some();
+    hdr || sm86_hud || fg || uw_plane
+}
+
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
 /// pool sizes in the retail build when a custom output resolution is requested,
 /// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
-/// Also enforces `>= 0x0520_0000` (`82 MiB`) for Series S / Low presets at 4K.
+/// Also enforces `>= 0x0520_0000` (`82 MiB`) for Series S / Low presets at 4K,
+/// and `128 MiB` at Series X `(3840, 2160)` when 2-plane UI is active
+/// (`W18A-7 #4`, `50-larp-nerr 0d72247`).
 pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
     const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
@@ -693,11 +743,15 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
         return;
     }
     let low_preset = larp_hle::settings::low_preset();
+    let two_plane_4k = !series_s && two_plane_ui_pool_needed((w, h));
+    let uw_budget = crate::letterbox::approved_uw_map_budget().map_or(0, |(_, b)| b);
     let base_pool = ui_pool_bytes_for(w, h);
-    let pool = effective_ui_pool_bytes(series_s, low_preset, (w, h));
+    let pool = effective_ui_pool_bytes_for_mode(series_s, low_preset, two_plane_4k, (w, h)).max(uw_budget);
     let floored = pool > base_pool;
-    // Stock Series X @ 3840x2160 (legacy flag 0, non-Low) and Stock Series S @ 1920x1080 need no patch.
-    if (!series_s && !floored && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
+    // Stock Series X @ 3840x2160 (legacy flag 0, non-Low, 2-plane inactive) and Stock Series S @ 1920x1080 need no patch.
+    if (!series_s && !floored && !two_plane_4k && (w, h) == (3840, 2160))
+        || (series_s && (w, h) == (1920, 1080))
+    {
         larp_hle::dlss::render_pools_ready(w, h);
         return;
     }
@@ -791,6 +845,10 @@ mod ui_pool_tests {
         assert_eq!(super::effective_ui_pool_bytes(true, true, (3840, 2160)), 0x0520_0000);
         assert_eq!(super::effective_ui_pool_bytes(true, false, (2560, 1440)), 0x05E0_0000);
         assert_eq!(super::effective_ui_pool_bytes(true, false, (1280, 720)), 0x0480_0000);
+        // W18A-7 #4: 2-plane UI at Series X 4K allocates 128 MiB pool.
+        assert_eq!(super::effective_ui_pool_bytes_for_mode(false, false, true, (3840, 2160)), 128 << 20);
+        assert_eq!(super::effective_ui_pool_bytes_for_mode(false, false, false, (3840, 2160)), 64 << 20);
+        assert_eq!(super::effective_ui_pool_bytes_for_mode(true, false, true, (3840, 2160)), 0x0520_0000);
     }
 
     #[test]
@@ -4108,11 +4166,26 @@ pub fn phone_exposure(blake3_hex: &str, base: usize) {
     tracing::info!("hook: phone modifier keeps auto-exposure easing (LARP_PHONE_EXPOSURE=0 disables)");
 }
 
-/// Delays saved settings pending-apply (`+0xCAB468`/`+0x2246720`) up to 20 s until
-/// renderer init (`+0x1E777E0`) completes stage 2 so saved HDR calibration lands
-/// on startup (`W14A-15`, `46-ravana` `40839118`, GPL-3.0-or-later). Only active
-/// when `LARP_HDR` / `DARNER_HDR` opts into HDR (SDR never stalls). Opt out: `LARP_HDR_CALIBRATION=0`.
+/// Delays saved settings pending-apply (`+0xCAB420`/`+0xCAB468`/`+0x2246720`)
+/// up to 20 s until renderer init (`+0x1E777E0`) completes stage 2 so saved HDR
+/// calibration lands on startup (`W14A-15`, `46-ravana` `40839118`; `W18A-7 #7`,
+/// `L1-pengvin` `2aba0df` non-`Hufflez` `hk_update` stage-2 deferral).
+/// Only active when `LARP_HDR` / `DARNER_HDR` opts into HDR (SDR never stalls).
+/// Opt out: `LARP_HDR_CALIBRATION=0`.
+static HDR_CALIB_HELD_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static HDR_CALIB_READY: AtomicBool = AtomicBool::new(false);
+
+/// True while a saved HDR settings block is being deferred until renderer init
+/// stage 2 registers its listeners (`W18A-7 #7`).
+#[allow(dead_code)]
+pub fn hdr_calibration_holding() -> bool {
+    HDR_CALIB_HELD_SINCE.get().is_some() && !HDR_CALIB_READY.load(Ordering::Acquire)
+}
+
 pub fn hdr_calibration_delay(blake3_hex: &str, base: usize) {
+    const UPDATE: usize = 0xCA_B420;
+    const UPDATE_CODE: [u8; 5] = [0x56, 0x48, 0x83, 0xEC, 0x20];
+    const OFF_PENDING_FLAG: usize = 0x2488;
     const CALL: usize = 0xCA_B468;
     const CALL_CODE: [u8; 5] = [0xE8, 0xB3, 0xB2, 0x59, 0x01];
     const CLEAR: usize = 0xCA_B46D;
@@ -4129,31 +4202,54 @@ pub fn hdr_calibration_delay(blake3_hex: &str, base: usize) {
     const LISTENERS_STAGE: u32 = 2;
     const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
+    static UPDATE_AT: AtomicUsize = AtomicUsize::new(0);
     static INIT_AT: AtomicUsize = AtomicUsize::new(0);
     static PENDING_AT: AtomicUsize = AtomicUsize::new(0);
     static HOLDING: AtomicBool = AtomicBool::new(false);
-    static READY: AtomicBool = AtomicBool::new(false);
-    static HELD_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static HELD_NOW: AtomicBool = AtomicBool::new(false);
     static APPLIED_TOLD: AtomicBool = AtomicBool::new(false);
 
+    extern "system" fn update_hook(manager: usize) -> u64 {
+        let orig: extern "system" fn(usize) -> u64 =
+            unsafe { std::mem::transmute(UPDATE_AT.load(Ordering::Acquire)) };
+        let ans = orig(manager);
+        if HELD_NOW.swap(false, Ordering::AcqRel) && manager > 0x10000 {
+            // Re-raise pending flag after `SettingsManager::update` returns so no
+            // concurrent worker can observe a cleared flag before stage 2 returns.
+            // SAFETY: `manager` passed validation in `pending_hook`; `OFF_PENDING_FLAG`
+            // is the title SettingsManager's pending byte.
+            unsafe { ((manager + OFF_PENDING_FLAG) as *mut u8).write_volatile(1) };
+        }
+        ans
+    }
+
     extern "system" fn pending_hook(manager: usize) -> u64 {
-        let since = HELD_SINCE.get().map(std::time::Instant::elapsed);
-        let ready = READY.load(Ordering::Acquire);
-        if HOLDING.load(Ordering::Acquire)
-            && !ready
-            && since.is_none_or(|elapsed| elapsed < HOLD_LIMIT)
-        {
-            if since.is_none() {
-                let _ = HELD_SINCE.set(std::time::Instant::now());
-                tracing::info!("hook: holding pending HDR settings block until renderer init stage 2");
-            }
-            return 1;
-        }
-        if since.is_some() && !APPLIED_TOLD.swap(true, Ordering::Relaxed) {
-            tracing::info!(listeners = ready, "hook: applying held HDR settings block");
-        }
         let orig: extern "system" fn(usize) -> u64 =
             unsafe { std::mem::transmute(PENDING_AT.load(Ordering::Acquire)) };
+        if manager <= 0x10000 {
+            return orig(manager);
+        }
+        let since = HDR_CALIB_HELD_SINCE.get().map(std::time::Instant::elapsed);
+        let ready = HDR_CALIB_READY.load(Ordering::Acquire);
+        if HOLDING.load(Ordering::Acquire) && !ready {
+            if since.is_none_or(|elapsed| elapsed < HOLD_LIMIT) {
+                if since.is_none() {
+                    let _ = HDR_CALIB_HELD_SINCE.set(std::time::Instant::now());
+                    tracing::info!("hook: holding pending HDR settings block until renderer init stage 2");
+                }
+                HELD_NOW.store(true, Ordering::Release);
+                return 1;
+            }
+            // Latch ready on timeout so later frames never re-enter hold checks.
+            HDR_CALIB_READY.store(true, Ordering::Release);
+            tracing::warn!("hook: renderer init stage 2 did not finish in 20s; applying held HDR settings");
+        }
+        if since.is_some() && !APPLIED_TOLD.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                listeners = HDR_CALIB_READY.load(Ordering::Acquire),
+                "hook: applying held HDR settings block"
+            );
+        }
         let _ = orig(manager);
         0
     }
@@ -4162,9 +4258,9 @@ pub fn hdr_calibration_delay(blake3_hex: &str, base: usize) {
         let orig: extern "system" fn(u32) -> u64 =
             unsafe { std::mem::transmute(INIT_AT.load(Ordering::Acquire)) };
         let ans = orig(stage);
-        if stage == LISTENERS_STAGE && !READY.swap(true, Ordering::AcqRel) {
+        if stage == LISTENERS_STAGE && !HDR_CALIB_READY.swap(true, Ordering::AcqRel) {
             tracing::info!(
-                held = HELD_SINCE.get().is_some(),
+                held = HDR_CALIB_HELD_SINCE.get().is_some(),
                 "hook: renderer init stage 2 registered HDR settings listeners"
             );
         }
@@ -4186,7 +4282,8 @@ pub fn hdr_calibration_delay(blake3_hex: &str, base: usize) {
     {
         return;
     }
-    let sites: [(usize, &[u8]); 4] = [
+    let sites: [(usize, &[u8]); 5] = [
+        (UPDATE, &UPDATE_CODE),
         (CALL, &CALL_CODE),
         (CLEAR, &CLEAR_CODE),
         (PENDING, &PENDING_CODE),
@@ -4204,10 +4301,20 @@ pub fn hdr_calibration_delay(blake3_hex: &str, base: usize) {
             return;
         }
     }
+    // Hook order matches `L1-pengvin`: `update` first so no block is held without
+    // flag preservation, then `init`, then `pending_apply`.
+    if let Err(e) = unsafe {
+        larp_loader::detour(base + UPDATE, &UPDATE_CODE, &[], update_hook as *const () as usize, &UPDATE_AT)
+    } {
+        HDR_CALIB_READY.store(true, Ordering::Release);
+        tracing::warn!(error = %e, "hook: HDR calibration UPDATE detour failed");
+        return;
+    }
     // SAFETY: exact verified prologue bytes with zero RIP-relative operands.
     if let Err(e) = unsafe {
         larp_loader::detour(base + INIT, &INIT_START, &[], init_hook as *const () as usize, &INIT_AT)
     } {
+        HDR_CALIB_READY.store(true, Ordering::Release);
         tracing::warn!(error = %e, "hook: HDR calibration INIT detour failed");
         return;
     }
@@ -4220,15 +4327,19 @@ pub fn hdr_calibration_delay(blake3_hex: &str, base: usize) {
             &PENDING_AT,
         )
     } {
+        HDR_CALIB_READY.store(true, Ordering::Release);
         tracing::warn!(error = %e, "hook: HDR calibration PENDING detour failed");
         return;
     }
     match unsafe { larp_loader::patch(base + CLEAR, &CLEAR_CODE, &ANSWER_KEPT) } {
         Ok(()) => {
             HOLDING.store(true, Ordering::Release);
-            tracing::info!("hook: HDR calibration delay placed (LARP_HDR_CALIBRATION=0 disables)");
+            tracing::info!("hook: HDR calibration delay + hk_update deferral placed (LARP_HDR_CALIBRATION=0 disables)");
         }
-        Err(e) => tracing::warn!(error = %e, "hook: HDR calibration CLEAR patch failed"),
+        Err(e) => {
+            HDR_CALIB_READY.store(true, Ordering::Release);
+            tracing::warn!(error = %e, "hook: HDR calibration CLEAR patch failed");
+        }
     }
 }
 

@@ -50,21 +50,72 @@ fn init_enabled(state: &AtomicU8) -> bool {
     !off
 }
 
+#[inline(always)]
+pub(crate) fn two_plane_fg_or_warp_active() -> bool {
+    crate::dlssfg::generated_each() != 0
+        || ((crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready()))
+            && crate::dlssfg::asked_count() != 0)
+        || crate::xefg::presents()
+        || crate::framewarp::wants_inputs()
+}
+
 /// Whether draws are looked at for the colour without the interface:
-/// frame generation is on (`crate::dlssfg`), or `LARP_CAPTURE_HUDLESS=1`
-/// requested pre-UI checkpoint captures, and the capture has not been
-/// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
-/// detection ever misbehaves on a machine: frame generation then works
-/// exactly as it did before this capture existed).
+/// frame generation is on (`crate::dlssfg`), Reflex 2 Frame Warp wants clean
+/// pre-UI inputs in 2-plane mode, or `LARP_CAPTURE_HUDLESS=1` requested pre-UI
+/// checkpoint captures, and `LARP_FG_HUDLESS=0` did not disable it.
 #[inline(always)]
 pub(crate) fn wanted() -> bool {
     static STATE: AtomicU8 = AtomicU8::new(0);
     let s = STATE.load(Ordering::Relaxed);
     let on = if s != 0 { s == 2 } else { init_enabled(&STATE) };
-    on && (crate::dlssfg::generated_each() != 0
-        || ((crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready()))
-            && crate::dlssfg::asked_count() != 0)
+    on && (two_plane_fg_or_warp_active()
+        || (crate::planes::native_2plane_enabled() && TWO_PLANE_ACTIVE.load(Ordering::Relaxed))
         || crate::screenshot::hudless_checkpoint())
+}
+
+static TWO_PLANE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TWO_PLANE_FG_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Records one 2-plane frame where clean pre-UI `plane 0` feeds FG / Reflex 2
+/// Frame Warp and un-interpolated `plane 1` composites post-FG (`FN2-DSP.2`).
+#[inline]
+pub(crate) fn note_two_plane_fg_frame() {
+    TWO_PLANE_ACTIVE.store(true, Ordering::Release);
+    TWO_PLANE_FG_FRAMES.fetch_add(1, Ordering::Relaxed);
+    crate::frame::cadence_engine::note_two_plane_fg_frame();
+}
+
+/// Total 2-plane FG/Frame-Warp frames served with clean pre-UI `plane 0`.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn two_plane_fg_frames() -> u64 {
+    TWO_PLANE_FG_FRAMES.load(Ordering::Relaxed)
+}
+
+/// Pure helper deciding whether 2-plane `plane 0` can directly serve as the
+/// clean pre-UI HUD-less buffer (bypassing `INTERFACE_COMPOSITE` copy).
+#[inline]
+const fn can_expose_plane0(native_2plane: bool, has_ui_plane: bool) -> bool {
+    native_2plane && has_ui_plane
+}
+
+/// Automatically exposes clean pre-UI `plane 0` to FG / Reflex 2 Frame Warp
+/// whenever 2-plane mode is active (`LARP_NATIVE_2PLANE=0` kill-switch).
+#[allow(dead_code)]
+pub(crate) fn presented_plane0(plane0: &ID3D12Resource, has_ui_plane: bool) -> Option<ID3D12Resource> {
+    if !can_expose_plane0(crate::planes::native_2plane_enabled(), has_ui_plane) {
+        return presented(plane0);
+    }
+    let addr = plane0.as_raw() as usize;
+    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == addr) {
+        SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()]
+            .store(addr, Ordering::Relaxed);
+    }
+    TWO_PLANE_ACTIVE.store(true, Ordering::Release);
+    if two_plane_fg_or_warp_active() {
+        note_two_plane_fg_frame();
+    }
+    Some(plane0.clone())
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -390,6 +441,7 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
             again = take(HUD_AGAIN),
             others = take(HUD_OTHERS),
             busy = take(HUD_BUSY),
+            two_plane_fg_frames = TWO_PLANE_FG_FRAMES.load(Ordering::Relaxed),
             "frame generation: hudless copies, last ten seconds"
         );
     }
@@ -425,5 +477,16 @@ mod tests {
     fn submitted_zero_and_flag_reset_stay_consistent() {
         submitted(0);
         assert_eq!(HUD_SUBMITTED_ANY.load(Ordering::Acquire), !lock(&HUD_SUBMITTED).is_empty());
+    }
+
+    #[test]
+    fn two_plane_plane0_exposure_respects_kill_switch_and_counts_frames() {
+        assert!(!can_expose_plane0(false, false));
+        assert!(!can_expose_plane0(false, true));
+        assert!(!can_expose_plane0(true, false));
+        assert!(can_expose_plane0(true, true));
+        let before = two_plane_fg_frames();
+        note_two_plane_fg_frame();
+        assert_eq!(two_plane_fg_frames(), before + 1);
     }
 }

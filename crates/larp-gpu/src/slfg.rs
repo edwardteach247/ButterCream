@@ -1141,8 +1141,61 @@ const NEVER_ON_AFTER: u32 = 600;
 /// Continuous unfocused duration without generated frames before giving way (`26-mandy 8c0474df7`).
 const UNFOCUSED_GIVE_UP: Duration = Duration::from_secs(30);
 
+/// Holds Streamline frame generation off immediately when another window owns
+/// foreground focus, requiring two consecutive foreground presents before re-arming
+/// so Alt-Tab transitions do not flicker (`W18A-7 #3`, `09-darner c63a5cb8`).
+/// Retains `DLSSG_RETAIN_RESOURCES_WHEN_OFF` across normal menus/background pauses,
+/// dropping it only after a prior `RESULT_WARN_OUT_OF_VRAM` warning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FocusGate {
+    held: bool,
+    returning: bool,
+    pressure: bool,
+}
+
+impl FocusGate {
+    fn update(&mut self, foreground: bool) -> bool {
+        if !foreground {
+            self.held = true;
+            self.returning = false;
+        } else if self.held {
+            self.held = !self.returning;
+            self.returning = self.held;
+        }
+        self.held
+    }
+
+    fn retain(&self, enabling: bool) -> bool {
+        enabling || !self.held || !self.pressure
+    }
+}
+
+fn focus_gate_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FG_FOCUS_GATE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn process_has_foreground() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    if crate::host::on_wine() {
+        return true;
+    }
+    let mut pid = 0u32;
+    // SAFETY: queries only the foreground window's owning PID into a live stack u32.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid == std::process::id()
+}
+
 #[derive(Default)]
 struct State {
+    /// Immediate focus pause with 2-frame foreground re-arm (`W18A-7 #3`).
+    focus: FocusGate,
+    /// True while Streamline holds DLSS-G allocations (active or retained across off).
+    retained: bool,
     /// Frame generation on, and the frames generated to each it was asked.
     on: bool,
     generated: u32,
@@ -1521,17 +1574,36 @@ pub(crate) fn before_present(
     }
     let Some(functions) = FUNCTIONS.get() else { return };
     PRESENTS.fetch_add(1, Relaxed);
-    let wanted = if crate::dlssfg::dlss_chosen() { crate::dlssfg::asked_count() } else { 0 };
+    let requested = if crate::dlssfg::dlss_chosen() { crate::dlssfg::asked_count() } else { 0 };
+    let front = requested == 0 || !focus_gate_enabled() || process_has_foreground();
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.get_or_insert_with(State::default);
+    let was_held = state.focus.held;
+    let held = state.focus.update(front);
+    state.unfocused = !front;
+    crate::frame::cadence_engine::set_focus_fg_paused(held);
+    if held != was_held {
+        tracing::info!(
+            held,
+            pressure = state.focus.pressure,
+            "Streamline: FocusGate paused/resumed frame generation"
+        );
+    }
+    let wanted = if held { 0 } else { requested };
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
-        if wanted != 0 {
+        if requested != 0 && !held {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
         switch(functions, state, false, wanted, size, format);
         drop(guard);
-        note_why(if wanted == 0 { PresentWhy::NotAsked } else { PresentWhy::NoReflexFrame });
+        note_why(if requested == 0 {
+            PresentWhy::NotAsked
+        } else if held {
+            PresentWhy::Held
+        } else {
+            PresentWhy::NoReflexFrame
+        });
         return;
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
@@ -1640,16 +1712,24 @@ fn switch(
     };
     let max_gen = crate::dlssfg::cap_generated(crate::dlssfg::Generator::Dlss, max_gen);
     let generated = if on { crate::mfg_unlock::allowed(wanted.min(max_gen)) } else { 0 };
+    let base_retain = retain_when_off_flags() != 0;
+    let retain = base_retain && state.focus.retain(on);
+    let release_now = !on && !retain && state.retained;
     if on == state.on
         && generated == state.generated
         && format_u32 == state.last_format
         && size == state.last_size
+        && !release_now
     {
         return;
     }
     let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
     options.num_frames_to_generate = generated.max(1);
-    options.flags = if restart { 0 } else { retain_when_off_flags() };
+    options.flags = if restart || !retain {
+        0
+    } else {
+        abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF
+    };
     options.num_back_buffers = buffers();
     options.color_width = size[0];
     options.color_height = size[1];
@@ -1661,9 +1741,16 @@ fn switch(
     let code = unsafe { set_options(&viewport, &options) };
     state.last_set = code;
     SET_CODE.store(code, Relaxed);
+    if !on && !retain && code == abi::RESULT_OK {
+        state.focus.pressure = false;
+        state.retained = false;
+        tracing::info!("Streamline: background FG off dropped DLSSG_RETAIN_RESOURCES_WHEN_OFF after VRAM warning");
+    }
+    state.focus.pressure |= code == abi::RESULT_WARN_OUT_OF_VRAM;
     tracing::info!(
         on,
         restart,
+        retain,
         times = if on { generated + 1 } else { 1 },
         format = format_u32,
         code,
@@ -1676,6 +1763,9 @@ fn switch(
         }
         state.on = on;
         state.generated = generated;
+        if on || retain {
+            state.retained = true;
+        }
         state.last_format = format_u32;
         state.last_size = size;
         if !on {
@@ -1706,6 +1796,9 @@ pub(crate) fn after_present(swap_chain: &IDXGISwapChain3) {
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
     if code == abi::RESULT_WARN_OUT_OF_VRAM {
+        if let Some(s) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            s.focus.pressure = true;
+        }
         once!(
             warn,
             estimated_vram_mb = state.estimated_vram_usage_in_bytes >> 20,
@@ -2297,5 +2390,27 @@ mod slfg_stability_tests {
         assert!(!default_backend_streamline(true, true, Some("ngx")));
         assert!(default_backend_streamline(false, false, Some("streamline")));
         assert!(default_backend_streamline(false, false, Some("SL")));
+    }
+
+    #[test]
+    fn focus_gate_pauses_immediately_rearms_in_two_frames_and_reclaims_only_on_vram_pressure() {
+        let mut gate = FocusGate::default();
+        assert!(!gate.update(true));
+        // Backgrounding pauses immediately; allocations remain retained without VRAM pressure.
+        assert!(gate.update(false));
+        assert!(gate.retain(false));
+        // After RESULT_WARN_OUT_OF_VRAM, background off drops DLSSG_RETAIN_RESOURCES_WHEN_OFF.
+        gate.pressure = true;
+        assert!(!gate.retain(false));
+        // Foreground enable always keeps retain enabled.
+        assert!(gate.retain(true));
+        // 1st foreground present keeps FG paused while starting re-arm.
+        assert!(gate.update(true));
+        // Bouncing back unfocused resets the 2-frame re-arm counter.
+        assert!(gate.update(false));
+        assert!(gate.update(true));
+        // 2nd consecutive foreground present resumes FG.
+        assert!(!gate.update(true));
+        assert!(gate.retain(false));
     }
 }

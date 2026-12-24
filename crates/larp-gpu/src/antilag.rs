@@ -511,6 +511,36 @@ pub fn panel_status() -> Option<(State, u64)> {
     }
 }
 
+/// True when AMD Anti-Lag 2 is initialized and actively pacing or armed.
+pub fn ready() -> bool {
+    matches!(panel_status(), Some((State::On | State::Waiting, _)))
+}
+
+fn no_waitable_env_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_ANTILAG_NO_WAITABLE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[inline]
+const fn suppresses_waitable_for(al_ready: bool, env_no_waitable: bool) -> bool {
+    al_ready && env_no_waitable
+}
+
+/// True when `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` should be omitted
+/// because AMD Anti-Lag 2 owns latency pacing (`HA-PF8 #2`, `66-native 49bf62b3`).
+/// Opt out via `LARP_ANTILAG_NO_WAITABLE=0`.
+pub fn suppresses_waitable_object() -> bool {
+    let omit = suppresses_waitable_for(ready(), no_waitable_env_on());
+    if omit {
+        crate::frame::cadence_engine::note_al2_waitable_omitted();
+    }
+    omit
+}
+
 fn status_for(
     hooked: bool,
     wanted: bool,
@@ -689,5 +719,13 @@ mod tests {
         assert_eq!(hr, S_OK);
         assert!(enabled.load(Relaxed));
         assert_eq!(refusal.lock().unwrap().count, 0);
+    }
+
+    #[test]
+    fn suppresses_waitable_object_only_when_ready_and_not_opted_out() {
+        assert!(!suppresses_waitable_for(false, false));
+        assert!(!suppresses_waitable_for(false, true));
+        assert!(!suppresses_waitable_for(true, false));
+        assert!(suppresses_waitable_for(true, true));
     }
 }
