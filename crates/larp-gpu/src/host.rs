@@ -19920,6 +19920,8 @@ fn late_line(frames: f64) {
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     let mut index: FastMap<usize, usize> = FastMap::default();
+    let mut declared_total = 0u64;
+    let audit_on = crate::shadow::readback_audit_enabled();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
         let range = (address, address + len);
         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -19927,11 +19929,19 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             let ranges = &mut back[pos].1;
             if !ranges.contains(&range) {
                 ranges.push(range);
+                declared_total += 1;
+                if audit_on {
+                    crate::shadow::audit_declared_write(shadow, len);
+                }
             }
         } else {
             let pos = back.len();
             index.insert(key, pos);
             back.push((shadow.clone(), vec![range]));
+            declared_total += 1;
+            if audit_on {
+                crate::shadow::audit_declared_write(shadow, len);
+            }
         }
     };
     for list in runs {
@@ -19957,6 +19967,9 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
                 add(shadow, *address, *len);
             }
         }
+    }
+    if declared_total > 0 {
+        crate::shadow::note_declared_writes(declared_total);
     }
     back
 }
