@@ -954,85 +954,177 @@ pub mod chase_lev {
         let _ = super::timer::global().schedule_periodic(name, interval, move || cb());
     }
 
-    /// Registers the unified Frame/Background Chase-Lev pools and shared timer
-    /// wheel with `larp-gpu` and `larp-hle` (zero threads when disabled) and
-    /// schedules 5 s pool telemetry on the shared timer wheel.
-    pub fn install_global_hooks() {
-        if !crate::thread_policy::chase_lev_pool_enabled() {
-            return;
+    fn hook_schedule_once(
+        name: &'static str,
+        delay: std::time::Duration,
+        cb: Box<dyn FnOnce() + Send + 'static>,
+    ) {
+        let _ = super::timer::global().schedule_once(name, delay, cb);
+    }
+
+    /// Counts live OS threads belonging to the current process via ToolHelp32
+    /// without adding extra Cargo features (`kernel32.dll`).
+    fn live_process_thread_count() -> usize {
+        #[repr(C)]
+        struct ThreadEntry32 {
+            dw_size: u32,
+            cnt_usage: u32,
+            th32_thread_id: u32,
+            th32_owner_process_id: u32,
+            tp_base_pri: i32,
+            tp_delta_pri: i32,
+            dw_flags: u32,
         }
+        const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+        unsafe extern "system" {
+            fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut core::ffi::c_void;
+            fn Thread32First(h_snapshot: *mut core::ffi::c_void, lpte: *mut ThreadEntry32) -> i32;
+            fn Thread32Next(h_snapshot: *mut core::ffi::c_void, lpte: *mut ThreadEntry32) -> i32;
+        }
+        // SAFETY: standard ToolHelp snapshot over the current process; handle closed below.
+        unsafe {
+            let pid = windows_sys::Win32::System::Threading::GetCurrentProcessId();
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap.is_null() || snap == (-1isize as *mut core::ffi::c_void) {
+                return 0;
+            }
+            let mut entry = ThreadEntry32 {
+                dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
+                cnt_usage: 0,
+                th32_thread_id: 0,
+                th32_owner_process_id: 0,
+                tp_base_pri: 0,
+                tp_delta_pri: 0,
+                dw_flags: 0,
+            };
+            let mut count = 0usize;
+            if Thread32First(snap, &mut entry) != 0 {
+                loop {
+                    if entry.th32_owner_process_id == pid {
+                        count += 1;
+                    }
+                    if Thread32Next(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = windows_sys::Win32::Foundation::CloseHandle(snap);
+            count
+        }
+    }
+
+    /// Registers the unified Frame/Background Chase-Lev pools and shared timer
+    /// wheel with `larp-gpu` and `larp-hle` (default ON; `LARP_UNIFIED_WORK_POOL=0`
+    /// disables), folds `xasync::TimerWheel` onto the single shared `jobpool_timer`
+    /// thread, emits always-on Stage 0 `cpu_policy:` telemetry, and schedules 5 s
+    /// pool telemetry on the shared timer wheel.
+    pub fn install_global_hooks() {
         static INSTALLED: OnceLock<()> = OnceLock::new();
         INSTALLED.get_or_init(|| {
-            let pools = init_global_pools();
-            larp_hle::modules::dstorage::install_global_pool_hooks(
-                hook_submit_frame,
-                hook_submit_bg,
-                hook_schedule_periodic,
-            );
-            let pool_workers = pools.frame.worker_count() + pools.background.worker_count();
+            larp_hle::modules::xasync::install_timer_hook(hook_schedule_once);
+            let (fg_workers, bg_workers) = if crate::thread_policy::chase_lev_pool_enabled() {
+                let pools = init_global_pools();
+                larp_hle::modules::dstorage::install_global_pool_hooks(
+                    hook_submit_frame,
+                    hook_submit_bg,
+                    hook_schedule_periodic,
+                );
+                let pool_workers = pools.frame.worker_count() + pools.background.worker_count();
+                tracing::info!(
+                    os_threads_avoided = larp_hle::modules::dstorage::global_pool_threads_avoided(),
+                    pool_workers,
+                    jobs_executed = pools.frame.executed_count() + pools.background.executed_count(),
+                    timer_tasks_active = super::timer::global_active_tasks(),
+                    "jobpool: unified pool hooks installed"
+                );
+                let _ = super::timer::global().schedule_periodic(
+                    "larp-unified-pool-stats",
+                    super::LINE_EVERY,
+                    move || {
+                        let pools = init_global_pools();
+                        let os_threads_avoided =
+                            larp_hle::modules::dstorage::global_pool_threads_avoided();
+                        let jobs_executed =
+                            pools.frame.executed_count() + pools.background.executed_count();
+                        let steals = pools.frame.steal_count() + pools.background.steal_count();
+                        let timer_tasks_active = super::timer::global_active_tasks();
+                        let fg_workers = pools.frame.worker_count();
+                        let bg_workers = pools.background.worker_count();
+                        let fg_domain_cpu_sets = pools.frame.domain_cpu_set_count();
+                        let bg_domain_cpu_sets = pools.background.domain_cpu_set_count();
+                        let bcpack_unified_jobs =
+                            larp_hle::modules::dstorage::global_pool_bcpack_unified_jobs();
+                        let bcpack_parallel_batches =
+                            larp_hle::modules::dstorage::global_pool_bcpack_parallel_batches();
+                        let detile_slices =
+                            larp_hle::modules::dstorage::global_pool_detile_slices();
+                        let tex_slices = larp_hle::modules::dstorage::global_pool_tex_slices();
+                        let inflate_backoff_yields =
+                            larp_hle::modules::dstorage::global_pool_inflate_backoff_yields();
+                        let inflate_backoff_skipped =
+                            larp_hle::modules::dstorage::global_pool_inflate_backoff_skipped();
+                        let bg_max_wait_us = pools.background.max_wait_us();
+                        let cpu_sets_active = pools.frame.cpu_sets_active_count()
+                            + pools.background.cpu_sets_active_count();
+                        let cpu_sets_fallback = pools.frame.cpu_sets_fallback_count()
+                            + pools.background.cpu_sets_fallback_count();
+                        let (xasync_active, xasync_max, xasync_bg_dispatched) =
+                            larp_hle::modules::xasync::pool_stats();
+                        let xasync_shared_timers =
+                            larp_hle::modules::xasync::shared_timer_scheduled();
+                        let recorder_lift = crate::poolfix::lifted_recorder_cap()
+                            .unwrap_or_else(larp_hle::cpus::max_recording_threads);
+                        let live_os_threads = live_process_thread_count();
+                        tracing::info!(
+                            live_os_threads,
+                            os_threads_avoided,
+                            pool_workers,
+                            fg_workers,
+                            bg_workers,
+                            fg_domain_cpu_sets,
+                            bg_domain_cpu_sets,
+                            cpu_sets_active,
+                            cpu_sets_fallback,
+                            bcpack_unified_jobs,
+                            bcpack_parallel_batches,
+                            detile_slices,
+                            tex_slices,
+                            bg_max_wait_us,
+                            inflate_backoff_yields,
+                            inflate_backoff_skipped,
+                            jobs_executed,
+                            frame_executed = pools.frame.executed_count(),
+                            bg_executed = pools.background.executed_count(),
+                            steals,
+                            xasync_active,
+                            xasync_max,
+                            xasync_bg_dispatched,
+                            xasync_shared_timers,
+                            recorder_lift,
+                            timer_tasks_active,
+                            "jobpool: unified work pool telemetry"
+                        );
+                        true
+                    },
+                );
+                (pools.frame.worker_count(), pools.background.worker_count())
+            } else {
+                (0, 0)
+            };
+            let (xasync_active, xasync_max, xasync_bg_dispatched) =
+                larp_hle::modules::xasync::pool_stats();
+            let recorder_lift = crate::poolfix::lifted_recorder_cap()
+                .unwrap_or_else(larp_hle::cpus::max_recording_threads);
+            let live_os_threads = live_process_thread_count();
             tracing::info!(
-                os_threads_avoided = larp_hle::modules::dstorage::global_pool_threads_avoided(),
-                pool_workers,
-                jobs_executed = pools.frame.executed_count() + pools.background.executed_count(),
-                timer_tasks_active = super::timer::global_active_tasks(),
-                "jobpool: unified pool hooks installed"
-            );
-            let _ = super::timer::global().schedule_periodic(
-                "larp-unified-pool-stats",
-                super::LINE_EVERY,
-                move || {
-                    let pools = init_global_pools();
-                    let os_threads_avoided =
-                        larp_hle::modules::dstorage::global_pool_threads_avoided();
-                    let jobs_executed =
-                        pools.frame.executed_count() + pools.background.executed_count();
-                    let steals = pools.frame.steal_count() + pools.background.steal_count();
-                    let timer_tasks_active = super::timer::global_active_tasks();
-                    let fg_workers = pools.frame.worker_count();
-                    let bg_workers = pools.background.worker_count();
-                    let fg_domain_cpu_sets = pools.frame.domain_cpu_set_count();
-                    let bg_domain_cpu_sets = pools.background.domain_cpu_set_count();
-                    let bcpack_unified_jobs =
-                        larp_hle::modules::dstorage::global_pool_bcpack_unified_jobs();
-                    let bcpack_parallel_batches =
-                        larp_hle::modules::dstorage::global_pool_bcpack_parallel_batches();
-                    let detile_slices =
-                        larp_hle::modules::dstorage::global_pool_detile_slices();
-                    let tex_slices = larp_hle::modules::dstorage::global_pool_tex_slices();
-                    let inflate_backoff_yields =
-                        larp_hle::modules::dstorage::global_pool_inflate_backoff_yields();
-                    let inflate_backoff_skipped =
-                        larp_hle::modules::dstorage::global_pool_inflate_backoff_skipped();
-                    let bg_max_wait_us = pools.background.max_wait_us();
-                    let cpu_sets_active = pools.frame.cpu_sets_active_count()
-                        + pools.background.cpu_sets_active_count();
-                    let cpu_sets_fallback = pools.frame.cpu_sets_fallback_count()
-                        + pools.background.cpu_sets_fallback_count();
-                    tracing::info!(
-                        os_threads_avoided,
-                        pool_workers,
-                        fg_workers,
-                        bg_workers,
-                        fg_domain_cpu_sets,
-                        bg_domain_cpu_sets,
-                        cpu_sets_active,
-                        cpu_sets_fallback,
-                        bcpack_unified_jobs,
-                        bcpack_parallel_batches,
-                        detile_slices,
-                        tex_slices,
-                        bg_max_wait_us,
-                        inflate_backoff_yields,
-                        inflate_backoff_skipped,
-                        jobs_executed,
-                        frame_executed = pools.frame.executed_count(),
-                        bg_executed = pools.background.executed_count(),
-                        steals,
-                        timer_tasks_active,
-                        "jobpool: unified work pool telemetry"
-                    );
-                    true
-                },
+                live_os_threads,
+                frame_workers = fg_workers,
+                bg_workers,
+                xasync_active,
+                xasync_max,
+                xasync_bg_dispatched,
+                recorder_lift,
+                "cpu_policy: live_os_threads={live_os_threads} frame_workers={fg_workers} bg_workers={bg_workers} xasync_pool={xasync_active}/{xasync_max} recorder_lift={recorder_lift}"
             );
         });
     }
@@ -1173,17 +1265,13 @@ pub mod chase_lev {
         }
 
         #[test]
-        fn unified_pool_respects_topology_caps_and_disabled_default() {
+        fn unified_pool_respects_topology_caps_and_default_on() {
             assert_eq!(crate::thread_policy::unified_worker_cap(16, 8), 16);
             assert!(crate::thread_policy::unified_worker_cap(64, 8) <= 24);
             assert!(crate::thread_policy::unified_worker_cap(64, 16) <= 36);
-            // Default env (unset) leaves global_pool disabled with zero threads.
-            if std::env::var_os("LARP_UNIFIED_WORK_POOL").is_none()
-                && std::env::var_os("LARP_CHASE_LEV_POOL").is_none()
-            {
-                assert!(global_pool().is_none());
-                assert!(global_bg_pool().is_none());
-            }
+            assert!(crate::thread_policy::unified_tier_split(16).1 >= 6);
+            assert!(crate::thread_policy::parse_unified_work_pool(None, None));
+            assert!(!crate::thread_policy::parse_unified_work_pool(Some("0"), None));
         }
 
         #[test]
