@@ -14,7 +14,8 @@
 //!   `ID3D12CommandList` batches recycled cleanly on `on_fence_land`.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
@@ -90,14 +91,161 @@ pub(crate) struct PodReplayResources {
     pub(crate) uav_handle_ptrs: Vec<usize>,
 }
 
-/// Allocates at most one non-shader-visible CPU RTV heap and one CPU DSV heap
-/// for all unique snapshotted views in `res` (never reusing per-thread scratch
-/// handles across replay!).
+/// Immortal lock-free ring buffers of non-shader-visible CPU descriptor heaps
+/// shared across all `PodReplay` / `cmd_sink` materializations.
+///
+/// D3D12 copies non-shader-visible CPU descriptors into the command list during
+/// recording (`OMSetRenderTargets`, `ClearRenderTargetView`, `ClearDepthStencilView`,
+/// `ClearUnorderedAccessView*`); only the underlying `ID3D12Resource` COM refs
+/// (pinned in `Arc<PodReplayResources>`) must remain live until GPU fence landing.
+/// Reusing 3 permanent 65,536-slot CPU rings eliminates per-batch
+/// `CreateDescriptorHeap` driver/kernel allocations and prevents `E_OUTOFMEMORY`
+/// handle exhaustion under `LARP_POD_SKIP_WORKER_COM=1`.
+const POD_CPU_DESC_RING_CAP: usize = 65_536;
+const POD_CPU_DESC_RING_MASK: usize = POD_CPU_DESC_RING_CAP - 1;
+
+struct PodCpuDescRing {
+    _heap: ID3D12DescriptorHeap,
+    base: usize,
+    inc: usize,
+    cursor: AtomicUsize,
+}
+
+// SAFETY: `ID3D12DescriptorHeap` is thread-safe for concurrent non-overlapping
+// `Create*View` writes into distinct slots assigned by `cursor.fetch_add`.
+unsafe impl Send for PodCpuDescRing {}
+unsafe impl Sync for PodCpuDescRing {}
+
+impl PodCpuDescRing {
+    fn new(
+        device: &ID3D12Device,
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE,
+    ) -> windows::core::Result<Self> {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: ty,
+            NumDescriptors: POD_CPU_DESC_RING_CAP as u32,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: live D3D12 device; non-shader-visible CPU descriptor heap.
+        let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc)? };
+        let inc = unsafe { device.GetDescriptorHandleIncrementSize(ty) } as usize;
+        let base = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        Ok(Self {
+            _heap: heap,
+            base,
+            inc,
+            cursor: AtomicUsize::new(0),
+        })
+    }
+
+    #[inline(always)]
+    fn alloc(&self, count: usize) -> usize {
+        self.cursor.fetch_add(count, Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    fn handle_at(&self, slot: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.base + (slot & POD_CPU_DESC_RING_MASK) * self.inc,
+        }
+    }
+}
+
+struct PodCpuDescRings {
+    device_raw: usize,
+    rtv: PodCpuDescRing,
+    dsv: PodCpuDescRing,
+    uav: PodCpuDescRing,
+}
+
+static POD_CPU_DESC_RINGS: OnceLock<PodCpuDescRings> = OnceLock::new();
+
+fn pod_cpu_desc_rings(device: &ID3D12Device) -> Option<&'static PodCpuDescRings> {
+    let dev_raw = device.as_raw() as usize;
+    if let Some(rings) = POD_CPU_DESC_RINGS.get() {
+        return (rings.device_raw == dev_raw).then_some(rings);
+    }
+    let rtv = PodCpuDescRing::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV).ok()?;
+    let dsv = PodCpuDescRing::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV).ok()?;
+    let uav = PodCpuDescRing::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV).ok()?;
+    let _ = POD_CPU_DESC_RINGS.set(PodCpuDescRings {
+        device_raw: dev_raw,
+        rtv,
+        dsv,
+        uav,
+    });
+    POD_CPU_DESC_RINGS
+        .get()
+        .filter(|rings| rings.device_raw == dev_raw)
+}
+
+/// Materializes CPU RTV/DSV/UAV descriptor handles for all snapshotted views in
+/// `res` using the immortal lock-free [`POD_CPU_DESC_RINGS`] (falling back to a
+/// per-batch CPU heap only if ring init fails or on a mismatched test device).
 pub(crate) fn materialize_descriptor_heaps(
     device: &ID3D12Device,
     res: &mut PodReplayResources,
 ) -> windows::core::Result<()> {
-    if !res.rtv_snapshots.is_empty() && res.rtv_heap.is_none() {
+    let need_rtv = !res.rtv_snapshots.is_empty() && res.rtv_handle_ptrs.len() != res.rtv_snapshots.len();
+    let need_dsv = !res.dsv_snapshots.is_empty() && res.dsv_handle_ptrs.len() != res.dsv_snapshots.len();
+    let need_uav = !res.uav_snapshots.is_empty() && res.uav_handle_ptrs.len() != res.uav_snapshots.len();
+    if !(need_rtv || need_dsv || need_uav) {
+        return Ok(());
+    }
+    if let Some(rings) = pod_cpu_desc_rings(device) {
+        if need_rtv {
+            let start = rings.rtv.alloc(res.rtv_snapshots.len());
+            res.rtv_handle_ptrs.clear();
+            res.rtv_handle_ptrs.reserve(res.rtv_snapshots.len());
+            for (i, snap) in res.rtv_snapshots.iter().enumerate() {
+                let handle = rings.rtv.handle_at(start.wrapping_add(i));
+                unsafe {
+                    device.CreateRenderTargetView(
+                        snap.resource.as_ref(),
+                        snap.desc.as_ref().map(|d| d as *const _),
+                        handle,
+                    );
+                }
+                res.rtv_handle_ptrs.push(handle.ptr);
+            }
+        }
+        if need_dsv {
+            let start = rings.dsv.alloc(res.dsv_snapshots.len());
+            res.dsv_handle_ptrs.clear();
+            res.dsv_handle_ptrs.reserve(res.dsv_snapshots.len());
+            for (i, snap) in res.dsv_snapshots.iter().enumerate() {
+                let handle = rings.dsv.handle_at(start.wrapping_add(i));
+                unsafe {
+                    device.CreateDepthStencilView(
+                        &snap.resource,
+                        snap.desc.as_ref().map(|d| d as *const _),
+                        handle,
+                    );
+                }
+                res.dsv_handle_ptrs.push(handle.ptr);
+            }
+        }
+        if need_uav {
+            let start = rings.uav.alloc(res.uav_snapshots.len());
+            res.uav_handle_ptrs.clear();
+            res.uav_handle_ptrs.reserve(res.uav_snapshots.len());
+            for (i, snap) in res.uav_snapshots.iter().enumerate() {
+                let handle = rings.uav.handle_at(start.wrapping_add(i));
+                unsafe {
+                    device.CreateUnorderedAccessView(
+                        &snap.resource,
+                        None::<&ID3D12Resource>,
+                        snap.desc.as_ref().map(|d| d as *const _),
+                        handle,
+                    );
+                }
+                res.uav_handle_ptrs.push(handle.ptr);
+            }
+        }
+        return Ok(());
+    }
+    if need_rtv && res.rtv_heap.is_none() {
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
             NumDescriptors: res.rtv_snapshots.len() as u32,
@@ -124,7 +272,7 @@ pub(crate) fn materialize_descriptor_heaps(
         }
         res.rtv_heap = Some(heap);
     }
-    if !res.dsv_snapshots.is_empty() && res.dsv_heap.is_none() {
+    if need_dsv && res.dsv_heap.is_none() {
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
             NumDescriptors: res.dsv_snapshots.len() as u32,
@@ -151,7 +299,7 @@ pub(crate) fn materialize_descriptor_heaps(
         }
         res.dsv_heap = Some(heap);
     }
-    if !res.uav_snapshots.is_empty() && res.uav_heap.is_none() {
+    if need_uav && res.uav_heap.is_none() {
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             NumDescriptors: res.uav_snapshots.len() as u32,

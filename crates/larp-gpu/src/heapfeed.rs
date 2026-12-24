@@ -943,14 +943,13 @@ fn evict_l0_overlapping_cards_own(cards_own: &[(usize, usize)]) {
     }
 }
 
-/// Returns `true` iff `name` identifies a verified CPU-written `WriteBack`
-/// dynamic Frame Heap 1–3 buffer slot (strictly excluding `frame heap 4/5`
-/// `cards_own` and `"the gpupool region"` GPU-written UAV/scratch memory).
+/// Returns `true` iff `name` identifies a verified 3-buffered pure CPU-written
+/// dynamic Frame Heap 2–3 buffer slot (`frame heap 1` is 2-buffered and receives
+/// GPU UAV views; `frame heap 4/5` are `cards_own`; `"the gpupool region"` is
+/// GPU-written UAV/scratch memory).
 #[inline]
 fn is_l0_cpu_frame_heap_name(name: &str) -> bool {
-    name.starts_with("frame heap 1,")
-        || name.starts_with("frame heap 2,")
-        || name.starts_with("frame heap 3,")
+    name.starts_with("frame heap 2,") || name.starts_with("frame heap 3,")
 }
 
 /// Evicts any active `L0` read-only sub-range overlapping `[addr, addr + len)`
