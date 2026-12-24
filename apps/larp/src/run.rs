@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+mod cull_area;
+
 static OWN_EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 fn is_bench_mode() -> bool {
@@ -479,6 +481,9 @@ pub fn run(
     }
     // Cutscene letterbox bar removal (`title+0x1914942`, auto on ultrawide >16:9 or `LARP_NO_LETTERBOX=1`).
     crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
+    // FN2-P0.3: f64 far-frustum cull corners (`title+0xa1c6c9..0xa1c914` -> `0x55ca220`; `LARP_CULL_AREA_FIX=0` disables).
+    // SAFETY: mapped image; no title thread runs yet; verifies prologue and all 8 call sites.
+    unsafe { cull_area::install(&hash, image.base(), image.info().size_of_image as usize) };
     // Check untouched MADE bytes before subrender::recording_threads patches rank bounds,
     // then install longest-first recording order right after (P2: LARP_RECORD_ORDER).
     crate::subrender_order::check(image.base());
@@ -848,6 +853,27 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
     Ok(())
 }
 
+fn should_round_own_sizes_on_grid(
+    dlss_wanted: bool,
+    upscaler_env: Option<&str>,
+    own_grid_env: Option<&str>,
+) -> bool {
+    if !dlss_wanted {
+        return false;
+    }
+    let explicit_grid = own_grid_env.map(|v| v.trim().to_ascii_lowercase());
+    if matches!(explicit_grid.as_deref(), Some("0" | "off" | "false" | "no")) {
+        return false;
+    }
+    let upscaler_off = upscaler_env.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "none" | "false")
+    });
+    if upscaler_off {
+        return matches!(explicit_grid.as_deref(), Some("1" | "on" | "true" | "yes"));
+    }
+    true
+}
+
 /// Unless `LARP_UPSCALER=off`: the title's FidelityFX upscaler is answered
 /// by DLSS, FSR or DittoSR (`larp_gpu::dlss`, `larp_gpu::fsr`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
@@ -857,11 +883,24 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
+    let wanted = dlss::wanted();
+    let upscaler_env = std::env::var("LARP_UPSCALER").ok();
+    let own_grid_env = std::env::var("LARP_OWN_SIZE_GRID").ok();
     if let Some(mode) = mode {
-        // Also when DLSS/FSR are active: user may switch back to native TAAU in-game.
-        crate::hooks::own_sizes_on_grid(image.base(), &mode);
+        if should_round_own_sizes_on_grid(wanted, upscaler_env.as_deref(), own_grid_env.as_deref()) {
+            // Also when DLSS/FSR are active: user may switch back to native TAAU in-game.
+            crate::hooks::own_sizes_on_grid(image.base(), &mode);
+        } else if !wanted {
+            tracing::info!("upscaler: own_sizes_on_grid skipped (!dlss::wanted)");
+        } else if upscaler_env.is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "none" | "false")
+        }) {
+            tracing::info!(
+                "upscaler: own_sizes_on_grid skipped (LARP_UPSCALER=off; set LARP_OWN_SIZE_GRID=1 to opt in)"
+            );
+        }
     }
-    if !dlss::wanted() {
+    if !wanted {
         if let Some(mode) = mode {
             crate::hooks::upscaler_fallback(image.base(), &mode);
         }
@@ -1185,6 +1224,120 @@ mod nv_shader_heap_tests {
     }
 }
 
+const MENU_VARS: [(&str, &'static str, fn(&str) -> Option<&'static str>); 24] = [
+    ("prompts", "LARP_PROMPTS", |v| match v {
+        "xbox" => Some("xbox"),
+        "playstation" => Some("playstation"),
+        "nintendo" => Some("nintendo"),
+        "keys" => Some("keys"),
+        _ => None,
+    }),
+    ("ds_triggers", "LARP_DS_TRIGGERS", |v| (v == "1").then_some("1")),
+    ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
+    ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),
+    ("panel_style", "LARP_PANEL_STYLE", |v| match v {
+        "sleek" => Some("sleek"),
+        "classic" => Some("classic"),
+        _ => None,
+    }),
+    ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
+        "top-left" => Some("top-left"),
+        "top-right" => Some("top-right"),
+        "bottom-left" => Some("bottom-left"),
+        "bottom-right" => Some("bottom-right"),
+        _ => None,
+    }),
+    ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
+        "75" => Some("75"),
+        "100" => Some("100"),
+        "125" => Some("125"),
+        "150" => Some("150"),
+        _ => None,
+    }),
+    ("panel_opacity", "LARP_PANEL_OPACITY", |v| match v {
+        "0" => Some("0"),
+        "25" => Some("25"),
+        "50" => Some("50"),
+        "75" => Some("75"),
+        "90" => Some("90"),
+        _ => None,
+    }),
+    ("panel_color", "LARP_PANEL_COLOR", |v| match v {
+        "buttercream" => Some("buttercream"),
+        "black" => Some("black"),
+        "plum" => Some("plum"),
+        "graphite" => Some("graphite"),
+        "navy" => Some("navy"),
+        "petrol" => Some("petrol"),
+        "forest" => Some("forest"),
+        "wine" => Some("wine"),
+        "violet" => Some("violet"),
+        "brown" => Some("brown"),
+        "midnight" => Some("midnight"),
+        _ => None,
+    }),
+    ("overlay_theme", "LARP_OVERLAY_THEME", |v| match v {
+        "buttercream" => Some("buttercream"),
+        "velvet" => Some("velvet"),
+        "midnight" => Some("midnight"),
+        "obsidian" => Some("obsidian"),
+        "frosting" => Some("frosting"),
+        _ => None,
+    }),
+    ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
+    ("panel_advanced_info", "LARP_PANEL_ADVANCED_INFO", |v| (v == "1").then_some("1")),
+    ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
+    ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
+    ("display_mode", "LARP_DISPLAY_MODE", |v| match v {
+        "windowed" => Some("windowed"),
+        "borderless" => Some("borderless"),
+        _ => None,
+    }),
+    ("legacy_bary_mode", "LARP_LEGACY_BARY", |v| match v {
+        "exact" => Some("exact"),
+        _ => None,
+    }),
+    ("legacy_skip_shadow_mesh", "LARP_SKIP_SHADOW_MESH", |v| match v {
+        "far" => Some("far"),
+        "mid" => Some("mid"),
+        _ => None,
+    }),
+    ("legacy_skip_grass", "LARP_LEGACY_SKIP_GRASS", |v| (v == "1").then_some("1")),
+    ("legacy_nan_scrub", "LARP_NAN_SCRUB", |v| (v == "1").then_some("1")),
+    ("native_input", "LARP_NATIVE_INPUT", |v| match v {
+        "0" => Some("0"),
+        "1" => Some("1"),
+        _ => None,
+    }),
+    ("upscaler_sharpener", "LARP_SHARPEN_MODE", |v| match v {
+        "rcas" => Some("rcas"),
+        "cas" => Some("cas"),
+        "nis" => Some("nis"),
+        _ => None,
+    }),
+    ("texture_sharpness", "LARP_TEXTURE_SHARPNESS", |v| match v {
+        "sharp" => Some("sharp"),
+        "soft" => Some("soft"),
+        "off" => Some("off"),
+        _ => None,
+    }),
+    ("color_filter", "LARP_COLOR_FILTER", |v| match v {
+        "0" => Some("0"),
+        "10" => Some("10"),
+        "20" => Some("20"),
+        "30" => Some("30"),
+        "40" => Some("40"),
+        "50" => Some("50"),
+        "60" => Some("60"),
+        "70" => Some("70"),
+        "80" => Some("80"),
+        "90" => Some("90"),
+        "100" => Some("100"),
+        _ => None,
+    }),
+    ("phone_touch", "LARP_PHONE_TOUCH", |v| (v == "1").then_some("1")),
+];
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
@@ -1232,92 +1385,7 @@ pub fn menu_choices(
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
-        ("prompts", "LARP_PROMPTS", |v| match v {
-            "xbox" => Some("xbox"),
-            "playstation" => Some("playstation"),
-            "nintendo" => Some("nintendo"),
-            "keys" => Some("keys"),
-            _ => None,
-        }),
-        ("ds_triggers", "LARP_DS_TRIGGERS", |v| (v == "1").then_some("1")),
-        ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),
-        ("panel_style", "LARP_PANEL_STYLE", |v| match v {
-            "sleek" => Some("sleek"),
-            "classic" => Some("classic"),
-            _ => None,
-        }),
-        ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
-            "top-left" => Some("top-left"),
-            "top-right" => Some("top-right"),
-            "bottom-left" => Some("bottom-left"),
-            "bottom-right" => Some("bottom-right"),
-            _ => None,
-        }),
-        ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
-            "75" => Some("75"),
-            "100" => Some("100"),
-            "125" => Some("125"),
-            "150" => Some("150"),
-            _ => None,
-        }),
-        ("panel_opacity", "LARP_PANEL_OPACITY", |v| match v {
-            "0" => Some("0"),
-            "25" => Some("25"),
-            "50" => Some("50"),
-            "75" => Some("75"),
-            "90" => Some("90"),
-            _ => None,
-        }),
-        ("panel_color", "LARP_PANEL_COLOR", |v| match v {
-            "buttercream" => Some("buttercream"),
-            "black" => Some("black"),
-            "plum" => Some("plum"),
-            "graphite" => Some("graphite"),
-            "navy" => Some("navy"),
-            "petrol" => Some("petrol"),
-            "forest" => Some("forest"),
-            "wine" => Some("wine"),
-            "violet" => Some("violet"),
-            "brown" => Some("brown"),
-            "midnight" => Some("midnight"),
-            _ => None,
-        }),
-        ("overlay_theme", "LARP_OVERLAY_THEME", |v| match v {
-            "buttercream" => Some("buttercream"),
-            "velvet" => Some("velvet"),
-            "midnight" => Some("midnight"),
-            "obsidian" => Some("obsidian"),
-            "frosting" => Some("frosting"),
-            _ => None,
-        }),
-        ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
-        ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
-        ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
-        ("display_mode", "LARP_DISPLAY_MODE", |v| match v {
-            "windowed" => Some("windowed"),
-            "borderless" => Some("borderless"),
-            _ => None,
-        }),
-        ("legacy_bary_mode", "LARP_LEGACY_BARY", |v| match v {
-            "exact" => Some("exact"),
-            _ => None,
-        }),
-        ("legacy_skip_shadow_mesh", "LARP_SKIP_SHADOW_MESH", |v| match v {
-            "far" => Some("far"),
-            "mid" => Some("mid"),
-            _ => None,
-        }),
-        ("legacy_skip_grass", "LARP_LEGACY_SKIP_GRASS", |v| (v == "1").then_some("1")),
-        ("legacy_nan_scrub", "LARP_NAN_SCRUB", |v| (v == "1").then_some("1")),
-        ("native_input", "LARP_NATIVE_INPUT", |v| match v {
-            "0" => Some("0"),
-            "1" => Some("1"),
-            _ => None,
-        }),
-    ];
-    for (key, var, to) in vars {
+    for (key, var, to) in MENU_VARS {
         if std::env::var_os(var).is_some() {
             continue;
         }
@@ -1582,7 +1650,7 @@ fn prefetch_and_lock_guest_text(base: usize) {
 
 #[cfg(test)]
 mod guest_text_lock_tests {
-    use super::should_lock_guest_text;
+    use super::{MENU_VARS, should_lock_guest_text, should_round_own_sizes_on_grid};
 
     #[test]
     fn guest_text_lock_is_opt_in_only() {
@@ -1612,5 +1680,66 @@ mod guest_text_lock_tests {
         ] {
             assert!(should_lock_guest_text(on), "expected true for {on:?}");
         }
+    }
+
+    #[test]
+    fn own_sizes_on_grid_respects_dlss_wanted_and_upscaler_off() {
+        assert!(!should_round_own_sizes_on_grid(false, None, None));
+        assert!(!should_round_own_sizes_on_grid(false, Some("dlss"), Some("1")));
+        assert!(should_round_own_sizes_on_grid(true, None, None));
+        assert!(should_round_own_sizes_on_grid(true, Some("dlss"), None));
+        assert!(!should_round_own_sizes_on_grid(true, Some("dlss"), Some("0")));
+        assert!(!should_round_own_sizes_on_grid(true, Some("off"), None));
+        assert!(!should_round_own_sizes_on_grid(true, Some(" OFF "), None));
+        assert!(!should_round_own_sizes_on_grid(true, Some("0"), None));
+        assert!(should_round_own_sizes_on_grid(true, Some("off"), Some("1")));
+        assert!(!should_round_own_sizes_on_grid(true, Some("off"), Some("0")));
+    }
+
+    #[test]
+    fn menu_vars_forward_all_five_missing_keys() {
+        let lookup = |key: &str| {
+            MENU_VARS
+                .iter()
+                .find(|(k, _, _)| *k == key)
+                .map(|(_, var, map)| (*var, *map))
+                .expect("menu var registered")
+        };
+
+        let mut seen = std::collections::HashSet::new();
+        for (k, _, _) in MENU_VARS {
+            assert!(seen.insert(k), "duplicate menu key: {k}");
+        }
+
+        let (var, map) = lookup("upscaler_sharpener");
+        assert_eq!(var, "LARP_SHARPEN_MODE");
+        assert_eq!(map("rcas"), Some("rcas"));
+        assert_eq!(map("cas"), Some("cas"));
+        assert_eq!(map("nis"), Some("nis"));
+        assert_eq!(map("fsr"), None);
+
+        let (var, map) = lookup("texture_sharpness");
+        assert_eq!(var, "LARP_TEXTURE_SHARPNESS");
+        assert_eq!(map("sharp"), Some("sharp"));
+        assert_eq!(map("soft"), Some("soft"));
+        assert_eq!(map("off"), Some("off"));
+        assert_eq!(map("ultra"), None);
+
+        let (var, map) = lookup("color_filter");
+        assert_eq!(var, "LARP_COLOR_FILTER");
+        for pct in ["0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100"] {
+            assert_eq!(map(pct), Some(pct));
+        }
+        assert_eq!(map("15"), None);
+
+        let (var, map) = lookup("phone_touch");
+        assert_eq!(var, "LARP_PHONE_TOUCH");
+        assert_eq!(map("1"), Some("1"));
+        assert_eq!(map("0"), None);
+
+        let (var, map) = lookup("panel_advanced_info");
+        assert_eq!(var, "LARP_PANEL_ADVANCED_INFO");
+        assert_eq!(map("1"), Some("1"));
+        assert_eq!(map("0"), None);
     }
 }

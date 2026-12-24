@@ -273,6 +273,28 @@ pub fn title_lists(width: u32, height: u32) -> bool {
     TITLE_SIZES.contains(&(width, height))
 }
 
+/// The largest size the title's UI plane (its second set of back buffers) gets
+/// for a `width` x `height` output, for the back-buffer budget (from `01-vodka`
+/// `larp-game/src/settings.rs`, GPL-3.0-or-later): `3840x2160` for the sizes
+/// it lists; for any other, the size laid out at default HUD scale.
+pub fn ui_plane(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || title_lists(width, height) {
+        return (3840, 2160);
+    }
+    let (w, h) = (f64::from(width), f64::from(height));
+    let mut k = (2160.0 / h)
+        .max(3840.0 / w)
+        .max(1.0)
+        .min(16384.0 / w.max(h));
+    if (k - 1.0).abs() <= 1e-3 {
+        if u64::from(width) * 9 == u64::from(height) * 16 {
+            return (width, height);
+        }
+        k = 1.01;
+    }
+    ((w * k).round() as u32, (h * k).round() as u32)
+}
+
 /// When a changed value reaches the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {
@@ -1780,5 +1802,14 @@ mod level_tests {
             vec![("low", 0.0), ("medium", 1.0), ("high", 2.0), ("ultra", 3.0)]
         );
         assert_eq!(rt_sun.when, super::When::Now);
+    }
+
+    #[test]
+    fn ui_plane_matches_vodka_backbuffer_budget_sizes() {
+        assert_eq!(super::ui_plane(3840, 2160), (3840, 2160));
+        assert_eq!(super::ui_plane(1920, 1080), (3840, 2160));
+        assert_eq!(super::ui_plane(0, 1440), (3840, 2160));
+        assert_eq!(super::ui_plane(2560, 1080), (5120, 2160));
+        assert_eq!(super::ui_plane(3440, 1440), (5160, 2160));
     }
 }

@@ -336,6 +336,11 @@ pub struct Capacities {
     /// bytes (three in the placer, one in the page allocation). No other
     /// code names the table.
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
+    /// The budget of the block the back buffers are carved from
+    /// (`tex_backbuffers_create_q`), Series S then Series X: the `mov
+    /// eax/ecx, imm32` that loads it, its opcode byte and the stock value
+    /// (from `01-vodka` `larp-game/src/hooks.rs`, GPL-3.0-or-later).
+    pub backbuffer_budget: [(usize, u8, u32); 2],
     /// The three reflection profiles' resolution shifts (each 12 bytes of
     /// `[1u32; 3]`, halving each axis). Patched to `[0; 12]` when
     /// `reflection_resolution = full` (`LARP_REFLECTION_RESOLUTION=full`).
@@ -1958,6 +1963,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         // Three pushes and the frame's allocation.
         wc_heap_free: Function { rva: 0x53E_A000, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
         alias_pages: [(0x1D4_88AC, 0xB8, 0x1290), (0x1D4_88B1, 0xBE, 0x2C60)],
+        backbuffer_budget: [(0x247_AD45, 0xB8, 0x0520_0000), (0x247_AD4A, 0xB9, 0x0400_0000)],
         alias_page_table: 0x75E_AEE0,
         alias_page_table_uses: [
             (0x247_3FA1, [0x4C, 0x8D, 0x1D]),
@@ -2788,6 +2794,10 @@ mod tests {
         assert!(lb.before.0 + lb.before.1.len() <= lb.patch.rva);
         assert_eq!(lb.patch.rva + lb.patch.old.len(), lb.after.0);
         let cap = h.capacities.expect("capacities");
+        assert_eq!(
+            cap.backbuffer_budget,
+            [(0x247_AD45, 0xB8, 0x0520_0000), (0x247_AD4A, 0xB9, 0x0400_0000)]
+        );
         assert_eq!(cap.reflection_shifts, [0x6B4_D780, 0x6B4_D880, 0x6B4_D980]);
         for &(rva, old, new) in &cap.reflection_filter_off {
             assert!(rva > 0);
