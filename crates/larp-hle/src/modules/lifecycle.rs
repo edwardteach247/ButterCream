@@ -563,7 +563,64 @@ pub fn run_orderly_shutdown_hooks() {
     }
 }
 
+/// Default hard shutdown teardown deadline (`WL2-A5`, `skuza-oss/vodka #4875`).
+const DEFAULT_EXIT_DEADLINE_MS: u64 = 5_000;
+
+fn parse_exit_deadline_ms(raw: Option<&str>) -> Duration {
+    let ms = raw
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_EXIT_DEADLINE_MS);
+    Duration::from_millis(ms)
+}
+
+fn exit_deadline() -> Duration {
+    parse_exit_deadline_ms(std::env::var("LARP_EXIT_DEADLINE_MS").ok().as_deref())
+}
+
+struct ExitWatchdog {
+    cancel_tx: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl ExitWatchdog {
+    fn start(deadline: Duration, on_timeout: impl FnOnce() + Send + 'static) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("larp-exit-watchdog".to_owned())
+            .spawn(move || {
+                if matches!(
+                    rx.recv_timeout(deadline),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    on_timeout();
+                }
+            });
+        Self {
+            cancel_tx: Some(tx),
+        }
+    }
+}
+
+impl Drop for ExitWatchdog {
+    fn drop(&mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 fn end() {
+    let deadline = exit_deadline();
+    let deadline_ms = deadline.as_millis() as u64;
+    tracing::info!(deadline_ms, "lifecycle: exit watchdog armed (LARP_EXIT_DEADLINE_MS)");
+    let _watchdog = ExitWatchdog::start(deadline, move || {
+        tracing::error!(
+            deadline_ms,
+            "lifecycle: shutdown teardown exceeded exit deadline; forcing TerminateProcess(0)"
+        );
+        // SAFETY: last-resort exit guard so a hung teardown thread cannot orphan larp.exe.
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    });
     // Clear Safe Mode crash markers and other cleanup hooks before TerminateProcess.
     run_orderly_shutdown_hooks();
     // Log if XeSS-FG owns presentation so teardown skips unsafe swapchain release (`01-vodka 54f97e2`).
@@ -586,8 +643,41 @@ fn end() {
         let written = unsafe { __llvm_profile_write_file() };
         tracing::info!("PGO profile written (status {written})");
     }
+    drop(_watchdog);
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+#[cfg(test)]
+mod exit_watchdog_tests {
+    use super::*;
+
+    #[test]
+    fn exit_deadline_parser_uses_default_on_invalid_or_zero() {
+        assert_eq!(parse_exit_deadline_ms(None), Duration::from_millis(5_000));
+        assert_eq!(parse_exit_deadline_ms(Some("")), Duration::from_millis(5_000));
+        assert_eq!(parse_exit_deadline_ms(Some("0")), Duration::from_millis(5_000));
+        assert_eq!(parse_exit_deadline_ms(Some("-10")), Duration::from_millis(5_000));
+        assert_eq!(parse_exit_deadline_ms(Some("bad")), Duration::from_millis(5_000));
+        assert_eq!(parse_exit_deadline_ms(Some(" 2500 ")), Duration::from_millis(2_500));
+    }
+
+    #[test]
+    fn exit_watchdog_cancels_when_dropped_and_fires_on_timeout() {
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+        {
+            let _wd = ExitWatchdog::start(Duration::from_millis(120), move || {
+                let _ = cancel_tx.send(true);
+            });
+        }
+        assert!(cancel_rx.recv_timeout(Duration::from_millis(220)).is_err());
+
+        let (fire_tx, fire_rx) = std::sync::mpsc::channel();
+        let _wd = ExitWatchdog::start(Duration::from_millis(30), move || {
+            let _ = fire_tx.send(true);
+        });
+        assert_eq!(fire_rx.recv_timeout(Duration::from_millis(500)), Ok(true));
+    }
 }
 
 pub(crate) fn module() -> HleModule {

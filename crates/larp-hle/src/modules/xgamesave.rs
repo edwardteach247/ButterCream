@@ -134,14 +134,167 @@ fn remove_dir_all_if_exists(path: &Path) -> std::io::Result<()> {
     })
 }
 
-fn link_or_copy_kept(from: &Path, to: &Path) -> std::io::Result<()> {
-    if retry_transient_fs(|| std::fs::hard_link(from, to)).is_ok() {
+/// Extra host-disk free-space margin required before falling back from
+/// `hard_link` to a full save blob copy so NTFS metadata/journal growth
+/// never produces a truncated save on a full drive (`WL2-A5`, `skuza-oss/vodka #4881`).
+const COPY_SAFETY_MARGIN: u64 = 4 << 20;
+
+fn check_copy_space(blob_bytes: u64, free: Option<u64>) -> std::io::Result<()> {
+    let needed = blob_bytes.saturating_add(COPY_SAFETY_MARGIN);
+    if let Some(avail) = free
+        && avail < needed
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            format!(
+                "insufficient disk space for save copy fallback: need {needed} bytes ({blob_bytes} + {COPY_SAFETY_MARGIN} margin), {avail} free"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn link_or_copy_kept_with(
+    from: &Path,
+    to: &Path,
+    free_at: impl FnOnce(&Path) -> Option<u64>,
+    force_copy: bool,
+) -> std::io::Result<()> {
+    if !force_copy && retry_transient_fs(|| std::fs::hard_link(from, to)).is_ok() {
         return Ok(());
     }
-    retry_transient_fs(|| {
+    let blob_bytes = retry_transient_fs(|| std::fs::metadata(from))?.len();
+    let probe_dir = to.parent().unwrap_or(to);
+    check_copy_space(blob_bytes, free_at(probe_dir))?;
+    let result = retry_transient_fs(|| {
         let _ = std::fs::remove_file(to);
         std::fs::copy(from, to).map(drop)
-    })
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    result
+}
+
+fn link_or_copy_kept(from: &Path, to: &Path) -> std::io::Result<()> {
+    link_or_copy_kept_with(from, to, storage::disk_free, false)
+}
+
+/// Legacy zero title-ID folders that older launcher/runtime builds wrote before
+/// retail `7952987A` manifest fallback (`W19Q-2E`, `01-vodka v0.9.0`).
+const LEGACY_ZERO_IDS: [&str; 2] = ["00000000", "00000000-0000-0000-0000-000000000000"];
+
+fn dir_has_any_file(dir: &Path) -> std::io::Result<bool> {
+    let entries = match retry_transient_fs(|| std::fs::read_dir(dir)) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let kind = match entry.file_type() {
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if kind.is_file() {
+            return Ok(true);
+        }
+        if kind.is_dir() && dir_has_any_file(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn dir_total_file_bytes(dir: &Path) -> std::io::Result<u64> {
+    let mut total = 0u64;
+    let entries = match retry_transient_fs(|| std::fs::read_dir(dir)) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = match retry_transient_fs(|| entry.metadata()) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            total = total.saturating_add(dir_total_file_bytes(&path)?);
+        }
+    }
+    Ok(total)
+}
+
+fn copy_tree_non_destructive(src: &Path, dst: &Path) -> std::io::Result<usize> {
+    let mut copied = 0usize;
+    for entry in retry_transient_fs(|| std::fs::read_dir(src))? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            if dir_has_any_file(&from)? {
+                copied += copy_tree_non_destructive(&from, &to)?;
+            }
+        } else if kind.is_file() {
+            if let Some(parent) = to.parent() {
+                retry_transient_fs(|| std::fs::create_dir_all(parent))?;
+            }
+            if to.exists() {
+                continue;
+            }
+            retry_transient_fs(|| std::fs::copy(&from, &to).map(drop))?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+/// Non-destructively recovers orphaned `data/00000000` or
+/// `data/00000000-0000-0000-0000-000000000000` saves into `data/7952987A/saves`
+/// when the active `7952987A` save folder is empty (`W19Q-2E`).
+/// Originals are NEVER deleted or modified.
+fn recover_zero_id_saves(saves: &Path) -> std::io::Result<usize> {
+    let Some(title_dir) = saves.parent() else {
+        return Ok(0);
+    };
+    if !title_dir
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("7952987A"))
+    {
+        return Ok(0);
+    }
+    let Some(data_dir) = title_dir.parent() else {
+        return Ok(0);
+    };
+    if dir_has_any_file(saves)? {
+        return Ok(0);
+    }
+    for legacy_id in LEGACY_ZERO_IDS {
+        let legacy_saves = data_dir.join(legacy_id).join("saves");
+        if !dir_has_any_file(&legacy_saves)? {
+            continue;
+        }
+        let needed = dir_total_file_bytes(&legacy_saves)?;
+        check_copy_space(needed, storage::disk_free(saves))?;
+        let copied = copy_tree_non_destructive(&legacy_saves, saves)?;
+        if copied > 0 {
+            tracing::info!(
+                from = %legacy_saves.display(),
+                to = %saves.display(),
+                files_copied = copied,
+                "game save: recovered orphaned legacy zero-ID saves into 7952987A (originals preserved)"
+            );
+            return Ok(copied);
+        }
+    }
+    Ok(0)
 }
 
 /// FIFO order for synchronous access and accepted background save commits
@@ -930,6 +1083,13 @@ impl Provider {
             .join(file_name(config));
         retry_transient_fs(|| std::fs::create_dir_all(&root)).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
+        if let Err(e) = recover_zero_id_saves(saves) {
+            tracing::warn!(
+                saves = %saves.display(),
+                %e,
+                "game save: legacy zero-ID save recovery skipped due to I/O error"
+            );
+        }
         match scan_result(&root, migrate_on(), None) {
             Ok(scan) => say_opened(&file_name(config), &scan),
             Err(e) => tracing::warn!(
@@ -2109,5 +2269,79 @@ mod read_tests {
         assert!(provider.remaining() > 0);
         assert_eq!(used_bytes(&root, None).unwrap(), 16);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_fallback_refuses_low_disk_with_out_of_local_storage() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-xgamesave-space-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let from = root.join("0");
+        let to = root.join("1");
+        std::fs::write(&from, vec![0xABu8; 4096]).unwrap();
+
+        let err = link_or_copy_kept_with(
+            &from,
+            &to,
+            |_| Some(COPY_SAFETY_MARGIN + 4095),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(io_error("submit", "slot", &root, &err), OUT_OF_LOCAL_STORAGE);
+        assert!(!to.exists(), "refused fallback leaves no truncated destination file");
+
+        link_or_copy_kept_with(&from, &to, |_| Some(COPY_SAFETY_MARGIN + 4096), true).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap().len(), 4096);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zero_id_save_recovery_is_non_destructive_and_skips_populated_target() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let data = std::env::temp_dir().join(format!("larp-xgamesave-zero-{}-{unique}", std::process::id()));
+        let target_saves = data.join("7952987A").join("saves");
+        let legacy_saves = data.join("00000000").join("saves");
+        let legacy_cfg = legacy_saves.join(format!("{:016X}", xuser::XUID)).join("default");
+        let legacy_slot = container_dir(&legacy_cfg, "save0");
+        commit(&legacy_slot, 1, "save0", "Legacy", &[("blob", Source::Data(b"legacy-progress"))]).unwrap();
+        // Empty dir alone must not be copied.
+        std::fs::create_dir_all(legacy_saves.join("empty")).unwrap();
+
+        let provider = Provider::open(&target_saves, Some("default")).unwrap();
+        let recovered = scan_result(&provider.root, true, None).unwrap();
+        assert_eq!(recovered.found.len(), 1);
+        assert_eq!(recovered.found[0].name, "save0");
+        assert!(legacy_slot.join("v1").join(MANIFEST).is_file(), "original legacy save preserved");
+        assert!(!target_saves.join("empty").exists(), "empty legacy folder skipped");
+
+        // Second legacy folder must NOT overwrite/merge once 7952987A already has saves.
+        let guid_saves = data.join("00000000-0000-0000-0000-000000000000").join("saves");
+        let guid_cfg = guid_saves.join(format!("{:016X}", xuser::XUID)).join("default");
+        let guid_slot = container_dir(&guid_cfg, "extra");
+        commit(&guid_slot, 1, "extra", "Extra", &[("blob", Source::Data(b"do-not-merge"))]).unwrap();
+        assert_eq!(recover_zero_id_saves(&target_saves).unwrap(), 0);
+        let after = scan_result(&provider.root, true, None).unwrap();
+        assert_eq!(after.found.len(), 1);
+        assert_eq!(after.found[0].name, "save0");
+
+        // GUID zero-ID folder also recovers when 7952987A is empty.
+        let data2 = std::env::temp_dir().join(format!("larp-xgamesave-zeroguid-{}-{unique}", std::process::id()));
+        let target2 = data2.join("7952987A").join("saves");
+        let guid2_cfg = data2
+            .join("00000000-0000-0000-0000-000000000000")
+            .join("saves")
+            .join(format!("{:016X}", xuser::XUID))
+            .join("default");
+        let guid2_slot = container_dir(&guid2_cfg, "guidslot");
+        commit(&guid2_slot, 1, "guidslot", "Guid", &[("blob", Source::Data(b"guid-progress"))]).unwrap();
+        let p2 = Provider::open(&target2, Some("default")).unwrap();
+        let rec2 = scan_result(&p2.root, true, None).unwrap();
+        assert_eq!(rec2.found.len(), 1);
+        assert_eq!(rec2.found[0].name, "guidslot");
+        assert!(guid2_slot.join("v1").join(MANIFEST).is_file(), "GUID original preserved");
+
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&data2);
     }
 }
