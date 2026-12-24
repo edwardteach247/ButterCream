@@ -6,18 +6,24 @@
 //! allocations, zero threads, and zero locks when disabled.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
-/// HLSL source compiled via Windows SDK `dxc.exe -T cs_6_6 -E main -O3`.
+/// HLSL source (`gpu_decomp.hlsl`); precompiled into `gpu_decomp_dxil/*.dxil` via Windows SDK `dxc.exe -T cs_6_6 -O3 -WX`.
 pub const SHADER_SOURCE: &str = include_str!("gpu_decomp.hlsl");
+/// Embedded precompiled `cs_6_6` DXIL for entry `main` (zero runtime `dxc.exe` dependency).
+pub const MAIN_DXIL: &[u8] = include_bytes!("gpu_decomp_dxil/main.dxil");
+/// Embedded precompiled `cs_6_6` DXIL for entry `main_blocks_detile` (zero runtime `dxc.exe` dependency).
+pub const BLOCK_DETILE_DXIL: &[u8] = include_bytes!("gpu_decomp_dxil/main_blocks_detile.dxil");
 pub const SHADER_ENTRY: &str = "main";
 /// Stage 2 massively parallel 1-thread-per-4x4-block BC1-BC7 assembly + fused AddrLib detile entry.
 pub const BLOCK_DETILE_ENTRY: &str = "main_blocks_detile";
 pub const SHADER_PROFILE: &str = "cs_6_6";
+/// Empty read range passed to upload-heap `Map()` and readback-heap `Unmap()` calls.
+const EMPTY_READ_RANGE: D3D12_RANGE = D3D12_RANGE { Begin: 0, End: 0 };
 /// Compact 4-byte `BlockToken` tag bits (`<= 1/4` of 16-byte BC output).
 pub const TOK_ZERO: u32 = 0;
 pub const TOK_DICT: u32 = 1;
@@ -241,6 +247,8 @@ pub struct DecompStats {
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub cpu_fallbacks: u64,
+    pub concurrent_peak: u64,
+    pub detile_fused_dispatches: u64,
 }
 
 static BATCHES_SUBMITTED: AtomicU64 = AtomicU64::new(0);
@@ -249,9 +257,12 @@ static GPU_COMPLETED: AtomicU64 = AtomicU64::new(0);
 static BYTES_IN: AtomicU64 = AtomicU64::new(0);
 static BYTES_OUT: AtomicU64 = AtomicU64::new(0);
 static CPU_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static CONCURRENT_PEAK: AtomicU64 = AtomicU64::new(0);
+static DETILE_FUSED_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static LAST_STAGE0_LOG: AtomicU64 = AtomicU64::new(0);
 
 static ATTACHED_DEVICE: OnceLock<ID3D12Device> = OnceLock::new();
-static RUNTIME: OnceLock<Option<Mutex<GpuDecompRuntime>>> = OnceLock::new();
+static RUNTIME: OnceLock<Option<GpuDecompRuntime>> = OnceLock::new();
 
 fn parse_enabled(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
@@ -393,6 +404,38 @@ pub fn stats() -> DecompStats {
         bytes_in: BYTES_IN.load(Ordering::Relaxed),
         bytes_out: BYTES_OUT.load(Ordering::Relaxed),
         cpu_fallbacks: CPU_FALLBACKS.load(Ordering::Relaxed),
+        concurrent_peak: CONCURRENT_PEAK.load(Ordering::Relaxed),
+        detile_fused_dispatches: DETILE_FUSED_DISPATCHES.load(Ordering::Relaxed),
+    }
+}
+
+/// Peak concurrent `GpuDecompRuntime` ring slots observed in flight (`1..=RING_SLOTS`).
+#[inline]
+pub fn slots_in_flight_max() -> u64 {
+    CONCURRENT_PEAK.load(Ordering::Relaxed)
+}
+
+/// Total Stage 2 dispatches executed with fused RDNA2 `AddrLib` detiling (`detile_enabled != 0`).
+#[inline]
+pub fn detile_fused_dispatches() -> u64 {
+    DETILE_FUSED_DISPATCHES.load(Ordering::Relaxed)
+}
+
+fn log_stage0_stats() {
+    let jobs = JOBS_SUBMITTED.load(Ordering::Relaxed);
+    let last = LAST_STAGE0_LOG.load(Ordering::Relaxed);
+    if (jobs == 1 || jobs.saturating_sub(last) >= 64)
+        && LAST_STAGE0_LOG.compare_exchange(last, jobs, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        tracing::info!(
+            "gpu_decomp: gpu_decomp_jobs={} gpu_decomp_bytes={} gpu_decomp_bytes_in={} gpu_decomp_concurrent_peak={} gpu_detile_fused_dispatches={} cpu_fallbacks={}",
+            jobs,
+            BYTES_OUT.load(Ordering::Relaxed),
+            BYTES_IN.load(Ordering::Relaxed),
+            CONCURRENT_PEAK.load(Ordering::Relaxed),
+            DETILE_FUSED_DISPATCHES.load(Ordering::Relaxed),
+            CPU_FALLBACKS.load(Ordering::Relaxed),
+        );
     }
 }
 
@@ -426,7 +469,51 @@ pub fn xbox_bcpack_scratch_bytes(bc: u8, dst_len: usize) -> Result<usize, Decomp
     align4(total).ok_or(DecompError::BufferTooLarge)
 }
 
-/// Attempts to decode an Xbox BCPack stream via the 2-stage pipeline:
+/// Optional RDNA2 `AddrLib` texture-layout metadata enabling fused tiled-to-linear
+/// detiling directly inside Stage 2 (`main_blocks_detile`).
+#[derive(Clone, Copy)]
+pub struct TileDetileTarget<'a> {
+    pub layout: &'a larp_formats::texture::Layout,
+    pub mip: u32,
+    pub slice: u32,
+    pub row_pitch: u32,
+    pub rows: u32,
+    pub dst_base: u32,
+}
+
+/// Resolves `(stage1_block_count, BlockDetileParams, pattern_bytes)` via
+/// `gpu_detile::export_addrlib_map` for tiled non-XOR BC layouts, falling back
+/// cleanly to `BlockDetileParams::linear` for untiled/linear buffer payloads.
+pub fn resolve_block_detile_params(
+    bc: u8,
+    tile: Option<TileDetileTarget<'_>>,
+    dst_len: usize,
+) -> Result<(usize, BlockDetileParams, Vec<u8>), DecompError> {
+    let (block_bytes, _, _) = xbox_bcpack_layout(bc).ok_or(DecompError::UnsupportedFormat)?;
+    if let Some(target) = tile
+        && let Some((map, pat_bytes)) = crate::gpu_detile::export_addrlib_map(
+            target.layout,
+            target.mip,
+            target.slice,
+            target.row_pitch,
+            target.rows,
+        )
+    {
+        let params = BlockDetileParams::from_addrlib(bc, &map, target.dst_base)?;
+        if dst_len < params.dst_bytes()? {
+            return Err(DecompError::OutputOverflow);
+        }
+        return Ok((map.tiled_block_count as usize, params, pat_bytes));
+    }
+    if dst_len == 0 || !dst_len.is_multiple_of(block_bytes) {
+        return Err(DecompError::SizeMismatch);
+    }
+    let block_count = dst_len / block_bytes;
+    let params = BlockDetileParams::linear(bc, u32::try_from(block_count).map_err(|_| DecompError::BufferTooLarge)?)?;
+    Ok((block_count, params, Vec::new()))
+}
+
+/// Attempts to decode an untiled/linear Xbox BCPack stream via the 2-stage pipeline:
 /// Stage 1 resolves interleaved rANS streams into compact flat block descriptors,
 /// and Stage 2 dispatches `main_blocks_detile` (`Dispatch(ceil(blocks / 64), 1, 1)`)
 /// on the D3D12 Async Compute queue.
@@ -434,6 +521,19 @@ pub fn xbox_bcpack_scratch_bytes(bc: u8, dst_len: usize) -> Result<usize, Decomp
 /// Returns `Ok(None)` when disabled, below `MIN_ASYNC_BYTES`, no device attached,
 /// or on GPU fallback (caller runs CPU `bcpack`).
 pub fn try_decode_xbox_bcpack(bc: u8, src: &[u8], dst: &mut [u8]) -> Result<Option<usize>, DecompError> {
+    try_decode_xbox_bcpack_with_layout(bc, src, None, dst)
+}
+
+/// Attempts to decode an Xbox BCPack stream via the 2-stage pipeline, fusing
+/// RDNA2 `AddrLib` tiled-to-linear detiling via `gpu_detile::export_addrlib_map`
+/// when `tile` supplies non-linear texture layout metadata (falls back cleanly
+/// to linear for untiled/buffer payloads).
+pub fn try_decode_xbox_bcpack_with_layout(
+    bc: u8,
+    src: &[u8],
+    tile: Option<TileDetileTarget<'_>>,
+    dst: &mut [u8],
+) -> Result<Option<usize>, DecompError> {
     if !enabled() {
         return Ok(None);
     }
@@ -444,19 +544,15 @@ pub fn try_decode_xbox_bcpack(bc: u8, src: &[u8], dst: &mut [u8]) -> Result<Opti
         CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
         return Ok(None);
     };
-    let (block_bytes, _, _) = xbox_bcpack_layout(bc).ok_or(DecompError::UnsupportedFormat)?;
-    if dst.is_empty() || !dst.len().is_multiple_of(block_bytes) {
-        return Err(DecompError::SizeMismatch);
-    }
-    let block_count = (dst.len() / block_bytes) as u32;
-    let stage1 = stage1_decode_bcpack_tokens(bc, src, block_count as usize, builtin_cpu_tables()?)?;
-    let params = BlockDetileParams::linear(bc, block_count)?;
-    match try_decode_bcpack_blocks_detile(device, &stage1, &params, &[], dst) {
+    let (block_count, params, pat_bytes) = resolve_block_detile_params(bc, tile, dst.len())?;
+    let stage1 = stage1_decode_bcpack_tokens(bc, src, block_count, builtin_cpu_tables()?)?;
+    match try_decode_bcpack_blocks_detile(device, &stage1, &params, &pat_bytes, dst) {
         Ok(Some(written)) => {
             JOBS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
             GPU_COMPLETED.fetch_add(1, Ordering::Relaxed);
             BYTES_IN.fetch_add(src.len() as u64, Ordering::Relaxed);
             BYTES_OUT.fetch_add(written as u64, Ordering::Relaxed);
+            log_stage0_stats();
             Ok(Some(written))
         }
         Ok(None) | Err(_) => {
@@ -469,6 +565,7 @@ pub fn try_decode_xbox_bcpack(bc: u8, src: &[u8], dst: &mut [u8]) -> Result<Opti
 
 /// Runs Stage 2 (`main_blocks_detile`) on the Async Compute queue, fusing BC1-BC7
 /// block assembly with optional RDNA2 `AddrLib` tiled-to-linear detiling in one pass.
+/// Up to `RING_SLOTS` callers genuinely overlap upload, dispatch, fence wait, and readback.
 pub fn try_decode_bcpack_blocks_detile(
     device: &ID3D12Device,
     batch: &Stage1BlockBatch,
@@ -478,19 +575,26 @@ pub fn try_decode_bcpack_blocks_detile(
 ) -> Result<Option<usize>, DecompError> {
     let runtime_opt = RUNTIME.get_or_init(|| match GpuDecompRuntime::new_builtin(device) {
         Ok(rt) => {
-            tracing::info!("gpu_decomp: D3D12 Async Compute queue + 2-stage cs_6_6 PSOs ready");
-            Some(Mutex::new(rt))
+            tracing::info!(
+                slots = RING_SLOTS,
+                main_dxil_bytes = MAIN_DXIL.len(),
+                block_detile_dxil_bytes = BLOCK_DETILE_DXIL.len(),
+                "gpu_decomp: D3D12 Async Compute 3-slot queue + embedded cs_6_6 DXIL PSOs ready"
+            );
+            Some(rt)
         }
         Err(err) => {
             tracing::warn!(?err, "gpu_decomp: Async Compute init failed; staying on CPU bcpack");
             None
         }
     });
-    let Some(rt_lock) = runtime_opt.as_ref() else {
+    let Some(rt) = runtime_opt.as_ref() else {
         return Ok(None);
     };
-    let mut rt = rt_lock.lock().unwrap_or_else(|e| e.into_inner());
     let (written, gpu_us) = rt.submit_and_read_blocks_detile(batch, params, patterns, dst)?;
+    if params.detile_enabled != 0 {
+        DETILE_FUSED_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+    }
     let elapsed_us = gpu_us.unwrap_or(0);
     crate::gpu_detile::record_fused_telemetry(1, u64::from(params.num_blocks), elapsed_us, 0);
     Ok(Some(written))
@@ -966,7 +1070,8 @@ pub fn encode_bcpack_tile(raw_blocks: &[u8], block_16b: bool) -> Result<Vec<u8>,
     Ok(out)
 }
 
-/// Locates `dxc.exe` (PATH first, then latest Windows 10/11 SDK x64 bin).
+/// Dev-only helper: locates `dxc.exe` (PATH first, then latest Windows 10/11 SDK x64 bin).
+/// Not called at runtime (production uses embedded `MAIN_DXIL` / `BLOCK_DETILE_DXIL`).
 pub fn find_dxc() -> Option<std::path::PathBuf> {
     if let Ok(out) = std::process::Command::new("dxc.exe").arg("--version").output()
         && out.status.success()
@@ -987,7 +1092,8 @@ pub fn find_dxc() -> Option<std::path::PathBuf> {
     best
 }
 
-/// Compiles a named `cs_6_6` entry point of `gpu_decomp.hlsl` via `dxc.exe -O3 -WX`.
+/// Dev-only helper: compiles a named `cs_6_6` entry point of `gpu_decomp.hlsl` via `dxc.exe -O3 -WX`.
+/// Not called at runtime (production loads embedded `MAIN_DXIL` / `BLOCK_DETILE_DXIL`).
 pub fn compile_entry_with_dxc(entry: &str) -> Result<Vec<u8>, DecompError> {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let dxc = find_dxc().ok_or(DecompError::ShaderCompileFailed)?;
@@ -2337,13 +2443,111 @@ fn create_buffer(
 /// Triple-buffered Async Compute staging/command ring depth (`V7-E6d`).
 pub const RING_SLOTS: usize = 3;
 
+/// Lock-minimal bounded slot pool (`RING_SLOTS = 3`) so concurrent callers overlap
+/// upload, command recording, GPU compute execution, fence wait, and readback.
+#[derive(Debug)]
+struct SlotPoolState {
+    free_mask: u64,
+    in_flight: usize,
+    in_flight_peak: usize,
+    cursor: usize,
+}
+
+#[derive(Debug)]
+struct SlotPool {
+    capacity: usize,
+    state: Mutex<SlotPoolState>,
+    avail: Condvar,
+}
+
+impl SlotPool {
+    fn new(capacity: usize) -> Arc<Self> {
+        assert!((1..=64).contains(&capacity));
+        let mask = if capacity == 64 { u64::MAX } else { (1u64 << capacity) - 1 };
+        Arc::new(Self {
+            capacity,
+            state: Mutex::new(SlotPoolState {
+                free_mask: mask,
+                in_flight: 0,
+                in_flight_peak: 0,
+                cursor: 0,
+            }),
+            avail: Condvar::new(),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>) -> SlotLease {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.free_mask == 0 {
+            state = self.avail.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        let mut chosen = 0usize;
+        for off in 0..self.capacity {
+            let idx = (state.cursor + off) % self.capacity;
+            if (state.free_mask & (1u64 << idx)) != 0 {
+                chosen = idx;
+                break;
+            }
+        }
+        state.free_mask &= !(1u64 << chosen);
+        state.cursor = (chosen + 1) % self.capacity;
+        state.in_flight += 1;
+        if state.in_flight > state.in_flight_peak {
+            state.in_flight_peak = state.in_flight;
+        }
+        let peak = state.in_flight_peak;
+        drop(state);
+        SlotLease {
+            pool: Arc::clone(self),
+            slot_index: chosen,
+            observed_peak: peak,
+        }
+    }
+
+    #[cfg(test)]
+    fn in_flight_peak(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).in_flight_peak
+    }
+}
+
+#[derive(Debug)]
+struct SlotLease {
+    pool: Arc<SlotPool>,
+    slot_index: usize,
+    observed_peak: usize,
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert_eq!(state.free_mask & (1u64 << self.slot_index), 0);
+        state.free_mask |= 1u64 << self.slot_index;
+        state.in_flight -= 1;
+        drop(state);
+        self.pool.avail.notify_one();
+    }
+}
+
+/// Copies the 2-word `[bytes_written, err_flag]` GPU status buffer onto the stack
+/// (zero heap allocations per dispatch).
+#[inline]
+unsafe fn read_status_pair(ptr: *const u32) -> [u32; 2] {
+    let mut out = [0u32; 2];
+    unsafe {
+        std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), 2);
+    }
+    out
+}
+
 /// Receipt for an in-flight asynchronous GPU decompression batch.
+/// Holding this keeps its ring slot reserved until `wait_and_read_batch` (or drop).
 #[derive(Clone, Debug)]
 pub struct InFlightBatch {
     pub slot_index: usize,
     pub fence_value: u64,
     jobs: Vec<DecompJob>,
     total_dst_bytes: usize,
+    _lease: Arc<SlotLease>,
 }
 
 fn buffer_barriers_enhanced(
@@ -2397,11 +2601,18 @@ struct DecompRingSlot {
     status_default: ID3D12Resource,
     status_readback: ID3D12Resource,
     scratch_default: ID3D12Resource,
+    patterns_upload: ID3D12Resource,
+    patterns_cap: usize,
+    ts_heap: Option<ID3D12QueryHeap>,
+    ts_readback: Option<ID3D12Resource>,
     cap_jobs: usize,
     cap_src: usize,
     cap_dst: usize,
     cap_scratch: usize,
 }
+
+// SAFETY: accessed exclusively under its per-slot `Mutex` while holding a unique `SlotLease`.
+unsafe impl Send for DecompRingSlot {}
 
 impl Drop for DecompRingSlot {
     fn drop(&mut self) {
@@ -2414,7 +2625,11 @@ impl Drop for DecompRingSlot {
 }
 
 impl DecompRingSlot {
-    fn new(device: &ID3D12Device, pso: &ID3D12PipelineState) -> Result<Self, DecompError> {
+    fn new(
+        device: &ID3D12Device,
+        pso: &ID3D12PipelineState,
+        timestamps_enabled: bool,
+    ) -> Result<Self, DecompError> {
         let allocator: ID3D12CommandAllocator =
             unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE) }
                 .map_err(|_| DecompError::DeviceUnavailable)?;
@@ -2432,6 +2647,7 @@ impl DecompRingSlot {
         let cap_src = 256 * 1024;
         let cap_dst = 256 * 1024;
         let cap_scratch = 256 * 1024;
+        let patterns_cap = 4096usize;
 
         let jobs_upload = create_buffer(
             device,
@@ -2497,6 +2713,37 @@ impl DecompRingSlot {
             D3D12_RESOURCE_STATE_COMMON,
         )
         .map_err(|_| DecompError::GpuDispatchFailed)?;
+        let patterns_upload = create_buffer(
+            device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            patterns_cap as u64,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )
+        .map_err(|_| DecompError::GpuDispatchFailed)?;
+        let (ts_heap, ts_readback) = if timestamps_enabled {
+            let qh_desc = D3D12_QUERY_HEAP_DESC {
+                Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                Count: 2,
+                NodeMask: 0,
+            };
+            let mut qh: Option<ID3D12QueryHeap> = None;
+            if unsafe { device.CreateQueryHeap(&qh_desc, &mut qh) }.is_ok()
+                && let Ok(rb) = create_buffer(
+                    device,
+                    D3D12_HEAP_TYPE_READBACK,
+                    16,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )
+            {
+                (qh, Some(rb))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             allocator,
@@ -2512,6 +2759,10 @@ impl DecompRingSlot {
             status_default,
             status_readback,
             scratch_default,
+            patterns_upload,
+            patterns_cap,
+            ts_heap,
+            ts_readback,
             cap_jobs,
             cap_src,
             cap_dst,
@@ -2519,8 +2770,14 @@ impl DecompRingSlot {
         })
     }
 
-    fn ensure_capacity(&mut self, device: &ID3D12Device, batch: &FramedBatch) -> Result<(), DecompError> {
-        let need_jobs = batch.jobs.len();
+    fn ensure_capacity_sizes(
+        &mut self,
+        device: &ID3D12Device,
+        need_jobs: usize,
+        need_src: usize,
+        need_dst: usize,
+        need_scratch: usize,
+    ) -> Result<(), DecompError> {
         if need_jobs > self.cap_jobs {
             let cap = need_jobs.next_power_of_two();
             self.jobs_upload = create_buffer(
@@ -2549,8 +2806,8 @@ impl DecompRingSlot {
             .map_err(|_| DecompError::GpuDispatchFailed)?;
             self.cap_jobs = cap;
         }
-        if batch.src_payload.len() > self.cap_src {
-            let cap = batch.src_payload.len().next_power_of_two();
+        if need_src > self.cap_src {
+            let cap = need_src.next_power_of_two();
             self.src_upload = create_buffer(
                 device,
                 D3D12_HEAP_TYPE_UPLOAD,
@@ -2569,8 +2826,8 @@ impl DecompRingSlot {
             .map_err(|_| DecompError::GpuDispatchFailed)?;
             self.cap_src = cap;
         }
-        if batch.total_dst_bytes > self.cap_dst {
-            let cap = batch.total_dst_bytes.next_power_of_two();
+        if need_dst > self.cap_dst {
+            let cap = need_dst.next_power_of_two();
             self.dst_default = create_buffer(
                 device,
                 D3D12_HEAP_TYPE_DEFAULT,
@@ -2589,8 +2846,8 @@ impl DecompRingSlot {
             .map_err(|_| DecompError::GpuDispatchFailed)?;
             self.cap_dst = cap;
         }
-        if batch.total_scratch_bytes > self.cap_scratch {
-            let cap = batch.total_scratch_bytes.next_power_of_two();
+        if need_scratch > self.cap_scratch {
+            let cap = need_scratch.next_power_of_two();
             self.scratch_default = create_buffer(
                 device,
                 D3D12_HEAP_TYPE_DEFAULT,
@@ -2600,6 +2857,26 @@ impl DecompRingSlot {
             )
             .map_err(|_| DecompError::GpuDispatchFailed)?;
             self.cap_scratch = cap;
+        }
+        Ok(())
+    }
+
+    fn ensure_patterns_capacity(
+        &mut self,
+        device: &ID3D12Device,
+        need_patterns: usize,
+    ) -> Result<(), DecompError> {
+        if need_patterns > self.patterns_cap {
+            let cap = need_patterns.next_power_of_two();
+            self.patterns_upload = create_buffer(
+                device,
+                D3D12_HEAP_TYPE_UPLOAD,
+                cap as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )
+            .map_err(|_| DecompError::GpuDispatchFailed)?;
+            self.patterns_cap = cap;
         }
         Ok(())
     }
@@ -2645,38 +2922,40 @@ fn wait_for_fence_value(
 }
 
 /// Real D3D12 Async Compute decompression runtime with dedicated COMPUTE queue,
-/// triple-buffered (3-slot) allocator/staging ring, batched Enhanced Barriers
-/// (`ID3D12GraphicsCommandList7::Barrier`), `bcpack-tables` buffer, and
-/// monotonic fence tracking with `u64::MAX` TDR detection.
+/// triple-buffered (3-slot) independent allocator/staging/pattern/timestamp ring,
+/// batched Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`), `bcpack-tables`
+/// buffer, and monotonic fence tracking with `u64::MAX` TDR detection.
+///
+/// Only the microsecond `ExecuteCommandLists` + `Signal` submission step holds
+/// `submit_fence`; upload, command recording, fence wait, and readback run fully
+/// concurrently across all 3 slots.
 pub struct GpuDecompRuntime {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
-    next_fence: u64,
-    cursor: usize,
+    submit_fence: Mutex<u64>,
+    slot_pool: Arc<SlotPool>,
     pipeline: GpuDecompPipeline,
     block_detile_pipeline: Option<GpuBlockDetilePipeline>,
     tables_buf: ID3D12Resource,
-    patterns_upload: ID3D12Resource,
-    patterns_cap: usize,
     zero_status_upload: ID3D12Resource,
-    ts_heap: Option<ID3D12QueryHeap>,
-    ts_readback: Option<ID3D12Resource>,
     ts_freq: u64,
-    slots: [DecompRingSlot; RING_SLOTS],
+    slots: [Mutex<DecompRingSlot>; RING_SLOTS],
 }
 
-// SAFETY: guarded externally by `Mutex` and uses thread-safe D3D12/event handles.
+// SAFETY: D3D12 device/queue/fence/resource handles are free-threaded; mutable queue
+// submission is serialized by `submit_fence`, and each slot is exclusively leased via
+// `slot_pool` and guarded by its own `Mutex`.
 unsafe impl Send for GpuDecompRuntime {}
+unsafe impl Sync for GpuDecompRuntime {}
 
 impl GpuDecompRuntime {
-    /// Creates an Async Compute runtime by compiling both `main` and `main_blocks_detile`
-    /// from `gpu_decomp.hlsl` via `dxc.exe` and pre-uploading `bcpack-tables.bin`.
+    /// Creates an Async Compute runtime from embedded precompiled `cs_6_6` DXIL
+    /// (`MAIN_DXIL` and `BLOCK_DETILE_DXIL`) and pre-uploads `bcpack-tables.bin`.
+    /// Zero runtime `dxc.exe` dependency on end-user PCs.
     pub fn new_builtin(device: &ID3D12Device) -> Result<Self, DecompError> {
-        let dxil = compile_dxil_with_dxc()?;
-        let bd_dxil = compile_block_detile_dxil_with_dxc()?;
-        let mut rt = Self::new(device, &dxil, larp_formats::bcpack::IDENTITY[1])?;
-        rt.attach_block_detile_dxil(&bd_dxil)?;
+        let mut rt = Self::new(device, MAIN_DXIL, larp_formats::bcpack::IDENTITY[1])?;
+        rt.attach_block_detile_dxil(BLOCK_DETILE_DXIL)?;
         Ok(rt)
     }
 
@@ -2719,20 +2998,13 @@ impl GpuDecompRuntime {
         .map_err(|_| DecompError::GpuDispatchFailed)?;
         unsafe {
             let mut ptr = std::ptr::null_mut();
-            tables_buf.Map(0, None, Some(&mut ptr)).map_err(|_| DecompError::GpuDispatchFailed)?;
+            tables_buf
+                .Map(0, Some(&EMPTY_READ_RANGE), Some(&mut ptr))
+                .map_err(|_| DecompError::GpuDispatchFailed)?;
             std::ptr::copy_nonoverlapping(packed_tables.as_ptr(), ptr.cast::<u8>(), packed_tables.len());
             tables_buf.Unmap(0, None);
         }
 
-        let patterns_cap = 4096usize;
-        let patterns_upload = create_buffer(
-            device,
-            D3D12_HEAP_TYPE_UPLOAD,
-            patterns_cap as u64,
-            D3D12_RESOURCE_FLAG_NONE,
-            D3D12_RESOURCE_STATE_GENERIC_READ,
-        )
-        .map_err(|_| DecompError::GpuDispatchFailed)?;
         let zero_status_upload = create_buffer(
             device,
             D3D12_HEAP_TYPE_UPLOAD,
@@ -2743,67 +3015,66 @@ impl GpuDecompRuntime {
         .map_err(|_| DecompError::GpuDispatchFailed)?;
         unsafe {
             let mut zptr = std::ptr::null_mut();
-            zero_status_upload.Map(0, None, Some(&mut zptr)).map_err(|_| DecompError::GpuDispatchFailed)?;
+            zero_status_upload
+                .Map(0, Some(&EMPTY_READ_RANGE), Some(&mut zptr))
+                .map_err(|_| DecompError::GpuDispatchFailed)?;
             std::ptr::write_bytes(zptr.cast::<u8>(), 0, 256);
             zero_status_upload.Unmap(0, None);
         }
 
-        let (ts_heap, ts_readback, ts_freq) = unsafe {
-            let freq = queue.GetTimestampFrequency().unwrap_or(0);
-            if freq > 0 {
-                let qh_desc = D3D12_QUERY_HEAP_DESC {
-                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                    Count: 2,
-                    NodeMask: 0,
-                };
-                let mut qh: Option<ID3D12QueryHeap> = None;
-                if device.CreateQueryHeap(&qh_desc, &mut qh).is_ok()
-                    && let Ok(rb) = create_buffer(
-                        device,
-                        D3D12_HEAP_TYPE_READBACK,
-                        16,
-                        D3D12_RESOURCE_FLAG_NONE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )
-                {
-                    (qh, Some(rb), freq)
-                } else {
-                    (None, None, 0)
-                }
-            } else {
-                (None, None, 0)
-            }
-        };
-
+        let ts_freq = unsafe { queue.GetTimestampFrequency().unwrap_or(0) };
+        let timestamps_enabled = ts_freq > 0;
         let slots = [
-            DecompRingSlot::new(device, &pipeline.pso)?,
-            DecompRingSlot::new(device, &pipeline.pso)?,
-            DecompRingSlot::new(device, &pipeline.pso)?,
+            Mutex::new(DecompRingSlot::new(device, &pipeline.pso, timestamps_enabled)?),
+            Mutex::new(DecompRingSlot::new(device, &pipeline.pso, timestamps_enabled)?),
+            Mutex::new(DecompRingSlot::new(device, &pipeline.pso, timestamps_enabled)?),
         ];
 
         Ok(Self {
             device: device.clone(),
             queue,
             fence,
-            next_fence: 0,
-            cursor: 0,
+            submit_fence: Mutex::new(0),
+            slot_pool: SlotPool::new(RING_SLOTS),
             pipeline,
             block_detile_pipeline: None,
             tables_buf,
-            patterns_upload,
-            patterns_cap,
             zero_status_upload,
-            ts_heap,
-            ts_readback,
             ts_freq,
             slots,
         })
     }
 
+    fn acquire_slot(&self) -> Arc<SlotLease> {
+        let lease = self.slot_pool.acquire();
+        CONCURRENT_PEAK.fetch_max(lease.observed_peak as u64, Ordering::Relaxed);
+        Arc::new(lease)
+    }
+
+    /// Executes `cmd_list` and signals the monotonic fence under the short `submit_fence`
+    /// mutex, returning immediately so fence waiting and readback run unlocked.
+    fn submit_command_list(&self, cmd_list: &ID3D12GraphicsCommandList) -> Result<u64, DecompError> {
+        let list: ID3D12CommandList =
+            windows::core::Interface::cast(cmd_list).map_err(|_| DecompError::GpuDispatchFailed)?;
+        let mut next = self.submit_fence.lock().unwrap_or_else(|e| e.into_inner());
+        let target = next.saturating_add(1);
+        if target == u64::MAX {
+            return Err(DecompError::DeviceLost);
+        }
+        unsafe {
+            self.queue.ExecuteCommandLists(&[Some(list)]);
+            *next = target;
+            self.queue.Signal(&self.fence, target).map_err(|_| DecompError::DeviceLost)?;
+        }
+        Ok(target)
+    }
+
     /// Dispatches Stage 2 `main_blocks_detile` (`Dispatch(ceil(num_blocks / 64), 1, 1)`)
     /// directly into `dst`, returning `(bytes_written, optional_gpu_kernel_us)`.
+    /// Concurrent callers each lease an independent slot so upload, GPU dispatch,
+    /// fence wait, and readback overlap across all `RING_SLOTS` slots.
     pub fn submit_and_read_blocks_detile(
-        &mut self,
+        &self,
         batch: &Stage1BlockBatch,
         params: &BlockDetileParams,
         patterns: &[u8],
@@ -2816,62 +3087,29 @@ impl GpuDecompRuntime {
         if dst.len() < dst_len {
             return Err(DecompError::OutputOverflow);
         }
-        if patterns.len() > self.patterns_cap {
-            let cap = patterns.len().next_power_of_two();
-            self.patterns_upload = create_buffer(
-                &self.device,
-                D3D12_HEAP_TYPE_UPLOAD,
-                cap as u64,
-                D3D12_RESOURCE_FLAG_NONE,
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-            )
-            .map_err(|_| DecompError::GpuDispatchFailed)?;
-            self.patterns_cap = cap;
-        }
-        let slot_index = self.cursor % RING_SLOTS;
-        self.cursor = (slot_index + 1) % RING_SLOTS;
-        let slot = &mut self.slots[slot_index];
+
+        let _lease = self.acquire_slot();
+        let mut slot = self.slots[_lease.slot_index].lock().unwrap_or_else(|e| e.into_inner());
         wait_for_fence_value(&self.device, &self.fence, slot.fence_event, slot.fence_value)?;
-        let cap_dummy = FramedBatch {
-            slot_index,
-            jobs: Vec::new(),
-            src_payload: Vec::new(),
-            total_dst_bytes: dst_len,
-            total_scratch_bytes: 0,
-        };
-        slot.ensure_capacity(&self.device, &cap_dummy)?;
-        if batch.packed_src.len() > slot.cap_src {
-            let cap = batch.packed_src.len().next_power_of_two();
-            slot.src_upload = create_buffer(
-                &self.device,
-                D3D12_HEAP_TYPE_UPLOAD,
-                cap as u64,
-                D3D12_RESOURCE_FLAG_NONE,
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-            )
-            .map_err(|_| DecompError::GpuDispatchFailed)?;
-            slot.src_default = create_buffer(
-                &self.device,
-                D3D12_HEAP_TYPE_DEFAULT,
-                cap as u64,
-                D3D12_RESOURCE_FLAG_NONE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )
-            .map_err(|_| DecompError::GpuDispatchFailed)?;
-            slot.cap_src = cap;
-        }
+        slot.ensure_capacity_sizes(&self.device, 0, batch.packed_src.len(), dst_len, 0)?;
+        slot.ensure_patterns_capacity(&self.device, patterns.len())?;
+
         unsafe {
             let mut sptr = std::ptr::null_mut();
-            slot.src_upload.Map(0, None, Some(&mut sptr)).map_err(|_| DecompError::GpuDispatchFailed)?;
+            slot.src_upload
+                .Map(0, Some(&EMPTY_READ_RANGE), Some(&mut sptr))
+                .map_err(|_| DecompError::GpuDispatchFailed)?;
             std::ptr::copy_nonoverlapping(batch.packed_src.as_ptr(), sptr.cast::<u8>(), batch.packed_src.len());
             slot.src_upload.Unmap(0, None);
 
             let patterns_va = if !patterns.is_empty() {
                 let mut pptr = std::ptr::null_mut();
-                self.patterns_upload.Map(0, None, Some(&mut pptr)).map_err(|_| DecompError::GpuDispatchFailed)?;
+                slot.patterns_upload
+                    .Map(0, Some(&EMPTY_READ_RANGE), Some(&mut pptr))
+                    .map_err(|_| DecompError::GpuDispatchFailed)?;
                 std::ptr::copy_nonoverlapping(patterns.as_ptr(), pptr.cast::<u8>(), patterns.len());
-                self.patterns_upload.Unmap(0, None);
-                self.patterns_upload.GetGPUVirtualAddress()
+                slot.patterns_upload.Unmap(0, None);
+                slot.patterns_upload.GetGPUVirtualAddress()
             } else {
                 self.tables_buf.GetGPUVirtualAddress()
             };
@@ -2907,7 +3145,7 @@ impl GpuDecompRuntime {
                 D3D12_BARRIER_ACCESS_COPY_DEST,
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             );
-            if let Some(qh) = self.ts_heap.as_ref() {
+            if let Some(qh) = slot.ts_heap.as_ref() {
                 slot.cmd_list.EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 0);
             }
             bd_pipe.record_dispatch(
@@ -2919,7 +3157,7 @@ impl GpuDecompRuntime {
                 slot.dst_default.GetGPUVirtualAddress(),
                 slot.status_default.GetGPUVirtualAddress(),
             );
-            if let (Some(qh), Some(rb)) = (self.ts_heap.as_ref(), self.ts_readback.as_ref()) {
+            if let (Some(qh), Some(rb)) = (slot.ts_heap.as_ref(), slot.ts_readback.as_ref()) {
                 slot.cmd_list.EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, 1);
                 slot.cmd_list.ResolveQueryData(qh, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, rb, 0);
             }
@@ -2943,41 +3181,40 @@ impl GpuDecompRuntime {
             slot.cmd_list.CopyBufferRegion(&slot.status_readback, 0, &slot.status_default, 0, 8);
             slot.cmd_list.Close().map_err(|_| DecompError::GpuDispatchFailed)?;
 
-            let list: ID3D12CommandList =
-                windows::core::Interface::cast(&slot.cmd_list).map_err(|_| DecompError::GpuDispatchFailed)?;
-            self.queue.ExecuteCommandLists(&[Some(list)]);
-
-            let target = self.next_fence.saturating_add(1);
-            if target == u64::MAX {
-                return Err(DecompError::DeviceLost);
-            }
-            self.next_fence = target;
+            let target = self.submit_command_list(&slot.cmd_list)?;
             slot.fence_value = target;
-            self.queue.Signal(&self.fence, target).map_err(|_| DecompError::DeviceLost)?;
+            // Unlocked w.r.t. `submit_fence` and the other 2 slots while waiting + reading back.
             wait_for_fence_value(&self.device, &self.fence, slot.fence_event, target)?;
 
+            let status_range = D3D12_RANGE { Begin: 0, End: 8 };
             let mut st_ptr = std::ptr::null_mut();
-            slot.status_readback.Map(0, None, Some(&mut st_ptr)).map_err(|_| DecompError::GpuDispatchFailed)?;
-            let st = std::slice::from_raw_parts(st_ptr.cast::<u32>(), 2).to_vec();
-            slot.status_readback.Unmap(0, None);
+            slot.status_readback
+                .Map(0, Some(&status_range), Some(&mut st_ptr))
+                .map_err(|_| DecompError::GpuDispatchFailed)?;
+            let st = read_status_pair(st_ptr.cast::<u32>());
+            slot.status_readback.Unmap(0, Some(&EMPTY_READ_RANGE));
             let expected_bytes = params.num_blocks * params.elem_bytes;
             if st[1] != 0 || st[0] != expected_bytes {
                 return Err(DecompError::GpuDecodeError);
             }
 
+            let dst_range = D3D12_RANGE { Begin: 0, End: dst_len };
             let mut dptr = std::ptr::null_mut();
-            slot.dst_readback.Map(0, None, Some(&mut dptr)).map_err(|_| DecompError::GpuDispatchFailed)?;
+            slot.dst_readback
+                .Map(0, Some(&dst_range), Some(&mut dptr))
+                .map_err(|_| DecompError::GpuDispatchFailed)?;
             std::ptr::copy_nonoverlapping(dptr.cast::<u8>(), dst.as_mut_ptr(), dst_len);
-            slot.dst_readback.Unmap(0, None);
+            slot.dst_readback.Unmap(0, Some(&EMPTY_READ_RANGE));
 
-            let gpu_us = if let Some(rb) = self.ts_readback.as_ref()
+            let gpu_us = if let Some(rb) = slot.ts_readback.as_ref()
                 && self.ts_freq > 0
             {
+                let ts_range = D3D12_RANGE { Begin: 0, End: 16 };
                 let mut tptr = std::ptr::null_mut();
-                if rb.Map(0, None, Some(&mut tptr)).is_ok() {
+                if rb.Map(0, Some(&ts_range), Some(&mut tptr)).is_ok() {
                     let ts = std::slice::from_raw_parts(tptr.cast::<u64>(), 2);
                     let delta = ts[1].saturating_sub(ts[0]);
-                    rb.Unmap(0, None);
+                    rb.Unmap(0, Some(&EMPTY_READ_RANGE));
                     Some((delta.saturating_mul(1_000_000)) / self.ts_freq)
                 } else {
                     None
@@ -2989,15 +3226,21 @@ impl GpuDecompRuntime {
         }
     }
 
-    /// Uploads and submits `batch` into the next ring slot (`0..RING_SLOTS`) using
+    /// Uploads and submits `batch` into the next free ring slot (`0..RING_SLOTS`) using
     /// batched Enhanced Barriers, waiting only if that specific slot is still in flight.
-    pub fn submit_batch_async(&mut self, batch: &FramedBatch) -> Result<InFlightBatch, DecompError> {
-        let slot_index = self.cursor % RING_SLOTS;
-        self.cursor = (slot_index + 1) % RING_SLOTS;
-        let slot = &mut self.slots[slot_index];
+    pub fn submit_batch_async(&self, batch: &FramedBatch) -> Result<InFlightBatch, DecompError> {
+        let lease = self.acquire_slot();
+        let slot_index = lease.slot_index;
+        let mut slot = self.slots[slot_index].lock().unwrap_or_else(|e| e.into_inner());
         // Reclaim only this ring slot's prior GPU submission (allows 2 other slots in flight).
         wait_for_fence_value(&self.device, &self.fence, slot.fence_event, slot.fence_value)?;
-        slot.ensure_capacity(&self.device, batch)?;
+        slot.ensure_capacity_sizes(
+            &self.device,
+            batch.jobs.len(),
+            batch.src_payload.len(),
+            batch.total_dst_bytes,
+            batch.total_scratch_bytes,
+        )?;
 
         let jobs_bytes = unsafe {
             std::slice::from_raw_parts(
@@ -3007,13 +3250,17 @@ impl GpuDecompRuntime {
         };
         unsafe {
             let mut ptr = std::ptr::null_mut();
-            slot.jobs_upload.Map(0, None, Some(&mut ptr)).map_err(|_| DecompError::GpuDispatchFailed)?;
+            slot.jobs_upload
+                .Map(0, Some(&EMPTY_READ_RANGE), Some(&mut ptr))
+                .map_err(|_| DecompError::GpuDispatchFailed)?;
             std::ptr::copy_nonoverlapping(jobs_bytes.as_ptr(), ptr.cast::<u8>(), jobs_bytes.len());
             slot.jobs_upload.Unmap(0, None);
 
             if !batch.src_payload.is_empty() {
                 let mut sptr = std::ptr::null_mut();
-                slot.src_upload.Map(0, None, Some(&mut sptr)).map_err(|_| DecompError::GpuDispatchFailed)?;
+                slot.src_upload
+                    .Map(0, Some(&EMPTY_READ_RANGE), Some(&mut sptr))
+                    .map_err(|_| DecompError::GpuDispatchFailed)?;
                 std::ptr::copy_nonoverlapping(
                     batch.src_payload.as_ptr(),
                     sptr.cast::<u8>(),
@@ -3076,23 +3323,15 @@ impl GpuDecompRuntime {
             );
             slot.cmd_list.Close().map_err(|_| DecompError::GpuDispatchFailed)?;
 
-            let list: ID3D12CommandList =
-                windows::core::Interface::cast(&slot.cmd_list).map_err(|_| DecompError::GpuDispatchFailed)?;
-            self.queue.ExecuteCommandLists(&[Some(list)]);
-
-            let target = self.next_fence.saturating_add(1);
-            if target == u64::MAX {
-                return Err(DecompError::DeviceLost);
-            }
-            self.next_fence = target;
+            let target = self.submit_command_list(&slot.cmd_list)?;
             slot.fence_value = target;
-            self.queue.Signal(&self.fence, target).map_err(|_| DecompError::DeviceLost)?;
 
             Ok(InFlightBatch {
                 slot_index,
                 fence_value: target,
                 jobs: batch.jobs.clone(),
                 total_dst_bytes: batch.total_dst_bytes,
+                _lease: lease,
             })
         }
     }
@@ -3100,32 +3339,35 @@ impl GpuDecompRuntime {
     /// Waits on `inflight`'s monotonic fence (guarding `u64::MAX` TDR) and reads back
     /// its status words and decoded destination slices from the slot's readback buffers.
     pub fn wait_and_read_batch(
-        &mut self,
+        &self,
         inflight: InFlightBatch,
     ) -> Result<Vec<(u32, Vec<u8>)>, DecompError> {
-        let slot = &self.slots[inflight.slot_index];
+        let slot = self.slots[inflight.slot_index].lock().unwrap_or_else(|e| e.into_inner());
         wait_for_fence_value(&self.device, &self.fence, slot.fence_event, inflight.fence_value)?;
         unsafe {
             let mut out = Vec::with_capacity(inflight.jobs.len());
+            let status_bytes = inflight.jobs.len() * 4;
+            let status_range = D3D12_RANGE { Begin: 0, End: status_bytes };
             let mut st_ptr = std::ptr::null_mut();
             slot.status_readback
-                .Map(0, None, Some(&mut st_ptr))
+                .Map(0, Some(&status_range), Some(&mut st_ptr))
                 .map_err(|_| DecompError::GpuDispatchFailed)?;
             let statuses = std::slice::from_raw_parts(st_ptr.cast::<u32>(), inflight.jobs.len()).to_vec();
-            slot.status_readback.Unmap(0, None);
+            slot.status_readback.Unmap(0, Some(&EMPTY_READ_RANGE));
 
             let mut dst_all = vec![0u8; inflight.total_dst_bytes];
             if inflight.total_dst_bytes > 0 {
+                let dst_range = D3D12_RANGE { Begin: 0, End: inflight.total_dst_bytes };
                 let mut dptr = std::ptr::null_mut();
                 slot.dst_readback
-                    .Map(0, None, Some(&mut dptr))
+                    .Map(0, Some(&dst_range), Some(&mut dptr))
                     .map_err(|_| DecompError::GpuDispatchFailed)?;
                 std::ptr::copy_nonoverlapping(
                     dptr.cast::<u8>(),
                     dst_all.as_mut_ptr(),
                     inflight.total_dst_bytes,
                 );
-                slot.dst_readback.Unmap(0, None);
+                slot.dst_readback.Unmap(0, Some(&EMPTY_READ_RANGE));
             }
 
             for (job, status) in inflight.jobs.iter().zip(statuses) {
@@ -3133,6 +3375,8 @@ impl GpuDecompRuntime {
                 let end = start + job.dst_len as usize;
                 out.push((status, dst_all[start..end].to_vec()));
             }
+            drop(slot);
+            drop(inflight);
             Ok(out)
         }
     }
@@ -3141,7 +3385,7 @@ impl GpuDecompRuntime {
     /// queue via the triple-buffered Enhanced Barrier ring, waits on the fence, and
     /// copies outputs back.
     pub fn submit_and_read_batch(
-        &mut self,
+        &self,
         batch: &FramedBatch,
     ) -> Result<Vec<(u32, Vec<u8>)>, DecompError> {
         if batch.jobs.is_empty() {
@@ -3155,6 +3399,187 @@ impl GpuDecompRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_dxil_headers_hashes_and_no_isfinite() {
+        for forbidden in ["isfinite(", "isnan(", "isinf("] {
+            assert!(!SHADER_SOURCE.contains(forbidden), "forbidden {forbidden} in gpu_decomp.hlsl");
+        }
+        fn fnv1a64(bytes: &[u8]) -> u64 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h
+        }
+        fn assert_valid_dxil(name: &str, bytes: &[u8], expected_len: usize, expected_hash: u64) {
+            assert!(!bytes.is_empty(), "{name} must be non-empty");
+            assert_eq!(bytes.len(), expected_len, "{name} byte length mismatch");
+            assert_eq!(fnv1a64(bytes), expected_hash, "{name} FNV-1a hash mismatch");
+            assert_eq!(&bytes[..4], b"DXBC", "{name} missing DXBC magic");
+            let total_size = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) as usize;
+            assert_eq!(total_size, bytes.len(), "{name} DXBC header size mismatch");
+            let part_count = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]) as usize;
+            let mut saw_dxil = false;
+            for i in 0..part_count {
+                let off_pos = 32 + i * 4;
+                let off = u32::from_le_bytes([
+                    bytes[off_pos],
+                    bytes[off_pos + 1],
+                    bytes[off_pos + 2],
+                    bytes[off_pos + 3],
+                ]) as usize;
+                if &bytes[off..off + 4] == b"DXIL" {
+                    saw_dxil = true;
+                }
+            }
+            assert!(saw_dxil, "{name} missing DXIL container chunk");
+        }
+        assert_valid_dxil("MAIN_DXIL", MAIN_DXIL, 99_632, 0x9de8_5a89_f96c_89cb);
+        assert_valid_dxil("BLOCK_DETILE_DXIL", BLOCK_DETILE_DXIL, 137_820, 0x3a4f_430f_a004_2cd9);
+    }
+
+    #[test]
+    fn slot_pool_overlaps_3_concurrent_workers_and_blocks_4th() {
+        use std::sync::Barrier;
+        use std::time::{Duration, Instant};
+
+        let pool = SlotPool::new(RING_SLOTS);
+        let barrier = Arc::new(Barrier::new(RING_SLOTS));
+        let active_slots = Arc::new(Mutex::new([false; RING_SLOTS]));
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let pool = Arc::clone(&pool);
+            let barrier = Arc::clone(&barrier);
+            let active_slots = Arc::clone(&active_slots);
+            handles.push(std::thread::spawn(move || {
+                let lease = pool.acquire();
+                let idx = lease.slot_index;
+                {
+                    let mut used = active_slots.lock().unwrap();
+                    assert!(!used[idx], "slot {idx} leased twice concurrently");
+                    used[idx] = true;
+                }
+                if tid < RING_SLOTS {
+                    // Deadlocks if SlotPool serializes callers instead of overlapping all 3 slots.
+                    barrier.wait();
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                let t_done = Instant::now();
+                {
+                    let mut used = active_slots.lock().unwrap();
+                    used[idx] = false;
+                }
+                drop(lease);
+                (tid, idx, t_done)
+            }));
+        }
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.join().unwrap());
+        }
+        assert_eq!(pool.in_flight_peak(), RING_SLOTS);
+        let first_three: std::collections::BTreeSet<usize> = results
+            .iter()
+            .filter(|(tid, _, _)| *tid < RING_SLOTS)
+            .map(|(_, idx, _)| *idx)
+            .collect();
+        assert_eq!(first_three.len(), RING_SLOTS);
+        let fourth_done = results.iter().find(|(tid, _, _)| *tid == 3).unwrap().2;
+        assert!(fourth_done.elapsed() <= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn resolve_block_detile_params_wires_export_addrlib_map_and_falls_back_linear() {
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+        let tiled_desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        };
+        let tiled_layout = Layout::new(&tiled_desc).unwrap();
+        let row_pitch = (tiled_layout.mips[0].width * 16).next_multiple_of(256);
+        let rows = tiled_layout.mips[0].height;
+        let dst_len = (row_pitch * rows) as usize;
+        let (tiled_blocks, tiled_params, pat_bytes) = resolve_block_detile_params(
+            7,
+            Some(TileDetileTarget {
+                layout: &tiled_layout,
+                mip: 0,
+                slice: 0,
+                row_pitch,
+                rows,
+                dst_base: 0,
+            }),
+            dst_len,
+        )
+        .unwrap();
+        assert_eq!(tiled_params.detile_enabled, 1);
+        assert!(!pat_bytes.is_empty());
+        assert_eq!(tiled_blocks as u32, tiled_params.tiled_blk_count);
+        assert_eq!(tiled_params.dst_bytes().unwrap(), dst_len);
+        assert_eq!(
+            resolve_block_detile_params(
+                7,
+                Some(TileDetileTarget {
+                    layout: &tiled_layout,
+                    mip: 0,
+                    slice: 0,
+                    row_pitch,
+                    rows,
+                    dst_base: 0,
+                }),
+                dst_len - 16,
+            )
+            .unwrap_err(),
+            DecompError::OutputOverflow
+        );
+
+        let linear_desc = Desc {
+            swizzle: Swizzle::LINEAR,
+            ..tiled_desc
+        };
+        let linear_layout = Layout::new(&linear_desc).unwrap();
+        let (lin_blocks, lin_params, lin_pats) = resolve_block_detile_params(
+            7,
+            Some(TileDetileTarget {
+                layout: &linear_layout,
+                mip: 0,
+                slice: 0,
+                row_pitch: linear_layout.mips[0].width * 16,
+                rows: linear_layout.mips[0].height,
+                dst_base: 0,
+            }),
+            1024,
+        )
+        .unwrap();
+        assert_eq!(lin_params.detile_enabled, 0);
+        assert!(lin_pats.is_empty());
+        assert_eq!(lin_blocks, 64);
+
+        let (none_blocks, none_params, none_pats) = resolve_block_detile_params(7, None, 1024).unwrap();
+        assert_eq!(none_params.detile_enabled, 0);
+        assert!(none_pats.is_empty());
+        assert_eq!(none_blocks, 64);
+        assert_eq!(resolve_block_detile_params(7, None, 10).unwrap_err(), DecompError::SizeMismatch);
+    }
+
+    #[test]
+    fn read_status_pair_copies_stack_u32x2_without_alloc() {
+        let src = [4096u32, 0u32];
+        let got = unsafe { read_status_pair(src.as_ptr()) };
+        assert_eq!(got, [4096, 0]);
+        let err_src = [0u32, 1u32];
+        assert_eq!(unsafe { read_status_pair(err_src.as_ptr()) }, [0, 1]);
+    }
 
     #[test]
     fn env_flag_defaults_off_and_parses_opt_in() {
@@ -3531,14 +3956,14 @@ mod tests {
 
     #[test]
     fn gpu_d3d12_async_compute_matches_cpu_bit_exact_all_codecs_and_6_bcpack_formats() {
-        let dxil = compile_dxil_with_dxc().expect("dxc.exe compiles gpu_decomp.hlsl cs_6_6 -WX");
+        let dxil = MAIN_DXIL;
         let Some(device) = make_d3d12_test_device() else {
-            eprintln!("gpu_decomp: no D3D12/WARP device available; verified DXIL compile only");
+            eprintln!("gpu_decomp: no D3D12/WARP device available; verified embedded DXIL only");
             return;
         };
         let raw_tables = synth_bcpack_tables();
         let tables = larp_formats::bcpack::Tables::parse(&raw_tables).unwrap();
-        let mut rt = GpuDecompRuntime::new(&device, &dxil, &raw_tables).expect("Async Compute runtime");
+        let rt = GpuDecompRuntime::new(&device, dxil, &raw_tables).expect("Async Compute runtime");
 
         let mut ring = BatchRing::new(1, 16, 256 * 1024, 256 * 1024);
         let mut expected: Vec<(String, Vec<u8>)> = Vec::new();
@@ -3640,14 +4065,14 @@ mod tests {
 
     #[test]
     fn gpu_d3d12_triple_buffered_ring_overlaps_3_slots_and_1mb_bc7_fast() {
-        let dxil = compile_dxil_with_dxc().expect("dxc.exe compiles gpu_decomp.hlsl cs_6_6 -WX");
+        let dxil = MAIN_DXIL;
         let Some(device) = make_d3d12_test_device() else {
             eprintln!("gpu_decomp: no D3D12/WARP device available; skipped hardware ring/1MiB test");
             return;
         };
         let raw_tables = synth_bcpack_tables();
         let tables = larp_formats::bcpack::Tables::parse(&raw_tables).unwrap();
-        let mut rt = GpuDecompRuntime::new(&device, &dxil, &raw_tables).expect("Async Compute runtime");
+        let rt = GpuDecompRuntime::new(&device, dxil, &raw_tables).expect("Async Compute runtime");
 
         // 1. Submit 3 independent batches back-to-back across slots 0, 1, 2 without stalling.
         let mut tickets = Vec::with_capacity(RING_SLOTS);
@@ -3728,18 +4153,17 @@ mod tests {
     fn gpu_stage2_blocks_detile_bit_exact_all_6_bc_formats_fused_addrlib_and_sub_200us() {
         use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
 
-        let dxil = compile_dxil_with_dxc().expect("dxc.exe compiles main cs_6_6 -WX");
-        let bd_dxil =
-            compile_block_detile_dxil_with_dxc().expect("dxc.exe compiles main_blocks_detile cs_6_6 -WX");
+        let dxil = MAIN_DXIL;
+        let bd_dxil = BLOCK_DETILE_DXIL;
         let Some(device) = make_d3d12_test_device() else {
-            eprintln!("gpu_decomp: no D3D12 device; verified Stage 2 DXIL compile only");
+            eprintln!("gpu_decomp: no D3D12 device; verified embedded Stage 2 DXIL only");
             return;
         };
         let raw_tables = synth_bcpack_tables();
         let cpu_tables = CpuBcpTables::parse(&raw_tables).unwrap();
         let fmt_tables = larp_formats::bcpack::Tables::parse(&raw_tables).unwrap();
-        let mut rt = GpuDecompRuntime::new(&device, &dxil, &raw_tables).expect("Async Compute runtime");
-        rt.attach_block_detile_dxil(&bd_dxil).expect("main_blocks_detile PSO");
+        let mut rt = GpuDecompRuntime::new(&device, dxil, &raw_tables).expect("Async Compute runtime");
+        rt.attach_block_detile_dxil(bd_dxil).expect("main_blocks_detile PSO");
 
         // 1. Bit-exact linear Stage 1 + Stage 2 across ALL 6 Xbox BCPack formats (BC1/3/4/5/6H/7).
         let specs: &[(u8, usize, &[u8], usize)] = &[
