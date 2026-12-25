@@ -101,8 +101,13 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 
 /// Always-on Stage 0 counters for `FN2-MEM.4` (relaxed increments).
 static WATCH_SYSCALLS: AtomicU64 = AtomicU64::new(0);
+static WATCH_SYSCALLS_ASK_RUN: AtomicU64 = AtomicU64::new(0);
+static WATCH_SYSCALLS_WRITES_FRESH: AtomicU64 = AtomicU64::new(0);
+static WATCH_SYSCALLS_WRITES_MARKED: AtomicU64 = AtomicU64::new(0);
+static WATCH_SYSCALLS_VERIFY: AtomicU64 = AtomicU64::new(0);
 static VEH_WRITE_TRAPS: AtomicU64 = AtomicU64::new(0);
 static WATCH_CONTRACT_SKIPS: AtomicU64 = AtomicU64::new(0);
+static WCHEAP_SCRATCH_CONTRACT_SKIPS: AtomicU64 = AtomicU64::new(0);
 static WATCH_VERIFY_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static WATCH_LAST_LOG_FRAME: AtomicU64 = AtomicU64::new(0);
 
@@ -171,13 +176,19 @@ fn register_stage0_exit_log() {
 
 fn log_stage0() {
     let ws = WATCH_SYSCALLS.load(Ordering::Relaxed);
+    let ar = WATCH_SYSCALLS_ASK_RUN.load(Ordering::Relaxed);
+    let wf = WATCH_SYSCALLS_WRITES_FRESH.load(Ordering::Relaxed);
+    let wm = WATCH_SYSCALLS_WRITES_MARKED.load(Ordering::Relaxed);
+    let vs = WATCH_SYSCALLS_VERIFY.load(Ordering::Relaxed);
     let vt = VEH_WRITE_TRAPS.load(Ordering::Relaxed);
     let cs = WATCH_CONTRACT_SKIPS.load(Ordering::Relaxed);
+    let scs = WCHEAP_SCRATCH_CONTRACT_SKIPS.load(Ordering::Relaxed);
     let vm = WATCH_VERIFY_MISMATCHES.load(Ordering::Relaxed);
     let wr = watch_retire();
     let wv = watch_verify();
+    let ca = crate::wcheap::contract_all_enabled();
     tracing::info!(
-        "fn2_mem4_watch: watch_syscalls={ws} veh_write_traps={vt} watch_contract_skips={cs} watch_verify_mismatches={vm} watch_retire={wr} watch_verify={wv}"
+        "fn2_mem4_watch: watch_syscalls={ws} ask_run={ar} writes_fresh={wf} writes_marked={wm} verify_syscalls={vs} veh_write_traps={vt} watch_contract_skips={cs} wcheap_scratch_contract_skips={scs} watch_verify_mismatches={vm} watch_retire={wr} watch_verify={wv} wcheap_contract_all={ca}"
     );
 }
 
@@ -204,6 +215,17 @@ pub(crate) fn stage0_counters() -> (u64, u64, u64, u64) {
     )
 }
 
+#[cfg(test)]
+pub(crate) fn stage0_breakdown() -> (u64, u64, u64, u64, u64) {
+    (
+        WATCH_SYSCALLS_ASK_RUN.load(Ordering::Relaxed),
+        WATCH_SYSCALLS_WRITES_FRESH.load(Ordering::Relaxed),
+        WATCH_SYSCALLS_WRITES_MARKED.load(Ordering::Relaxed),
+        WATCH_SYSCALLS_VERIFY.load(Ordering::Relaxed),
+        WCHEAP_SCRATCH_CONTRACT_SKIPS.load(Ordering::Relaxed),
+    )
+}
+
 // ----- Engine-contract registry (FN2-MEM.4) -----
 //
 // Ranges governed deterministically by `wcheap` (`gbuf_create_resource`,
@@ -217,6 +239,7 @@ const CONTRACT_OPEN_RANGES_CAP: usize = 64;
 
 struct ContractEntry {
     end: usize,
+    is_scratch: bool,
     open_locks: u32,
     open_ranges: Vec<(usize, usize)>,
     open_overflow: bool,
@@ -258,25 +281,27 @@ fn contract_overlapping_keys(table: &ContractTable, start: usize, end: usize) ->
     keys
 }
 
-/// Returns `Some((has_open_lock, clamped_open_ranges))` iff `[start, end)` is
+/// Returns `Some((has_open_lock, any_scratch, clamped_open_ranges))` iff `[start, end)` is
 /// wholly covered by registered engine-contract entries.
 fn contract_covers_and_open(
     table: &ContractTable,
     start: usize,
     end: usize,
-) -> Option<(bool, Vec<(usize, usize)>)> {
+) -> Option<(bool, bool, Vec<(usize, usize)>)> {
     if start >= end {
-        return Some((false, Vec::new()));
+        return Some((false, false, Vec::new()));
     }
     let mut spans: Vec<(usize, usize, bool)> = Vec::new();
     let mut open_ranges = Vec::new();
     let mut any_open = false;
+    let mut any_scratch = false;
 
     let mut visit = |s: usize, e: &ContractEntry| {
         if e.end <= start || s >= end {
             return;
         }
         spans.push((s, e.end, e.open_locks > 0));
+        any_scratch |= e.is_scratch;
         if e.open_locks > 0 {
             any_open = true;
             if e.open_overflow || e.open_ranges.is_empty() {
@@ -310,7 +335,7 @@ fn contract_covers_and_open(
     }
     if spans.len() == 1 {
         let (s, e, _) = spans[0];
-        return (s <= start && e >= end).then_some((any_open, open_ranges));
+        return (s <= start && e >= end).then_some((any_open, any_scratch, open_ranges));
     }
     spans.sort_unstable_by_key(|&(s, e, _)| (s, e));
     let mut covered_until = start;
@@ -320,7 +345,7 @@ fn contract_covers_and_open(
         }
         covered_until = covered_until.max(e);
     }
-    (covered_until >= end).then_some((any_open, open_ranges))
+    (covered_until >= end).then_some((any_open, any_scratch, open_ranges))
 }
 
 fn contract_covered(start: usize, end: usize) -> bool {
@@ -340,6 +365,17 @@ pub(crate) fn contract_is_covered_for_test(start: usize, end: usize) -> bool {
 /// When `initial_data` is true, records the initial dirty pages into the
 /// journal BEFORE publishing the contract entry so readers never miss them.
 pub(crate) fn contract_register(start: usize, end: usize, initial_data: bool) {
+    contract_register_inner(start, end, initial_data, false);
+}
+
+/// Registers a non-ring/non-`initial_data` `wcheap` scratch buffer under
+/// `LARP_WCHEAP_CONTRACT_ALL=1` so Stage 0 counts `wcheap_scratch_contract_skips`
+/// separately from immutable/ring contracts (`FN2-MEM.4`).
+pub(crate) fn contract_register_scratch(start: usize, end: usize, initial_data: bool) {
+    contract_register_inner(start, end, initial_data, true);
+}
+
+fn contract_register_inner(start: usize, end: usize, initial_data: bool, is_scratch: bool) {
     if start == 0 || start >= end {
         return;
     }
@@ -363,6 +399,7 @@ pub(crate) fn contract_register(start: usize, end: usize, initial_data: bool) {
         start,
         ContractEntry {
             end,
+            is_scratch,
             open_locks: 0,
             open_ranges: Vec::new(),
             open_overflow: false,
@@ -554,14 +591,15 @@ fn contract_try_query(
     if !watch_retire() || !CONTRACTS_ACTIVE.load(Ordering::Acquire) {
         return None;
     }
-    let (has_open, open_ranges) = {
+    let (has_open, any_scratch, open_ranges) = {
         let table = CONTRACTS.read().unwrap_or_else(|e| e.into_inner());
         contract_covers_and_open(&table, start, end)?
     };
     let mut marks = marks;
     if watch_verify() {
+        let _ = site;
         let ww = lock_write_watch(first * PAGE, last * PAGE);
-        if let Some(kpages) = query_write_watch_locked(first, last, site) {
+        if let Some(kpages) = query_write_watch_locked(first, last, 3) {
             contract_verify_kernel_pages(first, last, &open_ranges, &kpages);
             let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
             let out = if kpages.is_empty() && open_ranges.is_empty() {
@@ -594,6 +632,9 @@ fn contract_try_query(
     let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
     let out = journal_read_range_marked(first, last, marks);
     WATCH_CONTRACT_SKIPS.fetch_add(1, Ordering::Relaxed);
+    if any_scratch {
+        WCHEAP_SCRATCH_CONTRACT_SKIPS.fetch_add(1, Ordering::Relaxed);
+    }
     maybe_log_stage0();
     Some((now, out, !has_open))
 }
@@ -1291,6 +1332,13 @@ fn query_write_watch_locked(
         let mut count = needed;
         let mut granularity = 0u32;
         WATCH_SYSCALLS.fetch_add(1, Ordering::Relaxed);
+        match site {
+            0 => { WATCH_SYSCALLS_ASK_RUN.fetch_add(1, Ordering::Relaxed); }
+            1 => { WATCH_SYSCALLS_WRITES_MARKED.fetch_add(1, Ordering::Relaxed); }
+            2 => { WATCH_SYSCALLS_WRITES_FRESH.fetch_add(1, Ordering::Relaxed); }
+            3 => { WATCH_SYSCALLS_VERIFY.fetch_add(1, Ordering::Relaxed); }
+            _ => {}
+        }
         // SAFETY: `found` holds at least `count` entries.
         let failed = crate::vmcalls::timed(
             || unsafe {
@@ -1306,7 +1354,7 @@ fn query_write_watch_locked(
             |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
         ) != 0;
         #[cfg(feature = "diagnostics")]
-        calls::note(site, first, last, failed);
+        calls::note(site.min(1), first, last, failed);
         #[cfg(not(feature = "diagnostics"))]
         let _ = site;
         if failed {
@@ -1468,7 +1516,7 @@ pub(crate) fn writes_fresh(start: usize, end: usize) -> Option<(u64, Vec<(usize,
             return Some((asked, journal_read_range_marked(first, last, None), false));
         }
     }
-    let pages = query_write_watch_locked(first, last, 1)?;
+    let pages = query_write_watch_locked(first, last, 2)?;
     let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
     let out = if pages.is_empty() {
         journal_read_range_marked(first, last, None)
@@ -5615,5 +5663,42 @@ mod watch_tests {
         unsafe { (view.base as *mut u8).write_volatile(0x42) };
         let (_, vt1, _, _) = stage0_counters();
         assert!(vt1 > vt0, "on_write VEH must increment veh_write_traps");
+    }
+
+    #[test]
+    fn scratch_contract_and_syscall_breakdown_counters() {
+        let _serial = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let alloc = WriteWatchAlloc::new(2);
+        let (start, end) = (alloc.base, alloc.base + alloc.len);
+        WATCH_RETIRE_HERE.set(Some(true));
+        WATCH_VERIFY_HERE.set(Some(false));
+
+        let (ar0, wf0, wm0, vs0, scs0) = stage0_breakdown();
+        let (_, _, cs0, _) = stage0_counters();
+        let _ = writes_marked(start, end, false, None).expect("uncontracted writes_marked");
+        let _ = writes_fresh(start, end).expect("uncontracted writes_fresh");
+        let (ar1, wf1, wm1, vs1, scs1) = stage0_breakdown();
+        assert_eq!(ar1, ar0);
+        assert_eq!(wm1, wm0 + 1, "writes_marked must bump writes_marked breakdown");
+        assert_eq!(wf1, wf0 + 1, "writes_fresh must bump writes_fresh breakdown");
+        assert_eq!(vs1, vs0);
+        assert_eq!(scs1, scs0);
+
+        contract_register_scratch(start, end, true);
+        let _cg = ContractGuard { start, end };
+        let _ = writes_marked(start, end, true, None).expect("scratch contract query");
+        let (_, _, cs1, _) = stage0_counters();
+        let (_, _, _, _, scs2) = stage0_breakdown();
+        assert_eq!(cs1, cs0 + 1, "scratch skip must bump watch_contract_skips");
+        assert_eq!(scs2, scs1 + 1, "scratch skip must bump wcheap_scratch_contract_skips");
+
+        WATCH_VERIFY_HERE.set(Some(true));
+        let _ = writes_marked(start, end, false, None).expect("verify query");
+        let (_, _, _, vs2, _) = stage0_breakdown();
+        assert_eq!(vs2, vs1 + 1, "verify must bump verify_syscalls breakdown");
+
+        journal_clear_range(start / PAGE, end.div_ceil(PAGE));
+        WATCH_RETIRE_HERE.set(None);
+        WATCH_VERIFY_HERE.set(None);
     }
 }

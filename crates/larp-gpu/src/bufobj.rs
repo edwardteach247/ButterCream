@@ -581,13 +581,13 @@ pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
         ANY.store(true, std::sync::atomic::Ordering::Release);
         stale
     };
-    crate::watch::contract_register(object.start, object.start.saturating_add(object.len), true);
-    if object.len >= (256 << 10) {
-        crate::memory::register_slab(object.start as u64, object.len as u64);
-    }
     for gone in &stale {
         crate::watch::contract_unregister(gone.start, gone.start.saturating_add(gone.len), false);
         crate::memory::unregister_slab(gone.start as u64);
+    }
+    crate::watch::contract_register(object.start, object.start.saturating_add(object.len), true);
+    if object.len >= (256 << 10) {
+        crate::memory::register_slab(object.start as u64, object.len as u64);
     }
     add(CREATED + object.heap as usize, 1);
     add(CREATED_BYTES + object.heap as usize, object.len as u64);
