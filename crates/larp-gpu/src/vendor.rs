@@ -450,6 +450,19 @@ fn resolve_pci_ids(
     }
 }
 
+/// Computes `(queries, positions, committed_guard)` for `larp_shader::emit::sites::set_host_rt_mode`.
+/// Keeps all vendors on portable `TrianglePositions::Pool` so default shader digests are unchanged,
+/// and enables `committed_guard` on AMD (empty-TLAS guard).
+fn host_rt_mode_for(
+    rt_tier: i32,
+    vendor_id: u32,
+) -> (bool, larp_shader::emit::sites::TrianglePositions, bool) {
+    let queries = rt_tier >= 11;
+    let positions = larp_shader::emit::sites::TrianglePositions::Pool;
+    let committed_guard = queries && vendor_id == AMD;
+    (queries, positions, committed_guard)
+}
+
 /// The host device is made: finds its card's maker and features, tells the
 /// translator its wave size, and says it all in one line (the log, and
 /// [`line`] for the start's output).
@@ -491,6 +504,16 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     larp_shader::emit::set_host_native_16bit(caps.native_16bit);
     larp_shader::emit::set_host_shader_model(caps.shader_model);
     larp_shader::emit::set_host_rt_tier(caps.rt_tier);
+    let (rt_queries, rt_positions, rt_committed_guard) = host_rt_mode_for(caps.rt_tier, real_vendor);
+    larp_shader::emit::sites::set_host_rt_mode(rt_queries, rt_positions, rt_committed_guard);
+    tracing::info!(
+        initialized = larp_shader::emit::sites::host_rt_initialized(),
+        queries = rt_queries,
+        positions = ?rt_positions,
+        committed_guard = rt_committed_guard,
+        rt_tier = caps.rt_tier,
+        "host RT mode initialized"
+    );
     larp_shader::emit::set_host_work_graphs_tier(caps.work_graphs_tier);
     // Wave E.3 (V2-Bug #005): DXR 1.2 Shader Execution Reordering requires
     // SM 6.9 + RT Tier 1.2 AND hardware `OPTIONS22.SERActuallyReorders` (false
@@ -668,5 +691,18 @@ mod tests {
         // Wine / query error / zero vendor safely falls back to DXGI GetDesc1().
         assert_eq!(resolve_pci_ids(INTEL, 0xE20B, None), (INTEL, 0xE20B, false));
         assert_eq!(resolve_pci_ids(AMD, 0x744C, Some((0, 0))), (AMD, 0x744C, false));
+    }
+
+    #[test]
+    fn host_rt_mode_sets_amd_committed_guard_and_pool_positions() {
+        use larp_shader::emit::sites::TrianglePositions;
+        assert_eq!(host_rt_mode_for(11, NVIDIA), (true, TrianglePositions::Pool, false));
+        assert_eq!(host_rt_mode_for(12, NVIDIA), (true, TrianglePositions::Pool, false));
+        assert_eq!(host_rt_mode_for(11, AMD), (true, TrianglePositions::Pool, true));
+        assert_eq!(host_rt_mode_for(10, AMD), (false, TrianglePositions::Pool, false));
+        assert_eq!(host_rt_mode_for(0, INTEL), (false, TrianglePositions::Pool, false));
+        let (q, pos, guard) = host_rt_mode_for(11, NVIDIA);
+        larp_shader::emit::sites::set_host_rt_mode(q, pos, guard);
+        assert!(larp_shader::emit::sites::host_rt_initialized());
     }
 }

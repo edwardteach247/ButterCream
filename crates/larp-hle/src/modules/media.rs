@@ -42,21 +42,36 @@ const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
 /// string to hand to the host, or `Err((scheme, host))` for anything that
 /// is not a local file.
 fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
-    let text = String::from_utf16_lossy(url);
+    let raw = String::from_utf16_lossy(url);
+    let text = raw.trim_start();
     let drive = |s: &str| {
         let b = s.as_bytes();
         b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
     };
     let host_of = |rest: &str| rest.split(['/', '\\']).next().unwrap_or("").to_string();
-    let path = if let Some(rest) = text.strip_prefix(r"\\?\") {
+    let unc_host = |rest: &str| {
+        let after_unc = if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            &rest[4..]
+        } else {
+            rest
+        };
+        host_of(after_unc.trim_start_matches('\\'))
+    };
+    let norm = text.replace('/', "\\");
+    let path = if let Some(rest) = norm.strip_prefix(r"\\?\") {
         if !drive(rest) {
-            return Err(("unc".into(), host_of(rest.trim_start_matches("UNC\\"))));
+            return Err(("unc".into(), unc_host(rest)));
         }
-        text.clone()
-    } else if let Some(rest) = text.strip_prefix(r"\\").or_else(|| text.strip_prefix("//")) {
-        return Err(("unc".into(), host_of(rest)));
-    } else if drive(&text) {
-        text.clone()
+        text.to_owned()
+    } else if let Some(rest) = norm
+        .strip_prefix(r"\\.\")
+        .or_else(|| norm.strip_prefix(r"\?\"))
+        .or_else(|| norm.strip_prefix(r"\.\"))
+        .or_else(|| norm.strip_prefix(r"\\"))
+    {
+        return Err(("unc".into(), unc_host(rest)));
+    } else if drive(text) {
+        text.to_owned()
     } else if let Some((scheme, rest)) = text.split_once(':').filter(|(s, _)| {
         s.len() > 1
             && s.bytes()
@@ -67,22 +82,35 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
         if scheme != "file" {
             return Err((scheme, authority.map(host_of).unwrap_or_default()));
         }
-        let path = match authority {
+        let raw_path = match authority {
             Some(rest) => {
                 let host = host_of(rest);
                 if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
                     return Err((scheme, host));
                 }
-                &rest[host.len()..]
+                let after_host = &rest[host.len()..];
+                after_host
+                    .strip_prefix(['/', '\\'])
+                    .unwrap_or(after_host)
             }
             None => rest,
         };
-        let path = percent_decode(path.trim_start_matches(['/', '\\'])).replace('/', "\\");
-        if !drive(&path) {
-            // A local file without a drive: the host resolves it as is.
-            return Ok(with_nul(url));
+        let decoded = percent_decode(raw_path).replace('/', "\\");
+        let path = decoded.trim_start();
+        if let Some(rest) = path
+            .strip_prefix(r"\\?\")
+            .or_else(|| path.strip_prefix(r"\\.\"))
+            .or_else(|| path.strip_prefix(r"\?\"))
+            .or_else(|| path.strip_prefix(r"\.\"))
+            .or_else(|| path.strip_prefix(r"\\"))
+            .or_else(|| path.strip_prefix('\\'))
+        {
+            return Err(("unc".into(), unc_host(rest)));
         }
-        path
+        if !drive(path) {
+            return Err((scheme, String::new()));
+        }
+        path.to_owned()
     } else {
         // A relative path.
         return Ok(with_nul(url));
@@ -466,7 +494,16 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::percent_decode;
+    use super::{local, percent_decode};
+
+    fn to_u16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn from_nul(v: Vec<u16>) -> String {
+        let end = v.iter().position(|&c| c == 0).unwrap_or(v.len());
+        String::from_utf16_lossy(&v[..end])
+    }
 
     #[test]
     fn percent_decode_needs_two_hex_digits() {
@@ -476,5 +513,75 @@ mod tests {
         assert_eq!(percent_decode("a%+4b"), "a%+4b");
         assert_eq!(percent_decode("%-1"), "%-1");
         assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    #[test]
+    fn local_rejects_unc_device_percent_encoded_and_driveless_file_urls() {
+        for blocked in [
+            "file:////server/share/a.mp4",
+            "file:///%5C%5Cserver/share/a.mp4",
+            "file:///%5C?%5CUNC%5Cserver%5Cshare%5Ca.mp4",
+            "file:///%5C?%5Cunc%5Cserver%5Cshare%5Ca.mp4",
+            "file:///%5C.%5Cpipe%5Cfoo",
+            "file://localhost//server/share/a.mp4",
+            "file://remote/share/a.mp4",
+            "file:///%2F%2Fserver/share/a.mp4",
+            "  file:////server/share/a.mp4",
+            "  //server/share/a.mp4",
+            "  \\\\server\\share\\a.mp4",
+            "  \\\\?\\UNC\\server\\share\\a.mp4",
+            "  \\\\.\\pipe\\foo",
+            "  \\?\\pipe\\foo",
+            "  \\.\\pipe\\foo",
+            "file:///movies/intro.mp4",
+            "file://localhost/movies/intro.mp4",
+            "http://example.com/a.mp4",
+        ] {
+            assert!(local(&to_u16(blocked)).is_err(), "expected block for {blocked:?}");
+        }
+        assert_eq!(
+            local(&to_u16("file:///%5C%5Cserver/share/a.mp4")).unwrap_err(),
+            ("unc".into(), "server".into())
+        );
+        assert_eq!(
+            local(&to_u16("file:///%5C?%5CUNC%5Cserver%5Cshare")).unwrap_err(),
+            ("unc".into(), "server".into())
+        );
+        assert_eq!(
+            local(&to_u16("file://localhost//server/share")).unwrap_err(),
+            ("unc".into(), "server".into())
+        );
+        assert_eq!(
+            local(&to_u16("file:///movies/intro.mp4")).unwrap_err(),
+            ("file".into(), String::new())
+        );
+    }
+
+    #[test]
+    fn local_allows_normal_drive_extended_local_and_relative_paths() {
+        assert_eq!(
+            from_nul(local(&to_u16("file:///C:/videos/intro.mp4")).unwrap()),
+            r"C:\videos\intro.mp4"
+        );
+        assert_eq!(
+            from_nul(local(&to_u16("  file:///C:/videos/intro.mp4")).unwrap()),
+            r"C:\videos\intro.mp4"
+        );
+        assert_eq!(
+            from_nul(local(&to_u16("file://localhost/D:/a%20b/c.mp4")).unwrap()),
+            r"D:\a b\c.mp4"
+        );
+        assert_eq!(
+            from_nul(local(&to_u16("file:///C%3A/videos/intro.mp4")).unwrap()),
+            r"C:\videos\intro.mp4"
+        );
+        assert_eq!(
+            from_nul(local(&to_u16(r"\\?\C:\videos\intro.mp4")).unwrap()),
+            r"\\?\C:\videos\intro.mp4"
+        );
+        assert_eq!(
+            from_nul(local(&to_u16("videos/intro.mp4")).unwrap()),
+            "videos/intro.mp4"
+        );
     }
 }

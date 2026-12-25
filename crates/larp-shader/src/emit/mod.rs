@@ -161,6 +161,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use abi::{AbiStage0Stats, stage0_stats as abi_stage0_stats};
+pub use tables::{DirectBindingManifest, DirectBindingStats, direct_binding_stats};
 pub use amd::separate_texture_size_handles;
 pub use bitcode::opt::{
     b2_blackwell_stage0_stats, flm3_stage0_stats, opt_stage0_stats, scene_opt_enabled,
@@ -2304,12 +2305,20 @@ thread_local! {
     static QUADS_TOGETHER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static LAST_ABI_PLAN: std::cell::Cell<Option<(HwStage, u32, u8, u8, u8)>> =
         const { std::cell::Cell::new(None) };
+    static LAST_DIRECT_MANIFEST: std::cell::RefCell<Option<DirectBindingManifest>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Summary `(stage, dwords, cbvs, srvs, bundled)` of the most recent [`abi::plan_for_stage`]
 /// computed on this thread inside [`emit`] (`FN2-SHD.4`).
 pub fn last_abi_plan() -> Option<(HwStage, u32, u8, u8, u8)> {
     LAST_ABI_PLAN.get()
+}
+
+/// Most recent [`DirectBindingManifest`] built on this thread inside [`emit`]
+/// when `LARP_DIRECT_SM66_BINDLESS=1` or `LARP_USER_DATA_DENSE=1` (`FN2-SHD.4`).
+pub fn last_direct_binding_manifest() -> Option<DirectBindingManifest> {
+    LAST_DIRECT_MANIFEST.with(|slot| slot.borrow().clone())
 }
 
 pub fn quad_branches_taken() -> u32 {
@@ -2345,8 +2354,11 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
     // Stage 0 unified ABI binding plan (`FN2-SHD.4`): runs deterministically without
-    // altering emitted DXIL while `LARP_DIRECT_SM66_BINDLESS=0`, recording live counts.
-    let (abi_plan, abi_regs) = tables::plan_stage_tables(native, p, res, lower::user_data_dense());
+    // altering emitted DXIL while `LARP_DIRECT_SM66_BINDLESS=0`; full `TableRegisters`
+    // and `DirectBindingManifest` only materialize when either direct flag is enabled.
+    let dense = lower::user_data_dense();
+    let direct_on = direct_sm66_bindless() || dense;
+    let (abi_plan, abi_regs) = tables::plan_stage_tables(native, p, res, dense, direct_on);
     LAST_ABI_PLAN.with(|slot| {
         slot.set(Some((
             native.stage,
@@ -2356,6 +2368,11 @@ pub fn emit(
             abi_plan.bundled.len() as u8,
         )));
     });
+    if direct_on {
+        let manifest = tables::DirectBindingManifest::from_registers(native.stage, &abi_regs);
+        tables::record_direct_manifest(&manifest, abi_plan.bundled.len());
+        LAST_DIRECT_MANIFEST.with(|slot| *slot.borrow_mut() = Some(manifest));
+    }
     // `LARP_INTERP_HIGH_HALF` (report or 1): the program's f16 interpolations counted once.
     if interphigh::interp_high_half() != interphigh::InterpHigh::Off {
         interphigh::scan(by_hash::hash(c), native.stage, p);

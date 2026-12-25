@@ -1601,12 +1601,34 @@ mod host {
         let touchpad_mode = super::super::touchpad::mode();
         let mut touchpad = super::super::touchpad::TouchpadTracker::new();
         // SAFETY: unnamed manual-reset events; no security attributes.
-        let (event, wrote) = unsafe {
-            (
-                CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
-                CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
-            )
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        let wrote = if event.is_null() {
+            std::ptr::null_mut()
+        } else {
+            // SAFETY: unnamed manual-reset event; no security attributes.
+            unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) }
         };
+        if event.is_null() || wrote.is_null() {
+            // SAFETY: close whichever event handle succeeded, plus the device handle.
+            unsafe {
+                if !event.is_null() {
+                    CloseHandle(event);
+                }
+                if !wrote.is_null() {
+                    CloseHandle(wrote);
+                }
+                CloseHandle(handle);
+            }
+            lock().retain(|pad| pad.id != id);
+            tracing::warn!(
+                pad = kind.name(),
+                bluetooth,
+                event_ok = !event.is_null(),
+                wrote_ok = !wrote.is_null(),
+                "PlayStation pad reader: CreateEventW failed"
+            );
+            return;
+        }
         // The speeds and effects the pad was sent last (a new connection's
         // motors are still) and the ones the title wants.
         let (mut sent, mut wanted) = ((0, 0), (0, 0));

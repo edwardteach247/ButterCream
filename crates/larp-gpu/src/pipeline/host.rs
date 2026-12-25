@@ -890,11 +890,12 @@ fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, int
     let integer_blend = (0..count).any(|i| integer_format(targets.RTFormats[i]) && of(i).BlendEnable.as_bool());
     let masked = intel
         && (0..count).any(|i| !integer_format(targets.RTFormats[i]) && of(i).RenderTargetWriteMask == 0);
-    // WL-A11 (`61-aura d81dd77`, vodka PR #1043, GPL-3.0-or-later): when a
-    // single render target blends with SRC1 dual-source factors and independent
-    // blending is enabled, D3D12 can reject the PSO if unused slots 1..=7 still
-    // have BlendEnable = true.
-    let clear_unused_dual_src = !integer_blend && count == 1 && per_target && dual_source(&blend.RenderTarget[0]);
+    // WL-A11 (`61-aura d81dd77`, vodka PR #1043, GPL-3.0-or-later) extended by
+    // `L12-bloody 5f450e8`: whenever target 0 uses SRC1 dual-source blending on a
+    // non-integer RT0, disable BlendEnable on slots 1..=7 even when `count > 1`
+    // (and force IndependentBlendEnable when `!per_target`).
+    let clear_unused_dual_src =
+        count >= 1 && !integer_format(targets.RTFormats[0]) && dual_source(&blend.RenderTarget[0]);
     if !integer_blend && !masked && !clear_unused_dual_src {
         return *blend;
     }
@@ -909,7 +910,8 @@ fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, int
                 host.RenderTarget[i].BlendEnable = false.into();
             }
         }
-    } else if clear_unused_dual_src {
+    }
+    if clear_unused_dual_src {
         for target in &mut host.RenderTarget[1..] {
             target.BlendEnable = false.into();
         }
@@ -8261,11 +8263,24 @@ mod graphics_state_tests {
         assert_eq!(host_blend_for(&g.blend, &g.targets, false), g.blend);
         g.blend.RenderTarget[0].BlendEnable = true.into();
         g.blend.IndependentBlendEnable = false.into();
-        assert_eq!(host_blend_for(&g.blend, &g.targets, false), g.blend);
+        let mut expected_ind = g.blend;
+        expected_ind.IndependentBlendEnable = true.into();
+        expected_ind.RenderTarget = [g.blend.RenderTarget[0]; 8];
+        for target in &mut expected_ind.RenderTarget[1..] {
+            target.BlendEnable = false.into();
+        }
+        assert_eq!(host_blend_for(&g.blend, &g.targets, false), expected_ind);
         g.blend.IndependentBlendEnable = true.into();
         g.targets.NumRenderTargets = 2;
         g.targets.RTFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
-        assert_eq!(host_blend_for(&g.blend, &g.targets, false), g.blend);
+        let mut expected_mrt = g.blend;
+        for target in &mut expected_mrt.RenderTarget[1..] {
+            target.BlendEnable = false.into();
+        }
+        assert_eq!(host_blend_for(&g.blend, &g.targets, false), expected_mrt);
+        // Dual-source on RT0 with integer RT1 must disable both RT1 and unused slots 2..=7.
+        g.targets.RTFormats[1] = DXGI_FORMAT_R8_UINT;
+        assert_eq!(host_blend_for(&g.blend, &g.targets, false), expected_mrt);
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R8_UINT;
         let mut expected_int = g.blend;

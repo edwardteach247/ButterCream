@@ -280,12 +280,26 @@ fn pressure_rose_transition(latched: &AtomicBool, available: u64, low_mb: u64) -
     false
 }
 
+fn every_for(env: Option<&str>, vendor_id: u32) -> u64 {
+    if let Some(secs) = env.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return secs;
+    }
+    // `60-vodka-rdna 80690b8`: default ON only on NVIDIA (`DXCache\*.nvph`).
+    if vendor_id == crate::vendor::NVIDIA {
+        DEFAULT_EVERY
+    } else {
+        0
+    }
+}
+
 /// Seconds between looks, 0 for none.
+/// Defaults to [`DEFAULT_EVERY`] on NVIDIA only; non-NVIDIA vendors default to
+/// `0` unless overridden explicitly via `LARP_DRIVER_CACHE_TRIM`.
 fn every() -> u64 {
-    std::env::var("LARP_DRIVER_CACHE_TRIM")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(DEFAULT_EVERY)
+    every_for(
+        std::env::var("LARP_DRIVER_CACHE_TRIM").ok().as_deref(),
+        crate::vendor::vendor(),
+    )
 }
 
 /// Whether `drivercache` trimming is enabled (`LARP_DRIVER_CACHE_TRIM != 0`).
@@ -372,9 +386,16 @@ pub(crate) fn second() {
     STARTED.call_once(|| {
         let every = every();
         if every == 0 {
-            tracing::info!(
-                "driver shader cache: left in the working set (LARP_DRIVER_CACHE_TRIM=0)"
-            );
+            if crate::vendor::vendor() == crate::vendor::NVIDIA {
+                tracing::info!(
+                    "driver shader cache: left in the working set (LARP_DRIVER_CACHE_TRIM=0)"
+                );
+            } else {
+                tracing::info!(
+                    vendor = crate::vendor::name(crate::vendor::vendor()),
+                    "driver shader cache: trim disabled by default on non-NVIDIA (set LARP_DRIVER_CACHE_TRIM=60 to opt in)"
+                );
+            }
             return;
         }
         let _ = std::thread::Builder::new()
@@ -2277,6 +2298,19 @@ mod tests {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
             CloseHandle(section);
         }
+    }
+
+    #[test]
+    fn every_defaults_to_nvidia_only_and_honors_explicit_override() {
+        assert_eq!(every_for(None, crate::vendor::NVIDIA), DEFAULT_EVERY);
+        assert_eq!(every_for(None, crate::vendor::AMD), 0);
+        assert_eq!(every_for(None, crate::vendor::INTEL), 0);
+        assert_eq!(every_for(None, 0), 0);
+        assert_eq!(every_for(Some("1"), crate::vendor::AMD), 1);
+        assert_eq!(every_for(Some(" 30 "), crate::vendor::INTEL), 30);
+        assert_eq!(every_for(Some("0"), crate::vendor::NVIDIA), 0);
+        assert_eq!(every_for(Some("invalid"), crate::vendor::AMD), 0);
+        assert_eq!(every_for(Some("invalid"), crate::vendor::NVIDIA), DEFAULT_EVERY);
     }
 
     #[test]

@@ -11,13 +11,15 @@ use std::collections::{BTreeMap, HashSet};
 use crate::emit::abi::{self, Candidate, Kind, Place, Plan};
 #[cfg(test)]
 use crate::emit::bitcode::V;
+use crate::emit::shader::{MAX_DIRECT_SLOTS, SLOT_DIRECT_BASE};
 #[cfg(test)]
-use crate::emit::shader::{MAX_DIRECT_SLOTS, SLOT_DIRECT_BASE, Shader};
+use crate::emit::shader::Shader;
 #[cfg(test)]
 use crate::emit::target_ir::{
     DescriptorClass, DirectHeapAccess, MidIrBlock, MidIrOp, MidIrProgram, MidIrVal,
     PromotedRootCbv, dxil_adapter::DxilDirectEmitter, emit_mid_ir,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 use crate::gfx10::Fields;
 use crate::ir::Program;
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType};
@@ -44,50 +46,42 @@ struct PlaceUses {
 }
 
 /// Register assignments derived deterministically from an [`abi::Plan`].
-/// Only `dwords` is consumed by production telemetry (`emit/mod.rs`); full
-/// register maps and `MidIrProgram` emission remain test-verified until
-/// `FN2-GFX.3` Step B routes live codegen through `TableRegisters`.
+/// Populated in production when `LARP_DIRECT_SM66_BINDLESS=1` or
+/// `LARP_USER_DATA_DENSE=1` to emit a [`DirectBindingManifest`] for `FN2-GFX.3`;
+/// otherwise constructed with [`Self::from_plan_dwords_only`] (zero heap allocations).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct TableRegisters {
     /// Promoted root CBVs (`b<slot>` in `ROOT_CBV_SPACE`, starting at `SLOT_DIRECT_BASE`).
-    #[cfg(test)]
     pub cbvs: BTreeMap<Place, u8>,
     /// Raw buffer views bound by root address (`t<slot>`, byte range end).
-    #[cfg(test)]
     pub root_srvs: BTreeMap<Place, (u8, u32)>,
     /// Raw table SRVs (first), individual table views (next), and bundled views (last).
-    #[cfg(test)]
     pub views: BTreeMap<Place, (u8, (u32, u32))>,
     /// First register of views sharing one 1-DWORD SRV bundle (`Some(0)` when `bundle_raw`).
-    #[cfg(test)]
     pub shared_from: Option<u8>,
     /// True when `raw_tables` and `bundled` share one contiguous 1-DWORD SRV table.
-    #[cfg(test)]
     pub bundle_raw: bool,
     /// Table UAVs (`u<reg>`, `shape | 0x1000`).
-    #[cfg(test)]
     pub unordered: BTreeMap<Place, (u8, (u32, u32))>,
     /// Number of raw table SRVs occupying the lower raw shift slots before raw UAVs.
-    #[cfg(test)]
     pub unordered_shift_base: u8,
     /// Contiguous sampler heap runs: `(base_register, first_heap_sampler, count)`.
-    #[cfg(test)]
     pub sampler_runs: Vec<(u8, u32, u8)>,
     /// Root-signature DWORDs consumed by the source plan.
     pub dwords: u32,
 }
 
 impl TableRegisters {
-    /// Assigns deterministic direct-root and descriptor-table registers from `plan`.
-    #[cfg(not(test))]
-    pub(crate) fn from_plan(plan: &Plan) -> Self {
+    /// Zero-allocation summary used when both `LARP_DIRECT_SM66_BINDLESS=0`
+    /// and `LARP_USER_DATA_DENSE=0`.
+    pub(crate) fn from_plan_dwords_only(plan: &Plan) -> Self {
         Self {
             dwords: plan.dwords(),
+            ..Default::default()
         }
     }
 
     /// Assigns deterministic direct-root and descriptor-table registers from `plan`.
-    #[cfg(test)]
     pub(crate) fn from_plan(plan: &Plan) -> Self {
         let mut r = Self {
             bundle_raw: plan.bundle_raw,
@@ -137,7 +131,6 @@ impl TableRegisters {
     }
 
     /// Two-bit index inside `USER_RAW_SHIFTS` for raw view `place`, if any.
-    #[cfg(test)]
     pub(crate) fn raw_shift_index(&self, place: Place) -> Option<u8> {
         if let Some(&(reg, _)) = self.root_srvs.get(&place) {
             let offset = reg.checked_sub(SLOT_DIRECT_BASE)?;
@@ -537,13 +530,168 @@ pub(crate) fn collect_table_candidates(
     out
 }
 
-/// Runs candidate collection, [`abi::plan_for_stage`], and [`TableRegisters::from_plan`]
-/// for a translated shader stage.
+/// Exported production binding contract bridging `larp-shader`'s [`TableRegisters`]
+/// into `larp-gpu`'s `FN2-GFX.3` Step B direct root-signature & descriptor binder.
+///
+/// Built in `emit::emit` only when `LARP_DIRECT_SM66_BINDLESS=1` or
+/// `LARP_USER_DATA_DENSE=1` (zero allocation on default runs).
+/// Note: promoted root CBVs/SRVs use `SLOT_DIRECT_BASE` (`128`, i.e. `b128..` / `t128..`
+/// in `ROOT_CBV_SPACE`), which `pipeline/host.rs` maps to root parameter slots `8..14`
+/// (PS dense) or `15..` (CS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectBindingManifest {
+    pub stage: HwStage,
+    /// Promoted root CBVs: `((table_param, entry), root_cbv_slot)`.
+    pub cbvs: Vec<((u8, u32), u8)>,
+    /// Promoted root SRVs: `((table_param, entry), root_srv_slot, max_bytes)`.
+    pub root_srvs: Vec<((u8, u32), u8, u32)>,
+    /// Raw table SRVs, individual table views, and bundled views:
+    /// `((table_param, entry), reg, shape, props1)`.
+    pub views: Vec<((u8, u32), u8, u32, u32)>,
+    /// First register of views sharing the 1-DWORD SRV bundle (`Some(0)` when `bundle_raw`).
+    pub shared_from: Option<u8>,
+    /// True when `raw_tables` and `bundled` share one contiguous 1-DWORD SRV table.
+    pub bundle_raw: bool,
+    /// Table UAV views: `((table_param, entry), reg, shape_with_uav_bit, props1)`.
+    pub unordered: Vec<((u8, u32), u8, u32, u32)>,
+    /// Number of raw table SRVs occupying lower raw shift slots before raw UAVs.
+    pub unordered_shift_base: u8,
+    /// Contiguous sampler heap runs: `(base_register, first_heap_sampler, count)`.
+    pub sampler_runs: Vec<(u8, u32, u8)>,
+    /// Precomputed two-bit `USER_RAW_SHIFTS` index per raw view `((table_param, entry), index)`.
+    pub raw_shifts: Vec<((u8, u32), u8)>,
+    /// Total root-signature DWORDs consumed by the source [`abi::Plan`].
+    pub dwords: u32,
+}
+
+impl DirectBindingManifest {
+    /// Materializes a sorted, self-contained manifest from [`TableRegisters`].
+    pub(crate) fn from_registers(stage: HwStage, regs: &TableRegisters) -> Self {
+        let mut cbvs: Vec<((u8, u32), u8)> = regs.cbvs.iter().map(|(&p, &s)| (p, s)).collect();
+        cbvs.sort_unstable_by_key(|&(p, s)| (s, p));
+
+        let mut root_srvs: Vec<((u8, u32), u8, u32)> = regs
+            .root_srvs
+            .iter()
+            .map(|(&p, &(s, max_bytes))| (p, s, max_bytes))
+            .collect();
+        root_srvs.sort_unstable_by_key(|&(p, s, _)| (s, p));
+
+        let mut views: Vec<((u8, u32), u8, u32, u32)> = regs
+            .views
+            .iter()
+            .map(|(&p, &(reg, (shape, props1)))| (p, reg, shape, props1))
+            .collect();
+        views.sort_unstable_by_key(|&(p, reg, _, _)| (reg, p));
+
+        let mut unordered: Vec<((u8, u32), u8, u32, u32)> = regs
+            .unordered
+            .iter()
+            .map(|(&p, &(reg, (shape, props1)))| (p, reg, shape, props1))
+            .collect();
+        unordered.sort_unstable_by_key(|&(p, reg, _, _)| (reg, p));
+
+        let mut raw_shifts = Vec::new();
+        for &(p, _, _) in &root_srvs {
+            if let Some(idx) = regs.raw_shift_index(p) {
+                raw_shifts.push((p, idx));
+            }
+        }
+        for &(p, _, shape, _) in &views {
+            if shape == 11
+                && let Some(idx) = regs.raw_shift_index(p)
+            {
+                raw_shifts.push((p, idx));
+            }
+        }
+        for &(p, _, shape, _) in &unordered {
+            if shape == 0x100b
+                && let Some(idx) = regs.raw_shift_index(p)
+            {
+                raw_shifts.push((p, idx));
+            }
+        }
+        raw_shifts.sort_unstable_by_key(|&(p, _)| p);
+
+        Self {
+            stage,
+            cbvs,
+            root_srvs,
+            views,
+            shared_from: regs.shared_from,
+            bundle_raw: regs.bundle_raw,
+            unordered,
+            unordered_shift_base: regs.unordered_shift_base,
+            sampler_runs: regs.sampler_runs.clone(),
+            raw_shifts,
+            dwords: regs.dwords,
+        }
+    }
+
+    /// Two-bit index inside `USER_RAW_SHIFTS` for raw view `(table_param, entry)`, if any.
+    pub fn raw_shift_index(&self, table_param: u8, entry: u32) -> Option<u8> {
+        let key = (table_param, entry);
+        self.raw_shifts
+            .binary_search_by_key(&key, |&(p, _)| p)
+            .ok()
+            .map(|i| self.raw_shifts[i].1)
+    }
+
+    /// True when no bindings were promoted or tabulated for this stage.
+    pub fn is_empty(&self) -> bool {
+        self.cbvs.is_empty()
+            && self.root_srvs.is_empty()
+            && self.views.is_empty()
+            && self.unordered.is_empty()
+            && self.sampler_runs.is_empty()
+    }
+}
+
+/// Stage 0 counters for materialized [`DirectBindingManifest`] records (`FN2-SHD.4`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirectBindingStats {
+    pub direct_manifests: u64,
+    pub direct_cbv_slots: u64,
+    pub direct_root_srv_slots: u64,
+    pub direct_bundled_views: u64,
+    pub direct_sampler_runs: u64,
+}
+
+static DIRECT_MANIFESTS: AtomicU64 = AtomicU64::new(0);
+static DIRECT_CBV_SLOTS: AtomicU64 = AtomicU64::new(0);
+static DIRECT_ROOT_SRV_SLOTS: AtomicU64 = AtomicU64::new(0);
+static DIRECT_BUNDLED_VIEWS: AtomicU64 = AtomicU64::new(0);
+static DIRECT_SAMPLER_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// Records Stage 0 telemetry counters for a materialized [`DirectBindingManifest`].
+pub(crate) fn record_direct_manifest(manifest: &DirectBindingManifest, bundled_views: usize) {
+    DIRECT_MANIFESTS.fetch_add(1, Ordering::Relaxed);
+    DIRECT_CBV_SLOTS.fetch_add(manifest.cbvs.len() as u64, Ordering::Relaxed);
+    DIRECT_ROOT_SRV_SLOTS.fetch_add(manifest.root_srvs.len() as u64, Ordering::Relaxed);
+    DIRECT_BUNDLED_VIEWS.fetch_add(bundled_views as u64, Ordering::Relaxed);
+    DIRECT_SAMPLER_RUNS.fetch_add(manifest.sampler_runs.len() as u64, Ordering::Relaxed);
+}
+
+/// Snapshot of Stage 0 direct-binding manifest counters (`FN2-SHD.4`).
+pub fn direct_binding_stats() -> DirectBindingStats {
+    DirectBindingStats {
+        direct_manifests: DIRECT_MANIFESTS.load(Ordering::Relaxed),
+        direct_cbv_slots: DIRECT_CBV_SLOTS.load(Ordering::Relaxed),
+        direct_root_srv_slots: DIRECT_ROOT_SRV_SLOTS.load(Ordering::Relaxed),
+        direct_bundled_views: DIRECT_BUNDLED_VIEWS.load(Ordering::Relaxed),
+        direct_sampler_runs: DIRECT_SAMPLER_RUNS.load(Ordering::Relaxed),
+    }
+}
+
+/// Runs candidate collection, [`abi::plan_for_stage`], and [`TableRegisters`]
+/// materialization for a translated shader stage.
+/// Populates full register maps only when `dense` or `LARP_DIRECT_SM66_BINDLESS` is on.
 pub(crate) fn plan_stage_tables(
     native: &NativeProgram,
     p: &Program,
     res: &Resources,
     dense: bool,
+    populate_regs: bool,
 ) -> (Plan, TableRegisters) {
     let candidates = collect_table_candidates(native, p, res);
     let title_descs = native
@@ -565,7 +713,11 @@ pub(crate) fn plan_stage_tables(
         true,
         uavs,
     );
-    let regs = TableRegisters::from_plan(&plan);
+    let regs = if populate_regs {
+        TableRegisters::from_plan(&plan)
+    } else {
+        TableRegisters::from_plan_dwords_only(&plan)
+    };
     (plan, regs)
 }
 
@@ -986,5 +1138,53 @@ mod tests {
         let ir = shader.m.print_ir();
         assert!(ir.contains("Int(217)"), "expected root CBV binding (217):\n{ir}");
         assert!(ir.contains("Int(218)"), "expected SM 6.6 heap handle (218):\n{ir}");
+    }
+
+    #[test]
+    fn direct_binding_manifest_exports_slots_shifts_and_stats() {
+        let plan = Plan {
+            cbvs: vec![(0, 0), (0, 1)],
+            root_srvs: vec![((1, 0), 128)],
+            raw_tables: vec![(1, 1)],
+            views: vec![((2, 0), 2, 0x409)],
+            bundled: vec![((2, 1), 2, 0x409), ((2, 2), 4, 0x409)],
+            bundle_raw: false,
+            uavs: vec![((3, 0), 11, 0)],
+            samplers: vec![((SAMPLER_HEAP, 4), 3)],
+        };
+        let dwords_only = TableRegisters::from_plan_dwords_only(&plan);
+        assert_eq!(dwords_only.dwords, plan.dwords());
+        assert!(dwords_only.cbvs.is_empty());
+        assert!(dwords_only.root_srvs.is_empty());
+        assert!(dwords_only.views.is_empty());
+        assert!(dwords_only.unordered.is_empty());
+        assert!(dwords_only.sampler_runs.is_empty());
+
+        let regs = TableRegisters::from_plan(&plan);
+        let manifest = DirectBindingManifest::from_registers(HwStage::Ps, &regs);
+        assert!(!manifest.is_empty());
+        assert_eq!(manifest.stage, HwStage::Ps);
+        assert_eq!(manifest.cbvs, vec![((0, 0), SLOT_DIRECT_BASE), ((0, 1), SLOT_DIRECT_BASE + 1)]);
+        assert_eq!(manifest.root_srvs, vec![((1, 0), SLOT_DIRECT_BASE + 2, 128)]);
+        assert_eq!(manifest.shared_from, Some(2));
+        assert!(!manifest.bundle_raw);
+        assert_eq!(manifest.views.len(), 4);
+        assert_eq!(manifest.unordered, vec![((3, 0), 0, 0x100b, 0)]);
+        assert_eq!(manifest.unordered_shift_base, 1);
+        assert_eq!(manifest.sampler_runs, vec![(0, 4, 3)]);
+        assert_eq!(manifest.raw_shift_index(1, 0), Some(2));
+        assert_eq!(manifest.raw_shift_index(1, 1), Some(15));
+        assert_eq!(manifest.raw_shift_index(3, 0), Some(14));
+        assert_eq!(manifest.raw_shift_index(2, 0), None);
+        assert_eq!(manifest.dwords, plan.dwords());
+
+        let before = direct_binding_stats();
+        record_direct_manifest(&manifest, plan.bundled.len());
+        let after = direct_binding_stats();
+        assert_eq!(after.direct_manifests, before.direct_manifests + 1);
+        assert_eq!(after.direct_cbv_slots, before.direct_cbv_slots + 2);
+        assert_eq!(after.direct_root_srv_slots, before.direct_root_srv_slots + 1);
+        assert_eq!(after.direct_bundled_views, before.direct_bundled_views + 2);
+        assert_eq!(after.direct_sampler_runs, before.direct_sampler_runs + 1);
     }
 }

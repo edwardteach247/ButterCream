@@ -273,6 +273,11 @@ pub(crate) fn sync_decode_enabled() -> bool {
 /// immediately preceding global barrier `prev` with zero intervening GPU work.
 #[inline]
 pub(crate) fn global_subsumed_by(g: Global, prev: Global) -> bool {
+    // `SYNC_SPLIT` marks an unpaired half-barrier token: never subsume across
+    // or wipe it, even when paired with `FULL` (`60-vodka-rdna 0bedec2`).
+    if ((g.sync[0] | g.sync[1] | prev.sync[0] | prev.sync[1]) & SYNC_SPLIT) != 0 {
+        return false;
+    }
     if g == prev || prev == FULL {
         return true;
     }
@@ -5417,6 +5422,93 @@ fn widen_indirect_sync(scope: &mut u32) {
     }
 }
 
+/// Returns whether `sync` and `access` are mutually compatible for depth-stencil
+/// participation on one side of a D3D12 Enhanced `Global` barrier.
+#[inline]
+fn sync_fits(sync: u32, access: u32) -> bool {
+    if sync == SYNC_NONE
+        || sync == SYNC_ALL
+        || sync == SYNC_SPLIT
+        || access == ACCESS_COMMON
+        || access == ACCESS_NO_ACCESS
+    {
+        return true;
+    }
+    const DS_ACCESS: u32 = ACCESS_DEPTH_STENCIL_READ | ACCESS_DEPTH_STENCIL_WRITE;
+    let exp = expand_sync(sync);
+    let has_ds_access = (access & DS_ACCESS) != 0;
+    let has_ds_sync = (exp & SYNC_DEPTH_STENCIL) != 0;
+    if has_ds_access && !has_ds_sync {
+        return false;
+    }
+    if (sync & SYNC_DEPTH_STENCIL) != 0 && !has_ds_access {
+        return false;
+    }
+    if !has_ds_sync {
+        return true;
+    }
+    let other_access = access & !DS_ACCESS;
+    if other_access == 0 {
+        return true;
+    }
+    let other_sync = exp & !SYNC_DEPTH_STENCIL;
+    if other_sync == 0 {
+        return false;
+    }
+    let mut supported = 0u32;
+    if other_sync & SYNC_INDEX_INPUT != 0 {
+        supported |= ACCESS_INDEX_BUFFER;
+    }
+    if other_sync & SYNC_VERTEX_SHADING != 0 {
+        supported |= ACCESS_VERTEX_BUFFER
+            | ACCESS_CONSTANT_BUFFER
+            | ACCESS_SHADER_RESOURCE
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_STREAM_OUTPUT;
+    }
+    if other_sync & SYNC_PIXEL_SHADING != 0 {
+        supported |= ACCESS_CONSTANT_BUFFER
+            | ACCESS_SHADER_RESOURCE
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_SHADING_RATE_SOURCE;
+    }
+    if other_sync & SYNC_COMPUTE_SHADING != 0 {
+        supported |= ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS;
+    }
+    if other_sync & SYNC_RAYTRACING != 0 {
+        supported |= ACCESS_CONSTANT_BUFFER
+            | ACCESS_SHADER_RESOURCE
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_RTAS_READ;
+    }
+    if other_sync & SYNC_RENDER_TARGET != 0 {
+        supported |= ACCESS_RENDER_TARGET;
+    }
+    if other_sync & SYNC_COPY != 0 {
+        supported |= ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
+    }
+    if other_sync & SYNC_RESOLVE != 0 {
+        supported |= ACCESS_RESOLVE_SOURCE | ACCESS_RESOLVE_DEST;
+    }
+    if other_sync & SYNC_EXECUTE_INDIRECT != 0 {
+        supported |= ACCESS_INDIRECT_ARGUMENT;
+    }
+    if other_sync & SYNC_CLEAR_UAV != 0 {
+        supported |= ACCESS_UNORDERED_ACCESS;
+    }
+    if other_sync & SYNC_BUILD_RTAS != 0 {
+        supported |= ACCESS_RTAS_READ
+            | ACCESS_RTAS_WRITE
+            | ACCESS_SHADER_RESOURCE
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_CONSTANT_BUFFER;
+    }
+    if other_sync & SYNC_COPY_RTAS != 0 {
+        supported |= ACCESS_RTAS_READ | ACCESS_RTAS_WRITE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
+    }
+    (other_access & !supported) == 0
+}
+
 impl Read {
     /// The kept entries that order execute-indirect after them also order
     /// the clamp's read of the record, a compute shader's (`crate::indirect`)
@@ -5449,7 +5541,10 @@ impl Read {
     /// after.
     fn host_access(&mut self) {
         for g in &mut self.kept {
-            if !g.global_takes() {
+            if !g.global_takes()
+                || !sync_fits(g.sync[0], g.access[0])
+                || !sync_fits(g.sync[1], g.access[1])
+            {
                 g.access = [ACCESS_COMMON, ACCESS_COMMON];
                 self.any_access += 1;
             }
@@ -5467,8 +5562,9 @@ impl Read {
             return;
         }
         if self.has_full {
-            self.kept.clear();
-            self.kept.push(FULL);
+            // Preserve unpaired `SYNC_SPLIT` half-barriers alongside `FULL` (`60-vodka-rdna 0bedec2`).
+            self.kept.retain(|g| (g.sync[0] | g.sync[1]) & SYNC_SPLIT != 0);
+            self.kept.insert(0, FULL);
             return;
         }
         let mut out_len = 0usize;
@@ -5485,7 +5581,7 @@ impl Read {
                     merged = true;
                     break;
                 }
-                if dst.sync == g.sync {
+                if ((g.sync[0] | g.sync[1]) & SYNC_SPLIT) == 0 && dst.sync == g.sync {
                     let a0 = merge_access(dst.access[0], g.access[0]);
                     let a1 = merge_access(dst.access[1], g.access[1]);
                     let candidate = Global { sync: dst.sync, access: [a0, a1] };
@@ -12325,6 +12421,72 @@ mod scoped_copy_tests {
         assert!(global_subsumed_by(cs_uav, FULL));
         assert!(!global_subsumed_by(all_uav, cs_uav));
         assert!(!global_subsumed_by(cs_srv, cs_uav));
+
+        // `SYNC_SPLIT` is never subsumed by `FULL` nor deduplicated against itself.
+        let split_begin = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let split_end = Global {
+            sync: [SYNC_SPLIT, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        assert!(!global_subsumed_by(split_begin, FULL));
+        assert!(!global_subsumed_by(split_end, FULL));
+        assert!(!global_subsumed_by(FULL, split_begin));
+        assert!(!global_subsumed_by(split_begin, split_begin));
+
+        // `coalesce_globals` with `has_full` keeps `SYNC_SPLIT` half-barriers.
+        let mut r = Read::default();
+        r.kept.push(split_begin);
+        r.kept.push(cs_uav);
+        r.kept.push(FULL);
+        r.kept.push(split_end);
+        r.has_full = true;
+        r.coalesce_globals();
+        assert_eq!(r.kept, vec![FULL, split_begin, split_end]);
+    }
+
+    #[test]
+    fn host_access_widens_incompatible_depth_stencil_sync_pairs() {
+        assert!(sync_fits(SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE));
+        assert!(sync_fits(
+            SYNC_DEPTH_STENCIL | SYNC_PIXEL_SHADING,
+            ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE
+        ));
+        assert!(sync_fits(SYNC_DRAW, ACCESS_DEPTH_STENCIL_WRITE | ACCESS_RENDER_TARGET));
+        assert!(sync_fits(SYNC_ALL, ACCESS_UNORDERED_ACCESS));
+        assert!(sync_fits(SYNC_SPLIT, ACCESS_UNORDERED_ACCESS));
+        assert!(sync_fits(SYNC_DEPTH_STENCIL, ACCESS_COMMON));
+
+        // Twin-masked / incompatible accesses paired with `SYNC_DEPTH_STENCIL`.
+        assert!(!sync_fits(SYNC_DEPTH_STENCIL, ACCESS_UNORDERED_ACCESS));
+        assert!(!sync_fits(SYNC_DEPTH_STENCIL, ACCESS_RENDER_TARGET));
+        assert!(!sync_fits(SYNC_DEPTH_STENCIL | SYNC_PIXEL_SHADING, ACCESS_UNORDERED_ACCESS));
+        assert!(!sync_fits(
+            SYNC_DEPTH_STENCIL | SYNC_COPY,
+            ACCESS_DEPTH_STENCIL_WRITE | ACCESS_SHADER_RESOURCE
+        ));
+        assert!(!sync_fits(SYNC_PIXEL_SHADING, ACCESS_DEPTH_STENCIL_READ));
+
+        let mut r = Read::default();
+        let bad = Global {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let good = Global {
+            sync: [SYNC_DEPTH_STENCIL | SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [
+                ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE,
+                ACCESS_SHADER_RESOURCE,
+            ],
+        };
+        r.kept.push(bad);
+        r.kept.push(good);
+        r.host_access();
+        assert_eq!(r.any_access, 1);
+        assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert_eq!(r.kept[1].access, good.access);
     }
 
     #[test]
