@@ -577,6 +577,16 @@ pub(crate) const WAIT_FETCH: u8 = 4;
 pub(crate) const WAIT_STREAM_COPY: u8 = 8;
 /// For the async texture-upload fence (`upload_fence`).
 pub(crate) const WAIT_UPLOAD: u8 = 16;
+/// With [`WAIT_COPY`]: the copy queue itself was told to wait for tile mappings
+/// on the graphics queue (`122-pandik 1a84987`). Preserves bits 0..4 from `429bb367`.
+/// Note: `host.rs` caller wiring pending outside this lane's allowlist.
+#[allow(dead_code)]
+pub(crate) const WAIT_TILES: u8 = 32;
+/// Tile mappings were sent to the graphics queue ahead of the submission
+/// (`122-pandik 1a84987`). Preserves bits 0..4 from `429bb367`.
+/// Note: `host.rs` caller wiring pending outside this lane's allowlist.
+#[allow(dead_code)]
+pub(crate) const WAIT_MAPPED: u8 = 64;
 
 /// The waits (`WAIT_`) put on each host queue since a submission's first
 /// lists were last sent to it.
@@ -600,6 +610,12 @@ fn behind_name(behind: u8) -> &'static str {
         WAIT_FETCH => "behind a wait for the relay's fetch",
         WAIT_STREAM_COPY => "behind a wait for the stream copy queue",
         WAIT_UPLOAD => "behind a wait for the async upload queue",
+        WAIT_MAPPED => "behind tile mappings",
+        WAIT_TILES => "behind a wait for tile mappings",
+        b if b == WAIT_COPY | WAIT_MAPPED => "behind tile mappings and a wait for the copy queue",
+        b if b == WAIT_COPY | WAIT_TILES || b == WAIT_COPY | WAIT_TILES | WAIT_MAPPED => {
+            "behind a wait for the copy queue, itself behind tile mappings"
+        }
         _ => "behind waits of several kinds",
     }
 }
@@ -789,6 +805,14 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if sums() {
         sum(queue, &m.marks, t);
+        if let Some(threshold_ms) = slow_ms()
+            && let Some(hz) = crate::host::host()
+                .and_then(|h| h.queue_clock(queue))
+                .map(|(_, hz)| hz)
+                .filter(|&hz| hz != 0)
+        {
+            log_slow_stretches(queue, &m.marks, t, hz, threshold_ms);
+        }
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -889,6 +913,37 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     accumulate_phase_spans(&mut entry.phases, marks, t);
 }
 
+/// Parses `LARP_CARD_TIMES_SLOW` as a positive finite millisecond threshold.
+fn parse_slow_ms(raw: Option<&str>) -> Option<f64> {
+    raw.and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|&ms| ms.is_finite() && ms > 0.0)
+}
+
+/// Optional per-stretch slow-log threshold in milliseconds (`LARP_CARD_TIMES_SLOW`).
+fn slow_ms() -> Option<f64> {
+    static MS: OnceLock<Option<f64>> = OnceLock::new();
+    *MS.get_or_init(|| parse_slow_ms(std::env::var("LARP_CARD_TIMES_SLOW").ok().as_deref()))
+}
+
+/// Logs any individual timestamp stretch meeting or exceeding `threshold_ms`.
+fn log_slow_stretches(queue: usize, marks: &[Mark], t: &[u64], hz: u64, threshold_ms: f64) {
+    let qname = ["graphics", "compute"][queue.min(1)];
+    for (k, mark) in marks.iter().enumerate() {
+        let ticks = t[k + 1].saturating_sub(t[k]);
+        let ms = ticks as f64 * 1e3 / hz as f64;
+        if ms >= threshold_ms {
+            tracing::warn!(
+                queue = qname,
+                ms = format_args!("{ms:.3}"),
+                threshold_ms,
+                scope = mark.scope.unwrap_or(OUTSIDE_PHASES),
+                mark = %mark.name,
+                "card times: slow stretch (LARP_CARD_TIMES_SLOW)"
+            );
+        }
+    }
+}
+
 /// Drains a queue's per-mark and per-phase sums in one atomic snapshot.
 fn take_sums(queue: usize) -> Option<QueueSums> {
     SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -922,7 +977,6 @@ static SPANS: [Mutex<Spans>; 2] =
 
 /// The time on a host queue that no landed list's timestamps cover
 /// ([`between`]).
-#[derive(Default)]
 struct Gaps {
     all: Sum,
     /// Between two lists of one submission.
@@ -933,14 +987,14 @@ struct Gaps {
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
-    sent_behind: [Sum; 32],
+    sent_behind: [Sum; 128],
     /// Of `sent_behind`, the stretches before a submission sent less than
     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
     /// the queue was told to wait for may still have been running.
-    sent_late: [Sum; 32],
+    sent_late: [Sum; 128],
     /// By the same waits: how long a submission had been sent when the
     /// list ahead of it ended, of those sent before that.
-    sent_lead: [Sum; 32],
+    sent_lead: [Sum; 128],
     /// Before a submission's first list, when it was sent not read.
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
@@ -948,6 +1002,23 @@ struct Gaps {
     /// The landed lists' first and last timestamps, in the order of their
     /// first: what a capture measures the queue's busy time by.
     lists: Vec<(u64, u64)>,
+}
+
+impl Default for Gaps {
+    fn default() -> Self {
+        Self {
+            all: Sum::default(),
+            inside: Sum::default(),
+            unsent: Sum::default(),
+            sent: Sum::default(),
+            sent_behind: [Sum::default(); 128],
+            sent_late: [Sum::default(); 128],
+            sent_lead: [Sum::default(); 128],
+            unknown: Sum::default(),
+            after: std::collections::HashMap::new(),
+            lists: Vec::new(),
+        }
+    }
 }
 
 impl Sum {
@@ -991,7 +1062,7 @@ fn between(queue: usize, late: u64) -> Gaps {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
                 gaps.sent.add(s.start - cut);
-                let behind = usize::from(s.sent.behind & 31);
+                let behind = usize::from(s.sent.behind & 127);
                 gaps.sent_behind[behind].add(s.start - cut);
                 let lead = spans.reach.saturating_sub(s.sent.clock);
                 gaps.sent_lead[behind].add(lead);
@@ -1687,5 +1758,48 @@ mod tests {
         LIST_DRAIN[2].fetch_max(500, Relaxed);
         assert_eq!(take_list_drain(), (2, 750, 500));
         assert_eq!(take_list_drain(), (0, 0, 0));
+    }
+
+    #[test]
+    fn wait_tiles_and_mapped_preserve_existing_bits_and_names() {
+        use super::{
+            WAIT_COPY, WAIT_FETCH, WAIT_MAPPED, WAIT_OTHER, WAIT_STREAM_COPY, WAIT_TILES, WAIT_UPLOAD,
+            behind_name,
+        };
+        assert_eq!(WAIT_COPY, 1);
+        assert_eq!(WAIT_OTHER, 2);
+        assert_eq!(WAIT_FETCH, 4);
+        assert_eq!(WAIT_STREAM_COPY, 8);
+        assert_eq!(WAIT_UPLOAD, 16);
+        assert_eq!(WAIT_TILES, 32);
+        assert_eq!(WAIT_MAPPED, 64);
+        assert_eq!(behind_name(WAIT_MAPPED), "behind tile mappings");
+        assert_eq!(behind_name(WAIT_TILES), "behind a wait for tile mappings");
+        assert_eq!(
+            behind_name(WAIT_COPY | WAIT_MAPPED),
+            "behind tile mappings and a wait for the copy queue"
+        );
+        assert_eq!(
+            behind_name(WAIT_COPY | WAIT_TILES),
+            "behind a wait for the copy queue, itself behind tile mappings"
+        );
+        assert_eq!(
+            behind_name(WAIT_COPY | WAIT_TILES | WAIT_MAPPED),
+            "behind a wait for the copy queue, itself behind tile mappings"
+        );
+        assert!(usize::from((WAIT_COPY | WAIT_TILES | WAIT_MAPPED) & 127) < 128);
+    }
+
+    #[test]
+    fn parse_slow_ms_accepts_positive_finite_thresholds_only() {
+        use super::parse_slow_ms;
+        assert_eq!(parse_slow_ms(None), None);
+        assert_eq!(parse_slow_ms(Some("")), None);
+        assert_eq!(parse_slow_ms(Some("0")), None);
+        assert_eq!(parse_slow_ms(Some("-1.5")), None);
+        assert_eq!(parse_slow_ms(Some("NaN")), None);
+        assert_eq!(parse_slow_ms(Some("inf")), None);
+        assert_eq!(parse_slow_ms(Some("abc")), None);
+        assert_eq!(parse_slow_ms(Some(" 4.5 ")), Some(4.5));
     }
 }

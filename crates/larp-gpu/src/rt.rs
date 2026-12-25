@@ -7095,6 +7095,36 @@ pub(crate) fn counters() -> Option<u64> {
         .or_else(|| empty_fallback().map(|fb| fb.counts_gpu))
 }
 
+/// Runs `warn` at most once per `hash` across the process, using a
+/// thread-local `FastSet` fast path so repeated binds take no lock and
+/// allocate nothing (`125-more-vodka 8192046`).
+fn warn_once_hash(
+    global: &Mutex<Option<crate::host::FastSet<Box<str>>>>,
+    local: &'static std::thread::LocalKey<std::cell::RefCell<crate::host::FastSet<Box<str>>>>,
+    hash: &str,
+    warn: impl FnOnce(),
+) {
+    if local.with(|seen| seen.borrow().contains(hash)) {
+        return;
+    }
+    let first = {
+        let mut guard = global.lock().unwrap_or_else(|e| e.into_inner());
+        let said = guard.get_or_insert_with(Default::default);
+        if said.contains(hash) {
+            false
+        } else {
+            said.insert(hash.into());
+            true
+        }
+    };
+    if first {
+        warn();
+    }
+    local.with(|seen| {
+        seen.borrow_mut().insert(hash.into());
+    });
+}
+
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
@@ -7102,12 +7132,13 @@ pub(crate) fn walks_bound(hash: &str) {
     if opt::said_local_hit(opt::SAID_BOUND, h) {
         return;
     }
-    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|s| s == hash) {
-        said.push(hash.to_owned());
-        tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
+    static SAID: Mutex<Option<crate::host::FastSet<Box<str>>>> = Mutex::new(None);
+    thread_local! {
+        static SEEN: std::cell::RefCell<crate::host::FastSet<Box<str>>> = Default::default();
     }
+    warn_once_hash(&SAID, &SEEN, hash, || {
+        tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
+    });
     opt::record_said_local(opt::SAID_BOUND, h);
 }
 
@@ -7148,15 +7179,16 @@ pub(crate) fn drop_unbuilt_walks() -> bool {
 pub(crate) fn walks_unbuilt(hash: &str) {
     let h = opt::hash_name(hash);
     if !opt::said_local_hit(opt::SAID_UNBUILT, h) {
-        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.iter().any(|s| s == hash) {
-            said.push(hash.to_owned());
+        static SAID: Mutex<Option<crate::host::FastSet<Box<str>>>> = Mutex::new(None);
+        thread_local! {
+            static SEEN: std::cell::RefCell<crate::host::FastSet<Box<str>>> = Default::default();
+        }
+        warn_once_hash(&SAID, &SEEN, hash, || {
             tracing::warn!(
                 hash,
                 "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
             );
-        }
+        });
         opt::record_said_local(opt::SAID_UNBUILT, h);
     }
     #[cfg(feature = "diagnostics")]
@@ -21899,5 +21931,33 @@ mod live_parts_tests {
         assert_eq!((r26, p26), (1, 0));
         assert_eq!(d26, vec![303]);
         assert!(!fp.slots.contains_key(&0x8000));
+    }
+
+    #[test]
+    fn warn_once_hash_fires_once_across_threads() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static GLOBAL: Mutex<Option<crate::host::FastSet<Box<str>>>> = Mutex::new(None);
+        thread_local! {
+            static LOCAL: std::cell::RefCell<crate::host::FastSet<Box<str>>> = Default::default();
+        }
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        for _ in 0..4 {
+            super::warn_once_hash(&GLOBAL, &LOCAL, "deadbeef00000001", || {
+                HITS.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        let t = std::thread::spawn(|| {
+            for _ in 0..4 {
+                super::warn_once_hash(&GLOBAL, &LOCAL, "deadbeef00000001", || {
+                    HITS.fetch_add(1, Ordering::Relaxed);
+                });
+                super::warn_once_hash(&GLOBAL, &LOCAL, "deadbeef00000002", || {
+                    HITS.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+        });
+        t.join().unwrap();
+        assert_eq!(HITS.load(Ordering::Relaxed), 2);
     }
 }

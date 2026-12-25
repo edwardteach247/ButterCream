@@ -188,7 +188,8 @@ pub fn parse(text: &str, pad: impl Fn(&str) -> Option<u32>) -> Live {
             let action = live.actions.entry(action_hash(name)).or_default();
             action.blocked |= value
                 .split(',')
-                .any(|k| k.trim().eq_ignore_ascii_case("none"));
+                .any(|k| k.trim().eq_ignore_ascii_case("none"))
+                || crate::native_input::blocks_scope_zoom_pad_keys(action_hash(name));
             action.keys.extend(keys_of(value));
         }
     }
@@ -502,5 +503,19 @@ mousepointing = INPUT_BAR
         assert_eq!(live.axes[&action_hash("INPUT_VEH_MOVE_UD")], (vec![0x11], vec![0x10]));
         assert_eq!(live.actions[&action_hash("INPUT_DUCK")].keys, [0xa2, 0xa3]);
         assert!(live.buttons[&A].is_empty());
+    }
+
+    #[test]
+    fn scope_zoom_actions_keep_the_wheel_key_but_ignore_their_pad_keys() {
+        let live = parse(
+            "INPUT_SNIPER_ZOOM_IN_SECONDARY = WheelUp\nINPUT_SNIPER_ZOOM_OUT_SECONDARY = WheelDown\n",
+            |_| None,
+        );
+        let zoom_in = &live.actions[&action_hash("INPUT_SNIPER_ZOOM_IN_SECONDARY")];
+        let zoom_out = &live.actions[&action_hash("INPUT_SNIPER_ZOOM_OUT_SECONDARY")];
+        assert_eq!(zoom_in.keys, [0x0a]);
+        assert_eq!(zoom_out.keys, [0x0b]);
+        assert!(zoom_in.blocked);
+        assert!(zoom_out.blocked);
     }
 }

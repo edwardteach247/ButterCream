@@ -369,7 +369,10 @@ impl Wheel {
 
     fn push(&mut self, mut delta: i32) {
         const NOTCH: i32 = 120;
-        // A reversal starts a new press instead of cancelling an unread notch.
+        // A reversal drops stale, undelivered presses but keeps any release gap (`02-larpcity 897cef785`).
+        if delta != 0 && self.len != 0 && self.presses[0].signum() != delta.signum() {
+            self.len = 0;
+        }
         if let Some(last) = self.presses[..self.len].last_mut()
             && last.signum() == delta.signum()
         {
@@ -1680,17 +1683,23 @@ fn normalize_rebind_vk(vk: u8) -> u8 {
 
 fn parse_ini_text(text: &str) -> HashMap<String, String> {
     let mut custom = HashMap::new();
-    for line in text.trim_start_matches('\u{FEFF}').lines() {
+    for (idx, line) in text.trim_start_matches('\u{FEFF}').lines().enumerate() {
         let t = line.split([';', '#']).next().unwrap_or("").trim();
         if t.is_empty() || t.starts_with('[') {
             continue;
         }
-        if let Some((k, v)) = t.split_once('=') {
-            let key = k.trim().trim_start_matches('\u{FEFF}').to_ascii_lowercase();
-            let val = v.trim().to_owned();
-            if !key.is_empty() && !val.is_empty() {
-                custom.insert(key, val);
-            }
+        let Some((k, v)) = t.split_once('=') else {
+            tracing::warn!(line = idx + 1, raw = t, "controls.ini: skipping malformed line");
+            continue;
+        };
+        let key = k.trim().trim_start_matches('\u{FEFF}').to_ascii_lowercase();
+        let val = v.trim().to_owned();
+        if key.is_empty() {
+            tracing::warn!(line = idx + 1, raw = t, "controls.ini: skipping line with empty key");
+            continue;
+        }
+        if !val.is_empty() {
+            custom.insert(key, val);
         }
     }
     custom
@@ -5478,24 +5487,27 @@ mod tests {
     }
 
     #[test]
-    fn wheel_reversal_keeps_unread_press_and_late_poll_keeps_gap() {
+    fn wheel_reversal_drops_undelivered_presses_and_late_poll_keeps_gap() {
         let mut wheel = Wheel::EMPTY;
         wheel.push(240);
         assert_eq!(wheel.poll(), 120);
         wheel.push(-120);
-        assert_eq!([(); 6].map(|_| wheel.poll()), [0, 120, 0, -120, 0, 0]);
+        assert_eq!([(); 4].map(|_| wheel.poll()), [0, -120, 0, 0]);
 
         let mut partial = Wheel::EMPTY;
         partial.push(180);
         assert_eq!(partial.poll(), 120);
         partial.push(-60);
-        assert_eq!([(); 5].map(|_| partial.poll()), [0, 60, 0, -60, 0]);
+        assert_eq!([(); 4].map(|_| partial.poll()), [0, -60, 0, 0]);
 
         let mut smooth = Wheel::EMPTY;
-        for delta in [30, 90, -60, 30] {
+        for delta in [30, 90] {
             smooth.push(delta);
         }
-        assert_eq!([(); 6].map(|_| smooth.poll()), [120, 0, -60, 0, 30, 0]);
+        assert_eq!([(); 2].map(|_| smooth.poll()), [120, 0]);
+        smooth.push(-60);
+        smooth.push(30);
+        assert_eq!([(); 4].map(|_| smooth.poll()), [30, 0, 0, 0]);
 
         let mut wp = WheelPresses::default();
         let t0 = Instant::now();
@@ -5505,6 +5517,14 @@ mod tests {
         assert_eq!(wp.step(0, late), None);
         assert_eq!(wp.step(0, late), None);
         assert_eq!(wp.step(0, late + WheelPresses::GAP), Some(KEY_WHEEL_UP));
+    }
+
+    #[test]
+    fn parse_ini_text_skips_malformed_lines_and_keeps_neighbors() {
+        let parsed = parse_ini_text("sensitivity = 1.5\nnot_a_kv_pair\n= orphan_val\n# comment\ninvert_y = 1\n");
+        assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("1.5"));
+        assert_eq!(parsed.get("invert_y").map(String::as_str), Some("1"));
+        assert_eq!(parsed.len(), 2);
     }
 
     #[test]
