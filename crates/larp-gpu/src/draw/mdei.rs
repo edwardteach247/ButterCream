@@ -1478,8 +1478,9 @@ impl State {
             }
             let consts_changed = self.constants_gen[bind_idx] != self.mdei_run.constants_gen;
             let views_changed = self.view_gen[bind_idx] != self.mdei_run.view_gen;
+            let quad_active = self.quad_mask.is_some();
             self.sent.begin_mdei_capture();
-            if !consts_changed && !views_changed && self.mdei_run.all_srvs_cached {
+            if !consts_changed && !views_changed && !quad_active && self.mdei_run.all_srvs_cached {
                 self.sent.end_mdei_capture();
                 return true;
             }
@@ -1487,7 +1488,7 @@ impl State {
             let mut srv_epochs = Some((self.mdei_run.seq, self.mdei_run.opened));
             let mut dir_pin: Option<crate::shadow::DirPin> = None;
             for stage in &p.stages {
-                if (consts_changed || views_changed)
+                if (consts_changed || views_changed || quad_active)
                     && let Some((param, dwords)) = stage.user_data
                 {
                     let dwords_usize = dwords as usize;
@@ -1505,6 +1506,7 @@ impl State {
                     let t = stage.translated();
                     let roots = if compute { &self.compute } else { &self.graphics };
                     let rc = &self.root_constants[bind_idx];
+                    let mut dirty_ud = consts_changed || views_changed;
                     for u in &t.host.user_data {
                         match u.root {
                             RootType::Constants if consts_changed => {
@@ -1521,12 +1523,18 @@ impl State {
                                 stack_buf[u.index as usize] =
                                     view_bias(roots, &self.upload_blocks, u.slot, &mut self.memo);
                             }
+                            RootType::Other(larp_shader::emit::USER_QUAD_MASK) if quad_active => {
+                                stack_buf[u.index as usize] = self.quad_bits;
+                                dirty_ud = true;
+                            }
                             _ => {}
                         }
                     }
                     // Capture mode is active: diff directly into `mdei_capture` without
                     // bouncing through `Sent::constants` -> `Sent::constants_slow`.
-                    self.sent.capture_constants(compute, param, &stack_buf[..dwords_usize]);
+                    if dirty_ud {
+                        self.sent.capture_constants(compute, param, &stack_buf[..dwords_usize]);
+                    }
                 }
                 if (views_changed || !self.mdei_run.all_srvs_cached) && !stage.root_srvs.is_empty() {
                     let plan = &stage.plan;

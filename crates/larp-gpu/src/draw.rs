@@ -8086,14 +8086,36 @@ impl State {
     /// Runs graphics draw preparation using an already-validated `&HostPipeline`,
     /// avoiding duplicate `is_skipped`/`host_pipeline` lookups in `execute_indirect`.
     fn prepare_with_pipeline(&mut self, list: &HostList, p: &HostPipeline, indexed: bool) -> bool {
+        self.prepare_with_pipeline_inner(list, p, indexed, true)
+    }
+
+    /// Variant of [`Self::prepare_with_pipeline`] that skips re-calling
+    /// [`Self::quad_pipeline`] when `execute_indirect` already resolved the
+    /// exact quad-masked `&HostPipeline` and `self.quad_bits` (avoids a race
+    /// if the background compiler finishes the quad variant mid-draw, and avoids
+    /// double-counting diagnostics).
+    fn prepare_with_pipeline_inner(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        indexed: bool,
+        resolve_quad: bool,
+    ) -> bool {
         if p.rects != crate::pipeline::host::RectMode::None && self.topology != RECTANGLES {
             // Its geometry stage or zero-GS expansion assumes rectangle lists.
             once!("rectangle pipeline: drawn with another topology");
         }
-        if self.pipeline != 0 && crate::pipeline::wants_quad_prewarm(self.quad_mask.is_some(), p.mesh) {
+        if resolve_quad
+            && self.pipeline != 0
+            && crate::pipeline::wants_quad_prewarm(self.quad_mask.is_some(), p.mesh)
+        {
             prewarm_quad_cold(self.pipeline as This);
         }
-        let p = if self.quad_mask.is_some() { self.quad_pipeline(p) } else { p };
+        let p = if resolve_quad && self.quad_mask.is_some() {
+            self.quad_pipeline(p)
+        } else {
+            p
+        };
         match list.take_pass_state() {
             crate::host::PASS_STATE_FULL => self.set_again(list),
             crate::host::PASS_STATE_KEEP_HEAPS => self.set_again_after_plane_pass(),

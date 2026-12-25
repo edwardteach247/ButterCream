@@ -707,7 +707,9 @@ impl State {
         let diag_capture = crate::passrec::on() || crate::capture::bytes_wanted().is_some();
         #[cfg(not(feature = "diagnostics"))]
         let diag_capture = false;
-        let corner_vpg = match p.mesh_exec {
+        let mut p = p;
+        let mut quad_resolved = false;
+        let mut corner_vpg = match p.mesh_exec {
             crate::legacy::MeshExec::CornerVs { vertices_per_group }
                 if matches!(kind, MESH | MESH_X) =>
             {
@@ -728,7 +730,28 @@ impl State {
             } else {
                 Quad::Whole
             };
+            let mut quad_was_variant = false;
+            let mut active_vpg = vertices_per_group;
+            if self.quad_mask.is_some()
+                && matches!(quad_class, Quad::Pixels(pixels, _) if pixels != 0)
+                && crate::indirect::mdei_quad_pixels_enabled()
+            {
+                if self.pipeline != 0 && crate::pipeline::wants_quad_prewarm(true, p.mesh) {
+                    prewarm_quad_cold(self.pipeline as This);
+                }
+                let p_eff = self.quad_pipeline(p);
+                if let crate::legacy::MeshExec::CornerVs { vertices_per_group: vpg_eff } =
+                    p_eff.mesh_exec
+                {
+                    quad_was_variant = !std::ptr::eq(p_eff, p);
+                    p = p_eff;
+                    corner_vpg = vpg_eff;
+                    active_vpg = vpg_eff;
+                    quad_resolved = true;
+                }
+            }
             let quad_blocks_mdei = self.quad_mask.is_some()
+                && !quad_resolved
                 && (!crate::indirect::mdei_quad_whole_enabled()
                     || !matches!(quad_class, Quad::Whole));
             corner_mdei = corner_mdei_eligible(
@@ -740,7 +763,7 @@ impl State {
                 stride,
                 offset,
                 args_left_bytes,
-                vertices_per_group,
+                active_vpg,
                 p.any_uav_writes,
                 p.any_stores,
                 quad_blocks_mdei,
@@ -750,7 +773,11 @@ impl State {
             ) && crate::indirect::corner_mdei_gather_ready();
             if corner_mdei {
                 if self.quad_mask.is_some() {
-                    crate::indirect::note_corner_quad_whole();
+                    if quad_resolved {
+                        crate::indirect::note_corner_quad_pixels_admitted(quad_was_variant);
+                    } else {
+                        crate::indirect::note_corner_quad_whole();
+                    }
                 }
                 (None, args_buf_raw, offset, DRAW, 16, false, false)
             } else {
@@ -791,7 +818,7 @@ impl State {
                     args_buf_raw,
                     offset,
                     counter_raw,
-                    vertices_per_group,
+                    active_vpg,
                 ) else {
                     why("legacy corner mesh indirect: expand_corner_mesh_draw failed");
                     return IndirectOutcome::Dropped;
@@ -898,6 +925,7 @@ impl State {
             && (!legacy_mesh_corner || corner_mdei)
             && !ser_converted
             && (self.quad_mask.is_none()
+                || (corner_mdei && quad_resolved)
                 || (crate::indirect::mdei_quad_whole_enabled()
                     && matches!(self.quad_class(p), Quad::Whole)))
             && self.upload_blocks.is_empty()
@@ -1068,7 +1096,13 @@ impl State {
 
         let ran = match exec_kind {
             #[cfg(feature = "diagnostics")]
-            DRAW | INDEXED => self.prepare_with_pipeline(list, p, exec_kind == INDEXED),
+            DRAW | INDEXED => {
+                self.prepare_with_pipeline_inner(list, p, exec_kind == INDEXED, !quad_resolved)
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            DRAW | INDEXED if quad_resolved => {
+                self.prepare_with_pipeline_inner(list, p, exec_kind == INDEXED, false)
+            }
             #[cfg(not(feature = "diagnostics"))]
             DRAW | INDEXED => self.prepare_indirect_draw(
                 list,
@@ -1141,7 +1175,9 @@ impl State {
         if self.mdei_run.prepass_pending {
             self.flush_prepass_queue_cold(list);
             let re_ran = match exec_kind {
-                DRAW | INDEXED => self.prepare_with_pipeline(list, p, exec_kind == INDEXED),
+                DRAW | INDEXED => {
+                    self.prepare_with_pipeline_inner(list, p, exec_kind == INDEXED, !quad_resolved)
+                }
                 MESH => self.prepare_with_pipeline(list, p, false),
                 DISPATCH => self.bind(list, p, true),
                 _ => false,
@@ -1176,7 +1212,7 @@ impl State {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
                 self.bump_draw_state();
-                if !self.prepare_with_pipeline(list, p, false) {
+                if !self.prepare_with_pipeline_inner(list, p, false, !quad_resolved) {
                     why("prepare failed");
                     return IndirectOutcome::Dropped;
                 }

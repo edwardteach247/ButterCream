@@ -1155,6 +1155,10 @@ static CORNER_MDEI_REJECTS: [std::sync::atomic::AtomicU64; CORNER_MDEI_REJECT_CO
 ];
 static CORNER_QUAD_WHOLE_ADMITTED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static CORNER_QUAD_PIX_VARIANT_ADMITTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CORNER_QUAD_PIX_FALLBACK_ADMITTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 static CORNER_QUAD_PIX_MASK: [std::sync::atomic::AtomicU64; 5] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
@@ -1247,6 +1251,32 @@ pub(crate) fn mdei_quad_whole_enabled() -> bool {
         tracing::info!(
             on,
             "indirect: allow MDEI / CornerVs PrePass when quad_mask is Quad::Whole (LARP_MDEI_QUAD_WHOLE)"
+        );
+        on
+    }
+    init()
+}
+
+/// Burn-in kill-switch allowing `CornerVs` indirect draws with `Quad::Pixels(nonzero, _)`
+/// to pre-resolve `State::quad_pipeline` and enter `corner_mdei` / `PrePass`
+/// (`LARP_MDEI_QUAD_PIXELS=0` restores solo fallback for `Quad::Pixels`; default ON).
+#[inline(always)]
+pub(crate) fn mdei_quad_pixels_enabled() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = !std::env::var("LARP_MDEI_QUAD_PIXELS").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            on,
+            "indirect: allow CornerVs MDEI / PrePass for Quad::Pixels via pre-resolved quad_pipeline (LARP_MDEI_QUAD_PIXELS)"
         );
         on
     }
@@ -1507,6 +1537,17 @@ pub(crate) fn note_corner_quad_whole() {
     CORNER_QUAD_WHOLE_ADMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Stage 0 counter: `CornerVs` indirect draw with `Quad::Pixels(nonzero, _)` admitted into `corner_mdei`
+/// (`variant == true` when `quad_pipeline` returned a distinct quad-masked PSO, `false` when it fell back whole).
+#[inline]
+pub(crate) fn note_corner_quad_pixels_admitted(variant: bool) {
+    if variant {
+        CORNER_QUAD_PIX_VARIANT_ADMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        CORNER_QUAD_PIX_FALLBACK_ADMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Stage 0 counter: `CornerVs` indirect draw rejected with `Quad::Pixels(pixels, partial)`.
 #[inline]
 pub(crate) fn note_corner_quad_pixels(pixels: u32, partial: bool) {
@@ -1590,6 +1631,8 @@ pub(crate) fn report_corner_indirect_stats() {
         corner_mdei_rej_gather = CORNER_MDEI_REJECTS[CornerMdeiReject::GatherNotReady as usize].load(std::sync::atomic::Ordering::Relaxed),
         corner_mdei_rej_other = CORNER_MDEI_REJECTS[CornerMdeiReject::Other as usize].load(std::sync::atomic::Ordering::Relaxed),
         corner_quad_whole = CORNER_QUAD_WHOLE_ADMITTED.load(std::sync::atomic::Ordering::Relaxed),
+        corner_quad_pix_variant = CORNER_QUAD_PIX_VARIANT_ADMITTED.load(std::sync::atomic::Ordering::Relaxed),
+        corner_quad_pix_fallback = CORNER_QUAD_PIX_FALLBACK_ADMITTED.load(std::sync::atomic::Ordering::Relaxed),
         corner_quad_p0 = CORNER_QUAD_PIX_MASK[0].load(std::sync::atomic::Ordering::Relaxed),
         corner_quad_p1 = CORNER_QUAD_PIX_MASK[1].load(std::sync::atomic::Ordering::Relaxed),
         corner_quad_p2 = CORNER_QUAD_PIX_MASK[2].load(std::sync::atomic::Ordering::Relaxed),
