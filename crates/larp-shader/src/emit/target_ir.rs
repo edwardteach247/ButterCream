@@ -81,6 +81,7 @@ pub(crate) enum WaveScanOp {
 
 /// Pure backend-agnostic Mid-IR operation lowered through [`TargetEmitter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum MidIrOp {
     DirectHeapHandle(DirectHeapAccess),
     PromotedCbvLoad(PromotedRootCbv),

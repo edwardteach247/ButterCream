@@ -26,6 +26,7 @@ type Hoist = Vec<(usize, u32)>;
 pub(super) struct ControlDep {
     /// Immediate post-dominator per block (`blocks.len()` for virtual exit,
     /// `usize::MAX` for unreachable blocks).
+    #[allow(dead_code)]
     pub(super) ipdom: Vec<usize>,
     /// Instructions whose value may differ across lanes via data OR control
     /// dependence (including join phis where a divergent branch's arms merge).

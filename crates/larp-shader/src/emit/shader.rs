@@ -1498,6 +1498,7 @@ impl Shader {
 
     /// Whether any wave/quad op survived optimization/DCE in [`Self::prepare_with`]
     /// (excluding host-only `dx.op.waveAnyTrue` added later by `skip_gates` on `corner_mesh`).
+    #[allow(dead_code)]
     pub(crate) fn used_wave_ops(&self) -> bool {
         self.post_dce_wave_ops
     }

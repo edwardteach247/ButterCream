@@ -73,6 +73,7 @@ const COMMITTED_HIT_VALUE: u32 = 1;
 /// loop and merge phis (`W18D-5`, clean-room after `L1-pengvin` `stenvro` `4c3fc095`/`7f1493f1`,
 /// `GPL-3.0-or-later`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(super) enum HitOrigin {
     None,
     Single(u32),

@@ -28736,7 +28736,12 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT if self.wave_loops.contains(&to) => 1 << 12,
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => super::by_hash::current_loop_limit().unwrap_or(1 << 12),
+            LOOP_LIMIT => {
+                let offset = self.x.p.blocks[to].offset;
+                super::by_hash::bound_rounds_at(offset)
+                    .or_else(super::by_hash::current_loop_limit)
+                    .unwrap_or(1 << 12)
+            }
             named => named,
         }
     }
@@ -34142,12 +34147,14 @@ mod fn2_p4_w3_tests {
     }
 
     #[test]
-    fn w18d3_cs_visibility_has_64_round_fire_list_cap() {
+    fn w18d3_cs_visibility_bounds_inner_loop_0x1a8_only() {
         const CS_VIS: u64 = 0x369c_be90_6ea7_2764;
-        assert_eq!(super::super::by_hash::fire_list_limit_of(CS_VIS), Some(64));
-        assert_eq!(super::super::by_hash::own_loop_limit(CS_VIS), Some(64));
+        assert_eq!(super::super::by_hash::fire_list_limit_of(CS_VIS), None);
+        assert_eq!(super::super::by_hash::own_loop_limit(CS_VIS), None);
+        assert_eq!(super::super::by_hash::bound_of(CS_VIS), Some((0x1a8, 64)));
         let _g = super::super::by_hash::enter_hash(CS_VIS);
-        assert_eq!(super::super::by_hash::current_loop_limit(), Some(64));
+        assert_eq!(super::super::by_hash::bound_rounds_at(0x1a8), Some(64));
+        assert_eq!(super::super::by_hash::bound_rounds_at(0xf8), None);
     }
 
     #[test]

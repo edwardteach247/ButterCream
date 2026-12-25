@@ -1024,11 +1024,15 @@ fn ensure_shutdown_log() {}
 pub fn log_finalize_summary() {
     let s = finalize_summary();
     larp_core::out::stderr(format_args!(
-        "larp-shader: finalize_summary rust_finalize_ok={} dxc_fallback_count={} mesh_lds_psv0_zeroed={} mesh_rows_pruned={}\n",
+        "larp-shader: finalize_summary rust_finalize_ok={} dxc_fallback_count={} mesh_lds_psv0_zeroed={} mesh_rows_pruned={} step_bias={} wave_scans={} amd_nu_vgpr={} sm66_ops={}\n",
         s.rust_finalize_ok,
         s.dxc_fallback_count,
         s.mesh_lds_psv0_zeroed,
         s.mesh_rows_pruned,
+        super::lower::step_bias_applied(),
+        super::lower::wave_scans_lowered(),
+        super::lower::amd_nonuniform_vgpr_marked(),
+        super::lower::sm66_direct_heap_ops(),
     ));
 }
 

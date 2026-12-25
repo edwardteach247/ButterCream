@@ -1435,6 +1435,7 @@ impl AnalysisCache {
         metrics
     }
 
+    #[cfg(test)]
     pub(super) fn ensure_post_doms(&mut self, m: &Module) -> &[usize] {
         if self.post_doms.is_some() {
             self.record_cfg_hit();
