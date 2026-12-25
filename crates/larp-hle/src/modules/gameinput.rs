@@ -115,9 +115,100 @@ pub enum LastInput {
 }
 
 static LAST_INPUT: AtomicU8 = AtomicU8::new(0);
+/// Device that last controlled the camera (kept separate from [`LAST_INPUT`],
+/// which button prompts follow; `FN2-INP.1`, `02-larpcity 27ca307b2`).
+static CAMERA_INPUT: AtomicU8 = AtomicU8::new(0);
+
+/// Stage 0 always-on native input counters (`FN2-INP.1`).
+static SDL_HINT_OVERRIDE_COUNT: AtomicU64 = AtomicU64::new(0);
+static USB_OVER_BT_PREEMPTS: AtomicU64 = AtomicU64::new(0);
+static TAKEOVER_RUMBLE_ZEROED: AtomicU64 = AtomicU64::new(0);
+static VEHICLE_MICRO_SHAKE_IGNORED: AtomicU64 = AtomicU64::new(0);
+static EDGE_PADDLE_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputNativeSnapshot {
+    pub raw_batch_on: u64,
+    pub sdl_hint_override: u64,
+    pub usb_over_bt_preempts: u64,
+    pub takeover_rumble_zeroed: u64,
+    pub vehicle_micro_shake_ignored: u64,
+    pub edge_paddle_events: u64,
+}
+
+pub(super) fn note_sdl_hint_override() {
+    SDL_HINT_OVERRIDE_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn note_usb_over_bt_preempt() {
+    USB_OVER_BT_PREEMPTS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn note_takeover_rumble_zeroed() {
+    TAKEOVER_RUMBLE_ZEROED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn note_vehicle_micro_shake_ignored() {
+    VEHICLE_MICRO_SHAKE_IGNORED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn note_edge_paddle_event() {
+    EDGE_PADDLE_EVENTS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn input_native_snapshot() -> InputNativeSnapshot {
+    #[cfg(windows)]
+    let raw_batch_on = u64::from(rawthread::raw_batch_enabled());
+    #[cfg(not(windows))]
+    let raw_batch_on = 0;
+    InputNativeSnapshot {
+        raw_batch_on,
+        sdl_hint_override: SDL_HINT_OVERRIDE_COUNT.load(Ordering::Relaxed),
+        usb_over_bt_preempts: USB_OVER_BT_PREEMPTS.load(Ordering::Relaxed),
+        takeover_rumble_zeroed: TAKEOVER_RUMBLE_ZEROED.load(Ordering::Relaxed),
+        vehicle_micro_shake_ignored: VEHICLE_MICRO_SHAKE_IGNORED.load(Ordering::Relaxed),
+        edge_paddle_events: EDGE_PADDLE_EVENTS.load(Ordering::Relaxed),
+    }
+}
+
+pub fn log_input_native_summary() {
+    let s = input_native_snapshot();
+    tracing::info!(
+        raw_batch_on = s.raw_batch_on,
+        sdl_hint_override = s.sdl_hint_override,
+        usb_over_bt_preempts = s.usb_over_bt_preempts,
+        takeover_rumble_zeroed = s.takeover_rumble_zeroed,
+        vehicle_micro_shake_ignored = s.vehicle_micro_shake_ignored,
+        edge_paddle_events = s.edge_paddle_events,
+        "input_native: raw_batch_on={} sdl_hint_override={} usb_over_bt_preempts={} takeover_rumble_zeroed={} vehicle_micro_shake_ignored={} edge_paddle_events={}",
+        s.raw_batch_on,
+        s.sdl_hint_override,
+        s.usb_over_bt_preempts,
+        s.takeover_rumble_zeroed,
+        s.vehicle_micro_shake_ignored,
+        s.edge_paddle_events,
+    );
+}
+
+fn decode_last_input(raw: u8) -> LastInput {
+    match raw {
+        1 => LastInput::KeyboardMouse,
+        2 => LastInput::Pad,
+        3 => LastInput::PlayStationPad,
+        4 => LastInput::NintendoPad,
+        _ => LastInput::None,
+    }
+}
 
 pub(super) fn note_kb_mouse() {
     LAST_INPUT.store(LastInput::KeyboardMouse as u8, Ordering::Relaxed);
+    CAMERA_INPUT.store(LastInput::KeyboardMouse as u8, Ordering::Relaxed);
+}
+
+/// Deliberate mouse camera motion updates only [`CAMERA_INPUT`], leaving
+/// button prompts ([`LAST_INPUT`]) unchanged until the prompt threshold crosses.
+pub(super) fn note_camera_motion() {
+    CAMERA_INPUT.store(LastInput::KeyboardMouse as u8, Ordering::Relaxed);
 }
 
 fn note_pad_input(pad_kind: ConnectedPad) {
@@ -127,16 +218,15 @@ fn note_pad_input(pad_kind: ConnectedPad) {
         _ => LastInput::Pad,
     };
     LAST_INPUT.store(kind as u8, Ordering::Relaxed);
+    CAMERA_INPUT.store(kind as u8, Ordering::Relaxed);
 }
 
 pub fn last_input() -> LastInput {
-    match LAST_INPUT.load(Ordering::Relaxed) {
-        1 => LastInput::KeyboardMouse,
-        2 => LastInput::Pad,
-        3 => LastInput::PlayStationPad,
-        4 => LastInput::NintendoPad,
-        _ => LastInput::None,
-    }
+    decode_last_input(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+pub fn camera_input() -> LastInput {
+    decode_last_input(CAMERA_INPUT.load(Ordering::Relaxed))
 }
 
 /// Sets DualSense adaptive trigger strength percentage (`25..=100`, default `100`).
@@ -279,6 +369,7 @@ pub(crate) fn parity() -> bool {
 
 /// Stops active controller vibration and DualSense haptics cleanly before exit.
 pub fn shutdown() {
+    log_input_native_summary();
     #[cfg(windows)]
     if parity() {
         dualsense::release();
@@ -439,6 +530,14 @@ const RIGHT_STICK: u32 = 0x2000;
 /// Host-only F10 toggle button (Xbox Guide / PS / Switch Home); always masked
 /// out with `TITLE_BUTTONS` before title `Reading`s are published (`27-cnf-kittygasm ae21fca`).
 pub(super) const GUIDE: u32 = 0x4000;
+/// Host-only DualSense Edge (`PID 0x0DF2`) extended buttons (masked out by
+/// `TITLE_BUTTONS` unless bound to a title button via `padcfg` / `pad.ini`).
+pub(super) const EDGE_FN_L: u32 = 0x8000;
+pub(super) const EDGE_FN_R: u32 = 0x1_0000;
+pub(super) const EDGE_LEFT_PADDLE: u32 = 0x2_0000;
+pub(super) const EDGE_RIGHT_PADDLE: u32 = 0x4_0000;
+pub(super) const EDGE_BUTTONS_MASK: u32 =
+    EDGE_FN_L | EDGE_FN_R | EDGE_LEFT_PADDLE | EDGE_RIGHT_PADDLE;
 const TITLE_BUTTONS: u32 = 0x3FFF;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
@@ -1089,6 +1188,22 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     activity.gone(1);
     assert!(activity.maps_keys(Auto, true, 610_001));
     assert!(!activity.maps_keys(Pad, true, 610_001));
+}
+
+#[cfg(test)]
+#[test]
+fn camera_input_splits_from_last_input_and_edge_bits_are_masked() {
+    assert_eq!(TITLE_BUTTONS & EDGE_BUTTONS_MASK, 0);
+    assert_eq!(TITLE_BUTTONS & GUIDE, 0);
+    note_pad_input(ConnectedPad::PlayStation);
+    assert_eq!(last_input(), LastInput::PlayStationPad);
+    assert_eq!(camera_input(), LastInput::PlayStationPad);
+    note_camera_motion();
+    assert_eq!(last_input(), LastInput::PlayStationPad);
+    assert_eq!(camera_input(), LastInput::KeyboardMouse);
+    note_kb_mouse();
+    assert_eq!(last_input(), LastInput::KeyboardMouse);
+    assert_eq!(camera_input(), LastInput::KeyboardMouse);
 }
 
 #[cfg(test)]
@@ -2265,9 +2380,38 @@ impl Hub {
                 pads.iter().flatten().map(|p| [p.left_x, p.left_y, p.right_x, p.right_y]),
             );
         }
-        let events = self.state().poll(self, pads, keys, blocked);
+        let (events, zero_slots) = self.state().poll(self, pads, keys, blocked);
+        if zero_slots.iter().any(Option::is_some) {
+            self.zero_rumble_slots(&zero_slots);
+        }
         stats::polled();
         self.deliver(events);
+    }
+
+    /// Immediately sends a zero-rumble stop packet to any slot transitioning
+    /// into or out of takeover (`W18A-8`, `02-larpcity b2d062162`).
+    fn zero_rumble_slots(&self, slots: &[Option<usize>; 2]) {
+        let mut mask = 0u8;
+        for slot in slots.iter().copied().flatten() {
+            if slot < PADS {
+                self.rumble[slot].store(0, Ordering::Release);
+                mask |= 1u8 << slot;
+                note_takeover_rumble_zeroed();
+            }
+        }
+        if mask == 0 {
+            return;
+        }
+        if !parity() {
+            haptics::set_rumble(0.0, 0.0);
+            if playstation::enabled() {
+                playstation::set_levels(Feedback::current(), 0.0, 0.0);
+            }
+        }
+        self.rumble_dirty.fetch_or(mask, Ordering::Release);
+        let mut pending = lock(&self.rumble_pending);
+        *pending = true;
+        self.rumble_wake.notify_one();
     }
 
     /// Runs callbacks, never under our lock: they call back into us. One
@@ -2312,7 +2456,7 @@ impl State {
         mut pads: [Option<PadState>; PADS],
         mut keys: Vec<KeyState>,
         blocked: bool,
-    ) -> Vec<Event> {
+    ) -> (Vec<Event>, [Option<usize>; 2]) {
         let devices = &hub.devices;
         // Drain lock-free tap read acknowledgements recorded by `current_reading()` (`V3-2.9`).
         for (slot, pending) in hub.tap_reads.iter().enumerate() {
@@ -2410,11 +2554,11 @@ impl State {
                     blocked,
                 });
             let own = std::array::from_fn(|slot| self.slots[slot].connected);
-            let taken_over = if self.grace.on() {
+            let (taken_over, zero_slots) = if self.grace.on() {
                 self.takeover
-                    .poll(&mut pads, own, self.slots[FALLBACK].connected)
+                    .poll_transition(&mut pads, own, self.slots[FALLBACK].connected)
             } else {
-                None
+                (None, [None, None])
             };
             let fallback = taken_over.or_else(|| (!any_pad && !held_back).then(PadState::default));
             for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
@@ -2427,6 +2571,18 @@ impl State {
                 let pad = pad.map(|p| with_keys(p, &keys));
                 self.update(hub, devices, slot, pad.map(Value::Pad), now, &mut events);
             }
+            self.update(hub, devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+            // Advance 2-epoch RCU retirement when the previous epoch has zero active readers.
+            let cur_ep = (hub.latest_epoch.load(Ordering::Relaxed) & 1) as usize;
+            let prev_ep = cur_ep ^ 1;
+            if !self.retired_prev.is_empty() && hub.retire_guard[prev_ep].load(Ordering::Acquire) == 0 {
+                self.retired_prev.clear();
+            }
+            if self.retired_prev.is_empty() && !self.retired_cur.is_empty() {
+                std::mem::swap(&mut self.retired_prev, &mut self.retired_cur);
+                hub.latest_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            return (events, zero_slots);
         }
         self.update(hub, devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         // Advance 2-epoch RCU retirement when the previous epoch has zero active readers.
@@ -2439,7 +2595,7 @@ impl State {
             std::mem::swap(&mut self.retired_prev, &mut self.retired_cur);
             hub.latest_epoch.fetch_add(1, Ordering::AcqRel);
         }
-        events
+        (events, [None, None])
     }
 
     /// Records a device's state: a reading when it changed, callbacks when

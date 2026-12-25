@@ -19,10 +19,11 @@
 //! title's entity / component state, and the auto-center bypass.
 
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use crate::modules::gameinput::mouse::{self, AutoCenterMode};
+use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsMode};
+use crate::modules::gameinput::{self, LastInput};
 
 /// The first 16 hex digits of build 1.0.2.1's BLAKE3 hash.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
@@ -118,7 +119,123 @@ pub fn auto_center_hook_active() -> bool {
     AC_HOOKED.load(Ordering::Relaxed)
 }
 
-fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u64) -> bool {
+/// Optional smooth keyboard vehicle throttle/brake ramp (`LARP_KB_THROTTLE_RAMP`,
+/// default off for instant digital response; `"1"|"on"|"true"|"yes"|"smooth"` -> `160 ms`,
+/// or explicit ms clamped to `30..=800`).
+const DEFAULT_KB_THROTTLE_RAMP_MS: f32 = 160.0;
+const MIN_KB_THROTTLE_RAMP_MS: f32 = 30.0;
+const MAX_KB_THROTTLE_RAMP_MS: f32 = 800.0;
+const THROTTLE_RELEASE_SCALE: f32 = 0.35;
+const THROTTLE_GAP_RESET_US: u64 = 250_000;
+const THROTTLE_FIRST_TICK_S: f32 = 0.008;
+const THROTTLE_REST: f32 = 0.01;
+static KB_THROTTLE_RAMP_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Parses `LARP_KB_THROTTLE_RAMP` into an optional ramp duration in ms.
+pub fn parse_kb_throttle_ramp_ms(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let trimmed = trimmed.strip_suffix("ms").unwrap_or(&trimmed).trim();
+    match trimmed {
+        "" | "0" | "off" | "false" | "no" => None,
+        "1" | "on" | "true" | "yes" | "smooth" => Some(DEFAULT_KB_THROTTLE_RAMP_MS),
+        other => other
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(MIN_KB_THROTTLE_RAMP_MS, MAX_KB_THROTTLE_RAMP_MS)),
+    }
+}
+
+/// Active keyboard vehicle throttle ramp duration in ms (`None` = instant digital 0/1).
+pub fn kb_throttle_ramp_ms() -> Option<f32> {
+    let raw = KB_THROTTLE_RAMP_BITS.load(Ordering::Relaxed);
+    if raw == u32::MAX {
+        let parsed = std::env::var("LARP_KB_THROTTLE_RAMP")
+            .ok()
+            .and_then(|v| parse_kb_throttle_ramp_ms(&v));
+        set_kb_throttle_ramp_ms(parsed);
+        return parsed;
+    }
+    (raw != 0).then(|| f32::from_bits(raw))
+}
+
+/// Updates the keyboard vehicle throttle ramp duration at runtime (`None` = off).
+pub fn set_kb_throttle_ramp_ms(ms: Option<f32>) {
+    let bits = ms
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0, |v| v.clamp(MIN_KB_THROTTLE_RAMP_MS, MAX_KB_THROTTLE_RAMP_MS).to_bits());
+    KB_THROTTLE_RAMP_BITS.store(bits, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ThrottleRampState {
+    value: f32,
+    last_us: u64,
+}
+
+impl ThrottleRampState {
+    pub const fn default_const() -> Self {
+        Self {
+            value: 0.0,
+            last_us: 0,
+        }
+    }
+}
+
+/// Advances a smooth keyboard throttle or brake pedal toward `target` (`0.0..=1.0`).
+pub fn step_kb_throttle_ramp(
+    state: &mut ThrottleRampState,
+    target: f32,
+    now_us: u64,
+    ramp_ms: f32,
+) -> f32 {
+    let target = target.clamp(0.0, 1.0);
+    let dt_s = if state.last_us == 0 || now_us < state.last_us {
+        THROTTLE_FIRST_TICK_S
+    } else {
+        let gap = now_us - state.last_us;
+        if gap > THROTTLE_GAP_RESET_US {
+            state.value = 0.0;
+            THROTTLE_FIRST_TICK_S
+        } else {
+            (gap as f32) * 1e-6
+        }
+    };
+    state.last_us = now_us;
+    let base_s = ramp_ms.clamp(MIN_KB_THROTTLE_RAMP_MS, MAX_KB_THROTTLE_RAMP_MS) * 1e-3;
+    let step_s = if target < state.value {
+        base_s * THROTTLE_RELEASE_SCALE
+    } else {
+        base_s
+    };
+    let max_delta = (dt_s / step_s).max(0.0);
+    if target > state.value {
+        state.value = (state.value + max_delta).min(target);
+    } else {
+        state.value = (state.value - max_delta).max(target);
+    }
+    if target == 0.0 && state.value < THROTTLE_REST {
+        state.value = 0.0;
+    }
+    state.value
+}
+
+/// Whether the vehicle camera is currently driven by keyboard/mouse rather
+/// than a gamepad (`02-larpcity 27ca307b2`).
+fn keyboard_or_mouse_controls(controls: ControlsMode, camera: LastInput) -> bool {
+    controls != ControlsMode::Pad && matches!(camera, LastInput::None | LastInput::KeyboardMouse)
+}
+
+fn should_bypass_auto_center_at(
+    mode: AutoCenterMode,
+    last_move_us: u64,
+    now: u64,
+    controls: ControlsMode,
+    camera: LastInput,
+) -> bool {
+    if !keyboard_or_mouse_controls(controls, camera) {
+        return false;
+    }
     match mode {
         AutoCenterMode::Off => true,
         AutoCenterMode::On => false,
@@ -130,7 +247,13 @@ fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u6
 
 fn should_bypass_auto_center() -> bool {
     let mode = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed));
-    should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), now_us())
+    should_bypass_auto_center_at(
+        mode,
+        LAST_MOUSE_MOVE_US.load(Ordering::Relaxed),
+        now_us(),
+        mouse::controls_mode(),
+        gameinput::camera_input(),
+    )
 }
 
 /// Updates the live vehicle camera auto-center mode (used by `F10 -> Controls`).
@@ -880,26 +1003,96 @@ mod tests {
 
     #[test]
     fn auto_center_mode_delays_for_1_5s_and_cycles() {
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200));
-        assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000));
+        let kbm = (ControlsMode::Auto, LastInput::KeyboardMouse);
+        assert!(!should_bypass_auto_center_at(
+            AutoCenterMode::On,
+            100,
+            200,
+            kbm.0,
+            kbm.1
+        ));
+        assert!(should_bypass_auto_center_at(
+            AutoCenterMode::Off,
+            0,
+            10_000_000,
+            kbm.0,
+            kbm.1
+        ));
         // Auto mode: no mouse motion yet -> allow centering.
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 0, 500_000));
+        assert!(!should_bypass_auto_center_at(
+            AutoCenterMode::Auto,
+            0,
+            500_000,
+            kbm.0,
+            kbm.1
+        ));
         // Within 1.5 s of mouse motion -> hold camera free.
         assert!(should_bypass_auto_center_at(
             AutoCenterMode::Auto,
             1_000_000,
-            2_499_999
+            2_499_999,
+            kbm.0,
+            kbm.1
         ));
         // At/after 1.5 s idle -> smoothly auto-center.
         assert!(!should_bypass_auto_center_at(
             AutoCenterMode::Auto,
             1_000_000,
-            2_500_000
+            2_500_000,
+            kbm.0,
+            kbm.1
         ));
         AUTO_CENTER_MODE.store(AutoCenterMode::On as u8, Ordering::SeqCst);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Auto);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Off);
         assert_eq!(cycle_auto_center(), AutoCenterMode::On);
+    }
+
+    #[test]
+    fn auto_center_bypass_stays_off_for_controller_camera_and_pad_mode() {
+        for mode in [AutoCenterMode::On, AutoCenterMode::Auto, AutoCenterMode::Off] {
+            for pad in [LastInput::Pad, LastInput::PlayStationPad, LastInput::NintendoPad] {
+                assert!(!should_bypass_auto_center_at(mode, 100, 200, ControlsMode::Auto, pad));
+                assert!(!should_bypass_auto_center_at(mode, 100, 200, ControlsMode::Mnk, pad));
+                assert!(!should_bypass_auto_center_at(mode, 100, 200, ControlsMode::Pad, pad));
+            }
+            assert!(!should_bypass_auto_center_at(
+                mode,
+                100,
+                200,
+                ControlsMode::Pad,
+                LastInput::KeyboardMouse
+            ));
+        }
+    }
+
+    #[test]
+    fn kb_throttle_ramp_parses_and_ramps_smoothly() {
+        assert_eq!(parse_kb_throttle_ramp_ms(""), None);
+        assert_eq!(parse_kb_throttle_ramp_ms("0"), None);
+        assert_eq!(parse_kb_throttle_ramp_ms("off"), None);
+        assert_eq!(parse_kb_throttle_ramp_ms("1"), Some(DEFAULT_KB_THROTTLE_RAMP_MS));
+        assert_eq!(parse_kb_throttle_ramp_ms("smooth"), Some(DEFAULT_KB_THROTTLE_RAMP_MS));
+        assert_eq!(parse_kb_throttle_ramp_ms("200ms"), Some(200.0));
+        assert_eq!(parse_kb_throttle_ramp_ms("10"), Some(MIN_KB_THROTTLE_RAMP_MS));
+        assert_eq!(parse_kb_throttle_ramp_ms("2000"), Some(MAX_KB_THROTTLE_RAMP_MS));
+
+        let mut st = ThrottleRampState::default();
+        let t1 = step_kb_throttle_ramp(&mut st, 1.0, 1_000_000, 160.0);
+        assert!(t1 > 0.0 && t1 < 0.2, "t1={t1}");
+        let t2 = step_kb_throttle_ramp(&mut st, 1.0, 1_080_000, 160.0);
+        assert!(t2 > t1 && t2 < 1.0, "t2={t2}");
+        let t3 = step_kb_throttle_ramp(&mut st, 1.0, 1_240_000, 160.0);
+        assert!((t3 - 1.0).abs() < 1e-6, "t3={t3}");
+        // Release is snappier than acceleration (`THROTTLE_RELEASE_SCALE = 0.35`).
+        let r1 = step_kb_throttle_ramp(&mut st, 0.0, 1_260_000, 160.0);
+        assert!(r1 < 0.7 && r1 > 0.0, "r1={r1}");
+        let r2 = step_kb_throttle_ramp(&mut st, 0.0, 1_340_000, 160.0);
+        assert_eq!(r2, 0.0);
+        // Long gap resets cleanly.
+        st.value = 0.9;
+        let after_gap = step_kb_throttle_ramp(&mut st, 1.0, 2_000_000, 160.0);
+        assert!(after_gap < 0.2, "after_gap={after_gap}");
     }
 
     #[test]

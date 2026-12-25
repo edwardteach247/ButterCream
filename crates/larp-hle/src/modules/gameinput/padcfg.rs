@@ -11,8 +11,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use super::{
-    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X,
-    Y,
+    A, B, DOWN, EDGE_FN_L, EDGE_FN_R, EDGE_LEFT_PADDLE, EDGE_RIGHT_PADDLE, LEFT, LEFT_SHOULDER,
+    LEFT_STICK, MENU, PADS, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y,
 };
 
 /// The bindable buttons: their bit, their key in pad.ini, their Xbox name and their PlayStation name.
@@ -41,9 +41,74 @@ pub const VIBRATIONS: [u32; 9] = [0, 25, 50, 75, 100, 125, 150, 175, 200];
 /// Stick dead zones offered, in percent (0: the title's own only).
 pub const DEAD_ZONES: [u32; 7] = [0, 5, 10, 15, 20, 25, 30];
 
-/// For each button (by [`BUTTONS`] index, the button the title gets), the index of the pad's button that presses
-/// it, four bits each. The identity at the start.
-static MAP: AtomicU64 = AtomicU64::new(IDENTITY);
+/// DualSense Edge (`PID 0x0DF2`) extended buttons configurable to any title button.
+pub const EDGE_BINDINGS: [(u32, &str, &str); 4] = [
+    (EDGE_LEFT_PADDLE, "edge_lpaddle", "Left Paddle (L4)"),
+    (EDGE_RIGHT_PADDLE, "edge_rpaddle", "Right Paddle (R4)"),
+    (EDGE_FN_L, "edge_fnl", "Fn Left"),
+    (EDGE_FN_R, "edge_fnr", "Fn Right"),
+];
+const EDGE_UNBOUND: u32 = 0xFFFF_FFFF;
+
+/// Controller remap profile mode (`FN2-INP.1`).
+/// `Global` maps to top-level `pad.ini` keys (100% backward-compatible with legacy
+/// single-map files). `[on_foot]`, `[vehicle]`, and `[aiming]` sections override
+/// specific button or DualSense Edge paddle bindings for that context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ControlMode {
+    #[default]
+    Global = 0,
+    OnFoot = 1,
+    Vehicle = 2,
+    Aiming = 3,
+}
+
+impl ControlMode {
+    const ALL: [Self; 4] = [Self::Global, Self::OnFoot, Self::Vehicle, Self::Aiming];
+
+    fn section(self) -> Option<&'static str> {
+        match self {
+            Self::Global => None,
+            Self::OnFoot => Some("on_foot"),
+            Self::Vehicle => Some("vehicle"),
+            Self::Aiming => Some("aiming"),
+        }
+    }
+
+    fn from_section(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "global" | "default" => Some(Self::Global),
+            "on_foot" | "onfoot" | "foot" => Some(Self::OnFoot),
+            "vehicle" | "driving" | "car" => Some(Self::Vehicle),
+            "aiming" | "aim" | "ads" => Some(Self::Aiming),
+            _ => None,
+        }
+    }
+}
+
+/// For each mode and button (by [`BUTTONS`] index, the button the title gets), the index of the
+/// pad's button that presses it, four bits each. The identity at the start.
+static MODE_MAPS: [AtomicU64; 4] = [
+    AtomicU64::new(IDENTITY),
+    AtomicU64::new(IDENTITY),
+    AtomicU64::new(IDENTITY),
+    AtomicU64::new(IDENTITY),
+];
+/// Whether `[on_foot]` / `[vehicle]` / `[aiming]` overrides `Global`.
+static MODE_ACTIVE: [AtomicBool; 4] = [
+    AtomicBool::new(true),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
+/// Per-mode DualSense Edge bindings (4 bytes: `BUTTONS` index `0..14`, or `0xFF` = unbound).
+static EDGE_MAPS: [AtomicU32; 4] = [
+    AtomicU32::new(EDGE_UNBOUND),
+    AtomicU32::new(EDGE_UNBOUND),
+    AtomicU32::new(EDGE_UNBOUND),
+    AtomicU32::new(EDGE_UNBOUND),
+];
 const IDENTITY: u64 = {
     let mut m = 0u64;
     let mut i = 0;
@@ -63,25 +128,142 @@ fn source_of(map: u64, target: usize) -> usize {
     ((map >> (target * 4)) & 0xF) as usize
 }
 
-/// The pad's button that presses button `target` for the title (both [`BUTTONS`] indices).
-pub fn bound(target: usize) -> usize {
-    source_of(MAP.load(Ordering::Relaxed), target)
+fn edge_target_of(packed: u32, paddle: usize) -> Option<usize> {
+    let b = ((packed >> (paddle * 8)) & 0xFF) as usize;
+    (b < BUTTONS.len()).then_some(b)
 }
 
-/// Button `target` pressed by the pad's button `source` from now on; the button that `source` pressed before gets
-/// `target`'s old one (a swap, so every button stays reachable).
-pub fn bind(target: usize, source: usize) {
-    let mut map = MAP.load(Ordering::Relaxed);
+fn set_edge_target(packed: u32, paddle: usize, target: Option<usize>) -> u32 {
+    let shift = paddle * 8;
+    let byte = target.filter(|&t| t < BUTTONS.len()).map_or(0xFFu32, |t| t as u32);
+    (packed & !(0xFF << shift)) | (byte << shift)
+}
+
+fn edge_index_for_key(key: &str) -> Option<usize> {
+    match key {
+        "edge_lpaddle" | "left_paddle" | "edge_lb" | "l4" => Some(0),
+        "edge_rpaddle" | "right_paddle" | "edge_rb" | "r4" => Some(1),
+        "edge_fnl" | "fn_left" | "fnl" => Some(2),
+        "edge_fnr" | "fn_right" | "fnr" => Some(3),
+        _ => None,
+    }
+}
+
+fn is_permutation(map: u64) -> bool {
+    let mut seen = 0u32;
+    for t in 0..BUTTONS.len() {
+        let s = source_of(map, t);
+        if s >= BUTTONS.len() {
+            return false;
+        }
+        seen |= 1 << s;
+    }
+    seen == (1 << BUTTONS.len()) - 1
+}
+
+fn effective_map(mode: ControlMode) -> u64 {
+    let idx = mode as usize;
+    if idx != 0 && MODE_ACTIVE[idx].load(Ordering::Relaxed) {
+        MODE_MAPS[idx].load(Ordering::Relaxed)
+    } else {
+        MODE_MAPS[0].load(Ordering::Relaxed)
+    }
+}
+
+fn effective_edge_map(mode: ControlMode) -> u32 {
+    let global = EDGE_MAPS[0].load(Ordering::Relaxed);
+    if mode == ControlMode::Global {
+        return global;
+    }
+    let local = EDGE_MAPS[mode as usize].load(Ordering::Relaxed);
+    let mut out = local;
+    for i in 0..EDGE_BINDINGS.len() {
+        if edge_target_of(local, i).is_none() {
+            out = set_edge_target(out, i, edge_target_of(global, i));
+        }
+    }
+    out
+}
+
+/// Active gameplay mode for per-mode controller remaps.
+pub fn active_mode(pad_left_trigger: f32) -> ControlMode {
+    if crate::vehicle::seat() != crate::vehicle::Seat::None {
+        ControlMode::Vehicle
+    } else if super::mouse::right_mouse_held() || pad_left_trigger > 0.5 {
+        ControlMode::Aiming
+    } else {
+        ControlMode::OnFoot
+    }
+}
+
+/// The pad's button that presses button `target` for the title in `mode`.
+pub fn bound_in(mode: ControlMode, target: usize) -> usize {
+    source_of(effective_map(mode), target)
+}
+
+/// The pad's button that presses button `target` for the title (both [`BUTTONS`] indices).
+pub fn bound(target: usize) -> usize {
+    bound_in(ControlMode::Global, target)
+}
+
+/// Button `target` pressed by the pad's button `source` in `mode` (a swap so every button
+/// stays reachable). Editing a non-global mode copies `Global` first if not active yet.
+pub fn bind_in(mode: ControlMode, target: usize, source: usize) {
+    let idx = mode as usize;
+    let mut map = if idx != 0 && !MODE_ACTIVE[idx].load(Ordering::Relaxed) {
+        MODE_MAPS[0].load(Ordering::Relaxed)
+    } else {
+        MODE_MAPS[idx].load(Ordering::Relaxed)
+    };
     let old = source_of(map, target);
     if let Some(other) = (0..BUTTONS.len()).find(|&t| t != target && source_of(map, t) == source) {
         map = (map & !(0xF << (other * 4))) | ((old as u64) << (other * 4));
     }
     map = (map & !(0xF << (target * 4))) | ((source as u64) << (target * 4));
-    MAP.store(map, Ordering::Relaxed);
+    MODE_MAPS[idx].store(map, Ordering::Relaxed);
+    if idx != 0 {
+        MODE_ACTIVE[idx].store(true, Ordering::Relaxed);
+    }
+}
+
+/// Button `target` pressed by the pad's button `source` from now on; the button that `source` pressed before gets
+/// `target`'s old one (a swap, so every button stays reachable).
+pub fn bind(target: usize, source: usize) {
+    bind_in(ControlMode::Global, target, source);
+}
+
+/// Returns the title button bound to DualSense Edge button `paddle` (`0..4`) in `mode`.
+pub fn edge_bound_in(mode: ControlMode, paddle: usize) -> Option<usize> {
+    if paddle >= EDGE_BINDINGS.len() {
+        return None;
+    }
+    edge_target_of(effective_edge_map(mode), paddle)
+}
+
+/// Binds DualSense Edge button `paddle` (`0..4`: L4, R4, FnL, FnR) to `target_button` in `mode`.
+pub fn bind_edge_in(mode: ControlMode, paddle: usize, target_button: Option<usize>) {
+    if paddle >= EDGE_BINDINGS.len() {
+        return;
+    }
+    let idx = mode as usize;
+    let updated = set_edge_target(EDGE_MAPS[idx].load(Ordering::Relaxed), paddle, target_button);
+    EDGE_MAPS[idx].store(updated, Ordering::Relaxed);
+}
+
+/// Clears a mode-specific override so it inherits `Global` again.
+pub fn reset_mode(mode: ControlMode) {
+    let idx = mode as usize;
+    MODE_MAPS[idx].store(IDENTITY, Ordering::Relaxed);
+    EDGE_MAPS[idx].store(EDGE_UNBOUND, Ordering::Relaxed);
+    if idx != 0 {
+        MODE_ACTIVE[idx].store(false, Ordering::Relaxed);
+    }
 }
 
 pub fn reset() {
-    MAP.store(IDENTITY, Ordering::Relaxed);
+    for mode in ControlMode::ALL {
+        reset_mode(mode);
+    }
     LAYOUT.store(0, Ordering::Relaxed);
     VIBRATION.store(100, Ordering::Relaxed);
     DEAD_ZONE.store(0, Ordering::Relaxed);
@@ -125,24 +307,44 @@ pub fn name(i: usize) -> &'static str {
     if playstation_names() { BUTTONS[i].3 } else { BUTTONS[i].2 }
 }
 
-/// The buttons as the title is to get them, and the sticks past the dead zone.
+/// The buttons as the title is to get them, DualSense Edge paddle bindings,
+/// and the sticks past the dead zone.
 pub(super) fn apply(mut pads: [Option<PadState>; PADS]) -> [Option<PadState>; PADS] {
     start_battery_watch();
-    let map = MAP.load(Ordering::Relaxed);
+    let max_lt = pads
+        .iter()
+        .flatten()
+        .map(|p| p.left_trigger)
+        .fold(0.0f32, f32::max);
+    let mode = active_mode(max_lt);
+    let map = effective_map(mode);
+    let edge = effective_edge_map(mode);
     let dead = dead_zone() as f32 / 100.0;
-    if map == IDENTITY && dead == 0.0 {
+    if map == IDENTITY && edge == EDGE_UNBOUND && dead == 0.0 {
         return pads;
     }
     for pad in pads.iter_mut().flatten() {
-        if map != IDENTITY {
-            pad.buttons = remap(map, pad.buttons);
-        }
+        pad.buttons = apply_buttons(map, edge, pad.buttons);
         if dead > 0.0 {
             (pad.left_x, pad.left_y) = past_dead_zone(pad.left_x, pad.left_y, dead);
             (pad.right_x, pad.right_y) = past_dead_zone(pad.right_x, pad.right_y, dead);
         }
     }
     pads
+}
+
+fn apply_buttons(map: u64, edge: u32, buttons: u32) -> u32 {
+    let mut out = if map != IDENTITY { remap(map, buttons) } else { buttons };
+    if edge != EDGE_UNBOUND {
+        for (idx, &(raw_bit, ..)) in EDGE_BINDINGS.iter().enumerate() {
+            if buttons & raw_bit != 0
+                && let Some(target) = edge_target_of(edge, idx)
+            {
+                out |= BUTTONS[target].0;
+            }
+        }
+    }
+    out
 }
 
 fn remap(map: u64, buttons: u32) -> u32 {
@@ -178,52 +380,120 @@ pub fn button_in(buttons: u32) -> Option<usize> {
     BUTTONS.iter().position(|&(bit, ..)| buttons & bit != 0)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedPadCfg {
+    layout: Option<usize>,
+    vibration: Option<u32>,
+    dead_zone: Option<u32>,
+    maps: [u64; 4],
+    mode_has_binds: [bool; 4],
+    edge_maps: [u32; 4],
+    bad_modes: Vec<ControlMode>,
+}
+
+fn parse_pad_ini(text: &str) -> ParsedPadCfg {
+    let mut cfg = ParsedPadCfg {
+        layout: None,
+        vibration: None,
+        dead_zone: None,
+        maps: [IDENTITY; 4],
+        mode_has_binds: [false; 4],
+        edge_maps: [EDGE_UNBOUND; 4],
+        bad_modes: Vec::new(),
+    };
+    let mut section = ControlMode::Global;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if let Some(mode) = ControlMode::from_section(rest) {
+                section = mode;
+            }
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let (key, value) = (key.trim().to_ascii_lowercase(), value.trim().to_ascii_lowercase());
+        if section == ControlMode::Global {
+            match key.as_str() {
+                "layout" => {
+                    if let Some(i) = LAYOUTS.iter().position(|&l| l == value) {
+                        cfg.layout = Some(i);
+                    }
+                    continue;
+                }
+                "vibration" => {
+                    if let Ok(v) = value.trim_end_matches('%').parse::<u32>() {
+                        cfg.vibration = Some(v.min(200));
+                    }
+                    continue;
+                }
+                "dead_zone" => {
+                    if let Ok(v) = value.trim_end_matches('%').parse::<u32>() {
+                        cfg.dead_zone = Some(v.min(30));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let idx = section as usize;
+        if let Some(edge_idx) = edge_index_for_key(&key) {
+            let target = if matches!(value.as_str(), "" | "none" | "unbound" | "off") {
+                None
+            } else {
+                BUTTONS.iter().position(|b| b.1 == value)
+            };
+            cfg.edge_maps[idx] = set_edge_target(cfg.edge_maps[idx], edge_idx, target);
+            continue;
+        }
+        let target = BUTTONS.iter().position(|b| b.1 == key);
+        let source = BUTTONS.iter().position(|b| b.1 == value);
+        if let (Some(t), Some(s)) = (target, source) {
+            cfg.maps[idx] = (cfg.maps[idx] & !(0xF << (t * 4))) | ((s as u64) << (t * 4));
+            cfg.mode_has_binds[idx] = true;
+        }
+    }
+    for mode in ControlMode::ALL {
+        let idx = mode as usize;
+        if cfg.mode_has_binds[idx] && !is_permutation(cfg.maps[idx]) {
+            cfg.bad_modes.push(mode);
+            cfg.maps[idx] = IDENTITY;
+            cfg.mode_has_binds[idx] = false;
+        }
+    }
+    cfg
+}
+
 /// Reads pad.ini beside the settings file at `settings`; no file, the defaults.
 pub fn load(settings: &Path) {
     let path = settings.with_file_name("pad.ini");
     if let Ok(text) = std::fs::read_to_string(&path) {
-        let mut map = IDENTITY;
-        for line in text.lines() {
-            let line = line.trim();
-            if line.starts_with(';') || line.starts_with('#') {
-                continue;
-            }
-            let Some((key, value)) = line.split_once('=') else { continue };
-            let (key, value) = (key.trim().to_ascii_lowercase(), value.trim().to_ascii_lowercase());
-            match key.as_str() {
-                "layout" => {
-                    if let Some(i) = LAYOUTS.iter().position(|&l| l == value) {
-                        set_layout(i);
-                    }
-                }
-                "vibration" => {
-                    if let Ok(v) = value.trim_end_matches('%').parse() {
-                        set_vibration(v);
-                    }
-                }
-                "dead_zone" => {
-                    if let Ok(v) = value.trim_end_matches('%').parse() {
-                        set_dead_zone(v);
-                    }
-                }
-                _ => {
-                    let target = BUTTONS.iter().position(|b| b.1 == key);
-                    let source = BUTTONS.iter().position(|b| b.1 == value);
-                    if let (Some(t), Some(s)) = (target, source) {
-                        map = (map & !(0xF << (t * 4))) | ((s as u64) << (t * 4));
-                    }
-                }
-            }
+        let parsed = parse_pad_ini(&text);
+        if let Some(i) = parsed.layout {
+            set_layout(i);
         }
-        // A file edited by hand into something that is not a permutation: the binds are left as they were.
-        let mut seen = 0u32;
-        for t in 0..BUTTONS.len() {
-            seen |= 1 << source_of(map, t);
+        if let Some(v) = parsed.vibration {
+            set_vibration(v);
         }
-        if seen == (1 << BUTTONS.len()) - 1 {
-            MAP.store(map, Ordering::Relaxed);
-        } else {
-            tracing::warn!(path = %path.display(), "pad.ini: two buttons bound to one; binds left as on the pad");
+        if let Some(d) = parsed.dead_zone {
+            set_dead_zone(d);
+        }
+        for mode in &parsed.bad_modes {
+            tracing::warn!(
+                path = %path.display(),
+                ?mode,
+                "pad.ini: two buttons bound to one; binds left as on the pad"
+            );
+        }
+        MODE_MAPS[0].store(parsed.maps[0], Ordering::Relaxed);
+        EDGE_MAPS[0].store(parsed.edge_maps[0], Ordering::Relaxed);
+        for mode in [ControlMode::OnFoot, ControlMode::Vehicle, ControlMode::Aiming] {
+            let idx = mode as usize;
+            MODE_MAPS[idx].store(parsed.maps[idx], Ordering::Relaxed);
+            MODE_ACTIVE[idx].store(parsed.mode_has_binds[idx], Ordering::Relaxed);
+            EDGE_MAPS[idx].store(parsed.edge_maps[idx], Ordering::Relaxed);
         }
         println!("settings       pad binds, vibration and dead zone from {}", path.display());
     }
@@ -239,6 +509,34 @@ pub fn save() -> Result<String, String> {
     text.push_str(&format!("dead_zone = {}\n", dead_zone()));
     for (t, b) in BUTTONS.iter().enumerate() {
         text.push_str(&format!("{} = {}\n", b.1, BUTTONS[bound(t)].1));
+    }
+    let global_edge = EDGE_MAPS[0].load(Ordering::Relaxed);
+    for (i, &(_, key, _)) in EDGE_BINDINGS.iter().enumerate() {
+        if let Some(target) = edge_target_of(global_edge, i) {
+            text.push_str(&format!("{key} = {}\n", BUTTONS[target].1));
+        }
+    }
+    for mode in [ControlMode::OnFoot, ControlMode::Vehicle, ControlMode::Aiming] {
+        let idx = mode as usize;
+        let has_map = MODE_ACTIVE[idx].load(Ordering::Relaxed);
+        let edge = EDGE_MAPS[idx].load(Ordering::Relaxed);
+        if !has_map && edge == EDGE_UNBOUND {
+            continue;
+        }
+        if let Some(sec) = mode.section() {
+            text.push_str(&format!("\n[{sec}]\n"));
+            if has_map {
+                let map = MODE_MAPS[idx].load(Ordering::Relaxed);
+                for (t, b) in BUTTONS.iter().enumerate() {
+                    text.push_str(&format!("{} = {}\n", b.1, BUTTONS[source_of(map, t)].1));
+                }
+            }
+            for (i, &(_, key, _)) in EDGE_BINDINGS.iter().enumerate() {
+                if let Some(target) = edge_target_of(edge, i) {
+                    text.push_str(&format!("{key} = {}\n", BUTTONS[target].1));
+                }
+            }
+        }
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     if let Some(dir) = path.parent() {
@@ -470,14 +768,56 @@ mod tests {
     fn a_bind_swaps_so_every_button_stays() {
         let map = IDENTITY;
         assert_eq!(remap(map, A | UP), A | UP);
-        MAP.store(IDENTITY, Ordering::Relaxed);
+        MODE_MAPS[0].store(IDENTITY, Ordering::Relaxed);
         // The game's A from the pad's B: the game's B from the pad's A.
         bind(0, 1);
-        let map = MAP.load(Ordering::Relaxed);
+        let map = MODE_MAPS[0].load(Ordering::Relaxed);
         assert_eq!(remap(map, B), A);
         assert_eq!(remap(map, A), B);
         assert_eq!(remap(map, X | 0x10_0000), X | 0x10_0000);
-        MAP.store(IDENTITY, Ordering::Relaxed);
+        MODE_MAPS[0].store(IDENTITY, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn legacy_single_map_and_per_mode_edge_bindings_are_backward_compatible() {
+        // Legacy flat pad.ini (no section headers) parses cleanly into Global only.
+        let legacy = "layout = playstation\nvibration = 75%\ndead_zone = 10\na = b\nb = a\n";
+        let parsed = parse_pad_ini(legacy);
+        assert_eq!(parsed.layout, Some(2));
+        assert_eq!(parsed.vibration, Some(75));
+        assert_eq!(parsed.dead_zone, Some(10));
+        assert!(parsed.bad_modes.is_empty());
+        assert!(parsed.mode_has_binds[ControlMode::Global as usize]);
+        assert!(!parsed.mode_has_binds[ControlMode::Vehicle as usize]);
+        assert_eq!(remap(parsed.maps[0], B), A);
+        assert_eq!(remap(parsed.maps[0], A), B);
+
+        // Multi-section pad.ini with per-mode overrides and DualSense Edge paddles.
+        let multi = "\
+edge_lpaddle = a
+edge_rpaddle = b
+[vehicle]
+a = rb
+rb = a
+edge_lpaddle = x
+[aiming]
+edge_fnl = ls
+edge_fnr = rs
+";
+        let p = parse_pad_ini(multi);
+        assert!(p.bad_modes.is_empty());
+        assert!(!p.mode_has_binds[ControlMode::Global as usize]);
+        assert!(p.mode_has_binds[ControlMode::Vehicle as usize]);
+        assert_eq!(edge_target_of(p.edge_maps[0], 0), Some(0)); // A
+        assert_eq!(edge_target_of(p.edge_maps[0], 1), Some(1)); // B
+        assert_eq!(edge_target_of(p.edge_maps[ControlMode::Vehicle as usize], 0), Some(2)); // X
+        assert_eq!(edge_target_of(p.edge_maps[ControlMode::Aiming as usize], 2), Some(6)); // LS
+        assert_eq!(edge_target_of(p.edge_maps[ControlMode::Aiming as usize], 3), Some(7)); // RS
+        // Pressing Left Paddle emits bound target button cleanly without dropping swapped buttons.
+        assert_eq!(
+            apply_buttons(p.maps[ControlMode::Vehicle as usize], p.edge_maps[ControlMode::Vehicle as usize], EDGE_LEFT_PADDLE | RIGHT_SHOULDER),
+            A | X | EDGE_LEFT_PADDLE
+        );
     }
 
     #[test]
