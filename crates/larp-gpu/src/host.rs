@@ -39254,17 +39254,27 @@ pub(crate) fn wait_waitable_frame_start() {
         return;
     }
     crate::resource::residency_tick();
-    if crate::reflex::present_pacer::enabled() {
-        return;
-    }
     let raw = WAITABLE_HANDLE.load(Ordering::Acquire);
     if raw != 0 {
+        // Wait here only when `present_pacer::begin_render_gate` will NOT wait on
+        // `WAITABLE_HANDLE` (pacer OFF, or Mode C `TwoStageFlatLimiter` where
+        // `allow_present_pacer_sleep()` is false!). Marks `WAITABLE_CONSUMED_THIS_FRAME`
+        // so a mid-frame Mode C -> Mode B transition can never double-wait the semaphore.
+        if !crate::reflex::present_pacer::should_wait_waitable_at_frame_start() {
+            return;
+        }
+        crate::reflex::present_pacer::note_waitable_consumed_at_frame_start();
         let _zone = larp_tracy::zone!("swap chain waitable latency (frame start)");
         // SAFETY: live waitable handle published by `Presenter` and cleared before close.
         unsafe {
             WaitForSingleObject(windows::Win32::Foundation::HANDLE(raw as *mut _), 1000);
         }
         jit_pacer_frame_start_hold();
+        return;
+    }
+    // On non-Reflex GPUs (`gpu_tail_ema_us == 0`), Mode B sleeps 0 us forever; retain
+    // `N-1` uncapped-tearing fence backpressure until a real HW GPU sample arrives.
+    if crate::reflex::present_pacer::is_actively_pacing() {
         return;
     }
     if uncapped_tearing_fence_gate_active() {
@@ -39275,10 +39285,10 @@ pub(crate) fn wait_waitable_frame_start() {
 
 /// V5-A6: Submit-thread backpressure guard for `frame::wait()` under uncapped tearing.
 /// Waits only on `PREV_PRESENT_GFX_FENCE` (`N-2`) when GPU-bound (`frame_ahead == 0`)
-/// and neither waitable swapchain nor Reflex sleep is active, capping queued frames
-/// without stalling Frame `N` submission behind Frame `N-1`.
+/// and neither waitable swapchain nor active Reflex/Mode-B pacing owns backpressure,
+/// capping queued frames without stalling Frame `N` submission behind Frame `N-1`.
 pub(crate) fn wait_frame_origin_fence_gate() {
-    if crate::reflex::present_pacer::enabled() {
+    if crate::reflex::present_pacer::is_actively_pacing() {
         return;
     }
     if uncapped_tearing_fence_gate_active() {

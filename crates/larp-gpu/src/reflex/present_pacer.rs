@@ -97,6 +97,103 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+/// Kill-switch restoring legacy `present_pacer` bypass bugs:
+/// - Mode C (`TwoStageFlatLimiter`, `30..240` FPS cap, `FG=off`): neither `host::wait_waitable_frame_start`
+///   nor `present_pacer::begin_render_gate` waited on `WAITABLE_HANDLE` (0 backpressure!).
+/// - Mode B (`UncappedRenderGate`, `WAITABLE_HANDLE == 0`): non-Reflex GPUs (`gpu_tail_ema_us == 0`)
+///   bypassed `wait_graphics_fence_bounded` `N-1`/`N-2` fence backpressure.
+/// (`LARP_PACER_BACKPRESSURE_FIX=0` restores legacy bypass; default ON.)
+#[inline]
+fn backpressure_fix_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on =
+            parse_default_on_flag(std::env::var("LARP_PACER_BACKPRESSURE_FIX").ok().as_deref());
+        tracing::info!(
+            on,
+            "present_pacer: Mode C waitable + non-Reflex Mode B fence backpressure fix (LARP_PACER_BACKPRESSURE_FIX=0 disables)"
+        );
+        on
+    })
+}
+
+/// Set when `host::wait_waitable_frame_start` consumes the frame's `WAITABLE_HANDLE`
+/// semaphore token (Mode C), cleared at entry of `begin_render_gate` so a mid-frame
+/// Mode C -> Mode B transition can never double-wait DXGI's counting semaphore.
+static WAITABLE_CONSUMED_THIS_FRAME: AtomicBool = AtomicBool::new(false);
+static MODE_C_WAITABLE_WAITS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_waitable_consumed_at_frame_start() {
+    WAITABLE_CONSUMED_THIS_FRAME.store(true, Release);
+    let n = MODE_C_WAITABLE_WAITS.fetch_add(1, Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(300) {
+        tracing::info!(
+            mode_c_waitable_waits = n,
+            "present_pacer: Mode C waitable swapchain waited at frame start"
+        );
+    }
+}
+
+#[inline]
+fn take_waitable_consumed() -> bool {
+    WAITABLE_CONSUMED_THIS_FRAME.swap(false, AcqRel)
+}
+
+/// Pure policy check deciding whether `host::wait_waitable_frame_start` must wait
+/// on a live `WAITABLE_HANDLE` (`raw != 0`).
+#[inline]
+pub(crate) const fn waitable_at_frame_start_state(
+    pacer_enabled: bool,
+    pacer_owns_waitable: bool,
+    backpressure_fix: bool,
+    is_two_stage: bool,
+) -> bool {
+    if !pacer_enabled {
+        return true;
+    }
+    backpressure_fix && !pacer_owns_waitable && is_two_stage
+}
+
+/// True when `host::wait_waitable_frame_start` must wait on `WAITABLE_HANDLE`
+/// because `present_pacer::begin_render_gate` will skip it (Mode B disabled, or
+/// Mode C `TwoStageFlatLimiter`). Mode A (Reflex/AL2) and Mode D (FG) stay untouched.
+#[inline]
+pub(crate) fn should_wait_waitable_at_frame_start() -> bool {
+    let pacer_on = enabled();
+    if !pacer_on {
+        return true;
+    }
+    let fix_on = backpressure_fix_enabled();
+    let auth = crate::frame::cadence_engine::refresh_authority();
+    let pacer_owns = crate::frame::cadence_engine::allows_render_gate_sleep(auth, pacer_on);
+    let is_two_stage = crate::frame::cadence_engine::allows_two_stage_gate(auth);
+    waitable_at_frame_start_state(pacer_on, pacer_owns, fix_on, is_two_stage)
+}
+
+/// Pure policy check determining whether Mode B [`PresentPacer`] is actively
+/// controlling GPU-bound backpressure (vs enabled with zero HW GPU samples on
+/// non-Reflex GPUs where `gpu_tail_ema_us == 0` permanently).
+#[inline]
+pub(crate) const fn is_actively_pacing_state(
+    enabled: bool,
+    backpressure_fix: bool,
+    has_hw_gpu_sample: bool,
+) -> bool {
+    enabled && (!backpressure_fix || has_hw_gpu_sample)
+}
+
+/// True when Mode B [`PresentPacer`] should replace `wait_graphics_fence_bounded`
+/// `N-1`/`N-2` backpressure on uncapped tearing (`WAITABLE_HANDLE == 0`).
+#[inline]
+pub(crate) fn is_actively_pacing() -> bool {
+    is_actively_pacing_state(
+        enabled(),
+        backpressure_fix_enabled(),
+        PACER.gpu_tail_ema_us.load(Acquire) > 0,
+    )
+}
+
 fn waitable_tearing_env() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -714,6 +811,12 @@ pub(crate) fn begin_render_gate(
     render_cpu_ema_us: u64,
     target_margin_us: u64,
 ) -> GateDecision {
+    // Always clear the frame-start handoff flag so a stale value never lingers across frames.
+    let waitable_handle = if take_waitable_consumed() {
+        0
+    } else {
+        waitable_handle
+    };
     if !enabled() {
         return GateDecision::default();
     }
@@ -1394,5 +1497,31 @@ mod tests {
         let warm = cold.compute_gate(t0, 10_000, 0, 1_500, false, false, false);
         assert!(warm.sleep_us > 0);
         assert_eq!(cold.take_snapshot().cpu_bound_skips, 0);
+    }
+
+    #[test]
+    fn actively_pacing_and_mode_c_waitable_cover_all_authorities() {
+        // Mode B non-Reflex (`gpu_tail_ema_us == 0`): retain N-1/N-2 fence backpressure.
+        assert!(!is_actively_pacing_state(true, true, false));
+        // Mode B Reflex (`gpu_tail_ema_us > 0`): Mode B owns pacing as before.
+        assert!(is_actively_pacing_state(true, true, true));
+        // Kill-switch (`LARP_PACER_BACKPRESSURE_FIX=0`) restores legacy bypass.
+        assert!(is_actively_pacing_state(true, false, false));
+        // Disabled pacer never claims ownership.
+        assert!(!is_actively_pacing_state(false, true, true));
+        assert!(!is_actively_pacing_state(false, false, true));
+
+        // Waitable semaphore handoff:
+        // - Pacer OFF: frame start always waits (legacy behavior).
+        assert!(waitable_at_frame_start_state(false, false, true, false));
+        assert!(waitable_at_frame_start_state(false, false, false, true));
+        // - Mode B (pacer owns waitable): begin_render_gate is sole waiter (no double-wait!).
+        assert!(!waitable_at_frame_start_state(true, true, true, false));
+        // - Mode C (TwoStageFlatLimiter): begin_render_gate skips waitable -> frame start MUST wait!
+        assert!(waitable_at_frame_start_state(true, false, true, true));
+        // - Kill-switch OFF in Mode C restores legacy dropped waitable.
+        assert!(!waitable_at_frame_start_state(true, false, false, true));
+        // - Mode A / Mode D (`!pacer_owns && !is_two_stage`): untouched!
+        assert!(!waitable_at_frame_start_state(true, false, true, false));
     }
 }
