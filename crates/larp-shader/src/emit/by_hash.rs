@@ -39,6 +39,8 @@ use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
 
 pub(crate) mod tune_table;
+#[path = "by_hash/big5.rs"]
+pub(crate) mod big5; // FN2-4E-BIG5
 
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
@@ -1764,6 +1766,10 @@ fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
     if let Some(wm) = tune_table::tune_for(h).and_then(|tv| tv.wave_mode) {
         return wm.to_rule();
     }
+    // FN2-4E-BIG5: Big-5 wave-mode overrides (`LARP_BIG5_RULE_FIX=0` reverts cleanly).
+    if let Some(r) = big5::rule_override(h) {
+        return Some(r);
+    }
     // CS_ShadowRenderTiledCascadesAlphaCB chooses a filter for the whole console wave.
     // On NVIDIA keep both halves in that decision when targeting 32-lane waves (#5601).
     if h == 0x922e_1d0e_e1e1_9a85 && nvidia {
@@ -2579,9 +2585,13 @@ mod w9d_phase3a_by_hash_tests {
 
     #[test]
     fn runaway_wave32_programs_take_lane_pairs() {
-        for h in [0xe4a9_f58e_3acf_cf7b, 0x1f1f_bd86_759b_3da2, 0x2561_af95_77c4_7289] {
+        for h in [0xe4a9_f58e_3acf_cf7b, 0x1f1f_bd86_759b_3da2] {
             assert_eq!(rule_of(h), Some(Rule::LanePairs), "{h:016x}");
         }
+        // FN2-4E-BIG5: `2561af9577c47289` uses `WaveWideMade` by default (`-48.8%` DXIL,
+        // `-51.7%` insts, `-49.3%` samples, bounded loops verified); `=0` restores `LanePairs`.
+        assert_eq!(big5::with_big5_rule_fix(true, || rule_of(0x2561_af95_77c4_7289)), Some(Rule::WaveWideMade));
+        assert_eq!(big5::with_big5_rule_fix(false, || rule_of(0x2561_af95_77c4_7289)), Some(Rule::LanePairs));
         assert!(stripped_gone_of(0x1f1f_bd86_759b_3da2));
     }
 
