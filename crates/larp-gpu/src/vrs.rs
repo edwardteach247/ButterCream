@@ -331,6 +331,20 @@ pub(crate) fn set_shading_rate(list: &HostList, base_rate: u32, combiners: Optio
     }
 }
 
+#[inline(always)]
+fn set_image_pod_or_com(list: &HostList, image: Option<&ID3D12Resource>) {
+    let q = if list.alloc_kind() == crate::allocators::COMPUTE {
+        crate::queues::COMPUTE as u32
+    } else {
+        crate::queues::GRAPHICS as u32
+    };
+    crate::host::frame_compiler::pod_record_shading_rate_image(list.id(), q, image);
+    if !crate::host::cmd_sink::pod_only_active(list.id()) {
+        // SAFETY: open Tier-2 VRS list; caller keeps `image` alive until list finishes.
+        unsafe { list.list7.RSSetShadingRateImage(image) };
+    }
+}
+
 /// Re-binds an already validated (and downsampled, if needed) host shading-rate
 /// image onto `list` without re-running the downsample compute pass or switching
 /// descriptor heaps (`draw::State::set_again`).
@@ -338,10 +352,8 @@ pub(crate) fn rebind_shading_rate_image(list: &HostList, dst: &ID3D12Resource) {
     if !image_active() {
         return;
     }
-    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
     list.keep(dst);
-    // SAFETY: `dst` is a validated `R8_UINT` host shading-rate image kept alive until list finishes.
-    unsafe { list.list7.RSSetShadingRateImage(Some(dst)) };
+    set_image_pod_or_com(list, Some(dst));
 }
 
 /// Forwards `RSSetShadingRateImage` onto `list`. On 16x16-tile GPUs (NVIDIA),
@@ -382,8 +394,7 @@ pub(crate) fn set_shading_rate_image(
         crate::capture::op(std::ptr::from_ref(list) as usize, || {
             "VRS IMAGE null".to_owned()
         });
-        // SAFETY: clearing the shading-rate image on an open Tier-2 list.
-        unsafe { list.list7.RSSetShadingRateImage(None) };
+        set_image_pod_or_com(list, None);
         return (false, false, None);
     };
     // SAFETY: plain query on a live D3D12 resource.
@@ -405,24 +416,22 @@ pub(crate) fn set_shading_rate_image(
                     "vrs: ignoring incompatible shading rate image (said once)"
                 );
             });
-            unsafe { list.list7.RSSetShadingRateImage(None) };
+            set_image_pod_or_com(list, None);
             return (false, false, None);
         }
     };
     let scale = tile_downsample_factor(CONSOLE_TILE_SIZE, caps.tile_size, img_w, img_h, rt_size);
     if scale == 1 {
         if desc.Format != DXGI_FORMAT_R8_UINT {
-            unsafe { list.list7.RSSetShadingRateImage(None) };
+            set_image_pod_or_com(list, None);
             return (false, false, None);
         }
         list.keep(&tex.texture);
-        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         #[cfg(feature = "diagnostics")]
         crate::capture::op(std::ptr::from_ref(list) as usize, || {
             format!("VRS IMAGE {img_w}x{img_h} (direct 1:1)")
         });
-        // SAFETY: validated `R8_UINT` 2D shading-rate image kept alive until list finishes.
-        unsafe { list.list7.RSSetShadingRateImage(Some(&tex.texture)) };
+        set_image_pod_or_com(list, Some(&tex.texture));
         return (false, false, Some(tex.texture.clone()));
     }
     if !shader_readable(&desc) {
@@ -434,7 +443,7 @@ pub(crate) fn set_shading_rate_image(
                 "vrs: rate image denies shader reads and cannot be downsampled; unbound (said once)"
             );
         });
-        unsafe { list.list7.RSSetShadingRateImage(None) };
+        set_image_pod_or_com(list, None);
         return (false, false, None);
     }
 
@@ -449,7 +458,7 @@ pub(crate) fn set_shading_rate_image(
     ) {
         Some((ran_dispatch, kept_heaps, dst)) => (ran_dispatch, kept_heaps, Some(dst)),
         None => {
-            unsafe { list.list7.RSSetShadingRateImage(None) };
+            set_image_pod_or_com(list, None);
             (false, false, None)
         }
     }
@@ -924,11 +933,10 @@ fn downsample_rate_image(
         },
     )?;
     if cached {
-        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
-        // SAFETY: `dst` was already downsampled earlier on this command list with
+        // `dst` was already downsampled earlier on this command list with
         // the exact same `write_epoch`, resting in `SHADING_RATE_SOURCE`.
-        unsafe { list.list7.RSSetShadingRateImage(Some(&dst)) };
         list.keep(&dst);
+        set_image_pod_or_com(list, Some(&dst));
         return Some((false, true, dst));
     }
     VRS_CACHE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -287,14 +287,28 @@ impl Queries {
 
     /// Ends the open segment, if any: its count goes to every open query.
     fn end_segment(&mut self, list: &crate::host::HostList) {
+        use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION;
         let Some(slot) = self.segment.take() else { return };
-        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         let chunk = &self.chunks[(slot / CHUNK) as usize];
-        // SAFETY: an open list; our heap, the slot begun on it.
-        unsafe {
-            list.list
-                .EndQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
+        let q = if list.alloc_kind() == crate::allocators::COMPUTE {
+            crate::queues::COMPUTE as u32
+        } else {
+            crate::queues::GRAPHICS as u32
         };
+        crate::host::frame_compiler::pod_record_end_query(
+            list.id(),
+            q,
+            &chunk.heap,
+            D3D12_QUERY_TYPE_OCCLUSION.0,
+            slot % CHUNK,
+        );
+        // SAFETY: an open list; our heap, the slot begun on it.
+        if !crate::host::cmd_sink::pod_only_active(list.id()) {
+            unsafe {
+                list.list
+                    .EndQuery(&chunk.heap, D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
+            };
+        }
         for q in &mut self.open {
             q.segments += 1;
             q.slots.push(slot);
@@ -326,14 +340,27 @@ impl Queries {
             SLOTS_MOST.fetch_max(u64::from(self.used), Ordering::Relaxed);
         }
         let chunk = &self.chunks[(slot / CHUNK) as usize];
+        let q = if list.alloc_kind() == crate::allocators::COMPUTE {
+            crate::queues::COMPUTE as u32
+        } else {
+            crate::queues::GRAPHICS as u32
+        };
         // SAFETY: an open list and our heap; no other host occlusion query
         // is active on it.
-        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         list.mark_gpu_work();
-        unsafe {
-            list.list
-                .BeginQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
-        };
+        crate::host::frame_compiler::pod_record_begin_query(
+            list.id(),
+            q,
+            &chunk.heap,
+            windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION.0,
+            slot % CHUNK,
+        );
+        if !crate::host::cmd_sink::pod_only_active(list.id()) {
+            unsafe {
+                list.list
+                    .BeginQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
+            };
+        }
         self.segment = Some(slot);
     }
 }
@@ -589,20 +616,36 @@ pub(crate) fn close(list: &crate::host::HostList) {
         list.defer_write(o.answers.answer(o.index) as *mut u8, crate::queue::Written::Own(OLD), 8);
     }
     let used = q.used;
-    if used > 0 {
-        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
-    }
+    let queue_id = if list.alloc_kind() == crate::allocators::COMPUTE {
+        crate::queues::COMPUTE as u32
+    } else {
+        crate::queues::GRAPHICS as u32
+    };
+    let skip_com = crate::host::cmd_sink::pod_only_active(list.id());
     for (i, chunk) in q.chunks.iter().enumerate() {
         let from = i as u32 * CHUNK;
         if from >= used {
             break;
         }
+        let count = (used - from).min(CHUNK);
+        crate::host::frame_compiler::pod_record_resolve_query_data(
+            list.id(),
+            queue_id,
+            &chunk.heap,
+            D3D12_QUERY_TYPE_OCCLUSION.0,
+            0,
+            count,
+            &chunk.back,
+            0,
+        );
         // SAFETY: an open list; our heap and read-back buffer, the slots
         // begun and ended on this list.
-        unsafe {
-            list.list
-                .ResolveQueryData(&chunk.heap, D3D12_QUERY_TYPE_OCCLUSION, 0, (used - from).min(CHUNK), &chunk.back, 0)
-        };
+        if !skip_com {
+            unsafe {
+                list.list
+                    .ResolveQueryData(&chunk.heap, D3D12_QUERY_TYPE_OCCLUSION, 0, count, &chunk.back, 0)
+            };
+        }
     }
 }
 

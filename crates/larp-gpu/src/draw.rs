@@ -15544,11 +15544,17 @@ impl State {
                         pTextureBarriers: &to_uav,
                     },
                 };
+                let (from_sync_after, from_acc_after) =
+                    if trans.original_layout == D3D12_BARRIER_LAYOUT_UNDEFINED {
+                        (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_NO_ACCESS)
+                    } else {
+                        (trans.layout_sync, trans.layout_access)
+                    };
                 let from_uav = D3D12_TEXTURE_BARRIER {
                     SyncBefore: D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
-                    SyncAfter: trans.layout_sync,
+                    SyncAfter: from_sync_after,
                     AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    AccessAfter: trans.layout_access,
+                    AccessAfter: from_acc_after,
                     LayoutBefore: trans.uav_layout,
                     LayoutAfter: trans.original_layout,
                     pResource: unsafe { std::mem::transmute_copy(&texture) },
@@ -15599,9 +15605,9 @@ impl State {
                             &[crate::host::frame_compiler::PodTextureBarrierInput {
                                 resource: texture.clone(),
                                 sync_before: D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32,
-                                sync_after: trans.layout_sync.0 as u32,
+                                sync_after: from_sync_after.0 as u32,
                                 acc_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
-                                acc_after: trans.layout_access.0 as u32,
+                                acc_after: from_acc_after.0 as u32,
                                 layout_before: trans.uav_layout.0 as u32,
                                 layout_after: trans.original_layout.0 as u32,
                                 sub: sub_arr,
@@ -16485,8 +16491,6 @@ impl State {
         };
         if !native && !ser_dispatched {
             let pod_safe = crate::host::frame_compiler::enabled()
-                && !p.window_visibility_barrier
-                && !p.post_temporal_barrier
                 && !crate::gametaa::follows(p);
             if crate::host::frame_compiler::enabled() && !pod_safe {
                 list.materialize_pod_prefix(
@@ -29836,11 +29840,6 @@ impl State {
     ) {
         let root_ptr = entry.root_raw as *mut std::ffi::c_void;
         let pso_ptr = entry.pso_raw as *mut std::ffi::c_void;
-        if plan.bind_vrs_image && entry.vrs_bound.is_some() {
-            list.materialize_pod_prefix(
-                crate::host::frame_compiler::PodFallbackReason::Other,
-            );
-        }
         let id = list.id();
         let q = pod_queue_id(list);
         let skip_com = pod_skip_worker_com(id);
@@ -30138,10 +30137,14 @@ impl State {
                     shading_rate(list, 0, None);
                 }
                 if plan.reset_vrs_image && crate::vrs::image_active() {
-                    list.materialize_pod_prefix(
-                        crate::host::frame_compiler::PodFallbackReason::Other,
+                    crate::host::frame_compiler::pod_record_shading_rate_image(
+                        list.id(),
+                        pod_queue_id(list),
+                        None,
                     );
-                    list.list7.RSSetShadingRateImage(None);
+                    if !pod_skip_worker_com(list.id()) {
+                        list.list7.RSSetShadingRateImage(None);
+                    }
                 }
                 self.rebind_prepass_baseline_with_plan(list, entry, &plan);
                 crate::query::before_draw(list);
@@ -30201,11 +30204,15 @@ impl State {
             shading_rate(list, 0, None);
         }
         if last_vrs_raw != 0 && self.vrs_bound.is_none() && crate::vrs::image_active() {
-            list.materialize_pod_prefix(
-                crate::host::frame_compiler::PodFallbackReason::Other,
+            crate::host::frame_compiler::pod_record_shading_rate_image(
+                list.id(),
+                pod_queue_id(list),
+                None,
             );
-            // SAFETY: open list with Tier 2 VRS image support active.
-            unsafe { list.list7.RSSetShadingRateImage(None) };
+            if !pod_skip_worker_com(list.id()) {
+                // SAFETY: open list with Tier 2 VRS image support active.
+                unsafe { list.list7.RSSetShadingRateImage(None) };
+            }
         }
         if total_state_skips > 0 || total_root_arg_skips > 0 {
             crate::indirect::note_corner_prepass_rebind_skips(

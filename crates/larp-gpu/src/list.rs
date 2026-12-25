@@ -6622,7 +6622,6 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
     exit_split_mode_this(this);
     if let Some(host) = ensure_host(this) {
-        host.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         crate::query::begin(host, heap, kind, index);
     }
 }
@@ -6631,7 +6630,6 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     exit_split_mode_this(this);
     if let Some(host) = ensure_host(this) {
-        host.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         crate::query::end(host, heap, kind, index);
     }
 }
@@ -6670,9 +6668,6 @@ extern "system" fn resolve_queries(
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     exit_split_mode_this(this);
-    if let Some(host) = ensure_host(this) {
-        host.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
-    }
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
