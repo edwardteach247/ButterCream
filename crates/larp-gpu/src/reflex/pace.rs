@@ -108,14 +108,42 @@ pub(super) fn compute_queue_slack(r: &super::FrameTiming) -> Option<QueueSlackSa
     })
 }
 
+/// Computes consecutive-frame GPU idle gap (us) between the previous frame's
+/// GPU finish and the current frame's GPU start, rejecting gaps >250 ms or sentinels.
+fn frame_gpu_idle_us(prev_frame_id: u64, prev_gpu_end: u64, r: &super::FrameTiming) -> u64 {
+    if prev_frame_id == 0 || r.frame_id != prev_frame_id.saturating_add(1) {
+        return 0;
+    }
+    if !ts_valid(prev_gpu_end) || !ts_valid(r.gpu[0]) || r.gpu[0] < prev_gpu_end {
+        return 0;
+    }
+    let gap = r.gpu[0] - prev_gpu_end;
+    if gap > AUTO_MAX_SAMPLE_US { 0 } else { gap }
+}
+
 /// Pure adaptive sleep-trim step for `CpuSleep::Auto` (`W14C-8`).
-/// Immediately resets trim to `0` on `device_lost` (`u64::MAX` TDR guard).
-pub(super) fn slack_trim_step(cur_trim_us: u64, excess_queue_us: u64, device_lost: bool) -> u64 {
+///
+/// Only grows trim (shortens the driver's Reflex sleep) when the OS queue is
+/// tight (`os_queue_us <= AUTO_TARGET_SLACK_US`) AND the GPU actually sat idle
+/// between consecutive frames (`gpu_idle_us > SLACK_US`). When `os_queue_us` is
+/// elevated (GPU-bound), cutting sleep shorter piles more frames onto an already
+/// saturated queue (`CardWait` +70%, `>=100ms` +45%, `Disp p99` +8.2 ms on 1440p
+/// RTX 5060 Laptop), so trim decays back toward `0`. Immediately resets to `0`
+/// on `device_lost` (`u64::MAX` TDR guard).
+pub(super) fn slack_trim_step(
+    cur_trim_us: u64,
+    os_queue_us: u64,
+    gpu_idle_us: u64,
+    device_lost: bool,
+) -> u64 {
     if device_lost {
         return 0;
     }
-    if excess_queue_us > AUTO_TARGET_SLACK_US {
-        let grow = ((excess_queue_us - AUTO_TARGET_SLACK_US) / 2).clamp(AUTO_MIN_STEP_US, STEP_US);
+    if os_queue_us > AUTO_TARGET_SLACK_US {
+        return cur_trim_us.saturating_sub(DECAY_US);
+    }
+    if gpu_idle_us > SLACK_US {
+        let grow = ((gpu_idle_us - SLACK_US) / 2).clamp(AUTO_MIN_STEP_US, STEP_US);
         cur_trim_us.saturating_add(grow).min(AUTO_MAX_TRIM_US)
     } else {
         cur_trim_us.saturating_sub(DECAY_US)
@@ -124,6 +152,7 @@ pub(super) fn slack_trim_step(cur_trim_us: u64, excess_queue_us: u64, device_los
 
 static AUTO_TRIM_US: AtomicU64 = AtomicU64::new(0);
 static AUTO_LAST_FRAME_ID: AtomicU64 = AtomicU64::new(0);
+static AUTO_PREV_GPU_END: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub(super) fn auto_trim_us() -> u64 {
@@ -131,15 +160,17 @@ pub(super) fn auto_trim_us() -> u64 {
 }
 
 /// Feeds fresh `NvAPI_D3D_GetLatency` reports into the lock-free `CpuSleep::Auto`
-/// slack controller, preserving `u64::MAX` device-loss safety (`V7-A2`).
+/// controller, preserving `u64::MAX` device-loss safety (`V7-A2`).
 pub(super) fn observe_latency_reports(reports: &[super::FrameTiming], device_lost: bool) -> u64 {
     if device_lost {
         AUTO_TRIM_US.store(0, Release);
+        AUTO_PREV_GPU_END.store(0, Release);
         return 0;
     }
     let mut last_id = AUTO_LAST_FRAME_ID.load(Acquire);
+    let mut prev_gpu_end = AUTO_PREV_GPU_END.load(Acquire);
+    let start_id = last_id;
     let mut trim = AUTO_TRIM_US.load(Acquire);
-    let mut newest = last_id;
     let mut saw_sentinel = false;
     for r in reports {
         if has_sentinel_ts(r) {
@@ -150,17 +181,20 @@ pub(super) fn observe_latency_reports(reports: &[super::FrameTiming], device_los
             continue;
         }
         if let Some(sample) = compute_queue_slack(r) {
-            trim = slack_trim_step(trim, sample.excess_queue_us, false);
-            newest = newest.max(r.frame_id);
+            let idle_us = frame_gpu_idle_us(last_id, prev_gpu_end, r);
+            trim = slack_trim_step(trim, sample.os_queue_us, idle_us, false);
+            last_id = r.frame_id;
+            prev_gpu_end = if ts_valid(r.gpu[1]) { r.gpu[1] } else { 0 };
         }
     }
     if saw_sentinel {
         AUTO_TRIM_US.store(0, Release);
+        AUTO_PREV_GPU_END.store(0, Release);
         return 0;
     }
-    if newest > last_id {
-        last_id = newest;
-        let _ = AUTO_LAST_FRAME_ID.fetch_max(last_id, Release);
+    if last_id > start_id {
+        AUTO_LAST_FRAME_ID.fetch_max(last_id, Release);
+        AUTO_PREV_GPU_END.store(prev_gpu_end, Release);
         AUTO_TRIM_US.store(trim, Release);
     }
     trim
@@ -738,9 +772,10 @@ mod tests {
 
     #[test]
     fn cpu_sleep_auto_slack_convergence_and_tdr_guard() {
-        // Excess queue slack (`submit_to_present - gpu` = 5_000 us, `os_queue` = 3_500 us)
-        // grows trim smoothly up to `AUTO_MAX_TRIM_US`.
-        let excess = super::super::FrameTiming {
+        // GPU-bound frame with elevated `os_queue` (3_500 us > AUTO_TARGET_SLACK_US)
+        // must NOT grow trim — cutting driver sleep shorter would pile CPU frames
+        // onto a full GPU queue and inflate CardWait/p99.
+        let gpu_bound = super::super::FrameTiming {
             frame_id: 1,
             input: 1_000,
             sim: [1_000, 2_500],
@@ -750,7 +785,7 @@ mod tests {
             os_queue: [6_000, 9_500],
             gpu: [9_500, 29_500],
         };
-        let s = compute_queue_slack(&excess).expect("valid slack sample");
+        let s = compute_queue_slack(&gpu_bound).expect("valid slack sample");
         assert_eq!(s.sim_to_submit_us, 1_500);
         assert_eq!(s.submit_to_present_us, 25_000);
         assert_eq!(s.sim_to_present_us, 26_500);
@@ -758,36 +793,85 @@ mod tests {
         assert_eq!(s.gpu_us, 20_000);
         assert_eq!(s.excess_queue_us, 5_000);
 
+        // Even with a large apparent idle gap, high `os_queue_us` decays trim toward 0.
+        assert_eq!(slack_trim_step(0, s.os_queue_us, 4_000, false), 0);
+        assert_eq!(slack_trim_step(1_000, s.os_queue_us, 4_000, false), 1_000 - DECAY_US);
+
+        // Tight queue (`os_queue <= 1_000 us`) + consecutive-frame GPU idle bubble
+        // (> SLACK_US = 750 us) grows trim smoothly up to `AUTO_MAX_TRIM_US`.
         let mut trim = 0u64;
         for _ in 0..8 {
-            trim = slack_trim_step(trim, s.excess_queue_us, false);
+            trim = slack_trim_step(trim, 200, 4_750, false);
         }
         assert_eq!(trim, AUTO_MAX_TRIM_US);
-        // Once slack settles below target, trim decays smoothly back down.
-        let decayed = slack_trim_step(trim, 500, false);
-        assert_eq!(decayed, trim - DECAY_US);
+        // Tight queue with no GPU idle gap decays gently.
+        assert_eq!(slack_trim_step(trim, 200, 300, false), trim - DECAY_US);
         // Device loss immediately zeroes trim (`u64::MAX` TDR guard).
-        assert_eq!(slack_trim_step(trim, s.excess_queue_us, true), 0);
+        assert_eq!(slack_trim_step(trim, 200, 4_750, true), 0);
 
-        // `u64::MAX` sentinel timestamp must be rejected and zero `AUTO_TRIM_US`.
+        // `u64::MAX` sentinel timestamp must be rejected and zero `AUTO_TRIM_US` & `AUTO_PREV_GPU_END`.
         AUTO_TRIM_US.store(2_000, Release);
         AUTO_LAST_FRAME_ID.store(0, Release);
-        let mut tdr = excess;
+        AUTO_PREV_GPU_END.store(0, Release);
+        let mut tdr = gpu_bound;
         tdr.frame_id = 2;
         tdr.present[1] = u64::MAX;
         assert!(compute_queue_slack(&tdr).is_none());
         assert_eq!(observe_latency_reports(&[tdr], false), 0);
         assert_eq!(auto_trim_us(), 0);
+        assert_eq!(AUTO_PREV_GPU_END.load(Acquire), 0);
+
         // Device-loss flag also zeroes trim even on clean reports.
         AUTO_TRIM_US.store(1_500, Release);
-        assert_eq!(observe_latency_reports(&[excess], true), 0);
+        AUTO_PREV_GPU_END.store(29_500, Release);
+        assert_eq!(observe_latency_reports(&[gpu_bound], true), 0);
         assert_eq!(auto_trim_us(), 0);
-        // Clean excess report advances trim upward.
-        let updated = observe_latency_reports(&[excess], false);
+        assert_eq!(AUTO_PREV_GPU_END.load(Acquire), 0);
+
+        // Live GPU-bound report keeps trim at 0.
+        assert_eq!(observe_latency_reports(&[gpu_bound], false), 0);
+        assert_eq!(auto_trim_us(), 0);
+
+        // Non-consecutive frame gap is ignored (does not spike trim).
+        let starved_gap = super::super::FrameTiming {
+            frame_id: 5,
+            input: 40_000,
+            sim: [40_000, 42_000],
+            submit: [42_000, 43_000],
+            present: [43_000, 50_000],
+            driver: [43_000, 43_200],
+            os_queue: [43_200, 43_400],
+            gpu: [43_400, 49_000],
+        };
+        assert_eq!(observe_latency_reports(&[starved_gap], false), 0);
+
+        // Consecutive tight-queue GPU-starved frame (5_000 us gap) advances trim upward.
+        let starved_next = super::super::FrameTiming {
+            frame_id: 6,
+            input: 52_000,
+            sim: [52_000, 53_500],
+            submit: [53_500, 53_800],
+            present: [53_800, 60_000],
+            driver: [53_800, 53_900],
+            os_queue: [53_900, 54_000],
+            gpu: [54_000, 59_500],
+        };
+        let updated = observe_latency_reports(&[starved_next], false);
         assert!(updated > 0 && updated <= AUTO_MAX_TRIM_US);
         assert_eq!(auto_trim_us(), updated);
+
+        // Subsequent GPU-bound frame decays trim back down.
+        let busy_next = super::super::FrameTiming {
+            frame_id: 7,
+            os_queue: [60_000, 64_000],
+            gpu: [64_000, 80_000],
+            ..starved_next
+        };
+        assert_eq!(observe_latency_reports(&[busy_next], false), updated.saturating_sub(DECAY_US));
+
         // Reset global test state cleanly.
         AUTO_TRIM_US.store(0, Release);
         AUTO_LAST_FRAME_ID.store(0, Release);
+        AUTO_PREV_GPU_END.store(0, Release);
     }
 }
