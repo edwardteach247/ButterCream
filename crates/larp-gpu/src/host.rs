@@ -28996,6 +28996,7 @@ impl Host {
         let parallel_preludes = !cardzones_on;
         let fc_on = frame_compiler::enabled();
         let mut run_to_slot: Vec<Option<usize>> = if fc_on { vec![None; runs.len()] } else { Vec::new() };
+        let mut run_ends_at_write: Vec<bool> = if fc_on { vec![false; runs.len()] } else { Vec::new() };
         let skip_empty_on = late && !own && crate::perf_flags::opt_skip_empty_lists() && !cardzones_on;
         let coalesce = crate::encode::coalesce_lists() || fc_on;
         let rt_buildq_on = crate::rt::buildq::mode() != crate::rt::buildq::OFF;
@@ -29118,7 +29119,25 @@ impl Host {
                 } else {
                     Vec::new()
                 };
-                let ends_at_write = list.ends_at_write();
+                let raw_ends_at_write = list.ends_at_write();
+                let baphomet_unawaited = fc_on
+                    && raw_ends_at_write
+                    && frame_compiler::baphomet_enabled()
+                    && frame_compiler::is_list_baphomet_unawaited(list.id())
+                    && !has_job
+                    && rt_boundary.is_none()
+                    && list.deferred_ro().writes.len() <= 1;
+                if fc_on && (raw_ends_at_write || has_job || rt_boundary.is_some()) {
+                    frame_compiler::record_split_kind(
+                        baphomet_unawaited,
+                        has_job,
+                        rt_boundary.is_some(),
+                    );
+                }
+                let ends_at_write = raw_ends_at_write && !baphomet_unawaited;
+                if fc_on {
+                    run_ends_at_write[i] = ends_at_write;
+                }
                 let write_mark = late && (ends_at_write || has_job);
                 #[cfg(feature = "diagnostics")]
                 let separate = !late && timing();
@@ -29199,7 +29218,7 @@ impl Host {
                     && !gpu_work
                     && !released
                     && was_untouched
-                    && !ends_at_write
+                    && !raw_ends_at_write
                     && !has_job
                     && hudless == 0;
                 let send_title_list = !released && !skip_empty;
@@ -29269,7 +29288,7 @@ impl Host {
                 }
             } else {
                 let slot_ref = fc_on.then(|| &mut run_to_slot[i]);
-                self.submit_compute_run(
+                let cmp_ends_at_write = self.submit_compute_run(
                     i,
                     queue,
                     this_submission,
@@ -29288,6 +29307,9 @@ impl Host {
                     &mut jobs,
                     slot_ref,
                 );
+                if fc_on {
+                    run_ends_at_write[i] = cmp_ends_at_write;
+                }
             }
         }
         while next_vb < vb_meta.len() {
@@ -30008,12 +30030,13 @@ impl Host {
                 // replaced eligible contiguous runs inside `lists` before `send_groups`.
                 let metas: Vec<frame_compiler::LogicalListMeta> = runs
                     .iter()
-                    .map(|run| frame_compiler::LogicalListMeta {
+                    .enumerate()
+                    .map(|(ri, run)| frame_compiler::LogicalListMeta {
                         queue_id: queue as u32,
                         is_barrier_only: run.is_barrier_only(),
                         has_rt_boundary: run.has_rt_boundary.load(Ordering::Relaxed),
                         has_queue_job: run.has_queue_job.load(Ordering::Relaxed),
-                        ends_at_write: run.ends_at_write(),
+                        ends_at_write: run_ends_at_write[ri],
                     })
                     .collect();
                 let submit_plan = frame_compiler::plan_submit_groups(&metas);
@@ -31136,7 +31159,10 @@ impl HostList {
         }
         crate::query::close(self);
         if self.has_budget.load(Ordering::Relaxed) {
-            if frame_compiler::enabled() && !frame_compiler::is_list_fallback_fast(self.id()) {
+            if frame_compiler::enabled()
+                && !frame_compiler::is_list_fallback_fast(self.id())
+                && self.has_unrecorded_barriers()
+            {
                 if cmd_sink::pod_only_active(self.id()) {
                     self.materialize_pod_prefix(frame_compiler::PodFallbackReason::Other);
                 } else {
@@ -34177,6 +34203,7 @@ impl HostList {
         }
     }
 
+    #[track_caller]
     pub(crate) fn materialize_pod_prefix(
         &self,
         reason: frame_compiler::PodFallbackReason,
@@ -34184,6 +34211,8 @@ impl HostList {
         if !frame_compiler::enabled() {
             return false;
         }
+        let loc = std::panic::Location::caller();
+        let _caller_guard = frame_compiler::PendingFbCallerGuard::enter(loc.file(), loc.line());
         cmd_sink::materialize_prefix_for_fallback(self.id(), self.pod_queue_id(), &self.list7, reason)
     }
 
@@ -35686,18 +35715,52 @@ impl HostList {
     /// Transitions an already-zeroed card budget buffer directly from `COMMON`
     /// to `UNORDERED_ACCESS` (`LARP_BUDGET_ZERO_AT_CLOSE`), avoiding a begin-of-list
     /// `WriteBufferImmediate` pipeline bubble.
-    fn promote_card_budget_uav(&self, card: &ID3D12Resource) {
-        self.mark_gpu_work();
-        // SAFETY: an open list; the buffer is the list's own and already zeroed in COMMON.
-        unsafe {
-            record_buffer_transition7(
-                &self.list7,
-                card,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                self.alloc_kind == crate::allocators::COMPUTE,
+    fn record_budget_buf_transition(
+        &self,
+        card: &ID3D12Resource,
+        before: D3D12_RESOURCE_STATES,
+        after: D3D12_RESOURCE_STATES,
+        is_cmp: bool,
+        pod_on: bool,
+        pod_only: bool,
+    ) {
+        if pod_on && !crate::heapfeed::is_l0_buffer_raw(card.as_raw() as usize) {
+            let (sb, ab) = legacy_buffer_state_to_enhanced(before, is_cmp);
+            let (sa, aa) = if after == D3D12_RESOURCE_STATE_COMMON {
+                (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON)
+            } else {
+                legacy_buffer_state_to_enhanced(after, is_cmp)
+            };
+            frame_compiler::pod_record_enhanced_barriers(
+                self.id(),
+                self.pod_queue_id(),
+                &[],
+                &[(card.clone(), sb.0 as u32, sa.0 as u32, ab.0 as u32, aa.0 as u32, 0, u64::MAX)],
             );
         }
+        if !pod_only {
+            // SAFETY: open list and live buffer owned by `self`.
+            unsafe {
+                record_buffer_transition7(&self.list7, card, before, after, is_cmp);
+            }
+        }
+    }
+
+    fn promote_card_budget_uav(&self, card: &ID3D12Resource) {
+        self.mark_gpu_work();
+        let pod_on = frame_compiler::enabled()
+            && !self.has_unrecorded_barriers()
+            && !frame_compiler::is_list_fallback_fast(self.id());
+        let pod_only = pod_on && cmd_sink::pod_only_active(self.id());
+        let is_cmp = self.alloc_kind == crate::allocators::COMPUTE;
+        self.record_budget_buf_transition(
+            card,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            is_cmp,
+            pod_on,
+            pod_only,
+        );
     }
 
     /// The budget's words in the card's own memory, if the list can zero
@@ -35728,23 +35791,37 @@ impl HostList {
         // common state at the start of every recording.
         self.mark_gpu_work();
         let is_cmp = self.alloc_kind == crate::allocators::COMPUTE;
-        unsafe {
-            record_buffer_transition7(
-                &self.list7,
-                card,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                is_cmp,
-            );
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-            record_buffer_transition7(
-                &self.list7,
-                card,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                is_cmp,
-            );
+        let pod_on = frame_compiler::enabled()
+            && !self.has_unrecorded_barriers()
+            && !frame_compiler::is_list_fallback_fast(self.id());
+        let pod_only = pod_on && cmd_sink::pod_only_active(self.id());
+        self.record_budget_buf_transition(
+            card,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            is_cmp,
+            pod_on,
+            pod_only,
+        );
+        if pod_on {
+            let pod_q = self.pod_queue_id();
+            for offset in [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36] {
+                frame_compiler::pod_record_write_buffer_immediate(self.id(), pod_q, at + offset, 0, 0);
+            }
         }
+        if !pod_only {
+            unsafe {
+                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            }
+        }
+        self.record_budget_buf_transition(
+            card,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            is_cmp,
+            pod_on,
+            pod_only,
+        );
     }
 
     /// Before the list closes, if this recording charged the card's copy
@@ -35766,50 +35843,88 @@ impl HostList {
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         let is_cmp = self.alloc_kind == crate::allocators::COMPUTE;
-        unsafe {
-            record_buffer_transition7(
-                &self.list7,
+        let pod_on = frame_compiler::enabled()
+            && !self.has_unrecorded_barriers()
+            && !frame_compiler::is_list_fallback_fast(self.id());
+        let pod_only = pod_on && cmd_sink::pod_only_active(self.id());
+        let copy_len = (bubbles::BUDGET_WORDS * 4) as u64;
+        self.record_budget_buf_transition(
+            card,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            is_cmp,
+            pod_on,
+            pod_only,
+        );
+        if pod_on {
+            frame_compiler::pod_record_copy_buffer_region(
+                self.id(),
+                self.pod_queue_id(),
+                mapped,
+                0,
                 card,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                is_cmp,
+                0,
+                copy_len,
             );
+        }
+        if !pod_only {
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            self.list.CopyBufferRegion(mapped, 0, card, 0, (bubbles::BUDGET_WORDS * 4) as u64);
-            if zero_at_close
-                && let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>()
-            {
-                let at = card.GetGPUVirtualAddress();
-                let zeros: [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER; bubbles::BUDGET_WORDS] =
-                    std::array::from_fn(|i| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-                        Dest: at + (i * 4) as u64,
-                        Value: 0,
-                    });
-                record_buffer_transition7(
-                    &self.list7,
-                    card,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    is_cmp,
-                );
-                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-                record_buffer_transition7(
-                    &self.list7,
-                    card,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    is_cmp,
-                );
-                self.budget_close_pending.store(true, Ordering::Relaxed);
-            } else {
-                record_buffer_transition7(
-                    &self.list7,
-                    card,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    is_cmp,
-                );
+            unsafe {
+                self.list.CopyBufferRegion(mapped, 0, card, 0, copy_len);
             }
+        }
+        if zero_at_close
+            && let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>()
+        {
+            let at = unsafe { card.GetGPUVirtualAddress() };
+            let zeros: [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER; bubbles::BUDGET_WORDS] =
+                std::array::from_fn(|i| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                    Dest: at + (i * 4) as u64,
+                    Value: 0,
+                });
+            self.record_budget_buf_transition(
+                card,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                is_cmp,
+                pod_on,
+                pod_only,
+            );
+            if pod_on {
+                let pod_q = self.pod_queue_id();
+                for i in 0..bubbles::BUDGET_WORDS {
+                    frame_compiler::pod_record_write_buffer_immediate(
+                        self.id(),
+                        pod_q,
+                        at + (i * 4) as u64,
+                        0,
+                        0,
+                    );
+                }
+            }
+            if !pod_only {
+                unsafe {
+                    list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+                }
+            }
+            self.record_budget_buf_transition(
+                card,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+                is_cmp,
+                pod_on,
+                pod_only,
+            );
+            self.budget_close_pending.store(true, Ordering::Relaxed);
+        } else {
+            self.record_budget_buf_transition(
+                card,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+                is_cmp,
+                pod_on,
+                pod_only,
+            );
         }
     }
 
@@ -45053,7 +45168,7 @@ impl Host {
         ends: &mut Vec<usize>,
         jobs: &mut Vec<(usize, QueueJob)>,
         out_slot: Option<&mut Option<usize>>,
-    ) {
+    ) -> bool {
         let job = list.take_queue_job();
         let has_job = job.is_some();
         let mut repeat_sync = repeat_sync;
@@ -45070,14 +45185,27 @@ impl Host {
             lists.push(Some(p));
         }
         crate::cardzones::layers_before(i, queue);
+        let has_rt = rt_boundary.is_some();
         if let Some(b) = rt_boundary {
             rt_at.push((lists.len(), b));
         }
         let hudless = list.hudless();
-        let ends_at_write = list.ends_at_write();
+        let raw_ends_at_write = list.ends_at_write();
+        let fc_on = frame_compiler::enabled();
+        let baphomet_unawaited = fc_on
+            && raw_ends_at_write
+            && frame_compiler::baphomet_enabled()
+            && frame_compiler::is_list_baphomet_unawaited(list.id())
+            && !has_job
+            && !has_rt
+            && list.deferred_ro().writes.len() <= 1;
+        if fc_on && (raw_ends_at_write || has_job || has_rt) {
+            frame_compiler::record_split_kind(baphomet_unawaited, has_job, has_rt);
+        }
+        let ends_at_write = raw_ends_at_write && !baphomet_unawaited;
         if list.released() {
             crate::allocators::skipped();
-        } else if skip_empty_on && !has_job && was_untouched && !gpu_work && !ends_at_write && hudless == 0 {
+        } else if skip_empty_on && !has_job && was_untouched && !gpu_work && !raw_ends_at_write && hudless == 0 {
             crate::allocators::skipped();
         } else {
             #[cfg(feature = "diagnostics")]
@@ -45107,6 +45235,7 @@ impl Host {
                 crate::nr::dropped();
             }
         }
+        ends_at_write
     }
 }
 
