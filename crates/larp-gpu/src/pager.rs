@@ -4889,6 +4889,8 @@ pub(crate) fn line(frames: f64) {
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
     let (soft_bytes, soft_w, soft_r) = soft_decommit_stats();
     let (dedup_hits, dedup_bytes) = crate::pieces::dedup_stage0_stats();
+    let (b9_elig, b9_dedup) = crate::pieces::bind9_stage0_stats();
+    let copy_waits = crate::mips::copy_stream_flying_waits();
     let (m_no_gen, m_kind, m_bind, m_partial, m_reverse, m_not_uploaded) =
         crate::pieces::dedup_miss_stage0_stats();
     let (decommit_pages, decommit_mib) = decommit_stage0_stats();
@@ -4896,6 +4898,8 @@ pub(crate) fn line(frames: f64) {
     let (skip_not_gpu, skip_cpu_lock, skip_inflight) = gpu_only_skip_stats();
     tracing::debug!(
         "mem_singletruth: pieces_dedup_hits={dedup_hits} pieces_dedup_bytes={dedup_bytes} \
+         pieces_bind9_eligible_bytes={b9_elig} pieces_bind9_dedup_bytes={b9_dedup} \
+         copy_stream_flying_waits={copy_waits} \
          dedup_miss_no_gen={m_no_gen} dedup_miss_kind={m_kind} dedup_miss_bind={m_bind} \
          dedup_miss_partial={m_partial} dedup_miss_reverse={m_reverse} dedup_miss_not_uploaded={m_not_uploaded} \
          pager_decommit_pages={decommit_pages} pager_decommit_mib={decommit_mib} \

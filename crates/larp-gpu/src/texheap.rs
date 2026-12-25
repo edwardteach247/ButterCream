@@ -3827,11 +3827,28 @@ pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
     Some((heaps, free))
 }
 
+thread_local! {
+    static LAST_RELOCATE_OOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Consumes whether the most recent [`relocate`] failure on this thread was
+/// an OOM / commitment-limit HRESULT (`FN2-MEM.2` 10 s retry queue).
+pub(crate) fn take_last_relocate_oom() -> bool {
+    LAST_RELOCATE_OOM.replace(false)
+}
+
+#[inline]
+const fn is_oom_hr(hr: i32) -> bool {
+    let code = hr as u32;
+    code == 0x8007_000E || code == 0x8007_05AF
+}
+
 /// Places a clone of `old` in an existing denser heap of the same pool
 /// (`NEVER_ALLOCATE`; `LarpCity #5691`), starting in `COMMON` when eligible
 /// for hardware `COPY` DMA uploads or `COPY_DEST` otherwise.
 pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
     use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    LAST_RELOCATE_OOM.set(false);
     if crate::heaps::device_lost() {
         return None;
     }
@@ -3860,6 +3877,9 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
     };
     if hr.is_err() || texture.is_null() {
         if hr.is_err() {
+            if is_oom_hr(hr.0) {
+                LAST_RELOCATE_OOM.set(true);
+            }
             let _ = crate::heaps::creation_lost(&hr.into(), "a relocated texture's creation");
         }
         return None;

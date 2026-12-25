@@ -16,13 +16,17 @@
 //!   marker shards into `precompile-markers.bin` and [`merge_roots`] atomically
 //!   merges each worker's `root-signatures.bin` under `root-signatures.lock`.
 
-use std::collections::{HashMap, HashSet};
+#[path = "costs.rs"]
+pub(super) mod costs;
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
@@ -985,6 +989,22 @@ pub struct Worker<'a> {
     pub disable_disk_cache: bool,
 }
 
+/// Turns a transient OOM PSO waits before retrying inside [`work`] (`121-cointosser` `ANOTHER_TRY`).
+pub(super) const ANOTHER_TRY: usize = 5;
+
+/// Whether a precompile run is safe to stamp as complete (`121-cointosser` `is_whole`).
+/// Refuses stamping when any PSO hit transient OOM (`another_time > 0`) or could
+/// not be persisted (`not_kept > 0`), or the run did not finish `through` all shards.
+pub(crate) fn is_whole(through: bool, another_time: u64, not_kept: u64) -> bool {
+    through && another_time == 0 && not_kept == 0
+}
+
+/// Returns `true` for transient OOM / page-file commitment-limit HRESULTs.
+#[inline]
+pub(crate) const fn is_transient_oom_hr(hr: u32) -> bool {
+    hr == 0x8007_000E || hr == 0x8007_05AF || hr == 1455
+}
+
 /// Events emitted by a precompile worker as it progresses (matches
 /// `apps/larp/src/precompile.rs::parse_line` via [`format_event`]).
 pub enum Event<'a> {
@@ -993,6 +1013,9 @@ pub enum Event<'a> {
     Start(u32),
     Done(u32, bool),
     Shaders { found: u64, translated: u64 },
+    Eta { took_ms: u32, left_ms: u32 },
+    Oom(u64),
+    IoErr(u64),
 }
 
 /// Formats `event` into the `@pc ` line protocol parsed by `apps/larp/src/precompile.rs`.
@@ -1004,6 +1027,9 @@ pub fn format_event(event: &Event<'_>) -> String {
         Event::Start(ordinal) => format!("@pc start {ordinal}"),
         Event::Done(ordinal, ok) => format!("@pc done {ordinal} {}", u8::from(*ok)),
         Event::Shaders { found, translated } => format!("@pc shaders {found} {translated}"),
+        Event::Eta { took_ms, left_ms } => format!("@pc eta {took_ms} {left_ms}"),
+        Event::Oom(count) => format!("@pc oom {count}"),
+        Event::IoErr(count) => format!("@pc ioerr {count}"),
     }
 }
 
@@ -1015,18 +1041,21 @@ pub struct WorkerSummary {
     pub blob_bytes: u64,
     pub markers: u64,
     pub failed_writes: u64,
+    pub transient_oom: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Made {
     Whole,
     WithoutQuadVariant,
+    /// Transient OOM / commitment limit — retry after [`ANOTHER_TRY`] turns.
+    Again,
     Nothing,
 }
 
 fn marker_for(made: Made, blobs: &[String]) -> Option<Marker> {
     match made {
-        Made::Nothing | Made::WithoutQuadVariant => None,
+        Made::Nothing | Made::WithoutQuadVariant | Made::Again => None,
         Made::Whole => (!blobs.is_empty()).then(|| Marker::Made(blobs.to_vec())),
     }
 }
@@ -1102,8 +1131,48 @@ pub fn work(
         .collect();
 
     let id = identity();
-    let next = AtomicUsize::new(0);
+    let mut seen_primaries = HashSet::new();
+    let raw_turns: Vec<costs::Turn> = (0..ordinals.len())
+        .map(|i| {
+            let shaders = jobs[i].as_ref().and_then(|j| j.shaders.as_deref()).unwrap_or(&[]);
+            let code_bytes: u64 = shaders.iter().map(|s| s.container_resident_len() as u64).sum();
+            let whole = ((code_bytes / 1024).clamp(1, u32::MAX as u64)) as u32;
+            let primary = jobs[i]
+                .as_ref()
+                .and_then(|j| j.shaders.as_deref())
+                .and_then(|ss| ss.first())
+                .map(|s| s.hash.as_str())
+                .unwrap_or("");
+            let again = !primary.is_empty() && !seen_primaries.insert(primary.to_owned());
+            let work = if again { 3 } else { whole.clamp(1, 2_000) };
+            costs::Turn {
+                i,
+                work,
+                kind: costs::Kind { again, rest: false },
+                whole,
+            }
+        })
+        .collect();
+    let turn_order = costs::some_first(raw_turns, &|i| {
+        jobs[i]
+            .as_ref()
+            .and_then(|j| j.shaders.as_deref())
+            .and_then(|ss| ss.first())
+            .map(|s| s.hash.clone())
+            .unwrap_or_default()
+    });
+    let eta = costs::Costs::of(&turn_order);
+
+    #[derive(Default)]
+    struct Scheduler {
+        next_idx: usize,
+        completed_turns: usize,
+        deferred: VecDeque<(usize, usize, u8)>, // (due_turn, turn_pos, retries_done)
+        in_flight: usize,
+    }
+    let sched = std::sync::Mutex::new(Scheduler::default());
     let made_count = AtomicUsize::new(0);
+    let transient_oom_count = AtomicU64::new(0);
     let blob_count = AtomicUsize::new(0);
     let records = std::sync::Mutex::new(Vec::<([u8; 32], Marker)>::new());
     let manifest_records = std::sync::Mutex::new(Vec::<([u8; 16], [u8; 16], [u8; 16])>::new());
@@ -1116,49 +1185,102 @@ pub fn work(
         for _ in 0..worker.threads.clamp(1, jobs.len().max(1)) {
             s.spawn(|| {
                 loop {
-                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let (turn_pos, retries) = {
+                        let mut st = sched.lock().unwrap_or_else(|e| e.into_inner());
+                        let due = st
+                            .deferred
+                            .front()
+                            .is_some_and(|&(due_turn, _, _)| due_turn <= st.completed_turns);
+                        if due {
+                            let (_, pos, r) = st.deferred.pop_front().unwrap();
+                            st.in_flight += 1;
+                            (pos, r)
+                        } else if st.next_idx < turn_order.len() {
+                            let pos = st.next_idx;
+                            st.next_idx += 1;
+                            st.in_flight += 1;
+                            (pos, 0)
+                        } else if let Some((_, pos, r)) = st.deferred.pop_front() {
+                            st.in_flight += 1;
+                            (pos, r)
+                        } else {
+                            break;
+                        }
+                    };
+                    let turn = turn_order[turn_pos];
+                    let at = turn.i;
                     let (Some(&ordinal), Some(job), Some(inp)) =
                         (ordinals.get(at), jobs.get(at), inputs.get(at))
                     else {
-                        break;
+                        let mut st = sched.lock().unwrap_or_else(|e| e.into_inner());
+                        st.in_flight = st.in_flight.saturating_sub(1);
+                        st.completed_turns += 1;
+                        continue;
                     };
                     {
                         let _guard = event_lock.lock().unwrap_or_else(|e| e.into_inner());
                         report(Event::Start(ordinal));
                     }
-                    let ok = job.as_ref().is_some_and(|job| {
-                        let quad = quads.contains(&job.key);
-                        let (made, blobs, mf_entries) = job
-                            .shaders
-                            .as_deref()
-                            .map_or((Made::Nothing, Vec::new(), Vec::new()), |shaders| {
-                                make_recording_blobs(shaders, job.graphics.as_deref(), job.key_raw, quad)
-                            });
-                        blob_count.fetch_add(blobs.len(), Ordering::Relaxed);
-                        if !mf_entries.is_empty() {
-                            manifest_records
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .extend(mf_entries);
+                    let began = Instant::now();
+                    let (ok, retry_oom) = match job.as_ref() {
+                        Some(job) => {
+                            let quad = quads.contains(&job.key);
+                            let (made, blobs, mf_entries) = job
+                                .shaders
+                                .as_deref()
+                                .map_or((Made::Nothing, Vec::new(), Vec::new()), |shaders| {
+                                    make_recording_blobs(shaders, job.graphics.as_deref(), job.key_raw, quad)
+                                });
+                            if made == Made::Again {
+                                (false, true)
+                            } else {
+                                blob_count.fetch_add(blobs.len(), Ordering::Relaxed);
+                                if !mf_entries.is_empty() {
+                                    manifest_records
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .extend(mf_entries);
+                                }
+                                if let Some(marker) = marker_for(made, &blobs) {
+                                    let mk = marker_key(&id, quad, &job.key, inp);
+                                    records
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push((mk, marker));
+                                    (true, false)
+                                } else {
+                                    (false, false)
+                                }
+                            }
                         }
-                        if let Some(marker) = marker_for(made, &blobs) {
-                            let mk = marker_key(&id, quad, &job.key, inp);
-                            records
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push((mk, marker));
-                            true
-                        } else {
-                            false
-                        }
-                    });
+                        None => (false, false),
+                    };
+                    if retry_oom && retries == 0 {
+                        let mut st = sched.lock().unwrap_or_else(|e| e.into_inner());
+                        st.in_flight = st.in_flight.saturating_sub(1);
+                        let due_turn = st.completed_turns + ANOTHER_TRY;
+                        st.deferred.push_back((due_turn, turn_pos, retries + 1));
+                        continue;
+                    }
+                    let took = began.elapsed();
+                    eta.done(&turn, took);
+                    if retry_oom {
+                        transient_oom_count.fetch_add(1, Ordering::Relaxed);
+                    }
                     if ok {
                         made_count.fetch_add(1, Ordering::Relaxed);
                     }
+                    let completed = {
+                        let mut st = sched.lock().unwrap_or_else(|e| e.into_inner());
+                        st.in_flight = st.in_flight.saturating_sub(1);
+                        st.completed_turns += 1;
+                        st.completed_turns
+                    };
                     {
                         let _guard = event_lock.lock().unwrap_or_else(|e| e.into_inner());
                         // SAFETY: read-only device-removed query on the live precompile device.
                         if !ok
+                            && !retry_oom
                             && let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() }
                             && should_exit_on_device_removed(ok, true)
                         {
@@ -1172,6 +1294,10 @@ pub fn work(
                             std::process::exit(DEVICE_REMOVED_EXIT_CODE);
                         }
                         report(Event::Done(ordinal, ok));
+                        if completed % 64 == 0 || completed == turn_order.len() {
+                            let (took_ms, left_ms) = eta.far();
+                            report(Event::Eta { took_ms, left_ms });
+                        }
                     }
                 }
             });
@@ -1184,23 +1310,29 @@ pub fn work(
 
     let recorded = records.into_inner().unwrap_or_else(|e| e.into_inner());
     let mf_entries = manifest_records.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut failed_writes = 0u64;
     if !mf_entries.is_empty()
         && let Err(error) = super::manifest::write_shard(&scope, worker.shard, &mf_entries)
     {
         tracing::warn!(%error, shard = worker.shard, "precompile: could not write warm-manifest shard");
+        failed_writes = failed_writes.saturating_add(1);
     }
     let markers = recorded.len() as u64;
     let mut shard_bytes = MARKER_MAGIC.to_vec();
     for (mk, marker) in &recorded {
         append_marker_record(&mut shard_bytes, mk, marker);
     }
-    let failed_writes = match publish(&shard_tmp, &shard_path, &shard_bytes) {
-        Ok(()) => 0,
-        Err(_) => {
-            let _ = std::fs::remove_file(&shard_tmp);
-            1
-        }
-    };
+    if publish(&shard_tmp, &shard_path, &shard_bytes).is_err() {
+        let _ = std::fs::remove_file(&shard_tmp);
+        failed_writes = failed_writes.saturating_add(1);
+    }
+    let transient_oom = transient_oom_count.into_inner();
+    if transient_oom > 0 {
+        report(Event::Oom(transient_oom));
+    }
+    if failed_writes > 0 {
+        report(Event::IoErr(failed_writes));
+    }
     let made = made_count.into_inner();
     Ok(WorkerSummary {
         made,
@@ -1209,6 +1341,7 @@ pub fn work(
         blob_bytes: 0,
         markers,
         failed_writes,
+        transient_oom,
     })
 }
 
@@ -1229,8 +1362,13 @@ fn make_recording_blobs(
     let mut mf_entries = Vec::new();
     let _ = super::blobs::take_last_name();
     let _ = super::samplers::take_run_own();
+    let _ = super::make::take_transient_oom();
     if HostPipeline::new(shaders, graphics, false).is_none() {
-        return (Made::Nothing, blobs, mf_entries);
+        return if super::make::take_transient_oom() {
+            (Made::Again, blobs, mf_entries)
+        } else {
+            (Made::Nothing, blobs, mf_entries)
+        };
     }
     let run_own = super::samplers::take_run_own();
     if let Some(name) = super::blobs::take_last_name() {
@@ -1246,6 +1384,7 @@ fn make_recording_blobs(
         return (Made::Whole, blobs, mf_entries);
     }
     let _ = super::samplers::take_run_own();
+    let _ = super::make::take_transient_oom();
     if HostPipeline::new(shaders, graphics, true).is_some() {
         let q_run_own = super::samplers::take_run_own();
         if let Some(name) = super::blobs::take_last_name() {
@@ -1259,6 +1398,8 @@ fn make_recording_blobs(
             blobs.push(name);
         }
         (Made::Whole, blobs, mf_entries)
+    } else if super::make::take_transient_oom() {
+        (Made::Again, blobs, mf_entries)
     } else {
         (Made::WithoutQuadVariant, blobs, mf_entries)
     }
@@ -1402,6 +1543,26 @@ mod tests {
             format_event(&Event::DiskCache(Ok(0))),
             "@pc dxcache status 0"
         );
+        assert_eq!(
+            format_event(&Event::Eta { took_ms: 1200, left_ms: 3400 }),
+            "@pc eta 1200 3400"
+        );
+        assert_eq!(format_event(&Event::Oom(3)), "@pc oom 3");
+        assert_eq!(format_event(&Event::IoErr(2)), "@pc ioerr 2");
+    }
+
+    #[test]
+    fn is_whole_refuses_stamp_on_transient_oom_or_disk_errors() {
+        assert!(is_whole(true, 0, 0));
+        assert!(!is_whole(false, 0, 0));
+        assert!(!is_whole(true, 1, 0));
+        assert!(!is_whole(true, 0, 1));
+        assert!(!is_whole(true, 2, 3));
+        assert!(is_transient_oom_hr(0x8007_000E));
+        assert!(is_transient_oom_hr(0x8007_05AF));
+        assert!(is_transient_oom_hr(1455));
+        assert!(!is_transient_oom_hr(0x8007_0057));
+        assert_eq!(marker_for(Made::Again, &["blob-a".to_owned()]), None);
     }
 
     #[test]

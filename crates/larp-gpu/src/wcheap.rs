@@ -972,6 +972,32 @@ pub fn unlocking(lock: Lock) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CONTRACT_ALL_HERE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Opt-in `LARP_WCHEAP_CONTRACT_ALL=1` (`FN2-MEM.4`, default OFF until
+/// `LARP_WATCH_VERIFY=1` confirms 0 mismatches across plain non-ring/non-`initial_data`
+/// scratch buffers).
+#[inline]
+pub(crate) fn contract_all_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = CONTRACT_ALL_HERE.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_WCHEAP_CONTRACT_ALL")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "on" | "true" | "yes")
+        )
+    })
+}
+
 /// `gbuf_create_resource` returned true for `resource`, having allocated
 /// its memory; `initial_data`: it copied initial data in. With it the
 /// buffer is final with a new generation; without, what is final there
@@ -1022,11 +1048,16 @@ pub fn created(resource: Resource, initial_data: bool) {
         check::now(resource.memory);
     }
     // A taken buffer and a buffer object have no final range: nothing
-    // refreshes their copies. Register only genuinely engine-contracted
-    // (`initial_data` immutable or `ring` lock/unlock) buffers in `watch.rs`
-    // and mark initial bytes dirty once so boot writes never miss (`FN2-MEM.4`).
-    if !uploaded && !taken && !resource.texture() && (initial_data || ring) {
-        crate::watch::contract_register(resource.memory, end, true);
+    // refreshes their copies. Register immutable (`initial_data`) and `ring`
+    // lock/unlock buffers unconditionally; plain non-ring/non-`initial_data`
+    // scratch buffers join when `LARP_WCHEAP_CONTRACT_ALL=1` (`FN2-MEM.4`),
+    // audited under `LARP_WATCH_VERIFY=1`.
+    if !uploaded && !taken && !resource.texture() {
+        if initial_data || ring {
+            crate::watch::contract_register(resource.memory, end, true);
+        } else if contract_all_enabled() {
+            crate::watch::contract_register_scratch(resource.memory, end, true);
+        }
     }
     if !resource.texture()
         && resource.len >= (64 << 10)
@@ -1802,5 +1833,41 @@ mod tests {
         let _ = note_unmap_written(BUF, RING_LEN, 0, 128);
         released(BUF, 0);
         assert_eq!(take_unmap_written(BUF), None);
+    }
+
+    #[test]
+    fn wcheap_contract_all_registers_plain_scratch_only_when_enabled() {
+        const BASE_OFF: usize = 0x7000_3000_0000;
+        const LEN: usize = 0x10000;
+        const BASE_ON: usize = BASE_OFF + LEN;
+        crate::regions::reserved(BASE_OFF, LEN * 2, 0x2000_3000, 0x283, 0x2404, false);
+
+        // Default OFF: plain non-ring/non-initial_data buffer is NOT contracted.
+        CONTRACT_ALL_HERE.set(Some(false));
+        let plain_off = Resource { mem_flags: 4, bind: 1, memory: BASE_OFF, len: LEN };
+        created(plain_off, false);
+        assert!(!crate::watch::contract_is_covered_for_test(BASE_OFF, BASE_OFF + LEN));
+        released(BASE_OFF, 0);
+
+        // Opt-in ON: plain non-ring/non-initial_data scratch buffer registers and releases cleanly.
+        CONTRACT_ALL_HERE.set(Some(true));
+        crate::watch::WATCH_RETIRE_HERE.set(Some(true));
+        crate::watch::WATCH_VERIFY_HERE.set(Some(false));
+        let plain_on = Resource { mem_flags: 4, bind: 1, memory: BASE_ON, len: LEN };
+        created(plain_on, false);
+        assert!(crate::watch::contract_is_covered_for_test(BASE_ON, BASE_ON + LEN));
+        let lock = Lock { ptr: BASE_ON, size: 256, mode: 2, resource: Some(plain_on) };
+        locked(lock);
+        unlocking(lock);
+        let (_, _, _, _, scs_before) = crate::watch::stage0_breakdown();
+        let _ = crate::watch::writes_marked(BASE_ON, BASE_ON + LEN, true, None);
+        let (_, _, _, _, scs_after) = crate::watch::stage0_breakdown();
+        assert!(scs_after > scs_before, "plain scratch buffer must increment wcheap_scratch_contract_skips");
+        released(BASE_ON, 0);
+        assert!(!crate::watch::contract_is_covered_for_test(BASE_ON, BASE_ON + LEN));
+
+        CONTRACT_ALL_HERE.set(None);
+        crate::watch::WATCH_RETIRE_HERE.set(None);
+        crate::watch::WATCH_VERIFY_HERE.set(None);
     }
 }

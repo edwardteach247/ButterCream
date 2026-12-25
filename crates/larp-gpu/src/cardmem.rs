@@ -1139,7 +1139,7 @@ fn sheds_for_stall(new_stall: bool, on: bool, card: Option<Figures>) -> bool {
 
 /// Post-spill card heap residency repromotion (`12-funk-larp 485522a7`): once VRAM
 /// crosses `f.budget` and later settles `>= 128 MiB` below budget, re-apply `Critical`
-const SPILL_GUARD_MIN_DEDICATED: u64 = 7 << 30;
+const SPILL_GUARD_MIN_DEDICATED: u64 = 4 << 30;
 const SPILL_GUARD_MAX_DEDICATED: u64 = 17 << 30;
 const SPILL_SUSTAINED_LOOKS: u32 = 12;
 const SPILL_TRIM_COOLDOWN_LOOKS: u32 = 30;
@@ -3039,13 +3039,18 @@ mod tests {
         let over = Figures { budget: 12 << 30, system: 12 << 30, used: (12 << 30) + 1 };
         let ok = Figures { budget: 12 << 30, system: 12 << 30, used: 10 << 30 };
 
-        // Out-of-tier GPUs (<7 GiB or >17 GiB) are never tripped.
+        // Out-of-tier GPUs (<4 GiB or >17 GiB) are never tripped; 4 GiB (e.g. Laptop-970M) is eligible (`WL3-M3`).
         let mut excluded = WddmSpillGuard::new();
-        for dedicated in [6 << 30, 24 << 30] {
+        for dedicated in [3 << 30, 24 << 30] {
             for _ in 0..(SPILL_SUSTAINED_LOOKS + 5) {
                 assert_eq!(excluded.observe(dedicated, over), WddmSpillAction::default());
             }
         }
+        let mut low4 = WddmSpillGuard::new();
+        for _ in 1..SPILL_SUSTAINED_LOOKS {
+            assert!(!low4.observe(4 << 30, over).trim);
+        }
+        assert!(low4.observe(4 << 30, over).trim);
 
         let mut g = WddmSpillGuard::new();
         for i in 1..SPILL_SUSTAINED_LOOKS {
@@ -3245,9 +3250,9 @@ mod tests {
             used: (u128::from(SYS) * 92 / 100) as u64,
         };
 
-        // Out-of-tier GPUs and zero budget never fire.
+        // Out-of-tier GPUs (<4 GiB or >17 GiB) and zero budget never fire (`WL3-M3`).
         let mut g = TightTrimGuard::new();
-        for dedicated in [6 << 30, 24 << 30] {
+        for dedicated in [3 << 30, 24 << 30] {
             for _ in 0..(SPILL_SUSTAINED_LOOKS + 4) {
                 assert!(!g.observe(dedicated, fig(95)));
             }

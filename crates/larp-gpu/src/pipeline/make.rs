@@ -120,7 +120,14 @@ pub fn making_on_this_thread() -> Option<String> {
 /// limit reached (the driver's compiler commits as it works), not a
 /// pipeline it cannot make.
 pub(super) fn out_of_memory(error: &windows::core::Error) -> bool {
-    error.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+    let code = error.code();
+    code == windows::Win32::Foundation::E_OUTOFMEMORY || (code.0 as u32) == 0x8007_05AF
+}
+
+/// Consumes whether the current thread observed a transient OOM /
+/// `ERROR_COMMITMENT_LIMIT` during the most recent pipeline creation (`FN2-P0.9`).
+pub(super) fn take_transient_oom() -> bool {
+    OUT_OF_MEMORY.replace(false)
 }
 
 /// A host refusal of a pipeline or root signature. One for want of memory
@@ -569,6 +576,8 @@ pub(crate) struct Pending {
     key: InlineKey,
     /// Last frame a draw or dispatch bound this pipeline (`u64::MAX` = never used).
     last_used: AtomicU64,
+    /// Monotonic build-commit sequence assigned when `made` is populated (`FN2-P0.9` reverse-LRU).
+    made_seq: AtomicU64,
     /// Released under memory pressure (`LARP_PIPELINES_RELEASE`): next draw waits
     /// synchronously for the fast disk-blob reload instead of skipping the draw.
     pressed: AtomicBool,
@@ -917,6 +926,7 @@ impl Pending {
             completion: Completion::new(),
             key,
             last_used: AtomicU64::new(u64::MAX),
+            made_seq: AtomicU64::new(0),
             pressed: AtomicBool::new(false),
             cache_used_ms: AtomicU64::new(0),
             asked: AtomicU64::new(u64::MAX),
@@ -961,6 +971,7 @@ impl Pending {
             completion: Completion::new(),
             key,
             last_used: AtomicU64::new(u64::MAX),
+            made_seq: AtomicU64::new(0),
             pressed: AtomicBool::new(false),
             cache_used_ms: AtomicU64::new(0),
             asked: AtomicU64::new(u64::MAX),
@@ -998,6 +1009,7 @@ impl Pending {
             completion: Completion::new(),
             key,
             last_used: AtomicU64::new(u64::MAX),
+            made_seq: AtomicU64::new(0),
             pressed: AtomicBool::new(false),
             cache_used_ms: AtomicU64::new(0),
             asked: AtomicU64::new(u64::MAX),
@@ -1333,6 +1345,9 @@ impl Pending {
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if made.is_some() {
+                self.made_seq.store(MADE_SEQ.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            }
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -3742,11 +3757,34 @@ fn frame_before(samples: &VecDeque<(f64, u64)>, now_s: f64, idle_s: f64) -> Opti
     samples.iter().rev().find(|(t, _)| *t <= now_s - idle_s).map(|(_, f)| *f)
 }
 
+/// Monotonic build sequence for reverse-build-order (`sooner`) eviction of
+/// unrequested precompiled PSOs (`FN2-P0.9`, `121-cointosser` `pipelines.rs:143`).
+static MADE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Eviction order for `(last_used_turn, made_seq)` where `last_used_turn == 0`
+/// means no draw ever requested the pipeline:
+/// - Unrequested PSOs (`0`) always go before requested PSOs (`> 0`).
+/// - Among unrequested PSOs, **last-built** goes first (reverse build order,
+///   preserving likeliest-first precompiled PSOs).
+/// - Among requested PSOs, **oldest-used** goes first (breaking ties by earliest built).
+pub(crate) fn sooner_eviction(a: (u64, u64), b: (u64, u64)) -> std::cmp::Ordering {
+    a.0.cmp(&b.0).then_with(|| if a.0 == 0 { b.1.cmp(&a.1) } else { a.1.cmp(&b.1) })
+}
+
 fn pick_oldest(cands: &[u64], cutoff: u64, max: usize) -> Vec<usize> {
     let mut picked: Vec<usize> = (0..cands.len())
         .filter(|&i| cands[i] != u64::MAX && cands[i] <= cutoff)
         .collect();
     picked.sort_by_key(|&i| cands[i]);
+    picked.truncate(max);
+    picked
+}
+
+fn pick_eviction_order(cands: &[(u64, u64)], cutoff: u64, max: usize) -> Vec<usize> {
+    let mut picked: Vec<usize> = (0..cands.len())
+        .filter(|&i| cands[i].0 == 0 || cands[i].0 <= cutoff)
+        .collect();
+    picked.sort_by(|&a, &b| sooner_eviction(cands[a], cands[b]));
     picked.truncate(max);
     picked
 }
@@ -3863,7 +3901,8 @@ fn take_back_for_pressure(p: &Pending, frame: u64, cutoff: u64) -> bool {
             return false;
         }
         let last = p.last_used.load(Ordering::Relaxed);
-        if last == u64::MAX || last > cutoff {
+        let asked = p.asked.load(Ordering::Relaxed);
+        if asked != u64::MAX && (last == u64::MAX || last > cutoff) {
             return false;
         }
         p.pressed.store(true, Ordering::Release);
@@ -4033,8 +4072,9 @@ pub(crate) fn pressure_pass() {
     if super::blobs::dir().is_none() {
         return;
     }
-    let asked: Vec<Arc<Pending>> = ASKED_GRAPHICS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let idle: Vec<&Arc<Pending>> = asked
+    let mut candidates: Vec<Arc<Pending>> = ASKED_GRAPHICS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter(|p| {
             let last = p.last_used.load(Ordering::Relaxed);
@@ -4046,14 +4086,40 @@ pub(crate) fn pressure_pass() {
                 && p.base.is_none()
                 && has_blob(p)
         })
+        .cloned()
         .collect();
-    if idle.is_empty() {
+    // Include unrequested precompiled/resident graphics PSOs so reverse-build-order
+    // (`sooner_eviction`) trims them before any draw-requested PSO (`FN2-P0.9`).
+    if let Some(shared) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        for p in shared.values() {
+            if p.asked.load(Ordering::Relaxed) == u64::MAX
+                && matches!(p.made.get(), Some(Some(_)))
+                && !p.computes()
+                && !p.lasting()
+                && p.base.is_none()
+                && has_blob(p)
+            {
+                candidates.push(Arc::clone(p));
+            }
+        }
+    }
+    if candidates.is_empty() {
         return;
     }
-    let cands: Vec<u64> = idle.iter().map(|p| p.last_used.load(Ordering::Relaxed)).collect();
+    let keys: Vec<(u64, u64)> = candidates
+        .iter()
+        .map(|p| {
+            let turn = if p.asked.load(Ordering::Relaxed) == u64::MAX {
+                0
+            } else {
+                p.last_used.load(Ordering::Relaxed)
+            };
+            (turn, p.made_seq.load(Ordering::Relaxed))
+        })
+        .collect();
     let mut released = 0u64;
-    for i in pick_oldest(&cands, cutoff, PRESSURE_BATCH) {
-        if take_back_for_pressure(idle[i], frame, cutoff) {
+    for i in pick_eviction_order(&keys, cutoff, PRESSURE_BATCH) {
+        if take_back_for_pressure(&candidates[i], frame, cutoff) {
             released += 1;
         }
     }
@@ -9988,6 +10054,19 @@ mod tests {
         assert_eq!(frame_before(&samples, 600.0, 300.0), Some(12100));
 
         assert_eq!(pick_oldest(&[500, 100, u64::MAX, 300, 200], 300, 2), vec![1, 4]);
+        // Reverse-LRU `sooner_eviction` (`FN2-P0.9`): unrequested (`turn == 0`) go before
+        // requested in reverse build order (`made_seq` desc); requested go oldest-first (`made_seq` asc).
+        let cands = [
+            (200, 1), // 0: requested, newer
+            (0, 10),  // 1: unrequested, earliest built
+            (0, 30),  // 2: unrequested, last built (evict first!)
+            (100, 5), // 3: requested, oldest used
+            (0, 20),  // 4: unrequested, middle built
+            (100, 2), // 5: requested, oldest used, earlier built
+            (500, 9), // 6: past cutoff
+        ];
+        assert_eq!(pick_eviction_order(&cands, 300, 7), vec![2, 4, 1, 5, 3, 0]);
+        assert_eq!(pick_eviction_order(&cands, 300, 2), vec![2, 4]);
     }
 
     #[test]

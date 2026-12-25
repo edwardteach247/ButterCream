@@ -17,7 +17,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -421,6 +421,8 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     let made_count = AtomicUsize::new(0);
     let driver_loaded_count = AtomicUsize::new(0);
     let faulty_count = AtomicUsize::new(0);
+    let transient_oom_count = AtomicU64::new(0);
+    let io_err_count = AtomicU64::new(0);
     let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let abandoned: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     let last_emit: Mutex<Instant> = Mutex::new(
@@ -455,6 +457,8 @@ pub(crate) fn run(opts: Options) -> Result<()> {
             let made_count = &made_count;
             let driver_loaded_count = &driver_loaded_count;
             let faulty_count = &faulty_count;
+            let transient_oom_count = &transient_oom_count;
+            let io_err_count = &io_err_count;
             let failures = &failures;
             let abandoned = &abandoned;
             let emit_progress = &emit_progress;
@@ -557,6 +561,15 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                                             }
                                             Some(Line::Shaders(found, translated)) => {
                                                 tracing::debug!(shard = %tag, found, translated, "precompile worker shaders");
+                                            }
+                                            Some(Line::Eta(took_ms, left_ms)) => {
+                                                tracing::debug!(shard = %tag, took_ms, left_ms, "precompile worker calibrated eta");
+                                            }
+                                            Some(Line::Oom(count)) => {
+                                                transient_oom_count.fetch_add(count, Ordering::Relaxed);
+                                            }
+                                            Some(Line::IoErr(count)) => {
+                                                io_err_count.fetch_add(count, Ordering::Relaxed);
                                             }
                                             None => {}
                                         }
@@ -674,10 +687,24 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     let made = made_count.into_inner();
     let driver_loaded = driver_loaded_count.into_inner();
     let faulty = faulty_count.into_inner();
-    // Persist the completed compile stamp BEFORE the non-fatal NVIDIA LRU tail
-    // rewarm so cancelling during the tail never discards a finished catalog build.
+    let transient_oom = transient_oom_count.into_inner();
+    let io_errs = io_err_count.into_inner();
+    let through = failures.is_empty() && abandoned.is_empty() && merged.unmerged_shards == 0;
+    let whole = is_whole(through, transient_oom, io_errs);
+    // Persist the completed compile stamp ONLY when `is_whole` confirms zero
+    // transient OOM (`ERROR_COMMITMENT_LIMIT`/`E_OUTOFMEMORY`) and zero disk I/O
+    // errors (`FN2-P0.9` #2).
     if opts.limit.is_none() {
-        write_stamp(&stamp, &stamp_inputs, opts.used_only, total, plan.listed);
+        if whole {
+            write_stamp(&stamp, &stamp_inputs, opts.used_only, total, plan.listed);
+        } else {
+            tracing::warn!(
+                through,
+                transient_oom,
+                io_errs,
+                "precompile: refusing to stamp precompiled-current.stamp; next start will retry"
+            );
+        }
     }
     // Re-open the active `used` / `dispatched` / `quad` set LAST after a full
     // catalog compile so trailing ~86k permutations do not leave the playing set
@@ -1401,6 +1428,11 @@ impl ShardRun {
     }
 }
 
+/// Whether the precompile finished cleanly enough to stamp (`121-cointosser` `is_whole`).
+pub(crate) fn is_whole(through: bool, another_time: u64, not_kept: u64) -> bool {
+    through && another_time == 0 && not_kept == 0
+}
+
 pub(crate) fn verdict(failures: &[String], abandoned: &[u32], unmerged_shards: usize) -> Result<()> {
     let mut problems = failures.to_vec();
     if !abandoned.is_empty() {
@@ -1437,6 +1469,9 @@ pub(crate) enum Line {
     /// blob was validated/loaded by the driver rather than freshly compiled.
     Done(u32, bool, bool),
     Shaders(u64, u64),
+    Eta(u32, u32),
+    Oom(u64),
+    IoErr(u64),
     End,
 }
 
@@ -1460,6 +1495,12 @@ pub(crate) fn parse_line(line: &str) -> Option<Line> {
             let (found, translated) = value.split_once(' ')?;
             Some(Line::Shaders(found.parse().ok()?, translated.parse().ok()?))
         }
+        "eta" => {
+            let (took, left) = value.split_once(' ')?;
+            Some(Line::Eta(took.parse().ok()?, left.parse().ok()?))
+        }
+        "oom" => value.parse().ok().map(Line::Oom),
+        "ioerr" => value.parse().ok().map(Line::IoErr),
         "end" => (value == "ok").then_some(Line::End),
         _ => None,
     }
@@ -1706,9 +1747,16 @@ mod tests {
             Some(Line::DiskCache("status 0".to_owned()))
         );
         assert_eq!(parse_line("@pc shaders 120 3"), Some(Line::Shaders(120, 3)));
+        assert_eq!(parse_line("@pc eta 1200 3400"), Some(Line::Eta(1200, 3400)));
+        assert_eq!(parse_line("@pc oom 4"), Some(Line::Oom(4)));
+        assert_eq!(parse_line("@pc ioerr 2"), Some(Line::IoErr(2)));
         assert_eq!(parse_line("@pc end ok"), Some(Line::End));
         assert_eq!(parse_line("@pc end failed"), None);
         assert_eq!(parse_line("INFO larp: start 1"), None);
+        assert!(is_whole(true, 0, 0));
+        assert!(!is_whole(false, 0, 0));
+        assert!(!is_whole(true, 1, 0));
+        assert!(!is_whole(true, 0, 1));
     }
 
     #[test]

@@ -55,8 +55,8 @@ fn maybe_defer_for_wait(fix_enabled: bool, wait_active: bool, counter: &AtomicU6
 /// Minimum seconds between steady-state re-lower summary logs.
 const RELOWER_LOG_INTERVAL_S: u64 = 30;
 
-/// The driver modules whose unnamed threads `=driver` lowers too.
-const COMPILERS: &[&str] = &["nvgpucomp64.dll"];
+/// The driver modules whose unnamed threads `=driver` lowers too (`WL3-M3`).
+const COMPILERS: &[&str] = &["nvgpucomp64.dll", "amdxc64.dll"];
 
 /// What is lowered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -627,9 +627,12 @@ mod tests {
     fn compiler_modules() {
         assert!(is_compiler_module(r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_x\nvgpucomp64.dll"));
         assert!(is_compiler_module("NVGPUCOMP64.DLL"));
+        assert!(is_compiler_module(r"C:\Windows\System32\DriverStore\FileRepository\u0400000.inf_amd64_x\B400000\amdxc64.dll"));
+        assert!(is_compiler_module("AMDXC64.DLL"));
         assert!(!is_compiler_module(r"C:\Windows\System32\d3d12core.dll"));
         assert!(!is_compiler_module("nvwgf2umx.dll"));
         assert!(!is_compiler_module("x-nvgpucomp64.dll"));
+        assert!(!is_compiler_module("x-amdxc64.dll"));
     }
 
     #[test]

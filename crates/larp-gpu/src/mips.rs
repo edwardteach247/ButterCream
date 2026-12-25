@@ -5074,11 +5074,18 @@ const fn escalated_refusal_wait(base_wait: u64, streak: u8) -> u64 {
 #[derive(Default)]
 struct Refusals {
     entries: crate::host::FastMap<usize, (u64, u8)>,
+    oom: CompactOomBackoff,
 }
 
 impl Refusals {
     fn is_cooled(&self, key: usize, frame: u64) -> bool {
         self.entries.get(&key).is_some_and(|&(until, _)| frame < until)
+            || self.oom.is_cooling(key, std::time::Instant::now())
+    }
+
+    fn record_oom(&mut self, key: usize, now: std::time::Instant) {
+        self.oom.drain_due(now);
+        self.oom.schedule(key, now);
     }
 
     fn record(&mut self, key: usize, frame: u64) {
@@ -5128,10 +5135,12 @@ impl Refusals {
 
     fn remove(&mut self, key: usize) {
         self.entries.remove(&key);
+        self.oom.remove(key);
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.oom.clear();
     }
 }
 
@@ -5177,12 +5186,172 @@ struct PlacedMove {
     size: u64,
 }
 
+/// Default concurrent `COPY_STREAM` submissions before coalescing (`09-darner`
+/// `FLYING = 3`); `LARP_COPY_STREAM_MAX_FLYING=0` disables the cap.
+pub(crate) const DEFAULT_COPY_STREAM_MAX_FLYING: usize = 3;
+
+static COPY_STREAM_FLYING_WAITS: AtomicU64 = AtomicU64::new(0);
+
+fn parse_copy_stream_max_flying(raw: Option<&str>) -> usize {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => DEFAULT_COPY_STREAM_MAX_FLYING,
+        Some(v) => v.parse::<usize>().unwrap_or(DEFAULT_COPY_STREAM_MAX_FLYING),
+    }
+}
+
+/// Configured `LARP_COPY_STREAM_MAX_FLYING` limit (default `3`, `0` = uncapped).
+pub(crate) fn copy_stream_max_flying() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let raw = std::env::var("LARP_COPY_STREAM_MAX_FLYING").ok();
+        let cap = parse_copy_stream_max_flying(raw.as_deref());
+        tracing::info!(
+            max_flying = cap,
+            "copy_stream: flight cap initialized (LARP_COPY_STREAM_MAX_FLYING)"
+        );
+        cap
+    })
+}
+
+/// Cumulative count of `COPY_STREAM` submissions paced by `LARP_COPY_STREAM_MAX_FLYING`.
+#[inline]
+pub(crate) fn copy_stream_flying_waits() -> u64 {
+    COPY_STREAM_FLYING_WAITS.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn note_copy_stream_flying_wait() {
+    COPY_STREAM_FLYING_WAITS.fetch_add(1, Relaxed);
+}
+
+/// Bounded flight tracker pacing concurrent `COPY_STREAM` submissions (`FN2-MEM.2`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CopyStreamFlightCap {
+    max_flying: usize,
+    in_flight: usize,
+}
+
+impl CopyStreamFlightCap {
+    #[inline]
+    pub(crate) const fn new(max_flying: usize) -> Self {
+        Self { max_flying, in_flight: 0 }
+    }
+
+    #[inline]
+    pub(crate) const fn can_submit(&self) -> bool {
+        self.max_flying == 0 || self.in_flight < self.max_flying
+    }
+
+    #[inline]
+    pub(crate) fn try_submit(&mut self) -> bool {
+        if self.can_submit() {
+            self.in_flight = self.in_flight.saturating_add(1);
+            true
+        } else {
+            note_copy_stream_flying_wait();
+            false
+        }
+    }
+
+    #[inline]
+    pub(crate) fn landed(&mut self, count: usize) {
+        self.in_flight = self.in_flight.saturating_sub(count);
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) const fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+}
+
+/// Wall-clock retry backoff after a legacy non-virtual compaction relocation OOM (`121-cointosser`).
+const COMPACT_OOM_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Default)]
+struct CompactOomBackoff {
+    queued: std::collections::VecDeque<(std::time::Instant, usize)>,
+    until: crate::host::FastMap<usize, std::time::Instant>,
+}
+
+impl CompactOomBackoff {
+    fn schedule(&mut self, key: usize, now: std::time::Instant) {
+        let ready_at = now + COMPACT_OOM_RETRY_BACKOFF;
+        self.until.insert(key, ready_at);
+        self.queued.push_back((ready_at, key));
+    }
+
+    fn drain_due(&mut self, now: std::time::Instant) {
+        while let Some(&(ready_at, key)) = self.queued.front() {
+            if ready_at > now {
+                break;
+            }
+            self.queued.pop_front();
+            if self.until.get(&key).is_some_and(|&u| u <= now) {
+                self.until.remove(&key);
+            }
+        }
+    }
+
+    fn is_cooling(&self, key: usize, now: std::time::Instant) -> bool {
+        self.until.get(&key).is_some_and(|&u| now < u)
+    }
+
+    fn remove(&mut self, key: usize) {
+        self.until.remove(&key);
+    }
+
+    fn clear(&mut self) {
+        self.queued.clear();
+        self.until.clear();
+    }
+}
+
+/// Generation-safe `t.made` state for legacy non-virtual fallback compaction
+/// (`121-cointosser` `files_card.rs:1587-1623`): `!copied` moves update `made`
+/// immediately, and older move completions never overwrite a newer placement.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FallbackMadeTracker<T: Copy> {
+    made: T,
+    generation: u64,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<T: Copy> FallbackMadeTracker<T> {
+    const fn new(made: T) -> Self {
+        Self { made, generation: 0 }
+    }
+
+    /// Applies a move; returns the move generation. When `!copied`, updates
+    /// `self.made` immediately so subsequent fills land on the new placement.
+    fn begin_move(&mut self, new_made: T, copied: bool) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        if !copied {
+            self.made = new_made;
+        }
+        self.generation
+    }
+
+    /// Completes a previously started move; ignores stale completions from an
+    /// earlier move after a newer move already replaced it.
+    fn complete_move(&mut self, move_gen: u64, new_made: T) -> bool {
+        if move_gen == self.generation {
+            self.made = new_made;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Phase 1->2 in-flight compaction swap waiting for its GPU `Op::Copy`
 /// submission (`placed.new.sent_submission()`) to finish (`finished >= sent`)
 /// before swapping `r.shown`, `m.store.by_name`, and `texevents::Registry`.
 struct PendingCompactSwap {
     placed: PlacedMove,
     staged_frame: u64,
+    copied: bool,
 }
 
 static PENDING_COMPACT_SWAPS: Mutex<Vec<PendingCompactSwap>> = Mutex::new(Vec::new());
@@ -5322,9 +5491,12 @@ fn check_compaction(mut timings: Option<&mut SubmissionTimings>) {
     if crate::texheap::take_pooled_freed() {
         gate.notify_freed();
     }
-    // Keep at most one compaction copy slice in flight on the GPU at a time so
-    // transient VRAM overhead stays bounded and refusal backoff never fires early.
+    // Keep compaction copies paced behind `LARP_COPY_STREAM_MAX_FLYING` (at most
+    // one compaction slice in flight at a time) so transient VRAM overhead stays bounded.
     if in_flight_now || ready_staged > 0 {
+        if in_flight_now && copy_stream_max_flying() > 0 {
+            note_copy_stream_flying_wait();
+        }
         return;
     }
     if !gate.ready(frame, crate::host::finished(), card_over) {
@@ -5574,6 +5746,7 @@ fn place_moves_with_free(
     let started = std::time::Instant::now();
     let mut placed = Vec::new();
     let mut newly_refused = Vec::new();
+    let mut oom_refused = Vec::new();
     let (most_bytes, most_textures, most_refused) = crate::texheap::compact_limits(card_over);
     let (mut bytes, mut refused) = (0u64, 0u32);
     for g in candidates {
@@ -5595,10 +5768,16 @@ fn place_moves_with_free(
         let desc = unsafe { old.GetDesc() };
         let Some(count) = single_plane_subresources(&desc) else { continue };
         let Some((texture, size)) = crate::texheap::relocate(host, old) else {
+            let was_oom = crate::texheap::take_last_relocate_oom();
             refused += 1;
             COMPACTED[3].fetch_add(1, Relaxed);
-            let kind = maintenance::classify_refusal(g.bytes, sparse_free, crate::heaps::device_lost());
-            newly_refused.push((Arc::as_ptr(&g.hosted) as usize, kind));
+            let key = Arc::as_ptr(&g.hosted) as usize;
+            if was_oom {
+                oom_refused.push(key);
+            } else {
+                let kind = maintenance::classify_refusal(g.bytes, sparse_free, crate::heaps::device_lost());
+                newly_refused.push((key, kind));
+            }
             continue;
         };
         if bytes.saturating_add(size) > most_bytes && !placed.is_empty() {
@@ -5620,7 +5799,10 @@ fn place_moves_with_free(
     if refused > 0 {
         PENDING_PASS_REFUSED.fetch_add(refused, Relaxed);
     }
-    if !newly_refused.is_empty() || PENDING_CLEAR_REFUSALS.load(std::sync::atomic::Ordering::Acquire) {
+    if !newly_refused.is_empty()
+        || !oom_refused.is_empty()
+        || PENDING_CLEAR_REFUSALS.load(std::sync::atomic::Ordering::Acquire)
+    {
         let mut guard = COMPACT_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
         let rf = guard.get_or_insert_with(Refusals::default);
         if PENDING_CLEAR_REFUSALS.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -5628,6 +5810,12 @@ fn place_moves_with_free(
         }
         for (key, kind) in newly_refused {
             rf.record_kind(key, frame, kind);
+        }
+        if !oom_refused.is_empty() {
+            let now = std::time::Instant::now();
+            for key in oom_refused {
+                rf.record_oom(key, now);
+            }
         }
     }
     placed
@@ -5663,6 +5851,7 @@ fn stage_compact_copies(placed: Vec<PlacedMove>) -> (Vec<Arc<Hosted>>, usize) {
     }
     let mut in_flight = in_flight_compact_keys();
     let mut stale = Vec::new();
+    let mut retire_old = Vec::new();
     let mut copy_ops = Vec::new();
     let mut to_stage = Vec::new();
     let frame = crate::frame::current();
@@ -5679,6 +5868,25 @@ fn stage_compact_copies(placed: Vec<PlacedMove>) -> (Vec<Arc<Hosted>>, usize) {
                 stale.push(p.new);
                 continue;
             }
+            let copied = p.subresources > 0;
+            if !copied {
+                // Legacy non-virtual `!copied` fallback move (`121-cointosser` `t.made` rule):
+                // swap `r.shown` / `m.store.by_name` immediately so subsequent uploads fill
+                // the newest placement without waiting for an empty copy list.
+                for &handle in &p.handles {
+                    let Ok(r) = record_in(&mut m.slots, handle) else { continue };
+                    let Some((first, shape, _)) = r.shown.clone() else { continue };
+                    exchange(handle, r, first, shape.clone(), p.new.clone(), Vec::new());
+                    r.shown = Some((first, shape, p.new.clone()));
+                }
+                if let Some(s) = p.name.and_then(|name| m.store.by_name.get_mut(&name))
+                    && Arc::ptr_eq(&s.hosted, &p.old)
+                {
+                    s.hosted = p.new;
+                }
+                retire_old.push(p.old);
+                continue;
+            }
             in_flight.insert(old_key);
             copy_ops.push(Op::Copy {
                 from: p.old.clone(),
@@ -5686,8 +5894,11 @@ fn stage_compact_copies(placed: Vec<PlacedMove>) -> (Vec<Arc<Hosted>>, usize) {
                 subresources: (0..p.subresources).map(|i| (i, i)).collect(),
                 compact: true,
             });
-            to_stage.push(PendingCompactSwap { placed: p, staged_frame: frame });
+            to_stage.push(PendingCompactSwap { placed: p, staged_frame: frame, copied });
         }
+    }
+    if !retire_old.is_empty() {
+        crate::host::reap_now(0, retire_old);
     }
     let staged = to_stage.len();
     if !stale.is_empty() {
@@ -5729,6 +5940,10 @@ fn drain_completed_compact_swaps() -> usize {
         let mut expired = Vec::new();
         let mut keep = Vec::with_capacity(pending.len());
         for entry in pending.drain(..) {
+            if !entry.copied {
+                ready.push(entry);
+                continue;
+            }
             match classify_pending_compact_swap(
                 entry.placed.new.sent_submission(),
                 finished,
@@ -5969,6 +6184,54 @@ mod compaction_and_burst_tests {
             compaction_place_budget(Duration::from_millis(2), Duration::from_millis(3), true),
             Some(Duration::ZERO)
         );
+    }
+
+    #[test]
+    fn copy_stream_flight_cap_defaults_to_three_and_paces_waits() {
+        assert_eq!(super::parse_copy_stream_max_flying(None), 3);
+        assert_eq!(super::parse_copy_stream_max_flying(Some("")), 3);
+        assert_eq!(super::parse_copy_stream_max_flying(Some("0")), 0);
+        assert_eq!(super::parse_copy_stream_max_flying(Some("5")), 5);
+        assert_eq!(super::parse_copy_stream_max_flying(Some("bad")), 3);
+
+        let before = super::copy_stream_flying_waits();
+        let mut cap = super::CopyStreamFlightCap::new(3);
+        assert!(cap.try_submit());
+        assert!(cap.try_submit());
+        assert!(cap.try_submit());
+        assert!(!cap.try_submit());
+        assert_eq!(super::copy_stream_flying_waits(), before + 1);
+        cap.landed(1);
+        assert!(cap.try_submit());
+
+        let mut uncapped = super::CopyStreamFlightCap::new(0);
+        for _ in 0..8 {
+            assert!(uncapped.try_submit());
+        }
+    }
+
+    #[test]
+    fn compact_oom_backoff_waits_ten_seconds_and_tracker_handles_uncopied_double_moves() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut oom = super::CompactOomBackoff::default();
+        oom.schedule(0x1234, t0);
+        assert!(oom.is_cooling(0x1234, t0 + Duration::from_secs(9)));
+        oom.drain_due(t0 + Duration::from_secs(9));
+        assert!(oom.is_cooling(0x1234, t0 + Duration::from_secs(9)));
+        oom.drain_due(t0 + Duration::from_secs(10));
+        assert!(!oom.is_cooling(0x1234, t0 + Duration::from_secs(10)));
+
+        // Legacy `!copied` move updates `made` immediately; double-move ignores stale first landing.
+        let mut tracker = super::FallbackMadeTracker::new(10u32);
+        let g1 = tracker.begin_move(20, false);
+        assert_eq!(tracker.made, 20);
+        let g2 = tracker.begin_move(30, true);
+        assert_eq!(tracker.made, 20);
+        assert!(!tracker.complete_move(g1, 20));
+        assert_eq!(tracker.made, 20);
+        assert!(tracker.complete_move(g2, 30));
+        assert_eq!(tracker.made, 30);
     }
 }
 
