@@ -118,6 +118,65 @@ pub(crate) fn with_revert_mask<R>(mask: u32, f: impl FnOnce() -> R) -> R {
 
 #[cfg(test)]
 thread_local! {
+    static TEST_REVERT_MAGIC_DIV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_REVERT_MAGIC_DIV` (default ON; `0`/`off`/`false`/`no` disables magic-mul
+/// constant `UDiv`/`URem` reverting for `shader_ab ~b` isolation).
+fn revert_magic_div_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_REVERT_MAGIC_DIV.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_REVERT_MAGIC_DIV")
+                .ok()
+                .as_deref()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// Exact `09-darner fe40dc72` proof for `high(a * m) >> s == a / d` across all `a in 0..=u32::MAX`.
+/// With `whole = 2^(32+s)` and `d = ceil(whole / m)`, let `over = m * d - whole`.
+/// For any `a = q * d + r` (`0 <= r < d`), `q * over + r * m < whole` holds whenever
+/// `over * u32::MAX < whole`.
+fn magic_div_exact(m: u32, s: u32) -> Option<u32> {
+    if !(1..=31).contains(&s) || m < 2 || m.is_power_of_two() {
+        return None;
+    }
+    let whole = 1u128 << (32 + s);
+    let d = whole.div_ceil(u128::from(m));
+    if d < 2 || d > u128::from(u32::MAX) {
+        return None;
+    }
+    let over = u128::from(m) * d - whole;
+    (over * u128::from(u32::MAX) < whole).then_some(d as u32)
+}
+
+/// Exact Granlund-Montgomery add-shift proof for
+/// `(((a - high(a * m)) >> 1) + high(a * m)) >> s == a / d` across all `a in 0..=u32::MAX`
+/// (covers divisors such as `d = 7` where `ceil(2^(32+s)/d)` overflows `u32`).
+fn magic_add_shift_div_exact(m: u32, s: u32) -> Option<u32> {
+    if !(1..=31).contains(&s) || m == 0 {
+        return None;
+    }
+    let m_ext = (1u128 << 32) + u128::from(m);
+    let whole = 1u128 << (33 + s);
+    let d = whole.div_ceil(m_ext);
+    if d < 2 || d > u128::from(u32::MAX) {
+        return None;
+    }
+    let over = m_ext * d - whole;
+    (over * u128::from(u32::MAX) < whole).then_some(d as u32)
+}
+
+#[cfg(test)]
+thread_local! {
     /// Sites reverted on this thread: quotients, remainders, clamps, medians skipped for zero
     /// bounds on unordered-zero hosts, masks, bounds, divides skipped for non-uniform divisor,
     /// and waterfalls collapsed.
@@ -849,8 +908,18 @@ impl Module {
     }
 
     /// Rule 1: reciprocal divide quotients and remainders back to `udiv` / `urem` (with zero-divisor
-    /// guard matching the console's `q = x == 0 ? 2 : x + 1`, `r = x` for dynamic divisors).
+    /// guard matching the console's `q = x == 0 ? 2 : x + 1`, `r = x` for dynamic divisors), plus
+    /// exact magic-mul constant `UDiv`/`URem` reverting (`09-darner fe40dc72`,
+    /// `LARP_REVERT_MAGIC_DIV`, default ON).
     pub(super) fn revert_udiv(&mut self) -> bool {
+        let mut changed = self.revert_reciprocal_udiv();
+        if revert_magic_div_enabled() && !self.blocks.is_empty() {
+            changed |= self.revert_magic_udiv_and_urem();
+        }
+        changed
+    }
+
+    fn revert_reciprocal_udiv(&mut self) -> bool {
         let scale = (0..self.consts.len() as u32)
             .any(|k| self.rv_float_bits(V::Const(k)) == Some(RCP_SCALE));
         if !scale || self.blocks.is_empty() {
@@ -922,6 +991,228 @@ impl Module {
             self.insts[i as usize].op = Op::Select(by_zero, console, divided);
         }
         true
+    }
+
+    /// Matches unsigned 32x32->64 high half with one non-constant `i32` operand and one `u32`
+    /// constant multiplier `m`, without requiring `m` to exist as a separate `i32` constant.
+    fn rv_umulh_magic(&self, v: V) -> Option<(V, u32)> {
+        let v = self.rv_plain(v);
+        let V::Inst(i) = v else { return None };
+        if !self.rv_is_i32(v) {
+            return None;
+        }
+        let pair_const = |x: V, y: V| -> Option<(V, u32)> {
+            if let Some((32, m)) = self.int_k(y)
+                && self.int_k(x).is_none()
+            {
+                return Some((self.rv_plain(x), m as u32));
+            }
+            if let Some((32, m)) = self.int_k(x)
+                && self.int_k(y).is_none()
+            {
+                return Some((self.rv_plain(y), m as u32));
+            }
+            None
+        };
+        if let Op::Extract(prod, 0) = self.insts[i as usize].op
+            && let Some((UMUL_HI, &[a, b])) = self.rv_dx(prod, "dx.op.binaryWithTwoOuts.i32")
+            && self.rv_is_i32(a)
+            && self.rv_is_i32(b)
+        {
+            return pair_const(a, b);
+        }
+        let Op::Cast(Cast::Trunc, high) = self.insts[i as usize].op else {
+            return None;
+        };
+        let V::Inst(h) = high else { return None };
+        let Op::Bin(Bin::LShr, product, by) = self.insts[h as usize].op else {
+            return None;
+        };
+        if !matches!(
+            self.types[self.insts[h as usize].ty.0 as usize],
+            TypeDef::Int(64)
+        ) || self.int_k(by) != Some((64, 32))
+        {
+            return None;
+        }
+        let V::Inst(p) = product else { return None };
+        let Op::Bin(Bin::Mul, a, b) = self.insts[p as usize].op else {
+            return None;
+        };
+        let as_k32 = |x: V| -> Option<u32> {
+            if let Some((64, k)) = self.int_k(x) {
+                return u32::try_from(k).ok();
+            }
+            let V::Inst(xi) = x else { return None };
+            let Op::Cast(Cast::ZExt, y) = self.insts[xi as usize].op else {
+                return None;
+            };
+            self.int_k(y)
+                .and_then(|(bits, k)| (bits == 32).then_some(k as u32))
+        };
+        let as_var = |x: V| -> Option<V> {
+            let V::Inst(xi) = x else { return None };
+            let Op::Cast(Cast::ZExt, y) = self.insts[xi as usize].op else {
+                return None;
+            };
+            (self.rv_is_i32(y) && self.int_k(y).is_none()).then(|| self.rv_plain(y))
+        };
+        if let (Some(va), Some(m)) = (as_var(a), as_k32(b)) {
+            Some((va, m))
+        } else if let (Some(vb), Some(m)) = (as_var(b), as_k32(a)) {
+            Some((vb, m))
+        } else {
+            None
+        }
+    }
+
+    fn rv_match_magic_div(&self, i: u32) -> Option<(V, u32)> {
+        if !self.rv_is_i32(V::Inst(i)) {
+            return None;
+        }
+        let Op::Bin(Bin::LShr, inner, s_v) = self.insts[i as usize].op else {
+            return None;
+        };
+        let Some((32, s)) = self.int_k(s_v) else {
+            return None;
+        };
+        let s = s as u32;
+        if let Some((a, m)) = self.rv_umulh_magic(inner)
+            && let Some(d) = magic_div_exact(m, s)
+        {
+            return Some((a, d));
+        }
+        // Granlund-Montgomery add-shift: (((a - t) >> 1) + t) >> s where t = umulh(a, m).
+        let (x, y) = self.rv_int_bin(inner, Bin::Add)?;
+        for (shifted_diff, t) in [(x, y), (y, x)] {
+            let (a, m) = match self.rv_umulh_magic(t) {
+                Some(pair) => pair,
+                None => continue,
+            };
+            let (diff, one) = match self.rv_int_bin(shifted_diff, Bin::LShr) {
+                Some(pair) => pair,
+                None => continue,
+            };
+            if self.int_k(one) != Some((32, 1)) {
+                continue;
+            }
+            let (da, dt) = match self.rv_int_bin(diff, Bin::Sub) {
+                Some(pair) => pair,
+                None => continue,
+            };
+            if da == a
+                && dt == self.rv_plain(t)
+                && let Some(d) = magic_add_shift_div_exact(m, s)
+            {
+                return Some((a, d));
+            }
+        }
+        None
+    }
+
+    fn revert_magic_udiv_and_urem(&mut self) -> bool {
+        let reached = self.reached();
+        let mut div_plans: Vec<(u32, V, u32)> = Vec::new();
+        for (b, block) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &block.body {
+                if let Some((a, d)) = self.rv_match_magic_div(i) {
+                    div_plans.push((i, a, d));
+                }
+            }
+        }
+        let mut changed = !div_plans.is_empty();
+        for (i, a, d) in div_plans {
+            let d_val = self.i32(d);
+            self.insts[i as usize].op = Op::Bin(Bin::UDiv, a, d_val);
+            count(0);
+        }
+
+        // Fold `a - q * d` (and `a + q * (-d)`) -> `URem(a, d)` when `q = UDiv(a, d)` and
+        // neither `q` nor `q * d` has any other reader.
+        let mut uses = vec![0u32; self.insts.len()];
+        for block in &self.blocks {
+            for &i in block.phis.iter().chain(&block.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] = uses[u as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(u), _, _)) = block.term {
+                uses[u as usize] = uses[u as usize].saturating_add(1);
+            }
+        }
+        let mut rem_plans: Vec<(u32, V, V)> = Vec::new();
+        for (b, block) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &block.body {
+                if !self.rv_is_i32(V::Inst(i)) {
+                    continue;
+                }
+                let match_prod = |a: V, prod_v: V, negated: bool| -> Option<(V, V)> {
+                    let V::Inst(prod_id) = self.rv_plain(prod_v) else {
+                        return None;
+                    };
+                    if prod_id == i || uses[prod_id as usize] != 1 {
+                        return None;
+                    }
+                    let (p0, p1) = self.rv_int_bin(V::Inst(prod_id), Bin::Mul)?;
+                    for (qv, kv) in [(p0, p1), (p1, p0)] {
+                        let V::Inst(qid) = self.rv_plain(qv) else {
+                            continue;
+                        };
+                        if qid == i || qid == prod_id || uses[qid as usize] != 1 {
+                            continue;
+                        }
+                        let Some(&Op::Bin(Bin::UDiv, qa, qd)) = self.rv_op(V::Inst(qid)) else {
+                            continue;
+                        };
+                        if self.rv_plain(qa) != self.rv_plain(a) {
+                            continue;
+                        }
+                        let (Some((32, dk)), Some((32, fk))) = (self.int_k(qd), self.int_k(kv))
+                        else {
+                            continue;
+                        };
+                        let d32 = dk as u32;
+                        let f32_k = fk as u32;
+                        let ok = d32 != 0
+                            && if negated {
+                                f32_k.wrapping_neg() == d32
+                            } else {
+                                f32_k == d32
+                            };
+                        if ok {
+                            return Some((self.rv_plain(a), qd));
+                        }
+                    }
+                    None
+                };
+                let matched = match &self.insts[i as usize].op {
+                    Op::Bin(Bin::Sub, a, prod) => match_prod(*a, *prod, false),
+                    Op::Bin(Bin::Add, x, y) => {
+                        match_prod(*x, *y, true).or_else(|| match_prod(*y, *x, true))
+                    }
+                    _ => None,
+                };
+                if let Some((a, d_val)) = matched {
+                    rem_plans.push((i, a, d_val));
+                }
+            }
+        }
+        if !rem_plans.is_empty() {
+            changed = true;
+            for (i, a, d_val) in rem_plans {
+                self.insts[i as usize].op = Op::Bin(Bin::URem, a, d_val);
+                count(1);
+            }
+        }
+        changed
     }
 
     fn rv_bits(&self, mut v: V) -> V {
@@ -2115,6 +2406,110 @@ mod tests {
                 k.m.verify().expect("valid SSA after revert_udiv");
             }
         }
+    }
+
+    #[test]
+    fn reverts_magic_mul_udiv_and_urem_with_exact_edge_divisors() {
+        // Verify exact mathematical validity across boundary inputs for 3, 5, 7, 10, 255, u32::MAX.
+        let samples = [
+            0u32,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            254,
+            255,
+            256,
+            65_535,
+            1_000_000,
+            u32::MAX / 2,
+            u32::MAX / 2 + 1,
+            u32::MAX - 256,
+            u32::MAX - 7,
+            u32::MAX - 2,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        for (m, s, want_d) in [
+            (0xAAAA_AAABu32, 1u32, 3u32),
+            (0xCCCC_CCCD, 2, 5),
+            (0xCCCC_CCCD, 3, 10),
+            (0x8080_8081, 7, 255),
+            (0x8000_0001, 31, u32::MAX),
+        ] {
+            assert_eq!(magic_div_exact(m, s), Some(want_d));
+            for &a in &samples {
+                let hi = ((u64::from(a) * u64::from(m)) >> 32) as u32;
+                assert_eq!(hi >> s, a / want_d, "d={want_d} a={a}");
+            }
+        }
+        // `d = 7` via Granlund-Montgomery add-shift (`M = 0x2492_4925`, `s = 2`).
+        assert_eq!(magic_add_shift_div_exact(0x2492_4925, 2), Some(7));
+        for &a in &samples {
+            let t = ((u64::from(a) * 0x2492_4925u64) >> 32) as u32;
+            let q = (((a.wrapping_sub(t)) >> 1).wrapping_add(t)) >> 2;
+            assert_eq!(q, a / 7, "d=7 a={a}");
+        }
+        // Reject invalid multiplier for `d = 7` direct form (overflows for large `a`).
+        assert_eq!(magic_div_exact(0x9249_2493, 2), None);
+
+        // Verify IR rewrites for both `two_outs` and 64-bit `mul` forms, plus `a - q * d -> URem`.
+        for two_outs in [true, false] {
+            let mut k = kit();
+            let zero = k.m.i32(0);
+            let x = k.m.call(k.b, k.reads, vec![zero, zero]);
+            let m3 = k.m.i32(0xAAAA_AAAB);
+            let hi3 = build_umulh(&mut k, x, m3, two_outs);
+            let c1 = k.m.i32(1);
+            let q3 = k.m.bin(k.b, Bin::LShr, hi3, c1);
+            let d3 = k.m.i32(3);
+            let prod3 = k.m.bin(k.b, Bin::Mul, q3, d3);
+            let r3 = k.m.bin(k.b, Bin::Sub, x, prod3);
+            // Also `d = 7` add-shift in the same block.
+            let m7 = k.m.i32(0x2492_4925);
+            let t7 = build_umulh(&mut k, x, m7, two_outs);
+            let diff7 = k.m.bin(k.b, Bin::Sub, x, t7);
+            let half7 = k.m.bin(k.b, Bin::LShr, diff7, c1);
+            let sum7 = k.m.bin(k.b, Bin::Add, half7, t7);
+            let c2 = k.m.i32(2);
+            let q7 = k.m.bin(k.b, Bin::LShr, sum7, c2);
+            k.m.call(k.b, k.writes, vec![r3, q7]);
+            k.m.terminate(k.b, Term::Ret);
+            let prev = TEST_REVERT_MAGIC_DIV.replace(Some(true));
+            let changed = k.m.revert_udiv();
+            TEST_REVERT_MAGIC_DIV.set(prev);
+            assert!(changed, "two_outs={two_outs}");
+            let has_urem3 = k.m.blocks[k.b].body.iter().any(|&id| {
+                matches!(k.m.insts[id as usize].op, Op::Bin(Bin::URem, a, d) if a == x && k.m.int_k(d) == Some((32, 3)))
+            });
+            let has_udiv7 = k.m.blocks[k.b].body.iter().any(|&id| {
+                matches!(k.m.insts[id as usize].op, Op::Bin(Bin::UDiv, a, d) if a == x && k.m.int_k(d) == Some((32, 7)))
+            });
+            assert!(has_urem3 && has_udiv7, "two_outs={two_outs}");
+            k.m.verify().expect("valid SSA after magic udiv/urem");
+        }
+
+        // Kill-switch `LARP_REVERT_MAGIC_DIV=0` leaves magic-mul intact.
+        let mut k = kit();
+        let zero = k.m.i32(0);
+        let x = k.m.call(k.b, k.reads, vec![zero, zero]);
+        let m5 = k.m.i32(0xCCCC_CCCD);
+        let hi5 = build_umulh(&mut k, x, m5, true);
+        let c2 = k.m.i32(2);
+        let q5 = k.m.bin(k.b, Bin::LShr, hi5, c2);
+        k.m.call(k.b, k.writes, vec![zero, q5]);
+        k.m.terminate(k.b, Term::Ret);
+        let prev = TEST_REVERT_MAGIC_DIV.replace(Some(false));
+        let changed = k.m.revert_udiv();
+        TEST_REVERT_MAGIC_DIV.set(prev);
+        assert!(!changed);
     }
 
     #[test]

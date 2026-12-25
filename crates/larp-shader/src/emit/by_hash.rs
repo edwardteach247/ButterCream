@@ -1480,6 +1480,20 @@ pub(crate) const FIRE_LIST_ROUNDS: u32 = 64;
 /// (`05-larp-dilih feee6b6`, `W12D-3`).
 const LOOP_LIMITS: &[(u64, u32)] = include!("by_hash/loop_limits.rs");
 
+/// Six particle-on-model compute shaders whose group-memory work-stealing loops stall to the
+/// 4096-round cap in 1-7% of walks (`121-cointosser` `CT-B5`, `by_hash.rs:1131-1136`,
+/// GPL-3.0-or-later; `LARP_CT_B5_LOOP_CAP`, default ON, `=0` kill-switch).
+const CT_B5_PARTICLE_LISTS: &[u64] = &[
+    0x18d9_57e6_2926_ed3e,
+    0x407e_ca66_9212_d400,
+    0x57f1_b81d_e55c_2842,
+    0x5e3d_d99e_0f06_7aee,
+    0x9fe7_1156_6bec_0d0a,
+    0xae0d_eeaf_e219_c15c,
+];
+/// Round cap for [`CT_B5_PARTICLE_LISTS`] (`tag 51` digest).
+pub(crate) const CT_B5_LOOP_ROUNDS: u32 = 256;
+
 /// Six ray-traced reflection V-buffer programs whose post-walk loop latches stay unfolded on
 /// AMD to avoid RDNA 3 `amdxc64.dll+0xe6c340` crashes (`05-larp-dilih eec2485`, `W12D-3`).
 const LATCHES_KEPT: &[u64] = include!("by_hash/latches_kept.rs");
@@ -1519,6 +1533,34 @@ thread_local! {
     /// For tests on this thread: [`submerged_volume_columns_enabled`] whatever the environment says.
     static TEST_SUBMERGED_VOLUME_COLUMNS: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`ct_b5_loop_cap_enabled`] whatever the environment says.
+    static TEST_CT_B5_LOOP_CAP: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_CT_B5_LOOP_CAP` (default ON; `0`/`off`/`false`/`no` disables the 256-round cap on
+/// [`CT_B5_PARTICLE_LISTS`] for `shader_ab ~b` / Explosion burst verification).
+fn ct_b5_loop_cap_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CT_B5_LOOP_CAP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_CT_B5_LOOP_CAP")
+                .ok()
+                .as_deref()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// Particle-on-model loop round cap for program `h` (`CT-B5`, `LARP_CT_B5_LOOP_CAP`).
+pub(crate) fn ct_b5_loop_cap_of(h: u64) -> Option<u32> {
+    (ct_b5_loop_cap_enabled() && CT_B5_PARTICLE_LISTS.contains(&h)).then_some(CT_B5_LOOP_ROUNDS)
 }
 
 /// `LARP_DECAL_WHOLE` (read once; off unless `1`/`on`/`true`/`yes`): see [`DECAL_RESOLVE`].
@@ -1562,9 +1604,14 @@ pub(crate) fn fire_list_limit_of(h: u64) -> Option<u32> {
     FIRE_LISTS.contains(&h).then_some(FIRE_LIST_ROUNDS)
 }
 
-/// Raised compute loop iteration cap for program `h`, if it is in [`LOOP_LIMITS`].
+/// Raised compute loop iteration cap for program `h`, if it is in [`LOOP_LIMITS`] or
+/// [`CT_B5_PARTICLE_LISTS`] (when `LARP_CT_B5_LOOP_CAP` is enabled).
 pub(crate) fn loop_limit_of(h: u64) -> Option<u32> {
-    LOOP_LIMITS.iter().find(|e| e.0 == h).map(|e| e.1)
+    LOOP_LIMITS
+        .iter()
+        .find(|e| e.0 == h)
+        .map(|e| e.1)
+        .or_else(|| ct_b5_loop_cap_of(h))
 }
 
 /// Per-program loop iteration cap override for `h`: checks [`FIRE_LISTS`] (`64`) first, then
@@ -2378,6 +2425,7 @@ mod loops_open_tests {
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
             ("FIRE_LISTS", FIRE_LISTS.to_vec()),
             ("LOOP_LIMITS", LOOP_LIMITS.iter().map(|e| e.0).collect()),
+            ("CT_B5_PARTICLE_LISTS", CT_B5_PARTICLE_LISTS.to_vec()),
             ("LATCHES_KEPT", LATCHES_KEPT.to_vec()),
             ("PROFILES", profiles),
         ];
@@ -2771,6 +2819,32 @@ mod w12d3_by_hash_tests {
             rules_for_with_phone(LOOP_LIMITS[0].0, &[], Rules::default(), None, None, 0),
             NO_RULES
         );
+    }
+
+    #[test]
+    fn ct_b5_particle_lists_expose_256_round_cap_and_kill_switch() {
+        let prev = TEST_CT_B5_LOOP_CAP.replace(Some(true));
+        assert_eq!(CT_B5_PARTICLE_LISTS.len(), 6);
+        for &h in CT_B5_PARTICLE_LISTS {
+            assert_eq!(ct_b5_loop_cap_of(h), Some(CT_B5_LOOP_ROUNDS), "{h:016x}");
+            assert_eq!(loop_limit_of(h), Some(256), "{h:016x}");
+            assert_eq!(own_loop_limit(h), Some(256), "{h:016x}");
+            assert_ne!(
+                rules_for_with_phone(h, &[], Rules::default(), None, None, 0),
+                NO_RULES,
+                "CT-B5 shader {h:016x} must carry tag 51 digest"
+            );
+            let _g = enter_hash(h);
+            assert_eq!(current_loop_limit(), Some(256), "{h:016x}");
+        }
+        TEST_CT_B5_LOOP_CAP.set(Some(false));
+        for &h in CT_B5_PARTICLE_LISTS {
+            assert_eq!(ct_b5_loop_cap_of(h), None, "{h:016x}");
+            assert_eq!(loop_limit_of(h), None, "{h:016x}");
+            let _g = enter_hash(h);
+            assert_eq!(current_loop_limit(), None, "{h:016x}");
+        }
+        TEST_CT_B5_LOOP_CAP.set(prev);
     }
 
     #[test]

@@ -1523,7 +1523,10 @@ pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Opt
                 let res = crate::resource::track(p, &native.layout, native.stage, Some(&st))
                     .ok()
                     .unwrap_or_default();
-                let lifted = bvh_lift::discover_sites(p, &st, &res);
+                let lifted: Vec<Site> = bvh_lift::discover_lifted_sites(p, &st, &res)
+                    .into_iter()
+                    .map(|l| l.site)
+                    .collect();
                 let report = bvh_lift::parity_report(entry.sites, &lifted);
                 let status = if lifted.is_empty() {
                     "empty"
@@ -1531,6 +1534,7 @@ pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Opt
                     match check_all_dynamic(&lifted, native, p) {
                         Ok(_) => "verified",
                         Err(ref why) => {
+                            bvh_lift::note_reject_verify();
                             note(hash, &format!("auto-bvh-lift parity verify failed: {why}"));
                             "rejected"
                         }
@@ -1565,7 +1569,10 @@ pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Opt
     let discovered: Vec<Site> = lifted.iter().map(|l| l.site.clone()).collect();
     let mut plan = match check_all_dynamic(&discovered, native, p) {
         Ok(plan) => plan,
-        Err(why) => return Some(Err(format!("auto-bvh-lift: {why}"))),
+        Err(why) => {
+            bvh_lift::note_reject_verify();
+            return Some(Err(format!("auto-bvh-lift: {why}")));
+        }
     };
     let views = program_views(&discovered);
     let mut wave64_n = 0usize;

@@ -327,6 +327,22 @@ static STAT_LANE_FLAGS_LIFTED: AtomicU64 = AtomicU64::new(0);
 static STAT_RAY_SGPR_LIFTED: AtomicU64 = AtomicU64::new(0);
 static STAT_MASK_SGPR_LIFTED: AtomicU64 = AtomicU64::new(0);
 static STAT_EXTENDED_FIELDS_LIFTED: AtomicU64 = AtomicU64::new(0);
+static STAT_REJECT_REGION: AtomicU64 = AtomicU64::new(0);
+static STAT_REJECT_RAY: AtomicU64 = AtomicU64::new(0);
+static STAT_REJECT_VIEW: AtomicU64 = AtomicU64::new(0);
+static STAT_REJECT_ROOTS: AtomicU64 = AtomicU64::new(0);
+static STAT_REJECT_TMIN: AtomicU64 = AtomicU64::new(0);
+static STAT_REJECT_MASK: AtomicU64 = AtomicU64::new(0);
+static STAT_REJECT_OUTPUTS: AtomicU64 = AtomicU64::new(0);
+static STAT_REJECT_FLAGS: AtomicU64 = AtomicU64::new(0);
+static STAT_REJECT_HEAP_VIEW_ONLY: AtomicU64 = AtomicU64::new(0);
+static STAT_REJECT_VERIFY: AtomicU64 = AtomicU64::new(0);
+
+/// Records a post-discovery verifier rejection (`sites::check_all_dynamic`).
+pub(crate) fn note_reject_verify() {
+    STAT_REJECTED.fetch_add(1, Ordering::Relaxed);
+    STAT_REJECT_VERIFY.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Returns cumulative BVH4/BVH32 sites successfully lifted (`bvh_lifted_count`).
 #[allow(dead_code)]
@@ -355,6 +371,16 @@ pub struct LiftStatsSnapshot {
     pub ray_sgpr_lifted: u64,
     pub mask_sgpr_lifted: u64,
     pub extended_fields_lifted: u64,
+    pub reject_region: u64,
+    pub reject_ray: u64,
+    pub reject_view: u64,
+    pub reject_roots: u64,
+    pub reject_tmin: u64,
+    pub reject_mask: u64,
+    pub reject_outputs: u64,
+    pub reject_flags: u64,
+    pub reject_heap_view_only: u64,
+    pub reject_verify: u64,
 }
 
 /// Returns the cumulative Stage 0 lift counters across all compilations in this process.
@@ -373,6 +399,16 @@ pub fn lift_stats() -> LiftStatsSnapshot {
         ray_sgpr_lifted: STAT_RAY_SGPR_LIFTED.load(Ordering::Relaxed),
         mask_sgpr_lifted: STAT_MASK_SGPR_LIFTED.load(Ordering::Relaxed),
         extended_fields_lifted: STAT_EXTENDED_FIELDS_LIFTED.load(Ordering::Relaxed),
+        reject_region: STAT_REJECT_REGION.load(Ordering::Relaxed),
+        reject_ray: STAT_REJECT_RAY.load(Ordering::Relaxed),
+        reject_view: STAT_REJECT_VIEW.load(Ordering::Relaxed),
+        reject_roots: STAT_REJECT_ROOTS.load(Ordering::Relaxed),
+        reject_tmin: STAT_REJECT_TMIN.load(Ordering::Relaxed),
+        reject_mask: STAT_REJECT_MASK.load(Ordering::Relaxed),
+        reject_outputs: STAT_REJECT_OUTPUTS.load(Ordering::Relaxed),
+        reject_flags: STAT_REJECT_FLAGS.load(Ordering::Relaxed),
+        reject_heap_view_only: STAT_REJECT_HEAP_VIEW_ONLY.load(Ordering::Relaxed),
+        reject_verify: STAT_REJECT_VERIFY.load(Ordering::Relaxed),
     }
 }
 
@@ -447,6 +483,7 @@ pub(crate) fn discover_lifted_sites(
     // requires at least one table-bound structure view slot).
     if !found.is_empty() && found.iter().all(|c| c.site.heap_view()) {
         STAT_REJECTED.fetch_add(found.len() as u64, Ordering::Relaxed);
+        STAT_REJECT_HEAP_VIEW_ONLY.fetch_add(found.len() as u64, Ordering::Relaxed);
         return Vec::new();
     }
 
@@ -3756,16 +3793,31 @@ fn lift_one_test(
     defs: &DefMap,
     test_site: (usize, usize),
 ) -> Option<(CandidateLift, Vec<(usize, usize)>)> {
-    let region = discover_region(p, cfg, test_site)?;
-    let ray = extract_ray_with_sgpr(p, &region, defs)?;
+    let Some(region) = discover_region(p, cfg, test_site) else {
+        STAT_REJECT_REGION.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let Some(ray) = extract_ray_with_sgpr(p, &region, defs) else {
+        STAT_REJECT_RAY.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
     let test_inst = &p.blocks[region.test.0].insts[region.test.1];
-    let dst = extract_bvh_dst(test_inst)?;
-    let (view_off, view_words) = discover_view(p, cfg, defs, res, &region)?;
-    let roots = discover_roots(p, cfg, defs, &region, &view_words)?;
+    let Some(dst) = extract_bvh_dst(test_inst) else {
+        STAT_REJECT_RAY.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let Some((view_off, view_words)) = discover_view(p, cfg, defs, res, &region) else {
+        STAT_REJECT_VIEW.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let Some(roots) = discover_roots(p, cfg, defs, &region, &view_words) else {
+        STAT_REJECT_ROOTS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
     let tv = analyze_tri_values(p, cfg, &region, dst);
     let body = discover_body(p, cfg, defs, &region, &tv);
     let lane_flags = discover_lane_flags(p, cfg, &region, body.as_ref().map(|b| &b.range));
-    let tmin = discover_tmin(
+    let Some(tmin) = discover_tmin(
         p,
         cfg,
         defs,
@@ -3773,12 +3825,23 @@ fn lift_one_test(
         ray,
         &tv,
         body.as_ref().map(|b| &b.range),
-    )?;
-    let (mask_ssa, mask_shifted_24) =
-        discover_mask_ssa(p, cfg, defs, &region, body.as_ref().map(|b| &b.range))?;
-    let (outputs, loads, hit_reg) =
-        classify_outputs_and_loads(p, cfg, defs, &region, ray, &tv, body.as_ref())?;
-    let (flags_ssa, flags_static) = discover_flags_ssa(
+    ) else {
+        STAT_REJECT_TMIN.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let Some((mask_ssa, mask_shifted_24)) =
+        discover_mask_ssa(p, cfg, defs, &region, body.as_ref().map(|b| &b.range))
+    else {
+        STAT_REJECT_MASK.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let Some((outputs, loads, hit_reg)) =
+        classify_outputs_and_loads(p, cfg, defs, &region, ray, &tv, body.as_ref())
+    else {
+        STAT_REJECT_OUTPUTS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let Some((flags_ssa, flags_static)) = discover_flags_ssa(
         p,
         cfg,
         defs,
@@ -3788,7 +3851,10 @@ fn lift_one_test(
         body.as_ref(),
         hit_reg,
         lane_flags,
-    )?;
+    ) else {
+        STAT_REJECT_FLAGS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
 
     let multiblock_body = body.as_ref().is_some_and(|b| b.multiblock);
     let body_site = body.map(|b| Body {
