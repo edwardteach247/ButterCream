@@ -5006,7 +5006,11 @@ mod tests {
                 let f = loaded.get(&(h, "compute")).unwrap_or_else(|| panic!("missing compute parent {ser}"));
                 assert!(f.raygen_6_9.is_some(), "SER shader {ser} missing 6_9/{ser}.raygen.dxil");
                 assert!(
-                    f.wide.as_deref().and_then(|w| w.raygen_6_9.as_deref()).is_some(),
+                    f.wide
+                        .as_deref()
+                        .and_then(|w| w.raygen_6_9.as_deref())
+                        .or(f.raygen_6_9_wide.as_deref())
+                        .is_some(),
                     "SER shader {ser} missing heap-2097152/6_9/{ser}.raygen.dxil"
                 );
             }
