@@ -617,9 +617,13 @@ pub const SETTINGS: &[Setting] = &[
             c("72", 72.0),
             c("90", 90.0),
             c("92", 92.0),
+            c("116", 116.0),
             c("120", 120.0),
+            c("138", 138.0),
             c("144", 144.0),
+            c("158", 158.0),
             c("165", 165.0),
+            c("224", 224.0),
             c("240", 240.0),
             c("uncapped", 1000.0),
         ],
@@ -1236,9 +1240,13 @@ pub const SETTINGS: &[Setting] = &[
             c("auto", -1.0),
             c("60", 60.0),
             c("90", 90.0),
+            c("116", 116.0),
             c("120", 120.0),
+            c("138", 138.0),
             c("144", 144.0),
+            c("158", 158.0),
             c("165", 165.0),
+            c("224", 224.0),
             c("240", 240.0),
         ],
         when: When::Start("the frame cap is initialised once before the first present"),
@@ -1581,7 +1589,7 @@ pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     SettingDef { key: "language", env: "LARP_LANGUAGE", store: SettingStore::SettingsIni, default: "auto", domain: "en|de|fr|pl|tr|zh-CN|zh-TW|es|pt-BR", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_core::i18n" },
     SettingDef { key: "resolution", env: "LARP_RESOLUTION", store: SettingStore::SettingsIni, default: "title", domain: "7680x1440|5760x1080|5120x2880|5120x2160|3840x2400|3840x2160|3840x1200|3440x1440|3200x2000|3200x1800|2880x1800|2560x1600|2560x1440|1920x1200|1920x1080|1680x1050|1664x936|1280x800|1280x720|1024x576|960x540", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Display", consumer_id: "title::settings_block+0x654/0x658" },
-    SettingDef { key: "frame_rate", env: "LARP_FRAME_RATE", store: SettingStore::SettingsIni, default: "title", domain: "30|40|60|72|90|92|120|144|165|240|uncapped", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "title::settings_block+0x660" },
+    SettingDef { key: "frame_rate", env: "LARP_FRAME_RATE", store: SettingStore::SettingsIni, default: "title", domain: "30|40|60|72|90|92|116|120|138|144|158|165|224|240|uncapped", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "title::settings_block+0x660" },
     SettingDef { key: "upscaler", env: "LARP_UPSCALER", store: SettingStore::SettingsIni, default: "DLSS where the card has it, else FSR", domain: "off|dlss|fsr|dittosr|dlss-rr|xess", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::dlss" },
     SettingDef { key: "fsr_version", env: "LARP_FSR_VERSION", store: SettingStore::SettingsIni, default: "auto", domain: "fsr3|fsr4|cyboman_exact|cyboman_lite_exact", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::fsr" },
     SettingDef { key: "upscaler_mode", env: "LARP_UPSCALER_SCALE", store: SettingStore::SettingsIni, default: "performance", domain: "native|ultra quality|quality|balanced|performance|ultra performance", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp::run::fsr_render_size" },
@@ -1631,7 +1639,7 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     SettingDef { key: "fov_first_vehicle", env: "", store: SettingStore::SettingsIni, default: "title", domain: "80|85|90|95|100|105|110|115|120", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_hle::fov" },
     SettingDef { key: "exit_game", env: "LARP_EXIT_GAME", store: SettingStore::SettingsIni, default: "off", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_hle::exitgame" },
     SettingDef { key: "ds_trigger_strength", env: "LARP_DS_TRIGGER_STRENGTH", store: SettingStore::SettingsIni, default: "100%", domain: "25%|50%|75%|100%", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::modules::gameinput::playstation" },
-    SettingDef { key: "frame_cap", env: "LARP_FRAME_CAP", store: SettingStore::SettingsIni, default: "off", domain: "off|auto|60|90|120|144|165|240", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::framecap" },
+    SettingDef { key: "frame_cap", env: "LARP_FRAME_CAP", store: SettingStore::SettingsIni, default: "off", domain: "off|auto|60|90|116|120|138|144|158|165|224|240", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::framecap" },
     SettingDef { key: "frame_pacing", env: "LARP_FRAME_PACING", store: SettingStore::SettingsIni, default: "cap", domain: "cap|smooth", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::framecap" },
     SettingDef { key: "draw_scale", env: "LARP_DRAW_SCALE", store: SettingStore::SettingsIni, default: "100%", domain: "20%|30%|40%|50%|60%|70%|80%|90%|100%|125%|150%", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_hle::settings::apply_draw_scale" },
     SettingDef { key: "crowd_density", env: "LARP_CROWD_DENSITY", store: SettingStore::SettingsIni, default: "100%", domain: "0%|10%|25%|40%|50%|65%|75%|85%|100%|125%|150%", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_hle::population" },
@@ -2363,5 +2371,36 @@ mod level_tests {
         let mut escaped = String::new();
         super::push_json_str(&mut escaped, "a\"b\\c\n\t\x01");
         assert_eq!(escaped, "\"a\\\"b\\\\c\\n\\t\\u0001\"");
+    }
+
+    #[test]
+    fn vrr_sub_refresh_fps_caps_present_in_settings_and_schema() {
+        // Formula from FN2-P0.9 / 09-darner: r - r*r/3600 for 120/144/165/240 Hz
+        // (116.0, 138.24, 157.44 -> 158, 224.0).
+        let caps = [116u32, 138, 158, 224];
+        let rates = [120.0f64, 144.0, 165.0, 240.0];
+        for (rate, cap) in rates.into_iter().zip(caps) {
+            let exact = rate - (rate * rate) / 3600.0;
+            assert!((exact - f64::from(cap)).abs() < 1.0, "{rate} Hz -> {exact} vs {cap}");
+        }
+        for key in ["frame_rate", "frame_cap"] {
+            let setting = SETTINGS
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("missing setting `{key}`"));
+            let schema = super::setting_def(key).unwrap();
+            for cap in caps {
+                let text = cap.to_string();
+                assert!(
+                    setting.choices.iter().any(|c| c.text == text && c.value == f64::from(cap)),
+                    "{key} missing VRR cap {text}"
+                );
+                assert!(
+                    schema.domain.split('|').any(|d| d == text),
+                    "{key} schema domain missing VRR cap {text}: {}",
+                    schema.domain
+                );
+            }
+        }
     }
 }

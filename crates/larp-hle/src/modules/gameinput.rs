@@ -125,6 +125,9 @@ static USB_OVER_BT_PREEMPTS: AtomicU64 = AtomicU64::new(0);
 static TAKEOVER_RUMBLE_ZEROED: AtomicU64 = AtomicU64::new(0);
 static VEHICLE_MICRO_SHAKE_IGNORED: AtomicU64 = AtomicU64::new(0);
 static EDGE_PADDLE_EVENTS: AtomicU64 = AtomicU64::new(0);
+static PS_MULTI_MERGES: AtomicU64 = AtomicU64::new(0);
+static PS_RUMBLE_HANDOFFS: AtomicU64 = AtomicU64::new(0);
+static STUCK_BUTTONS_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InputNativeSnapshot {
@@ -134,6 +137,9 @@ pub struct InputNativeSnapshot {
     pub takeover_rumble_zeroed: u64,
     pub vehicle_micro_shake_ignored: u64,
     pub edge_paddle_events: u64,
+    pub ps_multi_merges: u64,
+    pub ps_rumble_handoffs: u64,
+    pub stuck_buttons_suppressed: u64,
 }
 
 pub(super) fn note_sdl_hint_override() {
@@ -156,6 +162,18 @@ pub(super) fn note_edge_paddle_event() {
     EDGE_PADDLE_EVENTS.fetch_add(1, Ordering::Relaxed);
 }
 
+pub(super) fn note_ps_multi_merge() {
+    PS_MULTI_MERGES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn note_ps_rumble_handoff() {
+    PS_RUMBLE_HANDOFFS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn note_stuck_buttons_suppressed() {
+    STUCK_BUTTONS_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+}
+
 pub fn input_native_snapshot() -> InputNativeSnapshot {
     #[cfg(windows)]
     let raw_batch_on = u64::from(rawthread::raw_batch_enabled());
@@ -168,6 +186,9 @@ pub fn input_native_snapshot() -> InputNativeSnapshot {
         takeover_rumble_zeroed: TAKEOVER_RUMBLE_ZEROED.load(Ordering::Relaxed),
         vehicle_micro_shake_ignored: VEHICLE_MICRO_SHAKE_IGNORED.load(Ordering::Relaxed),
         edge_paddle_events: EDGE_PADDLE_EVENTS.load(Ordering::Relaxed),
+        ps_multi_merges: PS_MULTI_MERGES.load(Ordering::Relaxed),
+        ps_rumble_handoffs: PS_RUMBLE_HANDOFFS.load(Ordering::Relaxed),
+        stuck_buttons_suppressed: STUCK_BUTTONS_SUPPRESSED.load(Ordering::Relaxed),
     }
 }
 
@@ -180,13 +201,19 @@ pub fn log_input_native_summary() {
         takeover_rumble_zeroed = s.takeover_rumble_zeroed,
         vehicle_micro_shake_ignored = s.vehicle_micro_shake_ignored,
         edge_paddle_events = s.edge_paddle_events,
-        "input_native: raw_batch_on={} sdl_hint_override={} usb_over_bt_preempts={} takeover_rumble_zeroed={} vehicle_micro_shake_ignored={} edge_paddle_events={}",
+        ps_multi_merges = s.ps_multi_merges,
+        ps_rumble_handoffs = s.ps_rumble_handoffs,
+        stuck_buttons_suppressed = s.stuck_buttons_suppressed,
+        "input_native: raw_batch_on={} sdl_hint_override={} usb_over_bt_preempts={} takeover_rumble_zeroed={} vehicle_micro_shake_ignored={} edge_paddle_events={} ps_multi_merges={} ps_rumble_handoffs={} stuck_buttons_suppressed={}",
         s.raw_batch_on,
         s.sdl_hint_override,
         s.usb_over_bt_preempts,
         s.takeover_rumble_zeroed,
         s.vehicle_micro_shake_ignored,
         s.edge_paddle_events,
+        s.ps_multi_merges,
+        s.ps_rumble_handoffs,
+        s.stuck_buttons_suppressed,
     );
 }
 
@@ -4279,11 +4306,17 @@ mod host {
 
     /// Native PlayStation HID pad IDs currently assigned to each slot.
     static PS_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
+    /// Most-recently-active PlayStation HID pad ID for slot-0 rumble routing.
+    static LAST_ACTIVE_PS_HID: AtomicU64 = AtomicU64::new(u64::MAX);
 
     fn ps_slot(slot: usize, id: u64) {
-        if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != id {
+        let prev = PS_SLOT_IDS[slot].swap(id, Ordering::Relaxed);
+        if prev != id {
+            if prev != u64::MAX && prev < super::switch::ID_BASE {
+                super::playstation::rumble(prev, 0, 0);
+                super::note_takeover_rumble_zeroed();
+            }
             ACTIVITY.gone(slot);
-            PS_SLOT_IDS[slot].store(id, Ordering::Relaxed);
         }
     }
 
@@ -4333,11 +4366,13 @@ mod host {
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
             }
-            // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
+            // Merge active PlayStation HID pads onto slot 0 and route rumble to last-used.
             let empty_before = (0..slot)
                 .filter(|&i| !CONNECTED[i].load(Ordering::Relaxed))
                 .count();
-            if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
+            if let Some((ps_id, ps_pad)) =
+                super::sdl::select_ps_hid_slot(&self.ps_cache, empty_before, &LAST_ACTIVE_PS_HID)
+            {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
                 return Some(ps_pad);
@@ -4419,7 +4454,11 @@ mod host {
     static SHARED_KEYS: SharedKeys = SharedKeys::new();
 
     /// Records the Win32 extended-key bit (bit 24) before routing keys to the menu.
+    /// Leaves `Alt+F4` untouched so Windows shutdown works even while F10 owns input focus.
     pub(super) fn keyboard_message(message: u32, wparam: usize, lparam: isize) {
+        if crate::settings::alt_f4_passthrough(message, wparam, lparam) {
+            return;
+        }
         SHARED_KEYS.message(message, wparam, lparam);
     }
 

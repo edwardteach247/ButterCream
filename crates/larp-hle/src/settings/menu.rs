@@ -245,6 +245,114 @@ pub(super) fn step_choice(def: &larp_game::settings::Setting, cur: usize, back: 
     cur
 }
 
+/// Reserved runtime function keys (`F5..=F10`, `0x74..=0x79`) that must never
+/// be bound to gameplay actions (`FN2-INP.3`, adapted from `121-cointosser`
+/// `crates/hustler-input/src/keys.rs:32-35`).
+pub const fn is_reserved_program_vk(vk: u8) -> bool {
+    matches!(vk, 0x74..=0x79)
+}
+
+/// Parses the bare virtual-key code of a binding token such as `"F9"`,
+/// `"Shift+F10"`, or `"0x74"`.
+pub fn parse_key_vk(name: &str) -> Option<u8> {
+    let bare = name.rsplit('+').next().unwrap_or(name).trim();
+    let upper = bare.to_ascii_uppercase();
+    if let Some(hex) = upper.strip_prefix("0X") {
+        return u8::from_str_radix(hex, 16).ok();
+    }
+    if let Some(num) = upper.strip_prefix('F')
+        && let Ok(n) = num.parse::<u8>()
+        && (1..=24).contains(&n)
+    {
+        return Some(0x6F + n);
+    }
+    None
+}
+
+/// Returns `true` when `name` targets a reserved runtime hotkey (`F5..=F10`).
+pub fn is_reserved_program_key(name: &str) -> bool {
+    parse_key_vk(name).is_some_and(is_reserved_program_vk)
+}
+
+/// Rejects rebinding gameplay actions onto reserved runtime hotkeys `F5..=F10`.
+pub fn guard_rebind_vk(vk: u8) -> Result<u8, &'static str> {
+    if is_reserved_program_vk(vk) {
+        Err("F5-F10 are reserved for ButterCream hotkeys and cannot be bound.")
+    } else {
+        Ok(vk)
+    }
+}
+
+/// Rejects rebinding gameplay actions onto reserved runtime hotkey names `F5..=F10`.
+pub fn guard_rebind_key(name: &str) -> Result<(), &'static str> {
+    if is_reserved_program_key(name) {
+        Err("F5-F10 are reserved for ButterCream hotkeys and cannot be bound.")
+    } else {
+        Ok(())
+    }
+}
+
+/// Win32 message constants matching `windows_sys::Win32::UI::WindowsAndMessaging`.
+const WM_KEYDOWN_MSG: u32 = 0x0100;
+const WM_KEYUP_MSG: u32 = 0x0101;
+const WM_CHAR_MSG: u32 = 0x0102;
+const WM_SYSKEYDOWN_MSG: u32 = 0x0104;
+const WM_SYSKEYUP_MSG: u32 = 0x0105;
+const WM_SYSCHAR_MSG: u32 = 0x0106;
+const VK_F4_CODE: usize = 0x73;
+const VK_F9_CODE: usize = 0x78;
+const VK_F10_CODE: usize = 0x79;
+const ALT_CONTEXT_BIT: isize = 1 << 29;
+
+/// Routing outcome for a keyboard window message relative to the F10 overlay
+/// (`FN2-INP.3`, adapted from `121-cointosser` `crates/hustler-pc/src/panels/mod.rs:124-126`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowKeyRoute {
+    /// Pass straight through to Windows (e.g. `Alt+F4` shutdown or closed menu).
+    Windows,
+    /// Consume silently (e.g. key releases while F10 is open).
+    Swallow,
+    /// Toggle F9 performance overlay.
+    ToggleOverlay,
+    /// Toggle F10 settings menu.
+    ToggleMenu,
+    /// Deliver to the open F10 menu.
+    Menu,
+}
+
+/// Returns `true` for `WM_SYSKEYDOWN` `VK_F4` with the `ALT` context bit set.
+pub const fn is_alt_f4(message: u32, wparam: usize, lparam: isize) -> bool {
+    message == WM_SYSKEYDOWN_MSG && wparam == VK_F4_CODE && (lparam & ALT_CONTEXT_BIT) != 0
+}
+
+/// Returns `true` when `Alt+F4` must bypass F10 focus straight to Windows shutdown.
+pub const fn alt_f4_passthrough(message: u32, wparam: usize, lparam: isize) -> bool {
+    is_alt_f4(message, wparam, lparam)
+}
+
+/// Classifies a Win32 keyboard message while F10 is `open` or closed, always
+/// forwarding `Alt+F4` directly to Windows shutdown.
+pub const fn route_window_key(
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    open: bool,
+) -> WindowKeyRoute {
+    if is_alt_f4(message, wparam, lparam) {
+        return WindowKeyRoute::Windows;
+    }
+    match (wparam, message) {
+        (VK_F9_CODE | VK_F10_CODE, WM_KEYUP_MSG | WM_SYSKEYUP_MSG) => WindowKeyRoute::Swallow,
+        (VK_F9_CODE, WM_KEYDOWN_MSG | WM_SYSKEYDOWN_MSG) => WindowKeyRoute::ToggleOverlay,
+        (VK_F10_CODE, WM_KEYDOWN_MSG | WM_SYSKEYDOWN_MSG) => WindowKeyRoute::ToggleMenu,
+        (_, WM_KEYUP_MSG | WM_SYSKEYUP_MSG | WM_CHAR_MSG | WM_SYSCHAR_MSG) if open => {
+            WindowKeyRoute::Swallow
+        }
+        (_, WM_KEYDOWN_MSG | WM_SYSKEYDOWN_MSG) if open => WindowKeyRoute::Menu,
+        _ => WindowKeyRoute::Windows,
+    }
+}
+
 /// Whether the menu is shown (the map's mouse stays out of the way while it is).
 pub fn is_open() -> bool {
     super::menu_open()
@@ -745,5 +853,52 @@ mod tests {
         assert!(!upscaler_scale_hidden(Target::UpscalerScale, Some(0.67), false));
         assert!(!upscaler_scale_hidden(Target::UpscalerScale, None, false));
         assert!(!upscaler_scale_hidden(Target::Upscaler, Some(1.0), false));
+    }
+
+    #[test]
+    fn f5_through_f10_are_reserved_and_cannot_be_rebound() {
+        for vk in 0x74..=0x79 {
+            assert!(is_reserved_program_vk(vk), "expected vk {vk:#x} reserved");
+            assert!(guard_rebind_vk(vk).is_err());
+        }
+        for vk in [0x73u8, 0x7A, 0x7B, b'W', b'E'] {
+            assert!(!is_reserved_program_vk(vk), "unexpected vk {vk:#x} reserved");
+            assert_eq!(guard_rebind_vk(vk), Ok(vk));
+        }
+        for name in ["F5", "f6", "F7", "F8", "F9", "F10", "Shift+F9", "0x74", "0x79"] {
+            assert!(is_reserved_program_key(name), "expected {name} reserved");
+            assert!(guard_rebind_key(name).is_err());
+        }
+        for name in ["F4", "F11", "F12", "W", "Space", "0x73", "0x7A"] {
+            assert!(!is_reserved_program_key(name), "unexpected {name} reserved");
+            assert!(guard_rebind_key(name).is_ok());
+        }
+    }
+
+    #[test]
+    fn alt_f4_passes_through_to_windows_even_while_f10_is_open() {
+        assert!(alt_f4_passthrough(WM_SYSKEYDOWN_MSG, VK_F4_CODE, ALT_CONTEXT_BIT));
+        assert!(!alt_f4_passthrough(WM_SYSKEYDOWN_MSG, VK_F4_CODE, 0));
+        assert!(!alt_f4_passthrough(WM_KEYDOWN_MSG, VK_F4_CODE, ALT_CONTEXT_BIT));
+        assert_eq!(
+            route_window_key(WM_SYSKEYDOWN_MSG, VK_F4_CODE, ALT_CONTEXT_BIT, true),
+            WindowKeyRoute::Windows
+        );
+        assert_eq!(
+            route_window_key(WM_SYSKEYDOWN_MSG, VK_F4_CODE, ALT_CONTEXT_BIT, false),
+            WindowKeyRoute::Windows
+        );
+        assert_eq!(
+            route_window_key(WM_KEYDOWN_MSG, usize::from(b'W'), 0, true),
+            WindowKeyRoute::Menu
+        );
+        assert_eq!(
+            route_window_key(WM_KEYUP_MSG, usize::from(b'W'), 0, true),
+            WindowKeyRoute::Swallow
+        );
+        assert_eq!(
+            route_window_key(WM_KEYDOWN_MSG, VK_F10_CODE, 0, true),
+            WindowKeyRoute::ToggleMenu
+        );
     }
 }

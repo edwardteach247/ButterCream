@@ -202,13 +202,44 @@ fn with_line(text: &str, name: &str, value: &str, near: &[&str], comment: &str) 
     lines.join(end)
 }
 
+/// Filters any reserved runtime hotkeys (`F5..=F10`) out of a migration value
+/// before writing it to `native-bindings.ini`.
+fn strip_reserved_keys(name: &str, value: &str) -> String {
+    let (keys, none, anchor) = binds::value_parts(value);
+    let kept: Vec<String> = keys
+        .into_iter()
+        .filter(|k| {
+            let blocked = super::menu::is_reserved_program_key(k);
+            if blocked {
+                tracing::warn!(
+                    action = name,
+                    key = k,
+                    "native input: refusing reserved hotkey F5-F10 in key migration"
+                );
+            }
+            !blocked
+        })
+        .collect();
+    let mut all = if none { vec!["none".to_owned()] } else { Vec::new() };
+    all.extend(kept);
+    let mut out = all.join(", ");
+    if let Some(a) = anchor {
+        out.push_str(" @ ");
+        out.push_str(a);
+    }
+    out
+}
+
 /// `text` with the changes of `cards` that are chosen, and the version `to`.
 pub(crate) fn changed_text(text: &str, cards: &[Card], to: &str) -> String {
     let mut text = text.to_owned();
     for card in cards.iter().filter(|c| c.new) {
         let names: Vec<&str> = card.change.lines.iter().map(|l| l.name.as_str()).collect();
         for line in &card.change.lines {
-            text = with_line(&text, &line.name, &line.new, &names, "");
+            let filtered = strip_reserved_keys(&line.name, &line.new);
+            if !filtered.is_empty() {
+                text = with_line(&text, &line.name, &filtered, &names, "");
+            }
         }
     }
     if file_version(&text).as_deref() != Some(to) {
@@ -325,5 +356,15 @@ mod tests {
         assert_eq!(c.rows[0].label, "Fire");
         assert_eq!(caps(None), "no key");
         assert_eq!(caps(Some("none")), "no key");
+    }
+
+    #[test]
+    fn migration_strips_reserved_f5_through_f10_keys() {
+        let text = "INPUT_VEH_HORN = E\n";
+        let c = change(false, &[("INPUT_VEH_HORN", Some("E"), Some("E"), "none, F9, H")]);
+        let cards = vec![card(c, text, text)];
+        let out = changed_text(text, &cards, "1.3.1");
+        assert!(out.contains("INPUT_VEH_HORN = none, H"), "got: {out}");
+        assert!(!out.contains("F9"), "reserved F9 leaked: {out}");
     }
 }
