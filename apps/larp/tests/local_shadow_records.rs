@@ -42,7 +42,7 @@ fn each_reservation_is_counted_on_one_ballot() {
         .join("..")
         .join("..")
         .join("shaders")
-        .join("replace");
+        .join("replace-rt-miss-only");
     for hash in PROGRAMS {
         let path = sources.join(format!("{hash}.compute.hlsl"));
         let source =

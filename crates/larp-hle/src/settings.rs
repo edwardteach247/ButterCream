@@ -1335,7 +1335,6 @@ pub fn load(default_path: PathBuf) {
                         | "LARP_FRAME_PACING"
                         | "LARP_MONITOR"
                         | "LARP_STRETCH"
-                        | "LARP_HEAT_HAZE"
                 )
             );
         if sync_log.active()

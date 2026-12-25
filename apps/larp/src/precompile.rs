@@ -928,6 +928,7 @@ const STAMP_RUNTIME_ONLY: &[&str] = &[
     "LARP_HITCH_MS",
     "LARP_FRAME_TIMES_FILE",
     "LARP_SCRIPT_GUARD",
+    "LARP_HEAT_HAZE",
 ];
 
 pub(crate) fn stamp_env_affects_blobs(upper_key: &str) -> bool {
@@ -1548,8 +1549,11 @@ mod tests {
         // Shader switches, rules, scope, sources, and non-runtime-only env vars DO invalidate it.
         let switch_changed = make("abc12345", "src1", "rules1", "blobs-a", "rep1", &[("LARP_INDIRECTION_TABLE", "0")]);
         assert_ne!(base.digest, switch_changed.digest);
+        // `LARP_HEAT_HAZE` is now handled live by `effects.rs` (`FN2-INP.3`, zero recompile).
         let heat_haze = make("abc12345", "src1", "rules1", "blobs-a", "rep1", &[("LARP_HEAT_HAZE", "0")]);
-        assert_ne!(base.digest, heat_haze.digest);
+        assert_eq!(base.digest, heat_haze.digest);
+        let distant_rt = make("abc12345", "src1", "rules1", "blobs-a", "rep1", &[("LARP_DISTANT_RT_SHADOWS", "0")]);
+        assert_ne!(base.digest, distant_rt.digest);
         let scope_changed = make("abc12345", "src1", "rules1", "blobs-b", "rep1", &[]);
         assert_ne!(base.digest, scope_changed.digest);
         let src_changed = make("abc12345", "src2", "rules1", "blobs-a", "rep1", &[]);
@@ -1579,9 +1583,10 @@ mod tests {
             diff_stamp_reasons(Some(&all_text), &switch_changed, true),
             vec!["switches(LARP_INDIRECTION_TABLE)"]
         );
+        assert!(diff_stamp_reasons(Some(&all_text), &heat_haze, true).is_empty());
         assert_eq!(
-            diff_stamp_reasons(Some(&all_text), &heat_haze, true),
-            vec!["env(LARP_HEAT_HAZE)"]
+            diff_stamp_reasons(Some(&all_text), &distant_rt, true),
+            vec!["env(LARP_DISTANT_RT_SHADOWS)"]
         );
         assert_eq!(diff_stamp_reasons(Some(&all_text), &src_changed, true), vec!["translator_core"]);
         assert_eq!(diff_stamp_reasons(Some(&all_text), &rules_changed, true), vec!["rules_tables"]);

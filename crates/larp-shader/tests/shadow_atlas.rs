@@ -27,6 +27,7 @@ fn local_shadow_tiles_read_the_entry_from_their_own_writer() {
     // Quarter interleaves its two tiles in rows 0,2 and 1,3. Eighth has
     // four independent rows. Each must read its own slot even if an earlier
     // row got a constant visibility instead of an allocation.
+    let miss_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace-rt-miss-only");
     for (hash, tiles, call, before_check, after_check, old) in [
         (
             "002e93a6cc2aa355",
@@ -61,7 +62,9 @@ fn local_shadow_tiles_read_the_entry_from_their_own_writer() {
             "_92[_22651]",
         ),
     ] {
-        let text = std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).unwrap();
+        let p = dir.join(format!("{hash}.compute.hlsl"));
+        let path = if p.is_file() { p } else { miss_dir.join(format!("{hash}.compute.hlsl")) };
+        let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("[WaveSize(32)]") && text.contains("[numthreads(32, 1, 1)]"), "{hash}");
         assert!(text.contains(call), "{hash} missing {call}");
         assert!(text.contains(before_check), "{hash} missing {before_check}");

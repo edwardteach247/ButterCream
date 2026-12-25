@@ -237,7 +237,7 @@ extern "system" fn haze_hook(settings: usize) -> u8 {
         // SAFETY: engine's DoF object slot inside the mapped image, updated before RAGE reads it.
         unsafe { update_focus(base + FOCUS_OBJECT_RVA) };
     }
-    if left_out(HAZE) {
+    if left_out(HAZE) || larp_hle::heat_haze_stripped() {
         note_skip(HAZE);
         return 0;
     }

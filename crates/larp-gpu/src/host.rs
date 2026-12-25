@@ -5499,14 +5499,16 @@ fn nv_heap_removal_note(heap: Option<&(Option<u32>, NvHeapTarget)>, card_mb: u64
     ))
 }
 
-/// Runtime heat-haze shimmer preference (`W8E-3` / `12-funk-larp 34b2a113`): `true` keeps
-/// shimmer (default), `false` requests the zero-heat-haze skip path (`LARP_HEAT_HAZE=0`
-/// overrides; consumed by `postfx.rs` once wired cross-lane).
+/// Runtime heat-haze shimmer preference (`W8E-3` / `12-funk-larp 34b2a113` / `FN2-INP.3`):
+/// `true` keeps shimmer (default), `false` requests the zero-heat-haze live engine skip path
+/// (`apps/larp/src/effects.rs::haze_hook`, zero shader recompile).
 static KEEP_HEAT_HAZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static HEAT_HAZE_EXPLICIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-#[allow(dead_code)]
 pub fn ask_heat_haze(kept: bool) {
     KEEP_HEAT_HAZE.store(kept, Ordering::Relaxed);
+    HEAT_HAZE_EXPLICIT.store(true, Ordering::Relaxed);
 }
 
 fn parse_heat_haze_stripped(raw: Option<&str>, keep_setting: bool) -> bool {
@@ -5517,8 +5519,13 @@ fn parse_heat_haze_stripped(raw: Option<&str>, keep_setting: bool) -> bool {
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn heat_haze_stripped() -> bool {
+/// Whether live heat haze should be skipped on the current frame (`FN2-INP.3`).
+/// Once `ask_heat_haze` has been seeded from settings / toggled live in F10, it takes
+/// precedence over the boot `LARP_HEAT_HAZE` env var so live F10 toggles work immediately.
+pub fn heat_haze_stripped() -> bool {
+    if HEAT_HAZE_EXPLICIT.load(Ordering::Relaxed) {
+        return !KEEP_HEAT_HAZE.load(Ordering::Relaxed);
+    }
     parse_heat_haze_stripped(
         std::env::var("LARP_HEAT_HAZE").ok().as_deref(),
         KEEP_HEAT_HAZE.load(Ordering::Relaxed),

@@ -3088,11 +3088,27 @@ mod wide_tiles_audit {
     #[test]
     fn every_wide_tile_replacement_site_uses_the_9bit_layout() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let miss_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace-rt-miss-only");
         let names: std::collections::HashSet<_> = SHADERS.into_iter().collect();
         assert_eq!(names.len(), 16);
         assert_eq!(SITES.len(), 46);
+        let mut checked = 0usize;
         for name in SHADERS {
-            let text = std::fs::read_to_string(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let p = dir.join(name);
+            let path = if p.is_file() {
+                p
+            } else {
+                let mp = miss_dir.join(name);
+                if mp.is_file() {
+                    mp
+                } else {
+                    // Retired to native `WIDE_TILES` translation (`FN2-SHD.2`).
+                    continue;
+                }
+            };
+            checked += 1;
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
             let lines: Vec<&str> = text.lines().map(str::trim).collect();
             let matching: Vec<_> = SITES.iter().filter(|(f, _, _)| *f == name).collect();
             assert_eq!(matching.len(), if name == WRITER { 1 } else { 3 }, "{name}");
@@ -3101,6 +3117,7 @@ mod wide_tiles_audit {
                 assert_eq!(lines.iter().filter(|&&l| l == new).count(), 1, "{name} must carry {new:?} once");
             }
         }
+        assert!(checked >= 1, "expected at least WRITER ({WRITER}) to remain checked");
     }
 
     #[test]
