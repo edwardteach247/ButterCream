@@ -9,10 +9,15 @@
 // non-opaque candidates of the cmpx at 0x12d0 and 0x2b68), with the same first-lane buffer
 // loads, and the same reads after X. The third walk culls nothing, takes every triangle as not
 // opaque, keeps the nearest front face's t, and a back face commits.
+//
+// Own lanes: what the alpha test's bodies take from the first lane of a candidate: the vertex buffer's place (the record's +16) and the stride of the texture coordinates.
+// The lanes that run a body together on the host have candidates of different meshes, and with the first one's texture coordinates rays passed
+// solid panels or stopped at holes, by the wave they were in: blocks that flicker in glass. From larp-more-better's pull request 459 (ZakME and
+// Pina Colada, GPL-3.0-or-later).
 Entry {
     hash: 0x08e5_0a38_1bf0_a55d,
     unread: &[],
-    own_lanes: &[],
+    own_lanes: &[0x19c0, 0x19f8, 0x2fb8],
     unrolled: &[],
     sites: &[
         // s6 2: view at table +0x80 (s[24:27], loaded at 0x600); the root pointer loaded at

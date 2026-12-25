@@ -22,10 +22,15 @@
 // field, as in 6d7f), the instance's object-to-world rows and index, and the triangle's
 // primitive. The third walk culls nothing and takes every triangle as not opaque; its body
 // keeps the nearest front face's t and a back face commits.
+//
+// Own lanes: what the alpha test's bodies take from the first lane of a candidate: the vertex buffer's place (the record's +16) and the stride of the texture coordinates.
+// The lanes that run a body together on the host have candidates of different meshes, and with the first one's texture coordinates rays passed
+// solid panels or stopped at holes, by the wave they were in: blocks that flicker in glass. From larp-more-better's pull request 459 (ZakME and
+// Pina Colada, GPL-3.0-or-later).
 Entry {
     hash: 0x0fa0_a1fc_b90a_8d21,
     unread: &[],
-    own_lanes: &[],
+    own_lanes: &[0x1a98, 0x1ad0, 0x3090],
     unrolled: &[],
     sites: &[
         // s6 2: view at table +0x60 (s[24:27], loaded at 0x6d8); the root pointer loaded at

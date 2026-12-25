@@ -11,12 +11,14 @@
 //! descriptor's address itself. Each descriptor operand and each scalar
 //! memory address is traced through the SSA values back to those
 //! parameters, by data flow: copies, phis that agree, and additions.
+// Portions adapted from CoinTosser (GPL-3.0-or-later) / larp-more-better PR #459 (ZakME & Pina Colada).
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, RootParam, RootType};
 use crate::structure::{Bool, LaneExit, Meets, Structured};
+use std::collections::HashSet;
 
 /// An instruction: block and index in [`crate::ir::Block::insts`].
 pub type Site = (usize, usize);
@@ -162,6 +164,123 @@ pub struct Resources {
     /// Every `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`: where
     /// its nodes are.
     pub bvh: Vec<(Site, BvhNodes)>,
+    /// Per-lane descriptors kept in VGPRs for `LanePairs` (`hold_together`,
+    /// CoinTosser `CT-B4`).
+    pub lane_held: Option<LaneHeld>,
+    /// Data accesses whose addresses are tracked as each lane holds them
+    /// because some lanes skipped the last address update (`Tracer::held`).
+    pub by_lane: Vec<Site>,
+}
+
+/// Per-lane descriptors that lowering reads from the registers holding them:
+/// loading one stores its heap slot in place of the first dword, copies/selects/phis
+/// propagate that slot, and each access reads its own lane's slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaneHeld {
+    /// The loads, which dword of each is a descriptor's first, and what is loaded.
+    pub loads: Vec<(Site, u8, Role)>,
+    /// The accesses, and the register's value holding the first dword there.
+    pub uses: Vec<(Site, Role, Value)>,
+}
+
+impl Resources {
+    /// Re-tracks `self` (originally traced against per-lane `lanes`) for wave-wide
+    /// `LanePairs` lowering (`structure::structure_wide`). Fails when a descriptor
+    /// or data address cannot be proven valid under the kept-together wave.
+    pub(crate) fn hold_together(
+        &self,
+        p: &Program,
+        layout: &[RootParam],
+        stage: HwStage,
+        lanes: &Structured,
+    ) -> Result<Resources, ShaderError> {
+        let t = Tracer::new(p, layout, stage, Some(lanes))?;
+        let stays = |made, read| t.stays(made, read);
+        let value = |v: Value, read: usize| {
+            let here = |b: &crate::ir::Block| {
+                b.phis.iter().any(|f| f.value == v)
+                    || b.insts.iter().any(|i| i.writes.iter().any(|w| w.1 == v))
+            };
+            p.blocks
+                .iter()
+                .position(here)
+                .is_none_or(|made| stays(made, read))
+        };
+        let address = |load: Site| self.scalar.iter().find(|s| s.0 == load).map(|s| s.1);
+        let unsupported = |(b, i): Site, what| ShaderError::Unsupported {
+            offset: p.blocks[b].insts[i].machine.offset,
+            what,
+        };
+        let mut out = self.clone();
+        let mut lane_held = LaneHeld::default();
+        for (d, here) in self.descriptors.iter().zip(&mut out.descriptors) {
+            let fail = |what| unsupported(d.site, what);
+            if let Some((held, loads)) = t.lane_held(self, d) {
+                for (load, first) in loads {
+                    let load = (load, first, d.role);
+                    if !lane_held.loads.contains(&load) {
+                        if lane_held.loads.iter().any(|l| l.0 == load.0) {
+                            return Err(fail("two per-lane descriptors out of one load"));
+                        }
+                        lane_held.loads.push(load);
+                    }
+                }
+                lane_held.uses.push((d.site, d.role, held));
+                if matches!(d.source, Source::Loaded { .. }) {
+                    here.source = Source::LanePhi {
+                        block: d.site.0,
+                        args: vec![Some(d.source.clone())],
+                    };
+                }
+                continue;
+            }
+            let mut left = vec![(&d.source, d.site.0)];
+            while let Some((source, read)) = left.pop() {
+                let there = match source {
+                    Source::Constant(_) => true,
+                    Source::Built { address, .. } => address.dynamic.is_none_or(|v| value(v, read)),
+                    Source::Loaded { load, .. } => {
+                        address(*load).is_some_and(|a| a.dynamic.is_none()) || stays(load.0, read)
+                    }
+                    Source::Fetched { load, .. } => stays(load.0, read),
+                    Source::Phi { block, args } => {
+                        left.extend(args.iter().zip(p.blocks[*block].preds.iter().copied()));
+                        stays(*block, read)
+                    }
+                    Source::Select { scc: by, args } | Source::Lanes { mask: by, args } => {
+                        left.extend(args.iter().map(|a| (a, read)));
+                        value(*by, read)
+                    }
+                    Source::LanePhi { .. } => {
+                        return Err(fail(
+                            "a per-lane descriptor chosen by the way each lane came",
+                        ));
+                    }
+                };
+                if !there {
+                    return Err(fail(
+                        "a per-lane descriptor read outside the loop it was found in",
+                    ));
+                }
+            }
+        }
+        if let Some(site) = t.read_as_number(self, &lane_held) {
+            return Err(unsupported(
+                site,
+                "a per-lane descriptor's dword read as a number",
+            ));
+        }
+        out.lane_held = Some(lane_held);
+        for (site, a) in &mut out.scalar {
+            if t.is_data(a) {
+                *a = t
+                    .own(*site, true)
+                    .map_err(|what| unsupported(*site, what))?
+                    .0;
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Where a ray-tracing node test ([`crate::bvh`]) reads its nodes. Its
@@ -314,7 +433,9 @@ pub fn track(
                         .smem_address(inst, base, *offset, soffset)
                         .or_else(|why| t.by_address(why))
                         .map_err(fail)?;
-                    out.scalar.push((site, address));
+                    let held = t.held(site, address);
+                    out.by_lane.extend((held != address).then_some(site));
+                    out.scalar.push((site, held));
                 }
                 Fields::Flat {
                     addr,
@@ -326,7 +447,9 @@ pub fn track(
                         .flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
                         .or_else(|why| t.by_address(why))
                         .map_err(fail)?;
-                    out.scalar.push((site, address));
+                    let held = t.held(site, address);
+                    out.by_lane.extend((held != address).then_some(site));
+                    out.scalar.push((site, held));
                 }
                 _ => {}
             }
@@ -381,12 +504,28 @@ pub fn track(
         if stage == HwStage::Ps && crate::emit::ps_keep_waterfall_enabled() {
             offset_at.into_keys().collect()
         } else {
+            let rt_site = (!offset_at.is_empty())
+                .then(|| crate::emit::sites::first_synthetic(p))
+                .flatten();
             for (block, (accesses, mut reads, loads)) in offset_at {
                 reads.sort_unstable();
                 reads.dedup();
                 if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
                     out.waterfall.compares.extend(proof.compares);
                     out.waterfall.reads.extend(proof.reads);
+                    out.waterfall.loads.extend(loads);
+                } else if rt_site.is_some_and(|site| {
+                    reads.iter().all(|&v| {
+                        // The check of the ray-tracing site proved these picks can be read per lane
+                        // (`CT-B3`, larp-more-better PR #459, ZakME & Pina Colada, GPL-3.0-or-later).
+                        t.defs[v.0 as usize].is_some_and(|at| {
+                            let read = t.inst(at);
+                            read.name() == "v_readfirstlane_b32"
+                                && crate::emit::sites::own_lane_read(site, read.machine.offset)
+                        })
+                    })
+                }) {
+                    out.waterfall.reads.extend(reads);
                     out.waterfall.loads.extend(loads);
                 }
             }
@@ -496,6 +635,54 @@ struct Tracer<'a> {
     /// The guard of the access whose descriptor is being traced, where it has one: the lanes
     /// in EXEC there ([`Self::only_edge_in_exec`]).
     exec: std::cell::Cell<Option<Bool>>,
+    /// Active per-lane address trace (`Tracer::own`).
+    own: std::cell::RefCell<Option<Own>>,
+    /// Cached program loops (`ir::loops`) for `Tracer::stays`.
+    loops: std::cell::OnceCell<Vec<(usize, Vec<bool>)>>,
+}
+
+struct Own {
+    block: usize,
+    known: Known,
+    together: bool,
+    first: Vec<Value>,
+}
+
+/// Natural loops of a reducible CFG (`ir::loops` is private to `ir.rs`).
+fn natural_loops(blocks: &[crate::ir::Block]) -> Vec<(usize, Vec<bool>)> {
+    let n = blocks.len();
+    let order = crate::ir::reverse_postorder(blocks);
+    let mut index = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        index[b] = i;
+    }
+    let mut out: Vec<(usize, Vec<bool>)> = Vec::new();
+    for &q in &order {
+        for h in blocks[q].exit.successors() {
+            if index[h] > index[q] {
+                continue;
+            }
+            let k = match out.iter().position(|l| l.0 == h) {
+                Some(k) => k,
+                None => {
+                    let mut body = vec![false; n];
+                    body[h] = true;
+                    out.push((h, body));
+                    out.len() - 1
+                }
+            };
+            let body = &mut out[k].1;
+            let mut stack = vec![q];
+            while let Some(x) = stack.pop() {
+                if body[x] || index[x] == usize::MAX {
+                    continue;
+                }
+                body[x] = true;
+                stack.extend(blocks[x].preds.iter().copied());
+            }
+        }
+    }
+    out
 }
 
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
@@ -564,6 +751,8 @@ impl<'a> Tracer<'a> {
             rpo,
             at: Default::default(),
             exec: Default::default(),
+            own: Default::default(),
+            loops: Default::default(),
         };
         t.origin = t.propagate_copies(n)?;
         Ok(t)
@@ -773,7 +962,12 @@ impl<'a> Tracer<'a> {
         // what tells lowering that they read one descriptor. With
         // `read_first_lane` a first-lane read of an index alone stays the
         // computed term ([`Self::first_lane_offset`]).
-        if let Some(lane) = self.first_lane(v) {
+        if let Some(lane) = self.first_lane(v)
+            && !self.own.borrow().as_ref().is_some_and(|own| own.together)
+        {
+            if let Some(own) = &mut *self.own.borrow_mut() {
+                own.first.push(v);
+            }
             let per_lane = self.sum(self.vorigin(lane));
             return if per_lane.base.is_some() || !self.read_first_lane.get() {
                 per_lane
@@ -913,6 +1107,9 @@ impl<'a> Tracer<'a> {
         let Fields::Valu(f) = &inst.fields else {
             return None;
         };
+        if !self.ran(v) {
+            return None;
+        }
         if !matches!(inst.name(), "v_add_co_u32" | "v_add_nc_u32")
             || f.dst.is_none_or(|d| !matches!(d, Operand::Vector { .. }))
             || inst.write(Reg::V(match f.dst? {
@@ -949,11 +1146,261 @@ impl<'a> Tracer<'a> {
             && f.neg == 0
             && f.sdwa.is_none()
             && f.dpp.is_none()
+            && self.ran(v)
             && let Some(t) = f.src.first().and_then(|s| self.vterm(inst, s))
         {
             return t;
         }
         self.origin(v)
+    }
+
+    fn is_data(&self, address: &Address) -> bool {
+        address.param == CODE
+            || self
+                .layout
+                .get(address.param)
+                .is_some_and(|p| p.root == RootType::Descriptor)
+    }
+
+    fn held(&self, site: Site, address: Address) -> Address {
+        if !self.is_data(&address) {
+            return address;
+        }
+        match self.own(site, false) {
+            Ok((own, first)) if first.is_empty() || self.each_its_own(site, &first) => own,
+            _ => address,
+        }
+    }
+
+    fn each_its_own(&self, (b, i): Site, reads: &[Value]) -> bool {
+        let block = &self.p.blocks[b];
+        let access = |at: &usize| matches!(block.insts[*at].fields, Fields::Valu(_));
+        let accesses = match block.insts[i].fields {
+            Fields::Smem { .. } => (i + 1..block.insts.len()).filter(access).collect(),
+            _ => vec![i],
+        };
+        !accesses.is_empty() && self.waterfall(b, &accesses, reads).is_ok()
+    }
+
+    fn own(&self, site: Site, together: bool) -> Result<(Address, Vec<Value>), &'static str> {
+        let inst = self.inst(site);
+        let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[site.0], true)));
+        let guard = self
+            .lanes
+            .and_then(|l| l.guards.get(site.0)?.get(site.1).copied().flatten());
+        known.extend(guard.map(|g| (g, true)));
+        let block = site.0;
+        let before = self.at.replace(Some(block));
+        self.own.replace(Some(Own {
+            block,
+            known,
+            together,
+            first: Vec::new(),
+        }));
+        let address = match &inst.fields {
+            Fields::Flat {
+                addr,
+                saddr,
+                offset,
+                ..
+            } => self.flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset),
+            Fields::Smem {
+                base,
+                offset,
+                soffset,
+                ..
+            } => self.smem_address(inst, base, *offset, soffset),
+            _ => Err("an address"),
+        };
+        let first = self.own.replace(None).map_or(Vec::new(), |own| own.first);
+        self.at.set(before);
+        Ok((address?, first))
+    }
+
+    fn ran(&self, v: Value) -> bool {
+        let own = self.own.borrow();
+        let (Some(own), Some(site)) = (&*own, self.defs[v.0 as usize]) else {
+            return true;
+        };
+        self.stays(site.0, own.block) && self.runs(site, &own.known).is_ok()
+    }
+
+    fn stays(&self, made: usize, read: usize) -> bool {
+        let loops = self.loops.get_or_init(|| natural_loops(&self.p.blocks));
+        loops.iter().all(|(_, body)| !body[made] || body[read])
+    }
+
+    fn lane_held(&self, res: &Resources, d: &Descriptor) -> Option<(Value, Vec<(Site, u8)>)> {
+        fn loads(source: &Source, out: &mut Vec<(Site, u8)>) -> bool {
+            match source {
+                Source::Fetched { load, first } | Source::Loaded { load, first } => {
+                    out.push((*load, *first));
+                    true
+                }
+                Source::Lanes { args, .. } => args.iter().all(|a| loads(a, out)),
+                Source::LanePhi { args, .. } => args.iter().flatten().all(|a| loads(a, out)),
+                _ => false,
+            }
+        }
+        let mut from = Vec::new();
+        if self.anywhere(&d.source)
+            || !loads(&d.source, &mut from)
+            || from.iter().any(|(load, _)| res.lane_copied.contains(load))
+        {
+            return None;
+        }
+        let inst = self.inst(d.site);
+        let op = match (&inst.fields, d.role) {
+            (Fields::Image { rsrc, .. } | Fields::Buffer { rsrc, .. }, Role::Resource) => rsrc,
+            (Fields::Image { sampler, .. }, Role::Sampler) => sampler.as_ref()?,
+            (Fields::Smem { base, .. }, Role::Resource) => base,
+            _ => return None,
+        };
+        let first = *self.first_lane_words(inst, op)?.first()?;
+        Some((self.first_lane_source(first)?, from))
+    }
+
+    fn read_as_number(&self, res: &Resources, held: &LaneHeld) -> Option<Site> {
+        let lanes = self.lanes?;
+        let mut dwords = HashSet::new();
+        for &(site, a) in &res.scalar {
+            let root = self.layout.get(a.param).map(|p| p.root);
+            if matches!(self.inst(site).fields, Fields::Flat { .. })
+                && let Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) = root
+            {
+                dwords.extend(self.inst(site).writes.iter().map(|w| w.1));
+            }
+        }
+        for &(site, ..) in &held.loads {
+            dwords.extend(self.inst(site).writes.iter().map(|w| w.1));
+        }
+        let named = |inst: &Inst, reg: Reg| {
+            let is = |op: &Operand| match (*op, reg) {
+                (Operand::Scalar { code, dwords }, Reg::S(r)) => (code..code + dwords).contains(&r),
+                _ => false,
+            };
+            match &inst.fields {
+                Fields::Image { rsrc, sampler, .. } => is(rsrc) || sampler.as_ref().is_some_and(is),
+                Fields::Buffer { rsrc, .. } => is(rsrc),
+                Fields::Smem { base, .. } => inst.name().starts_with("s_buffer_load") && is(base),
+                _ => false,
+            }
+        };
+        let passed = |inst: &Inst| -> Option<(Value, Vec<Term>)> {
+            let &(_, v) = inst.writes.first()?;
+            if let Some((_, set, clear)) = self.lane_picked(v) {
+                return Some((v, vec![set, clear]));
+            }
+            let from = self.vstep(v);
+            (inst.name() == "v_mov_b32" && from != Term::Value(v)).then(|| (v, vec![from]))
+        };
+        let insts = || {
+            let blocks = self.p.blocks.iter().enumerate();
+            blocks.flat_map(|(b, block)| {
+                block
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, inst)| ((b, i), inst))
+            })
+        };
+        let mut some = dwords.clone();
+        loop {
+            let before = some.len();
+            for (_, inst) in insts() {
+                if let Some((v, from)) = passed(inst)
+                    && from
+                        .iter()
+                        .any(|t| matches!(t, Term::Value(x) if some.contains(x)))
+                {
+                    some.insert(v);
+                }
+            }
+            for phi in self.p.blocks.iter().flat_map(|b| &b.phis) {
+                if phi.args.iter().any(|a| some.contains(a)) {
+                    some.insert(phi.value);
+                }
+            }
+            if some.len() == before {
+                break;
+            }
+        }
+        let holds = |(b, i): Site, v: Value, dwords: &HashSet<Value>| {
+            let guard = lanes.guards.get(b).and_then(|g| *g.get(i)?);
+            let mut known = vec![(lanes.reach[b], true)];
+            known.extend(guard.map(|g| (g, true)));
+            some.contains(&v) && self.can_hold(v, known, dwords, &mut Vec::new(), &mut 1000)
+        };
+        loop {
+            let before = dwords.len();
+            for (site, inst) in insts() {
+                if let Some((v, from)) = passed(inst)
+                    && !dwords.contains(&v)
+                    && from
+                        .iter()
+                        .any(|t| matches!(*t, Term::Value(x) if holds(site, x, &dwords)))
+                {
+                    dwords.insert(v);
+                }
+            }
+            if dwords.len() == before {
+                break;
+            }
+        }
+        insts()
+            .find(|&(site, inst)| {
+                passed(inst).is_none()
+                    && !res.waterfall.compares.contains(&site)
+                    && !inst
+                        .writes
+                        .iter()
+                        .any(|w| res.waterfall.reads.contains(&w.1))
+                    && inst.reads.iter().any(|&(r, v)| {
+                        holds(site, v, &dwords)
+                            && !named(inst, r)
+                            && crate::ir::operand_reads(self.p, inst).contains(&r)
+                    })
+            })
+            .map(|(site, _)| site)
+    }
+
+    fn can_hold(
+        &self,
+        v: Value,
+        known: Known,
+        dwords: &HashSet<Value>,
+        through: &mut Vec<Value>,
+        steps: &mut usize,
+    ) -> bool {
+        if dwords.contains(&v) || *steps == 0 {
+            return true;
+        }
+        *steps -= 1;
+        let (Some((block, i)), Some(lanes)) = (self.phis[v.0 as usize], self.lanes) else {
+            return false;
+        };
+        if through.contains(&v) {
+            return false;
+        }
+        through.push(v);
+        let b = &self.p.blocks[block];
+        let round = b.preds.iter().any(|&q| self.rpo[q] >= self.rpo[block]);
+        let can = b.preds.iter().zip(&b.phis[i].args).any(|(&q, &arg)| {
+            let mut known = if round { Vec::new() } else { known.clone() };
+            known.push((lanes.reach[q], true));
+            if let LaneExit::Branch {
+                when,
+                taken,
+                not_taken,
+            } = lanes.exits[q]
+                && taken != not_taken
+            {
+                known.push((when, taken == block));
+            }
+            self.meet(lanes, &known) && self.can_hold(arg, known, dwords, through, steps)
+        });
+        through.pop();
+        can
     }
 
     /// The address of an access that traces to no root parameter (`why`
