@@ -260,7 +260,8 @@ pub unsafe fn install(hash: &str, base: usize, size: usize, settings_hooked: boo
     let matches = |offset: usize, code: &[u8]| unsafe {
         std::slice::from_raw_parts((base + offset) as *const u8, code.len()) == code
     };
-    if !matches(RESET, RESET_ENTRY)
+    let reset_chained = crate::hooks::reflection_setup_detoured();
+    if (!reset_chained && !matches(RESET, RESET_ENTRY))
         || !matches(DESTROY, DESTROY_ENTRY)
         || unsafe { ((base + UPSCALE) as *const u8).read() } != 1
     {
@@ -273,21 +274,24 @@ pub unsafe fn install(hash: &str, base: usize, size: usize, settings_hooked: boo
         }
         return;
     }
-    // Publish controls only after both hooks succeed. A partially installed
-    // callback is inert. The loader verifies each whole prologue again.
+    // Publish controls only after required hooks succeed. When `hooks::reflection_tiles`
+    // already owns the `+0x1EEA9E0` detour, chain through `run_reset_chained` and hook
+    // `DESTROY` (`+0x358D170`) here instead of colliding on the patched `RESET` prologue.
     let hooks = || -> anyhow::Result<()> {
         // SAFETY: checked retail functions with position-independent entries,
         // mapped before title execution. No branch enters either prologue.
         // `RESET_ENTRY` is 9 pure push bytes with zero RIP-relative operands.
         unsafe {
             callhook::hook_entry(base + DESTROY, DESTROY_ENTRY, destroy)?;
-            larp_loader::detour(
-                base + RESET,
-                RESET_ENTRY,
-                &[],
-                reset_detour as *const () as usize,
-                &RESET_ORIG,
-            )?;
+            if !reset_chained {
+                larp_loader::detour(
+                    base + RESET,
+                    RESET_ENTRY,
+                    &[],
+                    reset_detour as *const () as usize,
+                    &RESET_ORIG,
+                )?;
+            }
         }
         Ok(())
     };
@@ -323,7 +327,37 @@ pub unsafe fn install(hash: &str, base: usize, size: usize, settings_hooked: boo
         controls.guard_ranges();
     }
     let _ = CONTROLS.set(controls);
-    tracing::info!(mode = ?effective_mode, car_paint_full = want_car_paint, "reflection reset and teardown hooks installed");
+    tracing::info!(
+        mode = ?effective_mode,
+        car_paint_full = want_car_paint,
+        chained_reset = reset_chained,
+        "reflection reset and teardown hooks installed"
+    );
+}
+
+/// Chained `RESET` (`0x141EEA9E0`) wrapper invoked from `hooks::reflection_setup` when
+/// `hooks::reflection_tiles` already owns the `RESET` detour and `OWN_TILES` separation.
+pub(crate) fn run_reset_chained(rcx: u64, call_orig: impl FnOnce()) {
+    let Some(controls) = CONTROLS.get() else {
+        call_orig();
+        return;
+    };
+    if larp_hle::beer::armed() {
+        call_orig();
+        return;
+    }
+    if controls.car_paint_full {
+        controls.sync_car_paint_upscale(rcx as usize);
+    }
+    controls.reset_probe_clamp();
+    let armed = controls.armed.load(Ordering::Relaxed);
+    if armed {
+        controls.begin_reset();
+    }
+    call_orig();
+    if armed {
+        controls.finish_reset(controls.mode.active());
+    }
 }
 
 /// Direct Win64 wrapper detour for `RESET` (`0x141EEA9E0..0x141EED8E1`):
@@ -369,7 +403,18 @@ unsafe extern "C" fn destroy(_: *mut Regs) {
         // Both slot pairs are released unconditionally by the retail
         // destructor. Auto may still be unarmed (SR, or RR unavailable).
         // Off and RT-disabled runs never install this callback.
-        let separated = controls.clear_aliases();
+        let separated = if crate::hooks::reflection_setup_detoured() {
+            let (sep, rest) = crate::hooks::separate_reflection_tiles_for_destroy();
+            if sep > 0 {
+                TILE_SEPARATIONS.fetch_add(sep as u64, Ordering::Relaxed);
+            }
+            if rest > 0 {
+                OWN_RESTORES.fetch_add(rest as u64, Ordering::Relaxed);
+            }
+            sep
+        } else {
+            controls.clear_aliases()
+        };
         if separated > 0 {
             tracing::info!(
                 separated,
