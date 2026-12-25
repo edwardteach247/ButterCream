@@ -5522,6 +5522,7 @@ struct P78TlasEmitState {
     copy_offsets: Vec<u32>,
     /// Reusable scratch maps for spawn/despawn shift matching (0 steady-state allocs).
     unresolved_slots: Vec<usize>,
+    unclaimed_ents: Vec<u32>,
     exact_unclaimed: crate::host::FastMap<u64, Vec<u32>>,
     ordinal_unclaimed: crate::host::FastMap<u64, Vec<u32>>,
     ordinal_cursor: crate::host::FastMap<u64, u32>,
@@ -6422,6 +6423,7 @@ impl PartitionedRtSceneRegistry {
         let mut new_packed = std::mem::take(&mut emit.new_packed);
         let mut new_copies = std::mem::take(&mut emit.new_copies);
         let mut unresolved = std::mem::take(&mut emit.unresolved_slots);
+        let mut unclaimed = std::mem::take(&mut emit.unclaimed_ents);
         new_slot_entity.clear();
         new_slot_entity.resize(count, u32::MAX);
         new_packed.clear();
@@ -6429,6 +6431,7 @@ impl PartitionedRtSceneRegistry {
         new_copies.clear();
         new_copies.resize(count, NONE);
         unresolved.clear();
+        unclaimed.clear();
 
         // Phase 1: in-place exact semantic match (O(1) per slot, handles unchanged prefix & noise bits).
         let prefix = if !size_changed { first_diff } else { 0 };
@@ -6468,72 +6471,124 @@ impl PartitionedRtSceneRegistry {
                     blas_unchanged_hits += 1;
                     continue;
                 }
+                if ent.alive != 0 && ent.last_seen_epoch != epoch {
+                    unclaimed.push(ent_idx);
+                }
             }
             unresolved.push(i);
+        }
+        for i in count..old_len {
+            let ent_idx = emit.slot_entity[i];
+            let ent = &emit.entities[ent_idx as usize];
+            if ent.alive != 0 && ent.last_seen_epoch != epoch {
+                unclaimed.push(ent_idx);
+            }
         }
 
         // Phase 2: stable shift match by `(guest_blas_va, exact semantic raw desc)`.
         // Retains 100% of static promotions with 0 demotions & 0 backoff across spawn/despawn shifts!
-        if !unresolved.is_empty() {
-            let mut exact_unclaimed = std::mem::take(&mut emit.exact_unclaimed);
-            exact_unclaimed.clear();
-            for (idx, ent) in emit.entities.iter().enumerate() {
-                if ent.alive != 0 && ent.last_seen_epoch != epoch {
-                    exact_unclaimed
-                        .entry(raw_desc_sem_hash(&ent.raw_desc))
-                        .or_default()
-                        .push(idx as u32);
-                }
-            }
+        // Scans ONLY `unclaimed` (not all `emit.entities`) and avoids HashMap heap churn for <=16 deltas.
+        if !unresolved.is_empty() && !unclaimed.is_empty() {
             let mut still_unresolved = Vec::new();
-            for &i in &unresolved {
-                let g = &guest[i];
-                let h = raw_desc_sem_hash(g);
-                let mut matched_idx = None;
-                if let Some(bucket) = exact_unclaimed.get_mut(&h) {
-                    if let Some(pos) = bucket.iter().position(|&ei| {
-                        let ent = &emit.entities[ei as usize];
-                        ent.alive != 0
-                            && ent.last_seen_epoch != epoch
-                            && raw_desc_sem_eq(&ent.raw_desc, g, use_avx2)
-                    }) {
-                        matched_idx = Some(bucket.swap_remove(pos));
+            if unclaimed.len() <= 16 {
+                for &i in &unresolved {
+                    let g = &guest[i];
+                    let matched_idx = unclaimed
+                        .iter()
+                        .position(|&ei| {
+                            let ent = &emit.entities[ei as usize];
+                            ent.alive != 0
+                                && ent.last_seen_epoch != epoch
+                                && raw_desc_sem_eq(&ent.raw_desc, g, use_avx2)
+                        })
+                        .map(|pos| unclaimed.swap_remove(pos));
+                    if let Some(ent_idx) = matched_idx {
+                        let ent = &mut emit.entities[ent_idx as usize];
+                        ent.raw_desc = *g;
+                        ent.last_seen_epoch = epoch;
+                        ent.slot_idx = i as u32;
+                        new_slot_entity[i] = ent_idx;
+                        new_packed[i] = ent.packed;
+                        new_copies[i] = ent.copy_offset;
+                        if ent.is_static != 0 {
+                            static_reused += 1;
+                        }
+                        slot_hits += 1;
+                        blas_unchanged_hits += 1;
+                        order_dirty = true;
+                    } else {
+                        still_unresolved.push(i);
                     }
                 }
-                if let Some(ent_idx) = matched_idx {
-                    let ent = &mut emit.entities[ent_idx as usize];
-                    ent.raw_desc = *g;
-                    ent.last_seen_epoch = epoch;
-                    ent.slot_idx = i as u32;
-                    new_slot_entity[i] = ent_idx;
-                    new_packed[i] = ent.packed;
-                    new_copies[i] = ent.copy_offset;
-                    if ent.is_static != 0 {
-                        static_reused += 1;
+            } else {
+                let mut exact_unclaimed = std::mem::take(&mut emit.exact_unclaimed);
+                exact_unclaimed.clear();
+                for &idx in &unclaimed {
+                    let ent = &emit.entities[idx as usize];
+                    if ent.alive != 0 && ent.last_seen_epoch != epoch {
+                        exact_unclaimed
+                            .entry(raw_desc_sem_hash(&ent.raw_desc))
+                            .or_default()
+                            .push(idx);
                     }
-                    slot_hits += 1;
-                    blas_unchanged_hits += 1;
-                    order_dirty = true;
-                } else {
-                    still_unresolved.push(i);
                 }
+                for &i in &unresolved {
+                    let g = &guest[i];
+                    let h = raw_desc_sem_hash(g);
+                    let mut matched_idx = None;
+                    if let Some(bucket) = exact_unclaimed.get_mut(&h) {
+                        if let Some(pos) = bucket.iter().position(|&ei| {
+                            let ent = &emit.entities[ei as usize];
+                            ent.alive != 0
+                                && ent.last_seen_epoch != epoch
+                                && raw_desc_sem_eq(&ent.raw_desc, g, use_avx2)
+                        }) {
+                            matched_idx = Some(bucket.swap_remove(pos));
+                        }
+                    }
+                    if let Some(ent_idx) = matched_idx {
+                        let ent = &mut emit.entities[ent_idx as usize];
+                        ent.raw_desc = *g;
+                        ent.last_seen_epoch = epoch;
+                        ent.slot_idx = i as u32;
+                        new_slot_entity[i] = ent_idx;
+                        new_packed[i] = ent.packed;
+                        new_copies[i] = ent.copy_offset;
+                        if ent.is_static != 0 {
+                            static_reused += 1;
+                        }
+                        slot_hits += 1;
+                        blas_unchanged_hits += 1;
+                        order_dirty = true;
+                    } else {
+                        still_unresolved.push(i);
+                    }
+                }
+                exact_unclaimed.clear();
+                emit.exact_unclaimed = exact_unclaimed;
+                unclaimed.retain(|&ei| emit.entities[ei as usize].last_seen_epoch != epoch);
             }
-            exact_unclaimed.clear();
-            emit.exact_unclaimed = exact_unclaimed;
             unresolved = still_unresolved;
         }
 
         // Phase 3: stable `(guest_blas_va, instance_ordinal)` match for moved/mutated entities & spawns.
         if !unresolved.is_empty() {
-            let mut ord_unclaimed = std::mem::take(&mut emit.ordinal_unclaimed);
             let mut ord_cursor = std::mem::take(&mut emit.ordinal_cursor);
-            ord_unclaimed.clear();
             ord_cursor.clear();
-            for (idx, ent) in emit.entities.iter().enumerate() {
-                if ent.alive != 0 && ent.last_seen_epoch != epoch {
-                    ord_unclaimed.entry(ent.guest_blas_va).or_default().push(idx as u32);
+            let use_ord_map = unclaimed.len() > 16;
+            let mut ord_unclaimed = if use_ord_map {
+                let mut m = std::mem::take(&mut emit.ordinal_unclaimed);
+                m.clear();
+                for &idx in &unclaimed {
+                    let ent = &emit.entities[idx as usize];
+                    if ent.alive != 0 && ent.last_seen_epoch != epoch {
+                        m.entry(ent.guest_blas_va).or_default().push(idx);
+                    }
                 }
-            }
+                Some(m)
+            } else {
+                None
+            };
             for &i in &unresolved {
                 let g = &guest[i];
                 if i + 4 < count {
@@ -6546,13 +6601,33 @@ impl PartitionedRtSceneRegistry {
                 let ord_slot = ord_cursor.entry(guest_blas_va).or_insert(0);
                 let ordinal = *ord_slot;
                 *ord_slot = ord_slot.wrapping_add(1);
-                let reused = ord_unclaimed.get_mut(&guest_blas_va).and_then(|list| {
-                    if let Some(pos) = list.iter().position(|&ei| emit.entities[ei as usize].ordinal == ordinal) {
-                        Some(list.swap_remove(pos))
-                    } else {
-                        list.pop()
+                let reused = if let Some(ref mut map) = ord_unclaimed {
+                    map.get_mut(&guest_blas_va).and_then(|list| {
+                        if let Some(pos) =
+                            list.iter().position(|&ei| emit.entities[ei as usize].ordinal == ordinal)
+                        {
+                            Some(list.swap_remove(pos))
+                        } else {
+                            list.pop()
+                        }
+                    })
+                } else if !unclaimed.is_empty() {
+                    let mut exact_pos = None;
+                    let mut fallback_pos = None;
+                    for (pos, &ei) in unclaimed.iter().enumerate() {
+                        let ent = &emit.entities[ei as usize];
+                        if ent.guest_blas_va == guest_blas_va {
+                            if exact_pos.is_none() && ent.ordinal == ordinal {
+                                exact_pos = Some(pos);
+                                break;
+                            }
+                            fallback_pos = Some(pos);
+                        }
                     }
-                });
+                    exact_pos.or(fallback_pos).map(|pos| unclaimed.swap_remove(pos))
+                } else {
+                    None
+                };
                 let (hva, coff, ms) = resolve_guest_blas(blas, guest_blas_va);
                 let (packed, packed_coff, non_fin) =
                     pack_guest_desc_flat(g, hva, coff, ms, use_avx2);
@@ -6612,18 +6687,23 @@ impl PartitionedRtSceneRegistry {
                 self.deltas_applied += 1;
                 order_dirty = true;
             }
-            ord_unclaimed.clear();
+            if let Some(mut m) = ord_unclaimed {
+                m.clear();
+                emit.ordinal_unclaimed = m;
+            }
             ord_cursor.clear();
-            emit.ordinal_unclaimed = ord_unclaimed;
             emit.ordinal_cursor = ord_cursor;
         }
 
-        // Phase 4: reap entities absent from the new snapshot.
-        for idx in 0..emit.entities.len() {
-            if emit.entities[idx].alive != 0 && emit.entities[idx].last_seen_epoch != epoch {
-                emit.reap_entity(idx as u32);
+        // Phase 4: reap only unclaimed entities absent from the new snapshot (O(|unclaimed|)).
+        for &idx in &unclaimed {
+            let ent = &emit.entities[idx as usize];
+            if ent.alive != 0 && ent.last_seen_epoch != epoch {
+                emit.reap_entity(idx);
             }
         }
+        unclaimed.clear();
+        emit.unclaimed_ents = unclaimed;
 
         emit.slot_entity = new_slot_entity;
         emit.packed_descs = new_packed;

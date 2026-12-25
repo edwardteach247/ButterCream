@@ -262,6 +262,8 @@ impl LogicalState {
             s.targets_key = 0;
             s.targets_noted = None;
         }
+        s.discard_tainted_list = 0;
+        s.discard_tainted_epoch = 0;
         s.topology = self.topology;
         s.topology_set = self.topology_set;
         s.viewports.clear();

@@ -1383,7 +1383,9 @@ impl State {
             }
             self.before_fsr_reactive_target(list, p);
             self.sent.sync_cbvs(list, kind == DISPATCH);
-            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled()
+                && self.targets_need_discard_taint(list)
+            {
                 self.taint_bound_targets_for_discard(list, false);
             }
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });

@@ -3530,9 +3530,8 @@ pub(super) fn note_discard_acquisitions_on(
         return;
     }
     count(C_RG_DISCARD_ACQS, acqs.len() as u64);
-    for &acq in acqs {
-        list.push_discard_event(DiscardEvent::Acquire(acq));
-    }
+    list.bump_discard_acq_epoch();
+    list.push_discard_events_batch(acqs.iter().copied().map(DiscardEvent::Acquire));
 }
 
 /// Records incoming texture barriers onto `list` for exact cross-list submission replay.
@@ -3546,17 +3545,17 @@ pub(super) fn observe_discard_barriers_on(
     if textures.is_empty() || !super::discard_zero::dag_overwrite_elide_enabled() {
         return;
     }
-    for t in textures {
+    list.push_discard_events_batch(textures.iter().filter_map(|t| {
         if t.resource.is_null() {
-            continue;
+            return None;
         }
         let span = lookup_tex_span(t.resource, res_spans);
-        list.push_discard_event(DiscardEvent::BarrierTex {
+        Some(DiscardEvent::BarrierTex {
             resource: t.resource as usize,
             sub: t.sub,
             span,
-        });
-    }
+        })
+    }));
 }
 
 /// Records a fail-closed taint for all unproven pending discards on `list`.
@@ -3577,6 +3576,20 @@ pub(crate) fn taint_non_rt_pending_discards_on(list: &crate::host::HostList) {
         return;
     }
     list.push_discard_event(DiscardEvent::TaintNonRt);
+}
+
+/// Records resource-targeted taints for multiple bound RT/DSV resources under one `HostList` lock.
+pub(crate) fn taint_pending_discards_for_resources_on(
+    list: &crate::host::HostList,
+    resources: &[usize],
+) {
+    if resources.is_empty() || !super::discard_zero::dag_overwrite_elide_enabled() {
+        return;
+    }
+    list.push_discard_events_batch(resources.iter().copied().filter(|&r| r != 0).map(|resource| {
+        let res_span = super::discard_zero::pooled_span_from_raw(resource as *mut core::ffi::c_void);
+        DiscardEvent::TaintResource { resource, res_span }
+    }));
 }
 
 /// Records a resource-targeted taint matching `resource` or overlapping its exact

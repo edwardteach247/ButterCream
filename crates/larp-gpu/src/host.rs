@@ -8975,6 +8975,9 @@ pub(crate) struct HostList {
     /// this recording so `release_owned_with_id` / `clear_into` skip all 15
     /// cold branches in a single `if cold != 0` check on >95% of lists.
     cold_dirty: std::sync::atomic::AtomicU64,
+    /// Monotonic non-zero epoch bumped on list open and on every `DiscardEvent::Acquire`
+    /// (`FN2-MEM.5`), letting `draw::State` skip redundant per-draw RT/DSV taints in 1 relaxed load.
+    discard_acq_epoch: std::sync::atomic::AtomicU32,
     /// Single lazy mutex backing the 11 rare/cold per-list fields (`ColdListState`).
     cold: OnceLock<Mutex<Box<ColdListState>>>,
     /// Lock-free mirror of `rt_boundary.wait`: lets `list::with_state` check
@@ -19265,6 +19268,7 @@ impl Host {
                 mesh_epoch: OnceLock::new(),
                 alloc_kind: kind,
                 cold_dirty: std::sync::atomic::AtomicU64::new(0),
+                discard_acq_epoch: std::sync::atomic::AtomicU32::new(1),
                 cold: OnceLock::new(),
                 has_rt_wait: std::sync::atomic::AtomicBool::new(false),
                 has_rt_boundary: std::sync::atomic::AtomicBool::new(false),
@@ -27315,6 +27319,21 @@ impl Host {
         // Order behind any queued RT new-tile maps on `copy_queue` so `UpdateTileMappings`
         // on GRAPHICS and `copy_queue` never overlap on the same reserved RT resource (`id=1047`).
         let _ = self.behind_rt_tiles(crate::queues::GRAPHICS);
+        // Prevent D3D12Core/nvwgf2umx/dxgkrnl AB-BA deadlock when `LARP_COPY_WAIT_BEFORE_SIGNAL=1`
+        // + `LARP_ASYNC_COPY_SUBMIT=1`: `UpdateTileMappings` on `GRAPHICS` can hold the WDDM
+        // paging/queue lock while waiting on an unsignalled `Wait(&copy_fence / &stream_copy_fence /
+        // &rt_tiles_fence / &upload_fence)` that `larp-copy-frame` / `larp-copy-submit` has not yet
+        // called `Signal()` for (proven 3/3 hang on 3 GB Maxwell vs 5/5 pass once drained).
+        // Fast-returns in 4 acquire loads when the copy threads have already submitted `Signal()`.
+        if async_copy_submit_on() && copy_wait_before_signal_on() {
+            let copy_target = self.copy_waited[crate::queues::GRAPHICS].load(Ordering::Acquire);
+            let stream_target = self.stream_copy_waited[crate::queues::GRAPHICS].load(Ordering::Acquire);
+            let rt_target = self.rt_tiles_waited[crate::queues::GRAPHICS].load(Ordering::Acquire);
+            let upload_target = self.upload_waited[crate::queues::GRAPHICS].load(Ordering::Acquire);
+            if copy_target > 0 || stream_target > 0 || rt_target > 0 || upload_target > 0 {
+                self.wait_copy_submitted(copy_target, stream_target, rt_target, upload_target);
+            }
+        }
         // D3D12 forbids UpdateTileMappings on sparse RT buffers while the async
         // RT build compute queue has in-flight writes (`id=1047`).
         self.queue_op(crate::queues::GRAPHICS);
@@ -31457,6 +31476,7 @@ impl HostList {
             self.reset_mesh_epoch();
         }
         crate::barriers::loom_opened(self);
+        self.bump_discard_acq_epoch();
         self.bound_view_heap.store(0, Ordering::Relaxed);
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
@@ -33931,6 +33951,17 @@ impl HostList {
         (self.cold_dirty.load(Ordering::Relaxed) & COLD_PENDING_DISCARDS) != 0
     }
 
+    #[inline(always)]
+    pub(crate) fn discard_acq_epoch(&self) -> u32 {
+        self.discard_acq_epoch.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn bump_discard_acq_epoch(&self) {
+        let next = self.discard_acq_epoch.load(Ordering::Relaxed).wrapping_add(1);
+        self.discard_acq_epoch.store(if next == 0 { 1 } else { next }, Ordering::Relaxed);
+    }
+
     pub(crate) fn push_discard_event(&self, ev: crate::barriers::graph::DiscardEvent) {
         use crate::barriers::graph::DiscardEvent;
         let mut deferred = self.deferred();
@@ -33947,6 +33978,37 @@ impl HostList {
         if !redundant {
             events.push(ev);
         }
+        self.mark_cold(COLD_PENDING_DISCARDS);
+    }
+
+    pub(crate) fn push_discard_events_batch<I>(&self, iter: I)
+    where
+        I: IntoIterator<Item = crate::barriers::graph::DiscardEvent>,
+    {
+        use crate::barriers::graph::DiscardEvent;
+        let mut it = iter.into_iter();
+        let Some(first) = it.next() else { return };
+        let mut deferred = self.deferred();
+        let events = &mut deferred.pending_discards;
+        let mut push_one = |ev: DiscardEvent| {
+            let redundant = match (events.last(), ev) {
+                (Some(DiscardEvent::TaintAll), DiscardEvent::TaintAll | DiscardEvent::TaintNonRt) => true,
+                (Some(DiscardEvent::TaintNonRt), DiscardEvent::TaintNonRt) => true,
+                (
+                    Some(DiscardEvent::TaintResource { resource: prev, .. }),
+                    DiscardEvent::TaintResource { resource: cur, .. },
+                ) if *prev == cur => true,
+                _ => false,
+            };
+            if !redundant {
+                events.push(ev);
+            }
+        };
+        push_one(first);
+        for ev in it {
+            push_one(ev);
+        }
+        drop(deferred);
         self.mark_cold(COLD_PENDING_DISCARDS);
     }
 

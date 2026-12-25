@@ -286,9 +286,76 @@ static CONTRACTS: RwLock<ContractTable> = RwLock::new(ContractTable {
     verify_announced: BTreeSet::new(),
 });
 static CONTRACTS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CONTRACTS_MIN_START: AtomicUsize = AtomicUsize::new(usize::MAX);
+static CONTRACTS_MAX_END: AtomicUsize = AtomicUsize::new(0);
 
-fn contract_overlapping_keys(table: &ContractTable, start: usize, end: usize) -> Vec<usize> {
-    let mut keys = Vec::new();
+#[inline(always)]
+fn contracts_may_overlap(start: usize, end: usize) -> bool {
+    if !CONTRACTS_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let min_s = CONTRACTS_MIN_START.load(Ordering::Relaxed);
+    let max_e = CONTRACTS_MAX_END.load(Ordering::Relaxed);
+    end > min_s && start < max_e
+}
+
+fn contract_has_overlap(table: &ContractTable, start: usize, end: usize) -> bool {
+    for &s in &table.large {
+        if s >= end {
+            break;
+        }
+        if let Some(e) = table.by_start.get(&s)
+            && e.end > start
+        {
+            return true;
+        }
+    }
+    let lo = start.saturating_sub(CONTRACT_SMALL_MAX);
+    for (&s, e) in table.by_start.range(lo..end) {
+        if e.end > start && e.end.saturating_sub(s) <= CONTRACT_SMALL_MAX {
+            return true;
+        }
+    }
+    false
+}
+
+struct OverlapKeys {
+    inline: [usize; 8],
+    inline_len: usize,
+    spill: Vec<usize>,
+}
+
+impl OverlapKeys {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [0; 8],
+            inline_len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, key: usize) {
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = key;
+            self.inline_len += 1;
+        } else {
+            self.spill.push(key);
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.inline[..self.inline_len]
+            .iter()
+            .copied()
+            .chain(self.spill.iter().copied())
+    }
+}
+
+fn contract_overlapping_keys(table: &ContractTable, start: usize, end: usize) -> OverlapKeys {
+    let mut keys = OverlapKeys::new();
     for &s in &table.large {
         if s >= end {
             break;
@@ -453,6 +520,8 @@ fn contract_register_inner(start: usize, end: usize, initial_data: bool, is_scra
     if verify {
         table.verify_announced.extend(first..last);
     }
+    CONTRACTS_MIN_START.fetch_min(start, Ordering::Relaxed);
+    CONTRACTS_MAX_END.fetch_max(end, Ordering::Relaxed);
     CONTRACTS_ACTIVE.store(true, Ordering::Release);
 }
 
@@ -473,6 +542,8 @@ pub(crate) fn contract_unregister(start: usize, end: usize, mark_dirty: bool) {
         if table.by_start.is_empty() {
             table.verify_announced.clear();
             CONTRACTS_ACTIVE.store(false, Ordering::Release);
+            CONTRACTS_MIN_START.store(usize::MAX, Ordering::Relaxed);
+            CONTRACTS_MAX_END.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -498,17 +569,19 @@ pub(crate) fn contract_unregister_at(start: usize, mark_dirty: bool) {
     if table.by_start.is_empty() {
         table.verify_announced.clear();
         CONTRACTS_ACTIVE.store(false, Ordering::Release);
+        CONTRACTS_MIN_START.store(usize::MAX, Ordering::Relaxed);
+        CONTRACTS_MAX_END.store(0, Ordering::Relaxed);
     }
 }
 
 /// Announces that a CPU write lock opened over `[lock_start, lock_end)`.
 pub(crate) fn contract_lock_open(lock_start: usize, lock_end: usize) {
-    if lock_start == 0 || lock_start >= lock_end || !CONTRACTS_ACTIVE.load(Ordering::Acquire) {
+    if lock_start == 0 || lock_start >= lock_end || !contracts_may_overlap(lock_start, lock_end) {
         return;
     }
     let has_overlap = {
         let table = CONTRACTS.read().unwrap_or_else(|e| e.into_inner());
-        !contract_overlapping_keys(&table, lock_start, lock_end).is_empty()
+        contract_has_overlap(&table, lock_start, lock_end)
     };
     if !has_overlap {
         return;
@@ -519,7 +592,7 @@ pub(crate) fn contract_lock_open(lock_start: usize, lock_end: usize) {
     let verify = watch_verify();
     let mut table = CONTRACTS.write().unwrap_or_else(|e| e.into_inner());
     let keys = contract_overlapping_keys(&table, lock_start, lock_end);
-    for s in keys {
+    for s in keys.iter() {
         if let Some(e) = table.by_start.get_mut(&s) {
             e.open_locks = e.open_locks.saturating_add(1);
             let clamped = (lock_start.max(s), lock_end.min(e.end));
@@ -544,12 +617,12 @@ pub(crate) fn contract_lock_close(
     dirty_start: usize,
     dirty_end: usize,
 ) {
-    if lock_start == 0 || lock_start >= lock_end || !CONTRACTS_ACTIVE.load(Ordering::Acquire) {
+    if lock_start == 0 || lock_start >= lock_end || !contracts_may_overlap(lock_start, lock_end) {
         return;
     }
     let has_overlap = {
         let table = CONTRACTS.read().unwrap_or_else(|e| e.into_inner());
-        !contract_overlapping_keys(&table, lock_start, lock_end).is_empty()
+        contract_has_overlap(&table, lock_start, lock_end)
     };
     if !has_overlap {
         return;
@@ -562,7 +635,7 @@ pub(crate) fn contract_lock_close(
     let verify = watch_verify();
     let mut table = CONTRACTS.write().unwrap_or_else(|e| e.into_inner());
     let keys = contract_overlapping_keys(&table, lock_start, lock_end);
-    for s in keys {
+    for s in keys.iter() {
         if let Some(e) = table.by_start.get_mut(&s) {
             e.open_locks = e.open_locks.saturating_sub(1);
             let clamped = (lock_start.max(s), lock_end.min(e.end));

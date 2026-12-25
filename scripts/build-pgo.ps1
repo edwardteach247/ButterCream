@@ -183,20 +183,16 @@ function Assert-PgoSymbolMatch {
     }
 
     $badTotal = $mismatchedFuncs + $discardedFuncs
-    if ($totalFuncs -eq 0) {
-        $totalFuncs = $matchedFuncs + $badTotal
-    } elseif (-not $sawAggregateMatch -and $matchedFuncs -eq 0 -and $totalFuncs -ge $badTotal) {
-        $matchedFuncs = $totalFuncs - $badTotal
-    }
-
     $hotMatchedTotal = 0
     foreach ($prefix in $HotPrefixes) { $hotMatchedTotal += $hotMatched[$prefix] }
 
     # When link.exe /USEPROFILE or LLVM profile-use succeeds silently without printing
-    # every matched symbol name, cross-check the top hot functions inside merged.profdata
-    # (only if the log did not report 0 matched functions or explicit hot mismatches).
+    # every matched symbol name (or emits only mismatch warnings without an aggregate
+    # total), inspect `llvm-profdata show --topn=200` to obtain both the true total
+    # function denominator (`Total functions: N`) and hot-crate coverage.
     $explicitZeroMatch = $sawAggregateMatch -and ($matchedFuncs -eq 0)
-    if ($hotMatchedTotal -eq 0 -and -not $explicitZeroMatch -and -not $sawExplicitHotMatchLine -and $ProfDataPath -and $ProfDataTool) {
+    $needProfShow = ($hotMatchedTotal -eq 0 -and -not $explicitZeroMatch -and -not $sawExplicitHotMatchLine) -or ($totalFuncs -eq 0 -and -not $sawAggregateMatch)
+    if ($needProfShow -and $ProfDataPath -and $ProfDataTool) {
         if ((Test-Path -LiteralPath $ProfDataPath -PathType Leaf) -and (Test-Path -LiteralPath $ProfDataTool -PathType Leaf)) {
             $prevEap = $ErrorActionPreference
             try {
@@ -208,16 +204,28 @@ function Assert-PgoSymbolMatch {
             }
             if ($topExit -eq 0) {
                 foreach ($tline in $topLines) {
-                    foreach ($prefix in $HotPrefixes) {
-                        if ($tline -match $hotPatterns[$prefix]) {
-                            $hotMatched[$prefix]++
+                    if ($totalFuncs -eq 0 -and $tline -match '(?i)^\s*Total\s+functions\s*:\s*(\d+)\b') {
+                        $totalFuncs = [int]$Matches[1]
+                    }
+                    if ($hotMatchedTotal -eq 0 -and -not $explicitZeroMatch -and -not $sawExplicitHotMatchLine) {
+                        foreach ($prefix in $HotPrefixes) {
+                            if ($tline -match $hotPatterns[$prefix]) {
+                                $hotMatched[$prefix]++
+                            }
                         }
                     }
                 }
-                $hotMatchedTotal = 0
-                foreach ($prefix in $HotPrefixes) { $hotMatchedTotal += $hotMatched[$prefix] }
+                if ($hotMatchedTotal -eq 0) {
+                    foreach ($prefix in $HotPrefixes) { $hotMatchedTotal += $hotMatched[$prefix] }
+                }
             }
         }
+    }
+
+    if ($totalFuncs -eq 0) {
+        $totalFuncs = $matchedFuncs + $badTotal
+    } elseif (-not $sawAggregateMatch -and $matchedFuncs -eq 0 -and $totalFuncs -ge $badTotal) {
+        $matchedFuncs = $totalFuncs - $badTotal
     }
 
     $mismatchPct = if ($totalFuncs -gt 0) {
@@ -270,6 +278,30 @@ function Assert-PgoSymbolMatch {
         }
     }
     return $result
+}
+
+function Ensure-ReleaseAgilitySdk {
+    param([Parameter(Mandatory = $true)][string]$RepoRoot)
+    $relD3d = Join-Path $RepoRoot 'target\release\D3D12'
+    $relCore = Join-Path $relD3d 'D3D12Core.dll'
+    if (Test-Path -LiteralPath $relCore -PathType Leaf) {
+        return
+    }
+    $sources = @(
+        (Join-Path $RepoRoot 'target\fast-rel\D3D12'),
+        (Join-Path $RepoRoot 'target\diag-fast\D3D12'),
+        (Join-Path $RepoRoot 'target\tracy\D3D12')
+    )
+    foreach ($src in $sources) {
+        $srcCore = Join-Path $src 'D3D12Core.dll'
+        if (Test-Path -LiteralPath $srcCore -PathType Leaf) {
+            New-Item -ItemType Directory -Path $relD3d -Force | Out-Null
+            Copy-Item -Path (Join-Path $src '*') -Destination $relD3d -Force
+            Write-Host "[build-pgo] Staged Agility SDK D3D12\D3D12Core.dll into '$relD3d' from '$src'."
+            return
+        }
+    }
+    throw "Missing Agility SDK '$relCore' and no sibling target\*\D3D12\D3D12Core.dll found. Refusing to train/ship PGO on inbox Windows SDK 616 (byteviews=false)."
 }
 
 function Invoke-PgoTrainTours {
@@ -363,6 +395,7 @@ try {
         $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
         & cargo build --release -p larp -F larp-hle/pgo-generate
         if ($LASTEXITCODE -ne 0) { throw "Stage 1 build failed (exit $LASTEXITCODE)." }
+        Ensure-ReleaseAgilitySdk -RepoRoot $repoRoot
         [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_LTO', $null, 'Process')
         [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', $null, 'Process')
 
@@ -502,6 +535,7 @@ try {
         $ErrorActionPreference = $prevBuildEap
     }
     if ($stage2Exit -ne 0) { throw "Stage 2 PGO release build failed (exit $stage2Exit)." }
+    Ensure-ReleaseAgilitySdk -RepoRoot $repoRoot
     $null = Assert-PgoSymbolMatch -LogLines @($stage2BuildLines) -ProfDataPath $stage2ProfData -ProfDataTool $profdata -MaxPgoMismatchPct $MaxPgoMismatchPct -AllowPgoMismatch:$AllowPgoMismatch
     [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_LTO', $null, 'Process')
     [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', $null, 'Process')

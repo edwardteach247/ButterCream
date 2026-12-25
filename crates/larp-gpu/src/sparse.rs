@@ -1995,9 +1995,23 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
     if freed_bytes > 0 {
         HELD[Class::StreamedMips as usize].fetch_sub(freed_bytes, Ordering::Relaxed);
     }
-    // Destroy retired reserved resources BEFORE returning their `heaps::Tiles` to the pool.
-    drop(dead_resources);
-    drop(dead_back);
+    // Offload retired reserved `ID3D12Resource::Release()` + tile-pool return onto
+    // `larp-reaper` so synchronous D3D12 resource destruction never stalls `Host::submit`
+    // (`CPU Prep`). Rust drops struct fields in declaration order: `_resources` strictly
+    // drops BEFORE `_tiles` returns pages to the heap pool.
+    if !dead_resources.is_empty() || !dead_back.is_empty() {
+        struct DeadVirtualBatch {
+            _resources: Vec<ID3D12Resource>,
+            _tiles: Vec<crate::heaps::Tiles>,
+        }
+        crate::host::retire_release(
+            0,
+            DeadVirtualBatch {
+                _resources: dead_resources,
+                _tiles: dead_back,
+            },
+        );
+    }
     if dead_reclaimed_tiles > 0 {
         LIVE_UNMAP_DEAD_RECLAIMED.fetch_add(dead_reclaimed_tiles, Ordering::Relaxed);
         UNMAPS[Class::StreamedMips as usize].fetch_add(dead_reclaimed_tiles, Ordering::Relaxed);

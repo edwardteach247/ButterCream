@@ -1254,6 +1254,11 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    /// Fast per-pass dedup latch for `FN2-MEM.5` (`LARP_DAG_OVERWRITE_ELIDE`): once all
+    /// currently bound RTVs + DSV have been tainted on `(list_ptr, discard_acq_epoch)`,
+    /// subsequent draws in the same pass skip `taint_bound_targets_for_discard` in 2 loads.
+    discard_tainted_list: usize,
+    discard_tainted_epoch: u32,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -5627,6 +5632,8 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            discard_tainted_list,
+            discard_tainted_epoch,
             viewports,
             scissors,
             blend,
@@ -5783,6 +5790,8 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        *discard_tainted_list = 0;
+        *discard_tainted_epoch = 0;
         viewports.reuse();
         scissors.reuse();
         *blend = None;
@@ -7100,6 +7109,8 @@ impl State {
         self.target_views.clear();
         self.target_views.extend_from_slice(new_slice);
         self.depth_view = new_depth;
+        self.discard_tainted_list = 0;
+        self.discard_tainted_epoch = 0;
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -12078,7 +12089,9 @@ impl State {
             if p.any_stores {
                 list.note_prior_gpu_write();
             }
-            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled()
+                && self.targets_need_discard_taint(list)
+            {
                 self.taint_bound_targets_for_discard(list, false);
             }
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
@@ -17545,21 +17558,24 @@ impl State {
                 self.clear_rect_indirect_cache();
             }
             // Evaluate full-RT overwrite proof BEFORE tainting bound targets (`FN2-MEM.5`).
-            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+            // Fast-skips in 2 loads once the bound RT/DSV set was already tainted on this list epoch.
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled()
+                && self.targets_need_discard_taint(list)
+            {
                 let mut proven_rt0 = false;
                 if hud.is_none()
                     && frontend.is_none()
                     && movie.is_none()
                     && let Some(p) = prepared
-                {
-                    let is_fullscreen = is_fullscreen_draw(
+                    && is_fullscreen_draw(
                         count,
                         instances,
                         self.topology == RECTANGLES,
                         rect_mode,
                         vertices,
-                    );
-                    proven_rt0 = self.try_record_full_overwrite_draw(list, p, is_fullscreen);
+                    )
+                {
+                    proven_rt0 = self.try_record_full_overwrite_draw(list, p, true);
                 }
                 self.taint_bound_targets_for_discard(list, proven_rt0);
             }
@@ -17613,29 +17629,43 @@ impl State {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn targets_need_discard_taint(&self, list: &HostList) -> bool {
+        let list_ptr = list as *const HostList as usize;
+        let epoch = list.discard_acq_epoch();
+        self.discard_tainted_list != list_ptr || self.discard_tainted_epoch != epoch
+    }
+
     /// Records resource-targeted fail-closed discard taints for every currently bound
     /// RTV (optionally skipping RT0 when just proven by a fullscreen opaque draw) and
     /// DSV, leaving unrelated pending `RENDER_TARGET`/`DEPTH_STENCIL_WRITE` discards
     /// untouched (`FN2-MEM.5` cross-list overwrite elision).
     #[cold]
     #[inline(never)]
-    fn taint_bound_targets_for_discard(&self, list: &HostList, skip_rt0: bool) {
+    pub(super) fn taint_bound_targets_for_discard(&mut self, list: &HostList, skip_rt0: bool) {
         let start = usize::from(skip_rt0);
+        let mut resources = [0usize; 9];
+        let mut n = 0usize;
         for record in self.target_views.iter().skip(start) {
-            if let Some(tex) = crate::resource::host_resource(record.resource) {
-                crate::barriers::graph::taint_pending_discards_for_resource_on(
-                    list,
-                    tex.as_raw() as usize,
-                );
+            if n < 8
+                && let Some(tex) = crate::resource::host_resource(record.resource)
+            {
+                resources[n] = tex.as_raw() as usize;
+                n += 1;
             }
         }
         if let Some(record) = self.depth_view
             && let Some(tex) = crate::resource::host_resource(record.resource)
         {
-            crate::barriers::graph::taint_pending_discards_for_resource_on(
-                list,
-                tex.as_raw() as usize,
-            );
+            resources[n] = tex.as_raw() as usize;
+            n += 1;
+        }
+        if n > 0 {
+            crate::barriers::graph::taint_pending_discards_for_resources_on(list, &resources[..n]);
+        }
+        if !skip_rt0 {
+            self.discard_tainted_list = list as *const HostList as usize;
+            self.discard_tainted_epoch = list.discard_acq_epoch();
         }
     }
 
@@ -18168,17 +18198,22 @@ impl State {
                 self.clear_rect_indirect_cache();
             }
             // Evaluate full-RT overwrite proof BEFORE tainting bound targets (`FN2-MEM.5`).
-            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+            // Fast-skips in 2 loads once the bound RT/DSV set was already tainted on this list epoch.
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled()
+                && self.targets_need_discard_taint(list)
+            {
                 let mut proven_rt0 = false;
-                if hud.is_none() && movie.is_none() {
-                    let is_fullscreen = is_fullscreen_draw(
+                if hud.is_none()
+                    && movie.is_none()
+                    && is_fullscreen_draw(
                         indices,
                         instances,
                         self.topology == RECTANGLES,
                         p.rects,
                         indices,
-                    );
-                    proven_rt0 = self.try_record_full_overwrite_draw(list, p, is_fullscreen);
+                    )
+                {
+                    proven_rt0 = self.try_record_full_overwrite_draw(list, p, true);
                 }
                 self.taint_bound_targets_for_discard(list, proven_rt0);
             }

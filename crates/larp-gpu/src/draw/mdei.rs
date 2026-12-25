@@ -1666,7 +1666,9 @@ impl State {
                 list.note_prior_gpu_write();
                 self.clear_rect_indirect_cache();
             }
-            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled()
+                && self.targets_need_discard_taint(list)
+            {
                 self.taint_bound_targets_for_discard(list, false);
             }
             list.note_draw_work(writes_uav);
@@ -2183,7 +2185,9 @@ impl State {
             list.note_compute_work();
         } else {
             crate::barriers::loom_work(list);
-            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled()
+                && self.targets_need_discard_taint(list)
+            {
                 self.taint_bound_targets_for_discard(list, false);
             }
             list.note_draw_work(if precise_gfx_uav_stage() { writes_uav } else { true });
