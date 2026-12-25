@@ -1545,6 +1545,9 @@ impl<'a> Presentation<'a> {
         let result = call();
         (self.marker)(self.frame, Kind::PresentEnd);
         self.clear();
+        if API.get().is_some_and(Result::is_ok) {
+            poll_latency_if_due(crate::host::now_us());
+        }
         result
     }
 
@@ -1703,20 +1706,80 @@ fn latency_since_line() -> Option<(crate::overlay::perf::LatencySource, Latency)
     Some((source, stats))
 }
 
+const LATENCY_POLL_INTERVAL_US: u64 = 250_000;
+static LAST_LATENCY_POLL_US: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn latency_poll_due(now_us: u64, last_us: u64, interval_us: u64) -> bool {
+    last_us == 0 || now_us.saturating_sub(last_us) >= interval_us
+}
+
+fn poll_and_record_latency() -> Option<(crate::overlay::perf::LatencySource, Latency)> {
+    let (source, stats) = latency_since_line()?;
+    observe_cpu_bound_from_latency(&stats);
+    let total_ms = stats
+        .total
+        .millis()
+        .or_else(|| stats.gpu.millis())
+        .map_or(0.0, |(_, avg, _)| avg as f32);
+    let os_queue_ms = stats.queue.millis().map_or(0.0, |(_, avg, _)| avg as f32);
+    crate::overlay::perf::record_latency(source, total_ms, os_queue_ms);
+    Some((source, stats))
+}
+
+fn parse_latency_poll_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn latency_poll_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_latency_poll_enabled(std::env::var("LARP_REFLEX_POLL").ok().as_deref()))
+}
+
+/// Polls `NvAPI_D3D_GetLatency` at 4 Hz even when `RUST_LOG` is `INFO` (Release),
+/// keeping `CpuSleep::Auto`, `observe_cpu_bound_from_latency`, `present_pacer`,
+/// and the F9 latency readout live outside `host.rs`'s `debug_on` log gate
+/// (`LARP_REFLEX_POLL=0` disables).
+fn poll_latency_if_due(now_us: u64) {
+    if !latency_poll_enabled() {
+        return;
+    }
+    let last = LAST_LATENCY_POLL_US.load(Relaxed);
+    if !latency_poll_due(now_us, last, LATENCY_POLL_INTERVAL_US) {
+        return;
+    }
+    if LAST_LATENCY_POLL_US
+        .compare_exchange(last, now_us.max(1), AcqRel, Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    if !submitting().active {
+        return;
+    }
+    if poll_and_record_latency().is_some() && cpu_sleep_auto_enabled() {
+        let trim_us = pace::auto_trim_us();
+        if trim_us > 0 {
+            static SAID_TRIM: AtomicBool = AtomicBool::new(false);
+            if !SAID_TRIM.swap(true, Relaxed) {
+                tracing::info!(
+                    auto_trim_us = trim_us,
+                    "Reflex CpuSleep::Auto: live slack trim engaged (Release poll active)"
+                );
+            }
+        }
+    }
+}
+
 /// The log's line of what was counted since the last, while the mode is on.
 pub(crate) fn line() {
     if !submitting().active {
         return;
     }
-    if let Some((source, stats)) = latency_since_line() {
-        observe_cpu_bound_from_latency(&stats);
-        let total_ms = stats
-            .total
-            .millis()
-            .or_else(|| stats.gpu.millis())
-            .map_or(0.0, |(_, avg, _)| avg as f32);
-        let os_queue_ms = stats.queue.millis().map_or(0.0, |(_, avg, _)| avg as f32);
-        crate::overlay::perf::record_latency(source, total_ms, os_queue_ms);
+    if let Some((_, stats)) = poll_and_record_latency() {
         tracing::info!("  Reflex latency: {stats}");
     }
     let sleeps = SLEEPS.swap(0, Relaxed);
@@ -1741,6 +1804,18 @@ pub(crate) fn line() {
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn latency_poll_interval_fires_at_start_and_after_quarter_second() {
+        assert!(latency_poll_due(0, 0, LATENCY_POLL_INTERVAL_US));
+        assert!(latency_poll_due(10, 0, LATENCY_POLL_INTERVAL_US));
+        assert!(!latency_poll_due(100_000, 1, LATENCY_POLL_INTERVAL_US));
+        assert!(!latency_poll_due(250_000, 1, LATENCY_POLL_INTERVAL_US));
+        assert!(latency_poll_due(250_001, 1, LATENCY_POLL_INTERVAL_US));
+        assert!(!latency_poll_due(50, 100, LATENCY_POLL_INTERVAL_US));
+        assert!(parse_latency_poll_enabled(None) && parse_latency_poll_enabled(Some("")) && parse_latency_poll_enabled(Some("1")));
+        assert!(!parse_latency_poll_enabled(Some("0")) && !parse_latency_poll_enabled(Some("off")) && !parse_latency_poll_enabled(Some("FALSE")));
+    }
 
     #[test]
     fn reflex_default_mode_on_native_nvidia_and_honors_env_and_guards() {
