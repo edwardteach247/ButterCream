@@ -1143,11 +1143,31 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<(u64
     } else {
         1
     };
-    let cap = if want > 1 && !std::env::var("LARP_FG_COPIES_FREE_ONLY").is_ok_and(|v| v.trim() == "0") {
-        COPY_SETS_MOST
-    } else {
-        want
+    let free_only_override = {
+        static OVER: OnceLock<Option<bool>> = OnceLock::new();
+        *OVER.get_or_init(|| parse_free_only_override(std::env::var("LARP_FG_COPIES_FREE_ONLY").ok().as_deref()))
     };
+    let own_mb = crate::vendor::own_mb();
+    let budget_free = if free_only_override.is_none() && (own_mb == 0 || own_mb >= SMALL_CARD_MB) {
+        crate::cardmem::figures().map(|f| (f.budget, f.used))
+    } else {
+        None
+    };
+    let cap = copy_sets_cap(want, free_only_override, own_mb, budget_free);
+    if want > 1 && cap < COPY_SETS_MOST {
+        static SAID_COPY_CAP: AtomicBool = AtomicBool::new(false);
+        if !SAID_COPY_CAP.swap(true, Relaxed) {
+            let fig = crate::cardmem::figures();
+            tracing::info!(
+                cap,
+                default_most = COPY_SETS_MOST,
+                own_mb,
+                budget_mb = fig.map_or(0, |f| f.budget >> 20),
+                used_mb = fig.map_or(0, |f| f.used >> 20),
+                "frame generation: capped input copy sets below 6 under low VRAM (<10 GiB or <1 GiB free; LARP_FG_COPIES_FREE_ONLY=1 overrides)"
+            );
+        }
+    }
     let count = slot.sets.len();
     for step in 0..count {
         let i = (slot.next + step) % count;
@@ -3106,6 +3126,54 @@ struct PrecreateState {
     failed_for: Option<Made>,
 }
 
+fn parse_free_only_override(raw: Option<&str>) -> Option<bool> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+const COPY_SETS_MIN_FREE_BYTES: u64 = 1 << 30;
+const PRECREATE_MIN_FREE_SMALL_BYTES: u64 = 768 << 20;
+const PRECREATE_MIN_FREE_LARGE_BYTES: u64 = 512 << 20;
+
+fn copy_sets_cap(
+    want: usize,
+    override_on: Option<bool>,
+    own_mb: u32,
+    budget_free: Option<(u64, u64)>,
+) -> usize {
+    if want <= 1 {
+        return want;
+    }
+    match override_on {
+        Some(false) => want,
+        Some(true) => COPY_SETS_MOST,
+        None => {
+            if own_mb != 0 && own_mb < SMALL_CARD_MB {
+                return want;
+            }
+            if budget_free.is_some_and(|(b, u)| b.saturating_sub(u) < COPY_SETS_MIN_FREE_BYTES) {
+                return want;
+            }
+            COPY_SETS_MOST
+        }
+    }
+}
+
+fn precreate_headroom_ok(own_mb: u32, budget_free: Option<(u64, u64)>) -> bool {
+    let Some((budget, used)) = budget_free else {
+        return true;
+    };
+    let min_free = if own_mb != 0 && own_mb < SMALL_CARD_MB {
+        PRECREATE_MIN_FREE_SMALL_BYTES
+    } else {
+        PRECREATE_MIN_FREE_LARGE_BYTES
+    };
+    budget.saturating_sub(used) >= min_free
+}
+
 impl PrecreateState {
     const fn new() -> Self {
         Self { last_picture_format: None, inflight: None, ready: None, failed_for: None }
@@ -3146,16 +3214,29 @@ impl PrecreateState {
     }
 
     fn finish(&mut self, wanted: Made, feature: Option<Arc<Feature>>) {
+        let _ = self.finish_checked(wanted, feature, true);
+    }
+
+    fn finish_checked(&mut self, wanted: Made, feature: Option<Arc<Feature>>, still_wanted: bool) -> bool {
         if self.inflight == Some(wanted) {
             self.inflight = None;
         }
         match feature {
-            Some(f) => {
+            Some(f) if still_wanted => {
                 self.failed_for = None;
                 self.ready = Some(f);
+                false
+            }
+            Some(f) => {
+                self.failed_for = None;
+                drop(f);
+                true
             }
             None => {
-                self.failed_for = Some(wanted);
+                if still_wanted {
+                    self.failed_for = Some(wanted);
+                }
+                false
             }
         }
     }
@@ -3168,6 +3249,8 @@ impl PrecreateState {
 
 static PRECREATE: Mutex<PrecreateState> = Mutex::new(PrecreateState::new());
 static PRECREATE_WAITS: AtomicU64 = AtomicU64::new(0);
+static PRECREATE_SKIPPED_LOW_VRAM: AtomicU64 = AtomicU64::new(0);
+static PRECREATE_DROPPED_STALE: AtomicU64 = AtomicU64::new(0);
 
 fn note_picture_format(format: i32) {
     if format == 0 {
@@ -3215,6 +3298,19 @@ fn poll_or_start_precreate(wanted: Made) -> PrecreateStatus {
 
 fn request_precreate(wanted: Made) -> bool {
     if !precreate_enabled() || wanted.generator != Generator::Dlss {
+        return false;
+    }
+    let own_mb = crate::vendor::own_mb();
+    let fig = crate::cardmem::figures();
+    if !precreate_headroom_ok(own_mb, fig.map(|f| (f.budget, f.used))) {
+        let skipped = PRECREATE_SKIPPED_LOW_VRAM.fetch_add(1, Relaxed) + 1;
+        tracing::info!(
+            own_mb,
+            budget_mb = fig.map_or(0, |f| f.budget >> 20),
+            used_mb = fig.map_or(0, |f| f.used >> 20),
+            dlssfg_precreate_skipped_low_vram = skipped,
+            "DLSS frame generation: skipped async pre-create due to low DXGI VRAM headroom"
+        );
         return false;
     }
     if !held(&PRECREATE).begin(wanted) {
@@ -3290,7 +3386,14 @@ fn precreate_worker(wanted: Made) {
             Some(Arc::new(Feature { of: Of::Ngx(ngx), made_for: wanted }))
         }
     })();
-    held(&PRECREATE).finish(wanted, built);
+    let still_wanted = asked() != 0 && dlss_chosen();
+    if held(&PRECREATE).finish_checked(wanted, built, still_wanted) {
+        let dropped = PRECREATE_DROPPED_STALE.fetch_add(1, Relaxed) + 1;
+        tracing::info!(
+            dlssfg_precreate_dropped_stale = dropped,
+            "DLSS frame generation: dropped finished async pre-create because FG was turned off mid-flight"
+        );
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -6477,6 +6580,39 @@ mod fg_mv_and_generation_tests {
         assert!(skodar_camera_step(Some(Some(a)), Some(b), true, false).1);
         assert!(skodar_camera_step(Some(Some(a)), Some(b), false, true).1);
         assert!(!skodar_camera_step(Some(Some(a)), Some(b), false, false).1);
+    }
+
+    #[test]
+    fn dlss_fg_copy_sets_and_precreate_respect_low_vram_and_stale_cancel() {
+        use super::{
+            COPY_SETS, COPY_SETS_MOST, Generator, Made, PrecreateState, copy_sets_cap,
+            parse_free_only_override, precreate_headroom_ok,
+        };
+        let gb = 1u64 << 30;
+        let mb = 1u64 << 20;
+        assert_eq!(parse_free_only_override(None), None);
+        assert_eq!(parse_free_only_override(Some("0")), Some(false));
+        assert_eq!(parse_free_only_override(Some("1")), Some(true));
+        // Auto caps to COPY_SETS (4) on <10 GiB or <1 GiB free headroom.
+        assert_eq!(copy_sets_cap(1, None, 12288, Some((11 * gb, 2 * gb))), 1);
+        assert_eq!(copy_sets_cap(COPY_SETS, None, 8151, Some((7 * gb, 4 * gb))), COPY_SETS);
+        assert_eq!(copy_sets_cap(COPY_SETS, None, 12288, Some((11 * gb, 10 * gb + mb))), COPY_SETS);
+        assert_eq!(copy_sets_cap(COPY_SETS, None, 12288, Some((11 * gb, 8 * gb))), COPY_SETS_MOST);
+        assert_eq!(copy_sets_cap(COPY_SETS, Some(true), 8151, Some((7 * gb, 7 * gb))), COPY_SETS_MOST);
+        assert_eq!(copy_sets_cap(COPY_SETS, Some(false), 16384, Some((15 * gb, 2 * gb))), COPY_SETS);
+        // Precreate headroom gate: 768 MiB on <10 GiB, 512 MiB on >=10 GiB.
+        assert!(!precreate_headroom_ok(8151, Some((7 * gb, 7 * gb - 700 * mb))));
+        assert!(precreate_headroom_ok(8151, Some((7 * gb, 7 * gb - 800 * mb))));
+        assert!(!precreate_headroom_ok(12288, Some((11 * gb, 11 * gb - 400 * mb))));
+        assert!(precreate_headroom_ok(12288, Some((11 * gb, 11 * gb - 600 * mb))));
+        assert!(precreate_headroom_ok(8151, None));
+        // Turning FG off while pre-create fails/finishes must not latch failed_for permanently.
+        let dlss = Made { generator: Generator::Dlss, picture: (1920, 1080, 24), render: [1280, 720], flags: 0 };
+        let mut st = PrecreateState::new();
+        assert!(st.begin(dlss));
+        assert!(!st.finish_checked(dlss, None, false));
+        assert_eq!(st.failed_for, None);
+        assert!(st.begin(dlss));
     }
 
     #[test]

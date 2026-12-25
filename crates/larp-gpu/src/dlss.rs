@@ -1738,35 +1738,88 @@ struct Feature {
     ctx_flags: u32,
 }
 
-/// `LARP_DLSS_REUSE` (on by default; `=0` disables): stashes destroyed context
+/// `LARP_DLSS_REUSE` (auto by default; `=0` disables, `=1` forces on): stashes destroyed context
 /// features (up to 2: SR + RR) so scene/cutscene/settings frame resets skip the
 /// 1.5-2 s NGX feature recreation hitch (larp-frontier e3236731d).
+/// In auto mode, cards below `SMALL_CARD_MB` (`<10 GiB`, matching `rrhold::keep_cap()`) or with
+/// `<1 GiB` free DXGI budget do not stash destroyed NGX features across resets.
+fn parse_reuse_override(raw: Option<&str>) -> Option<bool> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+const SPARE_MIN_FREE_BYTES: u64 = 1 << 30;
+
+fn spare_cap_for(override_on: Option<bool>, own_mb: u32, budget_free: Option<(u64, u64)>) -> usize {
+    match override_on {
+        Some(false) => 0,
+        Some(true) => 2,
+        None => {
+            if own_mb != 0 && own_mb < crate::dlssfg::SMALL_CARD_MB {
+                return 0;
+            }
+            if budget_free.is_some_and(|(b, u)| b.saturating_sub(u) < SPARE_MIN_FREE_BYTES) {
+                return 0;
+            }
+            2
+        }
+    }
+}
+
+fn reuse_override() -> Option<bool> {
+    static OVER: OnceLock<Option<bool>> = OnceLock::new();
+    *OVER.get_or_init(|| parse_reuse_override(std::env::var("LARP_DLSS_REUSE").ok().as_deref()))
+}
+
+fn spare_cap() -> usize {
+    let over = reuse_override();
+    let own_mb = crate::vendor::own_mb();
+    let budget_free = if over.is_none() && (own_mb == 0 || own_mb >= crate::dlssfg::SMALL_CARD_MB) {
+        crate::cardmem::figures().map(|f| (f.budget, f.used))
+    } else {
+        None
+    };
+    spare_cap_for(over, own_mb, budget_free)
+}
+
 fn reuse_features() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_DLSS_REUSE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
+    spare_cap() > 0
 }
 
 static SPARE: Mutex<Vec<Arc<Feature>>> = Mutex::new(Vec::new());
 static REUSED: AtomicU64 = AtomicU64::new(0);
+static SPARE_SKIPPED_LOW_VRAM: AtomicU64 = AtomicU64::new(0);
 
 impl Drop for Context {
     fn drop(&mut self) {
-        if !reuse_features() {
-            return;
-        }
         let slots = self.feature.get_mut().unwrap_or_else(|e| e.into_inner());
         let taken: Vec<Arc<Feature>> = slots.iter_mut().filter_map(Option::take).collect();
         if taken.is_empty() {
             return;
         }
+        let cap = spare_cap();
+        if cap == 0 {
+            if reuse_override().is_none() {
+                let skipped = SPARE_SKIPPED_LOW_VRAM.fetch_add(taken.len() as u64, Relaxed) + taken.len() as u64;
+                let fig = crate::cardmem::figures();
+                tracing::info!(
+                    own_mb = crate::vendor::own_mb(),
+                    budget_mb = fig.map_or(0, |f| f.budget >> 20),
+                    used_mb = fig.map_or(0, |f| f.used >> 20),
+                    dropped = taken.len(),
+                    dlss_spare_skipped_low_vram = skipped,
+                    "DLSS: skipped stashing destroyed NGX feature(s) in SPARE under low VRAM (<10 GiB or <1 GiB free; LARP_DLSS_REUSE=1 overrides)"
+                );
+            }
+            return;
+        }
         let gone = {
             let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
             spare.extend(taken);
-            let over = spare.len().saturating_sub(2);
+            let over = spare.len().saturating_sub(cap);
             spare.drain(..over).collect::<Vec<_>>()
         };
         drop(gone);
@@ -2173,6 +2226,29 @@ mod history_tests {
         assert_eq!(sanitize_scalars(f32::NAN, f32::NAN), (1.0, 16.667));
         assert_eq!(sanitize_scalars(-1.0, -5.0), (1.0, 16.667));
         assert_eq!(sanitize_scalars(2.5, 11.1), (2.5, 11.1));
+    }
+
+    #[test]
+    fn spare_cap_gates_low_vram_cards_and_respects_overrides() {
+        use super::{parse_reuse_override, spare_cap_for};
+        let gb = 1u64 << 30;
+        let mb = 1u64 << 20;
+        assert_eq!(parse_reuse_override(None), None);
+        assert_eq!(parse_reuse_override(Some("auto")), None);
+        assert_eq!(parse_reuse_override(Some("0")), Some(false));
+        assert_eq!(parse_reuse_override(Some("off")), Some(false));
+        assert_eq!(parse_reuse_override(Some("1")), Some(true));
+        assert_eq!(parse_reuse_override(Some("true")), Some(true));
+        // Auto: <10 GiB cards (8 GB RTX 5060 / 5060 Ti / GTX 1080) keep 0 spares.
+        assert_eq!(spare_cap_for(None, 8151, Some((7 * gb, 4 * gb))), 0);
+        assert_eq!(spare_cap_for(None, 8192, None), 0);
+        // Auto: >=10 GiB cards keep 2 only while >=1 GiB DXGI headroom remains.
+        assert_eq!(spare_cap_for(None, 12288, Some((11 * gb, 8 * gb))), 2);
+        assert_eq!(spare_cap_for(None, 12288, Some((11 * gb, 10 * gb + mb))), 0);
+        assert_eq!(spare_cap_for(None, 0, None), 2);
+        // Explicit overrides always win.
+        assert_eq!(spare_cap_for(Some(true), 8151, Some((7 * gb, 7 * gb))), 2);
+        assert_eq!(spare_cap_for(Some(false), 16384, Some((15 * gb, 2 * gb))), 0);
     }
 
     #[test]
