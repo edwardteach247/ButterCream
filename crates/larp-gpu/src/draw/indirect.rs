@@ -723,6 +723,14 @@ impl State {
                 self.queried(list, false);
                 return IndirectOutcome::Ran;
             }
+            let quad_class = if self.quad_mask.is_some() {
+                self.quad_class(p)
+            } else {
+                Quad::Whole
+            };
+            let quad_blocks_mdei = self.quad_mask.is_some()
+                && (!crate::indirect::mdei_quad_whole_enabled()
+                    || !matches!(quad_class, Quad::Whole));
             corner_mdei = corner_mdei_eligible(
                 crate::indirect::corner_mdei_enabled(),
                 crate::indirect::corner_indirect_opt_enabled(),
@@ -735,14 +743,45 @@ impl State {
                 vertices_per_group,
                 p.any_uav_writes,
                 p.any_stores,
-                self.quad_mask.is_some(),
+                quad_blocks_mdei,
                 !self.upload_blocks.is_empty(),
                 diag_capture,
                 !p.mesh && fsr_reactive_active(),
             ) && crate::indirect::corner_mdei_gather_ready();
             if corner_mdei {
+                if self.quad_mask.is_some() {
+                    crate::indirect::note_corner_quad_whole();
+                }
                 (None, args_buf_raw, offset, DRAW, 16, false, false)
             } else {
+                let reason = if max != 1 {
+                    crate::indirect::CornerMdeiReject::MaxGt1
+                } else if count.is_some() {
+                    crate::indirect::CornerMdeiReject::HasCount
+                } else if p.any_uav_writes || p.any_stores {
+                    crate::indirect::CornerMdeiReject::UavOrStores
+                } else if !p.mesh && fsr_reactive_active() {
+                    crate::indirect::CornerMdeiReject::FsrReactive
+                } else if stride < 12
+                    || !stride.is_multiple_of(4)
+                    || !offset.is_multiple_of(4)
+                    || args_left_bytes < 12
+                    || offset.saturating_add(u64::from(stride)) > u64::from(u32::MAX)
+                {
+                    crate::indirect::CornerMdeiReject::Layout
+                } else if !self.upload_blocks.is_empty() {
+                    crate::indirect::CornerMdeiReject::UploadBlocks
+                } else if quad_blocks_mdei {
+                    if let Quad::Pixels(pixels, partial) = quad_class {
+                        crate::indirect::note_corner_quad_pixels(pixels, partial);
+                    }
+                    crate::indirect::CornerMdeiReject::QuadMask
+                } else if !crate::indirect::corner_mdei_gather_ready() {
+                    crate::indirect::CornerMdeiReject::GatherNotReady
+                } else {
+                    crate::indirect::CornerMdeiReject::Other
+                };
+                crate::indirect::note_corner_mdei_reject(reason);
                 let Some((dst, dst_raw, dst_at, did_compute)) = self.expand_indirect_corner_mesh(
                     list,
                     stride,
@@ -858,7 +897,9 @@ impl State {
             && !ran_compute
             && (!legacy_mesh_corner || corner_mdei)
             && !ser_converted
-            && self.quad_mask.is_none()
+            && (self.quad_mask.is_none()
+                || (crate::indirect::mdei_quad_whole_enabled()
+                    && matches!(self.quad_class(p), Quad::Whole)))
             && self.upload_blocks.is_empty()
             && !diag_capture
             && at.is_multiple_of(4)
@@ -1114,6 +1155,9 @@ impl State {
             }
         }
         let (_keep_corner_dst, submit_raw, submit_at) = if corner_mdei {
+            crate::indirect::note_corner_mdei_reject(
+                crate::indirect::CornerMdeiReject::Line1127Fallback,
+            );
             let Some((dst, dst_raw, dst_at, did_compute)) = self.expand_indirect_corner_mesh(
                 list,
                 stride,

@@ -1126,6 +1126,44 @@ static CORNER_MIDPASS_DRAWS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static CORNER_MIDPASS_OVERFLOW_FLUSHES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum CornerMdeiReject {
+    MaxGt1 = 0,
+    HasCount = 1,
+    UavOrStores = 2,
+    FsrReactive = 3,
+    Layout = 4,
+    Line1127Fallback = 5,
+    Other = 6,
+    UploadBlocks = 7,
+    QuadMask = 8,
+    GatherNotReady = 9,
+}
+const CORNER_MDEI_REJECT_COUNT: usize = 10;
+static CORNER_MDEI_REJECTS: [std::sync::atomic::AtomicU64; CORNER_MDEI_REJECT_COUNT] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+static CORNER_QUAD_WHOLE_ADMITTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CORNER_QUAD_PIX_MASK: [std::sync::atomic::AtomicU64; 5] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+static CORNER_QUAD_PIX_PARTIAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 /// Stage 0 rejection counters explaining why a `corner_mdei` draw did not enter `PrePass`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -1184,6 +1222,32 @@ pub(crate) fn corner_prepass_enabled() -> bool {
             on
         });
         STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+/// Burn-in kill-switch allowing indirect MDEI and `CornerVs` `PrePass` batching when
+/// `self.quad_mask` is set but classifies as `Quad::Whole` (complete no-op; `LARP_MDEI_QUAD_WHOLE=0`
+/// restores the conservative `self.quad_mask.is_none()` guard; default ON).
+#[inline(always)]
+pub(crate) fn mdei_quad_whole_enabled() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = !std::env::var("LARP_MDEI_QUAD_WHOLE").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            on,
+            "indirect: allow MDEI / CornerVs PrePass when quad_mask is Quad::Whole (LARP_MDEI_QUAD_WHOLE)"
+        );
         on
     }
     init()
@@ -1431,6 +1495,28 @@ pub(crate) fn note_corner_midpass_overflow() {
     CORNER_MIDPASS_OVERFLOW_FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Stage 0 counter: records why a `CornerVs` indirect draw bypassed `corner_mdei`.
+#[inline]
+pub(crate) fn note_corner_mdei_reject(reason: CornerMdeiReject) {
+    CORNER_MDEI_REJECTS[reason as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Stage 0 counter: `CornerVs` indirect draw admitted into `corner_mdei` because `quad_mask` classified as `Quad::Whole`.
+#[inline]
+pub(crate) fn note_corner_quad_whole() {
+    CORNER_QUAD_WHOLE_ADMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Stage 0 counter: `CornerVs` indirect draw rejected with `Quad::Pixels(pixels, partial)`.
+#[inline]
+pub(crate) fn note_corner_quad_pixels(pixels: u32, partial: bool) {
+    let idx = (pixels.count_ones() as usize).min(4);
+    CORNER_QUAD_PIX_MASK[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if partial {
+        CORNER_QUAD_PIX_PARTIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Snapshot of `(corner_midpass_chunks, corner_midpass_draws, corner_midpass_overflow_flushes)`.
 pub(crate) fn corner_midpass_stats() -> (u64, u64, u64) {
     (
@@ -1493,6 +1579,23 @@ pub(crate) fn report_corner_indirect_stats() {
         corner_prepass_rej_state_queue = rej[CornerPrepassReject::StateQueue as usize],
         corner_prepass_rej_state_other = rej[CornerPrepassReject::StateOther as usize],
         corner_prepass_rej_stage = rej[CornerPrepassReject::Stage as usize],
+        corner_mdei_rej_max = CORNER_MDEI_REJECTS[CornerMdeiReject::MaxGt1 as usize].load(std::sync::atomic::Ordering::Relaxed),
+        corner_mdei_rej_count = CORNER_MDEI_REJECTS[CornerMdeiReject::HasCount as usize].load(std::sync::atomic::Ordering::Relaxed),
+        corner_mdei_rej_uav = CORNER_MDEI_REJECTS[CornerMdeiReject::UavOrStores as usize].load(std::sync::atomic::Ordering::Relaxed),
+        corner_mdei_rej_fsr = CORNER_MDEI_REJECTS[CornerMdeiReject::FsrReactive as usize].load(std::sync::atomic::Ordering::Relaxed),
+        corner_mdei_rej_layout = CORNER_MDEI_REJECTS[CornerMdeiReject::Layout as usize].load(std::sync::atomic::Ordering::Relaxed),
+        corner_mdei_rej_post = CORNER_MDEI_REJECTS[CornerMdeiReject::Line1127Fallback as usize].load(std::sync::atomic::Ordering::Relaxed),
+        corner_mdei_rej_upload_blocks = CORNER_MDEI_REJECTS[CornerMdeiReject::UploadBlocks as usize].load(std::sync::atomic::Ordering::Relaxed),
+        corner_mdei_rej_quad_mask = CORNER_MDEI_REJECTS[CornerMdeiReject::QuadMask as usize].load(std::sync::atomic::Ordering::Relaxed),
+        corner_mdei_rej_gather = CORNER_MDEI_REJECTS[CornerMdeiReject::GatherNotReady as usize].load(std::sync::atomic::Ordering::Relaxed),
+        corner_mdei_rej_other = CORNER_MDEI_REJECTS[CornerMdeiReject::Other as usize].load(std::sync::atomic::Ordering::Relaxed),
+        corner_quad_whole = CORNER_QUAD_WHOLE_ADMITTED.load(std::sync::atomic::Ordering::Relaxed),
+        corner_quad_p0 = CORNER_QUAD_PIX_MASK[0].load(std::sync::atomic::Ordering::Relaxed),
+        corner_quad_p1 = CORNER_QUAD_PIX_MASK[1].load(std::sync::atomic::Ordering::Relaxed),
+        corner_quad_p2 = CORNER_QUAD_PIX_MASK[2].load(std::sync::atomic::Ordering::Relaxed),
+        corner_quad_p3 = CORNER_QUAD_PIX_MASK[3].load(std::sync::atomic::Ordering::Relaxed),
+        corner_quad_p4 = CORNER_QUAD_PIX_MASK[4].load(std::sync::atomic::Ordering::Relaxed),
+        corner_quad_partial = CORNER_QUAD_PIX_PARTIAL.load(std::sync::atomic::Ordering::Relaxed),
         "corner mesh indirect opt counters (LARP_CORNER_INDIRECT_OPT / LARP_CORNER_MDEI / LARP_CORNER_PREPASS)"
     );
 }

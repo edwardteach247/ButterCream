@@ -5336,4 +5336,19 @@ mod corner_midpass_tests {
         assert_eq!(batch.job_count(), 1);
         assert_eq!(batch.run_count(), 1);
     }
+
+    #[test]
+    fn corner_mdei_quad_whole_gate_respects_kill_switch() {
+        assert!(corner_mdei_eligible(
+            true, true, true, 1, false, 12, 0, 12, 384, false, false, false, false, false, false
+        ));
+        // When `LARP_MDEI_QUAD_WHOLE=0` or `Quad::Pixels(..)` passes `quad_blocks_mdei=true`, rejected.
+        assert!(!corner_mdei_eligible(
+            true, true, true, 1, false, 12, 0, 12, 384, false, false, true, false, false, false
+        ));
+        // `upload_blocks` remains strictly rejected.
+        assert!(!corner_mdei_eligible(
+            true, true, true, 1, false, 12, 0, 12, 384, false, false, false, true, false, false
+        ));
+    }
 }
