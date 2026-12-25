@@ -21,6 +21,9 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
 
+/// Linear shadow-mask atlas layout lowering (`by_hash::SHADOW_ATLAS_LINEAR_IR`), a child module likewise.
+#[path = "atlas.rs"]
+mod atlas;
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
@@ -2019,6 +2022,43 @@ pub fn user_words_cap(stage: HwStage) -> u32 {
 
 fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
+    if super::by_hash::current_lowering().shadow_atlas {
+        atlas::find(parts.p).map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
+    }
+    // `CT-B4`: when `LanePairs` fell back to per-lane resource tracking (`emit/mod.rs`),
+    // re-track descriptors/addresses for the kept-together wave via `Resources::hold_together`.
+    let held_res = if LANE_PAIRS.get()
+        && parts.res.lane_held.is_none()
+        && crate::resource::track(
+            parts.p,
+            &parts.native.layout,
+            parts.native.stage,
+            Some(parts.st),
+        )
+        .is_err()
+    {
+        let per_lane = crate::structure::structure(parts.p)?;
+        Some(parts.res.hold_together(
+            parts.p,
+            &parts.native.layout,
+            parts.native.stage,
+            &per_lane,
+        )?)
+    } else {
+        None
+    };
+    let held_parts = held_res.as_ref().map(|res| Parts {
+        native: parts.native,
+        p: parts.p,
+        st: parts.st,
+        io: parts.io,
+        res,
+        inputs: parts.inputs.clone(),
+        outputs: parts.outputs.clone(),
+        prims: parts.prims.clone(),
+        mesh_stride: parts.mesh_stride,
+    });
+    let parts = held_parts.as_ref().unwrap_or(parts);
     let shared = Shared::of(parts);
     let exact = lower_with_ieee(parts, &shared, &shared.ieee);
     if parts.native.stage != HwStage::Cs
@@ -2877,6 +2917,7 @@ struct PendingSlotWord {
 
 pub(super) struct Lower<'a> {
     raw: rr_raw::Sites,
+    atlas: atlas::Parts,
     pub(super) s: Shader,
     pub(super) x: &'a Parts<'a>,
     shared: &'a Shared<'a>,
@@ -10630,6 +10671,11 @@ impl<'a> Lower<'a> {
             capture: None,
             corner: None,
             expand: None,
+            atlas: if super::by_hash::current_lowering().shadow_atlas {
+                atlas::find(p).unwrap_or_default()
+            } else {
+                Default::default()
+            },
         }
     }
 
@@ -10748,10 +10794,38 @@ impl<'a> Lower<'a> {
             return Err("a global load result");
         };
         let c = self.cur;
+        let held = self.x.res.lane_held.as_ref();
+        let by_lane = self.x.res.by_lane.contains(&(b, i));
+        let only = guard.filter(|_| held.is_some() || by_lane);
+        let descriptor = self.x.native.layout.get(a.param).is_some_and(|p| {
+            matches!(
+                p.root,
+                RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap
+            )
+        });
+        if let Some(held) = held
+            && descriptor
+        {
+            let of = held.loads.iter().find(|l| l.0 == (b, i));
+            for &(r, _) in &inst.writes {
+                let x = match of {
+                    Some(&(load, first, role)) if r == Reg::V(reg + first) => {
+                        self.fetched_index(load, first, role == Role::Sampler, only)?
+                    }
+                    _ => self.s.m.i32(0),
+                };
+                self.write(inst, r, x, guard);
+            }
+            return Ok(());
+        }
         let mut off = self.s.m.i32(a.offset);
         if let Some(d) = a.dynamic {
             let d = self.i32_of(d)?;
             off = self.s.m.bin(c, Bin::Add, off, d);
+            if let Some(g) = only {
+                let start = self.s.m.i32(0);
+                off = self.s.m.select(c, g, off, start);
+            }
         }
         let h = if a.param == CODE {
             None
@@ -19404,6 +19478,19 @@ impl<'a> Lower<'a> {
             Some("x16") => 16,
             _ => return Err("a scalar memory read as data"),
         };
+        let held = self.x.res.lane_held.as_ref();
+        if let Some(&(_, first, role)) = held.and_then(|h| h.loads.iter().find(|l| l.0 == site)) {
+            let slot = self.heap_index(site, first, role == Role::Sampler)?;
+            for &(r, _) in &inst.writes {
+                let x = if r == Reg::S(code + first) {
+                    slot
+                } else {
+                    self.s.m.i32(0)
+                };
+                self.write(inst, r, x, None);
+            }
+            return Ok(());
+        }
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
@@ -21381,9 +21468,26 @@ impl<'a> Lower<'a> {
     /// computed in the current block (or, chosen by control flow, at the
     /// join).
     fn lane_heap_index(&mut self, src: &Source, sampler: bool) -> Result<V, Why> {
+        let role = if sampler {
+            Role::Sampler
+        } else {
+            Role::Resource
+        };
+        let mut uses = self.x.res.lane_held.iter().flat_map(|h| &h.uses);
+        if let Some(&(.., held)) = uses.find(|u| (u.0, u.1) == (self.cur_site, role)) {
+            let slot = self.i32_of(held)?;
+            let (b, i) = self.cur_site;
+            return Ok(match self.guard(b, i)? {
+                Some(g) => {
+                    let first = self.s.m.i32(0);
+                    self.s.m.select(self.cur, g, slot, first)
+                }
+                None => slot,
+            });
+        }
         match src {
             Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
-            Source::Fetched { load, first } => self.fetched_index(*load, *first, sampler),
+            Source::Fetched { load, first } => self.fetched_index(*load, *first, sampler, None),
             Source::Lanes { mask, args } | Source::Select { scc: mask, args } => {
                 let [a, b] = &args[..] else {
                     return Err("a descriptor chosen per lane");
@@ -21443,7 +21547,13 @@ impl<'a> Lower<'a> {
     /// The heap index of the descriptor at dword `first` of what the global
     /// load at `load` reads, in each lane: its address (base plus offsets)
     /// over the descriptor size.
-    fn fetched_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+    fn fetched_index(
+        &mut self,
+        load: Site,
+        first: u8,
+        sampler: bool,
+        only: Option<V>,
+    ) -> Result<V, Why> {
         const WHY: Why = "a per-lane descriptor load";
         let a = *self
             .scalar
@@ -21467,6 +21577,10 @@ impl<'a> Lower<'a> {
         // The low dword of the address: SGPR base plus VGPR offset, or the
         // VGPR pair's low half (heap addresses fit in 32 bits).
         let mut at = self.i32_of(li.read(Reg::V(reg)).ok_or(WHY)?)?;
+        if let Some(g) = only {
+            let base = self.s.m.i32(0);
+            at = self.s.m.select(c, g, at, base);
+        }
         if let Some(Operand::Scalar { code, .. }) = saddr
             && code != NULL
         {
@@ -22316,6 +22430,11 @@ impl<'a> Lower<'a> {
                     "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
                     "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
                     "v_mul_legacy_f32" => {
+                        if self.atlas.get(&(self.cur_ir, self.cur_inst))
+                            == Some(&atlas::Part::Square)
+                        {
+                            return float(self, a);
+                        }
                         let bb = self.probe_multiplier(inst.machine.offset, bb);
                         self.legacy_mul(inst, a, bb)
                     }
@@ -22615,12 +22734,24 @@ impl<'a> Lower<'a> {
                 } else {
                     r
                 };
+                let r = if super::by_hash::current_lowering().finite_decal
+                    == Some(super::by_hash::FiniteDecal::RootsAndReciprocals)
+                {
+                    self.finite_where(None, a, r)
+                } else {
+                    r
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
             | "v_trunc_f32" | "v_floor_f32" | "v_ceil_f32" | "v_rndne_f32" | "v_sin_f32"
             | "v_cos_f32" => {
                 let a = f(self, 0)?;
+                if name == "v_sqrt_f32"
+                    && self.atlas.get(&(self.cur_ir, self.cur_inst)) == Some(&atlas::Part::Sqrt)
+                {
+                    return float(self, a);
+                }
                 let op = match name {
                     "v_rsq_f32" => 25,
                     "v_sqrt_f32" => 24,
@@ -22638,6 +22769,15 @@ impl<'a> Lower<'a> {
                     12 | 13 => self.trig_turns(a, op == 12),
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
                     _ => self.unary(op, a),
+                };
+                let r = if super::by_hash::current_lowering().finite_decal.is_some()
+                    && matches!(op, 24 | 25)
+                {
+                    let zero = self.s.m.f32(0);
+                    let above = self.s.m.cmp(c, pred::OGT, a, zero);
+                    self.finite_where(Some(above), a, r)
+                } else {
+                    r
                 };
                 float(self, r)
             }
@@ -24383,6 +24523,11 @@ impl<'a> Lower<'a> {
             "v_and_b32" | "v_or_b32" | "v_xor_b32" | "v_add_nc_u32" | "v_sub_nc_u32"
             | "v_subrev_nc_u32" | "v_mul_lo_u32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                if name == "v_and_b32"
+                    && self.atlas.get(&(self.cur_ir, self.cur_inst)) == Some(&atlas::Part::Value)
+                {
+                    return Ok(atlas::value(&mut self.s, c, b));
+                }
                 let (op, a, b) = match name {
                     "v_and_b32" => (Bin::And, a, b),
                     "v_or_b32" => (Bin::Or, a, b),
@@ -24420,6 +24565,12 @@ impl<'a> Lower<'a> {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 match name {
                     "v_lshl_add_u32" | "v_lshl_or_b32" => {
+                        if name == "v_lshl_or_b32"
+                            && self.atlas.get(&(self.cur_ir, self.cur_inst))
+                                == Some(&atlas::Part::Byte)
+                        {
+                            return Ok(atlas::byte(&mut self.s, c, a, d));
+                        }
                         let b = m31(self, b);
                         let t = self.s.m.bin(c, Bin::Shl, a, b);
                         let op = if name == "v_lshl_add_u32" {
@@ -24465,6 +24616,11 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                if name == "v_bfe_u32"
+                    && self.atlas.get(&(self.cur_ir, self.cur_inst)) == Some(&atlas::Part::Class)
+                {
+                    return Ok(atlas::class(&mut self.s, c, a));
+                }
                 self.v_bfe(a, off, w, name == "v_bfe_i32")
             }
             "v_bfi_b32" => {
@@ -26716,6 +26872,26 @@ impl<'a> Lower<'a> {
         let (exit, out) = super::join::emit(&mut self.s, self.cur, super::join::HDR, &args)?;
         self.cur = exit;
         Ok(out[..3].iter().map(|&x| self.as_int(x)).collect())
+    }
+
+    /// Returns `r`, or `0.0` when `on` is false or either `a` or `r` is non-finite.
+    /// Uses pure bitwise IEEE-754 exponent checks (`(bits & 0x7F80_0000) != 0x7F80_0000`),
+    /// avoiding intrinsic special-float ops across all backends (`by_hash::FINITE_DECALS`).
+    fn finite_where(&mut self, on: Option<V>, a: V, r: V) -> V {
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let exp_mask = self.s.m.i32(0x7F80_0000);
+        let a_bits = self.as_int(a);
+        let r_bits = self.as_int(r);
+        let a_exp = self.s.m.bin(c, Bin::And, a_bits, exp_mask);
+        let r_exp = self.s.m.bin(c, Bin::And, r_bits, exp_mask);
+        let a_ok = self.s.m.cmp(c, pred::NE, a_exp, exp_mask);
+        let r_ok = self.s.m.cmp(c, pred::NE, r_exp, exp_mask);
+        let mut ok = self.s.m.bin(c, Bin::And, a_ok, r_ok);
+        if let Some(on) = on {
+            ok = self.s.m.bin(c, Bin::And, on, ok);
+        }
+        self.s.m.select(c, ok, r, zero)
     }
 
     fn finite_bloom(&mut self, dword: V) -> V {

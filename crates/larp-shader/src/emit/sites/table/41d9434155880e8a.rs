@@ -28,10 +28,15 @@
 // 1 are a group (each under its own lanes, read at the join): their loads after X are those
 // after both, listed with the first. The third walk culls nothing and takes every triangle
 // as not opaque; its body keeps the nearest front face's t and a back face commits.
+//
+// Own lanes: what the alpha test's bodies take from the first lane of a candidate: the vertex buffer's place, the index buffer's offsets, and the place, stride and format of the texture coordinates.
+// The lanes that run a body together on the host have candidates of different meshes, and with the first one's texture coordinates rays passed
+// solid panels or stopped at holes, by the wave they were in: blocks that flicker in glass. From larp-more-better's pull request 459 (ZakME and
+// Pina Colada, GPL-3.0-or-later).
 Entry {
     hash: 0x41d9_4341_5588_0e8a,
     unread: &[],
-    own_lanes: &[],
+    own_lanes: &[0x1620, 0x1838, 0x186c, 0x1870, 0x188c, 0x18a8, 0x18ac, 0x2b50, 0x2c0c, 0x2d70, 0x2da0, 0x2da4, 0x2de0, 0x2de4],
     unrolled: &[],
     sites: &[
         // s6 2: view at table +0x80 (s[12:15], loaded at 0x600); the root pointer loaded at

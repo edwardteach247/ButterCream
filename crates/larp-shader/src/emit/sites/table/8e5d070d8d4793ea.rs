@@ -20,10 +20,15 @@
 // on the lanes where v30 is all ones (set at 0x6f58 on the lanes that wrote it; 0 on the others
 // of EXEC s17, 0x6c14); its reads at 0x7148 and 0x72fc are under the EXEC of 0x70e0, the lanes
 // the radius test took out of site 1's, where no walk ran.
+//
+// Own lanes: what the alpha test's bodies take from the first lane of a candidate: the vertex buffer's place (the record's +16).
+// The lanes that run a body together on the host have candidates of different meshes, and with the first one's texture coordinates rays passed
+// solid panels or stopped at holes, by the wave they were in: blocks that flicker in glass. From larp-more-better's pull request 459 (ZakME and
+// Pina Colada, GPL-3.0-or-later).
 Entry {
     hash: 0x8e5d_070d_8d47_93ea,
     unread: &[47],
-    own_lanes: &[],
+    own_lanes: &[0x18b8, 0x2ea0, 0x4eb0, 0x6508, 0x81f0, 0x9850],
     unrolled: &[],
     sites: &[
         // s6 2, past the radius: view at table +0x20 (s[24:27], loaded at 0x5fc); the root

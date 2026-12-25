@@ -44,7 +44,11 @@ Entry {
             ray: [11, 25, 27, 30, 24, 26, 28],
             view: 0x260,
             roots: &[0x470],
-            flags: FORCE_NON_OPAQUE,
+            // FN2-SHD.1: same mask=0x48 candidate body pattern as 3592426e3e9142d8 (04380e6d);
+            // strip FORCE_NON_OPAQUE (0x2) on Sites 1..3 so hardware honors BLAS
+            // GEOMETRY_FLAG_OPAQUE while non-opaque foliage still runs the Proceed() body.
+            // Site 4 (mask=0x58, CULL_BACK_FACING_TRIANGLES) stays untouched.
+            flags: 0,
             lane_flags: None,
             mask: 0x48,
             tmin: Tmin::Const(0.0),
@@ -101,7 +105,7 @@ Entry {
             ray: [28, 33, 35, 37, 31, 34, 36],
             view: 0x248,
             roots: &[0x1360],
-            flags: FORCE_NON_OPAQUE,
+            flags: 0,
             lane_flags: None,
             mask: 0x48,
             tmin: Tmin::Const(0.0),
@@ -161,7 +165,7 @@ Entry {
             ray: [27, 37, 38, 39, 40, 41, 42],
             view: 0x260,
             roots: &[0x1fb0],
-            flags: FORCE_NON_OPAQUE,
+            flags: 0,
             lane_flags: None,
             mask: 0x48,
             tmin: Tmin::Const(0.0),

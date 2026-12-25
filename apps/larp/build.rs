@@ -35,10 +35,8 @@ use std::time::SystemTime;
 /// producing crushed dark shadows/water, white palm/car sparkles, and blown-out
 /// night haze. Compiled into pure-compute `cs_6_6` `.compute.miss.dxil` variants
 /// with zero DXR 1.1 / `RaytracingAccelerationStructure` bindings.
-const RT_MISS_STUB_HASHES: &[&str] = &[
-    "6d7fe7745ab9c6d8",
-    "caf96a3229145fa6",
-];
+/// (`6d7fe7745ab9c6d8` and `caf96a3229145fa6` moved to `shaders/replace-rt-miss-only/`.)
+const RT_MISS_STUB_HASHES: &[&str] = &[];
 
 const RT_MISS_QUERY_STUB: &str = r#"// Auto-generated pure-compute clean-miss stub (GH #47, zero DXR 1.1 / RTAS bindings).
 template<uint _LarpMissFlags>
@@ -1538,14 +1536,21 @@ fn replacements() {
             let enable_16bit = !uses_min16;
             let uses_layout = uses_view_heap_layout(path, &sources, &mut std::collections::HashSet::new());
             let uses_indirection = uses_resolve_virt_slot(path, &sources, &mut std::collections::HashSet::new());
-            let miss_hlsl = miss_dir.join(format!("{name}.miss.hlsl"));
-            let miss_src = make_rt_miss_hlsl(&source);
-            let same = std::fs::read_to_string(&miss_hlsl).is_ok_and(|t| t == miss_src);
-            if !same && let Err(e) = std::fs::write(&miss_hlsl, &miss_src) {
-                failed.push(format!("{}: {e}", miss_hlsl.display()));
-                continue;
-            }
-            let miss_mtime = modified(&miss_hlsl).max(from);
+            let (miss_hlsl, miss_mtime) =
+                if source.contains("#include \"trace_shadow_rays.hlsli\"") {
+                    // `trace_shadow_rays.hlsli` handles `#ifdef LARP_RT_MISS` directly while
+                    // keeping `RaytracingAccelerationStructure` parameter types intact.
+                    (path.clone(), from)
+                } else {
+                    let miss_hlsl = miss_dir.join(format!("{name}.miss.hlsl"));
+                    let miss_src = make_rt_miss_hlsl(&source);
+                    let same = std::fs::read_to_string(&miss_hlsl).is_ok_and(|t| t == miss_src);
+                    if !same && let Err(e) = std::fs::write(&miss_hlsl, &miss_src) {
+                        failed.push(format!("{}: {e}", miss_hlsl.display()));
+                        continue;
+                    }
+                    (miss_hlsl.clone(), modified(&miss_hlsl).max(from))
+                };
             let miss_file_name = format!("{name}.miss.dxil");
             for (base_dir, defs) in [
                 (out.clone(), RT_MISS_DEFINES),

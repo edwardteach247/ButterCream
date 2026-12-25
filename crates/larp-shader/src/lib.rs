@@ -60,6 +60,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/abi.rs"),
+        include_str!("emit/atlas.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/bases.rs"),
         include_str!("emit/bitcode/d2.rs"),

@@ -248,12 +248,13 @@ fn is_ultra_gi_temporal_resolve(len: usize, fnv: u64) -> bool {
 }
 
 /// Whether `r` is one of the Ultra GI 192-entry LDS cache-widening stretches (excluding
-/// `34992f2b`'s resolution-independent sparse-tile parity flicker fixes at `0x180`/`0x904`/`0x928`).
+/// `34992f2b`'s resolution-independent sparse-tile parity flicker fixes at `0x180`/`0x904`/`0x928`
+/// and narrow-glass unclamped history fixes at `0x224c`/`0x2320`, `CT-A6`).
 fn is_ultra_gi_cache_widening(r: &Code) -> bool {
     is_ultra_gi_temporal_resolve(r.len, r.fnv)
         && !matches!(
             (r.fnv, r.from),
-            (0x4a91_3b36_d8c4_f41d, 0x180 | 0x904 | 0x928)
+            (0x4a91_3b36_d8c4_f41d, 0x180 | 0x904 | 0x928 | 0x224c | 0x2320)
         )
 }
 
@@ -1261,7 +1262,44 @@ pub(super) struct Lowering {
     pub splice: Option<&'static Splice>,
     /// Fast-math denylist flag (`89-larp-antigravity` `75e1bf5`, `W14D-10`).
     pub fast_math_denied: bool,
+    /// Linear shadow-mask atlas IR lowering (`emit/atlas.rs`, 7 local-light RT shaders).
+    pub shadow_atlas: bool,
+    /// Finite decal roots/reciprocals (`FINITE_DECALS`, `CT-A7`, bitwise IEEE-754 checks).
+    pub finite_decal: Option<FiniteDecal>,
 }
+
+/// Seven local-light RT shaders whose shadow-mask atlas bytes are lowered to ButterCream's
+/// linear layout `round(63 * v) << 2 | min(class, 3)` (`emit/atlas.rs`, matching
+/// `by_hash/shadow_atlas_linear.rs` for the other 2/9 writers).
+/// Adapted from CoinTosser (`121-cointosser`, `GPL-3.0-or-later`).
+const SHADOW_ATLAS_LINEAR_IR: &[u64] = &[
+    0x002e_93a6_cc2a_a355,
+    0x07c9_3bfb_77fe_cebb,
+    0x0e64_f14f_ae06_0d04,
+    0x96cc_b14e_f981_fd85,
+    0xb1eb_5db3_61c1_0621,
+    0xc078_2359_1d4c_66c0,
+    0xdbdb_f362_9872_7135,
+];
+
+/// Two decal shaders whose roots (and the second's reciprocals) clamp non-finite inputs/outputs
+/// to `0.0` via bitwise IEEE-754 exponent checks (`CT-A7`, CoinTosser `GPL-3.0-or-later`).
+const FINITE_DECALS: &[(u64, FiniteDecal)] = &[
+    (0xb968_8048_2a17_f632, FiniteDecal::Roots),
+    (0xc418_3d3c_bee2_8e8e, FiniteDecal::RootsAndReciprocals),
+];
+
+/// Which operations of a [`FINITE_DECALS`] shader return `0.0` on non-finite results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FiniteDecal {
+    /// `v_rsq_f32` and `v_sqrt_f32`.
+    Roots,
+    /// `v_rcp_f32` and `v_rcp_iflag_f32` as well.
+    RootsAndReciprocals,
+}
+
+const SHADOW_ATLAS_LINEAR_IR_TAG: u64 = 61;
+const FINITE_DECALS_TAG: u64 = 62;
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
@@ -1322,6 +1360,8 @@ fn lowering_for(h: u64, raw: &[u8]) -> Lowering {
         splice: (diffuse_guard_enabled() && h == super::diffuse_guard::DIFFUSE_GUARD.hash)
             .then_some(&super::diffuse_guard::DIFFUSE_GUARD),
         fast_math_denied: fast_math_denied(h),
+        shadow_atlas: SHADOW_ATLAS_LINEAR_IR.contains(&h),
+        finite_decal: FINITE_DECALS.iter().find(|e| e.0 == h).map(|e| e.1),
     }
 }
 
@@ -1348,6 +1388,8 @@ thread_local! {
             local_visibility: None,
             splice: None,
             fast_math_denied: false,
+            shadow_atlas: false,
+            finite_decal: None,
         }) };
 }
 
@@ -1740,6 +1782,8 @@ fn rules_for_with_phone(
             local_visibility,
             splice,
             fast_math_denied,
+            shadow_atlas,
+            finite_decal,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1799,6 +1843,16 @@ fn rules_for_with_phone(
         }
         if fast_math_denied {
             f.u64(FAST_MATH_DENY_TAG);
+        }
+        if shadow_atlas {
+            f.u64(SHADOW_ATLAS_LINEAR_IR_TAG);
+        }
+        if let Some(decal) = finite_decal {
+            f.u64(FINITE_DECALS_TAG);
+            f.u64(match decal {
+                FiniteDecal::Roots => 0,
+                FiniteDecal::RootsAndReciprocals => 1,
+            });
         }
         any = true;
     }
@@ -2403,6 +2457,37 @@ mod w9d_phase3a_by_hash_tests {
     }
 
     #[test]
+    fn shadow_atlas_linear_ir_and_finite_decals_gate_exact_hashes() {
+        assert_eq!(SHADOW_ATLAS_LINEAR_IR.len(), 7);
+        for &h in SHADOW_ATLAS_LINEAR_IR {
+            assert!(lowering_for(h, &[]).shadow_atlas, "{h:016x}");
+            assert_ne!(
+                rules_for_with_phone(h, &[], Rules::default(), None, None, 0),
+                NO_RULES,
+                "{h:016x}"
+            );
+        }
+        assert!(!lowering_for(0x002e_93a6_cc2a_a354, &[]).shadow_atlas);
+
+        assert_eq!(
+            lowering_for(0xb968_8048_2a17_f632, &[]).finite_decal,
+            Some(FiniteDecal::Roots)
+        );
+        assert_eq!(
+            lowering_for(0xc418_3d3c_bee2_8e8e, &[]).finite_decal,
+            Some(FiniteDecal::RootsAndReciprocals)
+        );
+        assert_eq!(lowering_for(0x1f1f_bd86_759b_3da2, &[]).finite_decal, None);
+        for &(h, _) in FINITE_DECALS {
+            assert_ne!(
+                rules_for_with_phone(h, &[], Rules::default(), None, None, 0),
+                NO_RULES,
+                "{h:016x}"
+            );
+        }
+    }
+
+    #[test]
     fn glass_rays_changes_match_and_verify_lengths() {
         assert_eq!(
             [" all", "Spread", "1", "0", ""].map(parse_rays),
@@ -2582,9 +2667,15 @@ mod w12d3_by_hash_tests {
             .filter(|r| r.len == ALPHA_LEN && r.fnv == ALPHA_FNV && !is_ultra_gi_cache_widening(r))
             .collect();
         let offs: Vec<usize> = rules.iter().map(|r| r.from).collect();
-        assert_eq!(offs, [0x180, 0x904, 0x928]);
+        assert_eq!(offs, [0x180, 0x904, 0x928, 0x224c, 0x2320]);
 
-        let expected_names = ["v_cmp_gt_u32", "v_add_nc_u32", "v_cmp_lt_u32"];
+        let expected_names = [
+            "v_cmp_gt_u32",
+            "v_add_nc_u32",
+            "v_cmp_lt_u32",
+            "s_mov_b64",
+            "v_cndmask_b32",
+        ];
         for (rule, want_name) in rules.iter().zip(expected_names) {
             assert!(rule.every_host);
             assert_eq!(rule.words.len() * 4, rule.to - rule.from);

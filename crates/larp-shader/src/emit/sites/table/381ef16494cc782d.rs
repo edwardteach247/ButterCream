@@ -21,10 +21,15 @@
 // at 0x6f90, and the others of EXEC s17 have v30 0 (0x6d0c), which the live-out check does not
 // follow. Its other reads after site 1, at 0x7234 and 0x73f0, are under the EXEC of 0x71d8: the
 // lanes of 0x1ecc that the radius test took out of site 1's, where no walk ran.
+//
+// Own lanes: what the alpha test's bodies take from the first lane of a candidate: the vertex buffer's place (the record's +16).
+// The lanes that run a body together on the host have candidates of different meshes, and with the first one's texture coordinates rays passed
+// solid panels or stopped at holes, by the wave they were in: blocks that flicker in glass. From larp-more-better's pull request 459 (ZakME and
+// Pina Colada, GPL-3.0-or-later).
 Entry {
     hash: 0x381e_f164_94cc_782d,
     unread: &[47],
-    own_lanes: &[],
+    own_lanes: &[0x19a0, 0x2f98, 0x4fa8, 0x6600, 0x82e8, 0x9948],
     unrolled: &[],
     sites: &[
         // s6 2, past the radius: view at table +0x40 (s[24:27], loaded at 0x6d4); the root
