@@ -733,10 +733,8 @@ impl turns::CardSink for ContiguousCardSink<'_> {
     }
 
     fn copy_whole_lasting(&self, at: usize, bytes: usize) {
-        let copied = self.0.whole_copy(at, bytes);
-        if copied != 0 {
-            space::record_whole_lasting_bytes(copied as u64);
-        }
+        let stats = self.0.whole_lasting_copy(at, bytes);
+        space::record_lasting_stats(stats);
     }
 
     fn count_completed(&self, _count: u64) {
@@ -3714,6 +3712,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             let (own_start, cached_len) = cached.span();
             let _ = win.whole_copy(own_start, cached_len);
         }
+        #[cfg(test)]
+        moment::reached(moment::Moment::FillReadTheHeap);
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         let _ = FED.set(shadow.clone());
         META.direct_ptr.store(win.rebar_cpu_ptr as usize, Ordering::Release);
@@ -3762,6 +3762,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: flush WC store buffers after the initial fill.
         unsafe { std::arch::x86_64::_mm_sfence() };
+        #[cfg(test)]
+        moment::reached(moment::Moment::FillReadTheHeap);
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         let _ = FED.set(shadow.clone());
         META.direct_ptr.store(direct, Ordering::Release);
@@ -3811,6 +3813,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
+        #[cfg(test)]
+        moment::reached(moment::Moment::FillReadTheHeap);
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
@@ -4607,22 +4611,84 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
     }
 }
 
+/// Whether `[at, end)` meets the title's reserved graphics heap (`regions`).
+#[inline]
+fn meets_graphics_heap(at: usize, end: usize) -> bool {
+    at < end
+        && (crate::regions::in_graphics_heap(at, at + 1)
+            || crate::regions::in_graphics_heap(end - 1, end))
+}
+
 /// The layer itself wrote title memory `[at, at + len)` on the CPU (a value
 /// a title list writes when it has run, what a card wrote put back, a title
 /// copy carried out in memory: `crate::watch::our_write`,
 /// `crate::queue::Written`): what of it lies in the fed heap goes up to the
 /// card buffer as an announcement does, since title memory is the truth of
 /// every byte the CPU writes there.
+///
+/// Before the card buffer is made there is no range to look in, and the first
+/// fill carries the bytes. A fill under way may have read them already, before
+/// they were stored: the feed's lock is taken once for writes meeting the
+/// reserved graphics heap, so the fill either comes after and reads them, or
+/// is over and its range is visible (`02-larpcity` `f26d5dd96` `#1246`). Writes
+/// elsewhere take no lock before the fill.
+///
+/// The caller may hold locks of its own, but none that is taken under the
+/// feed's.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
-    let end = META.range[1].load(Ordering::Acquire) as usize;
-    let start = META.range[0].load(Ordering::Relaxed) as usize;
-    if end != 0 && at < end && at.saturating_add(len) > start {
+    if len == 0 || !on() {
+        return;
+    }
+    let write_end = at.saturating_add(len);
+    let mut end = META.range[1].load(Ordering::Acquire) as usize;
+    let mut start = META.range[0].load(Ordering::Relaxed) as usize;
+    if end == 0 {
+        if !meets_graphics_heap(at, write_end) {
+            return;
+        }
+        #[cfg(test)]
+        moment::reached(moment::Moment::LayerBeforeLock);
+        drop(feed());
+        end = META.range[1].load(Ordering::Acquire) as usize;
+        start = META.range[0].load(Ordering::Relaxed) as usize;
+    }
+    if end != 0 && at < end && write_end > start {
         let from = at.max(start);
-        let to = at.saturating_add(len).min(end);
+        let to = write_end.min(end);
         WRITEBACK_REGIONS.layer_env[0].fetch_min(from, Ordering::AcqRel);
         WRITEBACK_REGIONS.layer_env[1].fetch_max(to, Ordering::AcqRel);
         META.layer_in_fed_heap.store(true, Ordering::Release);
         written(at, len, Event::Layer);
+    }
+}
+
+/// Deterministic test synchronization points for first-fill race tests.
+#[cfg(test)]
+mod moment {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Moment {
+        #[allow(dead_code)]
+        FillReadTheHeap,
+        LayerBeforeLock,
+    }
+
+    type Then = Box<dyn FnOnce()>;
+
+    std::thread_local! {
+        static THEN: RefCell<Option<(Moment, Then)>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn at(at: Moment, then: impl FnOnce() + 'static) {
+        THEN.set(Some((at, Box::new(then))));
+    }
+
+    pub(super) fn reached(here: Moment) {
+        let then = THEN.with_borrow_mut(|then| then.take_if(|(at, _)| *at == here));
+        if let Some((_, then)) = then {
+            then();
+        }
     }
 }
 
@@ -7130,5 +7196,96 @@ mod tests {
         TEST_FORCE_L0_DIRECT.store(false, Ordering::Release);
         publish_l0_table(Vec::new());
         assert_eq!(l0_region_count(), 0);
+    }
+
+    #[test]
+    fn layer_wrote_locks_once_before_first_fill_only_for_graphics_heap() {
+        let _guard = L0_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct MetaGuard {
+            hooked: bool,
+            not_fed: bool,
+            range0: u64,
+            range1: u64,
+            layer_in_fed: bool,
+            env0: usize,
+            env1: usize,
+        }
+        impl Drop for MetaGuard {
+            fn drop(&mut self) {
+                META.range[1].store(self.range1, Ordering::Release);
+                META.range[0].store(self.range0, Ordering::Release);
+                META.not_fed.store(self.not_fed, Ordering::Release);
+                META.hooked.store(self.hooked, Ordering::Release);
+                META.layer_in_fed_heap.store(self.layer_in_fed, Ordering::Release);
+                WRITEBACK_REGIONS.layer_env[0].store(self.env0, Ordering::Release);
+                WRITEBACK_REGIONS.layer_env[1].store(self.env1, Ordering::Release);
+            }
+        }
+        let _restore = MetaGuard {
+            hooked: META.hooked.load(Ordering::Relaxed),
+            not_fed: META.not_fed.load(Ordering::Relaxed),
+            range0: META.range[0].load(Ordering::Relaxed),
+            range1: META.range[1].load(Ordering::Relaxed),
+            layer_in_fed: META.layer_in_fed_heap.load(Ordering::Relaxed),
+            env0: WRITEBACK_REGIONS.layer_env[0].load(Ordering::Relaxed),
+            env1: WRITEBACK_REGIONS.layer_env[1].load(Ordering::Relaxed),
+        };
+
+        const HEAP: usize = 0x0000_5F00_0000_0000;
+        const LEN: usize = 1 << 20;
+        META.hooked.store(false, Ordering::Release);
+        META.not_fed.store(false, Ordering::Release);
+        META.range[0].store(0, Ordering::Release);
+        META.range[1].store(0, Ordering::Release);
+        META.layer_in_fed_heap.store(false, Ordering::Release);
+        WRITEBACK_REGIONS.layer_env[0].store(usize::MAX, Ordering::Release);
+        WRITEBACK_REGIONS.layer_env[1].store(0, Ordering::Release);
+
+        let took_lock = |at: usize, len: usize| {
+            let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+            let flag = seen.clone();
+            moment::at(moment::Moment::LayerBeforeLock, move || flag.set(true));
+            layer_wrote(at, len);
+            seen.get()
+        };
+
+        // Feed off: never takes lock.
+        assert!(!took_lock(HEAP, 512));
+
+        // Feed on, range unknown: locks ONLY when [at, at+len) meets the reserved graphics heap.
+        META.hooked.store(true, Ordering::Release);
+        crate::regions::reserved(HEAP, LEN, 0x2000, 0x27, 0x2004, false);
+        for (at, len) in [(HEAP - 512, 512), (HEAP + LEN, 512), (HEAP + 512, 0)] {
+            assert!(!took_lock(at, len), "must skip lock for {at:#x}+{len:#x}");
+        }
+        for (at, len) in [(HEAP - 511, 512), (HEAP, 512), (HEAP + LEN - 1, 512)] {
+            assert!(took_lock(at, len), "must lock once for {at:#x}+{len:#x}");
+        }
+
+        // Concurrent first fill holding `FEED.lock()`: writer blocks until `fill()`
+        // publishes `META.range` and drops the lock, then observes the published range.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let fill_lock = feed();
+        let writer = std::thread::spawn(move || {
+            moment::at(moment::Moment::LayerBeforeLock, move || {
+                entered_tx.send(()).unwrap();
+            });
+            layer_wrote(HEAP + 0x100, 64);
+            done_tx.send(()).unwrap();
+        });
+        entered_rx.recv().unwrap();
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_millis(80)).is_err(),
+            "layer_wrote must block on FEED.lock() during in-flight first fill"
+        );
+        META.range[0].store(HEAP as u64, Ordering::Release);
+        META.range[1].store((HEAP + LEN) as u64, Ordering::Release);
+        drop(fill_lock);
+        done_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        writer.join().unwrap();
+        assert!(META.layer_in_fed_heap.load(Ordering::Acquire));
+        assert_eq!(WRITEBACK_REGIONS.layer_env[0].load(Ordering::Acquire), HEAP + 0x100);
+        assert_eq!(WRITEBACK_REGIONS.layer_env[1].load(Ordering::Acquire), HEAP + 0x140);
     }
 }
