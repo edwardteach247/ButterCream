@@ -5700,6 +5700,7 @@ pub(super) fn finish_offline_writes() -> Result<(), &'static str> {
         if rust_finalized > 0
             || dxc_fallback > 0
             || bvh.lifted > 0
+            || bvh.rejected > 0
             || sampler_refusals > 0
             || sampler_resolved > 0
             || cfg_reused > 0
@@ -5713,6 +5714,17 @@ pub(super) fn finish_offline_writes() -> Result<(), &'static str> {
                 cfg_rebuilt,
                 auto_budget,
                 bvh_lifted = bvh.lifted,
+                bvh_rejected = bvh.rejected,
+                bvh_reject_region = bvh.reject_region,
+                bvh_reject_ray = bvh.reject_ray,
+                bvh_reject_view = bvh.reject_view,
+                bvh_reject_roots = bvh.reject_roots,
+                bvh_reject_tmin = bvh.reject_tmin,
+                bvh_reject_mask = bvh.reject_mask,
+                bvh_reject_outputs = bvh.reject_outputs,
+                bvh_reject_flags = bvh.reject_flags,
+                bvh_reject_heap_view_only = bvh.reject_heap_view_only,
+                bvh_reject_verify = bvh.reject_verify,
                 bvh_wave64 = bvh.wave64_lifted,
                 bvh_multiblock = bvh.multiblock_lifted,
                 bvh_dynamic_ssa = bvh.dynamic_ssa_lifted,

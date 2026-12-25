@@ -336,16 +336,11 @@ impl Module {
         if self.blocks.len() < 2 || self.insts.is_empty() {
             return false;
         }
-        let shifted = if !crate::emit::host_blackwell() && cbv_shifts_at_use_enabled() {
-            self.shifts_at_use()
-        } else {
-            false
-        };
         let Some(p) = Pressure::new(self) else {
-            return shifted;
+            return false;
         };
         if p.peak < CLIFF_THRESHOLD {
-            return shifted;
+            return false;
         }
 
         let n_blocks = self.blocks.len();
