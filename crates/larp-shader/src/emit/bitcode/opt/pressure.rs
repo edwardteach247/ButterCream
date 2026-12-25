@@ -50,6 +50,15 @@ pub(super) struct Use {
     pub instruction: Option<u32>,
 }
 
+/// Set-bit index iterator over a row of packed `u64` words (ascending order).
+fn set_bits(row: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    row.iter().enumerate().flat_map(|(w, &bits)| {
+        let next = |bits: u64| (bits != 0).then_some(bits);
+        std::iter::successors(next(bits), move |&b| next(b & (b - 1)))
+            .map(move |b| w * 64 + b.trailing_zeros() as usize)
+    })
+}
+
 pub(super) struct Pressure {
     pub tree: Tree,
     pub defs: Vec<usize>,
@@ -77,8 +86,11 @@ impl Pressure {
             }
         }
 
-        let mut edge = vec![BTreeSet::new(); n];
-        let mut local = vec![BTreeSet::new(); n];
+        let ni = m.insts.len();
+        let mut place = vec![u32::MAX; ni];
+        let mut crossing: Vec<u32> = Vec::new();
+        let mut edge_pairs: Vec<(usize, u32)> = Vec::new();
+        let mut local_pairs: Vec<(usize, u32)> = Vec::new();
         for &b in &tree.order {
             let block = &m.blocks[b];
             let mut note = |v, at: usize, instruction| {
@@ -88,7 +100,7 @@ impl Pressure {
                         instruction,
                     });
                     if defs[i as usize] != at {
-                        local[at].insert(i);
+                        local_pairs.push((at, i));
                     }
                 }
             };
@@ -104,37 +116,87 @@ impl Pressure {
                         if tree.idom[pred] != usize::MAX {
                             note(v, pred, None);
                             if let V::Inst(source) = v {
-                                edge[pred].insert(source);
+                                edge_pairs.push((pred, source));
                             }
                         }
                     }
                 }
             }
         }
-        let mut live_in = local.clone();
-        let mut live_out = edge.clone();
-        loop {
-            let mut changed = false;
-            for &b in tree.order.iter().rev() {
-                for &s in successors(m.blocks[b].term).iter() {
-                    live_out[b].extend(&live_in[s]);
-                }
-                for &i in &live_out[b] {
-                    if defs[i as usize] != b {
-                        changed |= live_in[b].insert(i);
-                    }
+        let mut cross_slot = |id: u32| -> usize {
+            let idx = id as usize;
+            let p = place[idx];
+            if p != u32::MAX {
+                p as usize
+            } else {
+                let next = crossing.len() as u32;
+                place[idx] = next;
+                crossing.push(id);
+                next as usize
+            }
+        };
+        let local_slots: Vec<(usize, usize)> = local_pairs
+            .into_iter()
+            .map(|(b, id)| (b, cross_slot(id)))
+            .collect();
+        let edge_slots: Vec<(usize, usize)> = edge_pairs
+            .into_iter()
+            .map(|(b, id)| (b, cross_slot(id)))
+            .collect();
+        let words = crossing.len().div_ceil(64);
+        let row = |b: usize| b * words..(b + 1) * words;
+        let mut live_in_bits = vec![0u64; n * words];
+        let mut live_out_bits = vec![0u64; n * words];
+        if words > 0 {
+            for (b, slot) in local_slots {
+                live_in_bits[b * words + slot / 64] |= 1u64 << (slot & 63);
+            }
+            for (b, slot) in edge_slots {
+                live_out_bits[b * words + slot / 64] |= 1u64 << (slot & 63);
+            }
+            let mut not_def = vec![u64::MAX; n * words];
+            for (slot, &id) in crossing.iter().enumerate() {
+                let db = defs[id as usize];
+                if db < n {
+                    not_def[db * words + slot / 64] &= !(1u64 << (slot & 63));
                 }
             }
-            if !changed {
-                break;
+            let mut out = vec![0u64; words];
+            loop {
+                let mut changed = false;
+                for &b in tree.order.iter().rev() {
+                    let rb = row(b);
+                    out.copy_from_slice(&live_out_bits[rb.clone()]);
+                    for &s in successors(m.blocks[b].term).iter() {
+                        let rs = row(s);
+                        for (o, &si) in out.iter_mut().zip(&live_in_bits[rs]) {
+                            *o |= si;
+                        }
+                    }
+                    for (lo, &o) in live_out_bits[rb.clone()].iter_mut().zip(&out) {
+                        *lo = o;
+                    }
+                    for ((li, &o), &nd) in live_in_bits[rb.clone()]
+                        .iter_mut()
+                        .zip(&out)
+                        .zip(&not_def[rb])
+                    {
+                        let now = *li | (o & nd);
+                        changed |= now != *li;
+                        *li = now;
+                    }
+                }
+                if !changed {
+                    break;
+                }
             }
         }
 
         let weights: Vec<_> = m.insts.iter().map(|i| weight(m, i.ty)).collect();
-        let mut spans = vec![Vec::new(); m.insts.len()];
+        let mut spans = vec![Vec::new(); ni];
         let mut peaks = vec![0; n];
         let mut points = vec![Vec::new(); n];
-        let mut ends = vec![0; m.insts.len()];
+        let mut ends = vec![0; ni];
         let mut touched = Vec::new();
         for &b in &tree.order {
             let block = &m.blocks[b];
@@ -149,8 +211,10 @@ impl Pressure {
                     ends[i] = end.max(ends[i]);
                 }
             };
-            for &i in &live_out[b] {
-                note(V::Inst(i), last);
+            if words > 0 {
+                for slot in set_bits(&live_out_bits[row(b)]) {
+                    note(V::Inst(crossing[slot]), last);
+                }
             }
             if let Some(Term::CondBr(v, _, _)) = block.term {
                 note(v, last);
@@ -184,6 +248,13 @@ impl Pressure {
             peaks[b] = *points[b].iter().max().unwrap();
         }
         let peak = *peaks.iter().max().unwrap();
+        let live_in = if words > 0 {
+            (0..n)
+                .map(|b| set_bits(&live_in_bits[row(b)]).map(|slot| crossing[slot]).collect())
+                .collect()
+        } else {
+            vec![BTreeSet::new(); n]
+        };
         Some(Self {
             tree,
             defs,
@@ -1067,4 +1138,252 @@ fn scalar_pressure_counts_half_f32_i64_struct_predicates_and_hot_regions() {
     assert_eq!(sp.half_weights[v4_id as usize], 0);
     assert!(sp.spans_hot_region(f0_id, &hot_mask));
     assert!(!sp.spans_hot_region(t0_id, &hot_mask));
+}
+
+#[cfg(test)]
+fn reference_pressure(m: &Module) -> Pressure {
+    let tree = m.dominator_tree();
+    let n = m.blocks.len();
+    let mut defs = vec![usize::MAX; m.insts.len()];
+    let mut uses = vec![Vec::new(); m.insts.len()];
+    for &b in &tree.order {
+        for &i in m.blocks[b].phis.iter().chain(&m.blocks[b].body) {
+            defs[i as usize] = b;
+        }
+    }
+    let mut edge = vec![BTreeSet::new(); n];
+    let mut local = vec![BTreeSet::new(); n];
+    for &b in &tree.order {
+        let block = &m.blocks[b];
+        let mut note = |v, at: usize, instruction| {
+            if let V::Inst(i) = v {
+                uses[i as usize].push(Use { block: at, instruction });
+                if defs[i as usize] != at {
+                    local[at].insert(i);
+                }
+            }
+        };
+        for &i in &block.body {
+            for_each_operand(&m.insts[i as usize].op, |v| note(v, b, Some(i)));
+        }
+        if let Some(Term::CondBr(v, _, _)) = block.term {
+            note(v, b, None);
+        }
+        for &i in &block.phis {
+            if let Op::Phi(incoming) = &m.insts[i as usize].op {
+                for &(v, pred) in incoming {
+                    if tree.idom[pred] != usize::MAX {
+                        note(v, pred, None);
+                        if let V::Inst(source) = v {
+                            edge[pred].insert(source);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut live_in = local;
+    let mut live_out = edge;
+    loop {
+        let mut changed = false;
+        for &b in tree.order.iter().rev() {
+            for &s in successors(m.blocks[b].term).iter() {
+                live_out[b].extend(&live_in[s]);
+            }
+            for &i in &live_out[b] {
+                if defs[i as usize] != b {
+                    changed |= live_in[b].insert(i);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let weights: Vec<_> = m.insts.iter().map(|i| weight(m, i.ty)).collect();
+    let mut spans = vec![Vec::new(); m.insts.len()];
+    let mut peaks = vec![0; n];
+    let mut points = vec![Vec::new(); n];
+    let mut ends = vec![0; m.insts.len()];
+    let mut touched = Vec::new();
+    for &b in &tree.order {
+        let block = &m.blocks[b];
+        let last = block.body.len() + 1;
+        let mut delta = vec![0isize; last + 1];
+        let mut note = |v, end: usize| {
+            if let V::Inst(i) = v {
+                let i = i as usize;
+                if ends[i] == 0 {
+                    touched.push(i);
+                }
+                ends[i] = end.max(ends[i]);
+            }
+        };
+        for &i in &live_out[b] {
+            note(V::Inst(i), last);
+        }
+        if let Some(Term::CondBr(v, _, _)) = block.term {
+            note(v, last);
+        }
+        for (at, &i) in block.body.iter().enumerate() {
+            for_each_operand(&m.insts[i as usize].op, |v| note(v, at + 1));
+        }
+        let mut span = |i: usize, start: usize| {
+            let end = std::mem::take(&mut ends[i]);
+            if start < end {
+                let w = weights[i] as isize;
+                delta[start] += w;
+                delta[end] -= w;
+                spans[i].push((b, start..end));
+            }
+        };
+        for (at, &i) in block.body.iter().enumerate() {
+            span(i as usize, at + 1);
+        }
+        for i in touched.drain(..) {
+            span(i, 0);
+        }
+        let mut sum = 0;
+        points[b] = delta[..last]
+            .iter()
+            .map(|d| {
+                sum += d;
+                sum as usize
+            })
+            .collect();
+        peaks[b] = *points[b].iter().max().unwrap();
+    }
+    let peak = *peaks.iter().max().unwrap();
+    Pressure {
+        tree,
+        defs,
+        uses,
+        weights,
+        live_in,
+        spans,
+        points,
+        peaks,
+        peak,
+    }
+}
+
+#[test]
+fn pressure_bitset_matches_reference_liveness_across_random_cfgs() {
+    for seed in 1u64..=200 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut m = Module::default();
+        let f16t = m.half();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let i64t = m.int(64);
+        let i1t = m.int(1);
+        let p_h = m.global("gh", f16t, 3);
+        let p_f = m.global("gf", f32t, 3);
+        let p_i = m.global("gi", i32t, 3);
+        let p_d = m.global("gd", i64t, 3);
+        let p_b = m.global("gb", i1t, 3);
+
+        let nb = 3 + (next() as usize % 8);
+        let blocks: Vec<_> = (0..nb).map(|_| m.new_block()).collect();
+        // Force > 64 crossing values on larger seeds to exercise multi-word bitsets.
+        let entry_loads = if seed % 4 == 0 { 72 } else { 6 + (next() as usize % 12) };
+        let mut vals_by_blk: Vec<Vec<(V, usize)>> = vec![Vec::new(); nb];
+        for _ in 0..entry_loads {
+            let pick = next() % 4;
+            let (v, kind) = match pick {
+                0 => (m.load(blocks[0], p_h), 0),
+                1 => (m.load(blocks[0], p_f), 1),
+                2 => (m.load(blocks[0], p_i), 2),
+                _ => (m.load(blocks[0], p_d), 3),
+            };
+            vals_by_blk[0].push((v, kind));
+        }
+        let conds: Vec<V> = (0..nb).map(|b| m.load(blocks[b], p_b)).collect();
+        // Forward CFG with occasional loop back-edges and an unreachable block on odd seeds.
+        let unreachable_blk = (seed % 2 == 1).then_some(nb - 1);
+        let live_nb = if unreachable_blk.is_some() { nb - 1 } else { nb };
+        let mut succs = vec![Vec::new(); nb];
+        for b in 0..live_nb {
+            if b + 1 == live_nb {
+                m.terminate(blocks[b], Term::Ret);
+            } else if next() % 3 == 0 {
+                let t = b + 1;
+                let f = if b > 0 && next() % 2 == 0 {
+                    next() as usize % (b + 1)
+                } else {
+                    (b + 2).min(live_nb - 1)
+                };
+                succs[b].push(t);
+                if f != t {
+                    succs[b].push(f);
+                }
+                m.terminate(blocks[b], Term::CondBr(conds[b], blocks[t], blocks[f]));
+            } else {
+                succs[b].push(b + 1);
+                m.terminate(blocks[b], Term::Br(blocks[b + 1]));
+            }
+        }
+        if let Some(u) = unreachable_blk {
+            m.terminate(blocks[u], Term::Ret);
+        }
+        let mut preds = vec![Vec::new(); nb];
+        for b in 0..nb {
+            for &s in &succs[b] {
+                preds[s].push(b);
+            }
+        }
+        // Populate body values, cross-block uses, and phi nodes (incl. self-block edge values).
+        for b in 1..live_nb {
+            let n_new = 1 + (next() as usize % 5);
+            for _ in 0..n_new {
+                let v = m.load(blocks[b], p_i);
+                vals_by_blk[b].push((v, 2));
+                if !vals_by_blk[0].is_empty() {
+                    let (src, kind) = vals_by_blk[0][next() as usize % vals_by_blk[0].len()];
+                    let ptr = [p_h, p_f, p_i, p_d][kind];
+                    m.store(blocks[b], ptr, src);
+                }
+            }
+            if preds[b].len() >= 2 {
+                let phi = m.phi(blocks[b], i32t);
+                let mut inc = Vec::new();
+                for &p in &preds[b] {
+                    let choice = if !vals_by_blk[p].is_empty() && vals_by_blk[p].iter().any(|x| x.1 == 2) {
+                        vals_by_blk[p].iter().rev().find(|x| x.1 == 2).unwrap().0
+                    } else {
+                        m.i32(p as u32)
+                    };
+                    inc.push((choice, blocks[p]));
+                }
+                m.set_phi(phi, inc);
+                m.store(blocks[b], p_i, phi);
+            }
+        }
+        if let Some(u) = unreachable_blk {
+            let dead = m.load(blocks[u], p_i);
+            m.store(blocks[u], p_i, dead);
+        }
+        // Guarantee every entry value is read in the last reachable block to force multi-word live sets.
+        for &(src, kind) in &vals_by_blk[0] {
+            let ptr = [p_h, p_f, p_i, p_d][kind];
+            m.store(blocks[live_nb - 1], ptr, src);
+        }
+
+        let got = Pressure::new(&m).expect("bitset pressure");
+        let want = reference_pressure(&m);
+        assert_eq!(got.live_in, want.live_in, "seed {seed} live_in");
+        assert_eq!(got.points, want.points, "seed {seed} points");
+        assert_eq!(got.peaks, want.peaks, "seed {seed} peaks");
+        assert_eq!(got.peak, want.peak, "seed {seed} peak");
+        assert_eq!(got.spans.len(), want.spans.len(), "seed {seed} spans len");
+        for (i, (gs, ws)) in got.spans.iter().zip(&want.spans).enumerate() {
+            assert_eq!(gs, ws, "seed {seed} inst {i} spans");
+        }
+    }
 }
