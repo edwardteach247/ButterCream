@@ -6,7 +6,7 @@
 //! the table so a reset supplies fresh fallback values, and clears identical
 //! aliased handles before the retail reflection destructor tears down both pairs.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use larp_hle::settings::full_size_reflections_state as fsr_refl;
@@ -38,9 +38,18 @@ const SETUP_ARMED: usize = 0x0876_E10C;
 const SETUP_PRESET: usize = 0x58;
 const TIER: usize = 0x06B4_DEF4;
 const UPSCALE: usize = 0x06B4_DF58;
+const RTGI_PROBE_CLAMP: usize = 0x06B4_DC88;
+const STOCK_RTGI_PROBE_CLAMP: i32 = 32;
 const ULTRA: usize = 0x06B4_DA60;
 const TILE_PAIRS: [(usize, usize); 2] = [(0x0876_E640, 0x0876_E680), (0x0876_E660, 0x0876_E6A0)];
 const REQUIRED_SIZE: usize = TILE_PAIRS[1].1 + 3 * size_of::<u64>();
+/// Frames with zero RR history/activity before native SSR filters are restored (`DN-A5`, `09-darner 780edf77`).
+const RR_IDLE_PATIENCE: u32 = 300;
+type OwnTiles = [[u64; 3]; 2];
+static TILE_SEPARATIONS: AtomicU64 = AtomicU64::new(0);
+static OWN_RESTORES: AtomicU64 = AtomicU64::new(0);
+static PROBE_CLAMP_RESETS: AtomicU64 = AtomicU64::new(0);
+static SSR_FALLBACK_RESTORES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Settings {
@@ -94,6 +103,10 @@ struct Controls {
     // Only the tuning/reset path depends on RR ever having run. The title
     // can alias reflection tiles before Auto has a single frame of history.
     armed: AtomicBool,
+    /// Consecutive frames without active RR history while SSR filters were bypassed (`DN-A5`).
+    rr_idle_frames: AtomicU32,
+    /// Saved slot-A tile handles (`OWN`) restored before both `RESET` and `DESTROY` (`CT-A10`).
+    own: Mutex<OwnTiles>,
     base: usize,
     state: Mutex<State>,
 }
@@ -161,6 +174,8 @@ pub unsafe fn install(hash: &str, base: usize, size: usize, settings_hooked: boo
                         car_paint_full: false,
                         upscale_off: AtomicBool::new(false),
                         armed: AtomicBool::new(false),
+                        rr_idle_frames: AtomicU32::new(0),
+                        own: Mutex::new([[0; 3]; 2]),
                         base,
                         state: Mutex::default(),
                     });
@@ -245,7 +260,8 @@ pub unsafe fn install(hash: &str, base: usize, size: usize, settings_hooked: boo
     let matches = |offset: usize, code: &[u8]| unsafe {
         std::slice::from_raw_parts((base + offset) as *const u8, code.len()) == code
     };
-    if !matches(RESET, RESET_ENTRY)
+    let reset_chained = crate::hooks::reflection_setup_detoured();
+    if (!reset_chained && !matches(RESET, RESET_ENTRY))
         || !matches(DESTROY, DESTROY_ENTRY)
         || unsafe { ((base + UPSCALE) as *const u8).read() } != 1
     {
@@ -258,21 +274,24 @@ pub unsafe fn install(hash: &str, base: usize, size: usize, settings_hooked: boo
         }
         return;
     }
-    // Publish controls only after both hooks succeed. A partially installed
-    // callback is inert. The loader verifies each whole prologue again.
+    // Publish controls only after required hooks succeed. When `hooks::reflection_tiles`
+    // already owns the `+0x1EEA9E0` detour, chain through `run_reset_chained` and hook
+    // `DESTROY` (`+0x358D170`) here instead of colliding on the patched `RESET` prologue.
     let hooks = || -> anyhow::Result<()> {
         // SAFETY: checked retail functions with position-independent entries,
         // mapped before title execution. No branch enters either prologue.
         // `RESET_ENTRY` is 9 pure push bytes with zero RIP-relative operands.
         unsafe {
             callhook::hook_entry(base + DESTROY, DESTROY_ENTRY, destroy)?;
-            larp_loader::detour(
-                base + RESET,
-                RESET_ENTRY,
-                &[],
-                reset_detour as *const () as usize,
-                &RESET_ORIG,
-            )?;
+            if !reset_chained {
+                larp_loader::detour(
+                    base + RESET,
+                    RESET_ENTRY,
+                    &[],
+                    reset_detour as *const () as usize,
+                    &RESET_ORIG,
+                )?;
+            }
         }
         Ok(())
     };
@@ -299,6 +318,8 @@ pub unsafe fn install(hash: &str, base: usize, size: usize, settings_hooked: boo
         car_paint_full: want_car_paint,
         upscale_off: AtomicBool::new(false),
         armed: AtomicBool::new(effective_mode == Mode::On),
+        rr_idle_frames: AtomicU32::new(0),
+        own: Mutex::new([[0; 3]; 2]),
         base,
         state: Mutex::default(),
     };
@@ -306,7 +327,37 @@ pub unsafe fn install(hash: &str, base: usize, size: usize, settings_hooked: boo
         controls.guard_ranges();
     }
     let _ = CONTROLS.set(controls);
-    tracing::info!(mode = ?effective_mode, car_paint_full = want_car_paint, "reflection reset and teardown hooks installed");
+    tracing::info!(
+        mode = ?effective_mode,
+        car_paint_full = want_car_paint,
+        chained_reset = reset_chained,
+        "reflection reset and teardown hooks installed"
+    );
+}
+
+/// Chained `RESET` (`0x141EEA9E0`) wrapper invoked from `hooks::reflection_setup` when
+/// `hooks::reflection_tiles` already owns the `RESET` detour and `OWN_TILES` separation.
+pub(crate) fn run_reset_chained(rcx: u64, call_orig: impl FnOnce()) {
+    let Some(controls) = CONTROLS.get() else {
+        call_orig();
+        return;
+    };
+    if larp_hle::beer::armed() {
+        call_orig();
+        return;
+    }
+    if controls.car_paint_full {
+        controls.sync_car_paint_upscale(rcx as usize);
+    }
+    controls.reset_probe_clamp();
+    let armed = controls.armed.load(Ordering::Relaxed);
+    if armed {
+        controls.begin_reset();
+    }
+    call_orig();
+    if armed {
+        controls.finish_reset(controls.mode.active());
+    }
 }
 
 /// Direct Win64 wrapper detour for `RESET` (`0x141EEA9E0..0x141EED8E1`):
@@ -326,6 +377,16 @@ unsafe extern "win64" fn reset_detour(rcx: u64, rdx: u64, r8: u64, r9: u64) -> u
     if controls.car_paint_full {
         controls.sync_car_paint_upscale(rcx as usize);
     }
+    controls.reset_probe_clamp();
+    let separated = controls.separate_before_reset();
+    if separated > 0 {
+        tracing::info!(
+            separated,
+            total = TILE_SEPARATIONS.load(Ordering::Relaxed),
+            own_restores = OWN_RESTORES.load(Ordering::Relaxed),
+            "reflections: separated aliased tile pairs and restored OWN handles before RESET (CT-A10)"
+        );
+    }
     let armed = controls.armed.load(Ordering::Relaxed);
     if armed {
         controls.begin_reset();
@@ -342,27 +403,131 @@ unsafe extern "C" fn destroy(_: *mut Regs) {
         // Both slot pairs are released unconditionally by the retail
         // destructor. Auto may still be unarmed (SR, or RR unavailable).
         // Off and RT-disabled runs never install this callback.
-        controls.clear_aliases();
+        let separated = if crate::hooks::reflection_setup_detoured() {
+            let (sep, rest) = crate::hooks::separate_reflection_tiles_for_destroy();
+            if sep > 0 {
+                TILE_SEPARATIONS.fetch_add(sep as u64, Ordering::Relaxed);
+            }
+            if rest > 0 {
+                OWN_RESTORES.fetch_add(rest as u64, Ordering::Relaxed);
+            }
+            sep
+        } else {
+            controls.clear_aliases()
+        };
+        if separated > 0 {
+            tracing::info!(
+                separated,
+                total = TILE_SEPARATIONS.load(Ordering::Relaxed),
+                own_restores = OWN_RESTORES.load(Ordering::Relaxed),
+                "reflections: separated aliased tile pairs and restored OWN handles before DESTROY (CT-A10)"
+            );
+        }
+    }
+}
+
+/// Separates aliased tile handles between slot list `first` and `second`, restoring slot A's
+/// saved `OWN` handle (clearing `own` on restore so a freed handle is never restored twice) and
+/// recording distinct non-null slot-A handles for future resets/teardown. Returns `(left, restored)`.
+fn apart(first: &mut [u64; 3], second: &[u64; 3], own: &mut [u64; 3]) -> (usize, usize) {
+    let mut left = 0usize;
+    let mut restored = 0usize;
+    for ((a, b), saved) in first.iter_mut().zip(second).zip(own) {
+        if *a == 0 {
+            continue;
+        }
+        if a == b {
+            let own_handle = std::mem::take(saved);
+            *a = own_handle;
+            left += 1;
+            if own_handle != 0 {
+                restored += 1;
+            }
+        } else {
+            *saved = *a;
+        }
+    }
+    (left, restored)
+}
+
+/// Idle-frame SSR restoration policy (`DN-A5`, `09-darner 780edf77`): keeps bypass active
+/// while RR is active, resets the idle streak to `0` on active frames, and returns `false`
+/// (restoring native SSR filters) once `idle_frames` reaches `RR_IDLE_PATIENCE` (300 frames).
+fn ssr_bypass_effective(idle_frames: &AtomicU32, rr_active: bool) -> bool {
+    if rr_active {
+        idle_frames.store(0, Ordering::Relaxed);
+        true
+    } else {
+        let idle = idle_frames
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_add(1).min(RR_IDLE_PATIENCE))
+            })
+            .unwrap_or(RR_IDLE_PATIENCE)
+            .saturating_add(1);
+        idle < RR_IDLE_PATIENCE
     }
 }
 
 impl Controls {
-    fn clear_aliases(&self) {
-        // Only remove the first of two identical non-null handles. The title
-        // still owns the second slot and frees it during normal teardown.
-        for (a, b) in TILE_PAIRS {
-            for i in 0..3 {
-                let slot = |offset: usize| (self.base + offset + i * 8usize) as *mut u64;
-                // SAFETY: checked retail arrays, three aligned handles each,
-                // at entry to their owning teardown routine.
-                unsafe {
-                    let handle = slot(a).read_volatile();
-                    if handle != 0 && handle == slot(b).read_volatile() {
-                        slot(a).write_volatile(0);
-                    }
+    /// Backup unconditional `rtgi_probe_clamp` (`0x6B4_DC88 = 32`) reset for default users where
+    /// `rt_clarity` is not hooked (`CT-A9`). Only repairs known clamped values `8` or `16`.
+    fn reset_probe_clamp(&self) {
+        let ptr = (self.base + RTGI_PROBE_CLAMP) as *mut i32;
+        // SAFETY: verified retail 1.0.2.1 image; `RTGI_PROBE_CLAMP` lies within `REQUIRED_SIZE`.
+        unsafe {
+            let prev = ptr.read_volatile();
+            if matches!(prev, 8 | 16) {
+                ptr.write_volatile(STOCK_RTGI_PROBE_CLAMP);
+                let count = PROBE_CLAMP_RESETS.fetch_add(1, Ordering::Relaxed) + 1;
+                if count <= 8 || count.is_power_of_two() {
+                    tracing::info!(
+                        prev,
+                        reset_to = STOCK_RTGI_PROBE_CLAMP,
+                        resets = count,
+                        "reflections: reset sticky rtgi_probe_clamp (0x6B4_DC88) to 32 (CT-A9)"
+                    );
                 }
             }
         }
+    }
+
+    fn separate_before_reset(&self) -> usize {
+        // Only separate when at least one preset uses reduced (non-zero shift) tile lists;
+        // if every preset traces full-res `[0, 0, 0]`, slot aliasing is intentional until DESTROY.
+        let smaller = (0..4).any(|preset| {
+            let ptr = (self.base + PRESETS + preset * PRESET_BYTES + PRESET_SHIFTS) as *const [u32; 3];
+            // SAFETY: checked retail table within `REQUIRED_SIZE`.
+            unsafe { ptr.read_volatile() != [0; 3] }
+        });
+        if smaller { self.clear_aliases() } else { 0 }
+    }
+
+    fn clear_aliases(&self) -> usize {
+        let mut own = self.own.lock().unwrap_or_else(|e| e.into_inner());
+        let mut left_total = 0usize;
+        let mut restored_total = 0usize;
+        for ((a, b), saved) in TILE_PAIRS.into_iter().zip(own.iter_mut()) {
+            let pa = (self.base + a) as *mut [u64; 3];
+            let pb = (self.base + b) as *const [u64; 3];
+            // SAFETY: checked retail arrays, three aligned handles each, at RESET or DESTROY entry.
+            unsafe {
+                let mut first = pa.read_volatile();
+                let second = pb.read_volatile();
+                let (left, restored) = apart(&mut first, &second, saved);
+                if left > 0 {
+                    pa.write_volatile(first);
+                }
+                left_total += left;
+                restored_total += restored;
+            }
+        }
+        if left_total > 0 {
+            TILE_SEPARATIONS.fetch_add(left_total as u64, Ordering::Relaxed);
+        }
+        if restored_total > 0 {
+            OWN_RESTORES.fetch_add(restored_total as u64, Ordering::Relaxed);
+        }
+        left_total
     }
 
     fn guard_ranges(&self) {
@@ -517,7 +682,9 @@ fn update(saved: &mut Option<Settings>, live: Settings, active: bool) -> Setting
 }
 
 /// Called on the title's settings thread before the next frame is built.
-/// Only a completed RR dispatch can authorize the next frame's bypass.
+/// Only a completed RR dispatch can authorize the next frame's bypass; if RR
+/// produces 0 active frames for [`RR_IDLE_PATIENCE`] (300) frames, native SSR
+/// filters are restored cleanly (`DN-A5`, `09-darner 780edf77`).
 pub fn frame() {
     if larp_hle::beer::armed() {
         return;
@@ -525,14 +692,24 @@ pub fn frame() {
     let Some(controls) = CONTROLS.get() else {
         return;
     };
-    let active = controls.mode.active();
-    if active {
+    let rr_active = controls.mode.active();
+    if rr_active {
         controls.armed.store(true, Ordering::Relaxed);
     } else if !controls.armed.load(Ordering::Relaxed) {
         return;
     }
+    let keep_bypass = ssr_bypass_effective(&controls.rr_idle_frames, rr_active);
     let mut state = controls.state.lock().unwrap_or_else(|e| e.into_inner());
-    controls.refresh(&mut state, active);
+    let was_active = state.reported_active;
+    controls.refresh(&mut state, keep_bypass);
+    if was_active && !keep_bypass && !rr_active {
+        let count = SSR_FALLBACK_RESTORES.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::info!(
+            idle_frames = RR_IDLE_PATIENCE,
+            restores = count,
+            "RR reflection bypass: restored native SSR filters after 300 idle RR frames (DN-A5)"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -564,6 +741,8 @@ mod tests {
             car_paint_full: false,
             upscale_off: AtomicBool::new(false),
             armed: AtomicBool::new(false),
+            rr_idle_frames: AtomicU32::new(0),
+            own: Mutex::new([[0; 3]; 2]),
             base: memory.as_mut_ptr() as usize - TILE_PAIRS[0].0,
             state: Mutex::default(),
         };
@@ -582,6 +761,8 @@ mod tests {
             car_paint_full: false,
             upscale_off: AtomicBool::new(false),
             armed: AtomicBool::new(true),
+            rr_idle_frames: AtomicU32::new(0),
+            own: Mutex::new([[0; 3]; 2]),
             base,
             state: Mutex::default(),
         };
@@ -690,6 +871,8 @@ mod tests {
             car_paint_full: true,
             upscale_off: AtomicBool::new(false),
             armed: AtomicBool::new(true),
+            rr_idle_frames: AtomicU32::new(0),
+            own: Mutex::new([[0; 3]; 2]),
             base,
             state: Mutex::default(),
         };
@@ -723,5 +906,72 @@ mod tests {
             controls.sync_resolution();
             assert_eq!(((base + UPSCALE) as *const u8).read(), 1);
         }
+    }
+
+    #[test]
+    fn own_handles_restore_before_reset_and_destroy_without_double_restore() {
+        let mut memory = vec![0u64; (REQUIRED_SIZE - PRESETS) / 8];
+        let base = memory.as_mut_ptr() as usize - PRESETS;
+        let controls = Controls {
+            mode: Mode::Auto,
+            car_paint_full: false,
+            upscale_off: AtomicBool::new(false),
+            armed: AtomicBool::new(false),
+            rr_idle_frames: AtomicU32::new(0),
+            own: Mutex::new([[0; 3]; 2]),
+            base,
+            state: Mutex::default(),
+        };
+        // SAFETY: aligned offsets inside `memory`.
+        unsafe {
+            // Mark preset 2 as reduced [1,1,1] so `separate_before_reset` activates.
+            ((base + PRESETS + 2 * PRESET_BYTES + PRESET_SHIFTS) as *mut [u32; 3]).write([1, 1, 1]);
+            // First reset at High: distinct slot-A and slot-B handles -> recorded into OWN.
+            for (a, b) in TILE_PAIRS {
+                ((base + a) as *mut [u64; 3]).write([11, 22, 33]);
+                ((base + b) as *mut [u64; 3]).write([101, 102, 103]);
+            }
+            assert_eq!(controls.separate_before_reset(), 0);
+            // Ultra aliases slot-A to slot-B -> lowering restores OWN [11, 22, 33] instead of 0.
+            for (a, b) in TILE_PAIRS {
+                ((base + a) as *mut [u64; 3]).write([202, 203, 204]);
+                ((base + b) as *mut [u64; 3]).write([202, 203, 204]);
+            }
+            assert_eq!(controls.separate_before_reset(), 6);
+            for (a, b) in TILE_PAIRS {
+                assert_eq!(((base + a) as *const [u64; 3]).read(), [11, 22, 33]);
+                assert_eq!(((base + b) as *const [u64; 3]).read(), [202, 203, 204]);
+            }
+            // Subsequent aliased destroy without an intervening distinct state zeroes (no double-restore).
+            for (a, b) in TILE_PAIRS {
+                ((base + a) as *mut [u64; 3]).write([303, 304, 305]);
+                ((base + b) as *mut [u64; 3]).write([303, 304, 305]);
+            }
+            assert_eq!(controls.clear_aliases(), 6);
+            for (a, b) in TILE_PAIRS {
+                assert_eq!(((base + a) as *const [u64; 3]).read(), [0, 0, 0]);
+                assert_eq!(((base + b) as *const [u64; 3]).read(), [303, 304, 305]);
+            }
+            // Backup `rtgi_probe_clamp` reset fixes clamped 8/16 -> 32 without touching other values.
+            ((base + RTGI_PROBE_CLAMP) as *mut i32).write(8);
+            controls.reset_probe_clamp();
+            assert_eq!(((base + RTGI_PROBE_CLAMP) as *const i32).read(), STOCK_RTGI_PROBE_CLAMP);
+            ((base + RTGI_PROBE_CLAMP) as *mut i32).write(16);
+            controls.reset_probe_clamp();
+            assert_eq!(((base + RTGI_PROBE_CLAMP) as *const i32).read(), STOCK_RTGI_PROBE_CLAMP);
+        }
+    }
+
+    #[test]
+    fn ssr_filters_restore_after_300_idle_rr_frames() {
+        let idle = AtomicU32::new(0);
+        assert!(ssr_bypass_effective(&idle, true));
+        for frame in 1..RR_IDLE_PATIENCE {
+            assert!(ssr_bypass_effective(&idle, false), "must stay bypassed at idle frame {frame}");
+        }
+        assert!(!ssr_bypass_effective(&idle, false), "must restore native SSR at frame 300");
+        assert!(!ssr_bypass_effective(&idle, false), "stays restored past 300");
+        assert!(ssr_bypass_effective(&idle, true), "active RR resets idle streak");
+        assert!(ssr_bypass_effective(&idle, false));
     }
 }

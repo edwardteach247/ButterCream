@@ -12505,7 +12505,8 @@ impl State {
         let collect_rr = crate::rr::gbuffer::active(self.target_views.len(), self.depth_view.is_some());
         let mut gb_slots = if collect_rr { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
         let mut gb_complete = true;
-        let mut ui_half_counts = [0usize; 2];
+        let mut ui_half_rt_counts = [0usize; 2];
+        let mut ui_half_depth = crate::ui_half::DepthAttachment::None;
         let pod_on = crate::host::frame_compiler::enabled();
         let mut pod_rtvs: Vec<(Option<&ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>)> =
             if pod_on { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
@@ -12535,7 +12536,7 @@ impl State {
                 }
                 continue;
             };
-            ui_half_counts[usize::from(crate::ui_half::is_halved(texture))] += 1;
+            ui_half_rt_counts[usize::from(crate::ui_half::is_halved(texture))] += 1;
             if collect_rr {
                 let fmt = record.desc().map_or(0, |d| d.Format.0 as u32);
                 gb_slots.push((record.resource as usize, fmt));
@@ -12581,7 +12582,11 @@ impl State {
         let mut gb_depth_fmt = 0u32;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
-            ui_half_counts[usize::from(crate::ui_half::is_halved(texture))] += 1;
+            ui_half_depth = if crate::ui_half::is_halved(texture) {
+                crate::ui_half::DepthAttachment::Halved
+            } else {
+                crate::ui_half::DepthAttachment::Plain
+            };
             self.depth = record.resource as usize;
             let dd = record.depth_desc();
             gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
@@ -12593,7 +12598,7 @@ impl State {
             }
             Some(host.dsv(texture, dd.as_ref()))
         });
-        let next_ui_halved = crate::ui_half::rescales(ui_half_counts);
+        let next_ui_halved = crate::ui_half::rescales_with_depth(ui_half_rt_counts, ui_half_depth);
         if next_ui_halved != self.ui_halved {
             self.ui_halved = next_ui_halved;
             self.ff_host_set &= !(FF_VIEWPORTS | FF_SCISSORS);

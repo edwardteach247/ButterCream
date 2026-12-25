@@ -3981,6 +3981,39 @@ fn with_own_tiles(lists: &[(&TileSlots, &TileSlots, &TileSlots)], setup: impl Fn
     shared
 }
 
+pub fn reflection_setup_detoured() -> bool {
+    REFLECTION_SETUP_DETOURED.load(Ordering::Acquire)
+}
+
+/// Separates aliased reflection tile-list slots before retail `SR_Destroy` (`0x358_D170`),
+/// restoring saved `OWN_TILES` handles (clearing each restored slot to `0` so a freed handle
+/// can never be restored twice). Returns `(separated, own_restored)`.
+pub fn separate_reflection_tiles_for_destroy() -> (usize, usize) {
+    let Some(slots) = REFLECTION_TILES.get() else {
+        return (0, 0);
+    };
+    let at = |address: usize| unsafe { &*(address as *const TileSlots) };
+    let mut separated = 0usize;
+    let mut restored = 0usize;
+    for i in 0..2 {
+        let first = at(slots[i].0);
+        let second = at(slots[i].1);
+        let own = &OWN_TILES[i];
+        for ((a, b), saved) in first.iter().zip(second).zip(own) {
+            let obj = b.load(Ordering::Relaxed);
+            if obj != 0 && obj == a.load(Ordering::Relaxed) {
+                let own_handle = saved.swap(0, Ordering::Relaxed);
+                b.store(own_handle, Ordering::Relaxed);
+                separated += 1;
+                if own_handle != 0 {
+                    restored += 1;
+                }
+            }
+        }
+    }
+    (separated, restored)
+}
+
 extern "system" fn reflection_setup(reset: *const c_void) {
     // SAFETY: relocated original reflection setup callback with matching signature.
     let original: extern "system" fn(*const c_void) =
@@ -3993,7 +4026,9 @@ extern "system" fn reflection_setup(reset: *const c_void) {
     let at = |address: usize| unsafe { &*(address as *const TileSlots) };
     let lists = [0, 1].map(|i| (at(slots[i].0), at(slots[i].1), &OWN_TILES[i]));
     larp_hle::rt_clarity::before_sr_reset();
-    let shared = with_own_tiles(&lists, || original(reset));
+    let shared = with_own_tiles(&lists, || {
+        crate::rr_reflections::run_reset_chained(reset as u64, || original(reset));
+    });
     larp_hle::rt_clarity::after_sr_reset();
     if shared != 0 {
         tracing::info!("reflections: {shared} shared tile list slots separated");
