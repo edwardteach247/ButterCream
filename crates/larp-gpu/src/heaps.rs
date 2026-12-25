@@ -87,6 +87,8 @@ struct HeapTierConfig {
     budget_mb: u64,
     card_heap_bytes: u64,
     rt_tiles_4mb: bool,
+    geom_heap_bytes: u64,
+    textiles_heap_bytes: u64,
 }
 
 fn parse_env_tristate(val: Option<&str>) -> Option<bool> {
@@ -94,6 +96,34 @@ fn parse_env_tristate(val: Option<&str>) -> Option<bool> {
         Some("1" | "on" | "true" | "yes") => Some(true),
         Some("0" | "off" | "false" | "no") => Some(false),
         _ => None,
+    }
+}
+
+fn parse_env_tile_heap_mb(val: Option<&str>) -> Option<u64> {
+    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => Some(0),
+        Some(s) => s.parse::<u64>().ok().filter(|&mb| matches!(mb, 2 | 4 | 8 | 16 | 32)),
+        None => None,
+    }
+}
+
+/// Pure resolver for `CardGeometry` (`4`) / `CardTexTiles` (`9`) pool heap size.
+/// Defaults to `4 MiB` (`FIXED_TILE_HEAP`) on `ultra_low_vram` (`<= 4,608 MiB`)
+/// when `LARP_HEAP_SMALL_16MB` is unset, shrinking trapped empty tile holes
+/// (e.g. `280/784 MB` geom + `119/392 MB` textiles on 3 GiB GTX 970M).
+/// Override with `=0` (keep `card_heap_bytes`) or `=2|4|8|16|32` (MiB).
+#[inline]
+const fn tile_pool_heap_bytes_for(
+    ultra_low_vram: bool,
+    card_heap_bytes: u64,
+    card_env: Option<bool>,
+    tile_env_mb: Option<u64>,
+) -> u64 {
+    match tile_env_mb {
+        Some(0) => card_heap_bytes,
+        Some(mb) => mb << 20,
+        None if ultra_low_vram && card_env.is_none() => FIXED_TILE_HEAP,
+        None => card_heap_bytes,
     }
 }
 
@@ -128,19 +158,43 @@ fn rt_tiles_4mb_env_override() -> Option<bool> {
     *OVERRIDE.get_or_init(|| parse_env_tristate(std::env::var("LARP_RT_TILES_4MB").ok().as_deref()))
 }
 
+fn geom_heap_env_override() -> Option<u64> {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| parse_env_tile_heap_mb(std::env::var("LARP_GEOM_HEAP_MB").ok().as_deref()))
+}
+
+fn textiles_heap_env_override() -> Option<u64> {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| parse_env_tile_heap_mb(std::env::var("LARP_TEXTILES_HEAP_MB").ok().as_deref()))
+}
+
+fn resolve_heap_tier_ex(
+    figures: Option<crate::cardmem::Figures>,
+    card_env: Option<bool>,
+    rt_env: Option<bool>,
+    geom_env_mb: Option<u64>,
+    textiles_env_mb: Option<u64>,
+) -> HeapTierConfig {
+    let budget = figures.map_or(0, |f| f.budget);
+    let ultra_low_vram = crate::texheap::is_ultra_low_vram_budget(budget);
+    let card_heap_bytes = card_heap_bytes_for(ultra_low_vram, card_env);
+    HeapTierConfig {
+        ultra_low_vram,
+        budget_mb: budget >> 20,
+        card_heap_bytes,
+        rt_tiles_4mb: rt_tile_heap_4mb_for(ultra_low_vram, rt_env),
+        geom_heap_bytes: tile_pool_heap_bytes_for(ultra_low_vram, card_heap_bytes, card_env, geom_env_mb),
+        textiles_heap_bytes: tile_pool_heap_bytes_for(ultra_low_vram, card_heap_bytes, card_env, textiles_env_mb),
+    }
+}
+
+#[cfg(test)]
 fn resolve_heap_tier(
     figures: Option<crate::cardmem::Figures>,
     card_env: Option<bool>,
     rt_env: Option<bool>,
 ) -> HeapTierConfig {
-    let budget = figures.map_or(0, |f| f.budget);
-    let ultra_low_vram = crate::texheap::is_ultra_low_vram_budget(budget);
-    HeapTierConfig {
-        ultra_low_vram,
-        budget_mb: budget >> 20,
-        card_heap_bytes: card_heap_bytes_for(ultra_low_vram, card_env),
-        rt_tiles_4mb: rt_tile_heap_4mb_for(ultra_low_vram, rt_env),
-    }
+    resolve_heap_tier_ex(figures, card_env, rt_env, None, None)
 }
 
 fn heap_tier() -> HeapTierConfig {
@@ -153,12 +207,29 @@ fn heap_tier() -> HeapTierConfig {
     if cached.is_none() && !host_ready {
         // Avoid spinning up D3D12 (or latching a pre-host fallback) in unit
         // tests or early calls before `Host` finishes initializing.
-        return resolve_heap_tier(None, card_heap_env_override(), rt_tiles_4mb_env_override());
+        return resolve_heap_tier_ex(
+            None,
+            card_heap_env_override(),
+            rt_tiles_4mb_env_override(),
+            geom_heap_env_override(),
+            textiles_heap_env_override(),
+        );
     }
     let figures = cached.or_else(crate::cardmem::figures);
     *CONFIG.get_or_init(|| {
-        let cfg = resolve_heap_tier(figures, card_heap_env_override(), rt_tiles_4mb_env_override());
-        if cfg.ultra_low_vram || cfg.card_heap_bytes != HEAP_SMALL || cfg.rt_tiles_4mb {
+        let cfg = resolve_heap_tier_ex(
+            figures,
+            card_heap_env_override(),
+            rt_tiles_4mb_env_override(),
+            geom_heap_env_override(),
+            textiles_heap_env_override(),
+        );
+        if cfg.ultra_low_vram
+            || cfg.card_heap_bytes != HEAP_SMALL
+            || cfg.rt_tiles_4mb
+            || cfg.geom_heap_bytes != HEAP_SMALL
+            || cfg.textiles_heap_bytes != HEAP_SMALL
+        {
             let rt_tile_heap_mb = if cfg.rt_tiles_4mb {
                 FIXED_TILE_HEAP >> 20
             } else {
@@ -169,10 +240,14 @@ fn heap_tier() -> HeapTierConfig {
                 budget_mb = cfg.budget_mb,
                 card_heap_mb = cfg.card_heap_bytes >> 20,
                 rt_tile_heap_mb,
-                "heaps: ultra_low_vram={} card_heap_mb={} rt_tile_heap_mb={}",
+                geom_heap_mb = cfg.geom_heap_bytes >> 20,
+                textiles_heap_mb = cfg.textiles_heap_bytes >> 20,
+                "heaps: ultra_low_vram={} card_heap_mb={} rt_tile_heap_mb={} geom_heap_mb={} textiles_heap_mb={}",
                 cfg.ultra_low_vram,
                 cfg.card_heap_bytes >> 20,
-                rt_tile_heap_mb
+                rt_tile_heap_mb,
+                cfg.geom_heap_bytes >> 20,
+                cfg.textiles_heap_bytes >> 20,
             );
         }
         cfg
@@ -198,14 +273,26 @@ pub(crate) fn rt_tile_kind() -> Kind {
 }
 
 #[inline]
-const fn heap_size_for_card_bytes_ex(kind: usize, card_heap_bytes: u64, textiles_follow_card: bool) -> u64 {
+const fn heap_size_for_tier_ex(
+    kind: usize,
+    card_heap_bytes: u64,
+    textiles_follow_card: bool,
+    geom_heap_bytes: u64,
+    textiles_heap_bytes: u64,
+) -> u64 {
     match kind {
         1 => HEAP_UPLOAD,
         8 => FIXED_TILE_HEAP,
-        0 | 4 | 5 | 6 | 7 => card_heap_bytes,
-        9 if textiles_follow_card => card_heap_bytes,
+        4 => geom_heap_bytes,
+        0 | 5 | 6 | 7 => card_heap_bytes,
+        9 if textiles_follow_card => textiles_heap_bytes,
         _ => HEAP_SMALL,
     }
+}
+
+#[inline]
+const fn heap_size_for_card_bytes_ex(kind: usize, card_heap_bytes: u64, textiles_follow_card: bool) -> u64 {
+    heap_size_for_tier_ex(kind, card_heap_bytes, textiles_follow_card, card_heap_bytes, card_heap_bytes)
 }
 
 #[inline]
@@ -362,7 +449,14 @@ pub(crate) fn heap_size(kind: Kind) -> u64 {
 
 #[inline]
 fn heap_size_idx(kind: usize) -> u64 {
-    heap_size_for_card_bytes_ex(kind, heap_tier().card_heap_bytes, textiles_follow_card_enabled())
+    let tier = heap_tier();
+    heap_size_for_tier_ex(
+        kind,
+        tier.card_heap_bytes,
+        textiles_follow_card_enabled(),
+        tier.geom_heap_bytes,
+        tier.textiles_heap_bytes,
+    )
 }
 
 /// Largest single tile allocation (`bytes`) accepted by [`tiles`] for `kind`.
@@ -2573,6 +2667,46 @@ mod tests {
         assert_eq!(heap_size_for_card_bytes(9, 8 << 20), 8 << 20);
         assert_eq!(heap_size_for_card_bytes(9, 16 << 20), 16 << 20);
         assert_eq!(heap_size_for_card_bytes_ex(9, 8 << 20, false), 32 << 20);
+        // Ultra-low-VRAM tile pools (`CardGeometry`, `CardTexTiles`) default to 4 MiB,
+        // honor =0 (keep card_heap_bytes), =2/=8/=16/=32 overrides, and stay untouched
+        // above 4,608 MiB or when `LARP_TEXTILES_8MB=0`.
+        assert_eq!(parse_env_tile_heap_mb(Some("0")), Some(0));
+        assert_eq!(parse_env_tile_heap_mb(Some("2")), Some(2));
+        assert_eq!(parse_env_tile_heap_mb(Some("4")), Some(4));
+        assert_eq!(parse_env_tile_heap_mb(Some("8")), Some(8));
+        assert_eq!(parse_env_tile_heap_mb(Some("3")), None);
+        let fig = |mb: u64| crate::cardmem::Figures { budget: mb << 20, system: mb << 20, used: 0 };
+        let ulv = resolve_heap_tier_ex(Some(fig(2_494)), None, None, None, None);
+        assert_eq!(ulv.geom_heap_bytes, 4 << 20);
+        assert_eq!(ulv.textiles_heap_bytes, 4 << 20);
+        assert_eq!(
+            heap_size_for_tier_ex(4, ulv.card_heap_bytes, true, ulv.geom_heap_bytes, ulv.textiles_heap_bytes),
+            4 << 20
+        );
+        assert_eq!(
+            heap_size_for_tier_ex(9, ulv.card_heap_bytes, true, ulv.geom_heap_bytes, ulv.textiles_heap_bytes),
+            4 << 20
+        );
+        assert_eq!(
+            heap_size_for_tier_ex(9, ulv.card_heap_bytes, false, ulv.geom_heap_bytes, ulv.textiles_heap_bytes),
+            32 << 20
+        );
+        assert_eq!(
+            heap_size_for_tier_ex(0, ulv.card_heap_bytes, true, ulv.geom_heap_bytes, ulv.textiles_heap_bytes),
+            8 << 20
+        );
+        let ulv_off = resolve_heap_tier_ex(Some(fig(2_494)), None, None, Some(0), Some(0));
+        assert_eq!(ulv_off.geom_heap_bytes, 8 << 20);
+        assert_eq!(ulv_off.textiles_heap_bytes, 8 << 20);
+        let ulv_2m = resolve_heap_tier_ex(Some(fig(2_494)), None, None, Some(2), Some(2));
+        assert_eq!(ulv_2m.geom_heap_bytes, 2 << 20);
+        assert_eq!(ulv_2m.textiles_heap_bytes, 2 << 20);
+        let ulv_card_off = resolve_heap_tier_ex(Some(fig(2_494)), Some(false), None, None, None);
+        assert_eq!(ulv_card_off.geom_heap_bytes, 32 << 20);
+        assert_eq!(ulv_card_off.textiles_heap_bytes, 32 << 20);
+        let non_ulv = resolve_heap_tier_ex(Some(fig(7_162)), None, None, None, None);
+        assert_eq!(non_ulv.geom_heap_bytes, 32 << 20);
+        assert_eq!(non_ulv.textiles_heap_bytes, 32 << 20);
         assert_eq!(heap_size(Kind::Upload), 64 << 20);
         assert!(warm_threshold(Kind::Upload) > MOST);
         assert_eq!(warm_threshold(Kind::CardGeometry), 24 << 20);
